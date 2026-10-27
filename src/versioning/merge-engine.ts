@@ -28,13 +28,14 @@
  * 本模块 import 零副作用；一切 IO 只发生在函数调用内。
  */
 
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ProjectRoot } from "../foundation/root.js";
 import { atomicWriteText, ensureWithin } from "../foundation/io.js";
 import { loadModel, saveModel } from "../foundation/yaml.js";
+import { runGitSync } from "../git/runner.js";
+import type { GitResult } from "../git/types.js";
 import { parseText, type ParsedFile } from "../doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
@@ -458,12 +459,36 @@ function recordBindings(
 // docs 仓 git（不导出）
 // ---------------------------------------------------------------------------
 
+class GitCommandError extends Error {
+  readonly status: number | null;
+  readonly signal: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: string | undefined;
+
+  constructor(args: readonly string[], result: GitResult) {
+    const detail =
+      result.stderr.trim() ||
+      result.error?.message ||
+      `git exited with status ${result.status ?? "unknown"}`;
+    super(`Command failed: git ${args.join(" ")}\n${detail}`, {
+      cause: result.error,
+    });
+    this.name = "GitCommandError";
+    this.status = result.status;
+    this.signal = result.signal;
+    this.stdout = result.stdout;
+    this.stderr = result.stderr;
+    this.code = result.error?.code;
+  }
+}
+
 function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const result = runGitSync(cwd, args);
+  if (result.error !== undefined || result.status !== 0) {
+    throw new GitCommandError(args, result);
+  }
+  return result.stdout;
 }
 
 function gitTry(cwd: string, args: string[]): string | null {

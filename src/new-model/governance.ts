@@ -2,12 +2,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { parse as parseYaml } from "yaml";
 import type { ProjectRoot } from "../foundation/root.js";
 import { ConfigUnreadableError, loadConfig } from "../foundation/config.js";
 import { ensureWithin } from "../foundation/io.js";
 import { loadModel } from "../foundation/yaml.js";
+import { runGitSync } from "../git/runner.js";
 import { VersionMetaSchema } from "../doc-model/schemas.js";
 import {
   ChunkParseError, isLegalChunkId, parseFile, type Chunk, type ParsedFile,
@@ -369,11 +369,12 @@ export function evaluateGovernance(root: ProjectRoot, version?: string | null): 
     }
   }
   if (policy.artifact_scopes.length > 0) {
-    const tracked = spawnSync("git", ["ls-files", "-z", "--"], {
-      cwd: root.cwd, encoding: "utf8", windowsHide: true,
-    });
-    if (tracked.error || tracked.status !== 0 || typeof tracked.stdout !== "string") {
-      throw new GovernanceError("GOVERNANCE_IO_ERROR", `Git 跟踪文件枚举失败：${String(tracked.error ?? tracked.stderr)}`);
+    const tracked = runGitSync(root.cwd, ["ls-files", "-z", "--"]);
+    if (tracked.error !== undefined || tracked.status !== 0) {
+      throw new GovernanceError(
+        "GOVERNANCE_IO_ERROR",
+        `Git 跟踪文件枚举失败：${tracked.error?.message ?? tracked.stderr}`,
+      );
     }
     for (const file of new Set(tracked.stdout.split("\0").filter(Boolean))) {
       let identity: string;

@@ -8,10 +8,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawnSync } from "node:child_process";
 import { atomicWriteText } from "../foundation/io.js";
 import { reportProgress } from "../foundation/progress.js";
 import type { ProjectRoot } from "../foundation/root.js";
+import { runGit } from "../git/runner.js";
+import type { GitOptions, GitResult } from "../git/types.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import { combinedView, SpecGraphStore } from "../specgraph/graph-model.js";
 import { validateInvariants } from "../new-model/validator.js";
@@ -89,12 +90,6 @@ interface CloneState {
   hostGitCreated: boolean;
 }
 
-interface GitResult {
-  stdout: string;
-  stderr: string;
-  status: number;
-}
-
 const STATE_FILE = "ait-clone-state.json";
 const PHASES: readonly ClonePhase[] = [
   "docs-cloned",
@@ -117,28 +112,6 @@ function cloneError(code: CloneErrorCode, phase: string, detail: string, cause?:
   };
   const label = labels[phase];
   return new CloneError(code, `${label === undefined ? `${phase} ` : label}失败：${detail}`, cause === undefined ? undefined : { cause });
-}
-
-function sanitizedEnvironment(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  const redirecting = new Set([
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-  ]);
-  for (const key of Object.keys(env)) {
-    if (redirecting.has(key.toUpperCase()) || /^GIT_CONFIG_(KEY|VALUE)_\d+$/i.test(key)) delete env[key];
-  }
-  env.GIT_TERMINAL_PROMPT = "0";
-  return env;
 }
 
 function redactGitText(value: string): string {
@@ -171,41 +144,35 @@ function operationRepository(cwd: string, args: readonly string[], repositoryUrl
   return path.basename(cwd).toLowerCase() === "project-docs" ? repositoryUrls[0] : repositoryUrls.at(-1);
 }
 
-function git(
+async function git(
   cwd: string,
   args: readonly string[],
   phase: string,
   repositoryUrls: readonly string[],
-  options: { allowFailure?: boolean } = {},
-): GitResult {
-  const hooksPath = process.platform === "win32" ? "NUL" : "/dev/null";
-  const result = spawnSync("git", ["-c", `core.hooksPath=${hooksPath}`, "-c", "submodule.recurse=false", ...args], {
-    cwd,
-    env: sanitizedEnvironment(),
-    encoding: "utf8",
-    input: "",
-    stdio: ["pipe", "pipe", "pipe"],
-    shell: false,
-    windowsHide: true,
-    maxBuffer: 32 * 1024 * 1024,
+  options: { allowFailure?: boolean; remote?: GitOptions["remote"]; config?: string[] } = {},
+): Promise<GitResult> {
+  const result = await runGit(cwd, args, {
+    ...(options.remote === undefined ? {} : { remote: options.remote }),
+    ...(options.config === undefined ? {} : { config: options.config }),
   });
-  const status = result.status ?? -1;
-  const stdout = result.stdout ?? "";
-  const stderr = result.stderr ?? "";
+  if (result.error?.code?.startsWith("GIT_") === true) {
+    reportProgress("git", "failed");
+    throw Object.assign(new Error(result.error.message), { code: result.error.code });
+  }
   if (result.error !== undefined && !options.allowFailure) {
     reportProgress("git", "failed");
     const target = operationRepository(cwd, args, repositoryUrls);
     const context = `工作目录：${cwd}${target === undefined ? "" : `；仓库：${redactGitText(target)}`}`;
     throw cloneError("CLONE_GIT_FAILED", phase, `${redactGitText(result.error.message)}；${context}`, result.error);
   }
-  if (status !== 0 && !options.allowFailure) {
+  if (result.status !== 0 && !options.allowFailure) {
     reportProgress("git", "failed");
     const target = operationRepository(cwd, args, repositoryUrls);
-    const detail = redactGitText(stderr || stdout || `git 退出码 ${status}`);
+    const detail = redactGitText(result.stderr || result.stdout || `git 退出码 ${result.status ?? -1}`);
     const context = `工作目录：${cwd}${target === undefined ? "" : `；仓库：${redactGitText(target)}`}`;
     throw cloneError("CLONE_GIT_FAILED", phase, `${detail}；${context}`);
   }
-  return { stdout, stderr, status };
+  return result;
 }
 
 function samePath(left: string, right: string): boolean {
@@ -383,24 +350,24 @@ function readState(docsDirectory: string): CloneState {
   return state as CloneState;
 }
 
-function currentBranch(cwd: string, urls: readonly string[]): string {
-  const result = git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], "inspect branch", urls, { allowFailure: true });
+async function currentBranch(cwd: string, urls: readonly string[]): Promise<string> {
+  const result = await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], "inspect branch", urls, { allowFailure: true });
   if (result.status !== 0 || result.stdout.trim() === "") {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect", `仓库未处于本地分支：${cwd}`);
   }
   return result.stdout.trim();
 }
 
-function commitOf(cwd: string, ref: string, urls: readonly string[]): string {
-  const result = git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`], "inspect commit", urls, { allowFailure: true });
+async function commitOf(cwd: string, ref: string, urls: readonly string[]): Promise<string> {
+  const result = await git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`], "inspect commit", urls, { allowFailure: true });
   if (result.status !== 0) {
     throw cloneError("CLONE_BRANCH_NOT_FOUND", "resolve branch", `分支不存在或未指向提交：${ref}`);
   }
   return result.stdout.trim();
 }
 
-function originOf(cwd: string, urls: readonly string[]): string {
-  const result = git(cwd, ["config", "--local", "--get-all", "remote.origin.url"], "inspect origin", urls, { allowFailure: true });
+async function originOf(cwd: string, urls: readonly string[]): Promise<string> {
+  const result = await git(cwd, ["config", "--local", "--get-all", "remote.origin.url"], "inspect origin", urls, { allowFailure: true });
   const values = result.stdout.split(/\r?\n/).filter((value) => value.length > 0);
   if (result.status !== 0 || values.length === 0) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect", `仓库缺少 origin：${cwd}`);
@@ -415,22 +382,22 @@ function originOf(cwd: string, urls: readonly string[]): string {
   }
 }
 
-function assertRepositoryRoot(cwd: string, urls: readonly string[]): void {
-  const result = git(cwd, ["rev-parse", "--show-toplevel"], "inspect root", urls, { allowFailure: true });
+async function assertRepositoryRoot(cwd: string, urls: readonly string[]): Promise<void> {
+  const result = await git(cwd, ["rev-parse", "--show-toplevel"], "inspect root", urls, { allowFailure: true });
   if (result.status !== 0 || !samePath(result.stdout.trim(), cwd)) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect", `Git 根不是预期目录：${cwd}`);
   }
 }
 
-function assertClean(cwd: string, label: string, urls: readonly string[]): void {
-  const status = git(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], `inspect ${label}`, urls);
+async function assertClean(cwd: string, label: string, urls: readonly string[]): Promise<void> {
+  const status = await git(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], `inspect ${label}`, urls);
   if (status.stdout.length !== 0) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "resume", `${label} 工作区存在修改，拒绝覆盖：${cwd}`);
   }
 }
 
-function assertOrigin(cwd: string, expected: string, urls: readonly string[]): void {
-  const actual = originOf(cwd, urls);
+async function assertOrigin(cwd: string, expected: string, urls: readonly string[]): Promise<void> {
+  const actual = await originOf(cwd, urls);
   if (canonicalRepositoryUrl(actual) !== canonicalRepositoryUrl(expected)) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "resume", `origin 与恢复记录不一致：${cwd}`);
   }
@@ -445,8 +412,10 @@ function appendInfoExclude(gitDirectory: string, rule: string): void {
   atomicWriteText(file, `${prefix}${rule}\n`);
 }
 
-function defaultRemoteBranch(cwd: string, urls: readonly string[]): string {
-  const result = git(cwd, ["ls-remote", "--symref", "origin", "HEAD"], "resolve default branch", urls);
+async function defaultRemoteBranch(cwd: string, hostUrl: string, urls: readonly string[]): Promise<string> {
+  const result = await git(cwd, ["ls-remote", "--symref", "origin", "HEAD"], "resolve default branch", urls, {
+    remote: { url: hostUrl, operation: "read" },
+  });
   const match = /^ref:\s+refs\/heads\/(.+)\s+HEAD$/m.exec(result.stdout);
   if (match?.[1] === undefined) {
     throw cloneError("CLONE_BRANCH_NOT_FOUND", "resolve default branch", "远端 HEAD 未声明默认分支");
@@ -454,8 +423,8 @@ function defaultRemoteBranch(cwd: string, urls: readonly string[]): string {
   return validateBranchName(match[1]);
 }
 
-function assertNoDocsPathInHost(cwd: string, remoteRef: string, urls: readonly string[]): void {
-  const tree = git(cwd, ["ls-tree", "-r", "-z", "--full-tree", remoteRef], "inspect host tree", urls);
+async function assertNoDocsPathInHost(cwd: string, remoteRef: string, urls: readonly string[]): Promise<void> {
+  const tree = await git(cwd, ["ls-tree", "-r", "-z", "--full-tree", remoteRef], "inspect host tree", urls);
   for (const record of tree.stdout.split("\0")) {
     const tab = record.indexOf("\t");
     if (tab < 0) continue;
@@ -467,24 +436,24 @@ function assertNoDocsPathInHost(cwd: string, remoteRef: string, urls: readonly s
   }
 }
 
-function assertUpstream(cwd: string, branch: string, urls: readonly string[]): void {
-  const upstream = git(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], "inspect upstream", urls, { allowFailure: true });
+async function assertUpstream(cwd: string, branch: string, urls: readonly string[]): Promise<void> {
+  const upstream = await git(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], "inspect upstream", urls, { allowFailure: true });
   if (upstream.status !== 0 || upstream.stdout.trim() !== `origin/${branch}`) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect", `分支 ${branch} 未跟踪 origin/${branch}`);
   }
 }
 
-function checkoutHostBranch(cwd: string, branch: string, urls: readonly string[]): void {
+async function checkoutHostBranch(cwd: string, branch: string, urls: readonly string[]): Promise<void> {
   const remoteRef = `refs/remotes/origin/${branch}`;
-  const remoteCommit = commitOf(cwd, remoteRef, urls);
-  assertNoDocsPathInHost(cwd, remoteRef, urls);
-  const existing = git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], "inspect local branch", urls, { allowFailure: true });
+  const remoteCommit = await commitOf(cwd, remoteRef, urls);
+  await assertNoDocsPathInHost(cwd, remoteRef, urls);
+  const existing = await git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], "inspect local branch", urls, { allowFailure: true });
   if (existing.status === 0) {
-    const localCommit = commitOf(cwd, `refs/heads/${branch}`, urls);
+    const localCommit = await commitOf(cwd, `refs/heads/${branch}`, urls);
     if (localCommit !== remoteCommit) {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "checkout host", `既有本地分支 ${branch} 与远端提交不一致`);
     }
-    const checkout = git(cwd, ["checkout", "--no-overwrite-ignore", branch], "checkout host", urls, { allowFailure: true });
+    const checkout = await git(cwd, ["checkout", "--no-overwrite-ignore", branch], "checkout host", urls, { allowFailure: true });
     if (checkout.status !== 0) {
       const target = operationRepository(cwd, [], urls);
       throw cloneError(
@@ -494,10 +463,10 @@ function checkoutHostBranch(cwd: string, branch: string, urls: readonly string[]
       );
     }
   } else {
-    git(cwd, ["checkout", "--no-overwrite-ignore", "--track", "-b", branch, `origin/${branch}`], "checkout host", urls);
+    await git(cwd, ["checkout", "--no-overwrite-ignore", "--track", "-b", branch, `origin/${branch}`], "checkout host", urls);
   }
-  assertUpstream(cwd, branch, urls);
-  if (commitOf(cwd, "HEAD", urls) !== remoteCommit) {
+  await assertUpstream(cwd, branch, urls);
+  if (await commitOf(cwd, "HEAD", urls) !== remoteCommit) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "checkout host", `检出后的 HEAD 与 origin/${branch} 不一致`);
   }
 }
@@ -536,8 +505,8 @@ function validateProject(directory: string): void {
   }
 }
 
-function assertLocalWrapper(cwd: string, urls: readonly string[]): void {
-  const tracked = git(cwd, ["ls-files", "-z", "--", ".ait"], "inspect local wrapper", urls);
+async function assertLocalWrapper(cwd: string, urls: readonly string[]): Promise<void> {
+  const tracked = await git(cwd, ["ls-files", "-z", "--", ".ait"], "inspect local wrapper", urls);
   if (tracked.stdout.length > 0) {
     throw cloneError("CLONE_PATH_CONFLICT", "validate project", "文档仓跟踪了 .ait 路径，不能用本机入口覆盖共享文件");
   }
@@ -552,7 +521,7 @@ function phaseAtLeast(state: CloneState, phase: ClonePhase): boolean {
 }
 
 /** Restore the docs and host repositories into an empty final project root. */
-export function cloneProject(cwd: string, input: CloneInput): CloneResult {
+export async function cloneProject(cwd: string, input: CloneInput): Promise<CloneResult> {
   reportProgress("validate", "started");
   const directory = path.resolve(cwd);
   const docsDirectory = path.join(directory, "project-docs");
@@ -577,17 +546,17 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
   let state: CloneState;
 
   if (isFresh) {
-    const ancestor = git(directory, ["rev-parse", "--show-toplevel"], "inspect ancestor", knownUrls, { allowFailure: true });
+    const ancestor = await git(directory, ["rev-parse", "--show-toplevel"], "inspect ancestor", knownUrls, { allowFailure: true });
     if (ancestor.status === 0) {
       throw cloneError("CLONE_PATH_CONFLICT", "validate", `目标位于既有 Git 工作树内：${ancestor.stdout.trim()}`);
     }
     if (requestedDocsBranch !== null) {
-      const branchProbe = git(
+      const branchProbe = await git(
         directory,
         ["ls-remote", "--exit-code", "--heads", "--", docsUrl, `refs/heads/${requestedDocsBranch}`],
         "resolve docs branch",
         knownUrls,
-        { allowFailure: true },
+        { allowFailure: true, remote: { url: docsUrl, operation: "read" } },
       );
       if (branchProbe.status === 2) {
         throw cloneError("CLONE_BRANCH_NOT_FOUND", "resolve docs branch", `文档分支不存在：${requestedDocsBranch}`);
@@ -605,7 +574,11 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
       const args = ["clone", "--no-recurse-submodules"];
       if (requestedDocsBranch !== null) args.push("--branch", requestedDocsBranch);
       args.push("--", docsUrl, ".");
-      git(docsDirectory, args, "clone docs", knownUrls);
+      const hooksPath = process.platform === "win32" ? "NUL" : "/dev/null";
+      await git(docsDirectory, args, "clone docs", knownUrls, {
+        config: [`core.hooksPath=${hooksPath}`, "submodule.recurse=false"],
+        remote: { url: docsUrl, operation: "read" },
+      });
     } catch (error) {
       // This exact directory was created by this invocation and has no valid
       // recovery record, so removing the partial clone cannot touch user data.
@@ -621,14 +594,14 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
     assertNotLink(docsGitDirectory, "docs .git");
     assertManagedPaths(directory, false);
     assertRealGitDirectory(docsGitDirectory, "docs .git");
-    assertRepositoryRoot(docsDirectory, knownUrls);
-    assertOrigin(docsDirectory, docsUrl, knownUrls);
-    const docsBranch = currentBranch(docsDirectory, knownUrls);
+    await assertRepositoryRoot(docsDirectory, knownUrls);
+    await assertOrigin(docsDirectory, docsUrl, knownUrls);
+    const docsBranch = await currentBranch(docsDirectory, knownUrls);
     if (requestedDocsBranch !== null && docsBranch !== requestedDocsBranch) {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "clone docs", `实际文档分支 ${docsBranch} 与请求不一致`);
     }
-    assertUpstream(docsDirectory, docsBranch, knownUrls);
-    assertClean(docsDirectory, "文档仓", knownUrls);
+    await assertUpstream(docsDirectory, docsBranch, knownUrls);
+    await assertClean(docsDirectory, "文档仓", knownUrls);
     state = {
       schemaVersion: 1,
       signature: `${Date.now().toString(36)}-${process.pid.toString(36)}-${Math.random().toString(36).slice(2)}`,
@@ -637,7 +610,7 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
       docsUrl: canonicalRepositoryUrl(docsUrl),
       requestedDocsBranch,
       docsBranch,
-      docsCommit: commitOf(docsDirectory, "HEAD", knownUrls),
+      docsCommit: await commitOf(docsDirectory, "HEAD", knownUrls),
       requestedHostUrl: hostOverride === null ? null : canonicalRepositoryUrl(hostOverride),
       requestedHostBranch,
       hostUrl: null,
@@ -665,13 +638,13 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
     ) {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "resume", "本次参数与恢复记录不一致");
     }
-    assertRepositoryRoot(docsDirectory, knownUrls);
-    assertOrigin(docsDirectory, docsUrl, knownUrls);
-    if (currentBranch(docsDirectory, knownUrls) !== state.docsBranch || commitOf(docsDirectory, "HEAD", knownUrls) !== state.docsCommit) {
+    await assertRepositoryRoot(docsDirectory, knownUrls);
+    await assertOrigin(docsDirectory, docsUrl, knownUrls);
+    if (await currentBranch(docsDirectory, knownUrls) !== state.docsBranch || await commitOf(docsDirectory, "HEAD", knownUrls) !== state.docsCommit) {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "resume", "文档仓分支或提交已变化");
     }
-    assertUpstream(docsDirectory, state.docsBranch, knownUrls);
-    assertClean(docsDirectory, "文档仓", knownUrls);
+    await assertUpstream(docsDirectory, state.docsBranch, knownUrls);
+    await assertClean(docsDirectory, "文档仓", knownUrls);
     if (!phaseAtLeast(state, "host-checked-out")) {
       assertPreCheckoutRootContents(directory, state.hostGitCreated);
     }
@@ -716,19 +689,19 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "init host", `存在未获恢复记录授权的 .git：${hostGitDirectory}`);
     }
     if (!fs.existsSync(hostGitDirectory)) {
-      git(directory, ["init"], "init host", knownUrls);
+      await git(directory, ["init"], "init host", knownUrls);
       state.hostGitCreated = true;
       writeState(docsDirectory, state);
     }
-    assertRepositoryRoot(directory, knownUrls);
+    await assertRepositoryRoot(directory, knownUrls);
     try {
-      const existingOrigin = git(directory, ["config", "--local", "--get-all", "remote.origin.url"], "inspect host origin", knownUrls, { allowFailure: true });
+      const existingOrigin = await git(directory, ["config", "--local", "--get-all", "remote.origin.url"], "inspect host origin", knownUrls, { allowFailure: true });
       if (existingOrigin.status === 0) {
-        if (canonicalRepositoryUrl(originOf(directory, knownUrls)) !== canonicalHost) {
+        if (canonicalRepositoryUrl(await originOf(directory, knownUrls)) !== canonicalHost) {
           throw cloneError("CLONE_REPOSITORY_MISMATCH", "init host", "既有 origin 与恢复记录不一致");
         }
       } else {
-        git(directory, ["remote", "add", "origin", hostUrl], "add host origin", knownUrls);
+        await git(directory, ["remote", "add", "origin", hostUrl], "add host origin", knownUrls);
       }
       appendInfoExclude(hostGitDirectory, "/project-docs/");
       appendInfoExclude(docsGitDirectory, "/.ait/");
@@ -742,9 +715,9 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
   }
 
   assertManagedPaths(directory, true);
-  assertRepositoryRoot(directory, knownUrls);
-  assertOrigin(directory, hostUrl, knownUrls);
-  if (resumed) assertClean(directory, "代码仓", knownUrls);
+  await assertRepositoryRoot(directory, knownUrls);
+  await assertOrigin(directory, hostUrl, knownUrls);
+  if (resumed) await assertClean(directory, "代码仓", knownUrls);
   if (!wasComplete) {
     appendInfoExclude(hostGitDirectory, "/project-docs/");
     appendInfoExclude(docsGitDirectory, "/.ait/");
@@ -752,16 +725,17 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
 
   let selectedHostBranch = state.hostBranch ?? hostBranch;
   if (!phaseAtLeast(state, "host-fetched")) {
-    if (selectedHostBranch === null) selectedHostBranch = defaultRemoteBranch(directory, knownUrls);
+    if (selectedHostBranch === null) selectedHostBranch = await defaultRemoteBranch(directory, hostUrl, knownUrls);
     state.hostBranch = selectedHostBranch;
     writeState(docsDirectory, state);
-    git(
+    await git(
       directory,
       ["fetch", "--no-recurse-submodules", "origin", "refs/heads/*:refs/remotes/origin/*", "--tags"],
       "fetch host",
       knownUrls,
+      { remote: { url: hostUrl, operation: "read" } },
     );
-    commitOf(directory, `refs/remotes/origin/${selectedHostBranch}`, knownUrls);
+    await commitOf(directory, `refs/remotes/origin/${selectedHostBranch}`, knownUrls);
     state.phase = "host-fetched";
     writeState(docsDirectory, state);
   }
@@ -770,21 +744,21 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
   }
 
   if (!phaseAtLeast(state, "host-checked-out")) {
-    checkoutHostBranch(directory, selectedHostBranch, knownUrls);
+    await checkoutHostBranch(directory, selectedHostBranch, knownUrls);
     state.phase = "host-checked-out";
     writeState(docsDirectory, state);
   } else {
-    if (currentBranch(directory, knownUrls) !== selectedHostBranch) {
+    if (await currentBranch(directory, knownUrls) !== selectedHostBranch) {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "resume", "代码仓当前分支与恢复记录不一致");
     }
-    assertUpstream(directory, selectedHostBranch, knownUrls);
+    await assertUpstream(directory, selectedHostBranch, knownUrls);
   }
 
   reportProgress("git", "completed");
   reportProgress("persist", "started");
 
   assertManagedPaths(directory, true);
-  assertLocalWrapper(docsDirectory, knownUrls);
+  await assertLocalWrapper(docsDirectory, knownUrls);
   if (!wasComplete) ensureCloneSkeleton(directory);
   validateProject(directory);
   if (!wasComplete) refreshWrapper(directory);
@@ -792,30 +766,30 @@ export function cloneProject(cwd: string, input: CloneInput): CloneResult {
   if (!checked.ok) {
     throw cloneError("CLONE_PROJECT_INVALID", "validate project", `项目检查未通过：${checked.missing.join(", ")}`);
   }
-  assertClean(docsDirectory, "文档仓", knownUrls);
-  assertClean(directory, "代码仓", knownUrls);
+  await assertClean(docsDirectory, "文档仓", knownUrls);
+  await assertClean(directory, "代码仓", knownUrls);
 
   if (!wasComplete) {
     state.phase = "complete";
     writeState(docsDirectory, state);
   }
   reportProgress("persist", "completed");
-  const docsBranch = currentBranch(docsDirectory, knownUrls);
-  const finalHostBranch = currentBranch(directory, knownUrls);
+  const docsBranch = await currentBranch(docsDirectory, knownUrls);
+  const finalHostBranch = await currentBranch(directory, knownUrls);
   return {
     directory,
     resumed,
     host: {
       path: directory,
-      url: originOf(directory, knownUrls),
+      url: await originOf(directory, knownUrls),
       branch: finalHostBranch,
-      commit: commitOf(directory, "HEAD", knownUrls),
+      commit: await commitOf(directory, "HEAD", knownUrls),
     },
     docs: {
       path: docsDirectory,
-      url: originOf(docsDirectory, knownUrls),
+      url: await originOf(docsDirectory, knownUrls),
       branch: docsBranch,
-      commit: commitOf(docsDirectory, "HEAD", knownUrls),
+      commit: await commitOf(docsDirectory, "HEAD", knownUrls),
     },
     wrapper: wrapperPath(directory),
     warnings,

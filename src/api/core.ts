@@ -3,6 +3,11 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { isProxy } from "node:util/types";
 import { Worker } from "node:worker_threads";
+import type {
+  GitCredentialHandler,
+  GitCredentialRequest,
+  GitCredentialResponse,
+} from "../git/types.js";
 import { evaluateWriteGuard } from "../orchestration/guard-decisions.js";
 import type { ApiResult, CoreApi, CoreApiOptions, CoreProgressEvent } from "./types.js";
 
@@ -122,7 +127,7 @@ function failure(error: unknown): Failure {
 // All clients in this module share the queue and callback context. No project
 // lookup, filesystem access or worker startup happens while creating a client.
 const writes = new Map<string, Promise<void>>();
-const progressContext = new AsyncLocalStorage<boolean>();
+const callbackContext = new AsyncLocalStorage<boolean>();
 
 function serialize(cwd: string, work: () => Promise<ApiResult<object>>): Promise<ApiResult<object>> {
   const normalized = path.normalize(cwd);
@@ -164,7 +169,7 @@ function isProgress(value: unknown, operation: string, operationId: string): val
 
 function notify(listener: CoreApiOptions["onProgress"], event: CoreProgressEvent): void {
   if (listener === undefined) return;
-  progressContext.run(true, () => {
+  callbackContext.run(true, () => {
     try {
       // Void callbacks may still be async at runtime. Observe their rejection
       // without delaying the operation or letting presentation affect its result.
@@ -176,18 +181,64 @@ function notify(listener: CoreApiOptions["onProgress"], event: CoreProgressEvent
   });
 }
 
+const credentialReasons = new Set(["missing", "rejected", "denied", "unknown"]);
+
+function isCredentialRequest(value: unknown): value is GitCredentialRequest {
+  if (!plainObject(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.some((key) => !["url", "operation", "reason", "username", "attempt", "canStore"].includes(key))
+    || !["url", "operation", "reason", "attempt", "canStore"].every((key) => Object.hasOwn(value, key))) {
+    return false;
+  }
+  return typeof value.url === "string" && value.url.trim().length > 0
+    && (value.operation === "read" || value.operation === "write")
+    && typeof value.reason === "string" && credentialReasons.has(value.reason)
+    && (value.username === undefined || credentialField(value.username))
+    && Number.isSafeInteger(value.attempt) && (value.attempt as number) >= 1
+    && typeof value.canStore === "boolean";
+}
+
+function credentialField(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && !/[\r\n\0]/u.test(value);
+}
+
+function credentialResponse(value: unknown): GitCredentialResponse | null {
+  if (!plainObject(value)) return null;
+  let entries: Array<[string, unknown]>;
+  try {
+    entries = dataEntries(value);
+  } catch {
+    return null;
+  }
+  if (entries.length !== 2 || entries.some(([key]) => key !== "username" && key !== "password")) return null;
+  const response = Object.fromEntries(entries) as Record<string, unknown>;
+  if (!credentialField(response.username) || !credentialField(response.password)) return null;
+  return { username: response.username, password: response.password };
+}
+
+const credentialCallbackFailed = "Git credential callback failed";
+const credentialCallbackInvalid = "Git credential callback returned an invalid response";
+const credentialCallbackTimedOut = "Git credential callback timed out";
+const credentialTimeoutMs = 120_000;
+
 function runWorker(
   cwd: string,
   operation: Operation,
   input: unknown,
   listener: CoreApiOptions["onProgress"],
+  credentialHandler: GitCredentialHandler | undefined,
+  gitUsername: string | undefined,
 ): Promise<ApiResult<object>> {
   return new Promise((resolve) => {
     let worker: Worker;
     const operationId = randomUUID();
     try {
       worker = new Worker(workerUrl(), {
-        workerData: { cwd, operation, input, operationId },
+        workerData: {
+          cwd, operation, input, operationId,
+          credentialEnabled: credentialHandler !== undefined,
+          ...(gitUsername === undefined ? {} : { gitUsername }),
+        },
         // The entry is compiled JS; host eval/TS-loader flags are not required.
         execArgv: [], stdout: true, stderr: true,
       });
@@ -197,9 +248,17 @@ function runWorker(
     }
     let pending: ApiResult<object> | undefined;
     let settled = false;
+    const credentialRequests = new Set<string>();
+    const credentialTimers = new Map<string, NodeJS.Timeout>();
+    const clearCredentialRequests = (): void => {
+      for (const timer of credentialTimers.values()) clearTimeout(timer);
+      credentialTimers.clear();
+      credentialRequests.clear();
+    };
     const finish = (result: ApiResult<object>): void => {
       if (settled) return;
       settled = true;
+      clearCredentialRequests();
       worker.off("message", onMessage);
       worker.off("messageerror", onError);
       worker.off("error", onError);
@@ -224,11 +283,59 @@ function runWorker(
     const onExit = (code: number): void => finish(pending ?? {
       ok: false, code: "INTERNAL_ERROR", error: `Worker 在返回结果前退出（exitCode=${code}）`,
     });
+    const respondToCredential = (requestId: string, request: GitCredentialRequest): void => {
+      if (credentialHandler === undefined || credentialRequests.has(requestId)) {
+        complete({ ok: false, code: "INTERNAL_ERROR", error: "Worker 返回了无效认证请求" });
+        return;
+      }
+      credentialRequests.add(requestId);
+      let callbackSettled = false;
+      const send = (response: GitCredentialResponse | null, error?: string): void => {
+        if (callbackSettled) return;
+        callbackSettled = true;
+        const timer = credentialTimers.get(requestId);
+        if (timer !== undefined) clearTimeout(timer);
+        credentialTimers.delete(requestId);
+        if (settled || pending !== undefined) return;
+        try {
+          worker.postMessage({
+            kind: "credential-response", requestId, response,
+            ...(error === undefined ? {} : { error }),
+          });
+        } catch (postError) {
+          complete(failure(postError));
+        }
+      };
+      credentialTimers.set(requestId, setTimeout(() => {
+        send(null, credentialCallbackTimedOut);
+      }, credentialTimeoutMs));
+      void callbackContext.run(true, async () => {
+        try {
+          const response = await credentialHandler(request);
+          if (response === null) {
+            send(null);
+            return;
+          }
+          const snapshot = credentialResponse(response);
+          if (snapshot === null) {
+            send(null, credentialCallbackInvalid);
+            return;
+          }
+          send(snapshot);
+        } catch {
+          send(null, credentialCallbackFailed);
+        }
+      });
+    };
     const onMessage = (message: unknown): void => {
       if (pending !== undefined || settled) return;
       if (isRecord(message) && message.kind === "progress"
         && isProgress(message.event, operation, operationId)) {
         notify(listener, message.event);
+      } else if (isRecord(message) && Object.keys(message).length === 3 && message.kind === "credential"
+        && typeof message.requestId === "string" && message.requestId.length > 0
+        && isCredentialRequest(message.request)) {
+        respondToCredential(message.requestId, message.request);
       } else if (isRecord(message) && message.kind === "result" && isResult(message.result)) {
         complete(message.result);
       } else {
@@ -247,21 +354,31 @@ function runWorker(
 
 /** Create an inert client bound to the caller's current working directory. */
 export function createCoreApi(options?: CoreApiOptions): CoreApi {
-  const settings = localInput(Array.from(arguments), ["onProgress"], true);
+  const settings = localInput(Array.from(arguments), ["onProgress", "onCredential", "gitUsername"], true);
   if (settings.onProgress !== undefined && typeof settings.onProgress !== "function") {
     throw new UsageError("参数非法：onProgress");
   }
+  if (settings.onCredential !== undefined && typeof settings.onCredential !== "function") {
+    throw new UsageError("参数非法：onCredential");
+  }
+  if (settings.gitUsername !== undefined && !credentialField(settings.gitUsername)) {
+    throw new UsageError("参数非法：gitUsername");
+  }
   const listener = settings.onProgress as CoreApiOptions["onProgress"];
+  const credentialHandler = settings.onCredential as GitCredentialHandler | undefined;
+  const gitUsername = settings.gitUsername as string | undefined;
   const cwd = process.cwd();
 
   const invoke = async (operation: Operation, args: unknown[]): Promise<ApiResult<object>> => {
     try {
       const input = snapshotArgument(args);
       const writing = isWrite(operation, input);
-      if (writing && progressContext.getStore() === true) {
-        throw new UsageError("进度回调不能重入写操作");
+      if (writing && callbackContext.getStore() === true) {
+        throw new UsageError("回调不能重入写操作");
       }
-      const work = (): Promise<ApiResult<object>> => runWorker(cwd, operation, input, listener);
+      const work = (): Promise<ApiResult<object>> => runWorker(
+        cwd, operation, input, listener, credentialHandler, gitUsername,
+      );
       return await (writing ? serialize(cwd, work) : work());
     } catch (error) {
       return failure(error);

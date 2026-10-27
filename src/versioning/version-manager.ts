@@ -70,6 +70,8 @@ import {
 import { scanContentRelations, scanPrdRequirementContract, validateInvariants } from "../new-model/validator.js";
 import { evaluateGovernance, governancePolicyFingerprint, type GovernanceFinding } from "../new-model/governance.js";
 import { generationFingerprint, verifyGenerationReceipts } from "../orchestration/generation-receipts.js";
+import { runGitSync } from "../git/runner.js";
+import type { GitResult } from "../git/types.js";
 
 // ---------------------------------------------------------------------------
 // 公开类型
@@ -1480,7 +1482,7 @@ export class VersionManager {
       const detail =
         typeof res.stderr === "string" && res.stderr.trim() !== ""
           ? res.stderr.trim()
-          : errorMessage(res.error ?? "non-zero exit");
+          : res.error?.message ?? "non-zero exit";
       throw new VersionManagerError(
         "GIT_FAILED",
         `git ${args.join(" ")} 失败（cwd=${cwd}，exit=${res.status ?? "?"}）：${detail}`,
@@ -1499,18 +1501,14 @@ export class VersionManager {
     return typeof res.stdout === "string" ? res.stdout.trim() : "";
   }
 
-  /** spawnSync 封装：stdin=ignore、stdout/stderr=pipe、utf-8；启动异常不抛，经 res.error 呈现。 */
+  /** 统一 Git runner 封装；启动异常不抛，经 GitResult.error 呈现。 */
   private spawnGit(
     cwd: string,
     args: string[],
-  ): ReturnType<typeof spawnSync> {
+  ): GitResult {
     reportProgress("git", "started");
     try {
-      const result = spawnSync("git", args, {
-        cwd,
-        encoding: "utf-8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const result = runGitSync(cwd, args);
       reportProgress("git", result.error === undefined && result.status === 0 ? "completed" : "failed");
       return result;
     } catch (error) {

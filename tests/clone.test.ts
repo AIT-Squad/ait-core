@@ -15,17 +15,26 @@ import { cloneProject } from "../src/init/clone-manager.js";
 import { validateRepositoryUrl } from "../src/init/repository-config.js";
 
 const diagnosticStub = vi.hoisted(() => ({ stderr: null as string | null, calls: [] as string[][] }));
-vi.mock("node:child_process", async (importOriginal) => {
-  const original = await importOriginal<typeof import("node:child_process")>();
-  return { ...original, spawnSync: (...args: unknown[]) => {
-    if (diagnosticStub.stderr !== null && args[0] === "git") {
-      const argv = args[1] as string[];
-      diagnosticStub.calls.push([...argv]);
-      const stderr = argv.includes("clone") ? diagnosticStub.stderr : "fatal: not a git repository";
-      return { pid: 0, status: 128, signal: null, stdout: "", stderr, output: [null, "", stderr] };
-    }
-    return Reflect.apply(original.spawnSync, undefined, args);
-  } };
+vi.mock("../src/git/runner.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../src/git/runner.js")>();
+  return {
+    ...original,
+    runGit: async (
+      cwd: string,
+      args: readonly string[],
+      options?: Parameters<typeof original.runGit>[2],
+    ) => {
+      if (diagnosticStub.stderr !== null) {
+        const argv = [...args];
+        diagnosticStub.calls.push([...argv]);
+        const stderr = argv.includes("clone")
+          ? diagnosticStub.stderr
+          : "fatal: not a git repository";
+        return { status: 128, signal: null, stdout: "", stderr };
+      }
+      return original.runGit(cwd, args, options);
+    },
+  };
 });
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -643,12 +652,12 @@ describe("docs-first clone", { timeout: 120_000 }, () => {
     }
   });
 
-  it("keeps raw Git argv separate from display-only credential redaction", () => {
+  it("keeps raw Git argv separate from display-only credential redaction", async () => {
     const cwd = directory("diagnostic-argv");
     const docsUrl = "https://github.com/AIT-Squad/ait-core-project-docs.git";
     diagnosticStub.stderr = `fatal: unable to access '${docsUrl}/': failure\nredirected to https://TOKEN_ONLY@example.invalid/team/repo.git?token=QUERY_SECRET#FRAGMENT_SECRET\nother https://alice:PASSWORD_SECRET@example.invalid/path.git`;
     let caught: unknown;
-    try { cloneProject(cwd, { docsUrl }); } catch (error) { caught = error; }
+    try { await cloneProject(cwd, { docsUrl }); } catch (error) { caught = error; }
     expect(caught).toMatchObject({ code: "CLONE_GIT_FAILED" });
     const message = (caught as Error).message;
     expect(message).toContain(docsUrl);

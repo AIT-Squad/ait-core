@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import type { ProjectRoot } from "../foundation/root.js";
 import { reportProgress } from "../foundation/progress.js";
+import { runGit, runGitSync } from "../git/runner.js";
 import {
   loadAcceptanceCommand,
   writeLocalConfig,
@@ -69,16 +70,42 @@ interface GitOutcome {
   ok: boolean;
   stdout: string;
   stderr: string;
+  errorCode: string | undefined;
 }
 
 function gitIn(dir: string, args: string[]): GitOutcome {
   reportProgress("git", "started");
   try {
-    const r = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+    const r = runGitSync(dir, args);
     const outcome = {
-      ok: !r.error && r.status === 0,
-      stdout: (r.stdout ?? "").trim(),
-      stderr: (r.stderr ?? "").trim(),
+      ok: r.error === undefined && r.status === 0,
+      stdout: r.stdout.trim(),
+      stderr: r.stderr.trim(),
+      errorCode: r.error?.code,
+    };
+    reportProgress("git", outcome.ok ? "completed" : "failed");
+    return outcome;
+  } catch (error) {
+    reportProgress("git", "failed");
+    throw error;
+  }
+}
+
+async function pushGit(
+  dir: string,
+  args: string[],
+  remoteUrl: string,
+): Promise<GitOutcome> {
+  reportProgress("git", "started");
+  try {
+    const r = await runGit(dir, args, {
+      remote: { url: remoteUrl, operation: "write" },
+    });
+    const outcome = {
+      ok: r.error === undefined && r.status === 0,
+      stdout: r.stdout.trim(),
+      stderr: r.stderr.trim(),
+      errorCode: r.error?.code,
     };
     reportProgress("git", outcome.ok ? "completed" : "failed");
     return outcome;
@@ -121,6 +148,60 @@ function aitTags(dir: string): string[] {
   return r.stdout.split("\n").filter(Boolean);
 }
 
+interface PushDestination {
+  remote: string;
+  url: string;
+}
+
+function configValue(dir: string, key: string): string | null {
+  const result = gitIn(dir, ["config", "--get", key]);
+  return result.ok && result.stdout !== "" ? result.stdout : null;
+}
+
+function pushDestination(dir: string): PushDestination | PushResult {
+  const branch = gitIn(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (!branch.ok || branch.stdout === "") {
+    return {
+      status: "failed",
+      detail: "PUSH_NO_UPSTREAM 当前分支无法解析，不自动设置，不静默跳过",
+    };
+  }
+
+  const remote =
+    configValue(dir, `branch.${branch.stdout}.pushRemote`) ??
+    configValue(dir, "remote.pushDefault") ??
+    configValue(dir, `branch.${branch.stdout}.remote`);
+  if (remote === null) {
+    return {
+      status: "failed",
+      detail: "PUSH_NO_REMOTE 当前分支未配置推送远端，不自动创建，不静默跳过",
+    };
+  }
+
+  const urls = gitIn(dir, ["remote", "get-url", "--push", "--all", remote]);
+  if (!urls.ok || urls.stdout === "") {
+    return {
+      status: "failed",
+      detail: `PUSH_NO_REMOTE 推送远端 ${remote} 无有效 push URL，不自动创建，不静默跳过`,
+    };
+  }
+  const pushUrls = urls.stdout.split("\n").filter(Boolean);
+  if (pushUrls.length !== 1) {
+    return {
+      status: "failed",
+      detail: `PUSH_MULTIPLE_URLS 推送远端 ${remote} 配置了 ${pushUrls.length} 个 push URL；为避免部分发布，实际推送前拒绝`,
+    };
+  }
+  return { remote, url: pushUrls[0]! };
+}
+
+function failureDetail(result: GitOutcome): string {
+  const message = result.stderr || result.stdout || "Git 推送失败";
+  return result.errorCode === undefined
+    ? message
+    : `${result.errorCode} ${message}`;
+}
+
 // ---------- 双仓一体发布 ----------
 
 export async function push(
@@ -130,11 +211,11 @@ export async function push(
   const dryRun = opts?.dryRun === true;
 
   // withAitTags：仅文档仓附带 refs/tags/ait/* 锚点标签。
-  const pushRepo = (
+  const pushRepo = async (
     dir: string,
     label: string,
     withAitTags: boolean,
-  ): PushResult => {
+  ): Promise<PushResult> => {
     // 非 git 仓 → not_applicable 并标明。
     if (!gitIn(dir, ["rev-parse", "--is-inside-work-tree"]).ok) {
       return {
@@ -156,6 +237,10 @@ export async function push(
         status: "failed",
         detail: `${label}：PUSH_NO_UPSTREAM 当前分支无上游，不自动设置，不静默跳过`,
       };
+    }
+    const destination = pushDestination(dir);
+    if ("status" in destination) {
+      return { ...destination, detail: `${label}：${destination.detail}` };
     }
     // 有未提交改动 → detail 标明不携带，不阻断。
     const pending = pendingChanges(dir);
@@ -182,32 +267,32 @@ export async function push(
       };
     }
     // 推送当前分支（上游已配置，git push 默认 simple 策略只推当前分支；无强制推送）。
-    const pushBranch = gitIn(dir, ["push"]);
+    const pushBranch = await pushGit(
+      dir,
+      ["push", destination.remote],
+      destination.url,
+    );
     if (!pushBranch.ok) {
       return {
         status: "failed",
-        detail: `${label}：推送当前分支失败：${pushBranch.stderr || pushBranch.stdout}${pendingNote}`,
+        detail: `${label}：推送当前分支失败：${failureDetail(pushBranch)}${pendingNote}`,
       };
     }
     // 文档仓附带锚点标签：显式 refspec 仅推 refs/tags/ait/*（重跑幂等，已存在即 up-to-date）。
     if (withAitTags && tags.length > 0) {
-      const up = gitIn(dir, [
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        "@{u}",
-      ]);
-      const slash = up.stdout.indexOf("/");
-      const remote = slash > 0 ? up.stdout.slice(0, slash) : "origin";
-      const pushTags = gitIn(dir, [
-        "push",
-        remote,
-        "refs/tags/ait/*:refs/tags/ait/*",
-      ]);
+      const pushTags = await pushGit(
+        dir,
+        [
+          "push",
+          destination.remote,
+          "refs/tags/ait/*:refs/tags/ait/*",
+        ],
+        destination.url,
+      );
       if (!pushTags.ok) {
         return {
           status: "failed",
-          detail: `${label}：推送 refs/tags/ait/* 失败：${pushTags.stderr || pushTags.stdout}${pendingNote}`,
+          detail: `${label}：推送 refs/tags/ait/* 失败：${failureDetail(pushTags)}${pendingNote}`,
         };
       }
     }
@@ -220,7 +305,7 @@ export async function push(
   };
 
   // 先宿主后文档；两侧独立判定，任一侧失败不影响另一侧结果，不回滚已成功侧。
-  const host = pushRepo(root.cwd, "宿主仓", false);
-  const docs = pushRepo(root.root, "文档仓", true);
+  const host = await pushRepo(root.cwd, "宿主仓", false);
+  const docs = await pushRepo(root.root, "文档仓", true);
   return { host, docs };
 }

@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文适用于 0.3.1。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文适用于 0.4.0。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -21,9 +21,75 @@ if (result.ok) {
 
 ### `createCoreApi(options?: CoreApiOptions): CoreApi`
 
-`options` 可省略，唯一可选字段为 `onProgress?: (event: CoreProgressEvent) => void`。不接受 `cwd`、`root`、`signal` 或其他选项；工厂参数非法时同步抛出带 `code: "USAGE_ERROR"` 的错误。
+`options` 可省略，支持 `onProgress`、`onCredential` 和 `gitUsername` 三个可选字段：
+
+```ts
+interface CoreApiOptions {
+  onProgress?: (event: CoreProgressEvent) => void;
+  onCredential?: GitCredentialHandler;
+  gitUsername?: string;
+}
+```
+
+不接受 `cwd`、`root`、`signal` 或其他选项；字段类型非法、`gitUsername` 为空白或含 CR/LF/NUL 时，工厂同步抛出带 `code: "USAGE_ERROR"` 的错误。
 
 client 绑定创建时的 `process.cwd()`，调用方应在宿主项目根目录创建它。项目规格位于该目录下的 `project-docs`；无需自行构造内部路径。包根导入和创建 client 均不执行文件读写、不初始化项目。项目结构在需要它的调用中才解析，因此未初始化的目录仍可调用 `project.init()` 或 `project.init({ check: true })`。client 后续不会随外部 `process.chdir()` 改变目标，也不会自行切换进程目录。
+
+### Git 凭据回调与账号提示
+
+远端 Git 子进程始终以非交互方式运行，不会从 Git 子进程读取用户名或密码。纯本地 Git 命令不查询凭据；SSH 地址使用已经配置的 key 或 agent。HTTP(S) 远端先按有效远端 URL 和可选账号提示查询标准 Git `credential.helper`，已有匹配凭据时直接执行，不调用 `onCredential`。公开仓库的读取可先匿名探测，匿名成功时也不调用回调。
+
+```ts
+interface GitCredentialRequest {
+  url: string;
+  operation: "read" | "write";
+  reason: "missing" | "rejected" | "denied" | "unknown";
+  username?: string;
+  attempt: number;
+  canStore: boolean;
+}
+
+interface GitCredentialResponse {
+  username: string;
+  password: string;
+}
+
+type GitCredentialHandler = (
+  request: GitCredentialRequest,
+) => GitCredentialResponse | null | Promise<GitCredentialResponse | null>;
+```
+
+`gitUsername` 是此 client 的账号匹配提示，不是密码，也不会改写仓库 URL。它用于选择同一服务上的明确账号；core 不枚举或自动轮试其他已存账号。回调请求只包含安全 URL、操作类型、原因、账号提示、尝试次数和 `canStore`，不会包含已有密码或令牌。返回的 `username` 和 `password` 必须非空白且不得含 CR/LF/NUL。
+
+```ts
+import { createCoreApi } from "ait-core";
+import type {
+  GitCredentialRequest,
+  GitCredentialResponse,
+} from "ait-core";
+
+interface CredentialUi {
+  prompt(
+    request: GitCredentialRequest,
+  ): Promise<GitCredentialResponse | null>;
+}
+
+export function createAuthenticatedClient(ui: CredentialUi) {
+  return createCoreApi({
+    gitUsername: "alice",
+    async onCredential(request) {
+      // UI 自行隐藏 password；不要记录 response 或放入命令行参数。
+      return ui.prompt(request);
+    },
+  });
+}
+```
+
+`onCredential` 在调用方主线程执行，可以异步显示宿主自己的账号选择或秘密输入界面；Git 工作仍在 worker 中等待响应。每次请求最多等待 120 秒。返回 `null` 表示用户取消并得到 `GIT_AUTH_CANCELLED`。回调抛错或超时会转换为安全的 `GIT_AUTH_REQUIRED`，异常文本不会原样回显，以免泄露秘密。回调执行期间不得重入任何写 API；这种重入返回 `USAGE_ERROR`，避免同项目串行队列死锁。只读 API 可以调用，但不构成原远端操作的原子快照。
+
+新凭据只交给用户已配置的标准 `credential.helper` 保存并再次读取核验。没有可用存储 helper 时返回 `GIT_CREDENTIAL_HELPER_REQUIRED`，不会自动启用明文存储，也不会创建 AIT 自有密码库。AIT 不要求或调用 Git Credential Manager（GCM）；GCM 若恰好是用户配置的标准 helper，可由 Git 自身使用，但不是依赖。无 `onCredential` 时仍会复用已有凭据和匿名读取；确实缺少认证信息则返回 `GIT_AUTH_REQUIRED`，不会弹出 Git 交互提示。
+
+远端错误保留可诊断区分：被拒凭据为 `GIT_AUTH_REJECTED`，明确无权限为 `GIT_REMOTE_ACCESS_DENIED`，404 等无法判断认证还是仓库存在性的情况为 `GIT_REMOTE_ACCESS_UNDETERMINED`，保存后无法读回为 `GIT_CREDENTIAL_STORE_FAILED`。一次已拒凭据最多触发一次受控更新或账号切换；权限不足和原因不明不会自动擦除已有凭据。密码或令牌不会进入业务结果、进度、元数据、仓库 URL 或错误日志。
 
 除同步纯函数 `guard.evaluate` 外，所有分组方法返回 `Promise<ApiResult<T>>`。下文用 `R<T>` 表示这一类型：
 
@@ -501,6 +567,9 @@ export async function implementFeature(
 | `CONTEXT_TOKEN_INVALID`、`CONTEXT_TOKEN_STALE` | 讨论令牌无效或意图/背景变化；重新取得背景并核对写入意图 |
 | `GENERATION_TOKEN_INVALID`、`GENERATION_TOKEN_STALE`、`GENERATION_SPEC_CHANGED` | 生成令牌或规格快照不再匹配；重新准备完整交付并验证制品 |
 | `GENERATION_RECEIPTS_FAILED`、`CONFIRMATION_REQUIRED`、`CONFIRMATION_STALE` | 回执门禁未通过、缺确认计划或计划过期；先用相应只读接口核对事实 |
+| `GIT_AUTH_REQUIRED`、`GIT_AUTH_CANCELLED`、`GIT_AUTH_REJECTED` | 远端需要宿主提供认证、用户取消，或所选凭据被拒；按请求原因决定是否重新提示，不让 Git 子进程交互 |
+| `GIT_REMOTE_ACCESS_DENIED`、`GIT_REMOTE_ACCESS_UNDETERMINED` | 明确权限不足，或无法可靠区分认证问题与仓库不存在；保留已有凭据，不自动删除或盲目重试 |
+| `GIT_CREDENTIAL_HELPER_REQUIRED`、`GIT_CREDENTIAL_STORE_FAILED` | 缺少标准凭据存储 helper，或 approve 后无法按所选账号读回；先修复 Git helper 配置 |
 | `ACCEPTANCE_FAILED`、`GIT_FAILED`、`REVERT_PRECHECK_FAILED`、`REVERT_FAILED`、`MERGE_ROLLBACK` | 验收、提交或恢复未正常完成；检查业务结果与 `version.inspect` 的恢复记录后再决定操作 |
 | `INTERNAL_ERROR` | 未预期异常，保留消息并检查实际状态，不自动重试写操作 |
 

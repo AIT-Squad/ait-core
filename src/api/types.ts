@@ -8,6 +8,7 @@ import type {
 } from "../doc-model/schemas.js";
 import type { InitResult } from "../init/init-manager.js";
 import type { CloneInput, CloneResult } from "../init/clone-manager.js";
+import type { GitCredentialHandler } from "../git/types.js";
 import type {
   RepositoriesResult,
   SetRepositoriesInput,
@@ -46,6 +47,12 @@ export type {
 } from "../doc-model/schemas.js";
 export type { InitResult } from "../init/init-manager.js";
 export type { CloneInput, ClonedRepository, CloneResult } from "../init/clone-manager.js";
+export type {
+  GitAuthenticationOptions,
+  GitCredentialHandler,
+  GitCredentialRequest,
+  GitCredentialResponse,
+} from "../git/types.js";
 export type {
   RepositoriesConfig,
   RepositoriesResult,
@@ -121,6 +128,8 @@ export interface CoreProgressEvent {
 
 export interface CoreApiOptions {
   onProgress?: (event: CoreProgressEvent) => void;
+  onCredential?: GitCredentialHandler;
+  gitUsername?: string;
 }
 
 export type Direction = "in" | "out" | "both";

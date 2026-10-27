@@ -1,17 +1,17 @@
 # CLI 命令参考
 
-本文适用于 `ait-core` 0.3.1，运行环境为 Node.js 22 及以上。CLI 通过同一套公共业务接口执行规格、版本、图查询、交付与回执操作。Node 集成入口见 [Node API 参考](node-api.md)。
+本文适用于 `ait-core` 0.4.0，运行环境为 Node.js 22 及以上，并要求系统已安装 Git。CLI 通过同一套公共业务接口执行规格、版本、图查询、交付与回执操作。Node 集成入口见 [Node API 参考](node-api.md)。
 
 ## 安装与运行目录
 
 本次开发交付使用已构建、打包的本地 tarball，安装后同时提供 `ait` 命令：
 
 ```sh
-npm install --global /absolute/path/ait-core-0.3.1.tgz
+npm install --global /absolute/path/ait-core-0.4.0.tgz
 ait init --name demo
 ```
 
-本页不表示 0.3.1 已发布到公开 registry。只有目标版本已经发布到所配置的 registry 时，才可按包名安装：
+本页不表示 0.4.0 已发布到公开 registry。只有目标版本已经发布到所配置的 registry 时，才可按包名安装：
 
 ```sh
 npm install --global ait-core
@@ -60,13 +60,15 @@ npm install --global ait-core
 {"ok":true,"data":{"ran":true,"passed":false,"exitCode":1}}
 ```
 
-耗时操作的实际阶段进度写到 stderr，stdout 不混入进度、验收子进程输出或 Git 输出。阶段事件是独立 JSON 行：
+耗时操作的实际阶段进度写到 stderr，stdout 不混入进度、验收子进程输出或 Git 输出。通常每个阶段事件是独立 JSON 行：
 
 ```json
 {"operationId":"本次运行标识","operation":"version.confirm","stage":"acceptance","status":"started"}
 ```
 
 `stage` 为 `read`、`validate`、`assemble`、`write_bundle`、`register_delivery`、`acceptance`、`git` 或 `persist`；`status` 为 `started`、`completed` 或 `failed`。一次操作不保证出现所有阶段；事件不表示完成百分比，最终结果信封才是调用结论。脚本应分别处理 stdout 和 stderr。
+
+认证准备是 stderr 的明确例外：在真实 TTY 中需要新凭据时，AIT 会在 stderr 显示用户名提示和遮蔽输入的密码/token 提示，这些交互文字不是进度 JSON。提示期间产生的进度事件会先排队，提示结束后再以完整 JSON 行输出，stdout 仍只包含最终单行结果信封。CI 或其他非 TTY 调用不得把 stderr 假定为纯 JSON 流。
 
 结果不包含 `next_action`，也不提供下一次调用指令。读取背景、生成、运行测试和安排后续调用由调用方负责。CLI 不提供 `cancel`、取消状态或取消错误码；外部终止进程属于中断恢复，不承诺撤销此前副作用。同一项目的写操作应串行执行。
 
@@ -76,7 +78,7 @@ npm install --global ait-core
 
 无其他参数。返回文档版本记录中数值序最大的版本号，例如 `data: {"version":"v0.13"}`；无版本记录或不在项目根时为 `"unversioned"`。它不是 npm 包版本，也不用于判断项目结构是否完整。包安装版本可由 `npm list --global ait-core --depth=0` 查询；项目检查使用 `init --check`。
 
-### `ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <docs-branch>]`
+### `ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <docs-branch>] [--git-username <account>]`
 
 在当前空目录原地恢复文档仓和宿主代码仓；当前目录就是最终项目根，不接受目标目录等额外位置参数。执行顺序固定为：
 
@@ -92,12 +94,15 @@ npm install --global ait-core
 | `--docs-branch <docs-branch>` | 缺省使用文档远端声明的默认分支；分支在读取共享元数据之前选定。共享配置中的 `docs.branch` 若与实际选择不同，只在 `warnings` 中提示，不切换分支、不使克隆失败 |
 | `--host-url <url>` | 缺省读取共享配置的 `host.url`；显式值只覆盖本次克隆，不改写共享配置 |
 | `--branch <host-branch>` | 宿主分支优先级为：显式 `--branch` > 共享配置 `host.branch` > 宿主远端默认分支；不硬编码 `main` 或 `master` |
+| `--git-username <account>` | 可选的本次 Git 账号提示，用于从标准 credential helper 精确选择账号或预填 AIT 凭据提示；不写入共享配置，不枚举或轮试所有账号 |
 
 仓库地址支持完整的 `https://authority/path`、`ssh://authority/path`、scp 样式、完整 `file://` URL 和绝对本地路径。`https`/`ssh` 地址必须明确包含 `://`、authority 和路径；单斜杠或无斜杠形式（例如 `https:/host/x`、`https:host/x`）、反斜杠、未编码空白和 Markdown 链接包装都会被拒绝，不能依赖 URL 解析器自动纠正后再把畸形原文交给 Git。相对路径、以 `-` 开头、含控制字符、内嵌凭据、查询参数或片段的 URL，以及 `ext::` 等 external remote helper 地址也会被拒绝；SSH 的普通用户名可用。Windows 绝对本地路径中的空格、中文和反斜杠按本地路径处理，不套用远端 URL 规则。分支名必须是安全 Git ref，不能是选项或 `@{-1}` 一类历史表达式。
 
 CLI 将通过校验的地址原样交给 Git；规范化只用于身份比较，不改写传输参数。恢复核对及成功结果中的 `host.url` / `docs.url` 读取各仓本地配置里唯一的 `remote.origin.url` 原始值。Git 可按用户已有的 `url.*.insteadOf` 配置选择实际传输端点，但这种传输重写不会改变声明的 origin，也不会造成恢复身份误判；AIT 不禁用、修改或保存该映射。若原始 `remote.origin.url` 被真实改动、缺失、重复或变得非法，身份核对仍会拒绝。
 
 首次执行要求目录为空，并拒绝卷根、用户根、符号链接/重解析路径、已有祖先 Git 工作树中的意外嵌套，以及宿主树中会与 `project-docs` 冲突的路径。获取完整分支和 tags，不提供 shallow、force、submodule 递归或固定 AIT `--version` 选项。成功后保留两仓各自的历史、分支、upstream 和 origin，生成当前平台 wrapper，并验证项目结构、基线索引和规格图；不会运行验收命令，也不声称文档分支与代码分支属于同一 AIT 发布。
+
+`clone` 不提供 `--interactive` 或其他切换 Git 交互模式的参数。所有 Git 子进程始终禁用终端提示、askpass 和 `credential.interactive`；需要认证时，由 AIT 在实际传输前按下文规则准备凭据，然后继续非交互 Git 操作。
 
 成功 stdout 的 `data` 为：
 
@@ -123,8 +128,19 @@ New-Item -ItemType Directory -Path 'restored-project' | Out-Null
 Set-Location 'restored-project'
 ait clone 'https://example.invalid/team/project-docs.git' `
     --host-url 'git@example.invalid:team/project.git' `
-    --branch 'release' --docs-branch 'docs-release'
+    --branch 'release' --docs-branch 'docs-release' `
+    --git-username 'release-bot'
 ```
+
+### Git 认证准备
+
+ait-core 通过 `simple-git` 调用系统 Git，不实现自己的 Git 协议栈。AIT 不依赖 Git Credential Manager（GCM）、提供商账号 API 或自建密码库；凭据由用户已配置的标准 Git `credential.helper` 读取和保存。GCM 可以是用户自行选择的 helper，但不是运行要求。
+
+HTTP(S) 远端操作按以下顺序进行：先解析 Git 实际使用的有效端点，并以 `git credential fill` 查找匹配账号的现有凭据；读取操作没有凭据时，会先做一次禁用 helper 的匿名读取探测，公开仓库因此无需询问；确认需要认证后，AIT 才请求用户名与密码/token，经配置的 helper 保存并回读验证，再重试一次原操作。写入不会以匿名读取推断写权限。纯本地 Git 操作不查询凭据，SSH/scp 使用预配置的 key 或 agent，也不会请求 HTTP 密码。
+
+CLI 只在 stdin 与 stderr 都是 TTY 时显示凭据准备界面。用户名可编辑，密码/token 输入会遮蔽；取消返回 `GIT_AUTH_CANCELLED`。管道、CI 或其他非 TTY 环境不会提示，缺少凭据时返回 `GIT_AUTH_REQUIRED`。需要保存新凭据但没有适用的 helper 时返回 `GIT_CREDENTIAL_HELPER_REQUIRED`；AIT 不自动创建明文凭据文件，也不把 secret 放进 argv、远端 URL、进度或结果。`--git-username` 只在 `clone` 和 `push` 上可用，没有全局同名参数。
+
+权限与认证并非所有服务端都能可靠区分。明确的权限拒绝返回 `GIT_REMOTE_ACCESS_DENIED` 并保留已有凭据；凭据被明确拒绝可返回 `GIT_AUTH_REJECTED`。404、repository-not-found 等含义不明确的响应返回 `GIT_REMOTE_ACCESS_UNDETERMINED`，TLS、连接及其他无关失败保留原 Git 错误；这些情况不会触发盲目账号轮试或删除凭据。多账号时最多允许用户明确选择另一个账号并重试一次。
 
 ### `ait repos show`
 
@@ -401,18 +417,19 @@ JSON 的 `data` 是数组，不是 `{scope,items}` 对象，也不是数字键�
 | `ait acceptance set <command>` | 接收一个完整 shell 命令字符串，写入本地配置；返回 `{command:string}`，此次不运行验收 |
 | `ait acceptance show` | 无参数，只读生效配置；本地覆盖共享配置，返回 `{command:string|null}` |
 | `ait acceptance run` | 无参数，在宿主根执行生效命令；返回 `{ran:boolean,passed:boolean,exitCode:number|null}` |
-| `ait push [--dry-run]` | 默认真实推送；`--dry-run` 只检查；先宿主仓后文档仓，返回 `{host,docs}` |
+| `ait push [--dry-run] [--git-username <account>]` | 默认真实推送；`--dry-run` 只检查且不触发认证；`--git-username` 选择本次凭据账号；先宿主仓后文档仓，返回 `{host,docs}` |
 
 ```sh
 ait acceptance set "npm test"
 ait acceptance show
 ait acceptance run
 ait push --dry-run
+ait push --git-username release-bot
 ```
 
 未配置验收时返回 `{ran:false,passed:true,exitCode:null}`，表示跳过，不表示已经运行测试。配置存在但损坏时报 `CONFIG_UNREADABLE`，不会降级成跳过。独立验收可能修改制品；`version confirm` 会再次执行验收并重检，回执所绑定的文件变化后需要处理新的交付和回执。
 
-推送的每仓结果为 `{status:"pushed"|"nothing"|"failed"|"not_applicable",detail:string}`。无远端或无上游在 `detail` 中分别报告 `PUSH_NO_REMOTE` / `PUSH_NO_UPSTREAM`，通常不改变外层成功信封。推送当前分支，文档仓附带 AIT 标签，不自动创建远端或上游、不强推，也不撤回已经成功的一侧；未提交改动不会被发送。脚本应逐仓检查结果，不能只看 AIT 退出码。
+推送的每仓结果为 `{status:"pushed"|"nothing"|"failed"|"not_applicable",detail:string}`。无远端或无上游在 `detail` 中分别报告 `PUSH_NO_REMOTE` / `PUSH_NO_UPSTREAM`，通常不改变外层成功信封。实际推送按 Git 配置解析当前分支的 `pushRemote`、`remote.pushDefault` 或 upstream 远端及其 push URL；多个 push URL 会在该仓实际推送前明确拒绝，避免一次命令产生不完整的多端点结果。推送当前分支，文档仓附带 AIT 标签，不自动创建远端或上游、不强推，也不撤回已经成功的一侧；未提交改动不会被发送。认证失败码和原因记录在对应仓的 `detail` 中。脚本应逐仓检查结果，不能只看 AIT 退出码。
 
 ## 生成交付与纯 CLI 回执
 
@@ -624,6 +641,11 @@ $neighbors = Invoke-Ait -CliArgs @('specgraph', 'query', '[FSD]-hello_cli:greeti
 | `CLONE_PATH_CONFLICT` | 目标位于危险根、链接路径、祖先 Git 工作树中，或宿主树与 `project-docs` 冲突；更换安全空目录或修复远端树布局 |
 | `CLONE_BRANCH_NOT_FOUND` | 显式分支、配置分支或远端默认分支不存在/未指向提交；修正来源或分支后按错误现场决定首次重试或匹配续跑 |
 | `CLONE_GIT_FAILED`、`CLONE_PROJECT_INVALID` | Git 阶段失败，或恢复后的 AIT 项目结构、索引、规格图、wrapper 检查未通过；Git 错误会说明具体角色和阶段（如“文档仓克隆失败”“代码仓拉取失败”“代码仓默认分支查询失败”）、实际工作目录及安全仓库地址，修复原因后用相同参数安全续跑 |
+| `GIT_AUTH_REQUIRED` | HTTP(S) 远端需要凭据，但当前没有可用凭据或 CLI 不在 stdin+stderr TTY 中，因而不能显示 AIT 凭据提示；配置 helper/凭据，或在真实终端重试 |
+| `GIT_AUTH_CANCELLED`、`GIT_AUTH_REJECTED` | 用户取消了 AIT 凭据提示，或服务端/输入拒绝所选凭据；核对账号与 token 后显式重试，不自动轮试所有账号 |
+| `GIT_REMOTE_ACCESS_DENIED` | 已选账号被明确判定无权限；已有凭据会保留，可用 `--git-username` 明确选择另一个账号后重试 |
+| `GIT_REMOTE_ACCESS_UNDETERMINED` | 404、repository-not-found 等结果无法安全区分地址、可见性与认证问题；核对远端和权限，不把它直接当成密码错误 |
+| `GIT_CREDENTIAL_HELPER_REQUIRED`、`GIT_CREDENTIAL_STORE_FAILED` | 没有适用的标准 Git credential helper，或 helper 未能保存并回读所选凭据；修复 Git helper 配置，AIT 不会自行落明文凭据 |
 | `NOT_AT_PROJECT_ROOT`、`CWD_INSIDE_PROJECT_DOCS`、`PROJECT_DOCS_MALFORMED` | 切到正确宿主根，检查项目布局；不要从 `project-docs` 内运行 |
 | `CONFIG_UNREADABLE`、`INDEX_UNREADABLE`、`GRAPH_UNREADABLE`、`CHUNK_PARSE_ERROR` | 存储不可读或结构损坏；保留错误定位，恢复合法来源，不能将错误视为无数据 |
 | `SPEC_CONTENT_MISMATCH`、`MERGE_SOURCE_MISSING`、`MERGE_TARGET_MISSING`、`GOVERNANCE_SOURCE_MISSING` | 索引、关系、版本身份与真实规格不一致，或所需来源缺失；核对原始状态 |

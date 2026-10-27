@@ -763,6 +763,14 @@ describe("wrapper", () => {
     fs.cpSync(path.join(REPO_ROOT, "src"), path.join(packageCopy, "src"), {
       recursive: true,
     });
+    // The Git runner's compiled synckit worker is a package runtime artifact;
+    // copy it alongside the source fixture so initProject exercises the same
+    // source-relative layout as the installed package.
+    fs.mkdirSync(path.join(packageCopy, "dist/src/git"), { recursive: true });
+    fs.copyFileSync(
+      path.join(REPO_ROOT, "dist/src/git/worker.js"),
+      path.join(packageCopy, "dist/src/git/worker.js"),
+    );
     fs.symlinkSync(
       path.join(REPO_ROOT, "node_modules"),
       path.join(packageCopy, "node_modules"),

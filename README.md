@@ -8,14 +8,14 @@ PRD → FSD（可递归分解）→ TDD（一文件一映射）→ 上下文交�
 
 core 提供库与 `ait` CLI；CLI 直接适配同一公共 Node API。ait-pi、ait-skill 是独立的宿主胶水，负责模型调用、工具接入和实际拦截；core 不调用 LLM、不创建 agent、不生成内容。
 
-本文适用于 **0.3.1** 公共接口。0.3.0 在 0.2.0 一次性迁移后的对象 API 上增加了双仓克隆与共享仓库配置能力，0.3.1 修正了仓库 URL 校验、原始 origin 识别和 Git 错误展示；完整参数、默认值、返回值、错误和流程示例见：
+本文适用于 **0.4.0** 公共接口。0.3.0 在 0.2.0 一次性迁移后的对象 API 上增加了双仓克隆与共享仓库配置能力，0.3.1 修正了仓库 URL 校验、原始 origin 识别和 Git 错误展示；0.4.0 统一了 Git 执行与凭据准备，并保持既有 47 个公共方法。完整参数、默认值、返回值、错误和流程示例见：
 
 - [Node API 参考](docs/node-api.md)：`createCoreApi` 分组接口、内存交付和宿主接入。
 - [CLI 参考](docs/cli.md)：命令行参数、文件交付和纯 CLI 回执闭环。
 
 ## 构建、安装与升级
 
-需要 **Node.js >=22** 和 npm；版本确认、合入等 Git 操作还需要 Git。开发期优先从本地 tarball 安装。源码目录中的完整检查与打包顺序是：
+需要 **Node.js >=22**、npm 和已安装的系统 Git。ait-core 通过 `simple-git` 调用原生 Git；它不是 Git 的替代实现。开发期优先从本地 tarball 安装。源码目录中的完整检查与打包顺序是：
 
 ```sh
 npm ci
@@ -27,14 +27,14 @@ npm pack
 
 源码交付还必须在不复用 `node_modules` 的干净源码副本中，以仓库提交的 `package-lock.json` 执行 `npm ci`，并继续完成 typecheck 与 build。已有依赖目录中的回归通过或已打出的 tarball 可证明相应环境/制品可用，但不能替代 fresh-source 锁文件验收；若 `npm ci` 报告锁文件缺项或与 `package.json` 不一致，应修复并提交锁文件后重新执行 `npm ci`，不要删除锁文件或使用 `--force` 掩盖问题。
 
-首次干净安装需要能从锁文件记录的来源取得依赖：可使用已包含所需包的可信 npm 缓存，否则需要网络访问 registry。离线或权限受限时，即使部分可选依赖未落地或安装过程表面成功，也不能据此断言依赖闭包完整；应结合锁文件闭包检查与干净 `npm ci` 结果确认。v0.16 曾修复源码锁缺项并补强该验证路径；当时 npm 包版本保持 **0.3.0**，运行时 API 和依赖范围未变。当前 npm 包版本为 **0.3.1**。
+首次干净安装需要能从锁文件记录的来源取得依赖：可使用已包含所需包的可信 npm 缓存，否则需要网络访问 registry。离线或权限受限时，即使部分可选依赖未落地或安装过程表面成功，也不能据此断言依赖闭包完整；应结合锁文件闭包检查与干净 `npm ci` 结果确认。v0.16 曾修复源码锁缺项并补强该验证路径；当时 npm 包版本保持 **0.3.0**，运行时 API 和依赖范围未变。当前 npm 包版本为 **0.4.0**。
 
 完整测试依赖构建产物，`npm test` 的 `pretest` 会先构建；`npm pack` 的 `prepack` 也会构建。构建失败时不能用陈旧产物作为验收依据。以 `npm pack` 输出的实际 `.tgz` 文件名为准，下面路径需替换成该文件的绝对路径。
 
 对已有项目或准备执行 `init` 的项目，可在项目根本地安装：
 
 ```sh
-npm install "/absolute/path/to/ait-core-0.3.1.tgz"
+npm install "/absolute/path/to/ait-core-0.4.0.tgz"
 npm ls ait-core --depth=0
 npm exec -- ait --version
 ```
@@ -51,10 +51,10 @@ npm ls ait-core --depth=0
 从已有 AIT 文档仓恢复项目时，先在项目根之外安装 AIT（例如全局安装本地 tarball），然后创建并进入一个**空的最终项目根**，直接在当前目录执行：
 
 ```sh
-npm install --global "/absolute/path/to/ait-core-0.3.1.tgz"
+npm install --global "/absolute/path/to/ait-core-0.4.0.tgz"
 mkdir restored-project
 cd restored-project
-ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <docs-branch>]
+ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <docs-branch>] [--git-username <account>]
 ```
 
 `clone` 不接受额外的目标目录参数。它先把文档仓检出到当前目录的 `project-docs/`，再读取 `project-docs/.meta/repositories.yaml`，在当前目录就地恢复宿主代码仓。`--host-url`、`--branch` 只覆盖本次恢复；`--docs-branch` 选择本次文档分支。未指定分支时使用对应远端的默认分支，不假定 `main` 或 `master`。
@@ -62,6 +62,22 @@ ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch 
 仓库身份核对和成功结果使用 Git 本地配置中记录的原始 `remote.origin.url`。Git 仍可按用户已有的 `url.*.insteadOf` 规则把该地址重写为实际传输端点，但重写后的地址不替代原始 origin，也不会造成恢复身份的误判。Git 失败信息会保留经过安全处理的正常地址主机与路径以便定位，并遮蔽 userinfo、查询参数、片段等可能含凭据的部分；显示内容不是传给 Git 的占位符，也不能据此断言网络或 TLS 故障的根因。
 
 克隆不安装项目依赖、不运行验收命令或仓库脚本。中途失败可能保留已成功的 `project-docs/`、宿主 `.git` 或本地恢复记录；这不是整个双仓操作的原子回滚。保留现场并在同一目录以完全相同的参数重试，core 会核对恢复记录与两个仓库的实际状态后续跑；未记录、参数或现场不一致时会拒绝覆盖。这些记录是本地进度事实，不是身份或凭据认证。
+
+### Git 凭据与非交互传输
+
+所有 Git 传输本身保持非交互：ait-core 禁用 Git 终端提示、askpass 和 `credential.interactive`，不把密码或 token 放入命令参数、远端 URL、进度或日志。AIT 的 CLI 提示是传输开始前的显式凭据准备界面，不会把 Git 子进程切换成交互模式。AIT 不依赖 Git Credential Manager（GCM）、提供商账号 API 或自建密码库；凭据的保存和读取由用户已配置的标准 Git `credential.helper` 负责。GCM 可以作为用户自行选择的 helper，但不是必需组件。
+
+对于 HTTP(S) 远端，AIT 按以下顺序处理：
+
+1. 解析 Git 实际使用的有效端点，并通过标准 `git credential fill` 查询对应账号的已有凭据；已有可用凭据时直接执行原命令。
+2. 读取操作没有匹配凭据时，先做一次禁用 helper 的匿名读取探测；公开仓库可继续而不询问。写入操作不会用读取探测推断写权限。
+3. 确认需要认证时，AIT 才请求账号和密码或 token，经已配置的 helper 保存并回读验证，然后重试一次原操作。没有可存储凭据的 helper 时返回 `GIT_CREDENTIAL_HELPER_REQUIRED`，不会自动落明文文件或假称已保存。
+
+CLI 仅在 stdin 和 stderr 都是 TTY 时显示用户名及隐藏的密码/token 提示；取消返回 `GIT_AUTH_CANCELLED`。在 CI、管道或其他非 TTY 环境中不会提示，缺少凭据时稳定返回 `GIT_AUTH_REQUIRED`。`ait clone` 和 `ait push` 可用 `--git-username <account>` 选择或约束账号；该值只是本次调用的账号提示，不会枚举或轮试凭据库中的所有账号。多账号环境中，如果已有账号被拒绝或没有权限，最多允许调用方明确选择另一个账号并重试一次。
+
+Node 集成默认同样不提示。需要准备凭据时，使用 `createCoreApi({ gitUsername, onCredential })`；回调收到安全 URL、读写操作、原因、账号提示、尝试次数和是否可保存，返回 `{username,password}` 或 `null`。回调只在宿主主线程执行，可以是异步函数；不得从该回调重入同一 AIT 写操作。SSH、scp 和本地/file 远端不请求 HTTP 用户名密码，继续使用预配置的 SSH key 或 agent，并保持非交互。
+
+认证相关稳定错误码包括 `GIT_AUTH_REQUIRED`、`GIT_AUTH_CANCELLED`、`GIT_AUTH_REJECTED`、`GIT_REMOTE_ACCESS_DENIED`、`GIT_REMOTE_ACCESS_UNDETERMINED`、`GIT_CREDENTIAL_HELPER_REQUIRED` 和 `GIT_CREDENTIAL_STORE_FAILED`。明确的权限拒绝不会删除已有凭据；404、repository-not-found、TLS、连接失败等不能安全判断为“密码错误”的情况不会触发盲目换号或擦除凭据。`clone` 的认证码作为操作错误向上传递；`push` 仍按宿主仓与文档仓分别把失败码和原因写入各自的 `detail`，调用方必须逐仓检查结果。
 
 新项目没有可克隆的文档仓时，在尚未纳管的项目根初始化：
 
@@ -90,7 +106,7 @@ ait repos show
 | `createCoreApi(options?)` | 创建分组 client，提供项目初始化/克隆/仓库配置、版本、规格、图、检索、状态、交付、回执、验收和治理能力。 |
 | `dispatch(argv, options?)` | 命令行适配入口，返回 `Promise<CliDispatchResult>`；Node 集成直接调用 client 方法。 |
 
-公开类型包括 `CoreApi`、`CoreApiOptions`、`ApiResult<T>`、`CoreProgressEvent`、`MemoryDelivery`、`DeliveryPointer`、`GenerationReceipt` 及各方法的输入和读模型。内部模块不属于公开接口。
+公开类型包括 `CoreApi`、`CoreApiOptions`、`GitCredentialRequest`、`GitCredentialResponse`、`GitCredentialHandler`、`ApiResult<T>`、`CoreProgressEvent`、`MemoryDelivery`、`DeliveryPointer`、`GenerationReceipt` 及各方法的输入和读模型。内部模块不属于公开接口。
 
 `createCoreApi()` 绑定**创建时的 `process.cwd()`**，后续不随 `process.chdir()` 改变目标。请在宿主项目根创建 client，无需拼装内部项目路径；不接受 `cwd` 或 `root` 选项。导入和创建 client 不执行文件读写，项目解析延迟到实际调用，因此空目录可调用 `core.project.init()` 或 `core.project.clone({docsUrl})`。`dispatch` 每次调用使用当时的当前目录。
 
@@ -148,7 +164,7 @@ export async function generateFromSpec(tddRootId, generateAndTest) {
 
 API 和 CLI 只返回事实，没有 `next_action`、`next_call` 或 `required_next_call`；`session.text` 也不包含接续指令。宿主决定讨论、生成、测试及确认的顺序，core 继续执行相位、令牌、图和合入门禁。
 
-可选 `createCoreApi({onProgress(event) { /* 展示实际阶段 */ }})` 报告操作、阶段和状态；耗时操作不阻塞宿主事件循环。进度回调只用于展示，不从回调重入写 API。同一项目的 AIT 写操作仍须串行完成。API 与 CLI 均不支持取消，不接受 `signal`、`AbortSignal` 或 `cancel`；外部终止不承诺撤销既有副作用。
+可选 `createCoreApi({onProgress(event) { /* 展示实际阶段 */ }})` 报告操作、阶段和状态；耗时操作不阻塞宿主事件循环。远端凭据选项 `gitUsername` 与 `onCredential` 的使用边界见上文。进度回调只用于展示，不从回调重入写 API。同一项目的 AIT 写操作仍须串行完成。API 与 CLI 均不支持取消，不接受 `signal`、`AbortSignal` 或 `cancel`；外部终止不承诺撤销既有副作用。
 
 ## 规格到制品的流程
 
@@ -220,7 +236,7 @@ generation_receipts:
 
 ## 兼容方向与版本号
 
-0.2.0 是开发期的一次性公共接口迁移。0.3.0 保留该迁移结果，并在 `core.project` 上增加 `clone`、`getRepositories` 和 `setRepositories`；0.3.1 继续保留这些接口并修正仓库 URL 处理。它不恢复以下五个旧函数的包根兼容导出：
+0.2.0 是开发期的一次性公共接口迁移。0.3.0 保留该迁移结果，并在 `core.project` 上增加 `clone`、`getRepositories` 和 `setRepositories`；0.3.1 继续保留这些接口并修正仓库 URL 处理；0.4.0 保持 47 个方法不变，新增工厂级 Git 凭据回调和账号提示，并统一 Git 执行。它不恢复以下五个旧函数的包根兼容导出：
 
 | 已移除出口 | 替代方式 |
 | --- | --- |

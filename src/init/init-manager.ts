@@ -17,12 +17,12 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { atomicWriteBytes, atomicWriteText, toPosixRel } from "../foundation/io.js";
 import { dumpModel, loadYaml } from "../foundation/yaml.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import type { BaselineIndex, SpecGraph } from "../doc-model/schemas.js";
+import { runGitSync } from "../git/runner.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import { SpecGraphStore } from "../specgraph/graph-model.js";
 
@@ -319,18 +319,15 @@ export function initProject(cwd: string, opts?: InitOpts): InitResult {
   };
 
   const gitOrThrow = (args: string[], what: string): void => {
-    try {
-      execFileSync("git", args, {
-        cwd: root.root,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (err) {
-      // git init/commit 失败：错误上抛（含 stderr），不静默降级为无仓状态
-      const stderr = (err as { stderr?: Buffer | string } | null)?.stderr;
-      const detail =
-        stderr === undefined ? String(err) : String(stderr).trim();
-      throw new Error(`docs 仓 ${what} 失败：${detail}`, { cause: err });
-    }
+    const result = runGitSync(root.root, args);
+    if (result.error === undefined && result.status === 0) return;
+
+    // git init/commit 失败：错误上抛（含 stderr），不静默降级为无仓状态
+    const detail =
+      result.stderr.trim() ||
+      result.error?.message ||
+      `exit=${result.status ?? "?"}`;
+    throw new Error(`docs 仓 ${what} 失败：${detail}`, { cause: result.error });
   };
 
   /**

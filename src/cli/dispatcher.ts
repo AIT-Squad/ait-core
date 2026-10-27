@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import { stringify } from "yaml";
 import { createCoreApi } from "../api/core.js";
+import { requestGitCredential } from "./authentication.js";
 import type {
   ApiResult,
   CliDispatchResult,
@@ -299,6 +300,7 @@ const COMMANDS: Record<string, CommandSpec> = {
       "host-url": "value",
       branch: "value",
       "docs-branch": "value",
+      "git-username": "value",
     },
     run: ({ core, args, flags }) => core.project.clone({
       docsUrl: args[0]!,
@@ -507,7 +509,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   push: {
     positionals: [],
-    flags: { "dry-run": "boolean" },
+    flags: { "dry-run": "boolean", "git-username": "value" },
     run: ({ core, flags }) => core.publish.push(
       flags["dry-run"] === true ? { dryRun: true } : undefined,
     ),
@@ -552,6 +554,17 @@ function emit(result: CliDispatchResult): void {
   process.stdout.write(`${JSON.stringify({ ok: true, data: result.data })}\n`);
 }
 
+function commandCoreOptions(
+  options: CoreApiOptions | undefined,
+  key: string,
+  flags: Record<string, string | boolean>,
+): CoreApiOptions | undefined {
+  if (key !== "clone" && key !== "push") return options;
+  const gitUsername = flags["git-username"];
+  if (typeof gitUsername !== "string") return options;
+  return { ...options, gitUsername };
+}
+
 export async function dispatch(
   argv: string[],
   options?: CoreApiOptions,
@@ -570,7 +583,7 @@ export async function dispatch(
     const spec = COMMANDS[key]!;
     const { positionals, flags } = parseArgs(argv.slice(key.split(" ").length), spec);
     spec.validate?.(positionals, flags);
-    const core = createCoreApi(options);
+    const core = createCoreApi(commandCoreOptions(options, key, flags));
     const result = cliResult(await spec.run({ core, args: positionals, flags }));
     if (result.ok && spec.presentation !== undefined) {
       return { ...result, presentation: spec.presentation(flags) };
@@ -587,15 +600,42 @@ export async function dispatch(
 
 /** 进度只写 stderr；stdout 为选定的业务展示，退出码只镜像外层 ok。 */
 export async function runCli(argv: string[]): Promise<number> {
+  let promptActive = false;
+  const pendingProgress: string[] = [];
+
+  const writeProgress = (serialized: string): void => {
+    try {
+      process.stderr.write(`${serialized}\n`);
+    } catch {
+      // 进度展示失败不能改变 API 的业务结果。
+    }
+  };
+
+  const flushProgress = (): void => {
+    for (const serialized of pendingProgress.splice(0)) writeProgress(serialized);
+  };
+
   const result = await dispatch(argv, {
     onProgress(event) {
       try {
-        process.stderr.write(`${JSON.stringify(event)}\n`);
+        const serialized = JSON.stringify(event);
+        if (promptActive) pendingProgress.push(serialized);
+        else writeProgress(serialized);
       } catch {
         // 进度展示失败不能改变 API 的业务结果。
       }
     },
+    async onCredential(request) {
+      promptActive = true;
+      try {
+        return await requestGitCredential(request);
+      } finally {
+        promptActive = false;
+        flushProgress();
+      }
+    },
   });
+  flushProgress();
   emit(result);
   return result.ok ? 0 : 1;
 }

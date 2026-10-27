@@ -999,8 +999,19 @@ beforeAll(async () => {
   expect(fs.lstatSync(packageRoot).isSymbolicLink()).toBe(false);
   const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")) as Data;
   expect(manifest.name).toBe("ait-core");
-  expect(manifest.version).toBe("0.3.1");
+  expect(manifest.version).toBe("0.4.0");
   expect(manifest.version).toBe(packs[0]!.version);
+  const runtimeDependencies = {
+    "@inquirer/prompts": "7.10.1",
+    "simple-git": "4.0.2",
+    "synckit": "0.12.3",
+  };
+  expect(manifest.dependencies).toMatchObject(runtimeDependencies);
+  for (const [name, version] of Object.entries(runtimeDependencies)) {
+    const dependencyManifest = path.join(consumer, "node_modules", ...name.split("/"), "package.json");
+    expect(fs.statSync(dependencyManifest).isFile(), `Missing installed runtime dependency: ${name}`).toBe(true);
+    expect(JSON.parse(fs.readFileSync(dependencyManifest, "utf8")).version, name).toBe(version);
+  }
   for (const file of ["README.md", "docs/node-api.md", "docs/cli.md", "dist/src/api/worker.js", "dist/src/index.d.ts"]) {
     expect(fs.statSync(path.join(packageRoot, file)).isFile(), `Missing installed contract: ${file}`).toBe(true);
     expect((packs[0]!.files as Data[]).some((item) => item.path === file), `Missing tarball entry: ${file}`).toBe(true);

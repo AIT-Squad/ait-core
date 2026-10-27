@@ -1,5 +1,4 @@
 /** Read-only projections of version, confirmation, generation, and policy facts. */
-import { spawnSync } from "node:child_process";
 import * as path from "node:path";
 import {
   VersionMetaSchema,
@@ -10,6 +9,7 @@ import { ensureWithin } from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
+import { runGitSync } from "../git/runner.js";
 import { CodegenError } from "../new-model/codegen.js";
 import { getEffectiveGovernancePolicy } from "../new-model/governance.js";
 import {
@@ -96,14 +96,10 @@ export function listVersions(root: ProjectRoot): { versions: VersionSummary[] } 
  * Every command is read-only; no refresh, repair, or recovery is performed.
  */
 function readGit(cwd: string, args: string[], probe: "repository" | "commit"): string | null {
-  const result = spawnSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
+  const result = runGitSync(cwd, args, {
     env: { ...process.env, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0" },
   });
-  const diagnostic = result.stderr?.trim() ?? "";
+  const diagnostic = result.stderr.trim();
   if (result.error === undefined && result.signal === null) {
     if (result.status === 0) return result.stdout.trim();
     if (probe === "commit" && result.status === 1 && (diagnostic === "" ||
