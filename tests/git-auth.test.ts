@@ -117,8 +117,23 @@ function env(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     GIT_CONFIG_GLOBAL: fixture.config,
     GIT_CONFIG_NOSYSTEM: "1",
     HOME: fixture.root,
+    USERPROFILE: fixture.root,
     XDG_CONFIG_HOME: join(fixture.root, "xdg"),
     ...extra,
+  };
+}
+
+function isolatedGitEnvironment(name: string): { config: string; home: string; store: string; env: NodeJS.ProcessEnv } {
+  const home = mkdtempSync(join(fixture.root, `${name}-`));
+  const config = join(home, "gitconfig");
+  const xdg = join(home, "xdg");
+  mkdirSync(xdg);
+  writeFileSync(config, "", "utf8");
+  return {
+    config,
+    home,
+    store: join(home, ".git-credentials"),
+    env: env({ GIT_CONFIG_GLOBAL: config, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg }),
   };
 }
 
@@ -281,10 +296,71 @@ describe("Git authentication against an isolated smart HTTP server", { timeout: 
     expect(result.status).not.toBe(0); expect(code(result)).toBeUndefined(); expect(calls).toBe(0); expect(storeText()).toBe(before);
   });
 
-  it("requires a configured storage helper before asking for secrets", async () => {
-    const noHelper = join(fixture.root, "no-helper.gitconfig"); writeFileSync(noHelper, "", "utf8"); let calls = 0; const target = remote();
-    const result = await withGitAuthentication({ onCredential: () => { calls += 1; return { username: "alice", password: secrets.alice }; } }, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], { env: env({ GIT_CONFIG_GLOBAL: noHelper }), remote: { url: target.url, operation: "read" } }));
-    expect(code(result)).toBe("GIT_CREDENTIAL_HELPER_REQUIRED"); expect(calls).toBe(0);
+  it("guides a missing helper through explicit scoped store setup and reuses it", async () => {
+    const isolated = isolatedGitEnvironment("missing-helper");
+    const target = remote(); const seen: GitCredentialRequest[] = [];
+    const options = { env: isolated.env, remote: { url: target.url, operation: "read" as const } };
+    const first = await withGitAuthentication({ onCredential: (request) => {
+      seen.push(request); return { username: "alice", password: secrets.alice, storage: "store" };
+    } }, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], options));
+    expect(first.status, allText(first)).toBe(0);
+    expect(seen).toEqual([{ url: target.url, operation: "read", reason: "missing", attempt: 1, canStore: false }]);
+    expect(git(fixture.client, ["config", "--global", "--get-urlmatch", "credential.helper", target.url], isolated.env).trim()).toBe("store");
+    expect(git(fixture.client, ["config", "--global", "--get-urlmatch", "credential.useHttpPath", target.url], isolated.env).trim()).toBe("true");
+    expect(readFileSync(isolated.store, "utf8")).toContain(`/alpha.git`);
+    expect(readFileSync(isolated.config, "utf8")).not.toContain(secrets.alice);
+    expect(readFileSync(isolated.config, "utf8")).not.toContain("beta.git");
+    let repeatedCalls = 0;
+    const second = await withGitAuthentication({ onCredential: () => { repeatedCalls += 1; return null; } }, () =>
+      executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], options));
+    expect(second.status).toBe(0); expect(repeatedCalls).toBe(0);
+  });
+
+  it("does not write config or credentials when missing-helper setup is cancelled", async () => {
+    const isolated = isolatedGitEnvironment("cancel-helper"); const target = remote();
+    const before = readFileSync(isolated.config, "utf8");
+    const result = await withGitAuthentication({ onCredential: (request) => {
+      expect(request.canStore).toBe(false); return null;
+    } }, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], {
+      env: isolated.env, remote: { url: target.url, operation: "read" },
+    }));
+    expect(code(result)).toBe("GIT_AUTH_CANCELLED");
+    expect(readFileSync(isolated.config, "utf8")).toBe(before); expect(existsSync(isolated.store)).toBe(false);
+  });
+
+  it("returns an actionable helper error when plaintext storage was not accepted", async () => {
+    const isolated = isolatedGitEnvironment("no-consent"); const target = remote();
+    const result = await withGitAuthentication({ onCredential: (request) => {
+      expect(request.canStore).toBe(false); return { username: "alice", password: secrets.alice };
+    } }, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], {
+      env: isolated.env, remote: { url: target.url, operation: "read" },
+    }));
+    expect(code(result)).toBe("GIT_CREDENTIAL_HELPER_REQUIRED");
+    expect(readFileSync(isolated.config, "utf8")).toBe(""); expect(existsSync(isolated.store)).toBe(false);
+    expect(allText(result)).not.toContain(secrets.alice);
+  });
+
+  it("rejects invalid storage values without changing the isolated Git config", async () => {
+    const isolated = isolatedGitEnvironment("invalid-storage"); const target = remote();
+    const result = await withGitAuthentication({ onCredential: () => (
+      { username: "alice", password: secrets.alice, storage: "cache" } as never
+    ) }, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], {
+      env: isolated.env, remote: { url: target.url, operation: "read" },
+    }));
+    expect(code(result)).toBe("GIT_AUTH_REJECTED"); expect(readFileSync(isolated.config, "utf8")).toBe("");
+    expect(existsSync(isolated.store)).toBe(false);
+  });
+
+  it("fails safely when scoped helper configuration cannot be written", async () => {
+    const isolated = isolatedGitEnvironment("config-failure"); const target = remote();
+    const unwritableConfig = join(isolated.home, "missing-parent", "gitconfig");
+    const result = await withGitAuthentication({ onCredential: (request) => {
+      expect(request.canStore).toBe(false); return { username: "alice", password: secrets.alice, storage: "store" };
+    } }, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], {
+      env: { ...isolated.env, GIT_CONFIG_GLOBAL: unwritableConfig }, remote: { url: target.url, operation: "read" },
+    }));
+    expect(code(result)).toBe("GIT_CREDENTIAL_STORE_FAILED"); expect(allText(result)).not.toContain(secrets.alice);
+    expect(existsSync(isolated.store)).toBe(false);
   });
 
   it("fails when an approve command succeeds but the helper stores nothing", async () => {
@@ -296,13 +372,29 @@ describe("Git authentication against an isolated smart HTTP server", { timeout: 
     expect(code(result)).toBe("GIT_CREDENTIAL_STORE_FAILED"); expect(allText(result)).not.toContain(secrets.alice);
   });
 
-  it("respects a URL-specific empty helper reset", async () => {
-    const config = join(fixture.root, "reset.gitconfig");
-    writeFileSync(config, readFileSync(fixture.config, "utf8") + `[credential "${fixture.baseUrl}/alpha.git"]\n\thelper =\n`, "utf8");
-    let calls = 0; const target = remote();
-    const result = await withGitAuthentication({ onCredential: () => { calls += 1; return null; } }, () =>
-      executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], { env: env({ GIT_CONFIG_GLOBAL: config }), remote: target.options.remote }));
-    expect(code(result)).toBe("GIT_CREDENTIAL_HELPER_REQUIRED"); expect(calls).toBe(0);
+  it("does not bypass a stronger repository-local empty helper reset", async () => {
+    const isolated = isolatedGitEnvironment("local-reset"); const target = remote();
+    const local = join(isolated.home, "repository"); mkdirSync(local);
+    git(local, ["init", "--quiet"], isolated.env);
+    git(local, ["config", `credential.${target.url}.helper`, ""], isolated.env);
+    try {
+      const result = await withGitAuthentication({ onCredential: (request) => {
+        expect(request.canStore).toBe(false); return { username: "alice", password: secrets.alice, storage: "store" };
+      } }, () => executeAuthenticatedGit(local, ["ls-remote", target.url, "HEAD"], {
+        env: isolated.env, remote: target.options.remote,
+      }));
+      expect(code(result)).toBe("GIT_CREDENTIAL_STORE_FAILED"); expect(existsSync(isolated.store)).toBe(false);
+    } finally {
+      git(local, ["config", "--unset-all", `credential.${target.url}.helper`], isolated.env);
+    }
+  });
+
+  it("preserves an existing helper even when the response includes storage consent", async () => {
+    const target = remote(); const before = readFileSync(fixture.config, "utf8");
+    const result = await withGitAuthentication({ onCredential: (request) => {
+      expect(request.canStore).toBe(true); return { username: "alice", password: secrets.alice, storage: "store" };
+    } }, () => execute());
+    expect(result.status).toBe(0); expect(readFileSync(fixture.config, "utf8")).toBe(before);
   });
 
   it.each([
@@ -335,19 +427,28 @@ describe("Git authentication against an isolated smart HTTP server", { timeout: 
 
   it("bridges a public API credential callback in the main thread without exposing its secret", async () => {
     const cwd = mkdtempSync(join(fixture.root, "api-clone-"));
+    const isolated = isolatedGitEnvironment("api-bridge");
     const previousCwd = process.cwd();
     const previousConfig = process.env.GIT_CONFIG_GLOBAL;
     const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+    const previousHome = process.env.HOME;
+    const previousUserProfile = process.env.USERPROFILE;
+    const previousXdg = process.env.XDG_CONFIG_HOME;
     let calls = 0;
     try {
-      process.env.GIT_CONFIG_GLOBAL = fixture.config;
+      process.env.GIT_CONFIG_GLOBAL = isolated.config;
       process.env.GIT_CONFIG_NOSYSTEM = "1";
+      process.env.HOME = isolated.home;
+      process.env.USERPROFILE = isolated.home;
+      process.env.XDG_CONFIG_HOME = String(isolated.env.XDG_CONFIG_HOME);
+      git(cwd, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://ait-fixture.invalid/"], isolated.env);
       process.chdir(cwd);
       const api = createCoreApi({ onCredential: async (request: GitCredentialRequest) => {
         calls += 1;
         expect(request.reason).toBe("missing");
+        expect(request.canStore).toBe(false);
         await Promise.resolve();
-        return { username: "alice", password: secrets.alice };
+        return { username: "alice", password: secrets.alice, storage: "store" };
       } });
       process.chdir(previousCwd);
       const result = await api.project.clone({ docsUrl: "https://ait-fixture.invalid/alpha.git" });
@@ -358,6 +459,9 @@ describe("Git authentication against an isolated smart HTTP server", { timeout: 
       process.chdir(previousCwd);
       if (previousConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previousConfig;
       if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
+      if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousUserProfile;
+      if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
     }
   }, 30_000);
 
@@ -374,11 +478,18 @@ describe("Git authentication against an isolated smart HTTP server", { timeout: 
   it("clones both authenticated repositories and pushes using the saved accounts", async () => {
     const source = mkdtempSync(join(fixture.root, "docs-source-"));
     const cwd = mkdtempSync(join(fixture.root, "full-clone-"));
+    const isolated = isolatedGitEnvironment("full-clone-auth");
     const previousCwd = process.cwd();
     const previousConfig = process.env.GIT_CONFIG_GLOBAL;
     const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+    const previousHome = process.env.HOME;
+    const previousUserProfile = process.env.USERPROFILE;
+    const previousXdg = process.env.XDG_CONFIG_HOME;
     try {
-      process.env.GIT_CONFIG_GLOBAL = fixture.config; process.env.GIT_CONFIG_NOSYSTEM = "1";
+      process.env.GIT_CONFIG_GLOBAL = isolated.config; process.env.GIT_CONFIG_NOSYSTEM = "1";
+      process.env.HOME = isolated.home; process.env.USERPROFILE = isolated.home;
+      process.env.XDG_CONFIG_HOME = String(isolated.env.XDG_CONFIG_HOME);
+      git(source, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://ait-fixture.invalid/"], isolated.env);
       process.chdir(source);
       const setup = createCoreApi();
       expect(await setup.project.init({ name: "authenticated-fixture" })).toMatchObject({ ok: true });
@@ -392,9 +503,12 @@ describe("Git authentication against an isolated smart HTTP server", { timeout: 
       const api = createCoreApi({ onCredential: async (request) => {
         requested.push(request.url);
         expect(request.reason).toBe("missing");
+        expect(request.canStore).toBe(false);
         const nested = await api.project.clone({ docsUrl: "https://ait-fixture.invalid/docs.git" });
         expect(nested).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-        return request.url.endsWith("beta.git") ? { username: "bob", password: secrets.bob } : { username: "alice", password: secrets.alice };
+        return request.url.endsWith("beta.git")
+          ? { username: "bob", password: secrets.bob, storage: "store" }
+          : { username: "alice", password: secrets.alice, storage: "store" };
       } });
       const cloned = await api.project.clone({ docsUrl: "https://ait-fixture.invalid/docs.git" });
       expect(cloned, JSON.stringify(cloned)).toMatchObject({ ok: true });
@@ -406,12 +520,19 @@ describe("Git authentication against an isolated smart HTTP server", { timeout: 
       const pushed = await api.publish.push();
       expect(pushed, JSON.stringify(pushed)).toMatchObject({ ok: true, data: { host: { status: "pushed" } } });
       expect(requested).toHaveLength(2);
+      expect(readFileSync(isolated.config, "utf8")).not.toContain(secrets.alice);
+      expect(readFileSync(isolated.config, "utf8")).not.toContain(secrets.bob);
+      expect(readFileSync(isolated.store, "utf8")).toContain("/docs.git");
+      expect(readFileSync(isolated.store, "utf8")).toContain("/beta.git");
       expect(git(join(fixture.root, "repos", "beta.git"), ["show", "main:pushed.txt"])).toBe("real authenticated push\n");
       expect(JSON.stringify({ cloned, pushed })).not.toContain(secrets.bob);
     } finally {
       process.chdir(previousCwd);
       if (previousConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previousConfig;
       if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
+      if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousUserProfile;
+      if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
     }
   }, 60_000);
 

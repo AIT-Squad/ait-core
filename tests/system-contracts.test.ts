@@ -999,7 +999,7 @@ beforeAll(async () => {
   expect(fs.lstatSync(packageRoot).isSymbolicLink()).toBe(false);
   const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")) as Data;
   expect(manifest.name).toBe("ait-core");
-  expect(manifest.version).toBe("0.4.0");
+  expect(manifest.version).toBe("0.4.1");
   expect(manifest.version).toBe(packs[0]!.version);
   const runtimeDependencies = {
     "@inquirer/prompts": "7.10.1",

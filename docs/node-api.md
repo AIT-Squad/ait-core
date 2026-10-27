@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文适用于 0.4.0。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文适用于 0.4.1。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -52,6 +52,7 @@ interface GitCredentialRequest {
 interface GitCredentialResponse {
   username: string;
   password: string;
+  storage?: "store";
 }
 
 type GitCredentialHandler = (
@@ -59,7 +60,7 @@ type GitCredentialHandler = (
 ) => GitCredentialResponse | null | Promise<GitCredentialResponse | null>;
 ```
 
-`gitUsername` 是此 client 的账号匹配提示，不是密码，也不会改写仓库 URL。它用于选择同一服务上的明确账号；core 不枚举或自动轮试其他已存账号。回调请求只包含安全 URL、操作类型、原因、账号提示、尝试次数和 `canStore`，不会包含已有密码或令牌。返回的 `username` 和 `password` 必须非空白且不得含 CR/LF/NUL。
+`gitUsername` 是此 client 的账号匹配提示，不是密码，也不会改写仓库 URL。它用于选择同一服务上的明确账号；core 不枚举或自动轮试其他已存账号。回调请求只包含安全 URL、操作类型、原因、账号提示、尝试次数和 `canStore`，不会包含已有密码或令牌。`canStore: true` 表示已有有效 helper 可保存凭据；`false` 不会短路请求，回调仍会收到请求，以便宿主询问是否配置标准存储。返回的 `username` 和 `password` 必须非空白且不得含 CR/LF/NUL；`storage` 省略或只能为字面量 `"store"`。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -72,22 +73,34 @@ interface CredentialUi {
   prompt(
     request: GitCredentialRequest,
   ): Promise<GitCredentialResponse | null>;
+  confirmPlaintextStore(url: string): Promise<boolean>;
 }
 
 export function createAuthenticatedClient(ui: CredentialUi) {
   return createCoreApi({
     gitUsername: "alice",
     async onCredential(request) {
+      if (!request.canStore) {
+        // 此确认界面须说明标准 Git store 会明文持久化凭据，并显示
+        // request.url，明确其配置仅适用于该仓库范围。
+        if (!await ui.confirmPlaintextStore(request.url)) return null;
+      }
       // UI 自行隐藏 password；不要记录 response 或放入命令行参数。
-      return ui.prompt(request);
+      const response = await ui.prompt(request);
+      if (response === null || request.canStore) return response;
+      return { ...response, storage: "store" };
     },
   });
 }
 ```
 
-`onCredential` 在调用方主线程执行，可以异步显示宿主自己的账号选择或秘密输入界面；Git 工作仍在 worker 中等待响应。每次请求最多等待 120 秒。返回 `null` 表示用户取消并得到 `GIT_AUTH_CANCELLED`。回调抛错或超时会转换为安全的 `GIT_AUTH_REQUIRED`，异常文本不会原样回显，以免泄露秘密。回调执行期间不得重入任何写 API；这种重入返回 `USAGE_ERROR`，避免同项目串行队列死锁。只读 API 可以调用，但不构成原远端操作的原子快照。
+`onCredential` 在调用方主线程执行，可以异步显示宿主自己的账号选择或秘密输入界面；Git 工作仍在 worker 中等待响应。每次请求最多等待 120 秒。返回 `null` 表示用户取消并得到 `GIT_AUTH_CANCELLED`，不会写入 Git 配置或凭据。回调抛错或超时会转换为安全的 `GIT_AUTH_REQUIRED`，异常文本不会原样回显，以免泄露秘密。回调执行期间不得重入任何写 API；这种重入返回 `USAGE_ERROR`，避免同项目串行队列死锁。只读 API 可以调用，但不构成原远端操作的原子快照。
 
-新凭据只交给用户已配置的标准 `credential.helper` 保存并再次读取核验。没有可用存储 helper 时返回 `GIT_CREDENTIAL_HELPER_REQUIRED`，不会自动启用明文存储，也不会创建 AIT 自有密码库。AIT 不要求或调用 Git Credential Manager（GCM）；GCM 若恰好是用户配置的标准 helper，可由 Git 自身使用，但不是依赖。无 `onCredential` 时仍会复用已有凭据和匿名读取；确实缺少认证信息则返回 `GIT_AUTH_REQUIRED`，不会弹出 Git 交互提示。
+新凭据优先交给用户已经配置的标准 `credential.helper` 保存并再次读取核验。既有非空 helper 始终保留，即使响应包含 `storage: "store"` 也不会被覆盖。没有有效 helper 时，core 仍以 `canStore: false` 调用 `onCredential`；只有宿主已经明确告知用户 Git 标准 `store` 会把凭据以明文写入用户的 `~/.git-credentials`（或现有 XDG store），并取得明确知情同意后，才可返回 `storage: "store"`。
+
+该显式选择会在用户级/全局 Git 配置中仅为请求的安全 HTTP(S) 仓库 URL 配置标准 `store`，同时为该 URL 配置 `useHttpPath=true`，使新凭据保持仓库路径作用域；不会启用无作用域的全局 helper、改写其他 URL、接受任意 helper 命令或创建 AIT 自有密码库。配置后 core 会重新读取 helper 与 `useHttpPath` 并核验凭据。若响应省略 `storage` 且仍无 helper，则在回调后返回可操作的 `GIT_CREDENTIAL_HELPER_REQUIRED`，不修改全局配置或持久化秘密。返回 `null` 同样不产生任何配置或凭据写入。
+
+AIT 不要求或调用 Git Credential Manager（GCM）；GCM 若恰好是用户配置的标准 helper，可由 Git 自身使用，但不是依赖。无 `onCredential` 时仍会复用已有凭据和匿名读取；确实缺少认证信息则返回 `GIT_AUTH_REQUIRED`，不会弹出 Git 交互提示。
 
 远端错误保留可诊断区分：被拒凭据为 `GIT_AUTH_REJECTED`，明确无权限为 `GIT_REMOTE_ACCESS_DENIED`，404 等无法判断认证还是仓库存在性的情况为 `GIT_REMOTE_ACCESS_UNDETERMINED`，保存后无法读回为 `GIT_CREDENTIAL_STORE_FAILED`。一次已拒凭据最多触发一次受控更新或账号切换；权限不足和原因不明不会自动擦除已有凭据。密码或令牌不会进入业务结果、进度、元数据、仓库 URL 或错误日志。
 
@@ -569,7 +582,7 @@ export async function implementFeature(
 | `GENERATION_RECEIPTS_FAILED`、`CONFIRMATION_REQUIRED`、`CONFIRMATION_STALE` | 回执门禁未通过、缺确认计划或计划过期；先用相应只读接口核对事实 |
 | `GIT_AUTH_REQUIRED`、`GIT_AUTH_CANCELLED`、`GIT_AUTH_REJECTED` | 远端需要宿主提供认证、用户取消，或所选凭据被拒；按请求原因决定是否重新提示，不让 Git 子进程交互 |
 | `GIT_REMOTE_ACCESS_DENIED`、`GIT_REMOTE_ACCESS_UNDETERMINED` | 明确权限不足，或无法可靠区分认证问题与仓库不存在；保留已有凭据，不自动删除或盲目重试 |
-| `GIT_CREDENTIAL_HELPER_REQUIRED`、`GIT_CREDENTIAL_STORE_FAILED` | 缺少标准凭据存储 helper，或 approve 后无法按所选账号读回；先修复 Git helper 配置 |
+| `GIT_CREDENTIAL_HELPER_REQUIRED`、`GIT_CREDENTIAL_STORE_FAILED` | 回调未选择明文标准 store 且仍缺少 helper，或配置/approve 后无法按所选账号读回；可取得知情同意后返回 `storage: "store"`，或由用户另行配置标准 helper |
 | `ACCEPTANCE_FAILED`、`GIT_FAILED`、`REVERT_PRECHECK_FAILED`、`REVERT_FAILED`、`MERGE_ROLLBACK` | 验收、提交或恢复未正常完成；检查业务结果与 `version.inspect` 的恢复记录后再决定操作 |
 | `INTERNAL_ERROR` | 未预期异常，保留消息并检查实际状态，不自动重试写操作 |
 

@@ -210,10 +210,19 @@ function credentialResponse(value: unknown): GitCredentialResponse | null {
   } catch {
     return null;
   }
-  if (entries.length !== 2 || entries.some(([key]) => key !== "username" && key !== "password")) return null;
+  if (entries.some(([key]) => !["username", "password", "storage"].includes(key))) return null;
   const response = Object.fromEntries(entries) as Record<string, unknown>;
-  if (!credentialField(response.username) || !credentialField(response.password)) return null;
-  return { username: response.username, password: response.password };
+  const storage = response.storage;
+  if (!Object.hasOwn(response, "username") || !Object.hasOwn(response, "password")
+    || !credentialField(response.username) || !credentialField(response.password)
+    || (storage !== undefined && storage !== "store")) {
+    return null;
+  }
+  return {
+    username: response.username,
+    password: response.password,
+    ...(storage === "store" ? { storage } : {}),
+  };
 }
 
 const credentialCallbackFailed = "Git credential callback failed";

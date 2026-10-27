@@ -74,9 +74,12 @@ function credentialResponse(value: unknown): value is GitCredentialResponse | nu
   if (value === null) return true;
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  return Object.keys(record).length === 2
+  const keys = Object.keys(record);
+  return (keys.length === 2 || keys.length === 3)
+    && keys.every((key) => key === "username" || key === "password" || key === "storage")
     && Object.hasOwn(record, "username") && Object.hasOwn(record, "password")
-    && credentialField(record.username) && credentialField(record.password);
+    && credentialField(record.username) && credentialField(record.password)
+    && (record.storage === undefined || record.storage === "store");
 }
 
 interface PendingCredential {

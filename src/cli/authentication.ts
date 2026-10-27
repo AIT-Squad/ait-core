@@ -32,8 +32,24 @@ export async function requestGitCredential(
   }
 
   try {
-    const { input, password } = await import("@inquirer/prompts");
+    const { confirm, input, password } = await import("@inquirer/prompts");
     const context = { input: process.stdin, output: process.stderr };
+    let storage: "store" | undefined;
+
+    if (!request.canStore) {
+      const consented = await confirm({
+        message: [
+          `No Git credential helper is configured for ${request.url}.`,
+          "Git credential-store saves credentials unencrypted in your user ~/.git-credentials file (or the existing XDG credential store).",
+          "Enable it in user Git config for only this repository?",
+        ].join(" "),
+        default: false,
+      }, context);
+
+      if (!consented) return null;
+      storage = "store";
+    }
+
     const usernameConfig = {
       message: "Git username:",
       validate: (value: string): true | string => validateCredentialField(value, "Username"),
@@ -49,7 +65,9 @@ export async function requestGitCredential(
       validate: (value: string): true | string => validateCredentialField(value, "Password or token"),
     }, context);
 
-    return { username, password: secret };
+    return storage === undefined
+      ? { username, password: secret }
+      : { username, password: secret, storage };
   } catch (error) {
     if (isPromptCancellation(error)) return null;
     throw error;

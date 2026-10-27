@@ -1,17 +1,17 @@
 # CLI 命令参考
 
-本文适用于 `ait-core` 0.4.0，运行环境为 Node.js 22 及以上，并要求系统已安装 Git。CLI 通过同一套公共业务接口执行规格、版本、图查询、交付与回执操作。Node 集成入口见 [Node API 参考](node-api.md)。
+本文适用于 `ait-core` 0.4.1，运行环境为 Node.js 22 及以上，并要求系统已安装 Git。CLI 通过同一套公共业务接口执行规格、版本、图查询、交付与回执操作。Node 集成入口见 [Node API 参考](node-api.md)。
 
 ## 安装与运行目录
 
 本次开发交付使用已构建、打包的本地 tarball，安装后同时提供 `ait` 命令：
 
 ```sh
-npm install --global /absolute/path/ait-core-0.4.0.tgz
+npm install --global /absolute/path/ait-core-0.4.1.tgz
 ait init --name demo
 ```
 
-本页不表示 0.4.0 已发布到公开 registry。只有目标版本已经发布到所配置的 registry 时，才可按包名安装：
+本页不表示 0.4.1 已发布到公开 registry。只有目标版本已经发布到所配置的 registry 时，才可按包名安装：
 
 ```sh
 npm install --global ait-core
@@ -68,7 +68,7 @@ npm install --global ait-core
 
 `stage` 为 `read`、`validate`、`assemble`、`write_bundle`、`register_delivery`、`acceptance`、`git` 或 `persist`；`status` 为 `started`、`completed` 或 `failed`。一次操作不保证出现所有阶段；事件不表示完成百分比，最终结果信封才是调用结论。脚本应分别处理 stdout 和 stderr。
 
-认证准备是 stderr 的明确例外：在真实 TTY 中需要新凭据时，AIT 会在 stderr 显示用户名提示和遮蔽输入的密码/token 提示，这些交互文字不是进度 JSON。提示期间产生的进度事件会先排队，提示结束后再以完整 JSON 行输出，stdout 仍只包含最终单行结果信封。CI 或其他非 TTY 调用不得把 stderr 假定为纯 JSON 流。
+认证准备是 stderr 的明确例外：在真实 TTY 中需要新凭据时，如果没有适用的 credential helper，AIT 会先在 stderr 说明标准 Git credential-store 的明文存储位置和仓库作用域，并显示默认选择为 No 的确认；用户明确同意后，才依次显示可编辑用户名和遮蔽输入的密码/token 提示。已有 helper 时跳过存储确认，直接沿用用户名、密码/token 提示。这些交互文字不是进度 JSON。提示期间产生的进度事件会先排队，提示结束后再以完整 JSON 行输出，stdout 仍只包含最终单行结果信封。CI 或其他非 TTY 调用不得把 stderr 假定为纯 JSON 流。
 
 结果不包含 `next_action`，也不提供下一次调用指令。读取背景、生成、运行测试和安排后续调用由调用方负责。CLI 不提供 `cancel`、取消状态或取消错误码；外部终止进程属于中断恢复，不承诺撤销此前副作用。同一项目的写操作应串行执行。
 
@@ -138,7 +138,7 @@ ait-core 通过 `simple-git` 调用系统 Git，不实现自己的 Git 协议栈
 
 HTTP(S) 远端操作按以下顺序进行：先解析 Git 实际使用的有效端点，并以 `git credential fill` 查找匹配账号的现有凭据；读取操作没有凭据时，会先做一次禁用 helper 的匿名读取探测，公开仓库因此无需询问；确认需要认证后，AIT 才请求用户名与密码/token，经配置的 helper 保存并回读验证，再重试一次原操作。写入不会以匿名读取推断写权限。纯本地 Git 操作不查询凭据，SSH/scp 使用预配置的 key 或 agent，也不会请求 HTTP 密码。
 
-CLI 只在 stdin 与 stderr 都是 TTY 时显示凭据准备界面。用户名可编辑，密码/token 输入会遮蔽；取消返回 `GIT_AUTH_CANCELLED`。管道、CI 或其他非 TTY 环境不会提示，缺少凭据时返回 `GIT_AUTH_REQUIRED`。需要保存新凭据但没有适用的 helper 时返回 `GIT_CREDENTIAL_HELPER_REQUIRED`；AIT 不自动创建明文凭据文件，也不把 secret 放进 argv、远端 URL、进度或结果。`--git-username` 只在 `clone` 和 `push` 上可用，没有全局同名参数。
+CLI 只在 stdin 与 stderr 都是 TTY 时显示凭据准备界面。用户名可编辑，密码/token 输入会遮蔽；提示不写 stdout。管道、CI 或其他非 TTY 环境不会提示，缺少凭据时返回 `GIT_AUTH_REQUIRED`。如果没有适用的 helper，AIT 会在询问用户名和密码/token 之前显示安全远端 URL，并明确说明 Git credential-store 会把凭据未加密地写入用户的 `~/.git-credentials`（或既有 XDG store），同时只在用户 Git 配置中为该仓库启用路径作用域；确认默认为 No。拒绝或取消时不会继续收集用户名或密码，也不会写 Git 配置或凭据，并返回取消结果。明确同意后，AIT 才收集凭据、配置该仓库作用域的标准 `store` helper、保存并回读验证，再继续原来的非交互 Git 操作。配置或回读失败返回 `GIT_CREDENTIAL_HELPER_REQUIRED` 或 `GIT_CREDENTIAL_STORE_FAILED`，不会静默降级。已有非空 helper 不会被覆盖或改写，也不会出现这一步明文存储确认。AIT 不创建自定义密码库，不把 secret 放进 argv、远端 URL、进度或结果。`--git-username` 只在 `clone` 和 `push` 上可用，没有全局同名参数。
 
 权限与认证并非所有服务端都能可靠区分。明确的权限拒绝返回 `GIT_REMOTE_ACCESS_DENIED` 并保留已有凭据；凭据被明确拒绝可返回 `GIT_AUTH_REJECTED`。404、repository-not-found 等含义不明确的响应返回 `GIT_REMOTE_ACCESS_UNDETERMINED`，TLS、连接及其他无关失败保留原 Git 错误；这些情况不会触发盲目账号轮试或删除凭据。多账号时最多允许用户明确选择另一个账号并重试一次。
 
@@ -645,7 +645,7 @@ $neighbors = Invoke-Ait -CliArgs @('specgraph', 'query', '[FSD]-hello_cli:greeti
 | `GIT_AUTH_CANCELLED`、`GIT_AUTH_REJECTED` | 用户取消了 AIT 凭据提示，或服务端/输入拒绝所选凭据；核对账号与 token 后显式重试，不自动轮试所有账号 |
 | `GIT_REMOTE_ACCESS_DENIED` | 已选账号被明确判定无权限；已有凭据会保留，可用 `--git-username` 明确选择另一个账号后重试 |
 | `GIT_REMOTE_ACCESS_UNDETERMINED` | 404、repository-not-found 等结果无法安全区分地址、可见性与认证问题；核对远端和权限，不把它直接当成密码错误 |
-| `GIT_CREDENTIAL_HELPER_REQUIRED`、`GIT_CREDENTIAL_STORE_FAILED` | 没有适用的标准 Git credential helper，或 helper 未能保存并回读所选凭据；修复 Git helper 配置，AIT 不会自行落明文凭据 |
+| `GIT_CREDENTIAL_HELPER_REQUIRED`、`GIT_CREDENTIAL_STORE_FAILED` | 没有适用的标准 Git credential helper 且用户未授权仓库作用域的明文 `store` 配置，或 helper 配置、保存、回读验证失败；可在真实 TTY 中重新选择，或自行修复 Git helper 配置。AIT 只在明确知情同意后启用标准 Git store，不静默写入凭据 |
 | `NOT_AT_PROJECT_ROOT`、`CWD_INSIDE_PROJECT_DOCS`、`PROJECT_DOCS_MALFORMED` | 切到正确宿主根，检查项目布局；不要从 `project-docs` 内运行 |
 | `CONFIG_UNREADABLE`、`INDEX_UNREADABLE`、`GRAPH_UNREADABLE`、`CHUNK_PARSE_ERROR` | 存储不可读或结构损坏；保留错误定位，恢复合法来源，不能将错误视为无数据 |
 | `SPEC_CONTENT_MISMATCH`、`MERGE_SOURCE_MISSING`、`MERGE_TARGET_MISSING`、`GOVERNANCE_SOURCE_MISSING` | 索引、关系、版本身份与真实规格不一致，或所需来源缺失；核对原始状态 |

@@ -41,6 +41,8 @@ export interface GitCredentialRequest {
 export interface GitCredentialResponse {
   username: string;
   password: string;
+  /** Explicit informed consent to enable Git's standard plaintext credential store for this remote. */
+  storage?: "store";
 }
 
 export type GitCredentialHandler = (

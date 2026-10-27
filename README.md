@@ -8,7 +8,7 @@ PRD → FSD（可递归分解）→ TDD（一文件一映射）→ 上下文交�
 
 core 提供库与 `ait` CLI；CLI 直接适配同一公共 Node API。ait-pi、ait-skill 是独立的宿主胶水，负责模型调用、工具接入和实际拦截；core 不调用 LLM、不创建 agent、不生成内容。
 
-本文适用于 **0.4.0** 公共接口。0.3.0 在 0.2.0 一次性迁移后的对象 API 上增加了双仓克隆与共享仓库配置能力，0.3.1 修正了仓库 URL 校验、原始 origin 识别和 Git 错误展示；0.4.0 统一了 Git 执行与凭据准备，并保持既有 47 个公共方法。完整参数、默认值、返回值、错误和流程示例见：
+本文适用于 **0.4.1** 公共接口。0.3.0 在 0.2.0 一次性迁移后的对象 API 上增加了双仓克隆与共享仓库配置能力，0.3.1 修正了仓库 URL 校验、原始 origin 识别和 Git 错误展示；0.4.0 统一了 Git 执行与凭据准备，0.4.1 补全缺少 credential helper 时的显式引导，两者均保持既有 47 个公共方法。完整参数、默认值、返回值、错误和流程示例见：
 
 - [Node API 参考](docs/node-api.md)：`createCoreApi` 分组接口、内存交付和宿主接入。
 - [CLI 参考](docs/cli.md)：命令行参数、文件交付和纯 CLI 回执闭环。
@@ -27,14 +27,14 @@ npm pack
 
 源码交付还必须在不复用 `node_modules` 的干净源码副本中，以仓库提交的 `package-lock.json` 执行 `npm ci`，并继续完成 typecheck 与 build。已有依赖目录中的回归通过或已打出的 tarball 可证明相应环境/制品可用，但不能替代 fresh-source 锁文件验收；若 `npm ci` 报告锁文件缺项或与 `package.json` 不一致，应修复并提交锁文件后重新执行 `npm ci`，不要删除锁文件或使用 `--force` 掩盖问题。
 
-首次干净安装需要能从锁文件记录的来源取得依赖：可使用已包含所需包的可信 npm 缓存，否则需要网络访问 registry。离线或权限受限时，即使部分可选依赖未落地或安装过程表面成功，也不能据此断言依赖闭包完整；应结合锁文件闭包检查与干净 `npm ci` 结果确认。v0.16 曾修复源码锁缺项并补强该验证路径；当时 npm 包版本保持 **0.3.0**，运行时 API 和依赖范围未变。当前 npm 包版本为 **0.4.0**。
+首次干净安装需要能从锁文件记录的来源取得依赖：可使用已包含所需包的可信 npm 缓存，否则需要网络访问 registry。离线或权限受限时，即使部分可选依赖未落地或安装过程表面成功，也不能据此断言依赖闭包完整；应结合锁文件闭包检查与干净 `npm ci` 结果确认。v0.16 曾修复源码锁缺项并补强该验证路径；当时 npm 包版本保持 **0.3.0**，运行时 API 和依赖范围未变。当前 npm 包版本为 **0.4.1**。
 
 完整测试依赖构建产物，`npm test` 的 `pretest` 会先构建；`npm pack` 的 `prepack` 也会构建。构建失败时不能用陈旧产物作为验收依据。以 `npm pack` 输出的实际 `.tgz` 文件名为准，下面路径需替换成该文件的绝对路径。
 
 对已有项目或准备执行 `init` 的项目，可在项目根本地安装：
 
 ```sh
-npm install "/absolute/path/to/ait-core-0.4.0.tgz"
+npm install "/absolute/path/to/ait-core-0.4.1.tgz"
 npm ls ait-core --depth=0
 npm exec -- ait --version
 ```
@@ -51,7 +51,7 @@ npm ls ait-core --depth=0
 从已有 AIT 文档仓恢复项目时，先在项目根之外安装 AIT（例如全局安装本地 tarball），然后创建并进入一个**空的最终项目根**，直接在当前目录执行：
 
 ```sh
-npm install --global "/absolute/path/to/ait-core-0.4.0.tgz"
+npm install --global "/absolute/path/to/ait-core-0.4.1.tgz"
 mkdir restored-project
 cd restored-project
 ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <docs-branch>] [--git-username <account>]
@@ -65,17 +65,19 @@ ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch 
 
 ### Git 凭据与非交互传输
 
-所有 Git 传输本身保持非交互：ait-core 禁用 Git 终端提示、askpass 和 `credential.interactive`，不把密码或 token 放入命令参数、远端 URL、进度或日志。AIT 的 CLI 提示是传输开始前的显式凭据准备界面，不会把 Git 子进程切换成交互模式。AIT 不依赖 Git Credential Manager（GCM）、提供商账号 API 或自建密码库；凭据的保存和读取由用户已配置的标准 Git `credential.helper` 负责。GCM 可以作为用户自行选择的 helper，但不是必需组件。
+所有 Git 传输本身保持非交互：ait-core 禁用 Git 终端提示、askpass 和 `credential.interactive`，不把密码或 token 放入命令参数、远端 URL、进度或日志。AIT 的 CLI 提示是传输开始前的显式凭据准备界面，不会把 Git 子进程切换成交互模式。AIT 不依赖 Git Credential Manager（GCM）、提供商账号 API 或自建密码库；凭据的保存和读取使用标准 Git `credential.helper`。已有 helper 会原样保留，GCM 可以作为用户自行选择的 helper，但不是必需组件。
 
 对于 HTTP(S) 远端，AIT 按以下顺序处理：
 
 1. 解析 Git 实际使用的有效端点，并通过标准 `git credential fill` 查询对应账号的已有凭据；已有可用凭据时直接执行原命令。
 2. 读取操作没有匹配凭据时，先做一次禁用 helper 的匿名读取探测；公开仓库可继续而不询问。写入操作不会用读取探测推断写权限。
-3. 确认需要认证时，AIT 才请求账号和密码或 token，经已配置的 helper 保存并回读验证，然后重试一次原操作。没有可存储凭据的 helper 时返回 `GIT_CREDENTIAL_HELPER_REQUIRED`，不会自动落明文文件或假称已保存。
+3. 确认需要认证时，AIT 才进入凭据准备。已有 helper 时请求账号和密码或 token，经该 helper 保存并回读验证，然后重试一次原操作。
+4. 没有 helper 且 CLI 可交互时，AIT 先显示安全的仓库 URL，并明确说明标准 Git `store` 会把凭据以明文写入用户的 `~/.git-credentials`（或现有 XDG store），配置只按该 HTTP(S) 仓库 URL 写入用户 Git 配置并启用 `useHttpPath`。此确认默认拒绝；只有用户明确同意后才继续询问用户名和隐藏的密码/token。拒绝或取消不会写入 Git 配置或凭据。
+5. 同意后，AIT 为该仓库配置 URL 作用域的 `credential.helper=store`，保存并回读核验凭据，再执行原操作；不会启用无作用域的全局 helper，也不会覆盖已有 helper。宿主未同意存储或 helper 配置仍不可用时返回 `GIT_CREDENTIAL_HELPER_REQUIRED` 或 `GIT_CREDENTIAL_STORE_FAILED`，不会假称已保存。
 
 CLI 仅在 stdin 和 stderr 都是 TTY 时显示用户名及隐藏的密码/token 提示；取消返回 `GIT_AUTH_CANCELLED`。在 CI、管道或其他非 TTY 环境中不会提示，缺少凭据时稳定返回 `GIT_AUTH_REQUIRED`。`ait clone` 和 `ait push` 可用 `--git-username <account>` 选择或约束账号；该值只是本次调用的账号提示，不会枚举或轮试凭据库中的所有账号。多账号环境中，如果已有账号被拒绝或没有权限，最多允许调用方明确选择另一个账号并重试一次。
 
-Node 集成默认同样不提示。需要准备凭据时，使用 `createCoreApi({ gitUsername, onCredential })`；回调收到安全 URL、读写操作、原因、账号提示、尝试次数和是否可保存，返回 `{username,password}` 或 `null`。回调只在宿主主线程执行，可以是异步函数；不得从该回调重入同一 AIT 写操作。SSH、scp 和本地/file 远端不请求 HTTP 用户名密码，继续使用预配置的 SSH key 或 agent，并保持非交互。
+Node 集成默认同样不提示。需要准备凭据时，使用 `createCoreApi({ gitUsername, onCredential })`；回调收到安全 URL、读写操作、原因、账号提示、尝试次数和 `canStore`。已有 helper 时 `canStore:true`，回调返回 `{username,password}` 或 `null`。缺少 helper 时 `canStore:false`；宿主只有在已经取得用户对上述仓库作用域明文 Git store 的知情同意后，才应返回 `{username,password,storage:"store"}`。省略 `storage` 不会配置 helper，`null` 表示取消且不写配置或凭据。回调只在宿主主线程执行，可以是异步函数；不得从该回调重入同一 AIT 写操作。SSH、scp 和本地/file 远端不请求 HTTP 用户名密码，继续使用预配置的 SSH key 或 agent，并保持非交互。
 
 认证相关稳定错误码包括 `GIT_AUTH_REQUIRED`、`GIT_AUTH_CANCELLED`、`GIT_AUTH_REJECTED`、`GIT_REMOTE_ACCESS_DENIED`、`GIT_REMOTE_ACCESS_UNDETERMINED`、`GIT_CREDENTIAL_HELPER_REQUIRED` 和 `GIT_CREDENTIAL_STORE_FAILED`。明确的权限拒绝不会删除已有凭据；404、repository-not-found、TLS、连接失败等不能安全判断为“密码错误”的情况不会触发盲目换号或擦除凭据。`clone` 的认证码作为操作错误向上传递；`push` 仍按宿主仓与文档仓分别把失败码和原因写入各自的 `detail`，调用方必须逐仓检查结果。
 
@@ -236,7 +238,7 @@ generation_receipts:
 
 ## 兼容方向与版本号
 
-0.2.0 是开发期的一次性公共接口迁移。0.3.0 保留该迁移结果，并在 `core.project` 上增加 `clone`、`getRepositories` 和 `setRepositories`；0.3.1 继续保留这些接口并修正仓库 URL 处理；0.4.0 保持 47 个方法不变，新增工厂级 Git 凭据回调和账号提示，并统一 Git 执行。它不恢复以下五个旧函数的包根兼容导出：
+0.2.0 是开发期的一次性公共接口迁移。0.3.0 保留该迁移结果，并在 `core.project` 上增加 `clone`、`getRepositories` 和 `setRepositories`；0.3.1 继续保留这些接口并修正仓库 URL 处理；0.4.0 保持 47 个方法不变，新增工厂级 Git 凭据回调和账号提示，并统一 Git 执行；0.4.1 保持同样的 47 个方法和签名，为凭据响应增加可选的 `storage?: "store"`，用于缺少 helper 时的显式明文存储授权。它不恢复以下五个旧函数的包根兼容导出：
 
 | 已移除出口 | 替代方式 |
 | --- | --- |

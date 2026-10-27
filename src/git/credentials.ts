@@ -118,7 +118,7 @@ async function prepareAndRetry(
   const context = authentication.getStore();
   if (!context?.onCredential) return failure(reason === "rejected" ? "GIT_AUTH_REJECTED" : reason === "denied" ? "GIT_REMOTE_ACCESS_DENIED" : "GIT_AUTH_REQUIRED");
 
-  if (!hasCredentialHelper(cwd, endpoint, options)) return failure("GIT_CREDENTIAL_HELPER_REQUIRED");
+  const canStore = hasCredentialHelper(cwd, endpoint, options);
 
   let response: GitCredentialResponse | null;
   context.requestingCredential = true;
@@ -129,7 +129,7 @@ async function prepareAndRetry(
       reason,
       ...(username === undefined ? {} : { username }),
       attempt: 1,
-      canStore: true,
+      canStore,
     });
   } catch {
     return failure("GIT_AUTH_REQUIRED", "Git credential callback failed");
@@ -141,6 +141,10 @@ async function prepareAndRetry(
   if (!validCredentialResponse(response)) return failure("GIT_AUTH_REJECTED", "Git credential response is invalid");
   if (reason === "denied" && username === response.username) {
     return failure("GIT_REMOTE_ACCESS_DENIED", "The selected account lacks permission; its existing credential was preserved");
+  }
+  const helperPreparation = ensureCredentialHelper(cwd, endpoint, response, options);
+  if (helperPreparation !== "ready") {
+    return failure(helperPreparation === "missing" ? "GIT_CREDENTIAL_HELPER_REQUIRED" : "GIT_CREDENTIAL_STORE_FAILED");
   }
   if (!storeAndVerifyCredential(cwd, endpoint, response, options)) {
     return failure("GIT_CREDENTIAL_STORE_FAILED");
@@ -193,6 +197,40 @@ function hasCredentialHelper(cwd: string, endpoint: string, options: GitOptions)
     else configured = true;
   }
   return configured;
+}
+
+function ensureCredentialHelper(
+  cwd: string,
+  endpoint: string,
+  response: GitCredentialResponse,
+  options: GitOptions,
+): "ready" | "missing" | "failed" {
+  if (hasCredentialHelper(cwd, endpoint, options)) return "ready";
+  if (credentialStorage(response) !== "store") return "missing";
+
+  const scope = safeRemoteUrl(endpoint);
+  const useHttpPathKey = `credential.${scope}.useHttpPath`;
+  const helperKey = `credential.${scope}.helper`;
+  const plumbing = plumbingOptions(options);
+  const useHttpPath = runGitSync(cwd, ["config", "--global", useHttpPathKey, "true"], plumbing);
+  if (useHttpPath.status !== 0) return "failed";
+  const helper = runGitSync(cwd, ["config", "--global", "--add", helperKey, "store"], {
+    ...plumbing,
+    config: [...(plumbing.config ?? []), "credential.helper="],
+  });
+  if (helper.status !== 0) return "failed";
+  return hasCredentialHelper(cwd, endpoint, options) && hasUseHttpPath(cwd, endpoint, options) ? "ready" : "failed";
+}
+
+function hasUseHttpPath(cwd: string, endpoint: string, options: GitOptions): boolean {
+  const result = runGitSync(
+    cwd,
+    ["config", "--get-urlmatch", "credential.useHttpPath", safeRemoteUrl(endpoint)],
+    plumbingOptions(options),
+  );
+  if (result.status !== 0) return false;
+  const values = result.stdout.replace(/\r\n/gu, "\n").trimEnd().split("\n");
+  return values.length > 0 && values.at(-1)?.trim().toLowerCase() === "true";
 }
 
 function storeAndVerifyCredential(
@@ -304,9 +342,17 @@ function validCredentialField(value: string): boolean {
 
 function validCredentialResponse(value: unknown): value is GitCredentialResponse {
   if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Partial<GitCredentialResponse>;
-  return typeof candidate.username === "string" && typeof candidate.password === "string"
-    && validCredentialField(candidate.username) && validCredentialField(candidate.password);
+  const candidate = value as Record<string, unknown>;
+  if (!Object.keys(candidate).every((key) => key === "username" || key === "password" || key === "storage")) return false;
+  return Object.hasOwn(candidate, "username") && Object.hasOwn(candidate, "password")
+    && typeof candidate.username === "string" && typeof candidate.password === "string"
+    && validCredentialField(candidate.username) && validCredentialField(candidate.password)
+    && (candidate.storage === undefined || candidate.storage === "store");
+}
+
+function credentialStorage(value: GitCredentialResponse): "store" | undefined {
+  const storage = (value as GitCredentialResponse & { storage?: unknown }).storage;
+  return storage === "store" ? storage : undefined;
 }
 
 function withoutRemote(options: GitOptions): GitOptions {
