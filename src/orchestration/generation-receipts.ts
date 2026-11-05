@@ -13,6 +13,7 @@ import {
   type GenerationReceipt,
   type GenerationState,
   type GenerationVerification,
+  type VersionChunkEntry,
   type VersionIndex,
   type VersionMeta,
 } from "../doc-model/schemas.js";
@@ -22,9 +23,14 @@ import { ensureWithin } from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import { loadModel, saveModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
-import { CodegenError, codegenPrepare, type CodegenBundle } from "../new-model/codegen.js";
+import {
+  CodegenError,
+  createCodegenReadSession,
+  type CodegenBundle,
+  type CodegenReadSession,
+} from "../new-model/codegen.js";
 import { normalizeTargetFile } from "../new-model/validator.js";
-import { combinedView, specType } from "../specgraph/graph-model.js";
+import { specType } from "../specgraph/graph-model.js";
 
 export type GenerationErrorCode =
   | "GENERATION_TOKEN_INVALID"
@@ -60,12 +66,27 @@ export interface GenerationVerificationCandidate {
   tdd_root: string;
   target_file: string;
   artifact: GenerationArtifactState;
-  bundle?: CodegenBundle;
   spec_error?: string;
   spec_error_code?: string;
 }
 
 type Candidate = GenerationVerificationCandidate;
+
+export interface GenerationReceiptInspection {
+  verification: GenerationVerification;
+  candidates: GenerationVerificationCandidate[];
+  deliveries: GenerationDeliveryRecord[];
+}
+
+interface ScannedCandidate {
+  candidate: Candidate;
+  finding: { code: string; message: string } | null;
+}
+
+interface GenerationReceiptScan extends GenerationReceiptInspection {
+  context: VersionContext;
+  scanned: ScannedCandidate[];
+}
 
 const TOKEN_PATTERN = /^gen-v1\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([0-9a-f]{64})$/;
 
@@ -105,6 +126,32 @@ function loadVersion(root: ProjectRoot, version: string): VersionContext {
     file,
     merged: meta.merged_at !== null || meta.phase === "merged" || index.status === "merged",
   };
+}
+
+/** Reuses the request's validated index while leaving latest-record selection to IndexManager. */
+class GenerationIndexManager extends IndexManager {
+  private readonly records = new Map<string, VersionChunkEntry[]>();
+
+  constructor(
+    root: ProjectRoot,
+    private readonly version: string,
+    private readonly index: VersionIndex,
+  ) {
+    super(root);
+    for (const record of index.chunks) {
+      const matches = this.records.get(record.id);
+      if (matches === undefined) this.records.set(record.id, [record]);
+      else matches.push(record);
+    }
+  }
+
+  override loadVersionIndex(version: string): VersionIndex {
+    return version === this.version ? this.index : super.loadVersionIndex(version);
+  }
+
+  override allVersionRecords(version: string, chunkId: string): VersionChunkEntry[] {
+    return version === this.version ? (this.records.get(chunkId) ?? []) : super.allVersionRecords(version, chunkId);
+  }
 }
 
 function baselineFile(root: ProjectRoot): string {
@@ -155,26 +202,22 @@ function enforcement(root: ProjectRoot): "report" | "block" {
   throw new ConfigUnreadableError(root.meta, "generation_receipts.enforcement 必须是 report 或 block");
 }
 
-function sourcePath(root: ProjectRoot, index: IndexManager, version: string | null, id: string, file: string): string {
-  const record = version === null ? null : index.queryVersion(version, id);
-  const directory = record === null ? root.docs : ensureWithin(root.root, path.join("versions", version!));
-  const markdown = file.replace(/\\/g, "/");
-  return fs.realpathSync(ensureWithin(directory, markdown.endsWith(".md") ? markdown : `${markdown}.md`));
-}
-
 /** Excludes target bytes, clocks, receipts, and confirmed_plan; epoch binds the delivery lifetime. */
-function specFingerprint(root: ProjectRoot, store: GenerationStore, bundle: CodegenBundle, epoch: string): string {
+function specFingerprint(
+  store: GenerationStore,
+  bundle: CodegenBundle,
+  epoch: string,
+  session: CodegenReadSession,
+): string {
   const version = store.version?.meta.version ?? null;
   if (bundle.version !== version) {
     throw new GenerationError("GENERATION_TOKEN_STALE", "交付的版本已不再是可生成的当前版本");
   }
-  const index = new IndexManager(root);
   const items = [...bundle.upstream, ...bundle.dependencies];
   const ids = new Set(items.map((item) => item.id));
-  const view = version === null ? combinedView(root) : combinedView(root, version);
   const edges = new Map<string, { src: string; dst: string; rel: string }>();
   for (const id of ids) {
-    for (const edge of [...view.edgesFrom(id), ...view.edgesTo(id)]) {
+    for (const edge of [...session.view.edgesFrom(id), ...session.view.edgesTo(id)]) {
       const identity = { src: edge.src, dst: edge.dst, rel: edge.rel };
       edges.set(canonical(identity), identity);
     }
@@ -189,7 +232,7 @@ function specFingerprint(root: ProjectRoot, store: GenerationStore, bundle: Code
     source_file: fs.realpathSync(bundle.sourceFile),
     context: items.map((item) => ({
       ...item,
-      source_file: sourcePath(root, index, version, item.id, item.file),
+      source_file: session.sourceFile(item.id, item.file),
     })),
     edges: [...edges].sort(([a], [b]) => compare(a, b)).map(([, edge]) => edge),
   }));
@@ -242,7 +285,8 @@ function validateDelivery(root: ProjectRoot, delivery: GenerationDeliveryInput, 
 
 export function issueGenerationToken(root: ProjectRoot, delivery: GenerationDeliveryInput): string {
   delivery = GenerationDeliveryInputSchema.parse(delivery);
-  const bundle = codegenPrepare(root, delivery.version, delivery.tdd_root);
+  const session = createCodegenReadSession(root, delivery.version);
+  const bundle = session.prepare(delivery.tdd_root);
   if (bundle.version !== delivery.version || bundle.tddRoot !== delivery.tdd_root ||
       bundle.targetFile !== normalizeTargetFile(delivery.target_file)) {
     throw new GenerationError("GENERATION_SPEC_CHANGED", "交付版本、TDD 或 target_file 与当前规格不一致");
@@ -259,7 +303,7 @@ export function issueGenerationToken(root: ProjectRoot, delivery: GenerationDeli
     tdd_root: bundle.tddRoot,
     target_file: bundle.targetFile,
     bundle_sha256: delivery.bundle_sha256,
-    spec_fingerprint: specFingerprint(root, store, bundle, epoch),
+    spec_fingerprint: specFingerprint(store, bundle, epoch, session),
     before_artifact: readArtifact(root, bundle.targetFile),
     receipt: null,
   };
@@ -285,16 +329,20 @@ function assertCurrentRecord(store: GenerationStore, record: GenerationDeliveryR
   }
 }
 
-function currentBundle(root: ProjectRoot, record: GenerationDeliveryRecord): CodegenBundle {
+function currentBundle(
+  record: GenerationDeliveryRecord,
+  getSession: () => CodegenReadSession,
+): { bundle: CodegenBundle; session: CodegenReadSession } {
   try {
-    const bundle = codegenPrepare(root, record.version, record.tdd_root);
+    const session = getSession();
+    const bundle = session.prepare(record.tdd_root);
     if (bundle.version !== record.version) {
       throw new GenerationError("GENERATION_TOKEN_STALE", "令牌的活动版本或基线已失效");
     }
     if (bundle.targetFile !== record.target_file) {
       throw new GenerationError("GENERATION_SPEC_CHANGED", "TDD 的 target_file 已变化");
     }
-    return bundle;
+    return { bundle, session };
   } catch (error) {
     if (error instanceof CodegenError || errorCode(error) === "CHUNK_PARSE_ERROR" || errorCode(error) === "INVALID_TARGET_FILE") {
       throw new GenerationError("GENERATION_SPEC_CHANGED", error instanceof Error ? error.message : String(error));
@@ -326,9 +374,14 @@ function historicalTarget(content: string, file: string): string {
 }
 
 /** Resolve a merged version from its retained TDD bytes, never from the later baseline. */
-function mergedTarget(root: ProjectRoot, context: VersionContext, id: string): string {
-  const latest = new IndexManager(root).queryVersion(context.meta.version, id);
-  if (latest === null || latest.action === "delete" || latest.file === null) {
+function mergedTarget(
+  root: ProjectRoot,
+  context: VersionContext,
+  id: string,
+  latest: VersionChunkEntry,
+  sources: Map<string, ReturnType<typeof parseText>>,
+): string {
+  if (latest.action === "delete" || latest.file === null) {
     throw new CodegenError("TDD_NOT_FOUND", `已合入版本 ${context.meta.version} 不保留 TDD：${id}`);
   }
   const relative = latest.file.replace(/\\/g, "/");
@@ -336,13 +389,18 @@ function mergedTarget(root: ProjectRoot, context: VersionContext, id: string): s
     ensureWithin(root.root, path.join("versions", context.meta.version)),
     relative.endsWith(".md") ? relative : `${relative}.md`,
   );
-  let text: string;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch (error) {
-    throw new CodegenError("SPEC_CONTENT_MISMATCH", `已合入版本 TDD 来源缺失或不可读：${id}（${file}）：${String(error)}`);
+  let parsed = sources.get(file);
+  if (parsed === undefined) {
+    let text: string;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      throw new CodegenError("SPEC_CONTENT_MISMATCH", `已合入版本 TDD 来源缺失或不可读：${id}（${file}）：${String(error)}`);
+    }
+    parsed = parseText(text, file);
+    sources.set(file, parsed);
   }
-  const chunk = parseText(text, file).chunks.find((entry) => entry.id === id);
+  const chunk = parsed.chunks.find((entry) => entry.id === id);
   if (chunk === undefined) {
     throw new CodegenError("SPEC_CONTENT_MISMATCH", `已合入版本 TDD 正文缺少索引声明的 chunk：${id}（${file}）`);
   }
@@ -375,8 +433,8 @@ export function registerGenerationReceipt(root: ProjectRoot, input: { generation
   if (record.version === null && stores.some((entry) => entry.version !== null && !entry.version.merged)) {
     throw new GenerationError("GENERATION_TOKEN_STALE", "已有活动版本，基线生成令牌失效");
   }
-  const bundle = currentBundle(root, record);
-  if (specFingerprint(root, store, bundle, epoch) !== record.spec_fingerprint) {
+  const current = currentBundle(record, () => createCodegenReadSession(root, record.version));
+  if (specFingerprint(store, current.bundle, epoch, current.session) !== record.spec_fingerprint) {
     throw new GenerationError("GENERATION_SPEC_CHANGED", "交付之后规格正文、来源或关系已经变化");
   }
   const artifact = readArtifact(root, record.target_file);
@@ -404,47 +462,12 @@ export function registerGenerationReceipt(root: ProjectRoot, input: { generation
   return publicReceipt(receipt);
 }
 
-export function generationVerificationCandidates(root: ProjectRoot, version: string): GenerationVerificationCandidate[] {
-  const context = loadVersion(root, version);
-  const index = new IndexManager(root);
-  const result = new Map<string, Candidate>();
-  const add = (candidate: Candidate) => result.set(`${candidate.tdd_root}\0${candidate.target_file}`, candidate);
-  const ids = [...new Set(context.index.chunks.map((entry) => entry.id))].sort(compare);
-  for (const id of ids) {
-    const latest = index.queryVersion(context.meta.version, id);
-    if (latest === null || latest.action === "delete" || id.includes(":") ||
-        specType(id, latest.file ?? undefined) !== "tdd") continue;
-    try {
-      if (context.merged) {
-        const target = mergedTarget(root, context, id);
-        add({ tdd_root: id, target_file: target, artifact: readArtifact(root, target) });
-      } else {
-        const bundle = codegenPrepare(root, context.meta.version, id);
-        add({ tdd_root: id, target_file: bundle.targetFile, artifact: readArtifact(root, bundle.targetFile), bundle });
-      }
-    } catch (error) {
-      if (!(error instanceof CodegenError) && errorCode(error) !== "CHUNK_PARSE_ERROR" && errorCode(error) !== "INVALID_TARGET_FILE") throw error;
-      const target = context.meta.generation?.deliveries.find((record) => record.tdd_root === id)?.target_file ?? "";
-      add({
-        tdd_root: id,
-        target_file: target,
-        artifact: target === "" ? { state: "absent", sha256: null } : readArtifact(root, target),
-        spec_error: error instanceof Error ? error.message : String(error),
-        spec_error_code: typeof errorCode(error) === "string" ? errorCode(error) as string : "SPEC_CONTENT_MISMATCH",
-      });
-    }
-  }
-  for (const record of context.meta.generation?.deliveries ?? []) {
-    const artifact = readArtifact(root, record.target_file);
-    if (artifact.state !== record.before_artifact.state || artifact.sha256 !== record.before_artifact.sha256) {
-      const key = `${record.tdd_root}\0${record.target_file}`;
-      if (!result.has(key)) add({ tdd_root: record.tdd_root, target_file: record.target_file, artifact });
-    }
-  }
-  return [...result.values()].sort((a, b) => compare(a.tdd_root, b.tdd_root) || compare(a.target_file, b.target_file));
-}
-
-function candidateFinding(root: ProjectRoot, store: GenerationStore, candidate: Candidate): { code: string; message: string } | null {
+function candidateFinding(
+  store: GenerationStore,
+  candidate: Candidate,
+  getSession: () => CodegenReadSession,
+  prepared?: { bundle: CodegenBundle; session: CodegenReadSession },
+): { code: string; message: string } | null {
   const record = store.state?.deliveries.find((entry) => entry.tdd_root === candidate.tdd_root);
   if (record === undefined || record.receipt === null) {
     return { code: "GENERATION_RECEIPT_MISSING", message: "缺少与最新交付绑定的生成回执" };
@@ -463,8 +486,8 @@ function candidateFinding(root: ProjectRoot, store: GenerationStore, candidate: 
     }
     if (candidate.spec_error !== undefined) throw new GenerationError("GENERATION_SPEC_CHANGED", candidate.spec_error);
     if (!store.version?.merged) {
-      const bundle = candidate.bundle ?? currentBundle(root, record);
-      if (specFingerprint(root, store, bundle, store.state!.epoch) !== record.spec_fingerprint) {
+      const current = prepared ?? currentBundle(record, getSession);
+      if (specFingerprint(store, current.bundle, store.state!.epoch, current.session) !== record.spec_fingerprint) {
         throw new GenerationError("GENERATION_SPEC_CHANGED", "交付之后规格正文、来源或关系已经变化");
       }
     }
@@ -480,35 +503,123 @@ function candidateFinding(root: ProjectRoot, store: GenerationStore, candidate: 
   return null;
 }
 
-export function verifyGenerationReceipts(root: ProjectRoot, version: string): GenerationVerification {
+function scanGenerationReceipts(root: ProjectRoot, version: string, tddRootId?: string): GenerationReceiptScan {
   const policy = enforcement(root);
   const context = loadVersion(root, version);
-  const store = { state: context.meta.generation, version: context };
+  const store: GenerationStore = { state: context.meta.generation, version: context };
+  const deliveries = (store.state?.deliveries ?? [])
+    .filter((record) => tddRootId === undefined || record.tdd_root === tddRootId);
+  const index = new GenerationIndexManager(root, context.meta.version, context.index);
+  const artifacts = new Map<string, GenerationArtifactState>();
+  const mergedSources = new Map<string, ReturnType<typeof parseText>>();
+  const result = new Map<string, ScannedCandidate>();
+  let session: CodegenReadSession | undefined;
+  const getSession = (): CodegenReadSession => {
+    session ??= createCodegenReadSession(root, context.meta.version);
+    return session;
+  };
+  const artifactFor = (target: string): GenerationArtifactState => {
+    const cached = artifacts.get(target);
+    if (cached !== undefined) return cached;
+    const artifact = readArtifact(root, target);
+    artifacts.set(target, artifact);
+    return artifact;
+  };
+  const add = (
+    candidate: Candidate,
+    prepared?: { bundle: CodegenBundle; session: CodegenReadSession },
+  ): void => {
+    const finding = candidateFinding(store, candidate, getSession, prepared);
+    result.set(`${candidate.tdd_root}\0${candidate.target_file}`, { candidate, finding });
+  };
+
+  const ids = [...new Set(context.index.chunks.map((entry) => entry.id))]
+    .filter((id) => tddRootId === undefined || id === tddRootId)
+    .sort(compare);
+  for (const id of ids) {
+    const latest = index.queryVersion(context.meta.version, id);
+    if (latest === null || latest.action === "delete" || id.includes(":") ||
+        specType(id, latest.file ?? undefined) !== "tdd") continue;
+    try {
+      if (context.merged) {
+        const target = mergedTarget(root, context, id, latest, mergedSources);
+        add({ tdd_root: id, target_file: target, artifact: artifactFor(target) });
+      } else {
+        const currentSession = getSession();
+        const bundle = currentSession.prepare(id);
+        add(
+          { tdd_root: id, target_file: bundle.targetFile, artifact: artifactFor(bundle.targetFile) },
+          { bundle, session: currentSession },
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof CodegenError) && errorCode(error) !== "CHUNK_PARSE_ERROR" && errorCode(error) !== "INVALID_TARGET_FILE") throw error;
+      const target = deliveries.find((record) => record.tdd_root === id)?.target_file ?? "";
+      add({
+        tdd_root: id,
+        target_file: target,
+        artifact: target === "" ? { state: "absent", sha256: null } : artifactFor(target),
+        spec_error: error instanceof Error ? error.message : String(error),
+        spec_error_code: typeof errorCode(error) === "string" ? errorCode(error) as string : "SPEC_CONTENT_MISMATCH",
+      });
+    }
+  }
+  for (const record of deliveries) {
+    const artifact = artifactFor(record.target_file);
+    if (artifact.state !== record.before_artifact.state || artifact.sha256 !== record.before_artifact.sha256) {
+      const key = `${record.tdd_root}\0${record.target_file}`;
+      if (!result.has(key)) add({ tdd_root: record.tdd_root, target_file: record.target_file, artifact });
+    }
+  }
+
+  const scanned = [...result.values()].sort((a, b) =>
+    compare(a.candidate.tdd_root, b.candidate.tdd_root) || compare(a.candidate.target_file, b.candidate.target_file));
   const findings: GenerationVerification["findings"] = [];
-  for (const candidate of generationVerificationCandidates(root, version)) {
-    const finding = candidateFinding(root, store, candidate);
+  for (const { candidate, finding } of scanned) {
     if (finding !== null) findings.push({ ...finding, tdd_root: candidate.tdd_root, target_file: candidate.target_file });
   }
   findings.sort((a, b) => compare(a.tdd_root, b.tdd_root) || compare(a.target_file, b.target_file) || compare(a.code, b.code));
-  return { enforcement: policy, passed: policy === "report" || findings.length === 0, findings };
+  return {
+    context,
+    scanned,
+    verification: { enforcement: policy, passed: policy === "report" || findings.length === 0, findings },
+    candidates: scanned.map(({ candidate }) => candidate),
+    deliveries,
+  };
+}
+
+export function inspectGenerationReceipts(
+  root: ProjectRoot,
+  version: string,
+  tddRootId?: string,
+): GenerationReceiptInspection {
+  const { verification, candidates, deliveries } = scanGenerationReceipts(root, version, tddRootId);
+  return { verification, candidates, deliveries };
+}
+
+export function generationVerificationCandidates(root: ProjectRoot, version: string): GenerationVerificationCandidate[] {
+  return inspectGenerationReceipts(root, version).candidates;
+}
+
+export function verifyGenerationReceipts(root: ProjectRoot, version: string): GenerationVerification {
+  return inspectGenerationReceipts(root, version).verification;
 }
 
 /** Internal confirm/merge binding; deliberately not part of the package root API. */
 export function generationFingerprint(root: ProjectRoot, version: string): string {
-  const policy = enforcement(root);
-  const context = loadVersion(root, version);
-  const store = { state: context.meta.generation, version: context };
+  const scan = scanGenerationReceipts(root, version);
+  const { context } = scan;
   return digest(canonical({
-    enforcement: policy,
+    enforcement: scan.verification.enforcement,
     version,
     created_at: context.meta.created_at,
     phase: context.meta.phase,
     generation: context.meta.generation,
-    candidates: generationVerificationCandidates(root, version).map((candidate) => ({
+    candidates: scan.scanned.map(({ candidate, finding }) => ({
       tdd_root: candidate.tdd_root,
       target_file: candidate.target_file,
       artifact: candidate.artifact,
-      finding: candidateFinding(root, store, candidate),
+      finding,
     })),
   }));
 }

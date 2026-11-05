@@ -985,6 +985,8 @@ beforeAll(async () => {
   write(path.join(consumer, "package.json"), '{"private":true,"type":"module"}\n');
   const distribution = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8")) as Data;
   expect(distribution.scripts).toMatchObject({ prepack: "npm run build", pretest: "npm run build" });
+  expect(distribution.version).toBeTypeOf("string");
+  expect(distribution.version).toMatch(/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/);
   requireCurrentProductionBuild(REPO);
   // pretest builds once before workers start. Packing must only consume those
   // validated files; rebuilding shared dist here races other suites' workers.
@@ -999,7 +1001,7 @@ beforeAll(async () => {
   expect(fs.lstatSync(packageRoot).isSymbolicLink()).toBe(false);
   const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")) as Data;
   expect(manifest.name).toBe("ait-core");
-  expect(manifest.version).toBe("0.4.1");
+  expect(manifest.version).toBe(distribution.version);
   expect(manifest.version).toBe(packs[0]!.version);
   const runtimeDependencies = {
     "@inquirer/prompts": "7.10.1",

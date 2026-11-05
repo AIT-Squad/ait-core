@@ -12,10 +12,7 @@ import { IndexManager } from "../indexing/index-manager.js";
 import { runGitSync } from "../git/runner.js";
 import { CodegenError } from "../new-model/codegen.js";
 import { getEffectiveGovernancePolicy } from "../new-model/governance.js";
-import {
-  generationVerificationCandidates,
-  verifyGenerationReceipts,
-} from "../orchestration/generation-receipts.js";
+import { inspectGenerationReceipts } from "../orchestration/generation-receipts.js";
 import {
   VersionManagerError,
   buildReconciliation,
@@ -177,26 +174,17 @@ export function inspectVersion(root: ProjectRoot, version: string): VersionInspe
   };
 }
 
-/** Project the receipt verifier's candidate set without manufacturing absent targets. */
-function generationCandidates(root: ProjectRoot, version: string, tddRootId?: string) {
-  return generationVerificationCandidates(root, version)
-    .filter((candidate) => tddRootId === undefined || candidate.tdd_root === tddRootId)
-    .map((candidate) => {
-      if (candidate.target_file === "" && candidate.spec_error !== undefined) {
-        throw Object.assign(new Error(candidate.spec_error), { code: candidate.spec_error_code ?? "SPEC_CONTENT_MISMATCH" });
-      }
-      return candidate;
-    });
-}
-
 export function generationStatus(root: ProjectRoot, input: { version: string; tddRootId?: string }): GenerationStatus {
-  const context = loadVersion(root, input.version);
-  const candidates = generationCandidates(root, input.version, input.tddRootId);
+  loadVersion(root, input.version);
+  const { verification, candidates, deliveries } = inspectGenerationReceipts(root, input.version, input.tddRootId);
+  for (const candidate of candidates) {
+    if (candidate.target_file === "" && candidate.spec_error !== undefined) {
+      throw Object.assign(new Error(candidate.spec_error), { code: candidate.spec_error_code ?? "SPEC_CONTENT_MISMATCH" });
+    }
+  }
   if (input.tddRootId !== undefined && candidates.length === 0) {
     throw new CodegenError("TDD_NOT_FOUND", `版本 ${input.version} 的生成候选中不存在 TDD：${input.tddRootId}`);
   }
-  const verification = verifyGenerationReceipts(root, input.version);
-  const deliveries = context.meta.generation?.deliveries ?? [];
   return {
     version: input.version,
     enforcement: verification.enforcement,

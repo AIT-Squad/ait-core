@@ -65,6 +65,14 @@ export interface CodegenBundle {
   dependencies: ContextItem[];
 }
 
+/** 请求内只读会话；不从包根导出，也不跨公开调用复用。 */
+export interface CodegenReadSession {
+  readonly version: string | null;
+  readonly view: CombinedView;
+  prepare(tddRootId: string): CodegenBundle;
+  sourceFile(id: string, file: string): string;
+}
+
 export type CodegenErrorCode =
   | "TDD_NOT_FOUND"
   | "TARGET_FILE_MISSING"
@@ -98,6 +106,34 @@ interface UpstreamEntry {
   id: string;
   role: ContextRole;
   selectionReason: string;
+}
+
+/** 只缓存本次 codegen 会话读取的索引，查询/最新记录选择仍由 IndexManager 负责。 */
+class CodegenIndexManager extends IndexManager {
+  private baselineCache: ReturnType<IndexManager["loadBaseline"]> | undefined;
+  private readonly versionCache = new Map<
+    string,
+    ReturnType<IndexManager["loadVersionIndex"]>
+  >();
+
+  override loadBaseline(): ReturnType<IndexManager["loadBaseline"]> {
+    if (this.baselineCache === undefined) {
+      this.baselineCache = super.loadBaseline();
+    }
+    return this.baselineCache;
+  }
+
+  override loadVersionIndex(
+    version: string,
+  ): ReturnType<IndexManager["loadVersionIndex"]> {
+    const cached = this.versionCache.get(version);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const loaded = super.loadVersionIndex(version);
+    this.versionCache.set(version, loaded);
+    return loaded;
+  }
 }
 
 function isEnoent(err: unknown): boolean {
@@ -241,12 +277,17 @@ function walkUpstream(
     }
     current = parent.id;
   }
+  const entries: UpstreamEntry[] = [
+    { id: tddId, role: "实现规格", selectionReason: "目标 TDD" },
+  ];
+  for (const entry of chain) {
+    entries.push(entry);
+  }
+  for (const entry of collectRequirementSplits(view, fsdPath)) {
+    entries.push(entry);
+  }
   return {
-    entries: [
-      { id: tddId, role: "实现规格", selectionReason: "目标 TDD" },
-      ...chain,
-      ...collectRequirementSplits(view, fsdPath),
-    ],
+    entries,
     fsdPath,
   };
 }
@@ -314,25 +355,37 @@ function readTargetFile(
 // ---------------------------------------------------------------------------
 
 /**
- * 为叶 TDD 组装聚焦实现上下文。
- * version=null 时自动选择唯一活动版本；没有活动版本时使用 baseline。
+ * 创建一次请求内复用的 codegen 只读会话。
+ * 索引、组合视图与规格源正文只在会话内缓存；目标制品由每次 prepare 重新读取。
  */
-export function codegenPrepare(
+export function createCodegenReadSession(
   root: ProjectRoot,
-  version: string | null,
-  tddRootId: string,
-): CodegenBundle {
-  const index = new IndexManager(root);
-  version = effectiveVersion(root, index, version);
+  requestedVersion: string | null,
+): CodegenReadSession {
+  const index = new CodegenIndexManager(root);
+  const version = effectiveVersion(root, index, requestedVersion);
   const view = version === null ? combinedView(root) : combinedView(root, version);
-  const tddNode = view.nodes.get(tddRootId);
-  if (tddNode === undefined || tddNode.type !== "tdd" || tddRootId.includes(":")) {
-    throw new CodegenError("TDD_NOT_FOUND", `TDD 根 chunk 不存在：${tddRootId}`);
-  }
   const parseCache = new Map<string, ParsedFile>();
+  const sourcePathCache = new Map<string, string>();
   const markdownFile = (file: string): string => {
     const normalized = path.posix.normalize(file.replace(/\\/g, "/"));
     return normalized.endsWith(".md") ? normalized : `${normalized}.md`;
+  };
+
+  const sourceFile = (id: string, file: string): string => {
+    const record = version === null ? null : index.queryVersion(version, id);
+    const sourceDir = record === null
+      ? root.docs
+      : ensureWithin(root.root, path.join("versions", version!));
+    const markdown = markdownFile(file);
+    const cacheKey = `${record === null ? "baseline" : version}\u0000${markdown}`;
+    const cached = sourcePathCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const resolved = fs.realpathSync(ensureWithin(sourceDir, markdown));
+    sourcePathCache.set(cacheKey, resolved);
+    return resolved;
   };
 
   /** 有版本记录时该记录是唯一正文来源，缺失、删除或解析失败均不得回退。 */
@@ -350,12 +403,21 @@ export function codegenPrepare(
       throw new CodegenError("CODEGEN_SOURCE_MISSING", `chunk ${id} 的索引缺少来源文件`);
     }
     const sourceDir = record === null ? root.docs : path.join(root.root, "versions", version!);
-    const sourceFile = ensureWithin(sourceDir, markdownFile(file));
-    let parsed = parseCache.get(sourceFile);
+    const sourceCandidate = ensureWithin(sourceDir, markdownFile(file));
+    let resolvedSourceFile: string;
+    try {
+      resolvedSourceFile = sourceFile(id, file);
+    } catch (err) {
+      if (isEnoent(err)) {
+        throw new CodegenError("CODEGEN_SOURCE_MISSING", `chunk ${id} 的来源文件不存在：${sourceCandidate}`);
+      }
+      throw err;
+    }
+    let parsed = parseCache.get(resolvedSourceFile);
     if (parsed === undefined) {
       try {
-        const text = fs.readFileSync(sourceFile, "utf-8");
-        parsed = parseText(text, toPosixRel(root.root, sourceFile));
+        const text = fs.readFileSync(sourceCandidate, "utf-8");
+        parsed = parseText(text, toPosixRel(root.root, sourceCandidate));
         // 解析器负责校验与边界；交付正文直接取原文，保留换行和空白。
         const lines = text.split(/(?<=\n)/);
         for (const [position, chunk] of parsed.chunks.entries()) {
@@ -365,133 +427,159 @@ export function codegenPrepare(
         }
       } catch (err) {
         if (isEnoent(err)) {
-          throw new CodegenError("CODEGEN_SOURCE_MISSING", `chunk ${id} 的来源文件不存在：${sourceFile}`);
+          throw new CodegenError("CODEGEN_SOURCE_MISSING", `chunk ${id} 的来源文件不存在：${sourceCandidate}`);
         }
         throw err;
       }
-      parseCache.set(sourceFile, parsed);
+      parseCache.set(resolvedSourceFile, parsed);
     }
     const chunk = parsed.chunks.find((candidate) => candidate.id === id);
     if (chunk === undefined) {
-      throw new CodegenError("CODEGEN_CHUNK_MISSING", `来源文件中缺少 chunk ${id}：${sourceFile}`);
+      throw new CodegenError("CODEGEN_CHUNK_MISSING", `来源文件中缺少 chunk ${id}：${sourceCandidate}`);
     }
-    return { file, sourceFile, chunk };
+    return { file, sourceFile: sourceCandidate, chunk };
   };
 
-  // 1. 权威正文、目标路径与图中的属主声明必须一致。
-  const tddResolved = resolveChunk(tddRootId);
-  const declaredTarget = extractTargetFile(tddResolved.chunk.content, tddResolved.sourceFile);
-  if (declaredTarget === null) {
-    throw new CodegenError("TARGET_FILE_MISSING", `TDD ${tddRootId} 缺少字符串 target_file 声明`);
-  }
-  const targetFile = normalizeTargetFile(declaredTarget);
-  ensureWithin(root.cwd, targetFile);
-  let graphTarget: unknown;
-  try {
-    graphTarget = tddNode.target_file === undefined ? null : parseYaml(tddNode.target_file);
-  } catch {
-    graphTarget = null;
-  }
-  // 兼容旧视图的引号截断与重复 .md 定位；只允许从已校验的同一来源文件补全。
-  const sameDeclaration = markdownFile(tddNode.file) === markdownFile(tddResolved.file) &&
-    (tddNode.target_file === extractViewTargetFile(tddResolved.chunk.content) ||
-      (tddNode.target_file === undefined && tddNode.file.endsWith(".md")));
-  if (!sameDeclaration && (typeof graphTarget !== "string" || normalizeTargetFile(graphTarget) !== targetFile)) {
-    throw new CodegenError(
-      "SPEC_CONTENT_MISMATCH",
-      `TDD ${tddRootId} 的 target_file 与图中属主不一致：正文 ${targetFile}，图 ${tddNode.target_file ?? "（缺失）"}`,
-    );
-  }
-
-  // 2. 上溯全链（details→decomposes→derives）
-  const { entries, fsdPath } = walkUpstream(view, tddRootId);
-
-  // 4. :TEST TDD：同父功能 sibling + 其实现 TDD + sibling derives 的 PRD 需求 split
-  const detailsParent = fsdPath[0];
-  if (detailsParent !== undefined && detailsParent.endsWith(":TEST")) {
-    const siblings = collectTestSiblings(view, detailsParent);
-    for (const sibling of siblings) {
-      entries.push({
-        id: sibling,
-        role: "相关实现参考",
-        selectionReason: `:TEST split ${detailsParent} 的同父功能 sibling`,
-      });
+  const prepare = (tddRootId: string): CodegenBundle => {
+    const tddNode = view.nodes.get(tddRootId);
+    if (tddNode === undefined || tddNode.type !== "tdd" || tddRootId.includes(":")) {
+      throw new CodegenError("TDD_NOT_FOUND", `TDD 根 chunk 不存在：${tddRootId}`);
     }
-    for (const sibling of siblings) {
-      const implTdds = view
-        .edgesFrom(sibling, "details")
-        .map((e) => e.dst)
-        .sort();
-      for (const tddId of implTdds) {
+
+    // 1. 权威正文、目标路径与图中的属主声明必须一致。
+    const tddResolved = resolveChunk(tddRootId);
+    const declaredTarget = extractTargetFile(tddResolved.chunk.content, tddResolved.sourceFile);
+    if (declaredTarget === null) {
+      throw new CodegenError("TARGET_FILE_MISSING", `TDD ${tddRootId} 缺少字符串 target_file 声明`);
+    }
+    const targetFile = normalizeTargetFile(declaredTarget);
+    ensureWithin(root.cwd, targetFile);
+    let graphTarget: unknown;
+    try {
+      graphTarget = tddNode.target_file === undefined ? null : parseYaml(tddNode.target_file);
+    } catch {
+      graphTarget = null;
+    }
+    // 兼容旧视图的引号截断与重复 .md 定位；只允许从已校验的同一来源文件补全。
+    const sameDeclaration = markdownFile(tddNode.file) === markdownFile(tddResolved.file) &&
+      (tddNode.target_file === extractViewTargetFile(tddResolved.chunk.content) ||
+        (tddNode.target_file === undefined && tddNode.file.endsWith(".md")));
+    if (!sameDeclaration && (typeof graphTarget !== "string" || normalizeTargetFile(graphTarget) !== targetFile)) {
+      throw new CodegenError(
+        "SPEC_CONTENT_MISMATCH",
+        `TDD ${tddRootId} 的 target_file 与图中属主不一致：正文 ${targetFile}，图 ${tddNode.target_file ?? "（缺失）"}`,
+      );
+    }
+
+    // 2. 上溯全链（details→decomposes→derives）
+    const { entries, fsdPath } = walkUpstream(view, tddRootId);
+
+    // 4. :TEST TDD：同父功能 sibling + 其实现 TDD + sibling derives 的 PRD 需求 split
+    const detailsParent = fsdPath[0];
+    if (detailsParent !== undefined && detailsParent.endsWith(":TEST")) {
+      const siblings = collectTestSiblings(view, detailsParent);
+      for (const sibling of siblings) {
         entries.push({
-          id: tddId,
+          id: sibling,
           role: "相关实现参考",
-          selectionReason: `功能 sibling ${sibling} 的实现 TDD`,
+          selectionReason: `:TEST split ${detailsParent} 的同父功能 sibling`,
+        });
+      }
+      for (const sibling of siblings) {
+        const implTdds = view
+          .edgesFrom(sibling, "details")
+          .map((e) => e.dst)
+          .sort();
+        for (const tddId of implTdds) {
+          entries.push({
+            id: tddId,
+            role: "相关实现参考",
+            selectionReason: `功能 sibling ${sibling} 的实现 TDD`,
+          });
+        }
+      }
+      for (const entry of collectRequirementSplits(view, siblings)) {
+        entries.push(entry);
+      }
+    }
+
+    const toItem = (entry: UpstreamEntry): ContextItem => {
+      const resolved = resolveChunk(entry.id);
+
+      return {
+        id: entry.id,
+        file: resolved.file,
+        heading: resolved.chunk.heading,
+        content: resolved.chunk.content,
+        role: entry.role,
+        selectionReason: entry.selectionReason,
+      };
+    };
+
+    // 6. upstream：按路径自近及远（收集序即路径序），按 id 去重保留首现
+    const seenIds = new Set<string>();
+    const upstream: ContextItem[] = [];
+    for (const entry of entries) {
+      if (seenIds.has(entry.id)) {
+        continue;
+      }
+      seenIds.add(entry.id);
+      upstream.push(toItem(entry));
+    }
+
+    // 3. 路径 FSD split 的直接 depends_on 对端（不收无关子树）
+    const depEntries = new Map<string, UpstreamEntry>();
+    for (const fsdId of fsdPath) {
+      if (!fsdId.includes(":")) {
+        continue;
+      }
+      for (const e of view.edgesFrom(fsdId, "depends_on")) {
+        if (depEntries.has(e.dst)) {
+          continue;
+        }
+        depEntries.set(e.dst, {
+          id: e.dst,
+          role: "依赖的对外接口",
+          selectionReason: `路径 split ${fsdId} 的 depends_on 对端`,
         });
       }
     }
-    entries.push(...collectRequirementSplits(view, siblings));
-  }
+    // 6. dependencies：按 chunkId 字典序
+    const dependencies: ContextItem[] = [];
+    for (const entry of [...depEntries.values()].sort((a, b) =>
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+    )) {
+      dependencies.push(toItem(entry));
+    }
 
-  const toItem = (entry: UpstreamEntry): ContextItem => {
-    const resolved = resolveChunk(entry.id);
-
-    return {
-      id: entry.id,
-      file: resolved.file,
-      heading: resolved.chunk.heading,
-      content: resolved.chunk.content,
-      role: entry.role,
-      selectionReason: entry.selectionReason,
+    // 5. target_file 三态；制品不得缓存，每次 prepare 都观察当前磁盘内容。
+    const target = readTargetFile(root, targetFile);
+    const bundle: CodegenBundle = {
+      version,
+      sourceFile: tddResolved.sourceFile,
+      tddRoot: tddRootId,
+      targetFile,
+      targetState: target.state,
+      upstream,
+      dependencies,
     };
+    if (target.content !== undefined) {
+      bundle.targetContent = target.content;
+    }
+    return bundle;
   };
 
-  // 6. upstream：按路径自近及远（收集序即路径序），按 id 去重保留首现
-  const seenIds = new Set<string>();
-  const upstream: ContextItem[] = [];
-  for (const entry of entries) {
-    if (seenIds.has(entry.id)) {
-      continue;
-    }
-    seenIds.add(entry.id);
-    upstream.push(toItem(entry));
-  }
+  return { version, view, prepare, sourceFile };
+}
 
-  // 3. 路径 FSD split 的直接 depends_on 对端（不收无关子树）
-  const depEntries = new Map<string, UpstreamEntry>();
-  for (const fsdId of fsdPath) {
-    if (!fsdId.includes(":")) {
-      continue;
-    }
-    for (const e of view.edgesFrom(fsdId, "depends_on")) {
-      if (depEntries.has(e.dst)) {
-        continue;
-      }
-      depEntries.set(e.dst, {
-        id: e.dst,
-        role: "依赖的对外接口",
-        selectionReason: `路径 split ${fsdId} 的 depends_on 对端`,
-      });
-    }
-  }
-  // 6. dependencies：按 chunkId 字典序
-  const dependencies = [...depEntries.values()]
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(toItem);
-
-  // 5. target_file 三态
-  const target = readTargetFile(root, targetFile);
-  const bundle: CodegenBundle = {
-    version,
-    sourceFile: tddResolved.sourceFile,
-    tddRoot: tddRootId,
-    targetFile,
-    targetState: target.state,
-    upstream,
-    dependencies,
-  };
-  if (target.content !== undefined) {
-    bundle.targetContent = target.content;
-  }
-  return bundle;
+/**
+ * 为叶 TDD 组装聚焦实现上下文。
+ * version=null 时自动选择唯一活动版本；没有活动版本时使用 baseline。
+ */
+export function codegenPrepare(
+  root: ProjectRoot,
+  version: string | null,
+  tddRootId: string,
+): CodegenBundle {
+  return createCodegenReadSession(root, version).prepare(tddRootId);
 }

@@ -6,6 +6,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
+import fsDefault from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -36,7 +38,11 @@ import {
   validateTargetFileUniqueness,
   type Violation,
 } from "../src/new-model/validator.js";
-import { codegenPrepare, CodegenError } from "../src/new-model/codegen.js";
+import {
+  codegenPrepare,
+  CodegenError,
+  createCodegenReadSession,
+} from "../src/new-model/codegen.js";
 import { parseFile } from "../src/doc-model/chunk-parser.js";
 import { prepareDelivery } from "../src/orchestration/context-delivery.js";
 import { registerGenerationReceipt } from "../src/orchestration/generation-receipts.js";
@@ -1963,6 +1969,192 @@ describe("codegenPrepare", () => {
     expectThrowCode(() => codegenPrepare(root, "v404.0", active.id), "VERSION_NOT_FOUND");
   });
 
+});
+
+describe("B0 codegen 请求内读会话", () => {
+  let root: ProjectRoot;
+
+  beforeEach(() => {
+    root = makeRoot();
+    setupCodegenBaseline(root);
+  });
+
+  it("同一 session 与旧入口输出完全一致，并保留 Unicode、CRLF、来源与首现顺序", () => {
+    const prdFile = path.join(root.docs, "prd", "[PRD]-demo.md");
+    const fsdFile = path.join(root.docs, "fsd", "[FSD]-demo.md");
+    const tddFile = path.join(root.docs, "tdd", "[TDD]-impl.md");
+    const prdText = fs.readFileSync(prdFile, "utf8").replace(/\r?\n/g, "\r\n")
+      .replace("demo 概述文本。\r\n", "demo 概述文本。\r\n产品意图：你好，世界 🌏。  \r\n");
+    const fsdText = fs.readFileSync(fsdFile, "utf8").replace(/\r?\n/g, "\r\n")
+      .replace("impl 能力。\r\n", "impl 能力。\r\n能力契约：保留 CRLF。  \r\n");
+    const tddText = fs.readFileSync(tddFile, "utf8").replace(/\r?\n/g, "\r\n") + "\r\n实现规格：完整 Unicode 文本。  \r\n";
+    fs.writeFileSync(prdFile, prdText, "utf8");
+    fs.writeFileSync(fsdFile, fsdText, "utf8");
+    fs.writeFileSync(tddFile, tddText, "utf8");
+
+    const legacy = codegenPrepare(root, null, "[TDD]-impl");
+    const session = createCodegenReadSession(root, null);
+    const first = session.prepare("[TDD]-impl");
+    const second = session.prepare("[TDD]-impl");
+
+    expect(first).toEqual(legacy);
+    expect(second).toEqual(first);
+    expect(first.sourceFile).toBe(tddFile);
+    expect(session.sourceFile("[TDD]-impl", "tdd/[TDD]-impl")).toBe(fs.realpathSync(tddFile));
+    expect(first.upstream.map((item) => item.id)).toEqual([
+      "[TDD]-impl",
+      "[FSD]-demo:impl",
+      "[FSD]-demo",
+      "[PRD]-demo:req1",
+      "[PRD]-demo",
+    ]);
+    expect(first.dependencies.map((item) => item.id)).toEqual(["[FSD]-demo:helper"]);
+    expect(first.upstream.find((item) => item.id === "[TDD]-impl")?.content).toBe(tddText);
+    expect(first.upstream.find((item) => item.id === "[FSD]-demo:impl")?.content).toContain("能力契约：保留 CRLF。  \r\n");
+    expect(first.upstream.find((item) => item.id === "[PRD]-demo")?.content).toContain("产品意图：你好，世界 🌏。  \r\n");
+    expect(first.upstream.find((item) => item.id === "[PRD]-demo:req1")?.selectionReason)
+      .toBe("[FSD]-demo:impl 的 derives 对端");
+  });
+
+  it("共享来源在 session 内只读一次；多个 prepare 复用缓存但每次刷新各自 target_file", () => {
+    fs.mkdirSync(path.join(root.cwd, "src"), { recursive: true });
+    const implTarget = path.join(root.cwd, "src", "impl.ts");
+    const helperTarget = path.join(root.cwd, "src", "helper.ts");
+    fs.writeFileSync(implTarget, "export const impl = 1;\n", "utf8");
+    fs.writeFileSync(helperTarget, "export const helper = 1;\n", "utf8");
+
+    const watched = new Set([
+      path.resolve(path.join(root.docs, "prd", "[PRD]-demo.md")),
+      path.resolve(path.join(root.docs, "fsd", "[FSD]-demo.md")),
+      path.resolve(path.join(root.docs, "tdd", "[TDD]-impl.md")),
+      path.resolve(path.join(root.docs, "tdd", "[TDD]-helper.md")),
+      path.resolve(implTarget),
+      path.resolve(helperTarget),
+    ]);
+    const session = createCodegenReadSession(root, null);
+    const reads = new Map<string, number>();
+    const originalReadFileSync = fsDefault.readFileSync;
+    fsDefault.readFileSync = ((file: fs.PathOrFileDescriptor, options?: unknown) => {
+      const resolved = typeof file === "string" || file instanceof URL
+        ? path.resolve(file instanceof URL ? file.pathname : file)
+        : null;
+      if (resolved !== null && watched.has(resolved)) {
+        reads.set(resolved, (reads.get(resolved) ?? 0) + 1);
+      }
+      return originalReadFileSync(file, options as never);
+    }) as typeof fsDefault.readFileSync;
+    syncBuiltinESMExports();
+    try {
+      const implFirst = session.prepare("[TDD]-impl");
+      fs.writeFileSync(implTarget, "export const impl = 2;\n", "utf8");
+      const implSecond = session.prepare("[TDD]-impl");
+      const helper = session.prepare("[TDD]-helper");
+
+      expect(implFirst.targetContent).toBe("export const impl = 1;\n");
+      expect(implSecond.targetContent).toBe("export const impl = 2;\n");
+      expect(helper.targetContent).toBe("export const helper = 1;\n");
+      expect(reads.get(path.resolve(path.join(root.docs, "prd", "[PRD]-demo.md")))).toBe(1);
+      expect(reads.get(path.resolve(path.join(root.docs, "fsd", "[FSD]-demo.md")))).toBe(1);
+      expect(reads.get(path.resolve(path.join(root.docs, "tdd", "[TDD]-impl.md")))).toBe(1);
+      expect(reads.get(path.resolve(path.join(root.docs, "tdd", "[TDD]-helper.md")))).toBe(1);
+      expect(reads.get(path.resolve(implTarget))).toBe(2);
+      expect(reads.get(path.resolve(helperTarget))).toBe(1);
+    } finally {
+      fsDefault.readFileSync = originalReadFileSync;
+      syncBuiltinESMExports();
+    }
+  });
+
+  it("同一 session 固定规格快照；新 session 看见来源变化与损坏，目标内容不跨 prepare 缓存", () => {
+    fs.mkdirSync(path.join(root.cwd, "src"), { recursive: true });
+    const target = path.join(root.cwd, "src", "impl.ts");
+    const source = path.join(root.docs, "tdd", "[TDD]-impl.md");
+    fs.writeFileSync(target, "export const generated = 1;\n", "utf8");
+
+    const oldSource = fs.readFileSync(source, "utf8");
+    const session = createCodegenReadSession(root, null);
+    const first = session.prepare("[TDD]-impl");
+    const changedSource = oldSource + "\n新请求必须看见此规格变化。\n";
+    fs.writeFileSync(source, changedSource, "utf8");
+    fs.writeFileSync(target, "export const generated = 2;\n", "utf8");
+
+    const sameSession = session.prepare("[TDD]-impl");
+    const newSession = createCodegenReadSession(root, null).prepare("[TDD]-impl");
+    expect(first.upstream[0]?.content).toBe(oldSource);
+    expect(sameSession.upstream[0]?.content).toBe(oldSource);
+    expect(sameSession.targetContent).toBe("export const generated = 2;\n");
+    expect(newSession.upstream[0]?.content).toBe(changedSource);
+    expect(newSession.targetContent).toBe("export const generated = 2;\n");
+
+    fs.writeFileSync(source, changedSource + changedSource, "utf8");
+    expect(session.prepare("[TDD]-impl").upstream[0]?.content).toBe(oldSource);
+    expectThrowCode(
+      () => createCodegenReadSession(root, null).prepare("[TDD]-impl"),
+      "CHUNK_PARSE_ERROR",
+    );
+  });
+
+  it("版本多记录仍由 IndexManager 选最新 committed，而非最后写入记录", async () => {
+    const active = await createVersionTdd(root, "modify");
+    const indexFile = path.join(root.meta, "chunks-index-" + VERSION + ".yaml");
+    const index = loadModel(indexFile, VersionIndexSchema);
+    const current = index.chunks.find((entry) => entry.id === active.id);
+    if (current === undefined) throw new Error("测试夹具缺少活动 TDD 版本记录");
+
+    const oldFile = "tdd/[TDD]-impl-old";
+    const latestFile = "tdd/[TDD]-impl-latest";
+    const oldTarget = active.target;
+    const latestTarget = active.target;
+    fs.writeFileSync(versionFile(root, oldFile + ".md"), tddDoc(active.id, oldTarget) + "\n旧 committed。\n", "utf8");
+    fs.writeFileSync(versionFile(root, latestFile + ".md"), tddDoc(active.id, latestTarget) + "\n最新 committed。\n", "utf8");
+    index.chunks.push(
+      { ...current, file: oldFile, state: "committed", commit_id: "c2" },
+      { ...current, file: latestFile, state: "committed", commit_id: "c12" },
+      { ...current, file: active.file.slice(0, -3), state: "working", commit_id: null },
+    );
+    saveModel(indexFile, index);
+
+    const session = createCodegenReadSession(root, VERSION);
+    const bundle = session.prepare(active.id);
+    expect(bundle.sourceFile).toBe(versionFile(root, latestFile + ".md"));
+    expect(bundle.targetFile).toBe(latestTarget);
+    expect(bundle.upstream[0]?.content).toContain("最新 committed。");
+    expect(session.sourceFile(active.id, latestFile))
+      .toBe(fs.realpathSync(versionFile(root, latestFile + ".md")));
+  });
+
+  it("session 保留循环与来源错误，不因缓存改写诊断", () => {
+    const graphFile = path.join(root.meta, "specgraph.yaml");
+    const graph = loadModel(graphFile, SpecGraphSchema);
+    const uri = (id: string): string => {
+      const node = graph.specs.find((item) => item.chunk_id === id);
+      if (node === undefined) throw new Error("测试夹具缺少图节点 " + id);
+      return node.uri;
+    };
+    graph.edges = graph.edges.filter((edge) => !(
+      edge.src === uri("[PRD]-demo") && edge.dst === uri("[FSD]-demo") && edge.rel === "derives"
+    ));
+    graph.edges.push({
+      src: uri("[FSD]-demo:impl"),
+      dst: uri("[FSD]-demo"),
+      rel: "decomposes",
+      weight: 1,
+      metadata: { source: "test-cycle" },
+    });
+    saveModel(graphFile, graph);
+    expectThrowCode(
+      () => createCodegenReadSession(root, null).prepare("[TDD]-impl"),
+      "SPEC_CYCLE",
+    );
+
+    const missingRoot = makeRoot();
+    setupCodegenBaseline(missingRoot);
+    fs.unlinkSync(path.join(missingRoot.docs, "tdd", "[TDD]-impl.md"));
+    expectThrowCode(
+      () => createCodegenReadSession(missingRoot, null).prepare("[TDD]-impl"),
+      "CODEGEN_SOURCE_MISSING",
+    );
+  });
 });
 
 

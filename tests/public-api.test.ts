@@ -663,6 +663,110 @@ describe("named public API", () => {
     });
   }, 60_000);
 
+  it("isolates selected generation status from an unrelated corrupt TDD while full scans stay strict and readonly", async () => {
+    const { cwd, core } = await fixture();
+    const corruptTdd = "[TDD]-public_api-corrupt";
+    const corruptTarget = "src/generated-corrupt.ts";
+    const secondaryParent = `${FSD}:secondary`;
+    const dualFsdContent = [
+      fsdContent,
+      `<!-- @id:${secondaryParent} -->`, "## 第二交付", "为隔离状态查询提供独立的真实 TDD 父级。",
+    ].join("\n");
+    const corruptTddContent = [
+      `<!-- @id:${corruptTdd} -->`, "## 可损坏的文件级实现", "```yaml", `target_file: ${corruptTarget}`, "```",
+      "实现第二个独立制品，用于验证指定 TDD 查询不会读取无关损坏来源。",
+    ].join("\n");
+
+    ok(await core.version.create({ version: VERSION }));
+    await writeDocument(core, "prd", { id: PRD, content: prdContent });
+    ok(await core.prd.confirm());
+    await writeDocument(core, "fsd", { id: FSD, parent: PRD, content: dualFsdContent });
+    ok(await core.fsd.confirm());
+    await writeDocument(core, "tdd", { id: TDD, parent: `${FSD}:entry`, content: tddContent });
+    await writeDocument(core, "tdd", { id: corruptTdd, parent: secondaryParent, content: corruptTddContent });
+    ok(await core.tdd.confirm());
+
+    const healthyDelivery = ok(await core.delivery.prepare({ tddRootId: TDD }));
+    const corruptDelivery = ok(await core.delivery.prepare({ tddRootId: corruptTdd }));
+    const writeArtifact = (target: string, content: string): string => {
+      const absolute = path.join(cwd, target);
+      fs.mkdirSync(path.dirname(absolute), { recursive: true });
+      fs.writeFileSync(absolute, content);
+      return digest(fs.readFileSync(absolute));
+    };
+    const healthyHash = writeArtifact(TARGET, "export const generated = 'healthy';\n");
+    const corruptHash = writeArtifact(corruptTarget, "export const generatedCorrupt = 'initially healthy';\n");
+    const healthyReceipt = ok(await core.generation.registerReceipt({ generationToken: healthyDelivery.generation_token }));
+    const corruptReceipt = ok(await core.generation.registerReceipt({ generationToken: corruptDelivery.generation_token }));
+    expect(healthyReceipt.artifact_sha256).toBe(healthyHash);
+    expect(corruptReceipt.artifact_sha256).toBe(corruptHash);
+    expect(ok(await core.generation.verifyReceipts({ version: VERSION })).findings).toEqual([]);
+
+    fs.writeFileSync(path.join(cwd, "project-docs/.meta/config.local.yaml"),
+      stringify({ generation_receipts: { enforcement: "block" } }));
+    const tddFolder = path.join(cwd, "project-docs/versions", VERSION, "tdd");
+    const corruptSource = fs.readdirSync(tddFolder).find((file) => file.includes(corruptTdd));
+    expect(corruptSource).toBeDefined();
+    fs.unlinkSync(path.join(tddFolder, corruptSource!));
+
+    const statusKeys = ["enforcement", "items", "version"];
+    const itemKeys = ["artifact_sha256", "artifact_state", "delivery_present", "findings", "receipt_artifact_sha256",
+      "receipt_present", "target_file", "tdd_root"];
+    await unchanged(cwd, async () => {
+      const healthy = ok(await core.generation.status({ version: VERSION, tddRootId: TDD }));
+      expect(Object.keys(healthy).sort()).toEqual(statusKeys);
+      expect(healthy.items).toHaveLength(1);
+      expect(Object.keys(healthy.items[0]!).sort()).toEqual(itemKeys);
+      expect(healthy.items[0]).toEqual({
+        tdd_root: TDD, target_file: TARGET, delivery_present: true, receipt_present: true,
+        artifact_state: "loaded", artifact_sha256: healthyHash,
+        receipt_artifact_sha256: healthyReceipt.artifact_sha256, findings: [],
+      });
+      expect(ok(await core.generation.status({ version: VERSION, tddRootId: TDD }))).toEqual(healthy);
+
+      const corrupt = ok(await core.generation.status({ version: VERSION, tddRootId: corruptTdd }));
+      expect(corrupt.items).toHaveLength(1);
+      expect(corrupt.items[0]).toMatchObject({
+        tdd_root: corruptTdd, target_file: corruptTarget, delivery_present: true, receipt_present: true,
+        artifact_state: "loaded", artifact_sha256: corruptHash,
+        receipt_artifact_sha256: corruptReceipt.artifact_sha256,
+      });
+      expect(corrupt.items[0]!.findings.map((finding) => finding.code)).toEqual(["GENERATION_SPEC_CHANGED"]);
+
+      const full = ok(await core.generation.status({ version: VERSION }));
+      expect(full.items).toHaveLength(2);
+      expect(full.items.find((item) => item.tdd_root === TDD)).toEqual(healthy.items[0]);
+      expect(full.items.find((item) => item.tdd_root === corruptTdd)?.findings.map((finding) => finding.code))
+        .toEqual(["GENERATION_SPEC_CHANGED"]);
+      expect(JSON.stringify({ healthy, corrupt, full })).not.toContain('"bundle"');
+
+      const verification = ok(await core.generation.verifyReceipts({ version: VERSION }));
+      expect(Object.keys(verification).sort()).toEqual(["enforcement", "findings", "passed"]);
+      expect(verification).toMatchObject({ enforcement: "block", passed: false });
+      expect(verification.findings.map((finding) => [finding.tdd_root, finding.code]))
+        .toContainEqual([corruptTdd, "GENERATION_SPEC_CHANGED"]);
+    });
+
+    const changedHash = writeArtifact(TARGET, "export const generated = 'changed after receipt';\n");
+    await unchanged(cwd, async () => {
+      const first = ok(await core.generation.status({ version: VERSION, tddRootId: TDD }));
+      const second = ok(await core.generation.status({ version: VERSION, tddRootId: TDD }));
+      expect(second).toEqual(first);
+      expect(first.items[0]).toMatchObject({
+        artifact_state: "loaded", artifact_sha256: changedHash,
+        receipt_artifact_sha256: healthyReceipt.artifact_sha256, receipt_present: true,
+      });
+      expect(first.items[0]!.findings.map((finding) => finding.code)).toEqual(["GENERATION_ARTIFACT_CHANGED"]);
+      const verification = ok(await core.generation.verifyReceipts({ version: VERSION }));
+      expect(verification.passed).toBe(false);
+      expect(verification.findings.map((finding) => [finding.tdd_root, finding.code]))
+        .toEqual(expect.arrayContaining([
+          [TDD, "GENERATION_ARTIFACT_CHANGED"],
+          [corruptTdd, "GENERATION_SPEC_CHANGED"],
+        ]));
+    });
+  }, 90_000);
+
   it("uses identical memory/file contexts and retains the last delivery when file output fails", async () => {
     const f = await fixture();
     await specification(f.core);

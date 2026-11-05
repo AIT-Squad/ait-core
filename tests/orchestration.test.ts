@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const boundary = vi.hoisted(() => ({
   bundleWrite: false, bundleCorrupt: false, forbidBundleIO: false,
   renameTarget: "", temporaryRoot: "", createdBundles: [] as string[],
+  trackReads: false, readCounts: new Map<string, number>(),
 }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -24,6 +25,10 @@ vi.mock("node:fs", async (importOriginal) => {
   };
   const readFileSync = ((...args: Parameters<typeof actual.readFileSync>) => {
     if (boundary.forbidBundleIO && String(args[0]).endsWith("bundle.md")) throw new Error("Memory delivery attempted to read a bundle");
+    if (boundary.trackReads) {
+      const file = String(args[0]);
+      boundary.readCounts.set(file, (boundary.readCounts.get(file) ?? 0) + 1);
+    }
     return actual.readFileSync(...args);
   }) as typeof actual.readFileSync;
   const renameSync: typeof actual.renameSync = (source, target) => {
@@ -62,7 +67,7 @@ import { VersionManager } from "../src/versioning/version-manager.js";
 import { versionMerge } from "../src/versioning/merge-engine.js";
 import { dispatch, runCli } from "../src/cli/dispatcher.js";
 import { prepareDelivery, type DeliveryPointer } from "../src/orchestration/context-delivery.js";
-import { issueGenerationToken, registerGenerationReceipt, verifyGenerationReceipts } from "../src/orchestration/generation-receipts.js";
+import { inspectGenerationReceipts, issueGenerationToken, registerGenerationReceipt, verifyGenerationReceipts } from "../src/orchestration/generation-receipts.js";
 import { evaluateWriteGuard, type GuardInput } from "../src/orchestration/guard-decisions.js";
 import { getSessionContext } from "../src/orchestration/session-context.js";
 
@@ -92,6 +97,8 @@ afterEach(() => {
   boundary.forbidBundleIO = false;
   boundary.renameTarget = "";
   boundary.temporaryRoot = "";
+  boundary.trackReads = false;
+  boundary.readCounts.clear();
   vi.restoreAllMocks();
   process.chdir(originalCwd);
   for (const directory of boundary.createdBundles) trackDirectory(directory);
@@ -250,6 +257,51 @@ async function mergedReceiptFixture(policy: "report" | "block" = "report", withR
   if (withReceipt) registerGenerationReceipt(root, { generation_token: pointer.generation_token });
   await mergeFixture(root);
   return { root, pointer, artifactBytes };
+}
+
+const scannerTdds = [
+  { id: "[TDD]-implementation", target: "src/implementation.ts", parent: `${FSD}:generate`, label: "实现甲" },
+  { id: TDD, target: TARGET, parent: `${FSD}:TEST`, label: "验收乙" },
+] as const;
+
+function scannerBody(label: string): string {
+  return [
+    Array.from({ length: 1_800 }, (_, index) =>
+      `${label}:${index}: 完整 Unicode 正文 雪 🧪 e\u0301 <tag> & \\ path  尾随空格  `).join("\n"),
+    `${label}:END:完整终止标记 🧭`,
+  ].join("\n");
+}
+
+async function scannerFixture() {
+  const root = makeRoot();
+  new VersionManager(root).versionCreate(VERSION);
+  const manager = new NewModelManager(root);
+  await writeDocument(manager, "prd", PRD, prdText);
+  manager.confirmLayer("prd");
+  await writeDocument(manager, "fsd", FSD, fsdText, { parent: PRD });
+  manager.confirmLayer("fsd");
+  const tdds = scannerTdds.map((spec) => ({ ...spec, body: scannerBody(spec.label) }));
+  for (const spec of tdds) {
+    await writeDocument(manager, "tdd", spec.id, tddText(spec.id, spec.target, spec.body), { parent: spec.parent });
+  }
+  manager.confirmLayer("tdd");
+
+  boundary.forbidBundleIO = true;
+  const deliveries = tdds.map((spec) => {
+    const delivery = prepareDelivery(root, { tddRoot: spec.id });
+    expect(delivery).toMatchObject({ tdd_root: spec.id, target_file: spec.target, target_state: "absent" });
+    expect(delivery.content).toContain(spec.body);
+    expect(delivery.bytes).toBeGreaterThan(120_000);
+    return { spec, delivery };
+  });
+  const artifacts = deliveries.map(({ spec }, index) =>
+    artifact(root, `export const scanner${index} = '${spec.label} 雪 🧪';\r\n`, spec.target));
+  deliveries.forEach(({ delivery }, index) => {
+    expect(registerGenerationReceipt(root, { generation_token: delivery.generation_token }).artifact_sha256)
+      .toBe(sha256(artifacts[index]!));
+  });
+  expect(boundary.createdBundles).toEqual([]);
+  return { root, tdds, deliveries, artifacts };
 }
 
 describe("context delivery", () => {
@@ -700,6 +752,110 @@ describe("generation receipts", () => {
     }
     expect(treeSnapshot(root)).toEqual(before);
   });
+});
+
+describe("B0 compact receipt scanning", () => {
+  it("keeps multi-TDD Unicode scans compact, bounded, filterable, and fail-closed", async () => {
+    const { root, tdds, deliveries, artifacts } = await scannerFixture();
+    const beforeCleanScan = treeSnapshot(root);
+    const versionSources = path.join(root.root, "versions", VERSION);
+    const sourceFiles = [
+      path.join(versionSources, "prd", `${PRD}.md`),
+      path.join(versionSources, "fsd", `${FSD}.md`),
+      ...deliveries.map(({ delivery }) => delivery.source_file),
+    ];
+
+    boundary.readCounts.clear();
+    boundary.trackReads = true;
+    const clean = inspectGenerationReceipts(root, VERSION);
+    boundary.trackReads = false;
+    expect(clean.verification).toEqual({ enforcement: "report", passed: true, findings: [] });
+    expect(clean.candidates.map((candidate) => candidate.tdd_root))
+      .toEqual(tdds.map((spec) => spec.id).sort());
+    for (const candidate of clean.candidates) {
+      expect(Object.keys(candidate).sort()).toEqual(["artifact", "target_file", "tdd_root"]);
+      expect(candidate.artifact).toMatchObject({ state: "loaded", sha256: expect.any(String) });
+      expect(candidate).not.toHaveProperty("bundle");
+      expect(candidate).not.toHaveProperty("content");
+    }
+    for (const record of clean.deliveries) {
+      expect(record).not.toHaveProperty("bundle");
+      expect(record).not.toHaveProperty("bundle_path");
+      expect(record).not.toHaveProperty("content");
+    }
+    const compact = JSON.stringify(clean);
+    expect(Buffer.byteLength(compact, "utf8")).toBeLessThan(20_000);
+    for (const spec of tdds) expect(compact).not.toContain(`${spec.label}:END:完整终止标记`);
+    const uniqueSources = [...new Set(sourceFiles)];
+    const sourceReads = Object.fromEntries(uniqueSources.map((source) => [source, boundary.readCounts.get(source) ?? 0]));
+    expect(sourceReads[sourceFiles[0]!]).toBe(1);
+    expect(sourceReads[sourceFiles[1]!]).toBe(1);
+    for (const { delivery } of deliveries) {
+      expect(sourceReads[delivery.source_file]).toBeGreaterThan(0);
+      expect(sourceReads[delivery.source_file]).toBeLessThanOrEqual(2);
+    }
+    expect(Object.values(sourceReads).reduce((sum, count) => sum + count, 0))
+      .toBeLessThanOrEqual(uniqueSources.length + tdds.length);
+    for (const spec of tdds) {
+      const reads = boundary.readCounts.get(path.join(root.cwd, spec.target)) ?? 0;
+      expect(reads).toBeGreaterThan(0);
+      expect(reads).toBeLessThanOrEqual(2);
+    }
+    expect(treeSnapshot(root)).toEqual(beforeCleanScan);
+    expect(boundary.createdBundles).toEqual([]);
+
+    const previous = deliveries.find(({ spec }) => spec.id === TDD)!;
+    const replacement = prepareDelivery(root, { tddRoot: TDD });
+    expect(replacement.content).toContain(previous.spec.body);
+    expect(replacement.generation_token).not.toBe(previous.delivery.generation_token);
+    rejectWithoutWrites(root, () => registerGenerationReceipt(root, {
+      generation_token: previous.delivery.generation_token,
+    }), "GENERATION_TOKEN_STALE");
+    const missing = inspectGenerationReceipts(root, VERSION);
+    expect(missing.verification).toEqual({ enforcement: "report", passed: true, findings: [
+      expect.objectContaining({ code: "GENERATION_RECEIPT_MISSING", tdd_root: TDD, target_file: TARGET }),
+    ] });
+    expect(registerGenerationReceipt(root, { generation_token: replacement.generation_token }).artifact_sha256)
+      .toBe(sha256(artifacts[tdds.findIndex((spec) => spec.id === TDD)]!));
+    expect(inspectGenerationReceipts(root, VERSION).verification.findings).toEqual([]);
+
+    const selectedDelivery = deliveries.find(({ spec }) => spec.id !== TDD)!;
+    const damaged = deliveries.find(({ spec }) => spec.id === TDD)!;
+    // Explicit negative fixture: only this historical source is malformed.
+    fs.writeFileSync(damaged.delivery.source_file,
+      tddText("[TDD]-different", damaged.spec.target, "不相关损坏来源。"));
+    writeLocalConfig(root.meta, { generation_receipts: { enforcement: "block" } });
+
+    const beforeSelected = treeSnapshot(root);
+    boundary.readCounts.clear();
+    boundary.trackReads = true;
+    const selected = inspectGenerationReceipts(root, VERSION, selectedDelivery.spec.id);
+    boundary.trackReads = false;
+    expect(selected).toMatchObject({
+      verification: { enforcement: "block", passed: true, findings: [] },
+      candidates: [{ tdd_root: selectedDelivery.spec.id, target_file: selectedDelivery.spec.target }],
+      deliveries: [{ tdd_root: selectedDelivery.spec.id, target_file: selectedDelivery.spec.target }],
+    });
+    // combinedView validates every TDD declaration once; filtering prevents a second read to assemble this TDD's bundle.
+    expect(boundary.readCounts.get(damaged.delivery.source_file) ?? 0).toBe(1);
+    expect(treeSnapshot(root)).toEqual(beforeSelected);
+
+    const beforeFullError = treeSnapshot(root);
+    const fullError = inspectGenerationReceipts(root, VERSION);
+    expect(fullError.verification).toEqual({ enforcement: "block", passed: false, findings: [
+      expect.objectContaining({
+        code: "GENERATION_SPEC_CHANGED", tdd_root: damaged.spec.id, target_file: damaged.spec.target,
+      }),
+    ] });
+    expect(fullError.candidates.find((candidate) => candidate.tdd_root === damaged.spec.id)).toMatchObject({
+      target_file: damaged.spec.target,
+      spec_error_code: "CODEGEN_CHUNK_MISSING",
+      spec_error: expect.any(String),
+    });
+    expect(verifyGenerationReceipts(root, VERSION)).toEqual(fullError.verification);
+    expect(treeSnapshot(root)).toEqual(beforeFullError);
+    expect(boundary.createdBundles).toEqual([]);
+  }, 60_000);
 });
 
 describe("read-only receipt verification", () => {
