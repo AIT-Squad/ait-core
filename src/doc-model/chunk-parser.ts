@@ -1,5 +1,12 @@
 import { readFileSync } from "node:fs";
+import { fingerprint } from "../foundation/hash.js";
 import { toPosixRel } from "../foundation/io.js";
+import type * as Protocol from "../protocol/types.js";
+import {
+  SpecsParseSpecDocumentInputSchema,
+  SpecsReadChunkInputSchema,
+  type Specs,
+} from "./schemas.js";
 
 export interface Chunk {
   id: string;
@@ -258,4 +265,610 @@ export function parseText(text: string, file: string): ParsedFile {
 export function parseFile(path: string, baseDir: string): ParsedFile {
   const text = readFileSync(path, "utf-8");
   return parseText(text, toPosixRel(baseDir, path));
+}
+
+interface RawMarkdownLine {
+  line: number;
+  text: string;
+  startChar: number;
+  endChar: number;
+  startByte: number;
+  endByte: number;
+}
+
+interface MarkdownFence {
+  marker: "`" | "~";
+  length: number;
+}
+
+interface MarkdownScanState {
+  fence: MarkdownFence | null;
+}
+
+interface MarkdownHeading {
+  level: number;
+  title: string;
+}
+
+interface ParsedChunkDraft {
+  id: Protocol.ChunkId;
+  startChar: number;
+  startByte: number;
+  startLine: number;
+  title: string;
+  headingSeen: boolean;
+  summary: string | null;
+  interfaceHeadingLine: number | null;
+}
+
+interface FailureLocation {
+  file?: Protocol.SpecFile;
+  chunk?: Protocol.ChunkId;
+  field?: string;
+  line?: number;
+  issueCode?: string;
+}
+
+function parserFailure(
+  code: Protocol.ErrorCode,
+  error: string,
+  location: FailureLocation = {},
+): Protocol.Failure {
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [
+        {
+          code: location.issueCode ?? code,
+          message: error,
+          severity: "block",
+          ...(location.file === undefined ? {} : { file: location.file }),
+          ...(location.chunk === undefined ? {} : { chunk: location.chunk }),
+          ...(location.field === undefined ? {} : { field: location.field }),
+          ...(location.line === undefined ? {} : { line: location.line }),
+        },
+      ],
+      retryable: false,
+      effect: "none",
+      recoveryId: null,
+    },
+  };
+}
+
+function rawUtf8Sha256(content: string): Protocol.Result<Protocol.Sha256> {
+  const result = fingerprint({ bytes: Buffer.from(content, "utf8"), mode: "raw" });
+  return result.ok ? { ok: true, data: result.data.sha256 } : result;
+}
+
+function findUnpairedSurrogate(text: string): { index: number; line: number } | null {
+  let line = 1;
+  for (let index = 0; index < text.length; index++) {
+    const unit = text.charCodeAt(index);
+    if (unit === 0x0a) {
+      line += 1;
+      continue;
+    }
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+        continue;
+      }
+      return { index, line };
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return { index, line };
+    }
+  }
+  return null;
+}
+
+function* scanRawMarkdownLines(text: string): Generator<RawMarkdownLine, void, undefined> {
+  if (text.length === 0) {
+    yield {
+      line: 1,
+      text: "",
+      startChar: 0,
+      endChar: 0,
+      startByte: 0,
+      endByte: 0,
+    };
+    return;
+  }
+
+  let startChar = 0;
+  let startByte = 0;
+  let line = 1;
+  while (startChar < text.length) {
+    const newline = text.indexOf("\n", startChar);
+    const endChar = newline === -1 ? text.length : newline + 1;
+    const contentEnd = newline === -1
+      ? text.length
+      : newline > startChar && text.charCodeAt(newline - 1) === 0x0d
+        ? newline - 1
+        : newline;
+    const endByte = startByte + Buffer.byteLength(text.slice(startChar, endChar), "utf8");
+    yield {
+      line,
+      text: text.slice(startChar, contentEnd),
+      startChar,
+      endChar,
+      startByte,
+      endByte,
+    };
+    startChar = endChar;
+    startByte = endByte;
+    line += 1;
+  }
+}
+
+function isIndentedCodeLine(line: string): boolean {
+  if (line.trim() === "") {
+    return false;
+  }
+  let columns = 0;
+  for (const character of line) {
+    if (character === " ") {
+      columns += 1;
+    } else if (character === "\t") {
+      columns += 4 - (columns % 4);
+    } else {
+      break;
+    }
+    if (columns >= 4) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function openingFence(line: string): MarkdownFence | null {
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (match === null) {
+    return null;
+  }
+  const run = match[1] as string;
+  const marker = run[0] as "`" | "~";
+  if (marker === "`" && (match[2] as string).includes("`")) {
+    return null;
+  }
+  return { marker, length: run.length };
+}
+
+function isClosingFence(line: string, fence: MarkdownFence): boolean {
+  const match = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
+  if (match === null) {
+    return false;
+  }
+  const run = match[1] as string;
+  return run[0] === fence.marker && run.length >= fence.length;
+}
+
+function parseMarkdownHeading(line: string): MarkdownHeading | null {
+  const match = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
+  if (match === null) {
+    return null;
+  }
+  const rawTitle = (match[2] ?? "")
+    .replace(/[ \t]+#+[ \t]*$/, "")
+    .trim();
+  return { level: (match[1] as string).length, title: rawTitle };
+}
+
+function classifyMarkdownLine(
+  line: string,
+  state: MarkdownScanState,
+): { active: boolean; heading: MarkdownHeading | null } {
+  if (state.fence !== null) {
+    if (isClosingFence(line, state.fence)) {
+      state.fence = null;
+    }
+    return { active: false, heading: null };
+  }
+
+  if (isIndentedCodeLine(line) || /^ {0,3}>/.test(line)) {
+    return { active: false, heading: null };
+  }
+
+  const fence = openingFence(line);
+  if (fence !== null) {
+    state.fence = fence;
+    return { active: false, heading: null };
+  }
+
+  return { active: true, heading: parseMarkdownHeading(line) };
+}
+
+function sameVersionRef(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {
+  return left.kind === right.kind
+    && (left.kind === "baseline" || left.id === (right as { kind: "version"; id: string }).id);
+}
+
+function sameChunkRanges(left: Specs.ChunkRange[], right: Specs.ChunkRange[]): boolean {
+  return left.length === right.length && left.every((range, index) => {
+    const candidate = right[index];
+    return candidate !== undefined
+      && range.id === candidate.id
+      && range.startByte === candidate.startByte
+      && range.endByte === candidate.endByte
+      && range.sha256 === candidate.sha256;
+  });
+}
+
+/**
+ * Parse a spec document without normalizing its text. Byte ranges and hashes are
+ * over the exact UTF-8 encoding supplied by the caller; legacy parseText remains
+ * an independent compatibility surface above.
+ */
+export function parseSpecDocument(input: {
+  file: Protocol.SpecFile;
+  version: Protocol.VersionRef;
+  content: string;
+}): Protocol.Result<Specs.ParsedSpecDocument> {
+  const validated = SpecsParseSpecDocumentInputSchema.safeParse(input);
+  if (!validated.success) {
+    return parserFailure("USAGE_ERROR", "parseSpecDocument input is invalid.", {
+      field: "input",
+      issueCode: "PARSE_SPEC_DOCUMENT_INPUT_INVALID",
+    });
+  }
+  const request = validated.data;
+
+  const invalidSurrogate = findUnpairedSurrogate(request.content);
+  if (invalidSurrogate !== null) {
+    return parserFailure(
+      "SPEC_INVALID",
+      `Spec document contains an unpaired UTF-16 surrogate at character ${invalidSurrogate.index}.`,
+      {
+        file: request.file,
+        field: "content",
+        line: invalidSurrogate.line,
+        issueCode: "SPEC_UTF8_INVALID",
+      },
+    );
+  }
+
+  const documentDigest = rawUtf8Sha256(request.content);
+  if (!documentDigest.ok) {
+    return documentDigest;
+  }
+
+  const totalBytes = Buffer.byteLength(request.content, "utf8");
+  const ranges: Specs.ChunkRange[] = [];
+  const chunks: Specs.ParsedSpecChunk[] = [];
+  const seenIds = new Map<Protocol.ChunkId, number>();
+  const markdown: MarkdownScanState = { fence: null };
+  let current: ParsedChunkDraft | null = null;
+
+  const closeCurrent = (endChar: number, endByte: number): Protocol.Failure | null => {
+    if (current === null) {
+      return null;
+    }
+    const content = request.content.slice(current.startChar, endChar);
+    const digest = rawUtf8Sha256(content);
+    if (!digest.ok) {
+      return digest;
+    }
+    const source: Protocol.Source = {
+      file: request.file,
+      chunk: current.id,
+      version: request.version,
+      sha256: digest.data,
+    };
+    ranges.push({
+      id: current.id,
+      startByte: current.startByte,
+      endByte,
+      sha256: digest.data,
+    });
+    chunks.push({
+      id: current.id,
+      title: current.title,
+      content,
+      summary: current.summary,
+      startLine: current.startLine,
+      source,
+    });
+    current = null;
+    return null;
+  };
+
+  for (const line of scanRawMarkdownLines(request.content)) {
+    const classification = classifyMarkdownLine(line.text, markdown);
+    if (!classification.active) {
+      continue;
+    }
+
+    const id = parseIdComment(line.text);
+    if (id !== null) {
+      if (!isLegalChunkId(id)) {
+        return parserFailure("SPEC_INVALID", `Illegal chunk id: ${id}`, {
+          file: request.file,
+          field: "id",
+          line: line.line,
+          issueCode: "CHUNK_ID_INVALID",
+        });
+      }
+      const firstLine = seenIds.get(id);
+      if (firstLine !== undefined) {
+        return parserFailure(
+          "SPEC_INVALID",
+          `Duplicate chunk id ${id}; first declared on line ${firstLine}.`,
+          {
+            file: request.file,
+            chunk: id,
+            field: "id",
+            line: line.line,
+            issueCode: "CHUNK_ID_DUPLICATE",
+          },
+        );
+      }
+      const closed = closeCurrent(line.startChar, line.startByte);
+      if (closed !== null) {
+        return closed;
+      }
+      seenIds.set(id, line.line);
+      current = {
+        id,
+        startChar: line.startChar,
+        startByte: line.startByte,
+        startLine: line.line,
+        title: id,
+        headingSeen: false,
+        summary: null,
+        interfaceHeadingLine: null,
+      };
+      continue;
+    }
+
+    if (current === null) {
+      continue;
+    }
+
+    const meta = readMetaComment(line.text);
+    if (meta !== null && meta !== "prd-no-impl") {
+      current.summary = meta.summary;
+    }
+    if (classification.heading !== null) {
+      if (!current.headingSeen) {
+        current.title = classification.heading.title;
+        current.headingSeen = true;
+      }
+      if (classification.heading.level === 3 && classification.heading.title === "对外接口") {
+        if (current.interfaceHeadingLine !== null) {
+          return parserFailure(
+            "SPEC_INVALID",
+            `Chunk ${current.id} contains more than one public-interface heading.`,
+            {
+              file: request.file,
+              chunk: current.id,
+              field: "public-interface",
+              line: line.line,
+              issueCode: "PUBLIC_INTERFACE_DUPLICATE",
+            },
+          );
+        }
+        current.interfaceHeadingLine = line.line;
+      }
+    }
+  }
+
+  const closed = closeCurrent(request.content.length, totalBytes);
+  if (closed !== null) {
+    return closed;
+  }
+
+  return {
+    ok: true,
+    data: {
+      document: {
+        file: request.file,
+        version: request.version,
+        content: request.content,
+        sha256: documentDigest.data,
+        headerEndByte: ranges[0]?.startByte ?? totalBytes,
+        chunks: ranges,
+      },
+      chunks,
+    },
+  };
+}
+
+function extractPublicInterface(
+  content: string,
+  source: Protocol.Source,
+  startLine: number,
+): Protocol.Result<Specs.InterfaceText> {
+  const markdown: MarkdownScanState = { fence: null };
+  let bodyStart: number | null = null;
+  let bodyEnd: number | null = null;
+  let firstHeadingLine: number | null = null;
+
+  for (const line of scanRawMarkdownLines(content)) {
+    const classification = classifyMarkdownLine(line.text, markdown);
+    const heading = classification.heading;
+    if (!classification.active || heading === null) {
+      continue;
+    }
+
+    if (bodyStart !== null && bodyEnd === null && heading.level <= 3) {
+      bodyEnd = line.startChar;
+    }
+
+    if (heading.level === 3 && heading.title === "对外接口") {
+      if (firstHeadingLine !== null) {
+        return parserFailure(
+          "SPEC_INVALID",
+          `Chunk ${source.chunk} contains more than one public-interface heading.`,
+          {
+            file: source.file,
+            chunk: source.chunk,
+            field: "public-interface",
+            line: startLine + line.line - 1,
+            issueCode: "PUBLIC_INTERFACE_DUPLICATE",
+          },
+        );
+      }
+      firstHeadingLine = line.line;
+      bodyStart = line.endChar;
+    }
+  }
+
+  if (bodyStart === null) {
+    return { ok: true, data: { state: "missing", source } };
+  }
+
+  const projected = content.slice(bodyStart, bodyEnd ?? content.length);
+  if (projected.trim() === "") {
+    return {
+      ok: true,
+      data: { state: "empty", source, heading: "对外接口", content: "" },
+    };
+  }
+  return {
+    ok: true,
+    data: { state: "present", source, heading: "对外接口", content: projected },
+  };
+}
+
+export function readChunk(input: {
+  snapshot: Specs.Snapshot;
+  chunk: Protocol.ChunkId;
+  projection: "full";
+}): Protocol.Result<Specs.ChunkText>;
+export function readChunk(input: {
+  snapshot: Specs.Snapshot;
+  chunk: Protocol.ChunkId;
+  projection: "public-interface";
+}): Protocol.Result<Specs.InterfaceText>;
+export function readChunk(input: unknown): Protocol.Result<Specs.ChunkText | Specs.InterfaceText> {
+  const validated = SpecsReadChunkInputSchema.safeParse(input);
+  if (!validated.success) {
+    return parserFailure("USAGE_ERROR", "readChunk input is invalid.", {
+      field: "input",
+      issueCode: "READ_CHUNK_INPUT_INVALID",
+    });
+  }
+  const request = validated.data;
+
+  const matches = request.snapshot.chunks.filter(
+    (chunk: Specs.Chunk) => chunk.id === request.chunk,
+  );
+  if (matches.length === 0) {
+    return parserFailure("SOURCE_MISSING", `Chunk ${request.chunk} is missing from the snapshot.`, {
+      chunk: request.chunk,
+      field: "chunk",
+      issueCode: "SNAPSHOT_CHUNK_MISSING",
+    });
+  }
+  if (matches.length !== 1) {
+    return parserFailure("SOURCE_INVALID", `Chunk ${request.chunk} is not unique in the snapshot.`, {
+      chunk: request.chunk,
+      field: "chunk",
+      issueCode: "SNAPSHOT_CHUNK_DUPLICATE",
+    });
+  }
+  const chunk = matches[0] as Specs.Chunk;
+
+  if (
+    chunk.source.chunk !== chunk.id
+    || chunk.source.file !== chunk.file
+    || !sameVersionRef(chunk.source.version, request.snapshot.version)
+  ) {
+    return parserFailure("SOURCE_INVALID", `Chunk ${request.chunk} has inconsistent source identity.`, {
+      file: chunk.file,
+      chunk: chunk.id,
+      field: "source",
+      issueCode: "CHUNK_SOURCE_INVALID",
+    });
+  }
+
+  const documents = request.snapshot.documents.filter(
+    (document: Specs.DocumentSnapshot) => document.file === chunk.file,
+  );
+  if (documents.length === 0) {
+    return parserFailure("SOURCE_MISSING", `Source document ${chunk.file} is missing from the snapshot.`, {
+      file: chunk.file,
+      chunk: chunk.id,
+      field: "documents",
+      issueCode: "SNAPSHOT_DOCUMENT_MISSING",
+    });
+  }
+  if (documents.length !== 1) {
+    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} is not unique in the snapshot.`, {
+      file: chunk.file,
+      chunk: chunk.id,
+      field: "documents",
+      issueCode: "SNAPSHOT_DOCUMENT_DUPLICATE",
+    });
+  }
+  const document = documents[0] as Specs.DocumentSnapshot;
+  if (
+    !sameVersionRef(document.version, chunk.source.version)
+    || !sameVersionRef(document.version, request.snapshot.version)
+  ) {
+    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} has an inconsistent version.`, {
+      file: chunk.file,
+      chunk: chunk.id,
+      field: "version",
+      issueCode: "DOCUMENT_VERSION_INVALID",
+    });
+  }
+
+  const parsed = parseSpecDocument({
+    file: document.file,
+    version: document.version,
+    content: document.content,
+  });
+  if (!parsed.ok) {
+    return parsed;
+  }
+  if (
+    parsed.data.document.sha256 !== document.sha256
+    || parsed.data.document.headerEndByte !== document.headerEndByte
+    || !sameChunkRanges(parsed.data.document.chunks, document.chunks)
+  ) {
+    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} does not match its snapshot identity.`, {
+      file: chunk.file,
+      chunk: chunk.id,
+      field: "document",
+      issueCode: "DOCUMENT_IDENTITY_MISMATCH",
+    });
+  }
+
+  const parsedChunk = parsed.data.chunks.find(
+    (candidate: Specs.ParsedSpecChunk) => candidate.id === chunk.id,
+  );
+  if (parsedChunk === undefined) {
+    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} does not contain chunk ${chunk.id}.`, {
+      file: chunk.file,
+      chunk: chunk.id,
+      field: "document.chunks",
+      issueCode: "DOCUMENT_CHUNK_MISSING",
+    });
+  }
+  if (
+    parsedChunk.content !== chunk.content
+    || parsedChunk.title !== chunk.title
+    || parsedChunk.summary !== chunk.summary
+    || parsedChunk.startLine !== chunk.startLine
+    || parsedChunk.source.sha256 !== chunk.source.sha256
+  ) {
+    return parserFailure("SOURCE_INVALID", `Chunk ${chunk.id} does not match its source document.`, {
+      file: chunk.file,
+      chunk: chunk.id,
+      field: "chunk",
+      issueCode: "CHUNK_SOURCE_MISMATCH",
+    });
+  }
+
+  if (request.projection === "full") {
+    return {
+      ok: true,
+      data: { source: parsedChunk.source, content: parsedChunk.content },
+    };
+  }
+  return extractPublicInterface(parsedChunk.content, parsedChunk.source, parsedChunk.startLine);
 }

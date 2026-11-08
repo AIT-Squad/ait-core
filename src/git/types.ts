@@ -1,3 +1,5 @@
+import type { AbsolutePath, ProjectPath } from "../protocol/types.js";
+
 export interface GitResult {
   status: number | null;
   signal: string | null;
@@ -29,7 +31,9 @@ export interface GitRequest {
   options: GitOptions;
 }
 
-export interface GitCredentialRequest {
+export type Purpose = "local" | "read" | "write";
+
+export interface CredentialRequest {
   url: string;
   operation: "read" | "write";
   reason: "missing" | "rejected" | "denied" | "unknown";
@@ -38,19 +42,71 @@ export interface GitCredentialRequest {
   canStore: boolean;
 }
 
-export interface GitCredentialResponse {
+export interface CredentialResponse {
   username: string;
   password: string;
   /** Explicit informed consent to enable Git's standard plaintext credential store for this remote. */
   storage?: "store";
 }
 
-export type GitCredentialHandler = (
-  request: GitCredentialRequest,
+export type CredentialHandler = (
+  request: CredentialRequest,
 ) =>
-  | GitCredentialResponse
+  | CredentialResponse
   | null
-  | Promise<GitCredentialResponse | null>;
+  | Promise<CredentialResponse | null>;
+
+export interface RemoteContext {
+  originalUrl: string;
+  effectiveUrl: string;
+  transport: "local" | "ssh" | "http";
+  purpose: "read" | "write";
+  username: string | null;
+  useHttpPath: boolean;
+}
+
+export type RepositoryState =
+  | {
+      available: false;
+      directory: AbsolutePath;
+    }
+  | {
+      available: true;
+      directory: AbsolutePath;
+      head: string | null;
+      branch: string | null;
+      upstream: string | null;
+      staged: ProjectPath[];
+      modified: ProjectPath[];
+      untracked: ProjectPath[];
+    };
+
+export interface Execution {
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  failureKind:
+    | "none"
+    | "authentication"
+    | "permission"
+    | "transport"
+    | "timeout"
+    | "unknown";
+}
+
+export interface GitCommand {
+  args: readonly string[];
+  purpose: Purpose;
+  remote?: string;
+  stdin?: string;
+  timeoutMs?: number;
+  config?: Readonly<Record<string, string>>;
+}
+
+export type GitCredentialRequest = CredentialRequest;
+export type GitCredentialResponse = CredentialResponse;
+export type GitCredentialHandler = CredentialHandler;
 
 export interface GitAuthenticationOptions {
   onCredential?: GitCredentialHandler;

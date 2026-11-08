@@ -3,8 +3,8 @@
  *
  * 边界（硬约束）：
  * - 不校验索引内容的业务合法性（孤儿/幽灵归 new_model 域）；
- * - 不读 specgraph（块间关系归 specgraph 域）；
- * - 不解析 markdown（委托 doc_model 域的 chunk-parser）；
+ * - legacy IndexManager 不读 specgraph；具名新入口只消费 snapshot 已核验的权威图；
+ * - Markdown 边界委托 doc_model 域的纯 parser，本文件只负责读取原字节；
  * - 不做非原子写（一切落盘经 foundation 的 saveModel → 原子写）。
  *
  * baseline 与 per-version 索引分文件：
@@ -16,20 +16,38 @@
  */
 
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
-import { ensureWithin, stripMdExt } from "../foundation/io.js";
+import { isDeepStrictEqual, TextDecoder } from "node:util";
+import {
+  ensureWithin,
+  stripMdExt,
+  toPosixRel,
+  withVerifiedOperation,
+} from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
-import { loadModel, saveModel } from "../foundation/yaml.js";
-import { parseFile, type Chunk } from "../doc-model/chunk-parser.js";
+import type * as Foundation from "../foundation/types.js";
+import { decodeRecord, dumpModel, loadModel, saveModel } from "../foundation/yaml.js";
+import {
+  ChunkParseError,
+  parseText,
+  type Chunk,
+} from "../doc-model/chunk-parser.js";
 import {
   BaselineIndexSchema,
+  SpecsBaselineIndexSchema,
   VersionIndexSchema,
+  materializeSpecStorage,
   type BaselineChunkEntry,
   type BaselineIndex,
+  type Specs,
   type VersionChunkEntry,
   type VersionIndex,
   type VersionIndexStats,
 } from "../doc-model/schemas.js";
+import type * as Protocol from "../protocol/types.js";
+import { readMutationSnapshot } from "../specgraph/snapshot.js";
+import { executeMutation, prepareMutation } from "../transactions/mutations.js";
 
 // ---------------------------------------------------------------------------
 // 类型（索引数据模型以 doc-model/schemas 为单一权威，此处仅 re-export）
@@ -193,6 +211,641 @@ function listMarkdownFiles(dir: string): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// spec-evolution/1 显式维护入口
+// ---------------------------------------------------------------------------
+
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+
+interface BaselineRebuildPlan {
+  before: Specs.MutationSnapshot;
+  index: Specs.BaselineIndex;
+  writes: Foundation.WriteSet;
+}
+
+function resultSuccess<T>(data: T): Protocol.Result<T> {
+  return { ok: true, data };
+}
+
+function resultFailure<T>(
+  code: Protocol.ErrorCode,
+  error: string,
+  options: {
+    file?: string;
+    field?: string;
+    line?: number;
+    retryable?: boolean;
+    effect?: "none" | "rolled-back" | "partial";
+    recoveryId?: string | null;
+    issueCode?: string;
+  } = {},
+): Protocol.Result<T> {
+  const issue: Protocol.Issue = {
+    code: options.issueCode ?? code,
+    message: error,
+    severity: "block",
+    ...(options.file === undefined ? {} : { file: options.file }),
+    ...(options.field === undefined ? {} : { field: options.field }),
+    ...(options.line === undefined ? {} : { line: options.line }),
+  };
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [issue],
+      retryable: options.retryable ?? false,
+      effect: options.effect ?? "none",
+      recoveryId: options.recoveryId ?? null,
+    },
+  };
+}
+
+function plainDataRecord(value: unknown): Record<string, unknown> | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return null;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const output: Record<string, unknown> = {};
+  for (const key of Reflect.ownKeys(descriptors)) {
+    if (typeof key !== "string") return null;
+    const descriptor = descriptors[key];
+    if (
+      descriptor === undefined ||
+      descriptor.get !== undefined ||
+      descriptor.set !== undefined
+    ) {
+      return null;
+    }
+    output[key] = descriptor.value;
+  }
+  return output;
+}
+
+function sameVersion(
+  left: Protocol.VersionRef | null,
+  right: Protocol.VersionRef | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.kind === right.kind &&
+    (left.kind === "baseline" ||
+      (right.kind === "version" && left.id === right.id));
+}
+
+function sameStorageKey(left: Specs.StorageKey, right: Specs.StorageKey): boolean {
+  return (
+    left.role === right.role &&
+    sameVersion(left.version, right.version) &&
+    left.file === right.file
+  );
+}
+
+function beforeFor(entry: Specs.StorageEntry): Foundation.Before {
+  return entry.state === "loaded"
+    ? { state: "loaded", sha256: entry.sha256 }
+    : { state: "absent" };
+}
+
+function matchesBefore(
+  entry: Specs.StorageEntry,
+  before: Foundation.Before,
+): boolean {
+  return before.state === "absent"
+    ? entry.state === "absent"
+    : entry.state === "loaded" && entry.sha256 === before.sha256;
+}
+
+function matchesPlannedAfter(
+  entry: Specs.StorageEntry,
+  change: Foundation.Write,
+): boolean {
+  if (change.action === "delete") return entry.state === "absent";
+  if (entry.state !== "loaded") return false;
+  const expectedSha256 = createHash("sha256").update(change.bytes).digest("hex");
+  return (
+    entry.sha256 === expectedSha256 &&
+    Buffer.from(entry.bytes).equals(Buffer.from(change.bytes))
+  );
+}
+
+function writeSetFingerprint(writeSet: Foundation.WriteSet): Protocol.Sha256 {
+  const hash = createHash("sha256").update("ait-index-rebuild-write/1\0", "utf8");
+  hash.update(path.resolve(writeSet.scope.root), "utf8");
+  for (const change of [...writeSet.changes].sort((left, right) =>
+    left.path < right.path ? -1 : left.path > right.path ? 1 : 0
+  )) {
+    hash.update(`\0${change.path}\0${change.before.state}\0`, "utf8");
+    if (change.before.state === "loaded") hash.update(change.before.sha256, "utf8");
+    hash.update(`\0${change.action}\0`, "utf8");
+    if (change.action === "write") {
+      hash.update(createHash("sha256").update(change.bytes).digest("hex"), "utf8");
+    }
+  }
+  return hash.digest("hex");
+}
+
+function decodeUtf8(
+  entry: Extract<Specs.StorageEntry, { state: "loaded" }>,
+): Protocol.Result<string> {
+  try {
+    return resultSuccess(new TextDecoder("utf-8", { fatal: true }).decode(entry.bytes));
+  } catch {
+    return resultFailure(
+      "SOURCE_INVALID",
+      `规格正文不是有效 UTF-8: ${entry.path}`,
+      { file: entry.path },
+    );
+  }
+}
+
+function parseLegacyBaselineEntry(
+  entry: Specs.StorageEntry,
+): Protocol.Result<BaselineIndex> {
+  if (entry.state === "absent") {
+    return resultSuccess({ version: 1, scope: "global", updated: null, chunks: [] });
+  }
+  const decoded = decodeRecord({ format: "yaml", bytes: entry.bytes });
+  if (!decoded.ok) {
+    return resultFailure(
+      "SOURCE_INVALID",
+      `基线索引无法按 legacy-v019 解码: ${entry.path}`,
+      { file: entry.path },
+    );
+  }
+  const parsed = BaselineIndexSchema.safeParse(decoded.data.value);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return resultFailure(
+      "SOURCE_INVALID",
+      `基线索引不符合 legacy-v019 schema: ${entry.path}: ${issue?.message ?? "unknown error"}`,
+      {
+        file: entry.path,
+        ...(issue?.path.length ? { field: issue.path.join(".") } : {}),
+      },
+    );
+  }
+  return resultSuccess(parsed.data);
+}
+
+function asSpecsBaselineIndex(
+  value: unknown,
+  label: string,
+): Protocol.Result<Specs.BaselineIndex> {
+  const parsed = SpecsBaselineIndexSchema.safeParse(value);
+  if (parsed.success) return resultSuccess(parsed.data);
+  const issue = parsed.error.issues[0];
+  return resultFailure(
+    "SOURCE_INVALID",
+    `${label} 不能投影为 BaselineIndex: ${issue?.message ?? "unknown error"}`,
+    { field: issue?.path.length ? issue.path.join(".") : label },
+  );
+}
+
+function baselineIndexEntry(
+  snapshot: Specs.MutationSnapshot,
+): Protocol.Result<Specs.StorageEntry> {
+  const indexPath = snapshot.storage.layout.view.indexPath;
+  const matches = snapshot.storage.entries.filter((entry) => entry.path === indexPath);
+  if (matches.length !== 1 || matches[0]!.key.role !== "index") {
+    return resultFailure(
+      "SOURCE_MISSING",
+      `完整写前态没有唯一基线索引条目: ${indexPath}`,
+      { file: indexPath },
+    );
+  }
+  return resultSuccess(matches[0]!);
+}
+
+function planLegacyBaseline(
+  before: Specs.MutationSnapshot,
+): Protocol.Result<BaselineRebuildPlan> {
+  const indexEntry = baselineIndexEntry(before);
+  if (!indexEntry.ok) return indexEntry;
+  const previous = parseLegacyBaselineEntry(indexEntry.data);
+  if (!previous.ok) return previous;
+
+  const roots = before.storage.completeRoots.filter(
+    (root) => root.role === "document" && root.version.kind === "baseline",
+  );
+  if (roots.length !== 1 || roots[0]!.root !== "project-docs/docs") {
+    return resultFailure(
+      "SOURCE_MISSING",
+      "基线重建需要 project-docs/docs 的完整文件枚举",
+      { field: "before.storage.completeRoots" },
+    );
+  }
+  const root = roots[0]!;
+  const entries = new Map(before.storage.entries.map((entry) => [entry.path, entry]));
+  const previousSummaries = new Map<string, string>();
+  for (const record of previous.data.chunks) {
+    if (record.summary !== null) previousSummaries.set(record.id, record.summary);
+  }
+
+  const chunks: BaselineChunkEntry[] = [];
+  for (const filePath of [...root.filePaths].sort()) {
+    const entry = entries.get(filePath);
+    if (
+      entry === undefined ||
+      entry.state !== "loaded" ||
+      entry.key.role !== "document" ||
+      entry.key.version?.kind !== "baseline" ||
+      entry.key.file === null
+    ) {
+      return resultFailure(
+        "SOURCE_MISSING",
+        `完整目录条目没有对应正文原字节: ${filePath}`,
+        { file: filePath },
+      );
+    }
+    const file = entry.key.file;
+    const text = decodeUtf8(entry);
+    if (!text.ok) return text;
+    let parsed: ReturnType<typeof parseText>;
+    try {
+      parsed = parseText(text.data, file);
+    } catch (error) {
+      if (error instanceof ChunkParseError) {
+        return resultFailure("SOURCE_INVALID", error.message, {
+          file: error.file,
+          line: error.line,
+          issueCode: error.code,
+        });
+      }
+      throw error;
+    }
+    for (const chunk of parsed.chunks) {
+      chunks.push({
+        id: chunk.id,
+        file: stripMdExt(parsed.file),
+        heading: chunk.heading,
+        level: chunk.level,
+        summary: carriedSummary(chunk.summary, previousSummaries.get(chunk.id)),
+        metadata: {},
+      });
+    }
+  }
+  chunks.sort((left, right) =>
+    left.id < right.id
+      ? -1
+      : left.id > right.id
+        ? 1
+        : left.file < right.file
+          ? -1
+          : left.file > right.file
+            ? 1
+            : 0
+  );
+
+  if (indexEntry.data.state === "loaded" && isDeepStrictEqual(chunks, previous.data.chunks)) {
+    const compatible = asSpecsBaselineIndex(previous.data, "legacy 基线索引");
+    if (!compatible.ok) return compatible;
+    return resultSuccess({
+      before,
+      index: compatible.data,
+      writes: { scope: { root: before.semantic.project.cwd }, changes: [] },
+    });
+  }
+
+  const candidate = BaselineIndexSchema.safeParse({
+    version: previous.data.version,
+    scope: "global",
+    updated: new Date().toISOString(),
+    chunks,
+  });
+  if (!candidate.success) {
+    const issue = candidate.error.issues[0];
+    return resultFailure(
+      "SOURCE_INVALID",
+      `重建后的 legacy 基线索引无效: ${issue?.message ?? "unknown error"}`,
+      { field: issue?.path.length ? issue.path.join(".") : "index" },
+    );
+  }
+  const compatible = asSpecsBaselineIndex(candidate.data, "重建后的 legacy 基线索引");
+  if (!compatible.ok) return compatible;
+  return resultSuccess({
+    before,
+    index: compatible.data,
+    writes: {
+      scope: { root: before.semantic.project.cwd },
+      changes: [{
+        path: indexEntry.data.path,
+        before: beforeFor(indexEntry.data),
+        action: "write",
+        bytes: new Uint8Array(Buffer.from(dumpModel(candidate.data), "utf8")),
+      }],
+    },
+  });
+}
+
+/**
+ * 新索引不再保存 Markdown heading level；具名 API 的兼容返回仍要求旧 BaselineIndex
+ * 形状。能由既有 legacy parser 无歧义取得时沿用实际层级，否则使用最小合法层级；
+ * 持久化的新索引始终由 schemas.ts 的 canonical codec 唯一生成，不使用此适配值。
+ */
+function compatibilityHeadingLevel(chunk: Specs.Chunk): number {
+  try {
+    const parsed = parseText(chunk.content, chunk.file).chunks.find(
+      (candidate) => candidate.id === chunk.id && candidate.heading === chunk.title,
+    );
+    if (parsed !== undefined && parsed.level > 0) return parsed.level;
+  } catch {
+    // The lossless new parser accepts more Markdown fence forms than legacy parseText.
+  }
+  return 1;
+}
+
+function adaptNewBaselineIndex(
+  snapshot: Specs.Snapshot,
+): Protocol.Result<Specs.BaselineIndex> {
+  const chunks: Specs.BaselineRecord[] = snapshot.chunks.map((chunk) => ({
+    id: chunk.id,
+    file: stripMdExt(chunk.file),
+    heading: chunk.title,
+    level: compatibilityHeadingLevel(chunk),
+    summary: chunk.summary,
+    metadata: {},
+  }));
+  chunks.sort((left, right) =>
+    left.id < right.id
+      ? -1
+      : left.id > right.id
+        ? 1
+        : left.file < right.file
+          ? -1
+          : left.file > right.file
+            ? 1
+            : 0
+  );
+  return asSpecsBaselineIndex(
+    { version: 1, scope: "global", updated: null, chunks },
+    "spec-evolution/1 基线索引",
+  );
+}
+
+function planNewBaseline(
+  before: Specs.MutationSnapshot,
+): Protocol.Result<BaselineRebuildPlan> {
+  const materialized = materializeSpecStorage({
+    before,
+    after: before.semantic,
+    history: before.history,
+    profileState: before.profileState,
+  });
+  if (!materialized.ok) return materialized;
+
+  const indexPath = before.storage.layout.view.indexPath;
+  const writes: Foundation.Write[] = [];
+  for (const change of materialized.data.writes.changes) {
+    if (change.path === indexPath) {
+      writes.push(change);
+      continue;
+    }
+    return resultFailure(
+      "SOURCE_INVALID",
+      `索引重建产生了索引范围外的写入: ${change.path}`,
+      { file: change.path },
+    );
+  }
+  if (writes.length > 1) {
+    return resultFailure(
+      "TARGET_NOT_UNIQUE",
+      `索引重建产生多个目标写入: ${indexPath}`,
+      { file: indexPath },
+    );
+  }
+  const index = adaptNewBaselineIndex(before.semantic);
+  if (!index.ok) return index;
+  return resultSuccess({
+    before,
+    index: index.data,
+    writes: { scope: materialized.data.writes.scope, changes: writes },
+  });
+}
+
+function planBaselineRebuild(
+  before: Specs.MutationSnapshot,
+): Protocol.Result<BaselineRebuildPlan> {
+  if (before.semantic.version.kind !== "baseline") {
+    return resultFailure("SOURCE_INVALID", "基线重建读取到了非 baseline 视图");
+  }
+  return before.semantic.profile === "spec-evolution/1"
+    ? planNewBaseline(before)
+    : planLegacyBaseline(before);
+}
+
+function sameCapturedStorageEntry(
+  left: Specs.StorageEntry,
+  right: Specs.StorageEntry,
+): boolean {
+  if (left.path !== right.path || !sameStorageKey(left.key, right.key)) return false;
+  if (left.state !== right.state) return false;
+  return left.state === "absent" ||
+    (right.state === "loaded" &&
+      left.sha256 === right.sha256 &&
+      Buffer.from(left.bytes).equals(Buffer.from(right.bytes)));
+}
+
+async function revalidateBaselinePlan(
+  plan: BaselineRebuildPlan,
+): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
+  const current = await readMutationSnapshot({
+    project: plan.before.semantic.project,
+    version: { kind: "baseline" },
+  });
+  if (!current.ok) return current;
+
+  if (
+    current.data.semantic.profile !== plan.before.semantic.profile ||
+    current.data.policy.fingerprint !== plan.before.policy.fingerprint ||
+    current.data.profileState.persisted !== plan.before.profileState.persisted ||
+    current.data.profileState.view !== plan.before.profileState.view ||
+    !isDeepStrictEqual(
+      current.data.profileState.transition,
+      plan.before.profileState.transition,
+    ) ||
+    !isDeepStrictEqual(current.data.storage.layout, plan.before.storage.layout) ||
+    !isDeepStrictEqual(current.data.storage.completeRoots, plan.before.storage.completeRoots)
+  ) {
+    return resultFailure(
+      "STALE_INPUT",
+      "索引重建的项目、profile、配置或完整正文清单已变化",
+      { retryable: true },
+    );
+  }
+
+  const currentEntries = new Map(
+    current.data.storage.entries.map((entry) => [entry.path, entry]),
+  );
+  const beforeEntries = new Map(
+    plan.before.storage.entries.map((entry) => [entry.path, entry]),
+  );
+  if (
+    currentEntries.size !== beforeEntries.size ||
+    [...currentEntries.keys()].some((entryPath) => !beforeEntries.has(entryPath))
+  ) {
+    return resultFailure("STALE_INPUT", "索引重建的存储条目集合已变化", {
+      retryable: true,
+    });
+  }
+
+  const changes = new Map(plan.writes.changes.map((change) => [change.path, change]));
+  for (const [entryPath, captured] of beforeEntries) {
+    const observed = currentEntries.get(entryPath)!;
+    const change = changes.get(entryPath);
+    if (change === undefined) {
+      if (!sameCapturedStorageEntry(captured, observed)) {
+        return resultFailure(
+          "STALE_INPUT",
+          `索引重建来源在执行前变化: ${entryPath}`,
+          { file: entryPath, retryable: true },
+        );
+      }
+      continue;
+    }
+    if (!sameStorageKey(captured.key, observed.key) || !matchesBefore(captured, change.before)) {
+      return resultFailure(
+        "SOURCE_INVALID",
+        `索引写集与捕获的原状态不一致: ${entryPath}`,
+        { file: entryPath },
+      );
+    }
+    if (!matchesBefore(observed, change.before) && !matchesPlannedAfter(observed, change)) {
+      return resultFailure(
+        "STALE_INPUT",
+        `索引目标既不是批准前态也不是计划后态: ${entryPath}`,
+        { file: entryPath, retryable: true },
+      );
+    }
+  }
+  return resultSuccess({ revision: plan.before.revision });
+}
+
+async function commitBaselinePlan(
+  plan: BaselineRebuildPlan,
+): Protocol.AsyncResult<null> {
+  if (plan.writes.changes.length === 0) return resultSuccess(null);
+  if (!SHA256_PATTERN.test(plan.before.revision)) {
+    return resultFailure("SOURCE_INVALID", "索引重建来源 revision 不是 SHA-256");
+  }
+  const requestFingerprint = writeSetFingerprint(plan.writes);
+  const mutationId = `index-rebuild-${createHash("sha256")
+    .update(`${plan.before.revision}\0${requestFingerprint}`, "utf8")
+    .digest("hex")}`;
+  // The transaction engine exposes domain purposes rather than API method names.
+  const purpose = "spec.apply";
+  const prepared = await prepareMutation({
+    project: plan.before.semantic.project,
+    mutationId,
+    requestFingerprint,
+    intent: {
+      version: { kind: "baseline" },
+      purpose,
+      sourceRevision: plan.before.revision,
+    },
+    fileSets: [plan.writes],
+  });
+  if (!prepared.ok) return prepared;
+  const approval: Foundation.OperationApproval = {
+    project: plan.before.semantic.project,
+    version: { kind: "baseline" },
+    purpose,
+    expectedRevision: plan.before.revision,
+    grants: prepared.data.executionUses.map((use) => use.grant),
+  };
+  return withVerifiedOperation({
+    authorize: async () => resultSuccess(approval),
+    revalidate: async () => revalidateBaselinePlan(plan),
+    execute: async (operation) => {
+      const outcome = await executeMutation({ operation, plan: prepared.data });
+      if (!outcome.ok) return outcome;
+      if (outcome.data.status === "completed") return resultSuccess(null);
+      return resultFailure(
+        "WRITE_FAILED",
+        `索引重建事务以 ${outcome.data.status} 结束`,
+        {
+          effect: outcome.data.status === "rolled-back" ? "rolled-back" : "partial",
+          recoveryId: outcome.data.recoveryId,
+          retryable: outcome.data.status === "rolled-back",
+        },
+      );
+    },
+  });
+}
+
+function actualBaselineIndex(
+  snapshot: Specs.MutationSnapshot,
+): Protocol.Result<Specs.BaselineIndex> {
+  if (snapshot.semantic.profile === "spec-evolution/1") {
+    return adaptNewBaselineIndex(snapshot.semantic);
+  }
+  const entry = baselineIndexEntry(snapshot);
+  if (!entry.ok) return entry;
+  const legacy = parseLegacyBaselineEntry(entry.data);
+  return legacy.ok
+    ? asSpecsBaselineIndex(legacy.data, "已保存的 legacy 基线索引")
+    : legacy;
+}
+
+/**
+ * 新 profile 的显式基线索引维护入口。读取由 snapshot 统一对账；写入仅包含
+ * 受批准的 index 路径，并通过可恢复事务在执行前复核全部来源与完整目录清单。
+ * legacy IndexManager 类保持原同步兼容接口，不经本入口改写历史版本索引。
+ */
+export async function rebuildBaseline(input: {
+  project: Protocol.ProjectContext;
+}): Protocol.AsyncResult<{ index: Specs.BaselineIndex }> {
+  try {
+    const record = plainDataRecord(input);
+    if (
+      record === null ||
+      !Object.hasOwn(record, "project") ||
+      Object.keys(record).some((key) => key !== "project")
+    ) {
+      return resultFailure(
+        "USAGE_ERROR",
+        "rebuildBaseline input 只能包含必填 project",
+        { field: "input" },
+      );
+    }
+    const before = await readMutationSnapshot({
+      project: record.project as Protocol.ProjectContext,
+      version: { kind: "baseline" },
+    });
+    if (!before.ok) return before;
+    const planned = planBaselineRebuild(before.data);
+    if (!planned.ok) return planned;
+    const committed = await commitBaselinePlan(planned.data);
+    if (!committed.ok) return committed;
+    if (planned.data.writes.changes.length === 0) {
+      return resultSuccess({ index: planned.data.index });
+    }
+    const after = await readMutationSnapshot({
+      project: planned.data.before.semantic.project,
+      version: { kind: "baseline" },
+    });
+    if (!after.ok) return after;
+    if (after.data.semantic.profile !== planned.data.before.semantic.profile) {
+      return resultFailure("STALE_INPUT", "索引重建完成后项目 profile 已变化", {
+        retryable: true,
+      });
+    }
+    const index = actualBaselineIndex(after.data);
+    return index.ok ? resultSuccess({ index: index.data }) : index;
+  } catch (error) {
+    if (error instanceof ChunkParseError) {
+      return resultFailure("SOURCE_INVALID", error.message, {
+        file: error.file,
+        line: error.line,
+        issueCode: error.code,
+      });
+    }
+    return resultFailure(
+      "INTERNAL_ERROR",
+      `rebuildBaseline 发生未预期错误: ${errorMessage(error)}`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // IndexManager
 // ---------------------------------------------------------------------------
 
@@ -347,7 +1000,8 @@ export class IndexManager {
   }
 
   /**
-   * 遍历 docs/{prd,fsd,tdd} 逐文件 parseFile，返回 (file, chunk) 对。
+   * 遍历 docs/{prd,fsd,tdd}，由本模块读取原字节后交给纯 parseText，
+   * 返回 (file, chunk) 对。
    * 解析错误（ChunkParseError，含文件与行号）直接上抛，不跳过。
    */
   private scanDocsChunks(): { file: string; chunk: Chunk }[] {
@@ -355,7 +1009,8 @@ export class IndexManager {
     for (const layer of ["prd", "fsd", "tdd"]) {
       const dir = path.join(this.root.docs, layer);
       for (const abs of listMarkdownFiles(dir)) {
-        const parsed = parseFile(abs, this.root.docs);
+        const file = toPosixRel(this.root.docs, abs);
+        const parsed = parseText(fs.readFileSync(abs, "utf8"), file);
         for (const chunk of parsed.chunks) {
           out.push({ file: parsed.file, chunk });
         }

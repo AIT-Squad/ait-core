@@ -1,0 +1,3721 @@
+import { types as utilTypes } from "node:util";
+
+import { fingerprint } from "../foundation/hash.js";
+import { parseSpecDocument, readChunk } from "../doc-model/chunk-parser.js";
+import {
+  SpecsChangeSetSchema,
+  SpecsConfirmationSchema,
+  SpecsMutationSnapshotSchema,
+  SpecsRestorePlanSchema,
+  SpecsSnapshotSchema,
+  SpecsValidationInputSchema,
+  SpecsVerifiedEvidenceSnapshotSchema,
+  hashChangeBatch,
+  hashEvidence,
+  hashHistory,
+  hashMutation,
+  hashSnapshot,
+  materializeSpecStorage,
+} from "../doc-model/schemas.js";
+import type { Specs } from "../doc-model/schemas.js";
+import { validateSpec } from "../new-model/validator.js";
+import type * as Protocol from "../protocol/types.js";
+
+type AnyRecord = Record<string, unknown>;
+type RuntimeSchema<T> = {
+  safeParse(value: unknown):
+    | { success: true; data: T }
+    | { success: false; error: { issues: { path: PropertyKey[]; message: string }[] } };
+};
+
+const RELATIONS: readonly Protocol.Relation[] = [
+  "derives",
+  "decomposes",
+  "details",
+  "depends_on",
+];
+const ZERO_SHA256 = "0".repeat(64);
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function compareFields(left: readonly string[], right: readonly string[]): number {
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const compared = compareText(left[index] ?? "", right[index] ?? "");
+    if (compared !== 0) return compared;
+  }
+  return 0;
+}
+
+function success<T>(data: T): Protocol.Result<T> {
+  return { ok: true, data };
+}
+
+function failure<T>(
+  code: Protocol.ErrorCode,
+  error: string,
+  issue?: Omit<Protocol.Issue, "severity" | "message" | "code"> & { message?: string },
+): Protocol.Result<T> {
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [
+        {
+          code,
+          message: issue?.message ?? error,
+          severity: "block",
+          ...(issue?.file === undefined ? {} : { file: issue.file }),
+          ...(issue?.chunk === undefined ? {} : { chunk: issue.chunk }),
+          ...(issue?.field === undefined ? {} : { field: issue.field }),
+          ...(issue?.line === undefined ? {} : { line: issue.line }),
+        },
+      ],
+      retryable: false,
+      effect: "none",
+      recoveryId: null,
+    },
+  };
+}
+
+function schemaFailure<T>(
+  code: Protocol.ErrorCode,
+  label: string,
+  issues: { path: PropertyKey[]; message: string }[],
+): Protocol.Result<T> {
+  const first = issues[0];
+  const field = [label, ...(first?.path ?? [])].map(String).join(".");
+  return failure(
+    code,
+    `${label} is invalid${first === undefined ? "." : `: ${first.message}`}`,
+    { field },
+  );
+}
+
+function parseSchema<T>(
+  schema: RuntimeSchema<T>,
+  value: unknown,
+  label: string,
+  code: Protocol.ErrorCode,
+): Protocol.Result<T> {
+  const parsed = schema.safeParse(value);
+  return parsed.success ? success(parsed.data) : schemaFailure(code, label, parsed.error.issues);
+}
+
+function readInputRecord(
+  value: unknown,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): Protocol.Result<AnyRecord> {
+  try {
+    if (
+      value === null ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      utilTypes.isProxy(value)
+    ) {
+      return failure("USAGE_ERROR", "Input must be a plain object.", { field: "input" });
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      return failure("USAGE_ERROR", "Input must be a plain object.", { field: "input" });
+    }
+    if (Object.getOwnPropertySymbols(value).length !== 0) {
+      return failure("USAGE_ERROR", "Input cannot contain symbol keys.", { field: "input" });
+    }
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const allowed = new Set([...required, ...optional]);
+    for (const key of Object.keys(descriptors)) {
+      const descriptor = descriptors[key]!;
+      if (!allowed.has(key) || descriptor.enumerable !== true || !("value" in descriptor)) {
+        return failure("USAGE_ERROR", `Unexpected or unsafe input field ${key}.`, {
+          field: `input.${key}`,
+        });
+      }
+    }
+    for (const key of required) {
+      if (!Object.hasOwn(descriptors, key)) {
+        return failure("USAGE_ERROR", `Missing input field ${key}.`, {
+          field: `input.${key}`,
+        });
+      }
+    }
+    const result: AnyRecord = Object.create(null) as AnyRecord;
+    for (const key of [...required, ...optional]) {
+      const descriptor = descriptors[key];
+      if (descriptor !== undefined && "value" in descriptor) result[key] = descriptor.value;
+    }
+    return success(result);
+  } catch {
+    return failure("USAGE_ERROR", "Input could not be inspected safely.", { field: "input" });
+  }
+}
+
+function readStringArray(value: unknown, field: string): Protocol.Result<string[]> {
+  try {
+    if (!Array.isArray(value) || utilTypes.isProxy(value)) {
+      return failure("USAGE_ERROR", `${field} must be a plain dense string array.`, { field });
+    }
+    if (Object.getOwnPropertySymbols(value).length !== 0) {
+      return failure("USAGE_ERROR", `${field} cannot contain symbol keys.`, { field });
+    }
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const result: string[] = [];
+    for (let index = 0; index < value.length; index += 1) {
+      const descriptor = descriptors[String(index)];
+      if (
+        descriptor === undefined ||
+        descriptor.enumerable !== true ||
+        !("value" in descriptor) ||
+        typeof descriptor.value !== "string"
+      ) {
+        return failure("USAGE_ERROR", `${field} must be a plain dense string array.`, { field });
+      }
+      result.push(descriptor.value);
+    }
+    const allowed = new Set(["length", ...result.map((_, index) => String(index))]);
+    if (Object.keys(descriptors).some((key) => !allowed.has(key))) {
+      return failure("USAGE_ERROR", `${field} contains unknown array fields.`, { field });
+    }
+    return success(result);
+  } catch {
+    return failure("USAGE_ERROR", `${field} could not be inspected safely.`, { field });
+  }
+}
+
+function sameVersion(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {
+  return left.kind === right.kind && (left.kind === "baseline" || left.id === (right as { kind: "version"; id: string }).id);
+}
+
+function sameProject(left: Protocol.ProjectContext, right: Protocol.ProjectContext): boolean {
+  return left.cwd === right.cwd && left.docsRoot === right.docsRoot && left.metaRoot === right.metaRoot;
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let index = 0; index < left.byteLength; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function deepEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (left instanceof Uint8Array && right instanceof Uint8Array) return bytesEqual(left, right);
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length
+      && left.every((item, index) => deepEqual(item, right[index]));
+  }
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  const leftKeys = Object.keys(left as object).sort(compareText);
+  const rightKeys = Object.keys(right as object).sort(compareText);
+  return leftKeys.length === rightKeys.length
+    && leftKeys.every((key, index) => key === rightKeys[index]
+      && deepEqual((left as AnyRecord)[key], (right as AnyRecord)[key]));
+}
+
+function sortedUnique(values: readonly string[]): string[] {
+  return [...new Set(values)].sort(compareText);
+}
+
+function duplicate(values: readonly string[]): string | null {
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+  }
+  return null;
+}
+
+function edgeKey(edge: Specs.Edge): string {
+  return `${edge.rel}\u0000${edge.src}\u0000${edge.dst}`;
+}
+
+function artifactKey(binding: Specs.ArtifactBinding): string {
+  return binding.owner;
+}
+
+function exportKey(value: { boundary: string; symbol: string }): string {
+  return `${value.boundary}\u0000${value.symbol}`;
+}
+
+function useKey(value: { consumer: string; provider: string }): string {
+  return `${value.consumer}\u0000${value.provider}`;
+}
+
+function sortEdges(edges: readonly Specs.Edge[]): Specs.Edge[] {
+  return [...edges].sort((left, right) =>
+    compareFields([left.rel, left.src, left.dst], [right.rel, right.src, right.dst]));
+}
+
+function sortArtifacts(bindings: readonly Specs.ArtifactBinding[]): Specs.ArtifactBinding[] {
+  return [...bindings].sort((left, right) =>
+    compareFields([left.tdd, left.owner], [right.tdd, right.owner]));
+}
+
+function sortCoverage(records: readonly Specs.TestCoverage[]): Specs.TestCoverage[] {
+  return [...records].map((record) => ({
+    ...record,
+    subjects: sortedUnique(record.subjects),
+    testTdds: sortedUnique(record.testTdds),
+    childTests: sortedUnique(record.childTests),
+    unitTargets: sortedUnique(record.unitTargets),
+    requiredRuns: [...record.requiredRuns].sort((left, right) => compareText(left.id, right.id)),
+  })).sort((left, right) => compareText(left.test, right.test));
+}
+
+function sortExports(
+  records: readonly Specs.Snapshot["interfaceExports"][number][],
+): Specs.Snapshot["interfaceExports"] {
+  return [...records].sort((left, right) =>
+    compareFields([left.boundary, left.symbol], [right.boundary, right.symbol]));
+}
+
+function sortUses(
+  records: readonly Specs.Snapshot["dependencyUses"][number][],
+): Specs.Snapshot["dependencyUses"] {
+  return [...records].map((record) => ({
+    ...record,
+    symbols: sortedUnique(record.symbols),
+  })).sort((left, right) => compareFields(
+    [left.consumer, left.provider, left.boundaryConsumer, left.boundaryProvider],
+    [right.consumer, right.provider, right.boundaryConsumer, right.boundaryProvider],
+  ));
+}
+
+function stripSnapshotRevision(snapshot: Specs.Snapshot): Omit<Specs.Snapshot, "revision"> {
+  const { revision: _revision, ...withoutRevision } = snapshot;
+  return withoutRevision;
+}
+
+function stripMutationRevision(
+  snapshot: Specs.MutationSnapshot,
+): Omit<Specs.MutationSnapshot, "revision"> {
+  const { revision: _revision, ...withoutRevision } = snapshot;
+  return withoutRevision;
+}
+
+function verifySnapshot(snapshot: Specs.Snapshot, label = "snapshot"): Protocol.Result<null> {
+  const computed = hashSnapshot(stripSnapshotRevision(snapshot));
+  if (!computed.ok) return computed;
+  if (computed.data !== snapshot.revision) {
+    return failure("SOURCE_INVALID", `${label} semantic revision does not match its content.`, {
+      field: `${label}.revision`,
+    });
+  }
+  const ids = new Set<string>();
+  for (const chunk of snapshot.chunks) {
+    if (ids.has(chunk.id)) {
+      return failure("SOURCE_INVALID", `${label} contains duplicate chunk ${chunk.id}.`, {
+        chunk: chunk.id,
+        field: `${label}.chunks`,
+      });
+    }
+    ids.add(chunk.id);
+  }
+  const seenEdges = new Set<string>();
+  for (const edge of snapshot.edges) {
+    const key = edgeKey(edge);
+    if (seenEdges.has(key)) {
+      return failure("SOURCE_INVALID", `${label} contains duplicate edge ${edge.src} -> ${edge.dst}.`, {
+        chunk: edge.src,
+        field: `${label}.edges`,
+      });
+    }
+    seenEdges.add(key);
+    if (!ids.has(edge.src) || !ids.has(edge.dst)) {
+      return failure("SPEC_INVALID", `${label} contains an edge with a missing endpoint.`, {
+        chunk: !ids.has(edge.src) ? edge.src : edge.dst,
+        field: `${label}.edges`,
+      });
+    }
+  }
+  return success(null);
+}
+
+function verifyHistoryTail(snapshot: Specs.MutationSnapshot, label: string): Protocol.Result<null> {
+  if (snapshot.history === null) return success(null);
+  if (snapshot.history.batches.length === 0) {
+    return failure("SOURCE_INVALID", `${label} history is present but empty.`, {
+      field: `${label}.history.batches`,
+    });
+  }
+  const last = snapshot.history.batches[snapshot.history.batches.length - 1]!;
+  if (last.candidateSemanticRevision !== snapshot.semantic.revision) {
+    return failure("SOURCE_INVALID", `${label} history does not end at the current semantic revision.`, {
+      field: `${label}.history.batches`,
+    });
+  }
+  if (snapshot.history.batches[0]!.baseRevision !== snapshot.history.basedOnRevision) {
+    return failure("SOURCE_INVALID", `${label} first history batch is not based on the captured pre-history mutation.`, {
+      field: `${label}.history.batches[0].baseRevision`,
+    });
+  }
+  return success(null);
+}
+
+function verifyMutation(snapshot: Specs.MutationSnapshot, label: string): Protocol.Result<null> {
+  const computed = hashMutation(stripMutationRevision(snapshot));
+  if (!computed.ok) return computed;
+  if (computed.data !== snapshot.revision) {
+    return failure("SOURCE_INVALID", `${label} mutation revision does not match its complete state.`, {
+      field: `${label}.revision`,
+    });
+  }
+  if (!sameProject(snapshot.semantic.project, snapshot.storage.project)) {
+    return failure("SOURCE_INVALID", `${label} semantic and storage projects differ.`, {
+      field: `${label}.storage.project`,
+    });
+  }
+  if (
+    snapshot.profileState.view !== snapshot.semantic.profile ||
+    snapshot.profileState.view !== snapshot.policy.profile
+  ) {
+    return failure("SOURCE_INVALID", `${label} semantic, policy, and profile view differ.`, {
+      field: `${label}.profileState.view`,
+    });
+  }
+  if (snapshot.semantic.version.kind === "baseline" && snapshot.history !== null) {
+    return failure("SOURCE_INVALID", `${label} baseline cannot carry active change history.`, {
+      field: `${label}.history`,
+    });
+  }
+  const semantic = verifySnapshot(snapshot.semantic, `${label}.semantic`);
+  if (!semantic.ok) return semantic;
+  return verifyHistoryTail(snapshot, label);
+}
+
+function requireBoundPolicy(
+  snapshot: Specs.MutationSnapshot,
+  validation: Specs.ValidationInput,
+): Protocol.Result<null> {
+  if (!deepEqual(snapshot.policy, validation.policy)) {
+    return failure("STALE_INPUT", "Validation policy is not the policy captured by the mutation snapshot.", {
+      field: "validation.policy",
+    });
+  }
+  return success(null);
+}
+
+function chunkById(snapshot: Specs.Snapshot): Map<string, Specs.Chunk> {
+  return new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+}
+
+function documentByFile(snapshot: Specs.Snapshot): Map<string, Specs.DocumentSnapshot> {
+  return new Map(snapshot.documents.map((document) => [document.file, document]));
+}
+
+function nodeFact(chunk: Specs.Chunk): Specs.NodeFact {
+  return {
+    id: chunk.id,
+    file: chunk.file,
+    layer: chunk.layer,
+    containingChunk: chunk.containingChunk,
+    role: chunk.role,
+  };
+}
+
+function exactChunkSource(
+  chunks: readonly Specs.Chunk[],
+  documents: readonly Specs.DocumentSnapshot[],
+  id: Protocol.ChunkId,
+  source: Specs.ChunkSourceRef,
+  label: string,
+): Protocol.Result<Specs.Chunk> {
+  const matches = chunks.filter((chunk) => chunk.id === id);
+  if (matches.length !== 1) {
+    return failure(matches.length === 0 ? "SOURCE_MISSING" : "SOURCE_INVALID", `${label} chunk ${id} is not uniquely available.`, {
+      chunk: id,
+      field: `${label}.chunks`,
+    });
+  }
+  const chunk = matches[0]!;
+  const documentMatches = documents.filter((document) => document.file === source.file);
+  if (documentMatches.length !== 1) {
+    return failure(documentMatches.length === 0 ? "SOURCE_MISSING" : "SOURCE_INVALID", `${label} document ${source.file} is not uniquely available.`, {
+      file: source.file,
+      chunk: id,
+      field: `${label}.documents`,
+    });
+  }
+  const document = documentMatches[0]!;
+  const range = document.chunks.find((candidate) => candidate.id === id);
+  if (
+    chunk.file !== source.file ||
+    document.sha256 !== source.documentSha256 ||
+    range === undefined ||
+    !deepEqual(range, source.range) ||
+    chunk.source.sha256 !== source.range.sha256
+  ) {
+    return failure("STALE_INPUT", `${label} source for ${id} no longer matches the captured bytes.`, {
+      file: source.file,
+      chunk: id,
+      field: `${label}.source`,
+    });
+  }
+  return success(chunk);
+}
+
+function sortedRelationResult(edges: Specs.Edge[]): Specs.Edge[] {
+  return sortEdges(edges);
+}
+
+export function queryRelations(input: {
+  snapshot: Specs.Snapshot;
+  target: Protocol.ChunkId;
+  direction?: "in" | "out" | "both";
+  rels?: Protocol.Relation[];
+}): Protocol.Result<{ found: boolean; edges: Specs.Edge[] }> {
+  const record = readInputRecord(input, ["snapshot", "target"], ["direction", "rels"]);
+  if (!record.ok) return record;
+  const snapshot = parseSchema(
+    SpecsSnapshotSchema,
+    record.data.snapshot,
+    "input.snapshot",
+    "SOURCE_INVALID",
+  );
+  if (!snapshot.ok) return snapshot;
+  const integrity = verifySnapshot(snapshot.data);
+  if (!integrity.ok) return integrity;
+  if (typeof record.data.target !== "string" || record.data.target.length === 0) {
+    return failure("USAGE_ERROR", "target must be a non-empty chunk id.", { field: "input.target" });
+  }
+  const direction = record.data.direction ?? "both";
+  if (direction !== "in" && direction !== "out" && direction !== "both") {
+    return failure("USAGE_ERROR", "direction must be in, out, or both.", {
+      field: "input.direction",
+    });
+  }
+  let relations: Set<Protocol.Relation>;
+  if (record.data.rels === undefined) {
+    relations = new Set(RELATIONS);
+  } else {
+    const rels = readStringArray(record.data.rels, "input.rels");
+    if (!rels.ok) return rels;
+    if (!rels.data.every((item) => (RELATIONS as readonly string[]).includes(item))) {
+      return failure("USAGE_ERROR", "rels must contain only supported relation names.", {
+        field: "input.rels",
+      });
+    }
+    relations = new Set(rels.data as Protocol.Relation[]);
+  }
+  const found = snapshot.data.chunks.some((chunk) => chunk.id === record.data.target);
+  if (!found || relations.size === 0) return success({ found, edges: [] });
+  const edges = snapshot.data.edges.filter((edge) => relations.has(edge.rel) && (
+    (direction !== "in" && edge.src === record.data.target) ||
+    (direction !== "out" && edge.dst === record.data.target)
+  ));
+  return success({ found: true, edges: sortedRelationResult(edges) });
+}
+
+export function resolveArtifact(input: {
+  snapshot: Specs.Snapshot;
+  tdd: Protocol.SpecFile;
+}): Protocol.Result<Specs.ArtifactResolution> {
+  const record = readInputRecord(input, ["snapshot", "tdd"]);
+  if (!record.ok) return record;
+  const snapshot = parseSchema(
+    SpecsSnapshotSchema,
+    record.data.snapshot,
+    "input.snapshot",
+    "SOURCE_INVALID",
+  );
+  if (!snapshot.ok) return snapshot;
+  const integrity = verifySnapshot(snapshot.data);
+  if (!integrity.ok) return integrity;
+  if (typeof record.data.tdd !== "string" || record.data.tdd.length === 0) {
+    return failure("USAGE_ERROR", "tdd must be an exact non-empty SpecFile.", {
+      field: "input.tdd",
+    });
+  }
+  const tdd = record.data.tdd;
+  const chunks = snapshot.data.chunks.filter((chunk) => chunk.layer === "tdd" && chunk.file === tdd);
+  if (chunks.length === 0) {
+    return failure("SOURCE_MISSING", `TDD file ${tdd} is not present in the active snapshot.`, {
+      file: tdd,
+    });
+  }
+  const roots = chunks.filter((chunk) => chunk.role === "root" && chunk.containingChunk === null);
+  if (roots.length !== 1) {
+    return failure("TARGET_NOT_UNIQUE", `TDD file ${tdd} does not have exactly one real root.`, {
+      file: tdd,
+      field: "snapshot.chunks",
+    });
+  }
+  const root = roots[0]!;
+  const bindings = snapshot.data.artifacts.filter((binding) =>
+    binding.tdd === tdd || binding.owner === root.id);
+  if (bindings.length === 0) {
+    return failure("SOURCE_MISSING", `TDD file ${tdd} has no artifact binding.`, {
+      file: tdd,
+      chunk: root.id,
+      field: "snapshot.artifacts",
+    });
+  }
+  if (bindings.length !== 1 || bindings[0]!.tdd !== tdd || bindings[0]!.owner !== root.id) {
+    return failure("TARGET_NOT_UNIQUE", `TDD file ${tdd} does not have one root-owned artifact binding.`, {
+      file: tdd,
+      chunk: root.id,
+      field: "snapshot.artifacts",
+    });
+  }
+  const binding = bindings[0]!;
+  const duplicateTarget = snapshot.data.artifacts.some((candidate) =>
+    candidate.owner !== binding.owner && candidate.target === binding.target);
+  if (duplicateTarget) {
+    return failure("TARGET_NOT_UNIQUE", `Artifact target ${binding.target} has more than one owner.`, {
+      file: tdd,
+      chunk: root.id,
+      field: "snapshot.artifacts",
+    });
+  }
+  const ids = new Set(chunks.map((chunk) => chunk.id));
+  const allChunks = chunkById(snapshot.data);
+  const parentFiles = new Set<Protocol.SpecFile>();
+  let incoming = 0;
+  for (const edge of snapshot.data.edges) {
+    if (edge.rel !== "details" || !ids.has(edge.dst)) continue;
+    incoming += 1;
+    const parent = allChunks.get(edge.src);
+    if (parent === undefined || parent.layer !== "fsd") {
+      return failure("SPEC_INVALID", `TDD file ${tdd} has a non-FSD details source.`, {
+        file: tdd,
+        chunk: edge.dst,
+        field: "snapshot.edges",
+      });
+    }
+    parentFiles.add(parent.file);
+  }
+  if (incoming === 0) {
+    return failure("SOURCE_MISSING", `TDD file ${tdd} has no details source.`, {
+      file: tdd,
+      field: "snapshot.edges",
+    });
+  }
+  if (parentFiles.size !== 1) {
+    return failure("TARGET_NOT_UNIQUE", `TDD file ${tdd} aggregates details from multiple FSD files.`, {
+      file: tdd,
+      field: "snapshot.edges",
+    });
+  }
+  return success({
+    tdd,
+    fsd: [...parentFiles][0]!,
+    owner: root.id,
+    target: binding.target,
+    revision: snapshot.data.revision,
+  });
+}
+
+function pendingIssue(
+  message: string,
+  file: Protocol.SpecFile,
+  chunk?: Protocol.ChunkId,
+): Protocol.Issue {
+  return {
+    code: "SPEC_PENDING",
+    message,
+    severity: "warning",
+    file,
+    ...(chunk === undefined ? {} : { chunk }),
+  };
+}
+
+export function readTestScope(input: {
+  snapshot: Specs.Snapshot;
+  target: Protocol.ChunkId | Protocol.SpecFile;
+}): Protocol.Result<Specs.TestScope> {
+  const record = readInputRecord(input, ["snapshot", "target"]);
+  if (!record.ok) return record;
+  const snapshot = parseSchema(
+    SpecsSnapshotSchema,
+    record.data.snapshot,
+    "input.snapshot",
+    "SOURCE_INVALID",
+  );
+  if (!snapshot.ok) return snapshot;
+  const integrity = verifySnapshot(snapshot.data);
+  if (!integrity.ok) return integrity;
+  if (typeof record.data.target !== "string" || record.data.target.length === 0) {
+    return failure("USAGE_ERROR", "target must be an exact chunk id or SpecFile.", {
+      field: "input.target",
+    });
+  }
+  const target = record.data.target;
+  const exactChunks = snapshot.data.chunks.filter((chunk) => chunk.id === target);
+  if (exactChunks.length > 1) {
+    return failure("SPEC_INVALID", `Chunk target ${target} is not unique.`, {
+      chunk: target,
+      field: "snapshot.chunks",
+    });
+  }
+  let ownerFile: Protocol.SpecFile;
+  if (exactChunks.length === 1) {
+    ownerFile = exactChunks[0]!.file;
+  } else {
+    const fileChunks = snapshot.data.chunks.filter((chunk) => chunk.file === target);
+    if (fileChunks.length === 0) {
+      const document = snapshot.data.documents.find((candidate) => candidate.file === target);
+      if (document !== undefined) {
+        return failure("SPEC_INVALID", `SpecFile ${target} has no real chunks.`, {
+          file: target,
+          field: "snapshot.documents",
+        });
+      }
+      return failure("SOURCE_MISSING", `No active chunk or SpecFile matches ${target}.`, {
+        field: "input.target",
+      });
+    }
+    ownerFile = target;
+  }
+
+  const fileChunks = snapshot.data.chunks.filter((chunk) => chunk.file === ownerFile);
+  const tests = fileChunks.filter((chunk) => chunk.role === "test");
+  if (tests.length > 1) {
+    return failure("SPEC_INVALID", `SpecFile ${ownerFile} has more than one TEST chunk.`, {
+      file: ownerFile,
+      field: "snapshot.chunks",
+    });
+  }
+
+  const chunks = chunkById(snapshot.data);
+  const coverageByTest = new Map<string, Specs.TestCoverage>();
+  for (const coverage of snapshot.data.testCoverage) {
+    if (coverageByTest.has(coverage.test)) {
+      return failure("SPEC_INVALID", `TEST coverage ${coverage.test} is duplicated.`, {
+        chunk: coverage.test,
+        field: "snapshot.testCoverage",
+      });
+    }
+    const testChunk = chunks.get(coverage.test);
+    if (testChunk === undefined || testChunk.role !== "test") {
+      return failure("SPEC_INVALID", `Coverage references ghost TEST ${coverage.test}.`, {
+        chunk: coverage.test,
+        field: "snapshot.testCoverage",
+      });
+    }
+    for (const id of [
+      ...coverage.subjects,
+      ...coverage.childTests,
+      ...coverage.unitTargets,
+    ]) {
+      if (!chunks.has(id)) {
+        return failure("SPEC_INVALID", `Coverage ${coverage.test} references ghost chunk ${id}.`, {
+          chunk: id,
+          field: "snapshot.testCoverage",
+        });
+      }
+    }
+    coverageByTest.set(coverage.test, coverage);
+  }
+
+  if (tests.length === 0) {
+    return success({
+      revision: snapshot.data.revision,
+      targets: [],
+      pending: [pendingIssue(`SpecFile ${ownerFile} has not yet defined its real TEST chunk.`, ownerFile)],
+    });
+  }
+  const test = tests[0]!;
+  const coverage = coverageByTest.get(test.id);
+  if (coverage === undefined) {
+    return success({
+      revision: snapshot.data.revision,
+      targets: [],
+      pending: [pendingIssue(`TEST ${test.id} has not yet been assigned its graph coverage.`, ownerFile, test.id)],
+    });
+  }
+
+  const pending: Protocol.Issue[] = [];
+  const activeFiles = new Set(snapshot.data.chunks.map((chunk) => chunk.file));
+  if (coverage.testTdds.length === 0) {
+    pending.push(pendingIssue(`TEST ${test.id} has not yet been refined to an independent test TDD.`, ownerFile, test.id));
+  }
+  if (coverage.requiredRuns.length === 0) {
+    pending.push(pendingIssue(`TEST ${test.id} has no required run identity yet.`, ownerFile, test.id));
+  }
+  for (const testTdd of coverage.testTdds) {
+    if (!activeFiles.has(testTdd)) {
+      pending.push(pendingIssue(`Required test TDD ${testTdd} has not yet been created.`, ownerFile, test.id));
+    }
+  }
+  for (const run of coverage.requiredRuns) {
+    if (!coverage.testTdds.includes(run.testTdd)) {
+      return failure("SPEC_INVALID", `Required run ${run.id} references a test TDD outside its coverage.`, {
+        file: ownerFile,
+        chunk: test.id,
+        field: "snapshot.testCoverage.requiredRuns",
+      });
+    }
+  }
+  return success({
+    revision: snapshot.data.revision,
+    targets: [{
+      id: test.id,
+      kind: coverage.kind,
+      ownerFile,
+      subjectChunks: sortedUnique(coverage.subjects),
+      testTdds: sortedUnique(coverage.testTdds),
+      childTests: sortedUnique(coverage.childTests),
+      unitTargets: sortedUnique(coverage.unitTargets),
+      requiredRuns: [...coverage.requiredRuns].sort((left, right) => compareText(left.id, right.id)),
+    }],
+    pending,
+  });
+}
+
+interface DecisionMatch {
+  decision: Specs.Decision;
+  index: number;
+  active: boolean;
+  migrationSource: boolean;
+  applyToActive: boolean;
+}
+
+interface SemanticChangeResult {
+  snapshot: Specs.Snapshot;
+  touched: Protocol.ChunkId[];
+}
+
+function sourceRefMatches(
+  chunks: readonly Specs.Chunk[],
+  documents: readonly Specs.DocumentSnapshot[],
+  id: Protocol.ChunkId,
+  source: Specs.ChunkSourceRef,
+): boolean {
+  const chunk = chunks.find((candidate) => candidate.id === id);
+  const document = documents.find((candidate) => candidate.file === source.file);
+  const range = document?.chunks.find((candidate) => candidate.id === id);
+  return chunk !== undefined
+    && document !== undefined
+    && range !== undefined
+    && chunk.file === source.file
+    && document.sha256 === source.documentSha256
+    && deepEqual(range, source.range)
+    && chunk.source.sha256 === source.range.sha256;
+}
+
+function validateDecisionContent(
+  decision: Extract<Specs.Decision, { action: "add" | "modify" }>,
+  file: Protocol.SpecFile,
+  version: Protocol.VersionRef,
+): Protocol.Result<Specs.ParsedSpecChunk> {
+  if (!decision.content.endsWith("\n")) {
+    return failure("SOURCE_INVALID", `Decision content for ${decision.id} must end with a newline.`, {
+      file,
+      chunk: decision.id,
+      field: "changes.decisions.content",
+    });
+  }
+  const parsed = parseSpecDocument({ file, version, content: decision.content });
+  if (!parsed.ok) return parsed;
+  if (
+    parsed.data.document.headerEndByte !== 0 ||
+    parsed.data.chunks.length !== 1 ||
+    parsed.data.chunks[0]!.id !== decision.id ||
+    parsed.data.chunks[0]!.content !== decision.content
+  ) {
+    return failure("SOURCE_INVALID", `Decision content for ${decision.id} must be exactly one matching raw chunk.`, {
+      file,
+      chunk: decision.id,
+      field: "changes.decisions.content",
+    });
+  }
+  return success(parsed.data.chunks[0]!);
+}
+
+function uniqueMap<T>(
+  values: readonly T[],
+  keyOf: (value: T) => string,
+  label: string,
+): Protocol.Result<Map<string, T>> {
+  const result = new Map<string, T>();
+  for (const value of values) {
+    const key = keyOf(value);
+    if (result.has(key)) {
+      return failure("MUTATION_CONFLICT", `${label} contains duplicate key ${key}.`, {
+        field: label,
+      });
+    }
+    result.set(key, value);
+  }
+  return success(result);
+}
+
+function classifyDecisions(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  validation: Specs.ValidationInput,
+): Protocol.Result<DecisionMatch[]> {
+  const duplicateDecision = duplicate(changes.decisions.map((decision) => decision.id));
+  if (duplicateDecision !== null) {
+    return failure("MUTATION_CONFLICT", `Chunk ${duplicateDecision} has more than one decision.`, {
+      chunk: duplicateDecision,
+      field: "changes.decisions",
+    });
+  }
+  const duplicateRequired = duplicate(validation.required);
+  if (duplicateRequired !== null) {
+    return failure("USAGE_ERROR", `validation.required contains duplicate id ${duplicateRequired}.`, {
+      chunk: duplicateRequired,
+      field: "validation.required",
+    });
+  }
+  const decisionIds = new Set(changes.decisions.map((decision) => decision.id));
+  for (const required of validation.required) {
+    if (!decisionIds.has(required)) {
+      return failure("MUTATION_CONFLICT", `Required chunk ${required} has no explicit decision.`, {
+        chunk: required,
+        field: "changes.decisions",
+      });
+    }
+  }
+
+  const active = chunkById(before.semantic);
+  const migration = before.semantic.migration;
+  const sourceChunks = migration?.sourceChunks ?? [];
+  const sourceDocuments = migration?.sourceDocuments ?? [];
+  const migrationDelta = new Map(
+    changes.migration?.chunks.map((item) => [item.source_id, item]) ?? [],
+  );
+  const nodesSet = new Set(changes.graph.nodes.set.map((fact) => fact.id));
+  const nodesRemove = new Set(changes.graph.nodes.remove);
+  const matches: DecisionMatch[] = [];
+
+  for (let index = 0; index < changes.decisions.length; index += 1) {
+    const decision = changes.decisions[index]!;
+    if (decision.action === "add") {
+      if (active.has(decision.id)) {
+        return failure("MUTATION_CONFLICT", `Cannot add existing active chunk ${decision.id}.`, {
+          chunk: decision.id,
+          field: "changes.decisions",
+        });
+      }
+      matches.push({ decision, index, active: false, migrationSource: false, applyToActive: true });
+      continue;
+    }
+    const activeMatch = sourceRefMatches(
+      before.semantic.chunks,
+      before.semantic.documents,
+      decision.id,
+      decision.before,
+    );
+    const migrationMatch = migration !== undefined && sourceRefMatches(
+      sourceChunks,
+      sourceDocuments,
+      decision.id,
+      decision.before,
+    );
+    if (!activeMatch && !migrationMatch) {
+      const stale = exactChunkSource(
+        before.semantic.chunks,
+        before.semantic.documents,
+        decision.id,
+        decision.before,
+        "before.semantic",
+      );
+      if (!stale.ok && migration === undefined) return stale;
+      return failure("STALE_INPUT", `Decision source for ${decision.id} is not an active or migration source byte range.`, {
+        file: decision.before.file,
+        chunk: decision.id,
+        field: "changes.decisions.before",
+      });
+    }
+    const disposition = migrationDelta.get(decision.id);
+    const explicitActiveSignal = nodesSet.has(decision.id)
+      || nodesRemove.has(decision.id)
+      || (decision.action === "modify" && decision.placement !== undefined)
+      || (disposition?.action === "replace" && disposition.target_ids.includes(decision.id));
+    const applyToActive = activeMatch && (
+      !migrationMatch ||
+      disposition === undefined ||
+      decision.action === "keep" ||
+      explicitActiveSignal
+    );
+    matches.push({
+      decision,
+      index,
+      active: activeMatch,
+      migrationSource: migrationMatch,
+      applyToActive,
+    });
+  }
+  return success(matches);
+}
+
+interface ComposedDocuments {
+  documents: Specs.DocumentSnapshot[];
+  parsedChunks: Specs.ParsedSpecChunk[];
+  facts: Map<Protocol.ChunkId, Specs.NodeFact>;
+  deletedActive: Set<Protocol.ChunkId>;
+}
+
+interface InsertedChunk {
+  id: Protocol.ChunkId;
+  file: Protocol.SpecFile;
+  after: Protocol.ChunkId | null;
+  order: number;
+}
+
+function composeDocuments(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  decisions: readonly DecisionMatch[],
+): Protocol.Result<ComposedDocuments> {
+  const nodeSetResult = uniqueMap(changes.graph.nodes.set, (fact) => fact.id, "changes.graph.nodes.set");
+  if (!nodeSetResult.ok) return nodeSetResult;
+  const nodeSet = nodeSetResult.data;
+  const duplicateNodeRemove = duplicate(changes.graph.nodes.remove);
+  if (duplicateNodeRemove !== null) {
+    return failure("MUTATION_CONFLICT", `Node ${duplicateNodeRemove} is removed more than once.`, {
+      chunk: duplicateNodeRemove,
+      field: "changes.graph.nodes.remove",
+    });
+  }
+  const nodeRemove = new Set(changes.graph.nodes.remove);
+  for (const id of nodeRemove) {
+    if (nodeSet.has(id)) {
+      return failure("MUTATION_CONFLICT", `Node ${id} cannot be set and removed together.`, {
+        chunk: id,
+        field: "changes.graph.nodes",
+      });
+    }
+  }
+
+  const activeChunks = chunkById(before.semantic);
+  const facts = new Map<string, Specs.NodeFact>(
+    before.semantic.chunks.map((chunk) => [chunk.id, nodeFact(chunk)]),
+  );
+  const decisionById = new Map(decisions.map((match) => [match.decision.id, match]));
+  const deletedActive = new Set<string>();
+  const contentById = new Map(before.semantic.chunks.map((chunk) => [chunk.id, chunk.content]));
+  const finalFileById = new Map(before.semantic.chunks.map((chunk) => [chunk.id, chunk.file]));
+  const inserted: InsertedChunk[] = [];
+
+  for (const match of decisions) {
+    const decision = match.decision;
+    if (!match.applyToActive) continue;
+    if (decision.action === "add") {
+      if (!nodeSet.has(decision.id)) {
+        return failure("MUTATION_CONFLICT", `Added chunk ${decision.id} requires graph.nodes.set.`, {
+          chunk: decision.id,
+          field: "changes.graph.nodes.set",
+        });
+      }
+      const parsed = validateDecisionContent(decision, decision.placement.file, before.semantic.version);
+      if (!parsed.ok) return parsed;
+      contentById.set(decision.id, decision.content);
+      finalFileById.set(decision.id, decision.placement.file);
+      inserted.push({
+        id: decision.id,
+        file: decision.placement.file,
+        after: decision.placement.after,
+        order: match.index,
+      });
+      continue;
+    }
+    if (decision.action === "keep") continue;
+    if (decision.action === "delete") {
+      deletedActive.add(decision.id);
+      contentById.delete(decision.id);
+      finalFileById.delete(decision.id);
+      if (!nodeRemove.has(decision.id)) {
+        return failure("MUTATION_CONFLICT", `Deleted active chunk ${decision.id} requires graph.nodes.remove.`, {
+          chunk: decision.id,
+          field: "changes.graph.nodes.remove",
+        });
+      }
+      continue;
+    }
+    if (decision.action !== "modify") {
+      return failure("INTERNAL_ERROR", `Unsupported decision action for ${decision.id}.`, {
+        chunk: decision.id,
+        field: "changes.decisions.action",
+      });
+    }
+    const targetFile = decision.placement?.file ?? activeChunks.get(decision.id)!.file;
+    const parsed = validateDecisionContent(decision, targetFile, before.semantic.version);
+    if (!parsed.ok) return parsed;
+    contentById.set(decision.id, decision.content);
+    finalFileById.set(decision.id, targetFile);
+    if (decision.placement !== undefined) {
+      inserted.push({
+        id: decision.id,
+        file: decision.placement.file,
+        after: decision.placement.after,
+        order: match.index,
+      });
+    }
+  }
+
+  for (const id of nodeRemove) {
+    const decision = decisionById.get(id);
+    if (!activeChunks.has(id) || decision?.applyToActive !== true || decision.decision.action !== "delete") {
+      return failure("MUTATION_CONFLICT", `Node removal ${id} is not backed by an active delete decision.`, {
+        chunk: id,
+        field: "changes.graph.nodes.remove",
+      });
+    }
+    facts.delete(id);
+  }
+  for (const [id, fact] of nodeSet) {
+    const decision = decisionById.get(id);
+    if (decision === undefined || !decision.applyToActive || !["add", "modify"].includes(decision.decision.action)) {
+      return failure("MUTATION_CONFLICT", `Node set ${id} is not backed by an active add or modify decision.`, {
+        chunk: id,
+        field: "changes.graph.nodes.set",
+      });
+    }
+    const existing = facts.get(id);
+    if (existing !== undefined && deepEqual(existing, fact)) {
+      return failure("MUTATION_CONFLICT", `Unchanged node fact ${id} must not be recreated.`, {
+        chunk: id,
+        field: "changes.graph.nodes.set",
+      });
+    }
+    facts.set(id, fact);
+  }
+
+  for (const [id, file] of finalFileById) {
+    const fact = facts.get(id);
+    if (fact === undefined) {
+      return failure("SOURCE_MISSING", `Active chunk ${id} has no explicit node fact.`, {
+        file,
+        chunk: id,
+        field: "changes.graph.nodes",
+      });
+    }
+    if (fact.file !== file) {
+      return failure("MUTATION_CONFLICT", `Node fact ${id} does not match its final document ${file}.`, {
+        file,
+        chunk: id,
+        field: "changes.graph.nodes.set",
+      });
+    }
+  }
+
+  const movingIds = new Set(inserted.map((item) => item.id));
+  const headers = new Map<Protocol.SpecFile, Uint8Array>();
+  const baseByFile = new Map<Protocol.SpecFile, Protocol.ChunkId[]>();
+  for (const document of before.semantic.documents) {
+    const bytes = Buffer.from(document.content, "utf8");
+    headers.set(document.file, new Uint8Array(bytes.subarray(0, document.headerEndByte)));
+    baseByFile.set(
+      document.file,
+      document.chunks
+        .map((range) => range.id)
+        .filter((id) => !deletedActive.has(id) && !movingIds.has(id)),
+    );
+  }
+  for (const item of inserted) {
+    if (!headers.has(item.file)) headers.set(item.file, new Uint8Array());
+    if (!baseByFile.has(item.file)) baseByFile.set(item.file, []);
+  }
+
+  const groupsByFile = new Map<Protocol.SpecFile, Map<string, InsertedChunk[]>>();
+  const nullAnchor = "\u0000";
+  for (const item of inserted) {
+    if (item.after === item.id) {
+      return failure("MUTATION_CONFLICT", `Chunk ${item.id} cannot be placed after itself.`, {
+        file: item.file,
+        chunk: item.id,
+        field: "changes.decisions.placement.after",
+      });
+    }
+    if (item.after !== null) {
+      const anchorFile = finalFileById.get(item.after);
+      if (anchorFile === undefined || anchorFile !== item.file || deletedActive.has(item.after)) {
+        return failure("MUTATION_CONFLICT", `Placement anchor ${item.after} is not in final file ${item.file}.`, {
+          file: item.file,
+          chunk: item.id,
+          field: "changes.decisions.placement.after",
+        });
+      }
+    }
+    let groups = groupsByFile.get(item.file);
+    if (groups === undefined) {
+      groups = new Map();
+      groupsByFile.set(item.file, groups);
+    }
+    const key = item.after ?? nullAnchor;
+    const siblings = groups.get(key) ?? [];
+    siblings.push(item);
+    siblings.sort((left, right) => left.order - right.order);
+    groups.set(key, siblings);
+  }
+
+  const documents: Specs.DocumentSnapshot[] = [];
+  const parsedChunks: Specs.ParsedSpecChunk[] = [];
+  const allFiles = sortedUnique([...headers.keys(), ...baseByFile.keys()]);
+  for (const file of allFiles) {
+    const groups = groupsByFile.get(file) ?? new Map<string, InsertedChunk[]>();
+    const sequence: Protocol.ChunkId[] = [];
+    const visiting = new Set<string>();
+    const emitted = new Set<string>();
+    const emitChildren = (anchor: string): Protocol.Result<null> => {
+      if (visiting.has(anchor)) {
+        return failure("MUTATION_CONFLICT", `Placement cycle detected at ${anchor}.`, {
+          file,
+          ...(anchor === nullAnchor ? {} : { chunk: anchor }),
+          field: "changes.decisions.placement",
+        });
+      }
+      visiting.add(anchor);
+      for (const item of groups.get(anchor) ?? []) {
+        if (emitted.has(item.id)) {
+          return failure("MUTATION_CONFLICT", `Chunk ${item.id} is inserted more than once.`, {
+            file,
+            chunk: item.id,
+            field: "changes.decisions.placement",
+          });
+        }
+        emitted.add(item.id);
+        sequence.push(item.id);
+        const children = emitChildren(item.id);
+        if (!children.ok) return children;
+      }
+      visiting.delete(anchor);
+      return success(null);
+    };
+
+    const first = emitChildren(nullAnchor);
+    if (!first.ok) return first;
+    for (const id of baseByFile.get(file) ?? []) {
+      sequence.push(id);
+      const children = emitChildren(id);
+      if (!children.ok) return children;
+    }
+    const expectedInserted = inserted.filter((item) => item.file === file).length;
+    if (emitted.size !== expectedInserted) {
+      return failure("MUTATION_CONFLICT", `Some placements in ${file} are unreachable from the final document order.`, {
+        file,
+        field: "changes.decisions.placement",
+      });
+    }
+
+    const header = headers.get(file) ?? new Uint8Array();
+    if (sequence.length === 0) {
+      const sourceDocument = before.semantic.documents.find((document) => document.file === file);
+      const disposition = changes.migration?.auxiliary_files.find((item) => item.path === file);
+      if (sourceDocument !== undefined && sourceDocument.chunks.length === 0) {
+        if (disposition !== undefined && disposition.before_sha256 !== sourceDocument.sha256) {
+          return failure("STALE_INPUT", `Auxiliary disposition for ${file} does not match its original bytes.`, {
+            file,
+            field: "changes.migration.auxiliary_files.before_sha256",
+          });
+        }
+        if (disposition?.action === "archive") continue;
+      } else if (header.byteLength === 0) {
+        continue;
+      } else if (
+        sourceDocument === undefined ||
+        disposition === undefined ||
+        disposition.before_sha256 !== sourceDocument.sha256
+      ) {
+        return failure("MUTATION_CONFLICT", `Deleting every chunk in ${file} requires an explicit auxiliary keep/archive disposition.`, {
+          file,
+          field: "changes.migration.auxiliary_files",
+        });
+      }
+      if (disposition?.action === "archive") continue;
+    }
+    const buffers: Uint8Array[] = [header];
+    for (const id of sequence) {
+      const content = contentById.get(id);
+      if (content === undefined) {
+        return failure("SOURCE_MISSING", `Final content for chunk ${id} is missing.`, {
+          file,
+          chunk: id,
+        });
+      }
+      buffers.push(new Uint8Array(Buffer.from(content, "utf8")));
+    }
+    const content = Buffer.concat(buffers.map((buffer) => Buffer.from(buffer))).toString("utf8");
+    const parsed = parseSpecDocument({ file, version: before.semantic.version, content });
+    if (!parsed.ok) return parsed;
+    documents.push(parsed.data.document);
+    parsedChunks.push(...parsed.data.chunks);
+  }
+
+  const parsedIds = new Set(parsedChunks.map((chunk) => chunk.id));
+  for (const [id, fact] of facts) {
+    if (!parsedIds.has(id)) {
+      return failure("SOURCE_MISSING", `Node fact ${id} has no final raw chunk.`, {
+        file: fact.file,
+        chunk: id,
+        field: "changes.graph.nodes",
+      });
+    }
+  }
+  for (const chunk of parsedChunks) {
+    if (!facts.has(chunk.id)) {
+      return failure("SOURCE_MISSING", `Final raw chunk ${chunk.id} has no node fact.`, {
+        file: chunk.source.file,
+        chunk: chunk.id,
+        field: "changes.graph.nodes",
+      });
+    }
+  }
+  return success({
+    documents: documents.sort((left, right) => compareText(left.file, right.file)),
+    parsedChunks,
+    facts,
+    deletedActive,
+  });
+}
+
+function materializeChunks(
+  composed: ComposedDocuments,
+): Protocol.Result<Specs.Chunk[]> {
+  const chunks: Specs.Chunk[] = [];
+  for (const parsed of composed.parsedChunks) {
+    const fact = composed.facts.get(parsed.id);
+    if (fact === undefined || fact.file !== parsed.source.file) {
+      return failure("SOURCE_INVALID", `Parsed chunk ${parsed.id} and its node fact disagree.`, {
+        file: parsed.source.file,
+        chunk: parsed.id,
+      });
+    }
+    chunks.push({
+      id: parsed.id,
+      file: fact.file,
+      layer: fact.layer,
+      title: parsed.title,
+      content: parsed.content,
+      source: parsed.source,
+      summary: parsed.summary,
+      startLine: parsed.startLine,
+      containingChunk: fact.containingChunk,
+      role: fact.role,
+    });
+  }
+  return success(chunks.sort((left, right) => compareText(left.id, right.id)));
+}
+
+interface AppliedGraph {
+  edges: Specs.Edge[];
+  artifacts: Specs.ArtifactBinding[];
+  testCoverage: Specs.TestCoverage[];
+  interfaceExports: Specs.Snapshot["interfaceExports"];
+  dependencyUses: Specs.Snapshot["dependencyUses"];
+  touched: Set<Protocol.ChunkId>;
+}
+
+function applyEdges(
+  before: readonly Specs.Edge[],
+  delta: Specs.GraphDelta,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<Specs.Edge[]> {
+  const existing = uniqueMap(before, edgeKey, "before.semantic.edges");
+  if (!existing.ok) return existing;
+  const add = uniqueMap(delta.add, edgeKey, "changes.graph.add");
+  if (!add.ok) return add;
+  const remove = uniqueMap(delta.remove, edgeKey, "changes.graph.remove");
+  if (!remove.ok) return remove;
+  for (const [key, edge] of remove.data) {
+    if (add.data.has(key)) {
+      return failure("MUTATION_CONFLICT", `Edge ${edge.src} -> ${edge.dst} cannot be added and removed together.`, {
+        chunk: edge.src,
+        field: "changes.graph",
+      });
+    }
+    if (!existing.data.delete(key)) {
+      return failure("MUTATION_CONFLICT", `Removed edge ${edge.src} -> ${edge.dst} does not exist.`, {
+        chunk: edge.src,
+        field: "changes.graph.remove",
+      });
+    }
+    touched.add(edge.src);
+    touched.add(edge.dst);
+  }
+  for (const [key, edge] of add.data) {
+    if (existing.data.has(key)) {
+      return failure("MUTATION_CONFLICT", `Added edge ${edge.src} -> ${edge.dst} already exists.`, {
+        chunk: edge.src,
+        field: "changes.graph.add",
+      });
+    }
+    existing.data.set(key, edge);
+    touched.add(edge.src);
+    touched.add(edge.dst);
+  }
+  return success(sortEdges([...existing.data.values()]));
+}
+
+function applyArtifacts(
+  before: readonly Specs.ArtifactBinding[],
+  delta: Specs.GraphDelta,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<Specs.ArtifactBinding[]> {
+  const existing = uniqueMap(before, artifactKey, "before.semantic.artifacts");
+  if (!existing.ok) return existing;
+  const set = uniqueMap(delta.artifactBindings.set, artifactKey, "changes.graph.artifactBindings.set");
+  if (!set.ok) return set;
+  const duplicateRemove = duplicate(delta.artifactBindings.removeOwners);
+  if (duplicateRemove !== null) {
+    return failure("MUTATION_CONFLICT", `Artifact owner ${duplicateRemove} is removed more than once.`, {
+      chunk: duplicateRemove,
+      field: "changes.graph.artifactBindings.removeOwners",
+    });
+  }
+  const remove = new Set(delta.artifactBindings.removeOwners);
+  for (const owner of remove) {
+    if (set.data.has(owner)) {
+      return failure("MUTATION_CONFLICT", `Artifact owner ${owner} cannot be set and removed together.`, {
+        chunk: owner,
+        field: "changes.graph.artifactBindings",
+      });
+    }
+    if (!existing.data.delete(owner)) {
+      return failure("MUTATION_CONFLICT", `Removed artifact owner ${owner} does not exist.`, {
+        chunk: owner,
+        field: "changes.graph.artifactBindings.removeOwners",
+      });
+    }
+    touched.add(owner);
+  }
+  for (const [owner, binding] of set.data) {
+    existing.data.set(owner, binding);
+    touched.add(owner);
+  }
+  return success(sortArtifacts([...existing.data.values()]));
+}
+
+function applyCoverage(
+  before: readonly Specs.TestCoverage[],
+  delta: Specs.GraphDelta,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<Specs.TestCoverage[]> {
+  const existing = uniqueMap(before, (coverage) => coverage.test, "before.semantic.testCoverage");
+  if (!existing.ok) return existing;
+  const set = uniqueMap(delta.testCoverage.set, (coverage) => coverage.test, "changes.graph.testCoverage.set");
+  if (!set.ok) return set;
+  for (const coverage of set.data.values()) {
+    const duplicateField = [
+      ["subjects", coverage.subjects],
+      ["testTdds", coverage.testTdds],
+      ["childTests", coverage.childTests],
+      ["unitTargets", coverage.unitTargets],
+    ].find(([, values]) => duplicate(values as string[]) !== null);
+    const duplicateRun = duplicate(coverage.requiredRuns.map((run) => run.id));
+    if (duplicateField !== undefined || duplicateRun !== null) {
+      return failure("MUTATION_CONFLICT", `TEST coverage ${coverage.test} contains a duplicate set identity.`, {
+        chunk: coverage.test,
+        field: `changes.graph.testCoverage.set.${duplicateField?.[0] ?? "requiredRuns"}`,
+      });
+    }
+  }
+  const duplicateRemove = duplicate(delta.testCoverage.removeTests);
+  if (duplicateRemove !== null) {
+    return failure("MUTATION_CONFLICT", `TEST ${duplicateRemove} is removed more than once.`, {
+      chunk: duplicateRemove,
+      field: "changes.graph.testCoverage.removeTests",
+    });
+  }
+  for (const test of delta.testCoverage.removeTests) {
+    if (set.data.has(test)) {
+      return failure("MUTATION_CONFLICT", `TEST ${test} coverage cannot be set and removed together.`, {
+        chunk: test,
+        field: "changes.graph.testCoverage",
+      });
+    }
+    if (!existing.data.delete(test)) {
+      return failure("MUTATION_CONFLICT", `Removed TEST coverage ${test} does not exist.`, {
+        chunk: test,
+        field: "changes.graph.testCoverage.removeTests",
+      });
+    }
+    touched.add(test);
+  }
+  for (const [test, coverage] of set.data) {
+    existing.data.set(test, coverage);
+    touched.add(test);
+    for (const id of [...coverage.subjects, ...coverage.childTests, ...coverage.unitTargets]) {
+      touched.add(id);
+    }
+  }
+  return success(sortCoverage([...existing.data.values()]));
+}
+
+function preliminarySnapshot(
+  before: Specs.Snapshot,
+  chunks: Specs.Chunk[],
+  documents: Specs.DocumentSnapshot[],
+  edges: Specs.Edge[],
+  artifacts: Specs.ArtifactBinding[],
+  testCoverage: Specs.TestCoverage[],
+): Specs.Snapshot {
+  return {
+    ...before,
+    revision: ZERO_SHA256,
+    chunks,
+    documents,
+    edges,
+    artifacts,
+    testCoverage,
+  };
+}
+
+function interfaceContractHash(
+  snapshot: Specs.Snapshot,
+  boundary: Protocol.ChunkId,
+): Protocol.Result<Protocol.Sha256> {
+  const projection = readChunk({ snapshot, chunk: boundary, projection: "public-interface" });
+  if (!projection.ok) return projection;
+  if (projection.data.state === "missing") {
+    return failure("INTERFACE_MISSING", `Interface boundary ${boundary} has no real public-interface section.`, {
+      chunk: boundary,
+      field: "changes.graph.interfaceExports.set",
+    });
+  }
+  const hashed = fingerprint({
+    bytes: new Uint8Array(Buffer.from(projection.data.content, "utf8")),
+    mode: "raw",
+  });
+  return hashed.ok ? success(hashed.data.sha256) : hashed;
+}
+
+function applyInterfaceExports(
+  before: readonly Specs.Snapshot["interfaceExports"][number][],
+  delta: Specs.GraphDelta,
+  snapshot: Specs.Snapshot,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<Specs.Snapshot["interfaceExports"]> {
+  const existing = uniqueMap(before, exportKey, "before.semantic.interfaceExports");
+  if (!existing.ok) return existing;
+  const set = uniqueMap(delta.interfaceExports.set, exportKey, "changes.graph.interfaceExports.set");
+  if (!set.ok) return set;
+  const remove = uniqueMap(delta.interfaceExports.remove, exportKey, "changes.graph.interfaceExports.remove");
+  if (!remove.ok) return remove;
+  for (const [key, item] of remove.data) {
+    if (set.data.has(key)) {
+      return failure("MUTATION_CONFLICT", `Interface export ${item.boundary}:${item.symbol} cannot be set and removed together.`, {
+        chunk: item.boundary,
+        field: "changes.graph.interfaceExports",
+      });
+    }
+    if (!existing.data.delete(key)) {
+      return failure("MUTATION_CONFLICT", `Removed interface export ${item.boundary}:${item.symbol} does not exist.`, {
+        chunk: item.boundary,
+        field: "changes.graph.interfaceExports.remove",
+      });
+    }
+    touched.add(item.boundary);
+  }
+  for (const [key, item] of set.data) {
+    const contract = interfaceContractHash(snapshot, item.boundary);
+    if (!contract.ok) return contract;
+    existing.data.set(key, { ...item, contractSha256: contract.data });
+    touched.add(item.boundary);
+    touched.add(item.definition);
+    touched.add(item.implementation);
+  }
+  return success(sortExports([...existing.data.values()]));
+}
+
+function applyDependencyUses(
+  before: readonly Specs.Snapshot["dependencyUses"][number][],
+  delta: Specs.GraphDelta,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<Specs.Snapshot["dependencyUses"]> {
+  const existing = uniqueMap(before, useKey, "before.semantic.dependencyUses");
+  if (!existing.ok) return existing;
+  const set = uniqueMap(delta.dependencyUses.set, useKey, "changes.graph.dependencyUses.set");
+  if (!set.ok) return set;
+  for (const use of set.data.values()) {
+    const duplicateSymbol = duplicate(use.symbols);
+    if (duplicateSymbol !== null) {
+      return failure("MUTATION_CONFLICT", `Dependency use ${use.consumer} -> ${use.provider} repeats symbol ${duplicateSymbol}.`, {
+        chunk: use.consumer,
+        field: "changes.graph.dependencyUses.set.symbols",
+      });
+    }
+  }
+  const remove = uniqueMap(
+    delta.dependencyUses.remove,
+    (item) => `${useKey(item)}\u0000${item.symbol}`,
+    "changes.graph.dependencyUses.remove",
+  );
+  if (!remove.ok) return remove;
+  for (const item of delta.dependencyUses.remove) {
+    const key = useKey(item);
+    if (set.data.has(key)) {
+      return failure("MUTATION_CONFLICT", `Dependency use ${item.consumer} -> ${item.provider} cannot be set and partially removed together.`, {
+        chunk: item.consumer,
+        field: "changes.graph.dependencyUses",
+      });
+    }
+    const current = existing.data.get(key);
+    if (current === undefined || !current.symbols.includes(item.symbol)) {
+      return failure("MUTATION_CONFLICT", `Removed dependency symbol ${item.symbol} does not exist.`, {
+        chunk: item.consumer,
+        field: "changes.graph.dependencyUses.remove",
+      });
+    }
+    const symbols = current.symbols.filter((symbol) => symbol !== item.symbol);
+    if (symbols.length === 0) existing.data.delete(key);
+    else existing.data.set(key, { ...current, symbols });
+    touched.add(item.consumer);
+    touched.add(item.provider);
+  }
+  for (const [key, item] of set.data) {
+    existing.data.set(key, item);
+    touched.add(item.consumer);
+    touched.add(item.provider);
+    touched.add(item.boundaryConsumer);
+    touched.add(item.boundaryProvider);
+  }
+  return success(sortUses([...existing.data.values()]));
+}
+
+function applyGraph(
+  before: Specs.Snapshot,
+  chunks: Specs.Chunk[],
+  documents: Specs.DocumentSnapshot[],
+  delta: Specs.GraphDelta,
+): Protocol.Result<AppliedGraph> {
+  const touched = new Set<Protocol.ChunkId>();
+  for (const fact of delta.nodes.set) touched.add(fact.id);
+  for (const id of delta.nodes.remove) touched.add(id);
+  const edges = applyEdges(before.edges, delta, touched);
+  if (!edges.ok) return edges;
+  const artifacts = applyArtifacts(before.artifacts, delta, touched);
+  if (!artifacts.ok) return artifacts;
+  const coverage = applyCoverage(before.testCoverage, delta, touched);
+  if (!coverage.ok) return coverage;
+  const preliminary = preliminarySnapshot(
+    before,
+    chunks,
+    documents,
+    edges.data,
+    artifacts.data,
+    coverage.data,
+  );
+  const exports = applyInterfaceExports(before.interfaceExports, delta, preliminary, touched);
+  if (!exports.ok) return exports;
+  const uses = applyDependencyUses(before.dependencyUses, delta, touched);
+  if (!uses.ok) return uses;
+  return success({
+    edges: edges.data,
+    artifacts: artifacts.data,
+    testCoverage: coverage.data,
+    interfaceExports: exports.data,
+    dependencyUses: uses.data,
+    touched,
+  });
+}
+
+interface MigrationApplication {
+  migration: NonNullable<Specs.Snapshot["migration"]>;
+  changedSources: Set<Protocol.ChunkId>;
+  affectedSources: Set<Protocol.ChunkId>;
+  touched: Set<Protocol.ChunkId>;
+}
+
+function applyMigration(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  decisions: readonly DecisionMatch[],
+  finalChunks: readonly Specs.Chunk[],
+  finalArtifacts: readonly Specs.ArtifactBinding[],
+  validation: Specs.ValidationInput,
+): Protocol.Result<MigrationApplication | null> {
+  const migration = before.semantic.migration;
+  if (changes.migration === undefined) {
+    const sourceDecision = decisions.find((match) => match.migrationSource && (
+      !match.applyToActive ||
+      match.decision.action !== "keep" ||
+      !migration?.dispositions.chunks.some((item) => item.source_id === match.decision.id)
+    ));
+    if (sourceDecision !== undefined) {
+      return failure("MIGRATION_INCOMPLETE", `Migration source ${sourceDecision.decision.id} requires an explicit disposition.`, {
+        chunk: sourceDecision.decision.id,
+        field: "changes.migration",
+      });
+    }
+    return success(null);
+  }
+  if (migration === undefined) {
+    return failure("MIGRATION_REQUIRED", "Migration dispositions require an immutable migration source snapshot.", {
+      field: "before.semantic.migration",
+    });
+  }
+  const existingChunkDispositions = uniqueMap(
+    migration.dispositions.chunks,
+    (item) => item.source_id,
+    "before.semantic.migration.dispositions.chunks",
+  );
+  if (!existingChunkDispositions.ok) return existingChunkDispositions;
+  const newChunkDispositions = uniqueMap(
+    changes.migration.chunks,
+    (item) => item.source_id,
+    "changes.migration.chunks",
+  );
+  if (!newChunkDispositions.ok) return newChunkDispositions;
+  const existingArtifacts = uniqueMap(
+    migration.dispositions.artifacts,
+    (item) => item.source_path,
+    "before.semantic.migration.dispositions.artifacts",
+  );
+  if (!existingArtifacts.ok) return existingArtifacts;
+  const newArtifacts = uniqueMap(
+    changes.migration.artifacts,
+    (item) => item.source_path,
+    "changes.migration.artifacts",
+  );
+  if (!newArtifacts.ok) return newArtifacts;
+  const existingAuxiliary = uniqueMap(
+    migration.dispositions.auxiliary_files,
+    (item) => item.path,
+    "before.semantic.migration.dispositions.auxiliary_files",
+  );
+  if (!existingAuxiliary.ok) return existingAuxiliary;
+  const newAuxiliary = uniqueMap(
+    changes.migration.auxiliary_files,
+    (item) => item.path,
+    "changes.migration.auxiliary_files",
+  );
+  if (!newAuxiliary.ok) return newAuxiliary;
+
+  const sourceChunks = new Map(migration.sourceChunks.map((chunk) => [chunk.id, chunk]));
+  const finalById = new Map(finalChunks.map((chunk) => [chunk.id, chunk]));
+  const decisionById = new Map(decisions.map((match) => [match.decision.id, match]));
+  const finalArtifactBindings = uniqueMap(
+    finalArtifacts,
+    artifactKey,
+    "candidate.artifacts",
+  );
+  if (!finalArtifactBindings.ok) return finalArtifactBindings;
+  const artifactStates = uniqueMap(
+    migration.artifactStates,
+    (item) => item.sourcePath,
+    "before.semantic.migration.artifactStates",
+  );
+  if (!artifactStates.ok) return artifactStates;
+  const changedSources = new Set<Protocol.ChunkId>(newChunkDispositions.data.keys());
+  const affectedSources = new Set<Protocol.ChunkId>(changedSources);
+  const touched = new Set<Protocol.ChunkId>();
+
+  for (const match of decisions) {
+    if (
+      match.migrationSource &&
+      (!existingChunkDispositions.data.has(match.decision.id) ||
+        !match.applyToActive ||
+        match.decision.action !== "keep") &&
+      !newChunkDispositions.data.has(match.decision.id)
+    ) {
+      return failure("MIGRATION_INCOMPLETE", `Migration source decision ${match.decision.id} has no new disposition.`, {
+        chunk: match.decision.id,
+        field: "changes.migration.chunks",
+      });
+    }
+  }
+
+  for (const [sourceId, disposition] of newChunkDispositions.data) {
+    const source = sourceChunks.get(sourceId);
+    if (source === undefined || source.source.sha256 !== disposition.before_hash) {
+      return failure("STALE_INPUT", `Migration source ${sourceId} does not match before_hash.`, {
+        chunk: sourceId,
+        field: "changes.migration.chunks.before_hash",
+      });
+    }
+    const decision = decisionById.get(sourceId);
+    if (decision === undefined || !decision.migrationSource || decision.decision.action === "add") {
+      return failure("MIGRATION_INCOMPLETE", `Migration source ${sourceId} lacks a source-bound keep/modify/delete decision.`, {
+        chunk: sourceId,
+        field: "changes.decisions",
+      });
+    }
+    const duplicateTarget = duplicate(disposition.target_ids);
+    if (duplicateTarget !== null) {
+      return failure("MUTATION_CONFLICT", `Migration source ${sourceId} repeats target ${duplicateTarget}.`, {
+        chunk: sourceId,
+        field: "changes.migration.chunks.target_ids",
+      });
+    }
+    if (disposition.action === "retain") {
+      if (
+        decision.decision.action !== "keep" ||
+        disposition.target_ids.length !== 1 ||
+        disposition.target_ids[0] !== sourceId
+      ) {
+        return failure("MUTATION_CONFLICT", `Retain disposition for ${sourceId} must use keep and target the same id.`, {
+          chunk: sourceId,
+          field: "changes.migration.chunks",
+        });
+      }
+      const target = finalById.get(sourceId);
+      if (target === undefined || target.content !== source.content || target.source.sha256 !== source.source.sha256) {
+        return failure("MIGRATION_INCOMPLETE", `Retained source ${sourceId} must exist with identical raw content.`, {
+          chunk: sourceId,
+          field: "changes.migration.chunks.target_ids",
+        });
+      }
+    } else if (disposition.action === "retire") {
+      if (decision.decision.action !== "delete" || disposition.target_ids.length !== 0) {
+        return failure("MUTATION_CONFLICT", `Retire disposition for ${sourceId} must use delete and no targets.`, {
+          chunk: sourceId,
+          field: "changes.migration.chunks",
+        });
+      }
+      if (finalById.has(sourceId)) {
+        return failure("MIGRATION_INCOMPLETE", `Retired migration source ${sourceId} remains active.`, {
+          chunk: sourceId,
+          field: "changes.graph.nodes.remove",
+        });
+      }
+    } else {
+      if (
+        disposition.target_ids.length === 0 ||
+        (decision.decision.action !== "modify" && decision.decision.action !== "delete")
+      ) {
+        return failure("MUTATION_CONFLICT", `Replace disposition for ${sourceId} requires targets and a modify/delete decision.`, {
+          chunk: sourceId,
+          field: "changes.migration.chunks",
+        });
+      }
+      for (const targetId of disposition.target_ids) {
+        const target = finalById.get(targetId);
+        if (target === undefined) {
+          if (!validation.pendingAllowed) {
+            return failure("MIGRATION_INCOMPLETE", `Replacement target ${targetId} does not exist.`, {
+              chunk: sourceId,
+              field: "changes.migration.chunks.target_ids",
+            });
+          }
+          continue;
+        }
+        if (target.layer !== source.layer) {
+          return failure("MUTATION_CONFLICT", `Replacement target ${targetId} is not in source layer ${source.layer}.`, {
+            chunk: targetId,
+            field: "changes.migration.chunks.target_ids",
+          });
+        }
+      }
+      if (finalById.has(sourceId) && !disposition.target_ids.includes(sourceId)) {
+        return failure("MIGRATION_INCOMPLETE", `Replaced migration source ${sourceId} remains active outside its declared targets.`, {
+          chunk: sourceId,
+          field: "changes.migration.chunks.target_ids",
+        });
+      }
+      if (decision.decision.action === "modify") {
+        if (disposition.target_ids.length !== 1) {
+          return failure("MUTATION_CONFLICT", `A source-only modify for ${sourceId} must bind one concrete replacement target.`, {
+            chunk: sourceId,
+            field: "changes.migration.chunks.target_ids",
+          });
+        }
+        const target = finalById.get(disposition.target_ids[0]!);
+        if (target === undefined || target.content !== decision.decision.content) {
+          return failure("MIGRATION_INCOMPLETE", `Modified source ${sourceId} content is not represented by its replacement target.`, {
+            chunk: sourceId,
+            field: "changes.decisions.content",
+          });
+        }
+      }
+    }
+    const previous = existingChunkDispositions.data.get(sourceId);
+    previous?.target_ids.forEach((id) => touched.add(id));
+    existingChunkDispositions.data.set(sourceId, disposition);
+    touched.add(sourceId);
+    disposition.target_ids.forEach((id) => touched.add(id));
+  }
+
+  const allExitingSources = new Set<Protocol.ChunkId>(
+    [...existingChunkDispositions.data.values()]
+      .filter((item) => item.action !== "retain")
+      .map((item) => item.source_id),
+  );
+  const sourceArtifacts = new Map(migration.artifacts.map((artifact) => [artifact.path, artifact]));
+  for (const [path, disposition] of newArtifacts.data) {
+    const source = sourceArtifacts.get(path);
+    if (source === undefined || source.sha256 !== disposition.before_sha256) {
+      return failure("STALE_INPUT", `Migration artifact ${path} does not match before_sha256.`, {
+        field: "changes.migration.artifacts.before_sha256",
+      });
+    }
+    const previous = existingArtifacts.data.get(path);
+    if (source.owner !== null) {
+      affectedSources.add(source.owner);
+      touched.add(source.owner);
+    }
+    if (previous?.target_tdd_root !== null && previous?.target_tdd_root !== undefined) {
+      touched.add(previous.target_tdd_root);
+    }
+    if (disposition.target_tdd_root !== null) touched.add(disposition.target_tdd_root);
+    existingArtifacts.data.set(path, disposition);
+
+    const state = artifactStates.data.get(path);
+    if (state === undefined) {
+      return failure("SOURCE_MISSING", `Migration artifact ${path} has no captured current state.`, {
+        field: "before.semantic.migration.artifactStates",
+      });
+    }
+    if (state.beforeSha256 !== source.sha256) {
+      return failure("SOURCE_INVALID", `Migration artifact state ${path} is not bound to immutable source bytes.`, {
+        field: "before.semantic.migration.artifactStates.beforeSha256",
+      });
+    }
+    const stateMatchesDisposition =
+      state.action === disposition.action &&
+      state.targetTddRoot === disposition.target_tdd_root;
+    const dispositionChanged = previous !== undefined && (
+      previous.action !== disposition.action ||
+      previous.target_tdd_root !== disposition.target_tdd_root
+    );
+    const expectedEffectKind = disposition.action === "reuse" ? "reuse" : "receipt";
+    const hasAuthorizedCurrentEffect = migration.authorizedEffects.some((effect) =>
+      effect.kind === expectedEffectKind && effect.paths.includes(path));
+    const resolvedCurrentState =
+      stateMatchesDisposition &&
+      state.status === "verified" &&
+      state.evidenceId !== null &&
+      hasAuthorizedCurrentEffect &&
+      (disposition.action === "retire"
+        ? state.currentSha256 === null
+        : state.currentSha256 !== null);
+    const protectedExistingEffect =
+      state.status !== "pending" ||
+      state.evidenceId !== null ||
+      migration.authorizedEffects.some((effect) => effect.paths.includes(path));
+    if (dispositionChanged && protectedExistingEffect && !resolvedCurrentState) {
+      return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} has an executed or unresolved old effect; record a verified recovery/regeneration result before changing its disposition.`, {
+        field: "before.semantic.migration.artifactStates",
+      });
+    }
+    if (!stateMatchesDisposition) {
+      artifactStates.data.set(path, {
+        ...state,
+        targetTddRoot: disposition.target_tdd_root,
+        action: disposition.action,
+        status: state.status === "stale" ? "stale" : "pending",
+        evidenceId: null,
+      });
+    }
+  }
+
+  for (const [path, disposition] of existingArtifacts.data) {
+    const source = sourceArtifacts.get(path);
+    if (source === undefined || source.sha256 !== disposition.before_sha256) {
+      return failure("STALE_INPUT", `Migration artifact ${path} does not match its immutable source.`, {
+        field: "before.semantic.migration.dispositions.artifacts",
+      });
+    }
+    if (disposition.action === "retire") {
+      if (disposition.target_tdd_root !== null || source.owner === null) {
+        return failure("SOURCE_MISSING", `Artifact ${path} cannot retire without its real old owner.`, {
+          field: "changes.migration.artifacts.target_tdd_root",
+        });
+      }
+      if (!allExitingSources.has(source.owner)) {
+        return failure("MIGRATION_INCOMPLETE", `Artifact ${path} cannot retire while its old owner ${source.owner} remains retained.`, {
+          chunk: source.owner,
+          field: "changes.migration.artifacts",
+        });
+      }
+      continue;
+    }
+    if (disposition.target_tdd_root === null) {
+      return failure("MUTATION_CONFLICT", `Artifact ${path} ${disposition.action} requires a target TDD root.`, {
+        field: "changes.migration.artifacts.target_tdd_root",
+      });
+    }
+    const target = finalById.get(disposition.target_tdd_root);
+    const binding = finalArtifactBindings.data.get(disposition.target_tdd_root);
+    if (target === undefined || binding === undefined) {
+      if (!validation.pendingAllowed) {
+        return failure("MIGRATION_INCOMPLETE", `Artifact target ${disposition.target_tdd_root} is not one active bound TDD root.`, {
+          chunk: disposition.target_tdd_root,
+          field: "changes.migration.artifacts.target_tdd_root",
+        });
+      }
+      continue;
+    }
+    if (
+      target.layer !== "tdd" ||
+      target.role !== "root" ||
+      binding.tdd !== target.file
+    ) {
+      return failure("MUTATION_CONFLICT", `Artifact target ${target.id} is not one real bound TDD root.`, {
+        chunk: target.id,
+        field: "changes.migration.artifacts.target_tdd_root",
+      });
+    }
+    if (disposition.action === "reuse" && binding.target !== path) {
+      return failure("MUTATION_CONFLICT", `Reused migration artifact ${path} must keep its source path.`, {
+        chunk: target.id,
+        field: "changes.graph.artifactBindings",
+      });
+    }
+  }
+
+  const sourceAuxiliary = new Map(migration.auxiliaryFiles.map((item) => [item.path, item]));
+  for (const [path, disposition] of newAuxiliary.data) {
+    const source = sourceAuxiliary.get(path);
+    if (source === undefined || source.sha256 !== disposition.before_sha256) {
+      return failure("STALE_INPUT", `Migration auxiliary file ${path} does not match before_sha256.`, {
+        field: "changes.migration.auxiliary_files.before_sha256",
+      });
+    }
+    const entries = before.storage.entries.filter((entry) =>
+      entry.key.role === "auxiliary" &&
+      (entry.path === path || entry.key.file === path));
+    if (
+      entries.length !== 1 ||
+      entries[0]!.state !== "loaded" ||
+      entries[0]!.sha256 !== source.sha256
+    ) {
+      return failure(
+        disposition.action === "keep" ? "MIGRATION_INCOMPLETE" : "MIGRATION_STALE",
+        `Migration auxiliary file ${path} must be restored to its immutable source bytes before changing its disposition.`,
+        { field: "before.storage.entries" },
+      );
+    }
+    existingAuxiliary.data.set(path, disposition);
+  }
+
+  if (!validation.pendingAllowed) {
+    const layers = validation.stage === "final"
+      ? new Set<Protocol.Layer>(["prd", "fsd", "tdd"])
+      : validation.stage === "codegen"
+        ? new Set<Protocol.Layer>(["prd", "fsd", "tdd"])
+        : new Set<Protocol.Layer>([validation.stage]);
+    for (const source of migration.sourceChunks) {
+      if (layers.has(source.layer) && !existingChunkDispositions.data.has(source.id)) {
+        return failure("MIGRATION_INCOMPLETE", `Migration source ${source.id} has no disposition at closed stage ${validation.stage}.`, {
+          chunk: source.id,
+          field: "changes.migration.chunks",
+        });
+      }
+    }
+    if (validation.stage === "final") {
+      for (const artifact of migration.artifacts) {
+        if (!existingArtifacts.data.has(artifact.path)) {
+          return failure("MIGRATION_INCOMPLETE", `Migration artifact ${artifact.path} has no final disposition.`, {
+            field: "changes.migration.artifacts",
+          });
+        }
+      }
+      for (const auxiliary of migration.auxiliaryFiles) {
+        if (!existingAuxiliary.data.has(auxiliary.path)) {
+          return failure("MIGRATION_INCOMPLETE", `Migration auxiliary file ${auxiliary.path} has no final disposition.`, {
+            field: "changes.migration.auxiliary_files",
+          });
+        }
+      }
+    }
+  }
+
+  return success({
+    migration: {
+      ...migration,
+      dispositions: {
+        protocol: "spec-migration/1",
+        chunks: [...existingChunkDispositions.data.values()].sort((left, right) => compareText(left.source_id, right.source_id)),
+        artifacts: [...existingArtifacts.data.values()].sort((left, right) => compareText(left.source_path, right.source_path)),
+        auxiliary_files: [...existingAuxiliary.data.values()].sort((left, right) => compareText(left.path, right.path)),
+      },
+      artifactStates: [...artifactStates.data.values()].sort((left, right) =>
+        compareText(left.sourcePath, right.sourcePath)),
+    },
+    changedSources,
+    affectedSources,
+    touched,
+  });
+}
+
+interface RetiringSourceData {
+  revision: Specs.SemanticRevision;
+  chunks: Specs.Chunk[];
+  documents: Specs.DocumentSnapshot[];
+  edges: Specs.Edge[];
+  artifacts: Specs.ArtifactBinding[];
+  testCoverage: Specs.TestCoverage[];
+  interfaceExports: Specs.Snapshot["interfaceExports"];
+  dependencyUses: Specs.Snapshot["dependencyUses"];
+}
+
+function retiringId(
+  sourceRevision: Specs.SemanticRevision,
+  roots: readonly Protocol.ChunkId[],
+): Protocol.Result<string> {
+  const bytes = new Uint8Array(Buffer.from(`${sourceRevision}\u0000${roots.join("\u0000")}`, "utf8"));
+  const hashed = fingerprint({ bytes, mode: "raw" });
+  return hashed.ok ? success(`ret-${hashed.data.sha256}`) : hashed;
+}
+
+function buildRetiringSlice(input: {
+  source: RetiringSourceData;
+  seeds: Set<Protocol.ChunkId>;
+  reasons: Map<Protocol.ChunkId, string>;
+  obligations: Specs.RetiringSlice["obligations"];
+}): Protocol.Result<Specs.RetiringSlice | null> {
+  if (input.seeds.size === 0) return success(null);
+  const chunks = new Map(input.source.chunks.map((chunk) => [chunk.id, chunk]));
+  const documents = new Map(input.source.documents.map((document) => [document.file, document]));
+  const idsByFile = new Map<Protocol.SpecFile, Protocol.ChunkId[]>();
+  for (const chunk of input.source.chunks) {
+    const ids = idsByFile.get(chunk.file) ?? [];
+    ids.push(chunk.id);
+    idsByFile.set(chunk.file, ids);
+  }
+  const included = new Set<Protocol.ChunkId>();
+  const downstream = new Set<Protocol.ChunkId>();
+  const addWithFile = (id: Protocol.ChunkId, asDownstream = false): boolean => {
+    const chunk = chunks.get(id);
+    if (chunk === undefined) return false;
+    let changed = false;
+    for (const fileId of idsByFile.get(chunk.file) ?? [id]) {
+      if (!included.has(fileId)) {
+        included.add(fileId);
+        changed = true;
+      }
+    }
+    if (asDownstream && !downstream.has(id)) {
+      downstream.add(id);
+      changed = true;
+    }
+    return changed;
+  };
+  for (const seed of input.seeds) {
+    if (!chunks.has(seed)) {
+      return failure("SOURCE_MISSING", `Retiring source chunk ${seed} is missing.`, {
+        chunk: seed,
+        field: "retiring.seeds",
+      });
+    }
+    addWithFile(seed, true);
+  }
+
+  // Preserve the actual downstream subtree of each exiting identity. This is a
+  // bounded node/edge walk; it never enumerates propagation paths.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of input.source.edges) {
+      if (edge.rel === "depends_on") continue;
+      if (downstream.has(edge.src) && !downstream.has(edge.dst)) {
+        if (addWithFile(edge.dst, true)) changed = true;
+      }
+    }
+  }
+
+  // Add deduplicated ancestry, dependency peers, TEST/interface/use facts, and
+  // their full owning documents until the flat evidence slice closes.
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of input.source.edges) {
+      if (edge.rel === "depends_on") {
+        if (included.has(edge.src) && addWithFile(edge.dst)) changed = true;
+        if (included.has(edge.dst) && addWithFile(edge.src)) changed = true;
+      } else if (included.has(edge.dst) && addWithFile(edge.src)) {
+        changed = true;
+      }
+    }
+    for (const coverage of input.source.testCoverage) {
+      const referenced = [
+        coverage.test,
+        ...coverage.subjects,
+        ...coverage.childTests,
+        ...coverage.unitTargets,
+      ];
+      if (referenced.some((id) => included.has(id))) {
+        for (const id of referenced) if (addWithFile(id)) changed = true;
+      }
+    }
+    for (const exported of input.source.interfaceExports) {
+      const referenced = [exported.boundary, exported.definition, exported.implementation];
+      if (referenced.some((id) => included.has(id))) {
+        for (const id of referenced) if (addWithFile(id)) changed = true;
+      }
+    }
+    for (const use of input.source.dependencyUses) {
+      const referenced = [
+        use.consumer,
+        use.provider,
+        use.boundaryConsumer,
+        use.boundaryProvider,
+      ];
+      if (referenced.some((id) => included.has(id))) {
+        for (const id of referenced) if (addWithFile(id)) changed = true;
+      }
+    }
+  }
+
+  const roots = sortedUnique([...input.seeds]);
+  const id = retiringId(input.source.revision, roots);
+  if (!id.ok) return id;
+  const includedChunks = [...included]
+    .map((chunkId) => chunks.get(chunkId)!)
+    .sort((left, right) => compareText(left.id, right.id));
+  const includedFiles = new Set(includedChunks.map((chunk) => chunk.file));
+  const includedDocuments = [...includedFiles]
+    .map((file) => documents.get(file))
+    .filter((document): document is Specs.DocumentSnapshot => document !== undefined)
+    .sort((left, right) => compareText(left.file, right.file));
+  const includedEdges = sortEdges(input.source.edges.filter((edge) =>
+    included.has(edge.src) && included.has(edge.dst)));
+  const includedArtifacts = sortArtifacts(input.source.artifacts.filter((artifact) =>
+    included.has(artifact.owner)));
+  const includedCoverage = sortCoverage(input.source.testCoverage.filter((coverage) =>
+    included.has(coverage.test)
+    || coverage.subjects.some((idValue) => included.has(idValue))
+    || coverage.childTests.some((idValue) => included.has(idValue))
+    || coverage.unitTargets.some((idValue) => included.has(idValue))));
+  const includedExports = sortExports(input.source.interfaceExports.filter((exported) =>
+    included.has(exported.boundary)
+    || included.has(exported.definition)
+    || included.has(exported.implementation)));
+  const includedUses = sortUses(input.source.dependencyUses.filter((use) =>
+    included.has(use.consumer)
+    || included.has(use.provider)
+    || included.has(use.boundaryConsumer)
+    || included.has(use.boundaryProvider)));
+  const reasons = [...input.seeds]
+    .map((seed) => ({ seed, reason: input.reasons.get(seed) ?? "" }))
+    .sort((left, right) => compareText(left.seed, right.seed))
+    .map((item) => `${item.seed}: ${item.reason}`)
+    .join("\n");
+  return success({
+    id: id.data,
+    sourceRevision: input.source.revision,
+    roots,
+    chunks: includedChunks,
+    documents: includedDocuments,
+    edges: includedEdges,
+    artifacts: includedArtifacts,
+    testCoverage: includedCoverage,
+    interfaceExports: includedExports,
+    dependencyUses: includedUses,
+    reason: reasons,
+    obligations: [...input.obligations].sort((left, right) =>
+      compareFields([left.owner, left.target], [right.owner, right.target])),
+  });
+}
+
+function appendRetiringSlice(
+  existing: Specs.RetiringSlice[],
+  slice: Specs.RetiringSlice | null,
+): Protocol.Result<Specs.RetiringSlice[]> {
+  if (slice === null) return success([...existing]);
+  const sameId = existing.find((candidate) => candidate.id === slice.id);
+  if (sameId !== undefined) {
+    return deepEqual(sameId, slice)
+      ? success([...existing])
+      : failure("MUTATION_CONFLICT", `Retiring slice ${slice.id} conflicts with existing evidence.`, {
+          field: "snapshot.retiring",
+        });
+  }
+  return success([...existing, slice].sort((left, right) => compareText(left.id, right.id)));
+}
+
+function migrationSourceData(
+  migration: NonNullable<Specs.Snapshot["migration"]>,
+): Protocol.Result<RetiringSourceData> {
+  const chunks = new Map(migration.sourceChunks.map((chunk) => [chunk.id, chunk]));
+  const artifacts: Specs.ArtifactBinding[] = [];
+  for (const artifact of migration.artifacts) {
+    if (artifact.owner === null) continue;
+    const owner = chunks.get(artifact.owner);
+    if (owner === undefined) {
+      return failure("SOURCE_MISSING", `Migration artifact ${artifact.path} owner ${artifact.owner} is missing.`, {
+        chunk: artifact.owner,
+        field: "snapshot.migration.artifacts",
+      });
+    }
+    artifacts.push({ tdd: owner.file, owner: owner.id, target: artifact.path });
+  }
+  return success({
+    revision: migration.observation.specRevision,
+    chunks: migration.sourceChunks,
+    documents: migration.sourceDocuments,
+    edges: migration.sourceEdges,
+    artifacts,
+    testCoverage: migration.sourceTestCoverage,
+    interfaceExports: migration.sourceInterfaceExports,
+    dependencyUses: migration.sourceDependencyUses,
+  });
+}
+
+function reconcileMigrationRetiring(input: {
+  existing: Specs.RetiringSlice[];
+  application: MigrationApplication;
+  retirementReason?: string;
+}): Protocol.Result<Specs.RetiringSlice[]> {
+  if (input.application.affectedSources.size === 0) return success([...input.existing]);
+  const migration = input.application.migration;
+  const source = migrationSourceData(migration);
+  if (!source.ok) return source;
+  const sourceIds = new Set(migration.sourceChunks.map((chunk) => chunk.id));
+  const dispositions = uniqueMap(
+    migration.dispositions.chunks,
+    (item) => item.source_id,
+    "snapshot.migration.dispositions.chunks",
+  );
+  if (!dispositions.ok) return dispositions;
+  const artifactDispositions = uniqueMap(
+    migration.dispositions.artifacts,
+    (item) => item.source_path,
+    "snapshot.migration.dispositions.artifacts",
+  );
+  if (!artifactDispositions.ok) return artifactDispositions;
+  const artifactStates = uniqueMap(
+    migration.artifactStates,
+    (item) => item.sourcePath,
+    "snapshot.migration.artifactStates",
+  );
+  if (!artifactStates.ok) return artifactStates;
+  const finalExiting = new Set(
+    [...dispositions.data.values()]
+      .filter((item) => item.action !== "retain")
+      .map((item) => item.source_id),
+  );
+  const isMigrationSlice = (slice: Specs.RetiringSlice): boolean =>
+    slice.sourceRevision === source.data.revision &&
+    slice.roots.length > 0 &&
+    slice.roots.every((root) => sourceIds.has(root));
+  const affectedSlices = input.existing.filter((slice) =>
+    isMigrationSlice(slice) &&
+    slice.roots.some((root) => input.application.affectedSources.has(root)));
+  let result = input.existing.filter((slice) => !affectedSlices.includes(slice));
+  const accounted = new Set<Protocol.ChunkId>();
+  const groups: Protocol.ChunkId[][] = [];
+  for (const slice of affectedSlices) {
+    slice.roots.forEach((root) => accounted.add(root));
+    const roots = sortedUnique(slice.roots.filter((root) => finalExiting.has(root)));
+    if (roots.length > 0) groups.push(roots);
+  }
+  const preservedRoots = new Set(
+    result.filter(isMigrationSlice).flatMap((slice) => slice.roots),
+  );
+  const newRoots = sortedUnique([...input.application.affectedSources].filter((root) =>
+    finalExiting.has(root) &&
+    !accounted.has(root) &&
+    !preservedRoots.has(root)));
+  if (newRoots.length > 0) groups.push(newRoots);
+
+  for (const roots of groups) {
+    const rootSet = new Set(roots);
+    const reasons = new Map<Protocol.ChunkId, string>();
+    for (const root of roots) {
+      const disposition = dispositions.data.get(root);
+      if (disposition === undefined) {
+        return failure("SOURCE_MISSING", `Migration retiring source ${root} has no current disposition.`, {
+          chunk: root,
+          field: "snapshot.migration.dispositions.chunks",
+        });
+      }
+      reasons.set(
+        root,
+        input.retirementReason !== undefined && input.application.changedSources.has(root)
+          ? input.retirementReason
+          : disposition.reason,
+      );
+    }
+    const obligations: Specs.RetiringSlice["obligations"] = [];
+    for (const artifact of migration.artifacts) {
+      if (artifact.owner === null || !rootSet.has(artifact.owner)) continue;
+      const disposition = artifactDispositions.data.get(artifact.path);
+      if (disposition?.action !== "retire") continue;
+      obligations.push({
+        owner: artifact.owner,
+        target: artifact.path,
+        evidenceId: artifactStates.data.get(artifact.path)?.evidenceId ?? null,
+      });
+    }
+    const rebuilt = buildRetiringSlice({
+      source: source.data,
+      seeds: rootSet,
+      reasons,
+      obligations,
+    });
+    if (!rebuilt.ok) return rebuilt;
+    const appended = appendRetiringSlice(result, rebuilt.data);
+    if (!appended.ok) return appended;
+    result = appended.data;
+  }
+  return success(result.sort((left, right) => compareText(left.id, right.id)));
+}
+
+function applySemanticChanges(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  validation: Specs.ValidationInput,
+  retirementReason?: string,
+): Protocol.Result<SemanticChangeResult> {
+  const decisions = classifyDecisions(before, changes, validation);
+  if (!decisions.ok) return decisions;
+  const composed = composeDocuments(before, changes, decisions.data);
+  if (!composed.ok) return composed;
+  const chunks = materializeChunks(composed.data);
+  if (!chunks.ok) return chunks;
+  const graph = applyGraph(
+    before.semantic,
+    chunks.data,
+    composed.data.documents,
+    changes.graph,
+  );
+  if (!graph.ok) return graph;
+  const migration = applyMigration(
+    before,
+    changes,
+    decisions.data,
+    chunks.data,
+    graph.data.artifacts,
+    validation,
+  );
+  if (!migration.ok) return migration;
+
+  const touched = new Set(graph.data.touched);
+  const reasons = new Map<Protocol.ChunkId, string>();
+  for (const match of decisions.data) {
+    const decision = match.decision;
+    if (match.applyToActive && decision.action !== "keep") touched.add(decision.id);
+    if (decision.action === "delete" && match.applyToActive) {
+      reasons.set(decision.id, retirementReason ?? decision.reason);
+    }
+  }
+  if (migration.data !== null) {
+    migration.data.touched.forEach((id) => touched.add(id));
+  }
+
+  const retiredBindings = before.semantic.artifacts.filter((binding) =>
+    !graph.data.artifacts.some((candidate) =>
+      candidate.owner === binding.owner
+      && candidate.tdd === binding.tdd
+      && candidate.target === binding.target));
+  const activeRetirementSeeds = new Set(composed.data.deletedActive);
+  for (const binding of retiredBindings) {
+    if (activeRetirementSeeds.has(binding.owner)) continue;
+    const decision = decisions.data.find((match) =>
+      match.applyToActive && match.decision.id === binding.owner)?.decision;
+    if (decision === undefined || decision.action === "add" || decision.action === "delete") {
+      return failure("MUTATION_CONFLICT", `Retiring old artifact binding ${binding.target} requires a source-bound keep/modify decision for owner ${binding.owner}.`, {
+        chunk: binding.owner,
+        field: "changes.graph.artifactBindings",
+      });
+    }
+    activeRetirementSeeds.add(binding.owner);
+    reasons.set(binding.owner, retirementReason ?? decision.reason);
+  }
+  const activeObligations = retiredBindings.map((binding) => ({
+    owner: binding.owner,
+    target: binding.target,
+    evidenceId: null,
+  }));
+  const activeSlice = buildRetiringSlice({
+    source: {
+      revision: before.semantic.revision,
+      chunks: before.semantic.chunks,
+      documents: before.semantic.documents,
+      edges: before.semantic.edges,
+      artifacts: before.semantic.artifacts,
+      testCoverage: before.semantic.testCoverage,
+      interfaceExports: before.semantic.interfaceExports,
+      dependencyUses: before.semantic.dependencyUses,
+    },
+    seeds: activeRetirementSeeds,
+    reasons,
+    obligations: activeObligations,
+  });
+  if (!activeSlice.ok) return activeSlice;
+  const initialRetiring = appendRetiringSlice(before.semantic.retiring, activeSlice.data);
+  if (!initialRetiring.ok) return initialRetiring;
+  let retiring = initialRetiring.data;
+
+  if (migration.data !== null) {
+    const reconciled = reconcileMigrationRetiring({
+      existing: retiring,
+      application: migration.data,
+      ...(retirementReason === undefined ? {} : { retirementReason }),
+    });
+    if (!reconciled.ok) return reconciled;
+    retiring = reconciled.data;
+  }
+
+  const withoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    profile: before.semantic.profile,
+    project: before.semantic.project,
+    version: before.semantic.version,
+    chunks: chunks.data,
+    edges: graph.data.edges,
+    documents: composed.data.documents,
+    artifacts: graph.data.artifacts,
+    testCoverage: graph.data.testCoverage,
+    ...(migration.data === null
+      ? (before.semantic.migration === undefined ? {} : { migration: before.semantic.migration })
+      : { migration: migration.data.migration }),
+    interfaceExports: graph.data.interfaceExports,
+    dependencyUses: graph.data.dependencyUses,
+    retiring,
+  };
+  const revision = hashSnapshot(withoutRevision);
+  if (!revision.ok) return revision;
+  return success({
+    snapshot: { ...withoutRevision, revision: revision.data },
+    touched: [...touched].sort(compareText),
+  });
+}
+
+function proposalHistoryOrEmpty(before: Specs.MutationSnapshot): Specs.ChangeHistory {
+  return before.history ?? {
+    protocol: "spec-change/1",
+    basedOnRevision: before.revision,
+    batches: [],
+  };
+}
+
+function appendHistoryBatch(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  validation: Specs.ValidationInput,
+  candidateRevision: Specs.SemanticRevision,
+  reportFingerprint: Specs.ReportFingerprint,
+): Protocol.Result<Specs.ChangeHistory> {
+  const withoutId: Omit<Specs.ChangeBatch, "id"> = {
+    baseRevision: before.revision,
+    changes,
+    validation,
+    candidateSemanticRevision: candidateRevision,
+    reportFingerprint,
+  };
+  const hashed = hashChangeBatch(withoutId);
+  if (!hashed.ok) return hashed;
+  const batch: Specs.ChangeBatch = { id: `chg-${hashed.data}`, ...withoutId };
+  const history = proposalHistoryOrEmpty(before);
+  const existing = history.batches.find((candidate) => candidate.id === batch.id);
+  if (existing !== undefined) {
+    return deepEqual(existing, batch)
+      ? success(history)
+      : failure("MUTATION_CONFLICT", `Change batch ${batch.id} conflicts with existing history.`, {
+          field: "before.history.batches",
+        });
+  }
+  return success({ ...history, batches: [...history.batches, batch] });
+}
+
+function completeProposal(input: {
+  before: Specs.MutationSnapshot;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+  candidate: SemanticChangeResult;
+}): Protocol.Result<Specs.Proposal> {
+  const report = validateSpec({
+    snapshot: input.candidate.snapshot,
+    validation: input.validation,
+  });
+  if (!report.ok) return report;
+  if (!report.data.passed) {
+    const rejectedAfter: Specs.MutationSnapshot = {
+      semantic: input.candidate.snapshot,
+      storage: input.before.storage,
+      policy: input.before.policy,
+      profileState: input.before.profileState,
+      history: input.before.history,
+      // Deliberately not a MutationRevision: the candidate semantic digest makes
+      // the rejected preview inspectable while verifyMutation must reject it as
+      // a future prestate. Empty writes and report.passed=false remain the gate.
+      revision: input.candidate.snapshot.revision,
+    };
+    return success({
+      before: input.before.revision,
+      after: rejectedAfter,
+      history: proposalHistoryOrEmpty(input.before),
+      writes: {
+        scope: { root: input.before.semantic.project.cwd },
+        changes: [],
+      },
+      report: report.data,
+      touched: input.candidate.touched,
+    });
+  }
+  const history = appendHistoryBatch(
+    input.before,
+    input.changes,
+    input.validation,
+    input.candidate.snapshot.revision,
+    report.data.fingerprint,
+  );
+  if (!history.ok) return history;
+  const materialized = materializeSpecStorage({
+    before: input.before,
+    after: input.candidate.snapshot,
+    history: history.data,
+    profileState: input.before.profileState,
+  });
+  if (!materialized.ok) return materialized;
+  const afterWithoutRevision: Omit<Specs.MutationSnapshot, "revision"> = {
+    semantic: input.candidate.snapshot,
+    storage: materialized.data.storage,
+    policy: input.before.policy,
+    profileState: input.before.profileState,
+    history: history.data,
+  };
+  const revision = hashMutation(afterWithoutRevision);
+  if (!revision.ok) return revision;
+  return success({
+    before: input.before.revision,
+    after: { ...afterWithoutRevision, revision: revision.data },
+    history: history.data,
+    writes: materialized.data.writes,
+    report: report.data,
+    touched: input.candidate.touched,
+  });
+}
+
+export function proposeSpecChange(input: {
+  before: Specs.MutationSnapshot;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Specs.Proposal> {
+  const record = readInputRecord(input, ["before", "changes", "validation"]);
+  if (!record.ok) return record;
+  const before = parseSchema(
+    SpecsMutationSnapshotSchema,
+    record.data.before,
+    "input.before",
+    "SOURCE_INVALID",
+  );
+  if (!before.ok) return before;
+  const changes = parseSchema(
+    SpecsChangeSetSchema,
+    record.data.changes,
+    "input.changes",
+    "USAGE_ERROR",
+  );
+  if (!changes.ok) return changes;
+  const validation = parseSchema(
+    SpecsValidationInputSchema,
+    record.data.validation,
+    "input.validation",
+    "USAGE_ERROR",
+  );
+  if (!validation.ok) return validation;
+  const integrity = verifyMutation(before.data, "before");
+  if (!integrity.ok) return integrity;
+  const boundPolicy = requireBoundPolicy(before.data, validation.data);
+  if (!boundPolicy.ok) return boundPolicy;
+  if (before.data.semantic.profile !== "spec-evolution/1" || before.data.policy.strictCore !== true) {
+    return failure("MIGRATION_REQUIRED", "Pure spec proposals require a strict spec-evolution/1 view.", {
+      field: "before.semantic.profile",
+    });
+  }
+  const candidate = applySemanticChanges(before.data, changes.data, validation.data);
+  if (!candidate.ok) return candidate;
+  return completeProposal({
+    before: before.data,
+    changes: changes.data,
+    validation: validation.data,
+    candidate: candidate.data,
+  });
+}
+
+function validEvidenceChecks(
+  working: Specs.MutationSnapshot,
+  evidence: Specs.VerifiedEvidenceSnapshot,
+): Protocol.Result<null> {
+  const invalid = evidence.checks.find((check) =>
+    check.status !== "valid" || check.recordFingerprint === null);
+  if (invalid !== undefined) {
+    return failure("CONFIRMATION_REQUIRED", `Evidence check ${invalid.kind}:${invalid.id} is not current and valid.`, {
+      field: "evidence.checks",
+    });
+  }
+  const hasCheck = (
+    kind: Specs.EvidenceCheck["kind"],
+    predicate: (check: Specs.EvidenceCheck) => boolean,
+  ): boolean => evidence.checks.some((check) => check.kind === kind && predicate(check));
+
+  const reviewedBoundaries = new Set<Protocol.ChunkId>();
+  for (const edge of working.semantic.edges) {
+    if (edge.rel === "depends_on") reviewedBoundaries.add(edge.dst);
+  }
+  for (const use of working.semantic.dependencyUses) reviewedBoundaries.add(use.boundaryProvider);
+  for (const boundary of reviewedBoundaries) {
+    if (!hasCheck("review", (check) => check.subjects.includes(boundary))) {
+      return failure("CONFIRMATION_REQUIRED", `Interface boundary ${boundary} lacks a valid review check.`, {
+        chunk: boundary,
+        field: "evidence.checks",
+      });
+    }
+  }
+
+  const artifactEvidenceKind = new Map<Protocol.ChunkId, "generation" | "reuse">();
+  for (const disposition of working.semantic.migration?.dispositions.artifacts ?? []) {
+    if (disposition.target_tdd_root === null) continue;
+    artifactEvidenceKind.set(
+      disposition.target_tdd_root,
+      disposition.action === "reuse" ? "reuse" : "generation",
+    );
+  }
+  for (const binding of working.semantic.artifacts) {
+    const expectedKind = artifactEvidenceKind.get(binding.owner);
+    const covered = evidence.checks.some((check) =>
+      (expectedKind === undefined
+        ? check.kind === "generation" || check.kind === "reuse"
+        : check.kind === expectedKind)
+      && check.subjects.includes(binding.owner)
+      && check.targets.includes(binding.target));
+    if (!covered) {
+      return failure("CONFIRMATION_REQUIRED", `Artifact ${binding.target} lacks generation/reuse evidence for owner ${binding.owner}.`, {
+        chunk: binding.owner,
+        field: "evidence.checks",
+      });
+    }
+  }
+
+  for (const coverage of working.semantic.testCoverage) {
+    for (const run of coverage.requiredRuns) {
+      if (!hasCheck("acceptance", (check) => check.runId === run.id)) {
+        return failure("ACCEPTANCE_FAILED", `Required acceptance run ${run.id} lacks valid evidence.`, {
+          chunk: coverage.test,
+          field: "evidence.checks",
+        });
+      }
+    }
+  }
+
+  for (const slice of working.semantic.retiring) {
+    for (const obligation of slice.obligations) {
+      if (!hasCheck("retirement", (check) =>
+        check.subjects.includes(obligation.owner)
+        && check.targets.includes(obligation.target)
+        && (obligation.evidenceId === null || check.id === obligation.evidenceId))) {
+        return failure("CONFIRMATION_REQUIRED", `Retirement obligation ${obligation.owner} -> ${obligation.target} lacks valid evidence.`, {
+          chunk: obligation.owner,
+          field: "evidence.checks",
+        });
+      }
+    }
+  }
+  return success(null);
+}
+
+function verifyWorkingStorageAgreement(
+  working: Specs.MutationSnapshot,
+): Protocol.Result<null> {
+  const replay = materializeSpecStorage({
+    before: working,
+    after: working.semantic,
+    history: working.history,
+    profileState: working.profileState,
+  });
+  if (!replay.ok) return replay;
+  if (
+    replay.data.writes.changes.length !== 0 ||
+    replay.data.storage.fingerprint !== working.storage.fingerprint
+  ) {
+    return failure("STALE_INPUT", "Working semantic, graph/index/history/migration, and captured raw storage are not one exact state.", {
+      field: "working.storage",
+    });
+  }
+  return success(null);
+}
+
+function verifyPromotionMigration(
+  working: Specs.MutationSnapshot,
+): Protocol.Result<null> {
+  const migration = working.semantic.migration;
+  if (migration === undefined) {
+    if (working.profileState.transition !== null) {
+      return failure("MIGRATION_INCOMPLETE", "Working profile transition has no semantic migration state.", {
+        field: "working.profileState.transition",
+      });
+    }
+    return success(null);
+  }
+  if (
+    working.profileState.persisted !== "legacy-v019" ||
+    working.profileState.view !== "spec-evolution/1" ||
+    working.profileState.transition === null ||
+    working.profileState.transition.from !== "legacy-v019" ||
+    working.profileState.transition.to !== "spec-evolution/1" ||
+    working.profileState.transition.migrationRevision !== migration.baselineFingerprint
+  ) {
+    return failure("MIGRATION_STALE", "Working migration is not bound to its immutable legacy baseline fingerprint.", {
+      field: "working.profileState.transition",
+    });
+  }
+
+  const active = new Map(working.semantic.chunks.map((chunk) => [chunk.id, chunk]));
+  const sourceChunks = uniqueMap(
+    migration.sourceChunks,
+    (chunk) => chunk.id,
+    "working.semantic.migration.sourceChunks",
+  );
+  if (!sourceChunks.ok) return sourceChunks;
+  const chunkDispositions = uniqueMap(
+    migration.dispositions.chunks,
+    (item) => item.source_id,
+    "working.semantic.migration.dispositions.chunks",
+  );
+  if (!chunkDispositions.ok) return chunkDispositions;
+  if (chunkDispositions.data.size !== sourceChunks.data.size) {
+    return failure("MIGRATION_INCOMPLETE", "Every immutable migration source chunk must have exactly one disposition before promotion.", {
+      field: "working.semantic.migration.dispositions.chunks",
+    });
+  }
+  for (const [id, source] of sourceChunks.data) {
+    const disposition = chunkDispositions.data.get(id);
+    if (disposition === undefined || disposition.before_hash !== source.source.sha256) {
+      return failure("MIGRATION_STALE", `Migration chunk disposition ${id} is missing or not bound to source bytes.`, {
+        chunk: id,
+        field: "working.semantic.migration.dispositions.chunks",
+      });
+    }
+    const duplicateTarget = duplicate(disposition.target_ids);
+    if (duplicateTarget !== null) {
+      return failure("MIGRATION_INCOMPLETE", `Migration chunk ${id} repeats target ${duplicateTarget}.`, {
+        chunk: id,
+        field: "working.semantic.migration.dispositions.chunks.target_ids",
+      });
+    }
+    if (disposition.action === "retain") {
+      const target = active.get(id);
+      if (
+        disposition.target_ids.length !== 1 ||
+        disposition.target_ids[0] !== id ||
+        target === undefined ||
+        target.layer !== source.layer ||
+        target.content !== source.content ||
+        target.source.sha256 !== source.source.sha256
+      ) {
+        return failure("MIGRATION_INCOMPLETE", `Retained migration source ${id} does not have one identical active target.`, {
+          chunk: id,
+          field: "working.semantic.migration.dispositions.chunks",
+        });
+      }
+    } else if (disposition.action === "retire") {
+      if (disposition.target_ids.length !== 0) {
+        return failure("MIGRATION_INCOMPLETE", `Retired migration source ${id} must have no targets.`, {
+          chunk: id,
+          field: "working.semantic.migration.dispositions.chunks.target_ids",
+        });
+      }
+    } else {
+      if (disposition.target_ids.length === 0) {
+        return failure("MIGRATION_INCOMPLETE", `Replaced migration source ${id} has no active targets.`, {
+          chunk: id,
+          field: "working.semantic.migration.dispositions.chunks.target_ids",
+        });
+      }
+      for (const targetId of disposition.target_ids) {
+        const target = active.get(targetId);
+        if (target === undefined || target.layer !== source.layer) {
+          return failure("MIGRATION_INCOMPLETE", `Replacement target ${targetId} for ${id} is missing or in another layer.`, {
+            chunk: id,
+            field: "working.semantic.migration.dispositions.chunks.target_ids",
+          });
+        }
+      }
+    }
+    if (disposition.action !== "retain") {
+      const slices = working.semantic.retiring.filter((slice) =>
+        slice.roots.includes(id) && slice.chunks.some((chunk) => chunk.id === id));
+      if (slices.length !== 1) {
+        return failure("MIGRATION_INCOMPLETE", `Exiting migration source ${id} lacks one exact retiring source slice.`, {
+          chunk: id,
+          field: "working.semantic.retiring",
+        });
+      }
+    }
+  }
+
+  const sourceArtifacts = uniqueMap(
+    migration.artifacts,
+    (item) => item.path,
+    "working.semantic.migration.artifacts",
+  );
+  if (!sourceArtifacts.ok) return sourceArtifacts;
+  const artifactDispositions = uniqueMap(
+    migration.dispositions.artifacts,
+    (item) => item.source_path,
+    "working.semantic.migration.dispositions.artifacts",
+  );
+  if (!artifactDispositions.ok) return artifactDispositions;
+  const artifactStates = uniqueMap(
+    migration.artifactStates,
+    (item) => item.sourcePath,
+    "working.semantic.migration.artifactStates",
+  );
+  if (!artifactStates.ok) return artifactStates;
+  if (
+    artifactDispositions.data.size !== sourceArtifacts.data.size ||
+    artifactStates.data.size !== sourceArtifacts.data.size
+  ) {
+    return failure("MIGRATION_INCOMPLETE", "Every migration source artifact requires one disposition and one verified state.", {
+      field: "working.semantic.migration.artifacts",
+    });
+  }
+  for (const [path, source] of sourceArtifacts.data) {
+    const disposition = artifactDispositions.data.get(path);
+    const state = artifactStates.data.get(path);
+    if (
+      disposition === undefined ||
+      state === undefined ||
+      disposition.before_sha256 !== source.sha256 ||
+      state.beforeSha256 !== source.sha256 ||
+      state.action !== disposition.action ||
+      state.targetTddRoot !== disposition.target_tdd_root ||
+      state.status !== "verified"
+    ) {
+      return failure("MIGRATION_STALE", `Migration artifact ${path} is missing exact verified source-bound state.`, {
+        field: "working.semantic.migration.artifactStates",
+      });
+    }
+    if (disposition.action === "retire") {
+      if (source.owner === null || disposition.target_tdd_root !== null) {
+        return failure("MIGRATION_INCOMPLETE", `Retired migration artifact ${path} lacks its real old owner or has an active target.`, {
+          field: "working.semantic.migration.dispositions.artifacts",
+        });
+      }
+      const owner = source.owner;
+      const obligation = working.semantic.retiring.some((slice) =>
+        slice.roots.includes(owner)
+        && slice.artifacts.some((binding) => binding.owner === owner && binding.target === path)
+        && slice.obligations.some((item) => item.owner === owner && item.target === path));
+      if (!obligation) {
+        return failure("MIGRATION_INCOMPLETE", `Retired migration artifact ${path} lacks source binding and obligation evidence.`, {
+          chunk: owner,
+          field: "working.semantic.retiring",
+        });
+      }
+    } else {
+      if (disposition.target_tdd_root === null) {
+        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} ${disposition.action} lacks a target owner.`, {
+          field: "working.semantic.migration.dispositions.artifacts",
+        });
+      }
+      const target = active.get(disposition.target_tdd_root);
+      const binding = working.semantic.artifacts.find((item) => item.owner === disposition.target_tdd_root);
+      if (target === undefined || target.layer !== "tdd" || target.role !== "root" || binding === undefined) {
+        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} target is not one active bound TDD root.`, {
+          chunk: disposition.target_tdd_root,
+          field: "working.semantic.artifacts",
+        });
+      }
+      if (disposition.action === "reuse" && binding.target !== path) {
+        return failure("MIGRATION_INCOMPLETE", `Reused migration artifact ${path} changed its target path.`, {
+          chunk: disposition.target_tdd_root,
+          field: "working.semantic.artifacts",
+        });
+      }
+      if (state.currentSha256 === null) {
+        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} has no verified current bytes.`, {
+          field: "working.semantic.migration.artifactStates.currentSha256",
+        });
+      }
+    }
+  }
+
+  const sourceAuxiliary = uniqueMap(
+    migration.auxiliaryFiles,
+    (item) => item.path,
+    "working.semantic.migration.auxiliaryFiles",
+  );
+  if (!sourceAuxiliary.ok) return sourceAuxiliary;
+  const auxiliaryDispositions = uniqueMap(
+    migration.dispositions.auxiliary_files,
+    (item) => item.path,
+    "working.semantic.migration.dispositions.auxiliary_files",
+  );
+  if (!auxiliaryDispositions.ok) return auxiliaryDispositions;
+  if (auxiliaryDispositions.data.size !== sourceAuxiliary.data.size) {
+    return failure("MIGRATION_INCOMPLETE", "Every migration auxiliary source requires exactly one keep/archive disposition.", {
+      field: "working.semantic.migration.dispositions.auxiliary_files",
+    });
+  }
+  for (const [path, source] of sourceAuxiliary.data) {
+    if (auxiliaryDispositions.data.get(path)?.before_sha256 !== source.sha256) {
+      return failure("MIGRATION_STALE", `Migration auxiliary disposition ${path} is not bound to source bytes.`, {
+        field: "working.semantic.migration.dispositions.auxiliary_files",
+      });
+    }
+  }
+  return success(null);
+}
+
+function baselineProjection(
+  baseline: Specs.MutationSnapshot,
+  working: Specs.MutationSnapshot,
+): Protocol.Result<Specs.Snapshot> {
+  const baselineVersion: Protocol.VersionRef = { kind: "baseline" };
+  const documents = working.semantic.documents.map((document) => ({
+    ...document,
+    version: baselineVersion,
+  }));
+  const chunks = working.semantic.chunks.map((chunk) => ({
+    ...chunk,
+    source: { ...chunk.source, version: baselineVersion },
+  }));
+  const withoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    profile: "spec-evolution/1",
+    project: baseline.semantic.project,
+    version: baselineVersion,
+    chunks: chunks.sort((left, right) => compareText(left.id, right.id)),
+    edges: sortEdges(working.semantic.edges),
+    documents: documents.sort((left, right) => compareText(left.file, right.file)),
+    artifacts: sortArtifacts(working.semantic.artifacts),
+    testCoverage: sortCoverage(working.semantic.testCoverage),
+    interfaceExports: sortExports(working.semantic.interfaceExports),
+    dependencyUses: sortUses(working.semantic.dependencyUses),
+    retiring: [...working.semantic.retiring].sort((left, right) => compareText(left.id, right.id)),
+  };
+  const revision = hashSnapshot(withoutRevision);
+  return revision.ok ? success({ ...withoutRevision, revision: revision.data }) : revision;
+}
+
+function verifyConfirmation(input: {
+  working: Specs.MutationSnapshot;
+  confirmed: Specs.Confirmation;
+  evidence: Specs.VerifiedEvidenceSnapshot;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Protocol.CheckReport> {
+  const historyFingerprint = hashHistory(input.working.history);
+  if (!historyFingerprint.ok) return historyFingerprint;
+  const evidenceFingerprint = hashEvidence((({ fingerprint: _fingerprint, ...rest }) => rest)(input.evidence));
+  if (!evidenceFingerprint.ok) return evidenceFingerprint;
+  if (evidenceFingerprint.data !== input.evidence.fingerprint) {
+    return failure("CONFIRMATION_STALE", "Evidence fingerprint does not match its complete checks.", {
+      field: "evidence.fingerprint",
+    });
+  }
+  if (
+    input.evidence.semanticRevision !== input.working.semantic.revision ||
+    input.evidence.policyFingerprint !== input.working.policy.fingerprint
+  ) {
+    return failure("CONFIRMATION_STALE", "Evidence is not bound to the working semantic and policy fingerprints.", {
+      field: "evidence.semanticRevision",
+    });
+  }
+  const report = validateSpec({
+    snapshot: input.working.semantic,
+    validation: input.validation,
+  });
+  if (!report.ok) return report;
+  if (!report.data.passed) {
+    return failure("CONFIRMATION_REQUIRED", "Working specification does not pass final validation.", {
+      field: "working.semantic",
+    });
+  }
+  const expected: Specs.Confirmation = {
+    semanticRevision: input.working.semantic.revision,
+    storageFingerprint: input.working.storage.fingerprint,
+    policyFingerprint: input.working.policy.fingerprint,
+    historyFingerprint: historyFingerprint.data,
+    evidenceFingerprint: evidenceFingerprint.data,
+    reportFingerprint: report.data.fingerprint,
+  };
+  if (!deepEqual(expected, input.confirmed)) {
+    return failure("CONFIRMATION_STALE", "Confirmation does not match the current working semantic, storage, policy, history, evidence, and report.", {
+      field: "confirmed",
+    });
+  }
+  const checks = validEvidenceChecks(input.working, input.evidence);
+  return checks.ok ? success(report.data) : checks;
+}
+
+export function proposePromotion(input: {
+  baseline: Specs.MutationSnapshot;
+  working: Specs.MutationSnapshot;
+  confirmed: Specs.Confirmation;
+  evidence: Specs.VerifiedEvidenceSnapshot;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Specs.Proposal> {
+  const record = readInputRecord(
+    input,
+    ["baseline", "working", "confirmed", "evidence", "validation"],
+  );
+  if (!record.ok) return record;
+  const baseline = parseSchema(
+    SpecsMutationSnapshotSchema,
+    record.data.baseline,
+    "input.baseline",
+    "SOURCE_INVALID",
+  );
+  if (!baseline.ok) return baseline;
+  const working = parseSchema(
+    SpecsMutationSnapshotSchema,
+    record.data.working,
+    "input.working",
+    "SOURCE_INVALID",
+  );
+  if (!working.ok) return working;
+  const confirmed = parseSchema(
+    SpecsConfirmationSchema,
+    record.data.confirmed,
+    "input.confirmed",
+    "USAGE_ERROR",
+  );
+  if (!confirmed.ok) return confirmed;
+  const evidence = parseSchema(
+    SpecsVerifiedEvidenceSnapshotSchema,
+    record.data.evidence,
+    "input.evidence",
+    "SOURCE_INVALID",
+  );
+  if (!evidence.ok) return evidence;
+  const validation = parseSchema(
+    SpecsValidationInputSchema,
+    record.data.validation,
+    "input.validation",
+    "USAGE_ERROR",
+  );
+  if (!validation.ok) return validation;
+
+  const baselineIntegrity = verifyMutation(baseline.data, "baseline");
+  if (!baselineIntegrity.ok) return baselineIntegrity;
+  const workingIntegrity = verifyMutation(working.data, "working");
+  if (!workingIntegrity.ok) return workingIntegrity;
+  if (
+    baseline.data.semantic.version.kind !== "baseline" ||
+    working.data.semantic.version.kind !== "version"
+  ) {
+    return failure("MUTATION_CONFLICT", "Promotion requires a baseline snapshot and one explicit working version.", {
+      field: "working.semantic.version",
+    });
+  }
+  if (!sameProject(baseline.data.semantic.project, working.data.semantic.project)) {
+    return failure("MUTATION_CONFLICT", "Baseline and working snapshots belong to different projects.", {
+      field: "working.semantic.project",
+    });
+  }
+  if (working.data.history === null || working.data.history.batches.length === 0) {
+    return failure("CONFIRMATION_REQUIRED", "Promotion requires the non-empty original working change history.", {
+      field: "working.history",
+    });
+  }
+  if (
+    validation.data.stage !== "final" ||
+    validation.data.pendingAllowed ||
+    !deepEqual(validation.data.policy, working.data.policy)
+  ) {
+    return failure("USAGE_ERROR", "Promotion requires final validation with pendingAllowed=false and the working policy.", {
+      field: "validation",
+    });
+  }
+  if (working.data.semantic.profile !== "spec-evolution/1" || working.data.policy.strictCore !== true) {
+    return failure("MIGRATION_REQUIRED", "Promotion requires a strict spec-evolution/1 working view.", {
+      field: "working.semantic.profile",
+    });
+  }
+  const storageAgreement = verifyWorkingStorageAgreement(working.data);
+  if (!storageAgreement.ok) return storageAgreement;
+  const migrationComplete = verifyPromotionMigration(working.data);
+  if (!migrationComplete.ok) return migrationComplete;
+  if (
+    baseline.data.profileState.persisted !== working.data.profileState.persisted ||
+    (baseline.data.profileState.persisted === "legacy-v019"
+      && working.data.semantic.migration === undefined)
+  ) {
+    return failure("MIGRATION_REQUIRED", "A legacy baseline may be promoted only from its explicit migrated working view.", {
+      field: "working.profileState.persisted",
+    });
+  }
+  const proof = verifyConfirmation({
+    working: working.data,
+    confirmed: confirmed.data,
+    evidence: evidence.data,
+    validation: validation.data,
+  });
+  if (!proof.ok) return proof;
+  const semantic = baselineProjection(baseline.data, working.data);
+  if (!semantic.ok) return semantic;
+
+  const profileChanged = baseline.data.profileState.persisted !== "spec-evolution/1";
+  const provisionalProfile: Specs.ProfileState = profileChanged
+    ? {
+        persisted: "spec-evolution/1",
+        view: "spec-evolution/1",
+        sourceFingerprint: baseline.data.profileState.sourceFingerprint,
+        transition: null,
+      }
+    : baseline.data.profileState;
+  const materialized = materializeSpecStorage({
+    before: baseline.data,
+    after: semantic.data,
+    history: working.data.history,
+    profileState: provisionalProfile,
+  });
+  if (!materialized.ok) return materialized;
+  let finalProfile = provisionalProfile;
+  if (profileChanged) {
+    const entry = materialized.data.storage.entries.find((candidate) =>
+      candidate.path === materialized.data.storage.layout.profilePath);
+    if (entry === undefined || entry.state !== "loaded") {
+      return failure("SOURCE_MISSING", "Promoted storage did not materialize the project profile bytes.", {
+        field: "after.storage.layout.profilePath",
+      });
+    }
+    finalProfile = { ...provisionalProfile, sourceFingerprint: entry.sha256 };
+  }
+  const afterWithoutRevision: Omit<Specs.MutationSnapshot, "revision"> = {
+    semantic: semantic.data,
+    storage: materialized.data.storage,
+    policy: working.data.policy,
+    profileState: finalProfile,
+    history: null,
+  };
+  const revision = hashMutation(afterWithoutRevision);
+  if (!revision.ok) return revision;
+  return success({
+    before: baseline.data.revision,
+    after: { ...afterWithoutRevision, revision: revision.data },
+    history: working.data.history,
+    writes: materialized.data.writes,
+    report: proof.data,
+    touched: sortedUnique([
+      ...baseline.data.semantic.chunks.map((chunk) => chunk.id),
+      ...working.data.semantic.chunks.map((chunk) => chunk.id),
+    ]),
+  });
+}
+
+function allRestoreIdentities(
+  current: Specs.Snapshot,
+  checkpoint: Specs.Snapshot,
+): Map<Protocol.ChunkId, Protocol.Layer | null> {
+  const result = new Map<Protocol.ChunkId, Protocol.Layer | null>();
+  for (const chunk of [
+    ...current.chunks,
+    ...checkpoint.chunks,
+    ...(current.migration?.sourceChunks ?? []),
+    ...(checkpoint.migration?.sourceChunks ?? []),
+  ]) {
+    const existing = result.get(chunk.id);
+    if (existing === undefined) result.set(chunk.id, chunk.layer);
+    else if (existing !== chunk.layer) result.set(chunk.id, null);
+  }
+  return result;
+}
+
+function restoreSelection(
+  current: Specs.Snapshot,
+  checkpoint: Specs.Snapshot,
+  scope: Specs.RestoreScope,
+): Protocol.Result<{ selected: Set<Protocol.ChunkId>; full: boolean }> {
+  const identities = allRestoreIdentities(current, checkpoint);
+  const duplicateChunk = scope.chunks === undefined ? null : duplicate(scope.chunks);
+  if (duplicateChunk !== null) {
+    return failure("USAGE_ERROR", `Restore scope contains duplicate chunk ${duplicateChunk}.`, {
+      chunk: duplicateChunk,
+      field: "plan.scope.chunks",
+    });
+  }
+  for (const [id, layer] of identities) {
+    if (layer === null) {
+      return failure("REVERT_PRECHECK_FAILED", `Chunk ${id} changes layer between current and checkpoint.`, {
+        chunk: id,
+        field: "plan.scope",
+      });
+    }
+  }
+  const full = scope.layer === undefined && scope.chunks === undefined;
+  const selected = new Set<Protocol.ChunkId>();
+  if (scope.chunks !== undefined) {
+    for (const id of scope.chunks) {
+      const layer = identities.get(id);
+      if (layer === undefined) {
+        return failure("REVERT_PRECHECK_FAILED", `Restore scope references unknown chunk ${id}.`, {
+          chunk: id,
+          field: "plan.scope.chunks",
+        });
+      }
+      if (scope.layer !== undefined && layer !== scope.layer) {
+        return failure("REVERT_PRECHECK_FAILED", `Restore chunk ${id} is outside layer ${scope.layer}.`, {
+          chunk: id,
+          field: "plan.scope",
+        });
+      }
+      selected.add(id);
+    }
+  } else {
+    for (const [id, layer] of identities) {
+      if (scope.layer === undefined || layer === scope.layer) selected.add(id);
+    }
+  }
+  return success({ selected, full });
+}
+
+function coverageIds(coverage: Specs.TestCoverage): Protocol.ChunkId[] {
+  return [coverage.test, ...coverage.subjects, ...coverage.childTests, ...coverage.unitTargets];
+}
+
+function exportIds(record: Specs.Snapshot["interfaceExports"][number]): Protocol.ChunkId[] {
+  return [record.boundary, record.definition, record.implementation];
+}
+
+function useIds(record: Specs.Snapshot["dependencyUses"][number]): Protocol.ChunkId[] {
+  return [record.consumer, record.provider, record.boundaryConsumer, record.boundaryProvider];
+}
+
+function ensureRestoreChangesInScope(
+  current: Specs.Snapshot,
+  changes: Specs.ChangeSet,
+  selected: Set<Protocol.ChunkId>,
+  full: boolean,
+): Protocol.Result<null> {
+  const requireSelected = (id: Protocol.ChunkId, field: string): Protocol.Result<null> =>
+    selected.has(id)
+      ? success(null)
+      : failure("REVERT_PRECHECK_FAILED", `Restore change touches unselected chunk ${id}.`, {
+          chunk: id,
+          field,
+        });
+  for (const decision of changes.decisions) {
+    const checked = requireSelected(decision.id, "plan.changes.decisions");
+    if (!checked.ok) return checked;
+  }
+  for (const fact of changes.graph.nodes.set) {
+    const checked = requireSelected(fact.id, "plan.changes.graph.nodes.set");
+    if (!checked.ok) return checked;
+  }
+  for (const id of changes.graph.nodes.remove) {
+    const checked = requireSelected(id, "plan.changes.graph.nodes.remove");
+    if (!checked.ok) return checked;
+  }
+  for (const edge of [...changes.graph.add, ...changes.graph.remove]) {
+    if (!selected.has(edge.src) && !selected.has(edge.dst)) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore edge ${edge.src} -> ${edge.dst} is outside the selected relation range.`, {
+        chunk: edge.src,
+        field: "plan.changes.graph",
+      });
+    }
+  }
+  for (const binding of changes.graph.artifactBindings.set) {
+    const checked = requireSelected(binding.owner, "plan.changes.graph.artifactBindings.set");
+    if (!checked.ok) return checked;
+  }
+  for (const owner of changes.graph.artifactBindings.removeOwners) {
+    const checked = requireSelected(owner, "plan.changes.graph.artifactBindings.removeOwners");
+    if (!checked.ok) return checked;
+  }
+  for (const coverage of changes.graph.testCoverage.set) {
+    if (!coverageIds(coverage).some((id) => selected.has(id))) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore TEST coverage ${coverage.test} is outside the selected relation range.`, {
+        chunk: coverage.test,
+        field: "plan.changes.graph.testCoverage.set",
+      });
+    }
+  }
+  for (const test of changes.graph.testCoverage.removeTests) {
+    const coverage = current.testCoverage.find((candidate) => candidate.test === test);
+    if (coverage === undefined || !coverageIds(coverage).some((id) => selected.has(id))) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore TEST coverage removal ${test} is outside the selected relation range.`, {
+        chunk: test,
+        field: "plan.changes.graph.testCoverage.removeTests",
+      });
+    }
+  }
+  for (const exported of changes.graph.interfaceExports.set) {
+    if (![exported.boundary, exported.definition, exported.implementation].some((id) => selected.has(id))) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore interface ${exported.boundary}:${exported.symbol} is outside the selected relation range.`, {
+        chunk: exported.boundary,
+        field: "plan.changes.graph.interfaceExports.set",
+      });
+    }
+  }
+  for (const exported of changes.graph.interfaceExports.remove) {
+    const record = current.interfaceExports.find((candidate) =>
+      candidate.boundary === exported.boundary && candidate.symbol === exported.symbol);
+    if (record === undefined || !exportIds(record).some((id) => selected.has(id))) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore interface removal ${exported.boundary}:${exported.symbol} is outside the selected relation range.`, {
+        chunk: exported.boundary,
+        field: "plan.changes.graph.interfaceExports.remove",
+      });
+    }
+  }
+  for (const use of changes.graph.dependencyUses.set) {
+    if (!useIds(use).some((id) => selected.has(id))) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore dependency use ${use.consumer} -> ${use.provider} is outside the selected relation range.`, {
+        chunk: use.consumer,
+        field: "plan.changes.graph.dependencyUses.set",
+      });
+    }
+  }
+  for (const use of changes.graph.dependencyUses.remove) {
+    if (!selected.has(use.consumer) && !selected.has(use.provider)) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore dependency removal ${use.consumer} -> ${use.provider} is outside the selected relation range.`, {
+        chunk: use.consumer,
+        field: "plan.changes.graph.dependencyUses.remove",
+      });
+    }
+  }
+  for (const disposition of changes.migration?.chunks ?? []) {
+    const checked = requireSelected(disposition.source_id, "plan.changes.migration.chunks");
+    if (!checked.ok) return checked;
+  }
+  if (!full && (
+    (changes.migration?.artifacts.length ?? 0) > 0 ||
+    (changes.migration?.auxiliary_files.length ?? 0) > 0
+  )) {
+    return failure("REVERT_PRECHECK_FAILED", "Scoped restore cannot change unscoped migration artifact or auxiliary dispositions.", {
+      field: "plan.changes.migration",
+    });
+  }
+  return success(null);
+}
+
+function expectedRecords<T>(input: {
+  current: readonly T[];
+  checkpoint: readonly T[];
+  candidate: readonly T[];
+  key: (value: T) => string;
+  selected: (value: T) => boolean;
+  label: string;
+}): Protocol.Result<null> {
+  const current = new Map(input.current.map((value) => [input.key(value), value]));
+  const checkpoint = new Map(input.checkpoint.map((value) => [input.key(value), value]));
+  const expected = new Map<string, T>();
+  for (const [key, value] of current) {
+    if (!input.selected(value)) expected.set(key, value);
+  }
+  for (const [key, value] of checkpoint) {
+    if (input.selected(value)) expected.set(key, value);
+  }
+  const candidate = new Map(input.candidate.map((value) => [input.key(value), value]));
+  if (candidate.size !== expected.size) {
+    return failure("REVERT_PRECHECK_FAILED", `${input.label} does not equal the scoped checkpoint/current merge.`, {
+      field: input.label,
+    });
+  }
+  for (const [key, value] of expected) {
+    if (!candidate.has(key) || !deepEqual(candidate.get(key), value)) {
+      return failure("REVERT_PRECHECK_FAILED", `${input.label} record ${key} does not equal the scoped checkpoint/current merge.`, {
+        field: input.label,
+      });
+    }
+  }
+  return success(null);
+}
+
+function restoreDocumentsExact(input: {
+  current: Specs.Snapshot;
+  checkpoint: Specs.Snapshot;
+  candidate: Specs.Snapshot;
+  selected: Set<Protocol.ChunkId>;
+  full: boolean;
+}): Protocol.Result<null> {
+  if (input.full) {
+    return deepEqual(input.candidate.documents, input.checkpoint.documents)
+      ? success(null)
+      : failure("REVERT_PRECHECK_FAILED", "Full restore documents do not exactly match the checkpoint bytes and placement.", {
+          field: "candidate.documents",
+        });
+  }
+  const currentDocuments = documentByFile(input.current);
+  const checkpointDocuments = documentByFile(input.checkpoint);
+  const candidateDocuments = documentByFile(input.candidate);
+  const currentChunks = chunkById(input.current);
+  const checkpointChunks = chunkById(input.checkpoint);
+  const files = sortedUnique([
+    ...currentDocuments.keys(),
+    ...checkpointDocuments.keys(),
+    ...candidateDocuments.keys(),
+  ]);
+  for (const file of files) {
+    const currentDocument = currentDocuments.get(file);
+    const checkpointDocument = checkpointDocuments.get(file);
+    const candidateDocument = candidateDocuments.get(file);
+    const currentOrder = currentDocument?.chunks.map((range) => range.id) ?? [];
+    const checkpointOrder = checkpointDocument?.chunks.map((range) => range.id) ?? [];
+    const base = currentOrder.filter((id) => !input.selected.has(id));
+    const insertions = new Map<string, Protocol.ChunkId[]>();
+    const nullAnchor = "\u0000";
+    for (let index = 0; index < checkpointOrder.length; index += 1) {
+      const id = checkpointOrder[index]!;
+      if (!input.selected.has(id)) continue;
+      let anchor: Protocol.ChunkId | null = null;
+      for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+        const prior = checkpointOrder[cursor]!;
+        if (!input.selected.has(prior)) {
+          anchor = prior;
+          break;
+        }
+      }
+      if (anchor !== null && !base.includes(anchor)) {
+        return failure("REVERT_PRECHECK_FAILED", `Restoring ${id} would require moving unselected placement anchor ${anchor}.`, {
+          file,
+          chunk: id,
+          field: "candidate.documents",
+        });
+      }
+      const key = anchor ?? nullAnchor;
+      const group = insertions.get(key) ?? [];
+      group.push(id);
+      insertions.set(key, group);
+    }
+    const expectedOrder: Protocol.ChunkId[] = [...(insertions.get(nullAnchor) ?? [])];
+    for (const id of base) {
+      expectedOrder.push(id, ...(insertions.get(id) ?? []));
+    }
+    const allFileIds = new Set([...currentOrder, ...checkpointOrder]);
+    const wholeFileSelected = [...allFileIds].every((id) => input.selected.has(id));
+    const headerSource = wholeFileSelected ? checkpointDocument : currentDocument;
+    const headerBytes = headerSource === undefined
+      ? new Uint8Array()
+      : new Uint8Array(Buffer.from(headerSource.content, "utf8").subarray(0, headerSource.headerEndByte));
+    const body: Uint8Array[] = [];
+    for (const id of expectedOrder) {
+      const chunk = input.selected.has(id) ? checkpointChunks.get(id) : currentChunks.get(id);
+      if (chunk === undefined || chunk.file !== file) {
+        return failure("REVERT_PRECHECK_FAILED", `Restore document ${file} cannot source chunk ${id} within scope.`, {
+          file,
+          chunk: id,
+          field: "candidate.documents",
+        });
+      }
+      body.push(new Uint8Array(Buffer.from(chunk.content, "utf8")));
+    }
+    const expectedContent = Buffer.concat([Buffer.from(headerBytes), ...body.map((bytes) => Buffer.from(bytes))]).toString("utf8");
+    if (expectedOrder.length === 0 && expectedContent.length === 0) {
+      if (candidateDocument !== undefined) {
+        return failure("REVERT_PRECHECK_FAILED", `Restore candidate unexpectedly retains empty document ${file}.`, {
+          file,
+          field: "candidate.documents",
+        });
+      }
+    } else if (candidateDocument === undefined || candidateDocument.content !== expectedContent) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore document ${file} does not preserve exact selected and unselected byte placement.`, {
+        file,
+        field: "candidate.documents",
+      });
+    }
+  }
+  return success(null);
+}
+
+function verifyRestoreCandidate(input: {
+  current: Specs.Snapshot;
+  checkpoint: Specs.Snapshot;
+  candidate: Specs.Snapshot;
+  selected: Set<Protocol.ChunkId>;
+  full: boolean;
+}): Protocol.Result<null> {
+  const currentChunks = new Map(input.current.chunks.map((chunk) => [chunk.id, chunk]));
+  const checkpointChunks = new Map(input.checkpoint.chunks.map((chunk) => [chunk.id, chunk]));
+  const candidateChunks = new Map(input.candidate.chunks.map((chunk) => [chunk.id, chunk]));
+  const all = new Set([...currentChunks.keys(), ...checkpointChunks.keys()]);
+  for (const id of all) {
+    const expected = input.selected.has(id) ? checkpointChunks.get(id) : currentChunks.get(id);
+    const actual = candidateChunks.get(id);
+    if (expected === undefined ? actual !== undefined : !deepEqual(actual, expected)) {
+      return failure("REVERT_PRECHECK_FAILED", `Restored chunk ${id} does not equal its scoped source.`, {
+        chunk: id,
+        field: "candidate.chunks",
+      });
+    }
+  }
+  const documents = restoreDocumentsExact(input);
+  if (!documents.ok) return documents;
+
+  let checked = expectedRecords({
+    current: input.current.edges,
+    checkpoint: input.checkpoint.edges,
+    candidate: input.candidate.edges,
+    key: edgeKey,
+    selected: (edge) => input.selected.has(edge.src) || input.selected.has(edge.dst),
+    label: "candidate.edges",
+  });
+  if (!checked.ok) return checked;
+  checked = expectedRecords({
+    current: input.current.artifacts,
+    checkpoint: input.checkpoint.artifacts,
+    candidate: input.candidate.artifacts,
+    key: artifactKey,
+    selected: (binding) => input.selected.has(binding.owner),
+    label: "candidate.artifacts",
+  });
+  if (!checked.ok) return checked;
+  checked = expectedRecords({
+    current: input.current.testCoverage,
+    checkpoint: input.checkpoint.testCoverage,
+    candidate: input.candidate.testCoverage,
+    key: (coverage) => coverage.test,
+    selected: (coverage) => coverageIds(coverage).some((id) => input.selected.has(id)),
+    label: "candidate.testCoverage",
+  });
+  if (!checked.ok) return checked;
+  checked = expectedRecords({
+    current: input.current.interfaceExports,
+    checkpoint: input.checkpoint.interfaceExports,
+    candidate: input.candidate.interfaceExports,
+    key: exportKey,
+    selected: (record) => exportIds(record).some((id) => input.selected.has(id)),
+    label: "candidate.interfaceExports",
+  });
+  if (!checked.ok) return checked;
+  checked = expectedRecords({
+    current: input.current.dependencyUses,
+    checkpoint: input.checkpoint.dependencyUses,
+    candidate: input.candidate.dependencyUses,
+    key: useKey,
+    selected: (record) => useIds(record).some((id) => input.selected.has(id)),
+    label: "candidate.dependencyUses",
+  });
+  if (!checked.ok) return checked;
+
+  const currentMigration = input.current.migration;
+  const checkpointMigration = input.checkpoint.migration;
+  const candidateMigration = input.candidate.migration;
+  if ((currentMigration === undefined) !== (checkpointMigration === undefined)) {
+    return failure("REVERT_PRECHECK_FAILED", "Current and checkpoint migration views differ.", {
+      field: "checkpoint.migration",
+    });
+  }
+  if (currentMigration !== undefined && checkpointMigration !== undefined) {
+    if (candidateMigration === undefined) {
+      return failure("REVERT_PRECHECK_FAILED", "Restore candidate dropped migration source state.", {
+        field: "candidate.migration",
+      });
+    }
+    const currentFixed = { ...currentMigration, dispositions: undefined };
+    const checkpointFixed = { ...checkpointMigration, dispositions: undefined };
+    const candidateFixed = { ...candidateMigration, dispositions: undefined };
+    if (!deepEqual(currentFixed, checkpointFixed) || !deepEqual(currentFixed, candidateFixed)) {
+      return failure("REVERT_PRECHECK_FAILED", "Restore cannot alter immutable migration source facts.", {
+        field: "candidate.migration",
+      });
+    }
+    checked = expectedRecords({
+      current: currentMigration.dispositions.chunks,
+      checkpoint: checkpointMigration.dispositions.chunks,
+      candidate: candidateMigration.dispositions.chunks,
+      key: (item) => item.source_id,
+      selected: (item) => input.selected.has(item.source_id),
+      label: "candidate.migration.dispositions.chunks",
+    });
+    if (!checked.ok) return checked;
+    const expectedArtifacts = input.full
+      ? checkpointMigration.dispositions.artifacts
+      : currentMigration.dispositions.artifacts;
+    const expectedAuxiliary = input.full
+      ? checkpointMigration.dispositions.auxiliary_files
+      : currentMigration.dispositions.auxiliary_files;
+    if (
+      !deepEqual(candidateMigration.dispositions.artifacts, expectedArtifacts) ||
+      !deepEqual(candidateMigration.dispositions.auxiliary_files, expectedAuxiliary)
+    ) {
+      return failure("REVERT_PRECHECK_FAILED", "Restore migration artifact/auxiliary dispositions exceed scope or differ from checkpoint.", {
+        field: "candidate.migration.dispositions",
+      });
+    }
+  }
+  for (const slice of input.current.retiring) {
+    const candidateSlice = input.candidate.retiring.find((item) => item.id === slice.id);
+    if (candidateSlice === undefined || !deepEqual(candidateSlice, slice)) {
+      return failure("REVERT_PRECHECK_FAILED", `Restore cannot discard or rewrite retiring evidence ${slice.id}.`, {
+        field: "candidate.retiring",
+      });
+    }
+  }
+  return success(null);
+}
+
+export function proposeSpecRestore(input: {
+  current: Specs.MutationSnapshot;
+  checkpoint: Specs.MutationSnapshot;
+  plan: Specs.RestorePlan;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Specs.Proposal> {
+  const record = readInputRecord(input, ["current", "checkpoint", "plan", "validation"]);
+  if (!record.ok) return record;
+  const current = parseSchema(
+    SpecsMutationSnapshotSchema,
+    record.data.current,
+    "input.current",
+    "SOURCE_INVALID",
+  );
+  if (!current.ok) return current;
+  const checkpoint = parseSchema(
+    SpecsMutationSnapshotSchema,
+    record.data.checkpoint,
+    "input.checkpoint",
+    "SOURCE_INVALID",
+  );
+  if (!checkpoint.ok) return checkpoint;
+  const plan = parseSchema(
+    SpecsRestorePlanSchema,
+    record.data.plan,
+    "input.plan",
+    "USAGE_ERROR",
+  );
+  if (!plan.ok) return plan;
+  const validation = parseSchema(
+    SpecsValidationInputSchema,
+    record.data.validation,
+    "input.validation",
+    "USAGE_ERROR",
+  );
+  if (!validation.ok) return validation;
+  const currentIntegrity = verifyMutation(current.data, "current");
+  if (!currentIntegrity.ok) return currentIntegrity;
+  const checkpointIntegrity = verifyMutation(checkpoint.data, "checkpoint");
+  if (!checkpointIntegrity.ok) return checkpointIntegrity;
+  if (
+    !sameProject(current.data.semantic.project, checkpoint.data.semantic.project) ||
+    !sameVersion(current.data.semantic.version, checkpoint.data.semantic.version) ||
+    current.data.profileState.view !== checkpoint.data.profileState.view
+  ) {
+    return failure("REVERT_PRECHECK_FAILED", "Current and checkpoint must be the same project, explicit version, and profile view.", {
+      field: "checkpoint",
+    });
+  }
+  if (current.data.semantic.version.kind !== "version") {
+    return failure("REVERT_PRECHECK_FAILED", "Spec restore requires one explicit working version.", {
+      field: "current.semantic.version",
+    });
+  }
+  if (
+    plan.data.currentRevision !== current.data.revision ||
+    plan.data.checkpointRevision !== checkpoint.data.revision
+  ) {
+    return failure("REVERT_PRECHECK_FAILED", "Restore plan revisions are stale.", {
+      field: "plan.currentRevision",
+    });
+  }
+  const boundPolicy = requireBoundPolicy(current.data, validation.data);
+  if (!boundPolicy.ok) return boundPolicy;
+  const selection = restoreSelection(current.data.semantic, checkpoint.data.semantic, plan.data.scope);
+  if (!selection.ok) return selection;
+  const scoped = ensureRestoreChangesInScope(
+    current.data.semantic,
+    plan.data.changes,
+    selection.data.selected,
+    selection.data.full,
+  );
+  if (!scoped.ok) return scoped;
+  const candidate = applySemanticChanges(
+    current.data,
+    plan.data.changes,
+    validation.data,
+    plan.data.reason,
+  );
+  if (!candidate.ok) return candidate;
+  const precheck = verifyRestoreCandidate({
+    current: current.data.semantic,
+    checkpoint: checkpoint.data.semantic,
+    candidate: candidate.data.snapshot,
+    selected: selection.data.selected,
+    full: selection.data.full,
+  });
+  if (!precheck.ok) return precheck;
+  return completeProposal({
+    before: current.data,
+    changes: plan.data.changes,
+    validation: validation.data,
+    candidate: candidate.data,
+  });
+}
+
+
+
+
+
+
+

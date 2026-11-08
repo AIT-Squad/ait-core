@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isProxy } from "node:util/types";
 
 export interface GuardInput {
   projectRoot: string;
@@ -10,6 +11,18 @@ export interface GuardInput {
 export interface GuardDecision {
   decision: "allow" | "block";
   reason: string | null;
+}
+
+const unreadable = Symbol("unreadable guard field");
+
+function ownDataField(value: unknown, field: string): unknown | typeof unreadable {
+  if (value === null || typeof value !== "object" || isProxy(value)) return unreadable;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, field);
+    return descriptor !== undefined && "value" in descriptor ? descriptor.value : unreadable;
+  } catch {
+    return unreadable;
+  }
 }
 
 function resolvePath(paths: typeof path.posix, base: string, target: string): string | null {
@@ -104,28 +117,32 @@ function redirectionTargets(command: string, windows: boolean): string[] {
 /** Pure advisory write classification; the host applies the returned decision. */
 export function evaluateWriteGuard(input: GuardInput): GuardDecision {
   const allow: GuardDecision = { decision: "allow", reason: null };
-  if (!input || typeof input.projectRoot !== "string" || typeof input.cwd !== "string"
-    || !input.projectRoot || !input.cwd || input.projectRoot.includes("\0")
-    || input.input === null || typeof input.input !== "object" || Array.isArray(input.input)) {
+  const projectRoot = ownDataField(input, "projectRoot");
+  const suppliedCwd = ownDataField(input, "cwd");
+  const toolName = ownDataField(input, "toolName");
+  const toolInput = ownDataField(input, "input");
+  if (typeof projectRoot !== "string" || typeof suppliedCwd !== "string"
+    || typeof toolName !== "string" || !projectRoot || !suppliedCwd || projectRoot.includes("\0")
+    || toolInput === unreadable || toolInput === null || typeof toolInput !== "object"
+    || isProxy(toolInput) || Array.isArray(toolInput)) {
     return allow;
   }
-  const windows = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(input.projectRoot);
+  const windows = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(projectRoot);
   const paths = windows ? path.win32 : path.posix;
-  if (!paths.isAbsolute(input.projectRoot)) return allow;
-  const cwd = resolvePath(paths, input.projectRoot, input.cwd);
+  if (!paths.isAbsolute(projectRoot)) return allow;
+  const cwd = resolvePath(paths, projectRoot, suppliedCwd);
   if (cwd === null) return allow;
-  const fields = input.toolName === "write" || input.toolName === "edit"
+  const fields = toolName === "write" || toolName === "edit"
     ? ["path", "file_path", "target_file"]
-    : input.toolName === "shell" ? ["command", "cmd"] : [];
-  const record = input.input as Record<string, unknown>;
+    : toolName === "shell" ? ["command", "cmd"] : [];
   const targets = fields.flatMap((field) => {
-    const value = record[field];
+    const value = ownDataField(toolInput, field);
     if (typeof value !== "string") return [];
-    return input.toolName === "shell" ? redirectionTargets(value, windows) : [value];
+    return toolName === "shell" ? redirectionTargets(value, windows) : [value];
   });
   const canonical = (value: string): string => windows ? value.toLowerCase() : value;
   const protectedPaths = ["docs", "versions", ".meta"].map((directory) =>
-    canonical(paths.join(input.projectRoot, "project-docs", directory)),
+    canonical(paths.join(projectRoot, "project-docs", directory)),
   );
   for (const target of targets) {
     const resolved = resolvePath(paths, cwd, target);

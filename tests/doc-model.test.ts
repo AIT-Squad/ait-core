@@ -10,9 +10,20 @@
 // - 每个用例独立，零共享状态（临时目录用毕即删，语料只读）。
 
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
 import type { z } from "zod";
@@ -20,7 +31,9 @@ import type { z } from "zod";
 import {
   ChunkParseError,
   isLegalChunkId,
+  parseSpecDocument,
   parseText,
+  readChunk,
 } from "../src/doc-model/chunk-parser.js";
 import type { Chunk, ParsedFile } from "../src/doc-model/chunk-parser.js";
 import * as docModelSchemas from "../src/doc-model/schemas.js";
@@ -46,15 +59,30 @@ import {
   ReconciliationPlanSchema,
   RecoveryJournalSchema,
   RevertAnchorSchema,
+  SpecEvolutionVersionMetaSchema,
   SpecGraphSchema,
   SpecSchema,
+  SpecsBaselineRecordSchema,
+  SpecsChunkSchema,
+  SpecsProposalSchema,
+  SpecsSnapshotSchema,
+  SpecsStorageSnapshotSchema,
   StateSchema,
   StoredGenerationReceiptSchema,
   VersionChunkEntrySchema,
   VersionIndexSchema,
   VersionIndexStatsSchema,
+  VersionLifecycleProjectionSchema,
   VersionMetaSchema,
   VersionPhaseSchema,
+  hashChangeBatch,
+  hashEvidence,
+  hashHistory,
+  hashMutation,
+  hashReport,
+  hashSnapshot,
+  hashStorage,
+  materializeSpecStorage,
 } from "../src/doc-model/schemas.js";
 import type {
   Action,
@@ -77,8 +105,31 @@ import type {
   VersionIndex,
   VersionMeta,
   VersionPhase,
+  Specs,
 } from "../src/doc-model/schemas.js";
 import { dumpModel, loadModel } from "../src/foundation/yaml.js";
+import { withVerifiedOperation } from "../src/foundation/io.js";
+import type { OperationApproval } from "../src/foundation/types.js";
+import { scanContentRelations, validateSpec } from "../src/new-model/validator.js";
+import type * as Protocol from "../src/protocol/types.js";
+import {
+  proposePromotion,
+  proposeSpecChange,
+  proposeSpecRestore,
+  queryRelations,
+  readTestScope,
+  resolveArtifact,
+} from "../src/specgraph/model.js";
+import {
+  executeMutation,
+  prepareMutation,
+  type MutationPurpose,
+  type Outcome as MutationOutcome,
+  type Plan as MutationPlan,
+  type PrepareInput as MutationPrepareInput,
+} from "../src/transactions/mutations.js";
+
+const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
 
 // ---------------------------------------------------------------------------
 // 通用助手（不承载任何断言语义）
@@ -1656,11 +1707,43 @@ describe("schemas 约束", () => {
     ).toBe(false);
   });
 
-  it("RevertAnchor：docs_ref 以 refs/tags/ 开头", () => {
+  it("RevertAnchor：旧 full ref 与 canonical 短 tag 均可读，分支/路径仍拒绝", () => {
     expect(RevertAnchorSchema.safeParse({ docs_ref: "refs/tags/ait/v3.5" }).success).toBe(true);
+    expect(RevertAnchorSchema.safeParse({ docs_ref: "v3.5" }).success).toBe(true);
     expect(RevertAnchorSchema.safeParse({ docs_ref: "ait/v3.5" }).success).toBe(false);
     expect(RevertAnchorSchema.safeParse({ docs_ref: "refs/heads/main" }).success).toBe(false);
     expect(RevertAnchorSchema.parse({ docs_ref: "refs/tags/v1" }).code_result).toBeNull();
+  });
+
+  it("SpecEvolutionVersionMeta：只接受自身 canonical 短 tag、null docs_commit 与一致代码绑定", () => {
+    const codeResult = MIN_VERSION_META.code_result;
+    const current = {
+      ...MIN_VERSION_META,
+      docs_commit: null,
+      generation: null,
+      revert_anchor: {
+        docs_ref: MIN_VERSION_META.version,
+        code_result: codeResult,
+      },
+    };
+    expect(SpecEvolutionVersionMetaSchema.parse(current)).toEqual(current);
+    expect(VersionMetaSchema.parse(MIN_VERSION_META).revert_anchor?.docs_ref)
+      .toBe("refs/tags/ait/v3.5");
+    expect(SpecEvolutionVersionMetaSchema.safeParse({
+      ...current,
+      revert_anchor: null,
+    }).success).toBe(true);
+
+    const rejected = [
+      { ...current, version: "v03.5", revert_anchor: { ...current.revert_anchor, docs_ref: "v03.5" } },
+      { ...current, revert_anchor: { ...current.revert_anchor, docs_ref: "refs/tags/ait/v3.5" } },
+      { ...current, revert_anchor: { ...current.revert_anchor, docs_ref: "v3.6" } },
+      { ...current, docs_commit: "self-referential-docs-commit" },
+      { ...current, revert_anchor: { ...current.revert_anchor, code_result: "other-code-commit" } },
+    ];
+    for (const value of rejected) {
+      expect(SpecEvolutionVersionMetaSchema.safeParse(value).success).toBe(false);
+    }
   });
 
   it("RecoveryJournal：phase 取值受限且默认 prepared", () => {
@@ -1725,6 +1808,7 @@ describe("schemas 约束", () => {
       ReconciliationOperationSchema,
       ReconciliationPlanSchema,
       RevertAnchorSchema,
+      SpecEvolutionVersionMetaSchema,
       RecoveryJournalSchema,
       HistoricalAnchorRepairSchema,
       VersionMetaSchema,
@@ -2455,5 +2539,4007 @@ describe("真实语料", () => {
       `语料中未发现任何 Python 历史形态样本（已扫描语料根: ${existing.join(" ; ")}），` +
         `该用例退化为空转——请确认 AIT_CORPUS_DIRS 是否包含 Python 版 ait 的历史语料`,
     ).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// spec-evolution/1 独立 fixture 与真实写集观察器
+// ---------------------------------------------------------------------------
+
+const ZERO_SHA256 = "0".repeat(64);
+const POLICY_SHA256 = "1".repeat(64);
+
+function rawSha256(value: string | Uint8Array): string {
+  const bytes = typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value);
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function expectOk<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) {
+    throw new Error(`${label}: ${result.code}: ${result.error}`);
+  }
+  return result.data;
+}
+
+function expectFailure<T>(result: Protocol.Result<T>, label: string): Protocol.Failure {
+  if (result.ok) {
+    throw new Error(`${label}: 期望失败，实际成功 ${JSON.stringify(result.data)}`);
+  }
+  return result;
+}
+
+function cloneFixture<T>(value: T): T {
+  return structuredClone(value);
+}
+
+interface FixtureChunkInput {
+  id: Protocol.ChunkId;
+  layer: Protocol.Layer;
+  role: Specs.Chunk["role"];
+  containingChunk: Protocol.ChunkId | null;
+  title: string;
+  summary?: string | null;
+  raw: string;
+}
+
+function makeDocumentFixture(
+  file: Protocol.SpecFile,
+  version: Protocol.VersionRef,
+  inputs: readonly FixtureChunkInput[],
+  header = "",
+): { document: Specs.DocumentSnapshot; chunks: Specs.Chunk[] } {
+  let content = header;
+  const ranges: Specs.ChunkRange[] = [];
+  const chunks: Specs.Chunk[] = [];
+  for (const input of inputs) {
+    const startByte = Buffer.byteLength(content, "utf8");
+    const startLine = (content.match(/\n/g)?.length ?? 0) + 1;
+    content += input.raw;
+    const endByte = Buffer.byteLength(content, "utf8");
+    const sha256 = rawSha256(input.raw);
+    const range: Specs.ChunkRange = { id: input.id, startByte, endByte, sha256 };
+    ranges.push(range);
+    chunks.push({
+      id: input.id,
+      file,
+      layer: input.layer,
+      title: input.title,
+      content: input.raw,
+      source: { file, chunk: input.id, version: cloneFixture(version), sha256 },
+      summary: input.summary ?? null,
+      startLine,
+      containingChunk: input.containingChunk,
+      role: input.role,
+    });
+  }
+  return {
+    document: {
+      file,
+      version: cloneFixture(version),
+      content,
+      sha256: rawSha256(content),
+      headerEndByte: Buffer.byteLength(header, "utf8"),
+      chunks: ranges,
+    },
+    chunks,
+  };
+}
+
+function emptyGraphDelta(): Specs.GraphDelta {
+  return {
+    nodes: { set: [], remove: [] },
+    add: [],
+    remove: [],
+    artifactBindings: { set: [], removeOwners: [] },
+    testCoverage: { set: [], removeTests: [] },
+    interfaceExports: { set: [], remove: [] },
+    dependencyUses: { set: [], remove: [] },
+  };
+}
+
+function rehashSnapshot(snapshot: Specs.Snapshot): Specs.Snapshot {
+  const { revision: _revision, ...withoutRevision } = snapshot;
+  return {
+    ...snapshot,
+    revision: expectOk(hashSnapshot(withoutRevision), "hashSnapshot fixture"),
+  };
+}
+
+function validationFor(
+  snapshot: Specs.Snapshot,
+  stage: Specs.ValidationInput["stage"] = "final",
+  pendingAllowed = false,
+  required: Protocol.ChunkId[] = snapshot.chunks.map((chunk) => chunk.id),
+): Specs.ValidationInput {
+  return {
+    stage,
+    required: [...required],
+    pendingAllowed,
+    policy: {
+      profile: snapshot.profile,
+      configuredPolicy: {
+        generationReceipts: "block",
+        targetFileExistence: "block",
+        derivesResidue: "block",
+        artifactScopes: [],
+      },
+      strictCore: snapshot.profile === "spec-evolution/1",
+      fingerprint: POLICY_SHA256,
+    },
+  };
+}
+
+function makeCompleteSnapshot(
+  project: Protocol.ProjectContext = {
+    cwd: "D:/ait-fixture",
+    docsRoot: "D:/ait-fixture/project-docs/docs",
+    metaRoot: "D:/ait-fixture/project-docs/.meta",
+  },
+  version: Protocol.VersionRef = { kind: "version", id: "v0.1" },
+): Specs.Snapshot {
+  const prd = makeDocumentFixture("prd/[PRD]-product.md", version, [
+    {
+      id: "[PRD]-product",
+      layer: "prd",
+      role: "root",
+      containingChunk: null,
+      title: "Product",
+      raw: [
+        "<!-- @id:[PRD]-product -->",
+        "# Product",
+        "用户故事：开发者持续演进一份完整产品规格。",
+        "1. 验收：递归模块、文件设计和测试均可追溯。",
+        "",
+      ].join("\n"),
+    },
+  ]);
+
+  const rootFsd = makeDocumentFixture("fsd/[FSD]-product.md", version, [
+    {
+      id: "[FSD]-product",
+      layer: "fsd",
+      role: "root",
+      containingChunk: null,
+      title: "Product module",
+      raw: [
+        "<!-- @id:[FSD]-product -->",
+        "## Product module",
+        "根模块组织两个递归子模块。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-product:model",
+      layer: "fsd",
+      role: "responsibility",
+      containingChunk: "[FSD]-product",
+      title: "Model boundary",
+      raw: [
+        "<!-- @id:[FSD]-product:model -->",
+        "## Model boundary",
+        "模型边界使用存储能力。",
+        "### 对外接口",
+        "export interface ModelApi { run(input: string): string }",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-product:storage",
+      layer: "fsd",
+      role: "responsibility",
+      containingChunk: "[FSD]-product",
+      title: "Storage boundary",
+      raw: [
+        "<!-- @id:[FSD]-product:storage -->",
+        "## Storage boundary",
+        "存储边界提供确定接口。",
+        "### 对外接口",
+        "export interface StorageApi { load(key: string): string }",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-product:TEST",
+      layer: "fsd",
+      role: "test",
+      containingChunk: "[FSD]-product",
+      title: "Product TEST",
+      raw: [
+        "<!-- @id:[FSD]-product:TEST -->",
+        "## Product TEST",
+        "验证：父模块组合、依赖失败和子模块结果必须独立验收。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+  ]);
+
+  const modelFsd = makeDocumentFixture("fsd/[FSD]-product-model.md", version, [
+    {
+      id: "[FSD]-product-model",
+      layer: "fsd",
+      role: "root",
+      containingChunk: null,
+      title: "Model module",
+      raw: [
+        "<!-- @id:[FSD]-product-model -->",
+        "## Model module",
+        "模型子模块。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-product-model:worker",
+      layer: "fsd",
+      role: "responsibility",
+      containingChunk: "[FSD]-product-model",
+      title: "Model worker",
+      raw: [
+        "<!-- @id:[FSD]-product-model:worker -->",
+        "## Model worker",
+        "文件级模型实现。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-product-model:TEST",
+      layer: "fsd",
+      role: "test",
+      containingChunk: "[FSD]-product-model",
+      title: "Model TEST",
+      raw: [
+        "<!-- @id:[FSD]-product-model:TEST -->",
+        "## Model TEST",
+        "验证：模型子模块正常与失败路径均必须通过。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+  ]);
+
+  const storageFsd = makeDocumentFixture("fsd/[FSD]-product-storage.md", version, [
+    {
+      id: "[FSD]-product-storage",
+      layer: "fsd",
+      role: "root",
+      containingChunk: null,
+      title: "Storage module",
+      raw: [
+        "<!-- @id:[FSD]-product-storage -->",
+        "## Storage module",
+        "存储子模块。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-product-storage:repository",
+      layer: "fsd",
+      role: "responsibility",
+      containingChunk: "[FSD]-product-storage",
+      title: "Repository",
+      raw: [
+        "<!-- @id:[FSD]-product-storage:repository -->",
+        "## Repository",
+        "文件级存储实现。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-product-storage:TEST",
+      layer: "fsd",
+      role: "test",
+      containingChunk: "[FSD]-product-storage",
+      title: "Storage TEST",
+      raw: [
+        "<!-- @id:[FSD]-product-storage:TEST -->",
+        "## Storage TEST",
+        "验证：存储子模块正常与损坏输入路径均必须通过。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+  ]);
+
+  const makeTdd = (
+    root: string,
+    file: string,
+    title: string,
+    testText: string,
+    extras: FixtureChunkInput[] = [],
+  ): { document: Specs.DocumentSnapshot; chunks: Specs.Chunk[] } =>
+    makeDocumentFixture(file, version, [
+      {
+        id: root,
+        layer: "tdd",
+        role: "root",
+        containingChunk: null,
+        title,
+        raw: [`<!-- @id:${root} -->`, `## ${title}`, "完整文件设计。", ""].join("\n"),
+      },
+      ...extras,
+      {
+        id: `${root}:TEST`,
+        layer: "tdd",
+        role: "test",
+        containingChunk: root,
+        title: `${title} TEST`,
+        raw: [
+          `<!-- @id:${root}:TEST -->`,
+          `## ${title} TEST`,
+          `验证：${testText}`,
+          "",
+        ].join("\n"),
+      },
+    ]);
+
+  const modelTdd = makeTdd(
+    "[TDD]-model",
+    "tdd/[TDD]-model.md",
+    "Model file",
+    "模型文件单元行为与错误分支。\n",
+    [{
+      id: "[TDD]-model:legacy_helper",
+      layer: "tdd",
+      role: "responsibility",
+      containingChunk: "[TDD]-model",
+      title: "Legacy helper",
+      raw: [
+        "<!-- @id:[TDD]-model:legacy_helper -->",
+        "## Legacy helper",
+        "待本轮显式退役的旧内部设计。",
+        "",
+      ].join("\n"),
+    }],
+  );
+  const storageTdd = makeTdd("[TDD]-storage", "tdd/[TDD]-storage.md", "Storage file", "存储文件单元行为与错误分支。\n");
+  const productTestsTdd = makeTdd(
+    "[TDD]-product_module_tests",
+    "tdd/[TDD]-product_module_tests.md",
+    "Product module tests",
+    "父模块测试制品自身质量与模块场景。\n",
+  );
+  const modelTestsTdd = makeTdd(
+    "[TDD]-model_module_tests",
+    "tdd/[TDD]-model_module_tests.md",
+    "Model module tests",
+    "模型模块测试制品自身质量与模块场景。\n",
+  );
+  const storageTestsTdd = makeTdd(
+    "[TDD]-storage_module_tests",
+    "tdd/[TDD]-storage_module_tests.md",
+    "Storage module tests",
+    "存储模块测试制品自身质量与模块场景。\n",
+  );
+
+  const chunks = [
+    ...prd.chunks,
+    ...rootFsd.chunks,
+    ...modelFsd.chunks,
+    ...storageFsd.chunks,
+    ...modelTdd.chunks,
+    ...storageTdd.chunks,
+    ...productTestsTdd.chunks,
+    ...modelTestsTdd.chunks,
+    ...storageTestsTdd.chunks,
+  ];
+  const documents = [
+    prd.document,
+    rootFsd.document,
+    modelFsd.document,
+    storageFsd.document,
+    modelTdd.document,
+    storageTdd.document,
+    productTestsTdd.document,
+    modelTestsTdd.document,
+    storageTestsTdd.document,
+  ];
+  const edges: Specs.Edge[] = [
+    { src: "[PRD]-product", dst: "[FSD]-product", rel: "derives" },
+    { src: "[FSD]-product:model", dst: "[FSD]-product-model", rel: "decomposes" },
+    { src: "[FSD]-product:storage", dst: "[FSD]-product-storage", rel: "decomposes" },
+    { src: "[FSD]-product:model", dst: "[FSD]-product:storage", rel: "depends_on" },
+    { src: "[FSD]-product:TEST", dst: "[TDD]-product_module_tests", rel: "details" },
+    { src: "[FSD]-product-model:worker", dst: "[TDD]-model", rel: "details" },
+    { src: "[FSD]-product-model:TEST", dst: "[TDD]-model_module_tests", rel: "details" },
+    { src: "[FSD]-product-storage:repository", dst: "[TDD]-storage", rel: "details" },
+    { src: "[FSD]-product-storage:TEST", dst: "[TDD]-storage_module_tests", rel: "details" },
+  ];
+  const artifacts: Specs.ArtifactBinding[] = [
+    { tdd: "tdd/[TDD]-model.md", owner: "[TDD]-model", target: "src/model.ts" },
+    { tdd: "tdd/[TDD]-storage.md", owner: "[TDD]-storage", target: "src/storage.ts" },
+    {
+      tdd: "tdd/[TDD]-product_module_tests.md",
+      owner: "[TDD]-product_module_tests",
+      target: "tests/product-module.test.ts",
+    },
+    {
+      tdd: "tdd/[TDD]-model_module_tests.md",
+      owner: "[TDD]-model_module_tests",
+      target: "tests/model.test.ts",
+    },
+    {
+      tdd: "tdd/[TDD]-storage_module_tests.md",
+      owner: "[TDD]-storage_module_tests",
+      target: "tests/storage.test.ts",
+    },
+  ];
+  const testCoverage: Specs.TestCoverage[] = [
+    {
+      test: "[FSD]-product:TEST",
+      kind: "module",
+      subjects: ["[FSD]-product:model", "[FSD]-product:storage"],
+      testTdds: ["tdd/[TDD]-product_module_tests.md"],
+      childTests: ["[FSD]-product-model:TEST", "[FSD]-product-storage:TEST"],
+      unitTargets: [],
+      requiredRuns: [{
+        id: "module_product",
+        testTdd: "tdd/[TDD]-product_module_tests.md",
+        scenario: "[TDD]-product_module_tests:TEST",
+      }],
+    },
+    {
+      test: "[FSD]-product-model:TEST",
+      kind: "module",
+      subjects: ["[FSD]-product-model:worker"],
+      testTdds: ["tdd/[TDD]-model_module_tests.md"],
+      childTests: [],
+      unitTargets: ["[TDD]-model:TEST"],
+      requiredRuns: [{
+        id: "module_model",
+        testTdd: "tdd/[TDD]-model_module_tests.md",
+        scenario: "[TDD]-model_module_tests:TEST",
+      }],
+    },
+    {
+      test: "[FSD]-product-storage:TEST",
+      kind: "module",
+      subjects: ["[FSD]-product-storage:repository"],
+      testTdds: ["tdd/[TDD]-storage_module_tests.md"],
+      childTests: [],
+      unitTargets: ["[TDD]-storage:TEST"],
+      requiredRuns: [{
+        id: "module_storage",
+        testTdd: "tdd/[TDD]-storage_module_tests.md",
+        scenario: "[TDD]-storage_module_tests:TEST",
+      }],
+    },
+    {
+      test: "[TDD]-model:TEST",
+      kind: "unit",
+      subjects: ["[TDD]-model"],
+      testTdds: ["tdd/[TDD]-model_module_tests.md"],
+      childTests: [],
+      unitTargets: [],
+      requiredRuns: [{ id: "unit_model", testTdd: "tdd/[TDD]-model_module_tests.md", scenario: null }],
+    },
+    {
+      test: "[TDD]-storage:TEST",
+      kind: "unit",
+      subjects: ["[TDD]-storage"],
+      testTdds: ["tdd/[TDD]-storage_module_tests.md"],
+      childTests: [],
+      unitTargets: [],
+      requiredRuns: [{ id: "unit_storage", testTdd: "tdd/[TDD]-storage_module_tests.md", scenario: null }],
+    },
+    {
+      test: "[TDD]-product_module_tests:TEST",
+      kind: "unit",
+      subjects: ["[TDD]-product_module_tests"],
+      testTdds: ["tdd/[TDD]-product_module_tests.md"],
+      childTests: [],
+      unitTargets: [],
+      requiredRuns: [{
+        id: "quality_product_tests",
+        testTdd: "tdd/[TDD]-product_module_tests.md",
+        scenario: null,
+      }],
+    },
+    {
+      test: "[TDD]-model_module_tests:TEST",
+      kind: "unit",
+      subjects: ["[TDD]-model_module_tests"],
+      testTdds: ["tdd/[TDD]-model_module_tests.md"],
+      childTests: [],
+      unitTargets: [],
+      requiredRuns: [{
+        id: "quality_model_tests",
+        testTdd: "tdd/[TDD]-model_module_tests.md",
+        scenario: null,
+      }],
+    },
+    {
+      test: "[TDD]-storage_module_tests:TEST",
+      kind: "unit",
+      subjects: ["[TDD]-storage_module_tests"],
+      testTdds: ["tdd/[TDD]-storage_module_tests.md"],
+      childTests: [],
+      unitTargets: [],
+      requiredRuns: [{
+        id: "quality_storage_tests",
+        testTdd: "tdd/[TDD]-storage_module_tests.md",
+        scenario: null,
+      }],
+    },
+  ];
+
+  return rehashSnapshot({
+    profile: "spec-evolution/1",
+    project: cloneFixture(project),
+    version: cloneFixture(version),
+    revision: ZERO_SHA256,
+    chunks,
+    edges,
+    documents,
+    artifacts,
+    testCoverage,
+    interfaceExports: [],
+    dependencyUses: [{
+      consumer: "[FSD]-product:model",
+      provider: "[FSD]-product:storage",
+      symbols: ["StorageApi"],
+      boundaryConsumer: "[FSD]-product:model",
+      boundaryProvider: "[FSD]-product:storage",
+    }],
+    retiring: [],
+  });
+}
+
+function sourceRef(snapshot: Specs.Snapshot, id: Protocol.ChunkId): Specs.ChunkSourceRef {
+  const chunk = snapshot.chunks.find((candidate) => candidate.id === id);
+  if (chunk === undefined) throw new Error(`fixture chunk missing: ${id}`);
+  const document = snapshot.documents.find((candidate) => candidate.file === chunk.file);
+  const range = document?.chunks.find((candidate) => candidate.id === id);
+  if (document === undefined || range === undefined) throw new Error(`fixture source missing: ${id}`);
+  return { file: chunk.file, documentSha256: document.sha256, range: cloneFixture(range) };
+}
+
+function fileInputs(snapshot: Specs.Snapshot, file: Protocol.SpecFile): FixtureChunkInput[] {
+  const document = snapshot.documents.find((candidate) => candidate.file === file);
+  if (document === undefined) throw new Error(`fixture document missing: ${file}`);
+  return document.chunks.map((range) => {
+    const chunk = snapshot.chunks.find((candidate) => candidate.id === range.id);
+    if (chunk === undefined) throw new Error(`fixture chunk missing: ${range.id}`);
+    return {
+      id: chunk.id,
+      layer: chunk.layer,
+      role: chunk.role,
+      containingChunk: chunk.containingChunk,
+      title: chunk.title,
+      summary: chunk.summary,
+      raw: chunk.content,
+    };
+  });
+}
+
+function rebuildFile(
+  snapshot: Specs.Snapshot,
+  oldFile: Protocol.SpecFile,
+  inputs: readonly FixtureChunkInput[],
+  newFile = oldFile,
+): Specs.Snapshot {
+  const next = cloneFixture(snapshot);
+  next.documents = next.documents.filter((document) => document.file !== oldFile);
+  next.chunks = next.chunks.filter((chunk) => chunk.file !== oldFile);
+  const rebuilt = makeDocumentFixture(newFile, next.version, inputs);
+  next.documents.push(rebuilt.document);
+  next.chunks.push(...rebuilt.chunks);
+  return rehashSnapshot(next);
+}
+
+function replaceChunkRaw(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+  raw: string,
+): Specs.Snapshot {
+  const chunk = snapshot.chunks.find((candidate) => candidate.id === id);
+  if (chunk === undefined) throw new Error(`fixture chunk missing: ${id}`);
+  const inputs = fileInputs(snapshot, chunk.file).map((input) =>
+    input.id === id ? { ...input, raw } : input);
+  return rebuildFile(snapshot, chunk.file, inputs);
+}
+
+function layoutFor(version: Protocol.VersionRef, migration = false): Specs.LayoutView {
+  if (version.kind === "baseline") {
+    return {
+      version: { kind: "baseline" },
+      documentsRoot: "project-docs/docs",
+      graphPath: "project-docs/.meta/specgraph.yaml",
+      indexPath: "project-docs/.meta/chunks-index.yaml",
+      historyPath: null,
+      migrationPath: null,
+      retiringPath: "project-docs/.meta/spec-retiring/baseline.json",
+    };
+  }
+  return {
+    version: cloneFixture(version),
+    documentsRoot: `project-docs/versions/${version.id}`,
+    graphPath: `project-docs/.meta/specgraph-${version.id}.yaml`,
+    indexPath: `project-docs/.meta/chunks-index-${version.id}.yaml`,
+    historyPath: `project-docs/.meta/spec-history/${version.id}.json`,
+    migrationPath: migration ? `project-docs/.meta/spec-migration/${version.id}.json` : null,
+    retiringPath: `project-docs/.meta/spec-retiring/${version.id}.json`,
+  };
+}
+
+function rehashStorage(storage: Specs.StorageSnapshot): Specs.StorageSnapshot {
+  const { fingerprint: _fingerprint, ...withoutFingerprint } = storage;
+  return {
+    ...storage,
+    fingerprint: expectOk(hashStorage(withoutFingerprint), "hashStorage fixture"),
+  };
+}
+
+function rehashMutation(mutation: Specs.MutationSnapshot): Specs.MutationSnapshot {
+  const { revision: _revision, ...withoutRevision } = mutation;
+  return {
+    ...mutation,
+    revision: expectOk(hashMutation(withoutRevision), "hashMutation fixture"),
+  };
+}
+
+function makeMaterializedMutation(
+  snapshot: Specs.Snapshot,
+  auxiliaryText = "preserve auxiliary bytes\n",
+): Specs.MutationSnapshot {
+  const layout = layoutFor(snapshot.version);
+  const profileBytes = new Uint8Array(Buffer.from(
+    '{"basedOnVersion":null,"profile":"spec-evolution/1","schema":"ait-project-profile/1"}\n',
+    "utf8",
+  ));
+  const profileSha = rawSha256(profileBytes);
+  const absent = (
+    path: Protocol.ProjectPath,
+    role: Specs.StorageRole,
+    version: Protocol.VersionRef | null,
+  ): Specs.StorageEntry => ({ path, key: { role, version, file: null }, state: "absent" });
+  const entries: Specs.StorageEntry[] = [
+    absent(layout.graphPath, "graph", cloneFixture(snapshot.version)),
+    absent(layout.indexPath, "index", cloneFixture(snapshot.version)),
+    absent(layout.retiringPath, "retiring", cloneFixture(snapshot.version)),
+    {
+      path: "project-docs/.meta/profile.json",
+      key: { role: "profile", version: null, file: null },
+      state: "loaded",
+      sha256: profileSha,
+      bytes: profileBytes,
+    },
+    {
+      path: "project-docs/notes/keep.txt",
+      key: { role: "auxiliary", version: null, file: null },
+      state: "loaded",
+      sha256: rawSha256(auxiliaryText),
+      bytes: new Uint8Array(Buffer.from(auxiliaryText, "utf8")),
+    },
+  ];
+  if (layout.historyPath !== null) {
+    entries.push(absent(layout.historyPath, "history", cloneFixture(snapshot.version)));
+  }
+  const emptySemantic = rehashSnapshot({
+    profile: "spec-evolution/1",
+    project: cloneFixture(snapshot.project),
+    version: cloneFixture(snapshot.version),
+    revision: ZERO_SHA256,
+    chunks: [],
+    edges: [],
+    documents: [],
+    artifacts: [],
+    testCoverage: [],
+    interfaceExports: [],
+    dependencyUses: [],
+    retiring: [],
+  });
+  const storage = rehashStorage({
+    protocol: "spec-storage/1",
+    project: cloneFixture(snapshot.project),
+    layout: { view: layout, profilePath: "project-docs/.meta/profile.json" },
+    completeRoots: [{
+      version: cloneFixture(snapshot.version),
+      role: "document",
+      root: layout.documentsRoot,
+      filePaths: [],
+    }],
+    entries,
+    fingerprint: ZERO_SHA256,
+  });
+  const policy = validationFor(snapshot).policy;
+  const profileState: Specs.ProfileState = {
+    persisted: "spec-evolution/1",
+    view: "spec-evolution/1",
+    sourceFingerprint: profileSha,
+    transition: null,
+  };
+  const emptyMutation = rehashMutation({
+    semantic: emptySemantic,
+    storage,
+    policy,
+    profileState,
+    history: null,
+    revision: ZERO_SHA256,
+  });
+  const materialized = expectOk(materializeSpecStorage({
+    before: emptyMutation,
+    after: snapshot,
+    history: null,
+    profileState,
+  }), "materialize complete fixture");
+  return rehashMutation({
+    semantic: cloneFixture(snapshot),
+    storage: materialized.storage,
+    policy,
+    profileState,
+    history: null,
+    revision: ZERO_SHA256,
+  });
+}
+
+function rematerializeMutation(
+  before: Specs.MutationSnapshot,
+  semanticInput: Specs.Snapshot,
+  history: Specs.ChangeHistory | null = before.history,
+): Specs.MutationSnapshot {
+  const semantic = rehashSnapshot(semanticInput);
+  let nextHistory = cloneFixture(history);
+  if (
+    nextHistory !== null &&
+    nextHistory.batches.at(-1)?.candidateSemanticRevision !== semantic.revision
+  ) {
+    const validation = validationFor(semantic, "final", false, []);
+    const report = expectOk(validateSpec({ snapshot: semantic, validation }), "fact-state report");
+    const batchWithoutId: Omit<Specs.ChangeBatch, "id"> = {
+      baseRevision: before.revision,
+      changes: { decisions: [], graph: emptyGraphDelta() },
+      validation,
+      candidateSemanticRevision: semantic.revision,
+      reportFingerprint: report.fingerprint,
+    };
+    nextHistory = {
+      protocol: "spec-change/1",
+      basedOnRevision: nextHistory.basedOnRevision,
+      batches: [
+        ...nextHistory.batches,
+        {
+          id: `chg-${expectOk(hashChangeBatch(batchWithoutId), "fact-state batch")}`,
+          ...batchWithoutId,
+        },
+      ],
+    };
+  }
+  const materialized = expectOk(materializeSpecStorage({
+    before,
+    after: semantic,
+    history: nextHistory,
+    profileState: before.profileState,
+  }), "rematerialize mutation fixture");
+  return rehashMutation({
+    semantic,
+    storage: materialized.storage,
+    policy: cloneFixture(before.policy),
+    profileState: cloneFixture(before.profileState),
+    history: nextHistory,
+    revision: ZERO_SHA256,
+  });
+}
+
+type MigrationArtifactState = NonNullable<Specs.Snapshot["migration"]>["artifactStates"][number];
+type MigrationAuthorizedEffect = NonNullable<Specs.Snapshot["migration"]>["authorizedEffects"][number];
+
+interface IncompleteMigrationFixtureOptions {
+  artifactState?: Partial<MigrationArtifactState>;
+  authorizedEffects?: MigrationAuthorizedEffect[];
+}
+
+function makeIncompleteMigrationWorking(
+  project: Protocol.ProjectContext,
+  options: IncompleteMigrationFixtureOptions = {},
+): Specs.MutationSnapshot {
+  const version: Protocol.VersionRef = { kind: "version", id: "v0.6" };
+  const active = makeCompleteSnapshot(project, version);
+  const legacy = makeDocumentFixture("tdd/[TDD]-legacy_source.md", version, [{
+    id: "[TDD]-legacy_source",
+    layer: "tdd",
+    role: "root",
+    containingChunk: null,
+    title: "Legacy source",
+    raw: "<!-- @id:[TDD]-legacy_source -->\n## Legacy source\nold design\n",
+  }]);
+  const baselineFingerprint = "a".repeat(64);
+  const auxiliaryBytes = new Uint8Array(Buffer.from("legacy auxiliary\n", "utf8"));
+  const artifactState: MigrationArtifactState = {
+    sourcePath: "src/legacy.ts",
+    targetTddRoot: null,
+    action: "retire",
+    status: "verified",
+    beforeSha256: "b".repeat(64),
+    currentSha256: null,
+    evidenceId: null,
+    ...options.artifactState,
+  };
+  const semantic = rehashSnapshot({
+    ...cloneFixture(active),
+    migration: {
+      protocol: "spec-migration/1",
+      baselineFingerprint,
+      sourceChunks: legacy.chunks,
+      sourceEdges: [],
+      sourceDocuments: [legacy.document],
+      sourceTestCoverage: [],
+      sourceInterfaceExports: [],
+      sourceDependencyUses: [],
+      artifacts: [{
+        path: "src/legacy.ts",
+        sha256: "b".repeat(64),
+        owner: "[TDD]-legacy_source",
+      }],
+      auxiliaryFiles: [{
+        path: "legacy/old-note.md",
+        sha256: rawSha256(auxiliaryBytes),
+      }],
+      dispositions: {
+        protocol: "spec-migration/1",
+        chunks: [],
+        artifacts: [],
+        auxiliary_files: [],
+      },
+      observation: {
+        revision: "c".repeat(64),
+        hostCommit: "host",
+        docsCommit: "docs",
+        specRevision: "d".repeat(64),
+        configRevision: "e".repeat(64),
+      },
+      expectedArtifacts: [{ path: "src/legacy.ts", sha256: null }],
+      authorizedEffects: cloneFixture(options.authorizedEffects ?? []),
+      artifactStates: [artifactState],
+    },
+  });
+  const policy = validationFor(semantic).policy;
+  const profileState: Specs.ProfileState = {
+    persisted: "legacy-v019",
+    view: "spec-evolution/1",
+    sourceFingerprint: "f".repeat(64),
+    transition: {
+      from: "legacy-v019",
+      to: "spec-evolution/1",
+      migrationRevision: baselineFingerprint,
+    },
+  };
+  const layout = layoutFor(version, true);
+  const absent = (
+    path: Protocol.ProjectPath,
+    role: Specs.StorageRole,
+    entryVersion: Protocol.VersionRef | null,
+  ): Specs.StorageEntry => ({
+    path,
+    key: { role, version: entryVersion, file: null },
+    state: "absent",
+  });
+  const storage = rehashStorage({
+    protocol: "spec-storage/1",
+    project: cloneFixture(project),
+    layout: { view: layout, profilePath: "project-docs/.meta/profile.json" },
+    completeRoots: [{
+      version: cloneFixture(version),
+      role: "document",
+      root: layout.documentsRoot,
+      filePaths: [],
+    }],
+    entries: [
+      absent(layout.graphPath, "graph", cloneFixture(version)),
+      absent(layout.indexPath, "index", cloneFixture(version)),
+      absent(layout.historyPath!, "history", cloneFixture(version)),
+      absent(layout.migrationPath!, "migration", cloneFixture(version)),
+      absent(layout.retiringPath, "retiring", cloneFixture(version)),
+      absent("project-docs/.meta/profile.json", "profile", null),
+      {
+        path: "legacy/old-note.md",
+        key: { role: "auxiliary", version: null, file: null },
+        state: "loaded",
+        sha256: rawSha256(auxiliaryBytes),
+        bytes: auxiliaryBytes,
+      },
+    ],
+    fingerprint: ZERO_SHA256,
+  });
+  const emptySemantic = rehashSnapshot({
+    profile: "spec-evolution/1",
+    project: cloneFixture(project),
+    version: cloneFixture(version),
+    revision: ZERO_SHA256,
+    chunks: [],
+    edges: [],
+    documents: [],
+    artifacts: [],
+    testCoverage: [],
+    interfaceExports: [],
+    dependencyUses: [],
+    retiring: [],
+  });
+  const before = rehashMutation({
+    semantic: emptySemantic,
+    storage,
+    policy,
+    profileState,
+    history: null,
+    revision: ZERO_SHA256,
+  });
+  const validation = validationFor(semantic, "final", false);
+  const report = expectOk(validateSpec({ snapshot: semantic, validation }), "incomplete migration report");
+  expect(report.passed).toBe(true);
+  const batchWithoutId: Omit<Specs.ChangeBatch, "id"> = {
+    baseRevision: before.revision,
+    changes: { decisions: [], graph: emptyGraphDelta() },
+    validation,
+    candidateSemanticRevision: semantic.revision,
+    reportFingerprint: report.fingerprint,
+  };
+  const history: Specs.ChangeHistory = {
+    protocol: "spec-change/1",
+    basedOnRevision: before.revision,
+    batches: [{
+      id: `chg-${expectOk(hashChangeBatch(batchWithoutId), "incomplete migration batch")}`,
+      ...batchWithoutId,
+    }],
+  };
+  const materialized = expectOk(materializeSpecStorage({
+    before,
+    after: semantic,
+    history,
+    profileState,
+  }), "incomplete migration storage");
+  return rehashMutation({
+    semantic,
+    storage: materialized.storage,
+    policy,
+    profileState,
+    history,
+    revision: ZERO_SHA256,
+  });
+}
+
+function makeLegacyMigrationBaseline(
+  project: Protocol.ProjectContext,
+  baselineFingerprint = "a".repeat(64),
+): Specs.MutationSnapshot {
+  const newBaseline = makeMaterializedMutation(makeCompleteSnapshot(project, { kind: "baseline" }));
+  const baselineDraft = cloneFixture(newBaseline);
+  baselineDraft.storage.entries = baselineDraft.storage.entries.map((entry) =>
+    entry.key.role === "profile"
+      ? { path: entry.path, key: cloneFixture(entry.key), state: "absent" as const }
+      : entry);
+  baselineDraft.storage = rehashStorage(baselineDraft.storage);
+  baselineDraft.profileState = {
+    persisted: "legacy-v019",
+    view: "spec-evolution/1",
+    sourceFingerprint: "f".repeat(64),
+    transition: {
+      from: "legacy-v019",
+      to: "spec-evolution/1",
+      migrationRevision: baselineFingerprint,
+    },
+  };
+  return rehashMutation(baselineDraft);
+}
+
+function migrationSourceRef(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+): Specs.ChunkSourceRef {
+  const migration = snapshot.migration;
+  const chunk = migration?.sourceChunks.find((candidate) => candidate.id === id);
+  const document = migration?.sourceDocuments.find((candidate) => candidate.file === chunk?.file);
+  const range = document?.chunks.find((candidate) => candidate.id === id);
+  if (chunk === undefined || document === undefined || range === undefined) {
+    throw new Error(`migration source missing: ${id}`);
+  }
+  return {
+    file: chunk.file,
+    documentSha256: document.sha256,
+    range: cloneFixture(range),
+  };
+}
+
+function completeMigrationRetirementChanges(
+  snapshot: Specs.Snapshot,
+): Specs.ChangeSet {
+  const migration = snapshot.migration;
+  if (migration === undefined) throw new Error("migration fixture missing");
+  const source = migration.sourceChunks.find((chunk) => chunk.id === "[TDD]-legacy_source");
+  const artifact = migration.artifacts.find((item) => item.path === "src/legacy.ts");
+  const auxiliary = migration.auxiliaryFiles.find((item) => item.path === "legacy/old-note.md");
+  if (source === undefined || artifact === undefined || auxiliary === undefined) {
+    throw new Error("migration fixture sources missing");
+  }
+  return {
+    decisions: [{
+      id: source.id,
+      action: "delete",
+      before: migrationSourceRef(snapshot, source.id),
+      reason: "retire immutable legacy source-only TDD",
+    }],
+    graph: emptyGraphDelta(),
+    migration: {
+      protocol: "spec-migration/1",
+      chunks: [{
+        source_id: source.id,
+        before_hash: source.source.sha256,
+        action: "retire",
+        target_ids: [],
+        reason: "legacy source leaves active identity",
+      }],
+      artifacts: [{
+        source_path: artifact.path,
+        before_sha256: artifact.sha256,
+        action: "retire",
+        target_tdd_root: null,
+        reason: "legacy artifact is explicitly retired",
+      }],
+      auxiliary_files: [{
+        path: auxiliary.path,
+        before_sha256: auxiliary.sha256,
+        action: "keep",
+        reason: "unmanaged note remains preserved",
+      }],
+    },
+  };
+}
+
+interface MigrationDispositionUpdateOptions {
+  chunk?: {
+    action: "replace" | "retire";
+    targetIds: Protocol.ChunkId[];
+  };
+  artifact?: {
+    action: "reuse" | "regenerate" | "retire";
+    targetTddRoot: Protocol.ChunkId | null;
+  };
+  auxiliary?: {
+    action: "keep" | "archive";
+  };
+}
+
+function migrationDispositionUpdateChanges(
+  snapshot: Specs.Snapshot,
+  options: MigrationDispositionUpdateOptions = {},
+): Specs.ChangeSet {
+  const migration = snapshot.migration;
+  if (migration === undefined) throw new Error("migration fixture missing");
+  const source = migration.sourceChunks.find((chunk) => chunk.id === "[TDD]-legacy_source");
+  const artifact = migration.artifacts.find((item) => item.path === "src/legacy.ts");
+  const auxiliary = migration.auxiliaryFiles.find((item) => item.path === "legacy/old-note.md");
+  if (source === undefined || artifact === undefined || auxiliary === undefined) {
+    throw new Error("migration update fixture sources missing");
+  }
+  const chunk = options.chunk ?? { action: "retire" as const, targetIds: [] };
+  return {
+    decisions: [{
+      id: source.id,
+      action: "delete",
+      before: migrationSourceRef(snapshot, source.id),
+      reason: "new source-bound migration decision",
+    }],
+    graph: emptyGraphDelta(),
+    migration: {
+      protocol: "spec-migration/1",
+      chunks: [{
+        source_id: source.id,
+        before_hash: source.source.sha256,
+        action: chunk.action,
+        target_ids: [...chunk.targetIds],
+        reason: "replace the current cumulative source disposition",
+      }],
+      artifacts: options.artifact === undefined ? [] : [{
+        source_path: artifact.path,
+        before_sha256: artifact.sha256,
+        action: options.artifact.action,
+        target_tdd_root: options.artifact.targetTddRoot,
+        reason: "replace the current cumulative artifact disposition",
+      }],
+      auxiliary_files: options.auxiliary === undefined ? [] : [{
+        path: auxiliary.path,
+        before_sha256: auxiliary.sha256,
+        action: options.auxiliary.action,
+        reason: "replace the current cumulative auxiliary disposition",
+      }],
+    },
+  };
+}
+
+function proposeInitialMigrationRetirement(
+  before: Specs.MutationSnapshot,
+): Specs.Proposal {
+  const changes = completeMigrationRetirementChanges(before.semantic);
+  return expectOk(proposeSpecChange({
+    before,
+    changes,
+    validation: validationFor(before.semantic, "final", false, ["[TDD]-legacy_source"]),
+  }), "initial migration retirement");
+}
+
+function safeDiskPath(root: string, projectPath: Protocol.ProjectPath): string {
+  if (projectPath === "" || isAbsolute(projectPath) || projectPath.split("/").includes("..")) {
+    throw new Error(`unsafe project path: ${projectPath}`);
+  }
+  const target = resolve(root, ...projectPath.split("/"));
+  const fromRoot = relative(root, target);
+  if (fromRoot === ".." || fromRoot.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(fromRoot)) {
+    throw new Error(`path escapes fixture root: ${projectPath}`);
+  }
+  return target;
+}
+
+function seedStorage(root: string, storage: Specs.StorageSnapshot): void {
+  for (const entry of storage.entries) {
+    const path = safeDiskPath(root, entry.path);
+    if (entry.state === "absent") {
+      rmSync(path, { force: true });
+      continue;
+    }
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, entry.bytes);
+  }
+}
+
+function expectValidationIssue(snapshot: Specs.Snapshot, code: string): Protocol.CheckReport {
+  const result = expectOk(validateSpec({ snapshot, validation: validationFor(snapshot) }), `validate ${code}`);
+  expect(result.passed).toBe(false);
+  expect(result.issues.map((issue) => issue.code)).toContain(code);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// quality_doc_model_tests
+// ---------------------------------------------------------------------------
+
+describe("quality_doc_model_tests | fixture 与故障观察", () => {
+  it("完整 fixture 的每份原文、range 与 parser 独立重读完全一致", () => {
+    const snapshot = makeCompleteSnapshot();
+    expect(SpecsSnapshotSchema.parse(snapshot)).toEqual(snapshot);
+    for (const document of snapshot.documents) {
+      const parsed = expectOk(parseSpecDocument({
+        file: document.file,
+        version: document.version,
+        content: document.content,
+      }), document.file);
+      expect(parsed.document).toEqual(document);
+      const expected = snapshot.chunks
+        .filter((chunk) => chunk.file === document.file)
+        .map(({ id, title, content, summary, startLine, source }) => ({
+          id, title, content, summary, startLine, source,
+        }));
+      expect(parsed.chunks).toEqual(expected);
+    }
+  });
+
+  it("fixture 路径解析只允许显式 root 内有限相对路径", () => {
+    withTempDir((dir) => {
+      const first = safeDiskPath(dir, "project-docs/a.txt");
+      expect(first.startsWith(resolve(dir))).toBe(true);
+      expect(() => safeDiskPath(dir, "../escape.txt")).toThrow(/unsafe|escapes/);
+      expect(() => safeDiskPath(dir, "/absolute.txt")).toThrow(/unsafe|escapes/);
+      expect(existsSync(resolve(dir, "..", "escape.txt"))).toBe(false);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// unit_chunk_parser
+// ---------------------------------------------------------------------------
+
+describe("unit_chunk_parser | spec-evolution/1 原字节与接口投影", () => {
+  it("CRLF、Unicode、尾白与无末尾换行保持精确 UTF-8 range/hash", () => {
+    const prefix = [
+      "前言Ω",
+      "~~~~md",
+      "<!-- @id:[FSD]-fake -->",
+      "### 对外接口",
+      "~~~~",
+      "",
+    ].join("\r\n");
+    const raw = [
+      "<!-- @id:[FSD]-real -->",
+      "## 真实模块",
+      "<!-- @summary:  精确摘要  -->",
+      "### 对外接口 ###",
+      "接口Ω",
+      "### 后续",
+      "尾白  ",
+    ].join("\r\n");
+    const content = prefix + raw;
+    const parsed = expectOk(parseSpecDocument({
+      file: "fsd/[FSD]-real.md",
+      version: { kind: "version", id: "v0.3" },
+      content,
+    }), "parse exact raw");
+    expect(parsed.chunks).toHaveLength(1);
+    const chunk = at(parsed.chunks, 0, "parsed chunks");
+    expect(chunk.id).toBe("[FSD]-real");
+    expect(chunk.content).toBe(raw);
+    expect(chunk.title).toBe("真实模块");
+    expect(chunk.summary).toBe("精确摘要");
+    expect(chunk.source.sha256).toBe(rawSha256(raw));
+    expect(parsed.document.content).toBe(content);
+    expect(parsed.document.sha256).toBe(rawSha256(content));
+    expect(parsed.document.headerEndByte).toBe(Buffer.byteLength(prefix, "utf8"));
+    expect(parsed.document.chunks).toEqual([{
+      id: "[FSD]-real",
+      startByte: Buffer.byteLength(prefix, "utf8"),
+      endByte: Buffer.byteLength(content, "utf8"),
+      sha256: rawSha256(raw),
+    }]);
+  });
+
+  it.each([
+    {
+      label: "missing",
+      raw: "<!-- @id:[FSD]-one -->\n## One\n正文。\n",
+      state: "missing",
+      projected: undefined,
+    },
+    {
+      label: "empty",
+      raw: "<!-- @id:[FSD]-one -->\n## One\n### 对外接口\n \t\n",
+      state: "empty",
+      projected: "",
+    },
+    {
+      label: "present",
+      raw: "<!-- @id:[FSD]-one -->\n## One\n### 对外接口\nApiΩ\n#### 细节\n仍属接口\n### 后续\n停止\n",
+      state: "present",
+      projected: "ApiΩ\n#### 细节\n仍属接口\n",
+    },
+  ])("接口 $label 与完整 source 独立返回", ({ raw, state, projected }) => {
+    const built = makeDocumentFixture("fsd/[FSD]-one.md", { kind: "baseline" }, [{
+      id: "[FSD]-one",
+      layer: "fsd",
+      role: "root",
+      containingChunk: null,
+      title: "One",
+      raw,
+    }]);
+    const snapshot = rehashSnapshot({
+      profile: "spec-evolution/1",
+      project: { cwd: "C:/one", docsRoot: "C:/one/docs", metaRoot: "C:/one/meta" },
+      version: { kind: "baseline" },
+      revision: ZERO_SHA256,
+      chunks: built.chunks,
+      edges: [],
+      documents: [built.document],
+      artifacts: [],
+      testCoverage: [],
+      interfaceExports: [],
+      dependencyUses: [],
+      retiring: [],
+    });
+    const result = expectOk(readChunk({
+      snapshot,
+      chunk: "[FSD]-one",
+      projection: "public-interface",
+    }), `read ${state}`);
+    expect(result.state).toBe(state);
+    expect(result.source.sha256).toBe(rawSha256(raw));
+    if (result.state === "present") expect(result.content).toBe(projected);
+    if (result.state === "empty") expect(result.content).toBe("");
+    if (result.state === "missing") expect(result).not.toHaveProperty("content");
+  });
+
+  it("较长围栏、波浪围栏、缩进代码与引用中的伪标记/标题均不生效", () => {
+    const content = [
+      "````markdown",
+      "<!-- @id:[FSD]-fenced -->",
+      "### 对外接口",
+      "```",
+      "````",
+      "~~~~",
+      "<!-- @id:[FSD]-tilde -->",
+      "~~~~",
+      "    <!-- @id:[FSD]-indented -->",
+      "> <!-- @id:[FSD]-quoted -->",
+      "<!-- @id:[FSD]-real -->",
+      "## Real",
+      "### 对外接口",
+      "Api",
+      "",
+    ].join("\n");
+    const parsed = expectOk(parseSpecDocument({
+      file: "fsd/[FSD]-real.md",
+      version: { kind: "baseline" },
+      content,
+    }), "fence parser");
+    expect(parsed.chunks.map((chunk) => chunk.id)).toEqual(["[FSD]-real"]);
+  });
+
+  it("重复真实接口标题和不成对 surrogate 明确拒绝", () => {
+    const duplicate = parseSpecDocument({
+      file: "fsd/[FSD]-dup.md",
+      version: { kind: "baseline" },
+      content: [
+        "<!-- @id:[FSD]-dup -->",
+        "## Dup",
+        "### 对外接口",
+        "A",
+        "### 对外接口 ###",
+        "B",
+        "",
+      ].join("\n"),
+    });
+    expect(expectFailure(duplicate, "duplicate interface").code).toBe("SPEC_INVALID");
+    const invalidUtf16 = parseSpecDocument({
+      file: "fsd/[FSD]-bad.md",
+      version: { kind: "baseline" },
+      content: "<!-- @id:[FSD]-bad -->\n## Bad\n\ud800",
+    });
+    const failure = expectFailure(invalidUtf16, "unpaired surrogate");
+    expect(failure.code).toBe("SPEC_INVALID");
+    expect(failure.details?.issues[0]?.code).toBe("SPEC_UTF8_INVALID");
+  });
+
+  it("readChunk 对篡改 document/range/source 不回退为看似正常内容", () => {
+    const snapshot = makeCompleteSnapshot();
+    const damaged = cloneFixture(snapshot);
+    const document = damaged.documents.find((candidate) => candidate.file === "fsd/[FSD]-product.md")!;
+    document.sha256 = "f".repeat(64);
+    const result = readChunk({
+      snapshot: damaged,
+      chunk: "[FSD]-product:storage",
+      projection: "full",
+    });
+    const failure = expectFailure(result, "damaged document");
+    expect(failure.code).toBe("SOURCE_INVALID");
+    expect(failure.details?.issues.map((issue) => issue.code)).toContain("DOCUMENT_IDENTITY_MISMATCH");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// unit_schemas
+// ---------------------------------------------------------------------------
+
+describe("unit_schemas | 严格 Specs schema 与共享 hash/storage", () => {
+  it("type namespace 的全部具名 runtime schema 与共享函数真实导出", () => {
+    const names = [
+      "SpecsSemanticRevisionSchema", "SpecsStorageFingerprintSchema", "SpecsMutationRevisionSchema",
+      "SpecsHistoryFingerprintSchema", "SpecsReportFingerprintSchema", "SpecsEvidenceFingerprintSchema",
+      "SpecsBaselineRecordSchema", "SpecsBaselineIndexSchema", "SpecsStoredGraphSchema",
+      "SpecsChunkSchema", "SpecsEdgeSchema", "SpecsArtifactBindingSchema", "SpecsTestCoverageSchema",
+      "SpecsChunkRangeSchema", "SpecsDocumentSnapshotSchema", "SpecsChunkSourceRefSchema",
+      "SpecsPlacementSchema", "SpecsNodeFactSchema", "SpecsDecisionSchema", "SpecsGraphDeltaSchema",
+      "SpecsChangeSetSchema", "SpecsRetiringSliceSchema", "SpecsSnapshotSchema", "SpecsChunkTextSchema",
+      "SpecsInterfaceTextSchema", "SpecsParseSpecDocumentInputSchema", "SpecsReadChunkInputSchema",
+      "SpecsValidationPolicySchema", "SpecsValidationInputSchema", "SpecsChangeBatchSchema",
+      "SpecsChangeHistorySchema", "SpecsStorageRoleSchema", "SpecsStorageKeySchema",
+      "SpecsStorageEntrySchema", "SpecsLayoutViewSchema", "SpecsStorageSnapshotSchema",
+      "SpecsProfileStateSchema", "SpecsMutationSnapshotSchema", "SpecsEvidenceCheckSchema",
+      "SpecsVerifiedEvidenceSnapshotSchema", "SpecsConfirmationSchema", "SpecsRestoreScopeSchema",
+      "SpecsRestorePlanSchema", "SpecsProposalSchema", "SpecsTestTargetSchema", "SpecsTestScopeSchema",
+      "SpecsArtifactResolutionSchema", "SpecsParsedSpecChunkSchema", "SpecsParsedSpecDocumentSchema",
+      "VersionLifecycleProjectionSchema", "SpecEvolutionVersionMetaSchema",
+      "hashSnapshot", "hashStorage", "hashMutation", "hashChangeBatch", "hashHistory",
+      "hashReport", "hashEvidence", "materializeSpecStorage",
+    ];
+    for (const name of names) expect(docModelSchemas, name).toHaveProperty(name);
+  });
+
+  it("migration restore correlation 与既有 receipt/reuse effects 经实际 storage codec 往返不丢字段或改写状态", () => {
+    withTempDir((dir) => {
+      const project: Protocol.ProjectContext = {
+        cwd: dir, docsRoot: join(dir, "project-docs", "docs"), metaRoot: join(dir, "project-docs", ".meta"),
+      };
+      const receipt: MigrationAuthorizedEffect = {
+        mutationId: "old-receipt-request", kind: "receipt", before: "1".repeat(64), after: "2".repeat(64), paths: ["src/legacy.ts"],
+      };
+      const reuse: MigrationAuthorizedEffect = {
+        mutationId: "old-reuse-request", kind: "reuse", before: "2".repeat(64), after: "3".repeat(64), paths: ["src/other.ts"],
+      };
+      const restore: MigrationAuthorizedEffect = {
+        mutationId: "restore-frozen-preview-correlation", kind: "restore", before: "3".repeat(64), after: "4".repeat(64), paths: ["src/legacy.ts"],
+      };
+      const before = makeIncompleteMigrationWorking(project, {
+        artifactState: { status: "pending", evidenceId: null }, authorizedEffects: [receipt, reuse],
+      });
+      const original = cloneFixture(before);
+      const semantic = cloneFixture(before.semantic);
+      semantic.migration!.authorizedEffects = [receipt, restore, reuse];
+      const materialized = rematerializeMutation(before, semantic);
+      seedStorage(dir, materialized.storage);
+      const migrationPath = materialized.storage.layout.view.migrationPath!;
+      const entry = materialized.storage.entries.find((item) => item.path === migrationPath)!;
+      if (entry.state !== "loaded") throw new Error("migration codec did not produce loaded bytes");
+      const bytes = readFileSync(safeDiskPath(dir, migrationPath));
+      expect(rawSha256(bytes)).toBe(entry.sha256);
+      expect(bytes.toString("utf8").endsWith("\n")).toBe(true);
+      const envelope = parseYaml(bytes.toString("utf8")) as { schema: string; state: unknown };
+      expect(envelope.schema).toBe("spec-migration/1");
+      const parsed = SpecsSnapshotSchema.parse({ ...materialized.semantic, migration: envelope.state });
+      expect(parsed).toEqual(materialized.semantic);
+      expect(parsed.migration?.authorizedEffects).toEqual([receipt, restore, reuse]);
+      expect(parsed.migration?.artifactStates).toEqual(before.semantic.migration?.artifactStates);
+      expect(parsed.migration?.artifactStates[0]).toMatchObject({ status: "pending", evidenceId: null });
+      expect(parsed.migration?.baselineFingerprint).toBe(before.semantic.migration?.baselineFingerprint);
+      expect(parsed.migration?.dispositions).toEqual(before.semantic.migration?.dispositions);
+      expect(expectOk(materializeSpecStorage({
+        before: materialized, after: parsed, history: materialized.history, profileState: materialized.profileState,
+      }), "revalidate round-tripped migration codec").writes.changes).toEqual([]);
+      expect(before).toEqual(original);
+    });
+  });
+
+  it.each([
+    { label: "unknown kind", patch: { kind: "restored" }, field: "kind" },
+    { label: "invented verification field", patch: { verified: true }, field: "verified" },
+    { label: "invalid paths type", patch: { paths: "src/legacy.ts" }, field: "paths" },
+  ])("migration restore effect 严格拒绝 $label 并定位实际字段", ({ patch, field }) => {
+    const fixture = makeIncompleteMigrationWorking({
+      cwd: "D:/restore-schema", docsRoot: "D:/restore-schema/project-docs/docs", metaRoot: "D:/restore-schema/project-docs/.meta",
+    }, {
+      artifactState: { status: "pending", evidenceId: null },
+      authorizedEffects: [{
+        mutationId: "restore-preview-correlation", kind: "restore", before: "1".repeat(64), after: "2".repeat(64), paths: ["src/legacy.ts"],
+      }],
+    });
+    const original = cloneFixture(fixture.semantic);
+    const damaged = cloneFixture(fixture.semantic);
+    const effect = damaged.migration!.authorizedEffects[0]!;
+    const result = SpecsSnapshotSchema.safeParse({
+      ...damaged, migration: { ...damaged.migration!, authorizedEffects: [{ ...effect, ...patch }] },
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(unknownFieldPaths(result.error)).toContain(`migration.authorizedEffects.0.${field}`);
+    expect(fixture.semantic).toEqual(original);
+  });
+
+  it("embedded WriteSet 接受 directoryMode/afterMode 的 0 与 0777 边界", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const changes = completeChangeSet(snapshot);
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(
+        snapshot,
+        "final",
+        false,
+        changes.decisions.map((decision) => decision.id),
+      ),
+    }), "proposal mode schema fixture");
+
+    for (const mode of [0, 0o777]) {
+      const candidate = cloneFixture(proposal);
+      candidate.writes = {
+        scope: { root: "D:/schema-write-set", directoryMode: mode },
+        changes: [{
+          path: "nested/output.bin",
+          before: { state: "absent" },
+          action: "write",
+          bytes: new Uint8Array([0, 1, 255]),
+          afterMode: mode,
+        }],
+      };
+      const parsed = SpecsProposalSchema.parse(candidate);
+      expect(parsed.writes.scope.directoryMode).toBe(mode);
+      expect(parsed.writes.changes[0]).toMatchObject({ action: "write", afterMode: mode });
+    }
+  });
+
+  it("embedded WriteSet 拒绝非法 mode、delete 分支字段与未知字段", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const changes = completeChangeSet(snapshot);
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(
+        snapshot,
+        "final",
+        false,
+        changes.decisions.map((decision) => decision.id),
+      ),
+    }), "proposal invalid mode fixture");
+    const writeSet = (directoryMode: unknown, afterMode: unknown): unknown => ({
+      ...cloneFixture(proposal),
+      writes: {
+        scope: { root: "D:/schema-write-set", directoryMode },
+        changes: [{
+          path: "nested/output.bin",
+          before: { state: "absent" },
+          action: "write",
+          bytes: new Uint8Array([1]),
+          afterMode,
+        }],
+      },
+    });
+    for (const mode of [-1, 0o1000, 1.5]) {
+      expect(SpecsProposalSchema.safeParse(writeSet(mode, 0)).success).toBe(false);
+      expect(SpecsProposalSchema.safeParse(writeSet(0, mode)).success).toBe(false);
+    }
+
+    for (const writes of [
+      {
+        scope: { root: "D:/schema-write-set" },
+        changes: [{
+          path: "nested/output.bin",
+          before: { state: "loaded", sha256: "a".repeat(64) },
+          action: "delete",
+          afterMode: 0o600,
+        }],
+      },
+      {
+        scope: { root: "D:/schema-write-set", __drift: true },
+        changes: [],
+      },
+      {
+        scope: { root: "D:/schema-write-set" },
+        changes: [{
+          path: "nested/output.bin",
+          before: { state: "absent" },
+          action: "write",
+          bytes: new Uint8Array([1]),
+          __drift: true,
+        }],
+      },
+    ]) {
+      expect(SpecsProposalSchema.safeParse({ ...cloneFixture(proposal), writes }).success)
+        .toBe(false);
+    }
+  });
+
+  it("VersionMeta.lifecycle 严格持久化并保留历史顺序，checkpoints 可只含 prd/fsd/tdd 子集", () => {
+    const lifecycle = {
+      protocol: "spec-lifecycle/1" as const,
+      mutationRevision: "a".repeat(64),
+      committedBatchIds: ["chg-prd-1", "chg-fsd-1"],
+      invalidatedBatchIds: ["chg-old-prd"],
+      startCheckpoint: "b".repeat(64),
+      checkpoints: {
+        prd: "c".repeat(64),
+        tdd: "d".repeat(64),
+      },
+    };
+    expect(VersionLifecycleProjectionSchema.parse(lifecycle)).toEqual(lifecycle);
+    const parsed = VersionMetaSchema.parse({ ...MIN_VERSION_META, lifecycle });
+    expect(parsed.lifecycle).toEqual(lifecycle);
+    expect(parsed.lifecycle?.committedBatchIds).toEqual(["chg-prd-1", "chg-fsd-1"]);
+    expect(VersionLifecycleProjectionSchema.parse({ ...lifecycle, checkpoints: {} }).checkpoints)
+      .toEqual({});
+    withTempDir((dir) => {
+      const path = join(dir, "version-with-lifecycle.yaml");
+      writeFileSync(path, dumpModel(parsed), "utf8");
+      expect(loadModel(path, VersionMetaSchema)).toEqual(parsed);
+    });
+  });
+
+  it("legacy VersionMeta 缺 lifecycle 时保持 absent；schema 不伪造外部 profile 判定", () => {
+    const legacy = VersionMetaSchema.parse(MIN_VERSION_META);
+    expect(legacy).not.toHaveProperty("lifecycle");
+
+    const lifecycle = {
+      protocol: "spec-lifecycle/1" as const,
+      mutationRevision: "1".repeat(64),
+      committedBatchIds: [],
+      invalidatedBatchIds: [],
+      startCheckpoint: "2".repeat(64),
+      checkpoints: {},
+    };
+    const structurallyValid = VersionMetaSchema.parse({ ...MIN_VERSION_META, lifecycle });
+    expect(structurallyValid.lifecycle).toEqual(lifecycle);
+    expect(structurallyValid).not.toHaveProperty("profile");
+    expect(VersionMetaSchema.safeParse({
+      ...MIN_VERSION_META,
+      lifecycle,
+      profile: "spec-evolution/1",
+    }).success).toBe(false);
+  });
+
+  it.each([
+    {
+      label: "committed 重复 batch ID",
+      path: "lifecycle.committedBatchIds.1",
+      mutate(value: Record<string, unknown>) {
+        value["committedBatchIds"] = ["chg-a", "chg-a"];
+      },
+    },
+    {
+      label: "invalidated 重复 batch ID",
+      path: "lifecycle.invalidatedBatchIds.1",
+      mutate(value: Record<string, unknown>) {
+        value["invalidatedBatchIds"] = ["chg-z", "chg-z"];
+      },
+    },
+    {
+      label: "committed/invalidated 交集",
+      path: "lifecycle.invalidatedBatchIds.0",
+      mutate(value: Record<string, unknown>) {
+        value["committedBatchIds"] = ["chg-same"];
+        value["invalidatedBatchIds"] = ["chg-same"];
+      },
+    },
+    {
+      label: "空 batch ID",
+      path: "lifecycle.committedBatchIds.0",
+      mutate(value: Record<string, unknown>) {
+        value["committedBatchIds"] = [""];
+      },
+    },
+    {
+      label: "mutationRevision 非小写 SHA256",
+      path: "lifecycle.mutationRevision",
+      mutate(value: Record<string, unknown>) {
+        value["mutationRevision"] = "A".repeat(64);
+      },
+    },
+    {
+      label: "startCheckpoint 长度错误",
+      path: "lifecycle.startCheckpoint",
+      mutate(value: Record<string, unknown>) {
+        value["startCheckpoint"] = "b".repeat(63);
+      },
+    },
+    {
+      label: "checkpoint hash 错误",
+      path: "lifecycle.checkpoints.prd",
+      mutate(value: Record<string, unknown>) {
+        value["checkpoints"] = { prd: "not-a-sha256" };
+      },
+    },
+    {
+      label: "checkpoint 非法 codegen key",
+      path: "lifecycle.checkpoints.codegen",
+      mutate(value: Record<string, unknown>) {
+        value["checkpoints"] = { codegen: "c".repeat(64) };
+      },
+    },
+    {
+      label: "lifecycle 未知字段",
+      path: "lifecycle.request",
+      mutate(value: Record<string, unknown>) {
+        value["request"] = "不得进入版本头";
+      },
+    },
+    {
+      label: "lifecycle 缺完整字段",
+      path: "lifecycle.checkpoints",
+      mutate(value: Record<string, unknown>) {
+        delete value["checkpoints"];
+      },
+    },
+  ])("VersionMeta.lifecycle 拒绝 $label", ({ path, mutate }) => {
+    const lifecycle: Record<string, unknown> = {
+      protocol: "spec-lifecycle/1",
+      mutationRevision: "a".repeat(64),
+      committedBatchIds: ["chg-a"],
+      invalidatedBatchIds: ["chg-z"],
+      startCheckpoint: "b".repeat(64),
+      checkpoints: { fsd: "c".repeat(64) },
+    };
+    mutate(lifecycle);
+    const result = VersionMetaSchema.safeParse({ ...MIN_VERSION_META, lifecycle });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(unknownFieldPaths(result.error)).toContain(path);
+  });
+
+  it("未知/undefined/稀疏/循环/非有限/symbol/getter/proxy 全部拒绝且 getter 零执行", () => {
+    const snapshot = makeCompleteSnapshot();
+    const chunk = cloneFixture(snapshot.chunks[0]!);
+    expect(SpecsChunkSchema.safeParse({ ...chunk, unknown: true }).success).toBe(false);
+    expect(SpecsChunkSchema.safeParse({ ...chunk, title: undefined }).success).toBe(false);
+    expect(SpecsBaselineRecordSchema.safeParse({
+      id: "x", file: "prd/x.md", heading: "x", level: Number.POSITIVE_INFINITY,
+      summary: null, metadata: {},
+    }).success).toBe(false);
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic["self"] = cyclic;
+    expect(SpecsBaselineRecordSchema.safeParse({
+      id: "x", file: "prd/x.md", heading: "x", level: 1, summary: null, metadata: cyclic,
+    }).success).toBe(false);
+
+    const sparse = cloneFixture(snapshot);
+    const sparseChunks = new Array<Specs.Chunk>(1);
+    sparse.chunks = sparseChunks;
+    expect(SpecsSnapshotSchema.safeParse(sparse).success).toBe(false);
+
+    const withSymbol = cloneFixture(chunk) as Specs.Chunk & { [key: symbol]: boolean };
+    withSymbol[Symbol("hidden")] = true;
+    expect(SpecsChunkSchema.safeParse(withSymbol).success).toBe(false);
+
+    let getterCalls = 0;
+    const withGetter = { ...chunk } as Record<string, unknown>;
+    Object.defineProperty(withGetter, "title", {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return "executed";
+      },
+    });
+    expect(SpecsChunkSchema.safeParse(withGetter).success).toBe(false);
+    expect(getterCalls).toBe(0);
+    expect(SpecsChunkSchema.safeParse(new Proxy(chunk, {})).success).toBe(false);
+  });
+
+  it("实际 NUL 域前缀与 bytes 描述符固定向量稳定", () => {
+    expect(expectOk(hashHistory(null), "hashHistory null")).toBe(
+      "b4e76fae1e37db364cad047044eed3a6e222ab0dcd4f585a2c860f09f796ca17",
+    );
+    const bytes = new Uint8Array([0, 255]);
+    const storage: Omit<Specs.StorageSnapshot, "fingerprint"> = {
+      protocol: "spec-storage/1",
+      project: { cwd: "C:/ignored", docsRoot: "C:/ignored/docs", metaRoot: "C:/ignored/meta" },
+      layout: {
+        view: {
+          version: { kind: "baseline" },
+          documentsRoot: "d",
+          graphPath: "g",
+          indexPath: "i",
+          historyPath: null,
+          migrationPath: null,
+          retiringPath: "r",
+        },
+        profilePath: "p",
+      },
+      completeRoots: [],
+      entries: [{
+        path: "p",
+        key: { role: "auxiliary", version: null, file: null },
+        state: "loaded",
+        sha256: "06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8",
+        bytes,
+      }],
+    };
+    expect(expectOk(hashStorage(storage), "hashStorage bytes vector")).toBe(
+      "357fbd0b8a9b66f59441e5c7894b2955de5cc728ebf0cd812150a51ac4fd410e",
+    );
+  });
+
+  it("set-like 集合与绝对项目路径不影响 semantic hash，decision 顺序仍影响 change hash", () => {
+    const snapshot = makeCompleteSnapshot();
+    const { revision: _revision, ...base } = snapshot;
+    const shuffled = cloneFixture(base);
+    shuffled.project = { cwd: "Z:/other", docsRoot: "Z:/other/docs", metaRoot: "Z:/other/meta" };
+    shuffled.chunks.reverse();
+    shuffled.documents.reverse();
+    shuffled.edges.reverse();
+    shuffled.artifacts.reverse();
+    shuffled.testCoverage.reverse();
+    shuffled.dependencyUses.reverse();
+    expect(expectOk(hashSnapshot(base), "base semantic hash")).toBe(
+      expectOk(hashSnapshot(shuffled), "shuffled semantic hash"),
+    );
+
+    const decisions: Specs.Decision[] = [
+      { id: "[TDD]-model", action: "keep", before: sourceRef(snapshot, "[TDD]-model"), reason: "keep model" },
+      { id: "[TDD]-storage", action: "keep", before: sourceRef(snapshot, "[TDD]-storage"), reason: "keep storage" },
+    ];
+    const common = {
+      baseRevision: "2".repeat(64),
+      validation: validationFor(snapshot),
+      candidateSemanticRevision: snapshot.revision,
+      reportFingerprint: "3".repeat(64),
+    };
+    const first = expectOk(hashChangeBatch({
+      ...common,
+      changes: { decisions, graph: emptyGraphDelta() },
+    }), "ordered decisions");
+    const second = expectOk(hashChangeBatch({
+      ...common,
+      changes: { decisions: [...decisions].reverse(), graph: emptyGraphDelta() },
+    }), "reversed decisions");
+    expect(first).not.toBe(second);
+  });
+
+  it("report/evidence 对规定集合稳定排序，同时拒绝重复身份", () => {
+    const snapshot = makeCompleteSnapshot();
+    const validation = validationFor(snapshot);
+    const issues: Protocol.Issue[] = [
+      { code: "B", message: "b", severity: "warning", chunk: "z" },
+      { code: "A", message: "a", severity: "block", chunk: "a" },
+    ];
+    expect(expectOk(hashReport({ candidateRevision: snapshot.revision, validation, issues }), "report one")).toBe(
+      expectOk(hashReport({ candidateRevision: snapshot.revision, validation, issues: [...issues].reverse() }), "report two"),
+    );
+    const evidenceBase = {
+      protocol: "spec-evidence/1" as const,
+      semanticRevision: snapshot.revision,
+      policyFingerprint: validation.policy.fingerprint,
+    };
+    const checks: Specs.EvidenceCheck[] = [
+      {
+        id: "b", kind: "acceptance", subjects: ["b", "a"], targets: ["z", "a"], runId: "run-b",
+        status: "valid", recordFingerprint: "4".repeat(64), sourceFingerprint: "5".repeat(64),
+        checkFingerprint: "6".repeat(64),
+      },
+      {
+        id: "a", kind: "review", subjects: ["x"], targets: ["y"], runId: null,
+        status: "valid", recordFingerprint: "7".repeat(64), sourceFingerprint: "8".repeat(64),
+        checkFingerprint: "9".repeat(64),
+      },
+    ];
+    expect(expectOk(hashEvidence({ ...evidenceBase, checks }), "evidence one")).toBe(
+      expectOk(hashEvidence({ ...evidenceBase, checks: [...checks].reverse() }), "evidence two"),
+    );
+    const duplicate = hashEvidence({
+      ...evidenceBase,
+      checks: [{ ...checks[0]!, subjects: ["a", "a"] }],
+    });
+    expect(expectFailure(duplicate, "duplicate evidence subject").code).toBe("SOURCE_INVALID");
+  });
+
+  it("完整 storage 前态无操作零写入、保留未知 auxiliary，缺 root/meta 明确失败", () => {
+    const snapshot = makeCompleteSnapshot();
+    const mutation = makeMaterializedMutation(snapshot);
+    const noOp = expectOk(materializeSpecStorage({
+      before: mutation,
+      after: snapshot,
+      history: null,
+      profileState: mutation.profileState,
+    }), "no-op materialization");
+    expect(noOp.writes.changes).toEqual([]);
+    expect(noOp.storage.fingerprint).toBe(mutation.storage.fingerprint);
+    const auxiliary = noOp.storage.entries.find((entry) => entry.path === "project-docs/notes/keep.txt");
+    expect(auxiliary?.state).toBe("loaded");
+
+    const missingRoot = rehashMutation({
+      ...cloneFixture(mutation),
+      storage: rehashStorage({ ...cloneFixture(mutation.storage), completeRoots: [] }),
+      revision: ZERO_SHA256,
+    });
+    expect(expectFailure(materializeSpecStorage({
+      before: missingRoot,
+      after: snapshot,
+      history: null,
+      profileState: missingRoot.profileState,
+    }), "missing complete root").code).toBe("SOURCE_MISSING");
+
+    const damagedStorage = cloneFixture(mutation.storage);
+    damagedStorage.entries = damagedStorage.entries.filter((entry) => entry.key.role !== "index");
+    const missingMeta = rehashMutation({
+      ...cloneFixture(mutation),
+      storage: rehashStorage(damagedStorage),
+      revision: ZERO_SHA256,
+    });
+    expect(expectFailure(materializeSpecStorage({
+      before: missingMeta,
+      after: snapshot,
+      history: null,
+      profileState: missingMeta.profileState,
+    }), "missing index prestate").code).toBe("SOURCE_MISSING");
+  });
+
+  it("相同 semantic 与不同真实 raw storage 产生不同 storage/mutation 身份", () => {
+    const snapshot = makeCompleteSnapshot();
+    const first = makeMaterializedMutation(snapshot, "aux-a\n");
+    const second = makeMaterializedMutation(snapshot, "aux-b\n");
+    expect(first.semantic.revision).toBe(second.semantic.revision);
+    expect(first.storage.fingerprint).not.toBe(second.storage.fingerprint);
+    expect(first.revision).not.toBe(second.revision);
+  });
+
+  it("数字样式 metadata 键按字符串身份完整保留，不执行或丢弃", () => {
+    const parsed = SpecsBaselineRecordSchema.parse({
+      id: "record",
+      file: "prd/record.md",
+      heading: "Record",
+      level: 1,
+      summary: null,
+      metadata: { "10": "ten", "2": "two", alpha: true },
+    });
+    expect(parsed.metadata).toEqual({ "2": "two", "10": "ten", alpha: true });
+  });
+
+  it("新 Specs VersionRef 只接受 v<major>.<minor>，SpecFile 拒绝 alias/遍历/缺后缀", () => {
+    const parseInput = docModelSchemas.SpecsParseSpecDocumentInputSchema;
+    expect(parseInput.safeParse({
+      file: "fsd/[FSD]-valid.md",
+      version: { kind: "version", id: "v0.21" },
+      content: "",
+    }).success).toBe(true);
+    for (const id of ["v-test", "v01.2", "v1", "1.2", "v1.-1", "v1.2.3"]) {
+      expect(parseInput.safeParse({
+        file: "fsd/[FSD]-valid.md",
+        version: { kind: "version", id },
+        content: "",
+      }).success, id).toBe(false);
+    }
+    for (const file of [
+      "../fsd/[FSD]-escape.md",
+      "fsd/../[FSD]-escape.md",
+      "/fsd/[FSD]-absolute.md",
+      "fsd\\[FSD]-windows.md",
+      "fsd/[FSD]-missing_suffix",
+      "docs/[FSD]-wrong_layer.md",
+    ]) {
+      expect(parseInput.safeParse({
+        file,
+        version: { kind: "baseline" },
+        content: "",
+      }).success, file).toBe(false);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// unit_model_validator
+// ---------------------------------------------------------------------------
+
+describe("unit_model_validator | 完整图与严格结构门禁", () => {
+  it("递归模块、真实 TEST、唯一制品、接口依赖的完整正例 final 零 issue", () => {
+    const snapshot = makeCompleteSnapshot();
+    const report = expectOk(validateSpec({ snapshot, validation: validationFor(snapshot) }), "complete graph");
+    expect(report.passed).toBe(true);
+    expect(report.issues).toEqual([]);
+    expect(report.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("初始化空 prestate 可作为存储输入，但 fsd/tdd/final candidate 不得冒充有效规格", () => {
+    const complete = makeCompleteSnapshot();
+    const empty = rehashSnapshot({
+      ...cloneFixture(complete),
+      chunks: [], edges: [], documents: [], artifacts: [], testCoverage: [],
+      interfaceExports: [], dependencyUses: [], retiring: [], revision: ZERO_SHA256,
+    });
+    for (const stage of ["fsd", "tdd", "final"] as const) {
+      const report = expectOk(validateSpec({
+        snapshot: empty,
+        validation: validationFor(empty, stage, stage !== "final", []),
+      }), `empty ${stage}`);
+      expect(report.passed, stage).toBe(false);
+      expect(report.issues.map((issue) => issue.code), stage).toContain("PRD_NOT_UNIQUE");
+    }
+  });
+
+  it.each([
+    {
+      label: "幽灵端点",
+      code: "MISSING_ENDPOINT",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges.push({ src: "[FSD]-product-model:worker", dst: "[TDD]-ghost", rel: "details" });
+      },
+    },
+    {
+      label: "第二根 FSD",
+      code: "ROOT_FSD_NOT_UNIQUE",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges.push({ src: "[PRD]-product", dst: "[FSD]-product-model", rel: "derives" });
+      },
+    },
+    {
+      label: "TDD 跨 FSD 多父",
+      code: "STRUCTURE_INVALID",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges.push({ src: "[FSD]-product:model", dst: "[TDD]-model", rel: "details" });
+      },
+    },
+    {
+      label: "制品路径撞车",
+      code: "TARGET_NOT_UNIQUE",
+      mutate(snapshot: Specs.Snapshot) {
+        const binding = snapshot.artifacts.find((item) => item.owner === "[TDD]-storage")!;
+        binding.target = "src/model.ts";
+      },
+    },
+    {
+      label: "结构断链孤儿",
+      code: "ORPHAN_CHUNK",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges = snapshot.edges.filter((edge) => edge.rel !== "derives");
+      },
+    },
+    {
+      label: "跨层 depends_on",
+      code: "DEPENDENCY_INVALID",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges.push({ src: "[FSD]-product:model", dst: "[TDD]-storage", rel: "depends_on" });
+      },
+    },
+    {
+      label: "依赖环",
+      code: "DEPENDENCY_CYCLE",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges.push({ src: "[FSD]-product:storage", dst: "[FSD]-product:model", rel: "depends_on" });
+        snapshot.dependencyUses.push({
+          consumer: "[FSD]-product:storage", provider: "[FSD]-product:model", symbols: ["ModelApi"],
+          boundaryConsumer: "[FSD]-product:storage", boundaryProvider: "[FSD]-product:model",
+        });
+      },
+    },
+    {
+      label: "结构树成环",
+      code: "SPEC_CYCLE",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges.push({
+          src: "[FSD]-product-model:worker",
+          dst: "[FSD]-product",
+          rel: "decomposes",
+        });
+      },
+    },
+    {
+      label: "非叶普通职责直接 details",
+      code: "FSD_CHILD_MODE_INVALID",
+      mutate(snapshot: Specs.Snapshot) {
+        snapshot.edges.push({ src: "[FSD]-product:model", dst: "[TDD]-model", rel: "details" });
+      },
+    },
+  ])("$label 返回 $code 且不是 schema 假失败", ({ code, mutate }) => {
+    const snapshot = cloneFixture(makeCompleteSnapshot());
+    mutate(snapshot);
+    expectValidationIssue(rehashSnapshot(snapshot), code);
+  });
+
+  it("非叶父 TEST 直接 details 测试 TDD 是明确正例，普通职责仍全部 decomposes", () => {
+    const snapshot = makeCompleteSnapshot();
+    const parentTestEdge = snapshot.edges.find((edge) => edge.src === "[FSD]-product:TEST");
+    expect(parentTestEdge).toEqual({
+      src: "[FSD]-product:TEST", dst: "[TDD]-product_module_tests", rel: "details",
+    });
+    const report = expectOk(validateSpec({ snapshot, validation: validationFor(snapshot) }), "non-leaf TEST exception");
+    expect(report.passed).toBe(true);
+  });
+
+  it("新 profile 文件名与真实根不一致、依赖提供方空接口分别阻断", () => {
+    const snapshot = makeCompleteSnapshot();
+    const moved = rebuildFile(
+      snapshot,
+      "fsd/[FSD]-product.md",
+      fileInputs(snapshot, "fsd/[FSD]-product.md"),
+      "fsd/[FSD]-wrong.md",
+    );
+    expectValidationIssue(moved, "NAMING_INVALID");
+
+    const emptyProvider = replaceChunkRaw(snapshot, "[FSD]-product:storage", [
+      "<!-- @id:[FSD]-product:storage -->",
+      "## Storage boundary",
+      "### 对外接口",
+      "",
+    ].join("\n"));
+    expectValidationIssue(emptyProvider, "INTERFACE_MISSING");
+  });
+
+  it.each(["derives", "decomposes", "details", "depends_on"])(
+    "已存储新 profile 正文中的真实 YAML %s 关系声明阻断",
+    (relation) => {
+      const snapshot = makeCompleteSnapshot();
+      const contaminated = replaceChunkRaw(snapshot, "[TDD]-storage", [
+        "<!-- @id:[TDD]-storage -->",
+        "## Storage file",
+        "```yaml",
+        `${relation}:`,
+        "  - src: a",
+        "    dst: b",
+        "```",
+        "",
+      ].join("\n"));
+      expectValidationIssue(contaminated, "MARKDOWN_CONTAINS_RELATION");
+    },
+  );
+
+  it("真实 @ref/@extract 阻断，普通 prose、inline code 与非 YAML fenced 示例不误判", () => {
+    for (const marker of ["ref", "extract"] as const) {
+      const snapshot = makeCompleteSnapshot();
+      const contaminated = replaceChunkRaw(snapshot, "[TDD]-storage", [
+        "<!-- @id:[TDD]-storage -->",
+        "## Storage file",
+        `<!-- @${marker}:fsd/[FSD]-product#[FSD]-product:storage -->`,
+        "",
+      ].join("\n"));
+      expectValidationIssue(contaminated, "MARKDOWN_CONTAINS_RELATION");
+    }
+    const harmless = [
+      "<!-- @id:[TDD]-storage -->",
+      "## Storage file",
+      "正文讨论 depends_on 这个词，但没有关系实例。",
+      "`<!-- @ref:example -->`",
+      "```text",
+      "derives:",
+      "  - src: example",
+      "```",
+      "",
+    ].join("\n");
+    const safe = replaceChunkRaw(makeCompleteSnapshot(), "[TDD]-storage", harmless);
+    const report = expectOk(validateSpec({ snapshot: safe, validation: validationFor(safe) }), "harmless examples");
+    expect(report.passed).toBe(true);
+    expect(scanContentRelations("```yaml\nderives:\n  - a\n```", "fsd")).toEqual([]);
+  });
+
+  it("required 只接受显式退役 root，slice context 与不存在 migration source 均不算删除", () => {
+    const base = makeCompleteSnapshot();
+    const version = base.version;
+    const retiredRoot = makeDocumentFixture("tdd/[TDD]-retired_root.md", version, [{
+      id: "[TDD]-retired_root",
+      layer: "tdd",
+      role: "root",
+      containingChunk: null,
+      title: "Retired root",
+      raw: "<!-- @id:[TDD]-retired_root -->\n## Retired root\nold\n",
+    }]);
+    const context = makeDocumentFixture("prd/[PRD]-retired_context.md", version, [{
+      id: "[PRD]-retired_context",
+      layer: "prd",
+      role: "root",
+      containingChunk: null,
+      title: "Context only",
+      raw: "<!-- @id:[PRD]-retired_context -->\n## Context only\nold context\n",
+    }]);
+    const withRetiring = rehashSnapshot({
+      ...cloneFixture(base),
+      retiring: [{
+        id: `ret-${"a".repeat(64)}`,
+        sourceRevision: base.revision,
+        roots: ["[TDD]-retired_root"],
+        chunks: [...retiredRoot.chunks, ...context.chunks],
+        documents: [retiredRoot.document, context.document],
+        edges: [],
+        artifacts: [{
+          tdd: "tdd/[TDD]-retired_root.md",
+          owner: "[TDD]-retired_root",
+          target: "src/retired.ts",
+        }],
+        testCoverage: [],
+        interfaceExports: [],
+        dependencyUses: [],
+        reason: "explicit old root plus context",
+        obligations: [{ owner: "[TDD]-retired_root", target: "src/retired.ts", evidenceId: null }],
+      }],
+    });
+    const explicit = expectOk(validateSpec({
+      snapshot: withRetiring,
+      validation: validationFor(withRetiring, "final", false, ["[TDD]-retired_root"]),
+    }), "explicit retired root");
+    expect(explicit.issues.map((issue) => issue.code)).not.toContain("REQUIRED_INVALID");
+    const contextOnly = expectOk(validateSpec({
+      snapshot: withRetiring,
+      validation: validationFor(withRetiring, "final", false, ["[PRD]-retired_context"]),
+    }), "retiring context only");
+    expect(contextOnly.issues.map((issue) => issue.code)).toContain("REQUIRED_INVALID");
+
+    const migrationSource = makeDocumentFixture("tdd/[TDD]-old_source.md", version, [{
+      id: "[TDD]-old_source",
+      layer: "tdd",
+      role: "root",
+      containingChunk: null,
+      title: "Old source",
+      raw: "<!-- @id:[TDD]-old_source -->\n## Old source\nold\n",
+    }]);
+    const invalidMigration = cloneFixture(base);
+    invalidMigration.migration = {
+      protocol: "spec-migration/1",
+      baselineFingerprint: "b".repeat(64),
+      sourceChunks: migrationSource.chunks,
+      sourceEdges: [],
+      sourceDocuments: [migrationSource.document],
+      sourceTestCoverage: [],
+      sourceInterfaceExports: [],
+      sourceDependencyUses: [],
+      artifacts: [],
+      auxiliaryFiles: [],
+      dispositions: {
+        protocol: "spec-migration/1",
+        chunks: [{
+          source_id: "[TDD]-nonexistent_old",
+          before_hash: "c".repeat(64),
+          action: "retire",
+          target_ids: [],
+          reason: "invalid ghost disposition",
+        }],
+        artifacts: [],
+        auxiliary_files: [],
+      },
+      observation: {
+        revision: "d".repeat(64), hostCommit: "host", docsCommit: "docs",
+        specRevision: "e".repeat(64), configRevision: "f".repeat(64),
+      },
+      expectedArtifacts: [],
+      authorizedEffects: [],
+      artifactStates: [],
+    };
+    const migrationSnapshot = rehashSnapshot(invalidMigration);
+    const ghostMigration = expectOk(validateSpec({
+      snapshot: migrationSnapshot,
+      validation: validationFor(migrationSnapshot, "final", false, ["[TDD]-nonexistent_old"]),
+    }), "ghost migration disposition");
+    expect(ghostMigration.issues.map((issue) => issue.code)).toContain("REQUIRED_INVALID");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// unit_spec_model 查询
+// ---------------------------------------------------------------------------
+
+describe("unit_spec_model | 查询、制品与 TEST 范围", () => {
+  it("queryRelations 三方向/关系过滤、默认全部与空 rels 的语义精确", () => {
+    const snapshot = makeCompleteSnapshot();
+    const target = "[FSD]-product:model";
+    const both = expectOk(queryRelations({ snapshot, target }), "query both");
+    expect(both.found).toBe(true);
+    expect(both.edges).toEqual([
+      { src: "[FSD]-product:model", dst: "[FSD]-product-model", rel: "decomposes" },
+      { src: "[FSD]-product:model", dst: "[FSD]-product:storage", rel: "depends_on" },
+    ]);
+    expect(expectOk(queryRelations({ snapshot, target, direction: "out", rels: ["depends_on"] }), "query filtered").edges)
+      .toEqual([{ src: target, dst: "[FSD]-product:storage", rel: "depends_on" }]);
+    expect(expectOk(queryRelations({ snapshot, target, rels: [] }), "query empty rels")).toEqual({
+      found: true,
+      edges: [],
+    });
+    expect(expectOk(queryRelations({ snapshot, target: "[FSD]-ghost" }), "query ghost")).toEqual({
+      found: false,
+      edges: [],
+    });
+  });
+
+  it("resolveArtifact 使用精确 TDD SpecFile、真实根 owner 与聚合 FSD", () => {
+    const snapshot = makeCompleteSnapshot();
+    expect(expectOk(resolveArtifact({ snapshot, tdd: "tdd/[TDD]-model.md" }), "resolve model"))
+      .toEqual({
+        tdd: "tdd/[TDD]-model.md",
+        fsd: "fsd/[FSD]-product-model.md",
+        owner: "[TDD]-model",
+        target: "src/model.ts",
+        revision: snapshot.revision,
+      });
+    expect(expectFailure(resolveArtifact({ snapshot, tdd: "[TDD]-model" }), "non-file tdd").code)
+      .toBe("SOURCE_MISSING");
+  });
+
+  it("readTestScope 先精确 chunk 后精确文件，只返回本文件主 TEST 且保留 child/unit 字段", () => {
+    const snapshot = makeCompleteSnapshot();
+    const byChunk = expectOk(readTestScope({ snapshot, target: "[FSD]-product:model" }), "scope by chunk");
+    const byFile = expectOk(readTestScope({ snapshot, target: "fsd/[FSD]-product.md" }), "scope by file");
+    expect(byChunk).toEqual(byFile);
+    expect(byChunk.targets).toEqual([{
+      id: "[FSD]-product:TEST",
+      kind: "module",
+      ownerFile: "fsd/[FSD]-product.md",
+      subjectChunks: ["[FSD]-product:model", "[FSD]-product:storage"],
+      testTdds: ["tdd/[TDD]-product_module_tests.md"],
+      childTests: ["[FSD]-product-model:TEST", "[FSD]-product-storage:TEST"],
+      unitTargets: [],
+      requiredRuns: [{
+        id: "module_product",
+        testTdd: "tdd/[TDD]-product_module_tests.md",
+        scenario: "[TDD]-product_module_tests:TEST",
+      }],
+    }]);
+    expect(byChunk.pending).toEqual([]);
+  });
+
+  it("缺 coverage 返回 SPEC_PENDING；幽灵 coverage 返回 SPEC_INVALID", () => {
+    const snapshot = makeCompleteSnapshot();
+    const pendingSnapshot = rehashSnapshot({
+      ...cloneFixture(snapshot),
+      testCoverage: snapshot.testCoverage.filter((coverage) => coverage.test !== "[FSD]-product-model:TEST"),
+    });
+    const pending = expectOk(readTestScope({
+      snapshot: pendingSnapshot,
+      target: "fsd/[FSD]-product-model.md",
+    }), "pending scope");
+    expect(pending.targets).toEqual([]);
+    expect(pending.pending.map((issue) => issue.code)).toEqual(["SPEC_PENDING"]);
+
+    const ghost = cloneFixture(snapshot);
+    ghost.testCoverage[0]!.subjects.push("[FSD]-ghost");
+    const failure = expectFailure(readTestScope({
+      snapshot: rehashSnapshot(ghost),
+      target: "fsd/[FSD]-product.md",
+    }), "ghost coverage");
+    expect(failure.code).toBe("SPEC_INVALID");
+  });
+
+  it("49 节点深链/共享 DAG 查询只返回单跳边，不枚举组合路径", () => {
+    const base = makeCompleteSnapshot();
+    const file = "fsd/[FSD]-product.md";
+    const extras: FixtureChunkInput[] = Array.from({ length: 49 }, (_, index) => {
+      const suffix = `node_${String(index).padStart(2, "0")}`;
+      return {
+        id: `[FSD]-product:${suffix}`,
+        layer: "fsd" as const,
+        role: "responsibility" as const,
+        containingChunk: "[FSD]-product",
+        title: suffix,
+        raw: [
+          `<!-- @id:[FSD]-product:${suffix} -->`,
+          `## ${suffix}`,
+          "### 对外接口",
+          `export interface Api_${suffix} { value: string }`,
+          "",
+        ].join("\n"),
+      };
+    });
+    let snapshot = rebuildFile(base, file, [...fileInputs(base, file), ...extras]);
+    const edges: Specs.Edge[] = [];
+    for (let index = 0; index < 48; index += 1) {
+      edges.push({
+        src: `[FSD]-product:node_${String(index).padStart(2, "0")}`,
+        dst: `[FSD]-product:node_${String(index + 1).padStart(2, "0")}`,
+        rel: "depends_on",
+      });
+      if (index % 2 === 0 && index + 2 < 49) {
+        edges.push({
+          src: `[FSD]-product:node_${String(index).padStart(2, "0")}`,
+          dst: `[FSD]-product:node_${String(index + 2).padStart(2, "0")}`,
+          rel: "depends_on",
+        });
+      }
+    }
+    snapshot = rehashSnapshot({ ...snapshot, edges: [...snapshot.edges, ...edges] });
+    const result = expectOk(queryRelations({
+      snapshot,
+      target: "[FSD]-product:node_24",
+      direction: "both",
+      rels: ["depends_on"],
+    }), "bounded graph query");
+    expect(result.found).toBe(true);
+    expect(result.edges.length).toBeLessThanOrEqual(4);
+    expect(result.edges.every((edge) => edge.src.endsWith("node_24") || edge.dst.endsWith("node_24"))).toBe(true);
+  });
+});
+
+function modifyChunkChange(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+  content: string,
+  reason = "modify exact chunk",
+): Specs.ChangeSet {
+  return {
+    decisions: [{
+      id,
+      action: "modify",
+      before: sourceRef(snapshot, id),
+      content,
+      reason,
+    }],
+    graph: emptyGraphDelta(),
+  };
+}
+
+function completeChangeSet(snapshot: Specs.Snapshot): Specs.ChangeSet {
+  const root = snapshot.chunks.find((chunk) => chunk.id === "[TDD]-model")!;
+  const test = snapshot.chunks.find((chunk) => chunk.id === "[TDD]-model:TEST")!;
+  const modifiedRoot = [
+    "<!-- @id:[TDD]-model -->",
+    "## Model file",
+    "完整文件设计 v2，保持原身份。",
+    "",
+  ].join("\n");
+  const added = [
+    "<!-- @id:[TDD]-model:new_helper -->",
+    "## New helper",
+    "新增内部设计。",
+    "",
+  ].join("\n");
+  return {
+    decisions: [
+      {
+        id: root.id,
+        action: "modify",
+        before: sourceRef(snapshot, root.id),
+        content: modifiedRoot,
+        reason: "update model design",
+      },
+      {
+        id: "[TDD]-model:legacy_helper",
+        action: "delete",
+        before: sourceRef(snapshot, "[TDD]-model:legacy_helper"),
+        reason: "retire old helper",
+      },
+      {
+        id: "[TDD]-model:new_helper",
+        action: "add",
+        content: added,
+        placement: { file: root.file, after: root.id },
+        reason: "add replacement helper",
+      },
+      {
+        id: test.id,
+        action: "keep",
+        before: sourceRef(snapshot, test.id),
+        reason: "test contract remains exact",
+      },
+    ],
+    graph: {
+      ...emptyGraphDelta(),
+      nodes: {
+        set: [{
+          id: "[TDD]-model:new_helper",
+          file: root.file,
+          layer: "tdd",
+          containingChunk: root.id,
+          role: "responsibility",
+        }],
+        remove: ["[TDD]-model:legacy_helper"],
+      },
+    },
+  };
+}
+
+function evidenceFor(working: Specs.MutationSnapshot): Specs.VerifiedEvidenceSnapshot {
+  const checks: Specs.EvidenceCheck[] = [];
+  let sequence = 0;
+  const addCheck = (
+    kind: Specs.EvidenceCheck["kind"],
+    id: string,
+    subjects: Protocol.ChunkId[],
+    targets: Protocol.ProjectPath[],
+    runId: string | null,
+  ): void => {
+    sequence += 1;
+    checks.push({
+      id,
+      kind,
+      subjects,
+      targets,
+      runId,
+      status: "valid",
+      recordFingerprint: rawSha256(`record:${kind}:${id}:${sequence}`),
+      sourceFingerprint: rawSha256(`source:${working.semantic.revision}:${kind}:${id}`),
+      checkFingerprint: rawSha256(`check:${working.policy.fingerprint}:${kind}:${id}`),
+    });
+  };
+  addCheck(
+    "review",
+    "review-storage-boundary",
+    ["[FSD]-product:storage"],
+    ["fsd/[FSD]-product.md"],
+    null,
+  );
+  for (const binding of working.semantic.artifacts) {
+    addCheck("generation", `generation-${binding.owner}`, [binding.owner], [binding.target], null);
+  }
+  for (const coverage of working.semantic.testCoverage) {
+    for (const run of coverage.requiredRuns) {
+      addCheck("acceptance", `acceptance-${run.id}`, [coverage.test], [run.testTdd], run.id);
+    }
+  }
+  for (const slice of working.semantic.retiring) {
+    for (const obligation of slice.obligations) {
+      addCheck(
+        "retirement",
+        `retirement-${obligation.owner}-${obligation.target}`,
+        [obligation.owner],
+        [obligation.target],
+        null,
+      );
+    }
+  }
+  const withoutFingerprint = {
+    protocol: "spec-evidence/1" as const,
+    semanticRevision: working.semantic.revision,
+    policyFingerprint: working.policy.fingerprint,
+    checks,
+  };
+  return {
+    ...withoutFingerprint,
+    fingerprint: expectOk(hashEvidence(withoutFingerprint), "evidence fixture"),
+  };
+}
+
+function confirmationFor(
+  working: Specs.MutationSnapshot,
+  evidence: Specs.VerifiedEvidenceSnapshot,
+  validation: Specs.ValidationInput,
+): Specs.Confirmation {
+  const report = expectOk(validateSpec({ snapshot: working.semantic, validation }), "promotion report");
+  expect(report.passed).toBe(true);
+  return {
+    semanticRevision: working.semantic.revision,
+    storageFingerprint: working.storage.fingerprint,
+    policyFingerprint: working.policy.fingerprint,
+    historyFingerprint: expectOk(hashHistory(working.history), "promotion history"),
+    evidenceFingerprint: evidence.fingerprint,
+    reportFingerprint: report.fingerprint,
+  };
+}
+
+function expectStorageOnDisk(root: string, storage: Specs.StorageSnapshot): void {
+  for (const entry of storage.entries) {
+    const path = safeDiskPath(root, entry.path);
+    if (entry.state === "absent") {
+      expect(existsSync(path), entry.path).toBe(false);
+    } else {
+      expect(existsSync(path), entry.path).toBe(true);
+      expect(new Uint8Array(readFileSync(path)), entry.path).toEqual(entry.bytes);
+      expect(rawSha256(readFileSync(path)), entry.path).toBe(entry.sha256);
+    }
+  }
+}
+
+let realMutationSequence = 0;
+
+function mutationFailure(code: Protocol.ErrorCode, error: string = code): Protocol.Failure {
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [],
+      retryable: false,
+      effect: "none",
+      recoveryId: null,
+    },
+  };
+}
+
+interface RealMutationFixture {
+  input: MutationPrepareInput;
+  authorityPath: string;
+  recoveryRoot: string;
+}
+
+function prepareRealMutationFixture(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  sourceRevision: Protocol.Sha256;
+  writeSets: Specs.Proposal["writes"][];
+  recoveryRoot: string;
+  purpose?: MutationPurpose;
+}): RealMutationFixture {
+  const purpose = input.purpose ?? "spec.apply";
+  const mutationId = `doc-model-${String(++realMutationSequence).padStart(6, "0")}`;
+  const requestFingerprint = rawSha256(Buffer.from(JSON.stringify({
+    mutationId,
+    purpose,
+    sourceRevision: input.sourceRevision,
+    writeSets: input.writeSets.map((set) => ({
+      scope: set.scope,
+      changes: set.changes.map((change) => ({
+        path: change.path,
+        before: change.before,
+        action: change.action,
+        after: change.action === "write"
+          ? { sha256: rawSha256(change.bytes), bytes: change.bytes.byteLength }
+          : null,
+      })),
+    })),
+  }), "utf8"));
+  const authorityPath = join(
+    input.project.metaRoot,
+    `.doc-model-authority-${mutationId}.json`,
+  );
+  mkdirSync(dirname(authorityPath), { recursive: true });
+  const authorityBytes = Buffer.from(`${JSON.stringify({
+    schema: "doc-model-transaction-authority/1",
+    mutationId,
+    requestFingerprint,
+    purpose,
+    sourceRevision: input.sourceRevision,
+  })}\n`, "utf8");
+  writeFileSync(authorityPath, authorityBytes);
+  return {
+    authorityPath,
+    recoveryRoot: input.recoveryRoot,
+    input: {
+      project: cloneFixture(input.project),
+      mutationId,
+      requestFingerprint,
+      intent: {
+        version: cloneFixture(input.version),
+        purpose,
+        sourceRevision: rawSha256(authorityBytes),
+      },
+      fileSets: cloneFixture(input.writeSets),
+      recoveryRoot: input.recoveryRoot,
+    },
+  };
+}
+
+async function readRealMutationAuthority(
+  fixture: RealMutationFixture,
+): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
+  let bytes: Buffer;
+  try {
+    bytes = await fs.promises.readFile(fixture.authorityPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return mutationFailure(code === "ENOENT" ? "SOURCE_MISSING" : "READ_FAILED");
+  }
+  const revision = rawSha256(bytes);
+  if (revision !== fixture.input.intent.sourceRevision) {
+    return mutationFailure("STALE_INPUT", "transaction authority changed");
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return mutationFailure("SOURCE_INVALID", "transaction authority is invalid");
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    (value as { mutationId?: unknown }).mutationId !== fixture.input.mutationId ||
+    (value as { requestFingerprint?: unknown }).requestFingerprint !== fixture.input.requestFingerprint
+  ) {
+    return mutationFailure("SOURCE_INVALID", "transaction authority no longer matches request");
+  }
+  return { ok: true, data: { revision } };
+}
+
+async function executeRealMutation(
+  fixture: RealMutationFixture,
+  plan: MutationPlan,
+): Promise<Protocol.Result<MutationOutcome>> {
+  return withVerifiedOperation({
+    authorize: async () => {
+      const authority = await readRealMutationAuthority(fixture);
+      if (!authority.ok) return authority;
+      return {
+        ok: true,
+        data: {
+          project: cloneFixture(fixture.input.project),
+          version: cloneFixture(fixture.input.intent.version),
+          purpose: fixture.input.intent.purpose,
+          expectedRevision: authority.data.revision,
+          grants: plan.executionUses.map((use) => cloneFixture(use.grant)),
+        } satisfies OperationApproval,
+      };
+    },
+    revalidate: async (approval) => {
+      const authority = await readRealMutationAuthority(fixture);
+      if (!authority.ok) return authority;
+      return approval.expectedRevision === authority.data.revision
+        ? { ok: true, data: { revision: authority.data.revision } }
+        : mutationFailure("STALE_INPUT", "transaction authority revision changed");
+    },
+    execute: (operation) => executeMutation({ operation, plan }),
+  });
+}
+
+async function patchPromiseMethod<T>(
+  method: "rename",
+  replacement: unknown,
+  work: () => Promise<T>,
+): Promise<T> {
+  const promises = mutableFs.promises as unknown as Record<string, unknown>;
+  const descriptor = Object.getOwnPropertyDescriptor(promises, method);
+  if (descriptor === undefined) throw new Error(`missing fs.promises.${method}`);
+  Object.defineProperty(promises, method, { ...descriptor, value: replacement });
+  try {
+    return await work();
+  } finally {
+    Object.defineProperty(promises, method, descriptor);
+  }
+}
+
+async function failRealBusinessRename<T>(target: string, work: () => Promise<T>): Promise<T> {
+  const originalRename = mutableFs.promises.rename;
+  let injected = false;
+  const replacement = async (source: fs.PathLike, destination: fs.PathLike): Promise<void> => {
+    if (
+      !injected &&
+      basename(String(source)).endsWith(".stage") &&
+      resolve(String(destination)) === resolve(target)
+    ) {
+      injected = true;
+      const error = new Error("EACCES: injected real transaction target failure") as NodeJS.ErrnoException;
+      error.code = "EACCES";
+      error.syscall = "rename";
+      throw error;
+    }
+    await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
+  };
+  return patchPromiseMethod("rename", replacement, work);
+}
+
+// ---------------------------------------------------------------------------
+// unit_spec_model 变更提案
+// ---------------------------------------------------------------------------
+
+describe("unit_spec_model | apply/retiring/冲突与不可变性", () => {
+  it("add/modify/delete/keep 同批次保持原输入不变、原决定历史与有限写集", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const original = cloneFixture(before);
+    const changes = completeChangeSet(snapshot);
+    const required = changes.decisions.map((decision) => decision.id);
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(snapshot, "final", false, required),
+    }), "combined proposal");
+    expect(before).toEqual(original);
+    expect(proposal.report.passed).toBe(true);
+    expect(proposal.writes.changes.length).toBeGreaterThan(0);
+    expect(proposal.writes.changes.every((change) => change.path.startsWith("project-docs/"))).toBe(true);
+    expect(proposal.after.semantic.chunks.some((chunk) => chunk.id === "[TDD]-model:new_helper")).toBe(true);
+    expect(proposal.after.semantic.chunks.some((chunk) => chunk.id === "[TDD]-model:legacy_helper")).toBe(false);
+    expect(proposal.after.semantic.chunks.find((chunk) => chunk.id === "[TDD]-model")?.content)
+      .toContain("完整文件设计 v2");
+    expect(proposal.history.batches).toHaveLength(1);
+    expect(proposal.history.batches[0]?.changes).toEqual(changes);
+    expect(proposal.history.batches[0]?.id).toMatch(/^chg-[0-9a-f]{64}$/);
+    expect(proposal.after.history).toEqual(proposal.history);
+    expect(proposal.after.semantic.retiring.length).toBeGreaterThan(0);
+    expect(proposal.after.semantic.retiring.flatMap((slice) => slice.chunks.map((chunk) => chunk.id)))
+      .toContain("[TDD]-model:legacy_helper");
+  });
+
+  it("陈旧 before hash、node set/remove 冲突与不存在 edge remove 均在候选前拒绝", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const stale = modifyChunkChange(snapshot, "[TDD]-model", [
+      "<!-- @id:[TDD]-model -->", "## Model file", "stale", "",
+    ].join("\n"));
+    (stale.decisions[0] as Extract<Specs.Decision, { action: "modify" }>).before.range.sha256 = "f".repeat(64);
+    expect(expectFailure(proposeSpecChange({
+      before,
+      changes: stale,
+      validation: validationFor(snapshot, "final", false, ["[TDD]-model"]),
+    }), "stale before").code).toBe("STALE_INPUT");
+
+    const conflicting = modifyChunkChange(snapshot, "[TDD]-model", [
+      "<!-- @id:[TDD]-model -->", "## Model file", "conflict", "",
+    ].join("\n"));
+    conflicting.graph.nodes.set.push({
+      id: "[TDD]-model", file: "tdd/[TDD]-model.md", layer: "tdd",
+      containingChunk: null, role: "root",
+    });
+    conflicting.graph.nodes.remove.push("[TDD]-model");
+    expect(expectFailure(proposeSpecChange({
+      before,
+      changes: conflicting,
+      validation: validationFor(snapshot, "final", false, ["[TDD]-model"]),
+    }), "node conflict").code).toBe("MUTATION_CONFLICT");
+
+    const missingEdge = modifyChunkChange(snapshot, "[TDD]-model", [
+      "<!-- @id:[TDD]-model -->", "## Model file", "edge", "",
+    ].join("\n"));
+    missingEdge.graph.remove.push({ src: "[PRD]-product", dst: "[TDD]-model", rel: "details" });
+    expect(expectFailure(proposeSpecChange({
+      before,
+      changes: missingEdge,
+      validation: validationFor(snapshot, "final", false, ["[TDD]-model"]),
+    }), "missing edge remove").code).toBe("MUTATION_CONFLICT");
+  });
+
+  it("同 anchor 多 add 严格按 decisions 顺序；显式移动保留身份；循环/缺 node 拒绝", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const root = "[TDD]-model";
+    const additions = ["a_helper", "b_helper"].map((name) => ({
+      id: `[TDD]-model:${name}`,
+      raw: [`<!-- @id:[TDD]-model:${name} -->`, `## ${name}`, name, ""].join("\n"),
+    }));
+    const changes: Specs.ChangeSet = {
+      decisions: additions.map((item) => ({
+        id: item.id,
+        action: "add" as const,
+        content: item.raw,
+        placement: { file: "tdd/[TDD]-model.md", after: root },
+        reason: `add ${item.id}`,
+      })),
+      graph: {
+        ...emptyGraphDelta(),
+        nodes: {
+          set: additions.map((item) => ({
+            id: item.id,
+            file: "tdd/[TDD]-model.md",
+            layer: "tdd" as const,
+            containingChunk: root,
+            role: "responsibility" as const,
+          })),
+          remove: [],
+        },
+      },
+    };
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(snapshot, "final", false, additions.map((item) => item.id)),
+    }), "same-anchor adds");
+    const order = proposal.after.semantic.documents
+      .find((document) => document.file === "tdd/[TDD]-model.md")!.chunks
+      .map((range) => range.id);
+    expect(order.slice(0, 3)).toEqual([root, additions[0]!.id, additions[1]!.id]);
+
+    const move: Specs.ChangeSet = {
+      decisions: [{
+        id: "[TDD]-model:legacy_helper",
+        action: "modify",
+        before: sourceRef(snapshot, "[TDD]-model:legacy_helper"),
+        content: snapshot.chunks.find((chunk) => chunk.id === "[TDD]-model:legacy_helper")!.content,
+        placement: { file: "tdd/[TDD]-model.md", after: "[TDD]-model:TEST" },
+        reason: "move helper after TEST",
+      }],
+      graph: emptyGraphDelta(),
+    };
+    const moved = expectOk(proposeSpecChange({
+      before,
+      changes: move,
+      validation: validationFor(snapshot, "final", false, ["[TDD]-model:legacy_helper"]),
+    }), "move existing chunk");
+    expect(moved.after.semantic.documents.find((document) => document.file === "tdd/[TDD]-model.md")?.chunks
+      .map((range) => range.id).slice(-2)).toEqual(["[TDD]-model:TEST", "[TDD]-model:legacy_helper"]);
+
+    const cycleIds = ["[TDD]-model:cycle_a", "[TDD]-model:cycle_b"];
+    const cycle: Specs.ChangeSet = {
+      decisions: [
+        {
+          id: cycleIds[0]!, action: "add",
+          content: `<!-- @id:${cycleIds[0]} -->\n## A\na\n`,
+          placement: { file: "tdd/[TDD]-model.md", after: cycleIds[1]! }, reason: "cycle a",
+        },
+        {
+          id: cycleIds[1]!, action: "add",
+          content: `<!-- @id:${cycleIds[1]} -->\n## B\nb\n`,
+          placement: { file: "tdd/[TDD]-model.md", after: cycleIds[0]! }, reason: "cycle b",
+        },
+      ],
+      graph: {
+        ...emptyGraphDelta(),
+        nodes: {
+          set: cycleIds.map((id) => ({
+            id, file: "tdd/[TDD]-model.md", layer: "tdd" as const,
+            containingChunk: root, role: "responsibility" as const,
+          })),
+          remove: [],
+        },
+      },
+    };
+    expect(expectFailure(proposeSpecChange({
+      before,
+      changes: cycle,
+      validation: validationFor(snapshot, "final", false, cycleIds),
+    }), "placement cycle").code).toBe("MUTATION_CONFLICT");
+
+    const missingNode = cloneFixture(cycle);
+    missingNode.decisions = [missingNode.decisions[0]!];
+    missingNode.graph.nodes.set = [];
+    expect(expectFailure(proposeSpecChange({
+      before,
+      changes: missingNode,
+      validation: validationFor(snapshot, "final", false, [cycleIds[0]!]),
+    }), "missing add node").code).toBe("MUTATION_CONFLICT");
+  });
+
+  it("GraphDelta interface export 的合同 hash 由 core 从真实投影计算，同键 set/remove 冲突", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const boundary = "[FSD]-product:storage";
+    const changes: Specs.ChangeSet = {
+      decisions: [{
+        id: boundary,
+        action: "keep",
+        before: sourceRef(snapshot, boundary),
+        reason: "record exported StorageApi",
+      }],
+      graph: {
+        ...emptyGraphDelta(),
+        interfaceExports: {
+          set: [{
+            boundary,
+            symbol: "StorageApi",
+            definition: boundary,
+            implementation: boundary,
+          }],
+          remove: [],
+        },
+      },
+    };
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(snapshot, "final", false, [boundary]),
+    }), "interface export proposal");
+    const projected = expectOk(readChunk({ snapshot, chunk: boundary, projection: "public-interface" }), "provider projection");
+    if (projected.state !== "present") throw new Error("provider interface should be present");
+    expect(proposal.after.semantic.interfaceExports).toEqual([{
+      boundary,
+      symbol: "StorageApi",
+      definition: boundary,
+      implementation: boundary,
+      contractSha256: rawSha256(projected.content),
+    }]);
+
+    const conflict = cloneFixture(changes);
+    conflict.graph.interfaceExports.remove.push({ boundary, symbol: "StorageApi" });
+    expect(expectFailure(proposeSpecChange({
+      before,
+      changes: conflict,
+      validation: validationFor(snapshot, "final", false, [boundary]),
+    }), "interface set/remove conflict").code).toBe("MUTATION_CONFLICT");
+  });
+
+  it("语义校验失败返回可检查 candidate 与真实 report，但零写入且调用方前态/磁盘不变", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const originalBefore = cloneFixture(before);
+    const content = [
+      "<!-- @id:[FSD]-product:storage -->",
+      "## Storage boundary",
+      "### 对外接口",
+      "",
+    ].join("\n");
+    const changes = modifyChunkChange(snapshot, "[FSD]-product:storage", content, "empty provider");
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(snapshot, "final", false, ["[FSD]-product:storage"]),
+    }), "failed validation proposal");
+    expect(proposal.report.passed).toBe(false);
+    expect(proposal.report.issues.map((issue) => issue.code)).toContain("INTERFACE_MISSING");
+    expect(proposal.writes.changes).toEqual([]);
+    expect(before).toEqual(originalBefore);
+    expect(proposal.after.semantic.chunks.find((chunk) => chunk.id === "[FSD]-product:storage")?.content)
+      .not.toContain("StorageApi");
+    withTempDir((dir) => {
+      seedStorage(dir, before.storage);
+      expect(proposal.writes.changes).toEqual([]);
+      expectStorageOnDisk(dir, before.storage);
+    });
+    expect(before.semantic.chunks.find((chunk) => chunk.id === "[FSD]-product:storage")?.content)
+      .toContain("StorageApi");
+  });
+
+  it("同 ID TDD 改绑新 target 显式保存旧 binding/原字节 obligation，active 仅一个 owner", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const changes: Specs.ChangeSet = {
+      decisions: [{
+        id: "[TDD]-model",
+        action: "keep",
+        before: sourceRef(snapshot, "[TDD]-model"),
+        reason: "move artifact target without losing old ownership",
+      }],
+      graph: {
+        ...emptyGraphDelta(),
+        artifactBindings: {
+          set: [{
+            tdd: "tdd/[TDD]-model.md",
+            owner: "[TDD]-model",
+            target: "src/model-v2.ts",
+          }],
+          removeOwners: [],
+        },
+      },
+    };
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(snapshot, "final", false, ["[TDD]-model"]),
+    }), "binding move");
+    expect(proposal.report.passed).toBe(true);
+    expect(proposal.after.semantic.artifacts.filter((binding) => binding.owner === "[TDD]-model"))
+      .toEqual([{ tdd: "tdd/[TDD]-model.md", owner: "[TDD]-model", target: "src/model-v2.ts" }]);
+    const oldEvidence = proposal.after.semantic.retiring.find((slice) =>
+      slice.obligations.some((obligation) => obligation.target === "src/model.ts"));
+    expect(oldEvidence).toBeDefined();
+    expect(oldEvidence?.sourceRevision).toBe(snapshot.revision);
+    expect(oldEvidence?.artifacts).toContainEqual({
+      tdd: "tdd/[TDD]-model.md", owner: "[TDD]-model", target: "src/model.ts",
+    });
+    expect(oldEvidence?.documents.find((document) => document.file === "tdd/[TDD]-model.md")?.content)
+      .toBe(snapshot.documents.find((document) => document.file === "tdd/[TDD]-model.md")?.content);
+  });
+
+  it("source-only migration 通过纯 proposeSpecChange 累计完整 retire/keep 处置并物化 retiring", () => {
+    const project: Protocol.ProjectContext = {
+      cwd: "D:/migration-change",
+      docsRoot: "D:/migration-change/project-docs/docs",
+      metaRoot: "D:/migration-change/project-docs/.meta",
+    };
+    const before = makeIncompleteMigrationWorking(project);
+    const original = cloneFixture(before);
+    const changes = completeMigrationRetirementChanges(before.semantic);
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      changes,
+      validation: validationFor(before.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "source-only migration proposal");
+    expect(before).toEqual(original);
+    expect(proposal.report.passed).toBe(true);
+    expect(proposal.after.semantic.chunks.some((chunk) => chunk.id === "[TDD]-legacy_source"))
+      .toBe(false);
+    expect(proposal.after.semantic.migration?.dispositions).toEqual(changes.migration);
+    const retiring = proposal.after.semantic.retiring.find((slice) =>
+      slice.roots.includes("[TDD]-legacy_source"));
+    expect(retiring).toBeDefined();
+    expect(retiring?.chunks.map((chunk) => chunk.id)).toContain("[TDD]-legacy_source");
+    expect(retiring?.artifacts).toContainEqual({
+      tdd: "tdd/[TDD]-legacy_source.md",
+      owner: "[TDD]-legacy_source",
+      target: "src/legacy.ts",
+    });
+    expect(retiring?.obligations).toContainEqual({
+      owner: "[TDD]-legacy_source",
+      target: "src/legacy.ts",
+      evidenceId: null,
+    });
+    expect(proposal.writes.changes.map((change) => change.path)).toEqual(expect.arrayContaining([
+      "project-docs/.meta/spec-history/v0.6.json",
+      "project-docs/.meta/spec-migration/v0.6.json",
+      "project-docs/.meta/spec-retiring/v0.6.json",
+    ]));
+  });
+
+  it("显式删除完整 TDD 形成 retiring/obligation，required 删除身份合法而 ghost 仍阻断", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const deletedIds = ["[TDD]-model", "[TDD]-model:legacy_helper", "[TDD]-model:TEST"];
+    const moduleCoverage = cloneFixture(snapshot.testCoverage.find((coverage) =>
+      coverage.test === "[FSD]-product-model:TEST")!);
+    moduleCoverage.unitTargets = [];
+    const changes: Specs.ChangeSet = {
+      decisions: deletedIds.map((id) => ({
+        id,
+        action: "delete" as const,
+        before: sourceRef(snapshot, id),
+        reason: "retire model implementation TDD",
+      })),
+      graph: {
+        ...emptyGraphDelta(),
+        nodes: { set: [], remove: [...deletedIds] },
+        remove: [{ src: "[FSD]-product-model:worker", dst: "[TDD]-model", rel: "details" }],
+        artifactBindings: { set: [], removeOwners: ["[TDD]-model"] },
+        testCoverage: {
+          set: [moduleCoverage],
+          removeTests: ["[TDD]-model:TEST"],
+        },
+      },
+    };
+    const validation = validationFor(snapshot, "fsd", true, deletedIds);
+    const proposal = expectOk(proposeSpecChange({ before, changes, validation }), "delete TDD");
+    expect(proposal.report.passed).toBe(true);
+    expect(proposal.report.issues.filter((issue) => issue.severity === "block")).toEqual([]);
+    expect(proposal.after.semantic.chunks.some((chunk) => deletedIds.includes(chunk.id))).toBe(false);
+    expect(proposal.after.semantic.artifacts.some((binding) => binding.owner === "[TDD]-model")).toBe(false);
+    expect(proposal.after.semantic.retiring.flatMap((slice) => slice.obligations))
+      .toContainEqual({ owner: "[TDD]-model", target: "src/model.ts", evidenceId: null });
+    expect(proposal.writes.changes).toContainEqual(expect.objectContaining({
+      path: "project-docs/versions/v0.1/tdd/[TDD]-model.md",
+      action: "delete",
+    }));
+
+    const requiredDeletion = expectOk(validateSpec({
+      snapshot: proposal.after.semantic,
+      validation: validationFor(proposal.after.semantic, "fsd", true, deletedIds),
+    }), "required retired ids");
+    expect(requiredDeletion.issues.map((issue) => issue.code)).not.toContain("REQUIRED_INVALID");
+    const ghost = expectOk(validateSpec({
+      snapshot: proposal.after.semantic,
+      validation: validationFor(proposal.after.semantic, "fsd", true, ["[TDD]-ghost"]),
+    }), "required ghost id");
+    expect(ghost.passed).toBe(false);
+    expect(ghost.issues.map((issue) => issue.code)).toContain("REQUIRED_INVALID");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// unit_spec_model migration cumulative disposition updates
+// ---------------------------------------------------------------------------
+
+describe("unit_spec_model | migration 累计处置更新与已执行效果保护", () => {
+  const migrationProject = (name: string): Protocol.ProjectContext => ({
+    cwd: `D:/${name}`,
+    docsRoot: `D:/${name}/project-docs/docs`,
+    metaRoot: `D:/${name}/project-docs/.meta`,
+  });
+
+  it("新 source-bound 请求原位更新 source/artifact/aux，同源多 target；旧 history 原样且只清相关 pending retire 义务", () => {
+    const initial = makeIncompleteMigrationWorking(
+      migrationProject("migration-cumulative-update"),
+      { artifactState: { status: "pending" } },
+    );
+    const moveUnrelatedBinding: Specs.ChangeSet = {
+      decisions: [{
+        id: "[TDD]-storage",
+        action: "keep",
+        before: sourceRef(initial.semantic, "[TDD]-storage"),
+        reason: "create one unrelated real retiring slice",
+      }],
+      graph: {
+        ...emptyGraphDelta(),
+        artifactBindings: {
+          set: [{
+            tdd: "tdd/[TDD]-storage.md",
+            owner: "[TDD]-storage",
+            target: "src/storage-v2.ts",
+          }],
+          removeOwners: [],
+        },
+      },
+    };
+    const moved = expectOk(proposeSpecChange({
+      before: initial,
+      changes: moveUnrelatedBinding,
+      validation: validationFor(initial.semantic, "final", false, ["[TDD]-storage"]),
+    }), "unrelated binding move");
+    const unrelatedBefore = moved.after.semantic.retiring.find((slice) =>
+      slice.roots.includes("[TDD]-storage"));
+    expect(unrelatedBefore?.obligations).toContainEqual({
+      owner: "[TDD]-storage",
+      target: "src/storage.ts",
+      evidenceId: null,
+    });
+
+    const retired = proposeInitialMigrationRetirement(moved.after);
+    const priorHistory = cloneFixture(retired.after.history?.batches ?? []);
+    const update = migrationDispositionUpdateChanges(retired.after.semantic, {
+      chunk: {
+        action: "replace",
+        targetIds: ["[TDD]-model", "[TDD]-storage"],
+      },
+      artifact: {
+        action: "regenerate",
+        targetTddRoot: "[TDD]-model",
+      },
+      auxiliary: { action: "archive" },
+    });
+    const proposal = expectOk(proposeSpecChange({
+      before: retired.after,
+      changes: update,
+      validation: validationFor(retired.after.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "cumulative migration update");
+    expect(proposal.report.passed).toBe(true);
+
+    const migration = proposal.after.semantic.migration!;
+    expect(migration.dispositions.chunks).toEqual([{
+      source_id: "[TDD]-legacy_source",
+      before_hash: migration.sourceChunks[0]!.source.sha256,
+      action: "replace",
+      target_ids: ["[TDD]-model", "[TDD]-storage"],
+      reason: "replace the current cumulative source disposition",
+    }]);
+    expect(migration.dispositions.artifacts).toEqual([{
+      source_path: "src/legacy.ts",
+      before_sha256: "b".repeat(64),
+      action: "regenerate",
+      target_tdd_root: "[TDD]-model",
+      reason: "replace the current cumulative artifact disposition",
+    }]);
+    expect(migration.dispositions.auxiliary_files).toEqual([{
+      path: "legacy/old-note.md",
+      before_sha256: rawSha256("legacy auxiliary\n"),
+      action: "archive",
+      reason: "replace the current cumulative auxiliary disposition",
+    }]);
+    expect(migration.artifactStates).toContainEqual({
+      sourcePath: "src/legacy.ts",
+      targetTddRoot: "[TDD]-model",
+      action: "regenerate",
+      status: "pending",
+      beforeSha256: "b".repeat(64),
+      currentSha256: null,
+      evidenceId: null,
+    });
+
+    expect(proposal.history.batches.slice(0, priorHistory.length)).toEqual(priorHistory);
+    expect(proposal.history.batches).toHaveLength(priorHistory.length + 1);
+    expect(proposal.history.batches.at(-1)?.changes).toEqual(update);
+    expect(priorHistory.at(-1)?.changes.migration?.chunks[0]?.action).toBe("retire");
+
+    const unrelatedAfter = proposal.after.semantic.retiring.find((slice) =>
+      slice.roots.includes("[TDD]-storage"));
+    expect(unrelatedAfter).toEqual(unrelatedBefore);
+    const migrationSlice = proposal.after.semantic.retiring.find((slice) =>
+      slice.roots.includes("[TDD]-legacy_source"));
+    expect(migrationSlice).toBeDefined();
+    expect(migrationSlice?.obligations).not.toContainEqual(expect.objectContaining({
+      owner: "[TDD]-legacy_source",
+      target: "src/legacy.ts",
+    }));
+    expect(proposal.after.semantic.retiring.flatMap((slice) => slice.obligations)).toContainEqual({
+      owner: "[TDD]-storage",
+      target: "src/storage.ts",
+      evidenceId: null,
+    });
+  });
+
+  it.each(["chunks", "artifacts", "auxiliary_files"] as const)(
+    "同一次请求内重复 migration.%s key 仍拒绝且前态不变",
+    (field) => {
+      const retired = proposeInitialMigrationRetirement(makeIncompleteMigrationWorking(
+        migrationProject(`migration-duplicate-${field}`),
+        { artifactState: { status: "pending" } },
+      ));
+      const original = cloneFixture(retired.after);
+      const changes = migrationDispositionUpdateChanges(retired.after.semantic, {
+        chunk: { action: "replace", targetIds: ["[TDD]-model", "[TDD]-storage"] },
+        artifact: { action: "regenerate", targetTddRoot: "[TDD]-model" },
+        auxiliary: { action: "archive" },
+      });
+      if (field === "chunks") {
+        changes.migration!.chunks.push(cloneFixture(changes.migration!.chunks[0]!));
+      } else if (field === "artifacts") {
+        changes.migration!.artifacts.push(cloneFixture(changes.migration!.artifacts[0]!));
+      } else {
+        changes.migration!.auxiliary_files.push(
+          cloneFixture(changes.migration!.auxiliary_files[0]!),
+        );
+      }
+      const result = proposeSpecChange({
+        before: retired.after,
+        changes,
+        validation: validationFor(retired.after.semantic, "final", false, ["[TDD]-legacy_source"]),
+      });
+      expect(expectFailure(result, `duplicate migration ${field}`).code).toBe("MUTATION_CONFLICT");
+      expect(retired.after).toEqual(original);
+    },
+  );
+
+  it.each(["chunk", "artifact", "auxiliary"] as const)(
+    "累计 migration 更新的旧 %s hash 拒绝为 STALE_INPUT",
+    (field) => {
+      const retired = proposeInitialMigrationRetirement(makeIncompleteMigrationWorking(
+        migrationProject(`migration-stale-${field}`),
+        { artifactState: { status: "pending" } },
+      ));
+      const changes = migrationDispositionUpdateChanges(retired.after.semantic, {
+        chunk: { action: "replace", targetIds: ["[TDD]-model"] },
+        artifact: { action: "regenerate", targetTddRoot: "[TDD]-model" },
+        auxiliary: { action: "archive" },
+      });
+      if (field === "chunk") changes.migration!.chunks[0]!.before_hash = "0".repeat(64);
+      if (field === "artifact") changes.migration!.artifacts[0]!.before_sha256 = "0".repeat(64);
+      if (field === "auxiliary") changes.migration!.auxiliary_files[0]!.before_sha256 = "0".repeat(64);
+      const result = proposeSpecChange({
+        before: retired.after,
+        changes,
+        validation: validationFor(retired.after.semantic, "final", false, ["[TDD]-legacy_source"]),
+      });
+      expect(expectFailure(result, `stale migration ${field}`).code).toBe("STALE_INPUT");
+    },
+  );
+
+  it("replace 的错层 target 与 ghost target 均拒绝，不产生候选 history", () => {
+    const retired = proposeInitialMigrationRetirement(makeIncompleteMigrationWorking(
+      migrationProject("migration-invalid-chunk-targets"),
+      { artifactState: { status: "pending" } },
+    ));
+    const priorHistory = cloneFixture(retired.after.history);
+    const wrongLayer = migrationDispositionUpdateChanges(retired.after.semantic, {
+      chunk: { action: "replace", targetIds: ["[FSD]-product"] },
+    });
+    expect(expectFailure(proposeSpecChange({
+      before: retired.after,
+      changes: wrongLayer,
+      validation: validationFor(retired.after.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "wrong-layer replacement").code).toBe("MUTATION_CONFLICT");
+
+    const ghost = migrationDispositionUpdateChanges(retired.after.semantic, {
+      chunk: { action: "replace", targetIds: ["[TDD]-ghost"] },
+    });
+    expect(expectFailure(proposeSpecChange({
+      before: retired.after,
+      changes: ghost,
+      validation: validationFor(retired.after.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "ghost replacement").code).toBe("MIGRATION_INCOMPLETE");
+    expect(retired.after.history).toEqual(priorHistory);
+  });
+
+  it.each([
+    { label: "FSD 非 TDD owner", target: "[FSD]-product", code: "MIGRATION_INCOMPLETE" as const },
+    { label: "ghost owner", target: "[TDD]-ghost", code: "MIGRATION_INCOMPLETE" as const },
+  ])("artifact 更新拒绝 $label", ({ target, code }) => {
+    const retired = proposeInitialMigrationRetirement(makeIncompleteMigrationWorking(
+      migrationProject(`migration-invalid-owner-${target.replace(/[^a-z]/gi, "-")}`),
+      { artifactState: { status: "pending" } },
+    ));
+    const changes = migrationDispositionUpdateChanges(retired.after.semantic, {
+      artifact: { action: "regenerate", targetTddRoot: target },
+    });
+    const result = proposeSpecChange({
+      before: retired.after,
+      changes,
+      validation: validationFor(retired.after.semantic, "final", false, ["[TDD]-legacy_source"]),
+    });
+    expect(expectFailure(result, `invalid artifact owner ${target}`).code).toBe(code);
+  });
+
+  it("真实已执行 retire 不能靠清 evidence/降 pending 反改；只有 verified current state 加授权事实后允许", () => {
+    const sourcePath = "src/legacy.ts";
+    const executed = proposeInitialMigrationRetirement(makeIncompleteMigrationWorking(
+      migrationProject("migration-executed-effect"),
+      {
+        artifactState: {
+          status: "verified",
+          evidenceId: "retirement-evidence",
+        },
+        authorizedEffects: [{
+          mutationId: "retirement-effect",
+          kind: "receipt",
+          before: "3".repeat(64),
+          after: "4".repeat(64),
+          paths: [sourcePath],
+        }],
+      },
+    ));
+    const reverse = migrationDispositionUpdateChanges(executed.after.semantic, {
+      artifact: { action: "regenerate", targetTddRoot: "[TDD]-model" },
+    });
+    expect(expectFailure(proposeSpecChange({
+      before: executed.after,
+      changes: reverse,
+      validation: validationFor(executed.after.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "reverse executed retirement").code).toBe("MIGRATION_INCOMPLETE");
+
+    const downgradedSemantic = cloneFixture(executed.after.semantic);
+    const downgradedMigration = downgradedSemantic.migration!;
+    downgradedMigration.artifactStates[0] = {
+      ...downgradedMigration.artifactStates[0]!,
+      status: "pending",
+      evidenceId: null,
+    };
+    const downgraded = rematerializeMutation(executed.after, downgradedSemantic);
+    expect(expectFailure(proposeSpecChange({
+      before: downgraded,
+      changes: migrationDispositionUpdateChanges(downgraded.semantic, {
+        artifact: { action: "regenerate", targetTddRoot: "[TDD]-model" },
+      }),
+      validation: validationFor(downgraded.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "downgraded executed retirement").code).toBe("MIGRATION_INCOMPLETE");
+
+    const unverifiedSemantic = cloneFixture(executed.after.semantic);
+    const unverifiedMigration = unverifiedSemantic.migration!;
+    unverifiedMigration.artifactStates[0] = {
+      ...unverifiedMigration.artifactStates[0]!,
+      action: "regenerate",
+      targetTddRoot: "[TDD]-model",
+      status: "verified",
+      currentSha256: "5".repeat(64),
+      evidenceId: "regeneration-evidence",
+    };
+    unverifiedMigration.authorizedEffects = [];
+    const unverified = rematerializeMutation(executed.after, unverifiedSemantic);
+    expect(expectFailure(proposeSpecChange({
+      before: unverified,
+      changes: migrationDispositionUpdateChanges(unverified.semantic, {
+        artifact: { action: "regenerate", targetTddRoot: "[TDD]-model" },
+      }),
+      validation: validationFor(unverified.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "verified state without authorized effect").code).toBe("MIGRATION_INCOMPLETE");
+
+    const recoveredSemantic = cloneFixture(executed.after.semantic);
+    const recoveredMigration = recoveredSemantic.migration!;
+    recoveredMigration.artifactStates[0] = {
+      ...recoveredMigration.artifactStates[0]!,
+      action: "regenerate",
+      targetTddRoot: "[TDD]-model",
+      status: "verified",
+      currentSha256: "5".repeat(64),
+      evidenceId: "regeneration-evidence",
+    };
+    recoveredMigration.authorizedEffects = [{
+      mutationId: "regeneration-effect",
+      kind: "receipt",
+      before: "6".repeat(64),
+      after: "7".repeat(64),
+      paths: [sourcePath],
+    }];
+    const recovered = rematerializeMutation(executed.after, recoveredSemantic);
+    const allowed = expectOk(proposeSpecChange({
+      before: recovered,
+      changes: migrationDispositionUpdateChanges(recovered.semantic, {
+        artifact: { action: "regenerate", targetTddRoot: "[TDD]-model" },
+      }),
+      validation: validationFor(recovered.semantic, "final", false, ["[TDD]-legacy_source"]),
+    }), "verified recovery permits disposition update");
+    expect(allowed.report.passed).toBe(true);
+    expect(allowed.after.semantic.migration?.dispositions.artifacts).toContainEqual(expect.objectContaining({
+      source_path: sourcePath,
+      action: "regenerate",
+      target_tdd_root: "[TDD]-model",
+    }));
+    expect(allowed.after.semantic.migration?.artifactStates).toContainEqual(expect.objectContaining({
+      sourcePath,
+      action: "regenerate",
+      targetTddRoot: "[TDD]-model",
+      status: "verified",
+      currentSha256: "5".repeat(64),
+      evidenceId: "regeneration-evidence",
+    }));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// module_specgraph_model_doc_model_tests
+// ---------------------------------------------------------------------------
+
+describe("module_specgraph_model_doc_model_tests | 完整提案、真实写入、恢复与提升", () => {
+  it("完整 storage prestate → add/modify/delete/keep → 真实有限事务写入/重读 → 范围恢复", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ait-doc-model-module-"));
+    const recoveryRoot = mkdtempSync(join(tmpdir(), "ait-doc-model-recovery-"));
+    try {
+      const project: Protocol.ProjectContext = {
+        cwd: dir,
+        docsRoot: join(dir, "project-docs", "docs"),
+        metaRoot: join(dir, "project-docs", ".meta"),
+      };
+      const checkpoint = makeMaterializedMutation(makeCompleteSnapshot(project));
+      const changes = completeChangeSet(checkpoint.semantic);
+      const required = changes.decisions.map((decision) => decision.id);
+      const proposal = expectOk(proposeSpecChange({
+        before: checkpoint,
+        changes,
+        validation: validationFor(checkpoint.semantic, "final", false, required),
+      }), "module change proposal");
+      expect(proposal.report.passed).toBe(true);
+
+      seedStorage(dir, checkpoint.storage);
+      const mutation = prepareRealMutationFixture({
+        project,
+        version: checkpoint.semantic.version,
+        sourceRevision: checkpoint.revision,
+        writeSets: [proposal.writes],
+        recoveryRoot,
+      });
+      const planned = await prepareMutation(mutation.input);
+      if (!planned.ok) throw new Error(planned.error);
+      const applied = await executeRealMutation(mutation, planned.data);
+      expect(applied).toMatchObject({
+        ok: true,
+        data: { status: "completed", replayed: false },
+      });
+      expectStorageOnDisk(dir, proposal.after.storage);
+      for (const document of proposal.after.semantic.documents) {
+        const path = safeDiskPath(dir, `project-docs/versions/v0.1/${document.file}`);
+        const parsed = expectOk(parseSpecDocument({
+          file: document.file,
+          version: document.version,
+          content: readFileSync(path, "utf8"),
+        }), `re-read ${document.file}`);
+        expect(parsed.document).toEqual(document);
+      }
+
+      const current = proposal.after;
+      const currentRoot = current.semantic.chunks.find((chunk) => chunk.id === "[TDD]-model")!;
+      const currentTest = current.semantic.chunks.find((chunk) => chunk.id === "[TDD]-model:TEST")!;
+      const checkpointRoot = checkpoint.semantic.chunks.find((chunk) => chunk.id === "[TDD]-model")!;
+      const checkpointLegacy = checkpoint.semantic.chunks.find((chunk) => chunk.id === "[TDD]-model:legacy_helper")!;
+      const restoreChanges: Specs.ChangeSet = {
+        decisions: [
+          {
+            id: currentRoot.id,
+            action: "modify",
+            before: sourceRef(current.semantic, currentRoot.id),
+            content: checkpointRoot.content,
+            reason: "restore checkpoint root bytes",
+          },
+          {
+            id: "[TDD]-model:new_helper",
+            action: "delete",
+            before: sourceRef(current.semantic, "[TDD]-model:new_helper"),
+            reason: "remove post-checkpoint helper",
+          },
+          {
+            id: checkpointLegacy.id,
+            action: "add",
+            content: checkpointLegacy.content,
+            placement: { file: checkpointLegacy.file, after: checkpointRoot.id },
+            reason: "restore checkpoint helper",
+          },
+          {
+            id: currentTest.id,
+            action: "keep",
+            before: sourceRef(current.semantic, currentTest.id),
+            reason: "unchanged TEST bytes",
+          },
+        ],
+        graph: {
+          ...emptyGraphDelta(),
+          nodes: {
+            set: [{
+              id: checkpointLegacy.id,
+              file: checkpointLegacy.file,
+              layer: checkpointLegacy.layer,
+              containingChunk: checkpointLegacy.containingChunk,
+              role: checkpointLegacy.role,
+            }],
+            remove: ["[TDD]-model:new_helper"],
+          },
+        },
+      };
+      const restoreIds = restoreChanges.decisions.map((decision) => decision.id);
+      const restored = expectOk(proposeSpecRestore({
+        current,
+        checkpoint,
+        plan: {
+          currentRevision: current.revision,
+          checkpointRevision: checkpoint.revision,
+          scope: { chunks: restoreIds },
+          reason: "restore model TDD checkpoint",
+          changes: restoreChanges,
+        },
+        validation: validationFor(current.semantic, "final", false, restoreIds),
+      }), "restore proposal");
+      expect(restored.report.passed).toBe(true);
+      for (const id of ["[TDD]-model", "[TDD]-model:legacy_helper", "[TDD]-model:TEST"]) {
+        expect(restored.after.semantic.chunks.find((chunk) => chunk.id === id))
+          .toEqual(checkpoint.semantic.chunks.find((chunk) => chunk.id === id));
+      }
+      expect(restored.after.semantic.chunks.some((chunk) => chunk.id === "[TDD]-model:new_helper")).toBe(false);
+      expect(restored.history.batches).toHaveLength(2);
+      expect(restored.after.semantic.retiring).toEqual(expect.arrayContaining(current.semantic.retiring));
+
+      const stalePlan = proposeSpecRestore({
+        current,
+        checkpoint,
+        plan: {
+          currentRevision: "f".repeat(64),
+          checkpointRevision: checkpoint.revision,
+          scope: { chunks: restoreIds },
+          reason: "stale restore",
+          changes: restoreChanges,
+        },
+        validation: validationFor(current.semantic, "final", false, restoreIds),
+      });
+      expect(expectFailure(stalePlan, "stale restore plan").code).toBe("REVERT_PRECHECK_FAILED");
+
+      const underscoped = proposeSpecRestore({
+        current,
+        checkpoint,
+        plan: {
+          currentRevision: current.revision,
+          checkpointRevision: checkpoint.revision,
+          scope: { chunks: ["[TDD]-model"] },
+          reason: "underscoped restore",
+          changes: restoreChanges,
+        },
+        validation: validationFor(current.semantic, "final", false, restoreIds),
+      });
+      expect(expectFailure(underscoped, "underscoped restore").code).toBe("REVERT_PRECHECK_FAILED");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(recoveryRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("transaction fixture 只接受 MutationPurpose，unknown 运行输入仍由真实边界拒绝", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ait-doc-model-purpose-"));
+    const recoveryRoot = mkdtempSync(join(tmpdir(), "ait-doc-model-purpose-recovery-"));
+    try {
+      const project: Protocol.ProjectContext = {
+        cwd: root,
+        docsRoot: join(root, "project-docs", "docs"),
+        metaRoot: join(root, "project-docs", ".meta"),
+      };
+      mkdirSync(project.docsRoot, { recursive: true });
+      mkdirSync(project.metaRoot, { recursive: true });
+      const fixture = prepareRealMutationFixture({
+        project,
+        version: { kind: "version", id: "v0.21" },
+        sourceRevision: "a".repeat(64),
+        writeSets: [{ scope: { root }, changes: [] }],
+        recoveryRoot,
+        purpose: "spec.apply",
+      });
+      const unknownInput: unknown = {
+        ...cloneFixture(fixture.input),
+        intent: {
+          ...cloneFixture(fixture.input.intent),
+          purpose: "unknown.transaction.purpose",
+        },
+      };
+      const prepareUnknown = prepareMutation as unknown as (
+        input: unknown,
+      ) => ReturnType<typeof prepareMutation>;
+      expect(await prepareUnknown(unknownInput)).toMatchObject({
+        ok: false,
+        code: "USAGE_ERROR",
+        details: {
+          effect: "none",
+          issues: [expect.objectContaining({ field: "intent.purpose" })],
+        },
+      });
+      expect(readdirSync(recoveryRoot)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(recoveryRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("真实有限事务第二个 target 失败时补偿首个 target，原字节完整恢复", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ait-doc-model-transaction-"));
+    const recoveryRoot = mkdtempSync(join(tmpdir(), "ait-doc-model-transaction-recovery-"));
+    try {
+      const project: Protocol.ProjectContext = {
+        cwd: root,
+        docsRoot: join(root, "project-docs", "docs"),
+        metaRoot: join(root, "project-docs", ".meta"),
+      };
+      mkdirSync(project.docsRoot, { recursive: true });
+      mkdirSync(project.metaRoot, { recursive: true });
+      const first = "project-docs/first.bin";
+      const second = "project-docs/second.bin";
+      const firstBefore = new Uint8Array(Buffer.from("first-before", "utf8"));
+      const secondBefore = new Uint8Array(Buffer.from("second-before", "utf8"));
+      writeFileSync(safeDiskPath(root, first), firstBefore);
+      writeFileSync(safeDiskPath(root, second), secondBefore);
+      const writeSet: Specs.Proposal["writes"] = {
+        scope: { root },
+        changes: [
+          {
+            path: first,
+            before: { state: "loaded", sha256: rawSha256(firstBefore) },
+            action: "write",
+            bytes: new Uint8Array(Buffer.from("first-after", "utf8")),
+          },
+          {
+            path: second,
+            before: { state: "loaded", sha256: rawSha256(secondBefore) },
+            action: "write",
+            bytes: new Uint8Array(Buffer.from("second-after", "utf8")),
+          },
+        ],
+      };
+      const mutation = prepareRealMutationFixture({
+        project,
+        version: { kind: "version", id: "v0.4" },
+        sourceRevision: "a".repeat(64),
+        writeSets: [writeSet],
+        recoveryRoot,
+        purpose: "spec.apply",
+      });
+      const planned = await prepareMutation(mutation.input);
+      if (!planned.ok) throw new Error(planned.error);
+      const result = await failRealBusinessRename(
+        safeDiskPath(root, second),
+        () => executeRealMutation(mutation, planned.data),
+      );
+      expect(result).toMatchObject({
+        ok: true,
+        data: { status: "rolled-back", changed: [], replayed: false },
+      });
+      expect(new Uint8Array(readFileSync(safeDiskPath(root, first)))).toEqual(firstBefore);
+      expect(new Uint8Array(readFileSync(safeDiskPath(root, second)))).toEqual(secondBefore);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(recoveryRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("promotion 保留原 working Proposal.history，但 baseline after.history=null 且不写 history", () => {
+    const project: Protocol.ProjectContext = {
+      cwd: "D:/promotion",
+      docsRoot: "D:/promotion/project-docs/docs",
+      metaRoot: "D:/promotion/project-docs/.meta",
+    };
+    const baseline = makeMaterializedMutation(makeCompleteSnapshot(project, { kind: "baseline" }));
+    const workingBefore = makeMaterializedMutation(makeCompleteSnapshot(project, { kind: "version", id: "v0.2" }));
+    const changes = completeChangeSet(workingBefore.semantic);
+    const required = changes.decisions.map((decision) => decision.id);
+    const workingProposal = expectOk(proposeSpecChange({
+      before: workingBefore,
+      changes,
+      validation: validationFor(workingBefore.semantic, "final", false, required),
+    }), "working proposal");
+    const working = workingProposal.after;
+    const finalValidation = validationFor(working.semantic, "final", false);
+    const evidence = evidenceFor(working);
+    const confirmed = confirmationFor(working, evidence, finalValidation);
+    const originalWorking = cloneFixture(working);
+    const promoted = expectOk(proposePromotion({
+      baseline,
+      working,
+      confirmed,
+      evidence,
+      validation: finalValidation,
+    }), "promotion");
+    expect(working).toEqual(originalWorking);
+    expect(promoted.history).toEqual(working.history);
+    expect(promoted.after.history).toBeNull();
+    expect(promoted.after.semantic.version).toEqual({ kind: "baseline" });
+    expect(promoted.after.semantic.migration).toBeUndefined();
+    expect(promoted.after.storage.layout.view.historyPath).toBeNull();
+    expect(promoted.after.storage.entries.some((entry) => entry.key.role === "history")).toBe(false);
+    expect(promoted.writes.changes.some((change) => change.path.includes("spec-history"))).toBe(false);
+    expect(promoted.report.passed).toBe(true);
+
+    const missingAcceptance = cloneFixture(evidence);
+    missingAcceptance.checks = missingAcceptance.checks.filter((check) => check.runId !== "module_product");
+    missingAcceptance.fingerprint = expectOk(hashEvidence({
+      protocol: missingAcceptance.protocol,
+      semanticRevision: missingAcceptance.semanticRevision,
+      policyFingerprint: missingAcceptance.policyFingerprint,
+      checks: missingAcceptance.checks,
+    }), "missing acceptance evidence hash");
+    const rejected = proposePromotion({
+      baseline,
+      working,
+      confirmed: { ...confirmed, evidenceFingerprint: missingAcceptance.fingerprint },
+      evidence: missingAcceptance,
+      validation: finalValidation,
+    });
+    expect(expectFailure(rejected, "missing acceptance").code).toBe("ACCEPTANCE_FAILED");
+  });
+
+  it.each(["graph", "index", "history"] as const)(
+    "promotion 拒绝 rawhash 自洽但与 semantic/history 不一致的 %s storage",
+    (role) => {
+      const project: Protocol.ProjectContext = {
+        cwd: "D:/promotion-storage-mismatch",
+        docsRoot: "D:/promotion-storage-mismatch/project-docs/docs",
+        metaRoot: "D:/promotion-storage-mismatch/project-docs/.meta",
+      };
+      const baseline = makeMaterializedMutation(makeCompleteSnapshot(project, { kind: "baseline" }));
+      const workingBefore = makeMaterializedMutation(makeCompleteSnapshot(project, { kind: "version", id: "v0.5" }));
+      const changes = completeChangeSet(workingBefore.semantic);
+      const working = expectOk(proposeSpecChange({
+        before: workingBefore,
+        changes,
+        validation: validationFor(
+          workingBefore.semantic,
+          "final",
+          false,
+          changes.decisions.map((decision) => decision.id),
+        ),
+      }), "storage mismatch working").after;
+      const damaged = cloneFixture(working);
+      const entry = damaged.storage.entries.find((candidate) => candidate.key.role === role);
+      if (entry === undefined || entry.state !== "loaded") throw new Error(`missing loaded ${role}`);
+      entry.bytes = new Uint8Array(Buffer.from(
+        role === "history"
+          ? '{"history":null,"schema":"ait-spec-history/1"}\n'
+          : role === "graph"
+            ? '{"artifacts":[],"dependencyUses":[],"edges":[],"interfaceExports":[],"nodes":[],"schema":"ait-specgraph/1","testCoverage":[]}\n'
+            : '{"chunks":[],"documents":[],"schema":"ait-spec-index/1"}\n',
+        "utf8",
+      ));
+      entry.sha256 = rawSha256(entry.bytes);
+      damaged.storage = rehashStorage(damaged.storage);
+      const mismatched = rehashMutation(damaged);
+      const finalValidation = validationFor(mismatched.semantic, "final", false);
+      const evidence = evidenceFor(mismatched);
+      const confirmed = confirmationFor(mismatched, evidence, finalValidation);
+      const originalMismatched = cloneFixture(mismatched);
+      const result = proposePromotion({
+        baseline,
+        working: mismatched,
+        confirmed,
+        evidence,
+        validation: finalValidation,
+      });
+      const failure = expectFailure(result, `${role} semantic/storage mismatch`);
+      expect(["SOURCE_INVALID", "STALE_INPUT"]).toContain(failure.code);
+      expect(mismatched).toEqual(originalMismatched);
+    },
+  );
+
+  it("promotion 即使 active/confirmation/evidence 看似完整，也拒绝旧 source/artifact/auxiliary 未处置与 origin 错配", () => {
+    const project: Protocol.ProjectContext = {
+      cwd: "D:/promotion-incomplete-migration",
+      docsRoot: "D:/promotion-incomplete-migration/project-docs/docs",
+      metaRoot: "D:/promotion-incomplete-migration/project-docs/.meta",
+    };
+    const newBaseline = makeMaterializedMutation(makeCompleteSnapshot(project, { kind: "baseline" }));
+    const baselineDraft = cloneFixture(newBaseline);
+    baselineDraft.storage.entries = baselineDraft.storage.entries.map((entry) =>
+      entry.key.role === "profile"
+        ? { path: entry.path, key: cloneFixture(entry.key), state: "absent" as const }
+        : entry);
+    baselineDraft.storage = rehashStorage(baselineDraft.storage);
+    baselineDraft.profileState = {
+      persisted: "legacy-v019",
+      view: "spec-evolution/1",
+      sourceFingerprint: "f".repeat(64),
+      transition: {
+        from: "legacy-v019",
+        to: "spec-evolution/1",
+        migrationRevision: "a".repeat(64),
+      },
+    };
+    const baseline = rehashMutation(baselineDraft);
+    const working = makeIncompleteMigrationWorking(project);
+    const validation = validationFor(working.semantic, "final", false);
+    const evidence = evidenceFor(working);
+    const confirmed = confirmationFor(working, evidence, validation);
+    const incomplete = proposePromotion({ baseline, working, confirmed, evidence, validation });
+    const incompleteFailure = expectFailure(incomplete, "incomplete migration promotion");
+    expect(incompleteFailure.code, incompleteFailure.error).toBe("MIGRATION_INCOMPLETE");
+
+    const staleOrigin = cloneFixture(working);
+    if (staleOrigin.profileState.transition === null) throw new Error("migration transition missing");
+    staleOrigin.profileState.transition.migrationRevision = "9".repeat(64);
+    const staleWorking = rehashMutation(staleOrigin);
+    const staleValidation = validationFor(staleWorking.semantic, "final", false);
+    const staleEvidence = evidenceFor(staleWorking);
+    const staleConfirmed = confirmationFor(staleWorking, staleEvidence, staleValidation);
+    const stale = proposePromotion({
+      baseline,
+      working: staleWorking,
+      confirmed: staleConfirmed,
+      evidence: staleEvidence,
+      validation: staleValidation,
+    });
+    expect(expectFailure(stale, "stale migration origin").code).toBe("MIGRATION_STALE");
+  });
+
+  it("完整 source-only migration 经真实 dispositions/retiring/evidence 后可正向 promotion", () => {
+    const project: Protocol.ProjectContext = {
+      cwd: "D:/promotion-complete-migration",
+      docsRoot: "D:/promotion-complete-migration/project-docs/docs",
+      metaRoot: "D:/promotion-complete-migration/project-docs/.meta",
+    };
+    const baseline = makeLegacyMigrationBaseline(project);
+    const incompleteWorking = makeIncompleteMigrationWorking(project);
+    const changes = completeMigrationRetirementChanges(incompleteWorking.semantic);
+    const completedChange = expectOk(proposeSpecChange({
+      before: incompleteWorking,
+      changes,
+      validation: validationFor(
+        incompleteWorking.semantic,
+        "final",
+        false,
+        ["[TDD]-legacy_source"],
+      ),
+    }), "complete migration change");
+    expect(completedChange.report.passed).toBe(true);
+    const working = completedChange.after;
+    const validation = validationFor(working.semantic, "final", false);
+    const evidence = evidenceFor(working);
+    const confirmed = confirmationFor(working, evidence, validation);
+    const promoted = expectOk(proposePromotion({
+      baseline,
+      working,
+      confirmed,
+      evidence,
+      validation,
+    }), "complete migration promotion");
+    expect(promoted.report.passed).toBe(true);
+    expect(promoted.history).toEqual(working.history);
+    expect(promoted.after.history).toBeNull();
+    expect(promoted.after.semantic.migration).toBeUndefined();
+    expect(promoted.after.profileState).toMatchObject({
+      persisted: "spec-evolution/1",
+      view: "spec-evolution/1",
+      transition: null,
+    });
+    expect(promoted.after.semantic.chunks.some((chunk) => chunk.id === "[TDD]-legacy_source"))
+      .toBe(false);
+    expect(working.semantic.retiring.some((slice) =>
+      slice.obligations.some((obligation) => obligation.target === "src/legacy.ts")))
+      .toBe(true);
+    expect(promoted.writes.changes.some((change) =>
+      change.path === "project-docs/.meta/profile.json" && change.action === "write"))
+      .toBe(true);
+  });
+
+  it("legacy→new profile promotion codec 只归档累计批准 auxiliary，核对原字节并保留未知文件", () => {
+    const project: Protocol.ProjectContext = {
+      cwd: "D:/migration",
+      docsRoot: "D:/migration/project-docs/docs",
+      metaRoot: "D:/migration/project-docs/.meta",
+    };
+    const base = makeMaterializedMutation(makeCompleteSnapshot(project, { kind: "baseline" }));
+    const archivePath = "project-docs/legacy/obsolete-note.md";
+    const archiveBytes = new Uint8Array(Buffer.from("legacy bytes\n", "utf8"));
+    const baselineFingerprint = "a".repeat(64);
+    const storage = cloneFixture(base.storage);
+    storage.entries = storage.entries.map((entry) => entry.key.role === "profile"
+      ? {
+          path: entry.path,
+          key: cloneFixture(entry.key),
+          state: "absent" as const,
+        }
+      : entry);
+    storage.entries.push({
+      path: archivePath,
+      key: { role: "auxiliary", version: null, file: null },
+      state: "loaded",
+      sha256: rawSha256(archiveBytes),
+      bytes: archiveBytes,
+    });
+    const semantic = cloneFixture(base.semantic);
+    semantic.migration = {
+      protocol: "spec-migration/1",
+      baselineFingerprint,
+      sourceChunks: cloneFixture(base.semantic.chunks),
+      sourceEdges: cloneFixture(base.semantic.edges),
+      sourceDocuments: cloneFixture(base.semantic.documents),
+      sourceTestCoverage: cloneFixture(base.semantic.testCoverage),
+      sourceInterfaceExports: cloneFixture(base.semantic.interfaceExports),
+      sourceDependencyUses: cloneFixture(base.semantic.dependencyUses),
+      artifacts: [],
+      auxiliaryFiles: [{ path: archivePath, sha256: rawSha256(archiveBytes) }],
+      dispositions: {
+        protocol: "spec-migration/1",
+        chunks: [],
+        artifacts: [],
+        auxiliary_files: [],
+      },
+      observation: {
+        revision: "b".repeat(64),
+        hostCommit: "host",
+        docsCommit: "docs",
+        specRevision: "c".repeat(64),
+        configRevision: "d".repeat(64),
+      },
+      expectedArtifacts: [],
+      authorizedEffects: [],
+      artifactStates: [],
+    };
+    const migrationSemantic = rehashSnapshot(semantic);
+    const legacyBefore = rehashMutation({
+      semantic: migrationSemantic,
+      storage: rehashStorage(storage),
+      policy: base.policy,
+      profileState: {
+        persisted: "legacy-v019",
+        view: "spec-evolution/1",
+        sourceFingerprint: "e".repeat(64),
+        transition: {
+          from: "legacy-v019",
+          to: "spec-evolution/1",
+          migrationRevision: baselineFingerprint,
+        },
+      },
+      history: null,
+      revision: ZERO_SHA256,
+    });
+    const after = cloneFixture(base.semantic);
+    delete after.migration;
+    const promotedSemantic = rehashSnapshot(after);
+    const validation = validationFor(promotedSemantic, "final", false, []);
+    const batchWithoutId: Omit<Specs.ChangeBatch, "id"> = {
+      baseRevision: legacyBefore.revision,
+      changes: {
+        decisions: [],
+        graph: emptyGraphDelta(),
+        migration: {
+          protocol: "spec-migration/1",
+          chunks: [],
+          artifacts: [],
+          auxiliary_files: [{
+            path: archivePath,
+            before_sha256: rawSha256(archiveBytes),
+            action: "archive",
+            reason: "approved obsolete note archive",
+          }],
+        },
+      },
+      validation,
+      candidateSemanticRevision: promotedSemantic.revision,
+      reportFingerprint: "f".repeat(64),
+    };
+    const history: Specs.ChangeHistory = {
+      protocol: "spec-change/1",
+      basedOnRevision: legacyBefore.revision,
+      batches: [{
+        id: `chg-${expectOk(hashChangeBatch(batchWithoutId), "migration batch")}`,
+        ...batchWithoutId,
+      }],
+    };
+    const profileState: Specs.ProfileState = {
+      persisted: "spec-evolution/1",
+      view: "spec-evolution/1",
+      sourceFingerprint: ZERO_SHA256,
+      transition: null,
+    };
+    const materialized = expectOk(materializeSpecStorage({
+      before: legacyBefore,
+      after: promotedSemantic,
+      history,
+      profileState,
+    }), "migration promotion materialization");
+    expect(materialized.writes.changes).toContainEqual(expect.objectContaining({
+      path: archivePath,
+      action: "delete",
+      before: { state: "loaded", sha256: rawSha256(archiveBytes) },
+    }));
+    expect(materialized.writes.changes).toContainEqual(expect.objectContaining({
+      path: "project-docs/.meta/profile.json",
+      action: "write",
+      before: { state: "absent" },
+    }));
+    expect(materialized.storage.entries.some((entry) => entry.path === archivePath)).toBe(false);
+    expect(materialized.storage.entries.some((entry) => entry.path === "project-docs/notes/keep.txt")).toBe(true);
+    expect(materialized.storage.entries.some((entry) => entry.key.role === "history")).toBe(false);
+
+    const staleBatch = cloneFixture(batchWithoutId);
+    staleBatch.changes.migration!.auxiliary_files[0]!.before_sha256 = "0".repeat(64);
+    const staleHistory: Specs.ChangeHistory = {
+      protocol: "spec-change/1",
+      basedOnRevision: legacyBefore.revision,
+      batches: [{
+        id: `chg-${expectOk(hashChangeBatch(staleBatch), "stale migration batch")}`,
+        ...staleBatch,
+      }],
+    };
+    expect(expectFailure(materializeSpecStorage({
+      before: legacyBefore,
+      after: promotedSemantic,
+      history: staleHistory,
+      profileState,
+    }), "stale archive bytes").code).toBe("MIGRATION_STALE");
   });
 });

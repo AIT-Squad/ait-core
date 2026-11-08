@@ -11,28 +11,71 @@
 // 内联文档文本一律用行数组 join，避免 ``` 围栏自嵌套。
 
 import { afterEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parse as parseYaml } from "yaml";
 
+import {
+  readBytes as readScopedBytes,
+  withVerifiedOperation,
+} from "../src/foundation/io.js";
 import { resolveProjectRoot, type ProjectRoot } from "../src/foundation/root.js";
-import { IndexManager } from "../src/indexing/index-manager.js";
+import type * as Foundation from "../src/foundation/types.js";
+import { dumpModel } from "../src/foundation/yaml.js";
+import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import {
+  VersionMetaSchema,
+  hashMutation,
+  hashSnapshot,
+  hashStorage,
+  materializeSpecStorage,
+  type Spec,
+  type SpecGraph,
+  type Specs,
+} from "../src/doc-model/schemas.js";
+import type * as Protocol from "../src/protocol/types.js";
+import {
+  IndexManager,
+  rebuildBaseline as rebuildStoredBaseline,
+} from "../src/indexing/index-manager.js";
 import {
   SpecGraphStore,
   SpecGraphError,
   combinedView,
+  emptySpecState,
+  readStoredGraph,
+  syncSpecgraph,
   type EdgeRel,
   type SpecGraphErrorCode,
   type ViewEdge,
 } from "../src/specgraph/graph-model.js";
 import type { Direction } from "../src/api/types.js";
-import type { Spec, SpecGraph } from "../src/doc-model/schemas.js";
 import {
   queryDeps,
   analyzeImpact,
   detectCycle,
 } from "../src/specgraph/queries.js";
+import {
+  proposeSpecChange,
+  queryRelations,
+  readTestScope,
+  resolveArtifact,
+} from "../src/specgraph/model.js";
+import {
+  querySpecRelations,
+  readMutationSnapshot,
+  readSpecSnapshot,
+} from "../src/specgraph/snapshot.js";
+import { searchSpecContent } from "../src/search/keyword-search.js";
+import { summarizeSpecs } from "../src/search/baseline-summary.js";
+import {
+  executeMutation,
+  prepareMutation,
+  type Outcome as MutationOutcome,
+  type Plan as MutationPlan,
+} from "../src/transactions/mutations.js";
 
 let tmpDirs: string[] = [];
 
@@ -301,6 +344,7 @@ function expectFilesUnchanged(before: Map<string, { bytes: Buffer; mtime: number
 // :TEST 第 1 条 — sync
 // ---------------------------------------------------------------------------
 
+describe("legacy-v019 compatibility | preserved graph-model and query protections", () => {
 describe("sync", () => {
   it("只建节点不推断边：节点与基线索引一致、edges 为空", () => {
     const root = makeRoot();
@@ -1896,4 +1940,1117 @@ describe("真实语料", () => {
       expect(fs.readFileSync(graphPathOf(graphRoot)).equals(baselineBytes)).toBe(true);
     });
   }
+});
+
+});
+
+// ---------------------------------------------------------------------------
+// spec-evolution/1 — parent SpecGraph model + store acceptance
+//
+// This fixture deliberately starts from emptySpecState, creates an isolated
+// working view through the production materializer and finite transaction
+// engine, then lets proposeSpecChange create every document, node, edge,
+// artifact binding, and TEST scope. Markdown contains no relationship or
+// target-file declarations: those facts exist only in the authoritative graph.
+// ---------------------------------------------------------------------------
+
+const PARENT_VERSION = "v0.21";
+const PARENT_PROFILE_PATH = "project-docs/.meta/profile.json";
+const PARENT_NOTE_PATH = `project-docs/versions/${PARENT_VERSION}/fixture-note.txt`;
+const PARENT_ZERO_SHA256 = "0".repeat(64);
+let parentMutationSequence = 0;
+
+interface ParentProjectFixture {
+  project: Protocol.ProjectContext;
+}
+
+interface ParentChunkDefinition {
+  id: Protocol.ChunkId;
+  file: Protocol.SpecFile;
+  layer: Protocol.Layer;
+  containingChunk: Protocol.ChunkId | null;
+  role: Specs.Chunk["role"];
+  after: Protocol.ChunkId | null;
+  content: string;
+}
+
+interface ParentIntegratedFixture extends ParentProjectFixture {
+  version: Protocol.VersionRef;
+  empty: { snapshot: Specs.Snapshot; writes: Foundation.WriteSet };
+  baseline: Specs.MutationSnapshot;
+  workingBefore: Specs.MutationSnapshot;
+  workingAfter: Specs.MutationSnapshot;
+  semanticAfter: Specs.Snapshot;
+  proposal: Specs.Proposal;
+  definitions: ParentChunkDefinition[];
+  expectedDocuments: Map<Protocol.SpecFile, string>;
+  transactions: { plan: MutationPlan; outcome: MutationOutcome }[];
+}
+
+function parentProject(): ParentProjectFixture {
+  const cwd = mkTmp();
+  const docsRoot = path.join(cwd, "project-docs", "docs");
+  const metaRoot = path.join(cwd, "project-docs", ".meta");
+  fs.mkdirSync(docsRoot, { recursive: true });
+  fs.mkdirSync(metaRoot, { recursive: true });
+  return { project: { cwd, docsRoot, metaRoot } };
+}
+
+function parentSha256(value: string | Uint8Array): Protocol.Sha256 {
+  return createHash("sha256")
+    .update(typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value))
+    .digest("hex");
+}
+
+function parentData<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) {
+    const issues = result.details?.issues.map((issue) => issue.message).join(" | ") ?? "";
+    throw new Error(
+      `${label}: ${result.code}: ${result.error}${issues === "" ? "" : ` | ${issues}`}`,
+    );
+  }
+  return result.data;
+}
+
+function parentFailure(
+  code: Protocol.ErrorCode,
+  error: string,
+  field?: string,
+): Protocol.Failure {
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [{
+        code,
+        message: error,
+        severity: "block",
+        ...(field === undefined ? {} : { field }),
+      }],
+      retryable: code === "STALE_INPUT",
+      effect: "none",
+      recoveryId: null,
+    },
+  };
+}
+
+function parentProjectFile(
+  project: Protocol.ProjectContext,
+  projectPath: Protocol.ProjectPath,
+): string {
+  return path.join(project.cwd, ...projectPath.split("/"));
+}
+
+function parentTreeSnapshot(root: string): Map<string, { sha256: string; mtimeMs: number }> {
+  const result = new Map<string, { sha256: string; mtimeMs: number }>();
+  const visit = (directory: string): void => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        visit(absolute);
+      } else if (entry.isFile()) {
+        const relative = path.relative(root, absolute).replace(/\\/g, "/");
+        result.set(relative, {
+          sha256: parentSha256(fs.readFileSync(absolute)),
+          mtimeMs: fs.statSync(absolute).mtimeMs,
+        });
+      }
+    }
+  };
+  if (fs.existsSync(root)) visit(root);
+  return result;
+}
+
+function parentRequestFingerprint(writeSets: readonly Foundation.WriteSet[]): Protocol.Sha256 {
+  return parentSha256(JSON.stringify(writeSets.map((writeSet) => ({
+    root: path.resolve(writeSet.scope.root),
+    changes: writeSet.changes.map((change) => ({
+      path: change.path,
+      before: change.before,
+      action: change.action,
+      after: change.action === "write"
+        ? { sha256: parentSha256(change.bytes), bytes: change.bytes.byteLength }
+        : null,
+    })),
+  }))));
+}
+
+async function parentRevalidateWriteSets(
+  writeSets: readonly Foundation.WriteSet[],
+  revision: Protocol.Sha256,
+): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
+  for (const writeSet of writeSets) {
+    for (const change of writeSet.changes) {
+      const observed = await readScopedBytes({ scope: writeSet.scope, path: change.path });
+      if (!observed.ok) return observed;
+      if (observed.data.state === "unreadable") {
+        return parentFailure("READ_FAILED", observed.data.issue.message, change.path);
+      }
+      if (change.before.state === "absent") {
+        if (observed.data.state !== "absent") {
+          return parentFailure("STALE_INPUT", `expected absent source changed: ${change.path}`);
+        }
+      } else if (
+        observed.data.state !== "loaded" ||
+        observed.data.sha256 !== change.before.sha256
+      ) {
+        return parentFailure("STALE_INPUT", `loaded source changed: ${change.path}`);
+      }
+    }
+  }
+  return { ok: true, data: { revision } };
+}
+
+async function parentExecuteWriteSets(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  sourceRevision: Protocol.Sha256;
+  writeSets: Foundation.WriteSet[];
+  label: string;
+  revalidate?: () => Protocol.AsyncResult<{ revision: Protocol.Sha256 }>;
+}): Promise<{ plan: MutationPlan; outcome: MutationOutcome }> {
+  const writeSets = input.writeSets.filter((writeSet) => writeSet.changes.length > 0);
+  if (writeSets.length === 0) throw new Error(`${input.label}: transaction has no finite writes`);
+  const mutationId = `specgraph-parent-${String(++parentMutationSequence).padStart(6, "0")}`;
+  const requestFingerprint = parentRequestFingerprint(writeSets);
+  const purpose = "spec.apply";
+  const sourceCheck = input.revalidate ?? (() =>
+    parentRevalidateWriteSets(writeSets, input.sourceRevision));
+  const initialSource = await sourceCheck();
+  if (!initialSource.ok) parentData(initialSource, `${input.label} source check`);
+  if (initialSource.ok && initialSource.data.revision !== input.sourceRevision) {
+    throw new Error(`${input.label}: source check returned a different revision`);
+  }
+  const plan = parentData(await prepareMutation({
+    project: input.project,
+    mutationId,
+    requestFingerprint,
+    intent: { version: input.version, purpose, sourceRevision: input.sourceRevision },
+    fileSets: writeSets,
+    recoveryRoot: mkTmp(),
+  }), `${input.label} prepare`);
+  const authorityDirectory = mkTmp();
+  const authorityPath = path.join(authorityDirectory, `${mutationId}.json`);
+  const authority = {
+    schema: "specgraph-parent-operation-authority/1",
+    mutationId,
+    requestFingerprint,
+    sourceRevision: input.sourceRevision,
+    planFingerprint: plan.fingerprint,
+    purpose,
+  };
+  fs.writeFileSync(authorityPath, `${JSON.stringify(authority)}\n`, "utf8");
+  const readAuthority = async (): Protocol.AsyncResult<typeof authority> => {
+    let value: unknown;
+    try {
+      value = JSON.parse(await fs.promises.readFile(authorityPath, "utf8"));
+    } catch (error) {
+      return parentFailure(
+        "READ_FAILED",
+        `${input.label}: operation authority is unreadable: ${String(error)}`,
+      );
+    }
+    if (
+      value === null ||
+      typeof value !== "object" ||
+      (value as { schema?: unknown }).schema !== authority.schema ||
+      (value as { mutationId?: unknown }).mutationId !== mutationId ||
+      (value as { requestFingerprint?: unknown }).requestFingerprint !== requestFingerprint ||
+      (value as { sourceRevision?: unknown }).sourceRevision !== input.sourceRevision ||
+      (value as { planFingerprint?: unknown }).planFingerprint !== plan.fingerprint ||
+      (value as { purpose?: unknown }).purpose !== purpose
+    ) {
+      return parentFailure("OPERATION_INVALID", `${input.label}: operation authority changed`);
+    }
+    return { ok: true, data: authority };
+  };
+  const executed = await withVerifiedOperation({
+    authorize: async () => {
+      const current = await readAuthority();
+      if (!current.ok) return current;
+      const approval: Foundation.OperationApproval = {
+        project: structuredClone(input.project),
+        version: structuredClone(input.version),
+        purpose,
+        expectedRevision: input.sourceRevision,
+        grants: plan.executionUses.map((use) => ({
+          ...use.grant,
+          paths: [...use.grant.paths],
+        })),
+      };
+      return { ok: true, data: approval };
+    },
+    revalidate: async (approval) => {
+      const current = await readAuthority();
+      if (!current.ok) return current;
+      return current.data.sourceRevision === approval.expectedRevision
+        ? { ok: true, data: { revision: current.data.sourceRevision } }
+        : parentFailure("STALE_INPUT", `${input.label}: approved revision changed`);
+    },
+    execute: (operation) => executeMutation({ operation, plan }),
+  });
+  const outcome = parentData(executed, `${input.label} execute`);
+  if (outcome.status !== "completed") {
+    throw new Error(
+      `${input.label}: transaction ended ${outcome.status}: ${JSON.stringify(outcome.issues)}`,
+    );
+  }
+  return { plan, outcome };
+}
+
+function parentLayout(version: Protocol.VersionRef): Specs.LayoutView {
+  if (version.kind === "baseline") {
+    return {
+      version,
+      documentsRoot: "project-docs/docs",
+      graphPath: "project-docs/.meta/specgraph.yaml",
+      indexPath: "project-docs/.meta/chunks-index.yaml",
+      historyPath: null,
+      migrationPath: null,
+      retiringPath: "project-docs/.meta/spec-retiring/baseline.json",
+    };
+  }
+  return {
+    version,
+    documentsRoot: `project-docs/versions/${version.id}`,
+    graphPath: `project-docs/.meta/specgraph-${version.id}.yaml`,
+    indexPath: `project-docs/.meta/chunks-index-${version.id}.yaml`,
+    historyPath: `project-docs/.meta/spec-history/${version.id}.json`,
+    migrationPath: null,
+    retiringPath: `project-docs/.meta/spec-retiring/${version.id}.json`,
+  };
+}
+
+function parentEmptyWorkingPrestate(
+  baseline: Specs.MutationSnapshot,
+  version: Protocol.VersionRef,
+): Specs.MutationSnapshot {
+  const layout = parentLayout(version);
+  const semanticWithoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    profile: "spec-evolution/1",
+    project: structuredClone(baseline.semantic.project),
+    version: structuredClone(version),
+    chunks: [],
+    edges: [],
+    documents: [],
+    artifacts: [],
+    testCoverage: [],
+    interfaceExports: [],
+    dependencyUses: [],
+    retiring: [],
+  };
+  const semantic: Specs.Snapshot = {
+    ...semanticWithoutRevision,
+    revision: parentData(hashSnapshot(semanticWithoutRevision), "hash empty working semantic"),
+  };
+  const profile = baseline.storage.entries.find((entry) => entry.path === PARENT_PROFILE_PATH);
+  if (profile === undefined || profile.state !== "loaded") {
+    throw new Error("initialized baseline did not expose the persisted profile bytes");
+  }
+  const absent = (
+    projectPath: Protocol.ProjectPath,
+    role: Specs.StorageRole,
+  ): Specs.StorageEntry => ({
+    path: projectPath,
+    key: { role, version: structuredClone(version), file: null },
+    state: "absent",
+  });
+  const storageWithoutFingerprint: Omit<Specs.StorageSnapshot, "fingerprint"> = {
+    protocol: "spec-storage/1",
+    project: structuredClone(baseline.semantic.project),
+    layout: { view: layout, profilePath: PARENT_PROFILE_PATH },
+    completeRoots: [{
+      version: structuredClone(version),
+      role: "document",
+      root: layout.documentsRoot,
+      filePaths: [],
+    }],
+    entries: [
+      absent(layout.graphPath, "graph"),
+      absent(layout.indexPath, "index"),
+      ...(layout.historyPath === null ? [] : [absent(layout.historyPath, "history")]),
+      absent(layout.retiringPath, "retiring"),
+      structuredClone(profile),
+    ],
+  };
+  const storage: Specs.StorageSnapshot = {
+    ...storageWithoutFingerprint,
+    fingerprint: parentData(hashStorage(storageWithoutFingerprint), "hash empty working storage"),
+  };
+  const mutationWithoutRevision: Omit<Specs.MutationSnapshot, "revision"> = {
+    semantic,
+    storage,
+    policy: structuredClone(baseline.policy),
+    profileState: structuredClone(baseline.profileState),
+    history: null,
+  };
+  return {
+    ...mutationWithoutRevision,
+    revision: parentData(hashMutation(mutationWithoutRevision), "hash empty working mutation"),
+  };
+}
+
+function parentVersionMetaBytes(): Uint8Array {
+  const model = VersionMetaSchema.parse({
+    version: PARENT_VERSION,
+    created_at: "2026-11-07T00:00:00.000Z",
+    merged_at: null,
+    owner: "specgraph-parent-test",
+    changes: [],
+    dependencies: { based_on: null, conflicts_with: [], merge_after: [] },
+    snapshot: null,
+    phase: "tdd-creating",
+    title: "specgraph parent acceptance fixture",
+    prd_locked: false,
+    impl_locked: false,
+    docs_commit: null,
+    code_base: null,
+    code_result: null,
+    confirmed_plan: null,
+    revert_anchor: null,
+    recovery_journal: null,
+    historical_anchor_repairs: [],
+    generation: null,
+  });
+  return new Uint8Array(Buffer.from(dumpModel(model), "utf8"));
+}
+
+function parentDefinitions(): ParentChunkDefinition[] {
+  return [
+    {
+      id: "[PRD]-parent",
+      file: "prd/[PRD]-parent.md",
+      layer: "prd",
+      containingChunk: null,
+      role: "root",
+      after: null,
+      content: [
+        "<!-- @id:[PRD]-parent -->",
+        "<!-- @summary: 父级规格模型与存储闭环 -->",
+        "# Parent specification",
+        "**用户故事:** 维护者需要从空项目建立可追溯的完整规格图。",
+        "1. 验收：文档、图、制品属主、TEST 和只读查询在同一 revision 上一致。",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-parent",
+      file: "fsd/[FSD]-parent.md",
+      layer: "fsd",
+      containingChunk: null,
+      role: "root",
+      after: null,
+      content: [
+        "<!-- @id:[FSD]-parent -->",
+        "## Parent module",
+        "父模块组合规格模型、存储、事务和查询能力。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-parent:engine",
+      file: "fsd/[FSD]-parent.md",
+      layer: "fsd",
+      containingChunk: "[FSD]-parent",
+      role: "responsibility",
+      after: "[FSD]-parent",
+      content: [
+        "<!-- @id:[FSD]-parent:engine -->",
+        "## Parent engine",
+        "以显式图增量建立唯一文件属主并提供可重读的规格事实。",
+        "### 对外接口",
+        "export interface ParentEngine { read(): string }",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[FSD]-parent:TEST",
+      file: "fsd/[FSD]-parent.md",
+      layer: "fsd",
+      containingChunk: "[FSD]-parent",
+      role: "test",
+      after: "[FSD]-parent:engine",
+      content: [
+        "<!-- @id:[FSD]-parent:TEST -->",
+        "## Parent TEST",
+        "父模块独立验收必须保留完整 TEST 正文、真实失败与恢复现场。",
+        "### 对外接口",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[TDD]-parent_engine",
+      file: "tdd/[TDD]-parent_engine.md",
+      layer: "tdd",
+      containingChunk: null,
+      role: "root",
+      after: null,
+      content: [
+        "<!-- @id:[TDD]-parent_engine -->",
+        "## Parent engine file design",
+        "实现文件必须消费同一不可变快照并保持未改正文。",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[TDD]-parent_engine:TEST",
+      file: "tdd/[TDD]-parent_engine.md",
+      layer: "tdd",
+      containingChunk: "[TDD]-parent_engine",
+      role: "test",
+      after: "[TDD]-parent_engine",
+      content: [
+        "<!-- @id:[TDD]-parent_engine:TEST -->",
+        "## Parent engine TEST",
+        "验证成功、损坏输入、陈旧 revision 与零隐式关系。",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[TDD]-specgraph_tests",
+      file: "tdd/[TDD]-specgraph_tests.md",
+      layer: "tdd",
+      containingChunk: null,
+      role: "root",
+      after: null,
+      content: [
+        "<!-- @id:[TDD]-specgraph_tests -->",
+        "## SpecGraph parent test artifact",
+        "测试文件由独立测试 TDD 唯一拥有，正文不声明目标路径或关系实例。",
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "[TDD]-specgraph_tests:TEST",
+      file: "tdd/[TDD]-specgraph_tests.md",
+      layer: "tdd",
+      containingChunk: "[TDD]-specgraph_tests",
+      role: "test",
+      after: "[TDD]-specgraph_tests",
+      content: [
+        "<!-- @id:[TDD]-specgraph_tests:TEST -->",
+        "## SpecGraph tests TEST",
+        "1. 验证测试制品独立收集、执行和清理；禁止运行子测试脚本代替。",
+        "",
+      ].join("\n"),
+    },
+  ];
+}
+
+function parentExpectedDocuments(
+  definitions: readonly ParentChunkDefinition[],
+): Map<Protocol.SpecFile, string> {
+  const result = new Map<Protocol.SpecFile, string>();
+  for (const definition of definitions) {
+    result.set(definition.file, `${result.get(definition.file) ?? ""}${definition.content}`);
+  }
+  return result;
+}
+
+function parentChangeSet(definitions: readonly ParentChunkDefinition[]): Specs.ChangeSet {
+  return {
+    decisions: definitions.map((definition) => ({
+      id: definition.id,
+      action: "add" as const,
+      content: definition.content,
+      placement: { file: definition.file, after: definition.after },
+      reason: `establish ${definition.id} from the complete parent design`,
+    })),
+    graph: {
+      nodes: {
+        set: definitions.map((definition) => ({
+          id: definition.id,
+          file: definition.file,
+          layer: definition.layer,
+          containingChunk: definition.containingChunk,
+          role: definition.role,
+        })),
+        remove: [],
+      },
+      add: [
+        { src: "[PRD]-parent", dst: "[FSD]-parent", rel: "derives" },
+        { src: "[FSD]-parent:engine", dst: "[TDD]-parent_engine", rel: "details" },
+        { src: "[FSD]-parent:TEST", dst: "[TDD]-specgraph_tests", rel: "details" },
+      ],
+      remove: [],
+      artifactBindings: {
+        set: [
+          {
+            tdd: "tdd/[TDD]-parent_engine.md",
+            owner: "[TDD]-parent_engine",
+            target: "src/parent-engine.ts",
+          },
+          {
+            tdd: "tdd/[TDD]-specgraph_tests.md",
+            owner: "[TDD]-specgraph_tests",
+            target: "tests/specgraph.test.ts",
+          },
+        ],
+        removeOwners: [],
+      },
+      testCoverage: {
+        set: [
+          {
+            test: "[FSD]-parent:TEST",
+            kind: "module",
+            subjects: ["[FSD]-parent:engine"],
+            testTdds: ["tdd/[TDD]-specgraph_tests.md"],
+            childTests: [],
+            unitTargets: ["[TDD]-parent_engine:TEST"],
+            requiredRuns: [{
+              id: "module_specgraph_specgraph_tests",
+              testTdd: "tdd/[TDD]-specgraph_tests.md",
+              scenario: "[TDD]-specgraph_tests:TEST",
+            }],
+          },
+          {
+            test: "[TDD]-parent_engine:TEST",
+            kind: "unit",
+            subjects: ["[TDD]-parent_engine"],
+            testTdds: ["tdd/[TDD]-specgraph_tests.md"],
+            childTests: [],
+            unitTargets: [],
+            requiredRuns: [{
+              id: "unit_parent_engine",
+              testTdd: "tdd/[TDD]-specgraph_tests.md",
+              scenario: null,
+            }],
+          },
+          {
+            test: "[TDD]-specgraph_tests:TEST",
+            kind: "unit",
+            subjects: ["[TDD]-specgraph_tests"],
+            testTdds: ["tdd/[TDD]-specgraph_tests.md"],
+            childTests: [],
+            unitTargets: [],
+            requiredRuns: [{
+              id: "quality_specgraph_tests",
+              testTdd: "tdd/[TDD]-specgraph_tests.md",
+              scenario: null,
+            }],
+          },
+        ],
+        removeTests: [],
+      },
+      interfaceExports: { set: [], remove: [] },
+      dependencyUses: { set: [], remove: [] },
+    },
+  };
+}
+
+async function parentIntegratedFixture(): Promise<ParentIntegratedFixture> {
+  const fixture = parentProject();
+  const version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
+  const transactions: { plan: MutationPlan; outcome: MutationOutcome }[] = [];
+  const empty = parentData(emptySpecState({ project: fixture.project }), "emptySpecState");
+  transactions.push(await parentExecuteWriteSets({
+    project: fixture.project,
+    version: { kind: "baseline" },
+    sourceRevision: empty.snapshot.revision,
+    writeSets: [empty.writes],
+    label: "initialize empty baseline",
+  }));
+  const baseline = parentData(await readMutationSnapshot({
+    project: fixture.project,
+    version: { kind: "baseline" },
+  }), "read initialized baseline");
+
+  const workingPrestate = parentEmptyWorkingPrestate(baseline, version);
+  const materializedWorking = parentData(materializeSpecStorage({
+    before: workingPrestate,
+    after: workingPrestate.semantic,
+    history: null,
+    profileState: workingPrestate.profileState,
+  }), "materialize empty working view");
+  const fixtureWrites: Foundation.WriteSet = {
+    scope: { root: fixture.project.cwd },
+    changes: [
+      {
+        path: `project-docs/.meta/versions/${PARENT_VERSION}.yaml`,
+        before: { state: "absent" },
+        action: "write",
+        bytes: parentVersionMetaBytes(),
+      },
+      {
+        path: PARENT_NOTE_PATH,
+        before: { state: "absent" },
+        action: "write",
+        bytes: new Uint8Array(Buffer.from("parent fixture auxiliary bytes\r\n", "utf8")),
+      },
+    ],
+  };
+  transactions.push(await parentExecuteWriteSets({
+    project: fixture.project,
+    version,
+    sourceRevision: baseline.revision,
+    writeSets: [materializedWorking.writes, fixtureWrites],
+    label: "prepare empty working view",
+    revalidate: async () => {
+      const current = await readMutationSnapshot({
+        project: fixture.project,
+        version: { kind: "baseline" },
+        expectedMutationRevision: baseline.revision,
+      });
+      return current.ok ? { ok: true, data: { revision: current.data.revision } } : current;
+    },
+  }));
+
+  const workingBefore = parentData(await readMutationSnapshot({
+    project: fixture.project,
+    version,
+  }), "read empty working view");
+  const definitions = parentDefinitions();
+  const expectedDocuments = parentExpectedDocuments(definitions);
+  for (const [file, content] of expectedDocuments) {
+    const parsed = parentData(
+      parseSpecDocument({ file, version, content }),
+      `parse expected ${file}`,
+    );
+    expect(parsed.document.content).toBe(content);
+  }
+  const changes = parentChangeSet(definitions);
+  const proposal = parentData(proposeSpecChange({
+    before: workingBefore,
+    changes,
+    validation: {
+      stage: "final",
+      required: definitions.map((definition) => definition.id),
+      pendingAllowed: false,
+      policy: structuredClone(workingBefore.policy),
+    },
+  }), "propose complete parent specification");
+  if (!proposal.report.passed) {
+    throw new Error(
+      `parent proposal blocked: ${proposal.report.issues.map((issue) =>
+        `${issue.code}:${issue.message}`).join(" | ")}`,
+    );
+  }
+  transactions.push(await parentExecuteWriteSets({
+    project: fixture.project,
+    version,
+    sourceRevision: workingBefore.revision,
+    writeSets: [proposal.writes],
+    label: "commit complete parent specification",
+    revalidate: async () => {
+      const current = await readMutationSnapshot({
+        project: fixture.project,
+        version,
+        expectedMutationRevision: workingBefore.revision,
+      });
+      return current.ok ? { ok: true, data: { revision: current.data.revision } } : current;
+    },
+  }));
+  const workingAfter = parentData(await readMutationSnapshot({
+    project: fixture.project,
+    version,
+    expectedMutationRevision: proposal.after.revision,
+  }), "reload committed parent mutation");
+  const semanticAfter = parentData(await readSpecSnapshot({
+    project: fixture.project,
+    version,
+    expectedSemanticRevision: proposal.after.semantic.revision,
+  }), "reload committed parent semantic snapshot");
+  return {
+    ...fixture,
+    version,
+    empty,
+    baseline,
+    workingBefore,
+    workingAfter,
+    semanticAfter,
+    proposal,
+    definitions,
+    expectedDocuments,
+    transactions,
+  };
+}
+
+describe("quality_specgraph_tests", () => {
+  it("|", async () => {
+    // Independent quality scenario 1: deterministic fixture, finite writes, and no-op maintenance.
+    {
+    const fixture = parentProject();
+    const first = parentData(emptySpecState({ project: fixture.project }), "first empty state");
+    const second = parentData(emptySpecState({ project: fixture.project }), "second empty state");
+    expect(first).toEqual(second);
+    expect(first.writes.scope.root).toBe(fixture.project.cwd);
+    expect(first.writes.changes).toHaveLength(4);
+    expect(new Set(first.writes.changes.map((change) => change.path)).size).toBe(4);
+    expect(first.writes.changes.every((change) =>
+      change.before.state === "absent" && change.action === "write")).toBe(true);
+
+    const transaction = await parentExecuteWriteSets({
+      project: fixture.project,
+      version: { kind: "baseline" },
+      sourceRevision: first.snapshot.revision,
+      writeSets: [first.writes],
+      label: "quality empty initialization",
+    });
+    expect(transaction.plan.fileExecutions.length).toBeGreaterThan(0);
+    expect(transaction.outcome).toMatchObject({ status: "completed", replayed: false });
+    const baseline = parentData(await readMutationSnapshot({
+      project: fixture.project,
+      version: { kind: "baseline" },
+    }), "read quality baseline");
+    expect(baseline.semantic).toEqual(first.snapshot);
+
+    const noOp = parentData(materializeSpecStorage({
+      before: baseline,
+      after: baseline.semantic,
+      history: baseline.history,
+      profileState: baseline.profileState,
+    }), "no-op materialization");
+    expect(noOp.writes.changes).toEqual([]);
+    expect(noOp.storage.fingerprint).toBe(baseline.storage.fingerprint);
+
+    const projectDocs = path.join(fixture.project.cwd, "project-docs");
+    const beforeMaintenance = parentTreeSnapshot(projectDocs);
+    const rebuilt = parentData(await rebuildStoredBaseline({
+      project: fixture.project,
+    }), "rebuild empty baseline");
+    expect(rebuilt.index.chunks).toEqual([]);
+    expect(parentTreeSnapshot(projectDocs)).toEqual(beforeMaintenance);
+
+    const stale = await readMutationSnapshot({
+      project: fixture.project,
+      version: { kind: "baseline" },
+      expectedMutationRevision: "f".repeat(64),
+    });
+    expect(stale).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(parentTreeSnapshot(projectDocs)).toEqual(beforeMaintenance);
+    }
+
+    // A prepared plan is not authorization to overwrite a source that drifted
+    // after planning. The immutable authority binds the exact plan, while the
+    // transaction engine independently rechecks every recorded before state.
+    {
+      const drift = parentProject();
+      const empty = parentData(emptySpecState({ project: drift.project }), "drift empty state");
+      const writeSets = [empty.writes];
+      const mutationId = `specgraph-drift-${String(++parentMutationSequence).padStart(6, "0")}`;
+      const requestFingerprint = parentRequestFingerprint(writeSets);
+      const purpose = "spec.apply";
+      const plan = parentData(await prepareMutation({
+        project: drift.project,
+        mutationId,
+        requestFingerprint,
+        intent: {
+          version: { kind: "baseline" },
+          purpose,
+          sourceRevision: empty.snapshot.revision,
+        },
+        fileSets: writeSets,
+        recoveryRoot: mkTmp(),
+      }), "prepare drift plan");
+      const authorityPath = path.join(mkTmp(), `${mutationId}.json`);
+      const authorityBytes = Buffer.from(`${JSON.stringify({
+        schema: "specgraph-parent-operation-authority/1",
+        mutationId,
+        requestFingerprint,
+        sourceRevision: empty.snapshot.revision,
+        planFingerprint: plan.fingerprint,
+        purpose,
+      })}\n`, "utf8");
+      fs.writeFileSync(authorityPath, authorityBytes);
+      const readAuthority = async (): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> => {
+        try {
+          return (await fs.promises.readFile(authorityPath)).equals(authorityBytes)
+            ? { ok: true, data: { revision: empty.snapshot.revision } }
+            : parentFailure("OPERATION_INVALID", "drift authority bytes changed");
+        } catch (error) {
+          return parentFailure("READ_FAILED", `drift authority unreadable: ${String(error)}`);
+        }
+      };
+      const driftPath = parentProjectFile(
+        drift.project,
+        "project-docs/.meta/chunks-index.yaml",
+      );
+      fs.writeFileSync(driftPath, "external drift\n", "utf8");
+      const beforeRejectedExecute = parentTreeSnapshot(
+        path.join(drift.project.cwd, "project-docs"),
+      );
+      const rejected = await withVerifiedOperation({
+        authorize: async () => {
+          const current = await readAuthority();
+          if (!current.ok) return current;
+          return {
+            ok: true,
+            data: {
+              project: structuredClone(drift.project),
+              version: { kind: "baseline" } as const,
+              purpose,
+              expectedRevision: current.data.revision,
+              grants: plan.executionUses.map((use) => ({
+                ...use.grant,
+                paths: [...use.grant.paths],
+              })),
+            },
+          };
+        },
+        revalidate: async (approval) => {
+          const current = await readAuthority();
+          if (!current.ok) return current;
+          return current.data.revision === approval.expectedRevision
+            ? current
+            : parentFailure("STALE_INPUT", "drift authority revision changed");
+        },
+        execute: (operation) => executeMutation({ operation, plan }),
+      });
+      expect(rejected).toMatchObject({
+        ok: false,
+        code: "STALE_INPUT",
+        details: { effect: "none" },
+      });
+      expect(parentTreeSnapshot(path.join(drift.project.cwd, "project-docs")))
+        .toEqual(beforeRejectedExecute);
+    }
+
+    // Independent quality scenario 2: valid miss versus corrupt/stale read-only failures.
+    {
+    const fixture = await parentIntegratedFixture();
+    const projectDocs = path.join(fixture.project.cwd, "project-docs");
+    const beforeReads = parentTreeSnapshot(projectDocs);
+
+    expect(parentData(queryRelations({
+      snapshot: fixture.semanticAfter,
+      target: "[TDD]-does_not_exist",
+    }), "pure unknown relation query")).toEqual({ found: false, edges: [] });
+    expect(parentData(await querySpecRelations({
+      project: fixture.project,
+      target: "[TDD]-does_not_exist",
+      version: PARENT_VERSION,
+    }), "stored unknown relation query")).toMatchObject({ found: false, edges: [] });
+
+    const corruptSnapshot = structuredClone(fixture.semanticAfter);
+    corruptSnapshot.revision = PARENT_ZERO_SHA256;
+    for (const result of [
+      queryRelations({ snapshot: corruptSnapshot, target: "[FSD]-parent" }),
+      searchSpecContent({ snapshot: corruptSnapshot, query: "Parent" }),
+      summarizeSpecs({ snapshot: corruptSnapshot }),
+    ]) {
+      expect(result).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    }
+    const staleSemantic = await readSpecSnapshot({
+      project: fixture.project,
+      version: fixture.version,
+      expectedSemanticRevision: "f".repeat(64),
+    });
+    const staleMutation = await readMutationSnapshot({
+      project: fixture.project,
+      version: fixture.version,
+      expectedMutationRevision: "e".repeat(64),
+    });
+    expect(staleSemantic).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(staleMutation).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(parentTreeSnapshot(projectDocs)).toEqual(beforeReads);
+
+    const graphPath = parentProjectFile(
+      fixture.project,
+      `project-docs/.meta/specgraph-${PARENT_VERSION}.yaml`,
+    );
+    fs.writeFileSync(graphPath, "{malformed graph", "utf8");
+    const damaged = parentTreeSnapshot(projectDocs);
+    const malformedSemantic = await readSpecSnapshot({
+      project: fixture.project,
+      version: fixture.version,
+    });
+    const malformedMutation = await readMutationSnapshot({
+      project: fixture.project,
+      version: fixture.version,
+    });
+    const malformedQuery = await querySpecRelations({
+      project: fixture.project,
+      target: "[FSD]-parent",
+      version: PARENT_VERSION,
+    });
+    expect(malformedSemantic).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(malformedMutation).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(malformedQuery).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(parentTreeSnapshot(projectDocs)).toEqual(damaged);
+    }
+  });
+});
+
+describe("module_specgraph_specgraph_tests", () => {
+  it("|", async () => {
+    const fixture = await parentIntegratedFixture();
+    expect(fixture.transactions).toHaveLength(3);
+    expect(fixture.transactions.every(({ plan, outcome }) =>
+      plan.fileExecutions.length > 0 && outcome.status === "completed")).toBe(true);
+    expect(fixture.proposal.report.passed).toBe(true);
+    expect(fixture.proposal.history.batches).toHaveLength(1);
+    expect(fixture.proposal.touched).toEqual(
+      fixture.definitions.map((definition) => definition.id).sort(),
+    );
+    expect(fixture.workingAfter.revision).toBe(fixture.proposal.after.revision);
+    expect(fixture.workingAfter.storage.fingerprint)
+      .toBe(fixture.proposal.after.storage.fingerprint);
+    expect(fixture.workingAfter.history?.batches.map((batch) => batch.id))
+      .toEqual(fixture.proposal.after.history?.batches.map((batch) => batch.id));
+    expect(fixture.semanticAfter).toEqual(fixture.proposal.after.semantic);
+
+    for (const [file, expected] of fixture.expectedDocuments) {
+      const document = fixture.semanticAfter.documents.find((candidate) => candidate.file === file);
+      expect(document?.content, file).toBe(expected);
+      expect(document?.sha256, file).toBe(parentSha256(expected));
+      expect(expected).not.toContain("target_file:");
+      expect(expected).not.toContain("depends_on");
+      expect(expected).not.toContain("details:");
+    }
+    const moduleTest = fixture.semanticAfter.chunks.find(
+      (chunk) => chunk.id === "[FSD]-parent:TEST",
+    );
+    const artifactTest = fixture.semanticAfter.chunks.find(
+      (chunk) => chunk.id === "[TDD]-specgraph_tests:TEST",
+    );
+    expect(moduleTest?.content).toBe(
+      fixture.definitions.find((definition) => definition.id === "[FSD]-parent:TEST")?.content,
+    );
+    expect(artifactTest?.content).toBe(
+      fixture.definitions.find((definition) =>
+        definition.id === "[TDD]-specgraph_tests:TEST")?.content,
+    );
+    expect(fs.readFileSync(parentProjectFile(fixture.project, PARENT_NOTE_PATH))).toEqual(
+      Buffer.from("parent fixture auxiliary bytes\r\n", "utf8"),
+    );
+
+    const implementationArtifact = parentData(resolveArtifact({
+      snapshot: fixture.semanticAfter,
+      tdd: "tdd/[TDD]-parent_engine.md",
+    }), "resolve implementation artifact");
+    const testArtifact = parentData(resolveArtifact({
+      snapshot: fixture.semanticAfter,
+      tdd: "tdd/[TDD]-specgraph_tests.md",
+    }), "resolve test artifact");
+    expect(implementationArtifact).toMatchObject({
+      fsd: "fsd/[FSD]-parent.md",
+      owner: "[TDD]-parent_engine",
+      target: "src/parent-engine.ts",
+    });
+    expect(testArtifact).toMatchObject({
+      fsd: "fsd/[FSD]-parent.md",
+      owner: "[TDD]-specgraph_tests",
+      target: "tests/specgraph.test.ts",
+    });
+    const moduleScope = parentData(readTestScope({
+      snapshot: fixture.semanticAfter,
+      target: "[FSD]-parent",
+    }), "read module TEST scope");
+    const qualityScope = parentData(readTestScope({
+      snapshot: fixture.semanticAfter,
+      target: "tdd/[TDD]-specgraph_tests.md",
+    }), "read test artifact scope");
+    expect(moduleScope.pending).toEqual([]);
+    expect(moduleScope.targets).toEqual([expect.objectContaining({
+      id: "[FSD]-parent:TEST",
+      kind: "module",
+      subjectChunks: ["[FSD]-parent:engine"],
+      requiredRuns: [expect.objectContaining({ id: "module_specgraph_specgraph_tests" })],
+    })]);
+    expect(qualityScope.targets).toEqual([expect.objectContaining({
+      id: "[TDD]-specgraph_tests:TEST",
+      kind: "unit",
+      subjectChunks: ["[TDD]-specgraph_tests"],
+      requiredRuns: [expect.objectContaining({ id: "quality_specgraph_tests" })],
+    })]);
+
+    const projectDocs = path.join(fixture.project.cwd, "project-docs");
+    const beforeQueries = parentTreeSnapshot(projectDocs);
+    expect(parentData(queryRelations({
+      snapshot: fixture.semanticAfter,
+      target: "[FSD]-parent:engine",
+      direction: "out",
+      rels: ["details"],
+    }), "pure details query")).toEqual({
+      found: true,
+      edges: [{ src: "[FSD]-parent:engine", dst: "[TDD]-parent_engine", rel: "details" }],
+    });
+    expect(parentData(queryRelations({
+      snapshot: fixture.semanticAfter,
+      target: "[FSD]-parent:engine",
+      rels: [],
+    }), "pure empty relation filter")).toEqual({ found: true, edges: [] });
+
+    const explicit = parentData(await querySpecRelations({
+      project: fixture.project,
+      target: "[FSD]-parent:engine",
+      direction: "out",
+      rels: ["details"],
+      version: PARENT_VERSION,
+    }), "stored explicit relation query");
+    const selected = parentData(await querySpecRelations({
+      project: fixture.project,
+      target: "[FSD]-parent:engine",
+      direction: "out",
+      rels: ["details"],
+    }), "stored active relation query");
+    expect(explicit).toMatchObject({
+      found: true,
+      edges: [{ src: "[FSD]-parent:engine", dst: "[TDD]-parent_engine", rel: "details" }],
+      revision: fixture.semanticAfter.revision,
+    });
+    expect(selected).toEqual(explicit);
+
+    const search = parentData(searchSpecContent({
+      snapshot: fixture.semanticAfter,
+      query: "父模块独立验收",
+    }), "search complete parent TEST");
+    expect(search.hits).toEqual([expect.objectContaining({
+      source: expect.objectContaining({ chunk: "[FSD]-parent:TEST" }),
+      text: "父模块独立验收必须保留完整 TEST 正文、真实失败与恢复现场。",
+    })]);
+    const summary = parentData(summarizeSpecs({
+      snapshot: fixture.semanticAfter,
+    }), "summarize parent snapshot");
+    expect(summary).toMatchObject({
+      revision: fixture.semanticAfter.revision,
+      counts: { prd: 1, fsd: 3, tdd: 4 },
+    });
+    expect(summary.items).toHaveLength(8);
+    expect(summary.items.find((item) => item.id === "[PRD]-parent")?.summary)
+      .toBe("父级规格模型与存储闭环");
+
+    const stored = parentData(await readStoredGraph({
+      project: fixture.project,
+      version: PARENT_VERSION,
+    }), "read authoritative stored graph");
+    expect(stored.graph.specs).toHaveLength(8);
+    expect(stored.graph.edges).toHaveLength(3);
+    expect(stored.graph.specs.find((spec) => spec.chunk_id === "[TDD]-specgraph_tests")?.metadata)
+      .toMatchObject({
+        artifact_binding: {
+          tdd: "tdd/[TDD]-specgraph_tests.md",
+          owner: "[TDD]-specgraph_tests",
+          target: "tests/specgraph.test.ts",
+        },
+      });
+    expect(stored.graph.specs.find((spec) =>
+      spec.chunk_id === "[TDD]-specgraph_tests:TEST")?.metadata)
+      .toHaveProperty("test_coverage");
+
+    const noOp = parentData(materializeSpecStorage({
+      before: fixture.workingAfter,
+      after: fixture.workingAfter.semantic,
+      history: fixture.workingAfter.history,
+      profileState: fixture.workingAfter.profileState,
+    }), "materialize committed parent no-op");
+    expect(noOp.writes.changes).toEqual([]);
+    expect(noOp.storage.fingerprint).toBe(fixture.workingAfter.storage.fingerprint);
+    expect(parentTreeSnapshot(projectDocs)).toEqual(beforeQueries);
+
+    const synced = parentData(await syncSpecgraph({
+      project: fixture.project,
+    }), "no-op authoritative graph maintenance");
+    expect(synced.graph.specs).toEqual([]);
+    expect(synced.graph.edges).toEqual([]);
+    expect(parentTreeSnapshot(projectDocs)).toEqual(beforeQueries);
+    const restarted = parentData(await readMutationSnapshot({
+      project: structuredClone(fixture.project),
+      version: structuredClone(fixture.version),
+      expectedMutationRevision: fixture.workingAfter.revision,
+    }), "restart parent mutation read");
+    expect(restarted).toEqual(fixture.workingAfter);
+  });
 });

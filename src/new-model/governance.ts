@@ -5,16 +5,24 @@ import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import type { ProjectRoot } from "../foundation/root.js";
 import { ConfigUnreadableError, loadConfig } from "../foundation/config.js";
-import { ensureWithin } from "../foundation/io.js";
+import { ensureWithin, readBytes } from "../foundation/io.js";
 import { loadModel } from "../foundation/yaml.js";
 import { runGitSync } from "../git/runner.js";
-import { VersionMetaSchema } from "../doc-model/schemas.js";
+import { hashReport, VersionMetaSchema, type Specs } from "../doc-model/schemas.js";
 import {
   ChunkParseError, isLegalChunkId, parseFile, type Chunk, type ParsedFile,
 } from "../doc-model/chunk-parser.js";
+import type * as Protocol from "../protocol/types.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import { combinedView } from "../specgraph/graph-model.js";
-import { normalizeTargetFile } from "./validator.js";
+import { readMutationSnapshot } from "../specgraph/snapshot.js";
+import {
+  buildInterfaceReviewContext,
+  evaluateInterfaceReview,
+  readInterfaceReviewRecords,
+  type InterfaceReviewSubmission,
+} from "../evidence/interface-review.js";
+import { normalizeTargetFile, validateSpec } from "./validator.js";
 
 export interface GovernanceFinding {
   code: string;
@@ -425,5 +433,516 @@ export function evaluateGovernance(root: ProjectRoot, version?: string | null): 
     warnings: ordered.filter((finding) => finding.enforcement === "warn"),
     target_file_missing: ordered.filter((finding) => finding.code === "TDD_TARGET_FILE_MISSING"),
     derives_residue: ordered.filter((finding) => finding.code === "DERIVES_RESIDUE"),
+  };
+}
+
+type LayerGovernanceInput = {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionId;
+  stage: Protocol.Layer;
+  required: Protocol.ChunkId[];
+  pendingAllowed: boolean;
+  review?: InterfaceReviewSubmission;
+};
+
+interface TargetObservation {
+  target: Protocol.ProjectPath;
+  signature: string;
+  issues: Protocol.Issue[];
+}
+
+interface ReviewObservation {
+  signature: string;
+  issues: Protocol.Issue[];
+}
+
+function governanceFailure<T>(
+  code: Protocol.ErrorCode,
+  error: string,
+  issues: Protocol.Issue[] = [],
+  retryable = false,
+): Protocol.Result<T> {
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues,
+      retryable,
+      effect: "none",
+      recoveryId: null,
+    },
+  };
+}
+
+function parseLayerGovernanceInput(input: unknown): Protocol.Result<LayerGovernanceInput> {
+  let descriptors: Record<string, PropertyDescriptor>;
+  let symbols: symbol[];
+  try {
+    if (input === null || typeof input !== "object" || Array.isArray(input)) {
+      return governanceFailure("USAGE_ERROR", "evaluateLayerGovernance input must be a plain data object");
+    }
+    descriptors = Object.getOwnPropertyDescriptors(input);
+    symbols = Object.getOwnPropertySymbols(input);
+  } catch {
+    return governanceFailure("USAGE_ERROR", "evaluateLayerGovernance input cannot be inspected safely");
+  }
+  const requiredKeys = ["pendingAllowed", "project", "required", "stage", "version"];
+  const allowedKeys = new Set([...requiredKeys, "review"]);
+  const keys = Object.keys(descriptors);
+  if (
+    symbols.length !== 0 ||
+    requiredKeys.some((key) => !Object.hasOwn(descriptors, key)) ||
+    keys.some((key) => !allowedKeys.has(key)) ||
+    keys.some((key) => !("value" in descriptors[key]!))
+  ) {
+    return governanceFailure(
+      "USAGE_ERROR",
+      "evaluateLayerGovernance requires project, version, stage, required, pendingAllowed, and optional review only",
+    );
+  }
+  const project = descriptors.project!.value as unknown;
+  const version = descriptors.version!.value as unknown;
+  const stage = descriptors.stage!.value as unknown;
+  const required = descriptors.required!.value as unknown;
+  const pendingAllowed = descriptors.pendingAllowed!.value as unknown;
+  const review = descriptors.review?.value as unknown;
+  if (typeof version !== "string" || !/^v\d+\.\d+$/.test(version)) {
+    return governanceFailure("USAGE_ERROR", "version must be a canonical v<major>.<minor> id");
+  }
+  if (stage !== "prd" && stage !== "fsd" && stage !== "tdd") {
+    return governanceFailure(
+      "USAGE_ERROR",
+      "evaluateLayerGovernance only supports prd, fsd, and tdd; codegen/final require their dedicated providers",
+    );
+  }
+  if (
+    !Array.isArray(required) ||
+    required.some((value) => typeof value !== "string" || value.length === 0) ||
+    new Set(required).size !== required.length
+  ) {
+    return governanceFailure("USAGE_ERROR", "required must be an array of unique non-empty chunk ids");
+  }
+  if (typeof pendingAllowed !== "boolean") {
+    return governanceFailure("USAGE_ERROR", "pendingAllowed must be boolean");
+  }
+  if (review !== undefined && stage !== "fsd") {
+    return governanceFailure("USAGE_ERROR", "inline review is only accepted for the fsd stage");
+  }
+  return {
+    ok: true,
+    data: {
+      project: project as Protocol.ProjectContext,
+      version,
+      stage,
+      required: [...required] as Protocol.ChunkId[],
+      pendingAllowed,
+      ...(review === undefined ? {} : { review: review as InterfaceReviewSubmission }),
+    },
+  };
+}
+
+function blockIssues(failure: Protocol.Failure): Protocol.Issue[] {
+  const issues = failure.details?.issues.length
+    ? failure.details.issues
+    : [{ code: failure.code, message: failure.error, severity: "block" as const }];
+  return issues.map((issue) => ({ ...issue, severity: "block" as const }));
+}
+
+function compareIssues(left: Protocol.Issue, right: Protocol.Issue): number {
+  for (const key of ["severity", "code", "file", "chunk", "field"] as const) {
+    const result = compare(left[key] ?? "", right[key] ?? "");
+    if (result !== 0) return result;
+  }
+  if (left.line === undefined && right.line !== undefined) return -1;
+  if (left.line !== undefined && right.line === undefined) return 1;
+  if (left.line !== undefined && right.line !== undefined && left.line !== right.line) {
+    return left.line - right.line;
+  }
+  return compare(left.message, right.message);
+}
+
+function stableIssues(issues: Protocol.Issue[]): Protocol.Issue[] {
+  const unique = new Map<string, Protocol.Issue>();
+  for (const issue of issues) {
+    const key = JSON.stringify([
+      issue.code,
+      issue.message,
+      issue.file ?? null,
+      issue.chunk ?? null,
+      issue.field ?? null,
+      issue.line ?? null,
+    ]);
+    const existing = unique.get(key);
+    if (existing === undefined || issue.severity === "block") unique.set(key, issue);
+  }
+  return [...unique.values()].sort(compareIssues);
+}
+
+function pendingImpactSignature(issues: Protocol.Issue[]): string {
+  return JSON.stringify(stableIssues(issues).map((issue) => [
+    issue.code,
+    issue.message,
+    issue.severity,
+    issue.file ?? null,
+    issue.chunk ?? null,
+    issue.field ?? null,
+    issue.line ?? null,
+  ]));
+}
+
+function layerImpactIssues(input: {
+  snapshot: Specs.Snapshot;
+  pending: Protocol.Issue[];
+  stage: Protocol.Layer;
+  pendingAllowed: boolean;
+}): Protocol.Result<Protocol.Issue[]> {
+  const active = new Map(input.snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+  const historical = new Map<string, Set<Protocol.Layer>>();
+  const remember = (chunk: Specs.Chunk): void => {
+    if (active.has(chunk.id)) return;
+    const key = `${chunk.id}\0${chunk.file}`;
+    const layers = historical.get(key) ?? new Set<Protocol.Layer>();
+    layers.add(chunk.layer);
+    historical.set(key, layers);
+  };
+  input.snapshot.migration?.sourceChunks.forEach(remember);
+  input.snapshot.retiring.forEach((slice) => slice.chunks.forEach(remember));
+  const ranks: Readonly<Record<Protocol.Layer, number>> = { prd: 0, fsd: 1, tdd: 2 };
+  const issues: Protocol.Issue[] = [];
+  for (const issue of input.pending) {
+    const current = issue.chunk === undefined ? undefined : active.get(issue.chunk);
+    const layers = issue.chunk === undefined || issue.file === undefined
+      ? undefined
+      : historical.get(`${issue.chunk}\0${issue.file}`);
+    const layer = current === undefined
+      ? layers?.size === 1 ? layers.values().next().value : undefined
+      : current.file === issue.file ? current.layer : undefined;
+    if (issue.code !== "IMPACT_PENDING" || layer === undefined) {
+      return governanceFailure(
+        "SOURCE_INVALID",
+        "Pending impact has no unambiguous current, retiring, or migration source",
+        [{
+          code: "SOURCE_INVALID",
+          message: "Pending impact must identify its actual source chunk, file, and layer.",
+          severity: "block",
+          ...(issue.chunk === undefined ? {} : { chunk: issue.chunk }),
+          ...(issue.file === undefined ? {} : { file: issue.file }),
+          field: "impact",
+        }],
+      );
+    }
+    issues.push({
+      ...issue,
+      severity: !input.pendingAllowed || ranks[layer] <= ranks[input.stage]
+        ? "block" : "warning",
+    });
+  }
+  return { ok: true, data: issues };
+}
+
+function reviewStateIssue(
+  state: "missing" | "pending" | "stale" | "blocked",
+): Protocol.Issue {
+  const code = state === "stale"
+    ? "INTERFACE_REVIEW_STALE"
+    : state === "blocked"
+      ? "INTERFACE_REVIEW_BLOCKED"
+      : "INTERFACE_REVIEW_REQUIRED";
+  return {
+    code,
+    message: `Interface review is ${state}.`,
+    severity: "block",
+    field: "interfaceReview.state",
+  };
+}
+
+async function observeInterfaceReview(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionId;
+  snapshot: Specs.Snapshot;
+  review?: InterfaceReviewSubmission;
+}): Protocol.AsyncResult<ReviewObservation> {
+  const records = await readInterfaceReviewRecords({
+    project: input.project,
+    version: input.version,
+  });
+  if (!records.ok) return records;
+  const recordSignature = records.data.records.map((record) => [
+    record.target_chunk,
+    record.source_fingerprint,
+    record.rule_version,
+    record.record_fingerprint,
+  ]).sort((left, right) => compare(JSON.stringify(left), JSON.stringify(right)));
+  const context = buildInterfaceReviewContext({
+    snapshot: input.snapshot,
+    existing: records.data.records,
+  });
+  if (!context.ok) {
+    const issues = stableIssues(blockIssues(context));
+    return {
+      ok: true,
+      data: {
+        signature: JSON.stringify({ records: recordSignature, failure: context.code, issues }),
+        issues,
+      },
+    };
+  }
+  const evaluated = evaluateInterfaceReview({
+    context: context.data,
+    existing: records.data.records,
+    ...(input.review === undefined ? {} : { submission: input.review }),
+  });
+  if (!evaluated.ok) {
+    const issues = stableIssues(blockIssues(evaluated));
+    return {
+      ok: true,
+      data: {
+        signature: JSON.stringify({
+          context: context.data.request_fingerprint,
+          records: recordSignature,
+          failure: evaluated.code,
+          issues,
+        }),
+        issues,
+      },
+    };
+  }
+  const status = evaluated.data.status;
+  const issues = status.state === "valid"
+    ? stableIssues([...status.issues])
+    : stableIssues(status.issues.map((issue) => ({ ...issue, severity: "block" as const })));
+  const completedIssues = status.state !== "valid" && issues.length === 0
+    ? [reviewStateIssue(status.state)]
+    : issues;
+  return {
+    ok: true,
+    data: {
+      signature: JSON.stringify({
+        context: context.data.request_fingerprint,
+        records: recordSignature,
+        state: status.state,
+        required: status.required_targets,
+        valid: status.valid_targets,
+        issues: completedIssues,
+      }),
+      issues: completedIssues,
+    },
+  };
+}
+
+async function observeTarget(
+  project: Protocol.ProjectContext,
+  target: Protocol.ProjectPath,
+): Promise<TargetObservation> {
+  const result = await readBytes({ scope: { root: project.cwd }, path: target });
+  if (!result.ok) {
+    return {
+      target,
+      signature: `failure\0${result.code}\0${result.error}`,
+      issues: blockIssues(result).map((issue) => ({
+        ...issue,
+        ...(issue.file === undefined ? { file: target } : {}),
+      })),
+    };
+  }
+  if (result.data.state === "loaded") {
+    return { target, signature: `loaded\0${result.data.sha256}`, issues: [] };
+  }
+  if (result.data.state === "absent") {
+    // A graph-bound target may legitimately be pending before code generation.
+    return { target, signature: "absent", issues: [] };
+  }
+  return {
+    target,
+    signature: `unreadable\0${result.data.issue.code}\0${result.data.issue.message}`,
+    issues: [{ ...result.data.issue, severity: "block" }],
+  };
+}
+
+async function artifactTargetIssues(input: {
+  project: Protocol.ProjectContext;
+  snapshot: Specs.Snapshot;
+}): Protocol.AsyncResult<Protocol.Issue[]> {
+  const targets = [...new Set(input.snapshot.artifacts.map((binding) => binding.target))].sort(compare);
+  const first = await Promise.all(targets.map((target) => observeTarget(input.project, target)));
+  const second = await Promise.all(targets.map((target) => observeTarget(input.project, target)));
+  for (let index = 0; index < first.length; index += 1) {
+    if (first[index]!.signature === second[index]!.signature) continue;
+    const target = first[index]!.target;
+    return governanceFailure(
+      "STALE_INPUT",
+      `Artifact target changed while evaluating governance: ${target}`,
+      [{
+        code: "STALE_INPUT",
+        message: `Artifact target changed while evaluating governance: ${target}`,
+        severity: "block",
+        file: target,
+      }],
+      true,
+    );
+  }
+  return {
+    ok: true,
+    data: first.flatMap((observation) => observation.issues),
+  };
+}
+
+/**
+ * Package-internal spec-evolution layer gate. The legacy synchronous APIs above
+ * remain the compatibility surface; codegen/final stay owned by their future
+ * Generation and Acceptance providers rather than being inferred here.
+ */
+export async function evaluateLayerGovernance(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionId;
+  stage: Protocol.Layer;
+  required: Protocol.ChunkId[];
+  pendingAllowed: boolean;
+  review?: InterfaceReviewSubmission;
+}): Protocol.AsyncResult<Protocol.CheckReport> {
+  const parsed = parseLayerGovernanceInput(input);
+  if (!parsed.ok) return parsed;
+  const current = await readMutationSnapshot({
+    project: parsed.data.project,
+    version: { kind: "version", id: parsed.data.version },
+  });
+  if (!current.ok) return current;
+  if (
+    current.data.semantic.profile !== "spec-evolution/1" ||
+    current.data.profileState.view !== "spec-evolution/1" ||
+    current.data.policy.profile !== "spec-evolution/1"
+  ) {
+    return governanceFailure(
+      "PROJECT_NOT_READY",
+      "evaluateLayerGovernance requires a spec-evolution/1 working snapshot and policy",
+      [{
+        code: "PROFILE_NOT_READY",
+        message: "Layer governance requires the actual spec-evolution/1 snapshot and configuration.",
+        severity: "block",
+        field: "snapshot.profile",
+      }],
+    );
+  }
+  const validation: Specs.ValidationInput = {
+    stage: parsed.data.stage,
+    required: [...parsed.data.required],
+    pendingAllowed: parsed.data.pendingAllowed,
+    policy: current.data.policy,
+  };
+  const structural = validateSpec({
+    snapshot: current.data.semantic,
+    validation,
+  });
+  if (!structural.ok) return structural;
+  // The lifecycle owner parses its ledger and history; defer the import because
+  // that owner also consumes this governance module during confirmation.
+  const { readPendingLayerImpacts } = await import("./model-manager.js");
+  const pending = await readPendingLayerImpacts({
+    project: parsed.data.project,
+    version: parsed.data.version,
+  });
+  if (!pending.ok) return pending;
+  const impacts = layerImpactIssues({
+    snapshot: current.data.semantic,
+    pending: pending.data,
+    stage: parsed.data.stage,
+    pendingAllowed: parsed.data.pendingAllowed,
+  });
+  if (!impacts.ok) return impacts;
+  const pendingSignature = pendingImpactSignature(pending.data);
+  const issues = [...structural.data.issues, ...impacts.data];
+  let firstReview: ReviewObservation | undefined;
+  if (parsed.data.stage === "fsd" || parsed.data.stage === "tdd") {
+    const reviewed = await observeInterfaceReview({
+      project: parsed.data.project,
+      version: parsed.data.version,
+      snapshot: current.data.semantic,
+      ...(parsed.data.review === undefined ? {} : { review: parsed.data.review }),
+    });
+    if (!reviewed.ok) return reviewed;
+    firstReview = reviewed.data;
+    issues.push(...firstReview.issues);
+  }
+  if (parsed.data.stage === "tdd") {
+    const targets = await artifactTargetIssues({
+      project: parsed.data.project,
+      snapshot: current.data.semantic,
+    });
+    if (!targets.ok) return targets;
+    issues.push(...targets.data);
+  }
+  if (firstReview !== undefined) {
+    const reviewed = await observeInterfaceReview({
+      project: parsed.data.project,
+      version: parsed.data.version,
+      snapshot: current.data.semantic,
+      ...(parsed.data.review === undefined ? {} : { review: parsed.data.review }),
+    });
+    if (!reviewed.ok) return reviewed;
+    if (reviewed.data.signature !== firstReview.signature) {
+      return governanceFailure(
+        "STALE_INPUT",
+        "Interface review evidence changed while evaluating governance",
+        [{
+          code: "STALE_INPUT",
+          message: "Interface review evidence changed while evaluating governance.",
+          severity: "block",
+          field: "interfaceReview",
+        }],
+        true,
+      );
+    }
+  }
+  const pendingCheck = await readPendingLayerImpacts({
+    project: parsed.data.project,
+    version: parsed.data.version,
+  });
+  if (!pendingCheck.ok) return pendingCheck;
+  if (pendingImpactSignature(pendingCheck.data) !== pendingSignature) {
+    return governanceFailure(
+      "STALE_INPUT",
+      "Layer impact obligations changed while evaluating governance",
+      [{
+        code: "STALE_INPUT",
+        message: "Layer impact obligations changed while evaluating governance.",
+        severity: "block",
+        field: "impact",
+      }],
+      true,
+    );
+  }
+  const currentCheck = await readMutationSnapshot({
+    project: parsed.data.project,
+    version: { kind: "version", id: parsed.data.version },
+  });
+  if (!currentCheck.ok) return currentCheck;
+  if (currentCheck.data.revision !== current.data.revision) {
+    return governanceFailure(
+      "STALE_INPUT",
+      "Specification or configuration changed while evaluating governance",
+      [{
+        code: "STALE_INPUT",
+        message: "Specification or configuration changed while evaluating governance.",
+        severity: "block",
+        field: "snapshot.revision",
+      }],
+      true,
+    );
+  }
+  const ordered = stableIssues(issues);
+  const fingerprint = hashReport({
+    candidateRevision: current.data.semantic.revision,
+    validation,
+    issues: ordered,
+  });
+  if (!fingerprint.ok) return fingerprint;
+  return {
+    ok: true,
+    data: {
+      passed: !ordered.some((issue) => issue.severity === "block"),
+      issues: ordered,
+      fingerprint: fingerprint.data,
+    },
   };
 }

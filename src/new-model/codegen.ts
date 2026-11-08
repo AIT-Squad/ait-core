@@ -11,26 +11,42 @@
  * - import 零副作用；一切 IO 只发生在 codegenPrepare 调用内。
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse as parseYaml } from "yaml";
+import {
+  materializeSources,
+  resolveSources,
+  type Bundle as SourcesBundle,
+  type Item as SourcesItem,
+} from "../context/sources.js";
 import {
   ChunkParseError,
   parseText,
   type Chunk,
   type ParsedFile,
 } from "../doc-model/chunk-parser.js";
-import { VersionMetaSchema } from "../doc-model/schemas.js";
+import {
+  SpecsDecisionSchema,
+  VersionMetaSchema,
+  type Specs,
+} from "../doc-model/schemas.js";
 import { ensureWithin, toPosixRel } from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
+import type * as Protocol from "../protocol/types.js";
+import { resolveArtifact } from "../specgraph/model.js";
 import {
   combinedView,
   extractTargetFile as extractViewTargetFile,
   type CombinedView,
 } from "../specgraph/graph-model.js";
 import { normalizeTargetFile } from "./validator.js";
+
+/** Context impact is the graph-queries implementation, not a second traversal. */
+export { queryImpact as analyzeImpact } from "../specgraph/queries.js";
 
 // ---------------------------------------------------------------------------
 // 导出类型
@@ -65,6 +81,101 @@ export interface CodegenBundle {
   dependencies: ContextItem[];
 }
 
+// ---------------------------------------------------------------------------
+// spec-evolution/1 Context contracts
+// ---------------------------------------------------------------------------
+
+export type Scope =
+  | { kind: "prd"; file: Protocol.SpecFile }
+  | { kind: "fsd"; file: Protocol.SpecFile; parent?: Protocol.ChunkId }
+  | {
+      kind: "decompose";
+      parent: Protocol.ChunkId;
+      childRoot: Protocol.ChunkId;
+      file: Protocol.SpecFile;
+    }
+  | { kind: "tdd"; file: Protocol.SpecFile; parent: Protocol.ChunkId };
+
+export type ArtifactText =
+  | {
+      state: "loaded";
+      target: Protocol.ProjectPath;
+      content: string;
+      sha256: Protocol.Sha256;
+    }
+  | { state: "absent"; target: Protocol.ProjectPath }
+  | {
+      state: "unreadable";
+      target: Protocol.ProjectPath;
+      issue: Protocol.Issue;
+    };
+
+export type ItemRole =
+  | "target"
+  | "requirement"
+  | "ancestor"
+  | "dependency"
+  | "test";
+
+export interface Item {
+  source: Protocol.Source;
+  projection: "full" | "public-interface" | "document";
+  coveredChunks: Protocol.Source[];
+  view: "before" | "current";
+  state: "active" | "retiring";
+  content: string;
+  roles: ItemRole[];
+  origins: Protocol.ChunkId[];
+  reasons: string[];
+}
+
+export interface InputBundle {
+  revision: Protocol.Sha256;
+  scope: Scope;
+  request: string;
+  items: Item[];
+  relations: Specs.Edge[];
+  requiredDecisions: Protocol.ChunkId[];
+  beforeRelations: Specs.Edge[];
+  bindings: {
+    artifacts: Specs.ArtifactBinding[];
+    tests: Specs.TestCoverage[];
+  };
+  beforeBindings: {
+    artifacts: Specs.ArtifactBinding[];
+    tests: Specs.TestCoverage[];
+  };
+  migration?: Specs.Snapshot["migration"];
+  fingerprint: Protocol.Sha256;
+  complete: true;
+}
+
+export interface GenerationContext {
+  version: Protocol.VersionRef;
+  revision: Protocol.Sha256;
+  tdd: Protocol.SpecFile;
+  target: Protocol.ProjectPath;
+  items: Item[];
+  artifact: ArtifactText;
+  content: string;
+  bytes: number;
+  sha256: Protocol.Sha256;
+  complete: true;
+}
+
+export interface Impact {
+  before: Protocol.Sha256;
+  after: Protocol.Sha256;
+  affected: {
+    chunk: Protocol.ChunkId;
+    origins: Protocol.ChunkId[];
+    reasons: string[];
+  }[];
+  beforeEdges: Specs.Edge[];
+  afterEdges: Specs.Edge[];
+  fingerprint: Protocol.Sha256;
+}
+
 /** 请求内只读会话；不从包根导出，也不跨公开调用复用。 */
 export interface CodegenReadSession {
   readonly version: string | null;
@@ -95,6 +206,659 @@ export class CodegenError extends Error {
     this.name = "CodegenError";
     this.code = code;
   }
+}
+
+function success<T>(data: T): Protocol.Result<T> {
+  return { ok: true, data };
+}
+
+function failure<T>(
+  code: Protocol.ErrorCode,
+  error: string,
+  issue?: Protocol.Issue,
+): Protocol.Result<T> {
+  if (issue === undefined) {
+    return { ok: false, code, error };
+  }
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [issue],
+      retryable: false,
+      effect: "none",
+      recoveryId: null,
+    },
+  };
+}
+
+function sha256Text(content: string): Protocol.Sha256 {
+  return createHash("sha256").update(Buffer.from(content, "utf8")).digest("hex");
+}
+
+/** Stable JSON for context fingerprints; inputs are already validated protocol data. */
+function canonicalJson(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "string" || typeof value === "boolean") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("Context fingerprint contains a non-finite number");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const fields = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+    return `{${fields.join(",")}}`;
+  }
+  throw new TypeError(`Context fingerprint contains unsupported ${typeof value}`);
+}
+
+function contextFingerprint(value: unknown): Protocol.Sha256 {
+  return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function uniqueSorted(values: Iterable<string>): string[] {
+  return [...new Set(values)].sort(compareText);
+}
+
+function sameProject(left: Protocol.ProjectContext, right: Protocol.ProjectContext): boolean {
+  return left.cwd === right.cwd &&
+    left.docsRoot === right.docsRoot &&
+    left.metaRoot === right.metaRoot;
+}
+
+function sameVersionRef(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {
+  return left.kind === right.kind &&
+    (left.kind === "baseline" ||
+      (right.kind === "version" && left.id === right.id));
+}
+
+function versionRefKey(version: Protocol.VersionRef): string {
+  return version.kind === "baseline" ? "baseline" : `version:${version.id}`;
+}
+
+function sourceKey(source: Protocol.Source): string {
+  return `${versionRefKey(source.version)}\u0000${source.file}\u0000${source.chunk}\u0000${source.sha256}`;
+}
+
+function documentSource(
+  document: Specs.DocumentSnapshot,
+  chunks: readonly Specs.Chunk[],
+): Protocol.Source | null {
+  const roots = chunks.filter((chunk) =>
+    chunk.file === document.file &&
+    chunk.containingChunk === null &&
+    chunk.role === "root");
+  if (roots.length !== 1) return null;
+  return {
+    file: document.file,
+    chunk: roots[0]!.id,
+    version: document.version,
+    sha256: document.sha256,
+  };
+}
+
+function historicalSourceKeys(snapshot: Specs.Snapshot): Set<string> {
+  const keys = new Set<string>();
+  const add = (
+    chunks: readonly Specs.Chunk[],
+    documents: readonly Specs.DocumentSnapshot[],
+  ): void => {
+    chunks.forEach((chunk) => keys.add(sourceKey(chunk.source)));
+    for (const document of documents) {
+      const source = documentSource(document, chunks);
+      if (source !== null) keys.add(sourceKey(source));
+    }
+  };
+  if (snapshot.migration !== undefined) {
+    add(snapshot.migration.sourceChunks, snapshot.migration.sourceDocuments);
+  }
+  for (const slice of snapshot.retiring) {
+    add(slice.chunks, slice.documents);
+  }
+  return keys;
+}
+
+function validateScope(scope: Scope): Protocol.Result<null> {
+  if (scope === null || typeof scope !== "object" ||
+      typeof scope.file !== "string" || scope.file.length === 0) {
+    return failure("USAGE_ERROR", "scope.file must be a non-empty SpecFile");
+  }
+  if (scope.kind === "prd") return success(null);
+  if (scope.kind === "fsd") {
+    if (scope.parent !== undefined &&
+        (typeof scope.parent !== "string" || scope.parent.length === 0)) {
+      return failure("USAGE_ERROR", "scope.parent must be non-empty when provided");
+    }
+    return success(null);
+  }
+  if (scope.kind === "decompose") {
+    if (typeof scope.parent !== "string" || scope.parent.length === 0 ||
+        typeof scope.childRoot !== "string" || scope.childRoot.length === 0) {
+      return failure("USAGE_ERROR", "decompose scope requires non-empty parent and childRoot");
+    }
+    return success(null);
+  }
+  if (scope.kind === "tdd") {
+    return typeof scope.parent === "string" && scope.parent.length > 0
+      ? success(null)
+      : failure("USAGE_ERROR", "tdd scope requires a non-empty parent");
+  }
+  return failure("USAGE_ERROR", "scope.kind must be prd, fsd, decompose, or tdd");
+}
+
+function sourceRoleReason(role: SourcesItem["roles"][number], item: SourcesItem): string {
+  switch (role) {
+    case "target":
+      return `target specification ${item.source.chunk}`;
+    case "requirement":
+      return `requirement source ${item.source.chunk}`;
+    case "ancestor":
+      return `structural ancestor ${item.source.chunk}`;
+    case "dependency":
+      return `public dependency ${item.source.chunk}`;
+    case "type":
+      return `dependency type closure ${item.source.chunk}`;
+    case "test":
+      return `test scope ${item.source.chunk}`;
+    default:
+      return `source role ${String(role)} for ${item.source.chunk}`;
+  }
+}
+
+const ITEM_ROLE_ORDER: readonly ItemRole[] = [
+  "target",
+  "requirement",
+  "ancestor",
+  "dependency",
+  "test",
+];
+
+function contextItems(bundle: SourcesBundle, current: Specs.Snapshot): Item[] {
+  const historical = historicalSourceKeys(current);
+  return bundle.items.map((item) => {
+    const roles = new Set<ItemRole>();
+    for (const role of item.roles) {
+      roles.add(role === "type" ? "dependency" : role);
+    }
+    return {
+      source: { ...item.source, version: { ...item.source.version } },
+      projection: item.projection === "content" ? "full" : item.projection,
+      coveredChunks: item.coveredChunks.map((source) => ({
+        ...source,
+        version: { ...source.version },
+      })),
+      view: item.view,
+      state: item.view === "before" && (
+        historical.has(sourceKey(item.source)) ||
+        item.coveredChunks.some((source) => historical.has(sourceKey(source)))
+      ) ? "retiring" : "active",
+      content: item.text,
+      roles: ITEM_ROLE_ORDER.filter((role) => roles.has(role)),
+      origins: [...item.origins],
+      reasons: uniqueSorted(item.roles.map((role) => sourceRoleReason(role, item))),
+    };
+  });
+}
+
+function relationsFor(bundle: SourcesBundle, view: "before" | "current"): Specs.Edge[] {
+  return bundle.edges
+    .filter((entry) => entry.view === view)
+    .map((entry) => ({ ...entry.edge }));
+}
+
+interface SelectedFacts {
+  ids: Set<Protocol.ChunkId>;
+  files: Set<Protocol.SpecFile>;
+  sources: Set<string>;
+}
+
+function selectedFacts(bundle: SourcesBundle, view: "before" | "current"): SelectedFacts {
+  const ids = new Set<Protocol.ChunkId>();
+  const files = new Set<Protocol.SpecFile>();
+  const sources = new Set<string>();
+  for (const item of bundle.items) {
+    if (item.view !== view) continue;
+    ids.add(item.source.chunk);
+    files.add(item.source.file);
+    sources.add(sourceKey(item.source));
+    for (const source of item.coveredChunks) {
+      ids.add(source.chunk);
+      files.add(source.file);
+      sources.add(sourceKey(source));
+    }
+  }
+  for (const entry of bundle.edges) {
+    if (entry.view !== view) continue;
+    ids.add(entry.edge.src);
+    ids.add(entry.edge.dst);
+  }
+  return { ids, files, sources };
+}
+
+interface ArtifactCandidate {
+  binding: Specs.ArtifactBinding;
+  owner: Specs.Chunk;
+}
+
+function artifactCandidates(
+  snapshot: Specs.Snapshot,
+  view: "before" | "current",
+): ArtifactCandidate[] {
+  const out: ArtifactCandidate[] = [];
+  const add = (
+    bindings: readonly Specs.ArtifactBinding[],
+    chunks: readonly Specs.Chunk[],
+  ): void => {
+    for (const binding of bindings) {
+      const owner = chunks.find((chunk) =>
+        chunk.id === binding.owner &&
+        chunk.file === binding.tdd &&
+        chunk.layer === "tdd");
+      if (owner !== undefined) out.push({ binding, owner });
+    }
+  };
+  add(snapshot.artifacts, snapshot.chunks);
+  if (view === "current") return out;
+  if (snapshot.migration !== undefined) {
+    const migrationBindings: Specs.ArtifactBinding[] = [];
+    for (const artifact of snapshot.migration.artifacts) {
+      if (artifact.owner === null) continue;
+      const owner = snapshot.migration.sourceChunks.find((chunk) =>
+        chunk.id === artifact.owner && chunk.layer === "tdd");
+      if (owner !== undefined) {
+        migrationBindings.push({
+          tdd: owner.file,
+          owner: artifact.owner,
+          target: artifact.path,
+        });
+      }
+    }
+    add(migrationBindings, snapshot.migration.sourceChunks);
+  }
+  for (const slice of snapshot.retiring) {
+    add(slice.artifacts, slice.chunks);
+  }
+  return out;
+}
+
+function projectBindings(
+  snapshot: Specs.Snapshot,
+  bundle: SourcesBundle,
+  view: "before" | "current",
+): { artifacts: Specs.ArtifactBinding[]; tests: Specs.TestCoverage[] } {
+  const selected = selectedFacts(bundle, view);
+  const artifactKeys = new Set<string>();
+  const artifacts = artifactCandidates(snapshot, view)
+    .filter((candidate) => selected.sources.has(sourceKey(candidate.owner.source)))
+    .filter((candidate) => {
+      const { binding } = candidate;
+      const key = `${binding.tdd}\u0000${binding.owner}\u0000${binding.target}`;
+      if (artifactKeys.has(key)) return false;
+      artifactKeys.add(key);
+      return true;
+    })
+    .map(({ binding }) => ({ ...binding }))
+    .sort((left, right) => compareText(
+      `${left.tdd}\u0000${left.owner}\u0000${left.target}`,
+      `${right.tdd}\u0000${right.owner}\u0000${right.target}`,
+    ));
+  const testKeys = new Set<string>();
+  const tests = [
+    ...snapshot.testCoverage,
+    ...(view === "before" ? (snapshot.migration?.sourceTestCoverage ?? []) : []),
+    ...(view === "before" ? snapshot.retiring.flatMap((slice) => slice.testCoverage) : []),
+  ]
+    .filter((coverage) =>
+      selected.ids.has(coverage.test) ||
+      coverage.subjects.some((id) => selected.ids.has(id)) ||
+      coverage.childTests.some((id) => selected.ids.has(id)) ||
+      coverage.unitTargets.some((id) => selected.ids.has(id)) ||
+      coverage.testTdds.some((file) => selected.files.has(file)) ||
+      coverage.requiredRuns.some((run) => selected.files.has(run.testTdd)))
+    .filter((coverage) => {
+      if (testKeys.has(coverage.test)) return false;
+      testKeys.add(coverage.test);
+      return true;
+    })
+    .map((coverage) => ({
+      ...coverage,
+      subjects: [...coverage.subjects],
+      testTdds: [...coverage.testTdds],
+      childTests: [...coverage.childTests],
+      unitTargets: [...coverage.unitTargets],
+      requiredRuns: coverage.requiredRuns.map((run) => ({ ...run })),
+    }))
+    .sort((left, right) => compareText(left.test, right.test));
+  return { artifacts, tests };
+}
+
+function historicalDecisionIds(
+  current: Specs.Snapshot,
+  bundle: SourcesBundle,
+  includeChunks: readonly Protocol.ChunkId[],
+): Set<Protocol.ChunkId> {
+  const historical = historicalSourceKeys(current);
+  const included = new Set(includeChunks);
+  const ids = new Set<Protocol.ChunkId>();
+  for (const item of bundle.items) {
+    if (item.view !== "before") continue;
+    const sources = [item.source, ...item.coveredChunks];
+    const historicalSources = sources.filter((source) => historical.has(sourceKey(source)));
+    if (historicalSources.length === 0) continue;
+    if (item.roles.includes("target")) {
+      historicalSources.forEach((source) => ids.add(source.chunk));
+    }
+    historicalSources
+      .filter((source) => included.has(source.chunk))
+      .forEach((source) => ids.add(source.chunk));
+  }
+  return ids;
+}
+
+function matchesSourceRef(
+  source: Specs.ChunkSourceRef,
+  id: Protocol.ChunkId,
+  documents: readonly Specs.DocumentSnapshot[],
+): boolean {
+  const document = documents.find((candidate) =>
+    candidate.file === source.file &&
+    candidate.sha256 === source.documentSha256);
+  const range = document?.chunks.find((candidate) => candidate.id === id);
+  return range !== undefined &&
+    range.startByte === source.range.startByte &&
+    range.endByte === source.range.endByte &&
+    range.sha256 === source.range.sha256 &&
+    source.range.id === id;
+}
+
+function historicalDocuments(snapshot: Specs.Snapshot): Specs.DocumentSnapshot[] {
+  return [
+    ...(snapshot.migration?.sourceDocuments ?? []),
+    ...snapshot.retiring.flatMap((slice) => slice.documents),
+  ];
+}
+
+function requiredDecisions(
+  current: Specs.Snapshot,
+  file: Protocol.SpecFile,
+  bundle: SourcesBundle,
+  includeChunks: readonly Protocol.ChunkId[],
+): Protocol.ChunkId[] {
+  const required = new Set(current.chunks
+    .filter((chunk) => chunk.file === file)
+    .map((chunk) => chunk.id));
+  historicalDecisionIds(current, bundle, includeChunks)
+    .forEach((id) => required.add(id));
+  return uniqueSorted(required);
+}
+
+function validateDiscussionDecisions(
+  decisions: readonly Specs.Decision[],
+  scope: Scope,
+  current: Specs.Snapshot,
+  bundle: SourcesBundle,
+  includeChunks: readonly Protocol.ChunkId[],
+): Protocol.Result<null> {
+  const seen = new Set<Protocol.ChunkId>();
+  const activeIds = new Set(current.chunks
+    .filter((chunk) => chunk.file === scope.file)
+    .map((chunk) => chunk.id));
+  const historicalIds = historicalDecisionIds(current, bundle, includeChunks);
+  const oldDocuments = historicalDocuments(current);
+  for (const decision of decisions) {
+    if (seen.has(decision.id)) {
+      return failure("SPEC_INVALID", `Chunk ${decision.id} has more than one discussion decision`);
+    }
+    seen.add(decision.id);
+    if (decision.action === "add") {
+      if (decision.placement.file !== scope.file) {
+        return failure("SPEC_INVALID", `Decision ${decision.id} is outside discussion target ${scope.file}`);
+      }
+      continue;
+    }
+    if (!activeIds.has(decision.id) && !historicalIds.has(decision.id)) {
+      return failure("SPEC_INVALID", `Decision ${decision.id} is outside the current target and selected historical sources`);
+    }
+    const matchesCurrent = activeIds.has(decision.id) &&
+      matchesSourceRef(decision.before, decision.id, current.documents);
+    const matchesHistorical = historicalIds.has(decision.id) &&
+      matchesSourceRef(decision.before, decision.id, oldDocuments);
+    if (!matchesCurrent && !matchesHistorical) {
+      return failure("STALE_INPUT", `Decision ${decision.id} is not bound to the current target or selected historical source`);
+    }
+  }
+  return success(null);
+}
+
+function parseDiscussionDecisions(value: unknown): Protocol.Result<Specs.Decision[]> {
+  if (value === undefined) return success([]);
+  if (!Array.isArray(value)) {
+    return failure("SPEC_INVALID", "decisions must be a dense array of specification decisions");
+  }
+  const decisions: Specs.Decision[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) {
+      return failure("SPEC_INVALID", `decisions contains a hole at index ${index}`);
+    }
+    const parsed = SpecsDecisionSchema.safeParse(value[index]);
+    if (!parsed.success) {
+      return failure(
+        "SPEC_INVALID",
+        `decisions[${index}] is invalid: ${parsed.error.issues[0]?.message ?? "invalid decision"}`,
+      );
+    }
+    decisions.push(parsed.data);
+  }
+  return success(decisions);
+}
+
+/**
+ * Assemble one complete discussion input without reading storage or changing lifecycle state.
+ * Source selection and content materialization remain exclusively owned by Sources.
+ */
+export function buildDiscussionInput(input: {
+  scope: Scope;
+  request: string;
+  before: Specs.Snapshot;
+  current: Specs.Snapshot;
+  decisions?: Specs.Decision[];
+  includeChunks?: Protocol.ChunkId[];
+}): Protocol.Result<InputBundle> {
+  const scope = validateScope(input.scope);
+  if (!scope.ok) return scope;
+  if (typeof input.request !== "string" || input.request.trim().length === 0) {
+    return failure("USAGE_ERROR", "request must preserve a non-empty original user request");
+  }
+  const parsedDecisions = parseDiscussionDecisions(input.decisions);
+  if (!parsedDecisions.ok) return parsedDecisions;
+  const decisions = parsedDecisions.data.sort((left, right) =>
+    compareText(`${left.id}\u0000${left.action}`, `${right.id}\u0000${right.action}`));
+  if (!sameProject(input.before.project, input.current.project)) {
+    return failure("STALE_INPUT", "before and current snapshots belong to different projects");
+  }
+  if (!sameVersionRef(input.before.version, input.current.version)) {
+    return failure("STALE_INPUT", "before and current snapshots belong to different VersionRefs");
+  }
+  const sources = resolveSources({
+    current: input.current,
+    before: input.before,
+    profile: input.scope.kind === "prd" ? "prd-discussion" : "design-discussion",
+    target: input.scope.file,
+    scope: input.scope,
+    ...(input.includeChunks === undefined ? {} : { includeChunks: input.includeChunks }),
+  });
+  if (!sources.ok) return sources;
+  const includeChunks = input.includeChunks ?? [];
+  const validDecisions = validateDiscussionDecisions(
+    decisions,
+    input.scope,
+    input.current,
+    sources.data,
+    includeChunks,
+  );
+  if (!validDecisions.ok) return validDecisions;
+  const items = contextItems(sources.data, input.current);
+  const relations = relationsFor(sources.data, "current");
+  const beforeRelations = relationsFor(sources.data, "before");
+  const bindings = projectBindings(input.current, sources.data, "current");
+  const beforeBindings = projectBindings(input.before, sources.data, "before");
+  const required = requiredDecisions(
+    input.current,
+    input.scope.file,
+    sources.data,
+    includeChunks,
+  );
+  const fingerprint = contextFingerprint({
+    sourceFingerprint: sources.data.fingerprint,
+    beforeRevision: input.before.revision,
+    revision: input.current.revision,
+    scope: input.scope,
+    request: input.request,
+    decisions,
+    relations,
+    beforeRelations,
+    requiredDecisions: required,
+    bindings,
+    beforeBindings,
+    migration: input.current.migration,
+  });
+  return success({
+    revision: input.current.revision,
+    scope: input.scope,
+    request: input.request,
+    items,
+    relations,
+    requiredDecisions: required,
+    beforeRelations,
+    bindings,
+    beforeBindings,
+    ...(input.current.migration === undefined ? {} : { migration: input.current.migration }),
+    fingerprint,
+    complete: true,
+  });
+}
+
+function validateArtifactText(
+  artifact: ArtifactText,
+  target: Protocol.ProjectPath,
+): Protocol.Result<null> {
+  if (artifact === null || typeof artifact !== "object" ||
+      typeof artifact.target !== "string" || artifact.target.length === 0) {
+    return failure("SOURCE_INVALID", "artifact must be one valid loaded, absent, or unreadable state");
+  }
+  if (artifact.target !== target) {
+    return failure(
+      "TARGET_NOT_UNIQUE",
+      `Artifact target ${artifact.target} does not match resolved target ${target}`,
+    );
+  }
+  if (artifact.state === "unreadable") {
+    if (artifact.issue === null || typeof artifact.issue !== "object") {
+      return failure("SOURCE_INVALID", `Unreadable artifact ${target} has no structured issue`);
+    }
+    return failure("READ_FAILED", `Artifact target ${target} is unreadable`, artifact.issue);
+  }
+  if (artifact.state === "loaded") {
+    if (typeof artifact.content !== "string" || typeof artifact.sha256 !== "string") {
+      return failure("SOURCE_INVALID", `Loaded artifact ${target} requires content and sha256`);
+    }
+    if (sha256Text(artifact.content) !== artifact.sha256) {
+      return failure("STALE_INPUT", `Artifact content hash does not match ${artifact.sha256}`);
+    }
+    return success(null);
+  }
+  return artifact.state === "absent"
+    ? success(null)
+    : failure("SOURCE_INVALID", "artifact state must be loaded, absent, or unreadable");
+}
+
+/**
+ * Assemble one complete in-memory generation context. No file IO, delivery token,
+ * lifecycle transition, or model invocation occurs here.
+ */
+export function buildGenerationContext(input: {
+  snapshot: Specs.Snapshot;
+  tdd: Protocol.SpecFile;
+  artifact: ArtifactText;
+  artifactAction?: "write" | "delete";
+  before?: Specs.Snapshot;
+}): Protocol.Result<GenerationContext> {
+  const action = input.artifactAction ?? "write";
+  if (action === "delete" && input.before === undefined) {
+    return failure("SOURCE_MISSING", "Deleting an artifact requires its before snapshot");
+  }
+  const sources = resolveSources({
+    current: input.snapshot,
+    ...(input.before === undefined ? {} : { before: input.before }),
+    profile: "generation",
+    target: input.tdd,
+    artifactAction: action,
+  });
+  if (!sources.ok) return sources;
+  if (input.before !== undefined && !sameProject(input.before.project, input.snapshot.project)) {
+    return failure("STALE_INPUT", "before and current snapshots belong to different projects");
+  }
+  // Sources has already bound a delete's complete historical view to its
+  // unique retiring artifact obligation; writes still require one VersionRef.
+  if (input.before !== undefined && action !== "delete"
+    && !sameVersionRef(input.before.version, input.snapshot.version)) {
+    return failure("STALE_INPUT", "before and current snapshots belong to different VersionRefs");
+  }
+  const bindingSnapshot = action === "delete" ? input.before! : input.snapshot;
+  const artifact = resolveArtifact({ snapshot: bindingSnapshot, tdd: input.tdd });
+  if (!artifact.ok) return artifact;
+  const validArtifact = validateArtifactText(input.artifact, artifact.data.target);
+  if (!validArtifact.ok) return validArtifact;
+  if (action === "delete" && input.artifact.state === "absent") {
+    return failure("SOURCE_MISSING", `Artifact target ${artifact.data.target} is already absent`);
+  }
+  const materialized = materializeSources({ bundle: sources.data });
+  if (!materialized.ok) return materialized;
+  const actualBytes = Buffer.byteLength(materialized.data.content, "utf8");
+  const actualSha256 = sha256Text(materialized.data.content);
+  if (materialized.data.bytes !== actualBytes || materialized.data.sha256 !== actualSha256) {
+    return failure(
+      "SOURCE_INVALID",
+      "Materialized source content, UTF-8 byte count, and SHA-256 do not describe one value",
+    );
+  }
+  const artifactMetadata = {
+    target_file: artifact.data.target,
+    state: input.artifact.state,
+    sha256: input.artifact.state === "loaded" ? input.artifact.sha256 : null,
+    bytes: input.artifact.state === "loaded" ? Buffer.byteLength(input.artifact.content, "utf8") : 0,
+  };
+  // The delivered carrier is self-contained. Keep the validated target's raw
+  // text intact, including CRLF and a missing final newline, after its metadata.
+  const content = `${materialized.data.content}\n\n## Current target artifact\n\n${JSON.stringify(artifactMetadata, null, 2)}\n`
+    + (input.artifact.state === "loaded"
+      ? `\n### Exact current target content\n\n${input.artifact.content}`
+      : "");
+  return success({
+    version: input.snapshot.version,
+    revision: input.snapshot.revision,
+    tdd: input.tdd,
+    target: artifact.data.target,
+    items: contextItems(sources.data, input.snapshot),
+    artifact: input.artifact,
+    content,
+    bytes: Buffer.byteLength(content, "utf8"),
+    sha256: sha256Text(content),
+    complete: true,
+  });
 }
 
 // ---------------------------------------------------------------------------

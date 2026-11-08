@@ -1,7 +1,10 @@
 import fs from "node:fs";
-import { YAMLParseError, parse, stringify } from "yaml";
+import { TextDecoder } from "node:util";
+import { YAMLParseError, parse, parseDocument, stringify, visit, isScalar } from "yaml";
 import { z } from "zod";
 import { atomicWriteText } from "./io.js";
+import type { JsonValue } from "./types.js";
+import type { Result, Failure } from "../protocol/types.js";
 
 export type YamlIoErrorCode = "YAML_PARSE_ERROR" | "SCHEMA_VALIDATION_ERROR";
 
@@ -122,4 +125,120 @@ export function dumpModel(model: unknown): string {
 /** dumpModel 后经原子写落盘。 */
 export function saveModel(path: string, model: unknown): void {
   atomicWriteText(path, dumpModel(model));
+}
+
+/** Snapshot JSON data without invoking accessors, constructors, or toJSON hooks. */
+function recordValue(value: unknown): JsonValue {
+  type Slot = { value: unknown; assign: (value: JsonValue) => void; leave?: object };
+  const active = new WeakSet<object>();
+  let result: JsonValue = null;
+  const stack: Slot[] = [{ value, assign: (next) => { result = next; } }];
+  while (stack.length > 0) {
+    const item = stack.pop()!;
+    if (item.leave) { active.delete(item.leave); continue; }
+    const current = item.value;
+    if (current === null || typeof current === "string" || typeof current === "boolean") {
+      item.assign(current); continue;
+    }
+    if (typeof current === "number" && Number.isFinite(current)) {
+      item.assign(current); continue;
+    }
+    if (typeof current !== "object" || current === null || active.has(current)) {
+      throw new Error("Record values must be finite JSON data without cycles.");
+    }
+    const array = Array.isArray(current);
+    if (!array && ![Object.prototype, null].includes(Object.getPrototypeOf(current))) {
+      throw new Error("Record object prototypes are not supported.");
+    }
+    active.add(current);
+    stack.push({ value: null, assign: () => {}, leave: current });
+    const descriptors = Object.getOwnPropertyDescriptors(current);
+    const keys = Reflect.ownKeys(descriptors);
+    if (keys.some((key) => typeof key !== "string")) throw new Error("Symbol fields are not JSON data.");
+    if (array) {
+      const values: JsonValue[] = new Array(current.length);
+      item.assign(values);
+      if (keys.length !== current.length + 1) throw new Error("Sparse arrays or extra fields are not JSON data.");
+      for (let i = current.length - 1; i >= 0; i--) {
+        const descriptor = descriptors[String(i)];
+        if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
+          throw new Error("Array accessors and missing values are not JSON data.");
+        }
+        stack.push({ value: descriptor.value, assign: (next) => { values[i] = next; } });
+      }
+    } else {
+      const values: { [key: string]: JsonValue } = {};
+      item.assign(values);
+      // Define keys in input order now; traversal may proceed in reverse stack order.
+      for (const key of keys as string[]) {
+        const descriptor = descriptors[key]!;
+        if (!descriptor.enumerable || !("value" in descriptor)) {
+          throw new Error("Record accessors and hidden fields are not JSON data.");
+        }
+        Object.defineProperty(values, key, { value: null, enumerable: true, configurable: true, writable: true });
+      }
+      for (const key of (keys as string[]).reverse()) {
+        stack.push({ value: descriptors[key]!.value, assign: (next) => { values[key] = next; } });
+      }
+    }
+  }
+  return result;
+}
+
+function recordInput(input: unknown, valueKey: "value" | "bytes"): Record<string, unknown> | null {
+  try {
+    if (input === null || typeof input !== "object" || Array.isArray(input)) return null;
+    if (![Object.prototype, null].includes(Object.getPrototypeOf(input))) return null;
+    const fields = Object.getOwnPropertyDescriptors(input);
+    const keys = Reflect.ownKeys(fields);
+    if (keys.length !== 2 || !keys.includes("format") || !keys.includes(valueKey)) return null;
+    if (!fields.format || !fields[valueKey] || !("value" in fields.format) || !("value" in fields[valueKey]!)) return null;
+    const format = fields.format.value;
+    if (format !== "json" && format !== "yaml") return null;
+    return { format, [valueKey]: fields[valueKey]!.value };
+  } catch { return null; }
+}
+
+function invalidRecord(line?: number): Failure {
+  return { ok: false, code: "SOURCE_INVALID", error: "Record is not valid UTF-8 JSON/YAML data.",
+    details: { effect: "none", retryable: false, recoveryId: null, issues: [{ code: "SOURCE_INVALID",
+      message: "Invalid encoding, syntax, tag, alias, or non-JSON value.", severity: "block",
+      ...(line === undefined ? {} : { line }) }] } };
+}
+
+/** Explicit pure encoder; the legacy dumpModel Date/Map adapter remains separate. */
+export function encodeRecord(input: { format: "json" | "yaml"; value: JsonValue }): Result<{ bytes: Uint8Array }> {
+  const args = recordInput(input, "value");
+  if (!args) return { ok: false, code: "USAGE_ERROR", error: "encodeRecord requires format and value only." };
+  try {
+    const value = recordValue(args.value);
+    const text = args.format === "json" ? JSON.stringify(value) + "\n" : stringify(value, yamlDumpOptions);
+    return { ok: true, data: { bytes: Buffer.from(text, "utf8") } };
+  } catch { return invalidRecord(); }
+}
+
+/** Strict record decoding never constructs custom objects or expands YAML aliases. */
+export function decodeRecord(input: { format: "json" | "yaml"; bytes: Uint8Array }): Result<{ value: JsonValue }> {
+  const args = recordInput(input, "bytes");
+  if (!args || !(args.bytes instanceof Uint8Array)) {
+    return { ok: false, code: "USAGE_ERROR", error: "decodeRecord requires format and Uint8Array bytes only." };
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(args.bytes);
+    if (args.format === "json") return { ok: true, data: { value: recordValue(JSON.parse(text)) } };
+    const document = parseDocument(text, { schema: "core", strict: true, uniqueKeys: true });
+    const problem = document.errors[0] ?? document.warnings[0];
+    if (problem) return invalidRecord(problem.linePos?.[0]?.line);
+    const tags = new Set(["str", "int", "float", "bool", "null", "map", "seq"].map((name) => "tag:yaml.org,2002:" + name));
+    visit(document, {
+      Alias() { throw new Error("Aliases are not accepted in strict records."); },
+      Pair(_key, pair) {
+        if (!isScalar(pair.key) || typeof pair.key.value !== "string") throw new Error("Record keys must be strings.");
+      },
+      Value(_key, node) {
+        if (node.tag && !tags.has(node.tag)) throw new Error("Unsupported record tag.");
+      },
+    });
+    return { ok: true, data: { value: recordValue(document.toJS({ maxAliasCount: 0 })) } };
+  } catch { return invalidRecord(); }
 }

@@ -1,5 +1,6 @@
-// [TDD]-indexing_tests — indexing 域制品（IndexManager）的集成验收。
-// 覆盖 [FSD]-ait-core-indexing:TEST 第 1~5 条全部断言点。
+// [TDD]-indexing_tests — indexing/spec snapshot/graph store 的独立验收。
+// 既有 describe 保留 legacy-v019 IndexManager 保护目标；文件末尾的稳定命名分组
+// 独立验证 spec-evolution/1 reader、纯模型、真实事务和模块组合场景。
 // 约束：每个用例在 os.tmpdir() 下自建 project-docs 骨架（docs/{prd,fsd,tdd} + .meta/versions），
 // 用例间零共享状态；路径断言经 toPosixRel 归一。
 // 真实语料用例只读原目录——先整体拷贝到临时目录再操作；语料不存在时 skip 并打印原因。
@@ -9,17 +10,52 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { parse as parseYaml } from "yaml";
 
 import { resolveProjectRoot } from "../src/foundation/root.js";
-import { toPosixRel } from "../src/foundation/io.js";
+import { toPosixRel, withVerifiedOperation } from "../src/foundation/io.js";
+import type * as Foundation from "../src/foundation/types.js";
+import { dumpModel } from "../src/foundation/yaml.js";
+import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import {
+  VersionMetaSchema,
+  hashMutation,
+  hashSnapshot,
+  hashStorage,
+  materializeSpecStorage,
+  type Specs,
+} from "../src/doc-model/schemas.js";
+import type * as Protocol from "../src/protocol/types.js";
 import {
   IndexManager,
   IndexError,
   VersionIndexError,
+  rebuildBaseline as rebuildStoredBaseline,
   type VersionChunkEntry,
   type VersionIndex,
 } from "../src/indexing/index-manager.js";
+import {
+  emptySpecState,
+  readStoredGraph,
+  syncSpecgraph,
+} from "../src/specgraph/graph-model.js";
+import {
+  querySpecRelations,
+  readMutationSnapshot,
+  readSpecSnapshot,
+} from "../src/specgraph/snapshot.js";
+import { proposeSpecChange } from "../src/specgraph/model.js";
+import { validateSpec } from "../src/new-model/validator.js";
+import { searchSpecContent } from "../src/search/keyword-search.js";
+import { summarizeSpecs } from "../src/search/baseline-summary.js";
+import {
+  executeMutation,
+  prepareMutation,
+  type MutationPurpose,
+  type Outcome as MutationOutcome,
+  type Plan as MutationPlan,
+} from "../src/transactions/mutations.js";
 
 let tmpDirs: string[] = [];
 
@@ -805,6 +841,8 @@ describe("真实语料", () => {
         summary: r.summary,
       }));
       const versionDigestsBefore = versionIndexDigests(metaRoot);
+      // legacy-v019 历史正文、版本元数据、版本索引与版本图必须保持原字节。
+      const legacyHistoryBefore = e1LegacyHistoryDigests(root);
 
       // 4) 重建基线
       const rebuilt = im.rebuildBaseline();
@@ -826,6 +864,1531 @@ describe("真实语料", () => {
 
       // 6) 全部 chunks-index-v*.yaml 字节未变（历史版本只读）
       expect(versionIndexDigests(metaRoot)).toEqual(versionDigestsBefore);
+      expect(e1LegacyHistoryDigests(root)).toEqual(legacyHistoryBefore);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// spec-evolution/1：真实 reader + index maintenance + graph store + transaction
+//
+// 上方 describe 均为 legacy-v019 兼容回归；下方分组只使用新 profile 的
+// 显式图事实、纯 proposal 和真实受权事务。新成功基线不读取 Markdown 中的
+// target_file/关系声明，也不直接改写受管元数据。
+// ---------------------------------------------------------------------------
+
+const E1_ZERO_SHA256 = "0".repeat(64);
+const E1_VERSION = "v0.21";
+const E1_PROFILE_PATH = "project-docs/.meta/profile.json";
+const E1_BASELINE_NOTE_PATH = "project-docs/docs/notes.txt";
+const E1_VERSION_NOTE_PATH = `project-docs/versions/${E1_VERSION}/notes.txt`;
+const E1_VERSION_UNCHUNKED_PATH = `project-docs/versions/${E1_VERSION}/tdd/notes.md`;
+const e1MutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+
+interface E1ProjectFixture {
+  base: string;
+  project: Protocol.ProjectContext;
+}
+
+function e1ProjectFixture(): E1ProjectFixture {
+  const base = mkTmp();
+  const docsRoot = path.join(base, "project-docs", "docs");
+  const metaRoot = path.join(base, "project-docs", ".meta");
+  fs.mkdirSync(docsRoot, { recursive: true });
+  fs.mkdirSync(path.join(metaRoot, "versions"), { recursive: true });
+  return {
+    base,
+    project: { cwd: base, docsRoot, metaRoot },
+  };
+}
+
+function e1Sha256(value: string | Uint8Array): Protocol.Sha256 {
+  return createHash("sha256")
+    .update(typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value))
+    .digest("hex");
+}
+
+function e1Data<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) {
+    const issues = result.details?.issues.map((issue) => issue.message).join(" | ") ?? "";
+    throw new Error(`${label}: ${result.code}: ${result.error}${issues === "" ? "" : ` | ${issues}`}`);
+  }
+  return result.data;
+}
+
+function e1Failure(
+  code: Protocol.ErrorCode,
+  error: string,
+  retryable = false,
+): Protocol.Failure {
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [],
+      retryable,
+      effect: "none",
+      recoveryId: null,
+    },
+  };
+}
+
+function e1Clone<T>(value: T): T {
+  return structuredClone(value);
+}
+
+function e1ProjectFile(project: Protocol.ProjectContext, projectPath: string): string {
+  return path.join(project.cwd, ...projectPath.split("/"));
+}
+
+function e1WriteSet(
+  project: Protocol.ProjectContext,
+  changes: Foundation.Write[],
+): Foundation.WriteSet {
+  return { scope: { root: project.cwd }, changes };
+}
+
+function e1RequestFingerprint(writeSets: readonly Foundation.WriteSet[]): Protocol.Sha256 {
+  return e1Sha256(JSON.stringify(writeSets.map((set) => ({
+    root: path.resolve(set.scope.root),
+    changes: set.changes.map((change) => ({
+      path: change.path,
+      before: change.before,
+      action: change.action,
+      after: change.action === "write"
+        ? { sha256: e1Sha256(change.bytes), bytes: change.bytes.byteLength }
+        : null,
+    })),
+  }))));
+}
+
+let e1MutationSequence = 0;
+
+async function e1ExecuteWriteSets(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  sourceRevision: Protocol.Sha256;
+  writeSets: Foundation.WriteSet[];
+  label: string;
+  revalidate?: () => Protocol.AsyncResult<{ revision: Protocol.Sha256 }>;
+}): Promise<{ plan: MutationPlan; outcome: MutationOutcome }> {
+  const writeSets = input.writeSets.filter((set) => set.changes.length > 0);
+  expect(writeSets.length, `${input.label}: finite transaction must have a write`).toBeGreaterThan(0);
+  const mutationId = `indexing-${String(++e1MutationSequence).padStart(6, "0")}`;
+  const requestFingerprint = e1RequestFingerprint(writeSets);
+  const authorityDir = mkTmp();
+  const authorityPath = path.join(authorityDir, `${mutationId}.json`);
+  const purpose: MutationPurpose = "spec.apply";
+  const authority = {
+    schema: "indexing-test-operation-authority/1",
+    mutationId,
+    requestFingerprint,
+    sourceRevision: input.sourceRevision,
+    purpose,
+  };
+  fs.writeFileSync(authorityPath, `${JSON.stringify(authority)}\n`, "utf8");
+
+  const readAuthority = async (): Protocol.AsyncResult<typeof authority> => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await fs.promises.readFile(authorityPath, "utf8"));
+    } catch (error) {
+      return e1Failure("READ_FAILED", `${input.label}: operation authority unreadable: ${String(error)}`);
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      (parsed as { schema?: unknown }).schema !== authority.schema ||
+      (parsed as { mutationId?: unknown }).mutationId !== mutationId ||
+      (parsed as { requestFingerprint?: unknown }).requestFingerprint !== requestFingerprint ||
+      (parsed as { sourceRevision?: unknown }).sourceRevision !== input.sourceRevision ||
+      (parsed as { purpose?: unknown }).purpose !== authority.purpose
+    ) {
+      return e1Failure("OPERATION_INVALID", `${input.label}: operation authority changed`);
+    }
+    return { ok: true, data: authority };
+  };
+
+  const plan = e1Data(await prepareMutation({
+    project: input.project,
+    mutationId,
+    requestFingerprint,
+    intent: {
+      version: input.version,
+      purpose: authority.purpose,
+      sourceRevision: input.sourceRevision,
+    },
+    fileSets: writeSets,
+    recoveryRoot: mkTmp(),
+  }), `${input.label} prepare`);
+
+  const executed = await withVerifiedOperation({
+    authorize: async () => {
+      const current = await readAuthority();
+      if (!current.ok) return current;
+      const approval: Foundation.OperationApproval = {
+        project: e1Clone(input.project),
+        version: e1Clone(input.version),
+        purpose: authority.purpose,
+        expectedRevision: input.sourceRevision,
+        grants: plan.executionUses.map((use) => e1Clone(use.grant)),
+      };
+      return { ok: true, data: approval };
+    },
+    revalidate: async (approval) => {
+      const current = await readAuthority();
+      if (!current.ok) return current;
+      if (approval.expectedRevision !== input.sourceRevision) {
+        return e1Failure("STALE_INPUT", `${input.label}: approved revision changed`, true);
+      }
+      return input.revalidate === undefined
+        ? { ok: true, data: { revision: input.sourceRevision } }
+        : input.revalidate();
+    },
+    execute: (operation) => executeMutation({ operation, plan }),
+  });
+  const outcome = e1Data(executed, `${input.label} execute`);
+  expect(
+    outcome.status,
+    `${input.label}: transaction outcome issues=${JSON.stringify(outcome.issues)}`,
+  ).toBe("completed");
+  expect(outcome.recoveryId, `${input.label}: persisted recovery identity`).toMatch(/^mu-[0-9a-f]{64}$/);
+  return { plan, outcome };
+}
+
+async function e1PatchPromiseMethod<T>(
+  method: "lstat" | "readdir",
+  replacement: unknown,
+  work: () => Promise<T>,
+): Promise<T> {
+  const promises = e1MutableFs.promises as unknown as Record<string, unknown>;
+  const descriptor = Object.getOwnPropertyDescriptor(promises, method);
+  if (descriptor === undefined) throw new Error(`missing fs.promises.${method}`);
+  Object.defineProperty(promises, method, { ...descriptor, value: replacement });
+  try {
+    return await work();
+  } finally {
+    Object.defineProperty(promises, method, descriptor);
+  }
+}
+
+interface E1ChunkFact {
+  id: Protocol.ChunkId;
+  layer: Protocol.Layer;
+  containingChunk: Protocol.ChunkId | null;
+  role: Specs.Chunk["role"];
+}
+
+function e1Document(
+  file: Protocol.SpecFile,
+  version: Protocol.VersionRef,
+  content: string,
+  facts: readonly E1ChunkFact[],
+): { document: Specs.DocumentSnapshot; chunks: Specs.Chunk[] } {
+  const parsed = e1Data(parseSpecDocument({ file, version, content }), `parse ${file}`);
+  const byId = new Map(facts.map((fact) => [fact.id, fact]));
+  expect(parsed.chunks.map((chunk) => chunk.id)).toEqual(facts.map((fact) => fact.id));
+  return {
+    document: parsed.document,
+    chunks: parsed.chunks.map((chunk) => {
+      const fact = byId.get(chunk.id);
+      if (fact === undefined) throw new Error(`missing graph fact for ${chunk.id}`);
+      return {
+        ...chunk,
+        file,
+        layer: fact.layer,
+        containingChunk: fact.containingChunk,
+        role: fact.role,
+      };
+    }),
+  };
+}
+
+function e1Snapshot(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionRef,
+  implementationText = "实现保持初始行为。",
+): Specs.Snapshot {
+  const prdContent = [
+    "# 产品文件头  ",
+    "保留 CRLF、Unicode 与头尾原字节。",
+    "",
+    "<!-- @id:[PRD]-widget -->",
+    "<!-- @summary: Widget 的显式摘要 -->",
+    "# Widget product",
+    "用户故事：开发者持续演进一份完整产品规格。",
+    "1. 验收：实现、测试与模块关系均可追溯。",
+    "",
+  ].join("\r\n");
+  const fsdContent = [
+    "<!-- @id:[FSD]-widget -->",
+    "## Widget module",
+    "根模块定义单一实现责任和独立模块 TEST。",
+    "### 对外接口",
+    "",
+    "<!-- @id:[FSD]-widget:engine -->",
+    "## Widget engine",
+    "叶职责细化到唯一实现 TDD。",
+    "### 对外接口",
+    "export interface WidgetEngine { run(input: string): string }",
+    "",
+    "<!-- @id:[FSD]-widget:TEST -->",
+    "## Widget TEST",
+    "验证模块正常、损坏输入与重启读取场景。",
+    "### 对外接口",
+    "",
+  ].join("\n");
+  const tddContent = [
+    "TDD 文件头不会由 chunks 重拼。",
+    "",
+    "<!-- @id:[TDD]-widget -->",
+    "## Widget implementation",
+    implementationText,
+    "",
+    "<!-- @id:[TDD]-widget:TEST -->",
+    "## Widget implementation TEST",
+    "验证实现文件的成功、失败与重试边界。",
+    "",
+  ].join("\n");
+  const testsContent = [
+    "<!-- @id:[TDD]-widget_tests -->",
+    "## Widget tests",
+    "测试制品完整文件设计；关系与 target 只来自 SpecGraph。",
+    "",
+    "<!-- @id:[TDD]-widget_tests:TEST -->",
+    "## Widget tests TEST",
+    "验证测试制品可独立收集、执行与清理。",
+    "",
+  ].join("\n");
+
+  const prd = e1Document("prd/[PRD]-widget.md", version, prdContent, [{
+    id: "[PRD]-widget",
+    layer: "prd",
+    containingChunk: null,
+    role: "root",
+  }]);
+  const fsdDoc = e1Document("fsd/[FSD]-widget.md", version, fsdContent, [
+    { id: "[FSD]-widget", layer: "fsd", containingChunk: null, role: "root" },
+    {
+      id: "[FSD]-widget:engine",
+      layer: "fsd",
+      containingChunk: "[FSD]-widget",
+      role: "responsibility",
+    },
+    {
+      id: "[FSD]-widget:TEST",
+      layer: "fsd",
+      containingChunk: "[FSD]-widget",
+      role: "test",
+    },
+  ]);
+  const implementation = e1Document("tdd/[TDD]-widget.md", version, tddContent, [
+    { id: "[TDD]-widget", layer: "tdd", containingChunk: null, role: "root" },
+    {
+      id: "[TDD]-widget:TEST",
+      layer: "tdd",
+      containingChunk: "[TDD]-widget",
+      role: "test",
+    },
+  ]);
+  const tests = e1Document("tdd/[TDD]-widget_tests.md", version, testsContent, [
+    { id: "[TDD]-widget_tests", layer: "tdd", containingChunk: null, role: "root" },
+    {
+      id: "[TDD]-widget_tests:TEST",
+      layer: "tdd",
+      containingChunk: "[TDD]-widget_tests",
+      role: "test",
+    },
+  ]);
+
+  const chunks = [
+    ...prd.chunks,
+    ...fsdDoc.chunks,
+    ...implementation.chunks,
+    ...tests.chunks,
+  ];
+  const documents = [
+    prd.document,
+    fsdDoc.document,
+    implementation.document,
+    tests.document,
+  ];
+  const withoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    profile: "spec-evolution/1",
+    project: e1Clone(project),
+    version: e1Clone(version),
+    chunks,
+    documents,
+    edges: [
+      { src: "[PRD]-widget", dst: "[FSD]-widget", rel: "derives" },
+      { src: "[FSD]-widget:engine", dst: "[TDD]-widget", rel: "details" },
+      { src: "[FSD]-widget:TEST", dst: "[TDD]-widget_tests", rel: "details" },
+    ],
+    artifacts: [
+      { tdd: "tdd/[TDD]-widget.md", owner: "[TDD]-widget", target: "src/widget.ts" },
+      {
+        tdd: "tdd/[TDD]-widget_tests.md",
+        owner: "[TDD]-widget_tests",
+        target: "tests/widget.test.ts",
+      },
+    ],
+    testCoverage: [
+      {
+        test: "[FSD]-widget:TEST",
+        kind: "module",
+        subjects: ["[FSD]-widget:engine"],
+        testTdds: ["tdd/[TDD]-widget_tests.md"],
+        childTests: [],
+        unitTargets: ["[TDD]-widget:TEST"],
+        requiredRuns: [{
+          id: "module_widget",
+          testTdd: "tdd/[TDD]-widget_tests.md",
+          scenario: "[TDD]-widget_tests:TEST",
+        }],
+      },
+      {
+        test: "[TDD]-widget:TEST",
+        kind: "unit",
+        subjects: ["[TDD]-widget"],
+        testTdds: ["tdd/[TDD]-widget_tests.md"],
+        childTests: [],
+        unitTargets: [],
+        requiredRuns: [{
+          id: "unit_widget",
+          testTdd: "tdd/[TDD]-widget_tests.md",
+          scenario: null,
+        }],
+      },
+      {
+        test: "[TDD]-widget_tests:TEST",
+        kind: "unit",
+        subjects: ["[TDD]-widget_tests"],
+        testTdds: ["tdd/[TDD]-widget_tests.md"],
+        childTests: [],
+        unitTargets: [],
+        requiredRuns: [{
+          id: "quality_widget_tests",
+          testTdd: "tdd/[TDD]-widget_tests.md",
+          scenario: null,
+        }],
+      },
+    ],
+    interfaceExports: [],
+    dependencyUses: [],
+    retiring: [],
+  };
+  return {
+    ...withoutRevision,
+    revision: e1Data(hashSnapshot(withoutRevision), "hash complete snapshot"),
+  };
+}
+
+function e1Layout(version: Protocol.VersionRef): Specs.LayoutView {
+  if (version.kind === "baseline") {
+    return {
+      version,
+      documentsRoot: "project-docs/docs",
+      graphPath: "project-docs/.meta/specgraph.yaml",
+      indexPath: "project-docs/.meta/chunks-index.yaml",
+      historyPath: null,
+      migrationPath: null,
+      retiringPath: "project-docs/.meta/spec-retiring/baseline.json",
+    };
+  }
+  return {
+    version,
+    documentsRoot: `project-docs/versions/${version.id}`,
+    graphPath: `project-docs/.meta/specgraph-${version.id}.yaml`,
+    indexPath: `project-docs/.meta/chunks-index-${version.id}.yaml`,
+    historyPath: `project-docs/.meta/spec-history/${version.id}.json`,
+    migrationPath: null,
+    retiringPath: `project-docs/.meta/spec-retiring/${version.id}.json`,
+  };
+}
+
+function e1RehashStorage(
+  withoutFingerprint: Omit<Specs.StorageSnapshot, "fingerprint">,
+): Specs.StorageSnapshot {
+  return {
+    ...withoutFingerprint,
+    fingerprint: e1Data(hashStorage(withoutFingerprint), "hash storage fixture"),
+  };
+}
+
+function e1RehashMutation(
+  withoutRevision: Omit<Specs.MutationSnapshot, "revision">,
+): Specs.MutationSnapshot {
+  return {
+    ...withoutRevision,
+    revision: e1Data(hashMutation(withoutRevision), "hash mutation fixture"),
+  };
+}
+
+function e1EmptyWorkingPrestate(
+  baseline: Specs.MutationSnapshot,
+  version: Protocol.VersionRef,
+): Specs.MutationSnapshot {
+  const layout = e1Layout(version);
+  const semanticWithoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    profile: "spec-evolution/1",
+    project: e1Clone(baseline.semantic.project),
+    version: e1Clone(version),
+    chunks: [],
+    edges: [],
+    documents: [],
+    artifacts: [],
+    testCoverage: [],
+    interfaceExports: [],
+    dependencyUses: [],
+    retiring: [],
+  };
+  const semantic: Specs.Snapshot = {
+    ...semanticWithoutRevision,
+    revision: e1Data(hashSnapshot(semanticWithoutRevision), "hash empty working semantic"),
+  };
+  const profile = baseline.storage.entries.find((entry) => entry.key.role === "profile");
+  if (profile === undefined || profile.state !== "loaded") {
+    throw new Error("initialized baseline did not capture a loaded profile");
+  }
+  const absent = (
+    projectPath: Protocol.ProjectPath,
+    role: Specs.StorageRole,
+  ): Specs.StorageEntry => ({
+    path: projectPath,
+    key: { role, version: e1Clone(version), file: null },
+    state: "absent",
+  });
+  const storage = e1RehashStorage({
+    protocol: "spec-storage/1",
+    project: e1Clone(baseline.semantic.project),
+    layout: { view: layout, profilePath: E1_PROFILE_PATH },
+    completeRoots: [{
+      version: e1Clone(version),
+      role: "document",
+      root: layout.documentsRoot,
+      filePaths: [],
+    }],
+    entries: [
+      absent(layout.graphPath, "graph"),
+      absent(layout.indexPath, "index"),
+      ...(layout.historyPath === null ? [] : [absent(layout.historyPath, "history")]),
+      absent(layout.retiringPath, "retiring"),
+      e1Clone(profile),
+    ],
+  });
+  return e1RehashMutation({
+    semantic,
+    storage,
+    policy: e1Clone(baseline.policy),
+    profileState: e1Clone(baseline.profileState),
+    history: null,
+  });
+}
+
+function e1SourceRef(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+): Specs.ChunkSourceRef {
+  const chunk = snapshot.chunks.find((candidate) => candidate.id === id);
+  const document = snapshot.documents.find((candidate) => candidate.file === chunk?.file);
+  const range = document?.chunks.find((candidate) => candidate.id === id);
+  if (chunk === undefined || document === undefined || range === undefined) {
+    throw new Error(`source fixture missing ${id}`);
+  }
+  return {
+    file: chunk.file,
+    documentSha256: document.sha256,
+    range: e1Clone(range),
+  };
+}
+
+function e1EmptyGraphDelta(): Specs.GraphDelta {
+  return {
+    nodes: { set: [], remove: [] },
+    add: [],
+    remove: [],
+    artifactBindings: { set: [], removeOwners: [] },
+    testCoverage: { set: [], removeTests: [] },
+    interfaceExports: { set: [], remove: [] },
+    dependencyUses: { set: [], remove: [] },
+  };
+}
+
+const E1_CONFIG_BYTES = new Uint8Array(Buffer.from(
+  [
+    "# exact shared config bytes",
+    "generation_receipts:",
+    "  enforcement: block",
+    "target_file_existence:",
+    "  enforcement: block",
+    "derives_residue:",
+    "  enforcement: block",
+    "",
+  ].join("\r\n"),
+  "utf8",
+));
+const E1_BASELINE_NOTE_BYTES = new Uint8Array(Buffer.from(
+  "baseline auxiliary note\r\nnot a specification\r\n",
+  "utf8",
+));
+const E1_VERSION_NOTE_BYTES = new Uint8Array([
+  0x6e, 0x6f, 0x74, 0x65, 0x73, 0x0d, 0x0a, 0x00, 0xff, 0x0a,
+]);
+const E1_VERSION_UNCHUNKED_BYTES = new Uint8Array(Buffer.from(
+  "# Unchunked design note\r\n\r\nNo @id directive; preserve every byte.  \r\n",
+  "utf8",
+));
+
+function e1VersionMetaBytes(): Uint8Array {
+  const model = VersionMetaSchema.parse({
+    version: E1_VERSION,
+    created_at: "2026-11-07T00:00:00.000Z",
+    merged_at: null,
+    owner: "indexing-test",
+    changes: [],
+    dependencies: { based_on: null, conflicts_with: [], merge_after: [] },
+    snapshot: null,
+    phase: "prd-creating",
+    title: "spec-evolution integration fixture",
+    prd_locked: false,
+    impl_locked: false,
+    docs_commit: null,
+    code_base: null,
+    code_result: null,
+    confirmed_plan: null,
+    revert_anchor: null,
+    recovery_journal: null,
+    historical_anchor_repairs: [],
+    generation: null,
+  });
+  return new Uint8Array(Buffer.from(dumpModel(model), "utf8"));
+}
+
+function e1LoadedBytes(
+  snapshot: Specs.MutationSnapshot,
+  projectPath: Protocol.ProjectPath,
+): Uint8Array {
+  const entry = snapshot.storage.entries.find((candidate) => candidate.path === projectPath);
+  if (entry === undefined || entry.state !== "loaded") {
+    throw new Error(`loaded storage entry missing: ${projectPath}`);
+  }
+  return new Uint8Array(entry.bytes);
+}
+
+function e1StorageBytes(
+  snapshot: Specs.MutationSnapshot,
+): Map<Protocol.ProjectPath, Uint8Array> {
+  return new Map(snapshot.storage.entries.flatMap((entry) =>
+    entry.state === "loaded" ? [[entry.path, new Uint8Array(entry.bytes)] as const] : []));
+}
+
+interface E1IntegratedFixture extends E1ProjectFixture {
+  initWrites: Foundation.WriteSet;
+  baseline: Specs.MutationSnapshot;
+  workingBefore: Specs.MutationSnapshot;
+  workingAfter: Specs.MutationSnapshot;
+  semanticAfter: Specs.Snapshot;
+  proposal: Specs.Proposal;
+  baselineBytesBeforeWorking: Map<Protocol.ProjectPath, Uint8Array>;
+  transactions: { plan: MutationPlan; outcome: MutationOutcome }[];
+}
+
+async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
+  const fixture = e1ProjectFixture();
+  const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
+  const transactions: { plan: MutationPlan; outcome: MutationOutcome }[] = [];
+
+  const empty = e1Data(emptySpecState({ project: fixture.project }), "emptySpecState");
+  transactions.push(await e1ExecuteWriteSets({
+    project: fixture.project,
+    version: { kind: "baseline" },
+    sourceRevision: empty.snapshot.revision,
+    writeSets: [empty.writes],
+    label: "empty baseline initialization",
+  }));
+
+  const emptyBaseline = e1Data(await readMutationSnapshot({
+    project: fixture.project,
+    version: { kind: "baseline" },
+  }), "read initialized empty baseline");
+  const baselineSemantic = e1Snapshot(fixture.project, { kind: "baseline" });
+  const materializedBaseline = e1Data(materializeSpecStorage({
+    before: emptyBaseline,
+    after: baselineSemantic,
+    history: null,
+    profileState: emptyBaseline.profileState,
+  }), "materialize baseline semantic state");
+  const baselineFixtureWrites = e1WriteSet(fixture.project, [
+    {
+      path: "project-docs/.meta/config.yaml",
+      before: { state: "absent" },
+      action: "write",
+      bytes: E1_CONFIG_BYTES,
+    },
+    {
+      path: E1_BASELINE_NOTE_PATH,
+      before: { state: "absent" },
+      action: "write",
+      bytes: E1_BASELINE_NOTE_BYTES,
+    },
+  ]);
+  transactions.push(await e1ExecuteWriteSets({
+    project: fixture.project,
+    version: { kind: "baseline" },
+    sourceRevision: emptyBaseline.revision,
+    writeSets: [materializedBaseline.writes, baselineFixtureWrites],
+    label: "materialize complete baseline",
+  }));
+
+  const baseline = e1Data(await readMutationSnapshot({
+    project: fixture.project,
+    version: { kind: "baseline" },
+  }), "reload complete baseline");
+  const baselineBytesBeforeWorking = e1StorageBytes(baseline);
+
+  const workingPrestate = e1EmptyWorkingPrestate(baseline, version);
+  const workingSemantic = e1Snapshot(fixture.project, version);
+  const materializedWorking = e1Data(materializeSpecStorage({
+    before: workingPrestate,
+    after: workingSemantic,
+    history: null,
+    profileState: workingPrestate.profileState,
+  }), "materialize prepared working version");
+  const workingFixtureWrites = e1WriteSet(fixture.project, [
+    {
+      path: `project-docs/.meta/versions/${E1_VERSION}.yaml`,
+      before: { state: "absent" },
+      action: "write",
+      bytes: e1VersionMetaBytes(),
+    },
+    {
+      path: E1_VERSION_NOTE_PATH,
+      before: { state: "absent" },
+      action: "write",
+      bytes: E1_VERSION_NOTE_BYTES,
+    },
+    {
+      path: E1_VERSION_UNCHUNKED_PATH,
+      before: { state: "absent" },
+      action: "write",
+      bytes: E1_VERSION_UNCHUNKED_BYTES,
+    },
+  ]);
+  transactions.push(await e1ExecuteWriteSets({
+    project: fixture.project,
+    version,
+    sourceRevision: baseline.revision,
+    writeSets: [materializedWorking.writes, workingFixtureWrites],
+    label: "prepare working version storage",
+  }));
+
+  const workingBefore = e1Data(await readMutationSnapshot({
+    project: fixture.project,
+    version,
+  }), "read prepared working version");
+  const modifiedRoot = [
+    "<!-- @id:[TDD]-widget -->",
+    "## Widget implementation",
+    "实现已由当前 proposal 更新，并保留文件头和 sibling 原字节。",
+    "",
+  ].join("\n");
+  const proposal = e1Data(proposeSpecChange({
+    before: workingBefore,
+    changes: {
+      decisions: [{
+        id: "[TDD]-widget",
+        action: "modify",
+        before: e1SourceRef(workingBefore.semantic, "[TDD]-widget"),
+        content: modifiedRoot,
+        reason: "exercise pure proposal plus finite storage transaction",
+      }],
+      graph: e1EmptyGraphDelta(),
+    },
+    validation: {
+      stage: "final",
+      required: ["[TDD]-widget"],
+      pendingAllowed: false,
+      policy: e1Clone(workingBefore.policy),
+    },
+  }), "propose working specification change");
+  if (!proposal.report.passed) {
+    throw new Error(
+      `proposal validation failed: ${proposal.report.issues.map((issue) => `${issue.code}:${issue.message}`).join(" | ")}`,
+    );
+  }
+  transactions.push(await e1ExecuteWriteSets({
+    project: fixture.project,
+    version,
+    sourceRevision: workingBefore.revision,
+    writeSets: [proposal.writes],
+    label: "commit working specification proposal",
+  }));
+
+  const workingAfter = e1Data(await readMutationSnapshot({
+    project: fixture.project,
+    version,
+  }), "reload committed working mutation");
+  const semanticAfter = e1Data(await readSpecSnapshot({
+    project: fixture.project,
+    version,
+  }), "reload committed working semantic snapshot");
+  return {
+    ...fixture,
+    initWrites: empty.writes,
+    baseline,
+    workingBefore,
+    workingAfter,
+    semanticAfter,
+    proposal,
+    baselineBytesBeforeWorking,
+    transactions,
+  };
+}
+
+interface E1LegacyFixture extends E1ProjectFixture {
+  prdPath: string;
+  fsdPath: string;
+  indexPath: string;
+  graphPath: string;
+}
+
+function e1LegacyFixture(): E1LegacyFixture {
+  const fixture = e1ProjectFixture();
+  const prdDir = path.join(fixture.project.docsRoot, "prd");
+  const fsdDir = path.join(fixture.project.docsRoot, "fsd");
+  const tddDir = path.join(fixture.project.docsRoot, "tdd");
+  fs.mkdirSync(prdDir, { recursive: true });
+  fs.mkdirSync(fsdDir, { recursive: true });
+  fs.mkdirSync(tddDir, { recursive: true });
+  const prdPath = path.join(prdDir, "legacy.md");
+  const fsdPath = path.join(fsdDir, "legacy.md");
+  fs.writeFileSync(
+    prdPath,
+    [
+      "# Legacy PRD header",
+      "",
+      "<!-- @id:[PRD]-legacy -->",
+      "## Legacy requirement",
+      "legacy requirement body",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    fsdPath,
+    [
+      "<!-- @id:[FSD]-legacy -->",
+      "## Legacy module",
+      "legacy module body",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  return {
+    ...fixture,
+    prdPath,
+    fsdPath,
+    indexPath: path.join(fixture.project.metaRoot, "chunks-index.yaml"),
+    graphPath: path.join(fixture.project.metaRoot, "specgraph.yaml"),
+  };
+}
+
+function e1FileDigest(file: string): string {
+  return e1Sha256(new Uint8Array(fs.readFileSync(file)));
+}
+
+function e1TreeDigests(root: string): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!fs.existsSync(root)) return result;
+  const walk = (directory: string): void => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      if (entry.isDirectory()) walk(absolute);
+      else if (entry.isFile()) {
+        result.set(path.relative(root, absolute).replace(/\\/g, "/"), e1FileDigest(absolute));
+      }
+    }
+  };
+  walk(root);
+  return result;
+}
+
+function e1LegacyHistoryDigests(projectDocsRoot: string): Map<string, string> {
+  const result = new Map<string, string>();
+  const addTree = (label: string, root: string): void => {
+    for (const [relative, digest] of e1TreeDigests(root)) {
+      result.set(`${label}/${relative}`, digest);
+    }
+  };
+  addTree("versions", path.join(projectDocsRoot, "versions"));
+  addTree("version-meta", path.join(projectDocsRoot, ".meta", "versions"));
+  const metaRoot = path.join(projectDocsRoot, ".meta");
+  if (fs.existsSync(metaRoot)) {
+    for (const name of fs.readdirSync(metaRoot)) {
+      if (
+        (name.startsWith("chunks-index-v") || name.startsWith("specgraph-v")) &&
+        name.endsWith(".yaml")
+      ) {
+        result.set(`meta/${name}`, e1FileDigest(path.join(metaRoot, name)));
+      }
+    }
+  }
+  return result;
+}
+
+describe("quality_indexing_tests | 独立新 profile fixture 与可观察事务", () => {
+  it("fixture 由 lossless parser 与显式 SpecGraph 构成，validator 实际通过且正文无 legacy 映射声明", () => {
+    const fixture = e1ProjectFixture();
+    const snapshot = e1Snapshot(fixture.project, { kind: "version", id: E1_VERSION });
+    const policy: Specs.ValidationPolicy = {
+      profile: "spec-evolution/1",
+      configuredPolicy: {
+        generationReceipts: "block",
+        targetFileExistence: "block",
+        derivesResidue: "block",
+        artifactScopes: [],
+      },
+      strictCore: true,
+      fingerprint: e1Sha256("quality-indexing-policy"),
+    };
+    const report = e1Data(validateSpec({
+      snapshot,
+      validation: {
+        stage: "final",
+        required: snapshot.chunks.map((chunk) => chunk.id),
+        pendingAllowed: false,
+        policy,
+      },
+    }), "validate indexing fixture");
+
+    expect(report.passed, report.issues.map((issue) => issue.message).join(" | ")).toBe(true);
+    const prd = snapshot.documents.find((document) => document.file === "prd/[PRD]-widget.md");
+    expect(prd?.content).toContain("# 产品文件头  \r\n");
+    expect(prd?.content.endsWith("\r\n")).toBe(true);
+    expect(snapshot.documents.every((document) => !document.content.includes("target_file:"))).toBe(true);
+    expect(snapshot.documents.every((document) => !document.content.includes("depends_on:"))).toBe(true);
+    expect(snapshot.artifacts).toEqual([
+      { tdd: "tdd/[TDD]-widget.md", owner: "[TDD]-widget", target: "src/widget.ts" },
+      {
+        tdd: "tdd/[TDD]-widget_tests.md",
+        owner: "[TDD]-widget_tests",
+        target: "tests/widget.test.ts",
+      },
+    ]);
+    expect(snapshot.edges).toContainEqual({
+      src: "[FSD]-widget:engine",
+      dst: "[TDD]-widget",
+      rel: "details",
+    });
+  });
+});
+
+describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
+  it("实际非 no-op 重建只改派生索引，保留图字节；重复调用幂等，坏正文零写入", async () => {
+    const fixture = e1LegacyFixture();
+    const first = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "first legacy rebuild");
+    expect(first.index.chunks.map((chunk) => chunk.id)).toEqual([
+      "[FSD]-legacy",
+      "[PRD]-legacy",
+    ]);
+    expect(fs.existsSync(fixture.indexPath)).toBe(true);
+
+    e1Data(await syncSpecgraph({ project: fixture.project }), "seed legacy graph");
+    const graphBefore = fs.readFileSync(fixture.graphPath);
+    const indexBeforeChange = fs.readFileSync(fixture.indexPath);
+    fs.writeFileSync(
+      fixture.prdPath,
+      fs.readFileSync(fixture.prdPath, "utf8").replace(
+        "<!-- @id:[PRD]-legacy -->",
+        "<!-- @id:[PRD]-legacy -->\n<!-- @summary: explicit legacy summary -->",
+      ),
+      "utf8",
+    );
+
+    const changed = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "changed legacy rebuild");
+    expect(changed.index.chunks.find((chunk) => chunk.id === "[PRD]-legacy")?.summary)
+      .toBe("explicit legacy summary");
+    expect(fs.readFileSync(fixture.indexPath).equals(indexBeforeChange)).toBe(false);
+    expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
+
+    const stableIndex = fs.readFileSync(fixture.indexPath);
+    const repeated = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "idempotent rebuild");
+    expect(repeated.index.chunks).toEqual(changed.index.chunks);
+    expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
+    expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
+
+    fs.appendFileSync(
+      fixture.prdPath,
+      "\n<!-- @id:[PRD]-legacy -->\n## Duplicate\ninvalid duplicate source\n",
+      "utf8",
+    );
+    const rejected = await rebuildStoredBaseline({ project: fixture.project });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.code).toBe("SPEC_INVALID");
+    expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
+    expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
+  });
+
+  it("双读期间正文持续外部变化返回 STALE_INPUT，且索引目标保持 absent", async () => {
+    const fixture = e1LegacyFixture();
+    const originalLstat = e1MutableFs.promises.lstat;
+    let observations = 0;
+    const replacement = async (...args: unknown[]): Promise<unknown> => {
+      if (path.resolve(String(args[0])) === path.resolve(fixture.prdPath)) {
+        observations += 1;
+        if (observations % 2 === 0) {
+          fs.appendFileSync(fixture.prdPath, `\nexternal-${observations}\n`, "utf8");
+        }
+      }
+      return Reflect.apply(originalLstat, e1MutableFs.promises, args);
+    };
+    const result = await e1PatchPromiseMethod(
+      "lstat",
+      replacement,
+      () => rebuildStoredBaseline({ project: fixture.project }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe("STALE_INPUT");
+    expect(observations).toBeGreaterThanOrEqual(4);
+    expect(fs.existsSync(fixture.indexPath)).toBe(false);
+  });
+});
+
+describe("unit_graph_model | 空状态、权威边与真实 graph store", () => {
+  it("emptySpecState 产生有限 create-only 写集并实际包含 profile.json", () => {
+    const fixture = e1ProjectFixture();
+    const first = e1Data(emptySpecState({ project: fixture.project }), "first empty state");
+    const second = e1Data(emptySpecState({ project: fixture.project }), "second empty state");
+    expect(first.snapshot).toEqual(second.snapshot);
+    expect(first.writes.scope.root).toBe(fixture.project.cwd);
+    expect(first.writes.changes.map((change) => change.path).sort()).toEqual([
+      "project-docs/.meta/chunks-index.yaml",
+      E1_PROFILE_PATH,
+      "project-docs/.meta/spec-retiring/baseline.json",
+      "project-docs/.meta/specgraph.yaml",
+    ].sort());
+    expect(first.writes.changes.every((change) =>
+      change.before.state === "absent" && change.action === "write")).toBe(true);
+    const profile = first.writes.changes.find((change) => change.path === E1_PROFILE_PATH);
+    expect(profile?.action).toBe("write");
+    if (profile?.action !== "write") throw new Error("profile write missing");
+    expect(JSON.parse(Buffer.from(profile.bytes).toString("utf8"))).toEqual({
+      basedOnVersion: null,
+      profile: "spec-evolution/1",
+      schema: "ait-project-profile/1",
+    });
+  });
+
+  it("legacy sync 执行实际非 no-op 写入、保留显式边并幂等；ghost 权威端点拒绝且原字节不变", async () => {
+    const fixture = e1LegacyFixture();
+    e1Data(await rebuildStoredBaseline({ project: fixture.project }), "legacy index for graph sync");
+    const absent = e1Data(await readStoredGraph({ project: fixture.project }), "read absent graph");
+    expect(absent.graph).toEqual({ version: 1, updated: null, specs: [], edges: [] });
+
+    const first = e1Data(await syncSpecgraph({ project: fixture.project }), "first graph sync");
+    expect(first.graph.specs.map((spec) => spec.chunk_id).sort()).toEqual([
+      "[FSD]-legacy",
+      "[PRD]-legacy",
+    ]);
+    expect(fs.existsSync(fixture.graphPath)).toBe(true);
+
+    const graph = parseYaml(fs.readFileSync(fixture.graphPath, "utf8")) as {
+      version: number;
+      updated: string | null;
+      specs: Array<{
+        uri: string;
+        title: string;
+        type: string;
+        version: string;
+        chunk_id: string;
+        file: string;
+        metadata: Record<string, unknown>;
+      }>;
+      edges: Array<{
+        src: string;
+        dst: string;
+        rel: string;
+        weight: number;
+        metadata: Record<string, unknown>;
+      }>;
+    };
+    const prd = graph.specs.find((spec) => spec.chunk_id === "[PRD]-legacy");
+    const fsdNode = graph.specs.find((spec) => spec.chunk_id === "[FSD]-legacy");
+    if (prd === undefined || fsdNode === undefined) throw new Error("legacy sync omitted endpoints");
+    graph.edges.push({
+      src: prd.uri,
+      dst: fsdNode.uri,
+      rel: "derives",
+      weight: 1,
+      metadata: { source: "manual", reason: "authoritative fixture edge" },
+    });
+    fs.writeFileSync(fixture.graphPath, dumpModel(graph), "utf8");
+
+    const index = parseYaml(fs.readFileSync(fixture.indexPath, "utf8")) as {
+      chunks: Array<{ id: string; heading: string }>;
+    };
+    const fsdIndex = index.chunks.find((chunk) => chunk.id === "[FSD]-legacy");
+    if (fsdIndex === undefined) throw new Error("legacy index missing FSD");
+    fsdIndex.heading = "Legacy module updated from authoritative index";
+    fs.writeFileSync(fixture.indexPath, dumpModel(index), "utf8");
+    const beforeNonNoop = fs.readFileSync(fixture.graphPath);
+
+    const updated = e1Data(await syncSpecgraph({ project: fixture.project }), "non-noop graph sync");
+    expect(fs.readFileSync(fixture.graphPath).equals(beforeNonNoop)).toBe(false);
+    expect(updated.graph.edges).toContainEqual(expect.objectContaining({
+      rel: "derives",
+      metadata: expect.objectContaining({ source: "manual" }),
+    }));
+    expect(updated.graph.specs.find((spec) => spec.chunk_id === "[FSD]-legacy")?.title)
+      .toBe("Legacy module updated from authoritative index");
+
+    const stable = fs.readFileSync(fixture.graphPath);
+    e1Data(await syncSpecgraph({ project: fixture.project }), "idempotent graph sync");
+    expect(fs.readFileSync(fixture.graphPath).equals(stable)).toBe(true);
+
+    const ghostGraph = parseYaml(fs.readFileSync(fixture.graphPath, "utf8")) as typeof graph;
+    const ghostUri = "spec:fsd:baseline:[FSD]-ghost";
+    ghostGraph.specs.push({
+      uri: ghostUri,
+      title: "Ghost",
+      type: "fsd",
+      version: "baseline",
+      chunk_id: "[FSD]-ghost",
+      file: "fsd/ghost",
+      metadata: { source: "manual" },
+    });
+    ghostGraph.edges.push({
+      src: prd.uri,
+      dst: ghostUri,
+      rel: "derives",
+      weight: 1,
+      metadata: { source: "manual" },
+    });
+    fs.writeFileSync(fixture.graphPath, dumpModel(ghostGraph), "utf8");
+    const ghostBytes = fs.readFileSync(fixture.graphPath);
+    const rejected = await syncSpecgraph({ project: fixture.project });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.code).toBe("SOURCE_INVALID");
+    expect(fs.readFileSync(fixture.graphPath).equals(ghostBytes)).toBe(true);
+  });
+
+  it("sync 计划后索引被外部改写返回 STALE_INPUT，graph 目标保持 absent", async () => {
+    const fixture = e1LegacyFixture();
+    e1Data(await rebuildStoredBaseline({ project: fixture.project }), "legacy index before stale sync");
+    const originalLstat = e1MutableFs.promises.lstat;
+    let indexObservations = 0;
+    const replacement = async (...args: unknown[]): Promise<unknown> => {
+      if (path.resolve(String(args[0])) === path.resolve(fixture.indexPath)) {
+        indexObservations += 1;
+        if (indexObservations === 2) {
+          fs.appendFileSync(fixture.indexPath, "\n# external index change\n", "utf8");
+        }
+      }
+      return Reflect.apply(originalLstat, e1MutableFs.promises, args);
+    };
+    const result = await e1PatchPromiseMethod(
+      "lstat",
+      replacement,
+      () => syncSpecgraph({ project: fixture.project }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe("STALE_INPUT");
+    expect(indexObservations).toBeGreaterThanOrEqual(2);
+    expect(fs.existsSync(fixture.graphPath)).toBe(false);
+  });
+});
+
+describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-closed 查询", () => {
+  it("保留 whole bytes 与辅助文件，proposal/materializer 不静默过滤；坏源、缺源和双读漂移不回退", async () => {
+    const fixture = await e1CreateIntegratedFixture();
+    const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
+    const versionRoot = `project-docs/versions/${E1_VERSION}`;
+    const versionRootFact = fixture.workingAfter.storage.completeRoots.find((root) =>
+      root.root === versionRoot && root.version.kind === "version" && root.version.id === E1_VERSION);
+    expect(versionRootFact?.filePaths).toContain(E1_VERSION_NOTE_PATH);
+    expect(versionRootFact?.filePaths).toContain(E1_VERSION_UNCHUNKED_PATH);
+    const noteEntry = fixture.workingAfter.storage.entries.find((entry) =>
+      entry.path === E1_VERSION_NOTE_PATH);
+    expect(noteEntry).toMatchObject({
+      path: E1_VERSION_NOTE_PATH,
+      key: {
+        role: "auxiliary",
+        version: { kind: "version", id: E1_VERSION },
+        file: "notes.txt",
+      },
+      state: "loaded",
+      sha256: e1Sha256(E1_VERSION_NOTE_BYTES),
+    });
+    if (noteEntry?.state !== "loaded") throw new Error("working auxiliary note not loaded");
+    expect(noteEntry.bytes).toEqual(E1_VERSION_NOTE_BYTES);
+    expect(fs.readFileSync(e1ProjectFile(fixture.project, E1_VERSION_NOTE_PATH)))
+      .toEqual(Buffer.from(E1_VERSION_NOTE_BYTES));
+    expect(fixture.proposal.writes.changes.some((change) => change.path === E1_VERSION_NOTE_PATH))
+      .toBe(false);
+    expect(fixture.proposal.writes.changes.some((change) =>
+      change.path === E1_VERSION_UNCHUNKED_PATH)).toBe(false);
+    const proposalNote = fixture.proposal.after.storage.entries.find((entry) =>
+      entry.path === E1_VERSION_NOTE_PATH);
+    expect(proposalNote?.state).toBe("loaded");
+    if (proposalNote?.state === "loaded") expect(proposalNote.bytes).toEqual(E1_VERSION_NOTE_BYTES);
+    const unchunkedEntry = fixture.workingAfter.storage.entries.find((entry) =>
+      entry.path === E1_VERSION_UNCHUNKED_PATH);
+    expect(unchunkedEntry).toMatchObject({
+      key: {
+        role: "auxiliary",
+        version: { kind: "version", id: E1_VERSION },
+        file: "tdd/notes.md",
+      },
+      state: "loaded",
+      sha256: e1Sha256(E1_VERSION_UNCHUNKED_BYTES),
+    });
+    if (unchunkedEntry?.state !== "loaded") throw new Error("unchunked Markdown auxiliary missing");
+    expect(unchunkedEntry.bytes).toEqual(E1_VERSION_UNCHUNKED_BYTES);
+    expect(fixture.semanticAfter.documents.some((document) => document.file === "tdd/notes.md"))
+      .toBe(false);
+    expect(fixture.semanticAfter.chunks.some((chunk) => chunk.file === "tdd/notes.md"))
+      .toBe(false);
+
+    const baselineNote = fixture.baseline.storage.entries.find((entry) =>
+      entry.path === E1_BASELINE_NOTE_PATH);
+    expect(baselineNote).toMatchObject({
+      key: { role: "auxiliary", version: { kind: "baseline" }, file: "notes.txt" },
+      state: "loaded",
+    });
+    const prd = fixture.semanticAfter.documents.find((document) =>
+      document.file === "prd/[PRD]-widget.md");
+    const prdDiskPath = e1ProjectFile(
+      fixture.project,
+      `${versionRoot}/prd/[PRD]-widget.md`,
+    );
+    expect(prd?.content).toBe(fs.readFileSync(prdDiskPath, "utf8"));
+    expect(prd?.content).toContain("# 产品文件头  \r\n");
+    expect(prd?.content.endsWith("\r\n")).toBe(true);
+    expect(prd?.sha256).toBe(e1FileDigest(prdDiskPath));
+    const prdChunk = fixture.semanticAfter.chunks.find((chunk) => chunk.id === "[PRD]-widget");
+    expect(prdChunk?.content.startsWith("<!-- @id:[PRD]-widget -->\r\n")).toBe(true);
+    expect(prdChunk?.summary).toBe("Widget 的显式摘要");
+
+    expect(fixture.workingAfter.history).not.toBeNull();
+    expect(fixture.workingAfter.history?.batches).toHaveLength(1);
+    expect(fixture.workingAfter.policy.configuredPolicy).toMatchObject({
+      generationReceipts: "block",
+      targetFileExistence: "block",
+      derivesResidue: "block",
+    });
+    expect(fixture.workingAfter.policy.fingerprint).toBe(fixture.workingBefore.policy.fingerprint);
+    const historyPath = fixture.workingAfter.storage.layout.view.historyPath;
+    if (historyPath === null) throw new Error("working history path missing");
+    const historyEntry = fixture.workingAfter.storage.entries.find((entry) => entry.path === historyPath);
+    if (historyEntry?.state !== "loaded") throw new Error("working history bytes missing");
+    const historyEnvelope = JSON.parse(Buffer.from(historyEntry.bytes).toString("utf8")) as {
+      schema: string;
+      history: Specs.ChangeHistory;
+    };
+    expect(historyEnvelope.schema).toBe("ait-spec-history/1");
+    expect(historyEnvelope.history).toEqual(fixture.workingAfter.history);
+
+    const noOp = e1Data(materializeSpecStorage({
+      before: fixture.workingAfter,
+      after: fixture.workingAfter.semantic,
+      history: fixture.workingAfter.history,
+      profileState: fixture.workingAfter.profileState,
+    }), "materialize reloaded working state");
+    expect(noOp.writes.changes).toEqual([]);
+    expect(noOp.storage.fingerprint).toBe(fixture.workingAfter.storage.fingerprint);
+    const noOpNote = noOp.storage.entries.find((entry) => entry.path === E1_VERSION_NOTE_PATH);
+    expect(noOpNote?.state).toBe("loaded");
+    if (noOpNote?.state === "loaded") expect(noOpNote.bytes).toEqual(E1_VERSION_NOTE_BYTES);
+    const noOpUnchunked = noOp.storage.entries.find((entry) =>
+      entry.path === E1_VERSION_UNCHUNKED_PATH);
+    expect(noOpUnchunked?.state).toBe("loaded");
+    if (noOpUnchunked?.state === "loaded") {
+      expect(noOpUnchunked.bytes).toEqual(E1_VERSION_UNCHUNKED_BYTES);
+    }
+
+    const validMiss = e1Data(await querySpecRelations({
+      project: fixture.project,
+      target: "[PRD]-does_not_exist",
+      version: E1_VERSION,
+    }), "valid unknown relation query");
+    expect(validMiss).toMatchObject({ found: false, edges: [] });
+
+    const historyDiskPath = e1ProjectFile(fixture.project, historyPath);
+    const historyBytes = fs.readFileSync(historyDiskPath);
+    fs.writeFileSync(historyDiskPath, "{not valid history", "utf8");
+    const badHistory = await readSpecSnapshot({ project: fixture.project, version });
+    expect(badHistory.ok).toBe(false);
+    if (!badHistory.ok) expect(badHistory.code).toBe("SOURCE_INVALID");
+    fs.writeFileSync(historyDiskPath, historyBytes);
+
+    const configPath = e1ProjectFile(fixture.project, "project-docs/.meta/config.yaml");
+    const configBytes = fs.readFileSync(configPath);
+    fs.writeFileSync(configPath, "bad: [unclosed\n", "utf8");
+    const badConfigQuery = await querySpecRelations({
+      project: fixture.project,
+      target: "[FSD]-widget:engine",
+      version: E1_VERSION,
+    });
+    expect(badConfigQuery.ok).toBe(false);
+    if (!badConfigQuery.ok) expect(badConfigQuery.code).toBe("CONFIG_UNREADABLE");
+    fs.writeFileSync(configPath, configBytes);
+
+    const versionRootDisk = e1ProjectFile(fixture.project, versionRoot);
+    const originalReaddir = e1MutableFs.promises.readdir;
+    let inventoryReads = 0;
+    const readdirReplacement = async (...args: unknown[]): Promise<unknown> => {
+      if (path.resolve(String(args[0])) === path.resolve(versionRootDisk)) {
+        inventoryReads += 1;
+        if (inventoryReads % 2 === 0) {
+          fs.writeFileSync(
+            path.join(versionRootDisk, `late-${inventoryReads}.txt`),
+            `external inventory ${inventoryReads}\n`,
+            "utf8",
+          );
+        }
+      }
+      return Reflect.apply(originalReaddir, e1MutableFs.promises, args);
+    };
+    const staleInventory = await e1PatchPromiseMethod(
+      "readdir",
+      readdirReplacement,
+      () => readSpecSnapshot({ project: fixture.project, version }),
+    );
+    expect(staleInventory.ok).toBe(false);
+    if (!staleInventory.ok) expect(staleInventory.code).toBe("STALE_INPUT");
+    expect(inventoryReads).toBeGreaterThanOrEqual(4);
+
+    const workingTddPath = e1ProjectFile(
+      fixture.project,
+      `${versionRoot}/tdd/[TDD]-widget.md`,
+    );
+    const workingTddBytes = fs.readFileSync(workingTddPath);
+    fs.rmSync(workingTddPath);
+    const missingWorking = await readSpecSnapshot({ project: fixture.project, version });
+    expect(missingWorking.ok).toBe(false);
+    if (!missingWorking.ok) expect(missingWorking.code).toBe("SOURCE_MISSING");
+    const baselineStillPresent = e1Data(await readSpecSnapshot({
+      project: fixture.project,
+      version: { kind: "baseline" },
+    }), "baseline remains independently readable");
+    expect(baselineStillPresent.chunks.some((chunk) => chunk.id === "[TDD]-widget")).toBe(true);
+    const missingQuery = await querySpecRelations({
+      project: fixture.project,
+      target: "[TDD]-widget",
+      version: E1_VERSION,
+    });
+    expect(missingQuery.ok).toBe(false);
+    fs.writeFileSync(workingTddPath, workingTddBytes);
+
+    fs.appendFileSync(
+      workingTddPath,
+      "\n<!-- @id:[TDD]-widget -->\n## Duplicate source\n",
+      "utf8",
+    );
+    const malformed = await readSpecSnapshot({ project: fixture.project, version });
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) expect(malformed.code).toBe("SPEC_INVALID");
+    const malformedQuery = await querySpecRelations({
+      project: fixture.project,
+      target: "[TDD]-widget",
+      version: E1_VERSION,
+    });
+    expect(malformedQuery.ok).toBe(false);
+  });
+});
+
+describe("module_specgraph_store_indexing_tests | 空初始化到事务提交、重启与维护", () => {
+  it("真实 empty init → controlled materialization → pure proposal → finite transaction → restart/reload", async () => {
+    const fixture = await e1CreateIntegratedFixture();
+    const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
+    const profileWrite = fixture.initWrites.changes.find((change) =>
+      change.path === E1_PROFILE_PATH);
+    expect(profileWrite).toMatchObject({ before: { state: "absent" }, action: "write" });
+    expect(fixture.transactions).toHaveLength(4);
+    expect(fixture.transactions.every(({ plan, outcome }) =>
+      plan.fileExecutions.length > 0 && outcome.status === "completed" && !outcome.replayed)).toBe(true);
+    expect(fixture.proposal.writes.changes.length).toBeGreaterThan(0);
+    expect(fixture.proposal.writes.changes.map((change) => change.path)).toEqual(
+      expect.arrayContaining([
+        `project-docs/versions/${E1_VERSION}/tdd/[TDD]-widget.md`,
+        `project-docs/.meta/chunks-index-${E1_VERSION}.yaml`,
+        `project-docs/.meta/spec-history/${E1_VERSION}.json`,
+      ]),
+    );
+    expect(fixture.proposal.writes.changes.some((change) =>
+      change.path === E1_VERSION_NOTE_PATH)).toBe(false);
+
+    for (const [projectPath, before] of fixture.baselineBytesBeforeWorking) {
+      expect(
+        fs.readFileSync(e1ProjectFile(fixture.project, projectPath)),
+        `working transaction changed baseline ${projectPath}`,
+      ).toEqual(Buffer.from(before));
+    }
+    expect(fs.readFileSync(e1ProjectFile(fixture.project, E1_VERSION_NOTE_PATH)))
+      .toEqual(Buffer.from(E1_VERSION_NOTE_BYTES));
+    expect(fs.readFileSync(e1ProjectFile(fixture.project, E1_VERSION_UNCHUNKED_PATH)))
+      .toEqual(Buffer.from(E1_VERSION_UNCHUNKED_BYTES));
+
+    const restartedMutation = e1Data(await readMutationSnapshot({
+      project: e1Clone(fixture.project),
+      version: e1Clone(version),
+      expectedMutationRevision: fixture.workingAfter.revision,
+    }), "restart mutation read");
+    const restartedSemantic = e1Data(await readSpecSnapshot({
+      project: e1Clone(fixture.project),
+      version: e1Clone(version),
+      expectedSemanticRevision: fixture.semanticAfter.revision,
+    }), "restart semantic read");
+    expect(restartedMutation).toEqual(fixture.workingAfter);
+    expect(restartedSemantic).toEqual(fixture.semanticAfter);
+    expect(restartedMutation.history?.batches).toHaveLength(1);
+    expect(restartedSemantic.chunks.find((chunk) => chunk.id === "[TDD]-widget")?.content)
+      .toContain("当前 proposal 更新");
+
+    const restartedBaseline = e1Data(await readSpecSnapshot({
+      project: e1Clone(fixture.project),
+      version: { kind: "baseline" },
+      expectedSemanticRevision: fixture.baseline.semantic.revision,
+    }), "restart untouched baseline semantic read");
+    const queryBytesBefore = e1TreeDigests(path.join(fixture.project.cwd, "project-docs"));
+    const changedSearch = e1Data(searchSpecContent({
+      snapshot: restartedSemantic,
+      query: "当前 proposal 更新",
+    }), "search changed working snapshot");
+    const changedChunk = restartedSemantic.chunks.find((chunk) => chunk.id === "[TDD]-widget");
+    const changedDocument = restartedSemantic.documents.find((document) =>
+      document.file === "tdd/[TDD]-widget.md");
+    if (changedChunk === undefined || changedDocument === undefined) {
+      throw new Error("reloaded working snapshot omitted the changed TDD source");
+    }
+    const changedLine = changedDocument.content
+      .split(/\r?\n/)
+      .findIndex((line) => line.includes("当前 proposal 更新")) + 1;
+    expect(changedLine).toBe(5);
+    expect(changedSearch.hits).toEqual([{
+      source: changedChunk.source,
+      line: changedLine,
+      text: "实现已由当前 proposal 更新，并保留文件头和 sibling 原字节。",
+    }]);
+    expect(changedSearch.hits[0]?.source.version).toEqual({
+      kind: "version",
+      id: E1_VERSION,
+    });
+    expect(changedSearch.hits[0]?.source.sha256).toBe(e1Sha256(changedChunk.content));
+    expect(e1Data(searchSpecContent({
+      snapshot: restartedSemantic,
+      query: "实现保持初始行为",
+    }), "working snapshot excludes retired text").hits).toEqual([]);
+
+    const baselineSearch = e1Data(searchSpecContent({
+      snapshot: restartedBaseline,
+      query: "实现保持初始行为",
+    }), "search untouched baseline snapshot");
+    const baselineChunk = restartedBaseline.chunks.find((chunk) => chunk.id === "[TDD]-widget");
+    const baselineDocument = restartedBaseline.documents.find((document) =>
+      document.file === "tdd/[TDD]-widget.md");
+    if (baselineChunk === undefined || baselineDocument === undefined) {
+      throw new Error("reloaded baseline omitted the original TDD source");
+    }
+    const baselineLine = baselineDocument.content
+      .split(/\r?\n/)
+      .findIndex((line) => line.includes("实现保持初始行为")) + 1;
+    expect(baselineLine).toBe(5);
+    expect(baselineSearch.hits).toEqual([{
+      source: baselineChunk.source,
+      line: baselineLine,
+      text: "实现保持初始行为。",
+    }]);
+    expect(baselineSearch.hits[0]?.source.version).toEqual({ kind: "baseline" });
+
+    const workingSummary = e1Data(summarizeSpecs({
+      snapshot: restartedSemantic,
+    }), "summarize changed working snapshot");
+    const baselineSummary = e1Data(summarizeSpecs({
+      snapshot: restartedBaseline,
+    }), "summarize untouched baseline snapshot");
+    expect(workingSummary).toMatchObject({
+      revision: restartedSemantic.revision,
+      counts: { prd: 1, fsd: 3, tdd: 4 },
+    });
+    expect(baselineSummary).toMatchObject({
+      revision: restartedBaseline.revision,
+      counts: { prd: 1, fsd: 3, tdd: 4 },
+    });
+    expect(workingSummary.items).toHaveLength(8);
+    expect(workingSummary.items.find((item) => item.id === "[PRD]-widget")?.summary)
+      .toBe("Widget 的显式摘要");
+    expect(workingSummary.items.find((item) => item.id === "[TDD]-widget")?.summary)
+      .toBeNull();
+    expect(workingSummary.items.filter((item) => item.summary !== null)).toEqual([{
+      id: "[PRD]-widget",
+      title: "Widget product",
+      summary: "Widget 的显式摘要",
+    }]);
+    expect(baselineSummary.items).toEqual(workingSummary.items);
+    expect(e1TreeDigests(path.join(fixture.project.cwd, "project-docs")))
+      .toEqual(queryBytesBefore);
+
+    const explicit = e1Data(await querySpecRelations({
+      project: fixture.project,
+      target: "[FSD]-widget:engine",
+      direction: "out",
+      version: E1_VERSION,
+    }), "explicit working relation query");
+    const selected = e1Data(await querySpecRelations({
+      project: fixture.project,
+      target: "[FSD]-widget:engine",
+      direction: "out",
+    }), "active working relation query");
+    const baselineQuery = e1Data(await querySpecRelations({
+      project: fixture.project,
+      target: "[FSD]-widget:engine",
+      direction: "out",
+      version: "baseline",
+    }), "explicit baseline relation query");
+    expect(explicit).toMatchObject({
+      found: true,
+      edges: [{ src: "[FSD]-widget:engine", dst: "[TDD]-widget", rel: "details" }],
+    });
+    expect(selected).toEqual(explicit);
+    expect(baselineQuery.found).toBe(true);
+    expect(baselineQuery.revision).not.toBe(explicit.revision);
+
+    const baselineGraph = e1Data(await readStoredGraph({ project: fixture.project }), "baseline stored graph");
+    const workingGraph = e1Data(await readStoredGraph({
+      project: fixture.project,
+      version: E1_VERSION,
+    }), "working stored graph");
+    expect(baselineGraph.graph.specs.length).toBeGreaterThan(0);
+    const implementation = workingGraph.graph.specs.find((spec) =>
+      spec.chunk_id === "[TDD]-widget");
+    expect(implementation?.metadata["artifact_binding"]).toEqual({
+      tdd: "tdd/[TDD]-widget.md",
+      owner: "[TDD]-widget",
+      target: "src/widget.ts",
+    });
+    expect(restartedSemantic.documents.every((document) =>
+      !document.content.includes("target_file:"))).toBe(true);
+
+    const managedPaths = [
+      "project-docs/.meta/chunks-index.yaml",
+      "project-docs/.meta/specgraph.yaml",
+      `project-docs/.meta/chunks-index-${E1_VERSION}.yaml`,
+      `project-docs/.meta/specgraph-${E1_VERSION}.yaml`,
+      `project-docs/.meta/spec-history/${E1_VERSION}.json`,
+      E1_BASELINE_NOTE_PATH,
+      E1_VERSION_NOTE_PATH,
+      E1_VERSION_UNCHUNKED_PATH,
+    ];
+    const beforeMaintenance = new Map(managedPaths.map((projectPath) => [
+      projectPath,
+      fs.readFileSync(e1ProjectFile(fixture.project, projectPath)),
+    ]));
+    e1Data(await rebuildStoredBaseline({ project: fixture.project }), "new-profile baseline maintenance");
+    e1Data(await syncSpecgraph({ project: fixture.project }), "new-profile graph maintenance");
+    for (const [projectPath, before] of beforeMaintenance) {
+      expect(fs.readFileSync(e1ProjectFile(fixture.project, projectPath)), projectPath).toEqual(before);
+    }
+  });
 });

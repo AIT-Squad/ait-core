@@ -99,11 +99,48 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === 'string' || typeof code === 'number' ? String(code) : undefined;
 }
 
+function serializedErrorCode(error: unknown): string | undefined {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'plugin' in error &&
+    (error as { plugin?: unknown }).plugin === 'timeout'
+  ) {
+    // simple-git 4 reports its own timeout through GitPluginError.plugin.
+    // The child exit code is null in this path, so preserve a stable,
+    // serializable discriminator without confusing an ordinary exit 124.
+    return 'ETIMEDOUT';
+  }
+  return errorCode(error);
+}
+
 function errorMessage(error: unknown, sensitive: boolean): string {
   if (sensitive) {
     return 'Git command failed';
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+function configEntryValue(entry: string, wantedKey: string): string | undefined {
+  const separator = entry.indexOf('=');
+  if (separator < 0 || entry.slice(0, separator).toLowerCase() !== wantedKey.toLowerCase()) {
+    return undefined;
+  }
+  return entry.slice(separator + 1);
+}
+
+function disablesHooks(entry: string): boolean {
+  const value = configEntryValue(entry, 'core.hooksPath');
+  if (value === undefined) return false;
+  return process.platform === 'win32' ? value.toUpperCase() === 'NUL' : value === '/dev/null';
+}
+
+function forcesNonInteractiveSsh(entry: string): boolean {
+  const value = configEntryValue(entry, 'core.sshCommand');
+  return value !== undefined && (
+    /(?:^|\s)-batch\s*$/i.test(value) ||
+    /(?:^|\s)-oBatchMode=yes\s+-oStrictHostKeyChecking=yes\s*$/.test(value)
+  );
 }
 
 async function execute(request: GitRequest): Promise<GitResult> {
@@ -116,15 +153,21 @@ async function execute(request: GitRequest): Promise<GitResult> {
     const { simpleGit } = await import('simple-git');
     const { environment, allowed } = createEnvironment(request);
     const config = [...(request.options.config ?? []), 'credential.interactive=false', 'core.askPass='];
+    const credentialHelperConfigs = config.filter((value) =>
+      /^credential(?:\..+)?\.helper=/i.test(value),
+    );
+    const hooksPathConfigs = config.filter((value) => /^core\.hooksPath=/i.test(value));
+    const sshCommandConfigs = config.filter((value) => /^core\.sshCommand=/i.test(value));
     const unsafe = {
       allowUnsafeAskPass: true,
       allowUnsafeConfigPaths:
         environment.GIT_CONFIG_GLOBAL !== undefined || environment.GIT_CONFIG_SYSTEM !== undefined,
-      allowUnsafeCredentialHelper: config.some((value) =>
-        /^credential(?:\..+)?\.helper=/i.test(value),
-      ),
-      allowUnsafeHooksPath: config.some((value) => /^core\.hooksPath=/i.test(value)),
-      allowUnsafeSshCommand: config.some((value) => /^core\.sshCommand=/i.test(value)),
+      allowUnsafeCredentialHelper:
+        credentialHelperConfigs.length > 0 &&
+        credentialHelperConfigs.every((value) => /^credential(?:\..+)?\.helper=$/i.test(value)),
+      allowUnsafeHooksPath: hooksPathConfigs.length > 0 && hooksPathConfigs.every(disablesHooks),
+      allowUnsafeSshCommand:
+        sshCommandConfigs.length > 0 && sshCommandConfigs.every(forcesNonInteractiveSsh),
       allowUnsafeProtocolOverride: environment.GIT_ALLOW_PROTOCOL !== undefined,
     };
 
@@ -152,7 +195,7 @@ async function execute(request: GitRequest): Promise<GitResult> {
     git.env(environment);
 
     await git.raw(request.args);
-    const code = errorCode(executionError);
+    const code = serializedErrorCode(executionError);
     return {
       status,
       signal: null,
@@ -168,7 +211,7 @@ async function execute(request: GitRequest): Promise<GitResult> {
           }),
     };
   } catch (error) {
-    const code = errorCode(error);
+    const code = serializedErrorCode(error);
     return {
       status,
       signal: null,
