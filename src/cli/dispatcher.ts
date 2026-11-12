@@ -18,6 +18,15 @@ import type {
   CoreResult,
   Direction,
   DocumentInput,
+  PrdInput,
+  DecomposeInput,
+  LegacyDocumentInput,
+  EvolutionInput,
+  InterfaceReviewSubmission,
+  MigrationRequest,
+  AcceptancePlan,
+  RollbackScope,
+  VersionRevertInput,
   EdgeRel,
   GraphQueryInput,
 } from "../api/types.js";
@@ -28,7 +37,7 @@ import type {
 
 type FlagKind = "value" | "boolean";
 type DocLayer = "prd" | "fsd" | "tdd";
-type DocumentOptions = Omit<DocumentInput, "id">;
+type DocumentOptions = Omit<LegacyDocumentInput, "id">;
 
 interface CommandContext {
   core: CoreApi;
@@ -39,6 +48,8 @@ interface CommandContext {
 
 interface CommandSpec {
   positionals: readonly string[];
+  minimumPositionals?: number;
+  rejectDuplicateFlags?: boolean;
   flags: Record<string, FlagKind>;
   enums?: Record<string, readonly string[]>;
   requiredFlags?: readonly string[];
@@ -80,6 +91,9 @@ function parseArgs(
       if (kind === undefined) {
         throw new UsageError(`未知 flag：--${name}`);
       }
+      if ((spec.rejectDuplicateFlags === true || name === "include-pending-origins") && Object.hasOwn(flags, name)) {
+        throw new UsageError(`参数非法：重复 flag --${name}`);
+      }
       if (kind === "boolean") {
         if (eq !== -1) {
           throw new UsageError(`参数非法：布尔 flag 不接受值 --${name}`);
@@ -107,7 +121,7 @@ function parseArgs(
     }
   }
 
-  if (positionals.length < spec.positionals.length) {
+  if (positionals.length < (spec.minimumPositionals ?? spec.positionals.length)) {
     throw new UsageError(
       `缺参数：${spec.positionals[positionals.length] ?? spec.positionals[spec.positionals.length - 1]}`,
     );
@@ -146,6 +160,7 @@ const CREATE_FLAGS: Record<string, FlagKind> = {
   "context-token": "value",
   "skip-context": "boolean",
   file: "value",
+  "evolution-file": "value",
 };
 
 const DECOMPOSE_FLAGS: Record<string, FlagKind> = {
@@ -156,6 +171,7 @@ const DECOMPOSE_FLAGS: Record<string, FlagKind> = {
   "context-token": "value",
   "skip-context": "boolean",
   file: "value",
+  "evolution-file": "value",
 };
 
 const ACTION_ENUM = { action: ["add", "modify"] as const };
@@ -214,24 +230,70 @@ function resolveContentSource(
   }
 }
 
+/** JSON is a UTF-8 input carrier; concrete payload validation remains in core. */
+function readJsonFlag<T>(flags: Record<string, string | boolean>, name: string): T | undefined {
+  const file = flags[name];
+  if (typeof file !== "string") return undefined;
+  try {
+    const bytes = fs.readFileSync(file);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const value: unknown = JSON.parse(text);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("JSON须为对象");
+    }
+    return value as T;
+  } catch {
+    throw new UsageError(`参数非法：--${name} 不是可读的UTF-8 JSON对象（${file}）`);
+  }
+}
+
+function validateDocumentFlags(flags: Record<string, string | boolean>): void {
+  if (typeof flags["evolution-file"] === "string") {
+    for (const key of ["content", "content-file", "action", "overrides", "skip-context"]) {
+      if (flags[key] !== undefined) throw new UsageError(`参数非法：--evolution-file 与 --${key} 互斥`);
+    }
+  } else resolveContentSource(flags);
+}
+
+function controlledDocumentOptions(flags: Record<string, string | boolean>): DocumentOptions & { evolution?: EvolutionInput } {
+  const options = createOptsFrom(flags);
+  const evolution = readJsonFlag<EvolutionInput>(flags, "evolution-file");
+  return evolution === undefined ? options : { ...options, evolution };
+}
+
 function docCreate(layer: DocLayer): CommandSpec {
   return {
     positionals: ["id"],
     flags: CREATE_FLAGS,
     enums: ACTION_ENUM,
     validate: (_args, flags) => {
-      resolveContentSource(flags);
+      validateDocumentFlags(flags);
     },
     // parent 保持原样送入；PRD 不支持父锚点，由公共 API 返回 USAGE_ERROR。
-    run: ({ core, args, flags }) => core[layer].create({ id: args[0]!, ...createOptsFrom(flags) }),
+    run: ({ core, args, flags }) => {
+      const input = { id: args[0]!, ...controlledDocumentOptions(flags) };
+      if (layer === "prd") return core.prd.create(input as PrdInput);
+      if (layer === "fsd") return core.fsd.create(input as DocumentInput);
+      return core.tdd.create(input as DocumentInput);
+    },
   };
 }
 
 function docConfirm(layer: DocLayer): CommandSpec {
   return {
     positionals: [],
-    flags: {},
-    run: ({ core }) => core[layer].confirm(),
+    flags: layer === "fsd" ? { "review-context": "boolean", "review-file": "value" } : {},
+    validate: (_args, flags) => {
+      if (flags["review-context"] === true && flags["review-file"] !== undefined) {
+        throw new UsageError("参数非法：--review-context 与 --review-file 互斥");
+      }
+    },
+    run: ({ core, flags }) => {
+      if (layer !== "fsd") return core[layer].confirm();
+      if (flags["review-context"] === true) return core.fsd.confirm({ reviewContext: true });
+      const review = readJsonFlag<InterfaceReviewSubmission>(flags, "review-file");
+      return core.fsd.confirm(review === undefined ? undefined : { review });
+    },
   };
 }
 
@@ -254,6 +316,7 @@ function depsLike(withFilters = false): CommandSpec {
         decomposes: "boolean",
         details: "boolean",
         "depends-on": "boolean",
+        "include-pending-origins": "boolean",
         version: "value",
       } as const : {}),
     },
@@ -271,6 +334,7 @@ function depsLike(withFilters = false): CommandSpec {
         if (flags["depends-on"] === true) rels.push("depends_on");
         if (rels.length > 0) input.rels = rels;
         if (typeof flags.version === "string") input.version = flags.version;
+        if (flags["include-pending-origins"] === true) input.includePendingOrigins = true;
       }
       return core.graph.query(input);
     },
@@ -334,8 +398,11 @@ const COMMANDS: Record<string, CommandSpec> = {
   // versioning 域：version_manager / merge_engine / publish 三 split
   "version create": {
     positionals: ["id"],
-    flags: {},
-    run: ({ core, args }) => core.version.create({ version: args[0]! }),
+    flags: { "migration-file": "value" },
+    run: ({ core, args, flags }) => {
+      const migration = readJsonFlag<MigrationRequest>(flags, "migration-file");
+      return core.version.create({ version: args[0]!, ...(migration === undefined ? {} : { migration }) });
+    },
   },
   "version commit": {
     positionals: ["id"],
@@ -344,8 +411,29 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   "version status": {
     positionals: ["id"],
-    flags: {},
-    run: ({ core, args }) => core.version.status({ version: args[0]! }),
+    minimumPositionals: 0,
+    rejectDuplicateFlags: true,
+    flags: { capabilities: "boolean", inspect: "boolean", "include-review-context": "boolean" },
+    validate: (args, flags) => {
+      if (flags.capabilities === true && flags.inspect === true) {
+        throw new UsageError("参数非法：--capabilities 与 --inspect 互斥");
+      }
+      if (flags["include-review-context"] === true && flags.inspect !== true) {
+        throw new UsageError("参数非法：--include-review-context 仅与 --inspect 同用");
+      }
+      if (flags.capabilities === true && args.length !== 0) {
+        throw new UsageError("参数非法：--capabilities 不接受版本位置参数");
+      }
+      if (flags.capabilities !== true && args.length !== 1) {
+        throw new UsageError("缺参数：version");
+      }
+    },
+    run: ({ core, args, flags }) => {
+      if (flags.capabilities === true) return core.governance.getPolicy();
+      if (flags.inspect === true) return core.version.inspect({ version: args[0]!,
+        ...(flags["include-review-context"] === true ? { includeReviewContext: true } : {}) });
+      return core.version.status({ version: args[0]! });
+    },
   },
   "version confirm": {
     positionals: ["id"],
@@ -359,11 +447,15 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   "version revert": {
     positionals: ["id"],
-    flags: { confirm: "boolean" },
-    run: ({ core, args, flags }) => core.version.revert({
-      version: args[0]!,
-      confirm: flags.confirm === true,
-    }),
+    flags: { confirm: "boolean", preview: "boolean", "rollback-file": "value", "expected-fingerprint": "value" },
+    run: ({ core, args, flags }) => {
+      const rollback = readJsonFlag<RollbackScope>(flags, "rollback-file");
+      const input: VersionRevertInput = { version: args[0]!, confirm: flags.confirm === true,
+        ...(rollback === undefined ? {} : { rollback }),
+        ...(flags.preview === true ? { preview: true } : {}),
+        ...(typeof flags["expected-fingerprint"] === "string" ? { expectedFingerprint: flags["expected-fingerprint"] } : {}) };
+      return core.version.revert(input);
+    },
   },
   // 幂等补齐已合入版本的 `ait/<v>` 锚点标签；无参数（遍历全部已合入版本）。
   "version backfill-tags": {
@@ -387,29 +479,33 @@ const COMMANDS: Record<string, CommandSpec> = {
     flags: DECOMPOSE_FLAGS,
     enums: ACTION_ENUM,
     validate: (_args, flags) => {
-      resolveContentSource(flags);
+      validateDocumentFlags(flags);
     },
     run: ({ core, args, flags }) => core.fsd.decompose({
       parentSplit: args[0]!,
       childRootId: args[1]!,
-      ...createOptsFrom(flags),
-    }),
+      ...controlledDocumentOptions(flags),
+    } as DecomposeInput),
   },
   "codegen prepare": {
     positionals: ["tddRootId"],
-    flags: { version: "value" },
+    flags: { version: "value", "artifact-action": "value" },
+    enums: { "artifact-action": ["delete"] },
     run: ({ core, args, flags }) => core.delivery.prepare({
       tddRootId: args[0]!,
       ...(typeof flags.version === "string" ? { version: flags.version } : {}),
       output: "file",
+      ...(flags["artifact-action"] === "delete" ? { artifactAction: "delete" } : {}),
     }),
   },
   "codegen receipt": {
     positionals: [],
-    flags: { "generation-token": "value" },
+    flags: { "generation-token": "value", "artifact-action": "value" },
+    enums: { "artifact-action": ["delete"] },
     requiredFlags: ["generation-token"],
     run: ({ core, flags }) => core.generation.registerReceipt({
       generationToken: flags["generation-token"] as string,
+      ...(flags["artifact-action"] === "delete" ? { artifactAction: "delete" } : {}),
     }),
   },
   "codegen verify": {
@@ -434,10 +530,12 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   "specgraph export": {
     positionals: [],
-    flags: { version: "value" },
-    run: ({ core, flags }) => core.graph.export(
-      typeof flags.version === "string" ? { version: flags.version } : undefined,
-    ),
+    flags: { version: "value", "include-pending-origins": "boolean" },
+    run: ({ core, flags }) => {
+      const input = { ...(typeof flags.version === "string" ? { version: flags.version } : {}),
+        ...(flags["include-pending-origins"] === true ? { includePendingOrigins: true } : {}) };
+      return Object.keys(input).length === 0 ? core.graph.export() : core.graph.export(input);
+    },
   },
   // 校验类：违规 → {ok:true,data:{passed:false,violations}}，退出码 0
   "specgraph validate-new-model": {
@@ -462,13 +560,13 @@ const COMMANDS: Record<string, CommandSpec> = {
   "baseline-summary": {
     positionals: [],
     flags: { scope: "value", format: "value" },
-    enums: { scope: ["prd", "all"] as const, format: ["yaml", "json"] as const },
+    enums: { scope: ["prd", "fsd", "tdd", "all"] as const, format: ["yaml", "json"] as const },
     presentation: (flags) => ({
       format: typeof flags.format === "string" ? flags.format as "yaml" | "json" : "yaml",
       projection: "baseline-items",
     }),
-    run: ({ core, flags }) => flags.scope === "prd"
-      ? core.search.baselineSummary({ scope: "prd" })
+    run: ({ core, flags }) => flags.scope === "prd" || flags.scope === "fsd" || flags.scope === "tdd"
+      ? core.search.baselineSummary({ scope: flags.scope })
       : core.search.baselineSummary(),
   },
 
@@ -494,8 +592,11 @@ const COMMANDS: Record<string, CommandSpec> = {
 
   "acceptance set": {
     positionals: ["command"],
-    flags: {},
-    run: ({ core, args }) => core.acceptance.set({ command: args[0]! }),
+    flags: { "plan-file": "value" },
+    run: ({ core, args, flags }) => {
+      const plan = readJsonFlag<AcceptancePlan>(flags, "plan-file");
+      return core.acceptance.set({ command: args[0]!, ...(plan === undefined ? {} : { plan }) });
+    },
   },
   "acceptance run": {
     positionals: [],

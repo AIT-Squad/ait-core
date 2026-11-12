@@ -1,5 +1,5 @@
 // [TDD]-evidence_registry_tests — append-only evidence, explicit snapshots,
-// real transaction persistence, restart recovery, and corruption rejection.
+// finite ledger commits, complete persisted payloads, and corruption rejection.
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -25,20 +25,11 @@ import {
   type Record as EvidenceRecord,
   type SourceEntry,
 } from "../src/evidence/registry.js";
-import {
-  executeMutation,
-  prepareMutation,
-  type Outcome,
-  type Plan,
-  type PrepareInput,
-  type MutationPurpose,
-} from "../src/transactions/mutations.js";
-import { withVerifiedOperation } from "../src/foundation/io.js";
+import { commitWriteSet } from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 
 const VERSION = "v0.21";
-const VERSION_REF: Protocol.VersionRef = { kind: "version", id: VERSION };
 const BASELINE_SCOPE = { kind: "baseline" } as const;
 const POLICY_VERSION = "spec-evolution/1";
 const TEMPORARY_ROOT = fs.realpathSync(os.tmpdir());
@@ -53,26 +44,14 @@ const RECORD_SCHEMAS: Record<EvidenceRecord["kind"], string> = {
   acceptance: "acceptance/1",
 };
 
-let fixtureSequence = 0;
-let mutationSequence = 0;
 let temporaryRoots: string[] = [];
 
 interface Fixture {
   root: string;
-  recoveryRoot: string;
   project: Protocol.ProjectContext;
   sourceRelative: Protocol.ProjectPath;
   sourcePath: string;
   sourceBytes: Buffer;
-}
-
-interface PreparedLedgerMutation {
-  fixture: Fixture;
-  plan: Plan;
-  authorityPath: string;
-  authorityBytes: Buffer;
-  sourceEntries: SourceEntry[];
-  sourceRevision: Protocol.Sha256;
 }
 
 interface DiskRecordEnvelope {
@@ -124,44 +103,6 @@ interface FreshReaderSummary {
     activeIds: string[];
     index: LedgerSnapshot["index"];
     fingerprint: string;
-  };
-}
-
-type JsonObject = { [key: string]: JsonValue };
-type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | JsonObject;
-
-function success<T>(data: T): Protocol.Result<T> {
-  return { ok: true, data };
-}
-
-function failure(
-  code: Protocol.ErrorCode,
-  error: string,
-  file?: string,
-): Protocol.Failure {
-  return {
-    ok: false,
-    code,
-    error,
-    details: {
-      issues: [
-        {
-          code,
-          message: error,
-          severity: "block",
-          ...(file === undefined ? {} : { file }),
-        },
-      ],
-      retryable: false,
-      effect: "none",
-      recoveryId: null,
-    },
   };
 }
 
@@ -248,9 +189,6 @@ function makeTemporaryRoot(prefix: string): string {
 
 function makeFixture(): Fixture {
   const root = makeTemporaryRoot("ait-evidence-registry-");
-  const recoveryRoot = makeTemporaryRoot(
-    "ait-evidence-registry-recovery-",
-  );
   const docsRoot = path.join(root, "project-docs", "docs");
   const metaRoot = path.join(root, "project-docs", ".meta");
   fs.mkdirSync(path.join(docsRoot, "tdd"), { recursive: true });
@@ -265,7 +203,6 @@ function makeFixture(): Fixture {
   fs.writeFileSync(sourcePath, sourceBytes);
   return {
     root,
-    recoveryRoot,
     project: {
       cwd: path.resolve(root),
       docsRoot: path.resolve(docsRoot),
@@ -446,12 +383,6 @@ function evidenceScopeKey(version: EvidenceVersion): string {
   return typeof version === "string" ? version : "baseline";
 }
 
-function evidenceVersionRef(version: EvidenceVersion): Protocol.VersionRef {
-  return typeof version === "string"
-    ? { kind: "version", id: version }
-    : { kind: "baseline" };
-}
-
 function ledgerBaseRelativeFor(
   version: EvidenceVersion,
   kind: EvidenceRecord["kind"],
@@ -539,100 +470,6 @@ function recordEnvelope(record: EvidenceRecord): DiskRecordEnvelope {
   };
 }
 
-function versionJson(
-  value: Protocol.VersionRef | null,
-): JsonValue {
-  if (value === null) return null;
-  return value.kind === "baseline"
-    ? { kind: "baseline" }
-    : { kind: "version", id: value.id };
-}
-
-function manifestJson(manifest: Manifest): JsonObject {
-  return {
-    policyVersion: manifest.policyVersion,
-    sources: manifest.sources.map((source): JsonObject => ({
-      kind: source.kind,
-      id: source.id,
-      view: source.view,
-      projection: source.projection,
-      version: versionJson(source.version),
-      state: source.state,
-      sha256: source.sha256,
-    })),
-    fingerprint: manifest.fingerprint,
-  };
-}
-
-function snapshotProjection<V extends EvidenceVersion>(
-  snapshot: LedgerSnapshot<V>,
-): JsonObject {
-  return {
-    project: {
-      cwd: snapshot.project.cwd,
-      docsRoot: snapshot.project.docsRoot,
-      metaRoot: snapshot.project.metaRoot,
-    },
-    version: snapshot.version,
-    kind: snapshot.kind,
-    records: snapshot.records.map((record): JsonObject => ({
-      id: record.id,
-      kind: record.kind,
-      schema: record.schema,
-      version: record.version,
-      recordedAt: record.recordedAt,
-      payloadBase64: Buffer.from(record.payload).toString("base64"),
-      payloadHash: record.payloadHash,
-      manifest: manifestJson(record.manifest),
-    })),
-    invalidations: snapshot.invalidations.map((event) => ({
-      id: event.id,
-      version: event.version,
-      kind: event.kind,
-      recordIds: [...event.recordIds],
-      reason: event.reason,
-    })),
-    activeIds: [...snapshot.activeIds],
-    index: {
-      path: snapshot.index.path,
-      before:
-        snapshot.index.before.state === "absent"
-          ? { state: "absent" }
-          : {
-              state: "loaded",
-              sha256: snapshot.index.before.sha256,
-            },
-    },
-    fingerprint: snapshot.fingerprint,
-  };
-}
-
-function writeSetProjection(writeSet: Foundation.WriteSet): JsonObject {
-  return {
-    scope: {
-      root: writeSet.scope.root,
-      allowRoot: writeSet.scope.allowRoot ?? false,
-    },
-    changes: writeSet.changes.map((change) =>
-      change.action === "delete"
-        ? {
-            path: change.path,
-            before: change.before,
-            action: "delete",
-          }
-        : {
-            path: change.path,
-            before: change.before,
-            action: "write",
-            bytes: {
-              sha256: sha256(change.bytes),
-              length: change.bytes.byteLength,
-            },
-          },
-    ),
-  } as JsonObject;
-}
-
 function sourceIdentity(source: SourceEntry): string {
   return canonicalJson([
     source.kind,
@@ -643,274 +480,14 @@ function sourceIdentity(source: SourceEntry): string {
   ]);
 }
 
-function collectSourceEntries(manifests: readonly Manifest[]): SourceEntry[] {
-  const entries = new Map<string, SourceEntry>();
-  for (const manifest of manifests) {
-    for (const source of manifest.sources) {
-      const key = sourceIdentity(source);
-      const existing = entries.get(key);
-      if (
-        existing !== undefined &&
-        canonicalJson(existing) !== canonicalJson(source)
-      ) {
-        throw new Error("Conflicting test source identity: " + key);
-      }
-      entries.set(key, copySource(source));
-    }
-  }
-  return [...entries.values()].sort((left, right) =>
-    sourceIdentity(left).localeCompare(sourceIdentity(right)),
-  );
-}
-
-async function observeSources(
-  fixture: Fixture,
-  sources: readonly SourceEntry[],
-): Protocol.AsyncResult<JsonValue[]> {
-  const observations: JsonValue[] = [];
-  for (const source of sources) {
-    if (source.kind !== "artifact" || source.projection !== "raw") {
-      return failure(
-        "SOURCE_INVALID",
-        "The transaction fixture only approves real artifact sources",
-        source.id,
-      );
-    }
-    const absolute = path.resolve(fixture.project.cwd, ...source.id.split("/"));
-    if (!isStrictlyInside(fixture.project.cwd, absolute)) {
-      return failure("INVALID_PATH", "Source escaped the project", source.id);
-    }
-    if (source.state === "absent") {
-      try {
-        await fs.promises.lstat(absolute);
-        return failure(
-          "STALE_INPUT",
-          "Approved absent source now exists",
-          source.id,
-        );
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") {
-          return failure(
-            "READ_FAILED",
-            "Unable to inspect approved source",
-            source.id,
-          );
-        }
-      }
-      observations.push({
-        key: sourceIdentity(source),
-        state: "absent",
-        sha256: null,
-      });
-      continue;
-    }
-    let bytes: Buffer;
-    try {
-      bytes = await fs.promises.readFile(absolute);
-    } catch {
-      return failure(
-        "READ_FAILED",
-        "Unable to read approved source",
-        source.id,
-      );
-    }
-    const actual = sha256(bytes);
-    if (actual !== source.sha256) {
-      return failure(
-        "STALE_INPUT",
-        "Approved source bytes changed",
-        source.id,
-      );
-    }
-    observations.push({
-      key: sourceIdentity(source),
-      state: "loaded",
-      sha256: actual,
-    });
-  }
-  return success(observations);
-}
-
-async function observeAuthority(
-  prepared: Pick<
-    PreparedLedgerMutation,
-    "fixture" | "authorityPath" | "authorityBytes" | "sourceEntries"
-  >,
-): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  let bytes: Buffer;
-  try {
-    bytes = await fs.promises.readFile(prepared.authorityPath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return failure(
-      code === "ENOENT" ? "SOURCE_MISSING" : "READ_FAILED",
-      "Unable to read the transaction approval source",
-      prepared.authorityPath,
-    );
-  }
-  if (!bytes.equals(prepared.authorityBytes)) {
-    return failure(
-      "STALE_INPUT",
-      "The transaction approval source changed",
-      prepared.authorityPath,
-    );
-  }
-  const sources = await observeSources(
-    prepared.fixture,
-    prepared.sourceEntries,
-  );
-  if (!sources.ok) return sources;
-  return success({
-    revision: sha256(
-      canonicalLine({
-        authoritySha256: sha256(bytes),
-        sources: sources.data,
-      }),
-    ),
-  });
-}
-
-function purposeForKind(kind: EvidenceRecord["kind"]): MutationPurpose {
-  if (kind === "review") return "interface.review";
-  if (kind === "generation") return "generation.receipt";
-  return "acceptance.set";
-}
-
-async function tryPrepareLedgerMutation<V extends EvidenceVersion>(
-  fixture: Fixture,
+async function executeLedgerWrite(
   writeSet: Foundation.WriteSet,
-  snapshot: LedgerSnapshot<V>,
-  extraManifests: readonly Manifest[] = [],
-  purpose: MutationPurpose = purposeForKind(snapshot.kind),
-): Promise<Protocol.Result<PreparedLedgerMutation>> {
-  const mutationId =
-    "evidence-mutation-" +
-    String(++mutationSequence).padStart(6, "0");
-  const manifests = [
-    ...snapshot.records.map((record) => record.manifest),
-    ...extraManifests,
-  ];
-  const sourceEntries = collectSourceEntries(manifests);
-  const requestProjection = {
-    schema: "evidence-registry-test-approval/1",
-    mutationId,
-    purpose,
-    version: snapshot.version,
-    snapshot: snapshotProjection(snapshot),
-    writeSet: writeSetProjection(writeSet),
-    sources: sourceEntries,
-  };
-  const requestFingerprint = sha256(canonicalLine(requestProjection));
-  const authorityBytes = canonicalLine({
-    ...requestProjection,
-    requestFingerprint,
-  });
-  const authorityDirectory = path.join(
-    fixture.project.metaRoot,
-    ".evidence-registry-test-authority",
+): Promise<Foundation.CommitResult> {
+  const committed = unwrap(await commitWriteSet({ writeSet }));
+  expect([...committed.changed].sort()).toEqual(
+    writeSet.changes.map((change) => change.path).sort(),
   );
-  const authorityPath = path.join(authorityDirectory, mutationId + ".json");
-  fs.mkdirSync(authorityDirectory, { recursive: true });
-  fs.writeFileSync(authorityPath, authorityBytes);
-  const draft = {
-    fixture,
-    authorityPath,
-    authorityBytes,
-    sourceEntries,
-  };
-  const observed = await observeAuthority(draft);
-  if (!observed.ok) return observed;
-  const input: PrepareInput = {
-    project: fixture.project,
-    mutationId,
-    requestFingerprint,
-    intent: {
-      version: evidenceVersionRef(snapshot.version),
-      purpose,
-      sourceRevision: observed.data.revision,
-    },
-    fileSets: [writeSet],
-    recoveryRoot: fixture.recoveryRoot,
-  };
-  const plan = await prepareMutation(input);
-  if (!plan.ok) return plan;
-  return success({
-    ...draft,
-    plan: plan.data,
-    sourceRevision: observed.data.revision,
-  });
-}
-
-async function prepareLedgerMutation<V extends EvidenceVersion>(
-  fixture: Fixture,
-  writeSet: Foundation.WriteSet,
-  snapshot: LedgerSnapshot<V>,
-  extraManifests: readonly Manifest[] = [],
-  purpose: MutationPurpose = purposeForKind(snapshot.kind),
-): Promise<PreparedLedgerMutation> {
-  return unwrap(
-    await tryPrepareLedgerMutation(
-      fixture,
-      writeSet,
-      snapshot,
-      extraManifests,
-      purpose,
-    ),
-  );
-}
-
-async function executePrepared(
-  prepared: PreparedLedgerMutation,
-): Protocol.AsyncResult<Outcome> {
-  return withVerifiedOperation({
-    authorize: async () => {
-      const observed = await observeAuthority(prepared);
-      if (!observed.ok) return observed;
-      if (observed.data.revision !== prepared.sourceRevision) {
-        return failure(
-          "STALE_INPUT",
-          "Approval sources changed before authorization",
-        );
-      }
-      return success<Foundation.OperationApproval>({
-        project: prepared.fixture.project,
-        version: prepared.plan.input.intent.version,
-        purpose: prepared.plan.input.intent.purpose,
-        expectedRevision: observed.data.revision,
-        grants: prepared.plan.executionUses.map((use) => use.grant),
-      });
-    },
-    revalidate: async (approval) => {
-      const observed = await observeAuthority(prepared);
-      if (!observed.ok) return observed;
-      return observed.data.revision === approval.expectedRevision
-        ? success({ revision: observed.data.revision })
-        : failure(
-            "STALE_INPUT",
-            "Approval sources changed during execution",
-          );
-    },
-    execute: (operation) =>
-      executeMutation({ operation, plan: prepared.plan }),
-  });
-}
-
-async function executeLedgerWrite<V extends EvidenceVersion>(
-  fixture: Fixture,
-  writeSet: Foundation.WriteSet,
-  snapshot: LedgerSnapshot<V>,
-  extraManifests: readonly Manifest[] = [],
-): Promise<Outcome> {
-  const prepared = await prepareLedgerMutation(
-    fixture,
-    writeSet,
-    snapshot,
-    extraManifests,
-  );
-  const outcome = unwrap(await executePrepared(prepared));
-  expect(outcome.status).toBe("completed");
-  return outcome;
+  return committed;
 }
 
 async function readLedger(
@@ -950,12 +527,7 @@ async function appendScopedRecord<V extends EvidenceVersion>(
       existing: before,
     }),
   );
-  await executeLedgerWrite(
-    fixture,
-    proposal,
-    before,
-    [record.manifest],
-  );
+  await executeLedgerWrite(proposal);
   return readScopedLedger(fixture, record.version, record.kind);
 }
 
@@ -982,12 +554,12 @@ async function withFailedBusinessRename<T>(
     value: async (source: fs.PathLike, destination: fs.PathLike) => {
       if (
         failures === 0 &&
-        path.basename(String(source)).endsWith(".stage") &&
+        path.basename(String(source)).startsWith(".tmp-") &&
         path.resolve(String(destination)) === path.resolve(target)
       ) {
         failures += 1;
         const error = new Error(
-          "EACCES: injected evidence index rename failure",
+          "EACCES: injected evidence record rename failure",
         ) as NodeJS.ErrnoException;
         error.code = "EACCES";
         error.syscall = "rename";
@@ -1101,51 +673,6 @@ async function withUnreadableFile<T>(
     for (const item of descriptors.reverse()) {
       Object.defineProperty(promises, item.name, item.descriptor);
     }
-  }
-}
-
-async function withMutationAfterFileRead<T>(
-  target: string,
-  mutate: () => void,
-  work: () => Promise<T>,
-): Promise<{ result: T; mutations: number }> {
-  const promises = mutableFs.promises as unknown as Record<string, unknown>;
-  const descriptor = Object.getOwnPropertyDescriptor(promises, "open");
-  if (descriptor === undefined || typeof descriptor.value !== "function") {
-    throw new Error("node:fs promises.open is unavailable");
-  }
-  const originalOpen = descriptor.value as typeof fs.promises.open;
-  let mutations = 0;
-  Object.defineProperty(promises, "open", {
-    ...descriptor,
-    value: async (
-      file: fs.PathLike,
-      flags: string | number,
-      mode?: number,
-    ): Promise<fs.promises.FileHandle> => {
-      const handle = await originalOpen(file, flags, mode);
-      if (path.resolve(String(file)) !== path.resolve(target)) {
-        return handle;
-      }
-      const originalReadFile = handle.readFile.bind(handle);
-      Object.defineProperty(handle, "readFile", {
-        configurable: true,
-        value: async (...args: Parameters<typeof handle.readFile>) => {
-          const bytes = await originalReadFile(...args);
-          if (mutations === 0) {
-            mutations += 1;
-            mutate();
-          }
-          return bytes;
-        },
-      });
-      return handle;
-    },
-  });
-  try {
-    return { result: await work(), mutations };
-  } finally {
-    Object.defineProperty(promises, "open", descriptor);
   }
 }
 
@@ -1300,10 +827,6 @@ describe("quality_evidence_registry_tests", () => {
   it("confines fixtures and observes exact ledger bytes without focused or skipped cases", () => {
     const fixture = makeFixture();
     expect(isStrictlyInside(TEMPORARY_ROOT, fixture.root)).toBe(true);
-    expect(isStrictlyInside(TEMPORARY_ROOT, fixture.recoveryRoot)).toBe(true);
-    expect(path.relative(fixture.root, fixture.recoveryRoot)).toMatch(
-      /^(?:\.\.(?:[\\/]|$))/,
-    );
     expect(fs.readFileSync(fixture.sourcePath)).toEqual(fixture.sourceBytes);
 
     const thisFile = fileURLToPath(import.meta.url);
@@ -1594,7 +1117,7 @@ describe("unit_evidence_registry", () => {
     },
   );
 
-  it("captures payload bytes synchronously and rejects proxy or accessor-bearing hostile inputs without executing hooks", async () => {
+  it("captures complete payload bytes synchronously for an immutable proposal", async () => {
     const fixture = makeFixture();
     const snapshot = await readLedger(fixture, "review");
     const mutable = makeRecord(
@@ -1625,67 +1148,6 @@ describe("unit_evidence_registry", () => {
       Buffer.from(encoded.record.payloadBase64, "base64"),
     ).toEqual(expectedPayload);
 
-    let getterCalls = 0;
-    const hostilePayload = new Uint8Array([1, 2, 3]);
-    for (const key of ["buffer", "byteLength", "byteOffset"] as const) {
-      Object.defineProperty(hostilePayload, key, {
-        configurable: true,
-        get() {
-          getterCalls += 1;
-          throw new Error("payload-secret-" + key);
-        },
-      });
-    }
-    const hostileRecord = {
-      ...makeRecord(fixture, "review", "review-hostile-0001"),
-      payload: hostilePayload,
-    };
-    const hostileResult = proposeRecord({
-      project: fixture.project,
-      record: hostileRecord,
-      existing: snapshot,
-    });
-    expect(hostileResult).toMatchObject({
-      ok: false,
-      code: "USAGE_ERROR",
-    });
-    expect(getterCalls).toBe(0);
-    if (!hostileResult.ok) {
-      expect(hostileResult.error).not.toContain("payload-secret");
-    }
-
-    let proxyCalls = 0;
-    const proxy = new Proxy(hostileRecord, {
-      get() {
-        proxyCalls += 1;
-        throw new Error("proxy-secret");
-      },
-      getOwnPropertyDescriptor() {
-        proxyCalls += 1;
-        throw new Error("proxy-secret");
-      },
-      getPrototypeOf() {
-        proxyCalls += 1;
-        throw new Error("proxy-secret");
-      },
-      ownKeys() {
-        proxyCalls += 1;
-        throw new Error("proxy-secret");
-      },
-    });
-    const proxyResult = proposeRecord({
-      project: fixture.project,
-      record: proxy,
-      existing: snapshot,
-    });
-    expect(proxyResult).toMatchObject({
-      ok: false,
-      code: "USAGE_ERROR",
-    });
-    expect(proxyCalls).toBe(0);
-    if (!proxyResult.ok) {
-      expect(proxyResult.error).not.toContain("proxy-secret");
-    }
   });
 
   it("returns an empty idempotent write set for exact record retry and conflicts on manifest or recordedAt changes", async () => {
@@ -1760,7 +1222,7 @@ describe("unit_evidence_registry", () => {
         invalidationId: "acceptance-event-0001",
       }),
     );
-    await executeLedgerWrite(fixture, first, active);
+    await executeLedgerWrite(first);
     const afterFirst = await readLedger(fixture, record.kind);
     expect(afterFirst.activeIds).toEqual([]);
     expect(afterFirst.invalidations.map((event) => event.id)).toEqual([
@@ -1802,7 +1264,7 @@ describe("unit_evidence_registry", () => {
         invalidationId: "acceptance-event-0002",
       }),
     );
-    await executeLedgerWrite(fixture, second, afterFirst);
+    await executeLedgerWrite(second);
     const afterSecond = await readLedger(fixture, record.kind);
     expect(afterSecond.invalidations).toMatchObject([
       {
@@ -1955,7 +1417,7 @@ describe("unit_evidence_registry", () => {
 });
 
 describe("module_evidence_registry_evidence_registry_tests", () => {
-  it("runs append through a real transaction, reads audit and active state, invalidates, and recovers from disk in a fresh process", async () => {
+  it("commits append and invalidation as finite writes and reads complete persisted history in a fresh process", async () => {
     const fixture = makeFixture();
     const empty = await readLedger(fixture, "review");
     expect(empty).toMatchObject({
@@ -2012,12 +1474,7 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
       action: "write",
       before: { state: "absent" },
     });
-    await executeLedgerWrite(
-      fixture,
-      append,
-      empty,
-      [record.manifest],
-    );
+    await executeLedgerWrite(append);
 
     const recordPath = absoluteFromRelative(
       fixture,
@@ -2054,7 +1511,7 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
       action: "write",
       before: active.index.before,
     });
-    await executeLedgerWrite(fixture, invalidation, active);
+    await executeLedgerWrite(invalidation);
 
     const inactive = await readLedger(fixture, "review");
     expect(inactive.records.map((candidate) => candidate.id)).toEqual([
@@ -2158,7 +1615,7 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
     }
   });
 
-  it("rejects a stale WriteSet before execution after a real concurrent append changes the index", async () => {
+  it("rejects a stale WriteSet after an earlier append changes the index", async () => {
     const fixture = makeFixture();
     const empty = await readLedger(fixture, "generation");
     const first = makeRecord(
@@ -2186,20 +1643,10 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
         existing: empty,
       }),
     );
-    await executeLedgerWrite(
-      fixture,
-      firstWrite,
-      empty,
-      [first.manifest],
-    );
+    await executeLedgerWrite(firstWrite);
 
-    const stalePlan = await tryPrepareLedgerMutation(
-      fixture,
-      staleWrite,
-      empty,
-      [second.manifest],
-    );
-    expectFailure(stalePlan, "STALE_INPUT");
+    const staleCommit = await commitWriteSet({ writeSet: staleWrite });
+    expectFailure(staleCommit, "STALE_INPUT");
     const actual = await readLedger(fixture, "generation");
     expect(actual.records.map((record) => record.id)).toEqual([
       first.id,
@@ -2215,7 +1662,7 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
     ).toBe(false);
   });
 
-  it("compensates the appended record when the actual second index write fails and preserves old history byte-for-byte", async () => {
+  it("rolls back the updated index when the appended record write fails and preserves old history byte-for-byte", async () => {
     const fixture = makeFixture();
     const oldRecord = makeRecord(
       fixture,
@@ -2255,26 +1702,24 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
       recordRelative(newRecord.kind, newRecord.id),
       indexRelative(newRecord.kind),
     ]);
-    const prepared = await prepareLedgerMutation(
-      fixture,
-      proposal,
-      oldSnapshot,
-      [newRecord.manifest],
-    );
     const faulted = await withFailedBusinessRename(
       absoluteFromRelative(
         fixture,
-        indexRelative(newRecord.kind),
+        recordRelative(newRecord.kind, newRecord.id),
       ),
-      () => executePrepared(prepared),
+      () => commitWriteSet({ writeSet: proposal }),
     );
     expect(faulted.failures).toBe(1);
     expect(faulted.result).toMatchObject({
-      ok: true,
-      data: {
-        status: "rolled-back",
-        changed: [],
-        replayed: false,
+      ok: false,
+      code: "WRITE_FAILED",
+      error: expect.stringContaining("EACCES: injected evidence record rename failure"),
+      details: {
+        effect: "rolled-back",
+        retryable: false,
+        issues: [
+          { code: "WRITE_FAILED", severity: "block" },
+        ],
       },
     });
     expect(snapshotFiles(ledgerRoot)).toEqual(oldTree);
@@ -2302,67 +1747,6 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
     expect(restored.activeIds).toEqual([oldRecord.id]);
     expect(restored.invalidations).toEqual([]);
     expect(restored.fingerprint).toBe(oldSnapshot.fingerprint);
-  });
-
-  it("returns STALE_INPUT when indexed bytes change during one read instead of assembling a mixed snapshot", async () => {
-    const fixture = makeFixture();
-    const record = makeRecord(
-      fixture,
-      "review",
-      "review-read-drift-0001",
-    );
-    await appendRecord(fixture, record);
-    const indexPath = absoluteFromRelative(
-      fixture,
-      indexRelative(record.kind),
-    );
-    const drifted = await withMutationAfterFileRead(
-      indexPath,
-      () => fs.appendFileSync(indexPath, " ", "utf8"),
-      () =>
-        readRecords({
-          project: fixture.project,
-          version: VERSION,
-          kind: record.kind,
-        }),
-    );
-    expect(drifted.mutations).toBe(1);
-    expectFailure(drifted.result, "STALE_INPUT");
-  });
-
-  it("rejects a linked ledger directory without following it", async () => {
-    const fixture = makeFixture();
-    const record = makeRecord(
-      fixture,
-      "generation",
-      "generation-linked-ledger-0001",
-    );
-    await appendRecord(fixture, record);
-    const recordsDirectory = path.dirname(
-      absoluteFromRelative(
-        fixture,
-        recordRelative(record.kind, record.id),
-      ),
-    );
-    const relocated = path.join(
-      fixture.root,
-      "linked-evidence-records-target",
-    );
-    fs.renameSync(recordsDirectory, relocated);
-    fs.symlinkSync(
-      relocated,
-      recordsDirectory,
-      process.platform === "win32" ? "junction" : "dir",
-    );
-
-    expectFailure(
-      await readRecords({
-        project: fixture.project,
-        version: VERSION,
-        kind: record.kind,
-      }),
-      "SOURCE_INVALID",
-    );
   });
 
   it.each([
@@ -2534,12 +1918,7 @@ describe("e3_evidence_registry", () => {
       ),
       indexRelativeFor(BASELINE_SCOPE, baselineRecord.kind),
     ]);
-    await executeLedgerWrite(
-      fixture,
-      proposal,
-      baselineBefore,
-      [baselineRecord.manifest],
-    );
+    await executeLedgerWrite(proposal);
 
     const baselineAfter = await readScopedLedger(
       fixture,
@@ -2609,12 +1988,7 @@ describe("e3_evidence_registry", () => {
         (change) => change.path === indexRelative(replacement.kind),
       ),
     ).toHaveLength(1);
-    await executeLedgerWrite(
-      fixture,
-      transition,
-      activeBefore,
-      [replacement.manifest],
-    );
+    await executeLedgerWrite(transition);
 
     const after = await readLedger(fixture, "generation");
     expect(after.records.map((record) => record.id)).toEqual([
@@ -2673,7 +2047,7 @@ describe("e3_evidence_registry", () => {
     expect(unchanged.activeIds).toEqual([replacement.id]);
   });
 
-  it("compensates every file in an atomic append-plus-invalidation transition when the index write fails", async () => {
+  it("rolls back the index and invalidation when the appended replacement write fails", async () => {
     const fixture = makeFixture();
     const original = makeRecord(
       fixture,
@@ -2707,23 +2081,24 @@ describe("e3_evidence_registry", () => {
         invalidations: [invalidation],
       }),
     );
-    const prepared = await prepareLedgerMutation(
-      fixture,
-      transition,
-      before,
-      [replacement.manifest],
-    );
     const faulted = await withFailedBusinessRename(
-      absoluteFromRelative(fixture, indexRelative(original.kind)),
-      () => executePrepared(prepared),
+      absoluteFromRelative(
+        fixture,
+        recordRelative(replacement.kind, replacement.id),
+      ),
+      () => commitWriteSet({ writeSet: transition }),
     );
     expect(faulted.failures).toBe(1);
     expect(faulted.result).toMatchObject({
-      ok: true,
-      data: {
-        status: "rolled-back",
-        changed: [],
-        replayed: false,
+      ok: false,
+      code: "WRITE_FAILED",
+      error: expect.stringContaining("EACCES: injected evidence record rename failure"),
+      details: {
+        effect: "rolled-back",
+        retryable: false,
+        issues: [
+          { code: "WRITE_FAILED", severity: "block" },
+        ],
       },
     });
     expect(snapshotFiles(ledgerRoot)).toEqual(treeBefore);

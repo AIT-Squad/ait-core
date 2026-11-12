@@ -201,7 +201,7 @@ function recordInput(input: unknown, valueKey: "value" | "bytes"): Record<string
 
 function invalidRecord(line?: number): Failure {
   return { ok: false, code: "SOURCE_INVALID", error: "Record is not valid UTF-8 JSON/YAML data.",
-    details: { effect: "none", retryable: false, recoveryId: null, issues: [{ code: "SOURCE_INVALID",
+    details: { effect: "none", retryable: false, issues: [{ code: "SOURCE_INVALID",
       message: "Invalid encoding, syntax, tag, alias, or non-JSON value.", severity: "block",
       ...(line === undefined ? {} : { line }) }] } };
 }

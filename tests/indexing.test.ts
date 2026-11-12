@@ -1,25 +1,28 @@
 // [TDD]-indexing_tests — indexing/spec snapshot/graph store 的独立验收。
 // 既有 describe 保留 legacy-v019 IndexManager 保护目标；文件末尾的稳定命名分组
-// 独立验证 spec-evolution/1 reader、纯模型、真实事务和模块组合场景。
+// 独立验证 spec-evolution/1 reader、纯模型、有限文件写入和模块组合场景。
 // 约束：每个用例在 os.tmpdir() 下自建 project-docs 骨架（docs/{prd,fsd,tdd} + .meta/versions），
 // 用例间零共享状态；路径断言经 toPosixRel 归一。
 // 真实语料用例只读原目录——先整体拷贝到临时目录再操作；语料不存在时 skip 并打印原因。
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { serialize, deserialize } from "node:v8";
 import { parse as parseYaml } from "yaml";
 
 import { resolveProjectRoot } from "../src/foundation/root.js";
-import { toPosixRel, withVerifiedOperation } from "../src/foundation/io.js";
+import { commitWriteSet, toPosixRel } from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
+  SpecsMutationSnapshotSchema,
   hashMutation,
   hashSnapshot,
   hashStorage,
@@ -49,13 +52,6 @@ import { proposeSpecChange } from "../src/specgraph/model.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
-import {
-  executeMutation,
-  prepareMutation,
-  type MutationPurpose,
-  type Outcome as MutationOutcome,
-  type Plan as MutationPlan,
-} from "../src/transactions/mutations.js";
 
 let tmpDirs: string[] = [];
 
@@ -255,7 +251,7 @@ function makeVersionIndex(): VersionIndex {
 
 describe("rebuildBaseline", () => {
   it("全部 chunk 入索引且 id/file/heading/level/summary/metadata 字段齐备、无 hash（:TEST 第 1 条）", () => {
-    const { im, metaRoot } = setup(mkTmp());
+    const { im, docsRoot, metaRoot } = setup(mkTmp());
     writeDocs(path.join(path.dirname(metaRoot), "docs"));
 
     const index = im.rebuildBaseline();
@@ -288,7 +284,7 @@ describe("rebuildBaseline", () => {
 
     // file 字段为去 .md 的 posix 相对路径（经 toPosixRel 归一断言）
     const gamma = index.chunks.find((r) => r.id === "[FSD]-gamma");
-    expect(toPosixRel("", gamma?.file ?? "")).toBe("fsd/gamma");
+    expect(toPosixRel(docsRoot, path.resolve(docsRoot, gamma?.file ?? ""))).toBe("fsd/gamma");
     const delta = index.chunks.find((r) => r.id === "[TDD]-delta");
     expect(delta?.level).toBe(2);
     expect(delta?.heading).toBe("Delta 设计");
@@ -870,14 +866,13 @@ describe("真实语料", () => {
 });
 
 // ---------------------------------------------------------------------------
-// spec-evolution/1：真实 reader + index maintenance + graph store + transaction
+// spec-evolution/1：真实 reader + index maintenance + graph store + finite writes
 //
 // 上方 describe 均为 legacy-v019 兼容回归；下方分组只使用新 profile 的
-// 显式图事实、纯 proposal 和真实受权事务。新成功基线不读取 Markdown 中的
+// 显式图事实、纯 proposal 和有限文件写入。新成功基线不读取 Markdown 中的
 // target_file/关系声明，也不直接改写受管元数据。
 // ---------------------------------------------------------------------------
 
-const E1_ZERO_SHA256 = "0".repeat(64);
 const E1_VERSION = "v0.21";
 const E1_PROFILE_PATH = "project-docs/.meta/profile.json";
 const E1_BASELINE_NOTE_PATH = "project-docs/docs/notes.txt";
@@ -916,24 +911,6 @@ function e1Data<T>(result: Protocol.Result<T>, label: string): T {
   return result.data;
 }
 
-function e1Failure(
-  code: Protocol.ErrorCode,
-  error: string,
-  retryable = false,
-): Protocol.Failure {
-  return {
-    ok: false,
-    code,
-    error,
-    details: {
-      issues: [],
-      retryable,
-      effect: "none",
-      recoveryId: null,
-    },
-  };
-}
-
 function e1Clone<T>(value: T): T {
   return structuredClone(value);
 }
@@ -949,128 +926,17 @@ function e1WriteSet(
   return { scope: { root: project.cwd }, changes };
 }
 
-function e1RequestFingerprint(writeSets: readonly Foundation.WriteSet[]): Protocol.Sha256 {
-  return e1Sha256(JSON.stringify(writeSets.map((set) => ({
-    root: path.resolve(set.scope.root),
-    changes: set.changes.map((change) => ({
-      path: change.path,
-      before: change.before,
-      action: change.action,
-      after: change.action === "write"
-        ? { sha256: e1Sha256(change.bytes), bytes: change.bytes.byteLength }
-        : null,
-    })),
-  }))));
-}
-
-let e1MutationSequence = 0;
-
-async function e1ExecuteWriteSets(input: {
+async function e1CommitWriteSets(input: {
   project: Protocol.ProjectContext;
-  version: Protocol.VersionRef;
-  sourceRevision: Protocol.Sha256;
   writeSets: Foundation.WriteSet[];
   label: string;
-  revalidate?: () => Protocol.AsyncResult<{ revision: Protocol.Sha256 }>;
-}): Promise<{ plan: MutationPlan; outcome: MutationOutcome }> {
-  const writeSets = input.writeSets.filter((set) => set.changes.length > 0);
-  expect(writeSets.length, `${input.label}: finite transaction must have a write`).toBeGreaterThan(0);
-  const mutationId = `indexing-${String(++e1MutationSequence).padStart(6, "0")}`;
-  const requestFingerprint = e1RequestFingerprint(writeSets);
-  const authorityDir = mkTmp();
-  const authorityPath = path.join(authorityDir, `${mutationId}.json`);
-  const purpose: MutationPurpose = "spec.apply";
-  const authority = {
-    schema: "indexing-test-operation-authority/1",
-    mutationId,
-    requestFingerprint,
-    sourceRevision: input.sourceRevision,
-    purpose,
-  };
-  fs.writeFileSync(authorityPath, `${JSON.stringify(authority)}\n`, "utf8");
-
-  const readAuthority = async (): Protocol.AsyncResult<typeof authority> => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await fs.promises.readFile(authorityPath, "utf8"));
-    } catch (error) {
-      return e1Failure("READ_FAILED", `${input.label}: operation authority unreadable: ${String(error)}`);
-    }
-    if (
-      parsed === null ||
-      typeof parsed !== "object" ||
-      (parsed as { schema?: unknown }).schema !== authority.schema ||
-      (parsed as { mutationId?: unknown }).mutationId !== mutationId ||
-      (parsed as { requestFingerprint?: unknown }).requestFingerprint !== requestFingerprint ||
-      (parsed as { sourceRevision?: unknown }).sourceRevision !== input.sourceRevision ||
-      (parsed as { purpose?: unknown }).purpose !== authority.purpose
-    ) {
-      return e1Failure("OPERATION_INVALID", `${input.label}: operation authority changed`);
-    }
-    return { ok: true, data: authority };
-  };
-
-  const plan = e1Data(await prepareMutation({
-    project: input.project,
-    mutationId,
-    requestFingerprint,
-    intent: {
-      version: input.version,
-      purpose: authority.purpose,
-      sourceRevision: input.sourceRevision,
-    },
-    fileSets: writeSets,
-    recoveryRoot: mkTmp(),
-  }), `${input.label} prepare`);
-
-  const executed = await withVerifiedOperation({
-    authorize: async () => {
-      const current = await readAuthority();
-      if (!current.ok) return current;
-      const approval: Foundation.OperationApproval = {
-        project: e1Clone(input.project),
-        version: e1Clone(input.version),
-        purpose: authority.purpose,
-        expectedRevision: input.sourceRevision,
-        grants: plan.executionUses.map((use) => e1Clone(use.grant)),
-      };
-      return { ok: true, data: approval };
-    },
-    revalidate: async (approval) => {
-      const current = await readAuthority();
-      if (!current.ok) return current;
-      if (approval.expectedRevision !== input.sourceRevision) {
-        return e1Failure("STALE_INPUT", `${input.label}: approved revision changed`, true);
-      }
-      return input.revalidate === undefined
-        ? { ok: true, data: { revision: input.sourceRevision } }
-        : input.revalidate();
-    },
-    execute: (operation) => executeMutation({ operation, plan }),
-  });
-  const outcome = e1Data(executed, `${input.label} execute`);
-  expect(
-    outcome.status,
-    `${input.label}: transaction outcome issues=${JSON.stringify(outcome.issues)}`,
-  ).toBe("completed");
-  expect(outcome.recoveryId, `${input.label}: persisted recovery identity`).toMatch(/^mu-[0-9a-f]{64}$/);
-  return { plan, outcome };
-}
-
-async function e1PatchPromiseMethod<T>(
-  method: "lstat" | "readdir",
-  replacement: unknown,
-  work: () => Promise<T>,
-): Promise<T> {
-  const promises = e1MutableFs.promises as unknown as Record<string, unknown>;
-  const descriptor = Object.getOwnPropertyDescriptor(promises, method);
-  if (descriptor === undefined) throw new Error(`missing fs.promises.${method}`);
-  Object.defineProperty(promises, method, { ...descriptor, value: replacement });
-  try {
-    return await work();
-  } finally {
-    Object.defineProperty(promises, method, descriptor);
+}): Promise<Foundation.CommitResult> {
+  for (const set of input.writeSets) {
+    expect(set.scope.root, input.label).toBe(input.project.cwd);
   }
+  const writes = e1WriteSet(input.project, input.writeSets.flatMap((set) => set.changes));
+  expect(writes.changes.length, input.label).toBeGreaterThan(0);
+  return e1Data(await commitWriteSet({ writeSet: writes }), input.label);
 }
 
 interface E1ChunkFact {
@@ -1458,7 +1324,6 @@ function e1VersionMetaBytes(): Uint8Array {
     code_result: null,
     confirmed_plan: null,
     revert_anchor: null,
-    recovery_journal: null,
     historical_anchor_repairs: [],
     generation: null,
   });
@@ -1491,19 +1356,17 @@ interface E1IntegratedFixture extends E1ProjectFixture {
   semanticAfter: Specs.Snapshot;
   proposal: Specs.Proposal;
   baselineBytesBeforeWorking: Map<Protocol.ProjectPath, Uint8Array>;
-  transactions: { plan: MutationPlan; outcome: MutationOutcome }[];
+  commits: Foundation.CommitResult[];
 }
 
 async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
   const fixture = e1ProjectFixture();
   const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
-  const transactions: { plan: MutationPlan; outcome: MutationOutcome }[] = [];
+  const commits: Foundation.CommitResult[] = [];
 
   const empty = e1Data(emptySpecState({ project: fixture.project }), "emptySpecState");
-  transactions.push(await e1ExecuteWriteSets({
+  commits.push(await e1CommitWriteSets({
     project: fixture.project,
-    version: { kind: "baseline" },
-    sourceRevision: empty.snapshot.revision,
     writeSets: [empty.writes],
     label: "empty baseline initialization",
   }));
@@ -1533,10 +1396,8 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
       bytes: E1_BASELINE_NOTE_BYTES,
     },
   ]);
-  transactions.push(await e1ExecuteWriteSets({
+  commits.push(await e1CommitWriteSets({
     project: fixture.project,
-    version: { kind: "baseline" },
-    sourceRevision: emptyBaseline.revision,
     writeSets: [materializedBaseline.writes, baselineFixtureWrites],
     label: "materialize complete baseline",
   }));
@@ -1575,10 +1436,8 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
       bytes: E1_VERSION_UNCHUNKED_BYTES,
     },
   ]);
-  transactions.push(await e1ExecuteWriteSets({
+  commits.push(await e1CommitWriteSets({
     project: fixture.project,
-    version,
-    sourceRevision: baseline.revision,
     writeSets: [materializedWorking.writes, workingFixtureWrites],
     label: "prepare working version storage",
   }));
@@ -1601,7 +1460,7 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
         action: "modify",
         before: e1SourceRef(workingBefore.semantic, "[TDD]-widget"),
         content: modifiedRoot,
-        reason: "exercise pure proposal plus finite storage transaction",
+        reason: "exercise pure proposal plus finite storage writes",
       }],
       graph: e1EmptyGraphDelta(),
     },
@@ -1617,10 +1476,8 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
       `proposal validation failed: ${proposal.report.issues.map((issue) => `${issue.code}:${issue.message}`).join(" | ")}`,
     );
   }
-  transactions.push(await e1ExecuteWriteSets({
+  commits.push(await e1CommitWriteSets({
     project: fixture.project,
-    version,
-    sourceRevision: workingBefore.revision,
     writeSets: [proposal.writes],
     label: "commit working specification proposal",
   }));
@@ -1642,7 +1499,7 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
     semanticAfter,
     proposal,
     baselineBytesBeforeWorking,
-    transactions,
+    commits,
   };
 }
 
@@ -1737,7 +1594,7 @@ function e1LegacyHistoryDigests(projectDocsRoot: string): Map<string, string> {
   return result;
 }
 
-describe("quality_indexing_tests | 独立新 profile fixture 与可观察事务", () => {
+describe("quality_indexing_tests | 独立新 profile fixture 与有限写集", () => {
   it("fixture 由 lossless parser 与显式 SpecGraph 构成，validator 实际通过且正文无 legacy 映射声明", () => {
     const fixture = e1ProjectFixture();
     const snapshot = e1Snapshot(fixture.project, { kind: "version", id: E1_VERSION });
@@ -1785,6 +1642,35 @@ describe("quality_indexing_tests | 独立新 profile fixture 与可观察事务"
 });
 
 describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
+  it("rejects an unknown rebuild input field before writing the index", async () => {
+    const fixture = e1LegacyFixture();
+    const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
+    const input = { project: fixture.project, unexpected: true };
+    await expect(rebuildStoredBaseline(input)).resolves.toMatchObject({
+      ok: false,
+      code: "USAGE_ERROR",
+      details: { effect: "none" },
+    });
+    expect([fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file))).toEqual(sourceBytes);
+    expect(fs.existsSync(fixture.indexPath)).toBe(false);
+  });
+
+  it("keeps ordinary rebuild results and repeated index bytes compatible", async () => {
+    const fixture = e1LegacyFixture(), project = Object.freeze({ ...fixture.project });
+    const input = Object.freeze({ project }), original = JSON.stringify(input);
+    const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
+    const first = e1Data(await rebuildStoredBaseline(input), "ordinary real rebuild");
+    expect(first.index.chunks.map((chunk) => chunk.id)).toEqual(["[FSD]-legacy", "[PRD]-legacy"]);
+    const indexBytes = fs.readFileSync(fixture.indexPath), mtime = fs.statSync(fixture.indexPath).mtimeMs;
+    expect(parseYaml(indexBytes.toString("utf8"))).toEqual(first.index);
+    expect(await rebuildStoredBaseline({ project: { ...project } })).toEqual({ ok: true, data: first });
+    expect(fs.readFileSync(fixture.indexPath)).toEqual(indexBytes);
+    expect(fs.statSync(fixture.indexPath).mtimeMs).toBe(mtime);
+    expect([fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file))).toEqual(sourceBytes);
+    expect(fs.existsSync(fixture.graphPath)).toBe(false);
+    expect(JSON.stringify(input)).toBe(original);
+  });
+
   it("实际非 no-op 重建只改派生索引，保留图字节；重复调用幂等，坏正文零写入", async () => {
     const fixture = e1LegacyFixture();
     const first = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "first legacy rebuild");
@@ -1830,28 +1716,40 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
     expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
   });
 
-  it("双读期间正文持续外部变化返回 STALE_INPUT，且索引目标保持 absent", async () => {
+  it("reports a real index write failure and preserves the source files", async () => {
     const fixture = e1LegacyFixture();
-    const originalLstat = e1MutableFs.promises.lstat;
-    let observations = 0;
-    const replacement = async (...args: unknown[]): Promise<unknown> => {
-      if (path.resolve(String(args[0])) === path.resolve(fixture.prdPath)) {
-        observations += 1;
-        if (observations % 2 === 0) {
-          fs.appendFileSync(fixture.prdPath, `\nexternal-${observations}\n`, "utf8");
-        }
+    const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
+    const rename = e1MutableFs.promises.rename;
+    const failure = vi.spyOn(e1MutableFs.promises, "rename").mockImplementation(async (source, target) => {
+      if (path.resolve(String(target)) === path.resolve(fixture.indexPath)) {
+        throw Object.assign(new Error("EACCES: indexing test write denied"), { code: "EACCES" });
       }
-      return Reflect.apply(originalLstat, e1MutableFs.promises, args);
-    };
-    const result = await e1PatchPromiseMethod(
-      "lstat",
-      replacement,
-      () => rebuildStoredBaseline({ project: fixture.project }),
-    );
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("STALE_INPUT");
-    expect(observations).toBeGreaterThanOrEqual(4);
+      return Reflect.apply(rename, e1MutableFs.promises, [source, target]);
+    });
+    let result: Awaited<ReturnType<typeof rebuildStoredBaseline>>;
+    try {
+      result = await rebuildStoredBaseline({ project: fixture.project });
+    } finally {
+      failure.mockRestore();
+    }
+    expect(result).toMatchObject({
+      ok: false,
+      code: "WRITE_FAILED",
+      error: expect.stringContaining("EACCES: indexing test write denied"),
+      details: {
+        effect: "none",
+        retryable: false,
+        issues: [expect.objectContaining({
+          code: "WRITE_FAILED",
+          file: "project-docs/.meta/chunks-index.yaml",
+        })],
+      },
+    });
+    if (!result.ok) expect(result.details).not.toHaveProperty("recoveryId");
+    expect([fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file))).toEqual(sourceBytes);
     expect(fs.existsSync(fixture.indexPath)).toBe(false);
+    expect(fs.existsSync(fixture.graphPath)).toBe(false);
+    expect(fs.readdirSync(fixture.project.metaRoot).sort()).toEqual(["versions"]);
   });
 });
 
@@ -1972,35 +1870,109 @@ describe("unit_graph_model | 空状态、权威边与真实 graph store", () => 
     if (!rejected.ok) expect(rejected.code).toBe("SOURCE_INVALID");
     expect(fs.readFileSync(fixture.graphPath).equals(ghostBytes)).toBe(true);
   });
-
-  it("sync 计划后索引被外部改写返回 STALE_INPUT，graph 目标保持 absent", async () => {
-    const fixture = e1LegacyFixture();
-    e1Data(await rebuildStoredBaseline({ project: fixture.project }), "legacy index before stale sync");
-    const originalLstat = e1MutableFs.promises.lstat;
-    let indexObservations = 0;
-    const replacement = async (...args: unknown[]): Promise<unknown> => {
-      if (path.resolve(String(args[0])) === path.resolve(fixture.indexPath)) {
-        indexObservations += 1;
-        if (indexObservations === 2) {
-          fs.appendFileSync(fixture.indexPath, "\n# external index change\n", "utf8");
-        }
-      }
-      return Reflect.apply(originalLstat, e1MutableFs.promises, args);
-    };
-    const result = await e1PatchPromiseMethod(
-      "lstat",
-      replacement,
-      () => syncSpecgraph({ project: fixture.project }),
-    );
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("STALE_INPUT");
-    expect(indexObservations).toBeGreaterThanOrEqual(2);
-    expect(fs.existsSync(fixture.graphPath)).toBe(false);
-  });
 });
 
 describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-closed 查询", () => {
-  it("保留 whole bytes 与辅助文件，proposal/materializer 不静默过滤；坏源、缺源和双读漂移不回退", async () => {
+  it("reserves only the canonical current state display across stable reads while retaining every other source and frozen old capture", { timeout: 60_000 }, async () => {
+    const fixture = await e1CreateIntegratedFixture(), version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
+    const root = `project-docs/versions/${E1_VERSION}`, displayPath = `${root}/state.md`, display = e1ProjectFile(fixture.project, displayPath);
+    const expected = fixture.workingAfter, history = e1LoadedBytes(expected, expected.storage.layout.view.historyPath!);
+    const metadata = e1ProjectFile(fixture.project, `project-docs/.meta/versions/${E1_VERSION}.yaml`), metadataBytes = fs.readFileSync(metadata);
+    const assertCurrent = async () => {
+      const actual = e1Data(await readMutationSnapshot({ project: fixture.project, version, expectedMutationRevision: expected.revision }), "read current display-independent source");
+      expect(actual).toEqual(expected);
+      expect(actual.semantic.documents.some((document) => document.file === "state.md")).toBe(false);
+      expect(actual.storage.entries.some((entry) => entry.path === displayPath)).toBe(false);
+      expect(actual.storage.completeRoots.flatMap((item) => item.filePaths)).not.toContain(displayPath);
+      expect(e1Data(await readSpecSnapshot({ project: fixture.project, version }), "display-independent semantic")).toEqual(expected.semantic);
+      expect(e1LoadedBytes(actual, expected.storage.layout.view.historyPath!)).toEqual(history);
+      expect(fs.readFileSync(metadata)).toEqual(metadataBytes);
+    };
+    await assertCurrent();
+    for (const bytes of [Buffer.from("# current display\n<!-- @id:[PRD]-display_must_not_parse -->\n"), Buffer.from([0xff, 0x00, 0x81])]) {
+      fs.writeFileSync(display, bytes); await assertCurrent(); expect(fs.readFileSync(display)).toEqual(bytes);
+    }
+    fs.unlinkSync(display); await assertCurrent();
+    for (const relative of ["state.json", "prd/state.md", "notes-new.txt", ".ait-display.stage", ".ait-display.restore"] as const) {
+      const file = e1ProjectFile(fixture.project, `${root}/${relative}`), bytes = Buffer.from(`foreign full source ${relative}\0雪`);
+      fs.writeFileSync(file, bytes);
+      const actual = e1Data(await readMutationSnapshot({ project: fixture.project, version }), `read full source ${relative}`);
+      expect(actual.revision).not.toBe(expected.revision);
+      expect(actual.storage.completeRoots.flatMap((item) => item.filePaths)).toContain(`${root}/${relative}`);
+      expect(e1LoadedBytes(actual, `${root}/${relative}`)).toEqual(new Uint8Array(bytes));
+      expect(await readMutationSnapshot({ project: fixture.project, version, expectedMutationRevision: expected.revision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      expect(fs.readFileSync(file)).toEqual(bytes); fs.unlinkSync(file); await assertCurrent();
+    }
+    // Explicit old-contract frozen capture: root state.md was an auxiliary
+    // member. Build only pure immutable data; do not rewrite a live lifecycle.
+    const frozenBytes = new Uint8Array(Buffer.from("old frozen display bytes\r\n\0雪"));
+    const { fingerprint: _currentStorageFingerprint, ...currentStorage } = e1Clone(expected.storage);
+    const oldStorage = e1RehashStorage({ ...currentStorage,
+      completeRoots: expected.storage.completeRoots.map((item) => ({ ...e1Clone(item), filePaths: [...item.filePaths, displayPath].sort() })),
+      entries: [...e1Clone(expected.storage.entries), { path: displayPath, key: { role: "auxiliary", version, file: "state.md" },
+        state: "loaded", sha256: e1Sha256(frozenBytes), bytes: frozenBytes } satisfies Specs.StorageEntry].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
+    });
+    const { revision: _currentMutationRevision, ...currentMutation } = e1Clone(expected);
+    const frozen = SpecsMutationSnapshotSchema.parse(e1RehashMutation({ ...currentMutation, storage: oldStorage }));
+    const encoded = serialize(frozen), encodedHash = e1Sha256(encoded);
+    const decoded = SpecsMutationSnapshotSchema.parse(deserialize(encoded));
+    expect(decoded).toEqual(frozen); expect(e1LoadedBytes(decoded, displayPath)).toEqual(frozenBytes);
+    const { fingerprint: _storageFingerprint, ...storedContent } = decoded.storage;
+    const { revision: _mutationRevision, ...mutationContent } = decoded;
+    expect(e1Data(hashStorage(storedContent), "old storage original hash")).toBe(oldStorage.fingerprint);
+    expect(e1Data(hashMutation(mutationContent), "old mutation original hash")).toBe(frozen.revision);
+    expect(frozen.revision).not.toBe(expected.revision);
+    fs.writeFileSync(display, Buffer.from(frozenBytes));
+    expect(await readMutationSnapshot({ project: fixture.project, version, expectedMutationRevision: frozen.revision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(e1Sha256(encoded)).toBe(encodedHash); expect(SpecsMutationSnapshotSchema.parse(deserialize(encoded))).toEqual(frozen);
+    expect(fs.readFileSync(metadata)).toEqual(metadataBytes); expect(e1LoadedBytes(expected, expected.storage.layout.view.historyPath!)).toEqual(history);
+    fs.unlinkSync(display);
+    // Baseline and legacy views keep the original auxiliary rule.
+    const baselineDisplayPath = "project-docs/docs/state.md", baselineDisplay = e1ProjectFile(fixture.project, baselineDisplayPath);
+    fs.writeFileSync(baselineDisplay, Buffer.from(frozenBytes));
+    const baseline = e1Data(await readMutationSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "baseline state remains full source");
+    expect(baseline.revision).not.toBe(fixture.baseline.revision); expect(e1LoadedBytes(baseline, baselineDisplayPath)).toEqual(frozenBytes);
+    fs.unlinkSync(baselineDisplay);
+    const legacy = e1LegacyFixture(), legacyVersion = path.join(legacy.base, "project-docs", "versions", E1_VERSION);
+    fs.mkdirSync(legacyVersion, { recursive: true });
+    fs.writeFileSync(path.join(legacy.project.metaRoot, "versions", `${E1_VERSION}.yaml`), e1VersionMetaBytes());
+    fs.writeFileSync(path.join(legacyVersion, "state.md"), Buffer.from(frozenBytes));
+    const legacySnapshot = e1Data(await readMutationSnapshot({ project: legacy.project, version }), "legacy current display remains auxiliary");
+    expect(legacySnapshot.semantic.profile).toBe("legacy-v019"); expect(e1LoadedBytes(legacySnapshot, displayPath)).toEqual(frozenBytes);
+  });
+
+  it("rejects display directories, links, unsafe ancestors and Windows aliases while preserving foreign paths", { timeout: 60_000 }, async () => {
+    const fixture = await e1CreateIntegratedFixture(), version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
+    const root = path.join(fixture.base, "project-docs", "versions", E1_VERSION), display = path.join(root, "state.md");
+    const outside = mkTmp(), bytes = Buffer.from("foreign display target\0雪"); fs.writeFileSync(path.join(outside, "foreign.bin"), bytes);
+    const originalTree = e1TreeDigests(fixture.base), outsideTree = e1TreeDigests(outside);
+    fs.mkdirSync(display);
+    expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(fs.lstatSync(display).isDirectory()).toBe(true); expect(fs.readdirSync(display)).toEqual([]); fs.rmdirSync(display);
+    fs.symlinkSync(outside, display, process.platform === "win32" ? "junction" : "dir");
+    expect(await readSpecSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(fs.lstatSync(display).isSymbolicLink()).toBe(true); expect(e1TreeDigests(outside)).toEqual(outsideTree); fs.unlinkSync(display);
+    const moved = path.join(outside, "original-version-root"); fs.renameSync(root, moved);
+    fs.symlinkSync(moved, root, process.platform === "win32" ? "junction" : "dir");
+    expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(fs.lstatSync(root).isSymbolicLink()).toBe(true); fs.unlinkSync(root); fs.renameSync(moved, root);
+    expect(e1TreeDigests(fixture.base)).toEqual(originalTree);
+    if (process.platform === "win32") {
+      const alias = path.join(root, "STATE.md"); fs.writeFileSync(alias, bytes);
+      expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+      expect(fs.readFileSync(alias)).toEqual(bytes); fs.renameSync(alias, path.join(root, "display-case-temporary"));
+      fs.renameSync(path.join(root, "display-case-temporary"), display);
+      expect(e1Data(await readMutationSnapshot({ project: fixture.project, version }), "canonical Windows display").revision).toBe(fixture.workingAfter.revision);
+      fs.unlinkSync(display);
+    } else {
+      const fifo = spawnSync("mkfifo", [display], { encoding: "utf8" }); expect(fifo.status, fifo.stderr).toBe(0);
+      expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+      expect(fs.lstatSync(display).isFIFO()).toBe(true); fs.unlinkSync(display);
+    }
+    expect(e1TreeDigests(fixture.base)).toEqual(originalTree); expect(e1TreeDigests(outside)).toEqual(outsideTree);
+  });
+
+  it("保留 whole bytes 与辅助文件，proposal/materializer 不静默过滤；坏源、缺源不回退", async () => {
     const fixture = await e1CreateIntegratedFixture();
     const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
     const versionRoot = `project-docs/versions/${E1_VERSION}`;
@@ -2134,31 +2106,6 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
     if (!badConfigQuery.ok) expect(badConfigQuery.code).toBe("CONFIG_UNREADABLE");
     fs.writeFileSync(configPath, configBytes);
 
-    const versionRootDisk = e1ProjectFile(fixture.project, versionRoot);
-    const originalReaddir = e1MutableFs.promises.readdir;
-    let inventoryReads = 0;
-    const readdirReplacement = async (...args: unknown[]): Promise<unknown> => {
-      if (path.resolve(String(args[0])) === path.resolve(versionRootDisk)) {
-        inventoryReads += 1;
-        if (inventoryReads % 2 === 0) {
-          fs.writeFileSync(
-            path.join(versionRootDisk, `late-${inventoryReads}.txt`),
-            `external inventory ${inventoryReads}\n`,
-            "utf8",
-          );
-        }
-      }
-      return Reflect.apply(originalReaddir, e1MutableFs.promises, args);
-    };
-    const staleInventory = await e1PatchPromiseMethod(
-      "readdir",
-      readdirReplacement,
-      () => readSpecSnapshot({ project: fixture.project, version }),
-    );
-    expect(staleInventory.ok).toBe(false);
-    if (!staleInventory.ok) expect(staleInventory.code).toBe("STALE_INPUT");
-    expect(inventoryReads).toBeGreaterThanOrEqual(4);
-
     const workingTddPath = e1ProjectFile(
       fixture.project,
       `${versionRoot}/tdd/[TDD]-widget.md`,
@@ -2198,16 +2145,15 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
   });
 });
 
-describe("module_specgraph_store_indexing_tests | 空初始化到事务提交、重启与维护", () => {
-  it("真实 empty init → controlled materialization → pure proposal → finite transaction → restart/reload", async () => {
+describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、重载与维护", () => {
+  it("真实 empty init → controlled materialization → pure proposal → finite writes → reload", async () => {
     const fixture = await e1CreateIntegratedFixture();
     const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
     const profileWrite = fixture.initWrites.changes.find((change) =>
       change.path === E1_PROFILE_PATH);
     expect(profileWrite).toMatchObject({ before: { state: "absent" }, action: "write" });
-    expect(fixture.transactions).toHaveLength(4);
-    expect(fixture.transactions.every(({ plan, outcome }) =>
-      plan.fileExecutions.length > 0 && outcome.status === "completed" && !outcome.replayed)).toBe(true);
+    expect(fixture.commits).toHaveLength(4);
+    expect(fixture.commits.every((commit) => commit.changed.length > 0)).toBe(true);
     expect(fixture.proposal.writes.changes.length).toBeGreaterThan(0);
     expect(fixture.proposal.writes.changes.map((change) => change.path)).toEqual(
       expect.arrayContaining([
@@ -2222,7 +2168,7 @@ describe("module_specgraph_store_indexing_tests | 空初始化到事务提交、
     for (const [projectPath, before] of fixture.baselineBytesBeforeWorking) {
       expect(
         fs.readFileSync(e1ProjectFile(fixture.project, projectPath)),
-        `working transaction changed baseline ${projectPath}`,
+        `working writes changed baseline ${projectPath}`,
       ).toEqual(Buffer.from(before));
     }
     expect(fs.readFileSync(e1ProjectFile(fixture.project, E1_VERSION_NOTE_PATH)))

@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TextDecoder, types as utilTypes } from "node:util";
+import { TextDecoder } from "node:util";
 
 import { parseSpecDocument } from "../doc-model/chunk-parser.js";
 import {
@@ -11,14 +11,15 @@ import {
   SpecsEdgeSchema,
   SpecsNodeFactSchema,
   SpecsRetiringSliceSchema,
+  SpecsSpecContinuationSchema,
   SpecsSnapshotSchema,
   SpecsTestCoverageSchema,
   VersionIndexSchema,
   VersionMetaSchema,
+  finalizeCapturedMutation,
   hashMutation,
   hashSnapshot,
   hashStorage,
-  materializeSpecStorage,
 } from "../doc-model/schemas.js";
 import type {
   BaselineIndex,
@@ -31,6 +32,7 @@ import type {
 import { readConfiguration } from "../foundation/config.js";
 import type * as Configuration from "../foundation/config-types.js";
 import { readBytes } from "../foundation/io.js";
+import { fingerprint } from "../foundation/hash.js";
 import type { FileState, JsonValue } from "../foundation/types.js";
 import { decodeRecord } from "../foundation/yaml.js";
 import type * as Protocol from "../protocol/types.js";
@@ -99,6 +101,11 @@ interface GraphEnvelope {
   dependencyUses: Specs.Snapshot["dependencyUses"];
 }
 
+interface RetiringEnvelope {
+  slices: Specs.RetiringSlice[];
+  continuation?: Specs.SpecContinuation;
+}
+
 interface ProfileEnvelope {
   schema: "ait-project-profile/1";
   profile: "spec-evolution/1";
@@ -119,8 +126,6 @@ export interface GraphResult {
 }
 
 const PROFILE_PATH = "project-docs/.meta/profile.json";
-const SHARED_CONFIG_PATH = "project-docs/.meta/config.yaml";
-const LOCAL_CONFIG_PATH = "project-docs/.meta/config.local.yaml";
 const ZERO_SHA256 = "0".repeat(64);
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const VERSION_PATTERN = /^v\d+\.\d+$/;
@@ -162,7 +167,6 @@ function failure<T>(
       issues: [issue],
       retryable: options.retryable ?? false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
@@ -212,45 +216,13 @@ function compareFields(left: readonly string[], right: readonly string[]): numbe
 }
 
 function plainRecord(value: unknown): PlainRecord | null {
-  try {
-    if (
-      value === null || typeof value !== "object" || Array.isArray(value) ||
-      utilTypes.isProxy(value)
-    ) return null;
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) return null;
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Reflect.ownKeys(descriptors).some((key) => typeof key !== "string")) return null;
-    const output = Object.create(null) as PlainRecord;
-    for (const [key, descriptor] of Object.entries(descriptors)) {
-      if (!descriptor.enumerable || !("value" in descriptor)) return null;
-      output[key] = descriptor.value;
-    }
-    return output;
-  } catch {
-    return null;
-  }
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as PlainRecord
+    : null;
 }
 
 function plainArray(value: unknown): unknown[] | null {
-  try {
-    if (!Array.isArray(value) || utilTypes.isProxy(value)) return null;
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const keys = Reflect.ownKeys(descriptors);
-    if (keys.some((key) => typeof key !== "string") || keys.length !== value.length + 1) {
-      return null;
-    }
-    const output: unknown[] = [];
-    for (let index = 0; index < value.length; index += 1) {
-      const descriptor = descriptors[String(index)];
-      if (descriptor === undefined || !descriptor.enumerable || !("value" in descriptor)) {
-        return null;
-      }
-      output.push(descriptor.value);
-    }
-    return output;
-  } catch {
-    return null;
-  }
+  return Array.isArray(value) ? Array.from(value) : null;
 }
 
 function hasExactKeys(value: PlainRecord, keys: readonly string[]): boolean {
@@ -278,12 +250,6 @@ function schemaResult<T>(
 function pathIdentity(value: string): string {
   const normalized = path.resolve(value);
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-}
-
-function sameProject(left: Protocol.ProjectContext, right: Protocol.ProjectContext): boolean {
-  return pathIdentity(left.cwd) === pathIdentity(right.cwd) &&
-    pathIdentity(left.docsRoot) === pathIdentity(right.docsRoot) &&
-    pathIdentity(left.metaRoot) === pathIdentity(right.metaRoot);
 }
 
 function sameVersion(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {
@@ -456,10 +422,33 @@ async function observeFile(
 async function enumerateDirectory(
   project: Protocol.ProjectContext,
   root: Protocol.ProjectPath,
+  currentStateDisplay = false,
 ): Protocol.AsyncResult<DirectoryObservation> {
   if (!isCanonicalProjectPath(root)) {
     return failure("INVALID_PATH", `directory path is not canonical: ${root}`, { file: root });
   }
+  const display = currentStateDisplay ? `${root}/state.md` : null;
+  const checkDisplay = async (): Protocol.AsyncResult<null> => {
+    if (display === null) return success(null);
+    if (!/^project-docs\/versions\/v\d+\.\d+$/.test(root)) return failure("INVALID_PATH", "Current display root is not a fixed version source root", { file: root });
+    const parts = display.split("/");
+    for (let length = 1; length <= parts.length; length += 1) {
+      const relative = parts.slice(0, length).join("/"), target = absoluteProjectPath(project, relative);
+      try {
+        const state = await fs.promises.lstat(target);
+        if (state.isSymbolicLink() || (length === parts.length ? !state.isFile() : !state.isDirectory()))
+          return failure("SOURCE_INVALID", "Current state display path must be absent or a real regular file with real directory ancestors", { file: relative });
+        const real = path.resolve(await fs.promises.realpath(target)), expected = path.resolve(target);
+        if ((process.platform === "win32" ? real.toLowerCase() !== expected.toLowerCase() : real !== expected))
+          return failure("INVALID_PATH", "Current state display path resolves outside its fixed location", { file: relative });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return success(null);
+        return failure("READ_FAILED", `Unable to inspect current state display: ${error instanceof Error ? error.message : String(error)}`, { file: relative });
+      }
+    }
+    return success(null);
+  };
+  const safeDisplay = await checkDisplay(); if (!safeDisplay.ok) return safeDisplay;
   const absolute = absoluteProjectPath(project, root);
   let stat: fs.Stats;
   try {
@@ -492,10 +481,18 @@ async function enumerateDirectory(
     entries.sort((left, right) => compareText(left.name, right.name));
     for (const entry of entries) {
       const absoluteEntry = path.join(directory, entry.name);
+      const relative = path.relative(project.cwd, absoluteEntry).replace(/\\/g, "/");
+      if (display !== null && process.platform === "win32" && relative.toLowerCase() === display.toLowerCase() && relative !== display)
+        return failure<never>("SOURCE_INVALID", "Current state display uses a noncanonical Windows path alias", { file: relative }) as Protocol.Failure;
       if (entry.isSymbolicLink()) {
         return failure<never>("SOURCE_INVALID", `symbolic links are not valid specification sources: ${absoluteEntry}`, {
           file: root,
         }) as Protocol.Failure;
+      }
+      if (relative === display) {
+        if (!entry.isFile())
+          return failure<never>("SOURCE_INVALID", "Current state display is not a real regular file", { file: relative }) as Protocol.Failure;
+        continue;
       }
       if (entry.isDirectory()) {
         const nested = await walk(absoluteEntry);
@@ -507,7 +504,6 @@ async function enumerateDirectory(
           file: root,
         }) as Protocol.Failure;
       }
-      const relative = path.relative(project.cwd, absoluteEntry).replace(/\\/g, "/");
       if (!isCanonicalProjectPath(relative)) {
         return failure<never>("INVALID_PATH", `enumerated path is not canonical: ${relative}`, {
           file: relative,
@@ -528,11 +524,12 @@ async function observeDocumentRoot(
   root: Protocol.ProjectPath,
   version: Protocol.VersionRef,
   required: boolean,
+  currentStateDisplay = false,
 ): Protocol.AsyncResult<CapturedDocumentRoot> {
   const existing = capture.directories.get(root);
   let observation = existing;
   if (observation === undefined) {
-    const enumerated = await enumerateDirectory(capture.project, root);
+    const enumerated = await enumerateDirectory(capture.project, root, currentStateDisplay);
     if (!enumerated.ok) return enumerated;
     observation = enumerated.data;
     capture.directories.set(root, observation);
@@ -552,9 +549,8 @@ async function observeDocumentRoot(
     const state = await observeFile(capture, pathValue);
     if (!state.ok) return state;
     if (state.data.state !== "loaded") {
-      return failure("STALE_INPUT", `enumerated document disappeared while reading: ${pathValue}`, {
+      return failure("SOURCE_MISSING", `document source is missing: ${pathValue}`, {
         file: pathValue,
-        retryable: true,
       });
     }
     if (!isCanonicalSpecFile(file)) {
@@ -576,47 +572,6 @@ async function observeDocumentRoot(
     auxiliaries,
     filePaths: [...observation.files],
   });
-}
-
-function sameFileState(left: StableFileState, right: StableFileState): boolean {
-  return left.state === right.state &&
-    (left.state === "absent" ||
-      (right.state === "loaded" && left.sha256 === right.sha256));
-}
-
-async function verifyCapture(capture: Capture): Protocol.AsyncResult<null> {
-  const skeleton = await requireProjectSkeleton(capture.project);
-  if (!skeleton.ok) {
-    if (skeleton.code === "READ_FAILED") return skeleton;
-    return failure("STALE_INPUT", "project skeleton changed while reading", {
-      retryable: true,
-    });
-  }
-  for (const [root, expected] of capture.directories) {
-    const current = await enumerateDirectory(capture.project, root);
-    if (!current.ok) return current;
-    if (
-      current.data.exists !== expected.exists ||
-      current.data.files.length !== expected.files.length ||
-      current.data.files.some((file, index) => file !== expected.files[index])
-    ) {
-      return failure("STALE_INPUT", `directory changed while reading: ${root}`, {
-        file: root,
-        retryable: true,
-      });
-    }
-  }
-  for (const [file, expected] of capture.files) {
-    const current = await readStableFile(capture.project, file);
-    if (!current.ok) return current;
-    if (!sameFileState(expected, current.data)) {
-      return failure("STALE_INPUT", `source changed while reading: ${file}`, {
-        file,
-        retryable: true,
-      });
-    }
-  }
-  return success(null);
 }
 
 function decodeUtf8(state: LoadedFileState, file: string): Protocol.Result<string> {
@@ -794,6 +749,11 @@ function finalizeSnapshot(
     interfaceExports: canonicalExports(value.interfaceExports),
     dependencyUses: canonicalUses(value.dependencyUses),
     retiring: canonicalRetiring(value.retiring),
+    ...(value.continuation === undefined ? {} : { continuation: {
+      protocol: "spec-continuation/1" as const,
+      origins: [...value.continuation.origins].sort((left, right) => compareText(left.id, right.id)),
+      resolutions: [...value.continuation.resolutions].sort((left, right) => compareText(left.originId, right.originId)),
+    } }),
   };
   const revision = hashSnapshot(canonical);
   if (!revision.ok) return revision;
@@ -1011,12 +971,13 @@ function parseGraphEnvelope(
 function parseRetiringEnvelope(
   state: StableFileState,
   file: string,
-): Protocol.Result<Specs.RetiringSlice[]> {
-  if (state.state === "absent") return success([]);
+): Protocol.Result<RetiringEnvelope> {
+  if (state.state === "absent") return success({ slices: [] });
   const decoded = decodeJsonEnvelope(state, file);
   if (!decoded.ok) return decoded;
   if (
-    !hasExactKeys(decoded.data, ["schema", "slices"]) ||
+    !hasExactKeys(decoded.data, Object.hasOwn(decoded.data, "continuation")
+      ? ["schema", "slices", "continuation"] : ["schema", "slices"]) ||
     decoded.data.schema !== "ait-spec-retiring/1" ||
     !Array.isArray(decoded.data.slices)
   ) {
@@ -1032,7 +993,9 @@ function parseRetiringEnvelope(
     if (!slice.ok) return slice;
     slices.push(slice.data);
   }
-  return success(slices);
+  if (!Object.hasOwn(decoded.data, "continuation")) return success({ slices });
+  const continuation = schemaResult(SpecsSpecContinuationSchema, decoded.data.continuation, `${file}.continuation`);
+  return continuation.ok ? success({ slices, continuation: continuation.data }) : continuation;
 }
 
 function parseHistoryEnvelope(
@@ -1049,6 +1012,245 @@ function parseHistoryEnvelope(
     return failure("SOURCE_INVALID", `${file} is not an ait-spec-history/1 envelope`, { file });
   }
   return schemaResult(SpecsChangeHistorySchema, decoded.data.history, `${file}.history`);
+}
+
+// Persisted history is read through the sole schema/storage codec. Its declared
+// graph sets have already been canonically ordered by that codec; decision
+// order remains data. Encode only this strict JSON projection for the raw
+// origin/decision fingerprints, without creating another graph/hash owner.
+function historyProjectionJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(historyProjectionJson).join(",")}]`;
+  return `{${Object.keys(value).sort(compareText).map((key) =>
+    `${JSON.stringify(key)}:${historyProjectionJson((value as PlainRecord)[key])}`).join(",")}}`;
+}
+
+function historyProjectionDigest(value: unknown): Protocol.Result<Protocol.Sha256> {
+  const hashed = fingerprint({ bytes: new Uint8Array(Buffer.from(historyProjectionJson(value), "utf8")), mode: "raw" });
+  return hashed.ok ? success(hashed.data.sha256) : hashed;
+}
+
+function verifyOriginSourceGraph(
+  origin: Specs.ContinuationOrigin,
+  slice: Specs.RetiringSlice,
+  file: string,
+): Protocol.Result<Set<Protocol.ChunkId>> {
+  const chunks = new Map(slice.chunks.map((chunk) => [chunk.id, chunk]));
+  const parsedSourceIds = new Set<Protocol.ChunkId>();
+  for (const document of slice.documents) {
+    const parsed = parseSpecDocument({ file: document.file, version: document.version, content: document.content });
+    if (!parsed.ok) return parsed;
+    if (historyProjectionJson(parsed.data.document) !== historyProjectionJson(document)) {
+      return failure("SOURCE_INVALID", `Origin ${origin.id} archived document ranges do not match their actual raw source`, { file, field: "retiring.documents" });
+    }
+    for (const actual of parsed.data.chunks) {
+      const chunk = chunks.get(actual.id);
+      if (parsedSourceIds.has(actual.id) || chunk === undefined || chunk.file !== document.file
+        || chunk.content !== actual.content || chunk.source.sha256 !== actual.source.sha256
+        || chunk.title !== actual.title || chunk.startLine !== actual.startLine || chunk.summary !== actual.summary) {
+        return failure("SOURCE_INVALID", `Origin ${origin.id} archived chunk ${actual.id} does not match its actual raw source`, { file, chunk: actual.id });
+      }
+      parsedSourceIds.add(actual.id);
+    }
+  }
+  if (parsedSourceIds.size !== chunks.size) return failure("SOURCE_MISSING", `Origin ${origin.id} archived graph contains chunks without actual raw source`, { file, chunk: origin.root });
+  const roots = new Map<Protocol.SpecFile, Specs.Chunk>();
+  for (const chunk of slice.chunks) if (chunk.role === "root") {
+    if (roots.has(chunk.file)) return failure("SOURCE_INVALID", `Origin source ${slice.id} has ambiguous file root ${chunk.file}`, { file, chunk: chunk.id });
+    roots.set(chunk.file, chunk);
+  }
+  const prd = [...roots.values()].filter((chunk) => chunk.layer === "prd");
+  if (prd.length !== 1) return failure("SOURCE_INVALID", `Origin ${origin.id} has no unique original PRD root`, { file, chunk: origin.root });
+  const outgoing = new Map<string, Set<string>>();
+  const dependencyOutgoing = new Map<string, Set<string>>();
+  const dependencyIndegree = new Map(slice.chunks.map((chunk) => [chunk.id, 0]));
+  const indegree = new Map(slice.chunks.map((chunk) => [chunk.id, 0]));
+  const add = (src: string, dst: string): Protocol.Result<null> => {
+    if (!chunks.has(src) || !chunks.has(dst)) return failure("SOURCE_MISSING", `Origin source structural edge has missing endpoint ${src} -> ${dst}`, { file, chunk: !chunks.has(src) ? src : dst });
+    const targets = outgoing.get(src) ?? new Set<string>();
+    if (!targets.has(dst)) { targets.add(dst); indegree.set(dst, indegree.get(dst)! + 1); }
+    outgoing.set(src, targets);
+    return success(null);
+  };
+  for (const chunk of slice.chunks) {
+    if (!sameVersion(chunk.source.version, origin.sourceVersion)) return failure("SOURCE_INVALID", `Origin ${origin.id} mixes original source versions`, { file, chunk: chunk.id });
+    if (chunk.containingChunk === null) continue;
+    const parent = chunks.get(chunk.containingChunk);
+    if (parent === undefined || parent.file !== chunk.file || parent.layer !== chunk.layer || parent.role !== "root") {
+      return failure("SOURCE_INVALID", `Origin ${origin.id} has an invalid original containing root`, { file, chunk: chunk.id });
+    }
+    const checked = add(parent.id, chunk.id); if (!checked.ok) return checked;
+  }
+  for (const edge of slice.edges) {
+    const src = chunks.get(edge.src), dst = chunks.get(edge.dst);
+    if (src === undefined || dst === undefined) return failure("SOURCE_MISSING", `Origin ${origin.id} source graph has a missing edge endpoint`, { file, chunk: src === undefined ? edge.src : edge.dst });
+    if ((edge.rel === "derives" && (src.layer !== "prd" || src.role === "test" || dst.layer !== "fsd" || dst.role === "test"))
+      || (edge.rel === "decomposes" && (src.layer !== "fsd" || src.role !== "responsibility" || dst.layer !== "fsd" || dst.role !== "root" || src.file === dst.file))
+      || (edge.rel === "details" && (src.layer !== "fsd" || !["responsibility", "test"].includes(src.role) || dst.layer !== "tdd"))) {
+      return failure("SOURCE_INVALID", `Origin ${origin.id} has an invalid original ${edge.rel} relationship`, { file, chunk: src.id });
+    }
+    if (edge.rel === "depends_on") {
+      if (src.layer !== "fsd" || dst.layer !== "fsd" || src.role !== "responsibility" || dst.role !== "responsibility"
+        || src.id === dst.id || src.file !== dst.file || src.containingChunk !== dst.containingChunk) {
+        return failure("SOURCE_INVALID", `Origin ${origin.id} has an invalid original sibling dependency`, { file, chunk: src.id });
+      }
+      const dependencies = dependencyOutgoing.get(src.id) ?? new Set<string>();
+      if (!dependencies.has(dst.id)) { dependencies.add(dst.id); dependencyIndegree.set(dst.id, dependencyIndegree.get(dst.id)! + 1); }
+      dependencyOutgoing.set(src.id, dependencies);
+      continue;
+    }
+    const target = edge.rel === "details" || edge.rel === "derives" ? roots.get(dst.file) : dst;
+    if (target === undefined) return failure("SOURCE_INVALID", `Origin ${origin.id} source endpoint has no owning file root`, { file, chunk: dst.id });
+    const checked = add(src.id, target.id); if (!checked.ok) return checked;
+  }
+  const queue = [...indegree].filter(([, count]) => count === 0).map(([id]) => id);
+  let visited = 0;
+  for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    visited += 1;
+    for (const dst of outgoing.get(queue[cursor]!) ?? []) {
+      const degree = indegree.get(dst)! - 1; indegree.set(dst, degree); if (degree === 0) queue.push(dst);
+    }
+  }
+  if (visited !== chunks.size) return failure("SOURCE_INVALID", `Origin ${origin.id} original structural graph contains a cycle`, { file, chunk: origin.root });
+  const dependencyQueue = [...dependencyIndegree].filter(([, count]) => count === 0).map(([id]) => id);
+  for (let cursor = 0; cursor < dependencyQueue.length; cursor += 1) for (const dst of dependencyOutgoing.get(dependencyQueue[cursor]!) ?? []) {
+    const degree = dependencyIndegree.get(dst)! - 1; dependencyIndegree.set(dst, degree); if (degree === 0) dependencyQueue.push(dst);
+  }
+  if (dependencyQueue.length !== chunks.size) return failure("SOURCE_INVALID", `Origin ${origin.id} original dependency graph contains a cycle`, { file, chunk: origin.root });
+  const reachable = new Set([prd[0]!.id]);
+  const pending = [prd[0]!.id];
+  for (let cursor = 0; cursor < pending.length; cursor += 1) for (const dst of outgoing.get(pending[cursor]!) ?? []) {
+    if (!reachable.has(dst)) { reachable.add(dst); pending.push(dst); }
+  }
+  if (!reachable.has(origin.root)) return failure("SOURCE_INVALID", `Origin ${origin.id} is not traceable to its original PRD source`, { file, chunk: origin.root });
+  return success(reachable);
+}
+
+function verifyContinuationHistory(
+  snapshot: Specs.Snapshot,
+  history: Specs.ChangeHistory | null,
+  file: string,
+): Protocol.Result<null> {
+  const continuation = snapshot.continuation;
+  if (continuation === undefined || continuation.origins.length === 0) return success(null);
+  if (snapshot.version.kind !== "version" || snapshot.migration !== undefined || history === null) {
+    return failure("SOURCE_INVALID", "Current continuation requires its ordinary working version and actual change history", { file, field: "continuation" });
+  }
+  const triggers = new Map<string, number[]>();
+  const resolutions = new Map<string, number[]>();
+  const decisionsByOrigin = new Map<string, { index: number; batch: Specs.ChangeBatch }[]>();
+  const originById = new Map(continuation.origins.map((origin) => [origin.id, origin]));
+  const selectedById = new Map(continuation.resolutions.map((resolution) => [resolution.originId, resolution]));
+  // Each stored batch is inspected once. No recursive prefix replay, previous
+  // version scan, transaction lookup, or future completion assertion is needed.
+  for (let index = 0; index < history.batches.length; index += 1) {
+    const batch = history.batches[index]!;
+    const digest = historyProjectionDigest(batch.changes); if (!digest.ok) return digest;
+    const key = `${batch.baseRevision}\u0000${batch.validation.stage}\u0000${digest.data}`;
+    const matches = triggers.get(key) ?? []; matches.push(index); triggers.set(key, matches);
+    const selection = batch.changes.continuation;
+    if (selection === undefined || !originById.has(selection.originId)) continue;
+    const originDecisions = decisionsByOrigin.get(selection.originId) ?? [];
+    originDecisions.push({ index, batch }); decisionsByOrigin.set(selection.originId, originDecisions);
+    const decision = historyProjectionDigest({ domain: "ait-origin-resolution/1", originId: selection.originId,
+      action: selection.action, targetRoots: [], decisions: batch.changes.decisions, graph: batch.changes.graph });
+    if (!decision.ok) return decision;
+    const identity = `${selection.originId}\u0000${decision.data}`;
+    const choices = resolutions.get(identity) ?? []; choices.push(index); resolutions.set(identity, choices);
+  }
+  const targets = new Map<string, string>();
+  const reserve = (target: string, owner: string): Protocol.Result<null> => {
+    const key = process.platform === "win32" ? target.toLowerCase() : target;
+    const previous = targets.get(key);
+    if (previous !== undefined) return failure("TARGET_NOT_UNIQUE", `Current artifact target ${target} is owned by both ${previous} and ${owner}`, { file, field: "continuation" });
+    targets.set(key, owner); return success(null);
+  };
+  for (const binding of snapshot.artifacts) { const checked = reserve(binding.target, `current:${binding.owner}`); if (!checked.ok) return checked; }
+  const actualObligations = new Set<string>();
+  for (const slice of snapshot.retiring) for (const obligation of slice.obligations) {
+    const key = process.platform === "win32" ? obligation.target.toLowerCase() : obligation.target;
+    if (actualObligations.has(key)) continue;
+    actualObligations.add(key);
+    const checked = reserve(obligation.target, `retirement:${obligation.owner}`); if (!checked.ok) return checked;
+  }
+  const verifiedSlices = new Map<string, Set<Protocol.ChunkId>>();
+  const triggerSlices = new Map<string, string>();
+  for (const origin of continuation.origins) {
+    if (!sameVersion(origin.sourceVersion, snapshot.version)) return failure("SOURCE_INVALID", `Origin ${origin.id} belongs to a different working version`, { file, chunk: origin.root });
+    const key = `${origin.trigger.baseRevision}\u0000${origin.trigger.layer}\u0000${origin.trigger.changesSha256}`;
+    const matches = triggers.get(key) ?? [];
+    if (matches.length !== 1) return failure("SOURCE_INVALID", `Origin ${origin.id} has no unique matching trigger in current history`, { file, chunk: origin.root, field: "history.batches" });
+    const previousSlice = triggerSlices.get(key);
+    if (previousSlice !== undefined && previousSlice !== origin.sourceSliceId) {
+      return failure("SOURCE_INVALID", `Origins from one source batch do not share one immutable quarantine slice`, { file, chunk: origin.root, field: "continuation.origins" });
+    }
+    triggerSlices.set(key, origin.sourceSliceId);
+    if (matches[0]! > 0 && history.batches[matches[0]! - 1]!.candidateSemanticRevision !== origin.sourceRevision) {
+      return failure("SOURCE_INVALID", `Origin ${origin.id} original semantic revision does not match its actual preceding history state`, { file, chunk: origin.root, field: "history.batches" });
+    }
+    const slice = snapshot.retiring.find((item) => item.id === origin.sourceSliceId)!;
+    if (!slice.roots.includes(origin.root)) return failure("SOURCE_INVALID", `Origin ${origin.id} selects an archived context file rather than an original quarantine root`, { file, chunk: origin.root });
+    let reachable = verifiedSlices.get(slice.id);
+    if (reachable === undefined) {
+      const sourceGraph = verifyOriginSourceGraph(origin, slice, file); if (!sourceGraph.ok) return sourceGraph;
+      reachable = sourceGraph.data; verifiedSlices.set(slice.id, reachable);
+    }
+    if (!reachable.has(origin.root)) return failure("SOURCE_INVALID", `Origin ${origin.id} is not traceable to its original PRD source`, { file, chunk: origin.root });
+    const sourceChunks = slice.chunks.filter((chunk) => chunk.file === origin.file);
+    const document = slice.documents.find((item) => item.file === origin.file)!;
+    const selected = selectedById.get(origin.id);
+    for (const { index, batch } of decisionsByOrigin.get(origin.id) ?? []) {
+      if (index <= matches[0]!) return failure("SOURCE_INVALID", `Origin ${origin.id} was selected before its actual source trigger`, { file, chunk: origin.root, field: "history.batches" });
+      const selection = batch.changes.continuation;
+      if (selection === undefined) continue;
+      const byId = new Map<Protocol.ChunkId, Specs.Decision[]>();
+      for (const decision of batch.changes.decisions) {
+        const values = byId.get(decision.id) ?? []; values.push(decision); byId.set(decision.id, values);
+      }
+      if (batch.changes.decisions.some((decision) => !sourceChunks.some((source) => source.id === decision.id)
+        && (selection.action !== "modify" || decision.action !== "add"))) {
+        return failure("SOURCE_INVALID", `Origin ${origin.id} history decision includes unrelated source identities`, { file, chunk: origin.root, field: "history.batches.changes.decisions" });
+      }
+      if (selection.action === "delete" && [
+        batch.changes.graph.nodes.set, batch.changes.graph.nodes.remove, batch.changes.graph.add, batch.changes.graph.remove,
+        batch.changes.graph.artifactBindings.set, batch.changes.graph.artifactBindings.removeOwners,
+        batch.changes.graph.testCoverage.set, batch.changes.graph.testCoverage.removeTests,
+        batch.changes.graph.interfaceExports.set, batch.changes.graph.interfaceExports.remove,
+        batch.changes.graph.dependencyUses.set, batch.changes.graph.dependencyUses.remove,
+      ].some((values) => values.length > 0)) {
+        return failure("SOURCE_INVALID", `Origin ${origin.id} source-only delete history mutates current graph facts`, { file, chunk: origin.root, field: "history.batches.changes.graph" });
+      }
+      for (const source of sourceChunks) {
+        const decisions = byId.get(source.id) ?? [];
+        const decision = decisions[0];
+        const range = document.chunks.find((item) => item.id === source.id)!;
+        if (decisions.length !== 1 || decision === undefined || decision.action === "add"
+          || decision.before.file !== origin.file || decision.before.documentSha256 !== origin.documentSha256
+          || historyProjectionJson(decision.before.range) !== historyProjectionJson(range)
+          || (selection.action === "retain" && decision.action !== "keep")
+          || (selection.action === "delete" && decision.action !== "delete")) {
+          return failure("SOURCE_INVALID", `Origin ${origin.id} history decision is not bound to the complete original file`, { file, chunk: source.id, field: "history.batches.changes.decisions" });
+        }
+      }
+    }
+    if (selected !== undefined) {
+      const choices = resolutions.get(`${origin.id}\u0000${selected.decisionSha256}`) ?? [];
+      if (choices.length !== 1 || choices[0]! <= matches[0]!
+        || history.batches[choices[0]!]!.changes.continuation?.action !== "delete") {
+        return failure("SOURCE_INVALID", `Selected retirement ${origin.id} has no exact later source-bound delete decision`, { file, chunk: origin.root, field: "history.batches" });
+      }
+    }
+    if (snapshot.documents.some((item) => item.file === origin.file)
+      || sourceChunks.some((chunk) => snapshot.chunks.some((item) => item.id === chunk.id))) {
+      return failure("SOURCE_INVALID", `Origin ${origin.id} source is also present in current documents/chunks`, { file, chunk: origin.root });
+    }
+    if (origin.layer === "tdd") {
+      const bindings = slice.artifacts.filter((binding) => binding.owner === origin.root && binding.tdd === origin.file);
+      if (bindings.length !== 1) return failure("SOURCE_INVALID", `Origin ${origin.id} has no unique original artifact binding`, { file, chunk: origin.root });
+      const checked = reserve(bindings[0]!.target, `origin:${origin.id}`); if (!checked.ok) return checked;
+    }
+  }
+  return success(null);
 }
 
 function parseMigrationEnvelope(
@@ -1131,9 +1333,11 @@ function isPreparedVersionMeta(
 ): boolean {
   const lifecycle = meta?.lifecycle;
   return meta?.phase === "empty" && lifecycle !== undefined &&
-    lifecycle.mutationRevision === revision && lifecycle.startCheckpoint === revision &&
+    lifecycle.mutationRevision === revision &&
     lifecycle.committedBatchIds.length === 0 && lifecycle.invalidatedBatchIds.length === 0 &&
-    Object.keys(lifecycle.checkpoints).length === 0;
+    (lifecycle.protocol === "spec-lifecycle/2"
+      ? lifecycle.baseRevision === revision
+      : lifecycle.startCheckpoint === revision && Object.keys(lifecycle.checkpoints).length === 0);
 }
 
 function legacySourceFingerprint(
@@ -1256,6 +1460,7 @@ async function readNewView(
     layout.documentsRoot,
     input.version,
     input.version.kind === "baseline",
+    input.version.kind === "version",
   );
   if (!capturedRoot.ok) return capturedRoot;
   const documentRootMissing =
@@ -1293,7 +1498,8 @@ async function readNewView(
     ...(input.migration === null ? {} : { migration: input.migration }),
     interfaceExports: graph.data.interfaceExports,
     dependencyUses: graph.data.dependencyUses,
-    retiring: retiring.data,
+    retiring: retiring.data.slices,
+    ...(retiring.data.continuation === undefined ? {} : { continuation: retiring.data.continuation }),
   });
   if (!semantic.ok) return semantic;
 
@@ -1307,6 +1513,8 @@ async function readNewView(
     if (!parsedHistory.ok) return parsedHistory;
     history = parsedHistory.data;
   }
+  const continuationHistory = verifyContinuationHistory(semantic.data, history, layout.historyPath ?? layout.retiringPath);
+  if (!continuationHistory.ok) return continuationHistory;
 
   const entries: Specs.StorageEntry[] = [
     ...documents.data.map((document) => rawEntry(
@@ -1382,7 +1590,7 @@ async function readNewView(
     ));
   }
 
-  const storage = finalizeStorage({
+  const capturedStorage: Omit<Specs.StorageSnapshot, "fingerprint"> = {
     protocol: "spec-storage/1",
     project: capture.project,
     layout: { view: layout, profilePath: PROFILE_PATH },
@@ -1390,40 +1598,47 @@ async function readNewView(
       version: input.version,
       role: "document",
       root: layout.documentsRoot,
-      filePaths: capturedRoot.data.filePaths,
+      filePaths: [...capturedRoot.data.filePaths].sort(compareText),
     }],
-    entries,
-  });
-  if (!storage.ok) return storage;
-
-  const sharedConfig = await observeFile(capture, SHARED_CONFIG_PATH);
-  if (!sharedConfig.ok) return sharedConfig;
-  const localConfig = await observeFile(capture, LOCAL_CONFIG_PATH);
-  if (!localConfig.ok) return localConfig;
-  const configuration = await readConfiguration({
-    project: capture.project,
-    profile: "spec-evolution/1",
-  });
-  if (!configuration.ok) return configuration;
-  const policy = policyFromConfiguration(configuration.data);
-  const mutation = finalizeMutation({
+    entries: [...entries].sort((left, right) => compareText(left.path, right.path)),
+  };
+  const storageBeforeFailure = (reason: Protocol.Failure): Protocol.Failure => {
+    const original = finalizeStorage(capturedStorage);
+    return original.ok ? reason : original;
+  };
+  let policy: Specs.ValidationPolicy;
+  try {
+    const configuration = await readConfiguration({
+      project: capture.project,
+      profile: "spec-evolution/1",
+    });
+    if (!configuration.ok) return storageBeforeFailure(configuration);
+    policy = policyFromConfiguration(configuration.data);
+  } catch (error) {
+    const original = finalizeStorage(capturedStorage);
+    if (!original.ok) return original;
+    throw error;
+  }
+  const finalized = finalizeCapturedMutation({
     semantic: semantic.data,
-    storage: storage.data,
+    storage: capturedStorage,
     policy,
     profileState: input.profileState,
     history,
   });
-  if (!mutation.ok) return mutation;
-
-  const consistency = materializeSpecStorage({
-    before: mutation.data,
-    after: semantic.data,
-    history,
-    profileState: input.profileState,
-  });
-  if (!consistency.ok) {
-    return documentRootMissing ? missingRootFailure() : consistency;
+  if (!finalized.ok) {
+    if (!documentRootMissing) return finalized;
+    // Preserve the original error order: only materialization failures were
+    // translated to a missing-root error, never storage or mutation damage.
+    const originalStorage = finalizeStorage(capturedStorage);
+    if (!originalStorage.ok) return originalStorage;
+    const originalMutation = finalizeMutation({ semantic: semantic.data, storage: originalStorage.data,
+      policy, profileState: input.profileState, history });
+    return originalMutation.ok ? missingRootFailure() : originalMutation;
   }
+  const mutation = { data: finalized.data.snapshot };
+  const storage = { data: finalized.data.snapshot.storage };
+  const consistency = { data: finalized.data.materialization };
   const initializationPrestate = history === null && isExplicitEmptySnapshot(semantic.data);
   const storageIsMaterialized =
     consistency.data.writes.changes.length === 0 &&
@@ -1987,10 +2202,6 @@ async function readLegacyView(
   if (!storage.ok) return storage;
   const sourceFingerprint = legacySourceFingerprint(capture.project, selectedLayout, entries);
   if (!sourceFingerprint.ok) return sourceFingerprint;
-  const sharedConfig = await observeFile(capture, SHARED_CONFIG_PATH);
-  if (!sharedConfig.ok) return sharedConfig;
-  const localConfig = await observeFile(capture, LOCAL_CONFIG_PATH);
-  if (!localConfig.ok) return localConfig;
   const configuration = await readConfiguration({
     project: capture.project,
     profile: "legacy-v019",
@@ -2018,7 +2229,7 @@ function migrationProbePath(version: Protocol.VersionId): Protocol.ProjectPath {
   return `project-docs/.meta/spec-migration/${version}.json`;
 }
 
-async function readSnapshotAttempt(
+async function readSnapshot(
   project: Protocol.ProjectContext,
   version: Protocol.VersionRef,
   includeMutation: boolean,
@@ -2073,12 +2284,29 @@ async function readSnapshotAttempt(
           file: PROFILE_PATH,
         });
       }
-      profileState = {
-        persisted: "spec-evolution/1",
-        view: "spec-evolution/1",
-        sourceFingerprint: profileFile.data.sha256,
-        transition: null,
-      };
+      if (migration !== null && versionMeta !== null &&
+          (versionMeta.merged_at !== null || versionMeta.phase === "merged")) {
+        // The selected history retains its migration source profile. Capture
+        // the actual current profile bytes without treating today's baseline
+        // as the legacy source that this version already migrated.
+        profileState = {
+          persisted: "legacy-v019",
+          view: "spec-evolution/1",
+          sourceFingerprint: profileFile.data.sha256,
+          transition: {
+            from: "legacy-v019",
+            to: "spec-evolution/1",
+            migrationRevision: migration.baselineFingerprint,
+          },
+        };
+      } else {
+        profileState = {
+          persisted: "spec-evolution/1",
+          view: "spec-evolution/1",
+          sourceFingerprint: profileFile.data.sha256,
+          transition: null,
+        };
+      }
     } else {
       if (version.kind !== "version" || migration === null) {
         return failure("MIGRATION_REQUIRED", "a profile-less new view requires an explicit migration version");
@@ -2147,24 +2375,7 @@ async function readSnapshotAttempt(
       includeMutation,
     });
   }
-  if (!result.ok) return result;
-  const stable = await verifyCapture(capture);
-  return stable.ok ? result : stable;
-}
-
-async function stableSnapshotRead(
-  project: Protocol.ProjectContext,
-  version: Protocol.VersionRef,
-  includeMutation: boolean,
-): Protocol.AsyncResult<Specs.Snapshot | Specs.MutationSnapshot> {
-  let last: Protocol.Failure | null = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const result = await readSnapshotAttempt(project, version, includeMutation);
-    if (result.ok) return result;
-    last = result;
-    if (result.code !== "STALE_INPUT" || result.details?.retryable !== true) return result;
-  }
-  return last ?? failure("INTERNAL_ERROR", "stable snapshot read ended without a result");
+  return result;
 }
 
 function readApiInput(
@@ -2198,6 +2409,126 @@ function readApiInput(
   return success({ project: project.data, version: version.data, expected: expected as string | undefined });
 }
 
+interface SpecRoutingFact {
+  version: Protocol.VersionRef;
+  persistedProfile: "spec-evolution/1" | null;
+  migration: { version: Protocol.VersionRef; baselineFingerprint: Protocol.Sha256 } | null;
+  sourceFingerprint: Protocol.Sha256;
+}
+
+/** A bounded routing observation; it neither validates a legacy view nor grants an effect. */
+async function readSpecRouting(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionRef,
+): Protocol.AsyncResult<SpecRoutingFact> {
+  const skeleton = await requireProjectSkeleton(project);
+  if (!skeleton.ok) return skeleton;
+  const capture = newCapture(project);
+  const profileState = await observeFile(capture, PROFILE_PATH);
+  if (!profileState.ok) return profileState;
+  let persistedProfile: SpecRoutingFact["persistedProfile"] = null;
+  if (profileState.data.state === "loaded") {
+    const parsed = parseProfile(profileState.data);
+    if (!parsed.ok) return parsed;
+    persistedProfile = parsed.data.profile;
+  }
+  let migration: SpecRoutingFact["migration"] = null;
+  if (version.kind === "version") {
+    const file = migrationProbePath(version.id);
+    const state = await observeFile(capture, file);
+    if (!state.ok) return state;
+    const parsed = parseMigrationEnvelope(state.data, file);
+    if (!parsed.ok) return parsed;
+    if (parsed.data !== null) {
+      const validated = validateMigrationState(project, version, parsed.data, file);
+      if (!validated.ok) return validated;
+      migration = { version: { ...version }, baselineFingerprint: validated.data.baselineFingerprint };
+    }
+  }
+  if (persistedProfile === null && migration === null) {
+    // These are fixed new-layout files, not directory-presence guesses. Legacy
+    // graph/index/metadata bytes remain opaque unless their safe parsed record
+    // explicitly names a new family; their own reader retains error ownership.
+    const baseline = layoutFor({ kind: "baseline" }, false);
+    const selected = layoutFor(version, false);
+    const newOnly = [...new Set([
+      baseline.retiringPath,
+      ...(version.kind === "version" ? [selected.retiringPath, selected.historyPath!] : []),
+    ])];
+    for (const file of newOnly) {
+      const state = await observeFile(capture, file);
+      if (!state.ok) return state;
+      if (state.data.state === "loaded") return failure("SOURCE_INVALID",
+        `New specification source ${file} has no persisted profile or selected migration`, { file: PROFILE_PATH });
+    }
+    const families = new Map<string, string>([
+      [baseline.graphPath, "ait-specgraph/1"], [baseline.indexPath, "ait-spec-index/1"],
+      [selected.graphPath, "ait-specgraph/1"], [selected.indexPath, "ait-spec-index/1"],
+    ]);
+    for (const [file, family] of families) {
+      const state = await observeFile(capture, file);
+      if (!state.ok) return state;
+      if (state.data.state === "absent") continue;
+      const decoded = decodeRecord({ format: "yaml", bytes: state.data.bytes });
+      const record = decoded.ok ? plainRecord(decoded.data.value) : null;
+      if (typeof record?.schema === "string" && record.schema.startsWith(`${family.split("/")[0]}/`)) {
+        return failure("SOURCE_INVALID",
+          `New specification schema ${record.schema} has no persisted profile or selected migration`, { file: PROFILE_PATH });
+      }
+    }
+    if (version.kind === "version") {
+      const file = versionMetaPath(version.id);
+      const state = await observeFile(capture, file);
+      if (!state.ok) return state;
+      if (state.data.state === "loaded") {
+        const decoded = decodeRecord({ format: "yaml", bytes: state.data.bytes });
+        const record = decoded.ok ? plainRecord(decoded.data.value) : null;
+        if (record !== null && Object.hasOwn(record, "lifecycle")) return failure("SOURCE_INVALID",
+          "New version lifecycle metadata has no persisted profile or selected migration", { file: PROFILE_PATH });
+      }
+    }
+  }
+  const source = [...capture.files].map(([file, state]) => ({ file, state: state.state,
+    ...(state.state === "loaded" ? { sha256: state.sha256 } : {}) }))
+    .sort((left, right) => left.file < right.file ? -1 : left.file > right.file ? 1 : 0);
+  const hashed = fingerprint({ mode: "raw", bytes: new Uint8Array(Buffer.from(
+    JSON.stringify({ schema: "ait-spec-routing-fact/1", version, source }), "utf8")) });
+  return hashed.ok ? success({ version: { ...version }, persistedProfile, migration,
+    sourceFingerprint: hashed.data.sha256 }) : hashed;
+}
+
+/** Observe only persisted profile/migration identity; full source validity stays with its owner. */
+export async function readSpecRoutingFact(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+}): Protocol.AsyncResult<SpecRoutingFact> {
+  try {
+    const record = plainRecord(input);
+    if (record === null || !hasExactKeys(record, ["project", "version"])) {
+      return failure("USAGE_ERROR", "routing input requires only project and version", { field: "input" });
+    }
+    const project = canonicalProject(record.project);
+    if (!project.ok) return project;
+    // Routing also observes legacy version filenames. This does not widen the
+    // canonical VersionRef accepted by any complete snapshot or new-model gate.
+    const selected = plainRecord(record.version);
+    let version: Protocol.VersionRef;
+    if (selected?.kind === "baseline" && hasExactKeys(selected, ["kind"])) {
+      version = { kind: "baseline" };
+    } else if (selected?.kind === "version" && hasExactKeys(selected, ["kind", "id"]) &&
+        typeof selected.id === "string" && selected.id.trim().length > 0 &&
+        !/[\\/:\u0000-\u001f\u007f]/.test(selected.id) && selected.id !== "." && selected.id !== ".." &&
+        !path.isAbsolute(selected.id)) {
+      version = { kind: "version", id: selected.id };
+    } else {
+      return failure("USAGE_ERROR", "routing version must identify one safe version filename", { field: "version" });
+    }
+    return await readSpecRouting(project.data, version);
+  } catch (error) {
+    return fromThrown(error, "INTERNAL_ERROR", "readSpecRoutingFact failed");
+  }
+}
+
 export async function readSpecSnapshot(input: {
   project: Protocol.ProjectContext;
   version: Protocol.VersionRef;
@@ -2206,7 +2537,7 @@ export async function readSpecSnapshot(input: {
   try {
     const parsed = readApiInput(input, "expectedSemanticRevision");
     if (!parsed.ok) return parsed;
-    const result = await stableSnapshotRead(parsed.data.project, parsed.data.version, false);
+    const result = await readSnapshot(parsed.data.project, parsed.data.version, false);
     if (!result.ok) return result;
     const snapshot = result.data as Specs.Snapshot;
     if (parsed.data.expected !== undefined && parsed.data.expected !== snapshot.revision) {
@@ -2229,7 +2560,7 @@ export async function readMutationSnapshot(input: {
   try {
     const parsed = readApiInput(input, "expectedMutationRevision");
     if (!parsed.ok) return parsed;
-    const result = await stableSnapshotRead(parsed.data.project, parsed.data.version, true);
+    const result = await readSnapshot(parsed.data.project, parsed.data.version, true);
     if (!result.ok) return result;
     const snapshot = result.data as Specs.MutationSnapshot;
     if (parsed.data.expected !== undefined && parsed.data.expected !== snapshot.revision) {
@@ -2244,7 +2575,7 @@ export async function readMutationSnapshot(input: {
   }
 }
 
-async function activeVersionAttempt(
+async function selectActiveVersion(
   project: Protocol.ProjectContext,
 ): Protocol.AsyncResult<Protocol.VersionRef> {
   const skeleton = await requireProjectSkeleton(project);
@@ -2253,10 +2584,8 @@ async function activeVersionAttempt(
   const root = "project-docs/.meta/versions";
   const directory = await enumerateDirectory(project, root);
   if (!directory.ok) return directory;
-  capture.directories.set(root, directory.data);
   if (!directory.data.exists) {
-    const stable = await verifyCapture(capture);
-    return stable.ok ? success({ kind: "baseline" }) : stable;
+    return success({ kind: "baseline" });
   }
   const active: Protocol.VersionId[] = [];
   for (const file of directory.data.files) {
@@ -2273,22 +2602,63 @@ async function activeVersionAttempt(
   if (active.length > 1) {
     return failure("ACTIVE_VERSION_CONFLICT", `multiple active versions: ${active.sort(compareText).join(", ")}`);
   }
-  const stable = await verifyCapture(capture);
-  if (!stable.ok) return stable;
   return success(active[0] === undefined ? { kind: "baseline" } : { kind: "version", id: active[0] });
 }
 
-async function selectActiveVersion(
+export interface ActiveVersionIdentity {
+  version: Protocol.VersionId;
+  sourceFingerprint: Protocol.Sha256;
+}
+
+/** Capture identity only; final confirmation remains with its full owner. */
+async function observeActiveVersionIdentity(
   project: Protocol.ProjectContext,
-): Protocol.AsyncResult<Protocol.VersionRef> {
-  let last: Protocol.Failure | null = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const result = await activeVersionAttempt(project);
-    if (result.ok) return result;
-    last = result;
-    if (result.code !== "STALE_INPUT" || result.details?.retryable !== true) return result;
+): Protocol.AsyncResult<ActiveVersionIdentity> {
+  const skeleton = await requireProjectSkeleton(project);
+  if (!skeleton.ok) return skeleton;
+  const capture = newCapture(project);
+  const root = "project-docs/.meta/versions";
+  const directory = await enumerateDirectory(project, root);
+  if (!directory.ok) return directory;
+  const active: Protocol.VersionId[] = [];
+  for (const file of directory.data.files) {
+    const name = path.posix.basename(file);
+    if (path.posix.dirname(file) !== root ||
+        !/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.yaml$/.test(name)) continue;
+    const version = name.slice(0, -".yaml".length);
+    const state = await observeFile(capture, file);
+    if (!state.ok) return state;
+    const meta = parseVersionMeta(state.data, file, version);
+    if (!meta.ok) return meta;
+    if (meta.data.merged_at === null && meta.data.phase !== "merged") active.push(version);
   }
-  return last ?? failure("INTERNAL_ERROR", "active version selection ended without a result");
+  if (active.length > 1) return failure("ACTIVE_VERSION_CONFLICT",
+    "multiple active versions: " + active.sort(compareText).join(", "));
+  if (active.length === 0) return failure("NO_ACTIVE_VERSION", "there is no active version");
+  const version = active[0]!;
+  const source = [...capture.files].map(([file, state]) => ({ file, state: state.state,
+    ...(state.state === "loaded" ? { sha256: state.sha256 } : {}) }))
+    .sort((left, right) => compareText(left.file, right.file));
+  const hashed = historyProjectionDigest({ schema: "ait-active-version-identity/1",
+    project: { cwd: pathIdentity(project.cwd), docsRoot: pathIdentity(project.docsRoot), metaRoot: pathIdentity(project.metaRoot) },
+    directory: { root, exists: directory.data.exists, files: [...directory.data.files] }, source, version });
+  return hashed.ok ? success({ version, sourceFingerprint: hashed.data }) : hashed;
+}
+
+/** Package-internal active metadata observation, never a confirmation token. */
+export async function readActiveVersionIdentity(input: {
+  project: Protocol.ProjectContext;
+}): Protocol.AsyncResult<ActiveVersionIdentity> {
+  try {
+    const record = plainRecord(input);
+    if (record === null || !hasExactKeys(record, ["project"]))
+      return failure("USAGE_ERROR", "active identity input requires only project", { field: "input" });
+    const project = canonicalProject(record.project);
+    if (!project.ok) return project;
+    return await observeActiveVersionIdentity(project.data);
+  } catch (error) {
+    return fromThrown(error, "INTERNAL_ERROR", "readActiveVersionIdentity failed");
+  }
 }
 
 function parseQueryInput(input: unknown): Protocol.Result<{
@@ -2352,40 +2722,25 @@ export async function querySpecRelations(
   try {
     const parsed = parseQueryInput(input);
     if (!parsed.ok) return parsed;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      let selected = parsed.data.version;
-      if (selected === undefined) {
-        const selectedResult = await selectActiveVersion(parsed.data.project);
-        if (!selectedResult.ok) return selectedResult;
-        selected = selectedResult.data;
-      }
-      const snapshot = await readSpecSnapshot({ project: parsed.data.project, version: selected });
-      if (!snapshot.ok) return snapshot;
-      if (parsed.data.version === undefined) {
-        const reselected = await selectActiveVersion(parsed.data.project);
-        if (!reselected.ok) return reselected;
-        if (!sameVersion(selected, reselected.data)) {
-          if (attempt === 0) continue;
-          return failure("STALE_INPUT", "active version changed while querying relations", {
-            retryable: true,
-          });
-        }
-      }
-      const queried = queryRelations({
-        snapshot: snapshot.data,
-        target: parsed.data.target,
-        ...(parsed.data.direction === undefined ? {} : { direction: parsed.data.direction }),
-        ...(parsed.data.rels === undefined ? {} : { rels: parsed.data.rels }),
-      });
-      if (!queried.ok) return queried;
-      return success({
-        found: queried.data.found,
-        edges: queried.data.edges,
-        revision: snapshot.data.revision,
-      });
+    let selected = parsed.data.version;
+    if (selected === undefined) {
+      const selectedResult = await selectActiveVersion(parsed.data.project);
+      if (!selectedResult.ok) return selectedResult;
+      selected = selectedResult.data;
     }
-    return failure("STALE_INPUT", "active version remained unstable while querying relations", {
-      retryable: true,
+    const snapshot = await readSpecSnapshot({ project: parsed.data.project, version: selected });
+    if (!snapshot.ok) return snapshot;
+    const queried = queryRelations({
+      snapshot: snapshot.data,
+      target: parsed.data.target,
+      ...(parsed.data.direction === undefined ? {} : { direction: parsed.data.direction }),
+      ...(parsed.data.rels === undefined ? {} : { rels: parsed.data.rels }),
+    });
+    if (!queried.ok) return queried;
+    return success({
+      found: queried.data.found,
+      edges: queried.data.edges,
+      revision: snapshot.data.revision,
     });
   } catch (error) {
     return fromThrown(error, "INTERNAL_ERROR", "querySpecRelations failed");

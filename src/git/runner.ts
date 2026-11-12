@@ -15,14 +15,14 @@ import type {
   Execution,
   GitCommand,
   GitOptions,
-  GitRequest,
+  GitNormalRequest,
   GitResult,
   Purpose,
 } from "./types.js";
 
-type GitWorker = (request: GitRequest) => Promise<GitResult>;
+type GitWorker = (request: GitNormalRequest) => Promise<GitResult>;
 
-let syncWorker: ((request: GitRequest) => GitResult) | undefined;
+let syncWorker: ((request: GitNormalRequest) => GitResult) | undefined;
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const CREDENTIAL_CALLBACK_TIMEOUT_MS = 120_000;
@@ -43,7 +43,7 @@ function workerUrl(): URL {
     : new URL("./worker.js", import.meta.url);
 }
 
-function getSyncWorker(): (request: GitRequest) => GitResult {
+function getSyncWorker(): (request: GitNormalRequest) => GitResult {
   syncWorker ??= createSyncFn<GitWorker>(workerUrl(), {
     execArgv: [],
     globalShims: [],
@@ -386,7 +386,6 @@ function failure<T>(code: ErrorCode, error: string, issueCode?: string): Result<
             issues: [{ code: issueCode, message: error, severity: "block" }],
             retryable: false,
             effect: issueCode === "GIT_CREDENTIAL_STORE_FAILED" ? "partial" : "none",
-            recoveryId: null,
           },
         }),
   };

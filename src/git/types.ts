@@ -31,6 +31,8 @@ export interface GitRequest {
   options: GitOptions;
 }
 
+export type GitNormalRequest = GitRequest;
+
 export type Purpose = "local" | "read" | "write";
 
 export interface CredentialRequest {

@@ -1,5 +1,16 @@
 /** Read-only projections of version, confirmation, generation, and policy facts. */
 import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { types as utilTypes } from "node:util";
+import type * as Protocol from "../protocol/types.js";
+import { SpecsSnapshotSchema, hashSnapshot, type Specs } from "../doc-model/schemas.js";
+import { readConfiguration } from "../foundation/config.js";
+import { readBytes } from "../foundation/io.js";
+import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
+import { readLayerLifecycleView } from "../new-model/model-manager.js";
+import * as Generation from "../orchestration/generation-receipts.js";
+import * as Acceptance from "../evidence/acceptance.js";
 import {
   VersionMetaSchema,
   type VersionIndex,
@@ -9,7 +20,6 @@ import { ensureWithin } from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
-import { runGitSync } from "../git/runner.js";
 import { CodegenError } from "../new-model/codegen.js";
 import { getEffectiveGovernancePolicy } from "../new-model/governance.js";
 import { inspectGenerationReceipts } from "../orchestration/generation-receipts.js";
@@ -17,13 +27,95 @@ import {
   VersionManagerError,
   buildReconciliation,
   inputFingerprint,
+  readVersionHistory,
+  readVersionSnapshot,
+  readFinalConfirmation,
+  readFinalAcceptanceSources,
+  type VersionState,
 } from "../versioning/version-manager.js";
 import type {
   EffectiveGovernancePolicy,
   GenerationStatus,
   VersionInspection,
   VersionSummary,
+  AcceptanceStatus,
+  EvolutionInspection,
+  EvolutionVersionStatus,
+  PendingScope,
+  InspectVersionInput,
+  Profile,
+  Capabilities,
+  PendingOriginView,
+  PendingOriginEdge,
 } from "./types.js";
+
+/** Pure projection of validated immutable sources; lifecycle admission remains with its owner. */
+export function projectPendingGraph(input: {
+  snapshot: Specs.Snapshot;
+  target?: Protocol.ChunkId;
+  direction?: "in" | "out" | "both";
+  rels?: Protocol.Relation[];
+}): Protocol.Result<{ pending_origins: PendingOriginView[]; origin_edges: PendingOriginEdge[] }> {
+  const fail = (code: "USAGE_ERROR" | "SOURCE_INVALID", error: string): Protocol.Failure => ({ ok: false, code, error });
+  try {
+    if (input === null || typeof input !== "object" || utilTypes.isProxy(input) || Array.isArray(input) ||
+        Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null) return fail("USAGE_ERROR", "Pending graph input must be ordinary data");
+    for (const key of Reflect.ownKeys(input)) {
+      const descriptor = Object.getOwnPropertyDescriptor(input, key);
+      if (typeof key !== "string" || !["snapshot", "target", "direction", "rels"].includes(key) || descriptor === undefined || !("value" in descriptor) ||
+          key !== "snapshot" && descriptor.value === undefined) return fail("USAGE_ERROR", "Pending graph input contains an unknown or invalid field");
+    }
+    const relations: readonly Protocol.Relation[] = ["derives", "decomposes", "details", "depends_on"];
+    if (input.target !== undefined && (typeof input.target !== "string" || input.target.trim().length === 0) ||
+        input.direction !== undefined && (input.target === undefined || !["in", "out", "both"].includes(input.direction))) return fail("USAGE_ERROR", "Pending graph target or direction is invalid");
+    if (input.rels !== undefined) {
+      if (!Array.isArray(input.rels) || utilTypes.isProxy(input.rels) || Reflect.ownKeys(input.rels).length !== input.rels.length + 1) return fail("USAGE_ERROR", "Pending graph relation filter is not a dense data array");
+      for (let index = 0; index < input.rels.length; index++) {
+        const descriptor = Object.getOwnPropertyDescriptor(input.rels, String(index));
+        if (descriptor === undefined || !("value" in descriptor) || !relations.includes(descriptor.value as Protocol.Relation)) return fail("USAGE_ERROR", "Pending graph relation filter is invalid");
+      }
+      if (new Set(input.rels).size !== input.rels.length) return fail("USAGE_ERROR", "Pending graph relation filter is duplicated");
+    }
+    const parsed = SpecsSnapshotSchema.safeParse(input.snapshot);
+    if (!parsed.success) return fail("SOURCE_INVALID", "Pending graph snapshot failed its strict source schema");
+    const snapshot = parsed.data;
+    const { revision: _revision, ...semanticSource } = snapshot;
+    const fingerprint = hashSnapshot(semanticSource);
+    if (!fingerprint.ok || fingerprint.data !== snapshot.revision) return fail("SOURCE_INVALID", "Pending graph snapshot revision does not bind its complete source");
+    const resolved = new Set(snapshot.continuation?.resolutions.map((resolution) => resolution.originId) ?? []);
+    const pending_origins: PendingOriginView[] = [], origin_edges: PendingOriginEdge[] = [];
+    for (const origin of snapshot.continuation?.origins ?? []) {
+      if (resolved.has(origin.id)) continue;
+      const slice = snapshot.retiring.find((entry) => entry.id === origin.sourceSliceId)!;
+      const ids = new Set(slice.chunks.map((chunk) => chunk.id));
+      if (input.target !== undefined && !ids.has(input.target)) continue;
+      const document = slice.documents.find((entry) => entry.file === origin.file)!;
+      const bindings = slice.artifacts.filter((entry) => entry.owner === origin.root && entry.tdd === origin.file);
+      if (origin.layer === "tdd" ? bindings.length !== 1 : bindings.length !== 0) return fail("SOURCE_INVALID", "Pending origin has no unique artifact responsibility");
+      pending_origins.push({ id: origin.id, status: "pending-origin", version: { ...origin.sourceVersion }, source_revision: origin.sourceRevision,
+        slice_id: origin.sourceSliceId, root_id: origin.root, file: origin.file, layer: origin.layer, document_sha256: origin.documentSha256,
+        isolation: { kind: origin.isolation.kind, provider_roots: [...origin.isolation.providerRoots] },
+        chunks: document.chunks.map((range) => ({ id: range.id, file: origin.file, document_sha256: document.sha256, range: { ...range } })),
+        artifact: bindings.length === 0 ? null : { tdd_root: bindings[0]!.owner, target_file: bindings[0]!.target },
+        caused_by: { base_revision: origin.trigger.baseRevision, changes_sha256: origin.trigger.changesSha256, layer: origin.trigger.layer } });
+      const seen = new Set<string>();
+      for (const edge of slice.edges) {
+        if (!ids.has(edge.src) || !ids.has(edge.dst)) return fail("SOURCE_INVALID", "Pending origin closure has a missing edge endpoint");
+        const direction = input.direction ?? "both";
+        if (input.target !== undefined && !(direction !== "in" && edge.src === input.target || direction !== "out" && edge.dst === input.target) ||
+            input.rels !== undefined && !input.rels.includes(edge.rel)) continue;
+        const key = `${edge.rel}\0${edge.src}\0${edge.dst}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        origin_edges.push({ origin_id: origin.id, version: { ...origin.sourceVersion }, source_revision: origin.sourceRevision, ...edge });
+      }
+    }
+    const compare = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0;
+    pending_origins.sort((a, b) => compare(a.id, b.id));
+    origin_edges.sort((a, b) => compare(`${a.origin_id}\0${a.rel}\0${a.src}\0${a.dst}`, `${b.origin_id}\0${b.rel}\0${b.src}\0${b.dst}`));
+    return { ok: true, data: { pending_origins, origin_edges } };
+  } catch { return fail("SOURCE_INVALID", "Pending graph could not project complete original source facts"); }
+}
 
 interface VersionContext {
   meta: VersionMeta;
@@ -87,43 +179,6 @@ export function listVersions(root: ProjectRoot): { versions: VersionSummary[] } 
   };
 }
 
-/**
- * Git's quiet verification distinguishes an unresolved object (exit 1, no
- * diagnostic) from a process, permissions, or repository-corruption failure.
- * Every command is read-only; no refresh, repair, or recovery is performed.
- */
-function readGit(cwd: string, args: string[], probe: "repository" | "commit"): string | null {
-  const result = runGitSync(cwd, args, {
-    env: { ...process.env, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0" },
-  });
-  const diagnostic = result.stderr.trim();
-  if (result.error === undefined && result.signal === null) {
-    if (result.status === 0) return result.stdout.trim();
-    if (probe === "commit" && result.status === 1 && (diagnostic === "" ||
-        /^error: [^\r\n]+: expected commit type, but the object dereferences to (?:tree|blob|tag) type$/i.test(diagnostic))) {
-      return null;
-    }
-    if (probe === "repository" && result.status === 128 &&
-        /^fatal: not a git repository(?: \(or any of the parent directories\))?:[^\r\n]*$/i.test(diagnostic)) {
-      return null;
-    }
-  }
-  const detail = result.error?.message || diagnostic || `exit=${result.status ?? "?"}, signal=${result.signal ?? "none"}`;
-  throw new VersionManagerError("GIT_FAILED", `只读 Git 锚点检查失败（${cwd}）：${detail}`, { cause: result.error });
-}
-
-function anchorResolvable(cwd: string, candidates: Array<string | null | undefined>): boolean | null {
-  const refs = [...new Set(candidates.filter((ref): ref is string => typeof ref === "string" && ref.trim() !== ""))];
-  if (refs.length === 0) return null;
-  if (readGit(cwd, ["rev-parse", "--git-dir"], "repository") === null) return false;
-  for (const ref of refs) {
-    // Peeling to commit also rejects refs pointing only to trees or blobs.
-    const commit = readGit(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`], "commit");
-    if (commit !== null && commit !== "") return true;
-  }
-  return false;
-}
-
 export function inspectVersion(root: ProjectRoot, version: string): VersionInspection {
   const { meta } = loadVersion(root, version);
   const merged = isMerged(meta);
@@ -145,13 +200,6 @@ export function inspectVersion(root: ProjectRoot, version: string): VersionInspe
     };
   }
 
-  // A merged version can retain only the conventional tag. Unmerged versions
-  // without docs bindings have no applicable docs anchor to resolve.
-  const docsApplicable = merged || meta.revert_anchor !== null || meta.docs_commit !== null;
-  const docsCandidates = docsApplicable
-    ? [meta.revert_anchor?.docs_ref, `refs/tags/ait/${version}`, meta.docs_commit]
-    : [];
-  const hostCandidates = [meta.revert_anchor?.code_result, meta.code_result, meta.code_base];
   const journal = meta.recovery_journal;
   return {
     version: meta.version,
@@ -163,8 +211,8 @@ export function inspectVersion(root: ProjectRoot, version: string): VersionInspe
       docs_commit: meta.docs_commit,
       code_base: meta.code_base,
       code_result: meta.code_result,
-      docs_anchor_resolvable: anchorResolvable(root.root, docsCandidates),
-      host_anchor_resolvable: anchorResolvable(root.cwd, hostCandidates),
+      docs_anchor_resolvable: null,
+      host_anchor_resolvable: null,
     },
     recovery: {
       state: journal === null ? "none" : "recorded",
@@ -208,4 +256,327 @@ export function generationStatus(root: ProjectRoot, input: { version: string; td
 
 export function getPolicy(root: ProjectRoot): EffectiveGovernancePolicy {
   return getEffectiveGovernancePolicy(root);
+}
+
+/** Domain failures retain their original structured evidence for the worker. */
+function requireResult<T>(result: Protocol.Result<T>): T {
+  if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code,
+    ...(result.details === undefined ? {} : { details: result.details }) });
+  return result.data;
+}
+
+function sourceError(code: string, message: string): never {
+  throw Object.assign(new Error(message), { code });
+}
+
+export function publicVersionPhase(phase: Protocol.Phase): VersionSummary["phase"] {
+  if (phase === "version-confirmed") return "tdd-confirm";
+  return phase;
+}
+
+export function projectContext(root: ProjectRoot): Protocol.ProjectContext {
+  return { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
+}
+
+/** Only the snapshot owner selects/validates a project's durable profile. */
+export async function readPublicProfile(project: Protocol.ProjectContext, version: Protocol.VersionRef = { kind: "baseline" }): Promise<"legacy-v019" | Profile> {
+  return requireResult(await readSpecSnapshot({ project, version })).profile;
+}
+
+export async function readPublicVersionHistory(project: Protocol.ProjectContext): Promise<{ versions: VersionSummary[] }> {
+  const history = requireResult(await readVersionHistory({ project }));
+  return { versions: history.versions.map((state) => ({ version: state.version, title: state.title,
+    phase: publicVersionPhase(state.phase), merged: state.mergedAt !== null || state.phase === "merged",
+    created_at: state.createdAt, merged_at: state.mergedAt, based_on: state.basedOn })) };
+}
+
+function rootForFile(snapshot: Specs.Snapshot, file: string): string {
+  const roots = snapshot.chunks.filter((chunk) => chunk.file === file && chunk.role === "root");
+  if (roots.length !== 1) return sourceError("SOURCE_INVALID", `Specification file has no unique root: ${file}`);
+  return roots[0]!.id;
+}
+
+/** A migration archive is an independent exact source, never a name fallback. */
+function pendingMigrationRoot(snapshot: Specs.Snapshot, issue: Protocol.Issue): { root: Specs.Chunk; file: string } | null {
+  const migration = snapshot.migration;
+  if (migration === undefined || issue.chunk === undefined && issue.file === undefined) return null;
+  const matches = migration.sourceChunks.filter((chunk) => issue.chunk === undefined
+    ? chunk.file === issue.file && chunk.role === "root" : chunk.id === issue.chunk);
+  if (matches.length === 0) return null;
+  if (matches.length !== 1) return sourceError("SOURCE_INVALID", "Pending migration source chunk is ambiguous");
+  const selected = matches[0]!, file = selected.file;
+  if (issue.file !== undefined && issue.file !== file) return sourceError("SOURCE_INVALID", "Pending migration issue differs from its original file");
+  const chunks = migration.sourceChunks.filter((chunk) => chunk.file === file);
+  const documents = migration.sourceDocuments.filter((document) => document.file === file), document = documents[0];
+  const roots = chunks.filter((chunk) => chunk.role === "root"), root = roots[0];
+  if (documents.length !== 1 || document === undefined || roots.length !== 1 || root === undefined ||
+      root.containingChunk !== null || !file.startsWith(root.layer + "/") ||
+      new Set(chunks.map((chunk) => chunk.id)).size !== chunks.length || document.chunks.length !== chunks.length) {
+    return sourceError("SOURCE_INVALID", "Pending migration file has no unique complete original document and root");
+  }
+  const bytes = Buffer.from(document.content, "utf8");
+  if (createHash("sha256").update(bytes).digest("hex") !== document.sha256) {
+    return sourceError("SOURCE_INVALID", "Pending migration original document bytes differ from their hash");
+  }
+  const versionIdentity = (version: Protocol.VersionRef): string => version.kind === "baseline" ? "baseline" : `version:${version.id}`;
+  for (const chunk of chunks) {
+    const ranges = document.chunks.filter((range) => range.id === chunk.id), range = ranges[0];
+    if (chunk.layer !== root.layer || chunk.source.file !== file || chunk.source.chunk !== chunk.id ||
+        versionIdentity(chunk.source.version) !== versionIdentity(document.version) ||
+        ranges.length !== 1 || range === undefined || range.sha256 !== chunk.source.sha256 ||
+        !Number.isSafeInteger(range.startByte) || !Number.isSafeInteger(range.endByte) ||
+        range.startByte < 0 || range.endByte < range.startByte || range.endByte > bytes.byteLength ||
+        !bytes.subarray(range.startByte, range.endByte).equals(Buffer.from(chunk.content, "utf8")) ||
+        createHash("sha256").update(Buffer.from(chunk.content, "utf8")).digest("hex") !== range.sha256) {
+      return sourceError("SOURCE_INVALID", "Pending migration chunk differs from its exact original document range");
+    }
+  }
+  return { root, file };
+}
+
+function pendingScopes(snapshot: Specs.Snapshot, pending: Protocol.Issue[], pendingOrigins?: PendingOriginView[]): PendingScope[] {
+  // Reuse only this inspection's pure projection of the same immutable snapshot.
+  let projectedOrigins = pendingOrigins;
+  return pending.map((issue) => {
+    const current = issue.chunk === undefined ? [] : snapshot.chunks.filter((entry) => entry.id === issue.chunk);
+    if (current.length > 1) return sourceError("SOURCE_INVALID", "Pending current chunk is ambiguous");
+    const chunk = current[0];
+    const migration = chunk === undefined ? pendingMigrationRoot(snapshot, issue) : null;
+    const file = issue.file ?? chunk?.file ?? migration?.file;
+    if (file === undefined) return sourceError("SOURCE_INVALID", "Pending scope has no owner-proven specification file");
+    if (chunk !== undefined && chunk.file !== file) return sourceError("SOURCE_INVALID", "Pending scope file differs from its current chunk");
+    const roots = snapshot.chunks.filter((entry) => entry.file === file && entry.role === "root");
+    if (roots.length > 1) return sourceError("SOURCE_INVALID", "Pending current file root is ambiguous");
+    const root = roots[0];
+    if (migration !== null && root !== undefined && (root.id !== migration.root.id || root.layer !== migration.root.layer)) {
+      return sourceError("SOURCE_INVALID", "Pending current and migration file roots conflict");
+    }
+    if (root === undefined) {
+      const origins = (projectedOrigins ??= requireResult(projectPendingGraph({ snapshot })).pending_origins).filter((origin) => origin.file === file &&
+        (issue.chunk === undefined || origin.chunks.some((chunk) => chunk.id === issue.chunk)));
+      if (migration !== null) {
+        if (origins.length !== 0) return sourceError("SOURCE_INVALID", "Pending scope has both migration and continuation sources");
+        return { root_id: migration.root.id, file, layer: migration.root.layer,
+          causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message };
+      }
+      if (origins.length !== 1) return sourceError("SOURCE_INVALID", `Pending scope original root is not unique: ${file}`);
+      return { root_id: origins[0]!.root_id, file, layer: origins[0]!.layer,
+        causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message };
+    }
+    return { root_id: root.id, file, layer: root.layer, causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message };
+  });
+}
+
+export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapshot: Specs.Snapshot): AcceptanceStatus {
+  const required = view.scope.targets.flatMap((target) => target.requiredRuns.map((run) => ({
+    id: run.id, test_chunk: target.id, test_tdd_root: rootForFile(snapshot, run.testTdd), scenario_chunk: run.scenario,
+  })));
+  const uncovered = required.filter((run) => {
+    if (view.plan === null || !view.plan.runs.some((entry) => entry.id === run.id && entry.target === run.test_chunk)) return true;
+    const expected = view.plan.runFingerprints.find((entry) => entry.runId === run.id)?.fingerprint;
+    const latest = view.evidence.filter((entry) => entry.runId === run.id && entry.target === run.test_chunk).at(-1);
+    return latest === undefined || latest.status !== "passed" || expected === undefined || latest.sourceFingerprint !== expected;
+  }).map((run) => run.id);
+  return { protocol: "spec-evolution/1", version: view.version, plan_fingerprint: view.plan?.fingerprint ?? null,
+    required_targets: view.scope.targets.map((target) => target.id),
+    uncovered_targets: [...new Set(required.filter((run) => uncovered.includes(run.id)).map((run) => run.test_chunk))],
+    required_runs: required, uncovered_runs: uncovered, plan: view.publicPlan,
+    evidence: view.evidence.map((item) => ({ evidence_id: item.id, plan_id: item.planId, test_chunk: item.target,
+      run_id: item.runId, status: item.status === "not-run" ? "not_run" : item.status,
+      source_fingerprint: item.sourceFingerprint, exit_code: item.exitCode, signal: item.signal, reason: item.reason,
+      started_at: item.startedAt, finished_at: item.finishedAt, log_ref: item.logRef })),
+    complete: required.length > 0 && uncovered.length === 0 && view.scope.pending.length === 0 && view.check.passed };
+}
+
+function migrationProgress(state: VersionState): EvolutionVersionStatus["migration"] {
+  const value = state.migration;
+  if (value === undefined) return undefined;
+  return { protocol: value.protocol, baseline_fingerprint: value.baselineFingerprint,
+    pending_source_ids: [...value.pendingSourceIds], pending_artifacts: [...value.pendingArtifacts],
+    pending_auxiliary_files: [...value.pendingAuxiliaryFiles],
+    observation: { revision: value.observation.revision, host_commit: value.observation.hostCommit,
+      docs_commit: value.observation.docsCommit, spec_revision: value.observation.specRevision,
+      config_revision: value.observation.configRevision },
+    artifact_states: value.artifactStates.map((item) => ({ source_path: item.sourcePath,
+      target_tdd_root: item.targetTddRoot, action: item.action, status: item.status,
+      before_sha256: item.beforeSha256, current_sha256: item.currentSha256, evidence_id: item.evidenceId })) };
+}
+
+export async function readPublicVersionInspection(project: Protocol.ProjectContext, input: InspectVersionInput): Promise<VersionInspection & EvolutionInspection> {
+  const state = requireResult(await readVersionSnapshot({ project, version: input.version,
+    ...(input.includeReviewContext === true ? { includeReviewContext: true } : {}) }));
+  const observed = requireResult(await readSpecSnapshot({ project, version: { kind: "version", id: input.version } }));
+  const snapshot = state.phase === "merged" && observed.profile === "spec-evolution/1"
+    ? requireResult(await readFinalAcceptanceSources({ project, version: input.version })).snapshot.semantic : observed;
+  if (snapshot.profile !== "spec-evolution/1") return inspectVersion({ cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot }, input.version);
+  const lifecycle = requireResult(await readLayerLifecycleView({ project, version: input.version }));
+  const acceptance = requireResult(await Acceptance.readAcceptanceView({ project, version: input.version,
+    mode: state.phase === "merged" ? "historical" : "current" }));
+  // A merged inspection must not re-evaluate its historical confirmation using
+  // the current artifact bytes. Its protected historical view was read above.
+  const finalResult = state.phase === "merged" ? null : await readFinalConfirmation({ project, version: input.version });
+  const final = finalResult === null ? null : finalResult.ok ? finalResult.data
+    : finalResult.code === "CONFIRMATION_STALE" ? null : requireResult<never>(finalResult);
+  const confirmationStale = finalResult !== null && !finalResult.ok && finalResult.code === "CONFIRMATION_STALE";
+  const migration = migrationProgress(state);
+  const pendingOrigins = snapshot.continuation === undefined ? undefined : requireResult(projectPendingGraph({ snapshot })).pending_origins;
+  const originProjection = pendingOrigins === undefined ? {} : { pending_origins: pendingOrigins };
+  const phase = publicVersionPhase(state.phase);
+  return { version: state.version, phase, based_on: state.basedOn,
+    confirmation: { state: state.phase === "merged" ? "not_applicable" : confirmationStale ? "stale" : state.confirmationToken !== null ? "valid" : final === null ? "missing" : "stale",
+      plan_fingerprint: final?.result.fingerprint ?? null, current_fingerprint: state.confirmationToken === null ? null : final?.result.fingerprint ?? null,
+      planned_operations: final?.request.artifactPaths.length ?? 0 },
+    bindings: { docs_ref: state.binding.docsAnchor, docs_commit: state.binding.docsCommit,
+      code_base: state.binding.codeBase, code_result: state.binding.hostCommit,
+      docs_anchor_resolvable: null, host_anchor_resolvable: null },
+    recovery: { state: "none", phase: null, diagnostic: null },
+    ...originProjection,
+    evolution: { protocol: "spec-evolution/1", original_request: lifecycle.originalRequest, revision: state.revision,
+      pending: pendingScopes(snapshot, lifecycle.pending, pendingOrigins),
+      ...originProjection,
+      ...(migration === undefined ? {} : { migration }) },
+    acceptance: projectAcceptanceStatus(acceptance, snapshot),
+    ...(state.interfaceReview === null ? {} : { interface_review: state.interfaceReview }),
+    ...(state.interfaceReviewContext === undefined ? {} : { review_context: state.interfaceReviewContext }) };
+}
+
+/** Generation owns ledger/receipt validation; API only reads the actual target. */
+export async function readPublicGenerationStatus(project: Protocol.ProjectContext, input: { version: string; tddRootId?: string }): Promise<GenerationStatus> {
+  const version = requireResult(await readVersionSnapshot({ project, version: input.version }));
+  const observed = requireResult(await readSpecSnapshot({ project, version: { kind: "version", id: input.version } }));
+  const snapshot = version.phase === "merged" && observed.profile === "spec-evolution/1"
+    ? requireResult(await readFinalAcceptanceSources({ project, version: input.version })).snapshot.semantic : observed;
+  if (snapshot.profile !== "spec-evolution/1") return generationStatus({ cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot }, input);
+  const mode = version.phase === "merged" ? "historical" as const : "current" as const;
+  const pendingProjection = snapshot.continuation === undefined ? undefined : requireResult(projectPendingGraph({ snapshot }));
+  const pendingTargets = pendingProjection?.pending_origins.filter((origin) => origin.artifact !== null &&
+    (input.tddRootId === undefined || origin.root_id === input.tddRootId)).map((origin) => ({ origin_id: origin.id,
+      tdd_root: origin.artifact!.tdd_root, target_file: origin.artifact!.target_file, status: "blocked-pending-origin" as const }));
+  const active = snapshot.artifacts.filter((binding) => input.tddRootId === undefined || binding.owner === input.tddRootId);
+  const selected = snapshot.continuation?.resolutions.map((resolution) => {
+    const origin = snapshot.continuation!.origins.find((entry) => entry.id === resolution.originId)!;
+    const slice = snapshot.retiring.find((entry) => entry.id === origin.sourceSliceId)!;
+    const binding = slice.artifacts.find((entry) => entry.owner === origin.root && entry.tdd === origin.file)!;
+    return { binding, source: { originId: origin.id, decisionSha256: resolution.decisionSha256, bindingSha256: resolution.retirement.bindingSha256,
+      sourceSliceId: origin.sourceSliceId, sourceVersion: origin.sourceVersion, sourceRevision: origin.sourceRevision,
+      documentSha256: origin.documentSha256, tddRoot: origin.root, target: resolution.retirement.target } satisfies Specs.SelectedRetirementSource };
+  }) ?? [];
+  const retiring = snapshot.retiring.flatMap((slice) => slice.artifacts.filter((binding) =>
+    slice.obligations.some((entry) => entry.owner === binding.owner && entry.target === binding.target)))
+    .concat(selected.map((entry) => entry.binding))
+    .filter((binding) => input.tddRootId === undefined || binding.owner === input.tddRootId);
+  const selectedFile = input.tddRootId === undefined ? undefined : [...active, ...retiring][0]?.tdd;
+  if (input.tddRootId !== undefined && selectedFile === undefined) {
+    if (pendingTargets?.length) return { version: input.version,
+      enforcement: requireResult(await readConfiguration({ project, profile: snapshot.profile })).configuredPolicy.generationReceipts,
+      items: [], retirements: [], pending_origin_targets: pendingTargets };
+    return sourceError("TDD_NOT_FOUND", "Requested TDD is not a generation candidate");
+  }
+  const records = requireResult(await Generation.readGenerationRecords({ project, version: { kind: "version", id: input.version }, mode,
+    ...(selectedFile === undefined ? {} : { tdd: selectedFile }) }));
+  const currentArtifactCodes = new Set(["GENERATION_ARTIFACT_MISSING", "GENERATION_ARTIFACT_CHANGED", "GENERATION_ARTIFACT_UNREADABLE"]);
+  const findingsFor = (binding: Specs.ArtifactBinding) => records.check.issues.filter((issue) =>
+    issue.chunk === undefined && issue.file === undefined || issue.chunk === binding.owner || issue.file === binding.target || issue.file === binding.tdd)
+    .map(({ code, message }) => ({ code, message: mode === "historical" && currentArtifactCodes.has(code)
+      ? `Current artifact observation; historical receipt identity is unchanged: ${message}` : message }));
+  const items: GenerationStatus["items"] = [];
+  for (const binding of active) {
+    const newest = <Entry extends { createdAt: string; id: string }>(entries: Entry[]): Entry[] => entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+    const delivery = newest(records.deliveries.filter((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "write"))
+      .find((entry) => mode === "historical" || entry.active);
+    const receipt = newest(records.receipts.filter((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "write"))
+      .find((entry) => (mode === "historical" || entry.active) && (delivery === undefined || entry.deliveryId === delivery.id));
+    const artifact = requireResult(await readBytes({ scope: { root: project.cwd }, path: binding.target }));
+    const findings = findingsFor(binding);
+    if (receipt === undefined && !records.reuses.some((reuse) => (mode === "historical" || reuse.active) && reuse.tdd === binding.tdd && reuse.target === binding.target)) {
+      findings.push({ code: "GENERATION_RECEIPT_MISSING", message: "No verified receipt or reuse record exists for this artifact" });
+    }
+    const currentLabel = mode === "historical" ? "Current artifact observation; historical receipt identity is unchanged: " : "";
+    if (artifact.state === "unreadable") findings.push({ code: "GENERATION_ARTIFACT_UNREADABLE", message: currentLabel + artifact.issue.message });
+    else if (artifact.state === "absent") findings.push({ code: "GENERATION_ARTIFACT_MISSING", message: currentLabel + "The generation artifact is absent" });
+    else if (receipt?.artifactAction === "write" && receipt.artifactSha256 !== artifact.sha256) {
+      findings.push({ code: "GENERATION_ARTIFACT_CHANGED", message: currentLabel + "The current artifact differs from its recorded receipt" });
+    }
+    items.push({ tdd_root: binding.owner, target_file: binding.target, delivery_present: delivery !== undefined,
+      receipt_present: receipt !== undefined, artifact_state: artifact.state,
+      artifact_sha256: artifact.state === "loaded" ? artifact.sha256 : null,
+      receipt_artifact_sha256: receipt?.artifactAction === "write" ? receipt.artifactSha256 : null, findings });
+  }
+  const retirements: NonNullable<GenerationStatus["retirements"]> = [];
+  const sameVersion = (left: Protocol.VersionRef, right: Protocol.VersionRef): boolean => left.kind === right.kind &&
+    (left.kind === "baseline" || right.kind === "version" && left.id === right.id);
+  const sameRetirement = (left: Specs.SelectedRetirementSource | undefined, right: Specs.SelectedRetirementSource): boolean => left !== undefined &&
+    left.originId === right.originId && left.sourceSliceId === right.sourceSliceId && left.decisionSha256 === right.decisionSha256 &&
+    left.bindingSha256 === right.bindingSha256 && left.documentSha256 === right.documentSha256 && left.sourceRevision === right.sourceRevision &&
+    left.tddRoot === right.tddRoot && left.target === right.target && sameVersion(left.sourceVersion, right.sourceVersion);
+  for (const binding of retiring) {
+    const selection = selected.find((entry) => entry.binding.owner === binding.owner && entry.binding.target === binding.target)?.source;
+    const sameSelection = (source: Specs.SelectedRetirementSource | undefined): boolean => selection === undefined ? source === undefined : sameRetirement(source, selection);
+    const delivery = [...records.deliveries].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
+    const receipt = [...records.receipts].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
+    const before = receipt?.artifactAction === "delete" ? receipt.beforeArtifactSha256 : delivery?.beforeArtifactSha256;
+    if (before === undefined || before === null) {
+      const start = requireResult(await Generation.readVersionArtifacts({ project, version: input.version }));
+      const actual = requireResult(await readBytes({ scope: { root: project.cwd }, path: binding.target }));
+      if (actual.state === "unreadable") return sourceError(actual.issue.code, actual.issue.message);
+      if (actual.state !== "loaded") return sourceError("SOURCE_MISSING", "Retiring artifact is absent before its delete delivery");
+      const original = start.entries.find((entry) => entry.target === binding.target);
+      if (original !== undefined && (original.tdd !== binding.tdd || original.owner !== binding.owner)) {
+        return sourceError("SOURCE_INVALID", "Retiring artifact original has another selected owner");
+      }
+      if (original?.state === "loaded") {
+        const originalPath = path.relative(project.cwd, path.join(project.metaRoot, "generation", input.version, original.bytesFile)).replace(/\\/g, "/");
+        const saved = requireResult(await readBytes({ scope: { root: project.cwd }, path: originalPath }));
+        if (saved.state === "unreadable") return sourceError(saved.issue.code, saved.issue.message);
+        if (saved.state !== "loaded") return sourceError("SOURCE_MISSING", "Retiring artifact original bytes are absent");
+        if (saved.sha256 !== original.sha256) return sourceError("SOURCE_INVALID", "Retiring artifact original bytes differ from their recorded identity");
+        if (selection !== undefined && actual.sha256 !== original.sha256) {
+          return sourceError("SOURCE_MISSING", "Selected retirement has no matching protected original artifact bytes before its delete delivery");
+        }
+      }
+      retirements.push({ tdd_root: binding.owner, target_file: binding.target, status: "pending", before_artifact_sha256: actual.sha256, findings: findingsFor(binding) });
+    } else retirements.push({ tdd_root: binding.owner, target_file: binding.target,
+      status: receipt === undefined ? "prepared" : "deleted", before_artifact_sha256: before, findings: findingsFor(binding) });
+  }
+  const configuration = requireResult(await readConfiguration({ project, profile: snapshot.profile }));
+  return { version: input.version, enforcement: configuration.configuredPolicy.generationReceipts,
+    items: items.sort((a, b) => a.tdd_root.localeCompare(b.tdd_root) || a.target_file.localeCompare(b.target_file)), retirements,
+    ...(pendingTargets === undefined ? {} : { pending_origin_targets: pendingTargets }) };
+}
+
+async function implementedCapabilities(): Promise<Capabilities> {
+  const metadata: unknown = JSON.parse(await readFile(new URL(import.meta.url.endsWith(".ts") ? "../../package.json" : "../../../package.json", import.meta.url), "utf8"));
+  if (metadata === null || typeof metadata !== "object" || !("version" in metadata) || typeof metadata.version !== "string") {
+    return sourceError("SOURCE_INVALID", "Installed package metadata has no valid version");
+  }
+  return { spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
+    failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1, package_version: metadata.version };
+}
+
+export async function readPublicPolicy(project: Protocol.ProjectContext): Promise<EffectiveGovernancePolicy> {
+  const baseline = requireResult(await readMutationSnapshot({ project, version: { kind: "baseline" } }));
+  const snapshot = baseline.semantic;
+  const policy = baseline.policy.configuredPolicy;
+  const result: EffectiveGovernancePolicy = { generation_receipts: { enforcement: policy.generationReceipts },
+    target_file_existence: { enforcement: policy.targetFileExistence }, derives_residue: { enforcement: policy.derivesResidue },
+    artifact_scopes: policy.artifactScopes.map((scope) => ({ prefix: scope.prefix, parent_suffix: scope.parentSuffix,
+      enforcement: scope.enforcement, exempt_paths: [...scope.exemptPaths], exempt_test_splits: [...scope.exemptTestSplits] })),
+    capabilities: await implementedCapabilities() };
+  if (snapshot.profile === "legacy-v019") {
+    const root: ProjectRoot = { cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
+    const versions = new IndexManager(root).listVersions().map((version) => loadVersionMeta(root, version));
+    const active = versions.filter((meta) => !isMerged(meta));
+    const blockers: NonNullable<EffectiveGovernancePolicy["migration"]>["blockers"] = [];
+    if (active.length > 0) {
+      blockers.push({ code: active.length === 1 ? "ACTIVE_VERSION_EXISTS" : "ACTIVE_VERSION_CONFLICT",
+        message: "migration requires no active version: " + active.map((meta) => meta.version).join(", ") });
+    }
+    if (versions.length > 0 && !versions.some(isMerged)) {
+      blockers.push({ code: "PROJECT_NOT_READY", message: "migration requires a merged baseline" });
+    }
+    // Policy reports ordinary baseline readiness; repository checks belong to version.create.
+    result.migration = { source_profile: "legacy-v019", target_profile: "spec-evolution/1",
+      baseline_fingerprint: baseline.revision, eligible: blockers.length === 0, blockers };
+  }
+  return result;
 }

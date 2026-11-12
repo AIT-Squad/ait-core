@@ -11,6 +11,7 @@ import type { Specs } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
 import type { Impact as TracedImpact, ImpactInput } from "../context/sources.js";
 import type { CombinedView, Edge, EdgeRel } from "./graph-model.js";
+import { parseSpecDocument } from "../doc-model/chunk-parser.js";
 
 const TREE_RELS: ReadonlySet<string> = new Set(["derives", "decomposes", "details"]);
 const DEPENDS_ON = "depends_on";
@@ -73,7 +74,15 @@ export interface Impact {
 }
 
 type ViewName = "before" | "current";
-type ScopeName = "before-active" | "before-migration" | "current-active";
+type ScopeName = "before-active" | "before-migration" | "current-active" | `before-origin:${string}`;
+
+interface OriginDomain {
+  scope: ScopeName;
+  origin: Specs.ContinuationOrigin;
+  slice: Specs.RetiringSlice;
+  owned: Set<Protocol.ChunkId>;
+  index: SnapshotIndex;
+}
 type TraceReason = TracedImpact["reasons"][number];
 type InterfaceExport = Specs.Snapshot["interfaceExports"][number];
 type DependencyUse = Specs.Snapshot["dependencyUses"][number];
@@ -116,6 +125,7 @@ interface QueueState {
 interface ScopedSeed {
   id: Protocol.ChunkId;
   scopes: ScopeName[];
+  automatic?: true;
 }
 
 interface MigrationBridge {
@@ -129,6 +139,7 @@ interface DecisionResolution {
   active: boolean;
   migration: boolean;
   applyToActive: boolean;
+  originScope?: ScopeName;
 }
 
 interface AffectedAccumulator {
@@ -169,7 +180,6 @@ function failure<T>(
       issues,
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
@@ -210,6 +220,7 @@ function scopeView(scope: ScopeName): ViewName {
 
 function scopeField(scope: ScopeName): string {
   if (scope === "before-migration") return "before.migration.sourceEdges";
+  if (scope.startsWith("before-origin:")) return `before.continuation.${scope.slice("before-origin:".length)}`;
   return scope === "before-active" ? "before.edges" : "current.edges";
 }
 
@@ -268,40 +279,25 @@ function readRecord(
   required: readonly string[],
   field: string,
 ): Protocol.Result<Record<string, unknown>> {
-  try {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      return issueFailure("SPEC_INVALID", `${field} must be a plain object.`, { field });
-    }
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) {
-      return issueFailure("SPEC_INVALID", `${field} must be a plain object.`, { field });
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Object.getOwnPropertySymbols(value).length !== 0) {
-      return issueFailure("SPEC_INVALID", `${field} cannot contain symbol keys.`, { field });
-    }
-    for (const key of Object.keys(descriptors)) {
-      const descriptor = descriptors[key]!;
-      if (!required.includes(key) || descriptor.enumerable !== true || !("value" in descriptor)) {
-        return issueFailure("SPEC_INVALID", `${field} contains an unexpected or unsafe field ${key}.`, {
-          field: `${field}.${key}`,
-        });
-      }
-    }
-    const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const key of required) {
-      const descriptor = descriptors[key];
-      if (descriptor === undefined || !("value" in descriptor)) {
-        return issueFailure("SPEC_INVALID", `${field} is missing ${key}.`, {
-          field: `${field}.${key}`,
-        });
-      }
-      result[key] = descriptor.value;
-    }
-    return success(result);
-  } catch {
-    return issueFailure("SPEC_INVALID", `${field} could not be inspected safely.`, { field });
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return issueFailure("SPEC_INVALID", `${field} must be an object.`, { field });
   }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!required.includes(key)) {
+      return issueFailure("USAGE_ERROR", `${field} contains an unknown field ${key}.`, {
+        field: `${field}.${key}`,
+      });
+    }
+  }
+  for (const key of required) {
+    if (!Object.hasOwn(record, key)) {
+      return issueFailure("SPEC_INVALID", `${field} is missing ${key}.`, {
+        field: `${field}.${key}`,
+      });
+    }
+  }
+  return success(record);
 }
 
 function readStringArray(value: unknown, field: string): Protocol.Result<string[]> {
@@ -310,7 +306,7 @@ function readStringArray(value: unknown, field: string): Protocol.Result<string[
   }
   const result: string[] = [];
   for (let index = 0; index < value.length; index += 1) {
-    if (!Object.hasOwn(value, index) || typeof value[index] !== "string" || value[index].length === 0) {
+    if (typeof value[index] !== "string" || value[index].length === 0) {
       return issueFailure("SPEC_INVALID", `${field} must be a dense array of non-empty chunk ids.`, {
         field: `${field}.${index}`,
       });
@@ -387,6 +383,7 @@ function addMapValue<T>(map: Map<string, T[]>, key: string, value: T): void {
 function buildSnapshotIndex(
   facts: GraphFacts,
   field: string,
+  wholeFileStructural = false,
 ): Protocol.Result<SnapshotIndex> {
   const chunks = new Map<Protocol.ChunkId, Specs.Chunk>();
   for (const chunk of facts.chunks) {
@@ -446,10 +443,17 @@ function buildSnapshotIndex(
       });
     }
     if (TREE_RELS.has(edge.rel)) {
-      const step: PropagationStep = { from: edge.src, to: edge.dst, relation: edge.rel };
+      const target = chunks.get(edge.dst)!;
+      // details owns one complete TDD file even when its explicit endpoint is
+      // internal. A PRD requirement's derives endpoint is a precise FSD
+      // responsibility: lifting it to the shared root would broadcast to
+      // unrelated sibling modules. File reachability is not impact scope.
+      const fileRoot = wholeFileStructural && edge.rel === "details"
+        ? facts.chunks.find((chunk) => chunk.file === target.file && chunk.role === "root" && chunk.containingChunk === null)?.id : undefined;
+      const step: PropagationStep = { from: edge.src, to: fileRoot ?? edge.dst, relation: edge.rel };
       addStep(structuralOut, step);
       addReverseStep(structuralIn, step);
-      structuralPairs.push([edge.src, edge.dst]);
+      structuralPairs.push([step.from, step.to]);
     } else if (edge.rel === DEPENDS_ON) {
       addMapValue(dependencyIncoming, edge.dst, edge);
       dependencyPairs.push([edge.src, edge.dst]);
@@ -471,6 +475,15 @@ function buildSnapshotIndex(
     for (const unit of coverage.unitTargets) {
       if (chunks.has(unit)) {
         addStep(coverageOut, { from: unit, to: coverage.test, relation: "details" });
+      }
+    }
+    if (wholeFileStructural) {
+      const files = new Set([...coverage.testTdds, ...coverage.requiredRuns.map((run) => run.testTdd)]);
+      for (const file of files) for (const chunk of facts.chunks) {
+        if (chunk.file === file && chunk.role === "root") addStep(coverageOut, { from: coverage.test, to: chunk.id, relation: "details" });
+      }
+      for (const run of coverage.requiredRuns) if (run.scenario !== null && chunks.has(run.scenario)) {
+        addStep(coverageOut, { from: coverage.test, to: run.scenario, relation: "details" });
       }
     }
   }
@@ -636,6 +649,137 @@ function migrationGraph(snapshot: Specs.Snapshot): GraphFacts | null {
   };
 }
 
+function strictCanonical(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(strictCanonical).join(",")}]`;
+  return `{${Object.keys(value).sort(compareText).map((key) => `${JSON.stringify(key)}:${strictCanonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
+}
+
+function continuationChangeProjection(changes: Specs.ChangeSet): Specs.ChangeSet {
+  const graph = changes.graph;
+  const by = <T>(items: T[], key: (item: T) => string): T[] => [...items].sort((a, b) => compareText(key(a), key(b)));
+  const strings = (values: string[]): string[] => [...values].sort(compareText);
+  return { ...changes, graph: {
+    nodes: { set: by(graph.nodes.set, (item) => item.id), remove: strings(graph.nodes.remove) },
+    add: canonicalEdges(graph.add), remove: canonicalEdges(graph.remove),
+    artifactBindings: { set: by(graph.artifactBindings.set, (item) => `${item.tdd}\0${item.owner}`), removeOwners: strings(graph.artifactBindings.removeOwners) },
+    testCoverage: { set: by(graph.testCoverage.set.map((item) => ({ ...item,
+      subjects: strings(item.subjects), childTests: strings(item.childTests), unitTargets: strings(item.unitTargets), testTdds: strings(item.testTdds),
+      requiredRuns: by(item.requiredRuns, (run) => run.id) })), (item) => item.test), removeTests: strings(graph.testCoverage.removeTests) },
+    interfaceExports: { set: by(graph.interfaceExports.set, (item) => `${item.boundary}\0${item.symbol}`), remove: by(graph.interfaceExports.remove, (item) => `${item.boundary}\0${item.symbol}`) },
+    dependencyUses: { set: by(graph.dependencyUses.set.map((item) => ({ ...item, symbols: strings(item.symbols) })),
+      (item) => `${item.consumer}\0${item.provider}\0${item.boundaryConsumer}\0${item.boundaryProvider}`),
+      remove: by(graph.dependencyUses.remove, (item) => `${item.consumer}\0${item.provider}\0${item.symbol}`) },
+  }, ...(changes.migration === undefined ? {} : { migration: { ...changes.migration,
+    chunks: by(changes.migration.chunks.map((item) => ({ ...item, target_ids: strings(item.target_ids) })), (item) => item.source_id),
+    artifacts: by(changes.migration.artifacts, (item) => item.source_path), auxiliary_files: by(changes.migration.auxiliary_files, (item) => item.path) } }) };
+}
+
+function continuationHash(value: unknown): string {
+  return createHash("sha256").update(Buffer.from(strictCanonical(value), "utf8")).digest("hex");
+}
+
+function originDomains(before: Specs.Snapshot, after?: Specs.Snapshot, changes?: Specs.ChangeSet): Protocol.Result<OriginDomain[]> {
+  const requested = changes?.continuation;
+  const beforeOrigins = new Map((before.continuation?.origins ?? []).map((origin) => [origin.id, origin]));
+  if (requested !== undefined && !beforeOrigins.has(requested.originId)) return issueFailure("SOURCE_MISSING", `Unknown current origin ${requested.originId}.`, { field: "input.changes.continuation.originId" });
+  const origins = new Map(beforeOrigins);
+  for (const origin of after?.continuation?.origins ?? []) {
+    const existing = origins.get(origin.id);
+    if (existing !== undefined && strictCanonical(existing) !== strictCanonical(origin)) return issueFailure("STALE_INPUT", `Immutable origin ${origin.id} changed.`, { field: "input.after.continuation" });
+    origins.set(origin.id, origin);
+  }
+  const slices = new Map<string, Specs.RetiringSlice>();
+  for (const snapshot of after === undefined ? [before] : [before, after]) for (const slice of snapshot.retiring) {
+    const existing = slices.get(slice.id);
+    if (existing !== undefined && strictCanonical(existing) !== strictCanonical(slice)) return issueFailure("STALE_INPUT", `Immutable source slice ${slice.id} changed.`, { field: "input.after.retiring" });
+    slices.set(slice.id, slice);
+  }
+  const cache = new Map<string, SnapshotIndex>();
+  const verifiedFreshSlices = new Set<string>();
+  const result: OriginDomain[] = [];
+  let changesHash: string | undefined;
+  for (const origin of origins.values()) {
+    const selected = before.continuation?.resolutions.some((resolution) => resolution.originId === origin.id) === true;
+    const appearing = after?.continuation?.origins.some((item) => item.id === origin.id) === true && !beforeOrigins.has(origin.id);
+    // A selected historical deletion is not a default change source. It enters
+    // this domain only through an explicit source-bound reintroduction request.
+    if (selected && requested?.originId !== origin.id && !appearing) continue;
+    const slice = slices.get(origin.sourceSliceId);
+    if (slice === undefined || !slice.roots.includes(origin.root)) return issueFailure("SOURCE_INVALID", `Origin ${origin.id} does not select a real quarantine root.`, { field: "input.continuation", chunk: origin.root });
+    const sourceIds = new Set(slice.chunks.filter((chunk) => chunk.file === origin.file).map((chunk) => chunk.id));
+    for (const snapshot of after === undefined ? [before] : [before, after]) {
+      if (snapshot.continuation?.origins.some((item) => item.id === origin.id)
+        && (snapshot.documents.some((document) => document.file === origin.file) || snapshot.chunks.some((chunk) => sourceIds.has(chunk.id)))) {
+        return issueFailure("SOURCE_INVALID", `Origin ${origin.id} is also present in its current active domain.`, { field: "input.continuation", chunk: origin.root });
+      }
+    }
+    if (appearing && !before.retiring.some((item) => item.id === slice.id)) {
+      if (changes === undefined) return issueFailure("SOURCE_INVALID", "Fresh origin source requires the actual ChangeSet.");
+      changesHash ??= continuationHash(continuationChangeProjection(changes));
+      const originalDocument = before.documents.find((document) => document.file === origin.file);
+      const originalChunks = before.chunks.filter((chunk) => chunk.file === origin.file);
+      const storedDocument = slice.documents.find((document) => document.file === origin.file);
+      const storedChunks = slice.chunks.filter((chunk) => chunk.file === origin.file);
+      const layers = new Set(changes.decisions.map((decision) => decision.action === "add"
+        ? after?.chunks.find((chunk) => chunk.id === decision.id)?.layer
+        : before.chunks.find((chunk) => chunk.id === decision.id)?.layer).filter((layer) => layer !== undefined));
+      if (origin.sourceRevision !== before.revision || origin.trigger.changesSha256 !== changesHash
+        || !sameVersion(origin.sourceVersion, before.version) || (layers.size > 0 && !layers.has(origin.trigger.layer))
+        || originalDocument === undefined || originalDocument.sha256 !== origin.documentSha256
+        || strictCanonical(originalDocument) !== strictCanonical(storedDocument)
+        || strictCanonical([...originalChunks].sort((a, b) => compareText(a.id, b.id))) !== strictCanonical([...storedChunks].sort((a, b) => compareText(a.id, b.id)))) {
+        return issueFailure("STALE_INPUT", `Fresh origin ${origin.id} does not match the actual before source and complete ChangeSet.`, { field: "input.after.continuation", chunk: origin.root });
+      }
+      if (after!.documents.some((document) => document.file === origin.file) || storedChunks.some((chunk) => after!.chunks.some((item) => item.id === chunk.id))) {
+        return issueFailure("STALE_INPUT", `Isolated origin ${origin.id} is still present in current.`, { chunk: origin.root });
+      }
+      if (!verifiedFreshSlices.has(slice.id)) {
+        const ids = new Set(slice.chunks.map((chunk) => chunk.id));
+        const files = new Set(slice.documents.map((document) => document.file));
+        const identitySet = (items: readonly unknown[]): string[] => items.map(strictCanonical).sort(compareText);
+        const exactSets: [readonly unknown[], readonly unknown[]][] = [
+          [slice.chunks, before.chunks.filter((chunk) => files.has(chunk.file))],
+          [slice.documents, before.documents.filter((document) => files.has(document.file))],
+          [slice.edges, before.edges.filter((edge) => ids.has(edge.src) && ids.has(edge.dst))],
+          [slice.artifacts, before.artifacts.filter((binding) => ids.has(binding.owner))],
+        ];
+        const originalRecords: [readonly unknown[], readonly unknown[]][] = [
+          [slice.testCoverage, before.testCoverage], [slice.interfaceExports, before.interfaceExports], [slice.dependencyUses, before.dependencyUses],
+        ];
+        if (exactSets.some(([archived, original]) => strictCanonical(identitySet(archived)) !== strictCanonical(identitySet(original)))
+          || originalRecords.some(([archived, original]) => {
+            const known = new Set(original.map(strictCanonical)); return archived.some((item) => !known.has(strictCanonical(item)));
+          })) return issueFailure("STALE_INPUT", `Fresh origin slice ${slice.id} does not preserve actual complete before facts.`, { field: "input.after.retiring" });
+        verifiedFreshSlices.add(slice.id);
+      }
+    }
+    let index = cache.get(slice.id);
+    if (index === undefined) {
+      const built = buildSnapshotIndex(slice, `origin:${origin.id}`, true); if (!built.ok) return built;
+      index = built.data;
+      for (const document of slice.documents) {
+        const parsed = parseSpecDocument({ file: document.file, version: document.version, content: document.content });
+        if (!parsed.ok) return parsed;
+        if (strictCanonical(parsed.data.document) !== strictCanonical(document)) return issueFailure("SOURCE_INVALID", `Archived raw ranges in ${document.file} are invalid.`, { field: "input.retiring.documents" });
+        for (const chunk of parsed.data.chunks) {
+          const recorded = index.chunks.get(chunk.id);
+          if (recorded === undefined || recorded.content !== chunk.content || recorded.source.sha256 !== chunk.source.sha256
+            || recorded.title !== chunk.title || recorded.startLine !== chunk.startLine || recorded.summary !== chunk.summary) {
+            return issueFailure("SOURCE_INVALID", `Archived original chunk ${chunk.id} differs from its real raw source.`, { chunk: chunk.id });
+          }
+        }
+      }
+      cache.set(slice.id, index);
+    }
+    const owned = new Set(slice.chunks.filter((chunk) => chunk.file === origin.file).map((chunk) => chunk.id));
+    const prdOrigins = findOrigins(index, origin.root);
+    if (!prdOrigins.some((id) => index!.chunks.get(id)?.layer === "prd")) return issueFailure("SOURCE_INVALID", `Origin ${origin.id} has no actual original PRD chain.`, { chunk: origin.root });
+    result.push({ scope: `before-origin:${origin.id}`, origin, slice, owned, index });
+  }
+  return success(result);
+}
+
 /**
  * The only spec-evolution impact traversal. Work is bounded by
  * source scope × chunk × origin (plus two monotone capability bits); no path is stored.
@@ -644,27 +788,32 @@ function traceImpactWithSeeds(
   input: ImpactInput,
   explicitSeeds?: readonly ScopedSeed[],
   migrationBridges: readonly MigrationBridge[] = [],
+  suppliedDomains?: readonly OriginDomain[],
 ): Protocol.Result<TracedImpact> {
-  const parsed = parseTraceInput(input);
-  if (!parsed.ok) return parsed;
-
-  const beforeActive = buildSnapshotIndex(activeGraph(parsed.data.before), "before");
+  const wholeFileStructural = input.before.continuation !== undefined || input.current.continuation !== undefined || (suppliedDomains?.length ?? 0) > 0;
+  const beforeActive = buildSnapshotIndex(activeGraph(input.before), "before", wholeFileStructural);
   if (!beforeActive.ok) return beforeActive;
-  const currentActive = buildSnapshotIndex(activeGraph(parsed.data.current), "current");
+  const currentActive = buildSnapshotIndex(activeGraph(input.current), "current", wholeFileStructural);
   if (!currentActive.ok) return currentActive;
   const indexes = new Map<ScopeName, SnapshotIndex>([
     ["before-active", beforeActive.data],
     ["current-active", currentActive.data],
   ]);
-  const migration = migrationGraph(parsed.data.before);
+  const migration = migrationGraph(input.before);
   if (migration !== null) {
     const beforeMigration = buildSnapshotIndex(migration, "before.migration");
     if (!beforeMigration.ok) return beforeMigration;
     indexes.set("before-migration", beforeMigration.data);
   }
+  const originalSources = suppliedDomains === undefined ? originDomains(input.before) : success([...suppliedDomains]);
+  if (!originalSources.ok) return originalSources;
+  for (const domain of originalSources.data) indexes.set(domain.scope, domain.index);
 
-  const issues = [...indexes.entries()].flatMap(([scope, index]) =>
-    cycleIssues(scope, index)).sort((left, right) => compareFields(
+  const checkedIndexes = new Set<SnapshotIndex>();
+  const issues = [...indexes.entries()].flatMap(([scope, index]) => {
+    if (checkedIndexes.has(index)) return [];
+    checkedIndexes.add(index); return cycleIssues(scope, index);
+  }).sort((left, right) => compareFields(
     [left.code, left.field ?? "", left.chunk ?? "", left.message],
     [right.code, right.field ?? "", right.chunk ?? "", right.message],
   ));
@@ -672,9 +821,9 @@ function traceImpactWithSeeds(
     return success({ affected: [], reasons: [], issues });
   }
 
-  const beforeEdges = new Set(parsed.data.before.edges.map(edgeKey));
-  const currentEdges = new Set(parsed.data.current.edges.map(edgeKey));
-  for (const changed of parsed.data.changedEdges) {
+  const beforeEdges = new Set(input.before.edges.map(edgeKey));
+  const currentEdges = new Set(input.current.edges.map(edgeKey));
+  for (const changed of input.changedEdges) {
     const key = edgeKey(changed.edge);
     const selected = changed.view === "before" ? beforeEdges : currentEdges;
     const other = changed.view === "before" ? currentEdges : beforeEdges;
@@ -731,14 +880,22 @@ function traceImpactWithSeeds(
     queue.push({ scope, node, origin, capabilities: added });
   };
 
-  const seedPlan = explicitSeeds ?? parsed.data.changed.map((id): ScopedSeed => ({
-    id,
-    scopes: [...indexes.entries()]
-      .filter(([, index]) => index.chunks.has(id))
-      .map(([scope]) => scope),
-  }));
+  const seedPlan: readonly ScopedSeed[] = explicitSeeds ?? input.changed.map((id): ScopedSeed => {
+    const owned = originalSources.data.filter((domain) => domain.owned.has(id));
+    const ordinary = [...indexes.entries()].filter(([scope, index]) => !scope.startsWith("before-origin:") && index.chunks.has(id)).map(([scope]) => scope);
+    // A bare ID cannot choose between distinct owned historical source files.
+    // Context-only PRD/peer chunks in a slice never compete with a real active
+    // source; only the origin's exact complete file is eligible as an entry.
+    if (owned.length > 1 || (owned.length > 0 && ordinary.length > 0)) return { id, scopes: [] };
+    return { id, scopes: owned.length === 1 ? [owned[0]!.scope] : ordinary };
+  });
+  if (explicitSeeds === undefined) for (const seed of seedPlan) {
+    if (seed.scopes.length === 0 && originalSources.data.some((domain) => domain.owned.has(seed.id))) {
+      return issueFailure("SOURCE_INVALID", `Changed chunk ${seed.id} has ambiguous owned original source scopes.`, { field: "input.changed", chunk: seed.id });
+    }
+  }
   const plannedIds = new Set(seedPlan.map((seed) => seed.id));
-  for (const id of parsed.data.changed) {
+  for (const id of input.changed) {
     if (!plannedIds.has(id)) {
       return issueFailure("SOURCE_MISSING", `Changed chunk ${id} has no selected source scope.`, {
         field: "input.changed",
@@ -754,7 +911,7 @@ function traceImpactWithSeeds(
       found = true;
       changedSeeds.add(scopeNodeKey(scope, seed.id));
       for (const origin of findOrigins(index, seed.id)) {
-        enqueue(scope, seed.id, origin, DOWNWARD_CAPABILITY, null, false);
+        enqueue(scope, seed.id, origin, DOWNWARD_CAPABILITY, null, seed.automatic === true, seed.automatic === true);
       }
     }
     if (!found) {
@@ -797,7 +954,7 @@ function traceImpactWithSeeds(
     }
   }
 
-  for (const changed of parsed.data.changedEdges) {
+  for (const changed of input.changedEdges) {
     const { view, edge } = changed;
     const scope: ScopeName = view === "before" ? "before-active" : "current-active";
     const index = indexes.get(scope)!;
@@ -998,7 +1155,8 @@ function traceImpactWithSeeds(
 }
 
 export function traceImpact(input: ImpactInput): Protocol.Result<TracedImpact> {
-  return traceImpactWithSeeds(input);
+  const parsed = parseTraceInput(input);
+  return parsed.ok ? traceImpactWithSeeds(parsed.data) : parsed;
 }
 
 function matchingSource(
@@ -1038,6 +1196,7 @@ function validateDecisions(
   before: Specs.Snapshot,
   after: Specs.Snapshot,
   changes: Specs.ChangeSet,
+  selectedOrigin?: OriginDomain,
 ): Protocol.Result<DecisionResolution[]> {
   const beforeChunks = new Map(before.chunks.map((chunk) => [chunk.id, chunk]));
   const afterChunks = new Map(after.chunks.map((chunk) => [chunk.id, chunk]));
@@ -1087,11 +1246,24 @@ function validateDecisions(
       decision.id,
       decision.before,
     );
-    if (activeSource === null && migrationSource === null) {
+    const originSource = selectedOrigin?.owned.has(decision.id) === true
+      ? matchingSource(selectedOrigin.slice.chunks, selectedOrigin.slice.documents, decision.id, decision.before) : null;
+    if (activeSource === null && migrationSource === null && originSource === null) {
       return issueFailure("STALE_INPUT", `Decision source for ${decision.id} is stale.`, {
         field: "input.changes.decisions.before",
         chunk: decision.id,
       });
+    }
+    if (originSource !== null) {
+      const next = afterChunks.get(decision.id);
+      if ((decision.action === "delete" && next !== undefined)
+        || (decision.action === "modify" && next?.content !== decision.content)
+        || (decision.action === "keep" && (next === undefined || !samePreservedChunk(next, originSource)))) {
+        return issueFailure("STALE_INPUT", `Original source decision ${decision.id} does not match the actual current result.`, { field: "input.changes.decisions", chunk: decision.id });
+      }
+      resolutions.push({ id: decision.id, action: decision.action, active: false, migration: false,
+        applyToActive: decision.action !== "delete", originScope: selectedOrigin!.scope });
+      continue;
     }
     if (migrationSource !== null && (
       afterMigration === undefined
@@ -1180,6 +1352,11 @@ function querySeeds(
   };
   const afterIds = new Set(after.chunks.map((chunk) => chunk.id));
   for (const decision of decisions) {
+    if (decision.originScope !== undefined) {
+      add(decision.id, decision.originScope);
+      if (decision.applyToActive && afterIds.has(decision.id)) add(decision.id, "current-active");
+      continue;
+    }
     if (decision.action === "keep") continue;
     if (decision.action === "add") {
       add(decision.id, "current-active");
@@ -1197,7 +1374,7 @@ function querySeeds(
     }
   }
   for (const node of changes.graph.nodes.set) add(node.id, "current-active");
-  for (const id of changes.graph.nodes.remove) add(id, "before-active");
+  for (const id of changes.graph.nodes.remove) add(id, decisions.find((decision) => decision.id === id)?.originScope ?? "before-active");
   for (const binding of changes.graph.artifactBindings.set) add(binding.owner, "current-active");
   for (const owner of changes.graph.artifactBindings.removeOwners) add(owner, "before-active");
   const beforeCoverage = new Map(before.testCoverage.map((coverage) => [coverage.test, coverage]));
@@ -1324,6 +1501,113 @@ function queryMigrationBridges(
     compareFields([left.source, left.target], [right.source, right.target]));
 }
 
+function validateOriginTransition(before: Specs.Snapshot, after: Specs.Snapshot, changes: Specs.ChangeSet,
+  domain: OriginDomain | undefined): Protocol.Result<null> {
+  if (changes.continuation === undefined || domain === undefined) return success(null);
+  const input = changes.continuation;
+  for (const id of domain.owned) {
+    const matches = changes.decisions.filter((decision) => decision.id === id);
+    const decision = matches[0];
+    if (matches.length !== 1 || decision === undefined || decision.action === "add"
+      || matchingSource(domain.slice.chunks, domain.slice.documents, id, decision.before) === null
+      || (input.action === "retain" && decision.action !== "keep") || (input.action === "delete" && decision.action !== "delete")) {
+      return issueFailure("STALE_INPUT", `Origin ${domain.origin.id} requires the complete exact original file decision for ${id}.`, { chunk: id, field: "input.changes.decisions" });
+    }
+  }
+  const remaining = after.continuation?.origins.find((origin) => origin.id === domain.origin.id);
+  const resolution = after.continuation?.resolutions.find((item) => item.originId === domain.origin.id);
+  if (input.action === "delete" && domain.origin.layer === "tdd") {
+    const decisionSha256 = continuationHash({ domain: "ait-origin-resolution/1", originId: input.originId, action: "delete", targetRoots: [],
+      decisions: changes.decisions, graph: continuationChangeProjection(changes).graph });
+    if (remaining === undefined || strictCanonical(remaining) !== strictCanonical(domain.origin)
+      || resolution?.decisionSha256 !== decisionSha256) return issueFailure("STALE_INPUT", "Original TDD delete does not match its exact current selected resolution.", { field: "input.after.continuation" });
+  } else if (remaining !== undefined || resolution !== undefined) return issueFailure("STALE_INPUT", "Consumed origin or old delete selection remains in the current projection.", { field: "input.after.continuation" });
+  if (input.action === "retain") {
+    const original = domain.slice.documents.find((document) => document.file === domain.origin.file)!;
+    const current = after.documents.find((document) => document.file === domain.origin.file);
+    if (current?.content !== original.content || current.sha256 !== original.sha256) return issueFailure("STALE_INPUT", "Retain does not restore the complete original raw file.", { field: "input.after.documents" });
+  }
+  if (input.action !== "delete" && domain.origin.layer === "tdd") {
+    const original = domain.slice.artifacts.find((binding) => binding.owner === domain.origin.root && binding.tdd === domain.origin.file);
+    const decisionIds = new Set(changes.decisions.filter((decision) => domain.owned.has(decision.id) || decision.action === "add").map((decision) => decision.id));
+    const targetBindings = after.artifacts.filter((binding) => decisionIds.has(binding.owner));
+    if (original === undefined || targetBindings.length !== 1 || targetBindings[0]!.target !== original.target) {
+      return issueFailure("STALE_INPUT", "Origin TDD reentry does not preserve its exact original artifact target.", { field: "input.after.artifacts" });
+    }
+  }
+  return success(null);
+}
+
+function automaticOriginSeeds(before: Specs.Snapshot, after: Specs.Snapshot, domains: readonly OriginDomain[]): ScopedSeed[] {
+  const seeds = new Map<string, Set<ScopeName>>();
+  const add = (id: string, scope: ScopeName): void => {
+    const chunk = scope === "before-active" ? before.chunks.find((item) => item.id === id)
+      : scope === "current-active" ? after.chunks.find((item) => item.id === id) : undefined;
+    if (chunk === undefined && !scope.startsWith("before-origin:")) return;
+    const scopes = seeds.get(id) ?? new Set<ScopeName>(); scopes.add(scope); seeds.set(id, scopes);
+  };
+  const diff = <T>(old: readonly T[], current: readonly T[], key: (item: T) => string,
+    projection: (item: T) => string, ids: (item: T) => string[]): void => {
+    const left = new Map(old.map((item) => [key(item), item])), right = new Map(current.map((item) => [key(item), item]));
+    for (const identity of new Set([...left.keys(), ...right.keys()])) {
+      const previous = left.get(identity), next = right.get(identity);
+      if (previous !== undefined && next !== undefined && projection(previous) === projection(next)) continue;
+      if (previous !== undefined) for (const id of ids(previous)) add(id, "before-active");
+      if (next !== undefined) for (const id of ids(next)) add(id, "current-active");
+    }
+  };
+  diff(before.chunks, after.chunks, (chunk) => chunk.id, (chunk) => strictCanonical({ id: chunk.id, file: chunk.file,
+    content: chunk.content, layer: chunk.layer, role: chunk.role, containingChunk: chunk.containingChunk }), (chunk) => [chunk.id]);
+  diff(before.artifacts, after.artifacts, (binding) => binding.owner, strictCanonical, (binding) => [binding.owner]);
+  // TEST owner is the actual changed contract. Only added/removed members enter
+  // as independent seeds; a full set must not re-seed unchanged siblings.
+  const oldCoverage = new Map(before.testCoverage.map((item) => [item.test, item]));
+  const newCoverage = new Map(after.testCoverage.map((item) => [item.test, item]));
+  const coverageValue = (item: Specs.TestCoverage): string => strictCanonical({ ...item,
+    subjects: [...item.subjects].sort(compareText), childTests: [...item.childTests].sort(compareText), unitTargets: [...item.unitTargets].sort(compareText),
+    testTdds: [...item.testTdds].sort(compareText), requiredRuns: [...item.requiredRuns].sort((a, b) => compareText(a.id, b.id)) });
+  for (const test of new Set([...oldCoverage.keys(), ...newCoverage.keys()])) {
+    const previous = oldCoverage.get(test), next = newCoverage.get(test);
+    if (previous !== undefined && next !== undefined && coverageValue(previous) === coverageValue(next)) continue;
+    if (previous !== undefined) add(test, "before-active");
+    if (next !== undefined) add(test, "current-active");
+    for (const field of ["subjects", "childTests", "unitTargets"] as const) {
+      for (const id of previous?.[field] ?? []) if (!next?.[field].includes(id)) add(id, "before-active");
+      for (const id of next?.[field] ?? []) if (!previous?.[field].includes(id)) add(id, "current-active");
+    }
+    for (const [record, scope] of [[previous, "before-active"], [next, "current-active"]] as const) {
+      for (const run of record?.requiredRuns ?? []) if (run.scenario !== null) add(run.scenario, scope);
+      for (const file of record?.testTdds ?? []) for (const chunk of (scope === "before-active" ? before : after).chunks) {
+        if (chunk.file === file && (chunk.role === "root" || chunk.role === "test")) add(chunk.id, scope);
+      }
+    }
+  }
+  diff(before.interfaceExports, after.interfaceExports, (item) => `${item.boundary}\0${item.symbol}`, strictCanonical,
+    (item) => [item.boundary, item.definition, item.implementation]);
+  diff(before.dependencyUses, after.dependencyUses, (item) => `${item.consumer}\0${item.provider}`, strictCanonical,
+    (item) => [item.consumer, item.boundaryConsumer]);
+  for (const domain of domains) {
+    const old = before.continuation?.origins.find((origin) => origin.id === domain.origin.id);
+    const current = after.continuation?.origins.find((origin) => origin.id === domain.origin.id);
+    const oldResolution = before.continuation?.resolutions.find((item) => item.originId === domain.origin.id);
+    const nextResolution = after.continuation?.resolutions.find((item) => item.originId === domain.origin.id);
+    if (strictCanonical(old) !== strictCanonical(current) || strictCanonical(oldResolution) !== strictCanonical(nextResolution)) {
+      for (const id of domain.owned) add(id, domain.scope);
+    }
+  }
+  return [...seeds].map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText), automatic: true as const }));
+}
+
+function mergeSeeds(...groups: readonly ScopedSeed[][]): ScopedSeed[] {
+  const result = new Map<string, Set<ScopeName>>();
+  const automatic = new Set<string>();
+  for (const group of groups) for (const seed of group) {
+    const scopes = result.get(seed.id) ?? new Set<ScopeName>(); for (const scope of seed.scopes) scopes.add(scope); result.set(seed.id, scopes);
+    if (seed.automatic === true) automatic.add(seed.id);
+  }
+  return [...result].map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText), ...(automatic.has(id) ? { automatic: true as const } : {}) })).sort((a, b) => compareText(a.id, b.id));
+}
+
 function reasonText(reason: TraceReason): string {
   return JSON.stringify({
     origin: reason.origin,
@@ -1354,11 +1638,27 @@ export function queryImpact(input: QueryImpactInput): Protocol.Result<Impact> {
       { field: "input.after" },
     );
   }
-  const decisions = validateDecisions(before.data, after.data, changes.data);
+  const continuation = before.data.continuation !== undefined || after.data.continuation !== undefined || changes.data.continuation !== undefined;
+  const domains = continuation ? originDomains(before.data, after.data, changes.data) : success<OriginDomain[]>([]);
+  if (!domains.ok) return domains;
+  const selectedOrigin = domains.data.find((domain) => domain.origin.id === changes.data.continuation?.originId);
+  const transition = validateOriginTransition(before.data, after.data, changes.data, selectedOrigin);
+  if (!transition.ok) return transition;
+  const decisions = validateDecisions(before.data, after.data, changes.data, selectedOrigin);
   if (!decisions.ok) return decisions;
   const seeds = querySeeds(before.data, after.data, changes.data, decisions.data);
   if (!seeds.ok) return seeds;
+  if (continuation) seeds.data = mergeSeeds(seeds.data, automaticOriginSeeds(before.data, after.data, domains.data));
   const migrationBridges = queryMigrationBridges(after.data, changes.data, decisions.data);
+  const oldEdges = new Set(before.data.edges.map(edgeKey)), newEdges = new Set(after.data.edges.map(edgeKey));
+  if (continuation) {
+    for (const edge of changes.data.graph.remove) if (!oldEdges.has(edgeKey(edge)) || newEdges.has(edgeKey(edge))) {
+      return issueFailure("STALE_INPUT", "Explicit removed edge is not a real active-domain removal.", { chunk: edge.src, field: "input.changes.graph.remove" });
+    }
+    for (const edge of changes.data.graph.add) if (oldEdges.has(edgeKey(edge)) || !newEdges.has(edgeKey(edge))) {
+      return issueFailure("STALE_INPUT", "Explicit added edge is not a real active-domain addition.", { chunk: edge.src, field: "input.changes.graph.add" });
+    }
+  }
 
   const traced = traceImpactWithSeeds(
     {
@@ -1366,12 +1666,13 @@ export function queryImpact(input: QueryImpactInput): Protocol.Result<Impact> {
       current: after.data,
       changed: seeds.data.map((seed) => seed.id),
       changedEdges: [
-        ...changes.data.graph.remove.map((edge) => ({ view: "before" as const, edge })),
-        ...changes.data.graph.add.map((edge) => ({ view: "current" as const, edge })),
+        ...(continuation ? before.data.edges.filter((edge) => !newEdges.has(edgeKey(edge))) : changes.data.graph.remove).map((edge) => ({ view: "before" as const, edge })),
+        ...(continuation ? after.data.edges.filter((edge) => !oldEdges.has(edgeKey(edge))) : changes.data.graph.add).map((edge) => ({ view: "current" as const, edge })),
       ],
     },
     seeds.data,
     migrationBridges,
+    domains.data,
   );
   if (!traced.ok) return traced;
   if (traced.data.issues.length > 0) {
@@ -1400,6 +1701,7 @@ export function queryImpact(input: QueryImpactInput): Protocol.Result<Impact> {
   const beforeEdgeResult = canonicalEdges([
     ...before.data.edges,
     ...(includeMigrationEdges ? before.data.migration?.sourceEdges ?? [] : []),
+    ...domains.data.filter((domain) => seeds.data.some((seed) => seed.scopes.includes(domain.scope))).flatMap((domain) => domain.slice.edges),
   ]);
   const afterEdgeResult = canonicalEdges(after.data.edges);
   const projection = {

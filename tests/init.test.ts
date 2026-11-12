@@ -1,39 +1,51 @@
-// [TDD]-init_tests — init 域制品（initProject）的集成验收。
-// 覆盖 [FSD]-ait-core-init:TEST 第 1~4 条全部断言点：
-//   1. 空目录 init 全就位（骨架/空基线/docs git 仓/首文档/derives 边）
-//   2. 重跑幂等（既有内容字节不变，status=existing，skipped 记录已存在项）
-//   3. .gitignore 规则齐备（宿主隔离 + docs 仓内快照/.ait/机器字段）
-//   4. 宿主非 git 仓时 init 正常完成并标注跳过（不报错）
-// 附白板推进冒烟：init 后无需手工建目录即可 version create→prd 写入→merge。
+// [TDD]-init_tests — 合法空基线、既有项目、幂等初始化与本机入口验收。
+// legacy 入口保留原根文档与 derives 行为；当前入口不造假 PRD/FSD。
+// 普通 inspect 只读文件与配置；已有 wrapper 保留、缺失补齐，显式 refresh 才替换。
+// 覆盖实际 wrapper、元数据字节、平台/UTF-8 路径及正常错误，并保留逐层规格流程。
 // 约束：每个用例在 os.tmpdir() 下从零 mkdtemp，用例间零共享；
 // 文件内容断言经规范化读取（换行不敏感）。
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 
 import type { CoreProgressEvent } from "../src/api/types.js";
 import {
   initProject,
   refreshWrapper,
   checkProject,
+  initializeProject,
+  inspectProject,
+  refreshProjectWrapper,
 } from "../src/init/init-manager.js";
+import { writeRepositories } from "../src/init/repository-config.js";
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { loadYaml } from "../src/foundation/yaml.js";
 import {
   BaselineIndexSchema,
   SpecGraphSchema,
+  type Specs,
 } from "../src/doc-model/schemas.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
 import { SpecGraphStore } from "../src/specgraph/graph-model.js";
 import { NewModelManager } from "../src/new-model/model-manager.js";
 import { VersionManager } from "../src/versioning/version-manager.js";
 import { versionMerge } from "../src/versioning/merge-engine.js";
+import type * as Protocol from "../src/protocol/types.js";
+import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
+import { openVersion } from "../src/versioning/version-manager.js";
+import { applyLayerDecision, confirmLayer, readPendingLayerImpacts, reviewLayer } from "../src/new-model/model-manager.js";
+import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
+import * as Git from "../src/git/runner.js";
 
 let tmpDirs: string[] = [];
+const retainedInitFixtures = new Set<string>();
+let initTimedOut = false;
+let nativeInitInProgress = false;
 
 function mkTmp(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-init-"));
@@ -41,8 +53,22 @@ function mkTmp(): string {
   return dir;
 }
 
-afterEach(() => {
+beforeEach(() => {
+  if (initTimedOut || nativeInitInProgress)
+    throw new Error("Prior initialization test timed out; its original fixture and environment remain preserved");
+});
+afterEach((context) => {
+  const result = context.task.result;
+  const timedOut = result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (result?.state === "fail" || timedOut) {
+    if (timedOut) initTimedOut = true;
+    for (const dir of tmpDirs) retainedInitFixtures.add(dir);
+    console.error(JSON.stringify({ initTest: context.task.name, timedOut,
+      errors: result?.errors?.map((error) => error.message) ?? [], retainedInitFixtures: [...retainedInitFixtures] }));
+  }
+  if (initTimedOut) return;
   for (const dir of tmpDirs) {
+    if (retainedInitFixtures.has(dir)) continue;
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch (err) {
@@ -242,7 +268,7 @@ describe("幂等重跑", () => {
 // :TEST 第 3 条 — gitignore 规则
 // ---------------------------------------------------------------------------
 
-describe("gitignore 规则", () => {
+describe("unit_host_gitignore | legacy initialization compatibility", () => {
   it("宿主 .gitignore 含 project-docs/；docs 仓内忽略 snapshots/.ait/机器字段（:TEST 第 3 条）", () => {
     const base = mkTmp();
     // 宿主为 git 仓：触发宿主 .gitignore 追加
@@ -720,6 +746,11 @@ describe("wrapper", () => {
       }
       fs.writeFileSync(current, broken, "utf-8");
       const before = snapshotTree(base);
+      const repeated = initProject(base, { name: "demo" });
+      expect(repeated.createdFiles).toEqual([]);
+      expect(repeated.skipped).toContain(CURRENT_REL);
+      expect(fs.readFileSync(current, "utf-8")).toBe(broken);
+      expect(snapshotTree(base)).toEqual(before);
       expect(checkProject(base)).toEqual({ ok: false, missing: [CURRENT_REL] });
       const checked = initProject(base, { name: "demo", check: true });
       expect(checked.createdFiles).toEqual([]);
@@ -833,6 +864,353 @@ describe("wrapper", () => {
 // ---------------------------------------------------------------------------
 
 const REPO_PROJECT_DOCS = path.join(REPO_ROOT, "project-docs");
+
+function initData<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
+  return result.data;
+}
+async function withNativeInit<T>(work: (input: { base: string; cwd: string; home: string; project: Protocol.ProjectContext;
+  entrypoint: { nodePath: string; binPath: string } }) => Promise<T>): Promise<T> {
+  if (initTimedOut || nativeInitInProgress)
+    throw new Error("Prior initialization fixture is still active; its original environment cannot be replaced");
+  const base = mkTmp(), home = path.join(base, "private-home"), cwd = path.join(base, "项目 空格 initialized");
+  fs.mkdirSync(home); fs.mkdirSync(cwd);
+  const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
+  const changes: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
+    GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    GIT_AUTHOR_NAME: "isolated-init", GIT_AUTHOR_EMAIL: "init@example.invalid", GIT_COMMITTER_NAME: "isolated-init", GIT_COMMITTER_EMAIL: "init@example.invalid" };
+  const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"];
+  const previous = new Map([...Object.keys(changes), ...cleared].map((key) => [key, process.env[key]]));
+  const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
+  const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(home); syncBuiltinESMExports();
+  Object.assign(process.env, changes); for (const key of cleared) delete process.env[key];
+  nativeInitInProgress = true;
+  try { return await work({ base, cwd, home, project, entrypoint: { nodePath: process.execPath, binPath: expectedBin() } }); }
+  catch (error) {
+    for (const dir of tmpDirs) retainedInitFixtures.add(dir);
+    console.error(JSON.stringify({ initFixture: base, home, cwd, retainedInitFixtures: [...retainedInitFixtures],
+      error: error instanceof Error ? error.message : String(error) })); throw error;
+  }
+  finally {
+    if (initTimedOut) {
+      for (const dir of tmpDirs) retainedInitFixtures.add(dir);
+      console.error(JSON.stringify({ initFixtureSettledAfterTimeout: true, base, home, cwd,
+        retainedInitFixtures: [...retainedInitFixtures] }));
+    } else {
+      homeSpy.mockRestore(); syncBuiltinESMExports();
+      for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      nativeInitInProgress = false;
+    }
+  }
+}
+describe("quality_init_tests", () => {
+  it("owns fresh outside paths and a private Git HOME, rejecting unknown input before file writes", async () => {
+    await withNativeInit(async ({ base, cwd, home, project, entrypoint }) => {
+      const relativeBase = path.relative(REPO_ROOT, base);
+      expect(path.isAbsolute(relativeBase) || relativeBase === ".." || relativeBase.startsWith(".." + path.sep)).toBe(true);
+      expect(os.homedir()).toBe(home); expect(process.env.GIT_CONFIG_GLOBAL).toBe(path.join(home, "gitconfig"));
+      const before = snapshotTree(base);
+      const rejected = await initializeProject({ cwd, entrypoint, force: true } as Parameters<typeof initializeProject>[0]);
+      expect(rejected).toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      expect(fs.existsSync(project.docsRoot)).toBe(false); expect(snapshotTree(base)).toEqual(before);
+    });
+  });
+});
+
+describe("unit_root_resolve", () => {
+  it("retains exact four paths, absence, malformed skeleton and internal-cwd distinctions without upward search or writes", async () => {
+    await withNativeInit(async ({ cwd, project }) => {
+      expect(() => resolveProjectRoot(cwd)).toThrowError(expect.objectContaining({ code: "NOT_AT_PROJECT_ROOT" }));
+      fs.mkdirSync(project.docsRoot, { recursive: true });
+      expect(() => resolveProjectRoot(cwd)).toThrowError(expect.objectContaining({ code: "PROJECT_DOCS_MALFORMED" }));
+      fs.mkdirSync(project.metaRoot);
+      const child = path.join(cwd, "nested"); fs.mkdirSync(child);
+      const before = snapshotTree(cwd), actual = resolveProjectRoot(cwd);
+      expect(actual).toEqual({ cwd, root: path.join(cwd, "project-docs"), docs: project.docsRoot, meta: project.metaRoot });
+      expect(Object.values(actual).every(path.isAbsolute)).toBe(true); expect(resolveProjectRoot(cwd)).toEqual(actual);
+      for (const inside of [actual.root, actual.docs, actual.meta]) expect(() => resolveProjectRoot(inside))
+        .toThrowError(expect.objectContaining({ code: "CWD_INSIDE_PROJECT_DOCS" }));
+      expect(() => resolveProjectRoot(child)).toThrowError(expect.objectContaining({ code: "NOT_AT_PROJECT_ROOT" }));
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("reports an actual lstat permission refusal without changing the project", async () => {
+    await withNativeInit(async ({ cwd, project }) => {
+      fs.mkdirSync(project.docsRoot, { recursive: true }); fs.mkdirSync(project.metaRoot);
+      const before = snapshotTree(cwd), mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+      const original = mutableFs.lstatSync;
+      const spy = vi.spyOn(mutableFs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: unknown) => {
+        if (path.resolve(String(file)) === path.resolve(project.docsRoot)) throw Object.assign(new Error("controlled actual lstat denial"), { code: "EACCES" });
+        return Reflect.apply(original, mutableFs, options === undefined ? [file] : [file, options]);
+      }) as typeof fs.lstatSync);
+      syncBuiltinESMExports();
+      try {
+        expect(() => resolveProjectRoot(cwd)).toThrowError(expect.objectContaining({ code: "READ_FAILED", file: project.docsRoot }));
+      } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+});
+
+describe("unit_init_manager", () => {
+  it("initializes an actual empty profile and repeats without fake PRD/FSD, new commits or byte changes", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      const first = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "new baseline initialization");
+      expect(first).toMatchObject({ context: project, projectModel: "spec-evolution/1", specificationState: "empty" });
+      const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty baseline");
+      expect(baseline.chunks).toEqual([]); expect(baseline.edges).toEqual([]); expect(baseline.artifacts).toEqual([]);
+      expect([...hashTree(project.docsRoot).keys()].some((file) => /\[(?:PRD|FSD)\]-/.test(file))).toBe(false);
+      expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false); expect(fs.existsSync(path.join(cwd, ".gitignore"))).toBe(false);
+      const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim(), before = snapshotTree(cwd);
+      expect(path.resolve(gitAt(docs, ["rev-parse", "--show-toplevel"]).trim())).toBe(path.resolve(docs));
+      const second = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "ordinary initialized project repeat");
+      expect(second.created).toEqual([]); expect(second.context).toEqual(project);
+      expect(second.skipped).toEqual(expect.arrayContaining([
+        "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml",
+        "project-docs/.gitignore", "project-docs/.git", CURRENT_REL,
+      ]));
+      expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head); expect(snapshotTree(cwd)).toEqual(before);
+      expect(initData(await inspectProject({ cwd, entrypoint }), "read actual ready empty project")).toMatchObject({ ready: true, initialized: true,
+        projectModel: "spec-evolution/1", specificationState: "empty" });
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("inspects uninitialized and ready projects from files and shared repository configuration without Git or writes", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      const blankBefore = snapshotTree(cwd);
+      const blank = initData(await inspectProject({ cwd }), "uninitialized project inspection");
+      expect(blank).toEqual({ cwd, ready: false, initialized: false, context: null,
+        repositories: null, issues: [], projectModel: null, specificationState: "uninitialized" });
+      expect(snapshotTree(cwd)).toEqual(blankBefore);
+
+      initData(await initializeProject({ cwd, entrypoint }), "empty initialization with default name");
+      const repositories = {
+        hostUrl: "https://example.invalid/team/source.git", docsUrl: "https://example.invalid/team/specs.git",
+        hostBranch: "code-main", docsBranch: "spec-main",
+      };
+      initData(await writeRepositories({ project, value: repositories }), "shared repository configuration");
+      const before = snapshotTree(cwd);
+      const git = vi.spyOn(Git, "runGit").mockRejectedValue(new Error("Project inspection must only read files"));
+      const gitSync = vi.spyOn(Git, "runGitSync").mockImplementation(() => { throw new Error("Project inspection must only read files"); });
+      try {
+        for (const input of [{ cwd }, { cwd, entrypoint }]) {
+          const inspected = initData(await inspectProject(input), "file-only ready project inspection");
+          expect(inspected).toEqual({ cwd, ready: true, initialized: true, context: project,
+            repositories, issues: [], projectModel: "spec-evolution/1", specificationState: "empty" });
+          expect(inspected).not.toHaveProperty("host");
+          expect(inspected).not.toHaveProperty("docs");
+        }
+        expect(git).not.toHaveBeenCalled();
+        expect(gitSync).not.toHaveBeenCalled();
+      } finally {
+        git.mockRestore();
+        gitSync.mockRestore();
+      }
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("retains an existing populated legacy project and its metadata without rebuilding history", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initProject(cwd, { name: "existing_demo" });
+      const before = snapshotTree(cwd);
+      const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim();
+      const result = initData(await initializeProject({ cwd, name: "different_name", entrypoint }), "existing populated initialization");
+      expect(result).toMatchObject({ context: project, created: [], wrapper: currentWrapperPath(cwd),
+        projectModel: "legacy-v019", specificationState: "populated" });
+      const inspected = initData(await inspectProject({ cwd, entrypoint }), "existing populated project inspection");
+      expect(inspected).toMatchObject({ ready: true, initialized: true, context: project,
+        projectModel: "legacy-v019", specificationState: "populated", issues: [] });
+      expect(snapshotTree(cwd)).toEqual(before);
+      expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head);
+      expect(fs.existsSync(path.join(project.docsRoot, "prd", "[PRD]-different_name.md"))).toBe(false);
+    });
+  });
+
+  it("fills a missing local wrapper during ordinary init while preserving all specifications and metadata", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before missing wrapper");
+      const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
+      fs.rmSync(wrapper);
+      const before = hashTree(cwd);
+      const inspected = initData(await inspectProject({ cwd, entrypoint }), "missing local wrapper inspection");
+      expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "empty",
+        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      const result = initData(await initializeProject({ cwd, entrypoint }), "ordinary init fills missing wrapper");
+      expect(result.created).toEqual([CURRENT_REL]);
+      expect(fs.readFileSync(wrapper)).toEqual(original);
+      const after = hashTree(cwd); after.delete(CURRENT_REL);
+      expect(after).toEqual(before);
+      expect(hashTree(project.docsRoot).size).toBe(0);
+      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
+    });
+  });
+
+  it("preserves a valid existing Node wrapper until an explicit refresh replaces only that file", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before explicit wrapper replacement");
+      const alternateBin = path.join(cwd, "另一个 包入口.js");
+      fs.copyFileSync(entrypoint.binPath, alternateBin);
+      const alternateEntrypoint = { nodePath: entrypoint.nodePath, binPath: alternateBin };
+      initData(await refreshProjectWrapper({ cwd, entrypoint: alternateEntrypoint }), "explicit alternate Node wrapper");
+      const wrapper = currentWrapperPath(cwd), alternateBytes = fs.readFileSync(wrapper), before = snapshotTree(cwd);
+
+      const repeated = initData(await initializeProject({ cwd, entrypoint }), "ordinary init preserves valid local entrypoint");
+      expect(repeated.created).toEqual([]);
+      expect(repeated.skipped).toContain(CURRENT_REL);
+      expect(fs.readFileSync(wrapper)).toEqual(alternateBytes);
+      expect(snapshotTree(cwd)).toEqual(before);
+      expect(initData(await inspectProject({ cwd }), "inspect stored Node target").ready).toBe(true);
+      expect(initData(await inspectProject({ cwd, entrypoint }), "inspect requested Node target")).toMatchObject({ ready: false,
+        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+
+      const unchanged = hashTree(cwd); unchanged.delete(CURRENT_REL);
+      const refreshed = initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Node wrapper refresh");
+      expect(refreshed).toMatchObject({ created: [CURRENT_REL], wrapper, projectModel: "spec-evolution/1", specificationState: "empty" });
+      expect(fs.readFileSync(wrapper)).not.toEqual(alternateBytes);
+      const after = hashTree(cwd); after.delete(CURRENT_REL);
+      expect(after).toEqual(unchanged);
+      expect(initData(await inspectProject({ cwd, entrypoint }), "refreshed local entrypoint").ready).toBe(true);
+    });
+  });
+
+  it("rejects an old Python wrapper without executing or replacing it, then accepts an explicit refresh", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before old wrapper check");
+      const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
+      const python = IS_WINDOWS ? '@echo off\r\npython "old-ait.py" %*\r\n' : '#!/bin/sh\nexec python "old-ait.py" "$@"\n';
+      fs.writeFileSync(wrapper, python, "utf8");
+      const before = snapshotTree(cwd);
+      expect(initData(await inspectProject({ cwd }), "old Python wrapper inspection")).toMatchObject({ ready: false,
+        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      expect(await initializeProject({ cwd, entrypoint })).toMatchObject({ ok: false, code: "PROJECT_NOT_READY",
+        details: { effect: "none", issues: [expect.objectContaining({ file: wrapper })] } });
+      expect(snapshotTree(cwd)).toEqual(before);
+      initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Python-to-Node wrapper replacement");
+      expect(fs.readFileSync(wrapper)).toEqual(original);
+      expect(initData(await inspectProject({ cwd, entrypoint }), "current Node wrapper inspection").ready).toBe(true);
+    });
+  });
+
+  it("reports invalid baseline content and rejects repeated init without changing the damaged sources", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before invalid baseline check");
+      const graph = path.join(project.metaRoot, "specgraph.yaml");
+      fs.writeFileSync(graph, "specs: [broken\n", "utf8");
+      const before = snapshotTree(cwd);
+      const inspected = initData(await inspectProject({ cwd, entrypoint }), "invalid baseline inspection");
+      expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "invalid" });
+      expect(inspected.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ severity: "block", file: expect.stringContaining("specgraph.yaml") }),
+      ]));
+      expect(await initializeProject({ cwd, entrypoint })).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("rejects invalid cwd and an unavailable entrypoint before writing a project", async () => {
+    await withNativeInit(async ({ cwd, entrypoint }) => {
+      const before = snapshotTree(cwd);
+      expect(await initializeProject({ cwd: "relative-project", entrypoint })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
+      const missing = path.join(cwd, "missing Node.exe");
+      const rejected = await initializeProject({ cwd, entrypoint: { nodePath: missing, binPath: entrypoint.binPath } });
+      expect(rejected).toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none",
+        issues: [expect.objectContaining({ code: "SOURCE_MISSING", file: missing })] } });
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("reports the actual documentation Git failure and retains the files already created", async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      const owned = path.join(cwd, "user-note.txt"), bytes = Buffer.from("用户文件\r\n", "utf8");
+      fs.writeFileSync(owned, bytes);
+      const git = vi.spyOn(Git, "runGit").mockResolvedValue({ status: 128, signal: null,
+        stdout: "", stderr: "fatal: cannot initialize documentation repository: Permission denied\n" });
+      try {
+        const failed = await initializeProject({ cwd, entrypoint });
+        const message = "Documentation repository initialization failed: fatal: cannot initialize documentation repository: Permission denied";
+        expect(failed).toEqual({ ok: false, code: "GIT_FAILED", error: message,
+          details: { issues: [{ code: "GIT_FAILED", message, severity: "block", file: path.dirname(project.docsRoot) }],
+            retryable: false, effect: "partial" } });
+        expect(git).toHaveBeenCalledTimes(1);
+        expect(git.mock.calls[0]?.[0]).toBe(path.dirname(project.docsRoot));
+        expect(git.mock.calls[0]?.[1]).toEqual(["init", "--template=", "--initial-branch=main", "."]);
+        expect(fs.readFileSync(owned)).toEqual(bytes);
+        expect(fs.existsSync(path.join(project.metaRoot, "chunks-index.yaml"))).toBe(true);
+        expect(fs.existsSync(path.join(project.metaRoot, "specgraph.yaml"))).toBe(true);
+        expect(fs.existsSync(currentWrapperPath(cwd))).toBe(true);
+        expect(fs.existsSync(path.join(cwd, "project-docs", ".git"))).toBe(false);
+      } finally { git.mockRestore(); }
+    });
+  });
+});
+
+describe("unit_host_gitignore | actual policy and repeated native initialization", () => {
+  it("isolates the docs repository and root tarballs while retaining nested files, source ownership and original bytes", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      gitAt(cwd, ["init", "--quiet", "--template=", "--initial-branch=main"]);
+      const policyBytes = fs.readFileSync(path.join(REPO_ROOT, ".gitignore"));
+      const hostIgnore = path.join(cwd, ".gitignore");
+      fs.writeFileSync(hostIgnore, policyBytes);
+      const archive = Buffer.from([0x1f, 0x8b, 0x00, 0xff, 0x41, 0x49, 0x54]);
+      const archivePath = path.join(cwd, "existing-package.tgz");
+      fs.writeFileSync(archivePath, archive);
+      const ownedFiles = ["src/main.ts", "tests/main.test.ts", "README.md", "docs/reference.md",
+        "package.json", "tsconfig.json", "vitest.config.ts", "nested/ordinary.txt", "nested/package.tgz"];
+      for (const relative of ownedFiles) {
+        const absolute = path.join(cwd, relative);
+        fs.mkdirSync(path.dirname(absolute), { recursive: true });
+        fs.writeFileSync(absolute, `owned fixture ${relative}\r\n`);
+      }
+      const ownedBefore = new Map(ownedFiles.map((relative) => [relative, fs.readFileSync(path.join(cwd, relative))]));
+      const initialized = initData(await initializeProject({ cwd, name: "host_policy", entrypoint }), "native host ignore initialization");
+      expect(initialized.context).toEqual(project);
+      expect(fs.readFileSync(hostIgnore)).toEqual(policyBytes);
+      expect(fs.readFileSync(archivePath)).toEqual(archive);
+      const beforeRepeat = snapshotTree(cwd);
+      expect(initData(await initializeProject({ cwd, name: "host_policy", entrypoint }), "same host policy initialization repeat").created).toEqual([]);
+      expect(snapshotTree(cwd)).toEqual(beforeRepeat);
+      expect(fs.readFileSync(hostIgnore)).toEqual(policyBytes);
+      expect(fs.readFileSync(archivePath)).toEqual(archive);
+      for (const [relative, bytes] of ownedBefore) expect(fs.readFileSync(path.join(cwd, relative)), relative).toEqual(bytes);
+
+      const docs = path.dirname(project.docsRoot), note = "docs/fixture-note.txt";
+      fs.writeFileSync(path.join(docs, note), "independent documentation repository\r\n");
+      gitAt(docs, ["add", "--", note]);
+      expect(gitAt(docs, ["ls-files", "-z"]).split("\0")).toEqual(expect.arrayContaining([note, ".meta/profile.json"]));
+      const ignoredPaths = ["project-docs/docs/fixture-note.txt", "project-docs/.git/HEAD", "existing-package.tgz"];
+      const checked = spawnSync("git", ["check-ignore", "--no-index", "--", ...ignoredPaths, ...ownedFiles], {
+        cwd, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      });
+      expect(checked.error).toBeUndefined(); expect(checked.status, checked.stderr).toBe(0);
+      expect(checked.stdout.split(/\r?\n/).filter(Boolean).sort()).toEqual([...ignoredPaths].sort());
+      gitAt(cwd, ["add", "--", ".gitignore", ...ownedFiles]);
+      expect(gitAt(cwd, ["ls-files", "-z"]).split("\0").filter(Boolean).sort()).toEqual([".gitignore", ...ownedFiles].sort());
+      expect(fs.readFileSync(hostIgnore)).toEqual(policyBytes); expect(fs.readFileSync(archivePath)).toEqual(archive);
+    });
+  });
+});
+
+describe("module_init_init_tests", () => {
+  it("runs the actual wrapper, opens the empty version and begins full PRD discussion without adding template documents", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, name: "workflow_demo", entrypoint }), "actual init for independent module scenario");
+      const checked = runWrapper(cwd, ["init", "--check"], "project.init");
+      expect(checked).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
+      expect(initData(await openVersion({ project, version: "v1.0" }), "actual version creation").phase).toBe("empty");
+      const before = hashTree(cwd), head = gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim();
+      const context = initData(await reviewLayer({ project, layer: "prd", request: "完整讨论新产品需求，不能用初始化样板替代规格。",
+        scope: { kind: "prd", file: "prd/[PRD]-workflow_demo.md" } }), "real full PRD discussion");
+      expect(typeof context.contextToken).toBe("string"); expect(context.contextToken.length).toBeGreaterThan(0); expect(hashTree(cwd)).toEqual(before);
+      expect(initData(await initializeProject({ cwd, name: "workflow_demo", entrypoint }), "valid initialized project after legal version development").created).toEqual([]);
+      expect(hashTree(cwd)).toEqual(before); expect(gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim()).toBe(head);
+    });
+  });
+});
 
 /** AIT_CORPUS_DIRS（";" 分隔）→ 存在的 project-docs 目录列表；缺省为 ait-core 自身。 */
 function corpusProjectDocs(): { configured: string[]; existing: string[] } {
@@ -949,4 +1327,203 @@ describe("Python 仓库副本", () => {
       },
     );
   }
+});
+
+/** A fixed complete fixture contract, not another product planner. */
+function initializedModuleInterface(): string {
+  const rejected = (name: string, message: string, code: string) => JSON.stringify({ settled: "rejected", error: { name, message, code } });
+  return [
+    "#### identity(name)",
+    "| 项目 | 本接口契约 |", "| --- | --- |",
+    '| 入口与环境 | Node.js >=22 同步 ES module 命名导出 identity，制品 src/native-init.mjs。测试通过 import { identity } from "../src/native-init.mjs" 调用。无第三方依赖、初始化或释放；真实生成和回执完成后才能消费文件。 |',
+    '| 签名与类型 | export function identity(name: string): string; 唯一必填 JavaScript string 参数，成功同步返回 string；不是 Promise/信封。非法输入抛 TypeError，其 name/message/code 都是 string。没有隐藏依赖类型。 |',
+    '| 输入 | name 必填且无默认；undefined、null、number、boolean、array、object 均因 typeof name !== "string" 拒绝。空串合法，其他字符原样保留，不 trim、不解析URL/路径/凭据。所有字符串遵循相同规则。 |',
+    '| 结果 | identity("Ada") 精确返回 "Hello, Ada!"；一般成功等于 "Hello, " + name + "!"，空串返回 "Hello, !"。结果仅证明本次纯函数求值，不证明AIT生成、回执或整体验收完成。 |',
+    '| 非法输入 | 非string抛 TypeError，message="string required"、code="USAGE_ERROR"，例如identity(42)。非法输入不返回成功值。 |',
+    '| 状态边界 | 函数无可变状态；identity("")合法且返回"Hello, !"，不读取或改变AIT阶段。重复空串输入得到相同结果。 |',
+    '| 失败处理 | 调用identity(42)捕获完整TypeError后停止本次求值，不自动重试。下一次合法输入identity("Ada")是独立求值，返回"Hello, Ada!"，无后台任务。 |',
+    '| 状态顺序 | 先完成真实文件交付及回执，再import和调用；每次调用独立。成功后可作后续独立调用；抛错不会返回成功值，不推进AIT阶段。规格确认与验收仍由AIT实际owners完成。 |',
+    '| 副作用 | 不写文件、Git、图、配置或入参，不启动进程，不访问网络/凭据，不改变共享状态；成功和非法输入均无外部效果。 |',
+    '| 重复与并发 | 同参数同版本结果或错误相同；多个纯函数调用互不影响。没有callback、progress、cancel、timeout或重入写入。AIT同项目写调用仍由宿主串行await，不因纯函数可并发扩大权限。 |',
+    '| 版本与载体 | 本夹具版本v1.0固定上述结果。Node内存同步函数，无CLI/文件返回/自动兼容回退；制品缺失先停止，不能借旧文件伪造完成。 |',
+    '| 完整走查 | 先import真实模块；try identity("Ada")并比较精确字符串，调用identity("")检查空串边界，再try identity(42)并在catch检查error.name/message/code；失败停止本次调用，后续合法输入是独立求值。下方input JSON与expected JSON是可直接消费的具体场景。 |',
+    "| 场景 | input JSON | expected JSON | 后续 |", "| --- | --- | --- | --- |",
+    '| success | "Ada" | "Hello, Ada!" | 比较精确结果后继续独立调用。 |',
+    "| invalid_input | 42 | " + rejected("TypeError", "string required", "USAGE_ERROR") + " | 捕获并停止本次求值。 |",
+    '| state_boundary | "" | "Hello, !" | 无可变状态，继续独立调用。 |',
+    '| failure_recovery | 42 | ' + rejected("TypeError", "string required", "USAGE_ERROR") + ' | 停止本次错误求值；下一次独立调用identity("Ada")返回"Hello, Ada!"。 |',
+    '| compatibility | "Ada" | "Hello, Ada!" | 核对此版本，不改用另一版本。 |',
+  ].join("\n") + "\n";
+}
+
+function initializedModuleReview(context: Extract<ReturnType<typeof buildInterfaceReviewContext>, { ok: true }>["data"]): InterfaceReviewSubmission {
+  const criteria: Record<string, { rows: string[]; required: string[] }> = {
+    "D19.01": { rows: ["入口与环境"], required: ["Node.js >=22", "import { identity }", "无第三方依赖"] },
+    "D19.02": { rows: ["输入"], required: ["必填且无默认", "undefined", "空串合法"] },
+    "D19.03": { rows: ["签名与类型"], required: ["export function identity(name: string): string;", "TypeError", "隐藏依赖类型"] },
+    "D19.04": { rows: ["结果"], required: ["Hello, Ada!", "Hello, !", "不证明AIT"] },
+    "D19.05": { rows: ["非法输入", "状态边界", "失败处理"], required: ["USAGE_ERROR", "无可变状态", "TypeError"] },
+    "D19.06": { rows: ["状态顺序"], required: ["抛错不会返回成功值", "不推进AIT阶段", "实际owners"] },
+    "D19.07": { rows: ["副作用"], required: ["不写文件", "不启动进程", "无外部效果"] },
+    "D19.08": { rows: ["失败处理"], required: ["不自动重试", "下一次合法输入", "独立求值", "无后台任务"] },
+    "D19.09": { rows: ["完整走查"], required: ["先import真实模块", '"Ada"', 'identity("")', "identity(42)", "error.name/message/code"] },
+    "D19.10": { rows: ["重复与并发"], required: ["互不影响", "宿主串行await", "callback"] },
+    "D19.11": { rows: ["版本与载体"], required: ["v1.0", "Node内存同步函数", "无CLI/文件返回/自动兼容回退"] },
+    "D19.12": { rows: ["完整走查", "success", "invalid_input", "state_boundary", "failure_recovery", "compatibility"], required: ["input JSON", "expected JSON"] },
+  };
+  return { protocol: "interface-review/1", mutationId: "native-init-complete-interface-review", requestFingerprint: context.request_fingerprint,
+    reviewer: { kind: "model", identity: "independent-init-module-consumer" }, items: context.targets.map((target) => {
+      const source = context.sources.filter((item) => item.chunk_id === target.target_chunk && item.content.includes("export function identity"))
+        .sort((left, right) => left.content.length - right.content.length)[0];
+      if (source === undefined) throw new Error("Actual interface source missing for " + target.target_chunk);
+      expect(createHash("sha256").update(source.content).digest("hex")).toBe(source.hash);
+      const lines = source.content.split(/\r?\n/u), anchor = (label: string) => {
+        const line = lines.findIndex((value) => value.startsWith("| " + label + " |"));
+        if (line < 0) throw new Error("Actual interface row missing: " + label);
+        return { sourceId: source.source_id, startLine: line + 1, endLine: line + 1 };
+      };
+      return { targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+        checks: target.criteria.map((criterion) => {
+          const rule = criteria[criterion]; if (rule === undefined) throw new Error("Unknown required interface criterion: " + criterion);
+          const anchors = rule.rows.map(anchor), actual = anchors.map((item) => lines[item.startLine - 1]!).join("\n");
+          for (const required of rule.required) expect(actual).toContain(required);
+          return { criterion, verdict: "supported", rationale: "逐行核对identity接口的" + rule.rows.join("、") + "具体参数、结果和适用失败；以下锚点为本次实际来源。", anchors };
+        }), scenarios: target.required_scenario_kinds.map((kind, index) => {
+          const invalid = kind === "invalid_input" || kind === "failure_recovery";
+          const input = invalid ? 42 : kind === "state_boundary" ? "" : "Ada";
+          const expected = invalid ? { settled: "rejected", error: {
+            name: "TypeError", message: "string required", code: "USAGE_ERROR" } } : kind === "state_boundary" ? "Hello, !" : "Hello, Ada!";
+          return { id: "init_" + kind + "_" + index, kind, api: "identity", inputJson: JSON.stringify(input), expectedResultJson: JSON.stringify(expected),
+            continuation: invalid ? '捕获完整TypeError并停止本次求值；下一次独立调用identity("Ada")返回"Hello, Ada!"。' : "比较本版本精确结果后允许下一次独立调用。", basis: [anchor(kind)] };
+        }) };
+    }) };
+}
+
+describe("module_init_init_tests", () => {
+  it("independently closes complete current-profile PRD and recursive FSD to file TDD confirmation after actual initialization", { timeout: 600_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, home, entrypoint }) => {
+      const version = "v1.0", request = "从合法空项目完整讨论产品，递归拆分可复用模块，并逐文件设计实现与各级TEST；初始化不能伪造规格。";
+      const prd = "[PRD]-native_init", root = "[FSD]-native_init", leaf = "[FSD]-native_init-engine";
+      const rootTests = "[TDD]-native_init_root_tests", leafTests = "[TDD]-native_init_leaf_tests", implementation = "[TDD]-native_init_identity";
+      const files: Record<string, string> = { [prd]: "prd/" + prd + ".md", [root]: "fsd/" + root + ".md", [leaf]: "fsd/" + leaf + ".md",
+        [rootTests]: "tdd/" + rootTests + ".md", [leafTests]: "tdd/" + leafTests + ".md", [implementation]: "tdd/" + implementation + ".md" };
+      const targets: Record<string, string> = { [rootTests]: "tests/native-init-root.test.mjs", [leafTests]: "tests/native-init-leaf.test.mjs", [implementation]: "src/native-init.mjs" };
+      const graph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifactBindings: { set: [], removeOwners: [] },
+        testCoverage: { set: [], removeTests: [] }, interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
+      const chunk = (id: string, title: string, body: string, fsd = false) => "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n" + (fsd ? "### 对外接口\n" : "");
+      const node = (id: string, file: string, layer: Protocol.Layer, parent: string | null, role: Specs.NodeFact["role"]): Specs.NodeFact => ({ id, file, layer, containingChunk: parent, role });
+      let sequence = 0;
+      const current = async () => initData(await readSpecSnapshot({ project, version: { kind: "version", id: version } }), "actual complete initialized module snapshot");
+      async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], contents: Array<{ id: string; content: string }>, delta: Specs.GraphDelta) {
+        const before = await current(), image = hashTree(cwd), discussion = initData(await reviewLayer({ project, layer, request, scope }), "complete native init " + layer + " discussion");
+        expect(hashTree(cwd)).toEqual(image);
+        // The token is opaque; the real apply owner verifies its source and
+        // protocol when it consumes this exact unmodified returned value.
+        expect(typeof discussion.contextToken).toBe("string"); expect(discussion.contextToken.length).toBeGreaterThan(0);
+        expect(discussion.mode).toBe("discussion"); expect(discussion.version).toBe(version); expect(discussion.input.scope).toEqual(scope);
+        expect(discussion.input.request).toBe(request);
+        const document = before.documents.find((entry) => entry.file === scope.file);
+        expect([...discussion.input.requiredDecisions].sort()).toEqual((document?.chunks.map((entry) => entry.id) ?? []).sort());
+        const decisions: Specs.Decision[] = (document?.chunks ?? []).map((range) => ({ id: range.id, action: "keep", reason: "完整读取本次真实现状后保留已有设计",
+          before: { file: document!.file, documentSha256: document!.sha256, range } }));
+        let after: string | null = null;
+        for (const value of contents) { decisions.push({ id: value.id, action: "add", content: value.content, reason: "初始完整规划确实缺少此需求/模块/制品块", placement: { file: scope.file, after } }); after = value.id; }
+        const mutationId = "native-init-complete-" + String(++sequence);
+        const result = initData(await applyLayerDecision({ project, layer, request, contextToken: discussion.contextToken, changes: { decisions, graph: delta } }), "native init real " + layer + " apply");
+        expect(result.mode).toBe("applied"); expect(result.version).toBe(version);
+        expect(result.revision).toMatch(/^[0-9a-f]{64}$/u);
+        return result;
+      }
+      async function reviewPending(layer: "fsd" | "tdd") {
+        const before = await current(), pending = initData(await readPendingLayerImpacts({ project, version }), "actual initialized layer pending");
+        const pendingFiles = [...new Set(pending.map((issue) => issue.file))];
+        for (const file of pendingFiles) {
+          const owners = before.chunks.filter((entry) => entry.file === file && entry.role === "root");
+          expect(owners).toHaveLength(1); expect(owners[0]!.layer).toBe(layer);
+        }
+        expect(pendingFiles.length).toBeLessThanOrEqual(before.documents.filter((entry) => entry.file.startsWith(layer + "/")).length);
+        for (const file of pendingFiles.sort()) {
+          const latest = await current(), owner = latest.chunks.find((entry) => entry.file === file && entry.role === "root")!;
+          const parents = latest.edges.filter((edge) => edge.dst === owner.id && ["derives", "decomposes", "details"].includes(edge.rel));
+          expect(parents).toHaveLength(1);
+          const edge = parents[0]!, scope: Parameters<typeof reviewLayer>[0]["scope"] = edge.rel === "decomposes"
+            ? { kind: "decompose", file: file!, parent: edge.src, childRoot: owner.id }
+            : layer === "fsd" ? { kind: "fsd", file: file!, parent: edge.src } : { kind: "tdd", file: file!, parent: edge.src };
+          await apply(layer, scope, [], graph());
+          expect((await current())).toEqual(latest);
+        }
+        expect(initData(await readPendingLayerImpacts({ project, version }), "pending after finite source-bound reviews")).toEqual([]);
+        expect((await current()).continuation?.origins ?? []).toEqual([]);
+      }
+      initData(await initializeProject({ cwd, name: "native_init", entrypoint }), "independent actual native initialization");
+      expect(os.homedir()).toBe(home); expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
+      const empty = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty initialized baseline");
+      expect(empty.chunks).toEqual([]); expect(empty.edges).toEqual([]); expect(hashTree(project.docsRoot).size).toBe(0);
+      expect(runWrapper(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
+      expect(initData(await openVersion({ project, version }), "actual initialized version open").phase).toBe("empty");
+      let delta = graph(); delta.nodes.set = [node(prd, files[prd]!, "prd", null, "root"), node(prd + ":start", files[prd]!, "prd", prd, "responsibility")];
+      await apply("prd", { kind: "prd", file: files[prd]! }, [
+        { id: prd, content: chunk(prd, "初始化后的完整产品规划", "保持唯一PRD并从真实空现状逐层形成模块、文件和测试。") },
+        { id: prd + ":start", content: chunk(prd + ":start", "可验证的模块起点", "**用户故事:** 作为开发者，我希望空项目能持续形成完整模块和文件设计，以便后续生成不丢失需求身份。\n#### 验收标准\n1. WHEN 初始化并完成逐层讨论 THEN 系统 SHALL 保留唯一文件属主、PRD追溯链及独立TEST。") },
+      ], delta); await confirmLayer({ project, layer: "prd" }).then((result) => initData(result, "actual initialized PRD confirm"));
+      delta = graph(); delta.nodes.set = [node(root, files[root]!, "fsd", null, "root"), node(root + ":engine", files[root]!, "fsd", root, "responsibility"), node(root + ":TEST", files[root]!, "fsd", root, "test")];
+      delta.add = [{ src: prd, dst: root, rel: "derives" }, { src: prd + ":start", dst: root + ":engine", rel: "derives" }];
+      await apply("fsd", { kind: "fsd", file: files[root]!, parent: prd }, [
+        { id: root, content: chunk(root, "产品根模块", "根模块提供稳定边界并递归分解复用子模块，模块验收独立于子模块。", true) },
+        { id: root + ":engine", content: chunk(root + ":engine", "可复用函数边界", "本职责只分解子模块，完整接口由以下契约约束。", true) + initializedModuleInterface() },
+        { id: root + ":TEST", content: chunk(root + ":TEST", "根模块完整验收", "1. WHEN 后续执行根模块验收 THEN 断言公开函数的成功、空串边界和非法类型错误。\n2. WHEN 子模块通过 THEN 仍须独立执行本模块的真实root运行，不能复制子结果。", true) },
+      ], delta);
+      delta = graph(); delta.nodes.set = [node(leaf, files[leaf]!, "fsd", null, "root"), node(leaf + ":identity", files[leaf]!, "fsd", leaf, "responsibility"), node(leaf + ":TEST", files[leaf]!, "fsd", leaf, "test")];
+      delta.add = [{ src: root + ":engine", dst: leaf, rel: "decomposes" }];
+      await apply("fsd", { kind: "decompose", file: files[leaf]!, parent: root + ":engine", childRoot: leaf }, [
+        { id: leaf, content: chunk(leaf, "纯函数子模块", "最下级模块拥有唯一实现与本模块独立TEST。", true) },
+        { id: leaf + ":identity", content: chunk(leaf + ":identity", "唯一文件纯函数", "本叶职责只detail到一个文件TDD，输入与错误可直接消费。", true) + initializedModuleInterface() },
+        { id: leaf + ":TEST", content: chunk(leaf + ":TEST", "叶模块完整验收", "1. WHEN 后续执行leaf模块运行 THEN 在真实实现上分别断言成功、空串边界、非法输入及后续合法独立调用。\n2. WHEN 单元测试通过 THEN 仍须独立运行模块验收。", true) },
+      ], delta); await reviewPending("fsd");
+      const fsd = await current(), records = initData(await readInterfaceReviewRecords({ project, version }), "actual initialized interface ledger");
+      const context = initData(buildInterfaceReviewContext({ snapshot: fsd, existing: records.records }), "actual complete initialized D19 sources");
+      expect(context.targets.map((target) => target.target_chunk).sort()).toEqual([root + ":engine", leaf + ":identity"].sort());
+      const review = initializedModuleReview(context); expect(review.items).toHaveLength(2);
+      expect(review.items.every((item) => item.checks.length === 12 && item.scenarios.length === 5)).toBe(true);
+      initData(await confirmLayer({ project, layer: "fsd", review }), "actual recursive initialized FSD confirmation");
+      const moduleCoverage = (owner: string, testTdd: string, units: string[]): Specs.TestCoverage => ({ test: owner + ":TEST", kind: "module", subjects: [owner === root ? root + ":engine" : leaf + ":identity"],
+        testTdds: [files[testTdd]!], childTests: owner === root ? [leaf + ":TEST"] : [], unitTargets: units,
+        requiredRuns: [{ id: owner === root ? "module_native_init_root" : "module_native_init_leaf", testTdd: files[testTdd]!, scenario: testTdd + ":TEST" }] });
+      const birth = async (id: string, parent: string, testId: string, run: string, module?: Specs.TestCoverage) => {
+        const file = files[id]!, target = targets[id]!, delta = graph();
+        delta.nodes.set = [node(id, file, "tdd", null, "root"), node(id + ":TEST", file, "tdd", id, "test")]; delta.add = [{ src: parent, dst: id, rel: "details" }];
+        delta.artifactBindings.set = [{ tdd: file, owner: id, target }];
+        delta.testCoverage.set = [{ test: id + ":TEST", kind: "unit", subjects: [id], testTdds: [files[testId]!], childTests: [], unitTargets: [], requiredRuns: [{ id: run, testTdd: files[testId]!, scenario: null }] }, ...(module === undefined ? [] : [module])];
+        await apply("tdd", { kind: "tdd", file, parent }, [
+          { id, content: chunk(id, "唯一文件完整设计", "~~~yaml\ntarget_file: " + target + "\n~~~\n" + (id === implementation ? "仅生成identity，严格实现上层完整参数、成功返回、空串边界和非法类型错误。" : "后续生成真实独立Node test文件；质量运行须反证缺导出、漏抛错和错误码不符；模块运行不得用单元结果代替。") ) },
+          { id: id + ":TEST", content: chunk(id + ":TEST", "本文件单元与质量约束", "1. WHEN 后续执行此文件对应运行 THEN 真实断言明确的成功输出、空串边界及USAGE_ERROR。\n2. WHEN 缺少导出或没有抛错 THEN 测试必须非零失败，不吞断言。\n3. WHEN 实现/来源变化 THEN 原结果不能代替新的实际运行。") },
+        ], delta);
+      };
+      await birth(rootTests, root + ":TEST", rootTests, "quality_native_init_root", moduleCoverage(root, rootTests, []));
+      await birth(leafTests, leaf + ":TEST", leafTests, "quality_native_init_leaf", moduleCoverage(leaf, leafTests, []));
+      await birth(implementation, leaf + ":identity", leafTests, "unit_native_init_identity", moduleCoverage(leaf, leafTests, [implementation + ":TEST"]));
+      await reviewPending("tdd");
+      expect(initData(await confirmLayer({ project, layer: "tdd" }), "actual initialized complete file-TDD confirmation").phase).toBe("tdd-confirm");
+      const final = await current(); expect(final.chunks).toHaveLength(14); expect(final.artifacts).toHaveLength(3); expect(final.testCoverage).toHaveLength(5);
+      expect(initData(await readPendingLayerImpacts({ project, version }), "actual fully confirmed initialized pending")).toEqual([]);
+      expect(final.continuation?.origins ?? []).toEqual([]);
+      expect(final.edges.filter((edge) => edge.rel === "derives").every((edge) => final.chunks.find((entry) => entry.id === edge.dst)?.file === files[root])).toBe(true);
+      for (const owner of [root, leaf]) {
+        const responsibilities = final.chunks.filter((entry) => entry.file === files[owner] && entry.role === "responsibility").map((entry) => entry.id);
+        expect(new Set(final.edges.filter((edge) => responsibilities.includes(edge.src) && ["decomposes", "details"].includes(edge.rel)).map((edge) => edge.rel))).toEqual(new Set([owner === root ? "decomposes" : "details"]));
+      }
+      for (const binding of final.artifacts) {
+        expect(final.artifacts.filter((entry) => entry.target === binding.target)).toHaveLength(1);
+        const pending = [binding.owner], seen = new Set<string>();
+        while (pending.length > 0) { const id = pending.pop()!; if (seen.has(id)) continue; seen.add(id);
+          const value = final.chunks.find((entry) => entry.id === id); expect(value).toBeDefined(); if (value?.containingChunk !== null && value?.containingChunk !== undefined) pending.push(value.containingChunk);
+          pending.push(...final.edges.filter((edge) => edge.dst === id && ["derives", "decomposes", "details"].includes(edge.rel)).map((edge) => edge.src)); }
+        expect(seen.has(prd)).toBe(true); expect(fs.existsSync(path.join(cwd, binding.target))).toBe(false);
+      }
+      const head = gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim(), beforeRepeat = hashTree(cwd);
+      expect(initData(await initializeProject({ cwd, name: "native_init", entrypoint }), "idempotent init after actual complete layer development").created).toEqual([]);
+      expect(runWrapper(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
+      expect(hashTree(cwd)).toEqual(beforeRepeat); expect(gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim()).toBe(head);
+    });
+  });
 });

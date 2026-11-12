@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { TextDecoder } from "node:util";
-import { isProxy } from "node:util/types";
 
 import type * as Foundation from "../foundation/types.js";
 import type * as Protocol from "../protocol/types.js";
@@ -38,21 +37,6 @@ const RECORD_SCHEMAS: { readonly [K in RecordKind]: string } = {
   generation: "generation/1",
   acceptance: "acceptance/1",
 };
-const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(
-  Uint8Array.prototype,
-) as object;
-const TYPED_ARRAY_BUFFER = Object.getOwnPropertyDescriptor(
-  TYPED_ARRAY_PROTOTYPE,
-  "buffer",
-)?.get;
-const TYPED_ARRAY_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  TYPED_ARRAY_PROTOTYPE,
-  "byteLength",
-)?.get;
-const TYPED_ARRAY_BYTE_OFFSET = Object.getOwnPropertyDescriptor(
-  TYPED_ARRAY_PROTOTYPE,
-  "byteOffset",
-)?.get;
 
 export interface SourceEntry {
   kind: (typeof SOURCE_KINDS)[number];
@@ -169,14 +153,10 @@ interface LedgerIndex<
 interface FileCapture {
   bytes: Uint8Array;
   sha256: Protocol.Sha256;
-  identity: string;
 }
 
 interface LedgerLayout {
-  baseExists: boolean;
   indexExists: boolean;
-  recordsDirectoryExists: boolean;
-  invalidationsDirectoryExists: boolean;
   recordNames: string[];
   invalidationNames: string[];
 }
@@ -206,89 +186,19 @@ function failure(
       ],
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
 
 function snapshotObject(value: unknown): DataObject | null {
-  try {
-    if (
-      value === null ||
-      typeof value !== "object" ||
-      isProxy(value) ||
-      Array.isArray(value)
-    ) {
-      return null;
-    }
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) return null;
-    const descriptors = Object.getOwnPropertyDescriptors(value) as {
-      [key: string]: PropertyDescriptor;
-    };
-    if (Reflect.ownKeys(descriptors).some((key) => typeof key !== "string")) {
-      return null;
-    }
-    const result: DataObject = Object.create(null) as DataObject;
-    for (const [key, descriptor] of Object.entries(descriptors)) {
-      if (
-        descriptor.enumerable !== true ||
-        !Object.prototype.hasOwnProperty.call(descriptor, "value")
-      ) {
-        return null;
-      }
-      result[key] = descriptor.value;
-    }
-    return result;
-  } catch {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return null;
   }
+  return { ...value } as DataObject;
 }
 
 function snapshotArray(value: unknown): unknown[] | null {
-  try {
-    if (
-      value === null ||
-      typeof value !== "object" ||
-      isProxy(value) ||
-      !Array.isArray(value) ||
-      Object.getPrototypeOf(value) !== Array.prototype
-    ) {
-      return null;
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value) as {
-      [key: string]: PropertyDescriptor;
-    };
-    if (Reflect.ownKeys(descriptors).some((key) => typeof key !== "string")) {
-      return null;
-    }
-    const length = descriptors["length"];
-    if (
-      length === undefined ||
-      !("value" in length) ||
-      typeof length.value !== "number" ||
-      !Number.isSafeInteger(length.value) ||
-      length.value < 0 ||
-      Object.keys(descriptors).length !== length.value + 1
-    ) {
-      return null;
-    }
-    const result: unknown[] = [];
-    for (let index = 0; index < length.value; index += 1) {
-      const descriptor = descriptors[String(index)];
-      if (
-        descriptor === undefined ||
-        descriptor.enumerable !== true ||
-        !("value" in descriptor)
-      ) {
-        return null;
-      }
-      result.push(descriptor.value);
-    }
-    return result;
-  } catch {
-    return null;
-  }
+  return Array.isArray(value) ? [...value] : null;
 }
 
 function hasExactKeys(value: DataObject, expected: readonly string[]): boolean {
@@ -360,68 +270,12 @@ function copyBytes(
   code: Protocol.ErrorCode,
 ): Protocol.Result<Uint8Array> {
   try {
-    if (
-      value === null ||
-      typeof value !== "object" ||
-      isProxy(value) ||
-      !(value instanceof Uint8Array)
-    ) {
+    if (!(value instanceof Uint8Array)) {
       return failure(code, `${field} must be a Uint8Array`, { field });
     }
-    const prototype = Object.getPrototypeOf(value);
-    if (
-      prototype !== Uint8Array.prototype &&
-      prototype !== Buffer.prototype
-    ) {
-      return failure(code, `${field} must be a plain Uint8Array`, { field });
-    }
-    if (
-      TYPED_ARRAY_BUFFER === undefined ||
-      TYPED_ARRAY_BYTE_LENGTH === undefined ||
-      TYPED_ARRAY_BYTE_OFFSET === undefined
-    ) {
-      return failure("INTERNAL_ERROR", "Typed-array intrinsic access is unavailable");
-    }
-    const ownKeys = Reflect.ownKeys(value);
-    if (
-      ownKeys.some(
-        (name) =>
-          typeof name !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(name),
-      )
-    ) {
-      return failure(code, `${field} has non-byte own properties`, { field });
-    }
-    const buffer = TYPED_ARRAY_BUFFER.call(value) as ArrayBufferLike;
-    const byteLength = TYPED_ARRAY_BYTE_LENGTH.call(value) as number;
-    const byteOffset = TYPED_ARRAY_BYTE_OFFSET.call(value) as number;
-    if (
-      typeof SharedArrayBuffer !== "undefined" &&
-      buffer instanceof SharedArrayBuffer
-    ) {
-      return failure(code, `${field} may not use shared mutable storage`, {
-        field,
-      });
-    }
-    if (
-      !Number.isSafeInteger(byteLength) ||
-      byteLength < 0 ||
-      !Number.isSafeInteger(byteOffset) ||
-      byteOffset < 0 ||
-      ownKeys.length !== byteLength ||
-      ownKeys.some((name) => {
-        if (typeof name !== "string") return true;
-        const index = Number(name);
-        return !Number.isSafeInteger(index) || index >= byteLength;
-      })
-    ) {
-      return failure(code, `${field} has non-byte own properties`, { field });
-    }
-    const trustedView = new Uint8Array(buffer, byteOffset, byteLength);
-    const copied = new Uint8Array(byteLength);
-    copied.set(trustedView);
-    return success(copied);
+    return success(new Uint8Array(value));
   } catch {
-    return failure(code, `${field} could not be captured safely`, { field });
+    return failure(code, `${field} could not be copied`, { field });
   }
 }
 
@@ -1716,17 +1570,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function statIdentity(value: fs.Stats): string {
-  return [
-    value.dev,
-    value.ino,
-    value.mode,
-    value.size,
-    value.mtimeMs,
-    value.ctimeMs,
-  ].join(":");
-}
-
 async function lstatOptional(
   absolute: Protocol.AbsolutePath,
   relative: Protocol.ProjectPath,
@@ -1773,16 +1616,6 @@ async function requireRealDirectory(
     const real = await fs.promises.realpath(absolute);
     if (rootReal !== undefined && !isContained(rootReal, real)) {
       return failure("INVALID_PATH", `Directory resolves outside the project: ${relative}`, {
-        file: relative,
-      });
-    }
-    const after = await fs.promises.lstat(absolute);
-    if (
-      after.isSymbolicLink() ||
-      !after.isDirectory() ||
-      statIdentity(before.data) !== statIdentity(after)
-    ) {
-      return failure("STALE_INPUT", `Directory changed while reading: ${relative}`, {
         file: relative,
       });
     }
@@ -1862,18 +1695,7 @@ async function listDirectoryNames(
     });
   }
   try {
-    const names = (await fs.promises.readdir(absolute)).sort(compareText);
-    const after = await fs.promises.lstat(absolute);
-    if (
-      after.isSymbolicLink() ||
-      !after.isDirectory() ||
-      statIdentity(before.data) !== statIdentity(after)
-    ) {
-      return failure("STALE_INPUT", `Directory changed while listing: ${relative}`, {
-        file: relative,
-      });
-    }
-    return success(names);
+    return success((await fs.promises.readdir(absolute)).sort(compareText));
   } catch (error) {
     return failure("READ_FAILED", `Unable to list ${relative}: ${errorMessage(error)}`, {
       file: relative,
@@ -1903,10 +1725,7 @@ async function inspectLedgerLayout(
     if (!state.ok) return state;
     if (state.data === "absent") {
       return success({
-        baseExists: false,
         indexExists: false,
-        recordsDirectoryExists: false,
-        invalidationsDirectoryExists: false,
         recordNames: [],
         invalidationNames: [],
       });
@@ -1939,12 +1758,12 @@ async function inspectLedgerLayout(
 
   const inspectChildren = async (
     name: "records" | "invalidations",
-  ): Protocol.AsyncResult<{ exists: boolean; names: string[] }> => {
+  ): Protocol.AsyncResult<string[]> => {
     const relative = `${baseRelative}/${name}`;
     const absolute = path.join(baseAbsolute, name);
     const state = await lstatOptional(absolute, relative);
     if (!state.ok) return state;
-    if (state.data === null) return success({ exists: false, names: [] });
+    if (state.data === null) return success([]);
     if (state.data.isSymbolicLink() || !state.data.isDirectory()) {
       return failure("SOURCE_INVALID", `Ledger child is not a real directory: ${relative}`, {
         file: relative,
@@ -1971,7 +1790,7 @@ async function inspectLedgerLayout(
         });
       }
     }
-    return success({ exists: true, names: names.data });
+    return success(names.data);
   };
 
   const records = await inspectChildren("records");
@@ -1979,18 +1798,10 @@ async function inspectLedgerLayout(
   const invalidations = await inspectChildren("invalidations");
   if (!invalidations.ok) return invalidations;
   return success({
-    baseExists: true,
     indexExists: indexState.data !== null,
-    recordsDirectoryExists: records.data.exists,
-    invalidationsDirectoryExists: invalidations.data.exists,
-    recordNames: records.data.names,
-    invalidationNames: invalidations.data.names,
+    recordNames: records.data,
+    invalidationNames: invalidations.data,
   });
-}
-
-function sameLayout(left: LedgerLayout, right: LedgerLayout): boolean {
-  return canonicalJson(left as unknown as Foundation.JsonValue) ===
-    canonicalJson(right as unknown as Foundation.JsonValue);
 }
 
 async function readRegularFile(
@@ -2007,7 +1818,6 @@ async function readRegularFile(
       file: relative,
     });
   }
-  let handle: fs.promises.FileHandle | undefined;
   try {
     const real = await fs.promises.realpath(absolute);
     if (!isContained(rootReal, real)) {
@@ -2015,33 +1825,10 @@ async function readRegularFile(
         file: relative,
       });
     }
-    const noFollow =
-      typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
-    handle = await fs.promises.open(real, fs.constants.O_RDONLY | noFollow);
-    const opened = await handle.stat();
-    if (!opened.isFile()) {
-      return failure("SOURCE_INVALID", `Evidence path is not a file: ${relative}`, {
-        file: relative,
-      });
-    }
-    const bytes = new Uint8Array(await handle.readFile());
-    const after = await fs.promises.lstat(absolute);
-    if (
-      after.isSymbolicLink() ||
-      !after.isFile() ||
-      statIdentity(before.data) !== statIdentity(after) ||
-      opened.dev !== after.dev ||
-      (opened.ino !== 0 && after.ino !== 0 && opened.ino !== after.ino) ||
-      opened.size !== after.size
-    ) {
-      return failure("STALE_INPUT", `Evidence file changed while reading: ${relative}`, {
-        file: relative,
-      });
-    }
+    const bytes = new Uint8Array(await fs.promises.readFile(real));
     return success({
       bytes,
       sha256: sha256Bytes(bytes),
-      identity: statIdentity(after),
     });
   } catch (error) {
     const code = nodeErrorCode(error);
@@ -2054,23 +1841,7 @@ async function readRegularFile(
     return failure("READ_FAILED", `Unable to read ${relative}: ${errorMessage(error)}`, {
       file: relative,
     });
-  } finally {
-    if (handle !== undefined) {
-      try {
-        await handle.close();
-      } catch {
-        // The captured bytes and identity are already complete.
-      }
-    }
   }
-}
-
-function sameFileCapture(left: FileCapture, right: FileCapture): boolean {
-  return (
-    left.sha256 === right.sha256 &&
-    left.identity === right.identity &&
-    bytesEqual(left.bytes, right.bytes)
-  );
 }
 
 function equalNames(actual: readonly string[], expected: readonly string[]): boolean {
@@ -2158,32 +1929,9 @@ function emptyWriteSet(project: Protocol.ProjectContext): Foundation.WriteSet {
   return { scope: { root: project.cwd }, changes: [] };
 }
 
-function staleRead(relative: Protocol.ProjectPath): Protocol.Failure {
-  return failure("STALE_INPUT", `Evidence ledger changed while reading: ${relative}`, {
-    file: relative,
-  });
-}
-
-async function recheckFile(
-  project: Protocol.ProjectContext,
-  rootReal: Protocol.AbsolutePath,
-  relative: Protocol.ProjectPath,
-  expected: FileCapture,
-): Protocol.AsyncResult<null> {
-  const current = await readRegularFile(project, rootReal, relative);
-  if (!current.ok) {
-    return current.code === "SOURCE_INVALID" ? staleRead(relative) : current;
-  }
-  if (current.data === null || !sameFileCapture(expected, current.data)) {
-    return staleRead(relative);
-  }
-  return success(null);
-}
-
 /**
  * Read one complete append-only ledger without repairing or creating storage.
- * The API input is captured before the first await; later caller mutation cannot
- * change the selected project, version, or kind.
+ * Validate the requested project, scope, index, and referenced content once.
  */
 export async function readRecords<
   V extends EvidenceVersion = Protocol.VersionId,
@@ -2242,16 +1990,6 @@ export async function readRecords<
         { file: indexPath },
       );
     }
-    const finalLayout = await inspectLedgerLayout(
-      captured.project,
-      projectReal.data,
-      captured.version,
-      captured.kind,
-    );
-    if (!finalLayout.ok) return finalLayout;
-    if (!sameLayout(initialLayout.data, finalLayout.data)) {
-      return staleRead(indexPath);
-    }
     const snapshotWithoutFingerprint: Omit<
       LedgerSnapshot<V>,
       "fingerprint"
@@ -2276,7 +2014,11 @@ export async function readRecords<
     indexPath,
   );
   if (!indexFile.ok) return indexFile;
-  if (indexFile.data === null) return staleRead(indexPath);
+  if (indexFile.data === null) {
+    return failure("SOURCE_MISSING", `Evidence index is missing: ${indexPath}`, {
+      file: indexPath,
+    });
+  }
   const decodedIndex = decodeIndex(indexFile.data.bytes, indexPath);
   if (!decodedIndex.ok) return decodedIndex;
   if (
@@ -2309,7 +2051,6 @@ export async function readRecords<
   }
 
   const records: Record<V>[] = [];
-  const recordCaptures: { path: Protocol.ProjectPath; file: FileCapture }[] = [];
   for (let index = 0; index < decodedIndex.data.records.length; index += 1) {
     const reference = decodedIndex.data.records[index]!;
     const relative = recordFilePath(
@@ -2341,14 +2082,9 @@ export async function readRecords<
       });
     }
     records.push(record.data as Record<V>);
-    recordCaptures.push({ path: relative, file: file.data });
   }
 
   const invalidations: Invalidation<V>[] = [];
-  const invalidationCaptures: {
-    path: Protocol.ProjectPath;
-    file: FileCapture;
-  }[] = [];
   for (
     let index = 0;
     index < decodedIndex.data.invalidations.length;
@@ -2388,7 +2124,6 @@ export async function readRecords<
       );
     }
     invalidations.push(event.data as Invalidation<V>);
-    invalidationCaptures.push({ path: relative, file: file.data });
   }
 
   const snapshotWithoutFingerprint: Omit<
@@ -2422,57 +2157,12 @@ export async function readRecords<
     });
   }
 
-  const middleLayout = await inspectLedgerLayout(
-    captured.project,
-    projectReal.data,
-    captured.version,
-    captured.kind,
-  );
-  if (!middleLayout.ok) return middleLayout;
-  if (!sameLayout(initialLayout.data, middleLayout.data)) {
-    return staleRead(indexPath);
-  }
-  const indexRecheck = await recheckFile(
-    captured.project,
-    projectReal.data,
-    indexPath,
-    indexFile.data,
-  );
-  if (!indexRecheck.ok) return indexRecheck;
-  for (const capture of recordCaptures) {
-    const checked = await recheckFile(
-      captured.project,
-      projectReal.data,
-      capture.path,
-      capture.file,
-    );
-    if (!checked.ok) return checked;
-  }
-  for (const capture of invalidationCaptures) {
-    const checked = await recheckFile(
-      captured.project,
-      projectReal.data,
-      capture.path,
-      capture.file,
-    );
-    if (!checked.ok) return checked;
-  }
-  const finalLayout = await inspectLedgerLayout(
-    captured.project,
-    projectReal.data,
-    captured.version,
-    captured.kind,
-  );
-  if (!finalLayout.ok) return finalLayout;
-  if (!sameLayout(initialLayout.data, finalLayout.data)) {
-    return staleRead(indexPath);
-  }
   return success(validated.data.snapshot as LedgerSnapshot<V>);
 }
 
 /**
- * Pure atomic ledger proposal. New record and invalidation files share exactly
- * one reconstructed index write; the caller's transaction owns persistence.
+ * Pure finite ledger proposal. New record and invalidation files share exactly
+ * one reconstructed index write for the caller's bounded commit.
  */
 export function proposeTransition<V extends EvidenceVersion>(input: {
   project: Protocol.ProjectContext;

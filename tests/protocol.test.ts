@@ -6,16 +6,13 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { operationBrand } from "../src/protocol/types.js";
 import type {
   CheckReport,
-  ErrorCode,
   Failure,
   Progress,
   ProgressHandler,
   Result,
   Source,
-  VerifiedOperation,
   VersionRef,
 } from "../src/protocol/types.js";
 
@@ -82,12 +79,15 @@ function compileConsumer(source: string): Compilation {
     noEmit: true,
     noUncheckedIndexedAccess: true,
     paths: {
+      "foundation-under-test": ["src/foundation/types.ts"],
       "protocol-under-test": ["src/protocol/types.ts"],
+      "specs-under-test": ["src/doc-model/schemas.ts"],
     },
     skipLibCheck: true,
     strict: true,
     target: ts.ScriptTarget.ES2022,
-    types: [],
+    typeRoots: [path.join(REPOSITORY_ROOT, "node_modules", "@types")],
+    types: ["node"],
   };
   const program = ts.createProgram({ rootNames: [consumerFile], options });
 
@@ -215,7 +215,7 @@ describe("quality_protocol_tests", () => {
     expect(fs.existsSync(compilation.directory)).toBe(false);
   });
 
-  it("has no reverse module edge and no import-time action beyond creating the nominal symbol", () => {
+  it("has no reverse module edge or import-time action", () => {
     const protocolSource = parseTypeScriptFile(PROTOCOL_FILE);
     const moduleEdges = protocolSource.statements.filter(
       (statement) =>
@@ -230,37 +230,7 @@ describe("quality_protocol_tests", () => {
     );
 
     expect(moduleEdges).toEqual([]);
-    expect(runtimeStatements).toHaveLength(1);
-
-    const runtimeStatement = runtimeStatements[0];
-    expect(runtimeStatement && ts.isVariableStatement(runtimeStatement)).toBe(
-      true,
-    );
-    if (!runtimeStatement || !ts.isVariableStatement(runtimeStatement)) {
-      throw new Error("Expected operationBrand to be the only runtime statement");
-    }
-
-    const declarations = runtimeStatement.declarationList.declarations;
-    expect(declarations).toHaveLength(1);
-    const declaration = declarations[0];
-    expect(declaration?.name.getText(protocolSource)).toBe("operationBrand");
-    expect(
-      declaration?.initializer && ts.isCallExpression(declaration.initializer),
-    ).toBe(true);
-    if (
-      !declaration?.initializer ||
-      !ts.isCallExpression(declaration.initializer)
-    ) {
-      throw new Error("Expected operationBrand to be initialized by Symbol");
-    }
-
-    expect(declaration.initializer.expression.getText(protocolSource)).toBe(
-      "Symbol",
-    );
-    expect(declaration.initializer.arguments).toHaveLength(1);
-    expect(declaration.initializer.arguments[0]?.getText(protocolSource)).toBe(
-      '"ait-core.protocol.verified-operation"',
-    );
+    expect(runtimeStatements).toEqual([]);
   });
 });
 
@@ -282,6 +252,8 @@ describe("unit_protocol_types", () => {
           message: "source revision changed",
           severity: "block",
           file: "tdd/[TDD]-protocol_types.md",
+          chunk: "[TDD]-protocol_types",
+          field: "source.sha256",
           line: 7,
         },
       ],
@@ -301,7 +273,6 @@ describe("unit_protocol_types", () => {
           issues: [],
           retryable: true,
           effect: "none",
-          recoveryId: null,
         },
       },
       {
@@ -312,18 +283,16 @@ describe("unit_protocol_types", () => {
           issues: [],
           retryable: true,
           effect: "rolled-back",
-          recoveryId: null,
         },
       },
       {
         ok: false,
-        code: "RECOVERY_PENDING",
-        error: "manual recovery required",
+        code: "WRITE_FAILED",
+        error: "write failed after partial changes",
         details: {
           issues: [],
           retryable: false,
           effect: "partial",
-          recoveryId: "recovery-17",
         },
       },
     ];
@@ -415,86 +384,196 @@ describe("unit_protocol_types", () => {
           issues: [],
           retryable: false,
           effect: "none",
-          recoveryId: null,
         },
       }),
     ).toBe("SOURCE_INVALID:none");
   });
-
-  it("exposes the stable operation-handle failure codes", () => {
-    const operationErrors = [
-      "OPERATION_INVALID",
-      "OPERATION_EXPIRED",
-      "OPERATION_SCOPE_MISMATCH",
-    ] as const satisfies readonly ErrorCode[];
-
-    expect(operationErrors).toEqual([
-      "OPERATION_INVALID",
-      "OPERATION_EXPIRED",
-      "OPERATION_SCOPE_MISMATCH",
-    ]);
-  });
-
-  it("keeps the operation brand nominal rather than treating it as runtime authorization", () => {
-    const operation: VerifiedOperation = {
-      [operationBrand]: true,
-      operationId: "operation-22",
-      project: {
-        cwd: "D:/Research/ait-core",
-        docsRoot: "D:/Research/ait-core/project-docs/docs",
-        metaRoot: "D:/Research/ait-core/project-docs/.meta",
-      },
-      version: { kind: "version", id: "v0.22" },
-      expectedRevision:
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      purpose: "generate tests/protocol.test.ts",
-      allowedPaths: ["tests/protocol.test.ts"],
-    };
-
-    expect(typeof operationBrand).toBe("symbol");
-    expect(Object.getOwnPropertySymbols(operation)).toEqual([operationBrand]);
-    expect(JSON.stringify(operation)).toBe(
-      '{"operationId":"operation-22","project":{"cwd":"D:/Research/ait-core","docsRoot":"D:/Research/ait-core/project-docs/docs","metaRoot":"D:/Research/ait-core/project-docs/.meta"},"version":{"kind":"version","id":"v0.22"},"expectedRevision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","purpose":"generate tests/protocol.test.ts","allowedPaths":["tests/protocol.test.ts"]}',
-    );
-
-    const copiedOperation: VerifiedOperation = { ...operation };
-    expect(Object.getOwnPropertySymbols(copiedOperation)).toEqual([
-      operationBrand,
-    ]);
-    expect(copiedOperation).not.toBe(operation);
-
-    const roundTripped: unknown = JSON.parse(JSON.stringify(operation));
-    expect(Object.getOwnPropertySymbols(roundTripped as object)).toEqual([]);
-  });
 });
 
 describe("module_protocol_protocol_tests", () => {
-  it("compiles an independent consumer that composes identities, results, progress, and an internal brand", () => {
+  it("compiles normal file protocols with explicit roots and byte values", () => {
     const compilation = compileConsumer(`
-      import {
-        operationBrand,
-        type CheckReport,
-        type ErrorCode,
-        type Failure,
-        type ProgressHandler,
-        type Result,
-        type Source,
-        type VerifiedOperation,
-        type VersionRef,
-      } from "protocol-under-test";
+      import type { Before, CommitResult, FileState, JsonValue, NormalizedPath,
+        PathScope, Write, WriteSet } from "foundation-under-test";
+      import type { Issue, ProjectContext } from "protocol-under-test";
+
+      const project: ProjectContext = { cwd: "D:/Research/ait-core",
+        docsRoot: "D:/Research/ait-core/project-docs/docs",
+        metaRoot: "D:/Research/ait-core/project-docs/.meta" };
+      const scope: PathScope = { root: project.cwd, allowRoot: false, directoryMode: 0o755 };
+      const target: NormalizedPath = { absolute: project.cwd + "/tests/one.ts",
+        relative: "tests/one.ts", identity: "tests/one.ts" };
+      const issue: Issue = { code: "READ_FAILED", message: "access denied", severity: "block" };
+      const bytes = new Uint8Array([0, 255, 128]);
+      const states: FileState[] = [
+        { state: "loaded", bytes, sha256: "a".repeat(64) },
+        { state: "loaded", bytes: new Uint8Array(), sha256: "b".repeat(64) },
+        { state: "absent" }, { state: "unreadable", issue },
+      ];
+      const before: Before = { state: "loaded", sha256: "a".repeat(64) };
+      const writes: WriteSet = { scope, changes: [
+        { path: target.relative, before, action: "write", bytes, afterMode: 0o644 },
+        { path: "tests/old.ts", before: { state: "absent" }, action: "delete" },
+      ] };
+      const committed: CommitResult = { changed: [target.relative], afterFingerprint: "c".repeat(64) };
+      const json: JsonValue = { request: "完整原始请求", values: [null, false, 0, "", { paths: [] }] };
+      function summarize(state: FileState): string {
+        if (state.state === "loaded") return state.sha256 + ":" + state.bytes.byteLength;
+        if (state.state === "unreadable") return state.issue.message;
+        return state.state;
+      }
+      function content(change: Write): Uint8Array | null {
+        return change.action === "write" ? change.bytes : null;
+      }
+      void states.map(summarize); void writes.changes.map(content); void committed; void json;
+    `);
+    expect(
+      compilation.diagnostics,
+      formatDiagnostics(compilation.diagnostics),
+    ).toHaveLength(0);
+    expect(repositorySourceFiles(compilation.program)).toEqual([
+      "src/foundation/types.ts",
+      "src/protocol/types.ts",
+    ]);
+  });
+
+  it("composes complete Specs snapshots, semantic history, and finite proposals", () => {
+    const compilation = compileConsumer(`
+      import type { Specs } from "specs-under-test";
+      import type { WriteSet } from "foundation-under-test";
+      import type { ProjectContext, Source, VersionRef } from "protocol-under-test";
 
       const version: VersionRef = { kind: "version", id: "v0.22" };
-      const operationErrors: ErrorCode[] = [
-        "OPERATION_INVALID",
-        "OPERATION_EXPIRED",
-        "OPERATION_SCOPE_MISMATCH",
-      ];
-      const source: Source = {
-        file: "tdd/[TDD]-protocol_types.md",
-        chunk: "[TDD]-protocol_types",
-        version,
-        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      const project: ProjectContext = { cwd: "D:/Research/ait-core",
+        docsRoot: "D:/Research/ait-core/project-docs/docs",
+        metaRoot: "D:/Research/ait-core/project-docs/.meta" };
+      const file = "tdd/[TDD]-one.md";
+      const revision = "a".repeat(64);
+      const content = ["<!-- @id:[TDD]-one -->", "# One", ""].join(String.fromCharCode(10));
+      const source: Source = { file, chunk: "[TDD]-one", version, sha256: revision };
+      const range: Specs.ChunkRange = { id: source.chunk, startByte: 0,
+        endByte: new TextEncoder().encode(content).byteLength, sha256: revision };
+      const reference: Specs.ChunkSourceRef = { file, documentSha256: revision, range };
+      const snapshot: Specs.Snapshot = {
+        profile: "spec-evolution/1", project, version, revision,
+        chunks: [{ id: source.chunk, file, layer: "tdd", title: "One", content,
+          source, summary: null, startLine: 1, containingChunk: null, role: "root" }],
+        documents: [{ file, version, content, sha256: revision, headerEndByte: 0, chunks: [range] }],
+        edges: [], artifacts: [{ tdd: file, owner: source.chunk, target: "src/one.ts" }],
+        testCoverage: [], interfaceExports: [], dependencyUses: [],
+        retiring: [{ id: "old-source", sourceRevision: revision, roots: [source.chunk],
+          chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [],
+          interfaceExports: [], dependencyUses: [], reason: "old responsibility was removed",
+          obligations: [{ owner: source.chunk, target: "src/old.ts", evidenceId: null }] }],
+        continuation: { protocol: "spec-continuation/1", origins: [], resolutions: [] },
       };
+      const changes: Specs.ChangeSet = {
+        decisions: [{ id: source.chunk, action: "modify", before: reference,
+          content, reason: "retain the full file design" }],
+        graph: { nodes: { set: [], remove: [] }, add: [], remove: [],
+          artifactBindings: { set: [], removeOwners: [] },
+          testCoverage: { set: [], removeTests: [] },
+          interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } },
+      };
+      declare const policy: Specs.ValidationPolicy;
+      const history: Specs.ChangeHistory = { protocol: "spec-change/1", basedOnRevision: revision,
+        batches: [{ id: "semantic-change", baseRevision: revision, changes,
+          validation: { stage: "tdd", required: [source.chunk], pendingAllowed: false, policy },
+          candidateSemanticRevision: revision, reportFingerprint: revision }] };
+      const storage: Specs.StorageSnapshot = {
+        protocol: "spec-storage/1", project,
+        layout: { view: { version, documentsRoot: "project-docs/versions/v0.22",
+          graphPath: "project-docs/versions/v0.22/graph.yaml",
+          indexPath: "project-docs/versions/v0.22/index.yaml",
+          historyPath: "project-docs/versions/v0.22/changes.json", migrationPath: null,
+          retiringPath: "project-docs/versions/v0.22/retiring.json" },
+          profilePath: "project-docs/.meta/profile.json" },
+        completeRoots: [{ version, role: "document", root: "project-docs/versions/v0.22/tdd",
+          filePaths: ["project-docs/versions/v0.22/" + file] }],
+        entries: [{ path: "project-docs/versions/v0.22/" + file,
+          key: { role: "document", version, file }, state: "loaded", sha256: revision,
+          bytes: new TextEncoder().encode(content) }], fingerprint: revision,
+      };
+      const mutation: Specs.MutationSnapshot = { semantic: snapshot, storage, policy,
+        profileState: { persisted: "spec-evolution/1", view: "spec-evolution/1",
+          sourceFingerprint: revision, transition: null }, history, revision };
+      const writes: WriteSet = { scope: { root: project.cwd }, changes: [{
+        path: "project-docs/versions/v0.22/" + file, before: { state: "loaded", sha256: revision },
+        action: "write", bytes: new TextEncoder().encode(content) }] };
+      const proposal: Specs.Proposal = { before: revision, after: mutation, history, writes,
+        report: { passed: true, issues: [], fingerprint: revision }, touched: [source.chunk] };
+      const evidence: Specs.VerifiedEvidenceSnapshot = { protocol: "spec-evidence/1",
+        semanticRevision: revision, policyFingerprint: revision, fingerprint: revision,
+        checks: [{ id: "unit-test", kind: "acceptance", subjects: [source.chunk],
+          targets: ["src/one.ts"], runId: null, status: "missing", recordFingerprint: null,
+          sourceFingerprint: revision, checkFingerprint: revision }] };
+      void proposal.after.history; void proposal.after.semantic.retiring; void evidence;
+    `);
+    expect(
+      compilation.diagnostics,
+      formatDiagnostics(compilation.diagnostics),
+    ).toHaveLength(0);
+    expect(repositorySourceFiles(compilation.program)).toEqual([
+      "src/doc-model/schemas.ts",
+      "src/foundation/config-types.ts",
+      "src/foundation/types.ts",
+      "src/protocol/types.ts",
+    ]);
+  });
+
+  it("compiles an independent consumer that composes identities, results, and progress", () => {
+    const compilation = compileConsumer(`
+      import type {
+        AbsolutePath,
+        AsyncResult,
+        CheckReport,
+        ChunkId,
+        ErrorCode,
+        Failure,
+        Issue,
+        Layer,
+        Phase,
+        ProgressHandler,
+        ProjectContext,
+        ProjectPath,
+        Relation,
+        Result,
+        Sha256,
+        Source,
+        SpecFile,
+        Timestamp,
+        VersionId,
+        VersionRef,
+      } from "protocol-under-test";
+
+      const cwd: AbsolutePath = "D:/Research/ait-core";
+      const target: ProjectPath = "tests/protocol.test.ts";
+      const file: SpecFile = "tdd/[TDD]-protocol_types.md";
+      const chunk: ChunkId = "[TDD]-protocol_types";
+      const id: VersionId = "v0.22";
+      const sha256: Sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+      const updated: Timestamp = "2026-11-12T00:00:00.000Z";
+      const project: ProjectContext = { cwd,
+        docsRoot: cwd + "/project-docs/docs", metaRoot: cwd + "/project-docs/.meta" };
+      const version: VersionRef = { kind: "version", id };
+      const baseline: VersionRef = { kind: "baseline" };
+      const layers = ["prd", "fsd", "tdd"] as const satisfies readonly Layer[];
+      const relations = ["derives", "decomposes", "details", "depends_on"] as const satisfies readonly Relation[];
+      const phases = ["empty", "prd-creating", "prd-confirm", "fsd-creating", "fsd-confirm",
+        "tdd-creating", "tdd-confirm", "version-confirmed", "merged"] as const satisfies readonly Phase[];
+      type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+      const allLayers: Equal<typeof layers[number], Layer> = true;
+      const allRelations: Equal<typeof relations[number], Relation> = true;
+      const allPhases: Equal<typeof phases[number], Phase> = true;
+      const errors: ErrorCode[] = ["USAGE_ERROR", "READ_FAILED", "WRITE_FAILED", "STALE_INPUT"];
+      const source: Source = {
+        file,
+        chunk,
+        version,
+        sha256,
+      };
+      const issue: Issue = { code: "SOURCE_STALE", message: "source changed", severity: "warning",
+        file, chunk, field: "source.sha256", line: 7 };
       const report: CheckReport = {
         passed: true,
         issues: [],
@@ -509,29 +588,20 @@ describe("module_protocol_protocol_tests", () => {
         code: "STALE_INPUT",
         error: "stale input",
         details: {
-          issues: [],
+          issues: [issue],
           retryable: true,
           effect: "none",
-          recoveryId: null,
         },
       };
       const progress: ProgressHandler = (event) => {
         const stable: string = event.operationId + ":" + event.stage + ":" + event.status;
         void stable;
       };
-      const operation: VerifiedOperation = {
-        [operationBrand]: true,
-        operationId: "operation-22",
-        project: {
-          cwd: "D:/Research/ait-core",
-          docsRoot: "D:/Research/ait-core/project-docs/docs",
-          metaRoot: "D:/Research/ait-core/project-docs/.meta",
-        },
-        version,
-        expectedRevision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        purpose: "generate tests/protocol.test.ts",
-        allowedPaths: ["tests/protocol.test.ts"],
-      };
+      const minimalFailure: Failure = { ok: false, code: "SOURCE_MISSING", error: "missing source" };
+
+      async function read(): AsyncResult<Source> {
+        return { ok: true, data: source };
+      }
 
       function consume(value: Result<{ source: Source; report: CheckReport }>): string {
         if (!value.ok) return value.code + ":" + value.error;
@@ -540,14 +610,15 @@ describe("module_protocol_protocol_tests", () => {
       }
 
       progress({
-        operationId: operation.operationId,
+        operationId: "operation-22",
         operation: "codegen",
         stage: "deliver",
         status: "completed",
       });
       void consume(result);
       void failure;
-      void operationErrors;
+      void minimalFailure; void read; void errors; void baseline; void project; void target; void updated;
+      void allLayers; void allRelations; void allPhases;
     `);
 
     expect(
@@ -599,37 +670,16 @@ describe("module_protocol_protocol_tests", () => {
       `,
     },
     {
-      name: "ordinary object posing as a verified operation",
-      expectedCode: 2741,
-      expectedText: "operationBrand",
-      source: `
-        import type { VerifiedOperation } from "protocol-under-test";
-        const operation: VerifiedOperation = {
-          operationId: "operation-22",
-          project: {
-            cwd: "D:/Research/ait-core",
-            docsRoot: "D:/Research/ait-core/project-docs/docs",
-            metaRoot: "D:/Research/ait-core/project-docs/.meta",
-          },
-          version: { kind: "version", id: "v0.22" },
-          expectedRevision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          purpose: "generate tests/protocol.test.ts",
-          allowedPaths: ["tests/protocol.test.ts"],
-        };
-        void operation;
-      `,
-    },
-    {
-      name: "unknown secret-bearing failure field",
+      name: "undeclared failure field",
       expectedCode: 2353,
-      expectedText: "password",
+      expectedText: "unexpected",
       source: `
         import type { Failure } from "protocol-under-test";
         const failure: Failure = {
           ok: false,
           code: "INTERNAL_ERROR",
-          error: "redacted",
-          password: "must-not-be-part-of-the-contract",
+          error: "internal failure",
+          unexpected: true,
         };
         void failure;
       `,

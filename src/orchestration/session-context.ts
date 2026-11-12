@@ -1,9 +1,15 @@
 import path from "node:path";
-import { VersionMetaSchema, type VersionPhase } from "../doc-model/schemas.js";
+import { VersionMetaSchema, type VersionPhase, type Specs } from "../doc-model/schemas.js";
 import { ensureWithin } from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
+import type * as Protocol from "../protocol/types.js";
+import { inspectProject, type Inspection } from "../init/init-manager.js";
+import { readVersionHistory, readVersionSnapshot, type VersionState } from "../versioning/version-manager.js";
+import { readSpecSnapshot } from "../specgraph/snapshot.js";
+import * as Generation from "./generation-receipts.js";
+import * as Acceptance from "../evidence/acceptance.js";
 
 export interface LayerCounts {
   working: number;
@@ -80,4 +86,114 @@ export function getSessionContext(root: ProjectRoot): SessionContext {
     baseline_empty: baselineEmpty,
     text,
   };
+}
+
+export interface State {
+  project: Inspection;
+  version: VersionState | null;
+  layers: { layer: Protocol.Layer; working: Protocol.ChunkId[]; staged: Protocol.ChunkId[]; committed: Protocol.ChunkId[] }[];
+  generation: Generation.Records | null;
+  acceptance: Acceptance.Records | null;
+  /** Selected semantic source for displaying pending origins and saving state. */
+  continuationSource?: Specs.Snapshot;
+}
+export interface History {
+  versions: VersionState[];
+  generation: Generation.Records | null;
+  acceptance: Acceptance.Records | null;
+}
+function queryFailure(code: Protocol.ErrorCode, error: string): Protocol.Failure {
+  return { ok: false, code, error };
+}
+function queryInput(value: unknown): value is { project: Protocol.ProjectContext; version?: string } {
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  return Object.hasOwn(descriptors, "project") && Reflect.ownKeys(descriptors).every((key) => typeof key === "string" &&
+    ["project", "version"].includes(key) && descriptors[key]!.enumerable && "value" in descriptors[key]!) &&
+    (!Object.hasOwn(descriptors, "version") || typeof descriptors.version?.value === "string" &&
+      /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(descriptors.version.value));
+}
+function versionOrder(left: VersionState, right: VersionState): number {
+  const a = left.version.slice(1).split(".").map(BigInt); const b = right.version.slice(1).split(".").map(BigInt);
+  return a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : a[1]! < b[1]! ? -1 : a[1]! > b[1]! ? 1 : 0;
+}
+async function checkedInspection(project: Protocol.ProjectContext): Protocol.AsyncResult<Inspection> {
+  if (project === null || typeof project !== "object" || Array.isArray(project) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(project)) ||
+    Reflect.ownKeys(project).length !== 3 ||
+    !["cwd", "docsRoot", "metaRoot"].every((key) => {
+      const descriptor = Object.getOwnPropertyDescriptor(project, key);
+      return descriptor !== undefined && descriptor.enumerable && "value" in descriptor &&
+        typeof descriptor.value === "string" && path.isAbsolute(descriptor.value);
+    }))
+    return queryFailure("USAGE_ERROR", "Query requires a valid project context");
+  const inspected = await inspectProject({ cwd: project.cwd }); if (!inspected.ok) return inspected;
+  if (inspected.data.context === null || path.resolve(inspected.data.context.cwd) !== path.resolve(project.cwd) ||
+    path.resolve(inspected.data.context.docsRoot) !== path.resolve(project.docsRoot) ||
+    path.resolve(inspected.data.context.metaRoot) !== path.resolve(project.metaRoot) ||
+    inspected.data.specificationState === "invalid")
+    return queryFailure("SOURCE_INVALID", "Query project identity or specification state is invalid");
+  return inspected;
+}
+async function stateEvidence(project: Protocol.ProjectContext, version: VersionState):
+  Protocol.AsyncResult<{ generation: Generation.Records; acceptance: Acceptance.Records }> {
+  const historical = version.phase === "merged" || version.mergedAt !== null;
+  const generation = await Generation.readGenerationRecords({ project, version: { kind: "version", id: version.version },
+    mode: historical ? "historical" : "current" }); if (!generation.ok) return generation;
+  if (historical) {
+    const view = await Acceptance.readAcceptanceView({ project, version: version.version, mode: "historical" }); if (!view.ok) return view;
+    const ledger = await import("../evidence/registry.js");
+    const records = await ledger.readRecords({ project, version: version.version, kind: "acceptance" }); if (!records.ok) return records;
+    return { ok: true, data: { generation: generation.data,
+      acceptance: { evidence: view.data.evidence, check: view.data.check, ledger: records.data } } };
+  }
+  const acceptance = await Acceptance.readAcceptanceRecords({ project, version: version.version }); if (!acceptance.ok) return acceptance;
+  return { ok: true, data: { generation: generation.data, acceptance: acceptance.data } };
+}
+export async function queryProjectState(input: { project: Protocol.ProjectContext; version?: Protocol.VersionId }): Protocol.AsyncResult<State> {
+  try {
+    if (!queryInput(input)) return queryFailure("USAGE_ERROR", "Project state query input is invalid");
+    const inspection = await checkedInspection(input.project); if (!inspection.ok) return inspection;
+    const project = { ...input.project }; const selected = input.version;
+    const version = await readVersionSnapshot({ project, ...(selected === undefined ? {} : { version: selected }) });
+    if (!version.ok) {
+      if (selected !== undefined || version.code !== "NO_ACTIVE_VERSION") return version;
+      return { ok: true, data: { project: inspection.data, version: null, layers: [], generation: null, acceptance: null } };
+    }
+    const records = await stateEvidence(project, version.data); if (!records.ok) return records;
+    const semantic = await readSpecSnapshot({ project, version: { kind: "version", id: version.data.version } }); if (!semantic.ok) return semantic;
+    const layers: State["layers"] = (["prd", "fsd", "tdd"] as const).map((layer) => ({ layer,
+      working: [], staged: [], committed: [] }));
+    const seen = new Set<Protocol.ChunkId>();
+    for (const chunk of version.data.chunkStates) {
+      if (seen.has(chunk.id)) return queryFailure("SOURCE_INVALID", "Version chunk state repeats an identity");
+      seen.add(chunk.id);
+      const row = layers.find((entry) => entry.layer === chunk.layer);
+      if (row === undefined) return queryFailure("SOURCE_INVALID", "Version chunk state has no actual graph layer");
+      row[chunk.state].push(chunk.id);
+    }
+    for (const layer of layers) for (const state of ["working", "staged", "committed"] as const) {
+      layer[state].sort();
+    }
+    return { ok: true, data: { project: inspection.data, version: version.data, layers,
+      generation: records.data.generation, acceptance: records.data.acceptance,
+      ...(semantic.data.continuation === undefined ? {} : { continuationSource: structuredClone(semantic.data) }) } };
+  } catch (error) { return queryFailure("READ_FAILED", `Project state query could not read complete source facts: ${error instanceof Error ? error.message : String(error)}`); }
+}
+export async function queryHistory(input: { project: Protocol.ProjectContext; version?: Protocol.VersionId }): Protocol.AsyncResult<History> {
+  try {
+    if (!queryInput(input)) return queryFailure("USAGE_ERROR", "History query input is invalid");
+    const inspected = await checkedInspection(input.project); if (!inspected.ok) return inspected;
+    const project = { ...input.project }; const selected = input.version;
+    const history = await readVersionHistory({ project }); if (!history.ok) return history;
+    const versions = [...history.data.versions].sort(versionOrder);
+    if (selected === undefined) {
+      return { ok: true, data: { versions, generation: null, acceptance: null } };
+    }
+    const version = versions.find((entry) => entry.version === selected);
+    if (version === undefined) return queryFailure("VERSION_NOT_FOUND", "The explicitly selected history version does not exist");
+    const evidence = await stateEvidence(project, version); if (!evidence.ok) return evidence;
+    return { ok: true, data: { versions, generation: evidence.data.generation, acceptance: evidence.data.acceptance } };
+  } catch (error) { return queryFailure("READ_FAILED", `History query could not read complete owner facts: ${error instanceof Error ? error.message : String(error)}`); }
 }

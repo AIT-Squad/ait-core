@@ -92,7 +92,6 @@ function failure(
       issues: [issue],
       retryable: options.retryable ?? false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }

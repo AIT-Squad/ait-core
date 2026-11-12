@@ -31,8 +31,7 @@ export type Phase =
   | "tdd-creating"
   | "tdd-confirm"
   | "version-confirmed"
-  | "merged"
-  | "recovery-pending";
+  | "merged";
 
 export type VersionRef =
   | { kind: "baseline" }
@@ -69,7 +68,6 @@ export type ErrorCode =
   | "SOURCE_MISSING"
   | "SOURCE_INVALID"
   | "STALE_INPUT"
-  | "RECOVERY_PENDING"
   | "PROJECT_NOT_READY"
   | "NO_ACTIVE_VERSION"
   | "ACTIVE_VERSION_EXISTS"
@@ -109,6 +107,7 @@ export type ErrorCode =
   | "GIT_CREDENTIAL_HELPER_REQUIRED"
   | "GIT_AUTH_CANCELLED"
   | "CLONE_CONFLICT"
+  | "CLONE_PATH_CONFLICT"
   | "CLONE_STATE_INVALID"
   | "REMOTE_NOT_CONFIGURED"
   | "PUSH_NO_UPSTREAM"
@@ -121,9 +120,6 @@ export type ErrorCode =
   | "MIGRATION_UNSUPPORTED"
   | "MIGRATION_STALE"
   | "MIGRATION_INCOMPLETE"
-  | "OPERATION_INVALID"
-  | "OPERATION_EXPIRED"
-  | "OPERATION_SCOPE_MISMATCH"
   | "INTERNAL_ERROR";
 
 export interface Failure {
@@ -134,7 +130,6 @@ export interface Failure {
     issues: Issue[];
     retryable: boolean;
     effect: "none" | "rolled-back" | "partial";
-    recoveryId: string | null;
   };
 }
 
@@ -163,22 +158,3 @@ export interface Progress {
 }
 
 export type ProgressHandler = (event: Progress) => void;
-
-/**
- * Package-internal nominal key shared by operation issuers and verifiers.
- * The marker and visible operation data are not authorization. Owning runtimes
- * must separately verify a registered, live operation and its approved scope.
- */
-export const operationBrand: unique symbol = Symbol(
-  "ait-core.protocol.verified-operation",
-);
-
-export interface VerifiedOperation {
-  readonly [operationBrand]: true;
-  readonly operationId: string;
-  readonly project: ProjectContext;
-  readonly version: VersionRef;
-  readonly expectedRevision: Sha256;
-  readonly purpose: string;
-  readonly allowedPaths: readonly ProjectPath[];
-}

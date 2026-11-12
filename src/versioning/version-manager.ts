@@ -1,48 +1,13 @@
-/**
- * [TDD]-version_manager — 版本生命周期：创建/提交/状态/confirm/回滚与 phase 机。
- *
- * 边界（硬约束）：
- * - 一次一个开放版本：activeVersion 非空再 create → ACTIVE_VERSION_EXISTS；
- * - confirm 纯校验：docs 零落盘，`.meta` 只写**本版本元数据**（confirmed_plan、
- *   code_result、recovery_journal=null）；已合入版本的元数据只读；
- * - 真实文档/索引/原始图一致性只读校验，六不变式与正文契约委托 new_model validator；
- * - 治理与回执在验收前后核验，确认指纹包含策略、交付、回执与实际制品状态；
- * - 制品验收：exit≠0 → ACCEPTANCE_FAILED；未配置跳过=真空通过；配置损坏
- *   CONFIG_UNREADABLE 拒而不放（foundation ConfigUnreadableError 直接上抛）；
- * - merge 的执行归 merge_engine（本文件只产出计划与指纹）；
- * - 不判定文档合法性、不解析文档内容（只按 doc_model 解析器取 chunk 正文）；
- * - 取正文的三类根因不得归并：文件缺失 / 文件内无该 chunk → MERGE_SOURCE_MISSING；
- *   文件存在但解析失败（如重复 chunk id）→ CHUNK_PARSE_ERROR 带文件与行列，原样上抛；
- * - 宿主 git 操作经子进程，失败不吞；宿主非 git 仓 code_result=null，其余语义不变；
- * - merged 版本 revert：只读预检零写入 → 写补偿基准（recovery_journal）→ 参与仓
- *   reset（任一失败恢复操作前 HEAD）→ 清理后续版本 → 校验参与仓 clean 且锚点达成；
- *   历史无宿主绑定时只切换 docs，宿主 HEAD、暂存与工作内容保持原样。
- *
- * 持久化布局（与 Python 版 ait 当前形态一致，doc-model schema 为权威）：
- * - 版本元数据：`.meta/versions/<v>.yaml`（VersionMetaSchema，含 `version` 字段）；
- * - 变更记录：`.meta/changes/chg-NNN.yaml`（ChangeRecordSchema，一条一文件，全仓
- *   共享编号空间，编号按数值最大值+1、至少三位补零）；
- * - 版本索引：`.meta/chunks-index-<v>.yaml`；版本图：`.meta/specgraph-<v>.yaml`；
- * - 确认计划：**版本元数据的 `confirmed_plan` 字段**（ReconciliationPlanSchema），
- *   不写 `plan-<v>.yaml`、`changes-<v>.yaml` 这类 Python 不认识的独立文件。
- *
- * 本模块 import 零副作用；一切 IO 只发生在方法调用内。
- */
-
+/** [TDD]-version_manager — version business state and explicit repository boundaries. */
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TextDecoder } from "node:util";
+import { TextDecoder, types as utilTypes } from "node:util";
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import type { ProjectRoot } from "../foundation/root.js";
-import {
-  ensureWithin,
-  readBytes,
-  toPosixRel,
-  withVerifiedOperation,
-} from "../foundation/io.js";
+import { ensureWithin, readBytes, toPosixRel } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { decodeRecord, dumpModel, loadModel, saveModel } from "../foundation/yaml.js";
 import { loadAcceptanceCommand, readConfiguration } from "../foundation/config.js";
@@ -50,81 +15,36 @@ import { normalize } from "../foundation/hash.js";
 import { reportProgress, type ProgressStage } from "../foundation/progress.js";
 import { parseFile, parseText, type Chunk, type ParsedFile } from "../doc-model/chunk-parser.js";
 import {
-  ChangeRecordSchema,
-  RecoveryJournalSchema,
-  VersionIndexSchema,
-  VersionMetaSchema,
-  SpecsMutationSnapshotSchema,
-  SpecsChangeHistorySchema,
-  hashMutation,
-  hashSnapshot,
-  hashStorage,
-  materializeSpecStorage,
-  type Action,
-  type ChangeRecord,
-  type ChangeType,
-  type GenerationVerification,
-  type ReconciliationOperation,
-  type ReconciliationPlan,
-  type RecoveryJournal,
-  type Specs,
-  type VersionLifecycleProjection,
-  type VersionChunkEntry,
-  type VersionIndex,
-  type VersionMeta,
-  type VersionPhase,
+  ChangeRecordSchema, VersionIndexSchema, VersionMetaSchema, SpecEvolutionVersionMetaSchema,
+  SpecsMutationSnapshotSchema, SpecsChangeHistorySchema, SpecsConfirmationSchema,
+  SpecsSelectedRetirementSourceSchema, LayerLifecycleStateSchema,
+  parseDecodedCheckpointSnapshot, hashDecodedMutationSnapshot,
+  hashChangeBatch, hashEvidence, hashHistory, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage,
+  type Action, type ChangeRecord, type ChangeType, type GenerationVerification,
+  type ReconciliationOperation, type ReconciliationPlan, type Specs,
+  type LayerLifecycleState, type VersionLifecycleProjection,
+  type VersionChunkEntry, type VersionIndex, type VersionMeta, type VersionPhase,
 } from "../doc-model/schemas.js";
-import {
-  IndexManager,
-  IndexError,
-  VersionIndexError,
-  type VersionIndexStats,
-} from "../indexing/index-manager.js";
-import {
-  CombinedView, SpecGraphStore, combinedView, extractTargetFile, makeUri, specType,
-  type ViewNode,
-} from "../specgraph/graph-model.js";
-import {
-  scanContentRelations,
-  scanPrdRequirementContract,
-  validateInvariants,
-  validateSpec,
-} from "../new-model/validator.js";
+import { IndexManager, IndexError, VersionIndexError, type VersionIndexStats } from "../indexing/index-manager.js";
+import { CombinedView, SpecGraphStore, combinedView, extractTargetFile, makeUri, specType, type ViewNode } from "../specgraph/graph-model.js";
+import { scanContentRelations, scanPrdRequirementContract, validateInvariants, validateSpec } from "../new-model/validator.js";
 import { evaluateGovernance, governancePolicyFingerprint, type GovernanceFinding } from "../new-model/governance.js";
-import {
-  generationFingerprint,
-  planVersionArtifacts,
-  readVersionArtifacts,
-  verifyGenerationReceipts,
-  type ArtifactCheckpoint,
-  type PreparedVersionArtifacts,
-  type VersionArtifactStart,
-} from "../orchestration/generation-receipts.js";
-import {
-  buildInterfaceReviewContext,
-  evaluateInterfaceReview,
-  readInterfaceReviewRecords,
-  type InterfaceReviewContext,
-  type InterfaceReviewStatus,
-} from "../evidence/interface-review.js";
+import { generationFingerprint, readGenerationRecords, verifyGenerationReceipts,
+  type Records as GenerationRecords } from "../orchestration/generation-receipts.js";
+import { buildInterfaceReviewContext, evaluateInterfaceReview, readInterfaceReviewRecords,
+  type InterfaceReviewContext, type InterfaceReviewStatus } from "../evidence/interface-review.js";
+import * as Acceptance from "../evidence/acceptance.js";
+import * as Registry from "../evidence/registry.js";
+import * as RepositoryHistory from "../init/repository-history.js";
+import { proposePromotion, readMigrationArtifactSelection } from "../specgraph/model.js";
+import { queryImpact } from "../specgraph/queries.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { createCodegenReadSession } from "../new-model/codegen.js";
-import {
-  captureRepositoryState,
-  executeMutation,
-  prepareMutation,
-  readMutation,
-  type MutationPurpose,
-  type Plan as MutationPlan,
-} from "../transactions/mutations.js";
+import { applyFileSets } from "../transactions/mutations.js";
 import type * as Protocol from "../protocol/types.js";
 import { readRepositories } from "../init/repository-config.js";
 import { runGitSync } from "../git/runner.js";
 import type { GitResult } from "../git/types.js";
-
-// ---------------------------------------------------------------------------
-// 公开类型
-// ---------------------------------------------------------------------------
 
 /** 版本索引统计（{total_chunks, by_action, by_state, tasks_summary}）的兼容别名。 */
 export type ChunkStateSummary = VersionIndexStats;
@@ -177,16 +97,20 @@ export interface BackfillRevertTagsResult {
   git: "committed" | "unavailable";
 }
 
-// ---------------------------------------------------------------------------
-// spec-evolution/1 生命周期契约（模块内服务，非 npm 根公开 API）
-// ---------------------------------------------------------------------------
-
-export interface VersionBinding {
-  docsCommit: string | null;
-  hostCommit: string | null;
-  docsAnchor: string | null;
-}
-
+export interface VersionBinding { docsCommit: string | null; hostCommit: string | null; docsAnchor: string | null; }
+export interface FinalConfirmation { version: Protocol.VersionId; confirmed: true; confirmationToken: string;
+  fingerprint: Protocol.Sha256; binding: VersionBinding; acceptance: Acceptance.Outcome; }
+export interface FinalConfirmationSource { materialFingerprint: Protocol.Sha256; mutationRevision: Specs.MutationRevision;
+  baselineRevision: Specs.MutationRevision; policyFingerprint: Protocol.Sha256; historyFingerprint: Protocol.Sha256;
+  generationFingerprint: Protocol.Sha256; reviewFingerprint: Protocol.Sha256; acceptancePlanFingerprint: Protocol.Sha256;
+  acceptanceRecordsFingerprint: Protocol.Sha256; artifactFingerprint: Protocol.Sha256; }
+export interface FinalConfirmationRecord { schema: "ait-final-confirmation/2" | "ait-final-confirmation/1"; state: "confirmed";
+  request: { version: Protocol.VersionId; instanceId: string; recordedAt: Protocol.Timestamp;
+    source: FinalConfirmationSource; artifactPaths: Protocol.ProjectPath[] };
+  result: FinalConfirmation; confirmation: Specs.Confirmation; }
+export interface FinalVersionEvaluation { snapshot: Specs.MutationSnapshot; baseline: Specs.MutationSnapshot;
+  validation: Specs.ValidationInput; evidence: Specs.VerifiedEvidenceSnapshot; confirmation: Specs.Confirmation;
+  acceptance: Acceptance.Outcome; fingerprint: Protocol.Sha256; artifactPaths: Protocol.ProjectPath[]; }
 export interface VersionState {
   version: Protocol.VersionId;
   title: string | null;
@@ -195,7 +119,7 @@ export interface VersionState {
   revision: Protocol.Sha256;
   createdAt: Protocol.Timestamp;
   mergedAt: Protocol.Timestamp | null;
-  binding: VersionBinding;
+  binding: VersionBinding & { codeBase: string | null };
   pending: Protocol.Issue[];
   confirmationToken: string | null;
   migration?: {
@@ -217,33 +141,17 @@ export interface VersionState {
   }[];
 }
 
-export interface VersionProgressProposal {
-  sourceRevision: Protocol.Sha256;
-  versionRevision: Protocol.Sha256;
-  version: Protocol.VersionId;
-  layer: Protocol.Layer;
-  commit: "none" | "pending" | "reopen";
-  phase: Protocol.Phase;
-  committed: Protocol.ChunkId[];
-  reopened: Protocol.ChunkId[];
-  changes: string[];
-  invalidatedChanges: string[];
-  checkpoint: Specs.MutationRevision | null;
-  writes: Foundation.WriteSet;
-}
 
-export interface PrepareVersionProgressInput {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-  before: Specs.MutationSnapshot;
-  working: Specs.MutationSnapshot;
-  layer: Protocol.Layer;
-  expectedPhase: Protocol.Phase;
-  nextPhase: Protocol.Phase;
-  commit: "none" | "pending" | "reopen";
-  checkpointRevision?: Specs.MutationRevision;
-}
-
+export interface VersionProgressProposal { sourceRevision: Protocol.Sha256; versionRevision: Protocol.Sha256;
+  version: Protocol.VersionId; layer: Protocol.Layer; commit: "none" | "pending" | "reopen"; phase: Protocol.Phase;
+  committed: Protocol.ChunkId[]; reopened: Protocol.ChunkId[]; changes: string[]; invalidatedChanges: string[];
+  writes: Foundation.WriteSet; }
+export interface PrepareVersionProgressInput { project: Protocol.ProjectContext; version: Protocol.VersionId;
+  before: Specs.MutationSnapshot; working: Specs.MutationSnapshot; layer: Protocol.Layer;
+  expectedPhase: Protocol.Phase; nextPhase: Protocol.Phase; commit: "none" | "pending" | "reopen"; }
+export interface MigrationInspection { protocol: "spec-migration/1"; sourceProfile: "legacy-v019";
+  targetProfile: "spec-evolution/1"; baselineFingerprint: Protocol.Sha256; eligible: boolean;
+  blockers: { code: string; message: string }[]; }
 export interface MigrationPreflight {
   protocol: "spec-migration/1";
   sourceProfile: "legacy-v019";
@@ -256,78 +164,25 @@ export interface MigrationPreflight {
   docsCommit: string;
 }
 
-type VersionCheckpointLayer = "start" | Protocol.Layer;
 
-interface EncodedCheckpointStorageEntryAbsent {
-  path: Protocol.ProjectPath;
-  key: Specs.StorageKey;
-  state: "absent";
-}
-
-interface EncodedCheckpointStorageEntryLoaded {
-  path: Protocol.ProjectPath;
-  key: Specs.StorageKey;
-  state: "loaded";
-  sha256: Protocol.Sha256;
-  bytesBase64: string;
-}
-
-type EncodedCheckpointStorageEntry =
-  | EncodedCheckpointStorageEntryAbsent
-  | EncodedCheckpointStorageEntryLoaded;
-
-interface EncodedVersionCheckpoint {
-  schema: "ait-spec-checkpoint/1";
-  version: Protocol.VersionId;
-  layer: VersionCheckpointLayer;
-  phase: Protocol.Phase;
-  mutationRevision: Specs.MutationRevision;
-  snapshot: {
-    semantic: Omit<Specs.Snapshot, "project">;
-    storage: Omit<Specs.StorageSnapshot, "project" | "entries"> & {
-      entries: EncodedCheckpointStorageEntry[];
-    };
-    policy: Specs.ValidationPolicy;
-    profileState: Specs.ProfileState;
-    history: Specs.ChangeHistory | null;
-    revision: Specs.MutationRevision;
-  };
-}
-
-interface VersionMetaState {
-  path: Protocol.ProjectPath;
-  bytes: Uint8Array;
-  sha256: Protocol.Sha256;
-  meta: VersionMeta;
-}
-
-interface PreparedWorkingVersion {
-  snapshot: Specs.MutationSnapshot;
-  writes: Foundation.WriteSet;
-  sourceRevision: Protocol.Sha256;
-  migrationFingerprint: Protocol.Sha256 | null;
-  migrationPreflight?: MigrationPreflightDetail;
-}
-
-interface MigrationPreflightDetail {
-  result: MigrationPreflight;
-  baseline: Specs.MutationSnapshot;
+export interface FinalAcceptanceSources { version: Protocol.VersionId; instanceId: string;
+  snapshot: Specs.MutationSnapshot; acceptance: Acceptance.Outcome; }
+type Lifecycle = NonNullable<VersionMeta["lifecycle"]>;
+interface VersionMetaState { path: Protocol.ProjectPath; bytes: Uint8Array; sha256: Protocol.Sha256; meta: VersionMeta; }
+interface MigrationArtifactCandidates { hostCommit: string;
+  entries: { path: Protocol.ProjectPath; sha256: Protocol.Sha256; mode: number; byteLength: number }[];
+  fingerprint: Protocol.Sha256; }
+interface MigrationPreflightDetail { result: MigrationPreflight; baseline: Specs.MutationSnapshot;
   artifacts: NonNullable<Specs.Snapshot["migration"]>["artifacts"];
   auxiliaryFiles: NonNullable<Specs.Snapshot["migration"]>["auxiliaryFiles"];
-}
-
+  artifactCandidates: MigrationArtifactCandidates; }
+interface PreparedWorkingVersion { snapshot: Specs.MutationSnapshot; writes: Foundation.WriteSet;
+  sourceRevision: Protocol.Sha256; migrationFingerprint: Protocol.Sha256 | null;
+  migrationPreflight?: MigrationPreflightDetail; }
 const VERSION_ID_PATTERN = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
-const CHECKPOINT_SCHEMA = "ait-spec-checkpoint/1" as const;
 const PROFILE_PATH = "project-docs/.meta/profile.json";
 const VERSION_META_ROOT = "project-docs/.meta/versions";
-const CHECKPOINT_ROOT = "project-docs/.meta/spec-checkpoints";
-const ZERO_SHA256 = "0".repeat(64);
-
-// ---------------------------------------------------------------------------
-// 错误
-// ---------------------------------------------------------------------------
-
 export type VersionManagerErrorCode =
   | "ACTIVE_VERSION_EXISTS"
   | "VERSION_NOT_FOUND"
@@ -372,6 +227,47 @@ function isEnoent(err: unknown): boolean {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** 仅用于尚未执行任何副作用的旧版只读预检；已有结构化异常保持原样。 */
+function runLegacyPurePreflight<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (error !== null && typeof error === "object" &&
+        "details" in error && error.details !== undefined) throw error;
+    const original = error instanceof Error ? error : Object.assign(new Error(
+      error !== null && typeof error === "object" && "message" in error && typeof error.message === "string"
+        ? error.message : String(error)), error !== null && typeof error === "object" &&
+        "code" in error && typeof error.code === "string" ? { code: error.code } : {});
+    throw Object.assign(original, { details: { effect: "none",
+      retryable: false, issues: [] } satisfies NonNullable<Protocol.Failure["details"]> });
+  }
+}
+
+const legacyCommitPreflightFailures = new WeakSet<Error>();
+const legacyConfirmSettledAcceptanceOutcomes = new WeakSet<AcceptanceOutcome>();
+const legacyConfirmAcceptanceRejections = new WeakSet<Error>();
+
+/** 包内直属旧版 confirm 适配器专用；只识别真实验收终态产生的原错误。 */
+export function isLegacyConfirmAcceptanceRejection(error: unknown): error is Error {
+  return error instanceof Error && legacyConfirmAcceptanceRejections.has(error);
+}
+
+/** 包内直属适配器专用；嵌套 commit 的调用方可能已写入，不能在这里声明 none。 */
+export function isLegacyCommitPreflightFailure(error: unknown): error is Error {
+  return error instanceof Error && legacyCommitPreflightFailures.has(error);
+}
+
+function runLegacyCommitPreflight<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof Error && !("details" in error && error.details !== undefined)) {
+      legacyCommitPreflightFailures.add(error);
+    }
+    throw error;
+  }
 }
 
 /** 同步领域阶段由 API worker 执行；进度只观察结果，原异常保持原样。 */
@@ -946,10 +842,9 @@ function failure<T>(
     line?: number;
     retryable?: boolean;
     effect?: "none" | "rolled-back" | "partial";
-    recoveryId?: string | null;
     issues?: Protocol.Issue[];
   } = {},
-): Protocol.Result<T> {
+): Protocol.Failure {
   const issues = options.issues ?? [{
     code,
     message: error,
@@ -967,7 +862,6 @@ function failure<T>(
       issues,
       retryable: options.retryable ?? false,
       effect: options.effect ?? "none",
-      recoveryId: options.recoveryId ?? null,
     },
   };
 }
@@ -980,7 +874,7 @@ function caughtFailure<T>(error: unknown, label: string): Protocol.Result<T> {
       : "INTERNAL_ERROR";
   const supported = new Set<string>([
     "USAGE_ERROR", "INVALID_PATH", "READ_FAILED", "WRITE_FAILED",
-    "SOURCE_MISSING", "SOURCE_INVALID", "STALE_INPUT", "RECOVERY_PENDING",
+    "SOURCE_MISSING", "SOURCE_INVALID", "STALE_INPUT",
     "PROJECT_NOT_READY", "NO_ACTIVE_VERSION", "ACTIVE_VERSION_EXISTS",
     "ACTIVE_VERSION_CONFLICT", "VERSION_NOT_FOUND", "PHASE_NOT_OPEN",
     "SPEC_INVALID", "MUTATION_CONFLICT", "COMMIT_EMPTY", "MIGRATION_REQUIRED",
@@ -1020,7 +914,8 @@ function validateProjectContext(
   project: Protocol.ProjectContext,
 ): Protocol.Result<Protocol.ProjectContext> {
   if (
-    project === null || typeof project !== "object" ||
+    project === null || typeof project !== "object" || Array.isArray(project) ||
+    !exactJson(project, ["cwd", "docsRoot", "metaRoot"]) ||
     typeof project.cwd !== "string" || typeof project.docsRoot !== "string" ||
     typeof project.metaRoot !== "string" || !path.isAbsolute(project.cwd) ||
     !path.isAbsolute(project.docsRoot) || !path.isAbsolute(project.metaRoot) ||
@@ -1062,7 +957,7 @@ export interface VersionMetadataLayout {
   docsPath: Protocol.ProjectPath;
 }
 
-/** Canonical metadata layout shared by lifecycle and repository recovery. */
+/** Canonical metadata layout shared by version business operations. */
 export function versionMetadataLayout(input: {
   version: Protocol.VersionId;
 }): Protocol.Result<VersionMetadataLayout> {
@@ -1101,36 +996,18 @@ function metaProjectPath(version: Protocol.VersionId): Protocol.ProjectPath {
   return layout.data.projectPath;
 }
 
-function checkpointProjectPath(
-  version: Protocol.VersionId,
-  layer: VersionCheckpointLayer,
-  revision: Specs.MutationRevision,
-): Protocol.ProjectPath {
-  return `${CHECKPOINT_ROOT}/${version}/${layer}/${revision}.json`;
-}
-
-function checkpointsOf(
-  lifecycle: VersionLifecycleProjection,
-): Partial<Record<Protocol.Layer, Specs.MutationRevision>> {
-  return { ...lifecycle.checkpoints };
-}
-
-function copyLifecycle(
-  lifecycle: VersionLifecycleProjection,
-): VersionLifecycleProjection {
-  return {
-    protocol: "spec-lifecycle/1",
-    mutationRevision: lifecycle.mutationRevision,
-    committedBatchIds: [...lifecycle.committedBatchIds],
-    invalidatedBatchIds: [...lifecycle.invalidatedBatchIds],
-    startCheckpoint: lifecycle.startCheckpoint,
-    checkpoints: checkpointsOf(lifecycle),
-  };
-}
-
+type EncodedBaseEntry = { path: string; key: Specs.StorageKey; state: "absent" } |
+  { path: string; key: Specs.StorageKey; state: "loaded"; sha256: string; bytesBase64: string };
+type EncodedCheckpointStorageEntry = EncodedBaseEntry;
+interface EncodedBaseSnapshot { semantic: Omit<Specs.Snapshot, "project">;
+  storage: Omit<Specs.StorageSnapshot, "project" | "entries"> & { entries: EncodedBaseEntry[] };
+  policy: Specs.ValidationPolicy; profileState: Specs.ProfileState; history: Specs.ChangeHistory | null; revision: string; }
+interface EncodedVersionCheckpoint { schema: "ait-spec-checkpoint/1"; version: string; layer: string;
+  phase: Protocol.Phase; mutationRevision: string; snapshot: EncodedBaseSnapshot; }
+const CHECKPOINT_SCHEMA = "ait-spec-checkpoint/1" as const;
 function copyProjectNeutralSnapshot(
   snapshot: Specs.MutationSnapshot,
-): EncodedVersionCheckpoint["snapshot"] {
+): EncodedBaseSnapshot {
   const { project: _semanticProject, ...semantic } = snapshot.semantic;
   const { project: _storageProject, entries, ...storage } = snapshot.storage;
   return {
@@ -1159,23 +1036,6 @@ function encodeCanonicalJson(value: unknown): Uint8Array {
   return new Uint8Array(Buffer.from(`${canonicalJson(value)}\n`, "utf8"));
 }
 
-function checkpointBytes(input: {
-  version: Protocol.VersionId;
-  layer: VersionCheckpointLayer;
-  phase: Protocol.Phase;
-  snapshot: Specs.MutationSnapshot;
-}): Uint8Array {
-  const envelope: EncodedVersionCheckpoint = {
-    schema: CHECKPOINT_SCHEMA,
-    version: input.version,
-    layer: input.layer,
-    phase: input.phase,
-    mutationRevision: input.snapshot.revision,
-    snapshot: copyProjectNeutralSnapshot(input.snapshot),
-  };
-  return encodeCanonicalJson(envelope);
-}
-
 function exactJson(value: unknown, expected: readonly string[]): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const keys = Object.keys(value).sort(compareStr);
@@ -1183,7 +1043,7 @@ function exactJson(value: unknown, expected: readonly string[]): value is Record
     keys.every((key, index) => key === [...expected].sort(compareStr)[index]);
 }
 
-function decodeCheckpointEnvelope(
+function decodeHistoricalBaseEnvelope(
   bytes: Uint8Array,
   file: string,
 ): Protocol.Result<EncodedVersionCheckpoint> {
@@ -1295,7 +1155,7 @@ function decodeCheckpointSnapshot(
     history: snapshot.history,
     revision: snapshot.revision,
   };
-  const parsed = SpecsMutationSnapshotSchema.safeParse(rebound);
+  const parsed = parseDecodedCheckpointSnapshot(rebound);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
     return failure("SOURCE_INVALID", `checkpoint snapshot is invalid: ${first?.message ?? file}`, {
@@ -1309,7 +1169,7 @@ function decodeCheckpointSnapshot(
       ? failure("SOURCE_INVALID", `checkpoint semantic revision is invalid: ${file}`, { file })
       : semantic;
   }
-  const mutation = hashMutation((({ revision: _revision, ...rest }) => rest)(parsed.data));
+  const mutation = hashDecodedMutationSnapshot((({ revision: _revision, ...rest }) => rest)(parsed.data));
   if (
     !mutation.ok || mutation.data !== parsed.data.revision ||
     parsed.data.revision !== envelope.mutationRevision
@@ -1321,6 +1181,67 @@ function decodeCheckpointSnapshot(
   return success(parsed.data);
 }
 
+
+function lifecyclePath(version: string): string { return "project-docs/.meta/spec-lifecycle/" + version + ".json"; }
+export function encodeLayerLifecycleState(state: LayerLifecycleState): Protocol.Result<Buffer> {
+  const checked = LayerLifecycleStateSchema.safeParse(state);
+  if (!checked.success) return failure("SOURCE_INVALID", "layer lifecycle state is invalid");
+  const snapshot = checkedMutationSnapshot(checked.data.base, "base"); if (!snapshot.ok) return snapshot;
+  return success(Buffer.from(encodeCanonicalJson({ ...checked.data, base: copyProjectNeutralSnapshot(snapshot.data) })));
+}
+export async function readLayerLifecycleState(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
+Protocol.AsyncResult<{ state: LayerLifecycleState; before: Buffer }> {
+  try {
+    if (!exactJson(input, ["project", "version"])) return failure("USAGE_ERROR", "layer lifecycle requires project and version");
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    const file = lifecyclePath(version.data), read = await readBytes({ scope: { root: project.data.cwd }, path: file });
+    if (!read.ok) return read;
+    if (read.data.state === "unreadable") return failure("READ_FAILED", read.data.issue.message, { file, issues: [read.data.issue] });
+    if (read.data.state === "absent") return failure("SOURCE_MISSING", "version has no original specification source", { file });
+    const decoded = decodeRecord({ format: "json", bytes: read.data.bytes }); if (!decoded.ok) return decoded;
+    const value = decoded.data.value;
+    if (!exactJson(value, ["schema", "version", "instanceId", "epochs", "originalRequest", "base"]) ||
+        value.schema !== "ait-layer-lifecycle/2" || value.version !== version.data ||
+        !exactJson(value.base, ["semantic", "storage", "policy", "profileState", "history", "revision"])) {
+      return failure("SOURCE_INVALID", "layer lifecycle has an invalid current business shape", { file });
+    }
+    const base = decodeCheckpointSnapshot({ schema: CHECKPOINT_SCHEMA, version: version.data, layer: "start", phase: "empty",
+      mutationRevision: String(value.base.revision), snapshot: value.base as unknown as EncodedBaseSnapshot }, project.data, file);
+    if (!base.ok) return base;
+    const checked = LayerLifecycleStateSchema.safeParse({ ...value, base: base.data });
+    if (!checked.success || !sameVersionRef(base.data.semantic.version, { kind: "version", id: version.data })) {
+      return failure("SOURCE_INVALID", "layer lifecycle base belongs to another version", { file });
+    }
+    return success({ state: checked.data, before: Buffer.from(read.data.bytes) });
+  } catch (error) { return caughtFailure(error, "cannot read layer lifecycle"); }
+}
+export async function readVersionBase(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
+Protocol.AsyncResult<Specs.Snapshot> {
+  if (!exactJson(input, ["project", "version"])) return failure("USAGE_ERROR", "version base requires project and version");
+  const project = validateProjectContext(input.project); if (!project.ok) return project;
+  const version = validateVersionId(input.version); if (!version.ok) return version;
+  const source = await readLayerLifecycleState(input);
+  if (source.ok) return success(source.data.state.base.semantic);
+  const metadata = await readVersionMetaState(input.project, input.version);
+  if (!metadata.ok) return metadata;
+  const lifecycle = metadata.data.meta.lifecycle;
+  if (lifecycle?.protocol !== "spec-lifecycle/1" || !isMerged(metadata.data.meta)) return source;
+  const file = "project-docs/.meta/spec-checkpoints/" + input.version + "/start/" + lifecycle.startCheckpoint + ".json";
+  const raw = await readBytes({ scope: { root: input.project.cwd }, path: file }); if (!raw.ok) return raw;
+  if (raw.data.state === "unreadable") return failure("READ_FAILED", raw.data.issue.message, { file, issues: [raw.data.issue] });
+  if (raw.data.state === "absent") return failure("SOURCE_MISSING", "historical original specification source is missing", { file });
+  const envelope = decodeHistoricalBaseEnvelope(raw.data.bytes, file); if (!envelope.ok) return envelope;
+  if (envelope.data.version !== input.version || envelope.data.layer !== "start" ||
+      envelope.data.mutationRevision !== lifecycle.startCheckpoint) return failure("SOURCE_INVALID", "historical base source identity is invalid", { file });
+  const snapshot = decodeCheckpointSnapshot(envelope.data, input.project, file);
+  return snapshot.ok ? success(snapshot.data.semantic) : snapshot;
+}
+function currentMetadata(meta: VersionMeta): VersionMeta {
+  const { recovery_journal: _historical, ...current } = meta;
+  const checked = SpecEvolutionVersionMetaSchema.parse(current);
+  return checked as VersionMeta;
+}
 function batchTouchedIds(batch: Specs.ChangeBatch): Protocol.ChunkId[] {
   const output: Protocol.ChunkId[] = [];
   const seen = new Set<string>();
@@ -1362,6 +1283,13 @@ function batchTouchedIds(batch: Specs.ChangeBatch): Protocol.ChunkId[] {
     add(record.consumer);
     add(record.provider);
   });
+  for (const disposition of batch.changes.migration?.chunks ?? []) {
+    add(disposition.source_id);
+    if ("target_ids" in disposition) disposition.target_ids.forEach(add);
+  }
+  for (const disposition of batch.changes.migration?.artifacts ?? []) {
+    if ("target_tdd_root" in disposition && disposition.target_tdd_root !== null) add(disposition.target_tdd_root);
+  }
   return output;
 }
 
@@ -1398,7 +1326,6 @@ function phaseRank(phase: Protocol.Phase): number {
     case "tdd-confirm": return 6;
     case "version-confirmed": return 8;
     case "merged": return 9;
-    case "recovery-pending": return 10;
   }
 }
 
@@ -1503,26 +1430,29 @@ function checkedMutationSnapshot(
   return success(parsed.data);
 }
 
-function migrationPending(snapshot: Specs.Snapshot): {
+function migrationPending(snapshot: Specs.Snapshot): Protocol.Result<{
   sourceIds: Protocol.ChunkId[];
   artifacts: Protocol.ProjectPath[];
   auxiliary: Protocol.SpecFile[];
-} {
+}> {
   const migration = snapshot.migration;
-  if (migration === undefined) return { sourceIds: [], artifacts: [], auxiliary: [] };
+  if (migration === undefined) return success({ sourceIds: [], artifacts: [], auxiliary: [] });
+  const selection = readMigrationArtifactSelection({ snapshot }); if (!selection.ok) return selection;
+  const required = new Set(selection.data.requiredPaths);
   const chunks = new Set(migration.dispositions.chunks.map((item) => item.source_id));
   const artifacts = new Set(migration.dispositions.artifacts.map((item) => item.source_path));
   const artifactStates = new Map(
     migration.artifactStates.map((item) => [item.sourcePath, item] as const),
   );
   const auxiliary = new Set(migration.dispositions.auxiliary_files.map((item) => item.path));
-  return {
+  return success({
     sourceIds: migration.sourceChunks.map((chunk) => chunk.id).filter((id) => !chunks.has(id)),
     artifacts: migration.artifacts
+      .filter((item) => required.has(item.path))
       .map((item) => item.path)
       .filter((item) => !artifacts.has(item) || artifactStates.get(item)?.status !== "verified"),
     auxiliary: migration.auxiliaryFiles.map((item) => item.path).filter((item) => !auxiliary.has(item)),
-  };
+  });
 }
 
 function phaseCompatibility(meta: VersionMeta, phase: Protocol.Phase): VersionMeta {
@@ -1603,28 +1533,6 @@ function writeSetSourceRevision(input: {
   }));
 }
 
-async function revalidateVersionProgressSource(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-  expectedMutationRevision: Specs.MutationRevision;
-  expectedSourceRevision: Protocol.Sha256;
-}): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  const current = await readMutationSnapshot({
-    project: input.project,
-    version: { kind: "version", id: input.version },
-  });
-  if (!current.ok) return current;
-  if (current.data.revision !== input.expectedMutationRevision) {
-    return failure("STALE_INPUT", "version mutation snapshot changed", {
-      retryable: true,
-    });
-  }
-  // The finite write-set validator below accepts exactly the approved metadata
-  // before or after bytes. Recomputing the composite source hash here would
-  // reject the transaction's own already-applied metadata participant.
-  return success({ revision: input.expectedSourceRevision });
-}
-
 function versionProjectionRevision(meta: VersionMeta): Protocol.Sha256 {
   return sha256Hex(canonicalJson({
     protocol: "ait-version-progress/1",
@@ -1642,7 +1550,7 @@ function writeForBytes(
   projectPath: Protocol.ProjectPath,
   before: Foundation.Before,
   bytes: Uint8Array,
-): Foundation.Write {
+): Extract<Foundation.Write, { action: "write" }> {
   return { path: projectPath, before, action: "write", bytes: new Uint8Array(bytes) };
 }
 
@@ -1656,261 +1564,9 @@ function metaWrite(
     changes: [writeForBytes(
       before.path,
       { state: "loaded", sha256: before.sha256 },
-      new Uint8Array(Buffer.from(dumpModel(after), "utf8")),
+      new Uint8Array(Buffer.from(dumpModel(currentMetadata(after)), "utf8")),
     )],
   };
-}
-
-async function rejectLinkedCheckpointTarget(
-  project: Protocol.ProjectContext,
-  projectPath: Protocol.ProjectPath,
-): Protocol.AsyncResult<null> {
-  const absolute = projectPathToAbsolute(project, projectPath);
-  try {
-    const state = await fs.promises.lstat(absolute);
-    if (state.isSymbolicLink() || !state.isFile()) {
-      return failure("INVALID_PATH", `checkpoint target is not a regular unlinked file: ${projectPath}`, {
-        file: projectPath,
-      });
-    }
-    return success(null);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return success(null);
-    return failure("READ_FAILED", `cannot inspect checkpoint target: ${errorMessage(error)}`, {
-      file: projectPath,
-    });
-  }
-}
-
-async function checkpointWrite(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-  layer: VersionCheckpointLayer;
-  phase: Protocol.Phase;
-  snapshot: Specs.MutationSnapshot;
-}): Protocol.AsyncResult<{ write: Foundation.Write | null; path: Protocol.ProjectPath }> {
-  const projectPath = checkpointProjectPath(
-    input.version,
-    input.layer,
-    input.snapshot.revision,
-  );
-  const linked = await rejectLinkedCheckpointTarget(input.project, projectPath);
-  if (!linked.ok) return linked;
-  const bytes = checkpointBytes(input);
-  const state = await readBytes({ scope: { root: input.project.cwd }, path: projectPath });
-  if (!state.ok) return state;
-  if (state.data.state === "unreadable") {
-    return failure("READ_FAILED", state.data.issue.message, {
-      file: projectPath,
-      issues: [state.data.issue],
-    });
-  }
-  if (state.data.state === "loaded") {
-    if (!Buffer.from(state.data.bytes).equals(Buffer.from(bytes))) {
-      return failure("MUTATION_CONFLICT", `checkpoint path already contains different bytes: ${projectPath}`, {
-        file: projectPath,
-      });
-    }
-    return success({ write: null, path: projectPath });
-  }
-  return success({
-    path: projectPath,
-    write: writeForBytes(projectPath, { state: "absent" }, bytes),
-  });
-}
-
-async function revalidateWriteSet(
-  writeSet: Foundation.WriteSet,
-  revision: Protocol.Sha256,
-): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  for (const change of writeSet.changes) {
-    const state = await readBytes({ scope: writeSet.scope, path: change.path });
-    if (!state.ok) return state;
-    if (state.data.state === "unreadable") {
-      return failure("READ_FAILED", state.data.issue.message, {
-        file: change.path,
-        issues: [state.data.issue],
-      });
-    }
-    const matchesBefore = change.before.state === "absent"
-      ? state.data.state === "absent"
-      : state.data.state === "loaded" && state.data.sha256 === change.before.sha256;
-    const matchesAfter = change.action === "delete"
-      ? state.data.state === "absent"
-      : state.data.state === "loaded" &&
-        state.data.sha256 === sha256Bytes(change.bytes) &&
-        Buffer.from(state.data.bytes).equals(Buffer.from(change.bytes));
-    if (!matchesBefore && !matchesAfter) {
-      return failure("STALE_INPUT", `version target changed before execution: ${change.path}`, {
-        file: change.path,
-        retryable: true,
-      });
-    }
-  }
-  return success({ revision });
-}
-
-function writeSetFingerprint(writeSets: readonly Foundation.WriteSet[]): Protocol.Sha256 {
-  return sha256Hex(canonicalJson(writeSets.map((writeSet) => ({
-    root: path.resolve(writeSet.scope.root),
-    allowRoot: writeSet.scope.allowRoot ?? false,
-    ...(writeSet.scope.directoryMode === undefined
-      ? {}
-      : { directoryMode: writeSet.scope.directoryMode }),
-    changes: writeSet.changes.map((change) => ({
-      path: change.path,
-      before: change.before,
-      action: change.action,
-      after: change.action === "write"
-        ? {
-            sha256: sha256Bytes(change.bytes),
-            bytes: change.bytes.byteLength,
-            ...(change.afterMode === undefined
-              ? {}
-              : { afterMode: change.afterMode }),
-          }
-        : null,
-    })),
-  }))));
-}
-
-async function executePreparedMutation<T>(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionRef;
-  purpose: MutationPurpose;
-  sourceRevision: Protocol.Sha256;
-  mutationId: string;
-  writeSets: Foundation.WriteSet[];
-  result: T;
-  plan?: MutationPlan;
-  resumeCommitPlan?: true;
-  revalidate?: () => Protocol.AsyncResult<{ revision: Protocol.Sha256 }>;
-  resultFromPlan?: (plan: MutationPlan) => Protocol.AsyncResult<T>;
-}): Protocol.AsyncResult<T> {
-  let prepared: MutationPlan;
-  let recovery: "resume" | undefined;
-  let result = input.result;
-  const existing = await readMutation({
-    project: input.project,
-    mutationId: input.mutationId,
-  });
-  if (!existing.ok) return existing;
-  if (existing.data !== null) {
-    const stored = existing.data.plan;
-    if (
-      stored.input.mutationId !== input.mutationId ||
-      stored.input.intent.purpose !== input.purpose ||
-      stored.input.intent.sourceRevision !== input.sourceRevision ||
-      !sameVersionRef(stored.input.intent.version, input.version)
-    ) {
-      return failure("MUTATION_CONFLICT", "stored mutation belongs to a different version request", {
-        recoveryId: stored.storage.recoveryId,
-      });
-    }
-    if (
-      input.plan !== undefined &&
-      (
-        input.plan.fingerprint !== stored.fingerprint ||
-        input.plan.storage.recoveryId !== stored.storage.recoveryId
-      )
-    ) {
-      return failure("MUTATION_CONFLICT", "supplied mutation plan differs from the immutable record", {
-        recoveryId: stored.storage.recoveryId,
-      });
-    }
-    prepared = stored;
-    if (input.resultFromPlan !== undefined) {
-      const storedResult = await input.resultFromPlan(stored);
-      if (!storedResult.ok) return storedResult;
-      result = storedResult.data;
-    }
-    if (existing.data.state === "completed") return success(result);
-    if (
-      (existing.data.state === "partial" && input.resumeCommitPlan !== true) ||
-      !existing.data.canResume
-    ) {
-      return failure("RECOVERY_PENDING", "stored mutation requires explicit recovery", {
-        effect: "partial",
-        recoveryId: stored.storage.recoveryId,
-        retryable: existing.data.canResume,
-      });
-    }
-    recovery = "resume";
-  } else {
-    if (input.plan !== undefined) {
-      return failure("SOURCE_MISSING", "stored mutation plan is no longer available", {
-        recoveryId: input.plan.storage.recoveryId,
-      });
-    }
-    const requestedSets = input.writeSets.filter((set) => set.changes.length > 0);
-    if (requestedSets.length === 0) return success(result);
-    const requestFingerprint = writeSetFingerprint(requestedSets);
-    const planned = await prepareMutation({
-      project: input.project,
-      mutationId: input.mutationId,
-      requestFingerprint,
-      intent: {
-        version: input.version,
-        purpose: input.purpose,
-        sourceRevision: input.sourceRevision,
-      },
-      fileSets: requestedSets,
-    });
-    if (!planned.ok) return planned;
-    prepared = planned.data;
-  }
-  const sets = prepared.input.fileSets.filter((set) => set.changes.length > 0);
-  const approval: Foundation.OperationApproval = {
-    project: input.project,
-    version: input.version,
-    purpose: input.purpose,
-    expectedRevision: input.sourceRevision,
-    grants: prepared.executionUses.map((use) => use.grant),
-  };
-  return withVerifiedOperation({
-    authorize: async () => success(approval),
-    revalidate: async () => {
-      if (input.revalidate !== undefined) {
-        const source = await input.revalidate();
-        if (!source.ok) return source;
-        if (source.data.revision !== input.sourceRevision) {
-          return failure("STALE_INPUT", "version mutation source changed", {
-            retryable: true,
-          });
-        }
-      }
-      for (const set of sets) {
-        const checked = await revalidateWriteSet(set, input.sourceRevision);
-        if (!checked.ok) return checked;
-      }
-      return success({ revision: input.sourceRevision });
-    },
-    execute: async (operation) => {
-      const outcome = await executeMutation({
-        operation,
-        plan: prepared,
-        ...(recovery === undefined ? {} : { recovery }),
-      });
-      if (!outcome.ok) return outcome;
-      if (outcome.data.status === "completed") return success(result);
-      return failure("WRITE_FAILED", `version mutation ended ${outcome.data.status}`, {
-        effect: outcome.data.status === "rolled-back" ? "rolled-back" : "partial",
-        recoveryId: outcome.data.recoveryId,
-        retryable: outcome.data.status === "rolled-back",
-        issues: outcome.data.issues,
-      });
-    },
-  });
-}
-
-function isMutationPlan(value: unknown): value is MutationPlan {
-  return value !== null && typeof value === "object" &&
-    "input" in value && "fingerprint" in value && "executionUses" in value;
-}
-
-function deterministicMutationId(prefix: string, payload: unknown): string {
-  return `${prefix}-${sha256Hex(canonicalJson(payload)).slice(0, 48)}`;
 }
 
 function stageMatchesLayer(
@@ -1921,7 +1577,7 @@ function stageMatchesLayer(
 }
 
 function validateLifecycleAgainstHistory(
-  lifecycle: VersionLifecycleProjection,
+  lifecycle: Lifecycle,
   working: Specs.MutationSnapshot,
 ): Protocol.Result<null> {
   const historyIds = new Set((working.history?.batches ?? []).map((batch) => batch.id));
@@ -1941,7 +1597,7 @@ function validateLifecycleAgainstHistory(
 }
 
 function lockedTouchedIds(
-  lifecycle: VersionLifecycleProjection,
+  lifecycle: Lifecycle,
   history: Specs.ChangeHistory | null,
   snapshot: Specs.Snapshot,
   layer: Protocol.Layer,
@@ -2013,6 +1669,19 @@ function sameCoverageRuns(
   return expected.size === left.length && right.every((run) => expected.has(canonicalJson(run)));
 }
 
+/** Compare only the canonical set fields of a complete TEST coverage record. */
+function sameCoverageRecord(
+  left: Specs.TestCoverage | undefined,
+  right: Specs.TestCoverage | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.test === right.test && left.kind === right.kind &&
+    (["subjects", "testTdds", "childTests", "unitTargets"] as const)
+      .every((field) => sameCoverageMembers(left[field], right[field])) &&
+    new Set(left.requiredRuns.map((run) => run.id)).size === left.requiredRuns.length &&
+    new Set(right.requiredRuns.map((run) => run.id)).size === right.requiredRuns.length &&
+    sameCoverageRuns(left.requiredRuns, right.requiredRuns);
+}
 function lockedCoverageBirthAllowed(input: {
   batch: Specs.ChangeBatch;
   coverage: Specs.TestCoverage;
@@ -2092,6 +1761,8 @@ function lockedWriteConflict(
   locked: ReadonlySet<Protocol.ChunkId>,
   before: Specs.Snapshot,
   working: Specs.Snapshot,
+  existingAttachments: ReadonlySet<string> = new Set(),
+  originCoverage: ReadonlyMap<string, Specs.TestCoverage> = new Map(),
 ): Protocol.ChunkId | undefined {
   const existing = new Set(before.chunks.map((chunk) => chunk.id));
   const currentNodes = new Map<Protocol.ChunkId, Specs.NodeFact>(before.chunks.map((chunk) => [
@@ -2119,8 +1790,10 @@ function lockedWriteConflict(
     batch.changes.graph.artifactBindings.set.forEach((binding) => add(binding.owner));
     batch.changes.graph.artifactBindings.removeOwners.forEach(add);
     for (const nextCoverage of batch.changes.graph.testCoverage.set) {
+      const original = originCoverage.get(batch.id);
+      const originRefinement = original !== undefined && sameCoverageField(original, nextCoverage);
       if (locked.has(nextCoverage.test)) {
-        if (!lockedCoverageBirthAllowed({
+        if (!originRefinement && !lockedCoverageBirthAllowed({
           batch,
           coverage: nextCoverage,
           previous: coverage.get(nextCoverage.test),
@@ -2131,7 +1804,12 @@ function lockedWriteConflict(
         })) return nextCoverage.test;
         changedLockedCoverage.add(nextCoverage.test);
       }
-      coverage.set(nextCoverage.test, nextCoverage);
+      // This one independently verified origin append has already matched the
+      // actual canonical candidate by member/run sets. Keep that exact owner
+      // record for the final check instead of rejecting legal caller ordering.
+      coverage.set(nextCoverage.test, originRefinement
+        ? working.testCoverage.find((record) => record.test === nextCoverage.test) ?? nextCoverage
+        : nextCoverage);
     }
     batch.changes.graph.testCoverage.removeTests.forEach(add);
     batch.changes.graph.interfaceExports.set.forEach((record) => add(record.boundary));
@@ -2149,7 +1827,7 @@ function lockedWriteConflict(
       const structuralBirth =
         (edge.rel === "derives" || edge.rel === "decomposes" || edge.rel === "details") &&
         lockedSource && !lockedTarget && existing.has(edge.src) && newNodes.has(edge.dst);
-      if (!structuralBirth) return lockedSource ? edge.src : edge.dst;
+      if (!structuralBirth && !existingAttachments.has(attachmentKey(edge))) return lockedSource ? edge.src : edge.dst;
     }
     const directConflict = direct.find((id) => locked.has(id));
     if (directConflict !== undefined) return directConflict;
@@ -2167,11 +1845,229 @@ function lockedWriteConflict(
   }
   const workingCoverage = new Map(working.testCoverage.map((entry) => [entry.test, entry] as const));
   return [...changedLockedCoverage].find((id) =>
-    !sameCoverageField(coverage.get(id), workingCoverage.get(id)));
+    !sameCoverageRecord(coverage.get(id), workingCoverage.get(id)));
+}
+
+function attachmentKey(edge: Specs.Edge): string {
+  return `${edge.rel}\0${edge.src}\0${edge.dst}`;
+}
+
+function sameChunkBefore(snapshot: Specs.Snapshot, decision: Exclude<Specs.Decision, { action: "add" }>): boolean {
+  const chunk = snapshot.chunks.find((item) => item.id === decision.id);
+  const document = snapshot.documents.find((item) => item.file === decision.before.file);
+  const range = document?.chunks.find((item) => item.id === decision.id);
+  return chunk !== undefined && document !== undefined && range !== undefined &&
+    chunk.file === document.file && document.sha256 === decision.before.documentSha256 &&
+    canonicalJson(range) === canonicalJson(decision.before.range) && chunk.source.sha256 === range.sha256;
+}
+
+function upperFileProjection(snapshot: Specs.Snapshot, file: Protocol.SpecFile): unknown {
+  const chunks = snapshot.chunks.filter((item) => item.file === file).sort((a, b) => compareStr(a.id, b.id));
+  const ids = new Set(chunks.map((item) => item.id));
+  return {
+    document: snapshot.documents.find((item) => item.file === file) ?? null,
+    chunks,
+    edges: snapshot.edges.filter((edge) => ids.has(edge.src) && ids.has(edge.dst))
+      .sort((a, b) => compareStr(attachmentKey(a), attachmentKey(b))),
+    interfaceExports: snapshot.interfaceExports.filter((item) => ids.has(item.boundary))
+      .sort((a, b) => compareStr(`${a.boundary}\0${a.symbol}`, `${b.boundary}\0${b.symbol}`)),
+    dependencyUses: snapshot.dependencyUses.filter((item) => ids.has(item.consumer))
+      .sort((a, b) => compareStr(`${a.consumer}\0${a.provider}`, `${b.consumer}\0${b.provider}`)),
+  };
+}
+
+async function confirmedExistingAttachments(input: {
+  request: PrepareVersionProgressInput; meta: VersionMeta;
+  batches: readonly Specs.ChangeBatch[]; locked: ReadonlySet<Protocol.ChunkId>;
+}): Protocol.AsyncResult<ReadonlySet<string>> {
+  const allowed = new Set<string>();
+  const request = input.request, batch = input.batches[0];
+  const upper: Protocol.Layer | undefined = request.layer === "fsd" ? "prd" : request.layer === "tdd" ? "fsd" : undefined;
+  if (upper === undefined || request.commit !== "none" || input.batches.length !== 1 || batch === undefined ||
+      batch.validation.stage !== request.layer || batch.changes.continuation !== undefined || batch.changes.migration !== undefined) return success(allowed);
+  const before = request.before.semantic, working = request.working.semantic;
+  const nodes = new Map(before.chunks.map((chunk) => [chunk.id, chunk]));
+  const decisions = new Map(batch.changes.decisions.map((decision) => [decision.id, decision]));
+  if (decisions.size !== batch.changes.decisions.length) return success(allowed);
+  const files = new Set<string>();
+  for (const decision of batch.changes.decisions) {
+    if (decision.action === "add") {
+      files.add(decision.placement.file);
+      continue;
+    }
+    const node = nodes.get(decision.id);
+    if (node === undefined || node.layer !== request.layer || !sameChunkBefore(before, decision)) return success(allowed);
+    files.add(decision.before.file);
+    if (decision.action === "modify" && decision.placement !== undefined) files.add(decision.placement.file);
+  }
+  if (files.size !== 1) return success(allowed);
+  const file = [...files][0]!;
+  const oldChunks = before.chunks.filter((chunk) => chunk.file === file);
+  if (oldChunks.length === 0 || oldChunks.some((chunk) => chunk.layer !== request.layer || !decisions.has(chunk.id))) return success(allowed);
+  for (const node of batch.changes.graph.nodes.set) if (node.file !== file || node.layer !== request.layer) return success(allowed);
+  for (const id of batch.changes.graph.nodes.remove) if (nodes.get(id)?.file !== file) return success(allowed);
+  const candidates = batch.changes.graph.add.filter((edge) => {
+    const source = nodes.get(edge.src), target = nodes.get(edge.dst), decision = decisions.get(edge.dst);
+    return input.locked.has(edge.src) && !input.locked.has(edge.dst) && source?.layer === upper &&
+      target?.layer === request.layer && target.file === file &&
+      (decision?.action === "keep" || decision?.action === "modify") &&
+      ((upper === "prd" && edge.rel === "derives") || (upper === "fsd" && edge.rel === "details"));
+  });
+  if (candidates.length === 0) return success(allowed);
+  const lifecycle = input.meta.lifecycle;
+  if (lifecycle === undefined || confirmBatches(lifecycle, request.before.history, upper).length === 0) return success(allowed);
+  for (const edge of candidates) {
+    const upperFile = nodes.get(edge.src)!.file;
+    if (canonicalJson(upperFileProjection(before, upperFile)) !== canonicalJson(upperFileProjection(working, upperFile))) continue;
+    const ids = new Set(before.chunks.filter((chunk) => chunk.file === upperFile).map((chunk) => chunk.id));
+    const coverage = (snapshot: Specs.Snapshot) => snapshot.testCoverage.filter((item) => ids.has(item.test)).sort((a,b) => compareStr(a.test,b.test));
+    if (canonicalJson(coverage(before)) === canonicalJson(coverage(working))) allowed.add(attachmentKey(edge));
+  }
+  return success(allowed);
+}
+async function confirmedOriginCoverage(input: {
+  request: PrepareVersionProgressInput; meta: VersionMeta;
+  batches: readonly Specs.ChangeBatch[]; locked: ReadonlySet<Protocol.ChunkId>;
+}): Protocol.AsyncResult<ReadonlyMap<string, Specs.TestCoverage>> {
+  const allowed = new Map<string, Specs.TestCoverage>();
+  const request = input.request, batch = input.batches[0];
+  if (request.layer !== "tdd" || request.commit !== "none" || input.batches.length !== 1 || batch === undefined ||
+      batch.validation.stage !== "tdd" || batch.changes.migration !== undefined || request.before.semantic.migration !== undefined ||
+      request.working.semantic.migration !== undefined) return success(allowed);
+  const changes = batch.changes, selection = changes.continuation;
+  if (selection === undefined || !["retain", "modify"].includes(selection.action)) return success(allowed);
+  const before = request.before.semantic, working = request.working.semantic;
+  const origins = before.continuation?.origins.filter((origin) => origin.id === selection.originId) ?? [];
+  const origin = origins[0];
+  if (origins.length !== 1 || origin === undefined || origin.layer !== "tdd" ||
+      before.chunks.some((chunk) => chunk.file === origin.file) || before.documents.some((document) => document.file === origin.file)) return success(allowed);
+  const slices = before.retiring.filter((slice) => slice.id === origin.sourceSliceId), slice = slices[0];
+  if (slices.length !== 1 || slice === undefined || slice.sourceRevision !== origin.sourceRevision) return success(allowed);
+  const documents = slice.documents.filter((document) => document.file === origin.file), document = documents[0];
+  const chunks = slice.chunks.filter((chunk) => chunk.file === origin.file);
+  const roots = chunks.filter((chunk) => chunk.role === "root" && chunk.containingChunk === null), root = roots[0];
+  const tests = chunks.filter((chunk) => chunk.role === "test" && chunk.containingChunk === origin.root), test = tests[0];
+  const sourceIds = new Set(chunks.map((chunk) => chunk.id));
+  const bindings = slice.artifacts.filter((binding) => binding.tdd === origin.file && binding.owner === origin.root), binding = bindings[0];
+  if (documents.length !== 1 || document === undefined || document.sha256 !== origin.documentSha256 ||
+      sha256Bytes(Buffer.from(document.content, "utf8")) !== document.sha256 || !sameVersionRef(document.version, origin.sourceVersion) ||
+      roots.length !== 1 || root?.id !== origin.root || tests.length !== 1 || test === undefined ||
+      bindings.length !== 1 || binding === undefined || sourceIds.size !== chunks.length ||
+      document.chunks.length !== chunks.length || chunks.some((chunk) => chunk.layer !== "tdd" || input.locked.has(chunk.id) ||
+        before.chunks.some((current) => current.id === chunk.id)) || changes.decisions.length !== chunks.length) return success(allowed);
+  const decisions = new Map(changes.decisions.map((decision) => [decision.id, decision]));
+  if (decisions.size !== chunks.length) return success(allowed);
+  for (const chunk of chunks) {
+    const decision = decisions.get(chunk.id), ranges = document.chunks.filter((range) => range.id === chunk.id), range = ranges[0];
+    if (decision === undefined || decision.action === "add" || decision.action === "delete" ||
+        selection.action === "retain" && decision.action !== "keep" ||
+        decision.action === "modify" && decision.placement !== undefined ||
+        ranges.length !== 1 || range === undefined || decision.before.file !== origin.file ||
+        decision.before.documentSha256 !== document.sha256 || !sameCoverageField(decision.before.range, range) ||
+        chunk.source.sha256 !== range.sha256 || sha256Bytes(Buffer.from(chunk.content, "utf8")) !== range.sha256) return success(allowed);
+    const current = working.chunks.find((item) => item.id === chunk.id);
+    if (current === undefined || current.content !== (decision.action === "keep" ? chunk.content :
+      (decision as Extract<Specs.Decision, { action: "modify" }>).content)) return success(allowed);
+  }
+  const graph = changes.graph;
+  const facts = chunks.map((chunk): Specs.NodeFact => ({ id: chunk.id, file: chunk.file, layer: chunk.layer,
+    containingChunk: chunk.containingChunk, role: chunk.role })).sort((a, b) => compareStr(a.id, b.id));
+  if (!sameCoverageField([...graph.nodes.set].sort((a, b) => compareStr(a.id, b.id)), facts) ||
+      graph.nodes.remove.length !== 0 || graph.add.length !== 1 || graph.remove.length !== 0 ||
+      graph.artifactBindings.set.length !== 1 || !sameCoverageField(graph.artifactBindings.set[0], binding) ||
+      graph.artifactBindings.removeOwners.length !== 0 || graph.testCoverage.set.length !== 2 ||
+      graph.testCoverage.removeTests.length !== 0 || graph.interfaceExports.set.length !== 0 || graph.interfaceExports.remove.length !== 0 ||
+      graph.dependencyUses.set.length !== 0 || graph.dependencyUses.remove.length !== 0) return success(allowed);
+  const edge = graph.add[0], parent = before.chunks.find((chunk) => chunk.id === edge?.src);
+  const sourceParents = slice.edges.filter((item) => item.rel === "details" && item.dst === origin.root);
+  if (edge?.rel !== "details" || edge.dst !== origin.root || parent?.layer !== "fsd" || parent.role !== "test" ||
+      !input.locked.has(parent.id) || sourceParents.length !== 1 || sourceParents[0]!.src === parent.id ||
+      before.chunks.filter((chunk) => chunk.file === parent.file && chunk.layer === "fsd" && chunk.role === "test").length !== 1) return success(allowed);
+  const oldRecords = before.testCoverage.filter((coverage) => coverage.test === parent.id), previous = oldRecords[0];
+  const modules = graph.testCoverage.set.filter((coverage) => coverage.test === parent.id), module = modules[0];
+  const units = graph.testCoverage.set.filter((coverage) => coverage.test === test.id), unit = units[0];
+  if (oldRecords.length !== 1 || previous?.kind !== "module" || modules.length !== 1 || module?.kind !== "module" ||
+      units.length !== 1 || unit?.kind !== "unit" || previous.testTdds.includes(origin.file) ||
+      !sameCoverageMembers(module.subjects, previous.subjects) || !sameCoverageMembers(module.childTests, previous.childTests) ||
+      !sameCoverageMembers(module.unitTargets, previous.unitTargets) ||
+      !sameCoverageMembers(module.testTdds, [...previous.testTdds, origin.file]) ||
+      !sameCoverageMembers(unit.subjects, [origin.root]) || unit.childTests.length !== 0 || unit.unitTargets.length !== 0 ||
+      unit.requiredRuns.length === 0) return success(allowed);
+  const oldRuns = new Set(previous.requiredRuns.map((run) => canonicalJson(run)));
+  const newRuns = module.requiredRuns.filter((run) => !oldRuns.has(canonicalJson(run)));
+  const addedRuns = [...unit.requiredRuns, ...newRuns];
+  const occupied = new Set(before.testCoverage.flatMap((coverage) => coverage.requiredRuns.map((run) => run.id)));
+  if (newRuns.length === 0 || previous.requiredRuns.some((run) => !module.requiredRuns.some((item) => sameCoverageField(item, run))) ||
+      newRuns.some((run) => run.testTdd !== origin.file || run.scenario !== test.id) ||
+      new Set(module.requiredRuns.map((run) => run.id)).size !== module.requiredRuns.length ||
+      new Set(addedRuns.map((run) => run.id)).size !== addedRuns.length || addedRuns.some((run) => occupied.has(run.id))) return success(allowed);
+  const byId = <T extends { id: string }>(items: readonly T[]): T[] => [...items].sort((a, b) => compareStr(a.id, b.id));
+  const byFile = <T extends { file: string }>(items: readonly T[]): T[] => [...items].sort((a, b) => compareStr(a.file, b.file));
+  const sameCoverage = (left: Specs.TestCoverage | undefined, right: Specs.TestCoverage): boolean => left !== undefined &&
+    left.test === right.test && left.kind === right.kind && sameCoverageMembers(left.subjects, right.subjects) &&
+    sameCoverageMembers(left.testTdds, right.testTdds) && sameCoverageMembers(left.childTests, right.childTests) &&
+    sameCoverageMembers(left.unitTargets, right.unitTargets) && sameCoverageRuns(left.requiredRuns, right.requiredRuns);
+  const edgeKey = (item: Specs.Edge): string => canonicalJson(item);
+  const edges = (items: readonly Specs.Edge[]): Specs.Edge[] => [...items].sort((a, b) => compareStr(edgeKey(a), edgeKey(b)));
+  const afterDocument = working.documents.filter((item) => item.file === origin.file);
+  const afterFacts = working.chunks.filter((chunk) => sourceIds.has(chunk.id)).map((chunk): Specs.NodeFact => ({ id: chunk.id,
+    file: chunk.file, layer: chunk.layer, containingChunk: chunk.containingChunk, role: chunk.role }));
+  if (afterDocument.length !== 1 || !sameCoverageField(afterDocument[0]!.chunks.map((range) => range.id), document.chunks.map((range) => range.id)) ||
+      !sameCoverageField(byId(afterFacts), facts) ||
+      !sameCoverageField(byId(working.chunks.filter((chunk) => !sourceIds.has(chunk.id))), byId(before.chunks)) ||
+      !sameCoverageField(byFile(working.documents.filter((item) => item.file !== origin.file)), byFile(before.documents)) ||
+      !sameCoverageField(edges(working.edges), edges([...before.edges, edge])) ||
+      !sameCoverageField(working.artifacts.filter((item) => item.owner !== origin.root), before.artifacts) ||
+      !sameCoverageField(working.artifacts.filter((item) => item.owner === origin.root), [binding]) ||
+      !sameCoverageField(working.testCoverage.filter((coverage) => coverage.test !== parent.id && coverage.test !== test.id),
+        before.testCoverage.filter((coverage) => coverage.test !== parent.id)) ||
+      !sameCoverage(working.testCoverage.find((coverage) => coverage.test === parent.id), module) ||
+      !sameCoverage(working.testCoverage.find((coverage) => coverage.test === test.id), unit) ||
+      !sameCoverageField(working.interfaceExports, before.interfaceExports) || !sameCoverageField(working.dependencyUses, before.dependencyUses) ||
+      !sameCoverageField(working.retiring, before.retiring) ||
+      !sameCoverageField(working.continuation?.origins ?? [], before.continuation!.origins.filter((item) => item.id !== origin.id)) ||
+      !sameCoverageField(working.continuation?.resolutions ?? [], before.continuation!.resolutions.filter((item) => item.originId !== origin.id))) return success(allowed);
+  // The existing Specs unit-coverage contract owns legal test TDD mappings and
+  // scenario semantics. Recheck its actual report instead of fixing them to a
+  // particular test fixture while authorizing this upper-module append.
+  const report = validateSpec({ snapshot: working, validation: batch.validation });
+  if (!report.ok) return report;
+  if (!report.data.passed || report.data.fingerprint !== batch.reportFingerprint) return success(allowed);
+  const lifecycle = input.meta.lifecycle;
+  if (lifecycle !== undefined && confirmBatches(lifecycle, request.before.history, "fsd").length > 0 &&
+      sameCoverageField(upperFileProjection(before, parent.file), upperFileProjection(working, parent.file))) allowed.set(batch.id, module);
+  return success(allowed);
+}
+function currentContinuation(snapshot: Specs.Snapshot): {
+  pending: Specs.ContinuationOrigin[];
+  selected: { source: Specs.SelectedRetirementSource; file: Protocol.SpecFile }[];
+} {
+  const origins = new Map(snapshot.continuation?.origins.map((origin) => [origin.id, origin]) ?? []);
+  const resolved = new Set<string>();
+  const selected = (snapshot.continuation?.resolutions ?? []).map((resolution) => {
+    const origin = origins.get(resolution.originId)!;
+    resolved.add(origin.id);
+    return { file: origin.file, source: SpecsSelectedRetirementSourceSchema.parse({
+      originId: origin.id, decisionSha256: resolution.decisionSha256,
+      bindingSha256: resolution.retirement.bindingSha256,
+      sourceSliceId: origin.sourceSliceId, sourceVersion: origin.sourceVersion,
+      sourceRevision: origin.sourceRevision, documentSha256: origin.documentSha256,
+      tddRoot: resolution.retirement.tddRoot, target: resolution.retirement.target,
+    }) };
+  });
+  return { pending: [...origins.values()].filter((origin) => !resolved.has(origin.id)), selected };
+}
+
+function continuationPhaseGate(snapshot: Specs.Snapshot, layer: Protocol.Layer | "final"): Protocol.Result<null> {
+  const pending = currentContinuation(snapshot).pending.filter((origin) => layer === "final" || layer === "tdd" || layer === "fsd" && origin.layer === "fsd");
+  return pending.length === 0 ? success(null) : failure("IMPACT_UNRESOLVED", `${layer} confirmation has unresolved original specification files`, {
+    issues: pending.map((origin) => ({ code: "SPEC_PENDING", severity: "block", file: origin.file, chunk: origin.root,
+      field: "continuation.origins", message: `Original ${origin.layer} file ${origin.file} requires an explicit continuation decision (${origin.id}).` })),
+  });
 }
 
 function confirmBatches(
-  lifecycle: VersionLifecycleProjection,
+  lifecycle: Lifecycle,
   history: Specs.ChangeHistory | null,
   layer: Protocol.Layer,
 ): Specs.ChangeBatch[] {
@@ -2198,301 +2094,218 @@ function transitionAllowed(input: PrepareVersionProgressInput): boolean {
       (input.nextPhase === creating || input.nextPhase === confirmed);
   }
   return input.nextPhase === creating &&
-    input.expectedPhase !== "merged" && input.expectedPhase !== "recovery-pending" &&
+    input.expectedPhase !== "merged" &&
     phaseRank(input.expectedPhase) >= phaseRank(creating);
 }
 
-export async function prepareVersionProgress(
-  input: PrepareVersionProgressInput,
-): Protocol.AsyncResult<VersionProgressProposal> {
+function emptyProgressGraph(): Specs.ChangeSet["graph"] {
+  return {
+    nodes: { set: [], remove: [] }, add: [], remove: [],
+    artifactBindings: { set: [], removeOwners: [] },
+    testCoverage: { set: [], removeTests: [] },
+    interfaceExports: { set: [], remove: [] },
+    dependencyUses: { set: [], remove: [] },
+  };
+}
+
+/** TDD confirmation may settle byte-identical reuse without changing design. */
+function validateReuseProgress(input: PrepareVersionProgressInput): Protocol.Result<null> {
+  const confirming = input.commit === "pending" && input.layer === "tdd" && input.nextPhase === "tdd-confirm";
+  const reopening = input.commit === "reopen";
+  if (!confirming && !reopening) return failure("MUTATION_CONFLICT", "layer confirmation changed its working design");
+  const before = input.before, working = input.working;
+  const old = before.semantic.migration, next = working.semantic.migration;
+  if (old === undefined || next === undefined) return failure("MUTATION_CONFLICT", "reuse bookkeeping requires migration state");
+  const design = (snapshot: Specs.Snapshot): unknown => {
+    const { revision: _revision, migration, ...body } = snapshot;
+    if (migration === undefined) return body;
+    const { artifactStates: _states, authorizedEffects: _effects, observation, ...source } = migration;
+    const { revision: _observation, ...bindings } = observation;
+    return { ...body, migration: { ...source, observation: bindings } };
+  };
+  if (canonicalJson(design(before.semantic)) !== canonicalJson(design(working.semantic)))
+    return failure("MUTATION_CONFLICT", "reuse bookkeeping changed specification, graph, ownership, TEST design or source bindings");
+  const effect = next.authorizedEffects.at(-1);
+  if (next.authorizedEffects.length !== old.authorizedEffects.length + 1 || effect === undefined ||
+      canonicalJson(next.authorizedEffects.slice(0, -1)) !== canonicalJson(old.authorizedEffects) ||
+      old.authorizedEffects.some((entry) => entry.mutationId === effect.mutationId) ||
+      effect.kind !== (confirming ? "reuse" : "specification") ||
+      effect.before !== old.observation.revision || effect.after !== next.observation.revision ||
+      effect.paths.length === 0 || new Set(effect.paths).size !== effect.paths.length)
+    return failure("MUTATION_CONFLICT", "reuse bookkeeping has another ordinary migration effect");
+  const selected = new Set(effect.paths);
+  const oldStates = new Map(old.artifactStates.map((state) => [state.sourcePath, state]));
+  const newStates = new Map(next.artifactStates.map((state) => [state.sourcePath, state]));
+  if (oldStates.size !== old.artifactStates.length || newStates.size !== next.artifactStates.length ||
+      oldStates.size !== newStates.size || [...selected].some((file) => !oldStates.has(file)))
+    return failure("MUTATION_CONFLICT", "reuse bookkeeping changed the artifact source set");
+  for (const [file, state] of oldStates) {
+    const after = newStates.get(file);
+    if (after === undefined) return failure("MUTATION_CONFLICT", "reuse bookkeeping removed an artifact source", { file });
+    if (!selected.has(file)) {
+      if (canonicalJson(state) !== canonicalJson(after)) return failure("MUTATION_CONFLICT", "reuse bookkeeping changed an unselected artifact", { file });
+      continue;
+    }
+    const source = old.artifacts.filter((entry) => entry.path === file);
+    const disposition = old.dispositions.artifacts.filter((entry) => entry.source_path === file && entry.action === "reuse");
+    const binding = before.semantic.artifacts.filter((entry) => entry.target === file && entry.owner === state.targetTddRoot);
+    if (source.length !== 1 || disposition.length !== 1 || binding.length !== 1 ||
+        disposition[0]!.target_tdd_root !== state.targetTddRoot || state.action !== "reuse" ||
+        state.beforeSha256 !== source[0]!.sha256 || state.currentSha256 !== source[0]!.sha256 ||
+        old.expectedArtifacts.filter((entry) => entry.path === file && entry.sha256 === state.currentSha256).length !== 1)
+      return failure("MIGRATION_STALE", "reuse bookkeeping lacks its byte-identical selected source and unique owner", { file });
+    const expected = confirming ? { ...state, status: "verified", evidenceId: after.evidenceId }
+      : { ...state, status: "pending", evidenceId: null };
+    if (canonicalJson(after) !== canonicalJson(expected) || confirming && (state.status === "stale" || after.evidenceId === null) ||
+        reopening && (source[0]!.owner !== null || state.status !== "verified" || state.evidenceId === null))
+      return failure("MUTATION_CONFLICT", "reuse bookkeeping has an invalid verification transition", { file });
+  }
+  const previous = before.history?.batches ?? [], batches = working.history?.batches ?? [], batch = batches.at(-1);
+  const migration: NonNullable<Specs.ChangeSet["migration"]> = {
+    protocol: "spec-migration/1", chunks: [], auxiliary_files: [],
+    artifacts: old.dispositions.artifacts.filter((entry) => selected.has(entry.source_path))
+      .sort((left, right) => compareStr(left.source_path, right.source_path)),
+  };
+  const changes: Specs.ChangeSet = { decisions: [], graph: emptyProgressGraph(), ...(confirming ? { migration } : {}) };
+  if (batch === undefined || batches.length !== previous.length + 1 ||
+      batch.baseRevision !== before.revision || batch.candidateSemanticRevision !== working.semantic.revision ||
+      batch.validation.stage !== (confirming ? "tdd" : "codegen") || batch.validation.pendingAllowed !== reopening ||
+      canonicalJson(batch.validation.policy) !== canonicalJson(before.policy) || canonicalJson(batch.changes) !== canonicalJson(changes))
+    return failure("MUTATION_CONFLICT", "reuse bookkeeping is not one limited ordinary change batch");
+  const { id, ...batchBody } = batch;
+  const hash = hashChangeBatch(batchBody); if (!hash.ok) return hash;
+  if (id !== "chg-" + hash.data) return failure("SOURCE_INVALID", "reuse change ID does not match its business contents");
+  const materialized = materializeSpecStorage({ before, after: working.semantic, history: working.history, profileState: before.profileState });
+  if (!materialized.ok) return materialized;
+  return canonicalJson(materialized.data.storage) === canonicalJson(working.storage) ? success(null)
+    : failure("MUTATION_CONFLICT", "reuse bookkeeping changed unrelated specification storage");
+}
+
+/** Derive the real current layer and downstream scope from existing graph facts. */
+function reopenedLayerChunks(snapshot: Specs.Snapshot, layer: Protocol.Layer): Protocol.Result<string[]> {
+  const selected = snapshot.chunks.filter((chunk) => chunk.layer === layer);
+  const decisions: Specs.Decision[] = [];
+  for (const chunk of selected) {
+    const document = snapshot.documents.find((entry) => entry.file === chunk.file);
+    const range = document?.chunks.find((entry) => entry.id === chunk.id);
+    if (document === undefined || range === undefined) return failure("SOURCE_INVALID", "reopened chunk has no complete current document source", { chunk: chunk.id });
+    decisions.push({ action: "modify", id: chunk.id, content: chunk.content,
+      reason: "Reopen this layer while preserving its current design and identifying the actual downstream scope.",
+      before: { file: chunk.file, documentSha256: document.sha256, range } });
+  }
+  const impact = queryImpact({ before: snapshot, after: snapshot, changes: { decisions, graph: emptyProgressGraph() } });
+  if (!impact.ok) return impact;
+  const chunks = [...snapshot.chunks, ...(snapshot.migration?.sourceChunks ?? []), ...snapshot.retiring.flatMap((slice) => slice.chunks)];
+  const layers = new Map(chunks.map((chunk) => [chunk.id, chunk.layer]));
+  const next = new Map<string, Set<string>>();
+  const add = (from: string, to: string): void => {
+    if (!layers.has(to) || layerRank(layers.get(to)!) < layerRank(layer)) return;
+    const targets = next.get(from) ?? new Set<string>(); targets.add(to); next.set(from, targets);
+  };
+  for (const chunk of chunks) if (chunk.containingChunk !== null) add(chunk.containingChunk, chunk.id);
+  for (const edge of [...snapshot.edges, ...(snapshot.migration?.sourceEdges ?? []), ...snapshot.retiring.flatMap((slice) => slice.edges)])
+    if (["derives", "decomposes", "details"].includes(edge.rel)) add(edge.src, edge.dst);
+  for (const coverage of [...snapshot.testCoverage, ...(snapshot.migration?.sourceTestCoverage ?? []), ...snapshot.retiring.flatMap((slice) => slice.testCoverage)])
+    for (const subject of [...coverage.subjects, ...coverage.unitTargets, ...coverage.childTests]) add(subject, coverage.test);
+  const affected = new Set(chunks.filter((chunk) => chunk.layer === layer).map((chunk) => chunk.id));
+  for (const item of impact.data.affected) if (layers.has(item.chunk) && layerRank(layers.get(item.chunk)!) >= layerRank(layer)) affected.add(item.chunk);
+  const queue = [...affected];
+  for (let index = 0; index < queue.length; index++) for (const id of next.get(queue[index]!) ?? []) {
+    if (!affected.has(id)) { affected.add(id); queue.push(id); }
+  }
+  return success([...affected].sort(compareStr));
+}
+
+function retainedLayerBatches(history: readonly Specs.ChangeBatch[], layer: Protocol.Layer): Set<string> {
+  const latest = new Map<string, string>();
+  for (const batch of history) if (stageMatchesLayer(batch, layer))
+    for (const id of batchTouchedIds(batch)) latest.set(id, batch.id);
+  return new Set(latest.values());
+}
+
+export async function prepareVersionProgress(input: PrepareVersionProgressInput): Protocol.AsyncResult<VersionProgressProposal> {
   try {
-    const project = validateProjectContext(input?.project);
-    if (!project.ok) return project;
-    const version = validateVersionId(input?.version);
-    if (!version.ok) return version;
-    if (
-      !["prd", "fsd", "tdd"].includes(input.layer) ||
-      !["none", "pending", "reopen"].includes(input.commit) ||
-      !transitionAllowed(input)
-    ) {
-      return failure("PHASE_NOT_OPEN", "version progress transition is not allowed", {
-        field: "input",
-      });
-    }
-    const beforeParsed = checkedMutationSnapshot(input.before, "before");
-    if (!beforeParsed.ok) return beforeParsed;
-    const workingParsed = checkedMutationSnapshot(input.working, "working");
-    if (!workingParsed.ok) return workingParsed;
-    if (
-      !sameProjectContext(beforeParsed.data.semantic.project, project.data) ||
-      !sameProjectContext(workingParsed.data.semantic.project, project.data) ||
-      !sameProjectContext(beforeParsed.data.storage.project, project.data) ||
-      !sameProjectContext(workingParsed.data.storage.project, project.data) ||
-      !sameVersionRef(beforeParsed.data.semantic.version, { kind: "version", id: version.data }) ||
-      !sameVersionRef(workingParsed.data.semantic.version, { kind: "version", id: version.data })
-    ) {
-      return failure("MUTATION_CONFLICT", "before/working belong to another project or version", {
-        field: "working",
-      });
-    }
-    const current = await readMutationSnapshot({
-      project: project.data,
-      version: { kind: "version", id: version.data },
-    });
+    if (!exactJson(input, ["project", "version", "before", "working", "layer", "expectedPhase", "nextPhase", "commit"]))
+      return failure("USAGE_ERROR", "version progress has unknown or missing fields");
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    if (!["prd", "fsd", "tdd"].includes(input.layer) || !["none", "pending", "reopen"].includes(input.commit) || !transitionAllowed(input))
+      return failure("PHASE_NOT_OPEN", "version progress transition is not allowed");
+    const before = checkedMutationSnapshot(input.before, "before"); if (!before.ok) return before;
+    const working = checkedMutationSnapshot(input.working, "working"); if (!working.ok) return working;
+    if (![before.data, working.data].every((snapshot) => sameProjectContext(snapshot.semantic.project, project.data) &&
+        sameProjectContext(snapshot.storage.project, project.data) && sameVersionRef(snapshot.semantic.version, {kind:"version",id:version.data})))
+      return failure("MUTATION_CONFLICT", "version progress snapshot belongs to another project or version");
+    const current = await readMutationSnapshot({ project: project.data, version: {kind:"version",id:version.data} });
     if (!current.ok) return current;
-    if (current.data.revision !== beforeParsed.data.revision) {
-      return failure("STALE_INPUT", "before is not the current mutation snapshot", {
-        field: "before.revision",
-        retryable: true,
-      });
+    if (current.data.revision !== before.data.revision) return failure("STALE_INPUT", "before is not the current version input");
+    const continuity = validateWorkingContinuation(before.data, working.data); if (!continuity.ok) return continuity;
+    if (input.commit !== "none" && working.data.revision !== before.data.revision) {
+      const reuse = validateReuseProgress(input); if (!reuse.ok) return reuse;
     }
-    const continuation = validateWorkingContinuation(beforeParsed.data, workingParsed.data);
-    if (!continuation.ok) return continuation;
-    if (
-      input.commit !== "none" && input.checkpointRevision === undefined &&
-      input.working.revision !== input.before.revision
-    ) {
-      return failure("MUTATION_CONFLICT", "confirm/reopen without content restore must use current working snapshot", {
-        field: "working.revision",
-      });
-    }
-    const metaState = await readVersionMetaState(project.data, version.data);
-    if (!metaState.ok) return metaState;
-    const meta = metaState.data.meta;
-    if (meta.phase !== input.expectedPhase) {
-      return failure("PHASE_NOT_OPEN", `current phase is ${meta.phase}, expected ${input.expectedPhase}`, {
-        field: "expectedPhase",
-      });
-    }
-    if (isMerged(meta)) {
-      return failure("PHASE_NOT_OPEN", "merged version progress is immutable");
-    }
-    if (workingParsed.data.semantic.profile !== "spec-evolution/1") {
-      return failure("MIGRATION_REQUIRED", "version progress requires a spec-evolution/1 working view", {
-        field: "working.semantic.profile",
-      });
-    }
-    const lifecycle = meta.lifecycle;
-    if (lifecycle === undefined) {
-      return failure("SOURCE_MISSING", "spec-evolution version metadata has no lifecycle projection", {
-        file: metaState.data.path,
-        field: "lifecycle",
-      });
-    }
-    if (lifecycle.mutationRevision !== input.before.revision) {
-      return failure("STALE_INPUT", "version lifecycle revision does not match the current mutation snapshot", {
-        field: "lifecycle.mutationRevision",
-        retryable: true,
-      });
-    }
-    const lifecycleHistory = validateLifecycleAgainstHistory(lifecycle, input.before);
-    if (!lifecycleHistory.ok) return lifecycleHistory;
-
-    const history = workingParsed.data.history;
-    const batches = history?.batches ?? [];
-    const committedSet = new Set(lifecycle.committedBatchIds);
-    const invalidatedSet = new Set(lifecycle.invalidatedBatchIds);
-    let committedIds = [...lifecycle.committedBatchIds];
-    let invalidatedIds = [...lifecycle.invalidatedBatchIds];
-    let changes: string[] = [];
-    let invalidatedChanges: string[] = [];
-    let committed: Protocol.ChunkId[] = [];
-    let reopened: Protocol.ChunkId[] = [];
-    const checkpoints = checkpointsOf(lifecycle);
-
+    const metadata = await readVersionMetaState(project.data, version.data); if (!metadata.ok) return metadata;
+    const meta = metadata.data.meta, lifecycle = meta.lifecycle;
+    if (isMerged(meta) || meta.phase !== input.expectedPhase) return failure("PHASE_NOT_OPEN", "version phase changed or is merged");
+    if (lifecycle?.protocol !== "spec-lifecycle/2" || working.data.semantic.profile !== "spec-evolution/1")
+      return failure("MIGRATION_REQUIRED", "version progress requires current business lifecycle state");
+    if (lifecycle.mutationRevision !== before.data.revision) return failure("STALE_INPUT", "lifecycle revision is stale");
+    const checked = validateLifecycleAgainstHistory(lifecycle, before.data); if (!checked.ok) return checked;
+    const batches = working.data.history?.batches ?? [], committedSet = new Set(lifecycle.committedBatchIds), invalidatedSet = new Set(lifecycle.invalidatedBatchIds);
+    let committedIds = [...committedSet], invalidatedIds = [...invalidatedSet];
+    let committed: string[] = [], reopened: string[] = [], changes: string[] = [], invalidatedChanges: string[] = [];
     if (input.commit === "none") {
-      const beforeIds = new Set((input.before.history?.batches ?? []).map((item) => item.id));
-      const appended = batches.filter((batch) => !beforeIds.has(batch.id));
-      const locked = lockedTouchedIds(lifecycle, input.before.history, input.before.semantic, input.layer);
-      const conflict = lockedWriteConflict(
-        appended,
-        locked,
-        input.before.semantic,
-        input.working.semantic,
-      );
-      if (conflict !== undefined) {
-        return failure("PHASE_NOT_OPEN", `chunk ${conflict} is locked by standalone commit; reopen first`, {
-          chunk: conflict,
-        });
-      }
+      const previous = new Set((before.data.history?.batches ?? []).map((batch) => batch.id));
+      const appended = batches.filter((batch) => !previous.has(batch.id));
+      const locked = lockedTouchedIds(lifecycle, before.data.history, before.data.semantic, input.layer);
+      const allowed = await confirmedExistingAttachments({ request: input, meta, batches: appended, locked }); if (!allowed.ok) return allowed;
+      const coverage = await confirmedOriginCoverage({ request: input, meta, batches: appended, locked }); if (!coverage.ok) return coverage;
+      const conflict = lockedWriteConflict(appended, locked, before.data.semantic, working.data.semantic, allowed.data, coverage.data);
+      if (conflict !== undefined) return failure("PHASE_NOT_OPEN", "chunk is locked; reopen before changing it", {chunk:conflict});
     } else if (input.commit === "pending") {
-      const eligible = batches.filter((batch) =>
-        stageMatchesLayer(batch, input.layer) &&
-        !committedSet.has(batch.id) && !invalidatedSet.has(batch.id));
-      changes = eligible.map((batch) => batch.id);
-      committedIds = batches
-        .map((batch) => batch.id)
-        .filter((id) => committedSet.has(id) || changes.includes(id))
-        .filter((id) => !invalidatedSet.has(id));
-      const isConfirm = input.nextPhase === phaseForLayer(input.layer, true);
-      if (eligible.length === 0 && (!isConfirm || confirmBatches(lifecycle, history, input.layer).length === 0)) {
-        return failure("COMMIT_EMPTY", `no eligible ${input.layer} change batch is available`);
+      let eligible = batches.filter((batch) => stageMatchesLayer(batch,input.layer) && !committedSet.has(batch.id) && !invalidatedSet.has(batch.id));
+      const confirming = input.nextPhase === phaseForLayer(input.layer,true);
+      if (confirming) {
+        const closed = continuationPhaseGate(working.data.semantic,input.layer); if (!closed.ok) return closed;
+        const report = validateSpec({snapshot:working.data.semantic,validation:{stage:input.layer,pendingAllowed:input.layer!=="tdd",policy:working.data.policy,
+          required:[...new Set([...working.data.semantic.chunks.filter((chunk)=>chunk.layer===input.layer).map((chunk)=>chunk.id),
+            ...(input.layer==="tdd"?currentContinuation(working.data.semantic).selected.map((item)=>item.source.tddRoot):[])])].sort(compareStr)}});
+        if (!report.ok) return report;
+        if (!report.data.passed) return failure("SPEC_INVALID", "layer obligations are incomplete", {issues:report.data.issues});
       }
-      committed = touchedIds(isConfirm
-        ? batches.filter((batch) => stageMatchesLayer(batch, input.layer) &&
-            committedIds.includes(batch.id) && !invalidatedSet.has(batch.id))
-        : eligible);
-      if (isConfirm) checkpoints[input.layer] = workingParsed.data.revision;
+      if (confirming && eligible.length === 0 && confirmBatches(lifecycle, working.data.history, input.layer).length === 0) {
+        // A fresh confirmation may explicitly accept the current retained design
+        // after reopen; its former ordinary batches are not permanently unusable.
+        const retained = retainedLayerBatches(batches, input.layer);
+        eligible = batches.filter((batch) => retained.has(batch.id) && invalidatedSet.has(batch.id));
+        for (const batch of eligible) invalidatedSet.delete(batch.id);
+        invalidatedIds = invalidatedIds.filter((id) => invalidatedSet.has(id));
+      }
+      if (eligible.length === 0 && (!confirming || confirmBatches(lifecycle,working.data.history,input.layer).length===0)) return failure("COMMIT_EMPTY", "no eligible layer changes");
+      changes=eligible.map((batch)=>batch.id);
+      committedIds=batches.map((batch)=>batch.id).filter((id)=>(committedSet.has(id)||changes.includes(id))&&!invalidatedSet.has(id));
+      committed=touchedIds(confirming?batches.filter((batch)=>stageMatchesLayer(batch,input.layer)&&committedIds.includes(batch.id)):eligible);
+      if (confirming) committed = [...new Set([...committed, ...working.data.semantic.chunks
+        .filter((chunk) => chunk.layer === input.layer).map((chunk) => chunk.id)])].sort(compareStr);
     } else {
-      const invalidatedBatchSet = new Set(invalidatedIds);
-      const newlyInvalidated = (input.before.history?.batches ?? []).filter((batch) =>
-        batchStageRank(layerOfBatch(batch)) >= layerRank(input.layer) &&
-        !invalidatedBatchSet.has(batch.id));
-      invalidatedChanges = newlyInvalidated.map((batch) => batch.id);
-      newlyInvalidated.forEach((batch) => invalidatedBatchSet.add(batch.id));
-      invalidatedIds = (input.before.history?.batches ?? [])
-        .map((batch) => batch.id)
-        .filter((id) => invalidatedBatchSet.has(id));
-      committedIds = lifecycle.committedBatchIds.filter((id) => !invalidatedBatchSet.has(id));
-      reopened = touchedIds(newlyInvalidated);
-      for (const layer of ["prd", "fsd", "tdd"] as const) {
-        if (layerRank(layer) >= layerRank(input.layer)) delete checkpoints[layer];
-      }
-      if (input.checkpointRevision !== undefined) {
-        const restoredBatch = (workingParsed.data.history?.batches ?? []).find((batch) =>
-          !(input.before.history?.batches ?? []).some((prior) => prior.id === batch.id));
-        if (restoredBatch !== undefined && !invalidatedBatchSet.has(restoredBatch.id)) {
-          invalidatedIds.push(restoredBatch.id);
-        }
-      }
+      const scope = reopenedLayerChunks(before.data.semantic, input.layer); if (!scope.ok) return scope;
+      reopened = scope.data;
+      const affected = new Set(reopened);
+      const invalidated=(before.data.history?.batches??[]).filter((batch)=>
+        batchStageRank(layerOfBatch(batch))>=layerRank(input.layer) && !invalidatedSet.has(batch.id) &&
+        (batch.validation.stage === "final" || batchTouchedIds(batch).some((id) => affected.has(id))));
+      invalidatedChanges=invalidated.map((batch)=>batch.id);
+      invalidatedChanges.forEach((id)=>invalidatedSet.add(id));
+      invalidatedIds=(working.data.history?.batches??[]).map((batch)=>batch.id).filter((id)=>invalidatedSet.has(id));
+      committedIds=committedIds.filter((id)=>!invalidatedSet.has(id));
     }
-
-    const nextLifecycle: VersionLifecycleProjection = {
-      protocol: "spec-lifecycle/1",
-      mutationRevision: workingParsed.data.revision,
-      committedBatchIds: committedIds,
-      invalidatedBatchIds: invalidatedIds,
-      startCheckpoint: lifecycle.startCheckpoint,
-      checkpoints,
-    };
-    const nextMeta = phaseCompatibility({ ...meta, lifecycle: nextLifecycle }, input.nextPhase);
-    const metaSet = metaWrite(project.data, metaState.data, nextMeta);
-    const writes: Foundation.Write[] = [...metaSet.changes];
-    let checkpoint: Specs.MutationRevision | null = null;
-    if (
-      input.commit === "pending" &&
-      input.nextPhase === phaseForLayer(input.layer, true)
-    ) {
-      const checkpointResult = await checkpointWrite({
-        project: project.data,
-        version: version.data,
-        layer: input.layer,
-        phase: input.nextPhase,
-        snapshot: workingParsed.data,
-      });
-      if (!checkpointResult.ok) return checkpointResult;
-      if (checkpointResult.data.write !== null) writes.push(checkpointResult.data.write);
-      checkpoint = workingParsed.data.revision;
-    }
-    const sourceRevision = writeSetSourceRevision({
-      project: project.data,
-      version: version.data,
-      mutationRevision: input.before.revision,
-      meta: metaState.data,
-      profile: workingParsed.data.semantic.profile,
-    });
-    return success({
-      sourceRevision,
-      versionRevision: versionProjectionRevision(nextMeta),
-      version: version.data,
-      layer: input.layer,
-      commit: input.commit,
-      phase: input.nextPhase,
-      committed,
-      reopened,
-      changes,
-      invalidatedChanges,
-      checkpoint,
-      writes: { scope: { root: project.data.cwd }, changes: writes },
-    });
-  } catch (error) {
-    return caughtFailure(error, "prepareVersionProgress failed");
-  }
+    const nextLifecycle: VersionLifecycleProjection={protocol:"spec-lifecycle/2",mutationRevision:working.data.revision,
+      committedBatchIds:committedIds,invalidatedBatchIds:invalidatedIds,baseRevision:lifecycle.baseRevision};
+    const nextMeta=phaseCompatibility({...meta,lifecycle:nextLifecycle},input.nextPhase);
+    return success({sourceRevision:writeSetSourceRevision({project:project.data,version:version.data,mutationRevision:before.data.revision,meta:metadata.data,profile:working.data.semantic.profile}),
+      versionRevision:versionProjectionRevision(nextMeta),version:version.data,layer:input.layer,commit:input.commit,phase:input.nextPhase,
+      committed,reopened,changes,invalidatedChanges,writes:metaWrite(project.data,metadata.data,nextMeta)});
+  } catch(error) {return caughtFailure(error,"prepareVersionProgress failed");}
 }
-
-export async function readVersionCheckpoint(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-  layer: VersionCheckpointLayer;
-  checkpoint?: Specs.MutationRevision;
-}): Protocol.AsyncResult<Specs.MutationSnapshot> {
-  try {
-    const project = validateProjectContext(input?.project);
-    if (!project.ok) return project;
-    const version = validateVersionId(input?.version);
-    if (!version.ok) return version;
-    if (!["start", "prd", "fsd", "tdd"].includes(input.layer)) {
-      return failure("USAGE_ERROR", "checkpoint layer must be start/prd/fsd/tdd", {
-        field: "layer",
-      });
-    }
-    const meta = await readVersionMetaState(project.data, version.data);
-    if (!meta.ok) return meta;
-    const lifecycle = meta.data.meta.lifecycle;
-    if (lifecycle === undefined) {
-      return failure("SOURCE_MISSING", "version lifecycle projection is missing", {
-        file: meta.data.path,
-        field: "lifecycle",
-      });
-    }
-    const selected = input.checkpoint ??
-      (input.layer === "start" ? lifecycle.startCheckpoint : lifecycle.checkpoints[input.layer]);
-    if (selected === undefined) {
-      return failure("SOURCE_MISSING", `checkpoint reference is missing for ${input.layer}`, {
-        field: input.layer === "start" ? "lifecycle.startCheckpoint" : `lifecycle.checkpoints.${input.layer}`,
-      });
-    }
-    if (!SHA256_PATTERN.test(selected)) {
-      return failure("SOURCE_INVALID", "checkpoint identity is not a mutation revision", {
-        field: "checkpoint",
-      });
-    }
-    const projectPath = checkpointProjectPath(version.data, input.layer, selected);
-    const linked = await rejectLinkedCheckpointTarget(project.data, projectPath);
-    if (!linked.ok) return linked;
-    const state = await readBytes({ scope: { root: project.data.cwd }, path: projectPath });
-    if (!state.ok) return state;
-    if (state.data.state === "absent") {
-      return failure("SOURCE_MISSING", `checkpoint file is missing: ${projectPath}`, { file: projectPath });
-    }
-    if (state.data.state === "unreadable") {
-      return failure("READ_FAILED", state.data.issue.message, {
-        file: projectPath,
-        issues: [state.data.issue],
-      });
-    }
-    const envelope = decodeCheckpointEnvelope(state.data.bytes, projectPath);
-    if (!envelope.ok) return envelope;
-    if (
-      envelope.data.version !== version.data || envelope.data.layer !== input.layer ||
-      envelope.data.mutationRevision !== selected
-    ) {
-      return failure("SOURCE_INVALID", `checkpoint path and envelope identity disagree: ${projectPath}`, {
-        file: projectPath,
-      });
-    }
-    const expectedPhase: Protocol.Phase = input.layer === "start"
-      ? "empty"
-      : phaseForLayer(input.layer, true);
-    if (envelope.data.phase !== expectedPhase) {
-      return failure("SOURCE_INVALID", `checkpoint phase ${envelope.data.phase} is not ${expectedPhase}`, {
-        file: projectPath,
-        field: "phase",
-      });
-    }
-    const snapshot = decodeCheckpointSnapshot(envelope.data, project.data, projectPath);
-    if (!snapshot.ok) return snapshot;
-    if (!sameVersionRef(snapshot.data.semantic.version, { kind: "version", id: version.data })) {
-      return failure("SOURCE_INVALID", `checkpoint belongs to another version: ${projectPath}`, {
-        file: projectPath,
-      });
-    }
-    return snapshot;
-  } catch (error) {
-    return caughtFailure(error, "readVersionCheckpoint failed");
-  }
-}
-
 function versionLayout(
   version: Protocol.VersionRef,
   migration: boolean,
@@ -2551,6 +2364,11 @@ function carryBaselineSemantic(
   baseline: Specs.MutationSnapshot,
   version: Protocol.VersionRef,
 ): Protocol.Result<Specs.Snapshot> {
+  if (baseline.semantic.continuation !== undefined) {
+    return failure("SOURCE_INVALID", "a baseline cannot carry a working version's current continuation selection", {
+      field: "baseline.semantic.continuation",
+    });
+  }
   const documents = baseline.semantic.documents.map((document) => ({
     ...document,
     version,
@@ -2729,14 +2547,40 @@ async function readArtifactSources(
   // Legacy target declarations are YAML strings. Use the existing TDD owner
   // reader for that historical projection, rather than treating the legacy
   // graph's whitespace-delimited target cache as a canonical file path.
-  const legacy = baseline.profile === "legacy-v019"
-    ? createCodegenReadSession({
-        cwd: project.cwd, root: path.dirname(project.docsRoot),
-        docs: project.docsRoot, meta: project.metaRoot,
-      }, null)
-    : null;
+  let legacy: ReturnType<typeof createCodegenReadSession> | null = null;
+  if (baseline.profile === "legacy-v019" && baseline.artifacts.length > 0) {
+    const states = await listVersionMetaStates(project);
+    if (!states.ok) return states;
+    const merged = [...states.data].reverse().find((state) => isMerged(state.meta));
+    if (merged === undefined) {
+      return failure("PROJECT_NOT_READY", "Owned legacy migration artifacts require an already merged baseline version");
+    }
+    // An explicit real merged version selects the existing baseline reader.
+    // null would auto-select a partially written current creation index.
+    legacy = createCodegenReadSession({
+      cwd: project.cwd, root: path.dirname(project.docsRoot),
+      docs: project.docsRoot, meta: project.metaRoot,
+    }, merged.meta.version);
+    if (legacy.version !== null) {
+      return failure("MIGRATION_STALE", "Legacy migration source no longer selects the merged baseline");
+    }
+    const anchor = await readVersionMetaState(project, merged.meta.version);
+    if (!anchor.ok) return anchor;
+    if (anchor.data.sha256 !== merged.sha256 || !isMerged(anchor.data.meta)) {
+      return failure("MIGRATION_STALE", "Legacy migration merged source metadata changed during selection", { file: merged.path });
+    }
+  }
+  const ownedPaths = new Set<string>();
   for (const binding of baseline.artifacts) {
-    const target = legacy === null ? binding.target : legacy.prepare(binding.owner).targetFile;
+    const preparedTarget = legacy === null ? binding.target : legacy.prepare(binding.owner).targetFile;
+    // The legacy session returns a platform-normalized file identity. Keep
+    // the original declaration's spelling when it identifies that same file;
+    // a whitespace-truncated legacy graph cache still uses the YAML reader.
+    const target = pathIdentity(projectPathToAbsolute(project, preparedTarget)) ===
+      pathIdentity(projectPathToAbsolute(project, binding.target)) ? binding.target : preparedTarget;
+    const identity = pathIdentity(projectPathToAbsolute(project, target));
+    if (ownedPaths.has(identity)) return failure("SOURCE_INVALID", "Legacy artifact path has multiple actual owners", { file: target });
+    ownedPaths.add(identity);
     const state = await readBytes({ scope: { root: project.cwd }, path: target });
     if (!state.ok) return state;
     if (state.data.state === "unreadable") {
@@ -2791,214 +2635,109 @@ async function readArtifactSources(
   return success({ artifacts, auxiliaryFiles });
 }
 
-async function migrationOriginFingerprint(input: {
-  project: Protocol.ProjectContext;
-  baseline: Specs.MutationSnapshot;
-  configurationRevision: Protocol.Sha256;
-  artifacts: NonNullable<Specs.Snapshot["migration"]>["artifacts"];
-  auxiliaryFiles: NonNullable<Specs.Snapshot["migration"]>["auxiliaryFiles"];
-  hostCommit: string;
-  docsCommit: string;
-  repositoryIdentity: unknown;
-}): Protocol.AsyncResult<Protocol.Sha256> {
-  return success(sha256Hex(canonicalJson({
-    protocol: "spec-migration-origin/1",
-    baseline: {
-      semanticRevision: input.baseline.semantic.revision,
-      storageFingerprint: input.baseline.storage.fingerprint,
-    },
-    configurationRevision: input.configurationRevision,
-    repositories: {
-      hostCommit: input.hostCommit,
-      docsCommit: input.docsCommit,
-      identity: input.repositoryIdentity,
-    },
-    artifacts: input.artifacts,
-    auxiliaryFiles: input.auxiliaryFiles,
-  })));
+function lifecycleDomainHash(domain: string, value: unknown): string {
+  return createHash("sha256").update(domain,"utf8").update(Buffer.from([0])).update(canonicalJson(value),"utf8").digest("hex");
 }
-
-async function collectMigrationPreflight(
-  project: Protocol.ProjectContext,
-  options: { checkActivity?: boolean; checkRecovery?: boolean } = {},
-): Protocol.AsyncResult<MigrationPreflightDetail> {
-  if (options.checkActivity !== false) {
-    const states = await listVersionMetaStates(project);
-    if (!states.ok) return states;
-    const active = activeVersionsFromMeta(states.data.map((state) => ({
-      version: state.meta.version,
-      meta: state.meta,
-    })));
-    if (active.length > 0) {
-      return failure(
-        active.length === 1 ? "ACTIVE_VERSION_EXISTS" : "ACTIVE_VERSION_CONFLICT",
-        `migration requires no active version: ${active.join(", ")}`,
-      );
-    }
-    if (states.data.length > 0 && !states.data.some((state) => isMerged(state.meta))) {
-      return failure("PROJECT_NOT_READY", "migration requires an already merged baseline version");
-    }
-  }
-  const baseline = await readMutationSnapshot({
-    project,
-    version: { kind: "baseline" },
-  });
-  if (!baseline.ok) return baseline;
-  if (baseline.data.semantic.profile !== "legacy-v019") {
-    return failure("MIGRATION_UNSUPPORTED", "migration preflight requires a legacy-v019 baseline", {
-      field: "baseline.profile",
-    });
-  }
-  const configuration = await readConfiguration({ project, profile: "legacy-v019" });
-  if (!configuration.ok) return configuration;
-  const sources = await readArtifactSources(project, baseline.data.semantic);
-  if (!sources.ok) return sources;
-  const hostState = await captureRepositoryState({ project, cwd: project.cwd, paths: [] });
-  if (!hostState.ok) return hostState;
-  const docsCwd = path.dirname(project.docsRoot);
-  const docsState = await captureRepositoryState({ project, cwd: docsCwd, paths: [] });
-  if (!docsState.ok) return docsState;
-  if (hostState.data.head === null || docsState.data.head === null) {
-    return failure("PROJECT_NOT_READY", "migration repositories must both have a current commit");
-  }
-  let repositories;
-  try {
-    repositories = readRepositories(project.cwd).repositories;
-  } catch (error) {
-    return caughtFailure(error, "migration repository identity is unavailable");
-  }
-  const origin = await migrationOriginFingerprint({
-    project,
-    baseline: baseline.data,
-    configurationRevision: configuration.data.fingerprint,
-    artifacts: sources.data.artifacts,
-    auxiliaryFiles: sources.data.auxiliaryFiles,
-    hostCommit: hostState.data.head,
-    docsCommit: docsState.data.head,
-    repositoryIdentity: {
-      configured: repositories,
-      host: {
-        branchRef: hostState.data.branchRef,
-      },
-      docs: {
-        branchRef: docsState.data.branchRef,
-      },
-    },
-  });
-  if (!origin.ok) return origin;
-  if (options.checkRecovery !== false) {
-    const probe = await prepareMutation({
-      project,
-      mutationId: `migration-preflight-${origin.data.slice(0, 48)}`,
-      requestFingerprint: origin.data,
-      intent: {
-        version: { kind: "baseline" },
-        purpose: "version.create",
-        sourceRevision: baseline.data.revision,
-      },
-      fileSets: [],
-    });
-    if (!probe.ok) return probe;
-  }
-  return success({
-    result: {
-      protocol: "spec-migration/1",
-      sourceProfile: "legacy-v019",
-      targetProfile: "spec-evolution/1",
-      eligible: true,
-      baselineFingerprint: origin.data,
-      baselineRevision: baseline.data.revision,
-      configurationRevision: configuration.data.fingerprint,
-      hostCommit: hostState.data.head,
-      docsCommit: docsState.data.head,
-    },
-    baseline: baseline.data,
-    artifacts: sources.data.artifacts,
-    auxiliaryFiles: sources.data.auxiliaryFiles,
-  });
+function repositoryObservation(cwd:string): Protocol.Result<{available:boolean;head:string|null;branchRef:string|null}> {
+  const root=runGitSync(cwd,["rev-parse","--show-toplevel"]);
+  if(root.error!==undefined)return failure("GIT_FAILED",root.error.message,{file:cwd});
+  if(root.status!==0)return /not a git repository/i.test(root.stderr)?success({available:false,head:null,branchRef:null}):failure("GIT_FAILED",root.stderr,{file:cwd});
+  if(pathIdentity(root.stdout.trim())!==pathIdentity(cwd))return failure("PROJECT_NOT_READY","project directory belongs to another repository",{file:cwd});
+  const head=runGitSync(cwd,["rev-parse","--verify","-q","HEAD"]);
+  if(head.error!==undefined||head.status!==0&&head.status!==1)return failure("GIT_FAILED","cannot read version repository HEAD",{file:cwd});
+  const commit=head.status===0?head.stdout.trim():null;
+  if(commit!==null&&!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit))return failure("SOURCE_INVALID","repository HEAD is invalid",{file:cwd});
+  const branch=runGitSync(cwd,["symbolic-ref","-q","HEAD"]);
+  if(branch.error!==undefined||branch.status!==0&&branch.status!==1)return failure("GIT_FAILED","cannot read version repository branch",{file:cwd});
+  return success({available:true,head:commit,branchRef:branch.status===0?branch.stdout.trim():null});
 }
-
-function gitObservation(cwd: string): Protocol.Result<{ head: string; branchRef: string | null }> {
-  const head = runGitSync(cwd, ["rev-parse", "HEAD"]);
-  if (head.error !== undefined || head.status !== 0 || typeof head.stdout !== "string") {
-    return failure("GIT_FAILED", `cannot read repository HEAD: ${cwd}`, { file: cwd });
-  }
-  const branch = runGitSync(cwd, ["symbolic-ref", "-q", "HEAD"]);
-  return success({
-    head: head.stdout.trim(),
-    branchRef:
-      branch.error === undefined && branch.status === 0 && typeof branch.stdout === "string"
-        ? branch.stdout.trim() || null
-        : null,
-  });
+function gitObservation(cwd:string): Protocol.Result<{head:string;branchRef:string|null}> {
+  const state=repositoryObservation(cwd);if(!state.ok)return state;
+  return state.data.available&&state.data.head!==null?success({head:state.data.head,branchRef:state.data.branchRef}):failure("PROJECT_NOT_READY","version repository has no current commit",{file:cwd});
 }
-
-async function revalidateMigrationPreflight(
-  project: Protocol.ProjectContext,
-  captured: MigrationPreflightDetail,
-): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  const baseline = await readMutationSnapshot({ project, version: { kind: "baseline" } });
-  if (!baseline.ok) return baseline;
-  if (baseline.data.revision !== captured.result.baselineRevision) {
-    return failure("MIGRATION_STALE", "migration baseline changed", { retryable: true });
-  }
-  const configuration = await readConfiguration({ project, profile: "legacy-v019" });
-  if (!configuration.ok) return configuration;
-  if (configuration.data.fingerprint !== captured.result.configurationRevision) {
-    return failure("MIGRATION_STALE", "migration configuration changed", { retryable: true });
-  }
-  for (const source of [...captured.artifacts, ...captured.auxiliaryFiles]) {
-    const state = await readBytes({ scope: { root: project.cwd }, path: source.path });
-    if (!state.ok) return state;
-    if (state.data.state !== "loaded" || state.data.sha256 !== source.sha256) {
-      return failure("MIGRATION_STALE", `migration source changed: ${source.path}`, {
-        file: source.path,
-        retryable: true,
-      });
-    }
-  }
-  const host = gitObservation(project.cwd);
-  if (!host.ok) return host;
-  const docs = gitObservation(path.dirname(project.docsRoot));
-  if (!docs.ok) return docs;
-  let configured;
-  try {
-    configured = readRepositories(project.cwd).repositories;
-  } catch (error) {
-    return caughtFailure(error, "migration repository identity changed");
-  }
-  const origin = await migrationOriginFingerprint({
-    project,
-    baseline: baseline.data,
-    configurationRevision: configuration.data.fingerprint,
-    artifacts: captured.artifacts,
-    auxiliaryFiles: captured.auxiliaryFiles,
-    hostCommit: host.data.head,
-    docsCommit: docs.data.head,
-    repositoryIdentity: {
-      configured,
-      host: { branchRef: host.data.branchRef },
-      docs: { branchRef: docs.data.branchRef },
-    },
-  });
-  if (!origin.ok) return origin;
-  return origin.data === captured.result.baselineFingerprint
-    ? success({ revision: origin.data })
-    : failure("MIGRATION_STALE", "migration origin changed", { retryable: true });
+function hostRepositoryAvailable(project:Protocol.ProjectContext):Protocol.Result<boolean>{
+  const state=repositoryObservation(project.cwd);return state.ok?success(state.data.available):state;
 }
-
-/** Package-internal producer consumed by migration tests and the later governance adapter. */
-export async function readMigrationPreflight(input: {
-  project: Protocol.ProjectContext;
-}): Protocol.AsyncResult<MigrationPreflight> {
-  try {
-    const project = validateProjectContext(input?.project);
-    if (!project.ok) return project;
-    const detail = await collectMigrationPreflight(project.data);
-    return detail.ok ? success(detail.data.result) : detail;
-  } catch (error) {
-    return caughtFailure(error, "readMigrationPreflight failed");
+async function migrationCandidates(project:Protocol.ProjectContext,hostCommit:string):Protocol.AsyncResult<MigrationArtifactCandidates>{
+  const tracked=runGitSync(project.cwd,["ls-files","--stage","-z"]);
+  if(tracked.error!==undefined||tracked.status!==0)return failure("GIT_FAILED","cannot read migration tracked source paths");
+  const entries:MigrationArtifactCandidates["entries"]=[],seen=new Set<string>();
+  for(const row of tracked.stdout.split("\0").filter(Boolean)){
+    const match=/^(100644|100755) ([0-9a-f]+) 0\t(.+)$/.exec(row);
+    if(match===null)return failure("SOURCE_INVALID","migration source is not a regular stage-0 file");
+    const target=match[3]!;
+    if(target==="project-docs"||target.startsWith("project-docs/")||target===".ait"||target.startsWith(".ait/"))continue;
+    const parts=target.split("/");
+    if(target.includes("\\")||target.includes("\0")||path.posix.isAbsolute(target)||parts.some((part)=>part===""||part==="."||part===".."||part===".git"))
+      return failure("INVALID_PATH","migration tracked path is invalid",{file:target});
+    const identity=pathIdentity(projectPathToAbsolute(project,target));if(seen.has(identity))return failure("SOURCE_INVALID","migration paths alias",{file:target});seen.add(identity);
+    const state=await readBytes({scope:{root:project.cwd},path:target});if(!state.ok)return state;
+    if(state.data.state==="unreadable")return failure("READ_FAILED",state.data.issue.message,{issues:[state.data.issue]});
+    if(state.data.state==="absent")return failure("SOURCE_MISSING","tracked migration file is absent",{file:target});
+    const stat=await fs.promises.lstat(projectPathToAbsolute(project,target));
+    if(!stat.isFile()||stat.isSymbolicLink())return failure("INVALID_PATH","migration source is not a regular file",{file:target});
+    entries.push({path:target,sha256:state.data.sha256,mode:stat.mode&0o7777,byteLength:state.data.bytes.byteLength});
   }
+  entries.sort((a,b)=>compareStr(a.path,b.path));
+  return success({hostCommit,entries,fingerprint:lifecycleDomainHash("ait-migration-source-directory/2",{hostCommit,entries})});
+}
+async function collectMigrationPreflight(project:Protocol.ProjectContext,options:{checkActivity?:boolean;blockers?:MigrationInspection["blockers"]}={}):Protocol.AsyncResult<MigrationPreflightDetail>{
+  if(options.checkActivity!==false){
+    const states=await listVersionMetaStates(project);if(!states.ok)return states;
+    const active=activeVersionsFromMeta(states.data.map((state)=>({version:state.meta.version,meta:state.meta})));
+    if(active.length>0){const code=active.length===1?"ACTIVE_VERSION_EXISTS":"ACTIVE_VERSION_CONFLICT";
+      const message="migration requires no active version: "+active.join(", ");
+      if(options.blockers===undefined)return failure(code,message);options.blockers.push({code,message});}
+    if(states.data.length>0&&!states.data.some((state)=>isMerged(state.meta))){const message="migration requires a merged baseline";
+      if(options.blockers===undefined)return failure("PROJECT_NOT_READY",message);options.blockers.push({code:"PROJECT_NOT_READY",message});}
+  }
+  const baseline=await readMutationSnapshot({project,version:{kind:"baseline"}});if(!baseline.ok)return baseline;
+  if(baseline.data.semantic.profile!=="legacy-v019")return failure("MIGRATION_UNSUPPORTED","migration requires a legacy-v019 baseline");
+  const configuration=await readConfiguration({project,profile:"legacy-v019"});if(!configuration.ok)return configuration;
+  const sources=await readArtifactSources(project,baseline.data.semantic);if(!sources.ok)return sources;
+  const host=gitObservation(project.cwd);if(!host.ok)return host;
+  const docs=gitObservation(path.dirname(project.docsRoot));if(!docs.ok)return docs;
+  for(const [name,cwd]of[["host",project.cwd],["docs",path.dirname(project.docsRoot)]]as const){
+    const status=runGitSync(cwd,["status","--porcelain=v1","--untracked-files=all"]);
+    if(status.error!==undefined||status.status!==0)return failure("GIT_FAILED","cannot read "+name+" migration worktree");
+    if(status.stdout!==""){const message="migration requires a clean "+name+" repository";
+      if(options.blockers===undefined)return failure("PROJECT_NOT_READY",message);options.blockers.push({code:"PROJECT_NOT_READY",message});}
+  }
+  const candidates=await migrationCandidates(project,host.data.head);if(!candidates.ok)return candidates;
+  const artifacts=new Map(sources.data.artifacts.map((entry)=>[pathIdentity(projectPathToAbsolute(project,entry.path)),entry]));
+  if(artifacts.size!==sources.data.artifacts.length)return failure("SOURCE_INVALID","migration artifacts have duplicate owners");
+  for(const candidate of candidates.data.entries){const identity=pathIdentity(projectPathToAbsolute(project,candidate.path)),owned=artifacts.get(identity);
+    if(owned!==undefined&&owned.sha256!==candidate.sha256)return failure("MIGRATION_STALE","migration artifact differs from its selected baseline",{file:candidate.path});
+    artifacts.set(identity,owned===undefined?{path:candidate.path,sha256:candidate.sha256,owner:null}:{...owned,path:candidate.path});}
+  const all=[...artifacts.values()].sort((a,b)=>compareStr(a.path,b.path));
+  try{readRepositories(project.cwd);}catch(error){return caughtFailure(error,"migration repository configuration is unavailable");}
+  return success({result:{protocol:"spec-migration/1",sourceProfile:"legacy-v019",targetProfile:"spec-evolution/1",eligible:true,
+    baselineFingerprint:baseline.data.revision,baselineRevision:baseline.data.revision,configurationRevision:configuration.data.fingerprint,
+    hostCommit:host.data.head,docsCommit:docs.data.head},baseline:baseline.data,
+    artifacts:all,auxiliaryFiles:sources.data.auxiliaryFiles,artifactCandidates:candidates.data});
+}
+export async function readMigrationPreflight(input:{project:Protocol.ProjectContext}):Protocol.AsyncResult<MigrationPreflight>{
+  try{if(!exactJson(input,["project"]))return failure("USAGE_ERROR","migration preflight requires only project");
+    const project=validateProjectContext(input.project);if(!project.ok)return project;
+    const result=await collectMigrationPreflight(project.data);return result.ok?success(result.data.result):result;
+  }catch(error){return caughtFailure(error,"readMigrationPreflight failed");}
+}
+export async function inspectMigrationPreflight(input:{project:Protocol.ProjectContext}):Protocol.AsyncResult<MigrationInspection>{
+  try{if(!exactJson(input,["project"]))return failure("USAGE_ERROR","migration inspection requires only project");
+    const project=validateProjectContext(input.project);if(!project.ok)return project;
+    const blockers:MigrationInspection["blockers"]=[];const result=await collectMigrationPreflight(project.data,{blockers});if(!result.ok)return result;
+    return success({protocol:"spec-migration/1",sourceProfile:"legacy-v019",targetProfile:"spec-evolution/1",baselineFingerprint:result.data.result.baselineFingerprint,eligible:blockers.length===0,blockers});
+  }catch(error){return caughtFailure(error,"inspectMigrationPreflight failed");}
+}
+async function historicalVersionBinding(project:Protocol.ProjectContext,meta:VersionMeta):Protocol.AsyncResult<VersionBinding>{
+  const docsCwd=path.dirname(project.docsRoot),ref=meta.revert_anchor?.docs_ref;
+  if(!isMerged(meta)||ref===undefined||ref==="")return failure("SOURCE_MISSING","historical version has no document anchor");
+  const tag = ref.startsWith("refs/tags/") ? ref : "refs/tags/" + ref;
+  const target=runGitSync(docsCwd,["rev-parse","--verify",tag+"^{commit}"]);
+  if(target.error!==undefined||target.status!==0)return failure("SOURCE_MISSING","historical document anchor cannot be resolved");
+  const commit=target.stdout.trim();const saved=committedVersionMetadata(docsCwd,commit,meta.version);if(!saved.ok)return saved;
+  if(canonicalJson(saved.data.meta)!==canonicalJson(meta))return failure("SOURCE_INVALID","historical metadata differs from its saved document commit");
+  return success({docsCommit:commit,hostCommit:meta.code_result,docsAnchor:ref});
 }
 
 async function prepareWorkingVersion(input: {
@@ -3260,6 +2999,7 @@ function legacyVersionState(
       docsCommit: meta.docs_commit,
       hostCommit: meta.code_result,
       docsAnchor: meta.revert_anchor?.docs_ref ?? null,
+      codeBase: meta.code_base,
     },
     pending: [],
     confirmationToken: meta.confirmed_plan?.input_fingerprint ?? null,
@@ -3321,6 +3061,11 @@ async function lightweightNewVersionState(
   const committed = new Set(lifecycle.committedBatchIds);
   const invalidated = new Set(lifecycle.invalidatedBatchIds);
   const decisions = latestDecisions(history);
+  const binding = isMerged(meta)
+    ? success({ docsCommit: meta.docs_commit, hostCommit: meta.code_result, docsAnchor: meta.revert_anchor?.docs_ref ?? null })
+    : success({ docsCommit: meta.docs_commit, hostCommit: meta.code_result,
+        docsAnchor: meta.revert_anchor?.docs_ref ?? null });
+  if (!binding.ok) return binding;
   return success({
     version: meta.version,
     title: meta.title,
@@ -3329,13 +3074,9 @@ async function lightweightNewVersionState(
     revision: lifecycle.mutationRevision,
     createdAt: meta.created_at,
     mergedAt: meta.merged_at,
-    binding: {
-      docsCommit: meta.docs_commit,
-      hostCommit: meta.code_result,
-      docsAnchor: meta.revert_anchor?.docs_ref ?? null,
-    },
+    binding: { ...binding.data, codeBase: meta.code_base },
     pending: [],
-    confirmationToken: meta.confirmed_plan?.input_fingerprint ?? null,
+    confirmationToken: null,
     interfaceReview: null,
     chunkStates: [...decisions.entries()].map(([id, value]) => ({
       id,
@@ -3348,6 +3089,14 @@ async function lightweightNewVersionState(
   });
 }
 
+async function mergedVersionState(project: Protocol.ProjectContext, meta: VersionMeta, includeReviewContext: boolean): Protocol.AsyncResult<VersionState> {
+  const projected=await lightweightNewVersionState(project,meta); if(!projected.ok||!includeReviewContext)return projected;
+  const snapshot=await readMutationSnapshot({project,version:{kind:"version",id:meta.version}});if(!snapshot.ok)return snapshot;
+  const records=await readInterfaceReviewRecords({project,version:meta.version});if(!records.ok)return records;
+  const context=buildInterfaceReviewContext({snapshot:snapshot.data.semantic,existing:records.data.records});if(!context.ok)return context;
+  const reviewed=evaluateInterfaceReview({context:context.data,existing:records.data.records});if(!reviewed.ok)return reviewed;
+  return success({...projected.data,interfaceReview:reviewed.data.status,interfaceReviewContext:context.data});
+}
 async function newVersionState(input: {
   project: Protocol.ProjectContext;
   meta: VersionMeta;
@@ -3372,9 +3121,9 @@ async function newVersionState(input: {
     if (
       input.snapshot === undefined || input.meta.phase !== "empty" || isMerged(input.meta) ||
       snapshotResult.data.history !== null ||
-      lifecycle.startCheckpoint !== snapshotResult.data.revision ||
+      snapshotResult.data.semantic.continuation !== undefined ||
+      (lifecycle.protocol !== "spec-lifecycle/2" || lifecycle.baseRevision !== snapshotResult.data.revision) ||
       lifecycle.committedBatchIds.length !== 0 || lifecycle.invalidatedBatchIds.length !== 0 ||
-      Object.keys(lifecycle.checkpoints).length !== 0 ||
       !sameProjectContext(snapshotResult.data.semantic.project, input.project) ||
       !sameVersionRef(snapshotResult.data.semantic.version, { kind: "version", id: input.meta.version })
     ) {
@@ -3406,6 +3155,10 @@ async function newVersionState(input: {
   }));
   const migration = snapshotResult.data.semantic.migration;
   const pendingMigration = migrationPending(snapshotResult.data.semantic);
+  if (!pendingMigration.ok) return pendingMigration;
+  const migrationSelection = readMigrationArtifactSelection({ snapshot: snapshotResult.data.semantic });
+  if (!migrationSelection.ok) return migrationSelection;
+  const requiredMigrationArtifacts = new Set(migrationSelection.data.requiredPaths);
   const latestBatch = snapshotResult.data.history?.batches.at(-1);
   let specificationPending: Protocol.Issue[] = [];
   if (latestBatch !== undefined) {
@@ -3418,19 +3171,24 @@ async function newVersionState(input: {
   }
   const pending: Protocol.Issue[] = [
     ...specificationPending,
-    ...pendingMigration.sourceIds.map((chunk): Protocol.Issue => ({
+    ...currentContinuation(snapshotResult.data.semantic).pending.map((origin): Protocol.Issue => ({
+      code: "SPEC_PENDING", severity: "warning", chunk: origin.root, file: origin.file,
+      field: "continuation.origins",
+      message: `Original ${origin.layer} file ${origin.file} requires an explicit continuation decision (${origin.id}).`,
+    })),
+    ...pendingMigration.data.sourceIds.map((chunk): Protocol.Issue => ({
       code: "MIGRATION_SOURCE_PENDING",
       message: `migration source ${chunk} has no current disposition`,
       severity: "block",
       chunk,
     })),
-    ...pendingMigration.artifacts.map((file): Protocol.Issue => ({
+    ...pendingMigration.data.artifacts.map((file): Protocol.Issue => ({
       code: "MIGRATION_ARTIFACT_PENDING",
       message: `migration artifact ${file} has no current disposition`,
       severity: "block",
       file,
     })),
-    ...pendingMigration.auxiliary.map((file): Protocol.Issue => ({
+    ...pendingMigration.data.auxiliary.map((file): Protocol.Issue => ({
       code: "MIGRATION_AUXILIARY_PENDING",
       message: `migration auxiliary ${file} has no current disposition`,
       severity: "block",
@@ -3438,6 +3196,9 @@ async function newVersionState(input: {
     })),
   ];
   if (input.frozenStart !== true) {
+    // A complete VersionState includes current pending obligations. This
+    // business reader also validates the version's required lifecycle source;
+    // it reads metadata directly and does not recurse through VersionState.
     const { readPendingLayerImpacts } = await import("../new-model/model-manager.js");
     const impacts = await readPendingLayerImpacts({
       project: input.project,
@@ -3489,7 +3250,7 @@ async function newVersionState(input: {
     interfaceReview = evaluated.data.status;
     if (input.includeReviewContext) interfaceReviewContext = context.data;
   }
-  return success({
+  const projected: VersionState = {
     version: input.meta.version,
     title: input.meta.title,
     basedOn: input.meta.dependencies.based_on,
@@ -3501,24 +3262,27 @@ async function newVersionState(input: {
       docsCommit: input.meta.docs_commit,
       hostCommit: input.meta.code_result,
       docsAnchor: input.meta.revert_anchor?.docs_ref ?? null,
+      codeBase: input.meta.code_base,
     },
     pending: currentPending,
-    confirmationToken: input.meta.confirmed_plan?.input_fingerprint ?? null,
+    confirmationToken: null,
     ...(migration === undefined ? {} : {
       migration: {
         protocol: "spec-migration/1" as const,
         baselineFingerprint: migration.baselineFingerprint,
-        pendingSourceIds: pendingMigration.sourceIds,
-        pendingArtifacts: pendingMigration.artifacts,
-        pendingAuxiliaryFiles: pendingMigration.auxiliary,
+        pendingSourceIds: pendingMigration.data.sourceIds,
+        pendingArtifacts: pendingMigration.data.artifacts,
+        pendingAuxiliaryFiles: pendingMigration.data.auxiliary,
         observation: migration.observation,
-        artifactStates: migration.artifactStates,
+        artifactStates: migration.artifactStates.filter((entry) => requiredMigrationArtifacts.has(entry.sourcePath)),
       },
     }),
     interfaceReview,
     ...(interfaceReviewContext === undefined ? {} : { interfaceReviewContext }),
     chunkStates,
-  });
+  };
+  return input.frozenStart === true ? success(projected) :
+    projectFinalVersionState(input.project, input.meta, projected);
 }
 
 export async function readVersionSnapshot(input: {
@@ -3527,7 +3291,9 @@ export async function readVersionSnapshot(input: {
   includeReviewContext?: boolean;
 }): Protocol.AsyncResult<VersionState> {
   try {
-    const project = validateProjectContext(input?.project);
+    if(input===null||typeof input!=="object"||Array.isArray(input)||Object.keys(input).some((key)=>!["project","version","includeReviewContext"].includes(key))||!("project"in input))
+      return failure("USAGE_ERROR","version snapshot has unknown or missing fields");
+    const project = validateProjectContext(input.project);
     if (!project.ok) return project;
     if (input.includeReviewContext !== undefined && typeof input.includeReviewContext !== "boolean") {
       return failure("USAGE_ERROR", "includeReviewContext must be boolean", {
@@ -3564,6 +3330,9 @@ export async function readVersionSnapshot(input: {
       };
       return success(legacyVersionState(root, selected.meta));
     }
+    if (isMerged(selected.meta)) {
+      return mergedVersionState(project.data, selected.meta, input.includeReviewContext === true);
+    }
     return newVersionState({
       project: project.data,
       meta: selected.meta,
@@ -3578,6 +3347,7 @@ export async function readVersionHistory(input: {
   project: Protocol.ProjectContext;
 }): Protocol.AsyncResult<{ versions: VersionState[] }> {
   try {
+    if(!exactJson(input,["project"]))return failure("USAGE_ERROR","version history requires only project");
     const project = validateProjectContext(input?.project);
     if (!project.ok) return project;
     const states = await listVersionMetaStates(project.data);
@@ -3614,775 +3384,791 @@ export async function readVersionHistory(input: {
   }
 }
 
-async function openResultFromPlan(
-  project: Protocol.ProjectContext,
-  version: Protocol.VersionId,
-  plan: MutationPlan,
-): Protocol.AsyncResult<VersionState> {
-  const changes = plan.input.fileSets.flatMap((set) => set.changes);
-  const metadata = changes.find((change) =>
-    change.path === metaProjectPath(version) && change.action === "write");
-  if (metadata === undefined || metadata.action !== "write") {
-    return failure("SOURCE_INVALID", "stored version.open plan has no metadata participant");
+export interface PublicationRefs {
+  revision: Protocol.Sha256;
+  docsTags: string[];
+  bindings: { version: Protocol.VersionId; docsCommit: string; docsTag: string | null;
+    codeCommit: string | null; metadataPath: Protocol.ProjectPath; metadataSha256: Protocol.Sha256 }[];
+}
+
+function committedVersionMetadata(cwd: string, commit: string, version: string): Protocol.Result<{
+  meta: VersionMeta; bytes: Uint8Array; metadataPath: string;
+}> {
+  const layout = versionMetadataLayout({ version }); if (!layout.ok) return layout;
+  const tree = runGitSync(cwd, ["ls-tree", "-z", commit, "--", layout.data.docsPath]);
+  if (tree.error !== undefined) return failure("GIT_FAILED", "cannot inspect committed metadata type");
+  const member = tree.stdout.split("\0").filter(Boolean);
+  if (tree.status !== 0 || member.length === 0) return failure("SOURCE_MISSING", "registered commit has no metadata object", { file: layout.data.docsPath });
+  if (member.length !== 1 || !/^(?:100644|100755) blob (?:[0-9a-f]{40}|[0-9a-f]{64})\t/.test(member[0]!) ||
+      member[0]!.slice(member[0]!.indexOf("\t") + 1) !== layout.data.docsPath) {
+    return failure("SOURCE_INVALID", "committed metadata is not an ordinary fixed-path file", { file: layout.data.docsPath });
   }
-  const decoded = decodeRecord({ format: "yaml", bytes: metadata.bytes });
-  if (!decoded.ok) return failure("SOURCE_INVALID", "stored version.open metadata is invalid");
+  const result = runGitSync(cwd, ["cat-file", "blob", commit + ":" + layout.data.docsPath], {
+    env: { GIT_OPTIONAL_LOCKS: "0" },
+  });
+  if (result.error !== undefined) return failure("GIT_FAILED", "cannot read committed version metadata: " + errorMessage(result.error));
+  if (result.status !== 0) return failure("SOURCE_MISSING", "registered commit has no version metadata", { file: layout.data.docsPath });
+  const bytes = new Uint8Array(Buffer.from(result.stdout, "utf8"));
+  const oid = member[0]!.slice(member[0]!.indexOf(" blob ") + 6, member[0]!.indexOf("\t"));
+  const exactBlob = createHash(oid.length === 40 ? "sha1" : "sha256")
+    .update(Buffer.from(`blob ${bytes.byteLength}\0`, "utf8")).update(bytes).digest("hex");
+  // A valid UTF-8 result must round-trip to the exact committed blob. Lossy
+  // decoding or any changed NUL/newline/bytes cannot masquerade as raw history.
+  if (exactBlob !== oid) return failure("SOURCE_INVALID", "committed metadata bytes do not match their exact Git blob", { file: layout.data.docsPath });
+  const decoded = decodeRecord({ format: "yaml", bytes }); if (!decoded.ok) return decoded;
   const parsed = VersionMetaSchema.safeParse(decoded.data.value);
-  if (!parsed.success || parsed.data.version !== version || parsed.data.lifecycle === undefined) {
-    return failure("SOURCE_INVALID", "stored version.open metadata identity is invalid");
+  if (!parsed.success || parsed.data.version !== version) return failure("SOURCE_INVALID", "committed metadata version does not match its fixed path", { file: layout.data.docsPath });
+  if (parsed.data.lifecycle?.protocol === "spec-lifecycle/2" && !SpecEvolutionVersionMetaSchema.safeParse(decoded.data.value).success) {
+    return failure("SOURCE_INVALID", "committed spec-evolution metadata is invalid", { file: layout.data.docsPath });
   }
-  const checkpointPath = checkpointProjectPath(
-    version,
-    "start",
-    parsed.data.lifecycle.startCheckpoint,
-  );
-  const checkpoint = changes.find((change) =>
-    change.path === checkpointPath && change.action === "write");
-  if (checkpoint === undefined || checkpoint.action !== "write") {
-    return failure("SOURCE_INVALID", "stored version.open plan has no start checkpoint participant");
-  }
-  const envelope = decodeCheckpointEnvelope(checkpoint.bytes, checkpointPath);
-  if (!envelope.ok) return envelope;
-  if (
-    plan.input.intent.purpose !== "version.create" ||
-    !sameProjectContext(plan.input.project, project) ||
-    !sameVersionRef(plan.input.intent.version, { kind: "version", id: version }) ||
-    metadata.before.state !== "absent" ||
-    envelope.data.version !== version || envelope.data.layer !== "start" ||
-    envelope.data.phase !== "empty" ||
-    envelope.data.mutationRevision !== parsed.data.lifecycle.startCheckpoint
-  ) {
-    return failure("SOURCE_INVALID", "stored version.open plan does not identify its empty start checkpoint");
-  }
-  const snapshot = decodeCheckpointSnapshot(envelope.data, project, checkpointPath);
-  if (!snapshot.ok) return snapshot;
-  return newVersionState({
-    project,
-    meta: parsed.data,
-    includeReviewContext: false,
-    snapshot: snapshot.data,
-    frozenStart: true,
-  });
+  return success({ meta: parsed.data, bytes, metadataPath: layout.data.docsPath });
 }
 
-function validateVersionArtifactCheckpoint(input: {
-  checkpoint: ArtifactCheckpoint;
-  version: Protocol.VersionId;
-  mutationRevision: Specs.MutationRevision;
-  semanticRevision: Specs.SemanticRevision;
-}): Protocol.Result<null> {
-  if (
-    input.checkpoint.version !== input.version ||
-    input.checkpoint.checkpointId !== input.mutationRevision ||
-    input.checkpoint.sourceRevision !== input.semanticRevision ||
-    input.checkpoint.aliases.length !== 1 ||
-    input.checkpoint.aliases[0] !== "version-start"
-  ) {
-    return failure(
-      "SOURCE_INVALID",
-      "version-start artifact checkpoint does not match the Specs start checkpoint",
-      { field: "generation.checkpoint" },
-    );
-  }
-  return success(null);
-}
-
-function validatePreparedVersionArtifacts(input: {
-  prepared: PreparedVersionArtifacts;
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-  mutationId: string;
-  snapshot: Specs.MutationSnapshot;
-}): Protocol.Result<null> {
-  const prepared = input.prepared;
-  if (
-    prepared.schema !== "ait-prepared-version-artifacts/1" ||
-    prepared.mutationId !== input.mutationId ||
-    prepared.version !== input.version ||
-    !sameProjectContext(prepared.project, input.project) ||
-    prepared.sourceRevision !== input.snapshot.semantic.revision ||
-    prepared.inventory.version !== input.version ||
-    prepared.inventory.checkpointId !== input.snapshot.revision
-  ) {
-    return failure(
-      "SOURCE_INVALID",
-      "prepared version artifact capture is not bound to this version start",
-      { field: "generation.versionArtifacts" },
-    );
-  }
-  const checkpoint = validateVersionArtifactCheckpoint({
-    checkpoint: prepared.checkpoint,
-    version: input.version,
-    mutationRevision: input.snapshot.revision,
-    semanticRevision: input.snapshot.semantic.revision,
-  });
-  if (!checkpoint.ok) return checkpoint;
-  const inventoryPaths = new Set(
-    prepared.inventory.entries.map((entry) => entry.path),
-  );
-  const checkpointTargets = new Set(
-    prepared.checkpoint.artifacts.map((entry) => entry.target),
-  );
-  for (const artifact of input.snapshot.semantic.migration?.artifacts ?? []) {
-    if (
-      !inventoryPaths.has(artifact.path) ||
-      !checkpointTargets.has(artifact.path)
-    ) {
-      return failure(
-        "SOURCE_MISSING",
-        `migration source artifact was omitted from version-start capture: ${artifact.path}`,
-        { file: artifact.path },
-      );
-    }
-  }
-  return success(null);
-}
-
-async function verifyOpenVersionArtifacts(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-}): Protocol.AsyncResult<null> {
-  const start = await readVersionCheckpoint({
-    project: input.project,
-    version: input.version,
-    layer: "start",
-  });
-  if (!start.ok) return start;
-  const artifacts = await readVersionArtifacts({
-    project: input.project,
-    version: input.version,
-    checkpoint: start.data.revision,
-  });
-  if (!artifacts.ok) return artifacts;
-  return validateVersionArtifactCheckpoint({
-    checkpoint: artifacts.data,
-    version: input.version,
-    mutationRevision: start.data.revision,
-    semanticRevision: start.data.semantic.revision,
-  });
-}
-
-async function revalidateOpenSource(input: {
-  project: Protocol.ProjectContext;
-  migration?: {
-    protocol: "spec-migration/1";
-    baselineFingerprint: Protocol.Sha256;
-  };
-}): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  if (input.migration !== undefined) {
-    const current = await collectMigrationPreflight(input.project, {
-      checkActivity: false,
-      checkRecovery: false,
-    });
-    if (!current.ok) return current;
-    return current.data.result.baselineFingerprint ===
-      input.migration.baselineFingerprint
-      ? success({ revision: current.data.result.baselineFingerprint })
-      : failure("MIGRATION_STALE", "migration origin changed", {
-          retryable: true,
-        });
-  }
-  const current = await readMutationSnapshot({
-    project: input.project,
-    version: { kind: "baseline" },
-  });
-  return current.ok ? success({ revision: current.data.revision }) : current;
-}
-
-export async function openVersion(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-  title?: string;
-  migration?: {
-    protocol: "spec-migration/1";
-    baselineFingerprint: Protocol.Sha256;
-  };
-}): Protocol.AsyncResult<VersionState> {
+/** Enumerate registered bindings from the exact Git objects that will be published. */
+export async function readPublicationRefs(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<PublicationRefs> {
   try {
-    const project = validateProjectContext(input?.project);
-    if (!project.ok) return project;
-    const version = validateVersionId(input?.version);
-    if (!version.ok) return version;
-    if (input.title !== undefined && (typeof input.title !== "string" || input.title.includes("\0"))) {
-      return failure("USAGE_ERROR", "title must be a string without NUL", { field: "title" });
+    if (!plainBusinessData(input) || !exactJson(input, ["project"])) return failure("USAGE_ERROR", "publication references require only project");
+    const project = finalSourceMust(validateProjectContext(input.project));
+    const cwd = path.dirname(project.docsRoot);
+    const head = finalSourceMust(gitObservation(cwd)).head;
+    const host = finalSourceMust(hostRepositoryAvailable(project));
+    const tree = runGitSync(cwd, ["ls-tree", "-r", "-z", "--name-only", head, "--", ".meta/versions"]);
+    if (tree.error !== undefined || tree.status !== 0) return failure("GIT_FAILED", "cannot enumerate publication metadata from docs HEAD");
+    const versions: string[] = [];
+    for (const file of tree.stdout.split("\0").filter(Boolean)) {
+      const match = /^\.meta\/versions\/(v\d+\.\d+)\.yaml$/.exec(file);
+      if (match === null) return failure("SOURCE_INVALID", "publication contains an invalid version metadata path", { file });
+      versions.push(match[1]!);
     }
-    if (
-      input.migration !== undefined &&
-      (
-        input.migration.protocol !== "spec-migration/1" ||
-        !SHA256_PATTERN.test(input.migration.baselineFingerprint)
-      )
-    ) {
-      return failure("USAGE_ERROR", "migration must carry a valid spec-migration/1 baseline fingerprint", {
-        field: "migration",
-      });
-    }
-    let sourceRevision: Protocol.Sha256;
-    if (input.migration !== undefined) {
-      sourceRevision = input.migration.baselineFingerprint;
-    } else {
-      const baseline = await readMutationSnapshot({
-        project: project.data,
-        version: { kind: "baseline" },
-      });
-      if (!baseline.ok) return baseline;
-      sourceRevision = baseline.data.revision;
-    }
-    const requestIdentity = {
-      version: version.data,
-      title: input.title ?? null,
-      migration: input.migration ?? null,
-      sourceRevision,
-    };
-    // Pending recovery takes precedence over selecting a creation chain or
-    // treating absent metadata as permission to start another version.
-    const readiness = await prepareMutation({
-      project: project.data,
-      mutationId: deterministicMutationId("version-open-readiness", { version: version.data, sourceRevision }),
-      requestFingerprint: sha256Hex(canonicalJson({ version: version.data, sourceRevision })),
-      intent: { version: { kind: "version", id: version.data }, purpose: "version.create", sourceRevision },
-      fileSets: [],
-    });
-    if (!readiness.ok) return readiness;
-    const states = await listVersionMetaStates(project.data);
-    if (!states.ok) return states;
-    const currentMeta = states.data.find((state) => state.meta.version === version.data);
-    let start: VersionArtifactStart | null = null;
-    if (currentMeta === undefined || currentMeta.meta.lifecycle !== undefined) {
-      const protection = await readVersionArtifacts({
-        project: project.data,
-        version: version.data,
-        checkpoint: "version-start",
-      });
-      if (!protection.ok) {
-        // With the fixed version-start selector this owner code identifies
-        // an empty creation chain; checkpoint mismatch applies only to an
-        // explicit revision selector. Integrity and metadata errors propagate.
-        if (currentMeta !== undefined || protection.code !== "REVERT_PRECHECK_FAILED") return protection;
+    versions.sort(compareVersionIds);
+    const bindings: PublicationRefs["bindings"] = [];
+    const docsTags = new Set<string>();
+    const append = (version: string, commit: string, tag: string | null, expected?: VersionMeta): Protocol.Result<VersionMeta> => {
+      const saved = committedVersionMetadata(cwd, commit, version); if (!saved.ok) return saved;
+      const meta = saved.data.meta;
+      const codeCommit = meta.code_result ?? (meta.lifecycle === undefined ? meta.code_base : null);
+      if (meta.lifecycle !== undefined && (isMerged(meta) && meta.revert_anchor?.docs_ref !== version ||
+          meta.revert_anchor !== null && (meta.revert_anchor.docs_ref !== version || meta.revert_anchor.code_result !== meta.code_result) || expected !== undefined &&
+            (expected.revert_anchor?.docs_ref !== version || expected.code_result !== meta.code_result))) {
+        return failure("SOURCE_INVALID", "publication metadata has an inconsistent short tag or code binding", { file: saved.data.metadataPath });
+      }
+      if (codeCommit === null) {
+        if (host) return failure("SOURCE_INVALID", "publication metadata has no code binding for its Git host", { file: saved.data.metadataPath });
       } else {
-        start = protection.data;
-        if (currentMeta === undefined && start.discardEvidenceId === null) {
-          return failure("SOURCE_INVALID", "version metadata is missing without a completed discard", {
-            file: metaProjectPath(version.data),
-          });
-        }
+        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(codeCommit) || !host) return failure("SOURCE_INVALID", "publication code binding is invalid or its host is unavailable");
+        const object = runGitSync(project.cwd, ["cat-file", "-e", codeCommit + "^{commit}"]);
+        if (object.error !== undefined) return failure("GIT_FAILED", "cannot inspect publication code object");
+        if (object.status !== 0) return failure("SOURCE_MISSING", "registered publication code object is unavailable");
       }
-    }
-    const previousDiscardEvidenceId = currentMeta === undefined
-      ? start?.discardEvidenceId ?? null
-      : start?.previousDiscardEvidenceId ?? null;
-    const requestedMutationId = deterministicMutationId("version-open", {
-      ...requestIdentity,
-      ...(previousDiscardEvidenceId === null ? {} : { discardEvidenceId: previousDiscardEvidenceId }),
-    });
-    const mutationId = currentMeta !== undefined && start !== null
-      ? start.creationMutationId
-      : requestedMutationId;
-    const stored = await readMutation({
-      project: project.data,
-      mutationId,
-    });
-    if (!stored.ok) return stored;
-    if (stored.data !== null) {
-      if (currentMeta === undefined && stored.data.state === "completed") {
-        return failure("SOURCE_INVALID", "completed version creation has lost its current metadata", {
-          file: metaProjectPath(version.data),
-          recoveryId: stored.data.plan.storage.recoveryId,
-        });
-      }
-      if (mutationId !== requestedMutationId) {
-        return failure("MUTATION_CONFLICT", "current version creation belongs to a different open request", {
-          recoveryId: stored.data.plan.storage.recoveryId,
-        });
-      }
-      const currentSource = await revalidateOpenSource({
-        project: project.data,
-        ...(input.migration === undefined ? {} : { migration: input.migration }),
-      });
-      if (!currentSource.ok) return currentSource;
-      if (currentSource.data.revision !== sourceRevision) {
-        return failure("STALE_INPUT", "version mutation source changed", {
-          retryable: true,
-        });
-      }
-      const reconstructed = await openResultFromPlan(
-        project.data,
-        version.data,
-        stored.data.plan,
-      );
-      if (!reconstructed.ok) return reconstructed;
-      const replayed = await executePreparedMutation({
-        project: project.data,
-        version: { kind: "version", id: version.data },
-        purpose: "version.create",
-        sourceRevision,
-        mutationId,
-        writeSets: stored.data.plan.input.fileSets,
-        result: reconstructed.data,
-        plan: stored.data.plan,
-        resultFromPlan: (plan) => openResultFromPlan(project.data, version.data, plan),
-        revalidate: () => revalidateOpenSource({
-          project: project.data,
-          ...(input.migration === undefined ? {} : { migration: input.migration }),
-        }),
-      });
-      if (!replayed.ok) return replayed;
-      const artifacts = await verifyOpenVersionArtifacts({
-        project: project.data,
-        version: version.data,
-      });
-      return artifacts.ok ? replayed : artifacts;
-    }
-    if (currentMeta !== undefined && start !== null) {
-      return failure("SOURCE_INVALID", "current version creation has no original transaction record", {
-        file: metaProjectPath(version.data),
-      });
-    }
-    const active = activeVersionsFromMeta(states.data.map((state) => ({
-      version: state.meta.version,
-      meta: state.meta,
-    })));
-    if (active.length > 0) {
-      return failure(
-        active.length === 1 ? "ACTIVE_VERSION_EXISTS" : "ACTIVE_VERSION_CONFLICT",
-        `active version already exists: ${active.join(", ")}`,
-      );
-    }
-    if (states.data.some((state) => state.meta.version === version.data)) {
-      return failure("MUTATION_CONFLICT", `version already exists: ${version.data}`, {
-        field: "version",
-      });
-    }
-    const prepared = await prepareWorkingVersion({
-      project: project.data,
-      version: version.data,
-      ...(input.migration === undefined ? {} : { migration: input.migration }),
-    });
-    if (!prepared.ok) return prepared;
-    const preparedSourceRevision =
-      prepared.data.migrationFingerprint ?? prepared.data.sourceRevision;
-    if (preparedSourceRevision !== sourceRevision) {
-      return failure(
-        input.migration === undefined ? "STALE_INPUT" : "MIGRATION_STALE",
-        "version open source changed while the working snapshot was prepared",
-        { retryable: true },
-      );
-    }
-    const createdAt = new Date().toISOString();
-    const versionArtifacts = await planVersionArtifacts({
-      snapshot: prepared.data.snapshot.semantic,
-      version: version.data,
-      checkpointId: prepared.data.snapshot.revision,
-      mutationId,
-      recordedAt: createdAt,
-    });
-    if (!versionArtifacts.ok) return versionArtifacts;
-    const versionArtifactsValidation = validatePreparedVersionArtifacts({
-      prepared: versionArtifacts.data,
-      project: project.data,
-      version: version.data,
-      mutationId,
-      snapshot: prepared.data.snapshot,
-    });
-    if (!versionArtifactsValidation.ok) return versionArtifactsValidation;
-    const basedOn = [...states.data]
-      .reverse()
-      .find((state) => isMerged(state.meta))?.meta.version ?? null;
-    const lifecycle: VersionLifecycleProjection = {
-      protocol: "spec-lifecycle/1",
-      mutationRevision: prepared.data.snapshot.revision,
-      committedBatchIds: [],
-      invalidatedBatchIds: [],
-      startCheckpoint: prepared.data.snapshot.revision,
-      checkpoints: {},
+      if (expected !== undefined && (expected.code_result ?? expected.code_base) !== codeCommit) return failure("SOURCE_INVALID", "registered tag metadata has another code binding");
+      bindings.push({ version, docsCommit: commit, docsTag: tag, codeCommit,
+        metadataPath: saved.data.metadataPath, metadataSha256: sha256Bytes(saved.data.bytes) });
+      return success(meta);
     };
-    const meta = parseWithDefaults(VersionMetaSchema, {
-      version: version.data,
-      created_at: createdAt,
-      title: input.title ?? null,
-      dependencies: { based_on: basedOn },
-      phase: "empty",
-      lifecycle,
-    });
-    const metaPath = metaProjectPath(version.data);
-    const metaState = await readBytes({ scope: { root: project.data.cwd }, path: metaPath });
-    if (!metaState.ok) return metaState;
-    if (metaState.data.state !== "absent") {
-      return failure("MUTATION_CONFLICT", `version metadata path is occupied: ${metaPath}`, {
-        file: metaPath,
-      });
-    }
-    const startCheckpoint = await checkpointWrite({
-      project: project.data,
-      version: version.data,
-      layer: "start",
-      phase: "empty",
-      snapshot: prepared.data.snapshot,
-    });
-    if (!startCheckpoint.ok) return startCheckpoint;
-    const metaAndStartCheckpointWriteSet: Foundation.WriteSet = {
-      scope: { root: project.data.cwd },
-      changes: [
-        writeForBytes(
-          metaPath,
-          { state: "absent" },
-          new Uint8Array(Buffer.from(dumpModel(meta), "utf8")),
-        ),
-        ...(startCheckpoint.data.write === null ? [] : [startCheckpoint.data.write]),
-      ],
-    };
-    const initial = await newVersionState({
-      project: project.data,
-      meta,
-      includeReviewContext: false,
-      snapshot: prepared.data.snapshot,
-      frozenStart: true,
-    });
-    if (!initial.ok) return initial;
-    const opened = await executePreparedMutation({
-      project: project.data,
-      version: { kind: "version", id: version.data },
-      purpose: "version.create",
-      sourceRevision,
-      mutationId,
-      writeSets: [
-        prepared.data.writes,
-        metaAndStartCheckpointWriteSet,
-        versionArtifacts.data.restoreWriteSet,
-        versionArtifacts.data.evidenceWriteSet,
-      ],
-      result: initial.data,
-      resultFromPlan: (plan) => openResultFromPlan(project.data, version.data, plan),
-      revalidate: async () => {
-        if (input.migration !== undefined) {
-          const captured = prepared.data.migrationPreflight;
-          return captured === undefined
-            ? failure("INTERNAL_ERROR", "migration open lost its captured preflight")
-            : revalidateMigrationPreflight(project.data, captured);
+    for (const version of versions) {
+      const meta = finalSourceMust(append(version, head, null));
+      if (!isMerged(meta)) continue;
+      const anchor = meta.revert_anchor?.docs_ref;
+      if (anchor !== undefined && anchor !== "") {
+        const tag = anchor.startsWith("refs/tags/") ? anchor : "refs/tags/" + anchor;
+        if (!new RegExp("^refs/tags/(?:ait/)?" + version.replace(".", "\\.") + "$").test(tag) ||
+            meta.lifecycle !== undefined && tag !== "refs/tags/" + version) return failure("SOURCE_INVALID", "registered docs tag does not match its version");
+        const resolved = runGitSync(cwd, ["rev-parse", "--verify", tag + "^{commit}"]);
+        if (resolved.error !== undefined) return failure("GIT_FAILED", "cannot inspect registered publication tag");
+        if (resolved.status !== 0) return failure("SOURCE_MISSING", "registered publication tag is missing: " + tag);
+        const commit = resolved.stdout.trim();
+        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return failure("SOURCE_INVALID", "publication tag did not resolve to an exact commit");
+        const name = tag.slice("refs/tags/".length);
+        finalSourceMust(append(version, commit, name, meta));
+        if (meta.lifecycle !== undefined) {
+          const direct = runGitSync(cwd, ["rev-parse", "--verify", tag]);
+          if (direct.error !== undefined) return failure("GIT_FAILED", "cannot inspect original short tag object");
+          if (direct.status !== 0 || direct.stdout.trim() !== commit) return failure("SOURCE_INVALID", "version short tag is not the exact document commit");
+          docsTags.add(name);
         }
-        return revalidateOpenSource({ project: project.data });
-      },
-    });
-    if (!opened.ok) return opened;
-    const artifacts = await verifyOpenVersionArtifacts({
-      project: project.data,
-      version: version.data,
-    });
-    return artifacts.ok ? opened : artifacts;
-  } catch (error) {
-    return caughtFailure(error, "openVersion failed");
-  }
+      } else if (meta.docs_commit !== null) {
+        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(meta.docs_commit)) return failure("SOURCE_INVALID", "legacy docs commit is invalid");
+        const legacy = finalSourceMust(committedVersionMetadata(cwd, meta.docs_commit, version));
+        if ((legacy.meta.code_result ?? legacy.meta.code_base) !== (meta.code_result ?? meta.code_base)) {
+          return failure("SOURCE_INVALID", "legacy registered docs commit has another code binding");
+        }
+      } else return failure("SOURCE_MISSING", "merged publication version has no registered docs anchor");
+    }
+    bindings.sort((a, b) => compareVersionIds(a.version, b.version) || compareStr(a.docsTag ?? "", b.docsTag ?? "") || compareStr(a.docsCommit, b.docsCommit));
+    const tags = [...docsTags].sort(compareStr);
+      return success({ revision: lifecycleDomainHash("ait-publication-refs/1", { head, docsTags: tags, bindings }), docsTags: tags, bindings });
+  } catch (error) { return finalSourceError(error, "cannot read publication references"); }
 }
 
-interface StandaloneCommitResult {
-  committed: Protocol.ChunkId[];
-  changes: string[];
-}
-
-function standaloneCommitMutationId(input: {
-  version: Protocol.VersionId;
-  phase: Protocol.Phase;
-  mutationRevision: Specs.MutationRevision;
-  changes: string[];
-  creationMutationId?: string;
-}): string {
-  return deterministicMutationId("version-commit", input);
-}
-
-/** Reconstruct only this owner's metadata delta from the immutable public Plan. */
-function standaloneCommitFromPlan(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-  current: VersionMetaState;
-  working: Specs.MutationSnapshot;
-  creation: VersionArtifactStart;
-  plan: MutationPlan;
-}): Protocol.Result<StandaloneCommitResult> {
-  const { project, version, current, working, creation, plan } = input;
-  const set = plan.input.fileSets[0];
-  const change = set?.changes[0];
-  const execution = plan.fileExecutions[0];
-  const file = execution?.recovery.files[0];
-  const metadataPath = metaProjectPath(version);
-  if (
-    !sameProjectContext(plan.input.project, project) ||
-    !sameVersionRef(plan.input.intent.version, { kind: "version", id: version }) ||
-    plan.input.intent.purpose !== "version.commit" ||
-    (plan.input.repositories?.length ?? 0) !== 0 ||
-    plan.input.fileSets.length !== 1 || set === undefined ||
-    pathIdentity(set.scope.root) !== pathIdentity(project.cwd) ||
-    set.changes.length !== 1 || change === undefined || change.action !== "write" ||
-    change.path !== metadataPath || change.before.state !== "loaded" ||
-    plan.fileExecutions.length !== 1 || execution === undefined || execution.setIndex !== 0 ||
-    execution.recovery.files.length !== 1 || file === undefined ||
-    file.path !== metadataPath || file.backupFile === null || file.before.state !== "loaded" ||
-    file.before.sha256 !== change.before.sha256
-  ) {
-    return failure("SOURCE_INVALID", "stored standalone commit has a different finite metadata participant");
-  }
-  const payloads = plan.storage.payloads.filter((payload) => payload.path === file.backupFile);
-  const payload = payloads[0];
-  if (payloads.length !== 1 || payload === undefined) {
-    return failure("SOURCE_MISSING", "stored standalone commit has no unique metadata before payload");
-  }
-  const beforeBytes = Buffer.from(payload.bytesBase64, "base64");
-  if (
-    beforeBytes.toString("base64") !== payload.bytesBase64 ||
-    sha256Bytes(beforeBytes) !== payload.sha256 || payload.sha256 !== change.before.sha256
-  ) {
-    return failure("SOURCE_INVALID", "stored standalone commit metadata before bytes are invalid");
-  }
-  const beforeRecord = decodeRecord({ format: "yaml", bytes: beforeBytes });
-  const afterRecord = decodeRecord({ format: "yaml", bytes: change.bytes });
-  if (!beforeRecord.ok || !afterRecord.ok) {
-    return failure("SOURCE_INVALID", "stored standalone commit metadata is invalid YAML");
-  }
-  const beforeParsed = VersionMetaSchema.safeParse(beforeRecord.data.value);
-  const afterParsed = VersionMetaSchema.safeParse(afterRecord.data.value);
-  if (!beforeParsed.success || !afterParsed.success) {
-    return failure("SOURCE_INVALID", "stored standalone commit metadata does not match its schema");
-  }
-  const before = beforeParsed.data;
-  const after = afterParsed.data;
-  const lifecycle = before.lifecycle;
-  const afterLifecycle = after.lifecycle;
-  const layer = (["prd", "fsd", "tdd"] as const)
-    .find((candidate) => before.phase === phaseForLayer(candidate, false));
-  if (
-    lifecycle === undefined || afterLifecycle === undefined || layer === undefined ||
-    before.version !== version || after.version !== version || before.phase !== after.phase ||
-    isMerged(before) || isMerged(after) ||
-    before.created_at !== current.meta.created_at || after.created_at !== before.created_at ||
-    creation.version !== version || creation.discardEvidenceId !== null ||
-    creation.createdAt !== before.created_at || creation.checkpointId !== lifecycle.startCheckpoint ||
-    current.meta.lifecycle?.startCheckpoint !== lifecycle.startCheckpoint ||
-    lifecycle.mutationRevision !== working.revision || afterLifecycle.mutationRevision !== working.revision
-  ) {
-    return failure("SOURCE_INVALID", "stored standalone commit belongs to another version creation or source");
-  }
-  const history = validateLifecycleAgainstHistory(lifecycle, working);
-  if (!history.ok) return history;
-  const batches = working.history?.batches ?? [];
-  const committedBefore = new Set(lifecycle.committedBatchIds);
-  const invalidated = new Set(lifecycle.invalidatedBatchIds);
-  const eligible = batches.filter((batch) => stageMatchesLayer(batch, layer) &&
-    !committedBefore.has(batch.id) && !invalidated.has(batch.id));
-  const changes = eligible.map((batch) => batch.id);
-  const added = new Set(changes);
-  const expected = phaseCompatibility({
-    ...before,
-    lifecycle: {
-      ...copyLifecycle(lifecycle),
-      committedBatchIds: batches.map((batch) => batch.id)
-        .filter((id) => (committedBefore.has(id) || added.has(id)) && !invalidated.has(id)),
-    },
-  }, before.phase as Protocol.Phase);
-  if (changes.length === 0 || canonicalJson(expected) !== canonicalJson(after)) {
-    return failure("SOURCE_INVALID", "stored standalone commit is not the original pending-batch delta");
-  }
-  const sourceRevision = writeSetSourceRevision({
-    project,
-    version,
-    mutationRevision: working.revision,
-    meta: { path: metadataPath, bytes: beforeBytes, sha256: payload.sha256, meta: before },
-    profile: working.semantic.profile,
-  });
-  const identity = {
-    version,
-    phase: before.phase as Protocol.Phase,
-    mutationRevision: working.revision,
-    changes,
-  };
-  if (
-    working.semantic.profile !== "spec-evolution/1" ||
-    sourceRevision !== plan.input.intent.sourceRevision ||
-    writeSetFingerprint(plan.input.fileSets) !== plan.input.requestFingerprint ||
-    (
-      standaloneCommitMutationId({ ...identity, creationMutationId: creation.creationMutationId }) !==
-        plan.input.mutationId &&
-      standaloneCommitMutationId(identity) !== plan.input.mutationId
-    )
-  ) {
-    return failure("MUTATION_CONFLICT", "stored standalone commit request identity does not match its real before state");
-  }
-  if (
-    !Buffer.from(current.bytes).equals(beforeBytes) &&
-    !Buffer.from(current.bytes).equals(Buffer.from(change.bytes))
-  ) {
-    return failure("STALE_INPUT", "standalone commit metadata has external changes", { file: metadataPath });
-  }
-  return success({ committed: touchedIds(eligible), changes });
-}
-
-async function resumePendingStandaloneCommit(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-}): Protocol.AsyncResult<StandaloneCommitResult | null> {
-  const metadataPath = metaProjectPath(input.version);
-  const observed = await readBytes({ scope: { root: input.project.cwd }, path: metadataPath });
-  if (!observed.ok) return observed;
-  if (observed.data.state === "unreadable") {
-    return failure("READ_FAILED", observed.data.issue.message, { issues: [observed.data.issue] });
-  }
-  const observation = {
-    version: input.version,
-    metadata: observed.data.state === "absent"
-      ? { state: "absent" }
-      : { state: "loaded", sha256: observed.data.sha256 },
-  };
-  const sourceRevision = sha256Hex(canonicalJson(observation));
-  // This is the transaction owner's read-only pending guard, never an executed Plan.
-  const readiness = await prepareMutation({
-    project: input.project,
-    mutationId: deterministicMutationId("version-commit-readiness", observation),
-    requestFingerprint: sourceRevision,
-    intent: { version: { kind: "version", id: input.version }, purpose: "version.commit", sourceRevision },
-    fileSets: [],
-  });
-  if (readiness.ok) return success(null);
-  const recoveryId = readiness.details?.recoveryId;
-  if (readiness.code !== "RECOVERY_PENDING" || recoveryId === null || recoveryId === undefined) {
-    return readiness;
-  }
-  const pendingFailure = (reason: Protocol.Failure): Protocol.Result<never> =>
-    failure("RECOVERY_PENDING", reason.error, {
-      effect: reason.details?.effect === "rolled-back" ? "rolled-back" : "partial",
-      recoveryId,
-      retryable: reason.details?.retryable ?? false,
-      ...(reason.details?.issues === undefined ? {} : { issues: reason.details.issues }),
-    });
-  const stored = await readMutation({ project: input.project, recoveryId });
-  if (!stored.ok) return pendingFailure(stored);
-  if (stored.data === null) return readiness;
-  const plan = stored.data.plan;
-  if (
-    plan.input.intent.purpose !== "version.commit" ||
-    !sameVersionRef(plan.input.intent.version, { kind: "version", id: input.version }) ||
-    !sameProjectContext(plan.input.project, input.project)
-  ) return readiness;
-  const current = await readVersionMetaState(input.project, input.version);
-  if (!current.ok) return pendingFailure(current);
-  const working = await readMutationSnapshot({
-    project: input.project,
-    version: { kind: "version", id: input.version },
-  });
-  if (!working.ok) return pendingFailure(working);
-  const creation = await readVersionArtifacts({
-    project: input.project,
-    version: input.version,
-    checkpoint: "version-start",
-  });
-  if (!creation.ok) return pendingFailure(creation);
-  const result = standaloneCommitFromPlan({ ...input, current: current.data, working: working.data, creation: creation.data, plan });
-  if (!result.ok) return pendingFailure(result);
-  if (!stored.data.canResume) return readiness;
-  const resumed = await executePreparedMutation({
-    project: input.project,
-    version: { kind: "version", id: input.version },
-    purpose: "version.commit",
-    sourceRevision: plan.input.intent.sourceRevision,
-    mutationId: plan.input.mutationId,
-    writeSets: plan.input.fileSets,
-    result: result.data,
-    plan,
-    resumeCommitPlan: true,
-    revalidate: async () => {
-      const source = await revalidateVersionProgressSource({
-        ...input,
-        expectedMutationRevision: working.data.revision,
-        expectedSourceRevision: plan.input.intent.sourceRevision,
-      });
-      if (!source.ok) return source;
-      const currentCreation = await readVersionArtifacts({ ...input, checkpoint: "version-start" });
-      if (!currentCreation.ok) return currentCreation;
-      return currentCreation.data.creationMutationId === creation.data.creationMutationId
-        ? source
-        : failure("MUTATION_CONFLICT", "standalone commit version creation changed before recovery");
-    },
-  });
-  return resumed.ok ? resumed : pendingFailure(resumed);
-}
-
-export async function commitVersion(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionId;
-}): Protocol.AsyncResult<{ committed: Protocol.ChunkId[]; changes: string[] }> {
+export async function backfillTags(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<BackfillRevertTagsResult> {
   try {
-    const project = validateProjectContext(input?.project);
-    if (!project.ok) return project;
-    const version = validateVersionId(input?.version);
-    if (!version.ok) return version;
-    const recovered = await resumePendingStandaloneCommit({ project: project.data, version: version.data });
-    if (!recovered.ok) return recovered;
-    if (recovered.data !== null) return success(recovered.data);
-    const meta = await readVersionMetaState(project.data, version.data);
-    if (!meta.ok) return meta;
-    if (meta.data.meta.lifecycle === undefined) {
-      return failure("MIGRATION_REQUIRED", "new commitVersion requires a spec-evolution lifecycle projection");
+    if (!plainBusinessData(input) || !exactJson(input, ["project"])) return failure("USAGE_ERROR", "tag backfill requires only project");
+    const project = finalSourceMust(validateProjectContext(input.project));
+    const cwd = path.dirname(project.docsRoot);
+    if (!finalSourceMust(repositoryObservation(cwd)).available) return success({ backfilled: [], skipped: [], git: "unavailable" });
+    const states = finalSourceMust(await listVersionMetaStates(project));
+    const backfilled: string[] = []; const skipped: BackfillSkip[] = [];
+    for (const { meta } of states) {
+      if (!isMerged(meta)) continue;
+      const anchor = meta.revert_anchor?.docs_ref ?? "";
+      if (anchor === "") { skipped.push({ version: meta.version, reason: "no_anchor" }); continue; }
+      const name = anchor.replace(/^refs\/tags\//, "");
+      if (!new RegExp("^(?:ait/)?" + meta.version.replace(".", "\\.") + "$").test(name)) return failure("SOURCE_INVALID", "historical tag name does not match its version");
+      const present = runGitSync(cwd, ["show-ref", "--verify", "--quiet", "refs/tags/" + name]);
+      if (present.error !== undefined || present.status !== 0 && present.status !== 1) return failure("GIT_FAILED", "cannot inspect historical tag");
+      if (present.status === 0) {
+        if (meta.lifecycle !== undefined) { const checked = await historicalVersionBinding(project, meta); if (!checked.ok) return checked; }
+        skipped.push({ version: meta.version, reason: "tag_present" }); continue;
+      }
+      // A short v1 name is not evidence for a missing D. No HEAD fallback.
+      if (meta.docs_commit === null || meta.docs_commit === "") { skipped.push({ version: meta.version, reason: "no_docs_commit" }); continue; }
+      if (meta.lifecycle !== undefined) { skipped.push({ version: meta.version, reason: "tag_failed" }); continue; }
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(meta.docs_commit)) return failure("SOURCE_INVALID", "historical docs commit is not a full saved commit");
+      const proof = committedVersionMetadata(cwd, meta.docs_commit, meta.version);
+      if (!proof.ok) return proof;
+      const created = runGitSync(cwd, ["tag", name, meta.docs_commit]);
+      const resolved = created.error !== undefined || created.status !== 0 ? null : runGitSync(cwd, ["rev-parse", "refs/tags/" + name + "^{commit}"]);
+      if (resolved !== null && resolved.error === undefined && resolved.status === 0 && resolved.stdout.trim() === meta.docs_commit) backfilled.push(meta.version);
+      else skipped.push({ version: meta.version, reason: "tag_failed" });
     }
-    const layer = meta.data.meta.phase.startsWith("prd-")
-      ? "prd"
-      : meta.data.meta.phase.startsWith("fsd-")
-        ? "fsd"
-        : meta.data.meta.phase.startsWith("tdd-")
-          ? "tdd"
-          : null;
-    if (layer === null || meta.data.meta.phase !== phaseForLayer(layer, false)) {
-      return failure("PHASE_NOT_OPEN", `standalone commit is not open in phase ${meta.data.meta.phase}`);
-    }
-    const working = await readMutationSnapshot({
-      project: project.data,
-      version: { kind: "version", id: version.data },
-    });
-    if (!working.ok) return working;
-    const proposal = await prepareVersionProgress({
-      project: project.data,
-      version: version.data,
-      before: working.data,
-      working: working.data,
-      layer,
-      expectedPhase: meta.data.meta.phase as Protocol.Phase,
-      nextPhase: meta.data.meta.phase as Protocol.Phase,
-      commit: "pending",
-    });
-    if (!proposal.ok) return proposal;
-    const result = { committed: proposal.data.committed, changes: proposal.data.changes };
-    const creation = await readVersionArtifacts({
-      project: project.data,
-      version: version.data,
-      checkpoint: "version-start",
-    });
-    if (!creation.ok) return creation;
-    const mutationId = standaloneCommitMutationId({
-      version: version.data,
-      phase: proposal.data.phase,
-      mutationRevision: working.data.revision,
-      changes: proposal.data.changes,
-      creationMutationId: creation.data.creationMutationId,
-    });
-    return executePreparedMutation({
-      project: project.data,
-      version: { kind: "version", id: version.data },
-      purpose: "version.commit",
-      sourceRevision: proposal.data.sourceRevision,
-      mutationId,
-      writeSets: [proposal.data.writes],
-      result,
-      revalidate: () => revalidateVersionProgressSource({
-        project: project.data,
-        version: version.data,
-        expectedMutationRevision: working.data.revision,
-        expectedSourceRevision: proposal.data.sourceRevision,
-      }),
-    });
-  } catch (error) {
-    return caughtFailure(error, "commitVersion failed");
-  }
+    return success({ backfilled, skipped, git: "committed" });
+  } catch (error) { return finalSourceError(error, "cannot backfill historical tags"); }
 }
 
-// ---------------------------------------------------------------------------
-// VersionManager
-// ---------------------------------------------------------------------------
+
+export async function openVersion(input:{project:Protocol.ProjectContext;version:Protocol.VersionId;title?:string;
+  migration?:{protocol:"spec-migration/1";baselineFingerprint:Protocol.Sha256}}):Protocol.AsyncResult<VersionState>{
+  try{
+    if(input===null||typeof input!=="object"||Array.isArray(input)||Object.keys(input).some((key)=>!["project","version","title","migration"].includes(key))||
+      !("project"in input)||!("version"in input))return failure("USAGE_ERROR","openVersion has unknown or missing fields");
+    const project=validateProjectContext(input.project);if(!project.ok)return project;
+    const version=validateVersionId(input.version);if(!version.ok)return version;
+    if(input.title!==undefined&&(typeof input.title!=="string"||input.title.includes("\0")))return failure("USAGE_ERROR","title is invalid");
+    if(input.migration!==undefined&&(!exactJson(input.migration,["protocol","baselineFingerprint"])||input.migration.protocol!=="spec-migration/1"||!SHA256_PATTERN.test(input.migration.baselineFingerprint)))
+      return failure("USAGE_ERROR","migration request is invalid");
+    const states=await listVersionMetaStates(project.data);if(!states.ok)return states;
+    if(states.data.some((state)=>state.meta.version===version.data))return failure("MUTATION_CONFLICT","version already exists");
+    const active=activeVersionsFromMeta(states.data.map((state)=>({version:state.meta.version,meta:state.meta})));
+    if(active.length>0)return failure(active.length===1?"ACTIVE_VERSION_EXISTS":"ACTIVE_VERSION_CONFLICT","active version exists: "+active.join(", "));
+    const prepared=await prepareWorkingVersion({project:project.data,version:version.data,...(input.migration===undefined?{}:{migration:input.migration})});if(!prepared.ok)return prepared;
+    const createdAt=new Date().toISOString(),instanceId=randomUUID();
+    const source:LayerLifecycleState={schema:"ait-layer-lifecycle/2",version:version.data,instanceId,epochs:{prd:0,fsd:0,tdd:0},originalRequest:null,base:prepared.data.snapshot};
+    const encoded=encodeLayerLifecycleState(source);if(!encoded.ok)return encoded;
+    const basedOn=[...states.data].reverse().find((state)=>isMerged(state.meta))?.meta.version??null;
+    const host=input.migration===undefined?repositoryObservation(project.data.cwd):success({head:prepared.data.migrationPreflight!.result.hostCommit});if(!host.ok)return host;
+    const meta=parseWithDefaults(VersionMetaSchema,{version:version.data,created_at:createdAt,title:input.title??null,dependencies:{based_on:basedOn},phase:"empty",code_base:host.data.head,
+      lifecycle:{protocol:"spec-lifecycle/2",mutationRevision:prepared.data.snapshot.revision,baseRevision:prepared.data.snapshot.revision,committedBatchIds:[],invalidatedBatchIds:[]}});
+    const additions:Foundation.Write[]=[];
+    const add=async(relative:string,bytes:Uint8Array):Protocol.AsyncResult<null>=>{
+      const state=await readBytes({scope:{root:project.data.cwd},path:relative});if(!state.ok)return state;
+      if(state.data.state==="unreadable")return failure("READ_FAILED",state.data.issue.message,{issues:[state.data.issue]});
+      if(state.data.state!=="absent")return failure("MUTATION_CONFLICT","version business path is already occupied",{file:relative});
+      additions.push(writeForBytes(relative,{state:"absent"},bytes));return success(null);
+    };
+    for(const [relative,bytes]of[[metaProjectPath(version.data),Buffer.from(dumpModel(currentMetadata(meta)),"utf8")],[lifecyclePath(version.data),encoded.data]]as const){const added=await add(relative,bytes);if(!added.ok)return added;}
+    if(prepared.data.migrationPreflight!==undefined){const catalog=prepared.data.migrationPreflight.artifactCandidates;
+      const added=await add("project-docs/.meta/generation/"+version.data+"/migration-sources.json",encodeCanonicalJson({schema:"ait-migration-artifact-sources/2",version:version.data,instanceId,...catalog}));if(!added.ok)return added;}
+    const initial=await newVersionState({project:project.data,meta,includeReviewContext:false,snapshot:prepared.data.snapshot,frozenStart:true});if(!initial.ok)return initial;
+    const written=await applyFileSets({fileSets:[prepared.data.writes,{scope:{root:project.data.cwd},changes:additions}]});
+    return written.ok?initial:written;
+  }catch(error){return caughtFailure(error,"openVersion failed");}
+}
+export async function commitVersion(input:{project:Protocol.ProjectContext;version:Protocol.VersionId}):Protocol.AsyncResult<{committed:Protocol.ChunkId[];changes:string[]}>{
+  try{if(!exactJson(input,["project","version"]))return failure("USAGE_ERROR","commitVersion requires project and version");
+    const project=validateProjectContext(input.project);if(!project.ok)return project;const version=validateVersionId(input.version);if(!version.ok)return version;
+    const metadata=await readVersionMetaState(project.data,version.data);if(!metadata.ok)return metadata;
+    const phase=metadata.data.meta.phase as Protocol.Phase;
+    const layer=(["prd","fsd","tdd"]as const).find((item)=>phase===phaseForLayer(item,false));
+    if(layer===undefined)return failure("PHASE_NOT_OPEN","standalone commit is not open in this phase");
+    const snapshot=await readMutationSnapshot({project:project.data,version:{kind:"version",id:version.data}});if(!snapshot.ok)return snapshot;
+    const proposal=await prepareVersionProgress({project:project.data,version:version.data,before:snapshot.data,working:snapshot.data,layer,expectedPhase:phase,nextPhase:phase,commit:"pending"});if(!proposal.ok)return proposal;
+    const written=await applyFileSets({fileSets:[proposal.data.writes]});return written.ok?success({committed:proposal.data.committed,changes:proposal.data.changes}):written;
+  }catch(error){return caughtFailure(error,"commitVersion failed");}
+}
+
+const FINAL_ROOT = "project-docs/.meta/spec-confirmations";
+const FINAL_SCHEMA = "ait-final-confirmation/2" as const;
+const FINAL_ID = /^[A-Za-z0-9_-]{8,128}$/;
+const finalHashSchema = z.string().regex(SHA256_PATTERN);
+const finalIdSchema = z.string().regex(FINAL_ID);
+const finalPathSchema = z.string().min(1).refine((value) =>
+  !value.includes("\0") && !value.includes("\\") && !path.posix.isAbsolute(value) &&
+  value.split("/").every((part) => part !== "" && part !== "." && part !== ".."));
+const finalIssueSchema = z.object({
+  code: z.string().min(1), message: z.string().min(1), severity: z.enum(["block", "warning"]),
+  file: z.string().optional(), field: z.string().optional(), chunk: z.string().optional(),
+  line: z.number().int().positive().optional(),
+}).strict().transform((value): Protocol.Issue => ({
+  code: value.code, message: value.message, severity: value.severity,
+  ...(value.file === undefined ? {} : { file: value.file }),
+  ...(value.field === undefined ? {} : { field: value.field }),
+  ...(value.chunk === undefined ? {} : { chunk: value.chunk }),
+  ...(value.line === undefined ? {} : { line: value.line }),
+}));
+const finalAcceptanceEvidenceSchema = z.object({
+  id: finalIdSchema, planId: z.string().min(1), runId: z.string().min(1),
+  target: z.string().min(1),
+  status: z.enum(["passed", "failed", "not-run", "skipped", "stale"]),
+  sourceFingerprint: finalHashSchema,
+  startedAt: z.string().datetime().nullable(), finishedAt: z.string().datetime().nullable(),
+  exitCode: z.number().int().nullable(), signal: z.string().nullable(),
+  logRef: z.string().nullable(), reason: z.string().nullable(),
+}).strict();
+const finalOutcomeSchema = z.object({
+  ran: z.boolean(), passed: z.boolean(), exitCode: z.number().int().nullable(),
+  evidence: z.array(finalAcceptanceEvidenceSchema), changedFiles: z.array(finalPathSchema),
+  issues: z.array(finalIssueSchema),
+}).strict();
+const finalBindingSchema = z.object({
+  docsCommit: z.string().nullable(), hostCommit: z.string().nullable(),
+  docsAnchor: z.string().nullable(),
+}).strict();
+const finalSourceSchema = z.object({
+  materialFingerprint: finalHashSchema, mutationRevision: finalHashSchema,
+  baselineRevision: finalHashSchema, policyFingerprint: finalHashSchema,
+  historyFingerprint: finalHashSchema, generationFingerprint: finalHashSchema,
+  reviewFingerprint: finalHashSchema, acceptancePlanFingerprint: finalHashSchema,
+  acceptanceRecordsFingerprint: finalHashSchema, artifactFingerprint: finalHashSchema,
+}).strict();
+const finalResultSchema = z.object({
+  version: z.string().regex(VERSION_ID_PATTERN), confirmed: z.literal(true),
+  confirmationToken: z.string().min(1), fingerprint: finalHashSchema,
+  binding: finalBindingSchema, acceptance: finalOutcomeSchema,
+}).strict();
+const historicalFinalResultSchema = finalResultSchema.extend({
+  acceptance: finalOutcomeSchema.extend({
+    evidence: z.array(finalAcceptanceEvidenceSchema.extend({
+      attempt: z.number().int().positive().safe().optional(),
+    }).transform(({ attempt: _historicalAttempt, ...evidence }) => evidence)),
+  }),
+});
+function plainBusinessData(value: unknown, ancestors = new Set<object>()): boolean {
+  if (value === null || value === undefined || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object" || utilTypes.isProxy(value) || ancestors.has(value)) return false;
+  if (value instanceof Uint8Array) return true;
+  const array = Array.isArray(value);
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== (array ? Array.prototype : Object.prototype) && prototype !== null) return false;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  if (Reflect.ownKeys(descriptors).some((key) => typeof key !== "string")) return false;
+  if (array && Object.keys(descriptors).length !== value.length + 1) return false;
+  ancestors.add(value);
+  try {
+    return Object.entries(descriptors).every(([key, descriptor]) => array && key === "length" ||
+      descriptor.enumerable && "value" in descriptor && plainBusinessData(descriptor.value, ancestors));
+  } finally { ancestors.delete(value); }
+}
+
+function finalPath(version:Protocol.VersionId):string{return FINAL_ROOT+"/"+version+".json";}
+function finalDigest(domain:string,value:unknown):string{return sha256Hex(canonicalJson({protocol:"ait-final-"+domain+"/2",value}));}
+class FinalSourceAbort extends Error{constructor(readonly reason:Protocol.Failure){super(reason.error);}}
+function finalSourceMust<T>(value:Protocol.Result<T>):T{if(!value.ok)throw new FinalSourceAbort(value);return value.data;}
+function finalSourceError(error:unknown,label:string):Protocol.Failure{if(error instanceof FinalSourceAbort)return error.reason;const result=caughtFailure(error,label);return result.ok?failure("INTERNAL_ERROR",label):result;}
+const finalRecordSchema=z.object({schema:z.literal(FINAL_SCHEMA),state:z.literal("confirmed"),request:z.object({
+  version:z.string().regex(VERSION_ID_PATTERN),instanceId:z.string().min(1),recordedAt:z.string().datetime(),source:finalSourceSchema,artifactPaths:z.array(finalPathSchema)
+}).strict(),result:finalResultSchema,confirmation:SpecsConfirmationSchema}).strict();
+function finalToken(request:FinalConfirmationRecord["request"],fingerprint:string):string{
+  return "confirm-se1."+finalDigest("token",{version:request.version,instanceId:request.instanceId,fingerprint});
+}
+/** Decode old completed business results without consulting their execution records. */
+function historicalFinalRecord(value:unknown,version:string):Protocol.Result<FinalConfirmationRecord>{
+  if(value===null||typeof value!=="object"||Array.isArray(value))return failure("SOURCE_INVALID","historical confirmation is invalid");
+  const record=value as Record<string,unknown>,request=record.request;
+  if(record.schema!=="ait-final-confirmation/1"||record.state!=="confirmed"||request===null||typeof request!=="object"||Array.isArray(request))
+    return failure("SOURCE_INVALID","historical confirmation is not a completed result");
+  const source=request as Record<string,unknown>;
+  const result=historicalFinalResultSchema.safeParse(record.result),confirmation=SpecsConfirmationSchema.safeParse(record.confirmation),facts=finalSourceSchema.safeParse(source.source);
+  if(!result.success||!confirmation.success||!facts.success||source.version!==version||result.data.version!==version||
+      typeof source.creationMutationId!=="string"||typeof source.recordedAt!=="string"||!z.string().datetime().safeParse(source.recordedAt).success||
+      !Array.isArray(source.artifactPaths)||!source.artifactPaths.every((entry)=>finalPathSchema.safeParse(entry).success)||
+      result.data.fingerprint!==facts.data.materialFingerprint||!result.data.acceptance.passed)
+    return failure("SOURCE_INVALID","historical confirmation business fields are invalid");
+  return success({schema:"ait-final-confirmation/1",state:"confirmed",request:{version,instanceId:source.creationMutationId,recordedAt:source.recordedAt,
+    source:facts.data,artifactPaths:source.artifactPaths as string[]},result:result.data,confirmation:confirmation.data});
+}
+async function readFinalRecord(project:Protocol.ProjectContext,version:string):Protocol.AsyncResult<{record:FinalConfirmationRecord|null;before:Foundation.Before}>{
+  const file=finalPath(version),raw=await readBytes({scope:{root:project.cwd},path:file});if(!raw.ok)return raw;
+  if(raw.data.state==="absent")return success({record:null,before:{state:"absent"}});
+  if(raw.data.state==="unreadable")return failure("READ_FAILED",raw.data.issue.message,{file,issues:[raw.data.issue]});
+  const decoded=decodeRecord({format:"json",bytes:raw.data.bytes});if(!decoded.ok)return decoded;
+  const parsed=finalRecordSchema.safeParse(decoded.data.value);
+  if(!parsed.success){
+    const historical=historicalFinalRecord(decoded.data.value,version);
+    if(historical.ok)return success({record:historical.data,before:{state:"loaded",sha256:raw.data.sha256}});
+    const issue=parsed.error.issues[0];
+    return failure("SOURCE_INVALID","final confirmation record is invalid",{file,...(issue===undefined?{}:{field:issue.path.map(String).join(".")})});
+  }
+  const record=parsed.data;
+  if(record.request.version!==version||record.result.version!==version||record.result.fingerprint!==record.request.source.materialFingerprint||
+      record.result.confirmationToken!==finalToken(record.request,record.result.fingerprint)||record.result.binding.docsAnchor!==version||
+      !record.result.acceptance.passed||record.result.acceptance.exitCode!==0||record.result.acceptance.evidence.length===0||
+      new Set(record.request.artifactPaths).size!==record.request.artifactPaths.length||
+      record.request.artifactPaths.some((entry,index)=>index>0&&compareStr(record.request.artifactPaths[index-1]!,entry)>=0))
+    return failure("SOURCE_INVALID","final confirmation has inconsistent business fields",{file});
+  return success({record,before:{state:"loaded",sha256:raw.data.sha256}});
+}
+interface FinalFacts {
+  meta: VersionMetaState;
+  creation: LayerLifecycleState;
+  snapshot: Specs.MutationSnapshot;
+  baseline: Specs.MutationSnapshot;
+  validation: Specs.ValidationInput;
+  review: Awaited<ReturnType<typeof readInterfaceReviewRecords>> & { ok: true };
+  reviewContext: InterfaceReviewContext;
+  generation: GenerationRecords;
+  acceptanceRecords: Acceptance.Records;
+  plan: Acceptance.Plan | null;
+  outcome: Acceptance.Outcome;
+  source: FinalConfirmationSource;
+  artifactPaths: string[];
+  checks: Specs.EvidenceCheck[];
+}
+
+function finalCheck(input: Omit<Specs.EvidenceCheck, "checkFingerprint">): Specs.EvidenceCheck {
+  return { ...input, checkFingerprint: finalDigest("evidence-check", input) };
+}
+
+function uniqueFinalChecks(checks: Specs.EvidenceCheck[]): Specs.EvidenceCheck[] {
+  const values = new Map<string, Specs.EvidenceCheck>();
+  for (const check of checks) {
+    const key = check.kind + ":" + check.id;
+    const previous = values.get(key);
+    if (previous === undefined) values.set(key, check);
+    else {
+      const { checkFingerprint: _fingerprint, ...content } = previous;
+      values.set(key, finalCheck({
+        ...content,
+        subjects: [...new Set([...previous.subjects, ...check.subjects])].sort(compareStr),
+        targets: [...new Set([...previous.targets, ...check.targets])].sort(compareStr),
+      }));
+    }
+  }
+  return [...values.values()].sort((a, b) => compareStr(a.kind + ":" + a.id, b.kind + ":" + b.id));
+}
+
+function hasSelectedRetirementSource(record: object, expected: Specs.SelectedRetirementSource): boolean {
+  if (!("retirementSource" in record)) return false;
+  const parsed = SpecsSelectedRetirementSourceSchema.safeParse(record.retirementSource);
+  return parsed.success && canonicalJson(parsed.data) === canonicalJson(expected);
+}
+
+function checkedGenerationManifest(record: Registry.Record<Registry.EvidenceVersion>): Protocol.Result<null> {
+  const rebound = Registry.bindSources({ policyVersion: record.manifest.policyVersion, sources: record.manifest.sources });
+  return rebound.ok && canonicalJson(rebound.data) === canonicalJson(record.manifest) && sha256Bytes(record.payload) === record.payloadHash
+    ? success(null) : failure("SOURCE_INVALID", "generation record payload or complete source manifest is invalid");
+}
+
+function substantiveSnapshot(snapshot: Specs.Snapshot): unknown {
+  const { project: _project, version: _version, revision: _revision, migration, ...body } = snapshot;
+  if (migration === undefined) return body;
+  const { observation: _observation, authorizedEffects: _effects, ...material } = migration;
+  return { ...body, migration: material };
+}
+
+async function collectFinalFacts(input: {
+  project: Protocol.ProjectContext; version: string;
+  configured: boolean;
+}): Protocol.AsyncResult<FinalFacts> {
+  const states = await listVersionMetaStates(input.project);
+  if (!states.ok) return states;
+  const active = activeVersionsFromMeta(states.data.map((state) => ({
+    version: state.meta.version, meta: state.meta,
+  })));
+  if (active.length !== 1 || active[0] !== input.version) return failure(
+    active.length > 1 ? "ACTIVE_VERSION_CONFLICT" : "PHASE_NOT_OPEN",
+    "final confirmation requires this version to be the unique active version");
+  const meta = await readVersionMetaState(input.project, input.version);
+  if (!meta.ok) return meta;
+  if (meta.data.meta.lifecycle === undefined) return failure("MIGRATION_REQUIRED",
+    "final confirmation requires a spec-evolution lifecycle");
+  if (isMerged(meta.data.meta)) return failure("PHASE_NOT_OPEN", "merged confirmation is immutable");
+  if (!["tdd-confirm", "version-confirmed"]
+    .includes(meta.data.meta.phase)) return failure("PHASE_NOT_OPEN", "final confirmation requires TDD confirmation");
+  const snapshot = await readMutationSnapshot({ project: input.project, version: { kind: "version", id: input.version } });
+  if (!snapshot.ok) return snapshot;
+  const lifecycle = meta.data.meta.lifecycle;
+  if (snapshot.data.semantic.profile !== "spec-evolution/1") return failure("MIGRATION_REQUIRED", "final snapshot is not spec-evolution/1");
+  const continuity = continuationPhaseGate(snapshot.data.semantic, "final");
+  if (!continuity.ok) return continuity;
+  const selectedRetirements = currentContinuation(snapshot.data.semantic).selected;
+  if(lifecycle.protocol!=="spec-lifecycle/2")return failure("MIGRATION_REQUIRED","final confirmation requires current lifecycle state");
+  if(lifecycle.mutationRevision!==snapshot.data.revision)return failure("STALE_INPUT","final lifecycle source changed");
+  const history = validateLifecycleAgainstHistory(lifecycle, snapshot.data);
+  if (!history.ok) return history;
+  for(const layer of ["prd","fsd","tdd"]as const){
+    if(confirmBatches(lifecycle,snapshot.data.history,layer).length===0)return failure("CONFIRMATION_REQUIRED","a layer has no live confirmed decision batch",{field:layer});
+  }
+  const creation=await readLayerLifecycleState({project:input.project,version:input.version});if(!creation.ok)return creation;
+  if(creation.data.state.base.revision!==lifecycle.baseRevision)return failure("SOURCE_INVALID","version base differs from its lifecycle metadata");
+  const { readPendingLayerImpacts } = await import("../new-model/model-manager.js");
+  const pending = await readPendingLayerImpacts({ project: input.project, version: input.version });
+  if (!pending.ok) return pending;
+  if (pending.data.length > 0) return failure("IMPACT_UNRESOLVED", "final confirmation has unresolved layer impacts", {
+    issues: pending.data,
+  });
+  const migration = migrationPending(snapshot.data.semantic);
+  if (!migration.ok) return migration;
+  if (migration.data.sourceIds.length + migration.data.artifacts.length + migration.data.auxiliary.length > 0) {
+    return failure("MIGRATION_INCOMPLETE", "final confirmation has unresolved migration obligations");
+  }
+  const baseline = await readMutationSnapshot({ project: input.project, version: { kind: "baseline" } });
+  if (!baseline.ok) return baseline;
+  if (baseline.data.semantic.continuation !== undefined) return failure("SOURCE_INVALID", "baseline contains a working continuation selection", {
+    field: "baseline.semantic.continuation",
+  });
+  const migrationState=snapshot.data.semantic.migration;
+  if(migrationState!==undefined&&migrationState.observation.specRevision!==baseline.data.semantic.revision)
+    return failure("MIGRATION_STALE","migration baseline specification changed");
+  const validation: Specs.ValidationInput = {
+    stage: "final", pendingAllowed: false, policy: snapshot.data.policy,
+    required: [...new Set([
+      ...snapshot.data.semantic.chunks.map((chunk) => chunk.id),
+      ...(snapshot.data.semantic.migration?.sourceChunks.map((chunk) => chunk.id) ?? []),
+      ...snapshot.data.semantic.retiring.flatMap((slice) => slice.obligations.map((obligation) => obligation.owner)),
+      ...selectedRetirements.map((item) => item.source.tddRoot),
+    ])].sort(compareStr),
+  };
+  const report = validateSpec({ snapshot: snapshot.data.semantic, validation });
+  if (!report.ok) return report;
+  if (!report.data.passed) return failure("SPEC_INVALID", "final specification does not pass", { issues: report.data.issues });
+  const review = await readInterfaceReviewRecords({ project: input.project, version: input.version });
+  if (!review.ok) return review;
+  const context = buildInterfaceReviewContext({ snapshot: snapshot.data.semantic, existing: review.data.records });
+  if (!context.ok) return context;
+  const reviewed = evaluateInterfaceReview({ context: context.data, existing: review.data.records });
+  if (!reviewed.ok) return reviewed;
+  if (reviewed.data.status.state !== "valid") return failure("INTERFACE_REVIEW_REQUIRED",
+    "final interface review is not valid", { issues: reviewed.data.status.issues });
+  // Acceptance owns current per-run validity; consume its normal business view.
+  let currentAcceptance: Acceptance.CurrentAcceptanceFacts | null = null;
+  if (input.configured) {
+    const current = await Acceptance.readCurrentAcceptanceFacts({ project: input.project, version: input.version });
+    if (!current.ok) return current;
+    const actual = current.data.snapshot, expected = snapshot.data.semantic;
+    if (current.data.version !== input.version || !sameProjectContext(actual.project, expected.project) ||
+        !sameVersionRef(actual.version, expected.version) || actual.profile !== expected.profile ||
+        actual.revision !== expected.revision) {
+      return failure("STALE_INPUT", "final acceptance composition differs from the current specification snapshot");
+    }
+    currentAcceptance = current.data;
+  }
+  const generation = currentAcceptance === null
+    ? await readGenerationRecords({ project: input.project,
+      version: { kind: "version", id: input.version }, mode: "current" })
+    : success(currentAcceptance.generation);
+  if (!generation.ok) return generation;
+  if (!generation.data.check.passed) return failure("GENERATION_INVALID", "final generation evidence is invalid", {
+    issues: generation.data.check.issues,
+  });
+  const checks: Specs.EvidenceCheck[] = [];
+  for (const target of context.data.targets) {
+    const record = review.data.records.find((entry) => entry.target_chunk === target.target_chunk &&
+      entry.source_fingerprint === target.source_fingerprint);
+    if (record === undefined) return failure("INTERFACE_REVIEW_REQUIRED", "required review record is missing");
+    checks.push(finalCheck({
+      id: "review-" + finalDigest("review", record), kind: "review",
+      subjects: [target.target_chunk], targets: [], runId: null, status: "valid",
+      recordFingerprint: record.record_fingerprint, sourceFingerprint: target.source_fingerprint,
+    }));
+  }
+  const artifactPaths = [...new Set([
+    ...snapshot.data.semantic.artifacts.map((binding) => binding.target),
+    ...snapshot.data.semantic.retiring.flatMap((slice) => slice.obligations.map((obligation) => obligation.target)),
+    ...selectedRetirements.map((item) => item.source.target),
+  ])].sort(compareStr);
+  const artifacts: { path: string; sha256: string | null }[] = [];
+  for (const file of artifactPaths) {
+    const state = await readBytes({ scope: { root: input.project.cwd }, path: file });
+    if (!state.ok) return state;
+    if (state.data.state === "unreadable") return failure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
+    artifacts.push({ path: file, sha256: state.data.state === "absent" ? null : state.data.sha256 });
+  }
+  for (const binding of snapshot.data.semantic.artifacts) {
+    const actual = artifacts.find((entry) => entry.path === binding.target);
+    const receipt = generation.data.receipts.find((entry) => entry.active && entry.artifactAction === "write" &&
+      entry.target === binding.target && entry.tdd === binding.tdd && entry.artifactSha256 === actual?.sha256);
+    const reuse = generation.data.reuses.find((entry) => entry.active && entry.target === binding.target &&
+      entry.tdd === binding.tdd && entry.artifactSha256 === actual?.sha256);
+    const selected = receipt ?? reuse;
+    if (selected === undefined) return failure("GENERATION_INVALID", "artifact has no current source-bound receipt or reuse: " + binding.target);
+    const stored = generation.data.ledger.records.find((record) => record.id === selected.id);
+    if (stored === undefined || !generation.data.ledger.activeIds.includes(stored.id)) {
+      return failure("SOURCE_INVALID", "generation evidence is not active in its real ledger");
+    }
+    checks.push(finalCheck({ id: selected.id, kind: receipt === undefined ? "reuse" : "generation",
+      subjects: [binding.owner], targets: [binding.target], runId: null, status: "valid",
+      recordFingerprint: stored.payloadHash, sourceFingerprint: stored.manifest.fingerprint }));
+  }
+  for (const slice of snapshot.data.semantic.retiring) for (const obligation of slice.obligations) {
+    const receipt = generation.data.receipts.find((entry) => entry.active && entry.artifactAction === "delete" &&
+      entry.target === obligation.target && entry.tdd === slice.artifacts.find((binding) =>
+        binding.owner === obligation.owner && binding.target === obligation.target)?.tdd &&
+      (obligation.evidenceId === null || entry.id === obligation.evidenceId));
+    const stored = receipt === undefined ? undefined : generation.data.ledger.records.find((record) => record.id === receipt.id);
+    if (receipt === undefined || stored === undefined ||
+        artifacts.find((entry) => entry.path === obligation.target)?.sha256 !== null) {
+      return failure("GENERATION_INVALID", "retirement has no actual delete receipt: " + obligation.target);
+    }
+    checks.push(finalCheck({ id: receipt.id, kind: "retirement", subjects: [obligation.owner],
+      targets: [obligation.target], runId: null, status: "valid",
+      recordFingerprint: stored.payloadHash, sourceFingerprint: stored.manifest.fingerprint }));
+  }
+  for (const selected of selectedRetirements) {
+    // Generation's current reader is the authority for its exact original
+    // prepare/receipt transactions and Sources manifest. This owner joins its
+    // real returned records; it does not decode a second private payload codec.
+    const deliveries = generation.data.deliveries.filter((entry) => entry.active && entry.artifactAction === "delete" &&
+      sameVersionRef(entry.version, snapshot.data.semantic.version) && entry.tdd === selected.file &&
+      entry.target === selected.source.target && hasSelectedRetirementSource(entry, selected.source));
+    const delivery = deliveries[0];
+    if (deliveries.length !== 1 || delivery === undefined) return failure("GENERATION_INVALID", "selected retirement has no unique original source-bound delivery: " + selected.source.originId, {
+      file: selected.source.target, chunk: selected.source.tddRoot,
+    });
+    const receipts = generation.data.receipts.filter((entry) => entry.active && entry.artifactAction === "delete" &&
+      entry.deliveryId === delivery.id && sameVersionRef(entry.version, snapshot.data.semantic.version) &&
+      entry.tdd === selected.file && entry.target === selected.source.target && hasSelectedRetirementSource(entry, selected.source));
+    const receipt = receipts[0];
+    const storedDelivery = generation.data.ledger.records.filter((record) => record.id === delivery.id);
+    const storedReceipts = receipt === undefined ? [] : generation.data.ledger.records.filter((record) => record.id === receipt.id);
+    const stored = storedReceipts[0];
+    if (receipts.length !== 1 || receipt === undefined || storedDelivery.length !== 1 || storedReceipts.length !== 1 || stored === undefined ||
+        !generation.data.ledger.activeIds.includes(delivery.id) || !generation.data.ledger.activeIds.includes(receipt.id) ||
+        artifacts.find((entry) => entry.path === selected.source.target)?.sha256 !== null) return failure("GENERATION_INVALID", "selected retirement has no unique active actual absent receipt: " + selected.source.originId, {
+      file: selected.source.target, chunk: selected.source.tddRoot,
+    });
+    for (const record of [storedDelivery[0]!, stored]) {
+      const manifest = checkedGenerationManifest(record);
+      if (!manifest.ok) return manifest;
+    }
+    checks.push(finalCheck({ id: receipt.id, kind: "retirement", subjects: [selected.source.tddRoot],
+      targets: [selected.source.target], runId: null, status: "valid",
+      recordFingerprint: stored.payloadHash, sourceFingerprint: stored.manifest.fingerprint }));
+  }
+  const records = currentAcceptance === null
+    ? await Acceptance.readAcceptanceRecords({ project: input.project, version: input.version })
+    : success(currentAcceptance.records);
+  if (!records.ok) return records;
+  let plan: Acceptance.Plan | null = null;
+  if (input.configured) {
+    const configuration = currentAcceptance === null
+      ? await Acceptance.readAcceptanceConfiguration({ project: input.project })
+      : success(currentAcceptance.configuration);
+    if (!configuration.ok) return configuration;
+    if (configuration.data.command === null || configuration.data.plan === null || !configuration.data.check.passed ||
+        currentAcceptance !== null && currentAcceptance.currentPlan === null) {
+      return failure("ACCEPTANCE_PLAN_REQUIRED", "a current complete acceptance configuration is required", {
+        issues: configuration.data.check.issues,
+      });
+    }
+    let planned: Protocol.Result<Acceptance.Plan>;
+    if (currentAcceptance === null) {
+      const sources = await Acceptance.readAcceptanceSources({ project: input.project, version: input.version,
+        configuredRuns: configuration.data.plan.runs });
+      if (!sources.ok) return sources;
+      planned = Acceptance.planAcceptance({ version: input.version, snapshot: snapshot.data.semantic,
+        affected: [], generation: generation.data, existing: records.data.evidence,
+        configuredRuns: configuration.data.plan.runs, sources: sources.data });
+    } else {
+      // The owner has freshly rebuilt and closed all sources for this plan.
+      // configured:false deliberately leaves the existing final facts plan null.
+      planned = success(currentAcceptance.currentPlan!);
+    }
+    if (!planned.ok) return planned;
+    if (planned.data.runs.length === 0 || planned.data.issues.some((entry) => entry.severity === "block") ||
+        planned.data.fingerprint !== configuration.data.plan.fingerprint) return failure("ACCEPTANCE_PLAN_INVALID",
+      "acceptance plan is empty, blocked, or stale", { issues: planned.data.issues });
+    plan = planned.data;
+  }
+  const latest = new Map<string, Acceptance.Evidence>();
+  for (const record of records.data.evidence) {
+    // Acceptance returns ordinary records in recordedAt/ID order. A later
+    // failed result for the same run must replace its previous success.
+    latest.set(record.runId, record);
+  }
+  const requiredRuns = new Set(snapshot.data.semantic.testCoverage.flatMap((entry) => entry.requiredRuns.map((run) => run.id)));
+  const evidence = [...latest.values()].filter((entry) => requiredRuns.has(entry.runId)).sort((a, b) => compareStr(a.runId, b.runId));
+  const passed = requiredRuns.size > 0 && evidence.length === requiredRuns.size && records.data.check.passed &&
+    evidence.every((entry) => entry.status === "passed" && entry.exitCode === 0 && entry.signal === null &&
+      entry.startedAt !== null && entry.finishedAt !== null && entry.logRef !== null);
+  const outcome: Acceptance.Outcome = {
+    ran: false,
+    passed, exitCode: passed ? 0 : evidence.find((entry) => entry.exitCode !== 0)?.exitCode ?? null,
+    evidence, changedFiles: [], issues: records.data.check.issues,
+  };
+  const historyFingerprint = hashHistory(snapshot.data.history);
+  if (!historyFingerprint.ok) return historyFingerprint;
+  const sourceFields = {
+    baselineRevision: baseline.data.revision, policyFingerprint: snapshot.data.policy.fingerprint,
+    generationFingerprint: finalDigest("generation", uniqueFinalChecks(checks.filter((entry) => entry.kind !== "review"))),
+    reviewFingerprint: finalDigest("review", checks.filter((entry) => entry.kind === "review")),
+    acceptancePlanFingerprint: plan?.fingerprint ?? records.data.check.fingerprint,
+    acceptanceRecordsFingerprint: finalDigest("acceptance", evidence.map((entry) => {
+      const stored = records.data.ledger.records.find((record) => record.id === entry.id);
+      return { evidence: entry, record: stored === undefined ? null :
+        { payloadHash: stored.payloadHash, manifest: stored.manifest.fingerprint } };
+    })),
+    artifactFingerprint: finalDigest("artifacts", artifacts),
+  };
+  const fingerprint = finalDigest("material", {
+    version: input.version, instanceId: creation.data.state.instanceId,
+    semantic: substantiveSnapshot(snapshot.data.semantic),
+    history: snapshot.data.history,
+    ...sourceFields,
+  });
+  return success({ meta: meta.data, creation: creation.data.state, snapshot: snapshot.data, baseline: baseline.data,
+    validation, review, reviewContext: context.data, generation: generation.data,
+    acceptanceRecords: records.data, plan, outcome,
+    source: { ...sourceFields, materialFingerprint: fingerprint,
+      mutationRevision: snapshot.data.revision, historyFingerprint: historyFingerprint.data },
+    artifactPaths, checks });
+}
+
+function evaluationFromFacts(facts: FinalFacts): Protocol.Result<FinalVersionEvaluation> {
+  if (facts.plan === null || !facts.outcome.passed || facts.outcome.evidence.length === 0) {
+    return failure("ACCEPTANCE_FAILED", "every required run needs a current successful actual attempt", {
+      issues: facts.outcome.issues,
+    });
+  }
+  const verified = Acceptance.verifyAcceptance({ plan: facts.plan, evidence: facts.acceptanceRecords.evidence,
+    currentFingerprint: facts.plan.fingerprint });
+  if (!verified.ok) return verified;
+  if (!verified.data.passed) return failure("ACCEPTANCE_FAILED", "final acceptance verification failed", { issues: verified.data.issues });
+  const checks = [...facts.checks];
+  for (const item of facts.outcome.evidence) {
+    const stored = facts.acceptanceRecords.ledger.records.find((record) => record.id === item.id);
+    if (stored === undefined || !facts.acceptanceRecords.ledger.activeIds.includes(item.id)) {
+      return failure("SOURCE_INVALID", "acceptance evidence is not active in its real ledger");
+    }
+    checks.push(finalCheck({ id: item.id, kind: "acceptance", subjects: [item.target], targets: [],
+      runId: item.runId, status: "valid", recordFingerprint: stored.payloadHash,
+      sourceFingerprint: item.sourceFingerprint }));
+  }
+  const evidenceInput: Omit<Specs.VerifiedEvidenceSnapshot, "fingerprint"> = {
+    protocol: "spec-evidence/1", semanticRevision: facts.snapshot.semantic.revision,
+    policyFingerprint: facts.snapshot.policy.fingerprint, checks: uniqueFinalChecks(checks),
+  };
+  const evidenceHash = hashEvidence(evidenceInput);
+  if (!evidenceHash.ok) return evidenceHash;
+  const report = validateSpec({ snapshot: facts.snapshot.semantic, validation: facts.validation });
+  if (!report.ok) return report;
+  const confirmation: Specs.Confirmation = {
+    semanticRevision: facts.snapshot.semantic.revision,
+    storageFingerprint: facts.snapshot.storage.fingerprint,
+    policyFingerprint: facts.snapshot.policy.fingerprint, historyFingerprint: facts.source.historyFingerprint,
+    evidenceFingerprint: evidenceHash.data, reportFingerprint: report.data.fingerprint,
+  };
+  const evidence: Specs.VerifiedEvidenceSnapshot = { ...evidenceInput, fingerprint: evidenceHash.data };
+  const promotion = proposePromotion({ baseline: facts.baseline, working: facts.snapshot,
+    confirmed: confirmation, evidence, validation: facts.validation });
+  if (!promotion.ok) return promotion;
+  return success({ snapshot: facts.snapshot, baseline: facts.baseline, validation: facts.validation,
+    evidence, confirmation, acceptance: facts.outcome, fingerprint: facts.source.materialFingerprint,
+    artifactPaths: facts.artifactPaths });
+}
+
+export async function evaluateFinalVersion(input: {
+  project: Protocol.ProjectContext; version: Protocol.VersionId;
+}): Protocol.AsyncResult<FinalVersionEvaluation> {
+  try {
+    if (!exactJson(input, ["project", "version"])) return failure("USAGE_ERROR", "evaluateFinalVersion input is invalid");
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    const facts = await collectFinalFacts({ project: project.data, version: version.data, configured: true });
+    return facts.ok ? evaluationFromFacts(facts.data) : facts;
+  } catch (error) { return caughtFailure(error, "evaluateFinalVersion failed"); }
+}
+
+function sourceBeforeAcceptance(facts: FinalFacts): string {
+  const { acceptanceRecordsFingerprint: _records, mutationRevision: _mutation,
+    historyFingerprint: _history, ...source } = facts.source;
+  const { materialFingerprint: _material, ...inputs } = source;
+  return finalDigest("run-input", { ...inputs, semantic: substantiveSnapshot(facts.snapshot.semantic) });
+}
+
+function withInvocationAcceptance(facts: FinalFacts, outcome: Acceptance.Outcome): Protocol.Result<FinalFacts> {
+  const parsed = finalOutcomeSchema.safeParse(outcome);
+  const evidence = (items: Acceptance.Evidence[]): string => canonicalJson([...items].sort((a, b) => compareStr(a.runId, b.runId)));
+  if (!parsed.success || !outcome.passed || !facts.outcome.passed || outcome.exitCode !== 0 ||
+      outcome.evidence.length === 0 || evidence(outcome.evidence) !== evidence(facts.outcome.evidence)) {
+    return failure("ACCEPTANCE_FAILED", "this confirmation's result differs from the complete current acceptance evidence", { issues: outcome.issues });
+  }
+  return success({ ...facts, outcome: { ...facts.outcome, ran: outcome.ran,
+    changedFiles: [...outcome.changedFiles] } });
+}
+
+export async function readFinalConfirmation(input:{project:Protocol.ProjectContext;version:Protocol.VersionId}):Protocol.AsyncResult<FinalConfirmationRecord|null>{
+  try{if(!exactJson(input,["project","version"]))return failure("USAGE_ERROR","readFinalConfirmation requires project and version");
+    const project=validateProjectContext(input.project);if(!project.ok)return project;const version=validateVersionId(input.version);if(!version.ok)return version;
+    const saved=await readFinalRecord(project.data,version.data);if(!saved.ok)return saved;if(saved.data.record===null)return success(null);
+    const facts=await collectFinalFacts({project:project.data,version:version.data,configured:true});if(!facts.ok)return facts;
+    const evaluation=evaluationFromFacts(facts.data);if(!evaluation.ok)return evaluation;
+    const record=saved.data.record;
+    if(record.schema!==FINAL_SCHEMA||record.request.instanceId!==facts.data.creation.instanceId||record.result.fingerprint!==facts.data.source.materialFingerprint||
+        canonicalJson(record.confirmation)!==canonicalJson(evaluation.data.confirmation))return failure("CONFIRMATION_STALE","confirmation inputs changed");
+    return success(record);
+  }catch(error){return caughtFailure(error,"readFinalConfirmation failed");}
+}
+export async function readFinalAcceptanceSources(input:{project:Protocol.ProjectContext;version:Protocol.VersionId}):Protocol.AsyncResult<FinalAcceptanceSources>{
+  try{if(!exactJson(input,["project","version"]))return failure("USAGE_ERROR","historical acceptance requires project and version");
+    const project=validateProjectContext(input.project);if(!project.ok)return project;const version=validateVersionId(input.version);if(!version.ok)return version;
+    const metadata=await readVersionMetaState(project.data,version.data);if(!metadata.ok)return metadata;
+    if(!isMerged(metadata.data.meta))return failure("PHASE_NOT_OPEN","historical acceptance requires a merged version");
+    const saved=await readFinalRecord(project.data,version.data);if(!saved.ok)return saved;
+    if(saved.data.record===null)return failure("SOURCE_MISSING","historical confirmation record is missing");
+    const record=saved.data.record;
+    if(metadata.data.meta.code_result!==record.result.binding.hostCommit||metadata.data.meta.revert_anchor?.docs_ref!==record.result.binding.docsAnchor)
+      return failure("SOURCE_INVALID","historical confirmation binding differs from metadata");
+    const snapshot=await readMutationSnapshot({project:project.data,version:{kind:"version",id:version.data}});if(!snapshot.ok)return snapshot;
+    if(snapshot.data.semantic.revision!==record.confirmation.semanticRevision)
+      return failure("SOURCE_INVALID","historical specification differs from its normal confirmation");
+    return success({version:version.data,instanceId:record.request.instanceId,snapshot:snapshot.data,acceptance:record.result.acceptance});
+  }catch(error){return caughtFailure(error,"readFinalAcceptanceSources failed");}
+}
+async function projectFinalVersionState(project:Protocol.ProjectContext,meta:VersionMeta,state:VersionState):Protocol.AsyncResult<VersionState>{
+  if(meta.phase!=="version-confirmed")return success(state);
+  const saved=await readFinalRecord(project,meta.version);if(!saved.ok)return saved;
+  if(saved.data.record===null)return failure("SOURCE_MISSING","confirmed phase has no ordinary confirmation record");
+  const record=saved.data.record;
+  if(meta.lifecycle?.mutationRevision!==record.request.source.mutationRevision||meta.code_result!==record.result.binding.hostCommit||meta.revert_anchor?.docs_ref!==record.result.binding.docsAnchor)
+    return success({...state,confirmationToken:null,pending:[...state.pending,{code:"CONFIRMATION_STALE",severity:"block",message:"Version content changed; confirm the current result again."}]});
+  return success({...state,confirmationToken:record.result.confirmationToken,binding:{...record.result.binding,codeBase:meta.code_base}});
+}
+export async function confirmVersion(input:{project:Protocol.ProjectContext;version:Protocol.VersionId;accepted:true}):Protocol.AsyncResult<FinalConfirmation>{
+  let createdCommit: string | null = null;
+  try{
+    if(!plainBusinessData(input)||!exactJson(input,["project","version","accepted"])||input.accepted!==true)return failure("USAGE_ERROR","confirmVersion requires accepted=true and only its declared fields");
+    const project=validateProjectContext(input.project);if(!project.ok)return project;const version=validateVersionId(input.version);if(!version.ok)return version;
+    const initial=await collectFinalFacts({project:project.data,version:version.data,configured:true});if(!initial.ok)return initial;
+    let facts=initial.data,evaluation=evaluationFromFacts(facts);
+    if(!evaluation.ok&&evaluation.code!=="ACCEPTANCE_FAILED")return evaluation;
+    if(!evaluation.ok){
+      if(facts.plan===null)return failure("ACCEPTANCE_PLAN_REQUIRED","configured TEST acceptance plan is missing");
+      const before=sourceBeforeAcceptance(facts);
+      const actual=await Acceptance.executeAcceptance({project:project.data,plan:facts.plan,purpose:"version.confirm"});if(!actual.ok)return actual;
+      if(!actual.data.passed||actual.data.evidence.length===0)return failure("ACCEPTANCE_FAILED","required TEST runs did not pass",{issues:actual.data.issues,effect:actual.data.changedFiles.length>0?"partial":"none"});
+      const updated=await collectFinalFacts({project:project.data,version:version.data,configured:true});if(!updated.ok)return updated;
+      if(sourceBeforeAcceptance(updated.data)!==before)return failure("STALE_INPUT","acceptance changed final business inputs",{effect:actual.data.changedFiles.length>0?"partial":"none"});
+      const invocation=withInvocationAcceptance(updated.data,actual.data);if(!invocation.ok)return invocation;
+      facts=invocation.data;evaluation=evaluationFromFacts(facts);if(!evaluation.ok)return evaluation;
+    }
+    if(!evaluation.ok)return evaluation;
+    const previous=await readFinalRecord(project.data,version.data);if(!previous.ok)return previous;
+    const bound=await RepositoryHistory.bindArtifactCommit({project:project.data,paths:facts.artifactPaths,message:"ait: confirm "+version.data+" artifacts"});if(!bound.ok)return bound;
+    if (bound.data.created) createdCommit = bound.data.commit;
+    const request:FinalConfirmationRecord["request"]={version:version.data,instanceId:facts.creation.instanceId,recordedAt:new Date().toISOString(),source:facts.source,artifactPaths:facts.artifactPaths};
+    const result:FinalConfirmation={version:version.data,confirmed:true,confirmationToken:finalToken(request,evaluation.data.fingerprint),fingerprint:evaluation.data.fingerprint,
+      binding:{docsCommit:null,hostCommit:bound.data.commit,docsAnchor:version.data},acceptance:evaluation.data.acceptance};
+    const record:FinalConfirmationRecord={schema:FINAL_SCHEMA,state:"confirmed",request,result,confirmation:evaluation.data.confirmation};
+    const meta=phaseCompatibility({...facts.meta.meta,docs_commit:null,code_result:bound.data.commit,confirmed_plan:null,revert_anchor:{docs_ref:version.data,code_result:bound.data.commit}},"version-confirmed");
+    const written=await applyFileSets({fileSets:[metaWrite(project.data,facts.meta,meta),{scope:{root:project.data.cwd},changes:[writeForBytes(finalPath(version.data),previous.data.before,encodeCanonicalJson(record))]}]});
+    if(!written.ok&&bound.data.created)return failure(written.code,written.error,{effect:"partial",issues:[...(written.details?.issues??[]),{code:"ARTIFACT_COMMIT_CREATED",severity:"warning",message:"Artifact commit "+bound.data.commit+" was created before metadata persistence failed."}]});
+    return written.ok?success(result):written;
+  }catch(error){
+    const result=finalSourceError(error,"confirmVersion failed");
+    return createdCommit===null?result:failure(result.code,result.error,{effect:"partial",issues:[...(result.details?.issues??[]),{code:"ARTIFACT_COMMIT_CREATED",severity:"warning",message:"Artifact commit "+createdCommit+" was created before confirmation failed."}]});
+  }
+}
 
 export class VersionManager {
   private readonly root: ProjectRoot;
@@ -4407,7 +4193,7 @@ export class VersionManager {
     created_at: string;
     based_on: string | null;
   } {
-    const { meta, basedOn } = runStage("validate", () => {
+    const { meta, basedOn } = runLegacyPurePreflight(() => runStage("validate", () => {
       const active = this.activeVersion();
       if (active !== null) {
         throw new VersionManagerError(
@@ -4435,7 +4221,7 @@ export class VersionManager {
         dependencies: { based_on: basedOn },
       });
       return { meta, basedOn };
-    });
+    }));
     runStage("persist", () => fs.mkdirSync(this.workspaceDir(id), { recursive: true }));
     this.saveMeta(id, meta);
 
@@ -4459,7 +4245,7 @@ export class VersionManager {
     committed: string[];
     changes: string[];
   } {
-    const { meta, index, targets } = runStage("validate", () => {
+    const { meta, index, targets } = runLegacyCommitPreflight(() => runStage("validate", () => {
       const meta = this.loadMeta(id); // 版本不存在 → VERSION_NOT_FOUND
       const index = this.loadVersionIndex(id);
 
@@ -4473,7 +4259,7 @@ export class VersionManager {
         );
       }
       return { meta, index, targets };
-    });
+    }));
 
     const commitId = `c${index.commits.length + 1}`;
     const at = new Date().toISOString();
@@ -4543,11 +4329,11 @@ export class VersionManager {
    * confirm 门禁：已合入→拒绝；真实规格/原始图/override 校验 → 治理与回执核验
    * → 制品验收（未配置真空通过；exit≠0 ACCEPTANCE_FAILED；配置损坏拒绝）
    * → 验收后重新核验 → buildReconciliation + inputFingerprint → 版本元数据
-   * `confirmed_plan`、`recovery_journal=null` → commitHostIfDirty 绑定 code_result
+   * `confirmed_plan` → commitHostIfDirty 绑定 code_result
    * → 保存版本元数据（唯一持久化；docs 零落盘）。
    */
   async versionConfirm(id: string): Promise<ConfirmResult> {
-    let meta = runStage("validate", () => {
+    let meta = runLegacyPurePreflight(() => runStage("validate", () => {
       const current = this.loadMeta(id);
       if (isMerged(current)) {
         throw new VersionManagerError(
@@ -4563,15 +4349,20 @@ export class VersionManager {
       checkGovernance(this.root, id);
       checkGenerationReceipts(this.root, id);
       return current;
-    });
+    }));
 
     // ③ 制品验收（配置损坏由 foundation 抛 CONFIG_UNREADABLE，拒而不放）
     const acceptance = this.runAcceptance();
     if (!acceptance.passed) {
-      throw new VersionManagerError(
+      const rejection = new VersionManagerError(
         "ACCEPTANCE_FAILED",
         `制品验收命令 exit=${acceptance.exitCode ?? "?"}（期望 0）`,
       );
+      if (legacyConfirmSettledAcceptanceOutcomes.has(acceptance) &&
+          !("details" in rejection && rejection.details !== undefined)) {
+        legacyConfirmAcceptanceRejections.add(rejection);
+      }
+      throw rejection;
     }
 
     // ④ 验收可能改写制品或规格；最终状态必须重新核验，不能保存验收前快照。
@@ -4597,7 +4388,6 @@ export class VersionManager {
       input_fingerprint: fingerprint,
       conflict_policy: conflictPolicy,
     };
-    meta.recovery_journal = null;
     this.saveMeta(id, meta);
 
     return {
@@ -4616,8 +4406,8 @@ export class VersionManager {
   /**
    * 回滚：未合入→物理清空工作区/版本索引/版本图/版本元数据/本版本产生的变更记录；
    * merged→只读预检（docs 始终参与，宿主仅在历史有非空绑定时参与；
-   * 仓或锚点不可用 REVERT_PRECHECK_FAILED 零写入）→ 写 recovery_journal{phase:"prepared"}
-   * → 参与仓 reset（任一失败恢复操作前 HEAD）→ 清理后续版本 → 校验 clean 且锚点达成。
+   * 仓或锚点不可用 REVERT_PRECHECK_FAILED 零写入）→ 参与仓 reset
+   * （任一失败恢复操作前 HEAD）→ 清理后续版本 → 校验 clean 且锚点达成。
    */
   async versionRevert(
     id: string,
@@ -4692,19 +4482,6 @@ export class VersionManager {
         const laterVersions = versions.slice(versions.indexOf(id) + 1);
         return { docsCwd, hostCwd, docsAnchor, hostAnchor, docsCurrent, hostCurrent, laterVersions };
       });
-
-    // ── 写补偿基准（recovery_journal，phase=prepared）────────────────────
-    const journal: RecoveryJournal = {
-      docs_head: docsCurrent,
-      host_head: hostCurrent,
-      docs_target: docsAnchor ?? docsCurrent,
-      host_target: hostAnchor,
-      later_versions: laterVersions,
-      phase: "prepared",
-      diagnostic: null,
-    };
-    meta.recovery_journal = parseWithDefaults(RecoveryJournalSchema, journal);
-    this.saveMeta(id, meta);
 
     // ── 双仓 reset（任一失败恢复操作前 HEAD）────────────────────────────
     let docsReset = false;
@@ -4847,7 +4624,8 @@ export class VersionManager {
   }
 
   private saveMeta(version: string, meta: VersionMeta): void {
-    runStage("persist", () => saveModel(this.metaPath(version), meta));
+    const { recovery_journal: _historical, ...business } = meta;
+    runStage("persist", () => saveModel(this.metaPath(version), business));
   }
 
   /** 版本索引：文件不存在按空索引起步（save 时 stats 自动重算）。 */
@@ -4973,7 +4751,7 @@ export class VersionManager {
    * foundation 抛出直接上抛（拒而不放）；exit≠0 由调用方报 ACCEPTANCE_FAILED。
    */
   private runAcceptance(): AcceptanceOutcome {
-    const command = loadAcceptanceCommand(this.root.meta);
+    const command = runLegacyPurePreflight(() => loadAcceptanceCommand(this.root.meta));
     if (command === null) {
       return { ran: false, passed: true, exitCode: null };
     }
@@ -4994,7 +4772,12 @@ export class VersionManager {
       }
       const exitCode = res.status ?? 1;
       reportProgress("acceptance", exitCode === 0 ? "completed" : "failed");
-      return { ran: true, passed: exitCode === 0, exitCode };
+      const outcome: AcceptanceOutcome = { ran: true, passed: exitCode === 0, exitCode };
+      if (res.error === undefined && Number.isInteger(res.status) && res.status !== null &&
+          res.status > 0 && res.signal === null) {
+        legacyConfirmSettledAcceptanceOutcomes.add(outcome);
+      }
+      return outcome;
     } catch (error) {
       reportProgress("acceptance", "failed");
       throw error;

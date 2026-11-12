@@ -6,7 +6,7 @@ import type {
   SpecGraph,
   VersionPhase,
 } from "../doc-model/schemas.js";
-import type { InitResult } from "../init/init-manager.js";
+import type { InitResult as LegacyInitResult } from "../init/init-manager.js";
 import type { CloneInput, CloneResult } from "../init/clone-manager.js";
 import type { GitCredentialHandler } from "../git/types.js";
 import type {
@@ -15,25 +15,31 @@ import type {
 } from "../init/repository-config.js";
 import type { GovernanceFinding } from "../new-model/governance.js";
 import type {
-  ConfirmResult as LayerConfirmResult,
-  CreateResult as DocumentResult,
-  DecomposeResult,
-  RevertResult as LayerRevertResult,
+  ConfirmResult as LegacyLayerConfirmResult,
+  DiscussionContextResult as LegacyDiscussionResult,
+  WrittenResult as LegacyWrittenResult,
+  DecomposeWritten as LegacyDecomposeWrittenResult,
+  RevertResult as LegacyLayerRevertResult,
 } from "../new-model/model-manager.js";
 import type { Violation } from "../new-model/validator.js";
 import type { GuardDecision } from "../orchestration/guard-decisions.js";
-import type { SessionContext } from "../orchestration/session-context.js";
+import type { SessionContext as LegacySessionContext } from "../orchestration/session-context.js";
 import type { SearchHit } from "../search/keyword-search.js";
 import type { EdgeRel, ViewEdge } from "../specgraph/graph-model.js";
 import type { ImpactResult } from "../specgraph/queries.js";
 import type { MergeResult as VersionMergeResult } from "../versioning/merge-engine.js";
-import type { PushReport } from "../versioning/publish.js";
+import type { PushReport as LegacyPushReport } from "../versioning/publish.js";
 import type {
-  AcceptanceOutcome as AcceptanceResult,
+  AcceptanceOutcome as LegacyAcceptanceResult,
   BackfillRevertTagsResult as BackfillTagsResult,
-  ConfirmResult as VersionConfirmResult,
-  RevertResult as VersionRevertResult,
+  ConfirmResult as LegacyVersionConfirmResult,
+  RevertResult as LegacyVersionRevertResult,
 } from "../versioning/version-manager.js";
+import type {
+  InterfaceReviewContext,
+  InterfaceReviewStatus,
+  InterfaceReviewSubmission,
+} from "../evidence/interface-review.js";
 
 export type {
   BaselineChunkEntry,
@@ -45,7 +51,6 @@ export type {
   SpecGraph,
   VersionPhase,
 } from "../doc-model/schemas.js";
-export type { InitResult } from "../init/init-manager.js";
 export type { CloneInput, ClonedRepository, CloneResult } from "../init/clone-manager.js";
 export type {
   GitAuthenticationOptions,
@@ -61,36 +66,67 @@ export type {
 } from "../init/repository-config.js";
 export type { GovernanceFinding } from "../new-model/governance.js";
 export type {
-  ConfirmResult as LayerConfirmResult,
-  CreateResult as DocumentResult,
-  DecomposeResult,
-  DecomposeWritten as DecomposeWrittenResult,
-  DiscussionContextResult as DiscussionResult,
   EdgeRef,
-  RevertResult as LayerRevertResult,
   SkipContextAudit,
-  WrittenResult as DocumentWrittenResult,
 } from "../new-model/model-manager.js";
 export type { Violation } from "../new-model/validator.js";
 export type { GuardDecision } from "../orchestration/guard-decisions.js";
-export type { LayerCounts, SessionContext } from "../orchestration/session-context.js";
+export type { LayerCounts } from "../orchestration/session-context.js";
 export type { SearchHit } from "../search/keyword-search.js";
 export type { EdgeRel, ViewEdge } from "../specgraph/graph-model.js";
 export type { ImpactResult } from "../specgraph/queries.js";
 export type { MergeResult as VersionMergeResult } from "../versioning/merge-engine.js";
-export type { PushReport, PushResult } from "../versioning/publish.js";
+export type { PushResult } from "../versioning/publish.js";
 export type {
-  AcceptanceOutcome as AcceptanceResult,
   BackfillRevertTagsResult as BackfillTagsResult,
   BackfillSkip,
   BackfillSkipReason,
-  ConfirmResult as VersionConfirmResult,
-  RevertResult as VersionRevertResult,
 } from "../versioning/version-manager.js";
+export type {
+  InterfaceReviewCriterion,
+  ReviewScenarioKind,
+  ReviewAnchor,
+  ReviewScenario,
+  InterfaceReviewCheck,
+  InterfaceReviewItem,
+  InterfaceReviewSubmission,
+  InterfaceReviewSource,
+  InterfaceReviewTarget,
+  InterfaceReviewContext,
+  InterfaceReviewStatus,
+} from "../evidence/interface-review.js";
+
+export interface FailureIssue {
+  code: string;
+  message: string;
+  chunk_id?: string;
+  file?: string;
+}
+
+export interface FailureDetails {
+  effect: "none" | "rolled_back" | "partial";
+  retryable: boolean;
+  issues: FailureIssue[];
+}
+
+export interface ApiFailure {
+  ok: false;
+  code: string;
+  error: string;
+  details?: FailureDetails;
+}
+
+/** Runtime validation enforces this reserved code's absence of details. */
+export interface TransportResultUnknown {
+  ok: false;
+  code: "TRANSPORT_RESULT_UNKNOWN";
+  error: string;
+  details?: never;
+}
 
 export type ApiResult<T extends object> =
   | { ok: true; data: T }
-  | { ok: false; code: string; error: string };
+  | ApiFailure;
 
 export type R<T extends object> = Promise<ApiResult<T>>;
 
@@ -105,7 +141,7 @@ export interface CliPresentation {
 
 export type CliDispatchResult =
   | { ok: true; data: Record<string, unknown>; presentation?: CliPresentation }
-  | { ok: false; code: string; error: string };
+  | ApiFailure;
 
 export type ProgressStage =
   | "read"
@@ -154,9 +190,25 @@ export interface OptionalVersionInput {
 
 export interface VersionRevertInput extends VersionInput {
   confirm?: boolean;
+  rollback?: RollbackScope;
+  preview?: boolean;
+  expectedFingerprint?: string;
 }
 
-export interface DocumentInput {
+export interface VersionCreateInput extends VersionInput {
+  migration?: MigrationRequest;
+}
+
+export type VersionMutationInput = VersionInput;
+
+export interface InspectVersionInput extends VersionInput {
+  includeReviewContext?: boolean;
+}
+
+export type VersionInspectInput = InspectVersionInput;
+
+/** Compatibility input; new-profile writers use the controlled branches. */
+export interface LegacyDocumentInput {
   id: string;
   parent?: string;
   content?: string;
@@ -167,17 +219,44 @@ export interface DocumentInput {
   file?: string;
 }
 
-export type PrdInput = Omit<DocumentInput, "parent">;
+type ControlledInput<T, Request> =
+  | (T & { evolution?: never })
+  | (Omit<T, "content" | "action" | "overrides" | "skipContext" | "contextToken"> & {
+      content?: never;
+      action?: never;
+      overrides?: never;
+      skipContext?: never;
+    } & (
+      | { evolution: EvolutionAnalyze & Request; contextToken?: never }
+      | { evolution: EvolutionApply & Request; contextToken: string }
+    ));
 
-export type DecomposeInput = Omit<DocumentInput, "id" | "parent"> & {
+export type DocumentInput = ControlledInput<LegacyDocumentInput, { userRequest?: never }>;
+
+export type PrdInput = ControlledInput<Omit<LegacyDocumentInput, "parent">, {
+  userRequest: string;
+  originId?: never;
+  originResolution?: never;
+}>;
+
+export type LegacyDecomposeInput = Omit<LegacyDocumentInput, "id" | "parent"> & {
   parentSplit: string;
   childRootId: string;
 };
+
+export type DecomposeInput = ControlledInput<LegacyDecomposeInput, { userRequest?: never }>;
+
+export type LayerRevertInput = Record<string, never>;
+
+export type FsdConfirmInput =
+  | { reviewContext: true; review?: never }
+  | { reviewContext?: false; review?: InterfaceReviewSubmission };
 
 export interface DeliveryPrepareInput {
   tddRootId: string;
   version?: string;
   output?: "memory" | "file";
+  artifactAction?: "delete";
 }
 
 export interface GraphQueryInput {
@@ -185,6 +264,14 @@ export interface GraphQueryInput {
   direction?: Direction;
   rels?: EdgeRel[];
   version?: string;
+  /** Defaults to false; original edges remain separate from current edges. */
+  includePendingOrigins?: boolean;
+}
+
+/** This graph-only flag is not accepted by ordinary state/version inputs. */
+export interface GraphExportInput {
+  version?: string;
+  includePendingOrigins?: boolean;
 }
 
 export interface GraphImpactInput {
@@ -207,6 +294,7 @@ export interface StateSaveInput extends OptionalVersionInput {
 
 export interface AcceptanceSetInput {
   command: string;
+  plan?: AcceptancePlan;
 }
 
 export interface PushInput {
@@ -215,6 +303,7 @@ export interface PushInput {
 
 export interface GenerationReceiptInput {
   generationToken: string;
+  artifactAction?: "delete";
 }
 
 export interface GenerationStatusInput extends VersionInput {
@@ -233,7 +322,17 @@ export interface DocumentVersionResult {
 export interface ProjectCheckResult {
   ok: boolean;
   missing: string[];
+  project_model?: ProjectModel | null;
+  specification_state?: SpecificationState;
 }
+
+export type ProjectModel = "legacy-v019" | Profile;
+export type SpecificationState = "uninitialized" | "empty" | "populated" | "invalid";
+
+export type InitResult = LegacyInitResult & {
+  project_model?: ProjectModel | null;
+  specification_state?: SpecificationState;
+};
 
 export type InitResponse = InitResult | ProjectCheckResult;
 
@@ -241,6 +340,8 @@ export interface VersionCreateResult {
   version: string;
   created_at: string;
   based_on: string | null;
+  interface_profile?: Profile;
+  migration?: MigrationVersion;
 }
 
 export interface VersionCommitResult {
@@ -255,6 +356,7 @@ export interface VersionStatus {
   staged: string[];
   committed: string[];
   by_action: Record<string, number>;
+  pending_origins?: PendingOriginView[];
 }
 
 export interface DeliveryMetadata {
@@ -276,7 +378,7 @@ export interface DeliveryPointer extends DeliveryMetadata {
   bundle_path: string;
 }
 
-export interface DepsResult {
+export interface DepsResult extends PendingGraphExtension {
   found: boolean;
   target: string;
   direction: Direction;
@@ -331,6 +433,7 @@ export interface StatePanel {
   prd_chunks: string[];
   fsd_chunks: string[];
   tdd_chunks: string[];
+  pending_origins?: PendingOriginView[];
   counts: {
     working: number;
     staged: number;
@@ -345,12 +448,16 @@ export interface MarkdownState {
   version: string;
   format: "markdown";
   content: string;
+  pending_origins?: PendingOriginView[];
 }
+
+export type SessionContext = LegacySessionContext & { pending_origins?: PendingOriginView[] };
 
 export type StateSaveResult = (StatePanel | MarkdownState) & { saved_to: string };
 
 export interface AcceptanceConfigResult {
   command: string | null;
+  layered?: AcceptanceStatus;
 }
 
 export interface VersionSummary {
@@ -407,6 +514,9 @@ export interface GenerationStatus {
   version: string;
   enforcement: "report" | "block";
   items: GenerationItemStatus[];
+  retirements?: RetirementStatus[];
+  /** Unresolved sources are not approved artifact deletion obligations. */
+  pending_origin_targets?: PendingOriginTarget[];
 }
 
 export interface EffectiveGovernancePolicy {
@@ -420,7 +530,504 @@ export interface EffectiveGovernancePolicy {
     exempt_paths: string[];
     exempt_test_splits: string[];
   }>;
+  capabilities?: Capabilities;
+  migration?: MigrationPreflight;
 }
+
+export type Profile = "spec-evolution/1";
+
+/** Presence of a capability is a verified runtime promise, not version guessing. */
+export interface Capabilities {
+  spec_evolution: 1;
+  structured_graph: 1;
+  layered_acceptance: 1;
+  scoped_revert: 1;
+  failure_details: 1;
+  interface_review: 1;
+  publication_details: 1;
+  legacy_migration: 1;
+  package_version: string;
+}
+
+export interface Placement {
+  file: string;
+  after_chunk: string | null;
+}
+
+export interface NodeInput {
+  id: string;
+  file: string;
+  layer: DocLayer;
+  containing_chunk: string | null;
+  role: "root" | "responsibility" | "test";
+}
+
+export type DocLayer = "prd" | "fsd" | "tdd";
+
+export type Decision = { id: string; reason: string } & (
+  | { action: "add"; content: string; placement: Placement }
+  | { action: "modify"; before_hash: string; content: string; placement?: Placement }
+  | { action: "delete" | "keep"; before_hash: string }
+);
+
+export interface EdgeInput {
+  src: string;
+  dst: string;
+  rel: EdgeRel;
+}
+
+export interface ArtifactInput {
+  tdd_root: string;
+  target_file: string;
+}
+
+export interface TestBinding {
+  test_chunk: string;
+  kind: "unit" | "module";
+  test_tdd_roots: string[];
+  subjects: string[];
+  child_tests: string[];
+  unit_targets: string[];
+  runs: { id: string; test_tdd_root: string; scenario_chunk: string | null }[];
+}
+
+export interface InterfaceBinding {
+  boundary_chunk: string;
+  symbol: string;
+  definition_chunk: string;
+  implementation_chunk: string;
+}
+
+export interface DependencyUse {
+  consumer_chunk: string;
+  provider_chunk: string;
+  symbols: string[];
+  boundary_consumer: string;
+  boundary_provider: string;
+}
+
+export interface GraphChanges {
+  nodes: { set: NodeInput[]; remove: string[] };
+  add: EdgeInput[];
+  remove: EdgeInput[];
+  artifacts: { set: ArtifactInput[]; remove: string[] };
+  tests: { set: TestBinding[]; remove: string[] };
+  interfaces: {
+    set: InterfaceBinding[];
+    remove: { boundary_chunk: string; symbol: string }[];
+  };
+  uses: {
+    set: DependencyUse[];
+    remove: { consumer_chunk: string; provider_chunk: string; symbol: string }[];
+  };
+}
+
+export interface EvolutionAnalyze {
+  protocol: Profile;
+  kind: "analyze";
+  userRequest?: string;
+  includeChunkIds?: string[];
+  /** Zero or one frozen unowned artifact path; migration TDD current scope only. */
+  includeArtifactPaths?: string[];
+  originId?: string;
+  originResolution?: never;
+  decisions?: never;
+  graph?: never;
+  migration?: never;
+}
+
+export type EvolutionApply = {
+  protocol: Profile;
+  kind: "apply";
+  userRequest?: string;
+  includeChunkIds?: string[];
+  /** Must match the original analyze selection and context token. */
+  includeArtifactPaths?: string[];
+  decisions: Decision[];
+  graph: GraphChanges;
+  migration?: MigrationDispositions;
+} & (
+  | { originId?: never; originResolution?: never }
+  | { originId: string; originResolution: OriginResolutionInput }
+);
+
+export interface OriginResolutionInput {
+  action: "retain" | "modify" | "delete";
+}
+
+export type EvolutionInput = EvolutionAnalyze | EvolutionApply;
+
+export interface SourceItem {
+  id: string;
+  file: string;
+  version: string;
+  view: "before" | "current";
+  state: "active" | "retiring";
+  hash: string;
+  content: string;
+  roles: ("requirement" | "ancestor" | "target" | "dependency" | "test")[];
+  origins: string[];
+  projection: "document" | "content" | "public-interface";
+  covered_chunks: { id: string; file: string; version: string; hash: string }[];
+  continuation?: { origin_id: string; status: "pending-origin" };
+}
+
+/** Source identity and byte ranges only; full original text stays in SourceItem. */
+export interface PendingOriginView {
+  id: string;
+  status: "pending-origin";
+  version: { kind: "baseline" } | { kind: "version"; id: string };
+  source_revision: string;
+  slice_id: string;
+  root_id: string;
+  file: string;
+  layer: "fsd" | "tdd";
+  document_sha256: string;
+  isolation: { kind: "structural" | "dependency"; provider_roots: string[] };
+  chunks: {
+    id: string;
+    file: string;
+    document_sha256: string;
+    range: { id: string; startByte: number; endByte: number; sha256: string };
+  }[];
+  artifact: { tdd_root: string; target_file: string } | null;
+  caused_by: { base_revision: string; changes_sha256: string; layer: DocLayer };
+}
+
+export interface PendingOriginEdge {
+  origin_id: string;
+  version: { kind: "baseline" } | { kind: "version"; id: string };
+  source_revision: string;
+  src: string;
+  dst: string;
+  rel: EdgeRel;
+}
+
+/** These optional fields are omitted unless the graph query explicitly asks. */
+export interface PendingGraphExtension {
+  pending_origins?: PendingOriginView[];
+  origin_edges?: PendingOriginEdge[];
+}
+
+export type GraphExportResult = SpecGraph & PendingGraphExtension;
+
+export interface PendingOriginTarget {
+  origin_id: string;
+  tdd_root: string;
+  target_file: string;
+  status: "blocked-pending-origin";
+}
+
+export interface PendingScope {
+  root_id: string;
+  file: string;
+  layer: DocLayer;
+  causes: string[];
+  reason: string;
+}
+
+export interface EvolutionContext {
+  protocol: Profile;
+  original_request: string;
+  source_revision: string;
+  scope: { root_id: string; file: string; layer: DocLayer };
+  required_decisions: { id: string; before_hash: string }[];
+  sources: SourceItem[];
+  relations: EdgeInput[];
+  before_relations: EdgeInput[];
+  pending: PendingScope[];
+  bindings: { artifacts: ArtifactInput[]; tests: TestBinding[] };
+  before_bindings: { artifacts: ArtifactInput[]; tests: TestBinding[] };
+  interfaces: InterfaceBinding[];
+  dependency_uses: DependencyUse[];
+  before_interfaces: InterfaceBinding[];
+  before_dependency_uses: DependencyUse[];
+  required_test_targets: string[];
+  allowed_new_root: string;
+  migration?: MigrationContext;
+  pending_origins?: PendingOriginView[];
+}
+
+export interface EvolutionApplied {
+  protocol: Profile;
+  revision: string;
+  decisions: { id: string; action: "add" | "modify" | "delete" | "keep" }[];
+  pending: PendingScope[];
+  staged_deletions: string[];
+  migration?: MigrationProgress;
+  pending_origins?: PendingOriginView[];
+}
+
+export interface MigrationRequest {
+  protocol: "spec-migration/1";
+  baselineFingerprint: string;
+}
+
+export interface MigrationVersion {
+  protocol: "spec-migration/1";
+  baseline_fingerprint: string;
+  source_profile: "legacy-v019";
+  target_profile: Profile;
+}
+
+export interface MigrationDispositions {
+  protocol: "spec-migration/1";
+  chunks: {
+    source_id: string;
+    before_hash: string;
+    action: "retain" | "replace" | "retire";
+    target_ids: string[];
+    reason: string;
+  }[];
+  artifacts: {
+    source_path: string;
+    before_sha256: string;
+    action: "reuse" | "regenerate" | "retire";
+    target_tdd_root: string | null;
+    reason: string;
+  }[];
+  auxiliary_files: {
+    path: string;
+    before_sha256: string;
+    action: "keep" | "archive";
+    reason: string;
+  }[];
+}
+
+/** Complete original file bytes and source identity, separate from chunk sources. */
+export interface MigrationArtifactSource {
+  path: string;
+  sha256: string;
+  byte_length: number;
+  mode: number;
+  encoding: "utf8" | "base64";
+  content: string;
+  host_commit: string;
+}
+
+export interface MigrationContext extends MigrationVersion {
+  sources: { id: string; file: string; layer: DocLayer; content: string; hash: string }[];
+  edges: EdgeInput[];
+  required_dispositions: { id: string; file: string; layer: DocLayer; hash: string }[];
+  artifacts: { path: string; sha256: string; old_tdd_root: string | null }[];
+  /** Present only for one valid nonempty includeArtifactPaths selection. */
+  artifact_sources?: MigrationArtifactSource[];
+  auxiliary_files: { path: string; sha256: string }[];
+  dispositions: MigrationDispositions;
+}
+
+export interface MigrationProgress {
+  protocol: "spec-migration/1";
+  baseline_fingerprint: string;
+  pending_source_ids: string[];
+  pending_artifacts: string[];
+  pending_auxiliary_files: string[];
+  observation: {
+    revision: string;
+    host_commit: string;
+    docs_commit: string;
+    spec_revision: string;
+    config_revision: string;
+  };
+  artifact_states: {
+    source_path: string;
+    target_tdd_root: string | null;
+    action: "reuse" | "regenerate" | "retire";
+    status: "pending" | "verified" | "stale";
+    before_sha256: string;
+    current_sha256: string | null;
+    evidence_id: string | null;
+  }[];
+}
+
+export interface MigrationPreflight {
+  source_profile: "legacy-v019";
+  target_profile: Profile;
+  baseline_fingerprint: string;
+  eligible: boolean;
+  blockers: { code: string; message: string }[];
+}
+
+export interface AcceptanceRun {
+  id: string;
+  testChunkId: string;
+  command?: string;
+  after?: string[];
+  timeoutMs?: number;
+}
+
+export interface AcceptancePlan {
+  protocol: Profile;
+  version: string;
+  runs: AcceptanceRun[];
+}
+
+export interface TestEvidence {
+  evidence_id: string;
+  plan_id: string;
+  test_chunk: string;
+  run_id: string;
+  status: "passed" | "failed" | "not_run" | "skipped" | "stale";
+  source_fingerprint: string;
+  exit_code: number | null;
+  signal: string | null;
+  reason: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  log_ref: string | null;
+}
+
+export interface AcceptanceStatus {
+  protocol: Profile;
+  version: string;
+  plan_fingerprint: string | null;
+  required_targets: string[];
+  uncovered_targets: string[];
+  required_runs: {
+    id: string;
+    test_chunk: string;
+    test_tdd_root: string;
+    scenario_chunk: string | null;
+  }[];
+  uncovered_runs: string[];
+  plan: AcceptancePlan | null;
+  evidence: TestEvidence[];
+  complete: boolean;
+}
+
+export type AcceptanceResult = LegacyAcceptanceResult & { layered?: AcceptanceStatus };
+export type AcceptanceOutcome = AcceptanceResult;
+export type VersionConfirmResult = Omit<LegacyVersionConfirmResult, "acceptance"> & {
+  acceptance: AcceptanceResult;
+};
+
+export type RollbackScope =
+  | { kind: "version"; tddRootIds?: never }
+  | { kind: "artifacts"; tddRootIds: string[] };
+
+export interface RollbackPreview {
+  version: string;
+  preview: true;
+  scope: RollbackScope;
+  paths: string[];
+  fingerprint: string;
+  issues: { code: string; message: string }[];
+  repositories: {
+    name: "docs" | "host";
+    directory: string;
+    current_commit: string | null;
+    target_commit: string;
+    changed_paths: string[];
+  }[];
+  binding: { docs_commit: string; code_commit: string; docs_ref: string } | null;
+}
+
+export interface RollbackResult {
+  kind: "version" | "artifacts" | "layer";
+  layer?: DocLayer;
+  restored_files: string[];
+  invalidated_tdds: string[];
+  invalidated_tests: string[];
+  remote_changed: false;
+}
+
+export type VersionRevertResult = LegacyVersionRevertResult & { rollback?: RollbackResult };
+export type LayerConfirmResult = LegacyLayerConfirmResult & {
+  interface_review?: InterfaceReviewStatus;
+};
+export type LayerRevertResult = LegacyLayerRevertResult & { rollback?: RollbackResult };
+export type DiscussionResult = LegacyDiscussionResult & { evolution?: EvolutionContext };
+export type DocumentWrittenResult = LegacyWrittenResult & { evolution?: EvolutionApplied };
+export type DecomposeWrittenResult = LegacyDecomposeWrittenResult & { evolution?: EvolutionApplied };
+export type DocumentResult = DiscussionResult | DocumentWrittenResult;
+export type DecomposeResult = DiscussionResult | DecomposeWrittenResult;
+
+export type EvolutionDiscussionResult = LegacyDiscussionResult & { evolution: EvolutionContext };
+export type EvolutionWrittenResult = LegacyWrittenResult & { evolution: EvolutionApplied };
+export type EvolutionDecomposeWrittenResult = LegacyDecomposeWrittenResult & { evolution: EvolutionApplied };
+
+export interface EvolutionVersionStatus {
+  protocol: Profile;
+  original_request: string | null;
+  revision: string;
+  pending: PendingScope[];
+  migration?: MigrationProgress;
+  pending_origins?: PendingOriginView[];
+}
+
+export interface EvolutionInspection {
+  evolution?: EvolutionVersionStatus;
+  acceptance?: AcceptanceStatus;
+  interface_review?: InterfaceReviewStatus;
+  review_context?: InterfaceReviewContext;
+  pending_origins?: PendingOriginView[];
+}
+
+export interface RetirementStatus {
+  tdd_root: string;
+  target_file: string;
+  status: "pending" | "prepared" | "deleted";
+  before_artifact_sha256: string;
+  findings: { code: string; message: string }[];
+}
+
+export interface DeletionReceipt {
+  artifact_action: "delete";
+  artifact_state: "absent";
+  tdd_root: string;
+  target_file: string;
+  version: string;
+  bundle_sha256: string;
+  before_artifact_sha256: string;
+  deleted_at: string;
+}
+
+export type DeletionMemory = MemoryDelivery & {
+  artifact_action: "delete";
+  before_artifact_sha256: string;
+};
+export type DeletionPointer = DeliveryPointer & {
+  artifact_action: "delete";
+  before_artifact_sha256: string;
+};
+
+export interface PublicationReferenceResult {
+  kind: "branch" | "tag";
+  source: string;
+  destination: string;
+  status: "pushed" | "nothing" | "failed" | "not-run" | "unknown";
+  expectedCommit: string;
+  observedCommit: string | null;
+  code: string | null;
+  error: string | null;
+}
+
+export interface PublicationRepositoryResult {
+  name: "host" | "docs";
+  status: "pushed" | "nothing" | "failed" | "not-applicable" | "not-run" | "partial";
+  commit: string | null;
+  code: string | null;
+  error: string | null;
+  dirty: boolean;
+  refs: PublicationReferenceResult[];
+}
+
+export interface PublicationResult {
+  planId: string;
+  complete: boolean;
+  dryRun: boolean;
+  codePrerequisite: {
+    state: "unverified" | "verified" | "not-applicable" | "failed";
+    code: string | null;
+    remoteRef: string | null;
+    observedCommit: string | null;
+    requiredCommits: string[];
+    verifiedAt: string | null;
+  };
+  repositories: PublicationRepositoryResult[];
+}
+
+export type PushReport = LegacyPushReport & { publication?: PublicationResult };
 
 export interface ProjectApi {
   documentVersion(): R<DocumentVersionResult>;
@@ -431,47 +1038,53 @@ export interface ProjectApi {
 }
 
 export interface VersionApi {
-  create(input: VersionInput): R<VersionCreateResult>;
+  create(input: VersionCreateInput): R<VersionCreateResult>;
   commit(input: VersionInput): R<VersionCommitResult>;
   status(input: VersionInput): R<VersionStatus>;
-  confirm(input: VersionInput): R<VersionConfirmResult>;
-  merge(input: VersionInput): R<VersionMergeResult>;
-  revert(input: VersionRevertInput): R<VersionRevertResult>;
+  confirm(input: VersionMutationInput): R<VersionConfirmResult>;
+  merge(input: VersionMutationInput): R<VersionMergeResult>;
+  revert(input: VersionRevertInput & { preview: true }): R<RollbackPreview>;
+  revert(input: VersionRevertInput & { preview?: false }): R<VersionRevertResult>;
+  revert(input: VersionRevertInput): R<VersionRevertResult | RollbackPreview>;
   backfillTags(): R<BackfillTagsResult>;
   list(): R<VersionListResult>;
-  inspect(input: VersionInput): R<VersionInspection>;
+  inspect(input: InspectVersionInput): R<VersionInspection & EvolutionInspection>;
 }
 
 export interface PrdApi {
   create(input: PrdInput): R<DocumentResult>;
   confirm(): R<LayerConfirmResult>;
-  revert(): R<LayerRevertResult>;
+  revert(input?: LayerRevertInput): R<LayerRevertResult>;
 }
 
 export interface FsdApi {
   create(input: DocumentInput): R<DocumentResult>;
-  confirm(): R<LayerConfirmResult>;
-  revert(): R<LayerRevertResult>;
+  confirm(input: { reviewContext: true; review?: never }): R<InterfaceReviewContext>;
+  confirm(input?: { reviewContext?: false; review?: InterfaceReviewSubmission }): R<LayerConfirmResult>;
+  revert(input?: LayerRevertInput): R<LayerRevertResult>;
   decompose(input: DecomposeInput): R<DecomposeResult>;
 }
 
 export interface TddApi {
   create(input: DocumentInput): R<DocumentResult>;
   confirm(): R<LayerConfirmResult>;
-  revert(): R<LayerRevertResult>;
+  revert(input?: LayerRevertInput): R<LayerRevertResult>;
 }
 
 export interface DeliveryApi {
-  prepare(input: DeliveryPrepareInput & { output: "file" }): R<DeliveryPointer>;
-  prepare(input: DeliveryPrepareInput & { output?: "memory" }): R<MemoryDelivery>;
-  prepare(input: DeliveryPrepareInput): R<MemoryDelivery | DeliveryPointer>;
+  prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output: "file" }): R<DeletionPointer>;
+  prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output?: "memory" }): R<DeletionMemory>;
+  prepare(input: DeliveryPrepareInput & { artifactAction?: never; output: "file" }): R<DeliveryPointer>;
+  prepare(input: DeliveryPrepareInput & { artifactAction?: never; output?: "memory" }): R<MemoryDelivery>;
+  prepare(input: DeliveryPrepareInput): R<MemoryDelivery | DeliveryPointer | DeletionMemory | DeletionPointer>;
 }
 
 export interface GraphApi {
   query(input: GraphQueryInput): R<DepsResult>;
   impact(input: GraphImpactInput): R<ImpactResult>;
   sync(): R<SpecGraph>;
-  export(input?: OptionalVersionInput): R<SpecGraph>;
+  export(input?: GraphExportInput & { includePendingOrigins?: false }): R<SpecGraph>;
+  export(input: GraphExportInput): R<GraphExportResult>;
   validateNewModel(input?: OptionalVersionInput): R<ValidationReport>;
 }
 
@@ -506,7 +1119,9 @@ export interface SessionApi {
 }
 
 export interface GenerationApi {
-  registerReceipt(input: GenerationReceiptInput): R<GenerationReceipt>;
+  registerReceipt(input: GenerationReceiptInput & { artifactAction: "delete" }): R<DeletionReceipt>;
+  registerReceipt(input: GenerationReceiptInput & { artifactAction?: never }): R<GenerationReceipt>;
+  registerReceipt(input: GenerationReceiptInput): R<GenerationReceipt | DeletionReceipt>;
   verifyReceipts(input: VersionInput): R<GenerationVerification>;
   status(input: GenerationStatusInput): R<GenerationStatus>;
 }

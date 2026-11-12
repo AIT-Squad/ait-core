@@ -29,7 +29,8 @@ export function reportProgress(stage: ProgressStage, status: ProgressStatus): vo
   if (listener === undefined) return;
 
   try {
-    listener({ stage, status });
+    const returned: unknown = listener({ stage, status });
+    void Promise.resolve(returned).catch(() => undefined);
   } catch {
     // Observation must never retry, roll back, or interrupt the business operation.
   }

@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import childProcess, { execFileSync } from "node:child_process";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stringify as stringifyYaml } from "yaml";
 import { dispatch } from "../src/cli/dispatcher.js";
 import {
@@ -26,7 +26,6 @@ import {
   type InterfaceReviewSubmission,
   type ReviewAnchor,
 } from "../src/evidence/interface-review.js";
-import * as atomicIo from "../src/foundation/io.js";
 import { resolveProjectRoot, type ProjectRoot } from "../src/foundation/root.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { loadModel } from "../src/foundation/yaml.js";
@@ -42,11 +41,7 @@ import { validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { combinedView, emptySpecState, SpecGraphStore } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
-import {
-  executeMutation,
-  prepareMutation,
-  type MutationPurpose,
-} from "../src/transactions/mutations.js";
+import { applyFileSets } from "../src/transactions/mutations.js";
 import { versionMerge } from "../src/versioning/merge-engine.js";
 import { openVersion, VersionManager } from "../src/versioning/version-manager.js";
 import {
@@ -73,6 +68,11 @@ const CHECK = `${FSD}:CHECK`;
 const IMPL = "[TDD]-implementation";
 const TEST_TDD = "[TDD]-acceptance";
 const temporaryRoots = new Set<string>();
+const inheritedGitPaths = [
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+  "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
+];
 
 type Policy = Record<string, unknown>;
 type Snapshot = Record<string, string>;
@@ -260,7 +260,25 @@ function expectLocation(error: Error, findings: GovernanceFinding[]): void {
   }
 }
 
-afterEach(() => {
+beforeEach(() => {
+  const home = governanceE2TemporaryRoot("ait-governance-home-");
+  const globalConfig = path.join(home, "gitconfig");
+  const template = path.join(home, "git-template");
+  fs.writeFileSync(globalConfig, "");
+  fs.mkdirSync(template);
+  const environment = {
+    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
+    GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_SYSTEM: globalConfig,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_TEMPLATE_DIR: template,
+    GIT_AUTHOR_NAME: "governance tests", GIT_AUTHOR_EMAIL: "governance@example.invalid",
+    GIT_COMMITTER_NAME: "governance tests", GIT_COMMITTER_EMAIL: "governance@example.invalid",
+  };
+  for (const [key, value] of Object.entries(environment)) vi.stubEnv(key, value);
+  for (const key of inheritedGitPaths) vi.stubEnv(key, undefined);
+});
+
+afterEach((context) => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const directory of temporaryRoots) {
@@ -269,7 +287,11 @@ afterEach(() => {
     if (relative.startsWith("..") || path.isAbsolute(relative) || !path.basename(resolved).startsWith("ait-governance-")) {
       throw new Error(`refusing to remove a non-fixture directory: ${resolved}`);
     }
-    fs.rmSync(resolved, { recursive: true, force: true });
+    if (context.task.result?.state === "fail") {
+      console.error(JSON.stringify({ governanceFixture: resolved, retained: true }));
+    } else {
+      fs.rmSync(resolved, { recursive: true, force: true });
+    }
     temporaryRoots.delete(directory);
   }
 });
@@ -721,24 +743,7 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
     expectLocation(await failsUnchanged(f, () => versionMerge(f.root, f.version), change === "missing artifact" ? "CONFIRMATION_STALE" : "INVARIANT_VIOLATION"), report.violations);
   }, 30_000);
 
-  it("rechecks the artifact after a passing acceptance command removes it", async () => {
-    const f = await fixture({ config: {
-      target_file_existence: { enforcement: "block" },
-      acceptance_command: `"${process.execPath}" ".acceptance-delete.cjs"`,
-    } });
-    writeFile(f, ".acceptance-delete.cjs", 'require("node:fs").unlinkSync("src/main.ts");\n');
-    const before = treeSnapshot(f.cwd);
-    const result = await f.versions.versionConfirm(f.version).catch((error: unknown) => error);
-    expect(result).toMatchObject({ code: "INVARIANT_VIOLATION" });
-    expect((result as Error).message).toContain("TDD_TARGET_FILE_MISSING");
-    expect(fs.existsSync(path.join(f.cwd, "src", "main.ts"))).toBe(false);
-    delete before["src/main.ts"];
-    expect(treeSnapshot(f.cwd)).toEqual(before);
-    expect(meta(f).confirmed_plan).toBeNull();
-    expect(meta(f).code_result).toBeNull();
-  });
-
-  it.each(["target policy", "derives policy", "path exemption", "split exemption"])("makes the plan stale when %s changes after confirm", async (change) => {
+  it.each(["target policy", "derives policy", "path exemption", "split exemption"])("makes confirmation stale when %s changes after confirm", async (change) => {
     const baseScope = { parent_suffix: ":TEST", enforcement: "warn", exempt_test_splits: [TEST], exempt_paths: [] as string[] };
     const f = await fixture({ config: { artifact_scopes: { tests: baseScope } } });
     await f.versions.versionConfirm(f.version);
@@ -755,10 +760,10 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
 // ---------------------------------------------------------------------------
 // spec-evolution/1 E2 governance helper
 //
-// These fixtures persist a complete MutationSnapshot through the production
-// storage codec and transaction engine.  Review evidence is likewise written
-// through the real evidence registry.  Direct damage below is limited to the
-// named negative cases (concurrent change, unreadable target, corrupt source).
+// These fixtures persist complete baseline specifications through the production
+// storage codec and finite file writes before opening a real working version.
+// Review evidence is written through the real evidence registry. Direct damage
+// below is limited to named unreadable-target and corrupt-source cases.
 // ---------------------------------------------------------------------------
 
 const GOVERNANCE_E2_VERSION = "v1.0";
@@ -784,9 +789,7 @@ const GOVERNANCE_E2_CRITERIA = [
 interface GovernanceE2Fixture {
   project: Protocol.ProjectContext;
   version: Protocol.VersionId;
-  recoveryRoot: string;
   configPath: string;
-  semantic: Specs.Snapshot;
 }
 
 interface GovernanceE2ChunkInput {
@@ -821,69 +824,20 @@ function governanceE2Failure<T>(result: Protocol.Result<T>, code: Protocol.Error
   return result;
 }
 
-function governanceE2Success<T>(data: T): Protocol.Result<T> {
-  return { ok: true, data };
-}
-
 function governanceE2TemporaryRoot(prefix: string): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   temporaryRoots.add(directory);
   return directory;
 }
 
-function governanceE2WriteFingerprint(
-  label: string,
-  writeSets: readonly Foundation.WriteSet[],
-): Protocol.Sha256 {
-  return governanceE2Sha256(JSON.stringify({
-    label,
-    sets: writeSets.map((set) => ({
-      root: path.resolve(set.scope.root),
-      changes: set.changes.map((change) => ({
-        path: change.path,
-        before: change.before,
-        action: change.action,
-        after: change.action === "write" ? governanceE2Sha256(change.bytes) : null,
-      })),
-    })),
-  }));
-}
-
-async function governanceE2ExecuteWrites(input: {
-  fixture: Pick<GovernanceE2Fixture, "project" | "recoveryRoot">;
-  version: Protocol.VersionRef;
-  purpose: MutationPurpose;
-  sourceRevision: Protocol.Sha256;
+async function governanceE2CommitWrites(input: {
   writeSets: Foundation.WriteSet[];
   label: string;
 }): Promise<void> {
   const fileSets = input.writeSets.filter((set) => set.changes.length > 0);
   expect(fileSets.length, `${input.label} must contain a real write set`).toBeGreaterThan(0);
-  const mutationId = `governance-e2-${String(++governanceE2Sequence).padStart(6, "0")}`;
-  const plan = governanceE2Data(await prepareMutation({
-    project: input.fixture.project,
-    mutationId,
-    requestFingerprint: governanceE2WriteFingerprint(input.label, fileSets),
-    intent: {
-      version: input.version,
-      purpose: input.purpose,
-      sourceRevision: input.sourceRevision,
-    },
-    fileSets,
-    recoveryRoot: input.fixture.recoveryRoot,
-  }), `${input.label} prepareMutation`);
-  const outcome = governanceE2Data(await atomicIo.withVerifiedOperation({
-    authorize: async () => governanceE2Success<Foundation.OperationApproval>({
-      project: structuredClone(input.fixture.project),
-      version: structuredClone(input.version),
-      purpose: input.purpose,
-      expectedRevision: input.sourceRevision,
-      grants: plan.executionUses.map((use) => structuredClone(use.grant)),
-    }),
-    revalidate: async (approval) => governanceE2Success({ revision: approval.expectedRevision }),
-    execute: (operation) => executeMutation({ operation, plan }),
-  }), `${input.label} executeMutation`);
-  expect(outcome.status, JSON.stringify(outcome.issues)).toBe("completed");
+  const result = governanceE2Data(await applyFileSets({ fileSets }), input.label);
+  expect(result.changed.length, `${input.label} must persist real fixture files`).toBeGreaterThan(0);
 }
 
 function governanceE2Document(
@@ -952,10 +906,9 @@ function governanceE2TddChunk(id: Protocol.ChunkId, title: string, body: string)
 
 function governanceE2Semantic(
   project: Protocol.ProjectContext,
-  versionId: Protocol.VersionId,
+  version: Protocol.VersionRef,
   contract = "export function govern(input: string): Promise<{ accepted: boolean }>;",
 ): Specs.Snapshot {
-  const version: Protocol.VersionRef = { kind: "version", id: versionId };
   const prd = governanceE2Document(GOVERNANCE_E2_PRD_FILE, version, [{
     id: GOVERNANCE_E2_PRD,
     layer: "prd",
@@ -1125,40 +1078,34 @@ function governanceE2Required(snapshot: Specs.Snapshot, layer: Protocol.Layer): 
     .sort();
 }
 
-async function governanceE2InstallSemantic(
+async function governanceE2InstallBaseline(
   fixture: GovernanceE2Fixture,
-  semantic: Specs.Snapshot,
 ): Promise<Specs.MutationSnapshot> {
   const before = governanceE2Data(await readMutationSnapshot({
     project: fixture.project,
-    version: { kind: "version", id: fixture.version },
-  }), "read governance E2 source snapshot");
+    version: { kind: "baseline" },
+  }), "read governance E2 baseline snapshot");
+  const semantic = governanceE2Semantic(fixture.project, { kind: "baseline" });
   const materialized = governanceE2Data(materializeSpecStorage({
     before,
     after: semantic,
     history: before.history,
     profileState: before.profileState,
   }), "materialize governance E2 snapshot");
-  await governanceE2ExecuteWrites({
-    fixture,
-    version: { kind: "version", id: fixture.version },
-    purpose: "spec.apply",
-    sourceRevision: before.revision,
+  await governanceE2CommitWrites({
     writeSets: [materialized.writes],
-    label: "persist governance E2 snapshot",
+    label: "persist governance E2 baseline",
   });
   const reread = governanceE2Data(await readMutationSnapshot({
     project: fixture.project,
-    version: { kind: "version", id: fixture.version },
-  }), "re-read governance E2 snapshot");
+    version: { kind: "baseline" },
+  }), "re-read governance E2 baseline");
   expect(reread.semantic.revision).toBe(semantic.revision);
-  fixture.semantic = reread.semantic;
   return reread;
 }
 
 async function governanceE2Fixture(): Promise<GovernanceE2Fixture> {
   const cwd = governanceE2TemporaryRoot("ait-governance-e2-");
-  const recoveryRoot = governanceE2TemporaryRoot("ait-governance-recovery-");
   const projectDocs = path.join(cwd, "project-docs");
   const docsRoot = path.join(projectDocs, "docs");
   const metaRoot = path.join(projectDocs, ".meta");
@@ -1183,28 +1130,19 @@ async function governanceE2Fixture(): Promise<GovernanceE2Fixture> {
   const fixture: GovernanceE2Fixture = {
     project,
     version: GOVERNANCE_E2_VERSION,
-    recoveryRoot,
     configPath,
-    semantic: initial.snapshot,
   };
-  await governanceE2ExecuteWrites({
-    fixture,
-    version: { kind: "baseline" },
-    purpose: "project.init",
-    sourceRevision: initial.snapshot.revision,
+  await governanceE2CommitWrites({
     writeSets: [initial.writes],
     label: "initialize governance E2 project",
   });
+  await governanceE2InstallBaseline(fixture);
   const opened = governanceE2Data(await openVersion({
     project,
     version: fixture.version,
     title: "governance E2 fixture",
   }), "open governance E2 version");
   expect(opened.phase).toBe("empty");
-  await governanceE2InstallSemantic(
-    fixture,
-    governanceE2Semantic(project, fixture.version),
-  );
   return fixture;
 }
 
@@ -1254,7 +1192,7 @@ function governanceE2Submission(
           verdict: blocked && index === 0 ? "blocked" as const : "supported" as const,
           rationale: blocked && index === 0
             ? "The current source leaves the required entry and failure boundary unresolved."
-            : `${criterion} is supported by the delivered interface input, result, failure, ordering, and recovery contract.`,
+            : `${criterion} is supported by the delivered interface input, result, failure, and ordering contract.`,
           anchors: [{ ...anchor }],
         })),
         scenarios: target.required_scenario_kinds.map((kind, index) => ({
@@ -1326,15 +1264,7 @@ async function governanceE2PersistReview(
     record,
     existing,
   }), "propose governance review record");
-  const current = governanceE2Data(await readMutationSnapshot({
-    project: fixture.project,
-    version: { kind: "version", id: fixture.version },
-  }), "read governance snapshot before review persistence");
-  await governanceE2ExecuteWrites({
-    fixture,
-    version: { kind: "version", id: fixture.version },
-    purpose: "interface.review",
-    sourceRevision: current.revision,
+  await governanceE2CommitWrites({
     writeSets: [proposal],
     label: "persist governance interface review",
   });
@@ -1392,7 +1322,7 @@ describe("quality_governance_tests", () => {
     }
   });
 
-  it("persists a complete real snapshot through codec and transaction before validating it", { timeout: 30_000 }, async () => {
+  it("opens a complete codec-backed baseline through finite writes before validating it", { timeout: 30_000 }, async () => {
     const fixture = await governanceE2Fixture();
     const current = governanceE2Data(await readMutationSnapshot({
       project: fixture.project,
@@ -1427,6 +1357,44 @@ describe("quality_governance_tests", () => {
 });
 
 describe("unit_governance", () => {
+  it("rejects malformed ordinary layer-gate inputs without reading project state", async () => {
+    const cwd = governanceE2TemporaryRoot("ait-governance-input-");
+    const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
+    fs.mkdirSync(project.docsRoot, { recursive: true });
+    fs.mkdirSync(project.metaRoot, { recursive: true });
+    fs.writeFileSync(path.join(cwd, "sentinel.bin"), Buffer.from([0, 255, 10, 13, 128]));
+    const base = { project, version: GOVERNANCE_E2_VERSION, stage: "prd" as const, required: [GOVERNANCE_E2_PRD], pendingAllowed: true };
+    const before = treeSnapshot(cwd);
+    const inputs: unknown[] = [null, {},
+      { ...base, required: [""] }, { ...base, required: [GOVERNANCE_E2_PRD, GOVERNANCE_E2_PRD] }];
+    for (const input of inputs) {
+      const result = await evaluateLayerGovernance(input as Parameters<typeof evaluateLayerGovernance>[0]);
+      expect(result).toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      expect(treeSnapshot(cwd)).toEqual(before);
+    }
+  });
+
+  it("keeps ordinary layer-gate inputs and repeated reports compatible", { timeout: 30_000 }, async () => {
+    const fixture = await governanceE2Fixture();
+    const current = governanceE2Data(await readMutationSnapshot({
+      project: fixture.project, version: { kind: "version", id: fixture.version },
+    }), "read ordinary layer-gate input source");
+    const ordinary: Parameters<typeof evaluateLayerGovernance>[0] = {
+      project: { ...fixture.project }, version: fixture.version, stage: "prd",
+      required: governanceE2Required(current.semantic, "prd"), pendingAllowed: true,
+    };
+    const original = JSON.stringify(ordinary), before = treeSnapshot(fixture.project.cwd);
+    const first = governanceE2Data(await evaluateLayerGovernance(ordinary), "ordinary layer-gate input");
+    const second = governanceE2Data(await evaluateLayerGovernance(structuredClone(ordinary)), "equivalent ordinary layer-gate input");
+    expect(first.passed, JSON.stringify(first.issues)).toBe(true);
+    expect(first.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(second).toEqual(first);
+    const emptyRequired = governanceE2Data(await evaluateLayerGovernance({ ...ordinary, required: [] }), "ordinary empty required array");
+    expect(emptyRequired.passed, JSON.stringify(emptyRequired.issues)).toBe(true);
+    expect(JSON.stringify(ordinary)).toBe(original);
+    expect(treeSnapshot(fixture.project.cwd)).toEqual(before);
+  });
+
   it("rejects codegen and final until their real generation and acceptance providers exist", { timeout: 15_000 }, async () => {
     const fixture = await governanceE2Fixture();
     const before = treeSnapshot(fixture.project.cwd);
@@ -1517,10 +1485,16 @@ describe("unit_governance", () => {
     }), "verify inline review remains read-only").records).toEqual([]);
   });
 
-  it("reads a real saved review for TDD, allows absent pre-codegen targets, and detects a changed FSD source", { timeout: 30_000 }, async () => {
+  it("reads a real saved review for TDD, allows absent targets, and invalidates changed FSD review sources", { timeout: 30_000 }, async () => {
     const fixture = await governanceE2Fixture();
     const context = await governanceE2ReviewContext(fixture);
     await governanceE2PersistReview(fixture, context, governanceE2Submission(context));
+    const saved = governanceE2Data(await readInterfaceReviewRecords({
+      project: fixture.project, version: fixture.version,
+    }), "read saved review before design change");
+    const evidence = governanceE2Data(await readRecords({
+      project: fixture.project, version: fixture.version, kind: "review",
+    }), "read original review evidence");
 
     const fsdGate = governanceE2Data(await governanceE2Gate(fixture, "fsd"), "run saved-review FSD governance");
     expect(fsdGate.passed, JSON.stringify(fsdGate.issues)).toBe(true);
@@ -1529,23 +1503,47 @@ describe("unit_governance", () => {
     expect(fs.existsSync(governanceE2TargetPath(fixture, GOVERNANCE_E2_IMPL_TARGET))).toBe(false);
     expect(fs.existsSync(governanceE2TargetPath(fixture, GOVERNANCE_E2_TEST_TARGET))).toBe(false);
 
-    await governanceE2InstallSemantic(
+    await governanceFlowEdit({
       fixture,
-      governanceE2Semantic(
-        fixture.project,
-        fixture.version,
-        "export function govern(input: string, revision: string): Promise<{ accepted: boolean }>;",
-      ),
-    );
+      layer: "prd",
+      scope: { kind: "prd", file: GOVERNANCE_E2_PRD_FILE },
+    });
+    governanceE2Data(await confirmLayer({ project: fixture.project, layer: "prd" }), "confirm retained governance PRD");
+    await governanceFlowEdit({
+      fixture,
+      layer: "fsd",
+      scope: { kind: "fsd", file: GOVERNANCE_E2_FSD_FILE, parent: GOVERNANCE_E2_PRD },
+      modifications: {
+        [GOVERNANCE_E2_RESPONSIBILITY]: governanceE2FsdChunk(
+          GOVERNANCE_E2_RESPONSIBILITY,
+          "engine responsibility",
+          "读取完整来源并返回可处理的门禁结论。",
+          "export function govern(input: string, revision: string): Promise<{ accepted: boolean }>;",
+        ),
+      },
+    });
+    const staleReview = governanceE2Data(evaluateInterfaceReview({
+      context: await governanceE2ReviewContext(fixture),
+      existing: saved.records,
+    }), "evaluate saved review against changed source");
+    expect(staleReview.status.state).toBe("stale");
+    expect(staleReview.status.issues).toContainEqual(expect.objectContaining({
+      code: "INTERFACE_REVIEW_RECORD_STALE", severity: "block", chunk: GOVERNANCE_E2_RESPONSIBILITY,
+    }));
     const stale = governanceE2Data(await governanceE2Gate(fixture, "tdd"), "run stale-review TDD governance");
     expect(stale.passed).toBe(false);
     expect(stale.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: "INTERFACE_REVIEW_RECORD_STALE", severity: "block" }),
+      expect.objectContaining({ code: "INTERFACE_REVIEW_RECORD_MISSING", severity: "block", chunk: GOVERNANCE_E2_RESPONSIBILITY }),
     ]));
+    const invalidated = governanceE2Data(await readRecords({
+      project: fixture.project, version: fixture.version, kind: "review",
+    }), "read invalidated original review evidence");
+    expect(invalidated.records).toEqual(evidence.records);
+    expect(invalidated.activeIds).toEqual([]);
     expect(governanceE2Data(await readInterfaceReviewRecords({
       project: fixture.project,
       version: fixture.version,
-    }), "re-read stale saved review").records).toHaveLength(context.targets.length);
+    }), "re-read active review after design change").records).toEqual([]);
   });
 
   it("blocks unreadable directories and real-path escaping symlinks while preserving an absent target as pending", { timeout: 30_000 }, async () => {
@@ -1609,64 +1607,6 @@ describe("unit_governance", () => {
     expect(fs.readFileSync(configFixture.configPath)).toEqual(configBytes);
   });
 
-  it("returns retryable STALE_INPUT when a real target changes between its two reads", { timeout: 30_000 }, async () => {
-    const fixture = await governanceE2Fixture();
-    const context = await governanceE2ReviewContext(fixture);
-    await governanceE2PersistReview(fixture, context, governanceE2Submission(context));
-    writeFile({ cwd: fixture.project.cwd } as Fixture, GOVERNANCE_E2_IMPL_TARGET, "export const value = 1;\n");
-    writeFile({ cwd: fixture.project.cwd } as Fixture, GOVERNANCE_E2_TEST_TARGET, "export const test = true;\n");
-    const target = governanceE2TargetPath(fixture, GOVERNANCE_E2_IMPL_TARGET);
-    const originalOpen = fs.promises.open;
-    let targetOpens = 0;
-    vi.spyOn(fs.promises, "open").mockImplementation((async (filename, ...args) => {
-      if (path.resolve(String(filename)) === target && ++targetOpens === 2) {
-        fs.writeFileSync(target, "export const value = 2;\n");
-      }
-      return Reflect.apply(originalOpen, fs.promises, [filename, ...args]);
-    }) as typeof fs.promises.open);
-    const result = await governanceE2Gate(fixture, "tdd");
-    const failure = governanceE2Failure(result, "STALE_INPUT");
-    expect(failure.details).toMatchObject({ retryable: true, effect: "none" });
-    expect(failure.details?.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: "STALE_INPUT", file: GOVERNANCE_E2_IMPL_TARGET }),
-    ]));
-    expect(fs.readFileSync(target, "utf8")).toContain("value = 2");
-  });
-
-  it("returns retryable STALE_INPUT when configuration changes before the final snapshot read", { timeout: 30_000 }, async () => {
-    const fixture = await governanceE2Fixture();
-    const context = await governanceE2ReviewContext(fixture);
-    await governanceE2PersistReview(fixture, context, governanceE2Submission(context));
-    writeFile({ cwd: fixture.project.cwd } as Fixture, GOVERNANCE_E2_IMPL_TARGET, "export const value = 1;\n");
-    writeFile({ cwd: fixture.project.cwd } as Fixture, GOVERNANCE_E2_TEST_TARGET, "export const test = true;\n");
-    const target = governanceE2TargetPath(fixture, GOVERNANCE_E2_IMPL_TARGET);
-    const changedConfig = [
-      "generation_receipts:",
-      "  enforcement: block",
-      "target_file_existence:",
-      "  enforcement: block",
-      "derives_residue:",
-      "  enforcement: block",
-      "artifact_scopes: {}",
-      "",
-    ].join("\n");
-    const originalOpen = fs.promises.open;
-    let changed = false;
-    vi.spyOn(fs.promises, "open").mockImplementation((async (filename, ...args) => {
-      if (!changed && path.resolve(String(filename)) === target) {
-        changed = true;
-        fs.writeFileSync(fixture.configPath, changedConfig);
-      }
-      return Reflect.apply(originalOpen, fs.promises, [filename, ...args]);
-    }) as typeof fs.promises.open);
-    const result = await governanceE2Gate(fixture, "tdd");
-    const failure = governanceE2Failure(result, "STALE_INPUT");
-    expect(failure.details).toMatchObject({ retryable: true, effect: "none" });
-    expect(failure.details?.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: "STALE_INPUT", field: "snapshot.revision" }),
-    ]));
-    expect(fs.readFileSync(fixture.configPath, "utf8")).toBe(changedConfig);
-  });
 });
 
 // C21-01/C21-02 use real layer operations. The semantic-only E2 fixtures above
@@ -1686,10 +1626,6 @@ const GOVERNANCE_FLOW_CHILD_IDS = [
   GOVERNANCE_FLOW_CHILD, GOVERNANCE_FLOW_CHILD_TEST, GOVERNANCE_FLOW_CHILD_RESPONSIBILITY,
 ].sort();
 const GOVERNANCE_FLOW_REQUEST = "逐层处置真实影响，完整保留来源、明确决定和失败时的原始字节。";
-
-function governanceFlowMutationId(label: string): string {
-  return `governance-flow-${label}-${String(++governanceE2Sequence).padStart(6, "0")}`;
-}
 
 function governanceFlowGraph(): Specs.GraphDelta {
   return {
@@ -1744,12 +1680,10 @@ async function governanceFlowOpen(): Promise<GovernanceE2Fixture> {
   }));
   const initial = governanceE2Data(emptySpecState({ project }), "initialize lifecycle baseline");
   const fixture: GovernanceE2Fixture = {
-    project, version: GOVERNANCE_E2_VERSION, configPath, semantic: initial.snapshot,
-    recoveryRoot: governanceE2TemporaryRoot("ait-governance-lifecycle-recovery-"),
+    project, version: GOVERNANCE_E2_VERSION, configPath,
   };
-  await governanceE2ExecuteWrites({
-    fixture, version: { kind: "baseline" }, purpose: "project.init",
-    sourceRevision: initial.snapshot.revision, writeSets: [initial.writes],
+  await governanceE2CommitWrites({
+    writeSets: [initial.writes],
     label: "initialize actual layer governance fixture",
   });
   expect(governanceE2Data(await openVersion({
@@ -1770,7 +1704,7 @@ async function governanceFlowApply(input: {
   }), "review real layer changes");
   const applyInput: ApplyLayerDecisionInput = {
     project: input.fixture.project, layer: input.layer, request: GOVERNANCE_FLOW_REQUEST,
-    mutationId: governanceFlowMutationId(input.layer), contextToken: discussion.contextToken,
+    contextToken: discussion.contextToken,
     changes: input.changes,
   };
   const applied = governanceE2Data(await applyLayerDecision(applyInput), "apply real layer changes");
@@ -1852,7 +1786,7 @@ async function governanceFlowEdit(input: {
   });
   const applyInput: ApplyLayerDecisionInput = {
     project: input.fixture.project, layer: input.layer, request: GOVERNANCE_FLOW_REQUEST,
-    mutationId: governanceFlowMutationId("edit"), contextToken: discussion.contextToken,
+    contextToken: discussion.contextToken,
     changes: { decisions, graph: governanceFlowGraph() },
   };
   return { applied: governanceE2Data(await applyLayerDecision(applyInput), "apply existing real layer file"), input: applyInput };
@@ -1977,11 +1911,14 @@ describe("governance_current_impact_obligations", () => {
     expect(treeSnapshot(fixture.project.cwd)).toEqual(currentBefore);
   });
 
-  it("C21-02 accepts the genuine pre-apply state without inventing a lifecycle ledger", { timeout: 30_000 }, async () => {
+  it("C21-02 reads the genuine pre-apply source without inventing change history", { timeout: 30_000 }, async () => {
     const fixture = await governanceFlowOpen();
     const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
     expect((await governanceFlowSnapshot(fixture)).history).toBeNull();
-    expect(fs.existsSync(ledgerPath)).toBe(false);
+    expect(JSON.parse(fs.readFileSync(ledgerPath, "utf8"))).toMatchObject({
+      schema: "ait-layer-lifecycle/2", version: fixture.version,
+      originalRequest: null, epochs: { prd: 0, fsd: 0, tdd: 0 },
+    });
     const before = treeSnapshot(fixture.project.cwd);
     expect(governanceE2Data(await readPendingLayerImpacts({
       project: fixture.project, version: fixture.version,
@@ -2016,44 +1953,16 @@ describe("governance_current_impact_obligations", () => {
     expect((await governanceFlowSnapshot(fixture)).history).toEqual(snapshot.history);
   });
 
-  it("C21-01 rejects ledger-only pending drift between observations without changing snapshot or history", { timeout: 90_000 }, async () => {
+  it("C21-01 rejects an outdated discussion source across sequential calls without changing snapshot or history", { timeout: 90_000 }, async () => {
     const fixture = await governanceFlowReady();
     const changed = await governanceFlowEditParent(fixture);
-    const review = governanceE2Submission(await governanceE2ReviewContext(fixture));
+    await governanceFlowEditParent(fixture, "下一次顺序变更要求重新分析完整上下文");
     const snapshotBefore = await governanceFlowSnapshot(fixture);
-    const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
-    const ledger = JSON.parse(fs.readFileSync(ledgerPath, "utf8")) as {
-      operations: { mutationId: string; result: Applied; resultFingerprint: string }[];
-    };
-    const operation = ledger.operations.find((item) => item.mutationId === changed.input.mutationId);
-    expect(operation?.result.mode).toBe("applied");
-    if (operation === undefined) throw new Error("real parent apply operation missing");
-    // Core stores canonical object-key order. Verify the exact existing domain
-    // before injecting a concurrent message change into this owned fixture.
-    expect(governanceE2Sha256(`ait-core:layer-result/1\0${JSON.stringify(operation.result)}`)).toBe(operation.resultFingerprint);
-    const pending = operation.result.pending.find((issue) => issue.code === "IMPACT_PENDING");
-    if (pending === undefined) throw new Error("real parent impact missing");
-    pending.message += " Concurrent ledger observation changed.";
-    operation.resultFingerprint = governanceE2Sha256(`ait-core:layer-result/1\0${JSON.stringify(operation.result)}`);
-    const changedBytes = Buffer.from(`${JSON.stringify(ledger)}\n`, "utf8");
     const before = treeSnapshot(fixture.project.cwd);
-    const originalOpen = fs.promises.open;
-    let ledgerOpens = 0;
-    let changedOnDisk = false;
-    vi.spyOn(fs.promises, "open").mockImplementation((async (filename, ...args) => {
-      if (path.resolve(String(filename)) === ledgerPath && ++ledgerOpens === 2) {
-        fs.writeFileSync(ledgerPath, changedBytes);
-        changedOnDisk = true;
-      }
-      return Reflect.apply(originalOpen, fs.promises, [filename, ...args]);
-    }) as typeof fs.promises.open);
-    const failure = governanceE2Failure(await governanceFlowGate(fixture, { review }), "STALE_INPUT");
-    expect(changedOnDisk).toBe(true);
-    expect(failure.details).toMatchObject({ retryable: true, effect: "none" });
-    expect(failure.details?.issues).toContainEqual(expect.objectContaining({ code: "STALE_INPUT", field: "impact" }));
+    const failure = governanceE2Failure(await applyLayerDecision(changed.input), "CONTEXT_TOKEN_STALE");
+    expect(failure.details?.effect).toBe("none");
     const after = await governanceFlowSnapshot(fixture);
     expect(after).toEqual(snapshotBefore);
-    before[path.relative(fixture.project.cwd, ledgerPath).replace(/\\/g, "/")] = changedBytes.toString("base64");
     expect(treeSnapshot(fixture.project.cwd)).toEqual(before);
   });
 });

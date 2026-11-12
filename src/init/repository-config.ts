@@ -10,7 +10,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { atomicWriteText } from "../foundation/io.js";
-import { dumpModel, loadYaml } from "../foundation/yaml.js";
+import { resolveProjectRoot } from "../foundation/root.js";
+import type * as Protocol from "../protocol/types.js";
+import { dumpModel, loadYaml, YamlIoError } from "../foundation/yaml.js";
 
 export interface RepositoryReference {
   url: string;
@@ -35,7 +37,7 @@ export interface RepositoriesResult {
   repositories: RepositoriesConfig;
 }
 
-type RepositoriesErrorCode = "REPOSITORIES_NOT_FOUND" | "REPOSITORIES_INVALID";
+type RepositoriesErrorCode = "REPOSITORIES_NOT_FOUND" | "REPOSITORIES_INVALID" | "USAGE_ERROR" | "READ_FAILED" | "WRITE_FAILED";
 
 class RepositoriesError extends Error {
   readonly code: RepositoriesErrorCode;
@@ -119,6 +121,7 @@ export function validateRepositoryUrl(value: string): string {
 
   if (localAbsolutePath(value) !== undefined) return value;
   if (isMarkdownWrapped(value)) throw invalid("仓库地址不得包含 Markdown 包装");
+  if (/[<>{}]/.test(value)) throw invalid("仓库地址不得包含占位符");
   if (/^[A-Za-z]:[^\\/]/.test(value)) throw invalid("不允许 Windows 盘符相对路径");
   if (/^file:/i.test(value)) {
     fileUrlPath(value);
@@ -190,8 +193,8 @@ export function canonicalRepositoryUrl(value: string): string {
 }
 
 const repositoryReferenceSchema = z.object({
-  url: z.string().transform(validateRepositoryUrl),
-  branch: z.string().transform(validateBranchName).optional(),
+  url: z.string(),
+  branch: z.string().optional(),
 }).strict();
 
 const repositoriesSchema = z.object({
@@ -207,32 +210,61 @@ function pathsFor(cwd: string): { docs: string; meta: string; file: string } {
   return { docs, meta, file: path.join(meta, "repositories.yaml") };
 }
 
-function assertUnlinkedPaths(cwd: string, requireFile: boolean): string {
+function notFound(file: string): RepositoriesError {
+  return new RepositoriesError("REPOSITORIES_NOT_FOUND", "仓库配置不存在：" + file);
+}
+
+function ioFailure(code: "READ_FAILED" | "WRITE_FAILED", action: string, file: string, error: unknown): RepositoriesError {
+  const reason = error instanceof Error ? error.message : String(error);
+  return new RepositoriesError(code, action + " " + file + "：" + reason, { cause: error });
+}
+
+/** Check the fixed configuration destination once before ordinary file IO. */
+function configurationFile(cwd: string, requireFile: boolean): string {
   const { docs, meta, file } = pathsFor(cwd);
-  try {
-    const docsStat = fs.lstatSync(docs);
-    const metaStat = fs.lstatSync(meta);
-    if (!docsStat.isDirectory() || docsStat.isSymbolicLink()) throw invalid(`project-docs 不是真实目录：${docs}`);
-    if (!metaStat.isDirectory() || metaStat.isSymbolicLink()) throw invalid(`.meta 不是真实目录：${meta}`);
-
-    const realDocs = fs.realpathSync(docs);
-    const realMeta = fs.realpathSync(meta);
-    if (path.dirname(realMeta) !== realDocs) throw invalid(`.meta 路径越界：${meta}`);
-
+  for (const [directory, label] of [[docs, "project-docs"], [meta, ".meta"]] as const) {
+    let stat: fs.Stats;
     try {
-      const fileStat = fs.lstatSync(file);
-      if (fileStat.isSymbolicLink() || !fileStat.isFile()) throw invalid(`repositories.yaml 不是普通文件：${file}`);
-      const realFile = fs.realpathSync(file);
-      if (path.dirname(realFile) !== realMeta) throw invalid(`repositories.yaml 路径越界：${file}`);
+      stat = fs.lstatSync(directory);
     } catch (error) {
-      if (!isEnoent(error)) throw error;
-      if (requireFile) throw new RepositoriesError("REPOSITORIES_NOT_FOUND", `仓库配置不存在：${file}`);
+      if (isEnoent(error)) {
+        if (requireFile && directory === meta) throw notFound(file);
+        throw invalid(label + " 目录不存在：" + directory, error);
+      }
+      throw ioFailure("READ_FAILED", "无法读取目录", directory, error);
     }
-    return file;
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw invalid(label + " 必须是真实目录：" + directory);
+    }
+  }
+
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw invalid("repositories.yaml 必须是普通文件：" + file);
   } catch (error) {
-    if (error instanceof RepositoriesError) throw error;
-    if (isEnoent(error)) throw invalid(`仓库配置目录不存在：${meta}`, error);
-    throw invalid(`无法安全访问仓库配置路径：${file}`, error);
+    if (!isEnoent(error)) {
+      if (error instanceof RepositoriesError) throw error;
+      throw ioFailure("READ_FAILED", "无法读取仓库配置", file, error);
+    }
+    if (requireFile) throw notFound(file);
+  }
+  return file;
+}
+
+function validateStoredReference(reference: RepositoryReference, field: string, file: string): void {
+  try {
+    validateRepositoryUrl(reference.url);
+  } catch (error) {
+    if (!(error instanceof RepositoriesError)) throw error;
+    throw invalid(file + " 字段 " + field + ".url：" + error.message);
+  }
+  if (reference.branch !== undefined) {
+    try {
+      validateBranchName(reference.branch);
+    } catch (error) {
+      if (!(error instanceof RepositoriesError)) throw error;
+      throw invalid(file + " 字段 " + field + ".branch：" + error.message);
+    }
   }
 }
 
@@ -240,28 +272,53 @@ function parseRepositories(file: string): RepositoriesConfig {
   let raw: unknown;
   try {
     raw = loadYaml(file);
-    return repositoriesSchema.parse(raw) as RepositoriesConfig;
   } catch (error) {
-    if (error instanceof RepositoriesError) throw error;
-    // YAML/parser diagnostics can echo source snippets. Keep the public error
-    // useful without reflecting rejected repository values or credentials.
-    throw invalid(`${file} 内容无效`);
+    if (isEnoent(error)) throw notFound(file);
+    if (error instanceof YamlIoError) {
+      // Parser messages may contain rejected URL values or credentials.
+      const line = /:(\d+)\):/.exec(error.message)?.[1];
+      throw invalid(file + (line === undefined ? "" : ":" + line) + " YAML 解析失败（" + error.code + "）");
+    }
+    throw ioFailure("READ_FAILED", "无法读取仓库配置", file, error);
   }
+
+  let repositories: RepositoriesConfig;
+  try {
+    repositories = repositoriesSchema.parse(raw) as RepositoriesConfig;
+  } catch (error) {
+    if (!(error instanceof z.ZodError)) throw error;
+    const issue = error.issues[0];
+    const field = issue?.path.join(".") || "(root)";
+    throw invalid(file + " 字段 " + field + " 结构无效（" + (issue?.code ?? "SCHEMA_VALIDATION_ERROR") + "）");
+  }
+  validateStoredReference(repositories.host, "host", file);
+  validateStoredReference(repositories.docs, "docs", file);
+  return repositories;
 }
 
-export function readRepositories(cwd: string): RepositoriesResult {
-  const file = assertUnlinkedPaths(cwd, true);
+function legacyReadRepositories(cwd: string): RepositoriesResult {
+  const file = configurationFile(cwd, true);
   return { path: file, repositories: parseRepositories(file) };
 }
 
-export function writeRepositories(cwd: string, input: SetRepositoriesInput): RepositoriesResult {
-  if (input === null || typeof input !== "object" || Array.isArray(input)) throw invalid("写入参数必须是对象");
-  const keys = Object.keys(input as object);
-  const allowed = new Set(["hostUrl", "docsUrl", "hostBranch", "docsBranch"]);
-  if (keys.some((key) => !allowed.has(key))) throw invalid("写入参数包含未知字段");
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
-  // Construct and fully validate before any filesystem mutation.
-  const candidate: RepositoriesConfig = {
+function hasOnlyRequiredFields(value: unknown, keys: readonly string[]): boolean {
+  return isRecord(value) && Object.keys(value).length === keys.length &&
+    keys.every((key) => Object.hasOwn(value, key));
+}
+
+function repositoryCandidate(input: SetRepositoriesInput): RepositoriesConfig {
+  if (!isRecord(input)) throw new RepositoriesError("USAGE_ERROR", "仓库配置写入参数必须是对象");
+  const allowed = ["hostUrl", "docsUrl", "hostBranch", "docsBranch"];
+  if (Object.keys(input).some((key) => !allowed.includes(key))) {
+    throw new RepositoriesError("USAGE_ERROR", "仓库配置写入参数包含未知字段");
+  }
+
+  // Validate the complete replacement before any filesystem mutation.
+  return {
     schema_version: 1,
     host: {
       url: validateRepositoryUrl(input.hostUrl),
@@ -273,13 +330,86 @@ export function writeRepositories(cwd: string, input: SetRepositoriesInput): Rep
       path: "project-docs",
     },
   };
-  repositoriesSchema.parse(candidate);
+}
 
-  const file = assertUnlinkedPaths(cwd, false);
+function legacyWriteRepositories(cwd: string, input: SetRepositoriesInput): RepositoriesResult {
+  const candidate = repositoryCandidate(input);
+  const content = dumpModel(candidate);
+  const file = configurationFile(cwd, false);
   try {
-    atomicWriteText(file, dumpModel(candidate));
+    atomicWriteText(file, content);
   } catch (error) {
-    throw invalid(`无法写入 ${file}：${error instanceof Error ? error.message : String(error)}`, error);
+    throw ioFailure("WRITE_FAILED", "无法写入仓库配置", file, error);
   }
   return { path: file, repositories: candidate };
+}
+
+function repositoryFailure(code: Protocol.ErrorCode, message: string): Protocol.Failure {
+  return {
+    ok: false,
+    code,
+    error: message,
+    details: { issues: [{ code, message, severity: "block" }], retryable: false, effect: "none" },
+  };
+}
+
+function checkedProject(value: Protocol.ProjectContext): Protocol.Result<Protocol.ProjectContext> {
+  if (!hasOnlyRequiredFields(value, ["cwd", "docsRoot", "metaRoot"]) ||
+    ![value.cwd, value.docsRoot, value.metaRoot].every((entry) => typeof entry === "string" && path.isAbsolute(entry))) {
+    return repositoryFailure("USAGE_ERROR", "仓库配置操作需要包含三个绝对路径的项目上下文");
+  }
+  try {
+    const root = resolveProjectRoot(value.cwd);
+    if (path.relative(root.docs, value.docsRoot) !== "" || path.relative(root.meta, value.metaRoot) !== "") {
+      return repositoryFailure("INVALID_PATH", "仓库配置项目上下文与固定目录布局不一致：" + root.cwd);
+    }
+    return { ok: true, data: { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta } };
+  } catch (error) {
+    return repositoryFailure("REPOSITORIES_INVALID", error instanceof Error ? error.message : "无法读取项目目录");
+  }
+}
+
+async function readForProject(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<RepositoriesResult> {
+  if (!hasOnlyRequiredFields(input, ["project"])) {
+    return repositoryFailure("USAGE_ERROR", "仓库配置读取参数只允许 project");
+  }
+  const project = checkedProject(input.project);
+  if (!project.ok) return project;
+  try {
+    return { ok: true, data: legacyReadRepositories(project.data.cwd) };
+  } catch (error) {
+    return repositoryFailure(
+      error instanceof RepositoriesError ? error.code : "READ_FAILED",
+      error instanceof Error ? error.message : "仓库配置读取失败",
+    );
+  }
+}
+
+async function writeForProject(input: { project: Protocol.ProjectContext; value: SetRepositoriesInput }): Protocol.AsyncResult<RepositoriesResult> {
+  if (!hasOnlyRequiredFields(input, ["project", "value"])) {
+    return repositoryFailure("USAGE_ERROR", "仓库配置写入参数只允许 project 和 value");
+  }
+  const project = checkedProject(input.project);
+  if (!project.ok) return project;
+  try {
+    return { ok: true, data: legacyWriteRepositories(project.data.cwd, input.value) };
+  } catch (error) {
+    return repositoryFailure(
+      error instanceof RepositoriesError ? error.code : "WRITE_FAILED",
+      error instanceof Error ? error.message : "仓库配置写入失败",
+    );
+  }
+}
+
+export function readRepositories(cwd: string): RepositoriesResult;
+export function readRepositories(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<RepositoriesResult>;
+export function readRepositories(input: string | { project: Protocol.ProjectContext }): RepositoriesResult | Protocol.AsyncResult<RepositoriesResult> {
+  return typeof input === "string" ? legacyReadRepositories(input) : readForProject(input);
+}
+
+export function writeRepositories(cwd: string, input: SetRepositoriesInput): RepositoriesResult;
+export function writeRepositories(input: { project: Protocol.ProjectContext; value: SetRepositoriesInput }): Protocol.AsyncResult<RepositoriesResult>;
+export function writeRepositories(input: string | { project: Protocol.ProjectContext; value: SetRepositoriesInput },
+  value?: SetRepositoriesInput): RepositoriesResult | Protocol.AsyncResult<RepositoriesResult> {
+  return typeof input === "string" ? legacyWriteRepositories(input, value!) : writeForProject(input);
 }

@@ -5,5 +5,7 @@ export {
   renderMarkdown,
   renderState,
   saveState,
+  saveStateView,
 } from "../state/state.js";
-export type { StateErrorCode, StatePanel } from "../state/state.js";
+export type { StateErrorCode, StatePanel, Rendered } from "../state/state.js";
+export type { State } from "../orchestration/session-context.js";

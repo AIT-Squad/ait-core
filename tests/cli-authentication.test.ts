@@ -63,7 +63,7 @@ afterEach(() => {
   restoreDescriptor(process.stderr, stderrTtyDescriptor);
 });
 
-describe("requestGitCredential", () => {
+describe("unit_cli_authentication", () => {
   it("asks for informed plaintext-store consent before username and hidden password", async () => {
     const order: string[] = [];
     confirmMock.mockImplementation(async () => {
@@ -208,5 +208,20 @@ describe("requestGitCredential", () => {
     await expect(requestGitCredential(credentialRequest())).rejects.toBe(failure);
     expect(inputMock).not.toHaveBeenCalled();
     expect(passwordMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("quality_cli_authentication_tests", () => {
+  it("observes default refusal and proves that the prompt fixture does not request or print secrets", async () => {
+    confirmMock.mockResolvedValue(false);
+    const result = await requestGitCredential(credentialRequest({ canStore: false }));
+    expect(result).toBeNull();
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(confirmMock.mock.calls[0]![0]).toMatchObject({ default: false });
+    expect(inputMock).not.toHaveBeenCalled();
+    expect(passwordMock).not.toHaveBeenCalled();
+    expect(stdoutWrite).not.toHaveBeenCalled();
+    expect(Object.getOwnPropertyDescriptor(process.stdin, "isTTY")?.configurable).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(process.stderr, "isTTY")?.configurable).toBe(true);
   });
 });

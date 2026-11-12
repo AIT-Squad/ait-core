@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { createSyncFn } from "synckit";
 import { executeGit, runGit, runGitSync } from "../src/git/runner.js";
 import type {
   CredentialHandler,
@@ -13,6 +14,8 @@ import type {
   GitCredentialHandler,
   GitCredentialRequest,
   GitCredentialResponse,
+  GitRequest,
+  GitResult,
   Purpose,
 } from "../src/git/types.js";
 
@@ -28,6 +31,7 @@ const isolatedEnvironmentKeys = [
   "GIT_TERMINAL_PROMPT",
   "GIT_ASKPASS",
   "SSH_ASKPASS",
+  "GIT_TEMPLATE_DIR",
 ] as const;
 
 let previousEnvironment = new Map<string, string | undefined>();
@@ -98,6 +102,19 @@ function writeGitAlias(repository: string, alias: string, script: string): void 
   const scriptName = "ait-" + alias + ".mjs";
   fs.writeFileSync(path.join(repository, scriptName), script, "utf8");
   nativeGit(repository, ["config", "alias." + alias, "!node ./" + scriptName]);
+}
+
+function makeGitTemplateFixture(): { template: string; marker: string } {
+  const root = makeTemporaryDirectory();
+  const template = path.join(root, "template with spaces 中文");
+  const marker = "ait-global-template.marker";
+  fs.mkdirSync(template);
+  fs.writeFileSync(path.join(template, marker), "controlled Git template\n", "utf8");
+  nativeGit(root, ["config", "--global", "init.templateDir", template]);
+  const control = makeTemporaryDirectory();
+  nativeGit(control, ["init", "--quiet"]);
+  expect(fs.readFileSync(path.join(control, ".git", marker), "utf8")).toBe("controlled Git template\n");
+  return { template, marker };
 }
 
 function compiledRunnerUrl(): string {
@@ -178,6 +195,7 @@ beforeEach(() => {
   process.env.GIT_TERMINAL_PROMPT = "0";
   process.env.GIT_ASKPASS = "";
   process.env.SSH_ASKPASS = "";
+  delete process.env.GIT_TEMPLATE_DIR;
 });
 
 afterEach(() => {
@@ -255,6 +273,148 @@ describe("quality_git_runner_tests", () => {
 });
 
 describe("unit_git_worker", () => {
+  it("initializes an actual empty-template repository without copying the configured global template", () => {
+    const { template, marker } = makeGitTemplateFixture();
+    const cwd = makeTemporaryDirectory();
+    const globalBefore = fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!);
+    const result = runGitSync(cwd, ["init", "--template=", "--initial-branch=ait-empty-template"], {
+      config: ["core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null")],
+      env: { GIT_TEMPLATE_DIR: template },
+    });
+
+    expect(result.status, result.stderr || result.error?.message).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(fs.lstatSync(path.join(cwd, ".git")).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(cwd, ".git", "HEAD"), "utf8")).toBe("ref: refs/heads/ait-empty-template\n");
+    expect(fs.existsSync(path.join(cwd, ".git", marker))).toBe(false);
+    expect(fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!)).toEqual(globalBefore);
+  });
+
+  it("clones a real local repository with an empty template and treats template-like operands after -- as paths", async () => {
+    const source = makeRepository();
+    const expectedCommit = nativeGit(source, ["rev-parse", "HEAD"]).trim();
+    const { template, marker } = makeGitTemplateFixture();
+    const parent = makeTemporaryDirectory();
+    const sourceName = "--template=source";
+    const targetName = "--template=target";
+    fs.renameSync(source, path.join(parent, sourceName));
+    const globalBefore = fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!);
+    const result = await runGit(parent, ["clone", "--no-recurse-submodules", "--template=", "--", sourceName, targetName], {
+      config: ["core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null")],
+      env: { GIT_TEMPLATE_DIR: template },
+    });
+    const target = path.join(parent, targetName);
+
+    expect(result.status, result.stderr || result.error?.message).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(nativeGit(target, ["rev-parse", "HEAD"]).trim()).toBe(expectedCommit);
+    expect(fs.lstatSync(path.join(target, ".git")).isDirectory()).toBe(true);
+    expect(fs.realpathSync(path.join(target, ".git"))).not.toBe(fs.realpathSync(path.join(parent, sourceName, ".git")));
+    expect(fs.readFileSync(path.join(target, "alpha.txt"), "utf8")).toBe("alpha\n");
+    expect(fs.existsSync(path.join(target, ".git", marker))).toBe(false);
+    expect(fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!)).toEqual(globalBefore);
+  });
+
+  it("removes GIT_TEMPLATE_DIR injection while retaining the independently configured global template", () => {
+    const { marker } = makeGitTemplateFixture();
+    const injected = path.join(makeTemporaryDirectory(), "injected-template");
+    fs.mkdirSync(injected);
+    fs.writeFileSync(path.join(injected, "ait-injected-template.marker"), "must not copy\n");
+    const cwd = makeTemporaryDirectory();
+    const result = runGitSync(cwd, ["init", "--quiet"], { env: { GIT_TEMPLATE_DIR: injected } });
+
+    expect(result.status, result.stderr || result.error?.message).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(fs.readFileSync(path.join(cwd, ".git", marker), "utf8")).toBe("controlled Git template\n");
+    expect(fs.existsSync(path.join(cwd, ".git", "ait-injected-template.marker"))).toBe(false);
+  });
+
+  const invalidTemplateRequests: Array<{ name: string; args: (template: string) => string[]; config?: (template: string) => string[] }> = [
+    { name: "nonempty long template", args: (template) => ["init", "--template=" + template] },
+    { name: "separated template path", args: (template) => ["init", "--template", template] },
+    { name: "standalone templ abbreviation", args: (template) => ["init", "--templ=" + template] },
+    { name: "standalone temp abbreviation", args: (template) => ["init", "--temp=" + template] },
+    { name: "standalone t abbreviation", args: (template) => ["init", "--t=" + template] },
+    { name: "standalone separated abbreviation", args: (template) => ["init", "--temp", template] },
+    { name: "duplicate empty template", args: () => ["init", "--template=", "--template="] },
+    { name: "second nonempty template", args: (template) => ["init", "--template=", "--template=" + template] },
+    { name: "second templ abbreviation", args: (template) => ["init", "--template=", "--templ=" + template] },
+    { name: "second temp abbreviation", args: (template) => ["init", "--template=", "--temp=" + template] },
+    { name: "second t abbreviation", args: (template) => ["init", "--template=", "--t=" + template] },
+    { name: "separated abbreviated template", args: (template) => ["init", "--template=", "--temp", template] },
+    { name: "other subcommand", args: () => ["status", "--template="] },
+    { name: "explicit init template config", args: () => ["init", "--template="], config: (template) => ["init.templateDir=" + template] },
+    { name: "other explicit template config", args: () => ["init", "--template="], config: (template) => ["core.templateDir=" + template] },
+    { name: "separated -c template config", args: (template) => ["init", "--template=", "-c", "init.templateDir=" + template] },
+    { name: "attached -c template config", args: (template) => ["init", "--template=", "-cinit.templateDir=" + template] },
+    { name: "attached config template", args: (template) => ["init", "--template=", "--config=init.templateDir=" + template] },
+    { name: "config-env template", args: () => ["init", "--template=", "--config-env=init.templateDir=AIT_TEMPLATE_FIXTURE"] },
+  ];
+
+  it.each(invalidTemplateRequests)("rejects $name before creating a repository or copying a template", ({ args, config }) => {
+    const { template, marker } = makeGitTemplateFixture();
+    const cwd = makeTemporaryDirectory();
+    const globalBefore = fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!);
+    const result = runGitSync(cwd, args(template), config === undefined ? {} : { config: config(template) });
+
+    expect(result.status).not.toBe(0);
+    expect(result.error?.message).toMatch(/template|allowUnsafeTemplateDir/i);
+    expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
+    expect(fs.existsSync(path.join(cwd, marker))).toBe(false);
+    expect(fs.readdirSync(cwd)).toEqual([]);
+    expect(fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!)).toEqual(globalBefore);
+  });
+
+  it("rejects a nonempty clone template before cloning the local source", async () => {
+    const source = makeRepository();
+    const { template } = makeGitTemplateFixture();
+    const parent = makeTemporaryDirectory();
+    const target = path.join(parent, "blocked-clone");
+    const result = await runGit(parent, ["clone", "--template=" + template, "--", source, target]);
+
+    expect(result.status).not.toBe(0);
+    expect(result.error?.message).toMatch(/template|allowUnsafeTemplateDir/i);
+    expect(fs.existsSync(target)).toBe(false);
+    expect(nativeGit(source, ["rev-parse", "--is-inside-work-tree"]).trim()).toBe("true");
+  });
+
+  it("does not use the empty-template opt-in to permit an arbitrary credential helper", () => {
+    const cwd = makeTemporaryDirectory();
+    const result = runGitSync(cwd, ["init", "--template="], {
+      config: ["credential.helper=!echo must-not-be-enabled"],
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.error?.message).toMatch(/credential|helper/i);
+    expect(fs.readdirSync(cwd)).toEqual([]);
+  });
+
+  it("supports a normal long temporary path for Git initialization and commit without persisting core.longpaths", () => {
+    const root = makeTemporaryDirectory();
+    let cwd = path.join(root, "normal-long-path");
+    while (cwd.length < 240) cwd = path.join(cwd, "x".repeat(Math.min(32, Math.max(1, 240 - cwd.length - 1))));
+    fs.mkdirSync(cwd, { recursive: true });
+    const globalBefore = fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!);
+    const hooks = "core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null");
+    const initialized = runGitSync(cwd, ["init", "--template=", "--initial-branch=ait-long-path"], {
+      config: ["core.longpaths=false", hooks],
+    });
+    expect(initialized.status, initialized.stderr || initialized.error?.message).toBe(0);
+    expect(initialized.error).toBeUndefined();
+    expect(fs.readFileSync(path.join(cwd, ".git", "HEAD"), "utf8")).toBe("ref: refs/heads/ait-long-path\n");
+
+    const committed = runGitSync(cwd, ["commit", "--allow-empty", "--no-gpg-sign", "-m", "long path fixture"], {
+      config: ["user.name=AIT Test", "user.email=ait@example.invalid", hooks],
+    });
+    expect(committed.status, committed.stderr || committed.error?.message).toBe(0);
+    expect(committed.error).toBeUndefined();
+    expect(nativeGit(cwd, ["-c", "core.longpaths=true", "rev-parse", "HEAD"]).trim()).toMatch(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+    const persisted = nativeGitResult(cwd, ["-c", "core.longpaths=true", "config", "--local", "--get", "core.longpaths"]);
+    expect(persisted.status).toBe(1);
+    expect(persisted.stdout).toBe("");
+    expect(fs.readFileSync(process.env.GIT_CONFIG_GLOBAL!)).toEqual(globalBefore);
+  });
+
   it("preserves raw NUL-delimited and newline output", () => {
     const repository = makeRepository();
     fs.writeFileSync(path.join(repository, "space 中文.txt"), "content\n", "utf8");
@@ -756,4 +916,156 @@ describe("unit_git_types", () => {
       void invalidPurpose;
     }
   });
+});
+
+function repositoryWitness(repository: string) {
+  return {
+    head: nativeGit(repository, ["rev-parse", "HEAD"]),
+    index: fs.readFileSync(path.join(repository, ".git", "index")),
+    alpha: fs.readFileSync(path.join(repository, "alpha.txt")),
+  };
+}
+
+function workerBridge(): (request: GitRequest) => GitResult {
+  const worker = new URL(
+    import.meta.url.endsWith(".ts") ? "../dist/src/git/worker.js" : "../src/git/worker.js",
+    import.meta.url,
+  );
+  return createSyncFn<(request: GitRequest) => Promise<GitResult>>(worker, {
+    execArgv: [],
+    globalShims: [],
+  });
+}
+
+describe("unit_git_worker", () => {
+  it("keeps real quiet nonzero and stderr-producing Git exits authoritative with exact raw output", async () => {
+    const repository = makeRepository();
+    const before = repositoryWitness(repository);
+    for (const args of [
+      ["show-ref", "--verify", "--quiet", "refs/heads/missing"],
+      ["rev-parse", "--verify", "missing-actual-ref"],
+    ]) {
+      const expected = nativeGitResult(repository, args);
+      expect(expected.status).not.toBe(0);
+
+      const actual = await runGit(repository, args);
+
+      expect(actual).toEqual({
+        status: expected.status,
+        signal: null,
+        stdout: expected.stdout,
+        stderr: expected.stderr,
+      });
+    }
+    expect(repositoryWitness(repository)).toEqual(before);
+  });
+
+  it("preserves actual exit 32 and NUL output through the ordinary runner", async () => {
+    const repository = makeRepository();
+    writeGitAlias(
+      repository,
+      "exit-thirty-two",
+      "process.stdout.write('actual\\0output\\n');process.exit(32);\n",
+    );
+
+    const result = await runGit(repository, ["exit-thirty-two"]);
+
+    expect(result).toEqual({
+      status: 32,
+      signal: null,
+      stdout: "actual\0output\n",
+      stderr: "",
+    });
+    expect(runGitSync(repository, ["status", "--porcelain"]).status).toBe(0);
+  });
+
+  it("fetches from an actual local remote using the original business argv and preserves selected commit", async () => {
+    const remote = makeRepository();
+    const repository = makeRepository();
+    const expected = nativeGit(remote, ["rev-parse", "HEAD"]).trim();
+    nativeGit(repository, ["remote", "add", "origin", remote]);
+    const before = repositoryWitness(repository);
+    const args = ["fetch", "--no-recurse-submodules", "origin", "refs/heads/*:refs/remotes/origin/*", "--tags"];
+
+    const result = await runGit(repository, args, {
+      remote: { url: remote, operation: "read" },
+    });
+
+    expect(result.status, result.stderr || result.error?.message).toBe(0);
+    expect(result.signal).toBeNull();
+    expect(result.error).toBeUndefined();
+    expect(nativeGit(repository, ["rev-parse", "FETCH_HEAD"]).trim()).toBe(expected);
+    expect(repositoryWitness(repository)).toEqual(before);
+  });
+
+  it("preserves actual SDK argv rejection without manufacturing a successful Git exit", async () => {
+    const cwd = makeTemporaryDirectory();
+    const { simpleGit, GitPluginError } = await import("simple-git");
+    let sdkStatus: number | null = null;
+    let sdkSpawns = 0;
+    let sdkErrors = 0;
+    const config = ["credential.helper=!echo must-not-execute"];
+    const control = simpleGit({
+      baseDir: cwd,
+      config,
+      unsafe: { allowUnsafeTemplateDir: true },
+      errors(error, result) {
+        sdkErrors += 1;
+        sdkStatus = result.exitCode;
+        return error;
+      },
+    });
+    control.outputHandler(() => { sdkSpawns += 1; });
+
+    await expect(control.raw(["init", "--template="])).rejects.toBeInstanceOf(GitPluginError);
+    expect(sdkErrors).toBe(0);
+    expect(sdkStatus).toBeNull();
+    expect(sdkSpawns).toBe(0);
+    expect(fs.readdirSync(cwd)).toEqual([]);
+
+    const result = runGitSync(cwd, ["init", "--template="], { config });
+
+    expect(result.status).toBeNull();
+    expect(result.signal).toBeNull();
+    expect(result.error?.message).toMatch(/credential|helper/i);
+    expect(fs.readdirSync(cwd)).toEqual([]);
+  });
+
+  it("returns actual ordinary Git DTOs through the real synchronous bridge", () => {
+    const repository = makeRepository();
+    const request: GitRequest = {
+      cwd: repository,
+      args: ["ls-files", "-z"],
+      options: { env: { ...process.env } },
+    };
+    expect(structuredClone(request)).toEqual(request);
+
+    const result = workerBridge()(request);
+
+    expect(result).toEqual({
+      status: 0,
+      signal: null,
+      stdout: "alpha.txt\0",
+      stderr: "",
+    });
+  });
+
+  if (process.platform !== "win32") {
+    it("preserves the actual POSIX Git termination result with an unavailable SDK signal", async () => {
+      const repository = makeRepository();
+      fs.writeFileSync(path.join(repository, "ait-native-signal.mjs"), [
+        "process.kill(process.ppid, 'SIGTERM');",
+        "setTimeout(() => process.exit(0), 100);",
+      ].join("\n"));
+      nativeGit(repository, ["config", "alias.native-signal", "!exec node ./ait-native-signal.mjs"]);
+      const before = repositoryWitness(repository);
+
+      const result = await runGit(repository, ["native-signal"]);
+
+      expect(result.status).toBeNull();
+      // simple-git's public task result does not expose the terminating signal.
+      expect(result.signal).toBeNull();
+      expect(repositoryWitness(repository)).toEqual(before);
+    }, 15_000);
+  }
 });

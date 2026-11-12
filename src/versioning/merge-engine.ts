@@ -1,65 +1,401 @@
 /**
- * [TDD]-merge_engine — reconciliation plan 的原子执行与失败字节级回退。
+ * [TDD]-merge_engine — confirmed specification promotion and repository binding.
  *
- * merge 是版本的唯一落盘点：不重新解释 plan（confirm 的判定即最终判定；
- * 用 `buildReconciliation`/`inputFingerprint` 重算仅为过期校验，执行只依据
- * 版本元数据的 `confirmed_plan.operations`），不触碰宿主仓代码（宿主提交在
- * confirm 完成，`code_base`/`code_result` 保留 confirm 绑定值）。
- *
- * 边界（硬约束）：
- * - 执行前对 docs 与 .meta 做完整字节级快照；执行阶段（applyPlan → 基线重建 →
- *   specgraph sync/mergeIntoBaseline → 元数据与版本索引 → docs 提交 → 绑定提交 →
- *   tag）任一步异常 → 字节级恢复 → MERGE_ROLLBACK（可安全重试）；
- * - 指纹校验与 plan 比对在快照与任何写入之前：不符即 CONFIRMATION_STALE，零落盘；
- *   `confirmed_plan` 为 null 即 CONFIRMATION_REQUIRED，同样零落盘；
- * - tag 创建失败不阻断（可回滚性由绑定字段 SHA 兜底），创建成功必须验证存在；
- * - docs 仓非 git：提交与 tag 跳过，commit=null、git=unavailable，不报错；
- * - 宿主仓非 git：code_base/code_result 不写入，merge 其余语义不受影响；
- * - 合入后版本工作区、版本索引、版本图**保留**（与 Python 一致，供历史查询）；
- *   只改写本版本的版本元数据与版本索引 status，不触碰其它版本的任何 .meta 文件。
- *
- * 持久化形态（v0.5 对齐 Python 版 ait）：
- * - 确认计划存于版本元数据 `confirmed_plan`（ReconciliationPlanSchema），
- *   不再有 `.meta/plan-<v>.yaml` 这类独立计划文件；
- * - 版本索引无 chunk `hash` 字段（索引不存内容哈希）；
- * - 变更记录 `chg-NNN.yaml` 由 version_manager 的 commit 产出，merge 不写；
- * - 版本锚点 tag：`refs/tags/ait/<v>`。
- *
- * 本模块 import 零副作用；一切 IO 只发生在函数调用内。
+ * Final confirmation and promotion share the same business reconciliation.
+ * Merge checks that confirmation at entry, writes only its finite participants,
+ * then asks repository-history to commit D and create the tag recorded inside D.
+ * Original file bytes live only in this call; merged history is never rewritten.
  */
 
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 import type { ProjectRoot } from "../foundation/root.js";
-import { atomicWriteText, ensureWithin } from "../foundation/io.js";
-import { loadModel, saveModel } from "../foundation/yaml.js";
+import { atomicWriteText, commitWriteSet, ensureWithin, normalizePath, readBytes } from "../foundation/io.js";
+import { decodeRecord, dumpModel, loadModel, saveModel } from "../foundation/yaml.js";
+import type * as Foundation from "../foundation/types.js";
+import type * as Protocol from "../protocol/types.js";
 import { runGitSync } from "../git/runner.js";
-import type { GitResult } from "../git/types.js";
 import { parseText, type ParsedFile } from "../doc-model/chunk-parser.js";
 import {
-  VersionMetaSchema,
-  type GenerationVerification,
-  type ReconciliationOperation,
-  type ReconciliationPlan,
-  type RevertAnchor,
-  type VersionMeta,
+  VersionMetaSchema, SpecEvolutionVersionMetaSchema,
+  type GenerationVerification, type ReconciliationOperation, type ReconciliationPlan,
+  type SpecEvolutionVersionMeta, type VersionMeta,
 } from "../doc-model/schemas.js";
 import { IndexManager } from "../indexing/index-manager.js";
-import { SpecGraphStore } from "../specgraph/graph-model.js";
+import { makeUri, specType, SpecGraphStore } from "../specgraph/graph-model.js";
 import { evaluateGovernance, type GovernanceFinding } from "../new-model/governance.js";
-import { verifyGenerationReceipts } from "../orchestration/generation-receipts.js";
+import { readVersionArtifacts, verifyGenerationReceipts } from "../orchestration/generation-receipts.js";
 import {
-  assertSpecIntegrity,
-  buildReconciliation,
-  inputFingerprint,
-  type ConflictPolicy,
+  assertSpecIntegrity, buildReconciliation, inputFingerprint,
+  readFinalConfirmation, evaluateFinalVersion, versionMetadataLayout,
+  type FinalVersionEvaluation, type ConflictPolicy,
 } from "./version-manager.js";
+import { proposePromotion } from "../specgraph/model.js";
+import * as RepositoryHistory from "../init/repository-history.js";
+import { applyFileSets } from "../transactions/mutations.js";
+import * as Registry from "../evidence/registry.js";
 
-// ---------------------------------------------------------------------------
-// 公开类型与错误
-// ---------------------------------------------------------------------------
+export interface Merged {
+  version: Protocol.VersionId;
+  merged: true;
+  revision: Protocol.Sha256;
+  binding: RepositoryHistory.Binding;
+  mergedChunks: Protocol.ChunkId[];
+}
 
+const MERGE_VERSION = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+
+function mergeSuccess<T>(data: T): Protocol.Result<T> { return { ok: true, data }; }
+
+function mergeFailure(code: Protocol.ErrorCode, error: string, options: {
+  effect?: "none" | "rolled-back" | "partial";
+  issues?: Protocol.Issue[];
+} = {}): Protocol.Failure {
+  return { ok: false, code, error, details: {
+    effect: options.effect ?? "none",
+    retryable: options.effect === "rolled-back" || code === "STALE_INPUT",
+    issues: options.issues ?? [{ code, message: error, severity: "block" }],
+  } };
+}
+
+function staleMergeConfirmation(reason: Protocol.Failure): Protocol.Failure {
+  const invalidated: Protocol.ErrorCode[] = [
+    "SPEC_INVALID", "TARGET_NOT_UNIQUE", "DEPENDENCY_INVALID", "IMPACT_UNRESOLVED",
+    "INTERFACE_MISSING", "INTERFACE_REVIEW_REQUIRED", "INTERFACE_REVIEW_INVALID",
+    "INTERFACE_REVIEW_STALE", "INTERFACE_REVIEW_BLOCKED", "GENERATION_INVALID",
+    "ACCEPTANCE_FAILED", "ACCEPTANCE_PLAN_REQUIRED", "ACCEPTANCE_PLAN_STALE",
+    "MIGRATION_INCOMPLETE", "TDD_NOT_CONFIRMED",
+  ];
+  return invalidated.includes(reason.code) ? mergeFailure("CONFIRMATION_STALE",
+    "Final confirmation is no longer valid: " + reason.error,
+    reason.details?.issues === undefined ? {} : { issues: reason.details.issues }) : reason;
+}
+
+function exactMergeRecord(value: unknown, keys: readonly string[]): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const actual = Reflect.ownKeys(descriptors);
+  return actual.length === keys.length && actual.every((key) =>
+    typeof key === "string" && keys.includes(key) && descriptors[key]!.enumerable &&
+    "value" in descriptors[key]!);
+}
+
+function mergeCanonical(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(mergeCanonical).join(",") + "]";
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return "{" + Object.keys(record).sort().map((key) =>
+      JSON.stringify(key) + ":" + mergeCanonical(record[key])).join(",") + "}";
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function mergeHash(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function mergePathIdentity(value: string): string {
+  const normalized = path.resolve(value);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function mergeProject(value: Protocol.ProjectContext): Protocol.Result<Protocol.ProjectContext> {
+  if (!exactMergeRecord(value, ["cwd", "docsRoot", "metaRoot"]) ||
+      ![value.cwd, value.docsRoot, value.metaRoot].every((entry) =>
+        typeof entry === "string" && path.isAbsolute(entry) && !entry.includes("\0"))) {
+    return mergeFailure("USAGE_ERROR", "merge requires a canonical absolute project context");
+  }
+  const project = { cwd: path.resolve(value.cwd), docsRoot: path.resolve(value.docsRoot), metaRoot: path.resolve(value.metaRoot) };
+  return mergePathIdentity(project.docsRoot) === mergePathIdentity(path.join(project.cwd, "project-docs", "docs")) &&
+    mergePathIdentity(project.metaRoot) === mergePathIdentity(path.join(project.cwd, "project-docs", ".meta"))
+    ? mergeSuccess(project) : mergeFailure("INVALID_PATH", "merge project does not identify the fixed project-docs layout");
+}
+
+async function mergeMetadata(project: Protocol.ProjectContext, version: string):
+Protocol.AsyncResult<{ meta: SpecEvolutionVersionMeta; sha256: string; projectPath: string; docsPath: string }> {
+  const layout = versionMetadataLayout({ version });
+  if (!layout.ok) return layout;
+  const state = await readBytes({ scope: { root: project.cwd }, path: layout.data.projectPath });
+  if (!state.ok) return state;
+  if (state.data.state === "absent") return mergeFailure("VERSION_NOT_FOUND", "merge metadata is missing");
+  if (state.data.state === "unreadable") return mergeFailure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
+  const decoded = decodeRecord({ format: "yaml", bytes: state.data.bytes });
+  if (!decoded.ok) return decoded;
+  const parsed = SpecEvolutionVersionMetaSchema.safeParse(decoded.data.value);
+  if (!parsed.success || parsed.data.version !== version || parsed.data.lifecycle?.protocol !== "spec-lifecycle/2") {
+    return mergeFailure("SOURCE_INVALID", "merge metadata is not a current spec-evolution version");
+  }
+  return mergeSuccess({ meta: parsed.data, sha256: state.data.sha256, ...layout.data });
+}
+
+/** One repository-boundary check; execution does not repeatedly inspect Git. */
+function verifyMergeCodeBinding(project: Protocol.ProjectContext, expected: string | null): Protocol.Result<null> {
+  const top = runGitSync(project.cwd, ["rev-parse", "--show-toplevel"]);
+  if (top.error !== undefined) return mergeFailure("GIT_FAILED", top.error.message);
+  if (expected === null) {
+    if (top.status === 0) return mergeFailure("CONFIRMATION_STALE", "non-Git confirmation now has a Git host");
+    return /not a git repository/i.test(top.stderr) ? mergeSuccess(null) :
+      mergeFailure("GIT_FAILED", "cannot determine the confirmed non-Git host state");
+  }
+  if (top.status !== 0 || mergePathIdentity(top.stdout.trim()) !== mergePathIdentity(project.cwd)) {
+    return mergeFailure("CONFIRMATION_STALE", "confirmed host repository is unavailable or has another root");
+  }
+  const head = runGitSync(project.cwd, ["rev-parse", "HEAD"]);
+  if (head.error !== undefined) return mergeFailure("GIT_FAILED", head.error.message);
+  return head.status === 0 && head.stdout.trim() === expected ? mergeSuccess(null) :
+    mergeFailure("CONFIRMATION_STALE", "host HEAD no longer equals the confirmed code commit");
+}
+
+interface MergeFiles {
+  entries: {
+    path: string;
+    state: { state: "absent" } | { state: "loaded"; bytes: Uint8Array; sha256: string; mode: number };
+  }[];
+  directories: string[];
+}
+
+/** Retain only files this merge will write, in memory for this invocation. */
+async function captureMergeFiles(project: Protocol.ProjectContext, paths: string[]): Protocol.AsyncResult<MergeFiles> {
+  const entries: MergeFiles["entries"] = [];
+  const directories = new Set<string>();
+  for (const relative of [...new Set(paths)].sort()) {
+    const normalized = normalizePath({ scope: { root: project.cwd }, path: relative });
+    if (!normalized.ok) return normalized;
+    if (!normalized.data.relative.startsWith("project-docs/") || normalized.data.relative !== relative) {
+      return mergeFailure("INVALID_PATH", "merge participant is outside its document repository: " + relative);
+    }
+    const state = await readBytes({ scope: { root: project.cwd }, path: relative });
+    if (!state.ok) return state;
+    if (state.data.state === "unreadable") return mergeFailure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
+    entries.push({ path: relative, state: state.data.state === "absent" ? { state: "absent" } : {
+      state: "loaded", bytes: new Uint8Array(state.data.bytes), sha256: state.data.sha256,
+      mode: (await fs.promises.stat(normalized.data.absolute)).mode & 0o777,
+    } });
+    let directory = path.dirname(normalized.data.absolute);
+    while (mergePathIdentity(directory) !== mergePathIdentity(project.cwd)) {
+      try {
+        const stat = await fs.promises.lstat(directory);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) return mergeFailure("INVALID_PATH", "merge participant has a non-directory ancestor");
+        break;
+      } catch (error) {
+        if (!isEnoent(error)) throw error;
+        directories.add(directory);
+        directory = path.dirname(directory);
+      }
+    }
+  }
+  return mergeSuccess({ entries, directories: [...directories].sort((a, b) => b.length - a.length) });
+}
+
+/** Best effort is confined to participants already changed by this call. */
+async function restoreMergeFiles(project: Protocol.ProjectContext, saved: MergeFiles,
+  reason: Protocol.Failure): Promise<Protocol.Failure> {
+  const issues: Protocol.Issue[] = [];
+  for (const entry of [...saved.entries].reverse()) {
+    try {
+      const current = await readBytes({ scope: { root: project.cwd }, path: entry.path });
+      if (!current.ok) { issues.push(...(current.details?.issues ?? [{ code: current.code, message: current.error, severity: "block" as const, file: entry.path }])); continue; }
+      if (current.data.state === "unreadable") { issues.push(current.data.issue); continue; }
+      const before: Foundation.Before = current.data.state === "absent" ? { state: "absent" } :
+        { state: "loaded", sha256: current.data.sha256 };
+      const change: Foundation.Write = entry.state.state === "absent"
+        ? { path: entry.path, before, action: "delete" }
+        : { path: entry.path, before, action: "write", bytes: entry.state.bytes, afterMode: entry.state.mode };
+      const restored = await commitWriteSet({ writeSet: { scope: { root: project.cwd }, changes: [change] } });
+      if (!restored.ok) issues.push(...(restored.details?.issues ?? [{
+        code: restored.code, message: restored.error, severity: "block" as const, file: entry.path,
+      }]));
+    } catch (error) {
+      issues.push({ code: "WRITE_FAILED", message: "Unable to restore merge participant: " + errorMessage(error),
+        severity: "block", file: entry.path });
+    }
+  }
+  for (const directory of saved.directories) {
+    try { await fs.promises.rmdir(directory); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(code ?? "")) issues.push({
+        code: "WRITE_FAILED", message: "Unable to remove an empty merge-created directory: " + errorMessage(error),
+        severity: "block", file: directory,
+      });
+    }
+  }
+  return mergeFailure(reason.code, reason.error, {
+    effect: issues.length > 0 || reason.details?.effect === "partial" ? "partial" : "rolled-back",
+    issues: [...(reason.details?.issues ?? [{ code: reason.code, message: reason.error, severity: "block" as const }]), ...issues],
+  });
+}
+
+/** Select normal version sources and evidence, never unrelated directory contents. */
+async function collectMergeSourcePaths(input: {
+  project: Protocol.ProjectContext; version: string; evaluation: FinalVersionEvaluation;
+  changes: Foundation.Write[];
+}): Protocol.AsyncResult<string[]> {
+  const paths = new Set<string>();
+  const add = (relative: string): Protocol.Result<null> => {
+    const normalized = normalizePath({ scope: { root: input.project.cwd }, path: relative });
+    if (!normalized.ok) return normalized;
+    if (normalized.data.relative !== relative || !relative.startsWith("project-docs/")) {
+      return mergeFailure("INVALID_PATH", "merge source is outside its finite document scope");
+    }
+    paths.add(relative);
+    return mergeSuccess(null);
+  };
+  for (const entry of [...input.evaluation.baseline.storage.entries, ...input.evaluation.snapshot.storage.entries]) {
+    const selected = add(entry.path); if (!selected.ok) return selected;
+  }
+  for (const change of input.changes) { const selected = add(change.path); if (!selected.ok) return selected; }
+  for (const relative of [
+    "project-docs/.meta/spec-confirmations/" + input.version + ".json",
+    "project-docs/.meta/spec-lifecycle/" + input.version + ".json",
+  ]) { const selected = add(relative); if (!selected.ok) return selected; }
+  for (const kind of ["review", "generation", "acceptance"] as const) {
+    const ledger = await Registry.readRecords({ project: input.project, version: input.version, kind });
+    if (!ledger.ok) return ledger;
+    const indexPath = "project-docs/.meta/evidence/" + input.version + "/" + kind + "/index.json";
+    if (ledger.data.index.path !== indexPath) return mergeFailure("SOURCE_INVALID", "evidence index belongs to another owner");
+    if (ledger.data.index.before.state === "absent") continue;
+    const index = add(indexPath); if (!index.ok) return index;
+    for (const [group, records] of [["records", ledger.data.records], ["invalidations", ledger.data.invalidations]] as const) {
+      for (const record of records) {
+        const selected = add(path.posix.dirname(indexPath) + "/" + group + "/" + mergeHash(record.id) + ".json");
+        if (!selected.ok) return selected;
+      }
+    }
+  }
+  for (const evidence of input.evaluation.acceptance.evidence) {
+    if (evidence.logRef === null) continue;
+    if (!path.isAbsolute(evidence.logRef) || evidence.logRef.includes("\0")) {
+      return mergeFailure("INVALID_PATH", "acceptance log must have an absolute owner-provided path");
+    }
+    const relative = path.relative(input.project.cwd, evidence.logRef).replace(/\\/g, "/");
+    if (!relative.startsWith("project-docs/.meta/acceptance/" + input.version + "/logs/")) {
+      return mergeFailure("SOURCE_INVALID", "acceptance log is outside its selected version");
+    }
+    const log = await readBytes({ scope: { root: input.project.cwd }, path: relative });
+    if (!log.ok) return log;
+    if (log.data.state === "unreadable") return mergeFailure("READ_FAILED", log.data.issue.message, { issues: [log.data.issue] });
+    if (log.data.state === "absent") return mergeFailure("SOURCE_MISSING", "required acceptance log is missing: " + relative);
+    const selected = add(relative); if (!selected.ok) return selected;
+  }
+  const originals = await readVersionArtifacts({ project: input.project, version: input.version });
+  if (!originals.ok) return originals;
+  const originalsRoot = "project-docs/.meta/generation/" + input.version;
+  const originalsIndex = await readBytes({ scope: { root: input.project.cwd }, path: originalsRoot + "/originals.json" });
+  if (!originalsIndex.ok) return originalsIndex;
+  if (originalsIndex.data.state === "unreadable") return mergeFailure("READ_FAILED", originalsIndex.data.issue.message, { issues: [originalsIndex.data.issue] });
+  if (originalsIndex.data.state === "loaded") {
+    const selected = add(originalsRoot + "/originals.json"); if (!selected.ok) return selected;
+  } else if (originals.data.entries.length > 0) return mergeFailure("SOURCE_MISSING", "selected artifact originals have no index");
+  for (const original of originals.data.entries) {
+    if (original.state === "absent") continue;
+    const relative = originalsRoot + "/" + original.bytesFile;
+    const state = await readBytes({ scope: { root: input.project.cwd }, path: relative });
+    if (!state.ok) return state;
+    if (state.data.state === "unreadable") return mergeFailure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
+    if (state.data.state === "absent" || state.data.sha256 !== original.sha256) {
+      return mergeFailure("SOURCE_INVALID", "selected artifact original bytes are missing or invalid: " + original.target);
+    }
+    const selected = add(relative); if (!selected.ok) return selected;
+  }
+  const sharedConfiguration = "project-docs/.meta/config.yaml";
+  const configuration = await readBytes({ scope: { root: input.project.cwd }, path: sharedConfiguration });
+  if (!configuration.ok) return configuration;
+  if (configuration.data.state === "unreadable") return mergeFailure("READ_FAILED", configuration.data.issue.message, { issues: [configuration.data.issue] });
+  if (configuration.data.state === "loaded") paths.add(sharedConfiguration);
+  return mergeSuccess([...paths].sort());
+}
+
+export async function mergeVersion(input: {
+  project: Protocol.ProjectContext; version: Protocol.VersionId; accepted: true; confirmationToken: string;
+}): Protocol.AsyncResult<Merged> {
+  let project: Protocol.ProjectContext | null = null;
+  let saved: MergeFiles | null = null;
+  let written = false;
+  try {
+    if (!exactMergeRecord(input, ["project", "version", "accepted", "confirmationToken"]) ||
+        input.accepted !== true || typeof input.version !== "string" || !MERGE_VERSION.test(input.version) ||
+        typeof input.confirmationToken !== "string" || input.confirmationToken.length === 0 ||
+        input.confirmationToken.includes("\0")) {
+      return mergeFailure("USAGE_ERROR", "mergeVersion requires accepted=true and only its declared fields");
+    }
+    const validated = mergeProject(input.project);
+    if (!validated.ok) return validated;
+    project = validated.data;
+    const version = input.version, confirmationToken = input.confirmationToken;
+    const metadata = await mergeMetadata(project, version);
+    if (!metadata.ok) return metadata;
+    if (metadata.data.meta.phase === "merged" || metadata.data.meta.merged_at !== null) {
+      return mergeFailure("PHASE_NOT_OPEN", "merged version history is read-only");
+    }
+    if (metadata.data.meta.phase !== "version-confirmed") return mergeFailure("CONFIRMATION_REQUIRED", "version has not been finally confirmed");
+    const confirmed = await readFinalConfirmation({ project, version });
+    if (!confirmed.ok) return staleMergeConfirmation(confirmed);
+    if (confirmed.data === null) return mergeFailure("CONFIRMATION_REQUIRED", "merge has no actual final confirmation");
+    if (confirmed.data.result.confirmationToken !== confirmationToken) return mergeFailure("CONFIRMATION_STALE", "confirmation token does not match the saved current result");
+    const evaluation = await evaluateFinalVersion({ project, version });
+    if (!evaluation.ok) return staleMergeConfirmation(evaluation);
+    if (evaluation.data.fingerprint !== confirmed.data.result.fingerprint ||
+        mergeCanonical(evaluation.data.confirmation) !== mergeCanonical(confirmed.data.confirmation) ||
+        mergeCanonical(evaluation.data.artifactPaths) !== mergeCanonical(confirmed.data.request.artifactPaths) ||
+        metadata.data.meta.lifecycle?.mutationRevision !== confirmed.data.request.source.mutationRevision ||
+        metadata.data.meta.code_result !== confirmed.data.result.binding.hostCommit ||
+        metadata.data.meta.revert_anchor?.docs_ref !== version) {
+      return mergeFailure("CONFIRMATION_STALE", "merge content, evidence, or binding differs from final confirmation");
+    }
+    const code = verifyMergeCodeBinding(project, confirmed.data.result.binding.hostCommit);
+    if (!code.ok) return code;
+    const proposal = proposePromotion({
+      baseline: evaluation.data.baseline, working: evaluation.data.snapshot,
+      validation: evaluation.data.validation, evidence: evaluation.data.evidence,
+      confirmed: confirmed.data.confirmation,
+    });
+    if (!proposal.ok) return proposal;
+    const nextMeta = SpecEvolutionVersionMetaSchema.safeParse({
+      ...metadata.data.meta, phase: "merged", merged_at: new Date().toISOString(),
+      snapshot: null, docs_commit: null, confirmed_plan: null,
+      code_result: confirmed.data.result.binding.hostCommit,
+      revert_anchor: { docs_ref: version, code_result: confirmed.data.result.binding.hostCommit },
+    });
+    if (!nextMeta.success) return mergeFailure("SOURCE_INVALID", "merged metadata does not match its current write schema");
+    const changes: Foundation.Write[] = [...proposal.data.writes.changes, {
+      path: metadata.data.projectPath, before: { state: "loaded", sha256: metadata.data.sha256 },
+      action: "write", bytes: new Uint8Array(Buffer.from(dumpModel(nextMeta.data), "utf8")),
+    }];
+    if (new Set(changes.map((change) => change.path)).size !== changes.length ||
+        mergePathIdentity(proposal.data.writes.scope.root) !== mergePathIdentity(project.cwd)) {
+      return mergeFailure("MUTATION_CONFLICT", "merge participants duplicate paths or use another project");
+    }
+    const sources = await collectMergeSourcePaths({ project, version, evaluation: evaluation.data, changes });
+    if (!sources.ok) return sources;
+    const originals = await captureMergeFiles(project, changes.map((change) => change.path));
+    if (!originals.ok) return originals;
+    saved = originals.data;
+    const applied = await applyFileSets({ fileSets: [{ scope: { root: project.cwd }, changes }] });
+    if (!applied.ok) return applied;
+    written = true;
+    const binding = await RepositoryHistory.commitSpecificationCheckpoint({
+      project, docsPaths: sources.data.map((entry) => entry.slice("project-docs/".length)),
+      binding: { hostCommit: confirmed.data.result.binding.hostCommit },
+      message: metadata.data.meta.title ?? "AIT " + version + " merge",
+      version, metadataPath: metadata.data.docsPath,
+    });
+    if (!binding.ok) return restoreMergeFiles(project, saved, binding);
+    written = false;
+    return mergeSuccess({
+      version, merged: true, revision: nextMeta.data.lifecycle!.mutationRevision,
+      binding: binding.data, mergedChunks: proposal.data.touched,
+    });
+  } catch (error) {
+    const reason = mergeFailure("INTERNAL_ERROR", "mergeVersion failed: " + errorMessage(error));
+    return written && project !== null && saved !== null ? restoreMergeFiles(project, saved, reason) : reason;
+  }
+}
+
+
+// Legacy public results retain their established envelope.
 export interface MergeResult {
   version: string;
   merged_chunks: string[];
@@ -79,125 +415,52 @@ export class MergeError extends Error {
     | "INVARIANT_VIOLATION"
     | "MERGE_ROLLBACK";
 
-  constructor(
-    code: MergeError["code"],
-    message: string,
-    options?: { cause?: unknown },
-  ) {
+  constructor(code: MergeError["code"], message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = "MergeError";
     this.code = code;
   }
 }
 
-// ---------------------------------------------------------------------------
-// 内部数据模型（不导出）
-// ---------------------------------------------------------------------------
-
-interface TreeSnapshotEntry {
-  /** 目标目录（docs / .meta）绝对路径。 */
-  target: string;
-  /** 快照副本路径；existed=false 时为 null（恢复时删除目标）。 */
-  copy: string | null;
-  existed: boolean;
+function isEnoent(error: unknown): boolean {
+  return error !== null && typeof error === "object" && (error as { code?: unknown }).code === "ENOENT";
 }
 
-interface TreeSnapshot {
-  tmpDir: string;
-  entries: TreeSnapshotEntry[];
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-// ---------------------------------------------------------------------------
-// 纯工具（不导出）
-// ---------------------------------------------------------------------------
-
-function isEnoent(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    (err as { code?: unknown }).code === "ENOENT"
-  );
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+function legacyMergePreflight<T>(work: () => T): T {
+  try { return work(); }
+  catch (error) {
+    if (error !== null && typeof error === "object" && "details" in error && error.details !== undefined) throw error;
+    const original = error instanceof Error ? error : new Error(errorMessage(error));
+    throw Object.assign(original, { details: {
+      effect: "none", retryable: false, issues: [],
+    } satisfies NonNullable<Protocol.Failure["details"]> });
+  }
 }
 
 function versionMetaPath(root: ProjectRoot, id: string): string {
-  return ensureWithin(root.root, path.join(root.meta, "versions", `${id}.yaml`));
+  return ensureWithin(root.root, path.join(root.meta, "versions", id + ".yaml"));
 }
 
 function loadVersionMeta(root: ProjectRoot, id: string): VersionMeta {
   return loadModel(versionMetaPath(root, id), VersionMetaSchema);
 }
 
-/** `refs/tags/ait/<v>` 锚点 ref 名。 */
-function anchorRef(id: string): string {
-  return `refs/tags/ait/${id}`;
-}
-
-/** 目标 docs 文件绝对路径（file 为 docs/ 下的 posix 相对路径，可含或不含 `.md`）。 */
 function docsFilePath(root: ProjectRoot, file: string): string {
-  return ensureWithin(root.docs, path.join(root.docs, `${file}.md`));
+  return ensureWithin(root.docs, path.join(root.docs, file + ".md"));
 }
 
-/** 计划文件存在性：以基线文件是否可解析为准（不存在即视为新建文件）。 */
 function readBaselineFile(root: ProjectRoot, file: string): ParsedFile | null {
-  const abs = docsFilePath(root, file);
   let text: string;
-  try {
-    text = fs.readFileSync(abs, "utf-8");
-  } catch (err) {
-    if (isEnoent(err)) return null;
-    throw err;
-  }
+  try { text = fs.readFileSync(docsFilePath(root, file), "utf8"); }
+  catch (error) { if (isEnoent(error)) return null; throw error; }
   return parseText(text, file);
 }
 
-// ---------------------------------------------------------------------------
-// 字节级快照 / 恢复（不导出）——原子性的核心
-// ---------------------------------------------------------------------------
 
-/**
- * 对给定目录做完整字节拷贝到临时区（os.tmpdir 下 mkdtemp）。
- * 目录不存在记录 existed=false（恢复时删除目标）。
- */
-function snapshotTree(dirs: string[]): TreeSnapshot {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-merge-"));
-  const entries: TreeSnapshotEntry[] = [];
-  for (const dir of dirs) {
-    const existed = fs.existsSync(dir);
-    let copy: string | null = null;
-    if (existed) {
-      copy = path.join(tmpDir, `snap-${entries.length}`);
-      fs.cpSync(dir, copy, { recursive: true });
-    }
-    entries.push({ target: dir, copy, existed });
-  }
-  return { tmpDir, entries };
-}
-
-/**
- * 字节级回退：清空目标目录现有内容（含执行期间新增文件），
- * 再从临时区完整拷回；快照时不存在的目录直接删除。
- */
-function restoreTree(snapshot: TreeSnapshot): void {
-  for (const entry of snapshot.entries) {
-    fs.rmSync(entry.target, { recursive: true, force: true });
-    if (entry.existed && entry.copy !== null) {
-      fs.cpSync(entry.copy, entry.target, { recursive: true });
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// applyPlan —— 逐文件逐 chunk 合并进 docs/（不导出）
-// ---------------------------------------------------------------------------
-
-/**
- * 合并后文件序列化："文件头 + chunk 内容以空行分隔 + 末尾换行"。
- * 与 Python `merge_engine._serialize` 同形：各部分 `rstrip` 后以空行连接、结尾补一个 `\n`。
- */
 function serializeFile(fileHeader: string, chunks: readonly string[]): string {
   const parts: string[] = [];
   const header = fileHeader.replace(/\s+$/, "");
@@ -394,158 +657,96 @@ function applyPlan(
   return operations.map((operation) => operation.chunk_id);
 }
 
-// ---------------------------------------------------------------------------
-// 基线索引 / 图 / 版本元数据 / 版本索引（不导出）
-// ---------------------------------------------------------------------------
 
-/** 基线索引重建 + 图 sync + 版本图并入基线图（委托 indexing / specgraph 既有能力）。 */
+
+/** Reuse legacy promotion, synchronizing only this version and the baseline. */
 function rebuildAndPromoteStores(root: ProjectRoot, id: string): void {
-  new IndexManager(root).rebuildBaseline();
+  const baselineIndex = new IndexManager(root).rebuildBaseline();
   const store = new SpecGraphStore(root);
-  store.sync();
+  const previous = store.load();
+  const existing = new Map(previous.specs.map((spec) => [spec.chunk_id, spec]));
+  const specs = baselineIndex.chunks.map((entry) => ({
+    uri: makeUri(entry.id, "baseline", entry.file), title: entry.heading,
+    type: specType(entry.id, entry.file), version: "baseline", chunk_id: entry.id,
+    file: entry.file, metadata: { ...(existing.get(entry.id)?.metadata ?? {}), ...entry.metadata },
+  }));
+  const uris = new Set(specs.map((spec) => spec.uri));
+  const explicit = new Set(["manual", "new-model-cli", "fsd-declaration"]);
+  store.save("baseline", {
+    version: previous.version, updated: previous.updated, specs,
+    edges: previous.edges.filter((edge) => explicit.has(String(edge.metadata["source"])) &&
+      uris.has(edge.src) && uris.has(edge.dst)),
+  });
+  store.syncVersion(id);
   store.mergeIntoBaseline(id);
 }
 
-/**
- * 本版本元数据置终态并落盘：`merged_at=now`、`phase=merged`、`snapshot=null`。
- * 不触碰其它版本的任何 .meta 文件。
- */
-function markVersionMerged(root: ProjectRoot, id: string): void {
-  const meta = loadVersionMeta(root, id);
-  meta.merged_at = new Date().toISOString();
-  meta.phase = "merged";
-  meta.snapshot = null;
-  saveModel(versionMetaPath(root, id), meta);
+function markVersionMerged(root: ProjectRoot, id: string, hostCommit: string | null): void {
+  const { recovery_journal: _historical, ...meta } = loadVersionMeta(root, id);
+  saveModel(versionMetaPath(root, id), {
+    ...meta, merged_at: new Date().toISOString(), phase: "merged", snapshot: null,
+    docs_commit: null, code_result: hostCommit,
+    revert_anchor: { docs_ref: id, code_result: hostCommit },
+  });
 }
 
-/** 版本索引 status=merged（已 merged 的索引只读，重复调用不写）。 */
 function markIndexMerged(root: ProjectRoot, id: string): void {
-  const index = new IndexManager(root);
-  const versionIndex = index.loadVersionIndex(id);
-  if (versionIndex.status === "merged") {
-    return;
+  const indexes = new IndexManager(root);
+  const index = indexes.loadVersionIndex(id);
+  if (index.status !== "merged") {
+    index.status = "merged";
+    indexes.saveVersionIndex(index);
   }
-  versionIndex.status = "merged";
-  index.saveVersionIndex(versionIndex);
 }
 
-/**
- * 绑定字段落盘：docs_commit（提交成功时）、code_base/code_result（宿主为 git 仓时取
- * HEAD，`code_result` 已有 confirm 绑定值则保留）、revert_anchor={docs_ref, code_result}。
- */
-function recordBindings(
-  root: ProjectRoot,
-  id: string,
-  mergeCommit: string | null,
-  hostHead: string | null,
-): void {
-  const meta = loadVersionMeta(root, id);
-  if (mergeCommit !== null) {
-    meta.docs_commit = mergeCommit;
+/** Legacy non-Git projects remain supported; actual Git errors are not absence. */
+function repositoryHead(directory: string): { available: boolean; head: string | null } {
+  const top = runGitSync(directory, ["rev-parse", "--show-toplevel"]);
+  if (top.error !== undefined) throw top.error;
+  if (top.status !== 0) {
+    if (/not a git repository/i.test(top.stderr)) return { available: false, head: null };
+    throw new Error(top.stderr.trim() || "Unable to inspect merge repository");
   }
-  if (hostHead !== null) {
-    meta.code_base = hostHead;
-    meta.code_result = meta.code_result ?? hostHead;
+  if (mergePathIdentity(top.stdout.trim()) !== mergePathIdentity(directory)) return { available: false, head: null };
+  const head = runGitSync(directory, ["rev-parse", "--verify", "HEAD"]);
+  if (head.error !== undefined) throw head.error;
+  if (head.status !== 0) {
+    if (/unknown revision|bad revision|needed a single revision|not a valid object/i.test(head.stderr)) return { available: true, head: null };
+    throw new Error(head.stderr.trim() || "Unable to read merge repository HEAD");
   }
-  const anchor: RevertAnchor = {
-    docs_ref: anchorRef(id),
-    code_result: meta.code_result ?? null,
+  return { available: true, head: head.stdout.trim() };
+}
+
+async function legacyMergeSources(root: ProjectRoot, id: string, meta: VersionMeta,
+  participants: string[]): Protocol.AsyncResult<string[]> {
+  const paths = new Set(participants);
+  const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
+  const addExisting = async (absolute: string): Protocol.AsyncResult<null> => {
+    const relative = path.relative(root.cwd, ensureWithin(root.root, absolute)).replace(/\\/g, "/");
+    const normalized = normalizePath({ scope: { root: root.cwd }, path: relative });
+    if (!normalized.ok) return normalized;
+    if (!relative.startsWith("project-docs/")) return mergeFailure("INVALID_PATH", "legacy merge source is outside project-docs");
+    const state = await readBytes({ scope: { root: project.cwd }, path: relative });
+    if (!state.ok) return state;
+    if (state.data.state === "unreadable") return mergeFailure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
+    if (state.data.state === "loaded") paths.add(relative);
+    return mergeSuccess(null);
   };
-  meta.revert_anchor = anchor;
-  saveModel(versionMetaPath(root, id), meta);
-}
-
-// ---------------------------------------------------------------------------
-// docs 仓 git（不导出）
-// ---------------------------------------------------------------------------
-
-class GitCommandError extends Error {
-  readonly status: number | null;
-  readonly signal: string | null;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly code: string | undefined;
-
-  constructor(args: readonly string[], result: GitResult) {
-    const detail =
-      result.stderr.trim() ||
-      result.error?.message ||
-      `git exited with status ${result.status ?? "unknown"}`;
-    super(`Command failed: git ${args.join(" ")}\n${detail}`, {
-      cause: result.error,
-    });
-    this.name = "GitCommandError";
-    this.status = result.status;
-    this.signal = result.signal;
-    this.stdout = result.stdout;
-    this.stderr = result.stderr;
-    this.code = result.error?.code;
+  const index = new IndexManager(root).loadVersionIndex(id);
+  for (const file of new Set(index.chunks.map((chunk) => chunk.file).filter((file): file is string => file !== null))) {
+    const selected = await addExisting(path.join(root.root, "versions", id, file.replace(/\.md$/, "") + ".md"));
+    if (!selected.ok) return selected;
   }
-}
-
-function git(cwd: string, args: string[]): string {
-  const result = runGitSync(cwd, args);
-  if (result.error !== undefined || result.status !== 0) {
-    throw new GitCommandError(args, result);
+  for (const change of meta.changes) {
+    if (!/^chg-[A-Za-z0-9_-]+$/.test(change)) return mergeFailure("SOURCE_INVALID", "legacy change record identity is invalid");
+    const selected = await addExisting(path.join(root.meta, "changes", change + ".yaml"));
+    if (!selected.ok) return selected;
   }
-  return result.stdout;
+  const configuration = await addExisting(path.join(root.meta, "config.yaml"));
+  return configuration.ok ? mergeSuccess([...paths].sort()) : configuration;
 }
 
-function gitTry(cwd: string, args: string[]): string | null {
-  try {
-    return git(cwd, args).trim();
-  } catch {
-    return null;
-  }
-}
 
-/** docs 仓是否可用（非 git 仓 → 提交/tag 步骤整体跳过）。 */
-function docsRepoAvailable(root: ProjectRoot): boolean {
-  return gitTry(root.root, ["rev-parse", "--is-inside-work-tree"]) === "true";
-}
-
-/**
- * docs 仓提交：`git add -A && commit`；无变化则不产生提交、沿用 HEAD 作为绑定点；
- * 提交步骤失败上抛（由调用方走字节级回退，不伪造成功）。
- */
-function commitDocs(root: ProjectRoot, message: string): string | null {
-  git(root.root, ["add", "-A"]);
-  if (git(root.root, ["status", "--porcelain"]).trim() !== "") {
-    git(root.root, ["commit", "-m", message]);
-  }
-  return gitTry(root.root, ["rev-parse", "HEAD"]);
-}
-
-/**
- * 创建锚点 tag 并验证存在（tag 创建失败不阻断：可回滚性由绑定字段 SHA 兜底）。
- * 已存在的同名 tag 不移动（`git tag` 非 -f），验证失败即 tag_created=false。
- */
-function createTag(root: ProjectRoot, ref: string, commit: string): boolean {
-  if (!docsRepoAvailable(root)) {
-    return false;
-  }
-  const name = ref.replace(/^refs\/tags\//, "");
-  try {
-    git(root.root, ["tag", name, commit]);
-  } catch {
-    return false;
-  }
-  return gitTry(root.root, ["rev-parse", "--verify", ref]) !== null;
-}
-
-/** 宿主仓 HEAD（非 git 仓/无提交 → null）。 */
-function hostHeadOrNull(root: ProjectRoot): string | null {
-  if (gitTry(root.cwd, ["rev-parse", "--is-inside-work-tree"]) !== "true") {
-    return null;
-  }
-  return gitTry(root.cwd, ["rev-parse", "HEAD"]);
-}
-
-// ---------------------------------------------------------------------------
-// 计划一致性（execution 只依据持久化计划）
-// ---------------------------------------------------------------------------
-
-/** operation 逐项全等（顺序敏感：plan 顺序即执行顺序）。 */
 function sameOperation(
   a: ReconciliationOperation,
   b: ReconciliationOperation,
@@ -591,7 +792,7 @@ function verifyMergeInputs(
     throw new MergeError(
       "CONFIRMATION_STALE",
       `确认计划已无法按 conflict_policy=${policy} 重算（${errorMessage(err)}）：` +
-        `confirm 之后版本索引/工作区或生成状态已变化；recovery：重新执行 version confirm，再重试 merge`,
+        `confirm 之后版本索引/工作区或生成状态已变化；重新执行 version confirm，再重试 merge`,
       { cause: err },
     );
   }
@@ -613,7 +814,7 @@ function verifyMergeInputs(
         : "计划操作与当前判定输入重算结果不全等";
     throw new MergeError(
       "CONFIRMATION_STALE",
-      `确认计划已过期：${reason}（conflict_policy=${policy}）；recovery：重新执行 version confirm，再重试 merge` +
+      `确认计划已过期：${reason}（conflict_policy=${policy}）；重新执行 version confirm，再重试 merge` +
         (governanceFailures === "" ? "" : `\n治理门禁失败：\n${governanceFailures}`),
     );
   }
@@ -636,144 +837,74 @@ function verifyMergeInputs(
   return { generation_receipts: generationReceipts, warnings: governance.warnings };
 }
 
-// ---------------------------------------------------------------------------
-// 公开入口
-// ---------------------------------------------------------------------------
 
-/**
- * reconciliation plan 的原子执行：
- * 校验版本元数据与 confirmed_plan（缺失 CONFIRMATION_REQUIRED；与当前判定输入
- * 不符 CONFIRMATION_STALE，均零落盘并附 recovery 指引：重新 confirm）→
- * 快照 docs 与 .meta（字节级）→ 按计划执行（chunk 级提升、基线索引重建、图并入、
- * 版本元数据 phase=merged + merged_at、版本索引 status=merged、docs 仓提交、
- * 绑定字段与 revert_anchor、绑定提交、tag refs/tags/ait/<v> 创建并验证存在）→
- * 返回 MergeResult；执行阶段任一步异常 → 恢复快照 → MERGE_ROLLBACK（含失败步骤，可安全重试）。
- */
-export async function versionMerge(
-  root: ProjectRoot,
-  id: string,
-): Promise<MergeResult> {
-  // 1. 读本版本元数据（只读；一切失败零落盘）
-  let meta: VersionMeta;
-  try {
-    meta = loadVersionMeta(root, id);
-  } catch (err) {
-    throw new MergeError(
-      "CONFIRMATION_REQUIRED",
-      `USAGE_ERROR：版本 ${id} 元数据不可读（${errorMessage(err)}）；` +
-        `recovery：确认版本存在后先执行 version confirm，再重试 merge`,
-      { cause: err },
-    );
-  }
 
-  // 已合入版本拒绝重放（历史只读）
-  if (meta.merged_at !== null || meta.phase === "merged") {
-    throw new MergeError(
-      "CONFIRMATION_REQUIRED",
-      `USAGE_ERROR：版本 ${id} 已合入，merge 只对未合入版本开放（已合入版本元数据只读）；` +
-        `recovery：如需回退请执行 version revert ${id}`,
-    );
-  }
-
-  // 2. confirmed_plan 必须存在（缺失零落盘）
-  const plan: ReconciliationPlan | null = meta.confirmed_plan;
-  if (plan === null) {
-    throw new MergeError(
-      "CONFIRMATION_REQUIRED",
-      `USAGE_ERROR：版本 ${id} 尚无 confirmed_plan（未 confirm）；` +
-        `recovery：先执行 version confirm 生成最终 reconciliation plan，再重试 merge`,
-    );
-  }
-  // 3. 真实规格与确认计划均只读核验，不修复输入或重解释执行计划。
-  assertSpecIntegrity(root, id);
-  verifyMergeInputs(root, id, plan);
-
-  // 4. 字节级快照 docs 与 .meta（任何业务写入之前）
-  let snapshot: TreeSnapshot;
-  try {
-    snapshot = snapshotTree([root.docs, root.meta]);
-  } catch (err) {
-    throw new MergeError(
-      "MERGE_ROLLBACK",
-      `merge 在步骤 snapshotTree 失败：${errorMessage(err)}；` +
-        `失败发生于任何业务落盘之前，docs 与 .meta 未被改动；可安全重试`,
-      { cause: err },
-    );
-  }
-
-  // 首次基线写入前重新读取治理事实并核验最终指纹与回执；门禁失败零业务落盘。
-  let verification: ReturnType<typeof verifyMergeInputs>;
-  try {
-    verification = verifyMergeInputs(root, id, plan);
-  } catch (err) {
-    fs.rmSync(snapshot.tmpDir, { recursive: true, force: true });
-    throw err;
-  }
-
-  // 5. 执行（任一步异常 → 字节级回退 → MERGE_ROLLBACK）
-  let mergedChunks: string[];
-  let commit: string | null = null;
-  let tagCreated = false;
+/** Legacy reconciliation uses the same finite merge boundary, without replay. */
+export async function versionMerge(root: ProjectRoot, id: string): Promise<MergeResult> {
+  const { meta, plan, verification, hostCommit, docsAvailable } = legacyMergePreflight(() => {
+    if (typeof id !== "string" || !MERGE_VERSION.test(id)) throw new MergeError("CONFIRMATION_REQUIRED", "USAGE_ERROR: invalid version");
+    const meta = loadVersionMeta(root, id);
+    if (meta.merged_at !== null || meta.phase === "merged") throw new MergeError(
+      "CONFIRMATION_REQUIRED", "Version " + id + " is already merged; its history is read-only");
+    if (meta.lifecycle !== undefined) throw new MergeError(
+      "CONFIRMATION_REQUIRED", "Current specification versions require mergeVersion with accepted=true and their final confirmation token");
+    const plan = meta.confirmed_plan;
+    if (plan === null) throw new MergeError("CONFIRMATION_REQUIRED", "Version " + id + " requires version confirm before merge");
+    assertSpecIntegrity(root, id);
+    const verification = verifyMergeInputs(root, id, plan);
+    const host = repositoryHead(root.cwd);
+    if (meta.code_result !== null && (!host.available || host.head !== meta.code_result)) throw new MergeError(
+      "CONFIRMATION_STALE", "Host HEAD differs from the artifact commit bound by confirmation");
+    return { meta, plan, verification, hostCommit: meta.code_result ?? host.head,
+      docsAvailable: repositoryHead(root.root).available };
+  });
+  const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
+  const absoluteParticipants = [
+    ...new Set(plan.operations.map((operation) => docsFilePath(root, operation.file))),
+    path.join(root.meta, "chunks-index.yaml"), path.join(root.meta, "specgraph.yaml"),
+    path.join(root.meta, "chunks-index-" + id + ".yaml"), path.join(root.meta, "specgraph-" + id + ".yaml"),
+    versionMetaPath(root, id),
+  ];
+  const participants = absoluteParticipants.map((absolute) =>
+    path.relative(root.cwd, ensureWithin(root.root, absolute)).replace(/\\/g, "/"));
+  const sources = await legacyMergeSources(root, id, meta, participants);
+  if (!sources.ok) throw Object.assign(new MergeError("MERGE_ROLLBACK", sources.error), { details: sources.details });
+  const captured = await captureMergeFiles(project, participants);
+  if (!captured.ok) throw Object.assign(new MergeError("MERGE_ROLLBACK", captured.error), { details: captured.details });
   let step = "applyPlan";
+  let repositoryFailure: Protocol.Failure | null = null;
+  let commit: string | null = null;
+  let mergedChunks: string[] = [];
   try {
     mergedChunks = applyPlan(root, plan.operations);
-
     step = "rebuildAndPromoteStores";
     rebuildAndPromoteStores(root, id);
-
     step = "markVersionMerged";
-    markVersionMerged(root, id);
-
+    markVersionMerged(root, id, hostCommit);
     step = "markIndexMerged";
     markIndexMerged(root, id);
-
-    const gitAvailable = docsRepoAvailable(root);
-    if (gitAvailable) {
-      step = "commitDocs";
-      const message = meta.title ?? `AIT ${id} merge`;
-      commit = commitDocs(root, message);
-
-      step = "recordBindings";
-      recordBindings(root, id, commit, hostHeadOrNull(root));
-
-      step = "commitBindings";
-      commit = commitDocs(root, `AIT ${id} meta: record bindings`);
-
-      step = "createTag";
-      if (commit !== null) {
-        tagCreated = createTag(root, anchorRef(id), commit);
-      }
-    } else {
-      step = "recordBindings";
-      recordBindings(root, id, null, hostHeadOrNull(root));
+    if (docsAvailable) {
+      step = "commitSpecificationCheckpoint";
+      const committed = await RepositoryHistory.commitSpecificationCheckpoint({
+        project, version: id, docsPaths: sources.data.map((relative) => relative.slice("project-docs/".length)),
+        metadataPath: ".meta/versions/" + id + ".yaml", binding: { hostCommit },
+        message: meta.title ?? "AIT " + id + " merge",
+      });
+      if (!committed.ok) { repositoryFailure = committed; throw new Error(committed.error); }
+      commit = committed.data.docsCommit;
     }
-  } catch (err) {
-    let restoreNote = "docs 与 .meta 已按字节级快照恢复到操作前状态";
-    try {
-      restoreTree(snapshot);
-    } catch (restoreErr) {
-      restoreNote = `快照恢复失败（${errorMessage(restoreErr)}），请人工核对 docs 与 .meta`;
-    } finally {
-      fs.rmSync(snapshot.tmpDir, { recursive: true, force: true });
-    }
-    throw new MergeError(
-      "MERGE_ROLLBACK",
-      `merge 在步骤 ${step} 失败：${errorMessage(err)}；${restoreNote}；可安全重试`,
-      { cause: err },
-    );
+  } catch (error) {
+    const reason = repositoryFailure ?? mergeFailure("WRITE_FAILED", "merge failed at " + step + ": " + errorMessage(error));
+    const restored = await restoreMergeFiles(project, captured.data, reason);
+    throw Object.assign(new MergeError("MERGE_ROLLBACK",
+      "merge failed at " + step + ": " + restored.error + "; effect=" + restored.details!.effect, { cause: error }),
+    { details: restored.details });
   }
-
-  // 6. 成功：清理快照临时区（版本工作区/索引/图保留，供历史查询）
-  fs.rmSync(snapshot.tmpDir, { recursive: true, force: true });
-
   return {
-    version: id,
-    merged_chunks: mergedChunks,
-    commit,
-    git: commit === null ? "unavailable" : "committed",
-    tag_created: tagCreated,
+    version: id, merged_chunks: mergedChunks, commit,
+    git: commit === null ? "unavailable" : "committed", tag_created: commit !== null,
     plan_fingerprint: plan.input_fingerprint,
-    generation_receipts: verification.generation_receipts,
-    warnings: verification.warnings,
+    generation_receipts: verification.generation_receipts, warnings: verification.warnings,
   };
 }
+

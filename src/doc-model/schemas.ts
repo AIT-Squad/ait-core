@@ -81,10 +81,25 @@ export const VersionPhaseSchema = z.enum([
   "fsd-confirm",
   "tdd-creating",
   "tdd-confirm",
+  "version-confirmed",
   // terminal
   "merged",
+  // Historical reads only; current spec-evolution writes use the schema below.
+  "recovery-pending",
 ]);
 export type VersionPhase = z.infer<typeof VersionPhaseSchema>;
+
+export const SpecEvolutionVersionPhaseSchema = z.enum([
+  "empty",
+  "prd-creating",
+  "prd-confirm",
+  "fsd-creating",
+  "fsd-confirm",
+  "tdd-creating",
+  "tdd-confirm",
+  "version-confirmed",
+  "merged",
+]);
 
 export const ChangeTypeSchema = z.enum(["ADD", "MODIFY", "DELETE"]);
 export type ChangeType = z.infer<typeof ChangeTypeSchema>;
@@ -424,6 +439,7 @@ export const RevertAnchorSchema = strictObj({
 });
 export type RevertAnchor = z.infer<typeof RevertAnchorSchema>;
 
+/** Historical metadata only; current writes do not contain recovery journals. */
 export const RecoveryJournalSchema = strictObj({
   docs_head: z.string(),
   host_head: nullableOpt(z.string()),
@@ -446,12 +462,44 @@ export const HistoricalAnchorRepairSchema = strictObj({
 export type HistoricalAnchorRepair = z.infer<typeof HistoricalAnchorRepairSchema>;
 
 export interface VersionLifecycleProjection {
+  protocol: "spec-lifecycle/2";
+  mutationRevision: Specs.MutationRevision;
+  committedBatchIds: string[];
+  invalidatedBatchIds: string[];
+  baseRevision: Specs.MutationRevision;
+}
+
+/** Read-only compatibility with already persisted lifecycle records. */
+export interface HistoricalVersionLifecycleProjection {
   protocol: "spec-lifecycle/1";
   mutationRevision: Specs.MutationRevision;
   committedBatchIds: string[];
   invalidatedBatchIds: string[];
   startCheckpoint: Specs.MutationRevision;
   checkpoints: Partial<Record<Protocol.Layer, Specs.MutationRevision>>;
+}
+
+export interface LayerLifecycleState {
+  schema: "ait-layer-lifecycle/2";
+  version: Protocol.VersionId;
+  instanceId: string;
+  epochs: { prd: number; fsd: number; tdd: number };
+  originalRequest: { text: string; fingerprint: Protocol.Sha256 } | null;
+  base: Specs.MutationSnapshot;
+}
+
+export interface ArtifactOriginals {
+  schema: "ait-artifact-originals/1";
+  version: Protocol.VersionId;
+  instanceId: string;
+  entries: ({
+    target: Protocol.ProjectPath;
+    owner: Protocol.ChunkId;
+    tdd: Protocol.SpecFile;
+  } & (
+    | { state: "absent" }
+    | { state: "loaded"; sha256: Protocol.Sha256; mode: number; bytesFile: string }
+  ))[];
 }
 
 const versionLifecycleBatchIdsSchema = z
@@ -474,11 +522,33 @@ const versionLifecycleCheckpointsSchema: z.ZodType<
   Partial<Record<Protocol.Layer, Specs.MutationRevision>>
 > = z.record(z.enum(["prd", "fsd", "tdd"]), sha256Schema);
 
-/**
- * Strict persisted lifecycle projection. The caller remains responsible for
- * enforcing the actual project profile; JSON metadata alone cannot prove it.
- */
+function refineVersionLifecycleBatchIds(
+  lifecycle: { committedBatchIds: string[]; invalidatedBatchIds: string[] },
+  ctx: z.RefinementCtx,
+): void {
+  const committed = new Set(lifecycle.committedBatchIds);
+  lifecycle.invalidatedBatchIds.forEach((batchId, index) => {
+    if (committed.has(batchId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["invalidatedBatchIds", index],
+        message: "committed and invalidated batch IDs must not overlap",
+      });
+    }
+  });
+}
+
+/** Normal business state; the starting revision identifies its ordinary base. */
 export const VersionLifecycleProjectionSchema: z.ZodType<VersionLifecycleProjection> =
+  strictObj({
+    protocol: z.literal("spec-lifecycle/2"),
+    mutationRevision: sha256Schema,
+    committedBatchIds: versionLifecycleBatchIdsSchema,
+    invalidatedBatchIds: versionLifecycleBatchIdsSchema,
+    baseRevision: sha256Schema,
+  }).superRefine(refineVersionLifecycleBatchIds);
+
+export const HistoricalVersionLifecycleProjectionSchema: z.ZodType<HistoricalVersionLifecycleProjection> =
   strictObj({
     protocol: z.literal("spec-lifecycle/1"),
     mutationRevision: sha256Schema,
@@ -486,18 +556,7 @@ export const VersionLifecycleProjectionSchema: z.ZodType<VersionLifecycleProject
     invalidatedBatchIds: versionLifecycleBatchIdsSchema,
     startCheckpoint: sha256Schema,
     checkpoints: versionLifecycleCheckpointsSchema,
-  }).superRefine((lifecycle, ctx) => {
-    const committed = new Set(lifecycle.committedBatchIds);
-    lifecycle.invalidatedBatchIds.forEach((batchId, index) => {
-      if (committed.has(batchId)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["invalidatedBatchIds", index],
-          message: "committed and invalidated batch IDs must not overlap",
-        });
-      }
-    });
-  });
+  }).superRefine(refineVersionLifecycleBatchIds);
 
 export const VersionMetaSchema = strictObj({
   version: z.string(),
@@ -519,7 +578,10 @@ export const VersionMetaSchema = strictObj({
   recovery_journal: nullableOpt(RecoveryJournalSchema),
   historical_anchor_repairs: opt(z.array(HistoricalAnchorRepairSchema), []),
   generation: nullableOpt(GenerationStateSchema),
-  lifecycle: VersionLifecycleProjectionSchema.optional(),
+  lifecycle: z.union([
+    VersionLifecycleProjectionSchema,
+    HistoricalVersionLifecycleProjectionSchema,
+  ]).optional(),
 }).superRefine((meta, ctx) => {
   const docsRef = meta.revert_anchor?.docs_ref;
   if (
@@ -536,9 +598,14 @@ export const VersionMetaSchema = strictObj({
 });
 export type VersionMeta = z.infer<typeof VersionMetaSchema>;
 
-/** Strict persisted metadata profile for spec-evolution/1 writes and recovery. */
-export const SpecEvolutionVersionMetaSchema = VersionMetaSchema.superRefine(
-  (meta, ctx) => {
+/** Current write shape. Historical records are read through VersionMetaSchema. */
+export const SpecEvolutionVersionMetaSchema = VersionMetaSchema.innerType()
+  .omit({ recovery_journal: true, phase: true, lifecycle: true })
+  .extend({
+    phase: opt(SpecEvolutionVersionPhaseSchema, "empty"),
+    lifecycle: VersionLifecycleProjectionSchema.optional(),
+  })
+  .superRefine((meta, ctx) => {
     if (!canonicalVersionTagPattern.test(meta.version)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -569,8 +636,7 @@ export const SpecEvolutionVersionMetaSchema = VersionMetaSchema.superRefine(
         });
       }
     }
-  },
-);
+  });
 export type SpecEvolutionVersionMeta = z.infer<
   typeof SpecEvolutionVersionMetaSchema
 >;
@@ -784,6 +850,7 @@ export namespace Specs {
   export interface ChangeSet {
     decisions: Decision[];
     graph: GraphDelta;
+    continuation?: ContinuationDecisionInput;
     migration?: {
       protocol: "spec-migration/1";
       chunks: {
@@ -827,6 +894,61 @@ export namespace Specs {
       /** A historical reference, never a stored closed-status assertion. */
       evidenceId: string | null;
     }[];
+  }
+
+  export interface ContinuationOrigin {
+    id: string;
+    sourceSliceId: string;
+    sourceVersion: Protocol.VersionRef;
+    sourceRevision: SemanticRevision;
+    file: Protocol.SpecFile;
+    root: Protocol.ChunkId;
+    documentSha256: Protocol.Sha256;
+    layer: "fsd" | "tdd";
+    isolation: {
+      kind: "structural" | "dependency";
+      providerRoots: Protocol.ChunkId[];
+    };
+    trigger: {
+      baseRevision: MutationRevision;
+      changesSha256: Protocol.Sha256;
+      layer: Protocol.Layer;
+    };
+  }
+
+  export interface ContinuationResolution {
+    originId: string;
+    action: "delete";
+    targetRoots: [];
+    decisionSha256: Protocol.Sha256;
+    retirement: {
+      tddRoot: Protocol.ChunkId;
+      target: Protocol.ProjectPath;
+      bindingSha256: Protocol.Sha256;
+    };
+  }
+
+  export interface SpecContinuation {
+    protocol: "spec-continuation/1";
+    origins: ContinuationOrigin[];
+    resolutions: ContinuationResolution[];
+  }
+
+  export interface ContinuationDecisionInput {
+    originId: string;
+    action: "retain" | "modify" | "delete";
+  }
+
+  export interface SelectedRetirementSource {
+    originId: string;
+    decisionSha256: Protocol.Sha256;
+    bindingSha256: Protocol.Sha256;
+    sourceSliceId: string;
+    sourceVersion: Protocol.VersionRef;
+    sourceRevision: SemanticRevision;
+    documentSha256: Protocol.Sha256;
+    tddRoot: Protocol.ChunkId;
+    target: Protocol.ProjectPath;
   }
 
   export interface Snapshot {
@@ -910,6 +1032,7 @@ export namespace Specs {
       boundaryProvider: Protocol.ChunkId;
     }[];
     retiring: RetiringSlice[];
+    continuation?: SpecContinuation;
   }
 
   export interface ChunkText {
@@ -1119,21 +1242,22 @@ export namespace Specs {
   }
 }
 
-type StrictCloneResult =
+type SpecsInputCopyResult =
   | { ok: true; value: unknown }
   | { ok: false };
 
 /**
- * Copy caller data using own data descriptors only.  The copy is what Zod sees,
- * so validation and hashing never execute getters, proxy traps, toJSON hooks,
- * iterators, or prototype methods supplied by a caller.
+ * Copy ordinary input values and their visible bytes before schema validation.
+ * Only recursive data cycles are rejected here; the schemas own type and field
+ * validation. Byte views become independent Uint8Arrays, including Buffer views.
  */
-function cloneStrictInput(
+function copySpecsInput(
   value: unknown,
   active: WeakSet<object> = new WeakSet(),
-): StrictCloneResult {
+): SpecsInputCopyResult {
   if (
     value === null ||
+    value === undefined ||
     typeof value === "string" ||
     typeof value === "boolean"
   ) {
@@ -1142,65 +1266,33 @@ function cloneStrictInput(
   if (typeof value === "number") {
     return Number.isFinite(value) ? { ok: true, value } : { ok: false };
   }
-  if (typeof value !== "object" || value === undefined) return { ok: false };
+  if (typeof value !== "object") return { ok: false };
 
+  if (active.has(value)) return { ok: false };
+  active.add(value);
   try {
-    if (utilTypes.isProxy(value)) return { ok: false };
-    if (active.has(value)) return { ok: false };
-    active.add(value);
-
-    if (value instanceof Uint8Array) {
-      const descriptors = Object.getOwnPropertyDescriptors(value);
-      if (Object.getOwnPropertySymbols(value).length !== 0) return { ok: false };
-      const keys = Object.keys(descriptors);
-      if (
-        keys.length !== value.byteLength ||
-        keys.some((key, index) => key !== String(index))
-      ) {
-        return { ok: false };
-      }
+    if (utilTypes.isUint8Array(value)) {
       return { ok: true, value: new Uint8Array(value) };
     }
 
     if (Array.isArray(value)) {
-      if (Object.getPrototypeOf(value) !== Array.prototype) return { ok: false };
-      if (Object.getOwnPropertySymbols(value).length !== 0) return { ok: false };
-      const descriptors = Object.getOwnPropertyDescriptors(value);
-      const keys = Object.keys(descriptors);
-      const expected = new Set<string>(["length"]);
       const output: unknown[] = [];
       for (let index = 0; index < value.length; index += 1) {
-        const key = String(index);
-        expected.add(key);
-        const descriptor = descriptors[key];
-        if (
-          descriptor === undefined ||
-          descriptor.enumerable !== true ||
-          !("value" in descriptor)
-        ) {
-          return { ok: false };
-        }
-        const item = cloneStrictInput(descriptor.value, active);
+        const item = copySpecsInput(value[index], active);
         if (!item.ok) return item;
         output.push(item.value);
       }
-      if (keys.some((key) => !expected.has(key))) return { ok: false };
       return { ok: true, value: output };
     }
 
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) {
-      return { ok: false };
+    // Preserve ordinary non-record types so Zod reports their actual type.
+    if (value instanceof Date || value instanceof Map || value instanceof Set ||
+        value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      return { ok: true, value: structuredClone(value) };
     }
-    if (Object.getOwnPropertySymbols(value).length !== 0) return { ok: false };
-    const descriptors = Object.getOwnPropertyDescriptors(value);
     const output = Object.create(null) as Record<string, unknown>;
-    for (const key of Object.keys(descriptors)) {
-      const descriptor = descriptors[key]!;
-      if (descriptor.enumerable !== true || !("value" in descriptor)) {
-        return { ok: false };
-      }
-      const item = cloneStrictInput(descriptor.value, active);
+    for (const [key, entry] of Object.entries(value)) {
+      const item = copySpecsInput(entry, active);
       if (!item.ok) return item;
       output[key] = item.value;
     }
@@ -1212,9 +1304,9 @@ function cloneStrictInput(
   }
 }
 
-function hardenedSchema<T>(schema: z.ZodTypeAny): z.ZodType<T> {
+function specsSchema<T>(schema: z.ZodTypeAny): z.ZodType<T> {
   return z.preprocess((value) => {
-    const cloned = cloneStrictInput(value);
+    const cloned = copySpecsInput(value);
     return cloned.ok ? cloned.value : undefined;
   }, schema) as unknown as z.ZodType<T>;
 }
@@ -1348,21 +1440,21 @@ const specsCheckReportRaw = z
   })
   .strict();
 
-export const SpecsSemanticRevisionSchema = hardenedSchema<Specs.SemanticRevision>(
+export const SpecsSemanticRevisionSchema = specsSchema<Specs.SemanticRevision>(
   specsSha256,
 );
 export const SpecsStorageFingerprintSchema =
-  hardenedSchema<Specs.StorageFingerprint>(specsSha256);
-export const SpecsMutationRevisionSchema = hardenedSchema<Specs.MutationRevision>(
+  specsSchema<Specs.StorageFingerprint>(specsSha256);
+export const SpecsMutationRevisionSchema = specsSchema<Specs.MutationRevision>(
   specsSha256,
 );
 export const SpecsHistoryFingerprintSchema =
-  hardenedSchema<Specs.HistoryFingerprint>(specsSha256);
-export const SpecsReportFingerprintSchema = hardenedSchema<Specs.ReportFingerprint>(
+  specsSchema<Specs.HistoryFingerprint>(specsSha256);
+export const SpecsReportFingerprintSchema = specsSchema<Specs.ReportFingerprint>(
   specsSha256,
 );
 export const SpecsEvidenceFingerprintSchema =
-  hardenedSchema<Specs.EvidenceFingerprint>(specsSha256);
+  specsSchema<Specs.EvidenceFingerprint>(specsSha256);
 
 const specsBaselineRecordRaw = z
   .object({
@@ -1668,11 +1760,105 @@ const specsMigrationDispositionRaw = z
   })
   .strict();
 
+const specsOriginId = z.string().regex(/^po-[0-9a-f]{64}$/);
+const specsContinuationOriginRaw = z
+  .object({
+    id: specsOriginId,
+    sourceSliceId: specsNonEmptyString,
+    sourceVersion: specsVersionRefRaw,
+    sourceRevision: specsSha256,
+    file: specsNonEmptyString.refine(isCanonicalSpecFile),
+    root: specsNonEmptyString,
+    documentSha256: specsSha256,
+    layer: z.enum(["fsd", "tdd"]),
+    isolation: z
+      .object({
+        kind: z.enum(["structural", "dependency"]),
+        providerRoots: z.array(specsNonEmptyString),
+      })
+      .strict(),
+    trigger: z
+      .object({
+        baseRevision: specsSha256,
+        changesSha256: specsSha256,
+        layer: specsLayer,
+      })
+      .strict(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const result = validateContinuationOrigin(value, "origin");
+    if (!result.ok) context.addIssue({ code: z.ZodIssueCode.custom, message: result.error });
+  });
+
+const specsContinuationResolutionRaw = z
+  .object({
+    originId: specsOriginId,
+    action: z.literal("delete"),
+    targetRoots: z.tuple([]),
+    decisionSha256: specsSha256,
+    retirement: z
+      .object({
+        tddRoot: specsNonEmptyString,
+        target: specsNonEmptyString.refine(isCanonicalProjectPath),
+        bindingSha256: specsSha256,
+      })
+      .strict(),
+  })
+  .strict();
+
+const specsSpecContinuationRaw = z
+  .object({
+    protocol: z.literal("spec-continuation/1"),
+    origins: z.array(specsContinuationOriginRaw),
+    resolutions: z.array(specsContinuationResolutionRaw),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const result = canonicalContinuation(value, "continuation");
+    if (!result.ok) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: result.error });
+    } else if (
+      result.data.origins.some((origin, index) => origin.id !== value.origins[index]!.id) ||
+      result.data.resolutions.some((resolution, index) => resolution.originId !== value.resolutions[index]!.originId)
+    ) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "continuation collections must be sorted by origin identity" });
+    }
+  });
+
+const specsContinuationDecisionInputRaw = z
+  .object({
+    originId: specsOriginId,
+    action: z.enum(["retain", "modify", "delete"]),
+  })
+  .strict();
+
+const specsSelectedRetirementSourceRaw = z
+  .object({
+    originId: specsOriginId,
+    decisionSha256: specsSha256,
+    bindingSha256: specsSha256,
+    sourceSliceId: specsNonEmptyString,
+    sourceVersion: specsVersionRefRaw,
+    sourceRevision: specsSha256,
+    documentSha256: specsSha256,
+    tddRoot: specsNonEmptyString,
+    target: specsNonEmptyString.refine(isCanonicalProjectPath),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const binding = continuationBindingHash(value);
+    if (!binding.ok || binding.data !== value.bindingSha256) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "retirement binding SHA-256 does not match its source" });
+    }
+  });
+
 const specsChangeSetRaw = z
   .object({
     decisions: z.array(specsDecisionRaw),
     graph: specsGraphDeltaRaw,
     migration: specsMigrationDispositionRaw.optional(),
+    continuation: specsContinuationDecisionInputRaw.optional(),
   })
   .strict();
 
@@ -1780,7 +1966,7 @@ const specsSnapshotMigrationRaw = z
   })
   .strict();
 
-const specsSnapshotRaw = z
+const specsSnapshotObjectRaw = z
   .object({
     profile: specsProfile,
     project: specsProjectContextRaw,
@@ -1795,10 +1981,23 @@ const specsSnapshotRaw = z
     interfaceExports: z.array(specsInterfaceExportRaw),
     dependencyUses: z.array(specsDependencyUseRaw),
     retiring: z.array(specsRetiringSliceRaw),
+    continuation: specsSpecContinuationRaw.optional(),
   })
   .strict();
 
-const specsSnapshotWithoutRevisionRaw = specsSnapshotRaw.omit({ revision: true });
+function refineSnapshotContinuation(
+  value: { continuation?: Specs.SpecContinuation | undefined; retiring: Specs.RetiringSlice[] },
+  context: z.RefinementCtx,
+): void {
+  if (value.continuation === undefined) return;
+  const result = canonicalContinuation(value.continuation, "snapshot.continuation", value.retiring);
+  if (!result.ok) context.addIssue({ code: z.ZodIssueCode.custom, message: result.error });
+}
+
+const specsSnapshotRaw = specsSnapshotObjectRaw.superRefine(refineSnapshotContinuation);
+const specsSnapshotWithoutRevisionRaw = specsSnapshotObjectRaw
+  .omit({ revision: true })
+  .superRefine(refineSnapshotContinuation);
 
 const specsChunkTextRaw = z
   .object({ source: specsSourceRaw, content: z.string() })
@@ -1824,56 +2023,71 @@ const specsInterfaceTextRaw = z.discriminatedUnion("state", [
     .strict(),
 ]);
 
-export const SpecsBaselineRecordSchema = hardenedSchema<Specs.BaselineRecord>(
+export const SpecsBaselineRecordSchema = specsSchema<Specs.BaselineRecord>(
   specsBaselineRecordRaw,
 );
-export const SpecsBaselineIndexSchema = hardenedSchema<Specs.BaselineIndex>(
+export const SpecsBaselineIndexSchema = specsSchema<Specs.BaselineIndex>(
   specsBaselineIndexRaw,
 );
-export const SpecsStoredGraphSchema = hardenedSchema<Specs.StoredGraph>(
+export const SpecsStoredGraphSchema = specsSchema<Specs.StoredGraph>(
   specsStoredGraphRaw,
 );
-export const SpecsChunkSchema = hardenedSchema<Specs.Chunk>(specsChunkRaw);
-export const SpecsEdgeSchema = hardenedSchema<Specs.Edge>(specsEdgeRaw);
-export const SpecsArtifactBindingSchema = hardenedSchema<Specs.ArtifactBinding>(
+export const SpecsChunkSchema = specsSchema<Specs.Chunk>(specsChunkRaw);
+export const SpecsEdgeSchema = specsSchema<Specs.Edge>(specsEdgeRaw);
+export const SpecsArtifactBindingSchema = specsSchema<Specs.ArtifactBinding>(
   specsArtifactBindingRaw,
 );
-export const SpecsTestCoverageSchema = hardenedSchema<Specs.TestCoverage>(
+export const SpecsTestCoverageSchema = specsSchema<Specs.TestCoverage>(
   specsTestCoverageRaw,
 );
-export const SpecsChunkRangeSchema = hardenedSchema<Specs.ChunkRange>(
+export const SpecsChunkRangeSchema = specsSchema<Specs.ChunkRange>(
   specsChunkRangeRaw,
 );
 export const SpecsDocumentSnapshotSchema =
-  hardenedSchema<Specs.DocumentSnapshot>(specsDocumentSnapshotRaw);
-export const SpecsChunkSourceRefSchema = hardenedSchema<Specs.ChunkSourceRef>(
+  specsSchema<Specs.DocumentSnapshot>(specsDocumentSnapshotRaw);
+export const SpecsChunkSourceRefSchema = specsSchema<Specs.ChunkSourceRef>(
   specsChunkSourceRefRaw,
 );
-export const SpecsPlacementSchema = hardenedSchema<Specs.Placement>(
+export const SpecsPlacementSchema = specsSchema<Specs.Placement>(
   specsPlacementRaw,
 );
-export const SpecsNodeFactSchema = hardenedSchema<Specs.NodeFact>(
+export const SpecsNodeFactSchema = specsSchema<Specs.NodeFact>(
   specsNodeFactRaw,
 );
-export const SpecsDecisionSchema = hardenedSchema<Specs.Decision>(
+export const SpecsDecisionSchema = specsSchema<Specs.Decision>(
   specsDecisionRaw,
 );
-export const SpecsGraphDeltaSchema = hardenedSchema<Specs.GraphDelta>(
+export const SpecsGraphDeltaSchema = specsSchema<Specs.GraphDelta>(
   specsGraphDeltaRaw,
 );
-export const SpecsChangeSetSchema = hardenedSchema<Specs.ChangeSet>(
+export const SpecsChangeSetSchema = specsSchema<Specs.ChangeSet>(
   specsChangeSetRaw,
 );
-export const SpecsRetiringSliceSchema = hardenedSchema<Specs.RetiringSlice>(
+export const SpecsRetiringSliceSchema = specsSchema<Specs.RetiringSlice>(
   specsRetiringSliceRaw,
 );
-export const SpecsSnapshotSchema = hardenedSchema<Specs.Snapshot>(
+export const SpecsContinuationOriginSchema = specsSchema<Specs.ContinuationOrigin>(
+  specsContinuationOriginRaw,
+);
+export const SpecsContinuationResolutionSchema = specsSchema<Specs.ContinuationResolution>(
+  specsContinuationResolutionRaw,
+);
+export const SpecsSpecContinuationSchema = specsSchema<Specs.SpecContinuation>(
+  specsSpecContinuationRaw,
+);
+export const SpecsContinuationDecisionInputSchema = specsSchema<Specs.ContinuationDecisionInput>(
+  specsContinuationDecisionInputRaw,
+);
+export const SpecsSelectedRetirementSourceSchema = specsSchema<Specs.SelectedRetirementSource>(
+  specsSelectedRetirementSourceRaw,
+);
+export const SpecsSnapshotSchema = specsSchema<Specs.Snapshot>(
   specsSnapshotRaw,
 );
-export const SpecsChunkTextSchema = hardenedSchema<Specs.ChunkText>(
+export const SpecsChunkTextSchema = specsSchema<Specs.ChunkText>(
   specsChunkTextRaw,
 );
-export const SpecsInterfaceTextSchema = hardenedSchema<Specs.InterfaceText>(
+export const SpecsInterfaceTextSchema = specsSchema<Specs.InterfaceText>(
   specsInterfaceTextRaw,
 );
 
@@ -1913,8 +2127,8 @@ const specsReadChunkInputRaw = z
   .strict();
 
 export const SpecsParseSpecDocumentInputSchema =
-  hardenedSchema<Specs.ParseSpecDocumentInput>(specsParseSpecDocumentInputRaw);
-export const SpecsReadChunkInputSchema = hardenedSchema<Specs.ReadChunkInput>(
+  specsSchema<Specs.ParseSpecDocumentInput>(specsParseSpecDocumentInputRaw);
+export const SpecsReadChunkInputSchema = specsSchema<Specs.ReadChunkInput>(
   specsReadChunkInputRaw,
 );
 
@@ -2198,64 +2412,151 @@ const specsParsedSpecDocumentRaw = z
   .strict();
 
 export const SpecsValidationPolicySchema =
-  hardenedSchema<Specs.ValidationPolicy>(specsValidationPolicyRaw);
-export const SpecsValidationInputSchema = hardenedSchema<Specs.ValidationInput>(
+  specsSchema<Specs.ValidationPolicy>(specsValidationPolicyRaw);
+export const SpecsValidationInputSchema = specsSchema<Specs.ValidationInput>(
   specsValidationInputRaw,
 );
-export const SpecsChangeBatchSchema = hardenedSchema<Specs.ChangeBatch>(
+export const SpecsChangeBatchSchema = specsSchema<Specs.ChangeBatch>(
   specsChangeBatchRaw,
 );
-export const SpecsChangeHistorySchema = hardenedSchema<Specs.ChangeHistory>(
+export const SpecsChangeHistorySchema = specsSchema<Specs.ChangeHistory>(
   specsChangeHistoryRaw,
 );
-export const SpecsStorageRoleSchema = hardenedSchema<Specs.StorageRole>(
+export const SpecsStorageRoleSchema = specsSchema<Specs.StorageRole>(
   specsStorageRoleRaw,
 );
-export const SpecsStorageKeySchema = hardenedSchema<Specs.StorageKey>(
+export const SpecsStorageKeySchema = specsSchema<Specs.StorageKey>(
   specsStorageKeyRaw,
 );
-export const SpecsStorageEntrySchema = hardenedSchema<Specs.StorageEntry>(
+export const SpecsStorageEntrySchema = specsSchema<Specs.StorageEntry>(
   specsStorageEntryRaw,
 );
-export const SpecsLayoutViewSchema = hardenedSchema<Specs.LayoutView>(
+export const SpecsLayoutViewSchema = specsSchema<Specs.LayoutView>(
   specsLayoutViewRaw,
 );
 export const SpecsStorageSnapshotSchema =
-  hardenedSchema<Specs.StorageSnapshot>(specsStorageSnapshotRaw);
-export const SpecsProfileStateSchema = hardenedSchema<Specs.ProfileState>(
+  specsSchema<Specs.StorageSnapshot>(specsStorageSnapshotRaw);
+export const SpecsProfileStateSchema = specsSchema<Specs.ProfileState>(
   specsProfileStateRaw,
 );
 export const SpecsMutationSnapshotSchema =
-  hardenedSchema<Specs.MutationSnapshot>(specsMutationSnapshotRaw);
-export const SpecsEvidenceCheckSchema = hardenedSchema<Specs.EvidenceCheck>(
+  specsSchema<Specs.MutationSnapshot>(specsMutationSnapshotRaw);
+
+export const LayerLifecycleStateSchema = specsSchema<LayerLifecycleState>(
+  strictObj({
+    schema: z.literal("ait-layer-lifecycle/2"),
+    version: specsVersionId,
+    instanceId: specsNonEmptyString,
+    epochs: strictObj({
+      prd: specsNonNegativeInteger,
+      fsd: specsNonNegativeInteger,
+      tdd: specsNonNegativeInteger,
+    }),
+    originalRequest: strictObj({
+      text: z.string(),
+      fingerprint: specsSha256,
+    }).nullable(),
+    base: specsMutationSnapshotRaw,
+  }),
+);
+
+const artifactOriginalFields = {
+  target: specsNonEmptyString.refine(isCanonicalProjectPath),
+  owner: specsNonEmptyString,
+  tdd: specsNonEmptyString.refine(
+    (file) => isCanonicalSpecFile(file) && file.startsWith("tdd/"),
+  ),
+};
+
+export const ArtifactOriginalsSchema = specsSchema<ArtifactOriginals>(
+  strictObj({
+    schema: z.literal("ait-artifact-originals/1"),
+    version: specsVersionId,
+    instanceId: specsNonEmptyString,
+    entries: z.array(z.discriminatedUnion("state", [
+      strictObj({ ...artifactOriginalFields, state: z.literal("absent") }),
+      strictObj({
+        ...artifactOriginalFields,
+        state: z.literal("loaded"),
+        sha256: specsSha256,
+        mode: specsNonNegativeInteger,
+        bytesFile: z.string().regex(/^originals\/[0-9a-f]{64}\.bin$/),
+      }),
+    ])),
+  }).superRefine((originals, ctx) => {
+    const targets = new Set<string>();
+    originals.entries.forEach((entry, index) => {
+      const targetKey = process.platform === "win32"
+        ? entry.target.toLowerCase()
+        : entry.target;
+      if (targets.has(targetKey)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["entries", index, "target"],
+          message: "artifact originals must have unique targets",
+        });
+      }
+      targets.add(targetKey);
+      if (entry.state === "loaded") {
+        const pathHash = rawSha256(Buffer.from(entry.target, "utf8"));
+        if (entry.bytesFile !== `originals/${pathHash}.bin`) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["entries", index, "bytesFile"],
+            message: "artifact original bytesFile must match its target path hash",
+          });
+        }
+      }
+    });
+  }),
+);
+
+/** Existing decoder entry for historical snapshot bytes. Version reads the
+ * storage envelope and reconstructs its byte arrays before this shape parse;
+ * ordinary semantic, storage and history validation remains in the hash path. */
+export function parseDecodedCheckpointSnapshot(
+  value: unknown,
+): z.SafeParseReturnType<unknown, Specs.MutationSnapshot> {
+  return (specsMutationSnapshotRaw as unknown as z.ZodType<Specs.MutationSnapshot>)
+    .safeParse(value);
+}
+
+/** Reuse the ordinary hash algorithm for the decoder's parsed snapshot. */
+export function hashDecodedMutationSnapshot(
+  snapshot: Omit<Specs.MutationSnapshot, "revision">,
+): Protocol.Result<Specs.MutationRevision> {
+  return hashParsedMutation(snapshot);
+}
+
+export const SpecsEvidenceCheckSchema = specsSchema<Specs.EvidenceCheck>(
   specsEvidenceCheckRaw,
 );
 export const SpecsVerifiedEvidenceSnapshotSchema =
-  hardenedSchema<Specs.VerifiedEvidenceSnapshot>(specsVerifiedEvidenceSnapshotRaw);
-export const SpecsConfirmationSchema = hardenedSchema<Specs.Confirmation>(
+  specsSchema<Specs.VerifiedEvidenceSnapshot>(specsVerifiedEvidenceSnapshotRaw);
+export const SpecsConfirmationSchema = specsSchema<Specs.Confirmation>(
   specsConfirmationRaw,
 );
-export const SpecsRestoreScopeSchema = hardenedSchema<Specs.RestoreScope>(
+export const SpecsRestoreScopeSchema = specsSchema<Specs.RestoreScope>(
   specsRestoreScopeRaw,
 );
-export const SpecsRestorePlanSchema = hardenedSchema<Specs.RestorePlan>(
+export const SpecsRestorePlanSchema = specsSchema<Specs.RestorePlan>(
   specsRestorePlanRaw,
 );
-export const SpecsProposalSchema = hardenedSchema<Specs.Proposal>(
+export const SpecsProposalSchema = specsSchema<Specs.Proposal>(
   specsProposalRaw,
 );
-export const SpecsTestTargetSchema = hardenedSchema<Specs.TestTarget>(
+export const SpecsTestTargetSchema = specsSchema<Specs.TestTarget>(
   specsTestTargetRaw,
 );
-export const SpecsTestScopeSchema = hardenedSchema<Specs.TestScope>(
+export const SpecsTestScopeSchema = specsSchema<Specs.TestScope>(
   specsTestScopeRaw,
 );
 export const SpecsArtifactResolutionSchema =
-  hardenedSchema<Specs.ArtifactResolution>(specsArtifactResolutionRaw);
+  specsSchema<Specs.ArtifactResolution>(specsArtifactResolutionRaw);
 export const SpecsParsedSpecChunkSchema =
-  hardenedSchema<Specs.ParsedSpecChunk>(specsParsedSpecChunkRaw);
+  specsSchema<Specs.ParsedSpecChunk>(specsParsedSpecChunkRaw);
 export const SpecsParsedSpecDocumentSchema =
-  hardenedSchema<Specs.ParsedSpecDocument>(specsParsedSpecDocumentRaw);
+  specsSchema<Specs.ParsedSpecDocument>(specsParsedSpecDocumentRaw);
 
 function specsSuccess<T>(data: T): Protocol.Result<T> {
   return { ok: true, data };
@@ -2281,7 +2582,6 @@ function specsFailure(
       ],
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
@@ -2306,7 +2606,7 @@ function parseSpecs<T>(
   } catch {
     return specsFailure(
       "USAGE_ERROR",
-      `${label} could not be inspected safely`,
+      `${label} could not be read as specification data`,
       label,
     );
   }
@@ -3079,6 +3379,152 @@ function canonicalGraphDelta(
   });
 }
 
+/** New continuation identities use raw canonical JSON, not a spec hash domain. */
+function continuationJsonHash(value: unknown): Protocol.Result<Protocol.Sha256> {
+  const encoded = canonicalJson(value);
+  return encoded.ok
+    ? specsSuccess(rawSha256(Buffer.from(encoded.data, "utf8")))
+    : encoded;
+}
+
+function continuationBindingHash(value: {
+  tddRoot: Protocol.ChunkId;
+  target: Protocol.ProjectPath;
+  sourceSliceId: string;
+  sourceRevision: Specs.SemanticRevision;
+  documentSha256: Protocol.Sha256;
+}): Protocol.Result<Protocol.Sha256> {
+  return continuationJsonHash({
+    tddRoot: value.tddRoot,
+    target: value.target,
+    sourceSliceId: value.sourceSliceId,
+    sourceRevision: value.sourceRevision,
+    documentSha256: value.documentSha256,
+  });
+}
+
+function validateContinuationOrigin(
+  origin: Specs.ContinuationOrigin,
+  label: string,
+): Protocol.Result<null> {
+  const providers = sortUniqueStrings(origin.isolation.providerRoots, `${label}.isolation.providerRoots`);
+  if (!providers.ok) return providers;
+  if (
+    providers.data.some((id, index) => id !== origin.isolation.providerRoots[index]) ||
+    (origin.isolation.kind === "structural" && providers.data.length !== 0) ||
+    (origin.isolation.kind === "dependency" && providers.data.length === 0) ||
+    !origin.file.startsWith(`${origin.layer}/`)
+  ) {
+    return specsFailure("SOURCE_INVALID", `${label} has an invalid layer or isolation provider set`, label);
+  }
+  const { id: _id, layer: _layer, ...source } = origin;
+  const expected = continuationJsonHash({ domain: "ait-pending-origin/1", ...source });
+  if (!expected.ok) return expected;
+  if (origin.id !== `po-${expected.data}`) {
+    return specsFailure("SOURCE_INVALID", `${label} id does not match its immutable origin`, `${label}.id`);
+  }
+  return specsSuccess(null);
+}
+
+function canonicalContinuation(
+  value: Specs.SpecContinuation,
+  label: string,
+  sourceSlices?: readonly Specs.RetiringSlice[],
+): Protocol.Result<Specs.SpecContinuation> {
+  const origins = sortUniqueBy(value.origins, (origin) => origin.id,
+    (left, right) => compareText(left.id, right.id), `${label}.origins`);
+  if (!origins.ok) return origins;
+  const resolutions = sortUniqueBy(value.resolutions, (resolution) => resolution.originId,
+    (left, right) => compareText(left.originId, right.originId), `${label}.resolutions`);
+  if (!resolutions.ok) return resolutions;
+  const byId = new Map(origins.data.map((origin) => [origin.id, origin]));
+  const slices = new Map<string, Specs.RetiringSlice>();
+  for (const slice of sourceSlices ?? []) {
+    if (slices.has(slice.id)) {
+      return specsFailure("SOURCE_INVALID", `${label} source slice id is duplicated`, label);
+    }
+    slices.set(slice.id, slice);
+  }
+  const verifiedSlices = new Set<string>();
+  for (const origin of origins.data) {
+    const valid = validateContinuationOrigin(origin, `${label}.origins.${origin.id}`);
+    if (!valid.ok) return valid;
+    if (sourceSlices === undefined) continue;
+    const slice = slices.get(origin.sourceSliceId);
+    if (slice === undefined || slice.sourceRevision !== origin.sourceRevision) {
+      return specsFailure("SOURCE_MISSING", `${label} origin has no exact source slice/revision`, label);
+    }
+    if (!verifiedSlices.has(slice.id)) {
+      const documentSet = validateDocumentSet(slice.documents, slice.chunks, `${label}.source.${slice.id}`);
+      if (!documentSet.ok) return documentSet;
+      verifiedSlices.add(slice.id);
+    }
+    const document = slice.documents.find((item) => item.file === origin.file);
+    const fileChunks = slice.chunks.filter((chunk) => chunk.file === origin.file);
+    const roots = fileChunks.filter((chunk) => chunk.role === "root");
+    if (
+      document === undefined || document.sha256 !== origin.documentSha256 ||
+      !sameVersion(document.version, origin.sourceVersion) ||
+      roots.length !== 1 || roots[0]!.id !== origin.root ||
+      roots[0]!.containingChunk !== null ||
+      fileChunks.some((chunk) => chunk.layer !== origin.layer) ||
+      !fileChunks.some((chunk) => chunk.role === "test") ||
+      slice.obligations.length !== 0
+    ) {
+      return specsFailure("SOURCE_INVALID", `${label} origin does not match its complete original file/root/TEST`, label);
+    }
+    for (const provider of origin.isolation.providerRoots) {
+      if (!slice.chunks.some((chunk) => chunk.id === provider && chunk.role === "root")) {
+        return specsFailure("SOURCE_MISSING", `${label} isolation provider has no original file root`, label);
+      }
+    }
+  }
+  const selectedOrigins = new Set<string>();
+  const selectedOwners = new Set<string>();
+  const selectedTargets = new Set<string>();
+  for (const resolution of resolutions.data) {
+    const origin = byId.get(resolution.originId);
+    if (origin === undefined || origin.layer !== "tdd" || resolution.retirement.tddRoot !== origin.root) {
+      return specsFailure("SOURCE_INVALID", `${label} resolution has no exact TDD origin`, label);
+    }
+    const expected = continuationBindingHash({ ...origin, ...resolution.retirement });
+    if (!expected.ok) return expected;
+    if (expected.data !== resolution.retirement.bindingSha256) {
+      return specsFailure("SOURCE_INVALID", `${label} resolution binding SHA-256 does not match its source`, label);
+    }
+    if (sourceSlices !== undefined) {
+      const bindings = slices.get(origin.sourceSliceId)!.artifacts.filter((binding) => binding.owner === origin.root);
+      if (bindings.length !== 1 || bindings[0]!.tdd !== origin.file || bindings[0]!.target !== resolution.retirement.target) {
+        return specsFailure("SOURCE_INVALID", `${label} resolution does not select the unique original binding`, label);
+      }
+    }
+    // Canonical project paths already exclude slashes/dot aliases. Match the
+    // existing target identity's platform case rule without importing its owner.
+    const targetKey = process.platform === "win32"
+      ? resolution.retirement.target.toLowerCase()
+      : resolution.retirement.target;
+    if (selectedOwners.has(origin.root) || selectedTargets.has(targetKey)) {
+      return specsFailure("TARGET_NOT_UNIQUE", `${label} selected delete has a duplicate owner or target`, label);
+    }
+    selectedOrigins.add(origin.id);
+    selectedOwners.add(origin.root);
+    selectedTargets.add(targetKey);
+  }
+  const pendingSources = new Set<string>();
+  for (const origin of origins.data) {
+    if (selectedOrigins.has(origin.id)) continue;
+    const key = identityKey([
+      versionIdentity(origin.sourceVersion), origin.file, origin.root,
+      origin.sourceRevision, origin.documentSha256,
+    ]);
+    if (pendingSources.has(key)) {
+      return specsFailure("SOURCE_INVALID", `${label} contains duplicate pending file/root/source references`, label);
+    }
+    pendingSources.add(key);
+  }
+  return specsSuccess({ protocol: "spec-continuation/1", origins: origins.data, resolutions: resolutions.data });
+}
+
 function canonicalChangeSet(
   changes: Specs.ChangeSet,
   label: string,
@@ -3096,8 +3542,9 @@ function canonicalChangeSet(
   }
   const graph = canonicalGraphDelta(changes.graph, `${label}.graph`);
   if (!graph.ok) return graph;
+  const continuation = changes.continuation === undefined ? {} : { continuation: changes.continuation };
   if (changes.migration === undefined) {
-    return specsSuccess({ decisions: changes.decisions, graph: graph.data });
+    return specsSuccess({ decisions: changes.decisions, graph: graph.data, ...continuation });
   }
   const migration = canonicalMigrationDisposition(
     changes.migration,
@@ -3108,6 +3555,7 @@ function canonicalChangeSet(
     decisions: changes.decisions,
     graph: graph.data,
     migration: migration.data,
+    ...continuation,
   });
 }
 
@@ -3172,14 +3620,20 @@ function semanticProjection(
   snapshot: Omit<Specs.Snapshot, "revision">,
 ): Protocol.Result<Record<string, unknown>> {
   const parsed = parseSpecs(
-    hardenedSchema<Omit<Specs.Snapshot, "revision">>(
+    specsSchema<Omit<Specs.Snapshot, "revision">>(
       specsSnapshotWithoutRevisionRaw,
     ),
     snapshot,
     "snapshot",
   );
   if (!parsed.ok) return parsed;
-  const value = parsed.data;
+  return semanticProjectionFromParsed(parsed.data);
+}
+
+/** Canonical projection over this call's validated input copy. */
+function semanticProjectionFromParsed(
+  value: Omit<Specs.Snapshot, "revision">,
+): Protocol.Result<Record<string, unknown>> {
   const documentsValid = validateDocumentSet(
     value.documents,
     value.chunks,
@@ -3219,6 +3673,10 @@ function semanticProjection(
     "snapshot.retiring",
   );
   if (!retiring.ok) return retiring;
+  const continuation = value.continuation === undefined
+    ? undefined
+    : canonicalContinuation(value.continuation, "snapshot.continuation", value.retiring);
+  if (continuation !== undefined && !continuation.ok) return continuation;
   const projectedRetiring: Record<string, unknown>[] = [];
   for (let index = 0; index < retiring.data.length; index += 1) {
     const projected = canonicalRetiringSlice(
@@ -3344,6 +3802,7 @@ function semanticProjection(
     interfaceExports: exports.data,
     dependencyUses: uses.data,
     retiring: projectedRetiring,
+    ...(continuation === undefined ? {} : { continuation: continuation.data }),
   });
 }
 
@@ -3354,18 +3813,32 @@ export function hashSnapshot(
   return projection.ok ? domainHash("semantic", projection.data) : projection;
 }
 
+function hashParsedSnapshot(
+  snapshot: Omit<Specs.Snapshot, "revision">,
+): Protocol.Result<Specs.SemanticRevision> {
+  const projection = semanticProjectionFromParsed(snapshot);
+  return projection.ok ? domainHash("semantic", projection.data) : projection;
+}
+
 function storageProjection(
   storage: Omit<Specs.StorageSnapshot, "fingerprint">,
 ): Protocol.Result<Record<string, unknown>> {
   const parsed = parseSpecs(
-    hardenedSchema<Omit<Specs.StorageSnapshot, "fingerprint">>(
+    specsSchema<Omit<Specs.StorageSnapshot, "fingerprint">>(
       specsStorageSnapshotWithoutFingerprintRaw,
     ),
     storage,
     "storage",
   );
   if (!parsed.ok) return parsed;
-  const value = parsed.data;
+  return storageProjectionFromParsed(parsed.data);
+}
+
+/** Shape validation is complete; raw bytes and canonical storage invariants
+ * are checked against this call's captured values below. */
+function storageProjectionFromParsed(
+  value: Omit<Specs.StorageSnapshot, "fingerprint">,
+): Protocol.Result<Record<string, unknown>> {
   const completeRoots = sortUniqueBy(
     value.completeRoots,
     (root) => identityKey([versionIdentity(root.version), root.role, root.root]),
@@ -3433,6 +3906,13 @@ export function hashStorage(
   return projection.ok ? domainHash("storage", projection.data) : projection;
 }
 
+function hashParsedStorage(
+  storage: Omit<Specs.StorageSnapshot, "fingerprint">,
+): Protocol.Result<Specs.StorageFingerprint> {
+  const projection = storageProjectionFromParsed(storage);
+  return projection.ok ? domainHash("storage", projection.data) : projection;
+}
+
 function canonicalHistory(
   history: Specs.ChangeHistory | null,
   label: string,
@@ -3440,10 +3920,18 @@ function canonicalHistory(
   if (history === null) return specsSuccess(null);
   const parsed = parseSpecs(SpecsChangeHistorySchema, history, label);
   if (!parsed.ok) return parsed;
+  return canonicalHistoryFromParsed(parsed.data, label);
+}
+
+function canonicalHistoryFromParsed(
+  history: Specs.ChangeHistory | null,
+  label: string,
+): Protocol.Result<Record<string, unknown> | null> {
+  if (history === null) return specsSuccess(null);
   const batches: Record<string, unknown>[] = [];
   const ids = new Set<string>();
-  for (let index = 0; index < parsed.data.batches.length; index += 1) {
-    const batch = parsed.data.batches[index]!;
+  for (let index = 0; index < history.batches.length; index += 1) {
+    const batch = history.batches[index]!;
     if (ids.has(batch.id)) {
       return specsFailure(
         "SOURCE_INVALID",
@@ -3478,8 +3966,8 @@ function canonicalHistory(
     batches.push({ id: batch.id, ...withoutId });
   }
   return specsSuccess({
-    protocol: parsed.data.protocol,
-    basedOnRevision: parsed.data.basedOnRevision,
+    protocol: history.protocol,
+    basedOnRevision: history.basedOnRevision,
     batches,
   });
 }
@@ -3488,7 +3976,7 @@ export function hashChangeBatch(
   batch: Omit<Specs.ChangeBatch, "id">,
 ): Protocol.Result<Protocol.Sha256> {
   const parsed = parseSpecs(
-    hardenedSchema<Omit<Specs.ChangeBatch, "id">>(
+    specsSchema<Omit<Specs.ChangeBatch, "id">>(
       specsChangeBatchWithoutIdRaw,
     ),
     batch,
@@ -3518,46 +4006,58 @@ export function hashHistory(
   return projection.ok ? domainHash("history", projection.data) : projection;
 }
 
+function hashParsedHistory(
+  history: Specs.ChangeHistory | null,
+): Protocol.Result<Specs.HistoryFingerprint> {
+  const projection = canonicalHistoryFromParsed(history, "history");
+  return projection.ok ? domainHash("history", projection.data) : projection;
+}
+
 export function hashMutation(
   snapshot: Omit<Specs.MutationSnapshot, "revision">,
 ): Protocol.Result<Specs.MutationRevision> {
   const parsed = parseSpecs(
-    hardenedSchema<Omit<Specs.MutationSnapshot, "revision">>(
+    specsSchema<Omit<Specs.MutationSnapshot, "revision">>(
       specsMutationSnapshotWithoutRevisionRaw,
     ),
     snapshot,
     "mutation",
   );
   if (!parsed.ok) return parsed;
-  const semantic = hashSnapshot((({ revision: _revision, ...rest }) => rest)(parsed.data.semantic));
+  return hashParsedMutation(parsed.data);
+}
+
+/** Reuse already parsed values while retaining all ordinary content checks. */
+function hashParsedMutation(
+  snapshot: Omit<Specs.MutationSnapshot, "revision">,
+): Protocol.Result<Specs.MutationRevision> {
+  const semantic = hashParsedSnapshot((({ revision: _revision, ...rest }) => rest)(snapshot.semantic));
   if (!semantic.ok) return semantic;
-  if (semantic.data !== parsed.data.semantic.revision) {
+  if (semantic.data !== snapshot.semantic.revision) {
     return specsFailure(
       "SOURCE_INVALID",
       "mutation semantic revision does not match semantic content",
       "mutation.semantic.revision",
     );
   }
-  const storage = hashStorage(
-    (({ fingerprint: _fingerprint, ...rest }) => rest)(parsed.data.storage),
-  );
+  const storage = hashParsedStorage(snapshot.storage);
   if (!storage.ok) return storage;
-  if (storage.data !== parsed.data.storage.fingerprint) {
+  if (storage.data !== snapshot.storage.fingerprint) {
     return specsFailure(
       "SOURCE_INVALID",
       "mutation storage fingerprint does not match storage content",
       "mutation.storage.fingerprint",
     );
   }
-  const history = hashHistory(parsed.data.history);
+  const history = hashParsedHistory(snapshot.history);
   if (!history.ok) return history;
-  const policy = canonicalPolicy(parsed.data.policy, "mutation.policy");
+  const policy = canonicalPolicy(snapshot.policy, "mutation.policy");
   if (!policy.ok) return policy;
   return domainHash("mutation", {
-    semanticRevision: parsed.data.semantic.revision,
-    storageFingerprint: parsed.data.storage.fingerprint,
+    semanticRevision: snapshot.semantic.revision,
+    storageFingerprint: snapshot.storage.fingerprint,
     policy: policy.data,
-    profileState: parsed.data.profileState,
+    profileState: snapshot.profileState,
     historyFingerprint: history.data,
   });
 }
@@ -3601,7 +4101,7 @@ export function hashReport(input: {
     })
     .strict();
   const parsed = parseSpecs(
-    hardenedSchema<{
+    specsSchema<{
       candidateRevision: Specs.SemanticRevision;
       validation: Specs.ValidationInput;
       issues: Protocol.Issue[];
@@ -3627,7 +4127,7 @@ export function hashEvidence(
   evidence: Omit<Specs.VerifiedEvidenceSnapshot, "fingerprint">,
 ): Protocol.Result<Specs.EvidenceFingerprint> {
   const parsed = parseSpecs(
-    hardenedSchema<Omit<Specs.VerifiedEvidenceSnapshot, "fingerprint">>(
+    specsSchema<Omit<Specs.VerifiedEvidenceSnapshot, "fingerprint">>(
       specsVerifiedEvidenceWithoutFingerprintRaw,
     ),
     evidence,
@@ -3746,8 +4246,14 @@ const specsRetiringFileRaw = z
   .object({
     schema: z.literal("ait-spec-retiring/1"),
     slices: z.array(specsRetiringSliceRaw),
+    continuation: specsSpecContinuationRaw.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    if (value.continuation === undefined) return;
+    const result = canonicalContinuation(value.continuation, "retiring.continuation", value.slices);
+    if (!result.ok) context.addIssue({ code: z.ZodIssueCode.custom, message: result.error });
+  });
 
 const specsProfileFileRaw = z
   .object({
@@ -3973,9 +4479,9 @@ function canonicalIndexEnvelope(
 }
 
 function canonicalRetiringEnvelope(
-  value: { schema: "ait-spec-retiring/1"; slices: Specs.RetiringSlice[] },
+  value: { schema: "ait-spec-retiring/1"; slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation },
   label: string,
-): Protocol.Result<{ schema: "ait-spec-retiring/1"; slices: Record<string, unknown>[] }> {
+): Protocol.Result<{ schema: "ait-spec-retiring/1"; slices: Record<string, unknown>[]; continuation?: Specs.SpecContinuation }> {
   const slices = sortUniqueBy(
     value.slices,
     (slice) => slice.id,
@@ -3992,7 +4498,15 @@ function canonicalRetiringEnvelope(
     if (!slice.ok) return slice;
     projected.push(slice.data);
   }
-  return specsSuccess({ schema: "ait-spec-retiring/1", slices: projected });
+  const continuation = value.continuation === undefined
+    ? undefined
+    : canonicalContinuation(value.continuation, `${label}.continuation`, value.slices);
+  if (continuation !== undefined && !continuation.ok) return continuation;
+  return specsSuccess({
+    schema: "ait-spec-retiring/1",
+    slices: projected,
+    ...(continuation === undefined ? {} : { continuation: continuation.data }),
+  });
 }
 
 function isExplicitInitializedEmpty(snapshot: Specs.Snapshot): boolean {
@@ -4003,6 +4517,7 @@ function isExplicitInitializedEmpty(snapshot: Specs.Snapshot): boolean {
     snapshot.artifacts.length === 0 &&
     snapshot.testCoverage.length === 0 &&
     snapshot.migration === undefined &&
+    snapshot.continuation === undefined &&
     snapshot.interfaceExports.length === 0 &&
     snapshot.dependencyUses.length === 0 &&
     snapshot.retiring.length === 0
@@ -4131,7 +4646,7 @@ function rawEntry(
 }
 
 function checkSnapshotIntegrity(snapshot: Specs.Snapshot): Protocol.Result<null> {
-  const revision = hashSnapshot(
+  const revision = hashParsedSnapshot(
     (({ revision: _revision, ...rest }) => rest)(snapshot),
   );
   if (!revision.ok) return revision;
@@ -4145,9 +4660,7 @@ function checkSnapshotIntegrity(snapshot: Specs.Snapshot): Protocol.Result<null>
 }
 
 function checkStorageIntegrity(storage: Specs.StorageSnapshot): Protocol.Result<null> {
-  const fingerprint = hashStorage(
-    (({ fingerprint: _fingerprint, ...rest }) => rest)(storage),
-  );
+  const fingerprint = hashParsedStorage(storage);
   if (!fingerprint.ok) return fingerprint;
   return fingerprint.data === storage.fingerprint
     ? specsSuccess(null)
@@ -4161,9 +4674,7 @@ function checkStorageIntegrity(storage: Specs.StorageSnapshot): Protocol.Result<
 function checkMutationIntegrity(
   mutation: Specs.MutationSnapshot,
 ): Protocol.Result<null> {
-  const revision = hashMutation(
-    (({ revision: _revision, ...rest }) => rest)(mutation),
-  );
+  const revision = hashParsedMutation(mutation);
   if (!revision.ok) return revision;
   return revision.data === mutation.revision
     ? specsSuccess(null)
@@ -4241,7 +4752,7 @@ function verifyNewProfileStorageConsistency(
     if (!profile.ok) return profile;
     const parsedProfile = decodeStrictJsonFile(
       profile.data,
-      hardenedSchema<CanonicalProfileFile>(specsProfileFileRaw),
+      specsSchema<CanonicalProfileFile>(specsProfileFileRaw),
       "before.storage.profile",
     );
     if (!parsedProfile.ok) return parsedProfile;
@@ -4264,7 +4775,7 @@ function verifyNewProfileStorageConsistency(
     if (!loaded.ok) return loaded;
     const parsed = decodeStrictJsonFile(
       loaded.data,
-      hardenedSchema<CanonicalGraphFile>(specsGraphFileRaw),
+      specsSchema<CanonicalGraphFile>(specsGraphFileRaw),
       "before.storage.graph",
     );
     if (!parsed.ok) return parsed;
@@ -4289,7 +4800,7 @@ function verifyNewProfileStorageConsistency(
     if (!loaded.ok) return loaded;
     const parsed = decodeStrictJsonFile(
       loaded.data,
-      hardenedSchema<CanonicalIndexFile>(specsIndexFileRaw),
+      specsSchema<CanonicalIndexFile>(specsIndexFileRaw),
       "before.storage.index",
     );
     if (!parsed.ok) return parsed;
@@ -4305,7 +4816,11 @@ function verifyNewProfileStorageConsistency(
   }
 
   const expectedRetiring = canonicalRetiringEnvelope(
-    { schema: "ait-spec-retiring/1", slices: before.semantic.retiring },
+    {
+      schema: "ait-spec-retiring/1",
+      slices: before.semantic.retiring,
+      ...(before.semantic.continuation === undefined ? {} : { continuation: before.semantic.continuation }),
+    },
     "before.semantic.retiring",
   );
   if (!expectedRetiring.ok) return expectedRetiring;
@@ -4317,9 +4832,10 @@ function verifyNewProfileStorageConsistency(
     if (!loaded.ok) return loaded;
     const parsed = decodeStrictJsonFile(
       loaded.data,
-      hardenedSchema<{
+      specsSchema<{
         schema: "ait-spec-retiring/1";
         slices: Specs.RetiringSlice[];
+        continuation?: Specs.SpecContinuation;
       }>(specsRetiringFileRaw),
       "before.storage.retiring",
     );
@@ -4353,7 +4869,7 @@ function verifyNewProfileStorageConsistency(
       if (!loaded.ok) return loaded;
       const parsed = decodeStrictJsonFile(
         loaded.data,
-        hardenedSchema<{
+        specsSchema<{
           schema: "ait-spec-history/1";
           history: Specs.ChangeHistory;
         }>(specsHistoryFileRaw),
@@ -4371,7 +4887,7 @@ function verifyNewProfileStorageConsistency(
           "before.storage.history",
         );
       }
-      const expectedHistory = canonicalHistory(before.history, "before.history");
+    const expectedHistory = canonicalHistoryFromParsed(before.history, "before.history");
       if (!expectedHistory.ok || expectedHistory.data === null) {
         return specsFailure(
           "SOURCE_INVALID",
@@ -4408,14 +4924,14 @@ function verifyNewProfileStorageConsistency(
     if (!loaded.ok) return loaded;
     const parsed = decodeStrictJsonFile(
       loaded.data,
-      hardenedSchema<{
+      specsSchema<{
         schema: "spec-migration/1";
         state: NonNullable<Specs.Snapshot["migration"]>;
       }>(specsMigrationFileRaw),
       "before.storage.migration",
     );
     if (!parsed.ok) return parsed;
-    const expectedProjection = semanticProjection(
+    const expectedProjection = semanticProjectionFromParsed(
       (({ revision: _revision, ...rest }) => rest)(before.semantic),
     );
     if (!expectedProjection.ok) return expectedProjection;
@@ -4427,7 +4943,7 @@ function verifyNewProfileStorageConsistency(
         "before.storage.migration",
       );
     }
-    const parsedSnapshotProjection = semanticProjection({
+    const parsedSnapshotProjection = semanticProjectionFromParsed({
       ...(({ revision: _revision, ...rest }) => rest)(before.semantic),
       migration: parsed.data.state,
     });
@@ -4447,6 +4963,103 @@ function verifyNewProfileStorageConsistency(
   return specsSuccess(null);
 }
 
+/**
+ * Compose one captured semantic/storage/policy view into the complete mutation
+ * snapshot and its real materialization.  This is intentionally package
+ * internal: callers provide the complete captured view, while this owner still
+ * recomputes every fingerprint and applies the existing materialization checks.
+ */
+export function finalizeCapturedMutation(input: {
+  semantic: Specs.Snapshot;
+  storage: Omit<Specs.StorageSnapshot, "fingerprint">;
+  policy: Specs.ValidationPolicy;
+  profileState: Specs.ProfileState;
+  history: Specs.ChangeHistory | null;
+}): Protocol.Result<{
+  snapshot: Specs.MutationSnapshot;
+  materialization: {
+    storage: Specs.StorageSnapshot;
+    writes: Foundation.WriteSet;
+  };
+}> {
+  const cloned = copySpecsInput(input);
+  if (!cloned.ok) {
+    return specsFailure(
+      "USAGE_ERROR",
+      "finalizeCapturedMutation contains cyclic or unsupported data",
+      "finalizeCapturedMutation",
+    );
+  }
+  type CapturedMutation = {
+    semantic: Specs.Snapshot;
+    storage: Omit<Specs.StorageSnapshot, "fingerprint">;
+    policy: Specs.ValidationPolicy;
+    profileState: Specs.ProfileState;
+    history: Specs.ChangeHistory | null;
+  };
+  const inputSchema = z
+      .object({
+        semantic: specsSnapshotRaw,
+        storage: specsStorageSnapshotWithoutFingerprintRaw,
+        policy: specsValidationPolicyRaw,
+        profileState: specsProfileStateRaw,
+        history: specsChangeHistoryRaw.nullable(),
+      })
+      .strict() as unknown as z.ZodType<CapturedMutation>;
+  const parsed = parseSpecs(inputSchema, cloned.value, "finalizeCapturedMutation");
+  if (!parsed.ok) return parsed;
+
+  const semanticIntegrity = checkSnapshotIntegrity(parsed.data.semantic);
+  if (!semanticIntegrity.ok) return semanticIntegrity;
+  const storageFingerprint = hashParsedStorage(parsed.data.storage);
+  if (!storageFingerprint.ok) return storageFingerprint;
+  const storage: Specs.StorageSnapshot = {
+    ...parsed.data.storage,
+    fingerprint: storageFingerprint.data,
+  };
+  const withoutRevision = {
+    semantic: parsed.data.semantic,
+    storage,
+    policy: parsed.data.policy,
+    profileState: parsed.data.profileState,
+    history: parsed.data.history,
+  };
+  const revision = hashParsedMutation(withoutRevision);
+  if (!revision.ok) return revision;
+  const snapshot: Specs.MutationSnapshot = {
+    ...withoutRevision,
+    revision: revision.data,
+  };
+
+  // Reuse the materialization algorithm after copying and validating input.
+  const materialized = materializeParsedSpecStorage({
+    before: snapshot,
+    after: snapshot.semantic,
+    history: snapshot.history,
+    profileState: snapshot.profileState,
+  });
+  if (!materialized.ok) return materialized;
+
+  try {
+    // The snapshot already belongs to this invocation's isolated input copy.
+    // Clone only the other complete branch: cloning the combined result would
+    // retain aliases between snapshot and materialization.
+    const isolatedMaterialization = structuredClone(materialized.data) as {
+      storage: Specs.StorageSnapshot;
+      writes: Foundation.WriteSet;
+    };
+    return specsSuccess({
+      snapshot,
+      materialization: isolatedMaterialization,
+    });
+  } catch {
+    return specsFailure(
+      "INTERNAL_ERROR",
+      "finalizeCapturedMutation could not isolate its result branches",
+    );
+  }
+}
+
 export function materializeSpecStorage(input: {
   before: Specs.MutationSnapshot;
   after: Specs.Snapshot;
@@ -4456,7 +5069,7 @@ export function materializeSpecStorage(input: {
   storage: Specs.StorageSnapshot;
   writes: Foundation.WriteSet;
 }> {
-  const inputSchema = hardenedSchema<{
+  const inputSchema = specsSchema<{
     before: Specs.MutationSnapshot;
     after: Specs.Snapshot;
     history: Specs.ChangeHistory | null;
@@ -4473,10 +5086,23 @@ export function materializeSpecStorage(input: {
   );
   const parsed = parseSpecs(inputSchema, input, "materializeSpecStorage");
   if (!parsed.ok) return parsed;
-  const { before, after, history, profileState } = parsed.data;
+  return materializeParsedSpecStorage(parsed.data);
+}
+
+/** The two input entries above validate before calling this core. */
+function materializeParsedSpecStorage(input: {
+  before: Specs.MutationSnapshot;
+  after: Specs.Snapshot;
+  history: Specs.ChangeHistory | null;
+  profileState: Specs.ProfileState;
+}): Protocol.Result<{
+  storage: Specs.StorageSnapshot;
+  writes: Foundation.WriteSet;
+}> {
+  const { before, after, history, profileState } = input;
 
   if (history !== null) {
-    const historyIntegrity = hashHistory(history);
+    const historyIntegrity = hashParsedHistory(history);
     if (!historyIntegrity.ok) return historyIntegrity;
   }
 
@@ -4899,31 +5525,18 @@ export function materializeSpecStorage(input: {
   if (!index.ok) return index;
   const indexBytes = encodeCanonicalFile(index.data);
   if (!indexBytes.ok) return indexBytes;
-  const retiringSlices = sortUniqueBy(
-    after.retiring,
-    (slice) => slice.id,
-    (left, right) => compareText(left.id, right.id),
-    "after.retiring",
-  );
-  if (!retiringSlices.ok) return retiringSlices;
-  const canonicalSlices: Record<string, unknown>[] = [];
-  for (let indexValue = 0; indexValue < retiringSlices.data.length; indexValue += 1) {
-    const slice = canonicalRetiringSlice(
-      retiringSlices.data[indexValue]!,
-      `after.retiring[${indexValue}]`,
-    );
-    if (!slice.ok) return slice;
-    canonicalSlices.push(slice.data);
-  }
-  const retiringBytes = encodeCanonicalFile({
+  const retiringProjection = canonicalRetiringEnvelope({
     schema: "ait-spec-retiring/1",
-    slices: canonicalSlices,
-  });
+    slices: after.retiring,
+    ...(after.continuation === undefined ? {} : { continuation: after.continuation }),
+  }, "after.retiring");
+  if (!retiringProjection.ok) return retiringProjection;
+  const retiringBytes = encodeCanonicalFile(retiringProjection.data);
   if (!retiringBytes.ok) return retiringBytes;
 
   let historyBytes: Uint8Array | null = null;
   if (history !== null && expected.historyPath !== null) {
-    const historyProjection = canonicalHistory(history, "history");
+    const historyProjection = canonicalHistoryFromParsed(history, "history");
     if (!historyProjection.ok) return historyProjection;
     const encodedHistory = encodeCanonicalFile({
       schema: "ait-spec-history/1",
@@ -4935,7 +5548,7 @@ export function materializeSpecStorage(input: {
 
   let migrationBytes: Uint8Array | null = null;
   if (after.migration !== undefined) {
-    const projection = semanticProjection(
+    const projection = semanticProjectionFromParsed(
       (({ revision: _revision, ...rest }) => rest)(after),
     );
     if (!projection.ok) return projection;
@@ -5240,7 +5853,9 @@ export function materializeSpecStorage(input: {
     ),
     entries,
   };
-  const fingerprint = hashStorage(nextWithoutFingerprint);
+  // Every source entry is from this call's isolated parsed input or a new
+  // module-created rawEntry; no external callback runs during construction.
+  const fingerprint = hashParsedStorage(nextWithoutFingerprint);
   if (!fingerprint.ok) return fingerprint;
   return specsSuccess({
     storage: { ...nextWithoutFingerprint, fingerprint: fingerprint.data },

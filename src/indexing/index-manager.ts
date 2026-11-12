@@ -5,7 +5,7 @@
  * - 不校验索引内容的业务合法性（孤儿/幽灵归 new_model 域）；
  * - legacy IndexManager 不读 specgraph；具名新入口只消费 snapshot 已核验的权威图；
  * - Markdown 边界委托 doc_model 域的纯 parser，本文件只负责读取原字节；
- * - 不做非原子写（一切落盘经 foundation 的 saveModel → 原子写）。
+ * - 不做非原子写（落盘经 foundation 的 saveModel 或有限 commitWriteSet）。
  *
  * baseline 与 per-version 索引分文件：
  *   `.meta/chunks-index.yaml` 与 `.meta/chunks-index-<version>.yaml`。
@@ -16,14 +16,13 @@
  */
 
 import * as fs from "node:fs";
-import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { isDeepStrictEqual, TextDecoder } from "node:util";
 import {
+  commitWriteSet,
   ensureWithin,
   stripMdExt,
   toPosixRel,
-  withVerifiedOperation,
 } from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import type * as Foundation from "../foundation/types.js";
@@ -47,7 +46,6 @@ import {
 } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
-import { executeMutation, prepareMutation } from "../transactions/mutations.js";
 
 // ---------------------------------------------------------------------------
 // 类型（索引数据模型以 doc-model/schemas 为单一权威，此处仅 re-export）
@@ -214,10 +212,7 @@ function listMarkdownFiles(dir: string): string[] {
 // spec-evolution/1 显式维护入口
 // ---------------------------------------------------------------------------
 
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
-
 interface BaselineRebuildPlan {
-  before: Specs.MutationSnapshot;
   index: Specs.BaselineIndex;
   writes: Foundation.WriteSet;
 }
@@ -235,7 +230,6 @@ function resultFailure<T>(
     line?: number;
     retryable?: boolean;
     effect?: "none" | "rolled-back" | "partial";
-    recoveryId?: string | null;
     issueCode?: string;
   } = {},
 ): Protocol.Result<T> {
@@ -255,92 +249,20 @@ function resultFailure<T>(
       issues: [issue],
       retryable: options.retryable ?? false,
       effect: options.effect ?? "none",
-      recoveryId: options.recoveryId ?? null,
     },
   };
 }
 
 function plainDataRecord(value: unknown): Record<string, unknown> | null {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return null;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  const output: Record<string, unknown> = {};
-  for (const key of Reflect.ownKeys(descriptors)) {
-    if (typeof key !== "string") return null;
-    const descriptor = descriptors[key];
-    if (
-      descriptor === undefined ||
-      descriptor.get !== undefined ||
-      descriptor.set !== undefined
-    ) {
-      return null;
-    }
-    output[key] = descriptor.value;
-  }
-  return output;
-}
-
-function sameVersion(
-  left: Protocol.VersionRef | null,
-  right: Protocol.VersionRef | null,
-): boolean {
-  if (left === null || right === null) return left === right;
-  return left.kind === right.kind &&
-    (left.kind === "baseline" ||
-      (right.kind === "version" && left.id === right.id));
-}
-
-function sameStorageKey(left: Specs.StorageKey, right: Specs.StorageKey): boolean {
-  return (
-    left.role === right.role &&
-    sameVersion(left.version, right.version) &&
-    left.file === right.file
-  );
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
 }
 
 function beforeFor(entry: Specs.StorageEntry): Foundation.Before {
   return entry.state === "loaded"
     ? { state: "loaded", sha256: entry.sha256 }
     : { state: "absent" };
-}
-
-function matchesBefore(
-  entry: Specs.StorageEntry,
-  before: Foundation.Before,
-): boolean {
-  return before.state === "absent"
-    ? entry.state === "absent"
-    : entry.state === "loaded" && entry.sha256 === before.sha256;
-}
-
-function matchesPlannedAfter(
-  entry: Specs.StorageEntry,
-  change: Foundation.Write,
-): boolean {
-  if (change.action === "delete") return entry.state === "absent";
-  if (entry.state !== "loaded") return false;
-  const expectedSha256 = createHash("sha256").update(change.bytes).digest("hex");
-  return (
-    entry.sha256 === expectedSha256 &&
-    Buffer.from(entry.bytes).equals(Buffer.from(change.bytes))
-  );
-}
-
-function writeSetFingerprint(writeSet: Foundation.WriteSet): Protocol.Sha256 {
-  const hash = createHash("sha256").update("ait-index-rebuild-write/1\0", "utf8");
-  hash.update(path.resolve(writeSet.scope.root), "utf8");
-  for (const change of [...writeSet.changes].sort((left, right) =>
-    left.path < right.path ? -1 : left.path > right.path ? 1 : 0
-  )) {
-    hash.update(`\0${change.path}\0${change.before.state}\0`, "utf8");
-    if (change.before.state === "loaded") hash.update(change.before.sha256, "utf8");
-    hash.update(`\0${change.action}\0`, "utf8");
-    if (change.action === "write") {
-      hash.update(createHash("sha256").update(change.bytes).digest("hex"), "utf8");
-    }
-  }
-  return hash.digest("hex");
 }
 
 function decodeUtf8(
@@ -499,7 +421,6 @@ function planLegacyBaseline(
     const compatible = asSpecsBaselineIndex(previous.data, "legacy 基线索引");
     if (!compatible.ok) return compatible;
     return resultSuccess({
-      before,
       index: compatible.data,
       writes: { scope: { root: before.semantic.project.cwd }, changes: [] },
     });
@@ -522,7 +443,6 @@ function planLegacyBaseline(
   const compatible = asSpecsBaselineIndex(candidate.data, "重建后的 legacy 基线索引");
   if (!compatible.ok) return compatible;
   return resultSuccess({
-    before,
     index: compatible.data,
     writes: {
       scope: { root: before.semantic.project.cwd },
@@ -615,7 +535,6 @@ function planNewBaseline(
   const index = adaptNewBaselineIndex(before.semantic);
   if (!index.ok) return index;
   return resultSuccess({
-    before,
     index: index.data,
     writes: { scope: materialized.data.writes.scope, changes: writes },
   });
@@ -632,163 +551,10 @@ function planBaselineRebuild(
     : planLegacyBaseline(before);
 }
 
-function sameCapturedStorageEntry(
-  left: Specs.StorageEntry,
-  right: Specs.StorageEntry,
-): boolean {
-  if (left.path !== right.path || !sameStorageKey(left.key, right.key)) return false;
-  if (left.state !== right.state) return false;
-  return left.state === "absent" ||
-    (right.state === "loaded" &&
-      left.sha256 === right.sha256 &&
-      Buffer.from(left.bytes).equals(Buffer.from(right.bytes)));
-}
-
-async function revalidateBaselinePlan(
-  plan: BaselineRebuildPlan,
-): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  const current = await readMutationSnapshot({
-    project: plan.before.semantic.project,
-    version: { kind: "baseline" },
-  });
-  if (!current.ok) return current;
-
-  if (
-    current.data.semantic.profile !== plan.before.semantic.profile ||
-    current.data.policy.fingerprint !== plan.before.policy.fingerprint ||
-    current.data.profileState.persisted !== plan.before.profileState.persisted ||
-    current.data.profileState.view !== plan.before.profileState.view ||
-    !isDeepStrictEqual(
-      current.data.profileState.transition,
-      plan.before.profileState.transition,
-    ) ||
-    !isDeepStrictEqual(current.data.storage.layout, plan.before.storage.layout) ||
-    !isDeepStrictEqual(current.data.storage.completeRoots, plan.before.storage.completeRoots)
-  ) {
-    return resultFailure(
-      "STALE_INPUT",
-      "索引重建的项目、profile、配置或完整正文清单已变化",
-      { retryable: true },
-    );
-  }
-
-  const currentEntries = new Map(
-    current.data.storage.entries.map((entry) => [entry.path, entry]),
-  );
-  const beforeEntries = new Map(
-    plan.before.storage.entries.map((entry) => [entry.path, entry]),
-  );
-  if (
-    currentEntries.size !== beforeEntries.size ||
-    [...currentEntries.keys()].some((entryPath) => !beforeEntries.has(entryPath))
-  ) {
-    return resultFailure("STALE_INPUT", "索引重建的存储条目集合已变化", {
-      retryable: true,
-    });
-  }
-
-  const changes = new Map(plan.writes.changes.map((change) => [change.path, change]));
-  for (const [entryPath, captured] of beforeEntries) {
-    const observed = currentEntries.get(entryPath)!;
-    const change = changes.get(entryPath);
-    if (change === undefined) {
-      if (!sameCapturedStorageEntry(captured, observed)) {
-        return resultFailure(
-          "STALE_INPUT",
-          `索引重建来源在执行前变化: ${entryPath}`,
-          { file: entryPath, retryable: true },
-        );
-      }
-      continue;
-    }
-    if (!sameStorageKey(captured.key, observed.key) || !matchesBefore(captured, change.before)) {
-      return resultFailure(
-        "SOURCE_INVALID",
-        `索引写集与捕获的原状态不一致: ${entryPath}`,
-        { file: entryPath },
-      );
-    }
-    if (!matchesBefore(observed, change.before) && !matchesPlannedAfter(observed, change)) {
-      return resultFailure(
-        "STALE_INPUT",
-        `索引目标既不是批准前态也不是计划后态: ${entryPath}`,
-        { file: entryPath, retryable: true },
-      );
-    }
-  }
-  return resultSuccess({ revision: plan.before.revision });
-}
-
-async function commitBaselinePlan(
-  plan: BaselineRebuildPlan,
-): Protocol.AsyncResult<null> {
-  if (plan.writes.changes.length === 0) return resultSuccess(null);
-  if (!SHA256_PATTERN.test(plan.before.revision)) {
-    return resultFailure("SOURCE_INVALID", "索引重建来源 revision 不是 SHA-256");
-  }
-  const requestFingerprint = writeSetFingerprint(plan.writes);
-  const mutationId = `index-rebuild-${createHash("sha256")
-    .update(`${plan.before.revision}\0${requestFingerprint}`, "utf8")
-    .digest("hex")}`;
-  // The transaction engine exposes domain purposes rather than API method names.
-  const purpose = "spec.apply";
-  const prepared = await prepareMutation({
-    project: plan.before.semantic.project,
-    mutationId,
-    requestFingerprint,
-    intent: {
-      version: { kind: "baseline" },
-      purpose,
-      sourceRevision: plan.before.revision,
-    },
-    fileSets: [plan.writes],
-  });
-  if (!prepared.ok) return prepared;
-  const approval: Foundation.OperationApproval = {
-    project: plan.before.semantic.project,
-    version: { kind: "baseline" },
-    purpose,
-    expectedRevision: plan.before.revision,
-    grants: prepared.data.executionUses.map((use) => use.grant),
-  };
-  return withVerifiedOperation({
-    authorize: async () => resultSuccess(approval),
-    revalidate: async () => revalidateBaselinePlan(plan),
-    execute: async (operation) => {
-      const outcome = await executeMutation({ operation, plan: prepared.data });
-      if (!outcome.ok) return outcome;
-      if (outcome.data.status === "completed") return resultSuccess(null);
-      return resultFailure(
-        "WRITE_FAILED",
-        `索引重建事务以 ${outcome.data.status} 结束`,
-        {
-          effect: outcome.data.status === "rolled-back" ? "rolled-back" : "partial",
-          recoveryId: outcome.data.recoveryId,
-          retryable: outcome.data.status === "rolled-back",
-        },
-      );
-    },
-  });
-}
-
-function actualBaselineIndex(
-  snapshot: Specs.MutationSnapshot,
-): Protocol.Result<Specs.BaselineIndex> {
-  if (snapshot.semantic.profile === "spec-evolution/1") {
-    return adaptNewBaselineIndex(snapshot.semantic);
-  }
-  const entry = baselineIndexEntry(snapshot);
-  if (!entry.ok) return entry;
-  const legacy = parseLegacyBaselineEntry(entry.data);
-  return legacy.ok
-    ? asSpecsBaselineIndex(legacy.data, "已保存的 legacy 基线索引")
-    : legacy;
-}
-
 /**
- * 新 profile 的显式基线索引维护入口。读取由 snapshot 统一对账；写入仅包含
- * 受批准的 index 路径，并通过可恢复事务在执行前复核全部来源与完整目录清单。
- * legacy IndexManager 类保持原同步兼容接口，不经本入口改写历史版本索引。
+ * 显式重建当前基线索引。snapshot 只提供本次读取事实；纯计算完成后，
+ * 通过 foundation 提交唯一索引目标的有限写集。无变化时保持原索引字节。
+ * legacy IndexManager 类继续提供原同步兼容接口，不改写已合入版本索引。
  */
 export async function rebuildBaseline(input: {
   project: Protocol.ProjectContext;
@@ -813,23 +579,9 @@ export async function rebuildBaseline(input: {
     if (!before.ok) return before;
     const planned = planBaselineRebuild(before.data);
     if (!planned.ok) return planned;
-    const committed = await commitBaselinePlan(planned.data);
+    const committed = await commitWriteSet({ writeSet: planned.data.writes });
     if (!committed.ok) return committed;
-    if (planned.data.writes.changes.length === 0) {
-      return resultSuccess({ index: planned.data.index });
-    }
-    const after = await readMutationSnapshot({
-      project: planned.data.before.semantic.project,
-      version: { kind: "baseline" },
-    });
-    if (!after.ok) return after;
-    if (after.data.semantic.profile !== planned.data.before.semantic.profile) {
-      return resultFailure("STALE_INPUT", "索引重建完成后项目 profile 已变化", {
-        retryable: true,
-      });
-    }
-    const index = actualBaselineIndex(after.data);
-    return index.ok ? resultSuccess({ index: index.data }) : index;
+    return resultSuccess({ index: planned.data.index });
   } catch (error) {
     if (error instanceof ChunkParseError) {
       return resultFailure("SOURCE_INVALID", error.message, {
@@ -849,6 +601,24 @@ export async function rebuildBaseline(input: {
 // IndexManager
 // ---------------------------------------------------------------------------
 
+const legacyIndexRebuildPreflightFailures = new WeakSet<Error>();
+
+/** 包内直属适配器专用；init/merge 的嵌套重建不能据此宣称整体 none。 */
+export function isLegacyIndexRebuildPreflightFailure(error: unknown): error is Error {
+  return error instanceof Error && legacyIndexRebuildPreflightFailures.has(error);
+}
+
+function legacyIndexRebuildPreflight<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof Error && !("details" in error && error.details !== undefined)) {
+      legacyIndexRebuildPreflightFailures.add(error);
+    }
+    throw error;
+  }
+}
+
 export class IndexManager {
   private readonly root: ProjectRoot;
 
@@ -865,6 +635,7 @@ export class IndexManager {
    * 索引不存内容哈希。
    */
   rebuildBaseline(): BaselineIndex {
+    const index = legacyIndexRebuildPreflight(() => {
     const previous = this.previousSummaries();
     const scanned = this.scanDocsChunks();
     const chunks: BaselineChunkEntry[] = scanned.map(({ file, chunk }) => ({
@@ -883,6 +654,8 @@ export class IndexManager {
       updated: new Date().toISOString(),
       chunks,
     };
+    return index;
+    });
     saveModel(this.indexPath(), index);
     return index;
   }

@@ -143,6 +143,33 @@ function forcesNonInteractiveSsh(entry: string): boolean {
   );
 }
 
+function usesOnlyExactEmptyTemplate(request: GitRequest): boolean {
+  const hasTemplateConfig = (entry: string): boolean =>
+    entry.slice(0, entry.indexOf('=') < 0 ? entry.length : entry.indexOf('=')).toLowerCase().includes('template');
+  const reject = (): never => { throw new Error('Only one exact empty --template= is permitted for git init or clone'); };
+  const templateConfig = (request.options.config ?? []).some(hasTemplateConfig);
+  let emptyTemplates = 0;
+  for (let index = 1; index < request.args.length; index += 1) {
+    const argument = request.args[index]!;
+    if (argument === '--') break;
+    if (argument === '--template=') {
+      if (request.args[0] !== 'init' && request.args[0] !== 'clone') reject();
+      emptyTemplates += 1;
+      continue;
+    }
+    const option = argument.slice(0, argument.indexOf('=') < 0 ? argument.length : argument.indexOf('='));
+    const name = option.replace(/^-+/, '').toLowerCase();
+    if (argument.startsWith('--') && name.length > 0 && ('template'.startsWith(name) || name.includes('template'))) reject();
+    if ((argument === '-c' || argument === '--config' || argument === '--config-env') &&
+        request.args[index + 1] !== undefined && hasTemplateConfig(request.args[index + 1]!)) reject();
+    if (argument.startsWith('-c') && argument.length > 2 && hasTemplateConfig(argument.slice(2))) reject();
+    if ((argument.startsWith('--config=') || argument.startsWith('--config-env=')) &&
+        hasTemplateConfig(argument.slice(argument.indexOf('=') + 1))) reject();
+  }
+  if (templateConfig || emptyTemplates > 1) reject();
+  return emptyTemplates === 1;
+}
+
 async function execute(request: GitRequest): Promise<GitResult> {
   let status: number | null = null;
   let stdout = '';
@@ -152,7 +179,9 @@ async function execute(request: GitRequest): Promise<GitResult> {
   try {
     const { simpleGit } = await import('simple-git');
     const { environment, allowed } = createEnvironment(request);
-    const config = [...(request.options.config ?? []), 'credential.interactive=false', 'core.askPass='];
+    const emptyTemplate = usesOnlyExactEmptyTemplate(request);
+    const config = [...(request.options.config ?? []), 'credential.interactive=false', 'core.askPass=',
+      ...(process.platform === 'win32' ? ['core.longpaths=true'] : [])];
     const credentialHelperConfigs = config.filter((value) =>
       /^credential(?:\..+)?\.helper=/i.test(value),
     );
@@ -169,6 +198,7 @@ async function execute(request: GitRequest): Promise<GitResult> {
       allowUnsafeSshCommand:
         sshCommandConfigs.length > 0 && sshCommandConfigs.every(forcesNonInteractiveSsh),
       allowUnsafeProtocolOverride: environment.GIT_ALLOW_PROTOCOL !== undefined,
+      ...(emptyTemplate ? { allowUnsafeTemplateDir: true } : {}),
     };
 
     const git = simpleGit({

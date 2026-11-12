@@ -1,6 +1,6 @@
 // [TDD]-system_contract_tests: installed contracts and Python-project takeover.
 // The deterministic host generator verifies bytes and provenance, not LLM quality.
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -15,7 +15,7 @@ type Data = Record<string, any>;
 type Entry = "dispatch" | "bin" | "wrapper";
 type Snapshot = Map<string, Buffer>;
 interface Run { status: number; stdout: string; stderr: string }
-interface Envelope { ok: boolean; data?: Data; code?: string; error?: string; presentation?: Data }
+interface Envelope { ok: boolean; data?: Data; code?: string; error?: string; presentation?: Data; details?: Data }
 interface Delivery {
   bundle_path: string; sha256: string; bytes: number; version: string;
   target_file: string; tdd_root: string; source_file: string; generation_token: string;
@@ -31,6 +31,7 @@ const TDD = "[TDD]-system-contract";
 const CHILD_FSD = "[FSD]-system-contract";
 const PUBLIC_FUNCTIONS = ["createCoreApi", "dispatch"];
 const CORPORA = (process.env.AIT_CORPUS_DIRS ?? "").split(";").map((item) => item.trim()).filter(Boolean);
+const REAL_CORPUS_INPUTS = process.env.AIT_REAL_CORPUS_INPUTS?.trim() || "";
 let suiteDir: string;
 let consumer: string;
 let bin: string;
@@ -41,6 +42,13 @@ const sourceArtifacts: Map<string, Snapshot> = new Map();
 const sourceDependencies: Map<string, Snapshot> = new Map();
 const acceptanceProjects = new Set<string>();
 const originalAcceptance = new Map<string, string | null>();
+let suitePromise: Promise<void> | undefined;
+let hadFailure = false;
+const environmentKeys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "npm_config_cache"];
+const originalEnvironment = new Map(environmentKeys.map((key) => [key, process.env[key]]));
+afterEach((context) => {
+  if (context.task.result?.state === "fail") hadFailure = true;
+});
 
 function write(file: string, content: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -320,8 +328,21 @@ async function cloneTakeover(sourceDocs: string): Promise<string> {
   const hostTracked = await tracking(source);
   const docsTracked = await tracking(sourceDocs);
   for (const [from, to, tracked] of [[source, cwd, hostTracked], [sourceDocs, projectDocs(cwd), docsTracked]] as const) {
+    const worktreeArgs = ["ls-files", "--others", "--exclude-standard", "-z", "--"];
+    const untracked = (await git(from, worktreeArgs)).split("\0").filter(Boolean).sort();
+    const sourceIndex = path.join(from, ".git", "index"), copiedIndex = path.join(to, ".git", "index");
+    const index = fs.existsSync(sourceIndex) ? fs.readFileSync(sourceIndex) : null;
     for (const file of tracked) expect(copyArtifact(from, to, file), `Tracked source missing: ${from}/${file}`).toBe(true);
+    for (const file of untracked) {
+      expect(file.endsWith("/") || file.split("/").some((component) => [".git", "node_modules"].includes(component.toLowerCase())),
+        `Untracked source must be a regular fixture file outside Git and dependency storage: ${file}`).toBe(false);
+      expect(copyArtifact(from, to, file), `Untracked source missing: ${from}/${file}`).toBe(true);
+      expect(fs.readFileSync(path.join(to, file)).equals(fs.readFileSync(path.join(from, file))), `Changed copied bytes: ${file}`).toBe(true);
+    }
     await copyRepository(from, to);
+    expect(fs.existsSync(copiedIndex) ? fs.readFileSync(copiedIndex) : null).toEqual(index);
+    expect(fs.existsSync(sourceIndex) ? fs.readFileSync(sourceIndex) : null).toEqual(index);
+    expect((await git(to, worktreeArgs)).split("\0").filter(Boolean).sort()).toEqual(untracked);
   }
   acceptanceProjects.add(path.resolve(cwd));
   originalAcceptance.set(cwd, acceptanceCommand(cwd));
@@ -341,6 +362,29 @@ async function runWrapper(cwd: string, argv: string[]): Promise<Run> {
 }
 async function refreshInstalledWrapper(cwd: string): Promise<void> {
   const before = managed(cwd);
+  const docs = owned(projectDocs(owned(cwd))), admin = path.join(docs, ".git");
+  unlinkedPath(docs);
+  const adminStat = fs.lstatSync(admin, { throwIfNoEntry: false });
+  if (adminStat === undefined) {
+    // cloneDocs copies historical data, not Git storage. Prepare only this
+    // independent fixture; an existing or damaged admin is never repaired.
+    const copiedBytes = snapshot(docs), copied = [...copiedBytes.keys()].sort();
+    const rejectNestedGit = (directory: string): void => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if (entry.name.toLowerCase() === ".git") throw new Error(`Refusing nested Git storage in a document fixture: ${path.join(directory, entry.name)}`);
+        if (entry.isDirectory()) rejectNestedGit(path.join(directory, entry.name));
+      }
+    };
+    rejectNestedGit(docs);
+    const tracked = copied.filter((file) => !file.startsWith(".ait/") && file !== ".meta/config.local.yaml");
+    await seedGit(docs, tracked, copied, false);
+    expectSame(copiedBytes, new Map([...snapshot(docs)].filter(([file]) => !file.startsWith(".git/"))));
+    expectSame(before, managed(cwd));
+  } else {
+    expect(adminStat.isDirectory() && !adminStat.isSymbolicLink(), "Existing fixture Git storage must be its own real directory").toBe(true);
+  }
+  expect(path.resolve((await git(docs, ["rev-parse", "--show-toplevel"])).trim())).toBe(docs);
+  expect(path.resolve((await git(docs, ["rev-parse", "--absolute-git-dir"])).trim())).toBe(admin);
   await ok(cwd, ["init", "--refresh-wrapper"], "bin");
   expectSame(before, managed(cwd));
   const wrapper = fs.readFileSync(wrapperPath(cwd));
@@ -361,12 +405,13 @@ function run(executable: string, args: string[], cwd: string, timeout = TIMEOUT,
       GIT_AUTHOR_NAME: "AIT contract tests", GIT_AUTHOR_EMAIL: "ait-tests@example.invalid",
       GIT_COMMITTER_NAME: "AIT contract tests", GIT_COMMITTER_EMAIL: "ait-tests@example.invalid" };
     for (const name of Object.keys(env)) {
-      if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG.*)$/.test(name)) delete env[name];
+      if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG_PARAMETERS|CONFIG_(KEY|VALUE)_\d+)$/.test(name)) delete env[name];
     }
     // Only takeover children lose the corpus list. Their acceptance may invoke this
     // very suite, which must still run its built-in case without recursive takeover.
     if (acceptanceProjects.has(path.resolve(cwd))) {
       delete env.AIT_CORPUS_DIRS;
+      delete env.AIT_REAL_CORPUS_INPUTS;
       const scripts = path.join(cwd, ".venv", process.platform === "win32" ? "Scripts" : "bin");
       if (fs.existsSync(scripts)) env.PATH = `${scripts}${path.delimiter}${env.PATH ?? ""}`;
     }
@@ -380,9 +425,15 @@ function run(executable: string, args: string[], cwd: string, timeout = TIMEOUT,
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (text: string) => { stdout += text; });
     child.stderr.on("data", (text: string) => { stderr += text; });
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`Timed out: ${executable} ${args.join(" ")}\n${stderr}`)); }, timeout);
-    child.on("error", (error) => { clearTimeout(timer); reject(error); });
-    child.on("close", (status) => { clearTimeout(timer); resolve({ status: status ?? -1, stdout, stderr }); });
+    let timedOut = false; let failure: Error | undefined;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeout);
+    const onError = (error: Error): void => { failure = error; };
+    child.once("error", onError);
+    child.once("close", (status) => {
+      clearTimeout(timer); child.removeListener("error", onError);
+      if (timedOut) reject(new Error(`Timed out after ${timeout}ms: ${executable} ${args.join(" ")}\n${stderr}`));
+      else if (failure !== undefined) reject(failure); else resolve({ status: status ?? -1, stdout, stderr });
+    });
   });
 }
 async function npm(args: string[], cwd: string): Promise<Run> {
@@ -416,6 +467,24 @@ function noAdvice(value: unknown): void {
     noAdvice(child);
   }
 }
+function failureEnvelope(value: Envelope): void {
+  expect(value.ok).toBe(false);
+  expect(Object.keys(value).sort()).toEqual(value.details === undefined ? ["code", "error", "ok"] : ["code", "details", "error", "ok"]);
+  expect(value.code).toBeTypeOf("string");
+  expect(value.error).toBeTypeOf("string");
+  if (value.code === "TRANSPORT_RESULT_UNKNOWN") expect(value).not.toHaveProperty("details");
+  if (value.details !== undefined) {
+    expect(Object.keys(value.details).sort()).toEqual(["effect", "issues", "retryable"]);
+    expect(["none", "rolled_back", "partial"]).toContain(value.details.effect);
+    expect(value.details.retryable).toBeTypeOf("boolean");
+    expect(Array.isArray(value.details.issues)).toBe(true);
+    for (const issue of value.details.issues as Data[]) {
+      expect(issue.code).toBeTypeOf("string"); expect(issue.message).toBeTypeOf("string");
+      expect(Object.keys(issue).every((key) => ["code", "message", "chunk_id", "file"].includes(key))).toBe(true);
+      for (const key of ["chunk_id", "file"]) if (Object.hasOwn(issue, key)) expect(issue[key]).toBeTypeOf("string");
+    }
+  }
+}
 async function command(cwd: string, argv: string[], entry: Entry = "dispatch"): Promise<Envelope> {
   const result = entry === "wrapper" ? await runWrapper(cwd, argv) : entry === "bin"
     ? await run(process.execPath, [bin, ...argv], cwd)
@@ -427,9 +496,7 @@ async function command(cwd: string, argv: string[], entry: Entry = "dispatch"): 
   if (value.ok) {
     expect(Object.keys(value).sort()).toEqual(value.presentation === undefined ? ["data", "ok"] : ["data", "ok", "presentation"]);
   } else {
-    expect(Object.keys(value).sort()).toEqual(["code", "error", "ok"]);
-    expect(value.code).toBeTypeOf("string");
-    expect(value.error).toBeTypeOf("string");
+    failureEnvelope(value);
   }
   return value;
 }
@@ -443,7 +510,8 @@ async function coreCall(cwd: string, name: string, input: unknown = null): Promi
   const value = oneJson(result);
   expect(result.stderr, result.stdout).toBe("");
   expect(result.status, result.stdout).toBe(value.ok ? 0 : 1);
-  expect(Object.keys(value).sort()).toEqual(value.ok ? ["data", "ok"] : ["code", "error", "ok"]);
+  if (value.ok) expect(Object.keys(value).sort()).toEqual(["data", "ok"]);
+  else failureEnvelope(value as unknown as Envelope);
   noAdvice(value);
   return value;
 }
@@ -729,7 +797,7 @@ check<T.MemoryDelivery>(core.delivery.prepare({ tddRootId: "[TDD]-demo" }));
 check<T.MemoryDelivery>(core.delivery.prepare({ tddRootId: "[TDD]-demo", output: "memory" }));
 check<T.DeliveryPointer>(core.delivery.prepare({ tddRootId: "[TDD]-demo", output: "file" }));
 declare const deliveryInput: T.DeliveryPrepareInput;
-check<T.MemoryDelivery | T.DeliveryPointer>(core.delivery.prepare(deliveryInput));
+check<T.MemoryDelivery | T.DeliveryPointer | T.DeletionMemory | T.DeletionPointer>(core.delivery.prepare(deliveryInput));
 check<T.DepsResult>(core.graph.query({ target: "[FSD]-demo", direction: "out", rels: ["details", "depends_on"], version: "baseline" }));
 check<T.ImpactResult>(core.graph.impact({ target: "[FSD]-demo" }));
 check<T.SpecGraph>(core.graph.sync());
@@ -978,8 +1046,13 @@ assert.equal(process.cwd(), cwd);
 console.log(JSON.stringify({ completed: true, version, target, memoryBytes: delivery.bytes, ticks }));
 `;
 
-beforeAll(async () => {
+async function initializeSuite(): Promise<void> {
   suiteDir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-system-contracts-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ait-sch-")); deliveries.add(home);
+  write(path.join(home, "gitconfig"), "[user]\n\tname = AIT contract tests\n\temail = ait-tests@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n");
+  for (const key of environmentKeys) delete process.env[key];
+  Object.assign(process.env, { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"), GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
+    GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0", npm_config_cache: path.join(home, "npm-cache") });
   consumer = path.join(suiteDir, "consumer");
   fs.mkdirSync(consumer);
   write(path.join(consumer, "package.json"), '{"private":true,"type":"module"}\n');
@@ -1034,18 +1107,44 @@ beforeAll(async () => {
   console.info(CORPORA.length > 0
     ? `[system-contracts] real Python corpora: ${CORPORA.join("; ")}`
     : "[system-contracts] real Python takeover NOT EXECUTED: missing AIT_CORPUS_DIRS; built-in fixture still runs");
-}, TIMEOUT);
+}
+async function ensureSuite(): Promise<void> { suitePromise ??= initializeSuite(); return suitePromise; }
 
 afterAll(() => {
+  for (const [key, value] of originalEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   for (const directory of [...deliveries, ...(suiteDir === undefined ? [] : [suiteDir])]) {
     const resolved = path.resolve(directory);
-    if (path.dirname(resolved) !== fs.realpathSync(os.tmpdir()) || !/^ait-(system-contracts|codegen)-/.test(path.basename(resolved))) {
+    if (path.dirname(resolved) !== fs.realpathSync(os.tmpdir()) || !/^ait-(system-contracts|codegen|sch)-/.test(path.basename(resolved))) {
       throw new Error(`Refusing to remove a directory not owned by this suite: ${resolved}`);
     }
-    fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 3 });
+    if (hadFailure) console.error(JSON.stringify({ systemContractFixture: resolved, retained: true }));
+    else fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 3 });
   }
 });
-describe("installed public contracts", () => {
+describe("legacy installed public contracts", () => {
+  beforeAll(ensureSuite, TIMEOUT);
+  it("prepares only missing fixture docs Git before real installed wrapper refresh and preserves all historical bytes", async () => {
+    const sourceBefore = managed(fixture), cwd = cloneFixture(), docs = projectDocs(cwd), admin = path.join(docs, ".git");
+    expect(fs.lstatSync(admin, { throwIfNoEntry: false })).toBeUndefined();
+    const local = path.join(docs, ".meta/config.local.yaml");
+    if (!fs.existsSync(local)) write(local, "generation_receipts:\n  enforcement: report\n");
+    const before = managed(cwd), expectedTracked = [...snapshot(docs).keys()].filter((file) => !file.startsWith(".ait/") && file !== ".meta/config.local.yaml").sort();
+    await refreshInstalledWrapper(cwd);
+    expectSame(before, managed(cwd)); expectSame(sourceBefore, managed(fixture));
+    expect(await tracking(docs)).toEqual(expectedTracked);
+    expect((await tracking(docs)).some((file) => file.startsWith(".ait/") || file === ".meta/config.local.yaml")).toBe(false);
+    const originalGit = snapshot(admin), original = await gitEvidence(docs, "independent wrapper fixture before existing-Git refresh");
+    await refreshInstalledWrapper(cwd);
+    expectSame(originalGit, snapshot(admin)); expect(await gitEvidence(docs, "independent wrapper fixture after existing-Git refresh")).toEqual(original);
+    expectSame(before, managed(cwd)); expectSame(sourceBefore, managed(fixture));
+
+    const damaged = cloneFixture(), damagedDocs = projectDocs(damaged);
+    fs.mkdirSync(path.join(damagedDocs, ".git"));
+    const damagedBefore = snapshot(damagedDocs);
+    await expect(refreshInstalledWrapper(damaged)).rejects.toThrow(/git rev-parse/);
+    expectSame(damagedBefore, snapshot(damagedDocs)); expect(fs.readdirSync(path.join(damagedDocs, ".git"))).toEqual([]);
+    expectSame(sourceBefore, managed(fixture));
+  }, 120_000);
   it("exports only public functions, imports without IO, preserves the caller, and exposes usable types", async () => {
     const probe = path.join(consumer, "import-probe.mjs");
     write(probe, IMPORT_PROBE);
@@ -1254,7 +1353,8 @@ describe("installed public contracts", () => {
   }, TIMEOUT);
 });
 
-describe("cross-domain write and version gates", () => {
+describe("legacy cross-domain write and version gates", () => {
+  beforeAll(ensureSuite, TIMEOUT);
   it.each(["dispatch", "bin"] as const)("%s rejects malformed FSD declarations and unknown endpoints before writing", async (entry) => {
     const feature = await startFeature(cloneFixture());
     const id = `${feature.fsd}:system_contract`;
@@ -1324,7 +1424,7 @@ describe("cross-domain write and version gates", () => {
     expectSame(before, managed(feature.cwd));
   }, TIMEOUT);
 
-  it.each(["artifact", "receipt", "policy"] as const)("rejects a confirmed merge plan after %s changes without modifying managed bytes", async (mutation) => {
+  it.each(["artifact", "receipt", "policy"] as const)("rejects a confirmed merge after %s changes without modifying managed bytes", async (mutation) => {
     const feature = await prepare(cloneFixture());
     policy(feature.cwd, "block");
     const delivery = await deliver(feature);
@@ -1661,9 +1761,12 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
     expectAccepted(cwd, confirmed);
     expect(confirmed).toMatchObject({ passed: true, generation_receipts: { enforcement: "block", passed: true, findings: [] } });
     expectSame(originalBaseline, baseline(cwd));
-    const plan = yaml(metaFile(cwd, feature.version)).confirmed_plan as Data;
-    const declaredFiles = new Set<string>((plan.operations as Data[]).map((operation) =>
-      `docs/${String(operation.file).replace(/\.md$/, "")}.md`));
+    const currentGraph = await coreOk(cwd, "graph.export", { version: feature.version });
+    const declaredFiles = new Set<string>([`${feature.prd}:system_contract`, `${feature.fsd}:system_contract`, CHILD_FSD, TDD].map((id) => {
+      const matches = (currentGraph.specs as Data[]).filter((node) => node.chunk_id === id);
+      expect(matches, `Expected one current declared source for ${id}`).toHaveLength(1);
+      return `docs/${String(matches[0]!.file).replace(/\.md$/, "")}.md`;
+    }));
     const mergedResult = await ok(cwd, ["version", "merge", feature.version], "wrapper");
     expect(mergedResult.merged_chunks).toContain(TDD);
     expect(yaml(metaFile(cwd, feature.version))).toMatchObject({ phase: "merged" });
@@ -1714,7 +1817,36 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
   }
 }
 
-describe("Python-project takeover", () => {
+describe("legacy Python-project takeover", () => {
+  beforeAll(ensureSuite, TIMEOUT);
+  it("copies both original nonignored working trees without staging new files or copying ignored dependencies", async () => {
+    const source = caseDir(), sourceDocs = projectDocs(source);
+    pythonFixture(source);
+    const hostIgnored = "node_modules/ignored-dependency/index.cjs", docsIgnored = "ignored-local-note.txt";
+    write(path.join(source, hostIgnored), "module.exports = 'must not copy';\n");
+    write(path.join(sourceDocs, docsIgnored), "must not copy\n");
+    const docsTracked = [...managed(source).keys()].sort();
+    await seedGit(sourceDocs, docsTracked, [...docsTracked, docsIgnored], false);
+    await seedGit(source, ["legacy.cjs"], ["legacy.cjs", hostIgnored], true);
+    const hostFile = "src/新 制品.cjs", docsFile = "docs/新 便签.md", trackedDoc = "docs/prd/[PRD]-legacy.md";
+    write(path.join(source, hostFile), "module.exports = 43;\n");
+    write(path.join(sourceDocs, docsFile), "Independent untracked document\n");
+    fs.appendFileSync(path.join(source, "legacy.cjs"), "// host worktree change\n");
+    fs.appendFileSync(path.join(sourceDocs, trackedDoc), "\nStaged document change.\n");
+    await git(sourceDocs, ["--literal-pathspecs", "add", "--", trackedDoc]);
+    fs.appendFileSync(path.join(sourceDocs, trackedDoc), "\nFurther unstaged document change.\n");
+    const before = snapshot(source), sourceFacts = await Promise.all([source, sourceDocs].map((repo) => gitEvidence(repo, "copy-only source")));
+    const cwd = await cloneTakeover(sourceDocs), docs = projectDocs(cwd);
+    for (const [from, to, untracked, ignored, tracked] of [[source, cwd, hostFile, hostIgnored, "legacy.cjs"], [sourceDocs, docs, docsFile, docsIgnored, trackedDoc]] as const) {
+      expect(fs.readFileSync(path.join(to, untracked))).toEqual(fs.readFileSync(path.join(from, untracked)));
+      expect(fs.readFileSync(path.join(to, tracked))).toEqual(fs.readFileSync(path.join(from, tracked)));
+      expect(fs.existsSync(path.join(to, ignored))).toBe(false);
+      expect(await tracking(to)).not.toContain(untracked);
+      expect(fs.readFileSync(path.join(to, ".git", "index"))).toEqual(fs.readFileSync(path.join(from, ".git", "index")));
+    }
+    expect(await Promise.all([cwd, docs].map((repo) => gitEvidence(repo, "copy-only destination")))).toEqual(sourceFacts);
+    expectSame(before, snapshot(source));
+  }, 120_000);
   it("retains original acceptance with independent dependency bytes and restores a warned missing target before running it", async () => {
     const source = caseDir();
     pythonFixture(source);
@@ -1768,5 +1900,980 @@ describe("Python-project takeover", () => {
       expect(fs.statSync(path.join(sourceDocs, ".meta")).isDirectory()).toBe(true);
       await takeover(sourceDocs, `real Python corpus ${sourceDocs}`, true);
     }, TIMEOUT);
+  }
+});
+
+
+// This self-contained public DTO planner is fixture data; no other test suite is imported or executed.
+
+const SYSTEM_FLOW_PLANNER = String.raw`
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {randomUUID,createHash} from 'node:crypto';
+const prd='[PRD]-product',root='[FSD]-product',leaf='[FSD]-product-engine';
+const rootTest='[TDD]-product_root_tests',leafTest='[TDD]-product_leaf_tests',greet='[TDD]-product_greeting',obsolete='[TDD]-product_obsolete';
+const fileOf=id=>(id.startsWith('[PRD]')?'prd/':id.startsWith('[FSD]')?'fsd/':'tdd/')+id+'.md';
+const targets={[rootTest]:'tests/root_module.test.mjs',[leafTest]:'tests/leaf_module.test.mjs',[greet]:'src/greeting.mjs',[obsolete]:'src/obsolete.mjs'};
+function graph(){return {nodes:{set:[],remove:[]},add:[],remove:[],artifacts:{set:[],remove:[]},tests:{set:[],remove:[]},interfaces:{set:[],remove:[]},uses:{set:[],remove:[]}};}
+function node(id,file,layer,parent,role){return {id,file,layer,containing_chunk:parent,role};}
+function spec(id,title,text,fsd=false){return '<!-- @id:'+id+' -->\n## '+title+'\n'+text+'\n'+(fsd?'### 对外接口\n':'');}
+function testCriteria(id){
+  const owner=id.replace(/:TEST$/,''),isRoot=owner===root||owner===rootTest,isLeaf=owner===leaf||owner===leafTest;
+  if(owner===greet)return '1. WHEN greet("Ada") is called THEN assert the exact current greeting, its string result, and the final exclamation suffix.\n2. WHEN a number, "closed", or "unavailable" is supplied THEN assert USAGE_ERROR, PHASE_NOT_OPEN, or GREETING_UNAVAILABLE respectively; no success value is substituted.\n3. Run unit_greeting from the independent leaf test artifact against this one implementation file.';
+  if(owner===obsolete)return '1. WHEN oldGreeting("Ada") is called in the initial product THEN assert "old Ada" and the unique oldGreeting export.\n2. WHEN invalid type, closed state, or unavailable greeting is supplied THEN assert the exact USAGE_ERROR, PHASE_NOT_OPEN, or GREETING_UNAVAILABLE code.\n3. The explicit retirement requires the real src/obsolete.mjs file to be absent; an empty file is not deletion.';
+  if(isRoot||isLeaf)return '1. Execute '+(isRoot?'quality_root':'quality_leaf')+' in its own filtered Node test process; assert the shared assertion helpers accept matching exports/error codes and reject a missing/extra export, a missing throw, or a wrong code.\n2. Execute '+(isRoot?'module_root and module_root_independent':'module_leaf and unit_greeting')+' as separate required runs against the real greeting implementation; assert exact success and all three rejection boundaries.\n3. '+(round===1?'Execute the real oldGreeting compatibility checks; leaf unit_obsolete independently exercises its own one-file contract.':'Assert src/obsolete.mjs is actually absent after its explicit retirement, while greeting remains usable.')+'\n4. A child module passing does not substitute for this module process; the root independent case repeats the public contract and verifies calls leave the real source bytes unchanged.';
+  throw Error('Unknown TEST contract '+id);
+}
+function tdd(id,title,target){const fence=String.fromCharCode(96).repeat(3),owner=id.replace(/:TEST$/,'');return spec(id,title,id.endsWith(':TEST')?testCriteria(id):'The only output is '+target+'. '+(owner===greet?'Export greet(name: string): string with exact '+(round===1?'Hello, ':'Welcome, ')+'name! output and USAGE_ERROR / PHASE_NOT_OPEN / GREETING_UNAVAILABLE rejection.':owner===obsolete?'Export oldGreeting(name: string): string; successful Ada returns old Ada; reject invalid type, closed and unavailable with USAGE_ERROR / PHASE_NOT_OPEN / GREETING_UNAVAILABLE.':'Generate real named quality, module and contract test cases, using the shared export/error assertion helpers and exact per-run collection filters. No business success is stubbed.')+'\n'+fence+'yaml\ntarget_file: '+target+'\n'+fence);}
+function requirement(id,title){return spec(id,title,'**用户故事:** 作为调用者，我希望获得可验证的问候与持续改进，以便在迭代中保留需求身份。\n#### 验收标准\n1. WHEN 输入名称 Ada THEN 系统 SHALL 返回约定问候并保留可诊断拒绝边界。');}
+function fsd(id,title,api=''){const text=id.endsWith(':TEST')?testCriteria(id):'This module owns its declared exports and exact success/rejection contract; tests run in independent module and unit processes.';return spec(id,title,text,true)+api+'\n';}
+function fixtureInterface(api){
+  assert.ok(api==='greet'||api==='oldGreeting');const old=api==='oldGreeting',module=old?'obsolete':'greeting',prefix=old?'old ':round===1?'Hello, ':'Welcome, ',suffix=old?'':'!',success=prefix+'Ada'+suffix;
+  const rejected=(name,message,code)=>JSON.stringify({settled:'rejected',error:{name,message,code}});
+  return [
+    '#### '+api+'(name)',
+    '| 项目 | 本接口契约 |','| --- | --- |',
+    '| 入口与环境 | Node.js >=22 的同步 ES module 命名导出 '+api+'；制品为 src/'+module+'.mjs；测试从 tests/ 以 import { '+api+' } from "../src/'+module+'.mjs" 获取，项目根调用方用 "./src/'+module+'.mjs"。无第三方依赖、全局初始化、连接或释放步骤；先完成本版本 TDD、codegen 与真实 receipt，才消费该文件。 |',
+    '| 签名 | export function '+api+'(name: string): string; 直接调用并同步返回，不是 Promise、工厂或结果信封。 |',
+    '| 输入 | name 是必填 string，无默认值；省略/undefined、null、number、boolean、array 和 object 都以 typeof name !== "string" 拒绝。空串合法；字符串除 "closed" 和 "unavailable" 两个精确哨兵外均按原值保留，不 trim、不限制长度或字符，也不解析 ID、路径、URL 或凭证。 |',
+    '| 类型 | 唯一参数为 JavaScript string，成功值为 string；失败同步抛出 Error 或 TypeError，稳定 code 为 Error 实例的 string 属性，另有标准 name/message。无回调、嵌套对象、联合返回或隐藏依赖类型。 |',
+    '| 结果 | 成功精确等于 '+JSON.stringify(prefix)+' + name + '+JSON.stringify(suffix)+'；例如 '+api+'("Ada") 返回 '+JSON.stringify(success)+'，'+api+'("") 返回 '+JSON.stringify(prefix+suffix)+'。此返回只证明本次函数求值，不能证明 AIT 生成、receipt 或完整验收通过。 |',
+    '| 非法输入 | typeof name !== "string" 时抛 TypeError，message="string required"，code="USAGE_ERROR"；先于任何字符串哨兵判断；例如 '+api+'(42)。 |',
+    '| 状态边界 | name 精确等于 "closed" 时抛 Error，message="closed"，code="PHASE_NOT_OPEN"；这是此夹具的输入哨兵，不读取或改变 AIT phase 或任何持久状态。 |',
+    '| 失败恢复 | name 精确等于 "unavailable" 时抛 Error，message="unavailable"，code="GREETING_UNAVAILABLE"；调用方捕获后停止本次函数调用，不自动重试或换身份；相同参数重复仍抛同码，没有隐藏任务可续办。该函数只接收 name；合法名称仍可通过后续独立调用求值。 |',
+    '| 状态顺序 | 在声明制品实际存在后 import，再以所选字符串调用；每次求值独立且不改变状态。成功后可继续另一次调用；抛错不会产生成功值。AIT 的 PRD/FSD/TDD 确认、生成回执、真实验收和 merge 仍逐步由公共 API 完成，函数调用不能代替它们。 |',
+    '| 副作用 | 函数不写文件、图或配置，不启动进程或 Git，不访问网络/远端，不修改入参或共享状态；成功和三个抛错分支均无外部效果，因此无需补偿或持久恢复记录。 |',
+    '| 重复与并发 | 同参数同版本得到同返回或同错误；多个调用互不影响，没有 callback、进度事件、取消、超时或重入写入。同项目 AIT 写调用仍由宿主串行 await，不能把纯函数可并发推广为 AIT 多写安全。 |',
+    '| 版本与载体 | '+(old?'旧能力仅在保留 obsolete TDD 的初始产品版本存在；明确退役并完成 deletion receipt 后 src/obsolete.mjs 必须实际缺失，不能再 import。':'初始 round=1 使用 "Hello, " 前缀；后续本夹具演进版本使用 "Welcome, "；最终 "!" 与参数规则不变。')+' 这是 Node 内存函数接口，无 CLI、文件结果、取消参数或自动兼容回退。 |',
+    '| 完整走查 | 先 import 上述真实模块；try 调用 '+api+'("Ada") 并比较上表精确字符串；再分别调用 42、"closed"、"unavailable" 并在 catch 中检查 error.code；失败分支停止该次调用，后续独立合法参数可重新求值。以下每行是可直接构造的 input JSON 和期望 JSON。 |',
+    '| 场景 | input JSON | expected JSON | 后续 |','| --- | --- | --- | --- |',
+    '| success | "Ada" | '+JSON.stringify(success)+' | 比较精确字符串后继续独立调用。 |',
+    '| invalid_input | 42 | '+rejected('TypeError','string required','USAGE_ERROR')+' | catch 后停止本次调用。 |',
+    '| state_boundary | "closed" | '+rejected('Error','closed','PHASE_NOT_OPEN')+' | catch 后停止本次调用，不改变阶段。 |',
+    '| failure_recovery | "unavailable" | '+rejected('Error','unavailable','GREETING_UNAVAILABLE')+' | catch 后停止本次调用，不自动重试。 |',
+    '| compatibility | "Ada" | '+JSON.stringify(success)+' | 依据本版本制品契约比较，不静默改用另一版本。 |',
+  ].join('\n')+'\n';
+}
+function reviewFixtureInterfaces(context){
+  const rules=[
+    ['D19.01','入口与环境',['Node.js >=22','import {','无第三方依赖','receipt']],
+    ['D19.02','输入',['必填 string','无默认值','null','空串合法','"closed"']],
+    ['D19.03','类型',['JavaScript string','Error 或 TypeError','name/message','无回调']],
+    ['D19.04','结果',['成功精确等于','返回','不能证明 AIT']],
+    ['D19.05','非法输入',['TypeError','message="string required"','code="USAGE_ERROR"']],
+    ['D19.06','状态顺序',['每次求值独立','抛错不会产生成功值','公共 API']],
+    ['D19.07','副作用',['不写文件','不启动进程','均无外部效果']],
+    ['D19.08','失败恢复',['"unavailable"','GREETING_UNAVAILABLE','不自动重试或换身份','相同参数重复']],
+    ['D19.09','完整走查',['先 import','"Ada"','42','"closed"','"unavailable"','error.code']],
+    ['D19.10','重复与并发',['互不影响','没有 callback','宿主串行 await']],
+    ['D19.11','版本与载体',['Node 内存函数接口','无 CLI','自动兼容回退']],
+    ['D19.12','完整走查',['input JSON','期望 JSON','失败分支停止']],
+  ];
+  return {protocol:'interface-review/1',mutationId:nextId(),requestFingerprint:context.request_fingerprint,reviewer:{kind:'model',identity:'actual-docs-consumer'},items:context.targets.map(target=>{
+    const candidates=context.sources.filter(source=>source.chunk_id===target.target_chunk&&source.content.includes('export function')).sort((a,b)=>a.content.length-b.content.length),source=candidates[0];assert.ok(source);
+    assert.equal(createHash('sha256').update(source.content).digest('hex'),source.hash);const lines=source.content.split('\n'),api=/export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];assert.ok(api);
+    const anchor=index=>({sourceId:source.source_id,startLine:index+1,endLine:index+1});
+    const row=label=>lines.findIndex(line=>line.startsWith('| '+label+' |'));
+    const scenarioRows=new Map();for(const kind of ['success','invalid_input','state_boundary','failure_recovery','compatibility']){const index=row(kind);if(index>=0){const parts=lines[index].split('|').map(value=>value.trim());try{scenarioRows.set(kind,{index,input:JSON.parse(parts[2]),expected:JSON.parse(parts[3]),continuation:parts[4]});}catch{ /* malformed public examples remain blocked */ }}}
+    const expectedLines=fixtureInterface(api).split('\n');
+    const checks=target.criteria.map(criterion=>{const rule=rules.find(item=>item[0]===criterion);assert.ok(rule);const labels=[rule[1],...(criterion==='D19.05'?['状态边界','失败恢复']:[]),...(criterion==='D19.12'?target.required_scenario_kinds:[])],indexes=labels.map(row),index=indexes[0],text=index<0?'':lines[index],examples=criterion!=='D19.12'||target.required_scenario_kinds.every(kind=>scenarioRows.has(kind)),supported=indexes.every((value,i)=>value>=0&&lines[value]===expectedLines.find(line=>line.startsWith('| '+labels[i]+' |')))&&rule[2].every(value=>text.includes(value))&&examples;
+      return {criterion,verdict:supported?'supported':'blocked',rationale:supported?'逐行核对本接口的'+rule[1]+'具体契约及适用分支；精确值与本夹具已声明的程序/TEST预期一致。':'当前接口缺少或不完整：'+rule[1]+'；禁止从实现、宿主记忆或别的 chunk 补为通过。',anchors:indexes.filter(value=>value>=0).map(anchor)};});
+    const scenarios=target.required_scenario_kinds.flatMap((kind,index)=>{const found=scenarioRows.get(kind);return found===undefined?[]:[{id:kind+'_'+index,kind,api,inputJson:JSON.stringify(found.input),expectedResultJson:JSON.stringify(found.expected),continuation:found.continuation,basis:[anchor(found.index)]}];});
+    return {targetChunk:target.target_chunk,sourceFingerprint:target.source_fingerprint,checks,scenarios};
+  })};
+}
+function moduleBinding(which,units,previous){const isRoot=which===root,owner=isRoot?rootTest:leafTest;return {test_chunk:which+':TEST',kind:'module',test_tdd_roots:previous?.test_tdd_roots??[owner],subjects:isRoot?[root+':engine']:[leaf+':greeting',...(round===1?[leaf+':obsolete']:[])],child_tests:isRoot?[leaf+':TEST']:[],unit_targets:units,runs:previous?.runs??(isRoot?[{id:'module_root',test_tdd_root:owner,scenario_chunk:owner+':TEST'},{id:'module_root_independent',test_tdd_root:owner,scenario_chunk:owner+':TEST'}]:[{id:'module_leaf',test_tdd_root:owner,scenario_chunk:owner+':TEST'}])};}
+function unitBinding(owner,testRoot,run){return {test_chunk:owner+':TEST',kind:'unit',subjects:[owner],test_tdd_roots:[testRoot],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:testRoot,scenario_chunk:null}]};}
+let round=1;
+const calls=[],delivered=[],decisionsSeen=[];let observedBusinessFailure=null;
+const nextId=()=>randomUUID().replaceAll('-','_');
+function graphFacts(graph){
+  assert.ok(Array.isArray(graph.specs)&&Array.isArray(graph.edges),'Read the actual public graph projection');
+  const facts=new Map(),uris=new Map();for(const entry of graph.specs){assert.equal(entry.metadata.source,'spec-evolution/1');assert.ok(!facts.has(entry.chunk_id));assert.equal(typeof entry.metadata.role,'string');assert.ok(entry.metadata.containingChunk===null||typeof entry.metadata.containingChunk==='string');facts.set(entry.chunk_id,{id:entry.chunk_id,file:entry.file,layer:entry.type,containing_chunk:entry.metadata.containingChunk,role:entry.metadata.role});uris.set(entry.uri,entry.chunk_id);}
+  const edges=graph.edges.map(edge=>{assert.ok(uris.has(edge.src)&&uris.has(edge.dst));return {src:uris.get(edge.src),dst:uris.get(edge.dst),rel:edge.rel};});
+  const tests=graph.specs.filter(entry=>entry.metadata.test_coverage!==undefined).map(entry=>{const value=entry.metadata.test_coverage;const rootFor=file=>{const roots=[...facts.values()].filter(fact=>fact.file===file&&fact.role==='root');assert.equal(roots.length,1);return roots[0].id};return {test_chunk:value.test,kind:value.kind,test_tdd_roots:value.testTdds.map(rootFor),subjects:value.subjects,child_tests:value.childTests,unit_targets:value.unitTargets,runs:value.requiredRuns.map(run=>({id:run.id,test_tdd_root:rootFor(run.testTdd),scenario_chunk:run.scenario}))};});
+  const artifacts=graph.specs.filter(entry=>entry.metadata.artifact_binding!==undefined).map(entry=>{const value=entry.metadata.artifact_binding;return {tdd_root:value.owner,target_file:value.target}});
+  return {facts,edges,tests,artifacts};
+}
+function canonicalFact(value){if(Array.isArray(value))return '['+value.map(canonicalFact).join(',')+']';if(value!==null&&typeof value==='object')return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonicalFact(value[key])).join(',')+'}';return JSON.stringify(value);}
+function canonicalCoverage(value){return canonicalFact({...value,test_tdd_roots:[...value.test_tdd_roots].sort(),subjects:[...value.subjects].sort(),child_tests:[...value.child_tests].sort(),unit_targets:[...value.unit_targets].sort(),runs:[...value.runs].sort((a,b)=>a.id.localeCompare(b.id))});}
+function selectedTddInput(task,actualGraph){
+  const actual=graphFacts(actualGraph),current=actual.facts.get(task.id),origins=(actualGraph.pending_origins??[]).filter(origin=>origin.root_id===task.id);
+  assert.ok(origins.length<=1,'One requested TDD must have at most one explicit pending source');
+  if(origins.length){const origin=origins[0];assert.equal(current,undefined,'Pending source cannot silently overlap a current TDD');assert.equal(origin.layer,'tdd');assert.equal(origin.artifact?.tdd_root,task.id);assert.equal(origin.artifact.target_file,targets[task.id]);
+    const parents=(actualGraph.origin_edges??[]).filter(edge=>edge.origin_id===origin.id&&edge.rel==='details'&&edge.dst===origin.root_id);assert.equal(parents.length,1,'Original parent must come from the selected original edge');
+    const deleting=round===2&&task.id===obsolete;if(!deleting)assert.ok(actual.facts.has(parents[0].src),'Retain/modify requires its genuine current parent');
+    return {intent:{id:origin.root_id,file:origin.file,parent:parents[0].src},origin,deleting};
+  }
+  if(current!==undefined){assert.equal(current.layer,'tdd');assert.equal(current.role,'root');const parents=actual.edges.filter(edge=>edge.rel==='details'&&edge.dst===task.id);assert.equal(parents.length,1);return {intent:{id:task.id,file:current.file,parent:parents[0].src},origin:null,deleting:false};}
+  assert.ok(round!==2||task.id!==obsolete,'A missing retired TDD must use its public pending origin');
+  return {intent:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent})},origin:null,deleting:false};
+}
+function currentFsdClosureTasks(inspection,actualGraph){
+  assert.equal(inspection.evolution.protocol,'spec-evolution/1');const actual=graphFacts(actualGraph),files=new Map();
+  for(const pending of inspection.evolution.pending.filter(item=>item.layer==='fsd')){
+    const roots=[...actual.facts.values()].filter(fact=>fact.file===pending.file&&fact.layer==='fsd'&&fact.role==='root');
+    assert.equal(roots.length,1,'Same-layer closure requires a genuine current complete module');assert.equal(roots[0].id,pending.root_id);
+    assert.ok(pending.causes.length>0&&pending.causes.every(id=>{const fact=actual.facts.get(id);return fact?.file===pending.file&&fact.layer==='fsd'&&fact.role==='test';}),'This closure only reviews actual current FSD TEST obligations');
+    const root=roots[0],decomposes=actual.edges.filter(edge=>edge.rel==='decomposes'&&edge.dst===root.id);
+    let task;
+    if(decomposes.length){assert.equal(decomposes.length,1);assert.equal(actual.facts.get(decomposes[0].src)?.layer,'fsd');task={id:root.id,file:root.file,parentSplit:decomposes[0].src,childRootId:root.id};}
+    else{const parents=actual.edges.filter(edge=>edge.rel==='derives'&&edge.dst===root.id&&actual.facts.get(edge.src)?.layer==='prd'&&actual.facts.get(edge.src)?.role==='root');assert.equal(parents.length,1);task={id:root.id,file:root.file,parent:parents[0].src};}
+    files.set(root.file,task);
+  }
+  return [...files.values()].sort((a,b)=>a.file.localeCompare(b.file));
+}
+function originalContextChunk(context,origin,id){
+  const required=context.required_decisions.find(item=>item.id===id),original=origin.chunks.filter(chunk=>chunk.id===id);assert.ok(required);assert.equal(original.length,1);assert.equal(required.before_hash,original[0].range.sha256);
+  const candidates=new Set();for(const source of context.sources.filter(item=>item.view==='before'&&item.file===origin.file&&item.continuation?.origin_id===origin.id)){const marker='<!-- @id:'+id+' -->\n',start=source.content.indexOf(marker);if(start<0)continue;const next=source.content.indexOf('\n<!-- @id:',start+marker.length),raw=source.content.slice(start,next<0?undefined:next+1);if(createHash('sha256').update(raw).digest('hex')===required.before_hash)candidates.add(raw);}
+  assert.equal(candidates.size,1,'Every origin decision consumes its exact full original chunk bytes');return [...candidates][0];
+}
+function draft(context,actualGraph,selection){
+  const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],removed=new Set(),actual=graphFacts(actualGraph),wantedFacts=new Map();
+  const origin=selection?.origin??null;
+  if(origin!==null){assert.equal(c.scope.layer,'tdd');assert.equal(c.scope.root_id,origin.root_id);assert.equal(f,origin.file);assert.ok(c.pending_origins?.some(item=>item.id===origin.id&&canonicalFact(item)===canonicalFact(origin)));
+    assert.deepEqual([...c.required_decisions.map(item=>item.id)].sort(),origin.chunks.map(item=>item.id).sort());
+    for(const item of c.required_decisions)originalContextChunk(c,origin,item.id);
+    assert.ok(c.sources.some(source=>source.view==='before'&&source.file.startsWith('prd/')&&source.content.includes('<!-- @id:'+prd+' -->')),'Origin discussion includes its actual original PRD chain');
+    assert.ok(c.sources.some(source=>source.view==='current'&&source.file.startsWith('prd/')&&source.content.includes('<!-- @id:'+prd+' -->')),'Origin discussion includes the complete current PRD request');
+    assert.ok(c.before_relations.some(edge=>edge.rel==='details'&&edge.dst===origin.root_id&&edge.src===selection.intent.parent));
+    if(selection.deleting){const decisions=c.required_decisions.map(item=>({id:item.id,action:'delete',reason:'Explicitly retire this exact complete original TDD source and its original one-file artifact obligation',before_hash:item.before_hash}));decisionsSeen.push(...decisions.map(item=>item.action));calls.push('tdd-origin-delete:'+origin.id);return {decisions,graph:delta,originId:origin.id,originResolution:{action:'delete'}};}
+  }
+  const put=(id,content,parent,role)=>{wanted.push({id,content});wantedFacts.set(id,node(id,f,c.scope.layer,parent,role));};
+  const has=id=>c.required_decisions.some(item=>item.id===id),existingEdges=actual.edges;
+  const addEdge=(src,dst,rel)=>{if(!existingEdges.some(edge=>edge.src===src&&edge.dst===dst&&edge.rel===rel))delta.add.push({src,dst,rel});};
+  const removeEdge=(src,dst,rel)=>{if(existingEdges.some(edge=>edge.src===src&&edge.dst===dst&&edge.rel===rel))delta.remove.push({src,dst,rel});};
+  if(c.scope.layer==='prd'){
+    put(prd,spec(prd,'完整产品规划','明确一份PRD、持续演进、模块和逐文件测试目标。'),null,'root');
+    put(prd+':greeting',requirement(prd+':greeting',round===1?'可验证问候':'保留原身份的问候改进'),prd,'responsibility');
+    if(round===1)put(prd+':obsolete',requirement(prd+':obsolete','可退役旧能力'),prd,'responsibility');
+    else{removed.add(prd+':obsolete');put(prd+':suffix',requirement(prd+':suffix','新增但复用原模块的能力'),prd,'responsibility');removeEdge(prd+':obsolete',root+':engine','derives');}
+  }else if(c.scope.layer==='fsd'){
+    const isRoot=f===fileOf(root),r=isRoot?root:leaf;
+    put(r,fsd(r,isRoot?'根模块':'问候子模块'),null,'root');
+    if(isRoot){put(root+':engine',fsd(root+':engine','问候边界',fixtureInterface('greet')),root,'responsibility');
+      addEdge(prd,root,'derives');addEdge(prd+':greeting',root+':engine','derives');if(round===1)addEdge(prd+':obsolete',root+':engine','derives');else addEdge(prd+':suffix',root+':engine','derives');
+    }else{put(leaf+':greeting',fsd(leaf+':greeting','可复用问候',fixtureInterface('greet')),leaf,'responsibility');
+      if(round===1)put(leaf+':obsolete',fsd(leaf+':obsolete','可退役问候',fixtureInterface('oldGreeting')),leaf,'responsibility');
+      else{removed.add(leaf+':obsolete');removeEdge(leaf+':obsolete',obsolete,'details');}
+      addEdge(root+':engine',leaf,'decomposes');}
+    put(r+':TEST',fsd(r+':TEST','完整模块TEST'),r,'test');
+    const previous=actual.tests.find(test=>test.test_chunk===r+':TEST');
+    if(previous!==undefined){
+      assert.ok(has(r+':TEST'),'Changing this module coverage requires its own explicit TEST decision');
+      const subjects=[...wantedFacts.values()].filter(fact=>fact.file===f&&fact.layer==='fsd'&&fact.containing_chunk===r&&fact.role==='responsibility').map(fact=>fact.id);
+      const edges=[...existingEdges.filter(edge=>!delta.remove.some(removed=>canonicalFact(removed)===canonicalFact(edge))),...delta.add];
+      const children=new Set(edges.filter(edge=>edge.rel==='decomposes'&&subjects.includes(edge.src)).map(edge=>edge.dst));
+      const directTdds=new Set(edges.filter(edge=>edge.rel==='details'&&subjects.includes(edge.src)&&actual.facts.get(edge.dst)?.layer==='tdd'&&actual.facts.get(edge.dst)?.role==='root').map(edge=>edge.dst));
+      const childTests=[...actual.facts.values()].filter(fact=>fact.layer==='fsd'&&fact.role==='test'&&children.has(fact.containing_chunk)).map(fact=>fact.id);
+      const unitTargets=actual.tests.filter(test=>test.kind==='unit'&&test.subjects.some(subject=>directTdds.has(subject))).map(test=>test.test_chunk);
+      delta.tests.set.push({...previous,subjects,child_tests:childTests,unit_targets:unitTargets});
+    }
+  }else{
+    const owner=c.scope.root_id,retire=round===2&&owner===obsolete;
+    if(retire){removed.add(obsolete);removed.add(obsolete+':TEST');delta.artifacts.remove.push(obsolete);delta.tests.remove.push(obsolete+':TEST');}
+    else{put(owner,tdd(owner,'唯一制品设计',targets[owner]),null,'root');put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',targets[owner]),owner,'test');
+      const parent=owner===rootTest?root+':TEST':owner===leafTest?leaf+':TEST':owner===greet?leaf+':greeting':leaf+':obsolete';
+      addEdge(selection?.intent.parent??parent,owner,'details');
+      if(origin!==null){assert.equal(origin.artifact.target_file,targets[owner]);delta.artifacts.set.push({tdd_root:owner,target_file:origin.artifact.target_file});const own=new Set(origin.chunks.map(chunk=>chunk.id));delta.tests.set.push(...c.before_bindings.tests.filter(test=>own.has(test.test_chunk)));}
+      else if(!has(owner))delta.artifacts.set.push({tdd_root:owner,target_file:targets[owner]});else assert.ok(c.bindings.artifacts.some(binding=>binding.tdd_root===owner&&binding.target_file===targets[owner]),'Current TDD retains its actual one-file binding');
+      if(origin===null&&(owner===rootTest||owner===leafTest)){
+        if(!has(owner)){delta.tests.set.push(unitBinding(owner,owner,owner===rootTest?'quality_root':'quality_leaf'));
+          const units=(c.bindings.tests.find(test=>test.test_chunk===(owner===rootTest?root:leaf)+':TEST')?.unit_targets??[]).filter(id=>round===1||id!==obsolete+':TEST');
+          delta.tests.set.push(moduleBinding(owner===rootTest?root:leaf,units,c.bindings.tests.find(test=>test.test_chunk===(owner===rootTest?root:leaf)+':TEST')));}
+      }else if(origin===null&&!has(owner)){delta.tests.set.push(unitBinding(owner,leafTest,owner===greet?'unit_greeting':'unit_obsolete'));
+        const before=c.bindings.tests.find(test=>test.test_chunk===leaf+':TEST');
+        const units=[...new Set([...(before?.unit_targets??[]).filter(id=>round===1||id!==obsolete+':TEST'),owner+':TEST'])];delta.tests.set.push(moduleBinding(leaf,units,before));}
+    }
+    if(retire){const before=c.bindings.tests.find(test=>test.test_chunk===leaf+':TEST');delta.tests.set.push(moduleBinding(leaf,(before?.unit_targets??[]).filter(id=>id!==obsolete+':TEST'),before));}
+  }
+  for(const id of removed)if(has(id)){delta.nodes.remove.push(id);}
+  const wantedMap=new Map(wanted.map(item=>[item.id,item]));
+  const currentContent=id=>{if(origin!==null)return originalContextChunk(c,origin,id);const expected=c.required_decisions.find(item=>item.id===id).before_hash,candidates=new Set();for(const source of c.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===f)){const marker='<!-- @id:'+id+' -->\n',start=source.content.indexOf(marker);if(start<0)continue;const next=source.content.indexOf('\n<!-- @id:',start+marker.length),raw=source.content.slice(start,next<0?undefined:next+1);if(createHash('sha256').update(raw).digest('hex')===expected)candidates.add(raw);}assert.equal(candidates.size,1,'Expected full exact current chunk bytes for '+id);return [...candidates][0];};
+  const decisions=c.required_decisions.map(item=>{const value=wantedMap.get(item.id),changed=value&&currentContent(item.id)!==value.content;return removed.has(item.id)?{id:item.id,action:'delete',reason:'Explicit retirement from the complete current requirement and its real downstream design',before_hash:item.before_hash}:changed?{id:item.id,action:'modify',reason:'Update the complete accepted chunk contract when its actual desired bytes change',before_hash:item.before_hash,content:value.content}:{id:item.id,action:'keep',reason:'Review the actual current source and preserve its exact unchanged contract',before_hash:item.before_hash};});
+  let after=null;for(const item of wanted){if(!has(item.id))decisions.push({id:item.id,action:'add',reason:'确属缺少的新规划块',content:item.content,placement:{file:f,after_chunk:after}});after=item.id;}
+  for(const [id,fact]of wantedFacts){const previous=actual.facts.get(id),decision=decisions.find(item=>item.id===id);assert.ok(decision);if(previous===undefined){if(origin!==null&&origin.chunks.some(chunk=>chunk.id===id)){assert.ok(decision.action==='keep'||decision.action==='modify');continue;}assert.equal(decision.action,'add');delta.nodes.set.push(fact);}else{assert.equal(previous.file,f,'Existing facts stay in the actual discussion file');if(canonicalFact(previous)!==canonicalFact(fact)){assert.ok(decision.action==='keep'||decision.action==='modify');if(decision.action==='keep')Object.assign(decision,{action:'modify',content:currentContent(id),reason:'Explicitly revise a genuinely changed authoritative node fact while preserving its exact original body'});delta.nodes.set.push(fact);}}}
+  delta.artifacts.set=delta.artifacts.set.filter(binding=>!actual.artifacts.some(previous=>canonicalFact(previous)===canonicalFact(binding)));
+  delta.tests.set=delta.tests.set.filter(binding=>!actual.tests.some(previous=>canonicalCoverage(previous)===canonicalCoverage(binding)));
+  for(const fact of delta.nodes.set)assert.ok(decisions.some(decision=>decision.id===fact.id&&(decision.action==='add'||decision.action==='modify')));
+  for(const id of delta.nodes.remove)assert.ok(decisions.some(decision=>decision.id===id&&decision.action==='delete'));
+  decisionsSeen.push(...decisions.map(item=>item.action));calls.push(c.scope.layer+':'+c.scope.file);
+  return {decisions,graph:delta,...(origin===null?{}:{originId:origin.id,originResolution:{action:decisions.every(item=>item.action==='keep')?'retain':'modify'}})};
+}
+function artifactFor(delivery){
+  if(delivery.target_file==='src/greeting.mjs')return 'export function greet(name){if(typeof name!=="string")throw Object.assign(new TypeError("string required"),{code:"USAGE_ERROR"});if(name==="closed")throw Object.assign(Error("closed"),{code:"PHASE_NOT_OPEN"});if(name==="unavailable")throw Object.assign(Error("unavailable"),{code:"GREETING_UNAVAILABLE"});return '+JSON.stringify(round===1?'Hello, ':'Welcome, ')+'+name+"!";}\n';
+  if(delivery.target_file==='src/obsolete.mjs')return 'export function oldGreeting(name){if(typeof name!=="string")throw Object.assign(new TypeError("string required"),{code:"USAGE_ERROR"});if(name==="closed")throw Object.assign(Error("closed"),{code:"PHASE_NOT_OPEN"});if(name==="unavailable")throw Object.assign(Error("unavailable"),{code:"GREETING_UNAVAILABLE"});return "old "+name;}\n';
+  const isRoot=delivery.target_file.includes('root_module'),expected=round===1?'Hello, Ada!':'Welcome, Ada!',quality=isRoot?'quality_root':'quality_leaf';
+  const lines=['import test from "node:test";','import assert from "node:assert/strict";','import fs from "node:fs";','import {fileURLToPath} from "node:url";','import * as api from "../src/greeting.mjs";',
+    'const greetingFile=fileURLToPath(new URL("../src/greeting.mjs",import.meta.url)),legacyFile=fileURLToPath(new URL("../src/obsolete.mjs",import.meta.url));',
+    'function expectCode(call,code){assert.throws(call,{code});}',
+    'function expectExports(value,names){assert.deepEqual(Object.keys(value).sort(),[...names].sort());}',
+    'function greetingContract(){expectExports(api,["greet"]);assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.equal(typeof api.greet("Ada"),"string");assert.ok(api.greet("Ada").endsWith("!"));expectCode(()=>api.greet(42),"USAGE_ERROR");expectCode(()=>api.greet("closed"),"PHASE_NOT_OPEN");expectCode(()=>api.greet("unavailable"),"GREETING_UNAVAILABLE");}',
+    round===1?'async function legacyContract(){assert.equal(fs.existsSync(legacyFile),true);const old=await import("../src/obsolete.mjs");expectExports(old,["oldGreeting"]);assert.equal(old.oldGreeting("Ada"),"old Ada");expectCode(()=>old.oldGreeting(42),"USAGE_ERROR");expectCode(()=>old.oldGreeting("closed"),"PHASE_NOT_OPEN");expectCode(()=>old.oldGreeting("unavailable"),"GREETING_UNAVAILABLE");}':'async function legacyContract(){assert.equal(fs.existsSync(legacyFile),false,"Retired artifact must actually be absent");}',
+    'test('+JSON.stringify(quality)+',()=>{expectExports({greet(){}},["greet"]);assert.throws(()=>expectExports({},["greet"]),{code:"ERR_ASSERTION"});assert.throws(()=>expectExports({greet(){},extra(){}},["greet"]),{code:"ERR_ASSERTION"});expectCode(()=>{throw Object.assign(Error("known"),{code:"USAGE_ERROR"});},"USAGE_ERROR");assert.throws(()=>expectCode(()=>{},"USAGE_ERROR"),{code:"ERR_ASSERTION"});assert.throws(()=>expectCode(()=>{throw Object.assign(Error("wrong"),{code:"OTHER"});},"USAGE_ERROR"),{code:"ERR_ASSERTION"});});',
+    'test('+JSON.stringify(isRoot?'module_root':'module_leaf')+',async()=>{greetingContract();await legacyContract();});'];
+  if(isRoot)lines.push('test("module_root_independent",async()=>{const before=fs.readFileSync(greetingFile);greetingContract();await legacyContract();assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.deepEqual(fs.readFileSync(greetingFile),before);});');
+  else{lines.push('test("unit_greeting",()=>greetingContract());');if(round===1)lines.push('test("unit_obsolete",async()=>legacyContract());');}
+  return lines.join('\n')+'\n';
+}
+function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');assert.ok(round===1||run.id!=='unit_obsolete','Retired unit has no current run');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
+const host={
+  async propose(context,selection){assert.ok(context.context_token);assert.ok(context.evolution);const result=host.readGraph===undefined?await createCoreApi().graph.export({version:context.version,includePendingOrigins:true}):await host.readGraph(context.version);assert.equal(result.ok,true,JSON.stringify(result));return draft(context,result.data,selection);},
+  async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
+  async tdds(){const tasks=[{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},{id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];return [...tasks,{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'}];},
+  async review(context){return reviewFixtureInterfaces(context);},
+  async generate(delivery){assert.equal(Buffer.byteLength(delivery.content),delivery.bytes);assert.equal(createHash('sha256').update(delivery.content).digest('hex'),delivery.sha256);assert.ok(delivery.content.includes(delivery.tdd_root));assert.ok(delivery.content.includes('[PRD]-product'));fs.mkdirSync(path.dirname(delivery.target_file),{recursive:true});fs.writeFileSync(delivery.target_file,artifactFor(delivery));delivered.push({root:delivery.tdd_root,token:delivery.generation_token,target:delivery.target_file});},
+  async removeTarget(delivery){assert.equal(delivery.artifact_action,'delete');assert.equal(delivery.target_file,'src/obsolete.mjs');assert.equal(createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex'),delivery.before_artifact_sha256);fs.unlinkSync(delivery.target_file);calls.push('deleted:'+delivery.target_file);},
+  async acceptance(required,version){assert.ok(required.required_runs.length>0);const runs=required.required_runs.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
+    if(round===1&&observedBusinessFailure===null){const failedRuns=runs.map((run,index)=>index===0?{...run,command:'"'+process.execPath+'" -e "process.exit(7)"'}:run);
+      unwrap(await call('acceptance.set',{command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:failedRuns}}));
+      observedBusinessFailure=await call('acceptance.run');assert.equal(observedBusinessFailure.ok,true);assert.equal(observedBusinessFailure.data.ran,true);assert.equal(observedBusinessFailure.data.passed,false);assert.equal(observedBusinessFailure.data.exitCode,7);calls.push('actual-business-failure');}
+    return {command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}};}
+};
+`;
+
+
+const SYSTEM_FLOW_CONTROLLER = String.raw`
+import {createCoreApi} from 'ait-core';
+import {spawnSync} from 'node:child_process';
+const api=createCoreApi(),reports=[];
+const unwrap=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
+function reject(result,code){
+  assert.equal(result.ok,false,JSON.stringify(result));assert.equal(result.code,code);
+  assert.deepEqual(Object.keys(result).sort(),result.details===undefined?['code','error','ok']:['code','details','error','ok']);
+  if(code==='TRANSPORT_RESULT_UNKNOWN')assert.equal(Object.hasOwn(result,'details'),false);
+}
+const call=async(method,input)=>{
+  const [group,name]=method.split('.');
+  return api[group][name](input);
+};
+const ok=async(method,input)=>unwrap(await call(method,input));
+host.readGraph=version=>call('graph.export',{version,includePendingOrigins:true});
+function tree(directory){
+  const output={};if(!fs.existsSync(directory))return output;
+  function walk(current){for(const entry of fs.readdirSync(current,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
+    assert.equal(entry.isSymbolicLink(),false);const full=path.join(current,entry.name);
+    if(entry.isDirectory()){if(entry.name!=='.git')walk(full);}else output[path.relative(directory,full).replaceAll('\\','/')]=createHash('sha256').update(fs.readFileSync(full)).digest('hex');}}
+  walk(directory);return output;
+}
+const docs=()=>tree(path.resolve('project-docs'));
+function git(directory,args){const result=spawnSync('git',['--no-optional-locks',...args],{cwd:directory,encoding:'utf8',windowsHide:true,env:process.env});assert.equal(result.status,0,result.stderr);return result.stdout.trim();}
+const heads=()=>[process.cwd(),path.resolve('project-docs')].map(directory=>git(directory,['rev-parse','HEAD']));
+const allRetired=new Set();
+async function write(layer,task,request,probe=false,keepOnly=false){
+  const decomposing=task.parentSplit!==undefined,method=decomposing?'fsd.decompose':layer+'.create';
+  const selection=layer==='tdd'?selectedTddInput(task,await ok('graph.export',{version:(await ok('session.get')).active_version,includePendingOrigins:true})):null;
+  const intent=selection!==null?selection.intent:decomposing?{parentSplit:task.parentSplit,childRootId:task.childRootId,...(task.file===undefined?{}:{file:task.file})}:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent}),...(task.file===undefined?{}:{file:task.file})};
+  const context=await ok(method,{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{}),...(selection?.origin===null||selection?.origin===undefined?{}:{originId:selection.origin.id})}});
+  assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);
+  const proposal=await host.propose(context,selection);
+  if(keepOnly){assert.equal(layer,'fsd');assert.equal(proposal.decisions.length,context.evolution.required_decisions.length);assert.ok(proposal.decisions.every(decision=>decision.action==='keep'),'A TEST closure must agree with the complete current intent; new content requires ordinary authoring');assert.equal(canonicalFact(proposal.graph),canonicalFact(graph()),'A TEST closure cannot change current graph facts');}
+  if(probe&&context.evolution.required_decisions.length){
+    const required=context.evolution.required_decisions.at(-1).id,before=docs();
+    const incomplete={...proposal,decisions:proposal.decisions.filter(item=>item.id!==required)};
+    reject(await call(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...(layer==='prd'?{userRequest:request}:{}),...incomplete}}),'IMPACT_UNRESOLVED');
+    assert.deepEqual(docs(),before);
+  }
+  const result=await ok(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...(layer==='prd'?{userRequest:request}:{}),...proposal}});
+  for(const id of result.evolution.staged_deletions)if(id.startsWith('[TDD]-')&&!id.includes(':'))allRetired.add(id);
+  return result;
+}
+async function closeCurrentFsdTests(version,request){
+  const before=await ok('version.inspect',{version}),actualGraph=await ok('graph.export',{version,includePendingOrigins:true}),tasks=currentFsdClosureTasks(before,actualGraph);
+  const documents=()=>({baseline:tree(path.resolve('project-docs','docs','fsd')),current:tree(path.resolve('project-docs','versions',version,'fsd'))}),bytesBefore=documents();
+  for(const task of tasks)await write('fsd',task,request,false,true);
+  assert.deepEqual(documents(),bytesBefore,'Explicit current TEST review consumes pending decisions without changing document bytes');
+  const after=await ok('version.inspect',{version});assert.equal(after.evolution.pending.filter(item=>item.layer==='fsd').length,0,'One finite review of the actual current module set must close all same-layer obligations');
+  calls.push('fsd-test-closure:'+version+':'+tasks.length);
+}
+async function closeCurrentTddTests(version,request){
+  const inspection=await ok('version.inspect',{version}),beforeGraph=await ok('graph.export',{version,includePendingOrigins:true}),actual=graphFacts(beforeGraph),files=new Map();
+  assert.equal(inspection.evolution.pending.filter(item=>item.layer==='fsd').length,0,'Current TDD TEST review cannot consume an unresolved FSD obligation');
+  for(const pending of inspection.evolution.pending.filter(item=>item.layer==='tdd')){
+    const roots=[...actual.facts.values()].filter(fact=>fact.file===pending.file&&fact.layer==='tdd'&&fact.role==='root');
+    assert.equal(roots.length,1,'Finite TEST closure requires a unique actual current TDD file');assert.equal(roots[0].id,pending.root_id);
+    assert.ok(pending.causes.length>0&&pending.causes.every(id=>{const fact=actual.facts.get(id);return fact?.file===pending.file&&fact.layer==='tdd'&&fact.role==='test';}),
+      'Finite closure only consumes actual current TDD TEST obligations; non-TEST or source-origin decisions remain explicit');
+    files.set(pending.file,{id:roots[0].id,file:pending.file});
+  }
+  const documents=()=>({baseline:tree(path.resolve('project-docs','docs')),prd:tree(path.resolve('project-docs','versions',version,'prd')),
+    fsd:tree(path.resolve('project-docs','versions',version,'fsd')),tdd:tree(path.resolve('project-docs','versions',version,'tdd'))});
+  const beforeDocuments=documents(),tasks=[...files.values()].sort((a,b)=>a.file.localeCompare(b.file));
+  assert.ok(tasks.length<=[...actual.facts.values()].filter(fact=>fact.layer==='tdd'&&fact.role==='root').length);
+  for(const task of tasks){
+    const selection=selectedTddInput(task,await ok('graph.export',{version,includePendingOrigins:true}));
+    assert.equal(selection.origin,null);assert.equal(selection.intent.file,task.file);
+    const context=await ok('tdd.create',{...selection.intent,evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
+    assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);
+    const proposal=await host.propose(context,selection);
+    assert.equal(proposal.decisions.length,context.evolution.required_decisions.length);
+    assert.ok(proposal.decisions.every(decision=>decision.action==='keep'),'Complete current TDD intent must already agree; do not invent a same-byte modify');
+    assert.equal(canonicalFact(proposal.graph),canonicalFact(graph()),'TEST closure cannot alter graph');
+    await ok('tdd.create',{...selection.intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...proposal}});
+    calls.push('tdd-test-closure:'+version+':'+task.id);
+  }
+  assert.deepEqual(documents(),beforeDocuments,'Finite TDD TEST closure preserves all specification document bytes');
+  const afterGraph=await ok('graph.export',{version,includePendingOrigins:true});
+  assert.equal(canonicalFact(afterGraph),canonicalFact(beforeGraph),'Finite TDD TEST closure preserves exact current graph facts');
+  const after=await ok('version.inspect',{version});
+  assert.equal(after.evolution.pending.filter(item=>item.layer==='tdd'||item.layer==='fsd').length,0,'One review of current TEST targets closes all actual same-layer obligations');
+}
+async function design(version,iteration){
+  round=iteration;allRetired.clear();const request=iteration===1?'建立完整系统和可退役能力':iteration===2?'修改现有需求、删除旧能力并新增同模块需求':'完整复核现有产品与模块并继续交付';
+  await ok('version.create',{version});const result=await write('prd',{id:prd},request,iteration===2);await ok('prd.confirm');
+  for(const task of await host.modules(result))await write('fsd',task,request);
+  await closeCurrentFsdTests(version,request);
+  const review=await ok('fsd.confirm',{reviewContext:true}),submission=await host.review(review);assert.ok(submission.items.every(item=>item.checks.every(check=>check.verdict!=='blocked')&&item.scenarios.length>0),'The actual source must support every applicable criterion and scenario');await ok('fsd.confirm',{review:submission});
+  const tasks=(await host.tdds()).filter(task=>iteration<3||task.id!==obsolete);
+  for(const task of tasks)await write('tdd',task,request);
+  await closeCurrentTddTests(version,request);
+  await ok('tdd.confirm');return [...new Set(tasks.map(task=>task.id))].filter(id=>!allRetired.has(id));
+}
+async function generate(version,roots,{missingReceipt=false,restore=false,corruptSource=false}={}){
+  let pending=null;
+  const generationBefore=await ok('generation.status',{version}),verificationBefore=await ok('generation.verifyReceipts',{version});
+  const reusable=verificationBefore.passed===true&&verificationBefore.findings.length===0&&
+    (generationBefore.pending_origin_targets??[]).length===0&&(generationBefore.retirements??[]).every(item=>item.status==='deleted'&&item.findings.length===0)&&
+    roots.every(id=>generationBefore.items.filter(item=>item.tdd_root===id&&item.target_file===targets[id]&&item.artifact_state==='loaded'&&typeof item.artifact_sha256==='string'&&item.findings.length===0).length===1);
+  if(round===3){
+    assert.equal(reusable,true,'A complete unchanged iteration must expose real owner-verified normal baseline reuse');
+    assert.equal(generationBefore.items.length,roots.length);assert.ok(generationBefore.items.every(item=>item.delivery_present===false&&item.receipt_present===false),'Normal baseline reuse must not be fabricated as a new delivery or receipt');
+    assert.equal(allRetired.size,0);assert.equal(missingReceipt,false);assert.equal(restore,false);assert.equal(corruptSource,false);
+    calls.push('normal-baseline-reuse:'+version);return;
+  }
+  if(corruptSource){
+    const source=path.resolve('project-docs','versions',version,fileOf(greet)),before=fs.readFileSync(source);
+    const guard=unwrap(await call('guard.evaluate',{toolName:'write',input:{path:source}}));assert.equal(guard.decision,'block');
+    fs.unlinkSync(source);const damaged=docs();
+    try{reject(await call('delivery.prepare',{tddRootId:greet,version}),'SOURCE_MISSING');assert.deepEqual(docs(),damaged);}
+    finally{fs.writeFileSync(source,before);}
+  }
+  for(const id of roots){
+    const target=targets[id],expected=Buffer.from(artifactFor({target_file:target}),'utf8');
+    const current=fs.existsSync(target)?fs.readFileSync(target):null;
+    if(current!==null&&current.equals(expected)){
+      const items=generationBefore.items.filter(item=>item.tdd_root===id&&item.target_file===target);
+      assert.equal(items.length,1,'An unchanged artifact needs one actual owner status: '+id);
+      const item=items[0],sha256=createHash('sha256').update(current).digest('hex');
+      assert.equal(item.artifact_state,'loaded');assert.equal(item.artifact_sha256,sha256);
+      assert.deepEqual(item.findings,[],'An unchanged artifact needs current valid reuse or receipt evidence: '+id);
+      assert.equal((generationBefore.pending_origin_targets??[]).some(origin=>origin.tdd_root===id),false,'An unresolved original owner cannot supply reuse: '+id);
+      assert.equal((generationBefore.retirements??[]).some(retirement=>retirement.tdd_root===id),false,'A retirement obligation cannot supply write reuse: '+id);
+      if(item.receipt_present)assert.equal(item.receipt_artifact_sha256,sha256,'Reuse the actual current receipt only while its artifact hash matches: '+id);
+      else assert.equal(item.delivery_present,false,'A delivery without a receipt is not normal baseline reuse: '+id);
+      calls.push((item.receipt_present?'current-receipt-reuse:':'normal-baseline-reuse:')+version+':'+id);
+      continue;
+    }
+    const delivery=await ok('delivery.prepare',{tddRootId:id,version});
+    assert.equal(delivery.tdd_root,id);assert.equal(delivery.target_file,target);
+    assert.equal(delivery.bytes,Buffer.byteLength(delivery.content));assert.equal(delivery.sha256,createHash('sha256').update(delivery.content).digest('hex'));
+    assert.equal(Object.hasOwn(delivery,'bundle_path'),false);assert.ok(delivery.content.includes('[PRD]-product'));
+    await host.generate(delivery);
+    if(missingReceipt&&id===greet)pending=delivery;
+    else{const receipt=await ok('generation.registerReceipt',{generationToken:delivery.generation_token});assert.equal(receipt.artifact_sha256,createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex'));}
+  }
+  for(const id of allRetired){
+    const delivery=await ok('delivery.prepare',{tddRootId:id,version,artifactAction:'delete'});await host.removeTarget(delivery);
+    const receipt=await ok('generation.registerReceipt',{generationToken:delivery.generation_token,artifactAction:'delete'});assert.equal(receipt.artifact_state,'absent');
+  }
+  if(pending!==null){
+    const policy=await ok('governance.getPolicy');assert.ok(['report','block'].includes(policy.generation_receipts.enforcement));
+    const state=await ok('generation.status',{version,tddRootId:greet});assert.equal(state.enforcement,policy.generation_receipts.enforcement);assert.equal(state.items[0].receipt_present,false);
+    assert.ok(state.items[0].findings.some(item=>item.code==='GENERATION_RECEIPT_MISSING'));
+    const before=docs();reject(await call('version.confirm',{version}),'GENERATION_INVALID');assert.deepEqual(docs(),before);
+    await ok('generation.registerReceipt',{generationToken:pending.generation_token});
+  }
+  if(restore){
+    const sourceTree=tree(path.resolve('project-docs','versions',version)),graphBefore=await ok('graph.export');
+    const rollback={kind:'artifacts',tddRootIds:[greet]},beforePreview=docs(),preview=await ok('version.revert',{version,preview:true,rollback});
+    assert.equal(preview.scope.kind,'artifacts');assert.ok(preview.paths.includes('src/greeting.mjs'));assert.deepEqual(docs(),beforePreview);
+    const request={version,confirm:true,expectedFingerprint:preview.fingerprint,rollback};
+    const result=await ok('version.revert',request);assert.equal(result.rollback.remote_changed,false);assert.equal(result.rollback.kind,'artifacts');assert.deepEqual(result.rollback.invalidated_tdds,[greet]);
+    assert.deepEqual(tree(path.resolve('project-docs','versions',version)),sourceTree);assert.deepEqual(await ok('graph.export'),graphBefore);
+    const previous=await import(pathToFileURL(path.resolve('src/greeting.mjs')).href+'?artifact-restored');assert.equal(previous.greet('Ada'),'Hello, Ada!');
+    const receiptState=await ok('generation.status',{version,tddRootId:greet});assert.equal(receiptState.items[0].receipt_present,false);
+    const redelivery=await ok('delivery.prepare',{tddRootId:greet,version});await host.generate(redelivery);await ok('generation.registerReceipt',{generationToken:redelivery.generation_token});
+  }
+  const verified=await ok('generation.verifyReceipts',{version});assert.equal(verified.passed,true);assert.deepEqual(verified.findings,[]);
+}
+async function finish(version,failFirst=false){
+  const inspection=await ok('version.inspect',{version}),required=inspection.acceptance.required_runs;
+  assert.ok(required.some(item=>item.id==='module_root'));assert.ok(required.some(item=>item.id==='module_leaf'));
+  const runs=required.map(item=>({id:item.id,testChunkId:item.test_chunk,command:runCommand(item),timeoutMs:20000,after:[]}));
+  const parent=runs.find(item=>item.id==='module_root'),child=runs.find(item=>item.id==='module_leaf');parent.after=[child.id];
+  if(failFirst){
+    const failing=runs.map(item=>item.id===child.id?{...item,command:'"'+process.execPath+'" -e "process.exit(7)"'}:item);
+    await ok('acceptance.set',{command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:failing}});
+    const failed=await ok('acceptance.run');assert.equal(failed.ran,true);assert.equal(failed.passed,false);assert.equal(failed.exitCode,7);
+    reject(await call('version.confirm',{version}),'ACCEPTANCE_FAILED');
+  }
+  await ok('acceptance.set',{command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}});
+  const accepted=await ok('acceptance.run');assert.equal(accepted.ran,true);assert.equal(accepted.passed,true);assert.equal(accepted.layered.complete,true);assert.deepEqual(accepted.layered.uncovered_runs,[]);
+  assert.ok(accepted.layered.evidence.some(item=>item.run_id==='module_root'));assert.ok(accepted.layered.evidence.some(item=>item.run_id==='module_leaf'));
+  assert.equal((await ok('version.confirm',{version})).passed,true);
+  const merged=await ok('version.merge',{version});assert.equal(merged.git,'committed');
+  assert.equal(git(path.resolve('project-docs'),['rev-parse','refs/tags/'+version]),heads()[1]);
+  assert.equal((await ok('session.get')).active_version,null);
+  reports.push({version,requiredRuns:required.length,merged:true});
+}
+async function reworkTdd(version,roots){
+  const before=tree(path.resolve('project-docs','versions',version)),graphBefore=await ok('graph.export');
+  const result=await ok('tdd.revert');assert.equal(result.phase,'tdd-creating');
+  assert.equal(result.rollback.kind,'layer');assert.equal(result.rollback.layer,'tdd');assert.equal(result.rollback.remote_changed,false);
+  assert.deepEqual(result.rollback.restored_files,[]);
+  assert.deepEqual([...result.rollback.invalidated_tdds].sort(),[...roots].sort());
+  assert.deepEqual(tree(path.resolve('project-docs','versions',version)),before);
+  assert.deepEqual(await ok('graph.export'),graphBefore);
+  const request=(await ok('version.inspect',{version})).evolution.original_request;
+  for(const task of await host.tdds())await write('tdd',task,request);
+  await closeCurrentTddTests(version,request);await ok('tdd.confirm');
+  calls.push('active-layer-rework:'+version);
+}
+assert.equal((await ok('project.init',{name:'product'})).project_model,'spec-evolution/1');
+assert.equal((await ok('governance.getPolicy')).capabilities.spec_evolution,1);
+let roots=await design('v0.1',1);await generate('v0.1',roots,{missingReceipt:true,corruptSource:true});await reworkTdd('v0.1',roots);await generate('v0.1',roots);await finish('v0.1',true);
+const a=heads(),aArtifacts=tree(path.resolve('src')),aGraph=await ok('graph.export'),aDocs=tree(path.resolve('project-docs','docs'));
+roots=await design('v0.2',2);await generate('v0.2',roots,{restore:true});await finish('v0.2');assert.equal(fs.existsSync('src/obsolete.mjs'),false);
+roots=await design('v0.3',3);await generate('v0.3',roots);await finish('v0.3');
+const beforePreview=docs(),preview=await ok('version.revert',{version:'v0.1',preview:true});assert.deepEqual(docs(),beforePreview);assert.equal(preview.scope.kind,'version');assert.equal(preview.binding.docs_ref,'v0.1');
+const restored=await ok('version.revert',{version:'v0.1',confirm:true,expectedFingerprint:preview.fingerprint});assert.equal(restored.rollback.remote_changed,false);assert.deepEqual(heads(),a);assert.deepEqual(tree(path.resolve('src')),aArtifacts);assert.deepEqual(await ok('graph.export'),aGraph);assert.deepEqual(tree(path.resolve('project-docs','docs')),aDocs);
+roots=await design('v0.4',2);await generate('v0.4',roots);await finish('v0.4');
+assert.ok(decisionsSeen.includes('keep'));assert.ok(decisionsSeen.includes('modify'));assert.ok(decisionsSeen.includes('delete'));assert.ok(decisionsSeen.includes('add'));
+console.log(JSON.stringify({ok:true,data:{profile:'spec-evolution/1',reports,returnedToA:true,reopenedLayer:true,restoredArtifacts:true,missingReceiptBlocked:true,missingSourceBlocked:true,decisions:[...new Set(decisionsSeen)].sort()}}));
+`;
+
+
+const SYSTEM_DAG_CONTROLLER = String.raw`
+import {createCoreApi} from 'ait-core';
+const api=createCoreApi(),value=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
+const request='公共流程构造有界菱形来源；关系图有多条路径也只传输唯一来源。',version='v0.1';
+value(await api.project.init({name:'product'}));value(await api.version.create({version}));
+async function apply(layer,id,parent,proposal){
+  const intent={id,...(parent===undefined?{}:{parent})},evolution={protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{})};
+  const context=value(await api[layer].create({...intent,evolution}));const changes=await proposal(context);
+  return value(await api[layer].create({...intent,contextToken:context.context_token,evolution:{...evolution,kind:'apply',...changes}}));
+}
+await apply('prd',prd,undefined,context=>host.propose(context));value(await api.prd.confirm());
+const ids=Array.from({length:47},(_,index)=>root+':shared_'+String(index).padStart(2,'0'));
+await apply('fsd',root,prd,async context=>{
+  const result=await host.propose(context);let after=root+':TEST';
+  for(const id of ids){result.decisions.push({id,action:'add',reason:'声明共享模块的实际内部责任',placement:{file:fileOf(root),after_chunk:after},content:fsd(id,'有界共享责任','export function greet(name: string): string;\nname必填字符串；返回字符串，失败USAGE_ERROR，无缺省值。')});result.graph.nodes.set.push(node(id,fileOf(root),'fsd',root,'responsibility'));result.graph.add.push({src:prd+':greeting',dst:id,rel:'derives'});after=id;}
+  let previous=[ids[0]];for(let layer=0;layer<23;layer++){const current=[ids[1+layer*2],ids[2+layer*2]];for(const consumer of current)for(const provider of previous)result.graph.add.push({src:consumer,dst:provider,rel:'depends_on'});previous=current;}
+  return result;
+});
+const context=value(await api.fsd.create({id:root,parent:prd,evolution:{protocol:'spec-evolution/1',kind:'analyze'}}));
+assert.equal(context.evolution.required_decisions.filter(item=>ids.includes(item.id)).length,47);
+const edges=context.evolution.relations.filter(item=>item.rel==='depends_on');assert.equal(edges.length,90);assert.equal(new Set(edges.map(item=>item.src+'|'+item.dst)).size,90);
+const sources=context.evolution.sources,keys=sources.map(item=>[item.id,item.file,item.view,item.state,item.hash,item.projection].join('|'));
+assert.equal(new Set(keys).size,keys.length);
+for(const item of sources){assert.equal(new Set(item.origins).size,item.origins.length);assert.equal(Object.hasOwn(item,'paths'),false);assert.equal(Object.hasOwn(item,'via'),false);}
+const impact=value(await api.graph.impact({target:ids[0]}));assert.equal(impact.found,true);assert.equal(new Set(impact.impacted).size,impact.impacted.length);assert.equal(impact.count,46);assert.deepEqual([...impact.impacted].sort(),ids.slice(1).sort());
+console.log(JSON.stringify({ok:true,data:{diamondChunks:47,edges:90,sourceBytes:Buffer.byteLength(JSON.stringify(context)),impacted:impact.count}}));
+`;
+
+function currentSourceBytes(): Snapshot {
+  const result: Snapshot = new Map();
+  for (const directory of ["src", "tests", "docs"]) for (const [file, bytes] of snapshot(path.join(REPO, directory))) result.set(`${directory}/${file}`, bytes);
+  for (const name of ["package.json", "package-lock.json", "README.md"]) result.set(name, fs.readFileSync(path.join(REPO, name)));
+  return result;
+}
+async function currentSourceGit(): Promise<unknown> {
+  const facts = await Promise.all([
+    run("git", ["--no-optional-locks", "rev-parse", "HEAD"], REPO),
+    run("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"], REPO),
+    run("git", ["--no-optional-locks", "rev-parse", "--git-path", "index"], REPO),
+  ]);
+  for (const item of facts) expect(item.status, item.stderr).toBe(0);
+  const index = path.resolve(REPO, facts[2]!.stdout.trim());
+  return { head: facts[0]!.stdout, status: facts[1]!.stdout, index: fs.existsSync(index) ? hash(fs.readFileSync(index)) : null };
+}
+
+describe("quality_system_contract_tests", () => {
+  it("rejects missing build bytes in an owned OS fixture before installing or touching any managed project", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ait-system-contracts-quality-")); deliveries.add(directory);
+    write(path.join(directory, "src", "index.ts"), "export {};\n");
+    const before = snapshot(directory);
+    expect(() => requireCurrentProductionBuild(directory)).toThrowError(/Production build output is missing/);
+    expectSame(before, snapshot(directory));
+    expect(fs.existsSync(path.join(directory, "node_modules"))).toBe(false);
+    expect(fs.existsSync(path.join(directory, "project-docs"))).toBe(false);
+    expect(path.dirname(fs.realpathSync(directory))).toBe(fs.realpathSync(os.tmpdir()));
+  });
+  it("keeps an unknown transport result distinct from a known rolled-back or partial failure", () => {
+    failureEnvelope({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: "No trustworthy final result" });
+    for (const effect of ["none", "rolled_back", "partial"]) failureEnvelope({ ok: false, code: "INJECTED_FAILURE", error: "Known business failure",
+      details: { effect, retryable: effect === "partial", issues: [{ code: "ORIGINAL_FAILURE", message: "Retain exact business issue", chunk_id: "[TDD]-sample" }] } });
+  });
+});
+
+describe("module_root_system_contract_tests", () => {
+  beforeAll(ensureSuite, TIMEOUT);
+  it("independently combines installed recursive evolution, parent and unit TEST runs, active layer rework, artifact revert and a/b/c return to a", async () => {
+    const before = currentSourceBytes(), sourceGit = await currentSourceGit(), cwd = caseDir();
+    write(path.join(cwd, ".gitignore"), "project-docs/\n");
+    await git(cwd, ["init", "--initial-branch=main", "--template="]);
+    await git(cwd, ["add", "--", ".gitignore"]);
+    await git(cwd, ["-c", "commit.gpgSign=false", "commit", "-m", "isolated system fixture infrastructure"]);
+    const script = path.join(consumer, "current-system-contract.mjs");
+    write(script, SYSTEM_FLOW_PLANNER + "\n" + SYSTEM_FLOW_CONTROLLER);
+    try {
+      const actual = await run(process.execPath, [script], cwd);
+      expect(actual.status, actual.stdout + actual.stderr).toBe(0);
+      const report = oneJson(actual);
+      expect(report).toMatchObject({ ok: true, data: { profile: "spec-evolution/1", returnedToA: true, reopenedLayer: true, restoredArtifacts: true, missingReceiptBlocked: true, missingSourceBlocked: true,
+        decisions: ["add", "delete", "keep", "modify"] } });
+      expect(report.data.reports.map((item: Data) => item.version)).toEqual(["v0.1", "v0.2", "v0.3", "v0.4"]);
+      for (const reportItem of report.data.reports as Data[]) { expect(reportItem.merged).toBe(true); expect(reportItem.requiredRuns).toBeGreaterThanOrEqual(5); }
+      const metadata = yaml(metaFile(cwd, "v0.4"));
+      expect(metadata.revert_anchor.docs_ref).toBe("v0.4");
+      expect(metadata.revert_anchor.code_result).toBe(metadata.code_result);
+      expect(metadata.code_result).toMatch(/^[0-9a-f]{40,64}$/);
+    } finally { expectSame(before, currentSourceBytes()); expect(await currentSourceGit()).toEqual(sourceGit); }
+  }, TIMEOUT);
+
+  it("preserves complete deduplicated public discussion and impact on an acyclic 47-chunk diamond", async () => {
+    const before = currentSourceBytes(), sourceGit = await currentSourceGit(), cwd = caseDir();
+    const script = path.join(consumer, "system-context.mjs"); write(script, SYSTEM_FLOW_PLANNER + "\n" + SYSTEM_DAG_CONTROLLER);
+    try {
+      const actual = await run(process.execPath, [script], cwd);
+      expect(actual.status, actual.stdout + actual.stderr).toBe(0);
+      const report = oneJson(actual); expect(report).toMatchObject({ ok: true, data: { diamondChunks: 47, edges: 90 } });
+      expect(report.data.impacted).toBe(46);
+    } finally { expectSame(before, currentSourceBytes()); expect(await currentSourceGit()).toEqual(sourceGit); }
+  }, TIMEOUT);
+});
+
+// Reviewed corpus decisions are immutable data. This runner only resolves exact
+// public source identities and executes those decisions; it never plans keep,
+// modify, retirement, ownership or replacement contracts from filenames.
+interface CorpusFileRef { file: string; sha256: string; bytes: number }
+interface ReviewedRealCorpus {
+  id: "ait-core-v0.21" | "python-ait-v3.5";
+  source: {
+    projectRoot: string; docsRoot: string; docsCommit: string; codeCommit: string;
+    version: string; expectedChunkCount: number; inventory: CorpusFileRef;
+  };
+  reviewed: {
+    decisionManifest: CorpusFileRef; targetDocuments: CorpusFileRef[];
+    graphAndBindings: CorpusFileRef; interfaceReviews: CorpusFileRef;
+    artifactDecisions: CorpusFileRef; generationOutputs: CorpusFileRef;
+    acceptanceRuns: CorpusFileRef; iteration: CorpusFileRef; recovery: CorpusFileRef;
+  };
+  environment: {
+    dependencies: CorpusFileRef;
+    requiredExecutables: { name: string; absolutePath: string; sha256: string }[];
+    originalAcceptanceCommand: string | null;
+  };
+  expected: {
+    migrationVersion: string; iterationVersion: string; targetProfile: "spec-evolution/1";
+    targetPrdFiles: number; targetFsdFiles: number; targetTddFiles: number;
+    requiredOldSourceCount: number; reusedArtifacts: string[]; regeneratedArtifacts: string[];
+    retiredArtifacts: string[]; optionalProtectedArtifacts: string[];
+    requiredRunIds: string[]; preservedHistory: CorpusFileRef;
+  };
+}
+interface ReviewedRealCorpusManifest {
+  schema: "ait-real-corpus-system-fixture/1"; corpora: ReviewedRealCorpus[];
+}
+function realCorpusObject(value: unknown, field: string): Data {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${field}: expected a JSON object`);
+  return value as Data;
+}
+function realCorpusRef(base: string, raw: unknown, field: string): { ref: CorpusFileRef; absolute: string; bytes: Buffer } {
+  const value = realCorpusObject(raw, field);
+  if (Object.keys(value).sort().join(",") !== "bytes,file,sha256" || typeof value.file !== "string" ||
+      value.file === "" || path.isAbsolute(value.file) || value.file.includes("\\") ||
+      value.file.split("/").some((part: string) => part === "" || part === "." || part === "..") ||
+      typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256) ||
+      !Number.isSafeInteger(value.bytes) || value.bytes < 0) throw new Error(`${field}: invalid immutable file reference`);
+  const absolute = path.resolve(base, value.file), relative = path.relative(base, absolute);
+  if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`${field}: reference escapes the input directory`);
+  let cursor = base;
+  for (const part of relative.split(path.sep)) {
+    cursor = path.join(cursor, part);
+    if (fs.lstatSync(cursor).isSymbolicLink()) throw new Error(`${field}: linked input is forbidden: ${cursor}`);
+  }
+  if (!fs.statSync(absolute).isFile()) throw new Error(`${field}: input must be a regular file`);
+  const bytes = fs.readFileSync(absolute);
+  if (bytes.length !== value.bytes || hash(bytes) !== value.sha256) throw new Error(`${field}: input bytes/hash differ: ${value.file}`);
+  return { ref: value as CorpusFileRef, absolute, bytes };
+}
+function readRealCorpusInputs(file: string): { manifest: ReviewedRealCorpusManifest; base: string } {
+  const absolute = path.resolve(file);
+  if (fs.lstatSync(absolute).isSymbolicLink()) throw new Error("AIT_REAL_CORPUS_INPUTS must be an unlinked regular JSON file");
+  const base = fs.realpathSync(path.dirname(absolute));
+  const value = realCorpusObject(JSON.parse(fs.readFileSync(absolute, "utf8")), "manifest");
+  if (Object.keys(value).sort().join(",") !== "corpora,schema") throw new Error("Real corpus manifest has unknown or missing fields");
+  if (value.schema !== "ait-real-corpus-system-fixture/1" || !Array.isArray(value.corpora) || value.corpora.length !== 2) {
+    throw new Error("Real corpus inputs must contain exactly the reviewed core and Python corpora");
+  }
+  const ids = value.corpora.map((item: Data) => item.id).sort();
+  expect(ids).toEqual(["ait-core-v0.21", "python-ait-v3.5"]);
+  for (const [index, item] of value.corpora.entries()) {
+    const corpus = realCorpusObject(item, `corpora[${index}]`);
+    if (Object.keys(corpus).sort().join(",") !== "environment,expected,id,reviewed,source") throw new Error(`${corpus.id}: unexpected corpus fields`);
+    for (const part of ["source", "reviewed", "environment", "expected"]) realCorpusObject(corpus[part], `${corpus.id}.${part}`);
+    if (![corpus.source.docsCommit, corpus.source.codeCommit].every((oid: unknown) => typeof oid === "string" && /^[0-9a-f]{40,64}$/.test(oid))) {
+      throw new Error(`${corpus.id}: source pins must be full Git object IDs`);
+    }
+    if (corpus.source.expectedChunkCount !== (corpus.id === "ait-core-v0.21" ? 214 : 194) ||
+        corpus.expected.requiredOldSourceCount !== corpus.source.expectedChunkCount || corpus.expected.targetProfile !== "spec-evolution/1") {
+      throw new Error(`${corpus.id}: source count/profile does not match the reviewed corpus`);
+    }
+    for (const [label, ref] of [["source.inventory", corpus.source.inventory], ["environment.dependencies", corpus.environment.dependencies],
+      ["expected.preservedHistory", corpus.expected.preservedHistory], ...Object.entries(corpus.reviewed).filter(([key]) => key !== "targetDocuments")] as [string, unknown][]) {
+      realCorpusRef(base, ref, `${corpus.id}.${label}`);
+    }
+    if (!Array.isArray(corpus.reviewed.targetDocuments) || corpus.reviewed.targetDocuments.length === 0) throw new Error(`${corpus.id}: complete reviewed target documents are required`);
+    for (const [ordinal, ref] of corpus.reviewed.targetDocuments.entries()) realCorpusRef(base, ref, `${corpus.id}.targetDocuments[${ordinal}]`);
+    if (!Array.isArray(corpus.environment.requiredExecutables) || corpus.environment.requiredExecutables.length === 0) throw new Error(`${corpus.id}: required executables are missing`);
+    if (new Set(corpus.environment.requiredExecutables.map((item: Data) => item.name)).size !== corpus.environment.requiredExecutables.length) throw new Error(`${corpus.id}: duplicate executable names`);
+    const node = corpus.environment.requiredExecutables.find((item: Data) => item.name === "node");
+    if (node?.absolutePath !== process.execPath || node.sha256 !== hash(fs.readFileSync(process.execPath))) throw new Error(`${corpus.id}: the actual installed Node process must be pinned`);
+    for (const executable of corpus.environment.requiredExecutables) {
+      if (typeof executable.name !== "string" || !path.isAbsolute(executable.absolutePath) || !/^[0-9a-f]{64}$/.test(executable.sha256) ||
+          fs.lstatSync(executable.absolutePath).isSymbolicLink() || hash(fs.readFileSync(executable.absolutePath)) !== executable.sha256) {
+        throw new Error(`${corpus.id}: executable identity differs: ${executable.name}`);
+      }
+    }
+  }
+  return { manifest: value as ReviewedRealCorpusManifest, base };
+}
+
+const REAL_CORPUS_CONTROLLER = String.raw`
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import {createHash,randomUUID} from 'node:crypto';
+import {createCoreApi} from 'ait-core';
+import {spawnSync} from 'node:child_process';
+assert.equal(process.argv.length,3,'Real corpus launch accepts one complete configuration file');
+const configuration=JSON.parse(fs.readFileSync(process.argv[2],'utf8')),corpus=configuration.corpus,base=configuration.inputBase;
+delete process.env.AIT_CORPUS_DIRS;delete process.env.AIT_REAL_CORPUS_INPUTS;
+for(const [key,value] of Object.entries(configuration.environment??{})){assert.ok(['PYTHONPATH','VIRTUAL_ENV','NODE_PATH'].includes(key));assert.equal(typeof value,'string');const resolved=path.resolve(value),relative=path.relative(process.cwd(),resolved);assert.ok(relative&&!relative.startsWith('..')&&!path.isAbsolute(relative),'Fixture environment cannot reference the original project');process.env[key]=resolved;}
+const digest=bytes=>createHash('sha256').update(bytes).digest('hex'),canonical=value=>Array.isArray(value)?'['+value.map(canonical).join(',')+']':value!==null&&typeof value==='object'?'{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}':JSON.stringify(value);
+function ref(input){assert.ok(input&&typeof input.file==='string'&&!path.isAbsolute(input.file)&&!input.file.split('/').some(x=>!x||x==='.'||x==='..'));const file=path.resolve(base,input.file),rel=path.relative(base,file);assert.ok(rel&&!rel.startsWith('..')&&!path.isAbsolute(rel));let at=base;for(const part of rel.split(path.sep)){at=path.join(at,part);assert.equal(fs.lstatSync(at).isSymbolicLink(),false);}const bytes=fs.readFileSync(file);assert.equal(bytes.length,input.bytes);assert.equal(digest(bytes),input.sha256);return bytes;}
+const data=input=>JSON.parse(ref(input).toString('utf8'));
+// The historical fixture filename remains readable; only its active revert targets are consumed.
+const decisions=data(corpus.reviewed.decisionManifest),reviewData=data(corpus.reviewed.interfaceReviews),artifactData=data(corpus.reviewed.artifactDecisions),outputs=data(corpus.reviewed.generationOutputs),acceptanceData=data(corpus.reviewed.acceptanceRuns),iteration=data(corpus.reviewed.iteration),reverts=data(corpus.reviewed.recovery),expectedGraph=data(corpus.reviewed.graphAndBindings);
+const nextId=()=>randomUUID().replaceAll('-','_');let ordinal=0;
+const api=createCoreApi();
+async function call(method,input){const [group,member]=method.split('.');assert.equal(typeof api[group]?.[member],'function',method);ordinal++;return api[group][member](input);}
+async function ok(method,input){const result=await call(method,input);assert.equal(result.ok,true,JSON.stringify(result));return result.data;}
+function tree(directory){const output={};if(!fs.existsSync(directory))return output;function walk(at){for(const entry of fs.readdirSync(at,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){assert.equal(entry.isSymbolicLink(),false);if(entry.name==='.git')continue;const file=path.join(at,entry.name);if(entry.isDirectory())walk(file);else output[path.relative(directory,file).replaceAll('\\','/')]=digest(fs.readFileSync(file));}}walk(directory);return output;}
+const managed=()=>tree(path.resolve('project-docs'));
+function sourceFrom(context,selector){assert.ok(selector&&typeof selector.id==='string'&&typeof selector.hash==='string');const list=context.evolution.sources.filter(item=>['id','file','view','state','hash','projection'].every(key=>selector[key]===undefined||item[key]===selector[key]));assert.equal(list.length,1,'Reviewed source selector must match exactly one complete real context item: '+JSON.stringify(selector));const item=list[0];assert.ok(['document','content'].includes(item.projection),'A writable source decision requires its complete source, not only a projected interface');assert.equal(digest(Buffer.from(item.content)),item.hash);if(selector.contentRef)assert.equal(item.content,ref(selector.contentRef).toString('utf8'));return item;}
+function reviewedDecision(context,item){const result={id:item.id,action:item.action,reason:item.reason};assert.ok(typeof item.reason==='string'&&item.reason.trim());if(item.action==='add'){assert.ok(item.placement);result.content=item.contentRef?ref(item.contentRef).toString('utf8'):item.content;result.placement=item.placement;assert.equal(typeof result.content,'string');}else{const source=sourceFrom(context,item.sourceSelector),required=context.evolution.required_decisions.find(x=>x.id===item.id);assert.ok(required,'Decision must concern an actual required source');const reviewedHash=item.beforeHash??item.sourceSelector.chunkHash;assert.match(reviewedHash??'',/^[a-f0-9]{64}$/,'Reviewed exact chunk before hash is required');if(source.projection==='content'){assert.equal(source.id,item.id);assert.equal(source.hash,reviewedHash);}else{const covered=source.covered_chunks.filter(chunk=>chunk.id===item.id&&chunk.file===source.file&&chunk.hash===reviewedHash);assert.equal(covered.length,1,'Complete selected document must actually contain the writable source chunk and hash');}result.before_hash=reviewedHash;if(item.action==='modify'){result.content=item.contentRef?ref(item.contentRef).toString('utf8'):item.content;assert.equal(typeof result.content,'string');if(item.placement)result.placement=item.placement;}assert.ok(['keep','modify','delete'].includes(item.action));}return result;}
+function resolveOrigin(actualGraph,selector){const found=(actualGraph.pending_origins??[]).filter(origin=>['root_id','file','layer','source_revision','document_sha256'].every(key=>selector[key]===undefined||origin[key]===selector[key]));assert.equal(found.length,1,'Explicit reviewed origin must match uniquely');return found[0];}
+async function applyTask(layer,task,request){
+ const method=task.method??layer+'.create';assert.ok([layer+'.create',...(layer==='fsd'?['fsd.decompose']:[])].includes(method));const intent=structuredClone(task.intent);let origin;
+ if(task.originSelector){origin=resolveOrigin(await ok('graph.export',{includePendingOrigins:true}),task.originSelector);}
+ const selection={...(task.includeChunkIds?{includeChunkIds:task.includeChunkIds}:{}),...(task.includeArtifactPaths?{includeArtifactPaths:task.includeArtifactPaths}:{}),...(origin?{originId:origin.id}:{})};
+ const analyze={protocol:'spec-evolution/1',kind:'analyze',...selection,...(layer==='prd'?{userRequest:request}:{})};
+ const context=await ok(method,{...intent,evolution:analyze});assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.scope.layer,layer);assert.equal(context.evolution.original_request,request);
+ if(context.evolution.migration){assert.equal(context.evolution.migration.sources.length,corpus.expected.requiredOldSourceCount);assert.equal(new Set(context.evolution.migration.sources.map(source=>source.id)).size,corpus.expected.requiredOldSourceCount);}
+ assert.ok(Array.isArray(task.decisions)&&task.decisions.length>0,'Every task needs explicit reviewed dispositions');const mapped=task.decisions.map(item=>reviewedDecision(context,item));
+ assert.deepEqual([...mapped.filter(item=>item.action!=='add').map(item=>item.id)].sort(),context.evolution.required_decisions.map(item=>item.id).sort(),'No automatic keep/retire completion is permitted');
+ const graph=task.graphRef?data(task.graphRef):task.graph;assert.ok(graph&&graph.nodes&&graph.artifacts&&graph.tests&&graph.interfaces&&graph.uses);
+ const migration=task.migrationRef?data(task.migrationRef):task.migration;
+ const apply={...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...selection,...(layer==='prd'?{userRequest:request}:{}),decisions:mapped,graph,...(migration?{migration}:{}),...(origin?{originResolution:task.originResolution}:{})}};
+ if(task.negativeOmitRequired){assert.ok(mapped.some(item=>item.action!=='add'));const before=managed(),bad=structuredClone(apply);const index=bad.evolution.decisions.findIndex(item=>item.action!=='add');bad.evolution.decisions.splice(index,1);const result=await call(method,bad);assert.equal(result.ok,false);assert.equal(result.code,'IMPACT_UNRESOLVED');assert.deepEqual(managed(),before);}
+ const result=await ok(method,apply);assert.ok(result.evolution);return result;
+}
+function reviewAnchor(context,anchor){const found=context.sources.filter(source=>source.chunk_id===anchor.chunk_id&&source.file===anchor.file&&source.hash===anchor.hash);assert.equal(found.length,1,'Review anchor must identify actual full delivered interface source');const source=found[0];assert.equal(digest(Buffer.from(source.content)),source.hash);const lines=source.content.split(/\r?\n/);assert.ok(Number.isInteger(anchor.startLine)&&Number.isInteger(anchor.endLine)&&anchor.startLine>0&&anchor.endLine>=anchor.startLine&&anchor.endLine<=lines.length);if(anchor.quote!==undefined)assert.equal(lines.slice(anchor.startLine-1,anchor.endLine).join('\n'),anchor.quote);return {sourceId:source.source_id,startLine:anchor.startLine,endLine:anchor.endLine};}
+async function confirmFsd(round){const context=await ok('fsd.confirm',{reviewContext:true}),review=reviewData.rounds.find(x=>x.version===round.version);assert.ok(review&&review.reviewer&&Array.isArray(review.items));assert.deepEqual(review.items.map(x=>x.targetChunk).sort(),context.targets.map(x=>x.target_chunk).sort());const items=review.items.map(item=>{const target=context.targets.find(x=>x.target_chunk===item.targetChunk);assert.ok(target);assert.deepEqual(item.checks.map(x=>x.criterion).sort(),[...target.criteria].sort());return {targetChunk:item.targetChunk,sourceFingerprint:target.source_fingerprint,checks:item.checks.map(check=>({...check,anchors:check.anchors.map(a=>reviewAnchor(context,a))})),scenarios:item.scenarios.map(scenario=>({...scenario,basis:scenario.basis.map(a=>reviewAnchor(context,a))}))};});return ok('fsd.confirm',{review:{protocol:'interface-review/1',mutationId:nextId(),requestFingerprint:context.request_fingerprint,reviewer:review.reviewer,items}});}
+const versionStartArtifacts=new Map();
+async function design(round,migration){
+ const graph=await ok('graph.export'),plan=artifactData.rounds.find(item=>item.version===round.version);
+ assert.ok(plan&&Array.isArray(plan.items),'Reviewed artifact targets must be available before the version opens');
+ const paths=new Set([...graph.specs.flatMap(item=>item.metadata.artifact_binding?[item.metadata.artifact_binding.target]:[]),...plan.items.map(item=>item.path)]);
+ versionStartArtifacts.set(round.version,new Map([...paths].map(target=>[target,fileState(target)])));
+ await ok('version.create',{version:round.version,...(migration?{migration:{protocol:'spec-migration/1',baselineFingerprint:migration.baseline_fingerprint}}:{})});
+ for(const layer of ['prd','fsd','tdd']){const tasks=round.layers[layer];assert.ok(Array.isArray(tasks)&&tasks.length>0,'Complete top-down tasks required for '+layer);for(const task of tasks)await applyTask(layer,task,round.userRequest);if(layer==='fsd')await confirmFsd(round);else await ok(layer+'.confirm');const current=await ok('version.inspect',{version:round.version});assert.equal(current.evolution.pending.filter(x=>x.layer===layer).length,0,'Reviewed tasks must close the real layer obligations');if(migration&&layer==='tdd')assert.deepEqual(current.evolution.migration.pending_source_ids,[],'All original source chunks need approved dispositions');}
+}
+function safeTarget(relative){assert.ok(typeof relative==='string'&&relative&&!path.isAbsolute(relative)&&!relative.includes('\\')&&!relative.split('/').some(x=>!x||x==='.'||x==='..'));const target=path.resolve(relative),rel=path.relative(process.cwd(),target);assert.ok(rel&&!rel.startsWith('..')&&!path.isAbsolute(rel));assert.ok(!['project-docs','.git'].includes(rel.split(path.sep)[0]));return target;}
+function fileState(relative){const target=safeTarget(relative),stat=fs.lstatSync(target,{throwIfNoEntry:false});if(stat===undefined)return null;assert.ok(stat.isFile()&&!stat.isSymbolicLink(),'Artifact must be a regular fixture file: '+relative);return {bytes:fs.readFileSync(target),mode:stat.mode&0o777};}
+function expectFileState(relative,expected,label){const actual=fileState(relative);if(expected===null)assert.equal(actual,null,label+': '+relative);else{assert.ok(actual,label+': '+relative);assert.deepEqual(actual.bytes,expected.bytes,label+': '+relative);assert.equal(actual.mode,expected.mode,label+': '+relative);}}
+async function generate(round){const plan=artifactData.rounds.find(x=>x.version===round.version);assert.ok(plan&&Array.isArray(plan.items));assert.equal(new Set(plan.items.map(item=>item.path)).size,plan.items.length,'One artifact disposition per actual path');if(round.version===corpus.expected.migrationVersion){for(const [action,expected] of [['reuse',corpus.expected.reusedArtifacts],['generate',corpus.expected.regeneratedArtifacts],['delete',corpus.expected.retiredArtifacts]])assert.deepEqual(plan.items.filter(item=>item.action===action).map(item=>item.path).sort(),[...expected].sort());}for(const item of plan.items){const target=safeTarget(item.path);if(item.action==='reuse'){assert.ok(fs.statSync(target).isFile());assert.equal(digest(fs.readFileSync(target)),item.beforeSha256);continue;}assert.ok(['generate','delete'].includes(item.action));const delivery=await ok('delivery.prepare',{version:round.version,tddRootId:item.tddRoot,...(item.action==='delete'?{artifactAction:'delete'}:{})});assert.equal(path.resolve(delivery.target_file),target);assert.equal(delivery.tdd_root,item.tddRoot);if(item.action==='delete'){assert.equal(delivery.artifact_action,'delete');assert.equal(digest(fs.readFileSync(target)),item.beforeSha256);fs.unlinkSync(target);}else{assert.equal(Buffer.byteLength(delivery.content),delivery.bytes);assert.equal(digest(Buffer.from(delivery.content)),delivery.sha256);assert.ok(delivery.content.includes(item.tddRoot));const output=outputs.items.find(x=>x.version===round.version&&x.tddRoot===item.tddRoot&&x.path===item.path);assert.ok(output,'No generated output may be synthesized by the runner');const bytes=ref(output.content);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,bytes);assert.equal(digest(fs.readFileSync(target)),output.content.sha256);}await ok('generation.registerReceipt',{generationToken:delivery.generation_token,...(item.action==='delete'?{artifactAction:'delete'}:{})});}const result=await ok('generation.verifyReceipts',{version:round.version});assert.equal(result.passed,true);assert.deepEqual(result.findings,[]);}
+function executable(name){if(name==='node')return process.execPath;const found=corpus.environment.requiredExecutables.find(x=>x.name===name);assert.ok(found,'Missing configured executable '+name);return found.absolutePath;}
+const rootRuns={
+ 'quality-dogfood_tests':{owner:'[TDD]-dogfood_tests:TEST',file:'tests/dogfood.test.ts',filter:'^quality_dogfood_tests\\b'},
+ 'module-root-dogfood_tests':{owner:'[FSD]-ait_core:TEST',file:'tests/dogfood.test.ts',filter:'^module_root_dogfood_tests\\b'},
+ 'quality-system_contract_tests':{owner:'[TDD]-system_contract_tests:TEST',file:'tests/system-contracts.test.ts',filter:'^quality_system_contract_tests\\b'},
+ 'module-root-system_contract_tests':{owner:'[FSD]-ait_core:TEST',file:'tests/system-contracts.test.ts',filter:'^module_root_system_contract_tests\\b'},
+};
+function command(run){
+ assert.ok(Array.isArray(run.argv)&&run.argv.length>0);const argv=run.argv.map((value,index)=>index===0?executable(value):value.replaceAll('<private-corpus-host>',process.cwd()));
+ assert.ok(argv.every(value=>typeof value==='string'&&!/[\r\n"%$]/.test(value)&&!value.includes(String.fromCharCode(96))));
+ assert.ok(!argv.some(value=>/real-corpus-controller|AIT_CORPUS_DIRS|AIT_REAL_CORPUS_INPUTS|module_root_real_corpus_migration/.test(value)),'A corpus controller cannot recurse into itself');
+ assert.ok(run.collection!==undefined&&Array.isArray(run.collection)&&run.collection.length>0,'A reviewed real collection filter is required');
+ if(argv.some(value=>/system-contracts\.test|dogfood\.test/.test(value))){
+  const selected=rootRuns[run.id];assert.ok(corpus.id==='ait-core-v0.21'&&selected,'Only the reviewed core TEST identities may run their own root group');
+  assert.equal(run.testChunkId,selected.owner);
+  if(run.id==='quality-system_contract_tests'){
+   const npmCli=executable('npmCli');assert.equal(path.basename(npmCli),'npm-cli.js');
+   assert.equal(path.resolve(argv[1]),path.resolve(npmCli),'The build owner must use the actual pinned npm CLI');
+   assert.deepEqual(argv.slice(2),['test','--','--maxWorkers=1','--minWorkers=1',selected.file,'-t',selected.filter]);
+   const packageBytes=fs.readFileSync(path.resolve('package.json')),manifest=JSON.parse(packageBytes.toString('utf8'));
+   assert.deepEqual({build:manifest.scripts.build,pretest:manifest.scripts.pretest,test:manifest.scripts.test},{build:'tsc -p tsconfig.json',pretest:'npm run build',test:'vitest run'});
+  }else assert.deepEqual(argv,[process.execPath,'node_modules/vitest/vitest.mjs','run',selected.file,'-t',selected.filter]);
+  assert.deepEqual(run.collection,[selected.file,selected.filter]);
+  assert.ok(!Object.hasOwn(process.env,'AIT_CORPUS_DIRS')&&!Object.hasOwn(process.env,'AIT_REAL_CORPUS_INPUTS'),'Module descendants must not inherit corpus inputs');
+ }
+ assert.ok(run.collection.every(value=>argv.some(arg=>arg.includes(value))),'Run must include its reviewed collection');return argv.map(value=>'"'+value+'"').join(' ');
+}
+async function finish(round){const inspection=await ok('version.inspect',{version:round.version}),required=inspection.acceptance.required_runs;const configured=acceptanceData.rounds.find(x=>x.version===round.version);assert.ok(configured&&Array.isArray(configured.runs));if(corpus.id==='ait-core-v0.21'){const build=configured.runs.filter(run=>run.id==='quality-system_contract_tests');assert.equal(build.length,1);assert.deepEqual(build[0].after??[],[]);for(const run of configured.runs)if(run.id!=='quality-system_contract_tests')assert.ok((run.after??[]).includes('quality-system_contract_tests'),'Every actual core run must wait for the existing build-and-quality owner');}assert.deepEqual(configured.runs.map(x=>x.id).sort(),required.map(x=>x.id).sort());if(round.version===corpus.expected.migrationVersion)assert.deepEqual(required.map(x=>x.id).sort(),[...corpus.expected.requiredRunIds].sort());const runs=configured.runs.map(run=>{const actual=required.find(x=>x.id===run.id);assert.equal(actual.test_chunk,run.testChunkId);assert.ok(Number.isSafeInteger(run.timeoutMs)&&run.timeoutMs>0);return {id:run.id,testChunkId:run.testChunkId,command:command(run),after:run.after??[],timeoutMs:run.timeoutMs};});assert.ok(runs.length>0);await ok('acceptance.set',{command:configured.label,plan:{protocol:'spec-evolution/1',version:round.version,runs}});const accepted=await ok('acceptance.run');assert.equal(accepted.ran,true);assert.equal(accepted.passed,true);assert.equal(accepted.layered.complete,true);assert.deepEqual(accepted.layered.uncovered_runs,[]);const after=await ok('version.inspect',{version:round.version});assert.equal(after.acceptance.complete,true);const confirmed=await ok('version.confirm',{version:round.version});assert.equal(confirmed.passed,true);const merged=await ok('version.merge',{version:round.version});assert.equal(merged.git,'committed');return merged;}
+const sortRecords=items=>[...items].sort((a,b)=>canonical(a).localeCompare(canonical(b)));
+function normalizedCoverage(record){return {...record,subjects:[...record.subjects].sort(),testTdds:[...record.testTdds].sort(),childTests:[...record.childTests].sort(),unitTargets:[...record.unitTargets].sort(),requiredRuns:sortRecords(record.requiredRuns)};}
+function normalizeGraph(graph){assert.ok(Array.isArray(graph.specs)&&Array.isArray(graph.edges));const ids=new Map(graph.specs.map(item=>[item.uri,item.chunk_id]));return {nodes:graph.specs.map(item=>({id:item.chunk_id,file:item.file,layer:item.type,containing_chunk:item.metadata.containingChunk,role:item.metadata.role})).sort((a,b)=>a.id.localeCompare(b.id)),edges:sortRecords(graph.edges.map(item=>({src:ids.get(item.src),dst:ids.get(item.dst),rel:item.rel}))),artifactBindings:sortRecords(graph.specs.flatMap(item=>item.metadata.artifact_binding?[item.metadata.artifact_binding]:[])),testCoverage:sortRecords(graph.specs.flatMap(item=>item.metadata.test_coverage?[normalizedCoverage(item.metadata.test_coverage)]:[])),interfaceExports:sortRecords(graph.specs.flatMap(item=>(item.metadata.interface_exports??[]).map(({contractSha256,...record})=>record))),dependencyUses:sortRecords(graph.specs.flatMap(item=>(item.metadata.dependency_uses??[]).map(record=>({...record,symbols:[...record.symbols].sort()}))))};}
+function observedGit(directory,args){const result=spawnSync('git',['--no-optional-locks','-c','core.fsmonitor=false',...args],{cwd:directory,encoding:'utf8',windowsHide:true,timeout:3600000,env:process.env});assert.equal(result.error,undefined);assert.equal(result.status,0,result.stderr);return result.stdout.trim();}
+const mergedSnapshots=new Map();
+async function captureMergedVersion(version){const actualGraph=normalizeGraph(await ok('graph.export'));mergedSnapshots.set(version,{heads:{host:observedGit(process.cwd(),['rev-parse','HEAD']),docs:observedGit(path.resolve('project-docs'),['rev-parse','HEAD'])},graph:actualGraph,docs:tree(path.resolve('project-docs','docs'))});}
+async function verifyVersionRestore(preview,version){const saved=mergedSnapshots.get(version);assert.ok(saved,'Version restore requires this process actual saved merged target');assert.ok(preview.binding&&Array.isArray(preview.repositories)&&preview.repositories.length===2);const names=new Set();for(const repository of preview.repositories){assert.ok(['host','docs'].includes(repository.name));assert.equal(names.has(repository.name),false);names.add(repository.name);const directory=repository.name==='host'?process.cwd():path.resolve('project-docs');const actual=path.resolve(repository.directory),wanted=path.resolve(directory);assert.equal(process.platform==='win32'?actual.toLowerCase():actual,process.platform==='win32'?wanted.toLowerCase():wanted);assert.equal(repository.target_commit,saved.heads[repository.name]);assert.equal(observedGit(directory,['rev-parse','HEAD']),repository.target_commit);assert.equal(observedGit(directory,['status','--porcelain=v1','--untracked-files=all']),'');}assert.equal(preview.binding.docs_commit,saved.heads.docs);assert.equal(preview.binding.code_commit,saved.heads.host);assert.deepEqual(tree(path.resolve('project-docs','docs')),saved.docs,'Every restored specification document must match its actual merged raw SHA');assert.deepEqual(normalizeGraph(await ok('graph.export')),saved.graph,'Restored nodes, relationships and all bindings must match the saved actual merged version');}
+function assertReviewedBaseline(graph){for(const key of ['nodes','edges','artifactBindings','testCoverage','interfaceExports','dependencyUses'])assert.ok(Array.isArray(expectedGraph[key]),'Reviewed expected graph must include '+key);assert.deepEqual(graph.nodes,[...expectedGraph.nodes].sort((a,b)=>a.id.localeCompare(b.id)));assert.deepEqual(graph.edges,sortRecords(expectedGraph.edges));assert.deepEqual(graph.artifactBindings,sortRecords(expectedGraph.artifactBindings));assert.deepEqual(graph.testCoverage,sortRecords(expectedGraph.testCoverage.map(normalizedCoverage)));assert.deepEqual(graph.interfaceExports,sortRecords(expectedGraph.interfaceExports.map(({contractSha256,...record})=>record)));assert.deepEqual(graph.dependencyUses,sortRecords(expectedGraph.dependencyUses.map(record=>({...record,symbols:[...record.symbols].sort()}))));const byRoot=new Map(graph.nodes.filter(n=>n.role==='root').map(n=>[n.id,n]));const counts={prd:0,fsd:0,tdd:0};for(const reference of corpus.reviewed.targetDocuments){const bytes=ref(reference),match=/^<!--\s*@id:([^\s>]+)\s*-->\s*$/m.exec(bytes.toString('utf8'));assert.ok(match,'Target document has a real root marker');const node=byRoot.get(match[1]);assert.ok(node,'Reviewed document root must be in expected graph');assert.equal(digest(fs.readFileSync(path.resolve('project-docs','docs',node.file))),reference.sha256);counts[node.layer]++;}assert.deepEqual(counts,{prd:corpus.expected.targetPrdFiles,fsd:corpus.expected.targetFsdFiles,tdd:corpus.expected.targetTddFiles});}
+function specificationDocuments(){return {baseline:tree(path.resolve('project-docs','docs')),versions:tree(path.resolve('project-docs','versions'))};}
+async function restoreStep(step,version){
+ const before=managed(),documentsBefore=specificationDocuments(),graphBefore=await ok('graph.export');
+ const bindings=graphBefore.specs.flatMap(item=>item.metadata.artifact_binding?[item.metadata.artifact_binding]:[]);
+ const artifactsBefore=new Map(bindings.map(binding=>[binding.target,fileState(binding.target)]));
+ if(step.kind==='layer'){
+  assert.ok(['prd','fsd','tdd'].includes(step.layer));
+  const result=await ok(step.layer+'.revert');
+  assert.equal(result.phase,step.layer+'-creating');assert.equal(result.rollback.kind,'layer');assert.equal(result.rollback.layer,step.layer);
+  assert.equal(result.rollback.remote_changed,false);assert.deepEqual(result.rollback.restored_files,[]);
+  assert.ok(Array.isArray(result.reverted)&&Array.isArray(result.rollback.invalidated_tdds)&&Array.isArray(result.rollback.invalidated_tests));
+  assert.deepEqual(specificationDocuments(),documentsBefore,'Active layer rework preserves all current and baseline document bytes');
+  assert.deepEqual(normalizeGraph(await ok('graph.export')),normalizeGraph(graphBefore),'Layer rework retains the current authoritative graph');
+  for(const [target,state]of artifactsBefore)expectFileState(target,state,'Layer rework leaves artifacts unchanged');
+  // Reauthoring, when explicitly reviewed, uses the current full public context.
+  for(const task of step.reapplyTasks??[])await applyTask(step.layer,task,step.userRequest);
+  if(step.reconfirm){if(step.layer==='fsd')await confirmFsd({version});else await ok(step.layer+'.confirm');}
+  return;
+ }
+ assert.ok(['artifacts','version'].includes(step.kind));
+ const rollback=step.kind==='artifacts'?{kind:'artifacts',tddRootIds:step.tddRootIds}:undefined;
+ const selected=rollback===undefined?[]:rollback.tddRootIds.map(id=>{const found=bindings.filter(binding=>binding.owner===id);assert.equal(found.length,1,'Artifact revert requires its actual unique current TDD binding: '+id);return found[0];});
+ const targetVersion=step.version??version,preview=await ok('version.revert',{version:targetVersion,preview:true,...(rollback?{rollback}:{})});
+ assert.deepEqual(managed(),before,'Revert preview must not write managed data');assert.equal(preview.scope.kind,step.kind);
+ for(const binding of selected)assert.ok(preview.paths.includes(binding.target),'Preview must identify the selected actual artifact');
+ const result=await ok('version.revert',{version:targetVersion,confirm:true,expectedFingerprint:preview.fingerprint,...(rollback?{rollback}:{})});
+ assert.equal(result.rollback.kind,step.kind);assert.equal(result.rollback.remote_changed,false);
+ if(step.kind==='version')await verifyVersionRestore(preview,targetVersion);
+ else{
+  const start=versionStartArtifacts.get(targetVersion);assert.ok(start,'Artifact revert needs the actual captured version start: '+targetVersion);
+  assert.deepEqual([...result.rollback.invalidated_tdds].sort(),[...rollback.tddRootIds].sort());
+  assert.deepEqual(specificationDocuments(),documentsBefore,'Artifact revert retains current specifications');
+  assert.deepEqual(normalizeGraph(await ok('graph.export')),normalizeGraph(graphBefore),'Artifact revert retains current relationships and bindings');
+  const selectedPaths=new Set(selected.map(binding=>binding.target));
+  for(const binding of selected){assert.ok(start.has(binding.target),'No original version-start state for reviewed artifact '+binding.target);expectFileState(binding.target,start.get(binding.target),'Artifact revert restores its version-start bytes and mode');}
+  for(const [target,state]of artifactsBefore)if(!selectedPaths.has(target))expectFileState(target,state,'Artifact revert leaves other targets unchanged');
+ }
+ if(step.regenerate)await generate(step.regenerate);
+}
+const session=await ok('session.get'),policy=await ok('governance.getPolicy');assert.equal(session.active_version,null);assert.equal(policy.capabilities.legacy_migration,1);const migration=policy.migration;assert.equal(migration?.eligible,true,'Pinned corpus must explicitly require eligible legacy migration');assert.equal(migration.target_profile,'spec-evolution/1');assert.match(migration.baseline_fingerprint,/^[0-9a-f]{64}$/);
+assert.ok(Array.isArray(decisions.rounds)&&decisions.rounds.length===1);const first=decisions.rounds[0];assert.equal(first.version,corpus.expected.migrationVersion);assert.ok(Object.values(first.layers).some(tasks=>tasks.some(task=>task.negativeOmitRequired===true)),'Reviewed missing-old-source decision refusal must execute');await design(first,migration);
+assert.ok(first.negativeBeforeGeneration&&typeof first.negativeBeforeGeneration.code==='string','Reviewed missing-receipt rejection is required');{const before=managed(),result=await call('version.confirm',{version:first.version});assert.equal(result.ok,false);assert.equal(result.code,first.negativeBeforeGeneration.code);assert.deepEqual(managed(),before);}
+await generate(first);for(const step of reverts.beforeMigrationMerge??[])await restoreStep(step,first.version);const firstMerge=await finish(first);const graph=normalizeGraph(await ok('graph.export'));assertReviewedBaseline(graph);await captureMergedVersion(first.version);
+assert.ok(Array.isArray(iteration.rounds)&&iteration.rounds.length===1);const next=iteration.rounds[0];assert.equal(next.version,corpus.expected.iterationVersion);assert.ok((reverts.beforeMigrationMerge??[]).concat(reverts.beforeIterationMerge??[]).some(step=>step.kind==='layer'),'Reviewed active layer rework is required');assert.ok((reverts.beforeMigrationMerge??[]).concat(reverts.beforeIterationMerge??[]).some(step=>step.kind==='artifacts'),'Reviewed artifact restore is required');assert.ok((reverts.afterIterationMerge??[]).some(step=>step.kind==='version'),'Complete dual-repository version restore is required');await design(next,null);await generate(next);for(const step of reverts.beforeIterationMerge??[])await restoreStep(step,next.version);const nextMerge=await finish(next);await captureMergedVersion(next.version);for(const step of reverts.afterIterationMerge??[])await restoreStep(step,next.version);
+const final=await ok('session.get');assert.equal(final.active_version,null);console.log(JSON.stringify({ok:true,data:{corpus:corpus.id,profile:'spec-evolution/1',migrated:true,iterated:true,apiCalls:ordinal,migration:firstMerge,iteration:nextMerge}}));
+`;
+
+async function realCorpusReadOnlyState(root: string, timeout: number): Promise<Data> {
+  const argv = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
+  const records: Data = {};
+  for (const [name, args] of [["head", ["rev-parse", "HEAD"]], ["refs", ["show-ref", "--head"]],
+    ["status", ["status", "--porcelain=v1", "-z", "--untracked-files=all"]], ["index", ["rev-parse", "--git-path", "index"]],
+    ["tracked", ["ls-files", "-z"]]] as const) {
+    const result = await run("git", [...argv, ...args], root, timeout);
+    expect(result.status, `${root}: ${result.stderr}`).toBe(0); records[name] = result.stdout;
+  }
+  const index = path.resolve(root, records.index.trim()); records.index = fs.existsSync(index) ? hash(fs.readFileSync(index)) : null;
+  records.bytes = Object.fromEntries(records.tracked.split("\0").filter(Boolean).map((file: string) => {
+    const resolved = path.resolve(root, file), relative = path.relative(root, resolved);
+    if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Unsafe tracked path: ${root}/${file}`);
+    const stat = fs.statSync(resolved, { throwIfNoEntry: false });
+    if (stat !== undefined) unlinkedPath(resolved);
+    return [file, stat === undefined ? null : stat.isFile() ? hash(fs.readFileSync(resolved)) : "directory"];
+  }));
+  return records;
+}
+async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: string): Promise<void> {
+  const originals = [path.resolve(corpus.source.projectRoot), path.resolve(corpus.source.docsRoot)];
+  const originalState = [];
+  for (const source of originals) originalState.push(await realCorpusReadOnlyState(source, TIMEOUT));
+  const host = caseDir(), control = fs.mkdtempSync(path.join(suiteDir, "real-corpus-control-"));
+  const sourceBefore = currentSourceBytes(), sourceGit = await currentSourceGit();
+  let privateExcludeState: { file: string; bytes: Buffer } | undefined;
+  async function checked(executable: string, args: string[], cwd: string): Promise<string> {
+    const result = await run(executable, args, cwd);
+    expect(result.status, result.stdout + result.stderr).toBe(0); return result.stdout;
+  }
+  try {
+    const hooks = path.join(control, "empty-hooks"); fs.mkdirSync(hooks);
+    for (const [source, destination, commit] of [[originals[0]!, host, corpus.source.codeCommit],
+      [originals[1]!, projectDocs(host), corpus.source.docsCommit]] as const) {
+      expect(fs.lstatSync(path.join(source, ".git")).isDirectory(), "A private Git history copy requires a real source .git directory").toBe(true);
+      for (const name of ["objects/info/alternates", "objects/info/http-alternates", "commondir"]) {
+        const file = path.join(source, ".git", name);
+        expect(!fs.existsSync(file) || fs.readFileSync(file, "utf8").trim() === "", `External source Git storage: ${file}`).toBe(true);
+      }
+      if (!fs.existsSync(destination)) fs.mkdirSync(destination, { recursive: true });
+      await checked("git", ["clone", "--no-local", "--no-hardlinks", "--no-checkout", "--template=", "--config", `core.hooksPath=${hooks.replace(/\\/g, "/")}`,
+        "--config", "core.fsmonitor=false", "--config", "core.autocrlf=false", source, destination], suiteDir);
+      expect((await checked("git", ["config", "--get", "core.autocrlf"], destination)).trim()).toBe("false");
+      await checked("git", ["checkout", "--detach", commit], destination);
+      expect((await checked("git", ["rev-parse", "HEAD"], destination)).trim()).toBe(commit);
+      expect(fs.existsSync(path.join(destination, ".git", "objects", "info", "alternates"))).toBe(false);
+    }
+    const inventory = JSON.parse(realCorpusRef(inputBase, corpus.source.inventory, `${corpus.id}.inventory`).bytes.toString("utf8")) as Data;
+    expect(inventory.D ?? inventory.docsCommit).toBe(corpus.source.docsCommit); expect(inventory.C ?? inventory.codeCommit).toBe(corpus.source.codeCommit);
+    if (corpus.id === "python-ait-v3.5") {
+      expect(inventory.originalD).toBe("41f091066fa27a9b89ce21dda700c3d9a117d3ce");
+      expect(inventory.originalC).toBe("de7b16661d7fb11dc548ca603a28b82c144e32fa");
+      expect(corpus.source.docsCommit).not.toBe(inventory.originalD); expect(corpus.source.codeCommit).not.toBe(inventory.originalC);
+      const preparation = realCorpusObject(inventory.sourcePreparation, "Python source preparation");
+      expect(preparation.version).toBe("v3.7");
+      const preparationReview = JSON.parse(realCorpusRef(inputBase, preparation.review, "Python actual prepared source review").bytes.toString("utf8")) as Data;
+      expect(preparationReview).toMatchObject({ original: inventory.originalD, prepared: corpus.source.docsCommit, code: corpus.source.codeCommit,
+        expectedSourceChunks: 194, documentCount: 106, unchanged: 106, changed: [] });
+      const completed = realCorpusObject(preparationReview.preparation ?? preparationReview.completion, "Python actual preparation completion");
+      expect(completed.after).toEqual({ host: corpus.source.codeCommit, docs: corpus.source.docsCommit });
+      expect(completed.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      expect(completed.migration).toMatchObject({ eligible: true, blockers: [] });
+      expect(Array.isArray(completed.templates) && completed.templates.length === 3).toBe(true);
+      for (const [layer, expectedSha] of [["PRD", "383efe0e59930c2fb479c69a546d5fb10ca7b61953b44cb1bad0c3ef3d5b6535"],
+        ["FSD", "eb1ffa78f8c47c2f8ea9da4e8cac2f5272dc59854008fdd29ee3974bcafc2287"],
+        ["TDD", "656a992d53d1f3f4f5a6767d2e711f99d57e41f33204323f0e6f079a9224ef46"]] as const) {
+        const relative = `skill/ait/templates/TEMPLATE-${layer}-AIT-DRAFT.md`;
+        expect(hash(fs.readFileSync(path.join(host, relative)))).toBe(expectedSha);
+        expect((await checked("git", ["--literal-pathspecs", "ls-files", "--", relative], host)).trim()).toBe(relative);
+      }
+      await checked("git", ["cat-file", "-e", `${inventory.originalC}^{commit}`], host);
+      await checked("git", ["cat-file", "-e", `${inventory.originalD}^{commit}`], projectDocs(host));
+    }
+    expect(inventory.counts?.chunks ?? inventory.expectedChunks).toBe(corpus.source.expectedChunkCount);
+    expect(Array.isArray(inventory.documents) && inventory.documents.length > 0).toBe(true);
+    for (const document of inventory.documents) {
+      expect(typeof document.file === "string" && !path.isAbsolute(document.file) && !document.file.split("/").includes("..")).toBe(true);
+      const bytes = fs.readFileSync(path.join(projectDocs(host), "docs", document.file));
+      expect(bytes.length, document.file).toBe(document.bytes); expect(hash(bytes), document.file).toBe(document.sha256);
+    }
+    for (const [name, expected] of [["chunks-index.yaml", inventory.chunkIndexSha256], ["specgraph.yaml", inventory.graphSha256]] as const) {
+      expect(expected).toMatch(/^[0-9a-f]{64}$/);
+      expect(hash(fs.readFileSync(path.join(projectDocs(host), ".meta", name)))).toBe(expected);
+    }
+    const index = yaml(path.join(projectDocs(host), ".meta", "chunks-index.yaml")); expect(index.chunks).toHaveLength(corpus.source.expectedChunkCount);
+    const protectedArtifacts = new Map<string, Buffer | null>();
+    for (const file of corpus.expected.optionalProtectedArtifacts) {
+      expect(file !== "" && !path.isAbsolute(file) && !file.includes("\\") && !file.split("/").some((part) => part === ".." || part === "." || part === "")).toBe(true);
+      const absolute = path.resolve(host, file); protectedArtifacts.set(file, fs.existsSync(absolute) ? fs.readFileSync(absolute) : null);
+    }
+    const dependencies = JSON.parse(realCorpusRef(inputBase, corpus.environment.dependencies, `${corpus.id}.dependencies`).bytes.toString("utf8")) as Data;
+    if (dependencies.privateGitExcludes !== undefined) {
+      const exclusions: unknown = dependencies.privateGitExcludes;
+      expect(Array.isArray(exclusions), "Private fixture exclusions must be explicit immutable input").toBe(true);
+      const directories = exclusions as unknown[];
+      expect(new Set(directories).size, "Duplicate private fixture exclusions").toBe(directories.length);
+      expect(directories.length).toBeGreaterThan(0);
+      const copiedDirectories = new Set((dependencies.copies ?? []).map((item: Data) => item.to));
+      for (const directory of directories) {
+        expect(["node_modules/", "dist/"], "Only dependency copies and actual compiler outputs may be locally excluded").toContain(directory);
+        if (directory === "node_modules/") expect(copiedDirectories.has("node_modules"), "Dependency exclusion must match the declared copy").toBe(true);
+      }
+      const statusBefore = await checked("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], host);
+      expect(statusBefore, "The pinned source must be clean before fixture environment setup").toBe("");
+      const tracked = (await checked("git", ["ls-files", "-z"], host)).split("\0").filter(Boolean);
+      for (const directory of directories as string[]) {
+        const root = directory.slice(0, -1).toLowerCase();
+        expect(tracked.filter((file) => file.toLowerCase() === root || file.toLowerCase().startsWith(`${root}/`)), "Local fixture exclusions cannot hide any tracked source").toEqual([]);
+        expect(fs.existsSync(path.join(host, root)), "Fixture environment paths must be absent before local exclusion setup").toBe(false);
+      }
+      const file = path.join(host, ".git", "info", "exclude");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const before = fs.existsSync(file) ? fs.readFileSync(unlinkedPath(file)) : Buffer.alloc(0);
+      const bytes = Buffer.concat([before, Buffer.from(`${before.length === 0 || before.at(-1) === 10 ? "" : "\n"}${directories.map((directory) => `/${directory}`).join("\n")}\n`)]);
+      fs.writeFileSync(file, bytes); privateExcludeState = { file, bytes };
+      for (const directory of directories as string[]) {
+        const probe = `${directory}.ait-private-fixture-probe`;
+        const actual = await checked("git", ["check-ignore", "-v", "--no-index", "--", probe], host);
+        expect(actual.startsWith(".git/info/exclude:") && actual.includes(`:/${directory}\t${probe}`), "The private rule must be the actual matching exclusion").toBe(true);
+      }
+    }
+    for (const item of dependencies.copies ?? []) {
+      const from = path.resolve(item.from), to = path.resolve(host, item.to), rel = path.relative(host, to);
+      expect(rel !== "" && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)).toBe(true);
+      regularTree(from, true); const before = snapshot(from); expect(hash(Buffer.from(JSON.stringify([...before].map(([file, bytes]) => [file, hash(bytes)]))))).toBe(item.inventorySha256);
+      fs.cpSync(from, to, { recursive: true, dereference: false, errorOnExist: true, force: false }); expectSame(before, snapshot(to));
+    }
+    const environmentStatus = await checked("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], host);
+    expect(environmentStatus, "Independent dependency setup must preserve a clean source worktree").toBe("");
+    if (dependencies.repositories !== undefined) {
+      const association = await run(process.execPath, [apiRunner, "project.setRepositories", JSON.stringify(dependencies.repositories)], host);
+      expect(association.status, association.stdout + association.stderr).toBe(0);
+      const associated = oneJson(association, true); expect(associated.ok).toBe(true);
+      const repositoryFile = path.resolve(associated.data.path), relative = path.relative(projectDocs(host), repositoryFile).replace(/\\/g, "/");
+      expect(relative).toBe(".meta/repositories.yaml");
+      await checked("git", ["--literal-pathspecs", "add", "--", relative], projectDocs(host));
+      await checked("git", ["-c", "commit.gpgSign=false", "commit", "-m", "Associate independent corpus repositories"], projectDocs(host));
+    }
+    expect(acceptanceCommand(host)).toBe(corpus.environment.originalAcceptanceCommand);
+    // The complete runner is always in the independent installed consumer.
+    const script = path.join(consumer, "real-corpus-controller.mjs");
+    write(script, REAL_CORPUS_CONTROLLER);
+    acceptanceProjects.add(path.resolve(host));
+    const environment: Record<string, string> = {};
+    for (const [key, value] of Object.entries(dependencies.environment ?? {}) as [string, unknown][]) {
+      expect(["PYTHONPATH", "VIRTUAL_ENV", "NODE_PATH"]).toContain(key); expect(value).toBeTypeOf("string");
+      environment[key] = String(value).replaceAll("<private-corpus-host>", host);
+    }
+    const configurationFile = path.join(control, "config.json");
+    write(configurationFile, JSON.stringify({ corpus, inputBase, environment }) + "\n");
+    const actual = await run(process.execPath, [script, configurationFile], host);
+    expect(actual.status, actual.stdout + actual.stderr).toBe(0);
+    const report = oneJson(actual); expect(report).toMatchObject({ ok: true, data: { corpus: corpus.id, profile: "spec-evolution/1", migrated: true, iterated: true } });
+    for (const [file, before] of protectedArtifacts) {
+      const absolute = path.resolve(host, file);
+      if (before === null) expect(fs.existsSync(absolute), `Protected absent path became adopted: ${file}`).toBe(false);
+      else expect(fs.readFileSync(absolute).equals(before), `Protected optional artifact changed: ${file}`).toBe(true);
+    }
+    const history = JSON.parse(realCorpusRef(inputBase, corpus.expected.preservedHistory, `${corpus.id}.history`).bytes.toString("utf8")) as Data;
+    for (const [name, root] of [["host", host], ["docs", projectDocs(host)]] as const) {
+      const record = realCorpusObject(history[name], `${corpus.id}.history.${name}`);
+      expect(Array.isArray(record.commits) && record.commits.length > 0, "Full pinned history assertions are required").toBe(true);
+      for (const commit of record.commits) {
+        expect(commit).toMatch(/^[0-9a-f]{40,64}$/);
+        await checked("git", ["cat-file", "-e", `${commit}^{commit}`], root);
+      }
+      for (const [reference, oid] of Object.entries(record.refs ?? {})) {
+        expect(reference).toMatch(/^refs\/(?:tags|heads)\//); expect(oid).toMatch(/^[0-9a-f]{40,64}$/);
+        expect((await checked("git", ["rev-parse", reference], root)).trim()).toBe(oid);
+      }
+    }
+    console.info(`[system-contracts] real migration ${corpus.id}; ${JSON.stringify(report.data)}`);
+  } finally {
+    if (privateExcludeState !== undefined) expect(fs.readFileSync(privateExcludeState.file).equals(privateExcludeState.bytes), "Private fixture exclusion configuration must remain stable throughout the flow").toBe(true);
+    for (const [index, root] of originals.entries()) expect(await realCorpusReadOnlyState(root, TIMEOUT)).toEqual(originalState[index]);
+    expectSame(sourceBefore, currentSourceBytes()); expect(await currentSourceGit()).toEqual(sourceGit);
+  }
+}
+
+describe("module_root_real_corpus_migration", () => {
+  if (REAL_CORPUS_INPUTS === "" && CORPORA.length === 0) {
+    it.skip("requires pinned reviewed core and Python data; absence is not E5 real-corpus acceptance", () => {});
+  } else {
+    beforeAll(ensureSuite, TIMEOUT);
+    it("requires immutable reviewed input when real corpora are configured", () => {
+      expect(REAL_CORPUS_INPUTS, "Set AIT_REAL_CORPUS_INPUTS to the reviewed INPUTS.json; real corpora cannot silently skip").not.toBe("");
+      readRealCorpusInputs(REAL_CORPUS_INPUTS);
+    });
+    for (const id of ["ait-core-v0.21", "python-ait-v3.5"] as const) {
+      it(`migrates, iterates and restores the installed actual ${id} without touching its original`, async () => {
+        const { manifest, base } = readRealCorpusInputs(REAL_CORPUS_INPUTS);
+        const corpus = manifest.corpora.find((item) => item.id === id)!;
+        await executeReviewedRealCorpus(corpus, base);
+      }, TIMEOUT);
+    }
   }
 });

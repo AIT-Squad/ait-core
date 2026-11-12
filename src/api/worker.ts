@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isMainThread, parentPort, workerData, type MessagePort } from "node:worker_threads";
-import type { ApiResult, CoreProgressEvent } from "./types.js";
+import type { ApiResult, CoreProgressEvent, FailureDetails } from "./types.js";
 import type { GitCredentialRequest, GitCredentialResponse } from "../git/types.js";
 
 interface OperationRequest {
@@ -14,55 +14,47 @@ interface OperationRequest {
 
 type Failure = Extract<ApiResult<object>, { ok: false }>;
 
-function failure(error: unknown): Failure {
-  let code = "INTERNAL_ERROR";
-  let message = "Worker 执行失败";
-  try {
-    message = String(error);
-  } catch {
-    // Even an unprintable thrown value must produce a valid error envelope.
-  }
-  if (error !== null && (typeof error === "object" || typeof error === "function")) {
-    try {
-      const value: unknown = Reflect.get(error, "code");
-      if (typeof value === "string" && value.length > 0) code = value;
-    } catch {
-      // Error accessors are not allowed to prevent reporting the failure.
-    }
-    try {
-      const value: unknown = Reflect.get(error, "message");
-      if (typeof value === "string") message = value;
-    } catch {
-      // Keep the best available printable representation.
-    }
-  }
-  return { ok: false, code, error: message };
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Check the transport envelope; business input validation belongs to operations. */
-function request(value: unknown): OperationRequest {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Worker 请求须为对象");
-  }
-  const record = value as Record<string, unknown>;
-  const fields = ["cwd", "operation", "input", "operationId", "credentialEnabled", "gitUsername"];
-  const required = ["cwd", "operation", "input", "operationId", "credentialEnabled"];
-  if (Object.keys(record).some((key) => !fields.includes(key))
-    || required.some((key) => !Object.hasOwn(record, key))) {
-    throw new Error("Worker 请求字段非法");
-  }
-  if (typeof record.cwd !== "string" || record.cwd.trim().length === 0
-    || typeof record.operation !== "string" || record.operation.trim().length === 0
-    || typeof record.operationId !== "string" || record.operationId.trim().length === 0
-    || typeof record.credentialEnabled !== "boolean"
-    || (record.gitUsername !== undefined && !credentialField(record.gitUsername))) {
-    throw new Error("Worker 请求缺少有效的 cwd、operation 或 operationId");
+function publicDetails(value: unknown): FailureDetails | undefined {
+  if (!isRecord(value)
+    || typeof value.effect !== "string" || !["none", "rolled_back", "rolled-back", "partial"].includes(value.effect)
+    || typeof value.retryable !== "boolean" || !Array.isArray(value.issues)) return undefined;
+  const issues: FailureDetails["issues"] = [];
+  for (const issue of value.issues) {
+    if (!isRecord(issue) || typeof issue.code !== "string" || typeof issue.message !== "string") return undefined;
+    const chunk = typeof issue.chunk_id === "string" ? issue.chunk_id : issue.chunk;
+    issues.push({
+      code: issue.code,
+      message: issue.message,
+      ...(typeof chunk === "string" ? { chunk_id: chunk } : {}),
+      ...(typeof issue.file === "string" ? { file: issue.file } : {}),
+    });
   }
   return {
-    cwd: record.cwd, operation: record.operation,
-    input: record.input, operationId: record.operationId,
-    credentialEnabled: record.credentialEnabled,
-    ...(record.gitUsername === undefined ? {} : { gitUsername: record.gitUsername as string }),
+    effect: value.effect === "rolled-back" ? "rolled_back" : value.effect as FailureDetails["effect"],
+    retryable: value.retryable,
+    issues,
+  };
+}
+
+function unknownResult(message: string): Failure {
+  return { ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: message };
+}
+
+function failure(error: unknown): Failure {
+  const record = isRecord(error) ? error : undefined;
+  const code = typeof record?.code === "string" && record.code.length > 0 ? record.code : "INTERNAL_ERROR";
+  const message = typeof record?.message === "string" ? record.message : String(error);
+  if (code === "TRANSPORT_RESULT_UNKNOWN") return unknownResult(message);
+  const details = publicDetails(record?.details);
+  return {
+    ok: false,
+    code,
+    error: message,
+    ...(details === undefined ? {} : { details }),
   };
 }
 
@@ -89,9 +81,9 @@ interface PendingCredential {
 }
 
 const credentialTimeoutMs = 120_000;
-const credentialFailure = (): Error => new Error("Git credential callback failed");
+const credentialFailure = (message = "Git credential callback failed"): Error => new Error(message);
 
-async function run(port: MessagePort, input: unknown): Promise<void> {
+async function run(port: MessagePort, operation: OperationRequest): Promise<void> {
   let completed = false;
   const pendingCredentials = new Map<string, PendingCredential>();
   const clearCredentials = (): void => {
@@ -108,10 +100,10 @@ async function run(port: MessagePort, input: unknown): Promise<void> {
     try {
       try {
         port.postMessage({ kind: "result", result });
-      } catch (error) {
+      } catch {
         // A domain result that cannot be cloned is a transport failure. The
         // fallback contains only strings and booleans and is always cloneable.
-        port.postMessage({ kind: "result", result: failure(error) });
+        port.postMessage({ kind: "result", result: unknownResult("领域结果无法传输，结果未知") });
       }
     } catch {
       // A closed parent port cannot receive a result; still release our handles.
@@ -132,15 +124,11 @@ async function run(port: MessagePort, input: unknown): Promise<void> {
     const pending = pendingCredentials.get(record.requestId)!;
     pendingCredentials.delete(record.requestId);
     clearTimeout(pending.timer);
-    const keys = Object.keys(record);
-    const validKeys = keys.length === 3 || (keys.length === 4 && Object.hasOwn(record, "error"));
-    if (!validKeys || !Object.hasOwn(record, "response")
-      || (record.error !== undefined && typeof record.error !== "string")
-      || !credentialResponse(record.response)) {
-      pending.reject(credentialFailure());
+    if (typeof record.error === "string") {
+      pending.reject(credentialFailure(record.error));
       return;
     }
-    if (record.error !== undefined) {
+    if (record.error !== undefined || !credentialResponse(record.response)) {
       pending.reject(credentialFailure());
       return;
     }
@@ -151,7 +139,6 @@ async function run(port: MessagePort, input: unknown): Promise<void> {
   process.on("unhandledRejection", onUnhandled);
 
   try {
-    const operation = request(input);
     // Loading failures are reported through the same envelope. Importing this
     // entry on the main thread never loads the domain graph or installs hooks.
     const [{ executeOperation }, { withProgress }, { withGitAuthentication }] = await Promise.all([
@@ -166,7 +153,7 @@ async function run(port: MessagePort, input: unknown): Promise<void> {
           const pending = pendingCredentials.get(requestId);
           if (pending === undefined) return;
           pendingCredentials.delete(requestId);
-          pending.reject(credentialFailure());
+          pending.reject(credentialFailure("Git credential callback timed out"));
         }, credentialTimeoutMs);
         pendingCredentials.set(requestId, { resolve, reject, timer });
         try {
@@ -204,5 +191,5 @@ async function run(port: MessagePort, input: unknown): Promise<void> {
 // The entry has no filesystem, output or listener side effects when imported
 // by the host. Only a worker's dedicated parent port activates execution.
 if (!isMainThread && parentPort !== null) {
-  void run(parentPort, workerData);
+  void run(parentPort, workerData as OperationRequest);
 }

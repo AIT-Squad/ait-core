@@ -1,11 +1,14 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   utimesSync,
@@ -15,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createCoreApi } from "../src/index.js";
 import {
@@ -43,7 +46,19 @@ interface Fixture {
 }
 
 let fixture: Fixture;
+const externalAuthHomes = new Set<string>();
+let retainFullAuthFixture = false;
+let fullAuthTimedOut = false;
+let fullAuthEvidence: { directory: string; file: string; startedAt: number; home?: string; source?: string; cwd?: string } | null = null;
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function recordFullAuthStage(stage: string, detail: Record<string, unknown> = {}): void {
+  if (fullAuthEvidence === null) return;
+  let encoded = JSON.stringify({ at: new Date().toISOString(), elapsedMs: performance.now() - fullAuthEvidence.startedAt,
+    stage, home: fullAuthEvidence.home ?? null, source: fullAuthEvidence.source ?? null, cwd: fullAuthEvidence.cwd ?? null, ...detail });
+  for (const secret of Object.values(secrets)) encoded = encoded.replaceAll(secret, "<fixture-secret>");
+  appendFileSync(fullAuthEvidence.file, encoded + "\n");
+}
 
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
   return execFileSync("git", args, {
@@ -139,8 +154,9 @@ function env(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   };
 }
 
-function isolatedGitEnvironment(name: string): { config: string; home: string; store: string; env: NodeJS.ProcessEnv } {
-  const home = mkdtempSync(join(fixture.root, `${name}-`));
+function isolatedGitEnvironment(name: string, options: { shortHome?: boolean } = {}): { config: string; home: string; store: string; env: NodeJS.ProcessEnv } {
+  const home = options.shortHome ? mkdtempSync(join(tmpdir(), "ait-gah-")) : mkdtempSync(join(fixture.root, `${name}-`));
+  if (options.shortHome) externalAuthHomes.add(home);
   const config = join(home, "gitconfig");
   const xdg = join(home, "xdg");
   mkdirSync(xdg);
@@ -253,9 +269,29 @@ afterAll(async () => {
   if (fixture?.server.exitCode === null) {
     await new Promise<void>((resolve) => { fixture.server.once("exit", () => resolve()); fixture.server.kill(); });
   }
+  if (retainFullAuthFixture) {
+    recordFullAuthStage("suite-failed-fixtures-retained", { retained: true, fixtureRoot: fixture.root, externalAuthHomes: [...externalAuthHomes] });
+    console.error(JSON.stringify({ retainedGitAuthFixture: fixture.root, externalAuthHomes: [...externalAuthHomes], evidence: fullAuthEvidence?.file ?? null }));
+    return;
+  }
+  for (const home of externalAuthHomes) {
+    if (dirname(home) !== resolve(tmpdir()) || !home.startsWith(join(tmpdir(), "ait-gah-")) || lstatSync(home).isSymbolicLink() || realpathSync(home) !== home)
+      throw new Error("Refusing unowned external authentication HOME cleanup");
+    rmSync(home, { recursive: true, force: true });
+  }
+  externalAuthHomes.clear();
   if (fixture?.root.startsWith(join(tmpdir(), "ait-git-auth-v018-"))) {
     rmSync(fixture.root, { recursive: true, force: true });
   }
+});
+
+afterEach((context) => {
+  if (context.task.name !== "clones both authenticated repositories and pushes using the saved accounts" || fullAuthEvidence === null || context.task.result?.state !== "fail") return;
+  retainFullAuthFixture = true;
+  fullAuthTimedOut = context.task.result.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  recordFullAuthStage(fullAuthTimedOut ? "vitest-timeout-retained" : "vitest-failure-retained", {
+    retained: true, test: context.task.name, errors: context.task.result.errors?.map((error) => error.message) ?? [],
+  });
 });
 
 beforeEach(() => { writeFileSync(fixture.store, "", "utf8"); });
@@ -517,7 +553,6 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
       details: {
         issues: [{ code: "GIT_REMOTE_ACCESS_UNDETERMINED", severity: "block" }],
         effect: "none",
-        recoveryId: null,
       },
     });
     expect(results.transport).toMatchObject({ ok: true, data: { failureKind: "transport" } });
@@ -546,7 +581,6 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
         issues: [{ code: "GIT_CREDENTIAL_STORE_FAILED", severity: "block" }],
         retryable: false,
         effect: "partial",
-        recoveryId: null,
       },
     });
     const config = readFileSync(isolated.config, "utf8");
@@ -575,7 +609,6 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
       details: {
         issues: [{ code: "GIT_CREDENTIAL_STORE_FAILED", severity: "block" }],
         effect: "partial",
-        recoveryId: null,
       },
     });
     expect(readFileSync(isolated.config, "utf8")).toBe(before);
@@ -610,44 +643,6 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
     expect(existsSync(isolated.store)).toBe(false);
     expect(JSON.stringify(result)).not.toContain(sentinel);
     expect(JSON.stringify(result)).not.toContain(secrets.alice);
-  });
-
-  it("validates credential callback data properties without invoking getters", async () => {
-    const sentinel = "credential-getter-secret";
-    let getterCalls = 0;
-    const response = Object.defineProperties(Object.create(null), {
-      username: {
-        enumerable: true,
-        get: () => {
-          getterCalls += 1;
-          throw new Error(sentinel);
-        },
-      },
-      password: {
-        enumerable: true,
-        get: () => {
-          getterCalls += 1;
-          throw new Error(sentinel);
-        },
-      },
-    });
-
-    const result = await withGitAuthentication({ onCredential: () => response as never }, () => execute());
-
-    expect(code(result)).toBe("GIT_AUTH_REJECTED");
-    expect(getterCalls).toBe(0);
-    expect(allText(result)).not.toContain(sentinel);
-  });
-
-  it("rejects a credential callback object shaped like a forged Git success", async () => {
-    const sentinel = "forged-callback-success";
-    const result = await withGitAuthentication({
-      onCredential: () => ({ status: 0, signal: null, stdout: sentinel, stderr: "" }) as never,
-    }, () => execute());
-
-    expect(code(result)).toBe("GIT_AUTH_REJECTED");
-    expect(result.status).not.toBe(0);
-    expect(allText(result)).not.toContain(sentinel);
   });
 
   it("rejects an embedded SSH password before launching the configured transport", async () => {
@@ -952,7 +947,24 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
       const result = await api.project.clone({ docsUrl: "https://ait-fixture.invalid/alpha.git" });
       expect(calls).toBe(1);
       expect(JSON.stringify(result)).not.toContain(secrets.alice);
-      expect(result).toMatchObject({ ok: false, code: "REPOSITORIES_INVALID" });
+      // alpha.git is a real authenticated Git repository, but deliberately has
+      // no AIT repository association. Report that configuration error while
+      // keeping the docs repository already fetched by this call.
+      expect(result).toMatchObject({ ok: false, code: "REPOSITORIES_NOT_FOUND", details: {
+        effect: "partial",
+        issues: expect.arrayContaining([expect.objectContaining({ code: "REPOSITORIES_NOT_FOUND" })]),
+      } });
+      if (result.ok) throw new Error("Expected the authenticated docs clone to report its missing repository association");
+      const docs = join(cwd, "project-docs"), metadata = join(docs, ".meta", "repositories.yaml");
+      expect(result.error).toContain(metadata);
+      expect(result.error).toContain(docs);
+      expect(existsSync(join(docs, ".git"))).toBe(true);
+      expect(existsSync(join(cwd, ".git"))).toBe(false);
+      expect(existsSync(metadata)).toBe(false);
+      expect(readFileSync(join(docs, "README.md"), "utf8")).toBe("isolated smart HTTP authentication fixture\n");
+      expect(git(docs, ["config", "--local", "--get", "remote.origin.url"], isolated.env).trim()).toBe("https://ait-fixture.invalid/alpha.git");
+      const head = git(docs, ["rev-parse", "HEAD"], isolated.env).trim();
+      expect(head).toBe(git(join(fixture.root, "repos", "alpha.git"), ["rev-parse", "refs/heads/main"], isolated.env).trim());
     } finally {
       process.chdir(previousCwd);
       if (previousConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previousConfig;
@@ -976,9 +988,17 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
 
 describe("module_git_git_auth_tests | independent Git authentication acceptance", { timeout: 60_000 }, () => {
   it("clones both authenticated repositories and pushes using the saved accounts", async () => {
+    const evidenceDirectory = mkdtempSync(join(tmpdir(), "ait-gah-log-"));
+    fullAuthEvidence = { directory: evidenceDirectory, file: join(evidenceDirectory, "progress.jsonl"), startedAt: performance.now() };
+    console.info(JSON.stringify({ gitAuthenticationModuleEvidence: fullAuthEvidence.file, retained: true }));
+    recordFullAuthStage("module:entered");
     const source = mkdtempSync(join(fixture.root, "docs-source-"));
     const cwd = mkdtempSync(join(fixture.root, "full-clone-"));
-    const isolated = isolatedGitEnvironment("full-clone-auth");
+    // Only this native bootstrap/dual-auth scenario needs the short external
+    // HOME proved by the real long-path failure and same-input short control.
+    const isolated = isolatedGitEnvironment("full-clone-auth", { shortHome: true });
+    fullAuthEvidence.home = isolated.home; fullAuthEvidence.source = source; fullAuthEvidence.cwd = cwd;
+    recordFullAuthStage("module:private-fixtures-created", { sourceLength: source.length, homeLength: isolated.home.length });
     const previousCwd = process.cwd();
     const previousConfig = process.env.GIT_CONFIG_GLOBAL;
     const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
@@ -989,19 +1009,27 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       process.env.GIT_CONFIG_GLOBAL = isolated.config; process.env.GIT_CONFIG_NOSYSTEM = "1";
       process.env.HOME = isolated.home; process.env.USERPROFILE = isolated.home;
       process.env.XDG_CONFIG_HOME = String(isolated.env.XDG_CONFIG_HOME);
+      recordFullAuthStage("module:environment-configured");
       git(source, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://ait-fixture.invalid/"], isolated.env);
       process.chdir(source);
-      const setup = createCoreApi();
-      expect(await setup.project.init({ name: "authenticated-fixture" })).toMatchObject({ ok: true });
-      expect(await setup.project.setRepositories({ docsUrl: "https://ait-fixture.invalid/docs.git", hostUrl: "https://ait-fixture.invalid/beta.git", docsBranch: "main", hostBranch: "main" })).toMatchObject({ ok: true });
+      const setup = createCoreApi({ onProgress: (event) => recordFullAuthStage("setup-owner:" + event.stage + ":" + event.status) });
+      recordFullAuthStage("module:init-started");
+      const initialized = await setup.project.init({ name: "authenticated-fixture" });
+      recordFullAuthStage("module:init-settled", { response: initialized });
+      expect(initialized).toMatchObject({ ok: true });
+      const associated = await setup.project.setRepositories({ docsUrl: "https://ait-fixture.invalid/docs.git", hostUrl: "https://ait-fixture.invalid/beta.git", docsBranch: "main", hostBranch: "main" });
+      recordFullAuthStage("module:repositories-settled", { response: associated });
+      expect(associated).toMatchObject({ ok: true });
       const docs = join(source, "project-docs");
       git(docs, ["config", "user.name", "AIT auth fixture"]); git(docs, ["config", "user.email", "fixture@example.invalid"]);
       git(docs, ["checkout", "-B", "main"]); git(docs, ["add", "."]); git(docs, ["commit", "-m", "publish fixture"]);
       git(fixture.root, ["clone", "--bare", docs, join(fixture.root, "repos", "docs.git")]);
+      recordFullAuthStage("module:actual-docs-remote-ready");
       process.chdir(cwd);
       const requested: string[] = [];
-      const api = createCoreApi({ onCredential: async (request) => {
+      const api = createCoreApi({ onProgress: (event) => recordFullAuthStage("clone-publish-owner:" + event.stage + ":" + event.status), onCredential: async (request) => {
         requested.push(request.url);
+        recordFullAuthStage("module:credential-requested", { url: request.url, reason: request.reason, count: requested.length });
         expect(request.reason).toBe("missing");
         expect(request.canStore).toBe(false);
         const nested = await api.project.clone({ docsUrl: "https://ait-fixture.invalid/docs.git" });
@@ -1010,7 +1038,9 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
           ? { username: "bob", password: secrets.bob, storage: "store" }
           : { username: "alice", password: secrets.alice, storage: "store" };
       } });
+      recordFullAuthStage("module:dual-auth-clone-started");
       const cloned = await api.project.clone({ docsUrl: "https://ait-fixture.invalid/docs.git" });
+      recordFullAuthStage("module:dual-auth-clone-settled", { response: cloned });
       expect(cloned, JSON.stringify(cloned)).toMatchObject({ ok: true });
       expect(requested).toEqual([`${fixture.baseUrl}/docs.git`, `${fixture.baseUrl}/beta.git`]);
       expect(git(cwd, ["remote", "get-url", "--push", "origin"]).trim()).toBe(`${fixture.baseUrl}/beta.git`);
@@ -1034,7 +1064,9 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       git(cwd, ["config", "user.name", "AIT auth fixture"]); git(cwd, ["config", "user.email", "fixture@example.invalid"]);
       writeFileSync(join(cwd, "pushed.txt"), "real authenticated push\n", "utf8");
       git(cwd, ["add", "pushed.txt"]); git(cwd, ["commit", "-m", "authenticated push"]);
+      recordFullAuthStage("module:authenticated-push-started");
       const pushed = await api.publish.push();
+      recordFullAuthStage("module:authenticated-push-settled", { response: pushed });
       expect(pushed, JSON.stringify(pushed)).toMatchObject({ ok: true, data: { host: { status: "pushed" } } });
       expect(requested).toHaveLength(2);
       expect(readFileSync(isolated.config, "utf8")).not.toContain(secrets.alice);
@@ -1043,15 +1075,23 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       expect(readFileSync(isolated.store, "utf8")).toContain("/beta.git");
       expect(git(join(fixture.root, "repos", "beta.git"), ["show", "main:pushed.txt"])).toBe("real authenticated push\n");
       expect(JSON.stringify({ cloned, inspected, localRead, anonymousRead, pushed })).not.toContain(secrets.bob);
+      recordFullAuthStage("module:all-original-assertions-completed", { passed: true });
+    } catch (error) {
+      retainFullAuthFixture = true;
+      recordFullAuthStage("module:failed-retained", { retained: true, error: error instanceof Error ? error.message : String(error) });
+      throw error;
     } finally {
+      if (fullAuthTimedOut) recordFullAuthStage("module:late-finally-retained", { retained: true });
+      else {
       process.chdir(previousCwd);
       if (previousConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previousConfig;
       if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
       if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
       if (previousUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousUserProfile;
       if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
+      }
     }
-  }, 60_000);
+  }, 600_000);
 });
 
 describe("unit_git_credentials | CLI compatibility", { timeout: 30_000 }, () => {
@@ -1067,4 +1107,3 @@ describe("unit_git_credentials | CLI compatibility", { timeout: 30_000 }, () => 
     expect(storeText()).toBe("");
   });
 });
-

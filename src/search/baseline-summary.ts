@@ -46,7 +46,6 @@ function summaryFailure<T>(
       issues: [{ code, message: error, severity: "block", field }],
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }

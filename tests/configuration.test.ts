@@ -1,14 +1,15 @@
 // [TDD]-configuration_tests - configuration source, policy, proposal, and module acceptance.
 // This file owns only tests/configuration.test.ts. Fixtures use real files and the
-// real foundation/transaction paths; no production module is mocked.
+// real foundation/file-set paths; no production module is mocked.
 
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   proposeLocalConfiguration,
@@ -23,10 +24,8 @@ import type {
   Proposal,
   Snapshot,
 } from "../src/foundation/config-types.js";
-import { withVerifiedOperation } from "../src/foundation/io.js";
 import type {
   JsonValue,
-  OperationApproval,
   Write,
   WriteSet,
 } from "../src/foundation/types.js";
@@ -37,27 +36,20 @@ import type {
   ProjectContext,
   Result,
   Sha256,
-  VersionRef,
 } from "../src/protocol/types.js";
-import {
-  executeMutation,
-  prepareMutation,
-  type Outcome,
-  type Plan,
-} from "../src/transactions/mutations.js";
+import { applyFileSets } from "../src/transactions/mutations.js";
+import { readRepositories, writeRepositories, type SetRepositoriesInput } from "../src/init/repository-config.js";
 
 const SHARED_RELATIVE = "project-docs/.meta/config.yaml";
 const LOCAL_RELATIVE = "project-docs/.meta/config.local.yaml";
-const VERSION: VersionRef = { kind: "baseline" };
-const PURPOSE = "configuration.update";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
-let fixtureSequence = 0;
 const temporaryRoots = new Set<string>();
+const retainedRepositoryFixtures = new Set<string>();
+let configurationTimedOut = false;
 
 interface ConfigurationFixture {
   root: string;
-  recoveryRoot: string;
   project: ProjectContext;
   sharedPath: string;
   localPath: string;
@@ -99,21 +91,32 @@ function removeTemporaryRoot(root: string): void {
   temporaryRoots.delete(owned);
 }
 
-afterEach(() => {
+beforeEach(() => {
+  if (configurationTimedOut)
+    throw new Error("Prior configuration test timed out; its original fixture and environment remain preserved");
+});
+afterEach((context) => {
+  const result = context.task.result;
+  const timedOut = result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (result?.state === "fail" || timedOut) {
+    if (timedOut) configurationTimedOut = true;
+    for (const root of temporaryRoots) retainedRepositoryFixtures.add(root);
+    console.error(JSON.stringify({ configurationTest: context.task.name, timedOut,
+      errors: result?.errors?.map((error) => error.message) ?? [], retainedRepositoryFixtures: [...retainedRepositoryFixtures] }));
+  }
+  if (configurationTimedOut) return;
   const roots = [...temporaryRoots].sort((left, right) => right.length - left.length);
-  for (const root of roots) removeTemporaryRoot(root);
+  for (const root of roots) if (!retainedRepositoryFixtures.has(root)) removeTemporaryRoot(root);
 });
 
 function makeFixture(): ConfigurationFixture {
   const root = makeTemporaryRoot("ait-configuration-");
-  const recoveryRoot = makeTemporaryRoot("ait-configuration-recovery-");
   const docsRoot = path.join(root, "project-docs", "docs");
   const metaRoot = path.join(root, "project-docs", ".meta");
   fs.mkdirSync(docsRoot, { recursive: true });
   fs.mkdirSync(metaRoot, { recursive: true });
   return {
     root,
-    recoveryRoot,
     project: {
       cwd: path.resolve(root),
       docsRoot: path.resolve(docsRoot),
@@ -158,10 +161,6 @@ function treeSnapshot(root: string): TreeEntry[] {
   return entries.sort((left, right) => left.path.localeCompare(right.path));
 }
 
-function ok<T>(data: T): Result<T> {
-  return { ok: true, data };
-}
-
 function failed(code: ErrorCode, error: string = code): Failure {
   return {
     ok: false,
@@ -171,14 +170,13 @@ function failed(code: ErrorCode, error: string = code): Failure {
       issues: [],
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
 
 function dataOf<T>(result: Result<T>): T {
   if (!result.ok) {
-    throw new Error(`expected success, received ${result.code}: ${result.error}`);
+    throw new Error(`expected success, received ${result.code}: ${result.error}\n${JSON.stringify(result)}`);
   }
   return result.data;
 }
@@ -219,83 +217,17 @@ function onlyWrite(proposal: Proposal): Extract<Write, { action: "write" }> {
   return change;
 }
 
-function requestFingerprint(proposal: Proposal): Sha256 {
-  const changes = proposal.writes.changes.map((change) => ({
-    path: change.path,
-    action: change.action,
-    before: change.before,
-    after:
-      change.action === "write"
-        ? { sha256: rawSha256(change.bytes), length: change.bytes.byteLength }
-        : null,
-  }));
-  return rawSha256(
-    Buffer.from(
-      JSON.stringify({
-        beforeFingerprint: proposal.beforeFingerprint,
-        afterFingerprint: proposal.after.fingerprint,
-        changedKeys: sorted(proposal.changedKeys),
-        changes,
-      }),
-      "utf8",
-    ),
-  );
-}
-
-async function planProposal(
-  fixture: ConfigurationFixture,
-  proposal: Proposal,
-): Promise<Result<Plan>> {
-  return prepareMutation({
-    project: fixture.project,
-    mutationId: `configuration-${String(++fixtureSequence).padStart(6, "0")}`,
-    requestFingerprint: requestFingerprint(proposal),
-    intent: {
-      version: VERSION,
-      purpose: PURPOSE,
-      sourceRevision: proposal.beforeFingerprint,
-    },
-    fileSets: [proposal.writes],
-    recoveryRoot: fixture.recoveryRoot,
-  });
-}
-
 async function executeProposal(
   fixture: ConfigurationFixture,
   profile: Profile,
   proposal: Proposal,
-  plan: Plan,
-): Promise<Result<Outcome>> {
-  const permittedFingerprints = new Set([
-    proposal.beforeFingerprint,
-    proposal.after.fingerprint,
-  ]);
-  const readCurrent = () => readConfiguration({ project: fixture.project, profile });
-  return withVerifiedOperation({
-    authorize: async () => {
-      const current = await readCurrent();
-      if (!current.ok) return current;
-      if (current.data.fingerprint !== proposal.beforeFingerprint) {
-        return failed("STALE_INPUT", "configuration proposal source changed");
-      }
-      return ok<OperationApproval>({
-        project: fixture.project,
-        version: VERSION,
-        purpose: PURPOSE,
-        expectedRevision: proposal.beforeFingerprint,
-        grants: plan.executionUses.map((use) => use.grant),
-      });
-    },
-    revalidate: async (approval) => {
-      const current = await readCurrent();
-      if (!current.ok) return current;
-      if (!permittedFingerprints.has(current.data.fingerprint)) {
-        return failed("STALE_INPUT", "configuration changed outside the approved plan");
-      }
-      return ok({ revision: approval.expectedRevision });
-    },
-    execute: (operation) => executeMutation({ operation, plan }),
-  });
+): Promise<Result<{ changed: string[] }>> {
+  const current = await readConfiguration({ project: fixture.project, profile });
+  if (!current.ok) return current;
+  if (current.data.fingerprint !== proposal.beforeFingerprint) {
+    return failed("STALE_INPUT", "configuration proposal source changed");
+  }
+  return applyFileSets({ fileSets: [proposal.writes] });
 }
 
 // Compile-time configuration boundaries are checked by the normal TypeScript build.
@@ -333,6 +265,18 @@ function typeBoundaryExamples(): void {
   void [scope, patch, writeSet, invalidProfile, missingFingerprint, invalidPatch];
 }
 void typeBoundaryExamples;
+
+async function withRepositoryFixture<T>(work: (input: { project: ProjectContext; home: string; target: string }) => Promise<T>): Promise<T> {
+  const fixture = makeFixture();
+  return work({
+    project: fixture.project,
+    home: fixture.root,
+    target: path.join(fixture.project.metaRoot, "repositories.yaml"),
+  });
+}
+function replaceRepositoryFixture(project: ProjectContext, value: SetRepositoriesInput) {
+  return writeRepositories({ project, value });
+}
 
 describe("quality_configuration_tests", () => {
   it("collects every planned run group and contains no disabled test modifiers", () => {
@@ -965,7 +909,71 @@ describe("unit_configuration_types", () => {
 });
 
 describe("module_configuration_configuration_tests", () => {
-  it("reads, proposes, commits through the real transaction engine, and rereads one coherent snapshot", async () => {
+  it("replaces complete repository configuration across A to B to A within one file", async () => {
+    await withRepositoryFixture(async ({ project, home, target }) => {
+      const a: SetRepositoriesInput = { hostUrl: path.join(home, "host A.git"), docsUrl: path.join(home, "docs A.git"), hostBranch: "host-A", docsBranch: "docs-A" };
+      const b: SetRepositoriesInput = { hostUrl: path.join(home, "host B.git"), docsUrl: path.join(home, "docs B.git") };
+      const initial = treeSnapshot(project.cwd);
+      expect(fs.existsSync(target)).toBe(false);
+
+      const first = dataOf(await replaceRepositoryFixture(project, a));
+      const firstBytes = fs.readFileSync(target);
+      const unchanged = treeSnapshot(project.cwd);
+      expect(await replaceRepositoryFixture(project, a)).toEqual({ ok: true, data: first });
+      expect(treeSnapshot(project.cwd)).toEqual(unchanged);
+      expect(fs.readFileSync(target)).toEqual(firstBytes);
+
+      const second = dataOf(await replaceRepositoryFixture(project, b));
+      expect(fs.readFileSync(target)).not.toEqual(firstBytes);
+      expect(second.repositories.host).not.toHaveProperty("branch");
+      expect(second.repositories.docs).not.toHaveProperty("branch");
+
+      const result = dataOf(await replaceRepositoryFixture(project, a));
+      expect(result.repositories).toEqual(first.repositories);
+      expect(fs.readFileSync(target)).toEqual(firstBytes);
+      expect(treeSnapshot(project.cwd).filter((entry) => entry.path !== "project-docs/.meta/repositories.yaml")).toEqual(initial);
+      expect(dataOf(await readRepositories({ project }))).toEqual(result);
+    });
+  });
+
+  it("reports a repository configuration write failure and preserves the previous bytes", async () => {
+    await withRepositoryFixture(async ({ project, home, target }) => {
+      const a = { hostUrl: path.join(home, "host A.git"), docsUrl: path.join(home, "docs A.git") };
+      const b = { hostUrl: path.join(home, "host B.git"), docsUrl: path.join(home, "docs B.git") };
+      dataOf(await replaceRepositoryFixture(project, a));
+      const beforeBytes = fs.readFileSync(target);
+      const before = treeSnapshot(project.cwd);
+      const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+      const rename = mutableFs.renameSync.bind(mutableFs);
+      let failures = 0;
+      const fault = vi.spyOn(mutableFs, "renameSync").mockImplementation((from, to) => {
+        if (failures === 0 && pathIdentity(String(to)) === pathIdentity(target)) {
+          failures += 1;
+          throw Object.assign(new Error("controlled repository configuration write failure"), { code: "EIO" });
+        }
+        return rename(from, to);
+      });
+      try {
+        // io.ts imports native ESM fs exports; synchronize the installed CJS spy.
+        syncBuiltinESMExports();
+        const failure = failureOf(await replaceRepositoryFixture(project, b), "WRITE_FAILED");
+        expect(failure.details?.effect).toBe("none");
+        expect(failure.error).toContain("controlled repository configuration write failure");
+      } finally {
+        fault.mockRestore();
+        syncBuiltinESMExports();
+      }
+      expect(failures).toBe(1);
+      expect(fs.readFileSync(target)).toEqual(beforeBytes);
+      expect(treeSnapshot(project.cwd)).toEqual(before);
+
+      const result = dataOf(await replaceRepositoryFixture(project, b));
+      expect(result.repositories.host.url).toBe(b.hostUrl);
+      expect(dataOf(await readRepositories({ project }))).toEqual(result);
+    });
+  });
+
+  it("reads, proposes, commits a finite file set, and rereads one coherent snapshot", async () => {
     const fixture = makeFixture();
     const sharedBytes = Buffer.from(
       "acceptance_command: shared-run\nteamValue: shared\ngeneration_receipts: { enforcement: report }\n",
@@ -978,7 +986,6 @@ describe("module_configuration_configuration_tests", () => {
     writeBytes(fixture.sharedPath, sharedBytes);
     writeBytes(fixture.localPath, localBytes);
     const originalRoot = treeSnapshot(fixture.root);
-    const originalRecovery = treeSnapshot(fixture.recoveryRoot);
 
     const snapshot = dataOf(
       await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
@@ -995,7 +1002,7 @@ describe("module_configuration_configuration_tests", () => {
       "CONFIG_PATCH_INVALID",
     );
     // machineValue is intentionally not writable: the rejected attempt leaves the
-    // real sources unchanged before the valid module flow is planned.
+    // real sources unchanged before the valid module flow is committed.
     expect(treeSnapshot(fixture.root)).toEqual(originalRoot);
 
     const validProposal = dataOf(
@@ -1009,16 +1016,9 @@ describe("module_configuration_configuration_tests", () => {
       }),
     );
     expect(treeSnapshot(fixture.root)).toEqual(originalRoot);
-    const planned = dataOf(await planProposal(fixture, validProposal));
-    expect(treeSnapshot(fixture.root)).toEqual(originalRoot);
-    expect(treeSnapshot(fixture.recoveryRoot)).toEqual(originalRecovery);
-
     const result = dataOf(
-      await executeProposal(fixture, "spec-evolution/1", validProposal, planned),
+      await executeProposal(fixture, "spec-evolution/1", validProposal),
     );
-    expect(result.status).toBe("completed");
-    expect(result.replayed).toBe(false);
-    expect(result.issues).toEqual([]);
     expect(result.changed).toEqual([path.resolve(fixture.localPath)]);
     expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedBytes);
     expect(fs.readFileSync(fixture.localPath)).toEqual(Buffer.from(onlyWrite(validProposal).bytes));
@@ -1035,10 +1035,12 @@ describe("module_configuration_configuration_tests", () => {
       wrapperPath: "C:/ait/wrapper.cmd",
     });
     expect(reread.strictCore).toBe(true);
-    expect(treeSnapshot(fixture.recoveryRoot).some((entry) => entry.path.endsWith("plan.json"))).toBe(true);
+    expect(treeSnapshot(fixture.root).filter((entry) => entry.path !== LOCAL_RELATIVE)).toEqual(
+      originalRoot.filter((entry) => entry.path !== LOCAL_RELATIVE),
+    );
   });
 
-  it("rejects an independently changed shared source before transaction persistence or local writes", async () => {
+  it("rejects an independently changed shared source before local writes", async () => {
     const fixture = makeFixture();
     const sharedBefore = Buffer.from("acceptance_command: shared-run\nteamValue: before\n", "utf8");
     const localBefore = Buffer.from("skillDir: C:/old\nunknown: keep\n", "utf8");
@@ -1054,9 +1056,6 @@ describe("module_configuration_configuration_tests", () => {
         expectedFingerprint: snapshot.fingerprint,
       }),
     );
-    const planned = dataOf(await planProposal(fixture, proposal));
-    expect(treeSnapshot(fixture.recoveryRoot)).toEqual([]);
-
     const sharedDrift = Buffer.from(
       "acceptance_command: shared-run\nteamValue: independently-changed\n",
       "utf8",
@@ -1065,12 +1064,11 @@ describe("module_configuration_configuration_tests", () => {
     const afterDrift = treeSnapshot(fixture.root);
 
     const failure = failureOf(
-      await executeProposal(fixture, "spec-evolution/1", proposal, planned),
+      await executeProposal(fixture, "spec-evolution/1", proposal),
       "STALE_INPUT",
     );
     expect(failure.details?.effect).toBe("none");
     expect(treeSnapshot(fixture.root)).toEqual(afterDrift);
-    expect(treeSnapshot(fixture.recoveryRoot)).toEqual([]);
     expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedDrift);
     expect(fs.readFileSync(fixture.localPath)).toEqual(localBefore);
   });

@@ -920,7 +920,6 @@ function specFailure(
       issues: sortAndDedupeIssues(issues),
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
@@ -940,26 +939,18 @@ function readSpecInput(input: {
   snapshot: Specs.Snapshot;
   validation: Specs.ValidationInput;
 }): Protocol.Result<{ snapshot: Specs.Snapshot; validation: Specs.ValidationInput }> {
-  let descriptors: PropertyDescriptorMap;
-  try {
-    if (input === null || typeof input !== "object" || Array.isArray(input)) {
-      return specFailure("SPEC_INVALID", "validateSpec input must be a plain object.");
-    }
-    descriptors = Object.getOwnPropertyDescriptors(input);
-  } catch {
-    return specFailure("SPEC_INVALID", "validateSpec input cannot be inspected safely.");
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    return specFailure("SPEC_INVALID", "validateSpec input must be an object.");
   }
-  const keys = Reflect.ownKeys(descriptors);
-  if (keys.length !== 2 || !descriptors.snapshot || !descriptors.validation ||
-    !("value" in descriptors.snapshot) || !("value" in descriptors.validation) ||
-    keys.some((key) => typeof key !== "string" || (key !== "snapshot" && key !== "validation"))) {
+  const keys = Object.keys(input);
+  if (keys.length !== 2 || keys.some((key) => key !== "snapshot" && key !== "validation")) {
     return specFailure(
       "SPEC_INVALID",
-      "validateSpec input requires only data properties snapshot and validation.",
+      "validateSpec input requires only snapshot and validation.",
     );
   }
-  const snapshot = SpecsSnapshotSchema.safeParse(descriptors.snapshot.value);
-  const validation = SpecsValidationInputSchema.safeParse(descriptors.validation.value);
+  const snapshot = SpecsSnapshotSchema.safeParse(input.snapshot);
+  const validation = SpecsValidationInputSchema.safeParse(input.validation);
   if (!snapshot.success || !validation.success) {
     const issues: Protocol.Issue[] = [];
     if (!snapshot.success) issues.push(...zodFailureIssues("snapshot", snapshot.error));
@@ -1950,6 +1941,194 @@ interface RequiredExitResolution {
   reason?: string;
 }
 
+interface ContinuationFacts {
+  pending: Specs.ContinuationOrigin[];
+  selected: Map<string, Specs.ContinuationResolution>;
+  sourceByChunk: Map<Protocol.ChunkId, { origin: Specs.ContinuationOrigin; slice: Specs.RetiringSlice }[]>;
+  archivedFilesByChunk: Map<Protocol.ChunkId, { root: Protocol.ChunkId; slice: Specs.RetiringSlice }[]>;
+  validSlices: Set<string>;
+  sourceIdsByOrigin: Map<string, Set<Protocol.ChunkId>>;
+  activeTargetIdentities: Set<string>;
+}
+
+/** Current and original source are separate semantic domains. Never merge a
+ * slice's old edges, TEST subjects, or same-named roots into current indexes. */
+function validateContinuation(
+  snapshot: Specs.Snapshot,
+  validation: Specs.ValidationInput,
+  current: SpecIndexes,
+  issues: Protocol.Issue[],
+): ContinuationFacts {
+  const facts: ContinuationFacts = {
+    pending: [], selected: new Map(), sourceByChunk: new Map(), archivedFilesByChunk: new Map(), validSlices: new Set(),
+    sourceIdsByOrigin: new Map(), activeTargetIdentities: new Set(),
+  };
+  const continuation = snapshot.continuation;
+  if (continuation === undefined) return facts;
+  if (snapshot.profile !== "spec-evolution/1" || snapshot.version.kind !== "version" || snapshot.migration !== undefined) {
+    issues.push(makeIssue({ code: "SOURCE_INVALID", message: "Current continuation requires an ordinary spec-evolution working version.", field: "snapshot.continuation" }));
+    return facts;
+  }
+  const selected = new Map(continuation.resolutions.map((resolution) => [resolution.originId, resolution]));
+  const slices = new Map(snapshot.retiring.map((slice) => [slice.id, slice]));
+  const required = new Set(validation.required);
+  const neededSlices = new Set(continuation.origins.map((origin) => origin.sourceSliceId));
+  // A consumed FSD origin (or modified old identity) remains an archived source
+  // for this batch's required decisions. Context-only sibling chunks qualify
+  // only when their actual complete file root was an original exit seed.
+  for (const slice of snapshot.retiring) {
+    const seededFiles = new Map<Protocol.SpecFile, Protocol.ChunkId>();
+    for (const root of slice.roots) {
+      const source = slice.chunks.find((chunk) => chunk.id === root && chunk.role === "root" && chunk.containingChunk === null);
+      if (source !== undefined && (source.layer === "fsd" || source.layer === "tdd")) seededFiles.set(source.file, source.id);
+    }
+    for (const chunk of slice.chunks) {
+      const root = seededFiles.get(chunk.file);
+      if (root === undefined) continue;
+      addMapValue(facts.archivedFilesByChunk, chunk.id, { root, slice });
+      if (required.has(chunk.id)) neededSlices.add(slice.id);
+    }
+  }
+  const sourceIndexes = new Map<string, SpecIndexes>();
+  for (const sliceId of neededSlices) {
+    const slice = slices.get(sliceId);
+    if (slice === undefined) continue; // The schema reports the exact bad join.
+    const versions = slice.documents.map((document) => document.version);
+    const sourceVersion = versions[0];
+    const sourceIssues: Protocol.Issue[] = [];
+    if (sourceVersion === undefined || versions.some((version) => !sameVersionRef(version, sourceVersion))) {
+      issues.push(makeIssue({ code: "SOURCE_INVALID", message: `Continuation source slice ${slice.id} mixes or omits its real original version.`, field: "snapshot.retiring" }));
+      continue;
+    }
+    const source: Specs.Snapshot = {
+      profile: "spec-evolution/1", project: snapshot.project, version: sourceVersion,
+      // This is a source-domain validation view. sourceRevision is provenance;
+      // this bounded archive is never presented as the original full snapshot.
+      revision: slice.sourceRevision, chunks: slice.chunks, documents: slice.documents,
+      edges: slice.edges, artifacts: slice.artifacts, testCoverage: slice.testCoverage,
+      interfaceExports: slice.interfaceExports, dependencyUses: slice.dependencyUses, retiring: [],
+    };
+    const indexes = buildSpecIndexes(source, sourceIssues);
+    validateDocumentProjection(source, indexes, sourceIssues);
+    validateStoredContentRelations(source, indexes, sourceIssues);
+    validateNewProfileNames(indexes, sourceIssues, "block");
+    const edges = validateEdgesAndReachability(source, indexes, sourceIssues);
+    const artifacts = validateArtifactBindings(source, indexes, sourceIssues);
+    validateInterfaces(source, indexes, edges, sourceIssues, "block");
+    // The original file may have been legitimately awaiting lower construction.
+    // Only that construction completeness is pending; raw sources, real graph,
+    // existing TEST records and API contracts must remain strictly valid.
+    const sourceValidation: Specs.ValidationInput = { ...validation, stage: "prd", required: [], pendingAllowed: true };
+    validateDownwardStructure(indexes, edges, sourceValidation, new Set(), sourceIssues, true, "block");
+    validateTestCoverage(source, indexes, edges, artifacts, sourceValidation, new Set(), sourceIssues, true, "block");
+    const blockers = sourceIssues.filter((issue) => issue.severity === "block");
+    for (const issue of blockers) issues.push({ ...issue,
+      message: `Original continuation source ${slice.id}: ${issue.message}`,
+      field: issue.field === undefined ? "snapshot.retiring" : `snapshot.retiring.${issue.field}`,
+    });
+    if (blockers.length === 0) { facts.validSlices.add(slice.id); sourceIndexes.set(slice.id, indexes); }
+  }
+  const targetOwners = new Map<string, string>();
+  const reserve = (target: string, owner: string, chunk: Protocol.ChunkId): void => {
+    let identity: string;
+    try { identity = normalizeTargetFile(target); }
+    catch (error) {
+      issues.push(makeIssue({ code: "ARTIFACT_BINDING_INVALID", message: error instanceof Error ? error.message : String(error), file: target, chunk }));
+      return;
+    }
+    const previous = targetOwners.get(identity);
+    if (previous !== undefined) issues.push(makeIssue({ code: "TARGET_NOT_UNIQUE", message: `Artifact target ${target} is owned by both ${previous} and ${owner}.`, file: target, chunk }));
+    else targetOwners.set(identity, owner);
+  };
+  for (const binding of snapshot.artifacts) {
+    reserve(binding.target, `current ${binding.owner}`, binding.owner);
+    try { facts.activeTargetIdentities.add(normalizeTargetFile(binding.target)); } catch { /* Already reported by artifact validation. */ }
+  }
+  const seenObligations = new Set<string>();
+  for (const slice of snapshot.retiring) for (const obligation of slice.obligations) {
+    let identity: string;
+    try { identity = normalizeTargetFile(obligation.target); } catch { continue; }
+    if (seenObligations.has(identity)) continue;
+    seenObligations.add(identity); reserve(obligation.target, `retirement ${obligation.owner}`, obligation.owner);
+  }
+  const originFiles = new Set<string>();
+  const triggerSlices = new Map<string, string>();
+  for (const origin of continuation.origins) {
+    const slice = slices.get(origin.sourceSliceId);
+    const indexes = sourceIndexes.get(origin.sourceSliceId);
+    if (slice === undefined || indexes === undefined) continue;
+    const source = indexes.chunks.get(origin.root);
+    const document = indexes.documents.get(origin.file);
+    const fileChunks = indexes.chunksByFile.get(origin.file) ?? [];
+    let valid = true;
+    const reject = (message: string): void => {
+      valid = false;
+      issues.push(makeIssue({ code: "SOURCE_INVALID", message: `Origin ${origin.id}: ${message}`, file: origin.file, chunk: origin.root, field: "snapshot.continuation" }));
+    };
+    if (!sameVersionRef(origin.sourceVersion, snapshot.version) || slice.sourceRevision !== origin.sourceRevision
+      || source?.role !== "root" || source.layer !== origin.layer || source.file !== origin.file
+      || document?.sha256 !== origin.documentSha256 || !sameVersionRef(document.version, origin.sourceVersion)
+      || !slice.roots.includes(origin.root) || slice.obligations.length !== 0) reject("does not select its exact original quarantine file/root/version.");
+    if (originFiles.has(origin.file)) reject("another current origin already selects this complete file.");
+    originFiles.add(origin.file);
+    if (current.documents.has(origin.file) || fileChunks.some((chunk) => current.chunks.has(chunk.id))) reject("its original file or identities are also present in the current domain.");
+    const triggerKey = `${origin.trigger.baseRevision}\u0000${origin.trigger.changesSha256}\u0000${origin.trigger.layer}`;
+    const previousSlice = triggerSlices.get(triggerKey);
+    if (previousSlice !== undefined && previousSlice !== slice.id) reject("one trigger batch must reference one shared immutable slice.");
+    else triggerSlices.set(triggerKey, slice.id);
+    if (origin.layer === "tdd") {
+      const bindings = slice.artifacts.filter((binding) => binding.owner === origin.root && binding.tdd === origin.file);
+      if (bindings.length !== 1) reject("has no unique original artifact owner/target.");
+      else reserve(bindings[0]!.target, `origin ${origin.id}`, origin.root);
+    }
+    if (!valid) continue;
+    const resolution = selected.get(origin.id);
+    if (resolution === undefined) facts.pending.push(origin);
+    else facts.selected.set(origin.id, resolution);
+    facts.sourceIdsByOrigin.set(origin.id, new Set(fileChunks.map((chunk) => chunk.id)));
+    for (const chunk of fileChunks) addMapValue(facts.sourceByChunk, chunk.id, { origin, slice });
+  }
+  return facts;
+}
+
+function resolveContinuationRequired(
+  facts: ContinuationFacts,
+  id: Protocol.ChunkId,
+): RequiredExitResolution {
+  const origins = facts.sourceByChunk.get(id) ?? [];
+  if (origins.length > 1) return { accepted: false, reason: `multiple current origins claim original file member ${id}` };
+  if (origins.length === 1) return { accepted: true };
+  const archived = (facts.archivedFilesByChunk.get(id) ?? []).filter((item) => {
+    if (!facts.validSlices.has(item.slice.id)) return false;
+    const root = item.slice.chunks.find((chunk) => chunk.id === item.root)!;
+    if (root.layer === "fsd") return true;
+    const bindings = item.slice.artifacts.filter((binding) => binding.owner === root.id && binding.tdd === root.file);
+    // A consumed TDD origin must have reentered at its original target. A plain
+    // archive reference cannot manufacture an approved deletion selection.
+    return bindings.length === 1 && facts.activeTargetIdentities.has(normalizeTargetFile(bindings[0]!.target));
+  });
+  // Several immutable archives can legitimately retain this old identity. It
+  // is an explicit exit source only if each candidate names the same real file
+  // member; none of their context-only siblings can authorize it.
+  if (archived.length > 0) return { accepted: true };
+  return { accepted: false };
+}
+
+function validatePendingOrigins(
+  facts: ContinuationFacts,
+  validation: Specs.ValidationInput,
+  issues: Protocol.Issue[],
+): void {
+  const required = new Set(validation.required);
+  for (const origin of facts.pending) {
+    const requiredOrigin = [...(facts.sourceIdsByOrigin.get(origin.id) ?? [])].some((id) => required.has(id));
+    const severity = STAGE_RANK[validation.stage] < STAGE_RANK[origin.layer] ? "warning"
+      : stageCloses(validation, requiredOrigin, origin.layer);
+    issues.push(makeIssue({ code: "SPEC_PENDING", message: `Pending ${origin.layer.toUpperCase()} origin ${origin.id} requires an explicit complete-file retain, modify, or delete decision.`,
+      severity, file: origin.file, chunk: origin.root, field: "snapshot.continuation" }));
+  }
+}
+
 function resolveRetiringRequired(
   snapshot: Specs.Snapshot,
   id: Protocol.ChunkId,
@@ -2054,6 +2233,7 @@ function buildRequiredScope(
   validation: Specs.ValidationInput,
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
+  continuation?: ContinuationFacts,
 ): Set<Protocol.ChunkId> {
   const duplicates = duplicateValues(validation.required);
   for (const duplicate of duplicates) {
@@ -2069,11 +2249,13 @@ function buildRequiredScope(
     const chunk = indexes.chunks.get(id);
     if (chunk === undefined) {
       if (snapshot.profile === "spec-evolution/1") {
+        const origin = continuation === undefined ? { accepted: false } : resolveContinuationRequired(continuation, id);
+        if (origin.accepted) continue;
         const retiring = resolveRetiringRequired(snapshot, id);
         if (retiring.accepted) continue;
         const migration = resolveMigrationRequired(snapshot, indexes, id);
         if (migration.accepted) continue;
-        const reason = retiring.reason ?? migration.reason;
+        const reason = origin.reason ?? retiring.reason ?? migration.reason;
         if (reason !== undefined) {
           issues.push(makeIssue({
             code: "REQUIRED_INVALID",
@@ -2575,7 +2757,9 @@ export function validateSpec(input: {
   validateStoredContentRelations(snapshot, indexes, issues);
   validateNewProfileNames(indexes, issues, newRuleSeverity);
   const edgeFacts = validateEdgesAndReachability(snapshot, indexes, issues);
-  const requiredScope = buildRequiredScope(snapshot, validation, indexes, issues);
+  const continuation = validateContinuation(snapshot, validation, indexes, issues);
+  const requiredScope = buildRequiredScope(snapshot, validation, indexes, issues, continuation);
+  validatePendingOrigins(continuation, validation, issues);
   const artifactFacts = validateArtifactBindings(snapshot, indexes, issues);
   validateInterfaces(snapshot, indexes, edgeFacts, issues, newRuleSeverity);
   validateDownwardStructure(

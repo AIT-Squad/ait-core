@@ -1,5 +1,5 @@
 // [TDD]-interface_review_tests — D19/1 interface-review evidence, source
-// freshness, and real registry/transaction persistence.
+// freshness, and ordinary registry persistence through a finite write set.
 
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -31,19 +31,9 @@ import {
   type ReviewScenario,
   type ReviewScenarioKind,
 } from "../src/evidence/interface-review.js";
-import { withVerifiedOperation } from "../src/foundation/io.js";
-import type {
-  OperationApproval,
-  WriteSet,
-} from "../src/foundation/types.js";
+import { commitWriteSet } from "../src/foundation/io.js";
+import type { WriteSet } from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
-import {
-  executeMutation,
-  prepareMutation,
-  type Outcome as MutationOutcome,
-  type Plan as MutationPlan,
-  type PrepareInput as MutationPrepareInput,
-} from "../src/transactions/mutations.js";
 
 const VERSION_ID = "v0.21";
 const VERSION_REF: Protocol.VersionRef = {
@@ -79,7 +69,6 @@ const CRITERIA: readonly InterfaceReviewCriterion[] = [
 const TEMP_ROOT = fs.realpathSync(os.tmpdir());
 const OWNED_PREFIXES = [
   "ait-interface-review-tests-",
-  "ait-interface-review-recovery-",
 ] as const;
 
 let temporaryRoots: string[] = [];
@@ -100,7 +89,6 @@ interface FixtureDocument {
 
 interface RegistryFixture {
   root: string;
-  recoveryRoot: string;
   project: Protocol.ProjectContext;
   sentinelPath: string;
   sentinelBytes: Buffer;
@@ -121,32 +109,6 @@ interface PreparedReviewWrite {
   ledger: LedgerSnapshot;
   proposal: WriteSet;
   recordPath: Protocol.ProjectPath;
-  authorityPath: string;
-  authorityBytes: Buffer;
-  sourceRevision: Protocol.Sha256;
-  input: MutationPrepareInput;
-  plan: MutationPlan;
-}
-
-function success<T>(data: T): Protocol.Result<T> {
-  return { ok: true, data };
-}
-
-function failure(
-  code: Protocol.ErrorCode,
-  error: string,
-): Protocol.Failure {
-  return {
-    ok: false,
-    code,
-    error,
-    details: {
-      issues: [{ code, message: error, severity: "block" }],
-      retryable: false,
-      effect: "none",
-      recoveryId: null,
-    },
-  };
 }
 
 function expectOk<T>(result: Protocol.Result<T>, label: string): T {
@@ -227,7 +189,6 @@ afterEach(() => {
 
 function makeRegistryFixture(): RegistryFixture {
   const root = makeTemporaryRoot("ait-interface-review-tests-");
-  const recoveryRoot = makeTemporaryRoot("ait-interface-review-recovery-");
   const docsRoot = path.join(root, "project-docs", "docs");
   const metaRoot = path.join(root, "project-docs", ".meta");
   fs.mkdirSync(path.join(docsRoot, "fsd"), { recursive: true });
@@ -237,7 +198,6 @@ function makeRegistryFixture(): RegistryFixture {
   fs.writeFileSync(sentinelPath, sentinelBytes);
   return {
     root,
-    recoveryRoot,
     project: {
       cwd: path.resolve(root),
       docsRoot: path.resolve(docsRoot),
@@ -365,12 +325,12 @@ function makeReviewSnapshot(
   const providerInterface = [
     providerInput,
     providerOperation,
-    "// State/write lifecycle is serialized; retry/recovery and legacy CLI compatibility are explicit.",
+    "// State/write lifecycle is serialized; ordinary failure rollback and legacy CLI compatibility are explicit.",
     "",
   ].join("\n");
   const consumerInterface = [
     "export function consumerCall(input: ProviderInput): Promise<string>;",
-    "// State confirmation/write order, retry/recovery, and legacy CLI compatibility are explicit.",
+    "// State confirmation/write order, ordinary failure rollback, and legacy CLI compatibility are explicit.",
     "",
   ].join("\n");
   const prd = fixtureDocument(PRD_FILE, VERSION_REF, "# Review product\n\n", [
@@ -667,7 +627,9 @@ function makeScenarios(
       ok: kind === "success",
       branch: kind,
     }),
-    continuation: `The caller handles the ${kind} branch without reading provider internals.`,
+    continuation: kind === "failure_recovery"
+      ? "The caller handles an ordinary failure and its reported same-call rollback result before making a new business request."
+      : `The caller handles the ${kind} branch without reading provider internals.`,
     basis: [{ ...anchor }],
   }));
 }
@@ -730,61 +692,6 @@ function absoluteProjectPath(
   return path.resolve(project.cwd, ...relative.split("/"));
 }
 
-async function readAuthorityRevision(
-  authorityPath: string,
-  authorityBytes: Buffer,
-): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  let bytes: Buffer;
-  try {
-    bytes = await fs.promises.readFile(authorityPath);
-  } catch {
-    return failure("SOURCE_MISSING", "Review transaction authority is missing");
-  }
-  if (!bytes.equals(authorityBytes)) {
-    return failure("STALE_INPUT", "Review transaction authority changed");
-  }
-  return success({ revision: sha256(bytes) });
-}
-
-async function executePreparedReview(
-  prepared: Pick<
-    PreparedReviewWrite,
-    "fixture" | "authorityPath" | "authorityBytes" | "sourceRevision"
-  >,
-  plan: MutationPlan,
-): Protocol.AsyncResult<MutationOutcome> {
-  return withVerifiedOperation({
-    authorize: async () => {
-      const observed = await readAuthorityRevision(
-        prepared.authorityPath,
-        prepared.authorityBytes,
-      );
-      if (!observed.ok) return observed;
-      if (observed.data.revision !== prepared.sourceRevision) {
-        return failure("STALE_INPUT", "Review authority drifted before authorization");
-      }
-      return success<OperationApproval>({
-        project: prepared.fixture.project,
-        version: VERSION_REF,
-        purpose: plan.input.intent.purpose,
-        expectedRevision: observed.data.revision,
-        grants: plan.executionUses.map((use) => clone(use.grant)),
-      });
-    },
-    revalidate: async (approval) => {
-      const observed = await readAuthorityRevision(
-        prepared.authorityPath,
-        prepared.authorityBytes,
-      );
-      if (!observed.ok) return observed;
-      return observed.data.revision === approval.expectedRevision
-        ? success({ revision: observed.data.revision })
-        : failure("STALE_INPUT", "Review authority drifted during execution");
-    },
-    execute: (operation) => executeMutation({ operation, plan }),
-  });
-}
-
 async function prepareReviewWrite(
   fixture: RegistryFixture,
   context: InterfaceReviewContext,
@@ -836,36 +743,6 @@ async function prepareReviewWrite(
   const recordChange = proposal.changes.find((change) =>
     change.path.includes("/records/"));
   if (recordChange === undefined) throw new Error("Review record proposal has no record file");
-  const authorityDirectory = path.join(fixture.root, ".interface-review-test-authority");
-  fs.mkdirSync(authorityDirectory, { recursive: true });
-  const authorityPath = path.join(authorityDirectory, `${submission.mutationId}.json`);
-  const authorityBytes = Buffer.from(`${JSON.stringify({
-    protocol: "interface-review-test-authority/1",
-    mutationId: submission.mutationId,
-    requestFingerprint: submission.requestFingerprint,
-    ledgerFingerprint: ledger.fingerprint,
-    recordPayloadHash: record.payloadHash,
-    manifestFingerprint: manifest.fingerprint,
-    paths: proposal.changes.map((change) => change.path),
-  })}\n`, "utf8");
-  fs.writeFileSync(authorityPath, authorityBytes);
-  const sourceRevision = sha256(authorityBytes);
-  const input: MutationPrepareInput = {
-    project: fixture.project,
-    mutationId: submission.mutationId,
-    requestFingerprint: sha256(Buffer.from(
-      `${submission.requestFingerprint}\u0000${record.payloadHash}`,
-      "utf8",
-    )),
-    intent: {
-      version: VERSION_REF,
-      purpose: "interface.review",
-      sourceRevision,
-    },
-    fileSets: [proposal],
-    recoveryRoot: fixture.recoveryRoot,
-  };
-  const plan = expectOk(await prepareMutation(input), "prepare review mutation");
   return {
     fixture,
     submission,
@@ -875,11 +752,6 @@ async function prepareReviewWrite(
     ledger,
     proposal,
     recordPath: recordChange.path,
-    authorityPath,
-    authorityBytes,
-    sourceRevision,
-    input,
-    plan,
   };
 }
 
@@ -889,14 +761,14 @@ async function persistReviewSubmission(
   submission: InterfaceReviewSubmission,
 ): Promise<PreparedReviewWrite> {
   const prepared = await prepareReviewWrite(fixture, context, submission);
-  const outcome = expectOk(
-    await executePreparedReview(prepared, prepared.plan),
-    "execute review mutation",
+  const committed = expectOk(
+    await commitWriteSet({ writeSet: prepared.proposal }),
+    "commit review record",
   );
-  expect(outcome).toMatchObject({
-    status: "completed",
-    replayed: false,
-  });
+  expect(committed.changed).toEqual(
+    prepared.proposal.changes.map((change) => change.path).sort(compareText),
+  );
+  expect(committed.afterFingerprint).toMatch(/^[a-f0-9]{64}$/);
   return prepared;
 }
 
@@ -911,14 +783,12 @@ describe("quality_interface_review_tests", () => {
     expect(prepared.ledger.activeIds).toEqual([]);
     expect(prepared.proposal.scope.root).toBe(fixture.project.cwd);
     expect(prepared.proposal.changes).toHaveLength(2);
-    expect(prepared.plan.fileExecutions.length).toBeGreaterThan(0);
     for (const change of prepared.proposal.changes) {
       expect(isStrictlyInside(
         fixture.project.cwd,
         absoluteProjectPath(fixture.project, change.path),
       )).toBe(true);
     }
-    expect(isStrictlyInside(fixture.project.cwd, fixture.recoveryRoot)).toBe(false);
     expect(
       expectOk(
         await readRecords({
@@ -1164,7 +1034,7 @@ describe("unit_interface_review", () => {
     ["D19.02", "The parameter definition and default behavior are missing."],
     ["D19.02", "The omitted-versus-empty default distinction is missing."],
     ["D19.04", "The rejected result branch is not described."],
-    ["D19.08", "Retry after interruption has no recovery rule."],
+    ["D19.08", "The caller cannot determine whether a failed call may be repeated after querying its business state."],
   ] as const)(
     "locates a blocked %s conclusion instead of accepting a boolean pass",
     (criterion, rationale) => {
@@ -1227,7 +1097,7 @@ describe("unit_interface_review", () => {
 });
 
 describe("module_review_interface_review_tests", () => {
-  it("persists the complete submission through the real registry transaction and replays the response", async () => {
+  it("persists the complete submission through the real registry finite write set", async () => {
     const fixture = makeRegistryFixture();
     const context = buildContext(makeReviewSnapshot(fixture.project));
     const submission = makeSubmission(context);
@@ -1274,27 +1144,6 @@ describe("module_review_interface_review_tests", () => {
     );
     expect(evaluated.status.state).toBe("valid");
 
-    const replayPlan = expectOk(
-      await prepareMutation(prepared.input),
-      "prepare replay",
-    );
-    expect(replayPlan.replay).toMatchObject({
-      status: "completed",
-      replayed: true,
-    });
-    const recoveryTreeBefore = fs.readdirSync(fixture.recoveryRoot, {
-      recursive: true,
-    }).map(String).sort();
-    const replayed = expectOk(
-      await executePreparedReview(prepared, replayPlan),
-      "execute replay",
-    );
-    expect(replayed).toMatchObject({
-      status: "completed",
-      replayed: true,
-    });
-    expect(fs.readdirSync(fixture.recoveryRoot, { recursive: true }).map(String).sort())
-      .toEqual(recoveryTreeBefore);
     expect(fs.readFileSync(fixture.sentinelPath)).toEqual(fixture.sentinelBytes);
   });
 

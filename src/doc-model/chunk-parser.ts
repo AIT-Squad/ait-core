@@ -332,7 +332,6 @@ function parserFailure(
       ],
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
@@ -849,10 +848,14 @@ export function readChunk(input: unknown): Protocol.Result<Specs.ChunkText | Spe
       issueCode: "DOCUMENT_CHUNK_MISSING",
     });
   }
+  // A legacy index may retain a summary absent from the original Markdown.
+  // Parsing still returns only the raw body's summary and never fills it in.
+  const summaryMatches = parsedChunk.summary === chunk.summary
+    || request.snapshot.profile === "legacy-v019" && parsedChunk.summary === null;
   if (
     parsedChunk.content !== chunk.content
     || parsedChunk.title !== chunk.title
-    || parsedChunk.summary !== chunk.summary
+    || !summaryMatches
     || parsedChunk.startLine !== chunk.startLine
     || parsedChunk.source.sha256 !== chunk.source.sha256
   ) {

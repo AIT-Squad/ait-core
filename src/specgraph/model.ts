@@ -1,6 +1,5 @@
-import { types as utilTypes } from "node:util";
-
 import { fingerprint } from "../foundation/hash.js";
+import { normalizePath } from "../foundation/io.js";
 import { parseSpecDocument, readChunk } from "../doc-model/chunk-parser.js";
 import {
   SpecsChangeSetSchema,
@@ -18,7 +17,7 @@ import {
   materializeSpecStorage,
 } from "../doc-model/schemas.js";
 import type { Specs } from "../doc-model/schemas.js";
-import { validateSpec } from "../new-model/validator.js";
+import { normalizeTargetFile, validateSpec } from "../new-model/validator.js";
 import type * as Protocol from "../protocol/types.js";
 
 type AnyRecord = Record<string, unknown>;
@@ -75,7 +74,6 @@ function failure<T>(
       ],
       retryable: false,
       effect: "none",
-      recoveryId: null,
     },
   };
 }
@@ -113,30 +111,21 @@ function readInputRecord(
     if (
       value === null ||
       typeof value !== "object" ||
-      Array.isArray(value) ||
-      utilTypes.isProxy(value)
+      Array.isArray(value)
     ) {
-      return failure("USAGE_ERROR", "Input must be a plain object.", { field: "input" });
+      return failure("USAGE_ERROR", "Input must be an object.", { field: "input" });
     }
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) {
-      return failure("USAGE_ERROR", "Input must be a plain object.", { field: "input" });
-    }
-    if (Object.getOwnPropertySymbols(value).length !== 0) {
-      return failure("USAGE_ERROR", "Input cannot contain symbol keys.", { field: "input" });
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const record = value as AnyRecord;
     const allowed = new Set([...required, ...optional]);
-    for (const key of Object.keys(descriptors)) {
-      const descriptor = descriptors[key]!;
-      if (!allowed.has(key) || descriptor.enumerable !== true || !("value" in descriptor)) {
-        return failure("USAGE_ERROR", `Unexpected or unsafe input field ${key}.`, {
+    for (const key of Object.keys(record)) {
+      if (!allowed.has(key)) {
+        return failure("USAGE_ERROR", `Unexpected input field ${key}.`, {
           field: `input.${key}`,
         });
       }
     }
     for (const key of required) {
-      if (!Object.hasOwn(descriptors, key)) {
+      if (!Object.hasOwn(record, key)) {
         return failure("USAGE_ERROR", `Missing input field ${key}.`, {
           field: `input.${key}`,
         });
@@ -144,44 +133,30 @@ function readInputRecord(
     }
     const result: AnyRecord = Object.create(null) as AnyRecord;
     for (const key of [...required, ...optional]) {
-      const descriptor = descriptors[key];
-      if (descriptor !== undefined && "value" in descriptor) result[key] = descriptor.value;
+      if (Object.hasOwn(record, key)) result[key] = record[key];
     }
     return success(result);
   } catch {
-    return failure("USAGE_ERROR", "Input could not be inspected safely.", { field: "input" });
+    return failure("USAGE_ERROR", "Input could not be read as an object.", { field: "input" });
   }
 }
 
 function readStringArray(value: unknown, field: string): Protocol.Result<string[]> {
   try {
-    if (!Array.isArray(value) || utilTypes.isProxy(value)) {
-      return failure("USAGE_ERROR", `${field} must be a plain dense string array.`, { field });
+    if (!Array.isArray(value)) {
+      return failure("USAGE_ERROR", `${field} must be a dense string array.`, { field });
     }
-    if (Object.getOwnPropertySymbols(value).length !== 0) {
-      return failure("USAGE_ERROR", `${field} cannot contain symbol keys.`, { field });
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
     const result: string[] = [];
     for (let index = 0; index < value.length; index += 1) {
-      const descriptor = descriptors[String(index)];
-      if (
-        descriptor === undefined ||
-        descriptor.enumerable !== true ||
-        !("value" in descriptor) ||
-        typeof descriptor.value !== "string"
-      ) {
-        return failure("USAGE_ERROR", `${field} must be a plain dense string array.`, { field });
+      const item = value[index];
+      if (typeof item !== "string") {
+        return failure("USAGE_ERROR", `${field} must be a dense string array.`, { field });
       }
-      result.push(descriptor.value);
-    }
-    const allowed = new Set(["length", ...result.map((_, index) => String(index))]);
-    if (Object.keys(descriptors).some((key) => !allowed.has(key))) {
-      return failure("USAGE_ERROR", `${field} contains unknown array fields.`, { field });
+      result.push(item);
     }
     return success(result);
   } catch {
-    return failure("USAGE_ERROR", `${field} could not be inspected safely.`, { field });
+    return failure("USAGE_ERROR", `${field} could not be read as a string array.`, { field });
   }
 }
 
@@ -334,7 +309,7 @@ function verifySnapshot(snapshot: Specs.Snapshot, label = "snapshot"): Protocol.
       });
     }
   }
-  return success(null);
+  return snapshot.continuation === undefined ? success(null) : verifyContinuationOwnership(snapshot);
 }
 
 function verifyHistoryTail(snapshot: Specs.MutationSnapshot, label: string): Protocol.Result<null> {
@@ -345,7 +320,21 @@ function verifyHistoryTail(snapshot: Specs.MutationSnapshot, label: string): Pro
     });
   }
   const last = snapshot.history.batches[snapshot.history.batches.length - 1]!;
-  if (last.candidateSemanticRevision !== snapshot.semantic.revision) {
+  const migration = snapshot.semantic.migration;
+  const transition = snapshot.profileState.transition;
+  const migrationBusinessState = snapshot.semantic.version.kind === "version"
+    && snapshot.semantic.profile === "spec-evolution/1"
+    && snapshot.profileState.persisted === "legacy-v019"
+    && snapshot.profileState.view === "spec-evolution/1"
+    && migration !== undefined
+    && transition?.from === "legacy-v019"
+    && transition.to === "spec-evolution/1"
+    && transition.migrationRevision === migration.baselineFingerprint;
+  // Migration revisions include ordinary artifact results and acceptance config
+  // observations, which advance without a specification change batch. The
+  // lifecycle owner's existing history design projection checks design
+  // continuity; promotion separately verifies the current migration state.
+  if (last.candidateSemanticRevision !== snapshot.semantic.revision && !migrationBusinessState) {
     return failure("SOURCE_INVALID", `${label} history does not end at the current semantic revision.`, {
       field: `${label}.history.batches`,
     });
@@ -386,7 +375,14 @@ function verifyMutation(snapshot: Specs.MutationSnapshot, label: string): Protoc
   }
   const semantic = verifySnapshot(snapshot.semantic, `${label}.semantic`);
   if (!semantic.ok) return semantic;
-  return verifyHistoryTail(snapshot, label);
+  const history = verifyHistoryTail(snapshot, label);
+  if (!history.ok) return history;
+  if (snapshot.semantic.continuation !== undefined) {
+    const continuation = verifyContinuationHistory(snapshot);
+    if (!continuation.ok) return continuation;
+    return verifyContinuationOwnership(snapshot.semantic);
+  }
+  return success(null);
 }
 
 function requireBoundPolicy(
@@ -774,6 +770,7 @@ interface DecisionMatch {
   active: boolean;
   migrationSource: boolean;
   applyToActive: boolean;
+  originSource?: boolean;
 }
 
 interface SemanticChangeResult {
@@ -850,6 +847,7 @@ function classifyDecisions(
   before: Specs.MutationSnapshot,
   changes: Specs.ChangeSet,
   validation: Specs.ValidationInput,
+  origin?: ContinuationSource,
 ): Protocol.Result<DecisionMatch[]> {
   const duplicateDecision = duplicate(changes.decisions.map((decision) => decision.id));
   if (duplicateDecision !== null) {
@@ -910,7 +908,10 @@ function classifyDecisions(
       decision.id,
       decision.before,
     );
-    if (!activeMatch && !migrationMatch) {
+    const originMatch = origin !== undefined && sourceRefMatches(
+      origin.chunks, [origin.document], decision.id, decision.before,
+    );
+    if (!activeMatch && !migrationMatch && !originMatch) {
       const stale = exactChunkSource(
         before.semantic.chunks,
         before.semantic.documents,
@@ -941,7 +942,8 @@ function classifyDecisions(
       index,
       active: activeMatch,
       migrationSource: migrationMatch,
-      applyToActive,
+      applyToActive: originMatch ? origin!.input.action !== "delete" : applyToActive,
+      ...(originMatch ? { originSource: true } : {}),
     });
   }
   return success(matches);
@@ -965,6 +967,8 @@ function composeDocuments(
   before: Specs.MutationSnapshot,
   changes: Specs.ChangeSet,
   decisions: readonly DecisionMatch[],
+  archivedFiles: ReadonlySet<Protocol.SpecFile> = new Set(),
+  restoreHeaders: ReadonlyMap<Protocol.SpecFile, Specs.DocumentSnapshot | undefined> = new Map(),
 ): Protocol.Result<ComposedDocuments> {
   const nodeSetResult = uniqueMap(changes.graph.nodes.set, (fact) => fact.id, "changes.graph.nodes.set");
   if (!nodeSetResult.ok) return nodeSetResult;
@@ -1064,17 +1068,23 @@ function composeDocuments(
   }
   for (const [id, fact] of nodeSet) {
     const decision = decisionById.get(id);
-    if (decision === undefined || !decision.applyToActive || !["add", "modify"].includes(decision.decision.action)) {
+    const restoredKeep = decision?.originSource === true && decision.decision.action === "keep";
+    if (decision === undefined || !decision.applyToActive || (!restoredKeep && !["add", "modify"].includes(decision.decision.action))) {
       return failure("MUTATION_CONFLICT", `Node set ${id} is not backed by an active add or modify decision.`, {
         chunk: id,
         field: "changes.graph.nodes.set",
       });
     }
     const existing = facts.get(id);
-    if (existing !== undefined && deepEqual(existing, fact)) {
+    if (existing !== undefined && deepEqual(existing, fact) && decision.originSource !== true) {
       return failure("MUTATION_CONFLICT", `Unchanged node fact ${id} must not be recreated.`, {
         chunk: id,
         field: "changes.graph.nodes.set",
+      });
+    }
+    if (restoredKeep && (existing === undefined || !deepEqual(existing, fact))) {
+      return failure("MUTATION_CONFLICT", `Retained origin node ${id} must preserve its exact source fact.`, {
+        chunk: id, field: "changes.graph.nodes.set",
       });
     }
     facts.set(id, fact);
@@ -1110,6 +1120,11 @@ function composeDocuments(
         .map((range) => range.id)
         .filter((id) => !deletedActive.has(id) && !movingIds.has(id)),
     );
+  }
+  for (const [file, document] of restoreHeaders) {
+    headers.set(file, document === undefined ? new Uint8Array()
+      : new Uint8Array(Buffer.from(document.content, "utf8").subarray(0, document.headerEndByte)));
+    if (!baseByFile.has(file)) baseByFile.set(file, []);
   }
   for (const item of inserted) {
     if (!headers.has(item.file)) headers.set(item.file, new Uint8Array());
@@ -1198,7 +1213,12 @@ function composeDocuments(
     }
 
     const header = headers.get(file) ?? new Uint8Array();
-    if (sequence.length === 0) {
+    if (sequence.length === 0 && restoreHeaders.has(file)) {
+      if (restoreHeaders.get(file) === undefined) continue;
+    } else if (sequence.length === 0) {
+      // This complete original file is already immutable in its selected
+      // origin slice, including its header and unmanaged notes.
+      if (archivedFiles.has(file)) continue;
       const sourceDocument = before.semantic.documents.find((document) => document.file === file);
       const disposition = changes.migration?.auxiliary_files.find((item) => item.path === file);
       if (sourceDocument !== undefined && sourceDocument.chunks.length === 0) {
@@ -1616,6 +1636,261 @@ interface MigrationApplication {
   touched: Set<Protocol.ChunkId>;
 }
 
+export interface MigrationArtifactSelection {
+  requiredPaths: Protocol.ProjectPath[];
+  optionalPaths: Protocol.ProjectPath[];
+}
+
+/** Pure identity checks; a matching path/hash is never original-source authority. */
+function migrationArtifactPath(
+  snapshot: Specs.Snapshot,
+  value: Protocol.ProjectPath,
+  field: string,
+): Protocol.Result<string> {
+  const normalized = normalizePath({ scope: { root: snapshot.project.cwd }, path: value });
+  return normalized.ok && normalized.data.relative === value
+    ? success(normalized.data.identity)
+    : failure("SOURCE_INVALID", `Migration artifact path ${value} is not canonical.`, { field });
+}
+
+function migrationArtifactPathMap<T>(
+  snapshot: Specs.Snapshot,
+  values: readonly T[],
+  pathOf: (value: T) => Protocol.ProjectPath,
+  field: string,
+): Protocol.Result<Map<Protocol.ProjectPath, T>> {
+  const rows = new Map<Protocol.ProjectPath, T>();
+  const identities = new Set<string>();
+  for (const row of values) {
+    const value = pathOf(row);
+    const identity = migrationArtifactPath(snapshot, value, field);
+    if (!identity.ok) return identity;
+    if (rows.has(value) || identities.has(identity.data)) {
+      return failure("SOURCE_INVALID", `Migration artifact path ${value} is duplicated or aliased.`, { field });
+    }
+    rows.set(value, row);
+    identities.add(identity.data);
+  }
+  return success(rows);
+}
+
+function migrationArtifactSelection(snapshot: Specs.Snapshot): Protocol.Result<MigrationArtifactSelection> {
+  const migration = snapshot.migration;
+  if (migration === undefined) return success({ requiredPaths: [], optionalPaths: [] });
+  const sources = migrationArtifactPathMap(snapshot, migration.artifacts, (row) => row.path, "snapshot.migration.artifacts");
+  if (!sources.ok) return sources;
+  const expected = migrationArtifactPathMap(snapshot, migration.expectedArtifacts, (row) => row.path, "snapshot.migration.expectedArtifacts");
+  if (!expected.ok) return expected;
+  const states = migrationArtifactPathMap(snapshot, migration.artifactStates, (row) => row.sourcePath, "snapshot.migration.artifactStates");
+  if (!states.ok) return states;
+  const dispositions = migrationArtifactPathMap(snapshot, migration.dispositions.artifacts, (row) => row.source_path, "snapshot.migration.dispositions.artifacts");
+  if (!dispositions.ok) return dispositions;
+  if (states.data.size !== sources.data.size || [...sources.data.keys()].some((value) => !expected.data.has(value)) ||
+      [...states.data.keys(), ...dispositions.data.keys()].some((value) => !sources.data.has(value))) {
+    return failure("SOURCE_INVALID", "Migration source/state paths must match, expected paths must cover every source, and dispositions cannot name unknown sources.", {
+      field: "snapshot.migration.artifacts",
+    });
+  }
+  const sourceIdentities = new Map<string, Protocol.ProjectPath>();
+  const sourceOwners = new Set<Protocol.ChunkId>();
+  for (const [value, source] of sources.data) {
+    const identity = migrationArtifactPath(snapshot, value, "snapshot.migration.artifacts");
+    if (!identity.ok) return identity;
+    sourceIdentities.set(identity.data, value);
+    if (source.owner === null) continue;
+    const owners = migration.sourceChunks.filter((chunk) => chunk.id === source.owner);
+    const owner = owners[0];
+    const documents = owner === undefined ? [] : migration.sourceDocuments.filter((document) =>
+      document.file === owner.file && document.chunks.some((range) => range.id === owner.id && range.sha256 === owner.source.sha256));
+    if (sourceOwners.has(source.owner) || owners.length !== 1 || owner?.layer !== "tdd" ||
+        owner.role !== "root" || owner.containingChunk !== null || documents.length !== 1) {
+      return failure("SOURCE_INVALID", `Migration artifact ${value} lacks its unique real old TDD source.`, {
+        file: value, chunk: source.owner, field: "snapshot.migration.sourceChunks",
+      });
+    }
+    sourceOwners.add(source.owner);
+  }
+  const boundPaths = new Set<Protocol.ProjectPath>();
+  const governedTargets = new Set<string>();
+  for (const binding of snapshot.artifacts) {
+    const identity = migrationArtifactPath(snapshot, binding.target, "snapshot.artifacts.target");
+    if (!identity.ok) return identity;
+    governedTargets.add(identity.data);
+    const value = sourceIdentities.get(identity.data);
+    if (value !== undefined) boundPaths.add(value);
+  }
+  for (const slice of snapshot.retiring) for (const obligation of slice.obligations) {
+    const identity = migrationArtifactPath(snapshot, obligation.target, "snapshot.retiring.obligations.target");
+    if (!identity.ok) return identity;
+    governedTargets.add(identity.data);
+  }
+  for (const value of expected.data.keys()) {
+    if (sources.data.has(value)) continue;
+    const identity = migrationArtifactPath(snapshot, value, "snapshot.migration.expectedArtifacts");
+    if (!identity.ok) return identity;
+    // A genuine generated TEST/new target can advance expected observation
+    // without becoming another immutable migration source candidate. The
+    // evidence producer checks its actual receipt and target bytes.
+    if (!governedTargets.has(identity.data)) {
+      return failure("SOURCE_INVALID", `Migration expected path ${value} has no current or retiring artifact owner.`, {
+        file: value, field: "snapshot.migration.expectedArtifacts",
+      });
+    }
+  }
+  const adoptionEffects = new Set<Protocol.ProjectPath>();
+  for (const effect of migration.authorizedEffects) {
+    if (effect.kind !== "receipt" && effect.kind !== "reuse") continue;
+    for (const value of effect.paths) {
+      const identity = migrationArtifactPath(snapshot, value, "snapshot.migration.authorizedEffects.paths");
+      if (!identity.ok) return identity;
+      const sourcePath = sourceIdentities.get(identity.data);
+      if (sourcePath !== undefined) adoptionEffects.add(sourcePath);
+    }
+  }
+  const requiredPaths: Protocol.ProjectPath[] = [];
+  const optionalPaths: Protocol.ProjectPath[] = [];
+  for (const [value, source] of sources.data) {
+    const state = states.data.get(value)!;
+    const disposition = dispositions.data.get(value);
+    if (state.beforeSha256 !== source.sha256 || disposition !== undefined && disposition.before_sha256 !== source.sha256) {
+      return failure("SOURCE_INVALID", `Migration artifact ${value} state or disposition differs from its immutable source identity.`, {
+        file: value, field: "snapshot.migration.artifactStates",
+      });
+    }
+    if (source.owner !== null || disposition !== undefined || boundPaths.has(value)) {
+      requiredPaths.push(value);
+      continue;
+    }
+    if (state.action !== "regenerate" || state.status !== "pending" || state.targetTddRoot !== null ||
+        state.evidenceId !== null || state.currentSha256 !== source.sha256 || expected.data.get(value)!.sha256 !== source.sha256 ||
+        adoptionEffects.has(value) || snapshot.retiring.some((slice) => slice.obligations.some((obligation) => obligation.target === value))) {
+      return failure("SOURCE_INVALID", `Optional migration candidate ${value} must retain its exact initial protected state without adoption evidence.`, {
+        file: value, field: "snapshot.migration.artifactStates",
+      });
+    }
+    optionalPaths.push(value);
+  }
+  return success({ requiredPaths: requiredPaths.sort(compareText), optionalPaths: optionalPaths.sort(compareText) });
+}
+
+export function readMigrationArtifactSelection(input: {
+  snapshot: Specs.Snapshot;
+}): Protocol.Result<MigrationArtifactSelection> {
+  const record = readInputRecord(input, ["snapshot"]);
+  if (!record.ok) return record;
+  const snapshot = parseSchema(SpecsSnapshotSchema, record.data.snapshot, "input.snapshot", "SOURCE_INVALID");
+  if (!snapshot.ok) return snapshot;
+  const integrity = verifySnapshot(snapshot.data);
+  return integrity.ok ? migrationArtifactSelection(snapshot.data) : integrity;
+}
+
+function migrationArtifactClosure(
+  snapshot: Specs.Snapshot,
+  evidence: "design" | "verified",
+): Protocol.Result<null> {
+  const selection = migrationArtifactSelection(snapshot);
+  if (!selection.ok) return selection;
+  const migration = snapshot.migration;
+  if (migration === undefined) return success(null);
+  const sources = new Map(migration.artifacts.map((row) => [row.path, row]));
+  const dispositions = new Map(migration.dispositions.artifacts.map((row) => [row.source_path, row]));
+  const states = new Map(migration.artifactStates.map((row) => [row.sourcePath, row]));
+  const expected = new Map(migration.expectedArtifacts.map((row) => [row.path, row]));
+  for (const value of selection.data.requiredPaths) {
+    const source = sources.get(value)!;
+    const disposition = dispositions.get(value);
+    const state = states.get(value)!;
+    if (disposition === undefined) {
+      return failure("MIGRATION_INCOMPLETE", `Required migration artifact ${value} has no explicit disposition.`, {
+        file: value, field: "snapshot.migration.dispositions.artifacts",
+      });
+    }
+    if (state.action !== disposition.action || state.targetTddRoot !== disposition.target_tdd_root) {
+      return failure("MIGRATION_INCOMPLETE", `Migration artifact ${value} state does not yet match its accepted disposition.`, {
+        file: value, field: "snapshot.migration.artifactStates",
+      });
+    }
+    if (disposition.action === "retire") {
+      if (source.owner === null || disposition.target_tdd_root !== null) {
+        return failure("MUTATION_CONFLICT", `Migration artifact ${value} cannot retire without its real old owner.`, {
+          file: value, field: "snapshot.migration.dispositions.artifacts",
+        });
+      }
+      const owner = source.owner;
+      if (!snapshot.retiring.some((slice) => slice.roots.includes(owner) &&
+          slice.artifacts.some((binding) => binding.owner === owner && binding.target === value) &&
+          slice.obligations.some((obligation) => obligation.owner === owner && obligation.target === value))) {
+        return failure("MIGRATION_INCOMPLETE", `Retired migration artifact ${value} lacks its source binding and retirement obligation.`, {
+          file: value, chunk: owner, field: "snapshot.retiring",
+        });
+      }
+    } else {
+      const target = snapshot.chunks.filter((chunk) => chunk.id === disposition.target_tdd_root);
+      const root = target[0];
+      if (target.length !== 1 || root?.layer !== "tdd" || root.role !== "root" || root.containingChunk !== null) {
+        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${value} requires one active target TDD root.`, {
+          file: value, field: "snapshot.migration.dispositions.artifacts.target_tdd_root",
+        });
+      }
+      const owners = snapshot.artifacts.filter((binding) => binding.owner === root.id || binding.tdd === root.file);
+      const binding = owners[0];
+      if (owners.length !== 1 || binding === undefined || binding.owner !== root.id || binding.tdd !== root.file ||
+          snapshot.artifacts.filter((candidate) => normalizeTargetFile(candidate.target) === normalizeTargetFile(binding.target)).length !== 1) {
+        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${value} target lacks one unique file-level binding.`, {
+          file: value, chunk: root.id, field: "snapshot.artifacts",
+        });
+      }
+      const fileIds = new Set(snapshot.chunks.filter((chunk) => chunk.file === root.file).map((chunk) => chunk.id));
+      const parentFiles = new Set(snapshot.edges.filter((edge) => edge.rel === "details" && fileIds.has(edge.dst))
+        .map((edge) => snapshot.chunks.find((chunk) => chunk.id === edge.src))
+        .map((chunk) => chunk?.layer === "fsd" ? chunk.file : null));
+      if (parentFiles.size !== 1 || parentFiles.has(null) || snapshot.documents.filter((document) => document.file === root.file).length !== 1) {
+        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${value} target has no single real FSD file and complete TDD document.`, {
+          file: root.file, chunk: root.id, field: "snapshot.edges",
+        });
+      }
+      if (disposition.action === "reuse" && binding.target !== value) {
+        return failure("MUTATION_CONFLICT", `Reused migration artifact ${value} must retain its original path.`, {
+          file: value, chunk: root.id, field: "snapshot.artifacts",
+        });
+      }
+      if (evidence === "verified" && (state.currentSha256 === null ||
+          disposition.action === "reuse" && state.currentSha256 !== source.sha256 ||
+          source.owner === null && expected.get(binding.target)?.sha256 !== state.currentSha256)) {
+        return failure("MIGRATION_STALE", `Migration artifact ${value} verified bytes do not match its exact expected state.`, {
+          file: value, field: "snapshot.migration.artifactStates.currentSha256",
+        });
+      }
+    }
+    // The evidence producer verifies the actual generation record and target
+    // bytes; an evidence id alone does not establish valid evidence.
+    if (evidence === "verified" && (state.status !== "verified" || source.owner === null && state.evidenceId === null ||
+        disposition.action === "retire" && (state.currentSha256 !== null || expected.get(value)!.sha256 !== null))) {
+      return failure("MIGRATION_INCOMPLETE", `Migration artifact ${value} lacks its verified state and selected execution evidence.`, {
+        file: value, field: "snapshot.migration.artifactStates",
+      });
+    }
+  }
+  return success(null);
+}
+
+export function checkMigrationArtifactClosure(input: {
+  snapshot: Specs.Snapshot;
+  stage: "tdd" | "final";
+  evidence: "design" | "verified";
+}): Protocol.Result<null> {
+  const record = readInputRecord(input, ["snapshot", "stage", "evidence"]);
+  if (!record.ok) return record;
+  if ((record.data.stage !== "tdd" && record.data.stage !== "final") ||
+      (record.data.evidence !== "design" && record.data.evidence !== "verified")) {
+    return failure("USAGE_ERROR", "Migration artifact closure requires tdd/final stage and design/verified evidence.", { field: "input" });
+  }
+  const snapshot = parseSchema(SpecsSnapshotSchema, record.data.snapshot, "input.snapshot", "SOURCE_INVALID");
+  if (!snapshot.ok) return snapshot;
+  const integrity = verifySnapshot(snapshot.data);
+  return integrity.ok ? migrationArtifactClosure(snapshot.data, record.data.evidence) : integrity;
+}
+
 function applyMigration(
   before: Specs.MutationSnapshot,
   changes: Specs.ChangeSet,
@@ -1625,6 +1900,8 @@ function applyMigration(
   validation: Specs.ValidationInput,
 ): Protocol.Result<MigrationApplication | null> {
   const migration = before.semantic.migration;
+  const selection = migrationArtifactSelection(before.semantic);
+  if (!selection.ok) return selection;
   if (changes.migration === undefined) {
     const sourceDecision = decisions.find((match) => match.migrationSource && (
       !match.applyToActive ||
@@ -1993,13 +2270,6 @@ function applyMigration(
       }
     }
     if (validation.stage === "final") {
-      for (const artifact of migration.artifacts) {
-        if (!existingArtifacts.data.has(artifact.path)) {
-          return failure("MIGRATION_INCOMPLETE", `Migration artifact ${artifact.path} has no final disposition.`, {
-            field: "changes.migration.artifacts",
-          });
-        }
-      }
       for (const auxiliary of migration.auxiliaryFiles) {
         if (!existingAuxiliary.data.has(auxiliary.path)) {
           return failure("MIGRATION_INCOMPLETE", `Migration auxiliary file ${auxiliary.path} has no final disposition.`, {
@@ -2123,9 +2393,22 @@ function buildRetiringSlice(input: {
         ...coverage.subjects,
         ...coverage.childTests,
         ...coverage.unitTargets,
+        ...coverage.requiredRuns.flatMap((run) => run.scenario === null ? [] : [run.scenario]),
       ];
-      if (referenced.some((id) => included.has(id))) {
+      const referencedFiles = new Set([
+        ...coverage.testTdds,
+        ...coverage.requiredRuns.map((run) => run.testTdd),
+      ]);
+      if (referenced.some((id) => included.has(id))
+        || [...referencedFiles].some((file) => (idsByFile.get(file) ?? []).some((id) => included.has(id)))) {
         for (const id of referenced) if (addWithFile(id)) changed = true;
+        // TEST and run references are source facts just like subjects. Preserve
+        // their real complete original files, including roots, TEST chunks,
+        // raw ranges, bindings and their own coverage in the same flat slice.
+        for (const file of referencedFiles) {
+          const first = idsByFile.get(file)?.[0];
+          if (first !== undefined && addWithFile(first)) changed = true;
+        }
       }
     }
     for (const exported of input.source.interfaceExports) {
@@ -2342,15 +2625,785 @@ function reconcileMigrationRetiring(input: {
   return success(result.sort((left, right) => compareText(left.id, right.id)));
 }
 
+/** These projections use the schema codec's canonical JSON rules: object keys
+ * are ordered and the declared graph sets are ordered; decision order is data. */
+function continuationJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(continuationJson).join(",")}]`;
+  return `{${Object.keys(value).sort(compareText).map((key) =>
+    `${JSON.stringify(key)}:${continuationJson((value as AnyRecord)[key])}`).join(",")}}`;
+}
+
+function continuationDigest(value: unknown): Protocol.Result<Protocol.Sha256> {
+  const hashed = fingerprint({ bytes: new Uint8Array(Buffer.from(continuationJson(value), "utf8")), mode: "raw" });
+  return hashed.ok ? success(hashed.data.sha256) : hashed;
+}
+
+function continuationGraph(graph: Specs.GraphDelta): Specs.GraphDelta {
+  return {
+    nodes: { set: [...graph.nodes.set].sort((a, b) => compareText(a.id, b.id)), remove: sortedUnique(graph.nodes.remove) },
+    add: sortEdges(graph.add), remove: sortEdges(graph.remove),
+    artifactBindings: { set: sortArtifacts(graph.artifactBindings.set), removeOwners: sortedUnique(graph.artifactBindings.removeOwners) },
+    testCoverage: { set: sortCoverage(graph.testCoverage.set), removeTests: sortedUnique(graph.testCoverage.removeTests) },
+    interfaceExports: {
+      set: [...graph.interfaceExports.set].sort((a, b) => compareText(exportKey(a), exportKey(b))),
+      remove: [...graph.interfaceExports.remove].sort((a, b) => compareText(exportKey(a), exportKey(b))),
+    },
+    dependencyUses: {
+      set: sortUses(graph.dependencyUses.set),
+      remove: [...graph.dependencyUses.remove].sort((a, b) => compareFields([a.consumer, a.provider, a.symbol], [b.consumer, b.provider, b.symbol])),
+    },
+  };
+}
+
+function continuationChanges(changes: Specs.ChangeSet): Specs.ChangeSet {
+  const migration = changes.migration;
+  return {
+    decisions: changes.decisions,
+    graph: continuationGraph(changes.graph),
+    ...(changes.continuation === undefined ? {} : { continuation: changes.continuation }),
+    ...(migration === undefined ? {} : { migration: {
+      ...migration,
+      chunks: migration.chunks.map((item) => ({ ...item, target_ids: sortedUnique(item.target_ids) })).sort((a, b) => compareText(a.source_id, b.source_id)),
+      artifacts: [...migration.artifacts].sort((a, b) => compareText(a.source_path, b.source_path)),
+      auxiliary_files: [...migration.auxiliary_files].sort((a, b) => compareText(a.path, b.path)),
+    } }),
+  };
+}
+
+function continuationBinding(
+  origin: Specs.ContinuationOrigin,
+  slice: Specs.RetiringSlice,
+): Protocol.Result<Specs.ArtifactBinding> {
+  const bindings = slice.artifacts.filter((binding) => binding.tdd === origin.file && binding.owner === origin.root);
+  return bindings.length === 1 ? success(bindings[0]!)
+    : failure("SOURCE_INVALID", `Origin ${origin.id} must select exactly one original TDD binding.`, { file: origin.file, chunk: origin.root, field: "snapshot.continuation" });
+}
+
+interface ContinuationSource {
+  input: Specs.ContinuationDecisionInput;
+  origin: Specs.ContinuationOrigin;
+  slice: Specs.RetiringSlice;
+  document: Specs.DocumentSnapshot;
+  chunks: Specs.Chunk[];
+}
+
+function selectContinuationSource(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  restoring = false,
+): Protocol.Result<ContinuationSource | undefined> {
+  if (changes.continuation === undefined) return success(undefined);
+  if (before.semantic.migration !== undefined || before.semantic.version.kind !== "version"
+    || before.profileState.persisted !== "spec-evolution/1") {
+    return failure("MUTATION_CONFLICT", "Continuation decisions require an ordinary current spec-evolution version.", { field: "changes.continuation" });
+  }
+  const input = changes.continuation;
+  const origins = before.semantic.continuation?.origins.filter((item) => item.id === input.originId) ?? [];
+  if (origins.length !== 1) return failure("SOURCE_MISSING", `Origin ${input.originId} is not a unique current origin.`, { field: "changes.continuation.originId" });
+  const origin = origins[0]!;
+  if (input.action === "delete" && before.semantic.continuation?.resolutions.some((item) => item.originId === origin.id)) {
+    return failure("MUTATION_CONFLICT", `Origin ${origin.id} already has a selected delete decision.`, { field: "changes.continuation" });
+  }
+  const slice = before.semantic.retiring.find((item) => item.id === origin.sourceSliceId);
+  const document = slice?.documents.find((item) => item.file === origin.file);
+  if (slice === undefined || document === undefined || document.sha256 !== origin.documentSha256
+    || slice.sourceRevision !== origin.sourceRevision || !sameVersion(document.version, origin.sourceVersion)) {
+    return failure("SOURCE_INVALID", `Origin ${origin.id} no longer joins its exact archived document.`, { file: origin.file, field: "before.semantic.continuation" });
+  }
+  const chunks = slice.chunks.filter((item) => item.file === origin.file);
+  if (chunks.filter((item) => item.role === "root" && item.id === origin.root).length !== 1
+    || before.semantic.documents.some((item) => item.file === origin.file)
+    || chunks.some((item) => before.semantic.chunks.some((active) => active.id === item.id))) {
+    return failure("MUTATION_CONFLICT", `Origin ${origin.id} conflicts with current document identities.`, { file: origin.file, chunk: origin.root, field: "before.semantic.continuation" });
+  }
+  const sourceIds = new Set(chunks.map((chunk) => chunk.id));
+  if (!restoring && changes.decisions.some((decision) => !sourceIds.has(decision.id)
+    && (input.action !== "modify" || decision.action !== "add"))) {
+    return failure("MUTATION_CONFLICT", `Origin ${origin.id} decisions may address only its original file and explicit new identities in a modify request.`, { file: origin.file, field: "changes.decisions" });
+  }
+  if (!restoring && input.action === "delete" && [
+    changes.graph.nodes.set, changes.graph.nodes.remove, changes.graph.add, changes.graph.remove,
+    changes.graph.artifactBindings.set, changes.graph.artifactBindings.removeOwners,
+    changes.graph.testCoverage.set, changes.graph.testCoverage.removeTests,
+    changes.graph.interfaceExports.set, changes.graph.interfaceExports.remove,
+    changes.graph.dependencyUses.set, changes.graph.dependencyUses.remove,
+  ].some((values) => values.length > 0)) {
+    return failure("MUTATION_CONFLICT", `Deleting source-only origin ${origin.id} cannot mutate unrelated current graph facts.`, { file: origin.file, field: "changes.graph" });
+  }
+  for (const chunk of chunks) {
+    const decisions = changes.decisions.filter((item) => item.id === chunk.id);
+    const decision = decisions[0];
+    if (decisions.length !== 1 || decision === undefined || decision.action === "add") {
+      return failure("MUTATION_CONFLICT", `Origin ${origin.id} requires exactly one source-bound decision for ${chunk.id}.`, { file: origin.file, chunk: chunk.id, field: "changes.decisions" });
+    }
+    const source = exactChunkSource(chunks, [document], chunk.id, decision.before, "origin.source");
+    if (!source.ok) return source;
+    if ((input.action === "retain" && decision.action !== "keep") || (input.action === "delete" && decision.action !== "delete")) {
+      return failure("MUTATION_CONFLICT", `Origin ${input.action} requires every original chunk to ${input.action === "retain" ? "keep" : "delete"}.`, { file: origin.file, chunk: chunk.id, field: "changes.decisions.action" });
+    }
+  }
+  return success({ input, origin, slice, document, chunks });
+}
+
+function continuationCompositionBefore(before: Specs.MutationSnapshot, source: ContinuationSource | undefined): Specs.MutationSnapshot {
+  if (source === undefined || source.input.action === "delete") return before;
+  const version = before.semantic.version;
+  return { ...before, semantic: { ...before.semantic,
+    documents: [...before.semantic.documents, { ...source.document, version }],
+    chunks: [...before.semantic.chunks, ...source.chunks.map((chunk) => ({ ...chunk, source: { ...chunk.source, version } }))],
+  } };
+}
+
+function verifyContinuationHistory(snapshot: Specs.MutationSnapshot): Protocol.Result<null> {
+  const origins = snapshot.semantic.continuation?.origins ?? [];
+  const resolutions = snapshot.semantic.continuation?.resolutions ?? [];
+  const neededTriggers = new Set(origins.map((origin) => `${origin.trigger.baseRevision}\u0000${origin.trigger.layer}`));
+  const selectedOrigins = new Set(resolutions.map((resolution) => resolution.originId));
+  const triggerMatches = new Map<string, number>();
+  const decisionMatches = new Map<string, number>();
+  // Shared origins reference the same real batch. Inspect that batch and build
+  // its canonical graph projection once, without replaying or rehashing the
+  // complete history prefix for every referenced original file.
+  for (const batch of snapshot.history?.batches ?? []) {
+    const trigger = `${batch.baseRevision}\u0000${batch.validation.stage}`;
+    const selection = batch.changes.continuation;
+    const checkTrigger = neededTriggers.has(trigger);
+    const checkDecision = selection?.action === "delete" && selectedOrigins.has(selection.originId);
+    if (!checkTrigger && !checkDecision) continue;
+    const changes = continuationChanges(batch.changes);
+    if (checkTrigger) {
+      const digest = continuationDigest(changes); if (!digest.ok) return digest;
+      const key = `${trigger}\u0000${digest.data}`;
+      triggerMatches.set(key, (triggerMatches.get(key) ?? 0) + 1);
+    }
+    if (checkDecision) {
+      const digest = continuationDigest({ domain: "ait-origin-resolution/1", originId: selection!.originId, action: "delete", targetRoots: [], decisions: changes.decisions, graph: changes.graph });
+      if (!digest.ok) return digest;
+      const key = `${selection!.originId}\u0000${digest.data}`;
+      decisionMatches.set(key, (decisionMatches.get(key) ?? 0) + 1);
+    }
+  }
+  for (const origin of origins) {
+    const key = `${origin.trigger.baseRevision}\u0000${origin.trigger.layer}\u0000${origin.trigger.changesSha256}`;
+    if (triggerMatches.get(key) !== 1) return failure("SOURCE_INVALID", `Origin ${origin.id} has no unique source change batch in current history.`, { file: origin.file, chunk: origin.root, field: "snapshot.history.batches" });
+  }
+  for (const resolution of resolutions) {
+    if (decisionMatches.get(`${resolution.originId}\u0000${resolution.decisionSha256}`) !== 1) return failure("SOURCE_INVALID", `Selected retirement ${resolution.originId} has no unique source decision in history.`, { field: "snapshot.history.batches" });
+  }
+  return success(null);
+}
+
+function verifyContinuationOwnership(snapshot: Specs.Snapshot): Protocol.Result<null> {
+  const targets = new Map<string, string>();
+  const reserve = (target: string, owner: string): Protocol.Result<null> => {
+    let normalized: string;
+    try { normalized = normalizeTargetFile(target); }
+    catch { return failure("MUTATION_CONFLICT", `Artifact target ${target} is not a project path.`, { field: "snapshot.artifacts" }); }
+    const previous = targets.get(normalized);
+    if (previous !== undefined) return failure("MUTATION_CONFLICT", `Artifact target ${target} is owned by both ${previous} and ${owner}.`, { field: "snapshot.continuation" });
+    targets.set(normalized, owner);
+    return success(null);
+  };
+  // Context-only slice bindings never reserve an artifact. Only current facts,
+  // actual legacy obligations, and the exact origin binding have authority.
+  for (const binding of snapshot.artifacts) {
+    const checked = reserve(binding.target, `current:${binding.owner}`); if (!checked.ok) return checked;
+  }
+  const legacyTargets = new Set<string>();
+  for (const slice of snapshot.retiring) for (const obligation of slice.obligations) {
+    let target: string;
+    try { target = normalizeTargetFile(obligation.target); } catch { return failure("SOURCE_INVALID", "Retirement target is invalid.", { field: "snapshot.retiring.obligations" }); }
+    if (legacyTargets.has(target)) continue;
+    legacyTargets.add(target);
+    const checked = reserve(obligation.target, `retirement:${obligation.owner}`);
+    if (!checked.ok) return checked;
+  }
+  for (const origin of snapshot.continuation?.origins ?? []) {
+    if (origin.layer !== "tdd") continue;
+    const slice = snapshot.retiring.find((item) => item.id === origin.sourceSliceId);
+    if (slice === undefined) return failure("SOURCE_INVALID", `Origin ${origin.id} source slice is absent.`, { field: "snapshot.continuation" });
+    const binding = continuationBinding(origin, slice); if (!binding.ok) return binding;
+    let target: string;
+    try { target = normalizeTargetFile(binding.data.target); } catch { return failure("SOURCE_INVALID", "Origin target is invalid.", { file: origin.file }); }
+    if (legacyTargets.has(target)) return failure("MUTATION_CONFLICT", `Origin ${origin.id} target ${binding.data.target} already has a retirement obligation.`, { file: origin.file, chunk: origin.root, field: "snapshot.continuation" });
+    const checked = reserve(binding.data.target, `origin:${origin.id}`); if (!checked.ok) return checked;
+  }
+  return success(null);
+}
+
+function structuralReachability(snapshot: Specs.Snapshot, excludedFiles = new Set<string>()): Protocol.Result<Set<string>> {
+  const chunks = new Map(snapshot.chunks.filter((chunk) => !excludedFiles.has(chunk.file)).map((chunk) => [chunk.id, chunk]));
+  const roots = [...chunks.values()].filter((chunk) => chunk.layer === "prd" && chunk.role === "root");
+  if (roots.length !== 1) return failure("SPEC_INVALID", "Continuation requires exactly one current PRD root.", { field: "snapshot.chunks" });
+  const outgoing = new Map<string, Set<string>>();
+  const rootsByFile = new Map([...chunks.values()].filter((chunk) => chunk.role === "root").map((chunk) => [chunk.file, chunk.id]));
+  const indegree = new Map([...chunks.keys()].map((id) => [id, 0]));
+  const add = (src: string, dst: string): void => {
+    if (!chunks.has(src) || !chunks.has(dst)) return;
+    const targets = outgoing.get(src) ?? new Set<string>();
+    if (!targets.has(dst)) { targets.add(dst); indegree.set(dst, indegree.get(dst)! + 1); }
+    outgoing.set(src, targets);
+  };
+  for (const chunk of chunks.values()) if (chunk.containingChunk !== null) add(chunk.containingChunk, chunk.id);
+  for (const edge of snapshot.edges) if (edge.rel !== "depends_on") {
+    const target = chunks.get(edge.dst);
+    // A real derives/details endpoint can be an internal chunk. As in the
+    // structural validator, it establishes reachability of that complete file.
+    const dst = (edge.rel === "derives" || edge.rel === "details") && target !== undefined
+      ? rootsByFile.get(target.file) ?? edge.dst : edge.dst;
+    add(edge.src, dst);
+  }
+  const ready = [...indegree].filter(([, count]) => count === 0).map(([id]) => id);
+  let visited = 0;
+  for (let cursor = 0; cursor < ready.length; cursor += 1) {
+    visited += 1;
+    for (const dst of outgoing.get(ready[cursor]!) ?? []) { const degree = indegree.get(dst)! - 1; indegree.set(dst, degree); if (degree === 0) ready.push(dst); }
+  }
+  if (visited !== chunks.size) return failure("SPEC_INVALID", "Structural continuation source contains a cycle.", { field: "snapshot.edges" });
+  const reachable = new Set<string>([roots[0]!.id]);
+  const queue = [roots[0]!.id];
+  for (let cursor = 0; cursor < queue.length; cursor += 1) for (const dst of outgoing.get(queue[cursor]!) ?? []) {
+    if (!reachable.has(dst)) { reachable.add(dst); queue.push(dst); }
+  }
+  return success(reachable);
+}
+
+interface ContinuationIsolation {
+  snapshot: Specs.Snapshot;
+  files: Set<Protocol.SpecFile>;
+  touched: Set<Protocol.ChunkId>;
+}
+
+function fileRoot(snapshot: Pick<Specs.Snapshot, "chunks">, file: Protocol.SpecFile): Specs.Chunk | undefined {
+  const roots = snapshot.chunks.filter((chunk) => chunk.file === file && chunk.role === "root");
+  return roots.length === 1 ? roots[0] : undefined;
+}
+
+function administrativeCoverage(input: {
+  source: Specs.Snapshot;
+  candidate: Specs.Snapshot;
+  removedFiles: Set<Protocol.SpecFile>;
+  reenteredFiles?: Set<Protocol.SpecFile>;
+  touched: Set<Protocol.ChunkId>;
+}): Protocol.Result<Specs.TestCoverage[]> {
+  const sourceChunks = chunkById(input.source);
+  const currentChunks = chunkById(input.candidate);
+  const removedTests = input.source.chunks.filter((chunk) => chunk.role === "test" && input.removedFiles.has(chunk.file));
+  const reenteredTests = input.candidate.chunks.filter((chunk) => chunk.role === "test" && input.reenteredFiles?.has(chunk.file));
+  const ownsChild = (snapshot: Specs.Snapshot, parent: Specs.Chunk, child: Specs.Chunk, rel: "decomposes" | "details"): boolean =>
+    snapshot.edges.some((edge) => edge.rel === rel
+      && snapshot.chunks.some((chunk) => chunk.id === edge.src && chunk.file === parent.file && chunk.role === "responsibility")
+      && snapshot.chunks.some((chunk) => chunk.id === edge.dst && chunk.file === child.file));
+  const result: Specs.TestCoverage[] = [];
+  for (const coverage of input.candidate.testCoverage) {
+    const owner = currentChunks.get(coverage.test);
+    if (owner === undefined || input.removedFiles.has(owner.file)) continue;
+    let childTests = [...coverage.childTests];
+    let unitTargets = [...coverage.unitTargets];
+    let testTdds = [...coverage.testTdds];
+    let requiredRuns = [...coverage.requiredRuns];
+    if (coverage.kind === "module") {
+      for (const test of removedTests) {
+        if (test.layer === "fsd" && ownsChild(input.source, owner, test, "decomposes")) childTests = childTests.filter((id) => id !== test.id);
+        if (test.layer === "tdd" && ownsChild(input.source, owner, test, "details")) unitTargets = unitTargets.filter((id) => id !== test.id);
+      }
+      for (const test of reenteredTests) {
+        if (test.layer === "fsd" && ownsChild(input.candidate, owner, test, "decomposes")) childTests = sortedUnique([...childTests, test.id]);
+        if (test.layer === "tdd" && ownsChild(input.candidate, owner, test, "details")) unitTargets = sortedUnique([...unitTargets, test.id]);
+      }
+    }
+    for (const file of input.removedFiles) {
+      if (!testTdds.includes(file) && !requiredRuns.some((run) => run.testTdd === file)) continue;
+      // A test artifact's own FSD TEST may close its exact administrative run.
+      // A different still-current run is a shared consumer requiring a design
+      // decision, rather than permission to remove that consumer's evidence.
+      const directOwner = input.source.edges.some((edge) => edge.rel === "details" && edge.src === coverage.test
+        && sourceChunks.get(edge.dst)?.file === file);
+      if (!directOwner) return failure("DEPENDENCY_INVALID", `Current TEST ${coverage.test} still requires quarantined shared test artifact ${file}; preserve or replace its actual owner first.`, {
+        file: owner.file, chunk: coverage.test, field: "snapshot.testCoverage.requiredRuns",
+      });
+      testTdds = testTdds.filter((target) => target !== file);
+      requiredRuns = requiredRuns.filter((run) => run.testTdd !== file);
+    }
+    const next = { ...coverage, childTests, unitTargets, testTdds, requiredRuns };
+    if (!deepEqual(next, coverage)) input.touched.add(coverage.test);
+    result.push(next);
+  }
+  return success(sortCoverage(result));
+}
+
+/** Reconnect only facts carried by the one explicitly selected origin source.
+ * A missing record is restored whole, never manufactured by pruning its old
+ * obligations. Existing current records keep every unrelated current fact. */
+function reenterOriginCoverage(
+  candidate: Specs.Snapshot,
+  changes: Specs.ChangeSet,
+  source: ContinuationSource,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<Specs.TestCoverage[]> {
+  const original = source.slice;
+  const sourceChunks = new Map(original.chunks.map((chunk) => [chunk.id, chunk]));
+  const currentChunks = chunkById(candidate);
+  const originalCoverage = uniqueMap(original.testCoverage, (coverage) => coverage.test, "origin.source.testCoverage");
+  if (!originalCoverage.ok) return originalCoverage;
+  const currentCoverage = uniqueMap(candidate.testCoverage, (coverage) => coverage.test, "candidate.testCoverage");
+  if (!currentCoverage.ok) return currentCoverage;
+  const explicit = new Set([...changes.graph.testCoverage.set.map((coverage) => coverage.test), ...changes.graph.testCoverage.removeTests]);
+  const roots = (snapshot: Pick<Specs.Snapshot, "chunks">, file: Protocol.SpecFile) => fileRoot(snapshot, file);
+  const sameIdentity = (id: string): boolean => {
+    const before = sourceChunks.get(id), current = currentChunks.get(id);
+    return before !== undefined && current !== undefined && deepEqual(nodeFact(before), nodeFact(current));
+  };
+  const moduleOf = (snapshot: Pick<Specs.Snapshot, "chunks" | "edges">, owner: Specs.Chunk): string | null => {
+    if (owner.layer === "fsd") return owner.file;
+    if (owner.layer !== "tdd") return null;
+    const chunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+    const files = new Set<string>();
+    for (const edge of snapshot.edges) if (edge.rel === "details" && chunks.get(edge.dst)?.file === owner.file) {
+      const parent = chunks.get(edge.src);
+      if (parent?.layer !== "fsd") return null;
+      files.add(parent.file);
+    }
+    return files.size === 1 ? [...files][0]! : null;
+  };
+  const sameModule = (id: string): boolean => {
+    const before = sourceChunks.get(id), current = currentChunks.get(id);
+    if (before === undefined || current === undefined || !sameIdentity(id)) return false;
+    const previousModule = moduleOf(original, before), currentModule = moduleOf(candidate, current);
+    if (previousModule === null || previousModule !== currentModule) return false;
+    const previousRoot = roots(original, previousModule), currentRoot = roots(candidate, currentModule);
+    return previousRoot !== undefined && currentRoot !== undefined && deepEqual(nodeFact(previousRoot), nodeFact(currentRoot));
+  };
+  const ownsTest = (snapshot: Pick<Specs.Snapshot, "chunks" | "edges">, owner: string, child: string, rel: "decomposes" | "details"): boolean => {
+    const chunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+    const parent = chunks.get(owner), target = chunks.get(child);
+    return parent?.layer === "fsd" && parent.role === "test" && target?.role === "test"
+      && target.layer === (rel === "decomposes" ? "fsd" : "tdd") && snapshot.edges.some((edge) =>
+        edge.rel === rel && chunks.get(edge.src)?.file === parent.file && chunks.get(edge.src)?.role === "responsibility"
+        && chunks.get(edge.dst)?.file === target.file);
+  };
+  const testFileReady = (file: Protocol.SpecFile): boolean => {
+    const beforeRoot = roots(original, file), currentRoot = roots(candidate, file);
+    return beforeRoot?.layer === "tdd" && currentRoot?.layer === "tdd" && sameIdentity(beforeRoot.id)
+      && candidate.documents.some((document) => document.file === file)
+      && candidate.artifacts.filter((binding) => binding.tdd === file && binding.owner === currentRoot.id).length === 1;
+  };
+  const testArtifactModule = (snapshot: Pick<Specs.Snapshot, "chunks" | "edges">, file: Protocol.SpecFile): string | null => {
+    const chunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+    const owners = new Set<string>();
+    for (const edge of snapshot.edges) if (edge.rel === "details" && chunks.get(edge.dst)?.file === file) {
+      const owner = chunks.get(edge.src);
+      if (owner?.layer === "fsd" && owner.role === "test") owners.add(owner.file);
+    }
+    return owners.size === 1 ? [...owners][0]! : null;
+  };
+  const testFileForOwner = (coverage: Specs.TestCoverage, file: Protocol.SpecFile): boolean => {
+    if (!testFileReady(file) || !sameModule(coverage.test)) return false;
+    const owner = currentChunks.get(coverage.test)!;
+    const beforeModule = testArtifactModule(original, file), currentModule = testArtifactModule(candidate, file);
+    return beforeModule !== null && beforeModule === currentModule && currentModule === moduleOf(candidate, owner);
+  };
+  const runReady = (coverage: Specs.TestCoverage, run: Specs.TestCoverage["requiredRuns"][number]): boolean =>
+    testFileForOwner(coverage, run.testTdd) && (run.scenario === null || sameIdentity(run.scenario)
+      && sourceChunks.get(run.scenario)?.file === run.testTdd && currentChunks.get(run.scenario)?.file === run.testTdd);
+  const referencesSelectedFile = (coverage: Specs.TestCoverage): boolean => sourceChunks.get(coverage.test)?.file === source.origin.file
+    || [...coverage.subjects, ...coverage.childTests, ...coverage.unitTargets].some((id) => sourceChunks.get(id)?.file === source.origin.file)
+    || coverage.testTdds.includes(source.origin.file) || coverage.requiredRuns.some((run) => run.testTdd === source.origin.file
+      || run.scenario !== null && sourceChunks.get(run.scenario)?.file === source.origin.file);
+  const sameSet = (left: readonly string[], right: readonly string[]): boolean => deepEqual(sortedUnique(left), sortedUnique(right));
+  const completeCurrentRecord = (coverage: Specs.TestCoverage): boolean => {
+    if (!sameModule(coverage.test) || coverage.requiredRuns.length === 0
+      || [...coverage.subjects, ...coverage.childTests, ...coverage.unitTargets].some((id) => !sameIdentity(id))
+      || coverage.testTdds.some((file) => !testFileForOwner(coverage, file))
+      || coverage.requiredRuns.some((run) => !coverage.testTdds.includes(run.testTdd) || !runReady(coverage, run))) return false;
+    const owner = currentChunks.get(coverage.test)!;
+    if (owner.role !== "test") return false;
+    if (coverage.kind === "unit") {
+      const root = roots(candidate, owner.file);
+      const incoming = new Set(candidate.edges.filter((edge) => edge.rel === "details" && currentChunks.get(edge.dst)?.file === owner.file).map((edge) => edge.src));
+      const selfTesting = testArtifactModule(candidate, owner.file) !== null;
+      return owner.layer === "tdd" && root !== undefined && coverage.subjects.includes(root.id)
+        && coverage.subjects.every((id) => id === root.id || incoming.has(id))
+        && coverage.childTests.length === 0 && coverage.unitTargets.length === 0
+        && (selfTesting ? sameSet(coverage.testTdds, [owner.file]) : coverage.testTdds.length > 0);
+    }
+    if (owner.layer !== "fsd") return false;
+    const responsibilities = candidate.chunks.filter((chunk) => chunk.file === owner.file && chunk.role === "responsibility");
+    const expectedChildren = new Set<string>(), expectedUnits = new Set<string>(), expectedFiles = new Set<string>();
+    for (const edge of candidate.edges) {
+      const from = currentChunks.get(edge.src), target = currentChunks.get(edge.dst);
+      if (target === undefined) continue;
+      if (edge.rel === "details" && edge.src === owner.id) expectedFiles.add(target.file);
+      if (from?.file !== owner.file || from.role !== "responsibility" || edge.rel !== "details" && edge.rel !== "decomposes") continue;
+      const tests = candidate.chunks.filter((chunk) => chunk.file === target.file && chunk.role === "test");
+      if (tests.length !== 1) return false;
+      (edge.rel === "decomposes" ? expectedChildren : expectedUnits).add(tests[0]!.id);
+    }
+    // Subjects may include real descendants in addition to this file's duties.
+    // Walk identities once; no structural route or historical slice expansion.
+    const root = roots(candidate, owner.file); if (root === undefined) return false;
+    const outgoing = new Map<string, Set<string>>();
+    const add = (from: string, to: string): void => { const next = outgoing.get(from) ?? new Set<string>(); next.add(to); outgoing.set(from, next); };
+    for (const chunk of candidate.chunks) if (chunk.containingChunk !== null) add(chunk.containingChunk, chunk.id);
+    for (const edge of candidate.edges) if (edge.rel !== "depends_on") add(edge.src, edge.dst);
+    const reachable = new Set<string>([root.id]), queue = [root.id];
+    for (let cursor = 0; cursor < queue.length; cursor++) for (const id of outgoing.get(queue[cursor]!) ?? []) if (!reachable.has(id)) { reachable.add(id); queue.push(id); }
+    return responsibilities.every((chunk) => coverage.subjects.includes(chunk.id)) && coverage.subjects.every((id) => reachable.has(id))
+      && sameSet(coverage.childTests, [...expectedChildren]) && sameSet(coverage.unitTargets, [...expectedUnits]) && sameSet(coverage.testTdds, [...expectedFiles]);
+  };
+  const reserveRun = (owner: string, run: Specs.TestCoverage["requiredRuns"][number]): Protocol.Result<null> => {
+    for (const coverage of currentCoverage.data.values()) for (const existing of coverage.requiredRuns) if (existing.id === run.id
+      && (coverage.test !== owner || !deepEqual(existing, run))) return failure("MUTATION_CONFLICT", `Origin ${source.origin.id} cannot replace current required run ${run.id} owned by ${coverage.test}.`, {
+        chunk: owner, field: "snapshot.testCoverage.requiredRuns",
+      });
+    return success(null);
+  };
+  for (const archived of originalCoverage.data.values()) {
+    if (explicit.has(archived.test) || !referencesSelectedFile(archived)) continue;
+    const originalOwner = sourceChunks.get(archived.test);
+    const invalidSource = originalOwner?.role !== "test" || originalOwner.layer !== (archived.kind === "module" ? "fsd" : "tdd")
+      || [...archived.subjects, ...archived.childTests, ...archived.unitTargets].some((id) => !sourceChunks.has(id))
+      || archived.testTdds.some((file) => {
+        const root = roots(original, file);
+        return root?.layer !== "tdd" || !original.documents.some((document) => document.file === file)
+          || original.artifacts.filter((binding) => binding.tdd === file && binding.owner === root.id).length !== 1;
+      }) || archived.requiredRuns.length === 0 || archived.requiredRuns.some((run) => !archived.testTdds.includes(run.testTdd)
+        || run.scenario !== null && sourceChunks.get(run.scenario)?.file !== run.testTdd);
+    if (invalidSource) return failure("SOURCE_INVALID", `Origin ${source.origin.id} coverage ${archived.test} lacks complete original TEST, artifact or run endpoints.`, {
+      file: source.origin.file, chunk: archived.test, field: "origin.source.testCoverage",
+    });
+    if (!sameModule(archived.test)) continue;
+    const current = currentCoverage.data.get(archived.test);
+    if (current === undefined) {
+      const owner = sourceChunks.get(archived.test)!, ownerRoot = roots(original, owner.file);
+      // Slice context includes unrelated ancestors and peers. A missing whole
+      // record belongs to this quarantine only when its own file was an actual
+      // isolation seed, rather than merely copied into the source closure.
+      if (ownerRoot === undefined || !original.roots.includes(ownerRoot.id)) continue;
+      // Missing endpoints remain an ordinary lower-stage obligation. Never
+      // trim a source record or revive pending chunks to make it look complete.
+      if (!completeCurrentRecord(archived)) continue;
+      for (const run of archived.requiredRuns) { const reserved = reserveRun(archived.test, run); if (!reserved.ok) return reserved; }
+      currentCoverage.data.set(archived.test, { ...archived, subjects: [...archived.subjects], childTests: [...archived.childTests],
+        unitTargets: [...archived.unitTargets], testTdds: [...archived.testTdds], requiredRuns: archived.requiredRuns.map((run) => ({ ...run })) });
+      touched.add(archived.test);
+      continue;
+    }
+    if (current.kind !== archived.kind) return failure("MUTATION_CONFLICT", `Origin ${source.origin.id} TEST ${archived.test} conflicts with its current coverage kind.`, {
+      chunk: archived.test, field: "snapshot.testCoverage",
+    });
+    const ownFile = sourceChunks.get(archived.test)!.file === source.origin.file;
+    const selectedId = (id: string): boolean => ownFile || sourceChunks.get(id)?.file === source.origin.file;
+    const childTests = archived.childTests.filter((id) => selectedId(id) && sameIdentity(id)
+      && ownsTest(original, archived.test, id, "decomposes") && ownsTest(candidate, archived.test, id, "decomposes"));
+    const unitTargets = archived.unitTargets.filter((id) => selectedId(id) && sameIdentity(id)
+      && ownsTest(original, archived.test, id, "details") && ownsTest(candidate, archived.test, id, "details"));
+    const files = archived.testTdds.filter((file) => (ownFile || file === source.origin.file) && testFileForOwner(archived, file));
+    const runs = archived.requiredRuns.filter((run) => (ownFile || run.testTdd === source.origin.file
+      || run.scenario !== null && sourceChunks.get(run.scenario)?.file === source.origin.file)
+      && (current.testTdds.includes(run.testTdd) || files.includes(run.testTdd)) && runReady(archived, run));
+    const requiredRuns = new Map(current.requiredRuns.map((run) => [run.id, run]));
+    for (const run of runs) { const reserved = reserveRun(current.test, run); if (!reserved.ok) return reserved; requiredRuns.set(run.id, run); }
+    const next = { ...current, childTests: sortedUnique([...current.childTests, ...childTests]), unitTargets: sortedUnique([...current.unitTargets, ...unitTargets]),
+      testTdds: sortedUnique([...current.testTdds, ...files]), requiredRuns: [...requiredRuns.values()] };
+    if (!deepEqual(sortCoverage([current])[0], sortCoverage([next])[0])) { currentCoverage.data.set(current.test, next); touched.add(current.test); }
+  }
+  return success(sortCoverage([...currentCoverage.data.values()]));
+}
+
+function isolateContinuation(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  validation: Specs.ValidationInput,
+  candidate: Specs.Snapshot,
+): Protocol.Result<ContinuationIsolation> {
+  const files = new Set<Protocol.SpecFile>();
+  const touched = new Set<Protocol.ChunkId>();
+  if (before.semantic.migration !== undefined || before.semantic.version.kind !== "version"
+    || before.profileState.persisted !== "spec-evolution/1") return success({ snapshot: candidate, files, touched });
+  const rank = { prd: 0, fsd: 1, tdd: 2 };
+  const stage = validation.stage;
+  if (stage !== "prd" && stage !== "fsd" && stage !== "tdd") return success({ snapshot: candidate, files, touched });
+  if (!before.semantic.chunks.some((chunk) => chunk.layer !== "prd")) return success({ snapshot: candidate, files, touched });
+  const originalReachable = structuralReachability(before.semantic);
+  if (!originalReachable.ok) return originalReachable;
+  // Never convert a preexisting orphan or a broken provider source into a new
+  // pending origin. Every original source identity must be real and reachable.
+  for (const chunk of before.semantic.chunks) {
+    if (!originalReachable.data.has(chunk.id)) return failure("SPEC_INVALID", `Original current chunk ${chunk.id} is not reachable from PRD.`, { file: chunk.file, chunk: chunk.id, field: "before.semantic.edges" });
+  }
+  const sourceChunks = chunkById(before.semantic);
+  for (const exported of before.semantic.interfaceExports) for (const id of exportIds(exported)) {
+    if (!sourceChunks.has(id)) return failure("DEPENDENCY_INVALID", `Original export ${exported.boundary}:${exported.symbol} has missing source ${id}.`, { chunk: exported.boundary, field: "before.semantic.interfaceExports" });
+  }
+  for (const use of before.semantic.dependencyUses) for (const id of useIds(use)) {
+    if (!sourceChunks.has(id)) return failure("DEPENDENCY_INVALID", `Original consumer ${use.consumer} has missing provider source ${id} (${use.symbols.join(", ")}).`, { chunk: use.consumer, field: "before.semantic.dependencyUses" });
+  }
+  const sourceRoots = new Map<Protocol.SpecFile, Specs.Chunk>();
+  const sourceChunksByFile = new Map<Protocol.SpecFile, Specs.Chunk[]>();
+  for (const chunk of before.semantic.chunks) {
+    const fileChunks = sourceChunksByFile.get(chunk.file) ?? [];
+    fileChunks.push(chunk); sourceChunksByFile.set(chunk.file, fileChunks);
+    if (chunk.role === "root") sourceRoots.set(chunk.file, chunk);
+  }
+  const isolation = new Map<Protocol.SpecFile, Specs.ContinuationOrigin["isolation"]>();
+  const currentChunks = chunkById(candidate);
+  const currentFiles = new Set(candidate.chunks.map((chunk) => chunk.file));
+  const decisionsById = new Map(changes.decisions.map((decision) => [decision.id, decision]));
+  const explicitCurrentExits = new Set<Protocol.SpecFile>();
+  for (const [file] of sourceRoots) {
+    if (currentFiles.has(file)) continue;
+    const originalChunks = sourceChunksByFile.get(file) ?? [];
+    if (originalChunks.length > 0 && originalChunks.every((chunk) => {
+      const decision = decisionsById.get(chunk.id);
+      return decision?.action === "delete"
+        && sourceRefMatches(before.semantic.chunks, before.semantic.documents, chunk.id, decision.before);
+    })) explicitCurrentExits.add(file);
+  }
+  const structuralChildFiles = new Set<Protocol.SpecFile>();
+  if (stage === "fsd") {
+    const removedEdges = new Set(changes.graph.remove.filter((edge) => edge.rel === "decomposes").map(edgeKey));
+    const childFilesByParentFile = new Map<Protocol.SpecFile, Protocol.SpecFile[]>();
+    const queue: Protocol.SpecFile[] = [];
+    for (const edge of before.semantic.edges) {
+      if (edge.rel !== "decomposes") continue;
+      const parent = sourceChunks.get(edge.src), child = sourceChunks.get(edge.dst);
+      if (parent?.layer !== "fsd" || parent.role !== "responsibility" || child?.layer !== "fsd"
+        || child.role !== "root" || parent.file === child.file) continue;
+      const children = childFilesByParentFile.get(parent.file) ?? [];
+      children.push(child.file); childFilesByParentFile.set(parent.file, children);
+      const decision = decisionsById.get(parent.id);
+      if (decision === undefined || decision.action === "add"
+        || !sourceRefMatches(before.semantic.chunks, before.semantic.documents, parent.id, decision.before)
+        || (decision.action !== "delete" && !removedEdges.has(edgeKey(edge)))) continue;
+      queue.push(child.file);
+    }
+    // FSD modules recurse within the same specification layer. Only real
+    // structural child files below the exact source-bound changed declaration
+    // qualify; this does not grant authority over sibling/upper dependencies.
+    for (let cursor = 0; cursor < queue.length; cursor += 1) {
+      const file = queue[cursor]!;
+      if (structuralChildFiles.has(file)) continue;
+      structuralChildFiles.add(file);
+      for (const child of childFilesByParentFile.get(file) ?? []) queue.push(child);
+    }
+  }
+  const nextLayer: Protocol.Layer | undefined = stage === "prd" ? "fsd" : stage === "fsd" ? "tdd" : undefined;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const reachable = structuralReachability(candidate, files);
+    if (!reachable.ok) return reachable;
+    for (const [file, root] of sourceRoots) {
+      const lowerStructuralChild = stage === "fsd" && root.layer === "fsd" && structuralChildFiles.has(file);
+      if (files.has(file) || explicitCurrentExits.has(file) || root.layer === "prd"
+        || (rank[root.layer] <= rank[stage] && !lowerStructuralChild)) continue;
+      if (!reachable.data.has(root.id)) {
+        if (!currentChunks.has(root.id) && currentFiles.has(file)) {
+          return failure("SPEC_INVALID", `Partial current deletion leaves ${file} without its real file root.`, {
+            file, chunk: root.id, field: "changes.decisions",
+          });
+        }
+        files.add(file); isolation.set(file, { kind: "structural", providerRoots: [] }); changed = true;
+      }
+    }
+    const blockers = new Map<Protocol.SpecFile, Set<Protocol.ChunkId>>();
+    const inspect = (consumerId: string, providerIds: readonly string[], symbol: string, field: string): Protocol.Result<null> => {
+      const consumer = currentChunks.get(consumerId);
+      if (consumer === undefined || files.has(consumer.file)) return success(null);
+      const blocking = providerIds.map((id) => sourceChunks.get(id)).filter((chunk): chunk is Specs.Chunk => chunk !== undefined && files.has(chunk.file));
+      if (blocking.length === 0) return success(null);
+      if (consumer.layer !== nextLayer || !sourceRoots.has(consumer.file)) {
+        const provider = blocking[0]!;
+        return failure("DEPENDENCY_INVALID", `Must review common-parent contract: consumer ${consumer.id} (${consumer.file}) still references provider ${provider.id} (${provider.file})${symbol.length === 0 ? "" : ` symbol ${symbol}`}; ${stage} apply cannot modify this ${consumer.layer} boundary.`, {
+          file: consumer.file, chunk: consumer.id, field,
+        });
+      }
+      const roots = blockers.get(consumer.file) ?? new Set<string>();
+      for (const provider of blocking) roots.add(sourceRoots.get(provider.file)!.id);
+      blockers.set(consumer.file, roots);
+      return success(null);
+    };
+    for (const edge of candidate.edges) if (edge.rel === "depends_on") {
+      const checked = inspect(edge.src, [edge.dst], "", "snapshot.edges.depends_on"); if (!checked.ok) return checked;
+    }
+    for (const use of candidate.dependencyUses) {
+      const checked = inspect(use.consumer, [use.provider, use.boundaryProvider], use.symbols.join(", "), "snapshot.dependencyUses"); if (!checked.ok) return checked;
+    }
+    for (const exported of candidate.interfaceExports) {
+      const checked = inspect(exported.boundary, [exported.definition, exported.implementation], exported.symbol, "snapshot.interfaceExports"); if (!checked.ok) return checked;
+    }
+    for (const [file, providerRoots] of blockers) {
+      if (!files.has(file)) { files.add(file); isolation.set(file, { kind: "dependency", providerRoots: sortedUnique([...providerRoots]) }); changed = true; }
+      else if (isolation.get(file)?.kind === "dependency") isolation.set(file, { kind: "dependency", providerRoots: sortedUnique([...(isolation.get(file)!.providerRoots), ...providerRoots]) });
+    }
+  }
+  // Recompute the final direct blocker set for every dependency origin. A
+  // provider discovered in a later round must not be lost from its provenance.
+  for (const [file, cause] of isolation) {
+    if (cause.kind !== "dependency") continue;
+    const providers = new Set<Protocol.ChunkId>();
+    const collect = (consumer: string, ids: readonly string[]): void => {
+      if (currentChunks.get(consumer)?.file !== file) return;
+      for (const id of ids) {
+        const provider = sourceChunks.get(id);
+        if (provider !== undefined && provider.file !== file && files.has(provider.file)) providers.add(sourceRoots.get(provider.file)!.id);
+      }
+    };
+    for (const edge of candidate.edges) if (edge.rel === "depends_on") collect(edge.src, [edge.dst]);
+    for (const use of candidate.dependencyUses) collect(use.consumer, [use.provider, use.boundaryProvider]);
+    for (const exported of candidate.interfaceExports) collect(exported.boundary, [exported.definition, exported.implementation]);
+    isolation.set(file, { kind: "dependency", providerRoots: sortedUnique([...providers]) });
+  }
+  const completeCurrentFileDecision = (consumerId: string, field: string): Protocol.Result<null> => {
+    const consumer = sourceChunks.get(consumerId);
+    if (consumer === undefined || files.has(consumer.file)) return success(null);
+    const decisions = new Map(changes.decisions.map((decision) => [decision.id, decision]));
+    if (consumer.layer !== stage || before.semantic.chunks.filter((chunk) => chunk.file === consumer.file).some((chunk) => {
+      const decision = decisions.get(chunk.id);
+      return decision === undefined || decision.action === "add"
+        || !sourceRefMatches(before.semantic.chunks, before.semantic.documents, chunk.id, decision.before);
+    })) return failure("DEPENDENCY_INVALID", `Must explicitly review the complete current ${consumer.layer} contract in ${consumer.file} before removing provider references for ${consumer.id}.`, {
+      file: consumer.file, chunk: consumer.id, field,
+    });
+    return success(null);
+  };
+  const sourceIsPending = (id: string): boolean => {
+    const chunk = sourceChunks.get(id); return chunk !== undefined && files.has(chunk.file);
+  };
+  // Explicit graph requests may resolve a real dependency, but cannot quietly
+  // erase a still-current sibling or ancestor's API to make isolation pass.
+  for (const edge of before.semantic.edges) if (edge.rel === "depends_on" && sourceIsPending(edge.dst)
+    && !candidate.edges.some((item) => edgeKey(item) === edgeKey(edge))) {
+    const checked = completeCurrentFileDecision(edge.src, "changes.graph.remove"); if (!checked.ok) return checked;
+  }
+  for (const use of before.semantic.dependencyUses) if ([use.provider, use.boundaryProvider].some(sourceIsPending)
+    && !candidate.dependencyUses.some((item) => deepEqual(item, use))) {
+    const checked = completeCurrentFileDecision(use.boundaryConsumer, "changes.graph.dependencyUses"); if (!checked.ok) return checked;
+  }
+  for (const exported of before.semantic.interfaceExports) if ([exported.definition, exported.implementation].some(sourceIsPending)
+    && !candidate.interfaceExports.some((item) => deepEqual(item, exported))) {
+    const checked = completeCurrentFileDecision(exported.boundary, "changes.graph.interfaceExports"); if (!checked.ok) return checked;
+  }
+  if (files.size === 0) return success({ snapshot: candidate, files, touched });
+  const originalReport = validateSpec({ snapshot: before.semantic, validation: { ...validation, stage: "prd", required: [] } });
+  if (!originalReport.ok) return originalReport;
+  if (!originalReport.data.passed) {
+    const issue = originalReport.data.issues.find((item) => item.severity === "block");
+    return failure("SPEC_INVALID", `Original current graph is not a valid isolation source${issue === undefined ? "." : `: ${issue.message}`}`, {
+      ...(issue?.file === undefined ? {} : { file: issue.file }), ...(issue?.chunk === undefined ? {} : { chunk: issue.chunk }), field: "before.semantic",
+    });
+  }
+  const changesSha256 = continuationDigest(continuationChanges(changes)); if (!changesSha256.ok) return changesSha256;
+  const seeds = new Set([...files].map((file) => sourceRoots.get(file)!.id));
+  const slice = buildRetiringSlice({ source: {
+    revision: before.semantic.revision, chunks: before.semantic.chunks, documents: before.semantic.documents,
+    edges: before.semantic.edges, artifacts: before.semantic.artifacts, testCoverage: before.semantic.testCoverage,
+    interfaceExports: before.semantic.interfaceExports, dependencyUses: before.semantic.dependencyUses,
+  }, seeds, reasons: new Map([...seeds].map((id) => [id, "Lower specification requires an explicit continuation decision."])), obligations: [] });
+  if (!slice.ok) return slice;
+  if (slice.data === null) return failure("INTERNAL_ERROR", "Quarantine did not preserve its source slice.");
+  const retiring = appendRetiringSlice(candidate.retiring, slice.data); if (!retiring.ok) return retiring;
+  const origins = [...(candidate.continuation?.origins ?? [])];
+  for (const file of [...files].sort(compareText)) {
+    const root = sourceRoots.get(file)!;
+    const document = before.semantic.documents.find((item) => item.file === file);
+    if (document === undefined || root.layer === "prd") return failure("SOURCE_INVALID", `Quarantined file ${file} has no unique original document/root.`, { file });
+    if (origins.some((item) => item.file === file)) return failure("MUTATION_CONFLICT", `File ${file} already has a current origin.`, { file, field: "snapshot.continuation" });
+    const fields: Omit<Specs.ContinuationOrigin, "id"> = {
+      sourceSliceId: slice.data.id, sourceVersion: document.version, sourceRevision: before.semantic.revision,
+      file, root: root.id, documentSha256: document.sha256, layer: root.layer,
+      isolation: isolation.get(file)!, trigger: { baseRevision: before.revision, changesSha256: changesSha256.data, layer: stage },
+    };
+    const { layer: _layer, ...identity } = fields;
+    const id = continuationDigest({ domain: "ait-pending-origin/1", ...identity }); if (!id.ok) return id;
+    origins.push({ id: `po-${id.data}`, ...fields });
+  }
+  const removed = new Set([...before.semantic.chunks, ...candidate.chunks].filter((chunk) => files.has(chunk.file)).map((chunk) => chunk.id));
+  for (const chunk of before.semantic.chunks) if (files.has(chunk.file)) touched.add(chunk.id);
+  const after: Specs.Snapshot = {
+    ...candidate,
+    chunks: candidate.chunks.filter((chunk) => !files.has(chunk.file)),
+    documents: candidate.documents.filter((document) => !files.has(document.file)),
+    edges: candidate.edges.filter((edge) => !removed.has(edge.src) && !removed.has(edge.dst)),
+    artifacts: candidate.artifacts.filter((binding) => !files.has(binding.tdd)),
+    interfaceExports: candidate.interfaceExports.filter((item) => !exportIds(item).some((id) => removed.has(id))),
+    dependencyUses: candidate.dependencyUses.filter((item) => !useIds(item).some((id) => removed.has(id))),
+    retiring: retiring.data,
+    continuation: { protocol: "spec-continuation/1", origins: origins.sort((a, b) => compareText(a.id, b.id)), resolutions: [...(candidate.continuation?.resolutions ?? [])] },
+  };
+  const coverage = administrativeCoverage({ source: before.semantic, candidate: after, removedFiles: files, touched });
+  if (!coverage.ok) return coverage;
+  after.testCoverage = coverage.data;
+  return success({ snapshot: after, files, touched });
+}
+
+function applyOriginSelection(
+  candidate: Specs.Snapshot,
+  changes: Specs.ChangeSet,
+  source: ContinuationSource | undefined,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<Specs.Snapshot> {
+  if (source === undefined) return success(candidate);
+  const origin = source.origin;
+  let origins = [...(candidate.continuation?.origins ?? [])].filter((item) => item.id !== origin.id);
+  const resolutions = [...(candidate.continuation?.resolutions ?? [])].filter((item) => item.originId !== origin.id);
+  if (source.input.action === "delete" && origin.layer === "tdd") {
+    const binding = continuationBinding(origin, source.slice); if (!binding.ok) return binding;
+    const bindingSha256 = continuationDigest({ tddRoot: origin.root, target: binding.data.target, sourceSliceId: origin.sourceSliceId, sourceRevision: origin.sourceRevision, documentSha256: origin.documentSha256 });
+    if (!bindingSha256.ok) return bindingSha256;
+    const decisionSha256 = continuationDigest({ domain: "ait-origin-resolution/1", originId: origin.id, action: "delete", targetRoots: [], decisions: changes.decisions, graph: continuationGraph(changes.graph) });
+    if (!decisionSha256.ok) return decisionSha256;
+    origins.push(origin);
+    resolutions.push({ originId: origin.id, action: "delete", targetRoots: [], decisionSha256: decisionSha256.data,
+      retirement: { tddRoot: origin.root, target: binding.data.target, bindingSha256: bindingSha256.data } });
+  } else if (source.input.action !== "delete") {
+    const originalIds = new Set(source.chunks.map((chunk) => chunk.id));
+    const decisionIds = new Set(changes.decisions.filter((item) => originalIds.has(item.id) || item.action === "add").map((item) => item.id));
+    const targetFiles = new Set(candidate.chunks.filter((chunk) => decisionIds.has(chunk.id)).map((chunk) => chunk.file));
+    if (targetFiles.size !== 1) return failure("MUTATION_CONFLICT", `Origin ${origin.id} must reenter exactly one complete current specification file.`, { file: origin.file, field: "changes.continuation" });
+    const targetFile = [...targetFiles][0]!;
+    const root = fileRoot(candidate, targetFile);
+    if (root === undefined || root.layer !== origin.layer) return failure("MUTATION_CONFLICT", `Origin ${origin.id} has no unique real target root.`, { file: targetFile, field: "changes.continuation" });
+    if (source.input.action === "retain") {
+      const document = candidate.documents.find((item) => item.file === origin.file);
+      if (targetFile !== origin.file || document?.content !== source.document.content || document.sha256 !== source.document.sha256) {
+        return failure("MUTATION_CONFLICT", `Retain must preserve all original bytes and identities of ${origin.file}.`, { file: origin.file, field: "changes.continuation" });
+      }
+    }
+    if (origin.layer === "tdd") {
+      const original = continuationBinding(origin, source.slice); if (!original.ok) return original;
+      const bindings = candidate.artifacts.filter((item) => item.tdd === targetFile && item.owner === root.id);
+      if (bindings.length !== 1 || normalizeTargetFile(bindings[0]!.target) !== normalizeTargetFile(original.data.target)) {
+        return failure("MUTATION_CONFLICT", `Origin ${origin.id} must retain original artifact target ${original.data.target}; proposed target is ${bindings.map((item) => item.target).join(", ") || "missing"}.`, { file: origin.file, chunk: origin.root, field: "changes.graph.artifactBindings" });
+      }
+    }
+    const coverage = administrativeCoverage({ source: candidate, candidate, removedFiles: new Set(), reenteredFiles: targetFiles, touched });
+    if (!coverage.ok) return coverage;
+    candidate = { ...candidate, testCoverage: coverage.data };
+    const reentered = reenterOriginCoverage(candidate, changes, source, touched);
+    if (!reentered.ok) return reentered;
+    candidate = { ...candidate, testCoverage: reentered.data };
+  }
+  for (const chunk of source.chunks) touched.add(chunk.id);
+  return success({ ...candidate, continuation: { protocol: "spec-continuation/1", origins: origins.sort((a, b) => compareText(a.id, b.id)), resolutions: resolutions.sort((a, b) => compareText(a.originId, b.originId)) } });
+}
+
 function applySemanticChanges(
   before: Specs.MutationSnapshot,
   changes: Specs.ChangeSet,
   validation: Specs.ValidationInput,
   retirementReason?: string,
+  restoring = false,
+  restoreHeaders: ReadonlyMap<Protocol.SpecFile, Specs.DocumentSnapshot | undefined> = new Map(),
 ): Protocol.Result<SemanticChangeResult> {
-  const decisions = classifyDecisions(before, changes, validation);
+  const origin = selectContinuationSource(before, changes, restoring);
+  if (!origin.ok) return origin;
+  const decisions = classifyDecisions(before, changes, validation, origin.data);
   if (!decisions.ok) return decisions;
-  const composed = composeDocuments(before, changes, decisions.data);
+  const composed = composeDocuments(continuationCompositionBefore(before, origin.data), changes, decisions.data,
+    origin.data === undefined ? new Set() : new Set([origin.data.origin.file]), restoreHeaders);
   if (!composed.ok) return composed;
   const chunks = materializeChunks(composed.data);
   if (!chunks.ok) return chunks;
@@ -2372,6 +3425,7 @@ function applySemanticChanges(
   if (!migration.ok) return migration;
 
   const touched = new Set(graph.data.touched);
+  if (restoring && origin.data !== undefined) for (const chunk of origin.data.chunks) touched.add(chunk.id);
   const reasons = new Map<Protocol.ChunkId, string>();
   for (const match of decisions.data) {
     const decision = match.decision;
@@ -2384,13 +3438,42 @@ function applySemanticChanges(
     migration.data.touched.forEach((id) => touched.add(id));
   }
 
+  const direct: Specs.Snapshot = {
+    ...before.semantic, revision: ZERO_SHA256, chunks: chunks.data, documents: composed.data.documents,
+    edges: graph.data.edges, artifacts: graph.data.artifacts, testCoverage: graph.data.testCoverage,
+    interfaceExports: graph.data.interfaceExports, dependencyUses: graph.data.dependencyUses,
+    ...(migration.data === null ? {} : { migration: migration.data.migration }),
+  };
+  const isolation = restoring ? success<ContinuationIsolation>({ snapshot: direct, files: new Set(), touched: new Set() })
+    : isolateContinuation(before, changes, validation, direct);
+  if (!isolation.ok) return isolation;
+  isolation.data.touched.forEach((id) => touched.add(id));
+  // Restore has already validated its explicit mixed-layer scope. Its current
+  // origin/selection projection comes from the exact checkpoint/current merge,
+  // rather than the single-origin ordinary apply transition below.
+  const selection = restoring ? success(isolation.data.snapshot)
+    : applyOriginSelection(isolation.data.snapshot, changes, origin.data, touched);
+  if (!selection.ok) return selection;
+  let current = selection.data;
+  if (!restoring) {
+    const exitedFiles = new Set(before.semantic.documents.filter((document) => document.chunks.length > 0
+      && !current.documents.some((item) => item.file === document.file)).map((document) => document.file));
+    if (exitedFiles.size > 0) {
+      const coverage = administrativeCoverage({ source: before.semantic, candidate: current, removedFiles: exitedFiles, touched });
+      if (!coverage.ok) return coverage;
+      current = { ...current, testCoverage: coverage.data };
+    }
+  }
+
   const retiredBindings = before.semantic.artifacts.filter((binding) =>
-    !graph.data.artifacts.some((candidate) =>
+    !isolation.data.files.has(binding.tdd) && !current.artifacts.some((candidate) =>
       candidate.owner === binding.owner
       && candidate.tdd === binding.tdd
       && candidate.target === binding.target));
-  const activeRetirementSeeds = new Set(composed.data.deletedActive);
-  for (const binding of retiredBindings) {
+  const activeRetirementSeeds = new Set(restoring ? [] : [...composed.data.deletedActive].filter((id) =>
+    before.semantic.chunks.some((chunk) => chunk.id === id) && !isolation.data.files.has(before.semantic.chunks.find((chunk) => chunk.id === id)!.file)));
+  if (!restoring) {
+    for (const binding of retiredBindings) {
     if (activeRetirementSeeds.has(binding.owner)) continue;
     const decision = decisions.data.find((match) =>
       match.applyToActive && match.decision.id === binding.owner)?.decision;
@@ -2402,8 +3485,9 @@ function applySemanticChanges(
     }
     activeRetirementSeeds.add(binding.owner);
     reasons.set(binding.owner, retirementReason ?? decision.reason);
+    }
   }
-  const activeObligations = retiredBindings.map((binding) => ({
+  const activeObligations = (restoring ? [] : retiredBindings).map((binding) => ({
     owner: binding.owner,
     target: binding.target,
     evidenceId: null,
@@ -2424,11 +3508,11 @@ function applySemanticChanges(
     obligations: activeObligations,
   });
   if (!activeSlice.ok) return activeSlice;
-  const initialRetiring = appendRetiringSlice(before.semantic.retiring, activeSlice.data);
+  const initialRetiring = appendRetiringSlice(current.retiring, activeSlice.data);
   if (!initialRetiring.ok) return initialRetiring;
   let retiring = initialRetiring.data;
 
-  if (migration.data !== null) {
+  if (migration.data !== null && !restoring) {
     const reconciled = reconcileMigrationRetiring({
       existing: retiring,
       application: migration.data,
@@ -2442,18 +3526,30 @@ function applySemanticChanges(
     profile: before.semantic.profile,
     project: before.semantic.project,
     version: before.semantic.version,
-    chunks: chunks.data,
-    edges: graph.data.edges,
-    documents: composed.data.documents,
-    artifacts: graph.data.artifacts,
-    testCoverage: graph.data.testCoverage,
+    chunks: current.chunks,
+    edges: current.edges,
+    documents: current.documents,
+    artifacts: current.artifacts,
+    testCoverage: current.testCoverage,
     ...(migration.data === null
       ? (before.semantic.migration === undefined ? {} : { migration: before.semantic.migration })
       : { migration: migration.data.migration }),
-    interfaceExports: graph.data.interfaceExports,
-    dependencyUses: graph.data.dependencyUses,
+    interfaceExports: current.interfaceExports,
+    dependencyUses: current.dependencyUses,
     retiring,
+    ...(current.continuation === undefined ? {} : { continuation: current.continuation }),
   };
+  if (withoutRevision.continuation !== undefined && !restoring) {
+    const ownership = verifyContinuationOwnership({ ...withoutRevision, revision: ZERO_SHA256 });
+    if (!ownership.ok) return ownership;
+  }
+  const selectedArtifacts = migrationArtifactSelection({ ...withoutRevision, revision: ZERO_SHA256 });
+  if (!selectedArtifacts.ok) return selectedArtifacts;
+  if (!validation.pendingAllowed && (changes.migration !== undefined || withoutRevision.migration?.artifacts.some((source) => source.owner === null)) &&
+      (validation.stage === "tdd" || validation.stage === "codegen" || validation.stage === "final")) {
+    const closed = migrationArtifactClosure({ ...withoutRevision, revision: ZERO_SHA256 }, "design");
+    if (!closed.ok) return closed;
+  }
   const revision = hashSnapshot(withoutRevision);
   if (!revision.ok) return revision;
   return success({
@@ -2630,6 +3726,25 @@ function validEvidenceChecks(
     kind: Specs.EvidenceCheck["kind"],
     predicate: (check: Specs.EvidenceCheck) => boolean,
   ): boolean => evidence.checks.some((check) => check.kind === kind && predicate(check));
+
+  const selectedOrigins = new Set(working.semantic.continuation?.resolutions.map((item) => item.originId) ?? []);
+  const pending = working.semantic.continuation?.origins.find((item) => !selectedOrigins.has(item.id));
+  if (pending !== undefined) return failure("CONFIRMATION_REQUIRED", `Pending origin ${pending.id} (${pending.file}) requires an explicit continuation decision before promotion.`, {
+    file: pending.file, chunk: pending.root, field: "working.semantic.continuation",
+  });
+  for (const resolution of working.semantic.continuation?.resolutions ?? []) {
+    // VerifiedEvidenceSnapshot is the internal producer's verified handoff.
+    // sourceFingerprint remains the complete Sources manifest fingerprint;
+    // Generation/Lifecycle verify its exact SelectedRetirementSource entry,
+    // current absent receipt and actual target before handing it off.
+    const checks = evidence.checks.filter((check) => check.kind === "retirement"
+      && check.subjects.length === 1 && check.subjects[0] === resolution.retirement.tddRoot
+      && check.targets.length === 1 && check.targets[0] === resolution.retirement.target
+      && check.status === "valid" && check.recordFingerprint !== null);
+    if (checks.length !== 1) return failure("CONFIRMATION_REQUIRED", `Selected retirement ${resolution.originId} requires one current source-bound retirement check for ${resolution.retirement.tddRoot} -> ${resolution.retirement.target}.`, {
+      chunk: resolution.retirement.tddRoot, field: "evidence.checks",
+    });
+  }
 
   const reviewedBoundaries = new Set<Protocol.ChunkId>();
   for (const edge of working.semantic.edges) {
@@ -2826,92 +3941,8 @@ function verifyPromotionMigration(
     }
   }
 
-  const sourceArtifacts = uniqueMap(
-    migration.artifacts,
-    (item) => item.path,
-    "working.semantic.migration.artifacts",
-  );
-  if (!sourceArtifacts.ok) return sourceArtifacts;
-  const artifactDispositions = uniqueMap(
-    migration.dispositions.artifacts,
-    (item) => item.source_path,
-    "working.semantic.migration.dispositions.artifacts",
-  );
-  if (!artifactDispositions.ok) return artifactDispositions;
-  const artifactStates = uniqueMap(
-    migration.artifactStates,
-    (item) => item.sourcePath,
-    "working.semantic.migration.artifactStates",
-  );
-  if (!artifactStates.ok) return artifactStates;
-  if (
-    artifactDispositions.data.size !== sourceArtifacts.data.size ||
-    artifactStates.data.size !== sourceArtifacts.data.size
-  ) {
-    return failure("MIGRATION_INCOMPLETE", "Every migration source artifact requires one disposition and one verified state.", {
-      field: "working.semantic.migration.artifacts",
-    });
-  }
-  for (const [path, source] of sourceArtifacts.data) {
-    const disposition = artifactDispositions.data.get(path);
-    const state = artifactStates.data.get(path);
-    if (
-      disposition === undefined ||
-      state === undefined ||
-      disposition.before_sha256 !== source.sha256 ||
-      state.beforeSha256 !== source.sha256 ||
-      state.action !== disposition.action ||
-      state.targetTddRoot !== disposition.target_tdd_root ||
-      state.status !== "verified"
-    ) {
-      return failure("MIGRATION_STALE", `Migration artifact ${path} is missing exact verified source-bound state.`, {
-        field: "working.semantic.migration.artifactStates",
-      });
-    }
-    if (disposition.action === "retire") {
-      if (source.owner === null || disposition.target_tdd_root !== null) {
-        return failure("MIGRATION_INCOMPLETE", `Retired migration artifact ${path} lacks its real old owner or has an active target.`, {
-          field: "working.semantic.migration.dispositions.artifacts",
-        });
-      }
-      const owner = source.owner;
-      const obligation = working.semantic.retiring.some((slice) =>
-        slice.roots.includes(owner)
-        && slice.artifacts.some((binding) => binding.owner === owner && binding.target === path)
-        && slice.obligations.some((item) => item.owner === owner && item.target === path));
-      if (!obligation) {
-        return failure("MIGRATION_INCOMPLETE", `Retired migration artifact ${path} lacks source binding and obligation evidence.`, {
-          chunk: owner,
-          field: "working.semantic.retiring",
-        });
-      }
-    } else {
-      if (disposition.target_tdd_root === null) {
-        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} ${disposition.action} lacks a target owner.`, {
-          field: "working.semantic.migration.dispositions.artifacts",
-        });
-      }
-      const target = active.get(disposition.target_tdd_root);
-      const binding = working.semantic.artifacts.find((item) => item.owner === disposition.target_tdd_root);
-      if (target === undefined || target.layer !== "tdd" || target.role !== "root" || binding === undefined) {
-        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} target is not one active bound TDD root.`, {
-          chunk: disposition.target_tdd_root,
-          field: "working.semantic.artifacts",
-        });
-      }
-      if (disposition.action === "reuse" && binding.target !== path) {
-        return failure("MIGRATION_INCOMPLETE", `Reused migration artifact ${path} changed its target path.`, {
-          chunk: disposition.target_tdd_root,
-          field: "working.semantic.artifacts",
-        });
-      }
-      if (state.currentSha256 === null) {
-        return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} has no verified current bytes.`, {
-          field: "working.semantic.migration.artifactStates.currentSha256",
-        });
-      }
-    }
-  }
+  const artifactClosure = migrationArtifactClosure(working.semantic, "verified");
+  if (!artifactClosure.ok) return artifactClosure;
 
   const sourceAuxiliary = uniqueMap(
     migration.auxiliaryFiles,
@@ -2954,6 +3985,8 @@ function baselineProjection(
     source: { ...chunk.source, version: baselineVersion },
   }));
   const withoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    // Current continuation choices belong to the working version only. The
+    // immutable archive can carry forward without activating an old selection.
     profile: "spec-evolution/1",
     project: baseline.semantic.project,
     version: baselineVersion,
@@ -3186,12 +4219,95 @@ function allRestoreIdentities(
     ...checkpoint.chunks,
     ...(current.migration?.sourceChunks ?? []),
     ...(checkpoint.migration?.sourceChunks ?? []),
+    ...continuationSourceChunks(current),
+    ...continuationSourceChunks(checkpoint),
   ]) {
     const existing = result.get(chunk.id);
     if (existing === undefined) result.set(chunk.id, chunk.layer);
     else if (existing !== chunk.layer) result.set(chunk.id, null);
   }
   return result;
+}
+
+function continuationSourceChunks(snapshot: Specs.Snapshot): Specs.Chunk[] {
+  const result = new Map<string, Specs.Chunk>();
+  for (const origin of snapshot.continuation?.origins ?? []) {
+    const slice = snapshot.retiring.find((item) => item.id === origin.sourceSliceId);
+    for (const chunk of slice?.chunks ?? []) if (chunk.file === origin.file) result.set(chunk.id, chunk);
+  }
+  return [...result.values()];
+}
+
+function restoreDocumentHeaders(
+  current: Specs.Snapshot,
+  checkpoint: Specs.Snapshot,
+  selected: Set<Protocol.ChunkId>,
+  full: boolean,
+): Map<Protocol.SpecFile, Specs.DocumentSnapshot | undefined> {
+  const result = new Map<Protocol.SpecFile, Specs.DocumentSnapshot | undefined>();
+  for (const file of sortedUnique([...current.documents, ...checkpoint.documents].map((item) => item.file))) {
+    const ids = [...current.chunks, ...checkpoint.chunks].filter((item) => item.file === file).map((item) => item.id);
+    if (full || (ids.length > 0 && ids.every((id) => selected.has(id)))) result.set(file, checkpoint.documents.find((item) => item.file === file));
+  }
+  return result;
+}
+
+function mergeRestoreContinuation(input: {
+  current: Specs.Snapshot;
+  checkpoint: Specs.Snapshot;
+  candidate: Specs.Snapshot;
+  selected: Set<Protocol.ChunkId>;
+  full: boolean;
+  reason: string;
+}): Protocol.Result<Specs.Snapshot> {
+  let retiring = [...input.current.retiring];
+  for (const slice of input.checkpoint.retiring) {
+    const appended = appendRetiringSlice(retiring, slice); if (!appended.ok) return appended;
+    retiring = appended.data;
+  }
+  const inScope = (snapshot: Specs.Snapshot, origin: Specs.ContinuationOrigin): Protocol.Result<boolean> => {
+    const chunks = snapshot.retiring.find((item) => item.id === origin.sourceSliceId)?.chunks.filter((item) => item.file === origin.file) ?? [];
+    const selected = input.full || chunks.some((chunk) => input.selected.has(chunk.id));
+    if (selected && !chunks.every((chunk) => input.selected.has(chunk.id))) return failure("REVERT_PRECHECK_FAILED", `Restore scope must explicitly include the complete origin file ${origin.file}.`, {
+      file: origin.file, chunk: origin.root, field: "plan.scope.chunks",
+    });
+    return success(selected);
+  };
+  const origins: Specs.ContinuationOrigin[] = [];
+  const resolutions: Specs.ContinuationResolution[] = [];
+  for (const [snapshot, useSelected] of [[input.current, false], [input.checkpoint, true]] as const) {
+    for (const origin of snapshot.continuation?.origins ?? []) {
+      const selected = inScope(snapshot, origin); if (!selected.ok) return selected;
+      if (selected.data !== useSelected) continue;
+      if (origins.some((item) => item.id === origin.id)) return failure("REVERT_PRECHECK_FAILED", `Restore origin ${origin.id} is duplicated across scoped sources.`, { field: "candidate.continuation" });
+      origins.push(origin);
+      const resolution = snapshot.continuation?.resolutions.find((item) => item.originId === origin.id);
+      if (resolution !== undefined) resolutions.push(resolution);
+    }
+  }
+  // Preserve changed current source bytes in an obligation-free audit archive.
+  // Restoration itself never approves a fresh code/test deletion.
+  const seeds = new Set(input.current.chunks.filter((chunk) => input.selected.has(chunk.id)
+    && !input.candidate.chunks.some((candidate) => candidate.id === chunk.id && deepEqual(candidate, chunk))).map((chunk) => chunk.id));
+  const audit = buildRetiringSlice({ source: {
+    revision: input.current.revision, chunks: input.current.chunks, documents: input.current.documents,
+    edges: input.current.edges, artifacts: input.current.artifacts, testCoverage: input.current.testCoverage,
+    interfaceExports: input.current.interfaceExports, dependencyUses: input.current.dependencyUses,
+  }, seeds, reasons: new Map([...seeds].map((id) => [id, input.reason])), obligations: [] });
+  if (!audit.ok) return audit;
+  const appended = appendRetiringSlice(retiring, audit.data); if (!appended.ok) return appended;
+  const { continuation: _old, revision: _revision, ...body } = input.candidate;
+  const continuation = origins.length > 0 || resolutions.length > 0
+    || (input.full && input.checkpoint.continuation !== undefined)
+    ? { protocol: "spec-continuation/1" as const, origins: origins.sort((a, b) => compareText(a.id, b.id)), resolutions: resolutions.sort((a, b) => compareText(a.originId, b.originId)) }
+    : undefined;
+  const withoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    ...body, retiring: appended.data,
+    ...(continuation === undefined ? {} : { continuation }),
+  };
+  const ownership = verifyContinuationOwnership({ ...withoutRevision, revision: ZERO_SHA256 }); if (!ownership.ok) return ownership;
+  const revision = hashSnapshot(withoutRevision);
+  return revision.ok ? success({ ...withoutRevision, revision: revision.data }) : revision;
 }
 
 function restoreSelection(
@@ -3260,6 +4376,10 @@ function ensureRestoreChangesInScope(
   selected: Set<Protocol.ChunkId>,
   full: boolean,
 ): Protocol.Result<null> {
+  if (changes.continuation !== undefined) {
+    const origin = current.continuation?.origins.find((item) => item.id === changes.continuation!.originId);
+    if (origin === undefined || !selected.has(origin.root)) return failure("REVERT_PRECHECK_FAILED", "Restore continuation decision is outside the explicit origin scope.", { field: "plan.changes.continuation" });
+  }
   const requireSelected = (id: Protocol.ChunkId, field: string): Protocol.Result<null> =>
     selected.has(id)
       ? success(null)
@@ -3402,7 +4522,12 @@ function restoreDocumentsExact(input: {
   full: boolean;
 }): Protocol.Result<null> {
   if (input.full) {
-    return deepEqual(input.candidate.documents, input.checkpoint.documents)
+    // Documents form a file-keyed set in the schema's canonical projection;
+    // each document's original raw bytes and ordered ranges remain exact.
+    return deepEqual(
+      [...input.candidate.documents].sort((left, right) => compareText(left.file, right.file)),
+      [...input.checkpoint.documents].sort((left, right) => compareText(left.file, right.file)),
+    )
       ? success(null)
       : failure("REVERT_PRECHECK_FAILED", "Full restore documents do not exactly match the checkpoint bytes and placement.", {
           field: "candidate.documents",
@@ -3614,6 +4739,10 @@ function verifyRestoreCandidate(input: {
       });
     }
   }
+  for (const slice of input.checkpoint.retiring) {
+    const candidateSlice = input.candidate.retiring.find((item) => item.id === slice.id);
+    if (candidateSlice === undefined || !deepEqual(candidateSlice, slice)) return failure("REVERT_PRECHECK_FAILED", `Restore cannot discard or rewrite checkpoint retiring evidence ${slice.id}.`, { field: "candidate.retiring" });
+  }
   return success(null);
 }
 
@@ -3695,8 +4824,18 @@ export function proposeSpecRestore(input: {
     plan.data.changes,
     validation.data,
     plan.data.reason,
+    true,
+    restoreDocumentHeaders(current.data.semantic, checkpoint.data.semantic, selection.data.selected, selection.data.full),
   );
   if (!candidate.ok) return candidate;
+  const merged = mergeRestoreContinuation({
+    current: current.data.semantic, checkpoint: checkpoint.data.semantic, candidate: candidate.data.snapshot,
+    selected: selection.data.selected, full: selection.data.full, reason: plan.data.reason,
+  });
+  if (!merged.ok) return merged;
+  candidate.data.snapshot = merged.data;
+  const provenance = verifyContinuationHistory({ ...current.data, semantic: merged.data });
+  if (!provenance.ok) return provenance;
   const precheck = verifyRestoreCandidate({
     current: current.data.semantic,
     checkpoint: checkpoint.data.semantic,

@@ -5,10 +5,11 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse, stringify } from "yaml";
 import * as publicApi from "../src/index.js";
 import type * as T from "../src/index.js";
+import { initProject as initializeLegacyFixture } from "../src/init/init-manager.js";
 
 // Every business call in this file enters through the public package surface.
 // Raw fixture edits below are deliberate corruptions/historical data, never a
@@ -17,8 +18,8 @@ const { createCoreApi, dispatch } = publicApi;
 const originalCwd = process.cwd();
 const temporaryRoot = path.resolve(os.tmpdir());
 const owned = new Set<string>();
-const packageEntry = createRequire(import.meta.url).resolve("ait-core");
-const packageUrl = pathToFileURL(packageEntry).href;
+function packageEntry(): string { return createRequire(import.meta.url).resolve("ait-core"); }
+function packageUrl(): string { return pathToFileURL(packageEntry()).href; }
 const VERSION = "v1.0";
 const PRD = "[PRD]-public_api";
 const FSD = "[FSD]-public_api";
@@ -26,24 +27,40 @@ const CHILD = "[FSD]-public_api-child";
 const TDD = "[TDD]-public_api";
 const TARGET = "src/generated.ts";
 const digest = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
+const environmentKeys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
+const originalEnvironment = new Map(environmentKeys.map((key) => [key, process.env[key]]));
+let fixtureHome: string | undefined;
+function isolateEnvironment(): void {
+  if (fixtureHome !== undefined) return;
+  fixtureHome = fs.mkdtempSync(path.join(temporaryRoot, "ait-public-api-home-")); owned.add(fixtureHome);
+  fs.writeFileSync(path.join(fixtureHome, "gitconfig"), "[user]\n\tname = API Test\n\temail = api@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n", "utf8");
+  for (const key of environmentKeys) delete process.env[key];
+  Object.assign(process.env, { HOME: fixtureHome, USERPROFILE: fixtureHome, XDG_CONFIG_HOME: path.join(fixtureHome, "xdg"),
+    GIT_CONFIG_GLOBAL: path.join(fixtureHome, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(fixtureHome, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
+    GIT_AUTHOR_NAME: "API Test", GIT_AUTHOR_EMAIL: "api@example.invalid", GIT_COMMITTER_NAME: "API Test", GIT_COMMITTER_EMAIL: "api@example.invalid" });
+}
 
 function directory(): string {
+  isolateEnvironment();
   const result = fs.mkdtempSync(path.join(temporaryRoot, "ait-public-api-"));
   owned.add(path.resolve(result));
   return result;
 }
 
-afterEach(() => {
+afterEach((context) => {
   process.chdir(originalCwd);
+  for (const [key, value] of originalEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   for (const root of owned) {
     const relative = path.relative(temporaryRoot, root);
     if (!relative || relative.startsWith("..") || path.isAbsolute(relative)
         || !path.basename(root).startsWith("ait-public-api-")) {
       throw new Error(`Unsafe fixture cleanup: ${root}`);
     }
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (context.task.result?.state === "fail") console.error(JSON.stringify({ publicApiFixture: root, retained: true }));
+    else fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   owned.clear();
+  fixtureHome = undefined;
 });
 
 function noAdvice(value: unknown): void {
@@ -65,7 +82,12 @@ function error(result: T.ApiResult<object>, code?: string): void {
   noAdvice(result);
   expect(result.ok, JSON.stringify(result)).toBe(false);
   if (result.ok) throw new Error("Expected an error envelope");
-  expect(Object.keys(result).sort()).toEqual(["code", "error", "ok"]);
+  expect(Object.keys(result).sort()).toEqual(result.details === undefined ? ["code", "error", "ok"] : ["code", "details", "error", "ok"]);
+  if (result.code === "TRANSPORT_RESULT_UNKNOWN") expect(result).not.toHaveProperty("details");
+  if (result.details !== undefined) {
+    expect(Object.keys(result.details).sort()).toEqual(["effect", "issues", "retryable"]);
+    expect(["none", "rolled_back", "partial"]).toContain(result.details.effect);
+  }
   expect(result.error.length).toBeGreaterThan(0);
   expect(result.code.length).toBeGreaterThan(0);
   if (code !== undefined) expect(result.code).toBe(code);
@@ -113,8 +135,11 @@ async function unchanged(cwd: string, work: () => Promise<void>): Promise<void> 
 interface Fixture { cwd: string; core: T.CoreApi }
 async function fixture(options?: T.CoreApiOptions): Promise<Fixture> {
   const cwd = directory();
+  // Explicit historical compatibility fixture: the retained legacy owner
+  // creates the genuine old baseline. Current public methods then exercise
+  // legacy behavior; this never passes for a new-profile lifecycle.
+  initializeLegacyFixture(cwd, { name: "seed" });
   const core = client(cwd, options);
-  ok(await core.project.init({ name: "seed" }));
   return { cwd, core };
 }
 
@@ -143,14 +168,15 @@ const tddContent = [
   "实现 export const generated = '雪 🧪 é';，只写目标文件。", "完整规格结束标记。",
 ].join("\n");
 
-async function writeDocument(core: T.CoreApi, layer: "prd" | "fsd" | "tdd", input: T.DocumentInput): Promise<void> {
+async function writeDocument(core: T.CoreApi, layer: "prd" | "fsd" | "tdd", input: T.LegacyDocumentInput): Promise<void> {
   const { content, ...intent } = input;
-  const discussion = ok(await core[layer].create(intent));
+  const discussion = ok(await (layer === "prd" ? core.prd.create(intent) : core[layer].create(intent)));
   expect(discussion.mode).toBe("discussion-context");
   if (discussion.mode !== "discussion-context") throw new Error("Expected discussion context");
   expect(discussion.background).toBeTypeOf("string");
   expect(discussion.context_token.length).toBeGreaterThan(0);
-  expect(ok(await core[layer].create({ ...intent, content: content ?? "", contextToken: discussion.context_token })).mode).toBe("written");
+  const submitted = { ...intent, content: content ?? "", contextToken: discussion.context_token };
+  expect(ok(await (layer === "prd" ? core.prd.create(submitted) : core[layer].create(submitted))).mode).toBe("written");
 }
 
 async function specification(core: T.CoreApi, recursive = false): Promise<void> {
@@ -193,62 +219,82 @@ async function cli(cwd: string, argv: string[]): Promise<T.CliDispatchResult> {
   try { return await dispatch(argv); } finally { process.chdir(previous); }
 }
 
-function command(cwd: string, args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+function command(cwd: string, args: string[], timeoutMs = 90_000, environment: NodeJS.ProcessEnv = process.env): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, GIT_AUTHOR_NAME: "API Test", GIT_AUTHOR_EMAIL: "api@example.invalid",
+      env: { ...environment, GIT_AUTHOR_NAME: "API Test", GIT_AUTHOR_EMAIL: "api@example.invalid",
         GIT_COMMITTER_NAME: "API Test", GIT_COMMITTER_EMAIL: "api@example.invalid" } });
     let stdout = "";
     let stderr = "";
-    const timeout = setTimeout(() => { child.kill(); reject(new Error(`Node fixture timed out\n${stderr}`)); }, 90_000);
+    let timedOut = false;
+    let failure: Error | undefined;
+    const timeout = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
     child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => { stdout += chunk; });
     child.stderr.on("data", (chunk: string) => { stderr += chunk; });
-    child.on("error", (failure) => { clearTimeout(timeout); reject(failure); });
-    child.on("close", (status) => { clearTimeout(timeout); resolve({ status, stdout, stderr }); });
+    const onError = (error: Error): void => { failure = error; };
+    child.once("error", onError);
+    // close is also emitted after a spawn error and after both pipes drain.
+    child.once("close", (status) => {
+      clearTimeout(timeout); child.removeListener("error", onError);
+      if (timedOut) reject(new Error(`Node fixture timed out after ${timeoutMs}ms\n${stderr}`));
+      else if (failure !== undefined) reject(failure);
+      else resolve({ status, stdout, stderr });
+    });
   });
 }
 
-async function node(cwd: string, source: string): Promise<unknown> {
+async function node(cwd: string, source: string, timeoutMs = 90_000, environment: NodeJS.ProcessEnv = process.env): Promise<unknown> {
   const script = path.join(cwd, `driver-${createHash("sha256").update(source).digest("hex").slice(0, 12)}.mjs`);
   fs.writeFileSync(script, [
     'import assert from "node:assert/strict";', 'import fs from "node:fs";', 'import path from "node:path";',
-    'import { createHash } from "node:crypto";', `const entry = ${JSON.stringify(packageUrl)};`,
+    'import { createHash } from "node:crypto";', `const entry = ${JSON.stringify(packageUrl())};`,
     source,
   ].join("\n"));
-  const result = await command(cwd, [script]);
+  const result = await command(cwd, [script], timeoutMs, environment);
   expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0);
   expect(result.stderr).toBe("");
   // Extra library/progress/subprocess output makes this parse fail.
   return JSON.parse(result.stdout) as unknown;
 }
 
-describe("named public API", () => {
+describe("legacy compatibility and stable public contracts", () => {
   it("exports only the two runtime entries and retains precise public types", () => {
     expect(Object.keys(publicApi).sort()).toEqual(["createCoreApi", "dispatch"]);
     const core = client(directory());
     expectTypeOf(core).toEqualTypeOf<T.CoreApi>();
     expectTypeOf(core.project.documentVersion).returns.toEqualTypeOf<T.R<T.DocumentVersionResult>>();
     expectTypeOf(core.project.init).returns.toEqualTypeOf<T.R<T.InitResponse>>();
+    expectTypeOf(core.project.clone).returns.toEqualTypeOf<T.R<T.CloneResult>>();
+    expectTypeOf(core.project.getRepositories).returns.toEqualTypeOf<T.R<T.RepositoriesResult>>();
+    expectTypeOf(core.project.setRepositories).returns.toEqualTypeOf<T.R<T.RepositoriesResult>>();
     expectTypeOf(core.version.create).returns.toEqualTypeOf<T.R<T.VersionCreateResult>>();
     expectTypeOf(core.version.commit).returns.toEqualTypeOf<T.R<T.VersionCommitResult>>();
     expectTypeOf(core.version.status).returns.toEqualTypeOf<T.R<T.VersionStatus>>();
     expectTypeOf(core.version.confirm).returns.toEqualTypeOf<T.R<T.VersionConfirmResult>>();
     expectTypeOf(core.version.merge).returns.toEqualTypeOf<T.R<T.VersionMergeResult>>();
-    expectTypeOf(core.version.revert).returns.toEqualTypeOf<T.R<T.VersionRevertResult>>();
+    const executeRevert: (input: T.VersionRevertInput & { preview?: false }) => T.R<T.VersionRevertResult> = core.version.revert;
+    expectTypeOf(executeRevert).returns.toEqualTypeOf<T.R<T.VersionRevertResult>>();
     expectTypeOf(core.version.backfillTags).returns.toEqualTypeOf<T.R<T.BackfillTagsResult>>();
     expectTypeOf(core.version.list).returns.toEqualTypeOf<T.R<T.VersionListResult>>();
-    expectTypeOf(core.version.inspect).returns.toEqualTypeOf<T.R<T.VersionInspection>>();
+    const inspectVersion: (input: T.InspectVersionInput) => T.R<T.VersionInspection & T.EvolutionInspection> = core.version.inspect;
+    expectTypeOf(inspectVersion).returns.toEqualTypeOf<T.R<T.VersionInspection & T.EvolutionInspection>>();
     for (const layer of [core.prd, core.fsd, core.tdd]) {
       expectTypeOf(layer.create).returns.toEqualTypeOf<T.R<T.DocumentResult>>();
-      expectTypeOf(layer.confirm).returns.toEqualTypeOf<T.R<T.LayerConfirmResult>>();
       expectTypeOf(layer.revert).returns.toEqualTypeOf<T.R<T.LayerRevertResult>>();
     }
+    expectTypeOf(core.prd.confirm).returns.toEqualTypeOf<T.R<T.LayerConfirmResult>>();
+    expectTypeOf(core.tdd.confirm).returns.toEqualTypeOf<T.R<T.LayerConfirmResult>>();
+    const confirmFsd: (input?: { reviewContext?: false; review?: T.InterfaceReviewSubmission }) => T.R<T.LayerConfirmResult> = core.fsd.confirm;
+    expectTypeOf(confirmFsd).returns.toEqualTypeOf<T.R<T.LayerConfirmResult>>();
     expectTypeOf(core.fsd.decompose).returns.toEqualTypeOf<T.R<T.DecomposeResult>>();
     expectTypeOf(core.graph.query).returns.toEqualTypeOf<T.R<T.DepsResult>>();
     expectTypeOf(core.graph.impact).returns.toEqualTypeOf<T.R<T.ImpactResult>>();
     expectTypeOf(core.graph.sync).returns.toEqualTypeOf<T.R<T.SpecGraph>>();
-    expectTypeOf(core.graph.export).returns.toEqualTypeOf<T.R<T.SpecGraph>>();
+    const exportCurrent: (input?: T.GraphExportInput & { includePendingOrigins?: false }) => T.R<T.SpecGraph> = core.graph.export;
+    const exportSelected: (input: T.GraphExportInput) => T.R<T.GraphExportResult> = core.graph.export;
+    expectTypeOf(exportCurrent).returns.toEqualTypeOf<T.R<T.SpecGraph>>();
+    expectTypeOf(exportSelected).returns.toEqualTypeOf<T.R<T.GraphExportResult>>();
     expectTypeOf(core.graph.validateNewModel).returns.toEqualTypeOf<T.R<T.ValidationReport>>();
     expectTypeOf(core.search.query).returns.toEqualTypeOf<T.R<T.SearchResult>>();
     expectTypeOf(core.search.baselineSummary).returns.toEqualTypeOf<T.R<T.BaselineSummary>>();
@@ -262,16 +308,31 @@ describe("named public API", () => {
     expectTypeOf(core.acceptance.run).returns.toEqualTypeOf<T.R<T.AcceptanceResult>>();
     expectTypeOf(core.publish.push).returns.toEqualTypeOf<T.R<T.PushReport>>();
     expectTypeOf(core.session.get).returns.toEqualTypeOf<T.R<T.SessionContext>>();
-    expectTypeOf(core.generation.registerReceipt).returns.toEqualTypeOf<T.R<T.GenerationReceipt>>();
+    const writeReceipt: (input: T.GenerationReceiptInput & { artifactAction?: never }) => T.R<T.GenerationReceipt> = core.generation.registerReceipt;
+    expectTypeOf(writeReceipt).returns.toEqualTypeOf<T.R<T.GenerationReceipt>>();
     expectTypeOf(core.generation.verifyReceipts).returns.toEqualTypeOf<T.R<T.GenerationVerification>>();
     expectTypeOf(core.generation.status).returns.toEqualTypeOf<T.R<T.GenerationStatus>>();
     expectTypeOf(core.governance.getPolicy).returns.toEqualTypeOf<T.R<T.EffectiveGovernancePolicy>>();
     expectTypeOf(core.guard.evaluate).returns.toEqualTypeOf<T.ApiResult<T.GuardDecision>>();
     // Compile-only consumers also lock overload narrowing and forbidden inputs.
     const compileOnly = (): void => {
+      expectTypeOf(core.graph.export()).toEqualTypeOf<T.R<T.SpecGraph>>();
+      expectTypeOf(core.graph.export({ version: VERSION, includePendingOrigins: false })).toEqualTypeOf<T.R<T.SpecGraph>>();
+      expectTypeOf(core.graph.export({ version: VERSION, includePendingOrigins: true })).toEqualTypeOf<T.R<T.GraphExportResult>>();
+      const dynamic: T.GraphExportInput = { includePendingOrigins: Math.random() > 0.5 };
+      expectTypeOf(core.graph.export(dynamic)).toEqualTypeOf<T.R<T.GraphExportResult>>();
       expectTypeOf(core.delivery.prepare({ tddRootId: TDD })).toEqualTypeOf<T.R<T.MemoryDelivery>>();
       expectTypeOf(core.delivery.prepare({ tddRootId: TDD, output: "memory" })).toEqualTypeOf<T.R<T.MemoryDelivery>>();
       expectTypeOf(core.delivery.prepare({ tddRootId: TDD, output: "file" })).toEqualTypeOf<T.R<T.DeliveryPointer>>();
+      expectTypeOf(core.version.inspect({ version: VERSION })).toEqualTypeOf<T.R<T.VersionInspection & T.EvolutionInspection>>();
+      // @ts-expect-error Inspection has no recovery lookup overload.
+      core.version.inspect({ version: VERSION, recoveryId: "retired" });
+      // @ts-expect-error Final confirmation has no public mutation identity.
+      core.version.confirm({ version: VERSION, mutationId: "retired" });
+      // @ts-expect-error Layer rework does not select a checkpoint.
+      core.tdd.revert({ checkpoint: "retired" });
+      expectTypeOf(core.fsd.confirm({ reviewContext: true })).toEqualTypeOf<T.R<T.InterfaceReviewContext>>();
+      expectTypeOf(core.generation.registerReceipt({ generationToken: "opaque", artifactAction: "delete" })).toEqualTypeOf<T.R<T.DeletionReceipt>>();
       // @ts-expect-error cwd is captured, never supplied as an option.
       createCoreApi({ cwd: "/another-project" });
       // @ts-expect-error Cancellation is not a public protocol.
@@ -292,6 +353,14 @@ describe("named public API", () => {
       core.generation.issueToken({});
       // @ts-expect-error Memory delivery does not require a second read API.
       core.delivery.read({});
+      // @ts-expect-error Origin resolution belongs only to an apply with originId.
+      core.fsd.create({ id: FSD, evolution: { protocol: "spec-evolution/1", kind: "analyze", originId: "po-source", originResolution: { action: "retain" } } });
+      // @ts-expect-error Origin apply cannot omit its resolution.
+      core.tdd.create({ id: TDD, contextToken: "opaque", evolution: { protocol: "spec-evolution/1", kind: "apply", originId: "po-source", decisions: [], graph: {} as T.GraphChanges } });
+      // @ts-expect-error PRD cannot select a lower-layer origin.
+      core.prd.create({ id: PRD, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: "original", originId: "po-source" } });
+      // @ts-expect-error Graph-only flags cannot alter state input.
+      core.state.get({ version: VERSION, includePendingOrigins: true });
     };
     expect(compileOnly).toBeTypeOf("function");
   });
@@ -347,7 +416,8 @@ describe("named public API", () => {
     process.chdir(second);
     const before = snapshot(first);
     expect(ok(await core.project.documentVersion())).toEqual({ version: "unversioned" });
-    expect(ok(await core.project.init({ check: true, refreshWrapper: true }))).toMatchObject({ ok: false });
+    error(await core.project.init({ check: true, refreshWrapper: true }), "USAGE_ERROR");
+    expect(ok(await core.project.init({ check: true }))).toMatchObject({ ok: false });
     expect(snapshot(first)).toEqual(before);
     const guarded = core.guard.evaluate({ toolName: "write", input: { path: "project-docs/.meta/config.yaml" } });
     expect(guarded).not.toBeInstanceOf(Promise);
@@ -359,8 +429,8 @@ describe("named public API", () => {
     expect(process.cwd()).toBe(second);
     expect(ok(await core.session.get())).toMatchObject({ project_root: first, active_version: null, phase: null });
     error(await core.state.get(), "NO_VERSION");
-    expect(ok(await core.index.rebuild()).chunks.length).toBeGreaterThan(0);
-    expect(ok(await core.graph.sync()).specs.length).toBeGreaterThan(0);
+    expect(ok(await core.index.rebuild()).chunks.length).toBe(0);
+    expect(ok(await core.graph.sync()).specs.length).toBe(0);
   }, 30_000);
 
   it("validates every grouped method at runtime and rejects cancellation before writes", async () => {
@@ -381,6 +451,30 @@ describe("named public API", () => {
         error(await invoke(input), "USAGE_ERROR");
       }
       error(await f.core.search.query({ query: "[", regexp: true }), "USAGE_ERROR");
+      const exportGraph = f.core.graph.export as (input: unknown) => T.R<object>;
+      for (const input of [{ includePendingOrigins: "true" }, { includePendingOrigins: null }, { includePendingOrigins: true, unknownFlag: true }]) {
+        error(await exportGraph(input), "USAGE_ERROR");
+      }
+      const lower = f.core.fsd.create as (input: unknown) => T.R<object>;
+      const original = "po-" + "a".repeat(64), changes = { nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+        tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } };
+      const analyze = { protocol: "spec-evolution/1", kind: "analyze", originId: original };
+      const apply = { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: changes };
+      for (const evolution of [{ ...analyze, originResolution: { action: "retain" } }, { ...analyze, unsupported: true },
+        { ...apply, originId: original }, { ...apply, originResolution: { action: "delete" } },
+        { ...apply, originId: original, originResolution: { action: "retain", unsupported: true } }]) {
+        error(await lower({ id: FSD, ...(evolution.kind === "apply" ? { contextToken: "opaque" } : {}), evolution }), "USAGE_ERROR");
+      }
+      for (const [method, input] of [
+        [f.core.version.inspect, { version: VERSION, recoveryId: "retired" }],
+        [f.core.version.confirm, { version: VERSION, mutationId: "retired" }],
+        [f.core.version.merge, { version: VERSION, mutationId: "retired" }],
+        [f.core.tdd.revert, { checkpoint: "retired" }],
+        [f.core.fsd.create, { id: FSD, contextToken: "opaque", evolution: { ...apply, mutationId: "retired" } }],
+        [f.core.acceptance.set, { command: "never executed", plan: { protocol: "spec-evolution/1", version: VERSION, mutationId: "retired", runs: [] } }],
+      ] as const) error(await (method as (input: unknown) => T.R<object>)(input), "USAGE_ERROR");
+      const createPrd = f.core.prd.create as (input: unknown) => T.R<object>;
+      error(await createPrd({ id: PRD, evolution: { ...analyze, userRequest: "PRD cannot select lower source" } }), "USAGE_ERROR");
       error(await cli(f.cwd, ["search", "[", "--regexp"]), "USAGE_ERROR");
       const create = createCoreApi as (input: unknown) => T.CoreApi;
       for (const input of [{ signal: null }, { cancel: true }, { cwd: f.cwd }, { onProgress: true }]) {
@@ -389,8 +483,8 @@ describe("named public API", () => {
     });
   }, 60_000);
 
-  it("completes a Node-only workflow with full memory delivery, real generation, receipts and readable history", async () => {
-    const cwd = directory();
+  it("completes a legacy-compatible Node-only workflow with full memory delivery, real generation, receipts and readable history", async () => {
+    const { cwd } = await fixture();
     const result = await node(cwd, `
       const { createCoreApi } = await import(entry);
       const core = createCoreApi();
@@ -586,7 +680,7 @@ describe("named public API", () => {
       }
       const argvResult = await cli(cwd, ["baseline-summary", "--scope", "prd", "--format", "json"]);
       expect(ok(argvResult)).toEqual(ok(await core.search.baselineSummary({ scope: "prd" })));
-      const bin = path.join(path.dirname(packageEntry), "bin.js");
+      const bin = path.join(path.dirname(packageEntry()), "bin.js");
       for (const argv of [[], ["--scope", "all"], ["--format", "yaml"], ["--format", "json"], ["--scope", "prd", "--format", "json"]]) {
         const result = await command(cwd, [bin, "baseline-summary", ...argv]);
         expect(result.status, result.stderr).toBe(0);
@@ -609,7 +703,7 @@ describe("named public API", () => {
     await unchanged(cwd, async () => {
       error(await core.search.baselineSummary(), "INDEX_UNREADABLE");
       error(await core.session.get(), "INDEX_UNREADABLE");
-      const result = await command(cwd, [path.join(path.dirname(packageEntry), "bin.js"), "baseline-summary"]);
+      const result = await command(cwd, [path.join(path.dirname(packageEntry()), "bin.js"), "baseline-summary"]);
       expect(result.status).toBe(1);
       expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, code: "INDEX_UNREADABLE" });
     });
@@ -855,8 +949,11 @@ describe("named public API", () => {
     await unchanged(f.cwd, async () => {
       const inspection = ok(await f.core.version.inspect({ version: VERSION }));
       expect(inspection.confirmation).toEqual({ state: "not_applicable", plan_fingerprint: null, current_fingerprint: null, planned_operations: 0 });
-      expect(inspection.bindings.docs_anchor_resolvable).toBe(true);
-      expect(inspection.bindings.docs_commit).toMatch(/^[0-9a-f]{40,64}$/);
+      expect(inspection.bindings.docs_anchor_resolvable).toBe(null);
+      // The merged document commit contains its version tag as the anchor;
+      // its own commit ID is not written back into that commit's metadata.
+      expect(inspection.bindings.docs_ref).toBe(VERSION);
+      expect(inspection.bindings.docs_commit).toBe(null);
       expect(ok(await f.core.version.list()).versions[0]).toMatchObject({ version: VERSION, phase: "merged", merged: true });
     });
     const saved = ok(await f.core.state.save({ version: VERSION, format: "json" }));
@@ -882,7 +979,9 @@ describe("named public API", () => {
     }));
     await unchanged(cwd, async () => {
       const policy = ok(await core.governance.getPolicy());
-      expect(Object.keys(policy).sort()).toEqual(["artifact_scopes", "derives_residue", "generation_receipts", "target_file_existence"]);
+      expect(Object.keys(policy).sort()).toEqual(["artifact_scopes", "capabilities", "derives_residue", "generation_receipts", "migration", "target_file_existence"]);
+      expect(policy.capabilities).toMatchObject({ spec_evolution: 1, legacy_migration: 1, package_version: "0.4.3" });
+      expect(policy.migration).toMatchObject({ source_profile: "legacy-v019", target_profile: "spec-evolution/1" });
       expect(policy.generation_receipts.enforcement).toBe("block");
       expect(policy.artifact_scopes[0]).toMatchObject({ prefix: "tests", exempt_paths: ["tests/a.ts", "tests/z.ts"],
         exempt_test_splits: ["[FSD]-a:TEST", "[FSD]-z:TEST"] });
@@ -900,7 +999,7 @@ describe("named public API", () => {
     await unchanged(cwd, async () => {
       const inspection = ok(await core.version.inspect({ version: VERSION }));
       expect(inspection.bindings).toMatchObject({ docs_commit: missingAnchor, code_result: missingAnchor,
-        docs_anchor_resolvable: false, host_anchor_resolvable: false });
+        docs_anchor_resolvable: null, host_anchor_resolvable: null });
       expect(inspection.recovery).toEqual({ state: "recorded", phase: "recovery_pending", diagnostic: "人工恢复所需事实" });
       expect(ok(await core.generation.status({ version: VERSION })).items).toEqual([]);
     });
@@ -1005,11 +1104,428 @@ describe("named public API", () => {
       const core = createCoreApi();
       const first = await core.project.init({ name: "test" });
       const second = await core.project.init({ name: "test" });
-      assert.deepEqual(first, { ok: false, code: "WORKER_START_TEST", error: "startup unavailable" });
-      assert.deepEqual(second, { ok: false, code: "INTERNAL_ERROR", error: "startup failed without a code" });
+      assert.deepEqual(first, { ok: false, code: "WORKER_START_TEST", error: "startup unavailable", details: {effect:'none',retryable:false,issues:[]} });
+      assert.deepEqual(second, { ok: false, code: "INTERNAL_ERROR", error: "startup failed without a code", details: {effect:'none',retryable:false,issues:[]} });
       assert.equal(attempts, 2);
       assert.equal(fs.existsSync("project-docs"), false);
       process.stdout.write(JSON.stringify({ attempts }));
     `)).toEqual({ attempts: 2 });
   }, 30_000);
+
+  it("transports a normal asynchronous credential callback and its progress without blocking the host", async () => {
+    expect(await node(directory(), `
+      const { default: threads } = await import("node:worker_threads");
+      const { syncBuiltinESMExports } = await import("node:module");
+      const { EventEmitter } = await import("node:events");
+      const OriginalWorker = threads.Worker, calls = [], events = [];
+      const request = { url: "https://example.invalid/specs.git", operation: "read", reason: "missing", username: "selected", attempt: 1, canStore: true };
+      // This worker substitute checks the callback transport, not cloning.
+      threads.Worker = class extends EventEmitter {
+        constructor(url, options) {
+          super(); this.operation = options.workerData; calls.push(this.operation);
+          queueMicrotask(() => {
+            this.progress("started");
+            this.emit("message", { kind: "credential", requestId: "credential-1", request });
+          });
+        }
+        progress(status) { this.emit("message", { kind: "progress", event: {
+          operation: this.operation.operation, operationId: this.operation.operationId, stage: "git", status,
+        } }); }
+        postMessage(message) {
+          assert.deepEqual(message, { kind: "credential-response", requestId: "credential-1", response: { username: "selected", password: "fixture-secret" } });
+          this.progress("completed");
+          this.emit("message", { kind: "result", result: { ok: true, data: { credentialDelivered: true } } });
+        }
+        terminate() { return Promise.resolve(0); }
+      };
+      syncBuiltinESMExports();
+      let ticks = 0, callbacks = 0;
+      const timer = setInterval(() => { ticks++; }, 5);
+      try {
+        const { createCoreApi } = await import(entry);
+        const core = createCoreApi({ gitUsername: "selected", onProgress(event) { events.push(event); },
+          async onCredential(actual) {
+            callbacks++; assert.deepEqual(actual, request);
+            await new Promise(resolve => setTimeout(resolve, 40));
+            return { username: "selected", password: "fixture-secret" };
+          } });
+        assert.deepEqual(await core.project.clone({ docsUrl: request.url }), { ok: true, data: { credentialDelivered: true } });
+        assert.equal(callbacks, 1); assert.ok(ticks > 0); assert.equal(calls.length, 1);
+        assert.equal(calls[0].credentialEnabled, true); assert.equal(calls[0].gitUsername, "selected");
+        assert.deepEqual(events.map(event => [event.operation, event.stage, event.status]), [
+          ["project.clone", "git", "started"], ["project.clone", "git", "completed"],
+        ]);
+        assert.equal(events[0].operationId, events[1].operationId);
+        assert.equal(JSON.stringify({ calls, events }).includes("fixture-secret"), false);
+        process.stdout.write(JSON.stringify({ callbacks, progress: events.length, hostResponsive: ticks > 0 }));
+      } finally { clearInterval(timer); threads.Worker = OriginalWorker; syncBuiltinESMExports(); }
+    `)).toEqual({ callbacks: 1, progress: 2, hostResponsive: true });
+  }, 30_000);
+});
+
+describe("quality_api_tests", () => {
+  it("keeps isolated fixture identities and rejects unknown factory options before filesystem or worker effects", () => {
+    const cwd = directory(), before = snapshot(cwd), core = client(cwd);
+    expect(Object.values(core).reduce((count, group) => count + Object.keys(group).length, 0)).toBe(47);
+    expect(() => Reflect.apply(createCoreApi, undefined, [{ cancel: true }])).toThrowError(expect.objectContaining({ code: "USAGE_ERROR" }));
+    expect(() => Reflect.apply(createCoreApi, undefined, [{ root: cwd }])).toThrowError(expect.objectContaining({ code: "USAGE_ERROR" }));
+    expect(snapshot(cwd)).toEqual(before);
+    expect(path.resolve(process.env.HOME!)).toBe(fixtureHome);
+    expect(fs.existsSync(path.join(cwd, "project-docs"))).toBe(false);
+  });
+});
+
+describe("module_api_api_tests", () => {
+  it("composes the real new-profile public contract, worker, complete decisions, TEST artifacts and layered final merge", async () => {
+    const cwd = directory(), control = directory(), traceFile = path.join(control, "lifecycle-trace.jsonl");
+    const environment = { ...process.env };
+    let expectedWindowsShell: string | null = null;
+    if (process.platform === "win32") {
+      const entries = Object.entries(environment), systemRoot = entries.find(([key]) => key.toUpperCase() === "SYSTEMROOT")?.[1] ?? "C:\\Windows";
+      expectedWindowsShell = entries.find(([key]) => key.toUpperCase() === "COMSPEC")?.[1] ?? path.win32.join(systemRoot, "System32", "cmd.exe");
+      expect(path.win32.isAbsolute(expectedWindowsShell)).toBe(true); expect(fs.statSync(expectedWindowsShell).isFile()).toBe(true);
+      for (const key of Object.keys(environment)) if (["COMSPEC", "SYSTEMROOT"].includes(key.toUpperCase())) delete environment[key];
+      environment.COMSPEC = expectedWindowsShell; environment.SYSTEMROOT = systemRoot;
+    }
+    // Timing evidence stays outside the governed project and both output pipes.
+    const actual = await node(cwd, `const traceFile=${JSON.stringify(traceFile)},expectedWindowsShell=${JSON.stringify(expectedWindowsShell)};\n` + String.raw`
+const {createCoreApi}=await import(entry);
+if(process.platform==='win32'){assert.deepEqual(Object.keys(process.env).filter(key=>key.toUpperCase()==='COMSPEC'),['COMSPEC']);assert.equal(process.env.COMSPEC,expectedWindowsShell);assert.deepEqual(Object.keys(process.env).filter(key=>key.toUpperCase()==='SYSTEMROOT'),['SYSTEMROOT']);}
+const trace=record=>fs.appendFileSync(traceFile,JSON.stringify({at:new Date().toISOString(),...record})+'\n');
+const raw=createCoreApi({onProgress:event=>trace({kind:'progress',...event})});
+const core=Object.fromEntries(Object.entries(raw).map(([group,methods])=>[group,Object.fromEntries(Object.entries(methods).map(([method,call])=>[method,async(...args)=>{
+  const started=performance.now(),operation=group+'.'+method;trace({kind:'call',operation,status:'started'});
+  try{const result=await call(...args);trace({kind:'call',operation,status:result.ok?'completed':'failed',elapsedMs:performance.now()-started,...(result.ok?{}:{code:result.code})});return result;}
+  catch(error){trace({kind:'call',operation,status:'thrown',elapsedMs:performance.now()-started,code:typeof error?.code==='string'?error.code:null});throw error;}
+}]))]));
+const value=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
+const version='v1.0',request='完整公共接口初建，含文件级单元测试和整个模块的独立验收。';
+const prd='[PRD]-new_api',fsd='[FSD]-new_api',tdd='[TDD]-new_api',tests='[TDD]-new_api_tests';
+const target='src/new_api.mjs',testTarget='tests/new_api.test.mjs',fence=String.fromCharCode(96).repeat(3);
+const file=id=>(id.startsWith('[PRD]')?'prd/':id.startsWith('[FSD]')?'fsd/':'tdd/')+id+'.md';
+const graph=()=>({nodes:{set:[],remove:[]},add:[],remove:[],artifacts:{set:[],remove:[]},tests:{set:[],remove:[]},interfaces:{set:[],remove:[]},uses:{set:[],remove:[]}});
+const chunk=(id,title,text,interfaceText)=>'<!-- @id:'+id+' -->\n## '+title+'\n'+text+'\n'+(interfaceText===undefined?'':'### 对外接口\n'+interfaceText+'\n');
+const node=(id,layer,parent,role)=>({id,file:file(layer==='prd'?prd:layer==='fsd'?fsd:id.split(':')[0]),layer,containing_chunk:parent,role});
+const moduleCoverage=units=>({test_chunk:fsd+':TEST',kind:'module',subjects:[fsd+':engine'],test_tdd_roots:[tests],child_tests:[],unit_targets:units,runs:[{id:'module_new_api',test_tdd_root:tests,scenario_chunk:tests+':TEST'}]});
+const unitCoverage=(id,run)=>({test_chunk:id+':TEST',kind:'unit',subjects:[id],test_tdd_roots:[tests],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:tests,scenario_chunk:null}]});
+async function apply(layer,id,parent,contents,changes,keep=false){
+  const intent={id,...(parent===undefined?{}:{parent})},analyze={protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{})};
+  const context=value(await core[layer].create({...intent,evolution:analyze}));assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);
+  const decisions=context.evolution.required_decisions.map(item=>({id:item.id,action:'keep',reason:'复核当前完整影响后保留',before_hash:item.before_hash}));
+  let after=null;if(!keep)for(const item of contents){decisions.push({id:item.id,action:'add',reason:'声明缺少的实际模块/需求或测试',content:item.content,placement:{file:file(id),after_chunk:after}});after=item.id;}
+  const applied=value(await core[layer].create({...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...(layer==='prd'?{userRequest:request}:{}),decisions,graph:changes}}));assert.equal(applied.mode,'written');return applied;
+}
+const initialized=value(await core.project.init({name:'new_api'}));assert.equal(initialized.project_model,'spec-evolution/1');assert.equal(initialized.specification_state,'empty');assert.equal(initialized.chunks,0);
+const policy=value(await core.governance.getPolicy());assert.equal(policy.capabilities.spec_evolution,1);value(await core.version.create({version}));
+let changes=graph();changes.nodes.set=[node(prd,'prd',null,'root'),node(prd+':generate','prd',prd,'responsibility')];
+await apply('prd',prd,undefined,[{id:prd,content:chunk(prd,'公共产品规划','保持一份PRD、模块TEST与逐文件交付的完整边界。')},{id:prd+':generate',content:chunk(prd+':generate','完整公共消费','**用户故事:** 作为开发者，我希望使用完整公共接口生成和验证文件，以便持续迭代。\n#### 验收标准\n1. WHEN 提交完整设计 THEN 系统 SHALL 提供可校验交付和真实逐项验收。')}],changes);value(await core.prd.confirm());
+changes=graph();changes.nodes.set=[node(fsd,'fsd',null,'root'),node(fsd+':engine','fsd',fsd,'responsibility'),node(fsd+':TEST','fsd',fsd,'test')];changes.add=[{src:prd,dst:fsd,rel:'derives'},{src:prd+':generate',dst:fsd+':engine',rel:'derives'}];
+await apply('fsd',fsd,prd,[{id:fsd,content:chunk(fsd,'可复用模块','提供问候和完整模块验收。','')},{id:fsd+':engine',content:chunk(fsd+':engine','问候接口','name必填字符串，无默认；返回字符串问候；非法输入USAGE_ERROR，关闭状态PHASE_NOT_OPEN，依赖不可用SERVICE_UNAVAILABLE。','export function greet(name: string): string;')},{id:fsd+':TEST',content:chunk(fsd+':TEST','模块独立TEST','实际验收本模块，单元通过不代替模块通过。','')}],changes);
+const review=value(await core.fsd.confirm({reviewContext:true}));const submission={protocol:'interface-review/1',mutationId:'public-new-review',requestFingerprint:review.request_fingerprint,reviewer:{kind:'model',identity:'public-module-consumer'},items:review.targets.map(target=>{const source=review.sources.find(item=>item.chunk_id===target.target_chunk);assert.ok(source);const line=source.content.split('\n').findIndex(text=>text.includes('export function'))+1;assert.ok(line>0);const anchor={sourceId:source.source_id,startLine:line,endLine:line};return {targetChunk:target.target_chunk,sourceFingerprint:target.source_fingerprint,checks:target.criteria.map(criterion=>({criterion,verdict:'supported',rationale:'实际字符串输入、结果、拒绝、顺序与依赖失败处理界限逐项明确。',anchors:[anchor]})),scenarios:target.required_scenario_kinds.map((kind,index)=>({id:kind+'_'+index,kind,api:'greet',inputJson:JSON.stringify(kind==='invalid_input'?42:kind==='state_boundary'?'closed':kind==='failure_recovery'?'unavailable':'Ada'),expectedResultJson:JSON.stringify(kind==='success'||kind==='compatibility'?'Hello, Ada!':{settled:'rejected',error:{code:kind==='invalid_input'?'USAGE_ERROR':kind==='state_boundary'?'PHASE_NOT_OPEN':'SERVICE_UNAVAILABLE'}}),continuation:'读取结果；依赖失败时报告原因，条件满足后发起新调用。',basis:[anchor]}))};})};value(await core.fsd.confirm({review:submission}));
+changes=graph();changes.nodes.set=[node(tests,'tdd',null,'root'),node(tests+':TEST','tdd',tests,'test')];changes.add=[{src:fsd+':TEST',dst:tests,rel:'details'}];changes.artifacts.set=[{tdd_root:tests,target_file:testTarget}];changes.tests.set=[moduleCoverage([]),unitCoverage(tests,'quality_new_api')];
+await apply('tdd',tests,fsd+':TEST',[{id:tests,content:chunk(tests,'独立测试制品',fence+'yaml\ntarget_file: '+testTarget+'\n'+fence+'\nNode标准testrunner实际断言模块成功、输入拒绝和依赖失败。')},{id:tests+':TEST',content:chunk(tests+':TEST','测试文件质量','1. 执行 node --test tests/new_api.test.mjs，必须收集并运行 actual module and unit cases 真实用例，不使用 only、skip 或 todo。\n2. 用例必须导入 src/new_api.mjs 的真实 greet，断言 greet("Ada") 等于 "Hello, Ada!"。\n3. 同一真实用例逐项断言 greet(42)、greet("closed")、greet("unavailable") 分别抛出 USAGE_ERROR、PHASE_NOT_OPEN、SERVICE_UNAVAILABLE。\n4. 所有断言成功时 Node 测试进程退出码为 0；任一断言失败时必须退出非 0，不能吞掉失败或直接伪报通过。')}],changes);
+changes=graph();changes.nodes.set=[node(tdd,'tdd',null,'root'),node(tdd+':TEST','tdd',tdd,'test')];changes.add=[{src:fsd+':engine',dst:tdd,rel:'details'}];changes.artifacts.set=[{tdd_root:tdd,target_file:target}];changes.tests.set=[unitCoverage(tdd,'unit_new_api'),moduleCoverage([tdd+':TEST'])];
+await apply('tdd',tdd,fsd+':engine',[{id:tdd,content:chunk(tdd,'单文件实现',fence+'yaml\ntarget_file: '+target+'\n'+fence+'\n导出greet；完整规格结束标记：雪 🧪 é。')},{id:tdd+':TEST',content:chunk(tdd+':TEST','文件单元TEST','1. tests/new_api.test.mjs 调用真实 greet("Ada")，断言返回精确字符串 "Hello, Ada!"。\n2. 调用 greet(42)，断言同步抛出 code 为 USAGE_ERROR 的异常。\n3. 调用 greet("closed")，断言同步抛出 code 为 PHASE_NOT_OPEN 的异常。\n4. 调用 greet("unavailable")，断言同步抛出 code 为 SERVICE_UNAVAILABLE 的异常；四项均通过后独立 Node 测试进程才能退出 0。')}],changes);
+await apply('tdd',tests,fsd+':TEST',[],graph(),true);value(await core.tdd.confirm());
+const records=[];for(const id of [tdd,tests]){const delivery=value(await core.delivery.prepare({tddRootId:id,version}));assert.equal(Buffer.byteLength(delivery.content),delivery.bytes);assert.equal(createHash('sha256').update(delivery.content).digest('hex'),delivery.sha256);assert.equal(Object.hasOwn(delivery,'bundle_path'),false);assert.ok(delivery.content.includes(prd));
+  const bytes=id===tdd?'export function greet(name){if(typeof name!=="string")throw Object.assign(new TypeError("name"),{code:"USAGE_ERROR"});if(name==="closed")throw Object.assign(Error("closed"),{code:"PHASE_NOT_OPEN"});if(name==="unavailable")throw Object.assign(Error("pending"),{code:"SERVICE_UNAVAILABLE"});return "Hello, "+name+"!";}\n':'import test from "node:test";import assert from "node:assert/strict";import {greet} from "../src/new_api.mjs";test("actual module and unit cases",()=>{assert.equal(greet("Ada"),"Hello, Ada!");assert.throws(()=>greet(42),{code:"USAGE_ERROR"});assert.throws(()=>greet("closed"),{code:"PHASE_NOT_OPEN"});assert.throws(()=>greet("unavailable"),{code:"SERVICE_UNAVAILABLE"});});\n';
+  fs.mkdirSync(path.dirname(delivery.target_file),{recursive:true});fs.writeFileSync(delivery.target_file,bytes);const receipt=value(await core.generation.registerReceipt({generationToken:delivery.generation_token}));assert.equal(receipt.artifact_sha256,createHash('sha256').update(bytes).digest('hex'));records.push({root:id,receipt});}
+assert.deepEqual(value(await core.generation.verifyReceipts({version})).findings,[]);
+const inspection=value(await core.version.inspect({version}));assert.ok(inspection.acceptance.required_runs.length>=3);const runs=inspection.acceptance.required_runs.map(run=>({id:run.id,testChunkId:run.test_chunk,command:'"'+process.execPath+'" --test "'+testTarget+'"',timeoutMs:20000,after:[]}));
+value(await core.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}}));
+if(process.platform==='win32'){const saved=JSON.parse(fs.readFileSync(path.join('project-docs','.meta','acceptance',version,'plan.local.json'),'utf8'));assert.equal(saved.plan.runs.length,runs.length);for(const run of saved.plan.runs){assert.equal(path.win32.isAbsolute(run.command.executable),true);assert.equal(run.command.executable.toLowerCase(),path.win32.normalize(expectedWindowsShell).toLowerCase());assert.deepEqual(run.command.args,['/d','/s','/c',runs.find(item=>item.id===run.id).command]);assert.equal(fs.statSync(run.command.executable).isFile(),true);}}
+const checked=value(await core.acceptance.run());assert.equal(checked.ran,true,JSON.stringify(checked));assert.equal(checked.passed,true,JSON.stringify(checked));assert.equal(checked.layered.complete,true,JSON.stringify(checked));assert.equal(checked.layered.uncovered_runs.length,0);
+const confirmed=value(await core.version.confirm({version}));assert.equal(confirmed.passed,true);assert.equal(confirmed.acceptance.ran,false);assert.equal(confirmed.acceptance.passed,true);
+assert.equal(value(await core.version.inspect({version})).confirmation.state,'valid');
+const merged=value(await core.version.merge({version}));assert.equal(merged.version,version);
+const history=value(await core.version.list());assert.equal(history.versions.length,1);assert.equal(history.versions[0].merged,true);assert.equal(value(await core.session.get()).active_version,null);
+// Continue from the genuine merged baseline. No completed metadata, source
+// graph or origin is handcrafted: the real PRD change must isolate old files.
+const next='v1.1',nextRequest='调整既有公共需求并逐文件承接原模块，不新增一套平行需求。';
+value(await core.version.create({version:next}));
+const prdDiscussion=value(await core.prd.create({id:prd,evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest:nextRequest}}));
+assert.ok(prdDiscussion.background.includes('完整公共消费'));assert.ok(prdDiscussion.evolution.sources.some(source=>source.projection==='document'&&source.file===file(prd)));
+changes=graph();changes.remove=[{src:prd,dst:fsd,rel:'derives'},{src:prd+':generate',dst:fsd+':engine',rel:'derives'}];
+const prdDecisions=prdDiscussion.evolution.required_decisions.map(item=>item.id===prd+':generate'
+  ?{id:item.id,action:'modify',reason:'修改已有需求而不是派发新需求',before_hash:item.before_hash,content:chunk(item.id,'连续演进公共消费','**用户故事:** 作为开发者，我希望沿原模块处理修改，以便保持可追溯的持续演进。\n#### 验收标准\n1. WHEN 原来源退出当前图 THEN 系统 SHALL 显式要求逐文件承接而不假新建。')}
+  :{id:item.id,action:'keep',reason:'完整分析后保留产品规划',before_hash:item.before_hash});
+const isolated=value(await core.prd.create({id:prd,contextToken:prdDiscussion.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:nextRequest,decisions:prdDecisions,graph:changes}}));
+assert.ok(isolated.evolution.pending_origins.length>=3);assert.ok(!isolated.evolution.staged_deletions.includes(tdd));
+const plainGraph=value(await core.graph.export({version:next})),falseGraph=value(await core.graph.export({version:next,includePendingOrigins:false}));
+assert.equal(Object.hasOwn(plainGraph,'pending_origins'),false);assert.equal(Object.hasOwn(falseGraph,'origin_edges'),false);assert.deepEqual(plainGraph,falseGraph);
+const originalGraph=value(await core.graph.export({version:next,includePendingOrigins:true}));assert.deepEqual(originalGraph.specs,plainGraph.specs);assert.deepEqual(originalGraph.edges,plainGraph.edges);
+assert.equal(originalGraph.pending_origins.length,isolated.evolution.pending_origins.length);assert.ok(originalGraph.origin_edges.length>0);
+const fsdOrigin=originalGraph.pending_origins.find(origin=>origin.root_id===fsd),tddOrigin=originalGraph.pending_origins.find(origin=>origin.root_id===tdd);
+assert.ok(fsdOrigin&&tddOrigin);assert.equal(fsdOrigin.status,'pending-origin');assert.equal(tddOrigin.artifact.target_file,target);
+assert.ok(fsdOrigin.chunks.some(chunk=>chunk.id===fsd+':TEST'));assert.match(fsdOrigin.document_sha256,/^[a-f0-9]{64}$/);
+for(const edge of originalGraph.origin_edges){assert.ok(originalGraph.pending_origins.some(origin=>origin.id===edge.origin_id));assert.ok(['derives','decomposes','details','depends_on'].includes(edge.rel));}
+const onlyOld=value(await core.graph.query({target:tdd,version:next,includePendingOrigins:true,rels:[]}));assert.equal(onlyOld.found,false);assert.deepEqual(onlyOld.edges,[]);assert.deepEqual(onlyOld.origin_edges,[]);assert.ok(onlyOld.pending_origins.some(origin=>origin.id===tddOrigin.id));
+const incomingOld=value(await core.graph.query({target:tdd,version:next,includePendingOrigins:true,direction:'in',rels:['details']}));assert.equal(incomingOld.found,false);assert.ok(incomingOld.origin_edges.length>0);assert.ok(incomingOld.origin_edges.every(edge=>edge.dst===tdd&&edge.rel==='details'));
+const blocked=value(await core.generation.status({version:next,tddRootId:tdd}));assert.deepEqual(blocked.items,[]);assert.deepEqual(blocked.retirements,[]);assert.deepEqual(blocked.pending_origin_targets,[{origin_id:tddOrigin.id,tdd_root:tdd,target_file:target,status:'blocked-pending-origin'}]);
+for(const action of [undefined,'delete']){const denied=await core.delivery.prepare({version:next,tddRootId:tdd,...(action===undefined?{}:{artifactAction:action})});assert.equal(denied.ok,false);assert.equal(Object.hasOwn(denied,'generation_token'),false);}
+const status=value(await core.version.status({version:next}));assert.ok(status.pending_origins.some(origin=>origin.id===fsdOrigin.id));value(await core.prd.confirm());
+const noSource=await core.fsd.create({id:fsd,parent:prd,evolution:{protocol:'spec-evolution/1',kind:'analyze'}});assert.equal(noSource.ok,false);assert.equal(noSource.code,'SOURCE_MISSING');
+const intent={id:fsd,parent:prd,file:file(fsd)},originDiscussion=value(await core.fsd.create({...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',originId:fsdOrigin.id}}));
+const wrongLayer=await core.fsd.create({...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',originId:tddOrigin.id}});assert.equal(wrongLayer.ok,false);assert.ok(['USAGE_ERROR','SOURCE_INVALID'].includes(wrongLayer.code));
+assert.deepEqual(originDiscussion.evolution.required_decisions.map(item=>item.id).sort(),fsdOrigin.chunks.map(item=>item.id).sort());
+const oldSources=originDiscussion.evolution.sources.filter(source=>source.continuation?.origin_id===fsdOrigin.id);assert.ok(oldSources.length>0);assert.ok(oldSources.every(source=>source.view==='before'&&source.continuation.status==='pending-origin'));
+assert.ok(oldSources.some(source=>source.projection==='document'&&source.file===file(fsd)&&source.hash===fsdOrigin.document_sha256));
+assert.ok(originDiscussion.evolution.sources.some(source=>source.view==='current'&&source.file===file(prd)&&source.content.includes('连续演进公共消费')));
+changes=graph();changes.nodes.set=[node(fsd,'fsd',null,'root'),node(fsd+':engine','fsd',fsd,'responsibility'),node(fsd+':TEST','fsd',fsd,'test')];changes.add=[{src:prd,dst:fsd,rel:'derives'},{src:prd+':generate',dst:fsd+':engine',rel:'derives'}];
+const retainedRequest={...intent,contextToken:originDiscussion.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',originId:fsdOrigin.id,originResolution:{action:'retain'},decisions:originDiscussion.evolution.required_decisions.map(item=>({id:item.id,action:'keep',reason:'完整原文件逐块承接',before_hash:item.before_hash})),graph:changes}};
+const retained=value(await core.fsd.create(retainedRequest));assert.ok(!retained.evolution.pending_origins.some(origin=>origin.id===fsdOrigin.id));assert.ok(retained.evolution.pending_origins.some(origin=>origin.id===tddOrigin.id));
+const later=value(await core.fsd.create({...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze'}}));value(await core.fsd.create({...intent,contextToken:later.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',decisions:later.evolution.required_decisions.map(item=>({id:item.id,action:'keep',reason:'复核当前来源后仍完整保留当前模块',before_hash:item.before_hash})),graph:graph()}}));
+const preview=value(await core.version.revert({version:next,preview:true}));assert.equal(preview.preview,true);assert.equal(preview.scope.kind,'version');
+assert.equal(value(await core.version.revert({version:next,confirm:true})).reverted,true);assert.deepEqual(value(await core.version.list()).versions.map(item=>item.version),[version]);
+process.stdout.write(JSON.stringify({profile:'spec-evolution/1',merged:true,artifacts:records.length,requiredRuns:checked.layered.required_runs.length}));
+`, 480_000, environment);
+    expect(actual).toEqual({ profile: "spec-evolution/1", merged: true, artifacts: 2, requiredRuns: 3 });
+  }, 510_000);
+});
+
+// Explicit historical negative input, not a manufactured successful lifecycle.
+// No current-profile marker, new Plan, receipt or confirmed state is created.
+function legacyDiagnosticFixture(phase?: string, working = false): string {
+  const cwd = directory(), meta = path.join(cwd, "project-docs/.meta");
+  for (const relative of ["project-docs/docs/prd", "project-docs/docs/fsd", "project-docs/docs/tdd", "project-docs/.meta/versions"]) {
+    fs.mkdirSync(path.join(cwd, relative), { recursive: true });
+  }
+  fs.writeFileSync(path.join(meta, "chunks-index.yaml"), JSON.stringify({ version: 1, scope: "global", updated: null, chunks: [] }));
+  fs.writeFileSync(path.join(meta, "specgraph.yaml"), JSON.stringify({ version: 1, updated: null, specs: [], edges: [] }));
+  if (phase !== undefined) {
+    fs.writeFileSync(path.join(meta, "versions", VERSION + ".yaml"), JSON.stringify({
+      version: VERSION, created_at: "2026-01-01T00:00:00+00:00", merged_at: null, owner: "system", changes: [],
+      dependencies: {}, snapshot: null, phase, title: null, prd_locked: phase === "prd-confirm", impl_locked: phase === "tdd-confirm",
+      docs_commit: null, code_base: null, code_result: null, confirmed_plan: null, revert_anchor: null, recovery_journal: null, historical_anchor_repairs: [],
+    }));
+    const chunks = working ? [{ id: PRD, file: "prd/" + PRD, heading: "Historical root", level: 2, action: "add", state: "working",
+      commit_id: null, overrides: null, amends: null, insert_after: null, base_hash: null, source_req: null, discussion_usage: null,
+      summary: null, metadata: {} }] : [];
+    fs.writeFileSync(path.join(meta, "chunks-index-" + VERSION + ".yaml"), JSON.stringify({ version: 1, scope: "version", version_name: VERSION,
+      based_on_hash: null, status: "developing", chunks, commits: [], stats: {} }));
+    if (working) {
+      const file = path.join(cwd, "project-docs/versions", VERSION, "prd", PRD + ".md");
+      fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `<!-- @id:${PRD} -->\n## Historical root\nOriginal root contract.\n`);
+    }
+  }
+  return cwd;
+}
+
+function diagnosticNativeImage(root: string): unknown[] {
+  const result: unknown[] = [];
+  const visit = (file: string): void => {
+    const stat = fs.lstatSync(file, { bigint: true }); expect(stat.isSymbolicLink(), file).toBe(false);
+    result.push([path.relative(root, file).replaceAll("\\", "/"), stat.isDirectory() ? "directory" : "file",
+      stat.mode.toString(), stat.mtimeNs.toString(), stat.dev.toString(), stat.ino.toString(), stat.isFile() ? digest(fs.readFileSync(file)) : null]);
+    if (stat.isDirectory()) for (const name of fs.readdirSync(file).sort()) visit(path.join(file, name));
+    else expect(stat.isFile(), file).toBe(true);
+  };
+  visit(root); return result;
+}
+
+describe("quality_api_tests | legacy pure diagnostic boundaries", () => {
+  it("preserves twelve real public preflight errors and zero-effect details through workers and dispatch", async () => {
+    type Row = { name: string; cwd: string; code: string; message: string[]; argv: string[]; call(core: T.CoreApi): T.R<object> };
+    const active = legacyDiagnosticFixture("tdd-confirm"), phase = legacyDiagnosticFixture("prd-confirm");
+    const emptyCommit = legacyDiagnosticFixture("tdd-confirm"), brokenIndex = legacyDiagnosticFixture(), brokenConfig = legacyDiagnosticFixture();
+    const indexFile = path.join(brokenIndex, "project-docs/.meta/chunks-index.yaml"), localFile = path.join(brokenConfig, "project-docs/.meta/config.local.yaml");
+    fs.writeFileSync(indexFile, "chunks: [\n"); fs.writeFileSync(localFile, "acceptanceCommand: [\n");
+    const rows: Row[] = [
+      { name: "existing active version", cwd: active, code: "ACTIVE_VERSION_EXISTS", message: [VERSION, "v2.0"], argv: ["version", "create", "v2.0"], call: (core) => core.version.create({ version: "v2.0" }) },
+      { name: "empty direct commit", cwd: emptyCommit, code: "COMMIT_EMPTY", message: [VERSION, "working,staged"], argv: ["version", "commit", VERSION], call: (core) => core.version.commit({ version: VERSION }) },
+      ...(["prd", "fsd", "tdd"] as const).flatMap((layer): Row[] => (["confirm", "revert"] as const).map((method) => ({
+        name: layer + " " + method, cwd: layer === "prd" && method === "revert" ? active : phase,
+        code: layer.toUpperCase() + "_LAYER_NOT_OPEN", message: [method + " 前置失败", "当前相位", "期望"],
+        argv: [layer, method], call: (core: T.CoreApi) => core[layer][method](),
+      }))),
+      { name: "rebuild corrupt previous index", cwd: brokenIndex, code: "INDEX_UNREADABLE", message: [indexFile], argv: ["reindex"], call: (core) => core.index.rebuild() },
+      { name: "sync corrupt baseline index", cwd: brokenIndex, code: "INDEX_UNREADABLE", message: [indexFile], argv: ["specgraph", "sync"], call: (core) => core.graph.sync() },
+      { name: "set corrupt local configuration", cwd: brokenConfig, code: "CONFIG_UNREADABLE", message: [localFile, "本地层"], argv: ["acceptance", "set", "not executed"], call: (core) => core.acceptance.set({ command: "not executed" }) },
+      { name: "run corrupt local configuration", cwd: brokenConfig, code: "CONFIG_UNREADABLE", message: [localFile, "本地层"], argv: ["acceptance", "run"], call: (core) => core.acceptance.run() },
+    ];
+    expect(rows).toHaveLength(12);
+    const roots = [...new Set(rows.map((row) => row.cwd))], before = roots.map((root) => diagnosticNativeImage(root)), homeBefore = diagnosticNativeImage(fixtureHome!);
+    for (const row of rows) {
+      const core = client(row.cwd), result = await row.call(core);
+      error(result, row.code);
+      expect(result, row.name).toMatchObject({ ok: false, details: { effect: "none", retryable: false, issues: [] } });
+      if (result.ok) throw new Error(row.name + " accepted a deliberately invalid historical request");
+      for (const value of row.message) expect(result.error, row.name).toContain(value);
+      const dispatched = await cli(row.cwd, row.argv); error(dispatched, row.code); expect(dispatched, row.name).toEqual(result);
+      expect(roots.map((root) => diagnosticNativeImage(root)), row.name).toEqual(before);
+      expect(diagnosticNativeImage(fixtureHome!), row.name).toEqual(homeBefore);
+    }
+  }, 30_000);
+
+
+});
+
+function settledAcceptanceFixture(exitCode: number): { cwd: string; control: string; sentinel: string; nonce: string; metadata: string } {
+  const cwd = legacyDiagnosticFixture("tdd-confirm"), control = directory(), script = path.join(control, "real-acceptance.cjs");
+  const sentinel = path.join(control, "actual-child.jsonl"), nonce = digest(cwd + control + String(exitCode));
+  for (const value of [process.execPath, script]) expect(value).not.toMatch(/["\r\n%]/u);
+  fs.writeFileSync(script, [
+    "const fs=require('node:fs');",
+    `fs.appendFileSync(${JSON.stringify(sentinel)},JSON.stringify({nonce:${JSON.stringify(nonce)},pid:process.pid,cwd:process.cwd(),exitCode:${exitCode}})+'\\n');`,
+    "process.stdout.write('captured acceptance output');process.stderr.write('captured acceptance error');",
+    `process.exit(${exitCode});`,
+  ].join("\n"));
+  fs.writeFileSync(path.join(cwd, "project-docs/.meta/config.local.yaml"), JSON.stringify({ acceptanceCommand: `"${process.execPath}" "${script}"` }));
+  const environment = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+  const discovered = spawnSync("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd, env: environment, encoding: "utf8", windowsHide: true, timeout: 5_000 });
+  expect(discovered.error).toBeUndefined(); expect(discovered.status).toBe(128); expect(discovered.stdout).toBe("");
+  expect(discovered.stderr).toMatch(/not a git repository/i); expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
+  return { cwd, control, sentinel, nonce, metadata: path.join(cwd, "project-docs/.meta/versions", VERSION + ".yaml") };
+}
+
+function actualAcceptanceChild(fixture: ReturnType<typeof settledAcceptanceFixture>, expectedExit: number, expectedCalls = 1): void {
+  const rows = fs.readFileSync(fixture.sentinel, "utf8").split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line));
+  expect(rows).toHaveLength(expectedCalls);
+  for (const row of rows) expect(row).toEqual({ nonce: fixture.nonce, pid: expect.any(Number), cwd: fixture.cwd, exitCode: expectedExit });
+  expect(rows.every((row) => Number.isInteger(row.pid) && row.pid > 0)).toBe(true);
+}
+
+describe("quality_api_tests | settled legacy acceptance rejection", () => {
+  it("executes real acceptance children that write before exit seven and preserves Node and CLI rejection without inventing effects", async () => {
+    const homeBefore = diagnosticNativeImage(fixtureHome ?? (directory(), fixtureHome!));
+    for (const entry of ["node", "bin"] as const) for (const exitCode of [7, 0]) {
+      const f = settledAcceptanceFixture(exitCode), before = snapshot(f.cwd), controlBefore = snapshot(f.control), metaBefore = parse(fs.readFileSync(f.metadata, "utf8"));
+      let result: T.CoreResult, cliStatus: number | undefined;
+      if (entry === "node") result = await client(f.cwd).version.confirm({ version: VERSION });
+      else {
+        const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/src/bin.js");
+        const processResult = await command(f.cwd, [bin, "version", "confirm", VERSION], 20_000);
+        cliStatus = processResult.status ?? -1;
+        const lines = processResult.stdout.split(/\r?\n/u).filter(Boolean); expect(lines).toHaveLength(1);
+        expect(processResult.stdout).not.toContain("captured acceptance"); expect(processResult.stderr).not.toContain("captured acceptance");
+        result = JSON.parse(lines[0]!) as T.CoreResult;
+      }
+      actualAcceptanceChild(f, exitCode);
+      const controlAfter = snapshot(f.control); delete controlAfter["actual-child.jsonl"]; expect(controlAfter).toEqual(controlBefore);
+      if (exitCode === 7) {
+        error(result, "ACCEPTANCE_FAILED");
+        expect(Object.keys(result).sort()).toEqual(["code", "error", "ok"]); expect(result).not.toHaveProperty("details");
+        if (result.ok) throw new Error("Real exit7 must not confirm");
+        expect(result.error).toContain("exit=7"); expect(snapshot(f.cwd)).toEqual(before);
+        expect(parse(fs.readFileSync(f.metadata, "utf8"))).toEqual(metaBefore);
+        if (entry === "bin") expect(cliStatus).toBe(1);
+        // Independent acceptance.run retains its existing business-result
+        // contract; this fifth real execution cannot substitute for confirm.
+        if (entry === "node") {
+          const run = await client(f.cwd).acceptance.run();
+          expect(run).toMatchObject({ ok: true, data: { ran: true, passed: false, exitCode: 7 } });
+          actualAcceptanceChild(f, 7, 2); expect(snapshot(f.cwd)).toEqual(before);
+        }
+      } else {
+        expect(result).toMatchObject({ ok: true, data: { version: VERSION, passed: true, code_result: null, acceptance: { ran: true, passed: true, exitCode: 0 } } });
+        const after = snapshot(f.cwd), relative = path.relative(f.cwd, f.metadata).replaceAll("\\", "/"); delete before[relative]; delete after[relative];
+        expect(after).toEqual(before);
+        const saved = parse(fs.readFileSync(f.metadata, "utf8"));
+        expect(saved).toMatchObject({ version: VERSION, phase: "tdd-confirm", code_result: null,
+          confirmed_plan: { operations: [], input_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/u), conflict_policy: "use-version" } });
+        expect(saved).not.toHaveProperty("recovery_journal");
+        expect(metaBefore.confirmed_plan).toBeNull(); if (entry === "bin") expect(cliStatus).toBe(0);
+      }
+      expect(fs.existsSync(path.join(f.cwd, ".git"))).toBe(false);
+    }
+    expect(diagnosticNativeImage(fixtureHome!)).toEqual(homeBefore);
+  }, 30_000);
+
+
+});
+
+const trackedApiId = "[TDD]-tracked_api", trackedApiParent = "[FSD]-tracked_api:implementation";
+const trackedApiPath = "src/original.bin";
+function trackedApiGraph(): T.GraphChanges {
+  return { nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+    tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } };
+}
+
+// Transport fixtures describe complete public data; they do not establish a
+// migrated project or replace the real lifecycle exercised above.
+function migrationCarrier(bytes: Buffer, encoding: "utf8" | "base64" = "utf8"): T.MigrationArtifactSource {
+  return { path: trackedApiPath, sha256: digest(bytes), byte_length: bytes.length, mode: 0o640, encoding,
+    content: bytes.toString(encoding), host_commit: "1".repeat(40) };
+}
+
+describe("module_api_api_tests | public migration sources and worker transport", () => {
+  it("retains precise source selection and complete public migration carrier types", () => {
+    expectTypeOf<T.EvolutionAnalyze["includeArtifactPaths"]>().toEqualTypeOf<string[] | undefined>();
+    expectTypeOf<T.EvolutionApply["includeArtifactPaths"]>().toEqualTypeOf<string[] | undefined>();
+    expectTypeOf<keyof T.MigrationRequest>().toEqualTypeOf<"protocol" | "baselineFingerprint">();
+    expectTypeOf<Extract<keyof T.VersionCreateInput, "includeArtifactPaths">>().toEqualTypeOf<never>();
+    expectTypeOf<keyof T.MigrationArtifactSource>().toEqualTypeOf<"path" | "sha256" | "byte_length" | "mode" | "encoding" | "content" | "host_commit">();
+    expectTypeOf<T.EvolutionContext["original_request"]>().toEqualTypeOf<string>();
+    expectTypeOf<T.InterfaceReviewSubmission["mutationId"]>().toEqualTypeOf<string>();
+    expectTypeOf<T.CoreApiOptions["onCredential"]>().toEqualTypeOf<T.GitCredentialHandler | undefined>();
+  });
+
+  it("transports selectors and both complete carriers through existing worker and CLI JSON boundaries without fallback", async () => {
+    const cwd = directory();
+    const carriers = [migrationCarrier(Buffer.from("\uFEFF雪\r\n\0END")), migrationCarrier(Buffer.from([0xff, 0x00, 0x80]), "base64")];
+    const actual = await node(cwd, `
+      const { default: threads } = await import("node:worker_threads");
+      const { syncBuiltinESMExports } = await import("node:module");
+      const { EventEmitter } = await import("node:events");
+      const originalWorker = threads.Worker, calls = [], carriers = ${JSON.stringify(carriers)};
+      const known = {ok:false,code:"USAGE_ERROR",error:"Selected migration source is unavailable",details:{effect:"none",retryable:false,issues:[]}};
+      let mode = "known", carrierIndex = 0;
+      // This replacement proves transport/result handling only. Every domain
+      // write returns a refusal; the DTO response is never an apply receipt.
+      threads.Worker = class extends EventEmitter {
+        constructor(url, options) { super(); calls.push(structuredClone(options.workerData)); queueMicrotask(() => {
+          if(mode === "unknown") this.emit("exit",0);
+          else if(mode === "carrier") this.emit("message",{kind:"result",result:{ok:true,data:{carrier:carriers[carrierIndex++]}}});
+          else this.emit("message",{kind:"result",result:known});
+        }); }
+        terminate() { return Promise.resolve(0); }
+      };
+      syncBuiltinESMExports();
+      try {
+        const {createCoreApi,dispatch} = await import(entry), core = createCoreApi();
+        assert.equal(Object.values(core).reduce((n,group)=>n+Object.keys(group).length,0),47);
+        const evolution = {protocol:"spec-evolution/1",kind:"analyze",includeArtifactPaths:[${JSON.stringify(trackedApiPath)}]};
+        const input = {id:${JSON.stringify(trackedApiId)},parent:${JSON.stringify(trackedApiParent)},evolution};
+        assert.deepEqual(await core.tdd.create(input),known); assert.deepEqual(calls.at(-1).input,input);
+        const file=path.resolve("evolution.json"); fs.writeFileSync(file,JSON.stringify(evolution));
+        assert.deepEqual(await dispatch(["tdd","create",input.id,"--parent",input.parent,"--evolution-file",file]),known);
+        assert.deepEqual(calls.at(-1).input,input);
+        const apply={...evolution,kind:"apply",decisions:[],graph:${JSON.stringify(trackedApiGraph())}};
+        const request={...input,evolution:apply,contextToken:"original-token"};
+        assert.deepEqual(await core.tdd.create(request),known); assert.deepEqual(calls.at(-1).input,request);
+        fs.writeFileSync(file,JSON.stringify(apply));
+        assert.deepEqual(await dispatch(["tdd","create",input.id,"--parent",input.parent,"--context-token","original-token","--evolution-file",file]),known);
+        assert.deepEqual(calls.at(-1).input,request);
+        for(const selector of [undefined,[],["src/different.bin"]]){
+          const changed={...apply}; if(selector===undefined)delete changed.includeArtifactPaths; else changed.includeArtifactPaths=selector;
+          assert.deepEqual(await core.tdd.create({...request,evolution:changed}),known);
+          assert.deepEqual(calls.at(-1).input.evolution,changed);
+        }
+        assert.equal(calls.length,7); // A refusal never retries or falls back.
+        const bad=await dispatch(["tdd","create",input.id,"--include-artifact-paths",${JSON.stringify(trackedApiPath)}]);
+        assert.equal(bad.ok,false); assert.equal(bad.code,"USAGE_ERROR"); assert.equal(calls.length,7);
+        mode="carrier";
+        for(const source of carriers){
+          const result=await core.tdd.create(input); assert.equal(result.ok,true);
+          const copy=JSON.parse(JSON.stringify(result.data.carrier)); assert.deepEqual(copy,source);
+          const bytes=Buffer.from(copy.content,copy.encoding); assert.equal(bytes.length,copy.byte_length);
+          assert.equal(createHash("sha256").update(bytes).digest("hex"),copy.sha256);
+        }
+        mode="unknown"; const unknown=await core.tdd.create(input);
+        assert.equal(unknown.ok,false); assert.equal(unknown.code,"TRANSPORT_RESULT_UNKNOWN"); assert.equal(Object.hasOwn(unknown,"details"),false);
+        assert.equal(calls.length,10); assert.equal(fs.existsSync("project-docs"),false);
+        process.stdout.write(JSON.stringify({calls:calls.length,carriers:carrierIndex,refusalStopped:true,unknown:true}));
+      } finally {threads.Worker=originalWorker;syncBuiltinESMExports();}
+    `, 4_000);
+    expect(actual).toEqual({ calls: 10, carriers: 2, refusalStopped: true, unknown: true });
+  });
+
+  it("uses the actual public worker to reject migration selection in a legacy project without writes", async () => {
+    const f = await fixture(), before = snapshot(f.cwd);
+    const result = await f.core.tdd.create({ id: trackedApiId, parent: trackedApiParent,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze", includeArtifactPaths: [trackedApiPath] } });
+    error(result, "USAGE_ERROR");
+    expect(result).toMatchObject({ details: { effect: "none", retryable: false, issues: [] } });
+    expect(snapshot(f.cwd)).toEqual(before);
+  }, 20_000);
 });

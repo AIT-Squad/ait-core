@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { TextDecoder, types as utilTypes } from "node:util";
+import { TextDecoder } from "node:util";
 
 import {
   materializeSources,
@@ -186,7 +186,6 @@ function failure<T>(
       issues,
       retryable: code === "INTERFACE_REVIEW_STALE" || code === "STALE_INPUT",
       effect: "none",
-      recoveryId: null,
     },
   };
 }
@@ -261,47 +260,28 @@ function ownRecord(
   field: string,
   code: Protocol.ErrorCode,
 ): ReviewResult<PlainRecord> {
-  try {
-    if (value === null || typeof value !== "object" || Array.isArray(value) || utilTypes.isProxy(value)) {
-      return failure(code, `${field} must be a plain object.`, [
-        issue(code, `${field} must be a plain object.`, field),
-      ]);
-    }
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) {
-      return failure(code, `${field} must be a plain object.`, [
-        issue(code, `${field} must be a plain object.`, field),
-      ]);
-    }
-    if (Object.getOwnPropertySymbols(value).length !== 0) {
-      return failure(code, `${field} cannot contain symbol fields.`, [
-        issue(code, `${field} cannot contain symbol fields.`, field),
-      ]);
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const allowed = new Set([...required, ...optional]);
-    const result: PlainRecord = Object.create(null) as PlainRecord;
-    for (const [key, descriptor] of Object.entries(descriptors)) {
-      if (!allowed.has(key) || descriptor.enumerable !== true || !("value" in descriptor)) {
-        return failure(code, `${field} contains unexpected or unsafe field ${key}.`, [
-          issue(code, `${field} contains unexpected or unsafe field ${key}.`, `${field}.${key}`),
-        ]);
-      }
-      result[key] = descriptor.value;
-    }
-    for (const key of required) {
-      if (!Object.hasOwn(descriptors, key)) {
-        return failure(code, `${field} is missing required field ${key}.`, [
-          issue(code, `${field} is missing required field ${key}.`, `${field}.${key}`),
-        ]);
-      }
-    }
-    return success(result);
-  } catch {
-    return failure(code, `${field} could not be inspected safely.`, [
-      issue(code, `${field} could not be inspected safely.`, field),
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return failure(code, `${field} must be an object.`, [
+      issue(code, `${field} must be an object.`, field),
     ]);
   }
+  const object = value as PlainRecord;
+  const allowed = new Set([...required, ...optional]);
+  for (const key of Object.keys(object)) {
+    if (!allowed.has(key)) {
+      return failure("USAGE_ERROR", `${field} contains unexpected field ${key}.`, [
+        issue("USAGE_ERROR", `${field} contains unexpected field ${key}.`, `${field}.${key}`),
+      ]);
+    }
+  }
+  for (const key of required) {
+    if (!Object.hasOwn(object, key)) {
+      return failure(code, `${field} is missing required field ${key}.`, [
+        issue(code, `${field} is missing required field ${key}.`, `${field}.${key}`),
+      ]);
+    }
+  }
+  return success(object);
 }
 
 function denseArray(
@@ -309,40 +289,25 @@ function denseArray(
   field: string,
   code: Protocol.ErrorCode,
 ): ReviewResult<unknown[]> {
-  try {
-    if (!Array.isArray(value) || utilTypes.isProxy(value)) {
-      return failure(code, `${field} must be a plain dense array.`, [
-        issue(code, `${field} must be a plain dense array.`, field),
-      ]);
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Object.getOwnPropertySymbols(value).length !== 0) {
-      return failure(code, `${field} cannot contain symbol fields.`, [
-        issue(code, `${field} cannot contain symbol fields.`, field),
-      ]);
-    }
-    const result: unknown[] = [];
-    for (let index = 0; index < value.length; index += 1) {
-      const descriptor = descriptors[String(index)];
-      if (descriptor === undefined || descriptor.enumerable !== true || !("value" in descriptor)) {
-        return failure(code, `${field} must be a plain dense array.`, [
-          issue(code, `${field} must be a plain dense array.`, field),
-        ]);
-      }
-      result.push(descriptor.value);
-    }
-    const allowed = new Set(["length", ...result.map((_, index) => String(index))]);
-    if (Object.keys(descriptors).some((key) => !allowed.has(key))) {
-      return failure(code, `${field} contains unexpected fields.`, [
-        issue(code, `${field} contains unexpected fields.`, field),
-      ]);
-    }
-    return success(result);
-  } catch {
-    return failure(code, `${field} could not be inspected safely.`, [
-      issue(code, `${field} could not be inspected safely.`, field),
+  if (!Array.isArray(value)) {
+    return failure(code, `${field} must be a dense array.`, [
+      issue(code, `${field} must be a dense array.`, field),
     ]);
   }
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) {
+      return failure(code, `${field} must be a dense array.`, [
+        issue(code, `${field} must be a dense array.`, field),
+      ]);
+    }
+  }
+  if (Object.keys(value).some((key) => !/^(?:0|[1-9][0-9]*)$/u.test(key)
+    || Number(key) >= value.length)) {
+    return failure("USAGE_ERROR", `${field} contains unexpected fields.`, [
+      issue("USAGE_ERROR", `${field} contains unexpected fields.`, field),
+    ]);
+  }
+  return success(value);
 }
 
 function isSha256(value: unknown): value is Protocol.Sha256 {

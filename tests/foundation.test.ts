@@ -1,9 +1,9 @@
-// [TDD]-foundation_tests — foundation 域五个制品（root/io/yaml/hash/config）的集成验收。
-// 覆盖 [FSD]-ait-core-foundation:TEST 第 1~5 条全部断言点。
+// [TDD]-foundation_tests — foundation 的根、路径、有限 IO、YAML、hash 与配置验收。
+// Git 执行、认证及多写集组合由各自测试制品承接。
 // 约束：每个用例在 os.tmpdir() 下自建临时目录并 afterEach 清理；用例间零共享状态；
 // 不断言平台特定路径分隔符（统一经 toPosixRel 后断言）。
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,11 +17,8 @@ import {
   atomicWriteBytes,
   normalizePath,
   readBytes,
-  describeOperation,
   describeWriteSet,
   commitWriteSet,
-  withVerifiedOperation,
-  validateOperation,
   ensureWithin,
   toPosixRel,
   stripMdExt,
@@ -39,24 +36,12 @@ import {
 import { normalize, chunkHash, fileHash, fingerprint } from "../src/foundation/hash.js";
 import type {
   Before,
-  CommitResult,
   FileState,
   Write,
-  WriteRecovery,
-  WriteRecoveryFile,
   WriteSet,
   JsonValue,
-  OperationApproval,
-  OperationUse,
 } from "../src/foundation/types.js";
-import type {
-  ErrorCode,
-  Failure,
-  ProjectContext,
-  Result,
-  Sha256,
-  VersionRef,
-} from "../src/protocol/types.js";
+import type { Sha256 } from "../src/protocol/types.js";
 import {
   loadConfig,
   loadLocalConfig,
@@ -64,20 +49,11 @@ import {
   writeLocalConfig,
   ConfigUnreadableError,
 } from "../src/foundation/config.js";
-import {
-  executeMutation,
-  prepareMutation,
-  readMutation,
-  resolveRepositoryStorageRoots,
-  type MutationPurpose,
-  type Outcome as MutationOutcome,
-  type Plan as MutationPlan,
-  type PrepareInput as MutationPrepareInput,
-} from "../src/transactions/mutations.js";
+import * as gitRunner from "../src/git/runner.js";
 
 let tmpDirs: string[] = [];
 
-// Compiler checks are distinct from runtime acceptance; no synthetic write grant.
+// Compiler checks are distinct from runtime acceptance.
 function typeBoundaryExamples(): void {
   // @ts-expect-error loaded bytes require their full hash.
   const missingHash: FileState = { state: "loaded", bytes: new Uint8Array() };
@@ -120,568 +96,66 @@ function rawSha256(bytes: Uint8Array): Sha256 {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function ok<T>(data: T): Result<T> {
-  return { ok: true, data };
-}
-
-function failure(code: ErrorCode, error: string = code): Failure {
-  return {
-    ok: false,
-    code,
-    error,
-    details: {
-      issues: [],
-      retryable: false,
-      effect: "none",
-      recoveryId: null,
-    },
-  };
-}
-
-interface OperationFixture {
-  root: string;
-  project: ProjectContext;
-  version: VersionRef;
-  purpose: string;
-  sourcePath: string;
-  targetPath: string;
-  requestBytes: Uint8Array;
-  use: OperationUse;
-  authorize: () => Promise<Result<OperationApproval>>;
-  revalidate: (
-    approval: Readonly<OperationApproval>,
-  ) => Promise<Result<{ revision: Sha256 }>>;
-  freezeObservations: boolean[][];
-}
-
-/**
- * Builds a real, file-backed generation plan. The callbacks read the source
- * bytes and target pre-state on every call; no accepted flag or copied grant
- * can make the approval succeed.
- */
-function makeOperationFixture(): OperationFixture {
-  const root = mkTmp();
-  const docsRoot = path.join(root, "project-docs", "docs");
-  const metaRoot = path.join(root, "project-docs", ".meta");
-  fs.mkdirSync(docsRoot, { recursive: true });
-  fs.mkdirSync(metaRoot, { recursive: true });
-  fs.mkdirSync(path.join(root, "artifacts"), { recursive: true });
-
-  const project: ProjectContext = {
-    cwd: path.resolve(root),
-    docsRoot: path.resolve(docsRoot),
-    metaRoot: path.resolve(metaRoot),
-  };
-  const version: VersionRef = { kind: "version", id: "v0.21" };
-  const purpose = "generation.prepare";
-  const targetPath = "artifacts/output.bin";
-  const requestBytes = Buffer.from("approved\r\n\0bytes", "utf8");
-  const request: JsonValue = {
-    writeSet: {
-      scope: { root: project.cwd },
-      changes: [
-        {
-          path: targetPath,
-          before: { state: "absent" },
-          action: "write",
-          bytes: {
-            $bytes: {
-              sha256: rawSha256(requestBytes),
-              length: requestBytes.length,
-            },
-          },
-        },
-      ],
-    },
-  };
-  const plan = {
-    project,
-    version,
-    purpose,
-    method: "Foundation.commitWriteSet",
-    root: project.cwd,
-    paths: [targetPath],
-    effect: "file.write" as const,
-    request,
-  };
-  const sourcePath = path.join(metaRoot, "operation-plan.json");
-  fs.writeFileSync(sourcePath, `${JSON.stringify(plan, null, 2)}\n`, "utf8");
-
-  const described = describeOperation(plan);
-  if (!described.ok) {
-    throw new Error(`fixture operation description failed: ${described.error}`);
-  }
-
-  const freezeObservations: boolean[][] = [];
-
-  const readPlan = (): Result<{
-    revision: Sha256;
-    use: OperationUse;
-  }> => {
-    let sourceBytes: Buffer;
-    try {
-      sourceBytes = fs.readFileSync(sourcePath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      return failure(code === "ENOENT" ? "SOURCE_MISSING" : "READ_FAILED");
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(sourceBytes.toString("utf8"));
-    } catch {
-      return failure("SOURCE_INVALID");
-    }
-    const current = describeOperation(
-      parsed as Parameters<typeof describeOperation>[0],
-    );
-    if (!current.ok) {
-      return current;
-    }
-    return ok({ revision: rawSha256(sourceBytes), use: current.data });
-  };
-
-  const authorize = async (): Promise<Result<OperationApproval>> => {
-    const current = readPlan();
-    if (!current.ok) return current;
-    const before = await readBytes({
-      scope: { root: project.cwd },
-      path: targetPath,
-    });
-    if (!before.ok) return before;
-    if (before.data.state !== "absent") {
-      return failure("STALE_INPUT", "planned target pre-state changed");
-    }
-    return ok({
-      project: current.data.use.project,
-      version: current.data.use.version,
-      purpose: current.data.use.purpose,
-      expectedRevision: current.data.revision,
-      grants: [current.data.use.grant],
-    });
-  };
-
-  const revalidate = async (
-    approval: Readonly<OperationApproval>,
-  ): Promise<Result<{ revision: Sha256 }>> => {
-    freezeObservations.push([
-      Object.isFrozen(approval),
-      Object.isFrozen(approval.project),
-      Object.isFrozen(approval.version),
-      Object.isFrozen(approval.grants),
-      Object.isFrozen(approval.grants[0]),
-      Object.isFrozen(approval.grants[0]?.paths),
-    ]);
-    const current = readPlan();
-    if (!current.ok) return current;
-    if (current.data.revision !== approval.expectedRevision) {
-      return failure("STALE_INPUT", "operation plan source changed");
-    }
-    const before = await readBytes({
-      scope: { root: project.cwd },
-      path: targetPath,
-    });
-    if (!before.ok) return before;
-    if (before.data.state === "unreadable") {
-      return failure("READ_FAILED", before.data.issue.message);
-    }
-    if (before.data.state !== "absent") {
-      return failure("STALE_INPUT", "planned target pre-state changed");
-    }
-    return ok({ revision: approval.expectedRevision });
-  };
-
-  return {
-    root,
-    project,
-    version,
-    purpose,
-    sourcePath,
-    targetPath,
-    requestBytes,
-    use: described.data,
-    authorize,
-    revalidate,
-    freezeObservations,
-  };
-}
-
-type RecoveryChangeSeed =
-  | {
-      path: string;
-      before: Uint8Array | null;
-      action: "write";
-      bytes: Uint8Array;
-      mode?: number;
-    }
-  | {
-      path: string;
-      before: Uint8Array | null;
-      action: "delete";
-      mode?: number;
-    };
-
-interface WriteRecoveryFixture {
-  root: string;
-  project: ProjectContext;
-  version: VersionRef;
-  purpose: string;
-  mutationId: string;
-  authorityPath: string;
-  writeSet: WriteSet;
-  recovery: WriteRecovery;
-  manifestPath: string;
-  targetPath(relative: string): string;
-  backupPath(index: number): string | null;
-  run(
-    mode?: "apply" | "restore",
-    grants?: readonly OperationUse["grant"][],
-    afterCommitStarted?: () => void,
-  ): Promise<Result<CommitResult>>;
-  uses(mode?: "apply" | "restore"): Result<OperationUse[]>;
-}
-
-const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
-let recoveryFixtureSequence = 0;
-
-function canonicalJson(value: JsonValue): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((entry) => canonicalJson(entry)).join(",")}]`;
-  }
-  const fields = Object.keys(value).sort().map((key) => {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor === undefined || !("value" in descriptor)) {
-      throw new TypeError(`non-data canonical field: ${key}`);
-    }
-    return `${JSON.stringify(key)}:${canonicalJson(descriptor.value as JsonValue)}`;
-  });
-  return `{${fields.join(",")}}`;
-}
-
-function canonicalSha256(value: JsonValue): Sha256 {
-  return rawSha256(Buffer.from(canonicalJson(value), "utf8"));
-}
-
 function beforeFor(bytes: Uint8Array | null): Before {
   return bytes === null
     ? { state: "absent" }
     : { state: "loaded", sha256: rawSha256(bytes) };
 }
 
-function posixPath(relative: string): string {
-  return relative.split(path.sep).join("/");
-}
+type FileChangeSeed = {
+  path: string;
+  before: Uint8Array | null;
+  mode?: number;
+} & (
+  | { action: "write"; bytes: Uint8Array; afterMode?: number }
+  | { action: "delete" }
+);
 
-function targetSnapshot(fixture: WriteRecoveryFixture): Array<Buffer | null> {
-  return fixture.writeSet.changes.map((change) => {
-    const absolute = fixture.targetPath(change.path);
-    return fs.existsSync(absolute) ? fs.readFileSync(absolute) : null;
-  });
-}
-
-function expectTargetSnapshot(
-  fixture: WriteRecoveryFixture,
-  expected: readonly (Buffer | null)[],
-): void {
-  expect(targetSnapshot(fixture)).toEqual(expected);
-}
-
-function makeWriteRecoveryFixture(
-  seeds: readonly RecoveryChangeSeed[],
-  options: {
-    purpose?: string;
-    setIndex?: number;
-    createProjectRoots?: boolean;
-  } = {},
-): WriteRecoveryFixture {
+function makeWriteSetFixture(
+  seeds: readonly FileChangeSeed[],
+  options: { directoryMode?: number } = {},
+) {
   const root = mkTmp();
-  const recoveryRoot = mkTmp();
-  const docsRoot = path.join(root, "project-docs", "docs");
-  const metaRoot = path.join(root, "project-docs", ".meta");
-  if (options.createProjectRoots !== false) {
-    fs.mkdirSync(docsRoot, { recursive: true });
-    fs.mkdirSync(metaRoot, { recursive: true });
-  }
-
-  const project: ProjectContext = {
-    cwd: path.resolve(root),
-    docsRoot: path.resolve(docsRoot),
-    metaRoot: path.resolve(metaRoot),
-  };
-  const version: VersionRef = { kind: "version", id: "v0.21" };
-  const purpose = options.purpose ?? "generation.prepare";
-  const setIndex = options.setIndex ?? 0;
-  const mutationId = `foundation-write-${String(++recoveryFixtureSequence).padStart(4, "0")}`;
-
+  const target = (relative: string) => path.join(root, ...relative.split("/"));
   for (const seed of seeds) {
     if (seed.before === null) continue;
-    const absolute = path.join(root, ...seed.path.split("/"));
+    const absolute = target(seed.path);
     fs.mkdirSync(path.dirname(absolute), { recursive: true });
     fs.writeFileSync(absolute, seed.before);
     if (seed.mode !== undefined && process.platform !== "win32") {
       fs.chmodSync(absolute, seed.mode);
     }
   }
-
-  const changes: Write[] = seeds.map((seed) => {
-    const common = { path: seed.path, before: beforeFor(seed.before) };
-    return seed.action === "write"
-      ? { ...common, action: "write", bytes: new Uint8Array(seed.bytes) }
-      : { ...common, action: "delete" };
-  });
   const writeSet: WriteSet = {
-    scope: { root: project.cwd, allowRoot: false },
-    changes,
-  };
-  const projection: JsonValue = {
-    scope: { root: project.cwd, allowRoot: false },
-    changes: changes.map((change) => change.action === "write"
-      ? {
-          path: change.path,
-          before: change.before,
-          action: "write",
-          bytes: {
-            $bytes: {
-              sha256: rawSha256(change.bytes),
-              length: change.bytes.byteLength,
-            },
-          },
-        }
-      : { path: change.path, before: change.before, action: "delete" }),
-  };
-  const setFingerprint = canonicalSha256(projection);
-  const projectKey = canonicalSha256({
-    cwd: project.cwd,
-    docsRoot: project.docsRoot,
-    metaRoot: project.metaRoot,
-  });
-  const recoveryId = `mu-${rawSha256(Buffer.from(`${projectKey}\n${mutationId}`, "utf8"))}`;
-  const recordDirectory = path.join(recoveryRoot, "records", recoveryId);
-  const manifestFile = `sets/${String(setIndex).padStart(6, "0")}/manifest.json`;
-  const manifestPath = path.join(recordDirectory, ...manifestFile.split("/"));
-
-  const authority: JsonValue = {
-    schema: "foundation-write-approval/1",
-    mutationId,
-    recoveryId,
-    project: {
-      cwd: project.cwd,
-      docsRoot: project.docsRoot,
-      metaRoot: project.metaRoot,
+    scope: {
+      root,
+      ...(options.directoryMode === undefined ? {} : { directoryMode: options.directoryMode }),
     },
-    version,
-    purpose,
-    setFingerprint,
+    changes: seeds.map((seed): Write => {
+      const common = { path: seed.path, before: beforeFor(seed.before) };
+      return seed.action === "write"
+        ? {
+            ...common,
+            action: "write",
+            bytes: new Uint8Array(seed.bytes),
+            ...(seed.afterMode === undefined ? {} : { afterMode: seed.afterMode }),
+          }
+        : { ...common, action: "delete" };
+    }),
   };
-  const authorityBytes = Buffer.from(`${canonicalJson(authority)}\n`, "utf8");
-  const authorityPath = path.join(root, ".foundation-write-authority.json");
-  fs.writeFileSync(authorityPath, authorityBytes);
-  const sourceRevision = rawSha256(authorityBytes);
-
-  const missingDirectories = new Set<string>();
-  for (const seed of seeds) {
-    const directory = path.posix.dirname(seed.path);
-    if (directory === ".") continue;
-    let current = "";
-    for (const part of directory.split("/")) {
-      current = current === "" ? part : `${current}/${part}`;
-      if (!fs.existsSync(path.join(root, ...current.split("/")))) {
-        missingDirectories.add(current);
-      }
-    }
-  }
-  const createdDirectories = [...missingDirectories].sort((left, right) => {
-    const depth = left.split("/").length - right.split("/").length;
-    return depth === 0 ? left.localeCompare(right) : depth;
-  });
-
-  const files: WriteRecoveryFile[] = seeds.map((seed, index) => {
-    const before = beforeFor(seed.before);
-    const after: Before = seed.action === "write"
-      ? { state: "loaded", sha256: rawSha256(seed.bytes) }
-      : { state: "absent" };
-    const digest = rawSha256(Buffer.from(
-      `${mutationId}\n${project.cwd}\n${setIndex}\n${seed.path}`,
-      "utf8",
-    )).slice(0, 32);
-    const directory = path.posix.dirname(seed.path);
-    const stagePath = path.posix.join(directory, `.ait-${digest}.stage`);
-    const restorePath = path.posix.join(directory, `.ait-${digest}.restore`);
-    let backupFile: string | null = null;
-    let mode: number | null = null;
-    if (seed.before !== null) {
-      backupFile = `sets/${String(setIndex).padStart(6, "0")}/before/${String(index).padStart(6, "0")}.bin`;
-      const backupPath = path.join(recordDirectory, ...backupFile.split("/"));
-      fs.mkdirSync(path.dirname(backupPath), { recursive: true });
-      fs.writeFileSync(backupPath, seed.before);
-      mode = fs.statSync(path.join(root, ...seed.path.split("/"))).mode & 0o7777;
-    }
-    return {
-      path: seed.path,
-      before,
-      after,
-      backupFile,
-      mode,
-      stagePath,
-      restorePath,
-    };
-  });
-
-  const intent = { version, purpose, sourceRevision };
-  const manifest: JsonValue = {
-    schema: "ait-file-recovery/1",
-    recoveryId,
-    project: {
-      cwd: project.cwd,
-      docsRoot: project.docsRoot,
-      metaRoot: project.metaRoot,
-    },
-    intent,
-    setIndex,
-    setFingerprint,
-    scopeRoot: project.cwd,
-    files: files.map((file) => ({
-      path: file.path,
-      before: file.before,
-      after: file.after,
-      backupFile: file.backupFile,
-      mode: file.mode,
-      stagePath: file.stagePath,
-      restorePath: file.restorePath,
-    })),
-    createdDirectories,
-  };
-  const manifestBytes = Buffer.from(`${canonicalJson(manifest)}\n`, "utf8");
-  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
-  fs.writeFileSync(manifestPath, manifestBytes);
-
-  const recovery: WriteRecovery = {
-    schema: "ait-file-recovery/1",
-    recoveryId,
-    project,
-    intent,
-    recordDirectory,
-    manifestFile,
-    manifestSha256: rawSha256(manifestBytes),
-    setIndex,
-    setFingerprint,
-    files,
-    createdDirectories,
-  };
-
-  const readAuthority = async (): Promise<Result<{ revision: Sha256 }>> => {
-    const state = await readBytes({
-      scope: { root: project.cwd },
-      path: ".foundation-write-authority.json",
-    });
-    if (!state.ok) return state;
-    if (state.data.state === "absent") return failure("SOURCE_MISSING");
-    if (state.data.state === "unreadable") {
-      return failure("READ_FAILED", state.data.issue.message);
-    }
-    if (state.data.sha256 !== recovery.intent.sourceRevision) {
-      return failure("STALE_INPUT", "write approval source changed");
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(Buffer.from(state.data.bytes).toString("utf8"));
-    } catch {
-      return failure("SOURCE_INVALID", "write approval source is invalid JSON");
-    }
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      (parsed as { recoveryId?: unknown }).recoveryId !== recovery.recoveryId ||
-      (parsed as { setFingerprint?: unknown }).setFingerprint !== recovery.setFingerprint ||
-      (parsed as { purpose?: unknown }).purpose !== purpose
-    ) {
-      return failure("SOURCE_INVALID", "write approval source no longer matches the plan");
-    }
-    return ok({ revision: state.data.sha256 });
-  };
-
-  const uses = (mode: "apply" | "restore" = "apply"): Result<OperationUse[]> =>
-    describeWriteSet({ project, version, purpose, writeSet, recovery, mode });
-
-  const run = async (
-    mode: "apply" | "restore" = "apply",
-    grants?: readonly OperationUse["grant"][],
-    afterCommitStarted?: () => void,
-  ): Promise<Result<CommitResult>> => {
-    const requested = uses(mode);
-    if (!requested.ok) return requested;
-    const restore = mode === "apply" ? uses("restore") : null;
-    if (restore !== null && !restore.ok) return restore;
-    const approvedGrants = grants ?? [
-      ...requested.data.map((use) => use.grant),
-      ...(restore?.data.map((use) => use.grant) ?? []),
-    ];
-    return withVerifiedOperation({
-      authorize: async () => {
-        const authorityState = await readAuthority();
-        if (!authorityState.ok) return authorityState;
-        return ok({
-          project,
-          version,
-          purpose,
-          expectedRevision: authorityState.data.revision,
-          grants: approvedGrants,
-        });
-      },
-      revalidate: async (approval) => {
-        const authorityState = await readAuthority();
-        if (!authorityState.ok) return authorityState;
-        if (authorityState.data.revision !== approval.expectedRevision) {
-          return failure("STALE_INPUT", "write approval revision changed");
-        }
-        return ok({ revision: approval.expectedRevision });
-      },
-      execute: async (operation) => {
-        const pending = commitWriteSet({
-          operation,
-          writeSet,
-          recovery,
-          mode,
-        });
-        afterCommitStarted?.();
-        return pending;
-      },
-    });
-  };
-
-  return {
-    root,
-    project,
-    version,
-    purpose,
-    mutationId,
-    authorityPath,
-    writeSet,
-    recovery,
-    manifestPath,
-    targetPath: (relative) => path.join(root, ...relative.split("/")),
-    backupPath: (index) => {
-      const relative = recovery.files[index]?.backupFile;
-      return relative === null || relative === undefined
-        ? null
-        : path.join(recordDirectory, ...relative.split("/"));
-    },
-    run,
-    uses,
-  };
+  return { root, target, writeSet };
 }
 
+const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+
 async function withPatchedPromiseFs<T>(
-  method: "open" | "rename",
+  method: "rename",
   replacement: unknown,
   work: () => Promise<T>,
 ): Promise<T> {
   const promises = mutableFs.promises as unknown as Record<string, unknown>;
   const descriptor = Object.getOwnPropertyDescriptor(promises, method);
-  if (descriptor === undefined) throw new Error(`missing fs.promises.${method}`);
+  if (descriptor === undefined) throw new Error("missing fs.promises." + method);
   Object.defineProperty(promises, method, { ...descriptor, value: replacement });
   try {
     return await work();
@@ -691,353 +165,10 @@ async function withPatchedPromiseFs<T>(
 }
 
 function injectedIoError(code: string, syscall: string): NodeJS.ErrnoException {
-  const error = new Error(`${code}: injected ${syscall} failure`) as NodeJS.ErrnoException;
+  const error = new Error(code + ": injected " + syscall + " failure") as NodeJS.ErrnoException;
   error.code = code;
   error.syscall = syscall;
   return error;
-}
-
-async function withScratchWriterBehavior<T>(
-  behavior: "short" | "zero" | "sync-failure" | "close-failure",
-  work: () => Promise<T>,
-): Promise<T> {
-  const originalOpen = mutableFs.promises.open;
-  let injected = false;
-  const replacement = async (
-    file: fs.PathLike,
-    flags: string | number,
-    mode?: number,
-  ): Promise<fs.promises.FileHandle> => {
-    const handle = await Reflect.apply(originalOpen, mutableFs.promises, [
-      file,
-      flags,
-      mode,
-    ]) as fs.promises.FileHandle;
-    const name = path.basename(String(file));
-    if (!/^\.ait-[0-9a-f]{32}\.(?:stage|restore)$/.test(name)) return handle;
-
-    if (behavior === "short" || behavior === "zero") {
-      type WriteBuffer = (
-        buffer: Uint8Array,
-        offset: number,
-        length: number,
-        position: number | null,
-      ) => Promise<{ bytesWritten: number; buffer: Uint8Array }>;
-      const originalWrite = handle.write.bind(handle) as WriteBuffer;
-      Object.defineProperty(handle, "write", {
-        configurable: true,
-        value: async (
-          buffer: Uint8Array,
-          offset: number,
-          length: number,
-          position: number | null,
-        ): Promise<{ bytesWritten: number; buffer: Uint8Array }> => {
-          if (behavior === "zero") return { bytesWritten: 0, buffer };
-          return originalWrite(buffer, offset, Math.min(length, 2), position);
-        },
-      });
-    } else if (behavior === "sync-failure") {
-      const originalSync = handle.sync.bind(handle);
-      Object.defineProperty(handle, "sync", {
-        configurable: true,
-        value: async (): Promise<void> => {
-          if (!injected) {
-            injected = true;
-            throw injectedIoError("EIO", "fsync");
-          }
-          await originalSync();
-        },
-      });
-    } else {
-      const originalClose = handle.close.bind(handle);
-      let closed = false;
-      Object.defineProperty(handle, "close", {
-        configurable: true,
-        value: async (): Promise<void> => {
-          if (closed) return;
-          closed = true;
-          await originalClose();
-          if (!injected) {
-            injected = true;
-            throw injectedIoError("EIO", "close");
-          }
-        },
-      });
-    }
-    return handle;
-  };
-  return withPatchedPromiseFs("open", replacement, work);
-}
-
-type E3TransactionSeed =
-  | {
-      path: string;
-      before: Uint8Array | null;
-      action: "write";
-      bytes: Uint8Array;
-      mode?: number;
-      afterMode?: number;
-    }
-  | {
-      path: string;
-      before: Uint8Array | null;
-      action: "delete";
-      mode?: number;
-    };
-
-interface E3TransactionFixture {
-  root: string;
-  scopeRoot: string;
-  recoveryRoot: string | null;
-  project: ProjectContext;
-  version: VersionRef;
-  purpose: MutationPurpose;
-  authorityPath: string;
-  input: MutationPrepareInput;
-  target(relative: string): string;
-}
-
-let e3TransactionSequence = 0;
-
-function makeE3TransactionFixture(
-  sets: readonly (readonly E3TransactionSeed[])[],
-  options: {
-    root?: string;
-    scopeRoot?: string;
-    recoveryRoot?: string | null;
-    purpose?: MutationPurpose;
-    version?: VersionRef;
-    directoryMode?: number;
-    mutationId?: string;
-  } = {},
-): E3TransactionFixture {
-  const root = path.resolve(options.root ?? mkTmp());
-  const scopeRoot = path.resolve(options.scopeRoot ?? root);
-  const docsRoot = path.join(root, "project-docs", "docs");
-  const metaRoot = path.join(root, "project-docs", ".meta");
-  fs.mkdirSync(docsRoot, { recursive: true });
-  fs.mkdirSync(metaRoot, { recursive: true });
-  fs.mkdirSync(scopeRoot, { recursive: true });
-
-  const project: ProjectContext = { cwd: root, docsRoot, metaRoot };
-  const version = options.version ?? ({ kind: "version", id: "v0.21" } as const);
-  const purpose = options.purpose ?? "generation.prepare";
-  const mutationId = options.mutationId ??
-    `foundation-e3-${String(++e3TransactionSequence).padStart(6, "0")}`;
-  const recoveryRoot = options.recoveryRoot === undefined
-    ? path.resolve(mkTmp())
-    : options.recoveryRoot === null
-      ? null
-      : path.resolve(options.recoveryRoot);
-
-  for (const set of sets) {
-    for (const seed of set) {
-      if (seed.before === null) continue;
-      const absolute = path.resolve(scopeRoot, ...seed.path.split("/"));
-      fs.mkdirSync(path.dirname(absolute), { recursive: true });
-      fs.writeFileSync(absolute, seed.before);
-      if (seed.mode !== undefined && process.platform !== "win32") {
-        fs.chmodSync(absolute, seed.mode);
-      }
-    }
-  }
-
-  const fileSets: WriteSet[] = sets.map((set) => ({
-    scope: {
-      root: scopeRoot,
-      allowRoot: false,
-      ...(options.directoryMode === undefined
-        ? {}
-        : { directoryMode: options.directoryMode }),
-    },
-    changes: set.map((seed): Write => {
-      const common = { path: seed.path, before: beforeFor(seed.before) };
-      return seed.action === "write"
-        ? {
-            ...common,
-            action: "write",
-            bytes: new Uint8Array(seed.bytes),
-            ...(seed.afterMode === undefined
-              ? {}
-              : { afterMode: seed.afterMode }),
-          }
-        : { ...common, action: "delete" };
-    }),
-  }));
-  const requestFingerprint = canonicalSha256({
-    schema: "foundation-e3-transaction/1",
-    mutationId,
-    purpose,
-    version,
-    fileSets: fileSets.map((writeSet) => ({
-      scope: {
-        root: writeSet.scope.root,
-        allowRoot: writeSet.scope.allowRoot ?? false,
-        ...(writeSet.scope.directoryMode === undefined
-          ? {}
-          : { directoryMode: writeSet.scope.directoryMode }),
-      },
-      changes: writeSet.changes.map((change) => change.action === "write"
-        ? {
-            path: change.path,
-            before: change.before,
-            action: "write",
-            bytes: {
-              sha256: rawSha256(change.bytes),
-              length: change.bytes.byteLength,
-            },
-            ...(change.afterMode === undefined
-              ? {}
-              : { afterMode: change.afterMode }),
-          }
-        : {
-            path: change.path,
-            before: change.before,
-            action: "delete",
-          }),
-    })),
-  });
-  const authorityBytes = Buffer.from(`${canonicalJson({
-    schema: "foundation-e3-authority/1",
-    mutationId,
-    requestFingerprint,
-    purpose,
-    version,
-  })}\n`, "utf8");
-  const authorityPath = path.join(metaRoot, `.foundation-e3-${mutationId}.json`);
-  fs.writeFileSync(authorityPath, authorityBytes);
-  const input: MutationPrepareInput = {
-    project,
-    mutationId,
-    requestFingerprint,
-    intent: {
-      version,
-      purpose,
-      sourceRevision: rawSha256(authorityBytes),
-    },
-    fileSets,
-    ...(recoveryRoot === null ? {} : { recoveryRoot }),
-  };
-  return {
-    root,
-    scopeRoot,
-    recoveryRoot,
-    project,
-    version,
-    purpose,
-    authorityPath,
-    input,
-    target: (relative) => path.resolve(scopeRoot, ...relative.split("/")),
-  };
-}
-
-async function readE3TransactionAuthority(
-  fixture: E3TransactionFixture,
-): Promise<Result<{ revision: Sha256 }>> {
-  let bytes: Buffer;
-  try {
-    bytes = await fs.promises.readFile(fixture.authorityPath);
-  } catch (error) {
-    return failure(
-      (error as NodeJS.ErrnoException).code === "ENOENT"
-        ? "SOURCE_MISSING"
-        : "READ_FAILED",
-    );
-  }
-  const revision = rawSha256(bytes);
-  if (revision !== fixture.input.intent.sourceRevision) {
-    return failure("STALE_INPUT", "E3 transaction authority changed");
-  }
-  let value: unknown;
-  try {
-    value = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    return failure("SOURCE_INVALID", "E3 transaction authority is invalid");
-  }
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    (value as { mutationId?: unknown }).mutationId !== fixture.input.mutationId ||
-    (value as { requestFingerprint?: unknown }).requestFingerprint !==
-      fixture.input.requestFingerprint ||
-    (value as { purpose?: unknown }).purpose !== fixture.purpose
-  ) {
-    return failure("SOURCE_INVALID", "E3 transaction authority no longer matches its request");
-  }
-  return ok({ revision });
-}
-
-async function executeE3Transaction(
-  fixture: E3TransactionFixture,
-  plan: MutationPlan,
-  recovery?: "resume" | "compensate",
-): Promise<Result<MutationOutcome>> {
-  return withVerifiedOperation({
-    authorize: async () => {
-      const authority = await readE3TransactionAuthority(fixture);
-      if (!authority.ok) return authority;
-      return ok({
-        project: fixture.project,
-        version: fixture.version,
-        purpose: fixture.purpose,
-        expectedRevision: authority.data.revision,
-        grants: plan.executionUses.map((use) => use.grant),
-      });
-    },
-    revalidate: async (approval) => {
-      const authority = await readE3TransactionAuthority(fixture);
-      if (!authority.ok) return authority;
-      return authority.data.revision === approval.expectedRevision
-        ? ok({ revision: approval.expectedRevision })
-        : failure("STALE_INPUT", "E3 transaction authority revision changed");
-    },
-    execute: (operation) => executeMutation({
-      operation,
-      plan,
-      ...(recovery === undefined ? {} : { recovery }),
-    }),
-  });
-}
-
-async function failE3BusinessRename<T>(
-  target: string,
-  work: () => Promise<T>,
-  beforeFailure?: () => void,
-): Promise<T> {
-  const originalRename = mutableFs.promises.rename;
-  let injected = false;
-  const replacement = async (
-    source: fs.PathLike,
-    destination: fs.PathLike,
-  ): Promise<void> => {
-    if (
-      !injected &&
-      path.basename(String(source)).endsWith(".stage") &&
-      path.resolve(String(destination)) === path.resolve(target)
-    ) {
-      injected = true;
-      beforeFailure?.();
-      throw injectedIoError("EACCES", "rename-e3-business-target");
-    }
-    await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
-  };
-  return withPatchedPromiseFs("rename", replacement, work);
-}
-
-async function withE3Home<T>(home: string, work: () => Promise<T>): Promise<T> {
-  const previousHome = process.env.HOME;
-  const previousProfile = process.env.USERPROFILE;
-  process.env.HOME = path.resolve(home);
-  process.env.USERPROFILE = path.resolve(home);
-  try {
-    expect(path.resolve(os.homedir())).toBe(path.resolve(home));
-    return await work();
-  } finally {
-    if (previousHome === undefined) delete process.env.HOME;
-    else process.env.HOME = previousHome;
-    if (previousProfile === undefined) delete process.env.USERPROFILE;
-    else process.env.USERPROFILE = previousProfile;
-  }
 }
 
 describe("quality_foundation_tests", () => {
@@ -1130,6 +261,10 @@ describe("atomic_io", () => {
     const bytes = Buffer.from([0x00, 0xff, 0x0d, 0x0a, 0x41]);
     atomicWriteBytes(binFile, bytes);
     expect(fs.readFileSync(binFile)).toEqual(bytes);
+
+    const emptyFile = path.join(dir, "empty.bin");
+    atomicWriteBytes(emptyFile, new Uint8Array());
+    expect(fs.readFileSync(emptyFile)).toEqual(Buffer.alloc(0));
   });
 
   it("CRLF 输入落盘为 \\n：写入字节与内容哈希一致（:TEST 第 2 条）", () => {
@@ -1294,1415 +429,277 @@ describe("unit_atomic_io", () => {
       .toMatchObject({ ok: false, code: "INVALID_PATH" });
   });
 
-  it("rechecks actual link targets on every read and rejects an in-scope link replaced by an escape", async () => {
+  it("checks real link containment at entry without following an out-of-scope target", async () => {
     const root = mkTmp();
     const outside = mkTmp();
-    const insideDirectory = path.join(root, "inside");
-    const link = path.join(root, "current");
-    fs.mkdirSync(insideDirectory);
-    fs.writeFileSync(path.join(insideDirectory, "payload.bin"), "inside", "utf8");
-    fs.writeFileSync(path.join(outside, "payload.bin"), "outside", "utf8");
-
+    const inside = path.join(root, "inside");
+    const insideBytes = Buffer.from("inside\r\n\0", "utf8");
+    const outsideBytes = Buffer.from("outside\r\n\0", "utf8");
+    fs.mkdirSync(inside);
+    fs.writeFileSync(path.join(inside, "payload.bin"), insideBytes);
+    fs.writeFileSync(path.join(outside, "payload.bin"), outsideBytes);
     const linkType = process.platform === "win32" ? "junction" : "dir";
-    fs.symlinkSync(insideDirectory, link, linkType);
-    expect(await readBytes({ scope: { root }, path: "current/payload.bin" }))
-      .toMatchObject({ ok: true, data: { state: "loaded" } });
+    fs.symlinkSync(inside, path.join(root, "inside-link"), linkType);
+    fs.symlinkSync(outside, path.join(root, "outside-link"), linkType);
 
-    fs.rmSync(link, { recursive: true, force: true });
-    fs.symlinkSync(outside, link, linkType);
-    expect(await readBytes({ scope: { root }, path: "current/payload.bin" }))
+    const loaded = await readBytes({ scope: { root }, path: "inside-link/payload.bin" });
+    expect(loaded).toMatchObject({ ok: true, data: { state: "loaded", sha256: rawSha256(insideBytes) } });
+    if (!loaded.ok || loaded.data.state !== "loaded") throw new Error("Expected the in-scope bytes");
+    expect(Buffer.from(loaded.data.bytes)).toEqual(insideBytes);
+    expect(await readBytes({ scope: { root }, path: "outside-link/payload.bin" }))
       .toMatchObject({ ok: false, code: "INVALID_PATH" });
+    expect(() => ensureWithin(root, "outside-link/payload.bin")).toThrow(PathOutsideProjectError);
+    expect(await commitWriteSet({
+      writeSet: {
+        scope: { root },
+        changes: [{
+          path: "outside-link/payload.bin",
+          before: beforeFor(outsideBytes),
+          action: "write",
+          bytes: Buffer.from("must not replace the outside file"),
+        }],
+      },
+    })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
+    expect(fs.readFileSync(path.join(outside, "payload.bin"))).toEqual(outsideBytes);
   });
 
-  it("describes canonical requests deterministically while preserving array order", () => {
-    const fixture = makeOperationFixture();
-    const base = {
-      project: fixture.project,
-      version: fixture.version,
-      purpose: fixture.purpose,
-      method: "Foundation.describeOperation",
-      root: fixture.project.cwd,
-      paths: ["artifacts/output.bin"],
-      effect: "file.write" as const,
-    };
-    const first = describeOperation({
-      ...base,
-      request: { z: 1, a: { second: 2, first: 1 }, ordered: ["a", "b"] },
+  it("describes finite paths in deterministic order without writing files", () => {
+    const fixture = makeWriteSetFixture([
+      { path: "b.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
+      { path: "a.bin", before: null, action: "write", bytes: Buffer.from([0, 255, 13, 10]) },
+    ]);
+    const first = describeWriteSet({ writeSet: fixture.writeSet });
+    const reordered = describeWriteSet({
+      writeSet: { ...fixture.writeSet, changes: [...fixture.writeSet.changes].reverse() },
     });
-    const reorderedKeys = describeOperation({
-      ...base,
-      request: { ordered: ["a", "b"], a: { first: 1, second: 2 }, z: 1 },
-    });
-    const reorderedArray = describeOperation({
-      ...base,
-      request: { z: 1, a: { second: 2, first: 1 }, ordered: ["b", "a"] },
-    });
-    expect(first.ok && reorderedKeys.ok && reorderedArray.ok).toBe(true);
-    if (first.ok && reorderedKeys.ok && reorderedArray.ok) {
-      expect(first.data.grant.requestFingerprint)
-        .toBe(reorderedKeys.data.grant.requestFingerprint);
-      expect(first.data.grant.requestFingerprint)
-        .not.toBe(reorderedArray.data.grant.requestFingerprint);
-      expect(first.data.grant.requestFingerprint).toMatch(/^[0-9a-f]{64}$/);
-    }
-
-    const numericKeys = describeOperation({
-      ...base,
-      request: JSON.parse('{"2":"two","10":"ten"}') as JsonValue,
-    });
-    const numericKeyEnvelope =
-      '{"arguments":{"10":"ten","2":"two"},"method":"Foundation.describeOperation","purpose":"generation.prepare"}';
-    expect(numericKeys).toMatchObject({
+    expect(first).toEqual({
       ok: true,
-      data: {
-        grant: {
-          requestFingerprint: rawSha256(Buffer.from(numericKeyEnvelope, "utf8")),
-        },
-      },
+      data: { paths: ["a.bin", "b.bin"], fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) },
     });
-
-    expect(describeOperation({
-      ...base,
-      paths: ["artifacts/output.bin", "artifacts/./output.bin"],
-      request: {},
-    })).toMatchObject({ ok: false, code: "INVALID_PATH" });
-    expect(describeOperation({ ...base, paths: ["../escape.bin"], request: {} }))
-      .toMatchObject({ ok: false, code: "INVALID_PATH" });
-    // A file effect without a concrete finite path is an illegal range, not
-    // merely a malformed optional argument.
-    expect(describeOperation({ ...base, paths: [], request: {} }))
-      .toMatchObject({ ok: false, code: "INVALID_PATH" });
-    expect(describeOperation({
-      ...base,
-      paths: ["specs/[PRD]-ait-core.md", "specs/[TDD]-foundation_tests.md"],
-      request: {},
-    })).toMatchObject({ ok: true });
-    for (const wildcard of ["specs/*.md", "specs/?.md"]) {
-      expect(describeOperation({ ...base, paths: [wildcard], request: {} }))
-        .toMatchObject({ ok: false, code: "INVALID_PATH" });
-    }
-
-    const cycle: Record<string, unknown> = {};
-    cycle.self = cycle;
-    expect(describeOperation({ ...base, request: cycle as JsonValue }))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    let getterRead = false;
-    const accessor = Object.defineProperty({}, "secret", {
-      enumerable: true,
-      get() {
-        getterRead = true;
-        return "secret";
-      },
-    });
-    expect(describeOperation({ ...base, request: accessor as JsonValue }))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(getterRead).toBe(false);
-
-    const withProtoKey = JSON.parse('{"__proto__":{"literal":true},"value":1}') as JsonValue;
-    const withoutProtoKey: JsonValue = { value: 1 };
-    const protoResult = describeOperation({ ...base, request: withProtoKey });
-    const plainResult = describeOperation({ ...base, request: withoutProtoKey });
-    expect(protoResult.ok && plainResult.ok).toBe(true);
-    if (protoResult.ok && plainResult.ok) {
-      expect(protoResult.data.grant.requestFingerprint)
-        .not.toBe(plainResult.data.grant.requestFingerprint);
-    }
-    expect(({} as Record<string, unknown>).literal).toBeUndefined();
-
-    let arrayGetterRead = false;
-    const accessorArray = [1, 2];
-    Object.defineProperty(accessorArray, "0", {
-      enumerable: true,
-      get() {
-        arrayGetterRead = true;
-        return 1;
-      },
-    });
-    const extraArray = [1];
-    Object.defineProperty(extraArray, "extra", { enumerable: true, value: 2 });
-    const symbolArray = [1];
-    Object.defineProperty(symbolArray, Symbol("hidden"), { enumerable: true, value: 2 });
-    for (const request of [accessorArray, extraArray, symbolArray, new Array(2)]) {
-      expect(describeOperation({ ...base, request: request as JsonValue }))
-        .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    }
-    expect(arrayGetterRead).toBe(false);
+    expect(reordered).toEqual(first);
+    const altered = structuredClone(fixture.writeSet);
+    const change = altered.changes[0];
+    if (change?.action !== "write") throw new Error("Expected a write fixture");
+    change.bytes = Buffer.from("different bytes");
+    const different = describeWriteSet({ writeSet: altered });
+    expect(different.ok).toBe(true);
+    if (!first.ok || !different.ok) throw new Error("Expected valid finite descriptions");
+    expect(different.data.fingerprint).not.toBe(first.data.fingerprint);
+    expect(fs.readdirSync(fixture.root)).toEqual([]);
   });
 
-  it("issues a deep-frozen operation only after real source and pre-state validation", async () => {
-    const fixture = makeOperationFixture();
-    let operationFrozen = false;
-    let allowedPathsFrozen = false;
-    const result = await withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: fixture.revalidate,
-      execute: async (operation) => {
-        operationFrozen = Object.isFrozen(operation);
-        allowedPathsFrozen = Object.isFrozen(operation.allowedPaths);
-        expect(operation.allowedPaths).toEqual([fixture.targetPath]);
-        const validated = await validateOperation({ operation, use: fixture.use });
-        expect(validated).toEqual({
-          ok: true,
-          data: { operationId: operation.operationId },
-        });
-        return validated;
-      },
+  it("rejects duplicate, overlapping, wildcard, root and escaping file paths before writes", async () => {
+    const root = mkTmp();
+    const write = (candidate: string): Write => ({
+      path: candidate, before: { state: "absent" }, action: "write", bytes: Buffer.from("must not be written"),
     });
-    expect(result.ok).toBe(true);
-    expect(operationFrozen).toBe(true);
-    expect(allowedPathsFrozen).toBe(true);
-    expect(fixture.freezeObservations.length).toBeGreaterThanOrEqual(2);
-    for (const observation of fixture.freezeObservations) {
-      expect(observation).toEqual([true, true, true, true, true, true]);
+    for (const changes of [
+      [write("a.bin"), write("./a.bin")],
+      [write("parent"), write("parent/child.bin")],
+      [write("*.bin")],
+      [write(".")],
+      [write("../outside.bin")],
+      [write(path.join(root, "absolute.bin"))],
+    ]) {
+      const writeSet: WriteSet = { scope: { root }, changes };
+      expect(describeWriteSet({ writeSet })).toMatchObject({ ok: false, code: "INVALID_PATH" });
+      expect(await commitWriteSet({ writeSet }))
+        .toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
+      expect(fs.readdirSync(root)).toEqual([]);
     }
-    expect(fs.existsSync(path.join(fixture.root, fixture.targetPath))).toBe(false);
   });
 
-  it("rejects JSON, spread, symbol-copy and structured-clone forgeries without effects", async () => {
-    const fixture = makeOperationFixture();
-    const result = await withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: fixture.revalidate,
-      execute: async (operation) => {
-        expect(await validateOperation({ operation, use: fixture.use }))
-          .toMatchObject({ ok: true });
-        const forgeries = [
-          JSON.parse(JSON.stringify(operation)),
-          { ...operation },
-          Object.create(
-            Object.getPrototypeOf(operation),
-            Object.getOwnPropertyDescriptors(operation),
-          ),
-          structuredClone(operation),
-        ] as Parameters<typeof validateOperation>[0]["operation"][];
-        for (const forged of forgeries) {
-          expect(await validateOperation({ operation: forged, use: fixture.use }))
-            .toMatchObject({ ok: false, code: "OPERATION_INVALID" });
-        }
-        return ok({ checked: forgeries.length });
-      },
-    });
-    expect(result).toEqual({ ok: true, data: { checked: 4 } });
-    expect(fs.existsSync(path.join(fixture.root, fixture.targetPath))).toBe(false);
-  });
-
-  it("rejects wrong project/version/purpose/root/path/effect and request-bound variants before revalidation", async () => {
-    const fixture = makeOperationFixture();
-    const storedPlan = JSON.parse(fs.readFileSync(fixture.sourcePath, "utf8")) as
-      Parameters<typeof describeOperation>[0];
-    const describeVariant = (
-      mutate: (value: Record<string, unknown>) => void,
-    ): OperationUse => {
-      const value = JSON.parse(JSON.stringify(storedPlan)) as Record<string, unknown>;
-      mutate(value);
-      const described = describeOperation(
-        value as Parameters<typeof describeOperation>[0],
-      );
-      if (!described.ok) throw new Error(described.error);
-      return described.data;
+  it("rejects malformed before states, bytes, modes and unknown fields before writes", async () => {
+    const root = mkTmp();
+    const write = {
+      path: "target.bin", before: { state: "absent" }, action: "write", bytes: new Uint8Array([1]),
     };
-    const differentBytes = describeVariant((value) => {
-      const request = value.request as { writeSet: { changes: Array<{ bytes: { $bytes: { sha256: string } } }> } };
-      request.writeSet.changes[0]!.bytes.$bytes.sha256 = "f".repeat(64);
-    });
-    const differentBefore = describeVariant((value) => {
-      const request = value.request as { writeSet: { changes: Array<{ before: unknown }> } };
-      request.writeSet.changes[0]!.before = { state: "loaded", sha256: "0".repeat(64) };
-    });
-    const changedToDelete = describeVariant((value) => {
-      value.effect = "file.delete";
-      const request = value.request as { writeSet: { changes: Array<Record<string, unknown>> } };
-      request.writeSet.changes[0]!.action = "delete";
-      delete request.writeSet.changes[0]!.bytes;
-    });
-    const differentPath = describeVariant((value) => {
-      value.paths = ["artifacts-other/output.bin"];
-      const request = value.request as { writeSet: { changes: Array<{ path: string }> } };
-      request.writeSet.changes[0]!.path = "artifacts-other/output.bin";
-    });
-    const differentRoot = describeVariant((value) => {
-      const otherRoot = `${fixture.project.cwd}-similar-prefix`;
-      value.root = otherRoot;
-      const request = value.request as { writeSet: { scope: { root: string } } };
-      request.writeSet.scope.root = otherRoot;
-    });
-
-    const result = await withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: fixture.revalidate,
-      execute: async (operation) => {
-        const revalidationsBefore = fixture.freezeObservations.length;
-        const wrongUses: OperationUse[] = [
-          {
-            ...fixture.use,
-            project: { ...fixture.project, cwd: path.join(fixture.root, "other-project") },
-          },
-          { ...fixture.use, version: { kind: "baseline" } },
-          { ...fixture.use, purpose: "configuration.update" },
-          differentRoot,
-          differentPath,
-          changedToDelete,
-          differentBytes,
-          differentBefore,
-          {
-            ...fixture.use,
-            grant: { ...fixture.use.grant, paths: [] },
-          },
-        ];
-        for (const use of wrongUses) {
-          expect(await validateOperation({ operation, use }))
-            .toMatchObject({ ok: false, code: "OPERATION_SCOPE_MISMATCH" });
-        }
-        expect(fixture.freezeObservations).toHaveLength(revalidationsBefore);
-        expect(await validateOperation({ operation, use: fixture.use }))
-          .toMatchObject({ ok: true });
-        expect(fixture.freezeObservations).toHaveLength(revalidationsBefore + 1);
-        return ok({ rejected: wrongUses.length });
-      },
-    });
-    expect(result).toEqual({ ok: true, data: { rejected: 9 } });
-  });
-
-  it("detects source and target pre-state drift but ignores unrelated actual IO", async () => {
-    const sourceFixture = makeOperationFixture();
-    const sourceResult = await withVerifiedOperation({
-      authorize: sourceFixture.authorize,
-      revalidate: sourceFixture.revalidate,
-      execute: async (operation) => {
-        fs.writeFileSync(path.join(sourceFixture.root, "unrelated.log"), "observed", "utf8");
-        expect(await validateOperation({ operation, use: sourceFixture.use }))
-          .toMatchObject({ ok: true });
-        fs.appendFileSync(sourceFixture.sourcePath, " ", "utf8");
-        return validateOperation({ operation, use: sourceFixture.use });
-      },
-    });
-    expect(sourceResult).toMatchObject({ ok: false, code: "STALE_INPUT" });
-    expect(fs.existsSync(path.join(sourceFixture.root, sourceFixture.targetPath))).toBe(false);
-
-    const beforeFixture = makeOperationFixture();
-    const externalBytes = Buffer.from("external change", "utf8");
-    const beforeResult = await withVerifiedOperation({
-      authorize: beforeFixture.authorize,
-      revalidate: beforeFixture.revalidate,
-      execute: async (operation) => {
-        const target = path.join(beforeFixture.root, beforeFixture.targetPath);
-        fs.writeFileSync(target, externalBytes);
-        return validateOperation({ operation, use: beforeFixture.use });
-      },
-    });
-    expect(beforeResult).toMatchObject({ ok: false, code: "STALE_INPUT" });
-    expect(fs.readFileSync(path.join(beforeFixture.root, beforeFixture.targetPath)))
-      .toEqual(externalBytes);
-  });
-
-  it("does not call execute when actual authorization or issuance revalidation fails", async () => {
-    const blockedByBefore = makeOperationFixture();
-    fs.writeFileSync(
-      path.join(blockedByBefore.root, blockedByBefore.targetPath),
-      "already exists",
-      "utf8",
-    );
-    let beforeExecute = false;
-    const beforeResult = await withVerifiedOperation({
-      authorize: blockedByBefore.authorize,
-      revalidate: blockedByBefore.revalidate,
-      execute: async () => {
-        beforeExecute = true;
-        return ok({ unreachable: true });
-      },
-    });
-    expect(beforeResult).toMatchObject({ ok: false, code: "STALE_INPUT" });
-    expect(beforeExecute).toBe(false);
-
-    const driftedAtIssue = makeOperationFixture();
-    let driftExecute = false;
-    const driftResult = await withVerifiedOperation({
-      authorize: async () => {
-        const approval = await driftedAtIssue.authorize();
-        fs.appendFileSync(driftedAtIssue.sourcePath, " ", "utf8");
-        return approval;
-      },
-      revalidate: driftedAtIssue.revalidate,
-      execute: async () => {
-        driftExecute = true;
-        return ok({ unreachable: true });
-      },
-    });
-    expect(driftResult).toMatchObject({ ok: false, code: "STALE_INPUT" });
-    expect(driftExecute).toBe(false);
-  });
-
-  it("expires captured handles after success, returned failure, execute throw and revalidate throw", async () => {
-    type Operation = Parameters<typeof validateOperation>[0]["operation"];
-    const assertExpired = async (operation: Operation, use: OperationUse): Promise<void> => {
-      expect(await validateOperation({ operation, use }))
-        .toMatchObject({ ok: false, code: "OPERATION_EXPIRED" });
-    };
-
-    const successful = makeOperationFixture();
-    let successfulOperation!: Operation;
-    expect(await withVerifiedOperation({
-      authorize: successful.authorize,
-      revalidate: successful.revalidate,
-      execute: async (operation) => {
-        successfulOperation = operation;
-        return ok({ done: true });
-      },
-    })).toEqual({ ok: true, data: { done: true } });
-    await assertExpired(successfulOperation, successful.use);
-
-    const returnedFailure = makeOperationFixture();
-    let failedOperation!: Operation;
-    expect(await withVerifiedOperation<{ done: true }>({
-      authorize: returnedFailure.authorize,
-      revalidate: returnedFailure.revalidate,
-      execute: async (operation) => {
-        failedOperation = operation;
-        return failure("WRITE_FAILED", "planned failure");
-      },
-    })).toMatchObject({ ok: false, code: "WRITE_FAILED" });
-    await assertExpired(failedOperation, returnedFailure.use);
-
-    const thrown = makeOperationFixture();
-    let thrownOperation!: Operation;
-    const thrownResult = await withVerifiedOperation<{ done: true }>({
-      authorize: thrown.authorize,
-      revalidate: thrown.revalidate,
-      execute: async (operation) => {
-        thrownOperation = operation;
-        throw new Error("TOP_SECRET_EXECUTE_CALLBACK");
-      },
-    });
-    expect(thrownResult).toMatchObject({
-      ok: false,
-      code: "RECOVERY_PENDING",
-      details: { effect: "partial" },
-    });
-    expect(JSON.stringify(thrownResult)).not.toContain("TOP_SECRET_EXECUTE_CALLBACK");
-    await assertExpired(thrownOperation, thrown.use);
-
-    const badRevalidation = makeOperationFixture();
-    let revalidatedOperation!: Operation;
-    let revalidationCalls = 0;
-    const revalidationResult = await withVerifiedOperation({
-      authorize: badRevalidation.authorize,
-      revalidate: async (approval) => {
-        revalidationCalls += 1;
-        if (revalidationCalls > 1) throw new Error("TOP_SECRET_REVALIDATE_CALLBACK");
-        return badRevalidation.revalidate(approval);
-      },
-      execute: async (operation) => {
-        revalidatedOperation = operation;
-        return validateOperation({ operation, use: badRevalidation.use });
-      },
-    });
-    expect(revalidationResult).toMatchObject({ ok: false, code: "INTERNAL_ERROR" });
-    expect(JSON.stringify(revalidationResult)).not.toContain("TOP_SECRET_REVALIDATE_CALLBACK");
-    await assertExpired(revalidatedOperation, badRevalidation.use);
-  });
-
-  it("redacts thrown authorization/revalidation diagnostics but preserves structured domain failures", async () => {
-    let executeCalled = false;
-    const thrownAuthorization = await withVerifiedOperation({
-      authorize: async () => {
-        throw new Error("TOP_SECRET_AUTHORIZE_CALLBACK");
-      },
-      revalidate: async () => ok({ revision: "0".repeat(64) }),
-      execute: async () => {
-        executeCalled = true;
-        return ok({ unreachable: true });
-      },
-    });
-    expect(thrownAuthorization).toMatchObject({ ok: false, code: "INTERNAL_ERROR" });
-    expect(JSON.stringify(thrownAuthorization)).not.toContain("TOP_SECRET_AUTHORIZE_CALLBACK");
-    expect(executeCalled).toBe(false);
-
-    const fixture = makeOperationFixture();
-    const thrownRevalidation = await withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: async () => {
-        throw new Error("TOP_SECRET_INITIAL_REVALIDATE_CALLBACK");
-      },
-      execute: async () => {
-        executeCalled = true;
-        return ok({ unreachable: true });
-      },
-    });
-    expect(thrownRevalidation).toMatchObject({ ok: false, code: "INTERNAL_ERROR" });
-    expect(JSON.stringify(thrownRevalidation))
-      .not.toContain("TOP_SECRET_INITIAL_REVALIDATE_CALLBACK");
-    expect(executeCalled).toBe(false);
-
-    const structured = await withVerifiedOperation({
-      authorize: async () => failure("SPEC_INVALID", "safe domain refusal"),
-      revalidate: async () => ok({ revision: "0".repeat(64) }),
-      execute: async () => {
-        executeCalled = true;
-        return ok({ unreachable: true });
-      },
-    });
-    expect(structured).toMatchObject({
-      ok: false,
-      code: "SPEC_INVALID",
-      error: "safe domain refusal",
-    });
-    expect(executeCalled).toBe(false);
-  });
-
-  it("does not let a validation that finishes after execute return remain valid", async () => {
-    const fixture = makeOperationFixture();
-    type Validation = ReturnType<typeof validateOperation>;
-    let validation!: Validation;
-    let release!: () => void;
-    let entered!: () => void;
-    const hold = new Promise<void>((resolve) => { release = resolve; });
-    const didEnter = new Promise<void>((resolve) => { entered = resolve; });
-    let revalidationCalls = 0;
-    const scopeResult = await withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: async (approval) => {
-        revalidationCalls += 1;
-        if (revalidationCalls === 1) return fixture.revalidate(approval);
-        entered();
-        await hold;
-        return fixture.revalidate(approval);
-      },
-      execute: async (operation) => {
-        validation = validateOperation({ operation, use: fixture.use });
-        await didEnter;
-        return ok({ executeReturned: true });
-      },
-    });
-    expect(scopeResult).toEqual({ ok: true, data: { executeReturned: true } });
-    release();
-    expect(await validation).toMatchObject({
-      ok: false,
-      code: "OPERATION_EXPIRED",
-    });
-  });
-
-  it("rejects same-project parallel scope use and releases the project for the next operation", async () => {
-    const fixture = makeOperationFixture();
-    let release!: () => void;
-    let entered!: () => void;
-    const hold = new Promise<void>((resolve) => { release = resolve; });
-    const didEnter = new Promise<void>((resolve) => { entered = resolve; });
-    const first = withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: fixture.revalidate,
-      execute: async (operation) => {
-        entered();
-        await hold;
-        return validateOperation({ operation, use: fixture.use });
-      },
-    });
-    await didEnter;
-
-    let secondExecuted = false;
-    const secondPromise = withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: fixture.revalidate,
-      execute: async () => {
-        secondExecuted = true;
-        return ok({ unexpected: true });
-      },
-    });
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const raced = await Promise.race([
-      secondPromise.then((value) => ({ settled: true as const, value })),
-      new Promise<{ settled: false }>((resolve) => {
-        timeout = setTimeout(() => resolve({ settled: false }), 250);
-      }),
-    ]);
-    if (timeout) clearTimeout(timeout);
-    release();
-    expect(await first).toMatchObject({ ok: true });
-    const second = raced.settled ? raced.value : await secondPromise;
-    expect(second).toMatchObject({ ok: false, code: "MUTATION_CONFLICT" });
-    expect(secondExecuted).toBe(false);
-
-    const afterRelease = await withVerifiedOperation({
-      authorize: fixture.authorize,
-      revalidate: fixture.revalidate,
-      execute: async (operation) => validateOperation({ operation, use: fixture.use }),
-    });
-    expect(afterRelease).toMatchObject({ ok: true });
-  });
-
-  it("describes immutable manifest, backup and scratch effects without performing IO", () => {
-    const original = Buffer.from("original\r\n\0bytes", "utf8");
-    const replacement = Buffer.from("replacement\nbytes", "utf8");
-    const fixture = makeWriteRecoveryFixture([
-      { path: "artifacts/existing.bin", before: original, action: "write", bytes: replacement },
-      { path: "artifacts/new-empty.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
-    ]);
-    const recordBefore = fs.readdirSync(fixture.recovery.recordDirectory, { recursive: true });
-    const projectBefore = fs.readdirSync(fixture.root, { recursive: true });
-
-    const apply = fixture.uses("apply");
-    const restore = fixture.uses("restore");
-    expect(apply.ok && restore.ok).toBe(true);
-    if (!apply.ok || !restore.ok) throw new Error("write-set description failed");
-    expect(apply.data.map((use) => use.grant.effect).sort())
-      .toEqual(["file.delete", "file.write"]);
-    expect(restore.data.map((use) => use.grant.effect).sort())
-      .toEqual(["file.delete", "file.write"]);
-    for (const use of [...apply.data, ...restore.data]) {
-      expect(use.grant.requestFingerprint).toMatch(/^[0-9a-f]{64}$/);
-      expect(use.grant.paths.length).toBeGreaterThan(0);
+    const valid = { scope: { root }, changes: [write] };
+    const invalidSets: unknown[] = [
+      { ...valid, scope: { root, directoryMode: 0o1000 } },
+      { ...valid, scope: { root, recursive: true } },
+      { ...valid, changes: [{ ...write, before: { state: "loaded", sha256: "invalid" } }] },
+      { ...valid, changes: [{ ...write, bytes: "not bytes" }] },
+      { ...valid, changes: [{ ...write, afterMode: -1 }] },
+      { ...valid, changes: [{ path: "target.bin", before: { state: "absent" }, action: "delete", afterMode: 0o600 }] },
+      { ...valid, changes: [{ ...write, chmod: 0o600 }] },
+    ];
+    for (const invalid of invalidSets) {
+      const writeSet = invalid as WriteSet;
+      expect(describeWriteSet({ writeSet })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      expect(await commitWriteSet({ writeSet }))
+        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      expect(fs.readdirSync(root)).toEqual([]);
     }
-
-    expect(fs.readFileSync(fixture.manifestPath)).toHaveLength(
-      Buffer.byteLength(fs.readFileSync(fixture.manifestPath, "utf8")),
-    );
-    expect(rawSha256(fs.readFileSync(fixture.manifestPath)))
-      .toBe(fixture.recovery.manifestSha256);
-    expect(fs.readFileSync(fixture.backupPath(0)!)).toEqual(original);
-    expect(fixture.backupPath(1)).toBeNull();
-    for (const file of fixture.recovery.files) {
-      expect(path.basename(file.stagePath)).toMatch(/^\.ait-[0-9a-f]{32}\.stage$/);
-      expect(path.basename(file.restorePath)).toMatch(/^\.ait-[0-9a-f]{32}\.restore$/);
-      expect(fs.existsSync(fixture.targetPath(file.stagePath))).toBe(false);
-      expect(fs.existsSync(fixture.targetPath(file.restorePath))).toBe(false);
-    }
-    expect(fs.readdirSync(fixture.recovery.recordDirectory, { recursive: true }))
-      .toEqual(recordBefore);
-    expect(fs.readdirSync(fixture.root, { recursive: true })).toEqual(projectBefore);
-
-    const wrongFingerprint = structuredClone(fixture.recovery);
-    wrongFingerprint.setFingerprint = "f".repeat(64);
-    expect(describeWriteSet({
-      project: fixture.project,
-      version: fixture.version,
-      purpose: fixture.purpose,
-      writeSet: fixture.writeSet,
-      recovery: wrongFingerprint,
-    })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-
-    const inScopeStore = structuredClone(fixture.recovery);
-    inScopeStore.recordDirectory = path.join(fixture.root, "recovery");
-    expect(describeWriteSet({
-      project: fixture.project,
-      version: fixture.version,
-      purpose: fixture.purpose,
-      writeSet: fixture.writeSet,
-      recovery: inScopeStore,
-    })).toMatchObject({ ok: false, code: "INVALID_PATH" });
   });
 
-  it("applies, replays and restores real write/delete/new/empty bytes with recorded modes", async () => {
+  it("applies finite write/delete/new/empty bytes and preserves the requested file modes", async () => {
     const rewriteBefore = Buffer.from("rewrite-before", "utf8");
     const deleteBefore = Buffer.from("delete-before", "utf8");
-    const emptyBefore = Buffer.from("become-empty", "utf8");
-    const rewriteAfter = Buffer.from("rewrite-after\r\n\0", "utf8");
-    const newAfter = Buffer.from("new-file", "utf8");
-    const fixture = makeWriteRecoveryFixture([
+    const rewriteAfter = Buffer.from("rewrite-after\r\n\0雪", "utf8");
+    const newAfter = Buffer.from([0, 255, 13, 10, 65]);
+    const fixture = makeWriteSetFixture([
       { path: "data/rewrite.bin", before: rewriteBefore, action: "write", bytes: rewriteAfter, mode: 0o640 },
       { path: "data/delete.bin", before: deleteBefore, action: "delete" },
-      { path: "data/new.bin", before: null, action: "write", bytes: newAfter },
-      { path: "data/empty.bin", before: emptyBefore, action: "write", bytes: Buffer.alloc(0) },
-    ]);
-    const before = targetSnapshot(fixture);
-    const recordedMode = fixture.recovery.files[0]!.mode;
-
-    const applied = await fixture.run("apply");
-    expect(applied).toMatchObject({
+      { path: "fresh/new.bin", before: null, action: "write", bytes: newAfter, afterMode: 0o600 },
+      { path: "data/empty.bin", before: Buffer.from("become-empty"), action: "write", bytes: Buffer.alloc(0) },
+    ], { directoryMode: 0o700 });
+    const originalMode = fs.statSync(fixture.target("data/rewrite.bin")).mode & 0o7777;
+    const applied = await commitWriteSet({ writeSet: fixture.writeSet });
+    expect(applied).toEqual({
       ok: true,
       data: {
-        changed: ["data/rewrite.bin", "data/delete.bin", "data/new.bin", "data/empty.bin"],
-        recoveryId: fixture.recovery.recoveryId,
+        changed: ["data/delete.bin", "data/empty.bin", "data/rewrite.bin", "fresh/new.bin"],
+        afterFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
       },
     });
-    if (applied.ok) expect(applied.data.afterFingerprint).toMatch(/^[0-9a-f]{64}$/);
-    expect(fs.readFileSync(fixture.targetPath("data/rewrite.bin"))).toEqual(rewriteAfter);
-    expect(fs.existsSync(fixture.targetPath("data/delete.bin"))).toBe(false);
-    expect(fs.readFileSync(fixture.targetPath("data/new.bin"))).toEqual(newAfter);
-    expect(fs.readFileSync(fixture.targetPath("data/empty.bin"))).toHaveLength(0);
+    expect(fs.readFileSync(fixture.target("data/rewrite.bin"))).toEqual(rewriteAfter);
+    expect(fs.existsSync(fixture.target("data/delete.bin"))).toBe(false);
+    expect(fs.readFileSync(fixture.target("fresh/new.bin"))).toEqual(newAfter);
+    expect(fs.readFileSync(fixture.target("data/empty.bin"))).toEqual(Buffer.alloc(0));
+    expect(fs.readdirSync(fixture.root).sort()).toEqual(["data", "fresh"]);
     if (process.platform !== "win32") {
-      expect(fs.statSync(fixture.targetPath("data/rewrite.bin")).mode & 0o7777)
-        .toBe(recordedMode);
+      expect(fs.statSync(fixture.target("data/rewrite.bin")).mode & 0o7777).toBe(originalMode);
+      expect(fs.statSync(fixture.target("fresh/new.bin")).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(fixture.target("fresh")).mode & 0o777).toBe(0o700);
     }
+  });
 
-    const originalRename = mutableFs.promises.rename;
-    const rejectUnexpectedRename = async (): Promise<never> => {
-      throw injectedIoError("EUNEXPECTED", "rename-on-replay");
-    };
-    const replayed = await withPatchedPromiseFs(
-      "rename",
-      rejectUnexpectedRename,
-      () => fixture.run("apply"),
-    );
-    expect(replayed).toMatchObject({ ok: true, data: { changed: [] } });
-    expect(mutableFs.promises.rename).toBe(originalRename);
+  it("checks every selected before state before changing the first file", async () => {
+    const original = Buffer.from("original before");
+    const fixture = makeWriteSetFixture([
+      { path: "a-new.bin", before: null, action: "write", bytes: Buffer.from("must not appear") },
+      { path: "b-existing.bin", before: original, action: "write", bytes: Buffer.from("must not replace") },
+    ]);
+    const actual = Buffer.from("changed before the call");
+    fs.writeFileSync(fixture.target("b-existing.bin"), actual);
+    const result = await commitWriteSet({ writeSet: fixture.writeSet });
+    expect(result).toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
+    expect(fs.readFileSync(fixture.target("b-existing.bin"))).toEqual(actual);
+    expect(fs.existsSync(fixture.target("a-new.bin"))).toBe(false);
+    expect(fs.readdirSync(fixture.root)).toEqual(["b-existing.bin"]);
+  });
 
-    const restored = await fixture.run("restore");
-    expect(restored).toMatchObject({
+  it("keeps an already absent delete absent without creating its parent directories", async () => {
+    const fixture = makeWriteSetFixture([
+      { path: "never-created/nested/retired.bin", before: null, action: "delete" },
+    ]);
+    const first = await commitWriteSet({ writeSet: fixture.writeSet });
+    expect(first).toEqual({
       ok: true,
-      data: {
-        changed: ["data/rewrite.bin", "data/delete.bin", "data/new.bin", "data/empty.bin"],
-        recoveryId: fixture.recovery.recoveryId,
-      },
+      data: { changed: [], afterFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) },
     });
-    expectTargetSnapshot(fixture, before);
-    if (process.platform !== "win32") {
-      expect(fs.statSync(fixture.targetPath("data/rewrite.bin")).mode & 0o7777)
-        .toBe(recordedMode);
-    }
-    const restoreReplay = await withPatchedPromiseFs(
-      "rename",
-      rejectUnexpectedRename,
-      () => fixture.run("restore"),
-    );
-    expect(restoreReplay).toMatchObject({ ok: true, data: { changed: [] } });
+    expect(await commitWriteSet({ writeSet: fixture.writeSet })).toEqual(first);
+    expect(await readBytes({ scope: fixture.writeSet.scope, path: "never-created/nested/retired.bin" }))
+      .toEqual({ ok: true, data: { state: "absent" } });
+    expect(fs.readdirSync(fixture.root)).toEqual([]);
   });
 
-  it.each(["manifest-hash", "manifest-identity", "backup"] as const)(
-    "rejects corrupt persisted recovery evidence before business effects: %s",
-    async (corruption) => {
-      const beforeBytes = Buffer.from("protected-before", "utf8");
-      const fixture = makeWriteRecoveryFixture([
-        { path: "protected.bin", before: beforeBytes, action: "write", bytes: Buffer.from("after") },
-      ]);
-      if (corruption === "manifest-hash") {
-        fs.appendFileSync(fixture.manifestPath, " ", "utf8");
-      } else if (corruption === "manifest-identity") {
-        const parsed = JSON.parse(fs.readFileSync(fixture.manifestPath, "utf8")) as Record<string, JsonValue>;
-        parsed.recoveryId = `mu-${"f".repeat(64)}`;
-        const bytes = Buffer.from(`${canonicalJson(parsed)}\n`, "utf8");
-        fs.writeFileSync(fixture.manifestPath, bytes);
-        fixture.recovery.manifestSha256 = rawSha256(bytes);
-      } else {
-        fs.writeFileSync(fixture.backupPath(0)!, "corrupt-backup", "utf8");
-      }
-
-      const result = await fixture.run("apply");
-      expect(result).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-      expect(fs.readFileSync(fixture.targetPath("protected.bin"))).toEqual(beforeBytes);
-      expect(fs.existsSync(fixture.targetPath(fixture.recovery.files[0]!.stagePath))).toBe(false);
-    },
-  );
-
-  it("rejects foreign pre-state drift without replacing it", async () => {
-    const fixture = makeWriteRecoveryFixture([
-      { path: "drift.bin", before: Buffer.from("before"), action: "write", bytes: Buffer.from("after") },
+  it("reports a selected rename failure and restores only this call's changed files", async () => {
+    const firstBefore = Buffer.from("first-before\r\n\0雪", "utf8");
+    const deletedBefore = Buffer.from([0, 255, 65]);
+    const lastBefore = Buffer.from("last-before");
+    const fixture = makeWriteSetFixture([
+      { path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: Buffer.from("first-after"), mode: 0o640 },
+      { path: "b-delete.bin", before: deletedBefore, action: "delete" },
+      { path: "c-new-empty.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
+      { path: "d-fail.bin", before: lastBefore, action: "write", bytes: Buffer.from("last-after") },
     ]);
-    const foreign = Buffer.from("foreign-owner-bytes", "utf8");
-    fs.writeFileSync(fixture.targetPath("drift.bin"), foreign);
-    const result = await fixture.run("apply");
-    expect(result).toMatchObject({ ok: false, code: "STALE_INPUT" });
-    expect(fs.readFileSync(fixture.targetPath("drift.bin"))).toEqual(foreign);
-  });
-
-  it("preserves unauthorized scratch bytes and reports a recoverable partial site", async () => {
-    const fixture = makeWriteRecoveryFixture([
-      { path: "scratch.bin", before: Buffer.from("before"), action: "write", bytes: Buffer.from("after") },
-    ]);
-    const stage = fixture.targetPath(fixture.recovery.files[0]!.stagePath);
-    const foreign = Buffer.from("unapproved-scratch", "utf8");
-    fs.writeFileSync(stage, foreign);
-    const result = await fixture.run("apply");
-    expect(result).toMatchObject({
-      ok: false,
-      code: "RECOVERY_PENDING",
-      details: { effect: "partial", recoveryId: fixture.recovery.recoveryId },
-    });
-    expect(fs.readFileSync(stage)).toEqual(foreign);
-    expect(fs.readFileSync(fixture.targetPath("scratch.bin"), "utf8")).toBe("before");
-  });
-
-  it("binds operation grants to the requested apply/restore mode", async () => {
-    const fixture = makeWriteRecoveryFixture([
-      { path: "mode.bin", before: Buffer.from("before"), action: "write", bytes: Buffer.from("after") },
-    ]);
-    expect(await fixture.run("apply")).toMatchObject({ ok: true });
-    const applyUses = fixture.uses("apply");
-    if (!applyUses.ok) throw new Error(applyUses.error);
-    const denied = await fixture.run(
-      "restore",
-      applyUses.data.map((use) => use.grant),
-    );
-    expect(denied).toMatchObject({ ok: false, code: "OPERATION_SCOPE_MISMATCH" });
-    expect(fs.readFileSync(fixture.targetPath("mode.bin"), "utf8")).toBe("after");
-    expect(await fixture.run("restore")).toMatchObject({ ok: true });
-  });
-
-  it("snapshots write and recovery inputs before the first await so later mutation cannot expand effects", async () => {
-    const approvedAfter = Buffer.from("approved-after", "utf8");
-    const fixture = makeWriteRecoveryFixture([
-      { path: "approved.bin", before: Buffer.from("before"), action: "write", bytes: approvedAfter },
-    ]);
-    const originalChange = fixture.writeSet.changes[0];
-    if (originalChange?.action !== "write") throw new Error("expected write fixture");
-    const result = await fixture.run("apply", undefined, () => {
-      originalChange.path = "expanded.bin";
-      originalChange.bytes.fill(0x78);
-      fixture.recovery.files[0]!.path = "expanded.bin";
-      fixture.recovery.files[0]!.stagePath = ".ait-ffffffffffffffffffffffffffffffff.stage";
-      fixture.recovery.files[0]!.restorePath = ".ait-ffffffffffffffffffffffffffffffff.restore";
-    });
-
-    expect(result).toMatchObject({
-      ok: true,
-      data: { changed: ["approved.bin"] },
-    });
-    expect(fs.readFileSync(fixture.targetPath("approved.bin"))).toEqual(approvedAfter);
-    expect(fs.existsSync(fixture.targetPath("expanded.bin"))).toBe(false);
-    expect(fs.existsSync(fixture.targetPath(".ait-ffffffffffffffffffffffffffffffff.stage")))
-      .toBe(false);
-  });
-
-  it("loops through actual short writes until the complete stage bytes are durable", async () => {
-    const after = Buffer.from("0123456789-雪-abcdefghijklmnopqrstuvwxyz", "utf8");
-    const fixture = makeWriteRecoveryFixture([
-      { path: "short-write.bin", before: Buffer.from("before"), action: "write", bytes: after },
-    ]);
-    const result = await withScratchWriterBehavior("short", () => fixture.run("apply"));
-    expect(result).toMatchObject({ ok: true, data: { changed: ["short-write.bin"] } });
-    expect(fs.readFileSync(fixture.targetPath("short-write.bin"))).toEqual(after);
-    expect(await fixture.run("restore")).toMatchObject({ ok: true });
-  });
-
-  it.each(["zero", "sync-failure", "close-failure", "rename-failure"] as const)(
-    "keeps the original target and cleans owned scratch after %s",
-    async (failureKind) => {
-      const before = Buffer.from("stable-before", "utf8");
-      const fixture = makeWriteRecoveryFixture([
-        { path: "failure.bin", before, action: "write", bytes: Buffer.from("would-be-after") },
-      ]);
-      let result: Result<CommitResult>;
-      if (failureKind === "rename-failure") {
-        const originalRename = mutableFs.promises.rename;
-        const replacement = async (
-          source: fs.PathLike,
-          destination: fs.PathLike,
-        ): Promise<void> => {
-          if (path.basename(String(source)).endsWith(".stage")) {
-            throw injectedIoError("EACCES", "rename");
-          }
-          await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
-        };
-        result = await withPatchedPromiseFs("rename", replacement, () => fixture.run("apply"));
-      } else {
-        result = await withScratchWriterBehavior(failureKind, () => fixture.run("apply"));
-      }
-      expect(result).toMatchObject({
-        ok: false,
-        code: "WRITE_FAILED",
-        details: { effect: "rolled-back", recoveryId: fixture.recovery.recoveryId },
-      });
-      expect(fs.readFileSync(fixture.targetPath("failure.bin"))).toEqual(before);
-      expect(fs.existsSync(fixture.targetPath(fixture.recovery.files[0]!.stagePath))).toBe(false);
-      expect(fs.existsSync(fixture.targetPath(fixture.recovery.files[0]!.restorePath))).toBe(false);
-    },
-  );
-
-  it.each(["rewrite", "new", "delete", "empty"] as const)(
-    "compensates a successful %s first change when the next target rename fails",
-    async (firstKind) => {
-      const original = Buffer.from(`${firstKind}-before`, "utf8");
-      const first: RecoveryChangeSeed = firstKind === "new"
-        ? { path: "first.bin", before: null, action: "write", bytes: Buffer.from("new-after") }
-        : firstKind === "delete"
-          ? { path: "first.bin", before: original, action: "delete" }
-          : {
-              path: "first.bin",
-              before: original,
-              action: "write",
-              bytes: firstKind === "empty" ? Buffer.alloc(0) : Buffer.from("rewrite-after"),
-            };
-      const fixture = makeWriteRecoveryFixture([
-        first,
-        { path: "second.bin", before: Buffer.from("second-before"), action: "write", bytes: Buffer.from("second-after") },
-      ]);
-      const before = targetSnapshot(fixture);
-      const second = path.resolve(fixture.targetPath("second.bin"));
-      const originalRename = mutableFs.promises.rename;
-      const replacement = async (
-        source: fs.PathLike,
-        destination: fs.PathLike,
-      ): Promise<void> => {
-        if (
-          path.basename(String(source)).endsWith(".stage") &&
-          path.resolve(String(destination)) === second
-        ) {
-          throw injectedIoError("EACCES", "rename-second-target");
-        }
-        await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
-      };
-      const result = await withPatchedPromiseFs("rename", replacement, () => fixture.run("apply"));
-      expect(result).toMatchObject({
-        ok: false,
-        code: "WRITE_FAILED",
-        details: { effect: "rolled-back", recoveryId: fixture.recovery.recoveryId },
-      });
-      expectTargetSnapshot(fixture, before);
-    },
-  );
-
-  it("does not overwrite foreign drift discovered during compensation", async () => {
-    const fixture = makeWriteRecoveryFixture([
-      { path: "first.bin", before: Buffer.from("first-before"), action: "write", bytes: Buffer.from("first-after") },
-      { path: "second.bin", before: Buffer.from("second-before"), action: "write", bytes: Buffer.from("second-after") },
-    ]);
-    const first = fixture.targetPath("first.bin");
-    const second = path.resolve(fixture.targetPath("second.bin"));
-    const foreign = Buffer.from("foreign-drift-during-compensation", "utf8");
+    const unrelated = Buffer.from("unselected bytes\r\n\0", "utf8");
+    fs.writeFileSync(fixture.target("unselected.bin"), unrelated);
+    const originalMode = fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777;
     const originalRename = mutableFs.promises.rename;
-    let failed = false;
-    const replacement = async (
-      source: fs.PathLike,
-      destination: fs.PathLike,
-    ): Promise<void> => {
-      if (
-        !failed &&
-        path.basename(String(source)).endsWith(".stage") &&
-        path.resolve(String(destination)) === second
-      ) {
-        failed = true;
-        fs.writeFileSync(first, foreign);
-        throw injectedIoError("EACCES", "rename-second-target");
+    let injected = false;
+    const replacement = async (source: fs.PathLike, destination: fs.PathLike): Promise<void> => {
+      if (!injected && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
+        injected = true;
+        throw injectedIoError("EIO", "rename-selected-target");
       }
       await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
     };
-    const result = await withPatchedPromiseFs("rename", replacement, () => fixture.run("apply"));
+    const result = await withPatchedPromiseFs("rename", replacement,
+      () => commitWriteSet({ writeSet: fixture.writeSet }));
+    expect(injected).toBe(true);
+    expect(mutableFs.promises.rename).toBe(originalRename);
     expect(result).toMatchObject({
       ok: false,
-      code: "RECOVERY_PENDING",
-      details: { effect: "partial", recoveryId: fixture.recovery.recoveryId },
-    });
-    expect(fs.readFileSync(first)).toEqual(foreign);
-    expect(fs.readFileSync(fixture.targetPath("second.bin"), "utf8"))
-      .toBe("second-before");
-  });
-
-  it("rejects a target-parent link replaced with an out-of-scope directory", async () => {
-    const before = Buffer.from("same-before", "utf8");
-    const fixture = makeWriteRecoveryFixture([
-      { path: "safe/payload.bin", before, action: "write", bytes: Buffer.from("after") },
-    ]);
-    const originalDirectory = fixture.targetPath("safe-original");
-    fs.renameSync(fixture.targetPath("safe"), originalDirectory);
-    const outside = mkTmp();
-    fs.writeFileSync(path.join(outside, "payload.bin"), before);
-    fs.symlinkSync(
-      outside,
-      fixture.targetPath("safe"),
-      process.platform === "win32" ? "junction" : "dir",
-    );
-
-    const result = await fixture.run("apply");
-    expect(result).toMatchObject({ ok: false, code: "INVALID_PATH" });
-    expect(fs.readFileSync(path.join(outside, "payload.bin"))).toEqual(before);
-    expect(fs.readFileSync(path.join(originalDirectory, "payload.bin"))).toEqual(before);
-  });
-
-  it("allows a governed project.init write set to create missing docs and meta roots", async () => {
-    const readme = Buffer.from("# initialized\n", "utf8");
-    const metadata = Buffer.from('{"schema":"spec-evolution/1"}\n', "utf8");
-    const fixture = makeWriteRecoveryFixture([
-      {
-        path: "project-docs/docs/README.md",
-        before: null,
-        action: "write",
-        bytes: readme,
-      },
-      {
-        path: "project-docs/.meta/project.json",
-        before: null,
-        action: "write",
-        bytes: metadata,
-      },
-    ], { purpose: "project.init", createProjectRoots: false });
-
-    expect(fs.existsSync(fixture.project.docsRoot)).toBe(false);
-    expect(fs.existsSync(fixture.project.metaRoot)).toBe(false);
-    expect(fixture.recovery.createdDirectories).toEqual([
-      "project-docs",
-      "project-docs/.meta",
-      "project-docs/docs",
-    ]);
-    const relativeStore = path.relative(
-      fixture.project.cwd,
-      fixture.recovery.recordDirectory,
-    );
-    expect(relativeStore === ".." || relativeStore.startsWith(`..${path.sep}`)).toBe(true);
-
-    const applied = await fixture.run("apply");
-    expect(applied).toMatchObject({
-      ok: true,
-      data: {
-        changed: [
-          "project-docs/docs/README.md",
-          "project-docs/.meta/project.json",
-        ],
+      code: "WRITE_FAILED",
+      details: {
+        effect: "rolled-back",
+        issues: expect.arrayContaining([expect.objectContaining({
+          code: "WRITE_FAILED", file: "d-fail.bin", message: expect.stringContaining("EIO"),
+        })]),
       },
     });
-    expect(fs.readFileSync(path.join(fixture.project.docsRoot, "README.md")))
-      .toEqual(readme);
-    expect(fs.readFileSync(path.join(fixture.project.metaRoot, "project.json")))
-      .toEqual(metadata);
-
-    expect(await fixture.run("restore")).toMatchObject({ ok: true });
-    expect(fs.existsSync(path.join(fixture.root, "project-docs"))).toBe(false);
-  });
-
-  it.each(["docs-symlink", "meta-file"] as const)(
-    "rejects an existing unsafe init project root before effects: %s",
-    async (kind) => {
-      const fixture = makeWriteRecoveryFixture([
-        {
-          path: "project-docs/docs/README.md",
-          before: null,
-          action: "write",
-          bytes: Buffer.from("docs"),
-        },
-        {
-          path: "project-docs/.meta/project.json",
-          before: null,
-          action: "write",
-          bytes: Buffer.from("meta"),
-        },
-      ], { purpose: "project.init", createProjectRoots: false });
-      const projectDocs = path.join(fixture.root, "project-docs");
-      fs.mkdirSync(projectDocs);
-      if (kind === "docs-symlink") {
-        const outside = mkTmp();
-        fs.symlinkSync(
-          outside,
-          fixture.project.docsRoot,
-          process.platform === "win32" ? "junction" : "dir",
-        );
-      } else {
-        fs.writeFileSync(fixture.project.metaRoot, "not-a-directory", "utf8");
-      }
-
-      const result = await fixture.run("apply");
-      expect(result).toMatchObject({ ok: false, code: "INVALID_PATH" });
-      expect(fs.existsSync(path.join(fixture.project.docsRoot, "README.md"))).toBe(false);
-      if (kind === "meta-file") {
-        expect(fs.readFileSync(fixture.project.metaRoot, "utf8"))
-          .toBe("not-a-directory");
-      }
-    },
-  );
-
-  it("removes only empty planned ancestors and preserves foreign directory content as partial", async () => {
-    const clean = makeWriteRecoveryFixture([
-      { path: "new/nested/output.bin", before: null, action: "write", bytes: Buffer.from("created") },
-    ]);
-    expect(clean.recovery.createdDirectories).toEqual(["new", "new/nested"]);
-    expect(await clean.run("apply")).toMatchObject({ ok: true });
-    expect(await clean.run("restore")).toMatchObject({ ok: true });
-    expect(fs.existsSync(clean.targetPath("new"))).toBe(false);
-
-    const occupied = makeWriteRecoveryFixture([
-      { path: "new/nested/output.bin", before: null, action: "write", bytes: Buffer.from("created") },
-    ]);
-    expect(await occupied.run("apply")).toMatchObject({ ok: true });
-    const foreign = occupied.targetPath("new/nested/foreign.txt");
-    fs.writeFileSync(foreign, "foreign", "utf8");
-    const restored = await occupied.run("restore");
-    expect(restored).toMatchObject({
-      ok: false,
-      code: "RECOVERY_PENDING",
-      details: { effect: "partial", recoveryId: occupied.recovery.recoveryId },
-    });
-    expect(fs.existsSync(occupied.targetPath("new/nested/output.bin"))).toBe(false);
-    expect(fs.readFileSync(foreign, "utf8")).toBe("foreign");
-  });
-});
-
-describe("unit_atomic_io | E3 transaction modes and checkpoint boundaries", () => {
-  it("applies directoryMode/afterMode through a real transaction and restores original mode on compensation", async () => {
-    const existingBefore = Buffer.from("existing-before", "utf8");
-    const completed = makeE3TransactionFixture(
-      [[
-        {
-          path: "permissions/new/nested.bin",
-          before: null,
-          action: "write",
-          bytes: Buffer.from("new-after", "utf8"),
-          afterMode: 0o600,
-        },
-        {
-          path: "permissions/existing.bin",
-          before: existingBefore,
-          action: "write",
-          bytes: Buffer.from("existing-after", "utf8"),
-          mode: 0o640,
-          afterMode: 0o600,
-        },
-      ]],
-      { directoryMode: 0o700 },
-    );
-    const existingOriginalMode =
-      fs.statSync(completed.target("permissions/existing.bin")).mode & 0o7777;
-    const completedPlan = await prepareMutation(completed.input);
-    expect(completedPlan.ok, JSON.stringify(completedPlan)).toBe(true);
-    if (!completedPlan.ok) throw new Error(completedPlan.error);
-    expect(completedPlan.data.input.fileSets[0]?.scope.directoryMode).toBe(0o700);
-    expect(completedPlan.data.fileExecutions[0]?.recovery.files).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          path: "permissions/new/nested.bin",
-          mode: null,
-          afterMode: 0o600,
-        }),
-        expect.objectContaining({
-          path: "permissions/existing.bin",
-          mode: existingOriginalMode,
-          afterMode: 0o600,
-        }),
-      ]),
-    );
-    expect(await executeE3Transaction(completed, completedPlan.data)).toMatchObject({
-      ok: true,
-      data: { status: "completed" },
-    });
-    expect(fs.readFileSync(completed.target("permissions/new/nested.bin"), "utf8"))
-      .toBe("new-after");
-    expect(fs.readFileSync(completed.target("permissions/existing.bin"), "utf8"))
-      .toBe("existing-after");
+    expect(fs.readFileSync(fixture.target("a-rewrite.bin"))).toEqual(firstBefore);
+    expect(fs.readFileSync(fixture.target("b-delete.bin"))).toEqual(deletedBefore);
+    expect(fs.existsSync(fixture.target("c-new-empty.bin"))).toBe(false);
+    expect(fs.readFileSync(fixture.target("d-fail.bin"))).toEqual(lastBefore);
+    expect(fs.readFileSync(fixture.target("unselected.bin"))).toEqual(unrelated);
+    expect(fs.readdirSync(fixture.root).sort())
+      .toEqual(["a-rewrite.bin", "b-delete.bin", "d-fail.bin", "unselected.bin"]);
     if (process.platform !== "win32") {
-      expect(fs.statSync(completed.target("permissions/new")).mode & 0o777)
-        .toBe(0o700);
-      expect(fs.statSync(completed.target("permissions/new/nested.bin")).mode & 0o777)
-        .toBe(0o600);
-      expect(fs.statSync(completed.target("permissions/existing.bin")).mode & 0o777)
-        .toBe(0o600);
-    }
-
-    const rolledBack = makeE3TransactionFixture(
-      [
-        [{
-          path: "permissions/restore.bin",
-          before: existingBefore,
-          action: "write",
-          bytes: Buffer.from("restore-after", "utf8"),
-          mode: 0o640,
-          afterMode: 0o600,
-        }],
-        [{
-          path: "permissions/fail.bin",
-          before: Buffer.from("fail-before", "utf8"),
-          action: "write",
-          bytes: Buffer.from("fail-after", "utf8"),
-        }],
-      ],
-      { directoryMode: 0o700 },
-    );
-    const originalMode =
-      fs.statSync(rolledBack.target("permissions/restore.bin")).mode & 0o7777;
-    const rollbackPlan = await prepareMutation(rolledBack.input);
-    if (!rollbackPlan.ok) throw new Error(rollbackPlan.error);
-    const outcome = await failE3BusinessRename(
-      rolledBack.target("permissions/fail.bin"),
-      () => executeE3Transaction(rolledBack, rollbackPlan.data),
-    );
-    expect(outcome).toMatchObject({
-      ok: true,
-      data: { status: "rolled-back" },
-    });
-    expect(fs.readFileSync(rolledBack.target("permissions/restore.bin")))
-      .toEqual(existingBefore);
-    if (process.platform !== "win32") {
-      expect(fs.statSync(rolledBack.target("permissions/restore.bin")).mode & 0o7777)
-        .toBe(originalMode);
+      expect(fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777).toBe(originalMode);
     }
   });
 
-  it("creates a cold external checkpoint with disjoint durable read/write scopes", async () => {
-    const home = mkTmp();
-    await withE3Home(home, async () => {
-      const root = mkTmp();
-      const projectDocs = path.join(root, "project-docs");
-      fs.mkdirSync(path.join(projectDocs, "docs"), { recursive: true });
-      fs.mkdirSync(path.join(projectDocs, ".meta"), { recursive: true });
-      const project: ProjectContext = {
-        cwd: path.resolve(root),
-        docsRoot: path.resolve(projectDocs, "docs"),
-        metaRoot: path.resolve(projectDocs, ".meta"),
-      };
-      const roots = await resolveRepositoryStorageRoots({ project });
-      if (!roots.ok) throw new Error(roots.error);
-      expect(fs.readdirSync(home)).toEqual([]);
-      expect(fs.existsSync(roots.data.checkpointRoot)).toBe(false);
-      expect(fs.existsSync(roots.data.recoveryRoot)).toBe(false);
-
-      const target = path.join(roots.data.checkpointRoot, "foundation", "cold.bin");
-      const relative = posixPath(path.relative(home, target));
-      const bytes = Buffer.from("cold-checkpoint\n", "utf8");
-      const fixture = makeE3TransactionFixture(
-        [[{
-          path: relative,
-          before: null,
-          action: "write",
-          bytes,
-          afterMode: 0o600,
-        }]],
-        {
-          root,
-          scopeRoot: home,
-          recoveryRoot: null,
-          purpose: "project.checkpoint",
-          version: { kind: "baseline" },
-          directoryMode: 0o700,
-        },
-      );
-      const planned = await prepareMutation(fixture.input);
-      expect(planned.ok, JSON.stringify(planned)).toBe(true);
-      if (!planned.ok) throw new Error(planned.error);
-      expect(fs.readdirSync(home)).toEqual([]);
-      expect(planned.data.input.fileSets[0]?.scope).toMatchObject({
-        root: path.resolve(home),
-        directoryMode: 0o700,
-      });
-      expect(planned.data.storage.root).toBe(roots.data.recoveryRoot);
-      expect(planned.data.fileExecutions[0]?.recovery.createdDirectories)
-        .not.toContain(".ait");
-
-      const executed = await executeE3Transaction(fixture, planned.data);
-      expect(executed).toMatchObject({
-        ok: true,
-        data: { status: "completed", changed: [target] },
-      });
-      expect(fs.readFileSync(target)).toEqual(bytes);
-      expect(fs.existsSync(roots.data.recoveryRoot)).toBe(true);
-      expect(fs.existsSync(roots.data.checkpointRoot)).toBe(true);
-      if (process.platform !== "win32") {
-        expect(fs.statSync(target).mode & 0o777).toBe(0o600);
-        expect(fs.statSync(path.dirname(target)).mode & 0o777).toBe(0o700);
-      }
-
-      const byMutation = await readMutation({
-        project,
-        mutationId: fixture.input.mutationId,
-      });
-      expect(byMutation).toMatchObject({
-        ok: true,
-        data: { state: "completed", plan: { fingerprint: planned.data.fingerprint } },
-      });
-      if (!byMutation.ok || byMutation.data === null) {
-        throw new Error("cold checkpoint transaction was not independently readable");
-      }
-      const byRecovery = await readMutation({
-        project,
-        recoveryId: byMutation.data.plan.storage.recoveryId,
-      });
-      expect(byRecovery).toMatchObject({
-        ok: true,
-        data: { state: "completed", plan: { fingerprint: planned.data.fingerprint } },
-      });
-      expect(await readBytes({
-        scope: { root: roots.data.checkpointRoot },
-        path: "foundation/cold.bin",
-      })).toMatchObject({ ok: true, data: { state: "loaded", sha256: rawSha256(bytes) } });
-    });
-  });
-
-  it("preserves foreign evidence in a newly created directory during real transaction compensation", async () => {
-    const fixture = makeE3TransactionFixture(
-      [
-        [{
-          path: "evidence/new/output.bin",
-          before: null,
-          action: "write",
-          bytes: Buffer.from("owned-output", "utf8"),
-          afterMode: 0o600,
-        }],
-        [{
-          path: "evidence/fail.bin",
-          before: Buffer.from("fail-before", "utf8"),
-          action: "write",
-          bytes: Buffer.from("fail-after", "utf8"),
-        }],
-      ],
-      { directoryMode: 0o700 },
-    );
-    const planned = await prepareMutation(fixture.input);
-    if (!planned.ok) throw new Error(planned.error);
-    expect(planned.data.fileExecutions[0]?.recovery.createdDirectories)
-      .toEqual(["evidence/new"]);
-    const foreign = fixture.target("evidence/new/foreign-evidence.txt");
-    const result = await failE3BusinessRename(
-      fixture.target("evidence/fail.bin"),
-      () => executeE3Transaction(fixture, planned.data),
-      () => fs.writeFileSync(foreign, "foreign-evidence", "utf8"),
-    );
-    expect(result).toMatchObject({
-      ok: true,
-      data: {
-        status: "rolled-back",
-        recoveryId: planned.data.storage.recoveryId,
-      },
-    });
-    expect(fs.existsSync(fixture.target("evidence/new/output.bin"))).toBe(false);
-    expect(fs.readFileSync(foreign, "utf8")).toBe("foreign-evidence");
-    const record = await readMutation({
-      project: fixture.project,
-      recoveryRoot: fixture.recoveryRoot!,
-      mutationId: fixture.input.mutationId,
-    });
-    expect(record).toMatchObject({
-      ok: true,
-      data: { state: "rolled-back", canResume: true },
-    });
-  });
-
-  it("rejects invalid modes, delete afterMode, and unknown fields before durable effects", async () => {
-    const cases: Array<{
-      name: string;
-      deleteSeed?: boolean;
-      mutate(input: Record<string, unknown>): void;
-    }> = [
-      {
-        name: "directoryMode outside 0o777",
-        mutate(input) {
-          const fileSets = input.fileSets as Array<{ scope: Record<string, unknown> }>;
-          fileSets[0]!.scope.directoryMode = 0o1000;
-        },
-      },
-      {
-        name: "negative afterMode",
-        mutate(input) {
-          const fileSets = input.fileSets as Array<{ changes: Array<Record<string, unknown>> }>;
-          fileSets[0]!.changes[0]!.afterMode = -1;
-        },
-      },
-      {
-        name: "delete afterMode",
-        deleteSeed: true,
-        mutate(input) {
-          const fileSets = input.fileSets as Array<{ changes: Array<Record<string, unknown>> }>;
-          fileSets[0]!.changes[0]!.afterMode = 0o600;
-        },
-      },
-      {
-        name: "unknown scope field",
-        mutate(input) {
-          const fileSets = input.fileSets as Array<{ scope: Record<string, unknown> }>;
-          fileSets[0]!.scope.recursive = true;
-        },
-      },
-      {
-        name: "unknown write field",
-        mutate(input) {
-          const fileSets = input.fileSets as Array<{ changes: Array<Record<string, unknown>> }>;
-          fileSets[0]!.changes[0]!.chmod = 0o600;
-        },
-      },
-      {
-        name: "unknown prepare field",
-        mutate(input) {
-          input.preview = true;
-        },
-      },
-    ];
-
-    for (const testCase of cases) {
-      const before = Buffer.from(`${testCase.name}-before`, "utf8");
-      const fixture = makeE3TransactionFixture(
-        [[testCase.deleteSeed
-          ? {
-              path: "invalid/target.bin",
-              before,
-              action: "delete",
-            }
-          : {
-              path: "invalid/target.bin",
-              before,
-              action: "write",
-              bytes: Buffer.from("must-not-apply", "utf8"),
-            }]],
-      );
-      const invalid = structuredClone(fixture.input) as unknown as Record<string, unknown>;
-      testCase.mutate(invalid);
-      expect(
-        await prepareMutation(invalid as unknown as MutationPrepareInput),
-        testCase.name,
-      ).toMatchObject({
-        ok: false,
-        code: "USAGE_ERROR",
-        details: { effect: "none" },
-      });
-      expect(fs.readFileSync(fixture.target("invalid/target.bin"))).toEqual(before);
-      expect(fs.readdirSync(fixture.recoveryRoot!)).toEqual([]);
-    }
-  });
 });
 
 describe("module_foundation_foundation_tests", () => {
-  it("normalizes, reads, commits, observes a restore failure, then restores exact original bytes", async () => {
-    const before = Buffer.from(" 雪\r\n\0module-before ", "utf8");
-    const after = Buffer.from("雪\n\0module-after", "utf8");
-    const fixture = makeWriteRecoveryFixture([
-      { path: "artifacts/module.bin", before, action: "write", bytes: after, mode: 0o640 },
-    ]);
-    expect(normalizePath({
-      scope: fixture.writeSet.scope,
-      path: "artifacts/./module.bin",
-    })).toMatchObject({ ok: true, data: { relative: "artifacts/module.bin" } });
-    const initial = await readBytes({
-      scope: fixture.writeSet.scope,
-      path: "artifacts/module.bin",
-    });
-    expect(initial).toMatchObject({
-      ok: true,
-      data: { state: "loaded", sha256: rawSha256(before) },
-    });
+  it("composes root, configuration, finite bytes, schema and hashes without executing Git", async () => {
+    const syncGit = vi.spyOn(gitRunner, "runGitSync");
+    const asyncGit = vi.spyOn(gitRunner, "runGit");
+    try {
+      const cwd = mkTmp();
+      makeLegalSkeleton(cwd);
+      const project = resolveProjectRoot(cwd);
+      saveModel(path.join(project.root, "config.yaml"), {
+        acceptanceCommand: "shared-command", sharedUnknown: ["keep"],
+      });
+      writeLocalConfig(project.root, { acceptance_command: "local-command", skillDir: "/local/skill" });
+      expect(loadAcceptanceCommand(project.root)).toBe("local-command");
+      expect(loadConfig(project.root)).toMatchObject({
+        sharedUnknown: ["keep"], skillDir: "/local/skill",
+      });
 
-    expect(await fixture.run("apply")).toMatchObject({
-      ok: true,
-      data: { changed: ["artifacts/module.bin"] },
-    });
-    const written = await readBytes({
-      scope: fixture.writeSet.scope,
-      path: "artifacts/module.bin",
-    });
-    expect(written).toMatchObject({
-      ok: true,
-      data: { state: "loaded", sha256: rawSha256(after) },
-    });
-    if (written.ok && written.data.state === "loaded") {
-      expect(Buffer.from(written.data.bytes)).toEqual(after);
-    }
-
-    const originalRename = mutableFs.promises.rename;
-    const failRestoreRename = async (
-      source: fs.PathLike,
-      destination: fs.PathLike,
-    ): Promise<void> => {
-      if (path.basename(String(source)).endsWith(".restore")) {
-        throw injectedIoError("EACCES", "restore-rename");
-      }
-      await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
-    };
-    const failedRestore = await withPatchedPromiseFs(
-      "rename",
-      failRestoreRename,
-      () => fixture.run("restore"),
-    );
-    expect(failedRestore).toMatchObject({
-      ok: false,
-      code: "RECOVERY_PENDING",
-      details: { effect: "partial", recoveryId: fixture.recovery.recoveryId },
-    });
-    expect(fs.readFileSync(fixture.targetPath("artifacts/module.bin"))).toEqual(after);
-
-    expect(await fixture.run("restore")).toMatchObject({
-      ok: true,
-      data: { changed: ["artifacts/module.bin"] },
-    });
-    const restored = await readBytes({
-      scope: fixture.writeSet.scope,
-      path: "artifacts/module.bin",
-    });
-    expect(restored).toMatchObject({
-      ok: true,
-      data: { state: "loaded", sha256: rawSha256(before) },
-    });
-    if (restored.ok && restored.data.state === "loaded") {
-      expect(Buffer.from(restored.data.bytes)).toEqual(before);
+      const model = { name: "foundation 雪", count: 2 };
+      const encoded = encodeRecord({ format: "yaml", value: model });
+      expect(encoded.ok).toBe(true);
+      if (!encoded.ok) throw new Error(encoded.error);
+      const binary = Buffer.from([0, 255, 13, 10, 65]);
+      const writeSet: WriteSet = {
+        scope: { root: project.root },
+        changes: [
+          { path: "docs/generated.yaml", before: { state: "absent" }, action: "write", bytes: encoded.data.bytes },
+          { path: "docs/empty.bin", before: { state: "absent" }, action: "write", bytes: new Uint8Array() },
+          { path: "docs/binary.bin", before: { state: "absent" }, action: "write", bytes: binary },
+        ],
+      };
+      expect(normalizePath({ scope: writeSet.scope, path: "docs/./generated.yaml" }))
+        .toMatchObject({ ok: true, data: { relative: "docs/generated.yaml" } });
+      expect(await readBytes({ scope: writeSet.scope, path: "docs/generated.yaml" }))
+        .toEqual({ ok: true, data: { state: "absent" } });
+      expect(await commitWriteSet({ writeSet })).toMatchObject({
+        ok: true, data: { changed: ["docs/binary.bin", "docs/empty.bin", "docs/generated.yaml"] },
+      });
+      const schema = z.object({ name: z.string(), count: z.number() }).strict();
+      expect(loadModel(ensureWithin(project.root, "docs/generated.yaml"), schema)).toEqual(model);
+      const loaded = await readBytes({ scope: writeSet.scope, path: "docs/generated.yaml" });
+      expect(loaded).toMatchObject({
+        ok: true, data: { state: "loaded", sha256: rawSha256(encoded.data.bytes) },
+      });
+      if (!loaded.ok || loaded.data.state !== "loaded") throw new Error("Expected generated YAML bytes");
+      expect(decodeRecord({ format: "yaml", bytes: loaded.data.bytes })).toEqual({ ok: true, data: { value: model } });
+      expect(fingerprint({ mode: "raw", bytes: loaded.data.bytes }))
+        .toEqual({ ok: true, data: { sha256: loaded.data.sha256 } });
+      expect(fs.readFileSync(path.join(project.docs, "binary.bin"))).toEqual(binary);
+      expect(fs.readFileSync(path.join(project.docs, "empty.bin"))).toEqual(Buffer.alloc(0));
+      expect(fs.readdirSync(project.meta)).toEqual([]);
+      expect(syncGit).not.toHaveBeenCalled();
+      expect(asyncGit).not.toHaveBeenCalled();
+    } finally {
+      asyncGit.mockRestore();
+      syncGit.mockRestore();
     }
   });
 });
@@ -3236,3 +1233,4 @@ describe("config_store", () => {
     });
   });
 });
+

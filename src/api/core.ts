@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { isProxy } from "node:util/types";
 import { Worker } from "node:worker_threads";
 import type {
   GitCredentialHandler,
@@ -9,7 +8,7 @@ import type {
   GitCredentialResponse,
 } from "../git/types.js";
 import { evaluateWriteGuard } from "../orchestration/guard-decisions.js";
-import type { ApiResult, CoreApi, CoreApiOptions, CoreProgressEvent } from "./types.js";
+import type { ApiResult, CoreApi, CoreApiOptions, CoreProgressEvent, FailureDetails } from "./types.js";
 
 type IoGroup = Exclude<keyof CoreApi, "guard">;
 type Operation = {
@@ -27,60 +26,16 @@ class UsageError extends Error {
   }
 }
 
-/** Read data properties without invoking caller getters or losing symbols. */
-function dataEntries(input: object): Array<[string, unknown]> {
-  if (isProxy(input)) throw new UsageError("参数不能使用代理对象");
-  const entries: Array<[string, unknown]> = [];
-  for (const key of Reflect.ownKeys(input)) {
-    if (typeof key !== "string") throw new UsageError("参数不能使用 symbol 字段");
-    const descriptor = Object.getOwnPropertyDescriptor(input, key);
-    if (descriptor === undefined || !("value" in descriptor)) {
-      throw new UsageError(`参数不能使用访问器：${key}`);
-    }
-    entries.push([key, descriptor.value]);
-  }
-  return entries;
-}
-
-function plainObject(input: unknown): input is Record<string, unknown> {
-  if (!isRecord(input) || isProxy(input)) return false;
-  const prototype: unknown = Object.getPrototypeOf(input);
-  return prototype === Object.prototype || prototype === null;
-}
-
 /**
- * Snapshot transport data only; executeOperation owns all business schemas.
- * Retain unknown and non-enumerable string fields so worker validation sees
- * them, including undefined values. Never normalize a missing argument to {}.
+ * Capture normal call data before waiting for the project's write queue.
+ * executeOperation owns the business schemas, including unknown fields.
  */
 function snapshotArgument(args: unknown[]): unknown {
   if (args.length > 1) throw new UsageError("只接受一个参数对象");
-  const seen = new WeakMap<object, object>();
-  const copy = (value: unknown): unknown => {
-    if (typeof value === "function" || typeof value === "symbol") {
-      throw new UsageError("参数包含无法传输的数据");
-    }
-    if (value === null || typeof value !== "object") return value;
-    if (isProxy(value) || (!Array.isArray(value) && !plainObject(value))) {
-      throw new UsageError("参数对象须为普通对象或数组");
-    }
-    const previous = seen.get(value);
-    if (previous !== undefined) return previous;
-    const snapshot: object = Array.isArray(value) ? new Array<unknown>(value.length) : {};
-    seen.set(value, snapshot);
-    for (const [key, item] of dataEntries(value)) {
-      if (Array.isArray(value) && key === "length") continue;
-      Object.defineProperty(snapshot, key, {
-        value: copy(item), enumerable: true, writable: true, configurable: true,
-      });
-    }
-    return snapshot;
-  };
   try {
-    return copy(args[0]);
-  } catch (error) {
-    if (error instanceof UsageError) throw error;
-    throw new UsageError("无法建立参数快照");
+    return structuredClone(args[0]);
+  } catch {
+    throw new UsageError("参数包含无法传输的数据");
   }
 }
 
@@ -88,12 +43,11 @@ function snapshotArgument(args: unknown[]): unknown {
 function localInput(args: unknown[], allowed: readonly string[], optional = false): Record<string, unknown> {
   if (args.length > 1) throw new UsageError("只接受一个参数对象");
   const input = args[0] === undefined && optional ? {} : args[0];
-  if (!plainObject(input)) throw new UsageError("参数须为普通对象");
-  const entries = dataEntries(input);
-  for (const [key] of entries) {
+  if (!isRecord(input)) throw new UsageError("参数须为对象");
+  for (const key of Object.keys(input)) {
     if (!allowed.includes(key)) throw new UsageError(`未知参数：${key}`);
   }
-  return Object.fromEntries(entries);
+  return input;
 }
 
 const writeOperations = new Set<Operation>([
@@ -108,20 +62,36 @@ const writeOperations = new Set<Operation>([
 function isWrite(operation: Operation, input: unknown): boolean {
   if (operation === "project.init") return !isRecord(input) || input.check !== true;
   if (operation === "publish.push") return !isRecord(input) || input.dryRun !== true;
+  if (operation === "fsd.confirm" && isRecord(input) && input.reviewContext === true) return false;
   if (operation === "prd.create" || operation === "fsd.create"
     || operation === "tdd.create" || operation === "fsd.decompose") {
-    return isRecord(input) && input.content !== undefined;
+    if (!isRecord(input)) return true;
+    if (Object.hasOwn(input, "evolution")) {
+      return !isRecord(input.evolution) || input.evolution.kind !== "analyze";
+    }
+    return input.content !== undefined;
   }
   return writeOperations.has(operation);
 }
 
 function failure(error: unknown): Failure {
   const record = typeof error === "object" && error !== null ? error as Record<string, unknown> : undefined;
+  const details = failureDetails(record?.details);
   return {
     ok: false,
     code: typeof record?.code === "string" && record.code.length > 0 ? record.code : "INTERNAL_ERROR",
     error: typeof record?.message === "string" ? record.message : String(error),
+    ...(details === null ? {} : { details }),
   };
+}
+
+function beforeDispatchFailure(error: unknown): Failure {
+  const result = failure(error);
+  return { ...result, details: { effect: "none", retryable: false, issues: [] } };
+}
+
+function transportUnknown(message: string): Failure {
+  return { ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: message };
 }
 
 // All clients in this module share the queue and callback context. No project
@@ -129,13 +99,30 @@ function failure(error: unknown): Failure {
 const writes = new Map<string, Promise<void>>();
 const callbackContext = new AsyncLocalStorage<boolean>();
 
-function serialize(cwd: string, work: () => Promise<ApiResult<object>>): Promise<ApiResult<object>> {
+interface WorkerRun {
+  result: Promise<ApiResult<object>>;
+  /** Resolves only when no worker was started or its thread really stopped. */
+  stopped: Promise<void>;
+}
+
+function serialize(cwd: string, work: () => WorkerRun): Promise<ApiResult<object>> {
   const normalized = path.normalize(cwd);
   const key = process.platform === "win32" ? normalized.toLowerCase() : normalized;
   const previous = writes.get(key) ?? Promise.resolve();
-  const result = previous.then(work, work);
-  const finished = result.then(() => undefined, () => undefined);
+  let release!: () => void;
+  const finished = new Promise<void>((resolve) => { release = resolve; });
   writes.set(key, finished);
+  const start = (): Promise<ApiResult<object>> => {
+    try {
+      const execution = work();
+      void execution.stopped.then(release);
+      return execution.result;
+    } catch (error) {
+      release();
+      return Promise.resolve(beforeDispatchFailure(error));
+    }
+  };
+  const result = previous.then(start, start);
   void finished.then(() => {
     if (writes.get(key) === finished) writes.delete(key);
   });
@@ -155,14 +142,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function exactKeys(value: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): boolean {
+  const keys = Object.keys(value);
+  return required.every((key) => Object.hasOwn(value, key))
+    && keys.every((key) => required.includes(key) || optional.includes(key));
+}
+
+function failureDetails(value: unknown): FailureDetails | null {
+  if (!isRecord(value) || !exactKeys(value, ["effect", "retryable", "issues"])) return null;
+  if (typeof value.effect !== "string" || !["none", "rolled_back", "partial"].includes(value.effect)
+    || typeof value.retryable !== "boolean"
+    || !Array.isArray(value.issues)) return null;
+  const issues: FailureDetails["issues"] = [];
+  for (const issue of value.issues) {
+    if (!isRecord(issue) || !exactKeys(issue, ["code", "message"], ["chunk_id", "file"])
+      || typeof issue.code !== "string" || issue.code.length === 0 || typeof issue.message !== "string"
+      || Object.hasOwn(issue, "chunk_id") && typeof issue.chunk_id !== "string"
+      || Object.hasOwn(issue, "file") && typeof issue.file !== "string") return null;
+    issues.push({ code: issue.code, message: issue.message,
+      ...(typeof issue.chunk_id === "string" ? { chunk_id: issue.chunk_id } : {}),
+      ...(typeof issue.file === "string" ? { file: issue.file } : {}) });
+  }
+  return { effect: value.effect as FailureDetails["effect"], retryable: value.retryable, issues };
+}
+
 function isResult(value: unknown): value is ApiResult<object> {
-  return isRecord(value) && (value.ok === true
-    ? isRecord(value.data)
-    : value.ok === false && typeof value.code === "string" && value.code.length > 0 && typeof value.error === "string");
+  if (!isRecord(value)) return false;
+  if (value.ok === true) return exactKeys(value, ["ok", "data"]) && isRecord(value.data);
+  if (value.ok !== false || typeof value.code !== "string" || value.code.length === 0 || typeof value.error !== "string") return false;
+  if (value.code === "TRANSPORT_RESULT_UNKNOWN") return exactKeys(value, ["ok", "code", "error"]);
+  return exactKeys(value, ["ok", "code", "error"], ["details"])
+    && (!Object.hasOwn(value, "details") || failureDetails(value.details) !== null);
 }
 
 function isProgress(value: unknown, operation: string, operationId: string): value is CoreProgressEvent {
-  return isRecord(value) && value.operation === operation && value.operationId === operationId
+  return isRecord(value) && exactKeys(value, ["operation", "operationId", "stage", "status"])
+    && value.operation === operation && value.operationId === operationId
     && typeof value.stage === "string" && progressStages.has(value.stage)
     && typeof value.status === "string" && progressStatuses.has(value.status);
 }
@@ -184,7 +199,7 @@ function notify(listener: CoreApiOptions["onProgress"], event: CoreProgressEvent
 const credentialReasons = new Set(["missing", "rejected", "denied", "unknown"]);
 
 function isCredentialRequest(value: unknown): value is GitCredentialRequest {
-  if (!plainObject(value)) return false;
+  if (!isRecord(value)) return false;
   const keys = Object.keys(value);
   if (keys.some((key) => !["url", "operation", "reason", "username", "attempt", "canStore"].includes(key))
     || !["url", "operation", "reason", "attempt", "canStore"].every((key) => Object.hasOwn(value, key))) {
@@ -203,24 +218,15 @@ function credentialField(value: unknown): value is string {
 }
 
 function credentialResponse(value: unknown): GitCredentialResponse | null {
-  if (!plainObject(value)) return null;
-  let entries: Array<[string, unknown]>;
-  try {
-    entries = dataEntries(value);
-  } catch {
-    return null;
-  }
-  if (entries.some(([key]) => !["username", "password", "storage"].includes(key))) return null;
-  const response = Object.fromEntries(entries) as Record<string, unknown>;
-  const storage = response.storage;
-  if (!Object.hasOwn(response, "username") || !Object.hasOwn(response, "password")
-    || !credentialField(response.username) || !credentialField(response.password)
+  if (!isRecord(value) || !exactKeys(value, ["username", "password"], ["storage"])) return null;
+  const storage = value.storage;
+  if (!credentialField(value.username) || !credentialField(value.password)
     || (storage !== undefined && storage !== "store")) {
     return null;
   }
   return {
-    username: response.username,
-    password: response.password,
+    username: value.username,
+    password: value.password,
     ...(storage === "store" ? { storage } : {}),
   };
 }
@@ -237,8 +243,12 @@ function runWorker(
   listener: CoreApiOptions["onProgress"],
   credentialHandler: GitCredentialHandler | undefined,
   gitUsername: string | undefined,
-): Promise<ApiResult<object>> {
-  return new Promise((resolve) => {
+): WorkerRun {
+  let resolveResult!: (result: ApiResult<object>) => void;
+  let resolveStopped!: () => void;
+  const result = new Promise<ApiResult<object>>((resolve) => { resolveResult = resolve; });
+  const stopped = new Promise<void>((resolve) => { resolveStopped = resolve; });
+  {
     let worker: Worker;
     const operationId = randomUUID();
     try {
@@ -252,11 +262,14 @@ function runWorker(
         execArgv: [], stdout: true, stderr: true,
       });
     } catch (error) {
-      resolve(failure(error));
-      return;
+      resolveResult(beforeDispatchFailure(error));
+      resolveStopped();
+      return { result, stopped };
     }
     let pending: ApiResult<object> | undefined;
     let settled = false;
+    let threadStopped = false;
+    let terminationRequested = false;
     const credentialRequests = new Set<string>();
     const credentialTimers = new Map<string, NodeJS.Timeout>();
     const clearCredentialRequests = (): void => {
@@ -264,37 +277,48 @@ function runWorker(
       credentialTimers.clear();
       credentialRequests.clear();
     };
-    const finish = (result: ApiResult<object>): void => {
+    const finish = (value: ApiResult<object>): void => {
       if (settled) return;
       settled = true;
+      clearCredentialRequests();
+      resolveResult(value);
+    };
+    const finishStopped = (): void => {
+      if (threadStopped) return;
+      threadStopped = true;
       clearCredentialRequests();
       worker.off("message", onMessage);
       worker.off("messageerror", onError);
       worker.off("error", onError);
       worker.off("exit", onExit);
-      resolve(result);
+      resolveStopped();
     };
-    const complete = (result: ApiResult<object>): void => {
-      if (pending !== undefined || settled) return;
-      pending = result;
-      // A result is authoritative only after executeOperation completed. Stop
-      // any remaining handles and await exit before releasing the write queue.
+    const stop = (): void => {
+      if (threadStopped || terminationRequested) return;
+      terminationRequested = true;
       try {
-        void worker.terminate().then(
-          () => finish(result),
-          (error: unknown) => finish(failure(error)),
-        );
-      } catch (error) {
-        finish(failure(error));
+        void worker.terminate().then(finishStopped, () => {
+          // A rejection proves neither thread exit nor a domain failure.
+          // The exit listener and write gate remain until actual termination.
+        });
+      } catch {
+        // Keep the actual exit observer and the same-cwd write gate.
       }
     };
-    const onError = (error: unknown): void => complete(failure(error));
-    const onExit = (code: number): void => finish(pending ?? {
-      ok: false, code: "INTERNAL_ERROR", error: `Worker 在返回结果前退出（exitCode=${code}）`,
-    });
+    const complete = (value: ApiResult<object>): void => {
+      if (pending !== undefined || settled) return;
+      pending = value;
+      finish(value);
+      stop();
+    };
+    const onError = (): void => complete(transportUnknown("Worker 传输失败，领域结果未知"));
+    const onExit = (code: number): void => {
+      finish(pending ?? transportUnknown(`Worker 在返回有效领域结果前退出（exitCode=${code}），领域结果未知`));
+      finishStopped();
+    };
     const respondToCredential = (requestId: string, request: GitCredentialRequest): void => {
       if (credentialHandler === undefined || credentialRequests.has(requestId)) {
-        complete({ ok: false, code: "INTERNAL_ERROR", error: "Worker 返回了无效认证请求" });
+        complete(transportUnknown("Worker 返回了无效认证请求，领域结果未知"));
         return;
       }
       credentialRequests.add(requestId);
@@ -311,8 +335,8 @@ function runWorker(
             kind: "credential-response", requestId, response,
             ...(error === undefined ? {} : { error }),
           });
-        } catch (postError) {
-          complete(failure(postError));
+        } catch {
+          complete(transportUnknown("无法传输认证响应，领域结果未知"));
         }
       };
       credentialTimers.set(requestId, setTimeout(() => {
@@ -338,17 +362,17 @@ function runWorker(
     };
     const onMessage = (message: unknown): void => {
       if (pending !== undefined || settled) return;
-      if (isRecord(message) && message.kind === "progress"
+      if (isRecord(message) && exactKeys(message, ["kind", "event"]) && message.kind === "progress"
         && isProgress(message.event, operation, operationId)) {
         notify(listener, message.event);
-      } else if (isRecord(message) && Object.keys(message).length === 3 && message.kind === "credential"
+      } else if (isRecord(message) && exactKeys(message, ["kind", "requestId", "request"]) && message.kind === "credential"
         && typeof message.requestId === "string" && message.requestId.length > 0
         && isCredentialRequest(message.request)) {
         respondToCredential(message.requestId, message.request);
-      } else if (isRecord(message) && message.kind === "result" && isResult(message.result)) {
+      } else if (isRecord(message) && exactKeys(message, ["kind", "result"]) && message.kind === "result" && isResult(message.result)) {
         complete(message.result);
       } else {
-        complete({ ok: false, code: "INTERNAL_ERROR", error: "Worker 返回了无效消息" });
+        complete(transportUnknown("Worker 返回了无效消息，领域结果未知"));
       }
     };
     worker.on("message", onMessage);
@@ -358,7 +382,8 @@ function runWorker(
     // Explicit streams keep incidental domain output off the host's stdout.
     worker.stdout?.resume();
     worker.stderr?.resume();
-  });
+  }
+  return { result, stopped };
 }
 
 /** Create an inert client bound to the caller's current working directory. */
@@ -385,12 +410,12 @@ export function createCoreApi(options?: CoreApiOptions): CoreApi {
       if (writing && callbackContext.getStore() === true) {
         throw new UsageError("回调不能重入写操作");
       }
-      const work = (): Promise<ApiResult<object>> => runWorker(
+      const work = (): WorkerRun => runWorker(
         cwd, operation, input, listener, credentialHandler, gitUsername,
       );
-      return await (writing ? serialize(cwd, work) : work());
+      return await (writing ? serialize(cwd, work) : work().result);
     } catch (error) {
-      return failure(error);
+      return beforeDispatchFailure(error);
     }
   };
   // The public signatures (including delivery overloads) are supplied by

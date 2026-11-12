@@ -12,20 +12,17 @@
  */
 
 import * as fs from "node:fs";
-import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { TextDecoder } from "node:util";
 import { ZodError } from "zod";
 import { parse as parseYaml } from "yaml";
 import type { ProjectRoot } from "../foundation/root.js";
 import { loadYaml, saveModel, dumpModel, YamlIoError } from "../foundation/yaml.js";
-import { ensureWithin, readBytes, withVerifiedOperation } from "../foundation/io.js";
+import { commitWriteSet, ensureWithin, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import type * as Protocol from "../protocol/types.js";
-import { readConfiguration } from "../foundation/config.js";
 import { parseFile, type ParsedFile } from "../doc-model/chunk-parser.js";
 import { IndexManager } from "../indexing/index-manager.js";
-import { executeMutation, prepareMutation } from "../transactions/mutations.js";
 import { readMutationSnapshot, readSpecSnapshot } from "./snapshot.js";
 import {
   BaselineIndexSchema,
@@ -383,6 +380,24 @@ function uriToChunkMap(...graphs: SpecGraph[]): Map<string, string> {
 // SpecGraphStore
 // ─────────────────────────────────────────────────────────────
 
+const legacyGraphSyncPreflightFailures = new WeakSet<Error>();
+
+/** 包内直属适配器专用；init/merge 可能已写入，嵌套 sync 不自行附 none。 */
+export function isLegacyGraphSyncPreflightFailure(error: unknown): error is Error {
+  return error instanceof Error && legacyGraphSyncPreflightFailures.has(error);
+}
+
+function legacyGraphSyncPreflight<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof Error && !("details" in error && error.details !== undefined)) {
+      legacyGraphSyncPreflightFailures.add(error);
+    }
+    throw error;
+  }
+}
+
 export class SpecGraphStore {
   private readonly root: ProjectRoot;
 
@@ -414,6 +429,7 @@ export class SpecGraphStore {
   sync(): SpecGraph {
     const indexes = new IndexManager(this.root);
 
+    const { basePath, base } = legacyGraphSyncPreflight(() => {
     // baseline
     const basePath = this.graphPath(BASELINE);
     const prevBase = readGraph(basePath);
@@ -435,6 +451,8 @@ export class SpecGraphStore {
     // sync 绝不从文档内容推断/建立 fsd-declaration 边——它们由 new_model 域的
     // FSD create 流程建立与对账（Python 同构：sync 只保留，不创建）。
     preserveExplicitEdges(prevBase, base);
+    return { basePath, base };
+    });
 
     const written = writeGraph(basePath, base);
 
@@ -791,24 +809,11 @@ type RuntimeSchema<T> = {
 
 type StableFileState = Exclude<Foundation.FileState, { state: "unreadable" }>;
 
-interface LegacySyncPlan {
+interface GraphSyncUpdate {
   graph: Specs.StoredGraph;
   writes: Foundation.WriteSet;
-  sourceRevision: Protocol.Sha256;
-  sources: { path: Protocol.ProjectPath; state: StableFileState }[];
-  versions: Protocol.VersionId[];
 }
 
-interface NewSyncPlan {
-  graph: Specs.StoredGraph;
-  writes: Foundation.WriteSet;
-  sourceRevision: Protocol.Sha256;
-  before: Specs.MutationSnapshot[];
-  inventorySources: { path: Protocol.ProjectPath; state: StableFileState }[];
-  versions: Protocol.VersionId[];
-}
-
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const VERSION_ID_PATTERN = /^v\d+\.\d+$/;
 const ZERO_SHA256 = "0".repeat(64);
 const NEW_PROFILE_PATH = "project-docs/.meta/profile.json";
@@ -826,7 +831,6 @@ function resultFailure<T>(
     field?: string;
     retryable?: boolean;
     effect?: "none" | "rolled-back" | "partial";
-    recoveryId?: string | null;
     issueCode?: string;
   } = {},
 ): Protocol.Result<T> {
@@ -845,7 +849,6 @@ function resultFailure<T>(
       issues: [issue],
       retryable: options.retryable ?? false,
       effect: options.effect ?? "none",
-      recoveryId: options.recoveryId ?? null,
     },
   };
 }
@@ -853,20 +856,9 @@ function resultFailure<T>(
 function plainDataRecord(value: unknown): Record<string, unknown> | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return null;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  for (const key of Reflect.ownKeys(descriptors)) {
-    if (typeof key !== "string") return null;
-    const descriptor = descriptors[key];
-    if (descriptor === undefined || descriptor.get !== undefined || descriptor.set !== undefined) {
-      return null;
-    }
-  }
-  const output: Record<string, unknown> = {};
-  for (const [key, descriptor] of Object.entries(descriptors)) {
-    output[key] = descriptor.value;
-  }
-  return output;
+  return prototype === Object.prototype || prototype === null
+    ? value as Record<string, unknown>
+    : null;
 }
 
 function pathIdentity(value: string): string {
@@ -1191,323 +1183,10 @@ export async function readStoredGraph(input: {
   }
 }
 
-function sourceDigest(
-  labels: readonly string[],
-  states: readonly { path: Protocol.ProjectPath; state: StableFileState }[],
-): Protocol.Sha256 {
-  const hash = createHash("sha256").update("ait-specgraph-sync-source/1\0", "utf8");
-  for (const label of [...labels].sort(compareStr)) {
-    hash.update(`label\0${label}\0`, "utf8");
-  }
-  for (const item of [...states].sort((left, right) => compareStr(left.path, right.path))) {
-    hash.update(`path\0${item.path}\0${item.state.state}\0`, "utf8");
-    if (item.state.state === "loaded") hash.update(item.state.sha256, "utf8");
-    hash.update("\0", "utf8");
-  }
-  return hash.digest("hex");
-}
-
-function writeSetFingerprint(writeSet: Foundation.WriteSet): Protocol.Sha256 {
-  const hash = createHash("sha256").update("ait-specgraph-sync-write/1\0", "utf8");
-  hash.update(path.resolve(writeSet.scope.root), "utf8");
-  for (const change of [...writeSet.changes].sort((left, right) => compareStr(left.path, right.path))) {
-    hash.update(`\0${change.path}\0${change.before.state}\0`, "utf8");
-    if (change.before.state === "loaded") hash.update(change.before.sha256, "utf8");
-    hash.update(`\0${change.action}\0`, "utf8");
-    if (change.action === "write") {
-      hash.update(createHash("sha256").update(change.bytes).digest("hex"), "utf8");
-    }
-  }
-  return hash.digest("hex");
-}
-
 function beforeOf(state: StableFileState): Foundation.Before {
   return state.state === "loaded"
     ? { state: "loaded", sha256: state.sha256 }
     : { state: "absent" };
-}
-
-function matchesBefore(state: StableFileState, before: Foundation.Before): boolean {
-  return before.state === "absent"
-    ? state.state === "absent"
-    : state.state === "loaded" && state.sha256 === before.sha256;
-}
-
-function matchesPlannedAfter(state: StableFileState, change: Foundation.Write): boolean {
-  if (change.action === "delete") return state.state === "absent";
-  return state.state === "loaded" && state.sha256 === createHash("sha256")
-    .update(change.bytes)
-    .digest("hex");
-}
-
-async function revalidateSourceFiles(input: {
-  project: Protocol.ProjectContext;
-  sources: readonly { path: Protocol.ProjectPath; state: StableFileState }[];
-  writes: Foundation.WriteSet;
-  revision: Protocol.Sha256;
-}): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  const changes = new Map(input.writes.changes.map((change) => [change.path, change]));
-  for (const source of input.sources) {
-    const current = await observeProjectFile(input.project, source.path);
-    if (!current.ok) return current;
-    const change = changes.get(source.path);
-    if (change === undefined) {
-      if (!matchesBefore(current.data, beforeOf(source.state))) {
-        return resultFailure("STALE_INPUT", `source changed during specgraph maintenance: ${source.path}`, {
-          file: source.path,
-          retryable: true,
-        });
-      }
-      continue;
-    }
-    if (!matchesBefore(source.state, change.before)) {
-      return resultFailure(
-        "SOURCE_INVALID",
-        `planned before state does not match captured source: ${source.path}`,
-        { file: source.path },
-      );
-    }
-    if (
-      !matchesBefore(current.data, change.before) &&
-      !matchesPlannedAfter(current.data, change)
-    ) {
-      return resultFailure(
-        "STALE_INPUT",
-        `target is neither at its approved before nor planned after state: ${source.path}`,
-        { file: source.path, retryable: true },
-      );
-    }
-  }
-  return resultSuccess({ revision: input.revision });
-}
-
-async function enumerateProjectDirectory(
-  project: Protocol.ProjectContext,
-  root: Protocol.ProjectPath,
-): Protocol.AsyncResult<Protocol.ProjectPath[]> {
-  const absoluteRoot = path.resolve(project.cwd, root);
-  if (
-    pathIdentity(absoluteRoot) !== pathIdentity(project.cwd) &&
-    !pathIdentity(absoluteRoot).startsWith(`${pathIdentity(project.cwd)}${path.sep}`)
-  ) {
-    return resultFailure("INVALID_PATH", `directory escapes project: ${root}`, { file: root });
-  }
-  let rootStat: fs.Stats;
-  try {
-    rootStat = await fs.promises.lstat(absoluteRoot);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return resultFailure("STALE_INPUT", `directory disappeared during maintenance: ${root}`, {
-        file: root,
-        retryable: true,
-      });
-    }
-    return resultFailure("READ_FAILED", `cannot inspect ${root}: ${String((error as Error).message)}`, {
-      file: root,
-    });
-  }
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    return resultFailure("SOURCE_INVALID", `${root} must be a real directory`, { file: root });
-  }
-  const files: Protocol.ProjectPath[] = [];
-  const walk = async (directory: string): Promise<Protocol.Failure | null> => {
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      return resultFailure<never>(
-        "READ_FAILED",
-        `cannot enumerate ${root}: ${String((error as Error).message)}`,
-        { file: root },
-      ) as Protocol.Failure;
-    }
-    entries.sort((left, right) => compareStr(left.name, right.name));
-    for (const entry of entries) {
-      const absolute = path.join(directory, entry.name);
-      if (entry.isSymbolicLink()) {
-        return resultFailure<never>(
-          "SOURCE_INVALID",
-          `symbolic link is not a valid specification source: ${absolute}`,
-          { file: root },
-        ) as Protocol.Failure;
-      }
-      if (entry.isDirectory()) {
-        const nested = await walk(absolute);
-        if (nested !== null) return nested;
-        continue;
-      }
-      if (!entry.isFile()) {
-        return resultFailure<never>(
-          "SOURCE_INVALID",
-          `unsupported directory entry: ${absolute}`,
-          { file: root },
-        ) as Protocol.Failure;
-      }
-      files.push(path.relative(project.cwd, absolute).replace(/\\/g, "/"));
-    }
-    return null;
-  };
-  const problem = await walk(absoluteRoot);
-  if (problem !== null) return problem;
-  files.sort(compareStr);
-  return resultSuccess(files);
-}
-
-async function revalidateNewSync(
-  plan: NewSyncPlan,
-): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  const sourcesByPath = new Map<Protocol.ProjectPath, StableFileState>();
-  const addSource = (
-    source: { path: Protocol.ProjectPath; state: StableFileState },
-  ): Protocol.Result<null> => {
-    const existing = sourcesByPath.get(source.path);
-    if (existing !== undefined) {
-      if (
-        existing.state !== source.state.state ||
-        (existing.state === "loaded" &&
-          (source.state.state !== "loaded" || existing.sha256 !== source.state.sha256))
-      ) {
-        return resultFailure(
-          "SOURCE_INVALID",
-          `captured views disagree about source ${source.path}`,
-          { file: source.path },
-        );
-      }
-      return resultSuccess(null);
-    }
-    sourcesByPath.set(
-      source.path,
-      source.state.state === "absent"
-        ? { state: "absent" }
-        : {
-            state: "loaded",
-            sha256: source.state.sha256,
-            bytes: new Uint8Array(source.state.bytes),
-          },
-    );
-    return resultSuccess(null);
-  };
-  for (const before of plan.before) {
-    for (const entry of before.storage.entries) {
-      const added = addSource({
-        path: entry.path,
-        state: entry.state === "absent"
-          ? { state: "absent" }
-          : {
-              state: "loaded",
-              sha256: entry.sha256,
-              bytes: new Uint8Array(entry.bytes),
-            },
-      });
-      if (!added.ok) return added;
-    }
-  }
-  for (const source of plan.inventorySources) {
-    const added = addSource(source);
-    if (!added.ok) return added;
-  }
-  const files = await revalidateSourceFiles({
-    project: plan.before[0]!.semantic.project,
-    sources: [...sourcesByPath].map(([pathValue, state]) => ({ path: pathValue, state })),
-    writes: plan.writes,
-    revision: plan.sourceRevision,
-  });
-  if (!files.ok) return files;
-  const roots = new Map<string, Specs.StorageSnapshot["completeRoots"][number]>();
-  for (const before of plan.before) {
-    for (const completeRoot of before.storage.completeRoots) {
-      const key = `${graphVersionLabel(completeRoot.version)}\0${completeRoot.root}`;
-      const existing = roots.get(key);
-      if (
-        existing !== undefined &&
-        canonical([...existing.filePaths].sort(compareStr)) !==
-          canonical([...completeRoot.filePaths].sort(compareStr))
-      ) {
-        return resultFailure(
-          "SOURCE_INVALID",
-          `captured views disagree about document inventory ${completeRoot.root}`,
-          { file: completeRoot.root },
-        );
-      }
-      roots.set(key, completeRoot);
-    }
-  }
-  for (const completeRoot of roots.values()) {
-    const current = await enumerateProjectDirectory(
-      plan.before[0]!.semantic.project,
-      completeRoot.root,
-    );
-    if (!current.ok) return current;
-    const expected = [...completeRoot.filePaths].sort(compareStr);
-    if (
-      current.data.length !== expected.length ||
-      current.data.some((file, index) => file !== expected[index])
-    ) {
-      return resultFailure(
-        "STALE_INPUT",
-        `document inventory changed during specgraph maintenance: ${completeRoot.root}`,
-        { file: completeRoot.root, retryable: true },
-      );
-    }
-  }
-  const configuration = await readConfiguration({
-    project: plan.before[0]!.semantic.project,
-    profile: "spec-evolution/1",
-  });
-  if (!configuration.ok) return configuration;
-  if (plan.before.some((before) => configuration.data.fingerprint !== before.policy.fingerprint)) {
-    return resultFailure(
-      "STALE_INPUT",
-      "configuration changed during specgraph maintenance",
-      { retryable: true },
-    );
-  }
-  let versions: string[];
-  try {
-    versions = new IndexManager(
-      projectRootFromContext(plan.before[0]!.semantic.project),
-    ).listVersions();
-  } catch (error) {
-    return caughtFailure(error, "cannot revalidate version inventory");
-  }
-  if (
-    versions.length !== plan.versions.length ||
-    versions.some((version, index) => version !== plan.versions[index])
-  ) {
-    return resultFailure("STALE_INPUT", "version inventory changed during specgraph maintenance", {
-      retryable: true,
-    });
-  }
-  return resultSuccess({ revision: plan.sourceRevision });
-}
-
-async function revalidateLegacySync(
-  project: Protocol.ProjectContext,
-  plan: LegacySyncPlan,
-): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> {
-  const files = await revalidateSourceFiles({
-    project,
-    sources: plan.sources,
-    writes: plan.writes,
-    revision: plan.sourceRevision,
-  });
-  if (!files.ok) return files;
-  let versions: string[];
-  try {
-    versions = new IndexManager(projectRootFromContext(project)).listVersions();
-  } catch (error) {
-    return caughtFailure(error, "cannot revalidate version inventory");
-  }
-  if (
-    versions.length !== plan.versions.length ||
-    versions.some((version, index) => version !== plan.versions[index])
-  ) {
-    return resultFailure("STALE_INPUT", "version inventory changed during specgraph maintenance", {
-      retryable: true,
-    });
-  }
-  return resultSuccess({ revision: plan.sourceRevision });
 }
 
 function normalizedGraphCandidate(file: string, value: SpecGraph): Protocol.Result<SpecGraph> {
@@ -1662,23 +1341,16 @@ function graphWrite(
 
 async function planLegacySync(
   project: Protocol.ProjectContext,
-): Protocol.AsyncResult<LegacySyncPlan> {
+): Protocol.AsyncResult<GraphSyncUpdate> {
   try {
     const root = projectRootFromContext(project);
     const indexes = new IndexManager(root);
     const versions = indexes.listVersions();
-    const observed: { path: Protocol.ProjectPath; state: StableFileState }[] = [];
-    const observe = async (file: Protocol.ProjectPath): Protocol.AsyncResult<StableFileState> => {
-      const state = await observeProjectFile(project, file);
-      if (state.ok) observed.push({ path: file, state: state.data });
-      return state;
-    };
-
     const baseIndexPath = indexProjectPath();
     const baseGraphPath = graphProjectPath();
     const [baseIndexState, baseGraphState] = await Promise.all([
-      observe(baseIndexPath),
-      observe(baseGraphPath),
+      observeProjectFile(project, baseIndexPath),
+      observeProjectFile(project, baseGraphPath),
     ]);
     if (!baseIndexState.ok) return baseIndexState;
     if (!baseGraphState.ok) return baseGraphState;
@@ -1734,7 +1406,7 @@ async function planLegacySync(
 
     for (const version of versions) {
       const versionIndexPath = indexProjectPath(version);
-      const versionIndexState = await observe(versionIndexPath);
+      const versionIndexState = await observeProjectFile(project, versionIndexPath);
       if (!versionIndexState.ok) return versionIndexState;
       const versionIndex = decodeYamlState(
         versionIndexState.data,
@@ -1763,7 +1435,7 @@ async function planLegacySync(
       }
 
       const versionGraphPath = graphProjectPath(version);
-      const versionGraphState = await observe(versionGraphPath);
+      const versionGraphState = await observeProjectFile(project, versionGraphPath);
       if (!versionGraphState.ok) return versionGraphState;
       const previous = decodeYamlState(
         versionGraphState.data,
@@ -1816,18 +1488,6 @@ async function planLegacySync(
     return resultSuccess({
       graph: baseOutput.data.graph as Specs.StoredGraph,
       writes: { scope: { root: project.cwd }, changes: writes },
-      sourceRevision: sourceDigest(versions, observed),
-      sources: observed.map((source) => ({
-        path: source.path,
-        state: source.state.state === "absent"
-          ? { state: "absent" }
-          : {
-              state: "loaded",
-              sha256: source.state.sha256,
-              bytes: new Uint8Array(source.state.bytes),
-            },
-      })),
-      versions: [...versions],
     });
   } catch (error) {
     return caughtFailure(error, "syncSpecgraph legacy planning failed");
@@ -1863,20 +1523,18 @@ async function detectProjectProfile(
   return resultSuccess("spec-evolution/1");
 }
 
-async function planNewSync(project: Protocol.ProjectContext): Protocol.AsyncResult<NewSyncPlan> {
+async function planNewSync(project: Protocol.ProjectContext): Protocol.AsyncResult<GraphSyncUpdate> {
   let versions: Protocol.VersionId[];
   try {
     versions = new IndexManager(projectRootFromContext(project)).listVersions();
   } catch (error) {
     return caughtFailure(error, "cannot enumerate versions for new-profile sync");
   }
-  const inventorySources: { path: Protocol.ProjectPath; state: StableFileState }[] = [];
   const unmerged: Protocol.VersionId[] = [];
   for (const version of versions) {
     const file = `project-docs/.meta/versions/${version}.yaml`;
     const state = await observeProjectFile(project, file);
     if (!state.ok) return state;
-    inventorySources.push({ path: file, state: state.data });
     if (state.data.state === "absent") {
       return resultFailure("SOURCE_MISSING", `version metadata is missing: ${file}`, { file });
     }
@@ -1937,91 +1595,20 @@ async function planNewSync(project: Protocol.ProjectContext): Protocol.AsyncResu
   }
   const projected = snapshotStoredGraph(baseline.semantic);
   if (!projected.ok) return projected;
-  const revisionHash = createHash("sha256").update("ait-specgraph-new-sync/1\0", "utf8");
-  for (const version of versions) revisionHash.update(`version\0${version}\0`, "utf8");
-  for (const snapshot of snapshots) {
-    revisionHash.update(
-      `${graphVersionLabel(snapshot.semantic.version)}\0${snapshot.revision}\0`,
-      "utf8",
-    );
-  }
-  for (const source of inventorySources) {
-    revisionHash.update(`${source.path}\0${source.state.state}\0`, "utf8");
-    if (source.state.state === "loaded") revisionHash.update(source.state.sha256, "utf8");
-  }
   return resultSuccess({
     graph: projected.data,
     writes: {
       scope: { root: project.cwd },
       changes: [...changes.values()].sort((left, right) => compareStr(left.path, right.path)),
     },
-    sourceRevision: revisionHash.digest("hex"),
-    before: snapshots,
-    inventorySources,
-    versions: [...versions],
   });
-}
-
-async function commitSyncWrites(input: {
-  project: Protocol.ProjectContext;
-  sourceRevision: Protocol.Sha256;
-  writes: Foundation.WriteSet;
-  revalidate: () => Protocol.AsyncResult<{ revision: Protocol.Sha256 }>;
-}): Protocol.AsyncResult<null> {
-  if (input.writes.changes.length === 0) return resultSuccess(null);
-  if (!SHA256_PATTERN.test(input.sourceRevision)) {
-    return resultFailure("SOURCE_INVALID", "sync source revision is not a SHA-256 digest");
-  }
-  const requestFingerprint = writeSetFingerprint(input.writes);
-  const mutationId = `specgraph-sync-${createHash("sha256")
-    .update(`${input.sourceRevision}\0${requestFingerprint}`, "utf8")
-    .digest("hex")}`;
-  const purpose = "spec.apply";
-  const prepared = await prepareMutation({
-    project: input.project,
-    mutationId,
-    requestFingerprint,
-    intent: {
-      version: { kind: "baseline" },
-      purpose,
-      sourceRevision: input.sourceRevision,
-    },
-    fileSets: [input.writes],
-  });
-  if (!prepared.ok) return prepared;
-  const approval: Foundation.OperationApproval = {
-    project: input.project,
-    version: { kind: "baseline" },
-    purpose,
-    expectedRevision: input.sourceRevision,
-    grants: prepared.data.executionUses.map((use) => use.grant),
-  };
-  const executed = await withVerifiedOperation<null>({
-    authorize: async () => resultSuccess(approval),
-    revalidate: async () => input.revalidate(),
-    execute: async (operation) => {
-      const outcome = await executeMutation({ operation, plan: prepared.data });
-      if (!outcome.ok) return outcome;
-      if (outcome.data.status === "completed") return resultSuccess(null);
-      return resultFailure(
-        "WRITE_FAILED",
-        `specgraph maintenance ended ${outcome.data.status}`,
-        {
-          effect: outcome.data.status === "rolled-back" ? "rolled-back" : "partial",
-          recoveryId: outcome.data.recoveryId,
-          retryable: outcome.data.status === "rolled-back",
-        },
-      );
-    },
-  });
-  return executed;
 }
 
 /**
- * Explicit graph maintenance. New storage is materialized only from a verified
+ * Explicit graph maintenance. New storage is materialized from its captured
  * semantic/mutation snapshot. Legacy storage is rebuilt from actual indexes,
  * preserving every supported explicit edge and rejecting unknown/dangling
- * authority. All writes execute as one finite, revalidated transaction.
+ * authority. The resulting finite file set is committed in this call.
  */
 export async function syncSpecgraph(input: {
   project: Protocol.ProjectContext;
@@ -2041,37 +1628,13 @@ export async function syncSpecgraph(input: {
     if (!project.ok) return project;
     const profile = await detectProjectProfile(project.data);
     if (!profile.ok) return profile;
-
-    if (profile.data === "spec-evolution/1") {
-      const planned = await planNewSync(project.data);
-      if (!planned.ok) return planned;
-      const committed = await commitSyncWrites({
-        project: project.data,
-        sourceRevision: planned.data.sourceRevision,
-        writes: planned.data.writes,
-        revalidate: async () => revalidateNewSync(planned.data),
-      });
-      if (!committed.ok) return committed;
-      const semantic = await readSpecSnapshot({
-        project: project.data,
-        version: { kind: "baseline" },
-      });
-      if (!semantic.ok) return semantic;
-      const projected = snapshotStoredGraph(semantic.data);
-      return projected.ok ? resultSuccess({ graph: projected.data }) : projected;
-    }
-
-    const planned = await planLegacySync(project.data);
+    const planned = profile.data === "spec-evolution/1"
+      ? await planNewSync(project.data)
+      : await planLegacySync(project.data);
     if (!planned.ok) return planned;
-    const committed = await commitSyncWrites({
-      project: project.data,
-      sourceRevision: planned.data.sourceRevision,
-      writes: planned.data.writes,
-      revalidate: async () => revalidateLegacySync(project.data, planned.data),
-    });
+    const committed = await commitWriteSet({ writeSet: planned.data.writes });
     if (!committed.ok) return committed;
-    const stored = await readStoredGraph({ project: project.data });
-    return stored;
+    return resultSuccess({ graph: planned.data.graph });
   } catch (error) {
     return caughtFailure(error, "syncSpecgraph failed");
   }

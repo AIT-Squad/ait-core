@@ -1,2817 +1,868 @@
 /**
- * [TDD]-repository_history - durable repository checkpoints and finite plans.
+ * [TDD]-repository_history - explicit version repository boundaries.
  *
- * This module owns project-level repository coordination only. Repository
- * snapshots, codecs, mutation planning, Git effects, journals, compensation,
- * and recovery records remain owned by Transactions.
+ * Only version confirmation, merge, and explicit revert use these operations.
+ * Before states live in this call and cover its files and Git index only.
  */
 
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import {
-  normalizePath,
-  readBytes,
-  validateOperation,
-  withVerifiedOperation,
-} from "../foundation/io.js";
-import type * as Foundation from "../foundation/types.js";
+import { VersionMetaSchema, type VersionMeta } from "../doc-model/schemas.js";
+import { atomicWriteBytes, ensureWithin, normalizePath, readBytes } from "../foundation/io.js";
+import { decodeRecord } from "../foundation/yaml.js";
 import { inspectRepository } from "../git/credentials.js";
 import { runGitSync } from "../git/runner.js";
 import type { RepositoryState } from "../git/types.js";
 import type * as Protocol from "../protocol/types.js";
-import * as Transactions from "../transactions/mutations.js";
 
-const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const VERSION_PATTERN = /^v\d+\.\d+$/u;
-const STEP_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/u;
-const CHECKPOINT_ID_PATTERN = /^cp-[0-9a-f]{64}$/u;
-const CHECKPOINT_SCHEMA = "ait-project-checkpoint/1" as const;
 
-type JsonValue = Foundation.JsonValue;
-type RepositoryName = "host" | "docs";
+type RepositoryName = "docs" | "host";
+type Effect = "none" | "rolled-back" | "partial";
+type AvailableRepository = Extract<RepositoryState, { available: true }>;
+type FileBefore = { state: "absent" } | { state: "loaded"; bytes: Uint8Array; mode: number };
 
 export interface Binding {
-  docsCommit: string | null;
+  version: Protocol.VersionId;
+  docsCommit: string;
   hostCommit: string | null;
-  docsAnchor: string | null;
+  /** Current versions use vx.x; legacy restore retains its saved tag/ref or SHA. */
+  docsAnchor: string;
 }
 
-export interface CheckpointRepository {
-  name: RepositoryName;
-  cwd: Protocol.AbsolutePath;
-  beforeFingerprint: Protocol.Sha256;
-  branchRef: string | null;
-  head: string | null;
-  restoreRef: Protocol.AbsolutePath;
-  snapshotSha256: Protocol.Sha256;
-}
-
-export interface Checkpoint {
-  id: string;
+export interface BindArtifactCommitInput {
   project: Protocol.ProjectContext;
-  fingerprint: Protocol.Sha256;
-  host: RepositoryState;
-  docs: RepositoryState;
   paths: Protocol.ProjectPath[];
-  restoreRef: Protocol.AbsolutePath;
-  createdAt: Protocol.Timestamp;
-  repositories: CheckpointRepository[];
+  message: string;
 }
 
-export interface RestoreResult {
-  restored: RepositoryName[];
-  binding: Binding;
-  recoveryId: string;
-  fingerprint: Protocol.Sha256;
-}
-
-export interface VersionRepositoryLayout {
+export interface CommitSpecificationCheckpointInput {
+  project: Protocol.ProjectContext;
+  docsPaths: Protocol.ProjectPath[];
+  binding: { hostCommit: string | null };
+  message: string;
   version: Protocol.VersionId;
   metadataPath: Protocol.ProjectPath;
 }
 
-export interface MergedRepositoryTarget extends VersionRepositoryLayout {
-  binding: {
-    docsCommit: string;
-    hostCommit: string;
-    docsAnchor: string;
-  };
-}
-
-export type PreparedRepositoryRequest =
-  | {
-      kind: "bind-artifact";
-      paths: Protocol.ProjectPath[];
-      message: string;
-    }
-  | {
-      kind: "commit-specification";
-      docsPaths: Protocol.ProjectPath[];
-      binding: Pick<Binding, "hostCommit">;
-      message: string;
-      layout: VersionRepositoryLayout;
-    }
-  | {
-      kind: "restore-repositories";
-      target: MergedRepositoryTarget;
-      scope: "both" | "docs" | "host";
-      paths: Protocol.ProjectPath[];
-    };
-
-export interface PreparedRepositoryOperation {
-  request: PreparedRepositoryRequest;
-  recipe: Transactions.MutationRecipe;
-  fingerprint: Protocol.Sha256;
-}
-
-export interface PlanRepositoryOperationInput {
+export interface RestoreRepositoriesInput {
   project: Protocol.ProjectContext;
-  checkpoint: Checkpoint;
-  requestFingerprint: Protocol.Sha256;
-  sourceRevision: Protocol.Sha256;
-  version: Protocol.VersionRef;
-  bindingWrites: Foundation.WriteSet[];
-  request: PreparedRepositoryRequest;
+  target: Binding;
+  scope: "both" | "docs" | "host";
+  paths: Protocol.ProjectPath[];
 }
 
-export interface RepositoryPlanInput {
-  project: Protocol.ProjectContext;
-  action: "commit" | "restore" | "commit-specification" | "restore-version";
-  repositories: Transactions.RepositoryChange[];
-  bindingWrites: Foundation.WriteSet[];
+export interface RestoreResult {
+  restored: RepositoryName[];
+  /** The selected version binding; restored identifies the sides switched. */
+  binding: Binding;
+  files: Protocol.ProjectPath[];
 }
 
-export interface RepositoryProposal {
-  repositories: Transactions.RepositoryChange[];
-  bindingWrites: Foundation.WriteSet[];
-  issues: Protocol.Issue[];
-}
-
-/** Namespace-compatible aliases retained for existing internal consumers. */
-export type Input = RepositoryPlanInput;
-export type Proposal = RepositoryProposal;
-
-interface StoredCheckpointRepository {
+interface Repository {
   name: RepositoryName;
-  cwd: Protocol.AbsolutePath;
-  beforeFingerprint: Protocol.Sha256;
-  branchRef: string | null;
-  head: string | null;
-  snapshotFile: Protocol.ProjectPath;
-  snapshotSha256: Protocol.Sha256;
+  cwd: string;
+  state: AvailableRepository;
+  ref: string;
+  indexPath: string;
+  index: FileBefore;
 }
 
-interface StoredCheckpoint {
-  schema: typeof CHECKPOINT_SCHEMA;
-  id: string;
-  project: Protocol.ProjectContext;
-  createdAt: Protocol.Timestamp;
-  paths: Protocol.ProjectPath[];
-  host: RepositoryState;
-  docs: RepositoryState;
-  repositories: StoredCheckpointRepository[];
-  fingerprint: Protocol.Sha256;
+interface CommitCandidate {
+  commit: string | null;
+  paths: string[];
+  files: string[];
+  created: boolean;
+  entries: TreeLeaf[];
 }
 
-interface LoadedCheckpoint {
-  checkpoint: Checkpoint;
-  snapshots: Map<RepositoryName, Transactions.RepositorySnapshot>;
-  stored: StoredCheckpoint;
+interface TreeLeaf {
+  path: string;
+  mode: string;
+  type: "blob" | "commit";
+  oid: string;
 }
 
-interface RepositoryObservation {
-  project: Protocol.ProjectContext;
-  paths: Protocol.ProjectPath[];
-  hostPaths: Protocol.ProjectPath[];
-  docsPaths: Protocol.ProjectPath[];
-  host: RepositoryState;
-  docs: RepositoryState;
-  hostSnapshot: Transactions.RepositorySnapshot | null;
-  docsSnapshot: Transactions.RepositorySnapshot;
-  sourceRevision: Protocol.Sha256;
+interface TreeNode {
+  leaves: Map<string, TreeLeaf>;
+  directories: Map<string, TreeNode>;
+}
+
+interface RestoreSide {
+  repository: Repository;
+  commit: string;
+  paths: string[];
+  targetFiles: string[];
+  originals: Map<string, FileBefore>;
+  missingDirectories: string[];
+  entries: TreeLeaf[];
+  refAttempted: boolean;
+}
+
+class RepositoryError extends Error {
+  constructor(readonly result: Protocol.Failure) {
+    super(result.error);
+  }
 }
 
 function success<T>(data: T): Protocol.Result<T> {
   return { ok: true, data };
 }
 
-function failure(
-  code: Protocol.ErrorCode,
-  error: string,
-  options: {
-    field?: string;
-    file?: string;
-    issues?: Protocol.Issue[];
-    retryable?: boolean;
-    effect?: "none" | "rolled-back" | "partial";
-    recoveryId?: string | null;
-  } = {},
-): Protocol.Failure {
-  const issue: Protocol.Issue = {
-    code,
-    message: error,
-    severity: "block",
-    ...(options.field === undefined ? {} : { field: options.field }),
-    ...(options.file === undefined ? {} : { file: options.file }),
-  };
-  return {
-    ok: false,
-    code,
-    error,
-    details: {
-      issues: options.issues ?? [issue],
-      retryable: options.retryable ?? false,
-      effect: options.effect ?? "none",
-      recoveryId: options.recoveryId ?? null,
-    },
-  };
+function failure(code: Protocol.ErrorCode, error: string, options: {
+  file?: string;
+  field?: string;
+  issues?: Protocol.Issue[];
+  effect?: Effect;
+} = {}): Protocol.Failure {
+  return { ok: false, code, error, details: {
+    issues: options.issues ?? [{ code, message: error, severity: "block",
+      ...(options.file === undefined ? {} : { file: options.file }),
+      ...(options.field === undefined ? {} : { field: options.field }) }],
+    retryable: false,
+    effect: options.effect ?? "none",
+  } };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function reject(code: Protocol.ErrorCode, error: string, options: {
+  file?: string; field?: string;
+} = {}): never {
+  throw new RepositoryError(failure(code, error, options));
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (!isRecord(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return false;
-  if (Object.getOwnPropertySymbols(value).length > 0) return false;
-  return Object.values(Object.getOwnPropertyDescriptors(value)).every(
-    (descriptor) =>
-      descriptor.enumerable === true &&
-      Object.prototype.hasOwnProperty.call(descriptor, "value"),
-  );
-}
-
-function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const allowed = new Set(keys);
-  return Object.keys(value).every((key) => allowed.has(key));
-}
-
-function hasExactKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
-  return (
-    isPlainRecord(value) &&
-    Object.keys(value).length === keys.length &&
-    Object.keys(value).every((key) => keys.includes(key))
-  );
-}
-
-function errorMessage(error: unknown): string {
+function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function compareUtf16(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
+function failureOf(error: unknown): Protocol.Failure {
+  if (!(error instanceof RepositoryError)) return failure("WRITE_FAILED", messageOf(error));
+  const result = error.result;
+  return { ok: false, code: result.code, error: result.error,
+    ...(result.details === undefined ? {} : { details: {
+      issues: result.details.issues, retryable: result.details.retryable, effect: result.details.effect,
+    } }) };
 }
 
-function canonicalJson(value: JsonValue): string {
-  if (value === null) return "null";
-  if (typeof value === "string" || typeof value === "boolean" || typeof value === "number") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  }
-  return `{${Object.keys(value)
-    .sort(compareUtf16)
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key] as JsonValue)}`)
-    .join(",")}}`;
+function take<T>(result: Protocol.Result<T>): T {
+  if (!result.ok) throw new RepositoryError(result);
+  return result.data;
 }
 
-function canonicalBytes(value: JsonValue): Uint8Array {
-  return new Uint8Array(Buffer.from(`${canonicalJson(value)}\n`, "utf8"));
+function record(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  return Reflect.ownKeys(descriptors).every((key) => typeof key === "string" &&
+    descriptors[key]?.enumerable === true && Object.hasOwn(descriptors[key]!, "value"));
 }
 
-function sha256(bytes: Uint8Array | string): Protocol.Sha256 {
-  return crypto.createHash("sha256").update(bytes).digest("hex");
+function exact(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return record(value) && Object.keys(value).length === keys.length &&
+    Object.keys(value).every((key) => keys.includes(key));
 }
 
-function samePath(left: string, right: string): boolean {
-  const normalizedLeft = path.normalize(path.resolve(left));
-  const normalizedRight = path.normalize(path.resolve(right));
-  return process.platform === "win32"
-    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
-    : normalizedLeft === normalizedRight;
-}
-
-function pathIdentity(value: string): string {
+function identity(value: string): string {
   const normalized = path.normalize(path.resolve(value));
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-async function nearestExistingRealDirectory(
-  value: string,
-): Protocol.AsyncResult<Protocol.AbsolutePath> {
-  let candidate = path.resolve(value);
-  while (true) {
-    try {
-      const entry = await fs.promises.lstat(candidate);
-      if (!entry.isDirectory() || entry.isSymbolicLink()) {
-        return failure(
-          "INVALID_PATH",
-          `checkpoint scope ancestor is not a real directory: ${candidate}`,
-          { file: candidate },
-        );
-      }
-      return success(path.normalize(candidate));
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") {
-        return failure(
-          "READ_FAILED",
-          `Unable to inspect checkpoint scope: ${errorMessage(error)}`,
-          { file: candidate },
-        );
-      }
-      const parent = path.dirname(candidate);
-      if (parent === candidate) {
-        return failure("READ_FAILED", "Unable to locate a checkpoint scope ancestor", {
-          file: value,
-        });
-      }
-      candidate = parent;
-    }
-  }
+function samePath(left: string, right: string): boolean {
+  return identity(left) === identity(right);
 }
 
-function canonicalProject(value: unknown): Protocol.Result<Protocol.ProjectContext> {
-  if (!hasExactKeys(value, ["cwd", "docsRoot", "metaRoot"])) {
-    return failure("USAGE_ERROR", "project must contain cwd, docsRoot, and metaRoot", {
-      field: "project",
-    });
+function within(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return relative !== "" && !path.isAbsolute(relative) && relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`);
+}
+
+function overlapping(left: string, right: string): boolean {
+  return samePath(left, right) || within(left, right) || within(right, left);
+}
+
+function canonicalProject(value: unknown): Protocol.ProjectContext {
+  if (!exact(value, ["cwd", "docsRoot", "metaRoot"])) {
+    reject("USAGE_ERROR", "project must contain cwd, docsRoot, and metaRoot", { field: "project" });
   }
   for (const key of ["cwd", "docsRoot", "metaRoot"] as const) {
-    if (
-      typeof value[key] !== "string" ||
-      value[key].length === 0 ||
-      value[key].includes("\0") ||
-      !path.isAbsolute(value[key])
-    ) {
-      return failure("INVALID_PATH", `project.${key} must be an absolute path`, {
-        field: `project.${key}`,
-      });
+    if (typeof value[key] !== "string" || value[key].length === 0 ||
+      value[key].includes("\0") || !path.isAbsolute(value[key])) {
+      reject("INVALID_PATH", `project.${key} must be an absolute path`, { field: `project.${key}` });
     }
   }
-  const project = {
-    cwd: path.normalize(value.cwd as string),
-    docsRoot: path.normalize(value.docsRoot as string),
-    metaRoot: path.normalize(value.metaRoot as string),
-  };
-  const docsRepository = path.dirname(project.docsRoot);
-  if (!samePath(docsRepository, path.dirname(project.metaRoot))) {
-    return failure(
-      "PROJECT_NOT_READY",
-      "docsRoot and metaRoot must belong to the same project-docs repository",
-      { field: "project" },
-    );
+  const project = { cwd: path.normalize(value.cwd as string),
+    docsRoot: path.normalize(value.docsRoot as string), metaRoot: path.normalize(value.metaRoot as string) };
+  const docsCwd = path.dirname(project.docsRoot);
+  if (!samePath(docsCwd, path.dirname(project.metaRoot)) || samePath(project.docsRoot, project.metaRoot)) {
+    reject("PROJECT_NOT_READY", "docsRoot and metaRoot must be distinct children of one document repository");
   }
-  const relativeDocs = path.relative(project.cwd, docsRepository);
-  if (
-    relativeDocs === "" ||
-    path.isAbsolute(relativeDocs) ||
-    relativeDocs === ".." ||
-    relativeDocs.startsWith(`..${path.sep}`)
-  ) {
-    return failure("INVALID_PATH", "project-docs repository must be inside project.cwd", {
-      field: "project.docsRoot",
-    });
+  if (!within(project.cwd, docsCwd)) {
+    reject("INVALID_PATH", "document repository must be inside project.cwd", { field: "project.docsRoot" });
   }
-  return success(project);
+  return project;
 }
 
-function canonicalVersion(value: unknown): Protocol.Result<Protocol.VersionRef> {
-  if (hasExactKeys(value, ["kind"]) && value.kind === "baseline") {
-    return success({ kind: "baseline" });
-  }
-  if (
-    hasExactKeys(value, ["kind", "id"]) &&
-    value.kind === "version" &&
-    typeof value.id === "string" &&
-    VERSION_PATTERN.test(value.id)
-  ) {
-    return success({ kind: "version", id: value.id });
-  }
-  return failure("USAGE_ERROR", "version must be baseline or a canonical version reference", {
-    field: "version",
-  });
-}
-
-function cloneRepositoryState(value: RepositoryState): RepositoryState {
-  return value.available
-    ? {
-        available: true,
-        directory: value.directory,
-        head: value.head,
-        branch: value.branch,
-        upstream: value.upstream,
-        staged: [...value.staged],
-        modified: [...value.modified],
-        untracked: [...value.untracked],
-      }
-    : { available: false, directory: value.directory };
-}
-
-function repositoryStateJson(value: RepositoryState): JsonValue {
-  return value.available
-    ? {
-        available: true,
-        directory: value.directory,
-        head: value.head,
-        branch: value.branch,
-        upstream: value.upstream,
-        staged: [...value.staged],
-        modified: [...value.modified],
-        untracked: [...value.untracked],
-      }
-    : { available: false, directory: value.directory };
-}
-
-function canonicalRepositoryState(
-  value: RepositoryState,
-): Protocol.Result<RepositoryState> {
-  if (!value.available) {
-    return path.isAbsolute(value.directory)
-      ? success({ available: false, directory: path.normalize(value.directory) })
-      : failure("SOURCE_INVALID", "repository directory is not absolute");
-  }
-  const lists: (keyof Pick<RepositoryState & { available: true }, "staged" | "modified" | "untracked">)[] = [
-    "staged",
-    "modified",
-    "untracked",
-  ];
-  const copied = cloneRepositoryState(value);
-  if (!copied.available || !path.isAbsolute(copied.directory)) {
-    return failure("SOURCE_INVALID", "repository state is invalid");
-  }
-  for (const key of lists) {
-    const values = copied[key];
-    if (!Array.isArray(values) || values.some((item) => typeof item !== "string")) {
-      return failure("SOURCE_INVALID", `repository ${key} paths are invalid`);
-    }
-    const sorted = [...new Set(values)].sort(compareUtf16);
-    copied[key] = sorted;
-  }
-  return success(copied);
-}
-
-function normalizeProjectPaths(
-  project: Protocol.ProjectContext,
-  values: unknown,
-  field: string,
-): Protocol.Result<{
-  paths: Protocol.ProjectPath[];
-  hostPaths: Protocol.ProjectPath[];
-  docsPaths: Protocol.ProjectPath[];
-}> {
-  if (!Array.isArray(values)) {
-    return failure("USAGE_ERROR", `${field} must be a dense array`, { field });
-  }
-  const docsRepository = path.dirname(project.docsRoot);
-  const paths: string[] = [];
-  const hostPaths: string[] = [];
-  const docsPaths: string[] = [];
-  const identities = new Set<string>();
-  for (let index = 0; index < values.length; index += 1) {
-    if (!Object.prototype.hasOwnProperty.call(values, index)) {
-      return failure("USAGE_ERROR", `${field} must not be sparse`, { field });
-    }
-    const candidate = values[index];
-    if (
-      typeof candidate !== "string" ||
-      candidate.length === 0 ||
-      candidate.includes("\0") ||
-      /[*?]/u.test(candidate)
-    ) {
-      return failure("INVALID_PATH", `${field}[${index}] must be a concrete path`, {
-        field: `${field}[${index}]`,
-      });
-    }
-    const normalized = normalizePath({ scope: { root: project.cwd }, path: candidate });
-    if (!normalized.ok) return normalized;
-    if (normalized.data.relative === "") {
-      return failure("INVALID_PATH", `${field}[${index}] may not identify the project root`);
-    }
-    if (identities.has(normalized.data.identity)) {
-      return failure("INVALID_PATH", `${field} contains a duplicate path`, {
-        field: `${field}[${index}]`,
-      });
-    }
-    identities.add(normalized.data.identity);
-    paths.push(normalized.data.relative);
-    const docsRelative = path.relative(docsRepository, normalized.data.absolute);
-    if (
-      docsRelative !== "" &&
-      !path.isAbsolute(docsRelative) &&
-      docsRelative !== ".." &&
-      !docsRelative.startsWith(`..${path.sep}`)
-    ) {
-      docsPaths.push(docsRelative.replace(/\\/gu, "/"));
-    } else {
-      hostPaths.push(normalized.data.relative);
-    }
-  }
-  paths.sort(compareUtf16);
-  hostPaths.sort(compareUtf16);
-  docsPaths.sort(compareUtf16);
-  return success({ paths, hostPaths, docsPaths });
-}
-
-function observationProjection(value: RepositoryObservation): JsonValue {
-  return {
-    project: {
-      cwd: value.project.cwd,
-      docsRoot: value.project.docsRoot,
-      metaRoot: value.project.metaRoot,
-    },
-    paths: [...value.paths],
-    host: repositoryStateJson(value.host),
-    docs: repositoryStateJson(value.docs),
-    hostFingerprint: value.hostSnapshot?.fingerprint ?? null,
-    docsFingerprint: value.docsSnapshot.fingerprint,
-  };
-}
-
-async function observeRepositories(input: {
-  project: Protocol.ProjectContext;
-  paths: Protocol.ProjectPath[];
-}): Protocol.AsyncResult<RepositoryObservation> {
-  const project = canonicalProject(input.project);
-  if (!project.ok) return project;
-  const paths = normalizeProjectPaths(project.data, input.paths, "paths");
-  if (!paths.ok) return paths;
-  const docsCwd = path.dirname(project.data.docsRoot);
-  const hostState = await inspectRepository({ cwd: project.data.cwd });
-  if (!hostState.ok) return hostState;
-  const docsState = await inspectRepository({ cwd: docsCwd });
-  if (!docsState.ok) return docsState;
-  if (!docsState.data.available) {
-    return failure("PROJECT_NOT_READY", "project-docs must be a Git repository", {
-      file: docsCwd,
-    });
-  }
-  const canonicalHost = canonicalRepositoryState(hostState.data);
-  if (!canonicalHost.ok) return canonicalHost;
-  const canonicalDocs = canonicalRepositoryState(docsState.data);
-  if (!canonicalDocs.ok || !canonicalDocs.data.available) {
-    return canonicalDocs.ok
-      ? failure("PROJECT_NOT_READY", "project-docs repository is unavailable")
-      : canonicalDocs;
-  }
-
-  let hostSnapshot: Transactions.RepositorySnapshot | null = null;
-  if (canonicalHost.data.available) {
-    const captured = await Transactions.captureRepositoryState({
-      project: project.data,
-      cwd: project.data.cwd,
-      paths: paths.data.hostPaths,
-    });
-    if (!captured.ok) return captured;
-    hostSnapshot = captured.data;
-  }
-  const docsSnapshot = await Transactions.captureRepositoryState({
-    project: project.data,
-    cwd: docsCwd,
-    paths: paths.data.docsPaths,
-  });
-  if (!docsSnapshot.ok) return docsSnapshot;
-
-  const draft: RepositoryObservation = {
-    project: project.data,
-    paths: paths.data.paths,
-    hostPaths: paths.data.hostPaths,
-    docsPaths: paths.data.docsPaths,
-    host: canonicalHost.data,
-    docs: canonicalDocs.data,
-    hostSnapshot,
-    docsSnapshot: docsSnapshot.data,
-    sourceRevision: "",
-  };
-  draft.sourceRevision = sha256(canonicalBytes(observationProjection(draft)));
-  return success(draft);
-}
-
-function parseRepositoryState(value: unknown): Protocol.Result<RepositoryState> {
-  if (!isPlainRecord(value) || typeof value.available !== "boolean") {
-    return failure("SOURCE_INVALID", "checkpoint repository state is invalid");
-  }
-  if (value.available === false) {
-    if (
-      !hasExactKeys(value, ["available", "directory"]) ||
-      typeof value.directory !== "string" ||
-      !path.isAbsolute(value.directory)
-    ) {
-      return failure("SOURCE_INVALID", "unavailable repository state is invalid");
-    }
-    return success({ available: false, directory: path.normalize(value.directory) });
-  }
-  if (
-    !hasExactKeys(value, [
-      "available",
-      "directory",
-      "head",
-      "branch",
-      "upstream",
-      "staged",
-      "modified",
-      "untracked",
-    ]) ||
-    typeof value.directory !== "string" ||
-    !path.isAbsolute(value.directory) ||
-    (value.head !== null &&
-      (typeof value.head !== "string" || !OBJECT_ID_PATTERN.test(value.head))) ||
-    (value.branch !== null && typeof value.branch !== "string") ||
-    (value.upstream !== null && typeof value.upstream !== "string")
-  ) {
-    return failure("SOURCE_INVALID", "available repository state is invalid");
-  }
-  const lists: Record<string, string[]> = {};
-  for (const key of ["staged", "modified", "untracked"] as const) {
-    const raw = value[key];
-    if (
-      !Array.isArray(raw) ||
-      raw.some(
-        (item, index) =>
-          !Object.prototype.hasOwnProperty.call(raw, index) ||
-          typeof item !== "string",
-      )
-    ) {
-      return failure("SOURCE_INVALID", `repository ${key} paths are invalid`);
-    }
-    const sorted = [...new Set(raw as string[])].sort(compareUtf16);
-    if (sorted.length !== raw.length || sorted.some((item, index) => item !== raw[index])) {
-      return failure("SOURCE_INVALID", `repository ${key} paths are not canonical`);
-    }
-    lists[key] = sorted;
-  }
-  return success({
-    available: true,
-    directory: path.normalize(value.directory),
-    head: value.head as string | null,
-    branch: value.branch as string | null,
-    upstream: value.upstream as string | null,
-    staged: lists.staged as string[],
-    modified: lists.modified as string[],
-    untracked: lists.untracked as string[],
-  });
-}
-
-function storedRepositoryJson(value: StoredCheckpointRepository): JsonValue {
-  return {
-    name: value.name,
-    cwd: value.cwd,
-    beforeFingerprint: value.beforeFingerprint,
-    branchRef: value.branchRef,
-    head: value.head,
-    snapshotFile: value.snapshotFile,
-    snapshotSha256: value.snapshotSha256,
-  };
-}
-
-function storedCheckpointProjection(value: Omit<StoredCheckpoint, "fingerprint">): JsonValue {
-  return {
-    schema: value.schema,
-    id: value.id,
-    project: {
-      cwd: value.project.cwd,
-      docsRoot: value.project.docsRoot,
-      metaRoot: value.project.metaRoot,
-    },
-    createdAt: value.createdAt,
-    paths: [...value.paths],
-    host: repositoryStateJson(value.host),
-    docs: repositoryStateJson(value.docs),
-    repositories: value.repositories.map(storedRepositoryJson),
-  };
-}
-
-function storedCheckpointJson(value: StoredCheckpoint): JsonValue {
-  return {
-    ...(storedCheckpointProjection(value) as { [key: string]: JsonValue }),
-    fingerprint: value.fingerprint,
-  };
-}
-
-function checkpointProjection(value: Checkpoint): JsonValue {
-  return {
-    id: value.id,
-    project: {
-      cwd: value.project.cwd,
-      docsRoot: value.project.docsRoot,
-      metaRoot: value.project.metaRoot,
-    },
-    fingerprint: value.fingerprint,
-    host: repositoryStateJson(value.host),
-    docs: repositoryStateJson(value.docs),
-    paths: [...value.paths],
-    restoreRef: value.restoreRef,
-    createdAt: value.createdAt,
-    repositories: value.repositories.map((repository) => ({
-      name: repository.name,
-      cwd: repository.cwd,
-      beforeFingerprint: repository.beforeFingerprint,
-      branchRef: repository.branchRef,
-      head: repository.head,
-      restoreRef: repository.restoreRef,
-      snapshotSha256: repository.snapshotSha256,
-    })),
-  };
-}
-
-function sameProject(
-  left: Protocol.ProjectContext,
-  right: Protocol.ProjectContext,
-): boolean {
-  return (
-    samePath(left.cwd, right.cwd) &&
-    samePath(left.docsRoot, right.docsRoot) &&
-    samePath(left.metaRoot, right.metaRoot)
-  );
-}
-
-async function readScopedBytes(input: {
-  root: Protocol.AbsolutePath;
-  path: Protocol.ProjectPath;
-  missingCode?: Protocol.ErrorCode;
-}): Protocol.AsyncResult<Uint8Array> {
-  const state = await readBytes({ scope: { root: input.root }, path: input.path });
-  if (!state.ok) return state;
-  if (state.data.state === "absent") {
-    return failure(
-      input.missingCode ?? "SOURCE_MISSING",
-      `checkpoint file is missing: ${input.path}`,
-      { file: input.path },
-    );
-  }
-  if (state.data.state === "unreadable") {
-    return failure("READ_FAILED", state.data.issue.message, {
-      issues: [state.data.issue],
-      file: input.path,
-    });
-  }
-  return success(new Uint8Array(state.data.bytes));
-}
-
-function decodeCanonicalJson(bytes: Uint8Array, file: string): Protocol.Result<unknown> {
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch (error) {
-    return failure("SOURCE_INVALID", `checkpoint file is not UTF-8: ${errorMessage(error)}`, {
-      file,
-    });
-  }
-  if (!text.endsWith("\n") || text.endsWith("\n\n")) {
-    return failure("SOURCE_INVALID", "checkpoint JSON must end with one LF", { file });
-  }
-  try {
-    return success(JSON.parse(text.slice(0, -1)) as unknown);
-  } catch (error) {
-    return failure("SOURCE_INVALID", `checkpoint JSON is invalid: ${errorMessage(error)}`, {
-      file,
-    });
-  }
-}
-
-function parseStoredCheckpoint(value: unknown): Protocol.Result<StoredCheckpoint> {
-  if (
-    !hasExactKeys(value, [
-      "schema",
-      "id",
-      "project",
-      "createdAt",
-      "paths",
-      "host",
-      "docs",
-      "repositories",
-      "fingerprint",
-    ]) ||
-    value.schema !== CHECKPOINT_SCHEMA ||
-    typeof value.id !== "string" ||
-    !CHECKPOINT_ID_PATTERN.test(value.id) ||
-    typeof value.createdAt !== "string" ||
-    Number.isNaN(Date.parse(value.createdAt)) ||
-    typeof value.fingerprint !== "string" ||
-    !SHA256_PATTERN.test(value.fingerprint)
-  ) {
-    return failure("SOURCE_INVALID", "checkpoint manifest header is invalid");
-  }
-  const project = canonicalProject(value.project);
-  if (!project.ok) return failure("SOURCE_INVALID", project.error);
-  const paths = normalizeProjectPaths(project.data, value.paths, "checkpoint.paths");
-  if (!paths.ok) return failure("SOURCE_INVALID", paths.error);
-  const rawPaths = value.paths as unknown[];
-  if (
-    !Array.isArray(value.paths) ||
-    paths.data.paths.some((item, index) => item !== rawPaths[index])
-  ) {
-    return failure("SOURCE_INVALID", "checkpoint paths are not canonical");
-  }
-  const host = parseRepositoryState(value.host);
-  if (!host.ok) return host;
-  const docs = parseRepositoryState(value.docs);
-  if (!docs.ok || !docs.data.available) {
-    return docs.ok
-      ? failure("SOURCE_INVALID", "checkpoint docs repository is unavailable")
-      : docs;
-  }
-  if (!Array.isArray(value.repositories)) {
-    return failure("SOURCE_INVALID", "checkpoint repositories are invalid");
-  }
-  const repositories: StoredCheckpointRepository[] = [];
-  const names = new Set<RepositoryName>();
-  for (let index = 0; index < value.repositories.length; index += 1) {
-    const item = value.repositories[index];
-    if (
-      !hasExactKeys(item, [
-        "name",
-        "cwd",
-        "beforeFingerprint",
-        "branchRef",
-        "head",
-        "snapshotFile",
-        "snapshotSha256",
-      ]) ||
-      (item.name !== "host" && item.name !== "docs") ||
-      names.has(item.name) ||
-      typeof item.cwd !== "string" ||
-      !path.isAbsolute(item.cwd) ||
-      typeof item.beforeFingerprint !== "string" ||
-      !SHA256_PATTERN.test(item.beforeFingerprint) ||
-      (item.branchRef !== null && typeof item.branchRef !== "string") ||
-      (item.head !== null &&
-        (typeof item.head !== "string" || !OBJECT_ID_PATTERN.test(item.head))) ||
-      typeof item.snapshotFile !== "string" ||
-      item.snapshotFile.length === 0 ||
-      path.isAbsolute(item.snapshotFile) ||
-      /[*?]/u.test(item.snapshotFile) ||
-      typeof item.snapshotSha256 !== "string" ||
-      !SHA256_PATTERN.test(item.snapshotSha256)
-    ) {
-      return failure("SOURCE_INVALID", `checkpoint repositories[${index}] is invalid`);
-    }
-    names.add(item.name);
-    repositories.push({
-      name: item.name,
-      cwd: path.normalize(item.cwd),
-      beforeFingerprint: item.beforeFingerprint,
-      branchRef: item.branchRef as string | null,
-      head: item.head as string | null,
-      snapshotFile: item.snapshotFile,
-      snapshotSha256: item.snapshotSha256,
-    });
-  }
-  if (!names.has("docs") || (host.data.available !== names.has("host"))) {
-    return failure("SOURCE_INVALID", "checkpoint repository list does not match states");
-  }
-  repositories.sort((left, right) =>
-    left.name === right.name ? 0 : left.name === "host" ? -1 : 1,
-  );
-  const draft = {
-    schema: CHECKPOINT_SCHEMA,
-    id: value.id,
-    project: project.data,
-    createdAt: value.createdAt,
-    paths: paths.data.paths,
-    host: host.data,
-    docs: docs.data,
-    repositories,
-  };
-  const fingerprint = sha256(canonicalBytes(storedCheckpointProjection(draft)));
-  if (fingerprint !== value.fingerprint) {
-    return failure("SOURCE_INVALID", "checkpoint fingerprint is invalid");
-  }
-  return success({ ...draft, fingerprint });
-}
-
-async function loadCheckpoint(input: {
-  project: Protocol.ProjectContext;
-  restoreRef: Protocol.AbsolutePath;
-  expected?: Checkpoint;
-}): Protocol.AsyncResult<LoadedCheckpoint> {
-  const project = canonicalProject(input.project);
-  if (!project.ok) return project;
-  if (typeof input.restoreRef !== "string" || !path.isAbsolute(input.restoreRef)) {
-    return failure("INVALID_PATH", "checkpoint restoreRef must be absolute", {
-      field: "checkpoint.restoreRef",
-    });
-  }
-  const roots = await Transactions.resolveRepositoryStorageRoots({ project: project.data });
-  if (!roots.ok) return roots;
-  const manifestPath = normalizePath({
-    scope: { root: roots.data.checkpointRoot },
-    path: path.relative(roots.data.checkpointRoot, input.restoreRef),
-  });
-  if (!manifestPath.ok || !samePath(manifestPath.data.absolute, input.restoreRef)) {
-    return failure("INVALID_PATH", "checkpoint restoreRef is outside checkpointRoot", {
-      field: "checkpoint.restoreRef",
-    });
-  }
-  const manifestBytes = await readScopedBytes({
-    root: roots.data.checkpointRoot,
-    path: manifestPath.data.relative,
-  });
-  if (!manifestBytes.ok) return manifestBytes;
-  const decoded = decodeCanonicalJson(manifestBytes.data, manifestPath.data.relative);
-  if (!decoded.ok) return decoded;
-  const stored = parseStoredCheckpoint(decoded.data);
-  if (!stored.ok) return stored;
-  if (!sameProject(stored.data.project, project.data)) {
-    return failure("SOURCE_INVALID", "checkpoint belongs to another project");
-  }
-  const expectedManifest = canonicalBytes(storedCheckpointJson(stored.data));
-  if (!Buffer.from(expectedManifest).equals(Buffer.from(manifestBytes.data))) {
-    return failure("SOURCE_INVALID", "checkpoint manifest is not canonical", {
-      file: manifestPath.data.relative,
-    });
-  }
-  const expectedPrefix = `records/${stored.data.id}/`;
-  if (!manifestPath.data.relative.startsWith(expectedPrefix)) {
-    return failure("SOURCE_INVALID", "checkpoint path does not match its identity");
-  }
-  const snapshots = new Map<RepositoryName, Transactions.RepositorySnapshot>();
-  const repositories: CheckpointRepository[] = [];
-  for (const repository of stored.data.repositories) {
-    if (!repository.snapshotFile.startsWith(expectedPrefix)) {
-      return failure("SOURCE_INVALID", "checkpoint snapshot path does not match identity");
-    }
-    const bytes = await readScopedBytes({
-      root: roots.data.checkpointRoot,
-      path: repository.snapshotFile,
-    });
-    if (!bytes.ok) return bytes;
-    const snapshot = Transactions.decodeRepositorySnapshotBytes({
-      bytes: bytes.data,
-      expectedSha256: repository.snapshotSha256,
-    });
-    if (!snapshot.ok) return snapshot;
-    if (
-      !sameProject(snapshot.data.project, project.data) ||
-      !samePath(snapshot.data.cwd, repository.cwd) ||
-      snapshot.data.fingerprint !== repository.beforeFingerprint ||
-      snapshot.data.branchRef !== repository.branchRef ||
-      snapshot.data.head !== repository.head
-    ) {
-      return failure("SOURCE_INVALID", `checkpoint ${repository.name} snapshot is inconsistent`);
-    }
-    snapshots.set(repository.name, snapshot.data);
-    repositories.push({
-      name: repository.name,
-      cwd: repository.cwd,
-      beforeFingerprint: repository.beforeFingerprint,
-      branchRef: repository.branchRef,
-      head: repository.head,
-      restoreRef: path.join(roots.data.checkpointRoot, ...repository.snapshotFile.split("/")),
-      snapshotSha256: repository.snapshotSha256,
-    });
-  }
-  const checkpoint: Checkpoint = {
-    id: stored.data.id,
-    project: stored.data.project,
-    fingerprint: stored.data.fingerprint,
-    host: cloneRepositoryState(stored.data.host),
-    docs: cloneRepositoryState(stored.data.docs),
-    paths: [...stored.data.paths],
-    restoreRef: manifestPath.data.absolute,
-    createdAt: stored.data.createdAt,
-    repositories,
-  };
-  if (
-    input.expected !== undefined &&
-    canonicalJson(checkpointProjection(input.expected)) !==
-      canonicalJson(checkpointProjection(checkpoint))
-  ) {
-    return failure("STALE_INPUT", "checkpoint input differs from its durable manifest");
-  }
-  return success({ checkpoint, snapshots, stored: stored.data });
-}
-
-function outcomeFailure(
-  outcome: Transactions.Outcome,
-  operation: string,
-): Protocol.Failure {
-  if (outcome.status === "partial") {
-    return failure("RECOVERY_PENDING", `${operation} is incomplete`, {
-      issues: outcome.issues,
-      effect: "partial",
-      recoveryId: outcome.recoveryId,
-      retryable: true,
-    });
-  }
-  return failure("GIT_FAILED", `${operation} failed and was rolled back`, {
-    issues: outcome.issues,
-    effect: "rolled-back",
-    recoveryId: outcome.recoveryId,
-    retryable: true,
-  });
-}
-
-/** Capture and durably persist byte-complete finite repository before states. */
-export async function captureRepositoryState(input: {
-  project: Protocol.ProjectContext;
-  paths: Protocol.ProjectPath[];
-}): Protocol.AsyncResult<Checkpoint> {
-  if (!isPlainRecord(input) || !hasOnlyKeys(input, ["project", "paths"])) {
-    return failure("USAGE_ERROR", "captureRepositoryState input is invalid");
-  }
-  const observed = await observeRepositories({
-    project: input.project,
-    paths: input.paths,
-  });
-  if (!observed.ok) return observed;
-  const roots = await Transactions.resolveRepositoryStorageRoots({
-    project: observed.data.project,
-  });
-  if (!roots.ok) return roots;
-  const storageScopeResult = await nearestExistingRealDirectory(
-    roots.data.checkpointRoot,
-  );
-  if (!storageScopeResult.ok) return storageScopeResult;
-  const storageScope = storageScopeResult.data;
-  const storageContainer = path.dirname(path.dirname(roots.data.checkpointRoot));
-  if (
-    !samePath(
-      storageContainer,
-      path.dirname(path.dirname(roots.data.recoveryRoot)),
-    )
-  ) {
-    return failure(
-      "SOURCE_INVALID",
-      "checkpoint and recovery roots must use one fixed storage parent",
-    );
-  }
-
-  const encoded: { name: RepositoryName; value: Transactions.RepositorySnapshotBytes; snapshot: Transactions.RepositorySnapshot }[] = [];
-  if (observed.data.hostSnapshot !== null) {
-    const host = Transactions.encodeRepositorySnapshotBytes({
-      snapshot: observed.data.hostSnapshot,
-    });
-    if (!host.ok) return host;
-    encoded.push({ name: "host", value: host.data, snapshot: observed.data.hostSnapshot });
-  }
-  const docs = Transactions.encodeRepositorySnapshotBytes({
-    snapshot: observed.data.docsSnapshot,
-  });
-  if (!docs.ok) return docs;
-  encoded.push({ name: "docs", value: docs.data, snapshot: observed.data.docsSnapshot });
-
-  const createdAt = new Date().toISOString();
-  const id = `cp-${sha256(`${observed.data.sourceRevision}\n${createdAt}\n${crypto.randomUUID()}`)}`;
-  const recordPrefix = `records/${id}`;
-  const repositories: StoredCheckpointRepository[] = encoded.map((item) => ({
-    name: item.name,
-    cwd: item.snapshot.cwd,
-    beforeFingerprint: item.snapshot.fingerprint,
-    branchRef: item.snapshot.branchRef,
-    head: item.snapshot.head,
-    snapshotFile: `${recordPrefix}/${item.name}.snapshot.json`,
-    snapshotSha256: item.value.sha256,
-  }));
-  const storedDraft = {
-    schema: CHECKPOINT_SCHEMA,
-    id,
-    project: observed.data.project,
-    createdAt,
-    paths: observed.data.paths,
-    host: observed.data.host,
-    docs: observed.data.docs,
-    repositories,
-  };
-  const stored: StoredCheckpoint = {
-    ...storedDraft,
-    fingerprint: sha256(canonicalBytes(storedCheckpointProjection(storedDraft))),
-  };
-  const manifestFile = `${recordPrefix}/checkpoint.json`;
-  const manifestBytes = canonicalBytes(storedCheckpointJson(stored));
-  const payloads = [
-    ...encoded.map((item) => ({
-      checkpointPath: `${recordPrefix}/${item.name}.snapshot.json`,
-      bytes: new Uint8Array(item.value.bytes),
-    })),
-    { checkpointPath: manifestFile, bytes: manifestBytes },
-  ].map((payload) => ({
-    path: path
-      .relative(
-        storageScope,
-        path.join(
-          roots.data.checkpointRoot,
-          ...payload.checkpointPath.split("/"),
-        ),
-      )
-      .replace(/\\/gu, "/"),
-    bytes: payload.bytes,
-  }));
-  const changes: Foundation.Write[] = [];
-  for (const payload of payloads) {
-    const before = await readBytes({
-      scope: { root: storageScope },
-      path: payload.path,
-    });
-    if (!before.ok) return before;
-    if (before.data.state === "unreadable") {
-      return failure("READ_FAILED", before.data.issue.message, {
-        issues: [before.data.issue],
-        file: payload.path,
-      });
-    }
-    if (before.data.state === "loaded") {
-      return failure("MUTATION_CONFLICT", `checkpoint target already exists: ${payload.path}`, {
-        file: payload.path,
-      });
-    }
-    changes.push({
-      path: payload.path,
-      before: { state: "absent" },
-      action: "write",
-      bytes: payload.bytes,
-      afterMode: 0o600,
-    });
-  }
-  const writeSet: Foundation.WriteSet = {
-    scope: {
-      root: storageScope,
-      directoryMode: 0o700,
-    },
-    changes,
-  };
-  const mutationId = `project-checkpoint-${id.slice(3, 51)}`;
-  const recipe: Transactions.MutationRecipe = {
-    project: observed.data.project,
-    requestFingerprint: stored.fingerprint,
-    intent: {
-      version: { kind: "baseline" },
-      purpose: "project.checkpoint",
-      sourceRevision: observed.data.sourceRevision,
-    },
-    fileSets: [writeSet],
-    recoveryRoot: roots.data.recoveryRoot,
-  };
-  const plan = await Transactions.prepareMutation({ ...recipe, mutationId });
-  if (!plan.ok) return plan;
-  if ((plan.data.input.repositories?.length ?? 0) !== 0) {
-    return failure("INTERNAL_ERROR", "checkpoint plan unexpectedly contains repository effects");
-  }
-  const preparedRecipe = Transactions.encodeMutationRecipeBytes({
-    recipe: recipeFromPlan(plan.data),
-  });
-  if (!preparedRecipe.ok) return preparedRecipe;
-  const preparedPlanFingerprint = plan.data.fingerprint;
-  const revalidatePreparedIdentity = async (
-    approval: Readonly<Foundation.OperationApproval>,
-  ): Protocol.AsyncResult<{ revision: Protocol.Sha256 }> => {
-    if (
-      approval.expectedRevision !== observed.data.sourceRevision ||
-      approval.purpose !== recipe.intent.purpose ||
-      approval.version.kind !== recipe.intent.version.kind ||
-      (approval.version.kind === "version" &&
-        recipe.intent.version.kind === "version" &&
-        approval.version.id !== recipe.intent.version.id) ||
-      plan.data.fingerprint !== preparedPlanFingerprint
-    ) {
-      return failure("STALE_INPUT", "checkpoint operation identity changed after preparation");
-    }
-    const currentRecipe = Transactions.encodeMutationRecipeBytes({
-      recipe: recipeFromPlan(plan.data),
-    });
-    if (!currentRecipe.ok) return currentRecipe;
-    if (
-      currentRecipe.data.sha256 !== preparedRecipe.data.sha256 ||
-      !Buffer.from(currentRecipe.data.bytes).equals(
-        Buffer.from(preparedRecipe.data.bytes),
-      )
-    ) {
-      return failure("MUTATION_CONFLICT", "checkpoint Plan differs from its prepared recipe");
-    }
-    return success({ revision: observed.data.sourceRevision });
-  };
-  const execution = await withVerifiedOperation({
-    authorize: async () =>
-      success({
-        project: observed.data.project,
-        version: { kind: "baseline" },
-        purpose: "project.checkpoint",
-        expectedRevision: observed.data.sourceRevision,
-        grants: plan.data.executionUses.map((use) => use.grant),
-      }),
-    revalidate: revalidatePreparedIdentity,
-    execute: async (operation) => {
-      const beforeWrite = await observeRepositories({
-        project: observed.data.project,
-        paths: observed.data.paths,
-      });
-      if (!beforeWrite.ok) return beforeWrite;
-      if (beforeWrite.data.sourceRevision !== observed.data.sourceRevision) {
-        return failure(
-          "STALE_INPUT",
-          "repository state changed before checkpoint persistence",
-        );
-      }
-      const outcome = await Transactions.executeMutation({
-        operation,
-        plan: plan.data,
-      });
-      if (!outcome.ok || outcome.data.status !== "completed") return outcome;
-      const afterWrite = await observeRepositories({
-        project: observed.data.project,
-        paths: observed.data.paths,
-      });
-      if (!afterWrite.ok) return afterWrite;
-      if (afterWrite.data.sourceRevision !== observed.data.sourceRevision) {
-        return failure(
-          "STALE_INPUT",
-          "repository state changed while checkpoint persistence completed",
-          {
-            effect: "partial",
-            recoveryId: outcome.data.recoveryId,
-            retryable: true,
-          },
-        );
-      }
-      return outcome;
-    },
-  });
-  if (!execution.ok) return execution;
-  if (execution.data.status !== "completed") {
-    return outcomeFailure(execution.data, "repository checkpoint persistence");
-  }
-  const restoreRef = path.join(
-    roots.data.checkpointRoot,
-    ...manifestFile.split("/"),
-  );
-  const expected: Checkpoint = {
-    id,
-    project: observed.data.project,
-    fingerprint: stored.fingerprint,
-    host: observed.data.host,
-    docs: observed.data.docs,
-    paths: observed.data.paths,
-    restoreRef,
-    createdAt,
-    repositories: repositories.map((repository) => ({
-      name: repository.name,
-      cwd: repository.cwd,
-      beforeFingerprint: repository.beforeFingerprint,
-      branchRef: repository.branchRef,
-      head: repository.head,
-      restoreRef: path.join(
-        roots.data.checkpointRoot,
-        ...repository.snapshotFile.split("/"),
-      ),
-      snapshotSha256: repository.snapshotSha256,
-    })),
-  };
-  const loaded = await loadCheckpoint({
-    project: observed.data.project,
-    restoreRef,
-    expected,
-  });
-  return loaded.ok ? success(loaded.data.checkpoint) : loaded;
-}
-
-function canonicalBefore(value: unknown, field: string): Protocol.Result<Foundation.Before> {
-  if (hasExactKeys(value, ["state"]) && value.state === "absent") {
-    return success({ state: "absent" });
-  }
-  if (
-    hasExactKeys(value, ["state", "sha256"]) &&
-    value.state === "loaded" &&
-    typeof value.sha256 === "string" &&
-    SHA256_PATTERN.test(value.sha256)
-  ) {
-    return success({ state: "loaded", sha256: value.sha256 });
-  }
-  return failure("USAGE_ERROR", `${field} is not an explicit Before state`, { field });
-}
-
-function isPermissionMode(value: unknown): value is number {
-  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 0o777;
-}
-
-function cloneWriteSet(
-  value: unknown,
-  field: string,
-): Protocol.Result<Foundation.WriteSet> {
-  if (!hasExactKeys(value, ["scope", "changes"])) {
-    return failure("USAGE_ERROR", `${field} must contain scope and changes`, { field });
-  }
-  const hasDirectoryMode =
-    isPlainRecord(value.scope) &&
-    Object.prototype.hasOwnProperty.call(value.scope, "directoryMode");
-  if (
-    !isPlainRecord(value.scope) ||
-    !hasOnlyKeys(value.scope, [
-      "root",
-      "allowRoot",
-      ...(hasDirectoryMode ? ["directoryMode"] : []),
-    ]) ||
-    typeof value.scope.root !== "string" ||
-    !path.isAbsolute(value.scope.root) ||
-    (value.scope.allowRoot !== undefined &&
-      typeof value.scope.allowRoot !== "boolean") ||
-    (hasDirectoryMode && !isPermissionMode(value.scope.directoryMode)) ||
-    !Array.isArray(value.changes)
-  ) {
-    return failure("USAGE_ERROR", `${field}.scope or changes are invalid`, { field });
-  }
-  const scope: Foundation.PathScope = {
-    root: path.normalize(value.scope.root),
-    ...(value.scope.allowRoot === undefined
-      ? {}
-      : { allowRoot: value.scope.allowRoot }),
-    ...(hasDirectoryMode
-      ? { directoryMode: value.scope.directoryMode as number }
-      : {}),
-  };
-  const changes: Foundation.Write[] = [];
-  const identities = new Set<string>();
-  for (let index = 0; index < value.changes.length; index += 1) {
-    const raw = value.changes[index];
-    const changeField = `${field}.changes[${index}]`;
-    if (!isPlainRecord(raw) || typeof raw.action !== "string") {
-      return failure("USAGE_ERROR", `${changeField} is invalid`, { field: changeField });
-    }
-    const hasAfterMode = Object.prototype.hasOwnProperty.call(raw, "afterMode");
-    const write = raw.action === "write";
-    if (
-      (!write && raw.action !== "delete") ||
-      !hasExactKeys(
-        raw,
-        write
-          ? hasAfterMode
-            ? ["path", "before", "action", "bytes", "afterMode"]
-            : ["path", "before", "action", "bytes"]
-          : ["path", "before", "action"],
-      ) ||
-      typeof raw.path !== "string" ||
-      /[*?]/u.test(raw.path)
-    ) {
-      return failure("USAGE_ERROR", `${changeField} has invalid fields`, {
-        field: changeField,
-      });
-    }
-    const normalized = normalizePath({ scope, path: raw.path });
-    if (!normalized.ok) return normalized;
-    if (normalized.data.relative === "" || identities.has(normalized.data.identity)) {
-      return failure("INVALID_PATH", `${changeField}.path is duplicated or identifies root`, {
-        field: `${changeField}.path`,
-      });
-    }
-    identities.add(normalized.data.identity);
-    const before = canonicalBefore(raw.before, `${changeField}.before`);
-    if (!before.ok) return before;
-    if (!write) {
-      changes.push({
-        path: normalized.data.relative,
-        before: before.data,
-        action: "delete",
-      });
-      continue;
-    }
-    if (!(raw.bytes instanceof Uint8Array)) {
-      return failure("USAGE_ERROR", `${changeField}.bytes must be Uint8Array`, {
-        field: `${changeField}.bytes`,
-      });
-    }
-    if (hasAfterMode && !isPermissionMode(raw.afterMode)) {
-      return failure("USAGE_ERROR", `${changeField}.afterMode is invalid`, {
-        field: `${changeField}.afterMode`,
-      });
-    }
-    changes.push({
-      path: normalized.data.relative,
-      before: before.data,
-      action: "write",
-      bytes: new Uint8Array(raw.bytes),
-      ...(hasAfterMode ? { afterMode: raw.afterMode as number } : {}),
-    });
-  }
-  return success({ scope, changes });
-}
-
-function cloneWriteSets(
-  values: unknown,
-  field = "bindingWrites",
-): Protocol.Result<Foundation.WriteSet[]> {
-  if (!Array.isArray(values)) {
-    return failure("USAGE_ERROR", `${field} must be an array`, { field });
-  }
-  const output: Foundation.WriteSet[] = [];
-  for (let index = 0; index < values.length; index += 1) {
-    const writeSet = cloneWriteSet(values[index], `${field}[${index}]`);
-    if (!writeSet.ok) return writeSet;
-    output.push(writeSet.data);
-  }
-  return success(output);
-}
-
-function normalizeRepositoryPaths(
-  root: Protocol.AbsolutePath,
-  values: unknown,
-  field: string,
-): Protocol.Result<Protocol.ProjectPath[]> {
-  if (!Array.isArray(values)) {
-    return failure("USAGE_ERROR", `${field} must be an array`, { field });
+function canonicalPaths(root: string, values: unknown, field: string): string[] {
+  if (!Array.isArray(values)) reject("USAGE_ERROR", `${field} must be an array`, { field });
+  if (Reflect.ownKeys(values).length !== values.length + 1) {
+    reject("USAGE_ERROR", `${field} must be a dense array without extra fields`, { field });
   }
   const output: string[] = [];
-  const identities = new Set<string>();
-  for (let index = 0; index < values.length; index += 1) {
-    const candidate = values[index];
-    if (
-      !Object.prototype.hasOwnProperty.call(values, index) ||
-      typeof candidate !== "string" ||
-      candidate.length === 0 ||
-      /[*?]/u.test(candidate)
-    ) {
-      return failure("INVALID_PATH", `${field}[${index}] must be a concrete path`, {
-        field: `${field}[${index}]`,
-      });
+  const seen = new Set<string>();
+  for (let index = 0; index < values.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(values, String(index));
+    const value: unknown = descriptor !== undefined && Object.hasOwn(descriptor, "value")
+      ? descriptor.value : undefined;
+    if (typeof value !== "string" || value.length === 0 || value.includes("\0") ||
+      path.isAbsolute(value) || /^[A-Za-z]:/u.test(value) || /[*?]/u.test(value)) {
+      reject("INVALID_PATH", `${field}[${index}] must be a concrete relative file path`, { field: `${field}[${index}]` });
     }
-    const normalized = normalizePath({ scope: { root }, path: candidate });
-    if (!normalized.ok) return normalized;
-    if (normalized.data.relative === "" || identities.has(normalized.data.identity)) {
-      return failure("INVALID_PATH", `${field}[${index}] is duplicated or identifies root`, {
-        field: `${field}[${index}]`,
-      });
+    const normalized = take(normalizePath({ scope: { root }, path: value }));
+    if (normalized.relative === "" || normalized.relative.split("/").some((part) => part.toLowerCase() === ".git") ||
+      seen.has(normalized.identity)) {
+      reject("INVALID_PATH", `${field}[${index}] is duplicated or identifies repository metadata`, { field: `${field}[${index}]` });
     }
-    identities.add(normalized.data.identity);
-    output.push(normalized.data.relative);
+    seen.add(normalized.identity);
+    output.push(normalized.relative);
   }
-  output.sort(compareUtf16);
-  return success(output);
+  return output.sort();
 }
 
-function cloneRepositoryChange(
-  project: Protocol.ProjectContext,
-  value: unknown,
-  field: string,
-): Protocol.Result<Transactions.RepositoryChange> {
-  if (!isPlainRecord(value) || typeof value.action !== "string") {
-    return failure("USAGE_ERROR", `${field} is invalid`, { field });
-  }
-  const action = value.action;
-  const keys =
-    action === "commit"
-      ? ["id", "cwd", "beforeFingerprint", "paths", "action", "message"]
-      : action === "commit-specification"
-        ? ["id", "cwd", "beforeFingerprint", "paths", "action", "message", "specification"]
-        : action === "restore"
-          ? ["id", "cwd", "beforeFingerprint", "paths", "action", "targetCommit"]
-          : action === "restore-bound-code"
-            ? ["id", "cwd", "beforeFingerprint", "paths", "action", "bindingSource"]
-            : [];
-  if (
-    keys.length === 0 ||
-    !hasExactKeys(value, keys) ||
-    typeof value.id !== "string" ||
-    !STEP_ID_PATTERN.test(value.id) ||
-    typeof value.cwd !== "string" ||
-    !path.isAbsolute(value.cwd) ||
-    typeof value.beforeFingerprint !== "string" ||
-    !SHA256_PATTERN.test(value.beforeFingerprint)
-  ) {
-    return failure("USAGE_ERROR", `${field} header is invalid`, { field });
-  }
+function splitPaths(project: Protocol.ProjectContext, values: unknown): {
+  paths: string[]; host: string[]; docs: string[];
+} {
+  const paths = canonicalPaths(project.cwd, values, "paths");
   const docsCwd = path.dirname(project.docsRoot);
-  const cwd = path.normalize(value.cwd);
-  if (!samePath(cwd, project.cwd) && !samePath(cwd, docsCwd)) {
-    return failure("INVALID_PATH", `${field}.cwd is not a project repository`, {
-      field: `${field}.cwd`,
-    });
+  const host: string[] = [];
+  const docs: string[] = [];
+  for (const relative of paths) {
+    const absolute = path.resolve(project.cwd, relative);
+    if (samePath(absolute, docsCwd)) reject("INVALID_PATH", "paths may not select the document repository directory");
+    if (within(docsCwd, absolute)) docs.push(path.relative(docsCwd, absolute).replace(/\\/gu, "/"));
+    else host.push(relative);
   }
-  const paths = normalizeRepositoryPaths(cwd, value.paths, `${field}.paths`);
-  if (!paths.ok) return paths;
-  const common = {
-    id: value.id,
-    cwd,
-    beforeFingerprint: value.beforeFingerprint,
-    paths: paths.data,
-  };
-  if (action === "commit") {
-    if (typeof value.message !== "string" || value.message.trim().length === 0) {
-      return failure("USAGE_ERROR", `${field}.message must be non-empty`);
-    }
-    return success({ ...common, action: "commit", message: value.message });
-  }
-  if (action === "restore") {
-    if (typeof value.targetCommit !== "string" || !OBJECT_ID_PATTERN.test(value.targetCommit)) {
-      return failure("USAGE_ERROR", `${field}.targetCommit is invalid`);
-    }
-    return success({ ...common, action: "restore", targetCommit: value.targetCommit });
-  }
-  if (action === "commit-specification") {
-    if (
-      typeof value.message !== "string" ||
-      value.message.trim().length === 0 ||
-      !hasExactKeys(value.specification, [
-        "version",
-        "metadataPath",
-        "expectedCodeCommit",
-        "branchRef",
-        "expectedHead",
-      ]) ||
-      typeof value.specification.version !== "string" ||
-      !VERSION_PATTERN.test(value.specification.version) ||
-      typeof value.specification.metadataPath !== "string" ||
-      typeof value.specification.branchRef !== "string" ||
-      !value.specification.branchRef.startsWith("refs/heads/") ||
-      (value.specification.expectedHead !== null &&
-        (typeof value.specification.expectedHead !== "string" ||
-          !OBJECT_ID_PATTERN.test(value.specification.expectedHead))) ||
-      (value.specification.expectedCodeCommit !== null &&
-        (typeof value.specification.expectedCodeCommit !== "string" ||
-          !OBJECT_ID_PATTERN.test(value.specification.expectedCodeCommit)))
-    ) {
-      return failure("USAGE_ERROR", `${field}.specification is invalid`);
-    }
-    const metadata = normalizeRepositoryPaths(
-      cwd,
-      [value.specification.metadataPath],
-      `${field}.specification.metadataPath`,
-    );
-    if (!metadata.ok || !paths.data.includes(metadata.data[0] as string)) {
-      return failure("INVALID_PATH", `${field}.metadataPath must be included in paths`);
-    }
-    return success({
-      ...common,
-      action: "commit-specification",
-      message: value.message,
-      specification: {
-        version: value.specification.version,
-        metadataPath: metadata.data[0] as string,
-        expectedCodeCommit: value.specification.expectedCodeCommit as string | null,
-        branchRef: value.specification.branchRef,
-        expectedHead: value.specification.expectedHead as string | null,
-      },
-    });
-  }
-  if (
-    !hasExactKeys(value.bindingSource, [
-      "afterStep",
-      "docsDirectory",
-      "version",
-      "metadataPath",
-      "docsCommit",
-      "expectedCodeCommit",
-    ]) ||
-    typeof value.bindingSource.afterStep !== "string" ||
-    !STEP_ID_PATTERN.test(value.bindingSource.afterStep) ||
-    typeof value.bindingSource.docsDirectory !== "string" ||
-    !samePath(value.bindingSource.docsDirectory, docsCwd) ||
-    typeof value.bindingSource.version !== "string" ||
-    !VERSION_PATTERN.test(value.bindingSource.version) ||
-    typeof value.bindingSource.metadataPath !== "string" ||
-    typeof value.bindingSource.docsCommit !== "string" ||
-    !OBJECT_ID_PATTERN.test(value.bindingSource.docsCommit) ||
-    typeof value.bindingSource.expectedCodeCommit !== "string" ||
-    !OBJECT_ID_PATTERN.test(value.bindingSource.expectedCodeCommit)
-  ) {
-    return failure("USAGE_ERROR", `${field}.bindingSource is invalid`);
-  }
-  const metadata = normalizeRepositoryPaths(
-    docsCwd,
-    [value.bindingSource.metadataPath],
-    `${field}.bindingSource.metadataPath`,
-  );
-  if (!metadata.ok) return metadata;
-  return success({
-    ...common,
-    action: "restore-bound-code",
-    bindingSource: {
-      afterStep: value.bindingSource.afterStep,
-      docsDirectory: docsCwd,
-      version: value.bindingSource.version,
-      metadataPath: metadata.data[0] as string,
-      docsCommit: value.bindingSource.docsCommit,
-      expectedCodeCommit: value.bindingSource.expectedCodeCommit,
-    },
-  });
+  return { paths, host, docs };
 }
 
-function gitCommitExists(cwd: string, commit: string): Protocol.Result<null> {
-  const result = runGitSync(cwd, ["cat-file", "-e", `${commit}^{commit}`], {
+function canonicalMessage(value: unknown): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.includes("\0")) {
+    reject("USAGE_ERROR", "message must be non-empty text without NUL", { field: "message" });
+  }
+  return value.endsWith("\n") ? value : `${value}\n`;
+}
+
+function canonicalBinding(value: unknown): Binding {
+  if (!exact(value, ["version", "docsCommit", "hostCommit", "docsAnchor"]) ||
+    typeof value.version !== "string" || !VERSION_PATTERN.test(value.version) ||
+    typeof value.docsCommit !== "string" || !OBJECT_ID_PATTERN.test(value.docsCommit) ||
+    (value.hostCommit !== null && (typeof value.hostCommit !== "string" || !OBJECT_ID_PATTERN.test(value.hostCommit))) ||
+    typeof value.docsAnchor !== "string" || !validDocumentAnchor(value.docsAnchor)) {
+    reject("USAGE_ERROR", "target must contain a complete version binding and a safe saved document anchor", { field: "target" });
+  }
+  return { version: value.version, docsCommit: value.docsCommit,
+    hostCommit: value.hostCommit as string | null, docsAnchor: value.docsAnchor as string };
+}
+
+function validDocumentAnchor(value: string): boolean {
+  if (OBJECT_ID_PATTERN.test(value)) return true;
+  const name = value.startsWith("refs/") ? value.slice("refs/".length) : value;
+  return name.length > 0 && name !== "HEAD" && name !== "@" && !name.startsWith("-") &&
+    !/[\u0000-\u0020\u007f~^:?*\[\\]/u.test(name) && !name.includes("@{") &&
+    name.split("/").every((part) => part !== "" && !part.startsWith(".") &&
+      !part.endsWith(".") && !part.endsWith(".lock") && !part.includes(".."));
+}
+
+function documentRef(anchor: string): string {
+  return anchor.startsWith("refs/") ? anchor : `refs/tags/${anchor}`;
+}
+
+function git(cwd: string, args: readonly string[], options: {
+  input?: string; accepted?: readonly number[];
+} = {}): { status: number; stdout: string } {
+  const result = runGitSync(cwd, ["--literal-pathspecs", ...args], {
     env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+    config: [`core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`],
+    timeoutMs: 120_000,
+    ...(options.input === undefined ? {} : { input: options.input }),
   });
-  return result.status === 0
-    ? success(null)
-    : failure("REVERT_PRECHECK_FAILED", `Git commit is unavailable: ${commit}`, {
-        file: cwd,
-      });
+  if (result.error !== undefined || result.signal !== null || result.status === null ||
+    !(options.accepted ?? [0]).includes(result.status)) {
+    reject("GIT_FAILED", `git ${args[0] ?? "command"} failed: ${result.stderr.trim() ||
+      result.error?.message || `exit ${result.status ?? "unknown"}`}`, { file: cwd });
+  }
+  return { status: result.status, stdout: result.stdout };
 }
 
-function tagMustBeAbsent(cwd: string, version: string): Protocol.Result<null> {
-  const result = runGitSync(
-    cwd,
-    ["show-ref", "--verify", "--quiet", `refs/tags/${version}`],
-    { env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } },
-  );
-  if (result.status === 1) return success(null);
-  if (result.status === 0) {
-    return failure("REVERT_PRECHECK_FAILED", `Git tag already exists: ${version}`, {
-      file: cwd,
-    });
-  }
-  return failure("GIT_FAILED", `Unable to inspect Git tag ${version}`, { file: cwd });
+function gitLine(cwd: string, args: readonly string[], options: {
+  input?: string;
+} = {}): string {
+  const line = git(cwd, args, options).stdout.replace(/\r?\n$/u, "");
+  if (line.length === 0 || /[\r\n\0]/u.test(line)) reject("GIT_FAILED", `git ${args[0]} returned an invalid value`, { file: cwd });
+  return line;
 }
 
-function tagMustResolveTo(
-  cwd: string,
-  tag: string,
-  commit: string,
-): Protocol.Result<null> {
-  if (!VERSION_PATTERN.test(tag)) {
-    return failure("SOURCE_INVALID", `docsAnchor is not a short version tag: ${tag}`);
-  }
-  const result = runGitSync(cwd, ["rev-parse", `refs/tags/${tag}^{commit}`], {
-    env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
-  });
-  if (result.status !== 0) {
-    return failure("REVERT_PRECHECK_FAILED", `Git tag is unavailable: ${tag}`, {
-      file: cwd,
-    });
-  }
-  return result.stdout.trim() === commit
-    ? success(null)
-    : failure("SOURCE_INVALID", `Git tag ${tag} does not identify ${commit}`, {
-        file: cwd,
-      });
+function objectId(value: string, field: string): string {
+  if (!OBJECT_ID_PATTERN.test(value)) reject("GIT_FAILED", `${field} is not a full Git object ID`);
+  return value;
 }
 
-function repositoryCoverage(
-  project: Protocol.ProjectContext,
-  repositories: readonly Transactions.RepositoryChange[],
-  bindingWrites: readonly Foundation.WriteSet[],
-): Protocol.Result<null> {
-  const docsCwd = path.dirname(project.docsRoot);
-  const pathSets = new Map<string, Set<string>>();
-  for (const repository of repositories) {
-    pathSets.set(
-      pathIdentity(repository.cwd),
-      new Set(
-        repository.paths.map((relative) =>
-          pathIdentity(path.resolve(repository.cwd, relative)),
-        ),
-      ),
-    );
-  }
-  for (const writeSet of bindingWrites) {
-    for (const change of writeSet.changes) {
-      const normalized = normalizePath({ scope: writeSet.scope, path: change.path });
-      if (!normalized.ok) return normalized;
-      const docsRelative = path.relative(docsCwd, normalized.data.absolute);
-      const hostRelative = path.relative(project.cwd, normalized.data.absolute);
-      const repository =
-        docsRelative !== "" &&
-        !path.isAbsolute(docsRelative) &&
-        docsRelative !== ".." &&
-        !docsRelative.startsWith(`..${path.sep}`)
-          ? docsCwd
-          : hostRelative !== "" &&
-              !path.isAbsolute(hostRelative) &&
-              hostRelative !== ".." &&
-              !hostRelative.startsWith(`..${path.sep}`)
-            ? project.cwd
-            : null;
-      if (repository === null) continue;
-      const covered = pathSets.get(pathIdentity(repository));
-      if (covered !== undefined && !covered.has(pathIdentity(normalized.data.absolute))) {
-        return failure(
-          "REVERT_PRECHECK_FAILED",
-          `Repository paths do not cover binding write ${change.path}`,
-          { file: change.path },
-        );
-      }
-    }
-  }
-  return success(null);
+function nulPaths(stdout: string): string[] {
+  if (stdout === "") return [];
+  const values = stdout.split("\0");
+  if (values.pop() !== "") reject("GIT_FAILED", "Git path output did not end with NUL");
+  return values;
 }
 
-/** Validate one finite repository proposal without executing Git or file effects. */
-export async function proposeRepositoryChange(
-  input: RepositoryPlanInput,
-): Protocol.AsyncResult<RepositoryProposal> {
-  if (
-    !isPlainRecord(input) ||
-    !hasExactKeys(input, ["project", "action", "repositories", "bindingWrites"])
-  ) {
-    return failure("USAGE_ERROR", "repository proposal input is invalid");
+async function readIndex(absolute: string): Promise<FileBefore> {
+  try {
+    const stat = await fs.promises.lstat(absolute);
+    if (!stat.isFile() || stat.isSymbolicLink()) reject("SOURCE_INVALID", "Git index is not a regular file", { file: absolute });
+    return { state: "loaded", bytes: new Uint8Array(await fs.promises.readFile(absolute)), mode: stat.mode & 0o777 };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
+    if (error instanceof RepositoryError) throw error;
+    reject("READ_FAILED", `Unable to read Git index: ${messageOf(error)}`, { file: absolute });
   }
-  const project = canonicalProject(input.project);
-  if (!project.ok) return project;
-  if (
-    input.action !== "commit" &&
-    input.action !== "restore" &&
-    input.action !== "commit-specification" &&
-    input.action !== "restore-version"
-  ) {
-    return failure("USAGE_ERROR", "repository proposal action is invalid", {
-      field: "action",
-    });
-  }
-  if (!Array.isArray(input.repositories)) {
-    return failure("USAGE_ERROR", "repositories must be an array");
-  }
-  const repositories: Transactions.RepositoryChange[] = [];
-  const ids = new Set<string>();
-  const roots = new Set<string>();
-  for (let index = 0; index < input.repositories.length; index += 1) {
-    const change = cloneRepositoryChange(
-      project.data,
-      input.repositories[index],
-      `repositories[${index}]`,
-    );
-    if (!change.ok) return change;
-    if (ids.has(change.data.id) || roots.has(pathIdentity(change.data.cwd))) {
-      return failure("USAGE_ERROR", "repository steps must have unique ids and roots");
-    }
-    ids.add(change.data.id);
-    roots.add(pathIdentity(change.data.cwd));
-    repositories.push(change.data);
-  }
-  const writes = cloneWriteSets(input.bindingWrites);
-  if (!writes.ok) return writes;
+}
 
-  const docsCwd = path.dirname(project.data.docsRoot);
-  if (
-    (input.action === "commit" &&
-      (repositories.length > 1 ||
-        repositories.some(
-          (change) => change.action !== "commit" || !samePath(change.cwd, project.data.cwd),
-        ))) ||
-    (input.action === "commit-specification" &&
-      (repositories.length !== 1 ||
-        repositories[0]?.action !== "commit-specification" ||
-        !samePath(repositories[0].cwd, docsCwd))) ||
-    (input.action === "restore" &&
-      (repositories.length === 0 ||
-        repositories.some((change) => change.action !== "restore"))) ||
-    (input.action === "restore-version" &&
-      (repositories.length !== 2 ||
-        repositories[0]?.action !== "restore" ||
-        !samePath(repositories[0].cwd, docsCwd) ||
-        repositories[1]?.action !== "restore-bound-code" ||
-        !samePath(repositories[1].cwd, project.data.cwd) ||
-        repositories[1].bindingSource.afterStep !== repositories[0].id))
-  ) {
-    return failure("REVERT_PRECHECK_FAILED", "repository steps do not match the action");
+async function repository(name: RepositoryName, cwd: string): Promise<Repository | null> {
+  const state = take(await inspectRepository({ cwd }));
+  if (!state.available) return null;
+  const root = gitLine(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!samePath(root, cwd)) {
+    if (name === "host") return null;
+    reject("PROJECT_NOT_READY", "document repository must be an independent Git root", { file: cwd });
   }
+  if (state.head !== null) objectId(state.head, "repository HEAD");
+  const indexPath = path.resolve(cwd, gitLine(cwd, ["rev-parse", "--git-path", "index"]));
+  return { name, cwd, state, ref: state.branch === null ? "HEAD" : `refs/heads/${state.branch}`,
+    indexPath, index: await readIndex(indexPath) };
+}
 
-  for (const change of repositories) {
-    const captured = await Transactions.captureRepositoryState({
-      project: project.data,
-      cwd: change.cwd,
-      paths: change.paths,
-    });
-    if (!captured.ok) return captured;
-    if (captured.data.fingerprint !== change.beforeFingerprint) {
-      return failure("STALE_INPUT", `Repository before state changed: ${change.cwd}`, {
-        file: change.cwd,
-      });
+async function fileBefore(cwd: string, relative: string): Promise<FileBefore> {
+  let absolute: string;
+  try { absolute = ensureWithin(cwd, relative); }
+  catch (error) { reject("INVALID_PATH", messageOf(error), { file: relative }); }
+  try {
+    const stat = await fs.promises.lstat(absolute);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      reject("REVERT_PRECHECK_FAILED", `Repository path is not a regular file: ${relative}`, { file: relative });
     }
-    if (change.action === "restore") {
-      const target = gitCommitExists(change.cwd, change.targetCommit);
-      if (!target.ok) return target;
-    } else if (change.action === "restore-bound-code") {
-      const target = gitCommitExists(change.cwd, change.bindingSource.expectedCodeCommit);
-      if (!target.ok) return target;
-    } else if (change.action === "commit-specification") {
-      const tag = tagMustBeAbsent(change.cwd, change.specification.version);
-      if (!tag.ok) return tag;
-    }
+    return { state: "loaded", bytes: new Uint8Array(await fs.promises.readFile(absolute)), mode: stat.mode & 0o777 };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { state: "absent" };
+    if (error instanceof RepositoryError) throw error;
+    reject("READ_FAILED", `Unable to read repository file: ${messageOf(error)}`, { file: relative });
   }
-  const coverage = repositoryCoverage(project.data, repositories, writes.data);
-  if (!coverage.ok) return coverage;
-  return success({
-    repositories,
-    bindingWrites: writes.data,
-    issues: [],
+}
+
+function readTree(cwd: string, commit: string | null, paths?: string[]): TreeLeaf[] {
+  if (commit === null) return [];
+  const rows = nulPaths(git(cwd, ["ls-tree", "-r", "-z", "--full-tree", commit,
+    ...(paths === undefined ? [] : ["--", ...paths])]).stdout);
+  return rows.map((row) => {
+    const entry = /^([0-7]{6}) (blob|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/u.exec(row);
+    if (entry === null) reject("GIT_FAILED", "Git tree listing is malformed");
+    return { mode: entry[1]!, type: entry[2] as "blob" | "commit", oid: entry[3]!, path: entry[4]! };
   });
 }
 
-function canonicalLayout(
-  value: unknown,
-  docsCwd: string,
-  field: string,
-): Protocol.Result<VersionRepositoryLayout> {
-  if (
-    !hasExactKeys(value, ["version", "metadataPath"]) ||
-    typeof value.version !== "string" ||
-    !VERSION_PATTERN.test(value.version) ||
-    typeof value.metadataPath !== "string"
-  ) {
-    return failure("USAGE_ERROR", `${field} is invalid`, { field });
-  }
-  const metadata = normalizeRepositoryPaths(
-    docsCwd,
-    [value.metadataPath],
-    `${field}.metadataPath`,
-  );
-  return metadata.ok
-    ? success({ version: value.version, metadataPath: metadata.data[0] as string })
-    : metadata;
+function treeNode(): TreeNode {
+  return { leaves: new Map(), directories: new Map() };
 }
 
-function canonicalTarget(
-  value: unknown,
-  docsCwd: string,
-  field: string,
-): Protocol.Result<MergedRepositoryTarget> {
-  if (!hasExactKeys(value, ["version", "metadataPath", "binding"])) {
-    return failure("USAGE_ERROR", `${field} is invalid`, { field });
-  }
-  const layout = canonicalLayout(
-    { version: value.version, metadataPath: value.metadataPath },
-    docsCwd,
-    field,
-  );
-  if (!layout.ok) return layout;
-  if (
-    !hasExactKeys(value.binding, ["docsCommit", "hostCommit", "docsAnchor"]) ||
-    typeof value.binding.docsCommit !== "string" ||
-    !OBJECT_ID_PATTERN.test(value.binding.docsCommit) ||
-    typeof value.binding.hostCommit !== "string" ||
-    !OBJECT_ID_PATTERN.test(value.binding.hostCommit) ||
-    typeof value.binding.docsAnchor !== "string" ||
-    value.binding.docsAnchor !== layout.data.version
-  ) {
-    return failure("USAGE_ERROR", `${field}.binding is invalid`, {
-      field: `${field}.binding`,
-    });
-  }
-  return success({
-    ...layout.data,
-    binding: {
-      docsCommit: value.binding.docsCommit,
-      hostCommit: value.binding.hostCommit,
-      docsAnchor: value.binding.docsAnchor,
-    },
-  });
-}
-
-function canonicalRequest(
-  project: Protocol.ProjectContext,
-  value: unknown,
-): Protocol.Result<PreparedRepositoryRequest> {
-  if (!isPlainRecord(value) || typeof value.kind !== "string") {
-    return failure("USAGE_ERROR", "repository request is invalid", { field: "request" });
-  }
-  const docsCwd = path.dirname(project.docsRoot);
-  if (value.kind === "bind-artifact") {
-    if (
-      !hasExactKeys(value, ["kind", "paths", "message"]) ||
-      typeof value.message !== "string" ||
-      value.message.trim().length === 0
-    ) {
-      return failure("USAGE_ERROR", "bind-artifact request is invalid");
+function writeTree(cwd: string, leaves: TreeLeaf[]): string {
+  const root = treeNode();
+  for (const leaf of leaves) {
+    const parts = leaf.path.split("/");
+    if (parts.some((part) => part === "" || part === "." || part === "..")) {
+      reject("SOURCE_INVALID", `Invalid Git tree path: ${leaf.path}`);
     }
-    const paths = normalizeProjectPaths(project, value.paths, "request.paths");
-    if (!paths.ok) return paths;
-    if (paths.data.docsPaths.length > 0) {
-      return failure("INVALID_PATH", "bind-artifact paths must belong to the host repository");
+    let node = root;
+    for (const part of parts.slice(0, -1)) {
+      if (node.leaves.has(part)) reject("INVALID_PATH", `File/directory conflict: ${leaf.path}`);
+      let child = node.directories.get(part);
+      if (child === undefined) { child = treeNode(); node.directories.set(part, child); }
+      node = child;
     }
-    return success({
-      kind: "bind-artifact",
-      paths: paths.data.hostPaths,
-      message: value.message,
-    });
+    const name = parts.at(-1)!;
+    if (node.directories.has(name) || node.leaves.has(name)) reject("INVALID_PATH", `File/directory conflict: ${leaf.path}`);
+    node.leaves.set(name, leaf);
   }
-  if (value.kind === "commit-specification") {
-    if (
-      !hasExactKeys(value, ["kind", "docsPaths", "binding", "message", "layout"]) ||
-      typeof value.message !== "string" ||
-      value.message.trim().length === 0 ||
-      !hasExactKeys(value.binding, ["hostCommit"]) ||
-      (value.binding.hostCommit !== null &&
-        (typeof value.binding.hostCommit !== "string" ||
-          !OBJECT_ID_PATTERN.test(value.binding.hostCommit)))
-    ) {
-      return failure("USAGE_ERROR", "commit-specification request is invalid");
-    }
-    const docsPaths = normalizeRepositoryPaths(
-      docsCwd,
-      value.docsPaths,
-      "request.docsPaths",
-    );
-    if (!docsPaths.ok) return docsPaths;
-    const layout = canonicalLayout(value.layout, docsCwd, "request.layout");
-    if (!layout.ok) return layout;
-    if (!docsPaths.data.includes(layout.data.metadataPath)) {
-      return failure("INVALID_PATH", "request.layout.metadataPath must be in docsPaths");
-    }
-    return success({
-      kind: "commit-specification",
-      docsPaths: docsPaths.data,
-      binding: { hostCommit: value.binding.hostCommit as string | null },
-      message: value.message,
-      layout: layout.data,
-    });
-  }
-  if (value.kind === "restore-repositories") {
-    if (
-      !hasExactKeys(value, ["kind", "target", "scope", "paths"]) ||
-      (value.scope !== "both" && value.scope !== "docs" && value.scope !== "host")
-    ) {
-      return failure("USAGE_ERROR", "restore-repositories request is invalid");
-    }
-    const target = canonicalTarget(value.target, docsCwd, "request.target");
-    if (!target.ok) return target;
-    const paths = normalizeProjectPaths(project, value.paths, "request.paths");
-    if (!paths.ok) return paths;
-    if (
-      (value.scope === "docs" && paths.data.hostPaths.length > 0) ||
-      (value.scope === "host" && paths.data.docsPaths.length > 0)
-    ) {
-      return failure("INVALID_PATH", "restore paths do not match the requested scope");
-    }
-    if (
-      (value.scope === "both" || value.scope === "docs") &&
-      !paths.data.docsPaths.includes(target.data.metadataPath)
-    ) {
-      return failure("REVERT_PRECHECK_FAILED", "docs restore paths must include metadataPath");
-    }
-    return success({
-      kind: "restore-repositories",
-      target: target.data,
-      scope: value.scope,
-      paths: paths.data.paths,
-    });
-  }
-  return failure("USAGE_ERROR", "repository request kind is invalid", {
-    field: "request.kind",
-  });
-}
-
-function requestJson(value: PreparedRepositoryRequest): JsonValue {
-  if (value.kind === "bind-artifact") {
-    return { kind: value.kind, paths: [...value.paths], message: value.message };
-  }
-  if (value.kind === "commit-specification") {
-    return {
-      kind: value.kind,
-      docsPaths: [...value.docsPaths],
-      binding: { hostCommit: value.binding.hostCommit },
-      message: value.message,
-      layout: {
-        version: value.layout.version,
-        metadataPath: value.layout.metadataPath,
-      },
-    };
-  }
-  return {
-    kind: value.kind,
-    target: {
-      version: value.target.version,
-      metadataPath: value.target.metadataPath,
-      binding: { ...value.target.binding },
-    },
-    scope: value.scope,
-    paths: [...value.paths],
+  const writeNode = (node: TreeNode): string => {
+    const entries: { name: string; mode: string; type: string; oid: string }[] = [];
+    for (const [name, child] of node.directories) entries.push({ name, mode: "040000", type: "tree", oid: writeNode(child) });
+    for (const [name, leaf] of node.leaves) entries.push({ name, mode: leaf.mode, type: leaf.type, oid: leaf.oid });
+    entries.sort((left, right) => Buffer.compare(
+      Buffer.from(`${left.name}${left.type === "tree" ? "/" : ""}`, "utf8"),
+      Buffer.from(`${right.name}${right.type === "tree" ? "/" : ""}`, "utf8")));
+    return objectId(gitLine(cwd, ["mktree", "-z", "--missing"], {
+      input: entries.map((entry) => `${entry.mode} ${entry.type} ${entry.oid}\t${entry.name}\0`).join(""),
+    }), "created tree");
   };
+  return writeNode(root);
 }
 
-function sameStringArray(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((item, index) => item === right[index]);
-}
-
-function repositoryStepId(input: JsonValue): string {
-  return `repo-${sha256(canonicalBytes(input)).slice(0, 48)}`;
-}
-
-function checkpointRepository(
-  checkpoint: LoadedCheckpoint,
-  name: RepositoryName,
-): Protocol.Result<{
-  record: CheckpointRepository;
-  snapshot: Transactions.RepositorySnapshot;
-}> {
-  const record = checkpoint.checkpoint.repositories.find((item) => item.name === name);
-  const snapshot = checkpoint.snapshots.get(name);
-  if (record === undefined || snapshot === undefined) {
-    return failure("REVERT_PRECHECK_FAILED", `${name} repository checkpoint is unavailable`);
+function checkOutsidePaths(repository: Repository, paths: string[]): void {
+  const selected = new Set(paths.map((relative) => identity(path.resolve(repository.cwd, relative))));
+  const outside = [...repository.state.staged, ...repository.state.modified, ...repository.state.untracked]
+    .filter((relative) => !selected.has(identity(path.resolve(repository.cwd, relative))));
+  for (const relative of paths) {
+    if (outside.some((other) => overlapping(path.resolve(repository.cwd, relative), path.resolve(repository.cwd, other)))) {
+      reject("REVERT_PRECHECK_FAILED", `Selected path conflicts with an unselected user path: ${relative}`, { file: relative });
+    }
   }
-  return success({ record, snapshot });
 }
 
-function planAction(request: PreparedRepositoryRequest): RepositoryPlanInput["action"] {
-  if (request.kind === "bind-artifact") return "commit";
-  if (request.kind === "commit-specification") return "commit-specification";
-  return request.scope === "both" ? "restore-version" : "restore";
+/** Replace just the selected index entries; other staged blobs remain intact. */
+function installSelectedIndex(repository: Repository, paths: string[], entries: TreeLeaf[]): void {
+  if (paths.length === 0) return;
+  const length = entries[0]?.oid.length ?? repository.state.head?.length ??
+    (gitLine(repository.cwd, ["rev-parse", "--show-object-format"]) === "sha256" ? 64 : 40);
+  const rows = paths.map((relative) => `0 ${"0".repeat(length)}\t${relative}\0`);
+  for (const leaf of entries) rows.push(`${leaf.mode} ${leaf.oid}\t${leaf.path}\0`);
+  git(repository.cwd, ["update-index", "-z", "--index-info"], { input: rows.join("") });
 }
 
-/** Build a pure request + MutationRecipe package without assigning a mutation id. */
-export async function planRepositoryOperation(
-  input: PlanRepositoryOperationInput,
-): Protocol.AsyncResult<PreparedRepositoryOperation> {
-  if (
-    !isPlainRecord(input) ||
-    !hasExactKeys(input, [
-      "project",
-      "checkpoint",
-      "requestFingerprint",
-      "sourceRevision",
-      "version",
-      "bindingWrites",
-      "request",
-    ])
-  ) {
-    return failure("USAGE_ERROR", "planRepositoryOperation input is invalid");
+async function prepareCommit(repository: Repository, paths: string[], message: string): Promise<CommitCandidate> {
+  if (paths.length === 0) return { commit: repository.state.head, paths, files: [], created: false, entries: [] };
+  checkOutsidePaths(repository, paths);
+  const before = new Map(readTree(repository.cwd, repository.state.head).map((leaf) => [leaf.path, leaf]));
+  const after = new Map(before);
+  const fileMode = git(repository.cwd, ["config", "--bool", "core.filemode"], { accepted: [0, 1] });
+  const honorMode = fileMode.status === 0 && fileMode.stdout.trim() === "true";
+  for (const relative of paths) {
+    const file = await fileBefore(repository.cwd, relative);
+    if (file.state === "absent") { after.delete(relative); continue; }
+    const previous = before.get(relative);
+    if (previous !== undefined && previous.mode !== "100644" && previous.mode !== "100755") {
+      reject("REVERT_PRECHECK_FAILED", `Selected artifact is not a regular tracked file: ${relative}`, { file: relative });
+    }
+    const oid = objectId(gitLine(repository.cwd, ["hash-object", "-w", `--path=${relative}`, "--", relative]), "artifact blob");
+    const mode = honorMode ? (file.mode & 0o111) === 0 ? "100644" : "100755"
+      : previous?.mode ?? "100644";
+    after.set(relative, { path: relative, mode, type: "blob", oid });
   }
-  const project = canonicalProject(input.project);
-  if (!project.ok) return project;
-  if (
-    typeof input.requestFingerprint !== "string" ||
-    !SHA256_PATTERN.test(input.requestFingerprint) ||
-    typeof input.sourceRevision !== "string" ||
-    !SHA256_PATTERN.test(input.sourceRevision)
-  ) {
-    return failure("USAGE_ERROR", "requestFingerprint and sourceRevision must be SHA-256");
-  }
-  const version = canonicalVersion(input.version);
-  if (!version.ok) return version;
-  if (!isPlainRecord(input.checkpoint) || typeof input.checkpoint.restoreRef !== "string") {
-    return failure("USAGE_ERROR", "checkpoint is invalid");
-  }
-  const loaded = await loadCheckpoint({
-    project: project.data,
-    restoreRef: input.checkpoint.restoreRef,
-    expected: input.checkpoint,
+  const files = paths.filter((relative) => {
+    const left = before.get(relative); const right = after.get(relative);
+    return left?.oid !== right?.oid || left?.mode !== right?.mode || left?.type !== right?.type;
   });
-  if (!loaded.ok) return loaded;
-  const request = canonicalRequest(project.data, input.request);
-  if (!request.ok) return request;
-  const writes = cloneWriteSets(input.bindingWrites);
-  if (!writes.ok) return writes;
-  const docsCwd = path.dirname(project.data.docsRoot);
-  const repositories: Transactions.RepositoryChange[] = [];
+  const entries = paths.flatMap((relative) => { const leaf = after.get(relative); return leaf === undefined ? [] : [leaf]; });
+  if (files.length === 0) return { commit: repository.state.head, paths, files, created: false, entries };
+  const tree = writeTree(repository.cwd, [...after.values()]);
+  const commit = objectId(gitLine(repository.cwd,
+    ["commit-tree", tree, ...(repository.state.head === null ? [] : ["-p", repository.state.head]), "-F", "-"],
+    { input: message }), "created commit");
+  return { commit, paths, files, created: true, entries };
+}
 
-  if (request.data.kind === "bind-artifact") {
-    if (loaded.data.checkpoint.host.available) {
-      const host = checkpointRepository(loaded.data, "host");
-      if (!host.ok) return host;
-      if (!sameStringArray(host.data.snapshot.paths, request.data.paths)) {
-        return failure("REVERT_PRECHECK_FAILED", "host checkpoint paths differ from request");
-      }
-      repositories.push({
-        id: repositoryStepId({
-          kind: request.data.kind,
-          cwd: project.data.cwd,
-          paths: request.data.paths,
-          requestFingerprint: input.requestFingerprint,
-        }),
-        cwd: project.data.cwd,
-        beforeFingerprint: host.data.record.beforeFingerprint,
-        paths: [...request.data.paths],
-        action: "commit",
-        message: request.data.message,
-      });
+function updateRefs(repository: Repository, commit: string | null, tag?: string): void {
+  const rows = ["start"];
+  if (commit !== repository.state.head) {
+    if (commit === null) reject("INTERNAL_ERROR", "A repository update cannot remove its target commit");
+    rows.push(repository.state.head === null ? `create ${repository.ref} ${commit}`
+      : `update ${repository.ref} ${commit} ${repository.state.head}`);
+  }
+  if (tag !== undefined) {
+    if (!VERSION_PATTERN.test(tag) || commit === null) reject("SOURCE_INVALID", "Document tag must come from committed version metadata");
+    rows.push(`create refs/tags/${tag} ${commit}`);
+  }
+  if (rows.length === 1) return;
+  rows.push("prepare", "commit", "");
+  git(repository.cwd, ["update-ref", "--stdin"], { input: rows.join("\n") });
+}
+
+function readRef(cwd: string, ref: string): string | null {
+  const result = git(cwd, ["rev-parse", "--verify", "--quiet", ref], { accepted: [0, 1] });
+  return result.status === 1 ? null : objectId(result.stdout.trim(), `reference ${ref}`);
+}
+
+/** Only a failed call inspects the references it may already have changed. */
+function restoreRefs(repository: Repository, commit: string | null, tag?: string): void {
+  const rows = ["start"];
+  const current = readRef(repository.cwd, repository.ref);
+  if (current !== repository.state.head) {
+    if (current !== commit || commit === null) {
+      reject("GIT_FAILED", "Failed reference update left an unexpected repository target", { file: repository.cwd });
     }
-  } else if (request.data.kind === "commit-specification") {
-    const docs = checkpointRepository(loaded.data, "docs");
-    if (!docs.ok) return docs;
-    if (!sameStringArray(docs.data.snapshot.paths, request.data.docsPaths)) {
-      return failure("REVERT_PRECHECK_FAILED", "docs checkpoint paths differ from request");
+    rows.push(repository.state.head === null ? `delete ${repository.ref} ${current}`
+      : `update ${repository.ref} ${repository.state.head} ${current}`);
+  }
+  if (tag !== undefined) {
+    const tagged = readRef(repository.cwd, `refs/tags/${tag}`);
+    if (tagged !== null) {
+      if (tagged !== commit) reject("GIT_FAILED", "Failed merge left an unexpected document tag", { file: repository.cwd });
+      rows.push(`delete refs/tags/${tag} ${tagged}`);
     }
-    if (docs.data.record.branchRef === null) {
-      return failure("REVERT_PRECHECK_FAILED", "docs repository must be on a branch");
+  }
+  if (rows.length === 1) return;
+  rows.push("prepare", "commit", "");
+  git(repository.cwd, ["update-ref", "--stdin"], { input: rows.join("\n") });
+}
+
+async function installIndex(repository: Repository, index: FileBefore): Promise<void> {
+  if (index.state === "absent") await fs.promises.rm(repository.indexPath, { force: true });
+  else {
+    atomicWriteBytes(repository.indexPath, index.bytes);
+    await fs.promises.chmod(repository.indexPath, index.mode);
+  }
+}
+
+function issuesOf(error: unknown, file?: string): Protocol.Issue[] {
+  const result = failureOf(error);
+  return result.details?.issues ?? [{ code: result.code, message: result.error, severity: "block",
+    ...(file === undefined ? {} : { file }) }];
+}
+
+function failedAfter(error: unknown, issues: Protocol.Issue[], touched: boolean): Protocol.Failure {
+  const original = failureOf(error);
+  return failure(original.code, original.error, {
+    issues: [...(original.details?.issues ?? issuesOf(error)), ...issues],
+    effect: issues.length > 0 ? "partial" : touched ? "rolled-back" : "none",
+  });
+}
+
+async function applyCommit(repository: Repository, candidate: CommitCandidate, tag?: string): Promise<void> {
+  if (candidate.paths.length === 0 && candidate.commit === repository.state.head && tag === undefined) return;
+  let indexAttempted = false;
+  let refsAttempted = false;
+  try {
+    // Git replaces only selected entries and preserves all unselected staging.
+    indexAttempted = true;
+    installSelectedIndex(repository, candidate.paths, candidate.entries);
+    refsAttempted = true;
+    updateRefs(repository, candidate.commit, tag);
+  } catch (error) {
+    const issues: Protocol.Issue[] = [];
+    if (refsAttempted) {
+      try { restoreRefs(repository, candidate.commit, tag); }
+      catch (restoreError) { issues.push(...issuesOf(restoreError, repository.cwd)); }
     }
-    repositories.push({
-      id: repositoryStepId({
-        kind: request.data.kind,
-        cwd: docsCwd,
-        paths: request.data.docsPaths,
-        requestFingerprint: input.requestFingerprint,
-      }),
-      cwd: docsCwd,
-      beforeFingerprint: docs.data.record.beforeFingerprint,
-      paths: [...request.data.docsPaths],
-      action: "commit-specification",
-      message: request.data.message,
-      specification: {
-        version: request.data.layout.version,
-        metadataPath: request.data.layout.metadataPath,
-        expectedCodeCommit: request.data.binding.hostCommit,
-        branchRef: docs.data.record.branchRef,
-        expectedHead: docs.data.record.head,
-      },
-    });
+    if (indexAttempted) {
+      try { await installIndex(repository, repository.index); }
+      catch (restoreError) { issues.push(...issuesOf(restoreError, repository.indexPath)); }
+    }
+    throw new RepositoryError(failedAfter(error, issues, indexAttempted || refsAttempted));
+  }
+}
+
+function historicalHostCandidates(metadata: VersionMeta): string[] {
+  return [...new Set([metadata.revert_anchor?.code_result, metadata.code_result, metadata.code_base]
+    .filter((value): value is string => typeof value === "string" && value.length > 0))];
+}
+
+function parseMetadata(bytes: Uint8Array, version: string, metadataPath: string,
+  expectedHostCommit: string | null, allowLegacy = false): VersionMeta {
+  const decoded = take(decodeRecord({ format: "yaml", bytes }));
+  const parsed = VersionMetaSchema.safeParse(decoded.value);
+  if (!parsed.success) reject("SOURCE_INVALID", `Version metadata is invalid: ${parsed.error.issues[0]?.message ?? metadataPath}`, { file: metadataPath });
+  const metadata = parsed.data;
+  if (metadata.version !== version || metadata.phase !== "merged" && metadata.merged_at === null) {
+    reject("SOURCE_INVALID", "Target metadata must describe the selected merged version", { file: metadataPath });
+  }
+  if (allowLegacy && metadata.lifecycle === undefined) {
+    const candidates = historicalHostCandidates(metadata);
+    if (expectedHostCommit === null ? candidates.length !== 0 : !candidates.includes(expectedHostCommit)) {
+      reject("SOURCE_INVALID", "Historical metadata does not contain the selected saved code binding", { file: metadataPath });
+    }
+    return metadata;
+  }
+  if (metadata.docs_commit !== null || metadata.revert_anchor?.docs_ref !== version ||
+    metadata.code_result !== expectedHostCommit || metadata.revert_anchor.code_result !== expectedHostCommit) {
+    reject("SOURCE_INVALID", "Merged metadata must contain the selected version, code_result, and vx.x docs_ref without a self commit", { file: metadataPath });
+  }
+  return metadata;
+}
+
+async function workingMetadata(cwd: string, metadataPath: string, version: string,
+  hostCommit: string | null, allowLegacy = false): Promise<VersionMeta> {
+  const state = take(await readBytes({ scope: { root: cwd }, path: metadataPath }));
+  if (state.state === "absent") reject("SOURCE_MISSING", "Version metadata is missing", { file: metadataPath });
+  if (state.state === "unreadable") throw new RepositoryError(failure("READ_FAILED", state.issue.message, { issues: [state.issue] }));
+  return parseMetadata(state.bytes, version, metadataPath, hostCommit, allowLegacy);
+}
+
+function committedMetadata(cwd: string, commit: string, metadataPath: string, version: string,
+  hostCommit: string | null, allowLegacy = false): VersionMeta {
+  const text = git(cwd, ["show", `${commit}:${metadataPath}`]).stdout;
+  return parseMetadata(new Uint8Array(Buffer.from(text, "utf8")), version, metadataPath, hostCommit, allowLegacy);
+}
+
+function verifyHistoricalHostBinding(cwd: string, metadata: VersionMeta, expected: string | null): void {
+  const candidates = historicalHostCandidates(metadata);
+  if (candidates.length === 0 && expected === null) return;
+  for (const candidate of candidates) {
+    if (!OBJECT_ID_PATTERN.test(candidate)) continue;
+    const resolved = git(cwd, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], { accepted: [0, 1] });
+    if (resolved.status !== 0) continue;
+    if (objectId(resolved.stdout.trim(), "historical code commit") !== candidate) continue;
+    if (expected !== candidate) reject("REVERT_PRECHECK_FAILED", "Historical code binding must use its first available saved commit");
+    return;
+  }
+  reject("REVERT_PRECHECK_FAILED", "All saved historical code bindings are unavailable");
+}
+
+async function verifyRestoreAnchor(cwd: string, metadataPath: string, target: Binding,
+  metadata: VersionMeta): Promise<void> {
+  if (metadata.lifecycle !== undefined) {
+    if (target.docsAnchor !== target.version) {
+      reject("SOURCE_INVALID", "Current metadata requires its exact vx.x document tag");
+    }
+  } else if (OBJECT_ID_PATTERN.test(target.docsAnchor)) {
+    if (target.docsAnchor !== target.docsCommit) reject("REVERT_PRECHECK_FAILED", "Historical document SHA must equal its selected commit");
+    let registered = metadata.docs_commit === target.docsCommit || metadata.revert_anchor?.docs_ref === target.docsCommit;
+    if (!registered) {
+      // Legacy writers could save D only after D existed. Read that ordinary
+      // historical record; never infer a missing binding from the current HEAD.
+      const saved = await workingMetadata(cwd, metadataPath, target.version, target.hostCommit, true);
+      registered = saved.lifecycle === undefined &&
+        (saved.docs_commit === target.docsCommit || saved.revert_anchor?.docs_ref === target.docsCommit);
+    }
+    if (!registered) reject("REVERT_PRECHECK_FAILED", "Historical document SHA is not a saved version anchor");
+    const resolved = objectId(gitLine(cwd, ["rev-parse", "--verify", `${target.docsCommit}^{commit}`]), "historical document commit");
+    if (resolved !== target.docsCommit) reject("REVERT_PRECHECK_FAILED", "Historical document commit is not canonical");
+    return;
   } else {
-    const split = normalizeProjectPaths(project.data, request.data.paths, "request.paths");
-    if (!split.ok) return split;
-    const docsTag = tagMustResolveTo(
-      docsCwd,
-      request.data.target.binding.docsAnchor,
-      request.data.target.binding.docsCommit,
-    );
-    if (!docsTag.ok) return docsTag;
-    let docsStep: Extract<Transactions.RepositoryChange, { action: "restore" }> | null = null;
-    if (request.data.scope === "both" || request.data.scope === "docs") {
-      const docs = checkpointRepository(loaded.data, "docs");
-      if (!docs.ok) return docs;
-      if (!sameStringArray(docs.data.snapshot.paths, split.data.docsPaths)) {
-        return failure("REVERT_PRECHECK_FAILED", "docs checkpoint paths differ from restore request");
+    const tag = documentRef(target.docsAnchor);
+    const saved = metadata.revert_anchor?.docs_ref;
+    const savedTag = saved === undefined || saved === "" || OBJECT_ID_PATTERN.test(saved) ? null
+      : documentRef(saved);
+    if (tag !== savedTag && tag !== `refs/tags/ait/${target.version}`) {
+      const registered = await workingMetadata(cwd, metadataPath, target.version, target.hostCommit, true);
+      const anchor = registered.revert_anchor?.docs_ref;
+      if (registered.lifecycle !== undefined || anchor === undefined || anchor === "" ||
+        OBJECT_ID_PATTERN.test(anchor) || documentRef(anchor) !== tag) {
+        reject("REVERT_PRECHECK_FAILED", "Historical document reference is not its saved anchor or legacy version tag");
       }
-      docsStep = {
-        id: repositoryStepId({
-          kind: "restore-docs",
-          cwd: docsCwd,
-          paths: split.data.docsPaths,
-          target: request.data.target.binding.docsCommit,
-          requestFingerprint: input.requestFingerprint,
-        }),
-        cwd: docsCwd,
-        beforeFingerprint: docs.data.record.beforeFingerprint,
-        paths: split.data.docsPaths,
-        action: "restore",
-        targetCommit: request.data.target.binding.docsCommit,
-      };
-      repositories.push(docsStep);
     }
-    if (request.data.scope === "both" || request.data.scope === "host") {
-      const host = checkpointRepository(loaded.data, "host");
-      if (!host.ok) return host;
-      if (!sameStringArray(host.data.snapshot.paths, split.data.hostPaths)) {
-        return failure("REVERT_PRECHECK_FAILED", "host checkpoint paths differ from restore request");
+  }
+  const tag = documentRef(target.docsAnchor);
+  const resolved = objectId(gitLine(cwd, ["rev-parse", "--verify", `${tag}^{commit}`]), "document tag");
+  if (resolved !== target.docsCommit) reject("REVERT_PRECHECK_FAILED", "Document tag does not identify the selected binding");
+}
+
+/** Commit only the approved host files at final version confirmation. */
+export async function bindArtifactCommit(input: BindArtifactCommitInput): Protocol.AsyncResult<{
+  commit: string | null; files: Protocol.ProjectPath[]; created: boolean;
+}> {
+  try {
+    if (!exact(input, ["project", "paths", "message"])) reject("USAGE_ERROR", "bindArtifactCommit input is invalid");
+    const project = canonicalProject(input.project);
+    const paths = splitPaths(project, input.paths);
+    const message = canonicalMessage(input.message);
+    if (paths.docs.length > 0) reject("INVALID_PATH", "Artifact paths must belong to the host repository");
+    const host = await repository("host", project.cwd);
+    if (host === null) return success({ commit: null, files: [], created: false });
+    const candidate = await prepareCommit(host, paths.host, message);
+    await applyCommit(host, candidate);
+    return success({ commit: candidate.commit, files: candidate.files, created: candidate.created });
+  } catch (error) { return failureOf(error); }
+}
+
+/** Merge boundary: commit D, then obtain its tag from the metadata inside D. */
+export async function commitSpecificationCheckpoint(input: CommitSpecificationCheckpointInput): Protocol.AsyncResult<Binding> {
+  try {
+    if (!exact(input, ["project", "docsPaths", "binding", "message", "version", "metadataPath"])) {
+      reject("USAGE_ERROR", "commitSpecificationCheckpoint input is invalid");
+    }
+    const project = canonicalProject(input.project);
+    const docsCwd = path.dirname(project.docsRoot);
+    const docsPaths = canonicalPaths(docsCwd, input.docsPaths, "docsPaths");
+    const metadataPath = canonicalPaths(docsCwd, [input.metadataPath], "metadataPath")[0]!;
+    if (!within(project.metaRoot, path.resolve(docsCwd, metadataPath)) || !docsPaths.includes(metadataPath)) {
+      reject("INVALID_PATH", "metadataPath must be inside .meta and included in docsPaths", { field: "metadataPath" });
+    }
+    if (typeof input.version !== "string" || !VERSION_PATTERN.test(input.version) ||
+      !exact(input.binding, ["hostCommit"]) || input.binding.hostCommit !== null &&
+      (typeof input.binding.hostCommit !== "string" || !OBJECT_ID_PATTERN.test(input.binding.hostCommit))) {
+      reject("USAGE_ERROR", "version or code binding is invalid");
+    }
+    const message = canonicalMessage(input.message);
+    const docs = await repository("docs", docsCwd);
+    if (docs === null) reject("PROJECT_NOT_READY", "Document Git repository is unavailable", { file: docsCwd });
+    if (docs.state.branch === null) reject("REVERT_PRECHECK_FAILED", "Document merge requires a branch");
+    const tag = git(docsCwd, ["show-ref", "--verify", "--quiet", `refs/tags/${input.version}`], { accepted: [0, 1] });
+    if (tag.status === 0) reject("REVERT_PRECHECK_FAILED", `Document tag already exists: ${input.version}`);
+    await workingMetadata(docsCwd, metadataPath, input.version, input.binding.hostCommit);
+    const candidate = await prepareCommit(docs, docsPaths, message);
+    if (candidate.commit === null) reject("SOURCE_INVALID", "Document merge did not produce a commit");
+    const metadata = committedMetadata(docsCwd, candidate.commit, metadataPath, input.version, input.binding.hostCommit);
+    const docsAnchor = metadata.revert_anchor!.docs_ref;
+    await applyCommit(docs, candidate, docsAnchor);
+    return success({ version: input.version, docsCommit: candidate.commit,
+      hostCommit: metadata.code_result, docsAnchor });
+  } catch (error) { return failureOf(error); }
+}
+
+function targetFiles(cwd: string, commit: string, paths: string[]): TreeLeaf[] {
+  if (paths.length === 0) return [];
+  const entries = readTree(cwd, commit, paths);
+  for (const entry of entries) {
+    if (entry.type !== "blob" || entry.mode !== "100644" && entry.mode !== "100755") {
+      reject("REVERT_PRECHECK_FAILED", "Repository restore requires regular file targets");
+    }
+    const relative = entry.path;
+    if (!paths.includes(relative)) reject("REVERT_PRECHECK_FAILED", `Selected directory would change an unselected path: ${relative}`, { file: relative });
+  }
+  return entries;
+}
+
+async function missingParents(cwd: string, relative: string): Promise<string[]> {
+  const directories: string[] = [];
+  let directory = path.dirname(path.resolve(cwd, relative));
+  while (!samePath(directory, cwd)) {
+    try {
+      const stat = await fs.promises.lstat(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) reject("REVERT_PRECHECK_FAILED", "Restore path has a non-directory ancestor", { file: relative });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      directories.push(directory);
+      directory = path.dirname(directory);
+    }
+  }
+  return directories;
+}
+
+async function prepareRestore(repository: Repository, commit: string, paths: string[], commitVerified = false): Promise<RestoreSide> {
+  if (!commitVerified) {
+    const resolved = objectId(gitLine(repository.cwd, ["rev-parse", "--verify", `${commit}^{commit}`]), "restore target");
+    if (resolved !== commit) reject("SOURCE_INVALID", "Restore target is not a canonical commit");
+  }
+  const changed = repository.state.head === null
+    ? nulPaths(git(repository.cwd, ["ls-tree", "-r", "--name-only", "-z", commit]).stdout)
+    : nulPaths(git(repository.cwd, ["diff", "--name-only", "--no-renames", "-z", repository.state.head, commit]).stdout);
+  const selected = new Set(paths.map((relative) => identity(path.resolve(repository.cwd, relative))));
+  if (changed.some((relative) => !selected.has(identity(path.resolve(repository.cwd, relative))))) {
+    reject("REVERT_PRECHECK_FAILED", "Restore paths do not cover the tracked changes to the selected commit", { file: repository.cwd });
+  }
+  checkOutsidePaths(repository, paths);
+  const entries = targetFiles(repository.cwd, commit, paths);
+  const originals = new Map<string, FileBefore>();
+  const directories = new Set<string>();
+  for (const relative of paths) {
+    originals.set(relative, await fileBefore(repository.cwd, relative));
+    for (const directory of await missingParents(repository.cwd, relative)) directories.add(directory);
+  }
+  return { repository, commit, paths, targetFiles: entries.map((entry) => entry.path).sort(), originals,
+    missingDirectories: [...directories].sort((left, right) => right.length - left.length),
+    entries, refAttempted: false };
+}
+
+async function applyRestore(side: RestoreSide): Promise<void> {
+  const { repository, paths } = side;
+  installSelectedIndex(repository, paths, side.entries);
+  const present = new Set(side.targetFiles);
+  for (const relative of [...paths].sort((left, right) => right.length - left.length)) {
+    if (!present.has(relative)) await fs.promises.rm(path.resolve(repository.cwd, relative), { force: true });
+  }
+  if (side.targetFiles.length > 0) {
+    git(repository.cwd, ["checkout-index", "--force", "-z", "--stdin"], {
+      input: `${side.targetFiles.join("\0")}\0`,
+    });
+  }
+  side.refAttempted = true;
+  updateRefs(repository, side.commit);
+}
+
+async function undoRestore(side: RestoreSide): Promise<Protocol.Issue[]> {
+  const issues: Protocol.Issue[] = [];
+  if (side.refAttempted) {
+    try { restoreRefs(side.repository, side.commit); }
+    catch (error) { issues.push(...issuesOf(error, side.repository.cwd)); }
+  }
+  for (const relative of [...side.paths].sort((left, right) => right.length - left.length)) {
+    const before = side.originals.get(relative)!;
+    const absolute = path.resolve(side.repository.cwd, relative);
+    try {
+      if (before.state === "absent") await fs.promises.rm(absolute, { force: true });
+      else {
+        atomicWriteBytes(absolute, before.bytes);
+        await fs.promises.chmod(absolute, before.mode);
       }
-      if (request.data.scope === "both") {
-        if (docsStep === null) {
-          return failure("INTERNAL_ERROR", "both restore is missing the docs step");
+    } catch (error) { issues.push(...issuesOf(error, relative)); }
+  }
+  try { await installIndex(side.repository, side.repository.index); }
+  catch (error) { issues.push(...issuesOf(error, side.repository.indexPath)); }
+  for (const directory of side.missingDirectories) {
+    try { await fs.promises.rmdir(directory); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") issues.push(...issuesOf(error, directory));
+    }
+  }
+  return issues;
+}
+
+/** Explicit revert only. All participants are checked before either side moves. */
+export async function restoreRepositories(input: RestoreRepositoriesInput): Protocol.AsyncResult<RestoreResult> {
+  const attempted: RestoreSide[] = [];
+  try {
+    if (!exact(input, ["project", "target", "scope", "paths"]) ||
+      input.scope !== "both" && input.scope !== "docs" && input.scope !== "host") {
+      reject("USAGE_ERROR", "restoreRepositories requires project, target, scope, and paths");
+    }
+    const project = canonicalProject(input.project);
+    const target = canonicalBinding(input.target);
+    const paths = splitPaths(project, input.paths);
+    if (input.scope === "docs" && paths.host.length > 0 || input.scope === "host" && paths.docs.length > 0) {
+      reject("INVALID_PATH", "Restore paths do not match the selected repository scope");
+    }
+    if (target.hostCommit === null && (input.scope === "host" || paths.host.length > 0)) {
+      reject("REVERT_PRECHECK_FAILED", "This historical target has no host binding; host files must remain outside the restore");
+    }
+    const docsCwd = path.dirname(project.docsRoot);
+    const metadataPath = path.relative(docsCwd, path.join(project.metaRoot, "versions", `${target.version}.yaml`)).replace(/\\/gu, "/");
+    const docs = await repository("docs", docsCwd);
+    if (docs === null) reject("PROJECT_NOT_READY", "Document Git repository is unavailable", { file: docsCwd });
+    const targetMetadata = committedMetadata(docsCwd, target.docsCommit, metadataPath, target.version, target.hostCommit, true);
+    await verifyRestoreAnchor(docsCwd, metadataPath, target, targetMetadata);
+    const sides: RestoreSide[] = [];
+    if (input.scope !== "host") {
+      if (!paths.docs.includes(metadataPath)) reject("REVERT_PRECHECK_FAILED", "Document restore paths must include version metadata", { file: metadataPath });
+      sides.push(await prepareRestore(docs, target.docsCommit, paths.docs, true));
+    }
+    if (input.scope !== "docs" && target.hostCommit !== null) {
+      const host = await repository("host", project.cwd);
+      if (host === null) reject("REVERT_PRECHECK_FAILED", "The recorded host binding requires an available host repository");
+      const legacy = targetMetadata.lifecycle === undefined;
+      if (legacy) verifyHistoricalHostBinding(project.cwd, targetMetadata, target.hostCommit);
+      sides.push(await prepareRestore(host, target.hostCommit, paths.host, legacy));
+    }
+    const restored: RepositoryName[] = [];
+    for (const side of sides) {
+      attempted.push(side);
+      await applyRestore(side);
+      restored.push(side.repository.name);
+      if (side.repository.name === "docs") {
+        // Read the metadata after docs has reached D, before the host can move.
+        const metadata = await workingMetadata(docsCwd, metadataPath, target.version, target.hostCommit, true);
+        if ((metadata.lifecycle === undefined) !== (targetMetadata.lifecycle === undefined)) {
+          reject("SOURCE_INVALID", "Restored metadata changed its historical format");
         }
-        repositories.push({
-          id: repositoryStepId({
-            kind: "restore-bound-host",
-            cwd: project.data.cwd,
-            paths: split.data.hostPaths,
-            target: request.data.target.binding.hostCommit,
-            requestFingerprint: input.requestFingerprint,
-          }),
-          cwd: project.data.cwd,
-          beforeFingerprint: host.data.record.beforeFingerprint,
-          paths: split.data.hostPaths,
-          action: "restore-bound-code",
-          bindingSource: {
-            afterStep: docsStep.id,
-            docsDirectory: docsCwd,
-            version: request.data.target.version,
-            metadataPath: request.data.target.metadataPath,
-            docsCommit: request.data.target.binding.docsCommit,
-            expectedCodeCommit: request.data.target.binding.hostCommit,
-          },
-        });
-      } else {
-        repositories.push({
-          id: repositoryStepId({
-            kind: "restore-host",
-            cwd: project.data.cwd,
-            paths: split.data.hostPaths,
-            target: request.data.target.binding.hostCommit,
-            requestFingerprint: input.requestFingerprint,
-          }),
-          cwd: project.data.cwd,
-          beforeFingerprint: host.data.record.beforeFingerprint,
-          paths: split.data.hostPaths,
-          action: "restore",
-          targetCommit: request.data.target.binding.hostCommit,
-        });
+        const savedCandidates = historicalHostCandidates(targetMetadata);
+        const restoredCandidates = historicalHostCandidates(metadata);
+        if (metadata.lifecycle === undefined && (savedCandidates.length !== restoredCandidates.length ||
+          savedCandidates.some((candidate, index) => candidate !== restoredCandidates[index]))) {
+          reject("SOURCE_INVALID", "Restored historical metadata changed its saved code binding order");
+        }
+        const codeCommit = metadata.lifecycle === undefined
+          ? restoredCandidates.find((candidate) => candidate === target.hostCommit) ?? null
+          : metadata.code_result;
+        const host = sides.find((candidate) => candidate.repository.name === "host");
+        if (host !== undefined && codeCommit !== host.commit) {
+          reject("SOURCE_INVALID", "Restored document metadata does not bind the selected code commit");
+        }
+        if (host !== undefined && codeCommit !== null) host.commit = codeCommit;
       }
     }
+    return success({ restored, binding: target, files: paths.paths });
+  } catch (error) {
+    if (attempted.length === 0) return failureOf(error);
+    const issues: Protocol.Issue[] = [];
+    for (const side of [...attempted].reverse()) issues.push(...await undoRestore(side));
+    return failedAfter(error, issues, true);
   }
-
-  const proposal = await proposeRepositoryChange({
-    project: project.data,
-    action: planAction(request.data),
-    repositories,
-    bindingWrites: writes.data,
-  });
-  if (!proposal.ok) return proposal;
-  const roots = await Transactions.resolveRepositoryStorageRoots({ project: project.data });
-  if (!roots.ok) return roots;
-  const purpose: Transactions.MutationPurpose =
-    request.data.kind === "bind-artifact"
-      ? "version.confirm"
-      : request.data.kind === "commit-specification"
-        ? "version.merge"
-        : "version.revert";
-  const recipe: Transactions.MutationRecipe = {
-    project: project.data,
-    requestFingerprint: input.requestFingerprint,
-    intent: {
-      version: version.data,
-      purpose,
-      sourceRevision: input.sourceRevision,
-    },
-    fileSets: proposal.data.bindingWrites,
-    ...(proposal.data.repositories.length === 0
-      ? {}
-      : { repositories: proposal.data.repositories }),
-    recoveryRoot: roots.data.recoveryRoot,
-  };
-  const encoded = Transactions.encodeMutationRecipeBytes({ recipe });
-  if (!encoded.ok) return encoded;
-  const fingerprint = sha256(
-    canonicalBytes({
-      protocol: "ait-prepared-repository-operation/1",
-      request: requestJson(request.data),
-      recipeSha256: encoded.data.sha256,
-    }),
-  );
-  return success({
-    request: request.data,
-    recipe,
-    fingerprint,
-  });
-}
-
-function recipeFromPlan(plan: Transactions.Plan): Transactions.MutationRecipe {
-  return {
-    project: plan.input.project,
-    requestFingerprint: plan.input.requestFingerprint,
-    intent: plan.input.intent,
-    fileSets: plan.input.fileSets,
-    ...(plan.input.repositories === undefined
-      ? {}
-      : { repositories: plan.input.repositories }),
-    ...(plan.input.recoveryRoot === undefined
-      ? {}
-      : { recoveryRoot: plan.input.recoveryRoot }),
-  };
-}
-
-function preparedFingerprint(input: {
-  request: PreparedRepositoryRequest;
-  recipeSha256: Protocol.Sha256;
-}): Protocol.Sha256 {
-  return sha256(
-    canonicalBytes({
-      protocol: "ait-prepared-repository-operation/1",
-      request: requestJson(input.request),
-      recipeSha256: input.recipeSha256,
-    }),
-  );
-}
-
-function canonicalPrepared(
-  project: Protocol.ProjectContext,
-  value: unknown,
-): Protocol.Result<PreparedRepositoryOperation> {
-  if (
-    !hasExactKeys(value, ["request", "recipe", "fingerprint"]) ||
-    typeof value.fingerprint !== "string" ||
-    !SHA256_PATTERN.test(value.fingerprint)
-  ) {
-    return failure("USAGE_ERROR", "prepared repository operation is invalid", {
-      field: "prepared",
-    });
-  }
-  const request = canonicalRequest(project, value.request);
-  if (!request.ok) return request;
-  const encoded = Transactions.encodeMutationRecipeBytes({
-    recipe: value.recipe as Transactions.MutationRecipe,
-  });
-  if (!encoded.ok) return encoded;
-  const recipe = Transactions.decodeMutationRecipeBytes({
-    bytes: encoded.data.bytes,
-    expectedSha256: encoded.data.sha256,
-  });
-  if (!recipe.ok) return recipe;
-  if (!sameProject(recipe.data.project, project)) {
-    return failure("USAGE_ERROR", "prepared recipe belongs to another project");
-  }
-  const fingerprint = preparedFingerprint({
-    request: request.data,
-    recipeSha256: encoded.data.sha256,
-  });
-  if (fingerprint !== value.fingerprint) {
-    return failure("SOURCE_INVALID", "prepared repository fingerprint is invalid");
-  }
-  return success({
-    request: request.data,
-    recipe: recipe.data,
-    fingerprint,
-  });
-}
-
-function planMatchesPrepared(
-  plan: Transactions.Plan,
-  prepared: PreparedRepositoryOperation,
-): Protocol.Result<null> {
-  if (!isPlainRecord(plan) || !isPlainRecord(plan.input)) {
-    return failure("USAGE_ERROR", "Transactions Plan is invalid", { field: "plan" });
-  }
-  const preparedBytes = Transactions.encodeMutationRecipeBytes({
-    recipe: prepared.recipe,
-  });
-  if (!preparedBytes.ok) return preparedBytes;
-  const planBytes = Transactions.encodeMutationRecipeBytes({
-    recipe: recipeFromPlan(plan),
-  });
-  if (!planBytes.ok) return planBytes;
-  if (
-    preparedBytes.data.sha256 !== planBytes.data.sha256 ||
-    !Buffer.from(preparedBytes.data.bytes).equals(Buffer.from(planBytes.data.bytes))
-  ) {
-    return failure("MUTATION_CONFLICT", "Transactions Plan differs from prepared recipe");
-  }
-  return success(null);
-}
-
-function checkpointMatchesRecipe(
-  checkpoint: LoadedCheckpoint,
-  recipe: Transactions.MutationRecipe,
-): Protocol.Result<null> {
-  for (const repository of recipe.repositories ?? []) {
-    const expected = checkpoint.checkpoint.repositories.find((candidate) =>
-      samePath(candidate.cwd, repository.cwd),
-    );
-    if (
-      expected === undefined ||
-      expected.beforeFingerprint !== repository.beforeFingerprint
-    ) {
-      return failure(
-        "MUTATION_CONFLICT",
-        `prepared repository step is not bound to checkpoint: ${repository.id}`,
-      );
-    }
-  }
-  return success(null);
-}
-
-async function validateExecutorContext(input: {
-  operation: Protocol.VerifiedOperation;
-  project: Protocol.ProjectContext;
-  prepared: PreparedRepositoryOperation;
-  plan: Transactions.Plan;
-  checkpoint: Checkpoint;
-  kind: PreparedRepositoryRequest["kind"];
-}): Protocol.AsyncResult<{
-  project: Protocol.ProjectContext;
-  prepared: PreparedRepositoryOperation;
-  checkpoint: LoadedCheckpoint;
-}> {
-  const project = canonicalProject(input.project);
-  if (!project.ok) return project;
-  const prepared = canonicalPrepared(project.data, input.prepared);
-  if (!prepared.ok) return prepared;
-  if (prepared.data.request.kind !== input.kind) {
-    return failure("USAGE_ERROR", `prepared request must be ${input.kind}`);
-  }
-  const plan = planMatchesPrepared(input.plan, prepared.data);
-  if (!plan.ok) return plan;
-  if (!Array.isArray(input.plan.executionUses) || input.plan.executionUses.length === 0) {
-    return failure("SOURCE_INVALID", "Transactions Plan has no execution uses");
-  }
-  for (const use of input.plan.executionUses) {
-    const validated = await validateOperation({
-      operation: input.operation,
-      use,
-    });
-    if (!validated.ok) return validated;
-  }
-  if (
-    !isPlainRecord(input.checkpoint) ||
-    typeof input.checkpoint.restoreRef !== "string"
-  ) {
-    return failure("USAGE_ERROR", "checkpoint is invalid");
-  }
-  const checkpoint = await loadCheckpoint({
-    project: project.data,
-    restoreRef: input.checkpoint.restoreRef,
-    expected: input.checkpoint,
-  });
-  if (!checkpoint.ok) return checkpoint;
-  const bound = checkpointMatchesRecipe(checkpoint.data, prepared.data.recipe);
-  if (!bound.ok) return bound;
-  return success({
-    project: project.data,
-    prepared: prepared.data,
-    checkpoint: checkpoint.data,
-  });
-}
-
-function validateRecovery(value: unknown): Protocol.Result<"resume" | "compensate" | undefined> {
-  if (value === undefined || value === "resume" || value === "compensate") {
-    return success(value);
-  }
-  return failure("USAGE_ERROR", "recovery must be resume or compensate", {
-    field: "recovery",
-  });
-}
-
-async function executePlan(input: {
-  operation: Protocol.VerifiedOperation;
-  plan: Transactions.Plan;
-  recovery?: "resume" | "compensate";
-  operationName: string;
-}): Protocol.AsyncResult<Transactions.Outcome> {
-  const outcome = await Transactions.executeMutation({
-    operation: input.operation,
-    plan: input.plan,
-    ...(input.recovery === undefined ? {} : { recovery: input.recovery }),
-  });
-  if (!outcome.ok) return outcome;
-  return outcome.data.status === "completed"
-    ? outcome
-    : outcomeFailure(outcome.data, input.operationName);
-}
-
-function outcomeRepository(
-  outcome: Transactions.Outcome,
-  change: Transactions.RepositoryChange,
-): Protocol.Result<Transactions.Outcome["repositories"][number]> {
-  const result = outcome.repositories.find((candidate) => candidate.stepId === change.id);
-  return result === undefined
-    ? failure("SOURCE_INVALID", `Repository outcome is missing: ${change.id}`)
-    : success(result);
-}
-
-function changedPathsFor(
-  outcome: Transactions.Outcome,
-  cwd: string,
-  allowed: readonly Protocol.ProjectPath[],
-): Protocol.ProjectPath[] {
-  const allowedIdentities = new Map(
-    allowed.map((relative) => [
-      pathIdentity(path.resolve(cwd, relative)),
-      relative,
-    ]),
-  );
-  const changed = new Set<string>();
-  for (const absolute of outcome.changed) {
-    const relative = allowedIdentities.get(pathIdentity(absolute));
-    if (relative !== undefined) changed.add(relative);
-  }
-  return [...changed].sort(compareUtf16);
-}
-
-async function verifyRepositoryHead(input: {
-  project: Protocol.ProjectContext;
-  cwd: Protocol.AbsolutePath;
-  paths: Protocol.ProjectPath[];
-  expectedCommit: string;
-  recoveryId: string | null;
-}): Protocol.AsyncResult<Transactions.RepositorySnapshot> {
-  const captured = await Transactions.captureRepositoryState({
-    project: input.project,
-    cwd: input.cwd,
-    paths: input.paths,
-  });
-  if (!captured.ok) return captured;
-  return captured.data.head === input.expectedCommit
-    ? captured
-    : failure("RECOVERY_PENDING", `Repository HEAD does not match ${input.expectedCommit}`, {
-        file: input.cwd,
-        effect: "partial",
-        recoveryId: input.recoveryId,
-      });
-}
-
-function postExecutionFailure(
-  outcome: Transactions.Outcome,
-  error: string,
-): Protocol.Failure {
-  return failure("RECOVERY_PENDING", error, {
-    effect: "partial",
-    recoveryId: outcome.recoveryId,
-    retryable: true,
-  });
-}
-
-/** Execute the prepared finite host commit and project its actual result. */
-export async function bindArtifactCommit(input: {
-  operation: Protocol.VerifiedOperation;
-  prepared: PreparedRepositoryOperation;
-  plan: Transactions.Plan;
-  checkpoint: Checkpoint;
-  paths: Protocol.ProjectPath[];
-  message: string;
-  recovery?: "resume" | "compensate";
-}): Protocol.AsyncResult<{
-  commit: string | null;
-  files: Protocol.ProjectPath[];
-  created: boolean;
-}> {
-  if (
-    !isPlainRecord(input) ||
-    !hasOnlyKeys(input, [
-      "operation",
-      "prepared",
-      "plan",
-      "checkpoint",
-      "paths",
-      "message",
-      "recovery",
-    ])
-  ) {
-    return failure("USAGE_ERROR", "bindArtifactCommit input is invalid");
-  }
-  const context = await validateExecutorContext({
-    operation: input.operation,
-    project: input.operation?.project,
-    prepared: input.prepared,
-    plan: input.plan,
-    checkpoint: input.checkpoint,
-    kind: "bind-artifact",
-  });
-  if (!context.ok) return context;
-  const request = context.data.prepared.request;
-  if (request.kind !== "bind-artifact") {
-    return failure("INTERNAL_ERROR", "bind request narrowing failed");
-  }
-  const paths = normalizeProjectPaths(context.data.project, input.paths, "paths");
-  if (!paths.ok) return paths;
-  if (
-    paths.data.docsPaths.length > 0 ||
-    !sameStringArray(paths.data.hostPaths, request.paths) ||
-    input.message !== request.message
-  ) {
-    return failure("MUTATION_CONFLICT", "bind-artifact arguments differ from prepared request");
-  }
-  const recovery = validateRecovery(input.recovery);
-  if (!recovery.ok) return recovery;
-  const outcome = await executePlan({
-    operation: input.operation,
-    plan: input.plan,
-    ...(recovery.data === undefined ? {} : { recovery: recovery.data }),
-    operationName: "artifact repository commit",
-  });
-  if (!outcome.ok) return outcome;
-  if (!context.data.checkpoint.checkpoint.host.available) {
-    if ((context.data.prepared.recipe.repositories?.length ?? 0) !== 0) {
-      return failure("SOURCE_INVALID", "non-Git host plan contains repository effects");
-    }
-    return success({ commit: null, files: [], created: false });
-  }
-  const change = context.data.prepared.recipe.repositories?.find(
-    (candidate) => candidate.action === "commit" && samePath(candidate.cwd, context.data.project.cwd),
-  );
-  if (change === undefined) {
-    return failure("SOURCE_INVALID", "host commit step is missing");
-  }
-  const repository = outcomeRepository(outcome.data, change);
-  if (!repository.ok || repository.data.commit === null) {
-    return postExecutionFailure(
-      outcome.data,
-      repository.ok ? "host commit result is missing" : repository.error,
-    );
-  }
-  const verified = await verifyRepositoryHead({
-    project: context.data.project,
-    cwd: context.data.project.cwd,
-    paths: request.paths,
-    expectedCommit: repository.data.commit,
-    recoveryId: outcome.data.recoveryId,
-  });
-  if (!verified.ok) return verified;
-  const beforeHead = context.data.checkpoint.checkpoint.repositories.find(
-    (candidate) => candidate.name === "host",
-  )?.head;
-  const created = repository.data.commit !== beforeHead;
-  return success({
-    commit: repository.data.commit,
-    files: created
-      ? changedPathsFor(outcome.data, context.data.project.cwd, request.paths)
-      : [],
-    created,
-  });
-}
-
-/** Commit D and let Transactions read the short tag from metadata inside D. */
-export async function commitSpecificationCheckpoint(input: {
-  operation: Protocol.VerifiedOperation;
-  prepared: PreparedRepositoryOperation;
-  plan: Transactions.Plan;
-  checkpoint: Checkpoint;
-  docsPaths: Protocol.ProjectPath[];
-  binding: Pick<Binding, "hostCommit">;
-  message: string;
-  recovery?: "resume" | "compensate";
-}): Protocol.AsyncResult<Binding> {
-  if (
-    !isPlainRecord(input) ||
-    !hasOnlyKeys(input, [
-      "operation",
-      "prepared",
-      "plan",
-      "checkpoint",
-      "docsPaths",
-      "binding",
-      "message",
-      "recovery",
-    ])
-  ) {
-    return failure("USAGE_ERROR", "commitSpecificationCheckpoint input is invalid");
-  }
-  const context = await validateExecutorContext({
-    operation: input.operation,
-    project: input.operation?.project,
-    prepared: input.prepared,
-    plan: input.plan,
-    checkpoint: input.checkpoint,
-    kind: "commit-specification",
-  });
-  if (!context.ok) return context;
-  const request = context.data.prepared.request;
-  if (request.kind !== "commit-specification") {
-    return failure("INTERNAL_ERROR", "specification request narrowing failed");
-  }
-  const docsCwd = path.dirname(context.data.project.docsRoot);
-  const docsPaths = normalizeRepositoryPaths(docsCwd, input.docsPaths, "docsPaths");
-  if (!docsPaths.ok) return docsPaths;
-  if (
-    !sameStringArray(docsPaths.data, request.docsPaths) ||
-    !hasExactKeys(input.binding, ["hostCommit"]) ||
-    input.binding.hostCommit !== request.binding.hostCommit ||
-    input.message !== request.message
-  ) {
-    return failure(
-      "MUTATION_CONFLICT",
-      "commit-specification arguments differ from prepared request",
-    );
-  }
-  const recovery = validateRecovery(input.recovery);
-  if (!recovery.ok) return recovery;
-  const outcome = await executePlan({
-    operation: input.operation,
-    plan: input.plan,
-    ...(recovery.data === undefined ? {} : { recovery: recovery.data }),
-    operationName: "specification repository commit",
-  });
-  if (!outcome.ok) return outcome;
-  const change = context.data.prepared.recipe.repositories?.find(
-    (candidate) =>
-      candidate.action === "commit-specification" && samePath(candidate.cwd, docsCwd),
-  );
-  if (change === undefined) {
-    return failure("SOURCE_INVALID", "specification commit step is missing");
-  }
-  const repository = outcomeRepository(outcome.data, change);
-  if (!repository.ok || repository.data.commit === null) {
-    return postExecutionFailure(
-      outcome.data,
-      repository.ok ? "specification commit result is missing" : repository.error,
-    );
-  }
-  if (
-    repository.data.tag !== request.layout.version ||
-    repository.data.codeCommit !== request.binding.hostCommit
-  ) {
-    return postExecutionFailure(
-      outcome.data,
-      "specification result does not match committed metadata",
-    );
-  }
-  const verified = await verifyRepositoryHead({
-    project: context.data.project,
-    cwd: docsCwd,
-    paths: request.docsPaths,
-    expectedCommit: repository.data.commit,
-    recoveryId: outcome.data.recoveryId,
-  });
-  if (!verified.ok) return verified;
-  const tag = tagMustResolveTo(docsCwd, request.layout.version, repository.data.commit);
-  if (!tag.ok) {
-    return failure("RECOVERY_PENDING", tag.error, {
-      ...(tag.details?.issues === undefined
-        ? {}
-        : { issues: tag.details.issues }),
-      effect: "partial",
-      recoveryId: outcome.data.recoveryId,
-    });
-  }
-  return success({
-    docsCommit: repository.data.commit,
-    hostCommit: request.binding.hostCommit,
-    docsAnchor: request.layout.version,
-  });
-}
-
-/** Restore the approved local repositories using the one supplied Plan. */
-export async function restoreRepositories(input: {
-  operation: Protocol.VerifiedOperation;
-  prepared: PreparedRepositoryOperation;
-  plan: Transactions.Plan;
-  before: Checkpoint;
-  target: Binding;
-  scope: "both" | "docs" | "host";
-  paths: Protocol.ProjectPath[];
-  recovery?: "resume" | "compensate";
-}): Protocol.AsyncResult<RestoreResult> {
-  if (
-    !isPlainRecord(input) ||
-    !hasOnlyKeys(input, [
-      "operation",
-      "prepared",
-      "plan",
-      "before",
-      "target",
-      "scope",
-      "paths",
-      "recovery",
-    ])
-  ) {
-    return failure("USAGE_ERROR", "restoreRepositories input is invalid");
-  }
-  const context = await validateExecutorContext({
-    operation: input.operation,
-    project: input.operation?.project,
-    prepared: input.prepared,
-    plan: input.plan,
-    checkpoint: input.before,
-    kind: "restore-repositories",
-  });
-  if (!context.ok) return context;
-  const request = context.data.prepared.request;
-  if (request.kind !== "restore-repositories") {
-    return failure("INTERNAL_ERROR", "restore request narrowing failed");
-  }
-  const paths = normalizeProjectPaths(context.data.project, input.paths, "paths");
-  if (!paths.ok) return paths;
-  if (
-    input.scope !== request.scope ||
-    !sameStringArray(paths.data.paths, request.paths) ||
-    !hasExactKeys(input.target, ["docsCommit", "hostCommit", "docsAnchor"]) ||
-    input.target.docsCommit !== request.target.binding.docsCommit ||
-    input.target.hostCommit !== request.target.binding.hostCommit ||
-    input.target.docsAnchor !== request.target.binding.docsAnchor
-  ) {
-    return failure("MUTATION_CONFLICT", "restore arguments differ from prepared request");
-  }
-  const recovery = validateRecovery(input.recovery);
-  if (!recovery.ok) return recovery;
-  const outcome = await executePlan({
-    operation: input.operation,
-    plan: input.plan,
-    ...(recovery.data === undefined ? {} : { recovery: recovery.data }),
-    operationName: "repository restore",
-  });
-  if (!outcome.ok) return outcome;
-  const docsCwd = path.dirname(context.data.project.docsRoot);
-  const restored: RepositoryName[] = [];
-  const fingerprints: { name: RepositoryName; fingerprint: Protocol.Sha256 }[] = [];
-  if (request.scope === "both" || request.scope === "docs") {
-    const docs = await verifyRepositoryHead({
-      project: context.data.project,
-      cwd: docsCwd,
-      paths: paths.data.docsPaths,
-      expectedCommit: request.target.binding.docsCommit,
-      recoveryId: outcome.data.recoveryId,
-    });
-    if (!docs.ok) return docs;
-    const result = outcome.data.repositories.find(
-      (candidate) => samePath(candidate.cwd, docsCwd) && candidate.restored,
-    );
-    if (result === undefined || result.commit !== request.target.binding.docsCommit) {
-      return postExecutionFailure(
-        outcome.data,
-        "docs restore result is missing or inconsistent",
-      );
-    }
-    restored.push("docs");
-    fingerprints.push({ name: "docs", fingerprint: docs.data.fingerprint });
-  }
-  if (request.scope === "both" || request.scope === "host") {
-    const host = await verifyRepositoryHead({
-      project: context.data.project,
-      cwd: context.data.project.cwd,
-      paths: paths.data.hostPaths,
-      expectedCommit: request.target.binding.hostCommit,
-      recoveryId: outcome.data.recoveryId,
-    });
-    if (!host.ok) return host;
-    const result = outcome.data.repositories.find(
-      (candidate) => samePath(candidate.cwd, context.data.project.cwd) && candidate.restored,
-    );
-    if (result === undefined || result.commit !== request.target.binding.hostCommit) {
-      return postExecutionFailure(
-        outcome.data,
-        "host restore result is missing or inconsistent",
-      );
-    }
-    restored.push("host");
-    fingerprints.push({ name: "host", fingerprint: host.data.fingerprint });
-  }
-  if (request.scope === "both" && !sameStringArray(restored, ["docs", "host"])) {
-    return failure("RECOVERY_PENDING", "both repositories were not restored", {
-      effect: "partial",
-      recoveryId: outcome.data.recoveryId,
-    });
-  }
-  if (outcome.data.recoveryId === null) {
-    return failure("SOURCE_INVALID", "repository restore has no durable recovery identity");
-  }
-  const actualBinding: Binding = {
-    docsCommit:
-      request.scope === "both" || request.scope === "docs"
-        ? request.target.binding.docsCommit
-        : context.data.checkpoint.checkpoint.docs.available
-          ? context.data.checkpoint.checkpoint.docs.head
-          : null,
-    hostCommit:
-      request.scope === "both" || request.scope === "host"
-        ? request.target.binding.hostCommit
-        : context.data.checkpoint.checkpoint.host.available
-          ? context.data.checkpoint.checkpoint.host.head
-          : null,
-    docsAnchor:
-      request.scope === "both" || request.scope === "docs"
-        ? request.target.binding.docsAnchor
-        : null,
-  };
-  const fingerprint = sha256(
-    canonicalBytes({
-      restored,
-      binding: {
-        docsCommit: actualBinding.docsCommit,
-        hostCommit: actualBinding.hostCommit,
-        docsAnchor: actualBinding.docsAnchor,
-      },
-      repositories: fingerprints,
-    }),
-  );
-  return success({
-    restored,
-    binding: actualBinding,
-    recoveryId: outcome.data.recoveryId,
-    fingerprint,
-  });
 }
