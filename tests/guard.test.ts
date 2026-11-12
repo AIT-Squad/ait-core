@@ -149,21 +149,6 @@ const unitCases: readonly GuardCase[] = Object.freeze([
   guardCase("array input is unknown", request("write", ["../project-docs/docs/new.md"]), ALLOW),
 ]);
 
-type AccessorProbe = Readonly<{ value: object; reads: () => number }>;
-
-function accessorProbe(field: string, result: unknown): AccessorProbe {
-  let reads = 0;
-  const value = {};
-  Object.defineProperty(value, field, {
-    enumerable: true,
-    get() {
-      reads++;
-      return result;
-    },
-  });
-  return { value, reads: () => reads };
-}
-
 function expectNoEffects(cwd: string, exitCode: number | string | null | undefined): void {
   expect(forbiddenEffects.fileWrites).toEqual([]);
   expect(forbiddenEffects.processStarts).toEqual([]);
@@ -191,13 +176,6 @@ describe("quality_guard_tests", () => {
       cleanup: "none",
     });
   });
-
-  it("proves the malicious-accessor probe observes a deliberate control read", () => {
-    const probe = accessorProbe("path", "../project-docs/docs/new.md");
-    expect(probe.reads()).toBe(0);
-    expect(Reflect.get(probe.value, "path")).toBe("../project-docs/docs/new.md");
-    expect(probe.reads()).toBe(1);
-  });
 });
 
 describe("unit_guard_decisions", () => {
@@ -206,62 +184,6 @@ describe("unit_guard_decisions", () => {
     const exitCode = process.exitCode;
     expect(evaluateWriteGuard(guardInput)).toEqual(expected);
     expectNoEffects(cwd, exitCode);
-  });
-
-  it("does not execute an own accessor used as a recognized path field", () => {
-    const probe = accessorProbe("path", "../project-docs/docs/new.md");
-    expect(evaluateWriteGuard(request("write", probe.value))).toEqual(ALLOW);
-    expect(probe.reads()).toBe(0);
-  });
-
-  it("does not execute an inherited accessor used as a recognized path field", () => {
-    let reads = 0;
-    const prototype = {};
-    Object.defineProperty(prototype, "path", { get() { reads++; throw new Error("must not run"); } });
-    const value = Object.freeze(Object.create(prototype) as object);
-    expect(evaluateWriteGuard(request("edit", value))).toEqual(ALLOW);
-    expect(reads).toBe(0);
-  });
-
-  it("rejects a nested Proxy shape without invoking any trap", () => {
-    let traps = 0;
-    const value = new Proxy({ path: "../project-docs/docs/new.md" }, {
-      get() { traps++; throw new Error("must not run"); },
-      getOwnPropertyDescriptor() { traps++; throw new Error("must not run"); },
-      ownKeys() { traps++; throw new Error("must not run"); },
-    });
-    const guardInput = Object.freeze({
-      projectRoot: POSIX_ROOT,
-      cwd: `${POSIX_ROOT}/app`,
-      toolName: "write",
-      input: value,
-    });
-    expect(evaluateWriteGuard(guardInput)).toEqual(ALLOW);
-    expect(traps).toBe(0);
-  });
-
-  it("does not execute an accessor on the outer GuardInput", () => {
-    let reads = 0;
-    const value: Record<string, unknown> = {
-      projectRoot: POSIX_ROOT,
-      cwd: `${POSIX_ROOT}/app`,
-      toolName: "write",
-    };
-    Object.defineProperty(value, "input", {
-      get() { reads++; throw new Error("must not run"); },
-    });
-    expect(evaluateWriteGuard(value as unknown as GuardInput)).toEqual(ALLOW);
-    expect(reads).toBe(0);
-  });
-
-  it("rejects an outer Proxy without invoking any trap", () => {
-    let traps = 0;
-    const value = new Proxy(request("write", { path: "../project-docs/docs/new.md" }), {
-      get() { traps++; throw new Error("must not run"); },
-      getOwnPropertyDescriptor() { traps++; throw new Error("must not run"); },
-    });
-    expect(evaluateWriteGuard(value)).toEqual(ALLOW);
-    expect(traps).toBe(0);
   });
 });
 
@@ -282,18 +204,6 @@ describe("module_api_guard_guard_tests", () => {
     const actual = createCoreApi().guard.evaluate({ toolName, input });
     expect(internal).toEqual(expected);
     expect(actual).toEqual({ ok: true, data: expected });
-    expectNoEffects(cwd, exitCode);
-  });
-
-  it("keeps malicious unknown input advisory through the real public adapter", () => {
-    const cwd = process.cwd();
-    const exitCode = process.exitCode;
-    const probe = accessorProbe("target_file", "project-docs/versions/v0.21/file.md");
-    const internal = evaluateWriteGuard({ projectRoot: cwd, cwd, toolName: "edit", input: probe.value });
-    const actual = createCoreApi().guard.evaluate({ toolName: "edit", input: probe.value });
-    expect(internal).toEqual(ALLOW);
-    expect(actual).toEqual({ ok: true, data: ALLOW });
-    expect(probe.reads()).toBe(0);
     expectNoEffects(cwd, exitCode);
   });
 });

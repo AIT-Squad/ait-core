@@ -74,12 +74,9 @@ function staleMergeConfirmation(reason: Protocol.Failure): Protocol.Failure {
 
 function exactMergeRecord(value: unknown, keys: readonly string[]): boolean {
   if (value === null || typeof value !== "object" || Array.isArray(value) ||
-      ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  const actual = Reflect.ownKeys(descriptors);
-  return actual.length === keys.length && actual.every((key) =>
-    typeof key === "string" && keys.includes(key) && descriptors[key]!.enumerable &&
-    "value" in descriptors[key]!);
+      Object.prototype.toString.call(value) !== "[object Object]") return false;
+  return keys.every((key) => Object.hasOwn(value, key)) &&
+    Object.keys(value).every((key) => keys.includes(key));
 }
 
 function mergeCanonical(value: unknown): string {

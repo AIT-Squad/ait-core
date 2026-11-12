@@ -855,8 +855,7 @@ function resultFailure<T>(
 
 function plainDataRecord(value: unknown): Record<string, unknown> | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null
+  return Object.prototype.toString.call(value) === "[object Object]"
     ? value as Record<string, unknown>
     : null;
 }

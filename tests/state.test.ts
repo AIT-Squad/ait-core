@@ -250,13 +250,13 @@ async function nativeStateFixture<T>(work: (input: { root: string; home: string;
   }
 }
 describe("unit_state_panel", () => {
-  it("keeps compatibility exports identical and rejects invalid pure State input without invoking accessors", () => {
+  it("keeps compatibility exports identical and rejects invalid ordinary State input", () => {
     expect(CompatibilityState.renderState).toBe(OwnerState.renderState);
     expect(CompatibilityState.saveStateView).toBe(OwnerState.saveStateView);
-    let reads = 0;
-    const input = Object.defineProperty({}, "state", { enumerable: true, get() { reads++; throw new Error("getter must stay unread"); } });
-    expect(OwnerState.renderState(input as { state: QueriedState })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(reads).toBe(0);
+    expect(OwnerState.renderState({} as { state: QueriedState }))
+      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    expect(OwnerState.renderState({ state: {} as QueriedState }))
+      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
     expect(OwnerState.renderState({ state: {} as QueriedState, extra: true } as unknown as { state: QueriedState }))
       .toMatchObject({ ok: false, code: "USAGE_ERROR" });
   });

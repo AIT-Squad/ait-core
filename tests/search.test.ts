@@ -1102,52 +1102,6 @@ describe("quality_search_tests | 严格快照、只读边界与故障观察", ()
 		expect(corruptResult).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
 	});
 
-	it("hostile accessor/proxy 输入被拒绝且不执行调用方代码", () => {
-		let accessorReads = 0;
-		const searchAccessor = { query: "portal" } as Record<string, unknown>;
-		Object.defineProperty(searchAccessor, "snapshot", {
-			enumerable: true,
-			get() {
-				accessorReads += 1;
-				throw new Error("snapshot getter must not execute");
-			},
-		});
-		const summaryAccessor = {} as Record<string, unknown>;
-		Object.defineProperty(summaryAccessor, "snapshot", {
-			enumerable: true,
-			get() {
-				accessorReads += 1;
-				throw new Error("summary getter must not execute");
-			},
-		});
-
-		const accessorSearch = Reflect.apply(searchSpecContent, undefined, [searchAccessor]) as
-			Protocol.Result<{ hits: unknown[] }>;
-		const accessorSummary = Reflect.apply(summarizeSpecs, undefined, [summaryAccessor]) as
-			Protocol.Result<unknown>;
-		expect(accessorSearch).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		expect(accessorSummary).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		expect(accessorReads).toBe(0);
-
-		let proxyTraps = 0;
-		const hostileProxy = new Proxy({}, {
-			getPrototypeOf() {
-				proxyTraps += 1;
-				throw new Error("proxy trap must not execute");
-			},
-			ownKeys() {
-				proxyTraps += 1;
-				throw new Error("proxy trap must not execute");
-			},
-		});
-		const proxySearch = Reflect.apply(searchSpecContent, undefined, [hostileProxy]) as
-			Protocol.Result<{ hits: unknown[] }>;
-		const proxySummary = Reflect.apply(summarizeSpecs, undefined, [hostileProxy]) as
-			Protocol.Result<unknown>;
-		expect(proxySearch).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		expect(proxySummary).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		expect(proxyTraps).toBe(0);
-	});
 });
 
 describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", () => {
@@ -1499,7 +1453,7 @@ describe("unit_baseline_summary | 当前快照摘要与 legacy 独立统计边�
 			.toMatchObject({ ok: false, code: "SOURCE_INVALID" });
 	});
 
-	it("非法 layer、未知字段和非数据字段输入均结构化拒绝", async () => {
+	it("非法 layer、未知可枚举字段和错误类型输入均结构化拒绝", async () => {
 		const { snapshot } = await makeStrictSearchFixture();
 		const unknownLayer = Reflect.apply(summarizeSpecs, undefined, [{
 			snapshot,
@@ -1510,21 +1464,13 @@ describe("unit_baseline_summary | 当前快照摘要与 legacy 独立统计边�
 			layers: ["prd"],
 			extra: true,
 		}]) as Protocol.Result<unknown>;
-		const accessorLayers = { snapshot } as Record<string, unknown>;
-		let reads = 0;
-		Object.defineProperty(accessorLayers, "layers", {
-			enumerable: true,
-			get() {
-				reads += 1;
-				return ["prd"];
-			},
-		});
-		const accessor = Reflect.apply(summarizeSpecs, undefined, [accessorLayers]) as
-			Protocol.Result<unknown>;
+		const invalidType = Reflect.apply(summarizeSpecs, undefined, [{
+			snapshot,
+			layers: "prd",
+		}]) as Protocol.Result<unknown>;
 
 		expect(unknownLayer).toMatchObject({ ok: false, code: "USAGE_ERROR" });
 		expect(unknownField).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		expect(accessor).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		expect(reads).toBe(0);
+		expect(invalidType).toMatchObject({ ok: false, code: "USAGE_ERROR" });
 	});
 });

@@ -107,12 +107,12 @@ function queryFailure(code: Protocol.ErrorCode, error: string): Protocol.Failure
 }
 function queryInput(value: unknown): value is { project: Protocol.ProjectContext; version?: string } {
   if (value === null || typeof value !== "object" || Array.isArray(value) ||
-    ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  return Object.hasOwn(descriptors, "project") && Reflect.ownKeys(descriptors).every((key) => typeof key === "string" &&
-    ["project", "version"].includes(key) && descriptors[key]!.enumerable && "value" in descriptors[key]!) &&
-    (!Object.hasOwn(descriptors, "version") || typeof descriptors.version?.value === "string" &&
-      /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(descriptors.version.value));
+    Object.prototype.toString.call(value) !== "[object Object]") return false;
+  const input = value as Record<string, unknown>;
+  return Object.hasOwn(input, "project") && Object.keys(input).every((key) =>
+    ["project", "version"].includes(key)) &&
+    (!Object.hasOwn(input, "version") || typeof input.version === "string" &&
+      /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(input.version));
 }
 function versionOrder(left: VersionState, right: VersionState): number {
   const a = left.version.slice(1).split(".").map(BigInt); const b = right.version.slice(1).split(".").map(BigInt);
@@ -120,13 +120,10 @@ function versionOrder(left: VersionState, right: VersionState): number {
 }
 async function checkedInspection(project: Protocol.ProjectContext): Protocol.AsyncResult<Inspection> {
   if (project === null || typeof project !== "object" || Array.isArray(project) ||
-    ![Object.prototype, null].includes(Object.getPrototypeOf(project)) ||
-    Reflect.ownKeys(project).length !== 3 ||
-    !["cwd", "docsRoot", "metaRoot"].every((key) => {
-      const descriptor = Object.getOwnPropertyDescriptor(project, key);
-      return descriptor !== undefined && descriptor.enumerable && "value" in descriptor &&
-        typeof descriptor.value === "string" && path.isAbsolute(descriptor.value);
-    }))
+    Object.prototype.toString.call(project) !== "[object Object]" ||
+    Object.keys(project).some((key) => !["cwd", "docsRoot", "metaRoot"].includes(key)) ||
+    !(["cwd", "docsRoot", "metaRoot"] as const).every((key) =>
+      Object.hasOwn(project, key) && typeof project[key] === "string" && path.isAbsolute(project[key])))
     return queryFailure("USAGE_ERROR", "Query requires a valid project context");
   const inspected = await inspectProject({ cwd: project.cwd }); if (!inspected.ok) return inspected;
   if (inspected.data.context === null || path.resolve(inspected.data.context.cwd) !== path.resolve(project.cwd) ||

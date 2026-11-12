@@ -173,7 +173,7 @@ function failure(
 
 function plainRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) &&
-    Object.getPrototypeOf(value) === Object.prototype
+    Object.prototype.toString.call(value) === "[object Object]"
     ? value as Record<string, unknown>
     : null;
 }

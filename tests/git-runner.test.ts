@@ -775,74 +775,34 @@ describe("unit_git_runner", () => {
     }
   });
 
-  it("reads no getters and rejects symbol, sparse, accessor, and unknown input shapes without side effects", async () => {
+  it("rejects missing fields, invalid types, NUL, sparse arrays, and unknown fields without side effects", async () => {
     const repository = makeRepository();
     const action = ["config", "ait.sideEffect", "set"];
-    let getterReads = 0;
-
-    const topLevelGetter = Object.create(null) as Record<string, unknown>;
-    Object.defineProperty(topLevelGetter, "cwd", {
-      enumerable: true,
-      get() {
-        getterReads += 1;
-        return repository;
-      },
-    });
-    Object.defineProperty(topLevelGetter, "command", {
-      enumerable: true,
-      value: { args: action, purpose: "local" },
-    });
-
-    const commandWithGetter = Object.create(null) as Record<string, unknown>;
-    Object.defineProperty(commandWithGetter, "args", {
-      enumerable: true,
-      get() {
-        getterReads += 1;
-        return action;
-      },
-    });
-    Object.defineProperty(commandWithGetter, "purpose", {
-      enumerable: true,
-      value: "local",
-    });
-
-    const configWithGetter = Object.create(null) as Record<string, unknown>;
-    Object.defineProperty(configWithGetter, "ait.marker", {
-      enumerable: true,
-      get() {
-        getterReads += 1;
-        return "value";
-      },
-    });
-
-    const symbolInput = {
-      cwd: repository,
-      command: { args: action, purpose: "local" },
-    } as Record<PropertyKey, unknown>;
-    Object.defineProperty(symbolInput, Symbol("hidden"), {
-      enumerable: true,
-      value: "unexpected",
-    });
-
     const sparseArgs = new Array<string>(3);
     sparseArgs[0] = "config";
     sparseArgs[2] = "set";
-    const symbolArgs = [...action] as Array<string> & Record<PropertyKey, unknown>;
-    Object.defineProperty(symbolArgs, Symbol("hidden"), {
-      enumerable: true,
-      value: "unexpected",
-    });
 
     const inputs: unknown[] = [
-      topLevelGetter,
-      { cwd: repository, command: commandWithGetter },
+      null,
+      { cwd: repository },
+      { command: { args: action, purpose: "local" } },
+      { cwd: repository, command: { purpose: "local" } },
+      { cwd: repository, command: { args: action } },
       {
         cwd: repository,
-        command: { args: action, purpose: "local", config: configWithGetter },
+        command: { args: ["config", "ait.sideEffect", 123], purpose: "local" },
       },
-      symbolInput,
+      {
+        cwd: repository,
+        command: { args: action, purpose: "local", config: { "ait.marker": 123 } },
+      },
+      { cwd: repository, command: { args: ["config", "ait.sideEffect", "set\0"], purpose: "local" } },
       { cwd: repository, command: { args: sparseArgs, purpose: "local" } },
-      { cwd: repository, command: { args: symbolArgs, purpose: "local" } },
+      {
+        cwd: repository,
+        command: { args: Object.assign([...action], { unexpected: true }), purpose: "local" },
+      },
+      { cwd: repository, command: { args: action, purpose: "local" }, unexpected: true },
       {
         cwd: repository,
         command: { args: action, purpose: "local", unexpected: true },
@@ -853,7 +813,6 @@ describe("unit_git_runner", () => {
       const result = await executeUnknown(input);
       expect(result).toMatchObject({ ok: false, code: "USAGE_ERROR" });
     }
-    expect(getterReads).toBe(0);
     const sideEffect = nativeGitResult(repository, [
       "config",
       "--local",

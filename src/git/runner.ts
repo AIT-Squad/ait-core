@@ -411,59 +411,29 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): b
 }
 
 function dataRecord(value: unknown): Record<string, unknown> | null {
-  try {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) return null;
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const keys = Reflect.ownKeys(descriptors);
-    if (keys.some((key) => typeof key !== "string")) return null;
-    const result = Object.create(null) as Record<string, unknown>;
-    for (const key of keys as string[]) {
-      const descriptor = descriptors[key];
-      if (descriptor === undefined || descriptor.enumerable !== true || !("value" in descriptor)) return null;
-      result[key] = descriptor.value;
-    }
-    return result;
-  } catch {
-    return null;
-  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.prototype.toString.call(value) !== "[object Object]"
+  ) return null;
+  return value as Record<string, unknown>;
 }
 
 function denseStringArray(value: unknown): string[] | null {
-  try {
-    if (!Array.isArray(value)) return null;
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const keys = Reflect.ownKeys(descriptors);
-    if (keys.some((key) => typeof key !== "string")) return null;
-    const lengthDescriptor = Object.getOwnPropertyDescriptor(value, "length");
-    if (
-      lengthDescriptor === undefined ||
-      typeof lengthDescriptor.value !== "number" ||
-      !Number.isSafeInteger(lengthDescriptor.value) ||
-      lengthDescriptor.value < 0 ||
-      keys.length !== lengthDescriptor.value + 1
-    ) {
-      return null;
-    }
-
-    const result: string[] = [];
-    for (let index = 0; index < lengthDescriptor.value; index += 1) {
-      const descriptor = descriptors[String(index)];
-      if (
-        descriptor === undefined ||
-        descriptor.enumerable !== true ||
-        !("value" in descriptor) ||
-        typeof descriptor.value !== "string" ||
-        descriptor.value.includes("\0")
-      ) {
-        return null;
-      }
-      result.push(descriptor.value);
-    }
-    return result;
-  } catch {
+  if (!Array.isArray(value)) return null;
+  if (Object.keys(value).some((key) => !/^(?:0|[1-9]\d*)$/u.test(key) || Number(key) >= value.length)) {
     return null;
   }
+
+  const result: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) return null;
+    const entry = value[index];
+    if (typeof entry !== "string" || entry.includes("\0")) return null;
+    result.push(entry);
+  }
+  return result;
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {

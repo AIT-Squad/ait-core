@@ -114,26 +114,15 @@ function patchFailure(message: string, field?: string): Protocol.Failure {
 }
 
 function dataRecord(value: unknown): Record<string, unknown> | null {
-  try {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      return null;
-    }
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-      return null;
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const keys = Reflect.ownKeys(descriptors);
-    if (keys.some((key) => typeof key !== "string")) return null;
-    const result = Object.create(null) as Record<string, unknown>;
-    for (const key of keys as string[]) {
-      const descriptor = descriptors[key]!;
-      if (!descriptor.enumerable || !("value" in descriptor)) return null;
-      result[key] = descriptor.value;
-    }
-    return result;
-  } catch {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.prototype.toString.call(value) !== "[object Object]"
+  ) {
     return null;
   }
+  return value as Record<string, unknown>;
 }
 
 function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {

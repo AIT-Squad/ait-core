@@ -151,15 +151,12 @@ function take<T>(result: Protocol.Result<T>): T {
 }
 
 function record(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  return Reflect.ownKeys(descriptors).every((key) => typeof key === "string" &&
-    descriptors[key]?.enumerable === true && Object.hasOwn(descriptors[key]!, "value"));
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.prototype.toString.call(value) === "[object Object]";
 }
 
 function exact(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
-  return record(value) && Object.keys(value).length === keys.length &&
+  return record(value) && keys.every((key) => Object.hasOwn(value, key)) &&
     Object.keys(value).every((key) => keys.includes(key));
 }
 
@@ -206,15 +203,16 @@ function canonicalProject(value: unknown): Protocol.ProjectContext {
 
 function canonicalPaths(root: string, values: unknown, field: string): string[] {
   if (!Array.isArray(values)) reject("USAGE_ERROR", `${field} must be an array`, { field });
-  if (Reflect.ownKeys(values).length !== values.length + 1) {
+  if (Object.keys(values).some((key) => !/^(?:0|[1-9]\d*)$/u.test(key) || Number(key) >= values.length)) {
     reject("USAGE_ERROR", `${field} must be a dense array without extra fields`, { field });
   }
   const output: string[] = [];
   const seen = new Set<string>();
   for (let index = 0; index < values.length; index++) {
-    const descriptor = Object.getOwnPropertyDescriptor(values, String(index));
-    const value: unknown = descriptor !== undefined && Object.hasOwn(descriptor, "value")
-      ? descriptor.value : undefined;
+    if (!Object.hasOwn(values, index)) {
+      reject("USAGE_ERROR", `${field} must be a dense array without extra fields`, { field });
+    }
+    const value: unknown = values[index];
     if (typeof value !== "string" || value.length === 0 || value.includes("\0") ||
       path.isAbsolute(value) || /^[A-Za-z]:/u.test(value) || /[*?]/u.test(value)) {
       reject("INVALID_PATH", `${field}[${index}] must be a concrete relative file path`, { field: `${field}[${index}]` });

@@ -311,46 +311,34 @@ function stateFailure(code: Protocol.ErrorCode, error: string,
     retryable: code === "STALE_INPUT", effect } };
 }
 function stateInput(value: unknown, keys: readonly string[], required = keys): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || utilTypes.isProxy(value) || Array.isArray(value) ||
-    ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  return Reflect.ownKeys(descriptors).every((key) => typeof key === "string" && keys.includes(key) &&
-    descriptors[key]!.enumerable && "value" in descriptors[key]!) && required.every((key) => Object.hasOwn(descriptors, key));
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+    Object.prototype.toString.call(value) !== "[object Object]") return false;
+  return Object.keys(value).every((key) => keys.includes(key)) && required.every((key) => Object.hasOwn(value, key));
 }
 function encodeStateData(value: unknown, active = new Set<object>()): Foundation.JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value !== "object" || utilTypes.isProxy(value) || active.has(value)) throw new TypeError("State contains non-data or cyclic input");
+  if (typeof value !== "object" || active.has(value)) throw new TypeError("State contains non-data or cyclic input");
   if (utilTypes.isUint8Array(value)) {
-    const prototype = Object.getPrototypeOf(Uint8Array.prototype);
-    const buffer = Object.getOwnPropertyDescriptor(prototype, "buffer")!.get!.call(value) as ArrayBuffer;
-    const offset = Object.getOwnPropertyDescriptor(prototype, "byteOffset")!.get!.call(value) as number;
-    const length = Object.getOwnPropertyDescriptor(prototype, "byteLength")!.get!.call(value) as number;
-    if (utilTypes.isSharedArrayBuffer(buffer) || ![Uint8Array.prototype, Buffer.prototype].includes(Object.getPrototypeOf(value)) ||
-      Reflect.ownKeys(value).length !== length) throw new TypeError("State bytes have a non-data shape");
-    return { $stateBytes: Buffer.from(new Uint8Array(buffer, offset, length)).toString("base64") };
+    return { $stateBytes: Buffer.from(value).toString("base64") };
   }
   active.add(value);
   try {
     if (Array.isArray(value)) {
-      const descriptors = Object.getOwnPropertyDescriptors(value);
-      if (Reflect.ownKeys(descriptors).length !== value.length + 1) throw new TypeError("State array is not dense");
+      if (Object.keys(value).length !== value.length) throw new TypeError("State array is not dense");
       const result: Foundation.JsonValue[] = [];
       for (let index = 0; index < value.length; index++) {
-        const descriptor = descriptors[String(index)];
-        if (descriptor === undefined || !descriptor.enumerable || !("value" in descriptor))
-          throw new TypeError("State array contains an accessor or gap");
-        result.push(encodeStateData(descriptor.value, active));
+        if (!Object.hasOwn(value, index)) throw new TypeError("State array contains a gap");
+        result.push(encodeStateData(value[index], active));
       }
       return result;
     }
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(value)) || Object.hasOwn(value, "$stateBytes"))
-      throw new TypeError("State contains a non-data prototype or reserved byte tag");
-    const descriptors = Object.getOwnPropertyDescriptors(value); const result: { [key: string]: Foundation.JsonValue } = Object.create(null);
-    for (const key of Reflect.ownKeys(descriptors)) {
-      if (typeof key !== "string" || !descriptors[key]!.enumerable || !("value" in descriptors[key]!))
-        throw new TypeError("State contains a non-data property");
-      if (descriptors[key]!.value !== undefined) result[key] = encodeStateData(descriptors[key]!.value, active);
+    if (Object.prototype.toString.call(value) !== "[object Object]" || Object.hasOwn(value, "$stateBytes"))
+      throw new TypeError("State contains a non-data object or reserved byte tag");
+    const result: { [key: string]: Foundation.JsonValue } = Object.create(null);
+    for (const key of Object.keys(value)) {
+      const item = (value as Record<string, unknown>)[key];
+      if (item !== undefined) result[key] = encodeStateData(item, active);
     }
     return result;
   } finally { active.delete(value); }

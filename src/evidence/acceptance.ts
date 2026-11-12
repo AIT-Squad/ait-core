@@ -2,7 +2,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { types as utilTypes } from "node:util";
 import { z } from "zod";
 
 import { SpecsSnapshotSchema, SpecsTestTargetSchema, VersionMetaSchema, SpecEvolutionVersionMetaSchema, hashMutation, hashSnapshot, materializeSpecStorage, type Specs } from "../doc-model/schemas.js";
@@ -141,24 +140,20 @@ function same(left: unknown, right: unknown): boolean { return canonical(left) =
 function safeData(value: unknown, seen = new Set<object>()): boolean {
   if (value === null || typeof value === "string" || typeof value === "boolean") return true;
   if (typeof value === "number") return Number.isFinite(value);
-  if (typeof value !== "object" || utilTypes.isProxy(value) || seen.has(value)) return false;
+  if (typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);
   try {
-    const array = Array.isArray(value);
-    if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype) && Object.getPrototypeOf(value) !== null) return false;
-    const fields = Object.getOwnPropertyDescriptors(value);
-    if (Reflect.ownKeys(fields).some((key) => typeof key !== "string")) return false;
-    if (array && Object.keys(fields).length !== (value as unknown[]).length + 1) return false;
-    return Object.entries(fields).every(([key, descriptor]) => array && key === "length" ||
-      descriptor.enumerable && "value" in descriptor && safeData(descriptor.value, seen));
+    const fields = Object.keys(value);
+    if (Array.isArray(value)) return fields.length === value.length &&
+      fields.every((key, index) => key === String(index) && safeData(value[index], seen));
+    if (Object.prototype.toString.call(value) !== "[object Object]") return false;
+    return fields.every((key) => safeData((value as Record<string, unknown>)[key], seen));
   } finally { seen.delete(value); }
 }
 function inputObject(value: unknown, allowed: string[], required = allowed): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value) || utilTypes.isProxy(value)) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  return [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
-    Reflect.ownKeys(descriptors).every((key) => typeof key === "string" && allowed.includes(key) &&
-      descriptors[key]!.enumerable && "value" in descriptors[key]!) && required.every((key) => Object.hasOwn(descriptors, key));
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+    Object.prototype.toString.call(value) !== "[object Object]") return false;
+  return Object.keys(value).every((key) => allowed.includes(key)) && required.every((key) => Object.hasOwn(value, key));
 }
 function parse<T>(schema: z.ZodTypeAny, value: unknown, label: string): Protocol.Result<T> {
   if (!safeData(value)) return fail("USAGE_ERROR", `${label} must contain ordinary data only`);

@@ -43,18 +43,18 @@ export function fingerprint(input: {
 }): Protocol.Result<{ sha256: Protocol.Sha256 }> {
   let bytes: Uint8Array | undefined;
   let mode: "raw" | "spec-text" | undefined;
-  try {
-    if (input !== null && typeof input === "object" && !Array.isArray(input)) {
-      const fields = Object.getOwnPropertyDescriptors(input);
-      if (Reflect.ownKeys(fields).length === 2 && fields.bytes && fields.mode
-        && "value" in fields.bytes && "value" in fields.mode
-        && fields.bytes.value instanceof Uint8Array
-        && (fields.mode.value === "raw" || fields.mode.value === "spec-text")) {
-        bytes = fields.bytes.value;
-        mode = fields.mode.value;
+  if (input !== null && typeof input === "object" && !Array.isArray(input)) {
+    const fields = Object.keys(input);
+    if (fields.length === 2 && fields.includes("bytes") && fields.includes("mode")) {
+      const inputBytes = input.bytes;
+      const inputMode = input.mode;
+      if (inputBytes instanceof Uint8Array
+        && (inputMode === "raw" || inputMode === "spec-text")) {
+        bytes = inputBytes;
+        mode = inputMode;
       }
     }
-  } catch { /* Host objects may reject inspection; do not invoke their getters. */ }
+  }
   if (bytes === undefined || mode === undefined) {
     return {
       ok: false,

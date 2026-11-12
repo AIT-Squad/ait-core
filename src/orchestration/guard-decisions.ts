@@ -1,5 +1,4 @@
 import path from "node:path";
-import { isProxy } from "node:util/types";
 
 export interface GuardInput {
   projectRoot: string;
@@ -13,16 +12,9 @@ export interface GuardDecision {
   reason: string | null;
 }
 
-const unreadable = Symbol("unreadable guard field");
-
-function ownDataField(value: unknown, field: string): unknown | typeof unreadable {
-  if (value === null || typeof value !== "object" || isProxy(value)) return unreadable;
-  try {
-    const descriptor = Object.getOwnPropertyDescriptor(value, field);
-    return descriptor !== undefined && "value" in descriptor ? descriptor.value : unreadable;
-  } catch {
-    return unreadable;
-  }
+function ownField(value: unknown, field: string): unknown {
+  if (value === null || typeof value !== "object" || !Object.hasOwn(value, field)) return undefined;
+  return (value as Record<string, unknown>)[field];
 }
 
 function resolvePath(paths: typeof path.posix, base: string, target: string): string | null {
@@ -117,14 +109,13 @@ function redirectionTargets(command: string, windows: boolean): string[] {
 /** Pure advisory write classification; the host applies the returned decision. */
 export function evaluateWriteGuard(input: GuardInput): GuardDecision {
   const allow: GuardDecision = { decision: "allow", reason: null };
-  const projectRoot = ownDataField(input, "projectRoot");
-  const suppliedCwd = ownDataField(input, "cwd");
-  const toolName = ownDataField(input, "toolName");
-  const toolInput = ownDataField(input, "input");
+  const projectRoot = ownField(input, "projectRoot");
+  const suppliedCwd = ownField(input, "cwd");
+  const toolName = ownField(input, "toolName");
+  const toolInput = ownField(input, "input");
   if (typeof projectRoot !== "string" || typeof suppliedCwd !== "string"
     || typeof toolName !== "string" || !projectRoot || !suppliedCwd || projectRoot.includes("\0")
-    || toolInput === unreadable || toolInput === null || typeof toolInput !== "object"
-    || isProxy(toolInput) || Array.isArray(toolInput)) {
+    || toolInput === null || typeof toolInput !== "object" || Array.isArray(toolInput)) {
     return allow;
   }
   const windows = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(projectRoot);
@@ -136,7 +127,7 @@ export function evaluateWriteGuard(input: GuardInput): GuardDecision {
     ? ["path", "file_path", "target_file"]
     : toolName === "shell" ? ["command", "cmd"] : [];
   const targets = fields.flatMap((field) => {
-    const value = ownDataField(toolInput, field);
+    const value = ownField(toolInput, field);
     if (typeof value !== "string") return [];
     return toolName === "shell" ? redirectionTargets(value, windows) : [value];
   });

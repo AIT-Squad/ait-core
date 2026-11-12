@@ -7,7 +7,6 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { types as utilTypes } from "node:util";
 import { atomicWriteText } from "../foundation/io.js";
 import { reportProgress } from "../foundation/progress.js";
 import type * as Protocol from "../protocol/types.js";
@@ -482,21 +481,20 @@ function validateInput(cwd: string, input: CloneInput): { directory: string; inp
   if (typeof cwd !== "string" || !path.isAbsolute(cwd) || /[\u0000-\u001f\u007f]/.test(cwd)) {
     throw new CloneError("USAGE_ERROR", "Clone cwd 必须是绝对目录");
   }
-  if (input === null || typeof input !== "object" || Array.isArray(input) || utilTypes.isProxy(input)
-    || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) {
+  if (input === null || typeof input !== "object" || Array.isArray(input)
+    || Object.prototype.toString.call(input) !== "[object Object]") {
     throw new CloneError("USAGE_ERROR", "Clone input 必须是普通对象");
   }
-  const descriptors = Object.getOwnPropertyDescriptors(input);
   const allowed = ["docsUrl", "hostUrl", "branch", "docsBranch"];
-  if (!Object.hasOwn(descriptors, "docsUrl") || Reflect.ownKeys(descriptors).some((key) =>
-    typeof key !== "string" || !allowed.includes(key) || !descriptors[key]!.enumerable || !("value" in descriptors[key]!))) {
+  if (!Object.hasOwn(input, "docsUrl") || Object.keys(input).some((key) => !allowed.includes(key))) {
     throw new CloneError("USAGE_ERROR", "Clone input 包含未知字段或缺少 docsUrl");
   }
+  const { docsUrl, hostUrl, branch, docsBranch } = input;
   return { directory: path.resolve(cwd), input: {
-    docsUrl: validateRepositoryUrl(input.docsUrl),
-    ...(input.hostUrl === undefined ? {} : { hostUrl: validateRepositoryUrl(input.hostUrl) }),
-    ...(input.branch === undefined ? {} : { branch: validateBranchName(input.branch) }),
-    ...(input.docsBranch === undefined ? {} : { docsBranch: validateBranchName(input.docsBranch) }),
+    docsUrl: validateRepositoryUrl(docsUrl),
+    ...(hostUrl === undefined ? {} : { hostUrl: validateRepositoryUrl(hostUrl) }),
+    ...(branch === undefined ? {} : { branch: validateBranchName(branch) }),
+    ...(docsBranch === undefined ? {} : { docsBranch: validateBranchName(docsBranch) }),
   } };
 }
 

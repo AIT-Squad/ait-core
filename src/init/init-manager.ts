@@ -675,9 +675,7 @@ function initContext(cwd: string): Protocol.ProjectContext {
 }
 function initPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) &&
-    [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
-    Reflect.ownKeys(value).every((key) => typeof key === "string" && Object.getOwnPropertyDescriptor(value, key)?.get === undefined &&
-      Object.getOwnPropertyDescriptor(value, key)?.set === undefined);
+    Object.prototype.toString.call(value) === "[object Object]";
 }
 function initDirectory(value: string): Protocol.Result<string> {
   if (typeof value !== "string" || !path.isAbsolute(value) || /[\u0000-\u001f\u007f]/.test(value))

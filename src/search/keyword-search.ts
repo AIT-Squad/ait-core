@@ -7,7 +7,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TextDecoder, types as utilTypes } from "node:util";
+import { TextDecoder } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { parseFile } from "../doc-model/chunk-parser.js";
 import {
@@ -385,109 +385,77 @@ function readSearchInput(value: unknown): Protocol.Result<{
   regexp: unknown;
   layers: unknown;
 }> {
-  try {
-    if (
-      value === null ||
-      typeof value !== "object" ||
-      Array.isArray(value) ||
-      utilTypes.isProxy(value)
-    ) {
-      return resultFailure("USAGE_ERROR", "input must be a plain object", "input");
-    }
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) {
-      return resultFailure("USAGE_ERROR", "input must be a plain object", "input");
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Reflect.ownKeys(descriptors).some((key) => typeof key !== "string")) {
-      return resultFailure("USAGE_ERROR", "input cannot contain symbol fields", "input");
-    }
-    const keys = Object.keys(descriptors);
-    if (
-      !Object.hasOwn(descriptors, "snapshot") ||
-      !Object.hasOwn(descriptors, "query") ||
-      keys.some(
-        (key) =>
-          key !== "snapshot" &&
-          key !== "query" &&
-          key !== "regexp" &&
-          key !== "layers",
-      )
-    ) {
-      return resultFailure(
-        "USAGE_ERROR",
-        "input requires snapshot and query and accepts only optional regexp and layers",
-        "input",
-      );
-    }
-    for (const key of keys) {
-      const descriptor = descriptors[key];
-      if (descriptor === undefined || !descriptor.enumerable || !("value" in descriptor)) {
-        return resultFailure("USAGE_ERROR", `input.${key} must be a data field`, `input.${key}`);
-      }
-    }
-    return {
-      ok: true,
-      data: {
-        snapshot: descriptors.snapshot!.value,
-        query: descriptors.query!.value,
-        regexp: descriptors.regexp?.value,
-        layers: descriptors.layers?.value,
-      },
-    };
-  } catch {
-    return resultFailure("USAGE_ERROR", "input could not be inspected safely", "input");
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.prototype.toString.call(value) !== "[object Object]"
+  ) {
+    return resultFailure("USAGE_ERROR", "input must be a plain object", "input");
   }
+  const record = value as Record<string, unknown>;
+  if (
+    !Object.hasOwn(record, "snapshot") ||
+    !Object.hasOwn(record, "query") ||
+    Object.keys(record).some(
+      (key) =>
+        key !== "snapshot" &&
+        key !== "query" &&
+        key !== "regexp" &&
+        key !== "layers",
+    )
+  ) {
+    return resultFailure(
+      "USAGE_ERROR",
+      "input requires snapshot and query and accepts only optional regexp and layers",
+      "input",
+    );
+  }
+  return {
+    ok: true,
+    data: {
+      snapshot: record.snapshot,
+      query: record.query,
+      regexp: record.regexp,
+      layers: record.layers,
+    },
+  };
 }
 
 function readLayers(value: unknown): Protocol.Result<Set<Protocol.Layer>> {
   if (value === undefined) {
     return { ok: true, data: new Set(LAYERS) };
   }
-  try {
-    if (!Array.isArray(value) || utilTypes.isProxy(value)) {
-      return resultFailure("USAGE_ERROR", "layers must be a plain dense array", "input.layers");
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Reflect.ownKeys(descriptors).some((key) => typeof key !== "string")) {
-      return resultFailure("USAGE_ERROR", "layers cannot contain symbol fields", "input.layers");
-    }
-    const selected = new Set<Protocol.Layer>();
-    for (let index = 0; index < value.length; index += 1) {
-      const descriptor = descriptors[String(index)];
-      if (
-        descriptor === undefined ||
-        !descriptor.enumerable ||
-        !("value" in descriptor) ||
-        !(LAYERS as readonly unknown[]).includes(descriptor.value)
-      ) {
-        return resultFailure(
-          "USAGE_ERROR",
-          "layers must contain only prd, fsd, or tdd",
-          `input.layers.${index}`,
-        );
-      }
-      selected.add(descriptor.value as Protocol.Layer);
-    }
-    const allowed = new Set([
-      "length",
-      ...Array.from({ length: value.length }, (_, index) => String(index)),
-    ]);
-    if (Object.keys(descriptors).some((key) => !allowed.has(key))) {
+  if (!Array.isArray(value)) {
+    return resultFailure("USAGE_ERROR", "layers must be a plain dense array", "input.layers");
+  }
+  const selected = new Set<Protocol.Layer>();
+  for (let index = 0; index < value.length; index += 1) {
+    const layer = value[index];
+    if (
+      !Object.hasOwn(value, index) ||
+      !(LAYERS as readonly unknown[]).includes(layer)
+    ) {
       return resultFailure(
         "USAGE_ERROR",
-        "layers contains unknown array fields",
-        "input.layers",
+        "layers must contain only prd, fsd, or tdd",
+        `input.layers.${index}`,
       );
     }
-    return { ok: true, data: selected };
-  } catch {
+    selected.add(layer as Protocol.Layer);
+  }
+  const allowed = new Set([
+    "length",
+    ...Array.from({ length: value.length }, (_, index) => String(index)),
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) {
     return resultFailure(
       "USAGE_ERROR",
-      "layers could not be inspected safely",
+      "layers contains unknown array fields",
       "input.layers",
     );
   }
+  return { ok: true, data: selected };
 }
 
 function compareSpecContentHits(

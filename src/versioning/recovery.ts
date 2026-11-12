@@ -89,7 +89,7 @@ function caughtFailure(error: unknown, label: string): Protocol.Failure {
 }
 function plainRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) &&
-    Object.getPrototypeOf(value) === Object.prototype ? value as Record<string, unknown> : null;
+    Object.prototype.toString.call(value) === "[object Object]" ? value as Record<string, unknown> : null;
 }
 function exactKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
   const actual = Object.keys(record);

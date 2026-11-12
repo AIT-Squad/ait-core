@@ -23,7 +23,7 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TextDecoder, types as utilTypes } from "node:util";
+import { TextDecoder } from "node:util";
 import { isMap, parseDocument } from "yaml";
 import { z } from "zod";
 import type { ProjectRoot } from "../foundation/root.js";
@@ -548,51 +548,41 @@ function captureJsonValue(
     return lifecycleFailure("USAGE_ERROR", "Input must contain only JSON data");
   }
   try {
-    if (utilTypes.isProxy(value) || active.has(value)) {
-      return lifecycleFailure("USAGE_ERROR", "Input contains a proxy or cycle");
+    if (active.has(value)) {
+      return lifecycleFailure("USAGE_ERROR", "Input contains a cycle");
     }
     active.add(value);
     if (Array.isArray(value)) {
-      if (Object.getPrototypeOf(value) !== Array.prototype || Object.getOwnPropertySymbols(value).length !== 0) {
-        return lifecycleFailure("USAGE_ERROR", "Input array is not a plain dense array");
-      }
-      const descriptors = Object.getOwnPropertyDescriptors(value);
       const output: Foundation.JsonValue[] = [];
-      const allowed = new Set(["length"]);
+      const allowed = new Set<string>();
       for (let index = 0; index < value.length; index += 1) {
         const key = String(index);
         allowed.add(key);
-        const descriptor = descriptors[key];
-        if (descriptor === undefined || descriptor.enumerable !== true || !("value" in descriptor)) {
-          return lifecycleFailure("USAGE_ERROR", "Input array is sparse or contains an accessor");
+        if (!Object.hasOwn(value, key)) {
+          return lifecycleFailure("USAGE_ERROR", "Input array is sparse");
         }
-        const item = captureJsonValue(descriptor.value, active);
+        const item = captureJsonValue(value[index], active);
         if (!item.ok) return item;
         output.push(item.data);
       }
-      if (Object.keys(descriptors).some((key) => !allowed.has(key))) {
+      if (Object.keys(value).some((key) => !allowed.has(key))) {
         return lifecycleFailure("USAGE_ERROR", "Input array contains extra fields");
       }
       return lifecycleSuccess(output);
     }
-    const prototype = Object.getPrototypeOf(value);
-    if ((prototype !== Object.prototype && prototype !== null) || Object.getOwnPropertySymbols(value).length !== 0) {
-      return lifecycleFailure("USAGE_ERROR", "Input object is not plain JSON data");
+    if (Object.prototype.toString.call(value) !== "[object Object]") {
+      return lifecycleFailure("USAGE_ERROR", "Input object is not JSON data");
     }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const input = value as Record<string, unknown>;
     const output: JsonObject = Object.create(null) as JsonObject;
-    for (const key of Object.keys(descriptors)) {
-      const descriptor = descriptors[key]!;
-      if (descriptor.enumerable !== true || !("value" in descriptor)) {
-        return lifecycleFailure("USAGE_ERROR", `Input field ${key} is not a plain data field`);
-      }
-      const item = captureJsonValue(descriptor.value, active);
+    for (const key of Object.keys(input)) {
+      const item = captureJsonValue(input[key], active);
       if (!item.ok) return item;
       output[key] = item.data;
     }
     return lifecycleSuccess(output);
   } catch {
-    return lifecycleFailure("USAGE_ERROR", "Input could not be inspected safely");
+    return lifecycleFailure("USAGE_ERROR", "Input could not be read as JSON data");
   } finally {
     active.delete(value);
   }
@@ -603,15 +593,12 @@ function captureInputObject(
   required: readonly string[],
   optional: readonly string[] = [],
 ): Protocol.Result<JsonObject> {
-  // Only this new optional selector accepts explicit undefined. Preserve all
-  // original own descriptors so the normal strict capture still rejects any
-  // accessor, hidden field, symbol, proxy or unsupported optional value.
-  if (optional.includes("includeArtifactPaths") && value !== null && typeof value === "object" && !utilTypes.isProxy(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, "includeArtifactPaths");
-    if (descriptor !== undefined && descriptor.enumerable === true && "value" in descriptor && descriptor.value === undefined) {
-      const descriptors = Object.getOwnPropertyDescriptors(value);
-      delete descriptors.includeArtifactPaths;
-      value = Object.create(Object.getPrototypeOf(value), descriptors) as unknown;
+  if (optional.includes("includeArtifactPaths") && value !== null && typeof value === "object" &&
+      Object.prototype.toString.call(value) === "[object Object]") {
+    const input = value as Record<string, unknown>;
+    if (Object.hasOwn(input, "includeArtifactPaths") && input.includeArtifactPaths === undefined) {
+      const { includeArtifactPaths: _includeArtifactPaths, ...fields } = input;
+      value = fields;
     }
   }
   const captured = captureJsonValue(value);

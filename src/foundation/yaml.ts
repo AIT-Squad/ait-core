@@ -127,7 +127,7 @@ export function saveModel(path: string, model: unknown): void {
   atomicWriteText(path, dumpModel(model));
 }
 
-/** Snapshot JSON data without invoking accessors, constructors, or toJSON hooks. */
+/** Copy finite JSON data with iterative traversal and cycle detection. */
 function recordValue(value: unknown): JsonValue {
   type Slot = { value: unknown; assign: (value: JsonValue) => void; leave?: object };
   const active = new WeakSet<object>();
@@ -147,38 +147,26 @@ function recordValue(value: unknown): JsonValue {
       throw new Error("Record values must be finite JSON data without cycles.");
     }
     const array = Array.isArray(current);
-    if (!array && ![Object.prototype, null].includes(Object.getPrototypeOf(current))) {
-      throw new Error("Record object prototypes are not supported.");
+    if (!array && Object.prototype.toString.call(current) !== "[object Object]") {
+      throw new Error("Record values must be JSON data.");
     }
     active.add(current);
     stack.push({ value: null, assign: () => {}, leave: current });
-    const descriptors = Object.getOwnPropertyDescriptors(current);
-    const keys = Reflect.ownKeys(descriptors);
-    if (keys.some((key) => typeof key !== "string")) throw new Error("Symbol fields are not JSON data.");
+    const keys = Object.keys(current);
     if (array) {
       const values: JsonValue[] = new Array(current.length);
       item.assign(values);
-      if (keys.length !== current.length + 1) throw new Error("Sparse arrays or extra fields are not JSON data.");
+      if (keys.length !== current.length) throw new Error("Sparse arrays or extra fields are not JSON data.");
       for (let i = current.length - 1; i >= 0; i--) {
-        const descriptor = descriptors[String(i)];
-        if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
-          throw new Error("Array accessors and missing values are not JSON data.");
-        }
-        stack.push({ value: descriptor.value, assign: (next) => { values[i] = next; } });
+        if (!Object.hasOwn(current, i)) throw new Error("Missing array values are not JSON data.");
+        stack.push({ value: current[i], assign: (next) => { values[i] = next; } });
       }
     } else {
-      const values: { [key: string]: JsonValue } = {};
+      // Create keys in input order before traversing values, including __proto__.
+      const values: { [key: string]: JsonValue } = Object.fromEntries(keys.map((key) => [key, null]));
       item.assign(values);
-      // Define keys in input order now; traversal may proceed in reverse stack order.
-      for (const key of keys as string[]) {
-        const descriptor = descriptors[key]!;
-        if (!descriptor.enumerable || !("value" in descriptor)) {
-          throw new Error("Record accessors and hidden fields are not JSON data.");
-        }
-        Object.defineProperty(values, key, { value: null, enumerable: true, configurable: true, writable: true });
-      }
-      for (const key of (keys as string[]).reverse()) {
-        stack.push({ value: descriptors[key]!.value, assign: (next) => { values[key] = next; } });
+      for (const key of keys.reverse()) {
+        stack.push({ value: (current as Record<string, unknown>)[key], assign: (next) => { values[key] = next; } });
       }
     }
   }
@@ -188,14 +176,13 @@ function recordValue(value: unknown): JsonValue {
 function recordInput(input: unknown, valueKey: "value" | "bytes"): Record<string, unknown> | null {
   try {
     if (input === null || typeof input !== "object" || Array.isArray(input)) return null;
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(input))) return null;
-    const fields = Object.getOwnPropertyDescriptors(input);
-    const keys = Reflect.ownKeys(fields);
-    if (keys.length !== 2 || !keys.includes("format") || !keys.includes(valueKey)) return null;
-    if (!fields.format || !fields[valueKey] || !("value" in fields.format) || !("value" in fields[valueKey]!)) return null;
-    const format = fields.format.value;
+    const keys = Object.keys(input);
+    if (keys.some((key) => key !== "format" && key !== valueKey)) return null;
+    if (!Object.hasOwn(input, "format") || !Object.hasOwn(input, valueKey)) return null;
+    const fields = input as Record<string, unknown>;
+    const format = fields.format;
     if (format !== "json" && format !== "yaml") return null;
-    return { format, [valueKey]: fields[valueKey]!.value };
+    return { format, [valueKey]: fields[valueKey] };
   } catch { return null; }
 }
 

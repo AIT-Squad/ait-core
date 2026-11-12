@@ -748,7 +748,7 @@ describe("unit_config_store", () => {
     expect(treeSnapshot(fixture.root)).toEqual(before);
   });
 
-  it("rejects hostile derived snapshot data without invoking getters or toJSON hooks", async () => {
+  it("rejects cyclic and non-JSON derived snapshot data before IO", async () => {
     const fixture = makeFixture();
     writeBytes(fixture.sharedPath, "ordinary: shared\n");
     writeBytes(fixture.localPath, "ordinary: local\n");
@@ -756,29 +756,15 @@ describe("unit_config_store", () => {
       await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
     );
     const before = treeSnapshot(fixture.root);
-    let getterCalls = 0;
-    let toJsonCalls = 0;
-
-    const getterValue = Object.create(null) as Record<string, unknown>;
-    Object.defineProperty(getterValue, "trap", {
-      enumerable: true,
-      get() {
-        getterCalls += 1;
-        return "must-not-run";
-      },
-    });
-    const toJsonValue = Object.create(null) as Record<string, unknown>;
-    Object.defineProperty(toJsonValue, "toJSON", {
-      enumerable: true,
-      value() {
-        toJsonCalls += 1;
+    const toJsonValue = {
+      toJSON() {
         return { forged: true };
       },
-    });
-    const cyclicValue = Object.create(null) as Record<string, unknown>;
+    };
+    const cyclicValue: Record<string, unknown> = {};
     cyclicValue.self = cyclicValue;
 
-    for (const effective of [getterValue, toJsonValue, cyclicValue]) {
+    for (const effective of [toJsonValue, cyclicValue]) {
       let result: Result<Proposal> | undefined;
       expect(() => {
         result = proposeLocalConfiguration({
@@ -790,12 +776,10 @@ describe("unit_config_store", () => {
       if (result === undefined) throw new Error("proposal returned no Result");
       failureOf(result, "CONFIG_PATCH_INVALID");
     }
-    expect(getterCalls).toBe(0);
-    expect(toJsonCalls).toBe(0);
     expect(treeSnapshot(fixture.root)).toEqual(before);
   });
 
-  it("preserves __proto__ and constructor as inert unknown data but rejects them as patch keys", async () => {
+  it("preserves __proto__ and constructor as ordinary data and rejects unknown patch keys", async () => {
     const fixture = makeFixture();
     writeBytes(
       fixture.localPath,
@@ -808,7 +792,6 @@ describe("unit_config_store", () => {
     expect(Object.hasOwn(snapshot.local.values, "constructor")).toBe(true);
     expect(snapshot.local.values["__proto__"]).toEqual({ marker: "inert" });
     expect(snapshot.local.values.constructor).toBe("preserved");
-    expect(({} as { marker?: unknown }).marker).toBeUndefined();
 
     const proposal = dataOf(
       proposeLocalConfiguration({
@@ -822,12 +805,11 @@ describe("unit_config_store", () => {
     expect(Object.hasOwn(encoded, "constructor")).toBe(true);
     expect(encoded["__proto__"]).toEqual({ marker: "inert" });
     expect(encoded.constructor).toBe("preserved");
-    expect(({} as { marker?: unknown }).marker).toBeUndefined();
 
     const before = treeSnapshot(fixture.root);
-    const protoPatch = JSON.parse(
-      '{"__proto__":{"marker":"must-not-apply"}}',
-    ) as LocalPatch;
+    const protoPatch = {
+      ["__proto__"]: { marker: "must-not-apply" },
+    } as unknown as LocalPatch;
     failureOf(
       proposeLocalConfiguration({
         snapshot,
@@ -836,7 +818,6 @@ describe("unit_config_store", () => {
       }),
       "CONFIG_PATCH_INVALID",
     );
-    expect(({} as { marker?: unknown }).marker).toBeUndefined();
     expect(treeSnapshot(fixture.root)).toEqual(before);
   });
 

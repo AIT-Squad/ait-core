@@ -400,10 +400,9 @@ function publicationHash(value: unknown): string {
 }
 function publicationInput(value: unknown, keys: readonly string[], required = keys): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value) ||
-    ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  return Reflect.ownKeys(descriptors).every((key) => typeof key === "string" && keys.includes(key) &&
-    descriptors[key]!.enumerable && "value" in descriptors[key]!) && required.every((key) => Object.hasOwn(descriptors, key));
+    Object.prototype.toString.call(value) !== "[object Object]") return false;
+  return Object.keys(value).every((key) => keys.includes(key)) &&
+    required.every((key) => Object.hasOwn(value, key));
 }
 async function publicationGit(directory: string, args: string[], remote?: { url: string; purpose: "read" | "write" },
   onCredential?: Git.CredentialHandler): Protocol.AsyncResult<Git.Execution> {

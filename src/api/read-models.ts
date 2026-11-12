@@ -2,7 +2,6 @@
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { types as utilTypes } from "node:util";
 import type * as Protocol from "../protocol/types.js";
 import { SpecsSnapshotSchema, hashSnapshot, type Specs } from "../doc-model/schemas.js";
 import { readConfiguration } from "../foundation/config.js";
@@ -58,21 +57,19 @@ export function projectPendingGraph(input: {
 }): Protocol.Result<{ pending_origins: PendingOriginView[]; origin_edges: PendingOriginEdge[] }> {
   const fail = (code: "USAGE_ERROR" | "SOURCE_INVALID", error: string): Protocol.Failure => ({ ok: false, code, error });
   try {
-    if (input === null || typeof input !== "object" || utilTypes.isProxy(input) || Array.isArray(input) ||
-        Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null) return fail("USAGE_ERROR", "Pending graph input must be ordinary data");
-    for (const key of Reflect.ownKeys(input)) {
-      const descriptor = Object.getOwnPropertyDescriptor(input, key);
-      if (typeof key !== "string" || !["snapshot", "target", "direction", "rels"].includes(key) || descriptor === undefined || !("value" in descriptor) ||
-          key !== "snapshot" && descriptor.value === undefined) return fail("USAGE_ERROR", "Pending graph input contains an unknown or invalid field");
+    if (input === null || typeof input !== "object" || Object.prototype.toString.call(input) !== "[object Object]") return fail("USAGE_ERROR", "Pending graph input must be ordinary data");
+    if (!Object.hasOwn(input, "snapshot")) return fail("SOURCE_INVALID", "Pending graph snapshot failed its strict source schema");
+    for (const key of Object.keys(input)) {
+      if (!["snapshot", "target", "direction", "rels"].includes(key) ||
+          key !== "snapshot" && (input as Record<string, unknown>)[key] === undefined) return fail("USAGE_ERROR", "Pending graph input contains an unknown or invalid field");
     }
     const relations: readonly Protocol.Relation[] = ["derives", "decomposes", "details", "depends_on"];
     if (input.target !== undefined && (typeof input.target !== "string" || input.target.trim().length === 0) ||
         input.direction !== undefined && (input.target === undefined || !["in", "out", "both"].includes(input.direction))) return fail("USAGE_ERROR", "Pending graph target or direction is invalid");
     if (input.rels !== undefined) {
-      if (!Array.isArray(input.rels) || utilTypes.isProxy(input.rels) || Reflect.ownKeys(input.rels).length !== input.rels.length + 1) return fail("USAGE_ERROR", "Pending graph relation filter is not a dense data array");
+      if (!Array.isArray(input.rels) || Object.keys(input.rels).length !== input.rels.length) return fail("USAGE_ERROR", "Pending graph relation filter is not a dense data array");
       for (let index = 0; index < input.rels.length; index++) {
-        const descriptor = Object.getOwnPropertyDescriptor(input.rels, String(index));
-        if (descriptor === undefined || !("value" in descriptor) || !relations.includes(descriptor.value as Protocol.Relation)) return fail("USAGE_ERROR", "Pending graph relation filter is invalid");
+        if (!Object.hasOwn(input.rels, index) || !relations.includes(input.rels[index]!)) return fail("USAGE_ERROR", "Pending graph relation filter is invalid");
       }
       if (new Set(input.rels).size !== input.rels.length) return fail("USAGE_ERROR", "Pending graph relation filter is duplicated");
     }

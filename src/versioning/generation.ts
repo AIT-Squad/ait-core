@@ -142,7 +142,7 @@ function plainRecord(value: unknown): Record<string, unknown> | null {
     value === null ||
     typeof value !== "object" ||
     Array.isArray(value) ||
-    Object.getPrototypeOf(value) !== Object.prototype
+    Object.prototype.toString.call(value) !== "[object Object]"
   ) return null;
   return value as Record<string, unknown>;
 }
@@ -186,7 +186,10 @@ function validateProject(value: unknown): Protocol.Result<Protocol.ProjectContex
   const record = plainRecord(value);
   if (
     record === null ||
-    Object.keys(record).length !== 3 ||
+    !Object.hasOwn(record, "cwd") ||
+    !Object.hasOwn(record, "docsRoot") ||
+    !Object.hasOwn(record, "metaRoot") ||
+    !exactKeys(record, ["cwd", "docsRoot", "metaRoot"]) ||
     typeof record.cwd !== "string" ||
     typeof record.docsRoot !== "string" ||
     typeof record.metaRoot !== "string" ||

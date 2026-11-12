@@ -2,7 +2,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TextDecoder, types as utilTypes } from "node:util";
+import { TextDecoder } from "node:util";
 import { parse as parseYaml } from "yaml";
 import {
   GenerationDeliveryInputSchema,
@@ -861,13 +861,9 @@ function resultFailure(
 }
 
 function plainRecord(value: unknown): Record<string, unknown> | null {
-  try {
-    if (value === null || typeof value !== "object" || Array.isArray(value) || utilTypes.isProxy(value)
-      || Object.getPrototypeOf(value) !== Object.prototype || Object.getOwnPropertySymbols(value).length > 0) return null;
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Object.values(descriptors).some((descriptor) => !descriptor.enumerable || !("value" in descriptor))) return null;
-    return value as Record<string, unknown>;
-  } catch { return null; }
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      Object.prototype.toString.call(value) !== "[object Object]") return null;
+  return value as Record<string, unknown>;
 }
 
 function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TextDecoder, types as utilTypes } from "node:util";
+import { TextDecoder } from "node:util";
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import type { ProjectRoot } from "../foundation/root.js";
@@ -3645,18 +3645,16 @@ const historicalFinalResultSchema = finalResultSchema.extend({
 function plainBusinessData(value: unknown, ancestors = new Set<object>()): boolean {
   if (value === null || value === undefined || typeof value === "string" || typeof value === "boolean") return true;
   if (typeof value === "number") return Number.isFinite(value);
-  if (typeof value !== "object" || utilTypes.isProxy(value) || ancestors.has(value)) return false;
+  if (typeof value !== "object" || ancestors.has(value)) return false;
   if (value instanceof Uint8Array) return true;
   const array = Array.isArray(value);
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== (array ? Array.prototype : Object.prototype) && prototype !== null) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  if (Reflect.ownKeys(descriptors).some((key) => typeof key !== "string")) return false;
-  if (array && Object.keys(descriptors).length !== value.length + 1) return false;
+  if (!array && Object.prototype.toString.call(value) !== "[object Object]") return false;
   ancestors.add(value);
   try {
-    return Object.entries(descriptors).every(([key, descriptor]) => array && key === "length" ||
-      descriptor.enumerable && "value" in descriptor && plainBusinessData(descriptor.value, ancestors));
+    const keys = Object.keys(value);
+    if (array) return keys.length === value.length && keys.every((key, index) =>
+      key === String(index) && plainBusinessData(value[index], ancestors));
+    return keys.every((key) => plainBusinessData((value as Record<string, unknown>)[key], ancestors));
   } finally { ancestors.delete(value); }
 }
 
