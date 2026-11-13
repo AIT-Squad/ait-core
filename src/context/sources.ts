@@ -138,6 +138,7 @@ interface Closure {
 
 interface SelectionState {
   evidence: Set<string>;
+  migrationDiscussion: SnapshotIndex | null;
 }
 
 const PROFILES: readonly Profile[] = [
@@ -1011,6 +1012,34 @@ function expandDependencies(input: {
       for (const use of uses) {
         input.state.evidence.add(canonical({ view: input.index.view, dependencyUse: use }));
         for (const symbol of use.symbols) symbols.add(symbol);
+      }
+      if (input.index === input.state.migrationDiscussion) {
+        const historical = publicInterface(input.index, provider.id);
+        if (!historical.ok) return historical;
+        if (historical.data.state === "missing" && symbols.size === 0 &&
+            !input.index.snapshot.interfaceExports.some((record) => record.boundary === provider.id)) {
+          // This unmodeled old dependency is discussion evidence, not a
+          // public-interface projection or a fulfilled typed/symbol contract.
+          const upstream = walkUpstream(input.index, new Map([
+            [provider.id, new Set<SourceRole>(["dependency"])],
+          ]));
+          if (!upstream.ok) return upstream;
+          for (const originalEdge of upstream.data.edges) input.collector.addEdge(input.index.view, originalEdge);
+          for (const [id, roles] of upstream.data.selected) {
+            const chunk = input.index.chunks.get(id)!;
+            const origins = new Set([current.origin, ...upstream.data.origins.get(id)!]);
+            const sourceRoles = new Set(roles);
+            if (chunk.layer === "prd") sourceRoles.add("requirement");
+            const added = chunk.layer === "prd"
+              ? input.collector.addDocument(input.index, chunk.file, origins, sourceRoles)
+              : input.collector.addContent(input.index, id, origins, sourceRoles);
+            if (!added.ok) return added;
+            if (chunk.layer === "fsd") {
+              for (const origin of origins) queue.push({ boundary: id, origin });
+            }
+          }
+          continue;
+        }
       }
       const projected = interfaceWithTypes({
         index: input.index,
@@ -1926,7 +1955,8 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
     scope = checked.data;
   }
   const collector = new SourceCollector();
-  const state: SelectionState = { evidence: new Set() };
+  const state: SelectionState = { evidence: new Set(),
+    migrationDiscussion: profile === "prd-discussion" || profile === "design-discussion" ? migration.data : null };
   const currentTarget = fileChunks(current.data, target);
   if (!currentTarget.ok) return currentTarget;
   const beforeTarget = before.data === null ? success<Specs.Chunk[]>([]) : fileChunks(before.data, target);

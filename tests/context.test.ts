@@ -1768,6 +1768,219 @@ describe("unit_source_resolver | same invocation reuse", () => {
 });
 
 describe("unit_source_resolver | complete immutable source selection", () => {
+  function legacyDependencyFixture(options: {
+    version?: Protocol.VersionRef;
+    interfaceState?: "missing" | "empty" | "present";
+  } = {}) {
+    const active = makeRichSnapshot(defaultProject(), { providerVariant: "new" });
+    const version = options.version ?? BASELINE, interfaceState = options.interfaceState ?? "missing";
+    const original = migrationImpactDocuments(version, { sameActiveIds: true });
+    const fsd = original.documents[1]!, root = fsd.chunks.find((chunk) => chunk.role === "root")!.id;
+    const providerInterface = "export interface OldInput { readonly value: string }\nexport function oldProvider(input: OldInput): void;\n";
+    const rebuilt = fixtureDocument(fsd.document.file, version,
+      Buffer.from(fsd.document.content, "utf8").subarray(0, fsd.document.headerEndByte).toString("utf8"),
+      fsd.document.chunks.map((range) => {
+        const chunk = fsd.chunks.find((item) => item.id === range.id)!;
+        let raw = chunk.content;
+        if (chunk.id === original.provider) {
+          const body = "OLD_MIGRATION_PROVIDER_CONTENT\r\n原始依赖设计 Ω💡  \r\n#### 内部说明\r\n完整保留未建模的依赖正文。\r\n";
+          raw = chunkRaw(chunk.id, chunk.title, `${body}${interfaceState === "missing" ? "" : `### 对外接口\n${interfaceState === "empty" ? "" : providerInterface}`}`,
+            interfaceState === "missing" ? "\r\n" : "\n");
+        } else if (chunk.id === root && interfaceState === "present") {
+          raw += "OLD_SHARED_TYPE_DEFINITION\nexport interface OldInput { readonly value: string }\n";
+        }
+        return { id: chunk.id, layer: chunk.layer, containingChunk: chunk.containingChunk, role: chunk.role, raw };
+      }));
+    const documents = [original.documents[0]!, rebuilt];
+    const edges: Specs.Edge[] = [
+      { src: MIGRATION_PRD, dst: root, rel: "derives" },
+      { src: MIGRATION_PROVIDER_REQ, dst: original.provider, rel: "derives" },
+      { src: MIGRATION_CONSUMER_REQ, dst: original.consumer, rel: "derives" },
+      { src: original.consumer, dst: original.provider, rel: "depends_on" },
+    ];
+    const current = withMigrationGraph({ active: active.snapshot, sourceDocuments: documents, sourceEdges: edges,
+      label: `legacy-dependency-${interfaceState}` });
+    return { active, current, documents, edges, root, provider: original.provider, consumer: original.consumer,
+      providerInterface, oldProvider: rebuilt.chunks.find((chunk) => chunk.id === original.provider)!,
+      oldRoot: rebuilt.chunks.find((chunk) => chunk.id === root)!, oldPrd: documents[0]!.document };
+  }
+
+  it.each([BASELINE, { kind: "version", id: "v0.19" } as Protocol.VersionRef])(
+    "delivers exact unmodeled migration dependency sources only to explicit discussions: %j",
+    (version) => {
+      const fixture = legacyDependencyFixture({ version }), original = JSON.stringify(fixture);
+      const originIds = [MIGRATION_PRD, MIGRATION_PROVIDER_REQ, MIGRATION_CONSUMER_REQ].sort();
+      for (const profile of ["prd-discussion", "design-discussion"] as const) {
+        const request = { current: fixture.current, profile,
+          target: profile === "prd-discussion" ? PRD_FILE : CONSUMER_TDD_FILE, includeChunks: [fixture.consumer] };
+        const bundle = expectOk(resolveSources(request), "explicit old dependency discussion");
+        const oldItems = bundle.items.filter((item) => item.view === "before");
+        const provider = oldItems.filter((item) => item.source.chunk === fixture.provider);
+        expect(provider).toHaveLength(1);
+        expect(provider[0]!.projection).toBe("content");
+        expect(provider[0]!.text).toBe(fixture.oldProvider.content);
+        expect(provider[0]!.source).toEqual(fixture.oldProvider.source);
+        expect(provider[0]!.source.sha256).toBe(sha256(fixture.oldProvider.content));
+        expect(provider[0]!.source.version).toEqual(version);
+        expect(provider[0]!.coveredChunks).toEqual([]);
+        expect(provider[0]!.roles).toEqual(["dependency"]);
+        expect(provider[0]!.origins).toEqual(originIds);
+        expect(provider[0]).not.toHaveProperty("contractSha256");
+        expect(oldItems.some((item) => item.source.chunk === fixture.provider && item.projection === "public-interface")).toBe(false);
+        const oldRoot = oldItems.find((item) => item.source.chunk === fixture.root)!;
+        expect(oldRoot.text).toBe(fixture.oldRoot.content);
+        expect(oldRoot.source).toEqual(fixture.oldRoot.source);
+        expect(oldRoot.origins).toEqual([MIGRATION_PRD, MIGRATION_CONSUMER_REQ].sort());
+        const oldPrd = oldItems.find((item) => item.source.file === fixture.oldPrd.file)!;
+        expect(oldPrd.projection).toBe("document");
+        expect(oldPrd.text).toBe(fixture.oldPrd.content);
+        expect(oldPrd.source).toEqual({ file: fixture.oldPrd.file, chunk: MIGRATION_PRD,
+          version, sha256: sha256(fixture.oldPrd.content) });
+        expect(oldPrd.coveredChunks).toEqual(fixture.documents[0]!.chunks.map((chunk) => chunk.source));
+        expect(oldPrd.origins).toEqual(originIds);
+        expect(oldItems.every((item) => JSON.stringify(item.source.version) === JSON.stringify(version))).toBe(true);
+        expect(sortEdges(bundle.edges.filter((item) => item.view === "before").map((item) => item.edge)))
+          .toEqual(sortEdges(fixture.edges));
+        const currentProvider = bundle.items.filter((item) => item.view === "current" && item.source.chunk === fixture.provider);
+        expect(currentProvider).toHaveLength(1);
+        expect(currentProvider[0]!.projection).toBe("public-interface");
+        expect(currentProvider[0]!.text).toBe(fixture.active.providerInterface);
+        expect(currentProvider[0]!.source).toEqual(fixture.active.snapshot.chunks.find((chunk) => chunk.id === fixture.provider)!.source);
+        expect(currentProvider[0]!.origins).not.toContain(MIGRATION_PROVIDER_REQ);
+        expect(bundle.items.filter((item) => item.view === "current").every((item) =>
+          !item.text.includes("OLD_MIGRATION_PROVIDER_CONTENT") && item.source.file !== fixture.oldPrd.file)).toBe(true);
+        expect(bundle.edges.filter((item) => item.view === "current").every((item) =>
+          fixture.active.snapshot.edges.some((edge) => JSON.stringify(edge) === JSON.stringify(item.edge)))).toBe(true);
+        expect(new Set(bundle.items.map((item) => JSON.stringify([item.view, item.source, item.projection]))).size).toBe(bundle.items.length);
+        expect(new Set(bundle.edges.map((item) => JSON.stringify(item))).size).toBe(bundle.edges.length);
+        expect(expectOk(resolveSources(request), "repeat exact old discussion")).toEqual(bundle);
+        const materialized = expectOk(materializeSources({ bundle }), "materialize exact old dependency");
+        expect(materialized.content).toContain(fixture.oldProvider.content);
+        expect(materialized.content).toContain(fixture.oldPrd.content);
+        expect(materialized.bytes).toBe(Buffer.byteLength(materialized.content, "utf8"));
+        expect(materialized.sha256).toBe(sha256(materialized.content));
+        expect(expectOk(materializeSources({ bundle: JSON.parse(JSON.stringify(bundle)) as typeof bundle }), "repeat old materialization"))
+          .toEqual(materialized);
+      }
+      const context = expectOk(buildDiscussionInput({ before: fixture.active.snapshot, current: fixture.current,
+        scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: CONSUMER }, includeChunks: [fixture.consumer],
+        request: "完整讨论原依赖正文与它自己的原始需求，不把旧正文宣称为现行接口。" }), "legacy dependency Context carrier");
+      const old = context.items.find((item) => item.view === "before" && item.source.file === fixture.oldProvider.file &&
+        item.source.chunk === fixture.provider && item.projection === "full")!;
+      expect(old.state).toBe("retiring");
+      expect(old.content).toBe(fixture.oldProvider.content);
+      expect(old.source).toEqual(fixture.oldProvider.source);
+      expect(old.origins).toEqual(originIds);
+      for (const edge of fixture.edges) expect(context.beforeRelations).toContainEqual(edge);
+      expect(context.migration).toEqual(fixture.current.migration);
+      expect(JSON.stringify(fixture)).toBe(original);
+    },
+  );
+
+  it("keeps real historical interfaces and shared type definitions on the original strict contract path", () => {
+    const fixture = legacyDependencyFixture({ interfaceState: "present" });
+    const current = clone(fixture.current), migration = current.migration!;
+    migration.sourceInterfaceExports = [
+      { boundary: fixture.provider, symbol: "OldInput", definition: fixture.root, implementation: fixture.provider,
+        contractSha256: sha256(fixture.providerInterface) },
+      { boundary: fixture.provider, symbol: "oldProvider", definition: fixture.provider, implementation: fixture.provider,
+        contractSha256: sha256(fixture.providerInterface) },
+    ];
+    migration.sourceDependencyUses = [{ consumer: fixture.consumer, provider: fixture.provider,
+      boundaryConsumer: fixture.consumer, boundaryProvider: fixture.provider, symbols: ["OldInput", "oldProvider"] }];
+    const snapshot = rehashSnapshot(current), original = JSON.stringify(snapshot);
+    const request = { current: snapshot, profile: "design-discussion" as const, target: CONSUMER_TDD_FILE,
+      includeChunks: [fixture.consumer] };
+    const bundle = expectOk(resolveSources(request), "real migration dependency interface and shared type");
+    const provider = bundle.items.filter((item) => item.view === "before" && item.source.chunk === fixture.provider);
+    expect(provider).toHaveLength(1);
+    expect(provider[0]!.projection).toBe("public-interface");
+    expect(provider[0]!.text).toBe(fixture.providerInterface);
+    expect(provider[0]!.source).toEqual(fixture.oldProvider.source);
+    expect(provider[0]!.roles).toEqual(["dependency", "type"]);
+    const definition = bundle.items.find((item) => item.view === "before" && item.source.chunk === fixture.root)!;
+    expect(definition.projection).toBe("content");
+    expect(definition.text).toBe(fixture.oldRoot.content);
+    expect(definition.source).toEqual(fixture.oldRoot.source);
+    expect(definition.roles).toContain("type");
+    expect(expectOk(materializeSources({ bundle }), "materialize real old contract").content).not.toContain("OLD_MIGRATION_PROVIDER_CONTENT");
+    const stale = clone(snapshot);
+    stale.migration!.sourceInterfaceExports[0]!.contractSha256 = ZERO_SHA256;
+    expect(expectFailure(resolveSources({ ...request, current: rehashSnapshot(stale) }), "stale old interface contract").code).toBe("SOURCE_INVALID");
+    const missingSymbol = clone(snapshot);
+    missingSymbol.migration!.sourceDependencyUses[0]!.symbols = ["undeclaredOldSymbol"];
+    expect(expectFailure(resolveSources({ ...request, current: rehashSnapshot(missingSymbol) }), "unexposed old dependency symbol").code).toBe("DEPENDENCY_INVALID");
+    expect(JSON.stringify(snapshot)).toBe(original);
+  });
+
+  it.each(["empty interface", "declared export", "used symbol"] as const)(
+    "does not turn a migration dependency contract failure into complete-content success: %s",
+    (condition) => {
+      const fixture = legacyDependencyFixture({ interfaceState: condition === "empty interface" ? "empty" : "missing" });
+      const current = clone(fixture.current);
+      if (condition === "declared export") current.migration!.sourceInterfaceExports = [{ boundary: fixture.provider,
+        symbol: "oldProvider", definition: fixture.provider, implementation: fixture.provider, contractSha256: sha256("declared old contract\n") }];
+      else if (condition === "used symbol") current.migration!.sourceDependencyUses = [{ consumer: fixture.consumer,
+        provider: fixture.provider, boundaryConsumer: fixture.consumer, boundaryProvider: fixture.provider, symbols: ["oldProvider"] }];
+      const snapshot = rehashSnapshot(current), original = JSON.stringify(snapshot);
+      for (const profile of ["prd-discussion", "design-discussion"] as const) {
+        const result = resolveSources({ current: snapshot, profile,
+          target: profile === "prd-discussion" ? PRD_FILE : CONSUMER_TDD_FILE, includeChunks: [fixture.consumer] });
+        const rejected = expectFailure(result, condition);
+        expect(rejected.code).toBe("INTERFACE_MISSING");
+        expect(rejected.details?.issues[0]?.chunk).toBe(fixture.provider);
+      }
+      expect(JSON.stringify(snapshot)).toBe(original);
+    },
+  );
+
+  it("keeps current and ordinary before dependencies strict even when their old raw document lacks an interface", () => {
+    const fixture = legacyDependencyFixture({ version: VERSION });
+    const source = snapshotFromParts({ project: fixture.current.project, version: VERSION,
+      documents: fixture.documents, edges: fixture.edges });
+    const original = JSON.stringify([fixture, source]);
+    for (const profile of ["spec-evolution/1", "legacy-v019"] as const) {
+      const current = rehashSnapshot({ ...clone(source), profile });
+      expect(expectFailure(resolveSources({ current, profile: "design-discussion", target: fixture.oldProvider.file }),
+        "current dependency without a real interface").code).toBe("INTERFACE_MISSING");
+    }
+    expect(expectFailure(resolveSources({ before: source, current: fixture.active.snapshot, profile: "design-discussion",
+      target: fixture.oldProvider.file }), "ordinary before is not the migration source index").code).toBe("INTERFACE_MISSING");
+    expect(JSON.stringify([fixture, source])).toBe(original);
+  });
+
+  it.each(["generation", "interface-review"] as const)("keeps explicit migration dependencies strict in %s", (profile) => {
+    const fixture = legacyDependencyFixture(), original = JSON.stringify(fixture);
+    const result = resolveSources({ current: fixture.current, profile,
+      target: profile === "generation" ? CONSUMER_TDD_FILE : ROOT_FSD_FILE, includeChunks: [fixture.consumer] });
+    const rejected = expectFailure(result, "strict non-discussion old dependency");
+    expect(rejected.code).toBe("INTERFACE_MISSING");
+    expect(rejected.details?.issues[0]?.chunk).toBe(fixture.provider);
+    expect(JSON.stringify(fixture)).toBe(original);
+  });
+
+  it.each(["missing document", "corrupt raw bytes", "source hash", "range", "title", "start line", "mixed VersionRef"] as const)(
+    "rejects damaged immutable migration dependency evidence instead of falling back: %s",
+    (damage) => {
+      const fixture = legacyDependencyFixture(), original = JSON.stringify(fixture), current = clone(fixture.current);
+      const migration = current.migration!, provider = migration.sourceChunks.find((chunk) => chunk.id === fixture.provider)!;
+      const document = migration.sourceDocuments.find((item) => item.file === provider.file)!;
+      if (damage === "missing document") migration.sourceDocuments = migration.sourceDocuments.filter((item) => item.file !== provider.file);
+      else if (damage === "corrupt raw bytes") document.content += "uncaptured original bytes";
+      else if (damage === "source hash") provider.source.sha256 = "f".repeat(64);
+      else if (damage === "range") document.chunks.find((range) => range.id === provider.id)!.startByte += 1;
+      else if (damage === "title") provider.title += " altered";
+      else if (damage === "start line") provider.startLine += 1;
+      else provider.source.version = { kind: "version", id: "v0.19" };
+      // Deliberately malformed source evidence goes directly to the public
+      // boundary; the strict fixture codec must not repair or replace it.
+      const rejected = expectFailure(resolveSources({ current, profile: "prd-discussion", target: PRD_FILE,
+        includeChunks: [fixture.consumer] }), `damaged old dependency ${damage}`);
+      expect(rejected.code).toBe(damage === "missing document" ? "SOURCE_MISSING" : "SOURCE_INVALID");
+      expect(JSON.stringify(fixture)).toBe(original);
+    },
+  );
+
   it("legacy graph-only summaries keep exact full sources, public interfaces and complete migration discussion originals", async () => {
     const workspace = createWorkspace(), { project } = workspace;
     rmSync(join(project.metaRoot, "profile.json"));
