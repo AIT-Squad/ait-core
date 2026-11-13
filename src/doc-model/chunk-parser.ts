@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
+import { z } from "zod";
 import { fingerprint } from "../foundation/hash.js";
 import { toPosixRel } from "../foundation/io.js";
 import type * as Protocol from "../protocol/types.js";
 import {
   SpecsParseSpecDocumentInputSchema,
   SpecsReadChunkInputSchema,
+  SpecsSnapshotSchema,
   type Specs,
 } from "./schemas.js";
 
@@ -30,6 +32,12 @@ export interface ParsedFile {
   fileHeader: string;
   chunks: Chunk[];
   refs: RefMarker[];
+}
+
+/** One validated snapshot used by a single synchronous context assembly. */
+export interface ChunkReader {
+  read(chunk: Protocol.ChunkId, projection: "full"): Protocol.Result<Specs.ChunkText>;
+  read(chunk: Protocol.ChunkId, projection: "public-interface"): Protocol.Result<Specs.InterfaceText>;
 }
 
 export class ChunkParseError extends Error {
@@ -732,6 +740,221 @@ function extractPublicInterface(
   };
 }
 
+type ReaderDocument =
+  | { state: "version-invalid" }
+  | { state: "identity-mismatch" }
+  | { state: "parse-failed"; failure: Protocol.Failure }
+  | { state: "ready"; chunks: Map<Protocol.ChunkId, Specs.ParsedSpecChunk> };
+
+const ChunkReaderInputSchema = z.object({ snapshot: SpecsSnapshotSchema }).strict();
+
+function copyReaderSource(source: Protocol.Source): Protocol.Source {
+  return { ...source, version: { ...source.version } };
+}
+
+function copyReaderFailure(failure: Protocol.Failure): Protocol.Failure {
+  return {
+    ...failure,
+    ...(failure.details === undefined ? {} : {
+      details: {
+        ...failure.details,
+        issues: failure.details.issues.map((issue) => ({ ...issue })),
+      },
+    }),
+  };
+}
+
+function prepareReaderDocument(
+  document: Specs.DocumentSnapshot,
+  version: Protocol.VersionRef,
+): ReaderDocument {
+  if (!sameVersionRef(document.version, version)) {
+    return { state: "version-invalid" };
+  }
+  const parsed = parseSpecDocument({
+    file: document.file,
+    version: document.version,
+    content: document.content,
+  });
+  if (!parsed.ok) {
+    return { state: "parse-failed", failure: parsed };
+  }
+  if (
+    parsed.data.document.sha256 !== document.sha256
+    || parsed.data.document.headerEndByte !== document.headerEndByte
+    || !sameChunkRanges(parsed.data.document.chunks, document.chunks)
+  ) {
+    return { state: "identity-mismatch" };
+  }
+  return {
+    state: "ready",
+    chunks: new Map(parsed.data.chunks.map((chunk) => [chunk.id, chunk])),
+  };
+}
+
+/** The caller owns schema validation and its independent snapshot copy. */
+function chunkReaderFromSnapshot(snapshot: Specs.Snapshot): ChunkReader {
+  const chunks = new Map<Protocol.ChunkId, Specs.Chunk[]>();
+  for (const chunk of snapshot.chunks) {
+    const matches = chunks.get(chunk.id);
+    if (matches === undefined) chunks.set(chunk.id, [chunk]);
+    else matches.push(chunk);
+  }
+  const documents = new Map<Protocol.SpecFile, Specs.DocumentSnapshot[]>();
+  for (const document of snapshot.documents) {
+    const matches = documents.get(document.file);
+    if (matches === undefined) documents.set(document.file, [document]);
+    else matches.push(document);
+  }
+  const parsedDocuments = new Map<Protocol.SpecFile, ReaderDocument>();
+  const interfaces = new Map<Protocol.ChunkId, Protocol.Result<Specs.InterfaceText>>();
+
+  function read(chunkId: Protocol.ChunkId, projection: "full"): Protocol.Result<Specs.ChunkText>;
+  function read(chunkId: Protocol.ChunkId, projection: "public-interface"): Protocol.Result<Specs.InterfaceText>;
+  function read(
+    chunkId: Protocol.ChunkId,
+    projection: "full" | "public-interface",
+  ): Protocol.Result<Specs.ChunkText | Specs.InterfaceText> {
+    if (typeof chunkId !== "string" || chunkId.length === 0
+      || projection !== "full" && projection !== "public-interface") {
+      return parserFailure("USAGE_ERROR", "readChunk input is invalid.", {
+        field: "input",
+        issueCode: "READ_CHUNK_INPUT_INVALID",
+      });
+    }
+    const matches = chunks.get(chunkId) ?? [];
+    if (matches.length === 0) {
+      return parserFailure("SOURCE_MISSING", `Chunk ${chunkId} is missing from the snapshot.`, {
+        chunk: chunkId,
+        field: "chunk",
+        issueCode: "SNAPSHOT_CHUNK_MISSING",
+      });
+    }
+    if (matches.length !== 1) {
+      return parserFailure("SOURCE_INVALID", `Chunk ${chunkId} is not unique in the snapshot.`, {
+        chunk: chunkId,
+        field: "chunk",
+        issueCode: "SNAPSHOT_CHUNK_DUPLICATE",
+      });
+    }
+    const chunk = matches[0] as Specs.Chunk;
+
+    if (
+      chunk.source.chunk !== chunk.id
+      || chunk.source.file !== chunk.file
+      || !sameVersionRef(chunk.source.version, snapshot.version)
+    ) {
+      return parserFailure("SOURCE_INVALID", `Chunk ${chunkId} has inconsistent source identity.`, {
+        file: chunk.file,
+        chunk: chunk.id,
+        field: "source",
+        issueCode: "CHUNK_SOURCE_INVALID",
+      });
+    }
+
+    const sourceDocuments = documents.get(chunk.file) ?? [];
+    if (sourceDocuments.length === 0) {
+      return parserFailure("SOURCE_MISSING", `Source document ${chunk.file} is missing from the snapshot.`, {
+        file: chunk.file,
+        chunk: chunk.id,
+        field: "documents",
+        issueCode: "SNAPSHOT_DOCUMENT_MISSING",
+      });
+    }
+    if (sourceDocuments.length !== 1) {
+      return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} is not unique in the snapshot.`, {
+        file: chunk.file,
+        chunk: chunk.id,
+        field: "documents",
+        issueCode: "SNAPSHOT_DOCUMENT_DUPLICATE",
+      });
+    }
+    let document = parsedDocuments.get(chunk.file);
+    if (document === undefined) {
+      document = prepareReaderDocument(sourceDocuments[0] as Specs.DocumentSnapshot, snapshot.version);
+      parsedDocuments.set(chunk.file, document);
+    }
+    if (document.state === "version-invalid") {
+      return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} has an inconsistent version.`, {
+        file: chunk.file,
+        chunk: chunk.id,
+        field: "version",
+        issueCode: "DOCUMENT_VERSION_INVALID",
+      });
+    }
+
+    if (document.state === "parse-failed") {
+      return copyReaderFailure(document.failure);
+    }
+    if (document.state === "identity-mismatch") {
+      return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} does not match its snapshot identity.`, {
+        file: chunk.file,
+        chunk: chunk.id,
+        field: "document",
+        issueCode: "DOCUMENT_IDENTITY_MISMATCH",
+      });
+    }
+
+    const parsedChunk = document.chunks.get(chunk.id);
+    if (parsedChunk === undefined) {
+      return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} does not contain chunk ${chunk.id}.`, {
+        file: chunk.file,
+        chunk: chunk.id,
+        field: "document.chunks",
+        issueCode: "DOCUMENT_CHUNK_MISSING",
+      });
+    }
+    // A legacy index may retain a summary absent from the original Markdown.
+    // Parsing still returns only the raw body's summary and never fills it in.
+    const summaryMatches = parsedChunk.summary === chunk.summary
+      || snapshot.profile === "legacy-v019" && parsedChunk.summary === null;
+    if (
+      parsedChunk.content !== chunk.content
+      || parsedChunk.title !== chunk.title
+      || !summaryMatches
+      || parsedChunk.startLine !== chunk.startLine
+      || parsedChunk.source.sha256 !== chunk.source.sha256
+    ) {
+      return parserFailure("SOURCE_INVALID", `Chunk ${chunk.id} does not match its source document.`, {
+        file: chunk.file,
+        chunk: chunk.id,
+        field: "chunk",
+        issueCode: "CHUNK_SOURCE_MISMATCH",
+      });
+    }
+
+    if (projection === "full") {
+      return {
+        ok: true,
+        data: { source: copyReaderSource(parsedChunk.source), content: parsedChunk.content },
+      };
+    }
+    let projected = interfaces.get(chunk.id);
+    if (projected === undefined) {
+      projected = extractPublicInterface(parsedChunk.content, parsedChunk.source, parsedChunk.startLine);
+      interfaces.set(chunk.id, projected);
+    }
+    return projected.ok
+      ? { ok: true, data: { ...projected.data, source: copyReaderSource(projected.data.source) } }
+      : copyReaderFailure(projected);
+  }
+
+  return { read };
+}
+
+export function createChunkReader(input: {
+  snapshot: Specs.Snapshot;
+}): Protocol.Result<ChunkReader> {
+  const validated = ChunkReaderInputSchema.safeParse(input);
+  if (!validated.success) {
+    return parserFailure("USAGE_ERROR", "createChunkReader input is invalid.", {
+      field: "input",
+      issueCode: "CREATE_CHUNK_READER_INPUT_INVALID",
+    });
+  }
+  return { ok: true, data: chunkReaderFromSnapshot(validated.data.snapshot) };
+}
+
 export function readChunk(input: {
   snapshot: Specs.Snapshot;
   chunk: Protocol.ChunkId;
@@ -751,127 +974,8 @@ export function readChunk(input: unknown): Protocol.Result<Specs.ChunkText | Spe
     });
   }
   const request = validated.data;
-
-  const matches = request.snapshot.chunks.filter(
-    (chunk: Specs.Chunk) => chunk.id === request.chunk,
-  );
-  if (matches.length === 0) {
-    return parserFailure("SOURCE_MISSING", `Chunk ${request.chunk} is missing from the snapshot.`, {
-      chunk: request.chunk,
-      field: "chunk",
-      issueCode: "SNAPSHOT_CHUNK_MISSING",
-    });
-  }
-  if (matches.length !== 1) {
-    return parserFailure("SOURCE_INVALID", `Chunk ${request.chunk} is not unique in the snapshot.`, {
-      chunk: request.chunk,
-      field: "chunk",
-      issueCode: "SNAPSHOT_CHUNK_DUPLICATE",
-    });
-  }
-  const chunk = matches[0] as Specs.Chunk;
-
-  if (
-    chunk.source.chunk !== chunk.id
-    || chunk.source.file !== chunk.file
-    || !sameVersionRef(chunk.source.version, request.snapshot.version)
-  ) {
-    return parserFailure("SOURCE_INVALID", `Chunk ${request.chunk} has inconsistent source identity.`, {
-      file: chunk.file,
-      chunk: chunk.id,
-      field: "source",
-      issueCode: "CHUNK_SOURCE_INVALID",
-    });
-  }
-
-  const documents = request.snapshot.documents.filter(
-    (document: Specs.DocumentSnapshot) => document.file === chunk.file,
-  );
-  if (documents.length === 0) {
-    return parserFailure("SOURCE_MISSING", `Source document ${chunk.file} is missing from the snapshot.`, {
-      file: chunk.file,
-      chunk: chunk.id,
-      field: "documents",
-      issueCode: "SNAPSHOT_DOCUMENT_MISSING",
-    });
-  }
-  if (documents.length !== 1) {
-    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} is not unique in the snapshot.`, {
-      file: chunk.file,
-      chunk: chunk.id,
-      field: "documents",
-      issueCode: "SNAPSHOT_DOCUMENT_DUPLICATE",
-    });
-  }
-  const document = documents[0] as Specs.DocumentSnapshot;
-  if (
-    !sameVersionRef(document.version, chunk.source.version)
-    || !sameVersionRef(document.version, request.snapshot.version)
-  ) {
-    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} has an inconsistent version.`, {
-      file: chunk.file,
-      chunk: chunk.id,
-      field: "version",
-      issueCode: "DOCUMENT_VERSION_INVALID",
-    });
-  }
-
-  const parsed = parseSpecDocument({
-    file: document.file,
-    version: document.version,
-    content: document.content,
-  });
-  if (!parsed.ok) {
-    return parsed;
-  }
-  if (
-    parsed.data.document.sha256 !== document.sha256
-    || parsed.data.document.headerEndByte !== document.headerEndByte
-    || !sameChunkRanges(parsed.data.document.chunks, document.chunks)
-  ) {
-    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} does not match its snapshot identity.`, {
-      file: chunk.file,
-      chunk: chunk.id,
-      field: "document",
-      issueCode: "DOCUMENT_IDENTITY_MISMATCH",
-    });
-  }
-
-  const parsedChunk = parsed.data.chunks.find(
-    (candidate: Specs.ParsedSpecChunk) => candidate.id === chunk.id,
-  );
-  if (parsedChunk === undefined) {
-    return parserFailure("SOURCE_INVALID", `Source document ${chunk.file} does not contain chunk ${chunk.id}.`, {
-      file: chunk.file,
-      chunk: chunk.id,
-      field: "document.chunks",
-      issueCode: "DOCUMENT_CHUNK_MISSING",
-    });
-  }
-  // A legacy index may retain a summary absent from the original Markdown.
-  // Parsing still returns only the raw body's summary and never fills it in.
-  const summaryMatches = parsedChunk.summary === chunk.summary
-    || request.snapshot.profile === "legacy-v019" && parsedChunk.summary === null;
-  if (
-    parsedChunk.content !== chunk.content
-    || parsedChunk.title !== chunk.title
-    || !summaryMatches
-    || parsedChunk.startLine !== chunk.startLine
-    || parsedChunk.source.sha256 !== chunk.source.sha256
-  ) {
-    return parserFailure("SOURCE_INVALID", `Chunk ${chunk.id} does not match its source document.`, {
-      file: chunk.file,
-      chunk: chunk.id,
-      field: "chunk",
-      issueCode: "CHUNK_SOURCE_MISMATCH",
-    });
-  }
-
-  if (request.projection === "full") {
-    return {
-      ok: true,
-      data: { source: parsedChunk.source, content: parsedChunk.content },
-    };
-  }
-  return extractPublicInterface(parsedChunk.content, parsedChunk.source, parsedChunk.startLine);
+  const reader = chunkReaderFromSnapshot(request.snapshot);
+  return request.projection === "full"
+    ? reader.read(request.chunk, "full")
+    : reader.read(request.chunk, "public-interface");
 }

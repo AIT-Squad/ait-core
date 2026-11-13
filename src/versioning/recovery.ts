@@ -27,7 +27,7 @@ import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import { runGitSync } from "../git/runner.js";
 import {
-  readLayerLifecycleState, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
+  listLayerSourcePaths, readLayerLifecycleState, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
   type VersionState,
 } from "./version-manager.js";
 
@@ -475,13 +475,15 @@ async function discardCleanup(input: {
       input.meta.meta.lifecycle?.protocol !== "spec-lifecycle/2" ||
       input.meta.meta.lifecycle.baseRevision !== lifecycle.data.state.base.revision)
     return failure("SOURCE_INVALID", "Discard sources belong to another version instance");
-  const files: string[] = [];
+  const layerSources = await listLayerSourcePaths({ project: input.project, version: input.version });
+  if (!layerSources.ok) return layerSources;
+  const files: string[] = [...layerSources.data];
   for (const entry of input.snapshot.storage.entries) {
     if (entry.key.role !== "auxiliary" && entry.key.version?.kind === "version" && entry.key.version.id === input.version)
       files.push(entry.path);
   }
   const generation = `project-docs/.meta/generation/${input.version}`;
-  files.push(input.meta.path, `project-docs/.meta/spec-lifecycle/${input.version}.json`,
+  files.push(input.meta.path,
     `${generation}/originals.json`, `${generation}/migration-sources.json`,
     `project-docs/.meta/spec-confirmations/${input.version}.json`,
     `project-docs/.meta/acceptance/${input.version}/plan.local.json`,

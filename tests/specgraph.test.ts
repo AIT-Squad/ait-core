@@ -10,7 +10,7 @@
 // 用例独立零共享：每个用例在 os.tmpdir() 下自建临时 project-docs（docs/{prd,fsd,tdd} + .meta），
 // 内联文档文本一律用行数组 join，避免 ``` 围栏自嵌套。
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -32,6 +32,7 @@ import {
   type SpecGraph,
   type Specs,
 } from "../src/doc-model/schemas.js";
+import * as capturedCodec from "../src/doc-model/schemas.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   IndexManager,
@@ -2627,6 +2628,153 @@ describe("quality_specgraph_tests", () => {
   });
 });
 
+describe("module_specgraph_specgraph_tests | captured semantic reads", () => {
+  it("returns the same complete semantic view and mutation identity through the shared validation-only codec without materializing semantic reads", async () => {
+    const fixture = await parentIntegratedFixture();
+    const projectBefore = parentTreeSnapshot(fixture.project.cwd);
+    const { fingerprint: _fingerprint, ...storage } = fixture.workingAfter.storage;
+    const input = { semantic: fixture.workingAfter.semantic, storage, policy: fixture.workingAfter.policy,
+      profileState: fixture.workingAfter.profileState, history: fixture.workingAfter.history };
+    const originalInput = structuredClone(input);
+    const validation = parentData(capturedCodec.validateCapturedSemanticStorage(input), "validate actual captured current storage");
+    const complete = parentData(capturedCodec.finalizeCapturedMutation(input), "materialize the same captured current facts");
+    expect(validation).toEqual({ revision: fixture.workingAfter.revision, storageIsMaterialized: true, hasChanges: false });
+    expect(complete.snapshot).toEqual(fixture.workingAfter);
+    expect(complete.materialization.writes.changes).toEqual([]);
+    expect(complete.materialization.storage.fingerprint).toBe(fixture.workingAfter.storage.fingerprint);
+    expect(input).toEqual(originalInput);
+    const validateOnly = vi.spyOn(capturedCodec, "validateCapturedSemanticStorage");
+    const materialize = vi.spyOn(capturedCodec, "finalizeCapturedMutation");
+    try {
+      for (const version of [{ kind: "baseline" } as const, fixture.version]) {
+        validateOnly.mockClear(); materialize.mockClear();
+        const expected = version.kind === "baseline" ? fixture.baseline : fixture.workingAfter;
+        const semantic = parentData(await readSpecSnapshot({ project: fixture.project, version,
+          expectedSemanticRevision: expected.semantic.revision }), "read complete semantic-only view");
+        expect(semantic).toEqual(expected.semantic);
+        expect(validateOnly).toHaveBeenCalledTimes(1);
+        expect(materialize).not.toHaveBeenCalled();
+        expect(validateOnly.mock.results[0]?.value).toEqual({ ok: true,
+          data: { revision: expected.revision, storageIsMaterialized: true, hasChanges: false } });
+        validateOnly.mockClear(); materialize.mockClear();
+        const mutation = parentData(await readMutationSnapshot({ project: fixture.project, version,
+          expectedMutationRevision: expected.revision }), "read complete mutation view");
+        expect(mutation).toEqual(expected);
+        expect(mutation.semantic).toEqual(semantic);
+        expect(materialize).toHaveBeenCalledTimes(1);
+        expect(validateOnly).not.toHaveBeenCalled();
+      }
+      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(projectBefore);
+    } finally { validateOnly.mockRestore(); materialize.mockRestore(); }
+  });
+
+  const faults = [
+    "index document hash", "index chunk range", "index title", "index unknown field", "index array order",
+    "graph unknown field", "graph relation enum", "graph array order",
+    "history batch hash", "history required order", "history terminator",
+    "raw document drift", "raw document UTF8", "missing document",
+  ] as const;
+  it.each(faults)("preserves the same real %s failure and source location in semantic, mutation and stored query reads", async (fault) => {
+    const fixture = await parentIntegratedFixture(), layout = parentLayout(fixture.version);
+    const indexPath = parentProjectFile(fixture.project, layout.indexPath);
+    const graphPath = parentProjectFile(fixture.project, layout.graphPath);
+    const historyPath = parentProjectFile(fixture.project, layout.historyPath!);
+    const documentPath = parentProjectFile(fixture.project, `${layout.documentsRoot}/tdd/[TDD]-parent_engine.md`);
+    let location: string, code: Protocol.ErrorCode = "SOURCE_INVALID";
+    if (fault.startsWith("index")) {
+      const index = JSON.parse(fs.readFileSync(indexPath, "utf8")) as {
+        documents: { file: string; sha256: string }[];
+        chunks: { id: string; title: string; range: Specs.ChunkRange }[];
+        unexpected?: boolean;
+      };
+      if (fault === "index document hash") index.documents[0]!.sha256 = PARENT_ZERO_SHA256;
+      else if (fault === "index chunk range") index.chunks[0]!.range.sha256 = PARENT_ZERO_SHA256;
+      else if (fault === "index title") index.chunks[0]!.title += " stale source title";
+      else if (fault === "index unknown field") index.unexpected = true;
+      else index.chunks.reverse();
+      fs.writeFileSync(indexPath, JSON.stringify(index) + "\n", "utf8");
+      location = "before.storage.index";
+    } else if (fault.startsWith("graph")) {
+      const graph = JSON.parse(fs.readFileSync(graphPath, "utf8")) as {
+        nodes: Specs.NodeFact[]; edges: { src: string; dst: string; rel: string }[]; unexpected?: boolean;
+      };
+      if (fault === "graph unknown field") graph.unexpected = true;
+      else if (fault === "graph relation enum") graph.edges[0]!.rel = "implements";
+      else graph.nodes.reverse();
+      fs.writeFileSync(graphPath, JSON.stringify(graph) + "\n", "utf8");
+      location = fault === "graph array order" ? "before.storage.graph" : `specgraph-${PARENT_VERSION}.yaml`;
+    } else if (fault.startsWith("history")) {
+      const history = JSON.parse(fs.readFileSync(historyPath, "utf8")) as { history: Specs.ChangeHistory };
+      if (fault === "history batch hash") history.history.batches[0]!.id = `chg-${PARENT_ZERO_SHA256}`;
+      else if (fault === "history required order") history.history.batches[0]!.validation.required.reverse();
+      fs.writeFileSync(historyPath, JSON.stringify(history) + (fault === "history terminator" ? "\n\n" : "\n"), "utf8");
+      location = "history";
+    } else {
+      if (fault === "raw document drift") fs.appendFileSync(documentPath, "\n原始规格字节已变化，索引仍绑定旧来源。\n", "utf8");
+      else if (fault === "raw document UTF8") fs.writeFileSync(documentPath, Buffer.from([0xff, 0x80, 0x61]));
+      else { fs.unlinkSync(documentPath); code = "SOURCE_MISSING"; }
+      location = fault === "raw document drift" ? "before.storage.index" : "[TDD]-parent_engine.md";
+    }
+    const damaged = parentTreeSnapshot(fixture.project.cwd);
+    const semantic = await readSpecSnapshot({ project: fixture.project, version: fixture.version });
+    const mutation = await readMutationSnapshot({ project: fixture.project, version: fixture.version });
+    const query = await querySpecRelations({ project: fixture.project, version: PARENT_VERSION, target: "[FSD]-parent" });
+    expect(semantic, fault).toEqual(mutation);
+    expect(query, fault).toEqual(semantic);
+    expect(semantic, fault).toMatchObject({ ok: false, code, details: { effect: "none" } });
+    if (semantic.ok) throw new Error(`Damaged captured source was accepted: ${fault}`);
+    const diagnostic = [semantic.error, ...(semantic.details?.issues.map((issue) =>
+      [issue.code, issue.file, issue.chunk, issue.field, issue.message].join(" ")) ?? [])].join("\n");
+    expect(diagnostic, fault).toContain(location);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(damaged);
+  });
+
+  it("preserves missing-root error priority for an actual empty stored view without accepting malformed earlier graph data", async () => {
+    const fixture = parentProject(), version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
+    const empty = parentData(emptySpecState({ project: fixture.project }), "initialize missing-root baseline");
+    await parentCommitWrites({ project: fixture.project, writeSets: [empty.writes], label: "commit baseline for missing-root case" });
+    const baseline = parentData(await readMutationSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "read empty real baseline");
+    const prestate = parentEmptyWorkingPrestate(baseline, version);
+    const prepared = parentData(materializeSpecStorage({ before: prestate, after: prestate.semantic,
+      history: null, profileState: prestate.profileState }), "prepare real empty working storage");
+    await parentCommitWrites({ project: fixture.project, writeSets: [prepared.writes, { scope: { root: fixture.project.cwd }, changes: [{
+      path: `project-docs/.meta/versions/${PARENT_VERSION}.yaml`, before: { state: "absent" }, action: "write", bytes: parentVersionMetaBytes(),
+    }, { path: PARENT_NOTE_PATH, before: { state: "absent" }, action: "write", bytes: new Uint8Array(Buffer.from("source root exists\n")) }] }],
+    label: "commit actual empty view and metadata" });
+    const actual = parentData(await readMutationSnapshot({ project: fixture.project, version }), "read actual empty current source");
+    expect(actual.semantic.chunks).toEqual([]); expect(actual.history).toBeNull();
+    const layout = parentLayout(version), root = parentProjectFile(fixture.project, layout.documentsRoot);
+    expect(path.dirname(root)).toBe(path.join(fixture.project.cwd, "project-docs", "versions"));
+    fs.rmSync(root, { recursive: true });
+    const expectMissingRoot = async () => {
+      const before = parentTreeSnapshot(fixture.project.cwd);
+      const semantic = await readSpecSnapshot({ project: fixture.project, version });
+      const mutation = await readMutationSnapshot({ project: fixture.project, version });
+      expect(semantic).toEqual(mutation);
+      expect(semantic).toMatchObject({ ok: false, code: "SOURCE_MISSING", error: `document root is missing: ${layout.documentsRoot}`,
+        details: { effect: "none", issues: [expect.objectContaining({ file: layout.documentsRoot })] } });
+      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+      expect(fs.existsSync(root)).toBe(false);
+    };
+    await expectMissingRoot();
+    // This index damage belongs to the original materialization failure path;
+    // the missing-root diagnostic retains its established precedence.
+    fs.writeFileSync(parentProjectFile(fixture.project, layout.indexPath), "{\"damaged\":true}\n", "utf8");
+    await expectMissingRoot();
+    const graphPath = parentProjectFile(fixture.project, layout.graphPath);
+    fs.writeFileSync(graphPath, "{malformed graph", "utf8");
+    const damaged = parentTreeSnapshot(fixture.project.cwd);
+    const semantic = await readSpecSnapshot({ project: fixture.project, version });
+    const mutation = await readMutationSnapshot({ project: fixture.project, version });
+    expect(semantic).toEqual(mutation);
+    expect(semantic).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+    if (semantic.ok) throw new Error("Malformed earlier graph must remain a real source failure");
+    expect(semantic.error).toContain(layout.graphPath);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(damaged);
+    expect(fs.existsSync(root)).toBe(false);
+  });
+});
+
 describe("module_specgraph_specgraph_tests", () => {
   it("|", async () => {
     const fixture = await parentIntegratedFixture();
@@ -3062,9 +3210,19 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
     await parentCommitWrites({ project: fixture.project, writeSets: [edited.writes], label: "commit designed TDD change" });
     expect(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
       expectedMutationRevision: checkpoint.revision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    const afterEdit = parentTreeSnapshot(fixture.project.cwd);
+    expect(await readSpecSnapshot({ project: fixture.project, version: fixture.version,
+      expectedSemanticRevision: checkpoint.semantic.revision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(parentData(await readSpecSnapshot({ project: fixture.project, version: fixture.version,
+      expectedSemanticRevision: edited.after.semantic.revision }), "read latest accepted semantic source")).toEqual(edited.after.semantic);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(afterEdit);
     await parentCommitWrites({ project: fixture.project, writeSets: [restored.writes], label: "commit selected restore" });
     expect(parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
       expectedMutationRevision: restored.after.revision }), "read restored combination")).toEqual(restored.after);
+    const afterRestore = parentTreeSnapshot(fixture.project.cwd);
+    expect(parentData(await readSpecSnapshot({ project: fixture.project, version: fixture.version,
+      expectedSemanticRevision: restored.after.semantic.revision }), "read the same restored semantic bytes")).toEqual(restored.after.semantic);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(afterRestore);
   });
 
   it("keeps current and archived sources distinct and complete after an explicit parent relation change", async () => {
@@ -3103,6 +3261,13 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
     await parentCommitWrites({ project: fixture.project, writeSets: [proposal.writes], label: "commit current and old source combination" });
     expect(parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
       expectedMutationRevision: proposal.after.revision }), "read complete source combination")).toEqual(proposal.after);
+    const storedSource = parentTreeSnapshot(fixture.project.cwd);
+    const semantic = parentData(await readSpecSnapshot({ project: fixture.project, version: fixture.version,
+      expectedSemanticRevision: proposal.after.semantic.revision }), "read the same complete current and archived semantic sources");
+    expect(semantic).toEqual(proposal.after.semantic);
+    expect(semantic.continuation?.origins).toEqual(origins);
+    expect(semantic.retiring.find((item) => item.id === origin.sourceSliceId)).toEqual(slice);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(storedSource);
   });
 });
 

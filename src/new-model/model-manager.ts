@@ -37,6 +37,7 @@ import type * as Foundation from "../foundation/types.js";
 import { loadModel, saveModel } from "../foundation/yaml.js";
 import {
   isLegalChunkId,
+  createChunkReader,
   parseText,
   type Chunk,
 } from "../doc-model/chunk-parser.js";
@@ -112,7 +113,14 @@ import {
   prepareVersionProgress,
   readLayerLifecycleState,
   encodeLayerLifecycleState,
-  readVersionSnapshot,
+  readVersionHeader,
+  readLayerWorkingState,
+  planLayerWorkingState,
+  prepareLayerSource,
+  readLayerSource,
+  type VersionHeader,
+  type LayerWorkingCapture,
+  type LayerWorkingState,
 } from "../versioning/version-manager.js";
 import { checkArtifactScopeWrite, evaluateLayerGovernance } from "./governance.js";
 import {
@@ -362,6 +370,13 @@ interface LifecycleCapture {
   path: Protocol.ProjectPath;
   before: Foundation.Before;
   state: LayerLifecycleState;
+}
+/** Ordinary values shared only by the adapters participating in this command. */
+export interface LayerCommandContext {
+  header: VersionHeader;
+  current: Specs.MutationSnapshot;
+  working: LayerWorkingCapture | null;
+  lifecycle: LifecycleCapture | null;
 }
 interface ContextTokenPayload {
   protocol: "spec-context/1";
@@ -797,7 +812,7 @@ function requestTextFingerprint(request: string): Protocol.Sha256 {
 function contextRequestFingerprint(project: Protocol.ProjectContext, request: string): Protocol.Sha256 {
   return domainFingerprint("context-request/1", { project: { cwd: project.cwd, docsRoot: project.docsRoot, metaRoot: project.metaRoot }, request });
 }
-function requestAllowed(state: LayerLifecycleState, layer: Protocol.Layer, request: string): Protocol.Result<null> {
+function requestAllowed(state: Pick<LayerLifecycleState, "originalRequest">, layer: Protocol.Layer, request: string): Protocol.Result<null> {
   if (state.originalRequest === null)
     return layer === "prd" ? lifecycleSuccess(null) : lifecycleFailure("SOURCE_MISSING", "No original PRD request has been applied");
   return state.originalRequest.text === request ? lifecycleSuccess(null)
@@ -3414,6 +3429,316 @@ function checkUnownedArtifactAnalysis(snapshot: Specs.MutationSnapshot, events: 
   return lifecycleSuccess(null);
 }
 
+async function checkAcceptedArtifactAnalysis(snapshot: Specs.MutationSnapshot, state: LayerWorkingState): Protocol.AsyncResult<null> {
+  const migration = snapshot.semantic.migration;
+  if (migration === undefined) return lifecycleSuccess(null);
+  const selected = readMigrationArtifactSelection({ snapshot: snapshot.semantic });
+  if (!selected.ok) return selected;
+  for (const source of migration.artifacts) {
+    if (source.owner !== null || !selected.data.requiredPaths.includes(source.path)) continue;
+    const bindings = snapshot.semantic.artifacts.filter((binding) => binding.target === source.path);
+    if (bindings.length !== 1) return lifecycleFailure("MIGRATION_INCOMPLETE", "Selected artifact requires a unique current TDD owner", { file: source.path });
+    const binding = bindings[0]!;
+    const accepted = state.acceptedFiles.filter((entry) => entry.layer === "tdd" && entry.file === binding.tdd);
+    const dispositions = migration.dispositions.artifacts.filter((entry) => entry.source_path === source.path &&
+      entry.before_sha256 === source.sha256 && entry.target_tdd_root === binding.owner &&
+      (entry.action === "reuse" || entry.action === "regenerate"));
+    if (dispositions.length !== 1 || accepted.length !== 1 ||
+        accepted[0]!.designFingerprint !== fileDesignFingerprint(snapshot.semantic, binding.tdd))
+      return lifecycleFailure("MIGRATION_INCOMPLETE", "Selected artifact lacks its complete current design decision", { file: source.path, chunk: binding.owner });
+    const original = await readLayerSource({ project: snapshot.semantic.project, version: state.version, source: accepted[0]!.source });
+    if (!original.ok) return original;
+    const originalMigration = original.data.migration;
+    if (fileDesignFingerprint(original.data, binding.tdd) !== accepted[0]!.designFingerprint ||
+        originalMigration === undefined || originalMigration.baselineFingerprint !== migration.baselineFingerprint ||
+        !originalMigration.artifacts.some((entry) => entry.path === source.path && entry.sha256 === source.sha256 && entry.owner === null) ||
+        !originalMigration.dispositions.artifacts.some((entry) => semanticEqual(entry, dispositions[0])))
+      return lifecycleFailure("MIGRATION_INCOMPLETE", "Accepted design does not bind the selected original artifact source", { file: source.path, chunk: binding.owner });
+  }
+  return lifecycleSuccess(null);
+}
+
+/** Merge actual unresolved original sources without replaying any accepted proposal. */
+function currentPending(snapshot: Specs.Snapshot, pending: readonly Protocol.Issue[]): Protocol.Result<Protocol.Issue[]> {
+  const issues = new Map<string, Protocol.Issue>();
+  for (const issue of pending) {
+    if (issue.code !== "IMPACT_PENDING" || issue.chunk === undefined) {
+      issues.set(canonicalLifecycleJson(issue as unknown as Foundation.JsonValue), { ...issue });
+      continue;
+    }
+    const source = pendingSource(snapshot, issue.chunk);
+    if (source === undefined) return lifecycleFailure("SOURCE_INVALID", "Pending impact has no complete current or original source", { chunk: issue.chunk });
+    issues.set("impact\0" + issue.chunk, { ...issue, file: source.file });
+  }
+  for (const origin of snapshot.continuation?.origins ?? []) {
+    if (snapshot.continuation?.resolutions.some((resolution) => resolution.originId === origin.id)) continue;
+    const slice = snapshot.retiring.find((entry) => entry.id === origin.sourceSliceId);
+    const document = slice?.documents.find((entry) => entry.file === origin.file);
+    const chunks = slice?.chunks.filter((chunk) => chunk.file === origin.file) ?? [];
+    if (slice === undefined || document === undefined || document.sha256 !== origin.documentSha256 ||
+        slice.sourceRevision !== origin.sourceRevision || chunks.length === 0)
+      return lifecycleFailure("SOURCE_MISSING", "Pending origin lost its complete original source", { file: origin.file });
+    for (const chunk of chunks) issues.set("impact\0" + chunk.id, { code: "IMPACT_PENDING", severity: "warning", file: origin.file,
+      chunk: chunk.id, field: "impact", message: "Original specification " + chunk.id + " requires an explicit continuation decision." });
+  }
+  return lifecycleSuccess([...issues.values()].sort((left, right) => compareLifecycleText(
+    (left.file ?? "") + "\0" + left.chunk, (right.file ?? "") + "\0" + right.chunk)));
+}
+
+/** An unchanged accepted old-only migration disposition is not a new design obligation. */
+function settledMigrationImpact(before: Specs.Snapshot, after: Specs.Snapshot, id: Protocol.ChunkId): boolean {
+  if (before.chunks.some((chunk) => chunk.id === id) || after.chunks.some((chunk) => chunk.id === id)) return false;
+  for (const snapshot of [before, after]) for (const origin of snapshot.continuation?.origins ?? []) {
+    if (snapshot.continuation?.resolutions.some((resolution) => resolution.originId === origin.id)) continue;
+    if (snapshot.retiring.find((slice) => slice.id === origin.sourceSliceId)?.chunks.some((chunk) =>
+      chunk.id === id && chunk.file === origin.file)) return false;
+  }
+  const old = before.migration, current = after.migration;
+  if (old === undefined || current === undefined || old.baselineFingerprint !== current.baselineFingerprint) return false;
+  const oldSources = old.sourceChunks.filter((chunk) => chunk.id === id);
+  const sources = current.sourceChunks.filter((chunk) => chunk.id === id);
+  const source = sources[0], original = oldSources[0];
+  if (oldSources.length !== 1 || sources.length !== 1 || source === undefined || original === undefined ||
+      original.file !== source.file || original.layer !== source.layer || !semanticEqual(original.source, source.source)) return false;
+  const documents = current.sourceDocuments.filter((document) => document.file === source.file);
+  const oldDocuments = old.sourceDocuments.filter((document) => document.file === source.file);
+  if (documents.length !== 1 || oldDocuments.length !== 1 || documents[0]!.sha256 !== oldDocuments[0]!.sha256 ||
+      !semanticEqual(documents[0]!.version, oldDocuments[0]!.version)) return false;
+  const boundSource = (chunk: Specs.Chunk, document: Specs.DocumentSnapshot): boolean => {
+    const ranges = document.chunks.filter((range) => range.id === chunk.id), range = ranges[0];
+    return ranges.length === 1 && range !== undefined && chunk.source.chunk === chunk.id && chunk.source.file === document.file &&
+      chunk.file === document.file && semanticEqual(chunk.source.version, document.version) && range.sha256 === chunk.source.sha256;
+  };
+  if (!boundSource(source, documents[0]!) || !boundSource(original, oldDocuments[0]!) ||
+      !semanticEqual(documents[0]!.chunks.find((range) => range.id === id), oldDocuments[0]!.chunks.find((range) => range.id === id))) return false;
+  const previous = old.dispositions.chunks.filter((entry) => entry.source_id === id);
+  const accepted = current.dispositions.chunks.filter((entry) => entry.source_id === id), disposition = accepted[0];
+  if (previous.length !== 1 || accepted.length !== 1 || disposition === undefined ||
+      previous[0]!.before_hash !== source.source.sha256 || disposition.before_hash !== source.source.sha256 ||
+      previous[0]!.action !== disposition.action || !sameStringMembers(previous[0]!.target_ids, disposition.target_ids)) return false;
+  if (disposition.action === "retire") return disposition.target_ids.length === 0;
+  if (disposition.action !== "replace" || disposition.target_ids.length === 0) return false;
+  return disposition.target_ids.every((targetId) => {
+    const targets = after.chunks.filter((chunk) => chunk.id === targetId), target = targets[0];
+    if (targets.length !== 1 || target === undefined || target.layer !== source.layer) return false;
+    const targetDocuments = after.documents.filter((document) => document.file === target.file);
+    return targetDocuments.length === 1 && boundSource(target, targetDocuments[0]!);
+  });
+}
+
+function advanceCurrentPending(input: {
+  state: LayerWorkingState; before: Specs.Snapshot; after: Specs.Snapshot; changes: Specs.ChangeSet; scope: SpecScope;
+  report: Protocol.CheckReport;
+  impact: ReturnType<typeof queryImpact> extends Protocol.Result<infer T> ? T : never;
+  excluded: ReadonlySet<string>;
+}): Protocol.Result<Protocol.Issue[]> {
+  const decided = new Map(input.changes.decisions.map((decision) => [decision.id, decision]));
+  const settled = (issue: Protocol.Issue): boolean => {
+    if (issue.chunk === undefined || issue.file === undefined) return false;
+    const decision = decided.get(issue.chunk);
+    if (decision === undefined) return false;
+    const active = input.before.chunks.find((chunk) => chunk.id === issue.chunk && chunk.file === issue.file);
+    if (issue.file === input.scope.file) {
+      if (active === undefined) return true;
+      const currentSource = chunkSourceRef(input.before, issue.chunk);
+      return decision.action !== "add" && currentSource.ok && semanticEqual(decision.before, currentSource.data);
+    }
+    // A migration decision may consume its exact old file from a new target
+    // scope. An unrelated same-ID current or origin obligation stays open.
+    if (active !== undefined || decision.action === "add" || input.before.continuation?.origins.some((origin) =>
+      origin.file === issue.file && input.before.retiring.find((slice) => slice.id === origin.sourceSliceId)?.chunks.some((chunk) =>
+        chunk.id === issue.chunk && chunk.file === issue.file))) return false;
+    const before = input.before.migration, after = input.after.migration;
+    if (before === undefined || after === undefined || before.baselineFingerprint !== after.baselineFingerprint) return false;
+    const sources = before.sourceChunks.filter((chunk) => chunk.id === issue.chunk && chunk.file === issue.file);
+    const documents = before.sourceDocuments.filter((document) => document.file === issue.file);
+    const source = sources[0], document = documents[0];
+    const ranges = document?.chunks.filter((range) => range.id === issue.chunk) ?? [], range = ranges[0];
+    if (sources.length !== 1 || source === undefined || documents.length !== 1 || document === undefined || ranges.length !== 1 ||
+        range === undefined || range.sha256 !== source.source.sha256 ||
+        !semanticEqual(decision.before, { file: document.file, documentSha256: document.sha256, range })) return false;
+    const submitted = input.changes.migration?.chunks.filter((entry) => entry.source_id === issue.chunk) ?? [];
+    const accepted = after.dispositions.chunks.filter((entry) => entry.source_id === issue.chunk);
+    const disposition = submitted[0];
+    if (submitted.length !== 1 || disposition === undefined || accepted.length !== 1 ||
+        disposition.before_hash !== source.source.sha256 || accepted[0]!.source_id !== disposition.source_id ||
+        accepted[0]!.before_hash !== disposition.before_hash || accepted[0]!.action !== disposition.action ||
+        !sameStringMembers(accepted[0]!.target_ids, disposition.target_ids)) return false;
+    return disposition.action === "retain" ? decision.action === "keep"
+      : disposition.action === "retire" ? decision.action === "delete"
+        : decision.action === "modify" || decision.action === "delete";
+  };
+  const pending = input.state.pending.filter((issue) => issue.code === "IMPACT_PENDING" && !settled(issue));
+  for (const issue of input.report.issues) if (issue.severity === "warning" && issue.code !== "IMPACT_PENDING") pending.push(issue);
+  for (const id of transitionPendingIds({ before: input.before, after: input.after, changes: input.changes,
+    scope: input.scope, impact: input.impact, excluded: input.excluded })) {
+    if (settledMigrationImpact(input.before, input.after, id)) continue;
+    pending.push({ code: "IMPACT_PENDING", severity: "warning", chunk: id, field: "impact",
+      message: "Affected specification " + id + " requires an explicit downstream decision." });
+  }
+  return currentPending(input.after, pending);
+}
+
+export async function readLayerCommandContext(input: {
+  project: Protocol.ProjectContext; version?: Protocol.VersionId;
+}): Protocol.AsyncResult<LayerCommandContext> {
+  const record = captureInputObject(input, ["project"], ["version"]);
+  if (!record.ok) return record;
+  const project = parseProjectContext(record.data.project!);
+  if (!project.ok) return project;
+  if (record.data.version !== undefined && (typeof record.data.version !== "string" || !VERSION_ID_PATTERN.test(record.data.version)))
+    return lifecycleFailure("USAGE_ERROR", "version must be a canonical version ID", { field: "input.version" });
+  const header = await readVersionHeader({ project: project.data,
+    ...(record.data.version === undefined ? {} : { version: record.data.version as string }) });
+  if (!header.ok) return header;
+  const current = await readMutationSnapshot({ project: project.data, version: { kind: "version", id: header.data.version } });
+  if (!current.ok) return current;
+  if (current.data.semantic.profile !== NEW_PROFILE) return lifecycleSuccess({ header: header.data, current: current.data, working: null, lifecycle: null });
+  const working = await readLayerWorkingState({ project: project.data, version: header.data.version });
+  if (!working.ok) return working;
+  if (working.data !== null) {
+    if (working.data.state.originalRequest !== null && working.data.state.originalRequest.fingerprint !== requestTextFingerprint(working.data.state.originalRequest.text))
+      return lifecycleFailure("SOURCE_INVALID", "Original request does not match its complete text", { file: lifecyclePath(header.data.version) });
+    return lifecycleSuccess({ header: header.data, current: current.data, working: working.data, lifecycle: null });
+  }
+  const lifecycle = await readLifecycleCapture(project.data, header.data.version);
+  return lifecycle.ok ? lifecycleSuccess({ header: header.data, current: current.data, working: null, lifecycle: lifecycle.data }) : lifecycle;
+}
+
+function commandLifecycle(context: LayerCommandContext): Protocol.Result<Pick<LayerLifecycleState, "version" | "instanceId" | "epochs" | "originalRequest">> {
+  const state = context.working?.state ?? context.lifecycle?.state;
+  return state === undefined ? lifecycleFailure("SOURCE_MISSING", "The current layer lifecycle is unavailable") : lifecycleSuccess(state);
+}
+
+async function discussionBefore(project: Protocol.ProjectContext, context: LayerCommandContext, scope: SpecScope):
+Protocol.AsyncResult<{ snapshot: Specs.Snapshot; referenceRevision: Protocol.Sha256 }> {
+  if (context.working === null) return context.lifecycle === null
+    ? lifecycleFailure("SOURCE_MISSING", "The complete original layer source is unavailable")
+    : lifecycleSuccess({ snapshot: context.lifecycle.state.base.semantic, referenceRevision: context.lifecycle.state.base.revision });
+  const accepted = context.working.state.acceptedFiles.filter((entry) => entry.file === scope.file &&
+    entry.layer === (scope.kind === "decompose" ? "fsd" : scope.kind));
+  if (accepted.length > 1) return lifecycleFailure("SOURCE_INVALID", "Target has multiple accepted source references", { file: scope.file });
+  const source = accepted[0]?.source ?? context.working.state.base;
+  const snapshot = await readLayerSource({ project, version: context.header.version, source });
+  return snapshot.ok ? lifecycleSuccess({ snapshot: snapshot.data, referenceRevision: source.revision }) : snapshot;
+}
+
+/** Preserve the accepted target and the actual current sources delivered for its discussion. */
+function acceptedSourceSnapshot(snapshot: Specs.Snapshot, bundle: InputBundle, file: Protocol.SpecFile, changes: Specs.ChangeSet): Protocol.Result<Specs.Snapshot> {
+  const byId = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+  const documents = new Map(snapshot.documents.map((document) => [document.file, document]));
+  const files = new Set<Protocol.SpecFile>();
+  const queue: Protocol.SpecFile[] = [];
+  const relevant = new Set<Protocol.ChunkId>();
+  const relevantQueue: Protocol.ChunkId[] = [];
+  const select = (id: Protocol.ChunkId): void => {
+    if (!relevant.has(id)) { relevant.add(id); relevantQueue.push(id); }
+  };
+  const addFile = (selected: Protocol.SpecFile): Protocol.Result<null> => {
+    if (!documents.has(selected)) return lifecycleFailure("SOURCE_MISSING", "Accepted source requires its complete current document", { file: selected });
+    if (!files.has(selected)) { files.add(selected); queue.push(selected); }
+    return lifecycleSuccess(null);
+  };
+  const addChunk = (id: string, selected = true): Protocol.Result<null> => {
+    const chunk = byId.get(id);
+    if (chunk === undefined) return lifecycleFailure("SOURCE_MISSING", "Accepted source lost a real ancestor or dependency", { chunk: id });
+    if (selected) select(id);
+    return addFile(chunk.file);
+  };
+  const target = addFile(file); if (!target.ok) return target;
+  for (const chunk of snapshot.chunks) if (chunk.file === file) select(chunk.id);
+  for (const item of bundle.items) {
+    if (item.view !== "current" || item.state !== "active") continue;
+    if (!documents.has(item.source.file) && item.roles.includes("target") &&
+        [item.source, ...item.coveredChunks].every((source) => changes.decisions.some((decision) => decision.id === source.chunk &&
+          (decision.action === "delete" || decision.action === "modify" && decision.placement?.file === file)))) continue;
+    const selected = addFile(item.source.file); if (!selected.ok) return selected;
+    for (const source of [item.source, ...item.coveredChunks]) if (byId.has(source.chunk)) select(source.chunk);
+  }
+  const prdFiles = new Set(snapshot.chunks.filter((chunk) => chunk.layer === "prd").map((chunk) => chunk.file));
+  if (prdFiles.size !== 1) return lifecycleFailure("SOURCE_INVALID", "Accepted source requires the unique complete current PRD");
+  const prd = addFile([...prdFiles][0]!); if (!prd.ok) return prd;
+  const incoming = new Map<string, Specs.Edge[]>(), dependencies = new Map<string, Specs.Edge[]>();
+  for (const edge of snapshot.edges) {
+    const index = edge.rel === "depends_on" ? dependencies : incoming;
+    const key = edge.rel === "depends_on" ? edge.src : edge.dst;
+    const edges = index.get(key) ?? []; edges.push(edge); index.set(key, edges);
+  }
+  // Whole documents retain real ownership for every contained chunk. Only
+  // actually consumed boundaries expand dependencies and shared type sources.
+  let fileCursor = 0, relevantCursor = 0;
+  while (fileCursor < queue.length || relevantCursor < relevantQueue.length) {
+    if (fileCursor < queue.length) {
+      const sourceFile = queue[fileCursor++]!;
+      const own = snapshot.chunks.filter((chunk) => chunk.file === sourceFile);
+      if (own.length === 0) return lifecycleFailure("SOURCE_MISSING", "Accepted source document has no real chunks", { file: sourceFile });
+      for (const chunk of own) {
+        if (chunk.containingChunk !== null) { const parent = addChunk(chunk.containingChunk, false); if (!parent.ok) return parent; }
+        for (const edge of incoming.get(chunk.id) ?? []) { const parent = addChunk(edge.src, false); if (!parent.ok) return parent; }
+      }
+      continue;
+    }
+    const chunk = byId.get(relevantQueue[relevantCursor++]!)!;
+    if (chunk.containingChunk !== null) { const parent = addChunk(chunk.containingChunk); if (!parent.ok) return parent; }
+    for (const edge of incoming.get(chunk.id) ?? []) { const parent = addChunk(edge.src); if (!parent.ok) return parent; }
+    for (const edge of dependencies.get(chunk.id) ?? []) { const provider = addChunk(edge.dst); if (!provider.ok) return provider; }
+    for (const entry of snapshot.interfaceExports) if (entry.boundary === chunk.id) {
+      for (const id of [entry.definition, entry.implementation]) { const type = addChunk(id); if (!type.ok) return type; }
+    }
+    for (const use of snapshot.dependencyUses) if (use.consumer === chunk.id || use.boundaryConsumer === chunk.id) {
+      for (const id of [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider]) {
+        const dependency = addChunk(id); if (!dependency.ok) return dependency;
+      }
+    }
+  }
+  const chunks = snapshot.chunks.filter((chunk) => files.has(chunk.file));
+  const ids = new Set(chunks.map((chunk) => chunk.id));
+  const coverageIds = new Set(bundle.bindings.tests.map((coverage) => coverage.test));
+  for (const chunk of chunks) if (chunk.file === file && chunk.role === "test") coverageIds.add(chunk.id);
+  // Coverage records are exact consumed provenance; their references are not
+  // a request to materialize every sibling test subtree into this source.
+  const migration = snapshot.migration;
+  const selectedArtifactPaths = new Set((bundle.artifactSources ?? []).map((source) => source.path));
+  for (const binding of snapshot.artifacts) if (binding.tdd === file) selectedArtifactPaths.add(binding.target);
+  const originalFiles = new Set(bundle.items.filter((item) => item.view === "before").map((item) => item.source.file));
+  const originalChunks = migration?.sourceChunks.filter((chunk) => originalFiles.has(chunk.file)) ?? [];
+  const originalIds = new Set(originalChunks.map((chunk) => chunk.id));
+  const accepted = rehashLifecycleSemantic({ profile: snapshot.profile, project: snapshot.project, version: snapshot.version,
+    chunks, documents: snapshot.documents.filter((document) => files.has(document.file)),
+    edges: snapshot.edges.filter((edge) => ids.has(edge.src) && ids.has(edge.dst)),
+    artifacts: snapshot.artifacts.filter((binding) => ids.has(binding.owner)),
+    testCoverage: snapshot.testCoverage.filter((coverage) => coverageIds.has(coverage.test)),
+    interfaceExports: snapshot.interfaceExports.filter((entry) => relevant.has(entry.boundary) && ids.has(entry.definition) && ids.has(entry.implementation)),
+    dependencyUses: snapshot.dependencyUses.filter((use) => (relevant.has(use.consumer) || relevant.has(use.boundaryConsumer)) &&
+      [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider].every((id) => ids.has(id))),
+    ...(migration === undefined ? {} : { migration: { ...migration,
+      sourceChunks: originalChunks, sourceDocuments: migration.sourceDocuments.filter((document) => originalFiles.has(document.file)),
+      sourceEdges: migration.sourceEdges.filter((edge) => originalIds.has(edge.src) && originalIds.has(edge.dst)),
+      sourceTestCoverage: migration.sourceTestCoverage.filter((coverage) => originalIds.has(coverage.test)),
+      sourceInterfaceExports: migration.sourceInterfaceExports.filter((entry) => [entry.boundary, entry.definition, entry.implementation].every((id) => originalIds.has(id))),
+      sourceDependencyUses: migration.sourceDependencyUses.filter((use) => [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider].every((id) => originalIds.has(id))),
+      artifacts: migration.artifacts.filter((entry) => selectedArtifactPaths.has(entry.path)), auxiliaryFiles: [],
+      dispositions: { ...migration.dispositions, chunks: migration.dispositions.chunks.filter((entry) => originalIds.has(entry.source_id)),
+        artifacts: migration.dispositions.artifacts.filter((entry) => selectedArtifactPaths.has(entry.source_path)), auxiliary_files: [] },
+      expectedArtifacts: migration.expectedArtifacts.filter((entry) => selectedArtifactPaths.has(entry.path)),
+      artifactStates: migration.artifactStates.filter((entry) => selectedArtifactPaths.has(entry.sourcePath)),
+      authorizedEffects: migration.authorizedEffects.filter((effect) => effect.paths.some((entry) => selectedArtifactPaths.has(entry))) } }),
+    retiring: [] });
+  if (!accepted.ok) return accepted;
+  const reader = createChunkReader({ snapshot: accepted.data }); if (!reader.ok) return reader;
+  for (const chunk of chunks) { const read = reader.data.read(chunk.id, "full"); if (!read.ok) return read; }
+  return accepted;
+}
+
+function workingAfterSnapshot(state: LayerWorkingState, snapshot: Specs.MutationSnapshot): LayerWorkingState {
+  const batches = snapshot.history?.batches ?? [];
+  const tail = batches.at(-1);
+  // Artifact-only observations may change current semantic bytes without a
+  // design batch. Keep this state bound to the actual recorded history.
+  return { ...state, epochs: { ...state.epochs }, semanticRevision: tail?.candidateSemanticRevision ?? state.semanticRevision,
+    historyLength: batches.length, historyHead: tail?.id ?? null };
+}
+
 
 export async function readPendingLayerImpacts(input: {
   project: Protocol.ProjectContext; version: Protocol.VersionId;
@@ -3424,15 +3749,19 @@ export async function readPendingLayerImpacts(input: {
   if (!project.ok) return project;
   if (typeof record.data.version !== "string" || !VERSION_ID_PATTERN.test(record.data.version))
     return lifecycleFailure("USAGE_ERROR", "version must be a canonical version ID", { field: "input.version" });
-  const snapshot = await readMutationSnapshot({ project: project.data, version: { kind: "version", id: record.data.version } });
-  if (!snapshot.ok) return snapshot;
-  if (snapshot.data.semantic.profile !== NEW_PROFILE)
-    return (snapshot.data.history?.batches.length ?? 0) === 0 ? lifecycleSuccess([])
+  const context = await readLayerCommandContext({ project: project.data, version: record.data.version });
+  if (!context.ok) return context;
+  const snapshot = context.data.current;
+  if (snapshot.semantic.profile !== NEW_PROFILE)
+    return (snapshot.history?.batches.length ?? 0) === 0 ? lifecycleSuccess([])
       : lifecycleFailure("SOURCE_INVALID", "Legacy specifications cannot carry current layer history");
-  const capture = await readLifecycleCapture(project.data, record.data.version);
-  if (!capture.ok) return capture;
-  const events = await readLayerHistory(snapshot.data, capture.data.state);
-  return events.ok ? pendingFromHistory(snapshot.data, events.data) : events;
+  if (context.data.working !== null) {
+    const pending = currentPending(snapshot.semantic, context.data.working.state.pending);
+    return pending.ok ? lifecycleSuccess(pending.data.filter((issue) => issue.code === "IMPACT_PENDING")) : pending;
+  }
+  if (context.data.lifecycle === null) return lifecycleFailure("SOURCE_MISSING", "Current layer lifecycle is unavailable");
+  const events = await readLayerHistory(snapshot, context.data.lifecycle.state);
+  return events.ok ? pendingFromHistory(snapshot, events.data) : events;
 }
 
 export async function readLayerLifecycleView(input: {
@@ -3445,29 +3774,34 @@ export async function readLayerLifecycleView(input: {
   if (typeof record.data.version !== "string" || !VERSION_ID_PATTERN.test(record.data.version))
     return lifecycleFailure("USAGE_ERROR", "version must be canonical");
   const version = record.data.version;
-  const current = await readMutationSnapshot({ project: project.data, version: { kind: "version", id: version } });
-  if (!current.ok) return current;
-  const capture = await readLifecycleCapture(project.data, version);
-  if (!capture.ok) return capture;
-  const events = await readLayerHistory(current.data, capture.data.state);
-  if (!events.ok) return events;
-  const pending = await pendingFromHistory(current.data, events.data);
-  return pending.ok ? lifecycleSuccess({ version, revision: current.data.semantic.revision,
-    originalRequest: capture.data.state.originalRequest?.text ?? null,
-    epochs: { ...capture.data.state.epochs }, pending: pending.data }) : pending;
+  const context = await readLayerCommandContext({ project: project.data, version });
+  if (!context.ok) return context;
+  const state = commandLifecycle(context.data);
+  if (!state.ok) return state;
+  let pending: Protocol.Result<Protocol.Issue[]>;
+  if (context.data.working !== null) pending = currentPending(context.data.current.semantic, context.data.working.state.pending);
+  else {
+    if (context.data.lifecycle === null) return lifecycleFailure("SOURCE_MISSING", "Current layer lifecycle is unavailable");
+    const events = await readLayerHistory(context.data.current, context.data.lifecycle.state);
+    if (!events.ok) return events;
+    pending = await pendingFromHistory(context.data.current, events.data);
+  }
+  return pending.ok ? lifecycleSuccess({ version, revision: context.data.current.semantic.revision,
+    originalRequest: state.data.originalRequest?.text ?? null,
+    epochs: { ...state.data.epochs }, pending: pending.data.filter((issue) => issue.code === "IMPACT_PENDING") }) : pending;
 }
 
 function tokenMatches(payload: ContextTokenPayload, input: {
-  project: Protocol.ProjectContext; state: LayerLifecycleState; current: Specs.MutationSnapshot;
+  project: Protocol.ProjectContext; state: Pick<LayerLifecycleState, "version" | "instanceId" | "epochs">; current: Specs.MutationSnapshot;
   layer: Protocol.Layer; request: string; bundle: InputBundle;
-  includeChunks: string[]; includeArtifactPaths: string[];
+  includeChunks: string[]; includeArtifactPaths: string[]; sourceBeforeRevision: Protocol.Sha256;
 }): Protocol.Result<null> {
   return payload.version === input.state.version && payload.instanceId === input.state.instanceId &&
     payload.layer === input.layer && payload.epoch === input.state.epochs[input.layer] &&
     payload.requestFingerprint === contextRequestFingerprint(input.project, input.request) &&
     semanticEqual(payload.includeChunks, input.includeChunks) &&
     semanticEqual(payload.includeArtifactPaths ?? [], input.includeArtifactPaths) &&
-    payload.sourceBeforeRevision === input.state.base.revision &&
+    payload.sourceBeforeRevision === input.sourceBeforeRevision &&
     payload.decisionMutationRevision === input.current.revision &&
     payload.inputBundleFingerprint === input.bundle.fingerprint
       ? lifecycleSuccess(null)
@@ -3488,26 +3822,35 @@ async function commitLayerWrites<T>(writes: Foundation.WriteSet[], result: T): P
 export async function reviewLayer(input: ReviewLayerInput): Protocol.AsyncResult<Discussion> {
   const parsed = parseReviewInput(input);
   if (!parsed.ok) return parsed;
-  const state = await readVersionSnapshot({ project: parsed.data.project });
-  if (!state.ok) return state;
-  if (!phaseAllowsReview(parsed.data.layer, state.data.phase))
-    return lifecycleFailure("PHASE_NOT_OPEN", "Layer " + parsed.data.layer + " is not open at " + state.data.phase);
-  const current = await readMutationSnapshot({ project: parsed.data.project, version: { kind: "version", id: state.data.version } });
-  if (!current.ok) return current;
+  const context = await readLayerCommandContext({ project: parsed.data.project });
+  return context.ok ? reviewLayerInContext(input, context.data) : context;
+}
+
+export async function reviewLayerInContext(input: ReviewLayerInput, context: LayerCommandContext): Protocol.AsyncResult<Discussion> {
+  const parsed = parseReviewInput(input);
+  if (!parsed.ok) return parsed;
+  const state = context.header;
+  if (!semanticEqual(parsed.data.project, context.current.semantic.project) || context.current.semantic.version.kind !== "version" ||
+      context.current.semantic.version.id !== state.version)
+    return lifecycleFailure("STALE_INPUT", "Layer command data belongs to another project or version");
+  if (!phaseAllowsReview(parsed.data.layer, state.phase))
+    return lifecycleFailure("PHASE_NOT_OPEN", "Layer " + parsed.data.layer + " is not open at " + state.phase);
+  const current = { data: context.current };
   const profile = requireNewProfile(current.data);
   if (!profile.ok) return profile;
-  const capture = await readLifecycleCapture(parsed.data.project, state.data.version);
-  if (!capture.ok) return capture;
-  const allowed = requestAllowed(capture.data.state, parsed.data.layer, parsed.data.request);
+  const lifecycle = commandLifecycle(context);
+  if (!lifecycle.ok) return lifecycle;
+  const allowed = requestAllowed(lifecycle.data, parsed.data.layer, parsed.data.request);
   if (!allowed.ok) return allowed;
   const source = layerOriginSource(current.data.semantic, parsed.data.scope, parsed.data.layer);
   if (!source.ok) return source;
   const artifacts = await selectedArtifactSources({ current: current.data, layer: parsed.data.layer,
     scope: parsed.data.scope, paths: parsed.data.includeArtifactPaths });
   if (!artifacts.ok) return artifacts;
-  const before = capture.data.state.base;
+  const before = await discussionBefore(parsed.data.project, context, parsed.data.scope);
+  if (!before.ok) return before;
   const bundle = buildDiscussionInput({ scope: parsed.data.scope, request: parsed.data.request,
-    before: before.semantic, current: current.data.semantic,
+    before: before.data.snapshot, current: current.data.semantic,
     ...(parsed.data.includeChunks.length === 0 ? {} : { includeChunks: parsed.data.includeChunks }),
     ...(artifacts.data === undefined ? {} : { artifactSources: artifacts.data }) });
   if (!bundle.ok) return bundle;
@@ -3518,16 +3861,16 @@ export async function reviewLayer(input: ReviewLayerInput): Protocol.AsyncResult
     uses: snapshot.dependencyUses.filter((entry) => [entry.consumer, entry.provider, entry.boundaryConsumer, entry.boundaryProvider].some((id) => ids.has(id))),
   });
   const active = interfaces(current.data.semantic, selectedIds("current"));
-  const old = interfaces(source.data === null ? before.semantic : originSourceSnapshot(current.data.semantic, source.data), selectedIds("before"));
-  const payload: ContextTokenPayload = { protocol: CONTEXT_PROTOCOL, version: state.data.version,
-    instanceId: capture.data.state.instanceId, layer: parsed.data.layer, epoch: capture.data.state.epochs[parsed.data.layer],
+  const old = interfaces(source.data === null ? before.data.snapshot : originSourceSnapshot(current.data.semantic, source.data), selectedIds("before"));
+  const payload: ContextTokenPayload = { protocol: CONTEXT_PROTOCOL, version: state.version,
+    instanceId: lifecycle.data.instanceId, layer: parsed.data.layer, epoch: lifecycle.data.epochs[parsed.data.layer],
     requestFingerprint: contextRequestFingerprint(parsed.data.project, parsed.data.request),
     scope: parsed.data.scope, includeChunks: parsed.data.includeChunks,
     ...(parsed.data.includeArtifactPaths.length === 0 ? {} : { includeArtifactPaths: parsed.data.includeArtifactPaths }),
-    sourceBeforeRevision: before.revision, decisionMutationRevision: current.data.revision,
+    sourceBeforeRevision: before.data.referenceRevision, decisionMutationRevision: current.data.revision,
     inputBundleFingerprint: bundle.data.fingerprint,
     ...(source.data === null ? {} : { origin: tokenOriginBinding(source.data) }) };
-  return lifecycleSuccess({ mode: "discussion", version: state.data.version,
+  return lifecycleSuccess({ mode: "discussion", version: state.version,
     input: { ...bundle.data, interfaceExports: active.exports, dependencyUses: active.uses,
       beforeInterfaceExports: old.exports, beforeDependencyUses: old.uses },
     contextToken: encodeContextToken(payload) });
@@ -3537,21 +3880,29 @@ export async function reviewLayer(input: ReviewLayerInput): Protocol.AsyncResult
 export async function applyLayerDecision(input: ApplyLayerDecisionInput): Protocol.AsyncResult<Applied> {
   const parsed = parseApplyInput(input);
   if (!parsed.ok) return parsed;
+  const context = await readLayerCommandContext({ project: parsed.data.project });
+  return context.ok ? applyLayerDecisionInContext(input, context.data) : context;
+}
+
+export async function applyLayerDecisionInContext(input: ApplyLayerDecisionInput, context: LayerCommandContext): Protocol.AsyncResult<Applied> {
+  const parsed = parseApplyInput(input);
+  if (!parsed.ok) return parsed;
   const version = parsed.data.token.version;
-  const state = await readVersionSnapshot({ project: parsed.data.project });
-  if (!state.ok) return state;
-  if (state.data.version !== version || !phaseAllowsReview(parsed.data.layer, state.data.phase))
+  const state = context.header;
+  if (!semanticEqual(parsed.data.project, context.current.semantic.project) || context.current.semantic.version.kind !== "version" ||
+      context.current.semantic.version.id !== state.version)
+    return lifecycleFailure("STALE_INPUT", "Layer command data belongs to another project or version");
+  if (state.version !== version || !phaseAllowsReview(parsed.data.layer, state.phase))
     return lifecycleFailure("PHASE_NOT_OPEN", "The token's layer is not the current open working layer");
-  const current = await readMutationSnapshot({ project: parsed.data.project, version: { kind: "version", id: version } });
-  if (!current.ok) return current;
+  const current = { data: context.current };
   const profile = requireNewProfile(current.data);
   if (!profile.ok) return profile;
-  const capture = await readLifecycleCapture(parsed.data.project, version);
+  const capture = commandLifecycle(context);
   if (!capture.ok) return capture;
-  const allowed = requestAllowed(capture.data.state, parsed.data.layer, parsed.data.request);
+  const allowed = requestAllowed(capture.data, parsed.data.layer, parsed.data.request);
   if (!allowed.ok) return allowed;
-  if (parsed.data.token.instanceId !== capture.data.state.instanceId ||
-      parsed.data.token.epoch !== capture.data.state.epochs[parsed.data.layer] ||
+  if (parsed.data.token.instanceId !== capture.data.instanceId ||
+      parsed.data.token.epoch !== capture.data.epochs[parsed.data.layer] ||
       parsed.data.token.decisionMutationRevision !== current.data.revision)
     return lifecycleFailure("CONTEXT_TOKEN_STALE", "The discussed version instance, layer epoch or complete content changed");
   const source = layerOriginSource(current.data.semantic, parsed.data.token.scope, parsed.data.layer);
@@ -3567,14 +3918,16 @@ export async function applyLayerDecision(input: ApplyLayerDecisionInput): Protoc
   const artifacts = await selectedArtifactSources({ current: current.data, layer: parsed.data.layer,
     scope: parsed.data.token.scope, paths: parsed.data.includeArtifactPaths });
   if (!artifacts.ok) return artifacts;
+  const before = await discussionBefore(parsed.data.project, context, parsed.data.token.scope);
+  if (!before.ok) return before;
   const bundleInput = { scope: parsed.data.token.scope, request: parsed.data.request,
-    before: capture.data.state.base.semantic, current: current.data.semantic,
+    before: before.data.snapshot, current: current.data.semantic,
     ...(parsed.data.includeChunks.length === 0 ? {} : { includeChunks: parsed.data.includeChunks }),
     ...(artifacts.data === undefined ? {} : { artifactSources: artifacts.data }) };
   const bundle = buildDiscussionInput(bundleInput);
   if (!bundle.ok) return bundle;
-  const matches = tokenMatches(parsed.data.token, { ...parsed.data, state: capture.data.state,
-    current: current.data, bundle: bundle.data });
+  const matches = tokenMatches(parsed.data.token, { ...parsed.data, state: capture.data,
+    current: current.data, bundle: bundle.data, sourceBeforeRevision: before.data.referenceRevision });
   if (!matches.ok) return matches;
   const decisionBundle = buildDiscussionInput({ ...bundleInput, decisions: parsed.data.changes.decisions });
   if (!decisionBundle.ok) return decisionBundle;
@@ -3608,10 +3961,13 @@ export async function applyLayerDecision(input: ApplyLayerDecisionInput): Protoc
       layer: parsed.data.layer, scope, originRefinement: analysis.data.refinement });
     if (!refined.ok) return refined;
   }
-  const history = await readLayerHistory(current.data, capture.data.state);
-  if (!history.ok) return history;
+  if (context.working === null) {
+    if (context.lifecycle === null) return lifecycleFailure("SOURCE_MISSING", "Current layer lifecycle is unavailable");
+    const history = await readLayerHistory(current.data, context.lifecycle.state);
+    if (!history.ok) return history;
+  }
   const batch = proposal.data.history.batches.at(-1)!;
-  const changeId = semanticChangeId("spec-change", { version, instanceId: capture.data.state.instanceId,
+  const changeId = semanticChangeId("spec-change", { version, instanceId: capture.data.instanceId,
     layer: parsed.data.layer, before: current.data.revision, batchId: batch.id });
   const evidence = await proposeEvidenceInvalidations({ project: parsed.data.project, version, mutationId: changeId,
     ids: sortedUniqueStrings([...proposal.data.touched, ...analysis.data.impact.affected.map((entry) => entry.chunk)]),
@@ -3619,44 +3975,86 @@ export async function applyLayerDecision(input: ApplyLayerDecisionInput): Protoc
     reason: "Specification decision changed layer " + parsed.data.layer + "." });
   if (!evidence.ok) return evidence;
   const progress = await prepareVersionProgress({ project: parsed.data.project, version, before: current.data,
-    working: proposal.data.after, layer: parsed.data.layer, expectedPhase: state.data.phase,
+    working: proposal.data.after, layer: parsed.data.layer, expectedPhase: state.phase,
     nextPhase: phaseForCreating(parsed.data.layer), commit: "none" });
   if (!progress.ok) return progress;
-  const lifecycle: LayerLifecycleState = { ...capture.data.state, epochs: { ...capture.data.state.epochs },
-    originalRequest: capture.data.state.originalRequest ?? { text: parsed.data.request,
-      fingerprint: requestTextFingerprint(parsed.data.request) } };
-  if (proposal.data.after.semantic.revision !== current.data.semantic.revision) lifecycle.epochs[parsed.data.layer] += 1;
-  const lifecycleWrite = proposeLifecycleState(parsed.data.project, capture.data, lifecycle);
+  let lifecycleWrite: Protocol.Result<Foundation.WriteSet>;
+  let workingState: LayerWorkingState | null = null;
+  let legacyState: LayerLifecycleState | null = null;
+  const sourceWrites: Foundation.WriteSet[] = [];
+  if (context.working !== null) {
+    const pending = advanceCurrentPending({ state: context.working.state, before: current.data.semantic, after: proposal.data.after.semantic,
+      changes: parsed.data.changes, scope, report: proposal.data.report,
+      impact: analysis.data.impact, excluded: analysis.data.excluded });
+    if (!pending.ok) return pending;
+    workingState = workingAfterSnapshot(context.working.state, proposal.data.after);
+    workingState.originalRequest ??= { text: parsed.data.request, fingerprint: requestTextFingerprint(parsed.data.request) };
+    workingState.pending = pending.data;
+    workingState.acceptedFiles = workingState.acceptedFiles.filter((entry) => entry.file !== scope.file);
+    if (proposal.data.after.semantic.documents.some((document) => document.file === scope.file)) {
+      const accepted = acceptedSourceSnapshot(proposal.data.after.semantic, bundle.data, scope.file, parsed.data.changes);
+      if (!accepted.ok) return accepted;
+      const prepared = await prepareLayerSource({ project: parsed.data.project, version, snapshot: accepted.data });
+      if (!prepared.ok) return prepared;
+      sourceWrites.push(prepared.data.writes);
+      workingState.acceptedFiles.push({ file: scope.file, layer: parsed.data.layer, batchId: batch.id,
+        designFingerprint: fileDesignFingerprint(proposal.data.after.semantic, scope.file), source: prepared.data.source });
+      workingState.acceptedFiles.sort((left, right) => compareLifecycleText(left.file, right.file));
+    }
+    if (proposal.data.after.semantic.revision !== current.data.semantic.revision) workingState.epochs[parsed.data.layer] += 1;
+    lifecycleWrite = planLayerWorkingState({ project: parsed.data.project, capture: context.working, state: workingState });
+  } else {
+    if (context.lifecycle === null) return lifecycleFailure("SOURCE_MISSING", "Current layer lifecycle is unavailable");
+    legacyState = { ...context.lifecycle.state, epochs: { ...capture.data.epochs },
+      originalRequest: capture.data.originalRequest ?? { text: parsed.data.request, fingerprint: requestTextFingerprint(parsed.data.request) } };
+    if (proposal.data.after.semantic.revision !== current.data.semantic.revision) legacyState.epochs[parsed.data.layer] += 1;
+    lifecycleWrite = proposeLifecycleState(parsed.data.project, context.lifecycle, legacyState);
+  }
   if (!lifecycleWrite.ok) return lifecycleWrite;
   const result: Applied = { mode: "applied", version, revision: proposal.data.after.revision,
     changed: [...proposal.data.touched],
     retained: sortedUniqueStrings(parsed.data.changes.decisions.filter((decision) => decision.action === "keep").map((decision) => decision.id)),
     pending: pendingIssues(proposal.data.report, analysis.data.impact, analysis.data.excluded) };
-  return commitLayerWrites([proposal.data.writes, progress.data.writes, ...evidence.data.writes, lifecycleWrite.data], result);
+  const committed = await commitLayerWrites([proposal.data.writes, progress.data.writes, ...evidence.data.writes, ...sourceWrites, lifecycleWrite.data], result);
+  if (committed.ok) {
+    context.current = proposal.data.after;
+    context.header = { ...context.header, phase: progress.data.phase, revision: proposal.data.after.revision };
+    const stateChange = lifecycleWrite.data.changes.find((change) => change.path === lifecyclePath(version));
+    if (workingState !== null && context.working !== null) context.working = { state: workingState,
+      before: stateChange?.action === "write" ? new Uint8Array(stateChange.bytes) : context.working.before };
+    if (legacyState !== null && context.lifecycle !== null) context.lifecycle = { ...context.lifecycle, state: legacyState,
+      before: stateChange?.action === "write" ? { state: "loaded", sha256: sha256Bytes(stateChange.bytes) } : context.lifecycle.before };
+  }
+  return committed;
 }
 
 
 export async function confirmLayer(input: ConfirmLayerInput): Protocol.AsyncResult<LayerConfirmation> {
   const parsed = parseConfirmInput(input);
   if (!parsed.ok) return parsed;
-  const state = await readVersionSnapshot({ project: parsed.data.project });
-  if (!state.ok) return state;
-  const version = state.data.version;
-  if (state.data.phase !== phaseForCreating(parsed.data.layer))
+  const context = await readLayerCommandContext({ project: parsed.data.project });
+  if (!context.ok) return context;
+  const state = context.data.header;
+  const version = state.version;
+  if (state.phase !== phaseForCreating(parsed.data.layer))
     return lifecycleFailure("PHASE_NOT_OPEN", "Layer confirmation requires its open creating phase");
-  const current = await readMutationSnapshot({ project: parsed.data.project, version: { kind: "version", id: version } });
-  if (!current.ok) return current;
+  const current = { data: context.data.current };
   const profile = requireNewProfile(current.data);
   if (!profile.ok) return profile;
-  const capture = await readLifecycleCapture(parsed.data.project, version);
+  const capture = commandLifecycle(context.data);
   if (!capture.ok) return capture;
-  if (capture.data.state.originalRequest === null) return lifecycleFailure("SOURCE_MISSING", "Layer confirmation requires the original PRD request");
+  if (capture.data.originalRequest === null) return lifecycleFailure("SOURCE_MISSING", "Layer confirmation requires the original PRD request");
   if (parsed.data.layer === "tdd") {
     const closure = checkMigrationArtifactClosure({ snapshot: current.data.semantic, stage: "tdd", evidence: "design" });
     if (!closure.ok) return closure;
-    const history = await readLayerHistory(current.data, capture.data.state);
-    if (!history.ok) return history;
-    const analysis = checkUnownedArtifactAnalysis(current.data, history.data);
+    let analysis: Protocol.Result<null>;
+    if (context.data.working !== null) analysis = await checkAcceptedArtifactAnalysis(current.data, context.data.working.state);
+    else {
+      if (context.data.lifecycle === null) return lifecycleFailure("SOURCE_MISSING", "Current layer lifecycle is unavailable");
+      const history = await readLayerHistory(current.data, context.data.lifecycle.state);
+      if (!history.ok) return history;
+      analysis = checkUnownedArtifactAnalysis(current.data, history.data);
+    }
     if (!analysis.ok) return analysis;
   }
   const governance = await evaluateLayerGovernance({ project: parsed.data.project, version, stage: parsed.data.layer,
@@ -3668,8 +4066,8 @@ export async function confirmLayer(input: ConfirmLayerInput): Protocol.AsyncResu
   const review = await prepareInterfaceReview({ project: parsed.data.project, version, snapshot: current.data.semantic,
     layer: parsed.data.layer, ...(parsed.data.review === undefined ? {} : { submission: parsed.data.review }), recordedAt });
   if (!review.ok) return review;
-  const changeId = semanticChangeId("layer-confirm", { version, instanceId: capture.data.state.instanceId,
-    layer: parsed.data.layer, epoch: capture.data.state.epochs[parsed.data.layer], revision: current.data.revision });
+  const changeId = semanticChangeId("layer-confirm", { version, instanceId: capture.data.instanceId,
+    layer: parsed.data.layer, epoch: capture.data.epochs[parsed.data.layer], revision: current.data.revision });
   const reuse = parsed.data.layer === "tdd"
     ? await planArtifactReuses({ snapshot: current.data.semantic, mutationId: changeId, recordedAt })
     : lifecycleSuccess<PreparedArtifactReuses | null>(null);
@@ -3680,11 +4078,18 @@ export async function confirmLayer(input: ConfirmLayerInput): Protocol.AsyncResu
       reportFingerprint: governance.data.fingerprint });
   if (!reuseState.ok) return reuseState;
   const progress = await prepareVersionProgress({ project: parsed.data.project, version, before: current.data,
-    working: reuseState.data.after, layer: parsed.data.layer, expectedPhase: state.data.phase,
+    working: reuseState.data.after, layer: parsed.data.layer, expectedPhase: state.phase,
     nextPhase: phaseForConfirm(parsed.data.layer), commit: "pending" });
   if (!progress.ok) return progress;
+  const stateWrites: Foundation.WriteSet[] = [];
+  if (context.data.working !== null && reuseState.data.after.revision !== current.data.revision) {
+    const next = workingAfterSnapshot(context.data.working.state, reuseState.data.after);
+    const write = planLayerWorkingState({ project: parsed.data.project, capture: context.data.working, state: next });
+    if (!write.ok) return write;
+    stateWrites.push(write.data);
+  }
   return commitLayerWrites([reuseState.data.writes, ...(reuse.data === null ? [] : [reuse.data.writes]),
-    review.data.writes, progress.data.writes], {
+    review.data.writes, progress.data.writes, ...stateWrites], {
       version, layer: parsed.data.layer, phase: progress.data.phase, revision: reuseState.data.after.revision,
       confirmedChunks: [...progress.data.committed],
       ...(review.data.status === undefined ? {} : { interfaceReview: review.data.status }),
@@ -3695,26 +4100,26 @@ export async function confirmLayer(input: ConfirmLayerInput): Protocol.AsyncResu
 export async function reopenLayer(input: ReopenLayerInput): Protocol.AsyncResult<LayerReopened> {
   const parsed = parseReopenInput(input);
   if (!parsed.ok) return parsed;
-  const state = await readVersionSnapshot({ project: parsed.data.project });
-  if (!state.ok) return state;
-  const version = state.data.version;
+  const context = await readLayerCommandContext({ project: parsed.data.project });
+  if (!context.ok) return context;
+  const state = context.data.header;
+  const version = state.version;
   const phases: Protocol.Phase[] = ["empty", "prd-creating", "prd-confirm", "fsd-creating", "fsd-confirm",
     "tdd-creating", "tdd-confirm", "version-confirmed", "merged"];
-  if (state.data.phase === "merged" || phases.indexOf(state.data.phase) < phases.indexOf(phaseForConfirm(parsed.data.layer)))
+  if (state.phase === "merged" || phases.indexOf(state.phase) < phases.indexOf(phaseForConfirm(parsed.data.layer)))
     return lifecycleFailure("PHASE_NOT_OPEN", "Layer reopen requires a confirmed or later unmerged phase");
-  const current = await readMutationSnapshot({ project: parsed.data.project, version: { kind: "version", id: version } });
-  if (!current.ok) return current;
+  const current = { data: context.data.current };
   const profile = requireNewProfile(current.data);
   if (!profile.ok) return profile;
-  const capture = await readLifecycleCapture(parsed.data.project, version);
+  const capture = commandLifecycle(context.data);
   if (!capture.ok) return capture;
   let progress = await prepareVersionProgress({ project: parsed.data.project, version, before: current.data,
-    working: current.data, layer: parsed.data.layer, expectedPhase: state.data.phase,
+    working: current.data, layer: parsed.data.layer, expectedPhase: state.phase,
     nextPhase: phaseForCreating(parsed.data.layer), commit: "reopen" });
   if (!progress.ok) return progress;
   const invalidated = sortedUniqueStrings(progress.data.reopened);
-  const changeId = semanticChangeId("layer-reopen", { version, instanceId: capture.data.state.instanceId,
-    layer: parsed.data.layer, epoch: capture.data.state.epochs[parsed.data.layer], revision: current.data.revision });
+  const changeId = semanticChangeId("layer-reopen", { version, instanceId: capture.data.instanceId,
+    layer: parsed.data.layer, epoch: capture.data.epochs[parsed.data.layer], revision: current.data.revision });
   const evidence = await proposeEvidenceInvalidations({ project: parsed.data.project, version, mutationId: changeId,
     ids: invalidated, snapshots: [current.data.semantic], graphChanged: false,
     forceReviewIds: invalidated, reason: "Layer " + parsed.data.layer + " was reopened." });
@@ -3724,21 +4129,29 @@ export async function reopenLayer(input: ReopenLayerInput): Protocol.AsyncResult
   if (!reset.ok) return reset;
   if (reset.data.after.revision !== current.data.revision) {
     const updated = await prepareVersionProgress({ project: parsed.data.project, version, before: current.data,
-      working: reset.data.after, layer: parsed.data.layer, expectedPhase: state.data.phase,
+      working: reset.data.after, layer: parsed.data.layer, expectedPhase: state.phase,
       nextPhase: phaseForCreating(parsed.data.layer), commit: "reopen" });
     if (!updated.ok) return updated;
     if (!sameStringMembers(updated.data.reopened, progress.data.reopened))
       return lifecycleFailure("SOURCE_INVALID", "Reuse bookkeeping changed the actual layer reopen scope");
     progress = updated;
   }
-  const lifecycle: LayerLifecycleState = { ...capture.data.state, epochs: { ...capture.data.state.epochs } };
+  const epochs = { ...capture.data.epochs };
   const facts = [...current.data.semantic.chunks, ...(current.data.semantic.migration?.sourceChunks ?? []),
     ...current.data.semantic.retiring.flatMap((slice) => slice.chunks)];
   for (const layer of affectedLayers(parsed.data.layer)) {
     if (layer === parsed.data.layer || invalidated.some((id) => facts.some((chunk) => chunk.id === id && chunk.layer === layer)))
-      lifecycle.epochs[layer] += 1;
+      epochs[layer] += 1;
   }
-  const lifecycleWrite = proposeLifecycleState(parsed.data.project, capture.data, lifecycle);
+  let lifecycleWrite: Protocol.Result<Foundation.WriteSet>;
+  if (context.data.working !== null) {
+    const working = workingAfterSnapshot(context.data.working.state, reset.data.after);
+    working.epochs = epochs;
+    lifecycleWrite = planLayerWorkingState({ project: parsed.data.project, capture: context.data.working, state: working });
+  } else {
+    if (context.data.lifecycle === null) return lifecycleFailure("SOURCE_MISSING", "Current layer lifecycle is unavailable");
+    lifecycleWrite = proposeLifecycleState(parsed.data.project, context.data.lifecycle, { ...context.data.lifecycle.state, epochs });
+  }
   if (!lifecycleWrite.ok) return lifecycleWrite;
   return commitLayerWrites([reset.data.writes, progress.data.writes, ...evidence.data.writes, lifecycleWrite.data], {
     version, layer: parsed.data.layer, phase: progress.data.phase,

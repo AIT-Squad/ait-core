@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 
 import {
+  createSourceResolver,
   materializeSources,
-  resolveSources,
 } from "../context/sources.js";
 import type { Bundle as SourceBundle } from "../context/sources.js";
-import { readChunk } from "../doc-model/chunk-parser.js";
+import { createChunkReader } from "../doc-model/chunk-parser.js";
 import {
   hashSnapshot,
   SpecsSnapshotSchema,
@@ -1112,12 +1112,11 @@ export function buildInterfaceReviewContext(input: {
     .sort((left, right) => compareText(left.id, right.id));
   const interfaces = new Map<Protocol.ChunkId, Specs.InterfaceText>();
   const nonEmptyFiles = new Set<Protocol.SpecFile>();
+  let chunkReader: ReturnType<typeof createChunkReader> | undefined;
   for (const chunk of fsdChunks) {
-    const projected = readChunk({
-      snapshot: snapshot.data,
-      chunk: chunk.id,
-      projection: "public-interface",
-    });
+    chunkReader ??= createChunkReader({ snapshot: snapshot.data });
+    if (!chunkReader.ok) return chunkReader;
+    const projected = chunkReader.data.read(chunk.id, "public-interface");
     if (!projected.ok) return projected;
     if (projected.data.state === "missing") {
       return failure("INTERFACE_MISSING", `FSD chunk ${chunk.id} has no public-interface section.`, [
@@ -1158,9 +1157,11 @@ export function buildInterfaceReviewContext(input: {
   const bundleByFile = new Map<Protocol.SpecFile, {
     reviewSourceFingerprint: Protocol.Sha256;
   }>();
+  let sourceResolver: ReturnType<typeof createSourceResolver> | undefined;
   for (const file of [...nonEmptyFiles].sort(compareText)) {
-    const resolved = resolveSources({
-      current: snapshot.data,
+    sourceResolver ??= createSourceResolver({ current: snapshot.data });
+    if (!sourceResolver.ok) return sourceResolver;
+    const resolved = sourceResolver.data.resolve({
       profile: "interface-review",
       target: file,
     });

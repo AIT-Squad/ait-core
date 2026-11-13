@@ -9,13 +9,15 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   materializeSources,
+  createSourceResolver,
   resolveSources,
 } from "../src/context/sources.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import * as chunkReaders from "../src/doc-model/chunk-parser.js";
 import {
   hashMutation,
   hashSnapshot,
@@ -1518,6 +1520,250 @@ describe("quality_context_tests | test-artifact-quality", () => {
     expect(rejected.code).toBe("SOURCE_INVALID");
     expect(rejected.details?.effect).toBe("none");
     expect(JSON.stringify(fixture.snapshot)).toBe(validBytes);
+  });
+});
+
+describe("unit_source_resolver | same invocation reuse", () => {
+  it("reuses source indexes and chunk readers while retaining exact old/current PRD, target, ancestor and provider contracts", () => {
+    const withSharedType = (fixture: RichSnapshotFixture): RichSnapshotFixture => {
+      const snapshot = clone(fixture.snapshot), document = snapshot.documents.find((entry) => entry.file === ROOT_FSD_FILE)!;
+      const rebuilt = fixtureDocument(document.file, document.version,
+        Buffer.from(document.content, "utf8").subarray(0, document.headerEndByte).toString("utf8"),
+        document.chunks.map((range) => {
+          const chunk = snapshot.chunks.find((entry) => entry.id === range.id)!;
+          return { id: chunk.id, layer: chunk.layer, containingChunk: chunk.containingChunk, role: chunk.role,
+            raw: chunk.id === SHARED ? `${chunk.content}SHARED_PROVIDER_INPUT_DECLARATION\nexport interface ProviderInput { value: string }\n` : chunk.content };
+        }));
+      snapshot.documents = snapshot.documents.map((entry) => entry.file === document.file ? rebuilt.document : entry);
+      snapshot.chunks = snapshot.chunks.filter((chunk) => chunk.file !== document.file).concat(rebuilt.chunks);
+      snapshot.interfaceExports.push({ boundary: PROVIDER, symbol: "ProviderInput", definition: SHARED, implementation: PRIVATE_ENGINE,
+        contractSha256: sha256(fixture.providerInterface) });
+      snapshot.dependencyUses = snapshot.dependencyUses.map((use) => use.boundaryConsumer === CONSUMER && use.boundaryProvider === PROVIDER
+        ? { ...use, symbols: [...use.symbols, "ProviderInput"].sort() } : use);
+      return { ...fixture, snapshot: rehashSnapshot(snapshot) };
+    };
+    const before = withSharedType(makeRichSnapshot(defaultProject(), { providerVariant: "old" }));
+    const current = withSharedType(makeRichSnapshot(defaultProject(), { providerVariant: "new", consumerEvolution: true }));
+    const original = JSON.stringify([before, current]);
+    type Request = Omit<Parameters<typeof resolveSources>[0], "current" | "before">;
+    const requests: Request[] = [
+      { profile: "design-discussion", target: CONSUMER_TDD_FILE,
+        scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: CONSUMER } },
+      { profile: "generation", target: SHARED_TDD_FILE },
+      { profile: "interface-review", target: ROOT_FSD_FILE },
+      { profile: "generation", target: MODULE_TEST_TDD_FILE },
+    ];
+    const expected = requests.map((request) => expectOk(resolveSources({ current: current.snapshot, before: before.snapshot, ...request }),
+      "independent exact source selection"));
+    const resolver = expectOk(createSourceResolver({ current: current.snapshot, before: before.snapshot }), "same-invocation resolver");
+    const reader = vi.spyOn(chunkReaders, "createChunkReader");
+    const parse = vi.spyOn(chunkReaders, "parseSpecDocument");
+    try {
+      const actual = requests.map((request) => expectOk(resolver.resolve(request), "resolve through ordinary shared indexes"));
+      expect(actual).toEqual(expected);
+      const discussion = actual[0]!;
+      for (const [view, fixture] of [["before", before], ["current", current]] as const) {
+        const prd = discussion.items.find((item) => item.view === view && item.source.file === PRD_FILE && item.projection === "document")!;
+        expect(prd.text).toBe(fixture.prdContent);
+        expect(prd.source.sha256).toBe(sha256(fixture.prdContent));
+        expect(prd.coveredChunks.map((source) => source.chunk).sort()).toEqual([PRD_ROOT, ...REQUIREMENTS].sort());
+        expect(prd.text).toContain("\r\n");
+        const target = discussion.items.find((item) => item.view === view && item.source.file === CONSUMER_TDD_FILE && item.projection === "document")!;
+        expect(target.text).toBe(fixture.snapshot.documents.find((document) => document.file === CONSUMER_TDD_FILE)!.content);
+        const ancestor = discussion.items.find((item) => item.view === view && item.source.chunk === CONSUMER && item.projection === "content")!;
+        expect(ancestor.text).toBe(fixture.snapshot.chunks.find((chunk) => chunk.id === CONSUMER)!.content);
+        const provider = discussion.items.find((item) => item.view === view && item.source.chunk === PROVIDER && item.projection === "public-interface")!;
+        expect(provider.text).toBe(fixture.providerInterface);
+        expect(provider.roles).toEqual(expect.arrayContaining(["dependency", "type"]));
+        const type = discussion.items.find((item) => item.view === view && item.source.chunk === SHARED && item.projection === "content")!;
+        expect(type.text).toBe(fixture.snapshot.chunks.find((chunk) => chunk.id === SHARED)!.content);
+        expect(type.roles).toContain("type"); expect(type.text).toContain("SHARED_PROVIDER_INPUT_DECLARATION");
+        expect(type.text).toContain("export interface ProviderInput { value: string }");
+      }
+      expect(actual[1]!.items.find((item) => item.view === "current" && item.source.file === SHARED_TDD_FILE && item.projection === "document")?.origins)
+        .toEqual([PRD_ROOT, REQUIREMENTS[4], REQUIREMENTS[5]].sort());
+      expect(actual[1]!.items.some((item) => item.source.file === CONSUMER_TDD_FILE)).toBe(false);
+      const parsed = new Map<string, number>();
+      for (const [input] of parse.mock.calls) {
+        const key = `${input.file}\0${sha256(input.content)}`;
+        parsed.set(key, (parsed.get(key) ?? 0) + 1);
+      }
+      const selectedViews = new Set(expected.flatMap((bundle) => bundle.items.map((item) => `${item.view}\0${item.source.file}`)));
+      const expectedParses = new Map<string, number>();
+      for (const selected of selectedViews) {
+        const [view, file] = selected.split("\0");
+        const document = (view === "before" ? before : current).snapshot.documents.find((entry) => entry.file === file)!;
+        const key = `${document.file}\0${document.sha256}`;
+        expectedParses.set(key, (expectedParses.get(key) ?? 0) + 1);
+      }
+      expect(parsed).toEqual(expectedParses);
+      expect(reader).toHaveBeenCalledTimes(2);
+      const calls = { parses: parse.mock.calls.length, readers: reader.mock.calls.length };
+      expect(expectOk(resolver.resolve(requests[0]!), "repeat full consumer discussion")).toEqual(expected[0]);
+      expect(parse.mock.calls).toHaveLength(calls.parses);
+      expect(reader.mock.calls).toHaveLength(calls.readers);
+      for (const bundle of actual) {
+        const text = expectOk(materializeSources({ bundle }), "materialize complete reused sources");
+        expect(text.bytes).toBe(Buffer.byteLength(text.content, "utf8")); expect(text.sha256).toBe(sha256(text.content));
+      }
+      expect(JSON.stringify([before, current])).toBe(original);
+    } finally { reader.mockRestore(); parse.mockRestore(); }
+  });
+
+  it("returns independent ordinary result arrays and records without contaminating later selections", () => {
+    const snapshot = makeRichSnapshot().snapshot, original = JSON.stringify(snapshot);
+    const input = { profile: "design-discussion" as const, target: CONSUMER_TDD_FILE,
+      scope: { kind: "tdd" as const, file: CONSUMER_TDD_FILE, parent: CONSUMER } };
+    const expected = expectOk(resolveSources({ current: snapshot, ...input }), "independent consumer result");
+    const resolver = expectOk(createSourceResolver({ current: snapshot }), "isolated reusable resolver");
+    const first = expectOk(resolver.resolve(input), "first mutable result");
+    const prd = first.items.find((item) => item.source.file === PRD_FILE && item.projection === "document")!;
+    prd.origins.push("[PRD]-caller_only"); prd.roles.push("test");
+    prd.coveredChunks[0]!.sha256 = ZERO_SHA256;
+    if (prd.coveredChunks[0]!.version.kind === "version") prd.coveredChunks[0]!.version.id = "v99.0";
+    prd.coveredChunks.reverse(); prd.text = "caller-edited result text";
+    const provider = first.items.find((item) => item.source.chunk === PROVIDER && item.projection === "public-interface")!;
+    provider.source.sha256 = ZERO_SHA256; provider.roles.splice(0);
+    first.edges[0]!.edge.dst = "[FSD]-caller_only";
+    first.items.reverse(); first.edges.reverse();
+    const second = expectOk(resolver.resolve(input), "fresh consumer result after ordinary caller edits");
+    expect(second).toEqual(expected);
+    const shared = expectOk(resolver.resolve({ profile: "generation", target: SHARED_TDD_FILE }), "another independent selection");
+    expect(shared).toEqual(expectOk(resolveSources({ current: snapshot, profile: "generation", target: SHARED_TDD_FILE }), "standalone shared selection"));
+    expect(shared.items.some((item) => item.source.file === CONSUMER_TDD_FILE)).toBe(false);
+    expect(JSON.stringify(snapshot)).toBe(original);
+  });
+
+  it("keeps independent ChunkReader results and gives fresh invocations actual new or invalid source bytes", () => {
+    const fixture = makeRichSnapshot(), original = JSON.stringify(fixture.snapshot);
+    const resolver = expectOk(createSourceResolver({ current: fixture.snapshot }), "capture current invocation once");
+    const request = { profile: "generation" as const, target: CONSUMER_TDD_FILE };
+    const expected = expectOk(resolver.resolve(request), "original immutable invocation");
+    const reader = expectOk(chunkReaders.createChunkReader({ snapshot: fixture.snapshot }), "one ordinary chunk reader");
+    const full = expectOk(reader.read(CONSUMER, "full"), "complete ancestor from reader");
+    const contract = expectOk(reader.read(PROVIDER, "public-interface"), "provider interface from reader");
+    expect(full.content).toBe(fixture.snapshot.chunks.find((chunk) => chunk.id === CONSUMER)!.content);
+    expect(contract.state).toBe("present");
+    full.source.sha256 = ZERO_SHA256; if (full.source.version.kind === "version") full.source.version.id = "v99.0";
+    contract.source.sha256 = ZERO_SHA256; if (contract.state === "present") contract.content = "caller-modified contract";
+    expect(expectOk(reader.read(CONSUMER, "full"), "reread full ancestor").source)
+      .toEqual(fixture.snapshot.chunks.find((chunk) => chunk.id === CONSUMER)!.source);
+    const repeated = expectOk(reader.read(PROVIDER, "public-interface"), "reread provider contract");
+    expect(repeated.state === "present" ? repeated.content : null).toBe(fixture.providerInterface);
+    expect(repeated.source.sha256).toBe(fixture.snapshot.chunks.find((chunk) => chunk.id === PROVIDER)!.source.sha256);
+    expect(JSON.stringify(fixture.snapshot)).toBe(original);
+    // Ordinary capture copies this invocation's input; a later factory must
+    // validate its own real source instead of trusting that prior capture.
+    fixture.snapshot.chunks.find((chunk) => chunk.id === CONSUMER)!.content += "invalid uncaptured bytes";
+    expect(expectOk(resolver.resolve(request), "old invocation keeps its original copied input")).toEqual(expected);
+    expect(expectFailure(createSourceResolver({ current: fixture.snapshot }), "new invocation rejects changed invalid source").code).toBe("SOURCE_INVALID");
+    const changed = makeRichSnapshot(defaultProject(), { providerVariant: "new", consumerEvolution: true });
+    const fresh = expectOk(createSourceResolver({ current: changed.snapshot }), "fresh legitimate current invocation");
+    const bundle = expectOk(fresh.resolve(request), "new invocation sees actual accepted source changes");
+    expect(bundle.fingerprint).not.toBe(expected.fingerprint);
+    expect(bundle.items.find((item) => item.source.chunk === PROVIDER && item.projection === "public-interface")!.text).toBe(changed.providerInterface);
+    expect(bundle.items.find((item) => item.source.file === CONSUMER_TDD_FILE && item.projection === "document")!.text)
+      .toBe(changed.snapshot.documents.find((document) => document.file === CONSUMER_TDD_FILE)!.content);
+    expect(expectOk(resolver.resolve(request), "new factories do not replace another invocation")).toEqual(expected);
+  });
+
+  it("keeps selected source errors observable without poisoning a different target or accepting a later invalid snapshot", () => {
+    const fixture = makeRichSnapshot(), damaged = clone(fixture.snapshot);
+    damaged.interfaceExports.find((entry) => entry.boundary === PROVIDER)!.contractSha256 = ZERO_SHA256;
+    const current = rehashSnapshot(damaged), original = JSON.stringify(current);
+    const resolver = expectOk(createSourceResolver({ current }), "capture ordinary bad provider contract facts");
+    const consumer = { profile: "generation" as const, target: CONSUMER_TDD_FILE };
+    const expectedFailure = expectFailure(resolveSources({ current, ...consumer }), "standalone invalid provider source");
+    expect(expectedFailure.code).toBe("SOURCE_INVALID");
+    expect(resolver.resolve(consumer)).toEqual(expectedFailure);
+    const editedFailure = expectFailure(resolver.resolve(consumer), "ordinary caller-owned source failure");
+    expect(editedFailure.details?.issues.length).toBeGreaterThan(0);
+    editedFailure.error = "caller-edited failure";
+    editedFailure.details!.issues[0]!.message = "caller-edited issue";
+    editedFailure.details!.issues.splice(0);
+    expect(resolver.resolve(consumer)).toEqual(expectedFailure);
+    expect(expectOk(resolver.resolve({ profile: "generation", target: SHARED_TDD_FILE }), "unrelated valid target after contract failure"))
+      .toEqual(expectOk(resolveSources({ current, profile: "generation", target: SHARED_TDD_FILE }), "independent unrelated target"));
+    expect(resolver.resolve(consumer)).toEqual(expectedFailure);
+    expect(expectFailure(resolver.resolve({ profile: "generation", target: "tdd/[TDD]-missing.md" }), "actual missing target").code).toBe("SOURCE_MISSING");
+    expect(JSON.stringify(current)).toBe(original);
+    const wrongRange = clone(fixture.snapshot);
+    wrongRange.documents.find((document) => document.file === CONSUMER_TDD_FILE)!.chunks[0]!.sha256 = ZERO_SHA256;
+    const rejected = createSourceResolver({ current: wrongRange });
+    expect(rejected).toEqual(resolveSources({ current: wrongRange, ...consumer }));
+    expect(expectFailure(rejected, "factory validates exact original ranges").code).toBe("SOURCE_INVALID");
+  });
+
+  it.each(["diamond", "chain"] as const)("retains the complete %s source graph across repeated selections without path-shaped evidence or a depth cutoff", (mode) => {
+    const { snapshot, last } = makeGraphScaleSnapshot({ mode, count: 256 });
+    const file = "fsd/[FSD]-scale.md", prdFile = "prd/[PRD]-scale.md", original = JSON.stringify(snapshot);
+    const request = { profile: "design-discussion" as const, target: file, scope: { kind: "fsd" as const, file, parent: "[PRD]-scale" } };
+    const expected = expectOk(resolveSources({ current: snapshot, before: snapshot, ...request }), "independent full scale source selection");
+    const resolver = expectOk(createSourceResolver({ current: snapshot, before: snapshot }), "capture scale snapshot without paths");
+    const first = expectOk(resolver.resolve(request), "resolve complete scale discussion");
+    expect(first).toEqual(expected);
+    for (const view of ["before", "current"] as const) {
+      for (const selected of [file, prdFile]) {
+        const document = snapshot.documents.find((entry) => entry.file === selected)!;
+        const item = first.items.find((entry) => entry.view === view && entry.source.file === selected && entry.projection === "document")!;
+        expect(item.text).toBe(document.content);
+        expect(item.source.sha256).toBe(document.sha256);
+        expect(item.coveredChunks.map((source) => source.chunk).sort()).toEqual(document.chunks.map((range) => range.id).sort());
+      }
+      expect(sortEdges(first.edges.filter((entry) => entry.view === view).map((entry) => entry.edge))).toEqual(snapshot.edges);
+    }
+    const fsd = first.items.find((item) => item.view === "current" && item.source.file === file && item.projection === "document")!;
+    expect(fsd.coveredChunks.map((source) => source.chunk)).toContain(last);
+    expect(new Set(first.edges.map((entry) => `${entry.view}\0${entry.edge.src}\0${entry.edge.rel}\0${entry.edge.dst}`)).size).toBe(first.edges.length);
+    const interfaces = expectOk(resolver.resolve({ profile: "interface-review", target: file }), "switch projection on the same deep graph");
+    expect(interfaces.items.some((item) => item.source.chunk === last && item.projection === "public-interface")).toBe(true);
+    expect(expectOk(resolver.resolve(request), "return to complete original scale selection")).toEqual(expected);
+    for (const bundle of [first, interfaces]) {
+      const material = expectOk(materializeSources({ bundle }), "complete source serialization without routes");
+      expect(material.sha256).toBe(sha256(material.content)); expect(material.bytes).toBe(Buffer.byteLength(material.content, "utf8"));
+      expect(JSON.stringify(bundle)).not.toContain('"paths"'); expect(JSON.stringify(bundle)).not.toContain('"via"');
+    }
+    expect(JSON.stringify(snapshot)).toBe(original);
+  });
+
+  it("keeps shared original provenance and selected retiring material separate from later ordinary target selections", () => {
+    const shared = makePrdIsolationSnapshot(); shared.edges.push({ src: ISOLATION_B, dst: `${FSD_ROOT}:a`, rel: "derives" });
+    const isolated = continuationIsolation(continuationMutation(rehashSnapshot(shared))), current = isolated.proposal.after.semantic;
+    const source = continuationOrigin(current), original = JSON.stringify(isolated);
+    const resolver = expectOk(createSourceResolver({ current, before: isolated.before.semantic }), "one current/original resolver");
+    const originRequest = { profile: "design-discussion" as const, target: source.origin.file,
+      scope: { kind: "tdd" as const, file: source.origin.file, parent: CONT_A_PARENT, originId: source.origin.id } };
+    const expected = expectOk(resolveSources({ current, before: isolated.before.semantic, ...originRequest }), "independent complete original selection");
+    const first = expectOk(resolver.resolve(originRequest), "shared original selection");
+    expect(first).toEqual(expected); expect(first.pendingOrigins).toEqual([source.origin]);
+    const target = first.items.find((item) => item.source.file === source.origin.file && item.projection === "document")!;
+    expect(target.text).toBe(source.document.content);
+    expect(target.origins).toEqual(expect.arrayContaining([ISOLATION_A, ISOLATION_B]));
+    expect(first.items.filter((item) => item.source.file === source.origin.file && item.projection === "document")).toHaveLength(1);
+    for (const view of ["before", "current"] as const) {
+      const prd = first.items.find((item) => item.view === view && item.source.file === PRD_FILE && item.projection === "document")!;
+      expect(prd.text).toBe((view === "before" ? isolated.before.semantic : current).documents.find((document) => document.file === PRD_FILE)!.content);
+    }
+    const ordinary = { profile: "generation" as const, target: "tdd/[TDD]-isolated_b.md" };
+    const unrelated = expectOk(resolver.resolve(ordinary), "ordinary live B after original A selection");
+    expect(unrelated).toEqual(expectOk(resolveSources({ current, before: isolated.before.semantic, ...ordinary }), "independent live B selection"));
+    expect(unrelated).not.toHaveProperty("pendingOrigins"); expect(unrelated).not.toHaveProperty("retirementSource");
+    expect(unrelated.items.every((item) => item.continuation === undefined)).toBe(true);
+    target.origins.splice(0); target.coveredChunks.reverse(); first.pendingOrigins![0]!.isolation.providerRoots.push("[FSD]-caller_only");
+    first.items.splice(0); first.edges.splice(0);
+    expect(expectOk(resolver.resolve(originRequest), "fresh original metadata after caller array edits")).toEqual(expected);
+    const selected = applyContinuation(isolated.proposal.after, "delete").proposal.after.semantic;
+    const before = expectOk(resolveRetiringBeforeSnapshot({ snapshot: selected, tdd: source.origin.file }), "exact selected retiring before");
+    const retirement = expectOk(createSourceResolver({ current: selected, before }), "separate selected-retirement invocation");
+    const deleteRequest = { profile: "generation" as const, target: source.origin.file, artifactAction: "delete" as const };
+    const deleted = expectOk(retirement.resolve(deleteRequest), "selected retiring source from reused interface");
+    expect(deleted).toEqual(expectOk(resolveSources({ current: selected, before, ...deleteRequest }), "independent selected retiring source"));
+    expect(deleted.retirementSource?.originId).toBe(source.origin.id);
+    expect(deleted.items.find((item) => item.source.file === source.origin.file && item.projection === "document")?.text).toBe(source.document.content);
+    const later = expectOk(retirement.resolve(ordinary), "ordinary live target after selected delete source");
+    expect(later).not.toHaveProperty("retirementSource"); expect(later).not.toHaveProperty("pendingOrigins");
+    expect(later.items.some((item) => item.source.file === source.origin.file)).toBe(false);
+    expect(JSON.stringify(isolated)).toBe(original);
   });
 });
 

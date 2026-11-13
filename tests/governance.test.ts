@@ -55,7 +55,7 @@ import {
   type Discussion,
   type SpecScope,
 } from "../src/new-model/model-manager.js";
-import { readVersionSnapshot } from "../src/versioning/version-manager.js";
+import { readLayerSource, readVersionSnapshot, type LayerWorkingState } from "../src/versioning/version-manager.js";
 
 const PRD = "[PRD]-governance-fixture";
 const FSD = "[FSD]-governance-fixture";
@@ -1913,13 +1913,25 @@ describe("governance_current_impact_obligations", () => {
 
   it("C21-02 reads the genuine pre-apply source without inventing change history", { timeout: 30_000 }, async () => {
     const fixture = await governanceFlowOpen();
-    const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
-    expect((await governanceFlowSnapshot(fixture)).history).toBeNull();
-    expect(JSON.parse(fs.readFileSync(ledgerPath, "utf8"))).toMatchObject({
-      schema: "ait-layer-lifecycle/2", version: fixture.version,
-      originalRequest: null, epochs: { prd: 0, fsd: 0, tdd: 0 },
-    });
     const before = treeSnapshot(fixture.project.cwd);
+    const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
+    const current = await governanceFlowSnapshot(fixture);
+    expect(current.history).toBeNull();
+    const ledger = JSON.parse(fs.readFileSync(ledgerPath, "utf8")) as LayerWorkingState;
+    expect(ledger).toMatchObject({
+      schema: "ait-layer-current/1", version: fixture.version,
+      originalRequest: null, epochs: { prd: 0, fsd: 0, tdd: 0 },
+      semanticRevision: current.semantic.revision,
+      historyLength: 0, historyHead: null, pending: [], acceptedFiles: [],
+    });
+    expect(ledger.base).toEqual({
+      path: `project-docs/.meta/spec-lifecycle/${fixture.version}.base.json`,
+      sha256: expect.stringMatching(/^[0-9a-f]{64}$/), revision: current.revision,
+    });
+    expect(governanceE2Sha256(fs.readFileSync(governanceE2TargetPath(fixture, ledger.base.path)))).toBe(ledger.base.sha256);
+    expect(governanceE2Data(await readLayerSource({
+      project: fixture.project, version: fixture.version, source: ledger.base,
+    }), "read genuine fixed opening source")).toEqual(current.semantic);
     expect(governanceE2Data(await readPendingLayerImpacts({
       project: fixture.project, version: fixture.version,
     }), "read genuine first-apply impact obligations")).toEqual([]);

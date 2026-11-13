@@ -8,8 +8,9 @@ import {
 } from "../doc-model/schemas.js";
 import type { Specs } from "../doc-model/schemas.js";
 import {
+  createChunkReader,
   parseSpecDocument,
-  readChunk,
+  type ChunkReader,
 } from "../doc-model/chunk-parser.js";
 import type { Scope } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
@@ -30,6 +31,11 @@ export interface ResolveInput {
   scope?: Scope extends infer T ? T extends { kind: "prd" } ? T : T & { originId?: string } : never;
   artifactAction?: "write" | "delete";
   includeChunks?: Protocol.ChunkId[];
+}
+
+/** Package-internal reuse during one synchronous context assembly. */
+export interface SourceResolver {
+  resolve(input: Omit<ResolveInput, "current" | "before">): Protocol.Result<Bundle>;
 }
 
 export type SourceView = "before" | "current";
@@ -110,6 +116,18 @@ interface SnapshotIndex {
   coverage: Map<Protocol.ChunkId, Specs.TestCoverage>;
   parsedDocuments: Map<Protocol.SpecFile, Protocol.Result<Specs.ParsedSpecDocument>>;
   interfaces: Map<Protocol.ChunkId, Protocol.Result<Specs.InterfaceText>>;
+  chunkReader?: Protocol.Result<ChunkReader>;
+}
+
+interface SourceViews {
+  current: Specs.Snapshot;
+  before: Specs.Snapshot | null;
+}
+
+interface SourceIndexes {
+  current: SnapshotIndex;
+  before: SnapshotIndex | null;
+  migration: SnapshotIndex | null;
 }
 
 interface Closure {
@@ -575,13 +593,22 @@ function publicInterface(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.R
     index.interfaces.set(id, loaded);
     return loaded;
   }
-  const projected = readChunk({ snapshot: index.snapshot, chunk: id, projection: "public-interface" });
+  index.chunkReader ??= createChunkReader({ snapshot: index.snapshot });
+  if (!index.chunkReader.ok) {
+    index.interfaces.set(id, index.chunkReader);
+    return index.chunkReader;
+  }
+  const projected = index.chunkReader.data.read(id, "public-interface");
   index.interfaces.set(id, projected);
   return projected;
 }
 
 function sourceVersionKey(version: Protocol.VersionRef): string {
   return version.kind === "baseline" ? "baseline" : `version:${version.id}`;
+}
+
+function copySource(source: Protocol.Source): Protocol.Source {
+  return { ...source, version: { ...source.version } };
 }
 
 function itemKey(
@@ -747,14 +774,17 @@ class SourceCollector {
     const items = [...this.items.values()].map((item): Item => ({
       key: item.key,
       view: item.view,
-      source: item.source,
+      source: copySource(item.source),
       projection: item.projection,
-      coveredChunks: item.coveredChunks,
+      coveredChunks: item.coveredChunks.map(copySource),
       text: item.text,
       origins: sortedUnique(item.originSet),
       roles: ROLE_ORDER.filter((role) => item.roleSet.has(role)),
     })).sort((left, right) => compareText(left.key, right.key));
-    const edges = [...this.edges.values()].sort((left, right) => compareFields(
+    const edges = [...this.edges.values()].map(({ view, edge }) => ({
+      view,
+      edge: { ...edge },
+    })).sort((left, right) => compareFields(
       [left.view, left.edge.src, left.edge.rel, left.edge.dst],
       [right.view, right.edge.src, right.edge.rel, right.edge.dst],
     ));
@@ -1543,7 +1573,7 @@ function collectOriginSource(input: {
     items: complete.items.map((item) => ({ ...item, continuation,
       key: itemKey(item.view, item.source, item.projection, item.text, continuation) })),
     edges: complete.edges.map((item) => ({ ...item, continuation: { originId: input.source.origin.id,
-      sourceVersion: input.source.origin.sourceVersion, sourceRevision: input.source.origin.sourceRevision } })),
+      sourceVersion: { ...input.source.origin.sourceVersion }, sourceRevision: input.source.origin.sourceRevision } })),
   });
 }
 
@@ -1677,6 +1707,23 @@ function sameProject(left: Specs.Snapshot, right: Specs.Snapshot): boolean {
     && left.project.metaRoot === right.project.metaRoot;
 }
 
+function parseSourceViews(current: unknown, before: unknown): Protocol.Result<SourceViews> {
+  const currentSnapshot = parseSnapshot(current, "input.current");
+  if (!currentSnapshot.ok) return currentSnapshot;
+  const ownership = validateContinuationOwners(currentSnapshot.data);
+  if (!ownership.ok) return ownership;
+  const beforeSnapshot = before === undefined
+    ? success<Specs.Snapshot | null>(null)
+    : parseSnapshot(before, "input.before");
+  if (!beforeSnapshot.ok) return beforeSnapshot;
+  if (beforeSnapshot.data !== null && !sameProject(beforeSnapshot.data, currentSnapshot.data)) {
+    return failure("STALE_INPUT", "before and current snapshots belong to different projects.", {
+      field: "input.before.project",
+    });
+  }
+  return success({ current: currentSnapshot.data, before: beforeSnapshot.data });
+}
+
 function collectIncludeChunks(input: {
   index: SnapshotIndex;
   migration: SnapshotIndex | null;
@@ -1760,7 +1807,42 @@ function fingerprintBundle(input: {
   return sha256(canonical(input));
 }
 
+export function createSourceResolver(input: {
+  current: Specs.Snapshot;
+  before?: Specs.Snapshot;
+}): Protocol.Result<SourceResolver> {
+  const record = ownRecord(input, ["current"], ["before"]);
+  if (!record.ok) return record;
+  const views = parseSourceViews(record.data.current, record.data.before);
+  if (!views.ok) return views;
+  const current = buildIndex("current", views.data.current);
+  if (!current.ok) return current;
+  const migration = migrationSourceIndex(views.data.current);
+  if (!migration.ok) return migration;
+  const before = views.data.before === null
+    ? success<SnapshotIndex | null>(null)
+    : buildIndex("before", views.data.before);
+  if (!before.ok) return before;
+  const indexes: SourceIndexes = { current: current.data, migration: migration.data, before: before.data };
+  return success({
+    resolve(request: Omit<ResolveInput, "current" | "before">) {
+      const options = ownRecord(request, ["profile", "target"], ["scope", "artifactAction", "includeChunks"]);
+      if (!options.ok) return options;
+      // Each caller owns its result while these indexes stay reusable.
+      return structuredClone(resolveSourcesWithIndexes({
+        ...options.data,
+        current: indexes.current.snapshot,
+        ...(indexes.before === null ? {} : { before: indexes.before.snapshot }),
+      } as ResolveInput, indexes));
+    },
+  });
+}
+
 export function resolveSources(input: ResolveInput): Protocol.Result<Bundle> {
+  return resolveSourcesWithIndexes(input);
+}
+
+function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes): Protocol.Result<Bundle> {
   const record = ownRecord(
     input,
     ["current", "profile", "target"],
@@ -1799,29 +1881,25 @@ export function resolveSources(input: ResolveInput): Protocol.Result<Bundle> {
     });
   }
 
-  const currentSnapshot = parseSnapshot(record.data.current, "input.current");
-  if (!currentSnapshot.ok) return currentSnapshot;
-  const ownership = validateContinuationOwners(currentSnapshot.data); if (!ownership.ok) return ownership;
-  const beforeSnapshot = record.data.before === undefined
-    ? success<Specs.Snapshot | null>(null)
-    : parseSnapshot(record.data.before, "input.before");
-  if (!beforeSnapshot.ok) return beforeSnapshot;
-  if (beforeSnapshot.data !== null && !sameProject(beforeSnapshot.data, currentSnapshot.data)) {
-    return failure("STALE_INPUT", "before and current snapshots belong to different projects.", {
-      field: "input.before.project",
-    });
-  }
-  if (beforeSnapshot.data !== null && artifactAction !== "delete"
-    && !sameVersion(beforeSnapshot.data.version, currentSnapshot.data.version)) {
+  const views = indexes === undefined
+    ? parseSourceViews(record.data.current, record.data.before)
+    : success<SourceViews>({ current: indexes.current.snapshot, before: indexes.before?.snapshot ?? null });
+  if (!views.ok) return views;
+  const currentSnapshot = views.data.current;
+  const beforeSnapshot = views.data.before;
+  if (beforeSnapshot !== null && artifactAction !== "delete"
+    && !sameVersion(beforeSnapshot.version, currentSnapshot.version)) {
     return failure("STALE_INPUT", "before and current snapshots belong to different VersionRefs.", {
       field: "input.before.version",
     });
   }
-  const current = buildIndex("current", currentSnapshot.data);
+  const current = indexes === undefined ? buildIndex("current", currentSnapshot) : success(indexes.current);
   if (!current.ok) return current;
-  const migration = migrationSourceIndex(currentSnapshot.data);
+  const migration = indexes === undefined ? migrationSourceIndex(currentSnapshot) : success(indexes.migration);
   if (!migration.ok) return migration;
-  const before = beforeSnapshot.data === null ? success<SnapshotIndex | null>(null) : buildIndex("before", beforeSnapshot.data);
+  const before = indexes === undefined
+    ? beforeSnapshot === null ? success<SnapshotIndex | null>(null) : buildIndex("before", beforeSnapshot)
+    : success(indexes.before);
   if (!before.ok) return before;
 
   let scope: Scope | null = null;
@@ -1833,7 +1911,7 @@ export function resolveSources(input: ResolveInput): Protocol.Result<Bundle> {
       if (profile !== "design-discussion" || typeof rawScope.data.originId !== "string") {
         return failure("USAGE_ERROR", "scope.originId is only valid for explicit design-discussion source selection.", { field: "input.scope.originId" });
       }
-      const selected = originSource(currentSnapshot.data, rawScope.data.originId); if (!selected.ok) return selected;
+      const selected = originSource(currentSnapshot, rawScope.data.originId); if (!selected.ok) return selected;
       origin = selected.data;
       if (specLayer(target) !== origin.origin.layer || rawScope.data.kind === "prd") {
         return failure("USAGE_ERROR", "Origin scope must select the original specification layer.", { file: target, field: "input.scope" });
@@ -1853,8 +1931,8 @@ export function resolveSources(input: ResolveInput): Protocol.Result<Bundle> {
   if (!currentTarget.ok) return currentTarget;
   const beforeTarget = before.data === null ? success<Specs.Chunk[]>([]) : fileChunks(before.data, target);
   if (!beforeTarget.ok) return beforeTarget;
-  const pendingOrigins = currentSnapshot.data.continuation?.origins.filter((item) =>
-    !currentSnapshot.data.continuation!.resolutions.some((resolution) => resolution.originId === item.id)) ?? [];
+  const pendingOrigins = currentSnapshot.continuation?.origins.filter((item) =>
+    !currentSnapshot.continuation!.resolutions.some((resolution) => resolution.originId === item.id)) ?? [];
   const pendingTarget = pendingOrigins.filter((item) => item.file === target);
   if (origin === null && pendingTarget.length > 0) return failure("SOURCE_MISSING", `Target ${target} has pending original sources; select one explicit originId: ${pendingTarget.map((item) => item.id).join(", ")}.`, {
     file: target, field: "input.scope.originId",
@@ -2027,8 +2105,16 @@ export function resolveSources(input: ResolveInput): Protocol.Result<Bundle> {
     complete.edges.sort(compareSourceEdges);
   }
   const optional = {
-    ...(origin === null ? {} : { pendingOrigins: [origin.origin] }),
-    ...(retirementSource === undefined ? {} : { retirementSource }),
+    ...(origin === null ? {} : { pendingOrigins: [{
+      ...origin.origin,
+      sourceVersion: { ...origin.origin.sourceVersion },
+      isolation: { ...origin.origin.isolation, providerRoots: [...origin.origin.isolation.providerRoots] },
+      trigger: { ...origin.origin.trigger },
+    }] }),
+    ...(retirementSource === undefined ? {} : { retirementSource: {
+      ...retirementSource,
+      sourceVersion: { ...retirementSource.sourceVersion },
+    } }),
   };
   const fingerprint = fingerprintBundle({
     profile,

@@ -9,6 +9,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createCoreApi } from "../src/api/core.js";
 import { executeOperation } from "../src/api/operations.js";
 import type * as T from "../src/index.js";
+import type { LayerWorkingState } from "../src/versioning/version-manager.js";
 
 const owned = new Set<string>(), version = "v1.0", prd = "[PRD]-consumer", file = "prd/[PRD]-consumer.md";
 const request = "Maintain and evolve one coherent product requirement";
@@ -82,6 +83,24 @@ async function firstPrd(root: string): Promise<void> {
   const written = await executeOperation(root, "prd.create", { id: prd, contextToken: context.context_token,
     evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions, graph } });
   expect(written).toMatchObject({ mode: "written", evolution: { protocol: "spec-evolution/1" } });
+}
+
+/** Each client is bound through the actual public constructor, with no domain result mock. */
+function publicClient(root: string): T.CoreApi {
+  const previous = process.cwd(); process.chdir(root);
+  try { return createCoreApi(); } finally { process.chdir(previous); }
+}
+function publicData<Value extends object>(result: T.ApiResult<Value>, label: string): Value {
+  if (!result.ok) throw new Error(label + ": " + JSON.stringify(result));
+  return result.data;
+}
+function publicDiscussion(result: T.DocumentResult): T.EvolutionDiscussionResult {
+  if (result.mode !== "discussion-context" || result.evolution === undefined) throw new Error("Expected the complete public evolution discussion");
+  return result as T.EvolutionDiscussionResult;
+}
+function publicWritten(result: T.DocumentResult): T.EvolutionWrittenResult {
+  if (result.mode !== "written" || result.evolution === undefined) throw new Error("Expected the complete public written evolution result");
+  return result as T.EvolutionWrittenResult;
 }
 
 const methods = [
@@ -247,6 +266,114 @@ describe("unit_api_reads", () => {
 });
 
 describe("module_api_dispatch_api_dispatch_tests", () => {
+  it("persists cumulative public pending and advances a lower file's before source only after it actually accepts the latest upstream design", async () => {
+    const root = directory(), api = publicClient(root);
+    publicData(await api.project.init({ name: "consumer" }), "public project init");
+    publicData(await api.version.create({ version }), "public version create");
+    const requirement = prd + ":manage", fsd = "[FSD]-consumer", fsdFile = "fsd/" + fsd + ".md";
+    const responsibility = fsd + ":manage", moduleTest = fsd + ":TEST";
+    const requirementText = (revision: number): string => `<!-- @id:${requirement} -->\n## Requirement management\n` +
+      `**用户故事:** 作为开发者，我希望维护完整需求第${revision}次决定，以便持续演进。\n\n` +
+      "#### 验收标准\n1. WHEN 用户提出修改 THEN 系统 SHALL 保留既有需求身份并提供变更分析。\n";
+    const prdAnalyze = async (client = publicClient(root)) => publicDiscussion(publicData(await client.prd.create({ id: prd,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }), "public PRD discussion"));
+    const first = await prdAnalyze(api), prdGraph = emptyGraph();
+    prdGraph.nodes.set.push({ id: prd, file, layer: "prd", containing_chunk: null, role: "root" },
+      { id: requirement, file, layer: "prd", containing_chunk: prd, role: "responsibility" });
+    publicWritten(publicData(await api.prd.create({ id: prd, contextToken: first.context_token,
+      evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, graph: prdGraph, decisions: [
+        { id: prd, action: "add", reason: "Create the complete product boundary", placement: { file, after_chunk: null },
+          content: `<!-- @id:${prd} -->\n## Consumer product\nMaintain one complete current product and its real module design.\n` },
+        { id: requirement, action: "add", reason: "Create the original accepted user requirement", content: requirementText(0),
+          placement: { file, after_chunk: prd } },
+      ] } }), "public first PRD apply"));
+    publicData(await api.prd.confirm(), "public first PRD confirm");
+    const fsdAnalyze = async (client = publicClient(root)) => publicDiscussion(publicData(await client.fsd.create({ id: fsd,
+      parent: prd, evolution: { protocol: "spec-evolution/1", kind: "analyze" } }), "public FSD discussion"));
+    const firstFsd = await fsdAnalyze(api), fsdGraph = emptyGraph();
+    const fsdContents = [
+      { id: fsd, role: "root" as const, content: `<!-- @id:${fsd} -->\n## Consumer module\nMaintain the actual whole requirement document and one leaf responsibility.\n### 对外接口\n` },
+      { id: responsibility, role: "responsibility" as const, content: `<!-- @id:${responsibility} -->\n## Requirement design\nKeep the current complete requirement as this responsibility's source. No executable public API is exported.\n### 对外接口\n` },
+      { id: moduleTest, role: "test" as const, content: `<!-- @id:${moduleTest} -->\n## TEST module acceptance\n1. WHEN requirements change THEN 系统 SHALL retain the actual original and current documents until explicitly accepted.\n### 对外接口\n` },
+    ];
+    fsdGraph.nodes.set.push(...fsdContents.map((chunk) => ({ id: chunk.id, file: fsdFile, layer: "fsd" as const,
+      containing_chunk: chunk.role === "root" ? null : fsd, role: chunk.role })));
+    fsdGraph.add.push({ src: prd, dst: fsd, rel: "derives" }, { src: requirement, dst: responsibility, rel: "derives" });
+    publicWritten(publicData(await api.fsd.create({ id: fsd, parent: prd, contextToken: firstFsd.context_token,
+      evolution: { protocol: "spec-evolution/1", kind: "apply", graph: fsdGraph,
+        decisions: fsdContents.map((chunk, index): T.Decision => ({ id: chunk.id, action: "add", reason: "Accept this complete module source",
+          content: chunk.content, placement: { file: fsdFile, after_chunk: fsdContents[index - 1]?.id ?? null } })) } }), "public first FSD apply"));
+    const stateFile = path.join(root, "project-docs/.meta/spec-lifecycle/" + version + ".json");
+    const working = (): LayerWorkingState => JSON.parse(fs.readFileSync(stateFile, "utf8")) as LayerWorkingState;
+    const initialSource = working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source;
+    expect(working().schema).toBe("ait-layer-current/1");
+    const baseFile = path.join(root, working().base.path), baseBytes = fs.readFileSync(baseFile);
+    const changePrd = async (revision: number, client = publicClient(root)): Promise<T.EvolutionWrittenResult> => {
+      const discussion = await prdAnalyze(client);
+      expect(discussion.evolution.required_decisions.map((item) => item.id).sort()).toEqual([prd, requirement].sort());
+      const decisions = discussion.evolution.required_decisions.map((item): T.Decision => item.id === requirement
+        ? { id: item.id, action: "modify", before_hash: item.before_hash, content: requirementText(revision), reason: "Apply this actual complete upstream decision" }
+        : { id: item.id, action: "keep", before_hash: item.before_hash, reason: "Retain the exact product root" });
+      return publicWritten(publicData(await client.prd.create({ id: prd, contextToken: discussion.context_token,
+        evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions, graph: emptyGraph() } }), "public changed PRD apply"));
+    };
+    publicData(await api.prd.revert(), "public upstream reopen");
+    await changePrd(1, api);
+    const changedTwice = await changePrd(2);
+    expect(changedTwice.evolution.pending).toEqual(expect.arrayContaining([expect.objectContaining({ root_id: fsd, file: fsdFile, layer: "fsd" })]));
+    const inspection = publicData(await publicClient(root).version.inspect({ version }), "fresh public pending query");
+    expect(inspection.evolution?.pending).toEqual(expect.arrayContaining(changedTwice.evolution.pending));
+    expect(inspection.evolution?.original_request).toBe(request);
+    expect(working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source).toEqual(initialSource);
+    publicData(await api.prd.confirm(), "public changed PRD confirmation");
+    const beforeReads = bytes(root), delayed = await fsdAnalyze();
+    const assertSources = (context: T.EvolutionContext, oldRevision: number, currentRevision: number): void => {
+      expect(context.original_request).toBe(request);
+      expect(context.scope).toEqual({ root_id: fsd, file: fsdFile, layer: "fsd" });
+      expect(context.required_decisions.map((item) => item.id).sort()).toEqual(fsdContents.map((chunk) => chunk.id).sort());
+      expect(context.sources.some((source) => source.view === "before" && source.file === file && source.content.includes(requirementText(oldRevision).trim()))).toBe(true);
+      expect(context.sources.some((source) => source.view === "current" && source.file === file && source.content.includes(requirementText(currentRevision).trim()))).toBe(true);
+      for (const item of context.required_decisions) expect(context.sources.some((source) => source.view === "current" && source.file === fsdFile &&
+        source.covered_chunks.some((chunk) => chunk.id === item.id && chunk.hash === item.before_hash))).toBe(true);
+      expect(context.relations).toEqual(expect.arrayContaining(fsdGraph.add));
+      expect(context.before_relations).toEqual(expect.arrayContaining(fsdGraph.add));
+      expect(context.bindings).toEqual({ artifacts: [], tests: [] });
+      expect(context.interfaces).toEqual([]); expect(context.before_interfaces).toEqual([]);
+      expect(context.dependency_uses).toEqual([]); expect(context.before_dependency_uses).toEqual([]);
+      expect(context).not.toHaveProperty("migration");
+    };
+    assertSources(delayed.evolution, 0, 2);
+    expect(bytes(root)).toEqual(beforeReads);
+    const retainedDecisions: T.Decision[] = delayed.evolution.required_decisions.map((item) => ({ id: item.id, action: "keep",
+      before_hash: item.before_hash, reason: "The complete module explicitly accepts the second upstream design" }));
+    const apply = { id: fsd, parent: prd, contextToken: delayed.context_token, evolution: {
+      protocol: "spec-evolution/1" as const, kind: "apply" as const, decisions: retainedDecisions, graph: emptyGraph(),
+    } };
+    const retained = publicWritten(publicData(await api.fsd.create(apply), "public actual downstream acceptance"));
+    const acceptedSource = working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source;
+    expect(acceptedSource).not.toEqual(initialSource);
+    expect(working().pending.filter((issue) => issue.code === "IMPACT_PENDING" && issue.file === fsdFile)).toEqual([]);
+    const afterAcceptance = bytes(root);
+    expect(await api.fsd.create(apply)).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(afterAcceptance);
+    expect(retained.evolution.decisions).toEqual(retainedDecisions.map(({ id, action }) => ({ id, action })));
+    publicData(await api.prd.revert(), "public second upstream reopen");
+    await changePrd(3);
+    publicData(await api.prd.confirm(), "public third upstream confirmation");
+    const latest = await fsdAnalyze();
+    assertSources(latest.evolution, 2, 3);
+    expect(working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source).toEqual(acceptedSource);
+    expect(fs.readFileSync(baseFile)).toEqual(baseBytes);
+    const sourceFile = path.join(root, acceptedSource.path), sourceBytes = fs.readFileSync(sourceFile);
+    fs.rmSync(sourceFile); // Deliberate negative fixture; a public read cannot repair this source from history.
+    const missing = bytes(root);
+    expect(await publicClient(root).fsd.create({ id: fsd, parent: prd,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze" } })).toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(missing);
+    fs.writeFileSync(sourceFile, sourceBytes);
+    assertSources((await fsdAnalyze()).evolution, 2, 3);
+  }, 300_000);
+
   it("projects original requirement and current chunks through real controlled analysis without writing", async () => {
     const root = await active(); await firstPrd(root); const before = bytes(root), result = await analyze(root);
     expect(result.evolution.original_request).toBe(request);

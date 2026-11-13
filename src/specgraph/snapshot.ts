@@ -20,6 +20,7 @@ import {
   hashMutation,
   hashSnapshot,
   hashStorage,
+  validateCapturedSemanticStorage,
 } from "../doc-model/schemas.js";
 import type {
   BaselineIndex,
@@ -1619,13 +1620,16 @@ async function readNewView(
     if (!original.ok) return original;
     throw error;
   }
-  const finalized = finalizeCapturedMutation({
+  const capturedInput = {
     semantic: semantic.data,
     storage: capturedStorage,
     policy,
     profileState: input.profileState,
     history,
-  });
+  };
+  const finalized = input.includeMutation
+    ? finalizeCapturedMutation(capturedInput)
+    : validateCapturedSemanticStorage(capturedInput);
   if (!finalized.ok) {
     if (!documentRootMissing) return finalized;
     // Preserve the original error order: only materialization failures were
@@ -1636,16 +1640,20 @@ async function readNewView(
       policy, profileState: input.profileState, history });
     return originalMutation.ok ? missingRootFailure() : originalMutation;
   }
-  const mutation = { data: finalized.data.snapshot };
-  const storage = { data: finalized.data.snapshot.storage };
-  const consistency = { data: finalized.data.materialization };
+  const consistency = "snapshot" in finalized.data
+    ? {
+        revision: finalized.data.snapshot.revision,
+        hasChanges: finalized.data.materialization.writes.changes.length !== 0,
+        storageIsMaterialized:
+          finalized.data.materialization.writes.changes.length === 0 &&
+          finalized.data.materialization.storage.fingerprint === finalized.data.snapshot.storage.fingerprint,
+      }
+    : finalized.data;
   const initializationPrestate = history === null && isExplicitEmptySnapshot(semantic.data);
-  const storageIsMaterialized =
-    consistency.data.writes.changes.length === 0 &&
-    consistency.data.storage.fingerprint === storage.data.fingerprint;
+  const storageIsMaterialized = consistency.storageIsMaterialized;
   if (
-    (!initializationPrestate && consistency.data.writes.changes.length !== 0) ||
-    (consistency.data.writes.changes.length === 0 && !storageIsMaterialized)
+    (!initializationPrestate && consistency.hasChanges) ||
+    (!consistency.hasChanges && !storageIsMaterialized)
   ) {
     return failure(
       "SOURCE_INVALID",
@@ -1653,7 +1661,7 @@ async function readNewView(
       { field: "storage" },
     );
   }
-  const versionMetaMatches = isPreparedVersionMeta(input.versionMeta, mutation.data.revision);
+  const versionMetaMatches = isPreparedVersionMeta(input.versionMeta, consistency.revision);
   const ordinaryEmptyView =
     input.profileState.persisted === "spec-evolution/1" &&
     input.profileState.view === "spec-evolution/1" &&
@@ -1698,7 +1706,7 @@ async function readNewView(
   if (documentRootMissing && !missingRootIsLogicalEmpty) {
     return missingRootFailure();
   }
-  return success(input.includeMutation ? mutation.data : semantic.data);
+  return success("snapshot" in finalized.data ? finalized.data.snapshot : semantic.data);
 }
 
 function emptyLegacyGraph(): SpecGraph {

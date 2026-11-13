@@ -28,6 +28,7 @@ import { ZodError, type z } from "zod";
 
 import {
   ChunkParseError,
+  createChunkReader,
   isLegalChunkId,
   parseSpecDocument,
   parseText,
@@ -85,6 +86,7 @@ import {
   hashStorage,
   finalizeCapturedMutation,
   materializeSpecStorage,
+  validateCapturedSemanticStorage,
 } from "../src/doc-model/schemas.js";
 import type {
   Action,
@@ -7338,6 +7340,156 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
 
 type CapturedMutationInput = Parameters<typeof finalizeCapturedMutation>[0];
 
+describe("unit_chunk_parser | invocation-local ChunkReader", () => {
+  const file = "fsd/[FSD]-reader.md";
+  const api = "[FSD]-reader:api";
+  const version: Protocol.VersionRef = { kind: "version", id: "v0.25" };
+  function readerFixture(apiBody = "export function readValue(input: string): string;") {
+    const definitions = [
+      { id: "[FSD]-reader", role: "root" as const, containingChunk: null,
+        raw: "<!-- @id:[FSD]-reader -->\r\n## Reader root\r\nOriginal root Ω.\r\n" },
+      { id: api, role: "responsibility" as const, containingChunk: "[FSD]-reader",
+        raw: `<!-- @id:${api} -->\r\n## API\r\n### 对外接口 ###\r\n${apiBody}\r\n#### Detail\r\nApi Ω\r\n### Implementation\r\nPrivate body.\r\n` },
+      { id: "[FSD]-reader:empty", role: "responsibility" as const, containingChunk: "[FSD]-reader",
+        raw: "<!-- @id:[FSD]-reader:empty -->\r\n## Empty\r\n### 对外接口\r\n \t\r\n" },
+      { id: "[FSD]-reader:missing", role: "responsibility" as const, containingChunk: "[FSD]-reader",
+        raw: "<!-- @id:[FSD]-reader:missing -->\r\n## Missing\r\nNo public section.  " },
+    ];
+    const content = "Complete document header Ω\r\n" + definitions.map((entry) => entry.raw).join("");
+    const parsed = expectOk(parseSpecDocument({ file, version, content }), "actual reader fixture document");
+    const snapshot = rehashSnapshot({
+      profile: "spec-evolution/1",
+      project: { cwd: "D:/reader-fixture", docsRoot: "D:/reader-fixture/project-docs/docs", metaRoot: "D:/reader-fixture/project-docs/.meta" },
+      version: cloneFixture(version), revision: ZERO_SHA256,
+      documents: [parsed.document],
+      chunks: parsed.chunks.map((chunk): Specs.Chunk => {
+        const declared = definitions.find((entry) => entry.id === chunk.id);
+        if (declared === undefined) throw new Error(`Undeclared reader fixture chunk ${chunk.id}`);
+        return { ...chunk, file, layer: "fsd", role: declared.role, containingChunk: declared.containingChunk };
+      }),
+      edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [],
+    });
+    return { snapshot, definitions, content };
+  }
+
+  it("reads every chunk repeatedly with exact raw bytes, independent interface states and original readChunk parity", () => {
+    const fixture = readerFixture(), original = cloneFixture(fixture.snapshot);
+    const reader = expectOk(createChunkReader({ snapshot: fixture.snapshot }), "create one document reader");
+    for (let pass = 0; pass < 2; pass += 1) for (const declared of fixture.definitions) {
+      const full = reader.read(declared.id, "full");
+      expect(full).toEqual(readChunk({ snapshot: fixture.snapshot, chunk: declared.id, projection: "full" }));
+      expect(expectOk(full, `complete ${declared.id}`)).toEqual({
+        source: { file, chunk: declared.id, version, sha256: rawSha256(declared.raw) },
+        content: declared.raw,
+      });
+      const projected = reader.read(declared.id, "public-interface");
+      expect(projected).toEqual(readChunk({ snapshot: fixture.snapshot, chunk: declared.id, projection: "public-interface" }));
+      const result = expectOk(projected, `interface ${declared.id}`);
+      expect(result.source).toEqual(expectOk(full, "full source").source);
+      if (declared.id === api) {
+        expect(result).toMatchObject({ state: "present",
+          content: "export function readValue(input: string): string;\r\n#### Detail\r\nApi Ω\r\n" });
+      } else if (declared.id.endsWith(":empty")) {
+        expect(result).toMatchObject({ state: "empty", content: "" });
+      } else {
+        expect(result.state).toBe("missing"); expect(result).not.toHaveProperty("content");
+      }
+    }
+    expect(fixture.snapshot.documents[0]?.content).toBe(fixture.content);
+    expect(fixture.snapshot.documents[0]?.sha256).toBe(rawSha256(fixture.content));
+    expect(fixture.snapshot).toEqual(original);
+  });
+
+  it("isolates returned values and captured input while a new reader observes changed bytes on the same input object", () => {
+    const fixture = readerFixture(), original = cloneFixture(fixture.snapshot);
+    const reader = expectOk(createChunkReader({ snapshot: fixture.snapshot }), "capture original reader");
+    const full = expectOk(reader.read(api, "full"), "original full");
+    const projection = expectOk(reader.read(api, "public-interface"), "original interface");
+    const expectedFull = cloneFixture(full), expectedProjection = cloneFixture(projection);
+    full.source.chunk = "changed-returned-source";
+    full.source.version = { kind: "baseline" };
+    full.content = "changed returned full text";
+    if (projection.state !== "present") throw new Error("Real reader interface is required");
+    projection.content = "changed returned interface";
+    projection.source.sha256 = ZERO_SHA256;
+    expect(reader.read(api, "full")).toEqual({ ok: true, data: expectedFull });
+    expect(reader.read(api, "public-interface")).toEqual({ ok: true, data: expectedProjection });
+    expect(fixture.snapshot).toEqual(original);
+
+    const changed = readerFixture("export function readNewValue(input: string): string;");
+    Object.assign(fixture.snapshot, changed.snapshot);
+    const next = expectOk(createChunkReader({ snapshot: fixture.snapshot }), "capture changed same-object input");
+    expect(reader.read(api, "full")).toEqual({ ok: true, data: expectedFull });
+    expect(reader.read(api, "public-interface")).toEqual({ ok: true, data: expectedProjection });
+    const fresh = expectOk(next.read(api, "full"), "new reader full bytes");
+    expect(fresh.content).toContain("readNewValue"); expect(fresh.content).not.toContain("readValue(");
+    expect(fresh.source.sha256).toBe(rawSha256(changed.definitions[1]!.raw));
+    expect(fresh.source.sha256).not.toBe(expectedFull.source.sha256);
+    fixture.snapshot.documents[0]!.sha256 = ZERO_SHA256;
+    const invalid = expectOk(createChunkReader({ snapshot: fixture.snapshot }), "new reader still validates changed source");
+    expect(expectFailure(invalid.read(api, "full"), "damaged new reader source").code).toBe("SOURCE_INVALID");
+    expect(next.read(api, "full")).toEqual({ ok: true, data: fresh });
+  });
+
+  const damages: { name: string; code: Protocol.ErrorCode; issue: string; change(snapshot: Specs.Snapshot): void }[] = [
+    { name: "missing source document", code: "SOURCE_MISSING", issue: "SNAPSHOT_DOCUMENT_MISSING", change: (snapshot) => { snapshot.documents = []; } },
+    { name: "duplicate source document", code: "SOURCE_INVALID", issue: "SNAPSHOT_DOCUMENT_DUPLICATE", change: (snapshot) => { snapshot.documents.push(cloneFixture(snapshot.documents[0]!)); } },
+    { name: "duplicate chunk", code: "SOURCE_INVALID", issue: "SNAPSHOT_CHUNK_DUPLICATE", change: (snapshot) => { snapshot.chunks.push(cloneFixture(snapshot.chunks.find((chunk) => chunk.id === api)!)); } },
+    { name: "source identity", code: "SOURCE_INVALID", issue: "CHUNK_SOURCE_INVALID", change: (snapshot) => { snapshot.chunks.find((chunk) => chunk.id === api)!.source.file = "fsd/[FSD]-foreign.md"; } },
+    { name: "source hash", code: "SOURCE_INVALID", issue: "CHUNK_SOURCE_MISMATCH", change: (snapshot) => { snapshot.chunks.find((chunk) => chunk.id === api)!.source.sha256 = ZERO_SHA256; } },
+    { name: "chunk body", code: "SOURCE_INVALID", issue: "CHUNK_SOURCE_MISMATCH", change: (snapshot) => { snapshot.chunks.find((chunk) => chunk.id === api)!.content += "unrecorded text"; } },
+    { name: "document hash", code: "SOURCE_INVALID", issue: "DOCUMENT_IDENTITY_MISMATCH", change: (snapshot) => { snapshot.documents[0]!.sha256 = ZERO_SHA256; } },
+    { name: "document range", code: "SOURCE_INVALID", issue: "DOCUMENT_IDENTITY_MISMATCH", change: (snapshot) => { snapshot.documents[0]!.chunks[1]!.endByte--; } },
+    { name: "document range hash", code: "SOURCE_INVALID", issue: "DOCUMENT_IDENTITY_MISMATCH", change: (snapshot) => { snapshot.documents[0]!.chunks[1]!.sha256 = ZERO_SHA256; } },
+    { name: "document version", code: "SOURCE_INVALID", issue: "DOCUMENT_VERSION_INVALID", change: (snapshot) => { snapshot.documents[0]!.version = { kind: "baseline" }; } },
+    { name: "missing raw chunk", code: "SOURCE_INVALID", issue: "DOCUMENT_CHUNK_MISSING", change: (snapshot) => {
+      snapshot.documents[0] = expectOk(parseSpecDocument({ file, version, content: snapshot.chunks[0]!.content }), "parse actual missing API document").document;
+    } },
+    { name: "duplicate raw marker", code: "SPEC_INVALID", issue: "CHUNK_ID_DUPLICATE", change: (snapshot) => {
+      snapshot.documents[0]!.content += "\r\n" + snapshot.chunks.find((chunk) => chunk.id === api)!.content;
+      snapshot.documents[0]!.sha256 = rawSha256(snapshot.documents[0]!.content);
+    } },
+    { name: "duplicate actual interface heading", code: "SPEC_INVALID", issue: "PUBLIC_INTERFACE_DUPLICATE", change: (snapshot) => {
+      snapshot.documents[0]!.content = snapshot.documents[0]!.content.replace("### Implementation\r\n", "### 对外接口\r\nsecond\r\n### Implementation\r\n");
+      snapshot.documents[0]!.sha256 = rawSha256(snapshot.documents[0]!.content);
+    } },
+  ];
+  it.each(damages)("keeps original failure and source location for $name in both projections", ({ name, code, issue, change }) => {
+    const snapshot = readerFixture().snapshot;
+    change(snapshot);
+    const original = cloneFixture(snapshot), reader = expectOk(createChunkReader({ snapshot }), `reader for ${name}`);
+    const full = expectFailure(reader.read(api, "full"), `${name} full`);
+    const projected = expectFailure(reader.read(api, "public-interface"), `${name} interface`);
+    expect(full).toEqual(readChunk({ snapshot, chunk: api, projection: "full" }));
+    expect(projected).toEqual(readChunk({ snapshot, chunk: api, projection: "public-interface" }));
+    expect(full.code).toBe(code); expect(projected.code).toBe(code);
+    expect(full.details?.issues.map((entry) => entry.code)).toContain(issue);
+    expect(projected.details?.issues.map((entry) => entry.code)).toContain(issue);
+    expect(full.details?.effect).toBe("none"); expect(snapshot).toEqual(original);
+    const expected = cloneFixture(full);
+    full.details!.issues[0]!.message = "mutated returned diagnostic";
+    expect(reader.read(api, "full")).toEqual(expected);
+  });
+
+  it("distinguishes a missing chunk and retains strict ordinary factory input validation", () => {
+    const snapshot = readerFixture().snapshot, reader = expectOk(createChunkReader({ snapshot }), "missing chunk reader");
+    for (const projection of ["full", "public-interface"] as const) {
+      const failed = projection === "full"
+        ? expectFailure(reader.read("[FSD]-reader:absent", "full"), "actual missing full chunk")
+        : expectFailure(reader.read("[FSD]-reader:absent", "public-interface"), "actual missing interface chunk");
+      expect(failed.code).toBe("SOURCE_MISSING");
+      expect(failed.details?.issues[0]).toMatchObject({ code: "SNAPSHOT_CHUNK_MISSING", chunk: "[FSD]-reader:absent" });
+    }
+    const cyclic: { snapshot: unknown } = { snapshot };
+    cyclic.snapshot = cyclic;
+    for (const input of [{ snapshot, trusted: true }, { snapshot: { ...snapshot, chunks: new Array(1) } }, cyclic]) {
+      const failed = expectFailure(createChunkReader(input as Parameters<typeof createChunkReader>[0]), "invalid ordinary reader input");
+      expect(failed.code).toBe("USAGE_ERROR");
+      expect(failed.details?.issues[0]?.code).toBe("CREATE_CHUNK_READER_INPUT_INVALID");
+    }
+  });
+});
+
 function capturedMutationInput(snapshot: Specs.MutationSnapshot): CapturedMutationInput {
   const { fingerprint: _fingerprint, ...storage } = snapshot.storage;
   return cloneFixture({ semantic: snapshot.semantic, storage, policy: snapshot.policy,
@@ -7357,6 +7509,91 @@ function oldCapturedMutationComposition(input: CapturedMutationInput): {
     after: snapshot.semantic, history: snapshot.history, profileState: snapshot.profileState }), "old captured self materialization");
   return { snapshot, materialization };
 }
+
+describe("unit_schemas | semantic storage validation without materialized results", () => {
+  it("canonical storage ordering preserves actual mutation identity and a no-write result", () => {
+    const mutation = makeMaterializedMutation(makeCompleteSnapshot());
+    const input = capturedMutationInput(mutation);
+    input.storage.entries.reverse();
+    for (const root of input.storage.completeRoots) root.filePaths.reverse();
+    const original = cloneFixture(input), full = oldCapturedMutationComposition(input);
+    expect(full.materialization.writes.changes).toEqual([]);
+    expect(full.materialization.storage.fingerprint).toBe(full.snapshot.storage.fingerprint);
+    expect(validateCapturedSemanticStorage(input)).toEqual({ ok: true, data: {
+      revision: mutation.revision, storageIsMaterialized: true, hasChanges: false,
+    } });
+    expect(full.snapshot.revision).toBe(mutation.revision);
+    expect(input).toEqual(original);
+  });
+
+  const cases = (["graph", "index", "history"] as const).flatMap((role) =>
+    (["semantic-mismatch", "noncanonical", "raw-corruption"] as const).map((kind) => ({ role, kind })));
+  it.each(cases)("matches full refusal for actual $role $kind storage, including complete diagnostics", ({ role, kind }) => {
+    const before = makeMaterializedMutation(makeCompleteSnapshot());
+    const changes = completeChangeSet(before.semantic);
+    const proposal = expectOk(proposeSpecChange({ before, changes,
+      validation: validationFor(before.semantic, "final", false, changes.decisions.map((decision) => decision.id)),
+    }), "real changed storage for semantic validation");
+    expect(proposal.report.passed).toBe(true);
+    expect(proposal.after.history?.batches.length).toBeGreaterThan(0);
+    const input = capturedMutationInput(proposal.after);
+    const entry = input.storage.entries.find((candidate) => candidate.key.role === role);
+    if (entry?.state !== "loaded") throw new Error(`Actual loaded ${role} storage is required`);
+    const raw = Buffer.from(entry.bytes).toString("utf8");
+    if (kind === "raw-corruption") {
+      entry.bytes[0] = entry.bytes[0]! ^ 1;
+    } else {
+      const envelope = JSON.parse(raw) as {
+        nodes?: { layer: string }[];
+        chunks?: { title: string }[];
+        history?: { batches: { reportFingerprint: string }[] };
+      };
+      if (kind === "semantic-mismatch") {
+        if (role === "graph") {
+          const node = envelope.nodes?.[0];
+          if (node === undefined) throw new Error("Actual graph node missing");
+          node.layer = node.layer === "fsd" ? "prd" : "fsd";
+        } else if (role === "index") {
+          const chunk = envelope.chunks?.[0];
+          if (chunk === undefined) throw new Error("Actual index chunk missing");
+          chunk.title += " changed outside the semantic document";
+        } else {
+          const batch = envelope.history?.batches[0];
+          if (batch === undefined) throw new Error("Actual history batch missing");
+          batch.reportFingerprint = ZERO_SHA256;
+        }
+      }
+      entry.bytes = new Uint8Array(Buffer.from(`${JSON.stringify(envelope, null, kind === "noncanonical" ? 2 : undefined)}\n`, "utf8"));
+      expect(Buffer.from(entry.bytes).toString("utf8")).not.toBe(raw);
+      entry.sha256 = rawSha256(entry.bytes);
+    }
+    const original = cloneFixture(input);
+    const refused = expectFailure(finalizeCapturedMutation(input), `${role} ${kind} full refusal`);
+    expect(refused.code).toBe("SOURCE_INVALID");
+    expect(refused.details?.effect).toBe("none");
+    expect(refused.details?.issues.length).toBeGreaterThan(0);
+    if (kind === "noncanonical") expect(refused.error).toContain("canonical storage codec");
+    expect(validateCapturedSemanticStorage(input)).toEqual(refused);
+    expect(input).toEqual(original);
+  });
+
+  it("keeps missing-root diagnostics behind actual raw-storage damage while reporting a sole missing root accurately", () => {
+    const missing = capturedMutationInput(makeMaterializedMutation(makeCompleteSnapshot()));
+    missing.storage.completeRoots = [];
+    const rootFailure = expectFailure(finalizeCapturedMutation(missing), "sole missing complete root");
+    expect(rootFailure.code).toBe("SOURCE_MISSING");
+    expect(rootFailure.details?.issues[0]?.field).toBe("before.storage.completeRoots");
+    expect(validateCapturedSemanticStorage(missing)).toEqual(rootFailure);
+    const damaged = cloneFixture(missing), graph = damaged.storage.entries.find((entry) => entry.key.role === "graph");
+    if (graph?.state !== "loaded") throw new Error("Actual graph raw source is required");
+    graph.sha256 = ZERO_SHA256;
+    const original = cloneFixture(damaged), rawFailure = expectFailure(finalizeCapturedMutation(damaged), "raw damage before missing root");
+    expect(rawFailure.code).toBe("SOURCE_INVALID");
+    expect(rawFailure.details?.issues[0]?.field).toBe("storage.entries");
+    expect(validateCapturedSemanticStorage(damaged)).toEqual(rawFailure);
+    expect(damaged).toEqual(original);
+  });
+});
 
 function capturedMutableReferences(value: unknown, seen = new Set<object>()): Set<object> {
   if (value === null || typeof value !== "object" || seen.has(value)) return seen;
@@ -7398,6 +7635,15 @@ describe("unit_schemas | complete captured mutation composition", () => {
       const original = cloneFixture(input), expected = oldCapturedMutationComposition(input);
       const actual = expectOk(finalizeCapturedMutation(input), `${kind} actual captured composition`);
       expect(actual).toEqual(expected); expect(input).toEqual(original);
+      const summary = expectOk(validateCapturedSemanticStorage(input), `${kind} captured semantic validation`);
+      expect(summary).toEqual({
+        revision: expected.snapshot.revision,
+        storageIsMaterialized: expected.materialization.writes.changes.length === 0 &&
+          expected.materialization.storage.fingerprint === expected.snapshot.storage.fingerprint,
+        hasChanges: expected.materialization.writes.changes.length !== 0,
+      });
+      expect(Object.keys(summary).sort()).toEqual(["hasChanges", "revision", "storageIsMaterialized"]);
+      expect(input).toEqual(original);
       if (kind === "explicit-empty") expect(actual.materialization.writes.changes.length).toBeGreaterThan(0);
       else expect(actual.materialization.writes.changes).toEqual([]);
       if (kind === "history-continuation") {
@@ -7444,6 +7690,7 @@ describe("unit_schemas | complete captured mutation composition", () => {
       else if (kind === "supplied-fingerprint") Object.assign(input.storage, { fingerprint: ZERO_SHA256 });
       else Object.assign(input, { revision: ZERO_SHA256 });
       const result = expectFailure(finalizeCapturedMutation(input), kind);
+      expect(validateCapturedSemanticStorage(input)).toEqual(result);
       expect(result.code).toBe("USAGE_ERROR");
       expect(result.details?.effect).toBe("none");
     },
@@ -7472,6 +7719,7 @@ describe("unit_schemas | complete captured mutation composition", () => {
   it.each(damages)("keeps full integrity and storage correlation: $name", ({ name, change }) => {
     const input = capturedMutationInput(makeMaterializedMutation(makeCompleteSnapshot())); change(input);
     const original = cloneFixture(input), result = expectFailure(finalizeCapturedMutation(input), name);
+    expect(validateCapturedSemanticStorage(input)).toEqual(result);
     expect(["USAGE_ERROR", "SOURCE_INVALID", "MUTATION_CONFLICT", "SOURCE_MISSING", "INVALID_PATH"]).toContain(result.code);
     expect(result.details?.effect).toBe("none"); expect(input).toEqual(original);
   });
@@ -7498,6 +7746,7 @@ describe("unit_schemas | complete captured mutation composition", () => {
         row.bytes = new Uint8Array(Buffer.from("different original auxiliary\n"));
       }
       const original = cloneFixture(input), result = expectFailure(finalizeCapturedMutation(input), kind);
+      expect(validateCapturedSemanticStorage(input)).toEqual(result);
       expect(["USAGE_ERROR", "SOURCE_INVALID", "MIGRATION_STALE"]).toContain(result.code);
       expect(result.details?.effect).toBe("none"); expect(input).toEqual(original);
     },

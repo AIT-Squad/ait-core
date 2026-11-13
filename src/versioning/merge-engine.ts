@@ -28,7 +28,7 @@ import { evaluateGovernance, type GovernanceFinding } from "../new-model/governa
 import { readVersionArtifacts, verifyGenerationReceipts } from "../orchestration/generation-receipts.js";
 import {
   assertSpecIntegrity, buildReconciliation, inputFingerprint,
-  readFinalConfirmation, evaluateFinalVersion, versionMetadataLayout,
+  readFinalConfirmation, evaluateFinalVersion, listLayerSourcePaths, versionMetadataLayout,
   type FinalVersionEvaluation, type ConflictPolicy,
 } from "./version-manager.js";
 import { proposePromotion } from "../specgraph/model.js";
@@ -244,10 +244,11 @@ async function collectMergeSourcePaths(input: {
     const selected = add(entry.path); if (!selected.ok) return selected;
   }
   for (const change of input.changes) { const selected = add(change.path); if (!selected.ok) return selected; }
-  for (const relative of [
-    "project-docs/.meta/spec-confirmations/" + input.version + ".json",
-    "project-docs/.meta/spec-lifecycle/" + input.version + ".json",
-  ]) { const selected = add(relative); if (!selected.ok) return selected; }
+  const confirmation = add("project-docs/.meta/spec-confirmations/" + input.version + ".json");
+  if (!confirmation.ok) return confirmation;
+  const layerSources = await listLayerSourcePaths({ project: input.project, version: input.version });
+  if (!layerSources.ok) return layerSources;
+  for (const relative of layerSources.data) { const selected = add(relative); if (!selected.ok) return selected; }
   for (const kind of ["review", "generation", "acceptance"] as const) {
     const ledger = await Registry.readRecords({ project: input.project, version: input.version, kind });
     if (!ledger.ok) return ledger;

@@ -4963,25 +4963,18 @@ function verifyNewProfileStorageConsistency(
   return specsSuccess(null);
 }
 
-/**
- * Compose one captured semantic/storage/policy view into the complete mutation
- * snapshot and its real materialization.  This is intentionally package
- * internal: callers provide the complete captured view, while this owner still
- * recomputes every fingerprint and applies the existing materialization checks.
- */
-export function finalizeCapturedMutation(input: {
+type CapturedMutationInput = {
   semantic: Specs.Snapshot;
   storage: Omit<Specs.StorageSnapshot, "fingerprint">;
   policy: Specs.ValidationPolicy;
   profileState: Specs.ProfileState;
   history: Specs.ChangeHistory | null;
-}): Protocol.Result<{
-  snapshot: Specs.MutationSnapshot;
-  materialization: {
-    storage: Specs.StorageSnapshot;
-    writes: Foundation.WriteSet;
-  };
-}> {
+};
+
+/** Parse and bind the captured values once for either package-internal read. */
+function parseCapturedMutation(
+  input: CapturedMutationInput,
+): Protocol.Result<Specs.MutationSnapshot> {
   const cloned = copySpecsInput(input);
   if (!cloned.ok) {
     return specsFailure(
@@ -4990,13 +4983,6 @@ export function finalizeCapturedMutation(input: {
       "finalizeCapturedMutation",
     );
   }
-  type CapturedMutation = {
-    semantic: Specs.Snapshot;
-    storage: Omit<Specs.StorageSnapshot, "fingerprint">;
-    policy: Specs.ValidationPolicy;
-    profileState: Specs.ProfileState;
-    history: Specs.ChangeHistory | null;
-  };
   const inputSchema = z
       .object({
         semantic: specsSnapshotRaw,
@@ -5005,7 +4991,7 @@ export function finalizeCapturedMutation(input: {
         profileState: specsProfileStateRaw,
         history: specsChangeHistoryRaw.nullable(),
       })
-      .strict() as unknown as z.ZodType<CapturedMutation>;
+      .strict() as unknown as z.ZodType<CapturedMutationInput>;
   const parsed = parseSpecs(inputSchema, cloned.value, "finalizeCapturedMutation");
   if (!parsed.ok) return parsed;
 
@@ -5026,10 +5012,34 @@ export function finalizeCapturedMutation(input: {
   };
   const revision = hashParsedMutation(withoutRevision);
   if (!revision.ok) return revision;
-  const snapshot: Specs.MutationSnapshot = {
+  return specsSuccess({
     ...withoutRevision,
     revision: revision.data,
+  });
+}
+
+/**
+ * Compose one captured semantic/storage/policy view into the complete mutation
+ * snapshot and its real materialization.  This is intentionally package
+ * internal: callers provide the complete captured view, while this owner still
+ * recomputes every fingerprint and applies the existing materialization checks.
+ */
+export function finalizeCapturedMutation(input: {
+  semantic: Specs.Snapshot;
+  storage: Omit<Specs.StorageSnapshot, "fingerprint">;
+  policy: Specs.ValidationPolicy;
+  profileState: Specs.ProfileState;
+  history: Specs.ChangeHistory | null;
+}): Protocol.Result<{
+  snapshot: Specs.MutationSnapshot;
+  materialization: {
+    storage: Specs.StorageSnapshot;
+    writes: Foundation.WriteSet;
   };
+}> {
+  const captured = parseCapturedMutation(input);
+  if (!captured.ok) return captured;
+  const snapshot = captured.data;
 
   // Reuse the materialization algorithm after copying and validating input.
   const materialized = materializeParsedSpecStorage({
@@ -5058,6 +5068,32 @@ export function finalizeCapturedMutation(input: {
       "finalizeCapturedMutation could not isolate its result branches",
     );
   }
+}
+
+/** Validate the captured read without assembling desired storage or writes. */
+export function validateCapturedSemanticStorage(input: {
+  semantic: Specs.Snapshot;
+  storage: Omit<Specs.StorageSnapshot, "fingerprint">;
+  policy: Specs.ValidationPolicy;
+  profileState: Specs.ProfileState;
+  history: Specs.ChangeHistory | null;
+}): Protocol.Result<{
+  revision: Specs.MutationRevision;
+  storageIsMaterialized: boolean;
+  hasChanges: boolean;
+}> {
+  const captured = parseCapturedMutation(input);
+  if (!captured.ok) return captured;
+  const snapshot = captured.data;
+  const validated = materializeParsedSpecStorage({
+    before: snapshot,
+    after: snapshot.semantic,
+    history: snapshot.history,
+    profileState: snapshot.profileState,
+  }, true);
+  return validated.ok
+    ? specsSuccess({ revision: snapshot.revision, ...validated.data })
+    : validated;
 }
 
 export function materializeSpecStorage(input: {
@@ -5089,16 +5125,36 @@ export function materializeSpecStorage(input: {
   return materializeParsedSpecStorage(parsed.data);
 }
 
-/** The two input entries above validate before calling this core. */
-function materializeParsedSpecStorage(input: {
+type ParsedSpecStorageInput = {
   before: Specs.MutationSnapshot;
   after: Specs.Snapshot;
   history: Specs.ChangeHistory | null;
   profileState: Specs.ProfileState;
-}): Protocol.Result<{
+};
+
+type MaterializedSpecStorage = {
   storage: Specs.StorageSnapshot;
   writes: Foundation.WriteSet;
-}> {
+};
+
+type CapturedStorageValidation = {
+  storageIsMaterialized: boolean;
+  hasChanges: boolean;
+};
+
+function materializeParsedSpecStorage(
+  input: ParsedSpecStorageInput,
+): Protocol.Result<MaterializedSpecStorage>;
+function materializeParsedSpecStorage(
+  input: ParsedSpecStorageInput,
+  validateCapturedOnly: true,
+): Protocol.Result<CapturedStorageValidation>;
+/** Input entries validate before calling this core. The summary branch is used
+ * only for the identical captured before/after/history/profile view above. */
+function materializeParsedSpecStorage(
+  input: ParsedSpecStorageInput,
+  validateCapturedOnly = false,
+): Protocol.Result<MaterializedSpecStorage | CapturedStorageValidation> {
   const { before, after, history, profileState } = input;
 
   if (history !== null) {
@@ -5560,7 +5616,8 @@ function materializeParsedSpecStorage(input: {
     migrationBytes = encodedMigration.data;
   }
 
-  const desired = new Map<string, Specs.StorageEntry>();
+  const desired = validateCapturedOnly ? null : new Map<string, Specs.StorageEntry>();
+  let hasChanges = false;
   for (const document of after.documents) {
     const path = documentStoragePath(after.version, document.file);
     if (
@@ -5601,7 +5658,33 @@ function materializeParsedSpecStorage(input: {
         "before.storage.entries",
       );
     }
-    desired.set(path, rawEntry(path, key, bytes));
+    if (desired === null) {
+      if (beforeEntry?.state !== "loaded" || beforeEntry.sha256 !== document.sha256 ||
+          !bytesEqual(beforeEntry.bytes, bytes)) hasChanges = true;
+    } else {
+      desired.set(path, rawEntry(path, key, bytes));
+    }
+  }
+  if (desired === null) {
+    const differsFromCaptured = (pathValue: string, bytes: Uint8Array): boolean => {
+      const entry = entryByPath.get(pathValue);
+      return entry?.state !== "loaded" || entry.sha256 !== rawSha256(bytes) ||
+        !bytesEqual(entry.bytes, bytes);
+    };
+    if (differsFromCaptured(expected.graphPath, graphBytes.data) ||
+        differsFromCaptured(expected.indexPath, indexBytes.data) ||
+        differsFromCaptured(expected.retiringPath, retiringBytes.data)) hasChanges = true;
+    if (expected.historyPath !== null && historyBytes !== null &&
+        differsFromCaptured(expected.historyPath, historyBytes)) hasChanges = true;
+    if (expected.migrationPath !== null && migrationBytes !== null &&
+        differsFromCaptured(expected.migrationPath, migrationBytes)) hasChanges = true;
+
+    // This branch has the same captured semantic/history/profile on both sides,
+    // so it cannot promote a profile, remove a document, or archive an auxiliary.
+    // The complete-root and fixed-key checks above ensure all retained entries
+    // and root memberships stay identical. Storage hashing canonically sorts
+    // their keys and paths, so a no-write result has the captured fingerprint.
+    return specsSuccess({ storageIsMaterialized: !hasChanges, hasChanges });
   }
   desired.set(
     expected.graphPath,
