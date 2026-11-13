@@ -8,7 +8,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "yaml";
+import type { GraphChanges } from "../src/api/types.js";
+import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
+import { hashSnapshot, SpecsValidationPolicySchema, type Specs } from "../src/doc-model/schemas.js";
 import { resolveProjectRoot } from "../src/foundation/root.js";
+import { validateSpec } from "../src/new-model/validator.js";
 import { issueGenerationToken } from "../src/orchestration/generation-receipts.js";
 
 type Data = Record<string, any>;
@@ -32,6 +36,7 @@ const CHILD_FSD = "[FSD]-system-contract";
 const PUBLIC_FUNCTIONS = ["createCoreApi", "dispatch"];
 const CORPORA = (process.env.AIT_CORPUS_DIRS ?? "").split(";").map((item) => item.trim()).filter(Boolean);
 const REAL_CORPUS_INPUTS = process.env.AIT_REAL_CORPUS_INPUTS?.trim() || "";
+const SPEC_CANDIDATE_INPUTS = process.env.AIT_SPEC_CANDIDATE_INPUTS?.trim() || "";
 let suiteDir: string;
 let consumer: string;
 let bin: string;
@@ -412,6 +417,7 @@ function run(executable: string, args: string[], cwd: string, timeout = TIMEOUT,
     if (acceptanceProjects.has(path.resolve(cwd))) {
       delete env.AIT_CORPUS_DIRS;
       delete env.AIT_REAL_CORPUS_INPUTS;
+      delete env.AIT_SPEC_CANDIDATE_INPUTS;
       const scripts = path.join(cwd, ".venv", process.platform === "win32" ? "Scripts" : "bin");
       if (fs.existsSync(scripts)) env.PATH = `${scripts}${path.delimiter}${env.PATH ?? ""}`;
     }
@@ -2450,7 +2456,7 @@ describe("module_root_system_contract_tests", () => {
 // modify, retirement, ownership or replacement contracts from filenames.
 interface CorpusFileRef { file: string; sha256: string; bytes: number }
 interface ReviewedRealCorpus {
-  id: "ait-core-v0.21" | "python-ait-v3.5";
+  id: "ait-core" | "python-ait";
   source: {
     projectRoot: string; docsRoot: string; docsCommit: string; codeCommit: string;
     version: string; expectedChunkCount: number; inventory: CorpusFileRef;
@@ -2500,6 +2506,45 @@ function realCorpusRef(base: string, raw: unknown, field: string): { ref: Corpus
   if (bytes.length !== value.bytes || hash(bytes) !== value.sha256) throw new Error(`${field}: input bytes/hash differ: ${value.file}`);
   return { ref: value as CorpusFileRef, absolute, bytes };
 }
+function inputRecord(value: unknown, keys: string[], field: string): Data {
+  const record = realCorpusObject(value, field);
+  if (Object.keys(record).sort().join(",") !== [...keys].sort().join(",")) throw new Error(`${field}: unknown or missing fields`);
+  return record;
+}
+function inputString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim() === "") throw new Error(`${field}: expected a nonempty string`);
+  return value;
+}
+function inputCount(value: unknown, field: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) throw new Error(`${field}: expected a nonnegative safe integer`);
+  return value as number;
+}
+function inputStrings(value: unknown, field: string): string[] {
+  if (!Array.isArray(value)) throw new Error(`${field}: expected an array`);
+  return value.map((item, index) => inputString(item, `${field}[${index}]`));
+}
+function inputData<T>(result: { ok: true; data: T } | { ok: false; code: string; error: string }, field: string): T {
+  if (!result.ok) throw new Error(`${field}: ${JSON.stringify(result)}`);
+  return result.data;
+}
+function requireCorpusRoles(corpora: unknown[]): void {
+  const ids = corpora.map((item, index) => realCorpusObject(item, `corpora[${index}]`).id);
+  if (ids.length !== 2 || new Set(ids).size !== 2 || !ids.includes("ait-core") || !ids.includes("python-ait")) {
+    throw new Error("Real corpus inputs require exactly one ait-core and one python-ait role; duplicate roles are forbidden");
+  }
+}
+function requireSourceCount(corpus: Pick<ReviewedRealCorpus, "id"> & {
+  source: Pick<ReviewedRealCorpus["source"], "expectedChunkCount">;
+  expected: Pick<ReviewedRealCorpus["expected"], "requiredOldSourceCount">;
+}, inventory: Data, actual?: number): void {
+  const expected = inputCount(corpus.source.expectedChunkCount, `${corpus.id}.source.expectedChunkCount`);
+  const recorded = [inventory.counts?.chunks, inventory.expectedChunks].filter((value) => value !== undefined);
+  if (expected === 0 || corpus.expected.requiredOldSourceCount !== expected || recorded.length === 0 ||
+      recorded.some((value) => inputCount(value, `${corpus.id}.inventory.chunks`) !== expected) ||
+      (actual !== undefined && actual !== expected)) {
+    throw new Error(`${corpus.id}: reviewed source count differs from inventory or actual source chunks`);
+  }
+}
 function readRealCorpusInputs(file: string): { manifest: ReviewedRealCorpusManifest; base: string } {
   const absolute = path.resolve(file);
   if (fs.lstatSync(absolute).isSymbolicLink()) throw new Error("AIT_REAL_CORPUS_INPUTS must be an unlinked regular JSON file");
@@ -2509,19 +2554,32 @@ function readRealCorpusInputs(file: string): { manifest: ReviewedRealCorpusManif
   if (value.schema !== "ait-real-corpus-system-fixture/1" || !Array.isArray(value.corpora) || value.corpora.length !== 2) {
     throw new Error("Real corpus inputs must contain exactly the reviewed core and Python corpora");
   }
-  const ids = value.corpora.map((item: Data) => item.id).sort();
-  expect(ids).toEqual(["ait-core-v0.21", "python-ait-v3.5"]);
+  requireCorpusRoles(value.corpora);
+  const sourceRoots = new Set<string>();
   for (const [index, item] of value.corpora.entries()) {
     const corpus = realCorpusObject(item, `corpora[${index}]`);
     if (Object.keys(corpus).sort().join(",") !== "environment,expected,id,reviewed,source") throw new Error(`${corpus.id}: unexpected corpus fields`);
     for (const part of ["source", "reviewed", "environment", "expected"]) realCorpusObject(corpus[part], `${corpus.id}.${part}`);
+    inputRecord(corpus.source, ["projectRoot", "docsRoot", "docsCommit", "codeCommit", "version", "expectedChunkCount", "inventory"], `${corpus.id}.source`);
+    inputRecord(corpus.reviewed, ["decisionManifest", "targetDocuments", "graphAndBindings", "interfaceReviews", "artifactDecisions",
+      "generationOutputs", "acceptanceRuns", "iteration", "recovery"], `${corpus.id}.reviewed`);
+    for (const name of ["projectRoot", "docsRoot"]) {
+      const root = inputString(corpus.source[name], `${corpus.id}.source.${name}`);
+      if (!path.isAbsolute(root)) throw new Error(`${corpus.id}: source roots must be absolute`);
+      const identity = process.platform === "win32" ? path.resolve(root).toLowerCase() : path.resolve(root);
+      if (sourceRoots.has(identity)) throw new Error(`${corpus.id}: each corpus requires an independent source`);
+      sourceRoots.add(identity);
+    }
+    if (path.resolve(corpus.source.docsRoot) !== projectDocs(path.resolve(corpus.source.projectRoot)) ||
+        typeof corpus.source.version !== "string" || !/^v\d+\.\d+$/.test(corpus.source.version)) {
+      throw new Error(`${corpus.id}: source version and project-docs identity are required`);
+    }
     if (![corpus.source.docsCommit, corpus.source.codeCommit].every((oid: unknown) => typeof oid === "string" && /^[0-9a-f]{40,64}$/.test(oid))) {
       throw new Error(`${corpus.id}: source pins must be full Git object IDs`);
     }
-    if (corpus.source.expectedChunkCount !== (corpus.id === "ait-core-v0.21" ? 214 : 194) ||
-        corpus.expected.requiredOldSourceCount !== corpus.source.expectedChunkCount || corpus.expected.targetProfile !== "spec-evolution/1") {
-      throw new Error(`${corpus.id}: source count/profile does not match the reviewed corpus`);
-    }
+    if (corpus.expected.targetProfile !== "spec-evolution/1") throw new Error(`${corpus.id}: unexpected target profile`);
+    const inventory = JSON.parse(realCorpusRef(base, corpus.source.inventory, `${corpus.id}.source.inventory`).bytes.toString("utf8"));
+    requireSourceCount(corpus as ReviewedRealCorpus, realCorpusObject(inventory, `${corpus.id}.inventory`));
     for (const [label, ref] of [["source.inventory", corpus.source.inventory], ["environment.dependencies", corpus.environment.dependencies],
       ["expected.preservedHistory", corpus.expected.preservedHistory], ...Object.entries(corpus.reviewed).filter(([key]) => key !== "targetDocuments")] as [string, unknown][]) {
       realCorpusRef(base, ref, `${corpus.id}.${label}`);
@@ -2610,7 +2668,7 @@ function command(run){
  assert.ok(!argv.some(value=>/real-corpus-controller|AIT_CORPUS_DIRS|AIT_REAL_CORPUS_INPUTS|module_root_real_corpus_migration/.test(value)),'A corpus controller cannot recurse into itself');
  assert.ok(run.collection!==undefined&&Array.isArray(run.collection)&&run.collection.length>0,'A reviewed real collection filter is required');
  if(argv.some(value=>/system-contracts\.test|dogfood\.test/.test(value))){
-  const selected=rootRuns[run.id];assert.ok(corpus.id==='ait-core-v0.21'&&selected,'Only the reviewed core TEST identities may run their own root group');
+  const selected=rootRuns[run.id];assert.ok(corpus.id==='ait-core'&&selected,'Only the reviewed core TEST identities may run their own root group');
   assert.equal(run.testChunkId,selected.owner);
   if(run.id==='quality-system_contract_tests'){
    const npmCli=executable('npmCli');assert.equal(path.basename(npmCli),'npm-cli.js');
@@ -2624,7 +2682,7 @@ function command(run){
  }
  assert.ok(run.collection.every(value=>argv.some(arg=>arg.includes(value))),'Run must include its reviewed collection');return argv.map(value=>'"'+value+'"').join(' ');
 }
-async function finish(round){const inspection=await ok('version.inspect',{version:round.version}),required=inspection.acceptance.required_runs;const configured=acceptanceData.rounds.find(x=>x.version===round.version);assert.ok(configured&&Array.isArray(configured.runs));if(corpus.id==='ait-core-v0.21'){const build=configured.runs.filter(run=>run.id==='quality-system_contract_tests');assert.equal(build.length,1);assert.deepEqual(build[0].after??[],[]);for(const run of configured.runs)if(run.id!=='quality-system_contract_tests')assert.ok((run.after??[]).includes('quality-system_contract_tests'),'Every actual core run must wait for the existing build-and-quality owner');}assert.deepEqual(configured.runs.map(x=>x.id).sort(),required.map(x=>x.id).sort());if(round.version===corpus.expected.migrationVersion)assert.deepEqual(required.map(x=>x.id).sort(),[...corpus.expected.requiredRunIds].sort());const runs=configured.runs.map(run=>{const actual=required.find(x=>x.id===run.id);assert.equal(actual.test_chunk,run.testChunkId);assert.ok(Number.isSafeInteger(run.timeoutMs)&&run.timeoutMs>0);return {id:run.id,testChunkId:run.testChunkId,command:command(run),after:run.after??[],timeoutMs:run.timeoutMs};});assert.ok(runs.length>0);await ok('acceptance.set',{command:configured.label,plan:{protocol:'spec-evolution/1',version:round.version,runs}});const accepted=await ok('acceptance.run');assert.equal(accepted.ran,true);assert.equal(accepted.passed,true);assert.equal(accepted.layered.complete,true);assert.deepEqual(accepted.layered.uncovered_runs,[]);const after=await ok('version.inspect',{version:round.version});assert.equal(after.acceptance.complete,true);const confirmed=await ok('version.confirm',{version:round.version});assert.equal(confirmed.passed,true);const merged=await ok('version.merge',{version:round.version});assert.equal(merged.git,'committed');return merged;}
+async function finish(round){const inspection=await ok('version.inspect',{version:round.version}),required=inspection.acceptance.required_runs;const configured=acceptanceData.rounds.find(x=>x.version===round.version);assert.ok(configured&&Array.isArray(configured.runs));if(corpus.id==='ait-core'){const build=configured.runs.filter(run=>run.id==='quality-system_contract_tests');assert.equal(build.length,1);assert.deepEqual(build[0].after??[],[]);for(const run of configured.runs)if(run.id!=='quality-system_contract_tests')assert.ok((run.after??[]).includes('quality-system_contract_tests'),'Every actual core run must wait for the existing build-and-quality owner');}assert.deepEqual(configured.runs.map(x=>x.id).sort(),required.map(x=>x.id).sort());if(round.version===corpus.expected.migrationVersion)assert.deepEqual(required.map(x=>x.id).sort(),[...corpus.expected.requiredRunIds].sort());const runs=configured.runs.map(run=>{const actual=required.find(x=>x.id===run.id);assert.equal(actual.test_chunk,run.testChunkId);assert.ok(Number.isSafeInteger(run.timeoutMs)&&run.timeoutMs>0);return {id:run.id,testChunkId:run.testChunkId,command:command(run),after:run.after??[],timeoutMs:run.timeoutMs};});assert.ok(runs.length>0);await ok('acceptance.set',{command:configured.label,plan:{protocol:'spec-evolution/1',version:round.version,runs}});const accepted=await ok('acceptance.run');assert.equal(accepted.ran,true);assert.equal(accepted.passed,true);assert.equal(accepted.layered.complete,true);assert.deepEqual(accepted.layered.uncovered_runs,[]);const after=await ok('version.inspect',{version:round.version});assert.equal(after.acceptance.complete,true);const confirmed=await ok('version.confirm',{version:round.version});assert.equal(confirmed.passed,true);const merged=await ok('version.merge',{version:round.version});assert.equal(merged.git,'committed');return merged;}
 const sortRecords=items=>[...items].sort((a,b)=>canonical(a).localeCompare(canonical(b)));
 function normalizedCoverage(record){return {...record,subjects:[...record.subjects].sort(),testTdds:[...record.testTdds].sort(),childTests:[...record.childTests].sort(),unitTargets:[...record.unitTargets].sort(),requiredRuns:sortRecords(record.requiredRuns)};}
 function normalizeGraph(graph){assert.ok(Array.isArray(graph.specs)&&Array.isArray(graph.edges));const ids=new Map(graph.specs.map(item=>[item.uri,item.chunk_id]));return {nodes:graph.specs.map(item=>({id:item.chunk_id,file:item.file,layer:item.type,containing_chunk:item.metadata.containingChunk,role:item.metadata.role})).sort((a,b)=>a.id.localeCompare(b.id)),edges:sortRecords(graph.edges.map(item=>({src:ids.get(item.src),dst:ids.get(item.dst),rel:item.rel}))),artifactBindings:sortRecords(graph.specs.flatMap(item=>item.metadata.artifact_binding?[item.metadata.artifact_binding]:[])),testCoverage:sortRecords(graph.specs.flatMap(item=>item.metadata.test_coverage?[normalizedCoverage(item.metadata.test_coverage)]:[])),interfaceExports:sortRecords(graph.specs.flatMap(item=>(item.metadata.interface_exports??[]).map(({contractSha256,...record})=>record))),dependencyUses:sortRecords(graph.specs.flatMap(item=>(item.metadata.dependency_uses??[]).map(record=>({...record,symbols:[...record.symbols].sort()}))))};}
@@ -2699,6 +2757,59 @@ async function realCorpusReadOnlyState(root: string, timeout: number): Promise<D
   }));
   return records;
 }
+function inputRelativePath(value: unknown, field: string): string {
+  const file = inputString(value, field);
+  if (path.isAbsolute(file) || file.includes("\\") || file.split("/").some((part) => !part || part === "." || part === "..")) {
+    throw new Error(`${field}: invalid relative path`);
+  }
+  return file;
+}
+function requireMergedSourceVersion(host: string, version: string): void {
+  const metadata = yaml(metaFile(host, version));
+  if (metadata.version !== version || !(metadata.phase === "merged" || metadata.merged_at != null)) {
+    throw new Error(`Source version ${version} does not identify actual merged metadata`);
+  }
+}
+function verifyCopiedCorpusSource(corpus: ReviewedRealCorpus, inventory: Data, host: string): void {
+  requireMergedSourceVersion(host, corpus.source.version);
+  expect(inventory.D ?? inventory.docsCommit).toBe(corpus.source.docsCommit);
+  expect(inventory.C ?? inventory.codeCommit).toBe(corpus.source.codeCommit);
+  requireSourceCount(corpus, inventory);
+  if (!Array.isArray(inventory.documents) || inventory.documents.length === 0) throw new Error(`${corpus.id}: complete source documents are required`);
+  const documents = snapshot(path.join(projectDocs(host), "docs"));
+  const files = inventory.documents.map((document: Data) => inputRelativePath(document.file, `${corpus.id}.source.document`));
+  expect(new Set(files).size, "Duplicate reviewed source document").toBe(files.length);
+  expect([...documents.keys()].sort(), "Inventory must cover the complete actual source document set").toEqual([...files].sort());
+  if (inventory.counts?.documents !== undefined) expect(inventory.counts.documents).toBe(documents.size);
+  const chunks = new Map<string, string>();
+  for (const document of inventory.documents as Data[]) {
+    const bytes = documents.get(document.file)!;
+    expect(bytes.length, document.file).toBe(document.bytes); expect(hash(bytes), document.file).toBe(document.sha256);
+    const parsed = inputData(parseSpecDocument({ file: document.file, version: { kind: "version", id: corpus.source.version }, content: bytes.toString("utf8") }), `${corpus.id}:${document.file}`);
+    expect(parsed.document.sha256, "Parsed source must preserve the actual document bytes").toBe(document.sha256);
+    if (document.chunkIds !== undefined) expect(parsed.chunks.map((item) => item.id).sort()).toEqual([...document.chunkIds].sort());
+    for (const item of parsed.chunks) {
+      if (chunks.has(item.id)) throw new Error(`${corpus.id}: duplicate actual source chunk ${item.id}`);
+      chunks.set(item.id, document.file);
+    }
+  }
+  requireSourceCount(corpus, inventory, chunks.size);
+  for (const [name, expected] of [["chunks-index.yaml", inventory.chunkIndexSha256], ["specgraph.yaml", inventory.graphSha256]] as const) {
+    expect(expected).toMatch(/^[0-9a-f]{64}$/);
+    expect(hash(fs.readFileSync(path.join(projectDocs(host), ".meta", name)))).toBe(expected);
+  }
+  const index = yaml(path.join(projectDocs(host), ".meta", "chunks-index.yaml"));
+  expect(Array.isArray(index.chunks)).toBe(true);
+  requireSourceCount(corpus, inventory, index.chunks.length);
+  expect(new Set(index.chunks.map((item: Data) => item.id)).size).toBe(chunks.size);
+  for (const item of index.chunks as Data[]) {
+    expect(chunks.get(item.id), `Actual indexed source ${item.id}`).toBe(inputRelativePath(item.file, "source index file").replace(/\.md$/, "") + ".md");
+  }
+  const graph = yaml(path.join(projectDocs(host), ".meta", "specgraph.yaml"));
+  expect(Array.isArray(graph.specs)).toBe(true);
+  expect(graph.specs.map((item: Data) => item.chunk_id).sort(), "Raw source graph and actual source chunks must agree").toEqual([...chunks.keys()].sort());
+  console.info(`[system-contracts] source ${corpus.id}: version=${corpus.source.version}; docs=${corpus.source.docsCommit}; code=${corpus.source.codeCommit}; documents=${documents.size}; chunks=${chunks.size}; full document/index/graph bytes verified`);
+}
 async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: string): Promise<void> {
   const originals = [path.resolve(corpus.source.projectRoot), path.resolve(corpus.source.docsRoot)];
   const originalState = [];
@@ -2728,43 +2839,42 @@ async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: 
       expect(fs.existsSync(path.join(destination, ".git", "objects", "info", "alternates"))).toBe(false);
     }
     const inventory = JSON.parse(realCorpusRef(inputBase, corpus.source.inventory, `${corpus.id}.inventory`).bytes.toString("utf8")) as Data;
-    expect(inventory.D ?? inventory.docsCommit).toBe(corpus.source.docsCommit); expect(inventory.C ?? inventory.codeCommit).toBe(corpus.source.codeCommit);
-    if (corpus.id === "python-ait-v3.5") {
-      expect(inventory.originalD).toBe("41f091066fa27a9b89ce21dda700c3d9a117d3ce");
-      expect(inventory.originalC).toBe("de7b16661d7fb11dc548ca603a28b82c144e32fa");
-      expect(corpus.source.docsCommit).not.toBe(inventory.originalD); expect(corpus.source.codeCommit).not.toBe(inventory.originalC);
+    verifyCopiedCorpusSource(corpus, inventory, host);
+    if (corpus.id === "python-ait" && inventory.sourcePreparation !== undefined) {
+      for (const field of ["originalD", "originalC"]) expect(inventory[field], `Python ${field}`).toMatch(/^[0-9a-f]{40,64}$/);
       const preparation = realCorpusObject(inventory.sourcePreparation, "Python source preparation");
-      expect(preparation.version).toBe("v3.7");
+      expect(preparation.version).toMatch(/^v\d+\.\d+$/);
+      requireMergedSourceVersion(host, preparation.version);
       const preparationReview = JSON.parse(realCorpusRef(inputBase, preparation.review, "Python actual prepared source review").bytes.toString("utf8")) as Data;
       expect(preparationReview).toMatchObject({ original: inventory.originalD, prepared: corpus.source.docsCommit, code: corpus.source.codeCommit,
-        expectedSourceChunks: 194, documentCount: 106, unchanged: 106, changed: [] });
-      const completed = realCorpusObject(preparationReview.preparation ?? preparationReview.completion, "Python actual preparation completion");
-      expect(completed.after).toEqual({ host: corpus.source.codeCommit, docs: corpus.source.docsCommit });
-      expect(completed.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0 });
-      expect(completed.migration).toMatchObject({ eligible: true, blockers: [] });
-      expect(Array.isArray(completed.templates) && completed.templates.length === 3).toBe(true);
-      for (const [layer, expectedSha] of [["PRD", "383efe0e59930c2fb479c69a546d5fb10ca7b61953b44cb1bad0c3ef3d5b6535"],
-        ["FSD", "eb1ffa78f8c47c2f8ea9da4e8cac2f5272dc59854008fdd29ee3974bcafc2287"],
-        ["TDD", "656a992d53d1f3f4f5a6767d2e711f99d57e41f33204323f0e6f079a9224ef46"]] as const) {
-        const relative = `skill/ait/templates/TEMPLATE-${layer}-AIT-DRAFT.md`;
-        expect(hash(fs.readFileSync(path.join(host, relative)))).toBe(expectedSha);
-        expect((await checked("git", ["--literal-pathspecs", "ls-files", "--", relative], host)).trim()).toBe(relative);
-      }
+        expectedSourceChunks: corpus.source.expectedChunkCount, documentCount: inventory.documents.length, unchanged: inventory.documents.length, changed: [] });
+      expect(Array.isArray(preparationReview.documents)).toBe(true);
+      expect(preparationReview.documents.map((item: Data) => item.file).sort()).toEqual(inventory.documents.map((item: Data) => item.file).sort());
       await checked("git", ["cat-file", "-e", `${inventory.originalC}^{commit}`], host);
       await checked("git", ["cat-file", "-e", `${inventory.originalD}^{commit}`], projectDocs(host));
+      for (const document of inventory.documents as Data[]) {
+        const reviews = preparationReview.documents.filter((item: Data) => item.file === document.file);
+        expect(reviews).toHaveLength(1);
+        expect(reviews[0]).toMatchObject({ beforeSha256: document.sha256, afterSha256: document.sha256, sameBytes: true });
+      }
+      const completed = realCorpusObject(preparationReview.preparation ?? preparationReview.completion, "Python actual preparation completion");
+      expect(completed.after).toEqual({ host: corpus.source.codeCommit, docs: corpus.source.docsCommit });
+      expect(completed.merged).toMatchObject({ version: preparation.version, git: "committed" });
+      expect(completed.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      expect(completed.migration).toMatchObject({ eligible: true, blockers: [] });
+      expect(Array.isArray(completed.templates) && completed.templates.length > 0).toBe(true);
+      const templateRoot = inputString(inventory.host ?? corpus.source.projectRoot, "Python recorded template project");
+      expect(path.isAbsolute(templateRoot)).toBe(true);
+      const templates = new Set<string>();
+      for (const template of completed.templates as Data[]) {
+        const target = inputString(template.target, "Python prepared template target");
+        const relative = inputRelativePath((path.isAbsolute(target) ? path.relative(templateRoot, target) : target).replace(/\\/g, "/"), "Python prepared template");
+        expect(templates.has(relative), "Duplicate prepared template").toBe(false); templates.add(relative);
+        expect(template.sha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(hash(fs.readFileSync(path.join(host, relative)))).toBe(template.sha256);
+        expect((await checked("git", ["--literal-pathspecs", "ls-files", "--", relative], host)).trim()).toBe(relative);
+      }
     }
-    expect(inventory.counts?.chunks ?? inventory.expectedChunks).toBe(corpus.source.expectedChunkCount);
-    expect(Array.isArray(inventory.documents) && inventory.documents.length > 0).toBe(true);
-    for (const document of inventory.documents) {
-      expect(typeof document.file === "string" && !path.isAbsolute(document.file) && !document.file.split("/").includes("..")).toBe(true);
-      const bytes = fs.readFileSync(path.join(projectDocs(host), "docs", document.file));
-      expect(bytes.length, document.file).toBe(document.bytes); expect(hash(bytes), document.file).toBe(document.sha256);
-    }
-    for (const [name, expected] of [["chunks-index.yaml", inventory.chunkIndexSha256], ["specgraph.yaml", inventory.graphSha256]] as const) {
-      expect(expected).toMatch(/^[0-9a-f]{64}$/);
-      expect(hash(fs.readFileSync(path.join(projectDocs(host), ".meta", name)))).toBe(expected);
-    }
-    const index = yaml(path.join(projectDocs(host), ".meta", "chunks-index.yaml")); expect(index.chunks).toHaveLength(corpus.source.expectedChunkCount);
     const protectedArtifacts = new Map<string, Buffer | null>();
     for (const file of corpus.expected.optionalProtectedArtifacts) {
       expect(file !== "" && !path.isAbsolute(file) && !file.includes("\\") && !file.split("/").some((part) => part === ".." || part === "." || part === "")).toBe(true);
@@ -2868,12 +2978,238 @@ describe("module_root_real_corpus_migration", () => {
       expect(REAL_CORPUS_INPUTS, "Set AIT_REAL_CORPUS_INPUTS to the reviewed INPUTS.json; real corpora cannot silently skip").not.toBe("");
       readRealCorpusInputs(REAL_CORPUS_INPUTS);
     });
-    for (const id of ["ait-core-v0.21", "python-ait-v3.5"] as const) {
+    for (const id of ["ait-core", "python-ait"] as const) {
       it(`migrates, iterates and restores the installed actual ${id} without touching its original`, async () => {
         const { manifest, base } = readRealCorpusInputs(REAL_CORPUS_INPUTS);
         const corpus = manifest.corpora.find((item) => item.id === id)!;
         await executeReviewedRealCorpus(corpus, base);
       }, TIMEOUT);
     }
+  }
+});
+
+interface CandidateCounts { documents: number; chunks: number; artifacts: number; testCoverage: number; requiredRuns: number }
+interface CandidateInput {
+  snapshot: Specs.Snapshot;
+  policy: Specs.ValidationPolicy;
+  counts: CandidateCounts;
+}
+function inputChoice<T extends string>(value: unknown, choices: readonly T[], field: string): T {
+  if (typeof value !== "string" || !choices.includes(value as T)) throw new Error(`${field}: invalid choice`);
+  return value as T;
+}
+function nullableInputString(value: unknown, field: string): string | null {
+  return value === null ? null : inputString(value, field);
+}
+function readCandidateGraph(raw: unknown): GraphChanges {
+  const graph = inputRecord(raw, ["nodes", "add", "remove", "artifacts", "tests", "interfaces", "uses"], "candidate.graph");
+  const sets = (name: string): unknown[] => {
+    const section = inputRecord(graph[name], ["set", "remove"], `candidate.graph.${name}`);
+    if (!Array.isArray(section.set) || !Array.isArray(section.remove) || section.remove.length !== 0) {
+      throw new Error(`candidate.graph.${name}: a complete candidate requires set and empty remove arrays`);
+    }
+    return section.set;
+  };
+  if (!Array.isArray(graph.add) || !Array.isArray(graph.remove) || graph.remove.length !== 0) {
+    throw new Error("candidate.graph: complete current edges require add and an empty remove array");
+  }
+  return {
+    nodes: { set: sets("nodes").map((rawNode, index) => {
+      const field = `candidate.graph.nodes.set[${index}]`, node = inputRecord(rawNode, ["id", "file", "layer", "containing_chunk", "role"], field);
+      return { id: inputString(node.id, `${field}.id`), file: inputRelativePath(node.file, `${field}.file`),
+        layer: inputChoice(node.layer, ["prd", "fsd", "tdd"] as const, `${field}.layer`),
+        containing_chunk: nullableInputString(node.containing_chunk, `${field}.containing_chunk`),
+        role: inputChoice(node.role, ["root", "responsibility", "test"] as const, `${field}.role`) };
+    }), remove: [] },
+    add: graph.add.map((rawEdge: unknown, index: number) => {
+      const field = `candidate.graph.add[${index}]`, edge = inputRecord(rawEdge, ["src", "dst", "rel"], field);
+      return { src: inputString(edge.src, `${field}.src`), dst: inputString(edge.dst, `${field}.dst`),
+        rel: inputChoice(edge.rel, ["derives", "decomposes", "details", "depends_on"] as const, `${field}.rel`) };
+    }),
+    remove: [],
+    artifacts: { set: sets("artifacts").map((rawArtifact, index) => {
+      const field = `candidate.graph.artifacts.set[${index}]`, artifact = inputRecord(rawArtifact, ["tdd_root", "target_file"], field);
+      return { tdd_root: inputString(artifact.tdd_root, `${field}.tdd_root`), target_file: inputRelativePath(artifact.target_file, `${field}.target_file`) };
+    }), remove: [] },
+    tests: { set: sets("tests").map((rawTest, index) => {
+      const field = `candidate.graph.tests.set[${index}]`, test = inputRecord(rawTest,
+        ["test_chunk", "kind", "test_tdd_roots", "subjects", "child_tests", "unit_targets", "runs"], field);
+      if (!Array.isArray(test.runs)) throw new Error(`${field}.runs: expected an array`);
+      return { test_chunk: inputString(test.test_chunk, `${field}.test_chunk`), kind: inputChoice(test.kind, ["unit", "module"] as const, `${field}.kind`),
+        test_tdd_roots: inputStrings(test.test_tdd_roots, `${field}.test_tdd_roots`), subjects: inputStrings(test.subjects, `${field}.subjects`),
+        child_tests: inputStrings(test.child_tests, `${field}.child_tests`), unit_targets: inputStrings(test.unit_targets, `${field}.unit_targets`),
+        runs: test.runs.map((rawRun: unknown, ordinal: number) => {
+          const label = `${field}.runs[${ordinal}]`, run = inputRecord(rawRun, ["id", "test_tdd_root", "scenario_chunk"], label);
+          return { id: inputString(run.id, `${label}.id`), test_tdd_root: inputString(run.test_tdd_root, `${label}.test_tdd_root`),
+            scenario_chunk: nullableInputString(run.scenario_chunk, `${label}.scenario_chunk`) };
+        }) };
+    }), remove: [] },
+    interfaces: { set: sets("interfaces").map((rawInterface, index) => {
+      const field = `candidate.graph.interfaces.set[${index}]`, item = inputRecord(rawInterface,
+        ["boundary_chunk", "symbol", "definition_chunk", "implementation_chunk"], field);
+      return { boundary_chunk: inputString(item.boundary_chunk, `${field}.boundary_chunk`), symbol: inputString(item.symbol, `${field}.symbol`),
+        definition_chunk: inputString(item.definition_chunk, `${field}.definition_chunk`), implementation_chunk: inputString(item.implementation_chunk, `${field}.implementation_chunk`) };
+    }), remove: [] },
+    uses: { set: sets("uses").map((rawUse, index) => {
+      const field = `candidate.graph.uses.set[${index}]`, use = inputRecord(rawUse,
+        ["consumer_chunk", "provider_chunk", "symbols", "boundary_consumer", "boundary_provider"], field);
+      return { consumer_chunk: inputString(use.consumer_chunk, `${field}.consumer_chunk`), provider_chunk: inputString(use.provider_chunk, `${field}.provider_chunk`),
+        symbols: inputStrings(use.symbols, `${field}.symbols`), boundary_consumer: inputString(use.boundary_consumer, `${field}.boundary_consumer`),
+        boundary_provider: inputString(use.boundary_provider, `${field}.boundary_provider`) };
+    }), remove: [] },
+  };
+}
+function readCandidateInputs(file: string): CandidateInput {
+  const absolute = path.resolve(file), stat = fs.lstatSync(absolute);
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("AIT_SPEC_CANDIDATE_INPUTS must identify an unlinked regular JSON file");
+  const base = fs.realpathSync(path.dirname(absolute));
+  const manifest = inputRecord(JSON.parse(fs.readFileSync(absolute, "utf8")),
+    ["schema", "project", "version", "documents", "graph", "policy", "expected"], "candidate");
+  if (manifest.schema !== "ait-spec-candidate-inputs/1") throw new Error("candidate.schema: expected ait-spec-candidate-inputs/1");
+  const rawProject = inputRecord(manifest.project, ["cwd", "docsRoot", "metaRoot"], "candidate.project");
+  for (const key of ["cwd", "docsRoot", "metaRoot"]) {
+    if (!path.isAbsolute(inputString(rawProject[key], `candidate.project.${key}`))) throw new Error(`candidate.project.${key}: expected an absolute path`);
+  }
+  const project = rawProject as Specs.Snapshot["project"];
+  const rawVersion = realCorpusObject(manifest.version, "candidate.version");
+  const kind = inputChoice(rawVersion.kind, ["baseline", "version"] as const, "candidate.version.kind");
+  inputRecord(rawVersion, kind === "baseline" ? ["kind"] : ["kind", "id"], "candidate.version");
+  if (kind === "version" && !/^v\d+\.\d+$/.test(inputString(rawVersion.id, "candidate.version.id"))) throw new Error("candidate.version.id: invalid version");
+  const version: Specs.Snapshot["version"] = kind === "baseline" ? { kind } : { kind, id: rawVersion.id };
+  const parsedPolicy = SpecsValidationPolicySchema.safeParse(manifest.policy);
+  if (!parsedPolicy.success) throw new Error(`candidate.policy: ${parsedPolicy.error.message}`);
+  const policy = parsedPolicy.data;
+  if (policy.profile !== "spec-evolution/1" || policy.strictCore !== true) throw new Error("candidate.policy: final candidates require strict spec-evolution/1 policy");
+  const graph = readCandidateGraph(JSON.parse(realCorpusRef(base, manifest.graph, "candidate.graph").bytes.toString("utf8")));
+  const facts = new Map(graph.nodes.set.map((node) => [node.id, node]));
+  if (facts.size !== graph.nodes.set.length) throw new Error("candidate.graph.nodes: duplicate node identities");
+  if (!Array.isArray(manifest.documents) || manifest.documents.length === 0) throw new Error("candidate.documents: complete documents are required");
+  const documents: Specs.DocumentSnapshot[] = [], chunks: Specs.Chunk[] = [], files = new Set<string>(), ids = new Set<string>();
+  for (const [index, rawDocument] of manifest.documents.entries()) {
+    const field = `candidate.documents[${index}]`, entry = inputRecord(rawDocument, ["file", "content"], field);
+    const documentFile = inputRelativePath(entry.file, `${field}.file`);
+    if (files.has(documentFile)) throw new Error(`${field}: duplicate document ${documentFile}`);
+    files.add(documentFile);
+    const content = realCorpusRef(base, entry.content, `${field}.content`);
+    const parsed = inputData(parseSpecDocument({ file: documentFile, version, content: content.bytes.toString("utf8") }), field);
+    if (parsed.document.sha256 !== content.ref.sha256) throw new Error(`${field}: document is not exact UTF-8 source bytes`);
+    documents.push(parsed.document);
+    for (const item of parsed.chunks) {
+      const fact = facts.get(item.id);
+      if (fact === undefined || fact.file !== documentFile) throw new Error(`${field}: missing explicit node reference for ${item.id}`);
+      if (ids.has(item.id)) throw new Error(`${field}: duplicate chunk ${item.id}`);
+      ids.add(item.id);
+      chunks.push({ ...item, file: documentFile, layer: fact.layer, role: fact.role, containingChunk: fact.containing_chunk });
+    }
+  }
+  if (ids.size !== facts.size) throw new Error("candidate.graph.nodes: explicit nodes differ from the complete parsed source chunks");
+  const fileForTdd = (id: string): string => {
+    const node = facts.get(id);
+    if (node === undefined || node.layer !== "tdd" || node.role !== "root" || node.containing_chunk !== null) {
+      throw new Error(`candidate.graph: missing explicit TDD root reference ${id}`);
+    }
+    return node.file;
+  };
+  const body: Omit<Specs.Snapshot, "revision"> = {
+    profile: "spec-evolution/1", project, version, documents, chunks, edges: graph.add,
+    artifacts: graph.artifacts.set.map((item) => ({ tdd: fileForTdd(item.tdd_root), owner: item.tdd_root, target: item.target_file })),
+    testCoverage: graph.tests.set.map((item) => ({ test: item.test_chunk, kind: item.kind, subjects: item.subjects,
+      testTdds: item.test_tdd_roots.map(fileForTdd), childTests: item.child_tests, unitTargets: item.unit_targets,
+      requiredRuns: item.runs.map((run) => ({ id: run.id, testTdd: fileForTdd(run.test_tdd_root), scenario: run.scenario_chunk })) })),
+    interfaceExports: [], dependencyUses: graph.uses.set.map((item) => ({ consumer: item.consumer_chunk, provider: item.provider_chunk,
+      symbols: item.symbols, boundaryConsumer: item.boundary_consumer, boundaryProvider: item.boundary_provider })), retiring: [],
+  };
+  let snapshot: Specs.Snapshot = { ...body, revision: inputData(hashSnapshot(body), "candidate source snapshot hash") };
+  body.interfaceExports = graph.interfaces.set.map((item) => {
+    const projected = inputData(readChunk({ snapshot, chunk: item.boundary_chunk, projection: "public-interface" }), `candidate interface ${item.boundary_chunk}`);
+    if (projected.state !== "present" || projected.content.trim() === "") throw new Error(`candidate interface ${item.boundary_chunk}: nonempty real public-interface projection is required`);
+    return { boundary: item.boundary_chunk, symbol: item.symbol, definition: item.definition_chunk, implementation: item.implementation_chunk,
+      contractSha256: hash(Buffer.from(projected.content, "utf8")) };
+  });
+  snapshot = { ...body, revision: inputData(hashSnapshot(body), "candidate complete snapshot hash") };
+  const counts: CandidateCounts = { documents: documents.length, chunks: chunks.length, artifacts: body.artifacts.length,
+    testCoverage: body.testCoverage.length, requiredRuns: body.testCoverage.reduce((total, item) => total + item.requiredRuns.length, 0) };
+  const expected = inputRecord(manifest.expected, Object.keys(counts), "candidate.expected");
+  for (const key of Object.keys(counts) as (keyof CandidateCounts)[]) {
+    const count = inputCount(expected[key], `candidate.expected.${key}`);
+    if (count !== counts[key]) throw new Error(`candidate.expected.${key}: expected ${count}, actual ${counts[key]}`);
+  }
+  return { snapshot, policy, counts };
+}
+function checkCandidateInputs(file: string): void {
+  const { snapshot, policy, counts } = readCandidateInputs(file);
+  const report = inputData(validateSpec({ snapshot, validation: { stage: "final", pendingAllowed: false,
+    required: snapshot.chunks.map((item) => item.id), policy } }), "candidate final structural validation");
+  if (!report.passed || report.issues.length !== 0) throw new Error(`Candidate structure failed: ${JSON.stringify(report)}`);
+  console.info(`[system-contracts] reviewed candidate structure: ${JSON.stringify({ ...counts, revision: snapshot.revision, passed: report.passed })}; structural validation only; semantic review, artifact execution and F2/F3/F4 are separate evidence`);
+}
+
+function candidateInputFixture(): { directory: string; file: string; manifest: Data; graph: GraphChanges; save: () => void } {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ait-system-contracts-candidate-")); deliveries.add(directory);
+  const file = path.join(directory, "INPUTS.json"), documentFile = "prd/[PRD]-candidate.md";
+  const content = chunk("[PRD]-candidate", "完整原始候选正文 Ω。\n");
+  const reference = (file: string, bytes: Buffer): CorpusFileRef => { fs.mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
+    fs.writeFileSync(path.join(directory, file), bytes); return { file, bytes: bytes.length, sha256: hash(bytes) }; };
+  const graph: GraphChanges = { nodes: { set: [{ id: "[PRD]-candidate", file: documentFile, layer: "prd", role: "root", containing_chunk: null }], remove: [] },
+    add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } };
+  const manifest: Data = { schema: "ait-spec-candidate-inputs/1", project: { cwd: directory, docsRoot: projectDocs(directory), metaRoot: path.join(projectDocs(directory), ".meta") },
+    version: { kind: "version", id: "v9.0" }, documents: [{ file: documentFile, content: reference("candidate.md", Buffer.from(content, "utf8")) }],
+    graph: null, policy: { profile: "spec-evolution/1", configuredPolicy: { generationReceipts: "report", targetFileExistence: "warn", derivesResidue: "warn", artifactScopes: [] },
+      strictCore: true, fingerprint: "0".repeat(64) }, expected: { documents: 1, chunks: 1, artifacts: 0, testCoverage: 0, requiredRuns: 0 } };
+  const save = (): void => { manifest.graph = reference("graph.json", Buffer.from(JSON.stringify(graph), "utf8")); write(file, JSON.stringify(manifest)); };
+  save();
+  return { directory, file, manifest, graph, save };
+}
+describe("quality_system_contract_tests | reviewed candidate inputs", () => {
+  it("reads exact candidate source through the product parser without installing or writing a project", () => {
+    const fixture = candidateInputFixture(), before = snapshot(fixture.directory);
+    const candidate = readCandidateInputs(fixture.file);
+    expect(candidate.counts).toEqual(fixture.manifest.expected);
+    expect(candidate.snapshot.documents[0]!.content).toBe(fs.readFileSync(path.join(fixture.directory, "candidate.md"), "utf8"));
+    expect(candidate.snapshot.chunks[0]).toMatchObject({ role: "root", containingChunk: null, layer: "prd", file: "prd/[PRD]-candidate.md" });
+    expectSame(before, snapshot(fixture.directory));
+    expect(fs.existsSync(projectDocs(fixture.directory))).toBe(false);
+    expect(fs.existsSync(path.join(fixture.directory, "node_modules"))).toBe(false);
+  });
+  it("rejects missing immutable references, wrong hashes and paths outside the candidate directory", () => {
+    const fixture = candidateInputFixture(), original = fixture.manifest.graph;
+    fixture.manifest.graph = { ...original, file: "missing.json" }; write(fixture.file, JSON.stringify(fixture.manifest));
+    expect(() => readCandidateInputs(fixture.file)).toThrowError(/ENOENT/);
+    fixture.manifest.graph = { ...original, sha256: "0".repeat(64) }; write(fixture.file, JSON.stringify(fixture.manifest));
+    expect(() => readCandidateInputs(fixture.file)).toThrowError(/input bytes\/hash differ/);
+    fixture.manifest.graph = { ...original, file: "../graph.json" }; write(fixture.file, JSON.stringify(fixture.manifest));
+    expect(() => readCandidateInputs(fixture.file)).toThrowError(/invalid immutable file reference/);
+  });
+  it("rejects missing explicit node and artifact-owner references instead of inferring them from names", () => {
+    const fixture = candidateInputFixture();
+    fixture.graph.nodes.set[0]!.id = "[PRD]-other"; fixture.save();
+    expect(() => readCandidateInputs(fixture.file)).toThrowError(/missing explicit node reference/);
+    fixture.graph.nodes.set[0]!.id = "[PRD]-candidate";
+    fixture.graph.artifacts.set.push({ tdd_root: "[TDD]-missing", target_file: "src/missing.ts" }); fixture.save();
+    expect(() => readCandidateInputs(fixture.file)).toThrowError(/missing explicit TDD root reference/);
+  });
+  it("rejects duplicate real-corpus roles and source counts that disagree with inventory or actual chunks", () => {
+    expect(() => requireCorpusRoles([{ id: "ait-core" }, { id: "ait-core" }])).toThrowError(/duplicate roles/);
+    expect(() => requireCorpusRoles([{ id: "ait-core" }, { id: "python-ait" }])).not.toThrow();
+    const corpus = { id: "ait-core" as const, source: { expectedChunkCount: 3 }, expected: { requiredOldSourceCount: 3 } };
+    expect(() => requireSourceCount(corpus, { counts: { chunks: 3 }, expectedChunks: 3 }, 3)).not.toThrow();
+    expect(() => requireSourceCount(corpus, { counts: { chunks: 2 } }, 3)).toThrowError(/reviewed source count/);
+    expect(() => requireSourceCount(corpus, { counts: { chunks: 3 } }, 2)).toThrowError(/reviewed source count/);
+    expect(() => requireSourceCount({ ...corpus, expected: { requiredOldSourceCount: 2 } }, { counts: { chunks: 3 } }, 3)).toThrowError(/reviewed source count/);
+  });
+  it("rejects each reviewed candidate count when it differs from the actual parsed snapshot", () => {
+    const fixture = candidateInputFixture();
+    for (const key of ["documents", "chunks", "artifacts", "testCoverage", "requiredRuns"]) {
+      fixture.manifest.expected[key]++; fixture.save();
+      expect(() => readCandidateInputs(fixture.file)).toThrowError(new RegExp(`candidate.expected.${key}: expected .* actual`));
+      fixture.manifest.expected[key]--;
+    }
+  });
+  if (SPEC_CANDIDATE_INPUTS === "") {
+    it.skip("external candidate structure NOT EXECUTED: missing AIT_SPEC_CANDIDATE_INPUTS; built-in contracts still run", () => {});
+  } else {
+    it("validates every supplied candidate node and exact count with the real final specification validator", () => {
+      checkCandidateInputs(SPEC_CANDIDATE_INPUTS);
+    });
   }
 });
