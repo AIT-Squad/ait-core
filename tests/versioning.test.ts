@@ -78,12 +78,14 @@ import { loadModel, saveModel, decodeRecord } from "../src/foundation/yaml.js";
 import { loadConfig, writeLocalConfig } from "../src/foundation/config.js";
 import {
   ChangeRecordSchema,
+  hashSnapshot,
   SpecGraphSchema,
   VersionMetaSchema,
   type ChangeRecord,
   type Specs,
   type VersionMeta,
 } from "../src/doc-model/schemas.js";
+import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
 import { NewModelManager, applyLayerDecision, confirmLayer, reviewLayer, reopenLayer, readPendingLayerImpacts } from "../src/new-model/model-manager.js";
@@ -103,6 +105,7 @@ import {
   readLayerLifecycleState,
   encodeLayerLifecycleState,
   readLayerWorkingState,
+  prepareLayerSource,
   readLayerSource,
   listLayerSourcePaths,
 } from "../src/versioning/version-manager.js";
@@ -5193,6 +5196,100 @@ describe("unit_generation_coordinator | E4 unchanged first completion", () => {
 
 
 describe("unit_version_manager | current lifecycle and ordinary state", () => {
+  it("preserves a legacy index-only PRD summary through migration, accepted sources and the next discussion while rejecting real summary conflicts", { timeout: 120_000 }, async () => {
+    await e3WithEnvironment(async () => {
+      const { root, project } = await e2LegacyMigrationFixture();
+      const originalId = "[PRD]-demo", capturedSummary = "原索引摘要 Ω：完整承接旧产品边界";
+      // This labelled legacy fixture models an index-written summary, without
+      // changing the real legacy Markdown or manufacturing current progress.
+      const index = new IndexManager(root).loadBaseline();
+      const indexed = index.chunks.find((entry) => entry.id === originalId);
+      if (indexed === undefined) throw new Error("Legacy fixture lost its real PRD index entry");
+      indexed.summary = capturedSummary;
+      const indexFile = path.join(root.meta, "chunks-index.yaml");
+      saveModel(indexFile, index);
+      gitCommitAll(root.root, "legacy index-only summary fixture");
+      const indexBytes = fs.readFileSync(indexFile);
+      const legacy = e3Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "read genuine legacy index summary");
+      const original = legacy.semantic.chunks.find((entry) => entry.id === originalId)!;
+      const document = legacy.semantic.documents.find((entry) => entry.file === original.file)!;
+      const documentPath = path.join(root.docs, original.file), rawBytes = fs.readFileSync(documentPath);
+      const parsed = e3Data(parseSpecDocument({ file: document.file, version: document.version, content: document.content }), "parse original summary-free Markdown");
+      expect(parsed.chunks.find((entry) => entry.id === originalId)?.summary).toBeNull();
+      expect(original.summary).toBe(capturedSummary);
+      expect(document.content).not.toContain("@summary");
+      expect(Buffer.from(document.content, "utf8")).toEqual(rawBytes);
+      const preflight = e3Data(await readMigrationPreflight({ project }), "index-summary migration preflight");
+      e3Data(await openVersion({ project, version: e3VERSION, migration: {
+        protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint,
+      } }), "open index-summary migration");
+      const opened = e3Data(await readMutationSnapshot({ project, version: { kind: "version", id: e3VERSION } }), "captured legacy summary after open");
+      const expectOriginal = (snapshot: Specs.Snapshot) => {
+        expect(snapshot.migration?.sourceChunks.find((entry) => entry.id === originalId)).toEqual(original);
+        expect(snapshot.migration?.sourceDocuments.find((entry) => entry.file === document.file)).toEqual(document);
+        expect(document.sha256).toBe(e3Sha256(rawBytes));
+        for (const range of document.chunks) {
+          const bytes = rawBytes.subarray(range.startByte, range.endByte);
+          const source = snapshot.migration!.sourceChunks.find((entry) => entry.id === range.id)!;
+          expect(Buffer.from(source.content, "utf8")).toEqual(bytes);
+          expect(source.source.sha256).toBe(e3Sha256(bytes));
+          expect(range.sha256).toBe(source.source.sha256);
+        }
+      };
+      expectOriginal(opened.semantic);
+      const applied = await e3ReviewApply({ project, layer: "prd", scope: { kind: "prd", file: e3PRD_FILE },
+        changes: e3MigrationChanges({ snapshot: opened.semantic, layer: "prd", changes: e3PrdChanges() }) });
+      expect(applied.includeChunks).toContain(originalId);
+      const current = e3Data(await readMutationSnapshot({ project, version: { kind: "version", id: e3VERSION } }), "accepted migration summary");
+      expectOriginal(current.semantic);
+      const capture = e3Data(await readLayerWorkingState({ project, version: e3VERSION }), "actual accepted summary source reference");
+      if (capture === null) throw new Error("Summary migration did not persist current accepted facts");
+      const accepted = capture.state.acceptedFiles.find((entry) => entry.file === e3PRD_FILE)!;
+      expect(accepted.batchId).toBe(current.history!.batches.at(-1)!.id);
+      const source = e3Data(await readLayerSource({ project, version: e3VERSION, source: accepted.source }), "read saved index-summary source");
+      expectOriginal(source);
+      expect(source.revision).toBe(accepted.source.revision);
+      const stable = treeDigest(root.cwd);
+      const savedAgain = e3Data(await prepareLayerSource({ project, version: e3VERSION, snapshot: source }), "prepare the same complete summary source");
+      expect(savedAgain.source).toEqual(accepted.source);
+      expect(savedAgain.writes.changes).toEqual([]);
+      expect(e3Data(await readLayerSource({ project, version: e3VERSION, source: savedAgain.source }), "reread unchanged summary source")).toEqual(source);
+      const next = e3Data(await reviewLayer({ project, layer: "prd", request: e3REQUEST,
+        scope: { kind: "prd", file: e3PRD_FILE }, includeChunks: [originalId] }), "next discussion preserves accepted original metadata and bytes");
+      expect(next.input.migration?.sourceChunks.find((entry) => entry.id === originalId)).toEqual(original);
+      expect(next.input.items.some((item) => item.view === "before" && item.projection === "document"
+        && item.source.file === document.file && item.content === document.content && item.source.sha256 === document.sha256)).toBe(true);
+
+      for (const kind of ["explicit-raw-summary", "current-summary"] as const) {
+        const damaged = structuredClone(source);
+        const id = kind === "current-summary" ? damaged.chunks[0]!.id : originalId;
+        if (kind === "current-summary") damaged.chunks[0]!.summary = capturedSummary;
+        else {
+          const explicit = e3Data(parseSpecDocument({ file: document.file, version: document.version,
+            content: document.content.replace(`<!-- @id:${originalId} -->`, `<!-- @id:${originalId} -->\n<!-- @summary: Explicit raw summary -->`),
+          }), "actual explicit raw-summary negative source");
+          expect(explicit.chunks.find((entry) => entry.id === originalId)?.summary).toBe("Explicit raw summary");
+          damaged.migration!.sourceDocuments = damaged.migration!.sourceDocuments.map((entry) => entry.file === document.file ? explicit.document : entry);
+          damaged.migration!.sourceChunks = damaged.migration!.sourceChunks.map((entry) => {
+            const actual = explicit.chunks.find((candidate) => candidate.id === entry.id);
+            return entry.file !== document.file || actual === undefined ? entry : { ...entry, ...actual,
+              summary: entry.id === originalId ? capturedSummary : actual.summary };
+          });
+        }
+        const { revision: _revision, ...body } = damaged;
+        damaged.revision = e3Data(hashSnapshot(body), "hash exact negative summary metadata");
+        const refused = e4Failure(await prepareLayerSource({ project, version: e3VERSION, snapshot: damaged }), "SOURCE_INVALID");
+        expect(refused.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ chunk: id })]));
+        expect(refused.details?.effect).toBe("none");
+        expectSameDigest(stable, treeDigest(root.cwd));
+      }
+      expect(fs.readFileSync(indexFile)).toEqual(indexBytes);
+      expect(fs.readFileSync(documentPath)).toEqual(rawBytes);
+      expect(e3Data(await readLayerSource({ project, version: e3VERSION, source: accepted.source }), "original accepted source survives rejected summary changes")).toEqual(source);
+      expectSameDigest(stable, treeDigest(root.cwd));
+    });
+  });
+
   it("opens one empty round, preserves the complete request, commits real changes and rejects stale discussion tokens", { timeout: T }, async () => {
     await e3WithEnvironment(async () => {
       const fixture = await e3OpenFixture({ git: false });

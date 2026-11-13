@@ -1445,9 +1445,9 @@ function checkedLayerSourceSnapshot(value: unknown, project: Protocol.ProjectCon
     return failure("SOURCE_INVALID", "layer source snapshot belongs to another project or version");
   const { revision, ...body } = snapshot, actual = hashSnapshot(body); if (!actual.ok) return actual;
   if (actual.data !== revision) return failure("SOURCE_INVALID", "layer source semantic revision does not match its complete contents");
-  const groups = [{ chunks: snapshot.chunks, documents: snapshot.documents },
-    ...(snapshot.migration === undefined ? [] : [{ chunks: snapshot.migration.sourceChunks, documents: snapshot.migration.sourceDocuments }]),
-    ...snapshot.retiring];
+  const groups = [{ role: "current", chunks: snapshot.chunks, documents: snapshot.documents },
+    ...(snapshot.migration === undefined ? [] : [{ role: "migration", chunks: snapshot.migration.sourceChunks, documents: snapshot.migration.sourceDocuments }]),
+    ...snapshot.retiring.map((slice) => ({ role: "retiring", chunks: slice.chunks, documents: slice.documents }))];
   for (const group of groups) {
     const chunks = new Map(group.chunks.map((chunk) => [chunk.id, chunk]));
     const found = new Set<string>();
@@ -1457,8 +1457,12 @@ function checkedLayerSourceSnapshot(value: unknown, project: Protocol.ProjectCon
         return failure("SOURCE_INVALID", "layer source document does not match its complete original ranges", { file: document.file });
       for (const actualChunk of read.data.chunks) {
         const chunk = chunks.get(actualChunk.id);
+        // Immutable migration sources may preserve an old index-only summary.
+        // An explicit raw summary, current source or retiring source stays exact.
+        const summaryMatches = chunk?.summary === actualChunk.summary ||
+          group.role === "migration" && actualChunk.summary === null;
         if (found.has(actualChunk.id) || chunk === undefined || chunk.file !== document.file || chunk.content !== actualChunk.content ||
-            chunk.title !== actualChunk.title || chunk.summary !== actualChunk.summary || chunk.startLine !== actualChunk.startLine ||
+            chunk.title !== actualChunk.title || !summaryMatches || chunk.startLine !== actualChunk.startLine ||
             canonicalJson(chunk.source) !== canonicalJson(actualChunk.source))
           return failure("SOURCE_INVALID", "layer source chunk does not match its complete original document", { file: document.file, chunk: actualChunk.id });
         found.add(actualChunk.id);
