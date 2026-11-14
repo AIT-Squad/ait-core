@@ -14,6 +14,7 @@ import {
   materializeSpecStorage,
   type Specs,
 } from "../doc-model/schemas.js";
+import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
 import { resolveSources } from "../context/sources.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
@@ -26,9 +27,11 @@ import { planDelivery, prepareDelivery } from "../orchestration/context-delivery
 import {
   inspectArtifact,
   planGenerationResult,
+  readGenerationRecords,
   recordGenerationResult,
   resolveGenerationToken,
   resolveRetiringBeforeSnapshot,
+  type ArtifactReuseRecord,
   type Delivery,
   type PreparedGenerationResult,
   type Receipt,
@@ -54,6 +57,11 @@ interface GenerationSource {
   artifact: Specs.ArtifactResolution;
   before?: Specs.Snapshot;
   retirementSource?: Specs.SelectedRetirementSource;
+}
+
+interface MigrationReuseReplacement {
+  reuse: ArtifactReuseRecord;
+  manifest: Evidence.Manifest;
 }
 
 function success<T>(data: T): Protocol.Result<T> {
@@ -374,10 +382,11 @@ async function readGenerationSource(input: {
   });
 }
 
-function ensureMigrationActionAllowed(
+async function ensureMigrationActionAllowed(
   source: GenerationSource,
   action: "write" | "delete",
-): Protocol.Result<null> {
+  binding?: TokenBinding,
+): Protocol.AsyncResult<MigrationReuseReplacement | null> {
   const migration = source.mutation.semantic.migration;
   if (migration === undefined) return success(null);
   if (action === "delete") {
@@ -396,13 +405,6 @@ function ensureMigrationActionAllowed(
   }
   const dispositions = migration.dispositions.artifacts.filter((item) =>
     item.target_tdd_root === source.artifact.owner);
-  if (dispositions.some((item) => item.action === "reuse")) {
-    return failure(
-      "GENERATION_INVALID",
-      `migration reuse must be verified by the reuse evidence owner: ${source.artifact.target}`,
-      { file: source.artifact.target },
-    );
-  }
   if (dispositions.some((item) => item.action === "retire")) {
     return failure(
       "MIGRATION_INCOMPLETE",
@@ -410,7 +412,81 @@ function ensureMigrationActionAllowed(
       { file: source.artifact.target },
     );
   }
-  return success(null);
+  const reused = dispositions.filter((item) => item.action === "reuse");
+  if (reused.length === 0) return success(null);
+  const target = source.artifact.target;
+  const disposition = reused[0];
+  const states = migration.artifactStates.filter((item) => item.sourcePath === target);
+  const origins = migration.artifacts.filter((item) => item.path === target);
+  const expected = migration.expectedArtifacts.filter((item) => item.path === target);
+  const state = states[0];
+  if (source.mutation.semantic.version.kind !== "version" || reused.length !== 1 ||
+      disposition === undefined || disposition.source_path !== target ||
+      migration.dispositions.artifacts.filter((item) => item.source_path === target).length !== 1 ||
+      states.length !== 1 || state === undefined || state.action !== "reuse" ||
+      state.status !== "verified" || state.evidenceId === null ||
+      state.targetTddRoot !== source.artifact.owner || state.beforeSha256 !== disposition.before_sha256 ||
+      state.currentSha256 !== disposition.before_sha256 || origins.length !== 1 ||
+      origins[0]!.sha256 !== disposition.before_sha256 || expected.length !== 1 ||
+      expected[0]!.sha256 !== disposition.before_sha256) {
+    return failure("MIGRATION_STALE", `verified same-file reuse is missing or changed: ${target}`, {
+      file: target,
+    });
+  }
+  const records = await readGenerationRecords({
+    project: source.project, version: source.mutation.semantic.version,
+    tdd: source.artifact.tdd, mode: "historical",
+  });
+  if (!records.ok) return records;
+  if (!records.data.check.passed) {
+    return failure("SOURCE_INVALID", "generation records are inconsistent", {
+      file: target, issues: records.data.check.issues,
+    });
+  }
+  const reuses = records.data.reuses.filter((item) => item.id === state.evidenceId);
+  const reuse = reuses[0];
+  const evidence = records.data.ledger.records.find((item) => item.id === state.evidenceId);
+  if (reuses.length !== 1 || reuse === undefined || evidence === undefined ||
+      reuse.version !== source.mutation.semantic.version.id || reuse.tdd !== source.artifact.tdd ||
+      reuse.target !== target || reuse.sourcePath !== target ||
+      reuse.baselineFingerprint !== migration.baselineFingerprint ||
+      reuse.beforeSha256 !== disposition.before_sha256 || reuse.artifactSha256 !== disposition.before_sha256 ||
+      reuse.designFingerprint !== evidence.manifest.fingerprint) {
+    return failure("GENERATION_INVALID", `migration state has no matching real reuse evidence: ${target}`, {
+      file: target,
+    });
+  }
+  const activeDeliveries = records.data.deliveries.filter((item) => item.active);
+  const activeReuses = records.data.reuses.filter((item) => item.active);
+  const activeReceipts = records.data.receipts.filter((item) => item.active);
+  if (reuse.active) {
+    if (binding !== undefined || activeReuses.length !== 1 ||
+        activeDeliveries.length !== 0 || activeReceipts.length !== 0) {
+      return failure("GENERATION_INVALID", `reuse has not been replaced by a write delivery: ${target}`, {
+        file: target,
+      });
+    }
+  } else {
+    const delivery = activeDeliveries[0];
+    const deliveryEvidence = delivery === undefined ? undefined : records.data.ledger.records.find((item) =>
+      item.id === delivery.id);
+    const redelivered = records.data.ledger.invalidations.some((item) =>
+      item.reason === "generation-redelivery" && item.recordIds.includes(reuse.id));
+    if (!redelivered || activeDeliveries.length !== 1 || delivery === undefined ||
+        delivery.artifactAction !== "write" || delivery.tdd !== reuse.tdd || delivery.target !== target ||
+        !sameVersion(delivery.version, source.mutation.semantic.version) ||
+        delivery.beforeArtifactSha256 !== reuse.beforeSha256 || activeReuses.length !== 0 ||
+        activeReceipts.length !== 0 || deliveryEvidence === undefined ||
+        canonical(deliveryEvidence.manifest) !== canonical(evidence.manifest) ||
+        (binding !== undefined && (binding.deliveryId !== delivery.id || binding.tdd !== delivery.tdd ||
+          binding.target !== target || binding.artifactAction !== "write" ||
+          !sameVersion(binding.version, delivery.version)))) {
+      return failure("GENERATION_INVALID", `inactive reuse has no matching current write delivery: ${target}`, {
+        file: target,
+      });
+    }
+  }
+  return success({ reuse, manifest: evidence.manifest });
 }
 
 /** Check selected migration sources at entry without reading unrelated host files. */
@@ -425,10 +501,17 @@ async function verifyMigrationSource(input: {
   if (baseline.data.semantic.revision !== migration.observation.specRevision) {
     return failure("MIGRATION_STALE", "migration baseline specification changed", { retryable: true });
   }
-  const configuration = await readConfiguration({ project: input.source.project, profile: "legacy-v019" });
+  const profile = input.source.mutation.semantic.profile;
+  const configuration = await readConfiguration({ project: input.source.project, profile });
   if (!configuration.ok) return configuration;
   if (configuration.data.fingerprint !== migration.observation.configRevision) {
-    return failure("MIGRATION_STALE", "migration configuration changed", { retryable: true });
+    // Creation used the legacy identity; acceptance configuration records the current profile.
+    const legacy = profile === "legacy-v019" ? configuration
+      : await readConfiguration({ project: input.source.project, profile: "legacy-v019" });
+    if (!legacy.ok) return legacy;
+    if (legacy.data.fingerprint !== migration.observation.configRevision) {
+      return failure("MIGRATION_STALE", "migration configuration changed", { retryable: true });
+    }
   }
   if (input.artifact !== undefined) {
     const expected = migration.expectedArtifacts.find((entry) => entry.path === input.source.artifact.target);
@@ -469,7 +552,7 @@ export async function prepareGeneration(input: {
       ...(version === undefined ? {} : { version: version.data }),
     });
     if (!source.ok) return source;
-    const allowed = ensureMigrationActionAllowed(source.data, artifactAction);
+    const allowed = await ensureMigrationActionAllowed(source.data, artifactAction);
     if (!allowed.ok) return allowed;
     const inspected = await inspectArtifact({ project: project.data, target: source.data.artifact.target });
     if (!inspected.ok) return inspected;
@@ -495,6 +578,12 @@ export async function prepareGeneration(input: {
       artifactAction,
     });
     if (!prepared.ok) return prepared;
+    if (allowed.data !== null &&
+        canonical(prepared.data.registration.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
+      return failure("STALE_INPUT", "current generation design differs from its verified reuse", {
+        file: source.data.artifact.target,
+      });
+    }
     const delivery = await prepareDelivery({ prepared: prepared.data });
     return delivery.ok ? success({ mode: "prepare", delivery: delivery.data }) : delivery;
   } catch (error) {
@@ -576,6 +665,7 @@ async function migrationReceiptWrites(input: {
   source: GenerationSource;
   binding: TokenBinding;
   prepared: PreparedGenerationResult;
+  replacement: MigrationReuseReplacement | null;
 }): Protocol.AsyncResult<Foundation.WriteSet | null> {
   const migration = input.source.mutation.semantic.migration;
   if (migration === undefined) return success(null);
@@ -586,24 +676,34 @@ async function migrationReceiptWrites(input: {
   const expected = new Map(migration.expectedArtifacts.map((entry) => [entry.path, { ...entry }] as const));
   expected.set(input.binding.target, { path: input.binding.target, sha256: actualSha256 });
   const states = new Map(migration.artifactStates.map((entry) => [entry.sourcePath, { ...entry }] as const));
+  const dispositions = migration.dispositions.artifacts.map((entry) =>
+    input.replacement !== null && entry.source_path === input.binding.target
+      ? {
+          ...entry, action: "regenerate" as const,
+          reason: `${entry.reason}; write delivery ${input.binding.deliveryId} replaces reuse ${input.replacement.reuse.id}`,
+        }
+      : entry);
   const matched = input.binding.artifactAction === "delete"
-    ? migration.dispositions.artifacts.filter((entry) => entry.source_path === input.binding.target &&
+    ? dispositions.filter((entry) => entry.source_path === input.binding.target &&
         entry.action === "retire" && entry.target_tdd_root === null)
-    : migration.dispositions.artifacts.filter((entry) => entry.action === "regenerate" &&
-        entry.target_tdd_root === input.source.artifact.owner);
+    : dispositions.filter((entry) => entry.action === "regenerate" &&
+        entry.target_tdd_root === input.source.artifact.owner &&
+        (input.replacement === null || entry.source_path === input.binding.target));
   if (input.binding.artifactAction === "delete" && matched.length !== 1) {
     return failure("MIGRATION_INCOMPLETE", "delete receipt has no unique retire disposition", { file: input.binding.target });
   }
   for (const disposition of matched) {
     const state = states.get(disposition.source_path);
     if (state === undefined || state.beforeSha256 !== disposition.before_sha256 ||
-        state.action !== disposition.action || state.targetTddRoot !== disposition.target_tdd_root) {
+        state.action !== (input.replacement === null ? disposition.action : "reuse") ||
+        state.targetTddRoot !== disposition.target_tdd_root) {
       return failure("MIGRATION_STALE", `migration artifact state is stale: ${disposition.source_path}`, {
         file: disposition.source_path,
       });
     }
     states.set(disposition.source_path, {
-      ...state, status: "verified", currentSha256: actualSha256, evidenceId: input.prepared.receipt.id,
+      ...state, action: disposition.action, status: "verified",
+      currentSha256: actualSha256, evidenceId: input.prepared.receipt.id,
     });
   }
   const { revision: _revision, ...semanticBody } = input.source.mutation.semantic;
@@ -611,6 +711,7 @@ async function migrationReceiptWrites(input: {
     ...semanticBody,
     migration: {
       ...migration,
+      dispositions: { ...migration.dispositions, artifacts: dispositions },
       expectedArtifacts: [...expected.values()].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
       artifactStates: [...states.values()].sort((left, right) => left.sourcePath < right.sourcePath ? -1 : left.sourcePath > right.sourcePath ? 1 : 0),
     },
@@ -634,9 +735,28 @@ async function migrationReceiptWrites(input: {
     beforeRevision: input.source.mutation.revision, afterRevision: next.data.revision,
   });
   if (!metadata.ok) return metadata;
+  let acceptanceWrites: Foundation.WriteSet | null = null;
+  if (input.replacement !== null) {
+    const records = await Evidence.readRecords({
+      project: input.source.project, version: input.binding.version.id, kind: "acceptance",
+    });
+    if (!records.ok) return records;
+    const activeIds = new Set(records.data.activeIds);
+    const ids = records.data.records.filter((record) => activeIds.has(record.id) &&
+      record.manifest.sources.some((entry) => entry.kind === "artifact" && entry.id === input.binding.target))
+      .map((record) => record.id).sort();
+    const invalidated = Evidence.proposeInvalidation({
+      project: input.source.project, records: records.data, ids,
+      reason: `write delivery ${input.binding.deliveryId} replaced reuse ${input.replacement.reuse.id} with receipt ${input.prepared.receipt.id}`,
+      invalidationId: `generation-${input.prepared.receipt.id}`,
+    });
+    if (!invalidated.ok) return invalidated;
+    acceptanceWrites = invalidated.data;
+  }
   return success({
     scope: { root: input.source.project.cwd },
-    changes: [...materialized.data.writes.changes, ...metadata.data.changes],
+    changes: [...materialized.data.writes.changes, ...metadata.data.changes,
+      ...(acceptanceWrites?.changes ?? [])],
   });
 }
 
@@ -677,7 +797,7 @@ export async function completeGeneration(input: {
         !sameRetirementSource(source.data.retirementSource, binding.data.retirementSource)) {
       return failure("STALE_INPUT", "generationToken scope no longer matches the lifecycle source");
     }
-    const allowed = ensureMigrationActionAllowed(source.data, artifactAction);
+    const allowed = await ensureMigrationActionAllowed(source.data, artifactAction, binding.data);
     if (!allowed.ok) return allowed;
     const migration = await verifyMigrationSource({ source: source.data });
     if (!migration.ok) return migration;
@@ -691,7 +811,15 @@ export async function completeGeneration(input: {
       artifactAction,
     });
     if (!prepared.ok) return prepared;
-    const bookkeeping = await migrationReceiptWrites({ source: source.data, binding: binding.data, prepared: prepared.data });
+    if (allowed.data !== null &&
+        canonical(prepared.data.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
+      return failure("STALE_INPUT", "generation receipt no longer matches its verified reuse design", {
+        file: binding.data.target,
+      });
+    }
+    const bookkeeping = await migrationReceiptWrites({
+      source: source.data, binding: binding.data, prepared: prepared.data, replacement: allowed.data,
+    });
     if (!bookkeeping.ok) return bookkeeping;
     if (bookkeeping.data === null) {
       const receipt = await recordGenerationResult({ prepared: prepared.data });

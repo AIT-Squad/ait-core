@@ -6117,3 +6117,283 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
   });
 });
 
+
+describe("unit_generation_coordinator | unit_version_manager | v034_reuse_regeneration", () => {
+  it("regenerates one verified reused artifact under its confirmed design and reruns only the affected real TEST processes", { timeout: 300_000 }, async () => {
+    await e3WithEnvironment(async () => {
+      const fixture = await e3MigrationArtifactDesign("reuse");
+      const { project, root, original } = fixture;
+      const target = "src/demo.ts", absolute = path.join(project.cwd, target);
+      const version = { kind: "version" as const, id: e3VERSION };
+      const records = async () => e3Data(await readGenerationRecords({ project, version }), "v034 current generation");
+      const acceptance = async () => e3Data(await E4Acceptance.readAcceptanceRecords({ project, version: e3VERSION }), "v034 actual TEST records");
+      const reused = await records();
+      const reuse = reused.reuses.find((entry) => entry.target === target && entry.active);
+      if (reuse === undefined) throw new Error("v034 requires the real confirmed migration reuse");
+      expect(reused.receipts).toEqual([]);
+      expect(reused.deliveries).toEqual([]);
+      expect(reuse).toMatchObject({ tdd: e3IMPL_FILE, beforeSha256: e3Sha256(original), artifactSha256: e3Sha256(original) });
+      expect(fs.readFileSync(absolute)).toEqual(original);
+      expect(e3Data(await readVersionSnapshot({ project }), "v034 confirmed original design").phase).toBe("tdd-confirm");
+
+      // Each required run executes this genuinely generated ESM test artifact.
+      // Its quality branch reads only itself; unit/module branches load demo independently.
+      const program = String.raw`import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+const runId = process.argv[2];
+const self = fs.readFileSync(path.join(process.cwd(), process.argv[1]), 'utf8');
+let businessExports = [];
+if (runId === 'quality_generation_test') {
+  assert.equal(typeof checkImplementation, 'function');
+  for (const scenario of ['quality_generation_test', 'unit_generation_impl', 'module_generation', 'USAGE_ERROR', 'READ_FAILED'])
+    assert.ok(self.includes(scenario), 'test artifact must retain ' + scenario);
+} else {
+  assert.ok(['unit_generation_impl', 'module_generation'].includes(runId));
+  const implementation = await import('data:text/javascript;base64,' + fs.readFileSync('src/demo.ts').toString('base64'));
+  businessExports = Object.keys(implementation).sort();
+  await checkImplementation(implementation);
+  if (runId === 'unit_generation_impl') assert.equal(implementation.value, 1);
+  else assert.deepEqual([implementation.value, String(implementation.value)], [1, '1']);
+}
+async function checkImplementation(implementation) {
+  assert.equal(implementation.value, 1);
+  // The legacy implementation exports value. The same confirmed FSD also
+  // declares generateValue; when repaired, its actual callable contract is checked.
+  if (Object.hasOwn(implementation, 'generateValue')) {
+    assert.equal(await implementation.generateValue('input'), 'ok');
+    assert.equal(await implementation.generateValue('ordinary'), 'ordinary');
+    await assert.rejects(implementation.generateValue(42), { code: 'USAGE_ERROR' });
+    await assert.rejects(implementation.generateValue('state-boundary'), { code: 'PHASE_NOT_OPEN' });
+    await assert.rejects(implementation.generateValue('failure-recovery'), { code: 'READ_FAILED' });
+  }
+}
+fs.appendFileSync('v034-process-events.jsonl', JSON.stringify({ runId, pid: process.pid,
+  nonce: randomUUID(), cwd: process.cwd(), businessExports }) + '\n');
+console.log('v034 independent assertions completed run=' + runId);
+`;
+      const testDelivery = await e3Prepare(project, e3TEST_FILE);
+      const testReceipt = await e3WriteAndComplete(project, testDelivery, program);
+      const testBytes = fs.readFileSync(path.join(project.cwd, e3TEST_ARTIFACT));
+      const eventFile = path.join(project.cwd, "v034-process-events.jsonl");
+      const events = () => fs.readFileSync(eventFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as {
+        runId: string; pid: number; nonce: string; cwd: string; businessExports: string[];
+      });
+      const command = "v034 independent quality unit and module assertions";
+      const refreshPlan = async (savedRuns?: E4Acceptance.TestRun[]) => {
+        const current = await fixture.snapshot();
+        const shown = e3Data(await E4Acceptance.readAcceptanceConfiguration({ project }), "v034 required run scope");
+        const configuredRuns: E4Acceptance.TestRun[] = savedRuns ?? shown.scope.targets.flatMap((subject) => subject.requiredRuns.map((run) => ({
+          id: run.id, target: subject.id, testTdd: run.testTdd, scenario: run.scenario, after: [],
+          command: { executable: process.execPath, cwd: project.cwd, timeoutMs: 10_000,
+            args: ["--input-type=module", "-e",
+              "const fs = await import('node:fs'); await import('data:text/javascript;base64,' + fs.readFileSync(process.argv[1]).toString('base64'));",
+              e3TEST_ARTIFACT, run.id] },
+        })));
+        const plan = e3Data(E4Acceptance.planAcceptance({ version: e3VERSION, snapshot: current.semantic, affected: [],
+          generation: await records(), existing: (await acceptance()).evidence, configuredRuns,
+          sources: e3Data(await E4Acceptance.readAcceptanceSources({ project, version: e3VERSION, configuredRuns }), "v034 real command and file sources"),
+        }), "v034 plan from actual sources");
+        const configured = e3Data(await E4Acceptance.configureAcceptance({ project, command, plan }), "v034 configure original required runs");
+        expect(configured.check.passed, JSON.stringify(configured.check.issues)).toBe(true);
+        if (configured.plan === null) throw new Error("v034 has no saved acceptance plan");
+        return configured.plan;
+      };
+      const firstPlan = await refreshPlan();
+      const runIds = ["quality_generation_test", "unit_generation_impl", "module_generation"].sort();
+      expect(firstPlan.runs.map((run) => run.id).sort()).toEqual(runIds);
+      const firstRun = e3Data(await E4Acceptance.executeAcceptance({ project, plan: firstPlan, purpose: "acceptance.run" }), "v034 first three independent processes");
+      expect(firstRun).toMatchObject({ ran: true, passed: true, exitCode: 0, changedFiles: [], issues: [] });
+      expect(firstRun.evidence).toHaveLength(3);
+      const firstResults = await acceptance();
+      expect(firstResults.check.passed, JSON.stringify(firstResults.check.issues)).toBe(true);
+      const logs = new Map<string, Buffer>();
+      for (const result of firstResults.evidence) {
+        expect(result).toMatchObject({ status: "passed", exitCode: 0, signal: null });
+        expect(result.startedAt).not.toBeNull(); expect(result.finishedAt).not.toBeNull();
+        if (result.logRef === null) throw new Error("A real passed v034 result has no execution log");
+        const log = fs.readFileSync(result.logRef);
+        expect(log.toString("utf8")).toContain("v034 independent assertions completed run=" + result.runId);
+        logs.set(result.id, log);
+        const stored = firstResults.ledger.records.find((entry) => entry.id === result.id);
+        if (stored === undefined) throw new Error("v034 actual execution is absent from its ledger");
+        const payload = JSON.parse(Buffer.from(stored.payload).toString("utf8")) as {
+          evidence: E4Acceptance.Evidence; command: E4Acceptance.Command; logSha256: string;
+        };
+        expect(payload.evidence).toEqual(result);
+        expect(payload.command).toEqual(firstPlan.runs.find((run) => run.id === result.runId)!.command);
+        expect(payload.logSha256).toBe(e3Sha256(log));
+        const sourcePaths = stored.manifest.sources.filter((source) => source.kind === "artifact").map((source) => source.id).sort();
+        expect(sourcePaths).toEqual(result.runId === "quality_generation_test" ? [e3TEST_ARTIFACT] : [target, e3TEST_ARTIFACT].sort());
+      }
+      const firstEvents = events();
+      expect(firstEvents.map((entry) => entry.runId).sort()).toEqual(runIds);
+      expect(new Set(firstEvents.map((entry) => entry.nonce)).size).toBe(3);
+      expect(firstEvents.every((entry) => entry.pid !== process.pid && entry.cwd === project.cwd)).toBe(true);
+      expect(firstEvents.filter((entry) => entry.runId !== "quality_generation_test").map((entry) => entry.businessExports))
+        .toEqual([["value"], ["value"]]);
+      const quality = firstResults.evidence.find((entry) => entry.runId === "quality_generation_test")!;
+
+      const before = await fixture.snapshot();
+      const historyFile = path.join(project.metaRoot, "spec-history", e3VERSION + ".json");
+      const historyBytes = fs.readFileSync(historyFile);
+      const beforeGeneration = await records();
+      const versionState = e3Data(await readVersionSnapshot({ project }), "v034 confirmed chunk states before re-delivery");
+      const lifecycle = e3Data(await readLayerWorkingState({ project, version: e3VERSION }), "v034 confirmed lifecycle facts");
+      if (lifecycle === null) throw new Error("v034 real migration lost its current lifecycle");
+      const metadata = e2ReadMeta(project), originals = e3Data(await readVersionArtifacts({ project, version: e3VERSION }), "v034 original artifact index");
+      const sourcePaths = e3Data(await listLayerSourcePaths({ project, version: e3VERSION }), "v034 preserved design sources");
+      const sourceBytes = new Map(sourcePaths.filter((file) => !file.endsWith("/" + e3VERSION + ".json"))
+        .map((file) => [file, fs.readFileSync(path.join(project.cwd, file))]));
+      const designBodies = treeDigest(path.join(root.root, "versions", e3VERSION));
+      const legacy = readMeta(root, V);
+      const legacyHistory = fileDigests(root.meta, ["versions/" + V + ".yaml", "chunks-index-" + V + ".yaml", "specgraph-" + V + ".yaml",
+        ...legacy.changes.map((id) => "changes/" + id + ".yaml")]);
+      const legacyBodies = treeDigest(path.join(root.root, "versions", V));
+      const baseline = e2LoadedStorage(e3Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "v034 original baseline"));
+      const optional = new Map(before.semantic.migration!.artifacts.filter((entry) => entry.path !== target)
+        .map((entry) => [entry.path, fs.readFileSync(path.join(project.cwd, entry.path))]));
+
+      // A later call must reject real target bytes that no longer match the reuse.
+      const rejectedState = treeDigest(root.root, [".git"]);
+      fs.writeFileSync(absolute, "export const value = 9;\n");
+      const changedSource = e4Failure(await prepareGeneration({ project, tdd: e3IMPL_FILE, artifactAction: "write" }), "MIGRATION_STALE");
+      expect(changedSource.error).toBe("selected migration artifact changed before delivery");
+      expectSameDigest(rejectedState, treeDigest(root.root, [".git"]));
+      fs.writeFileSync(absolute, original);
+      expect(await records()).toEqual(beforeGeneration);
+
+      const firstDelivery = await e3Prepare(project, e3IMPL_FILE, "memory");
+      expect(firstDelivery).toMatchObject({ output: "memory", record: { tdd: e3IMPL_FILE, target,
+        artifactAction: "write", beforeArtifactSha256: reuse.artifactSha256, active: true } });
+      expect(fs.readFileSync(absolute)).toEqual(original);
+      const pending = await records();
+      expect(pending.reuses.find((entry) => entry.id === reuse.id)).toEqual({ ...reuse, active: false });
+      expect(pending.receipts.some((entry) => entry.active && entry.target === target)).toBe(false);
+      expect(pending.ledger.activeIds).not.toContain(reuse.id);
+      const pendingPlan = e3Data(await E4Acceptance.readAcceptanceConfiguration({ project }), "v034 pending delivery cannot count as completed");
+      expect(pendingPlan.check.passed).toBe(false);
+      expect(pendingPlan.check.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: "GENERATION_INVALID" })]));
+
+      const delivery = await e3Prepare(project, e3IMPL_FILE, "file");
+      if (delivery.output !== "file") throw new Error("v034 second preparation did not deliver its complete file bundle");
+      tmpDirs.push(path.dirname(delivery.path));
+      expect(delivery.token).not.toBe(firstDelivery.token);
+      expect(delivery.record.id).not.toBe(firstDelivery.record.id);
+      expect(delivery.record.beforeArtifactSha256).toBe(reuse.artifactSha256);
+      expect(fs.readFileSync(absolute)).toEqual(original);
+      const activeDelivery = await records();
+      expect(activeDelivery.deliveries.filter((entry) => entry.active && entry.target === target)).toEqual([delivery.record]);
+      expect(activeDelivery.deliveries.find((entry) => entry.id === firstDelivery.record.id)?.active).toBe(false);
+      const unchanged = treeDigest(root.root, [".git"]);
+      e4Failure(await completeGeneration({ project, generationToken: firstDelivery.token, changedFiles: [target] }), "STALE_INPUT");
+      expect(await resolveGenerationToken({ project, generationToken: firstDelivery.token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      const noChange = e4Failure(await completeGeneration({ project, generationToken: delivery.token, changedFiles: [target] }), "GENERATION_INVALID");
+      expect(noChange.error).toBe("The delivery target did not actually change");
+      expect(noChange.details?.effect).toBe("none");
+      expectSameDigest(unchanged, treeDigest(root.root, [".git"]));
+      expect(await records()).toEqual(activeDelivery);
+      expect(e3Data(await resolveGenerationToken({ project, generationToken: delivery.token }), "v034 unchanged delivery remains usable").deliveryId).toBe(delivery.record.id);
+      expect(fs.readFileSync(absolute)).toEqual(original);
+
+      // Repair the FSD's existing callable contract while preserving its legacy value export.
+      const repaired = "export const value = 1;\n" +
+        "export async function generateValue(input = '') {\n" +
+        "  if (typeof input !== 'string') throw Object.assign(new TypeError('string required'), { code: 'USAGE_ERROR' });\n" +
+        "  if (input === 'state-boundary') throw Object.assign(new Error('closed'), { code: 'PHASE_NOT_OPEN' });\n" +
+        "  if (input === 'failure-recovery') throw Object.assign(new Error('read failed'), { code: 'READ_FAILED' });\n" +
+        "  return input === 'input' ? 'ok' : input;\n};\n";
+      const receipt = await e3WriteAndComplete(project, delivery, repaired);
+      expect(receipt).toMatchObject({ deliveryId: delivery.record.id, tdd: e3IMPL_FILE, target,
+        artifactAction: "write", artifactSha256: e3Sha256(repaired), active: true });
+      const generated = await records();
+      expect(generated.check.passed, JSON.stringify(generated.check.issues)).toBe(true);
+      expect(generated.receipts.filter((entry) => entry.active && entry.target === target)).toEqual([receipt]);
+      expect(generated.reuses.find((entry) => entry.id === reuse.id)).toEqual({ ...reuse, active: false });
+      expect(generated.receipts.find((entry) => entry.id === testReceipt.id)).toEqual(testReceipt);
+      expect(generated.deliveries.find((entry) => entry.id === testDelivery.record.id)).toEqual(testDelivery.record);
+      const historical = e3Data(await readGenerationRecords({ project, version, mode: "historical" }), "v034 historical original reuse");
+      expect(historical.reuses.find((entry) => entry.id === reuse.id)).toEqual({ ...reuse, active: false });
+      expect(historical.ledger.records.find((entry) => entry.id === reuse.id)).toEqual(beforeGeneration.ledger.records.find((entry) => entry.id === reuse.id));
+      expect(historical.check.passed, JSON.stringify(historical.check.issues)).toBe(true);
+      expect(e3Data(await readVersionArtifacts({ project, version: e3VERSION }), "v034 original bytes are not replaced")).toEqual(originals);
+
+      const after = await fixture.snapshot();
+      for (const field of ["documents", "chunks", "edges", "artifacts", "testCoverage", "interfaceExports", "dependencyUses", "retiring", "continuation"] as const)
+        expect(after.semantic[field], "v034 preserved " + field).toEqual(before.semantic[field]);
+      expect(after.history).toEqual(before.history);
+      expect(fs.readFileSync(historyFile)).toEqual(historyBytes);
+      expect(e2ReadMeta(project).lifecycle?.mutationRevision).toBe(after.revision);
+      const oldMigration = before.semantic.migration!, migration = after.semantic.migration!;
+      const { artifactStates: _oldStates, expectedArtifacts: _oldExpected, dispositions: _oldDispositions, ...oldSources } = oldMigration;
+      const { artifactStates: _states, expectedArtifacts: _expected, dispositions: _dispositions, ...sources } = migration;
+      expect(sources).toEqual(oldSources);
+      expect(migration.dispositions.chunks).toEqual(oldMigration.dispositions.chunks);
+      expect(migration.dispositions.auxiliary_files).toEqual(oldMigration.dispositions.auxiliary_files);
+      expect(migration.dispositions.artifacts).toEqual([expect.objectContaining({ source_path: target,
+        before_sha256: reuse.beforeSha256, target_tdd_root: e3IMPL_ROOT, action: "regenerate" })]);
+      expect(migration.artifactStates.filter((entry) => entry.sourcePath === target)).toEqual([expect.objectContaining({
+        sourcePath: target, beforeSha256: reuse.beforeSha256, targetTddRoot: e3IMPL_ROOT,
+        action: "regenerate", status: "verified", currentSha256: receipt.artifactAction === "write" ? receipt.artifactSha256 : null,
+        evidenceId: receipt.id,
+      })]);
+      expect(migration.expectedArtifacts.find((entry) => entry.path === target)?.sha256).toBe(e3Sha256(repaired));
+      const current = e3Data(await readLayerWorkingState({ project, version: e3VERSION }), "v034 preserved confirmed lifecycle");
+      if (current === null) throw new Error("v034 receipt lost the actual lifecycle");
+      for (const field of ["instanceId", "epochs", "base", "originalRequest", "acceptedFiles", "pending"] as const)
+        expect(current.state[field]).toEqual(lifecycle.state[field]);
+      const currentMetadata = e2ReadMeta(project);
+      expect(currentMetadata.phase).toBe(metadata.phase);
+      expect(currentMetadata.lifecycle?.committedBatchIds).toEqual(metadata.lifecycle?.committedBatchIds);
+      expect(currentMetadata.lifecycle?.invalidatedBatchIds).toEqual(metadata.lifecycle?.invalidatedBatchIds);
+      const afterState = e3Data(await readVersionSnapshot({ project }), "v034 design stays confirmed");
+      expect(afterState.phase).toBe("tdd-confirm");
+      expect(afterState.chunkStates).toEqual(versionState.chunkStates);
+      expectSameDigest(designBodies, treeDigest(path.join(root.root, "versions", e3VERSION)));
+      expectSameDigest(legacyBodies, treeDigest(path.join(root.root, "versions", V)));
+      expectSameDigest(legacyHistory, fileDigests(root.meta, [...legacyHistory.keys()]));
+      expect(e2LoadedStorage(e3Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "v034 immutable baseline"))).toEqual(baseline);
+      for (const [file, bytes] of sourceBytes) expect(fs.readFileSync(path.join(project.cwd, file))).toEqual(bytes);
+      for (const [file, bytes] of optional) expect(fs.readFileSync(path.join(project.cwd, file))).toEqual(bytes);
+      expect(fs.readFileSync(path.join(project.cwd, e3TEST_ARTIFACT))).toEqual(testBytes);
+
+      const invalidated = await acceptance();
+      expect(invalidated.check.passed).toBe(false);
+      expect(invalidated.evidence.find((entry) => entry.id === quality.id)).toEqual(quality);
+      expect(invalidated.ledger.activeIds).toContain(quality.id);
+      for (const previous of firstResults.evidence.filter((entry) => entry.runId !== "quality_generation_test")) {
+        expect(invalidated.evidence.find((entry) => entry.id === previous.id)).toMatchObject({ status: "stale", logRef: previous.logRef });
+        expect(invalidated.ledger.activeIds).not.toContain(previous.id);
+      }
+      for (const previous of firstResults.evidence) expect(fs.readFileSync(previous.logRef!)).toEqual(logs.get(previous.id));
+      const refreshed = await refreshPlan(firstPlan.runs);
+      expect(refreshed.runs).toEqual(firstPlan.runs);
+      expect(refreshed.reusableEvidenceIds).toEqual([quality.id]);
+      expect(refreshed.runFingerprints.find((run) => run.runId === quality.runId))
+        .toEqual(firstPlan.runFingerprints.find((run) => run.runId === quality.runId));
+      const rerun = e3Data(await E4Acceptance.executeAcceptance({ project, plan: refreshed, purpose: "version.confirm" }), "v034 rerun only stale business processes");
+      expect(rerun).toMatchObject({ ran: true, passed: true, exitCode: 0, changedFiles: [], issues: [] });
+      expect(rerun.evidence.find((entry) => entry.runId === quality.runId)).toEqual(quality);
+      const final = await acceptance();
+      expect(final.check.passed, JSON.stringify(final.check.issues)).toBe(true);
+      expect(final.ledger.activeIds).toHaveLength(3);
+      expect(final.evidence.find((entry) => entry.id === quality.id)).toEqual(quality);
+      expect(fs.readFileSync(quality.logRef!)).toEqual(logs.get(quality.id));
+      for (const result of rerun.evidence.filter((entry) => entry.runId !== quality.runId)) {
+        expect(result).toMatchObject({ status: "passed", exitCode: 0, signal: null });
+        const previous = firstResults.evidence.find((entry) => entry.runId === result.runId)!;
+        expect(result.id).not.toBe(previous.id); expect(result.logRef).not.toBe(previous.logRef);
+        expect(fs.readFileSync(result.logRef!, "utf8")).toContain("v034 independent assertions completed run=" + result.runId);
+      }
+      const finalEvents = events();
+      expect(finalEvents.slice(0, firstEvents.length)).toEqual(firstEvents);
+      expect(finalEvents.slice(firstEvents.length).map((entry) => entry.runId).sort()).toEqual(["module_generation", "unit_generation_impl"]);
+      expect(finalEvents.filter((entry) => entry.runId === quality.runId)).toHaveLength(1);
+      expect(finalEvents.slice(firstEvents.length).every((entry) => entry.businessExports.includes("generateValue") && entry.pid !== process.pid && entry.cwd === project.cwd)).toBe(true);
+      expect(new Set(finalEvents.map((entry) => entry.nonce)).size).toBe(5);
+      expect(finalEvents).toHaveLength(5);
+    });
+  });
+});
+
