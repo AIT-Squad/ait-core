@@ -139,6 +139,7 @@ interface Closure {
 interface SelectionState {
   evidence: Set<string>;
   migrationDiscussion: SnapshotIndex | null;
+  legacyRetirement: SnapshotIndex | null;
 }
 
 const PROFILES: readonly Profile[] = [
@@ -983,6 +984,7 @@ function expandDependencies(input: {
   closure: Closure;
   collector: SourceCollector;
   state: SelectionState;
+  prdProjection: "content" | "document";
 }): Protocol.Result<null> {
   const queue: { boundary: Protocol.ChunkId; origin: Protocol.ChunkId }[] = [];
   for (const [id, origins] of input.closure.origins) {
@@ -1013,12 +1015,12 @@ function expandDependencies(input: {
         input.state.evidence.add(canonical({ view: input.index.view, dependencyUse: use }));
         for (const symbol of use.symbols) symbols.add(symbol);
       }
-      if (input.index === input.state.migrationDiscussion) {
+      if (input.index === input.state.migrationDiscussion || input.index === input.state.legacyRetirement) {
         const historical = publicInterface(input.index, provider.id);
         if (!historical.ok) return historical;
         if (historical.data.state === "missing" && symbols.size === 0 &&
             !input.index.snapshot.interfaceExports.some((record) => record.boundary === provider.id)) {
-          // This unmodeled old dependency is discussion evidence, not a
+          // This unmodeled old dependency is historical evidence, not a
           // public-interface projection or a fulfilled typed/symbol contract.
           const upstream = walkUpstream(input.index, new Map([
             [provider.id, new Set<SourceRole>(["dependency"])],
@@ -1030,7 +1032,7 @@ function expandDependencies(input: {
             const origins = new Set([current.origin, ...upstream.data.origins.get(id)!]);
             const sourceRoles = new Set(roles);
             if (chunk.layer === "prd") sourceRoles.add("requirement");
-            const added = chunk.layer === "prd"
+            const added = chunk.layer === "prd" && input.prdProjection === "document"
               ? input.collector.addDocument(input.index, chunk.file, origins, sourceRoles)
               : input.collector.addContent(input.index, id, origins, sourceRoles);
             if (!added.ok) return added;
@@ -1091,6 +1093,7 @@ function collectClosure(input: {
     closure: closure.data,
     collector: input.collector,
     state: input.state,
+    prdProjection: input.prdProjection,
   });
   if (!dependencies.ok) return dependencies;
   for (const boundary of input.childBoundaries ?? []) {
@@ -1994,7 +1997,8 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
   }
   const collector = new SourceCollector();
   const state: SelectionState = { evidence: new Set(),
-    migrationDiscussion: profile === "prd-discussion" || profile === "design-discussion" ? migration.data : null };
+    migrationDiscussion: profile === "prd-discussion" || profile === "design-discussion" ? migration.data : null,
+    legacyRetirement: null };
   const currentTarget = fileChunks(current.data, target);
   if (!currentTarget.ok) return currentTarget;
   const beforeTarget = before.data === null ? success<Specs.Chunk[]>([]) : fileChunks(before.data, target);
@@ -2095,6 +2099,7 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
       if (retirementSource !== undefined) state.evidence.add(canonical({ kind: "graph", view: "before", projection: "record",
         version: retirementSource.sourceVersion, id: `continuation:${retirementSource.originId}`, state: "loaded",
         sha256: sha256(canonical(retirementSource)) }));
+      if (before.data.snapshot.profile === "legacy-v019") state.legacyRetirement = before.data;
       const old = collectExistingTarget({
         index: before.data,
         target,

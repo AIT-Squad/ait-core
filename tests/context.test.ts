@@ -1252,6 +1252,7 @@ function migrationMutation(snapshot: Specs.Snapshot): Specs.MutationSnapshot {
 function historicalRetirementFixture(
   version: Protocol.VersionRef = BASELINE,
   indexedSummaries = false,
+  dependency: "present" | "missing" | "empty" | "exported-missing" | "used-missing" = "present",
 ): {
   current: Specs.Snapshot;
   before: Specs.Snapshot;
@@ -1266,12 +1267,18 @@ function historicalRetirementFixture(
     ...document, version: canonicalVersion(version),
   }));
   const oldFsdChunks = migration.sourceChunks.filter((chunk) => chunk.file === "fsd/[FSD]-legacy.md");
+  const dependencyBody = "complete old dependency body\r\n完整未建模旧依赖 Ω💡  \r\n#### 内部说明\r\n保留所有原始细节。\r\n";
   const dependencyFsd = fixtureDocument("fsd/[FSD]-legacy.md", version, "# legacy FSD\n", [
     ...oldFsdChunks.map((chunk): FixtureChunkDefinition => ({
       id: chunk.id, layer: chunk.layer, containingChunk: chunk.containingChunk, role: chunk.role, raw: chunk.content,
     })),
     { id: "[FSD]-legacy:peer", layer: "fsd", containingChunk: "[FSD]-legacy", role: "responsibility",
-      raw: chunkRaw("[FSD]-legacy:peer", "Old dependency", `complete old dependency body\n### 对外接口\n${HISTORICAL_PEER_INTERFACE}`) },
+      raw: chunkRaw("[FSD]-legacy:peer", "Old dependency", dependency === "present"
+        ? `complete old dependency body\n### 对外接口\n${HISTORICAL_PEER_INTERFACE}`
+        : `${dependencyBody}${dependency === "empty" ? "### 对外接口\n" : ""}`) },
+    ...(dependency === "present" ? [] : [{ id: "[FSD]-legacy:unrelated", layer: "fsd" as const,
+      containingChunk: "[FSD]-legacy", role: "responsibility" as const,
+      raw: chunkRaw("[FSD]-legacy:unrelated", "Unrelated old sibling", "UNRELATED_LEGACY_SIBLING_BODY\n### 对外接口\nexport function unrelatedLegacy(): void;\n") }]),
   ]);
   migration.sourceChunks = migration.sourceChunks.filter((chunk) => chunk.file !== "fsd/[FSD]-legacy.md").concat(dependencyFsd.chunks);
   migration.sourceDocuments = migration.sourceDocuments.map((document) => document.file === dependencyFsd.document.file ? dependencyFsd.document : document);
@@ -1279,6 +1286,24 @@ function historicalRetirementFixture(
     { src: "[PRD]-legacy:req", dst: "[FSD]-legacy:peer", rel: "derives" },
     { src: "[FSD]-legacy:work", dst: "[FSD]-legacy:peer", rel: "depends_on" },
   );
+  if (dependency !== "present") {
+    const oldPrd = migration.sourceDocuments.find((document) => document.file === "prd/[PRD]-legacy.md")!;
+    const prd = fixtureDocument(oldPrd.file, version,
+      Buffer.from(oldPrd.content, "utf8").subarray(0, oldPrd.headerEndByte).toString("utf8"), [
+        ...migration.sourceChunks.filter((chunk) => chunk.file === oldPrd.file).map((chunk): FixtureChunkDefinition => ({
+          id: chunk.id, layer: chunk.layer, containingChunk: chunk.containingChunk, role: chunk.role, raw: chunk.content,
+        })),
+        { id: "[PRD]-legacy:unrelated", layer: "prd", containingChunk: "[PRD]-legacy", role: "responsibility",
+          raw: chunkRaw("[PRD]-legacy:unrelated", "Unrelated old requirement", "UNRELATED_LEGACY_REQUIREMENT_BODY\n") },
+      ]);
+    migration.sourceChunks = migration.sourceChunks.filter((chunk) => chunk.file !== oldPrd.file).concat(prd.chunks);
+    migration.sourceDocuments = migration.sourceDocuments.map((document) => document.file === oldPrd.file ? prd.document : document);
+    migration.sourceEdges.push({ src: "[PRD]-legacy:unrelated", dst: "[FSD]-legacy:unrelated", rel: "derives" });
+  }
+  if (dependency === "exported-missing") migration.sourceInterfaceExports = [{ boundary: "[FSD]-legacy:peer", symbol: "legacyPeer",
+    definition: "[FSD]-legacy:peer", implementation: "[FSD]-legacy:peer", contractSha256: sha256(HISTORICAL_PEER_INTERFACE) }];
+  if (dependency === "used-missing") migration.sourceDependencyUses = [{ consumer: "[FSD]-legacy:work", provider: "[FSD]-legacy:peer",
+    symbols: ["legacyPeer"], boundaryConsumer: "[FSD]-legacy:work", boundaryProvider: "[FSD]-legacy:peer" }];
   // A real extra old file makes the original source graph larger than the
   // selected retiring slice; its bytes must never be pulled into the deletion.
   const extra = fixtureDocument("tdd/[TDD]-legacy_unselected.md", version, "# unselected old file\n", [{
@@ -1302,7 +1327,7 @@ function historicalRetirementFixture(
     profile: migrated.profile, project: migrated.project, version, revision: ZERO_SHA256,
     chunks: migration.sourceChunks, documents: migration.sourceDocuments, edges: migration.sourceEdges,
     artifacts: [{ tdd: "tdd/[TDD]-legacy_source.md", owner: LEGACY_TDD, target: "src/legacy-source.ts" }],
-    testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [],
+    testCoverage: [], interfaceExports: migration.sourceInterfaceExports, dependencyUses: migration.sourceDependencyUses, retiring: [],
   });
   migration.observation = { ...migration.observation, specRevision: fullSource.revision };
   migration.dispositions = { protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [] };
@@ -4607,6 +4632,118 @@ describe("unit_source_resolver | v031_retiring_profile", () => {
       expect(expectFailure(resolveSources({ current: changed, before: changedBefore, profile: "generation", target: fixture.tdd, artifactAction: "delete" }),
         "current-format index-only summary cannot become legacy").code).toBe("SOURCE_INVALID");
       expect(JSON.stringify(current)).toBe(original);
+    },
+  );
+});
+
+describe("unit_source_resolver | v032_legacy_delete", () => {
+  const oldTdd = "tdd/[TDD]-legacy_source.md";
+  const oldFsd = "fsd/[FSD]-legacy.md";
+  const oldPrd = "prd/[PRD]-legacy.md";
+  const peer = "[FSD]-legacy:peer";
+
+  it.each([BASELINE, { kind: "version", id: "v0.19" } as Protocol.VersionRef])(
+    "delivers exact unmodeled legacy dependency content only from the verified retiring before: %j",
+    (version) => {
+      const fixture = historicalRetirementFixture(version, true, "missing"), { current, before } = fixture;
+      const original = JSON.stringify(fixture), captured = current.migration!;
+      const provider = captured.sourceChunks.find((chunk) => chunk.id === peer)!;
+      const dependency: Specs.Edge = { src: "[FSD]-legacy:work", dst: peer, rel: "depends_on" };
+      expect(provider.content).not.toContain("### 对外接口");
+      expect(provider.content).toContain("完整未建模旧依赖 Ω💡  \r\n");
+      expect(before.profile).toBe("legacy-v019");
+      expect(before.chunks.find((chunk) => chunk.id === peer)).toEqual(provider);
+      expect(before.edges).toContainEqual(dependency);
+      expect(before.chunks.some((chunk) => chunk.id === "[FSD]-legacy:unrelated")).toBe(true);
+      expect(before.chunks.some((chunk) => chunk.id === "[PRD]-legacy:unrelated")).toBe(true);
+      const request = { current, before, profile: "generation" as const, target: oldTdd, artifactAction: "delete" as const };
+      const bundle = expectOk(resolveSources(request), "verified legacy delete dependency selection");
+      const selected = bundle.items.filter((item) => item.view === "before" && item.source.chunk === peer);
+      expect(selected).toHaveLength(1);
+      expect(selected[0]!.projection).toBe("content");
+      expect(selected[0]!.text).toBe(provider.content);
+      expect(selected[0]!.source).toEqual(provider.source);
+      expect(selected[0]!.source.version).toEqual(version);
+      expect(selected[0]!.source.sha256).toBe(sha256(provider.content));
+      expect(selected[0]!.coveredChunks).toEqual([]);
+      expect(selected[0]!.roles).toContain("dependency");
+      expect(selected[0]!.origins).toEqual(["[PRD]-legacy", "[PRD]-legacy:req"].sort());
+      expect(bundle.items.some((item) => item.source.chunk === peer && item.projection === "public-interface")).toBe(false);
+      expect(bundle.edges).toContainEqual({ view: "before", edge: dependency });
+      expectPrdChunkSources(bundle, before, "before", ["[PRD]-legacy", "[PRD]-legacy:req"], oldPrd);
+      expect(bundle.items.some((item) => item.source.file === oldPrd && item.projection === "document")).toBe(false);
+      expectFullSelectedTdd(bundle, before, oldTdd, "before");
+      expect(bundle.items.some((item) => item.source.chunk === "[FSD]-legacy:unrelated" || item.source.chunk === "[PRD]-legacy:unrelated")).toBe(false);
+      expect(bundle.items.some((item) => item.source.file === "tdd/[TDD]-legacy_unselected.md")).toBe(false);
+      expect(bundle.items.some((item) => item.view === "current" && item.source.file === oldTdd)).toBe(false);
+      expect(new Set(bundle.items.map((item) => JSON.stringify([item.view, item.source, item.projection]))).size).toBe(bundle.items.length);
+      expect(new Set(bundle.edges.map((item) => JSON.stringify(item))).size).toBe(bundle.edges.length);
+      const material = expectOk(materializeSources({ bundle }), "materialize exact historical dependency content");
+      expect(material.content).toContain(provider.content);
+      expect(material.content).not.toContain("UNRELATED_LEGACY_SIBLING_BODY");
+      expect(material.content).not.toContain("UNRELATED_LEGACY_REQUIREMENT_BODY");
+      expect(material.content).not.toContain("UNSELECTED_HISTORICAL_BODY");
+      expect(material.bytes).toBe(Buffer.byteLength(material.content, "utf8"));
+      expect(material.sha256).toBe(sha256(material.content));
+      expect(expectOk(resolveSources(request), "repeat complete legacy delete dependency selection")).toEqual(bundle);
+      const context = expectOk(buildGenerationContext({ snapshot: current, before, tdd: oldTdd, artifactAction: "delete",
+        artifact: { state: "loaded", target: "src/legacy-source.ts", content: "legacy artifact bytes", sha256: sha256("legacy artifact bytes") } }),
+      "complete generation carrier with unmodeled historical dependency");
+      const carried = context.items.filter((item) => item.view === "before" && item.source.chunk === peer);
+      expect(carried).toHaveLength(1);
+      expect(carried[0]!.projection).toBe("full");
+      expect(carried[0]!.state).toBe("retiring");
+      expect(carried[0]!.source).toEqual(provider.source);
+      expect(carried[0]!.content).toBe(provider.content);
+      expect(context.target).toBe("src/legacy-source.ts");
+      expect(context.sha256).toBe(sha256(context.content));
+      expect(JSON.stringify(fixture)).toBe(original);
+    },
+  );
+
+  it.each(["empty", "exported-missing", "used-missing"] as const)(
+    "keeps an explicit legacy dependency contract failure strict during delete: %s",
+    (dependency) => {
+      const fixture = historicalRetirementFixture(BASELINE, true, dependency), original = JSON.stringify(fixture);
+      const rejected = expectFailure(resolveSources({ current: fixture.current, before: fixture.before, profile: "generation",
+        target: oldTdd, artifactAction: "delete" }), `declared legacy contract ${dependency}`);
+      expect(rejected.code).toBe("INTERFACE_MISSING");
+      expect(rejected.details?.issues[0]?.chunk).toBe(peer);
+      expect(rejected.details?.effect).toBe("none");
+      expect(JSON.stringify(fixture)).toBe(original);
+    },
+  );
+
+  it("keeps ordinary write and interface-review strict for both legacy and current new-model sources", () => {
+    const fixture = historicalRetirementFixture(VERSION, false, "missing"), original = JSON.stringify(fixture);
+    for (const profile of ["legacy-v019", "spec-evolution/1"] as const) {
+      const current = rehashSnapshot({ ...clone(fixture.before), profile });
+      for (const purpose of ["generation", "interface-review"] as const) {
+        const rejected = expectFailure(resolveSources({ current, profile: purpose, ...(purpose === "generation" ? { artifactAction: "write" as const } : {}),
+          target: purpose === "generation" ? oldTdd : oldFsd }), `${profile} ordinary ${purpose} without an interface`);
+        expect(rejected.code).toBe("INTERFACE_MISSING");
+        expect(rejected.details?.issues[0]?.chunk).toBe(peer);
+      }
+    }
+    expect(JSON.stringify(fixture)).toBe(original);
+  });
+
+  it.each(["missing before", "corrupt before", "missing retirement obligation"] as const)(
+    "refuses to activate old dependency compatibility with %s",
+    (damage) => {
+      const fixture = historicalRetirementFixture(BASELINE, true, "missing"), original = JSON.stringify(fixture);
+      const current = clone(fixture.current), before = clone(fixture.before);
+      if (damage === "corrupt before") before.documents.find((document) => document.file === oldFsd)!.content += "uncaptured original bytes";
+      else if (damage === "missing retirement obligation") {
+        const slice = current.retiring.find((entry) => entry.obligations.some((obligation) => obligation.owner === LEGACY_TDD))!;
+        slice.obligations = [];
+      }
+      const selectedCurrent = damage === "missing retirement obligation" ? rehashSnapshot(current) : current;
+      const rejected = expectFailure(resolveSources({ current: selectedCurrent, ...(damage === "missing before" ? {} : { before }),
+        profile: "generation", target: oldTdd, artifactAction: "delete" }), `invalid delete source ${damage}`);
+      expect(rejected.code).toBe(damage === "corrupt before" ? "SOURCE_INVALID" : "SOURCE_MISSING");
+      expect(rejected.details?.effect).toBe("none");
+      expect(JSON.stringify(fixture)).toBe(original);
     },
   );
 });

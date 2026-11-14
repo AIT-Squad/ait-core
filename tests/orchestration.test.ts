@@ -58,6 +58,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import { resolveSources } from "../src/context/sources.js";
 import {
   CoreResultSchema,
   GenerationDeliveryInputSchema,
@@ -1041,7 +1042,7 @@ describe("v031_retiring_profile", () => {
     return { ...body, revision: e3Data(hashSnapshot(body), "hash v0.31 source fixture") };
   }
 
-  async function legacyRetirementFixture() {
+  async function legacyRetirementFixture(dependencyInterface = true) {
     const root = makeRoot();
     new VersionManager(root).versionCreate(VERSION);
     const manager = new NewModelManager(root);
@@ -1050,7 +1051,7 @@ describe("v031_retiring_profile", () => {
     const fsd = fsdText
       .replace("生成规格定义的唯一目标。", "生成规格定义的唯一目标。\n\n### 对外接口\nexport function legacyGenerate(): void;")
       .replace("依赖保留参数与 Unicode：雪、🧪、é。",
-        `依赖保留参数与 Unicode：雪、🧪、é。\n\n### 对外接口\n${dependencyContract}`);
+        `依赖保留参数与 Unicode：雪、🧪、é。${dependencyInterface ? `\n\n### 对外接口\n${dependencyContract}` : ""}`);
     await writeDocument(manager, "fsd", FSD, fsd, { parent: PRD });
     manager.confirmLayer("fsd");
     await writeDocument(manager, "tdd", TDD,
@@ -1343,6 +1344,104 @@ describe("v031_retiring_profile", () => {
         .toEqual(Buffer.from(document.content, "utf8"));
     }
   }, 90_000);
+
+  describe("v032_legacy_delete", () => {
+    it("delivers complete headerless legacy dependency content in memory and file and records only the real target deletion", async () => {
+      const { workspace, before, current, original, target, keptTarget, keptBytes } = await legacyRetirementFixture(false);
+      const old = e3Data(resolveRetiringBeforeSnapshot({ snapshot: current,
+        tdd: spec.file, target: spec.target }), "v0.32 exact legacy retiring source");
+      expect(old).toEqual(before);
+      expect(old.profile).toBe("legacy-v019");
+      const dependency = old.chunks.find((chunk) => chunk.id === `${FSD}:dependency`)!;
+      const dependencyDocument = old.documents.find((document) => document.file === dependency.file)!;
+      const dependencyRange = dependencyDocument.chunks.find((range) => range.id === dependency.id)!;
+      const dependencyBytes = Buffer.from(dependencyDocument.content, "utf8")
+        .subarray(dependencyRange.startByte, dependencyRange.endByte);
+      expect(dependency.content).not.toContain("对外接口");
+      expect(dependency.content).not.toContain(dependencyContract);
+      expect(dependencyBytes).toEqual(Buffer.from(dependency.content, "utf8"));
+      expect(dependencyBytes.byteLength).toBe(Buffer.byteLength(dependency.content, "utf8"));
+      expect(sha256(dependencyBytes)).toBe(dependency.source.sha256);
+      expect(dependencyRange.sha256).toBe(dependency.source.sha256);
+      expect(old.interfaceExports.filter((entry) => entry.boundary === dependency.id)).toEqual([]);
+      expect(old.dependencyUses.filter((entry) => entry.boundaryProvider === dependency.id && entry.symbols.length > 0)).toEqual([]);
+      const sources = e3Data(resolveSources({ current, before: old, profile: "generation",
+        target: spec.file, artifactAction: "delete" }), "v0.32 headerless legacy delete sources");
+      const dependencyItems = sources.items.filter((item) => item.source.chunk === dependency.id);
+      expect(dependencyItems).toHaveLength(1);
+      expect(dependencyItems[0]).toMatchObject({ projection: "content", view: "before",
+        source: dependency.source, text: dependency.content, roles: expect.arrayContaining(["dependency"]) });
+      expect(sources.items.some((item) => item.source.chunk === dependency.id && item.projection === "public-interface")).toBe(false);
+      expect(sources.edges).toEqual(expect.arrayContaining([expect.objectContaining({ view: "before",
+        edge: { src: `${FSD}:generate`, dst: dependency.id, rel: "depends_on" } })]));
+      const memoryPrepared = await e3PlanDelivery(current, spec, "memory", "delete", old);
+      expect(memoryPrepared.context.items).toEqual(expect.arrayContaining([expect.objectContaining({
+        source: dependency.source, projection: "full", view: "before", state: "retiring", content: dependency.content,
+        roles: expect.arrayContaining(["dependency"]),
+      })]));
+      const oldTdd = old.documents.find((document) => document.file === spec.file)!;
+      boundary.forbidBundleIO = true;
+      const memory = await e3Deliver(memoryPrepared).finally(() => { boundary.forbidBundleIO = false; });
+      if (memory.output !== "memory") throw new Error("Expected headerless legacy memory carrier");
+      expect(memory.content).toContain(oldTdd.content);
+      expect(memory.content).toContain(dependency.content);
+      expect(memory.content).toContain(dependency.source.sha256);
+      expect(memory.content).toContain(original.toString("utf8"));
+      expect(memory).toMatchObject({ bytes: Buffer.byteLength(memory.content, "utf8"), sha256: sha256(memory.content) });
+      const file = await e3Deliver(await e3PlanDelivery(current, spec, "file", "delete", old));
+      if (file.output !== "file") throw new Error("Expected headerless legacy file carrier");
+      expect(path.isAbsolute(file.path)).toBe(true);
+      expect(path.relative(workspace.root, file.path).startsWith("..")).toBe(true);
+      const bytes = fs.readFileSync(file.path);
+      expect(bytes).toEqual(Buffer.from(memory.content, "utf8"));
+      expect(file).toMatchObject({ bytes: bytes.byteLength, sha256: sha256(bytes), record: {
+        version: current.version, tdd: spec.file, target: spec.target, artifactAction: "delete",
+        sourceRevision: current.revision, beforeArtifactSha256: sha256(original),
+      } });
+      expect(await resolveGenerationToken({ project: workspace.project, generationToken: memory.token }))
+        .toMatchObject({ ok: false, code: "STALE_INPUT" });
+      const tokenBinding = e3Data(await resolveGenerationToken({ project: workspace.project,
+        generationToken: file.token }), "v0.32 active legacy delete token");
+      const beforeRejection = e3Image(workspace);
+      expect(await planGenerationResult({ project: workspace.project, snapshot: current, before: old,
+        generationToken: file.token, tokenBinding, changedFiles: [spec.target], artifactAction: "delete" }))
+        .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+      expect(e3Data(await readGenerationRecords({ project: workspace.project, version: current.version,
+        tdd: spec.file, mode: "historical" }), "v0.32 no premature delete receipt").receipts).toEqual([]);
+      expect(e3Image(workspace)).toEqual(beforeRejection);
+      expect(fs.readFileSync(target)).toEqual(original);
+      fs.unlinkSync(target);
+      const receipt = e3Data(await recordGenerationResult({
+        prepared: await e3PlanReceipt(workspace, current, file.token, spec, "delete", old),
+      }), "v0.32 real headerless legacy delete receipt");
+      expect(receipt).toMatchObject({ deliveryId: file.record.id, version: current.version, tdd: spec.file,
+        target: spec.target, artifactAction: "delete", artifactState: "absent",
+        beforeArtifactSha256: sha256(original), active: true });
+      expect(receipt).not.toHaveProperty("artifactSha256");
+      for (const mode of ["current", "historical"] as const) {
+        const records = e3Data(await readGenerationRecords({ project: workspace.project,
+          version: current.version, tdd: spec.file, mode }), `v0.32 ${mode} headerless legacy delete receipt`);
+        expect(records.check).toMatchObject({ passed: true, issues: [] });
+        expect(records.receipts).toEqual([receipt]);
+        expect(records.reuses).toEqual([]);
+        expect(records.deliveries.filter((entry) => entry.active)).toEqual([file.record]);
+      }
+      const persisted = e3Data(await readMutationSnapshot({ project: workspace.project,
+        version: current.version }), "v0.32 unchanged original sources after provider receipt");
+      expect(persisted.semantic).toEqual(current);
+      expect(persisted.semantic.migration!.sourceChunks).toEqual(before.chunks);
+      expect(persisted.semantic.migration!.sourceDocuments).toEqual(before.documents);
+      expect(persisted.semantic.migration!.sourceEdges).toEqual(before.edges);
+      expect(e3Data(resolveRetiringBeforeSnapshot({ snapshot: persisted.semantic,
+        tdd: spec.file, target: spec.target }), "v0.32 traceable original source after deletion")).toEqual(old);
+      expect(fs.existsSync(target)).toBe(false);
+      expect(fs.readFileSync(keptTarget)).toEqual(keptBytes);
+      for (const document of before.documents) {
+        expect(fs.readFileSync(path.join(workspace.project.docsRoot, ...document.file.split("/"))))
+          .toEqual(Buffer.from(document.content, "utf8"));
+      }
+    }, 90_000);
+  });
 
   it("rejects corrupt and conflicting legacy source facts while keeping current new-model retirement strict", async () => {
     const workspace = await e3InitializeBaseline([spec]);
