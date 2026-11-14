@@ -1249,7 +1249,10 @@ function migrationMutation(snapshot: Specs.Snapshot): Specs.MutationSnapshot {
   });
 }
 
-function historicalRetirementFixture(version: Protocol.VersionRef = BASELINE): {
+function historicalRetirementFixture(
+  version: Protocol.VersionRef = BASELINE,
+  indexedSummaries = false,
+): {
   current: Specs.Snapshot;
   before: Specs.Snapshot;
   sourceRevision: Protocol.Sha256;
@@ -1285,6 +1288,16 @@ function historicalRetirementFixture(version: Protocol.VersionRef = BASELINE): {
   migration.sourceChunks.push(...extra.chunks);
   migration.sourceDocuments.push(extra.document);
   migration.sourceEdges.push({ src: "[FSD]-legacy:work", dst: "[TDD]-legacy_unselected", rel: "details" });
+  if (indexedSummaries) {
+    const summaries = new Map([
+      ["[PRD]-legacy", "LEGACY_INDEX_ONLY_PRD_SUMMARY"],
+      ["[FSD]-legacy", "LEGACY_INDEX_ONLY_FSD_SUMMARY"],
+      [LEGACY_TDD, "LEGACY_INDEX_ONLY_TDD_SUMMARY"],
+    ]);
+    migration.sourceChunks = migration.sourceChunks.map((chunk) => ({
+      ...chunk, summary: summaries.get(chunk.id) ?? chunk.summary,
+    }));
+  }
   const fullSource = rehashSnapshot({
     profile: migrated.profile, project: migrated.project, version, revision: ZERO_SHA256,
     chunks: migration.sourceChunks, documents: migration.sourceDocuments, edges: migration.sourceEdges,
@@ -4425,4 +4438,175 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
     });
     expect(JSON.stringify(fixture)).toBe(original);
   });
+});
+
+describe("unit_source_resolver | v031_retiring_profile", () => {
+  const oldTdd = "tdd/[TDD]-legacy_source.md";
+  const oldTarget = "src/legacy-source.ts";
+
+  function selectedSlice(snapshot: Specs.Snapshot): Specs.RetiringSlice {
+    const slices = snapshot.retiring.filter((slice) => slice.obligations.some((obligation) =>
+      obligation.owner === LEGACY_TDD && obligation.target === oldTarget));
+    expect(slices).toHaveLength(1);
+    return slices[0]!;
+  }
+
+  it.each([BASELINE, { kind: "version", id: "v0.19" } as Protocol.VersionRef])(
+    "keeps index-only legacy summaries and exact historical sources through a real retiring delete: %j",
+    (version) => {
+      const fixture = historicalRetirementFixture(version, true), { current, before } = fixture;
+      const original = JSON.stringify(fixture), slice = selectedSlice(current);
+      expect(current.profile).toBe("spec-evolution/1");
+      expect(before.profile).toBe("legacy-v019");
+      expect(before.version).toEqual(version);
+      expect(slice.sourceRevision).toBe(current.migration!.observation.specRevision);
+      expect(expectOk(discussionSources.resolveRetiringSourceProfile({ snapshot: current, slice }),
+        "exact immutable migration source profile")).toBe("legacy-v019");
+      for (const field of ["chunks", "documents", "edges", "artifacts", "testCoverage", "interfaceExports", "dependencyUses"] as const) {
+        expect(before[field], field).toEqual(slice[field]);
+      }
+      for (const id of ["[PRD]-legacy", "[FSD]-legacy", LEGACY_TDD]) {
+        const chunk = before.chunks.find((entry) => entry.id === id)!;
+        const captured = current.migration!.sourceChunks.find((entry) => entry.id === id)!;
+        const document = before.documents.find((entry) => entry.file === chunk.file)!;
+        const parsed = expectOk(parseSpecDocument({ file: document.file, version, content: document.content }),
+          "parse unchanged historical bytes without a summary marker");
+        expect(parsed.chunks.find((entry) => entry.id === id)!.summary).toBeNull();
+        expect(chunk.summary).toBe(captured.summary);
+        expect(chunk.summary).toMatch(/^LEGACY_INDEX_ONLY_/);
+        expect(chunk.content).toBe(captured.content);
+        expect(chunk.source).toEqual(captured.source);
+        expect(chunk.source.sha256).toBe(sha256(chunk.content));
+        expect(document.sha256).toBe(sha256(document.content));
+        expect(document.content).not.toContain(chunk.summary!);
+      }
+      const request = { current, before, profile: "generation" as const, target: oldTdd, artifactAction: "delete" as const };
+      const bundle = expectOk(resolveSources(request), "legacy index summaries in actual delete source selection");
+      expectFullSelectedTdd(bundle, before, oldTdd, "before");
+      expectPrdChunkSources(bundle, before, "before", ["[PRD]-legacy", "[PRD]-legacy:req"], "prd/[PRD]-legacy.md");
+      const ancestor = before.chunks.find((chunk) => chunk.id === "[FSD]-legacy:work")!;
+      expect(bundle.items.find((item) => item.view === "before" && item.source.chunk === ancestor.id)?.text).toBe(ancestor.content);
+      const dependency = bundle.items.find((item) => item.view === "before" && item.source.chunk === "[FSD]-legacy:peer" && item.projection === "public-interface")!;
+      expect(dependency.text).toBe(HISTORICAL_PEER_INTERFACE);
+      expect(dependency.source).toEqual(before.chunks.find((chunk) => chunk.id === "[FSD]-legacy:peer")!.source);
+      for (const edge of [
+        { src: "[PRD]-legacy", dst: "[FSD]-legacy", rel: "derives" },
+        { src: "[PRD]-legacy:req", dst: "[FSD]-legacy:work", rel: "derives" },
+        { src: "[FSD]-legacy:work", dst: "[FSD]-legacy:peer", rel: "depends_on" },
+        { src: "[FSD]-legacy:work", dst: LEGACY_TDD, rel: "details" },
+      ] as Specs.Edge[]) expect(bundle.edges).toContainEqual({ view: "before", edge });
+      expect(bundle.items.some((item) => item.view === "current" && item.source.file === oldTdd)).toBe(false);
+      const material = expectOk(materializeSources({ bundle }), "complete historical deleting sources");
+      expect(material.content).toContain(before.documents.find((entry) => entry.file === oldTdd)!.content);
+      expect(material.content).not.toContain("UNSELECTED_HISTORICAL_BODY");
+      expect(material.content).not.toContain("LEGACY_INDEX_ONLY_");
+      expect(material.bytes).toBe(Buffer.byteLength(material.content, "utf8"));
+      expect(material.sha256).toBe(sha256(material.content));
+      expect(expectOk(resolveSources(request), "repeat historical deleting source selection")).toEqual(bundle);
+      expect(JSON.stringify(fixture)).toBe(original);
+    },
+  );
+
+  it.each(["chunk", "document", "edge", "TEST", "interface", "use"] as const)(
+    "rejects mismatched immutable migration %s facts under the same source identity",
+    (fact) => {
+      const fixture = historicalRetirementFixture(BASELINE, true), original = JSON.stringify(fixture);
+      const current = clone(fixture.current), slice = clone(selectedSlice(current));
+      current.retiring = current.retiring.map((entry) => entry.id === slice.id ? slice : entry);
+      const originalMigration = JSON.stringify(current.migration);
+      if (fact === "chunk") slice.chunks.find((chunk) => chunk.id === "[PRD]-legacy")!.summary = "different captured index summary";
+      else if (fact === "document") slice.documents.find((document) => document.file === oldTdd)!.content += "uncaptured original bytes";
+      else if (fact === "edge") {
+        const edge = slice.edges.find((entry) => entry.rel === "depends_on")!;
+        [edge.src, edge.dst] = [edge.dst, edge.src];
+        expect(current.migration!.sourceEdges).not.toContainEqual(edge);
+      }
+      else if (fact === "TEST") slice.testCoverage.push({ test: `${LEGACY_TDD}:TEST`, kind: "unit", subjects: [LEGACY_TDD],
+        testTdds: [oldTdd], childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_legacy_unrecorded", testTdd: oldTdd, scenario: null }] });
+      else if (fact === "interface") slice.interfaceExports.push({ boundary: "[FSD]-legacy:peer", symbol: "legacyPeer",
+        definition: "[FSD]-legacy:peer", implementation: "[FSD]-legacy:peer", contractSha256: sha256(HISTORICAL_PEER_INTERFACE) });
+      else slice.dependencyUses.push({ consumer: "[FSD]-legacy:work", provider: "[FSD]-legacy:peer", symbols: ["legacyPeer"],
+        boundaryConsumer: "[FSD]-legacy:work", boundaryProvider: "[FSD]-legacy:peer" });
+      expect(JSON.stringify(current.migration)).toBe(originalMigration);
+      expect(slice.sourceRevision).toBe(current.migration!.observation.specRevision);
+      expect(expectFailure(discussionSources.resolveRetiringSourceProfile({ snapshot: current, slice }),
+        `immutable original ${fact} mismatch`).code).toBe("SOURCE_INVALID");
+      expect(expectFailure(resolveRetiringBeforeSnapshot({ snapshot: current, tdd: oldTdd, target: oldTarget }),
+        `receipt original ${fact} mismatch`).code).toBe("SOURCE_INVALID");
+      expect(expectFailure(resolveSources({ current, before: fixture.before, profile: "generation", target: oldTdd,
+        artifactAction: "delete" }), `delete source ${fact} mismatch`).code).toBe("SOURCE_INVALID");
+      expect(JSON.stringify(fixture)).toBe(original);
+    },
+  );
+
+  it("rejects an explicit historical body summary that conflicts with the captured index summary", () => {
+    const fixture = historicalRetirementFixture(BASELINE, true), current = clone(fixture.current);
+    const slice = selectedSlice(current), migration = current.migration!, file = "prd/[PRD]-legacy.md";
+    const oldDocument = migration.sourceDocuments.find((document) => document.file === file)!;
+    const metadata = new Map(migration.sourceChunks.filter((chunk) => chunk.file === file).map((chunk) => [chunk.id, chunk]));
+    const parsed = expectOk(parseSpecDocument({ file, version: oldDocument.version,
+      content: oldDocument.content.replace("<!-- @id:[PRD]-legacy -->", "<!-- @id:[PRD]-legacy -->\n<!-- @summary: explicit historical body summary -->") }),
+    "parse complete historical bytes with a real explicit summary");
+    const chunks = parsed.chunks.map((chunk): Specs.Chunk => ({ ...metadata.get(chunk.id)!, ...chunk,
+      summary: metadata.get(chunk.id)!.summary }));
+    migration.sourceDocuments = migration.sourceDocuments.map((document) => document.file === file ? parsed.document : document);
+    migration.sourceChunks = migration.sourceChunks.filter((chunk) => chunk.file !== file).concat(chunks);
+    slice.documents = slice.documents.map((document) => document.file === file ? clone(parsed.document) : document);
+    slice.chunks = slice.chunks.filter((chunk) => chunk.file !== file).concat(clone(chunks));
+    const snapshot = rehashSnapshot(current), original = JSON.stringify(snapshot);
+    expect(parsed.chunks.find((chunk) => chunk.id === "[PRD]-legacy")!.summary).toBe("explicit historical body summary");
+    expect(expectOk(discussionSources.resolveRetiringSourceProfile({ snapshot, slice: selectedSlice(snapshot) }),
+      "matching captured legacy facts retain their original format")).toBe("legacy-v019");
+    const before = expectOk(resolveRetiringBeforeSnapshot({ snapshot, tdd: oldTdd, target: oldTarget }),
+      "select unchanged captured facts before raw summary validation");
+    expect(expectFailure(resolveSources({ current: snapshot, before, profile: "generation", target: oldTdd, artifactAction: "delete" }),
+      "legacy compatibility must reject the explicit summary conflict").code).toBe("SOURCE_INVALID");
+    expect(JSON.stringify(snapshot)).toBe(original);
+  });
+
+  it.each(["ordinary", "current origin", "same-ID rebinding"] as const)(
+    "keeps %s retirement on the strict current format even when migration sources exist",
+    (kind) => {
+      const fixture = kind === "ordinary" ? { current: makeRetiredUnrelated(makeRichSnapshot().snapshot), tdd: UNRELATED_TDD_FILE, target: "src/unrelated.ts" }
+        : kind === "same-ID rebinding" ? { current: sameIdRebindingFixture().current, tdd: CONSUMER_TDD_FILE, target: "src/consumer.ts" }
+        : { current: applyContinuation(continuationIsolation().proposal.after, "delete").proposal.after.semantic,
+            tdd: ISOLATION_A_FILE, target: "src/isolated-a.ts" };
+      const old = makeMigrationSource(makeRichSnapshot().snapshot).migration!;
+      const current = withMigrationGraph({ active: fixture.current,
+        sourceDocuments: old.sourceDocuments.map((document) => ({ document: clone(document),
+          chunks: clone(old.sourceChunks.filter((chunk) => chunk.file === document.file)) })),
+        sourceEdges: old.sourceEdges, label: `v031-strict-${kind}` });
+      const original = JSON.stringify(current);
+      const resolutions = current.continuation?.resolutions.filter((entry) => entry.action === "delete" &&
+        entry.retirement.target === fixture.target) ?? [];
+      const origin = current.continuation?.origins.find((entry) => entry.id === resolutions[0]?.originId);
+      if (kind === "current origin") {
+        expect(resolutions).toHaveLength(1);
+        expect(origin?.file).toBe(fixture.tdd);
+      }
+      const slice = current.retiring.find((entry) => kind === "current origin" ? entry.id === origin!.sourceSliceId
+        : entry.obligations.some((obligation) => obligation.target === fixture.target))!;
+      expect(slice).toBeDefined();
+      expect(slice.sourceRevision).not.toBe(current.migration!.observation.specRevision);
+      expect(expectOk(discussionSources.resolveRetiringSourceProfile({ snapshot: current, slice }),
+        "current source is not an immutable migration source")).toBe("spec-evolution/1");
+      const before = expectOk(resolveRetiringBeforeSnapshot({ snapshot: current, tdd: fixture.tdd, target: fixture.target }),
+        "select actual current-format retirement");
+      expect(before.profile).toBe("spec-evolution/1");
+      const bundle = expectOk(resolveSources({ current, before, profile: "generation", target: fixture.tdd, artifactAction: "delete" }),
+        "current-format retirement retains its real sources");
+      expectFullSelectedTdd(bundle, before, fixture.tdd, "before");
+      const incompatible = clone(current);
+      const changedSlice = clone(incompatible.retiring.find((entry) => entry.id === slice.id)!);
+      incompatible.retiring = incompatible.retiring.map((entry) => entry.id === changedSlice.id ? changedSlice : entry);
+      changedSlice.chunks.find((chunk) => chunk.layer === "prd")!.summary = "current sources cannot use an index-only summary exception";
+      const changed = rehashSnapshot(incompatible);
+      const changedBefore = expectOk(resolveRetiringBeforeSnapshot({ snapshot: changed, tdd: fixture.tdd, target: fixture.target }),
+        "select strict metadata for ordinary source validation");
+      expect(changedBefore.profile).toBe("spec-evolution/1");
+      expect(expectFailure(resolveSources({ current: changed, before: changedBefore, profile: "generation", target: fixture.tdd, artifactAction: "delete" }),
+        "current-format index-only summary cannot become legacy").code).toBe("SOURCE_INVALID");
+      expect(JSON.stringify(current)).toBe(original);
+    },
+  );
 });

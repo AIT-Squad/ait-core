@@ -74,7 +74,8 @@ import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { loadModel, saveModel } from "../src/foundation/yaml.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
-import { NewModelManager, type CreateOpts, type DocLayer } from "../src/new-model/model-manager.js";
+import { NewModelManager, applyLayerDecision, confirmLayer, reviewLayer,
+  type CreateOpts, type DocLayer } from "../src/new-model/model-manager.js";
 import { buildGenerationContext, codegenPrepare } from "../src/new-model/codegen.js";
 import { emptySpecState, SpecGraphStore } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
@@ -109,6 +110,8 @@ import {
 } from "../src/orchestration/generation-receipts.js";
 import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 import * as Evidence from "../src/evidence/registry.js";
+import { buildInterfaceReviewContext, readInterfaceReviewRecords,
+  type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 import { evaluateWriteGuard, type GuardInput } from "../src/orchestration/guard-decisions.js";
 import { getSessionContext } from "../src/orchestration/session-context.js";
 import { applyFileSets } from "../src/transactions/mutations.js";
@@ -1025,6 +1028,377 @@ describe("module_generation_orchestration_tests | explicit retirement and origin
     expect(fs.readFileSync(binaryTarget)).toEqual(originalBytes);
     expect(fs.readFileSync(unrelated)).toEqual(unrelatedBytes);
     expect(fs.existsSync(path.join(workspace.project.metaRoot, "versions", E3_VERSION + ".yaml"))).toBe(false);
+  });
+});
+
+describe("v031_retiring_profile", () => {
+  const spec: E3TddSpec = { id: TDD, file: `tdd/${TDD}.md`,
+    target: "src/v031-retired.ts", marker: "完整旧 TDD 雪 🧪 END_V031_OLD_TDD" };
+  const dependencyContract = "export function legacyDependency(value: string): Uint8Array;";
+
+  function rehash(snapshot: Specs.Snapshot): Specs.Snapshot {
+    const { revision: _revision, ...body } = snapshot;
+    return { ...body, revision: e3Data(hashSnapshot(body), "hash v0.31 source fixture") };
+  }
+
+  async function legacyRetirementFixture() {
+    const root = makeRoot();
+    new VersionManager(root).versionCreate(VERSION);
+    const manager = new NewModelManager(root);
+    await writeDocument(manager, "prd", PRD, prdText);
+    manager.confirmLayer("prd");
+    const fsd = fsdText
+      .replace("生成规格定义的唯一目标。", "生成规格定义的唯一目标。\n\n### 对外接口\nexport function legacyGenerate(): void;")
+      .replace("依赖保留参数与 Unicode：雪、🧪、é。",
+        `依赖保留参数与 Unicode：雪、🧪、é。\n\n### 对外接口\n${dependencyContract}`);
+    await writeDocument(manager, "fsd", FSD, fsd, { parent: PRD });
+    manager.confirmLayer("fsd");
+    await writeDocument(manager, "tdd", TDD,
+      tddText(TDD, spec.target, spec.marker)
+        .replace(`target_file: ${JSON.stringify(spec.target)}`, `target_file: ${spec.target}`),
+      { parent: `${FSD}:generate` });
+    manager.confirmLayer("tdd");
+    const delivery = prepareDelivery(root, { tddRoot: TDD, output: "memory" });
+    const original = artifact(root, "export const retired = '真实旧制品 雪';  \r\n", spec.target);
+    const keptTarget = "src/v031-kept.ts";
+    const keptBytes = artifact(root, "export const kept = '共享依赖的其他制品';  \r\n", keptTarget);
+    registerGenerationReceipt(root, { generation_token: delivery.generation_token });
+    await mergeFixture(root);
+    // This labelled pre-migration legacy fixture stores native baseline index
+    // summaries after merge, without changing the real Markdown or captured sources.
+    const index = new IndexManager(root).loadBaseline();
+    for (const chunk of index.chunks) chunk.summary = `旧索引摘要 ${chunk.id}`;
+    saveModel(path.join(root.meta, "chunks-index.yaml"), index);
+    for (const cwd of [root.cwd, root.root]) {
+      execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "retirement@example.invalid"], { cwd });
+      execFileSync("git", ["config", "user.name", "Generation retirement"], { cwd });
+    }
+    writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+    fs.writeFileSync(path.join(root.cwd, ".gitignore"), "/project-docs/\n", "utf8");
+    execFileSync("git", ["add", "--", ".gitignore", spec.target, keptTarget], { cwd: root.cwd });
+    execFileSync("git", ["commit", "-m", "capture real retirement artifact"], { cwd: root.cwd, stdio: "ignore" });
+    execFileSync("git", ["add", "--all"], { cwd: root.root });
+    execFileSync("git", ["commit", "-m", "capture legacy retirement source"], { cwd: root.root, stdio: "ignore" });
+    const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
+    const workspace: E3Workspace = { root: root.cwd, project };
+    const baseline = e3Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "legacy retirement baseline");
+    const preflight = e3Data(await readMigrationPreflight({ project }), "retirement migration preflight");
+    e3Data(await openVersion({ project, version: E3_VERSION, migration: {
+      protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint,
+    } }), "open real retirement migration");
+    const opened = e3Data(await readMutationSnapshot({ project,
+      version: { kind: "version", id: E3_VERSION } }), "captured migration retirement source");
+    const migration = opened.semantic.migration;
+    if (migration === undefined) throw new Error("Expected captured legacy migration");
+    expect(baseline.semantic.profile).toBe("legacy-v019");
+    expect(opened.semantic.profile).toBe("spec-evolution/1");
+    expect(migration.observation.specRevision).toBe(baseline.semantic.revision);
+    expect(migration.sourceChunks).toEqual(baseline.semantic.chunks);
+    expect(migration.sourceDocuments).toEqual(baseline.semantic.documents);
+    expect(migration.sourceEdges).toEqual(baseline.semantic.edges);
+    for (const chunk of migration.sourceChunks) expect(chunk.summary).toBe(`旧索引摘要 ${chunk.id}`);
+    for (const document of migration.sourceDocuments) expect(document.content).not.toContain("@summary");
+    const request = "明确退役旧制品，完整承接旧需求和接口来源，确认新的独立实现与 TEST 设计。";
+    const prdFile = `prd/${E3_PRD}.md`, requirement = `${E3_PRD}:retirement`;
+    const fsdFile = `fsd/${E3_FSD}.md`, responsibility = `${E3_FSD}:retirement`, moduleTest = `${E3_FSD}:TEST`;
+    const testSpec = { id: "[TDD]-v031_retirement_test", file: "tdd/[TDD]-v031_retirement_test.md",
+      target: "tests/v031-retirement.test.ts" };
+    const implementationSpec = { id: "[TDD]-v031_retirement_impl", file: "tdd/[TDD]-v031_retirement_impl.md",
+      target: "src/v031-retirement.ts" };
+    const testQuality = `${testSpec.id}:TEST`, implementationQuality = `${implementationSpec.id}:TEST`;
+    const snapshot = async () => e3Data(await readMutationSnapshot({ project,
+      version: opened.semantic.version }), "real v0.31 migration layer source");
+    const emptyGraph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
+      artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
+      interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
+    const birth = (document: ReturnType<typeof e3Document>): Specs.ChangeSet => {
+      const graph = emptyGraph();
+      graph.nodes.set = document.chunks.map(({ id, file, layer, containingChunk, role }) =>
+        ({ id, file, layer, containingChunk, role }));
+      return { graph, decisions: document.chunks.map((chunk, index): Specs.Decision => ({
+        id: chunk.id, action: "add", content: chunk.content,
+        placement: { file: chunk.file, after: document.chunks[index - 1]?.id ?? null },
+        reason: "建立经完整讨论的当前文件设计",
+      })) };
+    };
+    const apply = async (layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"],
+      changes: Specs.ChangeSet): Promise<void> => {
+      const includeChunks = changes.migration?.chunks.map((entry) => entry.source_id).sort();
+      const discussion = e3Data(await reviewLayer({ project, layer, request, scope,
+        ...(includeChunks === undefined ? {} : { includeChunks }) }), `v0.31 ${layer} discussion`);
+      e3Data(await applyLayerDecision({ project, layer, request, changes, contextToken: discussion.contextToken,
+        ...(includeChunks === undefined ? {} : { includeChunks }) }), `v0.31 ${layer} apply`);
+    };
+    const migrate = (layer: Protocol.Layer, changes: Specs.ChangeSet): Specs.ChangeSet => {
+      const dispositions: NonNullable<Specs.ChangeSet["migration"]> = {
+        protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [],
+      };
+      for (const source of migration.sourceChunks.filter((chunk) => chunk.layer === layer)) {
+        const document = migration.sourceDocuments.find((entry) => entry.file === source.file)!;
+        const range = document.chunks.find((entry) => entry.id === source.id)!;
+        changes.decisions.push({ id: source.id, action: "delete",
+          before: { file: source.file, documentSha256: document.sha256, range: structuredClone(range) },
+          reason: "明确处置完整原来源，旧正文及关系继续只读保留" });
+        const target = layer === "prd" ? source.containingChunk === null ? E3_PRD : requirement
+          : source.containingChunk === null ? E3_FSD : source.role === "test" ? moduleTest : responsibility;
+        dispositions.chunks.push({ source_id: source.id, before_hash: source.source.sha256,
+          action: layer === "tdd" ? "retire" : "replace", target_ids: layer === "tdd" ? [] : [target],
+          reason: layer === "tdd" ? "只退役所选旧 TDD，完整原文继续支撑删除交付" : "完整当前同层设计承接旧来源" });
+      }
+      if (layer === "tdd") dispositions.artifacts.push({ source_path: spec.target,
+        before_sha256: sha256(original), action: "retire", target_tdd_root: null,
+        reason: "唯一所选旧制品须由真实 delete 回执闭合" });
+      changes.migration = dispositions;
+      return changes;
+    };
+    const prd = birth(e3Document(prdFile, opened.semantic.version, "prd", [
+      { id: E3_PRD, title: "Retirement 产品需求", body: "完整承接来源并明确制品退役。", containingChunk: null, role: "root" },
+      { id: requirement, title: "真实退役交付", containingChunk: E3_PRD, role: "responsibility",
+        body: "**用户故事:** 作为维护者，我希望旧规格与其他文件保留，以便只删除明确选中的制品。\n\n#### 验收标准\n1. WHEN 删除发生 THEN 系统 SHALL 在真实缺席后登记回执并保留完整来源。" },
+    ]));
+    await apply("prd", { kind: "prd", file: prdFile }, migrate("prd", prd));
+    expect(e3Data(await confirmLayer({ project, layer: "prd" }), "v0.31 real PRD confirmation").phase).toBe("prd-confirm");
+    const interfaceBody = (api: string): string => "完整交付与真实失败边界。\n\n### 对外接口\n"
+      + `export function ${api}(input: string): Promise<string>;\n`
+      + "input 是必填字符串；成功解析为 ok。非法输入拒绝 USAGE_ERROR，阶段未开放拒绝 PHASE_NOT_OPEN，读取失败拒绝 READ_FAILED。调用方 await 结果；失败后停止并读取当前阶段。";
+    const fsdBirth = birth(e3Document(fsdFile, opened.semantic.version, "fsd", [
+      { id: E3_FSD, title: "Retirement 根模块", body: interfaceBody("retirementRoot"), containingChunk: null, role: "root" },
+      { id: responsibility, title: "Retirement 叶责任", body: interfaceBody("retireArtifact"), containingChunk: E3_FSD, role: "responsibility" },
+      { id: moduleTest, title: "TEST 独立模块验收", containingChunk: E3_FSD, role: "test",
+        body: "1. WHEN 执行退役 THEN 系统 SHALL 验证完整来源、正常删除与失败拒绝。\n" + interfaceBody("verifyRetirement") },
+    ]));
+    fsdBirth.graph.add = [{ src: E3_PRD, dst: E3_FSD, rel: "derives" },
+      { src: requirement, dst: responsibility, rel: "derives" }];
+    await apply("fsd", { kind: "fsd", file: fsdFile, parent: E3_PRD }, migrate("fsd", fsdBirth));
+    const fsdSnapshot = await snapshot();
+    const reviews = e3Data(await readInterfaceReviewRecords({ project, version: E3_VERSION }), "v0.31 actual interface review records");
+    const reviewContext = e3Data(buildInterfaceReviewContext({ snapshot: fsdSnapshot.semantic,
+      existing: reviews.records }), "v0.31 actual interface review sources");
+    const review: InterfaceReviewSubmission = { protocol: "interface-review/1", mutationId: "v031-retirement-interface-review",
+      requestFingerprint: reviewContext.request_fingerprint, reviewer: { kind: "model", identity: "v031-retirement-fixture" },
+      items: reviewContext.targets.map((entry) => {
+        const source = reviewContext.sources.find((item) => item.chunk_id === entry.target_chunk)!;
+        const line = source.content.split("\n").findIndex((value) => value.includes("export function"));
+        const api = /export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];
+        if (line < 0 || api === undefined) throw new Error(`Missing real review interface ${entry.target_chunk}`);
+        const anchor = { sourceId: source.source_id, startLine: line + 1, endLine: line + 1 };
+        return { targetChunk: entry.target_chunk, sourceFingerprint: entry.source_fingerprint,
+          checks: entry.criteria.map((criterion) => ({ criterion, verdict: "supported" as const,
+            rationale: `${criterion} 由该接口声明及其完整参数、结果和拒绝边界支持。`, anchors: [anchor] })),
+          scenarios: entry.required_scenario_kinds.map((kind, index) => ({ id: `${kind}_${index + 1}`, kind, api,
+            inputJson: JSON.stringify(kind === "invalid_input" ? 42 : "input"),
+            expectedResultJson: JSON.stringify(kind === "success" || kind === "compatibility" ? "ok"
+              : { settled: "rejected", error: { code: kind === "failure_recovery" ? "READ_FAILED" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "USAGE_ERROR" } }),
+            continuation: kind === "success" || kind === "compatibility" ? "await 结果后继续读取当前版本。" : "停止并按错误码读取当前阶段。",
+            basis: [anchor] })),
+        };
+      }),
+    };
+    expect(e3Data(await confirmLayer({ project, layer: "fsd", review }), "v0.31 real reviewed FSD confirmation").phase).toBe("fsd-confirm");
+    const tddBirth = (tdd: typeof testSpec): Specs.ChangeSet => birth(e3Document(tdd.file, opened.semantic.version, "tdd", [
+      { id: tdd.id, title: "Retirement 完整文件设计", containingChunk: null, role: "root",
+        body: `target_file: ${tdd.target}\n完整实现与明确失败边界。` },
+      { id: `${tdd.id}:TEST`, title: "TEST 文件单元判据", containingChunk: tdd.id, role: "test",
+        body: `target_file: ${tdd.target}\n验证完整来源、正常行为及真实失败，不伪造回执。` },
+    ]));
+    const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [responsibility],
+      testTdds: [testSpec.file], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: "v031_module_retirement", testTdd: testSpec.file, scenario: testQuality }] };
+    const testBirth = tddBirth(testSpec);
+    testBirth.graph.add = [{ src: moduleTest, dst: testSpec.id, rel: "details" }];
+    testBirth.graph.artifactBindings.set = [{ tdd: testSpec.file, owner: testSpec.id, target: testSpec.target }];
+    testBirth.graph.testCoverage.set = [{ test: testQuality, kind: "unit", subjects: [testSpec.id],
+      testTdds: [testSpec.file], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: "v031_quality_retirement_test", testTdd: testSpec.file, scenario: null }] }, moduleCoverage];
+    await apply("tdd", { kind: "tdd", file: testSpec.file, parent: moduleTest }, migrate("tdd", testBirth));
+    const implementationBirth = tddBirth(implementationSpec);
+    implementationBirth.graph.add = [{ src: responsibility, dst: implementationSpec.id, rel: "details" }];
+    implementationBirth.graph.artifactBindings.set = [{ tdd: implementationSpec.file, owner: implementationSpec.id, target: implementationSpec.target }];
+    implementationBirth.graph.testCoverage.set = [{ test: implementationQuality, kind: "unit", subjects: [implementationSpec.id],
+      testTdds: [testSpec.file], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: "v031_unit_retirement_impl", testTdd: testSpec.file, scenario: null }] },
+    { ...moduleCoverage, unitTargets: [implementationQuality] }];
+    await apply("tdd", { kind: "tdd", file: implementationSpec.file, parent: responsibility }, implementationBirth);
+    // The later implementation birth affects the already accepted shared TEST;
+    // explicitly review its complete real file again before layer confirmation.
+    const testDocument = (await snapshot()).semantic.documents.find((document) => document.file === testSpec.file)!;
+    await apply("tdd", { kind: "tdd", file: testSpec.file, parent: moduleTest }, {
+      graph: emptyGraph(), decisions: testDocument.chunks.map((range): Specs.Decision => ({ id: range.id, action: "keep",
+        before: { file: testDocument.file, documentSha256: testDocument.sha256, range: structuredClone(range) },
+        reason: "完整复核实现出生后的共享测试覆盖，保留当前 TEST 文件与单元判据" })),
+    });
+    expect(e3Data(await confirmLayer({ project, layer: "tdd" }), "v0.31 real TDD confirmation").phase).toBe("tdd-confirm");
+    const current = await snapshot();
+    return { workspace, before: baseline.semantic, current: current.semantic, original,
+      target: path.join(root.cwd, spec.target), keptTarget: path.join(root.cwd, keptTarget), keptBytes };
+  }
+
+  it("delivers index-only legacy summaries in memory and file and closes a delete receipt only after real deletion", async () => {
+    const { workspace, before, current, original, target, keptTarget, keptBytes } = await legacyRetirementFixture();
+    const untouchedSource = structuredClone(current);
+    const old = e3Data(resolveRetiringBeforeSnapshot({ snapshot: current,
+      tdd: spec.file, target: spec.target }), "legacy retiring before");
+    expect(old).toEqual(before);
+    expect(old.profile).toBe("legacy-v019");
+    expect(old.version).toEqual({ kind: "baseline" });
+    expect(current).toEqual(untouchedSource);
+    for (const failure of ["chunk hash", "document hash", "historical identity"] as const) {
+      const damaged = structuredClone(current);
+      const slice = damaged.retiring.find((entry) => entry.obligations.some((obligation) => obligation.target === spec.target))!;
+      if (failure === "chunk hash") slice.chunks.find((chunk) => chunk.id === spec.id)!.source.sha256 = "0".repeat(64);
+      if (failure === "document hash") slice.documents.find((document) => document.file === spec.file)!.sha256 = "0".repeat(64);
+      if (failure === "historical identity") {
+        for (const document of slice.documents) document.version = { kind: "version", id: "v9.9" };
+        for (const chunk of slice.chunks) chunk.source.version = { kind: "version", id: "v9.9" };
+      }
+      expect(resolveRetiringBeforeSnapshot({ snapshot: damaged, tdd: spec.file, target: spec.target }), failure)
+        .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    }
+    const unrelatedOrigin = structuredClone(current);
+    unrelatedOrigin.retiring.find((entry) => entry.obligations.some((obligation) => obligation.target === spec.target))!
+      .sourceRevision = "0".repeat(64);
+    const unrelated = rehash(unrelatedOrigin);
+    const unrelatedBefore = e3Data(resolveRetiringBeforeSnapshot({ snapshot: unrelated,
+      tdd: spec.file, target: spec.target }), "unmatched migration source keeps current profile");
+    expect(unrelatedBefore.profile).toBe("spec-evolution/1");
+    expect(buildGenerationContext({ snapshot: unrelated, before: unrelatedBefore, tdd: spec.file,
+      artifact: { state: "loaded", target: spec.target, content: original.toString("utf8"), sha256: sha256(original) },
+      artifactAction: "delete" })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(current).toEqual(untouchedSource);
+    const prepared = await e3PlanDelivery(current, spec, "memory", "delete", old);
+    const oldTdd = old.documents.find((document) => document.file === spec.file)!;
+    const targetItem = prepared.context.items.find((item) => item.roles.includes("target"));
+    expect(targetItem).toMatchObject({ view: "before", state: "retiring", projection: "document",
+      source: { file: spec.file, version: old.version }, content: oldTdd.content });
+    expect(targetItem!.coveredChunks).toEqual(old.chunks.filter((chunk) => chunk.file === spec.file).map((chunk) => chunk.source));
+    expect(prepared.context.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ view: "before", source: expect.objectContaining({ chunk: `${PRD}:generate`, version: old.version }),
+        content: old.chunks.find((chunk) => chunk.id === `${PRD}:generate`)!.content }),
+      expect.objectContaining({ view: "before", projection: "public-interface",
+        source: expect.objectContaining({ chunk: `${FSD}:dependency`, version: old.version }),
+        content: expect.stringContaining(dependencyContract) }),
+    ]));
+    boundary.forbidBundleIO = true;
+    const memory = await e3Deliver(prepared).finally(() => { boundary.forbidBundleIO = false; });
+    if (memory.output !== "memory") throw new Error("Expected legacy memory deletion delivery");
+    expect(memory.content).toContain(oldTdd.content);
+    expect(memory.content).toContain(spec.marker);
+    expect(memory.content).toContain(original.toString("utf8"));
+    expect(memory.content).toContain(dependencyContract);
+    expect(memory.bytes).toBe(Buffer.byteLength(memory.content, "utf8"));
+    expect(memory.sha256).toBe(sha256(memory.content));
+    expect(memory.record).toMatchObject({ version: current.version, tdd: spec.file, target: spec.target,
+      sourceRevision: current.revision, artifactAction: "delete", beforeArtifactSha256: sha256(original) });
+    const file = await e3Deliver(await e3PlanDelivery(current, spec, "file", "delete", old));
+    if (file.output !== "file") throw new Error("Expected legacy file deletion delivery");
+    expect(path.isAbsolute(file.path)).toBe(true);
+    expect(path.relative(workspace.root, file.path).startsWith("..")).toBe(true);
+    const fileBytes = fs.readFileSync(file.path);
+    expect(fileBytes).toEqual(Buffer.from(memory.content, "utf8"));
+    expect(file).toMatchObject({ bytes: fileBytes.byteLength, sha256: sha256(fileBytes) });
+    expect(file.token).not.toBe(memory.token);
+    expect(await resolveGenerationToken({ project: workspace.project, generationToken: memory.token }))
+      .toMatchObject({ ok: false, code: "STALE_INPUT" });
+    const tokenBinding = e3Data(await resolveGenerationToken({ project: workspace.project,
+      generationToken: file.token }), "current legacy delete token");
+    const unchanged = e3Image(workspace);
+    expect(await planGenerationResult({ project: workspace.project, snapshot: current, before: old,
+      generationToken: file.token, tokenBinding, changedFiles: [spec.target], artifactAction: "delete" }))
+      .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+    expect(fs.readFileSync(target)).toEqual(original);
+    expect(e3Data(await readGenerationRecords({ project: workspace.project, version: current.version,
+      tdd: spec.file, mode: "historical" }), "no premature legacy receipt").receipts).toEqual([]);
+    expect(e3Image(workspace)).toEqual(unchanged);
+    fs.unlinkSync(target);
+    const receipt = e3Data(await recordGenerationResult({
+      prepared: await e3PlanReceipt(workspace, current, file.token, spec, "delete", old),
+    }), "real legacy deleted receipt");
+    expect(receipt).toMatchObject({ deliveryId: file.record.id, version: current.version, tdd: spec.file,
+      target: spec.target, artifactAction: "delete", artifactState: "absent",
+      beforeArtifactSha256: sha256(original), active: true });
+    expect(receipt).not.toHaveProperty("artifactSha256");
+    const afterReceipt = e3Image(workspace);
+    for (const mode of ["current", "historical"] as const) {
+      const records = e3Data(await readGenerationRecords({ project: workspace.project,
+        version: current.version, tdd: spec.file, mode }), `${mode} legacy deleted receipt`);
+      expect(records.check).toMatchObject({ passed: true, issues: [] });
+      expect(records.receipts).toEqual([receipt]);
+      expect(records.reuses).toEqual([]);
+      expect(records.deliveries.filter((entry) => entry.active)).toEqual([file.record]);
+      expect(records.deliveries.find((entry) => entry.id === memory.record.id)).toEqual({ ...memory.record, active: false });
+    }
+    expect(e3Image(workspace)).toEqual(afterReceipt);
+    // This orchestration provider records the actual receipt only; coordinator
+    // migration bookkeeping is separate and must not be invented by this fixture.
+    const persisted = e3Data(await readMutationSnapshot({ project: workspace.project,
+      version: current.version }), "unchanged legacy original after receipt");
+    expect(persisted.semantic).toEqual(current);
+    expect(persisted.semantic.migration!.sourceDocuments).toEqual(before.documents);
+    expect(persisted.semantic.migration!.sourceEdges).toEqual(before.edges);
+    expect(fs.existsSync(target)).toBe(false);
+    expect(fs.readFileSync(keptTarget)).toEqual(keptBytes);
+    for (const document of before.documents) {
+      expect(fs.readFileSync(path.join(workspace.project.docsRoot, ...document.file.split("/"))))
+        .toEqual(Buffer.from(document.content, "utf8"));
+    }
+  }, 90_000);
+
+  it("rejects corrupt and conflicting legacy source facts while keeping current new-model retirement strict", async () => {
+    const workspace = await e3InitializeBaseline([spec]);
+    const original = Buffer.from("export const retired = 'current format';\r\n");
+    e3Artifact(workspace, spec, original);
+    const artifact = { state: "loaded" as const, target: spec.target,
+      content: original.toString("utf8"), sha256: sha256(original) };
+    const currentBefore = workspace.baseline.semantic;
+    const current = e3RetireTdd(currentBefore, spec);
+    const selected = e3Data(resolveRetiringBeforeSnapshot({ snapshot: current,
+      tdd: spec.file, target: spec.target }), "strict current retirement");
+    expect(selected.profile).toBe("spec-evolution/1");
+    expect(buildGenerationContext({ snapshot: current, before: selected, tdd: spec.file,
+      artifact, artifactAction: "delete" }).ok).toBe(true);
+    const indexOnly = structuredClone(currentBefore);
+    indexOnly.chunks.find((chunk) => chunk.id === spec.id)!.summary = "index metadata without a raw summary";
+    const strict = e3RetireTdd(rehash(indexOnly), spec);
+    const strictBefore = e3Data(resolveRetiringBeforeSnapshot({ snapshot: strict,
+      tdd: spec.file, target: spec.target }), "index-only current retirement");
+    expect(strictBefore.profile).toBe("spec-evolution/1");
+    expect(buildGenerationContext({ snapshot: strict, before: strictBefore, tdd: spec.file,
+      artifact, artifactAction: "delete" })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+
+    // Pure rejection inputs model captured historical facts. The actual stored
+    // project is never changed to manufacture a passing legacy source.
+    const legacyBefore = rehash({ ...indexOnly, profile: "legacy-v019" });
+    const legacy = e3RetireTdd(legacyBefore, spec);
+    const legacyOld = e3Data(resolveRetiringBeforeSnapshot({ snapshot: legacy,
+      tdd: spec.file, target: spec.target }), "legitimate standalone legacy before");
+    expect(buildGenerationContext({ snapshot: legacy, before: legacyOld, tdd: spec.file,
+      artifact, artifactAction: "delete" }).ok).toBe(true);
+    const explicit = structuredClone(legacyBefore);
+    const sourceDocument = explicit.documents.find((document) => document.file === spec.file)!;
+    const parsed = e3Data(parseSpecDocument({ file: spec.file, version: sourceDocument.version,
+      content: sourceDocument.content.replace(`<!-- @id:${spec.id} -->`,
+        `<!-- @id:${spec.id} -->\r\n<!-- @summary: explicit raw summary -->`) }), "explicit old summary source");
+    expect(parsed.chunks[0]!.summary).toBe("explicit raw summary");
+    explicit.documents = explicit.documents.map((document) => document.file === spec.file ? parsed.document : document);
+    explicit.chunks = explicit.chunks.map((chunk) => chunk.file === spec.file
+      ? { ...chunk, ...parsed.chunks.find((entry) => entry.id === chunk.id)!, summary: chunk.summary }
+      : chunk);
+    const conflict = e3RetireTdd(rehash(explicit), spec);
+    const conflictBefore = e3Data(resolveRetiringBeforeSnapshot({ snapshot: conflict,
+      tdd: spec.file, target: spec.target }), "explicit summary conflict before");
+    expect(conflictBefore.profile).toBe("legacy-v019");
+    expect(buildGenerationContext({ snapshot: conflict, before: conflictBefore, tdd: spec.file,
+      artifact, artifactAction: "delete" })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    const badHash = structuredClone(legacy);
+    badHash.retiring[0]!.chunks.find((chunk) => chunk.id === spec.id)!.source.sha256 = "0".repeat(64);
+    expect(resolveRetiringBeforeSnapshot({ snapshot: badHash, tdd: spec.file, target: spec.target }))
+      .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    const wrongVersion = structuredClone(legacy);
+    wrongVersion.retiring[0]!.documents[0]!.version = { kind: "version", id: "v9.9" };
+    expect(resolveRetiringBeforeSnapshot({ snapshot: wrongVersion, tdd: spec.file, target: spec.target }))
+      .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+    expect(workspace.baseline.semantic).toEqual(currentBefore);
   });
 });
 

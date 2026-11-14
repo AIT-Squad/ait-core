@@ -25,7 +25,10 @@ import {
   type Specs,
 } from "../doc-model/schemas.js";
 import { ChunkParseError, parseText } from "../doc-model/chunk-parser.js";
-import { resolveSources } from "../context/sources.js";
+import {
+  resolveRetiringSourceProfile,
+  resolveSources,
+} from "../context/sources.js";
 import {
   ConfigUnreadableError,
   loadConfig,
@@ -2843,8 +2846,10 @@ export function resolveRetiringBeforeSnapshot(input: {
       file: object.tdd,
     });
   }
+  const sourceProfile = resolveRetiringSourceProfile({ snapshot, slice });
+  if (!sourceProfile.ok) return sourceProfile;
   const historical: Omit<Specs.Snapshot, "revision"> = {
-    profile: snapshot.profile,
+    profile: sourceProfile.data,
     project: snapshot.project,
     version: copyProtocolVersion(historicalVersion),
     chunks: slice.chunks,

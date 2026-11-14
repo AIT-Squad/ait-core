@@ -1606,6 +1606,35 @@ function collectOriginSource(input: {
   });
 }
 
+/** Package-internal format identity for an already parsed retiring source. */
+export function resolveRetiringSourceProfile(input: {
+  snapshot: Specs.Snapshot;
+  slice: Specs.RetiringSlice;
+}): Protocol.Result<Specs.Snapshot["profile"]> {
+  const { snapshot, slice } = input;
+  const migration = snapshot.migration;
+  if (migration === undefined || slice.sourceRevision !== migration.observation.specRevision) {
+    return success(snapshot.profile);
+  }
+  const facts: { field: string; captured: readonly unknown[]; source: readonly unknown[] }[] = [
+    { field: "chunks", captured: slice.chunks, source: migration.sourceChunks },
+    { field: "documents", captured: slice.documents, source: migration.sourceDocuments },
+    { field: "edges", captured: slice.edges, source: migration.sourceEdges },
+    { field: "testCoverage", captured: slice.testCoverage, source: migration.sourceTestCoverage },
+    { field: "interfaceExports", captured: slice.interfaceExports, source: migration.sourceInterfaceExports },
+    { field: "dependencyUses", captured: slice.dependencyUses, source: migration.sourceDependencyUses },
+  ];
+  for (const { field, captured, source } of facts) {
+    const originals = new Set(source.map(canonical));
+    if (captured.some((fact) => !originals.has(canonical(fact)))) {
+      return failure("SOURCE_INVALID", `Retiring source ${slice.id} does not match its original migration ${field}.`, {
+        field: `input.slice.${field}`,
+      });
+    }
+  }
+  return success("legacy-v019");
+}
+
 function validateRetiringTarget(input: {
   before: SnapshotIndex;
   current: SnapshotIndex;
@@ -1667,8 +1696,17 @@ function validateRetiringTarget(input: {
       field: "current.retiring",
     });
   }
+  const sourceProfile = resolveRetiringSourceProfile({ snapshot: input.current.snapshot, slice });
+  if (!sourceProfile.ok) return sourceProfile;
+  if (sourceProfile.data !== input.before.snapshot.profile) {
+    return failure("SOURCE_INVALID", `Retiring source for ${input.target} has a different historical profile.`, {
+      file: input.target,
+      chunk: beforeRoot.data.id,
+      field: "input.before.profile",
+    });
+  }
   const historical: Omit<Specs.Snapshot, "revision"> = {
-    profile: input.current.snapshot.profile,
+    profile: sourceProfile.data,
     project: input.current.snapshot.project,
     version,
     chunks: slice.chunks,
