@@ -1559,11 +1559,22 @@ function moduleCoverageStructure(
   const subjects = new Set(responsibilities.map((chunk) => chunk.id));
   const childTests = new Set<string>();
   const unitTargets = new Set<string>();
+  const detailedFiles = new Set<Protocol.SpecFile>();
   for (const edge of snapshot.edges) {
     if (!subjects.has(edge.src) || (edge.rel !== "decomposes" && edge.rel !== "details")) continue;
-    const root = chunks.get(edge.dst);
+    const target = chunks.get(edge.dst);
     const layer = edge.rel === "decomposes" ? "fsd" : "tdd";
-    if (root === undefined || root.layer !== layer || root.role !== "root" || root.containingChunk !== null) return null;
+    if (target === undefined || target.layer !== layer) return null;
+    const roots = snapshot.chunks.filter((chunk) => chunk.file === target.file &&
+      chunk.layer === layer && chunk.role === "root" && chunk.containingChunk === null);
+    if (roots.length !== 1 || edge.rel === "decomposes" && target.id !== roots[0]!.id) return null;
+    const root = roots[0]!;
+    if (edge.rel === "details") {
+      if (detailedFiles.has(root.file)) continue;
+      if (snapshot.edges.some((detail) => detail.rel === "details" && chunks.get(detail.dst)?.file === root.file &&
+          (chunks.get(detail.src)?.layer !== "fsd" || chunks.get(detail.src)?.file !== test.file))) return null;
+      detailedFiles.add(root.file);
+    }
     const tests = snapshot.chunks.filter((chunk) => chunk.file === root.file &&
       chunk.layer === layer && chunk.role === "test" && chunk.containingChunk === root.id);
     if (tests.length !== 1) return null;
@@ -1839,7 +1850,11 @@ function administrativeMigrationImpacts(input: {
       !semanticEqual(before.interfaceExports, after.interfaceExports) ||
       !semanticEqual(before.dependencyUses, after.dependencyUses) ||
       !semanticEqual(migration.sourceChunks, after.migration.sourceChunks) ||
-      !semanticEqual(migration.sourceDocuments, after.migration.sourceDocuments)) return none;
+      !semanticEqual(migration.sourceDocuments, after.migration.sourceDocuments) ||
+      !semanticEqual(migration.sourceEdges, after.migration.sourceEdges) ||
+      !semanticEqual(migration.sourceTestCoverage, after.migration.sourceTestCoverage) ||
+      !semanticEqual(migration.sourceInterfaceExports, after.migration.sourceInterfaceExports) ||
+      !semanticEqual(migration.sourceDependencyUses, after.migration.sourceDependencyUses)) return none;
 
   const chunks = before.chunks.filter((chunk) => chunk.file === scope.file);
   const roots = chunks.filter((chunk) => chunk.layer === "tdd" &&
@@ -1902,11 +1917,13 @@ function administrativeMigrationImpacts(input: {
     } else if (decision.action === "add" || !sourceIds.has(decision.id)) return none;
   }
 
-  const parents = before.edges.filter((edge) => edge.rel === "details" && edge.dst === root.id);
-  if (parents.length !== 1 || parents[0]!.src !== scope.parent) return none;
-  const owners = before.chunks.filter((chunk) => chunk.id === parents[0]!.src && chunk.layer === "fsd");
+  const ownIds = new Set(chunks.map((chunk) => chunk.id));
+  const parents = before.edges.filter((edge) => edge.rel === "details" && ownIds.has(edge.dst));
+  if (!parents.some((edge) => edge.dst === root.id && edge.src === scope.parent)) return none;
+  const owners = before.chunks.filter((chunk) => chunk.id === scope.parent && chunk.layer === "fsd");
   if (owners.length !== 1) return none;
   const owner = owners[0]!;
+  if (parents.some((edge) => !before.chunks.some((chunk) => chunk.id === edge.src && chunk.layer === "fsd" && chunk.file === owner.file))) return none;
   const moduleRoots = before.chunks.filter((chunk) => chunk.file === owner.file &&
     chunk.layer === "fsd" && chunk.role === "root" && chunk.containingChunk === null);
   const moduleTests = before.chunks.filter((chunk) => chunk.file === owner.file &&
@@ -1916,11 +1933,17 @@ function administrativeMigrationImpacts(input: {
       moduleTests[0]!.containingChunk !== moduleRoots[0]!.id) return none;
   const moduleTest = moduleTests[0]!;
   const coverage = before.testCoverage.filter((entry) => entry.test === moduleTest.id);
-  const unitOwners = before.testCoverage.filter((entry) => entry.kind === "module" &&
-    entry.unitTargets.includes(unitTest.id));
-  if (coverage.length !== 1 || coverage[0]!.kind !== "module" ||
-      !coverage[0]!.subjects.includes(owner.id) || !coverage[0]!.unitTargets.includes(unitTest.id) ||
-      unitOwners.length !== 1 || unitOwners[0]!.test !== moduleTest.id) return none;
+  if (coverage.length !== 1 || coverage[0]!.kind !== "module") return none;
+  if (owner.role === "test") {
+    const testOwners = before.testCoverage.filter((entry) => entry.kind === "module" && entry.testTdds.includes(scope.file));
+    if (owner.id !== moduleTest.id || testOwners.length !== 1 || testOwners[0]!.test !== moduleTest.id ||
+        !coverage[0]!.requiredRuns.some((run) => run.testTdd === scope.file) ||
+        coverage[0]!.requiredRuns.some((run) => run.testTdd === scope.file && run.scenario !== null && !ownIds.has(run.scenario))) return none;
+  } else {
+    const unitOwners = before.testCoverage.filter((entry) => entry.kind === "module" && entry.unitTargets.includes(unitTest.id));
+    if (owner.role !== "responsibility" || !coverage[0]!.subjects.includes(owner.id) ||
+        !coverage[0]!.unitTargets.includes(unitTest.id) || unitOwners.length !== 1 || unitOwners[0]!.test !== moduleTest.id) return none;
+  }
 
   const administrativeOrigins = (from: Protocol.ChunkId, to: Protocol.ChunkId): Set<string> | null => {
     const affected = input.impact.affected.filter((entry) => entry.chunk === to);
@@ -1937,6 +1960,10 @@ function administrativeMigrationImpacts(input: {
     }
     return sameStringMembers([...origins], affected[0]!.origins) ? origins : null;
   };
+  if (owner.role === "test") {
+    if (sameIdentityRoot && administrativeOrigins(root.id, unitTest.id) === null) return none;
+    return new Set(sameIdentityRoot ? ownIds : []);
+  }
   const moduleOrigins = administrativeOrigins(unitTest.id, moduleTest.id);
   if (moduleOrigins === null) return none;
   if (sameIdentityRoot) {
@@ -1945,14 +1972,47 @@ function administrativeMigrationImpacts(input: {
   }
   // The raw impact remains untouched for lineage and evidence invalidation.
   // Historical pending is reduced separately, so this cannot settle an earlier obligation.
-  return new Set(sameIdentityRoot ? [unitTest.id, moduleTest.id] : [moduleTest.id]);
+  // The exact same-ID bridge also re-seeds its unchanged root and every real
+  // contained chunk. Their complete current source and decisions were proved
+  // above; the bridge does not change that file's accepted design.
+  return new Set(sameIdentityRoot ? [...ownIds, moduleTest.id] : [moduleTest.id]);
+}
+
+/** Only the selected unowned original's first reuse bookkeeping may accompany a birth. */
+function tddBirthMigration(input: {
+  before: Specs.Snapshot; after: Specs.Snapshot; changes: Specs.ChangeSet;
+}, binding: Specs.ArtifactBinding): boolean {
+  const delta = input.changes.migration;
+  if (delta === undefined) return semanticEqual(input.before.migration ?? null, input.after.migration ?? null);
+  const before = input.before.migration, after = input.after.migration;
+  if (before === undefined || after === undefined || delta.chunks.length !== 0 ||
+      delta.auxiliary_files.length !== 0 || delta.artifacts.length !== 1) return false;
+  const disposition = delta.artifacts[0]!;
+  const sources = before.artifacts.filter((source) => source.path === binding.target), source = sources[0];
+  if (sources.length !== 1 || source === undefined || source.owner !== null || disposition.source_path !== source.path ||
+      disposition.before_sha256 !== source.sha256 || disposition.action !== "reuse" || disposition.target_tdd_root !== binding.owner ||
+      before.dispositions.artifacts.some((entry) => entry.source_path === source.path)) return false;
+  const { dispositions: oldDispositions, artifactStates: oldStates, ...oldFixed } = before;
+  const { dispositions: nextDispositions, artifactStates: nextStates, ...nextFixed } = after;
+  const states = oldStates.filter((state) => state.sourcePath === source.path), state = states[0];
+  const accepted = nextDispositions.artifacts.filter((entry) => entry.source_path === source.path);
+  const currentStates = nextStates.filter((entry) => entry.sourcePath === source.path);
+  return states.length === 1 && state !== undefined && state.beforeSha256 === source.sha256 &&
+    state.currentSha256 === source.sha256 && state.status !== "stale" &&
+    semanticEqual(oldFixed, nextFixed) && semanticEqual(oldDispositions.chunks, nextDispositions.chunks) &&
+    semanticEqual(oldDispositions.auxiliary_files, nextDispositions.auxiliary_files) &&
+    semanticEqual(oldDispositions.artifacts, nextDispositions.artifacts.filter((entry) => entry.source_path !== source.path)) &&
+    accepted.length === 1 && semanticEqual(accepted[0], disposition) &&
+    semanticEqual(oldStates.filter((entry) => entry.sourcePath !== source.path), nextStates.filter((entry) => entry.sourcePath !== source.path)) &&
+    currentStates.length === 1 && semanticEqual(currentStates[0], state.action === "reuse" && state.targetTddRoot === binding.owner
+      ? state : { ...state, action: "reuse", targetTddRoot: binding.owner, status: "pending", evidenceId: null });
 }
 
 function tddBirthShape(input: {
   before: Specs.Snapshot; after: Specs.Snapshot; changes: Specs.ChangeSet; scope: SpecScope;
 }): Protocol.Result<boolean> {
   const { before, after, changes, scope } = input;
-  if (scope.kind !== "tdd" || before.version.kind !== "version" || changes.migration !== undefined || changes.continuation !== undefined ||
+  if (scope.kind !== "tdd" || before.version.kind !== "version" || changes.continuation !== undefined ||
       before.chunks.some((chunk) => chunk.file === scope.file) ||
       before.documents.some((document) => document.file === scope.file) ||
       changes.graph.nodes.remove.length !== 0 || changes.graph.remove.length !== 0 ||
@@ -1963,7 +2023,9 @@ function tddBirthShape(input: {
   const ids = new Set(born.map((chunk) => chunk.id));
   const roots = born.filter((chunk) => chunk.role === "root" && chunk.containingChunk === null);
   const tests = born.filter((chunk) => chunk.role === "test");
+  const parent = before.chunks.find((chunk) => chunk.id === scope.parent);
   if (roots.length !== 1 || tests.length !== 1 || tests[0]!.containingChunk !== roots[0]!.id ||
+      parent?.layer !== "fsd" ||
       born.some((chunk) => chunk.layer !== "tdd" ||
         (chunk.containingChunk !== null && !ids.has(chunk.containingChunk))) ||
       changes.decisions.length !== born.length || changes.graph.nodes.set.length !== born.length ||
@@ -1971,9 +2033,11 @@ function tddBirthShape(input: {
         decision.placement.file !== scope.file || !ids.has(decision.id)) ||
       !sameStringMembers(changes.graph.nodes.set.map((fact) => fact.id), [...ids]) ||
       changes.graph.nodes.set.some((fact) => !semanticEqual(fact, nodeFact(born.find((chunk) => chunk.id === fact.id)!))) ||
-      changes.graph.add.length !== 1 || !semanticEqual(changes.graph.add[0], {
-        src: scope.parent, dst: roots[0]!.id, rel: "details",
-      }) || changes.graph.artifactBindings.set.length !== 1 ||
+      changes.graph.add.length === 0 || !changes.graph.add.some((edge) =>
+        edge.rel === "details" && edge.src === scope.parent && edge.dst === roots[0]!.id) ||
+      changes.graph.add.some((edge) => edge.rel !== "details" || !ids.has(edge.dst) ||
+        !before.chunks.some((chunk) => chunk.id === edge.src && chunk.layer === "fsd" && chunk.file === parent.file)) ||
+      changes.graph.artifactBindings.set.length !== 1 ||
       changes.graph.artifactBindings.set[0]!.owner !== roots[0]!.id ||
       changes.graph.artifactBindings.set[0]!.tdd !== scope.file) return lifecycleSuccess(false);
   if (!semanticEqual(before.chunks, after.chunks.filter((chunk) => !ids.has(chunk.id))) ||
@@ -1983,7 +2047,7 @@ function tddBirthShape(input: {
       !semanticEqual(before.interfaceExports, after.interfaceExports) ||
       !semanticEqual(before.dependencyUses, after.dependencyUses) ||
       !semanticEqual(before.retiring, after.retiring) ||
-      !semanticEqual(before.migration ?? null, after.migration ?? null)) return lifecycleSuccess(false);
+      !tddBirthMigration(input, changes.graph.artifactBindings.set[0]!)) return lifecycleSuccess(false);
   const moduleCoverages = changes.graph.testCoverage.set.filter((coverage) => coverage.kind === "module");
   const unitCoverages = changes.graph.testCoverage.set.filter((coverage) => coverage.kind === "unit");
   if (moduleCoverages.length !== 1 || unitCoverages.length !== 1 ||
@@ -2031,22 +2095,25 @@ async function administrativeTddBirthImpacts(input: {
       for (const id of current) if (!previous.has(id)) currentSeeds.add(id);
     }
   }
-  // A first complete module coverage creates real current subject seeds with
+  // A first complete module coverage creates real current member seeds with
   // no incoming edge reason. Admit only those exact new members of this born
   // TEST file; an arbitrary zero-reason impact is not a birth proof.
-  const newCoverageSubjects = new Set<Protocol.ChunkId>();
+  const newCoverageSeeds = new Set<Protocol.ChunkId>();
   const parent = before.chunks.find((chunk) => chunk.id === scope.parent);
-  if (parent?.layer === "fsd" && parent.role === "test" && before.continuation !== undefined) {
+  if (parent?.layer === "fsd" && parent.role === "test") {
     for (const coverage of changes.graph.testCoverage.set) {
       if (coverage.kind !== "module" || coverage.test !== parent.id || previousCoverage.has(coverage.test)) continue;
       const recorded = after.testCoverage.find((entry) => entry.test === coverage.test);
       if (recorded === undefined || !sameTestCoverage(recorded, coverage)) continue;
-      for (const id of coverage.subjects) {
+      for (const field of ["subjects", "childTests", "unitTargets"] as const) for (const id of coverage[field]) {
         const previous = before.chunks.find((chunk) => chunk.id === id);
         const current = after.chunks.find((chunk) => chunk.id === id);
-        if (previous?.layer === "fsd" && previous.role === "responsibility" && previous.file === parent.file &&
+        const member = field === "subjects" ? previous?.layer === "fsd" && previous.role === "responsibility" && previous.file === parent.file
+          : field === "childTests" ? previous?.layer === "fsd" && previous.role === "test"
+            : previous?.layer === "tdd" && previous.role === "test";
+        if (member && previous !== undefined &&
             current !== undefined && semanticEqual(previous, current) && currentSeeds.has(id) && !beforeSeeds.has(id)) {
-          newCoverageSubjects.add(id);
+          newCoverageSeeds.add(id);
         }
       }
     }
@@ -2055,7 +2122,7 @@ async function administrativeTddBirthImpacts(input: {
   // Its strict birth proof already preserves every prior subject/file/run;
   // retain exact before/current identity and allow only its real TEST owner.
   const changedCoverageTests = new Set<Protocol.ChunkId>();
-  if (before.continuation !== undefined) for (const coverage of changes.graph.testCoverage.set) {
+  for (const coverage of changes.graph.testCoverage.set) {
     if (coverage.kind !== "module") continue;
     const prior = previousCoverage.get(coverage.test);
     const recorded = after.testCoverage.find((entry) => entry.test === coverage.test);
@@ -2089,9 +2156,32 @@ async function administrativeTddBirthImpacts(input: {
     for (const chunk of chunks.values()) if (chunk.containingChunk !== null) {
       add(chunk.containingChunk, chunk.id, chunk.layer === "prd" ? "derives" : chunk.layer === "fsd" ? "decomposes" : "details", true);
     }
-    for (const edge of snapshot.edges) if (edge.rel !== "depends_on") add(edge.src, edge.dst, edge.rel, true);
+    for (const edge of snapshot.edges) {
+      if (edge.rel === "depends_on") add(edge.dst, edge.src, edge.rel);
+      else {
+        add(edge.src, edge.dst, edge.rel, true);
+        if (edge.rel === "details" && (before.continuation !== undefined || after.continuation !== undefined)) {
+          const target = chunks.get(edge.dst);
+          const root = snapshot.chunks.find((chunk) => chunk.file === target?.file && chunk.role === "root" && chunk.containingChunk === null);
+          if (root !== undefined) add(edge.src, root.id, edge.rel, true);
+        }
+      }
+    }
+    for (const exported of snapshot.interfaceExports) {
+      add(exported.definition, exported.boundary, "details");
+      add(exported.implementation, exported.boundary, "details");
+    }
+    for (const use of snapshot.dependencyUses) if (snapshot.edges.some((edge) => edge.rel === "depends_on" &&
+        edge.src === use.boundaryConsumer && edge.dst === use.boundaryProvider)) {
+      add(use.boundaryConsumer, use.consumer, "depends_on");
+    }
     for (const entry of snapshot.testCoverage) for (const member of [...entry.subjects, ...entry.childTests, ...entry.unitTargets]) {
       add(member, entry.test, "details");
+    }
+    if (before.continuation !== undefined || after.continuation !== undefined) for (const entry of snapshot.testCoverage) {
+      const files = new Set([...entry.testTdds, ...entry.requiredRuns.map((run) => run.testTdd)]);
+      for (const chunk of snapshot.chunks) if (files.has(chunk.file) && chunk.role === "root") add(entry.test, chunk.id, "details");
+      for (const run of entry.requiredRuns) if (run.scenario !== null) add(entry.test, run.scenario, "details");
     }
     const reachable = new Set<string>();
     const queue: { node: string; origin: string }[] = [];
@@ -2122,13 +2212,26 @@ async function administrativeTddBirthImpacts(input: {
     }
     views.set(view, { steps, reachable });
   }
-  const fsdIds = new Set(before.chunks.filter((chunk) => chunk.layer === "fsd").map((chunk) => chunk.id));
+  const unchangedDesign = (id: Protocol.ChunkId): boolean => {
+    const previous = before.chunks.find((chunk) => chunk.id === id);
+    const current = after.chunks.find((chunk) => chunk.id === id);
+    if (previous === undefined || current === undefined || !semanticEqual(previous, current)) return false;
+    if (previous.layer === "fsd") return true;
+    if (previous.layer !== "tdd") return false;
+    const own = before.chunks.filter((chunk) => chunk.file === previous.file);
+    const roots = own.filter((chunk) => chunk.role === "root" && chunk.containingChunk === null);
+    const details = before.edges.filter((edge) => edge.rel === "details" && own.some((chunk) => chunk.id === edge.dst));
+    const bindings = before.artifacts.filter((binding) => binding.tdd === previous.file);
+    // Existing test files still require their final combined-design decision.
+    return roots.length === 1 && bindings.length === 1 && bindings[0]!.owner === roots[0]!.id && details.length > 0 &&
+      details.every((edge) => before.chunks.some((chunk) => chunk.id === edge.src && chunk.layer === "fsd" && chunk.role === "responsibility"));
+  };
   const excluded = new Set<Protocol.ChunkId>();
   for (const affected of input.impact.affected) {
-    if (!fsdIds.has(affected.chunk)) continue;
-    const directSubjectSeed = affected.reasons.length === 0 && newCoverageSubjects.has(affected.chunk);
+    if (!unchangedDesign(affected.chunk)) continue;
+    const directMemberSeed = affected.reasons.length === 0 && newCoverageSeeds.has(affected.chunk);
     const directCoverageSeed = affected.reasons.length === 0 && changedCoverageTests.has(affected.chunk);
-    if (affected.reasons.length === 0 && !directSubjectSeed && !directCoverageSeed) continue;
+    if (affected.reasons.length === 0 && !directMemberSeed && !directCoverageSeed) continue;
     const proven = affected.reasons.every((reason) => {
       const parsed = parseStrictJsonBytes(Buffer.from(reason, "utf8"), "impact.reason");
       if (!parsed.ok || parsed.data === null || Array.isArray(parsed.data) || typeof parsed.data !== "object" ||
@@ -2146,7 +2249,7 @@ async function administrativeTddBirthImpacts(input: {
     // prove each aggregate origin against this birth's bounded view states.
     const originsProven = affected.origins.length > 0 && affected.origins.every((origin) =>
       [...views.values()].some((facts) => facts.reachable.has(`${origin}\0${affected.chunk}`)));
-    const seedOriginsProven = !directSubjectSeed && !directCoverageSeed || affected.origins.every((origin) =>
+    const seedOriginsProven = !directMemberSeed && !directCoverageSeed || affected.origins.every((origin) =>
       views.get("current")!.reachable.has(`${origin}\0${affected.chunk}`));
     if (proven && originsProven && seedOriginsProven) excluded.add(affected.chunk);
   }
