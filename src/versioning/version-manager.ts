@@ -2681,7 +2681,8 @@ function validateReuseProgress(input: PrepareVersionProgressInput): Protocol.Res
   if (id !== "chg-" + hash.data) return failure("SOURCE_INVALID", "reuse change ID does not match its business contents");
   const materialized = materializeSpecStorage({ before, after: working.semantic, history: working.history, profileState: before.profileState });
   if (!materialized.ok) return materialized;
-  return canonicalJson(materialized.data.storage) === canonicalJson(working.storage) ? success(null)
+  // Both fingerprints cover checked raw bytes and the complete storage structure.
+  return materialized.data.storage.fingerprint === working.storage.fingerprint ? success(null)
     : failure("MUTATION_CONFLICT", "reuse bookkeeping changed unrelated specification storage");
 }
 

@@ -78,7 +78,9 @@ import { loadModel, saveModel, decodeRecord } from "../src/foundation/yaml.js";
 import { loadConfig, writeLocalConfig } from "../src/foundation/config.js";
 import {
   ChangeRecordSchema,
+  hashMutation,
   hashSnapshot,
+  hashStorage,
   SpecGraphSchema,
   VersionMetaSchema,
   type ChangeRecord,
@@ -108,6 +110,7 @@ import {
   prepareLayerSource,
   readLayerSource,
   listLayerSourcePaths,
+  prepareVersionProgress,
 } from "../src/versioning/version-manager.js";
 import { versionMerge, mergeVersion } from "../src/versioning/merge-engine.js";
 import * as E4Acceptance from "../src/evidence/acceptance.js";
@@ -4176,13 +4179,16 @@ async function e3MigrationAtTdd() {
   return { root, project, original, preflight, snapshot };
 }
 
-async function e3MigrationArtifactDesign(action: "reuse" | "regenerate") {
+async function e3MigrationArtifactDesign(action: "reuse" | "regenerate", extraContent = "") {
   const fixture = await e3MigrationAtTdd();
   const { project, snapshot } = fixture;
   await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, changes: e3TestTddBirth() });
   // The real replacement target is born before disposition of the historical source.
   const implementation = e3ImplementationTddBirth();
-  for (const decision of implementation.decisions) if (decision.action === "add") decision.content = decision.content.replaceAll(e3IMPL_ARTIFACT, "src/demo.ts");
+  for (const decision of implementation.decisions) if (decision.action === "add") {
+    decision.content = decision.content.replaceAll(e3IMPL_ARTIFACT, "src/demo.ts");
+    if (decision.id === e3IMPL_ROOT && extraContent !== "") decision.content += "\n" + extraContent + "\n";
+  }
   implementation.graph.artifactBindings.set[0]!.target = "src/demo.ts";
   await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: implementation });
   const pending = await snapshot();
@@ -4199,10 +4205,134 @@ async function e3MigrationArtifactDesign(action: "reuse" | "regenerate") {
       artifacts: [{ source_path: artifact.path, before_sha256: artifact.sha256, action, target_tdd_root: e3IMPL_ROOT, reason: action === "reuse" ? "原路径原字节与当前替换设计相容" : "新设计需真实重新生成原路径制品" }], auxiliary_files: [] },
   } });
   await e3KeepTestDesignAfterCoverageBirth(project);
+  const beforeConfirmation = await snapshot();
   const confirmed = e3Data(await confirmLayer({ project, layer: "tdd" }), "E3 replacement TDD confirm");
   expect(confirmed.phase).toBe("tdd-confirm");
-  return { ...fixture, source };
+  return { ...fixture, source, beforeConfirmation, confirmed };
 }
+
+
+describe("unit_version_manager | v030_storage_reuse", () => {
+  it("confirms complete migration reuse with larger ordinary design/history bytes and rejects unequal or falsely fingerprinted storage", { timeout: 240_000 }, async () => {
+    await e3WithEnvironment(async () => {
+      const extraContent = "v030 ordinary content Ω：完整保留本轮文件设计及历史原字节。\n".repeat(1024);
+      const fixture = await e3MigrationArtifactDesign("reuse", extraContent);
+      const { project, beforeConfirmation: before } = fixture;
+      const working = await fixture.snapshot();
+      const artifact = path.join(project.cwd, "src/demo.ts");
+      const artifactMode = fs.statSync(artifact).mode & 0o7777;
+      const historyEntry = working.storage.entries.find((entry) => entry.key.role === "history");
+      if (historyEntry?.state !== "loaded") throw new Error("Actual reuse confirmation has no complete stored history");
+      const historyIndex = working.storage.entries.indexOf(historyEntry);
+      const historyBytes = Buffer.from(historyEntry.bytes);
+      const marker = Buffer.from("v030 ordinary content", "utf8");
+      const markerOffset = historyBytes.indexOf(marker);
+      expect(markerOffset).toBeGreaterThanOrEqual(0);
+      expect(historyBytes.byteLength).toBeGreaterThan(Buffer.byteLength(extraContent));
+      expect(e3Sha256(historyBytes)).toBe(historyEntry.sha256);
+      const document = working.semantic.documents.find((entry) => entry.file === e3IMPL_FILE)!;
+      expect(document.content).toContain(extraContent);
+      const storedDocument = working.storage.entries.find((entry) => entry.key.role === "document"
+        && entry.key.file === document.file && entry.key.version?.kind === "version"
+        && entry.key.version.id === e3VERSION);
+      if (storedDocument?.state !== "loaded") throw new Error("Actual reuse lost its complete implementation document bytes");
+      expect(Buffer.from(storedDocument.bytes)).toEqual(Buffer.from(document.content, "utf8"));
+      expect(storedDocument.sha256).toBe(document.sha256);
+      expect(working.history?.batches.slice(0, -1)).toEqual(before.history?.batches);
+      expect(working.history?.batches).toHaveLength(before.history!.batches.length + 1);
+      expect(working.semantic.migration?.artifactStates).toEqual(expect.arrayContaining([
+        expect.objectContaining({ sourcePath: "src/demo.ts", action: "reuse", status: "verified",
+          currentSha256: e3Sha256(fixture.original), evidenceId: expect.any(String) }),
+      ]));
+      const records = e3Data(await readGenerationRecords({ project,
+        version: { kind: "version", id: e3VERSION } }), "v030 actual reuse records");
+      expect(records.reuses).toEqual([expect.objectContaining({ tdd: e3IMPL_FILE,
+        target: "src/demo.ts", active: true, artifactSha256: e3Sha256(fixture.original) })]);
+      expect(records.receipts).toEqual([]);
+      expect(records.deliveries).toEqual([]);
+      expect(fixture.confirmed.phase).toBe("tdd-confirm");
+      expect(e3Data(await readVersionSnapshot({ project }), "v030 actual confirmed phase").phase).toBe("tdd-confirm");
+      expect(fs.readFileSync(artifact)).toEqual(fixture.original);
+
+      // These proposals reuse the before/after pair produced by real confirm.
+      // The stored phase is already confirmed: a storage rejection must happen
+      // before the later phase guard, rather than passing with a stale proposal.
+      const propose = (candidate: Specs.MutationSnapshot) => prepareVersionProgress({ project,
+        version: e3VERSION, before, working: candidate, layer: "tdd",
+        expectedPhase: "tdd-creating", nextPhase: "tdd-confirm", commit: "pending" });
+      const unchanged = treeDigest(fixture.root.root, [".git"]);
+      const validStorage = e4Failure(await propose(working), "PHASE_NOT_OPEN");
+      expect(validStorage.error).toBe("version phase changed or is merged");
+      const loadedHistory = (candidate: Specs.MutationSnapshot) => {
+        const entry = candidate.storage.entries[historyIndex];
+        if (entry?.state !== "loaded") throw new Error("Negative storage input lost its selected history bytes");
+        return entry;
+      };
+      const bindStorage = (candidate: Specs.MutationSnapshot): void => {
+        const { fingerprint: _fingerprint, ...storage } = candidate.storage;
+        candidate.storage.fingerprint = e3Data(hashStorage(storage), "v030 hash actual candidate storage");
+        const { revision: _revision, ...mutation } = candidate;
+        candidate.revision = e3Data(hashMutation(mutation), "v030 hash complete candidate mutation");
+      };
+      const byteMismatch = structuredClone(working);
+      loadedHistory(byteMismatch).bytes[markerOffset] = marker[0]! ^ 1;
+      expect(loadedHistory(byteMismatch).bytes.byteLength).toBe(historyBytes.byteLength);
+      const invalidBytes = e4Failure(await propose(byteMismatch), "SOURCE_INVALID");
+      expect(invalidBytes.error).toContain("SHA-256 does not match its bytes");
+      const falseFingerprint = structuredClone(working);
+      falseFingerprint.storage.fingerprint = e3Sha256("unverified storage fingerprint");
+      const invalidFingerprint = e4Failure(await propose(falseFingerprint), "SOURCE_INVALID");
+      expect(invalidFingerprint.error).toContain("storage fingerprint does not match storage content");
+
+      const storageChanges: { name: string; change: (candidate: Specs.MutationSnapshot) => void }[] = [
+        { name: "same-length content", change: (candidate) => {
+          const entry = loadedHistory(candidate);
+          entry.bytes[markerOffset] = marker[0]! ^ 1;
+          entry.sha256 = e3Sha256(entry.bytes);
+          expect(entry.bytes.byteLength).toBe(historyBytes.byteLength);
+        } },
+        { name: "content length", change: (candidate) => {
+          const entry = loadedHistory(candidate);
+          entry.bytes = new Uint8Array(Buffer.concat([Buffer.from(entry.bytes), Buffer.from("\n")]));
+          entry.sha256 = e3Sha256(entry.bytes);
+        } },
+        { name: "storage path", change: (candidate) => { loadedHistory(candidate).path += ".other"; } },
+        { name: "storage role", change: (candidate) => { loadedHistory(candidate).key.role = "auxiliary"; } },
+        { name: "existence", change: (candidate) => {
+          const entry = loadedHistory(candidate);
+          candidate.storage.entries[historyIndex] = { path: entry.path, key: entry.key, state: "absent" };
+        } },
+        { name: "file set", change: (candidate) => { candidate.storage.entries.splice(historyIndex, 1); } },
+        { name: "layout", change: (candidate) => {
+          if (candidate.storage.layout.view.historyPath === null) throw new Error("Actual migration has no history layout path");
+          candidate.storage.layout.view.historyPath += ".other";
+        } },
+        { name: "complete roots", change: (candidate) => { candidate.storage.completeRoots[0]!.filePaths.pop(); } },
+      ];
+      for (const scenario of storageChanges) {
+        const candidate = structuredClone(working);
+        scenario.change(candidate);
+        bindStorage(candidate);
+        expect(candidate.storage.fingerprint, scenario.name).not.toBe(working.storage.fingerprint);
+        const refused = e4Failure(await propose(candidate), "MUTATION_CONFLICT");
+        expect(refused.error, scenario.name).toBe("reuse bookkeeping changed unrelated specification storage");
+        expect(refused.details?.effect, scenario.name).toBe("none");
+      }
+      expectSameDigest(unchanged, treeDigest(fixture.root.root, [".git"]));
+      expect(await fixture.snapshot()).toEqual(working);
+      expect(fs.readFileSync(path.join(project.cwd, historyEntry.path))).toEqual(historyBytes);
+      expect(fs.readFileSync(artifact)).toEqual(fixture.original);
+      expect(fs.statSync(artifact).mode & 0o7777).toBe(artifactMode);
+      expect(e3Data(await readGenerationRecords({ project,
+        version: { kind: "version", id: e3VERSION } }), "v030 unchanged real reuse records")).toEqual(records);
+      const reopened = e3Data(await reopenLayer({ project, layer: "tdd" }), "v030 real reuse layer reopen");
+      expect(reopened.phase).toBe("tdd-creating");
+      expect(reopened.restoredFiles).toEqual([]);
+      expect((await fixture.snapshot()).semantic.documents).toEqual(working.semantic.documents);
+      expect(fs.readFileSync(artifact)).toEqual(fixture.original);
+    });
+  });
+});
 
 
 describe("unit_generation_coordinator | E3 replacement identity", () => {

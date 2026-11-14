@@ -36,6 +36,7 @@ const CHILD_FSD = "[FSD]-system-contract";
 const PUBLIC_FUNCTIONS = ["createCoreApi", "dispatch"];
 const CORPORA = (process.env.AIT_CORPUS_DIRS ?? "").split(";").map((item) => item.trim()).filter(Boolean);
 const REAL_CORPUS_INPUTS = process.env.AIT_REAL_CORPUS_INPUTS?.trim() || "";
+const REAL_CORPUS_CONTINUATION = process.env.AIT_REAL_CORPUS_CONTINUATION?.trim() || "";
 const SPEC_CANDIDATE_INPUTS = process.env.AIT_SPEC_CANDIDATE_INPUTS?.trim() || "";
 let suiteDir: string;
 let consumer: string;
@@ -49,6 +50,7 @@ const acceptanceProjects = new Set<string>();
 const originalAcceptance = new Map<string, string | null>();
 let suitePromise: Promise<void> | undefined;
 let hadFailure = false;
+let retainContinuationSuite = false;
 const environmentKeys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "npm_config_cache"];
 const originalEnvironment = new Map(environmentKeys.map((key) => [key, process.env[key]]));
 afterEach((context) => {
@@ -417,6 +419,7 @@ function run(executable: string, args: string[], cwd: string, timeout = TIMEOUT,
     if (acceptanceProjects.has(path.resolve(cwd))) {
       delete env.AIT_CORPUS_DIRS;
       delete env.AIT_REAL_CORPUS_INPUTS;
+      delete env.AIT_REAL_CORPUS_CONTINUATION;
       delete env.AIT_SPEC_CANDIDATE_INPUTS;
       const scripts = path.join(cwd, ".venv", process.platform === "win32" ? "Scripts" : "bin");
       if (fs.existsSync(scripts)) env.PATH = `${scripts}${path.delimiter}${env.PATH ?? ""}`;
@@ -1123,7 +1126,7 @@ afterAll(() => {
     if (path.dirname(resolved) !== fs.realpathSync(os.tmpdir()) || !/^ait-(system-contracts|codegen|sch)-/.test(path.basename(resolved))) {
       throw new Error(`Refusing to remove a directory not owned by this suite: ${resolved}`);
     }
-    if (hadFailure) console.error(JSON.stringify({ systemContractFixture: resolved, retained: true }));
+    if (hadFailure || retainContinuationSuite) console.error(JSON.stringify({ systemContractFixture: resolved, retained: true }));
     else fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 3 });
   }
 });
@@ -2599,6 +2602,262 @@ function readRealCorpusInputs(file: string): { manifest: ReviewedRealCorpusManif
   }
   return { manifest: value as ReviewedRealCorpusManifest, base };
 }
+
+interface RealCorpusContinuation {
+  manifest: Data;
+  corpus: ReviewedRealCorpus;
+  inputBase: string;
+  previousResult: Data;
+  history: Data;
+  recheck: { fsd: Data[]; tdd: Data[] };
+  beforeInventory: Record<string, string>;
+}
+// These read-only input rules are not connected to a continuation execution controller.
+// Quality cases exercise the same rules without installing or launching a corpus.
+function continuationTaskIdentity(task: Data): { file: string; root: string } {
+  const intent = task.intent, file = intent?.file, root = intent?.childRootId ?? intent?.id;
+  if (typeof file !== "string" || !file || file.includes("\\") || file.startsWith("/") ||
+      file.split("/").some((part: string) => !part || part === "." || part === ".." || part.includes(":")) ||
+      typeof root !== "string" || !root || !Array.isArray(task.decisions) || task.decisions.length === 0) {
+    throw new Error("Continuation task requires its explicit complete file, root and decisions");
+  }
+  return { file, root };
+}
+function selectContinuationTasks(tasks: Data[], pending: Data[], layer: string, includeChanged = false,
+  openingFile: string | null = null): Data[] {
+  const byFile = new Map<string, { task: Data; root: string }>();
+  for (const task of tasks) {
+    const identity = continuationTaskIdentity(task);
+    if (byFile.has(identity.file)) throw new Error(`Duplicate reviewed continuation task: ${identity.file}`);
+    byFile.set(identity.file, { task, root: identity.root });
+  }
+  const selected = new Set<string>();
+  for (const item of pending.filter((item) => item.layer === layer)) {
+    const found = byFile.get(item.file);
+    if (found === undefined || found.root !== item.root_id) {
+      throw new Error(`Actual pending object has no reviewed task: ${layer}:${item.file}:${item.root_id}`);
+    }
+    selected.add(item.file);
+  }
+  if (includeChanged) for (const [file, { task }] of byFile) {
+    if (task.decisions.some((decision: Data) => decision.action !== "keep")) selected.add(file);
+  }
+  if (openingFile !== null) {
+    if (!byFile.has(openingFile)) throw new Error(`Layer opening root has no reviewed task: ${openingFile}`);
+    selected.add(openingFile);
+  }
+  return tasks.filter((task) => selected.has(task.intent.file));
+}
+function requireAcceptedContinuationHistory(previous: Data, history: Data, round: Data, batches: number): void {
+  const accepted = previous.actualAcceptance, progress = previous.progress;
+  if (accepted?.ran !== true || accepted.passed !== false || !Number.isInteger(accepted.exitCode) || accepted.exitCode === 0 ||
+      progress?.acceptedBatches !== batches || progress.plannedBatches !== batches || progress.tddConfirmed !== false ||
+      progress.phase !== "tdd-creating" || typeof previous.refusal?.code !== "string" || !previous.refusal.code ||
+      typeof previous.refusal.error !== "string" || !previous.refusal.error || previous.refusal.pendingCount !== 313 ||
+      previous.refusal.pendingByLayer?.fsd !== 152 || previous.refusal.pendingByLayer?.tdd !== 161) {
+    throw new Error("Continuation requires actual accepted construction and its failed unfinished TDD gate; prior failure is not a pass");
+  }
+  const actual = history.history?.batches;
+  if (history.schema !== "ait-spec-history/1" || history.history?.protocol !== "spec-evolution/1" || !Array.isArray(actual) || actual.length !== batches) {
+    throw new Error("Continuation requires the complete accepted history, not only a reported batch count");
+  }
+  const expected: { layer: string; task: Data }[] = [];
+  for (const layer of ["prd", "fsd", "tdd"]) {
+    const tasks = round.layers?.[layer];
+    if (!Array.isArray(tasks) || tasks.length === 0) throw new Error(`Missing reviewed original ${layer} tasks`);
+    for (const task of tasks) expected.push({ layer, task });
+  }
+  if (expected.length !== batches) throw new Error("Original reviewed task count differs from accepted history");
+  for (const [index, item] of expected.entries()) {
+    const batch = actual[index], decisions = batch?.changes?.decisions;
+    const wanted = item.task.decisions.map((decision: Data) => ({ id: decision.id, action: decision.action }));
+    if (batch?.validation?.stage !== item.layer || !Array.isArray(decisions) ||
+        JSON.stringify(decisions.map((decision: Data) => ({ id: decision.id, action: decision.action }))) !== JSON.stringify(wanted)) {
+      throw new Error(`Accepted history differs from reviewed layer/id/action at batch ${index + 1}`);
+    }
+  }
+}
+function continuationInventory(root: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  function visit(directory: string): void {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (directory === root && ["node_modules", "dist"].includes(entry.name)) continue;
+      const full = path.join(directory, entry.name), relative = path.relative(root, full).replace(/\\/g, "/");
+      if (entry.isSymbolicLink()) throw new Error(`Continuation fixture contains a link: ${relative}`);
+      if (entry.isDirectory()) visit(full);
+      else if (entry.isFile()) files[relative] = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      else throw new Error(`Continuation fixture contains a non-file: ${relative}`);
+    }
+  }
+  visit(root);
+  return files;
+}
+function readContinuationInputs(file: string): RealCorpusContinuation | null {
+  if (file.trim() === "") return null;
+  const absolute = unlinkedPath(path.resolve(file));
+  if (!fs.statSync(absolute).isFile()) throw new Error("AIT_REAL_CORPUS_CONTINUATION must identify a regular JSON file");
+  const base = fs.realpathSync(path.dirname(absolute));
+  const manifest = inputRecord(JSON.parse(fs.readFileSync(absolute, "utf8")),
+    ["schema", "sourceInputs", "fixtureRoot", "previousResult", "beforeInventory", "history", "version", "phase", "recheck", "timeoutMs"], "continuation");
+  if (manifest.schema !== "ait-real-corpus-continuation/1" || manifest.version !== "v10.0" ||
+      manifest.phase !== "tdd-creating" || manifest.timeoutMs !== 43_200_000) throw new Error("Invalid reviewed continuation schema, version, phase or timeout");
+  const sourceInputs = realCorpusRef(base, manifest.sourceInputs, "continuation.sourceInputs");
+  const { manifest: sources, base: inputBase } = readRealCorpusInputs(sourceInputs.absolute);
+  const corpus = sources.corpora.find((item) => item.id === "ait-core")!;
+  const fixtureRoot = inputString(manifest.fixtureRoot, "continuation.fixtureRoot");
+  if (!path.isAbsolute(fixtureRoot)) throw new Error("Continuation fixtureRoot must be absolute");
+  const root = unlinkedPath(path.resolve(fixtureRoot)), temporary = path.relative(fs.realpathSync(os.tmpdir()), root);
+  const overlaps = (left: string, right: string): boolean => {
+    const relative = path.relative(left, right);
+    return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+  };
+  if (!temporary || temporary === ".." || temporary.startsWith(`..${path.sep}`) || path.isAbsolute(temporary) ||
+      [REPO, ...sources.corpora.flatMap((item) => [item.source.projectRoot, item.source.docsRoot])].some((original) => overlaps(root, path.resolve(original)) || overlaps(path.resolve(original), root))) {
+    throw new Error("Continuation must use the existing independent temporary fixture, outside every original project");
+  }
+  for (const directory of [root, path.join(root, ".git"), projectDocs(root), path.join(projectDocs(root), ".git")]) {
+    if (!fs.statSync(unlinkedPath(directory)).isDirectory()) throw new Error(`Missing retained fixture directory: ${directory}`);
+  }
+  const previousResult = realCorpusObject(JSON.parse(realCorpusRef(base, manifest.previousResult, "continuation.previousResult").bytes.toString("utf8")), "continuation.previousResult");
+  if (previousResult.stage !== "F2" || previousResult.status !== "failed-tdd-confirm-pending-impact" ||
+      path.resolve(previousResult.fixture) !== root || previousResult.sourceVersion !== corpus.source.version ||
+      previousResult.progress?.tddFiles !== corpus.expected.targetTddFiles || previousResult.progress?.fsdFiles !== corpus.expected.targetFsdFiles ||
+      corpus.expected.migrationVersion !== manifest.version) throw new Error("Previous result does not bind the retained fixture and pinned historical corpus");
+  const historyRef = inputRecord(manifest.history, ["file", "sha256", "bytes", "batches"], "continuation.history");
+  if (historyRef.batches !== 339) throw new Error("Continuation must retain all 339 accepted original batches");
+  const history = JSON.parse(realCorpusRef(root, { file: historyRef.file, sha256: historyRef.sha256, bytes: historyRef.bytes }, "continuation.history").bytes.toString("utf8")) as Data;
+  const original = JSON.parse(realCorpusRef(inputBase, corpus.reviewed.decisionManifest, "continuation.originalTasks").bytes.toString("utf8")) as Data;
+  if (!Array.isArray(original.rounds) || original.rounds.length !== 1 || original.rounds[0].version !== manifest.version) throw new Error("Missing original reviewed migration round");
+  requireAcceptedContinuationHistory(previousResult, history, original.rounds[0], historyRef.batches);
+  const beforeInventory = realCorpusObject(JSON.parse(realCorpusRef(base, manifest.beforeInventory, "continuation.beforeInventory").bytes.toString("utf8")), "continuation.beforeInventory") as Record<string, string>;
+  for (const [relative, sha256] of Object.entries(beforeInventory)) {
+    inputRelativePath(relative, "continuation inventory path");
+    if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error(`Invalid continuation inventory SHA: ${relative}`);
+  }
+  const actualInventory = continuationInventory(root);
+  if (Object.keys(beforeInventory).length === 0 || Object.keys(actualInventory).length !== Object.keys(beforeInventory).length ||
+      Object.entries(actualInventory).some(([relative, sha256]) => beforeInventory[relative] !== sha256)) throw new Error("Retained fixture differs from beforeInventory");
+  const recheck = inputRecord(JSON.parse(realCorpusRef(base, manifest.recheck, "continuation.recheck").bytes.toString("utf8")), ["fsd", "tdd"], "continuation.recheck");
+  for (const [layer, count] of [["fsd", 26], ["tdd", 60]] as const) {
+    if (!Array.isArray(recheck[layer]) || recheck[layer].length !== count) throw new Error(`Missing reviewed ${layer} recheck files`);
+    selectContinuationTasks(recheck[layer], [], layer);
+    for (const task of recheck[layer] as Data[]) {
+      const identity = continuationTaskIdentity(task), graph = task.graph;
+      const method = task.method as string;
+      const expectedIntentKeys = method === "fsd.decompose" ? ["childRootId", "file", "parentSplit"] : ["file", "id", "parent"];
+      if (Object.keys(task.intent ?? {}).sort().join(",") !== expectedIntentKeys.join(",") ||
+          Object.keys(task).sort().join(",") !== ["decisions", "graph", "intent", "method", ...(task.includeArtifactPaths === undefined ? [] : ["includeArtifactPaths"])].sort().join(",")) {
+        throw new Error(`Recheck task intent/method shape is not the reviewed original: ${identity.file}`);
+      }
+      if (![`${layer}.create`, ...(layer === "fsd" ? ["fsd.decompose"] : [])].includes(task.method) ||
+          task.originSelector || task.migration || task.migrationRef || task.graphRef ||
+          task.decisions.some((decision: Data) => decision.action !== "keep") ||
+          (layer === "tdd" && identity.root === "[TDD]-typescript_config" && JSON.stringify(task.includeArtifactPaths) !== JSON.stringify(["tsconfig.json"])) ||
+          (layer === "tdd" && identity.root === "[TDD]-vitest_config" && JSON.stringify(task.includeArtifactPaths) !== JSON.stringify(["vitest.config.ts"])) ||
+          (layer === "tdd" && !["[TDD]-typescript_config", "[TDD]-vitest_config"].includes(identity.root) && task.includeArtifactPaths !== undefined) ||
+          task.decisions.some((decision: Data) => Object.keys(decision).sort().join(",") !== "action,beforeHash,id,reason,sourceSelector" ||
+            Object.keys(decision.sourceSelector ?? {}).sort().join(",") !== "chunkHash,file,hash,id,projection,state,view") ||
+          !graph || Object.keys(graph).sort().join(",") !== "add,artifacts,interfaces,nodes,remove,tests,uses" ||
+          !Array.isArray(graph.add) || graph.add.length !== 0 || !Array.isArray(graph.remove) || graph.remove.length !== 0 ||
+          ["nodes", "artifacts", "tests", "interfaces", "uses"].some((key) => !graph[key] ||
+            Object.keys(graph[key]).sort().join(",") !== "remove,set" || !Array.isArray(graph[key].set) || graph[key].set.length !== 0 ||
+            !Array.isArray(graph[key].remove) || graph[key].remove.length !== 0)) throw new Error(`Recheck must contain explicit full keeps and an empty graph: ${identity.file}`);
+      const documentFile = path.join(projectDocs(root), "versions", manifest.version, identity.file), bytes = fs.readFileSync(documentFile);
+      const parsed = inputData(parseSpecDocument({ file: identity.file, version: { kind: "version", id: manifest.version }, content: bytes.toString("utf8") }), identity.file);
+      if (parsed.chunks.length !== task.decisions.length || new Set(task.decisions.map((decision: Data) => decision.id)).size !== task.decisions.length) throw new Error(`Incomplete reviewed keep document: ${identity.file}`);
+      for (const decision of task.decisions as Data[]) {
+        const source = decision.sourceSelector, actual = parsed.document.chunks.find((item) => item.id === decision.id);
+        if (actual === undefined || actual.sha256 !== decision.beforeHash || source?.chunkHash !== decision.beforeHash ||
+            source?.id !== identity.root || source?.file !== identity.file || source?.view !== "current" || source?.state !== "active" ||
+            source?.projection !== "document" || source?.hash !== hash(bytes)) throw new Error(`Reviewed keep does not match the complete actual source: ${decision.id}`);
+      }
+    }
+  }
+  return { manifest, corpus, inputBase, previousResult, history, recheck: recheck as RealCorpusContinuation["recheck"], beforeInventory };
+}
+
+describe("quality_system_contract_tests | v030_continuation_inputs", () => {
+  function task(root: string, layer: string, action = "keep"): Data {
+    return { intent: { id: root, file: `${layer}/${root}.md` }, decisions: [{ id: root, action }] };
+  }
+  function acceptedInput(): { previous: Data; history: Data; round: Data } {
+    const round: Data = { layers: { prd: [task("[PRD]-retained", "prd", "modify")],
+      fsd: [task("[FSD]-retained", "fsd", "keep")], tdd: [task("[TDD]-retained", "tdd", "add")] } };
+    return { previous: { actualAcceptance: { ran: true, passed: false, exitCode: 1 },
+      progress: { acceptedBatches: 3, plannedBatches: 3, tddConfirmed: false, phase: "tdd-creating" },
+      refusal: { code: "SPEC_INVALID", error: "Actual layer obligations remain", pendingCount: 313, pendingByLayer: { fsd: 152, tdd: 161 } } },
+    history: { schema: "ait-spec-history/1", history: { protocol: "spec-evolution/1", batches: ["prd", "fsd", "tdd"].flatMap((layer) =>
+      round.layers[layer].map((item: Data) => ({ validation: { stage: layer }, changes: { decisions: structuredClone(item.decisions) } }))) } }, round };
+  }
+  it("accepts complete matching construction evidence while retaining its actual failed gate", () => {
+    const input = acceptedInput(), before = structuredClone(input);
+    expect(() => requireAcceptedContinuationHistory(input.previous, input.history, input.round, 3)).not.toThrow();
+    expect(input).toEqual(before);
+    expect(input.previous.actualAcceptance).toEqual({ ran: true, passed: false, exitCode: 1 });
+  });
+  it("rejects fabricated prior success, missing accepted history and changed batch identities or actions", () => {
+    for (const mutate of [
+      (input: ReturnType<typeof acceptedInput>) => { input.previous.actualAcceptance.passed = true; input.previous.actualAcceptance.exitCode = 0; },
+      (input: ReturnType<typeof acceptedInput>) => { input.previous.progress.acceptedBatches = 2; },
+      (input: ReturnType<typeof acceptedInput>) => { input.history.history.batches.pop(); },
+      (input: ReturnType<typeof acceptedInput>) => { input.history.history.batches[1].validation.stage = "tdd"; },
+      (input: ReturnType<typeof acceptedInput>) => { input.history.history.batches[1].changes.decisions[0].id = "[FSD]-other"; },
+      (input: ReturnType<typeof acceptedInput>) => { input.history.history.batches[1].changes.decisions[0].action = "modify"; },
+    ]) {
+      const input = acceptedInput(); mutate(input);
+      expect(() => requireAcceptedContinuationHistory(input.previous, input.history, input.round, 3)).toThrowError(/Continuation requires|Accepted history differs/);
+    }
+  });
+  it("selects only actual pending files, reviewed content changes and an explicitly needed layer root", () => {
+    const root = task("[FSD]-root", "fsd"), changed = task("[FSD]-changed", "fsd", "modify"),
+      pending = task("[FSD]-pending", "fsd"), untouched = task("[FSD]-untouched", "fsd"), tasks = [root, changed, pending, untouched];
+    const obligations = [{ layer: "fsd", file: pending.intent.file, root_id: pending.intent.id },
+      { layer: "tdd", file: "tdd/[TDD]-separate.md", root_id: "[TDD]-separate" }];
+    expect(selectContinuationTasks(tasks, obligations, "fsd")).toEqual([pending]);
+    expect(selectContinuationTasks(tasks, obligations, "fsd", true)).toEqual([changed, pending]);
+    expect(selectContinuationTasks(tasks, obligations, "fsd", true, root.intent.file)).toEqual([root, changed, pending]);
+    expect(selectContinuationTasks(tasks, [], "fsd")).toEqual([]);
+    expect(tasks).toEqual([root, changed, pending, untouched]);
+  });
+  it("refuses pending files or roots absent from the explicit task manifest and duplicate file tasks", () => {
+    const reviewed = task("[TDD]-reviewed", "tdd"), pending = { layer: "tdd", file: reviewed.intent.file, root_id: reviewed.intent.id };
+    expect(() => selectContinuationTasks([], [pending], "tdd")).toThrowError(/no reviewed task/);
+    expect(() => selectContinuationTasks([reviewed], [{ ...pending, root_id: "[TDD]-other" }], "tdd")).toThrowError(/no reviewed task/);
+    expect(() => selectContinuationTasks([reviewed], [], "tdd", true, "tdd/[TDD]-other.md")).toThrowError(/no reviewed task/);
+    expect(() => selectContinuationTasks([reviewed, structuredClone(reviewed)], [], "tdd")).toThrowError(/Duplicate reviewed/);
+  });
+  it("uses exact immutable input bytes and rejects missing files or wrong hashes without writing a project", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ait-system-contracts-continuation-inputs-")); deliveries.add(directory);
+    const file = "previous.json", bytes = Buffer.from(JSON.stringify(acceptedInput().previous), "utf8");
+    fs.writeFileSync(path.join(directory, file), bytes);
+    const reference = { file, sha256: hash(bytes), bytes: bytes.length }, before = snapshot(directory);
+    expect(realCorpusRef(directory, reference, "continuation.previousResult").bytes).toEqual(bytes);
+    expect(() => realCorpusRef(directory, { ...reference, file: "missing.json" }, "continuation.previousResult")).toThrowError(/ENOENT/);
+    expect(() => realCorpusRef(directory, { ...reference, sha256: "0".repeat(64) }, "continuation.previousResult")).toThrowError(/input bytes\/hash differ/);
+    expect(() => realCorpusRef(directory, { ...reference, bytes: bytes.length + 1 }, "continuation.previousResult")).toThrowError(/input bytes\/hash differ/);
+    expectSame(before, snapshot(directory));
+    expect(fs.existsSync(projectDocs(directory))).toBe(false);
+    expect(fs.existsSync(path.join(directory, "node_modules"))).toBe(false);
+  });
+  it("leaves the ordinary input path inactive when continuation input is absent", () => {
+    expect(readContinuationInputs("")).toBeNull();
+    expect(readContinuationInputs("   ")).toBeNull();
+    expect(REAL_CORPUS_CONTINUATION).toBeTypeOf("string");
+  });
+  if (REAL_CORPUS_CONTINUATION === "") {
+    it.skip("external continuation input NOT EXECUTED: missing AIT_REAL_CORPUS_CONTINUATION; built-in contracts still run", () => {});
+  } else {
+    it("validates the supplied continuation manifest, retained history, inventory and reviewed keep inputs without launching the corpus", () => {
+      const input = readContinuationInputs(REAL_CORPUS_CONTINUATION);
+      expect(input).not.toBeNull();
+      expect(input!.manifest.schema).toBe("ait-real-corpus-continuation/1");
+      expect(input!.previousResult.actualAcceptance).toMatchObject({ ran: true, passed: false, exitCode: 1 });
+      expect(input!.history.history.batches).toHaveLength(339);
+      expect(input!.recheck.fsd).toHaveLength(26);
+      expect(input!.recheck.tdd).toHaveLength(60);
+    });
+  }
+});
 
 const REAL_CORPUS_CONTROLLER = String.raw`
 import assert from 'node:assert/strict';
