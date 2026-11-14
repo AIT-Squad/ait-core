@@ -77,6 +77,8 @@ import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import { queryImpact } from "../src/specgraph/queries.js";
 import * as specProposals from "../src/specgraph/model.js";
 import * as specQueries from "../src/specgraph/queries.js";
+import * as discussionSources from "../src/context/sources.js";
+import * as interfaceReviews from "../src/evidence/interface-review.js";
 import {
   VersionManager,
   openVersion,
@@ -7113,6 +7115,445 @@ describe("unit_model_manager | E5 first TEST birth after continuation and covera
       expect(final.semantic.documents.filter((document) => document.file.startsWith("fsd/"))).toEqual(acceptedFsdDocuments);
       expect(final.semantic.continuation?.origins).toEqual([]);
     });
+  });
+});
+
+// v0.28 uses the existing lifecycle and evidence owners for every accepted fixture.
+async function v028Current(fixture: E2Fixture): Promise<Specs.MutationSnapshot> {
+  return e2Data(await readMutationSnapshot({ project: fixture.project,
+    version: { kind: "version", id: fixture.version } }), "v028 complete current facts");
+}
+
+async function v028ReviewLedger(fixture: E2Fixture) {
+  return e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }),
+    "v028 actual review ledger");
+}
+
+async function v028ExpectValidReview(fixture: E2Fixture, expected: Awaited<ReturnType<typeof v028ReviewLedger>>,
+  original: InterfaceReviewContext): Promise<void> {
+  const ledger = await v028ReviewLedger(fixture);
+  expect(ledger).toEqual(expected);
+  const existing = e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }),
+    "v028 decode original source-bound review").records;
+  expect(e2Data(evaluateInterfaceReview({ context: original, existing }), "v028 evaluate retained review").status.state)
+    .toBe("valid");
+}
+
+describe("unit_model_manager | v028_finite_apply", () => {
+  it("resolves complete sources once per analyze/apply, preserves reviewed FSD and rejects incomplete, wrong-source and wrong-token decisions", { timeout: 120_000 }, async () => {
+    await e4WithBirthFixture(1, async (fixture) => {
+      const module = fixture.modules[0]!;
+      const moduleTest = await e4TestBirthPlan(fixture, 0);
+      await e4ApplyBirth(fixture, moduleTest);
+      const implementation = await e4ImplementationBirthPlan(fixture);
+      const reviewed = await e2ReviewContext(fixture), ledger = await v028ReviewLedger(fixture);
+      const fsd = fixture.acceptedFsd;
+      const sources = vi.spyOn(discussionSources, "resolveSources");
+      const contexts = vi.spyOn(interfaceReviews, "buildInterfaceReviewContext");
+      try {
+        const scope = implementation.scope;
+        const discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "tdd",
+          request: fixture.request, scope }), "v028 analyze real implementation TDD");
+        expect(sources).toHaveBeenCalledTimes(1);
+        expect(sources.mock.calls[0]![0]).toMatchObject({ profile: "design-discussion", target: implementation.file });
+        expect(discussion.input.complete).toBe(true);
+        expect(discussion.input.request).toBe(fixture.request);
+        e25ExpectDiscussionSource(discussion, "current", fsd.semantic, E2_PRD_REQUIREMENT);
+        e25ExpectDiscussionSource(discussion, "current", fsd.semantic, module.responsibility);
+        sources.mockClear();
+        const born = e2Data(await applyLayerDecision({ project: fixture.project, layer: "tdd", request: fixture.request,
+          contextToken: discussion.contextToken, changes: implementation.changes }), "v028 apply actual complete TDD birth");
+        expect(sources).toHaveBeenCalledTimes(1);
+        expect(contexts).not.toHaveBeenCalled();
+        expect(born.changed).toEqual(expect.arrayContaining([implementation.root, implementation.test]));
+        await e4KeepBornFiles(fixture, [moduleTest, implementation]);
+        expect(await c21Impacts(fixture)).toEqual([]);
+        const before = await v028Current(fixture);
+        expect(before.semantic.edges).toContainEqual({ src: module.responsibility, dst: implementation.root, rel: "details" });
+        expect(before.semantic.artifacts).toContainEqual({ owner: implementation.root, tdd: implementation.file, target: implementation.target });
+        expect(before.semantic.chunks.find((chunk) => chunk.id === implementation.root)?.content)
+          .toContain("实现与稳定失败恢复。");
+        expect(before.semantic.testCoverage.find((entry) => entry.test === module.test)).toMatchObject({
+          testTdds: [moduleTest.file], unitTargets: [implementation.test],
+        });
+        expect(before.semantic.testCoverage.find((entry) => entry.test === implementation.test)).toMatchObject({
+          kind: "unit", subjects: [implementation.root], testTdds: [moduleTest.file],
+          requiredRuns: [{ id: "birth_unit_engine", testTdd: moduleTest.file, scenario: null }],
+        });
+        expect(before.semantic.testCoverage.find((entry) => entry.test === moduleTest.test)).toMatchObject({
+          kind: "unit", subjects: [moduleTest.root], testTdds: [moduleTest.file],
+        });
+        await e2ExpectFsdUnchanged(fixture, fsd.semantic);
+        await v028ExpectValidReview(fixture, ledger, reviewed.context);
+
+        sources.mockClear();
+        const next = e2Data(await reviewLayer({ project: fixture.project, layer: "tdd", request: fixture.request, scope }),
+          "v028 analyze existing complete TDD");
+        expect(sources).toHaveBeenCalledTimes(1);
+        e25ExpectDiscussionSource(next, "current", before.semantic, implementation.root);
+        expect(next.input.requiredDecisions).toEqual([implementation.root, implementation.test].sort());
+        const oldRoot = before.semantic.chunks.find((chunk) => chunk.id === implementation.root)!;
+        const changes: Specs.ChangeSet = { graph: e2EmptyGraphDelta(),
+          decisions: e2CompleteExistingDecisions({ discussion: next, snapshot: before.semantic,
+            modifications: { [implementation.root]: `${oldRoot.content}\n保留全部原设计并细化错误分支。\n` } }) };
+        const input: ApplyLayerDecisionInput = { project: fixture.project, layer: "tdd", request: fixture.request,
+          contextToken: next.contextToken, changes };
+        const original = treeSnapshot(fixture.root);
+        const wrongSource = structuredClone(input);
+        const decision = wrongSource.changes.decisions[0]!;
+        if (decision.action === "add") throw new Error("Existing TDD must have a real before source");
+        decision.before.documentSha256 = "0".repeat(64);
+        for (const [label, rejected, code, resolutions] of [
+          ["missing TEST decision", { ...input, changes: { ...changes, decisions: changes.decisions.slice(0, 1) } }, "IMPACT_UNRESOLVED", 1],
+          ["wrong complete document source", wrongSource, "STALE_INPUT", 1],
+          ["wrong signed token", { ...input, contextToken: `${input.contextToken.slice(0, -1)}${input.contextToken.endsWith("a") ? "b" : "a"}` }, "CONTEXT_TOKEN_INVALID", 0],
+          ["previous accepted token", { ...input, contextToken: discussion.contextToken }, "CONTEXT_TOKEN_STALE", 0],
+        ] as const) {
+          sources.mockClear();
+          const failure = e2Failure(await applyLayerDecision(rejected), code);
+          expect(failure.details?.effect ?? "none", label).toBe("none");
+          expect(sources, label).toHaveBeenCalledTimes(resolutions);
+          expect(contexts, label).not.toHaveBeenCalled();
+          expect(treeSnapshot(fixture.root), label).toEqual(original);
+        }
+        sources.mockClear();
+        const applied = e2Data(await applyLayerDecision(input), "v028 apply complete source-bound TDD modification");
+        expect(sources).toHaveBeenCalledTimes(1);
+        expect(contexts).not.toHaveBeenCalled();
+        expect(applied.changed).toContain(implementation.root);
+        expect(applied.retained).toContain(implementation.test);
+        const after = await v028Current(fixture);
+        expect(after.semantic.chunks.find((chunk) => chunk.id === implementation.root)?.content)
+          .toBe(`${oldRoot.content}\n保留全部原设计并细化错误分支。\n`);
+        expect(after.semantic.chunks.find((chunk) => chunk.id === implementation.test)?.content)
+          .toBe(before.semantic.chunks.find((chunk) => chunk.id === implementation.test)?.content);
+        expect(after.semantic.edges).toEqual(before.semantic.edges);
+        expect(after.semantic.artifacts).toEqual(before.semantic.artifacts);
+        expect(after.history!.batches.at(-1)!.changes.decisions).toEqual(changes.decisions);
+        await e2ExpectFsdUnchanged(fixture, fsd.semantic);
+        await v028ExpectValidReview(fixture, ledger, reviewed.context);
+        expect(contexts).not.toHaveBeenCalled();
+      } finally { sources.mockRestore(); contexts.mockRestore(); }
+      const actual = await e2ReviewContext(fixture);
+      expect(actual.context.targets).toEqual(reviewed.context.targets);
+      expect(actual.context.request_fingerprint).toBe(reviewed.context.request_fingerprint);
+      const reopened = e2Data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "v028 actual force-scope FSD reopen");
+      expect(reopened.invalidated.evidenceIds).toEqual(expect.arrayContaining(ledger.activeIds));
+      const invalidated = await v028ReviewLedger(fixture);
+      expect(invalidated.activeIds).toEqual([]);
+      expect(invalidated.records).toEqual(ledger.records);
+    });
+  });
+
+  it("keeps valid review through real details, artifact and TEST execution binding changes without assembling interface context", { timeout: 120_000 }, async () => {
+    const { fixture } = await e2FsdReadyFixture();
+    const reviewed = await e2ConfirmFsd(fixture), original = await v028ReviewLedger(fixture), fsd = await v028Current(fixture);
+    const contexts = vi.spyOn(interfaceReviews, "buildInterfaceReviewContext");
+    try {
+      const scope: SpecScope = { kind: "tdd", file: E2_TDD_FILE, parent: E2_CHILD_TEST };
+      const born = await e2ReviewAndApply({ fixture, layer: "tdd", scope, changes: e2FsdTestOnlyTddChanges() });
+      expect(born.applied.changed).toEqual(expect.arrayContaining([E2_TDD_ROOT, E2_TDD_TEST]));
+      let current = await v028Current(fixture);
+      expect(current.semantic.edges).toContainEqual({ src: E2_CHILD_TEST, dst: E2_TDD_ROOT, rel: "details" });
+      expect(current.semantic.artifacts).toContainEqual({ owner: E2_TDD_ROOT, tdd: E2_TDD_FILE, target: "tests/e2-module.test.ts" });
+      expect(contexts).not.toHaveBeenCalled();
+      await v028ExpectValidReview(fixture, original, reviewed.context);
+      const coverage = current.semantic.testCoverage.find((entry) => entry.test === E2_TDD_TEST)!;
+      expect(coverage.requiredRuns.map((run) => run.id)).toEqual(["quality_e2_module_test"]);
+      for (const kind of ["execution binding", "artifact binding"] as const) {
+        const discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "tdd", request: fixture.request, scope }),
+          `v028 discuss actual ${kind}`);
+        const graph = e2EmptyGraphDelta();
+        if (kind === "execution binding") graph.testCoverage.set.push({ ...structuredClone(coverage),
+          requiredRuns: [...coverage.requiredRuns, { id: "v028_quality_additional_run", testTdd: E2_TDD_FILE, scenario: E2_TDD_TEST }] });
+        else graph.artifactBindings.set.push({ owner: E2_TDD_ROOT, tdd: E2_TDD_FILE, target: "tests/e2-module-updated.test.ts" });
+        e2Data(await applyLayerDecision({ project: fixture.project, layer: "tdd", request: fixture.request,
+          contextToken: discussion.contextToken, changes: { graph,
+            decisions: e2CompleteExistingDecisions({ discussion, snapshot: current.semantic }) } }), `v028 apply actual ${kind}`);
+        current = await v028Current(fixture);
+        expect(contexts, kind).not.toHaveBeenCalled();
+        await v028ExpectValidReview(fixture, original, reviewed.context);
+        await e2ExpectFsdUnchanged(fixture, fsd.semantic);
+      }
+      expect(current.semantic.testCoverage.find((entry) => entry.test === E2_TDD_TEST)?.requiredRuns)
+        .toEqual([...coverage.requiredRuns, { id: "v028_quality_additional_run", testTdd: E2_TDD_FILE, scenario: E2_TDD_TEST }]);
+      expect(current.semantic.artifacts).toContainEqual({ owner: E2_TDD_ROOT, tdd: E2_TDD_FILE, target: "tests/e2-module-updated.test.ts" });
+      expect(contexts).not.toHaveBeenCalled();
+    } finally { contexts.mockRestore(); }
+    expect((await e2ReviewContext(fixture)).context.targets).toEqual(reviewed.context.targets);
+  });
+});
+
+async function v028StoreReview(fixture: E2Fixture, snapshot: Specs.Snapshot, targets: Protocol.ChunkId[],
+  emptyPayload = false): Promise<EvidenceRecord> {
+  const context = e2Data(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks: targets }),
+    "v028 complete selected review sources");
+  const submission = context.targets.every((target) => target.target_chunk === E2_FSD_RESPONSIBILITY ||
+    target.target_chunk === E2_CHILD_RESPONSIBILITY) ? e2ReviewSubmission(context) : e4BirthReview(context);
+  expect(e2Data(evaluateInterfaceReview({ context, existing: [], submission }), "v028 validate real D19 submission").status.state)
+    .toBe("valid");
+  submission.mutationId = e2ChangeId("v028-review");
+  if (emptyPayload) submission.items = [];
+  const payload = new Uint8Array(Buffer.from(`${JSON.stringify(submission)}\n`, "utf8"));
+  const manifest = e2Data(bindSources({ policyVersion: "D19/1", sources: [
+    ...context.sources.map((source) => ({ kind: "chunk" as const, view: "current" as const,
+      projection: "content" as const, version: { kind: "version" as const, id: fixture.version },
+      id: source.source_id, state: "loaded" as const, sha256: source.hash })),
+    { kind: "graph", view: "current", projection: "record", version: { kind: "version", id: fixture.version },
+      id: `interface-review:${fixture.version}`, state: "loaded", sha256: context.request_fingerprint },
+  ] }), "v028 bind actual complete review sources");
+  const record: EvidenceRecord = { id: submission.mutationId, kind: "review", schema: "review/1", version: fixture.version,
+    recordedAt: "2026-11-14T00:00:00.000Z", payload, payloadHash: e2Sha256(payload), manifest };
+  const ledger = await v028ReviewLedger(fixture);
+  const writes = e2Data(proposeRecord({ project: fixture.project, record, existing: ledger }), "v028 source-bound registry proposal");
+  await e2ExecuteWriteSets({ project: fixture.project, version: snapshot.version, sourceRevision: snapshot.revision,
+    writeSets: [writes], label: emptyPayload ? "v028 register explicit corrupt-owner fixture" : "v028 persist independently reviewed target" });
+  return record;
+}
+
+async function v028WithDependencyReview(work: (input: {
+  fixture: E4BirthFixture;
+  before: Specs.MutationSnapshot;
+  context: InterfaceReviewContext;
+  records: { records: interfaceReviews.InterfaceReviewRecord[] };
+  ledger: Awaited<ReturnType<typeof v028ReviewLedger>>;
+  alternative: Protocol.ChunkId;
+}) => Promise<void>): Promise<void> {
+  await e7WithSiblingFixture(async (fixture) => {
+    const root = fixture.modules[0]!, alpha = fixture.modules[1]!, beta = fixture.modules[2]!;
+    const boundary = `${root.root}:beta`, alternative = `${beta.root}:alternative_input`;
+    e2Data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "v028 reopen for concrete shared type and sibling dependency");
+    let current = await v028Current(fixture);
+    let discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "fsd", request: fixture.request,
+      scope: { kind: "decompose", file: beta.file, childRoot: beta.root, parent: boundary } }), "v028 discuss provider type definitions");
+    let graph = e2EmptyGraphDelta();
+    graph.nodes.set.push(e2Node(alternative, beta.file, "fsd", beta.root, "responsibility"));
+    e2Data(await applyLayerDecision({ project: fixture.project, layer: "fsd", request: fixture.request,
+      contextToken: discussion.contextToken, changes: { graph, decisions: [
+        ...e2CompleteExistingDecisions({ discussion, snapshot: current.semantic, modifications: {
+          [beta.responsibility]: `${current.semantic.chunks.find((chunk) => chunk.id === beta.responsibility)!.content}\nexport type V028Input = string;\n`,
+        } }),
+        e2AddDecision(alternative, beta.file, e2FsdChunk(alternative, "替代输入类型", "export type V028Alternative = string;"),
+          beta.responsibility, "建立真实可选择的第二个提供方类型"),
+      ] } }), "v028 apply actual provider definitions");
+    current = await v028Current(fixture);
+    discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "fsd", request: fixture.request,
+      scope: { kind: "fsd", file: root.file, parent: E2_PRD_ROOT } }), "v028 discuss exposed provider and concrete sibling use");
+    graph = e2EmptyGraphDelta();
+    graph.add.push({ src: root.responsibility, dst: boundary, rel: "depends_on" });
+    graph.interfaceExports.set.push(
+      { boundary, symbol: "V028Input", definition: beta.responsibility, implementation: beta.responsibility },
+      { boundary, symbol: "V028Alternative", definition: alternative, implementation: alternative },
+    );
+    graph.dependencyUses.set.push({ consumer: root.responsibility, provider: beta.responsibility,
+      symbols: ["V028Input"], boundaryConsumer: root.responsibility, boundaryProvider: boundary });
+    e2Data(await applyLayerDecision({ project: fixture.project, layer: "fsd", request: fixture.request,
+      contextToken: discussion.contextToken, changes: { graph, decisions: e2CompleteExistingDecisions({ discussion,
+        snapshot: current.semantic, modifications: {
+          [boundary]: current.semantic.chunks.find((chunk) => chunk.id === boundary)!.content
+            .replace("input: string", "input: V028Input | V028Alternative"),
+        } }) } }), "v028 apply complete export and dependency contract");
+    current = await v028Current(fixture);
+    discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "fsd", request: fixture.request,
+      scope: { kind: "decompose", file: alpha.file, childRoot: alpha.root, parent: root.responsibility } }), "v028 discuss concrete child consumer");
+    graph = e2EmptyGraphDelta();
+    graph.dependencyUses.set.push({ consumer: alpha.responsibility, provider: beta.responsibility,
+      symbols: ["V028Input"], boundaryConsumer: root.responsibility, boundaryProvider: boundary });
+    e2Data(await applyLayerDecision({ project: fixture.project, layer: "fsd", request: fixture.request,
+      contextToken: discussion.contextToken, changes: { graph, decisions: e2CompleteExistingDecisions({ discussion,
+        snapshot: current.semantic, modifications: {
+          [alpha.responsibility]: current.semantic.chunks.find((chunk) => chunk.id === alpha.responsibility)!.content
+            .replace("input: string", "input: V028Input"),
+        } }) } }), "v028 apply child use of complete shared type");
+    for (const module of [beta, alpha, root]) await c21DecideFile({ fixture, layer: "fsd",
+      scope: module === root ? { kind: "fsd", file: module.file, parent: E2_PRD_ROOT }
+        : { kind: "decompose", file: module.file, childRoot: module.root,
+          parent: module === alpha ? root.responsibility : boundary } });
+    const ready = await e2ReviewContext(fixture);
+    e2Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: e4BirthReview(ready.context) }),
+      "v028 confirm real provider, type and consumer design");
+    // Reopen through the owner before deriving mutable candidate proposals.
+    // Independent source-bound records then describe this same complete design.
+    e2Data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "v028 ordinary candidate design epoch");
+    const before = await v028Current(fixture);
+    const context = e2Data(buildInterfaceReviewContext({ snapshot: before.semantic, existing: [] }), "v028 full reference review");
+    await v028StoreReview(fixture, before.semantic, context.targets.map((target) => target.target_chunk));
+    for (const target of context.targets) await v028StoreReview(fixture, before.semantic, [target.target_chunk]);
+    const records = e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }),
+      "v028 independently bound target records");
+    expect(e2Data(evaluateInterfaceReview({ context, existing: records.records }), "v028 complete source-bound review").status.state).toBe("valid");
+    expect(context.sources.some((source) => source.content.includes("export type V028Input = string;"))).toBe(true);
+    await work({ fixture, before, context, records, ledger: await v028ReviewLedger(fixture), alternative });
+  });
+}
+
+function v028Proposal(before: Specs.MutationSnapshot, changes: Specs.ChangeSet, stage: Protocol.Layer = "fsd"): Specs.Proposal {
+  const proposal = e2Data(specProposals.proposeSpecChange({ before, changes, validation: {
+    stage, required: [], pendingAllowed: true, policy: before.policy,
+  } }), "v028 production candidate proposal");
+  expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+  return proposal;
+}
+
+function v028Modify(before: Specs.Snapshot, id: Protocol.ChunkId, content: string): Specs.ChangeSet {
+  return { graph: e2EmptyGraphDelta(), decisions: [{ id, action: "modify", before: e2SourceRef(before, id), content,
+    reason: "真实来源发生已明确决定的变化，重新核对原审阅。" }] };
+}
+
+function v028StaleRecordIds(ledger: Awaited<ReturnType<typeof v028ReviewLedger>>, stale: Set<Protocol.ChunkId>): string[] {
+  return ledger.records.filter((record) => ledger.activeIds.includes(record.id) &&
+    (JSON.parse(Buffer.from(record.payload).toString("utf8")) as InterfaceReviewSubmission).items
+      .some((item) => stale.has(item.targetChunk))).map((record) => record.id).sort();
+}
+
+describe("unit_model_manager | v028_review_invalidation", () => {
+  it("matches full review fingerprints for PRD, FSD, provider, shared-type, export, structural, dependency and removed-target changes", { timeout: 300_000 }, async () => {
+    await v028WithDependencyReview(async ({ fixture, before, context, records, ledger, alternative }) => {
+      const root = fixture.modules[0]!, alpha = fixture.modules[1]!, beta = fixture.modules[2]!;
+      const boundary = `${root.root}:beta`;
+      const content = (id: string) => before.semantic.chunks.find((chunk) => chunk.id === id)!.content;
+      const changedFsd = v028Modify(before.semantic, alpha.responsibility, `${content(alpha.responsibility)}\n相关 FSD 的返回约束变化。\n`);
+      const provider = { graph: e2EmptyGraphDelta(), decisions: [] } as Specs.ChangeSet;
+      const oldUse = before.semantic.dependencyUses.find((use) => use.consumer === alpha.responsibility)!;
+      provider.graph.dependencyUses.remove.push({ consumer: oldUse.consumer, provider: oldUse.provider, symbol: "V028Input" });
+      provider.graph.dependencyUses.set.push({ ...oldUse, provider: alternative, symbols: ["V028Alternative"] });
+      const exported = v028Modify(before.semantic, beta.root,
+        content(beta.root).replace("### 对外接口", "export type V028Input = string;\n### 对外接口"));
+      exported.decisions.push({ id: beta.responsibility, action: "modify", before: e2SourceRef(before.semantic, beta.responsibility),
+        content: content(beta.responsibility).replace("export type V028Input = string;\n", ""),
+        reason: "将同一完整类型移交真实模块根，导出指向实际新定义。" });
+      exported.graph.interfaceExports.set.push({ boundary, symbol: "V028Input", definition: beta.root, implementation: beta.root });
+      const structural = { graph: e2EmptyGraphDelta(), decisions: [] } as Specs.ChangeSet;
+      structural.graph.remove.push({ src: E2_PRD_REQUIREMENT, dst: root.responsibility, rel: "derives" });
+      structural.graph.add.push({ src: E2_PRD_REQUIREMENT, dst: boundary, rel: "derives" });
+      const dependency = v028Modify(before.semantic, alpha.responsibility,
+        content(alpha.responsibility).replace("input: V028Input", "input: string"));
+      dependency.graph.remove.push({ src: root.responsibility, dst: boundary, rel: "depends_on" });
+      dependency.graph.add.push({ src: boundary, dst: root.responsibility, rel: "depends_on" });
+      for (const use of before.semantic.dependencyUses) for (const symbol of use.symbols)
+        dependency.graph.dependencyUses.remove.push({ consumer: use.consumer, provider: use.provider, symbol });
+      dependency.graph.dependencyUses.set.push({ consumer: boundary, provider: root.responsibility,
+        symbols: ["retainedSibling0"], boundaryConsumer: boundary, boundaryProvider: root.responsibility });
+      const deleted: Specs.ChangeSet = { graph: e2EmptyGraphDelta(), decisions: [{ id: alpha.responsibility, action: "delete",
+        before: e2SourceRef(before.semantic, alpha.responsibility), reason: "明确删除已审阅目标，原记录必须失效。" }] };
+      deleted.graph.nodes.remove.push(alpha.responsibility);
+      deleted.graph.dependencyUses.remove.push({ consumer: oldUse.consumer, provider: oldUse.provider, symbol: "V028Input" });
+      const cases: Array<{ name: string; changes: Specs.ChangeSet; stage?: Protocol.Layer; stale: string[] }> = [
+        { name: "related FSD", changes: changedFsd, stale: [alpha.responsibility] },
+        { name: "complete PRD root", stage: "prd", changes: v028Modify(before.semantic, E2_PRD_ROOT,
+          e2PrdRootContent("审阅闭包实际消费的完整 PRD 根边界发生变化")), stale: context.targets.map((target) => target.target_chunk) },
+        { name: "provider replacement", changes: provider, stale: [alpha.responsibility] },
+        { name: "shared type", changes: v028Modify(before.semantic, beta.responsibility,
+          content(beta.responsibility).replace("export type V028Input = string;", "export type V028Input = string | number;")), stale: [alpha.responsibility, beta.responsibility] },
+        { name: "export ownership", changes: exported, stale: [root.responsibility, boundary] },
+        { name: "structural attachment", changes: structural, stale: [root.responsibility, boundary] },
+        { name: "dependency reattachment", changes: dependency, stale: [root.responsibility, boundary] },
+        { name: "target deletion", changes: deleted, stale: [alpha.responsibility] },
+      ];
+      let selectedPlan: EvidenceInvalidationPlan | undefined;
+      for (const scenario of cases) {
+        const proposal = v028Proposal(before, scenario.changes, scenario.stage);
+        const current = proposal.after.semantic;
+        const full = e2Data(buildInterfaceReviewContext({ snapshot: current, existing: records.records }),
+          `v028 full review reference for ${scenario.name}`);
+        const fingerprints = new Map(full.targets.map((target) => [target.target_chunk, target.source_fingerprint]));
+        const stale = new Set(context.targets.filter((target) => fingerprints.get(target.target_chunk) !== target.source_fingerprint)
+          .map((target) => target.target_chunk));
+        expect([...stale], scenario.name).toEqual(expect.arrayContaining(scenario.stale));
+        const impact = e2Data(queryImpact({ before: before.semantic, after: current, changes: scenario.changes }),
+          `v028 actual graph impact for ${scenario.name}`);
+        const original = treeSnapshot(fixture.root), contexts = vi.spyOn(interfaceReviews, "buildInterfaceReviewContext");
+        let plan: EvidenceInvalidationPlan | undefined;
+        try {
+          plan = e2Data(await proposeEvidenceInvalidations({ project: fixture.project, version: fixture.version,
+            mutationId: e2ChangeId("v028-invalidation"), snapshots: [before.semantic, current],
+            ids: [...new Set([...proposal.touched, ...impact.affected.map((entry) => entry.chunk)])],
+            graphChanged: true, kinds: ["review"], reason: `v028 real ${scenario.name} invalidates its sources` }),
+          `v028 selective invalidation for ${scenario.name}`);
+          expect(plan.recordIds, scenario.name).toEqual(v028StaleRecordIds(ledger, stale));
+          expect(contexts).toHaveBeenCalledTimes(1);
+          const selected = contexts.mock.calls[0]![0].targetChunks;
+          expect(selected).toBeDefined();
+          expect(selected).toEqual(expect.arrayContaining([...stale].filter((id) => fingerprints.has(id))));
+          if (scenario.name === "export ownership" || scenario.name === "structural attachment" || scenario.name === "dependency reattachment")
+            expect(selected).toEqual(expect.arrayContaining([root.responsibility, boundary]));
+          if (scenario.name === "target deletion") expect(selected).not.toContain(alpha.responsibility);
+          expect(treeSnapshot(fixture.root), scenario.name).toEqual(original);
+        } finally { contexts.mockRestore(); }
+        if (scenario.name === "related FSD") {
+          expect(stale.has(beta.responsibility)).toBe(false);
+          if (plan === undefined) throw new Error("Related FSD produced no invalidation proposal");
+          selectedPlan = plan;
+        }
+      }
+      if (selectedPlan === undefined) throw new Error("No actual related-FSD invalidation proposal");
+      await e2ExecuteWriteSets({ project: fixture.project, version: before.semantic.version, sourceRevision: before.revision,
+        writeSets: selectedPlan.writes, label: "v028 persist actual record-level invalidation selection" });
+      const after = await v028ReviewLedger(fixture);
+      expect(after.records).toEqual(ledger.records);
+      expect(after.activeIds).toEqual(ledger.activeIds.filter((id) => !selectedPlan!.recordIds.includes(id)));
+      const remaining = e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }),
+        "v028 unrelated module reviews remain readable");
+      expect(remaining.records.map((record) => record.target_chunk)).toContain(beta.responsibility);
+      expect(remaining.records.map((record) => record.target_chunk)).not.toContain(alpha.responsibility);
+    });
+  });
+
+  it("retains full single-snapshot legacy evaluation and record-level force scopes", { timeout: 300_000 }, async () => {
+    await v028WithDependencyReview(async ({ fixture, before, context, records, ledger }) => {
+      const alpha = fixture.modules[1]!, beta = fixture.modules[2]!;
+      const chunk = before.semantic.chunks.find((entry) => entry.id === alpha.responsibility)!;
+      const changes = v028Modify(before.semantic, chunk.id, `${chunk.content}\n旧单快照调用必须重新核对完整来源。\n`);
+      const current = v028Proposal(before, changes).after.semantic;
+      const full = e2Data(buildInterfaceReviewContext({ snapshot: current, existing: records.records }), "v028 legacy full source reference");
+      const fingerprints = new Map(full.targets.map((target) => [target.target_chunk, target.source_fingerprint]));
+      const stale = new Set(context.targets.filter((target) => fingerprints.get(target.target_chunk) !== target.source_fingerprint)
+        .map((target) => target.target_chunk));
+      const contexts = vi.spyOn(interfaceReviews, "buildInterfaceReviewContext"), original = treeSnapshot(fixture.root);
+      try {
+        const legacy = e2Data(await proposeEvidenceInvalidations({ project: fixture.project, version: fixture.version,
+          mutationId: e2ChangeId("v028-legacy"), ids: [alpha.responsibility], snapshots: [current], graphChanged: true,
+          kinds: ["review"], reason: "v028 preserve legacy full evaluation" }), "v028 legacy single-snapshot call");
+        expect(legacy.recordIds).toEqual(v028StaleRecordIds(ledger, stale));
+        expect(contexts).toHaveBeenCalledTimes(1);
+        expect(contexts.mock.calls[0]![0].targetChunks).toBeUndefined();
+        contexts.mockClear();
+        const forced = e2Data(await proposeEvidenceInvalidations({ project: fixture.project, version: fixture.version,
+          mutationId: e2ChangeId("v028-force"), ids: [], snapshots: [before.semantic, before.semantic], graphChanged: false,
+          forceReviewIds: [beta.responsibility], kinds: ["review"], reason: "v028 explicit unchanged-source reopening scope" }),
+        "v028 force scope with unchanged complete sources");
+        expect(forced.recordIds).toEqual(v028StaleRecordIds(ledger, new Set([beta.responsibility])));
+        expect(contexts).not.toHaveBeenCalled();
+        contexts.mockClear();
+        const forcedLegacy = e2Data(await proposeEvidenceInvalidations({ project: fixture.project, version: fixture.version,
+          mutationId: e2ChangeId("v028-force-legacy"), ids: [], snapshots: [before.semantic], graphChanged: false,
+          forceReviewIds: [beta.responsibility], kinds: ["review"], reason: "v028 legacy force scope" }), "v028 legacy force scope");
+        expect(forcedLegacy.recordIds).toEqual(forced.recordIds);
+        expect(contexts).toHaveBeenCalledTimes(1);
+        expect(contexts.mock.calls[0]![0].targetChunks).toBeUndefined();
+        expect(treeSnapshot(fixture.root)).toEqual(original);
+      } finally { contexts.mockRestore(); }
+    });
+  });
+
+  it("lets the review owner reject corrupt payloads before both the unchanged-source fast path and legacy evaluation", { timeout: 120_000 }, async () => {
+    const { fixture } = await e2FsdReadyFixture();
+    await e2ConfirmFsd(fixture);
+    const before = await v028Current(fixture);
+    const corrupt = await v028StoreReview(fixture, before.semantic, [E2_CHILD_RESPONSIBILITY], true);
+    expect((await v028ReviewLedger(fixture)).activeIds).toContain(corrupt.id);
+    e2Failure(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "SOURCE_INVALID");
+    const original = treeSnapshot(fixture.root), contexts = vi.spyOn(interfaceReviews, "buildInterfaceReviewContext");
+    try {
+      for (const snapshots of [[before.semantic, before.semantic], [before.semantic]]) {
+        const failure = e2Failure(await proposeEvidenceInvalidations({ project: fixture.project, version: fixture.version,
+          mutationId: e2ChangeId("v028-corrupt-review"), ids: [E2_TDD_ROOT], snapshots, graphChanged: true,
+          kinds: ["review"], reason: "v028 decode every real active owner payload before selection" }), "SOURCE_INVALID");
+        expect(failure.error).toContain("contains no review items");
+        expect(contexts).not.toHaveBeenCalled();
+        expect(treeSnapshot(fixture.root)).toEqual(original);
+      }
+    } finally { contexts.mockRestore(); }
   });
 });
 

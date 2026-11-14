@@ -62,6 +62,7 @@ import {
 import type * as Protocol from "../protocol/types.js";
 import {
   buildDiscussionInput,
+  prepareDiscussionInput,
   type ArtifactSource,
   type InputBundle,
   type Scope,
@@ -2528,10 +2529,84 @@ function graphChanged(changes: Specs.ChangeSet): boolean {
     changes.graph.dependencyUses.set.length !== 0 || changes.graph.dependencyUses.remove.length !== 0;
 }
 
+/** Select real review-source changes before materializing any interface context. */
+function changedReviewTargets(input: {
+  before: Specs.Snapshot;
+  current: Specs.Snapshot;
+  affectedIds: ReadonlySet<Protocol.ChunkId>;
+  reviewedIds: ReadonlySet<Protocol.ChunkId>;
+}): Set<Protocol.ChunkId> {
+  const previous = new Map(input.before.chunks.map((chunk) => [chunk.id, chunk]));
+  const current = new Map(input.current.chunks.map((chunk) => [chunk.id, chunk]));
+  const changedFiles = new Set<Protocol.SpecFile>();
+  let changedPrd = false;
+  const addSource = (id: Protocol.ChunkId, completePrd = false): void => {
+    for (const chunk of [previous.get(id), current.get(id)]) {
+      if (chunk === undefined || chunk.layer === "tdd") continue;
+      changedFiles.add(chunk.file);
+      if (completePrd && chunk.layer === "prd") changedPrd = true;
+    }
+  };
+  for (const id of new Set([...previous.keys(), ...current.keys()])) {
+    const before = previous.get(id), after = current.get(id);
+    if ((before !== undefined && before.layer !== "tdd" ||
+        after !== undefined && after.layer !== "tdd") &&
+        !semanticEqual(before ?? null, after ?? null)) addSource(id, true);
+  }
+  const upperFiles = new Map<Protocol.SpecFile, Protocol.ChunkId[]>();
+  for (const chunk of [...previous.values(), ...current.values()]) {
+    if (chunk.layer === "tdd") continue;
+    const ids = upperFiles.get(chunk.file) ?? [];
+    ids.push(chunk.id);
+    upperFiles.set(chunk.file, ids);
+  }
+  const beforeDocuments = new Map(input.before.documents.map((document) => [document.file, document]));
+  const currentDocuments = new Map(input.current.documents.map((document) => [document.file, document]));
+  for (const [file, ids] of upperFiles) {
+    if (!semanticEqual(beforeDocuments.get(file) ?? null, currentDocuments.get(file) ?? null)) {
+      for (const id of ids) addSource(id, true);
+    }
+  }
+  const changedFacts = <T>(before: readonly T[], after: readonly T[], select: (fact: T) => void): void => {
+    const old = new Map(before.map((fact) => [canonicalLifecycleJson(fact as unknown as Foundation.JsonValue), fact]));
+    const next = new Map(after.map((fact) => [canonicalLifecycleJson(fact as unknown as Foundation.JsonValue), fact]));
+    for (const [key, fact] of old) if (!next.has(key)) select(fact);
+    for (const [key, fact] of next) if (!old.has(key)) select(fact);
+  };
+  changedFacts(input.before.edges.filter((edge) => edge.rel !== "details"),
+    input.current.edges.filter((edge) => edge.rel !== "details"), (edge) => {
+      addSource(edge.src);
+      addSource(edge.dst);
+    });
+  changedFacts(input.before.interfaceExports, input.current.interfaceExports, (entry) => {
+    addSource(entry.boundary);
+    addSource(entry.definition);
+    addSource(entry.implementation);
+  });
+  changedFacts(input.before.dependencyUses, input.current.dependencyUses, (entry) => {
+    addSource(entry.consumer);
+    addSource(entry.boundaryConsumer);
+  });
+  if (changedFiles.size === 0) return new Set();
+
+  // The supplied IDs already contain queryImpact's before/current dependency,
+  // structure and shared-type propagation. Every target in an affected real
+  // file consumes the same complete file closure. PRD is delivered in full.
+  for (const id of input.affectedIds) {
+    for (const chunk of [previous.get(id), current.get(id)]) {
+      if (chunk?.layer === "fsd") changedFiles.add(chunk.file);
+    }
+  }
+  return new Set([...input.reviewedIds].filter((id) => changedPrd ||
+    [previous.get(id), current.get(id)].some((chunk) =>
+      chunk?.layer === "fsd" && changedFiles.has(chunk.file))));
+}
+
 async function selectReviewInvalidations(input: {
   project: Protocol.ProjectContext;
   version: Protocol.VersionId;
   snapshot: Specs.Snapshot;
+  before?: Specs.Snapshot;
   ledger: EvidenceLedgerSnapshot;
   affectedIds: ReadonlySet<Protocol.ChunkId>;
   forceScopeIds: ReadonlySet<Protocol.ChunkId>;
@@ -2548,6 +2623,37 @@ async function selectReviewInvalidations(input: {
     version: input.version,
   });
   if (!existing.ok) return existing;
+  if (input.before !== undefined) {
+    const itemsByRecord = new Map<string, { targetChunk: Protocol.ChunkId; sourceFingerprint: Protocol.Sha256 }[]>();
+    const reviewedIds = new Set<Protocol.ChunkId>();
+    const selected = new Set<string>();
+    for (const record of activeRecords) {
+      const items = reviewRecordItems(record);
+      if (!items.ok) return items;
+      itemsByRecord.set(record.id, items.data);
+      for (const item of items.data) reviewedIds.add(item.targetChunk);
+      if (items.data.some((item) => input.forceScopeIds.has(item.targetChunk))) selected.add(record.id);
+    }
+    const targets = changedReviewTargets({ before: input.before, current: input.snapshot,
+      affectedIds: input.affectedIds, reviewedIds });
+    if (targets.size === 0) return lifecycleSuccess([...selected].sort(compareLifecycleText));
+    const currentFsdIds = new Set(input.snapshot.chunks.filter((chunk) => chunk.layer === "fsd").map((chunk) => chunk.id));
+    const targetChunks = [...targets].filter((id) => currentFsdIds.has(id)).sort(compareLifecycleText);
+    const currentTargets = new Map<Protocol.ChunkId, Protocol.Sha256>();
+    if (targetChunks.length > 0) {
+      const context = buildInterfaceReviewContext({ snapshot: input.snapshot,
+        existing: existing.data.records, targetChunks });
+      if (!context.ok) return context;
+      for (const target of context.data.targets) currentTargets.set(target.target_chunk, target.source_fingerprint);
+    }
+    for (const record of activeRecords) {
+      if (itemsByRecord.get(record.id)!.some((item) => targets.has(item.targetChunk) &&
+          currentTargets.get(item.targetChunk) !== item.sourceFingerprint)) selected.add(record.id);
+    }
+    return lifecycleSuccess([...selected].sort(compareLifecycleText));
+  }
+  // A single-snapshot legacy caller cannot identify a source delta. Keep its
+  // complete review evaluation and record-granularity invalidation semantics.
   const context = buildInterfaceReviewContext({
     snapshot: input.snapshot,
     existing: existing.data.records,
@@ -2717,6 +2823,7 @@ export async function proposeEvidenceInvalidations(input: {
           project: input.project,
           version: input.version,
           snapshot: input.snapshots[input.snapshots.length - 1]!,
+          ...(input.snapshots.length < 2 ? {} : { before: input.snapshots[0]! }),
           ledger: ledger.data,
           affectedIds: ids,
           forceScopeIds: forceReviewIds,
@@ -3924,12 +4031,13 @@ export async function applyLayerDecisionInContext(input: ApplyLayerDecisionInput
     before: before.data.snapshot, current: current.data.semantic,
     ...(parsed.data.includeChunks.length === 0 ? {} : { includeChunks: parsed.data.includeChunks }),
     ...(artifacts.data === undefined ? {} : { artifactSources: artifacts.data }) };
-  const bundle = buildDiscussionInput(bundleInput);
-  if (!bundle.ok) return bundle;
+  const prepared = prepareDiscussionInput(bundleInput);
+  if (!prepared.ok) return prepared;
+  const bundle = { data: prepared.data.input };
   const matches = tokenMatches(parsed.data.token, { ...parsed.data, state: capture.data,
     current: current.data, bundle: bundle.data, sourceBeforeRevision: before.data.referenceRevision });
   if (!matches.ok) return matches;
-  const decisionBundle = buildDiscussionInput({ ...bundleInput, decisions: parsed.data.changes.decisions });
+  const decisionBundle = prepared.data.withDecisions(parsed.data.changes.decisions);
   if (!decisionBundle.ok) return decisionBundle;
   const decided = new Set(parsed.data.changes.decisions.map((decision) => decision.id));
   const missing = decisionBundle.data.requiredDecisions.filter((id) => !decided.has(id));

@@ -170,6 +170,21 @@ export interface InputBundle {
   complete: true;
 }
 
+interface DiscussionInput {
+  scope: Scope;
+  request: string;
+  before: Specs.Snapshot;
+  current: Specs.Snapshot;
+  includeChunks?: Protocol.ChunkId[];
+  artifactSources?: ArtifactSource[];
+}
+
+/** Complete sources shared only within one synchronous discussion command. */
+export interface PreparedDiscussionInput {
+  input: InputBundle;
+  withDecisions(decisions: Specs.Decision[]): Protocol.Result<InputBundle>;
+}
+
 export interface GenerationContext {
   version: Protocol.VersionRef;
   revision: Protocol.Sha256;
@@ -621,15 +636,33 @@ function historicalDecisionIds(
   return ids;
 }
 
+type DiscussionRanges = Map<string, Specs.DocumentSnapshot["chunks"][number]>;
+
+function discussionRanges(
+  documents: readonly Specs.DocumentSnapshot[],
+  ids: ReadonlySet<Protocol.ChunkId>,
+): DiscussionRanges {
+  const ranges: DiscussionRanges = new Map();
+  const seenDocuments = new Set<string>();
+  for (const document of documents) {
+    const documentKey = `${document.file}\u0000${document.sha256}`;
+    if (seenDocuments.has(documentKey)) continue;
+    seenDocuments.add(documentKey);
+    for (const range of document.chunks) {
+      if (!ids.has(range.id)) continue;
+      const key = `${documentKey}\u0000${range.id}`;
+      if (!ranges.has(key)) ranges.set(key, range);
+    }
+  }
+  return ranges;
+}
+
 function matchesSourceRef(
   source: Specs.ChunkSourceRef,
   id: Protocol.ChunkId,
-  documents: readonly Specs.DocumentSnapshot[],
+  ranges: DiscussionRanges,
 ): boolean {
-  const document = documents.find((candidate) =>
-    candidate.file === source.file &&
-    candidate.sha256 === source.documentSha256);
-  const range = document?.chunks.find((candidate) => candidate.id === id);
+  const range = ranges.get(`${source.file}\u0000${source.documentSha256}\u0000${id}`);
   return range !== undefined &&
     range.startByte === source.range.startByte &&
     range.endByte === source.range.endByte &&
@@ -665,42 +698,46 @@ function discussionOrigin(
   return success({ origin, slice: slices[0]! });
 }
 
-function requiredDecisions(
+interface DiscussionDecisionSources {
+  activeIds: Set<Protocol.ChunkId>;
+  historicalIds: Set<Protocol.ChunkId>;
+  currentRanges: DiscussionRanges;
+  historicalRanges: DiscussionRanges;
+  required: Protocol.ChunkId[];
+}
+
+function prepareDiscussionDecisionSources(
   current: Specs.Snapshot,
   file: Protocol.SpecFile,
   bundle: SourcesBundle,
   includeChunks: readonly Protocol.ChunkId[],
   origin: DiscussionOrigin | null,
-): Protocol.ChunkId[] {
-  if (origin !== null) {
-    return uniqueSorted(origin.slice.chunks
-      .filter((chunk) => chunk.file === origin.origin.file)
-      .map((chunk) => chunk.id));
-  }
-  const required = new Set(current.chunks
+): DiscussionDecisionSources {
+  const activeIds = new Set(current.chunks
     .filter((chunk) => chunk.file === file)
     .map((chunk) => chunk.id));
-  historicalDecisionIds(current, bundle, includeChunks)
-    .forEach((id) => required.add(id));
-  return uniqueSorted(required);
+  const historicalIds = origin === null
+    ? historicalDecisionIds(current, bundle, includeChunks)
+    : new Set(origin.slice.chunks.filter((chunk) => chunk.file === origin.origin.file).map((chunk) => chunk.id));
+  return {
+    activeIds,
+    historicalIds,
+    currentRanges: discussionRanges(current.documents, activeIds),
+    historicalRanges: discussionRanges(
+      origin === null ? historicalDocuments(current) : origin.slice.documents,
+      historicalIds,
+    ),
+    required: uniqueSorted(origin === null ? [...activeIds, ...historicalIds] : historicalIds),
+  };
 }
 
 function validateDiscussionDecisions(
   decisions: readonly Specs.Decision[],
   scope: Scope,
-  current: Specs.Snapshot,
-  bundle: SourcesBundle,
-  includeChunks: readonly Protocol.ChunkId[],
-  origin: DiscussionOrigin | null,
+  sources: DiscussionDecisionSources,
 ): Protocol.Result<null> {
   const seen = new Set<Protocol.ChunkId>();
-  const activeIds = new Set(current.chunks
-    .filter((chunk) => chunk.file === scope.file)
-    .map((chunk) => chunk.id));
-  const historicalIds = origin === null
-    ? historicalDecisionIds(current, bundle, includeChunks)
-    : new Set(origin.slice.chunks.filter((chunk) => chunk.file === origin.origin.file).map((chunk) => chunk.id));
-  const oldDocuments = origin === null ? historicalDocuments(current) : origin.slice.documents;
+  const { activeIds, historicalIds } = sources;
   for (const decision of decisions) {
     if (seen.has(decision.id)) {
       return failure("SPEC_INVALID", `Chunk ${decision.id} has more than one discussion decision`);
@@ -716,9 +753,9 @@ function validateDiscussionDecisions(
       return failure("SPEC_INVALID", `Decision ${decision.id} is outside the current target and selected historical sources`);
     }
     const matchesCurrent = activeIds.has(decision.id) &&
-      matchesSourceRef(decision.before, decision.id, current.documents);
+      matchesSourceRef(decision.before, decision.id, sources.currentRanges);
     const matchesHistorical = historicalIds.has(decision.id) &&
-      matchesSourceRef(decision.before, decision.id, oldDocuments);
+      matchesSourceRef(decision.before, decision.id, sources.historicalRanges);
     if (!matchesCurrent && !matchesHistorical) {
       return failure("STALE_INPUT", `Decision ${decision.id} is not bound to the current target or selected historical source`);
     }
@@ -860,25 +897,16 @@ function parseArtifactSources(
   }]);
 }
 
-/**
- * Assemble one complete discussion input without reading storage or changing lifecycle state.
- * Source selection and content materialization remain exclusively owned by Sources.
- */
-export function buildDiscussionInput(input: {
-  scope: Scope;
-  request: string;
-  before: Specs.Snapshot;
-  current: Specs.Snapshot;
-  decisions?: Specs.Decision[];
-  includeChunks?: Protocol.ChunkId[];
-  artifactSources?: ArtifactSource[];
-}): Protocol.Result<InputBundle> {
+function prepareDiscussion(
+  input: DiscussionInput,
+  initialDecisions?: Specs.Decision[],
+): Protocol.Result<PreparedDiscussionInput> {
   const scope = validateScope(input.scope);
   if (!scope.ok) return scope;
   if (typeof input.request !== "string" || input.request.trim().length === 0) {
     return failure("USAGE_ERROR", "request must preserve a non-empty original user request");
   }
-  const parsedDecisions = parseDiscussionDecisions(input.decisions);
+  const parsedDecisions = parseDiscussionDecisions(initialDecisions);
   if (!parsedDecisions.ok) return parsedDecisions;
   const decisions = parsedDecisions.data.sort((left, right) =>
     compareText(`${left.id}\u0000${left.action}`, `${right.id}\u0000${right.action}`));
@@ -902,14 +930,14 @@ export function buildDiscussionInput(input: {
   const origin = discussionOrigin(input.current, input.scope, sources.data);
   if (!origin.ok) return origin;
   const includeChunks = input.includeChunks ?? [];
-  const validDecisions = validateDiscussionDecisions(
-    decisions,
-    input.scope,
+  const decisionSources = prepareDiscussionDecisionSources(
     input.current,
+    input.scope.file,
     sources.data,
     includeChunks,
     origin.data,
   );
+  const validDecisions = validateDiscussionDecisions(decisions, input.scope, decisionSources);
   if (!validDecisions.ok) return validDecisions;
   const items = contextItems(sources.data, input.current);
   const relations = relationsFor(sources.data, "current");
@@ -925,20 +953,14 @@ export function buildDiscussionInput(input: {
     beforeBindings.artifacts = mergeBindingFacts(beforeBindings.artifacts, ordinaryBefore.artifacts);
     beforeBindings.tests = mergeBindingFacts(beforeBindings.tests, ordinaryBefore.tests);
   }
-  const required = requiredDecisions(
-    input.current,
-    input.scope.file,
-    sources.data,
-    includeChunks,
-    origin.data,
-  );
-  const fingerprint = contextFingerprint({
+  const required = decisionSources.required;
+  const fingerprintInput = {
     sourceFingerprint: sources.data.fingerprint,
     beforeRevision: input.before.revision,
     revision: input.current.revision,
     scope: input.scope,
     request: input.request,
-    decisions,
+    decisions: [] as Specs.Decision[],
     relations,
     beforeRelations,
     requiredDecisions: required,
@@ -947,8 +969,8 @@ export function buildDiscussionInput(input: {
     migration: input.current.migration,
     ...(artifactSources.data.length === 0 ? {} : { artifactSources: artifactSources.data }),
     ...(sources.data.pendingOrigins === undefined ? {} : { pendingOrigins: sources.data.pendingOrigins }),
-  });
-  return success({
+  };
+  const shared = {
     revision: input.current.revision,
     scope: input.scope,
     request: input.request,
@@ -961,9 +983,39 @@ export function buildDiscussionInput(input: {
     ...(input.current.migration === undefined ? {} : { migration: input.current.migration }),
     ...(artifactSources.data.length === 0 ? {} : { artifactSources: artifactSources.data }),
     ...(sources.data.pendingOrigins === undefined ? {} : { pendingOrigins: structuredClone(sources.data.pendingOrigins) }),
-    fingerprint,
+  };
+  const bundleWithDecisions = (selected: Specs.Decision[]): InputBundle => ({
+    ...shared,
+    fingerprint: contextFingerprint({ ...fingerprintInput, decisions: selected }),
     complete: true,
   });
+  return success({
+    input: bundleWithDecisions(decisions),
+    withDecisions(value) {
+      const parsed = parseDiscussionDecisions(value);
+      if (!parsed.ok) return parsed;
+      const selected = parsed.data.sort((left, right) =>
+        compareText(`${left.id}\u0000${left.action}`, `${right.id}\u0000${right.action}`));
+      const valid = validateDiscussionDecisions(selected, input.scope, decisionSources);
+      return valid.ok ? success(bundleWithDecisions(selected)) : valid;
+    },
+  });
+}
+
+/**
+ * Prepare the complete source selection once for this command. Applying decisions
+ * only checks their scope and source bindings and derives their existing fingerprint.
+ */
+export function prepareDiscussionInput(input: DiscussionInput): Protocol.Result<PreparedDiscussionInput> {
+  return prepareDiscussion(input);
+}
+
+/** Assemble a complete discussion input with the established validation order. */
+export function buildDiscussionInput(
+  input: DiscussionInput & { decisions?: Specs.Decision[] },
+): Protocol.Result<InputBundle> {
+  const prepared = prepareDiscussion(input, input.decisions);
+  return prepared.ok ? success(prepared.data.input) : prepared;
 }
 
 function validateArtifactText(

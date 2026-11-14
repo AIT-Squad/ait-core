@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createChunkReader,
@@ -17,6 +17,7 @@ import {
   createSourceResolver,
   resolveSources,
 } from "../src/context/sources.js";
+import * as Sources from "../src/context/sources.js";
 import { hashSnapshot, type Specs } from "../src/doc-model/schemas.js";
 import {
   bindSources,
@@ -1543,6 +1544,433 @@ describe("unit_interface_review", () => {
     expect(failed.details?.issues).toEqual(expect.arrayContaining([
       expect.objectContaining({ chunk: EMPTY_INTERFACE }),
     ]));
+  });
+});
+
+describe("unit_interface_review | v028_context_selection", () => {
+  const unrelatedFile = "fsd/[FSD]-review_product-internal_only.md";
+  const unrelatedRoot = "[FSD]-review_product-internal_only";
+
+  afterEach(() => vi.restoreAllMocks());
+
+  function makeScopedSnapshot(): Specs.Snapshot {
+    const snapshot = makeSharedTypeReviewSnapshot();
+    const unrelated = fixtureDocument(unrelatedFile, VERSION_REF, "# Independent module\n\n", [
+      {
+        id: unrelatedRoot,
+        layer: "fsd",
+        containingChunk: null,
+        role: "root",
+        raw: chunkRaw(unrelatedRoot, "Independent module", [
+          "Provides an independent operation with no consumer dependency.",
+          "### 对外接口",
+          "export function unrelatedCall(label: string): string;",
+          "",
+        ].join("\n")),
+      },
+      {
+        id: `${unrelatedRoot}:TEST`,
+        layer: "fsd",
+        containingChunk: unrelatedRoot,
+        role: "test",
+        raw: chunkRaw(`${unrelatedRoot}:TEST`, "TEST", "Checks independent behavior.\n### 对外接口\n"),
+      },
+    ]);
+    return rehashSnapshot({
+      ...snapshot,
+      chunks: [...snapshot.chunks, ...unrelated.chunks]
+        .sort((left, right) => compareText(left.id, right.id)),
+      documents: [...snapshot.documents, unrelated.document]
+        .sort((left, right) => compareText(left.file, right.file)),
+      edges: [...snapshot.edges, {
+        src: EMPTY_INTERFACE, dst: unrelatedRoot, rel: "decomposes" as const,
+      }].sort((left, right) => compareText(
+        `${left.rel}\u0000${left.src}\u0000${left.dst}`,
+        `${right.rel}\u0000${right.src}\u0000${right.dst}`,
+      )),
+    });
+  }
+
+  function selectContext(
+    snapshot: Specs.Snapshot,
+    targetChunks: Protocol.ChunkId[],
+    existing: InterfaceReviewRecord[] = [],
+  ): InterfaceReviewContext {
+    return expectOk(
+      buildInterfaceReviewContext({ snapshot, existing, targetChunks }),
+      `build selected review for ${targetChunks.join(", ")}`,
+    );
+  }
+
+  it("keeps omitted selection complete and binds empty, partial, and full requests to their actual targets", () => {
+    const snapshot = makeScopedSnapshot();
+    const full = buildContext(snapshot);
+    expect(full.targets.map((target) => target.target_chunk)).toEqual([
+      CHILD_CONSUMER, unrelatedRoot, CONSUMER, PROVIDER,
+    ]);
+    expect(selectContext(snapshot, snapshot.chunks
+      .filter((chunk) => chunk.layer === "fsd")
+      .map((chunk) => chunk.id))).toEqual(full);
+
+    const empty = selectContext(snapshot, []);
+    expect(empty).toMatchObject({ protocol: "interface-review/1", version: VERSION_ID, rule_version: "D19/1" });
+    expect(empty.targets).toEqual([]);
+    expect(empty.sources).toEqual([]);
+    expect(selectContext(snapshot, [])).toEqual(empty);
+    const evaluated = expectOk(evaluateInterfaceReview({ context: empty, existing: [] }), "evaluate explicit empty selection");
+    expect(evaluated).toMatchObject({
+      accepted: [],
+      status: { state: "valid", required_targets: [], valid_targets: [], issues: [] },
+    });
+    const partial = selectContext(snapshot, [CHILD_CONSUMER]);
+    expect(new Set([empty.request_fingerprint, partial.request_fingerprint, full.request_fingerprint]).size).toBe(3);
+    expect(snapshot).toEqual(makeScopedSnapshot());
+  });
+
+  it("delivers the selected child's complete PRD, ancestors, dependency, and shared type with full-mode fingerprints and bytes", () => {
+    const snapshot = makeScopedSnapshot();
+    const full = buildContext(snapshot);
+    const selected = selectContext(snapshot, [CHILD_CONSUMER]);
+    expect(selected.targets).toEqual(full.targets.filter((target) => target.target_chunk === CHILD_CONSUMER));
+    expect(selected.targets).toHaveLength(1);
+    expect(selected.targets[0]!.criteria).toEqual(CRITERIA);
+    expect(selected.targets[0]!.required_scenario_kinds).toEqual([
+      "success", "invalid_input", "state_boundary", "failure_recovery", "compatibility",
+    ]);
+    const requiredSources = expectOk(resolveSources({
+      current: snapshot, profile: "interface-review", target: CHILD_CONSUMER_FILE,
+    }), "resolve the selected child's complete source closure");
+    const requiredSourceIds = [...new Set(requiredSources.items
+      .filter((item) => item.view === "current").map((item) => item.key))].sort(compareText);
+    expect(selected.sources.map((source) => source.source_id)).toEqual(requiredSourceIds);
+    expect(selected.sources).toEqual(requiredSourceIds.map((id) =>
+      full.sources.find((source) => source.source_id === id)));
+    expect(requiredSources.edges).toEqual(expect.arrayContaining([
+      { view: "current", edge: { src: REQUIREMENT, dst: CONSUMER, rel: "derives" } },
+      { view: "current", edge: { src: CONSUMER, dst: CHILD_CONSUMER, rel: "decomposes" } },
+      { view: "current", edge: { src: CONSUMER, dst: PROVIDER, rel: "depends_on" } },
+    ]));
+    expect(new Set(selected.sources.map((source) => source.source_id)).size).toBe(selected.sources.length);
+    for (const source of selected.sources) {
+      expect(source).toEqual(full.sources.find((candidate) => candidate.source_id === source.source_id));
+      expect(source.hash).toBe(sha256(Buffer.from(source.content, "utf8")));
+    }
+    const prd = snapshot.documents.find((document) => document.file === PRD_FILE)!;
+    expect(selected.sources.filter((source) => source.file === PRD_FILE))
+      .toEqual([expect.objectContaining({ content: prd.content, hash: sha256(prd.content) })]);
+    expect(selected.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk_id: CHILD_CONSUMER, content: expect.stringContaining("childCall(input: ProviderInput)") }),
+      expect.objectContaining({ chunk_id: CONSUMER, content: expect.stringContaining("consumerCall(input: ProviderInput)") }),
+      expect.objectContaining({ chunk_id: PROVIDER, content: expect.stringContaining("publicCall(input: ProviderInput)") }),
+    ]));
+    const definition = snapshot.chunks.find((chunk) => chunk.id === SHARED_TYPE)!;
+    expect(selected.sources.filter((source) => source.chunk_id === SHARED_TYPE))
+      .toEqual([expect.objectContaining({ content: definition.content, hash: definition.source.sha256 })]);
+    expect(definition.content).toContain("metadata: { labels: string[]; retry: false | { maximum: number } }");
+    expect(definition.content).toContain("The labels preserve Unicode such as 调用方; retry=false disables retries.");
+    expect(selected.sources.some((source) => source.file === unrelatedFile)).toBe(false);
+
+    const submission = makeSubmission(selected);
+    for (const scenario of submission.items[0]!.scenarios) {
+      const anchor = scenario.basis[0]!;
+      const source = selected.sources.find((candidate) => candidate.source_id === anchor.sourceId)!;
+      expect(source.content.split("\n")[anchor.startLine - 1]).toContain("childCall");
+    }
+    expect(expectOk(evaluateInterfaceReview({ context: selected, existing: [], submission }), "evaluate selected complete review").status)
+      .toMatchObject({ state: "valid", required_targets: [CHILD_CONSUMER], valid_targets: [CHILD_CONSUMER], issues: [] });
+  });
+
+  it("keeps all same-file interface sources while returning exactly the selected targets in canonical order", () => {
+    const snapshot = makeScopedSnapshot();
+    const full = buildContext(snapshot);
+    const consumer = selectContext(snapshot, [CONSUMER]);
+    const provider = selectContext(snapshot, [PROVIDER]);
+    const both = selectContext(snapshot, [PROVIDER, CONSUMER]);
+    expect(consumer.targets).toEqual(full.targets.filter((target) => target.target_chunk === CONSUMER));
+    expect(provider.targets).toEqual(full.targets.filter((target) => target.target_chunk === PROVIDER));
+    expect(both.targets).toEqual(full.targets.filter((target) => [CONSUMER, PROVIDER].includes(target.target_chunk)));
+    expect(selectContext(snapshot, [CONSUMER, PROVIDER])).toEqual(both);
+    expect(consumer.sources).toEqual(both.sources);
+    expect(provider.sources).toEqual(both.sources);
+    expect(consumer.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk_id: CONSUMER, content: expect.stringContaining("consumerCall") }),
+      expect.objectContaining({ chunk_id: PROVIDER, content: expect.stringContaining("publicCall") }),
+      expect.objectContaining({ chunk_id: SHARED_TYPE, content: expect.stringContaining("export interface ProviderInput") }),
+    ]));
+    expect(new Set([consumer.request_fingerprint, provider.request_fingerprint, both.request_fingerprint]).size).toBe(3);
+  });
+
+  it("resolves one selected file once and leaves an unrelated interface unassembled while full mode still rejects its missing heading", () => {
+    const snapshot = makeScopedSnapshot();
+    const full = buildContext(snapshot);
+    expect(full.targets.some((target) => target.target_chunk === unrelatedRoot)).toBe(true);
+    const createResolver = Sources.createSourceResolver;
+    const resolvedFiles: Protocol.SpecFile[] = [];
+    const factory = vi.spyOn(Sources, "createSourceResolver").mockImplementation((input): ReturnType<typeof createSourceResolver> => {
+      const result = createResolver(input);
+      if (!result.ok) return result;
+      return {
+        ok: true,
+        data: {
+          resolve(request) {
+            resolvedFiles.push(request.target);
+            return result.data.resolve(request);
+          },
+        },
+      };
+    });
+    const selected = selectContext(snapshot, [CHILD_CONSUMER]);
+    expect(selected.targets).toEqual(full.targets.filter((target) => target.target_chunk === CHILD_CONSUMER));
+    expect(selected.sources.some((source) => source.file === unrelatedFile)).toBe(false);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(resolvedFiles).toEqual([CHILD_CONSUMER_FILE]);
+
+    resolvedFiles.length = 0;
+    factory.mockClear();
+    const sameFile = selectContext(snapshot, [PROVIDER, CONSUMER]);
+    expect(sameFile.targets.map((target) => target.target_chunk)).toEqual([CONSUMER, PROVIDER]);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(resolvedFiles).toEqual([FSD_FILE]);
+
+    resolvedFiles.length = 0;
+    const empty = selectContext(snapshot, []);
+    expect(empty.targets).toEqual([]);
+    expect(empty.sources).toEqual([]);
+    expect(resolvedFiles).toEqual([]);
+
+    const document = snapshot.documents.find((candidate) => candidate.file === unrelatedFile)!;
+    const missingHeading = replaceFixtureDocument(snapshot, unrelatedFile, document.content.replace(
+      "### 对外接口\nexport function unrelatedCall", "export function unrelatedCall",
+    ));
+    expect(selectContext(missingHeading, [CHILD_CONSUMER])).toEqual(selected);
+    expect(resolvedFiles).toEqual([CHILD_CONSUMER_FILE]);
+    const failed = expectFailure(buildInterfaceReviewContext({ snapshot: missingHeading, existing: [] }), "INTERFACE_MISSING");
+    expect(failed.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk: unrelatedRoot, field: "public-interface" }),
+    ]));
+  });
+
+  it.each([
+    { name: "null", value: null, field: "input.targetChunks" },
+    { name: "a string", value: CONSUMER, field: "input.targetChunks" },
+    { name: "an object", value: {}, field: "input.targetChunks" },
+    { name: "a sparse selection", value: new Array(1), field: "input.targetChunks" },
+    { name: "a non-string member", value: [17], field: "input.targetChunks[0]" },
+    { name: "an empty ID", value: [""], field: "input.targetChunks[0]" },
+    { name: "a file path", value: [FSD_FILE], field: "input.targetChunks[0]" },
+    { name: "a missing FSD", value: ["[FSD]-review_product:absent"], field: "input.targetChunks[0]" },
+    { name: "a PRD", value: [REQUIREMENT], field: "input.targetChunks[0]" },
+    { name: "a TDD", value: [DOWNSTREAM_TEST_TDD], field: "input.targetChunks[0]" },
+    { name: "a duplicate ID", value: [CONSUMER, CONSUMER], field: "input.targetChunks[1]" },
+  ])("rejects $name as a selection instead of returning a smaller success", ({ value, field }) => {
+    const snapshot = addUnrelatedDownstreamTest(makeReviewSnapshot());
+    const failed = expectFailure(buildInterfaceReviewContext({
+      snapshot, existing: [], targetChunks: value,
+    } as unknown as Parameters<typeof buildInterfaceReviewContext>[0]), "USAGE_ERROR");
+    expect(failed.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "USAGE_ERROR", severity: "block", field }),
+    ]));
+  });
+
+  it.each([
+    {
+      name: "a missing complete PRD", code: "SOURCE_MISSING" as const, field: "snapshot.documents",
+      mutate: (snapshot: Specs.Snapshot) => {
+        snapshot.documents = snapshot.documents.filter((document) => document.file !== PRD_FILE);
+      },
+    },
+    {
+      name: "a missing shared document", code: "SOURCE_MISSING" as const, field: "snapshot.documents",
+      mutate: (snapshot: Specs.Snapshot) => {
+        snapshot.documents = snapshot.documents.filter((document) => document.file !== SHARED_TYPES_FILE);
+      },
+    },
+    {
+      name: "corrupt document bytes", code: "SOURCE_INVALID" as const, field: "snapshot.documents",
+      mutate: (snapshot: Specs.Snapshot) => {
+        snapshot.documents.find((document) => document.file === SHARED_TYPES_FILE)!.sha256 = "0".repeat(64);
+      },
+    },
+    {
+      name: "a corrupt captured chunk range", code: "SOURCE_INVALID" as const,
+      field: `snapshot.documents.${SHARED_TYPES_FILE}.chunks[0]`,
+      mutate: (snapshot: Specs.Snapshot) => {
+        snapshot.documents.find((document) => document.file === SHARED_TYPES_FILE)!.chunks[0]!.endByte -= 1;
+      },
+    },
+    {
+      name: "a corrupt shared chunk source", code: "SOURCE_INVALID" as const,
+      field: `snapshot.documents.${SHARED_TYPES_FILE}.chunks[1]`,
+      mutate: (snapshot: Specs.Snapshot) => {
+        snapshot.chunks.find((chunk) => chunk.id === SHARED_TYPE)!.source.sha256 = "0".repeat(64);
+      },
+    },
+  ])("preserves full-mode diagnostics for $name even with an empty selection", ({ mutate, code, field }) => {
+    const snapshot = clone(makeSharedTypeReviewSnapshot());
+    mutate(snapshot);
+    const completeFailure = expectFailure(buildInterfaceReviewContext({ snapshot, existing: [] }), code);
+    for (const targetChunks of [[CHILD_CONSUMER], []]) {
+      const failed = expectFailure(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks }), code);
+      expect(failed).toEqual(completeFailure);
+      expect(failed.details?.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ severity: "block", field }),
+      ]));
+    }
+  });
+
+  it("rejects missing required type definitions, stale exports, and dangling relationships with their original source locations", () => {
+    const absent = "[FSD]-review_product-provider:absent";
+    const cases: Array<{
+      code: Protocol.ErrorCode;
+      field: string;
+      chunk: Protocol.ChunkId;
+      mutate: (snapshot: Specs.Snapshot) => void;
+    }> = [
+      {
+        code: "SOURCE_MISSING", field: "current.interfaceExports.definition", chunk: absent,
+        mutate: (snapshot) => { snapshot.interfaceExports[0]!.definition = absent; },
+      },
+      {
+        code: "SOURCE_INVALID", field: "current.interfaceExports.contractSha256", chunk: PROVIDER,
+        mutate: (snapshot) => { snapshot.interfaceExports[0]!.contractSha256 = "0".repeat(64); },
+      },
+      {
+        code: "SOURCE_INVALID", field: "current.edges", chunk: absent,
+        mutate: (snapshot) => { snapshot.edges.push({ src: REQUIREMENT, dst: absent, rel: "derives" }); },
+      },
+    ];
+    for (const entry of cases) {
+      const snapshot = clone(makeSharedTypeReviewSnapshot());
+      entry.mutate(snapshot);
+      const current = rehashSnapshot(snapshot);
+      const full = expectFailure(buildInterfaceReviewContext({ snapshot: current, existing: [] }), entry.code);
+      const selected = expectFailure(buildInterfaceReviewContext({ snapshot: current, existing: [], targetChunks: [CHILD_CONSUMER] }), entry.code);
+      expect(selected).toEqual(full);
+      expect(selected.details?.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: entry.code, severity: "block", chunk: entry.chunk, field: entry.field }),
+      ]));
+    }
+    const emptyProvider = expectFailure(buildInterfaceReviewContext({
+      snapshot: makeReviewSnapshot(defaultProject(), "old", true), existing: [], targetChunks: [CONSUMER],
+    }), "INTERFACE_MISSING");
+    expect(emptyProvider.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk: EMPTY_INTERFACE }),
+    ]));
+    const snapshot = makeSharedTypeReviewSnapshot();
+    const document = snapshot.documents.find((candidate) => candidate.file === CHILD_CONSUMER_FILE)!;
+    const missingHeading = replaceFixtureDocument(snapshot, CHILD_CONSUMER_FILE, document.content.replace(
+      "### 对外接口\nexport function childCall", "export function childCall",
+    ));
+    const headingFailure = expectFailure(buildInterfaceReviewContext({
+      snapshot: missingHeading, existing: [], targetChunks: [CHILD_CONSUMER],
+    }), "INTERFACE_MISSING");
+    expect(headingFailure).toEqual(expectFailure(buildInterfaceReviewContext({ snapshot: missingHeading, existing: [] }), "INTERFACE_MISSING"));
+    expect(headingFailure.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk: CHILD_CONSUMER, field: "public-interface" }),
+    ]));
+  });
+
+  it("keeps scoped fingerprints and recorded-review freshness sensitive to provider, requirement, shared-type, and relationship changes", () => {
+    const before = makeSharedTypeReviewSnapshot();
+    const oldContext = buildContext(before);
+    const records = recordsFromSubmission(makeSubmission(oldContext));
+    const unchanged = selectContext(before, [CHILD_CONSUMER], records);
+    const omittedRecordWarnings = [CONSUMER, PROVIDER].map((chunk) => expect.objectContaining({
+      code: "INTERFACE_REVIEW_RECORD_ORPHANED", severity: "warning", chunk,
+    }));
+    const unchangedStatus = expectOk(evaluateInterfaceReview({ context: unchanged, existing: records }), "evaluate unchanged scoped records").status;
+    expect(unchangedStatus).toMatchObject({ state: "valid", required_targets: [CHILD_CONSUMER], valid_targets: [CHILD_CONSUMER] });
+    expect(unchangedStatus.issues).toEqual(omittedRecordWarnings);
+    const changedType = makeSharedTypeReviewSnapshot(defaultProject(), "new");
+    const current = selectContext(changedType, [CHILD_CONSUMER], records);
+    expect(current.targets).toEqual(buildContext(changedType).targets.filter((target) => target.target_chunk === CHILD_CONSUMER));
+    expect(current.targets[0]!.source_fingerprint).not.toBe(unchanged.targets[0]!.source_fingerprint);
+    expect(current.sources.find((source) => source.chunk_id === SHARED_TYPE)!.content).toContain('mode?: "safe"');
+    const changedStatus = expectOk(evaluateInterfaceReview({ context: current, existing: records }), "evaluate changed scoped type").status;
+    expect(changedStatus).toMatchObject({ state: "stale", required_targets: [CHILD_CONSUMER], valid_targets: [] });
+    expect(changedStatus.issues).toEqual([
+      ...omittedRecordWarnings,
+      expect.objectContaining({ code: "INTERFACE_REVIEW_RECORD_STALE", severity: "block", chunk: CHILD_CONSUMER }),
+    ]);
+
+    const original = makeReviewSnapshot();
+    const originalTarget = selectContext(original, [CONSUMER]).targets[0]!;
+    const rewired = makeReviewSnapshot(defaultProject(), "old", false, "depends-on");
+    expect(rewired.documents).toEqual(original.documents);
+    expect(rewired.interfaceExports).toEqual(original.interfaceExports);
+    expect(rewired.edges).not.toEqual(original.edges);
+    expect(rewired.dependencyUses).toEqual([{
+      consumer: PROVIDER, provider: CONSUMER, symbols: ["consumerCall"],
+      boundaryConsumer: PROVIDER, boundaryProvider: CONSUMER,
+    }]);
+    for (const changed of [
+      makeReviewSnapshot(defaultProject(), "new"),
+      makeReviewSnapshot(defaultProject(), "old", false, "provider-api"),
+      makeReviewSnapshot(defaultProject(), "old", false, "requirement"),
+      rewired,
+    ]) {
+      const full = buildContext(changed);
+      const selected = selectContext(changed, [CONSUMER]);
+      expect(selected.targets).toEqual(full.targets.filter((target) => target.target_chunk === CONSUMER));
+      expect(selected.targets[0]!.source_fingerprint).not.toBe(originalTarget.source_fingerprint);
+      for (const source of selected.sources) {
+        expect(source).toEqual(full.sources.find((candidate) => candidate.source_id === source.source_id));
+      }
+    }
+  });
+
+  it("does not recreate a target whose interface exited and rejects a removed current target", () => {
+    const before = makeReviewSnapshot();
+    const records = recordsFromSubmission(makeSubmission(buildContext(before)));
+    const document = before.documents.find((candidate) => candidate.file === FSD_FILE)!;
+    const exited = replaceFixtureDocument(before, FSD_FILE, document.content.replace(
+      /export function consumerCall[^\n]*\n\/\/ State confirmation[^\n]*\n/u, "",
+    ));
+    const selected = selectContext(exited, [CONSUMER], records);
+    expect(selected.targets).toEqual([]);
+    expect(buildContext(exited, records).targets.map((target) => target.target_chunk)).toEqual([PROVIDER]);
+    expect(selectContext(exited, [EMPTY_INTERFACE]).targets).toEqual([]);
+
+    const removed = rehashSnapshot({
+      ...replaceFixtureDocument(before, FSD_FILE, document.content.replace(
+        before.chunks.find((chunk) => chunk.id === CONSUMER)!.content, "",
+      )),
+      edges: before.edges.filter((edge) => edge.src !== CONSUMER && edge.dst !== CONSUMER),
+      dependencyUses: [],
+    });
+    expect(buildContext(removed, records).targets.map((target) => target.target_chunk)).toEqual([PROVIDER]);
+    const failed = expectFailure(buildInterfaceReviewContext({ snapshot: removed, existing: records, targetChunks: [CONSUMER] }), "USAGE_ERROR");
+    expect(failed.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: "input.targetChunks[0]" }),
+    ]));
+  });
+
+  it("requires all full-mode targets after a selected review and still rejects missing, stale, and blocked evidence", () => {
+    const snapshot = makeSharedTypeReviewSnapshot();
+    const full = buildContext(snapshot);
+    const selected = selectContext(snapshot, [CHILD_CONSUMER]);
+    const submission = makeSubmission(selected);
+    expectFailure(evaluateInterfaceReview({ context: full, existing: [], submission }), "INTERFACE_REVIEW_STALE");
+    const incomplete = clone(submission);
+    incomplete.requestFingerprint = full.request_fingerprint;
+    const missing = expectFailure(evaluateInterfaceReview({ context: full, existing: [], submission: incomplete }), "INTERFACE_REVIEW_INVALID");
+    expect(missing.details?.issues).toEqual([CONSUMER, PROVIDER].map((chunk) => expect.objectContaining({
+      code: "INTERFACE_REVIEW_TARGET_MISSING", chunk,
+    })));
+    const partialRecords = recordsFromSubmission(submission);
+    expect(expectOk(evaluateInterfaceReview({ context: full, existing: partialRecords }), "evaluate partial records in full mode").status)
+      .toMatchObject({ state: "pending", valid_targets: [CHILD_CONSUMER], required_targets: [CHILD_CONSUMER, CONSUMER, PROVIDER] });
+
+    const blocked = makeSubmission(selected);
+    blocked.items[0]!.checks[0]!.verdict = "blocked";
+    blocked.items[0]!.checks[0]!.rationale = "The selected child contract does not identify the required initialization order.";
+    const failed = expectFailure(evaluateInterfaceReview({ context: selected, existing: [], submission: blocked }), "INTERFACE_REVIEW_BLOCKED");
+    expect(failed.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "INTERFACE_REVIEW_CONCLUSION_BLOCKED", chunk: CHILD_CONSUMER }),
+    ]));
+    const blockedFull = makeSubmission(full);
+    findItem(blockedFull, CHILD_CONSUMER).checks[0] = clone(blocked.items[0]!.checks[0]!);
+    expectFailure(evaluateInterfaceReview({ context: full, existing: [], submission: blockedFull }), "INTERFACE_REVIEW_BLOCKED");
   });
 });
 

@@ -1099,16 +1099,38 @@ function makeStatus(
 export function buildInterfaceReviewContext(input: {
   snapshot: Specs.Snapshot;
   existing: InterfaceReviewRecord[];
+  targetChunks?: Protocol.ChunkId[];
 }): ReviewResult<InterfaceReviewContext> {
-  const object = ownRecord(input, ["snapshot", "existing"], [], "input", "USAGE_ERROR");
+  const object = ownRecord(input, ["snapshot", "existing"], ["targetChunks"], "input", "USAGE_ERROR");
   if (!object.ok) return object;
   const snapshot = validateSnapshot(object.data.snapshot);
   if (!snapshot.ok) return snapshot;
   const existing = parseRecords(object.data.existing, "input.existing", "INTERFACE_REVIEW_INVALID");
   if (!existing.ok) return existing;
 
+  let selectedTargets: Set<Protocol.ChunkId> | undefined;
+  let selectedFiles: Set<Protocol.SpecFile> | undefined;
+  if (object.data.targetChunks !== undefined) {
+    const selected = denseArray(object.data.targetChunks, "input.targetChunks", "USAGE_ERROR");
+    if (!selected.ok) return selected;
+    selectedTargets = new Set();
+    selectedFiles = new Set();
+    const chunks = new Map(snapshot.data.chunks.map((chunk) => [chunk.id, chunk] as const));
+    for (let index = 0; index < selected.data.length; index += 1) {
+      const id = selected.data[index];
+      const chunk = typeof id === "string" ? chunks.get(id) : undefined;
+      if (chunk === undefined || chunk.layer !== "fsd" || selectedTargets.has(chunk.id)) {
+        return failure("USAGE_ERROR", "input.targetChunks must contain unique current FSD chunk IDs.", [
+          issue("USAGE_ERROR", "input.targetChunks must contain unique current FSD chunk IDs.", `input.targetChunks[${index}]`),
+        ]);
+      }
+      selectedTargets.add(chunk.id);
+      selectedFiles.add(chunk.file);
+    }
+  }
+
   const fsdChunks = snapshot.data.chunks
-    .filter((chunk) => chunk.layer === "fsd")
+    .filter((chunk) => chunk.layer === "fsd" && (selectedFiles === undefined || selectedFiles.has(chunk.file)))
     .sort((left, right) => compareText(left.id, right.id));
   const interfaces = new Map<Protocol.ChunkId, Specs.InterfaceText>();
   const nonEmptyFiles = new Set<Protocol.SpecFile>();
@@ -1127,30 +1149,39 @@ export function buildInterfaceReviewContext(input: {
     if (projected.data.state === "present") nonEmptyFiles.add(chunk.file);
   }
 
-  for (const edge of snapshot.data.edges) {
-    if (edge.rel !== "depends_on") continue;
-    const provider = interfaces.get(edge.dst);
-    if (provider === undefined || provider.state !== "present") {
-      return failure("INTERFACE_MISSING", `Dependency provider ${edge.dst} has no consumable public interface.`, [
-        issue("INTERFACE_MISSING", `Dependency provider ${edge.dst} has no consumable public interface.`, "snapshot.edges", edge.dst),
-      ]);
+  const checkInterfaces = (required?: ReadonlySet<Protocol.ChunkId>): ReviewResult<null> => {
+    for (const edge of snapshot.data.edges) {
+      if (edge.rel !== "depends_on" || (required !== undefined && !required.has(edge.src))) continue;
+      const provider = interfaces.get(edge.dst);
+      if (provider === undefined || provider.state !== "present") {
+        return failure("INTERFACE_MISSING", `Dependency provider ${edge.dst} has no consumable public interface.`, [
+          issue("INTERFACE_MISSING", `Dependency provider ${edge.dst} has no consumable public interface.`, "snapshot.edges", edge.dst),
+        ]);
+      }
     }
-  }
-  for (const use of snapshot.data.dependencyUses) {
-    const provider = interfaces.get(use.boundaryProvider);
-    if (provider === undefined || provider.state !== "present") {
-      return failure("DEPENDENCY_INVALID", `Dependency use provider ${use.boundaryProvider} has no consumable public interface.`, [
-        issue("DEPENDENCY_INVALID", `Dependency use provider ${use.boundaryProvider} has no consumable public interface.`, "snapshot.dependencyUses", use.boundaryProvider),
-      ]);
+    for (const use of snapshot.data.dependencyUses) {
+      if (required !== undefined && !required.has(use.boundaryConsumer) && !required.has(use.consumer)) continue;
+      const provider = interfaces.get(use.boundaryProvider);
+      if (provider === undefined || provider.state !== "present") {
+        return failure("DEPENDENCY_INVALID", `Dependency use provider ${use.boundaryProvider} has no consumable public interface.`, [
+          issue("DEPENDENCY_INVALID", `Dependency use provider ${use.boundaryProvider} has no consumable public interface.`, "snapshot.dependencyUses", use.boundaryProvider),
+        ]);
+      }
     }
-  }
-  for (const exported of snapshot.data.interfaceExports) {
-    const boundary = interfaces.get(exported.boundary);
-    if (boundary === undefined || boundary.state !== "present") {
-      return failure("INTERFACE_MISSING", `Export boundary ${exported.boundary} has no consumable public interface.`, [
-        issue("INTERFACE_MISSING", `Export boundary ${exported.boundary} has no consumable public interface.`, "snapshot.interfaceExports", exported.boundary),
-      ]);
+    for (const exported of snapshot.data.interfaceExports) {
+      if (required !== undefined && !required.has(exported.boundary)) continue;
+      const boundary = interfaces.get(exported.boundary);
+      if (boundary === undefined || boundary.state !== "present") {
+        return failure("INTERFACE_MISSING", `Export boundary ${exported.boundary} has no consumable public interface.`, [
+          issue("INTERFACE_MISSING", `Export boundary ${exported.boundary} has no consumable public interface.`, "snapshot.interfaceExports", exported.boundary),
+        ]);
+      }
     }
+    return success(null);
+  };
+  if (selectedTargets === undefined) {
+    const checked = checkInterfaces();
+    if (!checked.ok) return checked;
   }
 
   const sourcesById = new Map<string, InterfaceReviewSource>();
@@ -1158,6 +1189,13 @@ export function buildInterfaceReviewContext(input: {
     reviewSourceFingerprint: Protocol.Sha256;
   }>();
   let sourceResolver: ReturnType<typeof createSourceResolver> | undefined;
+  const requiredChunks = new Set(fsdChunks.map((chunk) => chunk.id));
+  if (selectedTargets !== undefined) {
+    // Validate the complete snapshot index even for an explicitly empty selection,
+    // while leaving source parsing to the selected files and their actual closure.
+    sourceResolver = createSourceResolver({ current: snapshot.data });
+    if (!sourceResolver.ok) return sourceResolver;
+  }
   for (const file of [...nonEmptyFiles].sort(compareText)) {
     sourceResolver ??= createSourceResolver({ current: snapshot.data });
     if (!sourceResolver.ok) return sourceResolver;
@@ -1173,6 +1211,10 @@ export function buildInterfaceReviewContext(input: {
     });
     for (const item of resolved.data.items) {
       if (item.view !== "current") continue;
+      if (selectedTargets !== undefined) {
+        requiredChunks.add(item.source.chunk);
+        for (const source of item.coveredChunks) requiredChunks.add(source.chunk);
+      }
       const source: InterfaceReviewSource = {
         source_id: item.key,
         chunk_id: item.source.chunk,
@@ -1189,9 +1231,27 @@ export function buildInterfaceReviewContext(input: {
       sourcesById.set(source.source_id, source);
     }
   }
+  if (selectedTargets !== undefined) {
+    for (const chunk of snapshot.data.chunks) {
+      if (chunk.layer !== "fsd" || !requiredChunks.has(chunk.id) || interfaces.has(chunk.id)) continue;
+      chunkReader ??= createChunkReader({ snapshot: snapshot.data });
+      if (!chunkReader.ok) return chunkReader;
+      const projected = chunkReader.data.read(chunk.id, "public-interface");
+      if (!projected.ok) return projected;
+      if (projected.data.state === "missing") {
+        return failure("INTERFACE_MISSING", `FSD chunk ${chunk.id} has no public-interface section.`, [
+          issue("INTERFACE_MISSING", `FSD chunk ${chunk.id} has no public-interface section.`, "public-interface", chunk.id),
+        ]);
+      }
+      interfaces.set(chunk.id, projected.data);
+    }
+    const checked = checkInterfaces(requiredChunks);
+    if (!checked.ok) return checked;
+  }
 
   const targets: InterfaceReviewTarget[] = [];
   for (const chunk of fsdChunks) {
+    if (selectedTargets !== undefined && !selectedTargets.has(chunk.id)) continue;
     const projected = interfaces.get(chunk.id);
     if (projected?.state !== "present") continue;
     const bundle = bundleByFile.get(chunk.file);
