@@ -10,8 +10,8 @@ import { parse, stringify } from "yaml";
 import { createCoreApi } from "../src/index.js";
 import type { ApiResult, CoreApi } from "../src/index.js";
 import { resolveProjectRoot } from "../src/foundation/root.js";
-import { listVersions } from "../src/api/read-models.js";
-import { combinedView } from "../src/specgraph/graph-model.js";
+import { listVersions, projectContext } from "../src/api/read-models.js";
+import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import { normalizeTargetFile } from "../src/new-model/validator.js";
 
 // Documentation is an independently governed artifact. Only temporary fixtures
@@ -425,22 +425,36 @@ describe("independently governed public documentation", () => {
     const before = metadataBytes(ROOT), root = resolveProjectRoot(ROOT);
     const active = listVersions(root).versions.filter((version) => !version.merged);
     expect(active.length).toBeLessThanOrEqual(1);
-    // Formal specifications use the installed 0.4.2 compatibility graph until
-    // their separate migration; target_file comes from the effective TDD body.
-    const view = combinedView(root, active[0]?.version);
-    const bindings = [...view.nodes.values()].filter((node) => node.type === "tdd" && node.target_file !== undefined).map((node) => {
-      const target: unknown = parse(node.target_file!);
-      expect(target, `${node.chunk_id} declares a string target_file`).toBeTypeOf("string");
-      if (typeof target !== "string") throw new Error(`Invalid target_file in ${node.chunk_id}`);
-      return { owner: node.chunk_id, target: normalizeTargetFile(target, "win32") };
+    const result = await readSpecSnapshot({
+      project: projectContext(root),
+      version: active[0] === undefined ? { kind: "baseline" } : { kind: "version", id: active[0].version },
     });
+    if (!result.ok) throw new Error(`${result.code}: ${result.error}`);
+    const snapshot = result.data;
     for (const file of DOCS) {
-      const owners = bindings.filter((binding) => binding.target === normalizeTargetFile(file, "win32"));
+      const owners = snapshot.artifacts.filter((binding) => {
+        let target = binding.target;
+        if (snapshot.profile === "legacy-v019") {
+          const parsed: unknown = parse(target);
+          expect(parsed, `${binding.owner} declares a string target_file`).toBeTypeOf("string");
+          if (typeof parsed !== "string") throw new Error(`Invalid target_file in ${binding.owner}`);
+          target = parsed;
+        }
+        return normalizeTargetFile(target, "win32") === normalizeTargetFile(file, "win32");
+      });
       expect(owners).toHaveLength(1);
-      expect(owners[0]!.owner).not.toContain(":");
-      const parents = view.edgesTo(owners[0]!.owner, "details");
+      const binding = owners[0]!, owner = snapshot.chunks.find((chunk) => chunk.id === binding.owner);
+      expect(owner).toBeDefined();
+      expect(owner!.layer).toBe("tdd");
+      expect(owner!.role).toBe("root");
+      expect(owner!.containingChunk).toBeNull();
+      expect(binding.owner).not.toContain(":");
+      expect(binding.tdd).toBe(owner!.file);
+      const parents = snapshot.edges.filter((edge) => edge.rel === "details" && edge.dst === binding.owner);
       expect(parents).toHaveLength(1);
-      expect(view.nodes.get(parents[0]!.src)?.type).toBe("fsd");
+      const parent = snapshot.chunks.find((chunk) => chunk.id === parents[0]!.src);
+      expect(parent).toBeDefined();
+      expect(parent!.layer).toBe("fsd");
     }
     expect(metadataBytes(ROOT)).toEqual(before);
   });
