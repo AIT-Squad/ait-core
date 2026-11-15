@@ -168,22 +168,8 @@ function canonicalProject(value: unknown): Protocol.Result<Protocol.ProjectConte
   return success(Object.freeze({ cwd, docsRoot, metaRoot }));
 }
 
-function freezeJson(value: JsonValue): JsonValue {
-  if (Array.isArray(value)) {
-    for (const item of value) freezeJson(item);
-    Object.freeze(value);
-    return value;
-  }
-  if (value !== null && typeof value === "object") {
-    for (const item of Object.values(value)) freezeJson(item);
-    return Object.freeze(value);
-  }
-  return value;
-}
-
 function readonlyRecord(value: Record<string, JsonValue>): Readonly<Record<string, JsonValue>> {
-  freezeJson(value);
-  return value;
+  return Object.freeze(value);
 }
 
 function compare(left: string, right: string): number {

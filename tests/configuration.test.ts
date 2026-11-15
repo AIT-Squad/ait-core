@@ -365,6 +365,62 @@ describe("unit_config_store", () => {
     expect(current.fingerprint).not.toBe(legacy.fingerprint);
   });
 
+  it.each(["legacy-v019", "spec-evolution/1"] as const)(
+    "v035_configuration_continuity keeps ordinary nested mutations local to one read (%s)",
+    async (profile) => {
+      const fixture = makeFixture();
+      const sharedBytes = Buffer.from(
+        "# shared CRLF\r\nordinary: { detail: { value: shared }, items: [one, two] }\r\nacceptance_command: shared-run\r\n",
+        "utf8",
+      );
+      const localBytes = Buffer.from(
+        "ordinary: { detail: { value: local }, items: [three, four] }\nacceptanceCommand: local-run\n",
+        "utf8",
+      );
+      writeBytes(fixture.sharedPath, sharedBytes);
+      writeBytes(fixture.localPath, localBytes);
+      dataOf(await replaceRepositoryFixture(fixture.project, {
+        hostUrl: path.join(fixture.root, "host.git"),
+        docsUrl: path.join(fixture.root, "docs.git"),
+      }));
+      const repositoriesPath = path.join(fixture.project.metaRoot, "repositories.yaml");
+      const repositoriesBytes = fs.readFileSync(repositoriesPath);
+      const snapshot = dataOf(await readConfiguration({ project: fixture.project, profile }));
+      const originalFingerprint = snapshot.fingerprint;
+
+      for (const [name, values] of [
+        ["shared", snapshot.shared.values],
+        ["local", snapshot.local.values],
+        ["effective", snapshot.effective],
+      ] as const) {
+        const ordinary = values.ordinary as { detail: { value: string }; items: string[] };
+        ordinary.detail.value = `${name}-changed`;
+        ordinary.items[0] = `${name}-assigned`;
+        ordinary.items.push(`${name}-appended`);
+        expect(ordinary.detail.value).toBe(`${name}-changed`);
+        expect(ordinary.items[0]).toBe(`${name}-assigned`);
+        expect(ordinary.items.at(-1)).toBe(`${name}-appended`);
+      }
+
+      const reread = dataOf(await readConfiguration({ project: fixture.project, profile }));
+      expect(reread.shared.values.ordinary).toEqual({
+        detail: { value: "shared" }, items: ["one", "two"],
+      });
+      expect(reread.local.values.ordinary).toEqual({
+        detail: { value: "local" }, items: ["three", "four"],
+      });
+      expect(reread.effective.ordinary).toEqual({
+        detail: { value: "local" }, items: ["three", "four"],
+      });
+      expect(reread.fingerprint).toBe(originalFingerprint);
+      expect(reread.shared.sha256).toBe(rawSha256(sharedBytes));
+      expect(reread.local.sha256).toBe(rawSha256(localBytes));
+      expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedBytes);
+      expect(fs.readFileSync(fixture.localPath)).toEqual(localBytes);
+      expect(fs.readFileSync(repositoriesPath)).toEqual(repositoriesBytes);
+    },
+  );
+
   it("merges ordinary keys, resolves the local command, and fingerprints exact source bytes", async () => {
     const fixture = makeFixture();
     const sharedBytes = Buffer.from(
@@ -954,23 +1010,63 @@ describe("module_configuration_configuration_tests", () => {
     });
   });
 
-  it("reads, proposes, commits a finite file set, and rereads one coherent snapshot", async () => {
+  it("v035_configuration_continuity reads, proposes, commits a finite file set, and rereads one coherent snapshot", async () => {
     const fixture = makeFixture();
     const sharedBytes = Buffer.from(
-      "acceptance_command: shared-run\nteamValue: shared\ngeneration_receipts: { enforcement: report }\n",
+      "acceptance_command: shared-run\nteamValue: shared\ngeneration_receipts: { enforcement: report }\nordinary: { detail: { value: shared }, items: [one, two] }\n",
       "utf8",
     );
     const localBytes = Buffer.from(
-      "acceptanceCommand: old-run\nmachineValue: old\nunknown: { preserve: true }\n",
+      "acceptanceCommand: old-run\nmachineValue: old\nunknown: { preserve: true }\nordinary: { detail: { value: local }, items: [three, four] }\n",
       "utf8",
     );
     writeBytes(fixture.sharedPath, sharedBytes);
     writeBytes(fixture.localPath, localBytes);
+    dataOf(await replaceRepositoryFixture(fixture.project, {
+      hostUrl: path.join(fixture.root, "host.git"),
+      docsUrl: path.join(fixture.root, "docs.git"),
+    }));
+    const repositoriesPath = path.join(fixture.project.metaRoot, "repositories.yaml");
+    const repositoriesBytes = fs.readFileSync(repositoriesPath);
     const originalRoot = treeSnapshot(fixture.root);
+
+    const returnedSnapshot = dataOf(
+      await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
+    );
+    const originalFingerprint = returnedSnapshot.fingerprint;
+    for (const [name, values] of [
+      ["shared", returnedSnapshot.shared.values],
+      ["local", returnedSnapshot.local.values],
+      ["effective", returnedSnapshot.effective],
+    ] as const) {
+      const ordinary = values.ordinary as { detail: { value: string }; items: string[] };
+      ordinary.detail.value = `${name}-changed`;
+      ordinary.items[0] = `${name}-assigned`;
+      ordinary.items.push(`${name}-appended`);
+      expect(ordinary.detail.value).toBe(`${name}-changed`);
+      expect(ordinary.items[0]).toBe(`${name}-assigned`);
+      expect(ordinary.items.at(-1)).toBe(`${name}-appended`);
+    }
 
     const snapshot = dataOf(
       await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
     );
+    expect(snapshot.shared.values.ordinary).toEqual({
+      detail: { value: "shared" }, items: ["one", "two"],
+    });
+    expect(snapshot.local.values.ordinary).toEqual({
+      detail: { value: "local" }, items: ["three", "four"],
+    });
+    expect(snapshot.effective.ordinary).toEqual({
+      detail: { value: "local" }, items: ["three", "four"],
+    });
+    expect(snapshot.fingerprint).toBe(originalFingerprint);
+    expect(snapshot.shared.sha256).toBe(rawSha256(sharedBytes));
+    expect(snapshot.local.sha256).toBe(rawSha256(localBytes));
+    expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedBytes);
+    expect(fs.readFileSync(fixture.localPath)).toEqual(localBytes);
+    expect(fs.readFileSync(repositoriesPath)).toEqual(repositoriesBytes);
+    expect(treeSnapshot(fixture.root)).toEqual(originalRoot);
     failureOf(
       proposeLocalConfiguration({
         snapshot,
@@ -1003,6 +1099,7 @@ describe("module_configuration_configuration_tests", () => {
     expect(result.changed).toEqual([path.resolve(fixture.localPath)]);
     expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedBytes);
     expect(fs.readFileSync(fixture.localPath)).toEqual(Buffer.from(onlyWrite(validProposal).bytes));
+    expect(fs.readFileSync(repositoriesPath)).toEqual(repositoriesBytes);
 
     const reread = dataOf(
       await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
@@ -1013,6 +1110,7 @@ describe("module_configuration_configuration_tests", () => {
     expect(reread.effective).toMatchObject({
       teamValue: "shared",
       unknown: { preserve: true },
+      ordinary: { detail: { value: "local" }, items: ["three", "four"] },
       wrapperPath: "C:/ait/wrapper.cmd",
     });
     expect(reread.strictCore).toBe(true);
