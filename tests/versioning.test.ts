@@ -6653,3 +6653,258 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
   });
 });
 
+
+describe("unit_generation_coordinator | unit_version_manager | module_versioning_versioning_tests | v037_reviewed_artifact_reuse", () => {
+  it("binds reviewed unchanged artifacts to the changed current requirement without copying historical TEST results", { timeout: 600_000 }, async () => {
+    await e3WithEnvironment(async () => {
+      const Generation = await import("../src/orchestration/generation-receipts.js");
+      const fixture = await e4OpenFixture();
+      const { project, root } = fixture;
+      const second = "v1.1";
+      const version = { kind: "version" as const, id: second };
+      const targets = [e4IMPL_ARTIFACT, e4TEST_ARTIFACT].sort();
+      const snapshot = async (id = second) => e4Data(await readMutationSnapshot({
+        project, version: { kind: "version", id },
+      }), "v037 actual " + id + " snapshot");
+      const currentFacts = async (id = second) => {
+        const capture = e4Data(await readLayerWorkingState({ project, version: id }), "v037 accepted " + id + " facts");
+        if (capture === null) throw new Error("v037 requires the real current layer source records");
+        return capture;
+      };
+      const reviewCurrent = async (layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"],
+        note?: string) => {
+        const current = await snapshot();
+        const document = current.semantic.documents.find((entry) => entry.file === scope.file);
+        if (document === undefined) throw new Error("v037 lost the actual discussion document " + scope.file);
+        const discussion = e4Data(await reviewLayer({ project, layer, scope, request: e3REQUEST }),
+          "v037 full current " + layer + " discussion");
+        const inputs = discussion.input.items.filter((item) => item.view === "current");
+        for (const range of document.chunks) {
+          const chunk = current.semantic.chunks.find((entry) => entry.id === range.id);
+          if (chunk === undefined) throw new Error("v037 lost an actual full-file chunk " + range.id);
+          expect(inputs.flatMap((item) => [item.source, ...item.coveredChunks]))
+            .toEqual(expect.arrayContaining([chunk.source]));
+          expect(inputs.some((item) => item.content.includes(chunk.content)), "v037 complete current " + chunk.id).toBe(true);
+        }
+        if (layer !== "prd") {
+          const requirement = current.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)!;
+          expect(inputs.flatMap((item) => [item.source, ...item.coveredChunks]))
+            .toEqual(expect.arrayContaining([requirement.source]));
+          expect(inputs.some((item) => item.content.includes(requirement.content))).toBe(true);
+        }
+        const changes: Specs.ChangeSet = { graph: e3EmptyGraph(),
+          decisions: document.chunks.map((range): Specs.Decision => {
+              const before = { file: document.file, documentSha256: document.sha256, range };
+              if (layer === "prd" && range.id === e3PRD_REQ && note !== undefined) {
+                const chunk = current.semantic.chunks.find((entry) => entry.id === range.id)!;
+                return { id: range.id, action: "modify", before, content: chunk.content + "\n" + note + "\n",
+                  reason: "修改已有需求的说明，保持原生成、实现和 TEST 设计所满足的行为。" };
+              }
+              return { id: range.id, action: "keep", before,
+                reason: "基于本轮完整实际来源明确保留原文件设计、唯一属主和全部 TEST 义务。" };
+            }),
+        };
+        e4Data(await applyLayerDecision({ project, layer, request: e3REQUEST,
+          contextToken: discussion.contextToken, changes }), "v037 actual " + layer + " decision");
+        return changes;
+      };
+      const plannedReuses = async (label: string) => {
+        const current = await snapshot();
+        const before = treeDigest(root.root, [".git"]);
+        const plan = e4Data(await Generation.planArtifactReuses({ snapshot: current.semantic,
+          mutationId: e3MutationId("v037-reuse-read"), recordedAt: new Date().toISOString() }), label);
+        expectSameDigest(before, treeDigest(root.root, [".git"]));
+        return plan;
+      };
+
+      await e4Design(fixture);
+      await e4Generate(fixture);
+      const aWrites = e4Data(await readGenerationRecords({ project,
+        version: { kind: "version", id: e3VERSION } }), "v037 A actual original writes");
+      expect(aWrites.receipts.filter((entry) => entry.active && entry.artifactAction === "write")).toHaveLength(2);
+      const originalFacts = await currentFacts(e3VERSION);
+      const artifacts = targets.map((target) => ({ target, bytes: fs.readFileSync(path.join(project.cwd, target)),
+        mode: fs.statSync(path.join(project.cwd, target)).mode & 0o7777 }));
+      const aDesign = await snapshot(e3VERSION);
+      e4Data(await reopenLayer({ project, layer: "tdd" }), "v037 A one real TDD reopen");
+      const reopenedFacts = await currentFacts(e3VERSION);
+      expect(reopenedFacts.state.acceptedFiles).toEqual(originalFacts.state.acceptedFiles);
+      expect(reopenedFacts.state.epochs.tdd).toBe(originalFacts.state.epochs.tdd + 1);
+      expect((await snapshot(e3VERSION)).semantic).toEqual(aDesign.semantic);
+      // Reconfirm the retained real decisions without replaying either TDD apply.
+      e4Data(await confirmLayer({ project, layer: "tdd" }), "v037 A current-round reuse confirmation");
+      expect((await currentFacts(e3VERSION)).state.acceptedFiles).toEqual(originalFacts.state.acceptedFiles);
+      const aRecords = e4Data(await readGenerationRecords({ project,
+        version: { kind: "version", id: e3VERSION } }), "v037 A reopened original results");
+      expect(aRecords.check.passed, JSON.stringify(aRecords.check.issues)).toBe(true);
+      expect(aRecords.reuses.filter((entry) => entry.active).map((entry) => entry.target).sort()).toEqual(targets);
+      for (const reuse of aRecords.reuses.filter((entry) => entry.active)) {
+        const receipt = aWrites.receipts.find((entry) => entry.target === reuse.target && entry.artifactAction === "write")!;
+        const original = aWrites.ledger.records.find((entry) => entry.id === receipt.id)!;
+        expect(reuse.source).toEqual({ version: e3VERSION, tdd: receipt.tdd, target: receipt.target,
+          designFingerprint: original.manifest.fingerprint, artifactFingerprint: reuse.artifactSha256 });
+        expect(aRecords.receipts.find((entry) => entry.id === receipt.id)).toEqual({ ...receipt, active: false });
+      }
+      const aPlan = await e4Configure(fixture);
+      const aOutcome = await e4Run(fixture, aPlan);
+      expect(aOutcome.passed, JSON.stringify(aOutcome.issues)).toBe(true);
+      expect(aOutcome.evidence).toHaveLength(3);
+      const aLogs = aOutcome.evidence.map((entry) => {
+        expect(entry.status).toBe("passed");
+        if (entry.logRef === null) throw new Error("v037 A TEST lacks its real process log");
+        return { path: entry.logRef, bytes: fs.readFileSync(entry.logRef) };
+      });
+      const eventFile = path.join(project.cwd, "e4-process-events.jsonl");
+      const aEvents = fs.readFileSync(eventFile);
+      const aConfirmation = await e4Confirm(fixture, "v037 real A confirmation");
+      expect(aConfirmation.acceptance).toMatchObject({ ran: false, passed: true });
+      expect(fs.readFileSync(eventFile)).toEqual(aEvents);
+      e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
+        confirmationToken: aConfirmation.confirmationToken }), "v037 actual A merge");
+      const aMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
+      const aHistory = fs.readFileSync(path.join(project.metaRoot, "spec-history", e3VERSION + ".json"));
+      const aDocuments = treeDigest(path.join(root.root, "versions", e3VERSION));
+      const aLedger = treeDigest(path.join(project.metaRoot, "evidence", e3VERSION));
+      const aRequirement = aDesign.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)!;
+      const assertHistory = async () => {
+        expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(aMetadata);
+        expect(fs.readFileSync(path.join(project.metaRoot, "spec-history", e3VERSION + ".json"))).toEqual(aHistory);
+        expectSameDigest(aDocuments, treeDigest(path.join(root.root, "versions", e3VERSION)));
+        expectSameDigest(aLedger, treeDigest(path.join(project.metaRoot, "evidence", e3VERSION)));
+        const historical = e4Data(await readGenerationRecords({ project,
+          version: { kind: "version", id: e3VERSION }, mode: "historical" }), "v037 original A evidence remains readable");
+        expect(historical.ledger).toEqual(aRecords.ledger);
+        expect(historical.receipts).toEqual(aRecords.receipts);
+        expect(historical.reuses).toEqual(aRecords.reuses);
+        for (const log of aLogs) expect(fs.readFileSync(log.path)).toEqual(log.bytes);
+      };
+      const assertArtifacts = () => {
+        for (const fact of artifacts) {
+          expect(fs.readFileSync(path.join(project.cwd, fact.target))).toEqual(fact.bytes);
+          expect(fs.statSync(path.join(project.cwd, fact.target)).mode & 0o7777).toBe(fact.mode);
+        }
+      };
+
+      expect(e4Data(await openVersion({ project, version: second }), "v037 actual B open").basedOn).toBe(e3VERSION);
+      await reviewCurrent("prd", { kind: "prd", file: e3PRD_FILE },
+        "2. WHEN 已有设计仍满足本轮明确保留的生成需求 THEN 系统 SHALL 维持原有实现行为并重新核验本轮来源。");
+      e4Data(await confirmLayer({ project, layer: "prd" }), "v037 B changed existing PRD confirm");
+      const changedPrd = await snapshot();
+      expect(changedPrd.semantic.chunks.filter((entry) => entry.layer === "prd").map((entry) => entry.id))
+        .toEqual(aDesign.semantic.chunks.filter((entry) => entry.layer === "prd").map((entry) => entry.id));
+      const requirement = changedPrd.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)!;
+      expect(requirement.source.sha256).not.toBe(aRequirement.source.sha256);
+      expect((await plannedReuses("v037 no accepted B downstream decision")).records).toEqual([]);
+      await reviewCurrent("fsd", { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT });
+      await e4SiblingConfirmFsd(fixture, second);
+      await reviewCurrent("tdd", { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST });
+      const partialFacts = await currentFacts();
+      expect(partialFacts.state.acceptedFiles.some((entry) => entry.file === e3IMPL_FILE)).toBe(false);
+      // The other file's complete keep cannot replace this file's missing current decision.
+      expect((await plannedReuses("v037 missing current implementation keep")).records
+        .some((entry) => entry.target === e4IMPL_ARTIFACT)).toBe(false);
+      await reviewCurrent("tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP });
+      const kept = await snapshot();
+      const accepted = await currentFacts();
+      for (const file of [e3TEST_FILE, e3IMPL_FILE]) {
+        const fact = accepted.state.acceptedFiles.find((entry) => entry.file === file && entry.layer === "tdd")!;
+        const batch = kept.history!.batches.find((entry) => entry.id === fact.batchId)!;
+        const document = kept.semantic.documents.find((entry) => entry.file === file)!;
+        expect(batch.changes.decisions.map((entry) => ({ id: entry.id, action: entry.action })))
+          .toEqual(document.chunks.map((range) => ({ id: range.id, action: "keep" })));
+        const source = e4Data(await readLayerSource({ project, version: second, source: fact.source }),
+          "v037 actual accepted current PRD source");
+        expect(source.chunks.find((entry) => entry.id === e3PRD_REQ)?.source.sha256).toBe(requirement.source.sha256);
+        expect(source.documents.find((entry) => entry.file === file)).toEqual(document);
+      }
+      const implementationFile = path.join(project.cwd, e4IMPL_ARTIFACT);
+      const implementationBytes = fs.readFileSync(implementationFile);
+      try {
+        fs.writeFileSync(implementationFile, e4Implementation.replace("exports.value = 42", "exports.value = 41"));
+        expect((await plannedReuses("v037 actual changed target cannot reuse")).records
+          .some((entry) => entry.target === e4IMPL_ARTIFACT)).toBe(false);
+        expect(e4Data(await readGenerationRecords({ project, version }), "v037 no invented current receipt").receipts).toEqual([]);
+      } finally {
+        fs.writeFileSync(implementationFile, implementationBytes);
+      }
+      assertArtifacts();
+      expect((await plannedReuses("v037 complete B keeps with exact original bytes")).records
+        .map((entry) => entry.target).sort()).toEqual(targets);
+      const historyBeforeConfirm = fs.readFileSync(path.join(project.metaRoot, "spec-history", second + ".json"));
+      expect(e4Data(await confirmLayer({ project, layer: "tdd" }), "v037 real B reviewed reuse confirm").phase).toBe("tdd-confirm");
+      const bSnapshot = await snapshot();
+      expect(bSnapshot.semantic).toEqual(kept.semantic);
+      expect(bSnapshot.history).toEqual(kept.history);
+      expect(fs.readFileSync(path.join(project.metaRoot, "spec-history", second + ".json"))).toEqual(historyBeforeConfirm);
+      expect(bSnapshot.semantic.artifacts).toEqual(aDesign.semantic.artifacts);
+      const bRecords = e4Data(await readGenerationRecords({ project, version }), "v037 B current-source reuse");
+      expect(bRecords.check.passed, JSON.stringify(bRecords.check.issues)).toBe(true);
+      expect(bRecords.receipts).toEqual([]);
+      expect(bRecords.deliveries).toEqual([]);
+      expect(bRecords.reuses.filter((entry) => entry.active).map((entry) => entry.target).sort()).toEqual(targets);
+      for (const reuse of bRecords.reuses) {
+        const original = aRecords.reuses.find((entry) => entry.active && entry.target === reuse.target)!;
+        const evidence = bRecords.ledger.records.find((entry) => entry.id === reuse.id)!;
+        expect(reuse).toMatchObject({ version: second, active: true, tdd: original.tdd, target: original.target,
+          artifactSha256: original.artifactSha256, beforeSha256: original.artifactSha256,
+          source: { version: e3VERSION, tdd: original.tdd, target: original.target,
+            designFingerprint: original.designFingerprint, artifactFingerprint: original.artifactSha256 } });
+        expect(reuse.id).not.toBe(original.id);
+        expect(reuse.designFingerprint).toBe(evidence.manifest.fingerprint);
+        expect(reuse.designFingerprint).not.toBe(original.designFingerprint);
+        expect(evidence.manifest.sources).toEqual(expect.arrayContaining([expect.objectContaining({
+          kind: "chunk", id: e3PRD_REQ, view: "current", version, sha256: requirement.source.sha256,
+        })]));
+      }
+      expect(e4Data(await Generation.verifyGeneration({ project, version,
+        snapshot: bSnapshot.semantic, changedFiles: [] }), "v037 real generation verification").passed).toBe(true);
+      assertArtifacts();
+      await assertHistory();
+      const bUnrun = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "v037 B has no copied TEST result");
+      expect(bUnrun.evidence).toEqual([]);
+      expect(bUnrun.check.passed).toBe(false);
+      expect(fs.readFileSync(eventFile)).toEqual(aEvents);
+      const bPlan = await e4Configure(fixture, {}, e4IMPL_ARTIFACT, second);
+      expect(bPlan.reusableEvidenceIds).toEqual([]);
+      const bOutcome = e4Data(await E4Acceptance.executeAcceptance({ project, plan: bPlan, purpose: "version.confirm" }),
+        "v037 B actual required TEST processes");
+      expect(bOutcome).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      expect(bOutcome.evidence).toHaveLength(aOutcome.evidence.length);
+      for (const result of bOutcome.evidence) {
+        expect(aOutcome.evidence.some((entry) => entry.id === result.id)).toBe(false);
+        expect(result.sourceFingerprint).not.toBe(aOutcome.evidence.find((entry) => entry.runId === result.runId)!.sourceFingerprint);
+        if (result.logRef === null) throw new Error("v037 B TEST lacks its own actual process log");
+        expect(fs.readFileSync(result.logRef, "utf8")).toContain("run=" + result.runId + " independent assertions completed");
+      }
+      const bEvents = fs.readFileSync(eventFile, "utf8").trim().split("\n")
+        .map((line) => JSON.parse(line) as { runId: string; nonce: string; pid: number });
+      expect(bEvents).toHaveLength(aPlan.runs.length + bPlan.runs.length);
+      expect(new Set(bEvents.map((entry) => entry.nonce)).size).toBe(bEvents.length);
+      expect(bEvents.every((entry) => entry.pid !== process.pid)).toBe(true);
+
+      const acceptedBeforeChange = (await currentFacts()).state.acceptedFiles.filter((entry) => entry.layer === "tdd");
+      e4Data(await reopenLayer({ project, layer: "prd" }), "v037 lawful upstream rework after accepted keeps");
+      await reviewCurrent("prd", { kind: "prd", file: e3PRD_FILE },
+        "3. WHEN 本轮需求来源再次变化 THEN 系统 SHALL 重新讨论受影响的详细设计，不能沿用前次保留决定。");
+      e4Data(await confirmLayer({ project, layer: "prd" }), "v037 changed-again PRD confirmation");
+      await reviewCurrent("fsd", { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT });
+      await e4SiblingConfirmFsd(fixture, second);
+      const staleSource = await snapshot();
+      expect(staleSource.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)?.source.sha256)
+        .not.toBe(requirement.source.sha256);
+      expect((await currentFacts()).state.acceptedFiles.filter((entry) => entry.layer === "tdd")).toEqual(acceptedBeforeChange);
+      expect((await plannedReuses("v037 old accepted keep cannot authorize a changed current source")).records).toEqual([]);
+      const staleRecords = e4Data(await readGenerationRecords({ project, version }), "v037 old B reuse is historical after upstream rework");
+      expect(staleRecords.reuses.filter((entry) => entry.active)).toEqual([]);
+      for (const reuse of bRecords.reuses) expect(staleRecords.reuses.find((entry) => entry.id === reuse.id))
+        .toEqual({ ...reuse, active: false });
+      expect(staleRecords.receipts).toEqual([]);
+      const refused = e4Data(await Generation.verifyGeneration({ project, version,
+        snapshot: staleSource.semantic, changedFiles: [] }), "v037 changed-again source still needs current delivery or keep");
+      expect(refused.passed).toBe(false);
+      expect(refused.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: "GENERATION_INVALID" })]));
+      assertArtifacts();
+      await assertHistory();
+    });
+  });
+});

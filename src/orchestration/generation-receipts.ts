@@ -24,7 +24,7 @@ import {
   type VersionMeta,
   type Specs,
 } from "../doc-model/schemas.js";
-import { ChunkParseError, parseText } from "../doc-model/chunk-parser.js";
+import { ChunkParseError, createChunkReader, parseText } from "../doc-model/chunk-parser.js";
 import {
   resolveRetiringSourceProfile,
   resolveSources,
@@ -58,7 +58,12 @@ import type * as Protocol from "../protocol/types.js";
 import * as Evidence from "../evidence/registry.js";
 import { specType } from "../specgraph/graph-model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
-import { readFinalAcceptanceSources, readLayerLifecycleState } from "../versioning/version-manager.js";
+import {
+  readFinalAcceptanceSources,
+  readLayerLifecycleState,
+  readLayerSource,
+  readLayerWorkingState,
+} from "../versioning/version-manager.js";
 import { applyFileSets } from "../transactions/mutations.js";
 
 export type GenerationErrorCode =
@@ -1690,14 +1695,35 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot):Protocol.A
   const source=historical.data.snapshot.semantic,base=lifecycle.data.state.base.semantic;
   const sourceRecords=await readDecodedGenerationLedger({project:snapshot.project,version:{kind:"version",id:basedOn}});if(!sourceRecords.ok)return sourceRecords;
   const result:ArtifactReuseCandidate[]=[...retained.data];
+  const round={instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd};
+  let working:Awaited<ReturnType<typeof readLayerWorkingState>>|undefined;
+  let latestBatches:Map<string,Specs.ChangeBatch>|undefined;
+  const acceptedSources=new Map<string,Specs.Snapshot>();
+  const fileDesign=(view:Specs.Snapshot,file:Protocol.SpecFile)=>{
+    const chunks=view.chunks.filter(chunk=>chunk.file===file),ids=new Set(chunks.map(chunk=>chunk.id));
+    return {chunks,documents:view.documents.filter(document=>document.file===file),
+      artifacts:view.artifacts.filter(entry=>entry.tdd===file),
+      details:view.edges.filter(edge=>edge.rel==="details" && ids.has(edge.dst)),
+      tests:view.testCoverage.filter(coverage=>ids.has(coverage.test))};
+  };
+  const fileFingerprint=(view:Specs.Snapshot,file:Protocol.SpecFile)=>
+    digest("ait-core:layer-file-design/1\0"+canonical(fileDesign(view,file)));
+  const sameFileDesign=(left:Specs.Snapshot,right:Specs.Snapshot,file:Protocol.SpecFile)=>{
+    const projection=(view:Specs.Snapshot)=>{
+      const design=fileDesign(view,file);
+      return {...design,chunks:design.chunks.map(chunk=>({...chunk,source:{...chunk.source,version:null}})),
+        documents:design.documents.map(document=>({...document,version:null}))};
+    };
+    return canonical(projection(left))===canonical(projection(right));
+  };
   for(const binding of [...snapshot.artifacts].sort((a,b)=>compare(a.target,b.target))) {
     if(result.some(candidate=>candidate.values.target===binding.target))continue;
     if(!normalBinding(snapshot,binding) || !normalBinding(base,binding) || !normalBinding(source,binding))continue;
     const context=generationSourceContext(snapshot,binding.tdd,binding.target);if(!context.ok)return context;
     const baseContext=generationSourceContext(base,binding.tdd,binding.target);if(!baseContext.ok)return baseContext;
     if(context.data.items.some(item=>item.view!=="current"))continue;
-    const manifest=await generationManifest({snapshot,context:context.data});if(!manifest.ok)return manifest;
-    const baseManifest=await generationManifest({snapshot:base,context:baseContext.data});if(!baseManifest.ok)return baseManifest;
+    const manifest=await generationManifest({snapshot,context:context.data,round});if(!manifest.ok)return manifest;
+    const baseManifest=await generationManifest({snapshot:base,context:baseContext.data,round});if(!baseManifest.ok)return baseManifest;
     const matches=sourceRecords.data.entries.filter(entry=>entry.active && (entry.payload.type==="reuse"
       ? entry.payload.reuse.tdd===binding.tdd && entry.payload.reuse.target===binding.target
       : entry.payload.type==="receipt" && entry.payload.receipt.artifactAction==="write" &&
@@ -1714,8 +1740,155 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot):Protocol.A
     }
     const artifactHash=payload.type==="reuse"?payload.reuse.artifactSha256:
       payload.receipt.artifactAction==="write"?payload.receipt.artifactSha256:null;
-    if(artifactHash===null || designProjection(manifest.data)!==designProjection(baseManifest.data) ||
-      designProjection(manifest.data)!==designProjection(original.record.manifest))continue;
+    if(artifactHash===null)continue;
+    const sameSources=designProjection(manifest.data)===designProjection(baseManifest.data) &&
+      designProjection(manifest.data)===designProjection(original.record.manifest);
+    if(!sameSources){
+      // A changed ancestor requires this round's actual complete keep decision.
+      if(designProjection(baseManifest.data)!==designProjection(original.record.manifest) ||
+        !sameFileDesign(snapshot,base,binding.tdd) || !sameFileDesign(snapshot,source,binding.tdd))continue;
+      working??=await readLayerWorkingState({project:snapshot.project,version:snapshot.version.id});
+      if(!working.ok)return working;
+      if(working.data===null)continue;
+      const state=working.data.state;
+      if(state.instanceId!==round.instanceId || state.epochs.tdd!==round.tddEpoch)
+        return resultFailure("SOURCE_INVALID","Accepted reuse belongs to another working round",{file:binding.tdd});
+      const chunks=snapshot.chunks.filter(chunk=>chunk.file===binding.tdd),ids=new Set(chunks.map(chunk=>chunk.id));
+      if(state.pending.some(issue=>issue.file===binding.tdd || issue.file===binding.target ||
+        issue.chunk!==undefined && ids.has(issue.chunk)))continue;
+      if(snapshot.continuation?.origins.some(origin=>origin.file===binding.tdd &&
+        !snapshot.continuation!.resolutions.some(resolution=>resolution.originId===origin.id)))continue;
+      const accepted=state.acceptedFiles.filter(entry=>entry.layer==="tdd" && entry.file===binding.tdd);
+      if(accepted.length!==1)continue;
+      const selected=accepted[0]!;
+      if(selected.designFingerprint!==fileFingerprint(snapshot,binding.tdd))continue;
+      if(latestBatches===undefined){
+        const current=await readMutationSnapshot({project:snapshot.project,version:snapshot.version});if(!current.ok)return current;
+        if(current.data.semantic.revision!==snapshot.revision)
+          return resultFailure("STALE_INPUT","Accepted reuse snapshot differs from the current working design",{file:binding.tdd});
+        latestBatches=new Map();
+        for(const batch of current.data.history?.batches ?? []){
+          if(batch.validation.stage!=="tdd")continue;
+          for(const decision of batch.changes.decisions){
+            if(decision.action!=="add")latestBatches.set(decision.before.file,batch);
+            if(decision.action==="add" || decision.action==="modify" && decision.placement!==undefined)
+              latestBatches.set(decision.placement!.file,batch);
+          }
+          for(const node of batch.changes.graph.nodes.set)if(node.layer==="tdd")latestBatches.set(node.file,batch);
+        }
+      }
+      const batch=latestBatches.get(binding.tdd),documents=snapshot.documents.filter(document=>document.file===binding.tdd);
+      const document=documents[0];
+      if(batch?.id!==selected.batchId || documents.length!==1 || document===undefined ||
+        document.chunks.length!==chunks.length || batch.changes.decisions.length!==chunks.length)continue;
+      const decisions=new Map(batch.changes.decisions.map(decision=>[decision.id,decision]));
+      if(decisions.size!==chunks.length || chunks.some(chunk=>{
+        const decision=decisions.get(chunk.id),ranges=document.chunks.filter(range=>range.id===chunk.id),range=ranges[0];
+        return decision?.action!=="keep" || ranges.length!==1 || range===undefined ||
+          chunk.source.sha256!==range.sha256 || digest(chunk.content)!==range.sha256 ||
+          canonical(decision.before)!==canonical({file:document.file,documentSha256:document.sha256,range});
+      }))continue;
+      const sourceKey=canonical(selected.source);
+      let acceptedSource=acceptedSources.get(sourceKey);
+      if(acceptedSource===undefined){
+        const read=await readLayerSource({project:snapshot.project,version:snapshot.version.id,source:selected.source});if(!read.ok)return read;
+        acceptedSource=read.data;acceptedSources.set(sourceKey,acceptedSource);
+      }
+      if(!normalBinding(acceptedSource,binding) || fileFingerprint(acceptedSource,binding.tdd)!==selected.designFingerprint ||
+        !sameFileDesign(snapshot,acceptedSource,binding.tdd))continue;
+      const acceptedSnapshot=acceptedSource;
+      const reader=createChunkReader({snapshot:acceptedSnapshot});if(!reader.ok)return reader;
+      const inheritedTestTdds=new Set<string>(),inheritedTestChunks=new Set<string>(),generationIds=new Set<string>();
+      for(const item of [...context.data.items,...baseContext.data.items]){
+        generationIds.add(item.source.chunk);for(const covered of item.coveredChunks)generationIds.add(covered.chunk);
+      }
+      const inheritedRelations=(view:Specs.Snapshot,selectedIds:Set<string>)=>({
+        edges:view.edges.filter(edge=>(selectedIds.has(edge.src) || selectedIds.has(edge.dst)) &&
+          generationIds.has(edge.src) && generationIds.has(edge.dst)),
+        tests:view.testCoverage.filter(entry=>selectedIds.has(entry.test) ||
+          [...entry.subjects,...entry.childTests,...entry.unitTargets].some(id=>selectedIds.has(id))),
+        exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].some(id=>selectedIds.has(id))),
+        uses:view.dependencyUses.filter(entry=>[entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].some(id=>selectedIds.has(id)))
+          .map(entry=>({...entry,symbols:[...entry.symbols].sort(compare)})),
+      });
+      for(const coverage of snapshot.testCoverage){
+        if(!snapshot.edges.some(edge=>edge.rel==="details" && edge.src===coverage.test && ids.has(edge.dst)) ||
+          !snapshot.chunks.some(chunk=>chunk.id===coverage.test && chunk.layer==="fsd" && chunk.role==="test"))continue;
+        const originalCoverage=base.testCoverage.filter(entry=>entry.test===coverage.test);
+        if(originalCoverage.length!==1 || canonical(originalCoverage[0])!==canonical(coverage))continue;
+        const seeds=[...coverage.subjects,...coverage.unitTargets,...coverage.childTests];
+        for(const childId of coverage.childTests){
+          const child=snapshot.chunks.find(chunk=>chunk.id===childId && chunk.layer==="fsd" && chunk.role==="test");
+          const roots=child===undefined?[]:snapshot.chunks.filter(chunk=>chunk.file===child.file && chunk.role==="root" && chunk.containingChunk===null);
+          if(roots.length===1)seeds.push(roots[0]!.id);
+        }
+        for(const id of seeds){
+          const subject=snapshot.chunks.find(chunk=>chunk.id===id),original=base.chunks.find(chunk=>chunk.id===id);
+          if(subject===undefined || original===undefined || canonical(subject)!==canonical(original))continue;
+          const subjectIds=subject.layer==="tdd"
+            ?new Set(snapshot.chunks.filter(chunk=>chunk.file===subject.file).map(chunk=>chunk.id)):new Set([id]);
+          if(canonical(inheritedRelations(snapshot,subjectIds))!==canonical(inheritedRelations(base,subjectIds)))continue;
+          inheritedTestChunks.add(id);
+          if(subject.layer==="tdd" && sameFileDesign(snapshot,base,subject.file))inheritedTestTdds.add(subject.file);
+        }
+      }
+      if(context.data.items.some(item=>{
+        if(item.roles.includes("test") && (item.projection==="document"
+          ?inheritedTestTdds.has(item.source.file) && !acceptedSnapshot.documents.some(document=>document.file===item.source.file)
+          :inheritedTestChunks.has(item.source.chunk) && !acceptedSnapshot.chunks.some(chunk=>chunk.id===item.source.chunk)) &&
+          baseContext.data.items.some(original=>original.view==="current" && original.roles.includes("test") &&
+            original.projection===item.projection && original.content===item.content && canonical(original.source)===canonical(item.source) &&
+            canonical(original.coveredChunks)===canonical(item.coveredChunks)))return false;
+        if(item.projection==="document"){
+          const documents=acceptedSnapshot.documents.filter(document=>document.file===item.source.file),document=documents[0];
+          const roots=acceptedSnapshot.chunks.filter(chunk=>chunk.file===item.source.file && chunk.role==="root" && chunk.containingChunk===null);
+          if(documents.length!==1 || document===undefined || roots.length!==1 || roots[0]!.id!==item.source.chunk ||
+            canonical({file:document.file,chunk:roots[0]!.id,version:document.version,sha256:document.sha256})!==canonical(item.source) ||
+            document.content!==item.content || document.chunks.length!==item.coveredChunks.length)return true;
+        } else if(item.projection==="public-interface"){
+          const read=reader.data.read(item.source.chunk,"public-interface");
+          if(!read.ok || read.data.state==="missing" || canonical(read.data.source)!==canonical(item.source) ||
+            read.data.content!==item.content)return true;
+        } else {
+          const read=reader.data.read(item.source.chunk,"full");
+          if(!read.ok || canonical(read.data.source)!==canonical(item.source) || read.data.content!==item.content)return true;
+        }
+        return item.coveredChunks.some(covered=>{
+          const read=reader.data.read(covered.chunk,"full");
+          return !read.ok || canonical(read.data.source)!==canonical(covered);
+        });
+      }))continue;
+      const acceptedIds=new Set(acceptedSource.chunks.map(chunk=>chunk.id)),relatedIds=new Set<string>();
+      for(const item of context.data.items){relatedIds.add(item.source.chunk);for(const covered of item.coveredChunks)relatedIds.add(covered.chunk);}
+      const coverageIds=new Set(acceptedSource.testCoverage.map(coverage=>coverage.test));
+      const relations=(view:Specs.Snapshot)=>({
+        edges:view.edges.filter(edge=>acceptedIds.has(edge.src) && acceptedIds.has(edge.dst) &&
+          (relatedIds.has(edge.src) || relatedIds.has(edge.dst))),
+        tests:view.testCoverage.filter(coverage=>(coverageIds.has(coverage.test) || ids.has(coverage.test)) &&
+          (relatedIds.has(coverage.test) || coverage.subjects.some(id=>relatedIds.has(id)) ||
+            coverage.childTests.some(id=>relatedIds.has(id)) || coverage.unitTargets.some(id=>relatedIds.has(id)))),
+        exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].every(id=>acceptedIds.has(id)) &&
+          [entry.boundary,entry.definition,entry.implementation].some(id=>relatedIds.has(id))),
+        uses:view.dependencyUses.filter(entry=>[entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].every(id=>acceptedIds.has(id)) &&
+          [entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].some(id=>relatedIds.has(id)))
+          .map(entry=>({...entry,symbols:[...entry.symbols].sort(compare)})),
+      });
+      if(canonical(relations(snapshot))!==canonical(relations(acceptedSource)))continue;
+      if(payload.type==="receipt"){
+        const parents=sourceRecords.data.entries.filter(entry=>entry.active && entry.payload.type==="delivery" &&
+          (entry.payload.delivery.tdd===binding.tdd || entry.payload.delivery.target===binding.target));
+        const parent=parents[0];
+        if(payload.receipt.artifactAction!=="write" || parents.length!==1 || parent?.payload.type!=="delivery" ||
+          parent.record.id!==payload.receipt.deliveryId || parent.payload.delivery.artifactAction!=="write" ||
+          parent.payload.delivery.beforeArtifactSha256===artifactHash || parent.payload.delivery.retirementSource!==undefined ||
+          canonical(payload.changedFiles)!==canonical([binding.target]) ||
+          payload.receipt.id!==stableId("grc",{deliveryId:payload.receipt.deliveryId,action:"write",targetSha256:artifactHash}))
+          return resultFailure("SOURCE_INVALID","Baseline keep reuse has no exact original changed-file delivery",{file:binding.tdd});
+      } else if(payload.reuse.beforeSha256!==artifactHash || sourceRecords.data.entries.some(entry=>entry.active &&
+        (entry.payload.type==="delivery" || entry.payload.type==="receipt") &&
+        (entry.payload.type==="delivery"?entry.payload.delivery.target:entry.payload.receipt.target)===binding.target))
+        return resultFailure("SOURCE_INVALID","Baseline keep reuse has no unique unchanged original result",{file:binding.tdd});
+    }
     const fact=await inspectRawArtifactFact(snapshot.project,binding.target);if(!fact.ok)return fact;
     if(fact.data.state!=="loaded" || fact.data.sha256!==artifactHash)continue;
     const sourceIdentity:ArtifactReuseSource={version:basedOn,tdd:binding.tdd,target:binding.target,
