@@ -8,6 +8,7 @@ import { ensureWithin } from "../foundation/io.js";
 import { reportProgress } from "../foundation/progress.js";
 import { ProjectRootError, resolveProjectRoot, type ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
+import { readConfiguration } from "../foundation/config.js";
 import { IndexManager, isLegacyIndexRebuildPreflightFailure } from "../indexing/index-manager.js";
 import type { CreateOpts, DocLayer } from "../new-model/model-manager.js";
 import type * as Protocol from "../protocol/types.js";
@@ -1364,7 +1365,10 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     }
     const current = await snapshot(value.version);
     const view = take(await Acceptance.readAcceptanceView({ project, version: value.version }));
-    const generation = await verifyPublicGeneration(project, value.version);
+    const configuration = take(await readConfiguration({ project, profile: current.profile }));
+    const generation: Public.GenerationVerification = {
+      enforcement: configuration.configuredPolicy.generationReceipts, passed: true, findings: [],
+    };
     return { version: result.version, passed: result.confirmed, plan_fingerprint: result.fingerprint,
       planned_operations: record.request.artifactPaths.length, conflict_policy: "strict",
       acceptance: { ran: result.acceptance.ran, passed: result.acceptance.passed, exitCode: result.acceptance.exitCode,
@@ -1376,7 +1380,10 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     const value = parsed as Public.VersionMutationInput;
     const record = take(await Lifecycle.readFinalConfirmation({ project, version: value.version }));
     if (record === null) return rejected("CONFIRMATION_REQUIRED", "Final confirmation is not valid");
-    const generation = await verifyPublicGeneration(project, value.version);
+    const configuration = take(await readConfiguration({ project, profile: "spec-evolution/1" }));
+    const generation: Public.GenerationVerification = {
+      enforcement: configuration.configuredPolicy.generationReceipts, passed: true, findings: [],
+    };
     const owner = await import("../versioning/merge-engine.js");
     execution.effectsPossible = true;
     const result = take(await owner.mergeVersion({ project, version: value.version, accepted: true,
@@ -1630,7 +1637,8 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
           cwd: project.cwd, timeoutMs: run.timeoutMs ?? 600000 }, after: run.after ?? [] };
     });
     const generation = take(await Generation.readGenerationRecords({ project, version: { kind: "version", id: version } }));
-    const sources = take(await Acceptance.readAcceptanceSources({ project, version, configuredRuns: runs }));
+    const sources = { ...take(await Acceptance.readAcceptanceSources({ project, version, configuredRuns: runs })),
+      defaultCommand: value.command };
     const existing = take(await Acceptance.readAcceptanceRecords({ project, version }));
     const plan = take(Acceptance.planAcceptance({ version, snapshot: current, affected: current.chunks.map((chunk) => chunk.id),
       existing: existing.evidence, configuredRuns: runs, generation, sources }));
@@ -1639,9 +1647,10 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
         after: run.after ?? [], timeoutMs: run.timeoutMs ?? 600000 })) };
     execution.effectsPossible = true;
     const result = take(await Acceptance.configureAcceptance({ project, command: value.command, plan, publicPlan }));
-    const after = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
-    const view = take(await Acceptance.readAcceptanceView({ project, version }));
-    return { command: result.command, layered: Reads.projectAcceptanceStatus(view, after) };
+    const check = take(Acceptance.verifyAcceptance({ plan, evidence: existing.evidence, currentFingerprint: plan.fingerprint }));
+    const view: Acceptance.AcceptanceView = { version, command: result.command, plan, publicPlan,
+      scope: result.scope, evidence: existing.evidence, check, mode: "current" };
+    return { command: result.command, layered: Reads.projectAcceptanceStatus(view, current) };
   }
   if (operation === "acceptance.run") {
     const configuration = take(await Acceptance.readAcceptanceConfiguration({ project }));

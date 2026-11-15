@@ -21,6 +21,7 @@ import {
   hashSnapshot,
   hashStorage,
   validateCapturedSemanticStorage,
+  decodeRetiringRecord,
 } from "../doc-model/schemas.js";
 import type {
   BaselineIndex,
@@ -29,6 +30,7 @@ import type {
   VersionIndex,
   VersionMeta,
   Specs,
+  RetirementSource,
 } from "../doc-model/schemas.js";
 import { readConfiguration } from "../foundation/config.js";
 import type * as Configuration from "../foundation/config-types.js";
@@ -969,13 +971,71 @@ function parseGraphEnvelope(
   }, file);
 }
 
-function parseRetiringEnvelope(
+async function parseRetiringEnvelope(
   state: StableFileState,
   file: string,
-): Protocol.Result<RetiringEnvelope> {
+  capture: Capture,
+  active?: Specs.Snapshot,
+): Protocol.AsyncResult<RetiringEnvelope> {
   if (state.state === "absent") return success({ slices: [] });
   const decoded = decodeJsonEnvelope(state, file);
   if (!decoded.ok) return decoded;
+  if (decoded.data.schema === "ait-retirement-decisions/1") {
+    if (!Array.isArray(decoded.data.slices)) return failure("SOURCE_INVALID", "Retirement decisions lack their member list", { file });
+    const sources = new Map<string, RetirementSource>();
+    const required = new Set<string>(decoded.data.slices.map(slice => String(slice.sourceRevision)));
+    const fromMigration = (migration: NonNullable<Specs.Snapshot["migration"]>): RetirementSource => {
+      const chunks = new Map(migration.sourceChunks.map(chunk => [chunk.id, chunk]));
+      return { chunks: migration.sourceChunks, documents: migration.sourceDocuments, edges: migration.sourceEdges,
+        artifacts: migration.artifacts.filter(artifact => artifact.owner !== null && chunks.has(artifact.owner)).map(artifact =>
+          ({ owner: artifact.owner!, target: artifact.path, tdd: chunks.get(artifact.owner!)!.file })),
+        testCoverage: migration.sourceTestCoverage, interfaceExports: migration.sourceInterfaceExports, dependencyUses: migration.sourceDependencyUses };
+    };
+    if (active?.migration !== undefined) sources.set(active.migration.observation.specRevision, fromMigration(active.migration));
+    if (active?.version.kind === "version") {
+      const rawMeta = await observeFile(capture, versionMetaPath(active.version.id)); if (!rawMeta.ok) return rawMeta;
+      const metadata = parseVersionMeta(rawMeta.data, versionMetaPath(active.version.id), active.version.id); if (!metadata.ok) return metadata;
+      let previous = metadata.data?.dependencies.based_on;
+      const visited = new Set<string>([active.version.id]);
+      while (previous !== null && previous !== undefined && [...required].some(revision => !sources.has(revision))) {
+        if (visited.has(previous)) return failure("SOURCE_INVALID", "Retirement version inheritance contains a cycle", { file });
+        visited.add(previous);
+        const migrationFile = migrationProbePath(previous), raw = await observeFile(capture, migrationFile); if (!raw.ok) return raw;
+        const migration = parseMigrationEnvelope(raw.data, migrationFile); if (!migration.ok) return migration;
+        if (migration.data !== null) sources.set(migration.data.observation.specRevision, fromMigration(migration.data));
+        const metaFile = versionMetaPath(previous), metaRaw = await observeFile(capture, metaFile); if (!metaRaw.ok) return metaRaw;
+        const meta = parseVersionMeta(metaRaw.data, metaFile, previous); if (!meta.ok) return meta;
+        previous = meta.data?.dependencies.based_on;
+      }
+      for (const revision of required) if (!sources.has(revision)) {
+        const { readVersionChangeSource } = await import("../versioning/version-manager.js");
+        const source = await readVersionChangeSource({ project: capture.project, version: active.version.id, revision, current: active });
+        if (!source.ok) return source;
+        sources.set(revision, source.data);
+      }
+    }
+    const result = decodeRetiringRecord(decoded.data, new Map(), sources);
+    return result.ok ? success({ slices: result.data.slices,
+      ...(result.data.continuation === undefined ? {} : { continuation: result.data.continuation }) }) : result;
+  }
+  if (decoded.data.schema === "ait-spec-retiring/2") {
+    const originals = new Map<string, string>();
+    if (Array.isArray(decoded.data.documents)) for (const entry of decoded.data.documents) {
+      const original = entry?.document?.body?.path;
+      if (original === undefined) continue;
+      if (typeof original !== "string" || !isCanonicalProjectPath(original) ||
+          !/^project-docs\/(?:versions\/v\d+\.\d+\/|\.meta\/spec-lifecycle\/v\d+\.\d+\/documents\/)/.test(original))
+        return failure("SOURCE_INVALID", "retiring original file reference is invalid", { file });
+      if (originals.has(original)) continue;
+      const raw = await observeFile(capture, original); if (!raw.ok) return raw;
+      if (raw.data.state !== "loaded") return failure("SOURCE_MISSING", "retiring original file is missing", { file: original });
+      const content = decodeUtf8(raw.data, original); if (!content.ok) return content;
+      originals.set(original, content.data);
+    }
+    const result = decodeRetiringRecord(decoded.data, originals);
+    return result.ok ? success({ slices: result.data.slices,
+      ...(result.data.continuation === undefined ? {} : { continuation: result.data.continuation }) }) : result;
+  }
   if (
     !hasExactKeys(decoded.data, Object.hasOwn(decoded.data, "continuation")
       ? ["schema", "slices", "continuation"] : ["schema", "slices"]) ||
@@ -1466,9 +1526,6 @@ async function readNewView(
   if (!capturedRoot.ok) return capturedRoot;
   const documentRootMissing =
     capture.directories.get(layout.documentsRoot)?.exists === false;
-  const documents = parseCapturedDocuments(capturedRoot.data.documents, input.version);
-  if (!documents.ok) return documents;
-
   const graphState = await observeFile(capture, layout.graphPath);
   if (!graphState.ok) return graphState;
   const indexState = await observeFile(capture, layout.indexPath);
@@ -1482,12 +1539,50 @@ async function readNewView(
     input.version,
   );
   if (!graph.ok) return graph;
-  const retiring = parseRetiringEnvelope(retiringState.data, layout.retiringPath);
-  if (!retiring.ok) return retiring;
+  const effectiveDocuments = [...capturedRoot.data.documents];
+  const inheritedVersions = new Map<string, Protocol.VersionRef>();
+  if (input.version.kind === "version" && input.migration === null) {
+    const index = indexState.data.state === "loaded" ? decodeJsonEnvelope(indexState.data, layout.indexPath) : null;
+    if (index !== null && !index.ok) return index;
+    const hashes = new Map<string, string>();
+    if (index?.ok && Array.isArray(index.data.documents)) for (const document of index.data.documents) {
+      const record = plainRecord(document);
+      if (typeof record?.file === "string" && typeof record.sha256 === "string") hashes.set(record.file, record.sha256);
+    }
+    const inherited = new Set(graph.data.nodes.map(node => node.file));
+    for (const document of effectiveDocuments) inherited.delete(document.file);
+    const takeOriginals = async (version: Protocol.VersionRef): Protocol.AsyncResult<null> => {
+      for (const file of [...inherited].sort(compareText)) {
+        const sha256 = hashes.get(file);
+        if (sha256 === undefined) return failure("SOURCE_MISSING", "Inherited specification is missing from the version index", { file });
+        const projectPath = (version.kind === "baseline" ? "project-docs/docs/" : "project-docs/versions/" + version.id + "/") + file;
+        const state = await observeFile(capture, projectPath); if (!state.ok) return state;
+        if (state.data.state !== "loaded" || state.data.sha256 !== sha256) continue;
+        effectiveDocuments.push({ projectPath, file, state: state.data });
+        inheritedVersions.set(projectPath, version); inherited.delete(file);
+      }
+      return success(null);
+    };
+    const baseline = await takeOriginals({ kind: "baseline" }); if (!baseline.ok) return baseline;
+    const visited = new Set<string>([input.version.id]);
+    let previous = input.versionMeta?.dependencies.based_on;
+    while (inherited.size > 0 && previous !== null && previous !== undefined) {
+      if (visited.has(previous)) return failure("SOURCE_INVALID", "Version inheritance contains a cycle", { file: layout.indexPath });
+      visited.add(previous);
+      const found = await takeOriginals({ kind: "version", id: previous }); if (!found.ok) return found;
+      if (inherited.size === 0) break;
+      const file = versionMetaPath(previous), raw = await observeFile(capture, file); if (!raw.ok) return raw;
+      const metadata = parseVersionMeta(raw.data, file, previous); if (!metadata.ok) return metadata;
+      previous = metadata.data?.dependencies.based_on;
+    }
+    if (inherited.size > 0) return failure("SOURCE_MISSING", "Inherited specification has no matching original version file", { file: [...inherited][0]! });
+  }
+  const documents = parseCapturedDocuments(effectiveDocuments, input.version);
+  if (!documents.ok) return documents;
   const chunks = chunksFromNewGraph(documents.data, graph.data.nodes);
   if (!chunks.ok) return chunks;
 
-  const semantic = finalizeSnapshot({
+  const active = finalizeSnapshot({
     profile: "spec-evolution/1",
     project: capture.project,
     version: input.version,
@@ -1499,7 +1594,13 @@ async function readNewView(
     ...(input.migration === null ? {} : { migration: input.migration }),
     interfaceExports: graph.data.interfaceExports,
     dependencyUses: graph.data.dependencyUses,
-    retiring: retiring.data.slices,
+    retiring: [],
+  });
+  if (!active.ok) return active;
+  const retiring = await parseRetiringEnvelope(retiringState.data, layout.retiringPath, capture, active.data);
+  if (!retiring.ok) return retiring;
+  const { revision: _activeRevision, ...activeBody } = active.data;
+  const semantic = finalizeSnapshot({ ...activeBody, retiring: retiring.data.slices,
     ...(retiring.data.continuation === undefined ? {} : { continuation: retiring.data.continuation }),
   });
   if (!semantic.ok) return semantic;
@@ -1520,7 +1621,7 @@ async function readNewView(
   const entries: Specs.StorageEntry[] = [
     ...documents.data.map((document) => rawEntry(
       document.projectPath,
-      { role: "document", version: input.version, file: document.file },
+      { role: "document", version: inheritedVersions.get(document.projectPath) ?? input.version, file: document.file },
       document.state,
     )),
     ...capturedRoot.data.auxiliaries.map((auxiliary) => rawEntry(
@@ -1703,7 +1804,7 @@ async function readNewView(
     history === null &&
     isEmptyActiveView(semantic.data) &&
     storageIsMaterialized;
-  if (documentRootMissing && !missingRootIsLogicalEmpty) {
+  if (documentRootMissing && !missingRootIsLogicalEmpty && inheritedVersions.size === 0) {
     return missingRootFailure();
   }
   return success("snapshot" in finalized.data ? finalized.data.snapshot : semantic.data);

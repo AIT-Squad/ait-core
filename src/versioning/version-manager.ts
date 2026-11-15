@@ -36,9 +36,9 @@ import { buildInterfaceReviewContext, evaluateInterfaceReview, readInterfaceRevi
 import * as Acceptance from "../evidence/acceptance.js";
 import * as Registry from "../evidence/registry.js";
 import * as RepositoryHistory from "../init/repository-history.js";
-import { proposePromotion, readMigrationArtifactSelection } from "../specgraph/model.js";
+import { readMigrationArtifactSelection } from "../specgraph/model.js";
 import { queryImpact } from "../specgraph/queries.js";
-import { readMutationSnapshot } from "../specgraph/snapshot.js";
+import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import { createCodegenReadSession } from "../new-model/codegen.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import type * as Protocol from "../protocol/types.js";
@@ -153,6 +153,7 @@ export interface LayerSourceRef {
   path: Protocol.ProjectPath;
   sha256: Protocol.Sha256;
   revision: Protocol.Sha256;
+  configurationRevision?: Protocol.Sha256;
 }
 export interface LayerAcceptedFile {
   file: Protocol.SpecFile;
@@ -1225,7 +1226,9 @@ function layerSourcePath(version: string, sha256: string): string { return layer
 
 const layerSourceRefSchema = z.object({
   path: z.string().min(1), sha256: z.string().regex(SHA256_PATTERN), revision: z.string().regex(SHA256_PATTERN),
-}).strict();
+  configurationRevision: z.string().regex(SHA256_PATTERN).optional(),
+}).strict().transform(({ configurationRevision, ...source }): LayerSourceRef => ({ ...source,
+  ...(configurationRevision === undefined ? {} : { configurationRevision }) }));
 const layerWorkingStateSchema = z.object({
   schema: z.literal("ait-layer-current/1"), version: z.string().regex(VERSION_ID_PATTERN), instanceId: z.string().min(1),
   epochs: z.object({ prd: z.number().int().nonnegative().safe(), fsd: z.number().int().nonnegative().safe(), tdd: z.number().int().nonnegative().safe() }).strict(),
@@ -1251,7 +1254,9 @@ function checkedLayerSourceRef(value: unknown, version: string, role: "base" | "
   if (!parsed.success) return failure("SOURCE_INVALID", "layer source reference is invalid");
   const source = parsed.data;
   const expected = role === "base" ? layerBasePath(version) : layerSourcePath(version, source.sha256);
-  return source.path === expected ? success(source) : failure("SOURCE_INVALID", "layer source reference is outside its version-owned location", { file: source.path });
+  return source.path === expected || role === "base" && source.path === metaProjectPath(version) ||
+    role === "accepted" && /^project-docs\/\.meta\/changes\/chg-[0-9a-f]{64}\.yaml$/.test(source.path)
+    ? success(source) : failure("SOURCE_INVALID", "layer source reference is outside its version-owned location", { file: source.path });
 }
 
 function checkedLayerWorkingState(value: unknown, version: string): Protocol.Result<LayerWorkingState> {
@@ -1264,7 +1269,7 @@ function checkedLayerWorkingState(value: unknown, version: string): Protocol.Res
     });
   }
   const state: LayerWorkingState = parsed.data;
-  if (state.version !== version || state.base.path !== layerBasePath(version) ||
+  if (state.version !== version || ![layerBasePath(version), metaProjectPath(version)].includes(state.base.path) ||
       (state.historyLength === 0) !== (state.historyHead === null))
     return failure("SOURCE_INVALID", "layer current state has inconsistent version, base or history identity", { file: lifecyclePath(version) });
   const seen = new Set<string>(), sources = new Map<string, LayerSourceRef>();
@@ -1402,6 +1407,28 @@ Protocol.Result<Foundation.WriteSet> {
 }
 
 interface EncodedLayerBase { schema: "ait-layer-base/1"; version: string; instanceId: string; snapshot: EncodedBaseSnapshot; }
+interface ReferencedLayerBase {
+  schema: "ait-layer-base/2"; version: string; instanceId: string; source: LayerSourceRef;
+  storage: Omit<Specs.StorageSnapshot, "project" | "entries"> & { entries: (
+    { path: string; key: Specs.StorageKey; state: "absent" } |
+    ({ path: string; key: Specs.StorageKey; state: "loaded"; sha256: string } &
+      ({ sourcePath: string } | { semantic: "retiring" | "migration" }))
+  )[] };
+  policy: Specs.ValidationPolicy; profileState: Specs.ProfileState; history: Specs.ChangeHistory | null; revision: string;
+}
+
+function originalSemanticBytes(snapshot: Specs.Snapshot, role: "retiring" | "migration"): Uint8Array {
+  return encodeCanonicalJson(role === "migration" ? { schema: "spec-migration/1", state: snapshot.migration } :
+    { schema: "ait-spec-retiring/1", slices: snapshot.retiring,
+      ...(snapshot.continuation === undefined ? {} : { continuation: snapshot.continuation }) });
+}
+
+function isLayerDocumentSource(file: unknown, sha256: string, specFile?: string | null): file is string {
+  if (typeof file !== "string" || file.includes("\\") || file.split("/").some(part => part === ".." || part === "." || part === "")) return false;
+  return /^project-docs\/\.meta\/spec-lifecycle\/v\d+\.\d+\/documents\//.test(file) && file.endsWith("/" + sha256 + ".md") ||
+    specFile !== undefined && specFile !== null && /^project-docs\/versions\/v\d+\.\d+\//.test(file) && file.endsWith("/" + specFile);
+}
+
 async function readFixedLayerBase(project: Protocol.ProjectContext, version: string, source: LayerSourceRef):
 Protocol.AsyncResult<{ snapshot: Specs.MutationSnapshot; instanceId: string }> {
   const reference = checkedLayerSourceRef(source, version, "base"); if (!reference.ok) return reference;
@@ -1411,6 +1438,40 @@ Protocol.AsyncResult<{ snapshot: Specs.MutationSnapshot; instanceId: string }> {
   if (read.data.sha256 !== source.sha256) return failure("SOURCE_INVALID", "version fixed base bytes do not match their reference", { file });
   const decoded = decodeRecord({ format: "json", bytes: read.data.bytes }); if (!decoded.ok) return decoded;
   const value = decoded.data.value;
+  if (value !== null && typeof value === "object" && "schema" in value && value.schema === "ait-layer-base/2") {
+    if (!exactJson(value, ["schema", "version", "instanceId", "source", "storage", "policy", "profileState", "history", "revision"]) ||
+        value.version !== version || typeof value.instanceId !== "string" || value.instanceId === "" ||
+        value.storage === null || typeof value.storage !== "object" || !Array.isArray((value.storage as {entries?:unknown}).entries))
+      return failure("SOURCE_INVALID", "referenced version base is invalid", { file });
+    const base = value as unknown as ReferencedLayerBase;
+    const semantic = await readStoredLayerSource(project, version, base.source, true); if (!semantic.ok) return semantic;
+    const entries: Specs.StorageEntry[] = [];
+    for (const entry of base.storage.entries) {
+      if (entry.state === "absent") { entries.push(entry); continue; }
+      if ("semantic" in entry) {
+        if (!exactJson(entry, ["path", "key", "state", "sha256", "semantic"]) ||
+            (entry.semantic !== "retiring" && entry.semantic !== "migration") || entry.key.role !== entry.semantic)
+          return failure("SOURCE_INVALID", "version base semantic source is invalid", { file });
+        const bytes = originalSemanticBytes(semantic.data.snapshot, entry.semantic);
+        if (sha256Bytes(bytes) !== entry.sha256) return failure("SOURCE_INVALID", "version base original bytes differ", { file });
+        entries.push({ path: entry.path, key: entry.key, state: "loaded", sha256: entry.sha256, bytes });
+        continue;
+      }
+      if (entry.state !== "loaded" || !exactJson(entry, ["path", "key", "state", "sha256", "sourcePath"]) ||
+          !isLayerDocumentSource(entry.sourcePath, entry.sha256, entry.key.role === "document" ? entry.key.file : undefined))
+        return failure("SOURCE_INVALID", "version base storage reference is invalid", { file });
+      const bytes = await readBytes({ scope: { root: project.cwd }, path: entry.sourcePath }); if (!bytes.ok) return bytes;
+      if (bytes.data.state === "absent") return failure("SOURCE_MISSING", "version base source file is missing", { file: entry.sourcePath });
+      if (bytes.data.state !== "loaded" || bytes.data.sha256 !== entry.sha256)
+        return failure("SOURCE_INVALID", "version base source file is missing or changed", { file: entry.sourcePath });
+      entries.push({ path: entry.path, key: entry.key, state: "loaded", sha256: entry.sha256, bytes: bytes.data.bytes });
+    }
+    const snapshot = checkedMutationSnapshot({ semantic: semantic.data.snapshot, storage: { ...base.storage, project, entries },
+      policy: base.policy, profileState: base.profileState, history: base.history, revision: base.revision }, "base");
+    if (!snapshot.ok) return snapshot;
+    if (snapshot.data.revision !== source.revision) return failure("SOURCE_INVALID", "version base revision differs from its reference", { file });
+    return success({ snapshot: snapshot.data, instanceId: base.instanceId });
+  }
   if (!exactJson(value, ["schema", "version", "instanceId", "snapshot"]) || value.schema !== "ait-layer-base/1" ||
       value.version !== version || typeof value.instanceId !== "string" || value.instanceId === "")
     return failure("SOURCE_INVALID", "version fixed base envelope is invalid", { file });
@@ -1436,7 +1497,8 @@ type StoredLayerSnapshot = Omit<Specs.Snapshot, "project" | "chunks" | "document
 };
 interface StoredLayerSource { schema: "ait-layer-source/1"; version: string; snapshot: StoredLayerSnapshot; }
 
-function checkedLayerSourceSnapshot(value: unknown, project: Protocol.ProjectContext, version: string): Protocol.Result<Specs.Snapshot> {
+function checkedLayerSourceSnapshot(value: unknown, project: Protocol.ProjectContext, version: string,
+  fixedHistoricalBase = false): Protocol.Result<Specs.Snapshot> {
   if (!plainBusinessData(value)) return failure("SOURCE_INVALID", "layer source is not finite business data");
   const parsed = SpecsSnapshotSchema.safeParse(value);
   if (!parsed.success) return failure("SOURCE_INVALID", "layer source snapshot is invalid: " + (parsed.error.issues[0]?.message ?? version));
@@ -1445,6 +1507,10 @@ function checkedLayerSourceSnapshot(value: unknown, project: Protocol.ProjectCon
     return failure("SOURCE_INVALID", "layer source snapshot belongs to another project or version");
   const { revision, ...body } = snapshot, actual = hashSnapshot(body); if (!actual.ok) return actual;
   if (actual.data !== revision) return failure("SOURCE_INVALID", "layer source semantic revision does not match its complete contents");
+  // The old fixed-base decoder preserved historical index-only summaries.
+  // References change storage only; raw ranges/hashes and the complete mutation
+  // snapshot are still checked by the fixed-base reader.
+  if (fixedHistoricalBase) return success(snapshot);
   const groups = [{ role: "current", chunks: snapshot.chunks, documents: snapshot.documents },
     ...(snapshot.migration === undefined ? [] : [{ role: "migration", chunks: snapshot.migration.sourceChunks, documents: snapshot.migration.sourceDocuments }]),
     ...snapshot.retiring.map((slice) => ({ role: "retiring", chunks: slice.chunks, documents: slice.documents }))];
@@ -1473,54 +1539,238 @@ function checkedLayerSourceSnapshot(value: unknown, project: Protocol.ProjectCon
   return success(snapshot);
 }
 
-/** Strip duplicate chunk text; each complete original document is stored once per version/content. */
-function storeLayerSnapshot(snapshot: Specs.Snapshot, version: string): { snapshot: StoredLayerSnapshot; documents: Map<string, Uint8Array> } {
-  const documents = new Map<string, Uint8Array>();
-  const storeDocuments = (items: Specs.DocumentSnapshot[]): StoredLayerDocument[] => items.map(({ content, ...document }) => {
-    const bytes = new Uint8Array(Buffer.from(content, "utf8")), file = layerDocumentPath(version, document.sha256);
-    documents.set(file, bytes);
-    return { ...document, body: { path: file, sha256: document.sha256, byteLength: bytes.byteLength } };
-  });
-  const storeChunks = (items: Specs.Chunk[]): StoredLayerChunk[] => items.map(({ content: _content, ...chunk }) => chunk);
-  const { project: _project, chunks, documents: currentDocuments, migration, retiring, ...body } = snapshot;
-  const stored: StoredLayerSnapshot = { ...body, chunks: storeChunks(chunks), documents: storeDocuments(currentDocuments),
-    ...(migration === undefined ? {} : { migration: { ...migration, sourceChunks: storeChunks(migration.sourceChunks),
-      sourceDocuments: storeDocuments(migration.sourceDocuments) } }),
-    retiring: retiring.map((slice) => ({ ...slice, chunks: storeChunks(slice.chunks), documents: storeDocuments(slice.documents) })),
-  };
-  return { snapshot: stored, documents };
-}
-
-async function prepareLayerStoredBytes(project: Protocol.ProjectContext, files: Map<string, Uint8Array>): Protocol.AsyncResult<Foundation.WriteSet> {
-  const changes: Foundation.Write[] = [];
-  for (const [file, bytes] of files) {
-    const state = await readBytes({ scope: { root: project.cwd }, path: file }); if (!state.ok) return state;
-    if (state.data.state === "unreadable") return failure("READ_FAILED", state.data.issue.message, { file, issues: [state.data.issue] });
-    if (state.data.state === "absent") changes.push(writeForBytes(file, { state: "absent" }, bytes));
-    else if (state.data.sha256 !== sha256Bytes(bytes) || !Buffer.from(state.data.bytes).equals(Buffer.from(bytes)))
-      return failure("SOURCE_INVALID", "existing layer source bytes do not match their content identity", { file });
-  }
-  return success({ scope: { root: project.cwd }, changes });
-}
-
+/** Compatibility lookup; new sources are registered with their actual change. */
 export async function prepareLayerSource(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; snapshot: Specs.Snapshot }):
 Protocol.AsyncResult<{ source: LayerSourceRef; writes: Foundation.WriteSet }> {
+  const checked = checkedLayerSourceSnapshot(input.snapshot, input.project, input.version); if (!checked.ok) return checked;
+  const working = await readLayerWorkingState({ project: input.project, version: input.version }); if (!working.ok) return working;
+  const source = working.data?.state.acceptedFiles.find(entry => entry.source.revision === checked.data.revision)?.source;
+  if (source === undefined) return failure("SOURCE_INVALID", "A source requires its actual accepted specification change");
+  return success({ source, writes: { scope: { root: input.project.cwd }, changes: [] } });
+}
+
+type ChangeRows = Record<string, unknown>;
+interface SourceChange {
+  beforeRevision: string; afterRevision: string;
+  rows: Record<string, ChangeRows>;
+  selection?: { revision: string; files: string[]; testChunks: string[]; interfaceBoundaries: string[];
+    dependencyConsumers: string[]; migrationFiles?: string[]; migration?: Record<string, unknown> };
+}
+const sourceGroups = ["documents", "chunks", "edges", "artifacts", "testCoverage", "interfaceExports", "dependencyUses"] as const;
+function sourceRowKey(group: string, value: Record<string, unknown>): string {
+  switch (group) {
+    case "documents": return String(value.file);
+    case "chunks": return String(value.id);
+    case "edges": return canonicalJson([value.rel, value.src, value.dst]);
+    case "artifacts": return String(value.owner);
+    case "testCoverage": return String(value.test);
+    case "interfaceExports": return canonicalJson([value.boundary, value.symbol]);
+    case "dependencyUses": return canonicalJson([value.consumer, value.provider, value.boundaryConsumer, value.boundaryProvider]);
+    default: throw new Error("Unknown specification change group: " + group);
+  }
+}
+function sourceRows(snapshot: Specs.Snapshot): Record<string, ChangeRows> {
+  const groups: Record<string, ChangeRows> = {};
+  for (const group of sourceGroups) {
+    groups[group] = Object.fromEntries(snapshot[group].map(value => {
+      const record = value as unknown as Record<string, unknown>;
+      const stored = group === "documents" ? { file: record.file, content: record.content } :
+        group === "chunks" ? (({ content: _content, ...metadata }) => metadata)(record) : record;
+      return [sourceRowKey(group, record), stored];
+    }));
+  }
+  return groups;
+}
+function sourceSelection(snapshot: Specs.Snapshot): NonNullable<SourceChange["selection"]> {
+  const selection: NonNullable<SourceChange["selection"]> = { revision: snapshot.revision,
+    files: snapshot.documents.map(document => document.file), testChunks: snapshot.testCoverage.map(test => test.test),
+    interfaceBoundaries: [...new Set(snapshot.interfaceExports.map(item => item.boundary))],
+    dependencyConsumers: [...new Set(snapshot.dependencyUses.map(item => canonicalJson([item.consumer, item.boundaryConsumer])))] };
+  if (snapshot.migration === undefined) return selection;
+  const { sourceChunks, sourceDocuments, sourceEdges, sourceTestCoverage, sourceInterfaceExports, sourceDependencyUses,
+    ...migration } = snapshot.migration;
+  return { ...selection, migrationFiles: sourceDocuments.map(document => document.file), migration };
+}
+
+/** Store the actual changed values and the accepted selection in ordinary change records. */
+export async function prepareLayerChange(input: {
+  project: Protocol.ProjectContext; version: Protocol.VersionId; file: Protocol.SpecFile;
+  before: Specs.MutationSnapshot; after: Specs.MutationSnapshot; accepted: Specs.Snapshot | null;
+}): Protocol.AsyncResult<{ source: LayerSourceRef | null; writes: Foundation.WriteSet }> {
+  const batch = input.after.history?.batches.at(-1);
+  if (batch === undefined || batch.baseRevision !== input.before.revision ||
+      input.after.history!.batches.length !== (input.before.history?.batches.length ?? 0) + 1 ||
+      !/^chg-[0-9a-f]{64}$/.test(batch.id)) return failure("SOURCE_INVALID", "Actual specification change has no matching ordinary batch");
+  if (input.accepted !== null) {
+    const checked = checkedLayerSourceSnapshot(input.accepted, input.project, input.version); if (!checked.ok) return checked;
+  }
+  const before = sourceRows(input.before.semantic), after = sourceRows(input.after.semantic);
+  const previous: SourceChange = { beforeRevision: input.before.semantic.revision, afterRevision: input.after.semantic.revision, rows: {} };
+  const current: SourceChange = { ...previous, rows: {},
+    ...(input.accepted === null ? {} : { selection: sourceSelection(input.accepted) }) };
+  for (const group of sourceGroups) {
+    const left: ChangeRows = {}, right: ChangeRows = {};
+    for (const key of new Set([...Object.keys(before[group]!), ...Object.keys(after[group]!)])) {
+      const oldValue = before[group]![key] ?? null, newValue = after[group]![key] ?? null;
+      if (canonicalJson(oldValue) === canonicalJson(newValue)) continue;
+      left[key] = oldValue; right[key] = newValue;
+    }
+    if (Object.keys(left).length > 0) { previous.rows[group] = left; current.rows[group] = right; }
+  }
+  const file = "project-docs/.meta/changes/" + batch.id + ".yaml";
+  const existing = await readBytes({ scope: { root: input.project.cwd }, path: file }); if (!existing.ok) return existing;
+  if (existing.data.state === "unreadable") return failure("READ_FAILED", existing.data.issue.message, { file });
+  const record = ChangeRecordSchema.parse({ id: batch.id, version: input.version, type: "MODIFY", target: input.file,
+    author: "system", date: new Date(), message: "Applied specification decisions and their actual changed values.",
+    base_hash: input.before.revision, base_content: canonicalJson(previous), new_content: canonicalJson(current) });
+  const bytes = Buffer.from(dumpModel(record), "utf8");
+  if (existing.data.state === "loaded") return failure("MUTATION_CONFLICT", "Specification change record already exists", { file });
+  return success({ source: input.accepted === null ? null : { path: file, sha256: sha256Bytes(bytes), revision: input.accepted.revision },
+    writes: { scope: { root: input.project.cwd }, changes: [writeForBytes(file, { state: "absent" }, bytes)] } });
+}
+
+async function readSourceChange(project: Protocol.ProjectContext, version: string, batchId: string):
+Protocol.AsyncResult<{ before: SourceChange; after: SourceChange; bytes: Uint8Array }> {
+  if (!/^chg-[0-9a-f]{64}$/.test(batchId)) return failure("SOURCE_INVALID", "Specification change identity is invalid");
+  const file = "project-docs/.meta/changes/" + batchId + ".yaml";
+  const raw = await readBytes({ scope: { root: project.cwd }, path: file }); if (!raw.ok) return raw;
+  if (raw.data.state === "absent") return failure("SOURCE_MISSING", "Actual specification change record is missing", { file });
+  if (raw.data.state === "unreadable") return failure("READ_FAILED", raw.data.issue.message, { file });
+  const decoded = decodeRecord({ format: "yaml", bytes: raw.data.bytes }); if (!decoded.ok) return decoded;
+  const record = ChangeRecordSchema.safeParse(decoded.data.value);
+  if (!record.success || record.data.id !== batchId || record.data.version !== version ||
+      record.data.base_content === null || record.data.new_content === null)
+    return failure("SOURCE_INVALID", "Actual specification change record belongs to another source", { file });
   try {
-    if (!exactJson(input, ["project", "version", "snapshot"])) return failure("USAGE_ERROR", "layer source preparation requires project, version and snapshot");
-    const project = validateProjectContext(input.project); if (!project.ok) return project;
-    const version = validateVersionId(input.version); if (!version.ok) return version;
-    const snapshot = checkedLayerSourceSnapshot(input.snapshot, project.data, version.data); if (!snapshot.ok) return snapshot;
-    const stored = storeLayerSnapshot(snapshot.data, version.data);
-    const envelope: StoredLayerSource = { schema: "ait-layer-source/1", version: version.data, snapshot: stored.snapshot };
-    const bytes = encodeCanonicalJson(envelope), sha256 = sha256Bytes(bytes), file = layerSourcePath(version.data, sha256);
-    stored.documents.set(file, bytes);
-    const writes = await prepareLayerStoredBytes(project.data, stored.documents); if (!writes.ok) return writes;
-    return success({ source: { path: file, sha256, revision: snapshot.data.revision }, writes: writes.data });
-  } catch (error) { return caughtFailure(error, "cannot prepare accepted layer source"); }
+    const before = JSON.parse(record.data.base_content) as SourceChange, after = JSON.parse(record.data.new_content) as SourceChange;
+    if (!plainBusinessData(before) || !plainBusinessData(after) || before.rows === null || after.rows === null ||
+        typeof before.rows !== "object" || typeof after.rows !== "object" ||
+        before.beforeRevision !== after.beforeRevision || before.afterRevision !== after.afterRevision ||
+        !SHA256_PATTERN.test(before.beforeRevision) || !SHA256_PATTERN.test(before.afterRevision))
+      return failure("SOURCE_INVALID", "Actual specification change contents are invalid", { file });
+    return success({ before, after, bytes: raw.data.bytes });
+  } catch (error) { return caughtFailure(error, "cannot read actual specification change"); }
+}
+
+async function readChangedLayerSource(project: Protocol.ProjectContext, version: string, source: LayerSourceRef,
+  observed?: Specs.MutationSnapshot):
+Protocol.AsyncResult<Specs.Snapshot> {
+  const id = path.posix.basename(source.path, ".yaml");
+  const selected = await readSourceChange(project, version, id); if (!selected.ok) return selected;
+  const selection = selected.data.after.selection;
+  if (sha256Bytes(selected.data.bytes) !== source.sha256 || selection === undefined || selection.revision !== source.revision)
+    return failure("SOURCE_INVALID", "Accepted decision reference differs from its actual change record", { file: source.path });
+  const current = observed === undefined ? await readMutationSnapshot({ project, version: { kind: "version", id: version } }) : success(observed);
+  if (!current.ok) return current;
+  if (!sameProjectContext(current.data.semantic.project, project) || !sameVersionRef(current.data.semantic.version, { kind: "version", id: version }))
+    return failure("SOURCE_INVALID", "Accepted source observation belongs to another version");
+  const batches = current.data.history?.batches ?? [], index = batches.findIndex(batch => batch.id === id);
+  if (index < 0) return failure("SOURCE_MISSING", "Accepted decision is missing from this version's ordinary history", { file: source.path });
+  const rows = sourceRows(current.data.semantic);
+  for (let cursor = batches.length - 1; cursor > index; cursor--) {
+    const batch = batches[cursor]!;
+    if (!changesLayerDesign(batch)) continue;
+    const graph = batch.changes.graph;
+    if (batch.changes.decisions.every(decision => decision.action === "keep") &&
+        graph.nodes.set.length + graph.nodes.remove.length + graph.add.length + graph.remove.length +
+        graph.artifactBindings.set.length + graph.artifactBindings.removeOwners.length +
+        graph.testCoverage.set.length + graph.testCoverage.removeTests.length + graph.interfaceExports.set.length +
+        graph.interfaceExports.remove.length + graph.dependencyUses.set.length + graph.dependencyUses.remove.length === 0) continue;
+    const change = await readSourceChange(project, version, batch.id); if (!change.ok) return change;
+    for (const [group, values] of Object.entries(change.data.before.rows)) {
+      if (!(group in rows) || values === null || typeof values !== "object") return failure("SOURCE_INVALID", "Unknown change group", { file: source.path });
+      for (const [key, value] of Object.entries(values)) {
+        if (value === null) delete rows[group]![key]; else rows[group]![key] = value;
+      }
+    }
+  }
+  const pick = (keys: readonly string[], values: ChangeRows): unknown[] => keys.map(key => {
+    if (!(key in values)) throw new Error("Accepted source member is missing: " + key);
+    return values[key];
+  });
+  try {
+    const documents = (pick(selection.files, rows.documents!) as { file: string; content: string }[]).map(document => {
+      const parsed = parseSpecDocument({ ...document, version: { kind: "version", id: version } });
+      if (!parsed.ok) throw new Error(parsed.error); return parsed.data.document;
+    });
+    const files = new Set(selection.files);
+    const chunks = (Object.values(rows.chunks!) as Omit<Specs.Chunk, "content">[]).filter(chunk => files.has(chunk.file)).map(chunk => {
+      const document = documents.find(item => item.file === chunk.file), range = document?.chunks.find(item => item.id === chunk.id);
+      if (document === undefined || range === undefined) throw new Error("Accepted chunk has no original file range");
+      return { ...chunk, content: Buffer.from(document.content, "utf8").subarray(range.startByte, range.endByte).toString("utf8") };
+    });
+    let migration: Specs.Snapshot["migration"];
+    if (selection.migration !== undefined) {
+      const original = current.data.semantic.migration;
+      if (original === undefined) throw new Error("Accepted migration source is missing");
+      migration = { ...original, ...selection.migration } as NonNullable<Specs.Snapshot["migration"]>;
+      const selectedFiles = new Set(selection.migrationFiles ?? []);
+      migration.sourceDocuments = original.sourceDocuments.filter(document => selectedFiles.has(document.file));
+      migration.sourceChunks = original.sourceChunks.filter(chunk => selectedFiles.has(chunk.file));
+      const ids = new Set(migration.sourceChunks.map(chunk => chunk.id));
+      migration.sourceEdges = original.sourceEdges.filter(edge => ids.has(edge.src) && ids.has(edge.dst));
+      migration.sourceTestCoverage = original.sourceTestCoverage.filter(test => ids.has(test.test));
+      migration.sourceInterfaceExports = original.sourceInterfaceExports.filter(item => [item.boundary, item.definition, item.implementation].every(id => ids.has(id)));
+      migration.sourceDependencyUses = original.sourceDependencyUses.filter(item => [item.consumer, item.provider, item.boundaryConsumer, item.boundaryProvider].every(id => ids.has(id)));
+    }
+    const ids = new Set(chunks.map(chunk => chunk.id)), interfaces = new Set(selection.interfaceBoundaries), uses = new Set(selection.dependencyConsumers);
+    const value = { profile: current.data.semantic.profile, project, version: { kind: "version", id: version },
+      revision: selection.revision, documents, chunks,
+      edges: (Object.values(rows.edges!) as Specs.Edge[]).filter(edge => ids.has(edge.src) && ids.has(edge.dst)),
+      artifacts: (Object.values(rows.artifacts!) as Specs.ArtifactBinding[]).filter(item => ids.has(item.owner)),
+      testCoverage: pick(selection.testChunks, rows.testCoverage!),
+      interfaceExports: (Object.values(rows.interfaceExports!) as Specs.Snapshot["interfaceExports"]).filter(item => interfaces.has(item.boundary) && ids.has(item.definition) && ids.has(item.implementation)),
+      dependencyUses: (Object.values(rows.dependencyUses!) as Specs.Snapshot["dependencyUses"]).filter(item => uses.has(canonicalJson([item.consumer, item.boundaryConsumer])) &&
+        [item.consumer, item.provider, item.boundaryConsumer, item.boundaryProvider].every(id => ids.has(id))),
+      retiring: [], ...(migration === undefined ? {} : { migration }) };
+    return checkedLayerSourceSnapshot(value, project, version);
+  } catch (error) { return caughtFailure(error, "cannot compose accepted source from actual version changes"); }
+}
+
+/** Resolve a past graph from actual changed rows, without running old commands. */
+export async function readVersionChangeSource(input: { project: Protocol.ProjectContext; version: string;
+  revision: string; current: Specs.Snapshot }): Protocol.AsyncResult<import("../doc-model/schemas.js").RetirementSource> {
+  const rows = sourceRows(input.current);
+  const history = await readLayerCurrentHistory(input.project, input.version); if (!history.ok) return history;
+  let found = input.current.revision === input.revision;
+  for (let cursor = (history.data?.batches.length ?? 0) - 1; cursor >= 0 && !found; cursor--) {
+    const batch = history.data!.batches[cursor]!;
+    if (!changesLayerDesign(batch)) continue;
+    const change = await readSourceChange(input.project, input.version, batch.id); if (!change.ok) return change;
+    if (change.data.after.afterRevision === input.revision) { found = true; break; }
+    for (const [group, values] of Object.entries(change.data.before.rows)) {
+      if (!(group in rows)) return failure("SOURCE_INVALID", "Actual change has an unknown graph group");
+      for (const [key, value] of Object.entries(values)) {
+        if (value === null) delete rows[group]![key]; else rows[group]![key] = value;
+      }
+    }
+    found = change.data.before.beforeRevision === input.revision;
+  }
+  if (!found) return failure("SOURCE_MISSING", "Original specification revision has no actual version change record");
+  const documents: Specs.DocumentSnapshot[] = [];
+  for (const value of Object.values(rows.documents!)) {
+    const document = value as { file: string; content: string };
+    const parsed = parseSpecDocument({ ...document, version: input.current.version }); if (!parsed.ok) return parsed;
+    documents.push(parsed.data.document);
+  }
+  const chunks: Specs.Chunk[] = [];
+  for (const value of Object.values(rows.chunks!)) {
+    const chunk = value as Omit<Specs.Chunk, "content">;
+    const document = documents.find(item => item.file === chunk.file), range = document?.chunks.find(item => item.id === chunk.id);
+    if (document === undefined || range === undefined) return failure("SOURCE_MISSING", "Original changed chunk lost its file", { chunk: chunk.id });
+    const content = Buffer.from(document.content, "utf8").subarray(range.startByte, range.endByte);
+    if (sha256Bytes(content) !== chunk.source.sha256) return failure("SOURCE_INVALID", "Original changed chunk bytes differ", { chunk: chunk.id });
+    chunks.push({ ...chunk, content: content.toString("utf8") });
+  }
+  return success({ documents, chunks, edges: Object.values(rows.edges!) as Specs.Edge[],
+    artifacts: Object.values(rows.artifacts!) as Specs.ArtifactBinding[], testCoverage: Object.values(rows.testCoverage!) as Specs.TestCoverage[],
+    interfaceExports: Object.values(rows.interfaceExports!) as Specs.Snapshot["interfaceExports"],
+    dependencyUses: Object.values(rows.dependencyUses!) as Specs.Snapshot["dependencyUses"] });
 }
 
 type LayerManifestIdentity = Pick<LayerSourceRef, "path" | "sha256">;
-async function readStoredLayerSource(project: Protocol.ProjectContext, version: string, source: LayerSourceRef | LayerManifestIdentity):
+async function readStoredLayerSource(project: Protocol.ProjectContext, version: string, source: LayerSourceRef | LayerManifestIdentity,
+  fixedHistoricalBase = false):
 Protocol.AsyncResult<{ snapshot: Specs.Snapshot; paths: string[] }> {
   if (source === null || typeof source !== "object" || Array.isArray(source))
     return failure("SOURCE_INVALID", "accepted layer source identity is invalid");
@@ -1547,7 +1797,7 @@ Protocol.AsyncResult<{ snapshot: Specs.Snapshot; paths: string[] }> {
     for (const encoded of documentsValue) {
       if (!exactJson(encoded, ["file", "version", "sha256", "headerEndByte", "chunks", "body"]) ||
           !exactJson(encoded.body, ["path", "sha256", "byteLength"]) || typeof encoded.sha256 !== "string" || !SHA256_PATTERN.test(encoded.sha256) ||
-          encoded.body.path !== layerDocumentPath(version, encoded.sha256) || encoded.body.sha256 !== encoded.sha256 ||
+          !isLayerDocumentSource(encoded.body.path, encoded.sha256, String(encoded.file)) || encoded.body.sha256 !== encoded.sha256 ||
           typeof encoded.body.byteLength !== "number" || !Number.isSafeInteger(encoded.body.byteLength) || encoded.body.byteLength < 0)
         return failure("SOURCE_INVALID", "accepted source document reference is invalid", { file });
       const documentPath = encoded.body.path as string;
@@ -1565,7 +1815,8 @@ Protocol.AsyncResult<{ snapshot: Specs.Snapshot; paths: string[] }> {
       } else if (documentBytes.get(documentPath)?.byteLength !== encoded.body.byteLength) {
         return failure("SOURCE_INVALID", "accepted source document has inconsistent byte lengths", { file: documentPath });
       }
-      paths.add(documentPath);
+      if (documentPath === layerDocumentPath(version, encoded.sha256)) paths.add(documentPath);
+      documentBytes.set(String(encoded.file) + ":" + encoded.sha256, documentBytes.get(documentPath)!);
       const { body: _body, ...document } = encoded;
       const parsed = SpecsDocumentSnapshotSchema.safeParse({ ...document, content });
       if (!parsed.success) return failure("SOURCE_INVALID", "accepted source original document metadata is invalid", { file: documentPath });
@@ -1576,7 +1827,7 @@ Protocol.AsyncResult<{ snapshot: Specs.Snapshot; paths: string[] }> {
       if (!exactJson(encoded, ["id", "file", "layer", "title", "source", "summary", "startLine", "containingChunk", "role"]))
         return failure("SOURCE_INVALID", "accepted source chunk record is invalid", { file });
       const document = documents.find((item) => item.file === encoded.file), range = document?.chunks?.find((item) => item.id === encoded.id);
-      const original = document === undefined ? undefined : documentBytes.get(layerDocumentPath(version, document.sha256));
+      const original = document === undefined ? undefined : documentBytes.get(document.file + ":" + document.sha256);
       if (document === undefined || range === undefined || !Number.isSafeInteger(range.startByte) || !Number.isSafeInteger(range.endByte) ||
           original === undefined || range.startByte < 0 || range.endByte < range.startByte || range.endByte > original.byteLength)
         return failure("SOURCE_INVALID", "accepted source chunk has no exact original document range", { file });
@@ -1605,23 +1856,31 @@ Protocol.AsyncResult<{ snapshot: Specs.Snapshot; paths: string[] }> {
     retiring.push({ ...record, chunks: original.data.chunks, documents: original.data.documents });
   }
   const snapshot = checkedLayerSourceSnapshot({ ...stored, project, chunks: current.data.chunks, documents: current.data.documents,
-    ...(migration === undefined ? {} : { migration }), retiring }, project, version);
+    ...(migration === undefined ? {} : { migration }), retiring }, project, version, fixedHistoricalBase);
   if (!snapshot.ok) return snapshot;
   if ("revision" in source && snapshot.data.revision !== source.revision)
     return failure("SOURCE_INVALID", "accepted layer source semantic revision differs from its reference", { file });
   return success({ snapshot: snapshot.data, paths: [...paths].sort(compareStr) });
 }
 
-export async function readLayerSource(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; source: LayerSourceRef }):
+export async function readLayerSource(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; source: LayerSourceRef },
+  observed?: Specs.MutationSnapshot):
 Protocol.AsyncResult<Specs.Snapshot> {
   try {
     if (!exactJson(input, ["project", "version", "source"])) return failure("USAGE_ERROR", "layer source read requires project, version and source");
     const project = validateProjectContext(input.project); if (!project.ok) return project;
     const version = validateVersionId(input.version); if (!version.ok) return version;
+    if (input.source?.path === metaProjectPath(version.data)) {
+      const state = await readLayerWorkingState({ project: project.data, version: version.data }); if (!state.ok) return state;
+      if (state.data === null || canonicalJson(state.data.state.base) !== canonicalJson(input.source))
+        return failure("SOURCE_INVALID", "Version origin differs from its current business record");
+      return readVersionBase({ project: project.data, version: version.data });
+    }
     if (input.source?.path === layerBasePath(version.data)) {
       const base = await readFixedLayerBase(project.data, version.data, input.source);
       return base.ok ? success(base.data.snapshot.semantic) : base;
     }
+    if (input.source.path.startsWith("project-docs/.meta/changes/")) return readChangedLayerSource(project.data, version.data, input.source, observed);
     const read = await readStoredLayerSource(project.data, version.data, input.source);
     return read.ok ? success(read.data.snapshot) : read;
   } catch (error) { return caughtFailure(error, "cannot read accepted layer source"); }
@@ -1636,9 +1895,27 @@ Protocol.AsyncResult<Protocol.ProjectPath[]> {
     const state = await readLayerStateRecord(project.data, version.data); if (!state.ok) return state;
     const paths = new Set<string>([lifecyclePath(version.data)]);
     if (state.data.kind === "current") {
+      if (state.data.capture.state.base.path === metaProjectPath(version.data)) {
+        const history = await readLayerCurrentHistory(project.data, version.data); if (!history.ok) return history;
+        for (const batch of history.data?.batches ?? []) if (changesLayerDesign(batch))
+          paths.add("project-docs/.meta/changes/" + batch.id + ".yaml");
+        return success([...paths].sort(compareStr));
+      }
       const current = state.data.capture.state, base = await readFixedLayerBase(project.data, version.data, current.base); if (!base.ok) return base;
       if (base.data.instanceId !== current.instanceId) return failure("SOURCE_INVALID", "current layer state and base have different instances");
       paths.add(current.base.path);
+      let fixedSourcePath: string | undefined;
+      const baseFile = await readBytes({ scope: { root: project.data.cwd }, path: current.base.path }); if (!baseFile.ok) return baseFile;
+      if (baseFile.data.state === "loaded") {
+        const decoded = decodeRecord({ format: "json", bytes: baseFile.data.bytes }); if (!decoded.ok) return decoded;
+        const value = decoded.data.value as Partial<ReferencedLayerBase>;
+        if (value.schema === "ait-layer-base/2") {
+          fixedSourcePath = value.source!.path;
+          paths.add(value.source!.path);
+          for (const entry of value.storage!.entries) if (entry.state === "loaded" && "sourcePath" in entry &&
+              entry.sourcePath === layerDocumentPath(version.data, entry.sha256)) paths.add(entry.sourcePath);
+        }
+      }
       const sources = new Map<string, LayerSourceRef | LayerManifestIdentity>(current.acceptedFiles.map((accepted) => [accepted.source.path, accepted.source]));
       const directory = layerSourceRoot(version.data) + "/sources";
       let entries: fs.Dirent[];
@@ -1664,7 +1941,8 @@ Protocol.AsyncResult<Protocol.ProjectPath[]> {
         if (!sources.has(file)) sources.set(file, { path: file, sha256: match[1]! });
       }
       for (const source of sources.values()) {
-        const read = await readStoredLayerSource(project.data, version.data, source); if (!read.ok) return read;
+        if (source.path.startsWith("project-docs/.meta/changes/")) { paths.add(source.path); continue; }
+        const read = await readStoredLayerSource(project.data, version.data, source, source.path === fixedSourcePath); if (!read.ok) return read;
         for (const file of read.data.paths) paths.add(file);
       }
     }
@@ -1698,6 +1976,54 @@ Protocol.AsyncResult<Specs.Snapshot> {
   if (!exactJson(input, ["project", "version"])) return failure("USAGE_ERROR", "version base requires project and version");
   const project = validateProjectContext(input.project); if (!project.ok) return project;
   const version = validateVersionId(input.version); if (!version.ok) return version;
+  const state = await readLayerStateRecord(project.data, version.data); if (!state.ok) return state;
+  if (state.data.kind === "current" && state.data.capture.state.base.path === metaProjectPath(version.data)) {
+    const reference = state.data.capture.state.base;
+    const metadata = await readVersionMetaState(project.data, version.data); if (!metadata.ok) return metadata;
+    if (metadata.data.meta.lifecycle?.protocol !== "spec-lifecycle/2" || metadata.data.meta.lifecycle.baseRevision !== reference.revision)
+      return failure("SOURCE_INVALID", "Version origin differs from its metadata");
+    const current = await readSpecSnapshot({ project: project.data, version: { kind: "version", id: version.data } }); if (!current.ok) return current;
+    const empty = { profile: current.data.profile, project: project.data, version: { kind: "version" as const, id: version.data },
+      chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [] };
+    if (current.data.migration !== undefined) {
+      const original = current.data.migration;
+      const migration: NonNullable<Specs.Snapshot["migration"]> = { ...original,
+        observation: { ...original.observation, revision: original.baselineFingerprint,
+          configRevision: reference.configurationRevision ?? original.observation.configRevision },
+        dispositions: { protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [] },
+        expectedArtifacts: original.artifacts.map(artifact => ({ path: artifact.path, sha256: artifact.sha256 })), authorizedEffects: [],
+        artifactStates: original.artifacts.map(artifact => ({ sourcePath: artifact.path, targetTddRoot: null,
+          action: "regenerate", status: "pending", beforeSha256: artifact.sha256, currentSha256: artifact.sha256, evidenceId: null })) };
+      const base = rehashSnapshot({ ...empty, migration }); if (!base.ok) return base;
+      return base.data.revision === reference.sha256 ? base : failure("SOURCE_INVALID", "Original migration source no longer matches its version");
+    }
+    const basedOn = metadata.data.meta.dependencies.based_on;
+    if (basedOn === null || basedOn === undefined) {
+      const base = rehashSnapshot(empty); if (!base.ok) return base;
+      if (base.data.revision === reference.sha256) return base;
+      const original = await readSpecSnapshot({ project: project.data, version: { kind: "baseline" } }); if (!original.ok) return original;
+      const { revision: _originalRevision, migration: _originalMigration, continuation: _originalContinuation, ...originalBody } = original.data;
+      const versionRef = { kind: "version" as const, id: version.data };
+      const inherited = rehashSnapshot({ ...originalBody, version: versionRef,
+        documents: originalBody.documents.map(document => ({ ...document, version: versionRef })),
+        chunks: originalBody.chunks.map(chunk => ({ ...chunk, source: { ...chunk.source, version: versionRef } })), retiring: [] });
+      return inherited.ok && inherited.data.revision === reference.sha256 ? inherited : failure("SOURCE_MISSING", "Initial version has no matching original baseline");
+    }
+    const previous = await readSpecSnapshot({ project: project.data, version: { kind: "version", id: basedOn } }); if (!previous.ok) return previous;
+    const { revision: _revision, migration: _migration, continuation: _continuation, ...body } = previous.data;
+    const versionRef = { kind: "version" as const, id: version.data };
+    const base = rehashSnapshot({ ...body, version: versionRef,
+      documents: body.documents.map(document => ({ ...document, version: versionRef })),
+      chunks: body.chunks.map(chunk => ({ ...chunk, source: { ...chunk.source, version: versionRef } })), retiring: [] });
+    if (!base.ok) return base;
+    if (base.data.revision === reference.sha256) return base;
+    // Older completed versions carried prior retirement records into their
+    // opening semantic view. Preserve that history without creating a new copy.
+    const { revision: _baseRevision, ...baseBody } = base.data;
+    const historical = rehashSnapshot({ ...baseBody, retiring: previous.data.retiring });
+    return historical.ok && historical.data.revision === reference.sha256 ? historical :
+      failure("SOURCE_INVALID", "Original version files and graph do not match the recorded baseline");
+  }
   const source = await readLayerLifecycleState(input);
   if (source.ok) return success(source.data.state.base.semantic);
   const metadata = await readVersionMetaState(input.project, input.version);
@@ -1713,6 +2039,37 @@ Protocol.AsyncResult<Specs.Snapshot> {
       envelope.data.mutationRevision !== lifecycle.startCheckpoint) return failure("SOURCE_INVALID", "historical base source identity is invalid", { file });
   const snapshot = decodeCheckpointSnapshot(envelope.data, input.project, file);
   return snapshot.ok ? success(snapshot.data.semantic) : snapshot;
+}
+
+/** Current round and its semantic origin, composed from ordinary version records. */
+export async function readLayerOrigin(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
+Protocol.AsyncResult<{ state: Omit<LayerLifecycleState, "base"> & {
+  base: Pick<Specs.MutationSnapshot, "semantic" | "revision"> }; before: Buffer }> {
+  const working = await readLayerWorkingState(input); if (!working.ok) return working;
+  if (working.data === null || working.data.state.base.path !== metaProjectPath(input.version)) return readLayerLifecycleState(input);
+  const base = await readVersionBase(input); if (!base.ok) return base;
+  const state = working.data.state;
+  return success({ state: { schema: "ait-layer-lifecycle/2", version: state.version, instanceId: state.instanceId,
+    epochs: state.epochs, originalRequest: state.originalRequest,
+    base: { semantic: base.data, revision: state.base.revision } }, before: Buffer.from(working.data.before) });
+}
+
+/** Read the working round without loading its fixed specification baseline. */
+export async function readLayerRound(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
+Protocol.AsyncResult<{ instanceId: string; tddEpoch: number }> {
+  const project = validateProjectContext(input.project); if (!project.ok) return project;
+  const version = validateVersionId(input.version); if (!version.ok) return version;
+  const file = lifecyclePath(version.data), bytes = await readBytes({ scope: { root: project.data.cwd }, path: file }); if (!bytes.ok) return bytes;
+  if (bytes.data.state === "absent") return failure("SOURCE_MISSING", "version working state is missing", { file });
+  if (bytes.data.state === "unreadable") return failure("READ_FAILED", bytes.data.issue.message, { file });
+  const decoded = decodeRecord({ format: "json", bytes: bytes.data.bytes }); if (!decoded.ok) return decoded;
+  const value = decoded.data.value;
+  const parsed = value !== null && typeof value === "object" && "schema" in value && value.schema === "ait-layer-lifecycle/2"
+    ? decodeInlineLayerLifecycle(value, project.data, version.data, file)
+    : checkedLayerWorkingState(value, version.data);
+  if (!parsed.ok) return parsed;
+  const state = parsed.data;
+  return success({ instanceId: state.instanceId, tddEpoch: state.epochs.tdd });
 }
 function currentMetadata(meta: VersionMeta): VersionMeta {
   const { recovery_journal: _historical, ...current } = meta;
@@ -2890,7 +3247,7 @@ function carryBaselineSemantic(
     testCoverage: baseline.semantic.testCoverage,
     interfaceExports: baseline.semantic.interfaceExports,
     dependencyUses: baseline.semantic.dependencyUses,
-    retiring: baseline.semantic.retiring,
+    retiring: [],
   });
 }
 
@@ -2947,6 +3304,7 @@ function workingPrestateFromBaseline(
       ...(layout.migrationPath === null ? [] : [absent(layout.migrationPath, "migration")]),
       absent(layout.retiringPath, "retiring"),
       rawEntryForVersion(profileEntry, { kind: "baseline" }),
+      ...(!migration ? baseline.storage.entries.filter(entry => entry.key.role === "document") : []),
     ],
   });
   if (!storage.ok) return storage;
@@ -4060,10 +4418,9 @@ export async function openVersion(input:{project:Protocol.ProjectContext;version
     if(active.length>0)return failure(active.length===1?"ACTIVE_VERSION_EXISTS":"ACTIVE_VERSION_CONFLICT","active version exists: "+active.join(", "));
     const prepared=await prepareWorkingVersion({project:project.data,version:version.data,...(input.migration===undefined?{}:{migration:input.migration})});if(!prepared.ok)return prepared;
     const createdAt=new Date().toISOString(),instanceId=randomUUID();
-    const fixedBase:EncodedLayerBase={schema:"ait-layer-base/1",version:version.data,instanceId,snapshot:copyProjectNeutralSnapshot(prepared.data.snapshot)};
-    const baseBytes=encodeCanonicalJson(fixedBase);
     const source:LayerWorkingState={schema:"ait-layer-current/1",version:version.data,instanceId,epochs:{prd:0,fsd:0,tdd:0},originalRequest:null,
-      base:{path:layerBasePath(version.data),sha256:sha256Bytes(baseBytes),revision:prepared.data.snapshot.revision},
+      base:{path:metaProjectPath(version.data),sha256:prepared.data.snapshot.semantic.revision,revision:prepared.data.snapshot.revision,
+        ...(prepared.data.snapshot.semantic.migration===undefined?{}:{configurationRevision:prepared.data.snapshot.semantic.migration.observation.configRevision})},
       semanticRevision:prepared.data.snapshot.semantic.revision,historyLength:0,historyHead:null,pending:[],acceptedFiles:[]};
     const basedOn=[...states.data].reverse().find((state)=>isMerged(state.meta))?.meta.version??null;
     const host=input.migration===undefined?repositoryObservation(project.data.cwd):success({head:prepared.data.migrationPreflight!.result.hostCommit});if(!host.ok)return host;
@@ -4078,7 +4435,7 @@ export async function openVersion(input:{project:Protocol.ProjectContext;version
     };
     const initial=await newVersionState({project:project.data,meta,includeReviewContext:false,snapshot:prepared.data.snapshot,frozenStart:true});if(!initial.ok)return initial;
     for(const [relative,bytes]of[[metaProjectPath(version.data),Buffer.from(dumpModel(currentMetadata(meta)),"utf8")],
-      [lifecyclePath(version.data),encodeCanonicalJson(source)],[layerBasePath(version.data),baseBytes]]as const){const added=await add(relative,bytes);if(!added.ok)return added;}
+      [lifecyclePath(version.data),encodeCanonicalJson(source)]]as const){const added=await add(relative,bytes);if(!added.ok)return added;}
     if(prepared.data.migrationPreflight!==undefined){const catalog=prepared.data.migrationPreflight.artifactCandidates;
       const added=await add("project-docs/.meta/generation/"+version.data+"/migration-sources.json",encodeCanonicalJson({schema:"ait-migration-artifact-sources/2",version:version.data,instanceId,...catalog}));if(!added.ok)return added;}
     const written=await applyFileSets({fileSets:[prepared.data.writes,{scope:{root:project.data.cwd},changes:additions}]});
@@ -4220,7 +4577,7 @@ async function readFinalRecord(project:Protocol.ProjectContext,version:string):P
 }
 interface FinalFacts {
   meta: VersionMetaState;
-  creation: LayerLifecycleState;
+  creation: Omit<LayerLifecycleState, "base"> & { base: Pick<Specs.MutationSnapshot, "semantic" | "revision"> };
   snapshot: Specs.MutationSnapshot;
   baseline: Specs.MutationSnapshot;
   validation: Specs.ValidationInput;
@@ -4233,6 +4590,8 @@ interface FinalFacts {
   source: FinalConfirmationSource;
   artifactPaths: string[];
   checks: Specs.EvidenceCheck[];
+  acceptanceFacts: Acceptance.CurrentAcceptanceFacts | null;
+  validationReport: Protocol.CheckReport;
 }
 
 function finalCheck(input: Omit<Specs.EvidenceCheck, "checkFingerprint">): Specs.EvidenceCheck {
@@ -4309,7 +4668,7 @@ async function collectFinalFacts(input: {
   for(const layer of ["prd","fsd","tdd"]as const){
     if(confirmBatches(lifecycle,snapshot.data.history,layer).length===0)return failure("CONFIRMATION_REQUIRED","a layer has no live confirmed decision batch",{field:layer});
   }
-  const creation=await readLayerLifecycleState({project:input.project,version:input.version});if(!creation.ok)return creation;
+  const creation=await readLayerOrigin({project:input.project,version:input.version});if(!creation.ok)return creation;
   if(creation.data.state.base.revision!==lifecycle.baseRevision)return failure("SOURCE_INVALID","version base differs from its lifecycle metadata");
   const { readPendingLayerImpacts } = await import("../new-model/model-manager.js");
   const pending = await readPendingLayerImpacts({ project: input.project, version: input.version });
@@ -4544,7 +4903,7 @@ async function collectFinalFacts(input: {
     acceptanceRecords: records.data, plan, outcome,
     source: { ...sourceFields, materialFingerprint: fingerprint,
       mutationRevision: snapshot.data.revision, historyFingerprint: historyFingerprint.data },
-    artifactPaths, checks });
+    artifactPaths, checks, acceptanceFacts: currentAcceptance, validationReport: report.data });
 }
 
 function evaluationFromFacts(facts: FinalFacts): Protocol.Result<FinalVersionEvaluation> {
@@ -4573,18 +4932,13 @@ function evaluationFromFacts(facts: FinalFacts): Protocol.Result<FinalVersionEva
   };
   const evidenceHash = hashEvidence(evidenceInput);
   if (!evidenceHash.ok) return evidenceHash;
-  const report = validateSpec({ snapshot: facts.snapshot.semantic, validation: facts.validation });
-  if (!report.ok) return report;
   const confirmation: Specs.Confirmation = {
     semanticRevision: facts.snapshot.semantic.revision,
     storageFingerprint: facts.snapshot.storage.fingerprint,
     policyFingerprint: facts.snapshot.policy.fingerprint, historyFingerprint: facts.source.historyFingerprint,
-    evidenceFingerprint: evidenceHash.data, reportFingerprint: report.data.fingerprint,
+    evidenceFingerprint: evidenceHash.data, reportFingerprint: facts.validationReport.fingerprint,
   };
   const evidence: Specs.VerifiedEvidenceSnapshot = { ...evidenceInput, fingerprint: evidenceHash.data };
-  const promotion = proposePromotion({ baseline: facts.baseline, working: facts.snapshot,
-    confirmed: confirmation, evidence, validation: facts.validation });
-  if (!promotion.ok) return promotion;
   return success({ snapshot: facts.snapshot, baseline: facts.baseline, validation: facts.validation,
     evidence, confirmation, acceptance: facts.outcome, fingerprint: facts.source.materialFingerprint,
     artifactPaths: facts.artifactPaths });
@@ -4602,33 +4956,50 @@ export async function evaluateFinalVersion(input: {
   } catch (error) { return caughtFailure(error, "evaluateFinalVersion failed"); }
 }
 
-function sourceBeforeAcceptance(facts: FinalFacts): string {
-  const { acceptanceRecordsFingerprint: _records, mutationRevision: _mutation,
-    historyFingerprint: _history, ...source } = facts.source;
-  const { materialFingerprint: _material, ...inputs } = source;
-  return finalDigest("run-input", { ...inputs, semantic: substantiveSnapshot(facts.snapshot.semantic) });
-}
-
-function withInvocationAcceptance(facts: FinalFacts, outcome: Acceptance.Outcome): Protocol.Result<FinalFacts> {
+function withInvocationAcceptance(facts: FinalFacts, outcome: Acceptance.Outcome, records: Acceptance.Records): Protocol.Result<FinalFacts> {
   const parsed = finalOutcomeSchema.safeParse(outcome);
   const evidence = (items: Acceptance.Evidence[]): string => canonicalJson([...items].sort((a, b) => compareStr(a.runId, b.runId)));
-  if (!parsed.success || !outcome.passed || !facts.outcome.passed || outcome.exitCode !== 0 ||
-      outcome.evidence.length === 0 || evidence(outcome.evidence) !== evidence(facts.outcome.evidence)) {
+  if (!parsed.success || !outcome.passed || !records.check.passed || outcome.exitCode !== 0 ||
+      outcome.evidence.length === 0 || evidence(outcome.evidence) !== evidence(records.evidence.filter(item =>
+        outcome.evidence.some(actual => actual.id === item.id)))) {
     return failure("ACCEPTANCE_FAILED", "this confirmation's result differs from the complete current acceptance evidence", { issues: outcome.issues });
   }
-  return success({ ...facts, outcome: { ...facts.outcome, ran: outcome.ran,
-    changedFiles: [...outcome.changedFiles] } });
+  const { materialFingerprint: _material, mutationRevision, historyFingerprint, ...sourceFields } = facts.source;
+  sourceFields.acceptanceRecordsFingerprint = finalDigest("acceptance", outcome.evidence.map(entry => {
+    const stored = records.ledger.records.find(record => record.id === entry.id);
+    return { evidence: entry, record: stored === undefined ? null :
+      { payloadHash: stored.payloadHash, manifest: stored.manifest.fingerprint } };
+  }));
+  const materialFingerprint = finalDigest("material", { version: facts.meta.meta.version,
+    instanceId: facts.creation.instanceId, semantic: substantiveSnapshot(facts.snapshot.semantic),
+    history: facts.snapshot.history, ...sourceFields });
+  return success({ ...facts, acceptanceRecords: records, outcome,
+    source: { ...sourceFields, mutationRevision, historyFingerprint, materialFingerprint } });
 }
 
 export async function readFinalConfirmation(input:{project:Protocol.ProjectContext;version:Protocol.VersionId}):Protocol.AsyncResult<FinalConfirmationRecord|null>{
   try{if(!exactJson(input,["project","version"]))return failure("USAGE_ERROR","readFinalConfirmation requires project and version");
     const project=validateProjectContext(input.project);if(!project.ok)return project;const version=validateVersionId(input.version);if(!version.ok)return version;
     const saved=await readFinalRecord(project.data,version.data);if(!saved.ok)return saved;if(saved.data.record===null)return success(null);
-    const facts=await collectFinalFacts({project:project.data,version:version.data,configured:true});if(!facts.ok)return facts;
-    const evaluation=evaluationFromFacts(facts.data);if(!evaluation.ok)return evaluation;
     const record=saved.data.record;
-    if(record.schema!==FINAL_SCHEMA||record.request.instanceId!==facts.data.creation.instanceId||record.result.fingerprint!==facts.data.source.materialFingerprint||
-        canonicalJson(record.confirmation)!==canonicalJson(evaluation.data.confirmation))return failure("CONFIRMATION_STALE","confirmation inputs changed");
+    const metadata=await readVersionMetaState(project.data,version.data);if(!metadata.ok)return metadata;
+    if(metadata.data.meta.phase!=="version-confirmed")return success(null);
+    const round=await readLayerRound({project:project.data,version:version.data});if(!round.ok)return round;
+    if(record.schema!==FINAL_SCHEMA||record.request.instanceId!==round.data.instanceId||
+        metadata.data.meta.lifecycle?.mutationRevision!==record.request.source.mutationRevision||
+        metadata.data.meta.code_result!==record.result.binding.hostCommit||metadata.data.meta.revert_anchor?.docs_ref!==version.data)
+      return failure("CONFIRMATION_STALE","confirmation does not belong to the current version state");
+    const ledger=await Registry.readRecords({project:project.data,version:version.data,kind:"acceptance"});if(!ledger.ok)return ledger;
+    const latest=new Map<string,string>();
+    for(const item of [...ledger.data.records].sort((a,b)=>compareStr(a.recordedAt,b.recordedAt)||compareStr(a.id,b.id))){
+      if(!ledger.data.activeIds.includes(item.id))continue;
+      const payload=JSON.parse(Buffer.from(item.payload).toString("utf8")) as {evidence?:unknown};
+      const actual=finalAcceptanceEvidenceSchema.safeParse(payload.evidence);
+      if(!actual.success)return failure("SOURCE_INVALID","recorded TEST result is invalid");
+      latest.set(actual.data.runId,actual.data.status==="passed"&&actual.data.exitCode===0?item.id:"");
+    }
+    if(record.result.acceptance.evidence.some(item=>latest.get(item.runId)!==item.id))
+      return failure("CONFIRMATION_STALE","a recorded TEST result changed after confirmation");
     return success(record);
   }catch(error){return caughtFailure(error,"readFinalConfirmation failed");}
 }
@@ -4667,12 +5038,11 @@ export async function confirmVersion(input:{project:Protocol.ProjectContext;vers
     if(!evaluation.ok&&evaluation.code!=="ACCEPTANCE_FAILED")return evaluation;
     if(!evaluation.ok){
       if(facts.plan===null)return failure("ACCEPTANCE_PLAN_REQUIRED","configured TEST acceptance plan is missing");
-      const before=sourceBeforeAcceptance(facts);
-      const actual=await Acceptance.executeAcceptance({project:project.data,plan:facts.plan,purpose:"version.confirm"});if(!actual.ok)return actual;
+      const actual=await Acceptance.executeAcceptance({project:project.data,plan:facts.plan,purpose:"version.confirm",
+        ...(facts.acceptanceFacts===null?{}:{facts:facts.acceptanceFacts})});if(!actual.ok)return actual;
       if(!actual.data.passed||actual.data.evidence.length===0)return failure("ACCEPTANCE_FAILED","required TEST runs did not pass",{issues:actual.data.issues,effect:actual.data.changedFiles.length>0?"partial":"none"});
-      const updated=await collectFinalFacts({project:project.data,version:version.data,configured:true});if(!updated.ok)return updated;
-      if(sourceBeforeAcceptance(updated.data)!==before)return failure("STALE_INPUT","acceptance changed final business inputs",{effect:actual.data.changedFiles.length>0?"partial":"none"});
-      const invocation=withInvocationAcceptance(updated.data,actual.data);if(!invocation.ok)return invocation;
+      const records=await Acceptance.readAcceptanceRecords({project:project.data,version:version.data});if(!records.ok)return records;
+      const invocation=withInvocationAcceptance(facts,actual.data,records.data);if(!invocation.ok)return invocation;
       facts=invocation.data;evaluation=evaluationFromFacts(facts);if(!evaluation.ok)return evaluation;
     }
     if(!evaluation.ok)return evaluation;

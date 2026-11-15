@@ -6929,7 +6929,8 @@ describe("unit_spec_model | continuation 隔离、整文件处置与连续性", 
     const baselineRetiring = promoted.after.storage.entries.find((item) => item.key.role === "retiring")!;
     if (baselineRetiring.state !== "loaded") throw new Error("baseline archive expected");
     expect(JSON.parse(Buffer.from(baselineRetiring.bytes).toString("utf8"))).not.toHaveProperty("continuation");
-    expect(promoted.after.semantic.retiring.find((item) => item.id === source.slice.id)).toEqual(source.slice);
+    expect(promoted.after.semantic.retiring).toEqual([]);
+    expect(working.semantic.retiring.find((item) => item.id === source.slice.id)).toEqual(source.slice);
   });
 });
 

@@ -60,7 +60,8 @@ import { specType } from "../specgraph/graph-model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import {
   readFinalAcceptanceSources,
-  readLayerLifecycleState,
+  readLayerOrigin as readLayerLifecycleState,
+  readLayerRound,
   readLayerSource,
   readLayerWorkingState,
 } from "../versioning/version-manager.js";
@@ -1334,9 +1335,9 @@ async function generationManifest(input: {
   if (input.snapshot.version.kind === "version") {
     let round=input.round;
     if(round===undefined){
-      const lifecycle = await readLayerLifecycleState({project:input.snapshot.project,version:input.snapshot.version.id});
+      const lifecycle = await readLayerRound({project:input.snapshot.project,version:input.snapshot.version.id});
       if (!lifecycle.ok) return lifecycle;
-      round={instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd};
+      round=lifecycle.data;
     }
     const bound=add({kind:"graph",id:"generation-instance",view:"current",projection:"record",
       version:copyProtocolVersion(input.snapshot.version),state:"loaded",
@@ -1643,7 +1644,8 @@ async function currentRoundReuseCandidates(
     }
     const context=generationSourceContext(snapshot,binding.tdd,binding.target);if(!context.ok)return context;
     if(context.data.items.some(item=>item.view!=="current"))continue;
-    const manifest=await generationManifest({snapshot,context:context.data});if(!manifest.ok)return manifest;
+    const manifest=await generationManifest({snapshot,context:context.data,
+      round:{instanceId:round.instanceId,tddEpoch:round.epochs.tdd}});if(!manifest.ok)return manifest;
     const known=observed.get(binding.target);
     const fact=known===undefined?await inspectRawArtifactFact(snapshot.project,binding.target):resultSuccess(known);if(!fact.ok)return fact;
     if(fact.data.state!=="loaded")continue;
@@ -1698,6 +1700,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot):Protocol.A
   const round={instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd};
   let working:Awaited<ReturnType<typeof readLayerWorkingState>>|undefined;
   let latestBatches:Map<string,Specs.ChangeBatch>|undefined;
+  let observedCurrent:Specs.MutationSnapshot|undefined;
   const acceptedSources=new Map<string,Specs.Snapshot>();
   const fileDesign=(view:Specs.Snapshot,file:Protocol.SpecFile)=>{
     const chunks=view.chunks.filter(chunk=>chunk.file===file),ids=new Set(chunks.map(chunk=>chunk.id));
@@ -1764,6 +1767,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot):Protocol.A
       if(selected.designFingerprint!==fileFingerprint(snapshot,binding.tdd))continue;
       if(latestBatches===undefined){
         const current=await readMutationSnapshot({project:snapshot.project,version:snapshot.version});if(!current.ok)return current;
+        observedCurrent=current.data;
         if(current.data.semantic.revision!==snapshot.revision)
           return resultFailure("STALE_INPUT","Accepted reuse snapshot differs from the current working design",{file:binding.tdd});
         latestBatches=new Map();
@@ -1791,7 +1795,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot):Protocol.A
       const sourceKey=canonical(selected.source);
       let acceptedSource=acceptedSources.get(sourceKey);
       if(acceptedSource===undefined){
-        const read=await readLayerSource({project:snapshot.project,version:snapshot.version.id,source:selected.source});if(!read.ok)return read;
+        const read=await readLayerSource({project:snapshot.project,version:snapshot.version.id,source:selected.source},observedCurrent);if(!read.ok)return read;
         acceptedSource=read.data;acceptedSources.set(sourceKey,acceptedSource);
       }
       if(!normalBinding(acceptedSource,binding) || fileFingerprint(acceptedSource,binding.tdd)!==selected.designFingerprint ||
@@ -2612,6 +2616,8 @@ export async function readGenerationRecords(input:{
   }
   if((input.mode ?? "current")==="current"){
     const snapshot=await snapshotForRecords(input.project,version.data);if(!snapshot.ok)return snapshot;
+    const round=version.data.kind==="version"?await readLayerRound({project:input.project,version:version.data.id}):null;
+    if(round!==null&&!round.ok)return round;
     const facts=new Map<string,RawArtifactFact>();
     const factFor=async(target:string):Protocol.AsyncResult<RawArtifactFact>=>{
       const known=facts.get(target);if(known!==undefined)return resultSuccess(known);
@@ -2641,7 +2647,8 @@ export async function readGenerationRecords(input:{
           issues.push(generationIssue("TARGET_NOT_UNIQUE","Reuse has no unique current owner",{file:tdd}));continue;
         }
         const context=generationSourceContext(snapshot.data,tdd,target);
-        current=context.ok?await generationManifest({snapshot:snapshot.data,context:context.data}):context;
+        current=context.ok?await generationManifest({snapshot:snapshot.data,context:context.data,
+          ...(round?.ok?{round:round.data}:{})}):context;
         const fact=await factFor(target);if(!fact.ok)return fact;
         if(fact.data.state!=="loaded" || fact.data.sha256!==reuse.artifactSha256 || reuse.beforeSha256!==reuse.artifactSha256)
           issues.push(generationIssue("GENERATION_ARTIFACT_CHANGED","Actual artifact differs from explicit reuse",{file:target}));

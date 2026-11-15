@@ -4242,7 +4242,7 @@ const specsMigrationFileRaw = z
   })
   .strict();
 
-const specsRetiringFileRaw = z
+const specsRetiringFileLegacyRaw = z
   .object({
     schema: z.literal("ait-spec-retiring/1"),
     slices: z.array(specsRetiringSliceRaw),
@@ -4254,6 +4254,104 @@ const specsRetiringFileRaw = z
     const result = canonicalContinuation(value.continuation, "retiring.continuation", value.slices);
     if (!result.ok) context.addIssue({ code: z.ZodIssueCode.custom, message: result.error });
   });
+
+/** Decode shared original documents; legacy inline records remain readable. */
+export type RetirementSource = Pick<Specs.RetiringSlice,
+  "chunks" | "documents" | "edges" | "artifacts" | "testCoverage" | "interfaceExports" | "dependencyUses">;
+function retirementMemberKey(group: keyof RetirementSource, value: unknown): string {
+  const row = value as Record<string, unknown>;
+  const fields = group === "documents" ? [row.file] : group === "chunks" ? [row.id] :
+    group === "edges" ? [row.rel, row.src, row.dst] : group === "artifacts" ? [row.owner] :
+      group === "testCoverage" ? [row.test] : group === "interfaceExports" ? [row.boundary, row.symbol] :
+        [row.consumer, row.provider, row.boundaryConsumer, row.boundaryProvider];
+  return JSON.stringify(fields);
+}
+export function decodeRetiringRecord(value: unknown, originals: ReadonlyMap<string, string> = new Map(),
+  sources: ReadonlyMap<string, RetirementSource> = new Map()): Protocol.Result<{
+  schema: "ait-spec-retiring/1"; slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation;
+}> {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return specsFailure("SOURCE_INVALID", "retiring record is invalid", "retiring");
+  const input = value as Record<string, unknown>;
+  if (input.schema === "ait-spec-retiring/1") {
+    const parsed = specsRetiringFileLegacyRaw.safeParse(value);
+    return parsed.success ? specsSuccess(parsed.data as { schema: "ait-spec-retiring/1"; slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation }) :
+      specsFailure("SOURCE_INVALID", "legacy retiring record is invalid", "retiring");
+  }
+  try {
+    if (input.schema === "ait-retirement-decisions/1") {
+      if (!Array.isArray(input.slices) || Object.keys(input).some(key => !["schema", "slices", "continuation"].includes(key)))
+        throw new Error("invalid retirement decisions");
+      const slices = input.slices.map((value: Record<string, unknown>) => {
+        const source = sources.get(String(value.sourceRevision));
+        if (source === undefined) throw new Error("retirement source version is missing");
+        const { files, ...body } = value;
+        if (!Array.isArray(files) || files.some(file => typeof file !== "string") || new Set(files).size !== files.length)
+          throw new Error("invalid retirement source file selection");
+        const selected = new Set(files), documents = source.documents.filter(document => selected.has(document.file));
+        if (documents.length !== selected.size) throw new Error("retirement source file is missing");
+        const chunks = source.chunks.filter(chunk => selected.has(chunk.file)), ids = new Set(chunks.map(chunk => chunk.id));
+        const restored = { ...body, documents, chunks,
+          edges: source.edges.filter(edge => ids.has(edge.src) && ids.has(edge.dst)),
+          artifacts: source.artifacts.filter(item => ids.has(item.owner)),
+          testCoverage: source.testCoverage.filter(item => ids.has(item.test) || [...item.subjects, ...item.childTests, ...item.unitTargets].some(id => ids.has(id))),
+          interfaceExports: source.interfaceExports.filter(item => [item.boundary, item.definition, item.implementation].some(id => ids.has(id))),
+          dependencyUses: source.dependencyUses.filter(item => [item.consumer, item.provider, item.boundaryConsumer, item.boundaryProvider].some(id => ids.has(id))) };
+        const parsed = specsRetiringSliceRaw.safeParse(restored);
+        if (!parsed.success) throw new Error("retirement source selection is invalid");
+        const normalized = canonicalRetiringSlice(parsed.data as Specs.RetiringSlice, "retirement");
+        if (!normalized.ok) throw new Error(normalized.error);
+        return normalized.data;
+      });
+      const parsed = specsRetiringFileLegacyRaw.safeParse({ schema: "ait-spec-retiring/1", slices,
+        ...(input.continuation === undefined ? {} : { continuation: input.continuation }) });
+      return parsed.success ? specsSuccess(parsed.data as { schema: "ait-spec-retiring/1"; slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation }) :
+        specsFailure("SOURCE_INVALID", "retirement decision source is invalid", "retiring");
+    }
+    if (input.schema !== "ait-spec-retiring/2" || !Array.isArray(input.documents) || !Array.isArray(input.chunks) || !Array.isArray(input.slices) ||
+        Object.keys(input).some(key => !["schema", "documents", "chunks", "slices", "continuation"].includes(key)))
+      throw new Error("invalid shared retiring envelope");
+    const documents = new Map<string, Specs.DocumentSnapshot>();
+    for (const entry of input.documents as { key: string; document: Specs.DocumentSnapshot & {
+      body?: { path: string; sha256: string; byteLength: number };
+    } }[]) {
+      const { body, ...stored } = entry.document;
+      if (body !== undefined && (Object.keys(body).sort().join(",") !== "byteLength,path,sha256" ||
+          !isCanonicalProjectPath(body.path) || body.sha256 !== stored.sha256 ||
+          !Number.isSafeInteger(body.byteLength) || body.byteLength < 0 || Object.hasOwn(stored, "content")))
+        throw new Error("invalid original document reference");
+      const content = body === undefined ? stored.content : originals.get(body.path);
+      if (typeof content !== "string" || (body !== undefined &&
+          (Buffer.byteLength(content, "utf8") !== body.byteLength || rawSha256(Buffer.from(content, "utf8")) !== body.sha256)))
+        throw new Error("missing or changed original document");
+      const parsed = SpecsDocumentSnapshotSchema.safeParse({ ...stored, content });
+      if (!parsed.success || Object.keys(entry).length !== 2 || typeof entry.key !== "string" || documents.has(entry.key)) throw new Error("invalid original document");
+      documents.set(entry.key, parsed.data);
+    }
+    const chunks = new Map<string, Specs.Chunk>();
+    for (const entry of input.chunks as { key: string; document: string; chunk: Omit<Specs.Chunk, "content"> }[]) {
+      const document = documents.get(entry.document), range = document?.chunks.find(item => item.id === entry.chunk.id);
+      if (document === undefined || range === undefined || Object.keys(entry).length !== 3 || typeof entry.key !== "string" || chunks.has(entry.key)) throw new Error("missing original chunk");
+      const bytes = Buffer.from(document.content, "utf8").subarray(range.startByte, range.endByte);
+      if (rawSha256(bytes) !== entry.chunk.source.sha256) throw new Error("original chunk bytes differ");
+      chunks.set(entry.key, { ...entry.chunk, content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) });
+    }
+    const slices = (input.slices as Record<string, unknown>[]).map(entry => {
+      if (!Array.isArray(entry.documents) || !Array.isArray(entry.chunks)) throw new Error("invalid original member references");
+      return { ...entry, documents: entry.documents.map(key => {
+        const document = documents.get(String(key)); if (document === undefined) throw new Error("missing original document reference"); return document;
+      }), chunks: entry.chunks.map(key => {
+        const chunk = chunks.get(String(key)); if (chunk === undefined) throw new Error("missing original chunk reference"); return chunk;
+      }) };
+    });
+    const parsed = specsRetiringFileLegacyRaw.safeParse({ schema: "ait-spec-retiring/1", slices,
+      ...(input.continuation === undefined ? {} : { continuation: input.continuation }) });
+    return parsed.success ? specsSuccess(parsed.data as { schema: "ait-spec-retiring/1"; slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation }) :
+      specsFailure("SOURCE_INVALID", "shared retiring record has invalid source relationships", "retiring");
+  } catch (error) {
+    return specsFailure("SOURCE_INVALID", error instanceof Error ? error.message : "invalid retiring record", "retiring");
+  }
+}
 
 const specsProfileFileRaw = z
   .object({
@@ -4481,7 +4579,10 @@ function canonicalIndexEnvelope(
 function canonicalRetiringEnvelope(
   value: { schema: "ait-spec-retiring/1"; slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation },
   label: string,
-): Protocol.Result<{ schema: "ait-spec-retiring/1"; slices: Record<string, unknown>[]; continuation?: Specs.SpecContinuation }> {
+  legacy = false,
+  references: ReadonlyMap<string, string> = new Map(),
+  sharedLegacy = false,
+): Protocol.Result<Record<string, unknown>> {
   const slices = sortUniqueBy(
     value.slices,
     (slice) => slice.id,
@@ -4502,11 +4603,65 @@ function canonicalRetiringEnvelope(
     ? undefined
     : canonicalContinuation(value.continuation, `${label}.continuation`, value.slices);
   if (continuation !== undefined && !continuation.ok) return continuation;
-  return specsSuccess({
+  const expanded = {
     schema: "ait-spec-retiring/1",
     slices: projected,
     ...(continuation === undefined ? {} : { continuation: continuation.data }),
-  });
+  };
+  if (legacy) return specsSuccess(expanded);
+  if (!sharedLegacy) {
+    const slices = projected.map(slice => {
+      const { chunks, documents, edges, artifacts, testCoverage, interfaceExports, dependencyUses, ...decision } = slice;
+      return { ...decision, files: (documents as Specs.DocumentSnapshot[]).map(document => document.file) };
+    });
+    return specsSuccess({ schema: "ait-retirement-decisions/1", slices,
+      ...(continuation === undefined ? {} : { continuation: continuation.data }) });
+  }
+  const documents = new Map<string, { key: string; document: unknown }>();
+  const chunks = new Map<string, { key: string; document: string; chunk: unknown }>();
+  const compact: Record<string, unknown>[] = [];
+  for (const slice of projected) {
+    const docKeys = new Map<string, string>();
+    for (const document of slice.documents as Specs.DocumentSnapshot[]) {
+      const identity = continuationJsonHash(document); if (!identity.ok) return identity;
+      const key = identity.data;
+      const original = references.get(document.file + ":" + document.sha256);
+      const { content, ...metadata } = document;
+      documents.set(key, { key, document: original === undefined ? document : { ...metadata,
+        body: { path: original, sha256: document.sha256, byteLength: Buffer.byteLength(content, "utf8") } } });
+      docKeys.set(document.file, key);
+    }
+    const members: string[] = [];
+    for (const { content: _content, ...chunk } of slice.chunks as Specs.Chunk[]) {
+      const document = docKeys.get(chunk.file)!;
+      const identity = continuationJsonHash({ document, chunk }); if (!identity.ok) return identity;
+      const key = identity.data; chunks.set(key, { key, document, chunk }); members.push(key);
+    }
+    compact.push({ ...slice, documents: [...docKeys.values()], chunks: members });
+  }
+  return specsSuccess({ schema: "ait-spec-retiring/2", documents: [...documents.values()].sort((a,b)=>compareText(a.key,b.key)),
+    chunks: [...chunks.values()].sort((a,b)=>compareText(a.key,b.key)), slices: compact,
+    ...(continuation === undefined ? {} : { continuation: continuation.data }) });
+}
+
+function retiringDocumentPaths(bytes: Uint8Array | undefined): Map<string, string> {
+  const paths = new Map<string, string>();
+  if (bytes === undefined) return paths;
+  try {
+    const value = JSON.parse(Buffer.from(bytes).toString("utf8")) as {
+      schema?: string; documents?: { document: { file: string; sha256: string; body?: { path: string } } }[];
+    };
+    if (value.schema === "ait-spec-retiring/2") for (const { document } of value.documents ?? [])
+      if (document.body !== undefined) paths.set(document.file + ":" + document.sha256, document.body.path);
+  } catch { /* The strict record decoder reports malformed input. */ }
+  return paths;
+}
+
+/** Encode one shared source view; existing original files remain references. */
+export function encodeRetiringRecord(value: { schema: "ait-spec-retiring/1";
+  slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation }): Protocol.Result<Uint8Array> {
+  const envelope = canonicalRetiringEnvelope(value, "retiring");
+  return envelope.ok ? encodeCanonicalFile(envelope.data) : envelope;
 }
 
 function isExplicitInitializedEmpty(snapshot: Specs.Snapshot): boolean {
@@ -4588,6 +4743,18 @@ function documentStoragePath(
   return version.kind === "baseline"
     ? `project-docs/docs/${file}`
     : `project-docs/versions/${version.id}/${file}`;
+}
+
+/** An unchanged file remains in its original baseline/version location. */
+function inheritedDocument(
+  entries: Iterable<Specs.StorageEntry>, version: Protocol.VersionRef,
+  document: Pick<Specs.DocumentSnapshot, "file" | "sha256">,
+): Extract<Specs.StorageEntry, { state: "loaded" }> | undefined {
+  if (version.kind !== "version") return undefined;
+  return [...entries].find((entry): entry is Extract<Specs.StorageEntry, { state: "loaded" }> =>
+    entry.state === "loaded" && entry.key.role === "document" && entry.key.file === document.file &&
+    entry.key.version !== null && !sameVersion(entry.key.version, version) &&
+    documentStoragePath(entry.key.version, document.file) === entry.path && entry.sha256 === document.sha256);
 }
 
 function isCanonicalProjectPath(value: string): boolean {
@@ -4700,9 +4867,9 @@ function verifyNewProfileStorageConsistency(
   const allowMissingCore =
     before.history === null && isExplicitInitializedEmpty(before.semantic);
   const expectedDocumentPaths = sortUniqueStrings(
-    before.semantic.documents.map((document) =>
-      documentStoragePath(before.semantic.version, document.file),
-    ),
+    before.semantic.documents.filter(document => entryByPath.has(documentStoragePath(before.semantic.version, document.file)) ||
+      inheritedDocument(entryByPath.values(), before.semantic.version, document) === undefined)
+      .map(document => documentStoragePath(before.semantic.version, document.file)),
     "before.semantic.documents",
   );
   if (!expectedDocumentPaths.ok) return expectedDocumentPaths;
@@ -4724,7 +4891,9 @@ function verifyNewProfileStorageConsistency(
     );
   }
   for (const document of before.semantic.documents) {
-    const pathValue = documentStoragePath(before.semantic.version, document.file);
+    const ownPath = documentStoragePath(before.semantic.version, document.file);
+    const pathValue = entryByPath.has(ownPath) ? ownPath :
+      inheritedDocument(entryByPath.values(), before.semantic.version, document)?.path ?? ownPath;
     const loaded = requireLoadedEntry(
       entryByPath.get(pathValue),
       `before.storage.entries.${pathValue}`,
@@ -4815,6 +4984,13 @@ function verifyNewProfileStorageConsistency(
     if (!compared.ok) return compared;
   }
 
+  const retiringEntry = entryByPath.get(expected.retiringPath);
+  const originalPaths = retiringDocumentPaths(retiringEntry?.state === "loaded" ? retiringEntry.bytes : undefined);
+  let storedRetiringSchema = "ait-retirement-decisions/1";
+  if (retiringEntry?.state === "loaded") {
+    try { storedRetiringSchema = (JSON.parse(Buffer.from(retiringEntry.bytes).toString("utf8")) as { schema: string }).schema; }
+    catch { return specsFailure("SOURCE_INVALID", "retiring record is invalid JSON", "before.storage.retiring"); }
+  }
   const expectedRetiring = canonicalRetiringEnvelope(
     {
       schema: "ait-spec-retiring/1",
@@ -4822,33 +4998,50 @@ function verifyNewProfileStorageConsistency(
       ...(before.semantic.continuation === undefined ? {} : { continuation: before.semantic.continuation }),
     },
     "before.semantic.retiring",
+    storedRetiringSchema === "ait-spec-retiring/1", originalPaths, storedRetiringSchema === "ait-spec-retiring/2",
   );
   if (!expectedRetiring.ok) return expectedRetiring;
-  const retiringEntry = entryByPath.get(expected.retiringPath);
   if (retiringEntry?.state === "absent" && allowMissingCore) {
     // Same explicit initialization exception as graph/index.
   } else {
     const loaded = requireLoadedEntry(retiringEntry, "before.storage.retiring");
     if (!loaded.ok) return loaded;
-    const parsed = decodeStrictJsonFile(
-      loaded.data,
-      specsSchema<{
-        schema: "ait-spec-retiring/1";
-        slices: Specs.RetiringSlice[];
-        continuation?: Specs.SpecContinuation;
-      }>(specsRetiringFileRaw),
-      "before.storage.retiring",
-    );
+    const raw = decodeStrictJsonFile(loaded.data, z.unknown(), "before.storage.retiring");
+    if (!raw.ok) return raw;
+    const originals = new Map<string, string>();
+    for (const slice of before.semantic.retiring) for (const document of slice.documents) {
+      const original = originalPaths.get(document.file + ":" + document.sha256);
+      if (original !== undefined) originals.set(original, document.content);
+    }
+    const sources = new Map<string, RetirementSource>();
+    for (const slice of before.semantic.retiring) {
+      const old = sources.get(slice.sourceRevision);
+      if (old === undefined) { sources.set(slice.sourceRevision, slice); continue; }
+      const merged: Record<string, unknown> = {};
+      for (const group of ["chunks", "documents", "edges", "artifacts", "testCoverage", "interfaceExports", "dependencyUses"] as const)
+        merged[group] = [...new Map([...old[group], ...slice[group]].map(item => [retirementMemberKey(group, item), item])).values()];
+      sources.set(slice.sourceRevision, merged as unknown as RetirementSource);
+    }
+    const parsed = decodeRetiringRecord(raw.data, originals, sources);
     if (!parsed.ok) return parsed;
+    const legacy = (raw.data as { schema: string }).schema === "ait-spec-retiring/1";
     const normalized = canonicalRetiringEnvelope(
       parsed.data,
       "before.storage.retiring",
+      legacy,
+      originalPaths,
+      storedRetiringSchema === "ait-spec-retiring/2",
     );
     if (!normalized.ok) return normalized;
+    const expectedEnvelope = legacy ? canonicalRetiringEnvelope({ schema: "ait-spec-retiring/1",
+      slices: before.semantic.retiring,
+      ...(before.semantic.continuation === undefined ? {} : { continuation: before.semantic.continuation }) },
+      "before.semantic.retiring", true) : expectedRetiring;
+    if (!expectedEnvelope.ok) return expectedEnvelope;
     const compared = compareCanonicalFile(
       loaded.data,
       normalized.data,
-      expectedRetiring.data,
+      expectedEnvelope.data,
       "before.storage.retiring",
     );
     if (!compared.ok) return compared;
@@ -5581,11 +5774,19 @@ function materializeParsedSpecStorage(
   if (!index.ok) return index;
   const indexBytes = encodeCanonicalFile(index.data);
   if (!indexBytes.ok) return indexBytes;
+  const storedRetiring = entryByPath.get(expected.retiringPath);
+  const unchangedRetiring = JSON.stringify(before.semantic.retiring) === JSON.stringify(after.retiring) &&
+    JSON.stringify(before.semantic.continuation) === JSON.stringify(after.continuation);
+  const retainedSchema = unchangedRetiring && storedRetiring?.state === "loaded"
+    ? (JSON.parse(Buffer.from(storedRetiring.bytes).toString("utf8")) as { schema: string }).schema : null;
   const retiringProjection = canonicalRetiringEnvelope({
     schema: "ait-spec-retiring/1",
     slices: after.retiring,
     ...(after.continuation === undefined ? {} : { continuation: after.continuation }),
-  }, "after.retiring");
+  }, "after.retiring", retainedSchema === "ait-spec-retiring/1", retiringDocumentPaths(
+    entryByPath.get(expected.retiringPath)?.state === "loaded"
+      ? (entryByPath.get(expected.retiringPath) as Extract<Specs.StorageEntry, { state: "loaded" }>).bytes : undefined),
+    retainedSchema === "ait-spec-retiring/2");
   if (!retiringProjection.ok) return retiringProjection;
   const retiringBytes = encodeCanonicalFile(retiringProjection.data);
   if (!retiringBytes.ok) return retiringBytes;
@@ -5620,6 +5821,13 @@ function materializeParsedSpecStorage(
   let hasChanges = false;
   for (const document of after.documents) {
     const path = documentStoragePath(after.version, document.file);
+    const inherited = entryByPath.has(path) ? undefined : inheritedDocument(entryByPath.values(), after.version, document);
+    if (inherited !== undefined) {
+      if (!bytesEqual(inherited.bytes, Buffer.from(document.content, "utf8")))
+        return specsFailure("SOURCE_INVALID", "inherited document content differs from its original bytes", "after.documents");
+      if (desired !== null) desired.set(inherited.path, inherited);
+      continue;
+    }
     if (
       !isCanonicalProjectPath(document.file) ||
       !isCanonicalProjectPath(path)
@@ -5780,14 +5988,19 @@ function materializeParsedSpecStorage(
     }
   }
   const desiredDocumentPaths = new Set(
-    after.documents.map((document) =>
-      documentStoragePath(after.version, document.file),
-    ),
+    after.documents.filter(document => desired.has(documentStoragePath(after.version, document.file)))
+      .map(document => documentStoragePath(after.version, document.file)),
   );
   const deletedPaths = new Set<string>();
   const archivedApplied = new Set<string>();
   for (const entry of before.storage.entries) {
     if (desired.has(entry.path)) continue;
+    if (entry.key.role === "document" && entry.key.version !== null &&
+        !sameVersion(entry.key.version, after.version)) {
+      // The prior file remains owned by its version. Once the working version
+      // changes/deletes that document it is no longer part of this read view.
+      continue;
+    }
     if (
       entry.key.role === "document" &&
       entry.key.version !== null &&

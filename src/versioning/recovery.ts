@@ -27,7 +27,7 @@ import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import { runGitSync } from "../git/runner.js";
 import {
-  listLayerSourcePaths, readLayerLifecycleState, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
+  listLayerSourcePaths, readLayerOrigin as readLayerLifecycleState, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
   type VersionState,
 } from "./version-manager.js";
 

@@ -307,7 +307,7 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
     const working = (): LayerWorkingState => JSON.parse(fs.readFileSync(stateFile, "utf8")) as LayerWorkingState;
     const initialSource = working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source;
     expect(working().schema).toBe("ait-layer-current/1");
-    const baseFile = path.join(root, working().base.path), baseBytes = fs.readFileSync(baseFile);
+    const baseReference = working().base;
     const changePrd = async (revision: number, client = publicClient(root)): Promise<T.EvolutionWrittenResult> => {
       const discussion = await prdAnalyze(client);
       expect(discussion.evolution.required_decisions.map((item) => item.id).sort()).toEqual([prd, requirement].sort());
@@ -363,7 +363,8 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
     const latest = await fsdAnalyze();
     assertSources(latest.evolution, 2, 3);
     expect(working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source).toEqual(acceptedSource);
-    expect(fs.readFileSync(baseFile)).toEqual(baseBytes);
+    expect(working().base).toEqual(baseReference);
+    expect(fs.existsSync(path.join(root, "project-docs/.meta/spec-lifecycle/v1.0.base.json"))).toBe(false);
     const sourceFile = path.join(root, acceptedSource.path), sourceBytes = fs.readFileSync(sourceFile);
     fs.rmSync(sourceFile); // Deliberate negative fixture; a public read cannot repair this source from history.
     const missing = bytes(root);

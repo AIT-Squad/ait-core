@@ -445,6 +445,15 @@ async function e3PersistSemantic(workspace: E3Workspace, before: Specs.MutationS
   const materialized = e3Data(materializeSpecStorage({
     before, after, history: before.history, profileState: before.profileState,
   }), "materialize ordinary sources");
+  if (after.version.kind === "baseline" && after.retiring.length > 0) {
+    // Explicit historical provider fixture: old baseline archives are readable,
+    // while current version writes use version-owned retirement decisions.
+    const original = materialized.writes.changes.find(change => change.path.endsWith("/spec-retiring/baseline.json"));
+    if (original?.action !== "write") throw new Error("Historical retirement fixture has no source write");
+    const canonicalValue = (value: unknown): unknown => value === null || typeof value !== "object" ? value : Array.isArray(value)
+      ? value.map(canonicalValue) : Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonicalValue(item)]));
+    original.bytes = Buffer.from(JSON.stringify(canonicalValue({ schema: "ait-spec-retiring/1", slices: after.retiring })) + "\n");
+  }
   await e3Apply([materialized.writes], "persist ordinary sources");
   const current = e3Data(await readMutationSnapshot({
     project: workspace.project, version: after.version,

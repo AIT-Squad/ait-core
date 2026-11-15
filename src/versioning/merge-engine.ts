@@ -28,10 +28,13 @@ import { evaluateGovernance, type GovernanceFinding } from "../new-model/governa
 import { readVersionArtifacts, verifyGenerationReceipts } from "../orchestration/generation-receipts.js";
 import {
   assertSpecIntegrity, buildReconciliation, inputFingerprint,
-  readFinalConfirmation, evaluateFinalVersion, listLayerSourcePaths, versionMetadataLayout,
-  type FinalVersionEvaluation, type ConflictPolicy,
+  readFinalConfirmation, listLayerSourcePaths, versionMetadataLayout,
+  type ConflictPolicy,
 } from "./version-manager.js";
-import { proposePromotion } from "../specgraph/model.js";
+import type { Specs } from "../doc-model/schemas.js";
+import { proposeConfirmedPromotion } from "../specgraph/model.js";
+import { readMutationSnapshot } from "../specgraph/snapshot.js";
+import type { Outcome as AcceptanceOutcome } from "../evidence/acceptance.js";
 import * as RepositoryHistory from "../init/repository-history.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import * as Registry from "../evidence/registry.js";
@@ -227,7 +230,8 @@ async function restoreMergeFiles(project: Protocol.ProjectContext, saved: MergeF
 
 /** Select normal version sources and evidence, never unrelated directory contents. */
 async function collectMergeSourcePaths(input: {
-  project: Protocol.ProjectContext; version: string; evaluation: FinalVersionEvaluation;
+  project: Protocol.ProjectContext; version: string;
+  evaluation: { baseline: Specs.MutationSnapshot; snapshot: Specs.MutationSnapshot; acceptance: AcceptanceOutcome };
   changes: Foundation.Write[];
 }): Protocol.AsyncResult<string[]> {
   const paths = new Set<string>();
@@ -333,21 +337,16 @@ export async function mergeVersion(input: {
     if (!confirmed.ok) return staleMergeConfirmation(confirmed);
     if (confirmed.data === null) return mergeFailure("CONFIRMATION_REQUIRED", "merge has no actual final confirmation");
     if (confirmed.data.result.confirmationToken !== confirmationToken) return mergeFailure("CONFIRMATION_STALE", "confirmation token does not match the saved current result");
-    const evaluation = await evaluateFinalVersion({ project, version });
-    if (!evaluation.ok) return staleMergeConfirmation(evaluation);
-    if (evaluation.data.fingerprint !== confirmed.data.result.fingerprint ||
-        mergeCanonical(evaluation.data.confirmation) !== mergeCanonical(confirmed.data.confirmation) ||
-        mergeCanonical(evaluation.data.artifactPaths) !== mergeCanonical(confirmed.data.request.artifactPaths) ||
-        metadata.data.meta.lifecycle?.mutationRevision !== confirmed.data.request.source.mutationRevision ||
-        metadata.data.meta.code_result !== confirmed.data.result.binding.hostCommit ||
-        metadata.data.meta.revert_anchor?.docs_ref !== version) {
-      return mergeFailure("CONFIRMATION_STALE", "merge content, evidence, or binding differs from final confirmation");
-    }
+    const baseline = await readMutationSnapshot({ project, version: { kind: "baseline" } }); if (!baseline.ok) return baseline;
+    const snapshot = await readMutationSnapshot({ project, version: { kind: "version", id: version } }); if (!snapshot.ok) return snapshot;
+    if (baseline.data.revision !== confirmed.data.request.source.baselineRevision ||
+        snapshot.data.revision !== confirmed.data.request.source.mutationRevision)
+      return mergeFailure("CONFIRMATION_STALE", "merge requires the confirmed version and its original baseline");
+    const evaluation = { baseline: baseline.data, snapshot: snapshot.data, acceptance: confirmed.data.result.acceptance };
     const code = verifyMergeCodeBinding(project, confirmed.data.result.binding.hostCommit);
     if (!code.ok) return code;
-    const proposal = proposePromotion({
-      baseline: evaluation.data.baseline, working: evaluation.data.snapshot,
-      validation: evaluation.data.validation, evidence: evaluation.data.evidence,
+    const proposal = proposeConfirmedPromotion({
+      baseline: evaluation.baseline, working: evaluation.snapshot,
       confirmed: confirmed.data.confirmation,
     });
     if (!proposal.ok) return proposal;
@@ -366,7 +365,7 @@ export async function mergeVersion(input: {
         mergePathIdentity(proposal.data.writes.scope.root) !== mergePathIdentity(project.cwd)) {
       return mergeFailure("MUTATION_CONFLICT", "merge participants duplicate paths or use another project");
     }
-    const sources = await collectMergeSourcePaths({ project, version, evaluation: evaluation.data, changes });
+    const sources = await collectMergeSourcePaths({ project, version, evaluation, changes });
     if (!sources.ok) return sources;
     const originals = await captureMergeFiles(project, changes.map((change) => change.path));
     if (!originals.ok) return originals;

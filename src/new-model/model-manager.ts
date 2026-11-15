@@ -117,7 +117,7 @@ import {
   readVersionHeader,
   readLayerWorkingState,
   planLayerWorkingState,
-  prepareLayerSource,
+  prepareLayerChange,
   readLayerSource,
   type VersionHeader,
   type LayerWorkingCapture,
@@ -3656,7 +3656,7 @@ async function checkAcceptedArtifactAnalysis(snapshot: Specs.MutationSnapshot, s
     if (dispositions.length !== 1 || accepted.length !== 1 ||
         accepted[0]!.designFingerprint !== fileDesignFingerprint(snapshot.semantic, binding.tdd))
       return lifecycleFailure("MIGRATION_INCOMPLETE", "Selected artifact lacks its complete current design decision", { file: source.path, chunk: binding.owner });
-    const original = await readLayerSource({ project: snapshot.semantic.project, version: state.version, source: accepted[0]!.source });
+    const original = await readLayerSource({ project: snapshot.semantic.project, version: state.version, source: accepted[0]!.source }, snapshot);
     if (!original.ok) return original;
     const originalMigration = original.data.migration;
     if (fileDesignFingerprint(original.data, binding.tdd) !== accepted[0]!.designFingerprint ||
@@ -3829,7 +3829,7 @@ Protocol.AsyncResult<{ snapshot: Specs.Snapshot; referenceRevision: Protocol.Sha
     entry.layer === (scope.kind === "decompose" ? "fsd" : scope.kind));
   if (accepted.length > 1) return lifecycleFailure("SOURCE_INVALID", "Target has multiple accepted source references", { file: scope.file });
   const source = accepted[0]?.source ?? context.working.state.base;
-  const snapshot = await readLayerSource({ project, version: context.header.version, source });
+  const snapshot = await readLayerSource({ project, version: context.header.version, source }, context.current);
   return snapshot.ok ? lifecycleSuccess({ snapshot: snapshot.data, referenceRevision: source.revision }) : snapshot;
 }
 
@@ -4202,12 +4202,15 @@ export async function applyLayerDecisionInContext(input: ApplyLayerDecisionInput
     workingState.originalRequest ??= { text: parsed.data.request, fingerprint: requestTextFingerprint(parsed.data.request) };
     workingState.pending = pending.data;
     workingState.acceptedFiles = workingState.acceptedFiles.filter((entry) => entry.file !== scope.file);
-    if (proposal.data.after.semantic.documents.some((document) => document.file === scope.file)) {
-      const accepted = acceptedSourceSnapshot(proposal.data.after.semantic, bundle.data, scope.file, parsed.data.changes);
-      if (!accepted.ok) return accepted;
-      const prepared = await prepareLayerSource({ project: parsed.data.project, version, snapshot: accepted.data });
-      if (!prepared.ok) return prepared;
-      sourceWrites.push(prepared.data.writes);
+    const accepted = proposal.data.after.semantic.documents.some((document) => document.file === scope.file)
+      ? acceptedSourceSnapshot(proposal.data.after.semantic, bundle.data, scope.file, parsed.data.changes)
+      : lifecycleSuccess(null);
+    if (!accepted.ok) return accepted;
+    const prepared = await prepareLayerChange({ project: parsed.data.project, version, file: scope.file,
+      before: current.data, after: proposal.data.after, accepted: accepted.data });
+    if (!prepared.ok) return prepared;
+    sourceWrites.push(prepared.data.writes);
+    if (prepared.data.source !== null) {
       workingState.acceptedFiles.push({ file: scope.file, layer: parsed.data.layer, batchId: batch.id,
         designFingerprint: fileDesignFingerprint(proposal.data.after.semantic, scope.file), source: prepared.data.source });
       workingState.acceptedFiles.sort((left, right) => compareLifecycleText(left.file, right.file));

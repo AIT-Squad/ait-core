@@ -3985,8 +3985,8 @@ function baselineProjection(
     source: { ...chunk.source, version: baselineVersion },
   }));
   const withoutRevision: Omit<Specs.Snapshot, "revision"> = {
-    // Current continuation choices belong to the working version only. The
-    // immutable archive can carry forward without activating an old selection.
+    // Completed origins stay with their version files and graph. A new baseline
+    // contains the effective specification, not copies of retired contexts.
     profile: "spec-evolution/1",
     project: baseline.semantic.project,
     version: baselineVersion,
@@ -3997,7 +3997,7 @@ function baselineProjection(
     testCoverage: sortCoverage(working.semantic.testCoverage),
     interfaceExports: sortExports(working.semantic.interfaceExports),
     dependencyUses: sortUses(working.semantic.dependencyUses),
-    retiring: [...working.semantic.retiring].sort((left, right) => compareText(left.id, right.id)),
+    retiring: [],
   };
   const revision = hashSnapshot(withoutRevision);
   return revision.ok ? success({ ...withoutRevision, revision: revision.data }) : revision;
@@ -4157,6 +4157,32 @@ export function proposePromotion(input: {
     validation: validation.data,
   });
   if (!proof.ok) return proof;
+  return materializePromotion(baseline.data, working.data, proof.data);
+}
+
+/** Promote the already confirmed version without repeating its terminal audit. */
+export function proposeConfirmedPromotion(input: {
+  baseline: Specs.MutationSnapshot; working: Specs.MutationSnapshot; confirmed: Specs.Confirmation;
+}): Protocol.Result<Specs.Proposal> {
+  const history = hashHistory(input.working.history); if (!history.ok) return history;
+  if (input.baseline.semantic.version.kind !== "baseline" || input.working.semantic.version.kind !== "version" ||
+      !sameProject(input.baseline.semantic.project, input.working.semantic.project) ||
+      input.confirmed.semanticRevision !== input.working.semantic.revision ||
+      input.confirmed.storageFingerprint !== input.working.storage.fingerprint ||
+      input.confirmed.policyFingerprint !== input.working.policy.fingerprint ||
+      input.confirmed.historyFingerprint !== history.data) {
+    return failure("CONFIRMATION_STALE", "Promotion requires the specification bound to its saved confirmation.", { field: "confirmed" });
+  }
+  return materializePromotion(input.baseline, input.working, {
+    passed: true, issues: [], fingerprint: input.confirmed.reportFingerprint,
+  });
+}
+
+function materializePromotion(baselineSnapshot: Specs.MutationSnapshot, workingSnapshot: Specs.MutationSnapshot,
+  confirmedReport: Protocol.CheckReport): Protocol.Result<Specs.Proposal> {
+  const baseline = { data: baselineSnapshot }, working = { data: workingSnapshot };
+  const history = workingSnapshot.history;
+  if (history === null) return failure("CONFIRMATION_REQUIRED", "Promotion requires its version change record.");
   const semantic = baselineProjection(baseline.data, working.data);
   if (!semantic.ok) return semantic;
 
@@ -4172,7 +4198,7 @@ export function proposePromotion(input: {
   const materialized = materializeSpecStorage({
     before: baseline.data,
     after: semantic.data,
-    history: working.data.history,
+    history,
     profileState: provisionalProfile,
   });
   if (!materialized.ok) return materialized;
@@ -4199,9 +4225,9 @@ export function proposePromotion(input: {
   return success({
     before: baseline.data.revision,
     after: { ...afterWithoutRevision, revision: revision.data },
-    history: working.data.history,
+    history,
     writes: materialized.data.writes,
-    report: proof.data,
+    report: confirmedReport,
     touched: sortedUnique([
       ...baseline.data.semantic.chunks.map((chunk) => chunk.id),
       ...working.data.semantic.chunks.map((chunk) => chunk.id),

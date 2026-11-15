@@ -15,7 +15,7 @@ import * as Generation from "../orchestration/generation-receipts.js";
 import type * as Protocol from "../protocol/types.js";
 import { readTestScope } from "../specgraph/model.js";
 import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
-import { readFinalAcceptanceSources, readVersionSnapshot, versionMetadataLayout } from "../versioning/version-manager.js";
+import { readFinalAcceptanceSources, readVersionHeader, versionMetadataLayout } from "../versioning/version-manager.js";
 
 export interface Command { executable: string; args: string[]; cwd: Protocol.AbsolutePath;
   env?: Readonly<Record<string, string>>; timeoutMs?: number; }
@@ -271,6 +271,24 @@ function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan): Protocol.Resul
 function substantivePlan(plan: Plan): unknown {
   return { version: plan.version, targets: plan.targets, runs: plan.runs, after: plan.after,
     runFingerprints: plan.runFingerprints, sources: plan.sources };
+}
+
+function bindPlanDefaultCommand(plan: Plan, snapshot: Specs.Snapshot, command: string): Plan {
+  if (plan.sources.defaultCommand === command) return plan;
+  const sources = { ...plan.sources, defaultCommand: command }, fingerprints = new Map<string, string>();
+  for (const run of plan.runs) {
+    const target = plan.targets.find(item => item.id === run.target)!;
+    const graph = graphSources(snapshot, target, run) as { artifacts: Specs.ArtifactBinding[] };
+    const paths = new Set(graph.artifacts.map(item => item.target));
+    fingerprints.set(run.id, sha(canonical({ policy: POLICY, version: plan.version, run, target, graph,
+      prerequisites: plan.after.find(item => item.run === run.id)!.prerequisites.map(id => ({ id, fingerprint: fingerprints.get(id) })),
+      artifacts: sources.artifacts.filter(item => paths.has(item.path)),
+      configurationFingerprint: sources.configurationFingerprint, defaultCommand: command })));
+  }
+  const rebound: Plan = { ...plan, sources, reusableEvidenceIds: [],
+    runFingerprints: plan.runs.map(run => ({ runId: run.id, fingerprint: fingerprints.get(run.id)! })) };
+  rebound.fingerprint = sha(canonical(substantivePlan(rebound))); rebound.id = `ap-${rebound.fingerprint}`;
+  return rebound;
 }
 function parsedPlan(value: unknown, historical = false): Protocol.Result<Plan> {
   const parsed = parse<Plan>(historical ? legacyPlanSchema : planSchema, value, "plan");
@@ -610,15 +628,6 @@ function planFromObservation(snapshot: Specs.Snapshot, generation: Generation.Re
   saved: Plan, sources: ExecutionSources): Protocol.Result<Plan> {
   return planAcceptance({ version: saved.version, snapshot, affected: [], generation, existing: evidence, configuredRuns: saved.runs, sources });
 }
-async function rebuildPlan(project: Protocol.ProjectContext, plan: Plan, configurationOverride?: Config.Snapshot): Protocol.AsyncResult<Plan> {
-  const snapshot = await readSpecSnapshot({ project, version: { kind: "version", id: plan.version } }); if (!snapshot.ok) return snapshot;
-  const configuration = configurationOverride === undefined ? await readConfiguration({ project, profile: snapshot.data.profile }) : success(configurationOverride);
-  if (!configuration.ok) return configuration;
-  const generation = await Generation.readGenerationRecords({ project, version: { kind: "version", id: plan.version } }); if (!generation.ok) return generation;
-  const existing = await readRawRecords(project, plan.version); if (!existing.ok) return existing;
-  const sources = await collectSources(project, snapshot.data, configuration.data); if (!sources.ok) return sources;
-  return planFromObservation(snapshot.data, generation.data, existing.data.evidence, plan, sources.data);
-}
 async function readEvidenceLogs(project: Protocol.ProjectContext, version: string, evidence: Evidence[], payloads: ReadonlyMap<string, LedgerPayload>): Protocol.AsyncResult<ObservedLogs> {
   const copied = evidence.map((item) => ({ ...item })); const issues: Protocol.Issue[] = [];
   for (const item of copied) {
@@ -681,14 +690,16 @@ export async function readCurrentAcceptanceFacts(input: { project: Protocol.Proj
     const configuration = await readConfiguration({ project: project.data, profile: snapshot.data.profile }); if (!configuration.ok) return configuration;
     const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
     const saved = stored.data.value?.plan ?? null;
+    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, saved), raw.data.payloads); if (!logs.ok) return logs;
     let current: Plan | null = null;
     if (saved !== null) {
       const sources = await collectSources(project.data, snapshot.data, configuration.data); if (!sources.ok) return sources;
-      const rebuilt = planFromObservation(snapshot.data, generation.data, raw.data.evidence, saved, sources.data); if (!rebuilt.ok) return rebuilt; current = rebuilt.data;
+      const rebuilt = planFromObservation(snapshot.data, generation.data, logs.data.evidence, saved, sources.data); if (!rebuilt.ok) return rebuilt; current = rebuilt.data;
     }
-    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, current), raw.data.payloads); if (!logs.ok) return logs;
-    const records = recordsFromObservation(snapshot.data, raw.data, current, logs.data); if (!records.ok) return records;
-    if (current !== null) { const rebuilt = planFromObservation(snapshot.data, generation.data, records.data.evidence, current, current.sources); if (!rebuilt.ok) return rebuilt; current = rebuilt.data; }
+    const projectedLogs: ObservedLogs = { ...logs.data, evidence: logs.data.evidence.map(item =>
+      current === null || current.runFingerprints.find(run => run.runId === item.runId)?.fingerprint === item.sourceFingerprint ? item :
+        { ...item, status: "stale", reason: "Current run sources differ from the execution sources" }) };
+    const records = recordsFromObservation(snapshot.data, raw.data, current, projectedLogs); if (!records.ok) return records;
     return success({ version: input.version, snapshot: snapshot.data, generation: generation.data,
       configuration: configurationFromObservation(configuration.data, scope.data, stored.data.value, current), records: records.data, currentPlan: current });
   } catch (error) { return caught(error, "readCurrentAcceptanceFacts"); }
@@ -738,8 +749,7 @@ export async function readAcceptanceConfiguration(input: { project: Protocol.Pro
       check: { passed: false, issues: [issue("NO_ACTIVE_VERSION", "No active version has an acceptance plan")], fingerprint: snapshot.data.revision } });
     const stored = await readStoredPlan(project.data, active.data.version); if (!stored.ok) return stored;
     const plan = stored.data.value?.plan ?? null;
-    const current = plan === null ? success<Plan | null>(null) : await rebuildPlan(project.data, plan); if (!current.ok) return current;
-    return success(configurationFromObservation(configuration.data, scope.data, stored.data.value, current.data));
+    return success(configurationFromObservation(configuration.data, scope.data, stored.data.value, plan));
   } catch (error) { return caught(error, "readAcceptanceConfiguration"); }
 }
 export async function configureAcceptance(input: { project: Protocol.ProjectContext; command: string; plan?: Plan;
@@ -748,15 +758,17 @@ export async function configureAcceptance(input: { project: Protocol.ProjectCont
     if (!inputObject(input, ["project", "command", "plan", "publicPlan"], ["project", "command"]) || typeof input.command !== "string" || input.command.trim() === "" || input.command.includes("\0"))
       return fail("USAGE_ERROR", "configureAcceptance input is invalid");
     const project = projectCheck(input.project); if (!project.ok) return project;
-    const active = await readVersionSnapshot({ project: project.data }); if (!active.ok) return active;
+    const active = await readVersionHeader({ project: project.data }); if (!active.ok) return active;
     if (active.data.phase === "merged") return fail("PHASE_NOT_OPEN", "Merged acceptance configuration is read-only");
     const supplied = input.plan === undefined ? null : parsedPlan(input.plan); if (supplied !== null && !supplied.ok) return supplied;
     if (supplied?.ok && supplied.data.version !== active.data.version) return fail("ACCEPTANCE_PLAN_INVALID", "Acceptance plan belongs to another version");
     const snapshot = await readSpecSnapshot({ project: project.data, version: { kind: "version", id: active.data.version } }); if (!snapshot.ok) return snapshot;
     const configuration = await readConfiguration({ project: project.data, profile: snapshot.data.profile }); if (!configuration.ok) return configuration;
     const proposal = proposeLocalConfiguration({ snapshot: configuration.data, patch: { acceptance_command: input.command }, expectedFingerprint: configuration.data.fingerprint }); if (!proposal.ok) return proposal;
-    const current = supplied?.ok ? await rebuildPlan(project.data, supplied.data, proposal.data.after) : success<Plan | null>(null); if (!current.ok) return current;
-    const plan = current.data;
+    const plan = supplied?.ok ? bindPlanDefaultCommand(supplied.data, snapshot.data, input.command) : null;
+    if (plan !== null && (plan.sourceRevision !== snapshot.data.revision ||
+        plan.sources.configurationFingerprint !== sha(canonical(configurationProjection(proposal.data.after)))))
+      return fail("ACCEPTANCE_PLAN_STALE", "Supplied plan does not belong to the selected specification and configuration");
     const publicPlan = input.publicPlan === undefined ? null : publicPlanCheck(input.publicPlan, plan, project.data, active.data.version);
     if (publicPlan !== null && !publicPlan.ok) return publicPlan;
     const stored = await readStoredPlan(project.data, active.data.version); if (!stored.ok) return stored;
@@ -765,7 +777,8 @@ export async function configureAcceptance(input: { project: Protocol.ProjectCont
     const tracked = await configurationStateWrites(project.data, active.data.version, proposal.data.after); if (!tracked.ok) return tracked;
     const committed = await commitWriteSet({ writeSet: { scope: { root: project.data.cwd }, changes: [...proposal.data.writes.changes,
       { path: planPath(active.data.version), before: stored.data.before, action: "write", bytes: bytes(value) }, ...tracked.data.changes] } }); if (!committed.ok) return committed;
-    return readAcceptanceConfiguration({ project: project.data });
+    const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
+    return success(configurationFromObservation(proposal.data.after, scope.data, value, plan));
   } catch (error) { return fail("WRITE_FAILED", `configureAcceptance: ${error instanceof Error ? error.message : String(error)}`); }
 }
 export async function readAcceptanceRecords(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; targets?: Protocol.ChunkId[] }): Protocol.AsyncResult<Records> {
@@ -778,9 +791,8 @@ export async function readAcceptanceRecords(input: { project: Protocol.ProjectCo
     const raw = await readRawRecords(project.data, input.version); if (!raw.ok) return raw;
     const stored = await readStoredPlan(project.data, input.version); if (!stored.ok) return stored;
     const saved = stored.data.value?.plan ?? null;
-    const current = saved === null ? success<Plan | null>(null) : await rebuildPlan(project.data, saved); if (!current.ok) return current;
-    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, current.data), raw.data.payloads); if (!logs.ok) return logs;
-    return recordsFromObservation(snapshot.data, raw.data, current.data, logs.data, input.targets);
+    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, saved), raw.data.payloads); if (!logs.ok) return logs;
+    return recordsFromObservation(snapshot.data, raw.data, saved, logs.data, input.targets);
   } catch (error) { return caught(error, "readAcceptanceRecords"); }
 }
 export async function readAcceptanceView(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; mode?: "current" | "historical" }): Protocol.AsyncResult<AcceptanceView> {
@@ -791,7 +803,7 @@ export async function readAcceptanceView(input: { project: Protocol.ProjectConte
     const mode = input.mode ?? "current";
     const historical = mode === "historical" ? await readFinalAcceptanceSources({ project: project.data, version: input.version }) : null;
     if (historical !== null && !historical.ok) return historical;
-    if (mode === "current") { const state = await readVersionSnapshot({ project: project.data, version: input.version }); if (!state.ok) return state; }
+    if (mode === "current") { const state = await readVersionHeader({ project: project.data, version: input.version }); if (!state.ok) return state; }
     const snapshot = historical?.ok ? success(historical.data.snapshot.semantic) : await readSpecSnapshot({ project: project.data, version: { kind: "version", id: input.version } }); if (!snapshot.ok) return snapshot;
     const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
     const saved = await readStoredPlan(project.data, input.version); if (!saved.ok) return saved;
@@ -995,17 +1007,22 @@ function makeOutcome(plan: Plan, evidence: Evidence[], selected: ReadonlySet<str
     evidence: ordered, changedFiles, issues: allIssues };
 }
 export async function executeAcceptance(input: { project: Protocol.ProjectContext; plan: Plan; purpose: "acceptance.run" | "version.confirm";
-  onProgress?: Protocol.ProgressHandler }): Protocol.AsyncResult<Outcome> {
+  onProgress?: Protocol.ProgressHandler; facts?: CurrentAcceptanceFacts }): Protocol.AsyncResult<Outcome> {
   let started = false;
   try {
-    if (!inputObject(input, ["project", "plan", "purpose", "onProgress"], ["project", "plan", "purpose"]) ||
+    if (!inputObject(input, ["project", "plan", "purpose", "onProgress", "facts"], ["project", "plan", "purpose"]) ||
       !["acceptance.run", "version.confirm"].includes(input.purpose) || input.onProgress !== undefined && typeof input.onProgress !== "function")
       return fail("USAGE_ERROR", "executeAcceptance input is invalid");
     const project = projectCheck(input.project); if (!project.ok) return project;
     const supplied = parsedPlan(input.plan); if (!supplied.ok) return supplied;
-    const state = await readVersionSnapshot({ project: project.data, version: supplied.data.version }); if (!state.ok) return state;
+    const state = await readVersionHeader({ project: project.data, version: supplied.data.version }); if (!state.ok) return state;
     if (!["tdd-confirm", "version-confirmed"].includes(state.data.phase)) return fail("TDD_NOT_CONFIRMED", "Acceptance requires a confirmed TDD design");
-    const facts = await readCurrentAcceptanceFacts({ project: project.data, version: supplied.data.version }); if (!facts.ok) return facts;
+    const facts = input.facts === undefined
+      ? await readCurrentAcceptanceFacts({ project: project.data, version: supplied.data.version })
+      : success(input.facts);
+    if (!facts.ok) return facts;
+    if (facts.data.version !== supplied.data.version || facts.data.snapshot.project.cwd !== project.data.cwd)
+      return fail("SOURCE_INVALID", "Acceptance facts belong to another invocation project or version");
     const plan = facts.data.currentPlan;
     if (plan === null || plan.fingerprint !== supplied.data.fingerprint || facts.data.configuration.plan?.fingerprint !== plan.fingerprint)
       return fail("ACCEPTANCE_PLAN_STALE", "Acceptance plan is not the saved current plan");

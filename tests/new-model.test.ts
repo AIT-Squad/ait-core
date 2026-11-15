@@ -5422,7 +5422,7 @@ describe("unit_model_manager | current pending and accepted sources", () => {
     const opened = await e25Working(fixture);
     const childSource = opened.acceptedFiles.find((entry) => entry.file === E2_CHILD_FSD_FILE)!;
     expect(childSource).toBeDefined();
-    const fixedBase = fs.readFileSync(e2ProjectPath(fixture, opened.base.path));
+    const fixedBase = opened.base;
     const propose = vi.spyOn(specProposals, "proposeSpecChange");
     const impact = vi.spyOn(specQueries, "queryImpact");
     const expectReadFacts = async () => {
@@ -5487,7 +5487,7 @@ describe("unit_model_manager | current pending and accepted sources", () => {
       e25ExpectDiscussionSource(next, "before", source, E2_CHILD_RESPONSIBILITY);
       expect(next.input.beforeRelations).toEqual(expect.arrayContaining(source.edges));
       expect(e2ReadLedger(fixture).base).toEqual(opened.base);
-      expect(fs.readFileSync(e2ProjectPath(fixture, opened.base.path))).toEqual(fixedBase);
+      expect((await e25Working(fixture)).base).toEqual(fixedBase);
     } finally { propose.mockRestore(); impact.mockRestore(); }
   });
 
