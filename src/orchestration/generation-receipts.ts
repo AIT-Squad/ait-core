@@ -1249,6 +1249,7 @@ async function generationManifest(input: {
   snapshot: Specs.Snapshot;
   context: GenerationSourceContext;
   policy?: Evidence.SourceEntry;
+  round?: { instanceId: string; tddEpoch: number };
 }): Protocol.AsyncResult<Evidence.Manifest> {
   const configuration = input.policy === undefined ? await readConfiguration({
     project: input.snapshot.project,
@@ -1326,11 +1327,15 @@ async function generationManifest(input: {
   });
   if (!policy.ok) return policy;
   if (input.snapshot.version.kind === "version") {
-    const lifecycle = await readLayerLifecycleState({project:input.snapshot.project,version:input.snapshot.version.id});
-    if (!lifecycle.ok) return lifecycle;
+    let round=input.round;
+    if(round===undefined){
+      const lifecycle = await readLayerLifecycleState({project:input.snapshot.project,version:input.snapshot.version.id});
+      if (!lifecycle.ok) return lifecycle;
+      round={instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd};
+    }
     const bound=add({kind:"graph",id:"generation-instance",view:"current",projection:"record",
       version:copyProtocolVersion(input.snapshot.version),state:"loaded",
-      sha256:digest(canonical({instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd}))});
+      sha256:digest(canonical(round))});
     if (!bound.ok) return bound;
   }
   return Evidence.bindSources({
@@ -2221,6 +2226,178 @@ async function snapshotForRecords(project:Protocol.ProjectContext,version:Protoc
   const current=await readMutationSnapshot({project,version});
   return current.ok?resultSuccess(current.data.semantic):current;
 }
+
+/** A completed deletion keeps the version and records that actually performed it. */
+export interface InheritedRetirement {
+  sliceId: string;
+  owner: Protocol.ChunkId;
+  tdd: Protocol.SpecFile;
+  target: Protocol.ProjectPath;
+  sourceVersion: Protocol.VersionId;
+  delivery: DeliveryRecord;
+  receipt: DeletedReceipt;
+  deliveryRecord: Evidence.Record<Evidence.EvidenceVersion>;
+  receiptRecord: Evidence.Record<Evidence.EvidenceVersion>;
+}
+
+/** Internal read only join of an unchanged opening obligation and its real merged result. */
+export async function readInheritedRetirements(input: {
+  project: Protocol.ProjectContext;
+  snapshot: Specs.Snapshot;
+}): Protocol.AsyncResult<InheritedRetirement[]> {
+  const object = plainRecord(input);
+  if (object === null || !exactKeys(object, ["project", "snapshot"]) ||
+      !validGenerationProject(input.project)) {
+    return resultFailure("USAGE_ERROR", "readInheritedRetirements requires project and snapshot");
+  }
+  const parsed = SpecsSnapshotSchema.safeParse(input.snapshot);
+  if (!parsed.success) return resultFailure("SOURCE_INVALID", "Inherited retirement snapshot is invalid");
+  const snapshot = parsed.data;
+  if (!sameProjectContext(input.project, snapshot.project)) {
+    return resultFailure("STALE_INPUT", "Inherited retirement snapshot belongs to another project");
+  }
+  if (snapshot.version.kind !== "version" ||
+      !snapshot.retiring.some((slice) => slice.obligations.length > 0)) return resultSuccess([]);
+  const version = snapshot.version.id;
+  const metadata = await versionIdentity(input.project, version);
+  if (!metadata.ok) return metadata;
+  const lifecycle = await readLayerLifecycleState({ project: input.project, version });
+  if (!lifecycle.ok) return lifecycle;
+  if (metadata.data.lifecycle?.protocol === "spec-lifecycle/2" &&
+      metadata.data.lifecycle.baseRevision !== lifecycle.data.state.base.revision) {
+    return resultFailure("SOURCE_INVALID", "Inherited retirement opening base differs from its version");
+  }
+  const base = lifecycle.data.state.base.semantic;
+  if (!sameProjectContext(input.project, base.project) || !sameProtocolVersion(base.version, snapshot.version)) {
+    return resultFailure("SOURCE_INVALID", "Inherited retirement opening base has another project or version identity");
+  }
+  const candidateTargets = new Set<string>();
+  const candidates: {
+    slice: Specs.RetiringSlice;
+    binding: Specs.ArtifactBinding;
+    obligation: Specs.RetiringSlice["obligations"][number];
+    matches: InheritedRetirement[];
+  }[] = [];
+  for (const slice of snapshot.retiring) {
+    const original = base.retiring.filter((entry) => entry.id === slice.id);
+    if (original.length !== 1 || canonical(original[0]) !== canonical(slice)) continue;
+    for (const obligation of slice.obligations) {
+      if (snapshot.artifacts.some((entry) => entry.target === obligation.target)) continue;
+      const bindings = slice.artifacts.filter((entry) =>
+        entry.owner === obligation.owner && entry.target === obligation.target);
+      if (bindings.length !== 1 || slice.artifacts.filter((entry) => entry.tdd === bindings[0]!.tdd).length !== 1) {
+        return resultFailure("SOURCE_INVALID", "Inherited retirement has no unique original owner", { file: obligation.target });
+      }
+      if (candidateTargets.has(obligation.target)) {
+        return resultFailure("SOURCE_INVALID", "Inherited retirement target has multiple original obligations", { file: obligation.target });
+      }
+      candidateTargets.add(obligation.target);
+      candidates.push({ slice, binding: bindings[0]!, obligation, matches: [] });
+    }
+  }
+  if (candidates.length === 0) return resultSuccess([]);
+  const current = await readDecodedGenerationLedger({ project: input.project, version: snapshot.version });
+  if (!current.ok) return current;
+  const originals = await readOriginals(input.project, version, lifecycle.data.state.instanceId);
+  if (!originals.ok) return originals;
+  let pending = candidates.filter(({ binding }) =>
+    !current.data.entries.some((entry) => (entry.payload.type === "delivery" ? entry.payload.delivery.target :
+      entry.payload.type === "receipt" ? entry.payload.receipt.target : entry.payload.reuse.target) === binding.target) &&
+    !originals.data.originals.entries.some((entry) => entry.target === binding.target && entry.state === "loaded"));
+  if (pending.length === 0) return resultSuccess([]);
+  for (const candidate of [...pending]) {
+    const fact = await inspectRawArtifactFact(input.project, candidate.binding.target);
+    if (!fact.ok) return fact;
+    if (fact.data.state !== "absent") pending = pending.filter((entry) => entry !== candidate);
+  }
+  const eligible = [...pending];
+  const visited = new Set<string>([version]);
+  let basedOn = metadata.data.dependencies.based_on;
+  while (pending.length > 0 && basedOn !== null && basedOn !== undefined) {
+    if (!isGenerationVersion(basedOn) || visited.has(basedOn)) {
+      return resultFailure("SOURCE_INVALID", "Inherited retirement version baseline chain is invalid");
+    }
+    visited.add(basedOn);
+    const sourceVersion = basedOn;
+    const sourceMeta = await versionIdentity(input.project, sourceVersion);
+    if (!sourceMeta.ok) return sourceMeta;
+    if (sourceMeta.data.phase !== "merged" && sourceMeta.data.merged_at === null) {
+      return resultFailure("SOURCE_INVALID", "Inherited retirement baseline version is not merged");
+    }
+    const source = await readFinalAcceptanceSources({ project: input.project, version: sourceVersion });
+    if (!source.ok) return source;
+    const sourceSnapshot = source.data.snapshot.semantic;
+    const retained = pending.filter((candidate) => {
+      const slices = sourceSnapshot.retiring.filter((slice) => slice.id === candidate.slice.id);
+      return slices.length === 1 && canonical(slices[0]) === canonical(candidate.slice);
+    });
+    if (retained.length === 0) break;
+    const decoded = await readDecodedGenerationLedger({ project: input.project, version: { kind: "version", id: sourceVersion } });
+    if (!decoded.ok) return decoded;
+    let sourceRound: { instanceId: string; tddEpoch: number } | undefined;
+    for (const candidate of retained) {
+      const { binding, obligation } = candidate;
+      if (sourceSnapshot.artifacts.some((entry) => entry.target === binding.target)) {
+        return resultFailure("SOURCE_INVALID", "Historical retirement target still has an active owner", { file: binding.target });
+      }
+      const receipts = decoded.data.entries.filter((entry) => entry.active && entry.payload.type === "receipt" &&
+        entry.payload.receipt.artifactAction === "delete" && entry.payload.receipt.tdd === binding.tdd &&
+        entry.payload.receipt.target === binding.target);
+      if (receipts.length > 1) return resultFailure("SOURCE_INVALID", "Historical retirement has multiple active delete receipts", { file: binding.target });
+      const entry = receipts[0];
+      if (entry?.payload.type !== "receipt" || entry.payload.receipt.artifactAction !== "delete") continue;
+      const receipt = entry.payload.receipt;
+      const parents = decoded.data.entries.filter((item) => item.active && item.payload.type === "delivery" && item.record.id === receipt.deliveryId);
+      const parent = parents[0];
+      const deliveries = decoded.data.entries.filter((item) => item.active && item.payload.type === "delivery" &&
+        (item.payload.delivery.tdd === binding.tdd || item.payload.delivery.target === binding.target));
+      if (parents.length !== 1 || parent?.payload.type !== "delivery" || deliveries.length !== 1 || deliveries[0] !== parent ||
+          decoded.data.entries.some((item) => item.active && item.payload.type === "reuse" && item.payload.reuse.target === binding.target)) {
+        return resultFailure("SOURCE_INVALID", "Historical retirement receipt has no unique active delivery", { file: binding.target });
+      }
+      const delivery = parent.payload.delivery;
+      if (delivery.artifactAction !== "delete" || delivery.tdd !== binding.tdd || delivery.target !== binding.target ||
+          delivery.retirementSource !== undefined || receipt.retirementSource !== undefined ||
+          delivery.beforeArtifactSha256 === null || delivery.beforeArtifactSha256 !== receipt.beforeArtifactSha256 ||
+          !sameProtocolVersion(delivery.version, receipt.version) ||
+          obligation.evidenceId !== null && obligation.evidenceId !== receipt.id ||
+          canonical(parent.payload.expected.artifacts) !== canonical([{ path: binding.target, sha256: receipt.beforeArtifactSha256 }]) ||
+          canonical(parent.record.manifest) !== canonical(entry.record.manifest) ||
+          canonical(entry.payload.changedFiles) !== canonical([binding.target]) ||
+          receipt.id !== stableId("grc", { deliveryId: delivery.id, action: "delete", targetSha256: null })) {
+        return resultFailure("SOURCE_INVALID", "Historical retirement receipt does not match its exact owner, before hash and delivery", { file: binding.target });
+      }
+      const policies = parent.record.manifest.sources.filter((item) => item.kind === "policy" && item.id === "generation-policy");
+      if (policies.length !== 1 || policies[0]!.view !== "current" || policies[0]!.projection !== "record" ||
+          policies[0]!.version !== null || policies[0]!.state !== "loaded" || !isGenerationSha(policies[0]!.sha256)) {
+        return resultFailure("SOURCE_INVALID", "Historical retirement has no unique original policy source", { file: binding.target });
+      }
+      if(sourceRound===undefined){
+        const sourceLifecycle=await readLayerLifecycleState({project:input.project,version:sourceVersion});
+        if(!sourceLifecycle.ok)return sourceLifecycle;
+        if(sourceLifecycle.data.state.instanceId!==source.data.instanceId)
+          return resultFailure("SOURCE_INVALID","Historical retirement belongs to another confirmed working round",{file:binding.target});
+        sourceRound={instanceId:sourceLifecycle.data.state.instanceId,tddEpoch:sourceLifecycle.data.state.epochs.tdd};
+      }
+      const manifest = await currentManifestForDelivery({ snapshot: sourceSnapshot, delivery,
+        stored: parent.record.manifest, policy: policies[0]!, round: sourceRound });
+      if (!manifest.ok) return manifest;
+      const fresh = Evidence.compareSources({ stored: parent.record.manifest, current: manifest.data });
+      if (!fresh.ok) return fresh;
+      if (fresh.data.status !== "fresh") {
+        return resultFailure("SOURCE_INVALID", "Historical retirement delivery no longer matches its complete original sources", { file: binding.target });
+      }
+      candidate.matches.push({ sliceId: candidate.slice.id, owner: binding.owner, tdd: binding.tdd, target: binding.target,
+        sourceVersion, delivery: { ...delivery, active: true }, receipt: { ...receipt, active: true },
+        deliveryRecord: parent.record, receiptRecord: entry.record });
+    }
+    pending = retained.filter((candidate) => candidate.matches.length === 0);
+    basedOn = sourceMeta.data.dependencies.based_on;
+  }
+  return resultSuccess(eligible.flatMap((candidate) => candidate.matches).sort((left, right) =>
+    compare(left.sliceId, right.sliceId) || compare(left.owner, right.owner) || compare(left.target, right.target)));
+}
+
 export async function readGenerationRecords(input:{
   project:Protocol.ProjectContext;version:Protocol.VersionRef;tdd?:Protocol.SpecFile;mode?:"current"|"historical";
 }):Protocol.AsyncResult<Records>{
@@ -2687,7 +2864,12 @@ export async function planDeliveryRegistration(input:{
   const owner=artifactOwner(snapshot,context.tdd,context.target);if(!owner.ok)return owner;
   const fact=await inspectArtifactFact(snapshot.project,context.target);if(!fact.ok)return fact;
   if(!contextArtifactMatchesFact(context.artifact,fact.data))return resultFailure("STALE_INPUT","Target differs from context",{file:context.target});
-  if(action==="delete" && fact.data.state!=="loaded")return resultFailure("SOURCE_MISSING","Delete requires a loaded original target");
+  if(action==="delete" && fact.data.state!=="loaded"){
+    const inherited=await readInheritedRetirements({project:snapshot.project,snapshot});if(!inherited.ok)return inherited;
+    if(inherited.data.some(entry=>entry.tdd===context.tdd && entry.target===context.target))
+      return resultFailure("GENERATION_INVALID","The inherited retirement already has its historical completed deletion",{file:context.target});
+    return resultFailure("SOURCE_MISSING","Delete requires a loaded original target");
+  }
   const manifest=await generationManifest({snapshot,context});if(!manifest.ok)return manifest;
   const decoded=await readDecodedGenerationLedger({project:snapshot.project,version:snapshot.version});if(!decoded.ok)return decoded;
   const expected:ExpectedArtifactObservation={artifacts:[{path:context.target,sha256:fact.data.state==="loaded"?fact.data.sha256:null}],fingerprint:""};
@@ -2870,6 +3052,8 @@ async function currentManifestForDelivery(input: {
   delivery: Omit<DeliveryRecord, "active">;
   stored: Evidence.Manifest;
   before?: Specs.Snapshot;
+  policy?: Evidence.SourceEntry;
+  round?: { instanceId: string; tddEpoch: number };
 }): Protocol.AsyncResult<Evidence.Manifest> {
   let context: Protocol.Result<GenerationSourceContext>;
   if (input.delivery.artifactAction === "write") {
@@ -2934,6 +3118,8 @@ async function currentManifestForDelivery(input: {
   const current = await generationManifest({
     snapshot: input.snapshot,
     context: context.data,
+    ...(input.policy === undefined ? {} : { policy: input.policy }),
+    ...(input.round === undefined ? {} : { round: input.round }),
   });
   if (!current.ok) return current;
   // Preserve the stored policy identity; a policy protocol change is stale,
@@ -3122,11 +3308,12 @@ export async function verifyGeneration(input: {
   const issues = [...records.data.check.issues];
   const activeReceipts = records.data.receipts.filter((entry) => entry.active);
   const activeReuses = records.data.reuses.filter((entry) => entry.active);
-  const retirements=new Map<string,{tdd:string;target:string;source?:Specs.SelectedRetirementSource}>();
+  const inherited=await readInheritedRetirements({project,snapshot});if(!inherited.ok)return inherited;
+  const retirements=new Map<string,{tdd:string;target:string;sliceId?:string;owner?:string;source?:Specs.SelectedRetirementSource}>();
   for(const slice of snapshot.retiring)for(const obligation of slice.obligations){
     const binding=slice.artifacts.find(binding=>binding.owner===obligation.owner && binding.target===obligation.target);
     if(binding!==undefined && !snapshot.artifacts.some(current=>current.target===binding.target))
-      retirements.set(binding.tdd+"\0"+binding.target,{tdd:binding.tdd,target:binding.target});
+      retirements.set(binding.tdd+"\0"+binding.target,{tdd:binding.tdd,target:binding.target,sliceId:slice.id,owner:obligation.owner});
   }
   for(const resolution of snapshot.continuation?.resolutions ?? []){
     const origin=snapshot.continuation!.origins.find(origin=>origin.id===resolution.originId);
@@ -3136,6 +3323,8 @@ export async function verifyGeneration(input: {
       {tdd:origin.file,target:resolution.retirement.target,source:source.data});
   }
   for(const retirement of retirements.values()){
+    if(retirement.source===undefined && !changed.data.includes(retirement.target) && inherited.data.some(entry=>entry.sliceId===retirement.sliceId &&
+      entry.owner===retirement.owner && entry.tdd===retirement.tdd && entry.target===retirement.target))continue;
     const receipts=activeReceipts.filter(receipt=>receipt.artifactAction==="delete" && receipt.tdd===retirement.tdd &&
       receipt.target===retirement.target && sameRetirementSource(receipt.retirementSource,retirement.source));
     if(receipts.length!==1)issues.push(generationIssue("GENERATION_INVALID","Retirement requires one exact absent receipt",{file:retirement.target}));
@@ -3211,13 +3400,13 @@ function originalRef(project:Protocol.ProjectContext,version:string,entry:Origin
   const root=generationDirectory(project,version);
   return root.ok?resultSuccess(root.data+"/"+(entry.state==="loaded"?entry.bytesFile:"originals.json")):root;
 }
-async function readOriginals(project:Protocol.ProjectContext,version:string):Protocol.AsyncResult<{
+async function readOriginals(project:Protocol.ProjectContext,version:string,roundInstanceId?:string):Protocol.AsyncResult<{
   originals:ArtifactOriginalIndex;before:Foundation.Before;
 }>{
   const root=generationDirectory(project,version);if(!root.ok)return root;
-  const lifecycle=version==="baseline"?null:await readLayerLifecycleState({project,version});
+  const lifecycle=version==="baseline" || roundInstanceId!==undefined?null:await readLayerLifecycleState({project,version});
   if(lifecycle!==null && !lifecycle.ok)return lifecycle;
-  const instanceId=lifecycle?.ok?lifecycle.data.state.instanceId:"baseline:"+projectKey(project);
+  const instanceId=roundInstanceId??(lifecycle?.ok?lifecycle.data.state.instanceId:"baseline:"+projectKey(project));
   const state=await readBytes({scope:{root:project.cwd},path:root.data+"/originals.json"});if(!state.ok)return state;
   if(state.data.state==="unreadable")return resultFailure("READ_FAILED",state.data.issue.message,{issues:[state.data.issue]});
   if(state.data.state==="absent")return resultSuccess({

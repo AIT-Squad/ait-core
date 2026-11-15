@@ -29,7 +29,7 @@ import { IndexManager, IndexError, VersionIndexError, type VersionIndexStats } f
 import { CombinedView, SpecGraphStore, combinedView, extractTargetFile, makeUri, specType, type ViewNode } from "../specgraph/graph-model.js";
 import { scanContentRelations, scanPrdRequirementContract, validateInvariants, validateSpec } from "../new-model/validator.js";
 import { evaluateGovernance, governancePolicyFingerprint, type GovernanceFinding } from "../new-model/governance.js";
-import { generationFingerprint, readGenerationRecords, verifyGenerationReceipts,
+import { generationFingerprint, readGenerationRecords, readInheritedRetirements, verifyGenerationReceipts,
   type Records as GenerationRecords } from "../orchestration/generation-receipts.js";
 import { buildInterfaceReviewContext, evaluateInterfaceReview, readInterfaceReviewRecords,
   type InterfaceReviewContext, type InterfaceReviewStatus } from "../evidence/interface-review.js";
@@ -4410,10 +4410,23 @@ async function collectFinalFacts(input: {
       subjects: [binding.owner], targets: [binding.target], runId: null, status: "valid",
       recordFingerprint: stored.payloadHash, sourceFingerprint: stored.manifest.fingerprint }));
   }
+  const inheritedRetirements = await readInheritedRetirements({ project: input.project, snapshot: snapshot.data.semantic });
+  if (!inheritedRetirements.ok) return inheritedRetirements;
   for (const slice of snapshot.data.semantic.retiring) for (const obligation of slice.obligations) {
+    const binding = slice.artifacts.find((entry) => entry.owner === obligation.owner && entry.target === obligation.target);
+    const inherited = inheritedRetirements.data.find((entry) => entry.sliceId === slice.id &&
+      entry.owner === obligation.owner && entry.tdd === binding?.tdd && entry.target === obligation.target);
+    if (inherited !== undefined) {
+      // A completed inherited delete keeps its real historical evidence; it
+      // does not become a new delivery or an entry in this version's ledger.
+      checks.push(finalCheck({ id: inherited.receipt.id, kind: "retirement", subjects: [obligation.owner],
+        targets: [obligation.target], runId: null, status: "valid",
+        recordFingerprint: inherited.receiptRecord.payloadHash,
+        sourceFingerprint: inherited.receiptRecord.manifest.fingerprint }));
+      continue;
+    }
     const receipt = generation.data.receipts.find((entry) => entry.active && entry.artifactAction === "delete" &&
-      entry.target === obligation.target && entry.tdd === slice.artifacts.find((binding) =>
-        binding.owner === obligation.owner && binding.target === obligation.target)?.tdd &&
+      entry.target === obligation.target && entry.tdd === binding?.tdd &&
       (obligation.evidenceId === null || entry.id === obligation.evidenceId));
     const stored = receipt === undefined ? undefined : generation.data.ledger.records.find((record) => record.id === receipt.id);
     if (receipt === undefined || stored === undefined ||

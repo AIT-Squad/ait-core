@@ -6397,3 +6397,259 @@ console.log('v034 independent assertions completed run=' + runId);
   });
 });
 
+describe("unit_generation_coordinator | unit_version_manager | module_versioning_versioning_tests | v036_inherited_retirement", () => {
+  it("keeps A's real migration deletion through the B and C baselines, rejects damaged historical evidence and still gates a new current retirement", { timeout: 600_000 }, async () => {
+    await e3WithEnvironment(async () => {
+      const Generation = await import("../src/orchestration/generation-receipts.js");
+      const Api = await import("../src/api/operations.js");
+      const migration = await e3MigrationAtTdd();
+      const { root, project, original, snapshot } = migration;
+      const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "v036 actual legacy baseline");
+      const fixture: E4Fixture = { root, project, base: root.cwd, baseline, startBytes: original };
+      // The existing E4 TEST writes process observations outside the two managed artifacts.
+      fs.appendFileSync(path.join(root.cwd, ".git", "info", "exclude"), "\n/e4-process-events.jsonl\n");
+      const target = "src/demo.ts";
+      const before = await snapshot();
+      const retired = before.semantic.migration!.sourceChunks.find((chunk) => chunk.layer === "tdd" && chunk.containingChunk === null)!;
+      const optional = new Map(before.semantic.migration!.artifacts.filter((entry) => entry.owner === null)
+        .map((entry) => [entry.path, fs.readFileSync(path.join(root.cwd, entry.path))]));
+      const legacyFiles = new Map(metaHistoryDigests(root.meta));
+      const legacyChanges = new Set(e2ReadMeta(project, V).changes.map((id) => path.join("changes", id + ".yaml")));
+      for (const file of [...legacyFiles.keys()]) if (!legacyChanges.has(file) &&
+        ![path.join("versions", V + ".yaml"), "chunks-index-" + V + ".yaml", "specgraph-" + V + ".yaml"].includes(file)) legacyFiles.delete(file);
+
+      const testBirth = e3TestTddBirth();
+      for (const decision of testBirth.decisions) if (decision.action === "add") {
+        decision.content = decision.content.replaceAll(e3TEST_ARTIFACT, e4TEST_ARTIFACT);
+      }
+      testBirth.graph.artifactBindings.set[0]!.target = e4TEST_ARTIFACT;
+      const retirement = e3MigrationChanges({ snapshot: before.semantic, layer: "tdd", changes: testBirth });
+      retirement.migration!.chunks = retirement.migration!.chunks.map((entry) => ({ ...entry,
+        action: "retire", target_ids: [], reason: "完整审阅后明确退役旧 TDD；保留不可变旧来源供真实删除交付。" }));
+      retirement.migration!.artifacts = before.semantic.migration!.artifacts.filter((entry) => entry.owner !== null)
+        .map((entry) => ({ source_path: entry.path, before_sha256: entry.sha256,
+          action: "retire", target_tdd_root: null, reason: "旧属主与制品明确退出，必须由本轮实际删除回执闭合。" }));
+      await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, changes: retirement });
+      await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: e3ImplementationTddBirth() });
+      await e3KeepTestDesignAfterCoverageBirth(project);
+      e4Data(await confirmLayer({ project, layer: "tdd" }), "v036 A actual confirmed retirement design");
+      await e4Generate(fixture, e3IMPL_ARTIFACT);
+
+      const deletion = e4Data(await prepareGeneration({ project, tdd: retired.file, artifactAction: "delete" }), "v036 A real delete delivery");
+      if (deletion.mode !== "prepare") throw new Error("v036 retirement did not prepare its real delete delivery");
+      expect(deletion.delivery.record).toMatchObject({ version: { kind: "version", id: e3VERSION },
+        tdd: retired.file, target, artifactAction: "delete", beforeArtifactSha256: e3Sha256(original) });
+      fs.rmSync(path.join(root.cwd, target));
+      const absentWithoutReceipt = await snapshot();
+      expect(e4Data(await Generation.readInheritedRetirements({ project, snapshot: absentWithoutReceipt.semantic }),
+        "v036 a current migration retirement is not inherited")).toEqual([]);
+      const pendingDelete = e4Data(await Generation.verifyGeneration({ project,
+        version: { kind: "version", id: e3VERSION }, snapshot: absentWithoutReceipt.semantic, changedFiles: [] }),
+        "v036 actual absence does not replace A's current receipt");
+      expect(pendingDelete.passed).toBe(false);
+      expect(pendingDelete.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "GENERATION_INVALID", file: target }),
+      ]));
+      expect(await confirmVersion({ project, version: e3VERSION, accepted: true }))
+        .toMatchObject({ ok: false, code: "MIGRATION_INCOMPLETE" });
+      const completed = e4Data(await completeGeneration({ project, generationToken: deletion.delivery.token,
+        changedFiles: [target], artifactAction: "delete" }), "v036 A actual absent receipt");
+      if (completed.mode !== "result" || completed.receipt.artifactAction !== "delete") throw new Error("v036 A did not record its actual deletion");
+      const receipt = completed.receipt;
+      expect(receipt).toMatchObject({ version: { kind: "version", id: e3VERSION }, tdd: retired.file,
+        target, artifactAction: "delete", artifactState: "absent", beforeArtifactSha256: e3Sha256(original), active: true });
+      const aSnapshot = await snapshot();
+      const slice = aSnapshot.semantic.retiring.find((entry) => entry.obligations.some((obligation) =>
+        obligation.owner === retired.id && obligation.target === target));
+      if (slice === undefined) throw new Error("v036 A lost its real immutable retirement slice");
+      expect(slice.artifacts).toEqual(expect.arrayContaining([{ tdd: retired.file, owner: retired.id, target }]));
+      expect(slice.documents).toEqual(expect.arrayContaining(before.semantic.migration!.sourceDocuments.filter((entry) => entry.file === retired.file)));
+      const aRecords = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: e3VERSION } }), "v036 A original generation records");
+      expect(aRecords.receipts.filter((entry) => entry.active && entry.artifactAction === "delete")).toEqual([receipt]);
+      const aPlan = await e4Configure(fixture, {}, e3IMPL_ARTIFACT);
+      expect((await e4Run(fixture, aPlan)).passed).toBe(true);
+      const aEvents = fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"));
+      const aConfirmed = await e4Confirm(fixture, "v036 A final confirmation");
+      expect(aConfirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
+      expect(fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"))).toEqual(aEvents);
+      e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
+        confirmationToken: aConfirmed.confirmationToken }), "v036 A migration merge");
+      const promoted = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "v036 A promoted baseline");
+      expect(promoted.semantic.retiring).toEqual(aSnapshot.semantic.retiring);
+      expect(promoted.semantic.migration).toBeUndefined();
+      expect(e4Data(await readVersionSnapshot({ project, version: V }), "v036 actual predecessor remains legacy").phase).toBe("merged");
+      const ledgerDirectory = path.join(root.cwd, path.dirname(aRecords.ledger.index.path));
+      const ledgerBytes = treeDigest(ledgerDirectory);
+      const receiptFile = path.join(ledgerDirectory, "records", e3Sha256(receipt.id) + ".json");
+      const receiptBytes = fs.readFileSync(receiptFile);
+      const historicalFiles = metaHistoryDigests(root.meta);
+      const aHistory = treeDigest(path.join(root.root, "versions", e3VERSION));
+
+      const assertHistoricalDeletion = async (version: string) => {
+        const current = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "v036 " + version + " actual inherited source");
+        expect(current.semantic.migration).toBeUndefined();
+        expect(current.semantic.retiring).toEqual(aSnapshot.semantic.retiring);
+        expect(fs.existsSync(path.join(root.cwd, target))).toBe(false);
+        const inherited = e4Data(await Generation.readInheritedRetirements({ project, snapshot: current.semantic }), "v036 " + version + " exact original completion");
+        expect(inherited).toEqual([expect.objectContaining({ sliceId: slice.id, owner: retired.id,
+          tdd: retired.file, target, sourceVersion: e3VERSION, delivery: deletion.delivery.record, receipt })]);
+        expect(inherited[0]!.deliveryRecord.id).toBe(deletion.delivery.record.id);
+        expect(inherited[0]!.receiptRecord.id).toBe(receipt.id);
+        const records = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: version } }), "v036 " + version + " current ledger stays current");
+        expect(records.check.passed, JSON.stringify(records.check.issues)).toBe(true);
+        expect(records.deliveries.filter((entry) => entry.artifactAction === "delete")).toEqual([]);
+        expect(records.receipts.filter((entry) => entry.artifactAction === "delete")).toEqual([]);
+        expect(records.ledger.records.some((entry) => entry.id === receipt.id || entry.id === deletion.delivery.record.id)).toBe(false);
+        expect(records.reuses.filter((entry) => entry.active).map((entry) => entry.target).sort())
+          .toEqual([e3IMPL_ARTIFACT, e4TEST_ARTIFACT].sort());
+        const status = await Api.executeOperation(root.cwd, "generation.status", { version }) as import("../src/api/types.js").GenerationStatus;
+        expect(status.retirements).toEqual([expect.objectContaining({ tdd_root: retired.id, target_file: target,
+          status: "deleted", before_artifact_sha256: e3Sha256(original), findings: [] })]);
+        const selected = await Api.executeOperation(root.cwd, "generation.status", { version, tddRootId: retired.id }) as import("../src/api/types.js").GenerationStatus;
+        expect(selected.items).toEqual([]);
+        expect(selected.retirements).toEqual(status.retirements);
+        expect(await Api.executeOperation(root.cwd, "generation.verifyReceipts", { version })).toMatchObject({ passed: true, findings: [] });
+        expect(e4Data(await Generation.verifyGeneration({ project, version: { kind: "version", id: version },
+          snapshot: current.semantic, changedFiles: [] }), "v036 " + version + " current verification joins historical completion").passed).toBe(true);
+        const history = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: e3VERSION }, mode: "historical" }), "v036 original A ledger is still readable");
+        expect(history.ledger).toEqual(aRecords.ledger);
+        expect(history.receipts.find((entry) => entry.id === receipt.id)).toEqual(receipt);
+        expectSameDigest(ledgerBytes, treeDigest(ledgerDirectory));
+        expectSameDigest(aHistory, treeDigest(path.join(root.root, "versions", e3VERSION)));
+        for (const [file, hash] of historicalFiles) expect(metaHistoryDigests(root.meta).get(file)).toBe(hash);
+        for (const [file, bytes] of optional) expect(fs.readFileSync(path.join(root.cwd, file))).toEqual(bytes);
+        return current;
+      };
+
+      let previous = aSnapshot;
+      for (const [version, basedOn] of [["v1.1", e3VERSION], ["v1.2", "v1.1"]] as const) {
+        expect(e4Data(await openVersion({ project, version }), "v036 real successor open"))
+          .toMatchObject({ phase: "empty", basedOn });
+        await e4ExpectFreshBaselineRound(project, version, previous);
+        for (const layer of ["prd", "fsd", "tdd"] as const) await e4KeepLayer(fixture, version, layer);
+        const current = await assertHistoricalDeletion(version);
+
+        if (version === "v1.1") {
+          // Fault injection is confined to this TEST's genuine temporary project.
+          // Restore the exact original evidence bytes before continuing B and C.
+          for (const damage of ["missing", "corrupt"] as const) {
+            try {
+              if (damage === "missing") fs.rmSync(receiptFile);
+              else fs.writeFileSync(receiptFile, Buffer.concat([receiptBytes, Buffer.from("\ninvalid historical receipt\n")]));
+              expect(fs.existsSync(path.join(root.cwd, target))).toBe(false);
+              const refused = await Generation.readInheritedRetirements({ project, snapshot: current.semantic });
+              expect(refused.ok, damage + " historical evidence cannot be replaced with absence").toBe(false);
+              if (!refused.ok) expect(["SOURCE_INVALID", "SOURCE_MISSING"]).toContain(refused.code);
+              await expect(Api.executeOperation(root.cwd, "generation.status", { version, tddRootId: retired.id }))
+                .rejects.toMatchObject({ code: expect.stringMatching(/^(SOURCE_INVALID|SOURCE_MISSING)$/) });
+              await expect(Api.executeOperation(root.cwd, "generation.verifyReceipts", { version }))
+                .rejects.toMatchObject({ code: expect.stringMatching(/^(SOURCE_INVALID|SOURCE_MISSING)$/) });
+              const final = await confirmVersion({ project, version, accepted: true });
+              expect(final.ok, damage + " historical evidence must block final confirmation").toBe(false);
+              if (!final.ok) expect(["SOURCE_INVALID", "SOURCE_MISSING", "GENERATION_INVALID"]).toContain(final.code);
+              expect(e4Data(await readFinalConfirmation({ project, version }), "v036 damaged history cannot create a final confirmation")).toBeNull();
+            } finally { fs.writeFileSync(receiptFile, receiptBytes); }
+            expectSameDigest(ledgerBytes, treeDigest(ledgerDirectory));
+          }
+          await assertHistoricalDeletion(version);
+        }
+
+        const plan = await e4Configure(fixture, {}, e3IMPL_ARTIFACT, version);
+        expect((await e4Run(fixture, plan)).passed).toBe(true);
+        const events = fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"));
+        const confirmed = await e4Confirm(fixture, "v036 successor final confirmation", version);
+        expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
+        expect(fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"))).toEqual(events);
+        expect(await assertHistoricalDeletion(version)).toEqual(current);
+        e4Data(await mergeVersion({ project, version, accepted: true,
+          confirmationToken: confirmed.confirmationToken }), "v036 successor merge without another deletion");
+        previous = current;
+      }
+
+      // A later, real current retirement has a different slice, owner and target.
+      // Its absent artifact must not borrow A's completed historical deletion.
+      const version = "v1.3", nextFile = "tdd/[TDD]-v036_next_impl.md", nextRoot = "[TDD]-v036_next_impl";
+      const nextTarget = "src/v036_next.cjs";
+      expect(e4Data(await openVersion({ project, version }), "v036 open actual new retirement round").basedOn).toBe("v1.2");
+      await e4KeepLayer(fixture, version, "prd");
+      const fsdBefore = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "v036 current FSD before deciding the implementation mapping");
+      const fsdDocument = fsdBefore.semantic.documents.find((entry) => entry.file === e3FSD_FILE)!;
+      const mapping = e3EmptyGraph();
+      mapping.remove = fsdBefore.semantic.edges.filter((edge) => edge.rel === "details" && edge.src === e3FSD_RESP && edge.dst === e3IMPL_ROOT);
+      expect(mapping.remove).toHaveLength(1);
+      await e4ReviewApply(project, "fsd", { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT }, {
+        decisions: fsdDocument.chunks.map((range): Specs.Decision => ({ id: range.id, action: "keep",
+          before: { file: fsdDocument.file, documentSha256: fsdDocument.sha256, range },
+          reason: "在 FSD 开放阶段明确退出旧实现映射；保留接口正文，旧 TDD 由后续显式 origin 处置。" })), graph: mapping,
+      });
+      await e4KeepLayer(fixture, version, "fsd");
+      const afterFsd = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "v036 FSD mapping preserves the complete pending old implementation");
+      const origin = afterFsd.semantic.continuation?.origins.find((entry) => entry.file === e3IMPL_FILE);
+      if (origin === undefined) throw new Error("v036 FSD mapping did not retain its real old TDD origin");
+      const originSlice = afterFsd.semantic.retiring.find((entry) => entry.id === origin.sourceSliceId)!;
+      const document = originSlice.documents.find((entry) => entry.file === e3IMPL_FILE)!;
+      expect(afterFsd.semantic.documents.some((entry) => entry.file === e3IMPL_FILE)).toBe(false);
+      const next = e3ImplementationTddBirth();
+      const replace = (text: string) => text.replaceAll(e3IMPL_FILE, nextFile).replaceAll(e3IMPL_ROOT, nextRoot)
+        .replaceAll(e3IMPL_ARTIFACT, nextTarget).replaceAll("unit_generation_impl", "unit_v036_next_impl");
+      for (const decision of next.decisions) if (decision.action === "add") {
+        decision.id = replace(decision.id); decision.content = replace(decision.content);
+        decision.placement.file = nextFile;
+        if (decision.placement.after !== null) decision.placement.after = replace(decision.placement.after);
+      }
+      for (const node of next.graph.nodes.set) {
+        node.id = replace(node.id); node.file = nextFile;
+        if (node.containingChunk !== null) node.containingChunk = replace(node.containingChunk);
+      }
+      for (const edge of next.graph.add) { edge.src = replace(edge.src); edge.dst = replace(edge.dst); }
+      for (const binding of next.graph.artifactBindings.set) {
+        binding.tdd = nextFile; binding.owner = nextRoot; binding.target = nextTarget;
+      }
+      for (const coverage of next.graph.testCoverage.set) {
+        coverage.test = replace(coverage.test); coverage.subjects = coverage.subjects.map(replace);
+        coverage.unitTargets = coverage.unitTargets.map(replace);
+        coverage.requiredRuns = coverage.requiredRuns.map((run) => ({ ...run, id: replace(run.id),
+          testTdd: replace(run.testTdd), scenario: run.scenario === null ? null : replace(run.scenario) }));
+      }
+      await e4ReviewApply(project, "tdd", { kind: "tdd", file: nextFile, parent: e3FSD_RESP }, next);
+      await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP, originId: origin.id }, {
+        decisions: document.chunks.map((range): Specs.Decision => ({ id: range.id, action: "delete",
+          before: { file: document.file, documentSha256: document.sha256, range },
+          reason: "按已确认 FSD 映射明确退役完整旧 origin，实际制品删除仍须本轮回执。" })),
+        graph: e3EmptyGraph(), continuation: { originId: origin.id, action: "delete" },
+      });
+      await e4KeepLayer(fixture, version, "tdd");
+      await e4WriteReceipt(project, await e4Prepare(project, nextFile), e4Implementation);
+      await e4WriteReceipt(project, await e4Prepare(project, e3TEST_FILE), e4TestProgram +
+        "\nassert.equal(fs.existsSync(path.join(process.cwd(), 'src/generated.ts')), false);\n" +
+        "assert.equal(fs.existsSync(path.join(process.cwd(), 'src/demo.ts')), false);\n");
+      const pending = e4Data(await prepareGeneration({ project, tdd: e3IMPL_FILE, artifactAction: "delete" }), "v036 real current delete delivery");
+      if (pending.mode !== "prepare") throw new Error("v036 current retirement did not prepare a deletion");
+      expect(pending.delivery.record.target).toBe(e3IMPL_ARTIFACT);
+      fs.rmSync(path.join(root.cwd, e3IMPL_ARTIFACT));
+      const missingCurrent = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "v036 actual absence before current receipt");
+      const newlyRetired = missingCurrent.semantic.retiring.find((entry) => entry.id === origin.sourceSliceId);
+      expect(newlyRetired?.id).not.toBe(slice.id);
+      expect(newlyRetired).toBeDefined();
+      expect(missingCurrent.semantic.continuation?.resolutions.find((entry) => entry.originId === origin.id))
+        .toMatchObject({ action: "delete", retirement: { tddRoot: e3IMPL_ROOT, target: e3IMPL_ARTIFACT } });
+      const stillInherited = e4Data(await Generation.readInheritedRetirements({ project, snapshot: missingCurrent.semantic }), "v036 only A is inherited");
+      expect(stillInherited.map((entry) => ({ sliceId: entry.sliceId, owner: entry.owner, target: entry.target, sourceVersion: entry.sourceVersion })))
+        .toEqual([{ sliceId: slice.id, owner: retired.id, target, sourceVersion: e3VERSION }]);
+      const refusedCurrent = e4Data(await Generation.verifyGeneration({ project,
+        version: { kind: "version", id: version }, snapshot: missingCurrent.semantic, changedFiles: [] }), "v036 current missing receipt is still required");
+      expect(refusedCurrent.passed).toBe(false);
+      expect(refusedCurrent.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "GENERATION_INVALID", file: e3IMPL_ARTIFACT }),
+      ]));
+      // This current-origin negative checks Generation's exact receipt gate.
+      // A above covers final confirmation before its current delete receipt;
+      // D's mixed legacy archive and new continuation have separate final source gates.
+      const currentRecords = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: version } }), "v036 no invented current delete receipt");
+      expect(currentRecords.receipts.some((entry) => entry.artifactAction === "delete")).toBe(false);
+      expectSameDigest(ledgerBytes, treeDigest(ledgerDirectory));
+      for (const [file, hash] of legacyFiles) expect(metaHistoryDigests(root.meta).get(file)).toBe(hash);
+    });
+  });
+});
+

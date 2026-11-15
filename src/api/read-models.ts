@@ -459,10 +459,11 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
       documentSha256: origin.documentSha256, tddRoot: origin.root, target: resolution.retirement.target } satisfies Specs.SelectedRetirementSource };
   }) ?? [];
   const retiring = snapshot.retiring.flatMap((slice) => slice.artifacts.filter((binding) =>
-    slice.obligations.some((entry) => entry.owner === binding.owner && entry.target === binding.target)))
-    .concat(selected.map((entry) => entry.binding))
-    .filter((binding) => input.tddRootId === undefined || binding.owner === input.tddRootId);
-  const selectedFile = input.tddRootId === undefined ? undefined : [...active, ...retiring][0]?.tdd;
+    slice.obligations.some((entry) => entry.owner === binding.owner && entry.target === binding.target))
+    .map((binding) => ({ binding, sliceId: slice.id, selection: undefined as Specs.SelectedRetirementSource | undefined })))
+    .concat(selected.map((entry) => ({ binding: entry.binding, sliceId: entry.source.sourceSliceId, selection: entry.source })))
+    .filter(({ binding }) => input.tddRootId === undefined || binding.owner === input.tddRootId);
+  const selectedFile = input.tddRootId === undefined ? undefined : [...active, ...retiring.map((entry) => entry.binding)][0]?.tdd;
   if (input.tddRootId !== undefined && selectedFile === undefined) {
     if (pendingTargets?.length) return { version: input.version,
       enforcement: requireResult(await readConfiguration({ project, profile: snapshot.profile })).configuredPolicy.generationReceipts,
@@ -471,6 +472,8 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
   }
   const records = requireResult(await Generation.readGenerationRecords({ project, version: { kind: "version", id: input.version }, mode,
     ...(selectedFile === undefined ? {} : { tdd: selectedFile }) }));
+  const inherited = retiring.some((entry) => entry.selection === undefined)
+    ? requireResult(await Generation.readInheritedRetirements({ project, snapshot })) : [];
   const currentArtifactCodes = new Set(["GENERATION_ARTIFACT_MISSING", "GENERATION_ARTIFACT_CHANGED", "GENERATION_ARTIFACT_UNREADABLE"]);
   const findingsFor = (binding: Specs.ArtifactBinding) => records.check.issues.filter((issue) =>
     issue.chunk === undefined && issue.file === undefined || issue.chunk === binding.owner || issue.file === binding.target || issue.file === binding.tdd)
@@ -506,8 +509,14 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
     left.originId === right.originId && left.sourceSliceId === right.sourceSliceId && left.decisionSha256 === right.decisionSha256 &&
     left.bindingSha256 === right.bindingSha256 && left.documentSha256 === right.documentSha256 && left.sourceRevision === right.sourceRevision &&
     left.tddRoot === right.tddRoot && left.target === right.target && sameVersion(left.sourceVersion, right.sourceVersion);
-  for (const binding of retiring) {
-    const selection = selected.find((entry) => entry.binding.owner === binding.owner && entry.binding.target === binding.target)?.source;
+  for (const { binding, sliceId, selection } of retiring) {
+    const completed = selection === undefined ? inherited.find((entry) => entry.sliceId === sliceId &&
+      entry.owner === binding.owner && entry.tdd === binding.tdd && entry.target === binding.target) : undefined;
+    if (completed !== undefined) {
+      retirements.push({ tdd_root: binding.owner, target_file: binding.target, status: "deleted",
+        before_artifact_sha256: completed.receipt.beforeArtifactSha256, findings: findingsFor(binding) });
+      continue;
+    }
     const sameSelection = (source: Specs.SelectedRetirementSource | undefined): boolean => selection === undefined ? source === undefined : sameRetirement(source, selection);
     const delivery = [...records.deliveries].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
     const receipt = [...records.receipts].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
