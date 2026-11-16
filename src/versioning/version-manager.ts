@@ -1034,39 +1034,12 @@ function metaProjectPath(version: Protocol.VersionId): Protocol.ProjectPath {
 
 type EncodedBaseEntry = { path: string; key: Specs.StorageKey; state: "absent" } |
   { path: string; key: Specs.StorageKey; state: "loaded"; sha256: string; bytesBase64: string };
-type EncodedCheckpointStorageEntry = EncodedBaseEntry;
 interface EncodedBaseSnapshot { semantic: Omit<Specs.Snapshot, "project">;
   storage: Omit<Specs.StorageSnapshot, "project" | "entries"> & { entries: EncodedBaseEntry[] };
   policy: Specs.ValidationPolicy; profileState: Specs.ProfileState; history: Specs.ChangeHistory | null; revision: string; }
 interface EncodedVersionCheckpoint { schema: "ait-spec-checkpoint/1"; version: string; layer: string;
   phase: Protocol.Phase; mutationRevision: string; snapshot: EncodedBaseSnapshot; }
 const CHECKPOINT_SCHEMA = "ait-spec-checkpoint/1" as const;
-function copyProjectNeutralSnapshot(
-  snapshot: Specs.MutationSnapshot,
-): EncodedBaseSnapshot {
-  const { project: _semanticProject, ...semantic } = snapshot.semantic;
-  const { project: _storageProject, entries, ...storage } = snapshot.storage;
-  return {
-    semantic,
-    storage: {
-      ...storage,
-      entries: entries.map((entry): EncodedCheckpointStorageEntry =>
-        entry.state === "absent"
-          ? { path: entry.path, key: entry.key, state: "absent" }
-          : {
-              path: entry.path,
-              key: entry.key,
-              state: "loaded",
-              sha256: entry.sha256,
-              bytesBase64: Buffer.from(entry.bytes).toString("base64"),
-            }),
-    },
-    policy: snapshot.policy,
-    profileState: snapshot.profileState,
-    history: snapshot.history,
-    revision: snapshot.revision,
-  };
-}
 
 function encodeCanonicalJson(value: unknown): Uint8Array {
   return new Uint8Array(Buffer.from(`${canonicalJson(value)}\n`, "utf8"));
@@ -1950,12 +1923,6 @@ Protocol.AsyncResult<Protocol.ProjectPath[]> {
   } catch (error) { return caughtFailure(error, "cannot list layer source paths"); }
 }
 
-export function encodeLayerLifecycleState(state: LayerLifecycleState): Protocol.Result<Buffer> {
-  const checked = LayerLifecycleStateSchema.safeParse(state);
-  if (!checked.success) return failure("SOURCE_INVALID", "layer lifecycle state is invalid");
-  const snapshot = checkedMutationSnapshot(checked.data.base, "base"); if (!snapshot.ok) return snapshot;
-  return success(Buffer.from(encodeCanonicalJson({ ...checked.data, base: copyProjectNeutralSnapshot(snapshot.data) })));
-}
 export async function readLayerLifecycleState(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
 Protocol.AsyncResult<{ state: LayerLifecycleState; before: Buffer }> {
   try {

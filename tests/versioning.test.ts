@@ -106,7 +106,6 @@ import {
   evaluateFinalVersion,
   readLayerOrigin as readLayerLifecycleState,
   readLayerLifecycleState as readHistoricalLayerLifecycleState,
-  encodeLayerLifecycleState,
   readLayerWorkingState,
   prepareLayerSource,
   readLayerSource,
@@ -5509,9 +5508,15 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
       const fixture = await e3OpenFixture({ git: false }), project = fixture.project;
       const origin = e3Data(await readLayerLifecycleState({ project, version: e3VERSION }), "actual empty prestate for historical fixture").state;
       const original = { ...origin, base: e3Data(await readMutationSnapshot({ project, version: { kind: "version", id: e3VERSION } }), "historical full inline fixture") };
-      // This labelled compatibility fixture uses the original /2 encoder and
-      // genuine start hashes. It is never used to manufacture current progress.
-      const inlineBytes = e3Data(encodeLayerLifecycleState(original), "old inline lifecycle encoding");
+      // Historical wire data is a test input, not a production write capability.
+      // Its hashes and original bytes come from the genuine opened version.
+      const { project: _semanticProject, ...semantic } = original.base.semantic;
+      const { project: _storageProject, entries, ...storage } = original.base.storage;
+      const inlineBytes = Buffer.from(JSON.stringify({ ...original, base: { ...original.base, semantic,
+        storage: { ...storage, entries: entries.map(entry => entry.state === "absent" ? entry : {
+          path: entry.path, key: entry.key, state: entry.state, sha256: entry.sha256,
+          bytesBase64: Buffer.from(entry.bytes).toString("base64"),
+        }) } } }));
       const file = path.join(project.metaRoot, "spec-lifecycle", e3VERSION + ".json");
       fs.writeFileSync(file, inlineBytes);
       expect(fs.existsSync(path.join(project.metaRoot, "spec-lifecycle", e3VERSION + ".base.json"))).toBe(false);
@@ -5524,6 +5529,52 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
       expect(e3Data(await readVersionHistory({ project }), "inline historical view").versions).toHaveLength(1);
       expect(fs.readFileSync(file)).toEqual(inlineBytes);
       expectSameDigest(before, treeDigest(fixture.base));
+    });
+  });
+
+  it("v039_inline_read_only rejects apply, confirm and reopen without replacing historical bytes", { timeout: T }, async () => {
+    await e3WithEnvironment(async () => {
+      const fixture = await e3OpenFixture({ git: false }), project = fixture.project;
+      const base = e3Data(await readMutationSnapshot({ project, version: { kind: "version", id: e3VERSION } }), "original version input");
+      const file = path.join(project.metaRoot, "spec-lifecycle", e3VERSION + ".json");
+      const { project: _semanticProject, ...semantic } = base.semantic;
+      const { project: _storageProject, entries, ...storage } = base.storage;
+      // Retain the historical representation only inside this explicit fixture.
+      const historicalBase = { ...base, semantic, storage: { ...storage,
+        entries: entries.map(entry => entry.state === "absent" ? entry : {
+          path: entry.path, key: entry.key, state: entry.state, sha256: entry.sha256,
+          bytesBase64: Buffer.from(entry.bytes).toString("base64"),
+        }) } };
+      for (const operation of ["apply", "confirm", "reopen"] as const) {
+        if (operation === "confirm") await e3ReviewApply({ project, layer: "prd",
+          scope: { kind: "prd", file: e3PRD_FILE }, changes: e3PrdChanges() });
+        if (operation === "reopen") e3Data(await confirmLayer({ project, layer: "prd" }), "current format confirmation");
+        const currentBytes = fs.readFileSync(file);
+        const working = e3Data(await readLayerWorkingState({ project, version: e3VERSION }), "current format round");
+        if (working === null) throw new Error("Expected real current-format progress before historical fixture");
+        const inlineBytes = Buffer.from(JSON.stringify({ schema: "ait-layer-lifecycle/2", version: e3VERSION,
+          instanceId: working.state.instanceId, epochs: working.state.epochs,
+          originalRequest: working.state.originalRequest, base: historicalBase }));
+        fs.writeFileSync(file, inlineBytes);
+        const before = treeDigest(fixture.base);
+        expect(e3Data(await readHistoricalLayerLifecycleState({ project, version: e3VERSION }), "historical source remains readable").state.base).toEqual(base);
+        const result = operation === "apply" ? await (async () => {
+          const discussion = e3Data(await reviewLayer({ project, layer: "prd", request: e3REQUEST,
+            scope: { kind: "prd", file: e3PRD_FILE } }), "historical read-only discussion");
+          return applyLayerDecision({ project, layer: "prd", request: e3REQUEST,
+            contextToken: discussion.contextToken, changes: e3PrdChanges() });
+        })() : operation === "confirm" ? await confirmLayer({ project, layer: "prd" }) : await reopenLayer({ project, layer: "prd" });
+        expect(result).toMatchObject({ ok: false, code: "SOURCE_INVALID", error: "Historical inline lifecycle is read-only",
+          details: { effect: "none", issues: [expect.objectContaining({ file: "project-docs/.meta/spec-lifecycle/" + e3VERSION + ".json" })] } });
+        expect(fs.readFileSync(file)).toEqual(inlineBytes);
+        expectSameDigest(before, treeDigest(fixture.base));
+        fs.writeFileSync(file, currentBytes);
+      }
+      const reopened = e3Data(await reopenLayer({ project, layer: "prd" }), "current format still reopens");
+      expect(reopened.phase).toBe("prd-creating");
+      expect(fs.existsSync(path.join(project.metaRoot, "spec-lifecycle", e3VERSION + ".base.json"))).toBe(false);
+      expect(e3Data(await listLayerSourcePaths({ project, version: e3VERSION }), "current original references")
+        .some(source => source.includes("/sources/") || source.includes("/documents/"))).toBe(false);
     });
   });
 
