@@ -3247,6 +3247,483 @@ describe("module_root_real_corpus_migration", () => {
   }
 });
 
+// F4 consumes the retained F3 result directly. Selecting this group must never
+// initialize the installed-package or complete real-corpus replay fixtures.
+const F4_INPUT = process.env.AIT_F4_INPUT?.trim() || "";
+const F4_CASES = [
+  "PRD reopen and discard",
+  "FSD reopen and discard",
+  "TDD artifact restore, reopen and discard",
+  "restore v10.0 dual repositories",
+] as const;
+interface F4Fixture {
+  input: Data;
+  inputFile: string;
+  directory: string;
+  fixtureRoot: string;
+  script: string;
+  sourceInventory: Record<string, string>;
+  sourceRepositories: Data[];
+}
+let f4Fixture: F4Fixture | undefined;
+let f4FixturePromise: Promise<F4Fixture> | undefined;
+let f4Preparation: { input: Data; directory: string; fixtureRoot: string } | undefined;
+
+function saveF4Report(input: Data, directory: string, report: Data): void {
+  const text = JSON.stringify(report, null, 2) + "\n";
+  write(path.join(directory, "RESULT.json"), text);
+  write(path.join(input.output, "RESULT.json"), text);
+}
+async function prepareF4Fixture(): Promise<F4Fixture> {
+  const inputFile = path.resolve(F4_INPUT);
+  const input = inputRecord(JSON.parse(fs.readFileSync(inputFile, "utf8")),
+    ["schema", "runtime", "source", "review", "files", "artifact", "rounds", "userRequest", "output"], "F4");
+  expect(input.schema).toBe("ait-f4-acceptance/1");
+  expect(["v0.39", "v0.40"]).toContain(input.runtime.version);
+  const runtime = inputRecord(input.runtime, ["root", "version", "files",
+    ...(input.runtime.version === "v0.39" ? ["codeCommit"] : ["baseCodeCommit", "sourceHashes"])], "F4.runtime");
+  const runtimeIdentity: Data = { version: runtime.version, root: runtime.root };
+  if (runtime.version === "v0.39") {
+    expect(runtime.codeCommit).toMatch(/^[a-f0-9]{40,64}$/);
+    runtimeIdentity.codeCommit = runtime.codeCommit;
+  } else {
+    expect(runtime.baseCodeCommit).toMatch(/^[a-f0-9]{40,64}$/);
+    const sourceHashes = inputRecord(runtime.sourceHashes,
+      ["src/versioning/recovery.ts", "src/init/repository-history.ts"], "F4.runtime.sourceHashes");
+    for (const [file, sha256] of Object.entries(sourceHashes)) {
+      expect(sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(runtime.files[file], "Repair source must also be pinned in the runtime file manifest: " + file).toBe(sha256);
+      expect(hash(fs.readFileSync(path.join(runtime.root, file))), "Pinned F4 repair source differs: " + file).toBe(sha256);
+    }
+    runtimeIdentity.baseCodeCommit = runtime.baseCodeCommit;
+    runtimeIdentity.sourceHashes = { ...sourceHashes };
+  }
+  expect(input.source).toMatchObject({ currentVersion: "v10.1", targetVersion: "v10.0" });
+  expect(input.rounds).toEqual([{ version: "v10.2", layer: "prd" }, { version: "v10.3", layer: "fsd" }, { version: "v10.4", layer: "tdd" }]);
+  expect(input.files.map((item: Data) => item.layer)).toEqual(["prd", "fsd", "tdd"]);
+  expect(input.artifact).toMatchObject({ owner: "[TDD]-config_store", target: "src/foundation/config.ts", tdd: "tdd/[TDD]-config_store.md" });
+  for (const file of [input.runtime.root, input.source.root, input.output]) expect(path.isAbsolute(file)).toBe(true);
+  const source = path.resolve(input.source.root), output = path.resolve(input.output);
+  for (const [left, right] of [[source, output], [output, source]] as const) {
+    const relative = path.relative(left, right);
+    expect(relative !== "" && (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)),
+      "F4 output and source must be independent directories").toBe(true);
+  }
+  for (const [file, sha256] of Object.entries(input.runtime.files)) {
+    inputRelativePath(file, "F4 runtime file");
+    expect(sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(hash(fs.readFileSync(path.join(input.runtime.root, file))), "Pinned F4 runtime differs: " + file).toBe(sha256);
+  }
+  expect(Object.keys(input.runtime.files)).toContain("dist/src/index.js");
+  for (const name of ["context", "submission"]) {
+    const reference = input.review[name], bytes = fs.readFileSync(reference.file);
+    expect(bytes.length).toBe(reference.bytes);
+    expect(hash(bytes)).toBe(reference.sha256);
+  }
+  for (const selected of input.files as Data[]) {
+    const file = inputRelativePath(selected.file, "F4 selected specification");
+    const bytes = fs.readFileSync(path.join(projectDocs(source), "docs", file));
+    expect(hash(bytes), file).toBe(selected.sha256);
+    const parsed = inputData(parseSpecDocument({ file, version: { kind: "baseline" }, content: bytes.toString("utf8") }), file);
+    expect(selected.chunks.map((item: Data) => ({ id: item.id, before_hash: item.before_hash })).sort((a: Data, b: Data) => a.id.localeCompare(b.id)))
+      .toEqual(parsed.chunks.map((item) => ({ id: item.id, before_hash: item.source.sha256 })).sort((a, b) => a.id.localeCompare(b.id)));
+    for (const item of selected.chunks) expect(inputString(item.reason, "F4 keep reason")).not.toBe("");
+  }
+  expect(hash(fs.readFileSync(path.join(source, input.artifact.target)))).toBe(input.artifact.sha256);
+  requireMergedSourceVersion(source, input.source.currentVersion);
+  requireMergedSourceVersion(source, input.source.targetVersion);
+  const sourceRepositories: Data[] = [];
+  for (const root of [source, projectDocs(source)]) {
+    expect(fs.lstatSync(path.join(root, ".git")).isDirectory()).toBe(true);
+    for (const name of ["commondir", "objects/info/alternates", "objects/info/http-alternates"]) {
+      const file = path.join(root, ".git", name);
+      expect(!fs.existsSync(file) || fs.readFileSync(file, "utf8").trim() === "", "F4 requires independent Git history: " + file).toBe(true);
+    }
+    sourceRepositories.push(await realCorpusReadOnlyState(root, TIMEOUT));
+  }
+  expect(sourceRepositories[0]!.head.trim()).toBe(input.source.hostCommit);
+  expect(sourceRepositories[1]!.head.trim()).toBe(input.source.docsCommit);
+  expect(sourceRepositories[0]!.status, "Retained F3 host must be clean").toBe("");
+  const sourceInventory = continuationInventory(source);
+  fs.mkdirSync(output, { recursive: true });
+  const directory = fs.mkdtempSync(path.join(output, "f4-"));
+  const fixtureRoot = path.join(directory, "host"), script = path.join(directory, "f4-controller.mjs");
+  f4Preparation = { input, directory, fixtureRoot };
+  saveF4Report(input, directory, { complete: false, cases: [], sourcePreserved: false, fixtureRoot,
+    runtime: runtimeIdentity, restored: null });
+  fs.cpSync(source, fixtureRoot, { recursive: true, dereference: false, force: false, errorOnExist: true,
+    filter: (file) => !["node_modules", "dist"].includes(path.relative(source, file).split(path.sep)[0] ?? "") });
+  expect(continuationInventory(fixtureRoot)).toEqual(sourceInventory);
+  const hooks = path.join(directory, "empty-hooks"); fs.mkdirSync(hooks);
+  const checkedGit = async (root: string, args: string[]): Promise<string> => {
+    expect([fixtureRoot, projectDocs(fixtureRoot)]).toContain(root);
+    const result = await run("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c",
+      "core.hooksPath=" + hooks.replace(/\\/g, "/"), "-c", "commit.gpgSign=false", ...args], root);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    return result.stdout;
+  };
+  const tags: string[] = [];
+  for (const root of [fixtureRoot, projectDocs(fixtureRoot)]) {
+    tags.push(await checkedGit(root, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/tags"]));
+    await checkedGit(root, ["config", "--local", "core.hooksPath", hooks.replace(/\\/g, "/")]);
+    await checkedGit(root, ["config", "--local", "core.fsmonitor", "false"]);
+    await checkedGit(root, ["config", "--local", "core.autocrlf", "false"]);
+    await checkedGit(root, ["config", "--local", "user.name", "AIT F4 tests"]);
+    await checkedGit(root, ["config", "--local", "user.email", "ait-f4@example.invalid"]);
+    await checkedGit(root, ["config", "--local", "commit.gpgSign", "false"]);
+  }
+  const privateDocs = projectDocs(fixtureRoot);
+  expect(await checkedGit(privateDocs, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).toBe(sourceRepositories[1]!.status);
+  if (sourceRepositories[1]!.status !== "") {
+    // These are the retained, authorized storage-cleanup changes and old logs.
+    // Commit only their private copy; original historical tags still name their
+    // original commits and do not acquire the cleanup changes.
+    await checkedGit(privateDocs, ["add", "--all"]);
+    await checkedGit(privateDocs, ["commit", "-m", "Prepare retained F3 storage cleanup for independent F4 TEST"]);
+  }
+  for (const [index, root] of [fixtureRoot, privateDocs].entries()) {
+    expect(await checkedGit(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
+    expect(await checkedGit(root, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/tags"])).toBe(tags[index]);
+  }
+  expect((await checkedGit(privateDocs, ["rev-parse", "--verify", "v10.1^{commit}"])).trim()).toBe(input.source.docsCommit);
+  const report: Data = { complete: false, cases: [], sourcePreserved: false, fixtureRoot,
+    runtime: runtimeIdentity, restored: null };
+  saveF4Report(input, directory, report);
+  write(script, F4_CONTROLLER);
+  f4Fixture = { input, inputFile, directory, fixtureRoot, script, sourceInventory, sourceRepositories };
+  console.info("[system-contracts] independent F4 retained F3 copy: " + fixtureRoot + "; pinned runtime=" + input.runtime.version);
+  return f4Fixture;
+}
+
+const F4_CONTROLLER = String.raw`
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash,randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {pathToFileURL} from 'node:url';
+import {spawnSync} from 'node:child_process';
+const [inputFile,host,name]=process.argv.slice(2);
+const input=JSON.parse(fs.readFileSync(inputFile,'utf8')),directory=path.dirname(host),docs=path.join(host,'project-docs');
+assert.equal(path.resolve(process.cwd()),path.resolve(host));
+assert.equal(path.dirname(directory),path.resolve(input.output));
+const reportFile=path.join(directory,'RESULT.json'),progressFile=path.join(input.output,'progress.jsonl');
+const report=JSON.parse(fs.readFileSync(reportFile,'utf8'));
+const runtimeEntry=path.resolve(input.runtime.root,'dist/src/index.js');
+const {createCoreApi}=await import(pathToFileURL(runtimeEntry).href);
+const {parse}=createRequire(runtimeEntry)('yaml');
+const api=createCoreApi(),digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+let operation='case setup';
+function save(){const text=JSON.stringify(report,null,2)+'\n';fs.writeFileSync(reportFile,text);fs.writeFileSync(path.join(input.output,'RESULT.json'),text);}
+function log(event){const text=JSON.stringify({time:new Date().toISOString(),case:name,fixtureRoot:host,...event})+'\n';fs.appendFileSync(progressFile,text);fs.appendFileSync(path.join(directory,'progress.jsonl'),text);}
+async function ok(method,argument){
+  operation=method;log({operation:method,status:'started',version:argument?.version??null});
+  const [group,member]=method.split('.');
+  const result=argument===undefined?await api[group][member]():await api[group][member](argument);
+  if(result.ok!==true){report.failure={case:name,method,code:result.code,error:result.error,...(result.details===undefined?{}:{details:result.details})};save();log({operation:method,status:'failed',result});throw Error(method+': '+JSON.stringify(result));}
+  log({operation:method,status:'completed',phase:result.data.phase??null});return result.data;
+}
+function tree(root,exclude=[]){
+  const result={};if(!fs.existsSync(root))return result;
+  function visit(at){for(const entry of fs.readdirSync(at,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
+    if(at===root&&exclude.includes(entry.name))continue;
+    const full=path.join(at,entry.name);assert.equal(entry.isSymbolicLink(),false,full);
+    if(entry.isDirectory())visit(full);else{assert.equal(entry.isFile(),true,full);result[path.relative(root,full).replaceAll('\\','/')]=digest(fs.readFileSync(full));}
+  }}visit(root);return result;
+}
+function specs(){return {baseline:tree(path.join(docs,'docs')),versions:tree(path.join(docs,'versions'))};}
+function baseline(){const result=tree(path.join(docs,'docs'));for(const file of ['chunks-index.yaml','specgraph.yaml'])result['.meta/'+file]=digest(fs.readFileSync(path.join(docs,'.meta',file)));return result;}
+function artifacts(graph){const result={};for(const item of graph.specs){const binding=item.metadata.artifact_binding;if(binding){assert.equal(Object.hasOwn(result,binding.target),false,'Unique actual artifact path');result[binding.target]=digest(fs.readFileSync(path.join(host,binding.target)));}}return result;}
+function canonical(value){return Array.isArray(value)?'['+value.map(canonical).join(',')+']':value!==null&&typeof value==='object'?'{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonical(value[key])).join(',')+'}':JSON.stringify(value);}
+const sort=items=>[...items].sort((a,b)=>canonical(a).localeCompare(canonical(b)));
+function normalizedGraph(graph){
+  const ids=new Map(graph.specs.map(item=>[item.uri,item.chunk_id]));
+  return {nodes:sort(graph.specs.map(item=>({id:item.chunk_id,file:item.file,layer:item.type,role:item.metadata.role,containing_chunk:item.metadata.containingChunk}))),
+    edges:sort(graph.edges.map(item=>({src:ids.get(item.src),dst:ids.get(item.dst),rel:item.rel}))),
+    artifacts:sort(graph.specs.flatMap(item=>item.metadata.artifact_binding?[item.metadata.artifact_binding]:[])),
+    tests:sort(graph.specs.flatMap(item=>item.metadata.test_coverage?[item.metadata.test_coverage]:[])),
+    interfaces:sort(graph.specs.flatMap(item=>item.metadata.interface_exports??[])),
+    uses:sort(graph.specs.flatMap(item=>item.metadata.dependency_uses??[])),
+    pending_origins:graph.pending_origins??[],origin_edges:graph.origin_edges??[]};
+}
+function git(root,args,binary=false){
+  assert.ok(root===host||root===docs);
+  const result=spawnSync('git',['--no-optional-locks','-c','core.fsmonitor=false',...args],{cwd:root,encoding:binary?null:'utf8',windowsHide:true,maxBuffer:128*1024*1024,env:process.env});
+  assert.equal(result.error,undefined);assert.equal(result.status,0,String(result.stderr));return binary?result.stdout:result.stdout;
+}
+function verifyTrackedTree(root,commit){
+  assert.equal(git(root,['rev-parse','HEAD']).trim(),commit);
+  assert.equal(git(root,['status','--porcelain=v1','--untracked-files=all']),'');
+  const entries=git(root,['ls-tree','-r','-z',commit]).split('\0').filter(Boolean).map(line=>{const match=/^(\d+) blob ([a-f0-9]+)\t([\s\S]+)$/.exec(line);assert.ok(match,'Every selected tracked entry must be a real blob');return {mode:match[1],oid:match[2],file:match[3]};});
+  assert.deepEqual(git(root,['ls-files','-z']).split('\0').filter(Boolean).sort(),entries.map(item=>item.file).sort());
+  assert.ok(entries.length>0);
+  for(const entry of entries){
+    const file=path.resolve(root,entry.file),relative=path.relative(root,file);assert.ok(relative&&relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative));
+    const bytes=fs.readFileSync(file),actual=createHash(entry.oid.length===40?'sha1':'sha256').update(Buffer.from('blob '+bytes.length+'\0')).update(bytes).digest('hex');
+    assert.equal(actual,entry.oid,'Restored tracked bytes must equal the original target Git blob: '+entry.file);
+  }return entries.length;
+}
+const emptyGraph=()=>({nodes:{set:[],remove:[]},add:[],remove:[],artifacts:{set:[],remove:[]},tests:{set:[],remove:[]},interfaces:{set:[],remove:[]},uses:{set:[],remove:[]}});
+async function keep(layer){
+  const selected=input.files.find(item=>item.layer===layer);assert.ok(selected);
+  const intent={id:selected.root,file:selected.file,...(selected.parent===undefined?{}:{parent:selected.parent})};
+  const evolution={protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:input.userRequest}:{})};
+  const discussion=await ok(layer+'.create',{...intent,evolution});
+  assert.equal(discussion.mode,'discussion-context');assert.ok(discussion.context_token);assert.equal(discussion.evolution.scope.file,selected.file);
+  assert.equal(discussion.evolution.original_request,input.userRequest);
+  const required=discussion.evolution.required_decisions.map(item=>({id:item.id,before_hash:item.before_hash}));
+  const declared=selected.chunks.map(item=>({id:item.id,before_hash:item.before_hash}));
+  assert.equal(new Set(required.map(item=>item.id)).size,required.length);
+  assert.deepEqual(sort(required),sort(declared),'Required decisions must exactly equal the predetermined keep list; unknown pending is not auto-kept');
+  const sources=discussion.evolution.sources.filter(item=>item.file===selected.file&&item.view==='current'&&item.state==='active'&&item.projection==='document'&&item.hash===selected.sha256);
+  assert.equal(sources.length,1,'Keep requires the complete actual selected document');
+  assert.equal(digest(Buffer.from(sources[0].content)),selected.sha256);
+  assert.equal(sources[0].content,fs.readFileSync(path.join(docs,'docs',selected.file),'utf8'));
+  for(const decision of declared)assert.equal(sources[0].covered_chunks.filter(item=>item.id===decision.id&&item.hash===decision.before_hash&&item.file===selected.file).length,1);
+  const decisions=selected.chunks.map(item=>({id:item.id,before_hash:item.before_hash,reason:item.reason,action:'keep'}));
+  const written=await ok(layer+'.create',{...intent,contextToken:discussion.context_token,evolution:{...evolution,kind:'apply',decisions,graph:emptyGraph()}});
+  assert.equal(written.mode,'written');assert.deepEqual(sort(written.evolution.decisions),sort(decisions.map(({id,action})=>({id,action}))));
+}
+async function confirmFsd(){
+  const previous=JSON.parse(fs.readFileSync(input.review.context.file,'utf8')).data;
+  const original=JSON.parse(fs.readFileSync(input.review.submission.file,'utf8')).review;
+  const context=await ok('fsd.confirm',{reviewContext:true});
+  assert.equal(previous.request_fingerprint,original.requestFingerprint);
+  assert.deepEqual(original.items.map(item=>item.targetChunk).sort(),context.targets.map(item=>item.target_chunk).sort());
+  const oldSources=new Map(previous.sources.map(source=>[source.source_id,source]));
+  const sourceKey=source=>canonical({chunk_id:source.chunk_id,file:source.file,hash:source.hash,content:source.content});
+  const newSources=new Map();
+  for(const source of context.sources){assert.equal(digest(Buffer.from(source.content)),source.hash);const key=sourceKey(source);assert.equal(newSources.has(key),false);newSources.set(key,source);}
+  function anchor(value){
+    const before=oldSources.get(value.sourceId);assert.ok(before,'Original F3 anchor must exist');
+    assert.equal(digest(Buffer.from(before.content)),before.hash);
+    const after=newSources.get(sourceKey(before));assert.ok(after,'Exact F3 source identity, hash and complete content must still exist');
+    const oldLines=before.content.split(/\r?\n/),newLines=after.content.split(/\r?\n/);
+    assert.ok(Number.isInteger(value.startLine)&&Number.isInteger(value.endLine)&&value.startLine>0&&value.endLine>=value.startLine&&value.endLine<=oldLines.length);
+    const quote=oldLines.slice(value.startLine-1,value.endLine).join('\n');assert.ok(quote.trim());
+    assert.equal(newLines.slice(value.startLine-1,value.endLine).join('\n'),quote);
+    return {...value,sourceId:after.source_id};
+  }
+  const items=original.items.map(item=>{
+    const target=context.targets.find(target=>target.target_chunk===item.targetChunk),oldTarget=previous.targets.find(target=>target.target_chunk===item.targetChunk);assert.ok(target&&oldTarget);
+    assert.equal(item.sourceFingerprint,oldTarget.source_fingerprint);
+    assert.deepEqual([...oldTarget.criteria].sort(),[...target.criteria].sort());
+    assert.deepEqual([...oldTarget.required_scenario_kinds].sort(),[...target.required_scenario_kinds].sort());
+    assert.deepEqual(item.checks.map(check=>check.criterion).sort(),[...target.criteria].sort());
+    assert.ok(item.checks.every(check=>check.verdict==='supported'||check.verdict==='not_applicable'));
+    return {...item,sourceFingerprint:target.source_fingerprint,checks:item.checks.map(check=>({...check,anchors:check.anchors.map(anchor)})),scenarios:item.scenarios.map(scenario=>({...scenario,basis:scenario.basis.map(anchor)}))};
+  });
+  const confirmed=await ok('fsd.confirm',{review:{...original,mutationId:randomUUID().replaceAll('-','_'),requestFingerprint:context.request_fingerprint,items}});
+  assert.equal(confirmed.phase,'fsd-confirm');assert.equal(confirmed.interface_review.state,'valid');
+}
+async function inspect(version){return ok('version.inspect',{version});}
+async function rework(layer,version,beforeGraph,changedArtifact=null){
+  const beforeSpecs=specs(),beforeArtifacts=artifacts(beforeGraph),before=await inspect(version);
+  if(layer==='fsd')assert.equal(before.interface_review.state,'valid');
+  if(layer==='tdd')assert.equal((await ok('generation.status',{version,tddRootId:input.artifact.owner})).items[0].receipt_present,true);
+  const result=await ok(layer+'.revert');
+  assert.equal(result.phase,layer+'-creating');assert.deepEqual({kind:result.rollback.kind,layer:result.rollback.layer,remote_changed:result.rollback.remote_changed,restored_files:result.rollback.restored_files},{kind:'layer',layer,remote_changed:false,restored_files:[]});
+  assert.equal((await ok('version.status',{version})).phase,layer+'-creating');
+  assert.deepEqual(specs(),beforeSpecs,'Layer rework preserves every current and baseline document byte');
+  assert.deepEqual(await ok('graph.export'),beforeGraph,'Layer rework preserves the effective graph');
+  assert.deepEqual(artifacts(beforeGraph),beforeArtifacts,'Layer rework preserves the actual artifact bytes');
+  const reverted=new Set(result.reverted);
+  assert.equal(reverted.size,result.reverted.length);
+  assert.ok(beforeGraph.specs.filter(item=>item.type===layer).every(item=>reverted.has(item.chunk_id)),'The confirmed layer itself is actually reopened');
+  assert.ok([...reverted].every(id=>beforeGraph.specs.some(item=>item.chunk_id===id)),'Reopen scope contains only actual current chunks');
+  assert.deepEqual([...result.rollback.invalidated_tdds].sort(),beforeGraph.specs.filter(item=>reverted.has(item.chunk_id)&&item.type==='tdd'&&item.metadata.role==='root').map(item=>item.chunk_id).sort());
+  assert.deepEqual([...result.rollback.invalidated_tests].sort(),beforeGraph.specs.filter(item=>reverted.has(item.chunk_id)&&item.metadata.role==='test').map(item=>item.chunk_id).sort());
+  assert.ok(result.rollback.invalidated_tdds.includes(input.artifact.owner),'The selected existing configuration artifact is in the real affected scope');
+  assert.ok(result.rollback.invalidated_tests.includes(input.artifact.owner+':TEST'));
+  const after=await inspect(version);assert.equal(after.phase,layer+'-creating');assert.notEqual(after.confirmation.state,'valid');
+  assert.equal(after.acceptance.complete,false);assert.ok(after.acceptance.evidence.every(item=>item.status!=='passed'));
+  if(layer!=='tdd')assert.notEqual(after.interface_review.state,'valid');
+  if(layer==='tdd'){
+    const state=await ok('generation.status',{version,tddRootId:input.artifact.owner});
+    assert.equal(state.items.length,1);assert.equal(state.items[0].receipt_present,false);
+    assert.equal(state.items[0].artifact_sha256,changedArtifact);
+    const verification=await ok('generation.verifyReceipts',{version});
+    assert.equal(verification.enforcement,state.enforcement);assert.ok(['report','block'].includes(verification.enforcement));
+    assert.ok(verification.findings.length>0);assert.ok(verification.findings.some(item=>item.tdd_root===input.artifact.owner));
+    assert.equal(verification.passed,verification.findings.length===0||verification.enforcement==='report');
+  }
+}
+async function previewRevert(version,rollback){
+  const before=tree(host,['node_modules','dist']);
+  const preview=await ok('version.revert',{version,preview:true,...(rollback===undefined?{}:{rollback})});
+  assert.equal(preview.preview,true);assert.match(preview.fingerprint,/^[a-f0-9]{64}$/);
+  assert.deepEqual(preview.issues,[]);assert.deepEqual(tree(host,['node_modules','dist']),before,'Revert preview writes no private worktree, metadata or Git file');
+  return preview;
+}
+async function executeRevert(version,preview,rollback){
+  const result=await ok('version.revert',{version,confirm:true,expectedFingerprint:preview.fingerprint,...(rollback===undefined?{}:{rollback})});
+  assert.equal(result.reverted,true);assert.equal(result.rollback.remote_changed,false);return result;
+}
+async function changeArtifact(version,suffix){
+  const target=path.join(host,input.artifact.target),before=fs.readFileSync(target);
+  assert.equal(digest(before),input.artifact.sha256);
+  const delivery=await ok('delivery.prepare',{version,tddRootId:input.artifact.owner});
+  assert.equal(delivery.target_state,'loaded');assert.equal(path.resolve(delivery.target_file),target);
+  assert.equal(delivery.tdd_root,input.artifact.owner);assert.equal(delivery.version,version);
+  assert.equal(Buffer.byteLength(delivery.content),delivery.bytes);assert.equal(digest(Buffer.from(delivery.content)),delivery.sha256);
+  assert.ok(delivery.content.includes(input.artifact.owner));assert.equal(Object.hasOwn(delivery,'bundle_path'),false);
+  const bytes=Buffer.concat([before,Buffer.from('\n// AIT F4 reversible artifact TEST '+suffix+'\n')]);
+  fs.writeFileSync(target,bytes);
+  const receipt=await ok('generation.registerReceipt',{generationToken:delivery.generation_token});
+  assert.equal(receipt.artifact_sha256,digest(bytes));assert.equal(receipt.bundle_sha256,delivery.sha256);
+  assert.equal((await ok('generation.status',{version,tddRootId:input.artifact.owner})).items[0].receipt_present,true);
+  const verification=await ok('generation.verifyReceipts',{version});assert.equal(verification.passed,true);assert.deepEqual(verification.findings,[]);
+  return digest(bytes);
+}
+async function temporary(layer){
+  const round=input.rounds.find(round=>round.layer===layer);assert.ok(round);
+  const version=round.version,beforeManaged=tree(docs,['.git']),beforeBaseline=baseline(),beforeHost=tree(host,['.git','project-docs']);
+  const baselineGraph=await ok('graph.export'),beforeArtifacts=artifacts(baselineGraph);
+  assert.equal((await ok('session.get')).active_version,null);
+  await ok('version.create',{version});await keep('prd');assert.equal((await ok('prd.confirm')).phase,'prd-confirm');
+  if(layer!=='prd'){await keep('fsd');await confirmFsd();}
+  if(layer==='tdd'){
+    await keep('tdd');assert.equal((await ok('tdd.confirm')).phase,'tdd-confirm');
+    const status=await ok('generation.status',{version});
+    assert.equal(status.items.length,baselineGraph.specs.filter(item=>item.metadata.artifact_binding!==undefined).length);
+    assert.ok(status.items.every(item=>item.artifact_state==='loaded'&&item.findings.length===0&&!item.delivery_present&&!item.receipt_present),'Unchanged artifacts use genuine normal confirmation reuse');
+    const verification=await ok('generation.verifyReceipts',{version});assert.equal(verification.passed,true);assert.deepEqual(verification.findings,[]);
+    const graph=await ok('graph.export'),beforeSpecs=specs(),originalBytes=fs.readFileSync(path.join(host,input.artifact.target));
+    const changed=await changeArtifact(version,'first');
+    const changedHost={...beforeHost,[input.artifact.target]:changed};assert.deepEqual(tree(host,['.git','project-docs']),changedHost);
+    const rollback={kind:'artifacts',tddRootIds:[input.artifact.owner]},preview=await previewRevert(version,rollback);
+    assert.equal(preview.scope.kind,'artifacts');assert.ok(preview.paths.includes(input.artifact.target));
+    const restored=await executeRevert(version,preview,rollback);
+    assert.equal(restored.rollback.kind,'artifacts');assert.deepEqual(restored.rollback.invalidated_tdds,[input.artifact.owner]);
+    assert.ok(restored.rollback.invalidated_tests.includes(input.artifact.owner+':TEST'));
+    assert.deepEqual(fs.readFileSync(path.join(host,input.artifact.target)),originalBytes);
+    assert.deepEqual(tree(host,['.git','project-docs']),beforeHost,'Unselected host files stay exact');
+    assert.deepEqual(specs(),beforeSpecs);assert.deepEqual(await ok('graph.export'),graph);
+    assert.equal((await ok('generation.status',{version,tddRootId:input.artifact.owner})).items[0].receipt_present,false);
+    assert.equal((await inspect(version)).acceptance.complete,false);
+    const second=await changeArtifact(version,'second');
+    await rework(layer,version,await ok('graph.export'),second);
+  }else await rework(layer,version,await ok('graph.export'));
+  const preview=await previewRevert(version);assert.equal(preview.scope.kind,'version');
+  const discarded=await executeRevert(version,preview);
+  assert.equal(discarded.mode,'unmerged');assert.equal(discarded.rollback.kind,'version');
+  assert.equal((await ok('session.get')).active_version,null);
+  assert.equal(fs.existsSync(path.join(docs,'.meta','versions',version+'.yaml')),false);
+  assert.ok(!(await ok('version.list')).versions.some(item=>item.version===version));
+  assert.deepEqual(baseline(),beforeBaseline);assert.deepEqual(await ok('graph.export'),baselineGraph);
+  assert.deepEqual(artifacts(baselineGraph),beforeArtifacts);assert.deepEqual(tree(host,['.git','project-docs']),beforeHost);
+  assert.deepEqual(tree(docs,['.git']),beforeManaged,'Discard preserves the prepared baseline and all original histories, and removes this round');
+  for(const root of [host,docs])assert.equal(git(root,['status','--porcelain=v1','--untracked-files=all']),'');
+}
+async function restoreTarget(){
+  assert.equal((await ok('session.get')).active_version,null);
+  const version=input.source.targetVersion,metadata=parse(fs.readFileSync(path.join(docs,'.meta','versions',version+'.yaml'),'utf8'));
+  const target={version,docsCommit:git(docs,['rev-parse','--verify',metadata.revert_anchor.docs_ref+'^{commit}']).trim(),hostCommit:metadata.revert_anchor.code_result};
+  const targetGraph=normalizedGraph(await ok('graph.export',{version})),currentGraph=normalizedGraph(await ok('graph.export'));
+  const tags=[git(host,['for-each-ref','--format=%(refname)%00%(objectname)','refs/tags']),git(docs,['for-each-ref','--format=%(refname)%00%(objectname)','refs/tags'])];
+  const preview=await previewRevert(version);
+  assert.equal(preview.scope.kind,'version');assert.deepEqual(preview.binding,{docs_commit:target.docsCommit,code_commit:target.hostCommit,docs_ref:version});
+  assert.equal(preview.repositories.length,2);
+  for(const repository of preview.repositories){
+    assert.ok(['host','docs'].includes(repository.name));
+    assert.equal(path.resolve(repository.directory),repository.name==='host'?host:docs);
+    assert.equal(repository.current_commit,git(repository.name==='host'?host:docs,['rev-parse','HEAD']).trim());
+    assert.equal(repository.target_commit,repository.name==='host'?target.hostCommit:target.docsCommit);
+  }
+  const result=await executeRevert(version,preview);assert.equal(result.mode,'merged');assert.equal(result.rollback.kind,'version');
+  assert.equal(result.docs_anchor,target.docsCommit);assert.equal(result.host_anchor,target.hostCommit);
+  const tracked={host:verifyTrackedTree(host,target.hostCommit),docs:verifyTrackedTree(docs,target.docsCommit)};
+  assert.deepEqual(normalizedGraph(await ok('graph.export')),targetGraph);
+  assert.deepEqual(normalizedGraph(await ok('graph.export',{version})),targetGraph);
+  const validation=await ok('graph.validateNewModel');assert.equal(validation.passed,true);assert.deepEqual(validation.violations,[]);assert.deepEqual(validation.policy_violations,[]);
+  assert.equal((await ok('session.get')).active_version,null);
+  for(const [index,root]of [host,docs].entries())assert.equal(git(root,['for-each-ref','--format=%(refname)%00%(objectname)','refs/tags']),tags[index],'Historical tags remain original references');
+  for(const [root,commit]of [[host,input.source.hostCommit],[docs,input.source.docsCommit],[host,target.hostCommit],[docs,target.docsCommit]])git(root,['cat-file','-e',commit+'^{commit}']);
+  assert.equal((await inspect(version)).phase,'merged');
+  report.restored={...target,trackedFiles:tracked};
+  log({operation:'target verification',status:'completed',restored:target,currentGraphNodes:currentGraph.nodes.length,targetGraphNodes:targetGraph.nodes.length});
+}
+try{
+  log({operation:'case',status:'started'});
+  if(name==='PRD reopen and discard')await temporary('prd');
+  else if(name==='FSD reopen and discard')await temporary('fsd');
+  else if(name==='TDD artifact restore, reopen and discard')await temporary('tdd');
+  else{assert.equal(name,'restore v10.0 dual repositories');await restoreTarget();}
+  assert.ok(!report.cases.some(item=>item.name===name));
+  report.cases.push({name,passed:true});save();log({operation:'case',status:'passed'});
+  console.log(JSON.stringify({name,passed:true}));
+}catch(error){
+  report.complete=false;report.failure??={case:name,method:operation,error:error instanceof Error?error.message:String(error)};
+  save();log({operation,status:'failed',error:error instanceof Error?error.message:String(error)});
+  console.error(error instanceof Error?error.stack:String(error));process.exitCode=1;
+}
+`;
+
+describe("module_root_f4_retained_corpus", () => {
+  if (F4_INPUT === "") {
+    it.skip("F4 retained corpus NOT EXECUTED: missing AIT_F4_INPUT; absence is not F4 acceptance", () => {});
+    return;
+  }
+  for (const name of F4_CASES) {
+    it(name, async () => {
+      f4FixturePromise ??= prepareF4Fixture();
+      let fixture: F4Fixture;
+      try { fixture = await f4FixturePromise; }
+      catch (error) {
+        if (f4Preparation !== undefined) {
+          const { input, directory, fixtureRoot } = f4Preparation;
+          const report = JSON.parse(fs.readFileSync(path.join(directory, "RESULT.json"), "utf8")) as Data;
+          report.complete = false;
+          report.failure ??= { case: name, method: "F4 fixture preparation", error: error instanceof Error ? error.message : String(error) };
+          saveF4Report(input, directory, report);
+          console.error("[system-contracts] retained failed F4 preparation: " + fixtureRoot);
+        }
+        throw error;
+      }
+      let result: Run;
+      try { result = await run(process.execPath, [fixture.script, fixture.inputFile, fixture.fixtureRoot, name], fixture.fixtureRoot); }
+      catch (error) {
+        const report = JSON.parse(fs.readFileSync(path.join(fixture.directory, "RESULT.json"), "utf8")) as Data;
+        report.complete = false;
+        report.failure ??= { case: name, method: "F4 child process", error: error instanceof Error ? error.message : String(error) };
+        saveF4Report(fixture.input, fixture.directory, report);
+        throw error;
+      }
+      if (result.status !== 0) {
+        const report = JSON.parse(fs.readFileSync(path.join(fixture.directory, "RESULT.json"), "utf8")) as Data;
+        report.complete = false;
+        report.failure ??= { case: name, method: "F4 child process", exitCode: result.status, error: result.stderr || result.stdout };
+        saveF4Report(fixture.input, fixture.directory, report);
+      }
+      expect(result.status, result.stdout + result.stderr + "\nRetained F4 evidence: " + fixture.directory).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(oneJson(result)).toEqual({ name, passed: true });
+    }, TIMEOUT);
+  }
+  afterAll(async () => {
+    if (f4Fixture === undefined) return;
+    const fixture = f4Fixture, report = JSON.parse(fs.readFileSync(path.join(fixture.directory, "RESULT.json"), "utf8")) as Data;
+    try {
+      expect(continuationInventory(fixture.input.source.root), "Original retained F3 files and Git storage changed").toEqual(fixture.sourceInventory);
+      for (const [index, root] of [fixture.input.source.root, projectDocs(fixture.input.source.root)].entries()) {
+        expect(await realCorpusReadOnlyState(root, TIMEOUT)).toEqual(fixture.sourceRepositories[index]);
+      }
+      report.sourcePreserved = true;
+      report.complete = report.failure === undefined && report.cases.length === F4_CASES.length &&
+        F4_CASES.every((name) => report.cases.some((item: Data) => item.name === name && item.passed === true)) &&
+        report.restored?.version === fixture.input.source.targetVersion;
+    } catch (error) {
+      report.complete = false; report.sourcePreserved = false;
+      report.failure ??= { method: "F4 source preservation", error: error instanceof Error ? error.message : String(error) };
+      throw error;
+    } finally {
+      saveF4Report(fixture.input, fixture.directory, report);
+      console.info("[system-contracts] F4 actual cases=" + report.cases.length + "/4; complete=" + report.complete +
+        "; original F3 preserved=" + report.sourcePreserved + "; evidence=" + fixture.directory);
+    }
+  }, TIMEOUT);
+});
+
 interface CandidateCounts { documents: number; chunks: number; artifacts: number; testCoverage: number; requiredRuns: number }
 interface CandidateInput {
   snapshot: Specs.Snapshot;

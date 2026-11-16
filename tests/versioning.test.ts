@@ -5870,6 +5870,106 @@ describe("unit_version_manager | actual TEST and final binding", () => {
 });
 
 describe("unit_version_recovery | actual merged A B C target", () => {
+  it("large_pathspec_revert previews and restores real merged A across two repositories", { timeout: 300_000 }, async () => {
+    await e4WithEnvironment(async () => {
+      const fixture = await e4OpenFixture(), { root, project } = fixture;
+      const shared = "large pathspec 目录/shared section " + "segment-".repeat(5);
+      const originalPaths = Array.from({ length: 256 }, (_, index) =>
+        `${shared}/original ${String(index).padStart(4, "0")} 原态 ${"long-name-".repeat(5)}.bin`);
+      const laterPaths = Array.from({ length: 256 }, (_, index) =>
+        `${shared}/later ${String(index).padStart(4, "0")} 后态 ${"long-name-".repeat(5)}.bin`);
+      const selectedPaths = [...originalPaths, ...laterPaths];
+      expect(selectedPaths.reduce((length, relative) => length + relative.length + 1, 0)).toBeGreaterThan(50_000);
+      const sides = [{ name: "host" as const, cwd: root.cwd }, { name: "docs" as const, cwd: root.root }].map((side) => ({
+        ...side, user: path.join(side.cwd, shared, "user outside selected files.bin"),
+        bytes: originalPaths.map((_, index) => Buffer.concat([
+          Buffer.from([0, 255, index & 255]), Buffer.from(`${side.name} A ${index}\r\n`, "utf8"),
+        ])),
+        modes: [] as number[],
+      }));
+      for (const side of sides) {
+        fs.mkdirSync(path.join(side.cwd, shared), { recursive: true });
+        originalPaths.forEach((relative, index) => {
+          const absolute = path.join(side.cwd, relative);
+          fs.writeFileSync(absolute, side.bytes[index]!);
+          if (process.platform !== "win32" && index % 64 === 0) fs.chmodSync(absolute, 0o755);
+          side.modes.push(fs.statSync(absolute).mode & (process.platform === "win32" ? fs.constants.S_IWUSR : 0o777));
+        });
+        gitCommitAll(side.cwd, "large pathspec original files before actual A merge");
+      }
+      await e4Design(fixture); await e4Generate(fixture);
+      const acceptance = await e4Configure(fixture);
+      expect((await e4Run(fixture, acceptance)).passed).toBe(true);
+      const confirmed = await e4Confirm(fixture);
+      const merged = e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
+        confirmationToken: confirmed.confirmationToken }), "large pathspec actual A merge");
+      const target = { version: e3VERSION, docsCommit: merged.binding.docsCommit!,
+        hostCommit: confirmed.binding.hostCommit!, docsAnchor: e3VERSION };
+      expect(target.hostCommit).not.toBeNull();
+      expect(target.docsCommit).not.toBeNull();
+      const atA = e4RepositoryState(root);
+      const targetStages = sides.map((side) => e3GitBytes(side.cwd, ["ls-files", "--stage", "-z"]));
+      const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "large pathspec A graph and specifications");
+      const metadata = fs.readFileSync(metaPathOf(root, e3VERSION));
+      const state = e4Data(await readVersionSnapshot({ project, version: e3VERSION }), "large pathspec A version state");
+      const userBytes = Buffer.from([0, 255, 8, 13, 10]);
+      for (const side of sides) {
+        originalPaths.forEach((relative, index) => {
+          const absolute = path.join(side.cwd, relative);
+          if (index % 2 === 1) fs.rmSync(absolute);
+          else {
+            fs.writeFileSync(absolute, Buffer.from(`${side.name} later ${index}\n`));
+            if (process.platform !== "win32") fs.chmodSync(absolute, 0o644);
+          }
+        });
+        laterPaths.forEach((relative, index) => fs.writeFileSync(path.join(side.cwd, relative),
+          Buffer.from(`${side.name} later-only ${index}\n`)));
+        gitCommitAll(side.cwd, "large pathspec changed and added files after A");
+        fs.writeFileSync(side.user, userBytes);
+      }
+      const before = e4RepositoryState(root), refs = sides.map((side) => git(side.cwd, ["show-ref"]));
+      const beforeModes = sides.map((side) => selectedPaths.filter((relative) => fs.existsSync(path.join(side.cwd, relative)))
+        .map((relative) => [relative, fs.statSync(path.join(side.cwd, relative)).mode]));
+      const selection = { kind: "merged" as const, version: e3VERSION };
+      const preview = e4Data(await planRevert({ project, target: selection }), "large pathspec preview");
+      expect(preview.binding).toEqual(target);
+      expect(preview.repositories.map((entry) => [entry.name, entry.targetCommit]))
+        .toEqual([["docs", target.docsCommit], ["host", target.hostCommit]]);
+      for (const repository of preview.repositories) {
+        const relative = repository.changedPaths.map((file) => repository.name === "docs" ? file.slice("project-docs/".length) : file);
+        expect(relative.reduce((length, file) => length + file.length + 1, 0)).toBeGreaterThan(50_000);
+        expect(relative).toEqual(expect.arrayContaining(selectedPaths));
+        expect(relative.some((file) => file.endsWith("user outside selected files.bin"))).toBe(false);
+      }
+      e4ExpectRepositoryState(root, before);
+      expect(sides.map((side) => git(side.cwd, ["show-ref"]))).toEqual(refs);
+      expect(sides.map((side) => selectedPaths.filter((relative) => fs.existsSync(path.join(side.cwd, relative)))
+        .map((relative) => [relative, fs.statSync(path.join(side.cwd, relative)).mode]))).toEqual(beforeModes);
+      const restored = e4Data(await executeRevert({ project, target: selection,
+        expectedFingerprint: preview.fingerprint, confirm: true }), "large pathspec restore A");
+      expect(restored).toMatchObject({ kind: "merged", restoredVersion: e3VERSION, phase: "merged", remoteChanged: false });
+      expect(git(root.root, ["rev-parse", "HEAD"])).toBe(target.docsCommit);
+      expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(target.hostCommit);
+      expect(git(root.root, ["rev-parse", "refs/tags/" + e3VERSION])).toBe(target.docsCommit);
+      sides.forEach((side, sideIndex) => {
+        expect(e3GitBytes(side.cwd, ["ls-files", "--stage", "-z"])).toEqual(targetStages[sideIndex]);
+        originalPaths.forEach((relative, index) => {
+          const absolute = path.join(side.cwd, relative);
+          expect(fs.readFileSync(absolute)).toEqual(side.bytes[index]);
+          expect(fs.statSync(absolute).mode & (process.platform === "win32" ? fs.constants.S_IWUSR : 0o777)).toBe(side.modes[index]);
+        });
+        for (const relative of laterPaths) expect(fs.existsSync(path.join(side.cwd, relative))).toBe(false);
+        expect(fs.readFileSync(side.user)).toEqual(userBytes);
+        const files = treeDigest(side.cwd, side.name === "host" ? [".git", "project-docs"] : [".git"]);
+        files.delete(path.relative(side.cwd, side.user));
+        expectSameDigest(side.name === "host" ? atA.hostFiles : atA.docsFiles, files);
+      });
+      expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(metadata);
+      expect(e4Data(await readVersionSnapshot({ project, version: e3VERSION }), "large pathspec restored A state")).toEqual(state);
+      expect(e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "large pathspec restored A graph and specifications")).toEqual(baseline);
+    });
+  });
+
   it("previews D_A/C_A and restores A itself after B and C, preserving unrelated files", { timeout: 240_000 }, async () => {
     await e3WithEnvironment(async () => {
       const { root, project, bindings } = await e3LegacyMergedHistory(), target = bindings.get("v0.1")!;

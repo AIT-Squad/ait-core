@@ -685,26 +685,48 @@ function overlaps(left: string, right: string): boolean {
   return a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep);
 }
 function checkRepositorySelection(input: { cwd: string; target: string; paths: string[]; owned: Set<string> }): Protocol.Result<string> {
+  const selectedRecords = (args: readonly string[], pathsOnly = false): Protocol.Result<string[]> => {
+    const argumentSize = (value: string): number => 2 * Math.max(Buffer.byteLength(value, "utf8"), value.length) + 3;
+    // Reserve fixed launcher/configuration room as well as quoting and escaping for every argument.
+    const fixedSize = 256 + ["--literal-pathspecs", ...args].reduce((size, value) => size + argumentSize(value), 0);
+    const records = new Set<string>();
+    let offset = 0;
+    while (offset < input.paths.length) {
+      const batch: string[] = [];
+      let size = fixedSize;
+      while (offset < input.paths.length) {
+        const file = input.paths[offset]!, cost = argumentSize(file);
+        if (batch.length > 0 && size + cost > 8000) break;
+        batch.push(file); size += cost; offset += 1;
+      }
+      const result = pathsOnly ? gitPaths(input.cwd, [...args, ...batch]) : gitOutput(input.cwd, [...args, ...batch]);
+      if (!result.ok) return result;
+      const entries = typeof result.data === "string" ? result.data.split("\0").filter(Boolean) : result.data;
+      for (const entry of entries) records.add(entry);
+    }
+    return success([...records]);
+  };
   const unmerged = gitOutput(input.cwd, ["ls-files", "--unmerged", "-z"]); if (!unmerged.ok) return unmerged;
   if (unmerged.data !== "") return failure("REVERT_PRECHECK_FAILED", "Repository has unresolved merge entries", { file: input.cwd });
   const untracked = gitPaths(input.cwd, ["ls-files", "--others", "--exclude-standard", "-z"]); if (!untracked.ok) return untracked;
-  const ignored = input.paths.length === 0 ? success<string[]>([]) : gitPaths(input.cwd,
-    ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...input.paths]); if (!ignored.ok) return ignored;
+  const ignored = input.paths.length === 0 ? success<string[]>([]) : selectedRecords(
+    ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"], true); if (!ignored.ok) return ignored;
   for (const file of [...untracked.data, ...ignored.data]) {
     const absolute = path.resolve(input.cwd, file);
     if (input.owned.has(pathIdentity(absolute))) continue;
     if (input.paths.some((selected) => overlaps(absolute, path.resolve(input.cwd, selected))))
       return failure("REVERT_PRECHECK_FAILED", "Selected restore overlaps an unowned untracked file", { file });
   }
-  const tree = input.paths.length === 0 ? success("")
-    : gitOutput(input.cwd, ["ls-tree", "-r", "-z", input.target, "--", ...input.paths]); if (!tree.ok) return tree;
-  for (const member of tree.data.split("\0").filter(Boolean)) {
+  const tree = input.paths.length === 0 ? success<string[]>([])
+    : selectedRecords(["ls-tree", "-r", "-z", input.target, "--"]); if (!tree.ok) return tree;
+  for (const member of tree.data) {
     const match = /^(100644|100755) blob (?:[0-9a-f]{40}|[0-9a-f]{64})\t(.+)$/.exec(member);
     if (match === null || !input.paths.includes(match[2]!))
       return failure("REVERT_PRECHECK_FAILED", "Selected repository target is not one explicit regular file", { file: input.cwd });
   }
-  return input.paths.length === 0 ? success("")
-    : gitOutput(input.cwd, ["ls-files", "--stage", "-z", "--", ...input.paths]);
+  const stage = input.paths.length === 0 ? success<string[]>([])
+    : selectedRecords(["ls-files", "--stage", "-z", "--"]);
+  return stage.ok ? success(stage.data.length === 0 ? "" : `${stage.data.join("\0")}\0`) : stage;
 }
 async function selectMergedRevert(input: {
   project: Protocol.ProjectContext; target: Extract<RevertTarget, { kind: "merged" }>;

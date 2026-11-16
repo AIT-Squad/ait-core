@@ -359,8 +359,34 @@ async function fileBefore(cwd: string, relative: string): Promise<FileBefore> {
 
 function readTree(cwd: string, commit: string | null, paths?: string[]): TreeLeaf[] {
   if (commit === null) return [];
-  const rows = nulPaths(git(cwd, ["ls-tree", "-r", "-z", "--full-tree", commit,
-    ...(paths === undefined ? [] : ["--", ...paths])]).stdout);
+  const args = ["ls-tree", "-r", "-z", "--full-tree", commit];
+  let rows: string[];
+  if (paths === undefined || paths.length === 0) {
+    rows = nulPaths(git(cwd, [...args, ...(paths === undefined ? [] : ["--"])]).stdout);
+  } else {
+    rows = [];
+    const seen = new Set<string>();
+    const pathspecBudget = 8_000;
+    let batch: string[] = [];
+    let batchCost = 0;
+    const readBatch = (): void => {
+      for (const row of nulPaths(git(cwd, [...args, "--", ...batch]).stdout)) {
+        if (seen.has(row)) continue;
+        seen.add(row);
+        rows.push(row);
+      }
+      batch = [];
+      batchCost = 0;
+    };
+    for (const relative of paths) {
+      // Reserve space for quoting, escaping, and the argument separator.
+      const cost = Math.max(Buffer.byteLength(relative, "utf8"), relative.length) * 2 + 3;
+      if (batch.length > 0 && batchCost + cost > pathspecBudget) readBatch();
+      batch.push(relative);
+      batchCost += cost;
+    }
+    if (batch.length > 0) readBatch();
+  }
   return rows.map((row) => {
     const entry = /^([0-7]{6}) (blob|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/u.exec(row);
     if (entry === null) reject("GIT_FAILED", "Git tree listing is malformed");
