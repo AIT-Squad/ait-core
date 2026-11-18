@@ -2159,7 +2159,48 @@ function applyMigration(
       state.status !== "pending" ||
       state.evidenceId !== null ||
       migration.authorizedEffects.some((effect) => effect.paths.includes(path));
-    if (dispositionChanged && protectedExistingEffect && !resolvedCurrentState) {
+    // Choosing regeneration carries the original reuse identity, never its completed evidence.
+    const reuseRegeneration = previous?.action === "reuse" && disposition.action === "regenerate";
+    let sameSourceReuseRegeneration = false;
+    if (reuseRegeneration && previous.target_tdd_root !== null) {
+      const owner = previous.target_tdd_root;
+      const currentRoots = before.semantic.chunks.filter((chunk) => chunk.id === owner);
+      const currentRoot = currentRoots[0];
+      const target = finalById.get(owner);
+      const pathIdentity = normalizeTargetFile(path);
+      const hasOriginalBinding = (bindings: readonly Specs.ArtifactBinding[]): boolean => {
+        const matches = bindings.filter((binding) => binding.owner === owner ||
+          binding.tdd === currentRoot?.file || normalizeTargetFile(binding.target) === pathIdentity);
+        return matches.length === 1 && matches[0]!.owner === owner &&
+          matches[0]!.tdd === currentRoot?.file && matches[0]!.target === path;
+      };
+      const originalOwnerDisposition = source.owner === null ? undefined
+        : migration.dispositions.chunks.find((item) => item.source_id === source.owner);
+      const originalOwner = source.owner === null ? undefined : sourceChunks.get(source.owner);
+      const pathEffects = migration.authorizedEffects.filter((effect) =>
+        effect.paths.some((value) => normalizeTargetFile(value) === pathIdentity));
+      sameSourceReuseRegeneration =
+        before.semantic.version.kind === "version" &&
+        disposition.target_tdd_root === owner && state.targetTddRoot === owner &&
+        state.action === "reuse" && (state.status === "verified" || state.status === "stale") &&
+        state.evidenceId !== null && state.currentSha256 === source.sha256 &&
+        migration.expectedArtifacts.find((item) => item.path === path)?.sha256 === source.sha256 &&
+        currentRoots.length === 1 && currentRoot?.layer === "tdd" &&
+        currentRoot.role === "root" && currentRoot.containingChunk === null &&
+        target?.layer === "tdd" && target.role === "root" && target.containingChunk === null &&
+        target.file === currentRoot.file &&
+        hasOriginalBinding(before.semantic.artifacts) && hasOriginalBinding(finalArtifacts) &&
+        (source.owner === null || originalOwner !== undefined && originalOwnerDisposition !== undefined &&
+          originalOwnerDisposition.before_hash === originalOwner.source.sha256 &&
+          originalOwnerDisposition.action !== "retire" && originalOwnerDisposition.target_ids.includes(owner) &&
+          deepEqual(originalOwnerDisposition, existingChunkDispositions.data.get(source.owner))) &&
+        pathEffects.some((effect) => effect.kind === "reuse") &&
+        pathEffects.every((effect) => effect.kind === "reuse") &&
+        !before.semantic.retiring.some((slice) => slice.obligations.some((obligation) =>
+          normalizeTargetFile(obligation.target) === pathIdentity));
+    }
+    if ((reuseRegeneration && protectedExistingEffect && !sameSourceReuseRegeneration) ||
+        (dispositionChanged && protectedExistingEffect && !resolvedCurrentState && !sameSourceReuseRegeneration)) {
       return failure("MIGRATION_INCOMPLETE", `Migration artifact ${path} has an executed or unresolved old effect; record a verified recovery/regeneration result before changing its disposition.`, {
         field: "before.semantic.migration.artifactStates",
       });
@@ -2169,7 +2210,7 @@ function applyMigration(
         ...state,
         targetTddRoot: disposition.target_tdd_root,
         action: disposition.action,
-        status: state.status === "stale" ? "stale" : "pending",
+        status: sameSourceReuseRegeneration ? "pending" : state.status === "stale" ? "stale" : "pending",
         evidenceId: null,
       });
     }

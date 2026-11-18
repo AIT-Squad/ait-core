@@ -2022,21 +2022,27 @@ Protocol.AsyncResult<{ state: Omit<LayerLifecycleState, "base"> & {
 }
 
 /** Read the working round without loading its fixed specification baseline. */
-export async function readLayerRound(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
-Protocol.AsyncResult<{ instanceId: string; tddEpoch: number }> {
-  const project = validateProjectContext(input.project); if (!project.ok) return project;
-  const version = validateVersionId(input.version); if (!version.ok) return version;
-  const file = lifecyclePath(version.data), bytes = await readBytes({ scope: { root: project.data.cwd }, path: file }); if (!bytes.ok) return bytes;
+async function readLayerRoundFacts(project: Protocol.ProjectContext, version: Protocol.VersionId):
+Protocol.AsyncResult<{ instanceId: string; tddEpoch: number; migration: boolean }> {
+  const file = lifecyclePath(version), bytes = await readBytes({ scope: { root: project.cwd }, path: file }); if (!bytes.ok) return bytes;
   if (bytes.data.state === "absent") return failure("SOURCE_MISSING", "version working state is missing", { file });
   if (bytes.data.state === "unreadable") return failure("READ_FAILED", bytes.data.issue.message, { file });
   const decoded = decodeRecord({ format: "json", bytes: bytes.data.bytes }); if (!decoded.ok) return decoded;
   const value = decoded.data.value;
   const parsed = value !== null && typeof value === "object" && "schema" in value && value.schema === "ait-layer-lifecycle/2"
-    ? decodeInlineLayerLifecycle(value, project.data, version.data, file)
-    : checkedLayerWorkingState(value, version.data);
+    ? decodeInlineLayerLifecycle(value, project, version, file)
+    : checkedLayerWorkingState(value, version);
   if (!parsed.ok) return parsed;
   const state = parsed.data;
-  return success({ instanceId: state.instanceId, tddEpoch: state.epochs.tdd });
+  const migration = "semantic" in state.base ? state.base.semantic.migration !== undefined : state.base.configurationRevision !== undefined;
+  return success({ instanceId: state.instanceId, tddEpoch: state.epochs.tdd, migration });
+}
+export async function readLayerRound(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
+Protocol.AsyncResult<{ instanceId: string; tddEpoch: number }> {
+  const project = validateProjectContext(input.project); if (!project.ok) return project;
+  const version = validateVersionId(input.version); if (!version.ok) return version;
+  const round = await readLayerRoundFacts(project.data, version.data); if (!round.ok) return round;
+  return success({ instanceId: round.data.instanceId, tddEpoch: round.data.tddEpoch });
 }
 function currentMetadata(meta: VersionMeta): VersionMeta {
   const { recovery_journal: _historical, ...current } = meta;
@@ -4595,6 +4601,85 @@ function checkedGenerationManifest(record: Registry.Record<Registry.EvidenceVers
     ? success(null) : failure("SOURCE_INVALID", "generation record payload or complete source manifest is invalid");
 }
 
+function tddReopenInvalidations(ledger: Registry.LedgerSnapshot<Registry.EvidenceVersion>, id: string): Registry.Invalidation<Registry.EvidenceVersion>[] {
+  return ledger.invalidations.filter(event => event.recordIds.includes(id));
+}
+
+function onlyTddReopenInvalidations(ledger: Registry.LedgerSnapshot<Registry.EvidenceVersion>, id: string): boolean {
+  const events = tddReopenInvalidations(ledger, id);
+  return events.length > 0 && events.every(event => event.reason === "Layer tdd was reopened.");
+}
+
+type CurrentGenerationEntry = GenerationRecords["deliveries"][number] | GenerationRecords["receipts"][number] | GenerationRecords["reuses"][number];
+
+/** Current eligibility comes only from this invocation's generation reader. */
+function checkedFinalGenerationRecord(generation: GenerationRecords, snapshot: Specs.Snapshot,
+  kind: "delivery" | "receipt" | "reuse", entry: CurrentGenerationEntry): Protocol.Result<Registry.Record<Registry.EvidenceVersion>> {
+  const matches = generation.ledger.records.filter(record => record.id === entry.id), stored = matches[0];
+  if (!entry.active || matches.length !== 1 || stored === undefined || stored.kind !== "generation" ||
+      snapshot.version.kind !== "version" || stored.version !== snapshot.version.id ||
+      !generation.ledger.activeIds.includes(entry.id) &&
+        (snapshot.migration === undefined || !onlyTddReopenInvalidations(generation.ledger, entry.id))) {
+    return failure("SOURCE_INVALID", "generation evidence is not a unique current result in its real ledger");
+  }
+  const manifest = checkedGenerationManifest(stored); if (!manifest.ok) return manifest;
+  // The provider already decoded physically active historical formats. Only
+  // the migration eligibility exception needs this extra exact payload join.
+  if (generation.ledger.activeIds.includes(entry.id)) return success(stored);
+  const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(stored.payload)) as Record<string, unknown>;
+  const persisted = payload[kind], { active: _active, ...result } = entry;
+  if (payload.protocol !== "generation/1" || payload.type !== kind || persisted === null || typeof persisted !== "object" ||
+      Object.entries(result).some(([key, value]) => canonicalJson((persisted as Record<string, unknown>)[key]) !== canonicalJson(value))) {
+    return failure("SOURCE_INVALID", "current generation result differs from its actual stored payload");
+  }
+  return success(stored);
+}
+
+function sameFinalStoredRecord(left: Registry.Record<Registry.EvidenceVersion>, right: Registry.Record<Registry.EvidenceVersion>): boolean {
+  const { payload: leftPayload, ...leftFields } = left, { payload: rightPayload, ...rightFields } = right;
+  return canonicalJson(leftFields) === canonicalJson(rightFields) && Buffer.from(leftPayload).equals(Buffer.from(rightPayload));
+}
+
+function checkedFinalAcceptanceRecord(ledger: Acceptance.Records["ledger"], version: string, item: Acceptance.Evidence):
+Protocol.Result<Registry.Record<Protocol.VersionId>> {
+  const matches = ledger.records.filter(record => record.id === item.id), stored = matches[0];
+  if (matches.length !== 1 || stored === undefined || stored.kind !== "acceptance" || stored.version !== version)
+    return failure("SOURCE_INVALID", "acceptance evidence is not a unique result in its real ledger");
+  const manifest = checkedGenerationManifest(stored); if (!manifest.ok) return manifest;
+  if (ledger.activeIds.includes(item.id)) return success(stored);
+  const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(stored.payload)) as Record<string, unknown>;
+  if (payload.schema !== "ait-acceptance-result/1" || canonicalJson(payload.evidence) !== canonicalJson(item) ||
+      typeof payload.logSha256 !== "string" || !SHA256_PATTERN.test(payload.logSha256))
+    return failure("SOURCE_INVALID", "acceptance evidence differs from its actual stored result and log binding");
+  return success(stored);
+}
+
+/** Carry only the exact original result already qualified by Acceptance. */
+function qualifiedFinalAcceptance(facts: FinalFacts, records: Acceptance.Records, item: Acceptance.Evidence,
+  stored: Registry.Record<Protocol.VersionId>): boolean {
+  const current = facts.acceptanceFacts;
+  if (facts.snapshot.semantic.migration === undefined || current === null ||
+      !current.currentPlan?.reusableEvidenceIds.includes(item.id) ||
+      !onlyTddReopenInvalidations(records.ledger, item.id)) return false;
+  const originals = current.records.evidence.filter(entry => entry.id === item.id);
+  const originalRecords = current.records.ledger.records.filter(record => record.id === item.id);
+  return originals.length === 1 && canonicalJson(originals[0]) === canonicalJson(item) && originalRecords.length === 1 &&
+    sameFinalStoredRecord(originalRecords[0]!, stored) && canonicalJson(tddReopenInvalidations(current.records.ledger, item.id)) ===
+      canonicalJson(tddReopenInvalidations(records.ledger, item.id));
+}
+
+function finalAcceptanceRecordsFingerprint(evidence: Acceptance.Evidence[], ledger: Acceptance.Records["ledger"]): string {
+  return finalDigest("acceptance", evidence.map(entry => {
+    const stored = ledger.records.find(record => record.id === entry.id);
+    return { evidence: entry, record: stored === undefined ? null : { payloadHash: stored.payloadHash, manifest: stored.manifest.fingerprint },
+      ...(stored === undefined || ledger.activeIds.includes(entry.id) ? {} : { qualification: {
+        record: { id: stored.id, kind: stored.kind, schema: stored.schema, version: stored.version,
+          recordedAt: stored.recordedAt, payloadHash: stored.payloadHash, manifest: stored.manifest },
+        invalidations: tddReopenInvalidations(ledger, entry.id),
+      } }) };
+  }));
+}
+
 function substantiveSnapshot(snapshot: Specs.Snapshot): unknown {
   const { project: _project, version: _version, revision: _revision, migration, ...body } = snapshot;
   if (migration === undefined) return body;
@@ -4728,13 +4813,11 @@ async function collectFinalFacts(input: {
       entry.tdd === binding.tdd && entry.artifactSha256 === actual?.sha256);
     const selected = receipt ?? reuse;
     if (selected === undefined) return failure("GENERATION_INVALID", "artifact has no current source-bound receipt or reuse: " + binding.target);
-    const stored = generation.data.ledger.records.find((record) => record.id === selected.id);
-    if (stored === undefined || !generation.data.ledger.activeIds.includes(stored.id)) {
-      return failure("SOURCE_INVALID", "generation evidence is not active in its real ledger");
-    }
+    const stored = checkedFinalGenerationRecord(generation.data, snapshot.data.semantic, receipt === undefined ? "reuse" : "receipt", selected);
+    if (!stored.ok) return stored;
     checks.push(finalCheck({ id: selected.id, kind: receipt === undefined ? "reuse" : "generation",
       subjects: [binding.owner], targets: [binding.target], runId: null, status: "valid",
-      recordFingerprint: stored.payloadHash, sourceFingerprint: stored.manifest.fingerprint }));
+      recordFingerprint: stored.data.payloadHash, sourceFingerprint: stored.data.manifest.fingerprint }));
   }
   const inheritedRetirements = await readInheritedRetirements({ project: input.project, snapshot: snapshot.data.semantic });
   if (!inheritedRetirements.ok) return inheritedRetirements;
@@ -4754,14 +4837,15 @@ async function collectFinalFacts(input: {
     const receipt = generation.data.receipts.find((entry) => entry.active && entry.artifactAction === "delete" &&
       entry.target === obligation.target && entry.tdd === binding?.tdd &&
       (obligation.evidenceId === null || entry.id === obligation.evidenceId));
-    const stored = receipt === undefined ? undefined : generation.data.ledger.records.find((record) => record.id === receipt.id);
-    if (receipt === undefined || stored === undefined ||
+    if (receipt === undefined ||
         artifacts.find((entry) => entry.path === obligation.target)?.sha256 !== null) {
       return failure("GENERATION_INVALID", "retirement has no actual delete receipt: " + obligation.target);
     }
+    const stored = checkedFinalGenerationRecord(generation.data, snapshot.data.semantic, "receipt", receipt);
+    if (!stored.ok) return stored;
     checks.push(finalCheck({ id: receipt.id, kind: "retirement", subjects: [obligation.owner],
       targets: [obligation.target], runId: null, status: "valid",
-      recordFingerprint: stored.payloadHash, sourceFingerprint: stored.manifest.fingerprint }));
+      recordFingerprint: stored.data.payloadHash, sourceFingerprint: stored.data.manifest.fingerprint }));
   }
   for (const selected of selectedRetirements) {
     // Generation's current reader is the authority for its exact original
@@ -4778,21 +4862,19 @@ async function collectFinalFacts(input: {
       entry.deliveryId === delivery.id && sameVersionRef(entry.version, snapshot.data.semantic.version) &&
       entry.tdd === selected.file && entry.target === selected.source.target && hasSelectedRetirementSource(entry, selected.source));
     const receipt = receipts[0];
-    const storedDelivery = generation.data.ledger.records.filter((record) => record.id === delivery.id);
-    const storedReceipts = receipt === undefined ? [] : generation.data.ledger.records.filter((record) => record.id === receipt.id);
-    const stored = storedReceipts[0];
-    if (receipts.length !== 1 || receipt === undefined || storedDelivery.length !== 1 || storedReceipts.length !== 1 || stored === undefined ||
-        !generation.data.ledger.activeIds.includes(delivery.id) || !generation.data.ledger.activeIds.includes(receipt.id) ||
+    if (receipts.length !== 1 || receipt === undefined ||
         artifacts.find((entry) => entry.path === selected.source.target)?.sha256 !== null) return failure("GENERATION_INVALID", "selected retirement has no unique active actual absent receipt: " + selected.source.originId, {
       file: selected.source.target, chunk: selected.source.tddRoot,
     });
-    for (const record of [storedDelivery[0]!, stored]) {
-      const manifest = checkedGenerationManifest(record);
-      if (!manifest.ok) return manifest;
-    }
+    const storedDelivery = checkedFinalGenerationRecord(generation.data, snapshot.data.semantic, "delivery", delivery);
+    if (!storedDelivery.ok) return storedDelivery;
+    const stored = checkedFinalGenerationRecord(generation.data, snapshot.data.semantic, "receipt", receipt);
+    if (!stored.ok) return stored;
+    if (canonicalJson(storedDelivery.data.manifest) !== canonicalJson(stored.data.manifest))
+      return failure("SOURCE_INVALID", "selected retirement receipt differs from its actual delivery sources");
     checks.push(finalCheck({ id: receipt.id, kind: "retirement", subjects: [selected.source.tddRoot],
       targets: [selected.source.target], runId: null, status: "valid",
-      recordFingerprint: stored.payloadHash, sourceFingerprint: stored.manifest.fingerprint }));
+      recordFingerprint: stored.data.payloadHash, sourceFingerprint: stored.data.manifest.fingerprint }));
   }
   const records = currentAcceptance === null
     ? await Acceptance.readAcceptanceRecords({ project: input.project, version: input.version })
@@ -4852,11 +4934,7 @@ async function collectFinalFacts(input: {
     generationFingerprint: finalDigest("generation", uniqueFinalChecks(checks.filter((entry) => entry.kind !== "review"))),
     reviewFingerprint: finalDigest("review", checks.filter((entry) => entry.kind === "review")),
     acceptancePlanFingerprint: plan?.fingerprint ?? records.data.check.fingerprint,
-    acceptanceRecordsFingerprint: finalDigest("acceptance", evidence.map((entry) => {
-      const stored = records.data.ledger.records.find((record) => record.id === entry.id);
-      return { evidence: entry, record: stored === undefined ? null :
-        { payloadHash: stored.payloadHash, manifest: stored.manifest.fingerprint } };
-    })),
+    acceptanceRecordsFingerprint: finalAcceptanceRecordsFingerprint(evidence, records.data.ledger),
     artifactFingerprint: finalDigest("artifacts", artifacts),
   };
   const fingerprint = finalDigest("material", {
@@ -4885,12 +4963,12 @@ function evaluationFromFacts(facts: FinalFacts): Protocol.Result<FinalVersionEva
   if (!verified.data.passed) return failure("ACCEPTANCE_FAILED", "final acceptance verification failed", { issues: verified.data.issues });
   const checks = [...facts.checks];
   for (const item of facts.outcome.evidence) {
-    const stored = facts.acceptanceRecords.ledger.records.find((record) => record.id === item.id);
-    if (stored === undefined || !facts.acceptanceRecords.ledger.activeIds.includes(item.id)) {
-      return failure("SOURCE_INVALID", "acceptance evidence is not active in its real ledger");
-    }
+    const stored = checkedFinalAcceptanceRecord(facts.acceptanceRecords.ledger, facts.meta.meta.version, item);
+    if (!stored.ok) return stored;
+    if (!facts.acceptanceRecords.ledger.activeIds.includes(item.id) && !qualifiedFinalAcceptance(facts, facts.acceptanceRecords, item, stored.data))
+      return failure("SOURCE_INVALID", "acceptance evidence has no current source-bound qualification in its real ledger");
     checks.push(finalCheck({ id: item.id, kind: "acceptance", subjects: [item.target], targets: [],
-      runId: item.runId, status: "valid", recordFingerprint: stored.payloadHash,
+      runId: item.runId, status: "valid", recordFingerprint: stored.data.payloadHash,
       sourceFingerprint: item.sourceFingerprint }));
   }
   const evidenceInput: Omit<Specs.VerifiedEvidenceSnapshot, "fingerprint"> = {
@@ -4925,22 +5003,36 @@ export async function evaluateFinalVersion(input: {
 
 function withInvocationAcceptance(facts: FinalFacts, outcome: Acceptance.Outcome, records: Acceptance.Records): Protocol.Result<FinalFacts> {
   const parsed = finalOutcomeSchema.safeParse(outcome);
-  const evidence = (items: Acceptance.Evidence[]): string => canonicalJson([...items].sort((a, b) => compareStr(a.runId, b.runId)));
-  if (!parsed.success || !outcome.passed || !records.check.passed || outcome.exitCode !== 0 ||
-      outcome.evidence.length === 0 || evidence(outcome.evidence) !== evidence(records.evidence.filter(item =>
-        outcome.evidence.some(actual => actual.id === item.id)))) {
+  if (!parsed.success || !outcome.passed || outcome.exitCode !== 0 || facts.plan === null || outcome.evidence.length === 0 ||
+      new Set(outcome.evidence.map(item => item.id)).size !== outcome.evidence.length ||
+      new Set(outcome.evidence.map(item => item.runId)).size !== outcome.evidence.length) {
     return failure("ACCEPTANCE_FAILED", "this confirmation's result differs from the complete current acceptance evidence", { issues: outcome.issues });
   }
+  const actual = new Map(outcome.evidence.map(item => [item.id, item]));
+  for (const item of outcome.evidence) {
+    const stored = checkedFinalAcceptanceRecord(records.ledger, facts.meta.meta.version, item); if (!stored.ok) return stored;
+    const projected = records.evidence.filter(entry => entry.id === item.id), saved = projected[0];
+    if (projected.length !== 1 || saved === undefined) return failure("SOURCE_INVALID", "actual acceptance result is missing from its saved record view");
+    if (canonicalJson(saved) === canonicalJson(item)) continue;
+    const { status: _status, reason: _reason, ...savedIdentity } = saved;
+    const { status: _actualStatus, reason: _actualReason, ...actualIdentity } = item;
+    if (saved.status !== "stale" || saved.reason !== "Evidence was invalidated by a recorded domain decision" ||
+        canonicalJson(savedIdentity) !== canonicalJson(actualIdentity) || !qualifiedFinalAcceptance(facts, records, item, stored.data))
+      return failure("ACCEPTANCE_FAILED", "saved acceptance result no longer matches its qualified invocation result", { issues: records.check.issues });
+  }
+  // Reuse the already qualified original results and the actual newly executed
+  // results. The physical ledger, including every invalidation, stays intact.
+  const evidence = records.evidence.map(item => actual.get(item.id) ?? item);
+  const verified = Acceptance.verifyAcceptance({ plan: facts.plan, evidence, currentFingerprint: facts.plan.fingerprint });
+  if (!verified.ok) return verified;
+  if (!verified.data.passed) return failure("ACCEPTANCE_FAILED", "saved acceptance results do not pass the current plan", { issues: verified.data.issues });
+  const currentRecords: Acceptance.Records = { ...records, evidence, check: verified.data };
   const { materialFingerprint: _material, mutationRevision, historyFingerprint, ...sourceFields } = facts.source;
-  sourceFields.acceptanceRecordsFingerprint = finalDigest("acceptance", outcome.evidence.map(entry => {
-    const stored = records.ledger.records.find(record => record.id === entry.id);
-    return { evidence: entry, record: stored === undefined ? null :
-      { payloadHash: stored.payloadHash, manifest: stored.manifest.fingerprint } };
-  }));
+  sourceFields.acceptanceRecordsFingerprint = finalAcceptanceRecordsFingerprint(outcome.evidence, records.ledger);
   const materialFingerprint = finalDigest("material", { version: facts.meta.meta.version,
     instanceId: facts.creation.instanceId, semantic: substantiveSnapshot(facts.snapshot.semantic),
     history: facts.snapshot.history, ...sourceFields });
-  return success({ ...facts, acceptanceRecords: records, outcome,
+  return success({ ...facts, acceptanceRecords: currentRecords, outcome,
     source: { ...sourceFields, mutationRevision, historyFingerprint, materialFingerprint } });
 }
 
@@ -4951,19 +5043,31 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
     const record=saved.data.record;
     const metadata=await readVersionMetaState(project.data,version.data);if(!metadata.ok)return metadata;
     if(metadata.data.meta.phase!=="version-confirmed")return success(null);
-    const round=await readLayerRound({project:project.data,version:version.data});if(!round.ok)return round;
+    const round=await readLayerRoundFacts(project.data,version.data);if(!round.ok)return round;
     if(record.schema!==FINAL_SCHEMA||record.request.instanceId!==round.data.instanceId||
         metadata.data.meta.lifecycle?.mutationRevision!==record.request.source.mutationRevision||
         metadata.data.meta.code_result!==record.result.binding.hostCommit||metadata.data.meta.revert_anchor?.docs_ref!==version.data)
       return failure("CONFIRMATION_STALE","confirmation does not belong to the current version state");
     const ledger=await Registry.readRecords({project:project.data,version:version.data,kind:"acceptance"});if(!ledger.ok)return ledger;
+    const qualified=new Set<string>();
+    for(const item of record.result.acceptance.evidence){
+      const stored=checkedFinalAcceptanceRecord(ledger.data,version.data,item);if(!stored.ok)return stored;
+      if(ledger.data.activeIds.includes(item.id))continue;
+      if(!round.data.migration||!onlyTddReopenInvalidations(ledger.data,item.id))
+        return failure("CONFIRMATION_STALE","a confirmed TEST result no longer has its original migration qualification");
+      qualified.add(item.id);
+    }
+    // The saved digest binds qualified results to their exact original payload,
+    // full manifest and invalidation events. No complete final audit is rerun.
+    if(finalAcceptanceRecordsFingerprint(record.result.acceptance.evidence,ledger.data)!==record.request.source.acceptanceRecordsFingerprint)
+      return failure("CONFIRMATION_STALE","confirmed TEST records or their qualification changed");
     const latest=new Map<string,string>();
     for(const item of [...ledger.data.records].sort((a,b)=>compareStr(a.recordedAt,b.recordedAt)||compareStr(a.id,b.id))){
-      if(!ledger.data.activeIds.includes(item.id))continue;
       const payload=JSON.parse(Buffer.from(item.payload).toString("utf8")) as {evidence?:unknown};
       const actual=finalAcceptanceEvidenceSchema.safeParse(payload.evidence);
-      if(!actual.success)return failure("SOURCE_INVALID","recorded TEST result is invalid");
-      latest.set(actual.data.runId,actual.data.status==="passed"&&actual.data.exitCode===0?item.id:"");
+      if(!actual.success||actual.data.id!==item.id)return failure("SOURCE_INVALID","recorded TEST result is invalid");
+      const current=ledger.data.activeIds.includes(item.id)||qualified.has(item.id);
+      latest.set(actual.data.runId,current&&actual.data.status==="passed"&&actual.data.exitCode===0?item.id:"");
     }
     if(record.result.acceptance.evidence.some(item=>latest.get(item.runId)!==item.id))
       return failure("CONFIRMATION_STALE","a recorded TEST result changed after confirmation");

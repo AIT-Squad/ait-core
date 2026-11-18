@@ -6985,12 +6985,23 @@ describe("unit_schemas | continuation 严格中性结构与旧 hash", () => {
   });
 
   it("optional retiring codec 往返保留当前 origin，raw tamper 与缺失源不能以自报 hash 放行", () => {
-    const isolated = proposeIsolation(continuationFixture());
+    const original = continuationFixture();
+    const isolated = proposeIsolation(original);
     const entry = isolated.after.storage.entries.find((item) => item.key.role === "retiring")!;
     if (entry.state !== "loaded") throw new Error("expected loaded retiring envelope");
-    const envelope = JSON.parse(Buffer.from(entry.bytes).toString("utf8")) as { schema: string; slices: Specs.RetiringSlice[]; continuation: Specs.SpecContinuation };
-    expect(envelope.schema).toBe("ait-spec-retiring/1");
-    const parsed = SpecsSnapshotSchema.parse({ ...isolated.after.semantic, retiring: envelope.slices, continuation: envelope.continuation });
+    const envelope = JSON.parse(Buffer.from(entry.bytes).toString("utf8")) as {
+      schema: string; slices: { sourceRevision: string; files: string[] }[]; continuation: Specs.SpecContinuation;
+    };
+    expect(envelope.schema).toBe("ait-retirement-decisions/1");
+    const sources = new Map([[original.semantic.revision, {
+      chunks: original.semantic.chunks, documents: original.semantic.documents,
+      edges: original.semantic.edges, artifacts: original.semantic.artifacts,
+      testCoverage: original.semantic.testCoverage, interfaceExports: original.semantic.interfaceExports,
+      dependencyUses: original.semantic.dependencyUses,
+    }]]);
+    const decoded = expectOk(docModelSchemas.decodeRetiringRecord(envelope, new Map(), sources), "actual compact retiring source decode");
+    expect(docModelSchemas.decodeRetiringRecord(envelope).ok).toBe(false);
+    const parsed = SpecsSnapshotSchema.parse({ ...isolated.after.semantic, retiring: decoded.slices, continuation: decoded.continuation });
     expect(parsed).toEqual(isolated.after.semantic);
     expect(expectOk(materializeSpecStorage({ before: isolated.after, after: parsed, history: isolated.after.history,
       profileState: isolated.after.profileState }), "round-trip continuation physical source").writes.changes).toEqual([]);

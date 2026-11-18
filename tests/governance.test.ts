@@ -1590,7 +1590,11 @@ describe("unit_governance", () => {
     });
     expect(sourceFailure.ok).toBe(false);
     if (sourceFailure.ok) throw new Error("corrupt source unexpectedly passed");
-    expect(["SOURCE_INVALID", "READ_FAILED"]).toContain(sourceFailure.code);
+    expect(sourceFailure.code).toBe("SOURCE_MISSING");
+    expect(sourceFailure.details?.effect).toBe("none");
+    expect(sourceFailure.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "SOURCE_MISSING", file: GOVERNANCE_E2_FSD_FILE }),
+    ]));
     expect(fs.readFileSync(sourcePath)).toEqual(corruptBytes);
 
     const configFixture = await governanceE2Fixture();
@@ -1925,10 +1929,11 @@ describe("governance_current_impact_obligations", () => {
       historyLength: 0, historyHead: null, pending: [], acceptedFiles: [],
     });
     expect(ledger.base).toEqual({
-      path: `project-docs/.meta/spec-lifecycle/${fixture.version}.base.json`,
-      sha256: expect.stringMatching(/^[0-9a-f]{64}$/), revision: current.revision,
+      path: `project-docs/.meta/versions/${fixture.version}.yaml`,
+      sha256: current.semantic.revision, revision: current.revision,
     });
-    expect(governanceE2Sha256(fs.readFileSync(governanceE2TargetPath(fixture, ledger.base.path)))).toBe(ledger.base.sha256);
+    expect(fs.existsSync(governanceE2TargetPath(fixture, ledger.base.path))).toBe(true);
+    expect(fs.existsSync(path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.base.json`))).toBe(false);
     expect(governanceE2Data(await readLayerSource({
       project: fixture.project, version: fixture.version, source: ledger.base,
     }), "read genuine fixed opening source")).toEqual(current.semantic);

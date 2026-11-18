@@ -15,7 +15,7 @@ import * as Generation from "../orchestration/generation-receipts.js";
 import type * as Protocol from "../protocol/types.js";
 import { readTestScope } from "../specgraph/model.js";
 import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
-import { readFinalAcceptanceSources, readVersionHeader, versionMetadataLayout } from "../versioning/version-manager.js";
+import { readFinalAcceptanceSources, readLayerRound, readVersionHeader, versionMetadataLayout } from "../versioning/version-manager.js";
 
 export interface Command { executable: string; args: string[]; cwd: Protocol.AbsolutePath;
   env?: Readonly<Record<string, string>>; timeoutMs?: number; }
@@ -353,9 +353,63 @@ function latestEvidence(evidence: Evidence[]): Protocol.Result<Map<string, Evide
   }
   return success(latest);
 }
+function tddReopenOnlyIds(ledger: Registry.LedgerSnapshot<Registry.EvidenceVersion>): Set<string> {
+  const reopened = new Set<string>(); const otherwiseInvalid = new Set<string>();
+  for (const event of ledger.invalidations) for (const id of event.recordIds) {
+    if (event.reason === "Layer tdd was reopened.") reopened.add(id);
+    else otherwiseInvalid.add(id);
+  }
+  for (const id of otherwiseInvalid) reopened.delete(id);
+  return reopened;
+}
+/** Retired artifacts cannot supply a current TEST input; retain their exact completed pair. */
+function completedMigrationRetirementIds(snapshot: Specs.Snapshot, generation: Generation.Records): Set<string> {
+  const allowed = new Set<string>(), migration = snapshot.migration;
+  if (migration === undefined || snapshot.version.kind !== "version" || !generation.check.passed) return allowed;
+  const version = snapshot.version.id, reopened = tddReopenOnlyIds(generation.ledger);
+  const records = new Map(generation.ledger.records.map(record => [record.id, record]));
+  for (const receipt of generation.receipts) {
+    if (!receipt.active || receipt.artifactAction !== "delete" || receipt.artifactState !== "absent" ||
+        receipt.version.kind !== "version" || receipt.version.id !== version || !reopened.has(receipt.id) ||
+        snapshot.artifacts.some(binding => binding.target === receipt.target || binding.tdd === receipt.tdd)) continue;
+    const states = migration.artifactStates.filter(state => state.sourcePath === receipt.target), state = states[0];
+    const origins = migration.artifacts.filter(origin => origin.path === receipt.target), origin = origins[0];
+    const dispositions = migration.dispositions.artifacts.filter(disposition => disposition.source_path === receipt.target), disposition = dispositions[0];
+    const expected = migration.expectedArtifacts.filter(artifact => artifact.path === receipt.target);
+    if (states.length !== 1 || state?.action !== "retire" || state.status !== "verified" || state.evidenceId !== receipt.id ||
+        state.currentSha256 !== null || origins.length !== 1 || origin === undefined || origin.owner === null ||
+        dispositions.length !== 1 || disposition?.action !== "retire" || disposition.target_tdd_root !== state.targetTddRoot ||
+        expected.length !== 1 || expected[0]?.sha256 !== null || state.beforeSha256 !== origin.sha256 ||
+        disposition.before_sha256 !== origin.sha256 || receipt.beforeArtifactSha256 !== origin.sha256 ||
+        !migration.sourceChunks.some(chunk => chunk.id === origin.owner && chunk.layer === "tdd" && chunk.file === receipt.tdd)) continue;
+    const deliveries = generation.deliveries.filter(delivery => delivery.id === receipt.deliveryId), delivery = deliveries[0];
+    const stored = records.get(receipt.id), parent = records.get(receipt.deliveryId);
+    if (deliveries.length !== 1 || delivery === undefined || !delivery.active || !reopened.has(delivery.id) ||
+        stored === undefined || parent === undefined || stored.version !== version || parent.version !== version ||
+        delivery.version.kind !== "version" || delivery.version.id !== version || delivery.artifactAction !== "delete" ||
+        delivery.tdd !== receipt.tdd || delivery.target !== receipt.target || delivery.beforeArtifactSha256 !== receipt.beforeArtifactSha256 ||
+        receipt.createdAt !== stored.recordedAt || delivery.createdAt !== parent.recordedAt || receipt.createdAt < delivery.createdAt ||
+        !same(delivery.retirementSource, receipt.retirementSource) || !same(stored.manifest, parent.manifest) ||
+        receipt.id !== `grc_${sha(canonical({ deliveryId: delivery.id, action: "delete", targetSha256: null })).slice(0, 48)}`) continue;
+    const receiptPayload = strictJson(stored.payload) as Generation.GenerationEvidencePayload;
+    const deliveryPayload = strictJson(parent.payload) as Generation.GenerationEvidencePayload;
+    const { active: _receiptActive, ...originalReceipt } = receipt, { active: _deliveryActive, ...originalDelivery } = delivery;
+    if (receiptPayload.protocol !== "generation/1" || receiptPayload.type !== "receipt" ||
+        deliveryPayload.protocol !== "generation/1" || deliveryPayload.type !== "delivery" ||
+        !same(receiptPayload.receipt, originalReceipt) || !same(deliveryPayload.delivery, originalDelivery) ||
+        !same(receiptPayload.changedFiles, [receipt.target]) || deliveryPayload.restoreSha256 !== origin.sha256 ||
+        !same(deliveryPayload.expected.artifacts, [{ path: receipt.target, sha256: origin.sha256 }])) continue;
+    allowed.add(receipt.id); allowed.add(delivery.id);
+  }
+  return allowed;
+}
 export function planAcceptance(input: { version: Protocol.VersionId; snapshot: Specs.Snapshot;
   affected: Protocol.ChunkId[]; generation: Generation.Records; existing: Evidence[];
   configuredRuns: TestRun[]; sources: ExecutionSources }): Protocol.Result<Plan> {
+  return buildAcceptancePlan(input);
+}
+/** Only the current observation supplies generation's source-verified business projection. */
+function buildAcceptancePlan(input: Parameters<typeof planAcceptance>[0], observedGeneration = false): Protocol.Result<Plan> {
   try {
     if (!inputObject(input, ["version", "snapshot", "affected", "generation", "existing", "configuredRuns", "sources"]) || !VERSION.test(input.version))
       return fail("USAGE_ERROR", "planAcceptance input is invalid");
@@ -379,11 +433,16 @@ export function planAcceptance(input: { version: Protocol.VersionId; snapshot: S
       return fail("SOURCE_INVALID", "Generation records belong to another evidence domain or version");
     const ledgerValid = Registry.proposeTransition({ project: snapshot.project, existing: input.generation.ledger, append: [], invalidations: [] });
     if (!ledgerValid.ok) return ledgerValid;
+    const reopenedGeneration = observedGeneration && snapshot.migration !== undefined && input.generation.check.passed
+      ? tddReopenOnlyIds(input.generation.ledger) : new Set<string>();
+    const completedRetirements = completedMigrationRetirementIds(snapshot, input.generation);
     for (const [kind, entries] of [["delivery", input.generation.deliveries], ["receipt", input.generation.receipts], ["reuse", input.generation.reuses]] as const) {
       const unique = new Set<string>();
       for (const entry of entries) {
         const record = input.generation.ledger.records.find((item) => item.id === entry.id);
-        if (record === undefined || unique.has(entry.id) || entry.active !== input.generation.ledger.activeIds.includes(entry.id))
+        const physicallyActive = input.generation.ledger.activeIds.includes(entry.id);
+        if (record === undefined || unique.has(entry.id) || entry.active !== physicallyActive &&
+            !(entry.active && !physicallyActive && (reopenedGeneration.has(entry.id) || completedRetirements.has(entry.id))))
           return fail("SOURCE_INVALID", `Generation ${kind} ${entry.id} is not bound to the actual ledger snapshot`);
         unique.add(entry.id);
         const payload = strictJson(record.payload) as Record<string, unknown>;
@@ -626,7 +685,7 @@ export async function readAcceptanceSources(input: { project: Protocol.ProjectCo
 }
 function planFromObservation(snapshot: Specs.Snapshot, generation: Generation.Records, evidence: Evidence[],
   saved: Plan, sources: ExecutionSources): Protocol.Result<Plan> {
-  return planAcceptance({ version: saved.version, snapshot, affected: [], generation, existing: evidence, configuredRuns: saved.runs, sources });
+  return buildAcceptancePlan({ version: saved.version, snapshot, affected: [], generation, existing: evidence, configuredRuns: saved.runs, sources }, true);
 }
 async function readEvidenceLogs(project: Protocol.ProjectContext, version: string, evidence: Evidence[], payloads: ReadonlyMap<string, LedgerPayload>): Protocol.AsyncResult<ObservedLogs> {
   const copied = evidence.map((item) => ({ ...item })); const issues: Protocol.Issue[] = [];
@@ -649,6 +708,83 @@ async function readEvidenceLogs(project: Protocol.ProjectContext, version: strin
 function evidenceForPlan(raw: RawRecords, current: Plan | null): Evidence[] {
   return raw.evidence.map((item) => current === null || current.runFingerprints.find((entry) => entry.runId === item.runId)?.fingerprint === item.sourceFingerprint
     ? { ...item } : { ...item, status: "stale", reason: "Current run sources differ from the execution sources" });
+}
+/** Qualify original results against this observation without changing physical ledger history. */
+async function migrationReopenLogs(snapshot: Specs.Snapshot, generation: Generation.Records, raw: RawRecords,
+  current: Plan | null, logs: ObservedLogs): Protocol.AsyncResult<ObservedLogs> {
+  if (snapshot.migration === undefined || snapshot.version.kind !== "version" || current === null || !generation.check.passed)
+    return success(logs);
+  const reopened = tddReopenOnlyIds(raw.ledger);
+  const inactive = new Set(raw.evidence.filter(item => !raw.ledger.activeIds.includes(item.id) && reopened.has(item.id)).map(item => item.id));
+  if (inactive.size === 0) return success(logs);
+  const round = await readLayerRound({ project: snapshot.project, version: current.version }); if (!round.ok) return round;
+  if (round.data.tddEpoch === 0) return success(logs);
+  const generationRecords = new Map(generation.ledger.records.map(record => [record.id, record]));
+  const completed = [...generation.reuses,
+    ...generation.receipts.filter((receipt): receipt is Generation.WrittenReceipt => receipt.artifactAction === "write")];
+  const currentBindings = new Set(snapshot.artifacts.map(binding => canonical([binding.tdd, binding.target])));
+  // Current generation already validates the complete present design and unique owner.
+  // Earlier completion establishes the same file bytes before TEST; the exact TEST
+  // manifest below decides whether a generation-source renewal affects that run.
+  const proofKey = (entry: Generation.ArtifactReuseRecord | Generation.WrittenReceipt): string =>
+    canonical([entry.tdd, entry.target, entry.artifactSha256]);
+  const currentProofs = new Set<string>();
+  for (const entry of completed) {
+    const record = generationRecords.get(entry.id);
+    if (entry.active && record !== undefined && currentBindings.has(canonical([entry.tdd, entry.target])))
+      currentProofs.add(proofKey(entry));
+  }
+  const reopenedSources = new Set<string>(), conflicting = new Set<string>();
+  for (const event of generation.ledger.invalidations) for (const id of event.recordIds) {
+    if (event.reason === "Layer tdd was reopened.") reopenedSources.add(id);
+    else if (event.reason !== "artifact-reuse" && event.reason !== "Specification decision changed layer tdd.") conflicting.add(id);
+  }
+  const proofs: { target: string; hash: string; instance: string; recordedAt: string }[] = [];
+  for (const entry of completed) {
+    if (!currentBindings.has(canonical([entry.tdd, entry.target]))) continue;
+    const record = generationRecords.get(entry.id);
+    if (record === undefined || record.version !== current.version || record.recordedAt !== entry.createdAt ||
+        !currentProofs.has(proofKey(entry)) || conflicting.has(entry.id) ||
+        !entry.active && !reopenedSources.has(entry.id)) continue;
+    // A renewed reuse keeps its original source result; unrelated invalidations do not.
+    const instances = record.manifest.sources.filter(source => source.id === "generation-instance"), instance = instances[0];
+    if (instances.length !== 1 || instance?.kind !== "graph" || instance.view !== "current" || instance.projection !== "record" ||
+        instance.state !== "loaded" || instance.version?.kind !== "version" || instance.version.id !== current.version || instance.sha256 === null) continue;
+    proofs.push({ target: entry.target, hash: entry.artifactSha256, instance: instance.sha256, recordedAt: record.recordedAt });
+  }
+  const pending = new Set(proofs.map(proof => proof.instance)), instances = new Set<string>();
+  for (let epoch = 0; epoch < round.data.tddEpoch && pending.size > 0; epoch += 1) {
+    const fingerprint = sha(canonical({ instanceId: round.data.instanceId, tddEpoch: epoch }));
+    if (pending.delete(fingerprint)) instances.add(fingerprint);
+  }
+  const lineage = new Map<string, string>();
+  for (const proof of proofs) {
+    if (!instances.has(proof.instance)) continue;
+    const key = canonical([proof.target, proof.hash]), before = lineage.get(key);
+    if (before === undefined || proof.recordedAt < before) lineage.set(key, proof.recordedAt);
+  }
+  if (lineage.size === 0) return success(logs);
+  const manifests = buildRunManifests(snapshot, current); if (!manifests.ok) return manifests;
+  const expected = new Map(manifests.data.map(item => [item.runId, item.manifest]));
+  const records = new Map(raw.ledger.records.map(record => [record.id, record]));
+  const runs = new Map(current.runs.map(run => [run.id, run]));
+  const fingerprints = new Map(current.runFingerprints.map(run => [run.runId, run.fingerprint]));
+  const evidence = logs.evidence.map(item => {
+    if (!inactive.has(item.id) || item.reason === "The execution log is missing or changed") return item;
+    const payload = raw.payloads.get(item.id)!, original = payload.evidence, record = records.get(item.id)!;
+    const run = runs.get(original.runId), manifest = expected.get(original.runId);
+    if (original.status === "stale" || run === undefined || manifest === undefined || original.target !== run.target ||
+        original.sourceFingerprint !== fingerprints.get(original.runId) || payload.command === undefined || !same(payload.command, run.command) ||
+        !same(record.manifest, manifest)) return item;
+    const observedAt = original.startedAt ?? original.finishedAt ?? record.recordedAt;
+    const artifacts = manifest.sources.filter(source => source.kind === "artifact");
+    if (artifacts.length === 0 || artifacts.some(source => {
+      const completedAt = lineage.get(canonical([source.id, source.sha256]));
+      return completedAt === undefined || completedAt > observedAt;
+    })) return item;
+    return { ...item, status: original.status, reason: original.reason };
+  });
+  return success({ ...logs, evidence });
 }
 function recordsFromObservation(snapshot: Specs.Snapshot, raw: RawRecords, current: Plan | null, logs: ObservedLogs,
   targets?: Protocol.ChunkId[]): Protocol.Result<Records> {
@@ -696,9 +832,18 @@ export async function readCurrentAcceptanceFacts(input: { project: Protocol.Proj
       const sources = await collectSources(project.data, snapshot.data, configuration.data); if (!sources.ok) return sources;
       const rebuilt = planFromObservation(snapshot.data, generation.data, logs.data.evidence, saved, sources.data); if (!rebuilt.ok) return rebuilt; current = rebuilt.data;
     }
-    const projectedLogs: ObservedLogs = { ...logs.data, evidence: logs.data.evidence.map(item =>
+    const qualified = await migrationReopenLogs(snapshot.data, generation.data, raw.data, current, logs.data); if (!qualified.ok) return qualified;
+    const projectedLogs: ObservedLogs = { ...qualified.data, evidence: qualified.data.evidence.map(item =>
       current === null || current.runFingerprints.find(run => run.runId === item.runId)?.fingerprint === item.sourceFingerprint ? item :
         { ...item, status: "stale", reason: "Current run sources differ from the execution sources" }) };
+    if (current !== null) {
+      const latest = latestEvidence(projectedLogs.evidence); if (!latest.ok) return latest;
+      const fingerprints = new Map(current.runFingerprints.map(run => [run.runId, run.fingerprint]));
+      current = { ...current, reusableEvidenceIds: current.runs.flatMap(run => {
+        const item = latest.data.get(run.id);
+        return item?.status === "passed" && item.target === run.target && item.sourceFingerprint === fingerprints.get(run.id) ? [item.id] : [];
+      }) };
+    }
     const records = recordsFromObservation(snapshot.data, raw.data, current, projectedLogs); if (!records.ok) return records;
     return success({ version: input.version, snapshot: snapshot.data, generation: generation.data,
       configuration: configurationFromObservation(configuration.data, scope.data, stored.data.value, current), records: records.data, currentPlan: current });

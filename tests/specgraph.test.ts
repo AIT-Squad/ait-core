@@ -70,6 +70,7 @@ import {
 } from "../src/specgraph/snapshot.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
+import { prepareLayerChange } from "../src/versioning/version-manager.js";
 
 let tmpDirs: string[] = [];
 
@@ -2051,6 +2052,24 @@ async function parentCommitWrites(input: {
   return parentData(await commitWriteSet({ writeSet }), input.label);
 }
 
+async function parentCommitProposal(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  file: Protocol.SpecFile;
+  before: Specs.MutationSnapshot;
+  proposal: Specs.Proposal;
+  label: string;
+}): Promise<ParentCommitResult> {
+  if (input.version.kind !== "version") throw new Error("A real working version is required");
+  const record = parentData(await prepareLayerChange({
+    project: input.project, version: input.version.id, file: input.file,
+    before: input.before, after: input.proposal.after, accepted: null,
+  }), input.label + " actual change record");
+  expect(record.source).toBeNull();
+  return parentCommitWrites({ project: input.project,
+    writeSets: [input.proposal.writes, record.writes], label: input.label });
+}
+
 function parentLayout(version: Protocol.VersionRef): Specs.LayoutView {
   if (version.kind === "baseline") {
     return {
@@ -2463,10 +2482,9 @@ async function parentIntegratedFixture(): Promise<ParentIntegratedFixture> {
         `${issue.code}:${issue.message}`).join(" | ")}`,
     );
   }
-  commits.push(await parentCommitWrites({
-    project: fixture.project,
-    writeSets: [proposal.writes],
-    label: "commit complete parent specification",
+  commits.push(await parentCommitProposal({
+    project: fixture.project, version, file: definitions[0]!.file,
+    before: workingBefore, proposal, label: "commit complete parent specification",
   }));
   const workingAfter = parentData(await readMutationSnapshot({
     project: fixture.project,
@@ -3207,7 +3225,8 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
       validation: parentValidation(edited.after, [id], "tdd") }))
       .toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED", details: { effect: "none" } });
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-    await parentCommitWrites({ project: fixture.project, writeSets: [edited.writes], label: "commit designed TDD change" });
+    await parentCommitProposal({ project: fixture.project, version: fixture.version, file: original.file,
+      before: checkpoint, proposal: edited, label: "commit designed TDD change" });
     expect(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
       expectedMutationRevision: checkpoint.revision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
     const afterEdit = parentTreeSnapshot(fixture.project.cwd);
@@ -3216,7 +3235,8 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
     expect(parentData(await readSpecSnapshot({ project: fixture.project, version: fixture.version,
       expectedSemanticRevision: edited.after.semantic.revision }), "read latest accepted semantic source")).toEqual(edited.after.semantic);
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(afterEdit);
-    await parentCommitWrites({ project: fixture.project, writeSets: [restored.writes], label: "commit selected restore" });
+    await parentCommitProposal({ project: fixture.project, version: fixture.version, file: original.file,
+      before: edited.after, proposal: restored, label: "commit selected restore" });
     expect(parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
       expectedMutationRevision: restored.after.revision }), "read restored combination")).toEqual(restored.after);
     const afterRestore = parentTreeSnapshot(fixture.project.cwd);
@@ -3258,7 +3278,9 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
     expect(proposal.after.semantic.chunks.find((item) => item.id === "[FSD]-parent:engine"))
       .toEqual(fixture.semanticAfter.chunks.find((item) => item.id === "[FSD]-parent:engine"));
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-    await parentCommitWrites({ project: fixture.project, writeSets: [proposal.writes], label: "commit current and old source combination" });
+    await parentCommitProposal({ project: fixture.project, version: fixture.version,
+      file: fixture.semanticAfter.chunks.find((chunk) => chunk.id === "[FSD]-parent:engine")!.file,
+      before: fixture.workingAfter, proposal, label: "commit current and old source combination" });
     expect(parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
       expectedMutationRevision: proposal.after.revision }), "read complete source combination")).toEqual(proposal.after);
     const storedSource = parentTreeSnapshot(fixture.project.cwd);
