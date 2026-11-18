@@ -23,6 +23,8 @@ import { versionMerge, mergeVersion } from "../src/versioning/merge-engine.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import { queryImpact } from "../src/specgraph/queries.js";
+import { executeOperation } from "../src/api/operations.js";
+import type { VersionConfirmResult } from "../src/api/types.js";
 
 // All successful states originate in real lifecycle calls. The one compatibility
 // fixture appends the old implementation's invalidation through the real registry.
@@ -523,6 +525,12 @@ describe("migration_tdd_reopen_continuity", () => {
     expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
     expect(confirmed.acceptance.evidence.map(item => item.id).sort()).toEqual(outcome.evidence.map(item => item.id).sort());
     expect(data(await readFinalConfirmation({ project, version: VERSION }), "qualified final confirmation read")).not.toBeNull();
+    const publicConfirmation = await executeOperation(project.cwd, "version.confirm", { version: VERSION }) as VersionConfirmResult;
+    expect(publicConfirmation).toMatchObject({ passed: true, acceptance: { ran: false, passed: true, exitCode: 0,
+      layered: { complete: true, uncovered_targets: [], uncovered_runs: [] } } });
+    expect(publicConfirmation.acceptance.layered!.evidence.map(item => item.evidence_id).sort()).toEqual(outcome.evidence.map(item => item.id).sort());
+    expect(publicConfirmation.acceptance.layered!.evidence.every(item => item.status === "passed")).toBe(true);
+    expect(fs.readFileSync(path.join(project.cwd, ".git/reopen-events.jsonl"))).toEqual(events);
     data(await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: confirmed.confirmationToken }), "normal current-qualified merge");
     expect(fs.readFileSync(path.join(project.cwd, ".git/reopen-events.jsonl"))).toEqual(events);
     for (const result of outcome.evidence) expect(fs.readFileSync(result.logRef!)).toEqual(logs.get(result.id));

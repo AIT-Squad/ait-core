@@ -1372,7 +1372,8 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     return { version: result.version, passed: result.confirmed, plan_fingerprint: result.fingerprint,
       planned_operations: record.request.artifactPaths.length, conflict_policy: "strict",
       acceptance: { ran: result.acceptance.ran, passed: result.acceptance.passed, exitCode: result.acceptance.exitCode,
-        layered: Reads.projectAcceptanceStatus(view, current) },
+        layered: Reads.projectAcceptanceStatus({ ...view, evidence: result.acceptance.evidence,
+          check: { ...view.check, passed: result.acceptance.passed, issues: result.acceptance.issues } }, current) },
       generation_receipts: generation, warnings: result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding),
       code_result: result.binding.hostCommit };
   }
