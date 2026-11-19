@@ -603,10 +603,19 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(changed.plan).toBeNull(); expect(changed.check.passed).toBe(false);
       expect((await review(fixture)).evaluated.status.state).toBe("valid");
       expect(data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: VERSION } }), "receipt policy is independent from acceptance command").check.passed).toBe(true);
-      const replan = await configure(fixture, {}, "new actual acceptance configuration"); expect(replan.fingerprint).not.toBe(plan.fingerprint);
-      expect(replan.reusableEvidenceIds).toEqual([]);
-      const records = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "old test facts after command change");
-      expect(records.evidence).toHaveLength(5); expect(records.check.passed).toBe(false); expect(records.evidence.every((entry) => entry.status === "stale")).toBe(true);
+      const replan = await configure(fixture, {}, "new actual acceptance configuration");
+      expect(replan.runFingerprints).toEqual(plan.runFingerprints);
+      expect(replan.reusableEvidenceIds.slice().sort()).toEqual(first.evidence.map((entry) => entry.id).sort());
+      const records = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "unchanged explicit commands retain original test facts");
+      expect(records.evidence).toHaveLength(5); expect(records.check.passed).toBe(true);
+      expect(records.evidence.every((entry) => entry.status === "passed")).toBe(true);
+      expect(records.evidence.map((entry) => ({ id: entry.id, startedAt: entry.startedAt, finishedAt: entry.finishedAt, logRef: entry.logRef })))
+        .toEqual(first.evidence.map((entry) => ({ id: entry.id, startedAt: entry.startedAt, finishedAt: entry.finishedAt, logRef: entry.logRef })));
+      const changedRun = await configure(fixture, { unit_engine: { mode: "exit", exitCode: 23 } }, "new actual acceptance configuration");
+      expect(changedRun.runFingerprints.find((entry) => entry.runId === "unit_engine")!.fingerprint)
+        .not.toBe(plan.runFingerprints.find((entry) => entry.runId === "unit_engine")!.fingerprint);
+      expect(changedRun.reusableEvidenceIds).not.toContain(first.evidence.find((entry) => entry.runId === "unit_engine")!.id);
+      expect(changedRun.reusableEvidenceIds).toContain(first.evidence.find((entry) => entry.runId === "unit_secondary")!.id);
       expectHistory(original); expect(events(fixture)).toHaveLength(5);
     });
   });

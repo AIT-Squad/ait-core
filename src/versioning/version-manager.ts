@@ -38,7 +38,7 @@ import * as Registry from "../evidence/registry.js";
 import * as RepositoryHistory from "../init/repository-history.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
 import { queryImpact } from "../specgraph/queries.js";
-import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
+import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import { createCodegenReadSession } from "../new-model/codegen.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import type * as Protocol from "../protocol/types.js";
@@ -2331,11 +2331,9 @@ Protocol.AsyncResult<VersionHeader> {
       const metadata = await readVersionMetaState(project.data, version.data); if (!metadata.ok) return metadata;
       selected = metadata.data;
     } else {
-      const states = await listVersionMetaStates(project.data); if (!states.ok) return states;
-      const active = states.data.filter((state) => !isMerged(state.meta));
-      if (active.length === 0) return failure("NO_ACTIVE_VERSION", "there is no active version");
-      if (active.length > 1) return failure("ACTIVE_VERSION_CONFLICT", "multiple active versions: " + active.map((state) => state.meta.version).join(", "));
-      selected = active[0];
+      const active = await readActiveVersionIdentity({ project: project.data }); if (!active.ok) return active;
+      const metadata = await readVersionMetaState(project.data, active.data.version); if (!metadata.ok) return metadata;
+      selected = metadata.data;
     }
     if (selected === undefined) return failure("INTERNAL_ERROR", "selected version metadata vanished");
     const meta = selected.meta;
@@ -3774,9 +3772,9 @@ function compareVersionIds(left: string, right: string): number {
   return compareStr(left, right);
 }
 
-async function listVersionMetaStates(
+async function listVersionMetaIds(
   project: Protocol.ProjectContext,
-): Protocol.AsyncResult<VersionMetaState[]> {
+): Protocol.AsyncResult<Protocol.VersionId[]> {
   const directory = path.join(project.metaRoot, "versions");
   let entries: fs.Dirent[];
   try {
@@ -3787,11 +3785,17 @@ async function listVersionMetaStates(
       file: directory,
     });
   }
+  return success(entries.filter(entry => entry.isFile() && entry.name.endsWith(".yaml"))
+    .map(entry => entry.name.slice(0, -".yaml".length)).filter(version => VERSION_ID_PATTERN.test(version))
+    .sort(compareVersionIds));
+}
+
+async function listVersionMetaStates(
+  project: Protocol.ProjectContext,
+): Protocol.AsyncResult<VersionMetaState[]> {
+  const versions = await listVersionMetaIds(project); if (!versions.ok) return versions;
   const states: VersionMetaState[] = [];
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(".yaml")) continue;
-    const version = entry.name.slice(0, -".yaml".length);
-    if (!VERSION_ID_PATTERN.test(version)) continue;
+  for (const version of versions.data) {
     const state = await readVersionMetaState(project, version);
     if (!state.ok) return state;
     states.push(state.data);
@@ -3925,7 +3929,7 @@ async function lightweightNewVersionState(
 async function mergedVersionState(project: Protocol.ProjectContext, meta: VersionMeta, includeReviewContext: boolean): Protocol.AsyncResult<VersionState> {
   const projected=await lightweightNewVersionState(project,meta); if(!projected.ok||!includeReviewContext)return projected;
   const snapshot=await readMutationSnapshot({project,version:{kind:"version",id:meta.version}});if(!snapshot.ok)return snapshot;
-  const records=await readInterfaceReviewRecords({project,version:meta.version});if(!records.ok)return records;
+  const records=await readInterfaceReviewRecords({project,version:meta.version,snapshot:snapshot.data.semantic});if(!records.ok)return records;
   const context=buildInterfaceReviewContext({snapshot:snapshot.data.semantic,existing:records.data.records});if(!context.ok)return context;
   const reviewed=evaluateInterfaceReview({context:context.data,existing:records.data.records});if(!reviewed.ok)return reviewed;
   return success({...projected.data,interfaceReview:reviewed.data.status,interfaceReviewContext:context.data});
@@ -4058,6 +4062,7 @@ async function newVersionState(input: {
       : await readInterfaceReviewRecords({
           project: input.project,
           version: input.meta.version,
+          snapshot: snapshotResult.data.semantic,
         });
     if (!records.ok) return records;
     const context = buildInterfaceReviewContext({
@@ -4147,17 +4152,9 @@ export async function readVersionSnapshot(input: {
       if (!state.ok) return state;
       selected = state.data;
     } else {
-      const states = await listVersionMetaStates(project.data);
-      if (!states.ok) return states;
-      const active = activeVersionsFromMeta(states.data.map((state) => ({
-        version: state.meta.version,
-        meta: state.meta,
-      })));
-      if (active.length === 0) return failure("NO_ACTIVE_VERSION", "there is no active version");
-      if (active.length > 1) {
-        return failure("ACTIVE_VERSION_CONFLICT", `multiple active versions: ${active.join(", ")}`);
-      }
-      selected = states.data.find((state) => state.meta.version === active[0]);
+      const active = await readActiveVersionIdentity({ project: project.data }); if (!active.ok) return active;
+      const state = await readVersionMetaState(project.data, active.data.version); if (!state.ok) return state;
+      selected = state.data;
     }
     if (selected === undefined) return failure("INTERNAL_ERROR", "selected version metadata vanished");
     if (selected.meta.lifecycle === undefined) {
@@ -4385,17 +4382,18 @@ export async function openVersion(input:{project:Protocol.ProjectContext;version
     if(input.title!==undefined&&(typeof input.title!=="string"||input.title.includes("\0")))return failure("USAGE_ERROR","title is invalid");
     if(input.migration!==undefined&&(!exactJson(input.migration,["protocol","baselineFingerprint"])||input.migration.protocol!=="spec-migration/1"||!SHA256_PATTERN.test(input.migration.baselineFingerprint)))
       return failure("USAGE_ERROR","migration request is invalid");
-    const states=await listVersionMetaStates(project.data);if(!states.ok)return states;
-    if(states.data.some((state)=>state.meta.version===version.data))return failure("MUTATION_CONFLICT","version already exists");
-    const active=activeVersionsFromMeta(states.data.map((state)=>({version:state.meta.version,meta:state.meta})));
-    if(active.length>0)return failure(active.length===1?"ACTIVE_VERSION_EXISTS":"ACTIVE_VERSION_CONFLICT","active version exists: "+active.join(", "));
+    const versions=await listVersionMetaIds(project.data);if(!versions.ok)return versions;
+    if(versions.data.includes(version.data))return failure("MUTATION_CONFLICT","version already exists");
+    const active=await readActiveVersionIdentity({project:project.data});
+    if(active.ok)return failure("ACTIVE_VERSION_EXISTS","active version exists: "+active.data.version);
+    if(active.code!=="NO_ACTIVE_VERSION")return active;
     const prepared=await prepareWorkingVersion({project:project.data,version:version.data,...(input.migration===undefined?{}:{migration:input.migration})});if(!prepared.ok)return prepared;
     const createdAt=new Date().toISOString(),instanceId=randomUUID();
     const source:LayerWorkingState={schema:"ait-layer-current/1",version:version.data,instanceId,epochs:{prd:0,fsd:0,tdd:0},originalRequest:null,
       base:{path:metaProjectPath(version.data),sha256:prepared.data.snapshot.semantic.revision,revision:prepared.data.snapshot.revision,
         ...(prepared.data.snapshot.semantic.migration===undefined?{}:{configurationRevision:prepared.data.snapshot.semantic.migration.observation.configRevision})},
       semanticRevision:prepared.data.snapshot.semantic.revision,historyLength:0,historyHead:null,pending:[],acceptedFiles:[]};
-    const basedOn=[...states.data].reverse().find((state)=>isMerged(state.meta))?.meta.version??null;
+    const basedOn=versions.data.at(-1)??null;
     const host=input.migration===undefined?repositoryObservation(project.data.cwd):success({head:prepared.data.migrationPreflight!.result.hostCommit});if(!host.ok)return host;
     const meta=parseWithDefaults(VersionMetaSchema,{version:version.data,created_at:createdAt,title:input.title??null,dependencies:{based_on:basedOn},phase:"empty",code_base:host.data.head,
       lifecycle:{protocol:"spec-lifecycle/2",mutationRevision:prepared.data.snapshot.revision,baseRevision:prepared.data.snapshot.revision,committedBatchIds:[],invalidatedBatchIds:[]}});
@@ -4456,6 +4454,17 @@ const finalAcceptanceEvidenceSchema = z.object({
   exitCode: z.number().int().nullable(), signal: z.string().nullable(),
   logRef: z.string().nullable(), reason: z.string().nullable(),
 }).strict();
+const finalStoredAcceptanceEvidenceSchema = finalAcceptanceEvidenceSchema.extend({
+  attempt: z.number().int().positive().safe().optional(),
+}).transform(({ attempt: _historicalAttempt, ...evidence }) => evidence);
+const finalAcceptancePointerSchema = z.object({
+  version: z.string().regex(VERSION_ID_PATTERN), recordId: finalIdSchema, payloadHash: finalHashSchema,
+}).strict();
+const finalAcceptanceReferenceSchema = z.object({
+  schema: z.literal("acceptance-reference/1"), source: finalAcceptancePointerSchema,
+  original: finalAcceptancePointerSchema, runId: z.string().min(1), target: z.string().min(1),
+  sourceFingerprint: finalHashSchema, materialFingerprint: finalHashSchema, logSha256: finalHashSchema,
+}).strict();
 const finalOutcomeSchema = z.object({
   ran: z.boolean(), passed: z.boolean(), exitCode: z.number().int().nullable(),
   evidence: z.array(finalAcceptanceEvidenceSchema), changedFiles: z.array(finalPathSchema),
@@ -4479,9 +4488,7 @@ const finalResultSchema = z.object({
 }).strict();
 const historicalFinalResultSchema = finalResultSchema.extend({
   acceptance: finalOutcomeSchema.extend({
-    evidence: z.array(finalAcceptanceEvidenceSchema.extend({
-      attempt: z.number().int().positive().safe().optional(),
-    }).transform(({ attempt: _historicalAttempt, ...evidence }) => evidence)),
+    evidence: z.array(finalStoredAcceptanceEvidenceSchema),
   }),
 });
 function plainBusinessData(value: unknown, ancestors = new Set<object>()): boolean {
@@ -4640,23 +4647,68 @@ function sameFinalStoredRecord(left: Registry.Record<Registry.EvidenceVersion>, 
   return canonicalJson(leftFields) === canonicalJson(rightFields) && Buffer.from(leftPayload).equals(Buffer.from(rightPayload));
 }
 
-function checkedFinalAcceptanceRecord(ledger: Acceptance.Records["ledger"], version: string, item: Acceptance.Evidence):
-Protocol.Result<Registry.Record<Protocol.VersionId>> {
-  const matches = ledger.records.filter(record => record.id === item.id), stored = matches[0];
-  if (matches.length !== 1 || stored === undefined || stored.kind !== "acceptance" || stored.version !== version)
-    return failure("SOURCE_INVALID", "acceptance evidence is not a unique result in its real ledger");
-  const manifest = checkedGenerationManifest(stored); if (!manifest.ok) return manifest;
-  if (ledger.activeIds.includes(item.id)) return success(stored);
-  const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(stored.payload)) as Record<string, unknown>;
-  if (payload.schema !== "ait-acceptance-result/1" || canonicalJson(payload.evidence) !== canonicalJson(item) ||
-      typeof payload.logSha256 !== "string" || !SHA256_PATTERN.test(payload.logSha256))
+interface FinalAcceptanceRecord {
+  original: Registry.Record<Protocol.VersionId>;
+  reference: Registry.Record<Protocol.VersionId> | null;
+}
+
+/** Administrative projections preserve every immutable actual execution fact. */
+function sameFinalExecution(left: Acceptance.Evidence, right: Acceptance.Evidence): boolean {
+  const { sourceFingerprint: _leftSource, reason: _leftReason, ...leftExecution } = left;
+  const { sourceFingerprint: _rightSource, reason: _rightReason, ...rightExecution } = right;
+  return canonicalJson(leftExecution) === canonicalJson(rightExecution);
+}
+
+function hasUnqualifiedFinalProjection(item: Acceptance.Evidence): boolean {
+  return item.status === "stale" && (item.reason === "Evidence was invalidated by a recorded domain decision" ||
+    item.reason === "Current run sources differ from the execution sources");
+}
+
+function checkedFinalAcceptanceRecord(records: Acceptance.Records, version: string, item: Acceptance.Evidence):
+Protocol.Result<FinalAcceptanceRecord> {
+  const ledger = records.ledger, inherited = records.inherited?.filter(entry => entry.evidence.id === item.id) ?? [];
+  if (ledger.version !== version || ledger.kind !== "acceptance" || inherited.length > 1)
+    return failure("SOURCE_INVALID", "acceptance evidence belongs to another ledger or repeats its inherited identity");
+  const carried = inherited[0], matches = ledger.records.filter(record => record.id === (carried?.reference.id ?? item.id));
+  const physical = matches[0];
+  if (matches.length !== 1 || physical === undefined || physical.kind !== "acceptance" || physical.schema !== "acceptance/1" || physical.version !== version ||
+      carried !== undefined && (!sameFinalStoredRecord(physical, carried.reference) ||
+        canonicalJson(carried.evidence) !== canonicalJson(item)))
+    return failure("SOURCE_INVALID", "acceptance evidence is not a unique result or reference in its real ledger");
+  const physicalManifest = checkedGenerationManifest(physical); if (!physicalManifest.ok) return physicalManifest;
+  const original = carried?.original ?? physical;
+  if (original.kind !== "acceptance" || original.schema !== "acceptance/1" || original.id !== item.id)
+    return failure("SOURCE_INVALID", "acceptance projection differs from its original execution identity");
+  const manifest = checkedGenerationManifest(original); if (!manifest.ok) return manifest;
+  const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(original.payload)) as Record<string, unknown>;
+  const evidence = finalStoredAcceptanceEvidenceSchema.safeParse(payload.evidence);
+  if (payload.schema !== "ait-acceptance-result/1" || !evidence.success || evidence.data.id !== original.id ||
+      !sameFinalExecution(evidence.data, item) || typeof payload.logSha256 !== "string" || !SHA256_PATTERN.test(payload.logSha256))
     return failure("SOURCE_INVALID", "acceptance evidence differs from its actual stored result and log binding");
-  return success(stored);
+  if (carried === undefined) {
+    if (canonicalJson(evidence.data) !== canonicalJson(item) &&
+        (ledger.activeIds.includes(item.id) || !onlyTddReopenInvalidations(ledger, item.id)))
+      return failure("SOURCE_INVALID", "acceptance result has no eligible source projection");
+    return success({ original, reference: null });
+  }
+  const reference = finalAcceptanceReferenceSchema.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(physical.payload)));
+  if (!reference.success || reference.data.original.version !== original.version || reference.data.original.recordId !== original.id ||
+      reference.data.original.payloadHash !== original.payloadHash || reference.data.runId !== item.runId ||
+      reference.data.target !== item.target || reference.data.sourceFingerprint !== item.sourceFingerprint ||
+      payload.materialFingerprint !== undefined && payload.materialFingerprint !== reference.data.materialFingerprint ||
+      reference.data.logSha256 !== payload.logSha256 || item.status !== "passed" || evidence.data.status !== "passed" ||
+      !physical.manifest.sources.some(source => source.kind === "command" && source.id === "acceptance-run:" + item.runId &&
+        source.state === "loaded" && source.sha256 === reference.data.sourceFingerprint) ||
+      !physical.manifest.sources.some(source => source.kind === "command" && source.id === "acceptance-material:" + item.runId &&
+        source.state === "loaded" && source.sha256 === reference.data.materialFingerprint))
+    return failure("SOURCE_INVALID", "acceptance reference does not bind its current projection and original execution");
+  return success({ original, reference: physical });
 }
 
 /** Carry only the exact original result already qualified by Acceptance. */
 function qualifiedFinalAcceptance(facts: FinalFacts, records: Acceptance.Records, item: Acceptance.Evidence,
-  stored: Registry.Record<Protocol.VersionId>): boolean {
+  stored: FinalAcceptanceRecord): boolean {
+  if (stored.reference !== null) return records.ledger.activeIds.includes(stored.reference.id);
   const current = facts.acceptanceFacts;
   if (facts.snapshot.semantic.migration === undefined || current === null ||
       !current.currentPlan?.reusableEvidenceIds.includes(item.id) ||
@@ -4664,12 +4716,27 @@ function qualifiedFinalAcceptance(facts: FinalFacts, records: Acceptance.Records
   const originals = current.records.evidence.filter(entry => entry.id === item.id);
   const originalRecords = current.records.ledger.records.filter(record => record.id === item.id);
   return originals.length === 1 && canonicalJson(originals[0]) === canonicalJson(item) && originalRecords.length === 1 &&
-    sameFinalStoredRecord(originalRecords[0]!, stored) && canonicalJson(tddReopenInvalidations(current.records.ledger, item.id)) ===
+    sameFinalStoredRecord(originalRecords[0]!, stored.original) && canonicalJson(tddReopenInvalidations(current.records.ledger, item.id)) ===
       canonicalJson(tddReopenInvalidations(records.ledger, item.id));
 }
 
-function finalAcceptanceRecordsFingerprint(evidence: Acceptance.Evidence[], ledger: Acceptance.Records["ledger"]): string {
+function finalAcceptanceRecordIdentity(record: Registry.Record<Protocol.VersionId>): unknown {
+  return { id: record.id, kind: record.kind, schema: record.schema, version: record.version,
+    recordedAt: record.recordedAt, payloadHash: record.payloadHash, manifest: record.manifest };
+}
+
+function finalAcceptanceRecordFingerprint(stored: FinalAcceptanceRecord): Protocol.Sha256 {
+  return stored.reference === null ? stored.original.payloadHash : finalDigest("acceptance-reference", {
+    reference: finalAcceptanceRecordIdentity(stored.reference), original: finalAcceptanceRecordIdentity(stored.original),
+  });
+}
+
+function finalAcceptanceRecordsFingerprint(evidence: Acceptance.Evidence[], records: Acceptance.Records): string {
+  const ledger = records.ledger;
   return finalDigest("acceptance", evidence.map(entry => {
+    const inherited = records.inherited?.find(item => item.evidence.id === entry.id);
+    if (inherited !== undefined) return { evidence: entry,
+      original: finalAcceptanceRecordIdentity(inherited.original), reference: finalAcceptanceRecordIdentity(inherited.reference) };
     const stored = ledger.records.find(record => record.id === entry.id);
     return { evidence: entry, record: stored === undefined ? null : { payloadHash: stored.payloadHash, manifest: stored.manifest.fingerprint },
       ...(stored === undefined || ledger.activeIds.includes(entry.id) ? {} : { qualification: {
@@ -4691,13 +4758,10 @@ async function collectFinalFacts(input: {
   project: Protocol.ProjectContext; version: string;
   configured: boolean;
 }): Protocol.AsyncResult<FinalFacts> {
-  const states = await listVersionMetaStates(input.project);
-  if (!states.ok) return states;
-  const active = activeVersionsFromMeta(states.data.map((state) => ({
-    version: state.meta.version, meta: state.meta,
-  })));
-  if (active.length !== 1 || active[0] !== input.version) return failure(
-    active.length > 1 ? "ACTIVE_VERSION_CONFLICT" : "PHASE_NOT_OPEN",
+  const active = await readActiveVersionIdentity({ project: input.project });
+  if (!active.ok) return active.code === "NO_ACTIVE_VERSION"
+    ? failure("PHASE_NOT_OPEN", "final confirmation requires this version to be the unique active version") : active;
+  if (active.data.version !== input.version) return failure("PHASE_NOT_OPEN",
     "final confirmation requires this version to be the unique active version");
   const meta = await readVersionMetaState(input.project, input.version);
   if (!meta.ok) return meta;
@@ -4753,7 +4817,7 @@ async function collectFinalFacts(input: {
   const report = validateSpec({ snapshot: snapshot.data.semantic, validation });
   if (!report.ok) return report;
   if (!report.data.passed) return failure("SPEC_INVALID", "final specification does not pass", { issues: report.data.issues });
-  const review = await readInterfaceReviewRecords({ project: input.project, version: input.version });
+  const review = await readInterfaceReviewRecords({ project: input.project, version: input.version, snapshot: snapshot.data.semantic });
   if (!review.ok) return review;
   const context = buildInterfaceReviewContext({ snapshot: snapshot.data.semantic, existing: review.data.records });
   if (!context.ok) return context;
@@ -4764,7 +4828,8 @@ async function collectFinalFacts(input: {
   // Acceptance owns current per-run validity; consume its normal business view.
   let currentAcceptance: Acceptance.CurrentAcceptanceFacts | null = null;
   if (input.configured) {
-    const current = await Acceptance.readCurrentAcceptanceFacts({ project: input.project, version: input.version });
+    const current = await Acceptance.readCurrentAcceptanceFacts({ project: input.project, version: input.version,
+      observed: { snapshot: snapshot.data.semantic } });
     if (!current.ok) return current;
     const actual = current.data.snapshot, expected = snapshot.data.semantic;
     if (current.data.version !== input.version || !sameProjectContext(actual.project, expected.project) ||
@@ -4776,7 +4841,7 @@ async function collectFinalFacts(input: {
   }
   const generation = currentAcceptance === null
     ? await readGenerationRecords({ project: input.project,
-      version: { kind: "version", id: input.version }, mode: "current" })
+      version: { kind: "version", id: input.version }, mode: "current", observed: { snapshot: snapshot.data.semantic } })
     : success(currentAcceptance.generation);
   if (!generation.ok) return generation;
   if (!generation.data.check.passed) return failure("GENERATION_INVALID", "final generation evidence is invalid", {
@@ -4799,7 +4864,10 @@ async function collectFinalFacts(input: {
     ...selectedRetirements.map((item) => item.source.target),
   ])].sort(compareStr);
   const artifacts: { path: string; sha256: string | null }[] = [];
+  const observedArtifacts = new Map(currentAcceptance?.currentPlan?.sources.artifacts.map(entry => [entry.path, entry.sha256]) ?? []);
   for (const file of artifactPaths) {
+    const observed = observedArtifacts.get(file);
+    if (observed !== undefined) { artifacts.push({ path: file, sha256: observed }); continue; }
     const state = await readBytes({ scope: { root: input.project.cwd }, path: file });
     if (!state.ok) return state;
     if (state.data.state === "unreadable") return failure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
@@ -4934,7 +5002,7 @@ async function collectFinalFacts(input: {
     generationFingerprint: finalDigest("generation", uniqueFinalChecks(checks.filter((entry) => entry.kind !== "review"))),
     reviewFingerprint: finalDigest("review", checks.filter((entry) => entry.kind === "review")),
     acceptancePlanFingerprint: plan?.fingerprint ?? records.data.check.fingerprint,
-    acceptanceRecordsFingerprint: finalAcceptanceRecordsFingerprint(evidence, records.data.ledger),
+    acceptanceRecordsFingerprint: finalAcceptanceRecordsFingerprint(evidence, records.data),
     artifactFingerprint: finalDigest("artifacts", artifacts),
   };
   const fingerprint = finalDigest("material", {
@@ -4963,12 +5031,13 @@ function evaluationFromFacts(facts: FinalFacts): Protocol.Result<FinalVersionEva
   if (!verified.data.passed) return failure("ACCEPTANCE_FAILED", "final acceptance verification failed", { issues: verified.data.issues });
   const checks = [...facts.checks];
   for (const item of facts.outcome.evidence) {
-    const stored = checkedFinalAcceptanceRecord(facts.acceptanceRecords.ledger, facts.meta.meta.version, item);
+    const stored = checkedFinalAcceptanceRecord(facts.acceptanceRecords, facts.meta.meta.version, item);
     if (!stored.ok) return stored;
-    if (!facts.acceptanceRecords.ledger.activeIds.includes(item.id) && !qualifiedFinalAcceptance(facts, facts.acceptanceRecords, item, stored.data))
+    if (!facts.acceptanceRecords.ledger.activeIds.includes(stored.data.reference?.id ?? item.id) &&
+        !qualifiedFinalAcceptance(facts, facts.acceptanceRecords, item, stored.data))
       return failure("SOURCE_INVALID", "acceptance evidence has no current source-bound qualification in its real ledger");
     checks.push(finalCheck({ id: item.id, kind: "acceptance", subjects: [item.target], targets: [],
-      runId: item.runId, status: "valid", recordFingerprint: stored.data.payloadHash,
+      runId: item.runId, status: "valid", recordFingerprint: finalAcceptanceRecordFingerprint(stored.data),
       sourceFingerprint: item.sourceFingerprint }));
   }
   const evidenceInput: Omit<Specs.VerifiedEvidenceSnapshot, "fingerprint"> = {
@@ -5010,14 +5079,12 @@ function withInvocationAcceptance(facts: FinalFacts, outcome: Acceptance.Outcome
   }
   const actual = new Map(outcome.evidence.map(item => [item.id, item]));
   for (const item of outcome.evidence) {
-    const stored = checkedFinalAcceptanceRecord(records.ledger, facts.meta.meta.version, item); if (!stored.ok) return stored;
+    const stored = checkedFinalAcceptanceRecord(records, facts.meta.meta.version, item); if (!stored.ok) return stored;
     const projected = records.evidence.filter(entry => entry.id === item.id), saved = projected[0];
     if (projected.length !== 1 || saved === undefined) return failure("SOURCE_INVALID", "actual acceptance result is missing from its saved record view");
     if (canonicalJson(saved) === canonicalJson(item)) continue;
-    const { status: _status, reason: _reason, ...savedIdentity } = saved;
-    const { status: _actualStatus, reason: _actualReason, ...actualIdentity } = item;
-    if (saved.status !== "stale" || saved.reason !== "Evidence was invalidated by a recorded domain decision" ||
-        canonicalJson(savedIdentity) !== canonicalJson(actualIdentity) || !qualifiedFinalAcceptance(facts, records, item, stored.data))
+    if (!hasUnqualifiedFinalProjection(saved) ||
+        !sameFinalExecution({ ...saved, status: item.status }, item) || !qualifiedFinalAcceptance(facts, records, item, stored.data))
       return failure("ACCEPTANCE_FAILED", "saved acceptance result no longer matches its qualified invocation result", { issues: records.check.issues });
   }
   // Reuse the already qualified original results and the actual newly executed
@@ -5026,9 +5093,12 @@ function withInvocationAcceptance(facts: FinalFacts, outcome: Acceptance.Outcome
   const verified = Acceptance.verifyAcceptance({ plan: facts.plan, evidence, currentFingerprint: facts.plan.fingerprint });
   if (!verified.ok) return verified;
   if (!verified.data.passed) return failure("ACCEPTANCE_FAILED", "saved acceptance results do not pass the current plan", { issues: verified.data.issues });
-  const currentRecords: Acceptance.Records = { ...records, evidence, check: verified.data };
+  const currentRecords: Acceptance.Records = { ...records, evidence, check: verified.data,
+    ...(records.inherited === undefined ? {} : { inherited: records.inherited.map(entry => ({
+      ...entry, evidence: actual.get(entry.evidence.id) ?? entry.evidence,
+    })) }) };
   const { materialFingerprint: _material, mutationRevision, historyFingerprint, ...sourceFields } = facts.source;
-  sourceFields.acceptanceRecordsFingerprint = finalAcceptanceRecordsFingerprint(outcome.evidence, records.ledger);
+  sourceFields.acceptanceRecordsFingerprint = finalAcceptanceRecordsFingerprint(outcome.evidence, currentRecords);
   const materialFingerprint = finalDigest("material", { version: facts.meta.meta.version,
     instanceId: facts.creation.instanceId, semantic: substantiveSnapshot(facts.snapshot.semantic),
     history: facts.snapshot.history, ...sourceFields });
@@ -5048,26 +5118,36 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
         metadata.data.meta.lifecycle?.mutationRevision!==record.request.source.mutationRevision||
         metadata.data.meta.code_result!==record.result.binding.hostCommit||metadata.data.meta.revert_anchor?.docs_ref!==version.data)
       return failure("CONFIRMATION_STALE","confirmation does not belong to the current version state");
-    const ledger=await Registry.readRecords({project:project.data,version:version.data,kind:"acceptance"});if(!ledger.ok)return ledger;
+    const records=await Acceptance.readAcceptanceRecords({project:project.data,version:version.data});if(!records.ok)return records;
+    const ledger=records.data.ledger;
     const qualified=new Set<string>();
     for(const item of record.result.acceptance.evidence){
-      const stored=checkedFinalAcceptanceRecord(ledger.data,version.data,item);if(!stored.ok)return stored;
-      if(ledger.data.activeIds.includes(item.id))continue;
-      if(!round.data.migration||!onlyTddReopenInvalidations(ledger.data,item.id))
+      const projected=records.data.evidence.filter(entry=>entry.id===item.id),current=projected[0];
+      if(projected.length!==1||current===undefined)return failure("CONFIRMATION_STALE","a confirmed TEST result lost its saved evidence projection");
+      if(current.status!=="passed"&&(!round.data.migration||!onlyTddReopenInvalidations(ledger,item.id)||!hasUnqualifiedFinalProjection(current)))
+        return failure("CONFIRMATION_STALE","a confirmed TEST result or its log is no longer current");
+      const stored=checkedFinalAcceptanceRecord(records.data,version.data,item);if(!stored.ok)return stored;
+      const physical=stored.data.reference?.id??item.id;
+      if(ledger.activeIds.includes(physical)){
+        if(canonicalJson(current)!==canonicalJson(item))return failure("CONFIRMATION_STALE","a confirmed TEST result or its log changed");
+        continue;
+      }
+      if(stored.data.reference!==null||!round.data.migration||!onlyTddReopenInvalidations(ledger,item.id)||
+          !hasUnqualifiedFinalProjection(current)||
+          !sameFinalExecution({...current,status:item.status},item))
         return failure("CONFIRMATION_STALE","a confirmed TEST result no longer has its original migration qualification");
       qualified.add(item.id);
     }
     // The saved digest binds qualified results to their exact original payload,
     // full manifest and invalidation events. No complete final audit is rerun.
-    if(finalAcceptanceRecordsFingerprint(record.result.acceptance.evidence,ledger.data)!==record.request.source.acceptanceRecordsFingerprint)
+    if(finalAcceptanceRecordsFingerprint(record.result.acceptance.evidence,records.data)!==record.request.source.acceptanceRecordsFingerprint)
       return failure("CONFIRMATION_STALE","confirmed TEST records or their qualification changed");
     const latest=new Map<string,string>();
-    for(const item of [...ledger.data.records].sort((a,b)=>compareStr(a.recordedAt,b.recordedAt)||compareStr(a.id,b.id))){
-      const payload=JSON.parse(Buffer.from(item.payload).toString("utf8")) as {evidence?:unknown};
-      const actual=finalAcceptanceEvidenceSchema.safeParse(payload.evidence);
-      if(!actual.success||actual.data.id!==item.id)return failure("SOURCE_INVALID","recorded TEST result is invalid");
-      const current=ledger.data.activeIds.includes(item.id)||qualified.has(item.id);
-      latest.set(actual.data.runId,current&&actual.data.status==="passed"&&actual.data.exitCode===0?item.id:"");
+    for(const item of records.data.evidence){
+      const inherited=records.data.inherited?.find(entry=>entry.evidence.id===item.id);
+      const current=ledger.activeIds.includes(inherited?.reference.id??item.id)||qualified.has(item.id);
+      const passed=item.status==="passed"||qualified.has(item.id);
+      latest.set(item.runId,current&&passed&&item.exitCode===0?item.id:"");
     }
     if(record.result.acceptance.evidence.some(item=>latest.get(item.runId)!==item.id))
       return failure("CONFIRMATION_STALE","a recorded TEST result changed after confirmation");

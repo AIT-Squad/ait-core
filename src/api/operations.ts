@@ -1637,7 +1637,8 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
         command: { executable: acceptanceShellExecutable(), args: windows ? ["/d", "/s", "/c", command] : ["-c", command],
           cwd: project.cwd, timeoutMs: run.timeoutMs ?? 600000 }, after: run.after ?? [] };
     });
-    const generation = take(await Generation.readGenerationRecords({ project, version: { kind: "version", id: version } }));
+    const generation = take(await Generation.readGenerationRecords({ project, version: { kind: "version", id: version },
+      observed: { snapshot: current } }));
     const sources = { ...take(await Acceptance.readAcceptanceSources({ project, version, configuredRuns: runs })),
       defaultCommand: value.command };
     const existing = take(await Acceptance.readAcceptanceRecords({ project, version }));
@@ -1648,9 +1649,9 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
         after: run.after ?? [], timeoutMs: run.timeoutMs ?? 600000 })) };
     execution.effectsPossible = true;
     const result = take(await Acceptance.configureAcceptance({ project, command: value.command, plan, publicPlan }));
-    const check = take(Acceptance.verifyAcceptance({ plan, evidence: existing.evidence, currentFingerprint: plan.fingerprint }));
-    const view: Acceptance.AcceptanceView = { version, command: result.command, plan, publicPlan,
-      scope: result.scope, evidence: existing.evidence, check, mode: "current" };
+    const records = take(await Acceptance.readAcceptanceRecords({ project, version }));
+    const view: Acceptance.AcceptanceView = { version, command: result.command, plan: result.plan, publicPlan,
+      scope: result.scope, evidence: records.evidence, check: records.check, mode: "current" };
     return { command: result.command, layered: Reads.projectAcceptanceStatus(view, current) };
   }
   if (operation === "acceptance.run") {

@@ -451,6 +451,7 @@ describe("quality_version_readview_tests", () => {
   it("collects real quality and state groups without disabled tests and isolates its native project", { timeout: 120_000 }, async () => {
     const source = fs.readFileSync(fileURLToPath(import.meta.url), "utf8");
     expect(source).toContain('describe("unit_session_context"');
+    expect(source).toMatch(/^describe\("module_versioning_version_readview_tests", \(\) => \{/m);
     expect(source).not.toMatch(/\b(?:it|describe)\.(?:skip|only|todo)\s*\(/);
     await fixture(async ({ root, home, project }) => {
       const relative = path.relative(SOURCE_ROOT, root);
@@ -458,6 +459,27 @@ describe("quality_version_readview_tests", () => {
       const before = tree(root);
       expect(await queryProjectState({ project, unknown: true } as Parameters<typeof queryProjectState>[0])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
       expect(tree(root)).toEqual(before);
+    });
+  });
+});
+
+describe("module_versioning_version_readview_tests", () => {
+  it("reads all actual layer phases, independent parent failure, merged numeric history and rollback despite a retained later tag", { timeout: 600_000 }, async () => {
+    await fixture(async ({ root, home, project }) => {
+      const script = path.join(home, "readview-lifecycle.mjs");
+      fs.writeFileSync(script, READVIEW_FLOW_PLANNER + "\n" + READVIEW_FLOW_CONTROLLER);
+      const result = await runReadviewLifecycle(script, project);
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      const report = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1)!);
+      expect(report).toMatchObject({ ok: true, returnedToA: true, retainedLaterTagNotActive: true,
+        numericHistory: ["v0.2", "v0.10"], corruptionCases: 5, parentAndChildIndependent: true });
+      expect(report.reports.map((entry: { version: string }) => entry.version)).toEqual(["v0.2", "v0.10"]);
+      for (const version of ["v0.2", "v0.10"]) {
+        for (const phase of ["empty", "prd-creating", "prd-confirm", "fsd-creating", "fsd-confirm", "tdd-creating", "tdd-confirm", "version-confirmed"]) {
+          expect(report.observations.some((entry: { version: string; phase?: string }) => entry.version === version && entry.phase === phase), version + ":" + phase).toBe(true);
+        }
+      }
+      expect(fs.existsSync(path.join(root, "project-docs", "docs", "prd", "[PRD]-product.md"))).toBe(true);
     });
   });
 });
@@ -568,25 +590,6 @@ describe("unit_session_context", () => {
         expect(tree(root)).toEqual(corrupted);
       } finally { fs.writeFileSync(metadata, original); }
       expect(data(await readVersionSnapshot({ project }), "original source restored after negative fault").version).toBe(VERSION);
-    });
-  });
-
-  it("reads all actual layer phases, independent parent failure, merged numeric history and rollback despite a retained later tag", { timeout: 600_000 }, async () => {
-    await fixture(async ({ root, home, project }) => {
-      const script = path.join(home, "readview-lifecycle.mjs");
-      fs.writeFileSync(script, READVIEW_FLOW_PLANNER + "\n" + READVIEW_FLOW_CONTROLLER);
-      const result = await runReadviewLifecycle(script, project);
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      const report = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1)!);
-      expect(report).toMatchObject({ ok: true, returnedToA: true, retainedLaterTagNotActive: true,
-        numericHistory: ["v0.2", "v0.10"], corruptionCases: 5, parentAndChildIndependent: true });
-      expect(report.reports.map((entry: { version: string }) => entry.version)).toEqual(["v0.2", "v0.10"]);
-      for (const version of ["v0.2", "v0.10"]) {
-        for (const phase of ["empty", "prd-creating", "prd-confirm", "fsd-creating", "fsd-confirm", "tdd-creating", "tdd-confirm", "version-confirmed"]) {
-          expect(report.observations.some((entry: { version: string; phase?: string }) => entry.version === version && entry.phase === phase), version + ":" + phase).toBe(true);
-        }
-      }
-      expect(fs.existsSync(path.join(root, "project-docs", "docs", "prd", "[PRD]-product.md"))).toBe(true);
     });
   });
 

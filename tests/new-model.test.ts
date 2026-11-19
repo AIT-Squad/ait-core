@@ -4623,114 +4623,6 @@ describe("unit_model_manager", () => {
     expect(treeSnapshot(fixture.root)).toEqual(stable);
   });
 
-  it("runs openVersion through complete PRD, recursive FSD, D19 review, and a real TDD apply", { timeout: 30_000 }, async () => {
-    const fixture = await e2OpenFixture();
-    const prdDiscussion = e2Data(await reviewLayer({
-      project: fixture.project,
-      layer: "prd",
-      request: fixture.request,
-      scope: { kind: "prd", file: E2_PRD_FILE },
-    }), "initial PRD discussion");
-    expect(prdDiscussion).toMatchObject({
-      mode: "discussion",
-      version: fixture.version,
-      input: {
-        complete: true,
-        request: fixture.request,
-        requiredDecisions: [],
-      },
-    });
-    expect(prdDiscussion.contextToken).toMatch(/^ctx-se1\.[A-Za-z0-9_-]+\.[0-9a-f]{64}$/);
-
-    const prdInput: ApplyLayerDecisionInput = {
-      project: fixture.project,
-      layer: "prd",
-      request: fixture.request,
-
-      contextToken: prdDiscussion.contextToken,
-      changes: e2PrdChanges(),
-    };
-    const prd = e2Data(await applyLayerDecision(prdInput), "apply complete PRD");
-    expect(prd).toMatchObject({
-      mode: "applied",
-      changed: expect.arrayContaining([E2_PRD_ROOT, E2_PRD_REQUIREMENT]),
-    });
-    expect(e2Data(await confirmLayer({
-      project: fixture.project,
-      layer: "prd",
-    }), "confirm complete PRD")).toMatchObject({
-      phase: "prd-confirm",
-      confirmedChunks: expect.arrayContaining([E2_PRD_ROOT, E2_PRD_REQUIREMENT]),
-    });
-
-    const fsd = await e2CreateFsdHierarchy(fixture);
-    expect(fsd.root.discussion.input.request).toBe(fixture.request);
-    expect(fsd.child.discussion.input.request).toBe(fixture.request);
-    expect(fsd.child.discussion.input.items.some((item) =>
-      e2ItemCovers(item, E2_PRD_REQUIREMENT) && item.origins.includes(E2_PRD_REQUIREMENT)))
-      .toBe(true);
-    expect(fsd.child.applied.changed).toEqual(expect.arrayContaining([
-      E2_CHILD_FSD_ROOT,
-      E2_CHILD_RESPONSIBILITY,
-      E2_CHILD_TEST,
-    ]));
-
-    const reviewed = await e2ReviewContext(fixture);
-    expect(reviewed.context.targets.length).toBeGreaterThan(0);
-    for (const target of reviewed.context.targets) {
-      expect(target.criteria).toEqual(E2_CRITERIA);
-      expect(target.required_scenario_kinds).toEqual(expect.arrayContaining([
-        "success",
-        "invalid_input",
-      ]));
-    }
-    const submission = e2ReviewSubmission(reviewed.context);
-    expect(submission.items.every((item) => item.checks.length === 12)).toBe(true);
-    expect(e2Data(await confirmLayer({
-      project: fixture.project,
-      layer: "fsd",
-      review: submission,
-    }), "confirm recursive FSD")).toMatchObject({
-      phase: "fsd-confirm",
-      interfaceReview: { state: "valid" },
-    });
-
-    const tdd = await e2ReviewAndApply({
-      fixture,
-      layer: "tdd",
-      scope: { kind: "tdd", file: E2_TDD_FILE, parent: E2_CHILD_RESPONSIBILITY },
-      changes: e2TddChanges(),
-    });
-    expect(tdd.discussion.input).toMatchObject({
-      complete: true,
-      request: fixture.request,
-    });
-    expect(tdd.discussion.input.items.some((item) => e2ItemCovers(item, E2_PRD_REQUIREMENT)))
-      .toBe(true);
-    expect(tdd.discussion.input.items.some((item) => e2ItemCovers(item, E2_CHILD_RESPONSIBILITY)))
-      .toBe(true);
-    expect(tdd.applied.changed).toEqual(expect.arrayContaining([E2_TDD_ROOT, E2_TDD_TEST]));
-
-    const snapshot = e2Data(await readMutationSnapshot({
-      project: fixture.project,
-      version: { kind: "version", id: fixture.version },
-    }), "read full flow TDD snapshot");
-    expect(snapshot.semantic.edges).toEqual(expect.arrayContaining([
-      { src: E2_PRD_ROOT, dst: E2_FSD_ROOT, rel: "derives" },
-      { src: E2_FSD_RESPONSIBILITY, dst: E2_CHILD_FSD_ROOT, rel: "decomposes" },
-      { src: E2_CHILD_RESPONSIBILITY, dst: E2_TDD_ROOT, rel: "details" },
-    ]));
-    expect(snapshot.semantic.artifacts).toContainEqual({
-      tdd: E2_TDD_FILE,
-      owner: E2_TDD_ROOT,
-      target: E2_ARTIFACT,
-    });
-    expect(e2Data(await readVersionSnapshot({
-      project: fixture.project,
-      version: fixture.version,
-    }), "read TDD creating state").phase).toBe("tdd-creating");
-  });
-
   it("rejects missing, duplicate, stale, cross-file, cross-project, request, and appended-source decision misuse without writes", { timeout: 30_000 }, async () => {
     const fixture = await e2OpenFixture();
     await e2CreatePrd(fixture);
@@ -4916,6 +4808,51 @@ describe("unit_model_manager", () => {
       project: fixture.project,
       version: fixture.version,
     }), "read persisted D19 review").records.length).toBe(context.targets.length);
+    const originalLedger = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "original accepted review payload");
+    e2Data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen FSD before changing a real interface");
+    const changedDiscussion = e2Data(await reviewLayer({ project: fixture.project, layer: "fsd", request: fixture.request,
+      scope: C21_CHILD_SCOPE }), "discuss complete child interface change");
+    const beforeChange = e2Data(await readMutationSnapshot({ project: fixture.project,
+      version: { kind: "version", id: fixture.version } }), "complete source before actual interface change");
+    const originalChild = beforeChange.semantic.chunks.find((chunk) => chunk.id === E2_CHILD_RESPONSIBILITY)!;
+    const changedInterface = originalChild.content.replace("Promise<{ revision: string }>", "Promise<{ revision: string; changed?: boolean }>");
+    expect(changedInterface).not.toBe(originalChild.content);
+    e2Data(await applyLayerDecision({ project: fixture.project, layer: "fsd", request: fixture.request,
+      contextToken: changedDiscussion.contextToken, changes: { graph: e2EmptyGraphDelta(),
+        decisions: e2CompleteExistingDecisions({ discussion: changedDiscussion, snapshot: beforeChange.semantic,
+          modifications: { [E2_CHILD_RESPONSIBILITY]: changedInterface } }) } }), "apply real changed interface with complete decisions");
+    const current = await e2ReviewContext(fixture);
+    expect(current.context.targets.find((target) => target.target_chunk === E2_CHILD_RESPONSIBILITY)?.source_fingerprint)
+      .not.toBe(context.targets.find((target) => target.target_chunk === E2_CHILD_RESPONSIBILITY)?.source_fingerprint);
+    expect(current.context.targets.find((target) => target.target_chunk === E2_FSD_RESPONSIBILITY)?.source_fingerprint)
+      .toBe(context.targets.find((target) => target.target_chunk === E2_FSD_RESPONSIBILITY)?.source_fingerprint);
+    const qualified = e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version,
+      snapshot: current.snapshot.semantic }), "qualify only genuinely unchanged review sources");
+    expect(qualified.records.map((record) => record.target_chunk)).toEqual([E2_FSD_RESPONSIBILITY]);
+    const changedBytes = treeSnapshot(fixture.root);
+    e2Failure(await confirmLayer({ project: fixture.project, layer: "fsd" }), "INTERFACE_REVIEW_REQUIRED");
+    expect(treeSnapshot(fixture.root)).toEqual(changedBytes);
+    e2Failure(await confirmLayer({ project: fixture.project, layer: "fsd", review: valid }), "INTERFACE_REVIEW_STALE");
+    expect(treeSnapshot(fixture.root)).toEqual(changedBytes);
+    const changedBlocked = e2ReviewSubmission(current.context, e2ChangeId("e2-changed-blocked-review"));
+    const blockedChild = changedBlocked.items.find((item) => item.targetChunk === E2_CHILD_RESPONSIBILITY)!;
+    blockedChild.checks[0] = { ...blockedChild.checks[0]!, verdict: "blocked", rationale: "新返回字段的消费处理尚未完成。" };
+    e2Failure(await confirmLayer({ project: fixture.project, layer: "fsd", review: changedBlocked }), "INTERFACE_REVIEW_BLOCKED");
+    expect(treeSnapshot(fixture.root)).toEqual(changedBytes);
+    const fresh = e2ReviewSubmission(current.context, e2ChangeId("e2-changed-valid-review"));
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: fresh }), "confirm changed interface with a complete fresh review").interfaceReview?.state).toBe("valid");
+    const changedLedger = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "persist only the changed accepted review item");
+    expect(changedLedger.records).toHaveLength(originalLedger.records.length + 1);
+    for (const record of originalLedger.records) expect(changedLedger.records.find((entry) => entry.id === record.id)).toEqual(record);
+    const newRecord = changedLedger.records.find((record) => record.id === fresh.mutationId)!;
+    const payload = JSON.parse(Buffer.from(newRecord.payload).toString("utf8")) as InterfaceReviewSubmission;
+    expect(payload.items).toEqual(fresh.items.filter((item) => item.targetChunk === E2_CHILD_RESPONSIBILITY));
+    expect(changedLedger.activeIds).toEqual([fresh.mutationId]);
+    const finalReviews = e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "normal confirmed read combines retained and newly reviewed sources");
+    expect(finalReviews.records.map((record) => record.target_chunk).sort())
+      .toEqual([E2_FSD_RESPONSIBILITY, E2_CHILD_RESPONSIBILITY].sort());
+    expect(finalReviews.records.find((record) => record.target_chunk === E2_FSD_RESPONSIBILITY))
+      .toEqual(qualified.records[0]);
   });
 
   it("migrates immutable legacy PRD/FSD sources through complete dispositions, rejects the missing FSD source, and updates one source cumulatively", { timeout: 120_000 }, async () => {
@@ -5214,6 +5151,116 @@ describe("unit_model_manager", () => {
         chunk: issue.chunk,
       })),
     ));
+  });
+});
+
+describe("module_versioning_new_model_tests", () => {
+  it("runs openVersion through complete PRD, recursive FSD, D19 review, and a real TDD apply", { timeout: 30_000 }, async () => {
+    const fixture = await e2OpenFixture();
+    const prdDiscussion = e2Data(await reviewLayer({
+      project: fixture.project,
+      layer: "prd",
+      request: fixture.request,
+      scope: { kind: "prd", file: E2_PRD_FILE },
+    }), "initial PRD discussion");
+    expect(prdDiscussion).toMatchObject({
+      mode: "discussion",
+      version: fixture.version,
+      input: {
+        complete: true,
+        request: fixture.request,
+        requiredDecisions: [],
+      },
+    });
+    expect(prdDiscussion.contextToken).toMatch(/^ctx-se1\.[A-Za-z0-9_-]+\.[0-9a-f]{64}$/);
+
+    const prdInput: ApplyLayerDecisionInput = {
+      project: fixture.project,
+      layer: "prd",
+      request: fixture.request,
+
+      contextToken: prdDiscussion.contextToken,
+      changes: e2PrdChanges(),
+    };
+    const prd = e2Data(await applyLayerDecision(prdInput), "apply complete PRD");
+    expect(prd).toMatchObject({
+      mode: "applied",
+      changed: expect.arrayContaining([E2_PRD_ROOT, E2_PRD_REQUIREMENT]),
+    });
+    expect(e2Data(await confirmLayer({
+      project: fixture.project,
+      layer: "prd",
+    }), "confirm complete PRD")).toMatchObject({
+      phase: "prd-confirm",
+      confirmedChunks: expect.arrayContaining([E2_PRD_ROOT, E2_PRD_REQUIREMENT]),
+    });
+
+    const fsd = await e2CreateFsdHierarchy(fixture);
+    expect(fsd.root.discussion.input.request).toBe(fixture.request);
+    expect(fsd.child.discussion.input.request).toBe(fixture.request);
+    expect(fsd.child.discussion.input.items.some((item) =>
+      e2ItemCovers(item, E2_PRD_REQUIREMENT) && item.origins.includes(E2_PRD_REQUIREMENT)))
+      .toBe(true);
+    expect(fsd.child.applied.changed).toEqual(expect.arrayContaining([
+      E2_CHILD_FSD_ROOT,
+      E2_CHILD_RESPONSIBILITY,
+      E2_CHILD_TEST,
+    ]));
+
+    const reviewed = await e2ReviewContext(fixture);
+    expect(reviewed.context.targets.length).toBeGreaterThan(0);
+    for (const target of reviewed.context.targets) {
+      expect(target.criteria).toEqual(E2_CRITERIA);
+      expect(target.required_scenario_kinds).toEqual(expect.arrayContaining([
+        "success",
+        "invalid_input",
+      ]));
+    }
+    const submission = e2ReviewSubmission(reviewed.context);
+    expect(submission.items.every((item) => item.checks.length === 12)).toBe(true);
+    expect(e2Data(await confirmLayer({
+      project: fixture.project,
+      layer: "fsd",
+      review: submission,
+    }), "confirm recursive FSD")).toMatchObject({
+      phase: "fsd-confirm",
+      interfaceReview: { state: "valid" },
+    });
+
+    const tdd = await e2ReviewAndApply({
+      fixture,
+      layer: "tdd",
+      scope: { kind: "tdd", file: E2_TDD_FILE, parent: E2_CHILD_RESPONSIBILITY },
+      changes: e2TddChanges(),
+    });
+    expect(tdd.discussion.input).toMatchObject({
+      complete: true,
+      request: fixture.request,
+    });
+    expect(tdd.discussion.input.items.some((item) => e2ItemCovers(item, E2_PRD_REQUIREMENT)))
+      .toBe(true);
+    expect(tdd.discussion.input.items.some((item) => e2ItemCovers(item, E2_CHILD_RESPONSIBILITY)))
+      .toBe(true);
+    expect(tdd.applied.changed).toEqual(expect.arrayContaining([E2_TDD_ROOT, E2_TDD_TEST]));
+
+    const snapshot = e2Data(await readMutationSnapshot({
+      project: fixture.project,
+      version: { kind: "version", id: fixture.version },
+    }), "read full flow TDD snapshot");
+    expect(snapshot.semantic.edges).toEqual(expect.arrayContaining([
+      { src: E2_PRD_ROOT, dst: E2_FSD_ROOT, rel: "derives" },
+      { src: E2_FSD_RESPONSIBILITY, dst: E2_CHILD_FSD_ROOT, rel: "decomposes" },
+      { src: E2_CHILD_RESPONSIBILITY, dst: E2_TDD_ROOT, rel: "details" },
+    ]));
+    expect(snapshot.semantic.artifacts).toContainEqual({
+      tdd: E2_TDD_FILE,
+      owner: E2_TDD_ROOT,
+      target: E2_ARTIFACT,
+    });
+    expect(e2Data(await readVersionSnapshot({
+      project: fixture.project,
+      version: fixture.version,
+    }), "read TDD creating state").phase).toBe("tdd-creating");
   });
 });
 
@@ -5656,9 +5703,10 @@ describe("c21_model_manager", () => {
       scope: C21_ROOT_SCOPE }), "FSD discussion before confirmation and reopen");
     const source = e2Data(await readMutationSnapshot({ project: fixture.project,
       version: { kind: "version", id: fixture.version } }), "complete FSD before confirmation and reopen");
-    await e2ConfirmFsd(fixture);
+    const reviewed = await e2ConfirmFsd(fixture);
     const originalPending = await c21Impacts(fixture), originalEpochs = { ...e2ReadLedger(fixture).epochs };
     const reviewBefore = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "active review before FSD reopen");
+    const originalReviews = e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "original decoded review before FSD reopen");
     expect(reviewBefore.activeIds.length).toBeGreaterThan(0);
     const childPath = e2ProjectPath(fixture, `project-docs/versions/${fixture.version}/${E2_CHILD_FSD_FILE}`);
     const childBytes = fs.readFileSync(childPath);
@@ -5672,12 +5720,25 @@ describe("c21_model_manager", () => {
     const reviewAfter = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "review invalidated by FSD reopen");
     expect(reviewAfter.activeIds.filter((id) => reviewBefore.activeIds.includes(id))).toEqual([]);
     expect(reviewAfter.records).toEqual(reviewBefore.records);
+    expect(reviewAfter.invalidations.length).toBeGreaterThan(reviewBefore.invalidations.length);
+    expect(e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "ordinary read immediately after FSD reopen").records).toEqual([]);
     const beforeStaleInput = treeSnapshot(fixture.root);
     e2Failure(await applyLayerDecision({ project: fixture.project, layer: "fsd", request: fixture.request,
       contextToken: discussion.contextToken, changes: { graph: e2EmptyGraphDelta(),
         decisions: e2CompleteExistingDecisions({ discussion, snapshot: source.semantic }) } }), "CONTEXT_TOKEN_STALE");
     expect(treeSnapshot(fixture.root)).toEqual(beforeStaleInput);
-    await e2ConfirmFsd(fixture);
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd" }), "normally reconfirm unchanged FSD without another review")).toMatchObject({
+      phase: "fsd-confirm", interfaceReview: { state: "valid" },
+    });
+    expect(e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "physical invalidation history after ordinary reconfirmation")).toEqual(reviewAfter);
+    expect(e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "qualified original review after ordinary reconfirmation")).toEqual(originalReviews);
+    expect(e2Data(await readVersionSnapshot({ project: fixture.project, version: fixture.version }), "unchanged FSD remains reviewed in the normal state read").interfaceReview?.state).toBe("valid");
+    e2Data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen unchanged FSD for an equivalent submitted review");
+    const repeatedReopen = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "physical review ledger before equivalent resubmission");
+    const equivalent = { ...reviewed.submission, mutationId: e2ChangeId("e2-equivalent-review") };
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: equivalent }), "reconfirm equivalent review without another payload").interfaceReview?.state).toBe("valid");
+    expect(e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "equivalent submission preserves original payload and invalidations")).toEqual(repeatedReopen);
+    expect(e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "equivalent resubmission still projects the original review")).toEqual(originalReviews);
     expect(fs.readFileSync(childPath)).toEqual(childBytes);
     expect(await c21Impacts(fixture)).toEqual(originalPending);
     await e2ExpectFsdUnchanged(fixture, source.semantic);
@@ -6266,9 +6327,12 @@ describe("unit_model_manager | existing TDD body revision", () => {
   });
 
   it.each(["prd", "fsd"] as const)("still invalidates the actual accepted FSD review when %s is explicitly reopened", { timeout: 90_000 }, async (layer) => {
-    await harness.run(async ({ fixture }) => {
+    await harness.run(async (ready) => {
+      const { fixture } = ready;
       const before = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "active FSD review before upper reopen");
+      const originalReviews = e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "original decoded FSD review before upper reopen");
       const sources = (await e2ReviewContext(fixture)).context;
+      const stale = await e4RevisionInput(ready, {});
       expect(before.activeIds).toHaveLength(1);
       const reopened = e2Data(await reopenLayer({ project: fixture.project, layer }), "actual explicit upper-layer reopen");
       expect(reopened.phase).toBe(`${layer}-creating`);
@@ -6282,6 +6346,26 @@ describe("unit_model_manager | existing TDD body revision", () => {
       expect(current.targets.map((target) => target.source_fingerprint)).toEqual(sources.targets.map((target) => target.source_fingerprint));
       expect(e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "no active review after upper reopen").records).toEqual([]);
       expect(e2ReadLedger(fixture).epochs[layer]).toBe(fixture.acceptedEpochs[layer] + 1);
+      if (layer === "prd") {
+        expect(e2Data(await confirmLayer({ project: fixture.project, layer: "prd" }), "normally reconfirm unchanged PRD").phase).toBe("prd-confirm");
+        for (const module of [...fixture.modules].reverse()) {
+          const parent = module === fixture.modules[0] ? E2_PRD_ROOT
+            : fixture.acceptedFsd.semantic.edges.find((edge) => edge.rel === "decomposes" && edge.dst === module.root)!.src;
+          await c21DecideFile({ fixture, layer: "fsd", scope: module === fixture.modules[0]
+            ? { kind: "fsd", file: module.file, parent }
+            : { kind: "decompose", file: module.file, parent, childRoot: module.root } });
+        }
+      }
+      expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd" }), "normally reconfirm identical FSD sources after upper reopen"))
+        .toMatchObject({ phase: "fsd-confirm", interfaceReview: { state: "valid" } });
+      expect(e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "physical invalidation history remains after successful confirmation"))
+        .toEqual(after);
+      expect(e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "ordinary confirmed read qualifies unchanged original review"))
+        .toEqual(originalReviews);
+      const confirmedBytes = treeSnapshot(fixture.root);
+      e2Failure(await applyLayerDecision(stale.input), "CONTEXT_TOKEN_STALE");
+      expect(treeSnapshot(fixture.root)).toEqual(confirmedBytes);
+      await e2ExpectFsdUnchanged(fixture, stale.before.semantic);
     });
   });
 

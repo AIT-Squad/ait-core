@@ -235,6 +235,7 @@ async function collectMergeSourcePaths(input: {
   changes: Foundation.Write[];
 }): Protocol.AsyncResult<string[]> {
   const paths = new Set<string>();
+  const acceptanceLogOwners = new Map<string, string>();
   const add = (relative: string): Protocol.Result<null> => {
     const normalized = normalizePath({ scope: { root: input.project.cwd }, path: relative });
     if (!normalized.ok) return normalized;
@@ -258,6 +259,34 @@ async function collectMergeSourcePaths(input: {
     if (!ledger.ok) return ledger;
     const indexPath = "project-docs/.meta/evidence/" + input.version + "/" + kind + "/index.json";
     if (ledger.data.index.path !== indexPath) return mergeFailure("SOURCE_INVALID", "evidence index belongs to another owner");
+    if (kind === "acceptance") {
+      const selected = new Map(input.evaluation.acceptance.evidence.map((entry) => [entry.id, entry]));
+      const active = new Set(ledger.data.activeIds);
+      for (const record of ledger.data.records) {
+        const decoded = decodeRecord({ format: "json", bytes: record.payload });
+        if (!decoded.ok) return decoded;
+        const payload = decoded.data.value;
+        if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+          return mergeFailure("SOURCE_INVALID", "acceptance record has no result or reference payload");
+        }
+        if (payload.schema === "ait-acceptance-result/1") {
+          if (selected.has(record.id)) acceptanceLogOwners.set(record.id, input.version);
+          continue;
+        }
+        if (payload.schema !== "acceptance-reference/1" || !active.has(record.id)) continue;
+        const original = payload.original;
+        if (original === null || typeof original !== "object" || Array.isArray(original) ||
+            typeof original.version !== "string" || !MERGE_VERSION.test(original.version) ||
+            typeof original.recordId !== "string") {
+          return mergeFailure("SOURCE_INVALID", "acceptance reference has no original log owner");
+        }
+        const evidence = selected.get(original.recordId);
+        if (evidence !== undefined && evidence.runId === payload.runId && evidence.target === payload.target &&
+            evidence.sourceFingerprint === payload.sourceFingerprint) {
+          acceptanceLogOwners.set(evidence.id, original.version);
+        }
+      }
+    }
     if (ledger.data.index.before.state === "absent") continue;
     const index = add(indexPath); if (!index.ok) return index;
     for (const [group, records] of [["records", ledger.data.records], ["invalidations", ledger.data.invalidations]] as const) {
@@ -273,9 +302,15 @@ async function collectMergeSourcePaths(input: {
       return mergeFailure("INVALID_PATH", "acceptance log must have an absolute owner-provided path");
     }
     const relative = path.relative(input.project.cwd, evidence.logRef).replace(/\\/g, "/");
-    if (!relative.startsWith("project-docs/.meta/acceptance/" + input.version + "/logs/")) {
+    const normalized = normalizePath({ scope: { root: input.project.cwd }, path: relative });
+    if (!normalized.ok) return normalized;
+    const owner = acceptanceLogOwners.get(evidence.id);
+    if (owner === undefined || normalized.data.relative !== relative ||
+        !relative.startsWith("project-docs/.meta/acceptance/" + owner + "/logs/")) {
       return mergeFailure("SOURCE_INVALID", "acceptance log is outside its selected version");
     }
+    // readFinalConfirmation already validated the original log; it stays in its owning version.
+    if (owner !== input.version) continue;
     const log = await readBytes({ scope: { root: input.project.cwd }, path: relative });
     if (!log.ok) return log;
     if (log.data.state === "unreadable") return mergeFailure("READ_FAILED", log.data.issue.message, { issues: [log.data.issue] });

@@ -9,6 +9,13 @@ type DependencyMap = Record<string, string>;
 interface PackageManifest {
   name: string;
   version: string;
+  type?: string;
+  main?: string;
+  types?: string;
+  exports?: Record<string, { types: string; import: string; default: string }>;
+  bin?: Record<string, string>;
+  files?: string[];
+  engines?: { node?: string };
   dependencies?: DependencyMap;
   devDependencies?: DependencyMap;
 }
@@ -19,6 +26,8 @@ interface LockPackage {
   resolved?: string;
   integrity?: string;
   link?: boolean;
+  bin?: Record<string, string>;
+  engines?: { node?: string };
   dependencies?: DependencyMap;
   devDependencies?: DependencyMap;
   optionalDependencies?: DependencyMap;
@@ -134,10 +143,63 @@ function validateLock(manifest: PackageManifest, lock: PackageLock): string[] {
   return errors;
 }
 
-describe("source dependency lock", () => {
-  const manifest = readJson<PackageManifest>("package.json");
-  const lock = readJson<PackageLock>("package-lock.json");
+const manifest = readJson<PackageManifest>("package.json");
+const lock = readJson<PackageLock>("package-lock.json");
 
+describe("quality_dependency_lock_tests", () => {
+  it("isolates destructive in-memory fixtures without changing source manifest or lock bytes", () => {
+    const manifestBytes = fs.readFileSync(path.join(ROOT, "package.json"));
+    const lockBytes = fs.readFileSync(path.join(ROOT, "package-lock.json"));
+    const original = JSON.stringify({ manifest, lock });
+    const fixture = structuredClone({ manifest, lock });
+    const sibling = structuredClone({ manifest, lock });
+
+    try {
+      expect(fixture.manifest).not.toBe(manifest);
+      expect(fixture.lock.packages).not.toBe(lock.packages);
+      expect(fixture.lock.packages[""]).not.toBe(lock.packages[""]);
+      expect(fixture.lock.packages["node_modules/esbuild"]).toBeDefined();
+      fixture.manifest.version = "0.0.0-fixture";
+      fixture.manifest.dependencies = { ...fixture.manifest.dependencies, fixtureOnly: "1.0.0" };
+      fixture.lock.packages[""]!.version = "0.0.0-fixture";
+      delete fixture.lock.packages["node_modules/esbuild"];
+
+      expect(fixture).not.toEqual(sibling);
+      expect(sibling).toEqual({ manifest, lock });
+      expect(JSON.stringify({ manifest, lock })).toBe(original);
+      expect(lock.packages["node_modules/esbuild"]).toBeDefined();
+    } finally {
+      expect(fs.readFileSync(path.join(ROOT, "package.json"))).toEqual(manifestBytes);
+      expect(fs.readFileSync(path.join(ROOT, "package-lock.json"))).toEqual(lockBytes);
+    }
+  });
+
+  it("collects three distinct nonempty suites with runnable quality cases", ({ task }) => {
+    const file = task.suite?.file;
+    if (file === undefined) throw new Error("Dependency-lock suites were not collected in a test file");
+    expect(path.basename(file.filepath)).toBe("dependency-lock.test.ts");
+
+    const expectedGroups = [
+      ["quality_dependency_lock_tests", 2],
+      ["unit_package_lock", 6],
+      ["module_delivery_dependency_lock_tests", 1],
+    ] as const;
+    expect(file.tasks.map((group) => group.name)).toEqual(expectedGroups.map(([name]) => name));
+
+    for (const [name, count] of expectedGroups) {
+      const group = file.tasks.find((candidate) => candidate.name === name);
+      if (group?.type !== "suite") throw new Error(`Missing collected dependency-lock suite: ${name}`);
+      expect(group.tasks, name).toHaveLength(count);
+      expect(group.tasks.every((child) => child.type === "test"), name).toBe(true);
+      expect(new Set(group.tasks.map((child) => child.id)).size, name).toBe(count);
+      if (name === "quality_dependency_lock_tests") {
+        expect(group.tasks.map((child) => child.mode)).toEqual(["run", "run"]);
+      }
+    }
+  });
+});
+
+describe("unit_package_lock", () => {
   it("matches the root manifest and contains a valid complete dependency closure", () => {
     expect(lock.lockfileVersion).toBe(3);
     expect(validateLock(manifest, lock)).toEqual([]);
@@ -150,6 +212,8 @@ describe("source dependency lock", () => {
       "node_modules/@scope/consumer": {},
       "node_modules/@scope/consumer/node_modules/nested": {},
       "node_modules/@scope/tool": {},
+      "node_modules/shared": {},
+      "node_modules/@scope/consumer/node_modules/shared": {},
     };
 
     expect(resolveLockedDependency(packages, "node_modules/@scope/consumer", "hoisted")).toBe(
@@ -161,6 +225,10 @@ describe("source dependency lock", () => {
     expect(resolveLockedDependency(packages, "node_modules/@scope/consumer", "@scope/tool")).toBe(
       "node_modules/@scope/tool",
     );
+    expect(resolveLockedDependency(packages, "node_modules/@scope/consumer", "shared")).toBe(
+      "node_modules/@scope/consumer/node_modules/shared",
+    );
+    expect(resolveLockedDependency(packages, "node_modules/@scope/consumer", "missing")).toBeUndefined();
   });
 
   it("detects a missing native optional dependency in an in-memory copy", () => {
@@ -196,5 +264,82 @@ describe("source dependency lock", () => {
         false,
       ),
     ).toEqual(["requiredPeer"]);
+  });
+
+  it("reports missing dependency, optional and required peer records while permitting an absent optional peer", () => {
+    const fixtureManifest: PackageManifest = {
+      name: "dependency-fixture",
+      version: "1.0.0",
+      dependencies: { consumer: "1.0.0" },
+    };
+    const registry: LockPackage = {
+      version: "1.0.0",
+      resolved: "https://registry.npmjs.org/fixture/-/fixture-1.0.0.tgz",
+      integrity: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    };
+    const fixtureLock: PackageLock = {
+      name: "dependency-fixture",
+      version: "1.0.0",
+      lockfileVersion: 3,
+      packages: {
+        "": structuredClone(fixtureManifest),
+        "node_modules/consumer": {
+          ...registry,
+          dependencies: { child: "1.0.0", shared: "1.0.0" },
+          optionalDependencies: { shared: "2.0.0", native: "1.0.0" },
+          peerDependencies: { requiredPeer: "1.0.0", optionalPeer: "1.0.0" },
+          peerDependenciesMeta: { optionalPeer: { optional: true } },
+        },
+        "node_modules/shared": { ...registry, version: "2.0.0" },
+      },
+    };
+
+    expect(validateLock(fixtureManifest, fixtureLock)).toEqual([
+      "node_modules/consumer: missing child",
+      "node_modules/consumer: missing native",
+      "node_modules/consumer: missing requiredPeer",
+    ]);
+    fixtureLock.packages["node_modules/child"] = { ...registry };
+    fixtureLock.packages["node_modules/native"] = { ...registry };
+    fixtureLock.packages["node_modules/requiredPeer"] = { ...registry };
+    expect(validateLock(fixtureManifest, fixtureLock)).toEqual([]);
+  });
+});
+
+describe("module_delivery_dependency_lock_tests", () => {
+  it("binds the actual package and lock to one ESM, Node and published-entry contract", () => {
+    const root = lock.packages[""];
+    expect(manifest.name).toBe("ait-core");
+    expect(manifest.version).toBe("0.4.3");
+    expect(lock.name).toBe(manifest.name);
+    expect(lock.version).toBe(manifest.version);
+    expect(root?.name).toBe(manifest.name);
+    expect(root?.version).toBe(manifest.version);
+    expect(root?.dependencies).toEqual(manifest.dependencies);
+    expect(root?.devDependencies).toEqual(manifest.devDependencies);
+
+    expect(manifest.type).toBe("module");
+    expect(manifest.engines).toEqual({ node: ">=22" });
+    expect(root?.engines).toEqual(manifest.engines);
+    expect(manifest.main).toBe("./dist/src/index.js");
+    expect(manifest.types).toBe("./dist/src/index.d.ts");
+    expect(manifest.exports).toEqual({
+      ".": { types: manifest.types, import: manifest.main, default: manifest.main },
+    });
+    expect(manifest.bin).toEqual({ ait: "./dist/src/bin.js" });
+    expect(root?.bin).toEqual({ ait: "dist/src/bin.js" });
+    expect(root?.bin?.ait).toBe(manifest.bin?.ait?.replace(/^\.\//, ""));
+    expect(manifest.files).toEqual(["dist/src", "README.md", "docs/node-api.md", "docs/cli.md"]);
+
+    for (const entry of [manifest.main, manifest.types, manifest.bin?.ait]) {
+      if (entry === undefined) throw new Error("The published package is missing an entrypoint");
+      const packagePath = entry.replace(/^\.\//, "");
+      expect(path.posix.isAbsolute(packagePath), entry).toBe(false);
+      expect(packagePath.split("/"), entry).not.toContain("..");
+      expect(
+        manifest.files?.some((file) => packagePath === file || packagePath.startsWith(`${file}/`)),
+        `${entry} must be covered by package.json files`,
+      ).toBe(true);
+    }
   });
 });

@@ -1485,6 +1485,96 @@ describe("unit_governance", () => {
     }), "verify inline review remains read-only").records).toEqual([]);
   });
 
+  it("reconfirms an unchanged reopened FSD through governance without replacing its invalidated review payload", { timeout: 30_000 }, async () => {
+    const fixture = await governanceE2Fixture();
+    await governanceFlowEdit({
+      fixture, layer: "prd", scope: { kind: "prd", file: GOVERNANCE_E2_PRD_FILE },
+    });
+    expect(governanceE2Data(await confirmLayer({
+      project: fixture.project, layer: "prd",
+    }), "confirm retained PRD before reviewed FSD").phase).toBe("prd-confirm");
+    await governanceFlowEdit({
+      fixture, layer: "fsd", scope: { kind: "fsd", file: GOVERNANCE_E2_FSD_FILE, parent: GOVERNANCE_E2_PRD },
+    });
+    const context = await governanceE2ReviewContext(fixture);
+    expect(context.targets.map((target) => target.target_chunk)).toEqual([GOVERNANCE_E2_RESPONSIBILITY]);
+    const review = governanceE2Submission(context);
+    const reviewed = governanceE2Data(await confirmLayer({
+      project: fixture.project, layer: "fsd", review,
+    }), "confirm FSD with its actual complete interface review");
+    expect(reviewed.phase).toBe("fsd-confirm");
+    expect(reviewed.interfaceReview).toMatchObject({
+      state: "valid", required_targets: [GOVERNANCE_E2_RESPONSIBILITY], valid_targets: [GOVERNANCE_E2_RESPONSIBILITY],
+    });
+    const beforeReopen = await governanceFlowSnapshot(fixture);
+    const original = governanceE2Data(await readRecords({
+      project: fixture.project, version: fixture.version, kind: "review",
+    }), "read the original confirmed review ledger");
+    expect(original.records).toHaveLength(1);
+    expect(original.activeIds).toEqual([review.mutationId]);
+    expect(original.invalidations).toEqual([]);
+    expect(original.records[0]!.payloadHash).toBe(governanceE2Sha256(original.records[0]!.payload));
+    const saved = governanceE2Data(await readInterfaceReviewRecords({
+      project: fixture.project, version: fixture.version,
+    }), "read the original confirmed review projection");
+    expect(saved.records).toHaveLength(1);
+
+    const reopened = governanceE2Data(await reopenLayer({
+      project: fixture.project, layer: "fsd",
+    }), "reopen the reviewed FSD through the real lifecycle");
+    expect(reopened.phase).toBe("fsd-creating");
+    expect(reopened.invalidated.evidenceIds).toContain(review.mutationId);
+    expect((await governanceFlowSnapshot(fixture)).semantic).toEqual(beforeReopen.semantic);
+    const invalidated = governanceE2Data(await readRecords({
+      project: fixture.project, version: fixture.version, kind: "review",
+    }), "read the physical review invalidation after reopen");
+    expect(invalidated.records).toEqual(original.records);
+    expect(invalidated.activeIds).toEqual([]);
+    expect(invalidated.invalidations).toEqual([expect.objectContaining({
+      kind: "review", recordIds: [review.mutationId], reason: "Layer fsd was reopened.",
+    })]);
+    const reviewDirectory = path.dirname(governanceE2TargetPath(fixture, invalidated.index.path));
+    const invalidatedReviewFiles = treeSnapshot(reviewDirectory);
+    const openTree = treeSnapshot(fixture.project.cwd);
+    expect(governanceE2Data(await readInterfaceReviewRecords({
+      project: fixture.project, version: fixture.version,
+    }), "plain read keeps the open phase physically inactive").records).toEqual([]);
+    const blocked = governanceE2Data(await governanceE2Gate(fixture, "fsd", governanceE2Submission(context, true)),
+      "a fresh blocked review still rejects unchanged reopened sources");
+    expect(blocked.passed).toBe(false);
+    expect(blocked.issues).toContainEqual(expect.objectContaining({
+      code: "INTERFACE_REVIEW_CONCLUSION_BLOCKED", severity: "block",
+    }));
+    const gate = governanceE2Data(await governanceE2Gate(fixture, "fsd"),
+      "governance qualifies the original review using its actual snapshot");
+    expect(gate.passed, JSON.stringify(gate.issues)).toBe(true);
+    expect(treeSnapshot(fixture.project.cwd)).toEqual(openTree);
+
+    const reconfirmed = governanceE2Data(await confirmLayer({
+      project: fixture.project, layer: "fsd",
+    }), "reconfirm unchanged FSD without a replacement review submission");
+    expect(reconfirmed.phase).toBe("fsd-confirm");
+    expect(reconfirmed.interfaceReview).toMatchObject({
+      state: "valid", request_fingerprint: context.request_fingerprint,
+      required_targets: [GOVERNANCE_E2_RESPONSIBILITY], valid_targets: [GOVERNANCE_E2_RESPONSIBILITY],
+    });
+    const confirmedTree = treeSnapshot(fixture.project.cwd);
+    expect(governanceE2Data(await readInterfaceReviewRecords({
+      project: fixture.project, version: fixture.version,
+    }), "ordinary reads qualify the original review after FSD confirmation").records).toEqual(saved.records);
+    const tddGate = governanceE2Data(await governanceE2Gate(fixture, "tdd"), "TDD governance consumes the qualified original review");
+    expect(tddGate.passed, JSON.stringify(tddGate.issues)).toBe(true);
+    const after = governanceE2Data(await readRecords({
+      project: fixture.project, version: fixture.version, kind: "review",
+    }), "read the unchanged payload and invalidation history after reconfirmation");
+    expect(after.records).toHaveLength(1);
+    expect(after.records).toEqual(original.records);
+    expect(after.activeIds).toEqual([]);
+    expect(after.invalidations).toEqual(invalidated.invalidations);
+    expect(treeSnapshot(reviewDirectory)).toEqual(invalidatedReviewFiles);
+    expect(treeSnapshot(fixture.project.cwd)).toEqual(confirmedTree);
+  });
+
   it("reads a real saved review for TDD, allows absent targets, and invalidates changed FSD review sources", { timeout: 30_000 }, async () => {
     const fixture = await governanceE2Fixture();
     const context = await governanceE2ReviewContext(fixture);

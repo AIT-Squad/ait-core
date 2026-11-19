@@ -3153,6 +3153,7 @@ async function prepareInterfaceReview(input: {
   const records = await readInterfaceReviewRecords({
     project: input.project,
     version: input.version,
+    snapshot: input.snapshot,
   });
   if (!records.ok) return records;
   const context = buildInterfaceReviewContext({ snapshot: input.snapshot, existing: records.data.records });
@@ -3181,8 +3182,12 @@ async function prepareInterfaceReview(input: {
   }
   const ledger = await readRecords({ project: input.project, version: input.version, kind: "review" });
   if (!ledger.ok) return ledger;
+  const submission: InterfaceReviewSubmission = {
+    ...input.submission,
+    items: evaluated.data.accepted,
+  };
   const payload = new Uint8Array(Buffer.from(
-    `${canonicalLifecycleJson(input.submission as unknown as Foundation.JsonValue)}\n`,
+    `${canonicalLifecycleJson(submission as unknown as Foundation.JsonValue)}\n`,
     "utf8",
   ));
   const manifest = reviewManifest(context.data);

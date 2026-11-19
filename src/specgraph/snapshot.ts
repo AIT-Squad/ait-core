@@ -6,6 +6,7 @@ import { parseSpecDocument } from "../doc-model/chunk-parser.js";
 import {
   BaselineIndexSchema,
   SpecGraphSchema,
+  SpecEvolutionVersionPhaseSchema,
   SpecsArtifactBindingSchema,
   SpecsChangeHistorySchema,
   SpecsEdgeSchema,
@@ -132,6 +133,7 @@ const PROFILE_PATH = "project-docs/.meta/profile.json";
 const ZERO_SHA256 = "0".repeat(64);
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const VERSION_PATTERN = /^v\d+\.\d+$/;
+const CANONICAL_VERSION_PATTERN = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const RELATIONS: readonly Protocol.Relation[] = [
   "derives",
   "decomposes",
@@ -822,6 +824,175 @@ function parseVersionMeta(
   return parsed;
 }
 
+interface VersionIdentity {
+  version: Protocol.VersionId;
+  phase: VersionMeta["phase"];
+  merged: boolean;
+  basedOn: Protocol.VersionId | null;
+}
+
+const versionIdentitySchema = VersionMetaSchema.innerType().pick({
+  version: true,
+  phase: true,
+  merged_at: true,
+  dependencies: true,
+});
+
+/** Recognize the block layout we write; other historical YAML keeps its strict reader. */
+function projectVersionIdentity(text: string, file: string): Protocol.Result<string | null> {
+  const projection: string[] = [];
+  const rootKeys = new Set<string>();
+  const dependencyKeys = new Set<string>();
+  const identityKeys = new Set(["version", "phase", "merged_at"]);
+  let rootKey = "";
+  let dependencyKey = "";
+  let dependenciesBlock = false;
+  let payloadBlockIndent: number | null = null;
+  let payloadQuote: "'" | '"' | null = null;
+  const quotedEnd = (value: string, quote: "'" | '"', start: number): boolean => {
+    for (let index = start; index < value.length; index += 1) {
+      if (quote === '"' && value[index] === "\\") { index += 1; continue; }
+      if (value[index] !== quote) continue;
+      if (quote === "'" && value[index + 1] === "'") { index += 1; continue; }
+      return true;
+    }
+    return false;
+  };
+  const observePayloadScalar = (value: string, indent: number): void => {
+    if (/^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?$/.test(value)) payloadBlockIndent = indent;
+    if ((value.startsWith('"') || value.startsWith("'")) &&
+        !quotedEnd(value, value[0] as "'" | '"', 1)) payloadQuote = value[0] as "'" | '"';
+  };
+  const scalarLayout = (value: string): boolean => {
+    if (value.startsWith('"')) return /^"(?:[^"\\]|\\.)*"(?:[ \t]+#.*)?$/.test(value);
+    if (value.startsWith("'")) return /^'(?:[^']|'')*'(?:[ \t]+#.*)?$/.test(value);
+    if (/^[\[{]/.test(value)) return /^(?:\[\]|\{\})(?:[ \t]+#.*)?$/.test(value);
+    if (/^[&*!?%@`]/.test(value)) return false;
+    if (/^[|>]/.test(value)) return /^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?$/.test(value);
+    return true;
+  };
+  const observePayloadLine = (line: string, indent: number): boolean => {
+    const payload = /^(?:-[ \t]+)?(?:(?:[A-Za-z0-9_./-]+|'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"):(?:[ \t]+|$))?(.*)$/.exec(line.trimStart());
+    if (payload === null) return false;
+    const value = payload[1]!.trim();
+    if (/^[\[{&*!?%@`]/.test(value) && !scalarLayout(value)) return false;
+    observePayloadScalar(value, indent);
+    return true;
+  };
+  let offset = 0;
+  while (offset < text.length) {
+    const next = text.indexOf("\n", offset);
+    let line = text.slice(offset, next === -1 ? text.length : next);
+    offset = next === -1 ? text.length : next + 1;
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    if (line.includes("\r")) return success(null);
+    if (payloadQuote !== null) {
+      if (quotedEnd(line, payloadQuote, 0)) payloadQuote = null;
+      continue;
+    }
+    if (/^[ \t]*(?:#.*)?$/.test(line)) continue;
+    const indent = /^ */.exec(line)![0].length;
+    if (payloadBlockIndent !== null) {
+      if (indent > payloadBlockIndent) continue;
+      payloadBlockIndent = null;
+    }
+    if (/^[ \t]/.test(line)) {
+      // Identity values written by AIT are single-line scalars. A continuation
+      // may change their meaning, so it belongs to the full historical reader.
+      if (rootKey === "" || identityKeys.has(rootKey) || !line.startsWith(" ")) return success(null);
+      if (rootKey !== "dependencies") {
+        // Track only scalar boundaries, never the objects in skipped payloads.
+        // Quoted continuations and literal bodies may contain identity words.
+        if (!observePayloadLine(line, indent)) return success(null);
+        continue;
+      }
+      if (!dependenciesBlock) return success(null);
+      if (line.startsWith("   ")) {
+        if (dependencyKey === "" || dependencyKey === "based_on" || !observePayloadLine(line, indent)) return success(null);
+        continue;
+      }
+      const member = /^  ([A-Za-z_][A-Za-z0-9_]*):(?:[ \t]+(.*))?$/.exec(line);
+      if (member === null) return success(null);
+      dependencyKey = member[1]!;
+      if (dependencyKeys.has(dependencyKey)) return failure("SOURCE_INVALID",
+        `version metadata has duplicate dependencies.${dependencyKey}`, { file, field: `dependencies.${dependencyKey}` });
+      dependencyKeys.add(dependencyKey);
+      const value = (member[2] ?? "").trim();
+      if (!scalarLayout(value)) return success(null);
+      if (dependencyKey === "based_on") {
+        if (/^[|>]/.test(value)) return success(null);
+        projection.push(line);
+      }
+      continue;
+    }
+    const member = /^([A-Za-z_][A-Za-z0-9_]*):(?:[ \t]+(.*))?$/.exec(line);
+    if (member === null) return success(null);
+    rootKey = member[1]!;
+    dependencyKey = "";
+    dependenciesBlock = false;
+    if (rootKeys.has(rootKey)) return failure("SOURCE_INVALID",
+      `version metadata has duplicate ${rootKey}`, { file, field: rootKey });
+    rootKeys.add(rootKey);
+    const value = (member[2] ?? "").trim();
+    if (!scalarLayout(value) && (identityKeys.has(rootKey) || rootKey === "dependencies" ||
+        !value.startsWith('"') && !value.startsWith("'"))) return success(null);
+    if (rootKey === "dependencies") {
+      if (/^(?:#.*)?$/.test(value)) dependenciesBlock = true;
+      else if (!/^(?:null|~|\{\})(?:[ \t]+#.*)?$/i.test(value)) return success(null);
+      projection.push(line);
+    } else if (identityKeys.has(rootKey)) {
+      if (/^[|>]/.test(value)) return success(null);
+      projection.push(line);
+    } else {
+      observePayloadScalar(value, 0);
+    }
+  }
+  if (payloadQuote !== null) return success(null);
+  return success(projection.join("\n") + "\n");
+}
+
+function parseVersionIdentity(
+  state: StableFileState,
+  file: string,
+  expectedVersion: Protocol.VersionId,
+): Protocol.Result<VersionIdentity> {
+  if (state.state === "absent") return failure("VERSION_NOT_FOUND", `source is missing: ${file}`, { file });
+  const text = decodeUtf8(state, file);
+  if (!text.ok) return text;
+  const projection = projectVersionIdentity(text.data, file);
+  if (!projection.ok) return projection;
+  if (projection.data === null) {
+    const full = parseVersionMeta(state, file, expectedVersion);
+    return full.ok ? success({ version: full.data.version, phase: full.data.phase,
+      merged: full.data.merged_at !== null || full.data.phase === "merged",
+      basedOn: full.data.dependencies.based_on }) : full;
+  }
+  const decoded = decodeRecord({ format: "yaml", bytes: Buffer.from(projection.data, "utf8") });
+  if (!decoded.ok) return failure("SOURCE_INVALID", `${file} has invalid version identity YAML`, { file });
+  const parsed = schemaResult(versionIdentitySchema, decoded.data.value, file);
+  if (!parsed.ok) return parsed;
+  if (parsed.data.version !== expectedVersion) return failure("SOURCE_INVALID",
+    `version metadata identity mismatch: expected ${expectedVersion}, recorded ${parsed.data.version}`,
+    { file, field: "version" });
+  return success({ version: parsed.data.version, phase: parsed.data.phase,
+    merged: parsed.data.merged_at !== null || parsed.data.phase === "merged",
+    basedOn: parsed.data.dependencies.based_on });
+}
+
+/** Keep only identity and the actual raw digest after each version file is read. */
+async function readVersionIdentitySource(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionId,
+): Protocol.AsyncResult<{ identity: VersionIdentity; sha256: Protocol.Sha256 }> {
+  const file = versionMetaPath(version);
+  const state = await readStableFile(project, file);
+  if (!state.ok) return state;
+  const identity = parseVersionIdentity(state.data, file, version);
+  if (!identity.ok) return identity;
+  if (state.data.state !== "loaded") return failure("VERSION_NOT_FOUND", `source is missing: ${file}`, { file });
+  return success({ identity: identity.data, sha256: state.data.sha256 });
+}
+
 function parseProfile(state: LoadedFileState): Protocol.Result<ProfileEnvelope> {
   const decoded = decodeJsonEnvelope(state, PROFILE_PATH);
   if (!decoded.ok) return decoded;
@@ -1003,9 +1174,8 @@ async function parseRetiringEnvelope(
         const migrationFile = migrationProbePath(previous), raw = await observeFile(capture, migrationFile); if (!raw.ok) return raw;
         const migration = parseMigrationEnvelope(raw.data, migrationFile); if (!migration.ok) return migration;
         if (migration.data !== null) sources.set(migration.data.observation.specRevision, fromMigration(migration.data));
-        const metaFile = versionMetaPath(previous), metaRaw = await observeFile(capture, metaFile); if (!metaRaw.ok) return metaRaw;
-        const meta = parseVersionMeta(metaRaw.data, metaFile, previous); if (!meta.ok) return meta;
-        previous = meta.data?.dependencies.based_on;
+        const meta = await readVersionIdentitySource(capture.project, previous); if (!meta.ok) return meta;
+        previous = meta.data.identity.basedOn;
       }
       for (const revision of required) if (!sources.has(revision)) {
         const { readVersionChangeSource } = await import("../versioning/version-manager.js");
@@ -1571,9 +1741,8 @@ async function readNewView(
       visited.add(previous);
       const found = await takeOriginals({ kind: "version", id: previous }); if (!found.ok) return found;
       if (inherited.size === 0) break;
-      const file = versionMetaPath(previous), raw = await observeFile(capture, file); if (!raw.ok) return raw;
-      const metadata = parseVersionMeta(raw.data, file, previous); if (!metadata.ok) return metadata;
-      previous = metadata.data?.dependencies.based_on;
+      const metadata = await readVersionIdentitySource(capture.project, previous); if (!metadata.ok) return metadata;
+      previous = metadata.data.identity.basedOn;
     }
     if (inherited.size > 0) return failure("SOURCE_MISSING", "Inherited specification has no matching original version file", { file: [...inherited][0]! });
   }
@@ -2689,7 +2858,6 @@ async function selectActiveVersion(
 ): Protocol.AsyncResult<Protocol.VersionRef> {
   const skeleton = await requireProjectSkeleton(project);
   if (!skeleton.ok) return skeleton;
-  const capture = newCapture(project);
   const root = "project-docs/.meta/versions";
   const directory = await enumerateDirectory(project, root);
   if (!directory.ok) return directory;
@@ -2702,16 +2870,44 @@ async function selectActiveVersion(
     const name = path.posix.basename(file);
     if (parent !== root || !/^v\d+\.\d+\.yaml$/.test(name)) continue;
     const version = name.slice(0, -".yaml".length);
-    const state = await observeFile(capture, file);
-    if (!state.ok) return state;
-    const meta = parseVersionMeta(state.data, file, version);
+    const meta = await readVersionIdentitySource(project, version);
     if (!meta.ok) return meta;
-    if (meta.data.merged_at === null && meta.data.phase !== "merged") active.push(version);
+    if (!meta.data.identity.merged) active.push(version);
   }
   if (active.length > 1) {
     return failure("ACTIVE_VERSION_CONFLICT", `multiple active versions: ${active.sort(compareText).join(", ")}`);
   }
   return success(active[0] === undefined ? { kind: "baseline" } : { kind: "version", id: active[0] });
+}
+
+/** Package-internal state query; complete version validation stays with full reads. */
+export async function readVersionIdentity(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionId;
+}): Protocol.AsyncResult<{
+  version: Protocol.VersionId;
+  phase: Protocol.Phase;
+  merged: boolean;
+  basedOn: Protocol.VersionId | null;
+}> {
+  try {
+    const record = plainRecord(input);
+    if (record === null || !hasExactKeys(record, ["project", "version"]))
+      return failure("USAGE_ERROR", "version identity input requires only project and version", { field: "input" });
+    const project = canonicalProject(record.project);
+    if (!project.ok) return project;
+    if (typeof record.version !== "string" || !CANONICAL_VERSION_PATTERN.test(record.version))
+      return failure("USAGE_ERROR", "version must be a canonical v<major>.<minor> id", { field: "version" });
+    const skeleton = await requireProjectSkeleton(project.data);
+    if (!skeleton.ok) return skeleton;
+    const source = await readVersionIdentitySource(project.data, record.version);
+    if (!source.ok) return source;
+    const phase = schemaResult(SpecEvolutionVersionPhaseSchema, source.data.identity.phase,
+      `${versionMetaPath(record.version)}.phase`);
+    return phase.ok ? success({ ...source.data.identity, phase: phase.data }) : phase;
+  } catch (error) {
+    return fromThrown(error, "READ_FAILED", "readVersionIdentity failed");
+  }
 }
 
 export interface ActiveVersionIdentity {
@@ -2725,29 +2921,26 @@ async function observeActiveVersionIdentity(
 ): Protocol.AsyncResult<ActiveVersionIdentity> {
   const skeleton = await requireProjectSkeleton(project);
   if (!skeleton.ok) return skeleton;
-  const capture = newCapture(project);
   const root = "project-docs/.meta/versions";
   const directory = await enumerateDirectory(project, root);
   if (!directory.ok) return directory;
   const active: Protocol.VersionId[] = [];
+  const source: { file: Protocol.ProjectPath; state: "loaded"; sha256: Protocol.Sha256 }[] = [];
   for (const file of directory.data.files) {
     const name = path.posix.basename(file);
-    if (path.posix.dirname(file) !== root ||
-        !/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.yaml$/.test(name)) continue;
+    if (path.posix.dirname(file) !== root || !name.endsWith(".yaml") ||
+        !CANONICAL_VERSION_PATTERN.test(name.slice(0, -".yaml".length))) continue;
     const version = name.slice(0, -".yaml".length);
-    const state = await observeFile(capture, file);
-    if (!state.ok) return state;
-    const meta = parseVersionMeta(state.data, file, version);
+    const meta = await readVersionIdentitySource(project, version);
     if (!meta.ok) return meta;
-    if (meta.data.merged_at === null && meta.data.phase !== "merged") active.push(version);
+    source.push({ file, state: "loaded", sha256: meta.data.sha256 });
+    if (!meta.data.identity.merged) active.push(version);
   }
   if (active.length > 1) return failure("ACTIVE_VERSION_CONFLICT",
     "multiple active versions: " + active.sort(compareText).join(", "));
   if (active.length === 0) return failure("NO_ACTIVE_VERSION", "there is no active version");
   const version = active[0]!;
-  const source = [...capture.files].map(([file, state]) => ({ file, state: state.state,
-    ...(state.state === "loaded" ? { sha256: state.sha256 } : {}) }))
-    .sort((left, right) => compareText(left.file, right.file));
+  source.sort((left, right) => compareText(left.file, right.file));
   const hashed = historyProjectionDigest({ schema: "ait-active-version-identity/1",
     project: { cwd: pathIdentity(project.cwd), docsRoot: pathIdentity(project.docsRoot), metaRoot: pathIdentity(project.metaRoot) },
     directory: { root, exists: directory.data.exists, files: [...directory.data.files] }, source, version });

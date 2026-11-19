@@ -18,9 +18,11 @@ import * as path from "node:path";
 import { parse as parseYaml } from "yaml";
 
 import { commitWriteSet } from "../src/foundation/io.js";
+import * as capturedIo from "../src/foundation/io.js";
 import { resolveProjectRoot, type ProjectRoot } from "../src/foundation/root.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
+import * as capturedYaml from "../src/foundation/yaml.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
@@ -67,6 +69,7 @@ import {
   readActiveVersionIdentity,
   readMutationSnapshot,
   readSpecSnapshot,
+  readVersionIdentity,
 } from "../src/specgraph/snapshot.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
@@ -3386,5 +3389,312 @@ describe("module_specgraph_specgraph_tests | finite maintenance and current sele
       .toMatchObject({ ok: false, code: "CONFIG_UNREADABLE", details: { effect: "none" } });
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(configured);
   });
+});
+
+/** Explicit historical-reader/negative fixture; normal working state uses parentIntegratedFixture. */
+function parentWriteIdentityReaderRecord(
+  project: Protocol.ProjectContext,
+  version: string,
+  content: string | Uint8Array,
+): string {
+  const directory = path.join(project.metaRoot, "versions");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, version + ".yaml");
+  fs.writeFileSync(file, content);
+  return file;
+}
+
+describe("module_specgraph_specgraph_tests | necessary version identity reads", () => {
+  it("reads real current identity and selects around canonical large history without parsing its generation or changes", async () => {
+    const fixture = await parentIntegratedFixture();
+    const currentPath = "project-docs/.meta/versions/" + PARENT_VERSION + ".yaml";
+    const currentText = fs.readFileSync(parentProjectFile(fixture.project, currentPath), "utf8");
+    const historicalVersion = "v0.20", historicalPath = "project-docs/.meta/versions/v0.20.yaml";
+    // A schema-valid historical reader input, never a shortcut for creating normal working state.
+    const historicalModel = VersionMetaSchema.parse({
+      version: historicalVersion, created_at: "2026-11-01T00:00:00.000Z",
+      phase: "merged", merged_at: "2026-11-02T00:00:00.000Z",
+      dependencies: { based_on: "v0.19", conflicts_with: [], merge_after: [] },
+      changes: Array.from({ length: 2048 }, (_, index) =>
+        index === 0 ? "retained-history-block\nversion: v9.9\nphase: merged\ndependencies:\n  based_on: v9.8\n"
+          : "retained-history-change-" + index + ": " + "historical body ".repeat(80)),
+      generation: {
+        epoch: "retained-history-generation",
+        deliveries: Array.from({ length: 128 }, (_, index) => ({
+          delivery_id: "historical-delivery-" + index,
+          token_digest: parentSha256("historical-token-" + index),
+          version: historicalVersion, version_created_at: "2026-11-01T00:00:00.000Z",
+          tdd_root: "[TDD]-historical_" + index, target_file: "src/historical-" + index + ".ts",
+          bundle_sha256: parentSha256("historical-bundle-" + index),
+          spec_fingerprint: parentSha256("historical-source-" + index),
+          before_artifact: { state: "absent", sha256: null }, receipt: null,
+        })),
+      },
+    });
+    expect(historicalModel.changes).toHaveLength(2048);
+    expect(historicalModel.generation?.deliveries).toHaveLength(128);
+    const historicalText = dumpModel(historicalModel);
+    parentWriteIdentityReaderRecord(fixture.project, historicalVersion, historicalText);
+    const before = parentTreeSnapshot(fixture.project.cwd);
+    const read = vi.spyOn(capturedIo, "readBytes");
+    const decode = vi.spyOn(capturedYaml, "decodeRecord");
+    const completeMeta = vi.spyOn(VersionMetaSchema, "safeParse");
+    const yamlInputs = () => decode.mock.calls.filter(([input]) => input.format === "yaml")
+      .map(([input]) => Buffer.from(input.bytes).toString("utf8"));
+    const expectProjection = (text: string) => {
+      expect(text).not.toContain("generation:");
+      expect(text).not.toContain("changes:");
+      expect(text).not.toContain("retained-history-");
+    };
+    try {
+      expect(await readVersionIdentity({ project: fixture.project, version: historicalVersion }))
+        .toEqual({ ok: true, data: { version: historicalVersion, phase: "merged", merged: true, basedOn: "v0.19" } });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledWith({ scope: { root: fixture.project.cwd }, path: historicalPath });
+      expect(decode).toHaveBeenCalledTimes(1);
+      expectProjection(yamlInputs()[0]!);
+      expect(parseYaml(yamlInputs()[0]!)).toEqual({ version: historicalVersion, phase: "merged",
+        merged_at: "2026-11-02T00:00:00.000Z", dependencies: { based_on: "v0.19" } });
+      expect(completeMeta).not.toHaveBeenCalled();
+
+      read.mockClear(); decode.mockClear(); completeMeta.mockClear();
+      expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
+        .toEqual({ ok: true, data: { version: PARENT_VERSION, phase: "tdd-creating", merged: false, basedOn: null } });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledWith({ scope: { root: fixture.project.cwd }, path: currentPath });
+      expect(decode).toHaveBeenCalledTimes(1);
+      expectProjection(yamlInputs()[0]!);
+      expect(completeMeta).not.toHaveBeenCalled();
+
+      read.mockClear(); decode.mockClear(); completeMeta.mockClear();
+      const selected = parentData(await readActiveVersionIdentity({ project: fixture.project }), "select around real large history");
+      expect(selected.version).toBe(PARENT_VERSION);
+      expect(selected.sourceFingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(read.mock.calls.map(([input]) => input.path)).toEqual([historicalPath, currentPath]);
+      expect(decode).toHaveBeenCalledTimes(2);
+      expect(yamlInputs()).toHaveLength(2);
+      for (const text of yamlInputs()) expectProjection(text);
+      expect(completeMeta).not.toHaveBeenCalled();
+
+      read.mockClear(); decode.mockClear(); completeMeta.mockClear();
+      expect(parentData(await querySpecRelations({ project: fixture.project, target: "[FSD]-parent:engine",
+        direction: "out", rels: ["details"] }), "default query uses the selected complete current view"))
+        .toEqual({ found: true, edges: [{ src: "[FSD]-parent:engine", dst: "[TDD]-parent_engine", rel: "details" }],
+          revision: fixture.semanticAfter.revision });
+      expect(read.mock.calls.filter(([input]) => input.path === historicalPath)).toHaveLength(1);
+      expect(read.mock.calls.filter(([input]) => input.path === currentPath)).toHaveLength(2);
+      expect(read.mock.calls.filter(([input]) => input.path.startsWith("project-docs/versions/v0.20/")
+        || input.path === "project-docs/.meta/spec-history/v0.20.json")).toEqual([]);
+      expect(completeMeta).toHaveBeenCalledWith(expect.objectContaining({ version: PARENT_VERSION, phase: "tdd-creating" }));
+      expect(completeMeta.mock.calls.every(([value]) => value !== null && typeof value === "object"
+        && "version" in value && value.version === PARENT_VERSION)).toBe(true);
+      expect(yamlInputs()).toContain(currentText);
+      const projections = yamlInputs().filter((text) => text !== currentText);
+      expect(projections).toHaveLength(2);
+      for (const text of projections) expectProjection(text);
+      expect(yamlInputs()).not.toContain(historicalText);
+      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+    } finally { read.mockRestore(); decode.mockRestore(); completeMeta.mockRestore(); }
+  });
+
+  it.each(["canonical block", "legacy JSON flow", "legacy document markers"])(
+    "preserves omitted-field defaults and full snapshot meaning for %s metadata",
+    async (format) => {
+      const fixture = parentProject();
+      const minimal = { version: PARENT_VERSION, created_at: "2026-11-01T00:00:00.000Z" };
+      const block = dumpModel(minimal);
+      const text = format === "legacy JSON flow" ? JSON.stringify(minimal) + "\n"
+        : format === "legacy document markers" ? "---\n" + block + "...\n" : block;
+      parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, text);
+      const before = parentTreeSnapshot(fixture.project.cwd);
+      const completeMeta = vi.spyOn(VersionMetaSchema, "safeParse");
+      const decode = vi.spyOn(capturedYaml, "decodeRecord");
+      try {
+        expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
+          .toEqual({ ok: true, data: { version: PARENT_VERSION, phase: "empty", merged: false, basedOn: null } });
+        expect(decode).toHaveBeenCalledTimes(1);
+        expect(completeMeta).toHaveBeenCalledTimes(format === "canonical block" ? 0 : 1);
+        if (format !== "canonical block") {
+          expect(Buffer.from(decode.mock.calls[0]![0].bytes).toString("utf8")).toBe(text);
+        }
+        const version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
+        const semantic = parentData(await readSpecSnapshot({ project: fixture.project, version }), "complete legacy semantic view");
+        const mutation = parentData(await readMutationSnapshot({ project: fixture.project, version }), "complete legacy mutation view");
+        expect(semantic).toMatchObject({ profile: "legacy-v019", version, chunks: [], documents: [], edges: [] });
+        expect(mutation.semantic).toEqual(semantic);
+        expect(parentData(await readActiveVersionIdentity({ project: fixture.project }), "defaulted real active identity").version)
+          .toBe(PARENT_VERSION);
+        expect(await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }))
+          .toEqual({ ok: true, data: { found: false, edges: [], revision: semantic.revision } });
+        expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+      } finally { completeMeta.mockRestore(); decode.mockRestore(); }
+    },
+  );
+
+  it.each(["prd_locked", "impl_locked", "coding", "recovery-pending"])(
+    "keeps historical %s active selection while the new identity API enforces Protocol.Phase",
+    async (phase) => {
+      const fixture = parentProject();
+      parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, dumpModel({
+        version: PARENT_VERSION, created_at: "2026-11-01T00:00:00.000Z", phase,
+      }));
+      const before = parentTreeSnapshot(fixture.project.cwd);
+      expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
+        .toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+      expect(parentData(await readActiveVersionIdentity({ project: fixture.project }), "legacy phase remains active").version)
+        .toBe(PARENT_VERSION);
+      const semantic = parentData(await readSpecSnapshot({ project: fixture.project,
+        version: { kind: "version", id: PARENT_VERSION } }), "strict historical phase read");
+      expect(semantic).toMatchObject({ profile: "legacy-v019", chunks: [], edges: [] });
+      expect(await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }))
+        .toEqual({ ok: true, data: { found: false, edges: [], revision: semantic.revision } });
+      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+    },
+  );
+
+  it.each([
+    { phase: "merged", mergedAt: null },
+    { phase: "tdd-creating", mergedAt: "2026-11-02T00:00:00.000Z" },
+  ])("recognizes historical merged identity from phase=$phase or merged_at=$mergedAt", async ({ phase, mergedAt }) => {
+    const fixture = parentProject();
+    parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, dumpModel({ version: PARENT_VERSION,
+      created_at: "2026-11-01T00:00:00.000Z", phase, merged_at: mergedAt, dependencies: { based_on: "v0.20" } }));
+    const before = parentTreeSnapshot(fixture.project.cwd);
+    expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
+      .toEqual({ ok: true, data: { version: PARENT_VERSION, phase, merged: true, basedOn: "v0.20" } });
+    expect(await readActiveVersionIdentity({ project: fixture.project }))
+      .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
+    const baseline = parentData(await readSpecSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "real baseline fallback");
+    expect(await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }))
+      .toEqual({ ok: true, data: { found: false, edges: [], revision: baseline.revision } });
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+  });
+
+  it("distinguishes absent metadata and competing active identities from an ordinary empty baseline", async () => {
+    const fixture = parentProject(), version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
+    const before = parentTreeSnapshot(fixture.project.cwd);
+    for (const result of [await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }),
+      await readSpecSnapshot({ project: fixture.project, version }), await readMutationSnapshot({ project: fixture.project, version })]) {
+      expect(result).toMatchObject({ ok: false, code: "VERSION_NOT_FOUND", details: { effect: "none" } });
+    }
+    expect(await readActiveVersionIdentity({ project: fixture.project }))
+      .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+    // Explicit negative competing-version records; no normal lifecycle is bypassed.
+    for (const id of [PARENT_VERSION, "v0.22"]) parentWriteIdentityReaderRecord(fixture.project, id,
+      dumpModel({ version: id, created_at: "2026-11-01T00:00:00.000Z", phase: "tdd-creating" }));
+    const conflict = parentTreeSnapshot(fixture.project.cwd);
+    for (const result of [await readActiveVersionIdentity({ project: fixture.project }),
+      await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" })]) {
+      expect(result).toMatchObject({ ok: false, code: "ACTIVE_VERSION_CONFLICT", details: { effect: "none" } });
+      if (result.ok) throw new Error("Competing active identities must not select one version");
+      expect(result.error).toContain("v0.21, v0.22");
+    }
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(conflict);
+  });
+
+  it("rejects malformed identity arguments before reading any metadata", async () => {
+    const fixture = parentProject(), read = vi.spyOn(capturedIo, "readBytes");
+    const before = parentTreeSnapshot(fixture.project.cwd);
+    const inputs: unknown[] = [null, { project: fixture.project },
+      { project: fixture.project, version: PARENT_VERSION, unexpected: true },
+      ...["v00.21", "v0.021", "../v0.21", "baseline", { kind: "version", id: PARENT_VERSION }]
+        .map((version) => ({ project: fixture.project, version }))];
+    try {
+      for (const input of inputs) expect(await readVersionIdentity(input as Parameters<typeof readVersionIdentity>[0]))
+        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      expect(read).not.toHaveBeenCalled();
+      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+    } finally { read.mockRestore(); }
+  });
+
+  it.each([
+    { fault: "missing version", field: "version" },
+    { fault: "mismatched version", field: "version" },
+    { fault: "duplicate version", field: "version" },
+    { fault: "duplicate phase", field: "phase" },
+    { fault: "duplicate merged_at", field: "merged_at" },
+    { fault: "duplicate based_on", field: "dependencies.based_on" },
+    { fault: "invalid phase", field: "phase" },
+    { fault: "invalid merged_at", field: "merged_at" },
+    { fault: "invalid dependencies", field: "dependencies" },
+    { fault: "invalid based_on", field: "dependencies.based_on" },
+    { fault: "invalid UTF8", field: null },
+  ])("preserves $fault as a real identity error in both active selectors and complete reads", async ({ fault, field }) => {
+    const fixture = parentProject();
+    const original = dumpModel(VersionMetaSchema.parse({ version: PARENT_VERSION,
+      created_at: "2026-11-01T00:00:00.000Z", phase: "tdd-creating" }));
+    let damaged: string | Uint8Array = original;
+    if (fault === "missing version") damaged = original.replace(/^version:.*\n/m, "");
+    else if (fault === "mismatched version") damaged = original.replace(/^version:.*$/m, "version: v0.22");
+    else if (fault === "duplicate version") damaged += "version: v0.22\n";
+    else if (fault === "duplicate phase") damaged += "phase: merged\n";
+    else if (fault === "duplicate merged_at") damaged += "merged_at: null\n";
+    else if (fault === "duplicate based_on") damaged = original.replace("  based_on: null", "  based_on: null\n  based_on: v0.20");
+    else if (fault === "invalid phase") damaged = original.replace("phase: tdd-creating", "phase: unknown-phase");
+    else if (fault === "invalid merged_at") damaged = original.replace("merged_at: null", "merged_at: 42");
+    else if (fault === "invalid dependencies") damaged = original.replace(/dependencies:\n(?:  .*\n)*/m, "dependencies: []\n");
+    else if (fault === "invalid based_on") damaged = original.replace("  based_on: null", "  based_on: 42");
+    else damaged = new Uint8Array([0xff, 0x80, 0x61]);
+    expect(damaged).not.toEqual(original);
+    parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, damaged);
+    const before = parentTreeSnapshot(fixture.project.cwd);
+    const version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
+    const metadataPath = "project-docs/.meta/versions/" + PARENT_VERSION + ".yaml";
+    for (const [readIndex, result] of [await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }),
+      await readActiveVersionIdentity({ project: fixture.project }),
+      await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }),
+      await readSpecSnapshot({ project: fixture.project, version }), await readMutationSnapshot({ project: fixture.project, version })].entries()) {
+      expect(result, fault).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+      if (result.ok) throw new Error("Damaged identity was accepted: " + fault);
+      const issue = { code: "SOURCE_INVALID", severity: "block" };
+      // Complete YAML reads reject duplicate keys before schema field validation;
+      // identity projections also retain the exact duplicated or mismatched field.
+      const location = field === null || (fault.startsWith("duplicate ") && readIndex >= 3)
+        ? { file: metadataPath }
+        : fault === "mismatched version" || fault.startsWith("duplicate ")
+          ? { file: metadataPath, field }
+          : { field: metadataPath + "." + field };
+      expect(result.details?.issues, fault).toEqual(expect.arrayContaining([
+        expect.objectContaining({ ...issue, ...location }),
+      ]));
+    }
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+  });
+
+  it.each(["changes", "generation", "created_at", "unknown field"])(
+    "keeps selected complete %s validation strict after necessary identity succeeds",
+    async (fault) => {
+      const fixture = await parentIntegratedFixture();
+      const file = path.join(fixture.project.metaRoot, "versions", PARENT_VERSION + ".yaml");
+      const model = parseYaml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      // Explicit negative non-identity payload damage, after the normal fixture has been committed.
+      if (fault === "changes") model.changes = [42];
+      else if (fault === "generation") model.generation = { epoch: "damaged", deliveries: "not-an-array" };
+      else if (fault === "created_at") model.created_at = 42;
+      else model.unexpected = true;
+      fs.writeFileSync(file, dumpModel(model), "utf8");
+      const before = parentTreeSnapshot(fixture.project.cwd);
+      expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
+        .toEqual({ ok: true, data: { version: PARENT_VERSION, phase: "tdd-creating", merged: false, basedOn: null } });
+      expect(parentData(await readActiveVersionIdentity({ project: fixture.project }), "necessary identity before full validation").version)
+        .toBe(PARENT_VERSION);
+      const completeMeta = vi.spyOn(VersionMetaSchema, "safeParse");
+      try {
+        const semantic = await readSpecSnapshot({ project: fixture.project, version: fixture.version });
+        const mutation = await readMutationSnapshot({ project: fixture.project, version: fixture.version });
+        const query = await querySpecRelations({ project: fixture.project, target: "[FSD]-parent:engine" });
+        expect(completeMeta).toHaveBeenCalledTimes(3);
+        expect(completeMeta.mock.calls.map(([value]) => value), fault).toEqual([model, model, model]);
+        expect(completeMeta.mock.results.every((result) => result.type === "return" && result.value.success === false), fault).toBe(true);
+        expect(semantic, fault).toEqual(mutation);
+        expect(query, fault).toEqual(semantic);
+        expect(semantic, fault).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+        if (semantic.ok) throw new Error("Selected complete payload must remain strict: " + fault);
+        expect(semantic.error).toContain("project-docs/.meta/versions/" + PARENT_VERSION + ".yaml");
+        expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+      } finally { completeMeta.mockRestore(); }
+    },
+  );
 });
 

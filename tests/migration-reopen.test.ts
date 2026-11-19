@@ -92,7 +92,8 @@ function bytesUnder(root: string): Map<string, Buffer> {
 }
 function originalArtifactFiles(project: Protocol.ProjectContext): Map<string, Buffer> {
   const directory = path.join(project.metaRoot, "generation", VERSION);
-  const files = new Map<string, Buffer>([["originals.json", fs.readFileSync(path.join(directory, "originals.json"))]]);
+  const files = new Map<string, Buffer>(["originals.json", "migration-sources.json"]
+    .map(file => [file, fs.readFileSync(path.join(directory, file))]));
   for (const [file, bytes] of bytesUnder(path.join(directory, "originals"))) files.set(path.join("originals", file), bytes);
   return files;
 }
@@ -358,6 +359,7 @@ async function migrationFixture(withSibling = false): Promise<Fixture> {
   const fixture = await legacyFixture(withSibling), { project } = fixture;
   const preflight = data(await readMigrationPreflight({ project }), "real legacy preflight");
   data(await openVersion({ project, version: VERSION, migration: { protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint } }), "migration open");
+  const catalogPath = path.join(project.metaRoot, "generation", VERSION, "migration-sources.json"), catalogBytes = fs.readFileSync(catalogPath);
   await apply(project, "prd", PRD_FILE, sourceDisposition((await snapshot(project)).semantic, "prd", prdChanges()));
   data(await confirmLayer({ project, layer: "prd" }), "migration PRD confirm");
   await apply(project, "fsd", FSD_FILE, sourceDisposition((await snapshot(project)).semantic, "fsd", fsdChanges())); await confirmFsd(project);
@@ -387,8 +389,17 @@ async function migrationFixture(withSibling = false): Promise<Fixture> {
   await apply(project, "fsd", FSD_FILE, keeps(fsdDocument));
   await confirmFsd(project); await retainTdds(project, VERSION, withSibling);
   data(await confirmLayer({ project, layer: "tdd" }), "real migration TDD confirm");
+  expect(data(await Generation.readVersionArtifacts({ project, version: VERSION }), "reuse needs no new original copies").entries).toEqual([]);
+  expect(fs.existsSync(path.join(project.metaRoot, "generation", VERSION, "originals.json"))).toBe(false);
+  expect(fs.readFileSync(catalogPath)).toEqual(catalogBytes);
   const delivery = data(await prepareGeneration({ project, tdd: RETIRED.file, artifactAction: "delete" }), "real delete delivery");
   if (delivery.mode !== "prepare") throw new Error("Expected deletion delivery");
+  const selectedOriginals = data(await Generation.readVersionArtifacts({ project, version: VERSION }), "only actual deletion saves its original");
+  expect(selectedOriginals.entries.map(item => item.target)).toEqual([RETIRED.target]);
+  const retiredOriginal = selectedOriginals.entries[0]!;
+  if (retiredOriginal.state !== "loaded") throw new Error("Deletion must retain its real original bytes");
+  expect(retiredOriginal.sha256).toBe(sha(fixture.originals.get(RETIRED.target)!));
+  expect(fs.readFileSync(path.join(project.metaRoot, "generation", VERSION, retiredOriginal.bytesFile))).toEqual(fixture.originals.get(RETIRED.target));
   fs.rmSync(path.join(project.cwd, RETIRED.target));
   const withoutReceipt = data(await Generation.verifyGeneration({ project, version: ref, snapshot: (await snapshot(project)).semantic, changedFiles: [] }), "delete without receipt");
   expect(withoutReceipt.passed).toBe(false);
@@ -400,19 +411,21 @@ async function migrationFixture(withSibling = false): Promise<Fixture> {
     .toEqual([OWNED.target, UNOWNED.target, TEST.target, ...(withSibling ? [SIBLING.target] : [])].sort());
   expect(generation.receipts.filter(item => item.artifactAction === "write")).toEqual([]);
   expect(generation.check.passed, JSON.stringify(generation.check.issues)).toBe(true);
+  expect(fs.readFileSync(catalogPath)).toEqual(catalogBytes);
   return fixture;
 }
-async function configure(project: Protocol.ProjectContext, afterQuality = false): Promise<Acceptance.Plan> {
-  const current = await snapshot(project), configuration = data(await Acceptance.readAcceptanceConfiguration({ project }), "required TEST scope");
+async function configure(project: Protocol.ProjectContext, afterQuality = false, version = VERSION, changedCommandRun?: string): Promise<Acceptance.Plan> {
+  const current = await snapshot(project, version), configuration = data(await Acceptance.readAcceptanceConfiguration({ project }), "required TEST scope");
   const runs: Acceptance.TestRun[] = configuration.scope.targets.flatMap(target => target.requiredRuns.map(run => ({
     id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario,
     after: afterQuality && run.id !== TEST.run ? [TEST.run] : [], command: { executable: process.execPath,
-      args: [path.join(project.cwd, current.semantic.artifacts.find(artifact => artifact.tdd === run.testTdd)!.target), run.id],
+      args: [...(run.id === changedCommandRun ? ["--no-warnings"] : []),
+        path.join(project.cwd, current.semantic.artifacts.find(artifact => artifact.tdd === run.testTdd)!.target), run.id],
       cwd: project.cwd, timeoutMs: 10_000 } })));
-  const plan = data(Acceptance.planAcceptance({ version: VERSION, snapshot: current.semantic, affected: [], configuredRuns: runs,
-    generation: data(await Generation.readGenerationRecords({ project, version: ref }), "plan generation"),
-    existing: data(await Acceptance.readAcceptanceRecords({ project, version: VERSION }), "plan original TEST records").evidence,
-    sources: data(await Acceptance.readAcceptanceSources({ project, version: VERSION, configuredRuns: runs }), "actual TEST sources") }), "real acceptance plan");
+  const plan = data(Acceptance.planAcceptance({ version, snapshot: current.semantic, affected: [], configuredRuns: runs,
+    generation: data(await Generation.readGenerationRecords({ project, version: { kind: "version", id: version } }), "plan generation"),
+    existing: data(await Acceptance.readAcceptanceRecords({ project, version }), "plan original TEST records").evidence,
+    sources: data(await Acceptance.readAcceptanceSources({ project, version, configuredRuns: runs }), "actual TEST sources") }), "real acceptance plan");
   const saved = data(await Acceptance.configureAcceptance({ project, command: "migration_tdd_reopen_continuity actual independent TEST", plan }), "save acceptance plan");
   expect(saved.check.passed, JSON.stringify(saved.check.issues)).toBe(true);
   if (saved.plan === null) throw new Error("Missing saved plan"); return saved.plan;
@@ -457,7 +470,7 @@ describe("migration_tdd_reopen_continuity", () => {
     expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true });
     const before = await snapshot(project), beforeGeneration = data(await Generation.readGenerationRecords({ project, version: ref }), "before reopen generation");
     const originals = data(await Generation.readVersionArtifacts({ project, version: VERSION }), "authentic artifact originals");
-    const originalFiles = originalArtifactFiles(project);
+    expect(originals.entries.map(item => item.target)).toEqual([RETIRED.target]);
     const priorRound = data(await readLayerWorkingState({ project, version: VERSION }), "original current round")!;
     data(await reopenLayer({ project, layer: "tdd" }), "migration only unlock");
     const discussion = data(await reviewLayer({ project, layer: "tdd", request: REQUEST, scope: { kind: "tdd", file: OWNED.file, parent: RESPONSIBILITY } }), "write context in reopened epoch");
@@ -469,6 +482,14 @@ describe("migration_tdd_reopen_continuity", () => {
     expect(unchanged.records.evidence.filter(item => item.status === "passed").map(item => item.id).sort()).toEqual(outcome.evidence.map(item => item.id).sort());
     const prepared = data(await prepareGeneration({ project, tdd: OWNED.file }), "real prior-epoch write token");
     if (prepared.mode !== "prepare") throw new Error("Expected real preparation");
+    const preparedOriginals = data(await Generation.readVersionArtifacts({ project, version: VERSION }), "actual write now saves its original");
+    expect(preparedOriginals.entries.map(item => item.target).sort()).toEqual([OWNED.target, RETIRED.target].sort());
+    expect(preparedOriginals.entries.find(item => item.target === RETIRED.target)).toEqual(originals.entries[0]);
+    const writeOriginal = preparedOriginals.entries.find(item => item.target === OWNED.target)!;
+    if (writeOriginal.state !== "loaded") throw new Error("Write preparation must retain its real original bytes");
+    expect(writeOriginal.sha256).toBe(sha(fixture.originals.get(OWNED.target)!));
+    expect(fs.readFileSync(path.join(project.metaRoot, "generation", VERSION, writeOriginal.bytesFile))).toEqual(fixture.originals.get(OWNED.target));
+    const originalFiles = originalArtifactFiles(project);
     data(await reopenLayer({ project, layer: "tdd" }), "second migration unlock");
     expect(await applyLayerDecision({ project, layer: "tdd", request: REQUEST, contextToken: discussion.contextToken,
       changes: keeps(before.semantic.documents.find(item => item.file === OWNED.file)!) })).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE" });
@@ -480,7 +501,7 @@ describe("migration_tdd_reopen_continuity", () => {
     expect(data(await readVersionSnapshot({ project }), "reopened version")).toMatchObject({ phase: "tdd-creating", confirmationToken: null });
     expect(data(await readFinalConfirmation({ project, version: VERSION }), "reopen removes final confirmation")).toBeNull();
     expect((await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: confirmed.confirmationToken })).ok).toBe(false);
-    expect(data(await Generation.readVersionArtifacts({ project, version: VERSION }), "preserved originals")).toEqual(originals);
+    expect(data(await Generation.readVersionArtifacts({ project, version: VERSION }), "preserved selected originals")).toEqual(preparedOriginals);
     for (const [file, bytes] of originalFiles) expect(fs.readFileSync(path.join(project.metaRoot, "generation", VERSION, file))).toEqual(bytes);
     expect(fs.existsSync(path.join(project.cwd, RETIRED.target))).toBe(false);
     for (const target of [OWNED.target, UNOWNED.target, TEST.target]) expect(fs.readFileSync(path.join(project.cwd, target))).toEqual(fixture.originals.get(target));
@@ -546,7 +567,56 @@ describe("migration_tdd_reopen_continuity", () => {
     data(await confirmLayer({ project, layer: "tdd" }), "ordinary TDD confirm");
     const ordinaryBefore = data(await Generation.readGenerationRecords({ project, version: { kind: "version", id: next } }), "ordinary authentic reuse");
     expect(ordinaryBefore.reuses.filter(item => item.active)).toHaveLength(3);
-    expect((await snapshot(project, next)).semantic.migration).toBeUndefined();
+    const successor = (await snapshot(project, next)).semantic;
+    expect(successor.migration).toBeUndefined(); expect(successor.retiring).toEqual([]);
+    expect(ordinaryBefore.receipts.filter(item => item.artifactAction === "delete")).toEqual([]);
+    expect(data(await Generation.readVersionArtifacts({ project, version: next }), "ordinary reuse needs no original copies").entries).toEqual([]);
+    await configure(project, false, next);
+    const inherited = data(await Acceptance.readCurrentAcceptanceFacts({ project, version: next }), "source-qualified baseline TEST references");
+    expect(inherited.records.check.passed, JSON.stringify(inherited.records.check.issues)).toBe(true);
+    expect(inherited.currentPlan?.reusableEvidenceIds.slice().sort()).toEqual(outcome.evidence.map(item => item.id).sort());
+    expect(inherited.records.inherited).toHaveLength(outcome.evidence.length);
+    expect(inherited.records.ledger.records).toHaveLength(outcome.evidence.length);
+    for (const entry of inherited.records.inherited!) {
+      const actual = outcome.evidence.find(item => item.id === entry.evidence.id)!;
+      const original = acceptanceBefore.records.find(item => item.id === actual.id)!;
+      expect(entry.original).toEqual(original);
+      expect(entry.evidence).toMatchObject({ id: actual.id, planId: actual.planId, runId: actual.runId, target: actual.target,
+        status: "passed", startedAt: actual.startedAt, finishedAt: actual.finishedAt, exitCode: 0, signal: actual.signal, logRef: actual.logRef });
+      expect(entry.evidence.sourceFingerprint).toBe(inherited.currentPlan!.runFingerprints.find(item => item.runId === actual.runId)!.fingerprint);
+      expect(entry.evidence.reason).toContain(VERSION);
+      expect(entry.reference.version).toBe(next);
+      expect(inherited.records.ledger.activeIds).toContain(entry.reference.id);
+      expect(entry.reference.id).not.toBe(actual.id);
+      expect(JSON.parse(Buffer.from(entry.reference.payload).toString("utf8"))).toEqual({ schema: "acceptance-reference/1",
+        source: { version: VERSION, recordId: original.id, payloadHash: original.payloadHash },
+        original: { version: VERSION, recordId: original.id, payloadHash: original.payloadHash },
+        runId: actual.runId, target: actual.target, sourceFingerprint: entry.evidence.sourceFingerprint,
+        materialFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), logSha256: sha(logs.get(actual.id)!) });
+    }
+    const successorConfirmation = await executeOperation(project.cwd, "version.confirm", { version: next }) as VersionConfirmResult;
+    expect(successorConfirmation).toMatchObject({ passed: true, acceptance: { ran: false, passed: true, exitCode: 0,
+      layered: { complete: true, uncovered_targets: [], uncovered_runs: [] } } });
+    expect(successorConfirmation.acceptance.layered!.evidence.map(item => item.evidence_id).sort()).toEqual(outcome.evidence.map(item => item.id).sort());
+    expect(successorConfirmation.acceptance.layered!.evidence.every(item => item.status === "passed")).toBe(true);
+    expect(data(await readFinalConfirmation({ project, version: next }), "inherited final confirmation remains readable")).not.toBeNull();
+    expect(fs.readFileSync(path.join(project.cwd, ".git/reopen-events.jsonl"))).toEqual(events);
+    for (const result of outcome.evidence) expect(fs.readFileSync(result.logRef!)).toEqual(logs.get(result.id));
+    expectOriginalRecords(acceptanceBefore, data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "baseline execution payloads stay original"));
+    const ownedBytes = fs.readFileSync(path.join(project.cwd, OWNED.target)), oldOwned = outcome.evidence.find(item => item.runId === OWNED.run)!;
+    fs.appendFileSync(path.join(project.cwd, OWNED.target), "\nexports.changedAfterMigration = true;\n");
+    try {
+      const changed = data(await Acceptance.readCurrentAcceptanceFacts({ project, version: next }), "changed bytes invalidate inherited TEST");
+      expect(changed.generation.check.passed).toBe(false); expect(changed.records.check.passed).toBe(false);
+      expect(changed.currentPlan?.reusableEvidenceIds).not.toContain(oldOwned.id);
+    } finally { fs.writeFileSync(path.join(project.cwd, OWNED.target), ownedBytes); }
+    await configure(project, false, next, OWNED.run);
+    const changedCommand = data(await Acceptance.readCurrentAcceptanceFacts({ project, version: next }), "changed actual command invalidates inherited TEST");
+    expect(changedCommand.records.check.passed).toBe(false);
+    expect(changedCommand.records.evidence.find(item => item.id === oldOwned.id)?.status).toBe("stale");
+    expect(changedCommand.currentPlan?.reusableEvidenceIds).not.toContain(oldOwned.id);
+    expect(changedCommand.currentPlan?.reusableEvidenceIds).toContain(outcome.evidence.find(item => item.runId === UNOWNED.run)!.id);
+    expect(fs.readFileSync(path.join(project.cwd, ".git/reopen-events.jsonl"))).toEqual(events);
     data(await reopenLayer({ project, layer: "tdd" }), "ordinary TDD reopen preserves existing invalidation behavior");
     const ordinary = data(await Generation.readGenerationRecords({ project, version: { kind: "version", id: next } }), "ordinary invalidated reuse");
     expect(ordinary.reuses.every(item => !item.active)).toBe(true); expect(ordinary.ledger.activeIds).toEqual([]);
@@ -673,6 +743,12 @@ describe("migration_tdd_reopen_continuity", () => {
       expect(retainedSource.check.passed, JSON.stringify(retainedSource.check.issues)).toBe(true);
       expect((await snapshot(project)).semantic.migration!.sourceDocuments.find(item => item.file === source.file)).toEqual(source);
     } finally { fs.writeFileSync(oldFile, sourceBytes); }
+    const catalogPath = path.join(project.metaRoot, "generation", VERSION, "migration-sources.json"), catalogBytes = fs.readFileSync(catalogPath);
+    fs.rmSync(catalogPath);
+    try {
+      const missingCatalog = await Generation.readGenerationRecords({ project, version: ref });
+      expect(!missingCatalog.ok || !missingCatalog.data.check.passed).toBe(true);
+    } finally { fs.writeFileSync(catalogPath, catalogBytes); }
     // Completed deletion still requires the exact original artifact bytes bound
     // to its real delivery. Remove only that fixture-owned source, then restore it.
     const savedOriginals = data(await Generation.readVersionArtifacts({ project, version: VERSION }), "real retirement original source");

@@ -634,6 +634,7 @@ async function observeInterfaceReview(input: {
   const records = await readInterfaceReviewRecords({
     project: input.project,
     version: input.version,
+    snapshot: input.snapshot,
   });
   if (!records.ok) return records;
   const context = buildInterfaceReviewContext({

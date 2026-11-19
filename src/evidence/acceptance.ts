@@ -38,7 +38,8 @@ export interface Evidence { id: string; planId: string; runId: string; target: P
 export interface Outcome { ran: boolean; passed: boolean; exitCode: number | null;
   evidence: Evidence[]; changedFiles: Protocol.ProjectPath[]; issues: Protocol.Issue[]; }
 export interface Records { evidence: Evidence[]; check: Protocol.CheckReport;
-  ledger: Registry.LedgerSnapshot<Protocol.VersionId>; }
+  ledger: Registry.LedgerSnapshot<Protocol.VersionId>;
+  inherited?: { evidence: Evidence; reference: Registry.Record<Protocol.VersionId>; original: Registry.Record<Protocol.VersionId> }[]; }
 export interface Configuration { command: string | null; plan: Plan | null;
   scope: Specs.TestScope; check: Protocol.CheckReport; }
 export interface CurrentAcceptanceFacts {
@@ -62,9 +63,18 @@ interface StoredPlan { schema: "ait-acceptance-plan/1"; version: string; command
   plan: Plan | null; publicPlan?: NormalizedPublicAcceptancePlan; }
 interface RunManifest { runId: string; manifest: Registry.Manifest; }
 interface LedgerPayload { schema: "ait-acceptance-result/1"; evidence: Evidence;
-  command?: Command; logSha256: string | null; }
+  command?: Command; logSha256: string | null; materialFingerprint?: string; }
+interface RecordPointer { version: Protocol.VersionId; recordId: string; payloadHash: string; }
+interface ReferencePayload { schema: "acceptance-reference/1"; source: RecordPointer; original: RecordPointer;
+  runId: string; target: Protocol.ChunkId; sourceFingerprint: string; materialFingerprint: string; logSha256: string; }
 interface RawRecords { evidence: Evidence[]; ledger: Registry.LedgerSnapshot<Protocol.VersionId>;
-  payloads: Map<string, LedgerPayload>; }
+  payloads: Map<string, LedgerPayload>; references: Map<string, ReferencePayload>;
+  inherited: NonNullable<Records["inherited"]>; logVersions: Map<string, string>; }
+interface ResolvedResult { original: Registry.Record<Protocol.VersionId>; payload: LedgerPayload; }
+interface ReferenceObservation { ledgers: Map<string, RawRecords>;
+  finals: Map<string, Awaited<ReturnType<typeof readFinalAcceptanceSources>>>;
+  resolved: Map<string, ResolvedResult>; materials: Map<string, string | null>; materialVisiting: Set<string>;
+  scopes: Map<string, Specs.TestScope>; }
 interface ObservedLogs { evidence: Evidence[]; issues: Protocol.Issue[]; }
 interface ProcessLog { path: string; bytes: Uint8Array; sha256: string; }
 
@@ -74,6 +84,7 @@ const ID = /^[A-Za-z0-9_-]{8,128}$/;
 const VERSION = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const DEFAULT_TIMEOUT = 600000;
 const MAX_CAPTURE_BYTES = 64 * 1024 * 1024;
+const REUSE_REASON = "Reused from merged baseline ";
 const ENV_KEYS = new Set(["PATH", "Path", "PATHEXT", "SystemRoot", "SYSTEMROOT", "windir", "WINDIR",
   "ComSpec", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
   "LANG", "LC_ALL", "TZ", "CI", "NO_COLOR", "FORCE_COLOR", "NODE_ENV"]);
@@ -201,14 +212,28 @@ interface RunGraphSources {
 }
 function graphSources(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: TestRun): RunGraphSources {
   const ids = new Set([target.id, ...target.subjectChunks, ...target.unitTargets]);
+  const providers = new Set<string>();
   for (const chunk of snapshot.chunks) if (chunk.file === run.testTdd) ids.add(chunk.id);
   const queue = [...ids];
+  const add = (id: string, provider = false): void => {
+    const fresh = !ids.has(id), expanded = provider && !providers.has(id);
+    ids.add(id); if (provider) providers.add(id); if (fresh || expanded) queue.push(id);
+  };
   for (let index = 0; index < queue.length; index += 1) {
     const id = queue[index]!;
+    const current = snapshot.chunks.find(chunk => chunk.id === id);
+    if (current?.containingChunk !== undefined && current.containingChunk !== null) add(current.containingChunk);
+    if (current?.layer === "tdd" || current?.layer === "fsd" && providers.has(id))
+      for (const chunk of snapshot.chunks) if (chunk.file === current.file) add(chunk.id, providers.has(id));
     for (const edge of snapshot.edges) {
-      const next = edge.dst === id && edge.rel !== "depends_on" ? edge.src : edge.src === id && edge.rel === "depends_on" ? edge.dst : null;
-      if (next !== null && !ids.has(next)) { ids.add(next); queue.push(next); }
+      const next = edge.dst === id && edge.rel !== "depends_on" ? edge.src : edge.src === id &&
+        (edge.rel === "depends_on" || providers.has(id) && (edge.rel === "decomposes" || edge.rel === "details")) ? edge.dst : null;
+      if (next !== null) add(next, edge.src === id && (edge.rel === "depends_on" || providers.has(id)));
     }
+    for (const entry of snapshot.interfaceExports) if (entry.boundary === id) for (const next of [entry.definition, entry.implementation]) {
+      add(next, true);
+    }
+    for (const entry of snapshot.dependencyUses) if (entry.consumer === id) add(entry.provider, true);
   }
   const chunks = snapshot.chunks.filter((chunk) => ids.has(chunk.id)).sort((a, b) => a.id.localeCompare(b.id));
   const files = new Set(chunks.map((chunk) => chunk.file));
@@ -216,18 +241,84 @@ function graphSources(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: T
       content: chunk.content, source: chunk.source })),
     edges: snapshot.edges.filter((edge) => ids.has(edge.src) && ids.has(edge.dst)).sort((a, b) => canonical(a).localeCompare(canonical(b))),
     artifacts: snapshot.artifacts.filter((binding) => files.has(binding.tdd)).sort((a, b) => a.target.localeCompare(b.target)),
-    exports: snapshot.interfaceExports.filter((item) => ids.has(item.boundary) || ids.has(item.definition) || ids.has(item.implementation)),
-    uses: snapshot.dependencyUses.filter((item) => ids.has(item.consumer) || ids.has(item.provider)) };
+    exports: snapshot.interfaceExports.filter((item) => ids.has(item.boundary) || ids.has(item.definition) || ids.has(item.implementation)).sort((a, b) => canonical(a).localeCompare(canonical(b))),
+    uses: snapshot.dependencyUses.filter((item) => ids.has(item.consumer) || ids.has(item.provider)).sort((a, b) => canonical(a).localeCompare(canonical(b))) };
+}
+/** Exact historical closure; it is accepted only after complete-material coverage is checked. */
+function historicalGraphSources(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: TestRun): RunGraphSources {
+  const ids = new Set([target.id, ...target.subjectChunks, ...target.unitTargets]);
+  for (const chunk of snapshot.chunks) if (chunk.file === run.testTdd) ids.add(chunk.id);
+  const queue = [...ids];
+  for (let index = 0; index < queue.length; index += 1) for (const edge of snapshot.edges) {
+    const id = queue[index]!, next = edge.dst === id && edge.rel !== "depends_on" ? edge.src
+      : edge.src === id && edge.rel === "depends_on" ? edge.dst : null;
+    if (next !== null && !ids.has(next)) { ids.add(next); queue.push(next); }
+  }
+  const chunks = snapshot.chunks.filter(chunk => ids.has(chunk.id)).sort((a, b) => a.id.localeCompare(b.id));
+  const files = new Set(chunks.map(chunk => chunk.file));
+  return { chunks: chunks.map(chunk => ({ id: chunk.id, file: chunk.file, role: chunk.role, layer: chunk.layer, content: chunk.content, source: chunk.source })),
+    edges: snapshot.edges.filter(edge => ids.has(edge.src) && ids.has(edge.dst)).sort((a, b) => canonical(a).localeCompare(canonical(b))),
+    artifacts: snapshot.artifacts.filter(binding => files.has(binding.tdd)).sort((a, b) => a.target.localeCompare(b.target)),
+    exports: snapshot.interfaceExports.filter(item => ids.has(item.boundary) || ids.has(item.definition) || ids.has(item.implementation)),
+    uses: snapshot.dependencyUses.filter(item => ids.has(item.consumer) || ids.has(item.provider)) };
+}
+function completeHistoricalClosure(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: TestRun): boolean {
+  const old = historicalGraphSources(snapshot, target, run);
+  return same({ ...old, exports: [...old.exports].sort((a, b) => canonical(a).localeCompare(canonical(b))),
+    uses: [...old.uses].sort((a, b) => canonical(a).localeCompare(canonical(b))) }, graphSources(snapshot, target, run));
+}
+/** Compare complete business inputs; only source version labels are administrative. */
+function materialFingerprints(snapshot: Specs.Snapshot, plan: Plan): Map<string, string> {
+  const fingerprints = new Map<string, string>();
+  for (const run of plan.runs) {
+    const target = plan.targets.find(entry => entry.id === run.target)!;
+    fingerprints.set(run.id, runMaterial(snapshot, run, target, plan.after.find(entry => entry.run === run.id)!.prerequisites,
+      plan.sources, fingerprints));
+  }
+  return fingerprints;
+}
+function runMaterial(snapshot: Specs.Snapshot, run: TestRun, target: Specs.TestTarget, prerequisites: string[],
+  sources: ExecutionSources, fingerprints: ReadonlyMap<string, string>): string {
+    const closure = graphSources(snapshot, target, run), ids = new Set(closure.chunks.map(chunk => chunk.id));
+    const paths = new Set(closure.artifacts.map(binding => binding.target));
+    const { after: _explicit, ...identity } = run;
+    const chunks = closure.chunks.map(chunk => ({ ...chunk, source: {
+      file: chunk.source.file, chunk: chunk.source.chunk, sha256: chunk.source.sha256,
+    }, title: snapshot.chunks.find(item => item.id === chunk.id)!.title,
+      containingChunk: snapshot.chunks.find(item => item.id === chunk.id)!.containingChunk }));
+    return sha(canonical({ policy: POLICY, profile: snapshot.profile, run: identity, target,
+      graph: { ...closure, chunks, coverage: snapshot.testCoverage.filter(coverage => ids.has(coverage.test) ||
+        coverage.subjects.some(subject => ids.has(subject))).sort((a, b) => a.test.localeCompare(b.test)) },
+      artifacts: sources.artifacts.filter(entry => paths.has(entry.path)).sort((a, b) => a.path.localeCompare(b.path)),
+      configurationFingerprint: sources.configurationFingerprint,
+      prerequisites: prerequisites.map(id => ({ id, fingerprint: fingerprints.get(id) })) }));
+}
+function automaticPrerequisites(snapshot: Specs.Snapshot, targets: Specs.TestTarget[], target: Specs.TestTarget): string[] {
+  const childIds = new Set([...target.childTests, ...target.unitTargets]);
+  const ownerChunks = new Set(snapshot.chunks.filter(chunk => chunk.file === target.ownerFile).map(chunk => chunk.id));
+  const refinementFiles = new Set(target.testTdds), childModuleFiles = new Set<string>();
+  if (target.kind === "module") for (const edge of snapshot.edges) {
+    if (!ownerChunks.has(edge.src)) continue;
+    const destination = snapshot.chunks.find(chunk => chunk.id === edge.dst); if (destination === undefined) continue;
+    if (edge.rel === "details") refinementFiles.add(destination.file);
+    if (edge.rel === "decomposes") childModuleFiles.add(destination.file);
+  }
+  return sorted(targets.filter(candidate => candidate.id !== target.id && (childIds.has(candidate.id) ||
+    candidate.subjectChunks.some(id => childIds.has(id)) || candidate.kind === "unit" && refinementFiles.has(candidate.ownerFile) ||
+    target.kind === "module" && candidate.kind === "module" && childModuleFiles.has(candidate.ownerFile)))
+    .flatMap(candidate => candidate.requiredRuns.map(item => item.id)));
 }
 function sourceIdentity(source: Registry.SourceEntry): string {
   return canonical([source.kind, source.id, source.view, source.projection, source.version]);
 }
-function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan): Protocol.Result<RunManifest[]> {
+function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan, legacy = false): Protocol.Result<RunManifest[]> {
   const manifests = new Map<string, Registry.Manifest>();
+  const materials = legacy ? new Map<string, string>() : materialFingerprints(snapshot, plan);
   for (const run of plan.runs) {
     const target = plan.targets.find((entry) => entry.id === run.target);
     if (target === undefined) return fail("SOURCE_INVALID", `Run ${run.id} has no exact TEST target`);
-    const closure = graphSources(snapshot, target, run); const sources = new Map<string, Registry.SourceEntry>();
+    const closure = legacy ? historicalGraphSources(snapshot, target, run) : graphSources(snapshot, target, run);
+    const sources = new Map<string, Registry.SourceEntry>();
     const add = (source: Registry.SourceEntry): Protocol.Result<null> => {
       const identity = sourceIdentity(source); const old = sources.get(identity);
       if (old !== undefined && !same(old, source)) return fail("SOURCE_INVALID", `Conflicting actual acceptance source ${source.id}`);
@@ -259,7 +350,8 @@ function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan): Protocol.Resul
       scoped("command", `acceptance-command:${run.id}`, sha(canonical(run.command))),
       scoped("graph", `acceptance-closure:${run.id}`, sha(canonical(graph))),
       scoped("configuration", "acceptance-configuration", plan.sources.configurationFingerprint),
-      scoped("configuration", "acceptance-default-command", sha(canonical(plan.sources.defaultCommand))),
+      ...(legacy ? [scoped("configuration", "acceptance-default-command", sha(canonical(plan.sources.defaultCommand)))]
+        : [scoped("command", `acceptance-material:${run.id}`, materials.get(run.id)!)]),
       scoped("policy", "acceptance-policy", sha(POLICY))]) {
       const added = add(source); if (!added.ok) return added;
     }
@@ -269,26 +361,26 @@ function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan): Protocol.Resul
   return success(sorted(manifests.keys()).map((runId) => ({ runId, manifest: manifests.get(runId)! })));
 }
 function substantivePlan(plan: Plan): unknown {
+  const { defaultCommand: _default, ...sources } = plan.sources;
   return { version: plan.version, targets: plan.targets, runs: plan.runs, after: plan.after,
-    runFingerprints: plan.runFingerprints, sources: plan.sources };
+    runFingerprints: plan.runFingerprints, sources };
 }
 
-function bindPlanDefaultCommand(plan: Plan, snapshot: Specs.Snapshot, command: string): Plan {
+function bindPlanDefaultCommand(plan: Plan, _snapshot: Specs.Snapshot, command: string): Plan {
   if (plan.sources.defaultCommand === command) return plan;
-  const sources = { ...plan.sources, defaultCommand: command }, fingerprints = new Map<string, string>();
+  return { ...plan, sources: { ...plan.sources, defaultCommand: command } };
+}
+function legacyFingerprints(snapshot: Specs.Snapshot, plan: Plan): Plan {
+  const fingerprints = new Map<string, string>();
   for (const run of plan.runs) {
-    const target = plan.targets.find(item => item.id === run.target)!;
-    const graph = graphSources(snapshot, target, run) as { artifacts: Specs.ArtifactBinding[] };
-    const paths = new Set(graph.artifacts.map(item => item.target));
+    const target = plan.targets.find(entry => entry.id === run.target)!, graph = historicalGraphSources(snapshot, target, run);
+    const paths = new Set(graph.artifacts.map(binding => binding.target));
     fingerprints.set(run.id, sha(canonical({ policy: POLICY, version: plan.version, run, target, graph,
-      prerequisites: plan.after.find(item => item.run === run.id)!.prerequisites.map(id => ({ id, fingerprint: fingerprints.get(id) })),
-      artifacts: sources.artifacts.filter(item => paths.has(item.path)),
-      configurationFingerprint: sources.configurationFingerprint, defaultCommand: command })));
+      prerequisites: plan.after.find(entry => entry.run === run.id)!.prerequisites.map(id => ({ id, fingerprint: fingerprints.get(id) })),
+      artifacts: plan.sources.artifacts.filter(entry => paths.has(entry.path)), configurationFingerprint: plan.sources.configurationFingerprint,
+      defaultCommand: plan.sources.defaultCommand })));
   }
-  const rebound: Plan = { ...plan, sources, reusableEvidenceIds: [],
-    runFingerprints: plan.runs.map(run => ({ runId: run.id, fingerprint: fingerprints.get(run.id)! })) };
-  rebound.fingerprint = sha(canonical(substantivePlan(rebound))); rebound.id = `ap-${rebound.fingerprint}`;
-  return rebound;
+  return { ...plan, runFingerprints: plan.runs.map(run => ({ runId: run.id, fingerprint: fingerprints.get(run.id)! })) };
 }
 function parsedPlan(value: unknown, historical = false): Protocol.Result<Plan> {
   const parsed = parse<Plan>(historical ? legacyPlanSchema : planSchema, value, "plan");
@@ -303,7 +395,9 @@ function parsedPlan(value: unknown, historical = false): Protocol.Result<Plan> {
     plan.runFingerprints.length !== plan.runs.length ||
     new Set(plan.runFingerprints.map((entry) => entry.runId)).size !== plan.runs.length ||
     plan.runs.some((run) => !plan.runFingerprints.some((entry) => entry.runId === run.id)) ||
-    sha(canonical(substantivePlan(plan))) !== plan.fingerprint || plan.id !== `ap-${plan.fingerprint}`)
+    sha(canonical(substantivePlan(plan))) !== plan.fingerprint && (!historical ||
+      sha(canonical({ version: plan.version, targets: plan.targets, runs: plan.runs, after: plan.after,
+        runFingerprints: plan.runFingerprints, sources: plan.sources })) !== plan.fingerprint) || plan.id !== `ap-${plan.fingerprint}`)
     return fail("ACCEPTANCE_PLAN_INVALID", "plan fingerprint or run identities are not canonical");
   const positions = new Map(plan.runs.map((run, index) => [run.id, index]));
   const required = plan.targets.flatMap((target) => target.requiredRuns.map((run) => ({ ...run, target: target.id })));
@@ -325,7 +419,7 @@ function evidenceCheck(value: unknown): Protocol.Result<Evidence> {
   if (item.startedAt !== null && item.finishedAt !== null && item.startedAt > item.finishedAt)
     return fail("SOURCE_INVALID", "evidence end precedes its start");
   if (item.status === "passed" && (item.startedAt === null || item.finishedAt === null || item.exitCode !== 0 ||
-    item.signal !== null || item.logRef === null || item.reason !== null))
+    item.signal !== null || item.logRef === null || item.reason !== null && !item.reason.startsWith(REUSE_REASON)))
     return fail("SOURCE_INVALID", "passed evidence lacks a complete real execution");
   return success(item);
 }
@@ -533,15 +627,17 @@ function buildAcceptancePlan(input: Parameters<typeof planAcceptance>[0], observ
       if (ready.length === 0) return fail("ACCEPTANCE_PLAN_INVALID", "acceptance prerequisites contain a cycle");
       for (const id of ready) { remaining.delete(id); ordered.push(runs.get(id)!); }
     }
-    const fingerprints = new Map<string, string>();
+    const fingerprints = new Map<string, string>(), materials = new Map<string, string>();
     for (const run of ordered) {
       const target = required.get(run.id)!.target;
       const graph = graphSources(snapshot, target, run) as { artifacts: Specs.ArtifactBinding[] };
       const artifactPaths = new Set(graph.artifacts.map((entry) => entry.target));
+      const material = runMaterial(snapshot, run, target, prerequisites.get(run.id) ?? [], sources, materials);
+      materials.set(run.id, material);
       fingerprints.set(run.id, sha(canonical({ policy: POLICY, version: input.version, run, target, graph,
         prerequisites: (prerequisites.get(run.id) ?? []).map((id) => ({ id, fingerprint: fingerprints.get(id) })),
         artifacts: sources.artifacts.filter((entry) => artifactPaths.has(entry.path)),
-        configurationFingerprint: sources.configurationFingerprint, defaultCommand: sources.defaultCommand })));
+        configurationFingerprint: sources.configurationFingerprint, materialFingerprint: material })));
     }
     const reusableEvidenceIds = ordered.flatMap((run) => {
       const evidence = existing.data.get(run.id);
@@ -631,36 +727,273 @@ async function readStoredPlan(project: Protocol.ProjectContext, version: string)
   return success({ value: { schema: "ait-acceptance-plan/1", version, command: value.command as string | null, plan: plan.data,
     ...(publicPlan?.ok ? { publicPlan: publicPlan.data } : {}) }, before: read.data.before });
 }
-async function readRawRecords(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<RawRecords> {
+async function decodeRawRecords(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<RawRecords> {
   const ledger = await Registry.readRecords({ project, version, kind: "acceptance" }); if (!ledger.ok) return ledger;
   const evidence: Evidence[] = []; const payloads = new Map<string, LedgerPayload>();
+  const references = new Map<string, ReferencePayload>(), logVersions = new Map<string, string>();
   for (const record of [...ledger.data.records].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id))) {
     let value: unknown; try { value = strictJson(record.payload); }
     catch { return fail("SOURCE_INVALID", `Acceptance record ${record.id} has an unreadable payload`); }
-    if (!inputObject(value, ["schema", "evidence", "command", "logSha256", "executionId", "operationId"], ["schema", "evidence", "logSha256"]) ||
+    if (value !== null && typeof value === "object" && (value as { schema?: unknown }).schema === "acceptance-reference/1") {
+      const pointer = z.object({ version: z.string().regex(VERSION), recordId: idSchema, payloadHash: hashSchema }).strict();
+      const checked = parse<ReferencePayload>(z.object({ schema: z.literal("acceptance-reference/1"), source: pointer, original: pointer,
+        runId: textSchema, target: textSchema, sourceFingerprint: hashSchema, materialFingerprint: hashSchema, logSha256: hashSchema }).strict(), value, "acceptance reference");
+      if (!checked.ok) return fail("SOURCE_INVALID", `Acceptance reference ${record.id} has an invalid payload`);
+      references.set(record.id, checked.data); continue;
+    }
+    if (!inputObject(value, ["schema", "evidence", "command", "logSha256", "materialFingerprint", "executionId", "operationId"], ["schema", "evidence", "logSha256"]) ||
       value.schema !== "ait-acceptance-result/1" || value.logSha256 !== null && (typeof value.logSha256 !== "string" || !HASH.test(value.logSha256)))
       return fail("SOURCE_INVALID", `Acceptance record ${record.id} has an invalid result payload`);
     const checked = evidenceCheck(value.evidence); if (!checked.ok || checked.data.id !== record.id)
       return fail("SOURCE_INVALID", `Acceptance record ${record.id} has inconsistent identity`);
+    if (checked.data.status === "passed" && checked.data.reason !== null || value.materialFingerprint !== undefined &&
+        (typeof value.materialFingerprint !== "string" || !HASH.test(value.materialFingerprint)))
+      return fail("SOURCE_INVALID", `Acceptance record ${record.id} has invalid execution material`);
     let command: Command | undefined;
     if (value.command !== undefined) { const parsed = normalizeCommand(value.command as Command, project); if (!parsed.ok) return parsed; command = parsed.data; }
     const payload: LedgerPayload = { schema: "ait-acceptance-result/1", evidence: checked.data,
-      logSha256: value.logSha256 as string | null, ...(command === undefined ? {} : { command }) };
+      logSha256: value.logSha256 as string | null, ...(command === undefined ? {} : { command }),
+      ...(value.materialFingerprint === undefined ? {} : { materialFingerprint: value.materialFingerprint as string }) };
     payloads.set(record.id, payload);
+    logVersions.set(record.id, version);
     const legacy = value.evidence as Evidence & { attempt?: number };
     const item = { ...checked.data, ...(legacy.attempt === undefined ? {} : { attempt: legacy.attempt }) };
     evidence.push(ledger.data.activeIds.includes(record.id) ? item : { ...item, status: "stale", reason: "Evidence was invalidated by a recorded domain decision" });
   }
   const latest = latestEvidence(evidence); if (!latest.ok) return latest;
-  return success({ evidence, ledger: ledger.data, payloads });
+  return success({ evidence, ledger: ledger.data, payloads, references, inherited: [], logVersions });
+}
+function referenceObservation(): ReferenceObservation { return { ledgers: new Map(), finals: new Map(), resolved: new Map(),
+  materials: new Map(), materialVisiting: new Set(), scopes: new Map() }; }
+async function observedRaw(project: Protocol.ProjectContext, version: string, observation: ReferenceObservation): Protocol.AsyncResult<RawRecords> {
+  const existing = observation.ledgers.get(version); if (existing !== undefined) return success(existing);
+  const read = await decodeRawRecords(project, version); if (read.ok) observation.ledgers.set(version, read.data); return read;
+}
+async function observedFinal(project: Protocol.ProjectContext, version: string, observation: ReferenceObservation): ReturnType<typeof readFinalAcceptanceSources> {
+  const existing = observation.finals.get(version); if (existing !== undefined) return existing;
+  const read = await readFinalAcceptanceSources({ project, version }); observation.finals.set(version, read); return read;
+}
+function sameExecution(left: Evidence, right: Evidence): boolean {
+  const { sourceFingerprint: _leftSource, reason: _leftReason, ...a } = left;
+  const { sourceFingerprint: _rightSource, reason: _rightReason, ...b } = right;
+  return same(a, b);
+}
+function latestPhysical(raw: RawRecords, runId: string): Registry.Record<Protocol.VersionId> | undefined {
+  return [...raw.ledger.records].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id))
+    .filter(record => (raw.payloads.get(record.id)?.evidence.runId ?? raw.references.get(record.id)?.runId) === runId).at(-1);
+}
+function referenceProjection(reference: Registry.Record<Protocol.VersionId>, payload: ReferencePayload, original: LedgerPayload,
+  active = true): Evidence {
+  return { ...original.evidence, sourceFingerprint: payload.sourceFingerprint,
+    ...(active ? { reason: `${REUSE_REASON}${payload.source.version} (${reference.id})` }
+      : { status: "stale" as const, reason: "The baseline reuse reference was invalidated" }) };
+}
+/** Old results are reconstructed from committed business sources, never a local plan file. */
+async function originalMaterial(project: Protocol.ProjectContext, result: ResolvedResult,
+  observation: ReferenceObservation): Protocol.AsyncResult<string | null> {
+  const record = result.original, payload = result.payload, actual = payload.evidence;
+  const key = canonical([record.version, record.id]);
+  if (observation.materials.has(key)) return success(observation.materials.get(key)!);
+  if (observation.materialVisiting.has(key)) return fail("SOURCE_INVALID", "Acceptance prerequisite materials contain a cycle");
+  if (payload.materialFingerprint !== undefined) {
+    const materialSources = record.manifest.sources.filter(source => source.kind === "command" && source.id === `acceptance-material:${actual.runId}`);
+    if (payload.command === undefined || materialSources.length !== 1 || materialSources[0]!.state !== "loaded" || materialSources[0]!.sha256 !== payload.materialFingerprint ||
+        record.manifest.policyVersion !== POLICY ||
+        !record.manifest.sources.some(source => source.kind === "command" && source.id === `acceptance-command:${actual.runId}` &&
+          source.state === "loaded" && source.sha256 === sha(canonical(payload.command))) ||
+        !record.manifest.sources.some(source => source.kind === "command" && source.id === `acceptance-run:${actual.runId}` &&
+          source.state === "loaded" && source.sha256 === actual.sourceFingerprint))
+      return fail("SOURCE_INVALID", "Acceptance execution material differs from its manifest");
+    observation.materials.set(key, payload.materialFingerprint); return success(payload.materialFingerprint);
+  }
+  observation.materialVisiting.add(key);
+  try {
+    const historical = await observedFinal(project, record.version, observation);
+    if (!historical.ok) return historical.code === "SOURCE_MISSING" || historical.code === "PHASE_NOT_OPEN" ? success(null) : historical;
+    if (!historical.data.acceptance.passed || payload.command === undefined || actual.status !== "passed") return success(null);
+    const latest = latestEvidence(historical.data.acceptance.evidence); if (!latest.ok) return latest;
+    const final = latest.data.get(actual.runId);
+    if (final === undefined || !sameExecution(final, actual)) return success(null);
+    const snapshot = historical.data.snapshot.semantic;
+    let scope = observation.scopes.get(record.version);
+    if (scope === undefined) { const read = scopeOf(snapshot); if (!read.ok) return read; scope = read.data; observation.scopes.set(record.version, scope); }
+    const target = scope.targets.find(entry => entry.id === actual.target), spec = target?.requiredRuns.find(entry => entry.id === actual.runId);
+    if (target === undefined || spec === undefined || scope.pending.some(entry => entry.severity === "block")) return success(null);
+    const run: TestRun = { id: actual.runId, target: actual.target, testTdd: spec.testTdd, scenario: spec.scenario,
+      command: payload.command, after: [] };
+    const closure = graphSources(snapshot, target, run), manifest = record.manifest;
+    const source = (kind: Registry.SourceEntry["kind"], id: string): Registry.SourceEntry | null => {
+      const selected = manifest.sources.filter(entry => entry.kind === kind && entry.id === id && entry.view === "current");
+      return selected.length === 1 && selected[0]!.state === "loaded" ? selected[0]! : null;
+    };
+    const config = source("configuration", "acceptance-configuration"), command = source("command", `acceptance-command:${run.id}`);
+    if (manifest.policyVersion !== POLICY || source("policy", "acceptance-policy")?.sha256 !== sha(POLICY) || config?.sha256 === null ||
+        config === null || command?.sha256 !== sha(canonical(run.command)) ||
+        source("command", `acceptance-run:${run.id}`)?.sha256 !== actual.sourceFingerprint) return success(null);
+    for (const chunk of closure.chunks) {
+      const found = manifest.sources.filter(entry => entry.kind === "chunk" && entry.id === chunk.id && entry.view === "current" &&
+        entry.projection === "content" && same(entry.version, chunk.source.version));
+      if (found.length !== 1 || found[0]!.state !== "loaded" || found[0]!.sha256 !== chunk.source.sha256) return success(null);
+    }
+    const artifacts: ExecutionSources["artifacts"] = [];
+    for (const binding of closure.artifacts) {
+      const entry = source("artifact", binding.target); if (entry?.sha256 === null || entry === null) return success(null);
+      artifacts.push({ path: binding.target, sha256: entry.sha256 });
+    }
+    const automatic = automaticPrerequisites(snapshot, scope.targets, target);
+    const recorded = sorted(manifest.sources.filter(entry => entry.kind === "command" && entry.id.startsWith("acceptance-run:") &&
+      entry.id !== `acceptance-run:${run.id}`).map(entry => entry.id.slice("acceptance-run:".length)));
+    const historicalClosure = historicalGraphSources(snapshot, target, run);
+    const graphFor = (prerequisites: string[], graph = closure) => ({ target,
+      chunks: graph.chunks.map(chunk => ({ id: chunk.id, file: chunk.file, role: chunk.role, layer: chunk.layer })),
+      edges: graph.edges, artifacts: graph.artifacts, exports: graph.exports, uses: graph.uses, prerequisites });
+    const graphHash = source("graph", `acceptance-closure:${run.id}`)?.sha256;
+    const prerequisites = [automatic, recorded].find(candidate => automatic.every(id => candidate.includes(id)) &&
+      (graphHash === sha(canonical(graphFor(candidate))) || completeHistoricalClosure(snapshot, target, run) &&
+        graphHash === sha(canonical(graphFor(candidate, historicalClosure)))));
+    if (prerequisites === undefined) return success(null);
+    const originalRaw = await observedRaw(project, record.version, observation); if (!originalRaw.ok) return originalRaw;
+    if (latestPhysical(originalRaw.data, actual.runId)?.id !== record.id ||
+        !originalRaw.data.ledger.activeIds.includes(record.id) && !tddReopenOnlyIds(originalRaw.data.ledger).has(record.id)) return success(null);
+    const materials = new Map<string, string>();
+    for (const id of prerequisites) {
+      const chosen = latest.data.get(id), physical = latestPhysical(originalRaw.data, id);
+      if (chosen?.status !== "passed" || physical === undefined) return success(null);
+      const resolved = await resolveResult(project, record.version, physical.id, observation); if (!resolved.ok) return resolved;
+      if (!sameExecution(chosen, resolved.data.payload.evidence)) return success(null);
+      const material = await originalMaterial(project, resolved.data, observation); if (!material.ok) return material;
+      if (material.data === null) return success(null); materials.set(id, material.data);
+    }
+    const material = runMaterial(snapshot, run, target, prerequisites,
+      { configurationFingerprint: config.sha256, defaultCommand: null, artifacts }, materials);
+    observation.materials.set(key, material); return success(material);
+  } finally { observation.materialVisiting.delete(key); }
+}
+async function resolveResult(project: Protocol.ProjectContext, version: string, recordId: string, observation: ReferenceObservation,
+  visiting = new Set<string>()): Protocol.AsyncResult<ResolvedResult> {
+  const key = canonical([version, recordId]);
+  if (visiting.has(key)) return fail("SOURCE_INVALID", "Acceptance reference chain contains a cycle");
+  const known = observation.resolved.get(key); if (known !== undefined) return success(known);
+  visiting.add(key);
+  try {
+    const raw = await observedRaw(project, version, observation); if (!raw.ok) return raw;
+    const record = raw.data.ledger.records.find(entry => entry.id === recordId);
+    if (record === undefined) return fail("SOURCE_MISSING", "Acceptance reference record is absent");
+    const payload = raw.data.payloads.get(recordId);
+    if (payload !== undefined) { const resolved = { original: record, payload }; observation.resolved.set(key, resolved); return success(resolved); }
+    const reference = raw.data.references.get(recordId);
+    if (reference === undefined) return fail("SOURCE_INVALID", "Acceptance reference has no decoded payload");
+    const header = await readVersionHeader({ project, version }); if (!header.ok) return header;
+    if (header.data.basedOn !== reference.source.version) return fail("SOURCE_INVALID", "Acceptance reference does not follow its direct basedOn version");
+    const source = await observedFinal(project, reference.source.version, observation); if (!source.ok) return source;
+    if (!source.data.acceptance.passed || source.data.acceptance.issues.some(entry => entry.severity === "block"))
+      return fail("SOURCE_INVALID", "Acceptance reference baseline has no final passed outcome");
+    const parent = await observedRaw(project, reference.source.version, observation); if (!parent.ok) return parent;
+    const sourceRecord = latestPhysical(parent.data, reference.runId);
+    if (sourceRecord === undefined || sourceRecord.id !== reference.source.recordId || sourceRecord.payloadHash !== reference.source.payloadHash ||
+        !parent.data.ledger.activeIds.includes(sourceRecord.id) && !tddReopenOnlyIds(parent.data.ledger).has(sourceRecord.id))
+      return fail("SOURCE_INVALID", "Acceptance reference does not identify the baseline's current final result");
+    const resolved = await resolveResult(project, reference.source.version, sourceRecord.id, observation, visiting); if (!resolved.ok) return resolved;
+    const original = resolved.data, actual = original.payload.evidence;
+    const final = latestEvidence(source.data.acceptance.evidence); if (!final.ok) return final;
+    const chosen = final.data.get(reference.runId), parentReference = parent.data.references.get(sourceRecord.id);
+    if (actual.status !== "passed" || actual.target !== reference.target || actual.runId !== reference.runId || chosen === undefined ||
+        chosen.status !== "passed" || !sameExecution(actual, chosen) || chosen.sourceFingerprint !==
+          (parentReference?.sourceFingerprint ?? actual.sourceFingerprint) &&
+          (parentReference !== undefined || !tddReopenOnlyIds(parent.data.ledger).has(sourceRecord.id)) || reference.original.version !== original.original.version ||
+        reference.original.recordId !== original.original.id || reference.original.payloadHash !== original.original.payloadHash ||
+        reference.logSha256 !== original.payload.logSha256 ||
+        parentReference !== undefined && parentReference.materialFingerprint !== reference.materialFingerprint)
+      return fail("SOURCE_INVALID", "Acceptance reference differs from the actual final execution");
+    const material = await originalMaterial(project, original, observation); if (!material.ok) return material;
+    if (material.data === null || material.data !== reference.materialFingerprint ||
+        !record.manifest.sources.some(entry => entry.kind === "command" && entry.id === `acceptance-run:${reference.runId}` &&
+          entry.state === "loaded" && entry.sha256 === reference.sourceFingerprint) ||
+        !record.manifest.sources.some(entry => entry.kind === "command" && entry.id === `acceptance-material:${reference.runId}` &&
+          entry.state === "loaded" && entry.sha256 === reference.materialFingerprint))
+      return fail("SOURCE_INVALID", "Acceptance reference lacks its complete source comparison");
+    observation.resolved.set(key, original); return success(original);
+  } finally { visiting.delete(key); }
+}
+async function readRawRecords(project: Protocol.ProjectContext, version: string, observation = referenceObservation()): Protocol.AsyncResult<RawRecords> {
+  const read = await observedRaw(project, version, observation); if (!read.ok) return read;
+  const raw: RawRecords = { ...read.data, evidence: [...read.data.evidence], payloads: new Map(read.data.payloads),
+    logVersions: new Map(read.data.logVersions), inherited: [] };
+  const ownRuns = new Set(raw.evidence.map(item => item.runId));
+  const chosen = new Map<string, Registry.Record<Protocol.VersionId>>();
+  for (const record of [...raw.ledger.records].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id))) {
+    const reference = raw.references.get(record.id);
+    if (reference !== undefined && !ownRuns.has(reference.runId)) chosen.set(reference.runId, record);
+  }
+  for (const record of chosen.values()) {
+    const reference = raw.references.get(record.id)!;
+    const resolved = await resolveResult(project, version, record.id, observation); if (!resolved.ok) return resolved;
+    const evidence = referenceProjection(record, reference, resolved.data.payload, raw.ledger.activeIds.includes(record.id));
+    raw.evidence.push(evidence); raw.payloads.set(evidence.id, resolved.data.payload);
+    raw.logVersions.set(evidence.id, resolved.data.original.version);
+    raw.inherited.push({ evidence, reference: record, original: resolved.data.original });
+  }
+  return success(raw);
+}
+async function proposeBaselineReferences(project: Protocol.ProjectContext, snapshot: Specs.Snapshot, plan: Plan,
+  raw: Pick<RawRecords, "evidence" | "ledger">): Protocol.AsyncResult<{ append: Registry.Record<Protocol.VersionId>[]; inherited: NonNullable<Records["inherited"]> }> {
+  const append: Registry.Record<Protocol.VersionId>[] = [], inherited: NonNullable<Records["inherited"]> = [];
+  if (plan.issues.some(entry => entry.severity === "block") || plan.runs.every(run => raw.evidence.some(entry => entry.runId === run.id)))
+    return success({ append, inherited });
+  const header = await readVersionHeader({ project, version: plan.version }); if (!header.ok) return header;
+  if (header.data.basedOn === null) return success({ append, inherited });
+  const observation = referenceObservation(), sourceVersion = header.data.basedOn;
+  const final = await observedFinal(project, sourceVersion, observation);
+  if (!final.ok) return ["SOURCE_MISSING", "PHASE_NOT_OPEN", "VERSION_NOT_FOUND"].includes(final.code)
+    ? success({ append, inherited }) : final;
+  if (!final.data.acceptance.passed || final.data.acceptance.issues.some(entry => entry.severity === "block")) return success({ append, inherited });
+  const source = await observedRaw(project, sourceVersion, observation); if (!source.ok) return source;
+  const chosen = latestEvidence(final.data.acceptance.evidence); if (!chosen.ok) return chosen;
+  const materials = materialFingerprints(snapshot, plan), manifests = buildRunManifests(snapshot, plan); if (!manifests.ok) return manifests;
+  for (const run of plan.runs) {
+    // Any present result in this round remains authoritative, including failed/not-run/stale.
+    if (raw.evidence.some(entry => entry.runId === run.id)) continue;
+    const selected = chosen.data.get(run.id), physical = latestPhysical(source.data, run.id);
+    if (selected?.status !== "passed" || selected.target !== run.target || physical === undefined ||
+        !source.data.ledger.activeIds.includes(physical.id) && !tddReopenOnlyIds(source.data.ledger).has(physical.id)) continue;
+    const resolved = await resolveResult(project, sourceVersion, physical.id, observation); if (!resolved.ok) return resolved;
+    const result = resolved.data, actual = result.payload.evidence, parentReference = source.data.references.get(physical.id);
+    if (actual.status !== "passed" || !sameExecution(selected, actual) || selected.sourceFingerprint !==
+        (parentReference?.sourceFingerprint ?? actual.sourceFingerprint) &&
+        (parentReference !== undefined || !tddReopenOnlyIds(source.data.ledger).has(physical.id))) continue;
+    const material = await originalMaterial(project, result, observation); if (!material.ok) return material;
+    if (material.data === null || material.data !== materials.get(run.id) || result.payload.logSha256 === null) continue;
+    const logs = await readEvidenceLogs(project, result.original.version, [actual], new Map([[actual.id, result.payload]])); if (!logs.ok) return logs;
+    if (logs.data.evidence[0]?.status !== "passed") continue;
+    const payload: ReferencePayload = { schema: "acceptance-reference/1",
+      source: { version: sourceVersion, recordId: physical.id, payloadHash: physical.payloadHash },
+      original: { version: result.original.version, recordId: result.original.id, payloadHash: result.original.payloadHash },
+      runId: run.id, target: run.target, sourceFingerprint: plan.runFingerprints.find(entry => entry.runId === run.id)!.fingerprint,
+      materialFingerprint: material.data, logSha256: result.payload.logSha256 };
+    const content = bytes(payload), reference: Registry.Record<Protocol.VersionId> = {
+      id: `aref-${sha(canonical({ version: plan.version, payload })).slice(0, 48)}`, kind: "acceptance", schema: "acceptance/1",
+      version: plan.version, recordedAt: new Date().toISOString(), payload: content, payloadHash: sha(content),
+      manifest: manifests.data.find(entry => entry.runId === run.id)!.manifest,
+    };
+    append.push(reference); inherited.push({ reference, original: result.original, evidence: referenceProjection(reference, payload, result.payload) });
+  }
+  append.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return success({ append, inherited });
 }
 function configurationProjection(configuration: Config.Snapshot): unknown {
   const effective = Object.fromEntries(Object.entries(configuration.effective).filter(([key]) => !["acceptance_command", "acceptanceCommand"].includes(key)));
   return { profile: configuration.profile, effective, strictCore: configuration.strictCore, policy: configuration.configuredPolicy };
 }
-async function collectSources(project: Protocol.ProjectContext, snapshot: Specs.Snapshot, configuration: Config.Snapshot): Protocol.AsyncResult<ExecutionSources> {
+async function collectSources(project: Protocol.ProjectContext, snapshot: Specs.Snapshot, configuration: Config.Snapshot,
+  generation?: Generation.Records): Protocol.AsyncResult<ExecutionSources> {
   const artifacts: ExecutionSources["artifacts"] = [];
   for (const binding of [...snapshot.artifacts].sort((a, b) => a.target.localeCompare(b.target))) {
+    if (generation?.check.passed) {
+      const hashes = new Set([...generation.receipts.filter((entry): entry is Generation.WrittenReceipt => entry.active &&
+        entry.artifactAction === "write" && entry.target === binding.target && entry.tdd === binding.tdd).map(entry => entry.artifactSha256),
+      ...generation.reuses.filter(entry => entry.active && entry.target === binding.target && entry.tdd === binding.tdd).map(entry => entry.artifactSha256)]);
+      if (hashes.size === 1) { artifacts.push({ path: binding.target, sha256: [...hashes][0]! }); continue; }
+    }
     const artifact = await Generation.inspectArtifact({ project, target: binding.target }); if (!artifact.ok) return artifact;
     if (artifact.data.state === "unreadable") return fail("READ_FAILED", artifact.data.issue.message, [artifact.data.issue]);
     if (artifact.data.state === "absent") return fail("SOURCE_MISSING", `Acceptance artifact is absent: ${binding.target}`);
@@ -687,7 +1020,8 @@ function planFromObservation(snapshot: Specs.Snapshot, generation: Generation.Re
   saved: Plan, sources: ExecutionSources): Protocol.Result<Plan> {
   return buildAcceptancePlan({ version: saved.version, snapshot, affected: [], generation, existing: evidence, configuredRuns: saved.runs, sources }, true);
 }
-async function readEvidenceLogs(project: Protocol.ProjectContext, version: string, evidence: Evidence[], payloads: ReadonlyMap<string, LedgerPayload>): Protocol.AsyncResult<ObservedLogs> {
+async function readEvidenceLogs(project: Protocol.ProjectContext, version: string, evidence: Evidence[], payloads: ReadonlyMap<string, LedgerPayload>,
+  owners?: ReadonlyMap<string, string>): Protocol.AsyncResult<ObservedLogs> {
   const copied = evidence.map((item) => ({ ...item })); const issues: Protocol.Issue[] = [];
   for (const item of copied) {
     const payload = payloads.get(item.id); if (payload === undefined) return fail("SOURCE_INVALID", "Acceptance evidence has no result payload");
@@ -695,7 +1029,7 @@ async function readEvidenceLogs(project: Protocol.ProjectContext, version: strin
     if (!path.isAbsolute(item.logRef)) return fail("SOURCE_INVALID", "Acceptance evidence log must have an absolute owner path");
     const relative = path.relative(project.cwd, item.logRef).replace(/\\/g, "/");
     const normalized = normalizePath({ scope: { root: project.cwd }, path: relative }); if (!normalized.ok) return normalized;
-    if (!normalized.data.relative.startsWith(basePath(version) + "/logs/")) return fail("SOURCE_INVALID", "Acceptance evidence log is outside its owner location");
+    if (!normalized.data.relative.startsWith(basePath(owners?.get(item.id) ?? version) + "/logs/")) return fail("SOURCE_INVALID", "Acceptance evidence log is outside its owner location");
     const log = await readBytes({ scope: { root: project.cwd }, path: normalized.data.relative }); if (!log.ok) return log;
     if (log.data.state === "unreadable") return fail("READ_FAILED", log.data.issue.message, [log.data.issue]);
     if (log.data.state !== "loaded" || log.data.sha256 !== payload.logSha256) {
@@ -766,23 +1100,29 @@ async function migrationReopenLogs(snapshot: Specs.Snapshot, generation: Generat
   if (lineage.size === 0) return success(logs);
   const manifests = buildRunManifests(snapshot, current); if (!manifests.ok) return manifests;
   const expected = new Map(manifests.data.map(item => [item.runId, item.manifest]));
+  const legacy = legacyFingerprints(snapshot, current), legacyManifests = buildRunManifests(snapshot, legacy, true); if (!legacyManifests.ok) return legacyManifests;
+  const legacyExpected = new Map(legacyManifests.data.map(item => [item.runId, item.manifest]));
   const records = new Map(raw.ledger.records.map(record => [record.id, record]));
   const runs = new Map(current.runs.map(run => [run.id, run]));
   const fingerprints = new Map(current.runFingerprints.map(run => [run.runId, run.fingerprint]));
   const evidence = logs.evidence.map(item => {
     if (!inactive.has(item.id) || item.reason === "The execution log is missing or changed") return item;
     const payload = raw.payloads.get(item.id)!, original = payload.evidence, record = records.get(item.id)!;
-    const run = runs.get(original.runId), manifest = expected.get(original.runId);
+    const run = runs.get(original.runId), manifest = original.sourceFingerprint === fingerprints.get(original.runId)
+      ? expected.get(original.runId) : original.sourceFingerprint === legacy.runFingerprints.find(entry => entry.runId === original.runId)?.fingerprint
+        ? legacyExpected.get(original.runId) : undefined;
     if (original.status === "stale" || run === undefined || manifest === undefined || original.target !== run.target ||
-        original.sourceFingerprint !== fingerprints.get(original.runId) || payload.command === undefined || !same(payload.command, run.command) ||
+        payload.command === undefined || !same(payload.command, run.command) ||
         !same(record.manifest, manifest)) return item;
+    if (original.sourceFingerprint !== fingerprints.get(original.runId) && !completeHistoricalClosure(snapshot,
+        current.targets.find(target => target.id === run.target)!, run)) return item;
     const observedAt = original.startedAt ?? original.finishedAt ?? record.recordedAt;
     const artifacts = manifest.sources.filter(source => source.kind === "artifact");
     if (artifacts.length === 0 || artifacts.some(source => {
       const completedAt = lineage.get(canonical([source.id, source.sha256]));
       return completedAt === undefined || completedAt > observedAt;
     })) return item;
-    return { ...item, status: original.status, reason: original.reason };
+    return { ...item, status: original.status, reason: original.reason, sourceFingerprint: fingerprints.get(original.runId)! };
   });
   return success({ ...logs, evidence });
 }
@@ -797,7 +1137,10 @@ function recordsFromObservation(snapshot: Specs.Snapshot, raw: RawRecords, curre
     return item?.status === "stale" && item.reason === "The execution log is missing or changed";
   })];
   return success({ evidence: targets === undefined ? logs.evidence : logs.evidence.filter((item) => targets.includes(item.target)),
-    ledger: raw.ledger, check: { passed: issues.every((entry) => entry.severity !== "block"), issues, fingerprint: check.data.fingerprint } });
+    ledger: raw.ledger, ...(raw.inherited.length === 0 ? {} : { inherited: raw.inherited.flatMap(entry => {
+      const evidence = logs.evidence.find(item => item.id === entry.evidence.id);
+      return evidence === undefined || targets !== undefined && !targets.includes(evidence.target) ? [] : [{ ...entry, evidence }];
+    }) }), check: { passed: issues.every((entry) => entry.severity !== "block"), issues, fingerprint: check.data.fingerprint } });
 }
 function configurationFromObservation(configuration: Config.Snapshot, scope: Specs.TestScope, stored: StoredPlan | null, current: Plan | null): Configuration {
   const plan = stored?.plan ?? null; const issues = [...scope.pending];
@@ -806,30 +1149,41 @@ function configurationFromObservation(configuration: Config.Snapshot, scope: Spe
   else if (current !== null) {
     if (current.fingerprint !== plan.fingerprint) issues.push(issue("ACCEPTANCE_PLAN_STALE", "Saved acceptance plan no longer matches its actual sources"));
     issues.push(...current.issues);
-    if (stored!.command !== configuration.acceptanceCommand) issues.push(issue("ACCEPTANCE_PLAN_STALE", "Default acceptance command changed outside the saved plan"));
   }
   return { command: configuration.acceptanceCommand, plan, scope,
     check: { passed: issues.every((entry) => entry.severity !== "block"), issues,
       fingerprint: plan?.fingerprint ?? sha(canonical({ configuration: configuration.fingerprint, scope })) } };
 }
-export async function readCurrentAcceptanceFacts(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }): Protocol.AsyncResult<CurrentAcceptanceFacts> {
+export async function readCurrentAcceptanceFacts(input: { project: Protocol.ProjectContext; version: Protocol.VersionId;
+  observed?: { snapshot: Specs.Snapshot; generation?: Generation.Records } }): Protocol.AsyncResult<CurrentAcceptanceFacts> {
   try {
-    if (!inputObject(input, ["project", "version"]) || !VERSION.test(input.version)) return fail("USAGE_ERROR", "readCurrentAcceptanceFacts input is invalid");
+    if (!inputObject(input, ["project", "version", "observed"], ["project", "version"]) || !VERSION.test(input.version) ||
+        input.observed !== undefined && !inputObject(input.observed, ["snapshot", "generation"], ["snapshot"]))
+      return fail("USAGE_ERROR", "readCurrentAcceptanceFacts input is invalid");
     const project = projectCheck(input.project); if (!project.ok) return project;
     const identity = await readActiveVersionIdentity({ project: project.data }); if (!identity.ok) return identity;
     if (identity.data.version !== input.version) return fail("PHASE_NOT_OPEN", "Current acceptance facts require the active version");
-    const snapshot = await readSpecSnapshot({ project: project.data, version: { kind: "version", id: input.version } }); if (!snapshot.ok) return snapshot;
+    const snapshot = input.observed === undefined ? await readSpecSnapshot({ project: project.data, version: { kind: "version", id: input.version } })
+      : parse<Specs.Snapshot>(SpecsSnapshotSchema, input.observed.snapshot, "observed snapshot"); if (!snapshot.ok) return snapshot;
+    const revision = hashSnapshot((({ revision: _revision, ...rest }) => rest)(snapshot.data));
+    if (!revision.ok || revision.data !== snapshot.data.revision || !same(snapshot.data.project, project.data) ||
+        snapshot.data.version.kind !== "version" || snapshot.data.version.id !== input.version)
+      return fail("SOURCE_INVALID", "Observed acceptance snapshot belongs to another project, version or content revision");
     if (snapshot.data.profile !== "spec-evolution/1") return fail("SOURCE_INVALID", "Current acceptance facts require the new-model snapshot");
-    const generation = await Generation.readGenerationRecords({ project: project.data, version: { kind: "version", id: input.version }, mode: "current" }); if (!generation.ok) return generation;
+    const generation = input.observed?.generation === undefined ? await Generation.readGenerationRecords({ project: project.data,
+      version: { kind: "version", id: input.version }, mode: "current", observed: { snapshot: snapshot.data } }) : success(input.observed.generation);
+    if (!generation.ok) return generation;
+    if (generation.data.ledger.version !== input.version || generation.data.ledger.kind !== "generation" || !same(generation.data.ledger.project, project.data))
+      return fail("SOURCE_INVALID", "Observed generation belongs to another project or version");
     const raw = await readRawRecords(project.data, input.version); if (!raw.ok) return raw;
     const stored = await readStoredPlan(project.data, input.version); if (!stored.ok) return stored;
     const configuration = await readConfiguration({ project: project.data, profile: snapshot.data.profile }); if (!configuration.ok) return configuration;
     const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
     const saved = stored.data.value?.plan ?? null;
-    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, saved), raw.data.payloads); if (!logs.ok) return logs;
+    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, saved), raw.data.payloads, raw.data.logVersions); if (!logs.ok) return logs;
     let current: Plan | null = null;
     if (saved !== null) {
-      const sources = await collectSources(project.data, snapshot.data, configuration.data); if (!sources.ok) return sources;
+      const sources = await collectSources(project.data, snapshot.data, configuration.data, generation.data); if (!sources.ok) return sources;
       const rebuilt = planFromObservation(snapshot.data, generation.data, logs.data.evidence, saved, sources.data); if (!rebuilt.ok) return rebuilt; current = rebuilt.data;
     }
     const qualified = await migrationReopenLogs(snapshot.data, generation.data, raw.data, current, logs.data); if (!qualified.ok) return qualified;
@@ -920,8 +1274,15 @@ export async function configureAcceptance(input: { project: Protocol.ProjectCont
     const value: StoredPlan = { schema: "ait-acceptance-plan/1", version: active.data.version, command: input.command, plan,
       ...(publicPlan?.ok ? { publicPlan: publicPlan.data } : {}) };
     const tracked = await configurationStateWrites(project.data, active.data.version, proposal.data.after); if (!tracked.ok) return tracked;
+    const references = plan === null ? null : await (async () => {
+      const raw = await readRawRecords(project.data, active.data.version); if (!raw.ok) return raw;
+      const proposed = await proposeBaselineReferences(project.data, snapshot.data, plan, raw.data); if (!proposed.ok) return proposed;
+      return Registry.proposeTransition({ project: project.data, existing: raw.data.ledger, append: proposed.data.append, invalidations: [] });
+    })();
+    if (references !== null && !references.ok) return references;
     const committed = await commitWriteSet({ writeSet: { scope: { root: project.data.cwd }, changes: [...proposal.data.writes.changes,
-      { path: planPath(active.data.version), before: stored.data.before, action: "write", bytes: bytes(value) }, ...tracked.data.changes] } }); if (!committed.ok) return committed;
+      { path: planPath(active.data.version), before: stored.data.before, action: "write", bytes: bytes(value) }, ...tracked.data.changes,
+      ...(references?.ok ? references.data.changes : [])] } }); if (!committed.ok) return committed;
     const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
     return success(configurationFromObservation(proposal.data.after, scope.data, value, plan));
   } catch (error) { return fail("WRITE_FAILED", `configureAcceptance: ${error instanceof Error ? error.message : String(error)}`); }
@@ -936,7 +1297,7 @@ export async function readAcceptanceRecords(input: { project: Protocol.ProjectCo
     const raw = await readRawRecords(project.data, input.version); if (!raw.ok) return raw;
     const stored = await readStoredPlan(project.data, input.version); if (!stored.ok) return stored;
     const saved = stored.data.value?.plan ?? null;
-    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, saved), raw.data.payloads); if (!logs.ok) return logs;
+    const logs = await readEvidenceLogs(project.data, input.version, evidenceForPlan(raw.data, saved), raw.data.payloads, raw.data.logVersions); if (!logs.ok) return logs;
     return recordsFromObservation(snapshot.data, raw.data, saved, logs.data, input.targets);
   } catch (error) { return caught(error, "readAcceptanceRecords"); }
 }
@@ -961,10 +1322,23 @@ export async function readAcceptanceView(input: { project: Protocol.ProjectConte
     }
     const outcome = historical!.ok ? historical!.data.acceptance : null;
     if (outcome === null) return fail("SOURCE_MISSING", "Historical acceptance result is absent");
-    const evidence: Evidence[] = [];
-    for (const value of outcome.evidence) { const checked = evidenceCheck(value); if (!checked.ok) return checked; evidence.push(checked.data); }
-    const latest = latestEvidence(evidence); if (!latest.ok) return latest;
-    const issues = [...scope.data.pending, ...outcome.issues];
+    const raw = await readRawRecords(project.data, input.version); if (!raw.ok) return raw;
+    const savedEvidence: Evidence[] = [];
+    for (const value of outcome.evidence) {
+      const checked = evidenceCheck(value); if (!checked.ok) return checked;
+      const payload = raw.data.payloads.get(checked.data.id), physical = latestPhysical(raw.data, checked.data.runId);
+      if (payload === undefined || physical === undefined || !sameExecution(checked.data, payload.evidence) ||
+          !raw.data.ledger.activeIds.includes(physical.id) && !tddReopenOnlyIds(raw.data.ledger).has(physical.id))
+        return fail("SOURCE_INVALID", "Historical acceptance differs from its actual final ledger result");
+      const reference = raw.data.references.get(physical.id);
+      if (reference !== undefined && (reference.original.recordId !== checked.data.id || reference.sourceFingerprint !== checked.data.sourceFingerprint) ||
+          reference === undefined && physical.id !== checked.data.id)
+        return fail("SOURCE_INVALID", "Historical acceptance does not select its real final record");
+      savedEvidence.push(checked.data);
+    }
+    const logs = await readEvidenceLogs(project.data, input.version, savedEvidence, raw.data.payloads, raw.data.logVersions); if (!logs.ok) return logs;
+    const evidence = logs.data.evidence, latest = latestEvidence(evidence); if (!latest.ok) return latest;
+    const issues = [...scope.data.pending, ...outcome.issues, ...logs.data.issues];
     const required = scope.data.targets.flatMap((target) => target.requiredRuns.map((run) => ({ ...run, target: target.id })));
     if (required.length === 0) issues.push(issue("ACCEPTANCE_PLAN_REQUIRED", "Historical graph has no complete required run set"));
     for (const run of required) {
@@ -979,20 +1353,42 @@ export async function readAcceptanceView(input: { project: Protocol.ProjectConte
 }
 export function proposeAcceptanceInvalidation(input: { records: Records; affected: Protocol.ChunkId[]; reason: string }): Protocol.Result<{ evidenceIds: string[]; writes: Foundation.WriteSet }> {
   try {
-    if (!inputObject(input, ["records", "affected", "reason"]) || !inputObject(input.records, ["evidence", "check", "ledger"]) ||
+    if (!inputObject(input, ["records", "affected", "reason"]) || !inputObject(input.records, ["evidence", "check", "ledger", "inherited"], ["evidence", "check", "ledger"]) ||
+      input.records.inherited !== undefined && !Array.isArray(input.records.inherited) ||
       !Array.isArray(input.affected) || new Set(input.affected).size !== input.affected.length || input.affected.some((id) => typeof id !== "string") || typeof input.reason !== "string" || input.reason.trim() === "")
       return fail("USAGE_ERROR", "proposeAcceptanceInvalidation input is invalid");
     const checked = latestEvidence(input.records.evidence); if (!checked.ok) return checked;
     const ledger = input.records.ledger;
     const validated = Registry.proposeTransition({ project: ledger.project, existing: ledger, append: [], invalidations: [] }); if (!validated.ok) return validated;
+    const physical = new Map<string, string>();
     for (const value of input.records.evidence) {
+      const inherited = input.records.inherited?.filter(entry => entry.evidence.id === value.id) ?? [];
+      if (inherited.length > 1) return fail("SOURCE_INVALID", "Inherited acceptance repeats its execution identity");
+      if (inherited.length === 1) {
+        const entry = inherited[0]!, record = ledger.records.find(item => item.id === entry.reference.id);
+        if (record === undefined || !same(record, entry.reference) || !same(entry.evidence, value) ||
+            entry.original.kind !== "acceptance" || sha(entry.original.payload) !== entry.original.payloadHash)
+          return fail("STALE_INPUT", "Inherited acceptance does not correspond to its physical reference");
+        const reference = strictJson(record.payload) as ReferencePayload, original = strictJson(entry.original.payload) as LedgerPayload;
+        const checked = evidenceCheck(original.evidence); if (!checked.ok) return checked;
+        if (reference.schema !== "acceptance-reference/1" || original.schema !== "ait-acceptance-result/1" ||
+            reference.original.version !== entry.original.version || reference.original.recordId !== entry.original.id ||
+            reference.original.payloadHash !== entry.original.payloadHash || reference.runId !== value.runId || reference.target !== value.target ||
+            checked.data.id !== value.id || !sameExecution({ ...value, status: checked.data.status }, checked.data) ||
+            value.sourceFingerprint !== reference.sourceFingerprint)
+          return fail("STALE_INPUT", "Inherited execution facts differ from their reference or original payload");
+        physical.set(value.id, record.id); continue;
+      }
       const record = ledger.records.find((entry) => entry.id === value.id); if (record === undefined) return fail("STALE_INPUT", "Records do not correspond to their ledger snapshot");
       const original = strictJson(record.payload) as LedgerPayload;
       const stored = evidenceCheck(original.evidence); if (!stored.ok) return stored;
       const item = evidenceCheck(value); if (!item.ok) return item;
-      if (!same({ ...item.data, status: stored.data.status, reason: stored.data.reason }, stored.data)) return fail("STALE_INPUT", "Evidence execution facts differ from the ledger");
+      if (!sameExecution({ ...item.data, status: stored.data.status }, stored.data) || item.data.sourceFingerprint !== stored.data.sourceFingerprint &&
+          !tddReopenOnlyIds(ledger).has(record.id)) return fail("STALE_INPUT", "Evidence execution facts differ from the ledger");
+      physical.set(value.id, record.id);
     }
-    const evidenceIds = sorted(input.records.evidence.filter((item) => input.affected.includes(item.target) && ledger.activeIds.includes(item.id)).map((item) => item.id));
+    const evidenceIds = sorted(input.records.evidence.filter(item => input.affected.includes(item.target) && ledger.activeIds.includes(physical.get(item.id)!))
+      .map(item => physical.get(item.id)!));
     const writes = Registry.proposeInvalidation({ project: ledger.project, records: ledger, ids: evidenceIds, reason: input.reason,
       invalidationId: `ai-${sha(canonical({ ledger: ledger.fingerprint, evidenceIds, reason: input.reason })).slice(0, 48)}` });
     return writes.ok ? success({ evidenceIds, writes: writes.data }) : writes;
@@ -1174,7 +1570,11 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     if (!facts.data.configuration.check.passed || plan.issues.some((entry) => entry.severity === "block"))
       return fail("ACCEPTANCE_PLAN_INVALID", "Acceptance plan has unresolved inputs", facts.data.configuration.check.issues);
     const manifests = buildRunManifests(facts.data.snapshot, plan); if (!manifests.ok) return manifests;
-    const latest = latestEvidence(facts.data.records.evidence); if (!latest.ok) return latest;
+    const references = input.purpose === "version.confirm" ? await proposeBaselineReferences(project.data, facts.data.snapshot, plan, facts.data.records)
+      : success<{ append: Registry.Record<Protocol.VersionId>[]; inherited: NonNullable<Records["inherited"]> }>({ append: [], inherited: [] });
+    if (!references.ok) return references;
+    const available = [...facts.data.records.evidence, ...references.data.inherited.map(entry => entry.evidence)];
+    const latest = latestEvidence(available); if (!latest.ok) return latest;
     const evidence: Evidence[] = []; const selected = new Set<string>();
     for (const run of plan.runs) {
       const item = latest.data.get(run.id);
@@ -1186,7 +1586,7 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     const issues: Protocol.Issue[] = []; const logs = new Map<string, ProcessLog>(); const newEvidence: Evidence[] = [];
     let budget = MAX_CAPTURE_BYTES;
     for (const run of plan.runs.filter((entry) => selected.has(entry.id))) {
-      const id = resultId([...facts.data.records.evidence, ...newEvidence]);
+      const id = resultId([...available, ...newEvidence]);
       const prerequisites = plan.after.find((entry) => entry.run === run.id)!.prerequisites;
       let item: Evidence;
       if (prerequisites.some((entry) => !evidence.some((record) => record.runId === entry && record.status === "passed"))) {
@@ -1216,15 +1616,18 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       }
     }
     const outcome = makeOutcome(plan, evidence, selected, sorted(changedFiles), issues);
+    const materials = materialFingerprints(facts.data.snapshot, plan);
     const records = newEvidence.map((item): Registry.Record<Protocol.VersionId> => {
       const payload: LedgerPayload = { schema: "ait-acceptance-result/1", evidence: item,
-        command: plan.runs.find((run) => run.id === item.runId)!.command, logSha256: logs.get(item.id)?.sha256 ?? null };
+        command: plan.runs.find((run) => run.id === item.runId)!.command, logSha256: logs.get(item.id)?.sha256 ?? null,
+        materialFingerprint: materials.get(item.runId)! };
       const payloadBytes = bytes(payload);
       return { id: item.id, kind: "acceptance", schema: "acceptance/1", version: plan.version,
         recordedAt: item.finishedAt ?? new Date().toISOString(), payload: payloadBytes, payloadHash: sha(payloadBytes),
         manifest: manifests.data.find((entry) => entry.runId === item.runId)!.manifest };
     }).sort((a, b) => a.id.localeCompare(b.id));
-    const writes = Registry.proposeTransition({ project: project.data, existing: facts.data.records.ledger, append: records, invalidations: [] });
+    const writes = Registry.proposeTransition({ project: project.data, existing: facts.data.records.ledger,
+      append: [...references.data.append, ...records].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0), invalidations: [] });
     if (!writes.ok) return fail(writes.code, writes.error, [...outcome.issues, ...(writes.details?.issues ?? [])], started ? "partial" : "none");
     const committed = await commitWriteSet({ writeSet: { scope: { root: project.data.cwd }, changes: [
       ...[...logs.values()].map((log): Foundation.Write => ({ path: log.path, before: { state: "absent" }, action: "write", bytes: log.bytes })),
