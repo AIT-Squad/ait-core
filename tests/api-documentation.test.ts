@@ -13,6 +13,7 @@ import { resolveProjectRoot } from "../src/foundation/root.js";
 import { listVersions, projectContext } from "../src/api/read-models.js";
 import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import { normalizeTargetFile } from "../src/new-model/validator.js";
+import { readRecords } from "../src/evidence/registry.js";
 
 // Documentation is an independently governed artifact. Only temporary fixtures
 // below are written directly; the real project specification is always read-only.
@@ -236,6 +237,36 @@ function metadataBytes(cwd: string): Record<string, string> {
   return result;
 }
 
+function copyHistoricalProject(from: string, folder: string): string {
+  const cwd = path.join(path.dirname(from), folder);
+  fs.mkdirSync(path.join(cwd, "scratch"), { recursive: true });
+  fs.cpSync(path.join(from, "project-docs"), path.join(cwd, "project-docs"), {
+    recursive: true, filter: (file) => path.basename(file) !== ".git",
+  });
+  return cwd;
+}
+
+function replaceHistoricalPayload(cwd: string, relativeIndex: string, id: string, payload: object): void {
+  const indexFile = path.join(cwd, relativeIndex);
+  const recordFile = path.join(path.dirname(indexFile), "records", hash(id) + ".json");
+  const envelope = JSON.parse(fs.readFileSync(recordFile, "utf8")) as {
+    record: { id: string; payloadBase64: string; payloadHash: string };
+  };
+  const index = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { records: { id: string; sha256: string }[] };
+  const entries = index.records.filter((entry) => entry.id === id);
+  expect(envelope.record.id).toBe(id);
+  expect(entries).toHaveLength(1);
+  const payloadBytes = Buffer.from(JSON.stringify(payload) + "\n");
+  envelope.record.payloadBase64 = payloadBytes.toString("base64");
+  envelope.record.payloadHash = hash(payloadBytes);
+  // The existing index and envelope are canonical JSON. Replacing their leaf
+  // values keeps the on-disk key order while binding both to the new payload.
+  const envelopeBytes = Buffer.from(JSON.stringify(envelope) + "\n");
+  entries[0]!.sha256 = hash(envelopeBytes);
+  fs.writeFileSync(recordFile, envelopeBytes);
+  fs.writeFileSync(indexFile, JSON.stringify(index) + "\n");
+}
+
 function repositoryBytes(cwd: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [name, directory] of [["host", cwd], ["docs", path.join(cwd, "project-docs")]] as const) {
@@ -264,6 +295,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {spawnSync} from 'node:child_process';
 import {randomUUID,createHash} from 'node:crypto';
 const prd='[PRD]-product',root='[FSD]-product',leaf='[FSD]-product-engine';
 const rootTest='[TDD]-product_root_tests',leafTest='[TDD]-product_leaf_tests',greet='[TDD]-product_greeting',obsolete='[TDD]-product_obsolete';
@@ -275,17 +307,22 @@ function spec(id,title,text,fsd=false){return '<!-- @id:'+id+' -->\n## '+title+'
 function testCriteria(id){
   const owner=id.replace(/:TEST$/,''),isRoot=owner===root||owner===rootTest,isLeaf=owner===leaf||owner===leafTest;
   if(owner===greet)return '1. WHEN greet("Ada") is called THEN assert the exact current greeting, its string result, and the final exclamation suffix.\n2. WHEN a number, "closed", or "unavailable" is supplied THEN assert USAGE_ERROR, PHASE_NOT_OPEN, or SOURCE_UNAVAILABLE respectively; no success value is substituted.\n3. Run unit_greeting from the independent leaf test artifact against this one implementation file.';
-  if(owner===obsolete)return '1. WHEN oldGreeting("Ada") is called in the initial product THEN assert "old Ada" and the unique oldGreeting export.\n2. WHEN invalid type, closed state, or unavailable source is supplied THEN assert the exact USAGE_ERROR, PHASE_NOT_OPEN, or SOURCE_UNAVAILABLE code.\n3. The explicit retirement requires the real src/obsolete.mjs file to be absent; an empty file is not deletion.';
-  if(isRoot||isLeaf)return '1. Execute '+(isRoot?'quality_root':'quality_leaf')+' in its own filtered Node test process; assert the shared assertion helpers accept matching exports/error codes and reject a missing/extra export, a missing throw, or a wrong code.\n2. Execute '+(isRoot?'module_root and module_root_independent':'module_leaf and unit_greeting')+' as separate required runs against the real greeting implementation; assert exact success and all three rejection boundaries.\n3. '+(round===1?'Execute the real oldGreeting compatibility checks; leaf unit_obsolete independently exercises its own one-file contract.':'Assert src/obsolete.mjs is actually absent after its explicit retirement, while greeting remains usable.')+'\n4. A child module passing does not substitute for this module process; the root independent case repeats the public contract and verifies calls leave the real source bytes unchanged.';
+  if(owner===obsolete)return '1. WHEN oldGreeting("Ada") is called in the initial product THEN assert "old Ada" and the unique oldGreeting export.\n2. WHEN invalid type, closed state, or unavailable source is supplied THEN assert the exact USAGE_ERROR, PHASE_NOT_OPEN, or SOURCE_UNAVAILABLE code.\n3. An unrelated requirements change preserves the original artifact and its unique implementation contract.';
+  if(isRoot||isLeaf){
+    const expectedGreeting=owner===rootTest||owner===leafTest
+      ? ' with the exact greeting '+JSON.stringify(round===1?'Hello, Ada!':'Welcome, Ada!')
+      : '';
+    return '1. Execute '+(isRoot?'quality_root':'quality_leaf')+' in its own filtered Node test process; assert the shared assertion helpers accept matching exports/error codes and reject a missing/extra export, a missing throw, or a wrong code.\n2. Execute '+(isRoot?'module_root and module_root_independent':'module_leaf and unit_greeting')+' as separate required runs against the real greeting implementation; assert exact success'+expectedGreeting+' and all three rejection boundaries.\n3. Execute the real oldGreeting compatibility checks; leaf unit_obsolete independently exercises its own one-file contract.\n4. A child module passing does not substitute for this module process; the root independent case repeats the public contract and verifies calls leave the real source bytes unchanged.';
+  }
   throw Error('Unknown TEST contract '+id);
 }
 function tdd(id,title,target){const fence=String.fromCharCode(96).repeat(3),owner=id.replace(/:TEST$/,'');return spec(id,title,id.endsWith(':TEST')?testCriteria(id):'The only output is '+target+'. '+(owner===greet?'Export greet(name: string): string with exact '+(round===1?'Hello, ':'Welcome, ')+'name! output and USAGE_ERROR / PHASE_NOT_OPEN / SOURCE_UNAVAILABLE rejection.':owner===obsolete?'Export oldGreeting(name: string): string; successful Ada returns old Ada; reject invalid type, closed and unavailable with USAGE_ERROR / PHASE_NOT_OPEN / SOURCE_UNAVAILABLE.':'Generate real named quality, module and contract test cases, using the shared export/error assertion helpers and exact per-run collection filters. No business success is stubbed.')+'\n'+fence+'yaml\ntarget_file: '+target+'\n'+fence);}
 function requirement(id,title){return spec(id,title,'**用户故事:** 作为调用者，我希望获得可验证的问候与持续改进，以便在迭代中保留需求身份。\n#### 验收标准\n1. WHEN 输入名称 Ada THEN 系统 SHALL 返回约定问候并保留可诊断拒绝边界。');}
 function fsd(id,title,api=''){const text=id.endsWith(':TEST')?testCriteria(id):'This module owns its declared exports and exact success/rejection contract; tests run in independent module and unit processes.';return spec(id,title,text,true)+api+'\n';}
-function moduleBinding(which,units,previous){const isRoot=which===root,owner=isRoot?rootTest:leafTest;return {test_chunk:which+':TEST',kind:'module',test_tdd_roots:previous?.test_tdd_roots??[owner],subjects:isRoot?[root+':engine']:[leaf+':greeting',...(round===1?[leaf+':obsolete']:[])],child_tests:isRoot?[leaf+':TEST']:[],unit_targets:units,runs:previous?.runs??(isRoot?[{id:'module_root',test_tdd_root:owner,scenario_chunk:owner+':TEST'},{id:'module_root_independent',test_tdd_root:owner,scenario_chunk:owner+':TEST'}]:[{id:'module_leaf',test_tdd_root:owner,scenario_chunk:owner+':TEST'}])};}
+function moduleBinding(which,units,previous){const isRoot=which===root,owner=isRoot?rootTest:leafTest;return {test_chunk:which+':TEST',kind:'module',test_tdd_roots:previous?.test_tdd_roots??[owner],subjects:isRoot?[root+':engine']:[leaf+':greeting',leaf+':obsolete'],child_tests:isRoot?[leaf+':TEST']:[],unit_targets:units,runs:previous?.runs??(isRoot?[{id:'module_root',test_tdd_root:owner,scenario_chunk:owner+':TEST'},{id:'module_root_independent',test_tdd_root:owner,scenario_chunk:owner+':TEST'}]:[{id:'module_leaf',test_tdd_root:owner,scenario_chunk:owner+':TEST'}])};}
 function unitBinding(owner,testRoot,run){return {test_chunk:owner+':TEST',kind:'unit',subjects:[owner],test_tdd_roots:[testRoot],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:testRoot,scenario_chunk:null}]};}
-let round=1,hostVersion=null;
-const calls=[],delivered=[],decisionsSeen=[];let observedBusinessFailure=null;
+let round=1;
+const calls=[],delivered=[];let observedBusinessFailure=null;
 const nextId=()=>randomUUID().replaceAll('-','_');
 function graphFacts(graph){
   assert.ok(Array.isArray(graph.specs)&&Array.isArray(graph.edges),'Read the actual public graph projection');
@@ -298,65 +335,58 @@ function graphFacts(graph){
 function canonicalFact(value){if(Array.isArray(value))return '['+value.map(canonicalFact).join(',')+']';if(value!==null&&typeof value==='object')return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonicalFact(value[key])).join(',')+'}';return JSON.stringify(value);}
 function canonicalCoverage(value){return canonicalFact({...value,test_tdd_roots:[...value.test_tdd_roots].sort(),subjects:[...value.subjects].sort(),child_tests:[...value.child_tests].sort(),unit_targets:[...value.unit_targets].sort(),runs:[...value.runs].sort((a,b)=>a.id.localeCompare(b.id))});}
 function draft(context,actualGraph){
-  const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],removed=new Set(),actual=graphFacts(actualGraph),wantedFacts=new Map();
+  const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],actual=graphFacts(actualGraph),wantedFacts=new Map();
   const put=(id,content,parent,role)=>{wanted.push({id,content});wantedFacts.set(id,node(id,f,c.scope.layer,parent,role));};
   const has=id=>c.required_decisions.some(item=>item.id===id),existingEdges=actual.edges;
   const addEdge=(src,dst,rel)=>{if(!existingEdges.some(edge=>edge.src===src&&edge.dst===dst&&edge.rel===rel))delta.add.push({src,dst,rel});};
-  const removeEdge=(src,dst,rel)=>{if(existingEdges.some(edge=>edge.src===src&&edge.dst===dst&&edge.rel===rel))delta.remove.push({src,dst,rel});};
   if(c.scope.layer==='prd'){
     put(prd,spec(prd,'完整产品规划','明确一份PRD、持续演进、模块和逐文件测试目标。'),null,'root');
     put(prd+':greeting',requirement(prd+':greeting',round===1?'可验证问候':'保留原身份的问候改进'),prd,'responsibility');
-    if(round===1)put(prd+':obsolete',requirement(prd+':obsolete','可退役旧能力'),prd,'responsibility');
-    else{removed.add(prd+':obsolete');put(prd+':suffix',requirement(prd+':suffix','新增但复用原模块的能力'),prd,'responsibility');removeEdge(prd+':obsolete',root+':engine','derives');}
+    put(prd+':obsolete',requirement(prd+':obsolete','既有问候的兼容性'),prd,'responsibility');
   }else if(c.scope.layer==='fsd'){
     const isRoot=f===fileOf(root),r=isRoot?root:leaf;
     put(r,fsd(r,isRoot?'根模块':'问候子模块'),null,'root');
     if(isRoot){put(root+':engine',fsd(root+':engine','问候边界','export function greet(name: string): string;\nname必填字符串，无默认；返回约定问候；非法输入USAGE_ERROR，关闭状态PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE，失败后报告真实原因并停止本次调用。'),root,'responsibility');
-      addEdge(prd,root,'derives');addEdge(prd+':greeting',root+':engine','derives');if(round===1)addEdge(prd+':obsolete',root+':engine','derives');else addEdge(prd+':suffix',root+':engine','derives');
+      addEdge(prd,root,'derives');addEdge(prd+':greeting',root+':engine','derives');addEdge(prd+':obsolete',root+':engine','derives');
     }else{put(leaf+':greeting',fsd(leaf+':greeting','可复用问候','export function greet(name: string): string;\nname必填字符串，无默认；返回约定问候；非法输入USAGE_ERROR，状态关闭PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE。'),leaf,'responsibility');
-      if(round===1)put(leaf+':obsolete',fsd(leaf+':obsolete','可退役问候','export function oldGreeting(name: string): string;\nname必填字符串，无默认；返回旧问候；非法输入USAGE_ERROR，状态关闭PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE。'),leaf,'responsibility');
-      else{removed.add(leaf+':obsolete');removeEdge(leaf+':obsolete',obsolete,'details');
-        const previous=actual.tests.find(test=>test.test_chunk===leaf+':TEST');
-        if(previous!==undefined)delta.tests.set.push(moduleBinding(leaf,previous.unit_targets.filter(id=>id!==obsolete+':TEST'),previous));}
+      put(leaf+':obsolete',fsd(leaf+':obsolete','兼容问候','export function oldGreeting(name: string): string;\nname必填字符串，无默认；返回旧问候；非法输入USAGE_ERROR，状态关闭PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE。'),leaf,'responsibility');
       addEdge(root+':engine',leaf,'decomposes');}
     put(r+':TEST',fsd(r+':TEST','完整模块TEST'),r,'test');
   }else{
-    const owner=c.scope.root_id,retire=round===2&&owner===obsolete;
-    if(retire){removed.add(obsolete);removed.add(obsolete+':TEST');
-      if(actual.artifacts.some(binding=>binding.tdd_root===obsolete))delta.artifacts.remove.push(obsolete);
-      if(actual.tests.some(binding=>binding.test_chunk===obsolete+':TEST'))delta.tests.remove.push(obsolete+':TEST');
-      for(const edge of actual.edges.filter(edge=>edge.src===obsolete||edge.src===obsolete+':TEST'||edge.dst===obsolete||edge.dst===obsolete+':TEST'))delta.remove.push(edge);}
-    else{put(owner,tdd(owner,'唯一制品设计',targets[owner]),null,'root');put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',targets[owner]),owner,'test');
-      const parent=owner===rootTest?root+':TEST':owner===leafTest?leaf+':TEST':owner===greet?leaf+':greeting':leaf+':obsolete';
-      addEdge(parent,owner,'details');if(!has(owner))delta.artifacts.set.push({tdd_root:owner,target_file:targets[owner]});else assert.ok(c.bindings.artifacts.some(binding=>binding.tdd_root===owner&&binding.target_file===targets[owner]),'Current TDD retains its actual one-file binding');
-      if(owner===rootTest||owner===leafTest){
-        if(!has(owner)){delta.tests.set.push(unitBinding(owner,owner,owner===rootTest?'quality_root':'quality_leaf'));
-          const units=(c.bindings.tests.find(test=>test.test_chunk===(owner===rootTest?root:leaf)+':TEST')?.unit_targets??[]).filter(id=>round===1||id!==obsolete+':TEST');
-          delta.tests.set.push(moduleBinding(owner===rootTest?root:leaf,units,c.bindings.tests.find(test=>test.test_chunk===(owner===rootTest?root:leaf)+':TEST')));}
-      }else if(!has(owner)){delta.tests.set.push(unitBinding(owner,leafTest,owner===greet?'unit_greeting':'unit_obsolete'));
-        const before=c.bindings.tests.find(test=>test.test_chunk===leaf+':TEST');
-        const units=[...new Set([...(before?.unit_targets??[]).filter(id=>round===1||id!==obsolete+':TEST'),owner+':TEST'])];delta.tests.set.push(moduleBinding(leaf,units,before));}
-    }
+    const owner=c.scope.root_id;
+    put(owner,tdd(owner,'唯一制品设计',targets[owner]),null,'root');put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',targets[owner]),owner,'test');
+    const parent=owner===rootTest?root+':TEST':owner===leafTest?leaf+':TEST':owner===greet?leaf+':greeting':leaf+':obsolete';
+    addEdge(parent,owner,'details');if(!has(owner))delta.artifacts.set.push({tdd_root:owner,target_file:targets[owner]});else assert.ok(c.bindings.artifacts.some(binding=>binding.tdd_root===owner&&binding.target_file===targets[owner]),'Current TDD retains its actual one-file binding');
+    if(owner===rootTest||owner===leafTest){
+      if(!has(owner)){delta.tests.set.push(unitBinding(owner,owner,owner===rootTest?'quality_root':'quality_leaf'));
+        const units=(c.bindings.tests.find(test=>test.test_chunk===(owner===rootTest?root:leaf)+':TEST')?.unit_targets??[]);
+        delta.tests.set.push(moduleBinding(owner===rootTest?root:leaf,units,c.bindings.tests.find(test=>test.test_chunk===(owner===rootTest?root:leaf)+':TEST')));}
+    }else if(!has(owner)){delta.tests.set.push(unitBinding(owner,leafTest,owner===greet?'unit_greeting':'unit_obsolete'));
+      const before=c.bindings.tests.find(test=>test.test_chunk===leaf+':TEST');
+      const units=[...new Set([...(before?.unit_targets??[]),owner+':TEST'])];delta.tests.set.push(moduleBinding(leaf,units,before));}
   }
-  for(const id of removed)if(has(id)&&actual.facts.has(id)){delta.nodes.remove.push(id);}
   const wantedMap=new Map(wanted.map(item=>[item.id,item]));
   const currentContent=id=>{const expected=c.required_decisions.find(item=>item.id===id).before_hash,candidates=new Set();for(const source of c.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===f)){const marker='<!-- @id:'+id+' -->\n',start=source.content.indexOf(marker);if(start<0)continue;const next=source.content.indexOf('\n<!-- @id:',start+marker.length),raw=source.content.slice(start,next<0?undefined:next+1);if(createHash('sha256').update(raw).digest('hex')===expected)candidates.add(raw);}assert.equal(candidates.size,1,'Expected full exact current chunk bytes for '+id);return [...candidates][0];};
-  const decisions=c.required_decisions.map(item=>{const value=wantedMap.get(item.id),changed=value&&currentContent(item.id)!==value.content;return removed.has(item.id)?{id:item.id,action:'delete',reason:'Explicit retirement from the complete current requirement and its real downstream design',before_hash:item.before_hash}:changed?{id:item.id,action:'modify',reason:'Update the complete accepted chunk contract when its actual desired bytes change',before_hash:item.before_hash,content:value.content}:{id:item.id,action:'keep',reason:'Review the actual current source and preserve its exact unchanged contract',before_hash:item.before_hash};});
+  const decisions=[];
+  for(const item of c.required_decisions){
+    const desired=wantedMap.get(item.id);
+    if(desired!==undefined&&currentContent(item.id).trimEnd()!==desired.content.trimEnd()){
+      decisions.push({id:item.id,action:'modify',reason:'Update the actual text and retain its accepted identity',before_hash:item.before_hash,content:desired.content});
+    }
+  }
   let after=null;for(const item of wanted){if(!has(item.id))decisions.push({id:item.id,action:'add',reason:'确属缺少的新规划块',content:item.content,placement:{file:f,after_chunk:after}});after=item.id;}
-  for(const [id,fact]of wantedFacts){const previous=actual.facts.get(id),decision=decisions.find(item=>item.id===id);assert.ok(decision);if(previous===undefined){assert.equal(decision.action,'add');delta.nodes.set.push(fact);}else{assert.equal(previous.file,f,'Existing facts stay in the actual discussion file');if(canonicalFact(previous)!==canonicalFact(fact)){assert.ok(decision.action==='keep'||decision.action==='modify');if(decision.action==='keep')Object.assign(decision,{action:'modify',content:currentContent(id),reason:'Explicitly revise a genuinely changed authoritative node fact while preserving its exact original body'});delta.nodes.set.push(fact);}}}
+  for(const [id,fact]of wantedFacts){
+    const previous=actual.facts.get(id);
+    if(previous===undefined)delta.nodes.set.push(fact);
+    else assert.deepEqual(previous,fact,'Existing node facts retain their original identity and placement');
+  }
   delta.artifacts.set=delta.artifacts.set.filter(binding=>!actual.artifacts.some(previous=>canonicalFact(previous)===canonicalFact(binding)));
   delta.tests.set=delta.tests.set.filter(binding=>!actual.tests.some(previous=>canonicalCoverage(previous)===canonicalCoverage(binding)));
   for(const fact of delta.nodes.set)assert.ok(decisions.some(decision=>decision.id===fact.id&&(decision.action==='add'||decision.action==='modify')));
-  for(const id of delta.nodes.remove)assert.ok(decisions.some(decision=>decision.id===id&&decision.action==='delete'));
-  if(c.scope.layer==='tdd'&&round===2&&c.scope.root_id===obsolete){
-    assert.equal(decisions.length,c.required_decisions.length);assert.ok(decisions.length>0);
-    assert.ok(decisions.every(decision=>decision.action==='delete'),'Retirement decides every original source chunk explicitly');
-    assert.equal(delta.tests.set.length,0,'Original TDD deletion does not rewrite an already confirmed parent module');
-    calls.push('origin-delete:'+c.scope.file);
+  if(c.scope.layer==='prd'&&round===2){
+    assert.deepEqual(decisions.map(({id,action})=>({id,action})),[{id:prd+':greeting',action:'modify'}]);
   }
-  if(decisions.length>0&&decisions.every(decision=>decision.action==='keep')&&canonicalFact(delta)===canonicalFact(graph()))
-    calls.push('fresh-current-keep:'+c.scope.file);
-  decisionsSeen.push(...decisions.map(item=>item.action));calls.push(c.scope.layer+':'+c.scope.file);
+  if(decisions.length===0&&canonicalFact(delta)===canonicalFact(graph()))calls.push('empty:'+c.scope.file);
   return {decisions,graph:delta};
 }
 function artifactFor(delivery){
@@ -368,40 +398,181 @@ function artifactFor(delivery){
     'function expectCode(call,code){assert.throws(call,{code});}',
     'function expectExports(value,names){assert.deepEqual(Object.keys(value).sort(),[...names].sort());}',
     'function greetingContract(){expectExports(api,["greet"]);assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.equal(typeof api.greet("Ada"),"string");assert.ok(api.greet("Ada").endsWith("!"));expectCode(()=>api.greet(42),"USAGE_ERROR");expectCode(()=>api.greet("closed"),"PHASE_NOT_OPEN");expectCode(()=>api.greet("unavailable"),"SOURCE_UNAVAILABLE");}',
-    round===1?'async function legacyContract(){assert.equal(fs.existsSync(legacyFile),true);const old=await import("../src/obsolete.mjs");expectExports(old,["oldGreeting"]);assert.equal(old.oldGreeting("Ada"),"old Ada");expectCode(()=>old.oldGreeting(42),"USAGE_ERROR");expectCode(()=>old.oldGreeting("closed"),"PHASE_NOT_OPEN");expectCode(()=>old.oldGreeting("unavailable"),"SOURCE_UNAVAILABLE");}':'async function legacyContract(){assert.equal(fs.existsSync(legacyFile),false,"Retired artifact must actually be absent");}',
+    'async function legacyContract(){assert.equal(fs.existsSync(legacyFile),true);const old=await import("../src/obsolete.mjs");expectExports(old,["oldGreeting"]);assert.equal(old.oldGreeting("Ada"),"old Ada");expectCode(()=>old.oldGreeting(42),"USAGE_ERROR");expectCode(()=>old.oldGreeting("closed"),"PHASE_NOT_OPEN");expectCode(()=>old.oldGreeting("unavailable"),"SOURCE_UNAVAILABLE");}',
     'test('+JSON.stringify(quality)+',()=>{expectExports({greet(){}},["greet"]);assert.throws(()=>expectExports({},["greet"]),{code:"ERR_ASSERTION"});assert.throws(()=>expectExports({greet(){},extra(){}},["greet"]),{code:"ERR_ASSERTION"});expectCode(()=>{throw Object.assign(Error("known"),{code:"USAGE_ERROR"});},"USAGE_ERROR");assert.throws(()=>expectCode(()=>{},"USAGE_ERROR"),{code:"ERR_ASSERTION"});assert.throws(()=>expectCode(()=>{throw Object.assign(Error("wrong"),{code:"OTHER"});},"USAGE_ERROR"),{code:"ERR_ASSERTION"});});',
     'test('+JSON.stringify(isRoot?'module_root':'module_leaf')+',async()=>{greetingContract();await legacyContract();});'];
   if(isRoot)lines.push('test("module_root_independent",async()=>{const before=fs.readFileSync(greetingFile);greetingContract();await legacyContract();assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.deepEqual(fs.readFileSync(greetingFile),before);});');
-  else{lines.push('test("unit_greeting",()=>greetingContract());');if(round===1)lines.push('test("unit_obsolete",async()=>legacyContract());');}
+  else{lines.push('test("unit_greeting",()=>greetingContract());','test("unit_obsolete",async()=>legacyContract());');}
   return lines.join('\n')+'\n';
 }
-function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');assert.ok(round===1||run.id!=='unit_obsolete','Retired unit has no current run');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
+function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
 const host={
-  async propose(context){assert.ok(context.context_token);assert.ok(context.evolution);hostVersion=context.version;const result=host.readGraph===undefined?await createCoreApi().graph.export({version:context.version,includePendingOrigins:true}):await host.readGraph(context.version);assert.equal(result.ok,true,JSON.stringify(result));return draft(context,result.data);},
+  async propose(context){assert.ok(context.context_token);assert.ok(context.evolution);const result=host.readGraph===undefined?await createCoreApi().graph.export({version:context.version,includePendingOrigins:true}):await host.readGraph(context.version);assert.equal(result.ok,true,JSON.stringify(result));return draft(context,result.data);},
   async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
   async tdds(){
-    assert.equal(typeof hostVersion,'string','Select origins from the same actual version just discussed');
-    const result=host.readGraph===undefined?await createCoreApi().graph.export({version:hostVersion,includePendingOrigins:true}):await host.readGraph(hostVersion);
-    assert.equal(result.ok,true,JSON.stringify(result));const actual=graphFacts(result.data);
-    const tasks=[{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},{id:greet,parent:leaf+':greeting'}];
-    if(round===2){
-      const origins=(result.data.pending_origins??[]).filter(origin=>origin.layer==='tdd'&&origin.root_id===obsolete&&origin.file===fileOf(obsolete));
-      assert.equal(origins.length,1,'The removed responsibility retains one real complete original TDD');
-      const origin=origins[0];assert.equal(origin.status,'pending-origin');assert.equal(origin.artifact?.tdd_root,obsolete);assert.equal(origin.artifact?.target_file,targets[obsolete]);
-      assert.ok(!actual.facts.has(obsolete),'Pending-only source is not a current TDD');
-      tasks.push({id:origin.root_id,file:origin.file,parent:leaf+':obsolete',originId:origin.id,originAction:'delete'});
-    }else tasks.push({id:obsolete,parent:leaf+':obsolete'});
-    return tasks; // The documented finite pending review handles fresh own-TEST obligations after these complete decisions.
+    return [{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},
+      {id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];
   },
   async review(context){return {protocol:'interface-review/1',mutationId:nextId(),requestFingerprint:context.request_fingerprint,reviewer:{kind:'model',identity:'actual-docs-consumer'},items:context.targets.map(target=>{const source=context.sources.find(item=>item.chunk_id===target.target_chunk);assert.ok(source);const api=/export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];assert.ok(api);const line=source.content.split('\n').findIndex(value=>value.includes('export function'))+1;assert.ok(line>0);const anchor={sourceId:source.source_id,startLine:line,endLine:line};return {targetChunk:target.target_chunk,sourceFingerprint:target.source_fingerprint,checks:target.criteria.map(criterion=>({criterion,verdict:'supported',rationale:'实际表格定义必填字符串、结果及稳定失败，宿主逐项核对消费。',anchors:[anchor]})),scenarios:target.required_scenario_kinds.map((kind,index)=>({id:kind+'_'+index,kind,api,inputJson:JSON.stringify(kind==='invalid_input'?42:kind==='state_boundary'?'closed':kind==='failure_recovery'?'unavailable':'Ada'),expectedResultJson:JSON.stringify(kind==='success'||kind==='compatibility'?(round===1?'Hello, Ada!':'Welcome, Ada!'):{settled:'rejected',error:{code:kind==='invalid_input'?'USAGE_ERROR':kind==='state_boundary'?'PHASE_NOT_OPEN':'SOURCE_UNAVAILABLE'}}),continuation:'await真实结果；失败报告真实原因并停止本次调用。',basis:[anchor]}))};})};},
   async generate(delivery){assert.equal(Buffer.byteLength(delivery.content),delivery.bytes);assert.equal(createHash('sha256').update(delivery.content).digest('hex'),delivery.sha256);assert.ok(delivery.content.includes(delivery.tdd_root));assert.ok(delivery.content.includes('[PRD]-product'));fs.mkdirSync(path.dirname(delivery.target_file),{recursive:true});fs.writeFileSync(delivery.target_file,artifactFor(delivery));delivered.push({version:delivery.version,root:delivery.tdd_root,token:delivery.generation_token,target:delivery.target_file});},
-  async removeTarget(delivery){assert.equal(delivery.artifact_action,'delete');assert.equal(delivery.target_file,'src/obsolete.mjs');assert.equal(createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex'),delivery.before_artifact_sha256);fs.unlinkSync(delivery.target_file);calls.push('deleted:'+delivery.target_file);},
+  async removeTarget(delivery){assert.fail('Ordinary iteration unexpectedly delivered a deletion for '+delivery.target_file);},
   async acceptance(required,version){assert.ok(required.required_runs.length>0);const runs=required.required_runs.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
     if(round===1&&observedBusinessFailure===null){const api=createCoreApi(),failedRuns=runs.map((run,index)=>index===0?{...run,command:'"'+process.execPath+'" -e "process.exit(7)"'}:run);
       unwrap(await api.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:failedRuns}}));
       observedBusinessFailure=await api.acceptance.run();assert.equal(observedBusinessFailure.ok,true);assert.equal(observedBusinessFailure.data.ran,true);assert.equal(observedBusinessFailure.data.passed,false);assert.equal(observedBusinessFailure.data.exitCode,7);calls.push('actual-business-failure');}
     return {command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}};}
 };
+
+const testRuns=['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete'];
+function confirmedEvidence(result){
+  assert.equal(result.passed,true);
+  const {ran,passed,exitCode,layered}=result.acceptance;
+  assert.deepEqual({ran,passed,exitCode},{ran:true,passed:true,exitCode:0});
+  assert.equal(layered.complete,true);
+  assert.deepEqual(layered.required_runs.map(run=>run.id).sort(),testRuns);
+  assert.deepEqual(layered.evidence.map(item=>item.run_id).sort(),testRuns);
+  for(const item of layered.evidence){
+    assert.deepEqual([item.status,item.exit_code,item.signal,item.reason,item.log_ref],['passed',0,null,null,null]);
+    assert.ok(Number.isFinite(Date.parse(item.started_at))&&Date.parse(item.finished_at)>=Date.parse(item.started_at));
+  }
+  const ids=new Set(layered.evidence.map(item=>item.evidence_id));
+  assert.equal(ids.size,testRuns.length);
+  return ids;
+}
+function cliResult(exitCode,args){
+  const result=spawnSync(process.execPath,[cliBin,...args],{encoding:'utf8',windowsHide:true,timeout:240000,maxBuffer:8*1024*1024});
+  assert.ifError(result.error);
+  assert.equal(result.status,exitCode,result.stdout+result.stderr);
+  assert.equal(result.stdout.trim().split(/\r?\n/).length,1,result.stdout);
+  return JSON.parse(result.stdout);
+}
+function cliEvolution(args,evolution,contextToken,expected=0){
+  const file=path.resolve('scratch','公开演进提案.json');
+  fs.writeFileSync(file,JSON.stringify(evolution),'utf8');
+  return cliResult(expected,[...args,'--evolution-file',file,...(contextToken===undefined?[]:['--context-token',contextToken])]);
+}
+function verifyCurrentConfirmations(version,first){
+  const firstIds=confirmedEvidence(first);
+  if(round!==2)return;
+  const second=cliResult(0,['version','confirm',version]);
+  assert.equal(second.ok,true,JSON.stringify(second));
+  for(const id of confirmedEvidence(second.data))assert.ok(!firstIds.has(id),'Each run has a new execution identity');
+}
+function checkWritten(result,decisions,touched){
+  assert.equal(result.mode,'written');
+  assert.deepEqual(result.evolution.decisions,decisions,'written body decisions');
+  assert.deepEqual([...result.chunks].sort(),[...touched].sort(),'written touched chunks');
+  assert.deepEqual(result.evolution.staged_deletions,[]);
+}
+async function exerciseSparseDocuments(api){
+  const version='v0.3',request='只调整现行问候条款，随后分别核对空差异与图关系。';
+  assert.equal(cliResult(0,['version','create',version]).ok,true);
+  const requirementId=prd+':greeting', untouched=prd+':obsolete', file=fileOf(prd);
+  const nodeText=requirement(requirementId,'同一身份的节点调用修改');
+  const untouchedText=requirement(untouched,'既有问候的兼容性');
+  const fromNode=await applyPrdRevision(api,prd,request,context=>{
+    assert.ok(context.required_decisions.some(item=>item.id===requirementId));
+    return {id:requirementId,content:nodeText,reason:'Only this existing requirement changes'};
+  });
+  checkWritten(fromNode,[{id:requirementId,action:'modify'}],[requirementId]);
+  assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
+  checkWritten(await applyPrdRevision(api,prd,request,()=>null),[],[]);
+  assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
+  const args=['prd','create',prd], analyze={protocol:'spec-evolution/1',kind:'analyze',userRequest:request};
+  const discussed=()=>{
+    const result=cliEvolution(args,analyze);
+    assert.equal(result.ok,true,JSON.stringify(result));
+    assert.equal(result.data.mode,'discussion-context');
+    assert.equal(result.data.evolution.original_request,request);
+    return result.data;
+  };
+  const currentDocument=context=>context.evolution.sources.find(item=>item.file===file&&item.view==='current'&&item.projection==='document').content;
+  const current=discussed(), original=currentDocument(current);
+  assert.ok(original.includes(nodeText));
+  assert.ok(original.includes(untouchedText));
+  const beforeHash=current.evolution.required_decisions.find(item=>item.id===requirementId).before_hash;
+  const change={id:requirementId,action:'modify',before_hash:beforeHash,reason:'Revise one existing clause through the CLI carrier',content:requirement(requirementId,'同一身份的命令行修改')};
+  const proposal={...analyze,kind:'apply',decisions:[change],graph:graph()};
+  const invalidGraph=graph();invalidGraph.nodes.remove.push(untouched);
+  const beforeStatus=unwrap(await api.version.status({version}));
+  const beforeGraph=unwrap(await api.graph.export({version}));
+  for(const invalid of [
+    {...proposal,decisions:[{id:requirementId,action:'keep',reason:change.reason,before_hash:beforeHash}]},
+    {...proposal,decisions:[{id:requirementId,action:'delete',reason:change.reason,before_hash:beforeHash}]},
+    {...proposal,graph:invalidGraph},
+  ]){
+    const nodeFailure=await api.prd.create({id:prd,contextToken:current.context_token,evolution:invalid});
+    const cliFailure=cliEvolution(args,invalid,current.context_token,1);
+    for(const result of [nodeFailure,cliFailure]){
+      assert.equal(result.ok,false);
+      assert.equal(result.code,'USAGE_ERROR');
+      assert.equal(result.details?.effect,'none');
+    }
+  }
+  assert.deepEqual(unwrap(await api.version.status({version})),beforeStatus);
+  assert.deepEqual(unwrap(await api.graph.export({version})),beforeGraph);
+  assert.equal(currentDocument(discussed()),original);
+  const modified=cliEvolution(args,proposal,current.context_token);
+  assert.equal(modified.ok,true,JSON.stringify(modified));
+  checkWritten(modified.data,[{id:requirementId,action:'modify'}],[requirementId]);
+  const after=discussed(), afterDocument=currentDocument(after);
+  assert.ok(afterDocument.includes(untouchedText));
+  assert.ok(afterDocument.includes(change.content));
+  const statusAfter=unwrap(await api.version.status({version}));
+  assert.deepEqual(statusAfter.by_action,{modify:1});
+  const empty=cliEvolution(args,{...proposal,decisions:[]},after.context_token);
+  assert.equal(empty.ok,true,JSON.stringify(empty));
+  checkWritten(empty.data,[],[]);
+  assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
+  assert.equal(currentDocument(discussed()),afterDocument);
+  unwrap(await api.prd.confirm());
+
+  const edgeFor=id=>({src:id,dst:root,rel:'derives'});
+  const sourceOfEdge=(context,edge)=>{
+    assert.ok(context.sources.some(source=>source.id===edge.src||source.covered_chunks.some(item=>item.id===edge.src)));
+    assert.ok(!context.relations.some(item=>canonicalFact(item)===canonicalFact(edge)));
+    return edge;
+  };
+  const fromNodeEdge=edgeFor(requirementId), byCliEdge=edgeFor(untouched);
+  const edgeKey=({src,dst,rel})=>canonicalFact([src,rel,dst]);
+  const edgeKeys=edges=>edges.map(edgeKey).sort();
+  const rootEdges=edges=>edges.filter(({src,dst})=>src===root||dst===root);
+  const readAllEdges=async()=>graphFacts(unwrap(await api.graph.export({version}))).edges;
+  const originalEdges=await readAllEdges();
+  const originalKeys=edgeKeys(originalEdges);
+  for(const edge of [fromNodeEdge,byCliEdge])assert.ok(!originalKeys.includes(edgeKey(edge)));
+
+  const nodeWrite=await addReviewedFsdEdge(api,root,context=>sourceOfEdge(context,fromNodeEdge));
+  checkWritten(nodeWrite,[],[requirementId,root]);
+  const expectedAfterNode=[...originalEdges,fromNodeEdge];
+  assert.deepEqual(edgeKeys(nodeWrite.edges),edgeKeys(rootEdges(expectedAfterNode)));
+  const nodeQuery=unwrap(await api.graph.query({target:root,version}));
+  assert.equal(nodeQuery.found,true);
+  assert.deepEqual(edgeKeys(nodeQuery.edges),edgeKeys(rootEdges(expectedAfterNode)));
+  assert.deepEqual(edgeKeys(await readAllEdges()),edgeKeys(expectedAfterNode));
+  assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
+
+  const fsdArgs=['fsd','create',root];
+  const fsdDiscussion=cliEvolution(fsdArgs,{protocol:'spec-evolution/1',kind:'analyze'});
+  assert.equal(fsdDiscussion.ok,true,JSON.stringify(fsdDiscussion));
+  assert.equal(fsdDiscussion.data.mode,'discussion-context');
+  const edges=graph();
+  edges.add.push(sourceOfEdge(fsdDiscussion.data.evolution,byCliEdge));
+  const cliWrite=cliEvolution(fsdArgs,{protocol:'spec-evolution/1',kind:'apply',decisions:[],graph:edges},fsdDiscussion.data.context_token);
+  assert.equal(cliWrite.ok,true,JSON.stringify(cliWrite));
+  checkWritten(cliWrite.data,[],[untouched,root]);
+  const expectedFinal=[...originalEdges,fromNodeEdge,byCliEdge];
+  assert.deepEqual(edgeKeys(cliWrite.data.edges),edgeKeys(rootEdges(expectedFinal)));
+  const cliQuery=cliResult(0,['specgraph','query',root,'--direction','both','--version',version]);
+  assert.equal(cliQuery.ok,true,JSON.stringify(cliQuery));
+  assert.equal(cliQuery.data.found,true);
+  assert.deepEqual(edgeKeys(cliQuery.data.edges),edgeKeys(rootEdges(expectedFinal)));
+  assert.deepEqual(edgeKeys(await readAllEdges()),edgeKeys(expectedFinal));
+  assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
+  const cliStatus=cliResult(0,['version','status',version]);
+  assert.equal(cliStatus.ok,true,JSON.stringify(cliStatus));
+  assert.deepEqual(cliStatus.data.by_action,{modify:1});
+}
 `;
 
 function apiMethods(): Map<string, string[]> {
@@ -518,33 +689,145 @@ console.log('DOC_RESULT='+JSON.stringify({neighbors,summary:unwrap(await api.sea
     expect(unwrap(await core.search.baselineSummary()).items).toEqual([]); expect(metadataBytes(cwd)).toEqual(before);
   }, 300_000);
 
-  it("executes the complete Node example with a host fixture and real memory delivery, receipt, acceptance and merge", async () => {
+  it("executes the complete Node example and its sparse Node and CLI requests with actual confirmation evidence", async () => {
     const cwd = fixtureDirectory();
-    const harness = HOST_SOURCE + String.raw`
-const first=await evolve(host,'v0.1','建立完整可测试问候产品并保留可退役旧能力');
+    const originalExample = exampleContaining("export async function evolve(");
+    const merge = "const merged=unwrap(await core.version.merge({version}));";
+    expect(originalExample.split(merge)).toHaveLength(2);
+    const example = originalExample.replace(merge, "await verifyOrdinaryReuse(version);\n  verifyCurrentConfirmations(version,confirmed);\n  " + merge)
+      + "\n" + exampleContaining("export async function applyPrdRevision(");
+    const harness = `const cliBin = ${JSON.stringify(BIN)};\n` + HOST_SOURCE + String.raw`
+const first=await evolve(host,'v0.1','建立完整可测试问候产品并保留既有兼容能力');
 assert.equal(first.confirmed.passed,true);assert.ok(first.merged.merged_chunks.includes(greet));
-assert.ok(calls.includes('actual-business-failure'));assert.equal(observedBusinessFailure.ok,true);assert.equal(observedBusinessFailure.data.passed,false);
-const firstSummary=unwrap(await createCoreApi().search.baselineSummary());assert.ok(firstSummary.items.length>0);assert.ok(firstSummary.items.some(item=>item.summary===null));
+assert.ok(calls.includes('actual-business-failure'));assert.equal(observedBusinessFailure.data.passed,false);
+const api=createCoreApi();
+const firstSummary=unwrap(await api.search.baselineSummary());
+assert.ok(firstSummary.items.some(item=>item.summary===null));
+const oldBytes=fs.readFileSync('src/obsolete.mjs');
+async function verifyOrdinaryReuse(version){
+  if(round!==2)return;
+  const status=unwrap(await api.generation.status({version,tddRootId:obsolete}));
+  assert.equal(status.version,version);
+  assert.deepEqual(status.items,[{
+    tdd_root:obsolete,
+    target_file:targets[obsolete],
+    delivery_present:false,
+    receipt_present:false,
+    artifact_state:'loaded',
+    artifact_sha256:createHash('sha256').update(oldBytes).digest('hex'),
+    receipt_artifact_sha256:null,
+    findings:[],
+  }],'The unchanged artifact has current reuse evidence for its original bytes');
+}
 round=2;
-const second=await evolve(host,'v0.2','修改既有问候，删除旧能力，新增复用原模块的后缀需求');
-assert.equal(second.confirmed.passed,true);assert.ok(decisionsSeen.includes('modify'));assert.ok(decisionsSeen.includes('keep'));assert.ok(decisionsSeen.includes('delete'));assert.ok(decisionsSeen.includes('add'));
-assert.equal(fs.existsSync('src/obsolete.mjs'),false);assert.ok(calls.includes('deleted:src/obsolete.mjs'));
-const api=createCoreApi(),summary=unwrap(await api.search.baselineSummary({scope:'prd'}));
+const second=await evolve(host,'v0.2','修改既有问候并保留未改的兼容需求');
+assert.equal(second.confirmed.passed,true);
+assert.ok(calls.includes('empty:'+fileOf(root)));
+assert.deepEqual(fs.readFileSync('src/obsolete.mjs'),oldBytes);
+const summary=unwrap(await api.search.baselineSummary());
 assert.equal(summary.items.filter(item=>item.id===prd).length,1);
+assert.ok(summary.items.some(item=>item.id===prd+':obsolete'));
+const history=unwrap(await api.version.inspect({version:'v0.1'}));
+assert.ok(history.acceptance.evidence.some(item=>item.run_id==='unit_obsolete'&&item.status==='passed'&&item.log_ref===null));
+const cliHistory=cliResult(0,['version','status','v0.1','--inspect']);
+assert.equal(cliHistory.ok,true);
+assert.deepEqual(cliHistory.data.acceptance.evidence,history.acceptance.evidence);
 const preview=unwrap(await api.version.revert({version:'v0.1',preview:true}));assert.equal(preview.scope.kind,'version');
 const reverted=unwrap(await api.version.revert({version:'v0.1',confirm:true,expectedFingerprint:preview.fingerprint}));
-assert.equal(reverted.rollback.remote_changed,false);assert.equal(fs.existsSync('src/obsolete.mjs'),true);
+assert.equal(reverted.rollback.remote_changed,false);assert.deepEqual(fs.readFileSync('src/obsolete.mjs'),oldBytes);
 const restored=await import(pathToFileURL(path.resolve('src/greeting.mjs')).href+'?restored');assert.equal(restored.greet('Ada'),'Hello, Ada!');
-console.log('DOC_RESULT='+JSON.stringify({first,second,reverted,decisionsSeen,deliveries:delivered.map(({version,target})=>({version,target}))}));`;
-    const actual = await executeExample(cwd, exampleContaining("export async function evolve("), harness, 900_000) as { deliveries: { version: string; target: string }[]; decisionsSeen: string[]; reverted: { rollback: { remote_changed: boolean } } };
-    // generate records write deliveries; round two retires obsolete through
-    // removeTarget, leaving three active targets to generate after four in A.
-    expect(actual.deliveries.map(({ version, target }) => `${version}:${target}`).sort()).toEqual([
-      "v0.1:src/greeting.mjs", "v0.1:src/obsolete.mjs", "v0.1:tests/leaf_module.test.mjs", "v0.1:tests/root_module.test.mjs",
-      "v0.2:src/greeting.mjs", "v0.2:tests/leaf_module.test.mjs", "v0.2:tests/root_module.test.mjs",
-    ]);
-    expect(actual.decisionsSeen).toEqual(expect.arrayContaining(["add", "modify", "keep", "delete"]));
+await exerciseSparseDocuments(api);
+console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({version,target})=>({version,target}))}));`;
+    const actual = await executeExample(cwd, example, harness, 900_000) as {
+      deliveries: { version: string; target: string }[];
+      reverted: { rollback: { remote_changed: boolean } };
+    };
+    const revisedTargets = ["src/greeting.mjs", "tests/leaf_module.test.mjs", "tests/root_module.test.mjs"];
+    expect(actual.deliveries.map(({ version, target }) => version + ":" + target).sort()).toEqual([
+      "v0.1:src/obsolete.mjs",
+      ...["v0.1", "v0.2"].flatMap((version) => revisedTargets.map((target) => version + ":" + target)),
+    ].sort());
     expect(actual.reverted.rollback.remote_changed).toBe(false);
+
+    const api = client(cwd), version = "v0.1";
+    const historical = unwrap(await api.version.inspect({ version }));
+    const acceptance = historical.acceptance;
+    const evidence = acceptance?.evidence.find((item) => item.run_id === "unit_obsolete" && item.status === "passed");
+    if (acceptance === undefined || evidence === undefined) throw new Error("The first version must have a real passing unit_obsolete execution");
+    expect(historical.phase).toBe("merged");
+    expect(acceptance.complete).toBe(true);
+    expect(evidence.log_ref).toBeNull();
+    const originalBytes = metadataBytes(cwd);
+    const archive = copyHistoricalProject(cwd, "historical project 空格");
+    const archivedApi = client(archive);
+    expect(unwrap(await archivedApi.version.inspect({ version }))).toEqual(historical);
+
+    const project = projectContext(resolveProjectRoot(archive));
+    const records = await readRecords({ project, version, kind: "acceptance" });
+    if (!records.ok) throw new Error(records.code + ": " + records.error);
+    const ledger = records.data;
+    const id = evidence.evidence_id;
+    const original = ledger.records.find((record) => record.id === id);
+    if (original === undefined) throw new Error("The passing execution must have its own acceptance record: " + id);
+    const carrier = JSON.parse(Buffer.from(original.payload).toString("utf8")) as {
+      schema: string;
+      evidence: { id: string; runId: string; logRef: string | null };
+    };
+    expect(carrier.schema).toBe("ait-acceptance-result/1");
+    expect(carrier.evidence).toMatchObject({ id, runId: evidence.run_id, logRef: null });
+    const logRef = path.join(resolveProjectRoot(cwd).meta, "acceptance", version, "logs", "previous-machine.log");
+    expect(fs.existsSync(logRef)).toBe(false);
+    const oldEvidence = { ...carrier.evidence, logRef };
+    const oldPayload = { ...carrier, evidence: { ...oldEvidence, attempt: 1 }, logSha256: hash("Archived console output\n") };
+    replaceHistoricalPayload(archive, ledger.index.path, id, oldPayload);
+
+    const confirmationFile = path.join(project.metaRoot, "spec-confirmations", version + ".json");
+    const confirmation = JSON.parse(fs.readFileSync(confirmationFile, "utf8")) as {
+      schema: string;
+      request: { instanceId: string; creationMutationId?: string };
+      result: { acceptance: { evidence: { id: string; logRef: string | null }[] } };
+    };
+    expect(confirmation.schema).toBe("ait-final-confirmation/2");
+    const { instanceId, ...request } = confirmation.request;
+    const confirmationEvidence = confirmation.result.acceptance.evidence.filter((item) => item.id === id);
+    expect(confirmationEvidence).toEqual([carrier.evidence]);
+    const oldConfirmation = {
+      ...confirmation,
+      schema: "ait-final-confirmation/1",
+      request: { ...request, creationMutationId: instanceId },
+    };
+    oldConfirmation.result.acceptance.evidence = confirmation.result.acceptance.evidence.map((item) => item.id === id ? oldEvidence : item);
+    fs.writeFileSync(confirmationFile, JSON.stringify(oldConfirmation) + "\n");
+
+    const expectedHistory = {
+      ...acceptance,
+      evidence: acceptance.evidence.map((item) => item.evidence_id === id ? { ...item, log_ref: logRef } : item),
+    };
+    const archiveBytes = metadataBytes(archive);
+    const oldNode = unwrap(await archivedApi.version.inspect({ version }));
+    expect(oldNode.acceptance).toEqual(expectedHistory);
+    const inspectArgs = [BIN, "version", "status", version, "--inspect"];
+    const oldCli = await run(archive, inspectArgs);
+    expect(oldCli.status, oldCli.stderr + oldCli.stdout).toBe(0);
+    const oldCliResult = parseEnvelope(oldCli);
+    expect(oldCliResult.ok).toBe(true);
+    expect(oldCliResult).toHaveProperty("data.acceptance", expectedHistory);
+    expect(metadataBytes(archive)).toEqual(archiveBytes);
+    expect(fs.existsSync(logRef)).toBe(false);
+
+    // Keep the ledger key and the confirmation intact; only the payload identity is inconsistent.
+    const damaged = copyHistoricalProject(archive, "history with mismatched execution ID");
+    const wrongId = "different_archived_execution";
+    expect(ledger.records.map((record) => record.id)).not.toContain(wrongId);
+    replaceHistoricalPayload(damaged, ledger.index.path, id, { ...oldPayload, evidence: { ...oldPayload.evidence, id: wrongId } });
+    const damagedBytes = metadataBytes(damaged);
+    const failure = { ok: false, code: "SOURCE_INVALID", error: expect.stringContaining(id + " has inconsistent identity") };
+    expect(await client(damaged).version.inspect({ version })).toMatchObject(failure);
+    const damagedCli = await run(damaged, inspectArgs);
+    expect(damagedCli.status, damagedCli.stderr + damagedCli.stdout).toBe(1);
+    expect(parseEnvelope(damagedCli)).toMatchObject(failure);
+    expect(metadataBytes(damaged)).toEqual(damagedBytes);
+    expect(metadataBytes(cwd)).toEqual(originalBytes);
   }, 960_000);
 
   it("executes every documented baseline-summary form and preserves JSON/YAML projections, nulls and baseline-only scope", async () => {
@@ -633,6 +916,9 @@ describe("unit_api_docs", () => {
     expect(versions[0]!.slice(3).join(" ")).toMatch(/null[^\n]*基线|基线[^\n]*null/u);
     expect(text).not.toMatch(/from ['"](?:\.\.?\/|.*contracts\.js)/);
     expect(nodeExamples().some((example) => example.includes("export async function twoRounds"))).toBe(true);
+    expect(exampleContaining("export async function applyPrdRevision(")).toMatch(/before_hash:\s*before\.before_hash/u);
+    expect(text).toMatch(/data\.by_action[^\n]*历史[^\n]*\x60add\x60[^\n]*\x60modify\x60[^\n]*\x60delete\x60[^\n]*\x60keep\x60/u);
+    expect(text).toMatch(/log_ref[^\n]*null/u);
     expect(nodeExamples().join("\n")).not.toMatch(/as any|skipContext|\.meta\//);
   });
 });
@@ -644,6 +930,10 @@ describe("unit_cli_docs", () => {
     const scripts = fences(text).filter((fence) => fence.language === "powershell" && fence.text.includes("function Apply-Spec")); expect(scripts).toHaveLength(1);
     expect(scripts[0]!.text).not.toMatch(/import.*ait-core|createCoreApi|\.meta[/\\].*Set-Content/);
     expect(scripts[0]!.text).toContain("$context.context_token"); expect(scripts[0]!.text).toContain("$delivery.generation_token");
+    expect(text).toMatch(/before_hash\s*=\s*\$prior\[0\]\.before_hash/u);
+    expect(text).toMatch(/无正文或图差异[^\n]*written\.chunks[^\n]*为空/u);
+    expect(text).toMatch(/仅边变更时[^\n]*decisions:\[\][^\n]*specgraph query/u);
+    expect(text).toMatch(/log_ref[^\n]*null/u);
   });
 });
 

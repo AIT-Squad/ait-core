@@ -4,11 +4,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import * as sourceApi from "../src/index.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), owned = new Set<string>();
+const distributionTestTimeout = 360_000;
+const distributionCleanupReserve = 5_000;
 let distributionTestTimedOut = false;
 function assertDistributionFixtureActive(): void {
   if (distributionTestTimedOut) throw new Error("Prior distribution timeout retained its original installation child; later actions cannot replace it");
@@ -45,27 +48,69 @@ afterEach((context) => {
   }
   owned.clear();
 });
-interface ProcessResult { exit: number | null; stdout: string; stderr: string; }
-async function execute(cwd: string, env: NodeJS.ProcessEnv, executable: string, args: string[], timeoutMs = 180_000, windowsVerbatimArguments = false): Promise<ProcessResult> {
+interface ProcessResult { exit: number | null; stdout: string; stderr: string; diagnostic: string; }
+function withProcessContext(error: unknown, context: string): Error {
+  if (error instanceof Error) {
+    error.message = context + "\n" + error.message;
+    return error;
+  }
+  return new Error(context + "\n" + String(error));
+}
+async function execute(stage: string, cwd: string, env: NodeJS.ProcessEnv, executable: string, args: string[], deadline = performance.now() + 180_000, windowsVerbatimArguments = false): Promise<ProcessResult> {
   assertDistributionFixtureActive();
+  const command = stage + " in " + cwd + ": " + JSON.stringify([executable, ...args]);
+  let stdout = "", stderr = "";
+  const outputs = () => "\nstdout:\n" + stdout + "\nstderr:\n" + stderr;
+  if (deadline - performance.now() < 1) {
+    throw new Error(command + " timed out before launch (no process started)" + outputs());
+  }
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
-    let stdout = "", stderr = ""; child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (text: string) => { stdout += text; }); child.stderr.on("data", (text: string) => { stderr += text; });
-    const timer = setTimeout(() => child.kill(), timeoutMs);
-    child.once("error", (error) => { clearTimeout(timer); reject(error); });
-    child.once("close", (exit) => { clearTimeout(timer); resolve({ exit, stdout, stderr }); });
+    try {
+      const child = spawn(executable, args, { cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
+      const diagnostic = (exit: number | null, signal: NodeJS.Signals | null) => "\nexitCode: " + exit + "\nsignal: " + signal + outputs();
+      let timedOut = false;
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (text: string) => { stdout += text; });
+      child.stderr.on("data", (text: string) => { stderr += text; });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill();
+        } catch (error) {
+          reject(withProcessContext(error, command + " timed out while terminating" + diagnostic(child.exitCode, child.signalCode)));
+        }
+      }, Math.max(0, Math.floor(deadline - performance.now())));
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        const failure = timedOut ? " timed out while terminating" : " could not start";
+        reject(withProcessContext(error, command + failure + diagnostic(child.exitCode, child.signalCode)));
+      });
+      child.once("close", (exit, signal) => {
+        clearTimeout(timer);
+        if (timedOut || performance.now() >= deadline) {
+          reject(new Error(command + " timed out at the local deadline" + diagnostic(exit, signal)));
+        } else if (signal !== null) {
+          reject(new Error(command + " terminated by signal" + diagnostic(exit, signal)));
+        } else {
+          resolve({ exit, stdout, stderr, diagnostic: command + diagnostic(exit, signal) });
+        }
+      });
+    } catch (error) {
+      reject(withProcessContext(error, command + " could not start" + outputs()));
+    }
   });
 }
-function npmEntry(): string {
+function npmEntry(stage: string): string {
   const candidates = [process.env.npm_execpath, path.join(path.dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")];
   const result = candidates.find((file) => file !== undefined && /\.[cm]?js$/i.test(file) && fs.existsSync(file));
-  if (result === undefined) throw new Error("Actual npm-cli.js is required; run through npm test or a Node distribution containing npm");
+  if (result === undefined) throw new Error(stage + " could not start: actual npm-cli.js is required; run through npm test or a Node distribution containing npm");
   return result;
 }
-async function npm(cwd: string, env: NodeJS.ProcessEnv, args: string[]): Promise<ProcessResult> {
-  const result = await execute(cwd, env, process.execPath, [npmEntry(), ...args]);
-  expect(result.exit, `${args.join(" ")}\n${result.stderr}\n${result.stdout}`).toBe(0); return result;
+async function npm(stage: string, cwd: string, env: NodeJS.ProcessEnv, args: string[], deadline: number): Promise<ProcessResult> {
+  const result = await execute(stage, cwd, env, process.execPath, [npmEntry(stage), ...args], deadline);
+  expect(result.exit, result.diagnostic).toBe(0);
+  return result;
 }
 function sourceFacts(): Record<string, string> {
   const result: Record<string, string> = {};
@@ -120,7 +165,7 @@ describe("quality_distribution_tests", () => {
   it("keeps fixture writes outside source and detects missing executables as failures", async () => {
     const fixture = sandbox(), before = sourceFacts(), cwd = path.join(fixture.base, "consumer"); fs.mkdirSync(cwd);
     expect(path.dirname(cwd)).toBe(fixture.base); expect(fixture.env.HOME).not.toBe(process.env.HOME);
-    await expect(execute(cwd, fixture.env, path.join(fixture.base, "nonexistent-node"), [])).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(execute("Missing executable fixture check", cwd, fixture.env, path.join(fixture.base, "nonexistent-node"), [])).rejects.toMatchObject({ code: "ENOENT" });
     expect(sourceFacts()).toEqual(before);
   });
 });
@@ -188,15 +233,17 @@ describe("unit_vitest_config", () => {
 
 describe("module_delivery_distribution_tests", () => {
   it("builds from lock in a clean source copy, packs and installs real files, then consumes package types/Node/CLI/wrapper", async () => {
+    // Start before preparing the fixture and leave time for failure reporting and cleanup.
+    const deadline = performance.now() + distributionTestTimeout - distributionCleanupReserve;
     const fixture = sandbox(), original = sourceFacts(), source = path.join(fixture.base, "source"), consumer = path.join(fixture.base, "consumer"), packs = path.join(fixture.base, "packs");
     fs.mkdirSync(source); fs.mkdirSync(consumer); fs.mkdirSync(packs);
     try {
       for (const relative of ["src", "tests", "docs", "README.md", "package.json", "package-lock.json", "tsconfig.json", "vitest.config.ts"])
         fs.cpSync(path.join(ROOT, relative), path.join(source, relative), { recursive: true, dereference: false, errorOnExist: true });
       expect(fs.existsSync(path.join(source, "dist"))).toBe(false);
-      await npm(source, fixture.env, ["ci", "--no-audit", "--no-fund", "--fetch-retries=0", "--fetch-timeout=30000"]);
-      await npm(source, fixture.env, ["run", "build"]);
-      const packed = await npm(source, fixture.env, ["pack", "--json", "--ignore-scripts", "--pack-destination", packs]);
+      await npm("Clean source npm ci", source, fixture.env, ["ci", "--no-audit", "--no-fund", "--fetch-retries=0", "--fetch-timeout=30000"], deadline);
+      await npm("Clean source npm run build", source, fixture.env, ["run", "build"], deadline);
+      const packed = await npm("Source npm pack", source, fixture.env, ["pack", "--json", "--ignore-scripts", "--pack-destination", packs], deadline);
       const records = JSON.parse(packed.stdout) as { filename: string; version: string; files: { path: string }[] }[]; expect(records).toHaveLength(1);
       const record = records[0]!, files = record.files.map((file) => file.path);
       const shimSource = path.join(source, nextActionSource);
@@ -207,32 +254,32 @@ describe("module_delivery_distribution_tests", () => {
       assertNextActionFiles(boundary, files, (file) => fs.readFileSync(path.join(source, file), "utf8"));
       const tarball = path.join(packs, record.filename); expect(fs.statSync(tarball).size).toBeGreaterThan(0);
       fs.writeFileSync(path.join(consumer, "package.json"), '{"name":"distribution-consumer","private":true,"type":"module"}');
-      await npm(consumer, fixture.env, ["install", tarball, "--no-audit", "--no-fund", "--fetch-retries=0", "--fetch-timeout=30000"]);
+      await npm("Consumer npm install", consumer, fixture.env, ["install", tarball, "--no-audit", "--no-fund", "--fetch-retries=0", "--fetch-timeout=30000"], deadline);
       const installed = path.join(consumer, "node_modules/ait-core"); expect(fs.lstatSync(installed).isSymbolicLink()).toBe(false);
       assertNextActionFiles(boundary, files, (file) => fs.readFileSync(path.join(installed, file), "utf8"));
       for (const file of files.filter((file) => file.startsWith(nextActionStem))) expect(hash(fs.readFileSync(path.join(installed, file)))).toBe(hash(fs.readFileSync(path.join(source, file))));
       for (const relative of ["package.json", "README.md", "docs/node-api.md", "docs/cli.md"]) expect(hash(fs.readFileSync(path.join(installed, relative)))).toBe(hash(fs.readFileSync(path.join(source, relative))));
       const script = path.join(consumer, "consumer.mjs");
       fs.writeFileSync(script, `import assert from 'node:assert/strict';import * as api from 'ait-core';import fs from 'node:fs';const before=fs.readdirSync('.');assert.deepEqual(Object.keys(api).sort(),['createCoreApi','dispatch']);const core=api.createCoreApi();assert.equal(Object.values(core).reduce((n,g)=>n+Object.keys(g).length,0),47);assert.deepEqual(fs.readdirSync('.'),before);const version=await core.project.documentVersion();assert.deepEqual(version,{ok:true,data:{version:'unversioned'}});const check=await core.project.init({check:true});assert.equal(check.ok,true);assert.equal(check.data.ok,false);assert.deepEqual(fs.readdirSync('.'),before);console.log(JSON.stringify({exports:Object.keys(api).sort(),methods:47}));`);
-      const executed = await execute(consumer, fixture.env, process.execPath, [script]); expect(executed.exit, executed.stderr).toBe(0); expect(JSON.parse(executed.stdout)).toEqual({ exports: expectedRuntime, methods: 47 });
+      const executed = await execute("Installed Node consumer", consumer, fixture.env, process.execPath, [script], deadline); expect(executed.exit, executed.diagnostic).toBe(0); expect(JSON.parse(executed.stdout)).toEqual({ exports: expectedRuntime, methods: 47 });
       const consumerTs = path.join(consumer, "consumer.mts");
       fs.writeFileSync(consumerTs, "import {createCoreApi} from 'ait-core';import type * as T from 'ait-core';\n// @ts-expect-error Advice types stay absent in both the transition and retired package.\nimport type {NextAction} from 'ait-core';\n// @ts-expect-error The former runtime advice type is also absent.\nimport type {RuntimeNextAction} from 'ait-core';\nconst c=createCoreApi();const p:T.R<T.MemoryDelivery>=c.delivery.prepare({tddRootId:'[TDD]-one'});const r:T.R<T.VersionInspection & T.EvolutionInspection>=c.version.inspect({version:'v1.0'});void p;void r;\n");
-      const typed = await execute(consumer, fixture.env, process.execPath, [path.join(source, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--typeRoots", path.join(source, "node_modules/@types"), consumerTs]);
-      expect(typed.exit, typed.stdout + typed.stderr).toBe(0);
-      const bin = path.join(installed, "dist/src/bin.js"), missing = await execute(consumer, fixture.env, process.execPath, [bin]); expect(missing.exit).toBe(1); expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-      const initialized = await execute(consumer, fixture.env, process.execPath, [bin, "init", "--name", "distribution"]); expect(initialized.exit, initialized.stdout + initialized.stderr).toBe(0); expect(JSON.parse(initialized.stdout)).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" } });
+      const typed = await execute("Installed TypeScript consumer", consumer, fixture.env, process.execPath, [path.join(source, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--typeRoots", path.join(source, "node_modules/@types"), consumerTs], deadline);
+      expect(typed.exit, typed.diagnostic).toBe(0);
+      const bin = path.join(installed, "dist/src/bin.js"), missing = await execute("Installed CLI usage error", consumer, fixture.env, process.execPath, [bin], deadline); expect(missing.exit, missing.diagnostic).toBe(1); expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      const initialized = await execute("Installed CLI init", consumer, fixture.env, process.execPath, [bin, "init", "--name", "distribution"], deadline); expect(initialized.exit, initialized.diagnostic).toBe(0); expect(JSON.parse(initialized.stdout)).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" } });
       const reference = fs.readFileSync(path.join(installed, "docs/node-api.md"), "utf8").replace(/\r\n/g, "\n");
       const example = [...reference.matchAll(/(?:```|~~~)ts\n([\s\S]*?)(?:```|~~~)/g)].map((match) => match[1]!).find((text) => text.includes("const core: CoreApi"));
       expect(example).toBeDefined();
       const documented = ts.transpileModule(example!, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
       const documentScript = path.join(consumer, "documented-consumer.mjs"); fs.writeFileSync(documentScript, documented + "\nconsole.log('DISTRIBUTION_DOC='+JSON.stringify(result));\n");
-      const documentResult = await execute(consumer, fixture.env, process.execPath, [documentScript]); expect(documentResult.exit, documentResult.stderr).toBe(0);
+      const documentResult = await execute("Documented Node consumer", consumer, fixture.env, process.execPath, [documentScript], deadline); expect(documentResult.exit, documentResult.diagnostic).toBe(0);
       const recordLine = documentResult.stdout.split(/\r?\n/).filter((line) => line.startsWith("DISTRIBUTION_DOC=")); expect(recordLine).toHaveLength(1);
       expect(JSON.parse(recordLine[0]!.slice("DISTRIBUTION_DOC=".length))).toMatchObject({ ok: true, data: { active_version: null, phase: null, baseline_empty: true } });
       const wrapper = path.join(consumer, "project-docs/.ait", process.platform === "win32" ? "ait-cli.cmd" : "ait-cli"); expect(fs.readFileSync(wrapper, "utf8")).toContain(path.join(installed, "dist/src/bin.js"));
-      const capabilities = await execute(consumer, fixture.env, process.execPath, [bin, "version", "status", "--capabilities"]); expect(capabilities.exit).toBe(0); expect(JSON.parse(capabilities.stdout)).toMatchObject({ ok: true, data: { capabilities: { package_version: record.version, spec_evolution: 1 } } });
-      const wrapperRun = process.platform === "win32" ? await execute(consumer, fixture.env, process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `""${wrapper}" --version"`], 180_000, true) : await execute(consumer, fixture.env, wrapper, ["--version"]);
-      expect(wrapperRun.exit, wrapperRun.stderr).toBe(0); expect(JSON.parse(wrapperRun.stdout)).toEqual({ ok: true, data: { version: "unversioned" } });
+      const capabilities = await execute("Installed CLI capabilities", consumer, fixture.env, process.execPath, [bin, "version", "status", "--capabilities"], deadline); expect(capabilities.exit, capabilities.diagnostic).toBe(0); expect(JSON.parse(capabilities.stdout)).toMatchObject({ ok: true, data: { capabilities: { package_version: record.version, spec_evolution: 1 } } });
+      const wrapperRun = process.platform === "win32" ? await execute("Generated Windows wrapper", consumer, fixture.env, process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `""${wrapper}" --version"`], deadline, true) : await execute("Generated wrapper", consumer, fixture.env, wrapper, ["--version"], deadline);
+      expect(wrapperRun.exit, wrapperRun.diagnostic).toBe(0); expect(JSON.parse(wrapperRun.stdout)).toEqual({ ok: true, data: { version: "unversioned" } });
     } finally { expect(sourceFacts()).toEqual(original); }
-  }, 360_000);
+  }, distributionTestTimeout);
 });

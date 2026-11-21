@@ -1,4 +1,4 @@
-// [TDD]-versioning_tests v0.25 — 真实版本生命周期、当前业务事实、分层 TEST、双仓绑定与主动回退。
+// [TDD]-versioning_tests v0.44 — 真实版本生命周期、当前业务事实、分层 TEST、双仓绑定与主动回退。
 // legacy-v019 兼容回归与 spec-evolution/1 使用各自真实入口；不构造恢复 Plan 或检查点。
 // 每个用例只在独立临时项目中建立业务状态；实际 TEST 由 AIT 验收入口运行。
 
@@ -82,6 +82,7 @@ import {
   hashSnapshot,
   hashStorage,
   SpecGraphSchema,
+  SpecsChangeHistorySchema,
   VersionMetaSchema,
   type ChangeRecord,
   type Specs,
@@ -3702,7 +3703,7 @@ function e2ReadMeta(project: Protocol.ProjectContext, version = E2_VERSION): Ver
   );
 }
 
-async function e2LegacyMigrationFixture(options?: { artifact?: boolean }): Promise<{
+async function e2LegacyMigrationFixture(options?: { artifact?: boolean; indexOnlySummary?: string }): Promise<{
   root: ProjectRoot;
   project: Protocol.ProjectContext;
 }> {
@@ -3717,6 +3718,31 @@ async function e2LegacyMigrationFixture(options?: { artifact?: boolean }): Promi
   if (options?.artifact === true) {
     const { vm } = await generatedVersion(root);
     await vm.versionConfirm(V);
+    await versionMerge(root, V);
+  } else if (options?.indexOnlySummary !== undefined) {
+    // Seed the labelled legacy source before any version binds the baseline.
+    const indexes = new IndexManager(root);
+    const prdFile = path.join(root.docs, "prd", "[PRD]-demo.md");
+    fs.writeFileSync(prdFile, PRD_DOC + "\n");
+    const index = indexes.rebuildBaseline();
+    const entry = index.chunks.find((chunk) => chunk.id === "[PRD]-demo");
+    if (entry === undefined) throw new Error("Legacy fixture lost its original PRD index record");
+    entry.summary = options.indexOnlySummary;
+    saveModel(path.join(root.meta, "chunks-index.yaml"), index);
+    new SpecGraphStore(root).sync();
+    gitCommitAll(root.root, "legacy source with an index-only summary before its producing merge");
+
+    const manager = new VersionManager(root);
+    manager.versionCreate(V);
+    const model = new NewModelManager(root);
+    await model.createDocument("prd", "[PRD]-demo", {
+      content: PRD_DOC + "\n\nThis legacy round preserves the index-only summary.",
+      action: "modify", skipContext: true,
+    });
+    model.confirmLayer("prd");
+    await model.createDocument("fsd", "[FSD]-demo", { content: FSD_DOC, parent: "[PRD]-demo", skipContext: true });
+    manager.versionCommit(V);
+    await manager.versionConfirm(V);
     await versionMerge(root, V);
   } else {
     await advanceToMerged(root);
@@ -4091,27 +4117,16 @@ async function e3ConfirmDesign(fixture: E3Fixture, confirm = true, checkCoverage
   await e3ReviewApply({
     project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: e3ImplementationTddBirth(),
   });
-  await e3KeepTestDesignAfterCoverageBirth(project);
+  await e3ReviewTestDesignAfterCoverageBirth(project);
   if (confirm) expect(e3Data(await confirmLayer({ project, layer: "tdd" }), "E3 confirm TDD").phase).toBe("tdd-confirm");
   return prdRequest;
 }
 
 /** A prior add cannot discharge influence from the later shared coverage birth. */
-async function e3KeepTestDesignAfterCoverageBirth(project: Protocol.ProjectContext): Promise<void> {
-  const current = e3Data(await readMutationSnapshot({ project,
-    version: { kind: "version", id: e3VERSION } }), "E3 shared coverage after implementation birth");
-  const document = current.semantic.documents.find((entry) => entry.file === e3TEST_FILE);
-  if (document === undefined) throw new Error("E3 shared coverage lost its actual test TDD source");
+async function e3ReviewTestDesignAfterCoverageBirth(project: Protocol.ProjectContext): Promise<void> {
   await e3ReviewApply({ project, layer: "tdd",
-    scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, changes: {
-      decisions: document.chunks.map((range): Specs.Decision => ({
-        id: range.id,
-        action: "keep",
-        before: { file: document.file, documentSha256: document.sha256, range: structuredClone(range) },
-        reason: "重新审阅实现出生后的共享测试覆盖，明确保留完整测试文件及其单元判据。",
-      })),
-      graph: e3EmptyGraph(),
-    },
+    scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST },
+    changes: { decisions: [], graph: e3EmptyGraph() },
   });
 }
 
@@ -4142,25 +4157,35 @@ async function e3WriteAndComplete(project: Protocol.ProjectContext, delivery: Aw
 }
 
 
-function e3MigrationChanges(input: { snapshot: Specs.Snapshot; layer: Protocol.Layer; changes: Specs.ChangeSet; artifacts?: boolean }): Specs.ChangeSet {
+type E3MigrationChange = NonNullable<Specs.ChangeSet["migration"]>;
+
+function e3MigrationChanges(input: {
+  snapshot: Specs.Snapshot;
+  layer: Protocol.Layer;
+  changes: Specs.ChangeSet;
+  artifacts?: "reuse" | "regenerate" | "retire";
+}): Specs.ChangeSet {
   const migration = input.snapshot.migration;
   if (migration === undefined) throw new Error("E3 migration source is absent");
-  const changes = structuredClone(input.changes);
-  const dispositions: NonNullable<Specs.ChangeSet["migration"]> = { protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [] };
-  for (const source of migration.sourceChunks.filter((chunk) => chunk.layer === input.layer)) {
+  const chunks: E3MigrationChange["chunks"] = migration.sourceChunks.filter((source) => source.layer === input.layer).map((source) => {
     const document = migration.sourceDocuments.find((candidate) => candidate.file === source.file);
     const range = document?.chunks.find((candidate) => candidate.id === source.id);
-    if (document === undefined || range === undefined) throw new Error(`E3 missing original source range ${source.id}`);
+    if (range?.sha256 !== source.source.sha256) throw new Error("E3 lost an exact original source range " + source.id);
     const target = input.layer === "prd" ? (source.containingChunk === null ? e3PRD_ROOT : e3PRD_REQ)
       : input.layer === "fsd" ? (source.containingChunk === null ? e3FSD_ROOT : e3FSD_RESP) : e3IMPL_ROOT;
-    changes.decisions.push({ id: source.id, action: "delete", before: { file: source.file, documentSha256: document.sha256, range: structuredClone(range) }, reason: "完整旧来源由明确新设计替换；原记录保留" });
-    dispositions.chunks.push({ source_id: source.id, before_hash: source.source.sha256, action: "replace", target_ids: [target], reason: "逐源审阅后由同层完整目标承接" });
-  }
-  if (input.artifacts) {
-    for (const artifact of migration.artifacts.filter((entry) => entry.owner !== null)) dispositions.artifacts.push({ source_path: artifact.path, before_sha256: artifact.sha256, action: "reuse", target_tdd_root: e3IMPL_ROOT, reason: "保留已纳管原路径、原字节及相容的当前完整设计" });
-  }
-  changes.migration = dispositions;
-  return changes;
+    const retire = input.layer === "tdd" && input.artifacts === "retire";
+    return { source_id: source.id, before_hash: range.sha256, action: retire ? "retire" : "replace",
+      target_ids: retire ? [] : [target], reason: retire ? "明确退役旧设计并保留原来源" : "逐源审阅后由同层完整目标承接" };
+  });
+  const action = input.artifacts;
+  const artifacts: E3MigrationChange["artifacts"] = action === undefined ? [] : migration.artifacts
+    .filter((entry) => entry.owner !== null)
+    .map((entry) => ({ source_path: entry.path, before_sha256: entry.sha256, action,
+      target_tdd_root: action === "retire" ? null : e3IMPL_ROOT,
+      reason: action === "retire" ? "显式退出旧制品，后续以真实删除回执闭合"
+        : action === "reuse" ? "保留已纳管原路径、原字节及相容的当前完整设计"
+          : "新设计需要实际写入和真实回执" }));
+  return { ...input.changes, migration: { protocol: "spec-migration/1", chunks, artifacts, auxiliary_files: [] } };
 }
 
 async function e3MigrationAtTdd() {
@@ -4193,18 +4218,17 @@ async function e3MigrationArtifactDesign(action: "reuse" | "regenerate", extraCo
   await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: implementation });
   const pending = await snapshot();
   const source = pending.semantic.migration!.sourceChunks.find((chunk) => chunk.layer === "tdd" && chunk.containingChunk === null)!;
-  const oldDocument = pending.semantic.migration!.sourceDocuments.find((document) => document.file === source.file)!;
-  const artifact = pending.semantic.migration!.artifacts.find((entry) => entry.path === "src/demo.ts")!;
-  const document = pending.semantic.documents.find((entry) => entry.file === e3IMPL_FILE)!;
-  await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: {
-    decisions: [
-      ...document.chunks.map((range): Specs.Decision => ({ id: range.id, action: "keep", before: { file: document.file, documentSha256: document.sha256, range }, reason: "保留刚完成的完整替换目标设计" })),
-      { id: source.id, action: "delete", before: { file: oldDocument.file, documentSha256: oldDocument.sha256, range: oldDocument.chunks.find((range) => range.id === source.id)! }, reason: "旧设计身份明确退出，由已经存在的新目标完整承接" },
-    ], graph: e3EmptyGraph(), migration: { protocol: "spec-migration/1",
-      chunks: [{ source_id: source.id, before_hash: source.source.sha256, action: "replace", target_ids: [e3IMPL_ROOT], reason: "完整历史来源由已实际出生的同层目标承接" }],
-      artifacts: [{ source_path: artifact.path, before_sha256: artifact.sha256, action, target_tdd_root: e3IMPL_ROOT, reason: action === "reuse" ? "原路径原字节与当前替换设计相容" : "新设计需真实重新生成原路径制品" }], auxiliary_files: [] },
-  } });
-  await e3KeepTestDesignAfterCoverageBirth(project);
+  const replacement = e3MigrationChanges({ snapshot: pending.semantic, layer: "tdd",
+    changes: { decisions: [], graph: e3EmptyGraph() }, artifacts: action });
+  expect(replacement.migration?.chunks).toEqual([{ source_id: source.id, before_hash: source.source.sha256,
+    action: "replace", target_ids: [e3IMPL_ROOT], reason: expect.any(String) }]);
+  await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: replacement });
+  const disposed = await snapshot();
+  expect(disposed.semantic.migration?.dispositions.chunks).toEqual(expect.arrayContaining(replacement.migration!.chunks));
+  expect(disposed.semantic.migration?.sourceChunks.find((entry) => entry.id === source.id)).toEqual(source);
+  expect(disposed.semantic.documents.find((entry) => entry.file === e3IMPL_FILE))
+    .toEqual(pending.semantic.documents.find((entry) => entry.file === e3IMPL_FILE));
+  await e3ReviewTestDesignAfterCoverageBirth(project);
   const beforeConfirmation = await snapshot();
   const confirmed = e3Data(await confirmLayer({ project, layer: "tdd" }), "E3 replacement TDD confirm");
   expect(confirmed.phase).toBe("tdd-confirm");
@@ -4377,12 +4401,10 @@ describe("unit_generation_coordinator | E3 retiring old artifact", () => {
       const before = await snapshot();
       const optionalBytes = new Map(before.semantic.migration!.artifacts.filter((entry) => entry.owner === null)
         .map((entry) => [entry.path, fs.readFileSync(path.join(root.cwd, entry.path))]));
-      const retirement = e3MigrationChanges({ snapshot: before.semantic, layer: "tdd", changes: e3TestTddBirth() });
-      retirement.migration!.chunks = retirement.migration!.chunks.map((entry) => ({ ...entry, action: "retire", target_ids: [], reason: "显式退役旧文件设计并由新实现设计替代；保留完整原来源" }));
-      retirement.migration!.artifacts = before.semantic.migration!.artifacts.filter((entry) => entry.owner !== null).map((artifact) => ({ source_path: artifact.path, before_sha256: artifact.sha256, action: "retire", target_tdd_root: null, reason: "显式退出已有属主的旧制品，后续真实delete回执核验" }));
+      const retirement = e3MigrationChanges({ snapshot: before.semantic, layer: "tdd", changes: e3TestTddBirth(), artifacts: "retire" });
       await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, changes: retirement });
       await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: e3ImplementationTddBirth() });
-      await e3KeepTestDesignAfterCoverageBirth(project);
+      await e3ReviewTestDesignAfterCoverageBirth(project);
       e3Data(await confirmLayer({ project, layer: "tdd" }), "E3 retirement TDD confirm");
       const retired = before.semantic.migration!.sourceChunks.find((chunk) => chunk.layer === "tdd" && chunk.containingChunk === null)!;
       const confirmed = await snapshot();
@@ -4578,16 +4600,9 @@ async function e4ReviewApply(project: Protocol.ProjectContext, layer: Protocol.L
     ...(includeChunks === undefined ? {} : { includeChunks }) }),
     layer + " accepted decision");
 }
-async function e4KeepTestDesign(project: Protocol.ProjectContext): Promise<void> {
-  const snapshot = e4Data(await readMutationSnapshot({ project,
-    version: { kind: "version", id: e3VERSION } }), "test coverage current source");
-  const document = snapshot.semantic.documents.find((entry) => entry.file === e3TEST_FILE);
-  if (document === undefined) throw new Error("E4 test design is missing");
-  await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, {
-    decisions: document.chunks.map((range): Specs.Decision => ({ id: range.id, action: "keep",
-      before: { file: document.file, documentSha256: document.sha256, range },
-      reason: "真实复核共享覆盖出生后完整测试判据，保留当前设计。" })), graph: e3EmptyGraph(),
-  });
+async function e4ReviewTestDesign(project: Protocol.ProjectContext): Promise<void> {
+  await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST },
+    { decisions: [], graph: e3EmptyGraph() });
 }
 async function e4Design(fixture: E4Fixture): Promise<void> {
   const { project } = fixture;
@@ -4620,7 +4635,7 @@ async function e4Design(fixture: E4Fixture): Promise<void> {
   }
   implBirth.graph.artifactBindings.set[0]!.target = e4IMPL_ARTIFACT;
   await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, implBirth);
-  await e4KeepTestDesign(project);
+  await e4ReviewTestDesign(project);
   e4Data(await confirmLayer({ project, layer: "tdd" }), "TDD confirm");
   await unchangedBase();
 }
@@ -4702,8 +4717,42 @@ async function e4Run(fixture: E4Fixture, plan: E4Acceptance.Plan): Promise<E4Acc
   expect(outcome.ran).toBe(true);
   expect(outcome.evidence.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
   expect(new Set(outcome.evidence.map((entry) => entry.id)).size).toBe(plan.runs.length);
+  expect(outcome.evidence.every((entry) => entry.logRef === null)).toBe(true);
   return outcome;
 }
+function e4ExpectFullPass(plan: E4Acceptance.Plan, outcome: E4Acceptance.Outcome,
+  earlier: readonly E4Acceptance.Evidence[] = []): void {
+  expect(outcome).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+  expect(outcome.evidence.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
+  expect(new Set(outcome.evidence.map((entry) => entry.id)).size).toBe(plan.runs.length);
+  const earlierIds = new Set(earlier.map((entry) => entry.id));
+  for (const evidence of outcome.evidence) {
+    const run = plan.runs.find((entry) => entry.id === evidence.runId)!;
+    const fingerprint = plan.runFingerprints.find((entry) => entry.runId === run.id)!.fingerprint;
+    expect(evidence).toMatchObject({ target: run.target, sourceFingerprint: fingerprint,
+      status: "passed", exitCode: 0, signal: null, logRef: null, reason: null });
+    expect(earlierIds.has(evidence.id)).toBe(false);
+    expect(evidence.startedAt).not.toBeNull();
+    expect(evidence.finishedAt).not.toBeNull();
+    expect(Date.parse(evidence.finishedAt!)).toBeGreaterThanOrEqual(Date.parse(evidence.startedAt!));
+  }
+}
+
+type E4ProcessEvent = { runId: string; pid: number; nonce: string; cwd: string };
+function e4ReadEvents(fixture: E4Fixture): E4ProcessEvent[] {
+  const file = path.join(fixture.base, "e4-process-events.jsonl");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line) as E4ProcessEvent);
+}
+function e4ExpectProcesses(fixture: E4Fixture, earlier: E4ProcessEvent[], plan: E4Acceptance.Plan): void {
+  const events = e4ReadEvents(fixture);
+  expect(events.slice(0, earlier.length)).toEqual(earlier);
+  const started = events.slice(earlier.length);
+  expect(started.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
+  expect(started.every((entry) => entry.pid !== process.pid && entry.cwd === fixture.base)).toBe(true);
+  expect(new Set(events.map((entry) => entry.nonce)).size).toBe(events.length);
+}
+
 async function e4Ready(hostGit = true): Promise<{ fixture: E4Fixture; plan: E4Acceptance.Plan }> {
   const fixture = await e4OpenFixture(hostGit);
   await e4Design(fixture); await e4Generate(fixture);
@@ -4725,7 +4774,7 @@ function e4ExpectRepositoryState(root: ProjectRoot, expected: ReturnType<typeof 
   expectSameDigest(expected.hostFiles, actual.hostFiles); expectSameDigest(expected.docsFiles, actual.docsFiles);
 }
 
-async function e4KeepLayer(fixture: E4Fixture, version: string, layer: Protocol.Layer,
+async function e4ReviewUnchangedLayer(fixture: E4Fixture, version: string, layer: Protocol.Layer,
   reviewer: typeof e3ReviewSubmission = e3ReviewSubmission): Promise<void> {
   const snapshot = e4Data(await readMutationSnapshot({ project: fixture.project,
     version: { kind: "version", id: version } }), "second round " + layer + " source");
@@ -4736,9 +4785,7 @@ async function e4KeepLayer(fixture: E4Fixture, version: string, layer: Protocol.
         ? { kind: "fsd", file: document.file, parent: e3PRD_ROOT }
         : { kind: "tdd", file: document.file, parent: document.file === e3TEST_FILE ? e3FSD_TEST : e3FSD_RESP };
     await e4ReviewApply(fixture.project, layer, scope, {
-      decisions: document.chunks.map((range): Specs.Decision => ({ id: range.id, action: "keep",
-        before: { file: document.file, documentSha256: document.sha256, range },
-        reason: "第二轮完整分析后明确保留同身份正文、关系及测试义务。" })), graph: e3EmptyGraph(),
+      decisions: [], graph: e3EmptyGraph(),
     });
   }
   if (layer === "fsd") {
@@ -4751,14 +4798,15 @@ async function e4KeepLayer(fixture: E4Fixture, version: string, layer: Protocol.
     const before = layer === "tdd" ? e4Data(await readMutationSnapshot({ project: fixture.project,
       version: { kind: "version", id: version } }), "normal reuse before real TDD confirm") : null;
     const historyPath = path.join(fixture.project.metaRoot, "spec-history", version + ".json");
-    const historyBytes = before === null ? null : fs.readFileSync(historyPath);
+    const historyBytes = before !== null && fs.existsSync(historyPath) ? fs.readFileSync(historyPath) : null;
     e4Data(await confirmLayer({ project: fixture.project, layer }), "second " + layer + " confirm");
     if (before !== null) {
       const after = e4Data(await readMutationSnapshot({ project: fixture.project,
         version: { kind: "version", id: version } }), "normal reuse after real TDD confirm");
       expect(after.semantic).toEqual(before.semantic);
       expect(after.history).toEqual(before.history);
-      expect(fs.readFileSync(historyPath)).toEqual(historyBytes);
+      if (historyBytes === null) expect(fs.existsSync(historyPath)).toBe(false);
+      else expect(fs.readFileSync(historyPath)).toEqual(historyBytes);
       if (before.semantic.migration === undefined) expect(after.semantic.migration).toBeUndefined();
       else expect(after.semantic.migration).toEqual(before.semantic.migration);
     }
@@ -4958,15 +5006,14 @@ async function e4SiblingReviewCurrent(fixture: E4Fixture, version: string, layer
   const document = snapshot.semantic.documents.find((entry) => entry.file === scope.file);
   if (document === undefined) throw new Error("Sibling review lost its real document " + scope.file);
   await e4ReviewApply(fixture.project, layer, scope, { graph: e3EmptyGraph(),
-    decisions: document.chunks.map((range): Specs.Decision => {
-      const before = { file: document.file, documentSha256: document.sha256, range };
+    decisions: document.chunks.flatMap((range): Specs.Decision[] => {
       const note = append.get(range.id);
-      if (note === undefined) return { id: range.id, action: "keep", before,
-        reason: "Review the real inherited identity and retain its exact contract and obligations" };
+      if (note === undefined) return [];
       const chunk = snapshot.semantic.chunks.find((entry) => entry.id === range.id);
       if (chunk === undefined) throw new Error("Sibling modification lost its actual chunk " + range.id);
-      return { id: range.id, action: "modify", before, content: chunk.content + "\n" + note + "\n",
-        reason: "Apply the actual beta-only requirement and its downstream contract change" };
+      return [{ id: range.id, action: "modify", before: { file: document.file, documentSha256: document.sha256, range },
+        content: chunk.content + "\n" + note + "\n",
+        reason: "Apply the actual beta-only requirement and its downstream contract change" }];
     }) });
 }
 async function e4SiblingConfirmFsd(fixture: E4Fixture, version: string): Promise<void> {
@@ -5063,6 +5110,8 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
   let firstSnapshot: Specs.MutationSnapshot;
   let firstGeneration: Extract<Awaited<ReturnType<typeof readGenerationRecords>>, { ok: true }>["data"];
   let firstConfirmation: Awaited<ReturnType<typeof e4Confirm>>;
+  let firstPlan: E4Acceptance.Plan;
+  let firstExecution: E4Acceptance.Outcome;
   let merged: Extract<Awaited<ReturnType<typeof mergeVersion>>, { ok: true }>["data"];
   let firstMetadata: Buffer;
   let firstHistory: ReturnType<typeof treeDigest>;
@@ -5119,23 +5168,26 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
       version: { kind: "version", id: e3VERSION } }), "single-root first unchanged complete source");
   }), 300_000);
   beforeEach(() => stage("sibling first actual independent root alpha beta acceptance", async () => {
-    const plan = await e4SiblingConfigure(fixture);
-    const outcome = await e4Run(fixture, plan);
-    expect(outcome.passed, JSON.stringify(outcome.issues)).toBe(true);
-    expect(outcome.exitCode).toBe(0);
+    firstPlan = await e4SiblingConfigure(fixture);
+    firstExecution = await e4Run(fixture, firstPlan);
+    e4ExpectFullPass(firstPlan, firstExecution);
     const events = fs.readFileSync(path.join(fixture.base, "e4-process-events.jsonl"), "utf8")
       .trim().split("\n").map((line) => JSON.parse(line) as { runId: string; pid: number; nonce: string; cwd: string });
-    expect(events.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
+    expect(events.map((entry) => entry.runId).sort()).toEqual(firstPlan.runs.map((entry) => entry.id).sort());
     expect(new Set(events.map((entry) => entry.nonce)).size).toBe(8);
     expect(events.every((entry) => entry.pid !== process.pid && entry.cwd === fixture.base)).toBe(true);
   }), 300_000);
   beforeEach(() => stage("sibling first actual final confirmation after all eight runs", async () => {
+    const events = e4ReadEvents(fixture);
     firstConfirmation = await e4Confirm(fixture, "e4-sibling-first-confirm");
-    expect(firstConfirmation.acceptance.evidence).toHaveLength(8);
+    e4ExpectFullPass(firstPlan, firstConfirmation.acceptance, firstExecution.evidence);
+    e4ExpectProcesses(fixture, events, firstPlan);
   }), 600_000);
   beforeEach(() => stage("sibling first actual D and immutable five-artifact baseline", async () => {
+    const events = e4ReadEvents(fixture);
     merged = e4Data(await mergeVersion({ project: fixture.project,
       version: e3VERSION, accepted: true, confirmationToken: firstConfirmation.confirmationToken }), "single-root actual first merge");
+    expect(e4ReadEvents(fixture)).toEqual(events);
     expect(git(fixture.root.root, ["rev-parse", "refs/tags/" + e3VERSION])).toBe(merged.binding.docsCommit);
     firstMetadata = fs.readFileSync(metaPathOf(fixture.root, e3VERSION));
     firstHistory = treeDigest(path.join(fixture.project.metaRoot, "evidence", e3VERSION));
@@ -5159,7 +5211,7 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
     for (const boundary of boundaries) await e4SiblingReviewCurrent(fixture, second, "fsd",
       e4SiblingFsdScope(boundary), boundary === beta ? new Map([[beta.responsibilities[0]!,
         "Beta 实际增加局部实现约束；保持公共接口身份并在本模块详细设计及测试中重新落实。"]]) : new Map());
-    // A keep in the same modifying batch precedes its newly discovered impact.
+    // Review the affected file after the modification has introduced its new impact.
     // Review each affected TEST again against the actual modified source, leaf first.
     for (const boundary of [beta, root]) await e4SiblingReviewCurrent(fixture, second, "fsd",
       e4SiblingFsdScope(boundary));
@@ -5180,7 +5232,7 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
       { kind: "tdd", file: boundary.testFile, parent: boundary.test },
       boundary === beta ? new Map([[boundary.testRoot, "Beta 测试制品须独立验证本次局部需求并重新生成。"],
         [boundary.testRoot + ":TEST", "核对 beta 新实现约束，旧测试字节不能冒称本次生成。"]]) : new Map());
-    // All beta modifications must precede the final explicit downstream keeps.
+    // Review the new downstream requirements after all beta modifications.
     await e4SiblingReviewCurrent(fixture, second, "tdd",
       { kind: "tdd", file: beta.implementation!.file, parent: beta.responsibilities[0]! });
     for (const boundary of [beta, root]) await e4SiblingReviewCurrent(fixture, second, "tdd",
@@ -5256,11 +5308,16 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
           "require('node:assert/strict').equal(require('./../src/e4_sibling_beta.cjs').localRequirement, 'beta-v2');\n");
       }
       const plan = await e4SiblingConfigure(fixture, second);
-      expect((await e4Run(fixture, plan)).passed).toBe(true);
+      const independent = await e4Run(fixture, plan);
+      e4ExpectFullPass(plan, independent, firstConfirmation.acceptance.evidence);
+      const events = e4ReadEvents(fixture);
       const confirmed = await e4Confirm(fixture, "second requirement", second);
-      expect(confirmed.acceptance.evidence).toHaveLength(8);
+      e4ExpectFullPass(plan, confirmed.acceptance, independent.evidence);
+      e4ExpectProcesses(fixture, events, plan);
+      const beforeMerge = e4ReadEvents(fixture);
       const result = e4Data(await mergeVersion({ project: fixture.project, version: second, accepted: true,
         confirmationToken: confirmed.confirmationToken }), "actual changed second merge");
+      expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
       expect(result.merged).toBe(true);
       expect(result.binding.hostCommit).not.toBe(merged.binding.hostCommit);
       expect(fs.readFileSync(metaPathOf(fixture.root, e3VERSION))).toEqual(firstMetadata);
@@ -5414,18 +5471,12 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
 
   it("preserves a legacy index-only PRD summary through migration, accepted sources and the next discussion while rejecting real summary conflicts", { timeout: 120_000 }, async () => {
     await e3WithEnvironment(async () => {
-      const { root, project } = await e2LegacyMigrationFixture();
       const originalId = "[PRD]-demo", capturedSummary = "原索引摘要 Ω：完整承接旧产品边界";
-      // This labelled legacy fixture models an index-written summary, without
-      // changing the real legacy Markdown or manufacturing current progress.
-      const index = new IndexManager(root).loadBaseline();
-      const indexed = index.chunks.find((entry) => entry.id === originalId);
-      if (indexed === undefined) throw new Error("Legacy fixture lost its real PRD index entry");
-      indexed.summary = capturedSummary;
+      const { root, project } = await e2LegacyMigrationFixture({ indexOnlySummary: capturedSummary });
       const indexFile = path.join(root.meta, "chunks-index.yaml");
-      saveModel(indexFile, index);
-      gitCommitAll(root.root, "legacy index-only summary fixture");
       const indexBytes = fs.readFileSync(indexFile);
+      const producingCommit = e3ReadMergedBinding(root, V).docsCommit;
+      expect(e3GitBytes(root.root, ["show", producingCommit + ":.meta/chunks-index.yaml"])).toEqual(indexBytes);
       const legacy = e3Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "read genuine legacy index summary");
       const original = legacy.semantic.chunks.find((entry) => entry.id === originalId)!;
       const document = legacy.semantic.documents.find((entry) => entry.file === original.file)!;
@@ -5566,6 +5617,57 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
       expect(accepted.source.path).toContain("/changes/");
       expect(current.pending).toEqual(expect.arrayContaining(facts.state.pending));
       expect(e3Data(await readVersionHistory({ project }), "history").versions.map((entry) => entry.version)).toEqual([e3VERSION]);
+    });
+  });
+
+  it("rejects obsolete actions and node removal atomically while preserving their historical wire form", { timeout: T }, async () => {
+    await e3WithEnvironment(async () => {
+      const { project, base } = await e3OpenFixture({ git: false });
+      const scope = { kind: "prd" as const, file: e3PRD_FILE };
+      await e3ReviewApply({ project, layer: "prd", scope, changes: e3PrdChanges() });
+      const readCurrent = async () => e3Data(await readMutationSnapshot({ project,
+        version: { kind: "version", id: e3VERSION } }), "ordinary decision fixture");
+      const current = await readCurrent(), document = current.semantic.documents.find((entry) => entry.file === scope.file)!;
+      const original = current.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)!;
+      const before = (id: string) => ({ file: document.file, documentSha256: document.sha256,
+        range: document.chunks.find((entry) => entry.id === id)! });
+      const actual: Specs.Decision = { id: original.id, action: "modify", before: before(original.id),
+        content: original.content + "\nA real requirement clarification.\n", reason: "Clarify the actual requirement" };
+      const oldActions: Specs.Decision[] = ["keep", "delete"].map((action) => ({ id: e3PRD_ROOT,
+        action: action as "keep" | "delete", before: before(e3PRD_ROOT), reason: "Saved historical action" }));
+      for (const action of oldActions) {
+        const batch = current.history!.batches.at(-1)!;
+        const persisted = JSON.stringify({ ...current.history, batches: [{ ...batch,
+          changes: { decisions: [action], graph: e3EmptyGraph() } }] });
+        const wire = e3Data(decodeRecord({ format: "json", bytes: Buffer.from(persisted) }), "old immutable action record");
+        expect(SpecsChangeHistorySchema.parse(wire.value).batches[0]?.changes.decisions).toEqual([action]);
+      }
+      const remove = e3EmptyGraph();
+      remove.nodes.remove.push(e3PRD_ROOT);
+      const invalid: { changes: Specs.ChangeSet; expected: Protocol.Failure }[] = [
+        ...oldActions.map((action) => ({ changes: { decisions: [actual, action], graph: e3EmptyGraph() },
+          expected: { ok: false as const, code: "SPEC_INVALID" as const,
+            error: "Current discussion decisions only accept add or modify: " + action.id } })),
+        { changes: { decisions: [actual], graph: remove }, expected: { ok: false, code: "MUTATION_CONFLICT",
+          error: "Current proposals cannot remove chunk " + e3PRD_ROOT + ".", details: { retryable: false,
+            effect: "none", issues: [{ code: "MUTATION_CONFLICT", severity: "block", chunk: e3PRD_ROOT,
+              field: "changes.graph.nodes.remove", message: "Current proposals cannot remove chunk " + e3PRD_ROOT + "." }] } } },
+      ];
+      const discussion = e3Data(await reviewLayer({ project, layer: "prd", scope, request: e3REQUEST }), "ordinary PRD review");
+      const input = { project, layer: "prd" as const, request: e3REQUEST, contextToken: discussion.contextToken };
+      const digest = treeDigest(base);
+      for (const { changes, expected } of invalid) {
+        expect(await applyLayerDecision({ ...input, changes })).toEqual(expected);
+        expectSameDigest(digest, treeDigest(base));
+        expect(await readCurrent()).toEqual(current);
+      }
+      const applied = e3Data(await applyLayerDecision({ ...input, changes: { decisions: [actual], graph: e3EmptyGraph() } }), "sparse ordinary change");
+      expect(applied.changed).toEqual([original.id]);
+      expect(applied.retained).toEqual([]);
+      const changed = await readCurrent();
+      expect(changed.history?.batches.at(-1)?.changes.decisions).toEqual([actual]);
+      expect(changed.semantic.chunks.find((entry) => entry.id === e3PRD_ROOT))
+        .toEqual(current.semantic.chunks.find((entry) => entry.id === e3PRD_ROOT));
     });
   });
 
@@ -5819,13 +5921,13 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   it.each([true, false])("confirms hostGit=%s after independent TEST runs and merges a single D using its saved vx.x tag", { timeout: 300_000 }, async (hostGit) => {
     await e4WithEnvironment(async () => {
       const { fixture, plan } = await e4Ready(hostGit);
-      const processEvents = fs.readFileSync(path.join(fixture.base, "e4-process-events.jsonl"));
+      const processEvents = e4ReadEvents(fixture);
       const records = e4Data(await E4Acceptance.readAcceptanceRecords({ project: fixture.project, version: e3VERSION }), "actual evidence");
       expect(records.evidence).toHaveLength(plan.runs.length);
       for (const entry of records.evidence) {
         expect(entry).toMatchObject({ status: "passed", exitCode: 0, signal: null });
         expect(entry.startedAt).not.toBeNull(); expect(entry.finishedAt).not.toBeNull();
-        expect(fs.readFileSync(entry.logRef!, "utf8")).toContain("independent assertions completed");
+        expect(entry.logRef).toBeNull();
       }
       const docsHead = git(fixture.root.root, ["rev-parse", "HEAD"]);
       const working = e4Data(await readLayerWorkingState({ project: fixture.project, version: e3VERSION }), "all accepted file facts before merge");
@@ -5876,19 +5978,38 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         const facts = e4Data<E4Acceptance.CurrentAcceptanceFacts>(await acceptanceFacts.mock.results[0]!.value, "same invocation actual acceptance facts");
         expect(facts.generation.receipts.filter((entry) => entry.active)).toHaveLength(2);
         expect(facts.currentPlan?.sources.artifacts.map((entry) => entry.path).sort()).toEqual([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].sort());
-        expect(confirmed.acceptance.evidence).toEqual(facts.records.evidence.slice().sort((a, b) => a.runId.localeCompare(b.runId)));
+        expect(facts.records.evidence).toEqual(records.evidence);
       } finally {
         generationReads.mockRestore(); acceptanceFacts.mockRestore(); sourceResolvers.mockRestore();
         standaloneSources.mockRestore(); mutationReads.mockRestore(); specReads.mockRestore();
       }
-      expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
-      expect(fs.readFileSync(path.join(fixture.base, "e4-process-events.jsonl"))).toEqual(processEvents);
+      e4ExpectFullPass(plan, confirmed.acceptance, records.evidence);
+      e4ExpectProcesses(fixture, processEvents, plan);
+      const confirmationEvents = e4ReadEvents(fixture);
       expect(confirmed.binding.hostCommit).toBe(hostGit ? git(fixture.base, ["rev-parse", "HEAD"]) : null);
       const record = e4Data(await readFinalConfirmation({ project: fixture.project, version: e3VERSION }), "ordinary confirmation");
       expect(record?.result).toEqual(confirmed);
-      expect(e4Data(await evaluateFinalVersion({ project: fixture.project, version: e3VERSION }), "same final rules").fingerprint).toBe(confirmed.fingerprint);
+      expect(record?.request.source.materialFingerprint).toBe(confirmed.fingerprint);
+      const evaluated = e4Data(await evaluateFinalVersion({ project: fixture.project, version: e3VERSION }), "read-only final evidence evaluation");
+      expect(evaluated.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
+      const byRun = (left: E4Acceptance.Evidence, right: E4Acceptance.Evidence) => left.runId.localeCompare(right.runId);
+      expect([...evaluated.acceptance.evidence].sort(byRun)).toEqual([...confirmed.acceptance.evidence].sort(byRun));
+      const executed = e4Data(await E4Acceptance.readAcceptanceRecords({ project: fixture.project, version: e3VERSION }),
+        "saved actual final TEST evidence");
+      const executionChecks = evaluated.evidence.checks.filter((check) => check.kind === "acceptance");
+      expect(executionChecks).toHaveLength(plan.runs.length);
+      for (const execution of confirmed.acceptance.evidence) {
+        const saved = executed.ledger.records.find((entry) => entry.id === execution.id);
+        if (saved === undefined) throw new Error("No saved record for final TEST " + execution.runId);
+        expect(executed.ledger.activeIds).toContain(execution.id);
+        expect(executionChecks).toContainEqual(expect.objectContaining({ id: execution.id, runId: execution.runId,
+          status: "valid", subjects: [execution.target], sourceFingerprint: execution.sourceFingerprint,
+          recordFingerprint: saved.payloadHash }));
+      }
+      expect(e4ReadEvents(fixture)).toEqual(confirmationEvents);
       const merged = e4Data(await mergeVersion({ project: fixture.project, version: e3VERSION, accepted: true,
         confirmationToken: confirmed.confirmationToken }), "merge");
+      expect(e4ReadEvents(fixture)).toEqual(confirmationEvents);
       const commit = merged.binding.docsCommit!;
       for (const [file, bytes] of sourceBytes) {
         expect(file.startsWith("project-docs/")).toBe(true);
@@ -5911,140 +6032,201 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   describe("source_continuity", () => {
-  it("consumes actual merged TEST references in final confirmation and merge, and rejects later damaged, invalidated or failed evidence", { timeout: 600_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project, root } = fixture, second = "v1.1";
-      await e4Design(fixture); await e4Generate(fixture);
-      const originalPlan = await e4Configure(fixture, { module_generation: "controlled" });
-      const originalOutcome = await e4Run(fixture, originalPlan);
-      expect(originalOutcome.passed).toBe(true);
-      const originalRecords = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: e3VERSION }), "original actual TEST records");
-      const originalLogs = new Map(originalOutcome.evidence.map((entry) => [entry.logRef!, fs.readFileSync(entry.logRef!)]));
-      const first = await e4Confirm(fixture);
-      e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true, confirmationToken: first.confirmationToken }), "actual reference source merge");
-      const originalMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
-      const originalLedgerDirectory = path.join(project.cwd, path.dirname(originalRecords.ledger.index.path));
-      const originalLedgerBytes = treeDigest(originalLedgerDirectory);
-      const eventsFile = path.join(fixture.base, "e4-process-events.jsonl"), originalEvents = fs.readFileSync(eventsFile);
-      e4Data(await openVersion({ project, version: second }), "open actual reference consumer");
-      for (const layer of ["prd", "fsd", "tdd"] as const) await e4KeepLayer(fixture, second, layer);
-      expect(e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "current ledger before configuring references").evidence).toEqual([]);
-      const plan = await e4Configure(fixture, { module_generation: "controlled" }, e4IMPL_ARTIFACT, second);
-      expect(fs.readFileSync(eventsFile)).toEqual(originalEvents);
-      const records = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "configured current reference authority without new execution");
-      expect(records.inherited).toHaveLength(plan.runs.length);
-      expect(records.ledger.records).toHaveLength(plan.runs.length);
-      expect(records.check.passed, JSON.stringify(records.check.issues)).toBe(true);
-      for (const carried of records.inherited!) {
-        const original = originalOutcome.evidence.find((entry) => entry.runId === carried.evidence.runId)!;
-        const physical = originalRecords.ledger.records.find((entry) => entry.id === original.id)!;
-        expect(carried.original).toEqual(physical);
-        expect(carried.reference).toMatchObject({ version: second, kind: "acceptance", schema: "acceptance/1" });
-        expect(records.ledger.activeIds).toContain(carried.reference.id);
-        expect(records.ledger.records.some((entry) => entry.id === original.id)).toBe(false);
-        const payload = JSON.parse(Buffer.from(carried.reference.payload).toString("utf8")) as Record<string, unknown>;
-        expect(Object.keys(payload).sort()).toEqual(["schema", "source", "original", "runId", "target", "sourceFingerprint", "materialFingerprint", "logSha256"].sort());
-        expect(payload).toMatchObject({ schema: "acceptance-reference/1",
-          source: { version: e3VERSION, recordId: physical.id, payloadHash: physical.payloadHash },
-          original: { version: e3VERSION, recordId: physical.id, payloadHash: physical.payloadHash },
-          runId: original.runId, target: original.target, logSha256: e3Sha256(originalLogs.get(original.logRef!)!) });
-        const { sourceFingerprint: _oldSource, reason: _oldReason, ...execution } = original;
-        const { sourceFingerprint, reason, ...projection } = carried.evidence;
-        expect(projection).toEqual(execution);
-        expect(sourceFingerprint).toBe(plan.runFingerprints.find((entry) => entry.runId === original.runId)!.fingerprint);
-        expect(reason).toMatch(/^Reused from merged baseline /);
-        expect(fs.readFileSync(carried.evidence.logRef!)).toEqual(originalLogs.get(original.logRef!));
-      }
-      const confirmed = await e4Confirm(fixture, "consume merged TEST references", second);
-      expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
-      expect(confirmed.acceptance.evidence).toEqual(records.evidence.slice().sort((a, b) => a.runId.localeCompare(b.runId)));
-      expect(e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "confirmation retains the configured original references")).toEqual(records);
-      expect(fs.readFileSync(eventsFile)).toEqual(originalEvents);
-      const saved = e4Data(await readFinalConfirmation({ project, version: second }), "saved reference-bound final confirmation");
-      expect(saved?.result).toEqual(confirmed);
-      const evaluated = e4Data(await evaluateFinalVersion({ project, version: second }), "same reference-aware final rules");
-      expect(evaluated.fingerprint).toBe(confirmed.fingerprint);
-      expect(evaluated.evidence.checks.filter((entry) => entry.kind === "acceptance").map((entry) => entry.id).sort())
-        .toEqual(originalOutcome.evidence.map((entry) => entry.id).sort());
-      for (const carried of records.inherited!) {
-        expect(evaluated.evidence.checks.find((entry) => entry.id === carried.evidence.id)?.recordFingerprint)
-          .not.toBe(carried.original.payloadHash);
-      }
-      const mergeRequest = { project, version: second, accepted: true as const, confirmationToken: confirmed.confirmationToken };
-      const selected = records.inherited!.find((entry) => entry.evidence.runId === "module_generation")!;
-      const referenceFile = path.join(project.cwd, path.dirname(records.ledger.index.path), "records", e3Sha256(selected.reference.id) + ".json");
-      const originalFile = path.join(originalLedgerDirectory, "records", e3Sha256(selected.original.id) + ".json");
-      // Corrupt only existing physical records/logs in labelled negative cases.
-      // Each consumer must reject before changing either repository or running TEST.
-      for (const [name, file] of [["original", originalFile], ["reference", referenceFile], ["log", selected.evidence.logRef!]] as const) {
-        const bytes = fs.readFileSync(file);
-        try {
-          fs.appendFileSync(file, "\nlabelled negative " + name + " corruption\n");
-          const before = e4RepositoryState(root);
-          e4Failure(await readFinalConfirmation({ project, version: second }), name === "log" ? "CONFIRMATION_STALE" : "SOURCE_INVALID");
-          e4Failure(await evaluateFinalVersion({ project, version: second }), name === "log" ? "ACCEPTANCE_FAILED" : "SOURCE_INVALID");
-          e4Failure(await mergeVersion(mergeRequest), name === "log" ? "CONFIRMATION_STALE" : "SOURCE_INVALID");
-          e4ExpectRepositoryState(root, before);
-          expect(fs.readFileSync(eventsFile)).toEqual(originalEvents);
-        } finally { fs.writeFileSync(file, bytes); }
-        expect(e4Data(await readFinalConfirmation({ project, version: second }), "restored exact original authority")?.result).toEqual(confirmed);
-      }
-      const stale = e4Data(E4Acceptance.proposeAcceptanceInvalidation({ records, affected: [e3FSD_TEST],
-        reason: "Labelled negative current module reference invalidation" }), "invalidate physical reference identity");
-      expect(stale.evidenceIds).toEqual([selected.reference.id]);
-      expect(stale.evidenceIds).not.toContain(selected.original.id);
-      const indexFile = path.join(project.cwd, records.ledger.index.path), indexBytes = fs.readFileSync(indexFile);
-      const changed = e4Data(await commitWriteSet({ writeSet: stale.writes }), "persist labelled stale reference negative");
-      try {
-        const before = e4RepositoryState(root);
-        const invalid = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "physical invalidation projects stale");
-        expect(invalid.evidence.find((entry) => entry.id === selected.evidence.id)?.status).toBe("stale");
-        e4Failure(await readFinalConfirmation({ project, version: second }), "CONFIRMATION_STALE");
-        e4Failure(await evaluateFinalVersion({ project, version: second }), "ACCEPTANCE_FAILED");
-        e4Failure(await mergeVersion(mergeRequest), "CONFIRMATION_STALE");
-        e4ExpectRepositoryState(root, before);
-      } finally {
-        fs.writeFileSync(indexFile, indexBytes);
-        for (const file of changed.changed.filter((file) => file !== records.ledger.index.path)) fs.rmSync(path.join(project.cwd, file));
-      }
-      expect(fs.readFileSync(eventsFile)).toEqual(originalEvents);
+    it("uses the actual nonmonotonic parent, reruns all TEST after a failed confirmation, and opens from the restored dual-repository baseline", { timeout: 600_000 }, async () => {
+      await e4WithEnvironment(async () => {
+        const fixture = await e4OpenFixture(), { project, root } = fixture;
+        const second = "v0.9", followup = "v2.1", restoredRound = "v2.2";
+        const snapshot = async (version: Protocol.VersionRef) =>
+          e4Data(await readMutationSnapshot({ project, version }), "current fixture specifications");
+        const merge = async (confirmed: Awaited<ReturnType<typeof e4Confirm>>) => {
+          const processes = e4ReadEvents(fixture);
+          const result = e4Data(await mergeVersion({ project, version: confirmed.version, accepted: true,
+            confirmationToken: confirmed.confirmationToken }), "merge actual confirmed version");
+          expect(e4ReadEvents(fixture)).toEqual(processes);
+          return result;
+        };
+        await e4Design(fixture);
+        await e4Generate(fixture);
+        const firstPlan = await e4Configure(fixture);
+        const firstEvents = e4ReadEvents(fixture);
+        const first = await e4Confirm(fixture);
+        e4ExpectFullPass(firstPlan, first.acceptance);
+        e4ExpectProcesses(fixture, firstEvents, firstPlan);
+        const firstBinding = (await merge(first)).binding;
+        const firstBaseline = await snapshot({ kind: "baseline" });
+        const firstMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
+        const firstLedger = treeDigest(path.join(project.metaRoot, "evidence", e3VERSION));
+        const firstCode = fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT));
 
-      const failureFile = path.join(fixture.base, "fail-module_generation");
-      fs.writeFileSync(failureFile, "later actual current module failure\n");
-      const failed = await e4Run(fixture, plan);
-      expect(failed).toMatchObject({ ran: true, passed: false, exitCode: 7 });
-      expect(failed.evidence.find((entry) => entry.runId === "module_generation")).toMatchObject({ status: "failed", exitCode: 7 });
-      expect(failed.evidence.every((entry) => !originalOutcome.evidence.some((old) => old.id === entry.id))).toBe(true);
-      e4Failure(await readFinalConfirmation({ project, version: second }), "CONFIRMATION_STALE");
-      e4Failure(await evaluateFinalVersion({ project, version: second }), "ACCEPTANCE_FAILED");
-      const beforeRetryEvents = fs.readFileSync(eventsFile, "utf8").trim().split("\n");
-      e4Failure(await confirmVersion({ project, version: second, accepted: true }), "ACCEPTANCE_FAILED");
-      const retryEvents = fs.readFileSync(eventsFile, "utf8").trim().split("\n").slice(beforeRetryEvents.length)
-        .map((line) => (JSON.parse(line) as { runId: string }).runId);
-      expect(retryEvents).toEqual(["module_generation"]);
-      const beforeRejectedMerge = e4RepositoryState(root);
-      e4Failure(await mergeVersion(mergeRequest), "CONFIRMATION_STALE");
-      e4ExpectRepositoryState(root, beforeRejectedMerge);
-      fs.rmSync(failureFile);
-      const beforeRepairEvents = fs.readFileSync(eventsFile, "utf8").trim().split("\n");
-      const repaired = e4Data(await E4Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm" }), "actual repair of latest failed module");
-      expect(repaired).toMatchObject({ ran: true, passed: true, exitCode: 0 });
-      expect(fs.readFileSync(eventsFile, "utf8").trim().split("\n").slice(beforeRepairEvents.length)
-        .map((line) => (JSON.parse(line) as { runId: string }).runId)).toEqual(["module_generation"]);
-      const final = await e4Confirm(fixture, "new actual valid consumer confirmation", second);
-      expect(final.fingerprint).not.toBe(confirmed.fingerprint);
-      expect(e4Data(await readFinalConfirmation({ project, version: second }), "new saved confirmation after actual repair")?.result).toEqual(final);
-      const beforeMergeEvents = fs.readFileSync(eventsFile);
-      expect(e4Data(await mergeVersion({ ...mergeRequest, confirmationToken: final.confirmationToken }), "merge reference consumer after real repair").merged).toBe(true);
-      expect(fs.readFileSync(eventsFile)).toEqual(beforeMergeEvents);
-      expect(e4Data(await E4Acceptance.readAcceptanceView({ project, version: second, mode: "historical" }), "merged current and inherited TEST history").check.passed).toBe(true);
-      expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(originalMetadata);
-      expectSameDigest(originalLedgerBytes, treeDigest(originalLedgerDirectory));
-      expect(e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: e3VERSION }), "original merged execution authority remains immutable").ledger).toEqual(originalRecords.ledger);
-      for (const [file, bytes] of originalLogs) expect(fs.readFileSync(file)).toEqual(bytes);
+        expect(e4Data(await openVersion({ project, version: second }), "open lower numbered second version"))
+          .toMatchObject({ basedOn: e3VERSION, binding: { codeBase: firstBinding.hostCommit } });
+        await e4ExpectFreshBaselineRound(project, second, firstBaseline);
+        const secondVersion = { kind: "version", id: second } as const;
+        const opened = (await snapshot(secondVersion)).semantic;
+        const prd = opened.documents.find((entry) => entry.file === e3PRD_FILE)!;
+        const requirement = opened.chunks.find((entry) => entry.id === e3PRD_REQ)!;
+        const range = prd.chunks.find((entry) => entry.id === requirement.id)!;
+        const note = "2. WHEN the implementation is revised THEN the full test plan still applies.";
+        await e4ReviewApply(project, "prd", { kind: "prd", file: prd.file }, { graph: e3EmptyGraph(), decisions: [{
+          id: requirement.id, action: "modify", before: { file: prd.file, documentSha256: prd.sha256, range },
+          content: requirement.content + "\n" + note + "\n", reason: "Record the actual second-round requirement",
+        }] });
+        e4Data(await confirmLayer({ project, layer: "prd" }), "second PRD confirmed");
+        for (const layer of ["fsd", "tdd"] as const) await e4ReviewUnchangedLayer(fixture, second, layer);
+        const reused = await e4ReadNormalGeneration(project, second);
+        expect(reused.reuses.filter((entry) => entry.active).map((entry) => entry.target).sort())
+          .toEqual([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].sort());
+        expect(e4Data(await readVersionArtifacts({ project, version: second }), "unchanged artifacts need no backup").entries).toEqual([]);
+        const revisedCode = e4Implementation + "exports.secondRevision = true;\n";
+        await e4WriteReceipt(project, await e4Prepare(project), revisedCode);
+        expect(e4Data(await readVersionArtifacts({ project, version: second }), "the sole changed artifact keeps its original").entries)
+          .toEqual([expect.objectContaining({ target: e4IMPL_ARTIFACT, state: "loaded", sha256: e3Sha256(firstCode) })]);
+        const plan = await e4Configure(fixture, { module_generation: "controlled" }, e4IMPL_ARTIFACT, second);
+        const independent = await e4Run(fixture, plan);
+        e4ExpectFullPass(plan, independent, first.acceptance.evidence);
+        const beforeConfirm = e4ReadEvents(fixture);
+        const confirmed = await e4Confirm(fixture, "second actual complete confirmation", second);
+        e4ExpectFullPass(plan, confirmed.acceptance, [...first.acceptance.evidence, ...independent.evidence]);
+        e4ExpectProcesses(fixture, beforeConfirm, plan);
+        expect(e4Data(await readFinalConfirmation({ project, version: second }), "latest successful confirmation")?.result).toEqual(confirmed);
+
+        const failureFile = path.join(fixture.base, "fail-module_generation");
+        fs.writeFileSync(failureFile, "fail a later confirmation\n");
+        const beforeFailure = e4ReadEvents(fixture);
+        e4Failure(await confirmVersion({ project, version: second, accepted: true }), "ACCEPTANCE_FAILED");
+        e4ExpectProcesses(fixture, beforeFailure, plan);
+        const history = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "actual failed final invocation");
+        const failed = history.evidence.filter((entry) => entry.status === "failed");
+        expect(failed).toEqual([expect.objectContaining({ runId: "module_generation", target: e3FSD_TEST,
+          status: "failed", exitCode: 7, logRef: null, startedAt: expect.any(String), finishedAt: expect.any(String) })]);
+        expect(confirmed.acceptance.evidence.some((entry) => entry.id === failed[0]!.id)).toBe(false);
+        const failureState = e4RepositoryState(root);
+        const rejected = e4Failure(await mergeVersion({ project, version: second, accepted: true,
+          confirmationToken: confirmed.confirmationToken }));
+        expect(["CONFIRMATION_REQUIRED", "CONFIRMATION_STALE"]).toContain(rejected.code);
+        e4ExpectRepositoryState(root, failureState);
+        fs.rmSync(failureFile);
+        const beforeRetry = e4ReadEvents(fixture);
+        const retried = await e4Confirm(fixture, "new whole-plan success after failure", second);
+        e4ExpectFullPass(plan, retried.acceptance, history.evidence);
+        e4ExpectProcesses(fixture, beforeRetry, plan);
+        expect(retried.confirmationToken).not.toBe(confirmed.confirmationToken);
+        const secondBinding = (await merge(retried)).binding;
+        expect(secondBinding.hostCommit).not.toBe(firstBinding.hostCommit);
+        const secondBaseline = await snapshot({ kind: "baseline" });
+        expect(secondBaseline.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)?.content).toContain(note);
+        expect(fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT), "utf8")).toBe(revisedCode);
+        expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(firstMetadata);
+        expectSameDigest(firstLedger, treeDigest(path.join(project.metaRoot, "evidence", e3VERSION)));
+
+        expect(e4Data(await openVersion({ project, version: followup }), "open from latest effective merge"))
+          .toMatchObject({ basedOn: second, binding: { codeBase: secondBinding.hostCommit } });
+        await e4ExpectFreshBaselineRound(project, followup, secondBaseline);
+        e4Data(await executeRevert({ project, target: { kind: "discard", version: followup }, confirm: true }), "discard the unused follow-up");
+        const selection = { kind: "merged" as const, version: e3VERSION };
+        const preview = e4Data(await planRevert({ project, target: selection }), "preview restore of the higher numbered original");
+        expect(preview.binding).toEqual(firstBinding);
+        e4Data(await executeRevert({ project, target: selection, confirm: true, expectedFingerprint: preview.fingerprint }), "restore first actual D and C");
+        expect(git(root.root, ["rev-parse", "HEAD"])).toBe(firstBinding.docsCommit);
+        expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(firstBinding.hostCommit);
+        expect(fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT))).toEqual(firstCode);
+        expect(await snapshot({ kind: "baseline" })).toEqual(firstBaseline);
+        expect(e4Data(await openVersion({ project, version: restoredRound }), "open from restored baseline"))
+          .toMatchObject({ basedOn: e3VERSION, binding: { codeBase: firstBinding.hostCommit } });
+        await e4ExpectFreshBaselineRound(project, restoredRound, firstBaseline);
+      });
     });
-  });
+    it("reads saved legacy execution and reuse records when the original machine log is absent", { timeout: 300_000 }, async () => {
+      await e4WithEnvironment(async () => {
+        const fixture = await e4OpenFixture(), { project } = fixture;
+        await e4Design(fixture);
+        await e4Generate(fixture);
+        const plan = await e4Configure(fixture);
+        const first = await e4Confirm(fixture);
+        e4ExpectFullPass(plan, first.acceptance);
+        e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
+          confirmationToken: first.confirmationToken }), "historical fixture source merge");
+        const second = "v1.1";
+        e4Data(await openVersion({ project, version: second }), "historical fixture reference owner");
+        const registry = await import("../src/evidence/registry.js");
+        const ledger = async (version: string) => e4Data(await registry.readRecords({ project, version,
+          kind: "acceptance" }), "read exact acceptance ledger for the historical fixture");
+        const append = async (record: import("../src/evidence/registry.js").Record<string>) => {
+          const writes = e4Data(registry.proposeRecord({ project, record, existing: await ledger(record.version) }), "materialize historical fixture record");
+          e4Data(await commitWriteSet({ writeSet: writes }), "write historical compatibility input");
+        };
+        // Construct the old wire records only after the genuine source version has merged.
+        const observed = first.acceptance.evidence.find((entry) => entry.runId === "module_generation")!;
+        const physical = (await ledger(e3VERSION)).records.find((entry) => entry.id === observed.id)!;
+        const execution = JSON.parse(Buffer.from(physical.payload).toString("utf8")) as {
+          schema: string; evidence: E4Acceptance.Evidence; command: E4Acceptance.Command; materialFingerprint: string;
+        };
+        const oldLog = path.join(fixture.base, "other-machine", "project-docs", ".meta", "acceptance", e3VERSION, "logs", "module.log");
+        const logSha256 = e3Sha256("legacy console output, unavailable here");
+        const legacyResult: E4Acceptance.Evidence = { ...observed, id: "legacy-recorded-module", logRef: oldLog };
+        const payload = Buffer.from(JSON.stringify({ ...execution, evidence: legacyResult, logSha256 }));
+        const original = { ...physical, id: legacyResult.id, payload, payloadHash: e3Sha256(payload),
+          recordedAt: new Date(Date.parse(physical.recordedAt) + 1).toISOString() };
+        await append(original);
+        const finalFile = path.join(project.metaRoot, "spec-confirmations", e3VERSION + ".json");
+        const saved = JSON.parse(fs.readFileSync(finalFile, "utf8")) as import("../src/versioning/version-manager.js").FinalConfirmationRecord;
+        const { instanceId, ...request } = saved.request;
+        fs.writeFileSync(finalFile, JSON.stringify({ ...saved, schema: "ait-final-confirmation/1",
+          request: { ...request, creationMutationId: instanceId }, result: { ...saved.result,
+            acceptance: { ...saved.result.acceptance, evidence: saved.result.acceptance.evidence.map((entry) =>
+              entry.id === observed.id ? legacyResult : entry) } } }));
+        const pointer = { version: e3VERSION, recordId: original.id, payloadHash: original.payloadHash };
+        const referencePayload = { schema: "acceptance-reference/1", source: pointer, original: pointer,
+          runId: legacyResult.runId, target: legacyResult.target, sourceFingerprint: legacyResult.sourceFingerprint,
+          materialFingerprint: execution.materialFingerprint, logSha256 };
+        const referenceBytes = Buffer.from(JSON.stringify(referencePayload));
+        const reference = { ...original, version: second, id: "legacy-reused-module", payload: referenceBytes,
+          payloadHash: e3Sha256(referenceBytes) };
+        await append(reference);
 
+        const before = e4RepositoryState(fixture.root), beforeEvents = e4ReadEvents(fixture);
+        expect(fs.existsSync(oldLog)).toBe(false);
+        const view = e4Data(await E4Acceptance.readAcceptanceView({ project, version: e3VERSION,
+          mode: "historical" }), "old structured execution without its console file");
+        expect(view.check.passed).toBe(true);
+        expect(view.evidence.find((entry) => entry.runId === observed.runId)).toEqual(legacyResult);
+        const current = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "old saved reuse lookup");
+        expect(current.inherited).toHaveLength(1);
+        const savedReuse = current.inherited![0]!;
+        expect(savedReuse.original).toMatchObject({ id: original.id, version: e3VERSION, payloadHash: original.payloadHash });
+        expect(Buffer.from(savedReuse.original.payload)).toEqual(payload);
+        expect(savedReuse.reference).toMatchObject({ id: reference.id, version: second, payloadHash: reference.payloadHash });
+        expect(Buffer.from(savedReuse.reference.payload)).toEqual(referenceBytes);
+        expect(savedReuse.evidence).toEqual({ ...legacyResult,
+          reason: "Reused from merged baseline " + e3VERSION + " (" + reference.id + ")" });
+        expect(e4ReadEvents(fixture)).toEqual(beforeEvents);
+        e4ExpectRepositoryState(fixture.root, before);
+        expect(fs.existsSync(oldLog)).toBe(false);
+
+        // Bad structured records remain errors even though logs are optional at query time.
+        const originalFile = path.join(project.cwd, path.dirname((await ledger(e3VERSION)).index.path), "records", e3Sha256(original.id) + ".json");
+        const referenceFile = path.join(project.cwd, path.dirname(current.ledger.index.path), "records", e3Sha256(reference.id) + ".json");
+        for (const file of [originalFile, referenceFile]) {
+          const bytes = fs.readFileSync(file);
+          try {
+            fs.appendFileSync(file, "\ninvalid historical data\n");
+            const damaged = e4RepositoryState(fixture.root);
+            e4Failure(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "SOURCE_INVALID");
+            e4ExpectRepositoryState(fixture.root, damaged);
+          } finally { fs.writeFileSync(file, bytes); }
+        }
+        e4ExpectRepositoryState(fixture.root, before);
+        const circularId = "legacy-circular-module";
+        const circularPayload = Buffer.from(JSON.stringify({ ...referencePayload,
+          source: { version: second, recordId: circularId, payloadHash: reference.payloadHash } }));
+        await append({ ...reference, id: circularId, payload: circularPayload, payloadHash: e3Sha256(circularPayload),
+          recordedAt: new Date(Date.parse(reference.recordedAt) + 1).toISOString() });
+        const circularFixture = e4RepositoryState(fixture.root);
+        e4Failure(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "SOURCE_INVALID");
+        e4ExpectRepositoryState(fixture.root, circularFixture);
+        expect(e4ReadEvents(fixture)).toEqual(beforeEvents);
+      });
+    });
   });
 
   it("preserves unrelated staged and working content while committing only approved artifacts and specifications", { timeout: 300_000 }, async () => {
@@ -6277,12 +6459,11 @@ async function e4MigrationReady(): Promise<{ fixture: E4Fixture; plan: E4Accepta
   // state below is established only by current lifecycle APIs and real receipts.
   const { root } = makeEnv();
   writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
-  gitCommitAll(root.root, "E4 legacy repository identity");
-  const legacy = await generatedVersion(root);
-  await legacy.vm.versionConfirm(V); await versionMerge(root, V);
   const auxiliary = "project-docs/docs/legacy-note.txt";
   fs.writeFileSync(path.join(root.cwd, auxiliary), "old unchunked note, explicitly archived later\n");
-  gitCommitAll(root.root, "E4 explicit legacy auxiliary source");
+  gitCommitAll(root.root, "E4 legacy repository identity and auxiliary source");
+  const legacy = await generatedVersion(root);
+  await legacy.vm.versionConfirm(V); await versionMerge(root, V);
   const legacyHistory = metaHistoryDigests(root.meta);
   const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
   const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "migration real legacy baseline");
@@ -6322,17 +6503,11 @@ async function e4MigrationReady(): Promise<{ fixture: E4Fixture; plan: E4Accepta
   implementation.graph.artifactBindings.set[0]!.target = "src/demo.ts";
   await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, implementation);
   const current = await snapshot();
-  const document = current.semantic.documents.find((entry) => entry.file === e3IMPL_FILE);
-  if (document === undefined) throw new Error("Migration replacement target was not born");
-  const decisions: Specs.ChangeSet = { decisions: document.chunks.map((range) => ({
-    id: range.id, action: "keep", before: { file: document.file, documentSha256: document.sha256, range },
-    reason: "保留刚讨论且真实存在的新目标完整设计。" })), graph: e3EmptyGraph() };
-  const replace = e3MigrationChanges({ snapshot: current.semantic, layer: "tdd", changes: decisions, artifacts: true });
-  if (replace.migration === undefined) throw new Error("Migration disposition helper returned no explicit source decisions");
-  replace.migration.artifacts = replace.migration.artifacts.map((entry) => ({ ...entry, action: "regenerate",
-    reason: "新实现需要实际写入和真实回执，不能把旧字节自报为兼容。" }));
+  expect(current.semantic.documents.some((entry) => entry.file === e3IMPL_FILE)).toBe(true);
+  const replace = e3MigrationChanges({ snapshot: current.semantic, layer: "tdd",
+    changes: { decisions: [], graph: e3EmptyGraph() }, artifacts: "regenerate" });
   await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, replace);
-  await e4KeepTestDesign(project);
+  await e4ReviewTestDesign(project);
   e4Data(await confirmLayer({ project, layer: "tdd" }), "migration TDD confirm");
   await e4Generate(fixture, "src/demo.ts");
   const plan = await e4Configure(fixture, {}, "src/demo.ts");
@@ -6381,45 +6556,33 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
       expect(originals.entries.filter((entry) => entry.target === e4TEST_ARTIFACT)).toEqual([
         { target: e4TEST_ARTIFACT, owner: e3TEST_ROOT, tdd: e3TEST_FILE, state: "absent" },
       ]);
-      const originalLogs = new Map(originalAcceptance.evidence.map((entry) => [entry.logRef!, fs.readFileSync(entry.logRef!)]));
-      const processEvents = fs.readFileSync(path.join(fixture.base, "e4-process-events.jsonl"));
+      const processEvents = e4ReadEvents(fixture);
       const firstConfirmation = await e4Confirm(fixture, "ordinary migration before rework");
-      expect(firstConfirmation.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
-      expect(firstConfirmation.acceptance.evidence.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
+      e4ExpectFullPass(plan, firstConfirmation.acceptance, originalAcceptance.evidence);
+      e4ExpectProcesses(fixture, processEvents, plan);
+      const beforeReopen = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: e3VERSION }), "migration saved results before reopen");
       e4Data(await reopenLayer({ project, layer: "tdd" }), "migration actual TDD-only reopen");
       expect(e4Data(await readFinalConfirmation({ project, version: e3VERSION }), "migration reopen expires its actual first final confirmation")).toBeNull();
-      await e4KeepLayer(fixture, e3VERSION, "tdd");
+      await e4ReviewUnchangedLayer(fixture, e3VERSION, "tdd");
       const qualified = e4Data(await E4Acceptance.readCurrentAcceptanceFacts({ project, version: e3VERSION }), "migration current source-qualified original TEST facts");
-      expect(qualified.records.check.passed, JSON.stringify(qualified.records.check.issues)).toBe(true);
       expect(qualified.generation.check.passed, JSON.stringify(qualified.generation.check.issues)).toBe(true);
       expect(qualified.generation.receipts.filter((entry) => entry.target === e4TEST_ARTIFACT)).toEqual([newTestReceipt]);
       expect(qualified.generation.deliveries.filter((entry) => entry.target === e4TEST_ARTIFACT)).toEqual([newTestDelivery]);
       expect(qualified.snapshot.migration?.artifactStates.some((entry) => entry.sourcePath === e4TEST_ARTIFACT)).toBe(false);
-      expect(qualified.currentPlan?.reusableEvidenceIds.slice().sort()).toEqual(originalAcceptance.evidence.map((entry) => entry.id).sort());
-      expect(qualified.records.ledger.activeIds).toEqual(originalAcceptance.ledger.activeIds);
-      expect(qualified.records.ledger.records).toEqual(originalAcceptance.ledger.records);
+      expect(qualified.records.ledger.records).toEqual(beforeReopen.ledger.records);
       for (const original of originalGeneration.ledger.records) {
         expect(qualified.generation.ledger.records.find((entry) => entry.id === original.id)).toEqual(original);
       }
-      for (const original of originalAcceptance.evidence) {
-        const projected = qualified.records.evidence.find((entry) => entry.id === original.id)!;
-        const { sourceFingerprint: _originalSource, reason: _originalReason, ...execution } = original;
-        const { sourceFingerprint: _currentSource, reason: _currentReason, ...currentExecution } = projected;
-        expect(currentExecution).toEqual(execution);
-        expect(projected.status).toBe("passed");
-        expect(fs.readFileSync(projected.logRef!)).toEqual(originalLogs.get(original.logRef!));
-      }
+      const beforeReconfirm = e4ReadEvents(fixture);
       const confirmed = await e4Confirm(fixture);
-      expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
-      expect(confirmed.acceptance.evidence).toEqual(qualified.records.evidence.slice().sort((a, b) => a.runId.localeCompare(b.runId)));
-      expect(fs.readFileSync(path.join(fixture.base, "e4-process-events.jsonl"))).toEqual(processEvents);
-      expect(confirmed.acceptance.evidence.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
+      e4ExpectFullPass(qualified.currentPlan ?? plan, confirmed.acceptance, beforeReopen.evidence);
+      e4ExpectProcesses(fixture, beforeReconfirm, qualified.currentPlan ?? plan);
+      const beforeMerge = e4ReadEvents(fixture);
       expect(e4Data(await readFinalConfirmation({ project, version: e3VERSION }), "migration qualified final consumer")?.result).toEqual(confirmed);
       const merged = e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
         confirmationToken: confirmed.confirmationToken }), "migration merge");
       expect(merged.merged).toBe(true);
-      expect(fs.readFileSync(path.join(fixture.base, "e4-process-events.jsonl"))).toEqual(processEvents);
-      for (const [file, bytes] of originalLogs) expect(fs.readFileSync(file)).toEqual(bytes);
+      expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
       expect(fs.existsSync(path.join(fixture.base, auxiliary))).toBe(false);
       expect(e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "migrated baseline").semantic.profile).toBe("spec-evolution/1");
       expect(e4Data(await readVersionSnapshot({ project, version: e3VERSION }), "migration history"))
@@ -6521,7 +6684,7 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
       }] };
       e3Data(await applyLayerDecision({ project, layer: "tdd", request: e3REQUEST, contextToken: discussed.contextToken,
         changes: implementation, includeArtifactPaths: [selected] }), "original configuration adoption");
-      await e3KeepTestDesignAfterCoverageBirth(project);
+      await e3ReviewTestDesignAfterCoverageBirth(project);
       e3Data(await confirmLayer({ project, layer: "tdd" }), "source-bound first reuse");
       const fixture: E4Fixture = { base: root.cwd, root, project, baseline: (await snapshot()), startBytes: original };
       const program = (epoch: number) => [
@@ -6569,15 +6732,13 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
       expect(fs.readFileSync(path.join(root.cwd, optional))).toEqual(optionalBytes);
       expect(fs.statSync(path.join(root.cwd, optional)).mode & 0o777).toBe(optionalMode);
       e3Data(await reopenLayer({ project, layer: "tdd" }), "fresh adoption analysis");
-      const retained = (await snapshot()).semantic.documents.find((entry) => entry.file === e3IMPL_FILE)!;
       const scope = { kind: "tdd" as const, file: e3IMPL_FILE, parent: e3FSD_RESP };
       const newDiscussion = e3Data(await reviewLayer({ project, layer: "tdd", request: e3REQUEST, scope,
         includeArtifactPaths: [selected] }), "selected original reanalysis");
       e3Data(await applyLayerDecision({ project, layer: "tdd", request: e3REQUEST, contextToken: newDiscussion.contextToken,
         includeArtifactPaths: [selected], changes: { graph: e3EmptyGraph(), migration: implementation.migration!,
-          decisions: retained.chunks.map((range) => ({ id: range.id, action: "keep", before: {
-            file: retained.file, documentSha256: retained.sha256, range }, reason: "重新读原配置后保留完整相容设计。" })) } }), "fresh selected keep");
-      await e3KeepTestDesignAfterCoverageBirth(project);
+          decisions: [] } }), "fresh review of the selected original and its unchanged design");
+      await e3ReviewTestDesignAfterCoverageBirth(project);
       e3Data(await confirmLayer({ project, layer: "tdd" }), "fresh adoption reuse");
       await e4WriteReceipt(project, await e4Prepare(project, e3TEST_FILE), program(2));
       const configure = async (version: string) => {
@@ -6600,7 +6761,7 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
       e3Data(await mergeVersion({ project, version: e3VERSION, accepted: true, confirmationToken: confirmed.confirmationToken }), "adoption merge");
       const historyBytes = fs.readFileSync(metaPathOf(root, e3VERSION));
       e3Data(await openVersion({ project, version: "v1.1" }), "ordinary adoption successor");
-      for (const layer of ["prd", "fsd", "tdd"] as const) await e4KeepLayer(fixture, "v1.1", layer, fileReview);
+      for (const layer of ["prd", "fsd", "tdd"] as const) await e4ReviewUnchangedLayer(fixture, "v1.1", layer, fileReview);
       const normal = e3Data(await readGenerationRecords({ project, version: { kind: "version", id: "v1.1" } }), "ordinary source reuse");
       expect(normal.receipts).toEqual([]); expect(normal.deliveries).toEqual([]);
       expect(normal.reuses.filter((entry) => entry.active)).toHaveLength(2);
@@ -6619,7 +6780,7 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
 
 
 describe("unit_generation_coordinator | unit_version_manager | v034_reuse_regeneration", () => {
-  it("regenerates one verified reused artifact under its confirmed design and reruns only the affected real TEST processes", { timeout: 300_000 }, async () => {
+  it("regenerates one verified reused artifact under its confirmed design and reruns every required real TEST process", { timeout: 300_000 }, async () => {
     await e3WithEnvironment(async () => {
       const fixture = await e3MigrationArtifactDesign("reuse");
       const { project, root, original } = fixture;
@@ -6708,22 +6869,17 @@ console.log('v034 independent assertions completed run=' + runId);
       expect(firstRun.evidence).toHaveLength(3);
       const firstResults = await acceptance();
       expect(firstResults.check.passed, JSON.stringify(firstResults.check.issues)).toBe(true);
-      const logs = new Map<string, Buffer>();
       for (const result of firstResults.evidence) {
-        expect(result).toMatchObject({ status: "passed", exitCode: 0, signal: null });
+        expect(result).toMatchObject({ status: "passed", exitCode: 0, signal: null, logRef: null });
         expect(result.startedAt).not.toBeNull(); expect(result.finishedAt).not.toBeNull();
-        if (result.logRef === null) throw new Error("A real passed v034 result has no execution log");
-        const log = fs.readFileSync(result.logRef);
-        expect(log.toString("utf8")).toContain("v034 independent assertions completed run=" + result.runId);
-        logs.set(result.id, log);
         const stored = firstResults.ledger.records.find((entry) => entry.id === result.id);
         if (stored === undefined) throw new Error("v034 actual execution is absent from its ledger");
         const payload = JSON.parse(Buffer.from(stored.payload).toString("utf8")) as {
-          evidence: E4Acceptance.Evidence; command: E4Acceptance.Command; logSha256: string;
+          evidence: E4Acceptance.Evidence; command: E4Acceptance.Command; logSha256?: string;
         };
         expect(payload.evidence).toEqual(result);
         expect(payload.command).toEqual(firstPlan.runs.find((run) => run.id === result.runId)!.command);
-        expect(payload.logSha256).toBe(e3Sha256(log));
+        expect(payload.logSha256).toBeUndefined();
         const sourcePaths = stored.manifest.sources.filter((source) => source.kind === "artifact").map((source) => source.id).sort();
         expect(sourcePaths).toEqual(result.runId === "quality_generation_test" ? [e3TEST_ARTIFACT] : [target, e3TEST_ARTIFACT].sort());
       }
@@ -6882,39 +7038,29 @@ console.log('v034 independent assertions completed run=' + runId);
         expect(invalidated.evidence.find((entry) => entry.id === previous.id)).toMatchObject({ status: "stale", logRef: previous.logRef });
         expect(invalidated.ledger.activeIds).not.toContain(previous.id);
       }
-      for (const previous of firstResults.evidence) expect(fs.readFileSync(previous.logRef!)).toEqual(logs.get(previous.id));
       const refreshed = await refreshPlan(firstPlan.runs);
       expect(refreshed.runs).toEqual(firstPlan.runs);
-      expect(refreshed.reusableEvidenceIds).toEqual([quality.id]);
       expect(refreshed.runFingerprints.find((run) => run.runId === quality.runId))
         .toEqual(firstPlan.runFingerprints.find((run) => run.runId === quality.runId));
-      const rerun = e3Data(await E4Acceptance.executeAcceptance({ project, plan: refreshed, purpose: "version.confirm" }), "v034 rerun only stale business processes");
-      expect(rerun).toMatchObject({ ran: true, passed: true, exitCode: 0, changedFiles: [], issues: [] });
-      expect(rerun.evidence.find((entry) => entry.runId === quality.runId)).toEqual(quality);
+      const rerun = e3Data(await E4Acceptance.executeAcceptance({ project, plan: refreshed, purpose: "version.confirm" }), "v034 full required rerun");
+      e4ExpectFullPass(refreshed, rerun, firstResults.evidence);
       const final = await acceptance();
       expect(final.check.passed, JSON.stringify(final.check.issues)).toBe(true);
-      expect(final.ledger.activeIds).toHaveLength(3);
-      expect(final.evidence.find((entry) => entry.id === quality.id)).toEqual(quality);
-      expect(fs.readFileSync(quality.logRef!)).toEqual(logs.get(quality.id));
-      for (const result of rerun.evidence.filter((entry) => entry.runId !== quality.runId)) {
-        expect(result).toMatchObject({ status: "passed", exitCode: 0, signal: null });
-        const previous = firstResults.evidence.find((entry) => entry.runId === result.runId)!;
-        expect(result.id).not.toBe(previous.id); expect(result.logRef).not.toBe(previous.logRef);
-        expect(fs.readFileSync(result.logRef!, "utf8")).toContain("v034 independent assertions completed run=" + result.runId);
-      }
+      for (const saved of firstResults.ledger.records) expect(final.ledger.records.find((entry) => entry.id === saved.id)).toEqual(saved);
       const finalEvents = events();
+      const latest = finalEvents.slice(firstEvents.length);
       expect(finalEvents.slice(0, firstEvents.length)).toEqual(firstEvents);
-      expect(finalEvents.slice(firstEvents.length).map((entry) => entry.runId).sort()).toEqual(["module_generation", "unit_generation_impl"]);
-      expect(finalEvents.filter((entry) => entry.runId === quality.runId)).toHaveLength(1);
-      expect(finalEvents.slice(firstEvents.length).every((entry) => entry.businessExports.includes("generateValue") && entry.pid !== process.pid && entry.cwd === project.cwd)).toBe(true);
-      expect(new Set(finalEvents.map((entry) => entry.nonce)).size).toBe(5);
-      expect(finalEvents).toHaveLength(5);
+      expect(latest.map((entry) => entry.runId).sort()).toEqual(runIds);
+      expect(latest.filter((entry) => entry.runId !== quality.runId).every((entry) => entry.businessExports.includes("generateValue"))).toBe(true);
+      expect(latest.every((entry) => entry.pid !== process.pid && entry.cwd === project.cwd)).toBe(true);
+      expect(new Set(finalEvents.map((entry) => entry.nonce)).size).toBe(6);
+      expect(finalEvents).toHaveLength(6);
     });
   });
 });
 
 describe("unit_generation_coordinator | unit_version_manager | module_versioning_versioning_tests | v036_inherited_retirement", () => {
-  it("keeps A's real migration deletion through the B and C baselines, rejects damaged historical evidence and still gates a new current retirement", { timeout: 600_000 }, async () => {
+  it("keeps A's real migration deletion through the B and C baselines, rejects damaged historical evidence and refuses a new ordinary retirement", { timeout: 600_000 }, async () => {
     await e3WithEnvironment(async () => {
       const Generation = await import("../src/orchestration/generation-receipts.js");
       const Api = await import("../src/api/operations.js");
@@ -6939,15 +7085,10 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
         decision.content = decision.content.replaceAll(e3TEST_ARTIFACT, e4TEST_ARTIFACT);
       }
       testBirth.graph.artifactBindings.set[0]!.target = e4TEST_ARTIFACT;
-      const retirement = e3MigrationChanges({ snapshot: before.semantic, layer: "tdd", changes: testBirth });
-      retirement.migration!.chunks = retirement.migration!.chunks.map((entry) => ({ ...entry,
-        action: "retire", target_ids: [], reason: "完整审阅后明确退役旧 TDD；保留不可变旧来源供真实删除交付。" }));
-      retirement.migration!.artifacts = before.semantic.migration!.artifacts.filter((entry) => entry.owner !== null)
-        .map((entry) => ({ source_path: entry.path, before_sha256: entry.sha256,
-          action: "retire", target_tdd_root: null, reason: "旧属主与制品明确退出，必须由本轮实际删除回执闭合。" }));
+      const retirement = e3MigrationChanges({ snapshot: before.semantic, layer: "tdd", changes: testBirth, artifacts: "retire" });
       await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, changes: retirement });
       await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP }, changes: e3ImplementationTddBirth() });
-      await e3KeepTestDesignAfterCoverageBirth(project);
+      await e3ReviewTestDesignAfterCoverageBirth(project);
       e4Data(await confirmLayer({ project, layer: "tdd" }), "v036 A actual confirmed retirement design");
       await e4Generate(fixture, e3IMPL_ARTIFACT);
 
@@ -6983,11 +7124,12 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       const aRecords = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: e3VERSION } }), "v036 A original generation records");
       expect(aRecords.receipts.filter((entry) => entry.active && entry.artifactAction === "delete")).toEqual([receipt]);
       const aPlan = await e4Configure(fixture, {}, e3IMPL_ARTIFACT);
-      expect((await e4Run(fixture, aPlan)).passed).toBe(true);
-      const aEvents = fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"));
+      const aRun = await e4Run(fixture, aPlan);
+      e4ExpectFullPass(aPlan, aRun);
+      const aEvents = e4ReadEvents(fixture);
       const aConfirmed = await e4Confirm(fixture, "v036 A final confirmation");
-      expect(aConfirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
-      expect(fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"))).toEqual(aEvents);
+      e4ExpectFullPass(aPlan, aConfirmed.acceptance, aRun.evidence);
+      e4ExpectProcesses(fixture, aEvents, aPlan);
       e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
         confirmationToken: aConfirmed.confirmationToken }), "v036 A migration merge");
       const promoted = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "v036 A promoted baseline");
@@ -7039,121 +7181,80 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
         expect(e4Data(await openVersion({ project, version }), "v036 real successor open"))
           .toMatchObject({ phase: "empty", basedOn });
         await e4ExpectFreshBaselineRound(project, version, previous);
-        for (const layer of ["prd", "fsd", "tdd"] as const) await e4KeepLayer(fixture, version, layer);
+        for (const layer of ["prd", "fsd", "tdd"] as const) await e4ReviewUnchangedLayer(fixture, version, layer);
         const current = await assertHistoricalDeletion(version);
 
         if (version === "v1.1") {
-          // Fault injection is confined to this TEST's genuine temporary project.
-          // Restore the exact original evidence bytes before continuing B and C.
+          // Completed retirements create no successor obligation. Artifact reuse in B
+          // still verifies its source against A's indexed generation ledger.
+          const sourceLedger = path.posix.dirname(aRecords.ledger.index.path);
+          const sourceReceipt = path.relative(project.cwd, receiptFile).split(path.sep).join("/");
           for (const damage of ["missing", "corrupt"] as const) {
             try {
               if (damage === "missing") fs.rmSync(receiptFile);
               else fs.writeFileSync(receiptFile, Buffer.concat([receiptBytes, Buffer.from("\ninvalid historical receipt\n")]));
+              const damaged = treeDigest(root.root, [".git"]);
+              const expected = { code: "SOURCE_INVALID", details: { effect: "none", issues: expect.arrayContaining([
+                expect.objectContaining({ code: "SOURCE_INVALID", file: damage === "missing" ? sourceLedger : sourceReceipt }),
+              ]) } };
               expect(fs.existsSync(path.join(root.cwd, target))).toBe(false);
               expect(e4Data(await Generation.readInheritedRetirements({ project, snapshot: current.semantic }),
                 "current baseline does not inherit completed historical obligations")).toEqual([]);
               await expect(Api.executeOperation(root.cwd, "generation.status", { version: e3VERSION, tddRootId: retired.id }))
-                .rejects.toMatchObject({ code: expect.stringMatching(/^(SOURCE_INVALID|SOURCE_MISSING)$/) });
-              expect(await Api.executeOperation(root.cwd, "generation.verifyReceipts", { version })).toMatchObject({ passed: true, findings: [] });
+                .rejects.toMatchObject(expected);
+              await expect(Api.executeOperation(root.cwd, "generation.verifyReceipts", { version }))
+                .rejects.toMatchObject(expected);
               expect(e4Data(await readFinalConfirmation({ project, version }), "v036 damaged history cannot create a final confirmation")).toBeNull();
-            } finally { fs.writeFileSync(receiptFile, receiptBytes); }
+              expectSameDigest(damaged, treeDigest(root.root, [".git"]));
+            } finally {
+              fs.writeFileSync(receiptFile, receiptBytes);
+            }
             expectSameDigest(ledgerBytes, treeDigest(ledgerDirectory));
+            await assertHistoricalDeletion(version);
           }
-          await assertHistoricalDeletion(version);
         }
 
         const plan = await e4Configure(fixture, {}, e3IMPL_ARTIFACT, version);
-        expect((await e4Run(fixture, plan)).passed).toBe(true);
-        const events = fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"));
+        const prior = await e4Run(fixture, plan);
+        e4ExpectFullPass(plan, prior);
+        const events = e4ReadEvents(fixture);
         const confirmed = await e4Confirm(fixture, "v036 successor final confirmation", version);
-        expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true, exitCode: 0 });
-        expect(fs.readFileSync(path.join(root.cwd, "e4-process-events.jsonl"))).toEqual(events);
+        e4ExpectFullPass(plan, confirmed.acceptance, prior.evidence);
+        e4ExpectProcesses(fixture, events, plan);
         expect(await assertHistoricalDeletion(version)).toEqual(current);
         e4Data(await mergeVersion({ project, version, accepted: true,
           confirmationToken: confirmed.confirmationToken }), "v036 successor merge without another deletion");
         previous = current;
       }
 
-      // A later, real current retirement has a different slice, owner and target.
-      // Its absent artifact must not borrow A's completed historical deletion.
-      const version = "v1.3", nextFile = "tdd/[TDD]-v036_next_impl.md", nextRoot = "[TDD]-v036_next_impl";
-      const nextTarget = "src/v036_next.cjs";
-      expect(e4Data(await openVersion({ project, version }), "v036 open actual new retirement round").basedOn).toBe("v1.2");
-      await e4KeepLayer(fixture, version, "prd");
-      const fsdBefore = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "v036 current FSD before deciding the implementation mapping");
-      const fsdDocument = fsdBefore.semantic.documents.find((entry) => entry.file === e3FSD_FILE)!;
+      // A normal edit may not remove the last legal owner or manufacture a retirement.
+      const version = "v1.3";
+      expect(e4Data(await openVersion({ project, version }), "v036 next ordinary version").basedOn).toBe("v1.2");
+      await e4ReviewUnchangedLayer(fixture, version, "prd");
+      const readCurrent = async () => e4Data(await readMutationSnapshot({ project,
+        version: { kind: "version", id: version } }), "v036 ordinary design");
+      const current = await readCurrent();
+      const document = current.semantic.documents.find((entry) => entry.file === e3FSD_FILE)!;
+      const design = current.semantic.chunks.find((entry) => entry.id === e3FSD_RESP)!;
+      const range = document.chunks.find((entry) => entry.id === design.id)!;
       const mapping = e3EmptyGraph();
-      mapping.remove = fsdBefore.semantic.edges.filter((edge) => edge.rel === "details" && edge.src === e3FSD_RESP && edge.dst === e3IMPL_ROOT);
-      expect(mapping.remove).toHaveLength(1);
-      await e4ReviewApply(project, "fsd", { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT }, {
-        decisions: fsdDocument.chunks.map((range): Specs.Decision => ({ id: range.id, action: "keep",
-          before: { file: fsdDocument.file, documentSha256: fsdDocument.sha256, range },
-          reason: "在 FSD 开放阶段明确退出旧实现映射；保留接口正文，旧 TDD 由后续显式 origin 处置。" })), graph: mapping,
-      });
-      await e4KeepLayer(fixture, version, "fsd");
-      const afterFsd = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "v036 FSD mapping preserves the complete pending old implementation");
-      const origin = afterFsd.semantic.continuation?.origins.find((entry) => entry.file === e3IMPL_FILE);
-      if (origin === undefined) throw new Error("v036 FSD mapping did not retain its real old TDD origin");
-      const originSlice = afterFsd.semantic.retiring.find((entry) => entry.id === origin.sourceSliceId)!;
-      const document = originSlice.documents.find((entry) => entry.file === e3IMPL_FILE)!;
-      expect(afterFsd.semantic.documents.some((entry) => entry.file === e3IMPL_FILE)).toBe(false);
-      const next = e3ImplementationTddBirth();
-      const replace = (text: string) => text.replaceAll(e3IMPL_FILE, nextFile).replaceAll(e3IMPL_ROOT, nextRoot)
-        .replaceAll(e3IMPL_ARTIFACT, nextTarget).replaceAll("unit_generation_impl", "unit_v036_next_impl");
-      for (const decision of next.decisions) if (decision.action === "add") {
-        decision.id = replace(decision.id); decision.content = replace(decision.content);
-        decision.placement.file = nextFile;
-        if (decision.placement.after !== null) decision.placement.after = replace(decision.placement.after);
-      }
-      for (const node of next.graph.nodes.set) {
-        node.id = replace(node.id); node.file = nextFile;
-        if (node.containingChunk !== null) node.containingChunk = replace(node.containingChunk);
-      }
-      for (const edge of next.graph.add) { edge.src = replace(edge.src); edge.dst = replace(edge.dst); }
-      for (const binding of next.graph.artifactBindings.set) {
-        binding.tdd = nextFile; binding.owner = nextRoot; binding.target = nextTarget;
-      }
-      for (const coverage of next.graph.testCoverage.set) {
-        coverage.test = replace(coverage.test); coverage.subjects = coverage.subjects.map(replace);
-        coverage.unitTargets = coverage.unitTargets.map(replace);
-        coverage.requiredRuns = coverage.requiredRuns.map((run) => ({ ...run, id: replace(run.id),
-          testTdd: replace(run.testTdd), scenario: run.scenario === null ? null : replace(run.scenario) }));
-      }
-      await e4ReviewApply(project, "tdd", { kind: "tdd", file: nextFile, parent: e3FSD_RESP }, next);
-      await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP, originId: origin.id }, {
-        decisions: document.chunks.map((range): Specs.Decision => ({ id: range.id, action: "delete",
-          before: { file: document.file, documentSha256: document.sha256, range },
-          reason: "按已确认 FSD 映射明确退役完整旧 origin，实际制品删除仍须本轮回执。" })),
-        graph: e3EmptyGraph(), continuation: { originId: origin.id, action: "delete" },
-      });
-      await e4KeepLayer(fixture, version, "tdd");
-      await e4WriteReceipt(project, await e4Prepare(project, nextFile), e4Implementation);
-      await e4WriteReceipt(project, await e4Prepare(project, e3TEST_FILE), e4TestProgram +
-        "\nassert.equal(fs.existsSync(path.join(process.cwd(), 'src/generated.ts')), false);\n" +
-        "assert.equal(fs.existsSync(path.join(process.cwd(), 'src/demo.ts')), false);\n");
-      const pending = e4Data(await prepareGeneration({ project, tdd: e3IMPL_FILE, artifactAction: "delete" }), "v036 real current delete delivery");
-      if (pending.mode !== "prepare") throw new Error("v036 current retirement did not prepare a deletion");
-      expect(pending.delivery.record.target).toBe(e3IMPL_ARTIFACT);
-      fs.rmSync(path.join(root.cwd, e3IMPL_ARTIFACT));
-      const missingCurrent = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "v036 actual absence before current receipt");
-      const newlyRetired = missingCurrent.semantic.retiring.find((entry) => entry.id === origin.sourceSliceId);
-      expect(newlyRetired?.id).not.toBe(slice.id);
-      expect(newlyRetired).toBeDefined();
-      expect(missingCurrent.semantic.continuation?.resolutions.find((entry) => entry.originId === origin.id))
-        .toMatchObject({ action: "delete", retirement: { tddRoot: e3IMPL_ROOT, target: e3IMPL_ARTIFACT } });
-      const stillInherited = e4Data(await Generation.readInheritedRetirements({ project, snapshot: missingCurrent.semantic }), "v036 current retirement does not inherit A's completed source");
-      expect(stillInherited.map((entry) => ({ sliceId: entry.sliceId, owner: entry.owner, target: entry.target, sourceVersion: entry.sourceVersion })))
-        .toEqual([]);
-      const refusedCurrent = e4Data(await Generation.verifyGeneration({ project,
-        version: { kind: "version", id: version }, snapshot: missingCurrent.semantic, changedFiles: [] }), "v036 current missing receipt is still required");
-      expect(refusedCurrent.passed).toBe(false);
-      expect(refusedCurrent.issues).toEqual(expect.arrayContaining([
-        expect.objectContaining({ code: "GENERATION_INVALID", file: e3IMPL_ARTIFACT }),
-      ]));
-      // This current-origin negative checks Generation's exact receipt gate.
-      // A above covers final confirmation before its current delete receipt;
-      // D's mixed legacy archive and new continuation have separate final source gates.
-      const currentRecords = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: version } }), "v036 no invented current delete receipt");
+      mapping.remove = current.semantic.edges.filter((edge) => edge.rel === "details" && edge.src === e3FSD_RESP && edge.dst === e3IMPL_ROOT);
+      expect(mapping.remove).toEqual([{ src: e3FSD_RESP, dst: e3IMPL_ROOT, rel: "details" }]);
+      const scope = { kind: "fsd" as const, file: e3FSD_FILE, parent: e3PRD_ROOT };
+      const discussion = e4Data(await reviewLayer({ project, layer: "fsd", request: e3REQUEST, scope }), "v036 current FSD discussion");
+      const beforeRejected = e4RepositoryState(root);
+      const refused = e4Failure(await applyLayerDecision({ project, layer: "fsd", request: e3REQUEST,
+        contextToken: discussion.contextToken, changes: { decisions: [{ id: design.id, action: "modify",
+          before: { file: document.file, documentSha256: document.sha256, range }, content: design.content + "\nUpdated normal contract.\n",
+          reason: "Candidate legal content must remain unchanged when the accompanying graph edit is rejected" }], graph: mapping } }));
+      expect(["MUTATION_CONFLICT", "SPEC_INVALID"]).toContain(refused.code);
+      expect(refused.details?.effect).toBe("none");
+      e4ExpectRepositoryState(root, beforeRejected);
+      const after = await readCurrent();
+      expect(after).toEqual(current);
+      expect(after.semantic.retiring).toEqual([]);
+      expect(after.semantic.continuation).toBeUndefined();
+      const currentRecords = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: version } }), "v036 no new ordinary delete receipt");
       expect(currentRecords.receipts.some((entry) => entry.artifactAction === "delete")).toBe(false);
       expectSameDigest(ledgerBytes, treeDigest(ledgerDirectory));
       for (const [file, hash] of legacyFiles) expect(metaHistoryDigests(root.meta).get(file)).toBe(hash);
@@ -7200,18 +7301,15 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
             .toEqual(expect.arrayContaining([requirement.source]));
           expect(inputs.some((item) => item.content.includes(requirement.content))).toBe(true);
         }
-        const changes: Specs.ChangeSet = { graph: e3EmptyGraph(),
-          decisions: document.chunks.map((range): Specs.Decision => {
-              const before = { file: document.file, documentSha256: document.sha256, range };
-              if (layer === "prd" && range.id === e3PRD_REQ && note !== undefined) {
-                const chunk = current.semantic.chunks.find((entry) => entry.id === range.id)!;
-                return { id: range.id, action: "modify", before, content: chunk.content + "\n" + note + "\n",
-                  reason: "修改已有需求的说明，保持原生成、实现和 TEST 设计所满足的行为。" };
-              }
-              return { id: range.id, action: "keep", before,
-                reason: "基于本轮完整实际来源明确保留原文件设计、唯一属主和全部 TEST 义务。" };
-            }),
-        };
+        const changes: Specs.ChangeSet = { graph: e3EmptyGraph(), decisions: [] };
+        if (layer === "prd" && note !== undefined) {
+          const range = document.chunks.find((entry) => entry.id === e3PRD_REQ)!;
+          const chunk = current.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)!;
+          changes.decisions.push({ id: range.id, action: "modify",
+            before: { file: document.file, documentSha256: document.sha256, range },
+            content: chunk.content + "\n" + note + "\n",
+            reason: "修改已有需求的说明，保持原生成、实现和 TEST 设计所满足的行为。" });
+        }
         e4Data(await applyLayerDecision({ project, layer, request: e3REQUEST,
           contextToken: discussion.contextToken, changes }), "v037 actual " + layer + " decision");
         return changes;
@@ -7257,18 +7355,15 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       const aOutcome = await e4Run(fixture, aPlan);
       expect(aOutcome.passed, JSON.stringify(aOutcome.issues)).toBe(true);
       expect(aOutcome.evidence).toHaveLength(3);
-      const aLogs = aOutcome.evidence.map((entry) => {
-        expect(entry.status).toBe("passed");
-        if (entry.logRef === null) throw new Error("v037 A TEST lacks its real process log");
-        return { path: entry.logRef, bytes: fs.readFileSync(entry.logRef) };
-      });
-      const eventFile = path.join(project.cwd, "e4-process-events.jsonl");
-      const aEvents = fs.readFileSync(eventFile);
+      e4ExpectFullPass(aPlan, aOutcome);
+      const aEvents = e4ReadEvents(fixture);
       const aConfirmation = await e4Confirm(fixture, "v037 real A confirmation");
-      expect(aConfirmation.acceptance).toMatchObject({ ran: false, passed: true });
-      expect(fs.readFileSync(eventFile)).toEqual(aEvents);
+      e4ExpectFullPass(aPlan, aConfirmation.acceptance, aOutcome.evidence);
+      e4ExpectProcesses(fixture, aEvents, aPlan);
+      const atAMerge = e4ReadEvents(fixture);
       e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
         confirmationToken: aConfirmation.confirmationToken }), "v037 actual A merge");
+      expect(e4ReadEvents(fixture)).toEqual(atAMerge);
       const aMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
       const aHistory = fs.readFileSync(path.join(project.metaRoot, "spec-history", e3VERSION + ".json"));
       const aDocuments = treeDigest(path.join(root.root, "versions", e3VERSION));
@@ -7284,7 +7379,8 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
         expect(historical.ledger).toEqual(aRecords.ledger);
         expect(historical.receipts).toEqual(aRecords.receipts);
         expect(historical.reuses).toEqual(aRecords.reuses);
-        for (const log of aLogs) expect(fs.readFileSync(log.path)).toEqual(log.bytes);
+        const tests = e4Data(await E4Acceptance.readAcceptanceView({ project, version: e3VERSION, mode: "historical" }), "v037 original A TEST history");
+        expect(tests.evidence).toEqual(aConfirmation.acceptance.evidence);
       };
       const assertArtifacts = () => {
         for (const fact of artifacts) {
@@ -7308,8 +7404,8 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       await reviewCurrent("tdd", { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST });
       const partialFacts = await currentFacts();
       expect(partialFacts.state.acceptedFiles.some((entry) => entry.file === e3IMPL_FILE)).toBe(false);
-      // The other file's complete keep cannot replace this file's missing current decision.
-      expect((await plannedReuses("v037 missing current implementation keep")).records
+      // The other file's completed review cannot replace this file's missing current decision.
+      expect((await plannedReuses("v037 missing current implementation review")).records
         .some((entry) => entry.target === e4IMPL_ARTIFACT)).toBe(false);
       await reviewCurrent("tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP });
       const kept = await snapshot();
@@ -7318,8 +7414,7 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
         const fact = accepted.state.acceptedFiles.find((entry) => entry.file === file && entry.layer === "tdd")!;
         const batch = kept.history!.batches.find((entry) => entry.id === fact.batchId)!;
         const document = kept.semantic.documents.find((entry) => entry.file === file)!;
-        expect(batch.changes.decisions.map((entry) => ({ id: entry.id, action: entry.action })))
-          .toEqual(document.chunks.map((range) => ({ id: range.id, action: "keep" })));
+        expect(batch.changes.decisions).toEqual([]);
         const source = e4Data(await readLayerSource({ project, version: second, source: fact.source }),
           "v037 actual accepted current PRD source");
         expect(source.chunks.find((entry) => entry.id === e3PRD_REQ)?.source.sha256).toBe(requirement.source.sha256);
@@ -7371,7 +7466,7 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       const bUnrun = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "v037 B has no copied TEST result");
       expect(bUnrun.evidence).toEqual([]);
       expect(bUnrun.check.passed).toBe(false);
-      expect(fs.readFileSync(eventFile)).toEqual(aEvents);
+      expect(e4ReadEvents(fixture)).toEqual(atAMerge);
       const bPlan = await e4Configure(fixture, {}, e4IMPL_ARTIFACT, second);
       expect(bPlan.reusableEvidenceIds).toEqual([]);
       const bOutcome = e4Data(await E4Acceptance.executeAcceptance({ project, plan: bPlan, purpose: "version.confirm" }),
@@ -7396,36 +7491,15 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       expect(rerunIds).toEqual(["unit_generation_impl", "module_generation"]);
       expect(retainedIds).toEqual(["quality_generation_test"]);
       expect(bOutcome.evidence.map((entry) => entry.runId).sort()).toEqual([...rerunIds, ...retainedIds].sort());
-      for (const result of bOutcome.evidence) {
-        const original = aOutcome.evidence.find((entry) => entry.runId === result.runId)!;
-        if (rerunIds.includes(result.runId)) {
-          expect(aOutcome.evidence.some((entry) => entry.id === result.id)).toBe(false);
-          expect(result.sourceFingerprint).not.toBe(original.sourceFingerprint);
-          expect(result.logRef).not.toBe(original.logRef);
-          expect(result.startedAt).not.toBeNull(); expect(result.finishedAt).not.toBeNull();
-        } else {
-          expect(retainedIds).toContain(result.runId);
-          const { sourceFingerprint: _oldSource, reason: _oldReason, ...execution } = original;
-          const { sourceFingerprint: _currentSource, reason, ...retainedExecution } = result;
-          expect(retainedExecution).toEqual(execution);
-          expect(reason).toMatch(/^Reused from merged baseline /);
-          expect(fs.readFileSync(result.logRef!)).toEqual(aLogs.find((entry) => entry.path === original.logRef)!.bytes);
-        }
-        if (result.logRef === null) throw new Error("v037 B TEST lacks its actual process log");
-        expect(fs.readFileSync(result.logRef, "utf8")).toContain("run=" + result.runId + " independent assertions completed");
+      e4ExpectFullPass(bPlan, bOutcome, [...aOutcome.evidence, ...aConfirmation.acceptance.evidence]);
+      e4ExpectProcesses(fixture, atAMerge, bPlan);
+      for (const result of bOutcome.evidence.filter((entry) => rerunIds.includes(entry.runId))) {
+        const original = aConfirmation.acceptance.evidence.find((entry) => entry.runId === result.runId)!;
+        expect(result.sourceFingerprint).not.toBe(original.sourceFingerprint);
       }
-      const originalEvents = aEvents.toString("utf8").trim().split("\n")
-        .map((line) => JSON.parse(line) as { runId: string; nonce: string; pid: number });
-      const bEvents = fs.readFileSync(eventFile, "utf8").trim().split("\n")
-        .map((line) => JSON.parse(line) as { runId: string; nonce: string; pid: number });
-      expect(bEvents.slice(0, originalEvents.length)).toEqual(originalEvents);
-      expect(bEvents.slice(originalEvents.length).map((entry) => entry.runId)).toEqual(rerunIds);
-      expect(bEvents).toHaveLength(aPlan.runs.length + rerunIds.length);
-      expect(new Set(bEvents.map((entry) => entry.nonce)).size).toBe(bEvents.length);
-      expect(bEvents.every((entry) => entry.pid !== process.pid)).toBe(true);
 
       const acceptedBeforeChange = (await currentFacts()).state.acceptedFiles.filter((entry) => entry.layer === "tdd");
-      e4Data(await reopenLayer({ project, layer: "prd" }), "v037 lawful upstream rework after accepted keeps");
+      e4Data(await reopenLayer({ project, layer: "prd" }), "v037 lawful upstream rework after accepted reviews");
       await reviewCurrent("prd", { kind: "prd", file: e3PRD_FILE },
         "3. WHEN 本轮需求来源再次变化 THEN 系统 SHALL 重新讨论受影响的详细设计，不能沿用前次保留决定。");
       e4Data(await confirmLayer({ project, layer: "prd" }), "v037 changed-again PRD confirmation");
@@ -7435,14 +7509,14 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       expect(staleSource.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)?.source.sha256)
         .not.toBe(requirement.source.sha256);
       expect((await currentFacts()).state.acceptedFiles.filter((entry) => entry.layer === "tdd")).toEqual(acceptedBeforeChange);
-      expect((await plannedReuses("v037 old accepted keep cannot authorize a changed current source")).records).toEqual([]);
+      expect((await plannedReuses("v037 old accepted review cannot authorize a changed current source")).records).toEqual([]);
       const staleRecords = e4Data(await readGenerationRecords({ project, version }), "v037 old B reuse is historical after upstream rework");
       expect(staleRecords.reuses.filter((entry) => entry.active)).toEqual([]);
       for (const reuse of bRecords.reuses) expect(staleRecords.reuses.find((entry) => entry.id === reuse.id))
         .toEqual({ ...reuse, active: false });
       expect(staleRecords.receipts).toEqual([]);
       const refused = e4Data(await Generation.verifyGeneration({ project, version,
-        snapshot: staleSource.semantic, changedFiles: [] }), "v037 changed-again source still needs current delivery or keep");
+        snapshot: staleSource.semantic, changedFiles: [] }), "v037 changed-again source still needs current delivery or review");
       expect(refused.passed).toBe(false);
       expect(refused.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: "GENERATION_INVALID" })]));
       assertArtifacts();

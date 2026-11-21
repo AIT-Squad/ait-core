@@ -127,10 +127,81 @@ const written:T.R<T.GenerationReceipt>=api.generation.registerReceipt({generatio
 const review:T.R<T.InterfaceReviewContext>=api.fsd.confirm({reviewContext:true});
 const preview:T.R<T.RollbackPreview>=api.version.revert({version:'v1.0',preview:true});
 const execute:T.R<T.VersionRevertResult>=api.version.revert({version:'v1.0',confirm:true});
-const ordinary:T.R<T.VersionInspection>=api.version.inspect({version:'v1.0'});
+const ordinary:T.R<T.VersionInspection & T.EvolutionInspection>=api.version.inspect({version:'v1.0'});
 const decision:T.ApiResult<T.GuardDecision>=api.guard.evaluate({toolName:'write',input:{path:'src/file.ts'}});
-async function inspect():Promise<void>{const response=await ordinary;if(response.ok){const version:string=response.data.version;void version;}else{const code:string=response.code;const effect:T.FailureDetails['effect']|undefined=response.details?.effect;void code;void effect;}}
-void memory;void file;void deletion;void written;void review;void preview;void execute;void ordinary;void decision;void inspect;
+async function applyEdits(): Promise<void> {
+  const id = '[PRD]-consumer';
+  const userRequest = 'Update one requirement and add a related requirement';
+  const discussion = await api.prd.create({
+    id, evolution: { protocol: 'spec-evolution/1', kind: 'analyze', userRequest },
+  });
+  if (!discussion.ok || discussion.data.mode !== 'discussion-context') return;
+  const source = discussion.data.evolution?.required_decisions[0];
+  if (source === undefined) return;
+
+  const addition: T.Decision = {
+    id: '[PRD]-consumer:new_requirement',
+    action: 'add',
+    content: '<!-- @id:[PRD]-consumer:new_requirement -->\\n## New requirement',
+    placement: { file: 'prd/[PRD]-consumer.md', after_chunk: source.id },
+    reason: 'Cover the related requirement',
+  };
+  const modification: T.Decision = {
+    id: source.id,
+    action: 'modify',
+    before_hash: source.before_hash,
+    content: '<!-- @id:' + source.id + ' -->\\n## Revised requirement',
+    reason: 'Update the existing requirement',
+  };
+  const applied = await api.prd.create({
+    id, contextToken: discussion.data.context_token,
+    evolution: { protocol: 'spec-evolution/1', kind: 'apply', userRequest, decisions: [addition, modification], graph },
+  });
+  if (applied.ok && applied.data.mode === 'written') {
+    for (const appliedDecision of applied.data.evolution?.decisions ?? []) {
+      const action: 'add' | 'modify' = appliedDecision.action;
+      void action;
+    }
+  }
+}
+
+const historicalEvidence: T.TestEvidence = {
+  evidence_id: 'previous-evidence', plan_id: 'previous-plan', test_chunk: '[FSD]-consumer:TEST',
+  run_id: 'consumer-test', status: 'passed', source_fingerprint: 'previous-source',
+  exit_code: 0, signal: null, reason: null,
+  started_at: '2026-01-01T00:00:00Z', finished_at: '2026-01-01T00:00:01Z',
+  log_ref: 'logs/previous-test.log',
+};
+const evidenceWithoutLog: T.TestEvidence = { ...historicalEvidence, log_ref: null };
+
+async function inspect(): Promise<void> {
+  const response = await ordinary;
+  if (!response.ok) {
+    const code: string = response.code;
+    const effect: T.FailureDetails['effect'] | undefined = response.details?.effect;
+    void code;
+    void effect;
+    return;
+  }
+
+  const version: string = response.data.version;
+  const evidence: T.TestEvidence[] | undefined = response.data.acceptance?.evidence;
+  for (const item of evidence ?? []) {
+    const logRef: string | null = item.log_ref;
+    const exitCode: number | null = item.exit_code;
+    void logRef;
+    void exitCode;
+  }
+  const status = await api.version.status({ version });
+  if (status.ok) {
+    const retained: number | undefined = status.data.by_action['keep'];
+    const removed: number | undefined = status.data.by_action['delete'];
+    void retained;
+    void removed;
+  }
+}
+void memory;void file;void deletion;void written;void review;void preview;void execute;void ordinary;void decision;
+void applyEdits;void evidenceWithoutLog;void inspect;
 `;
 
 describe("quality_api_types_tests", () => {
@@ -153,11 +224,38 @@ describe("unit_api_types", () => {
   it("retains all 47 named methods and precise delivery, review, revert, inspection and guard results", () => {
     const result = consumer(positive);
     expect(result.diagnostics).toEqual([]);
-    expect(result.methods).toHaveLength(47);
-    expect(result.methods).toEqual(expect.arrayContaining(["project.clone", "prd.create", "fsd.decompose", "tdd.create", "delivery.prepare", "guard.evaluate", "version.inspect", "version.revert"]));
+    expect(result.methods).toEqual([
+      "acceptance.run", "acceptance.set", "acceptance.show",
+      "delivery.prepare",
+      "fsd.confirm", "fsd.create", "fsd.decompose", "fsd.revert",
+      "generation.registerReceipt", "generation.status", "generation.verifyReceipts",
+      "governance.getPolicy",
+      "graph.export", "graph.impact", "graph.query", "graph.sync", "graph.validateNewModel",
+      "guard.evaluate",
+      "index.rebuild",
+      "prd.confirm", "prd.create", "prd.revert",
+      "project.clone", "project.documentVersion", "project.getRepositories", "project.init", "project.setRepositories",
+      "publish.push",
+      "search.baselineStats", "search.baselineSummary", "search.query",
+      "session.get",
+      "state.get", "state.render", "state.save",
+      "tdd.confirm", "tdd.create", "tdd.revert",
+      "version.backfillTags", "version.commit", "version.confirm", "version.create", "version.inspect",
+      "version.list", "version.merge", "version.revert", "version.status",
+    ]);
   });
   it("rejects illegal control branches and unsupported public inputs", () => {
     const result = consumer(`${positive}
+const historicalDecision = { id: '[PRD]-consumer', before_hash: 'prior-content', reason: 'Old action' };
+// @ts-expect-error keep is a historical action and is excluded from the write union
+const keep: T.Decision = { ...historicalDecision, action: 'keep' };
+// @ts-expect-error delete is a historical action and is excluded from the write union
+const remove: T.Decision = { ...historicalDecision, action: 'delete' };
+function readLog(evidence: T.TestEvidence): string {
+  // @ts-expect-error callers must handle a missing log reference
+  return evidence.log_ref;
+}
+void keep;void remove;void readLog;
 // @ts-expect-error controlled apply requires a context token
 api.prd.create({id:'[PRD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'change',decisions:[],graph}});
 // @ts-expect-error legacy content and controlled evolution cannot mix
@@ -191,7 +289,15 @@ describe("module_api_contracts_api_types_tests", () => {
 async function misuse():Promise<void>{const result=await api.version.revert({version:'v1.0',preview:true});if(result.ok){
 // @ts-expect-error preview does not have the executed rollback projection
 const executed:T.VersionRevertResult=result.data;void executed;}}
-void misuse;
+async function misuseExecution(): Promise<void> {
+  const result = await api.version.revert({ version: 'v1.0', confirm: true });
+  if (result.ok) {
+    // @ts-expect-error an executed rollback has no preview projection
+    const previewResult: T.RollbackPreview = result.data;
+    void previewResult;
+  }
+}
+void misuse;void misuseExecution;
 `);
     expect(result.diagnostics).toEqual([]);
     expect(result.implementationReads).toEqual([]);

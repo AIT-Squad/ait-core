@@ -12,10 +12,12 @@ import {
   hashMutation,
   hashSnapshot,
   materializeSpecStorage,
+  type SpecEvolutionVersionMeta,
   type Specs,
 } from "../doc-model/schemas.js";
 import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
+import { fingerprint } from "../foundation/hash.js";
 import { resolveSources } from "../context/sources.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
@@ -42,6 +44,8 @@ import { resolveArtifact } from "../specgraph/model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import {
+  readLayerSource,
+  readLayerWorkingState,
   readVersionSnapshot,
   versionMetadataLayout,
   type VersionState,
@@ -290,6 +294,93 @@ function blockedGate(
   return failure("TDD_NOT_CONFIRMED", message, { issues });
 }
 
+function fileDesign(snapshot: Specs.Snapshot, tdd: Protocol.SpecFile) {
+  const chunks = snapshot.chunks.filter((chunk) => chunk.file === tdd);
+  const ids = new Set(chunks.map((chunk) => chunk.id));
+  return {
+    chunks,
+    documents: snapshot.documents.filter((document) => document.file === tdd),
+    artifacts: snapshot.artifacts.filter((binding) => binding.tdd === tdd),
+    details: snapshot.edges.filter((edge) => edge.rel === "details" && ids.has(edge.dst)),
+    tests: snapshot.testCoverage.filter((coverage) => ids.has(coverage.test)),
+  };
+}
+
+export async function verifyConfirmedTdd(
+  mutation: Specs.MutationSnapshot,
+  state: VersionState,
+  tdd: Protocol.SpecFile,
+): Protocol.AsyncResult<null> {
+  const { project, version } = mutation.semantic;
+  const design = fileDesign(mutation.semantic, tdd);
+  const working = await readLayerWorkingState({ project, version: state.version });
+  if (!working.ok) return working;
+  if (working.data === null) {
+    const committed = new Set(state.chunkStates.filter((entry) => entry.state === "committed").map((entry) => entry.id));
+    const uncommitted = design.chunks.find((chunk) => !committed.has(chunk.id));
+    return uncommitted === undefined ? success(null) : failure(
+      "TDD_NOT_CONFIRMED", `TDD chunk is not committed: ${uncommitted.id}`, { file: tdd, chunk: uncommitted.id },
+    );
+  }
+
+  const metadata = await readGenerationVersionMetadata({
+    project, version: state.version, revision: mutation.revision,
+  });
+  if (!metadata.ok) return metadata;
+  const { committedBatchIds, invalidatedBatchIds } = metadata.data.meta.lifecycle;
+  const committed = new Set(committedBatchIds);
+  const invalidated = new Set(invalidatedBatchIds);
+  const ids = new Set(design.chunks.map((chunk) => chunk.id));
+  const unconfirmed = mutation.history?.batches.find((batch) => {
+    if (committed.has(batch.id) || invalidated.has(batch.id)) return false;
+    const { decisions, graph } = batch.changes;
+    const affectsDetails = (edge: Specs.Edge) => edge.rel === "details" && ids.has(edge.dst);
+    return decisions.some((decision) => ids.has(decision.id)) ||
+      graph.nodes.set.some((node) => ids.has(node.id)) || graph.nodes.remove.some((id) => ids.has(id)) ||
+      graph.add.some(affectsDetails) || graph.remove.some(affectsDetails) ||
+      graph.artifactBindings.set.some((binding) => binding.tdd === tdd || ids.has(binding.owner)) ||
+      graph.artifactBindings.removeOwners.some((id) => ids.has(id)) ||
+      graph.testCoverage.set.some((coverage) => ids.has(coverage.test)) ||
+      graph.testCoverage.removeTests.some((id) => ids.has(id));
+  });
+  if (unconfirmed !== undefined) {
+    return failure("TDD_NOT_CONFIRMED", `TDD has an unconfirmed current change: ${tdd}`, { file: tdd });
+  }
+
+  const accepted = working.data.state.acceptedFiles.find((entry) => entry.file === tdd && entry.layer === "tdd");
+  if (accepted !== undefined) {
+    if (!committed.has(accepted.batchId)) {
+      return failure("TDD_NOT_CONFIRMED", `TDD file analysis is not confirmed: ${tdd}`, { file: tdd });
+    }
+    if (accepted.source.path.startsWith("project-docs/.meta/changes/") &&
+        path.posix.basename(accepted.source.path, ".yaml") !== accepted.batchId) {
+      return failure("SOURCE_INVALID", `Accepted TDD file does not reference its recorded batch: ${tdd}`, { file: tdd });
+    }
+  }
+  const source = await readLayerSource({
+    project, version: state.version, source: accepted?.source ?? working.data.state.base,
+  }, mutation);
+  if (!source.ok) return source;
+  const currentDesign = canonical(design);
+  if (!sameVersion(source.data.version, version) ||
+      design.documents.length !== 1 ||
+      canonical(fileDesign(source.data, tdd)) !== currentDesign) {
+    return failure("TDD_NOT_CONFIRMED", `TDD file differs from its confirmed source: ${tdd}`, { file: tdd });
+  }
+  if (accepted !== undefined) {
+    // Match the fingerprint written with the accepted file, including unchanged chunks.
+    const designHash = fingerprint({
+      bytes: Buffer.from(`ait-core:layer-file-design/1\0${currentDesign}`, "utf8"),
+      mode: "raw",
+    });
+    if (!designHash.ok) return designHash;
+    if (designHash.data.sha256 !== accepted.designFingerprint) {
+      return failure("SOURCE_INVALID", `Accepted TDD file fingerprint differs from its source: ${tdd}`, { file: tdd });
+    }
+  }
+  return success(null);
+}
+
 async function readGenerationSource(input: {
   project: Protocol.ProjectContext;
   tdd: Protocol.SpecFile;
@@ -358,14 +449,8 @@ async function readGenerationSource(input: {
   }
   if (!artifact.ok) return artifact;
   if (input.artifactAction === "write") {
-    const states = new Map(state.chunkStates.map((entry) => [entry.id, entry.state] as const));
-    const uncommitted = current.data.semantic.chunks.find((chunk) =>
-      chunk.file === input.tdd && states.get(chunk.id) !== "committed");
-    if (uncommitted !== undefined) {
-      return failure("TDD_NOT_CONFIRMED", `TDD chunk is not committed: ${uncommitted.id}`, {
-        file: input.tdd, chunk: uncommitted.id,
-      });
-    }
+    const confirmed = await verifyConfirmedTdd(current.data, state, input.tdd);
+    if (!confirmed.ok) return confirmed;
   }
   const governance = await evaluateLayerGovernance({
     project: input.project, version: state.version, stage: "tdd",
@@ -605,12 +690,15 @@ function rehashMutation(input: Omit<Specs.MutationSnapshot, "revision">): Protoc
   return revision.ok ? success({ ...input, revision: revision.data }) : revision;
 }
 
-async function versionMetadataWrite(input: {
+async function readGenerationVersionMetadata(input: {
   project: Protocol.ProjectContext;
   version: Protocol.VersionId;
-  beforeRevision: Specs.MutationRevision;
-  afterRevision: Specs.MutationRevision;
-}): Protocol.AsyncResult<Foundation.WriteSet> {
+  revision: Specs.MutationRevision;
+}): Protocol.AsyncResult<{
+  file: Protocol.ProjectPath;
+  sha256: Protocol.Sha256;
+  meta: SpecEvolutionVersionMeta & { lifecycle: NonNullable<SpecEvolutionVersionMeta["lifecycle"]> };
+}> {
   const layout = versionMetadataLayout({ version: input.version });
   if (!layout.ok) return layout;
   const state = await readBytes({
@@ -622,7 +710,7 @@ async function versionMetadataWrite(input: {
     return failure("READ_FAILED", state.data.issue.message, { file: layout.data.projectPath, issues: [state.data.issue] });
   }
   if (state.data.state === "absent") {
-    return failure("SOURCE_MISSING", "version metadata is missing while recording generation", {
+    return failure("SOURCE_MISSING", "generation version metadata is missing", {
       file: layout.data.projectPath,
     });
   }
@@ -634,26 +722,36 @@ async function versionMetadataWrite(input: {
       file: layout.data.projectPath,
     });
   }
-  if (parsed.data.lifecycle.mutationRevision !== input.beforeRevision) {
+  if (parsed.data.lifecycle.mutationRevision !== input.revision) {
     return failure("STALE_INPUT", "version metadata does not reference the current mutation snapshot", {
       file: layout.data.projectPath,
       retryable: true,
     });
   }
-  const next = {
-    ...parsed.data,
-    lifecycle: {
-      ...parsed.data.lifecycle,
-      committedBatchIds: [...parsed.data.lifecycle.committedBatchIds],
-      invalidatedBatchIds: [...parsed.data.lifecycle.invalidatedBatchIds],
-      mutationRevision: input.afterRevision,
-    },
-  };
+  return success({
+    file: layout.data.projectPath,
+    sha256: state.data.sha256,
+    meta: { ...parsed.data, lifecycle: parsed.data.lifecycle },
+  });
+}
+
+async function versionMetadataWrite(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionId;
+  beforeRevision: Specs.MutationRevision;
+  afterRevision: Specs.MutationRevision;
+}): Protocol.AsyncResult<Foundation.WriteSet> {
+  const read = await readGenerationVersionMetadata({
+    project: input.project, version: input.version, revision: input.beforeRevision,
+  });
+  if (!read.ok) return read;
+  const { file, sha256, meta } = read.data;
+  const next = { ...meta, lifecycle: { ...meta.lifecycle, mutationRevision: input.afterRevision } };
   return success({
     scope: { root: input.project.cwd },
     changes: [{
-      path: layout.data.projectPath,
-      before: { state: "loaded", sha256: state.data.sha256 },
+      path: file,
+      before: { state: "loaded", sha256 },
       action: "write",
       bytes: new Uint8Array(Buffer.from(dumpModel(next), "utf8")),
     }],

@@ -85,9 +85,12 @@ import * as CodegenContext from "../src/new-model/codegen.js";
 import { emptySpecState, SpecGraphStore } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import * as SnapshotReads from "../src/specgraph/snapshot.js";
-import { openVersion, readMigrationPreflight, VersionManager } from "../src/versioning/version-manager.js";
+import { confirmVersion, openVersion, readMigrationPreflight, VersionManager } from "../src/versioning/version-manager.js";
+import { initializeProject } from "../src/init/init-manager.js";
+import { configureAcceptance } from "../src/evidence/acceptance.js";
+import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 import { writeRepositories } from "../src/init/repository-config.js";
-import { versionMerge } from "../src/versioning/merge-engine.js";
+import { mergeVersion, versionMerge } from "../src/versioning/merge-engine.js";
 import { dispatch, runCli } from "../src/cli/dispatcher.js";
 import {
   planDelivery,
@@ -413,7 +416,8 @@ const E3_PRD = "[PRD]-e3-generation";
 const E3_FSD = "[FSD]-e3-generation";
 interface E3TddSpec { id: Protocol.ChunkId; file: Protocol.SpecFile; target: Protocol.ProjectPath; marker: string; body?: string }
 function e3Data<T>(result: Protocol.Result<T>, label: string): T {
-  if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
+  if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error
+    + (result.details === undefined ? "" : "\n" + JSON.stringify(result.details.issues)));
   return result.data;
 }
 async function e3Apply(fileSets: Foundation.WriteSet[], label: string): Promise<void> {
@@ -1040,7 +1044,19 @@ describe("unit_generation_receipts | ordinary reuse", () => {
     // this does not claim Lifecycle.tdd.confirm or acceptance has run.
     const reuseTarget = "src/reuse-artifact.ts";
     const root = makeRoot();
-    new VersionManager(root).versionCreate(VERSION);
+    // The legacy merge needs both repositories already in place to bind its
+    // document commit and matching host artifact through the real merge path.
+    for (const cwd of [root.cwd, root.root]) {
+      execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
+    }
+    fs.writeFileSync(path.join(root.cwd, ".gitignore"), "/project-docs/\n", "utf8");
+    writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+    for (const cwd of [root.cwd, root.root]) {
+      execFileSync("git", ["add", "--all"], { cwd, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "initialize isolated legacy reuse repository"], { cwd, stdio: "ignore" });
+    }
+    const versions = new VersionManager(root);
+    versions.versionCreate(VERSION);
     const manager = new NewModelManager(root);
     await writeDocument(manager, "prd", PRD, prdText);
     manager.confirmLayer("prd");
@@ -1053,30 +1069,17 @@ describe("unit_generation_receipts | ordinary reuse", () => {
     const delivered = prepareDelivery(root, { tddRoot: TDD, output: "memory" });
     artifact(root, "export const originalReuse = 'real bytes';\r\n", reuseTarget);
     registerGenerationReceipt(root, { generation_token: delivered.generation_token });
-    await mergeFixture(root);
-    const home = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-reuse-home-"));
-    trackDirectory(home);
-    boundary.homeRoot = home;
-    for (const cwd of [root.cwd, root.root]) {
-      execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
-      execFileSync("git", ["config", "user.email", "reuse@example.invalid"], { cwd });
-      execFileSync("git", ["config", "user.name", "Generation reuse"], { cwd });
-    }
-    writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
-    // The docs repository is separate and must not appear as an untracked
-    // nested repository in this real migration source's host status.
-    fs.writeFileSync(path.join(root.cwd, ".gitignore"), "/project-docs/\n", "utf8");
-    execFileSync("git", ["add", "--", ".gitignore", reuseTarget], { cwd: root.cwd });
-    execFileSync("git", ["commit", "-m", "capture real reuse artifact"], { cwd: root.cwd, stdio: "ignore" });
-    execFileSync("git", ["add", "--all"], { cwd: root.root });
-    execFileSync("git", ["commit", "-m", "capture legacy reuse baseline"], { cwd: root.root, stdio: "ignore" });
-    expect(execFileSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"],
-      { cwd: root.cwd, encoding: "utf8" })).toBe("");
+    const confirmed = await versions.versionConfirm(VERSION);
+    expect(confirmed.passed).toBe(true);
+    const merged = await versionMerge(root, VERSION);
+    expect(merged).toMatchObject({ version: VERSION, git: "committed", tag_created: true, commit: expect.any(String) });
     const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
     const preflight = e3Data(await readMigrationPreflight({ project }), "reuse origin preflight");
-    e3Data(await openVersion({ project, version: E3_VERSION, migration: {
+    expect(preflight).toMatchObject({ sourceProfile: "legacy-v019", docsCommit: merged.commit, hostCommit: confirmed.code_result });
+    const opened = e3Data(await openVersion({ project, version: E3_VERSION, migration: {
       protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint,
     } }), "open real reuse migration");
+    expect(opened.basedOn).toBe(VERSION);
     const before = e3Data(await readMutationSnapshot({ project, version: { kind: "version", id: E3_VERSION } }), "read real reuse origin");
     const origin = before.semantic.migration!;
     const source = origin.artifacts.find((entry) => entry.path === reuseTarget)!;
@@ -1187,6 +1190,294 @@ describe("unit_generation_receipts | ordinary reuse", () => {
 
 });
 
+async function openGenerationDesignFixture(
+  cwd: string, version: string, implementation: Omit<E3TddSpec, "file">, tests: Omit<E3TddSpec, "file">,
+  criterion: string,
+) {
+  const docs = path.join(cwd, "project-docs");
+  const project = { cwd, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
+  const workspace = { root: cwd, project };
+  const request = "完整分析规格文件，核对制品的实际字节、独立 TEST 和可恢复范围。";
+  const prd = "[PRD]-reuse_generation", requirement = `${prd}:artifact`, prdFile = `prd/${prd}.md`;
+  const fsd = "[FSD]-reuse_generation", responsibility = `${fsd}:artifact`, moduleTest = `${fsd}:TEST`, fsdFile = `fsd/${fsd}.md`;
+  const implFile = `tdd/${implementation.id}.md`, testFile = `tdd/${tests.id}.md`;
+  const implTest = `${implementation.id}:TEST`, testQuality = `${tests.id}:TEST`;
+  const graph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
+    artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
+    interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
+  const empty = (): Specs.ChangeSet => ({ graph: graph(), decisions: [] });
+
+  function birth(file: string, layer: Protocol.Layer, definitions: Parameters<typeof e3Document>[3]): Specs.ChangeSet {
+    const { chunks } = e3Document(file, { kind: "version", id: version }, layer, definitions);
+    const changes = empty();
+    changes.graph.nodes.set = chunks.map(({ id, containingChunk, role }) => ({ id, file, layer, containingChunk, role }));
+    changes.decisions = chunks.map((chunk, index) => ({ id: chunk.id, action: "add", content: chunk.content,
+      placement: { file, after: chunks[index - 1]?.id ?? null }, reason: "Establish the actual file design and its stated TEST." }));
+    return changes;
+  }
+
+  e3Data(await initializeProject({ cwd, entrypoint: { nodePath: process.execPath,
+    binPath: fileURLToPath(new URL("../dist/src/bin.js", import.meta.url)) } }), "initialize ordinary generation fixture");
+  fs.writeFileSync(path.join(cwd, ".gitignore"), "/project-docs/\n");
+  for (const repository of [cwd, docs]) {
+    if (!fs.existsSync(path.join(repository, ".git"))) execFileSync("git", ["init", "-b", "main"], { cwd: repository, stdio: "ignore" });
+    execFileSync("git", ["add", "--all"], { cwd: repository, stdio: "ignore" });
+    if (execFileSync("git", ["status", "--porcelain"], { cwd: repository, encoding: "utf8" }).trim()) {
+      execFileSync("git", ["commit", "-m", "Isolated generation fixture"], { cwd: repository, stdio: "ignore" });
+    }
+  }
+  const scopes = {
+    prd: { kind: "prd", file: prdFile },
+    fsd: { kind: "fsd", file: fsdFile, parent: prd },
+    impl: { kind: "tdd", file: implFile, parent: responsibility },
+    test: { kind: "tdd", file: testFile, parent: moduleTest },
+  } as const;
+  const snapshot = async (version: string) => e3Data(await readMutationSnapshot({ project,
+    version: { kind: "version", id: version } }), `read ${version} actual sources`);
+  const discuss = async (layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], includeChunks: string[] = []) =>
+    e3Data(await reviewLayer({ project, layer, scope, request, includeChunks }), `discuss ${scope.file}`);
+  const apply = async (layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], changes: Specs.ChangeSet, includeChunks: string[] = []) => {
+    const discussion = await discuss(layer, scope, includeChunks);
+    const applied = e3Data(await applyLayerDecision({ project, layer, request, changes, includeChunks,
+      contextToken: discussion.contextToken }), `apply ${scope.file}`);
+    return { discussion, applied };
+  };
+  const confirmDesign = async (layer: Protocol.Layer) => {
+    expect(e3Data(await confirmLayer({ project, layer }), `confirm ${layer}`).phase).toBe(`${layer}-confirm`);
+  };
+  const initializeRound = async (version: string) => e3Data(await openVersion({ project, version }), `open ${version}`);
+  expect((await initializeRound(version)).basedOn).toBeNull();
+  await apply("prd", scopes.prd, birth(prdFile, "prd", [
+    { id: prd, title: "Artifact generation", body: "Deliver and verify the managed implementation and TEST.", containingChunk: null, role: "root" },
+    { id: requirement, title: implementation.marker, containingChunk: prd, role: "responsibility",
+      body: `**用户故事:** 作为维护者，我希望核对制品的真实结果。\n\n#### 验收标准\n${criterion}` },
+  ]));
+  await confirmDesign("prd");
+  const fsdChanges = birth(fsdFile, "fsd", [
+    { id: fsd, title: "Value module", body: "Coordinates generation and testing.\n\n### 对外接口\n", containingChunk: null, role: "root" },
+    { id: responsibility, title: implementation.marker, body: `${criterion}\n\n### 对外接口\n`, containingChunk: fsd, role: "responsibility" },
+    { id: moduleTest, title: "TEST module behavior", body: "1. Assert the managed behavior for representative inputs.\n\n### 对外接口\n", containingChunk: fsd, role: "test" },
+  ]);
+  fsdChanges.graph.add = [{ src: prd, dst: fsd, rel: "derives" }, { src: requirement, dst: responsibility, rel: "derives" }];
+  await apply("fsd", scopes.fsd, fsdChanges);
+  await confirmDesign("fsd");
+  const fsdOnly = await snapshot(version);
+  expect(fsdOnly.semantic.artifacts).toEqual([]);
+  expect(fsdOnly.semantic.testCoverage).toEqual([]);
+
+  const tdd = (spec: typeof implementation, file: string, parent: string): Specs.ChangeSet => {
+    const body = ["```yaml", `target_file: ${spec.target}`, "```", "", spec.body ?? criterion].join("\n");
+    const changes = birth(file, "tdd", [
+      { id: spec.id, title: spec.marker, body, containingChunk: null, role: "root" },
+      { id: `${spec.id}:TEST`, title: "TEST file criteria", body, containingChunk: spec.id, role: "test" },
+    ]);
+    changes.graph.add = [{ src: parent, dst: spec.id, rel: "details" }];
+    changes.graph.artifactBindings.set = [{ tdd: file, owner: spec.id, target: spec.target }];
+    return changes;
+  };
+  const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [responsibility],
+    testTdds: [testFile], childTests: [], unitTargets: [], requiredRuns: [{ id: "reuse_module", testTdd: testFile, scenario: testQuality }] };
+  const unitCoverage = (test: string, subject: string, run: string): Specs.TestCoverage => ({ test, kind: "unit", subjects: [subject],
+    testTdds: [testFile], childTests: [], unitTargets: [], requiredRuns: [{ id: run, testTdd: testFile, scenario: null }] });
+  const testDesign = tdd(tests, testFile, moduleTest);
+  testDesign.graph.testCoverage.set = [unitCoverage(testQuality, tests.id, "reuse_quality"), moduleCoverage];
+  await apply("tdd", scopes.test, testDesign);
+  const testBorn = await snapshot(version);
+  expect(testBorn.semantic.testCoverage.find(item => item.test === moduleTest)).toMatchObject({
+    testTdds: [testFile], unitTargets: [], requiredRuns: moduleCoverage.requiredRuns,
+  });
+  expect(testBorn.semantic.chunks.some(chunk => chunk.id === implTest)).toBe(false);
+  const implDesign = tdd(implementation, implFile, responsibility);
+  implDesign.graph.testCoverage.set = [unitCoverage(implTest, implementation.id, "reuse_unit"), { ...moduleCoverage, unitTargets: [implTest] }];
+  await apply("tdd", scopes.impl, implDesign);
+  await apply("tdd", scopes.test, empty(), [implementation.id, implTest]);
+  await confirmDesign("tdd");
+  return { project, workspace, request, scopes, snapshot, discuss, apply, confirmDesign, initializeRound, empty,
+    prdFile, requirement, moduleTest, implFile, testFile, implTest, testQuality };
+}
+
+describe("module_generation_orchestration_tests | file-level reuse after complete analysis", () => {
+  const originalVersion = "v1.0", reuseVersion = "v1.1";
+  const implementation = { id: "[TDD]-reuse_implementation", target: "src/reuse-value.cjs", marker: "implementation" };
+  const tests = { id: "[TDD]-reuse_tests", target: "tests/reuse-check.cjs", marker: "independent TEST" };
+  const runIds = ["reuse_unit", "reuse_quality", "reuse_module"] as const;
+  const existingBytes = Buffer.from("module.exports = value => value * 2;\r\n");
+  const testProgram = Buffer.from([
+    'const assert = require("node:assert/strict");',
+    'const fs = require("node:fs");',
+    'const { randomUUID } = require("node:crypto");',
+    'const double = require("../src/reuse-value.cjs");',
+    'const [run, events] = process.argv.slice(2);',
+    'if (run === "reuse_unit") assert.equal(double(21), 42);',
+    'else if (run === "reuse_quality") assert.equal(typeof double, "function");',
+    'else if (run === "reuse_module") assert.deepEqual([0, -3, 7].map(double), [0, -6, 14]);',
+    'else assert.fail("Unexpected TEST " + run);',
+    'fs.appendFileSync(events, JSON.stringify({ run, invocation: randomUUID() }) + "\\n");',
+  ].join("\n") + "\n");
+
+  it("binds real receipts, rejects missing analysis or a competing owner, and executes every TEST on reused bytes", async () => {
+    const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-file-reuse-"));
+    trackDirectory(cwd);
+    const eventsPath = path.join(boundary.homeRoot, "file-reuse-test-runs.jsonl");
+    const readEvents = (): Array<{ run: string; invocation: string }> => fs.existsSync(eventsPath)
+      ? fs.readFileSync(eventsPath, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+    const { project, workspace, request, scopes, snapshot, discuss, apply, confirmDesign, initializeRound, empty,
+      prdFile, requirement, moduleTest, implFile, testFile, implTest, testQuality } =
+      await openGenerationDesignFixture(cwd, originalVersion, implementation, tests,
+        "1. WHEN 输入 21 THEN 系统 SHALL 返回 42。");
+
+    const deliverCurrent = async (tdd: string, output: "memory" | "file") => {
+      const prepared = e3Data(await prepareGeneration({ project, tdd, output }), `deliver ${tdd} (${output})`);
+      if (prepared.mode !== "prepare") throw new Error("A delivery cannot already have a receipt");
+      if (prepared.delivery.output === "file") trackDirectory(path.dirname(prepared.delivery.path));
+      return prepared.delivery;
+    };
+    const memory = await deliverCurrent(implFile, "memory");
+    const external = await deliverCurrent(implFile, "file");
+    if (memory.output !== "memory" || external.output !== "file") throw new Error("Expected the requested delivery carriers");
+    expect(fs.readFileSync(external.path)).toEqual(Buffer.from(memory.content));
+    expect(external).toMatchObject({ bytes: Buffer.byteLength(memory.content), sha256: sha256(memory.content) });
+    expect(await resolveGenerationToken({ project, generationToken: memory.token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    const receiptInput = { project, generationToken: external.token, changedFiles: [implementation.target] };
+    const beforeWrite = e3Image(workspace);
+    expect(await completeGeneration(receiptInput)).toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+    expect(e3Image(workspace)).toEqual(beforeWrite);
+    fs.mkdirSync(path.join(cwd, "src"));
+    const implementationPath = path.join(cwd, implementation.target);
+    fs.writeFileSync(implementationPath, existingBytes);
+    const written = e3Data(await completeGeneration(receiptInput), "record actual implementation bytes");
+    expect(written).toMatchObject({ mode: "result", receipt: { target: implementation.target, tdd: implFile,
+      deliveryId: external.record.id, artifactAction: "write", artifactSha256: sha256(existingBytes) } });
+    const testDelivery = await deliverCurrent(testFile, "memory");
+    fs.mkdirSync(path.join(cwd, "tests"));
+    const testPath = path.join(cwd, tests.target);
+    fs.writeFileSync(testPath, testProgram);
+    e3Data(await completeGeneration({ project, generationToken: testDelivery.token, changedFiles: [tests.target] }), "record the actual TEST program");
+
+    const configure = async (version: string) => {
+      const publicPlan = { protocol: "spec-evolution/1" as const, version,
+        runs: runIds.map((id, index) => ({ id, testChunkId: [implTest, testQuality, moduleTest][index]!,
+          command: `"${process.execPath}" "${testPath}" "${id}" "${eventsPath}"`, after: [], timeoutMs: 10_000 })) };
+      const configured = e3Data(await configureAcceptance({ project, command: "run artifact and TEST verification", publicPlan }), "configure the actual complete TEST plan");
+      expect(configured.plan?.runs.map(run => run.id).sort()).toEqual([...runIds].sort());
+    };
+    const confirmAll = async (version: string) => {
+      const before = readEvents();
+      const confirmed = e3Data(await confirmVersion({ project, version, accepted: true }), `run every current TEST in ${version}`);
+      expect(confirmed.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0, issues: [] });
+      expect(confirmed.acceptance.evidence.map(entry => entry.runId).sort()).toEqual([...runIds].sort());
+      for (const evidence of confirmed.acceptance.evidence) {
+        expect(evidence).toMatchObject({ status: "passed", exitCode: 0, signal: null, reason: null,
+          startedAt: expect.any(String), finishedAt: expect.any(String) });
+      }
+      const events = readEvents();
+      expect(events.slice(0, before.length)).toEqual(before);
+      const thisCall = events.slice(before.length);
+      expect(thisCall.map(event => event.run).sort()).toEqual([...runIds].sort());
+      expect(thisCall.at(-1)?.run).toBe("reuse_module");
+      expect(new Set(events.map(event => event.invocation)).size).toBe(events.length);
+      return confirmed;
+    };
+    await configure(originalVersion);
+    const original = await confirmAll(originalVersion);
+    expect(e3Data(await mergeVersion({ project, version: originalVersion, accepted: true,
+      confirmationToken: original.confirmationToken }), "merge the real receipt origins").merged).toBe(true);
+    const readRecords = (version: string, mode: "current" | "historical" = "current") =>
+      readGenerationRecords({ project, version: { kind: "version", id: version }, mode });
+    const history = e3Data(await readRecords(originalVersion, "historical"), "original version's receipts");
+    expect(history.receipts.map(entry => entry.target).sort()).toEqual([implementation.target, tests.target]);
+
+    expect((await initializeRound(reuseVersion)).basedOn).toBe(originalVersion);
+    const base = await snapshot(reuseVersion);
+    const document = base.semantic.documents.find(item => item.file === prdFile)!;
+    const requirementChunk = base.semantic.chunks.find(chunk => chunk.id === requirement)!;
+    const range = document.chunks.find(item => item.id === requirement)!;
+    const beforeSource = { file: prdFile, documentSha256: document.sha256, range };
+    const newCriterion = "2. WHEN 输入 -3 THEN 系统 SHALL 返回 -6。";
+    const modification = empty();
+    modification.decisions = [{ id: requirement, action: "modify", before: beforeSource,
+      content: `${requirementChunk.content.trimEnd()}\n${newCriterion}\n`, reason: "Describe the supported negative input without changing implementation." }];
+    await apply("prd", scopes.prd, modification);
+    await confirmDesign("prd");
+    await apply("fsd", scopes.fsd, empty());
+    await confirmDesign("fsd");
+
+    const unreviewed = await snapshot(reuseVersion);
+    const beforeReview = e3Image(workspace);
+    const reusePlan = async (at: Specs.Snapshot, association: string) => e3Data(await planArtifactReuses({ snapshot: at,
+      mutationId: association, recordedAt: "2026-11-20T00:00:00.000Z" }), association);
+    const absent = await reusePlan(unreviewed.semantic, "unreviewed-file-reuse");
+    expect(absent.records).toEqual([]);
+    expect(absent.writes.changes).toEqual([]);
+    const review = await discuss("tdd", scopes.test);
+    const competingOwner = empty();
+    competingOwner.graph.artifactBindings.set = [{ tdd: testFile, owner: tests.id, target: implementation.target }];
+    const rejected = await applyLayerDecision({ project, layer: "tdd", request, contextToken: review.contextToken, changes: competingOwner });
+    expect(rejected).toMatchObject({ ok: false, code: "MUTATION_CONFLICT", details: { effect: "none", issues: expect.arrayContaining([
+      expect.objectContaining({ chunk: tests.id, file: testFile, field: "changes.graph.artifactBindings" }),
+    ]) } });
+    expect(e3Image(workspace)).toEqual(beforeReview);
+
+    const inherited = unreviewed.semantic.documents.find(item => item.file === implFile)!;
+    const retainedRoot = inherited.chunks.find(item => item.id === implementation.id)!;
+    const priorDesign = { file: implFile, documentSha256: inherited.sha256, range: retainedRoot };
+    const designReview = await discuss("tdd", scopes.impl);
+    for (const action of ["keep", "delete"] as const) {
+      const oldDecision = empty();
+      oldDecision.decisions = [{ id: implementation.id, action, before: priorDesign, reason: "Try a historical decision in an ordinary version." }];
+      expect(await applyLayerDecision({ project, layer: "tdd", request, contextToken: designReview.contextToken, changes: oldDecision }))
+        .toEqual({ ok: false, code: "SPEC_INVALID",
+          error: `Current discussion decisions only accept add or modify: ${implementation.id}` });
+      expect(e3Image(workspace)).toEqual(beforeReview);
+    }
+    const reviewed = await apply("tdd", scopes.impl, empty());
+    expect(reviewed.applied.changed).toEqual([]);
+    expect(reviewed.discussion.input.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ view: "current", content: expect.stringContaining(newCriterion) }),
+    ]));
+    const reviewedTests = await apply("tdd", scopes.test, empty(), [implementation.id, implTest]);
+    expect(reviewedTests.applied.changed).toEqual([]);
+    const analyzed = await snapshot(reuseVersion);
+    expect(analyzed.semantic.artifacts).toEqual(unreviewed.semantic.artifacts);
+    const designs = (state: Specs.MutationSnapshot) => state.semantic.documents.filter(item => item.file.startsWith("tdd/"));
+    expect(designs(analyzed)).toEqual(designs(unreviewed));
+    fs.writeFileSync(implementationPath, Buffer.concat([existingBytes, Buffer.from("// drift\r\n")]));
+    const driftReady = e3Image(workspace);
+    const drift = await reusePlan(analyzed.semantic, "changed-artifact-reuse");
+    expect(drift.records.map(entry => entry.target)).not.toContain(implementation.target);
+    expect(e3Image(workspace)).toEqual(driftReady);
+    fs.writeFileSync(implementationPath, existingBytes);
+
+    await confirmDesign("tdd");
+    expect(e3Data(await readVersionArtifacts({ project, version: reuseVersion }), "unchanged files have no saved originals").entries).toEqual([]);
+    expect(fs.existsSync(path.join(project.metaRoot, "generation", reuseVersion, "originals.json"))).toBe(false);
+    const reused = e3Data(await readRecords(reuseVersion), "current file-level reuse evidence");
+    expect(reused.check).toMatchObject({ passed: true, issues: [] });
+    expect(reused.receipts).toEqual([]);
+    expect(reused.deliveries).toEqual([]);
+    expect([...reused.reuses].sort((a, b) => a.target.localeCompare(b.target))
+      .map(({ target, tdd, beforeSha256, artifactSha256, active }) => ({ target, tdd, beforeSha256, artifactSha256, active })))
+      .toEqual([{ target: implementation.target, tdd: implFile, beforeSha256: sha256(existingBytes), artifactSha256: sha256(existingBytes), active: true },
+        { target: tests.target, tdd: testFile, beforeSha256: sha256(testProgram), artifactSha256: sha256(testProgram), active: true }]);
+    expect(fs.readFileSync(implementationPath)).toEqual(existingBytes);
+    expect(fs.readFileSync(testPath)).toEqual(testProgram);
+    fs.appendFileSync(implementationPath, "// bytes changed after reuse\r\n");
+    const beforeRead = e3Image(workspace);
+    const stale = e3Data(await readRecords(reuseVersion), "current file no longer matches reuse");
+    expect(stale.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+      expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: implementation.target }),
+    ]) });
+    expect(e3Data(await readRecords(originalVersion, "historical"), "read original receipts despite current byte drift")).toEqual(history);
+    expect(e3Image(workspace)).toEqual(beforeRead);
+    fs.writeFileSync(implementationPath, existingBytes);
+    await configure(reuseVersion);
+    const first = await confirmAll(reuseVersion);
+    const second = await confirmAll(reuseVersion);
+    const earlier = new Set([...original.acceptance.evidence, ...first.acceptance.evidence].map(entry => entry.id));
+    expect(second.acceptance.evidence.every(entry => !earlier.has(entry.id))).toBe(true);
+  }, 120_000);
+});
+
 describe("module_generation_orchestration_tests | explicit retirement and originals", () => {
   it("delivers the complete old TDD and relation source and records deletion only after actual absence", async () => {
     const workspace = await e3InitializeBaseline([ordinarySpec]);
@@ -1234,18 +1525,22 @@ describe("module_generation_orchestration_tests | explicit retirement and origin
     const binary: E3TddSpec = { id: "[TDD]-binary", file: "tdd/[TDD]-binary.md",
       target: "bin/original.bin", marker: "binary original" };
     const added: E3TddSpec = { id: "[TDD]-added", file: "tdd/[TDD]-added.md",
-      target: "src/added.ts", marker: "absent original" };
-    const workspace = await e3InitializeBaseline([binary, added]);
+      target: "tests/added.cjs", marker: "absent original" };
+    const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-binary-original-"));
+    trackDirectory(cwd);
+    const { workspace, snapshot } = await openGenerationDesignFixture(cwd, E3_VERSION, binary, added,
+      "1. WHEN restoring saved originals THEN assert the actual binary bytes and mode, and remove a file that was originally absent.");
+    const current = await snapshot(E3_VERSION);
+    expect(current.semantic.artifacts).toEqual(expect.arrayContaining([
+      { target: binary.target, owner: binary.id, tdd: binary.file },
+      { target: added.target, owner: added.id, tdd: added.file },
+    ]));
     const originalBytes = Buffer.from([0, 255, 13, 10, 0, ...Buffer.from("雪  \r\n")]);
     const binaryTarget = e3Artifact(workspace, binary, originalBytes);
     if (process.platform !== "win32") fs.chmodSync(binaryTarget, 0o640);
     const mode = fs.statSync(binaryTarget).mode & 0o777;
     const unrelated = path.join(workspace.root, "unselected.txt");
     fs.writeFileSync(unrelated, "unselected original\r\n");
-    e3Data(await openVersion({ project: workspace.project, version: E3_VERSION }), "open working round");
-    const current = e3Data(await readMutationSnapshot({
-      project: workspace.project, version: { kind: "version", id: E3_VERSION },
-    }), "working source");
     expect(e3Data(await readVersionArtifacts({
       project: workspace.project, version: E3_VERSION,
     }), "no implicit full protection").entries).toEqual([]);
@@ -1293,14 +1588,20 @@ describe("module_generation_orchestration_tests | explicit retirement and origin
     }), "specifications after artifact revert");
     expect(after.semantic).toEqual(current.semantic);
     expect(after.history).toEqual(current.history);
+    // Make the selected files differ again so discarding must actually restore their originals.
+    fs.writeFileSync(binaryTarget, Buffer.from([6, 5, 4]));
+    e3Artifact(workspace, added, Buffer.from("module.exports = true;\r\n"));
     const target = { kind: "discard" as const, version: E3_VERSION };
     const preview = e3Data(await planRevert({ project: workspace.project, target }), "active discard preview");
     e3Data(await executeRevert({ project: workspace.project, target, confirm: true,
       expectedFingerprint: preview.fingerprint }), "active discard");
     expect(fs.readFileSync(binaryTarget)).toEqual(originalBytes);
+    if (process.platform !== "win32") expect(fs.statSync(binaryTarget).mode & 0o777).toBe(mode);
+    expect(fs.existsSync(path.join(workspace.root, added.target))).toBe(false);
     expect(fs.readFileSync(unrelated)).toEqual(unrelatedBytes);
+    expect(fs.existsSync(material)).toBe(false);
     expect(fs.existsSync(path.join(workspace.project.metaRoot, "versions", E3_VERSION + ".yaml"))).toBe(false);
-  });
+  }, 90_000);
 });
 
 describe("v031_retiring_profile", () => {
@@ -1494,12 +1795,7 @@ describe("v031_retiring_profile", () => {
     await apply("tdd", { kind: "tdd", file: implementationSpec.file, parent: responsibility }, implementationBirth);
     // The later implementation birth affects the already accepted shared TEST;
     // explicitly review its complete real file again before layer confirmation.
-    const testDocument = (await snapshot()).semantic.documents.find((document) => document.file === testSpec.file)!;
-    await apply("tdd", { kind: "tdd", file: testSpec.file, parent: moduleTest }, {
-      graph: emptyGraph(), decisions: testDocument.chunks.map((range): Specs.Decision => ({ id: range.id, action: "keep",
-        before: { file: testDocument.file, documentSha256: testDocument.sha256, range: structuredClone(range) },
-        reason: "完整复核实现出生后的共享测试覆盖，保留当前 TEST 文件与单元判据" })),
-    });
+    await apply("tdd", { kind: "tdd", file: testSpec.file, parent: moduleTest }, { graph: emptyGraph(), decisions: [] });
     expect(e3Data(await confirmLayer({ project, layer: "tdd" }), "v0.31 real TDD confirmation").phase).toBe("tdd-confirm");
     const current = await snapshot();
     return { workspace, before: baseline.semantic, current: current.semantic, original, implementationSpec, testSpec,

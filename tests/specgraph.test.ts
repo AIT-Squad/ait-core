@@ -26,6 +26,7 @@ import * as capturedYaml from "../src/foundation/yaml.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
+  hashChangeBatch,
   hashMutation,
   hashSnapshot,
   hashStorage,
@@ -58,6 +59,7 @@ import {
   detectCycle,
 } from "../src/specgraph/queries.js";
 import {
+  projectHistoricalSpecChange,
   proposeSpecChange,
   proposeSpecRestore,
   queryRelations,
@@ -2060,7 +2062,7 @@ async function parentCommitProposal(input: {
   version: Protocol.VersionRef;
   file: Protocol.SpecFile;
   before: Specs.MutationSnapshot;
-  proposal: Specs.Proposal;
+  proposal: Pick<Specs.Proposal, "after" | "writes">;
   label: string;
 }): Promise<ParentCommitResult> {
   if (input.version.kind !== "version") throw new Error("A real working version is required");
@@ -2410,7 +2412,10 @@ function parentChangeSet(definitions: readonly ParentChunkDefinition[]): Specs.C
   };
 }
 
-async function parentIntegratedFixture(): Promise<ParentIntegratedFixture> {
+async function parentIntegratedFixture(design?: {
+  definitions: ParentChunkDefinition[];
+  changes: Specs.ChangeSet;
+}): Promise<ParentIntegratedFixture> {
   const fixture = parentProject();
   const version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
   const commits: ParentCommitResult[] = [];
@@ -2459,7 +2464,7 @@ async function parentIntegratedFixture(): Promise<ParentIntegratedFixture> {
     project: fixture.project,
     version,
   }), "read empty working view");
-  const definitions = parentDefinitions();
+  const definitions = design?.definitions ?? parentDefinitions();
   const expectedDocuments = parentExpectedDocuments(definitions);
   for (const [file, content] of expectedDocuments) {
     const parsed = parentData(
@@ -2468,7 +2473,7 @@ async function parentIntegratedFixture(): Promise<ParentIntegratedFixture> {
     );
     expect(parsed.document.content).toBe(content);
   }
-  const changes = parentChangeSet(definitions);
+  const changes = design?.changes ?? parentChangeSet(definitions);
   const proposal = parentData(proposeSpecChange({
     before: workingBefore,
     changes,
@@ -2999,6 +3004,63 @@ function parentSource(snapshot: Specs.Snapshot, id: Protocol.ChunkId): Specs.Chu
   return { file: document.file, documentSha256: document.sha256, range: { ...range } };
 }
 
+function parentModify(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+  oldText: string,
+  newText: string,
+): Extract<Specs.Decision, { action: "modify" }> {
+  const chunk = snapshot.chunks.find((item) => item.id === id);
+  if (chunk === undefined || !chunk.content.includes(oldText)) {
+    throw new Error(`Missing fixture text for ${id}: ${oldText}`);
+  }
+  return {
+    id,
+    action: "modify",
+    before: parentSource(snapshot, id),
+    content: chunk.content.replace(oldText, newText),
+    reason: `Update ${id} in the current design`,
+  };
+}
+
+function parentHistoricalProjection(
+  before: Specs.MutationSnapshot,
+  changes: Specs.ChangeSet,
+  validation: Specs.ValidationInput,
+): Protocol.Result<Pick<Specs.Proposal, "after" | "report">> {
+  // Synthetic archived fingerprints identify the original context. The history
+  // reader verifies this batch's decision bytes before projecting them again.
+  const record: Omit<Specs.ChangeBatch, "id"> = {
+    baseRevision: before.revision,
+    changes,
+    validation,
+    candidateSemanticRevision: "a".repeat(64),
+    reportFingerprint: "b".repeat(64),
+  };
+  const batch = { ...record, id: `chg-${parentData(hashChangeBatch(record), "hash archived change")}` };
+  return projectHistoricalSpecChange({ before, changes, batchIndex: 0,
+    history: { protocol: "spec-change/1", basedOnRevision: before.revision, batches: [batch] } });
+}
+
+function parentRequirement(id: Protocol.ChunkId, after: Protocol.ChunkId): ParentChunkDefinition {
+  return {
+    id,
+    file: "prd/[PRD]-parent.md",
+    layer: "prd",
+    containingChunk: "[PRD]-parent",
+    role: "responsibility",
+    after,
+    content: [
+      `<!-- @id:${id} -->`,
+      `## ${id}`,
+      "**用户故事:** 维护者希望保留这一项需求的真实设计来源。",
+      "### 验收标准",
+      "1. 保留需求、模块和制品之间的真实关联。",
+      "",
+    ].join("\n"),
+  };
+}
+
 function parentValidation(
   before: Specs.MutationSnapshot,
   required: Protocol.ChunkId[],
@@ -3174,6 +3236,184 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
   });
 
+  it("saves successive sparse edits from the latest work and preserves unlisted chunks on an empty submission", async () => {
+    const fixture = await parentIntegratedFixture();
+    const file = "tdd/[TDD]-parent_engine.md";
+    const root = "[TDD]-parent_engine";
+    const test = "[TDD]-parent_engine:TEST";
+    const original = fixture.expectedDocuments.get(file)!;
+    const afterFirst = original.replace("同一不可变快照", "同一当前规格快照");
+    const afterSecond = afterFirst.replace("零隐式关系", "显式关系保持不变");
+    let current = fixture.workingAfter;
+    for (const [id, oldText, newText, expected] of [
+      [root, "同一不可变快照", "同一当前规格快照", afterFirst],
+      [test, "零隐式关系", "显式关系保持不变", afterSecond],
+    ] as const) {
+      const changes = parentEmptyChanges();
+      changes.decisions = [parentModify(current.semantic, id, oldText, newText)];
+      const input = { before: current, changes, validation: parentValidation(current, [id], "tdd") };
+      const savedBefore = parentTreeSnapshot(fixture.project.cwd);
+      const proposal = parentData(proposeSpecChange(input), `sparse proposal for ${id}`);
+      expect(proposal.report.passed).toBe(true);
+      expect(proposal.touched).toEqual([id]);
+      expect(proposal.history.batches.at(-1)?.changes.decisions).toEqual(changes.decisions);
+      expect(proposal.after.semantic.edges).toEqual(fixture.semanticAfter.edges);
+      expect(proposal.after.semantic.artifacts).toEqual(fixture.semanticAfter.artifacts);
+      expect(proposal.after.semantic.testCoverage).toEqual(fixture.semanticAfter.testCoverage);
+      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(savedBefore);
+      await parentCommitProposal({ project: fixture.project, version: fixture.version, file,
+        before: current, proposal, label: `save sparse proposal for ${id}` });
+      current = parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
+        expectedMutationRevision: proposal.after.revision }), `reload ${id}`);
+      expect(current.semantic.documents.find((document) => document.file === file)?.content).toBe(expected);
+      expect(current.semantic.chunks.filter((chunk) => chunk.file !== file))
+        .toEqual(fixture.semanticAfter.chunks.filter((chunk) => chunk.file !== file));
+    }
+    const savedBefore = parentTreeSnapshot(fixture.project.cwd);
+    const empty = parentData(proposeSpecChange({ before: current, changes: parentEmptyChanges(),
+      validation: parentValidation(current, [root, test], "tdd") }), "accept empty design difference");
+    expect(empty.report.passed).toBe(true);
+    expect(empty.touched).toEqual([]);
+    expect(empty.after.semantic).toEqual(current.semantic);
+    expect(empty.writes.changes.every((write) => write.path === current.storage.layout.view.historyPath)).toBe(true);
+    expect(empty.history.batches.slice(1).flatMap((batch) =>
+      batch.changes.decisions.map((decision) => [decision.id, decision.action])))
+      .toEqual([[root, "modify"], [test, "modify"]]);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(savedBefore);
+  });
+
+  it("saves graph-only changes while a shared child module and its TEST and artifact remain traceable", async () => {
+    const design = parentRecursiveChanges();
+    const requirement = parentRequirement("[PRD]-parent:shared", "[PRD]-parent");
+    design.definitions.push(requirement);
+    const requirementChange = parentChangeSet([requirement]);
+    const secondary: Specs.Edge = { src: requirement.id, dst: "[FSD]-parent:engine", rel: "derives" };
+    design.changes.decisions.push(...requirementChange.decisions);
+    design.changes.graph.nodes.set.push(...requirementChange.graph.nodes.set);
+    design.changes.graph.add.push(secondary);
+    const fixture = await parentIntegratedFixture(design);
+    const primary: Specs.Edge = { src: "[PRD]-parent", dst: "[FSD]-parent", rel: "derives" };
+    const replaced: Specs.Edge = { ...secondary, dst: "[FSD]-parent" };
+    const child: Specs.Edge = { src: "[FSD]-parent:engine", dst: "[FSD]-parent-engine", rel: "decomposes" };
+    const details: Specs.Edge = { src: "[FSD]-parent-engine:leaf", dst: "[TDD]-parent_engine", rel: "details" };
+    expect(fixture.semanticAfter.edges).toEqual(expect.arrayContaining([primary, secondary, child, details]));
+    let current = fixture.workingAfter;
+    for (const [removed, added, remaining] of [
+      [primary, [], secondary],
+      [secondary, [replaced], replaced],
+    ] as const) {
+      const changes = parentEmptyChanges();
+      changes.graph.remove = [removed];
+      changes.graph.add = [...added];
+      const proposal = parentData(proposeSpecChange({ before: current, changes,
+        validation: parentValidation(current, [requirement.id]) }), "legal graph-only proposal");
+      expect(proposal.report.passed).toBe(true);
+      expect(proposal.history.batches.at(-1)?.changes).toEqual(changes);
+      expect(proposal.writes.changes.map((write) => write.path).sort()).toEqual([
+        current.storage.layout.view.graphPath, current.storage.layout.view.historyPath!,
+      ].sort());
+      const expectedEdges = current.semantic.edges.filter((edge) =>
+        !(edge.src === removed.src && edge.dst === removed.dst && edge.rel === removed.rel)).concat(added);
+      await parentCommitProposal({ project: fixture.project, version: fixture.version, file: requirement.file,
+        before: current, proposal, label: "save graph-only change" });
+      current = parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
+        expectedMutationRevision: proposal.after.revision }), "reload graphs with a shared child module");
+      expect(current.semantic.chunks).toEqual(fixture.semanticAfter.chunks);
+      expect(current.semantic.documents).toEqual(fixture.semanticAfter.documents);
+      expect(current.semantic.artifacts).toEqual(fixture.semanticAfter.artifacts);
+      expect(current.semantic.testCoverage).toEqual(fixture.semanticAfter.testCoverage);
+      expect(current.semantic.continuation).toEqual(fixture.semanticAfter.continuation);
+      expect(current.semantic.retiring).toEqual(fixture.semanticAfter.retiring);
+      expect(triplesOf(current.semantic.edges)).toEqual(triplesOf(expectedEdges));
+      for (const edge of [remaining, child, details]) {
+        const result = parentData(await querySpecRelations({ project: fixture.project, version: PARENT_VERSION,
+          target: edge.src, direction: "out", rels: [edge.rel] }), "query the surviving trace");
+        expect(result.edges).toEqual([edge]);
+      }
+      expect(parentData(resolveArtifact({ snapshot: current.semantic, tdd: "tdd/[TDD]-parent_engine.md" }),
+        "shared implementation owner")).toMatchObject({ owner: "[TDD]-parent_engine", target: "src/parent-engine.ts" });
+    }
+    const dropFinal = parentEmptyChanges();
+    dropFinal.decisions = [parentModify(current.semantic, requirement.id, "保留", "更新")];
+    dropFinal.graph.remove = [replaced];
+    const saved = parentTreeSnapshot(fixture.project.cwd);
+    parentExpectBlocked(proposeSpecChange({ before: current, changes: dropFinal,
+      validation: parentValidation(current, [requirement.id], "prd", true) }), "[FSD]-parent", /ORPHAN_CHUNK/);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(saved);
+    expect(parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version }),
+      "rejected final parent removal preserves the saved design")).toEqual(current);
+  });
+
+  it.each([
+    ["explicit delete", "[TDD]-specgraph_tests", /changes\.decisions\.action/],
+    ["explicit keep", "[TDD]-specgraph_tests", /changes\.decisions\.action/],
+    ["node removal", "[TDD]-specgraph_tests", /changes\.graph\.nodes\.remove/],
+    ["replacement ID", "[TDD]-parent_engine", /exactly one matching raw chunk/],
+    ["last details parent", "[TDD]-parent_engine", /ORPHAN_CHUNK/],
+    ["artifact owner removal", "[TDD]-parent_engine", /changes\.graph\.artifactBindings/],
+    ["TEST coverage removal", "[FSD]-parent:TEST", /changes\.graph\.testCoverage/],
+  ] as const)("rejects a batch containing %s and preserves the saved specification", async (fault, subject, issue) => {
+    const fixture = await parentIntegratedFixture();
+    const current = fixture.workingAfter;
+    const changes = parentEmptyChanges();
+    changes.decisions = [parentModify(current.semantic, "[TDD]-parent_engine", "同一不可变快照", "同一当前规格快照")];
+    if (fault === "explicit delete" || fault === "explicit keep") {
+      changes.decisions.push({ id: subject, action: fault === "explicit delete" ? "delete" : "keep",
+        before: parentSource(current.semantic, subject), reason: "submit a historical action as current" });
+    } else if (fault === "node removal") {
+      changes.graph.nodes.remove = [subject];
+    } else if (fault === "replacement ID") {
+      const sibling = parentModify(current.semantic, "[TDD]-parent_engine:TEST", "零隐式关系", "更新显式关系");
+      changes.decisions.unshift(sibling);
+      changes.decisions[1] = parentModify(current.semantic, subject, "@id:[TDD]-parent_engine", "@id:[TDD]-replacement");
+    } else if (fault === "last details parent") {
+      changes.decisions = [parentModify(current.semantic, "[FSD]-parent:engine", "以显式图增量", "以明确的图增量")];
+      changes.graph.remove = [{ src: "[FSD]-parent:engine", dst: subject, rel: "details" }];
+    } else if (fault === "artifact owner removal") {
+      changes.graph.artifactBindings.removeOwners = [subject];
+    } else {
+      changes.graph.testCoverage.removeTests = [subject];
+    }
+    const saved = parentTreeSnapshot(fixture.project.cwd);
+    const stage = fault === "last details parent" ? "fsd" : "tdd";
+    parentExpectBlocked(proposeSpecChange({ before: current, changes,
+      validation: parentValidation(current, [changes.decisions[0]!.id], stage, true) }), subject, issue);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(saved);
+    expect(parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version }),
+      "reload after rejected current proposal")).toEqual(current);
+  });
+
+  it("interprets add, modify, keep and delete in one historical batch without changing the current source", async () => {
+    const modified = parentRequirement("[PRD]-parent:modified", "[PRD]-parent");
+    const deleted = parentRequirement("[PRD]-parent:deleted", modified.id);
+    const added = parentRequirement("[PRD]-parent:added", modified.id);
+    const definitions = [...parentDefinitions(), modified, deleted];
+    const fixture = await parentIntegratedFixture({ definitions, changes: parentChangeSet(definitions) });
+    const changes = parentEmptyChanges();
+    const insert = parentChangeSet([added]);
+    const modify = parentModify(fixture.semanticAfter, modified.id, "保留", "更新");
+    changes.decisions = [
+      insert.decisions[0]!, modify,
+      { id: "[PRD]-parent", action: "keep", before: parentSource(fixture.semanticAfter, "[PRD]-parent"),
+        reason: "retain the root's original requirements" },
+      { id: deleted.id, action: "delete", before: parentSource(fixture.semanticAfter, deleted.id),
+        reason: "record the historical removal" },
+    ];
+    changes.graph.nodes = { set: insert.graph.nodes.set, remove: [deleted.id] };
+    const saved = parentTreeSnapshot(fixture.project.cwd);
+    const projection = parentData(parentHistoricalProjection(fixture.workingAfter, changes,
+      parentValidation(fixture.workingAfter, [modified.id, added.id], "prd", true)), "project original four-action history");
+    expect(projection.report.passed).toBe(true);
+    const oldRoot = fixture.definitions.find((definition) => definition.id === "[PRD]-parent")!;
+    const document = projection.after.semantic.documents.find((item) => item.file === modified.file);
+    expect(document?.content).toBe(oldRoot.content + modify.content + added.content);
+    expect(document?.chunks.map((range) => range.id)).toEqual([oldRoot.id, modified.id, added.id]);
+    expect(projection.after.history?.batches.at(-1)?.changes.decisions).toEqual(changes.decisions);
+    expect(projection.after.semantic.retiring.find((slice) => slice.roots.includes(deleted.id))?.chunks
+      .find((item) => item.id === deleted.id)?.content).toBe(deleted.content);
+    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(saved);
+  });
+
   it("keeps a proposal pure, restores exact selected source bytes and refuses a stale restore revision", async () => {
     const fixture = await parentIntegratedFixture();
     const checkpoint = fixture.workingAfter;
@@ -3248,7 +3488,7 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(afterRestore);
   });
 
-  it("keeps current and archived sources distinct and complete after an explicit parent relation change", async () => {
+  it("keeps current and archived sources distinct and complete when projecting a historical parent relation change", async () => {
     const fixture = await parentIntegratedFixture();
     const changes = parentEmptyChanges();
     changes.decisions = [{ id: "[FSD]-parent:engine", action: "keep",
@@ -3256,8 +3496,8 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
       reason: "review the parent contract while its old child awaits a new decision" }];
     changes.graph.remove = [{ src: "[FSD]-parent:engine", dst: "[TDD]-parent_engine", rel: "details" }];
     const before = parentTreeSnapshot(fixture.project.cwd);
-    const proposal = parentData(proposeSpecChange({ before: fixture.workingAfter, changes,
-      validation: parentValidation(fixture.workingAfter, ["[FSD]-parent:engine"], "fsd", true) }), "isolate the old child source");
+    const proposal = parentData(parentHistoricalProjection(fixture.workingAfter, changes,
+      parentValidation(fixture.workingAfter, ["[FSD]-parent:engine"], "fsd", true)), "project the archived child source");
     expect(proposal.report.passed).toBe(true);
     const origins = proposal.after.semantic.continuation?.origins ?? [];
     expect(origins).toHaveLength(1);
@@ -3281,9 +3521,13 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
     expect(proposal.after.semantic.chunks.find((item) => item.id === "[FSD]-parent:engine"))
       .toEqual(fixture.semanticAfter.chunks.find((item) => item.id === "[FSD]-parent:engine"));
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
+    const materialized = parentData(materializeSpecStorage({ before: fixture.workingAfter,
+      after: proposal.after.semantic, history: proposal.after.history, profileState: proposal.after.profileState }),
+    "materialize the historical source fixture");
     await parentCommitProposal({ project: fixture.project, version: fixture.version,
       file: fixture.semanticAfter.chunks.find((chunk) => chunk.id === "[FSD]-parent:engine")!.file,
-      before: fixture.workingAfter, proposal, label: "commit current and old source combination" });
+      before: fixture.workingAfter, proposal: { after: proposal.after, writes: materialized.writes },
+      label: "store the historical source fixture" });
     expect(parentData(await readMutationSnapshot({ project: fixture.project, version: fixture.version,
       expectedMutationRevision: proposal.after.revision }), "read complete source combination")).toEqual(proposal.after);
     const storedSource = parentTreeSnapshot(fixture.project.cwd);

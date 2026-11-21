@@ -102,12 +102,13 @@ const placement = z.object({ file: nonemptyString, after_chunk: nonemptyString.n
 const decision = z.discriminatedUnion("action", [
   z.object({ id: nonemptyString, action: z.literal("add"), reason: nonemptyString, content: z.string(), placement }).strict(),
   z.object({ id: nonemptyString, action: z.literal("modify"), reason: nonemptyString, before_hash: digest, content: z.string(), placement: placement.optional() }).strict(),
-  z.object({ id: nonemptyString, action: z.literal("delete"), reason: nonemptyString, before_hash: digest }).strict(),
-  z.object({ id: nonemptyString, action: z.literal("keep"), reason: nonemptyString, before_hash: digest }).strict(),
 ]);
 const edge = z.object({ src: nonemptyString, dst: nonemptyString, rel: z.enum(["derives", "decomposes", "details", "depends_on"]) }).strict();
 const graphChanges = z.object({
-  nodes: z.object({ set: z.array(z.object({ id: nonemptyString, file: nonemptyString, layer: z.enum(["prd", "fsd", "tdd"]), containing_chunk: nonemptyString.nullable(), role: z.enum(["root", "responsibility", "test"]) }).strict()), remove: z.array(nonemptyString) }).strict(),
+  nodes: z.object({
+    set: z.array(z.object({ id: nonemptyString, file: nonemptyString, layer: z.enum(["prd", "fsd", "tdd"]), containing_chunk: nonemptyString.nullable(), role: z.enum(["root", "responsibility", "test"]) }).strict()),
+    remove: z.array(nonemptyString).length(0, "当前规格提交不能删除现行节点"),
+  }).strict(),
   add: z.array(edge), remove: z.array(edge),
   artifacts: z.object({ set: z.array(z.object({ tdd_root: nonemptyString, target_file: nonemptyString }).strict()), remove: z.array(nonemptyString) }).strict(),
   tests: z.object({ set: z.array(z.object({ test_chunk: nonemptyString, kind: z.enum(["unit", "module"]), test_tdd_roots: z.array(nonemptyString), subjects: z.array(nonemptyString), child_tests: z.array(nonemptyString), unit_targets: z.array(nonemptyString), runs: z.array(z.object({ id: nonemptyString, test_tdd_root: nonemptyString, scenario_chunk: nonemptyString.nullable() }).strict()) }).strict()), remove: z.array(nonemptyString) }).strict(),
@@ -664,18 +665,26 @@ function selectedChunk(snapshot: Specs.Snapshot, id: string): Specs.Chunk {
   return values[0]!;
 }
 
-function sourceRef(snapshot: Specs.Snapshot, id: string, beforeHash: string): Specs.ChunkSourceRef {
-  const chunk = selectedChunk(snapshot, id);
-  const documents = [...snapshot.documents, ...(snapshot.migration?.sourceDocuments ?? []), ...snapshot.retiring.flatMap((slice) => slice.documents)];
-  const matches = documents.flatMap((document) => document.file !== chunk.file ? [] : document.chunks
-    .filter((range) => range.id === id && range.sha256 === beforeHash).map((range) => ({ file: chunk.file, documentSha256: document.sha256, range: { ...range } })));
-  if (matches.length === 0) return rejected("CONTEXT_TOKEN_STALE", `Chunk before hash does not match the current discussion source: ${id}`);
-  return matches[0]!;
+function currentSourceRef(snapshot: Specs.Snapshot, chunk: Specs.Chunk, beforeHash: string): Specs.ChunkSourceRef {
+  if (chunk.source.sha256 !== beforeHash) {
+    return rejected("CONTEXT_TOKEN_STALE", `Chunk before hash does not match the current discussion source: ${chunk.id}`);
+  }
+  const documents = snapshot.documents.filter((document) => document.file === chunk.file &&
+    sourceIdentity(document.version) === sourceIdentity(chunk.source.version));
+  const document = documents[0];
+  const ranges = document?.chunks.filter((range) => range.id === chunk.id && range.sha256 === beforeHash) ?? [];
+  if (documents.length !== 1 || document === undefined || ranges.length !== 1 ||
+      chunk.source.file !== chunk.file || chunk.source.chunk !== chunk.id) {
+    return rejected("SOURCE_INVALID", `Chunk has no unique complete discussion source: ${chunk.id}`);
+  }
+  return { file: document.file, documentSha256: document.sha256, range: { ...ranges[0]! } };
 }
 
 interface OriginalDecisionSource {
   origin: Specs.ContinuationOrigin;
   slice: Specs.RetiringSlice;
+  document: Specs.DocumentSnapshot;
+  chunks: Specs.Chunk[];
 }
 
 /** Select only by the public source identity; Layer remains the admission authority. */
@@ -685,34 +694,58 @@ function originalDecisionSource(snapshot: Specs.Snapshot, id: string | undefined
   if (origins.length !== 1) return rejected("SOURCE_MISSING", "Origin does not select a unique current original source");
   const origin = origins[0]!;
   const slices = snapshot.retiring.filter((slice) => slice.id === origin.sourceSliceId);
-  if (origin.layer !== layer || slices.length !== 1 || slices[0]!.sourceRevision !== origin.sourceRevision) {
+  const slice = slices[0];
+  if (origin.layer !== layer || slices.length !== 1 || slice === undefined || slice.sourceRevision !== origin.sourceRevision) {
     return rejected("SOURCE_INVALID", "Origin layer or immutable source identity does not match this request");
   }
-  return { origin, slice: slices[0]! };
-}
-
-function originalSourceRef(source: OriginalDecisionSource, id: string, beforeHash: string): Specs.ChunkSourceRef {
-  const chunks = source.slice.chunks.filter((chunk) => chunk.file === source.origin.file && chunk.id === id);
-  const documents = source.slice.documents.filter((document) => document.file === source.origin.file &&
-    document.sha256 === source.origin.documentSha256);
-  const ranges = documents.flatMap((document) => document.chunks.filter((range) => range.id === id && range.sha256 === beforeHash)
-    .map((range) => ({ file: document.file, documentSha256: document.sha256, range: { ...range } })));
-  if (chunks.length !== 1 || ranges.length !== 1 || chunks[0]!.source.sha256 !== beforeHash) {
-    return rejected("CONTEXT_TOKEN_STALE", "Decision is not bound to the exact selected original file source");
+  const documents = slice.documents.filter((document) => document.file === origin.file);
+  const document = documents[0];
+  const chunks = slice.chunks.filter((chunk) => chunk.file === origin.file);
+  const roots = chunks.filter((chunk) => chunk.role === "root");
+  if (documents.length !== 1 || document === undefined || document.sha256 !== origin.documentSha256 ||
+      sourceIdentity(document.version) !== sourceIdentity(origin.sourceVersion) ||
+      roots.length !== 1 || roots[0]!.id !== origin.root || roots[0]!.containingChunk !== null ||
+      !slice.roots.includes(origin.root)) {
+    return rejected("SOURCE_INVALID", "Origin has no unique exact original document and root");
   }
-  return ranges[0]!;
+  const ranges = new Map(document.chunks.map((range) => [range.id, range]));
+  if (ranges.size !== document.chunks.length || chunks.length !== ranges.size ||
+      new Set(chunks.map((chunk) => chunk.id)).size !== chunks.length || chunks.some((chunk) =>
+        chunk.layer !== layer || chunk.source.file !== origin.file || chunk.source.chunk !== chunk.id ||
+        sourceIdentity(chunk.source.version) !== sourceIdentity(origin.sourceVersion) ||
+        ranges.get(chunk.id)?.sha256 !== chunk.source.sha256)) {
+    return rejected("SOURCE_INVALID", "Origin chunks do not match the complete original document");
+  }
+  return { origin, slice, document, chunks };
 }
 
-function toChanges(snapshot: Specs.Snapshot, input: Public.EvolutionApply, original: OriginalDecisionSource | null): Specs.ChangeSet {
+function toChanges(snapshot: Specs.Snapshot, file: string, input: Public.EvolutionApply,
+  original: OriginalDecisionSource | null): Specs.ChangeSet {
   const graph = input.graph;
+  const currentChunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+  if (original !== null && input.originResolution?.action === "delete" &&
+      original.chunks.some((chunk) => currentChunks.has(chunk.id))) {
+    return rejected("MUTATION_CONFLICT", "An original source disposition cannot remove a current chunk identity");
+  }
+  for (const disposition of input.migration?.chunks ?? []) {
+    if (currentChunks.has(disposition.source_id) && (disposition.action === "retire" ||
+        disposition.action === "replace" && !disposition.target_ids.includes(disposition.source_id))) {
+      return rejected("MUTATION_CONFLICT", `A migration disposition cannot remove current chunk ${disposition.source_id}`);
+    }
+  }
   return { decisions: input.decisions.map((decision): Specs.Decision => {
     if (decision.action === "add") return { id: decision.id, reason: decision.reason, action: "add", content: decision.content,
       placement: { file: decision.placement.file, after: decision.placement.after_chunk } };
-    const before = original === null ? sourceRef(snapshot, decision.id, decision.before_hash)
-      : originalSourceRef(original, decision.id, decision.before_hash);
-    return decision.action === "modify" ? { id: decision.id, reason: decision.reason, action: "modify", content: decision.content, before,
-      ...(decision.placement === undefined ? {} : { placement: { file: decision.placement.file, after: decision.placement.after_chunk } }) }
-      : { id: decision.id, reason: decision.reason, action: decision.action, before };
+    const current = currentChunks.get(decision.id);
+    if (current === undefined || current.file !== file) {
+      return rejected("SPEC_INVALID", `Decision ${decision.id} is outside discussion target ${file}`);
+    }
+    const before = currentSourceRef(snapshot, current, decision.before_hash);
+    if (current.content === decision.content) {
+      return rejected("SPEC_INVALID", `Modified chunk ${decision.id} must change its current content`);
+    }
+    return { id: decision.id, reason: decision.reason, action: "modify", content: decision.content, before,
+      ...(decision.placement === undefined ? {} : { placement: { file: decision.placement.file, after: decision.placement.after_chunk } }) };
   }), graph: {
     nodes: { set: graph.nodes.set.map((node) => ({ id: node.id, file: node.file, layer: node.layer, containingChunk: node.containing_chunk, role: node.role })), remove: [...graph.nodes.remove] },
     add: graph.add.map((edge) => ({ ...edge })), remove: graph.remove.map((edge) => ({ ...edge })),
@@ -723,7 +756,9 @@ function toChanges(snapshot: Specs.Snapshot, input: Public.EvolutionApply, origi
     interfaceExports: { set: graph.interfaces.set.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol, definition: value.definition_chunk, implementation: value.implementation_chunk })), remove: graph.interfaces.remove.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol })) },
     dependencyUses: { set: graph.uses.set.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbols: [...value.symbols], boundaryConsumer: value.boundary_consumer, boundaryProvider: value.boundary_provider })), remove: graph.uses.remove.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbol: value.symbol })) },
   }, ...(input.migration === undefined ? {} : { migration: input.migration }),
-    ...(input.originId === undefined ? {} : { continuation: { originId: input.originId, action: input.originResolution.action } }) };
+    ...(original === null || input.originResolution === undefined ? {} : {
+      continuation: { originId: original.origin.id, action: input.originResolution.action },
+    }) };
 }
 
 function selectedChunkFile(snapshot: Specs.Snapshot, graph: Public.GraphChanges, id: string): string {
@@ -740,30 +775,15 @@ function appliedRetirementSource(snapshot: Specs.Snapshot, changes: Specs.Change
   if (origin.layer !== "tdd") return null;
   const resolutions = snapshot.continuation!.resolutions.filter((resolution) => resolution.originId === origin.id);
   const source = originalDecisionSource(snapshot, origin.id, "tdd")!;
-  const documents = source.slice.documents.filter((document) => document.file === origin.file &&
-    document.sha256 === origin.documentSha256 &&
-    sourceIdentity(document.version) === sourceIdentity(origin.sourceVersion));
-  const chunks = source.slice.chunks.filter((chunk) => chunk.file === origin.file);
-  const roots = chunks.filter((chunk) => chunk.role === "root");
   const bindings = source.slice.artifacts.filter((binding) => binding.owner === origin.root || binding.tdd === origin.file);
+  const sourceIds = new Set(source.chunks.map((chunk) => chunk.id));
   if (resolutions.length !== 1 || resolutions[0]!.action !== "delete" || resolutions[0]!.targetRoots.length !== 0 ||
-      resolutions[0]!.retirement.tddRoot !== origin.root || documents.length !== 1 ||
-      roots.length !== 1 || roots[0]!.id !== origin.root || roots[0]!.containingChunk !== null ||
-      roots[0]!.layer !== origin.layer || !source.slice.roots.includes(origin.root) ||
+      resolutions[0]!.retirement.tddRoot !== origin.root ||
       bindings.length !== 1 || bindings[0]!.owner !== origin.root || bindings[0]!.tdd !== origin.file ||
       bindings[0]!.target !== resolutions[0]!.retirement.target ||
-      snapshot.chunks.some((chunk) => chunk.file === origin.file) ||
-      snapshot.documents.some((document) => document.file === origin.file) ||
-      changes.decisions.length !== chunks.length) {
+      snapshot.chunks.some((chunk) => chunk.file === origin.file || sourceIds.has(chunk.id)) ||
+      snapshot.documents.some((document) => document.file === origin.file)) {
     return rejected("SOURCE_INVALID", "Applied retirement has no unique exact selected original file");
-  }
-  for (const chunk of chunks) {
-    const decisions = changes.decisions.filter((decision) => decision.id === chunk.id), decision = decisions[0];
-    if (decisions.length !== 1 || decision?.action !== "delete" || chunk.layer !== origin.layer ||
-        sourceIdentity(chunk.source.version) !== sourceIdentity(origin.sourceVersion) ||
-        sourceIdentity(decision.before) !== sourceIdentity(originalSourceRef(source, chunk.id, chunk.source.sha256))) {
-      return rejected("SOURCE_INVALID", "Applied retirement decisions do not cover the exact complete original file");
-    }
   }
   return source;
 }
@@ -857,7 +877,7 @@ function projectPending(snapshot: Specs.Snapshot, issues: Protocol.Issue[], appl
     }
     if (root === undefined) {
       if (retirement?.origin.file === file && (issue.chunk === undefined ||
-          retirement.slice.chunks.some((chunk) => chunk.id === issue.chunk && chunk.file === file))) {
+          retirement.chunks.some((chunk) => chunk.id === issue.chunk))) {
         if (migration !== null) return rejected("SOURCE_INVALID", "Pending issue has both migration and selected retirement sources");
         return { root_id: retirement.origin.root, file, layer: retirement.origin.layer,
           causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message };
@@ -923,21 +943,13 @@ function discussionDecisionHash(snapshot: Specs.Snapshot, context: Layers.Discus
   if (originId !== undefined) {
     const layer = context.scope.kind === "decompose" ? "fsd" : context.scope.kind;
     const selected = originalDecisionSource(snapshot, originId, layer)!;
-    chunks = selected.slice.chunks.filter((chunk) => chunk.file === selected.origin.file);
-    documents = selected.slice.documents.filter((document) => document.file === selected.origin.file &&
-      document.sha256 === selected.origin.documentSha256 &&
-      sourceIdentity(document.version) === sourceIdentity(selected.origin.sourceVersion));
+    chunks = selected.chunks;
+    documents = [selected.document];
     view = "before";
   } else {
-    const active = snapshot.chunks.filter((chunk) => chunk.id === id && chunk.file === context.scope.file);
-    if (active.length > 0) { chunks = active; documents = snapshot.documents; view = "current"; }
-    else {
-      // Layer's complete required-ID set already encodes migration dispositions
-      // and explicit includes of processed sources. Ordinary archives never do.
-      chunks = snapshot.migration?.sourceChunks.filter((chunk) => chunk.id === id) ?? [];
-      documents = snapshot.migration?.sourceDocuments ?? [];
-      view = "before";
-    }
+    chunks = snapshot.chunks.filter((chunk) => chunk.id === id && chunk.file === context.scope.file);
+    documents = snapshot.documents;
+    view = "current";
   }
   const matches = chunks.filter((chunk) => chunk.id === id);
   if (matches.length !== 1) return rejected(matches.length === 0 ? "SOURCE_MISSING" : "SOURCE_INVALID", "Discussion required decision has no unique writable chunk source");
@@ -985,18 +997,52 @@ function discussionArtifactSources(context: Layers.Discussion["input"], selectio
     host_commit: source.hostCommit }));
 }
 
+/** Project the immutable migration facts explicitly included in this discussion. */
+function discussionMigrationDispositions(context: Layers.Discussion["input"], layer: DocLayer,
+  includeChunkIds: readonly string[]): Public.MigrationContext["required_dispositions"] {
+  const migration = context.migration;
+  if (migration === undefined) return [];
+  const selected = new Set(includeChunkIds);
+  const disposed = new Set(migration.dispositions.chunks.map((item) => item.source_id));
+  const sources = new Map(migration.sourceChunks.map((chunk) => [chunk.id, chunk]));
+  const documents = new Map(migration.sourceDocuments.map((document) => [document.file, document]));
+  const required = new Set<string>();
+  for (const item of context.items) {
+    if (item.view !== "before" || item.continuation !== undefined || item.projection === "public-interface") continue;
+    const document = documents.get(item.source.file);
+    if (document === undefined || sourceIdentity(item.source.version) !== sourceIdentity(document.version)) continue;
+    if (item.projection === "document" && (item.source.sha256 !== document.sha256 || item.content !== document.content)) continue;
+    const isTarget = item.roles.includes("target");
+    const references = item.projection === "document" ? item.coveredChunks : [item.source];
+    for (const reference of references) {
+      const chunk = sources.get(reference.chunk);
+      if (chunk !== undefined && chunk.layer === layer && chunk.file === document.file &&
+          reference.file === chunk.file && reference.chunk === chunk.id &&
+          (selected.has(chunk.id) || isTarget && !disposed.has(chunk.id)) &&
+          sourceIdentity(reference) === sourceIdentity(chunk.source) &&
+          (item.projection === "document" || item.content === chunk.content)) required.add(chunk.id);
+    }
+  }
+  return migration.sourceChunks.filter((chunk) => required.has(chunk.id))
+    .map((chunk) => ({ id: chunk.id, file: chunk.file, layer: chunk.layer, hash: chunk.source.sha256 }));
+}
+
 function discussionProjection(snapshot: Specs.Snapshot, discussion: Layers.Discussion, pending: Protocol.Issue[], expectedRoot: string,
-  selection?: readonly string[]): Public.EvolutionContext {
+  includeChunkIds: readonly string[], artifactPaths?: readonly string[]): Public.EvolutionContext {
   const context = discussion.input;
-  const artifactSources = discussionArtifactSources(context, selection);
+  const artifactSources = discussionArtifactSources(context, artifactPaths);
   const file = context.scope.file;
+  const layer = context.scope.kind === "decompose" ? "fsd" : context.scope.kind;
   const root = snapshot.chunks.find((chunk) => chunk.file === file && chunk.role === "root");
   const sources: Public.SourceItem[] = context.items.map((item) => ({ id: item.source.chunk, file: item.source.file,
     version: item.source.version.kind === "version" ? item.source.version.id : "baseline", hash: item.source.sha256, content: item.content,
     projection: item.projection === "full" ? "content" : item.projection, view: item.view, state: item.state, roles: [...item.roles], origins: [...item.origins],
     ...(item.continuation === undefined ? {} : { continuation: { origin_id: item.continuation.originId, status: item.continuation.status } }),
     covered_chunks: item.coveredChunks.map((source) => ({ id: source.chunk, file: source.file, version: source.version.kind === "version" ? source.version.id : "baseline", hash: source.sha256 })) }));
-  const required = context.requiredDecisions.map((id) => ({ id, before_hash: discussionDecisionHash(snapshot, context, id) }));
+  const currentIds = new Set(snapshot.chunks.filter((chunk) => chunk.file === file).map((chunk) => chunk.id));
+  const originalScope = context.scope.kind !== "prd" && context.scope.originId !== undefined;
+  const required = context.requiredDecisions.filter((id) => originalScope || currentIds.has(id))
+    .map((id) => ({ id, before_hash: discussionDecisionHash(snapshot, context, id) }));
   const originalRoot = (file: string): string => {
     const id = context.scope.kind === "prd" ? undefined : context.scope.originId;
     const documents = context.items.filter((item) => item.view === "before" && item.projection === "document" && item.source.file === file);
@@ -1006,7 +1052,7 @@ function discussionProjection(snapshot: Specs.Snapshot, discussion: Layers.Discu
     return roots[0] ?? uniqueRoot(snapshot, file);
   };
   return { protocol: "spec-evolution/1", original_request: context.request, source_revision: context.revision,
-    scope: { root_id: root?.id ?? expectedRoot, file, layer: context.scope.kind === "decompose" ? "fsd" : context.scope.kind },
+    scope: { root_id: root?.id ?? expectedRoot, file, layer },
     required_decisions: required, sources, relations: context.relations.map((edge) => ({ ...edge })), before_relations: context.beforeRelations.map((edge) => ({ ...edge })),
     pending: projectPending(snapshot, pending), bindings: projectedBindings(snapshot, context.bindings), before_bindings: projectedBindings(snapshot, context.beforeBindings, originalRoot),
     interfaces: context.interfaceExports.map((value) => ({ boundary_chunk: value.boundary, symbol: value.symbol, definition_chunk: value.definition, implementation_chunk: value.implementation })),
@@ -1020,7 +1066,7 @@ function discussionProjection(snapshot: Specs.Snapshot, discussion: Layers.Discu
       source_profile: "legacy-v019", target_profile: "spec-evolution/1",
       sources: context.migration.sourceChunks.map((chunk) => ({ id: chunk.id, file: chunk.file, layer: chunk.layer, content: chunk.content, hash: chunk.source.sha256 })),
       edges: context.migration.sourceEdges.map((edge) => ({ ...edge })),
-      required_dispositions: context.migration.sourceChunks.filter((chunk) => context.requiredDecisions.includes(chunk.id)).map((chunk) => ({ id: chunk.id, file: chunk.file, layer: chunk.layer, hash: chunk.source.sha256 })),
+      required_dispositions: discussionMigrationDispositions(context, layer, includeChunkIds),
       artifacts: context.migration.artifacts.map((artifact) => ({ path: artifact.path, sha256: artifact.sha256, old_tdd_root: artifact.owner })),
       ...(artifactSources === undefined ? {} : { artifact_sources: artifactSources }),
       auxiliary_files: context.migration.auxiliaryFiles.map((file) => ({ ...file })), dispositions: context.migration.dispositions,
@@ -1202,28 +1248,39 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       const discussion = take(await Layers.reviewLayerInContext({ project, layer, request, scope,
         ...(evolving.includeChunkIds === undefined ? {} : { includeChunks: evolving.includeChunkIds }),
         ...(evolving.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: evolving.includeArtifactPaths }) }, context));
-      const evolutionContext = discussionProjection(snapshot, discussion, pending, id, evolving.includeArtifactPaths);
+      const evolutionContext = discussionProjection(snapshot, discussion, pending, id,
+        evolving.includeChunkIds ?? [], evolving.includeArtifactPaths);
       const background = discussion.input.items.map((item) => item.content).join("\n\n");
       const artifactSources = evolutionContext.migration?.artifact_sources;
       return { mode: "discussion-context", version: context.header.version, layer, id, parent: "parent" in scope ? scope.parent ?? null : null,
         background: artifactSources === undefined ? background : background + "\n\n## 原制品来源\n\n" + JSON.stringify(artifactSources, null, 2),
         context_token: discussion.contextToken, evolution: evolutionContext };
     }
-    const changes = toChanges(snapshot, evolving as Public.EvolutionApply, original);
+    const changes = toChanges(snapshot, file, evolving as Public.EvolutionApply, original);
     execution.effectsPossible = true;
     const applied = take(await Layers.applyLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes,
       ...(evolving.includeChunkIds === undefined ? {} : { includeChunks: evolving.includeChunkIds }),
       ...(evolving.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: evolving.includeArtifactPaths }) }, context));
     const after = context.current.semantic;
-    const migration = migrationSnapshotProjection(after);
-    return { mode: "written", version: applied.version, layer, id, file, chunks: applied.changed,
-      edges: after.edges.filter((edge) => edge.src === id || edge.dst === id), phase: layer + "-creating",
-      ...(operation === "fsd.decompose" ? { src: value.parentSplit, dst: id, rel: "decomposes" } : {}),
-      evolution: { protocol: "spec-evolution/1", revision: applied.revision,
-        decisions: evolving.decisions.map((decision) => ({ id: decision.id, action: decision.action })),
-        pending: projectPending(after, context.working === null ? applied.pending
-          : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING"), changes), staged_deletions: stagedDeletionRoots(after),
-        ...migration, ...optionalPendingOrigins(after) } };
+    const changed = new Set(applied.changed);
+    const beforeDeletions = new Set(stagedDeletionRoots(snapshot));
+    const evolution: Public.EvolutionApplied = {
+      protocol: "spec-evolution/1",
+      revision: applied.revision,
+      decisions: evolving.decisions.filter((decision) => changed.has(decision.id))
+        .map((decision) => ({ id: decision.id, action: decision.action })),
+      pending: projectPending(after, context.working === null ? applied.pending
+        : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING"), changes),
+      staged_deletions: stagedDeletionRoots(after).filter((root) => !beforeDeletions.has(root)),
+      ...migrationSnapshotProjection(after),
+      ...optionalPendingOrigins(after),
+    };
+    const written = { mode: "written" as const, file, phase: Reads.publicVersionPhase(context.header.phase), evolution };
+    if (operation === "fsd.decompose") {
+      return { ...written, src: value.parentSplit!, dst: id, rel: "decomposes" } satisfies Public.EvolutionDecomposeWrittenResult;
+    }
+    return { ...written, layer, id, chunks: applied.changed,
+      edges: after.edges.filter((edge) => edge.src === id || edge.dst === id) } satisfies Public.EvolutionWrittenResult;
   }
   const active = await activeState(project, false);
   return runControlledDomainOperation(project, active, operation, parsed, execution);
@@ -1371,9 +1428,7 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     };
     return { version: result.version, passed: result.confirmed, plan_fingerprint: result.fingerprint,
       planned_operations: record.request.artifactPaths.length, conflict_policy: "strict",
-      acceptance: { ran: result.acceptance.ran, passed: result.acceptance.passed, exitCode: result.acceptance.exitCode,
-        layered: Reads.projectAcceptanceStatus({ ...view, evidence: result.acceptance.evidence,
-          check: { ...view.check, passed: result.acceptance.passed, issues: result.acceptance.issues } }, current) },
+      acceptance: publicAcceptanceOutcome(result.acceptance, view, current),
       generation_receipts: generation, warnings: result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding),
       code_result: result.binding.hostCommit };
   }
@@ -1602,53 +1657,30 @@ async function verifyPublicGeneration(project: Protocol.ProjectContext, version:
   return { enforcement: status.enforcement, passed: findings.length === 0 || status.enforcement === "report", findings };
 }
 
-function acceptanceShellExecutable(): string {
-  if (process.platform !== "win32") return "/bin/sh";
-  // A Windows Worker receives a case-sensitive environment copy even though
-  // its host environment is case-insensitive. Inspect the actual key names.
-  const environment = Object.entries(process.env);
-  const value = (name: string): string | undefined => environment.find(([key, entry]) =>
-    key.toUpperCase() === name && entry !== undefined && entry.length !== 0)?.[1];
-  const executable = value("COMSPEC") ?? path.win32.join(value("SYSTEMROOT") ?? "C:\\Windows", "System32", "cmd.exe");
-  if (!path.win32.isAbsolute(executable) || path.win32.basename(executable).toLowerCase() !== "cmd.exe")
-    return rejected("ACCEPTANCE_PLAN_INVALID", "Windows acceptance requires an absolute cmd.exe executable");
-  return path.win32.normalize(executable);
+function publicAcceptanceOutcome(outcome: Acceptance.Outcome, view: Acceptance.AcceptanceView,
+  snapshot: Specs.Snapshot): Public.AcceptanceResult {
+  return { ran: outcome.ran, passed: outcome.passed, exitCode: outcome.exitCode,
+    layered: Reads.projectAcceptanceStatus({ ...view, evidence: outcome.evidence,
+      check: { ...view.check, passed: outcome.passed, issues: outcome.issues } }, snapshot) };
 }
 
 async function publicAcceptanceOperation(project: Protocol.ProjectContext, version: string, operation: string,
   parsed: object, execution: { effectsPossible: boolean }): Promise<object> {
   if (operation === "acceptance.set") {
     const value = parsed as Public.AcceptanceSetInput;
-    if (value.plan === undefined) {
-      execution.effectsPossible = true;
-      const result = take(await Acceptance.configureAcceptance({ project, command: value.command }));
-      const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
-      const view = take(await Acceptance.readAcceptanceView({ project, version }));
-      return { command: result.command, layered: Reads.projectAcceptanceStatus(view, current) };
+    if (value.plan !== undefined && value.plan.version !== version) {
+      return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance plan is not for the active version");
     }
-    if (value.plan.version !== version) return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance plan is not for the active version");
-    const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
-    const runs: Acceptance.TestRun[] = value.plan.runs.map((run) => {
-      const coverage = current.testCoverage.find((test) => test.test === run.testChunkId);
-      const definition = coverage?.requiredRuns.find((entry) => entry.id === run.id);
-      if (definition === undefined) return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance run has no declared graph identity");
-      const command = run.command ?? value.command, windows = process.platform === "win32";
-      return { id: run.id, target: run.testChunkId, testTdd: definition.testTdd, scenario: definition.scenario,
-        command: { executable: acceptanceShellExecutable(), args: windows ? ["/d", "/s", "/c", command] : ["-c", command],
-          cwd: project.cwd, timeoutMs: run.timeoutMs ?? 600000 }, after: run.after ?? [] };
-    });
-    const generation = take(await Generation.readGenerationRecords({ project, version: { kind: "version", id: version },
-      observed: { snapshot: current } }));
-    const sources = { ...take(await Acceptance.readAcceptanceSources({ project, version, configuredRuns: runs })),
-      defaultCommand: value.command };
-    const existing = take(await Acceptance.readAcceptanceRecords({ project, version }));
-    const plan = take(Acceptance.planAcceptance({ version, snapshot: current, affected: current.chunks.map((chunk) => chunk.id),
-      existing: existing.evidence, configuredRuns: runs, generation, sources }));
-    const publicPlan: Acceptance.NormalizedPublicAcceptancePlan = { protocol: value.plan.protocol, version: value.plan.version,
+    const publicPlan: Acceptance.NormalizedPublicAcceptancePlan | null = value.plan === undefined ? null : {
+      protocol: value.plan.protocol,
+      version,
       runs: value.plan.runs.map((run) => ({ id: run.id, testChunkId: run.testChunkId, command: run.command ?? value.command,
-        after: run.after ?? [], timeoutMs: run.timeoutMs ?? 600000 })) };
+        after: run.after ?? [], timeoutMs: run.timeoutMs ?? 600000 })),
+    };
     execution.effectsPossible = true;
-    const result = take(await Acceptance.configureAcceptance({ project, command: value.command, plan, publicPlan }));
+    const result = take(await Acceptance.configureAcceptance({ project, command: value.command,
+      ...(publicPlan === null ? {} : { publicPlan }) }));
+    const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
     const records = take(await Acceptance.readAcceptanceRecords({ project, version }));
     const view: Acceptance.AcceptanceView = { version, command: result.command, plan: result.plan, publicPlan,
       scope: result.scope, evidence: records.evidence, check: records.check, mode: "current" };
@@ -1662,7 +1694,7 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
     const result = take(await Acceptance.executeAcceptance({ project, plan: configuration.plan, purpose: "acceptance.run", onProgress: publicProgress }));
     const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
     const view = take(await Acceptance.readAcceptanceView({ project, version }));
-    return { ran: result.ran, passed: result.passed, exitCode: result.exitCode, layered: Reads.projectAcceptanceStatus(view, current) };
+    return publicAcceptanceOutcome(result, view, current);
   }
   const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
   const view = take(await Acceptance.readAcceptanceView({ project, version }));

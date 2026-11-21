@@ -8,18 +8,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import * as Project from "../src/init/repository-history.js";
 import type * as Protocol from "../src/protocol/types.js";
-import { initializeProject } from "../src/init/init-manager.js";
 import { readPublicationRefs } from "../src/versioning/version-manager.js";
-import { planPublication, publishProject, push } from "../src/versioning/publish.js";
-import { withGitAuthentication } from "../src/git/credentials.js";
-import { fileURLToPath } from "node:url";
-import { createCoreApi, type ApiResult, type CoreApi } from "../src/index.js";
-import { type Specs } from "../src/doc-model/schemas.js";
-import { openVersion } from "../src/versioning/version-manager.js";
-import { applyLayerDecision, confirmLayer, readPendingLayerImpacts, reviewLayer } from "../src/new-model/model-manager.js";
-import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
+import { planPublication, publishProject } from "../src/versioning/publish.js";
+import { createCoreApi, type ApiResult, type CoreApi, type CoreApiOptions, type Decision, type DecomposeResult, type DocumentResult,
+  type GraphChanges, type InterfaceReviewContext, type InterfaceReviewSubmission,
+  type NodeInput, type TestBinding } from "../src/index.js";
+import { readPendingLayerImpacts, type reviewLayer } from "../src/new-model/model-manager.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
-import { prepareGeneration, completeGeneration } from "../src/versioning/generation.js";
 import { inspectProject } from "../src/init/init-manager.js";
 
 const HOST_PATH = "src/app.txt";
@@ -85,6 +80,9 @@ function isolateProcess(home: string): void {
   setEnvironment("USERPROFILE", home);
   setEnvironment("GIT_CONFIG_GLOBAL", globalConfig);
   setEnvironment("GIT_CONFIG_NOSYSTEM", "1");
+  setEnvironment("XDG_CONFIG_HOME", path.join(home, "xdg"));
+  setEnvironment("GIT_CONFIG_COUNT", "0");
+  clearEnvironment("GIT_CONFIG_PARAMETERS");
   setEnvironment("GIT_TERMINAL_PROMPT", "0");
   setEnvironment("GIT_ASKPASS", "");
   setEnvironment("SSH_ASKPASS", "");
@@ -258,19 +256,11 @@ async function withNewPublication<T>(
   const root = temporaryRoot("ait-publication-new-project-");
   const home = temporaryRoot("ait-pub-h-");
   isolateProcess(home);
-  setEnvironment("XDG_CONFIG_HOME", path.join(home, "xdg"));
-  setEnvironment("GIT_CONFIG_COUNT", "0");
-  clearEnvironment("GIT_CONFIG_PARAMETERS");
-  const initialized = data(await initializeProject({
-    cwd: root,
-    name: "publication_fixture",
-    entrypoint: {
-      nodePath: process.execPath,
-      binPath: fileURLToPath(new URL("../dist/src/bin.js", import.meta.url)),
-    },
-  }), "initialize empty publication project");
-  const project = initialized.context;
-  const docs = path.dirname(project.docsRoot);
+  const initialized = publicData(await publicationClient(root).project.init({ name: "publication_fixture" }),
+    "initialize empty publication project");
+  expect(initialized).toMatchObject({ status: "fresh", project_model: "spec-evolution/1", specification_state: "empty" });
+  const docs = path.join(root, "project-docs");
+  const project = { cwd: root, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
   configureRepository(docs);
   const hostBranch = options.hostBranch ?? "main";
   const docsBranch = options.docsBranch ?? "main";
@@ -337,16 +327,20 @@ function installPublicationHook(remote: string, events: string, label: "host" | 
 }
 
 describe("unit_publish", () => {
-  it.each(["upstream", "tracking"] as const)("rejects missing local %s evidence without inventing an empty publication difference", { timeout: 180_000 }, async (missing) => {
+  it.each(["remote", "upstream", "tracking"] as const)("rejects missing local %s evidence without inventing an empty publication difference", { timeout: 180_000 }, async (missing) => {
     await withNewPublication(async (fixture) => {
       const docs = path.dirname(fixture.project.docsRoot);
-      if (missing === "upstream") git(fixture.root, ["branch", "--unset-upstream"]);
+      const expectedCode = { remote: "REMOTE_NOT_CONFIGURED", upstream: "PUSH_NO_UPSTREAM", tracking: "SOURCE_MISSING" }[missing];
+      if (missing === "remote") git(fixture.root, ["remote", "remove", "origin"]);
+      else if (missing === "upstream") git(fixture.root, ["branch", "--unset-upstream"]);
       else git(fixture.root, ["update-ref", "-d", "refs/remotes/origin/main"]);
       const before = git(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
       const refs = data(await readPublicationRefs({ project: fixture.project }), "actual registered empty publication refs");
       expect(refs.bindings).toEqual([]); expect(refs.docsTags).toEqual([]);
       const rejected = await planPublication({ project: fixture.project, refs });
-      expect(rejected).toMatchObject({ ok: false, code: missing === "upstream" ? "PUSH_NO_UPSTREAM" : "SOURCE_MISSING", details: { effect: "none" } });
+      expect(rejected).toMatchObject({ ok: false, code: expectedCode, details: { effect: "none" } });
+      expect(await publicationClient(fixture.root).publish.push()).toMatchObject({ ok: false, code: expectedCode });
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
       expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(before);
       expect(git(docs, ["rev-parse", "HEAD"])).toBe(before);
     });
@@ -360,8 +354,8 @@ describe("unit_publish", () => {
       git(fixture.root, ["remote", "set-url", "--push", "origin", "https://offline.invalid/never-contact-host.git"]);
       git(docs, ["remote", "set-url", "--push", "origin", "https://offline.invalid/never-contact-docs.git"]);
       let callbacks = 0;
-      const result = await withGitAuthentication({ onCredential: async () => { callbacks++; return null; } }, () => push({ cwd: fixture.root,
-        root: docs, docs: fixture.project.docsRoot, meta: fixture.project.metaRoot }, { dryRun: true }));
+      const client = publicationClient(fixture.root, { onCredential: async () => { callbacks++; return null; } });
+      const result = publicData(await client.publish.push({ dryRun: true }), "public dry-run publication");
       expect(callbacks).toBe(0); expect(result.publication).toMatchObject({ dryRun: true, complete: false, codePrerequisite: { state: "unverified" } });
       expect(result.publication?.repositories.flatMap((repository) => repository.refs).every((ref) => ref.status === "not-run")).toBe(true);
       expect(result.publication?.repositories.flatMap((repository) => repository.refs).some((ref) => ref.kind === "tag")).toBe(false);
@@ -421,6 +415,11 @@ describe("quality_publication_tests", () => {
       const docsBefore = git(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
       const rejected = await planPublication({ project: fixture.project, refs: { ...refs, docsTags: ["v99.0"] } });
       expect(rejected).toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
+      const plan = data(await planPublication({ project: fixture.project, refs }), "actual owner plan");
+      const extraField = { plan, expectedFingerprint: plan.fingerprint, tagName: "v99.0" };
+      expect(await publishProject(extraField)).toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      expect(await publishProject({ plan, expectedFingerprint: sha256("unrelated project publication") }))
+        .toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
       expect(git(fixture.hostRemote!, ["rev-parse", "refs/heads/main"])).toBe(hostBefore);
       expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBefore);
       expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
@@ -536,36 +535,36 @@ function initializedModuleInterface(): string {
     "| 项目 | 本接口契约 |", "| --- | --- |",
     '| 入口与环境 | Node.js >=22 同步 ES module 命名导出 identity，制品 src/native-init.mjs。测试通过 import { identity } from "../src/native-init.mjs" 调用。无第三方依赖、初始化或释放；真实生成和回执完成后才能消费文件。 |',
     '| 签名与类型 | export function identity(name: string): string; 唯一必填 JavaScript string 参数，成功同步返回 string；不是 Promise/信封。失败抛 Error 或 TypeError，其 name/message/code 都是 string。没有隐藏依赖类型。 |',
-    '| 输入 | name 必填且无默认；undefined、null、number、boolean、array、object 均因 typeof name !== "string" 拒绝。空串合法，其他字符原样保留，不 trim、不解析URL/路径/凭据。精确字符串 "closed" 和 "resume" 是下述输入哨兵。 |',
+    '| 输入 | name 必填且无默认；undefined、null、number、boolean、array、object 均因 typeof name !== "string" 拒绝。空串合法，其他字符原样保留，不 trim、不解析URL/路径/凭据。精确字符串 "closed" 和 "unavailable" 是下述输入哨兵。 |',
     '| 结果 | identity("Ada") 精确返回 "Hello, Ada!"；一般成功等于 "Hello, " + name + "!"，空串返回 "Hello, !"。结果仅证明本次纯函数求值，不证明AIT生成、回执或整体验收完成。 |',
     '| 非法输入 | 非string先抛 TypeError，message="string required"、code="USAGE_ERROR"，例如identity(42)；非法类型优先于两个字符串哨兵。 |',
     '| 状态边界 | name==="closed" 时抛 Error，message="closed"、code="PHASE_NOT_OPEN"。仅是夹具输入，不读取或改变AIT阶段。 |',
-    '| 失败恢复 | name==="resume" 时抛 Error，message="pending"、code="RECOVERY_PENDING"。调用方捕获后停止本次求值，不自动重试或换身份；相同输入仍抛同码，没有后台任务/恢复记录。 |',
+    '| 失败结果 | name==="unavailable" 时抛 Error，message="source unavailable"、code="SOURCE_MISSING"。调用方捕获后停止本次求值，不自动重试或换身份；相同输入仍抛同码，失败时返回精确异常。 |',
     '| 状态顺序 | 先完成真实文件交付及回执，再import和调用；每次调用独立。成功后可作后续独立调用；抛错不会返回成功值，不推进AIT阶段。规格确认与验收仍由AIT实际owners完成。 |',
     '| 副作用 | 不写文件、Git、图、配置或入参，不启动进程，不访问网络/凭据，不改变共享状态；成功和所有抛错分支均无外部效果，因此无补偿需求。 |',
     '| 重复与并发 | 同参数同版本结果或错误相同；多个纯函数调用互不影响。没有callback、progress、cancel、timeout或重入写入。AIT同项目写调用仍由宿主串行await，不因纯函数可并发扩大权限。 |',
     '| 版本与载体 | 本夹具版本v1.0固定上述结果。Node内存同步函数，无CLI/文件返回/自动兼容回退；制品缺失先停止，不能借旧文件伪造完成。 |',
-    '| 完整走查 | 先import真实模块；try identity("Ada")并比较精确字符串，再分别try 42、"closed"、"resume"并在catch检查error.name/message/code；失败停止本次调用，后续合法输入是独立求值。下方input JSON与expected JSON是可直接消费的具体场景。 |',
+    '| 完整走查 | 先import真实模块；try identity("Ada")并比较精确字符串，再分别try 42、"closed"、"unavailable"并在catch检查error.name/message/code；失败停止本次调用，后续合法输入是独立求值。下方input JSON与expected JSON是可直接消费的具体场景。 |',
     "| 场景 | input JSON | expected JSON | 后续 |", "| --- | --- | --- | --- |",
     '| success | "Ada" | "Hello, Ada!" | 比较精确结果后继续独立调用。 |',
     "| invalid_input | 42 | " + rejected("TypeError", "string required", "USAGE_ERROR") + " | 捕获并停止本次求值。 |",
     '| state_boundary | "closed" | ' + rejected("Error", "closed", "PHASE_NOT_OPEN") + " | 停止本次求值，不改变AIT阶段。 |",
-    '| failure_recovery | "resume" | ' + rejected("Error", "pending", "RECOVERY_PENDING") + " | 停止且不自动重试，不捏造后台恢复。 |",
+    '| failure_recovery | "unavailable" | ' + rejected("Error", "source unavailable", "SOURCE_MISSING") + " | 捕获错误并停止本次调用。 |",
     '| compatibility | "Ada" | "Hello, Ada!" | 核对此版本，不改用另一版本。 |',
   ].join("\n") + "\n";
 }
 
-function initializedModuleReview(context: Extract<ReturnType<typeof buildInterfaceReviewContext>, { ok: true }>["data"]): InterfaceReviewSubmission {
+function initializedModuleReview(context: InterfaceReviewContext): InterfaceReviewSubmission {
   const criteria: Record<string, { rows: string[]; required: string[] }> = {
     "D19.01": { rows: ["入口与环境"], required: ["Node.js >=22", "import { identity }", "无第三方依赖"] },
     "D19.02": { rows: ["输入"], required: ["必填且无默认", "undefined", "空串合法"] },
     "D19.03": { rows: ["签名与类型"], required: ["export function identity(name: string): string;", "Error 或 TypeError", "隐藏依赖类型"] },
     "D19.04": { rows: ["结果"], required: ["Hello, Ada!", "Hello, !", "不证明AIT"] },
-    "D19.05": { rows: ["非法输入", "状态边界", "失败恢复"], required: ["USAGE_ERROR", "PHASE_NOT_OPEN", "RECOVERY_PENDING"] },
+    "D19.05": { rows: ["非法输入", "状态边界", "失败结果"], required: ["USAGE_ERROR", "PHASE_NOT_OPEN", "SOURCE_MISSING"] },
     "D19.06": { rows: ["状态顺序"], required: ["抛错不会返回成功值", "不推进AIT阶段", "实际owners"] },
     "D19.07": { rows: ["副作用"], required: ["不写文件", "不启动进程", "无外部效果"] },
-    "D19.08": { rows: ["失败恢复"], required: ["不自动重试或换身份", "没有后台任务/恢复记录"] },
-    "D19.09": { rows: ["完整走查"], required: ["先import真实模块", '"Ada"', '"closed"', '"resume"', "error.name/message/code"] },
+    "D19.08": { rows: ["失败结果"], required: ["不自动重试或换身份", "失败时返回精确异常"] },
+    "D19.09": { rows: ["完整走查"], required: ["先import真实模块", '"Ada"', '"closed"', '"unavailable"', "error.name/message/code"] },
     "D19.10": { rows: ["重复与并发"], required: ["互不影响", "宿主串行await", "callback"] },
     "D19.11": { rows: ["版本与载体"], required: ["v1.0", "Node内存同步函数", "无CLI/文件返回/自动兼容回退"] },
     "D19.12": { rows: ["完整走查", "success", "invalid_input", "state_boundary", "failure_recovery", "compatibility"], required: ["input JSON", "expected JSON"] },
@@ -588,119 +587,169 @@ function initializedModuleReview(context: Extract<ReturnType<typeof buildInterfa
           for (const required of rule.required) expect(actual).toContain(required);
           return { criterion, verdict: "supported", rationale: "逐行核对identity接口的" + rule.rows.join("、") + "具体参数、结果和适用失败；以下锚点为本次实际来源。", anchors };
         }), scenarios: target.required_scenario_kinds.map((kind, index) => {
-          const input = kind === "invalid_input" ? 42 : kind === "state_boundary" ? "closed" : kind === "failure_recovery" ? "resume" : "Ada";
+          const input = kind === "invalid_input" ? 42 : kind === "state_boundary" ? "closed" : kind === "failure_recovery" ? "unavailable" : "Ada";
           const expected = kind === "success" || kind === "compatibility" ? "Hello, Ada!" : { settled: "rejected", error: {
-            name: kind === "invalid_input" ? "TypeError" : "Error", message: kind === "invalid_input" ? "string required" : kind === "state_boundary" ? "closed" : "pending",
-            code: kind === "invalid_input" ? "USAGE_ERROR" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "RECOVERY_PENDING" } };
+            name: kind === "invalid_input" ? "TypeError" : "Error", message: kind === "invalid_input" ? "string required" : kind === "state_boundary" ? "closed" : "source unavailable",
+            code: kind === "invalid_input" ? "USAGE_ERROR" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "SOURCE_MISSING" } };
           return { id: "init_" + kind + "_" + index, kind, api: "identity", inputJson: JSON.stringify(input), expectedResultJson: JSON.stringify(expected),
             continuation: kind === "success" || kind === "compatibility" ? "比较本版本精确结果后允许下一次独立调用。" : "捕获完整错误并停止本次求值，不改变AIT状态或自动重试。", basis: [anchor(kind)] };
         }) };
     }) };
 }
 
-async function buildManagedPublication(fixture: {root:string;home:string;project:Protocol.ProjectContext;hostRemote:string|null;docsRemote:string}) {
-  const cwd=fixture.root,project=fixture.project,initData=data;
+async function buildManagedPublication(fixture: NewPublicationFixture) {
+  const cwd = fixture.root, project = fixture.project;
   const client=publicationClient(cwd);
   publicData(await client.project.setRepositories({hostUrl:fixture.hostRemote!,docsUrl:fixture.docsRemote,hostBranch:"main",docsBranch:"main"}),"actual shared publication association");
   const docsDirectory=path.dirname(project.docsRoot);
   git(docsDirectory,["add","--",".meta/repositories.yaml"]);git(docsDirectory,["commit","--quiet","-m","actual publication association before managed version"]);
   git(cwd,["rm","--",HOST_PATH]);git(cwd,["commit","--quiet","-m","remove fixture infrastructure source before managed version"]);
-  const initialized=initData(await readMutationSnapshot({project,version:{kind:"baseline"}}),"actual initialized empty publication source");expect(initialized.semantic.chunks).toEqual([]);
-      const version = "v1.0", request = "从合法空项目完整讨论产品，递归拆分可复用模块，并逐文件设计实现与各级TEST；初始化不能伪造规格。";
-      const prd = "[PRD]-native_init", root = "[FSD]-native_init", leaf = "[FSD]-native_init-engine";
-      const rootTests = "[TDD]-native_init_root_tests", leafTests = "[TDD]-native_init_leaf_tests", implementation = "[TDD]-native_init_identity";
-      const files: Record<string, string> = { [prd]: "prd/" + prd + ".md", [root]: "fsd/" + root + ".md", [leaf]: "fsd/" + leaf + ".md",
-        [rootTests]: "tdd/" + rootTests + ".md", [leafTests]: "tdd/" + leafTests + ".md", [implementation]: "tdd/" + implementation + ".md" };
-      const targets: Record<string, string> = { [rootTests]: "tests/native-init-root.test.mjs", [leafTests]: "tests/native-init-leaf.test.mjs", [implementation]: "src/native-init.mjs" };
-      const graph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifactBindings: { set: [], removeOwners: [] },
-        testCoverage: { set: [], removeTests: [] }, interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
-      const chunk = (id: string, title: string, body: string, fsd = false) => "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n" + (fsd ? "### 对外接口\n" : "");
-      const node = (id: string, file: string, layer: Protocol.Layer, parent: string | null, role: Specs.NodeFact["role"]): Specs.NodeFact => ({ id, file, layer, containingChunk: parent, role });
-      const current = async () => initData(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "actual complete initialized module snapshot");
-      async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], contents: Array<{ id: string; content: string }>, delta: Specs.GraphDelta) {
-        const before = await current(), discussion = initData(await reviewLayer({ project, layer, request, scope }), "complete native init " + layer + " discussion");
-        // The token is opaque; the real apply owner verifies its source and
-        // protocol when it consumes this exact unmodified returned value.
-        expect(typeof discussion.contextToken).toBe("string"); expect(discussion.contextToken.length).toBeGreaterThan(0);
-        expect(discussion.mode).toBe("discussion"); expect(discussion.version).toBe(version); expect(discussion.input.scope).toEqual(scope);
-        expect(discussion.input.request).toBe(request);
-        const document = before.semantic.documents.find((entry) => entry.file === scope.file);
-        expect([...discussion.input.requiredDecisions].sort()).toEqual((document?.chunks.map((entry) => entry.id) ?? []).sort());
-        const decisions: Specs.Decision[] = (document?.chunks ?? []).map((range) => ({ id: range.id, action: "keep", reason: "完整读取本次真实现状后保留已有设计",
-          before: { file: document!.file, documentSha256: document!.sha256, range } }));
-        let after: string | null = null;
-        for (const value of contents) { decisions.push({ id: value.id, action: "add", content: value.content, reason: "初始完整规划确实缺少此需求/模块/制品块", placement: { file: scope.file, after } }); after = value.id; }
-        const result = initData(await applyLayerDecision({ project, layer, request, contextToken: discussion.contextToken, changes: { decisions, graph: delta } }), "native init real " + layer + " apply");
-        expect(result.mode).toBe("applied"); expect(result.version).toBe(version);
-        expect(result.revision).toMatch(/^[0-9a-f]{64}$/u);
-        return result;
+  const initialized = data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "actual empty publication source");
+  expect(initialized.semantic.chunks).toEqual([]);
+  const version = "v1.0", request = "从合法空项目完整讨论产品，递归拆分可复用模块，并逐文件设计实现与各级TEST；初始化不能伪造规格。";
+  const prd = "[PRD]-native_init", root = "[FSD]-native_init", leaf = "[FSD]-native_init-engine";
+  const rootTests = "[TDD]-native_init_root_tests", leafTests = "[TDD]-native_init_leaf_tests", implementation = "[TDD]-native_init_identity";
+  const files: Record<string, string> = { [prd]: "prd/" + prd + ".md", [root]: "fsd/" + root + ".md", [leaf]: "fsd/" + leaf + ".md",
+    [rootTests]: "tdd/" + rootTests + ".md", [leafTests]: "tdd/" + leafTests + ".md", [implementation]: "tdd/" + implementation + ".md" };
+  const targets: Record<string, string> = { [rootTests]: "tests/native-init-root.test.mjs", [leafTests]: "tests/native-init-leaf.test.mjs", [implementation]: "src/native-init.mjs" };
+  const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
+    artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] },
+    interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+  const chunk = (id: string, title: string, body: string, fsd = false) => "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n" + (fsd ? "### 对外接口\n" : "");
+  const node = (id: string, file: string, layer: Protocol.Layer, parent: string | null, role: NodeInput["role"]): NodeInput => ({ id, file, layer, containing_chunk: parent, role });
+  const current = async () => data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "actual initialized module snapshot");
+  async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], contents: Array<{ id: string; content: string }>, delta: GraphChanges) {
+    const id = scope.kind === "decompose" ? scope.childRoot : Object.keys(files).find((key) => files[key] === scope.file)!;
+    const invoke = (step: { kind: "analyze" } | { kind: "apply"; contextToken: string; decisions: Decision[]; graph: GraphChanges }) => {
+      const protocol = "spec-evolution/1" as const;
+      const input = { id, file: scope.file };
+      if (scope.kind === "prd") {
+        return step.kind === "analyze"
+          ? client.prd.create({ ...input, evolution: { protocol, kind: "analyze", userRequest: request } })
+          : client.prd.create({ ...input, contextToken: step.contextToken, evolution: {
+            protocol, kind: "apply", userRequest: request, decisions: step.decisions, graph: step.graph,
+          } });
       }
-      async function reviewPending(layer: "fsd" | "tdd") {
-        const before = await current(), pending = initData(await readPendingLayerImpacts({ project, version }), "actual initialized layer pending");
-        const pendingFiles = [...new Set(pending.map((issue) => issue.file))];
-        for (const file of pendingFiles) {
-          const owners = before.semantic.chunks.filter((entry) => entry.file === file && entry.role === "root");
-          expect(owners).toHaveLength(1); expect(owners[0]!.layer).toBe(layer);
-        }
-        expect(pendingFiles.length).toBeLessThanOrEqual(before.semantic.documents.filter((entry) => entry.file.startsWith(layer + "/")).length);
-        for (const file of pendingFiles.sort()) {
-          const latest = await current(), owner = latest.semantic.chunks.find((entry) => entry.file === file && entry.role === "root")!;
-          const parents = latest.semantic.edges.filter((edge) => edge.dst === owner.id && ["derives", "decomposes", "details"].includes(edge.rel));
-          expect(parents).toHaveLength(1);
-          const edge = parents[0]!, scope: Parameters<typeof reviewLayer>[0]["scope"] = edge.rel === "decomposes"
-            ? { kind: "decompose", file: file!, parent: edge.src, childRoot: owner.id }
-            : layer === "fsd" ? { kind: "fsd", file: file!, parent: edge.src } : { kind: "tdd", file: file!, parent: edge.src };
-          await apply(layer, scope, [], graph());
-          expect((await current()).semantic).toEqual(latest.semantic);
-        }
-        expect(initData(await readPendingLayerImpacts({ project, version }), "pending after finite source-bound reviews")).toEqual([]);
-        expect((await current()).semantic.continuation?.origins ?? []).toEqual([]);
-      }
-      expect(initData(await openVersion({ project, version }), "actual initialized version open").phase).toBe("empty");
-      let delta = graph(); delta.nodes.set = [node(prd, files[prd]!, "prd", null, "root"), node(prd + ":start", files[prd]!, "prd", prd, "responsibility")];
-      await apply("prd", { kind: "prd", file: files[prd]! }, [
-        { id: prd, content: chunk(prd, "初始化后的完整产品规划", "保持唯一PRD并从真实空现状逐层形成模块、文件和测试。") },
-        { id: prd + ":start", content: chunk(prd + ":start", "可验证的模块起点", "**用户故事:** 作为开发者，我希望空项目能持续形成完整模块和文件设计，以便后续生成不丢失需求身份。\n#### 验收标准\n1. WHEN 初始化并完成逐层讨论 THEN 系统 SHALL 保留唯一文件属主、PRD追溯链及独立TEST。") },
-      ], delta); await confirmLayer({ project, layer: "prd" }).then((result) => initData(result, "actual initialized PRD confirm"));
-      delta = graph(); delta.nodes.set = [node(root, files[root]!, "fsd", null, "root"), node(root + ":engine", files[root]!, "fsd", root, "responsibility"), node(root + ":TEST", files[root]!, "fsd", root, "test")];
-      delta.add = [{ src: prd, dst: root, rel: "derives" }, { src: prd + ":start", dst: root + ":engine", rel: "derives" }];
-      await apply("fsd", { kind: "fsd", file: files[root]!, parent: prd }, [
-        { id: root, content: chunk(root, "产品根模块", "根模块提供稳定边界并递归分解复用子模块，模块验收独立于子模块。", true) },
-        { id: root + ":engine", content: chunk(root + ":engine", "可复用函数边界", "本职责只分解子模块，完整接口由以下契约约束。", true) + initializedModuleInterface() },
-        { id: root + ":TEST", content: chunk(root + ":TEST", "根模块完整验收", "1. WHEN 后续执行根模块验收 THEN 断言公开函数的成功与三个错误边界。\n2. WHEN 子模块通过 THEN 仍须独立执行本模块的真实root运行，不能复制子结果。", true) },
-      ], delta);
-      delta = graph(); delta.nodes.set = [node(leaf, files[leaf]!, "fsd", null, "root"), node(leaf + ":identity", files[leaf]!, "fsd", leaf, "responsibility"), node(leaf + ":TEST", files[leaf]!, "fsd", leaf, "test")];
-      delta.add = [{ src: root + ":engine", dst: leaf, rel: "decomposes" }];
-      await apply("fsd", { kind: "decompose", file: files[leaf]!, parent: root + ":engine", childRoot: leaf }, [
-        { id: leaf, content: chunk(leaf, "纯函数子模块", "最下级模块拥有唯一实现与本模块独立TEST。", true) },
-        { id: leaf + ":identity", content: chunk(leaf + ":identity", "唯一文件纯函数", "本叶职责只detail到一个文件TDD，输入与错误可直接消费。", true) + initializedModuleInterface() },
-        { id: leaf + ":TEST", content: chunk(leaf + ":TEST", "叶模块完整验收", "1. WHEN 后续执行leaf模块运行 THEN 在真实实现上分别断言成功、非法输入、状态及恢复哨兵。\n2. WHEN 单元测试通过 THEN 仍须独立运行模块验收。", true) },
-      ], delta); await reviewPending("fsd");
-      const fsd = await current(), records = initData(await readInterfaceReviewRecords({ project, version }), "actual initialized interface ledger");
-      const context = initData(buildInterfaceReviewContext({ snapshot: fsd.semantic, existing: records.records }), "actual complete initialized D19 sources");
-      expect(context.targets.map((target) => target.target_chunk).sort()).toEqual([root + ":engine", leaf + ":identity"].sort());
-      const review = initializedModuleReview(context); expect(review.items).toHaveLength(2);
-      expect(review.items.every((item) => item.checks.length === 12 && item.scenarios.length === 5)).toBe(true);
-      initData(await confirmLayer({ project, layer: "fsd", review }), "actual recursive initialized FSD confirmation");
-      const moduleCoverage = (owner: string, testTdd: string, units: string[]): Specs.TestCoverage => ({ test: owner + ":TEST", kind: "module", subjects: [owner === root ? root + ":engine" : leaf + ":identity"],
-        testTdds: [files[testTdd]!], childTests: owner === root ? [leaf + ":TEST"] : [], unitTargets: units,
-        requiredRuns: [{ id: owner === root ? "module_native_init_root" : "module_native_init_leaf", testTdd: files[testTdd]!, scenario: testTdd + ":TEST" }] });
-      const birth = async (id: string, parent: string, testId: string, run: string, module?: Specs.TestCoverage) => {
-        const file = files[id]!, target = targets[id]!, delta = graph();
-        delta.nodes.set = [node(id, file, "tdd", null, "root"), node(id + ":TEST", file, "tdd", id, "test")]; delta.add = [{ src: parent, dst: id, rel: "details" }];
-        delta.artifactBindings.set = [{ tdd: file, owner: id, target }];
-        delta.testCoverage.set = [{ test: id + ":TEST", kind: "unit", subjects: [id], testTdds: [files[testId]!], childTests: [], unitTargets: [], requiredRuns: [{ id: run, testTdd: files[testId]!, scenario: null }] }, ...(module === undefined ? [] : [module])];
-        await apply("tdd", { kind: "tdd", file, parent }, [
-          { id, content: chunk(id, "唯一文件完整设计", "~~~yaml\ntarget_file: " + target + "\n~~~\n" + (id === implementation ? "仅生成identity，严格实现上层完整参数、返回和三个失败边界。" : "后续生成真实独立Node test文件；质量运行须反证缺导出、漏抛错和错误码不符；模块运行不得用单元结果代替。") ) },
-          { id: id + ":TEST", content: chunk(id + ":TEST", "本文件单元与质量约束", "1. WHEN 后续执行此文件对应运行 THEN 真实断言明确的成功输出及USAGE_ERROR/PHASE_NOT_OPEN/RECOVERY_PENDING。\n2. WHEN 缺少导出或没有抛错 THEN 测试必须非零失败，不吞断言。\n3. WHEN 实现/来源变化 THEN 原结果不能代替新的实际运行。") },
-        ], delta);
-      };
-      await birth(rootTests, root + ":TEST", rootTests, "quality_native_init_root", moduleCoverage(root, rootTests, []));
-      await birth(leafTests, leaf + ":TEST", leafTests, "quality_native_init_leaf", moduleCoverage(leaf, leafTests, []));
-      await birth(implementation, leaf + ":identity", leafTests, "unit_native_init_identity", moduleCoverage(leaf, leafTests, [implementation + ":TEST"]));
-      await reviewPending("tdd");
-      expect(initData(await confirmLayer({ project, layer: "tdd" }), "actual initialized complete file-TDD confirmation").phase).toBe("tdd-confirm");
-  return {version,prd,root,leaf,rootTests,leafTests,implementation,files,targets,client};
+      const value = step.kind === "analyze"
+        ? { evolution: { protocol, kind: "analyze" as const } }
+        : { contextToken: step.contextToken, evolution: { protocol, kind: "apply" as const, decisions: step.decisions, graph: step.graph } };
+      if (scope.kind === "decompose") return client.fsd.decompose({ parentSplit: scope.parent, childRootId: id, file: scope.file, ...value });
+      const documentInput = { ...input, ...(scope.parent === undefined ? {} : { parent: scope.parent }), ...value };
+      return scope.kind === "fsd" ? client.fsd.create(documentInput) : client.tdd.create(documentInput);
+    };
+    const before = await current();
+    const discussion = publicData<DocumentResult | DecomposeResult>(await invoke({ kind: "analyze" }), "public " + layer + " discussion");
+    if (discussion.mode !== "discussion-context" || discussion.evolution === undefined) throw new Error("Complete public discussion missing");
+    expect(discussion.context_token).toEqual(expect.any(String));
+    expect(discussion.context_token).not.toBe("");
+    expect(discussion.version).toBe(version);
+    expect(discussion.evolution.scope).toEqual({ root_id: id, file: scope.file, layer });
+    expect(discussion.evolution.original_request).toBe(request);
+    const document = before.semantic.documents.find((entry) => entry.file === scope.file);
+    expect(discussion.evolution.required_decisions.map((entry) => entry.id).sort())
+      .toEqual((document?.chunks.map((entry) => entry.id) ?? []).sort());
+    const decisions: Decision[] = discussion.evolution.required_decisions.map((entry) => {
+      const source = before.semantic.chunks.find((candidate) => candidate.id === entry.id);
+      if (source === undefined) throw new Error("Required current source missing: " + entry.id);
+      // Clarify the existing fixture prose without changing any reviewed interface.
+      const boundary = source.content.indexOf("### 对外接口");
+      const note = "\n复核：组合验收使用同一版已合入的代码与文档。\n\n";
+      const content = boundary < 0 ? source.content.trimEnd() + "\n" + note
+        : source.content.slice(0, boundary) + note + source.content.slice(boundary);
+      return { id: entry.id, action: "modify", before_hash: entry.before_hash, content,
+        reason: "明确本文件在双仓组合验收中的绑定" };
+    });
+    let after: string | null = null;
+    for (const value of contents) {
+      decisions.push({ id: value.id, action: "add", content: value.content, reason: "建立实际缺少的需求、模块或制品设计",
+        placement: { file: scope.file, after_chunk: after } });
+      after = value.id;
+    }
+    const result = publicData<DocumentResult | DecomposeResult>(await invoke({ kind: "apply", contextToken: discussion.context_token,
+      decisions, graph: delta }), "public " + layer + " apply");
+    if (result.mode !== "written" || result.evolution === undefined) throw new Error("Complete public apply result missing");
+    expect(result).toMatchObject(scope.kind === "decompose"
+      ? { file: scope.file, src: scope.parent, dst: id, rel: "decomposes" }
+      : { file: scope.file, layer, id });
+    expect(result.evolution.revision).toMatch(/^[0-9a-f]{64}$/u);
+    return decisions;
+  }
+  async function reviewPending(layer: "fsd" | "tdd") {
+    const before = await current(), pending = data(await readPendingLayerImpacts({ project, version }), "actual initialized layer pending");
+    const pendingFiles = [...new Set(pending.map((issue) => issue.file))];
+    for (const file of pendingFiles) {
+      const owners = before.semantic.chunks.filter((entry) => entry.file === file && entry.role === "root");
+      expect(owners).toHaveLength(1); expect(owners[0]!.layer).toBe(layer);
+    }
+    expect(pendingFiles.length).toBeLessThanOrEqual(before.semantic.documents.filter((entry) => entry.file.startsWith(layer + "/")).length);
+    for (const file of pendingFiles.sort()) {
+      const latest = await current(), owner = latest.semantic.chunks.find((entry) => entry.file === file && entry.role === "root")!;
+      const parents = latest.semantic.edges.filter((edge) => edge.dst === owner.id && ["derives", "decomposes", "details"].includes(edge.rel));
+      expect(parents).toHaveLength(1);
+      const edge = parents[0]!, scope: Parameters<typeof reviewLayer>[0]["scope"] = edge.rel === "decomposes"
+        ? { kind: "decompose", file: file!, parent: edge.src, childRoot: owner.id }
+        : layer === "fsd" ? { kind: "fsd", file: file!, parent: edge.src } : { kind: "tdd", file: file!, parent: edge.src };
+      const decisions = await apply(layer, scope, [], graph());
+      const semantic = (await current()).semantic;
+      expect(semantic.edges).toEqual(latest.semantic.edges);
+      expect(semantic.artifacts).toEqual(latest.semantic.artifacts);
+      expect(semantic.testCoverage).toEqual(latest.semantic.testCoverage);
+      if (decisions.length === 0) expect(semantic).toEqual(latest.semantic);
+      else expect(semantic.chunks.filter((entry) => entry.file === file).map((entry) => ({ id: entry.id, content: entry.content.trim() }))
+        .sort((left, right) => left.id.localeCompare(right.id)))
+        .toEqual(decisions.map((entry) => {
+          if (entry.action !== "modify") throw new Error("Unexpected retained-file decision: " + entry.action);
+          return { id: entry.id, content: entry.content.trim() };
+        }).sort((left, right) => left.id.localeCompare(right.id)));
+    }
+    expect(data(await readPendingLayerImpacts({ project, version }), "pending after finite source-bound reviews")).toEqual([]);
+    expect((await current()).semantic.continuation?.origins ?? []).toEqual([]);
+  }
+  expect(publicData(await client.version.create({ version }), "public version open")).toMatchObject({ version, based_on: null });
+  let delta = graph(); delta.nodes.set = [node(prd, files[prd]!, "prd", null, "root"), node(prd + ":start", files[prd]!, "prd", prd, "responsibility")];
+  await apply("prd", { kind: "prd", file: files[prd]! }, [
+    { id: prd, content: chunk(prd, "初始化后的完整产品规划", "保持唯一PRD并从真实空现状逐层形成模块、文件和测试。") },
+    { id: prd + ":start", content: chunk(prd + ":start", "可验证的模块起点", "**用户故事:** 作为开发者，我希望空项目能持续形成完整模块和文件设计，以便后续生成不丢失需求身份。\n#### 验收标准\n1. WHEN 初始化并完成逐层讨论 THEN 系统 SHALL 保留唯一文件属主、PRD追溯链及独立TEST。") },
+  ], delta);
+  publicData(await client.prd.confirm(), "public PRD confirmation");
+  delta = graph(); delta.nodes.set = [node(root, files[root]!, "fsd", null, "root"), node(root + ":engine", files[root]!, "fsd", root, "responsibility"), node(root + ":TEST", files[root]!, "fsd", root, "test")];
+  delta.add = [{ src: prd, dst: root, rel: "derives" }, { src: prd + ":start", dst: root + ":engine", rel: "derives" }];
+  await apply("fsd", { kind: "fsd", file: files[root]!, parent: prd }, [
+    { id: root, content: chunk(root, "产品根模块", "根模块提供稳定边界并递归分解复用子模块，模块验收独立于子模块。", true) },
+    { id: root + ":engine", content: chunk(root + ":engine", "可复用函数边界", "本职责只分解子模块，完整接口由以下契约约束。", true) + initializedModuleInterface() },
+    { id: root + ":TEST", content: chunk(root + ":TEST", "根模块完整验收", "1. WHEN 后续执行根模块验收 THEN 断言公开函数的成功与三个错误边界。\n2. WHEN 子模块通过 THEN 仍须独立执行本模块的真实root运行，不能复制子结果。", true) },
+  ], delta);
+  delta = graph(); delta.nodes.set = [node(leaf, files[leaf]!, "fsd", null, "root"), node(leaf + ":identity", files[leaf]!, "fsd", leaf, "responsibility"), node(leaf + ":TEST", files[leaf]!, "fsd", leaf, "test")];
+  delta.add = [{ src: root + ":engine", dst: leaf, rel: "decomposes" }];
+  await apply("fsd", { kind: "decompose", file: files[leaf]!, parent: root + ":engine", childRoot: leaf }, [
+    { id: leaf, content: chunk(leaf, "纯函数子模块", "最下级模块拥有唯一实现与本模块独立TEST。", true) },
+    { id: leaf + ":identity", content: chunk(leaf + ":identity", "唯一文件纯函数", "本叶职责只detail到一个文件TDD，输入与错误可直接消费。", true) + initializedModuleInterface() },
+    { id: leaf + ":TEST", content: chunk(leaf + ":TEST", "叶模块完整验收", "1. WHEN 后续执行leaf模块运行 THEN 在真实实现上分别断言成功、非法输入、状态错误和缺失来源。\n2. WHEN 单元测试通过 THEN 仍须独立运行模块验收。", true) },
+  ], delta); await reviewPending("fsd");
+  const context = publicData(await client.fsd.confirm({ reviewContext: true }), "public complete interface review sources");
+  expect(context.targets.map((target) => target.target_chunk).sort()).toEqual([root + ":engine", leaf + ":identity"].sort());
+  const review = initializedModuleReview(context); expect(review.items).toHaveLength(2);
+  expect(review.items.every((item) => item.checks.length === 12 && item.scenarios.length === 5)).toBe(true);
+  publicData(await client.fsd.confirm({ review }), "public recursive FSD confirmation");
+  const moduleCoverage = (owner: string, testTdd: string, units: string[]): TestBinding => ({ test_chunk: owner + ":TEST", kind: "module", subjects: [owner === root ? root + ":engine" : leaf + ":identity"],
+    test_tdd_roots: [testTdd], child_tests: owner === root ? [leaf + ":TEST"] : [], unit_targets: units,
+    runs: [{ id: owner === root ? "module_native_init_root" : "module_native_init_leaf", test_tdd_root: testTdd, scenario_chunk: testTdd + ":TEST" }] });
+  const birth = async (id: string, parent: string, testId: string, run: string, module?: TestBinding) => {
+    const file = files[id]!, target = targets[id]!, delta = graph();
+    delta.nodes.set = [node(id, file, "tdd", null, "root"), node(id + ":TEST", file, "tdd", id, "test")]; delta.add = [{ src: parent, dst: id, rel: "details" }];
+    delta.artifacts.set = [{ tdd_root: id, target_file: target }];
+    delta.tests.set = [{ test_chunk: id + ":TEST", kind: "unit", subjects: [id], test_tdd_roots: [testId], child_tests: [], unit_targets: [], runs: [{ id: run, test_tdd_root: testId, scenario_chunk: null }] }, ...(module === undefined ? [] : [module])];
+    await apply("tdd", { kind: "tdd", file, parent }, [
+      { id, content: chunk(id, "唯一文件完整设计", "~~~yaml\ntarget_file: " + target + "\n~~~\n" + (id === implementation ? "仅生成identity，严格实现上层完整参数、返回和三个失败边界。" : "后续生成真实独立Node test文件；质量运行须反证缺导出、漏抛错和错误码不符；模块运行不得用单元结果代替。") ) },
+      { id: id + ":TEST", content: chunk(id + ":TEST", "本文件单元与质量约束", "1. WHEN 后续执行此文件对应运行 THEN 真实断言明确的成功输出及USAGE_ERROR/PHASE_NOT_OPEN/SOURCE_MISSING。\n2. WHEN 缺少导出或没有抛错 THEN 测试必须非零失败，不吞断言。\n3. WHEN 实现/来源变化 THEN 原结果不能代替新的实际运行。") },
+    ], delta);
+  };
+  await birth(rootTests, root + ":TEST", rootTests, "quality_native_init_root", moduleCoverage(root, rootTests, []));
+  await birth(leafTests, leaf + ":TEST", leafTests, "quality_native_init_leaf", moduleCoverage(leaf, leafTests, []));
+  await birth(implementation, leaf + ":identity", leafTests, "unit_native_init_identity", moduleCoverage(leaf, leafTests, [implementation + ":TEST"]));
+  await reviewPending("tdd");
+  publicData(await client.tdd.confirm(), "public complete file-TDD confirmation");
+  return { version, prd, rootTests, leafTests, implementation, targets, client };
 }
 
 function publicData<T extends object>(result: ApiResult<T>, label: string): T {
@@ -709,19 +758,19 @@ function publicData<T extends object>(result: ApiResult<T>, label: string): T {
   return result.data;
 }
 
-function publicationClient(cwd: string): CoreApi {
+function publicationClient(cwd: string, options?: CoreApiOptions): CoreApi {
   const previous = process.cwd(); process.chdir(cwd);
-  try { return createCoreApi(); } finally { process.chdir(previous); }
+  try { return createCoreApi(options); } finally { process.chdir(previous); }
 }
 
 function managedPublicationArtifact(target: string, targets: Record<string, string>, rootTests: string): string {
-  if (target === "src/native-init.mjs") return 'export function identity(name){if(typeof name!=="string")throw Object.assign(new TypeError("string required"),{code:"USAGE_ERROR"});if(name==="closed")throw Object.assign(Error("closed"),{code:"PHASE_NOT_OPEN"});if(name==="resume")throw Object.assign(Error("pending"),{code:"RECOVERY_PENDING"});return "Hello, "+name+"!";}\n';
+  if (target === "src/native-init.mjs") return 'export function identity(name){if(typeof name!=="string")throw Object.assign(new TypeError("string required"),{code:"USAGE_ERROR"});if(name==="closed")throw Object.assign(Error("closed"),{code:"PHASE_NOT_OPEN"});if(name==="unavailable")throw Object.assign(Error("source unavailable"),{code:"SOURCE_MISSING"});return "Hello, "+name+"!";}\n';
   const root = target === targets[rootTests], quality = root ? "quality_native_init_root" : "quality_native_init_leaf", module = root ? "module_native_init_root" : "module_native_init_leaf";
   const lines = [
     'import test from "node:test";import assert from "node:assert/strict";import fs from "node:fs";import * as api from "../src/native-init.mjs";',
     'function exportsAre(value){assert.deepEqual(Object.keys(value).sort(),["identity"]);}',
     'function codeIs(call,code){assert.throws(call,{code});}',
-    'function contract(){exportsAre(api);assert.equal(api.identity("Ada"),"Hello, Ada!");assert.equal(api.identity(""),"Hello, !");assert.equal(typeof api.identity("Ada"),"string");codeIs(()=>api.identity(42),"USAGE_ERROR");codeIs(()=>api.identity("closed"),"PHASE_NOT_OPEN");codeIs(()=>api.identity("resume"),"RECOVERY_PENDING");}',
+    'function contract(){exportsAre(api);assert.equal(api.identity("Ada"),"Hello, Ada!");assert.equal(api.identity(""),"Hello, !");assert.equal(typeof api.identity("Ada"),"string");codeIs(()=>api.identity(42),"USAGE_ERROR");codeIs(()=>api.identity("closed"),"PHASE_NOT_OPEN");codeIs(()=>api.identity("unavailable"),"SOURCE_MISSING");}',
     'test(' + JSON.stringify(quality) + ',()=>{exportsAre({identity(){}});assert.throws(()=>exportsAre({}),{code:"ERR_ASSERTION"});assert.throws(()=>exportsAre({identity(){},extra(){}}),{code:"ERR_ASSERTION"});codeIs(()=>{throw Object.assign(Error("known"),{code:"USAGE_ERROR"})},"USAGE_ERROR");assert.throws(()=>codeIs(()=>{},"USAGE_ERROR"),{code:"ERR_ASSERTION"});assert.throws(()=>codeIs(()=>{throw Object.assign(Error("wrong"),{code:"OTHER"})},"USAGE_ERROR"),{code:"ERR_ASSERTION"});});',
     'test(' + JSON.stringify(module) + ',()=>{const file=new URL("../src/native-init.mjs",import.meta.url),before=fs.readFileSync(file);contract();assert.deepEqual(fs.readFileSync(file),before);});',
   ];
@@ -762,7 +811,7 @@ describe("module_project_publication_tests", () => {
     }, { hostBranch: "code-main", docsBranch: "docs-main" });
   });
 
-  it("publishes real managed C/D bindings in order, fills a rejected short tag, and clones the complete project", { timeout: 1_200_000 }, async () => {
+  it("publishes real C/D bindings in order, retries the short tag, and restores the version in a fresh clone", { timeout: 1_200_000 }, async () => {
     await withNewPublication(async (fixture) => {
       const hostRemote = fixture.hostRemote;
       if (hostRemote === null) throw new Error("Bound publication requires the host remote");
@@ -771,22 +820,20 @@ describe("module_project_publication_tests", () => {
       const client = managed.client;
       const expectedArtifacts = new Map<string, Buffer>();
       for (const id of [managed.rootTests, managed.leafTests, managed.implementation]) {
-        const prepared = data(await prepareGeneration({ project: fixture.project, tdd: managed.files[id]!, output: "memory" }), "bound one-file prepare");
-        if (prepared.mode !== "prepare" || prepared.delivery.output !== "memory") throw new Error("Complete memory delivery missing");
-        const delivery = prepared.delivery;
+        const delivery = publicData(await client.delivery.prepare({ tddRootId: id, version: managed.version, output: "memory" }),
+          "public one-file delivery");
         expect(Buffer.byteLength(delivery.content, "utf8")).toBe(delivery.bytes);
         expect(sha256(delivery.content)).toBe(delivery.sha256);
         expect(delivery.content).toContain("<!-- @id:" + id + " -->");
         expect(delivery.content).toContain("<!-- @id:" + managed.prd + " -->");
-        expect(delivery.record.target).toBe(managed.targets[id]);
-        const bytes = Buffer.from(managedPublicationArtifact(delivery.record.target, managed.targets, managed.rootTests));
-        writeFile(fixture.root, delivery.record.target, bytes);
-        expectedArtifacts.set(delivery.record.target, bytes);
-        const completed = data(await completeGeneration({ project: fixture.project, generationToken: delivery.token,
-          changedFiles: [delivery.record.target] }), "bound one-file receipt");
-        if (completed.mode !== "result" || completed.receipt.artifactAction !== "write") throw new Error("Bound receipt missing");
-        expect(completed.receipt.artifactSha256).toBe(sha256(bytes));
-        expect(completed.receipt.target).toBe(delivery.record.target);
+        expect(delivery).toMatchObject({ version: managed.version, tdd_root: id, target_file: managed.targets[id], target_state: "absent" });
+        const bytes = Buffer.from(managedPublicationArtifact(delivery.target_file, managed.targets, managed.rootTests));
+        writeFile(fixture.root, delivery.target_file, bytes);
+        expectedArtifacts.set(delivery.target_file, bytes);
+        const receipt = publicData(await client.generation.registerReceipt({ generationToken: delivery.generation_token }),
+          "public one-file receipt");
+        expect(receipt).toMatchObject({ version: managed.version, tdd_root: id, target_file: delivery.target_file,
+          bundle_sha256: delivery.sha256, artifact_sha256: sha256(bytes) });
       }
       expect(publicData(await client.generation.verifyReceipts({ version: managed.version }), "complete bound receipts"))
         .toMatchObject({ passed: true, findings: [] });
@@ -806,13 +853,20 @@ describe("module_project_publication_tests", () => {
       const accepted = publicData(await client.acceptance.run(), "five independent publication runs");
       expect(accepted).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
       if (accepted.layered === undefined) throw new Error("Actual run evidence missing");
-      for (const run of runs) {
-        const evidence = accepted.layered.evidence.find((entry) => entry.run_id === run.id);
-        expect(evidence).toMatchObject({ status: "passed", exit_code: 0, log_ref: expect.any(String) });
-        expect(evidence!.log_ref!.length).toBeGreaterThan(0);
-      }
       const confirmed = publicData(await client.version.confirm({ version: managed.version }), "final bound confirmation");
-      expect(confirmed.passed).toBe(true);
+      expect(confirmed).toMatchObject({ version: managed.version, passed: true, acceptance: { ran: true, passed: true, exitCode: 0,
+        layered: { complete: true, uncovered_runs: [] } } });
+      const confirmedEvidence = confirmed.acceptance.layered?.evidence;
+      if (confirmedEvidence === undefined) throw new Error("Final confirmation run evidence missing");
+      for (const run of runs) {
+        const expected = { status: "passed", exit_code: 0, signal: null, reason: null, log_ref: null,
+          started_at: expect.any(String), finished_at: expect.any(String), source_fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u) };
+        const evidence = accepted.layered.evidence.filter((entry) => entry.run_id === run.id).at(-1);
+        const current = confirmedEvidence.filter((entry) => entry.run_id === run.id).at(-1);
+        expect(evidence).toMatchObject(expected);
+        expect(current).toMatchObject(expected);
+        expect(current!.evidence_id).not.toBe(evidence!.evidence_id);
+      }
       const merged = publicData(await client.version.merge({ version: managed.version }), "final bound merge");
       expect(merged.git).toBe("committed");
       const codeCommit = git(fixture.root, ["rev-parse", "HEAD"]);
@@ -846,6 +900,39 @@ describe("module_project_publication_tests", () => {
       expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).not.toBe(codeCommit);
       expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
 
+      const docsBeforePush = git(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
+      const hostBeforePush = git(hostRemote, ["rev-parse", "refs/heads/main"]);
+      git(unreachable.docs, ["tag", "--delete", managed.version]);
+      const missingTag = await publicationClient(unreachable.root).publish.push();
+      expect(missingTag).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+        error: expect.stringContaining("refs/tags/" + managed.version) });
+      git(unreachable.docs, ["tag", managed.version, docsCommit]);
+      const unavailableGit = path.join(unreachable.root, "unavailable-host-git");
+      fs.renameSync(path.join(unreachable.root, ".git"), unavailableGit);
+      const missingHost = await publicationClient(unreachable.root).publish.push();
+      expect(missingHost).toMatchObject({ ok: false, code: "SOURCE_INVALID", error: expect.stringMatching(/host is unavailable/i) });
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBeforePush);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+
+      // This local fixture endpoint produces a real transport failure without a per-ref response.
+      const missingPushEndpoint = path.join(fixture.home, "unavailable-push.git");
+      git(fixture.root, ["remote", "set-url", "--push", "origin", missingPushEndpoint]);
+      const unknown = publicData(await client.publish.push(), "host transport failure without a ref response");
+      expect(unknown).toMatchObject({ host: { status: "failed" }, docs: { status: "failed" }, publication: {
+        complete: false, codePrerequisite: { state: "failed", observedCommit: null }, repositories: [
+          { name: "host", status: "failed", refs: [{ kind: "branch", status: "unknown", expectedCommit: codeCommit,
+            observedCommit: null, code: "GIT_FAILED", error: expect.stringMatching(/git repository|could not read|does not exist/i) }] },
+          { name: "docs", status: "not-run", refs: [
+            { kind: "branch", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
+            { kind: "tag", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
+          ] },
+        ],
+      } });
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBeforePush);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBeforePush);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+      git(fixture.root, ["config", "--unset-all", "remote.origin.pushurl"]);
+
       const checkHost = preserveUserChanges(fixture.root, "host publication");
       const checkDocs = preserveUserChanges(docs, "docs publication");
       const events = path.join(fixture.home, "published-refs.txt");
@@ -853,6 +940,7 @@ describe("module_project_publication_tests", () => {
       const docsHook = installPublicationHook(fixture.docsRemote, events, "docs", "refs/tags/" + managed.version);
       const partial = publicData(await client.publish.push(), "ordered publication with actual tag rejection");
       if (partial.publication === undefined) throw new Error("Detailed publication result missing");
+      expect(partial).toMatchObject({ host: { status: "pushed" }, docs: { status: "failed" } });
       expect(partial.publication).toMatchObject({ complete: false, codePrerequisite: { state: "verified", observedCommit: codeCommit }, repositories: [
         { name: "host", status: "pushed", refs: [{ status: "pushed", expectedCommit: codeCommit, observedCommit: codeCommit }] },
         { name: "docs", status: "partial", refs: [
@@ -928,6 +1016,45 @@ describe("module_project_publication_tests", () => {
       expect(publicData(await cloneClient.project.clone({ docsUrl: fixture.docsRemote }), "repeat completed clone").resumed).toBe(true);
       expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(codeCommit);
       expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "HEAD"])).toBe(docsCommit);
+      for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+
+      const historical = publicData(await cloneClient.version.inspect({ version: managed.version }), "cloned historical TEST evidence");
+      expect(historical.acceptance?.complete).toBe(true);
+      for (const run of runs) {
+        const expected = confirmedEvidence.filter((entry) => entry.run_id === run.id).at(-1);
+        expect(expected).toBeDefined();
+        expect(historical.acceptance?.evidence.filter((entry) => entry.run_id === run.id).at(-1)).toEqual(expected);
+      }
+      const cloneDocs = path.dirname(cloneProject.docsRoot);
+      configureRepository(cloneRoot);
+      configureRepository(cloneDocs);
+      const hostExtra = "extra-host.txt", docsExtra = "extra-docs.txt";
+      writeFile(cloneRoot, hostExtra, "local code repository work after clone\n");
+      const laterHost = commitAll(cloneRoot, "local code change beyond the published binding");
+      writeFile(cloneDocs, docsExtra, "local document repository work after clone\n");
+      const laterDocs = commitAll(cloneDocs, "local docs change beyond the published binding");
+      const preview = publicData(await cloneClient.version.revert({ version: managed.version, preview: true }),
+        "preview the committed dual-repository binding from the cloned history");
+      expect(preview.binding).toEqual({ docs_commit: docsCommit, code_commit: codeCommit, docs_ref: managed.version });
+      expect(preview.repositories).toEqual([
+        { name: "docs", directory: cloneDocs, current_commit: laterDocs, target_commit: docsCommit,
+          changed_paths: ["project-docs/.meta/versions/" + managed.version + ".yaml", "project-docs/" + docsExtra] },
+        { name: "host", directory: cloneRoot, current_commit: laterHost, target_commit: codeCommit, changed_paths: [hostExtra] },
+      ]);
+      expect(preview.issues).toEqual([]);
+      expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(laterHost);
+      expect(git(cloneDocs, ["rev-parse", "HEAD"])).toBe(laterDocs);
+      const restored = publicData(await cloneClient.version.revert({ version: managed.version, confirm: true,
+        expectedFingerprint: preview.fingerprint }), "explicitly restore the cloned dual-repository version");
+      expect(restored).toMatchObject({ mode: "merged", docs_anchor: docsCommit, host_anchor: codeCommit,
+        rollback: { kind: "version", remote_changed: false } });
+      expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(codeCommit);
+      expect(git(cloneDocs, ["rev-parse", "HEAD"])).toBe(docsCommit);
+      expect(fs.existsSync(path.join(cloneRoot, hostExtra))).toBe(false);
+      expect(fs.existsSync(path.join(cloneDocs, docsExtra))).toBe(false);
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(codeCommit);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsCommit);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe(managed.version);
       for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
     });
   });

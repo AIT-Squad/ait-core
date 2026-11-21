@@ -282,6 +282,10 @@ export async function readPublicProfile(project: Protocol.ProjectContext, versio
 
 export async function readPublicVersionHistory(project: Protocol.ProjectContext): Promise<{ versions: VersionSummary[] }> {
   const history = requireResult(await readVersionHistory({ project }));
+  const active = history.versions.filter((state) => state.mergedAt === null && state.phase !== "merged");
+  if (active.length > 1) {
+    return sourceError("ACTIVE_VERSION_CONFLICT", `存在多个活动版本：${active.map((state) => state.version).join(", ")}`);
+  }
   return { versions: history.versions.map((state) => ({ version: state.version, title: state.title,
     phase: publicVersionPhase(state.phase), merged: state.mergedAt !== null || state.phase === "merged",
     created_at: state.createdAt, merged_at: state.mergedAt, based_on: state.basedOn })) };
@@ -368,7 +372,13 @@ export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapsho
   const required = view.scope.targets.flatMap((target) => target.requiredRuns.map((run) => ({
     id: run.id, test_chunk: target.id, test_tdd_root: rootForFile(snapshot, run.testTdd), scenario_chunk: run.scenario,
   })));
+  const historical = view.mode === "historical";
   const uncovered = required.filter((run) => {
+    if (historical) {
+      // The historical view already binds the final execution to its original ledger and scope.
+      const results = view.evidence.filter((entry) => entry.runId === run.id);
+      return results.length !== 1 || results[0]?.target !== run.test_chunk || results[0].status !== "passed";
+    }
     if (view.plan === null || !view.plan.runs.some((entry) => entry.id === run.id && entry.target === run.test_chunk)) return true;
     const expected = view.plan.runFingerprints.find((entry) => entry.runId === run.id)?.fingerprint;
     const latest = view.evidence.filter((entry) => entry.runId === run.id && entry.target === run.test_chunk).at(-1);
@@ -382,7 +392,8 @@ export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapsho
       run_id: item.runId, status: item.status === "not-run" ? "not_run" : item.status,
       source_fingerprint: item.sourceFingerprint, exit_code: item.exitCode, signal: item.signal, reason: item.reason,
       started_at: item.startedAt, finished_at: item.finishedAt, log_ref: item.logRef })),
-    complete: required.length > 0 && uncovered.length === 0 && view.scope.pending.length === 0 && view.check.passed };
+    complete: required.length > 0 && uncovered.length === 0 && view.scope.pending.length === 0 && view.check.passed &&
+      (!historical || new Set(required.map((run) => run.id)).size === required.length) };
 }
 
 function migrationProgress(state: VersionState): EvolutionVersionStatus["migration"] {
@@ -463,44 +474,67 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
     .map((binding) => ({ binding, sliceId: slice.id, selection: undefined as Specs.SelectedRetirementSource | undefined })))
     .concat(selected.map((entry) => ({ binding: entry.binding, sliceId: entry.source.sourceSliceId, selection: entry.source })))
     .filter(({ binding }) => input.tddRootId === undefined || binding.owner === input.tddRootId);
-  const selectedFile = input.tddRootId === undefined ? undefined : [...active, ...retiring.map((entry) => entry.binding)][0]?.tdd;
-  if (input.tddRootId !== undefined && selectedFile === undefined) {
+  const selectedFiles = input.tddRootId === undefined ? [] : [...new Set([
+    ...active.map((binding) => binding.tdd), ...retiring.map(({ binding }) => binding.tdd),
+  ])];
+  if (input.tddRootId !== undefined && selectedFiles.length === 0) {
     if (pendingTargets?.length) return { version: input.version,
       enforcement: requireResult(await readConfiguration({ project, profile: snapshot.profile })).configuredPolicy.generationReceipts,
       items: [], retirements: [], pending_origin_targets: pendingTargets };
     return sourceError("TDD_NOT_FOUND", "Requested TDD is not a generation candidate");
   }
   const records = requireResult(await Generation.readGenerationRecords({ project, version: { kind: "version", id: input.version }, mode,
-    ...(selectedFile === undefined ? {} : { tdd: selectedFile }) }));
+    ...(selectedFiles.length === 1 ? { tdd: selectedFiles[0]! } : {}),
+    ...(mode === "current" ? { observed: { snapshot } } : {}) }));
+  if (mode === "historical" && !records.check.passed) {
+    const issue = records.check.issues[0]!;
+    return sourceError(issue.code, issue.message);
+  }
   const inherited = retiring.some((entry) => entry.selection === undefined)
     ? requireResult(await Generation.readInheritedRetirements({ project, snapshot })) : [];
-  const currentArtifactCodes = new Set(["GENERATION_ARTIFACT_MISSING", "GENERATION_ARTIFACT_CHANGED", "GENERATION_ARTIFACT_UNREADABLE"]);
   const findingsFor = (binding: Specs.ArtifactBinding) => records.check.issues.filter((issue) =>
     issue.chunk === undefined && issue.file === undefined || issue.chunk === binding.owner || issue.file === binding.target || issue.file === binding.tdd)
-    .map(({ code, message }) => ({ code, message: mode === "historical" && currentArtifactCodes.has(code)
-      ? `Current artifact observation; historical receipt identity is unchanged: ${message}` : message }));
+    .map(({ code, message }) => ({ code, message }));
+  const newest = <Entry extends { createdAt: string; id: string }>(entries: Entry[]): Entry | undefined =>
+    entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0];
   const items: GenerationStatus["items"] = [];
   for (const binding of active) {
-    const newest = <Entry extends { createdAt: string; id: string }>(entries: Entry[]): Entry[] => entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    const delivery = newest(records.deliveries.filter((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "write"))
-      .find((entry) => mode === "historical" || entry.active);
-    const receipt = newest(records.receipts.filter((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "write"))
-      .find((entry) => (mode === "historical" || entry.active) && (delivery === undefined || entry.deliveryId === delivery.id));
+    const matchesBinding = (entry: { tdd: Protocol.SpecFile; target: Protocol.ProjectPath }) =>
+      entry.tdd === binding.tdd && entry.target === binding.target;
+    const historicalResult = mode === "historical" ? snapshot.migration?.artifactStates.find((entry) =>
+      entry.targetTddRoot === binding.owner && entry.status === "verified" && entry.currentSha256 !== null) : undefined;
+    const matchesResult = (entry: { id: string; active: boolean }) =>
+      historicalResult?.evidenceId != null ? entry.id === historicalResult.evidenceId : entry.active;
+    const writeDeliveries = records.deliveries.filter((entry) => matchesBinding(entry) && entry.artifactAction === "write");
+    const currentDelivery = newest(writeDeliveries.filter((entry) => entry.active));
+    const receipt = newest(records.receipts.filter((entry): entry is Generation.WrittenReceipt =>
+      matchesBinding(entry) && entry.artifactAction === "write" && matchesResult(entry) &&
+      (mode === "historical" || currentDelivery === undefined || entry.deliveryId === currentDelivery.id)));
+    const reuse = newest(records.reuses.filter((entry) => matchesBinding(entry) && matchesResult(entry)));
+    const delivery = mode === "historical" && receipt !== undefined
+      ? writeDeliveries.find((entry) => entry.id === receipt.deliveryId) : currentDelivery;
+    const recordedHash = receipt?.artifactSha256 ?? reuse?.artifactSha256 ?? null;
+    if (mode === "historical") {
+      if (recordedHash === null) return sourceError("SOURCE_MISSING", `Historical generation result is missing: ${binding.target}`);
+      if (receipt !== undefined && reuse !== undefined || historicalResult !== undefined && historicalResult.currentSha256 !== recordedHash) {
+        return sourceError("SOURCE_INVALID", `Historical generation result does not match its recorded artifact: ${binding.target}`);
+      }
+    }
     const artifact = requireResult(await readBytes({ scope: { root: project.cwd }, path: binding.target }));
     const findings = findingsFor(binding);
-    if (receipt === undefined && !records.reuses.some((reuse) => (mode === "historical" || reuse.active) && reuse.tdd === binding.tdd && reuse.target === binding.target)) {
+    if (recordedHash === null) {
       findings.push({ code: "GENERATION_RECEIPT_MISSING", message: "No verified receipt or reuse record exists for this artifact" });
     }
-    const currentLabel = mode === "historical" ? "Current artifact observation; historical receipt identity is unchanged: " : "";
+    const currentLabel = mode === "historical" ? "Current artifact observation: " : "";
     if (artifact.state === "unreadable") findings.push({ code: "GENERATION_ARTIFACT_UNREADABLE", message: currentLabel + artifact.issue.message });
     else if (artifact.state === "absent") findings.push({ code: "GENERATION_ARTIFACT_MISSING", message: currentLabel + "The generation artifact is absent" });
-    else if (receipt?.artifactAction === "write" && receipt.artifactSha256 !== artifact.sha256) {
-      findings.push({ code: "GENERATION_ARTIFACT_CHANGED", message: currentLabel + "The current artifact differs from its recorded receipt" });
+    else if (recordedHash !== null && recordedHash !== artifact.sha256) {
+      findings.push({ code: "GENERATION_ARTIFACT_CHANGED", message: currentLabel + "The current artifact differs from its recorded result" });
     }
     items.push({ tdd_root: binding.owner, target_file: binding.target, delivery_present: delivery !== undefined,
-      receipt_present: receipt !== undefined, artifact_state: artifact.state,
-      artifact_sha256: artifact.state === "loaded" ? artifact.sha256 : null,
-      receipt_artifact_sha256: receipt?.artifactAction === "write" ? receipt.artifactSha256 : null, findings });
+      receipt_present: receipt !== undefined, artifact_state: mode === "historical" ? "loaded" : artifact.state,
+      artifact_sha256: mode === "historical" ? recordedHash : artifact.state === "loaded" ? artifact.sha256 : null,
+      receipt_artifact_sha256: receipt?.artifactSha256 ?? null, findings });
   }
   const retirements: NonNullable<GenerationStatus["retirements"]> = [];
   const sameVersion = (left: Protocol.VersionRef, right: Protocol.VersionRef): boolean => left.kind === right.kind &&
@@ -520,6 +554,9 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
     const sameSelection = (source: Specs.SelectedRetirementSource | undefined): boolean => selection === undefined ? source === undefined : sameRetirement(source, selection);
     const delivery = [...records.deliveries].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
     const receipt = [...records.receipts].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
+    if (mode === "historical" && receipt === undefined) {
+      return sourceError("SOURCE_MISSING", `Historical retirement result is missing: ${binding.target}`);
+    }
     const before = receipt?.artifactAction === "delete" ? receipt.beforeArtifactSha256 : delivery?.beforeArtifactSha256;
     if (before === undefined || before === null) {
       const start = requireResult(await Generation.readVersionArtifacts({ project, version: input.version }));
@@ -540,7 +577,8 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
           return sourceError("SOURCE_MISSING", "Selected retirement has no matching protected original artifact bytes before its delete delivery");
         }
       }
-      retirements.push({ tdd_root: binding.owner, target_file: binding.target, status: "pending", before_artifact_sha256: actual.sha256, findings: findingsFor(binding) });
+      retirements.push({ tdd_root: binding.owner, target_file: binding.target, status: "pending",
+        before_artifact_sha256: original?.state === "loaded" ? original.sha256 : actual.sha256, findings: findingsFor(binding) });
     } else retirements.push({ tdd_root: binding.owner, target_file: binding.target,
       status: receipt === undefined ? "prepared" : "deleted", before_artifact_sha256: before, findings: findingsFor(binding) });
   }

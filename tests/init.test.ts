@@ -1412,7 +1412,6 @@ describe("module_init_init_tests", () => {
         testCoverage: { set: [], removeTests: [] }, interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
       const chunk = (id: string, title: string, body: string, fsd = false) => "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n" + (fsd ? "### 对外接口\n" : "");
       const node = (id: string, file: string, layer: Protocol.Layer, parent: string | null, role: Specs.NodeFact["role"]): Specs.NodeFact => ({ id, file, layer, containingChunk: parent, role });
-      let sequence = 0;
       const current = async () => initData(await readSpecSnapshot({ project, version: { kind: "version", id: version } }), "actual complete initialized module snapshot");
       async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], contents: Array<{ id: string; content: string }>, delta: Specs.GraphDelta) {
         const before = await current(), image = hashTree(cwd), discussion = initData(await reviewLayer({ project, layer, request, scope }), "complete native init " + layer + " discussion");
@@ -1424,11 +1423,20 @@ describe("module_init_init_tests", () => {
         expect(discussion.input.request).toBe(request);
         const document = before.documents.find((entry) => entry.file === scope.file);
         expect([...discussion.input.requiredDecisions].sort()).toEqual((document?.chunks.map((entry) => entry.id) ?? []).sort());
-        const decisions: Specs.Decision[] = (document?.chunks ?? []).map((range) => ({ id: range.id, action: "keep", reason: "完整读取本次真实现状后保留已有设计",
-          before: { file: document!.file, documentSha256: document!.sha256, range } }));
-        let after: string | null = null;
-        for (const value of contents) { decisions.push({ id: value.id, action: "add", content: value.content, reason: "初始完整规划确实缺少此需求/模块/制品块", placement: { file: scope.file, after } }); after = value.id; }
-        const mutationId = "native-init-complete-" + String(++sequence);
+        const decisions: Specs.Decision[] = [];
+        let after = document?.chunks.at(-1)?.id ?? null;
+        for (const { id, content } of contents) {
+          const range = document?.chunks.find((entry) => entry.id === id);
+          if (document !== undefined && range !== undefined) {
+            expect(before.chunks.find((entry) => entry.id === id)?.content).not.toBe(content);
+            decisions.push({ id, action: "modify", content, reason: "补充初始需求的重复初始化约束",
+              before: { file: document.file, documentSha256: document.sha256, range } });
+          } else {
+            decisions.push({ id, action: "add", content, reason: "初始完整规划确实缺少此需求/模块/制品块",
+              placement: { file: scope.file, after } });
+            after = id;
+          }
+        }
         const result = initData(await applyLayerDecision({ project, layer, request, contextToken: discussion.contextToken, changes: { decisions, graph: delta } }), "native init real " + layer + " apply");
         expect(result.mode).toBe("applied"); expect(result.version).toBe(version);
         expect(result.revision).toMatch(/^[0-9a-f]{64}$/u);
@@ -1449,8 +1457,9 @@ describe("module_init_init_tests", () => {
           const edge = parents[0]!, scope: Parameters<typeof reviewLayer>[0]["scope"] = edge.rel === "decomposes"
             ? { kind: "decompose", file: file!, parent: edge.src, childRoot: owner.id }
             : layer === "fsd" ? { kind: "fsd", file: file!, parent: edge.src } : { kind: "tdd", file: file!, parent: edge.src };
-          await apply(layer, scope, [], graph());
-          expect((await current())).toEqual(latest);
+          const reviewed = await apply(layer, scope, [], graph());
+          expect(reviewed.changed).toEqual([]);
+          expect(await current()).toEqual(latest);
         }
         expect(initData(await readPendingLayerImpacts({ project, version }), "pending after finite source-bound reviews")).toEqual([]);
         expect((await current()).continuation?.origins ?? []).toEqual([]);
@@ -1461,11 +1470,24 @@ describe("module_init_init_tests", () => {
       expect(empty.chunks).toEqual([]); expect(empty.edges).toEqual([]); expect(hashTree(project.docsRoot).size).toBe(0);
       expect(runWrapper(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
       expect(initData(await openVersion({ project, version }), "actual initialized version open").phase).toBe("empty");
-      let delta = graph(); delta.nodes.set = [node(prd, files[prd]!, "prd", null, "root"), node(prd + ":start", files[prd]!, "prd", prd, "responsibility")];
-      await apply("prd", { kind: "prd", file: files[prd]! }, [
+      const prdScope = { kind: "prd", file: files[prd]! } as const;
+      const requirement = prd + ":start";
+      const initialRequirement = "**用户故事:** 作为开发者，我希望空项目能持续形成完整模块和文件设计，以便后续生成不丢失需求身份。\n#### 验收标准\n1. WHEN 初始化并完成逐层讨论 THEN 系统 SHALL 保留唯一文件属主、PRD追溯链及独立TEST。";
+      let delta = graph(); delta.nodes.set = [node(prd, files[prd]!, "prd", null, "root"), node(requirement, files[prd]!, "prd", prd, "responsibility")];
+      await apply("prd", prdScope, [
         { id: prd, content: chunk(prd, "初始化后的完整产品规划", "保持唯一PRD并从真实空现状逐层形成模块、文件和测试。") },
-        { id: prd + ":start", content: chunk(prd + ":start", "可验证的模块起点", "**用户故事:** 作为开发者，我希望空项目能持续形成完整模块和文件设计，以便后续生成不丢失需求身份。\n#### 验收标准\n1. WHEN 初始化并完成逐层讨论 THEN 系统 SHALL 保留唯一文件属主、PRD追溯链及独立TEST。") },
-      ], delta); await confirmLayer({ project, layer: "prd" }).then((result) => initData(result, "actual initialized PRD confirm"));
+        { id: requirement, content: chunk(requirement, "可验证的模块起点", initialRequirement) },
+      ], delta);
+      const originalPrd = (await current()).documents.find((entry) => entry.file === prdScope.file);
+      const repeatedInitCriterion = "2. WHEN 对已有项目普通重复初始化 THEN 系统 SHALL 保留原有规格字节和文件属主。";
+      const revised = await apply("prd", prdScope, [{ id: requirement,
+        content: chunk(requirement, "可验证的模块起点", initialRequirement + "\n" + repeatedInitCriterion) }], graph());
+      expect(revised.changed).toEqual([requirement]);
+      const revisedPrd = (await current()).documents.find((entry) => entry.file === prdScope.file);
+      expect(revisedPrd?.content).toContain(repeatedInitCriterion);
+      expect(revisedPrd?.chunks.find((entry) => entry.id === prd)?.sha256).toMatch(/^[0-9a-f]{64}$/u);
+      expect(revisedPrd?.chunks.find((entry) => entry.id === prd)?.sha256).toBe(originalPrd?.chunks.find((entry) => entry.id === prd)?.sha256);
+      initData(await confirmLayer({ project, layer: "prd" }), "actual initialized PRD confirm");
       delta = graph(); delta.nodes.set = [node(root, files[root]!, "fsd", null, "root"), node(root + ":engine", files[root]!, "fsd", root, "responsibility"), node(root + ":TEST", files[root]!, "fsd", root, "test")];
       delta.add = [{ src: prd, dst: root, rel: "derives" }, { src: prd + ":start", dst: root + ":engine", rel: "derives" }];
       await apply("fsd", { kind: "fsd", file: files[root]!, parent: prd }, [

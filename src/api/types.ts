@@ -567,7 +567,6 @@ export type DocLayer = "prd" | "fsd" | "tdd";
 export type Decision = { id: string; reason: string } & (
   | { action: "add"; content: string; placement: Placement }
   | { action: "modify"; before_hash: string; content: string; placement?: Placement }
-  | { action: "delete" | "keep"; before_hash: string }
 );
 
 export interface EdgeInput {
@@ -751,7 +750,7 @@ export interface EvolutionContext {
 export interface EvolutionApplied {
   protocol: Profile;
   revision: string;
-  decisions: { id: string; action: "add" | "modify" | "delete" | "keep" }[];
+  decisions: { id: string; action: "add" | "modify" }[];
   pending: PendingScope[];
   staged_deletions: string[];
   migration?: MigrationProgress;

@@ -20,6 +20,7 @@ import * as discussionSources from "../src/context/sources.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import * as chunkReaders from "../src/doc-model/chunk-parser.js";
 import {
+  hashChangeBatch,
   hashMutation,
   hashSnapshot,
   hashStorage,
@@ -36,7 +37,7 @@ import {
 } from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { resolveRetiringBeforeSnapshot } from "../src/orchestration/generation-receipts.js";
-import { proposeSpecChange } from "../src/specgraph/model.js";
+import { projectHistoricalSpecChange, proposeSpecChange } from "../src/specgraph/model.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import {
   queryImpact,
@@ -621,6 +622,43 @@ function emptyGraphDelta(): Specs.GraphDelta {
     interfaceExports: { set: [], remove: [] },
     dependencyUses: { set: [], remove: [] },
   };
+}
+
+function modifyFixtureChunk(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+  detail: string,
+): Extract<Specs.Decision, { action: "modify" }> {
+  const chunk = snapshot.chunks.find((entry) => entry.id === id);
+  if (chunk === undefined) throw new Error(`missing fixture chunk ${id}`);
+  return {
+    id,
+    action: "modify",
+    before: chunkSourceRef(snapshot, id),
+    content: chunk.content + detail + "\n",
+    reason: detail,
+  };
+}
+
+function projectArchivedChange(input: Parameters<typeof proposeSpecChange>[0]) {
+  const { before, changes, validation } = input;
+  const previous = before.history?.batches ?? [];
+  // Model an archived batch in memory. The history reader derives the actual
+  // candidate and report from the recorded decision and immutable prestate.
+  const archived: Omit<Specs.ChangeBatch, "id"> = {
+    baseRevision: before.revision,
+    changes,
+    validation,
+    candidateSemanticRevision: before.semantic.revision,
+    reportFingerprint: validation.policy.fingerprint,
+  };
+  const id = "chg-" + expectOk(hashChangeBatch(archived), "bind archived fixture batch");
+  const history: Specs.ChangeHistory = {
+    protocol: "spec-change/1",
+    basedOnRevision: before.history?.basedOnRevision ?? before.revision,
+    batches: [...previous, { ...archived, id }],
+  };
+  return projectHistoricalSpecChange({ before, history, batchIndex: previous.length, changes });
 }
 
 function providerChangeSet(
@@ -1344,7 +1382,7 @@ function historicalRetirementFixture(
       auxiliary_files: [],
     },
   };
-  const proposal = expectOk(proposeSpecChange({
+  const proposal = expectOk(projectArchivedChange({
     before: migrationMutation(semantic), changes, validation: validationFor(semantic, "tdd", true, [LEGACY_TDD]),
   }), "propose historical file retirement");
   const current = proposal.after.semantic;
@@ -1409,7 +1447,7 @@ function sameIdRebindingFixture(): { current: Specs.Snapshot; before: Specs.Snap
       artifactBindings: { set: [{ tdd: CONSUMER_TDD_FILE, owner: CONSUMER_TDD, target: "src/consumer-next.ts" }], removeOwners: [] },
     },
   };
-  const proposed = expectOk(proposeSpecChange({ before, changes, validation: validationFor(original, "fsd", true, [CONSUMER_TDD]) }), "propose same-id parent and artifact rebinding");
+  const proposed = expectOk(projectArchivedChange({ before, changes, validation: validationFor(original, "fsd", true, [CONSUMER_TDD]) }), "propose same-id parent and artifact rebinding");
   expect(proposed.report.passed, JSON.stringify(proposed.report.issues)).toBe(true);
   return { current: proposed.after.semantic, before: expectOk(resolveRetiringBeforeSnapshot({ snapshot: proposed.after.semantic,
     tdd: CONSUMER_TDD_FILE, target: "src/consumer.ts" }), "select the actual old same-id artifact source") };
@@ -2482,6 +2520,100 @@ describe("unit_graph_queries | bounded origin-aware impact", () => {
     expect(stale.code).toBe("STALE_INPUT");
   });
 
+  it("applies a legal relation-only change and reports its exact old and current impact", () => {
+    const before = continuationMutation();
+    const edge: Specs.Edge = { src: ISOLATION_B, dst: `${FSD_ROOT}:a`, rel: "derives" };
+    const add: Specs.ChangeSet = { decisions: [], graph: { ...emptyGraphDelta(), add: [edge] } };
+    const original = JSON.stringify(before);
+    const byIdentity = (snapshot: Specs.Snapshot): Specs.Snapshot => ({
+      ...snapshot,
+      documents: [...snapshot.documents].sort((a, b) => a.file.localeCompare(b.file, "en")),
+      chunks: [...snapshot.chunks].sort((a, b) => a.id.localeCompare(b.id, "en")),
+      artifacts: [...snapshot.artifacts].sort((a, b) => a.tdd.localeCompare(b.tdd, "en")),
+      testCoverage: sortCoverage(snapshot.testCoverage),
+      edges: sortEdges(snapshot.edges),
+    });
+    const expected = byIdentity(before.semantic);
+    const applied = expectOk(proposeSpecChange({ before, changes: add,
+      validation: validationFor(before.semantic, "fsd", true, [FSD_ROOT]) }), "add a second real PRD origin with no body changes");
+    expect(applied.report.passed, JSON.stringify(applied.report.issues)).toBe(true);
+    const actual = byIdentity(applied.after.semantic);
+    expect(actual.documents).toEqual(expected.documents);
+    expect(actual.chunks).toEqual(expected.chunks);
+    expect(actual.artifacts).toEqual(expected.artifacts);
+    expect(actual.testCoverage).toEqual(expected.testCoverage);
+    expect(applied.after.semantic.continuation).toBeUndefined();
+    expect(applied.after.semantic.retiring).toEqual([]);
+    expect(actual.edges).toEqual(sortEdges([...expected.edges, edge]));
+    expect(applied.history.batches.at(-1)?.changes.decisions).toEqual([]);
+
+    const added = expectOk(queryImpact({ before: before.semantic, after: applied.after.semantic, changes: add }), "impact of the new relation");
+    expect(added.beforeEdges).not.toContainEqual(edge);
+    expect(added.afterEdges).toContainEqual(edge);
+    expect(added.affected.find((item) => item.chunk === CONT_A_ROOT)?.origins).toContain(ISOLATION_B);
+    expect(added.affected.map((item) => item.chunk)).not.toContain("[TDD]-isolated_b");
+
+    const remove: Specs.ChangeSet = { decisions: [], graph: { ...emptyGraphDelta(), remove: [edge] } };
+    const restored = expectOk(proposeSpecChange({ before: applied.after, changes: remove,
+      validation: validationFor(applied.after.semantic, "fsd", true, [FSD_ROOT]) }), "remove the extra origin while preserving the original");
+    expect(restored.report.passed, JSON.stringify(restored.report.issues)).toBe(true);
+    expect(byIdentity(restored.after.semantic)).toEqual(expected);
+    const removed = expectOk(queryImpact({ before: applied.after.semantic, after: restored.after.semantic, changes: remove }), "impact of the removed relation");
+    expect(removed.beforeEdges).toContainEqual(edge);
+    expect(removed.afterEdges).not.toContainEqual(edge);
+    expect(removed.affected.find((item) => item.chunk === CONT_A_ROOT)?.origins).toContain(ISOLATION_B);
+    expect(removed.affected.map((item) => item.chunk)).not.toContain("[TDD]-isolated_b");
+    expect(JSON.stringify(before)).toBe(original);
+  });
+
+  it("rejects direct removal and a candidate that removes the last structural parent of a current file", () => {
+    const before = continuationMutation();
+    const original = JSON.stringify(before);
+    const validation = validationFor(before.semantic, "tdd", false, [CONT_A_ROOT]);
+    const proposals: Specs.ChangeSet[] = [
+      { decisions: [{ id: CONT_A_ROOT, action: "delete", before: chunkSourceRef(before.semantic, CONT_A_ROOT),
+        reason: "attempt to delete an existing identity" }], graph: emptyGraphDelta() },
+      { decisions: [], graph: { ...emptyGraphDelta(), nodes: { set: [], remove: [CONT_A_ROOT] } } },
+      { decisions: [], graph: { ...emptyGraphDelta(), artifactBindings: { set: [], removeOwners: [CONT_A_ROOT] } } },
+      { decisions: [], graph: { ...emptyGraphDelta(), testCoverage: { set: [], removeTests: [CONT_A_UNIT_TEST] } } },
+    ];
+    for (const changes of proposals) {
+      const rejected = expectFailure(proposeSpecChange({ before, validation, changes }), "remove a current identity or binding");
+      expect(rejected.code).toBe("MUTATION_CONFLICT");
+      expect(rejected.details?.effect).toBe("none");
+    }
+    const orphan = expectOk(proposeSpecChange({ before, validation, changes: { decisions: [], graph: {
+      ...emptyGraphDelta(), remove: [{ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" }],
+    } } }), "inspect an invalid candidate with no structural parent");
+    expect(orphan.report.passed).toBe(false);
+    expect(orphan.report.issues).toEqual(expect.arrayContaining([expect.objectContaining({ chunk: CONT_A_ROOT, severity: "block" })]));
+    expect(orphan.writes.changes).toEqual([]);
+    expect(orphan.after.semantic.chunks.find((chunk) => chunk.id === CONT_A_ROOT)).toBeDefined();
+    expect(orphan.after.semantic.continuation).toBeUndefined();
+    expect(orphan.after.semantic.retiring).toEqual([]);
+    expect(JSON.stringify(before)).toBe(original);
+  });
+
+  it("blocks a new same-parent dependency cycle in the candidate graph", () => {
+    const before = continuationMutation(makePrdIsolationSnapshot({ dependency: true }));
+    const consumer = `${FSD_ROOT}:b`;
+    const provider = `${FSD_ROOT}:a`;
+    const changes: Specs.ChangeSet = { decisions: [], graph: {
+      ...emptyGraphDelta(),
+      add: [{ src: consumer, dst: provider, rel: "depends_on" }],
+      interfaceExports: { set: [{ boundary: provider, symbol: "callA", definition: provider, implementation: CONT_A_PARENT }], remove: [] },
+      dependencyUses: { set: [{ consumer: `${FSD_ROOT}-b:impl`, provider, symbols: ["callA"],
+        boundaryConsumer: consumer, boundaryProvider: provider }], remove: [] },
+    } };
+    const original = JSON.stringify(before);
+    const candidate = expectOk(proposeSpecChange({ before, changes,
+      validation: validationFor(before.semantic, "fsd", true, [provider, consumer]) }), "inspect a cycle in the new graph");
+    expect(candidate.report.passed).toBe(false);
+    expect(candidate.report.issues.some((issue) => issue.code === "DEPENDENCY_CYCLE" && issue.severity === "block")).toBe(true);
+    expect(candidate.writes.changes).toEqual([]);
+    expect(JSON.stringify(before)).toBe(original);
+  });
+
   it("handles a 49-node acyclic diamond without enumerating its exponential paths", () => {
     const fixture = makeGraphScaleSnapshot({ mode: "diamond" });
     expect(fixture.snapshot.chunks).toHaveLength(49);
@@ -2585,7 +2717,7 @@ describe("unit_graph_queries | bounded origin-aware impact", () => {
         auxiliary_files: [],
       },
     };
-    const proposal = expectOk(proposeSpecChange({
+    const proposal = expectOk(projectArchivedChange({
       before,
       changes,
       validation: validationFor(semantic, "fsd", true, [source.provider]),
@@ -2682,7 +2814,7 @@ describe("unit_graph_queries | bounded origin-aware impact", () => {
         auxiliary_files: [],
       },
     };
-    const proposal = expectOk(proposeSpecChange({
+    const proposal = expectOk(projectArchivedChange({
       before,
       changes,
       validation: validationFor(semantic, "fsd", true, [PROVIDER]),
@@ -2721,7 +2853,7 @@ describe("unit_graph_queries | bounded origin-aware impact", () => {
 });
 
 describe("unit_codegen_prepare | pure discussion and generation contexts", () => {
-  it("builds full PRD discussion input and binds request, scope, relations, and all old decisions", () => {
+  it("binds the whole eight-chunk PRD with empty, single, and multiple actual changes", () => {
     const before = makeRichSnapshot(defaultProject(), { providerVariant: "old" }).snapshot;
     const current = makeRichSnapshot(defaultProject(), { providerVariant: "new" }).snapshot;
     const request = "更新提供方，同时保留完整产品需求";
@@ -2742,6 +2874,21 @@ describe("unit_codegen_prepare | pure discussion and generation contexts", () =>
     expect(currentPrd?.content).toBe(current.documents.find((document) => document.file === PRD_FILE)?.content);
     expect(beforePrd?.content).toBe(before.documents.find((document) => document.file === PRD_FILE)?.content);
     expect(beforePrd?.state).toBe("active");
+    const first = modifyFixtureChunk(current, REQUIREMENTS[0]!, "第一项需求补充实际验收约束。");
+    const last = modifyFixtureChunk(current, REQUIREMENTS[6]!, "最后一项需求补充独立边界。");
+    const fingerprintByChange = new Set<Protocol.Sha256>();
+    for (const decisions of [[], [first], [last], [first, last]]) {
+      const reviewed = expectOk(buildDiscussionInput({ scope: input.scope, request, before, current, decisions }),
+        "review the whole PRD for an explicit delta");
+      expect(reviewed.items).toEqual(input.items);
+      expect(reviewed.requiredDecisions).toEqual([PRD_ROOT, ...REQUIREMENTS].sort());
+      expect(reviewed.relations).toEqual(input.relations);
+      expect(reviewed.beforeRelations).toEqual(input.beforeRelations);
+      expect(reviewed.bindings).toEqual(input.bindings);
+      expect(reviewed.beforeBindings).toEqual(input.beforeBindings);
+      fingerprintByChange.add(reviewed.fingerprint);
+    }
+    expect(fingerprintByChange.size).toBe(4);
     expect(input.fingerprint).not.toBe(expectOk(buildDiscussionInput({
       scope: { kind: "prd", file: PRD_FILE },
       request: `${request}（不同原始诉求）`,
@@ -2809,54 +2956,26 @@ describe("unit_codegen_prepare | pure discussion and generation contexts", () =>
     expect(currentAncestor?.content).toContain("CURRENT_CONSUMER_ANCESTOR_REVISION");
     expect(beforeAncestor?.content).toContain("VERSION_START_CONSUMER_ANCESTOR");
 
-    const currentRoot = current.chunks.find((chunk) => chunk.id === CONSUMER_TDD);
-    if (currentRoot === undefined) throw new Error("current consumer root missing");
+    const modification = modifyFixtureChunk(current, CONSUMER_TDD, "继续修改当前根设计。");
     const currentBound = expectOk(buildDiscussionInput({
-      scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: CONSUMER },
-      request: "提交基于 current active 内容的继续调整决定",
+      scope: discussion.scope,
+      request: discussion.request,
       before,
       current,
-      decisions: [
-        {
-          id: CONSUMER_TDD,
-          action: "modify",
-          before: chunkSourceRef(current, CONSUMER_TDD),
-          content: currentRoot.content,
-          reason: "继续修改当前根设计",
-        },
-        {
-          id: CONSUMER_ADDED,
-          action: "keep",
-          before: chunkSourceRef(current, CONSUMER_ADDED),
-          reason: "保留本轮已经新增的 chunk",
-        },
-      ],
-    }), "current-bound decisions");
-    expect(currentBound.requiredDecisions).toContain(CONSUMER_ADDED);
+      decisions: [modification],
+    }), "current-bound modification alongside implicitly inherited chunks");
+    expect(currentBound.requiredDecisions).toEqual(discussion.requiredDecisions);
+    expect(currentBound.items).toEqual(discussion.items);
+    expect(currentBound.fingerprint).not.toBe(discussion.fingerprint);
 
-    for (const action of ["modify", "keep"] as const) {
-      const stale = expectFailure(buildDiscussionInput({
-        scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: CONSUMER },
-        request: `拒绝 ${action} 使用版本起点旧 range`,
-        before,
-        current,
-        decisions: action === "modify"
-          ? [{
-              id: CONSUMER_TDD,
-              action,
-              before: chunkSourceRef(before, CONSUMER_TDD),
-              content: currentRoot.content,
-              reason: "旧引用不得覆盖 current active",
-            }]
-          : [{
-              id: CONSUMER_TDD,
-              action,
-              before: chunkSourceRef(before, CONSUMER_TDD),
-              reason: "旧引用不得把已修改目标当作 keep",
-            }],
-      }), `${action} with version-start source`);
-      expect(stale.code).toBe("STALE_INPUT");
-    }
+    const stale = expectFailure(buildDiscussionInput({
+      scope: discussion.scope,
+      request: discussion.request,
+      before,
+      current,
+      decisions: [{ ...modification, before: chunkSourceRef(before, CONSUMER_TDD) }],
+    }), "modify using the old version-start source");
+    expect(stale.code).toBe("STALE_INPUT");
   });
 
   it.each([
@@ -3509,7 +3628,7 @@ function continuationIsolation(before = continuationMutation(), parent = CONT_A_
       content: `${chunk.content}本次明确重新讨论下层承接，原文件尚未批准退出。\n`, reason: "reconsider the actual existing lower file" }],
     graph: { ...emptyGraphDelta(), remove: [{ src: parent, dst: root, rel: "details" }] },
   };
-  const proposal = expectOk(proposeSpecChange({ before, changes,
+  const proposal = expectOk(projectArchivedChange({ before, changes,
     validation: validationFor(before.semantic, "fsd", true, [parent]) }), "pure owner isolation");
   expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
   return { before, changes, proposal };
@@ -3541,7 +3660,7 @@ function applyContinuation(before: Specs.MutationSnapshot, action: "retain" | "m
   parent = CONT_A_PARENT) {
   const decision = continuationDecision(before, action, root, parent);
   const layer = decision.source.origin.layer;
-  const proposal = expectOk(proposeSpecChange({ before, changes: decision.changes,
+  const proposal = expectOk(projectArchivedChange({ before, changes: decision.changes,
     validation: validationFor(before.semantic, layer, true, decision.changes.decisions.map((item) => item.id)) }), "pure complete origin disposition");
   expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
   return { ...decision, proposal };
@@ -3643,7 +3762,7 @@ function isolateAChildModule() {
     graph: { ...emptyGraphDelta(), nodes: { set: [], remove: [id] },
       remove: [{ src: id, dst: `${FSD_ROOT}-a`, rel: "decomposes" }, { src: ISOLATION_A, dst: id, rel: "derives" }],
       testCoverage: { set: [moduleCoverage], removeTests: [] } } };
-  const proposal = expectOk(proposeSpecChange({ before, changes, validation: validationFor(before.semantic, "fsd", true, [id]) }), "isolate actual A child module");
+  const proposal = expectOk(projectArchivedChange({ before, changes, validation: validationFor(before.semantic, "fsd", true, [id]) }), "isolate actual A child module");
   expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
   return { before, changes, proposal };
 }
@@ -3814,7 +3933,7 @@ function successForImpact(value: Extract<ReturnType<typeof queryImpact>, { ok: t
 }
 
 describe("unit_codegen_prepare | continuation discussion and selected generation context", () => {
-  it("discussion carries original pending identity and complete required file decisions without marking source current", () => {
+  it("discussion carries the complete pending source without making the original file writable", () => {
     const { before, proposal } = continuationIsolation(), source = continuationOrigin(proposal.after.semantic);
     const request = "逐文件讨论原设计，完整保留原需求及当前承接约束";
     const input = { before: before.semantic, current: proposal.after.semantic, request,
@@ -3828,16 +3947,17 @@ describe("unit_codegen_prepare | continuation discussion and selected generation
     expect(target.state).toBe("retiring");
     expect(target.continuation).toEqual({ originId: source.origin.id, status: "pending-origin" });
     expect(target.content).toBe(source.document.content);
-    expect(target.source.version).toEqual(source.origin.sourceVersion);
+    expect(target.source).toEqual({ file: source.origin.file, chunk: source.origin.root, version: source.origin.sourceVersion,
+      sha256: source.document.sha256 });
+    expect(target.coveredChunks).toEqual(source.document.chunks.map((range) => source.chunks.find((chunk) => chunk.id === range.id)!.source));
     expect(context.beforeRelations).toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
     expect(context.relations).not.toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
     const originalBinding = source.slice.artifacts.find((item) => item.owner === CONT_A_ROOT)!;
     expect(context.beforeBindings.artifacts).toContainEqual(originalBinding);
-    const oldDecision = continuationDecision(proposal.after, "retain").changes.decisions;
-    expect(expectOk(buildDiscussionInput({ ...input, decisions: oldDecision }), "complete original source decision context").requiredDecisions).toEqual(context.requiredDecisions);
-    const damaged = clone(oldDecision);
-    if (damaged[0]!.action !== "add") damaged[0]!.before.documentSha256 = "d".repeat(64);
-    expect(expectFailure(buildDiscussionInput({ ...input, decisions: damaged }), "stale original decision source").code).toBe("STALE_INPUT");
+    const oldDecision = continuationDecision(proposal.after, "modify").changes.decisions
+      .filter((decision) => decision.action === "modify");
+    expect(expectOk(buildDiscussionInput({ ...input, decisions: [] }), "complete original source with an empty current delta")).toEqual(context);
+    expect(expectFailure(buildDiscussionInput({ ...input, decisions: oldDecision }), "an exact historical range grants no current edit").code).toBe("SPEC_INVALID");
     expect(expectFailure(buildDiscussionInput({ ...input, scope: { kind: "tdd", file: source.origin.file, parent: CONT_A_PARENT } }),
       "origin omission cannot create new target").code).toBe("SOURCE_MISSING");
   });
@@ -3891,9 +4011,7 @@ function completedExitDiscussionFixture() {
   const input = { before: isolated.before.semantic, current: closed.proposal.after.semantic,
     scope: { kind: "fsd" as const, file: ROOT_FSD_FILE, parent: PRD_ROOT },
     request: "已经退出的 A 边界只作完整旧来源，继续决定现行根文件" };
-  const decisions = input.current.chunks.filter((chunk) => chunk.file === ROOT_FSD_FILE)
-    .map((chunk): Specs.Decision => ({ id: chunk.id, action: "keep", before: chunkSourceRef(input.current, chunk.id),
-      reason: "explicitly retain the complete actual current root file" }));
+  const decisions = [modifyFixtureChunk(input.current, FSD_ROOT, "根模块补充对现行 B 职责的说明。")];
   return { isolated, closed, input, decisions };
 }
 
@@ -3914,14 +4032,16 @@ function migrationDiscussionFixture() {
   const semantic = withMigrationGraph({ active, sourceDocuments: [oldPrd, oldFsd],
     sourceEdges: [{ src: "[PRD]-discussion_old", dst: oldRoot, rel: "derives" }], label: "discussion-decision-domains" });
   const before = migrationMutation(semantic), sourceIds = [oldRoot, oldWork, oldTest].sort();
-  const currentDecisions = semantic.chunks.filter((chunk) => chunk.file === ROOT_FSD_FILE)
-    .map((chunk): Specs.Decision => ({ id: chunk.id, action: "keep", before: chunkSourceRef(semantic, chunk.id), reason: "retain actual current root" }));
-  const sourceDecisions = sourceIds.map((id): Specs.Decision => ({ id, action: "delete", before: migrationSourceRef(semantic, id),
-    reason: "explicitly retire the complete selected immutable migration file" }));
+  const currentIds = semantic.chunks.filter((chunk) => chunk.file === ROOT_FSD_FILE).map((chunk) => chunk.id).sort();
+  const currentDecisions = [modifyFixtureChunk(semantic, FSD_ROOT, "明确现行模块边界。")];
+  const sourceModifications = oldFsd.chunks.map((chunk): Specs.Decision => ({
+    id: chunk.id, action: "modify", before: migrationSourceRef(semantic, chunk.id),
+    content: chunk.content + "补充本次对原来源的讨论。\n", reason: "bind a real change to the selected historical source",
+  }));
   const migration: NonNullable<Specs.ChangeSet["migration"]> = { protocol: "spec-migration/1",
     chunks: sourceIds.map((id) => ({ source_id: id, before_hash: semantic.migration!.sourceChunks.find((chunk) => chunk.id === id)!.source.sha256,
       action: "retire", target_ids: [], reason: "the actual old source identity exits" })), artifacts: [], auxiliary_files: [] };
-  return { before, semantic, sourceIds, oldFsd, currentDecisions, sourceDecisions, migration,
+  return { before, semantic, sourceIds, oldFsd, currentIds, currentDecisions, sourceModifications, migration,
     input: { before: active, current: semantic, scope: { kind: "fsd" as const, file: ROOT_FSD_FILE, parent: PRD_ROOT },
       request: "当前根文件与显式选定的完整迁移旧来源分别处置" } };
 }
@@ -3958,18 +4078,29 @@ describe("unit_codegen_prepare | completed exit decision domains", () => {
     expect(context.bindings.artifacts).toEqual([]);
     expect(context.beforeBindings.tests).toEqual(isolated.before.semantic.testCoverage.filter((coverage) => coverage.test === ROOT_TEST));
     expect(context.bindings.tests).toEqual(input.current.testCoverage.filter((coverage) => coverage.test === ROOT_TEST));
-    const bound = expectOk(buildDiscussionInput({ ...input, decisions }), "complete actual three-keep context");
+    const bound = expectOk(buildDiscussionInput({ ...input, decisions }), "one current change in a three-chunk discussion");
     expect(bound.requiredDecisions).toEqual(currentIds);
+    const unchanged = expectOk(proposeSpecChange({
+      before: closed.proposal.after,
+      changes: { decisions: [], graph: emptyGraphDelta() },
+      validation: validationFor(input.current, "fsd", true, bound.requiredDecisions),
+    }), "empty delta inherits the current document and historical facts");
+    expect(unchanged.report.passed, JSON.stringify(unchanged.report.issues)).toBe(true);
+    expect(unchanged.touched).toEqual([]);
+    expect(unchanged.after.semantic.documents.find((item) => item.file === ROOT_FSD_FILE)).toEqual(currentDocument);
     const proposal = expectOk(proposeSpecChange({ before: closed.proposal.after, changes: { decisions, graph: emptyGraphDelta() },
-      validation: validationFor(input.current, "fsd", true, bound.requiredDecisions) }), "actual three-keep Specs proposal");
+      validation: validationFor(input.current, "fsd", true, bound.requiredDecisions) }), "actual current modification alongside implicitly retained chunks");
     expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
-    expect(proposal.after.semantic.documents.find((item) => item.file === ROOT_FSD_FILE)).toEqual(currentDocument);
+    expect(proposal.touched).toEqual([FSD_ROOT]);
+    for (const id of [`${FSD_ROOT}:b`, ROOT_TEST]) {
+      const previous = input.current.chunks.find((chunk) => chunk.id === id)!;
+      const inherited = proposal.after.semantic.chunks.find((chunk) => chunk.id === id)!;
+      expect(inherited.content).toBe(previous.content);
+      expect(inherited.source).toEqual(previous.source);
+      expect(inherited.containingChunk).toBe(previous.containingChunk);
+    }
     expect(proposal.after.semantic.continuation).toEqual(input.current.continuation);
     expect(proposal.after.semantic.retiring).toEqual(input.current.retiring);
-    const missing = expectFailure(proposeSpecChange({ before: closed.proposal.after, changes: { decisions: decisions.slice(1), graph: emptyGraphDelta() },
-      validation: validationFor(input.current, "fsd", true, bound.requiredDecisions) }), "one current chunk cannot be omitted");
-    expect(missing.code).toBe("MUTATION_CONFLICT");
-    expect(missing.details?.effect).toBe("none");
     expect(JSON.stringify(fixture)).toBe(original);
   });
 
@@ -3979,78 +4110,108 @@ describe("unit_codegen_prepare | completed exit decision domains", () => {
       reason: "invalid second write to an already exited archive identity" };
     const forbidden = expectFailure(buildDiscussionInput({ ...input, decisions: [...decisions, archivedDelete] }), "archive is not another writable source");
     expect(forbidden.code).toBe("SPEC_INVALID");
-    expect(forbidden).toEqual({ ok: false, code: "SPEC_INVALID",
-      error: `Decision ${FSD_ROOT}:a is outside the current target and selected historical sources` });
+    expect(forbidden.error).toContain(archivedDelete.id);
     const unselectable = expectFailure(buildDiscussionInput({ ...input, includeChunks: [`${FSD_ROOT}:a`], decisions: [...decisions, archivedDelete] }), "reference-only archive identity is not an owned include source");
     expect(unselectable.code).toBe("SOURCE_MISSING");
     expect(unselectable.error).toContain(`${FSD_ROOT}:a`);
     expect(unselectable.details?.effect).toBe("none");
     expect(expectFailure(proposeSpecChange({ before: closed.proposal.after, changes: { decisions: [...decisions, archivedDelete], graph: emptyGraphDelta() },
-      validation: validationFor(input.current, "fsd", true, decisions.map((item) => item.id)) }), "Specs also refuses generic archived source").code).toBe("SOURCE_MISSING");
-    const wrongSource = decisions.map((decision): Specs.Decision => decision.id === FSD_ROOT
-      ? { id: FSD_ROOT, action: "keep", before: chunkSourceRef(isolated.before.semantic, FSD_ROOT), reason: "same ID with the old full document hash" } : decision);
+      validation: validationFor(input.current, "fsd", true, decisions.map((item) => item.id)) }), "Specs also refuses generic archived source").code).toBe("MUTATION_CONFLICT");
+    const wrongSource = decisions.map((decision) => ({ ...decision, before: chunkSourceRef(isolated.before.semantic, decision.id) }));
     expect(expectFailure(buildDiscussionInput({ ...input, decisions: wrongSource }), "current root cannot use archive document range").code).toBe("STALE_INPUT");
     expect(expectFailure(proposeSpecChange({ before: closed.proposal.after, changes: { decisions: wrongSource, graph: emptyGraphDelta() },
       validation: validationFor(input.current, "fsd", true, decisions.map((item) => item.id)) }), "Specs rejects old same-id before").code).toBe("STALE_INPUT");
     expect(JSON.stringify(fixture)).toBe(original);
   });
 
-  it("keeps an explicitly selected pending origin complete after its parent exit and rejects missing, wrong, or foreign decisions", () => {
+  it("keeps an explicitly selected pending origin complete after its parent exit and validates exact source-bound decisions only in historical projection", () => {
     const fixture = completedExitDiscussionFixture(), { isolated, closed } = fixture, source = continuationOrigin(closed.proposal.after.semantic);
     const original = JSON.stringify(fixture), selected = continuationDecision(closed.proposal.after, "delete");
     const input = { before: isolated.before.semantic, current: closed.proposal.after.semantic, request: "完整处置真实仍未决的子文件",
       scope: { kind: "tdd" as const, file: source.origin.file, parent: CONT_A_PARENT, originId: source.origin.id } };
-    const context = expectOk(buildDiscussionInput({ ...input, decisions: selected.changes.decisions }), "explicit original file complete context");
+    const decisions = continuationDecision(closed.proposal.after, "modify").changes.decisions
+      .filter((decision) => decision.action === "modify");
+    const context = expectOk(buildDiscussionInput({ ...input, decisions: [] }), "complete original file with no current decisions");
     expect(context.requiredDecisions).toEqual([CONT_A_ROOT, `${CONT_A_ROOT}:internal`, CONT_A_UNIT_TEST].sort());
-    expect(context.items.find((item) => item.source.file === source.origin.file && item.projection === "document")?.content).toBe(source.document.content);
-    const proposal = expectOk(proposeSpecChange({ before: closed.proposal.after, changes: selected.changes,
-      validation: validationFor(input.current, "tdd", true, context.requiredDecisions) }), "complete selected origin delete remains legal");
+    const target = context.items.find((item) => item.source.file === source.origin.file && item.projection === "document")!;
+    expect(target.content).toBe(source.document.content);
+    expect(target.source.sha256).toBe(source.origin.documentSha256);
+    expect(context.pendingOrigins).toEqual([source.origin]);
+    const validation = validationFor(input.current, "tdd", true, context.requiredDecisions);
+    expect(expectFailure(proposeSpecChange({ before: closed.proposal.after, changes: selected.changes, validation }),
+      "current proposals reject old delete decisions").code).toBe("MUTATION_CONFLICT");
+    const proposal = expectOk(projectArchivedChange({ before: closed.proposal.after, changes: selected.changes, validation }),
+      "read the complete old origin deletion");
     expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
     const partial = { ...selected.changes, decisions: selected.changes.decisions.slice(1) };
-    expect(expectFailure(proposeSpecChange({ before: closed.proposal.after, changes: partial,
+    expect(expectFailure(projectArchivedChange({ before: closed.proposal.after, changes: partial,
       validation: validationFor(input.current, "tdd", true, context.requiredDecisions) }), "missing original chunk decision").code).toBe("MUTATION_CONFLICT");
-    const wrong = selected.changes.decisions.map((decision, index): Specs.Decision => index === 0 && decision.action !== "add"
-      ? { ...decision, before: { ...decision.before, documentSha256: ZERO_SHA256 } } : decision);
-    expect(expectFailure(buildDiscussionInput({ ...input, decisions: wrong }), "selected origin wrong source").code).toBe("STALE_INPUT");
-    expect(expectFailure(buildDiscussionInput({ ...input, decisions: [...selected.changes.decisions, fixture.decisions[0]!] }), "origin cannot expand current write scope").code).toBe("SPEC_INVALID");
+    const wrong = clone(selected.changes);
+    const first = wrong.decisions[0]!;
+    if (first.action !== "delete") throw new Error("historical exit fixture lacks a delete decision");
+    first.before.documentSha256 = ZERO_SHA256;
+    expect(expectFailure(projectArchivedChange({ before: closed.proposal.after, changes: wrong, validation }),
+      "historical continuation validates the actual original hash").code).toBe("STALE_INPUT");
+    expect(expectFailure(buildDiscussionInput({ ...input, decisions }), "selected history is outside current decision scope").code).toBe("SPEC_INVALID");
+    expect(expectFailure(buildDiscussionInput({ ...input, decisions: fixture.decisions }), "origin cannot expand current write scope").code).toBe("SPEC_INVALID");
     expect(JSON.stringify(fixture)).toBe(original);
   });
 
-  it("requires selected unhandled migration sources and permits a real complete source-bound retirement proposal", () => {
-    const fixture = migrationDiscussionFixture(), original = JSON.stringify(fixture), { input, sourceIds, currentDecisions, sourceDecisions, migration, before } = fixture;
-    const context = expectOk(buildDiscussionInput({ ...input, includeChunks: sourceIds, decisions: [...currentDecisions, ...sourceDecisions] }), "unhandled full migration source discussion");
-    expect(context.requiredDecisions).toEqual([...currentDecisions.map((item) => item.id), ...sourceIds].sort());
+  it("reads selected migration sources and retires them through the FSD migration protocol", () => {
+    const fixture = migrationDiscussionFixture(), original = JSON.stringify(fixture);
+    const { input, sourceIds, currentIds, currentDecisions, sourceModifications, migration, before } = fixture;
+    const discussion = { ...input, includeChunks: sourceIds, decisions: currentDecisions };
+    const context = expectOk(buildDiscussionInput(discussion), "complete migration sources with one current FSD change");
+    expect(context.requiredDecisions).toEqual([...currentIds, ...sourceIds].sort());
     const oldItems = context.items.filter((item) => item.view === "before" && item.source.file === fixture.oldFsd.document.file);
     for (const chunk of fixture.oldFsd.chunks) {
       const item = oldItems.find((candidate) => candidate.source.chunk === chunk.id || candidate.coveredChunks.some((source) => source.chunk === chunk.id));
       expect(item, chunk.id).toBeDefined();
       expect(item!.state).toBe("retiring");
       expect(item!.content).toContain(chunk.content);
+      expect([item!.source, ...item!.coveredChunks]).toContainEqual(chunk.source);
     }
-    const changes: Specs.ChangeSet = { decisions: [...currentDecisions, ...sourceDecisions], graph: emptyGraphDelta(), migration };
-    const proposal = expectOk(proposeSpecChange({ before, changes, validation: validationFor(input.current, "fsd", true, context.requiredDecisions) }), "actual complete migration source retirement");
+    const migrationEdge: Specs.Edge = { src: "[PRD]-discussion_old", dst: "[FSD]-discussion_old", rel: "derives" };
+    expect(context.beforeRelations).toContainEqual(migrationEdge);
+    expect(context.relations).not.toContainEqual(migrationEdge);
+    expect(expectFailure(buildDiscussionInput({ ...discussion, decisions: [...currentDecisions, ...sourceModifications] }),
+      "explicit selection does not allow historical body edits").code).toBe("SPEC_INVALID");
+
+    const changes: Specs.ChangeSet = { decisions: [], graph: emptyGraphDelta(), migration };
+    const validation = validationFor(input.current, "fsd", false, sourceIds);
+    const proposal = expectOk(proposeSpecChange({ before, changes, validation }), "source-only FSD migration retirement");
     expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
     expect(proposal.after.semantic.migration!.dispositions.chunks).toEqual(expect.arrayContaining(migration.chunks));
     expect(proposal.after.semantic.chunks.some((chunk) => sourceIds.includes(chunk.id))).toBe(false);
-    expect(expectFailure(proposeSpecChange({ before, changes: { ...changes, decisions: changes.decisions.filter((decision) => decision.id !== sourceIds[0]) },
-      validation: validationFor(input.current, "fsd", true, context.requiredDecisions) }), "missing selected migration source").code).toBe("MUTATION_CONFLICT");
-    const wrong = sourceDecisions.map((decision, index): Specs.Decision => index === 0 && decision.action !== "add"
-      ? { ...decision, before: { ...decision.before, documentSha256: ZERO_SHA256 } } : decision);
-    expect(expectFailure(buildDiscussionInput({ ...input, includeChunks: sourceIds, decisions: [...currentDecisions, ...wrong] }), "migration wrong immutable source").code).toBe("STALE_INPUT");
+    expect(proposal.history.batches.at(-1)?.changes.decisions).toEqual([]);
+    expect(expectFailure(proposeSpecChange({ before, changes,
+      validation: validationFor(input.current, "prd", true, sourceIds) }), "FSD retirement must stay in its own layer").code).toBe("MUTATION_CONFLICT");
+    expect(expectFailure(proposeSpecChange({ before, validation, changes: { ...changes, migration: {
+      ...migration, chunks: migration.chunks.slice(1),
+    } } }), "incomplete FSD retirement cannot close its layer").code).toBe("MIGRATION_INCOMPLETE");
+    const wrong = clone(changes);
+    wrong.migration!.chunks[0]!.before_hash = ZERO_SHA256;
+    expect(expectFailure(proposeSpecChange({ before, changes: wrong, validation }), "migration rejects the wrong immutable hash").code).toBe("STALE_INPUT");
     expect(JSON.stringify(fixture)).toBe(original);
   });
 
   it("keeps processed migration sources read-only by default and restores explicit cumulative source discussion without broadening it", () => {
-    const fixture = migrationDiscussionFixture(), { before, input, sourceIds, currentDecisions, sourceDecisions, migration } = fixture;
-    const complete = expectOk(buildDiscussionInput({ ...input, includeChunks: sourceIds }), "initial source requirements");
-    const processed = expectOk(proposeSpecChange({ before, changes: { decisions: [...currentDecisions, ...sourceDecisions], graph: emptyGraphDelta(), migration },
-      validation: validationFor(input.current, "fsd", true, complete.requiredDecisions) }), "real processed migration fixture").after;
+    const fixture = migrationDiscussionFixture();
+    const { before, input, sourceIds, currentIds, currentDecisions, sourceModifications, migration } = fixture;
+    const changes: Specs.ChangeSet = { decisions: [], graph: emptyGraphDelta(), migration };
+    const complete = expectOk(buildDiscussionInput({ ...input, includeChunks: sourceIds }), "initial source identities");
+    const first = expectOk(proposeSpecChange({ before, changes,
+      validation: validationFor(input.current, "fsd", false, sourceIds) }), "retire FSD sources independently of body edits");
+    expect(first.report.passed, JSON.stringify(first.report.issues)).toBe(true);
+    const processed = first.after;
     const original = JSON.stringify([fixture, processed]), processedInput = { ...input, current: processed.semantic };
     const ordinary = expectOk(buildDiscussionInput({ ...processedInput, decisions: currentDecisions }), "processed sources excluded by default");
-    expect(ordinary.requiredDecisions).toEqual(currentDecisions.map((item) => item.id).sort());
+    expect(ordinary.requiredDecisions).toEqual(currentIds);
     expect(ordinary.items.some((item) => item.source.file === fixture.oldFsd.document.file)).toBe(false);
-    expect(expectFailure(buildDiscussionInput({ ...processedInput, decisions: [...currentDecisions, ...sourceDecisions] }), "processed source requires explicit selection").code).toBe("SPEC_INVALID");
-    const explicit = expectOk(buildDiscussionInput({ ...processedInput, includeChunks: sourceIds, decisions: [...currentDecisions, ...sourceDecisions] }), "processed source explicitly discussed again");
+    const rejectedEdits = [...currentDecisions, ...sourceModifications];
+    expect(expectFailure(buildDiscussionInput({ ...processedInput, decisions: rejectedEdits }), "processed source is not a current edit").code).toBe("SPEC_INVALID");
+    const selectedInput = { ...processedInput, includeChunks: sourceIds };
+    const explicit = expectOk(buildDiscussionInput({ ...selectedInput, decisions: currentDecisions }), "processed sources explicitly read again");
     expect(explicit.requiredDecisions).toEqual(complete.requiredDecisions);
     for (const chunk of fixture.oldFsd.chunks) {
       const selected = explicit.items.find((item) => item.view === "before" && item.source.file === chunk.file &&
@@ -4058,15 +4219,14 @@ describe("unit_codegen_prepare | completed exit decision domains", () => {
       expect(selected, chunk.id).toBeDefined();
       expect(selected!.content).toContain(chunk.content);
       expect(selected!.state).toBe("retiring");
+      expect([selected!.source, ...selected!.coveredChunks]).toContainEqual(chunk.source);
     }
-    const repeated = expectOk(proposeSpecChange({ before: processed, changes: { decisions: [...currentDecisions, ...sourceDecisions], graph: emptyGraphDelta(), migration },
-      validation: validationFor(processed.semantic, "fsd", true, explicit.requiredDecisions) }), "actual cumulative processed source proposal");
+    expect(expectFailure(buildDiscussionInput({ ...selectedInput, decisions: rejectedEdits }), "explicit selection stays read-only").code).toBe("SPEC_INVALID");
+    const repeated = expectOk(proposeSpecChange({ before: processed, changes,
+      validation: validationFor(processed.semantic, "fsd", false, sourceIds) }), "same source-bound FSD dispositions remain cumulative");
     expect(repeated.report.passed, JSON.stringify(repeated.report.issues)).toBe(true);
-    expect(repeated.after.semantic.migration!.dispositions.chunks).toHaveLength(sourceIds.length);
+    expect(repeated.after.semantic.migration!.dispositions.chunks).toEqual(processed.semantic.migration!.dispositions.chunks);
     expect(repeated.after.semantic.retiring).toEqual(processed.semantic.retiring);
-    expect(expectFailure(proposeSpecChange({ before: processed,
-      changes: { decisions: [...currentDecisions, ...sourceDecisions.slice(1)], graph: emptyGraphDelta(), migration },
-      validation: validationFor(processed.semantic, "fsd", true, explicit.requiredDecisions) }), "explicit processed source cannot omit one decision").code).toBe("MUTATION_CONFLICT");
     expect(JSON.stringify([fixture, processed])).toBe(original);
   });
 });
@@ -4244,18 +4404,14 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
     const input = { before: before.snapshot, current: current.snapshot,
       scope: { kind: "tdd" as const, file: CONSUMER_TDD_FILE, parent: CONSUMER },
       request: "继续完整消费方设计，保留原需求、现行需求及提供方契约" };
-    const decisions = current.snapshot.chunks.filter((chunk) => chunk.file === CONSUMER_TDD_FILE)
-      .map((chunk): Specs.Decision => ({ id: chunk.id, action: "keep", before: chunkSourceRef(current.snapshot, chunk.id),
-        reason: "explicitly retain every current file chunk" }));
-    const modified = decisions.map((decision): Specs.Decision => decision.id === CONSUMER_TDD
-      ? { id: decision.id, action: "modify", before: chunkSourceRef(current.snapshot, decision.id),
-          content: `${current.snapshot.chunks.find((chunk) => chunk.id === decision.id)!.content}完整设计继续承接当前接口。\n`,
-          reason: "adjust the actual current complete file design" }
-      : decision);
+    const decisions = [
+      modifyFixtureChunk(current.snapshot, CONSUMER_TDD, "完整设计继续承接当前接口。"),
+      modifyFixtureChunk(current.snapshot, `${CONSUMER_TDD}:internal`, "内部收口使用新的公开参数。"),
+    ];
     const plain = expectOk(buildDiscussionInput(input), "independent discussion without decisions");
-    const retained = expectOk(buildDiscussionInput({ ...input, decisions }), "independent complete keep decisions");
-    const changed = expectOk(buildDiscussionInput({ ...input, decisions: modified }), "independent current design modification");
-    const original = JSON.stringify([before, current, decisions, modified]);
+    const single = expectOk(buildDiscussionInput({ ...input, decisions: decisions.slice(0, 1) }), "independent one-chunk change");
+    const changed = expectOk(buildDiscussionInput({ ...input, decisions }), "independent two-chunk change");
+    const original = JSON.stringify([before, current, decisions]);
 
     withCountedSources(input, (prepared) => {
       expect(prepared.input).toEqual(plain);
@@ -4284,17 +4440,17 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
       expect(prepared.input.beforeBindings.artifacts).toEqual(prepared.input.bindings.artifacts);
       expect(prepared.input.bindings.tests).toContainEqual(current.snapshot.testCoverage.find((coverage) => coverage.test === ROOT_TEST)!);
       expect(expectOk(prepared.withDecisions([]), "same complete empty-decision result")).toEqual(plain);
-      expect(expectOk(prepared.withDecisions(decisions), "reuse full keep decision result")).toEqual(retained);
-      expect(expectOk(prepared.withDecisions(modified), "reuse full modified decision result")).toEqual(changed);
-      expect(expectOk(prepared.withDecisions([...modified].reverse()), "canonical decision order after reuse")).toEqual(changed);
-      expect(changed.fingerprint).not.toBe(retained.fingerprint);
-      expect(retained.fingerprint).not.toBe(plain.fingerprint);
+      expect(expectOk(prepared.withDecisions(decisions.slice(0, 1)), "reuse the single actual modification")).toEqual(single);
+      expect(expectOk(prepared.withDecisions(decisions), "reuse full modified decision result")).toEqual(changed);
+      expect(expectOk(prepared.withDecisions([...decisions].reverse()), "canonical decision order after reuse")).toEqual(changed);
+      expect(changed.fingerprint).not.toBe(single.fingerprint);
+      expect(single.fingerprint).not.toBe(plain.fingerprint);
       expect(prepared.input).toEqual(plain);
     });
-    expect(JSON.stringify([before, current, decisions, modified])).toBe(original);
+    expect(JSON.stringify([before, current, decisions])).toBe(original);
   });
 
-  it("keeps immutable migration dependencies and same-ID current contracts separate while binding the selected old decision", () => {
+  it("keeps immutable migration dependencies and same-ID current contracts separate while binding an actual current edit", () => {
     const before = makeRichSnapshot(defaultProject(), { providerVariant: "old" });
     const active = makeRichSnapshot(defaultProject(), { providerVariant: "new", consumerEvolution: true });
     const old = migrationImpactDocuments(BASELINE, { sameActiveIds: true });
@@ -4313,22 +4469,26 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
     const input = { before: before.snapshot, current, includeChunks: [CONSUMER],
       scope: { kind: "tdd" as const, file: CONSUMER_TDD_FILE, parent: CONSUMER },
       request: "结合完整迁移旧依赖与同名当前接口继续设计消费方文件" };
-    const currentDecisions = current.chunks.filter((chunk) => chunk.file === CONSUMER_TDD_FILE)
-      .map((chunk): Specs.Decision => ({ id: chunk.id, action: "keep", before: chunkSourceRef(current, chunk.id), reason: "retain complete actual current target" }));
-    const selected: Specs.Decision = { id: CONSUMER, action: "delete", before: migrationSourceRef(current, CONSUMER), reason: "explicitly retire the selected immutable old consumer" };
-    const decisions = [...currentDecisions, selected];
+    const currentIds = current.chunks.filter((chunk) => chunk.file === CONSUMER_TDD_FILE).map((chunk) => chunk.id);
+    const currentDecision = modifyFixtureChunk(current, CONSUMER_TDD, "根据来源完善消费方设计。");
+    const oldConsumer = oldFsd.chunks.find((chunk) => chunk.id === CONSUMER)!;
+    const historicalEdit: Specs.Decision = { id: CONSUMER, action: "modify", before: migrationSourceRef(current, CONSUMER),
+      content: oldConsumer.content + "尝试通过旧来源写入。\n", reason: "attempt to edit an explicitly selected historical source" };
+    const decisions = [currentDecision];
     const plain = expectOk(buildDiscussionInput(input), "independent selected migration discussion");
-    const expected = expectOk(buildDiscussionInput({ ...input, decisions }), "independent selected migration decision result");
+    const expected = expectOk(buildDiscussionInput({ ...input, decisions }), "independent current edit with selected migration sources");
     const readOnlyRoot = oldFsd.chunks.find((chunk) => chunk.role === "root")!;
     const foreign: Specs.Decision = { id: readOnlyRoot.id, action: "delete", before: migrationSourceRef(current, readOnlyRoot.id), reason: "read-only ancestor was not selected for a decision" };
     const unselected = expectFailure(buildDiscussionInput({ ...input, decisions: [...decisions, foreign] }), "independent unselected old ancestor rejection");
     expect(unselected.code).toBe("SPEC_INVALID");
+    const crossFile = expectFailure(buildDiscussionInput({ ...input, decisions: [...decisions, historicalEdit] }), "selected old consumer is outside the current TDD");
+    expect(crossFile.code).toBe("SPEC_INVALID");
     const original = JSON.stringify([before, current, decisions]);
 
     withCountedSources(input, (prepared) => {
       expect(prepared.input).toEqual(plain);
       expect(prepared.input.migration).toEqual(current.migration);
-      expect(prepared.input.requiredDecisions).toEqual([...currentDecisions.map((decision) => decision.id), CONSUMER].sort());
+      expect(prepared.input.requiredDecisions).toEqual([...currentIds, CONSUMER].sort());
       const oldProvider = oldFsd.chunks.find((chunk) => chunk.id === PROVIDER)!;
       const historical = prepared.input.items.filter((item) => item.view === "before" && item.source.file === oldProvider.file && item.source.chunk === PROVIDER);
       expect(historical).toHaveLength(1);
@@ -4351,6 +4511,7 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
       expect(prepared.input.bindings.artifacts).toEqual([{ tdd: CONSUMER_TDD_FILE, owner: CONSUMER_TDD, target: "src/consumer.ts" }]);
       expect(expectOk(prepared.withDecisions(decisions), "reuse complete same-ID migration result")).toEqual(expected);
       expect(prepared.withDecisions([...decisions, foreign])).toEqual(unselected);
+      expect(prepared.withDecisions([...decisions, historicalEdit])).toEqual(crossFile);
       expect(expectOk(prepared.withDecisions(decisions), "valid selected result after rejected old ancestor")).toEqual(expected);
     });
     expect(JSON.stringify([before, current, decisions])).toBe(original);
@@ -4362,13 +4523,13 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
     const input = { before: isolated.before.semantic, current: closed.proposal.after.semantic,
       scope: { kind: "tdd" as const, file: source.origin.file, parent: CONT_A_PARENT, originId: source.origin.id },
       request: "父模块退出后完整讨论真实仍未决的原文件" };
-    const decisions = continuationDecision(closed.proposal.after, "delete").changes.decisions;
+    const historicalEdits = continuationDecision(closed.proposal.after, "modify").changes.decisions
+      .filter((decision) => decision.action === "modify");
     const plain = expectOk(buildDiscussionInput(input), "independent pending-origin discussion");
-    const expected = expectOk(buildDiscussionInput({ ...input, decisions }), "independent complete original file decisions");
-    const wrong = decisions.map((decision, index): Specs.Decision => index === 0 && decision.action !== "add"
-      ? { ...decision, before: { ...decision.before, documentSha256: ZERO_SHA256 } } : decision);
-    const rejected = expectFailure(buildDiscussionInput({ ...input, decisions: wrong }), "independent stale origin before hash");
-    expect(rejected.code).toBe("STALE_INPUT");
+    const expected = expectOk(buildDiscussionInput({ ...input, decisions: [] }), "complete original file with an empty current delta");
+    expect(expected).toEqual(plain);
+    const rejected = expectFailure(buildDiscussionInput({ ...input, decisions: historicalEdits }), "independent rejection of a historical body edit");
+    expect(rejected.code).toBe("SPEC_INVALID");
     const omitted = { ...input, scope: { kind: "tdd" as const, file: source.origin.file, parent: CONT_A_PARENT } };
     const missing = expectFailure(buildDiscussionInput(omitted), "independent missing origin selection");
     expect(missing.code).toBe("SOURCE_MISSING");
@@ -4394,9 +4555,9 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
         expect(prepared.input.items.find((item) => item.view === view && item.source.file === PRD_FILE && item.projection === "document")?.content)
           .toBe(snapshot.documents.find((document) => document.file === PRD_FILE)!.content);
       }
-      expect(expectOk(prepared.withDecisions(decisions), "reuse complete pending-origin decisions")).toEqual(expected);
-      expect(prepared.withDecisions(wrong)).toEqual(rejected);
-      expect(expectOk(prepared.withDecisions(decisions), "retain original valid result after stale decision")).toEqual(expected);
+      expect(expectOk(prepared.withDecisions([]), "reuse the complete pending-source discussion")).toEqual(expected);
+      expect(prepared.withDecisions(historicalEdits)).toEqual(rejected);
+      expect(expectOk(prepared.withDecisions([]), "retain complete original inputs after the disallowed edit")).toEqual(expected);
     });
     expect(JSON.stringify(fixture)).toBe(original);
   });
@@ -4405,13 +4566,19 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
     const before = makeRichSnapshot().snapshot;
     const current = makeRichSnapshot(defaultProject(), { consumerEvolution: true }).snapshot;
     const input = { before, current, scope: { kind: "tdd" as const, file: CONSUMER_TDD_FILE, parent: CONSUMER }, request: "严格保留当前文件的决定范围与真实旧哈希" };
-    const keep: Specs.Decision = { id: CONSUMER_TDD, action: "keep", before: chunkSourceRef(current, CONSUMER_TDD), reason: "retain actual current root" };
+    const modification = modifyFixtureChunk(current, CONSUMER_TDD, "补充当前根设计的完整接口约束。");
+    const unchanged = current.chunks.find((chunk) => chunk.id === CONSUMER_TDD)!;
     const rows: { name: string; decisions: Specs.Decision[]; code: string }[] = [
-      { name: "wrong before document hash", decisions: [{ ...keep, before: { ...keep.before, documentSha256: ZERO_SHA256 } }], code: "STALE_INPUT" },
-      { name: "wrong before chunk hash", decisions: [{ ...keep, before: { ...keep.before, range: { ...keep.before.range, sha256: ZERO_SHA256 } } }], code: "STALE_INPUT" },
-      { name: "version-start range instead of current", decisions: [{ ...keep, before: chunkSourceRef(before, CONSUMER_TDD) }], code: "STALE_INPUT" },
-      { name: "duplicate decision", decisions: [keep, clone(keep)], code: "SPEC_INVALID" },
-      { name: "foreign existing target", decisions: [{ id: SHARED_TDD, action: "delete", before: chunkSourceRef(current, SHARED_TDD), reason: "outside this file" }], code: "SPEC_INVALID" },
+      { name: "wrong before document hash", decisions: [{ ...modification, before: { ...modification.before, documentSha256: ZERO_SHA256 } }], code: "STALE_INPUT" },
+      { name: "wrong before chunk hash", decisions: [{ ...modification, before: { ...modification.before, range: { ...modification.before.range, sha256: ZERO_SHA256 } } }], code: "STALE_INPUT" },
+      { name: "version-start range instead of current", decisions: [{ ...modification, before: chunkSourceRef(before, CONSUMER_TDD) }], code: "STALE_INPUT" },
+      { name: "duplicate decision", decisions: [modification, clone(modification)], code: "SPEC_INVALID" },
+      { name: "foreign existing target", decisions: [modifyFixtureChunk(current, SHARED_TDD, "outside this file")], code: "SPEC_INVALID" },
+      { name: "same bytes as current", decisions: [{ ...modification, content: unchanged.content }], code: "SPEC_INVALID" },
+      ...(["keep", "delete"] as const).map((action) => ({ name: `unsupported current ${action}`,
+        decisions: [{ id: modification.id, action, before: modification.before, reason: "unsupported current action" }], code: "SPEC_INVALID" })),
+      { name: "add an existing chunk", decisions: [{ id: CONSUMER_TDD, action: "add", content: modification.content,
+        placement: { file: CONSUMER_TDD_FILE, after: null }, reason: "would replace an existing identity" }], code: "SPEC_INVALID" },
       { name: "foreign add placement", decisions: [{ id: "[TDD]-shared:v028_rule", action: "add", content: chunkRaw("[TDD]-shared:v028_rule", "Rule", "完整新增设计。\n"),
           placement: { file: SHARED_TDD_FILE, after: SHARED_TDD }, reason: "outside this file" }], code: "SPEC_INVALID" },
     ];
@@ -4421,12 +4588,12 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
       return rejected;
     });
     const plain = expectOk(buildDiscussionInput(input), "independent valid original context");
-    const valid = expectOk(buildDiscussionInput({ ...input, decisions: [keep] }), "independent valid current decision");
+    const valid = expectOk(buildDiscussionInput({ ...input, decisions: [modification] }), "independent valid current decision");
     const original = JSON.stringify([before, current, rows]);
     withCountedSources(input, (prepared) => {
       expect(prepared.input).toEqual(plain);
       rows.forEach((row, index) => expect(prepared.withDecisions(row.decisions), row.name).toEqual(expected[index]));
-      expect(expectOk(prepared.withDecisions([keep]), "valid current decision after all ordinary rejections")).toEqual(valid);
+      expect(expectOk(prepared.withDecisions([modification]), "valid current decision after all ordinary rejections")).toEqual(valid);
       expect(prepared.input).toEqual(plain);
     });
     const broken = clone(current);

@@ -614,9 +614,8 @@ function historicalDecisionIds(
 ): Set<Protocol.ChunkId> {
   const included = new Set(includeChunks);
   const disposed = new Set(current.migration?.dispositions.chunks.map((item) => item.source_id) ?? []);
-  // Immutable archive context does not create another writable source.
-  // Migration sources remain decidable until disposition, or when explicitly
-  // included for a new source-bound discussion of that cumulative decision.
+  // Expose immutable migration identities for their separate dispositions.
+  // A disposed source is selected again only when explicitly included.
   const historical = new Set((current.migration?.sourceChunks ?? [])
     .filter((chunk) => !disposed.has(chunk.id) || included.has(chunk.id))
     .map((chunk) => sourceKey(chunk.source)));
@@ -670,10 +669,6 @@ function matchesSourceRef(
     source.range.id === id;
 }
 
-function historicalDocuments(snapshot: Specs.Snapshot): Specs.DocumentSnapshot[] {
-  return snapshot.migration?.sourceDocuments ?? [];
-}
-
 interface DiscussionOrigin {
   origin: Specs.ContinuationOrigin;
   slice: Specs.RetiringSlice;
@@ -699,10 +694,9 @@ function discussionOrigin(
 }
 
 interface DiscussionDecisionSources {
-  activeIds: Set<Protocol.ChunkId>;
-  historicalIds: Set<Protocol.ChunkId>;
+  currentIds: Set<Protocol.ChunkId>;
+  activeContent: Map<Protocol.ChunkId, string>;
   currentRanges: DiscussionRanges;
-  historicalRanges: DiscussionRanges;
   required: Protocol.ChunkId[];
 }
 
@@ -713,20 +707,20 @@ function prepareDiscussionDecisionSources(
   includeChunks: readonly Protocol.ChunkId[],
   origin: DiscussionOrigin | null,
 ): DiscussionDecisionSources {
-  const activeIds = new Set(current.chunks
-    .filter((chunk) => chunk.file === file)
-    .map((chunk) => chunk.id));
+  const currentIds = new Set<Protocol.ChunkId>();
+  const activeContent = new Map<Protocol.ChunkId, string>();
+  for (const chunk of current.chunks) {
+    currentIds.add(chunk.id);
+    if (chunk.file === file) activeContent.set(chunk.id, chunk.content);
+  }
+  const activeIds = new Set(activeContent.keys());
   const historicalIds = origin === null
     ? historicalDecisionIds(current, bundle, includeChunks)
     : new Set(origin.slice.chunks.filter((chunk) => chunk.file === origin.origin.file).map((chunk) => chunk.id));
   return {
-    activeIds,
-    historicalIds,
+    currentIds,
+    activeContent,
     currentRanges: discussionRanges(current.documents, activeIds),
-    historicalRanges: discussionRanges(
-      origin === null ? historicalDocuments(current) : origin.slice.documents,
-      historicalIds,
-    ),
     required: uniqueSorted(origin === null ? [...activeIds, ...historicalIds] : historicalIds),
   };
 }
@@ -737,27 +731,34 @@ function validateDiscussionDecisions(
   sources: DiscussionDecisionSources,
 ): Protocol.Result<null> {
   const seen = new Set<Protocol.ChunkId>();
-  const { activeIds, historicalIds } = sources;
+  const { activeContent, currentIds, currentRanges } = sources;
   for (const decision of decisions) {
     if (seen.has(decision.id)) {
       return failure("SPEC_INVALID", `Chunk ${decision.id} has more than one discussion decision`);
     }
     seen.add(decision.id);
+    if ((decision.action === "add" || decision.action === "modify") &&
+        decision.placement !== undefined && decision.placement.file !== scope.file) {
+      return failure("SPEC_INVALID", `Decision ${decision.id} is outside discussion target ${scope.file}`);
+    }
     if (decision.action === "add") {
-      if (decision.placement.file !== scope.file) {
-        return failure("SPEC_INVALID", `Decision ${decision.id} is outside discussion target ${scope.file}`);
+      if (currentIds.has(decision.id)) {
+        return failure("SPEC_INVALID", `Added chunk ${decision.id} already exists in the current specification`);
       }
       continue;
     }
-    if (!activeIds.has(decision.id) && !historicalIds.has(decision.id)) {
-      return failure("SPEC_INVALID", `Decision ${decision.id} is outside the current target and selected historical sources`);
+    if (decision.action !== "modify") {
+      return failure("SPEC_INVALID", `Current discussion decisions only accept add or modify: ${decision.id}`);
     }
-    const matchesCurrent = activeIds.has(decision.id) &&
-      matchesSourceRef(decision.before, decision.id, sources.currentRanges);
-    const matchesHistorical = historicalIds.has(decision.id) &&
-      matchesSourceRef(decision.before, decision.id, sources.historicalRanges);
-    if (!matchesCurrent && !matchesHistorical) {
-      return failure("STALE_INPUT", `Decision ${decision.id} is not bound to the current target or selected historical source`);
+    const currentContent = activeContent.get(decision.id);
+    if (currentContent === undefined) {
+      return failure("SPEC_INVALID", `Decision ${decision.id} is outside discussion target ${scope.file}`);
+    }
+    if (!matchesSourceRef(decision.before, decision.id, currentRanges)) {
+      return failure("STALE_INPUT", `Decision ${decision.id} is not bound to the current target`);
+    }
+    if (decision.content === currentContent) {
+      return failure("SPEC_INVALID", `Modified chunk ${decision.id} must change its current content`);
     }
   }
   return success(null);

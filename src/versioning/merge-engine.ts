@@ -34,7 +34,6 @@ import {
 import type { Specs } from "../doc-model/schemas.js";
 import { proposeConfirmedPromotion } from "../specgraph/model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
-import type { Outcome as AcceptanceOutcome } from "../evidence/acceptance.js";
 import * as RepositoryHistory from "../init/repository-history.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import * as Registry from "../evidence/registry.js";
@@ -80,16 +79,6 @@ function exactMergeRecord(value: unknown, keys: readonly string[]): boolean {
       Object.prototype.toString.call(value) !== "[object Object]") return false;
   return keys.every((key) => Object.hasOwn(value, key)) &&
     Object.keys(value).every((key) => keys.includes(key));
-}
-
-function mergeCanonical(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(mergeCanonical).join(",") + "]";
-  if (value !== null && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return "{" + Object.keys(record).sort().map((key) =>
-      JSON.stringify(key) + ":" + mergeCanonical(record[key])).join(",") + "}";
-  }
-  return JSON.stringify(value) ?? "null";
 }
 
 function mergeHash(value: string | Uint8Array): string {
@@ -231,11 +220,10 @@ async function restoreMergeFiles(project: Protocol.ProjectContext, saved: MergeF
 /** Select normal version sources and evidence, never unrelated directory contents. */
 async function collectMergeSourcePaths(input: {
   project: Protocol.ProjectContext; version: string;
-  evaluation: { baseline: Specs.MutationSnapshot; snapshot: Specs.MutationSnapshot; acceptance: AcceptanceOutcome };
+  working: Specs.MutationSnapshot;
   changes: Foundation.Write[];
 }): Protocol.AsyncResult<string[]> {
   const paths = new Set<string>();
-  const acceptanceLogOwners = new Map<string, string>();
   const add = (relative: string): Protocol.Result<null> => {
     const normalized = normalizePath({ scope: { root: input.project.cwd }, path: relative });
     if (!normalized.ok) return normalized;
@@ -245,7 +233,11 @@ async function collectMergeSourcePaths(input: {
     paths.add(relative);
     return mergeSuccess(null);
   };
-  for (const entry of [...input.evaluation.baseline.storage.entries, ...input.evaluation.snapshot.storage.entries]) {
+  // The promotion write set records the actual baseline changes. Keep the
+  // version's own specification storage for historical reads of this version.
+  for (const entry of input.working.storage.entries) {
+    if (entry.state !== "loaded" || entry.key.role === "auxiliary" ||
+        entry.key.version?.kind !== "version" || entry.key.version.id !== input.version) continue;
     const selected = add(entry.path); if (!selected.ok) return selected;
   }
   for (const change of input.changes) { const selected = add(change.path); if (!selected.ok) return selected; }
@@ -254,39 +246,12 @@ async function collectMergeSourcePaths(input: {
   const layerSources = await listLayerSourcePaths({ project: input.project, version: input.version });
   if (!layerSources.ok) return layerSources;
   for (const relative of layerSources.data) { const selected = add(relative); if (!selected.ok) return selected; }
+  // Preserve structured records by version and ledger identity.
   for (const kind of ["review", "generation", "acceptance"] as const) {
     const ledger = await Registry.readRecords({ project: input.project, version: input.version, kind });
     if (!ledger.ok) return ledger;
     const indexPath = "project-docs/.meta/evidence/" + input.version + "/" + kind + "/index.json";
     if (ledger.data.index.path !== indexPath) return mergeFailure("SOURCE_INVALID", "evidence index belongs to another owner");
-    if (kind === "acceptance") {
-      const selected = new Map(input.evaluation.acceptance.evidence.map((entry) => [entry.id, entry]));
-      const active = new Set(ledger.data.activeIds);
-      for (const record of ledger.data.records) {
-        const decoded = decodeRecord({ format: "json", bytes: record.payload });
-        if (!decoded.ok) return decoded;
-        const payload = decoded.data.value;
-        if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
-          return mergeFailure("SOURCE_INVALID", "acceptance record has no result or reference payload");
-        }
-        if (payload.schema === "ait-acceptance-result/1") {
-          if (selected.has(record.id)) acceptanceLogOwners.set(record.id, input.version);
-          continue;
-        }
-        if (payload.schema !== "acceptance-reference/1" || !active.has(record.id)) continue;
-        const original = payload.original;
-        if (original === null || typeof original !== "object" || Array.isArray(original) ||
-            typeof original.version !== "string" || !MERGE_VERSION.test(original.version) ||
-            typeof original.recordId !== "string") {
-          return mergeFailure("SOURCE_INVALID", "acceptance reference has no original log owner");
-        }
-        const evidence = selected.get(original.recordId);
-        if (evidence !== undefined && evidence.runId === payload.runId && evidence.target === payload.target &&
-            evidence.sourceFingerprint === payload.sourceFingerprint) {
-          acceptanceLogOwners.set(evidence.id, original.version);
-        }
-      }
-    }
     if (ledger.data.index.before.state === "absent") continue;
     const index = add(indexPath); if (!index.ok) return index;
     for (const [group, records] of [["records", ledger.data.records], ["invalidations", ledger.data.invalidations]] as const) {
@@ -295,27 +260,6 @@ async function collectMergeSourcePaths(input: {
         if (!selected.ok) return selected;
       }
     }
-  }
-  for (const evidence of input.evaluation.acceptance.evidence) {
-    if (evidence.logRef === null) continue;
-    if (!path.isAbsolute(evidence.logRef) || evidence.logRef.includes("\0")) {
-      return mergeFailure("INVALID_PATH", "acceptance log must have an absolute owner-provided path");
-    }
-    const relative = path.relative(input.project.cwd, evidence.logRef).replace(/\\/g, "/");
-    const normalized = normalizePath({ scope: { root: input.project.cwd }, path: relative });
-    if (!normalized.ok) return normalized;
-    const owner = acceptanceLogOwners.get(evidence.id);
-    if (owner === undefined || normalized.data.relative !== relative ||
-        !relative.startsWith("project-docs/.meta/acceptance/" + owner + "/logs/")) {
-      return mergeFailure("SOURCE_INVALID", "acceptance log is outside its selected version");
-    }
-    // readFinalConfirmation already validated the original log; it stays in its owning version.
-    if (owner !== input.version) continue;
-    const log = await readBytes({ scope: { root: input.project.cwd }, path: relative });
-    if (!log.ok) return log;
-    if (log.data.state === "unreadable") return mergeFailure("READ_FAILED", log.data.issue.message, { issues: [log.data.issue] });
-    if (log.data.state === "absent") return mergeFailure("SOURCE_MISSING", "required acceptance log is missing: " + relative);
-    const selected = add(relative); if (!selected.ok) return selected;
   }
   const originals = await readVersionArtifacts({ project: input.project, version: input.version });
   if (!originals.ok) return originals;
@@ -377,11 +321,10 @@ export async function mergeVersion(input: {
     if (baseline.data.revision !== confirmed.data.request.source.baselineRevision ||
         snapshot.data.revision !== confirmed.data.request.source.mutationRevision)
       return mergeFailure("CONFIRMATION_STALE", "merge requires the confirmed version and its original baseline");
-    const evaluation = { baseline: baseline.data, snapshot: snapshot.data, acceptance: confirmed.data.result.acceptance };
     const code = verifyMergeCodeBinding(project, confirmed.data.result.binding.hostCommit);
     if (!code.ok) return code;
     const proposal = proposeConfirmedPromotion({
-      baseline: evaluation.baseline, working: evaluation.snapshot,
+      baseline: baseline.data, working: snapshot.data,
       confirmed: confirmed.data.confirmation,
     });
     if (!proposal.ok) return proposal;
@@ -400,7 +343,7 @@ export async function mergeVersion(input: {
         mergePathIdentity(proposal.data.writes.scope.root) !== mergePathIdentity(project.cwd)) {
       return mergeFailure("MUTATION_CONFLICT", "merge participants duplicate paths or use another project");
     }
-    const sources = await collectMergeSourcePaths({ project, version, evaluation, changes });
+    const sources = await collectMergeSourcePaths({ project, version, working: snapshot.data, changes });
     if (!sources.ok) return sources;
     const originals = await captureMergeFiles(project, changes.map((change) => change.path));
     if (!originals.ok) return originals;

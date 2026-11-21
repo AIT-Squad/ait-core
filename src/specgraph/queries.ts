@@ -128,6 +128,9 @@ interface ScopedSeed {
   automatic?: true;
 }
 
+type MigrationSnapshot = NonNullable<Specs.Snapshot["migration"]>;
+type MigrationDisposition = NonNullable<Specs.ChangeSet["migration"]>["chunks"][number];
+
 interface MigrationBridge {
   source: Protocol.ChunkId;
   target: Protocol.ChunkId;
@@ -1338,11 +1341,69 @@ function validateDecisions(
   return success(resolutions);
 }
 
+function migrationSourceRefs(migration: MigrationSnapshot) {
+  const sources = new Map<Protocol.ChunkId, Specs.ChunkSourceRef & { version: Protocol.VersionRef }>();
+  for (const document of migration.sourceDocuments) {
+    for (const range of document.chunks) {
+      sources.set(range.id, {
+        file: document.file,
+        documentSha256: document.sha256,
+        range,
+        version: document.version,
+      });
+    }
+  }
+  return sources;
+}
+
+function resolveMigrationDispositions(
+  before: Specs.Snapshot,
+  after: Specs.Snapshot,
+  changes: Specs.ChangeSet,
+): Protocol.Result<MigrationDisposition[]> {
+  const dispositions = changes.migration?.chunks ?? [];
+  if (dispositions.length === 0) return success(dispositions);
+  if (before.migration === undefined) {
+    return issueFailure("SOURCE_MISSING", "The before snapshot has no immutable migration source.", {
+      field: "input.before.migration",
+    });
+  }
+
+  // Snapshot validation already ties each unique range to its original chunk,
+  // file, version and actual UTF-8 bytes. Compare those validated identities.
+  const previousSources = migrationSourceRefs(before.migration);
+  const currentSources = after.migration === undefined ? undefined : migrationSourceRefs(after.migration);
+  for (const { source_id: id, before_hash: beforeHash } of dispositions) {
+    const previous = previousSources.get(id);
+    if (previous === undefined) {
+      return issueFailure("SOURCE_MISSING", `Migration source ${id} is absent from the immutable before snapshot.`, {
+        field: "input.before.migration.sourceChunks",
+        chunk: id,
+      });
+    }
+    if (previous.range.sha256 !== beforeHash) {
+      return issueFailure("STALE_INPUT", `Migration source ${id} does not match before_hash.`, {
+        field: "input.changes.migration.chunks.before_hash",
+        chunk: id,
+      });
+    }
+    const current = currentSources?.get(id);
+    if (current === undefined || strictCanonical(current) !== strictCanonical(previous)) {
+      return issueFailure("STALE_INPUT", `Immutable migration source ${id} changed or disappeared.`, {
+        field: "input.after.migration",
+        chunk: id,
+      });
+    }
+  }
+  return success(dispositions);
+}
+
 function querySeeds(
   before: Specs.Snapshot,
   after: Specs.Snapshot,
   changes: Specs.ChangeSet,
   decisions: readonly DecisionResolution[],
+  migrationDispositions: readonly MigrationDisposition[],
 ): Protocol.Result<ScopedSeed[]> {
   const seeds = new Map<Protocol.ChunkId, Set<ScopeName>>();
   const add = (id: Protocol.ChunkId, scope: ScopeName): void => {
@@ -1368,7 +1429,8 @@ function querySeeds(
       add(decision.id, "current-active");
     }
   }
-  for (const disposition of changes.migration?.chunks ?? []) {
+  for (const disposition of migrationDispositions) {
+    add(disposition.source_id, "before-migration");
     for (const target of disposition.target_ids) {
       if (afterIds.has(target)) add(target, "current-active");
     }
@@ -1481,16 +1543,12 @@ function querySeeds(
 
 function queryMigrationBridges(
   after: Specs.Snapshot,
-  changes: Specs.ChangeSet,
-  decisions: readonly DecisionResolution[],
+  migrationDispositions: readonly MigrationDisposition[],
 ): MigrationBridge[] {
-  const migrationSources = new Set(
-    decisions.filter((decision) => decision.migration).map((decision) => decision.id),
-  );
   const active = new Set(after.chunks.map((chunk) => chunk.id));
   const bridges = new Map<string, MigrationBridge>();
-  for (const disposition of changes.migration?.chunks ?? []) {
-    if (disposition.action !== "replace" || !migrationSources.has(disposition.source_id)) continue;
+  for (const disposition of migrationDispositions) {
+    if (disposition.action !== "replace") continue;
     for (const target of disposition.target_ids) {
       if (!active.has(target)) continue;
       const bridge = { source: disposition.source_id, target };
@@ -1646,10 +1704,12 @@ export function queryImpact(input: QueryImpactInput): Protocol.Result<Impact> {
   if (!transition.ok) return transition;
   const decisions = validateDecisions(before.data, after.data, changes.data, selectedOrigin);
   if (!decisions.ok) return decisions;
-  const seeds = querySeeds(before.data, after.data, changes.data, decisions.data);
+  const migrationDispositions = resolveMigrationDispositions(before.data, after.data, changes.data);
+  if (!migrationDispositions.ok) return migrationDispositions;
+  const seeds = querySeeds(before.data, after.data, changes.data, decisions.data, migrationDispositions.data);
   if (!seeds.ok) return seeds;
   if (continuation) seeds.data = mergeSeeds(seeds.data, automaticOriginSeeds(before.data, after.data, domains.data));
-  const migrationBridges = queryMigrationBridges(after.data, changes.data, decisions.data);
+  const migrationBridges = queryMigrationBridges(after.data, migrationDispositions.data);
   const oldEdges = new Set(before.data.edges.map(edgeKey)), newEdges = new Set(after.data.edges.map(edgeKey));
   if (continuation) {
     for (const edge of changes.data.graph.remove) if (!oldEdges.has(edgeKey(edge)) || newEdges.has(edgeKey(edge))) {
@@ -1697,7 +1757,8 @@ export function queryImpact(input: QueryImpactInput): Protocol.Result<Impact> {
     origins: [...item.origins].sort(compareText),
     reasons: [...(reasonsByChunk.get(item.chunk) ?? [])].sort(compareText),
   }));
-  const includeMigrationEdges = decisions.data.some((decision) => decision.migration);
+  const includeMigrationEdges = migrationDispositions.data.length > 0
+    || decisions.data.some((decision) => decision.migration);
   const beforeEdgeResult = canonicalEdges([
     ...before.data.edges,
     ...(includeMigrationEdges ? before.data.migration?.sourceEdges ?? [] : []),

@@ -36,6 +36,7 @@ const isolatedEnvironmentKeys = [
 
 let previousEnvironment = new Map<string, string | undefined>();
 let isolatedGitRoot = "";
+let windowsTimeoutAliasPidFile: string | undefined;
 
 function makeTemporaryDirectory(): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), TEMPORARY_PREFIX));
@@ -168,6 +169,36 @@ async function waitForPathOrTimeout(target: string, timeoutMs: number): Promise<
   }
 }
 
+async function waitForWindowsTimeoutAliasExit(pidFile: string): Promise<void> {
+  const deadline = performance.now() + 5_000;
+  let pid: number | undefined;
+  while (performance.now() < deadline) {
+    if (pid === undefined) {
+      try {
+        const record = fs.readFileSync(pidFile, "utf8");
+        if (record.endsWith("\n")) pid = Number(record);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) {
+        throw new Error("Invalid timeout alias PID in " + pidFile);
+      }
+    }
+    if (pid !== undefined) {
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+        throw error;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(pid === undefined
+    ? "Timed out waiting for the Windows timeout alias to write its PID to " + pidFile
+    : "Timed out waiting for Windows timeout alias process " + pid + " to exit (" + pidFile + ")");
+}
+
 function executeUnknown(value: unknown): ReturnType<typeof executeGit> {
   return (executeGit as unknown as (input: unknown) => ReturnType<typeof executeGit>)(value);
 }
@@ -198,7 +229,7 @@ beforeEach(() => {
   delete process.env.GIT_TEMPLATE_DIR;
 });
 
-afterEach(() => {
+afterEach(async () => {
   for (const [key, value] of previousEnvironment) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -206,7 +237,11 @@ afterEach(() => {
   previousEnvironment.clear();
   isolatedGitRoot = "";
 
-  for (const directory of temporaryDirectories.splice(0)) {
+  const pidFile = windowsTimeoutAliasPidFile;
+  windowsTimeoutAliasPidFile = undefined;
+  const directories = temporaryDirectories.splice(0);
+  if (pidFile !== undefined) await waitForWindowsTimeoutAliasExit(pidFile);
+  for (const directory of directories) {
     if (!isOwnedTemporaryDirectory(directory)) {
       throw new Error("Refusing to clean an unowned test directory: " + directory);
     }
@@ -607,21 +642,28 @@ describe("unit_git_worker", () => {
 
   it("classifies an actual delayed Git alias as a timeout", async () => {
     const repository = makeRepository();
-    const completed = path.join(repository, "delay-completed.marker");
+    const windows = process.platform === "win32";
+    const marker = path.join(repository, windows ? "delay.pid" : "delay-completed.marker");
     writeGitAlias(
       repository,
       "delay",
       [
         "import fs from 'node:fs';",
+        "const marker = " + JSON.stringify(marker) + ";",
+        "if (process.platform === 'win32') {",
+        "  fs.writeFileSync(marker, String(process.pid) + '\\n', 'utf8');",
+        "}",
         "setTimeout(() => {",
-        "  fs.writeFileSync(" + JSON.stringify(completed) + ", 'completed\\n', 'utf8');",
+        "  if (process.platform !== 'win32') fs.writeFileSync(marker, 'completed\\n', 'utf8');",
         "  process.exit(0);",
-        "}, 300);",
+        "}, process.platform === 'win32' ? 2_000 : 300);",
       ].join("\n"),
     );
 
-    const child = spawnExecuteGit(repository, "delay", 40);
-    await waitForPathOrTimeout(completed, 2_000);
+    if (windows) windowsTimeoutAliasPidFile = marker;
+    // Give Git for Windows time to launch the alias before the deliberate idle period.
+    const child = spawnExecuteGit(repository, "delay", windows ? 1_000 : 40);
+    if (!windows) await waitForPathOrTimeout(marker, 2_000);
 
     expect(child.error).toBeUndefined();
     expect(child.status, child.stderr).toBe(0);

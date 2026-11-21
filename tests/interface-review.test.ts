@@ -48,7 +48,7 @@ import { commitWriteSet } from "../src/foundation/io.js";
 import type { WriteSet } from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
-import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
+import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer, type Applied } from "../src/new-model/model-manager.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot, readVersionIdentity } from "../src/specgraph/snapshot.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
@@ -975,11 +975,11 @@ async function applyReviewLifecycle(
   layer: Protocol.Layer,
   scope: Parameters<typeof reviewLayer>[0]["scope"],
   changes: Specs.ChangeSet,
-): Promise<void> {
+): Promise<Applied> {
   const discussion = expectOk(await reviewLayer({
     project, layer, scope, request: LIFECYCLE_REQUEST,
   }), `${layer} continuity discussion`);
-  expectOk(await applyLayerDecision({
+  return expectOk(await applyLayerDecision({
     project, layer, request: LIFECYCLE_REQUEST, contextToken: discussion.contextToken, changes,
   }), `${layer} continuity decision`);
 }
@@ -1010,23 +1010,6 @@ function reviewDocumentBirth(snapshot: Specs.Snapshot, file: Protocol.SpecFile):
       reason: "建立完整接口审阅夹具的真实规格。",
     })), graph,
   };
-}
-
-async function keepReviewDocument(
-  project: Protocol.ProjectContext,
-  file: Protocol.SpecFile,
-  scope: Parameters<typeof reviewLayer>[0]["scope"],
-  version = VERSION_ID,
-): Promise<void> {
-  const snapshot = await reviewSemantic(project, version);
-  const document = snapshot.documents.find((entry) => entry.file === file)!;
-  await applyReviewLifecycle(project, file.startsWith("prd/") ? "prd" : file.startsWith("fsd/") ? "fsd" : "tdd", scope, {
-    decisions: document.chunks.map((range) => ({
-      id: range.id, action: "keep",
-      before: { file, documentSha256: document.sha256, range: clone(range) },
-      reason: "完整复核当前来源并明确保留正文、关系和测试义务。",
-    })), graph: emptyReviewGraph(),
-  });
 }
 
 function reviewTddBirth(test: boolean): Specs.ChangeSet {
@@ -1153,7 +1136,13 @@ async function mergeReviewBaseline(fixture: RegistryFixture): Promise<void> {
   const project = fixture.project;
   await applyReviewLifecycle(project, "tdd", { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST }, reviewTddBirth(true));
   await applyReviewLifecycle(project, "tdd", { kind: "tdd", file: LIFECYCLE_IMPL_FILE, parent: CONSUMER }, reviewTddBirth(false));
-  await keepReviewDocument(project, DOWNSTREAM_TEST_TDD_FILE, { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST });
+  const before = await reviewSemantic(project);
+  const unchanged = await applyReviewLifecycle(
+    project, "tdd", { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST },
+    { decisions: [], graph: emptyReviewGraph() },
+  );
+  expect(unchanged).toMatchObject({ changed: [], retained: [] });
+  expect(await reviewSemantic(project)).toEqual(before);
   expectOk(await confirmLayer({ project, layer: "tdd" }), "confirm actual review TDD");
   const implementation = "exports.publicCall = async (input) => { if (!input || typeof input.value !== 'string') return { ok: false, code: 'INVALID_INPUT' }; return { ok: true, value: input.value }; };\nexports.consumerCall = async (input) => { const result = await exports.publicCall(input); if (!result.ok) throw new TypeError(result.code); return result.value; };\n";
   const testProgram = [
@@ -2577,6 +2566,60 @@ describe("module_review_interface_review_tests", () => {
         .toEqual(invalidated);
       expect(expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID }), "qualification did not resurrect later ordinary reads").records)
         .toEqual([]);
+    });
+  });
+
+  it("requires a fresh review after a sparse provider contract change", async () => {
+    await withReviewLifecycle(async ({ project }) => {
+      const before = await reviewSemantic(project);
+      const context = buildContext(before);
+      const priorSubmission = makeSubmission(context);
+      const ledger = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read review before provider change");
+      expect(ledger.activeIds).toHaveLength(1);
+      expectOk(await reopenLayer({ project, layer: "fsd" }), "reopen actual FSD for a provider change");
+      const document = before.documents.find((entry) => entry.file === FSD_FILE)!;
+      const provider = before.chunks.find((entry) => entry.id === PROVIDER)!;
+      const range = document.chunks.find((entry) => entry.id === PROVIDER)!;
+      const content = provider.content.replace(
+        "export interface ProviderInput { value: string }",
+        'export interface ProviderInput { value: string; mode?: "safe" }',
+      );
+      expect(content).not.toBe(provider.content);
+      const graph = emptyReviewGraph();
+      graph.interfaceExports.set = before.interfaceExports.map(({ contractSha256: _hash, ...entry }) => entry);
+      const applied = await applyReviewLifecycle(project, "fsd", { kind: "fsd", file: FSD_FILE, parent: PRD_ROOT }, {
+        decisions: [{
+          id: PROVIDER, action: "modify", before: { file: FSD_FILE, documentSha256: document.sha256, range },
+          content, reason: "Add the optional safe mode to the provider input contract.",
+        }],
+        graph,
+      });
+      expect(applied).toMatchObject({ changed: [PROVIDER], retained: [] });
+      const after = await reviewSemantic(project);
+      expect(after.chunks.find((chunk) => chunk.id === PROVIDER)?.content).toBe(content);
+      expect(after.chunks.find((chunk) => chunk.id === CONSUMER)?.content)
+        .toBe(before.chunks.find((chunk) => chunk.id === CONSUMER)?.content);
+      expect(after.edges).toEqual(before.edges);
+      expect(after.dependencyUses).toEqual(before.dependencyUses);
+      const current = buildContext(after);
+      expect(current.targets.find((target) => target.target_chunk === CONSUMER)?.source_fingerprint)
+        .not.toBe(context.targets.find((target) => target.target_chunk === CONSUMER)?.source_fingerprint);
+      const rejected = expectFailure(await confirmLayer({ project, layer: "fsd", review: priorSubmission }), "INTERFACE_REVIEW_STALE");
+      expect(rejected.details?.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "INTERFACE_REVIEW_STALE", severity: "block" }),
+      ]));
+      const rejectedLedger = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read ledger after rejected stale submission");
+      expect(rejectedLedger.records).toEqual(ledger.records);
+      expect(rejectedLedger.activeIds).toEqual([]);
+      const submission = makeSubmission(current);
+      const confirmation = expectOk(await confirmLayer({ project, layer: "fsd", review: submission }), "confirm changed FSD against the refreshed review");
+      expect(confirmation).toMatchObject({ phase: "fsd-confirm", interfaceReview: {
+        state: "valid", required_targets: [CONSUMER, PROVIDER], valid_targets: [CONSUMER, PROVIDER], issues: [],
+      } });
+      const accepted = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read refreshed review ledger");
+      expect(accepted.activeIds).toEqual([submission.mutationId]);
+      expect(accepted.records).toHaveLength(2);
+      expect(accepted.records.find((record) => record.id === ledger.activeIds[0])).toEqual(ledger.records[0]);
     });
   });
 

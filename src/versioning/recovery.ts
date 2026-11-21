@@ -4,10 +4,12 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-  ChangeRecordSchema, SpecEvolutionVersionMetaSchema, VersionMetaSchema,
+  ChangeRecordSchema, SpecEvolutionVersionMetaSchema, SpecGraphSchema, SpecsArtifactBindingSchema,
+  SpecsNodeFactSchema, VersionMetaSchema,
   hashHistory, hashMutation, hashSnapshot, materializeSpecStorage,
   type ArtifactOriginals, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
+import { parseSpecDocument } from "../doc-model/chunk-parser.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { decodeRecord, dumpModel } from "../foundation/yaml.js";
@@ -22,12 +24,14 @@ import {
   type PreparedArtifactRestore,
 } from "../orchestration/generation-receipts.js";
 import type * as Protocol from "../protocol/types.js";
+import { extractTargetFile } from "../specgraph/graph-model.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import { runGitSync } from "../git/runner.js";
+import { verifyConfirmedTdd } from "./generation.js";
 import {
-  listLayerSourcePaths, readLayerOrigin as readLayerLifecycleState, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
+  listLayerSourcePaths, readLayerOrigin, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
   type VersionState,
 } from "./version-manager.js";
 
@@ -111,6 +115,7 @@ function pathIdentity(value: string): string {
   const absolute = path.resolve(value);
   return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
+function relativeIdentity(file: string): string { return process.platform === "win32" ? file.toLowerCase() : file; }
 function compare(left: string, right: string): number { return left < right ? -1 : left > right ? 1 : 0; }
 function uniqueSorted(values: readonly string[]): string[] { return [...new Set(values)].sort(compare); }
 function uniqueInOrder(values: readonly string[]): string[] { return [...new Set(values)]; }
@@ -400,14 +405,17 @@ function affectedScopeIds(
   return uniqueSorted([...tests]);
 }
 
-function verifyConfirmedRestoreTdd(snapshot: Specs.Snapshot, state: VersionState, tdd: string): Protocol.Result<null> {
-  const chunks = snapshot.chunks.filter((chunk) => chunk.file === tdd);
-  if (chunks.length === 0) {
+async function verifyConfirmedRestoreTdd(
+  mutation: Specs.MutationSnapshot, state: VersionState, tdd: Protocol.SpecFile,
+): Protocol.AsyncResult<null> {
+  const snapshot = mutation.semantic;
+  if (!snapshot.chunks.some((chunk) => chunk.file === tdd)) {
     const retiring = resolveRetiringBeforeSnapshot({ snapshot, tdd });
     return retiring.ok ? success(null) : retiring;
   }
-  return chunks.every((chunk) => state.chunkStates.some((entry) => entry.id === chunk.id && entry.state === "committed"))
-    ? success(null) : failure("PHASE_NOT_OPEN", `TDD is not fully confirmed: ${tdd}`, { file: tdd });
+  const confirmed = await verifyConfirmedTdd(mutation, state, tdd);
+  if (confirmed.ok || confirmed.code !== "TDD_NOT_CONFIRMED") return confirmed;
+  return failure("PHASE_NOT_OPEN", `TDD is not fully confirmed: ${tdd}`, { file: tdd });
 }
 
 async function artifactPhaseWrite(input: {
@@ -453,8 +461,15 @@ async function ledgerCleanupPaths(project: Protocol.ProjectContext, version: str
           !(evidence.logRef === null || typeof evidence.logRef === "string"))
         return failure("SOURCE_INVALID", "Acceptance record has no readable owned log reference", { file: `${base}/records/${sha256(record.id)}.json` });
       if (evidence.logRef === null) continue;
-      if (!path.isAbsolute(evidence.logRef)) return failure("SOURCE_INVALID", "Acceptance log must have an absolute owned path");
-      const relative = path.relative(project.cwd, evidence.logRef).replace(/\\/g, "/");
+      const logRef = evidence.logRef;
+      const windowsLog = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(logRef);
+      const recordedPaths = windowsLog ? path.win32 : path.posix;
+      if (!recordedPaths.isAbsolute(logRef) || logRef.includes("\0"))
+        return failure("SOURCE_INVALID", "Acceptance log must have an absolute owned path");
+      // A log recorded in another checkout is historical metadata, not a cleanup target.
+      if (windowsLog !== (process.platform === "win32")) continue;
+      const relative = path.relative(project.cwd, logRef).replace(/\\/g, "/");
+      if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)) continue;
       const normalized = normalizePath({ scope: { root: project.cwd }, path: relative }); if (!normalized.ok) return normalized;
       if (!canonicalRelative(relative) || normalized.data.relative !== relative ||
           !relative.startsWith(`project-docs/.meta/acceptance/${version}/logs/`))
@@ -470,10 +485,10 @@ async function discardCleanup(input: {
   project: Protocol.ProjectContext; version: string; snapshot: Specs.MutationSnapshot;
   meta: VersionMetaState; originals: ArtifactOriginals;
 }): Protocol.AsyncResult<Foundation.WriteSet> {
-  const lifecycle = await readLayerLifecycleState({ project: input.project, version: input.version }); if (!lifecycle.ok) return lifecycle;
-  if (input.originals.instanceId !== lifecycle.data.state.instanceId || input.originals.version !== input.version ||
+  const origin = await readLayerOrigin({ project: input.project, version: input.version }); if (!origin.ok) return origin;
+  if (input.originals.instanceId !== origin.data.state.instanceId || input.originals.version !== input.version ||
       input.meta.meta.lifecycle?.protocol !== "spec-lifecycle/2" ||
-      input.meta.meta.lifecycle.baseRevision !== lifecycle.data.state.base.revision)
+      input.meta.meta.lifecycle.baseRevision !== origin.data.state.base.revision)
     return failure("SOURCE_INVALID", "Discard sources belong to another version instance");
   const layerSources = await listLayerSourcePaths({ project: input.project, version: input.version });
   if (!layerSources.ok) return layerSources;
@@ -521,7 +536,8 @@ async function selectArtifactRevert(input: {
   const originals = await readVersionArtifacts({ project: input.project, version: input.target.version }); if (!originals.ok) return originals;
   const targets = new Set<string>();
   for (const tdd of input.target.tdds) {
-    const confirmed = verifyConfirmedRestoreTdd(snapshot.data.semantic, state.data, tdd); if (!confirmed.ok) return confirmed;
+    const confirmed = await verifyConfirmedRestoreTdd(snapshot.data, state.data, tdd);
+    if (!confirmed.ok) return confirmed;
     const bindings = snapshot.data.semantic.artifacts.filter((binding) => binding.tdd === tdd);
     const selected = originals.data.entries.filter((entry) => entry.tdd === tdd || bindings.some((binding) => binding.target === entry.target));
     if (selected.length === 0) return failure("SOURCE_MISSING", `TDD has no artifact original in this round: ${tdd}`, { file: tdd });
@@ -565,9 +581,12 @@ async function selectDiscardRevert(input: {
     preserveSpecs: false, invalidatedVersions: [input.target.version], restoredVersion: null, phase: null });
 }
 
-function gitOutput(cwd: string, args: readonly string[]): Protocol.Result<string> {
-  const result = runGitSync(cwd, ["--literal-pathspecs", ...args], READ_ONLY_GIT_OPTIONS);
-  return result.error === undefined && result.signal === null && result.status === 0 ? success(result.stdout)
+function gitOutput(cwd: string, args: readonly string[], input?: string, accepted = [0]): Protocol.Result<string> {
+  const result = runGitSync(cwd, ["--literal-pathspecs", ...args], {
+    ...READ_ONLY_GIT_OPTIONS, ...(input === undefined ? {} : { input }),
+  });
+  return result.error === undefined && result.signal === null && result.status !== null && accepted.includes(result.status)
+    ? success(result.stdout)
     : failure("GIT_FAILED", `Cannot read repository state: ${result.stderr.trim() || result.error?.message || `exit ${result.status ?? "unknown"}`}`, { file: cwd });
 }
 function optionalCommit(cwd: string, ref: string): Protocol.Result<string | null> {
@@ -586,23 +605,59 @@ function repositoryHead(cwd: string): Protocol.Result<{ head: string | null; bra
     return failure("GIT_FAILED", "Cannot read the selected repository branch", { file: cwd });
   return success({ head: head.data, branch: branch.status === 1 ? null : branch.stdout.trim() });
 }
-function committedMetadata(cwd: string, commit: string, version: string): Protocol.Result<VersionMeta> {
+const BASELINE_GRAPH = ".meta/specgraph.yaml";
+
+function committedBlobs(cwd: string, names: readonly string[]): Protocol.Result<Map<string, Buffer>> {
+  const read = gitOutput(cwd, ["cat-file", "--batch"], `${names.join("\n")}\n`); if (!read.ok) return read;
+  const data = Buffer.from(read.data, "utf8"), blobs = new Map<string, Buffer>();
+  let position = 0;
+  for (const name of names) {
+    const lineEnd = data.indexOf(10, position);
+    const header = lineEnd < 0 ? "" : data.toString("utf8", position, lineEnd);
+    if (header === `${name} missing`) { position = lineEnd + 1; continue; }
+    const [, oid, size] = /^([0-9a-f]+) blob ([0-9]+)$/.exec(header) ?? [];
+    const bodyStart = lineEnd + 1, bodyEnd = bodyStart + Number(size);
+    if (oid === undefined || !OBJECT_ID_PATTERN.test(oid) || !Number.isSafeInteger(bodyEnd) || data[bodyEnd] !== 10)
+      return failure("SOURCE_INVALID", "Committed source is not an exact readable Git blob", { file: name });
+    const body = data.subarray(bodyStart, bodyEnd);
+    const actual = createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${body.length}\0`).update(body).digest("hex");
+    if (actual !== oid) return failure("SOURCE_INVALID", "Committed source is not an exact readable Git blob", { file: name });
+    blobs.set(name, body);
+    position = bodyEnd + 1;
+  }
+  return position === data.length ? success(blobs) : failure("SOURCE_INVALID", "Unexpected bytes after committed sources", { file: cwd });
+}
+
+function committedMetadata(cwd: string, commit: string, version: string): Protocol.Result<{
+  meta: VersionMeta; versions: Set<Protocol.VersionId>;
+}> {
   const layout = versionMetadataLayout({ version }); if (!layout.ok) return layout;
-  const tree = gitOutput(cwd, ["ls-tree", "-z", commit, "--", layout.data.docsPath]); if (!tree.ok) return tree;
-  const members = tree.data.split("\0").filter(Boolean), member = members[0];
-  if (members.length !== 1 || member === undefined || !/^(100644|100755) blob [0-9a-f]+\t/.test(member) ||
-      member.slice(member.indexOf("\t") + 1) !== layout.data.docsPath)
+  const directory = path.posix.dirname(layout.data.docsPath);
+  const tree = gitOutput(cwd, ["ls-tree", "-r", "-z", commit, "--", directory]); if (!tree.ok) return tree;
+  const versions = new Set<Protocol.VersionId>();
+  const members = tree.data.split("\0");
+  if (members.pop() !== "") return failure("SOURCE_INVALID", "Target tree did not return complete records", { file: cwd });
+  let oid: string | undefined;
+  for (const member of members) {
+    const [, blob, file] = /^(?:100644|100755) blob ([0-9a-f]+)\t([^\0]+)$/.exec(member) ?? [];
+    if (blob === undefined || file === undefined || !OBJECT_ID_PATTERN.test(blob) ||
+        path.posix.dirname(file) !== directory || !file.endsWith(".yaml")) continue;
+    const memberVersion = path.posix.basename(file, ".yaml");
+    if (VERSION_PATTERN.test(memberVersion)) versions.add(memberVersion);
+    if (file === layout.data.docsPath) oid = blob;
+  }
+  if (oid === undefined)
     return failure("REVERT_PRECHECK_FAILED", "Target commit has no ordinary fixed-path version metadata", { file: layout.data.docsPath });
-  const raw = gitOutput(cwd, ["cat-file", "blob", `${commit}:${layout.data.docsPath}`]); if (!raw.ok) return raw;
-  const bytes = Buffer.from(raw.data, "utf8"), oid = member.slice(member.indexOf(" blob ") + 6, member.indexOf("\t"));
-  const exact = createHash(oid.length === 40 ? "sha1" : "sha256").update(Buffer.from(`blob ${bytes.byteLength}\0`)).update(bytes).digest("hex");
-  if (!OBJECT_ID_PATTERN.test(oid) || oid !== exact) return failure("SOURCE_INVALID", "Target metadata is not the exact readable Git blob", { file: layout.data.docsPath });
+  const raw = gitOutput(cwd, ["cat-file", "blob", oid]); if (!raw.ok) return raw;
+  const bytes = Buffer.from(raw.data, "utf8");
+  const actual = createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+  if (actual !== oid) return failure("SOURCE_INVALID", "Target metadata is not an exact readable Git blob", { file: layout.data.docsPath });
   const decoded = decodeRecord({ format: "yaml", bytes }); if (!decoded.ok) return decoded;
   const parsed = VersionMetaSchema.safeParse(decoded.data.value);
   if (parsed.success && parsed.data.lifecycle?.protocol === "spec-lifecycle/2" &&
       !SpecEvolutionVersionMetaSchema.safeParse(decoded.data.value).success)
     return failure("SOURCE_INVALID", "Target current-format metadata is invalid", { file: layout.data.docsPath });
-  return parsed.success && parsed.data.version === version && isMerged(parsed.data) ? success(parsed.data)
+  return parsed.success && parsed.data.version === version && isMerged(parsed.data) ? success({ meta: parsed.data, versions })
     : failure("SOURCE_INVALID", "Target metadata does not identify the selected merged version", { file: layout.data.docsPath });
 }
 function savedDocsRef(ref: string): boolean {
@@ -613,7 +668,9 @@ function savedDocsRef(ref: string): boolean {
     name.split("/").every((part) => part !== "" && !part.startsWith(".") &&
       !part.endsWith(".") && !part.endsWith(".lock") && !part.includes(".."));
 }
-async function resolveMergedBinding(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<Binding> {
+async function resolveMergedBinding(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<{
+  binding: Binding; retainedVersions: Set<Protocol.VersionId>;
+}> {
   const current = await readVersionMeta(project, version);
   if (!current.ok && current.code !== "VERSION_NOT_FOUND") return current;
   if (current.ok && !isMerged(current.data.meta)) return failure("PHASE_NOT_OPEN", "Selected version is not merged");
@@ -622,34 +679,36 @@ async function resolveMergedBinding(project: Protocol.ProjectContext, version: s
   const candidates = currentMeta?.lifecycle === undefined && currentMeta !== null ? uniqueInOrder([
     currentMeta.revert_anchor?.docs_ref ?? "", `refs/tags/ait/${version}`, currentMeta.docs_commit ?? "",
   ]) : currentMeta !== null ? [version] : [version, `refs/tags/ait/${version}`];
-  let selected: { anchor: string; commit: string; meta: VersionMeta } | null = null;
+  let selected: { anchor: string; commit: string; meta: VersionMeta; versions: Set<Protocol.VersionId> } | null = null;
   for (const ref of candidates) {
     if (ref === "") continue;
     if (!savedDocsRef(ref)) continue;
     const resolved = optionalCommit(docsCwd, OBJECT_ID_PATTERN.test(ref) || ref.startsWith("refs/") ? ref : `refs/tags/${ref}`);
     if (!resolved.ok) return resolved;
     if (resolved.data === null) continue;
-    const historical = committedMetadata(docsCwd, resolved.data, version); if (!historical.ok) return historical;
-    const meta = historical.data;
+    const historical = committedMetadata(docsCwd, resolved.data, version);
+    if (!historical.ok) return historical;
+    const { meta } = historical.data;
     if (meta.lifecycle !== undefined && (ref !== version || meta.revert_anchor?.docs_ref !== version ||
         meta.docs_commit !== null || meta.revert_anchor.code_result !== meta.code_result))
       return failure("REVERT_PRECHECK_FAILED", "Current-format merged target requires its own vx.x tag and matching code_result");
     if (currentMeta !== null && currentMeta.lifecycle !== undefined &&
         (currentMeta.revert_anchor?.docs_ref !== version || currentMeta.code_result !== meta.code_result))
       return failure("SOURCE_INVALID", "Working and committed merged bindings disagree");
-    selected = { anchor: ref, commit: resolved.data, meta }; break;
+    selected = { anchor: ref, commit: resolved.data, ...historical.data }; break;
   }
   if (selected === null) return failure(currentMeta === null ? "VERSION_NOT_FOUND" : "REVERT_PRECHECK_FAILED",
     `No saved document anchor is resolvable for ${version}`);
-  const hostCandidates = selected.meta.lifecycle === undefined
-    ? uniqueInOrder([selected.meta.revert_anchor?.code_result ?? "", selected.meta.code_result ?? "", selected.meta.code_base ?? ""])
-    : selected.meta.code_result === null ? [] : [selected.meta.code_result];
+  const meta = selected.meta;
+  const hostCandidates = meta.lifecycle === undefined
+    ? uniqueInOrder([meta.revert_anchor?.code_result ?? "", meta.code_result ?? "", meta.code_base ?? ""])
+    : meta.code_result === null ? [] : [meta.code_result];
   let hostCommit: string | null = null;
   if (hostCandidates.some((candidate) => candidate !== "")) {
     for (const candidate of hostCandidates) {
       if (candidate === "") continue;
       if (!OBJECT_ID_PATTERN.test(candidate)) {
-        if (selected.meta.lifecycle === undefined) continue;
+        if (meta.lifecycle === undefined) continue;
         return failure("SOURCE_INVALID", "Saved host binding must be a complete commit");
       }
       const resolved = optionalCommit(project.cwd, candidate); if (!resolved.ok) return resolved;
@@ -658,7 +717,7 @@ async function resolveMergedBinding(project: Protocol.ProjectContext, version: s
     }
     if (hostCommit === null) return failure("REVERT_PRECHECK_FAILED", "Every recorded host binding is unavailable");
   }
-  return success({ version, docsCommit: selected.commit, hostCommit, docsAnchor: selected.anchor });
+  return success({ binding: { version, docsCommit: selected.commit, hostCommit, docsAnchor: selected.anchor }, retainedVersions: selected.versions });
 }
 function gitPaths(cwd: string, args: readonly string[]): Protocol.Result<string[]> {
   const output = gitOutput(cwd, args); if (!output.ok) return output;
@@ -668,23 +727,182 @@ function gitPaths(cwd: string, args: readonly string[]): Protocol.Result<string[
     return failure("SOURCE_INVALID", "Repository returned a noncanonical file list", { file: cwd });
   return success(uniqueSorted(entries));
 }
-function changedRepositoryPaths(cwd: string, current: string | null, target: string): Protocol.Result<string[]> {
-  const paths: string[] = [];
-  const queries = [current === null ? ["ls-tree", "-r", "--name-only", "-z", target]
-    : ["diff", "--name-only", "--no-renames", "-z", current, target],
-    ["diff", "--name-only", "--no-renames", "-z", target, "--"],
-    ["diff", "--cached", "--name-only", "--no-renames", "-z", target, "--"]];
-  for (const query of queries) {
-    const entries = gitPaths(cwd, query); if (!entries.ok) return entries;
-    for (const entry of entries.data) paths.push(entry);
+interface RepositoryChanges {
+  transition: Set<string>;
+  dirty: string[];
+  trackedCandidates: string[];
+  stagedRemovals: string[];
+}
+
+function changedRepositoryPaths(cwd: string, current: string | null, target: string): Protocol.Result<RepositoryChanges> {
+  const transition = gitPaths(cwd, current === null ? ["ls-tree", "-r", "--name-only", "-z", target]
+    : ["diff", "--name-only", "--no-renames", "-z", current, target]); if (!transition.ok) return transition;
+  const transitioning = new Set(transition.data);
+  const transitionIdentities = new Set(transition.data.map(relativeIdentity));
+  // Porcelain reports the index and working tree separately and identifies staged
+  // additions that were never in either commit. It also reports unmerged entries.
+  const local = gitOutput(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"]); if (!local.ok) return local;
+  const records = local.data.split("\0");
+  if (records.pop() !== "") return failure("SOURCE_INVALID", "Repository returned incomplete porcelain status", { file: cwd });
+  const dirty: string[] = [], trackedCandidates: string[] = [], stagedRemovals: string[] = [];
+  for (const record of records) {
+    const status = record.slice(0, 2), file = record.slice(3);
+    if (record[2] !== " " || !canonicalRelative(file))
+      return failure("SOURCE_INVALID", "Repository returned an invalid porcelain entry", { file: cwd });
+    if (status.includes("U") || status === "DD" || status === "AA")
+      return failure("REVERT_PRECHECK_FAILED", "Repository has unresolved merge entries", { file });
+    if (!/^[ MADT]{2}$/.test(status) || status === "  ")
+      return failure("SOURCE_INVALID", "Repository returned an unsupported porcelain status", { file });
+    dirty.push(file);
+    if (status[0] !== "A" || transitionIdentities.has(relativeIdentity(file))) trackedCandidates.push(file);
+    if (status[0] === "D") stagedRemovals.push(file);
   }
-  return success(uniqueSorted(paths));
+  return success({ transition: transitioning, dirty, trackedCandidates, stagedRemovals });
+}
+
+function isDocumentPath(file: string): boolean {
+  return canonicalRelative(file) && /^(?:prd|fsd|tdd)\/.+\.md$/u.test(file);
+}
+
+function committedLegacyArtifacts(cwd: string, legacy: Map<string, Map<string, Set<string>>>, candidates: readonly string[]): Protocol.Result<string[]> {
+  if (candidates.length === 0 || legacy.size === 0) return success([]);
+  const paths = new Set(candidates.map(relativeIdentity));
+  // Legacy declares targets in registered TDDs. Search for these actual local
+  // paths first, then read exact committed bytes only for matching registered files.
+  const patterns = uniqueInOrder(candidates.filter((file) => !/[ \t\r\n\0]/u.test(file)).flatMap((file) =>
+    [file, file.replace(/\//gu, "\\")].map((spelling) =>
+      `^target_file:[[:blank:]]*${spelling.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([[:space:]]|$)`)));
+  if (patterns.length === 0) return success([]);
+  const matches = gitOutput(cwd, ["grep", "-l", "-z", "-E", "--no-color", "--threads=1",
+    ...(process.platform === "win32" ? ["-i"] : []), "-f", "-", ...legacy.keys(), "--", "docs/tdd"],
+    `${patterns.join("\n")}\n`, [0, 1]); if (!matches.ok) return matches;
+  const records = matches.data.split("\0");
+  if (records.pop() !== "") return failure("SOURCE_INVALID", "Repository returned incomplete historic TDD matches", { file: cwd });
+  const selected: { source: string; file: string; ids: Set<string> }[] = [];
+  for (const source of uniqueInOrder(records)) {
+    const separator = source.indexOf(":"), revision = source.slice(0, separator);
+    const document = source.slice(separator + 1), file = document.slice("docs/".length);
+    const ids = legacy.get(revision)?.get(file);
+    if (document.startsWith("docs/tdd/") && ids !== undefined) selected.push({ source, file, ids });
+  }
+  if (selected.length === 0) return success([]);
+  const reads = committedBlobs(cwd, selected.map(({ source }) => source)); if (!reads.ok) return reads;
+  const artifacts = new Set<string>();
+  for (const { source, file, ids } of selected) {
+    const bytes = reads.data.get(source);
+    if (bytes === undefined) return failure("SOURCE_MISSING", "Selected historical TDD is missing", { file });
+    const parsed = parseSpecDocument({ file, version: { kind: "baseline" }, content: bytes.toString("utf8") });
+    if (!parsed.ok) return parsed;
+    for (const chunk of parsed.data.chunks) {
+      if (!ids.has(chunk.id)) continue;
+      const artifact = extractTargetFile(chunk.content)?.replace(/\\/gu, "/");
+      if (artifact !== undefined && canonicalRelative(artifact) && paths.has(relativeIdentity(artifact))) artifacts.add(artifact);
+    }
+  }
+  return success([...artifacts]);
+}
+
+function committedOwnership(input: {
+  cwd: string; revisions: string[]; docsCandidates: string[]; hostCandidates: string[];
+  versionStates: readonly VersionState[];
+}): Protocol.Result<{ docs: Set<string>; artifacts: Set<string> }> {
+  const docs = new Set<string>(), artifacts = new Set<string>();
+  const docsPaths = new Set(input.docsCandidates.map(relativeIdentity));
+  const hostPaths = new Set(input.hostCandidates.map(relativeIdentity));
+  if (docsPaths.size === 0 && hostPaths.size === 0) return success({ docs, artifacts });
+  const graphNames = input.revisions.map((revision) => `${revision}:${BASELINE_GRAPH}`);
+  const graphs = committedBlobs(input.cwd, graphNames); if (!graphs.ok) return graphs;
+  const legacy = new Map<string, Map<string, Set<string>>>();
+  const documentsByChunk = new Map<Protocol.ChunkId, Set<Protocol.SpecFile>>();
+  const addDocument = (id: Protocol.ChunkId, file: Protocol.SpecFile): void => {
+    if (docsPaths.has(relativeIdentity(`docs/${file}`))) docs.add(`docs/${file}`);
+    const files = documentsByChunk.get(id) ?? new Set<Protocol.SpecFile>();
+    files.add(file);
+    documentsByChunk.set(id, files);
+  };
+  for (const [source, bytes] of graphs.data) {
+    const decoded = decodeRecord({ format: "yaml", bytes }); if (!decoded.ok) return decoded;
+    const graph = plainRecord(decoded.data.value);
+    if (graph?.schema === "ait-specgraph/1") {
+      const nodes = SpecsNodeFactSchema.array().safeParse(graph.nodes);
+      if (!nodes.success) return failure("SOURCE_INVALID", "Committed specification ownership is invalid", { file: BASELINE_GRAPH });
+      const roots = new Map<string, string>();
+      for (const node of nodes.data) {
+        if (!isDocumentPath(node.file) || !node.file.startsWith(`${node.layer}/`))
+          return failure("SOURCE_INVALID", "Committed graph has an invalid specification path", { file: node.file });
+        addDocument(node.id, node.file);
+        if (node.layer === "tdd" && node.role === "root") roots.set(node.id, node.file);
+      }
+      if (hostPaths.size === 0) continue;
+      const bindings = SpecsArtifactBindingSchema.array().safeParse(graph.artifacts);
+      if (!bindings.success) return failure("SOURCE_INVALID", "Committed artifact ownership is invalid", { file: BASELINE_GRAPH });
+      const targets = new Set<string>(), owners = new Set<string>();
+      for (const binding of bindings.data) {
+        if (!canonicalRelative(binding.target))
+          return failure("SOURCE_INVALID", "Committed graph has an invalid artifact path", { file: binding.target });
+        const target = relativeIdentity(binding.target);
+        if (roots.get(binding.owner) !== binding.tdd || targets.has(target) || owners.has(binding.owner))
+          return failure("SOURCE_INVALID", "Committed artifact ownership is ambiguous", { file: binding.target });
+        targets.add(target);
+        owners.add(binding.owner);
+        if (hostPaths.has(target)) artifacts.add(binding.target);
+      }
+    } else {
+      const stored = SpecGraphSchema.safeParse(decoded.data.value);
+      if (!stored.success) return failure("GRAPH_UNREADABLE", "Committed specification graph has an unsupported format", { file: BASELINE_GRAPH });
+      const tdds = new Map<string, Set<string>>();
+      for (const node of stored.data.specs) {
+        const file = node.file.replace(/\\/gu, "/").replace(/^project-docs\/docs\//u, "");
+        const specFile = file.endsWith(".md") ? file : `${file}.md`;
+        if (!isDocumentPath(specFile)) continue;
+        addDocument(node.chunk_id, specFile);
+        if (hostPaths.size > 0 && specFile.startsWith("tdd/")) {
+          const ids = tdds.get(specFile) ?? new Set<string>();
+          ids.add(node.chunk_id);
+          tdds.set(specFile, ids);
+        }
+      }
+      if (tdds.size > 0) legacy.set(source.slice(0, source.indexOf(":")), tdds);
+    }
+  }
+  for (const { version, chunkStates } of input.versionStates) {
+    for (const chunk of chunkStates) for (const file of documentsByChunk.get(chunk.id) ?? []) {
+      const archived = `versions/${version}/${file}`;
+      if (docsPaths.has(relativeIdentity(archived))) docs.add(archived);
+    }
+  }
+  const knownArtifacts = new Set([...artifacts].map(relativeIdentity));
+  const historic = committedLegacyArtifacts(input.cwd, legacy, input.hostCandidates.filter((file) => !knownArtifacts.has(relativeIdentity(file))));
+  if (!historic.ok) return historic;
+  for (const artifact of historic.data) artifacts.add(artifact);
+  return success({ docs, artifacts });
 }
 function overlaps(left: string, right: string): boolean {
   const a = pathIdentity(left), b = pathIdentity(right);
   return a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep);
 }
-function checkRepositorySelection(input: { cwd: string; target: string; paths: string[]; owned: Set<string> }): Protocol.Result<string> {
+function checkRepositorySelection(input: {
+  cwd: string; target: string; paths: string[]; managed: Set<string>; ownedUntracked: Set<string>; dirty: string[];
+}): Protocol.Result<string> {
+  if (input.paths.some((file) => !canonicalRelative(file)))
+    return failure("REVERT_PRECHECK_FAILED", "Repository restore requires canonical selected file paths", { file: input.cwd });
+  const selectedPaths = input.paths.map((file) => path.resolve(input.cwd, file));
+  const selectedIdentities = new Set(selectedPaths.map(pathIdentity));
+  const rootIdentity = pathIdentity(input.cwd);
+  for (const selected of selectedPaths) {
+    for (let ancestor = path.dirname(selected); pathIdentity(ancestor) !== rootIdentity && ancestor !== path.dirname(ancestor);
+      ancestor = path.dirname(ancestor)) {
+      if (selectedIdentities.has(pathIdentity(ancestor)))
+        return failure("REVERT_PRECHECK_FAILED", "Selected restore paths have an overlapping file and directory",
+          { file: path.relative(input.cwd, selected) });
+    }
+  }
+  for (const file of input.dirty) {
+    const absolute = path.resolve(input.cwd, file), identity = pathIdentity(absolute);
+    if (selectedIdentities.has(identity) && input.managed.has(identity)) continue;
+    if (selectedPaths.some((selected) => overlaps(absolute, selected)))
+      return failure("REVERT_PRECHECK_FAILED", "Selected restore overlaps an unowned staged or working file", { file });
+  }
   const selectedRecords = (args: readonly string[], pathsOnly = false): Protocol.Result<string[]> => {
     const argumentSize = (value: string): number => 2 * Math.max(Buffer.byteLength(value, "utf8"), value.length) + 3;
     // Reserve fixed launcher/configuration room as well as quoting and escaping for every argument.
@@ -701,27 +919,28 @@ function checkRepositorySelection(input: { cwd: string; target: string; paths: s
       }
       const result = pathsOnly ? gitPaths(input.cwd, [...args, ...batch]) : gitOutput(input.cwd, [...args, ...batch]);
       if (!result.ok) return result;
-      const entries = typeof result.data === "string" ? result.data.split("\0").filter(Boolean) : result.data;
+      const entries = typeof result.data === "string" ? result.data.split("\0") : result.data;
+      if (typeof result.data === "string" && entries.pop() !== "")
+        return failure("SOURCE_INVALID", "Repository returned an incomplete NUL record", { file: input.cwd });
       for (const entry of entries) records.add(entry);
     }
     return success([...records]);
   };
-  const unmerged = gitOutput(input.cwd, ["ls-files", "--unmerged", "-z"]); if (!unmerged.ok) return unmerged;
-  if (unmerged.data !== "") return failure("REVERT_PRECHECK_FAILED", "Repository has unresolved merge entries", { file: input.cwd });
   const untracked = gitPaths(input.cwd, ["ls-files", "--others", "--exclude-standard", "-z"]); if (!untracked.ok) return untracked;
   const ignored = input.paths.length === 0 ? success<string[]>([]) : selectedRecords(
     ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"], true); if (!ignored.ok) return ignored;
   for (const file of [...untracked.data, ...ignored.data]) {
     const absolute = path.resolve(input.cwd, file);
-    if (input.owned.has(pathIdentity(absolute))) continue;
-    if (input.paths.some((selected) => overlaps(absolute, path.resolve(input.cwd, selected))))
+    const identity = pathIdentity(absolute);
+    if (selectedIdentities.has(identity) && input.ownedUntracked.has(identity)) continue;
+    if (selectedPaths.some((selected) => overlaps(absolute, selected)))
       return failure("REVERT_PRECHECK_FAILED", "Selected restore overlaps an unowned untracked file", { file });
   }
   const tree = input.paths.length === 0 ? success<string[]>([])
     : selectedRecords(["ls-tree", "-r", "-z", input.target, "--"]); if (!tree.ok) return tree;
   for (const member of tree.data) {
-    const match = /^(100644|100755) blob (?:[0-9a-f]{40}|[0-9a-f]{64})\t(.+)$/.exec(member);
-    if (match === null || !input.paths.includes(match[2]!))
+    const match = /^(100644|100755) blob (?:[0-9a-f]{40}|[0-9a-f]{64})\t([^\0]+)$/.exec(member);
+    if (match === null || !selectedIdentities.has(pathIdentity(path.resolve(input.cwd, match[2]!))))
       return failure("REVERT_PRECHECK_FAILED", "Selected repository target is not one explicit regular file", { file: input.cwd });
   }
   const stage = input.paths.length === 0 ? success<string[]>([])
@@ -733,10 +952,10 @@ async function selectMergedRevert(input: {
 }): Protocol.AsyncResult<RevertSelection> {
   const active = await readVersionSnapshot({ project: input.project });
   if (!active.ok && active.code !== "NO_ACTIVE_VERSION") return active;
-  const binding = await resolveMergedBinding(input.project, input.target.version); if (!binding.ok) return binding;
+  const docsCwd = path.dirname(input.project.docsRoot), docs = repositoryHead(docsCwd); if (!docs.ok) return docs;
+  const target = await resolveMergedBinding(input.project, input.target.version); if (!target.ok) return target;
+  const { binding, retainedVersions } = target.data;
   const history = await readVersionHistory({ project: input.project }); if (!history.ok) return history;
-  const invalidatedVersions = history.data.versions.filter((state) => compareVersions(state.version, input.target.version) > 0 ||
-    active.ok && state.version === active.data.version).map((state) => state.version).sort(compareVersions);
   const activeDocs: string[] = [], activeArtifacts: string[] = [], source: unknown[] = [];
   if (active.ok) {
     const snapshot = await readMutationSnapshot({ project: input.project, version: { kind: "version", id: active.data.version } }); if (!snapshot.ok) return snapshot;
@@ -748,33 +967,89 @@ async function selectMergedRevert(input: {
     for (const entry of originals.data.entries) activeArtifacts.push(entry.target);
     source.push({ version: active.data.version, revision: snapshot.data.revision, meta: meta.data.sha256, originals: originals.data });
   }
-  const docsCwd = path.dirname(input.project.docsRoot), docs = repositoryHead(docsCwd); if (!docs.ok) return docs;
-  const docsPaths = changedRepositoryPaths(docsCwd, docs.data.head, binding.data.docsCommit); if (!docsPaths.ok) return docsPaths;
-  const layout = versionMetadataLayout({ version: input.target.version }); if (!layout.ok) return layout;
-  const selectedDocs = new Set([...docsPaths.data, layout.data.docsPath]);
-  for (const file of activeDocs) selectedDocs.add(path.relative(docsCwd, path.resolve(input.project.cwd, file)).replace(/\\/g, "/"));
-  for (const version of invalidatedVersions) {
-    const later = versionMetadataLayout({ version }); if (!later.ok) return later;
-    selectedDocs.add(later.data.docsPath);
+  const docsPaths = changedRepositoryPaths(docsCwd, docs.data.head, binding.docsCommit); if (!docsPaths.ok) return docsPaths;
+  let hostSide: { head: { head: string | null; branch: string | null }; paths: RepositoryChanges; target: string } | null = null;
+  if (binding.hostCommit !== null) {
+    const host = repositoryHead(input.project.cwd); if (!host.ok) return host;
+    const paths = changedRepositoryPaths(input.project.cwd, host.data.head, binding.hostCommit); if (!paths.ok) return paths;
+    hostSide = { head: host.data, paths: paths.data, target: binding.hostCommit };
   }
-  const owned = new Set([...activeDocs, ...activeArtifacts].map((file) => pathIdentity(path.resolve(input.project.cwd, file))));
+  const layout = versionMetadataLayout({ version: input.target.version }); if (!layout.ok) return layout;
+  const activeDocPaths = activeDocs.map((file) => path.relative(docsCwd, path.resolve(input.project.cwd, file)).replace(/\\/g, "/"));
+  const activeDocIdentities = new Set(activeDocPaths.map(relativeIdentity));
+  const activeArtifactIdentities = new Set(activeArtifacts.map(relativeIdentity));
+  const currentVersionStates: VersionState[] = [];
+  const versionPaths = new Map<Protocol.VersionId, Protocol.ProjectPath>();
+  const metadataDirectory = path.posix.dirname(layout.data.docsPath);
+  for (const file of docsPaths.data.transition) {
+    if (path.posix.dirname(file) !== metadataDirectory || !file.endsWith(".yaml")) continue;
+    const version = path.posix.basename(file, ".yaml");
+    if (VERSION_PATTERN.test(version)) versionPaths.set(version, file);
+  }
+  for (const state of history.data.versions) {
+    const record = versionMetadataLayout({ version: state.version }); if (!record.ok) return record;
+    if (retainedVersions.has(state.version) || versionPaths.has(state.version) || active.ok && state.version === active.data.version) {
+      currentVersionStates.push(state);
+      versionPaths.set(state.version, record.data.docsPath);
+    }
+  }
+  const invalidatedVersions = [...versionPaths.keys()].filter((version) => !retainedVersions.has(version) ||
+    active.ok && version === active.data.version).sort(compareVersions);
+  const docsCandidates = docsPaths.data.trackedCandidates.filter((file) => {
+    if (activeDocIdentities.has(relativeIdentity(file))) return false;
+    if (file.startsWith("docs/")) return isDocumentPath(file.slice("docs/".length));
+    const archive = /^versions\/([^/]+)\/(.+)$/u.exec(file);
+    return archive !== null && versionPaths.has(archive[1]!) && isDocumentPath(archive[2]!);
+  });
+  const ownership = committedOwnership({ cwd: docsCwd, versionStates: currentVersionStates, docsCandidates,
+    revisions: uniqueInOrder([binding.docsCommit, ...(docs.data.head === null ? [] : [docs.data.head])]),
+    hostCandidates: hostSide?.paths.trackedCandidates.filter((file) => !activeArtifactIdentities.has(relativeIdentity(file))) ?? [] });
+  if (!ownership.ok) return ownership;
+  const managedDocs = ownership.data.docs;
+  managedDocs.add(layout.data.docsPath);
+  for (const file of [BASELINE_GRAPH, ".meta/chunks-index.yaml", ".meta/profile.json", ".meta/spec-retiring/baseline.json"]) {
+    managedDocs.add(file);
+  }
+  for (const [version, metadataPath] of versionPaths) {
+    managedDocs.add(metadataPath);
+    managedDocs.add(`.meta/chunks-index-${version}.yaml`);
+    managedDocs.add(`.meta/specgraph-${version}.yaml`);
+    managedDocs.add(`.meta/spec-history/${version}.json`);
+  }
+  const docsCandidatesByIdentity = new Set(docsPaths.data.trackedCandidates.map(relativeIdentity));
+  const docsIdentities = new Set([...managedDocs].map(relativeIdentity).filter((identity) => docsCandidatesByIdentity.has(identity)));
+  const selectedDocs = new Set([...docsPaths.data.transition, layout.data.docsPath, ...activeDocPaths,
+    ...docsPaths.data.trackedCandidates.filter((file) => docsIdentities.has(relativeIdentity(file)))]);
+  for (const version of invalidatedVersions) selectedDocs.add(versionPaths.get(version)!);
   const docsFiles = uniqueSorted([...selectedDocs]);
-  const docsIndex = checkRepositorySelection({ cwd: docsCwd, target: binding.data.docsCommit, paths: docsFiles, owned }); if (!docsIndex.ok) return docsIndex;
+  const scopedDocs = new Set([...docsIdentities, ...activeDocIdentities]);
+  const docsIndex = checkRepositorySelection({ cwd: docsCwd, target: binding.docsCommit, paths: docsFiles,
+    managed: new Set([...scopedDocs].map((file) => pathIdentity(path.resolve(docsCwd, file)))),
+    ownedUntracked: new Set([...activeDocPaths, ...docsPaths.data.stagedRemovals.filter((file) => scopedDocs.has(relativeIdentity(file)))]
+      .map((file) => pathIdentity(path.resolve(docsCwd, file)))), dirty: docsPaths.data.dirty }); if (!docsIndex.ok) return docsIndex;
   const repositories: RevertPlan["repositories"] = [{ name: "docs", directory: docsCwd, currentCommit: docs.data.head,
-    targetCommit: binding.data.docsCommit, changedPaths: docsFiles.map((file) => `project-docs/${file}`) }];
+    targetCommit: binding.docsCommit, changedPaths: docsFiles.map((file) => `project-docs/${file}`) }];
   source.push({ name: "docs", head: docs.data, index: sha256(docsIndex.data) });
   const files = repositories[0]!.changedPaths.slice();
-  if (binding.data.hostCommit !== null) {
-    const host = repositoryHead(input.project.cwd); if (!host.ok) return host;
-    const paths = changedRepositoryPaths(input.project.cwd, host.data.head, binding.data.hostCommit); if (!paths.ok) return paths;
-    const hostFiles = uniqueSorted([...paths.data, ...activeArtifacts]);
-    if (hostFiles.some((file) => file === "project-docs" || file.startsWith("project-docs/")))
+  if (hostSide !== null) {
+    const artifactIdentities = new Set([...ownership.data.artifacts].map(relativeIdentity));
+    const hostFiles = uniqueSorted([...hostSide.paths.transition, ...activeArtifacts,
+      ...hostSide.paths.trackedCandidates.filter((file) => artifactIdentities.has(relativeIdentity(file)))]);
+    const docsIdentity = pathIdentity(docsCwd);
+    if (hostFiles.some((file) => {
+      const identity = pathIdentity(path.resolve(input.project.cwd, file));
+      return identity === docsIdentity || identity.startsWith(docsIdentity + path.sep);
+    }))
       return failure("REVERT_PRECHECK_FAILED", "Host tracked restore overlaps the independent document repository");
-    const index = checkRepositorySelection({ cwd: input.project.cwd, target: binding.data.hostCommit, paths: hostFiles, owned }); if (!index.ok) return index;
-    repositories.push({ name: "host", directory: input.project.cwd, currentCommit: host.data.head,
-      targetCommit: binding.data.hostCommit, changedPaths: hostFiles });
+    const managed = new Set([...ownership.data.artifacts, ...activeArtifacts].map((file) => pathIdentity(path.resolve(input.project.cwd, file))));
+    const untrackedReplacements = hostSide.paths.stagedRemovals.filter((file) => artifactIdentities.has(relativeIdentity(file)));
+    const index = checkRepositorySelection({ cwd: input.project.cwd, target: hostSide.target, paths: hostFiles,
+      managed, ownedUntracked: new Set([...activeArtifacts, ...untrackedReplacements].map((file) => pathIdentity(path.resolve(input.project.cwd, file)))),
+      dirty: hostSide.paths.dirty }); if (!index.ok) return index;
+    repositories.push({ name: "host", directory: input.project.cwd, currentCommit: hostSide.head.head,
+      targetCommit: hostSide.target, changedPaths: hostFiles });
     for (const file of hostFiles) files.push(file);
-    source.push({ name: "host", head: host.data, index: sha256(index.data) });
+    source.push({ name: "host", head: hostSide.head, index: sha256(index.data) });
   }
   const before: unknown[] = [];
   for (const file of uniqueSorted(files)) {
@@ -783,11 +1058,11 @@ async function selectMergedRevert(input: {
       : { path: file, state: current.data.state, sha256: current.data.sha256, mode: current.data.mode });
   }
   const body = { target: input.target, files: uniqueSorted(files), preserveSpecs: false, invalidatedVersions,
-    binding: binding.data, repositories, issues: binding.data.hostCommit === null ? [{ code: "HOST_NOT_BOUND",
+    binding, repositories, issues: binding.hostCommit === null ? [{ code: "HOST_NOT_BOUND",
       severity: "warning" as const, message: "This version has no host binding; only the document repository will be restored." }] : [] };
   const fingerprint = sha256(canonical({ protocol: "ait-revert-selection/2", project: input.project, ...body, source, before }));
   return success({ plan: { ...body, fingerprint }, writes: { scope: { root: input.project.cwd }, changes: [] }, originals: [],
-    repositoryScope: binding.data.hostCommit === null ? "docs" : "both",
+    repositoryScope: binding.hostCommit === null ? "docs" : "both",
     result: { kind: "merged", restoredVersion: input.target.version, files: body.files, phase: "merged", remoteChanged: false } });
 }
 async function selectRevert(input: { project: Protocol.ProjectContext; target: RevertTarget }): Protocol.AsyncResult<RevertSelection> {

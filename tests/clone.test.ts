@@ -581,6 +581,9 @@ describe("docs-first clone", { timeout: 120_000 }, () => {
   });
 });
 
+const POPULATED_CLONE_VERSION = "v1.0";
+const POPULATED_CLONE_RUNS = ["module_clone_populated", "quality_clone_populated", "unit_clone_populated"];
+
 const CLONE_HTTP_BACKEND_SCRIPT = String.raw`
 const fs=await import('node:fs'),http=await import('node:http'),{spawnSync}=await import('node:child_process'),path=await import('node:path');
 const cfg=JSON.parse(process.argv[1]);
@@ -610,7 +613,7 @@ async function makePopulatedCloneFixture(): Promise<Fixture> {
   const fixture = await makeFixture(), work = path.join(fixture.root, "docs work"), docs = path.join(work, "project-docs"), core = api(work);
   git(work, "init", "-b", fixture.hostBranch); fs.writeFileSync(path.join(work, ".gitignore"), "/project-docs/\n");
   fs.writeFileSync(path.join(work, "README.md"), "real populated clone host\n"); git(work, "add", ".gitignore", "README.md"); git(work, "commit", "-m", "real populated host start");
-  const version = "v1.0", request = "生成可复用文件和真实单元/模块验收，使完整规格可由克隆接手。";
+  const version = POPULATED_CLONE_VERSION, request = "生成可复用文件和真实单元/模块验收，使完整规格可由克隆接手。";
   const prd = "[PRD]-clone_populated", fsd = "[FSD]-clone_populated", tdd = "[TDD]-clone_populated", tests = "[TDD]-clone_populated_tests";
   const target = "src/clone-populated.mjs", testTarget = "tests/clone-populated.test.mjs", fence = "```";
   const file = (id: string) => `${id.startsWith("[PRD]") ? "prd" : id.startsWith("[FSD]") ? "fsd" : "tdd"}/${id}.md`;
@@ -625,7 +628,7 @@ async function makePopulatedCloneFixture(): Promise<Fixture> {
     const context = unwrap(await (layer === "prd" ? core.prd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }) :
       core[layer].create({ ...intent, evolution: { protocol: "spec-evolution/1", kind: "analyze" } })));
     if (context.mode !== "discussion-context" || context.evolution === undefined) throw new Error("Real populated source did not yield full evolution context");
-    const decisions: Decision[] = context.evolution.required_decisions.map((item) => ({ id: item.id, action: "keep", reason: "完整来源分析后保留", before_hash: item.before_hash }));
+    const decisions: Decision[] = [];
     let after: string | null = null;
     for (const item of contents) { decisions.push({ id: item.id, action: "add", reason: "新增实际需求/模块/制品", content: item.content, placement: { file: file(id), after_chunk: after } }); after = item.id; }
     const evolution = { protocol: "spec-evolution/1" as const, kind: "apply" as const, decisions, graph: changes };
@@ -640,33 +643,70 @@ async function makePopulatedCloneFixture(): Promise<Fixture> {
   changes = graph(); changes.nodes.set = [node(fsd, "fsd", null, "root"), node(`${fsd}:engine`, "fsd", fsd, "responsibility"), node(`${fsd}:TEST`, "fsd", fsd, "test")];
   changes.add = [{ src: prd, dst: fsd, rel: "derives" }, { src: `${prd}:generate`, dst: `${fsd}:engine`, rel: "derives" }];
   await apply("fsd", fsd, prd, [{ id: fsd, content: chunk(fsd, "可克隆模块", "完整模块与独立验收。", "") },
-    { id: `${fsd}:engine`, content: chunk(`${fsd}:engine`, "字符串接口", "name必填字符串，无默认；成功返回问候；非法输入USAGE_ERROR，closed边界PHASE_NOT_OPEN，resume失败恢复RECOVERY_PENDING。", "export function greet(name: string): string;") },
-    { id: `${fsd}:TEST`, content: chunk(`${fsd}:TEST`, "模块独立TEST", "真实模块执行须覆盖成功、非法输入、状态边界和失败恢复。", "") }], changes);
+    { id: `${fsd}:engine`, content: chunk(`${fsd}:engine`, "字符串接口", "name必填字符串，无默认；成功返回精确问候。非字符串抛USAGE_ERROR，closed边界抛PHASE_NOT_OPEN。", "export function greet(name: string): string;") },
+    { id: `${fsd}:TEST`, content: chunk(`${fsd}:TEST`, "模块独立TEST", "独立组合场景按顺序断言有效输入、普通类型错误、阶段边界和再次提交有效输入的结果。", "") }], changes);
   const review = unwrap(await core.fsd.confirm({ reviewContext: true }));
+  const examples = new Map<string, { input: string | number; result: unknown }>([
+    ["success", { input: "Ada", result: "Hello, Ada!" }],
+    ["invalid_input", { input: 42, result: { code: "USAGE_ERROR" } }],
+    ["state_boundary", { input: "closed", result: { code: "PHASE_NOT_OPEN" } }],
+    ["compatibility", { input: "中文", result: "Hello, 中文!" }],
+  ]);
   unwrap(await core.fsd.confirm({ review: { protocol: "interface-review/1", mutationId: "clone-populated-review", requestFingerprint: review.request_fingerprint,
     reviewer: { kind: "model", identity: "clone-populated-consumer" }, items: review.targets.map((target) => {
       const source = review.sources.find((item) => item.chunk_id === target.target_chunk); if (source === undefined) throw new Error("Missing complete actual interface source");
       const line = source.content.split("\n").findIndex((text) => text.includes("export function")) + 1; expect(line).toBeGreaterThan(0);
       const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
       return { targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint, checks: target.criteria.map((criterion) => ({ criterion, verdict: "supported" as const,
-        rationale: "字符串输入、精确结果、错误、状态和原请求失败恢复逐项明确。", anchors: [anchor] })), scenarios: target.required_scenario_kinds.map((kind, index) => ({ id: `${kind}_${index}`, kind, api: "greet",
-        inputJson: JSON.stringify(kind === "invalid_input" ? 42 : kind === "state_boundary" ? "closed" : kind === "failure_recovery" ? "resume" : "Ada"),
-        expectedResultJson: JSON.stringify(kind === "success" || kind === "compatibility" ? "Hello, Ada!" : { settled: "rejected", error: { code: kind === "invalid_input" ? "USAGE_ERROR" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "RECOVERY_PENDING" } }),
-        continuation: "读取真实结果；失败保持原请求停止或明确恢复。", basis: [anchor] })) };
+        rationale: "规格声明了字符串输入、精确结果、输入错误以及阶段边界。", anchors: [anchor] })),
+        scenarios: target.required_scenario_kinds.map((kind, index) => {
+          const example = examples.get(kind);
+          if (example === undefined) throw new Error("The populated clone fixture has no declared example for " + kind);
+          return { id: `${kind}_${index}`, kind, api: "greet", inputJson: JSON.stringify(example.input),
+            expectedResultJson: JSON.stringify(example.result), continuation: "下一次调用按自己的输入产生结果。", basis: [anchor] };
+        }) };
     }) } }));
   changes = graph(); changes.nodes.set = [node(tests, "tdd", null, "root"), node(`${tests}:TEST`, "tdd", tests, "test")]; changes.add = [{ src: `${fsd}:TEST`, dst: tests, rel: "details" }];
   changes.artifacts.set = [{ tdd_root: tests, target_file: testTarget }]; changes.tests.set = [moduleCoverage([]), coverage(tests, "quality_clone_populated")];
   await apply("tdd", tests, `${fsd}:TEST`, [{ id: tests, content: chunk(tests, "实际测试文件", `${fence}yaml\ntarget_file: ${testTarget}\n${fence}\n使用Node test导入真实greet并逐项断言。`) },
-    { id: `${tests}:TEST`, content: chunk(`${tests}:TEST`, "测试制品质量", "1. node --test必须收集真实用例，禁only/skip/todo。\n2. 断言greet(Ada)精确问候。\n3. 断言42、closed、resume分别抛USAGE_ERROR、PHASE_NOT_OPEN、RECOVERY_PENDING。\n4. 任一失败必须非零退出，不能吞掉失败。") }], changes);
+    { id: `${tests}:TEST`, content: chunk(`${tests}:TEST`, "测试制品质量", "1. 每个受管运行用Node test执行自身场景，禁only/skip/todo。\n2. 独立质量场景验证缺失值与Unicode值。\n3. 独立模块场景验证有效调用、普通错误、阶段错误与下一次有效调用。\n4. 任一断言失败必须非零退出。") }], changes);
   changes = graph(); changes.nodes.set = [node(tdd, "tdd", null, "root"), node(`${tdd}:TEST`, "tdd", tdd, "test")]; changes.add = [{ src: `${fsd}:engine`, dst: tdd, rel: "details" }];
   changes.artifacts.set = [{ tdd_root: tdd, target_file: target }]; changes.tests.set = [coverage(tdd, "unit_clone_populated"), moduleCoverage([`${tdd}:TEST`])];
   await apply("tdd", tdd, `${fsd}:engine`, [{ id: tdd, content: chunk(tdd, "单文件完整实现", `${fence}yaml\ntarget_file: ${target}\n${fence}\n导出greet并严格实现已声明所有边界。`) },
-    { id: `${tdd}:TEST`, content: chunk(`${tdd}:TEST`, "文件单元TEST", "1. 实际调用greet(Ada)断言精确问候。\n2. greet(42)抛USAGE_ERROR。\n3. greet(closed)抛PHASE_NOT_OPEN。\n4. greet(resume)抛RECOVERY_PENDING，全部真实成功才退出0。") }], changes);
+    { id: `${tdd}:TEST`, content: chunk(`${tdd}:TEST`, "文件单元TEST", "1. 实际调用greet(Ada)断言精确问候。\n2. greet(42)抛USAGE_ERROR。\n3. greet(closed)抛PHASE_NOT_OPEN。") }], changes);
   await apply("tdd", tests, `${fsd}:TEST`, [], graph()); unwrap(await core.tdd.confirm());
   for (const id of [tdd, tests]) {
     const delivery = unwrap(await core.delivery.prepare({ version, tddRootId: id }));
-    const code = id === tdd ? 'export function greet(name){if(typeof name!=="string")throw Object.assign(Error("name"),{code:"USAGE_ERROR"});if(name==="closed")throw Object.assign(Error("closed"),{code:"PHASE_NOT_OPEN"});if(name==="resume")throw Object.assign(Error("pending"),{code:"RECOVERY_PENDING"});return "Hello, "+name+"!";}\n' :
-      'import test from "node:test";import assert from "node:assert/strict";import {greet} from "../src/clone-populated.mjs";test("real clone source module and unit",()=>{assert.equal(greet("Ada"),"Hello, Ada!");for(const [value,code] of [[42,"USAGE_ERROR"],["closed","PHASE_NOT_OPEN"],["resume","RECOVERY_PENDING"]])assert.throws(()=>greet(value),{code});});\n';
+    const code = id === tdd ? `export function greet(name) {
+  if (typeof name !== "string") throw Object.assign(new Error("name"), { code: "USAGE_ERROR" });
+  if (name === "closed") throw Object.assign(new Error("closed"), { code: "PHASE_NOT_OPEN" });
+  return "Hello, " + name + "!";
+}
+` : `import test from "node:test";
+import assert from "node:assert/strict";
+import { greet } from "../src/clone-populated.mjs";
+
+const scenarios = {
+  unit_clone_populated() {
+    assert.equal(greet("Ada"), "Hello, Ada!");
+    assert.throws(() => greet(42), { code: "USAGE_ERROR" });
+    assert.throws(() => greet("closed"), { code: "PHASE_NOT_OPEN" });
+  },
+  quality_clone_populated() {
+    assert.throws(() => greet(), { code: "USAGE_ERROR" });
+    assert.equal(greet("中文"), "Hello, 中文!");
+  },
+  module_clone_populated() {
+    assert.equal(greet("First"), "Hello, First!");
+    assert.throws(() => greet(null), { code: "USAGE_ERROR" });
+    assert.throws(() => greet("closed"), { code: "PHASE_NOT_OPEN" });
+    assert.equal(greet("Next"), "Hello, Next!");
+  },
+};
+const runId = process.argv[2];
+assert.ok(Object.hasOwn(scenarios, runId), "Unknown populated clone TEST run: " + runId);
+test(runId, scenarios[runId]);
+`;
     const targetFile = path.resolve(work, delivery.target_file); fs.mkdirSync(path.dirname(targetFile), { recursive: true }); fs.writeFileSync(targetFile, code);
     expect(unwrap(await core.generation.registerReceipt({ generationToken: delivery.generation_token })).artifact_sha256).toBe(createHash("sha256").update(code).digest("hex"));
   }
@@ -674,8 +714,8 @@ async function makePopulatedCloneFixture(): Promise<Fixture> {
   const inspected = unwrap(await core.version.inspect({ version }));
   if (inspected.acceptance === undefined) throw new Error("Actual populated source has no required acceptance plan");
   const runs = inspected.acceptance.required_runs.map((run) => ({ id: run.id, testChunkId: run.test_chunk,
-    command: `"${process.execPath}" --test "${testTarget}"`, timeoutMs: 20_000, after: [] as string[] }));
-  expect(runs.length).toBeGreaterThanOrEqual(3);
+    command: `"${process.execPath}" "${testTarget}" ${run.id}`, timeoutMs: 20_000, after: [] as string[] }));
+  expect(runs.map((run) => run.id).sort()).toEqual(POPULATED_CLONE_RUNS);
   unwrap(await core.acceptance.set({ command: "node --test", plan: { protocol: "spec-evolution/1", version, runs } }));
   const accepted = unwrap(await core.acceptance.run()); expect(accepted).toMatchObject({ ran: true, passed: true, layered: { complete: true } });
   expect(unwrap(await core.version.confirm({ version })).passed).toBe(true); unwrap(await core.version.merge({ version }));
@@ -746,7 +786,7 @@ describe("module_clone_clone_tests | actual non-interactive authentication", () 
 });
 
 describe("module_clone_clone_tests | populated full baseline", () => {
-  it("clones a genuinely merged populated profile with tracked hashes, tags, upstreams and an unchanged completed repeat", { timeout: 510_000 }, async () => {
+  it("clones a merged populated profile and reads its saved TEST results without console logs", { timeout: 510_000 }, async () => {
     const fixture = await makePopulatedCloneFixture(), cwd = directory("populated 中文 space"), input = { docsUrl: fixture.docsRemote };
     const expected = git(fixture.docsRemote, "ls-tree", "-r", "HEAD").split(/\r?\n/u).filter(Boolean);
     const result = await cloneProject(cwd, input), docs = path.join(cwd, "project-docs");
@@ -758,12 +798,22 @@ describe("module_clone_clone_tests | populated full baseline", () => {
     expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
     expect(git(cwd, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + fixture.hostBranch);
     expect(git(docs, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + fixture.docsBranch);
-    expect(git(docs, "rev-parse", "refs/tags/v1.0")).toBe(git(fixture.docsRemote, "rev-parse", "refs/tags/v1.0"));
+    const tag = "refs/tags/" + POPULATED_CLONE_VERSION;
+    expect(git(docs, "rev-parse", tag)).toBe(git(fixture.docsRemote, "rev-parse", tag));
     expect(git(cwd, "status", "--porcelain", "--untracked-files=all")).toBe("");
     expect(git(docs, "status", "--porcelain", "--untracked-files=all")).toBe("");
     const wrapper = fs.readFileSync(result.wrapper), before = treeHash(cwd);
     expect(wrapper.length).toBeGreaterThan(0); expect((await cloneProject(cwd, input)).resumed).toBe(true);
     expect(treeHash(cwd)).toBe(before); expect(fs.readFileSync(result.wrapper)).toEqual(wrapper);
+
+    const historical = unwrap(await api(cwd).version.inspect({ version: POPULATED_CLONE_VERSION }));
+    expect(historical).toMatchObject({ phase: "merged", bindings: { docs_ref: POPULATED_CLONE_VERSION, code_result: fixture.hostHead },
+      acceptance: { version: POPULATED_CLONE_VERSION, complete: true, uncovered_runs: [] } });
+    expect(historical.acceptance?.evidence.map(({ run_id, status, exit_code }) => ({ run_id, status, exit_code }))
+      .sort((left, right) => left.run_id.localeCompare(right.run_id))).toEqual(
+      POPULATED_CLONE_RUNS.map((run_id) => ({ run_id, status: "passed", exit_code: 0 })));
+    expect(fs.existsSync(path.join(docs, ".meta", "acceptance", POPULATED_CLONE_VERSION, "logs"))).toBe(false);
+    expect(treeHash(cwd)).toBe(before);
   });
 });
 
