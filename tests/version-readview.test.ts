@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { initializeProject } from "../src/init/init-manager.js";
+import { executeOperation } from "../src/api/operations.js";
 import { getSessionContext, queryHistory, queryProjectState } from "../src/orchestration/session-context.js";
 import { openVersion, readVersionSnapshot, VersionManager } from "../src/versioning/version-manager.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
@@ -287,7 +288,13 @@ function artifactFor(delivery){
 }
 function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
 const host={
-  async propose(context){assert.ok(context.context_token);assert.ok(context.evolution);const result=await host.readGraph(context.version);assert.equal(result.ok,true,JSON.stringify(result));return draft(context,result.data);},
+  async propose(context,current){
+    assert.ok(context.context_token);assert.ok(context.evolution);
+    const graph=current??await host.readGraph(context.version).then(result=>{
+      assert.equal(result.ok,true,JSON.stringify(result));return result.data;
+    });
+    return draft(context,graph);
+  },
   async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
   async tdds(){const tasks=[{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},{id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];return [...tasks,{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'}];},
   async review(context){return reviewFixtureInterfaces(context);},
@@ -297,14 +304,14 @@ const host={
 const READVIEW_FLOW_CONTROLLER = String.raw`const {createCoreApi}=await import(process.argv[2]);
 const {queryProjectState,queryHistory}=await import(new URL('./orchestration/session-context.js',process.argv[2]).href);
 const {readVersionHeader,readVersionSnapshot}=await import(new URL('./versioning/version-manager.js',process.argv[2]).href);
+const {bindSources}=await import(new URL('./evidence/registry.js',process.argv[2]).href);
 const {homedir}=await import('node:os');
-const {readMutationSnapshot}=await import(new URL('./specgraph/snapshot.js',process.argv[2]).href);
 const {spawnSync}=await import('node:child_process');
 const project=JSON.parse(process.argv[3]),api=createCoreApi(),observations=[],reports=[];
 const unwrap=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
 const call=(method,input)=>{const[group,name]=method.split('.');return api[group][name](input);};
 const ok=async(method,input)=>unwrap(await call(method,input));
-const ownerReaders={queryProjectState,queryHistory,readVersionSnapshot,readMutationSnapshot};
+const ownerReaders={queryProjectState,queryHistory,readVersionSnapshot};
 const read=(method,input)=>ownerReaders[method](input);
 host.readGraph=version=>call('graph.export',{version,includePendingOrigins:true});
 function git(directory,args){const value=spawnSync('git',['--no-optional-locks',...args],{cwd:directory,encoding:'utf8',windowsHide:true,env:process.env});assert.equal(value.status,0,value.stderr);return value.stdout.trim();}
@@ -312,29 +319,89 @@ function tree(directory){const output={};if(!fs.existsSync(directory))return out
 const heads=()=>[process.cwd(),path.resolve('project-docs')].map(directory=>git(directory,['rev-parse','HEAD']));
 const bytes=()=>tree(path.resolve('project-docs'));
 function noGuidance(value){if(value===null||typeof value!=='object'||value instanceof Uint8Array)return;for(const [key,child]of Object.entries(value)){assert.ok(!['next_action','next_call','required_next_call','NextAction'].includes(key),key);noGuidance(child);}}
-async function observe(version,phase,label){
-  const before=bytes(),state=unwrap(await read('queryProjectState',{project})),actual=unwrap(await read('readVersionSnapshot',{project,version}));
-  assert.equal(state.version.version,version);assert.equal(state.version.phase,phase);assert.deepEqual(state.version,actual);
-  const source=unwrap(await read('readMutationSnapshot',{project,version:{kind:'version',id:version}})),layers=new Map(source.semantic.retiring.flatMap(slice=>slice.chunks).map(chunk=>[chunk.id,chunk.layer]));
-  for(const chunk of source.semantic.chunks)layers.set(chunk.id,chunk.layer);
-  const expected=['prd','fsd','tdd'].map(layer=>({layer,working:[],staged:[],committed:[]}));
-  for(const chunk of actual.chunkStates){const row=expected.find(item=>item.layer===layers.get(chunk.id));assert.ok(row,'Actual graph layer for '+chunk.id);row[chunk.state].push(chunk.id);}
-  for(const row of expected)for(const state of ['working','staged','committed'])row[state].sort();
-  assert.deepEqual(state.layers,expected);assert.deepEqual(unwrap(await read('queryProjectState',{project})),state);
-  const session=await ok('session.get');assert.equal(session.active_version,version);assert.equal(session.phase,phase==='version-confirmed'?'tdd-confirm':phase);
-  for(const row of expected)assert.deepEqual(session.layers[row.layer],{working:row.working.length,staged:row.staged.length,committed:row.committed.length});
-  noGuidance(state);noGuidance(session);assert.deepEqual(bytes(),before);
-  observations.push({version,phase,label,layers:expected});return state;
+const phasesByLayer=['prd','fsd','tdd'];
+const changesByRound=[
+  {
+    [prd]:[prd,prd+':greeting',prd+':obsolete'],
+    [root]:[root,root+':engine',root+':TEST'],
+    [leaf]:[leaf,leaf+':greeting',leaf+':obsolete',leaf+':TEST'],
+    [rootTest]:[rootTest,rootTest+':TEST'], [leafTest]:[leafTest,leafTest+':TEST'],
+    [greet]:[greet,greet+':TEST'], [obsolete]:[obsolete,obsolete+':TEST'],
+  },
+  {
+    [prd]:[prd+':greeting',prd+':suffix'],
+    [root]:[root+':engine',root+':TEST'], [leaf]:[leaf+':greeting',leaf+':TEST'],
+    [rootTest]:[rootTest+':TEST'], [leafTest]:[leafTest+':TEST'], [greet]:[greet],
+  },
+  {},
+];
+let fixtureChanges,projections,previousPhase,expectedBase,baselineEmpty;
+const compareById=(left,right)=>left.id.localeCompare(right.id);
+function expectedLayers(){
+  return phasesByLayer.map(layer=>{
+    const result={layer,working:[],staged:[],committed:[]};
+    for(const chunk of projections.values())if(chunk.layer===layer)result[chunk.state].push(chunk.id);
+    for(const state of ['working','staged','committed'])result[state].sort();
+    return result;
+  });
 }
-async function noActive(){const before=bytes(),state=unwrap(await read('queryProjectState',{project}));assert.equal(state.version,null);assert.equal(state.project.specificationState,'populated');assert.deepEqual(state.layers,[]);assert.equal(state.generation,null);assert.equal(state.acceptance,null);const session=await ok('session.get');assert.equal(session.active_version,null);assert.equal(session.baseline_empty,false);for(const layer of Object.values(session.layers))assert.deepEqual(layer,{working:0,staged:0,committed:0});noGuidance(state);assert.deepEqual(bytes(),before);return state;}
+async function observe(version,phase,label){
+  const summary=await ok('session.get');
+  const state=unwrap(await readVersionSnapshot({project,version}));
+  assert.equal(state.version,version,label);assert.equal(state.phase,phase,label);
+  assert.equal(state.basedOn,expectedBase,label);
+  assert.deepEqual([...state.chunkStates].sort(compareById),[...projections.values()].sort(compareById),label);
+  assert.equal(summary.project_root,project.cwd,label);assert.equal(summary.active_version,version,label);
+  assert.equal(summary.phase,phase==='version-confirmed'?'tdd-confirm':phase,label);
+  assert.equal(summary.baseline_empty,baselineEmpty,label);assert.deepEqual(summary.pending_origins??[],[],label);
+  const layers=expectedLayers();
+  for(const row of layers)assert.deepEqual(summary.layers[row.layer],{working:row.working.length,staged:row.staged.length,committed:row.committed.length},label+' '+row.layer);
+  noGuidance(state);noGuidance(summary);
+  previousPhase=phase;
+  observations.push({version,phase,label,layers});return state;
+}
+async function observeApply(version,layer,task,applied,ids,proposal){
+  const phase=layer+'-creating',label='applied '+layer+' '+task.id;
+  const expected=ids.map(id=>({id,action:round===1||id===prd+':suffix'?'add':'modify'}));
+  assert.equal(applied.mode,'written',label);
+  assert.deepEqual([...applied.evolution.decisions].sort(compareById),expected.sort(compareById),label);
+  const affected=expected.map(item=>({...item,layer,state:'working'}));
+  for(const item of affected)projections.set(item.id,item);
+  if(previousPhase!==phase){await observe(version,phase,label);return;}
+  if(affected.length===0)return;
+  const file=task.file??fileOf(task.id);
+  assert.equal(applied.file,file,label);
+  const body=fs.readFileSync(path.join(project.cwd,'project-docs','versions',version,file),'utf8');
+  for(const id of ids){
+    const marker='<!-- @id:'+id+' -->\n',start=body.indexOf(marker);
+    assert.ok(start>=0&&body.lastIndexOf(marker)===start,label+' '+id);
+    const next=body.indexOf('\n<!-- @id:',start+marker.length);
+    const expected=proposal.decisions.find(item=>item.id===id).content;
+    assert.equal(body.slice(start,next<0?undefined:next+1).trimEnd(),expected.trimEnd(),label+' '+id);
+  }
+}
+async function observeConfirmation(version,layer,result){
+  assert.equal(result.version,version);
+  const currentIds = layer==='prd' ? [prd, prd+':greeting', prd+':obsolete', ...(version===versionA ? [] : [prd+':suffix'])] :
+    layer==='fsd' ? [root, root+':TEST', root+':engine', leaf, leaf+':TEST', leaf+':greeting', leaf+':obsolete'] :
+    [rootTest, rootTest+':TEST', leafTest, leafTest+':TEST', greet, greet+':TEST', obsolete, obsolete+':TEST'];
+  assert.deepEqual([...result.confirmed].sort(),currentIds.sort());
+  for(const row of projections.values())if(row.layer===layer)row.state='committed';
+  return await observe(version,layer+'-confirm','confirmed '+layer.toUpperCase()+' '+version);
+}
+async function noActive(){const before=bytes(),state=unwrap(await read('queryProjectState',{project}));assert.equal(state.version,null);assert.equal(state.project.specificationState,'populated');assert.deepEqual(state.layers,[]);assert.equal(state.generation,null);assert.equal(state.acceptance,null);const session=await ok('session.get');assert.equal(session.active_version,null);assert.equal(session.phase,null);assert.equal(session.baseline_empty,false);for(const layer of Object.values(session.layers))assert.deepEqual(layer,{working:0,staged:0,committed:0});noGuidance(state);assert.deepEqual(bytes(),before);return state;}
 async function write(layer,task,request,version,emptyOnly=false){
-  const decomposing=task.parentSplit!==undefined,method=decomposing?'fsd.decompose':layer+'.create',selection=layer==='tdd'?selectedTddInput(task,await ok('graph.export',{version,includePendingOrigins:true})):null;
+  const decomposing=task.parentSplit!==undefined,method=decomposing?'fsd.decompose':layer+'.create';
+  const current=layer==='tdd'?await ok('graph.export',{version,includePendingOrigins:true}):null;
+  const selection=current===null?null:selectedTddInput(task,current);
   const intent=selection!==null?selection.intent:decomposing?{parentSplit:task.parentSplit,childRootId:task.childRootId,...(task.file===undefined?{}:{file:task.file})}:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent}),...(task.file===undefined?{}:{file:task.file})};
   const context=await ok(method,{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{})}});
-  assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);const proposal=await host.propose(context);
+  assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);const proposal=await host.propose(context,current);
   if(emptyOnly){assert.equal(layer,'fsd');assert.deepEqual(proposal.decisions,[],'The current module closes its obligation without a body change');assert.deepEqual(proposal.graph,graph());}
-  await ok(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...(layer==='prd'?{userRequest:request}:{}),...proposal}});
-  await observe(version,layer+'-creating','applied '+layer+' '+task.id);
+  const applied=await ok(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...(layer==='prd'?{userRequest:request}:{}),...proposal}});
+  const ids=emptyOnly?[]:fixtureChanges[task.id]??[];
+  await observeApply(version,layer,task,applied,ids,proposal);
+  if(!emptyOnly)delete fixtureChanges[task.id];
 }
 async function closeCurrentFsdTests(version,request){
   const before=await ok('version.inspect',{version}),actualGraph=await ok('graph.export',{version,includePendingOrigins:true}),tasks=currentFsdClosureTasks(before,actualGraph);
@@ -357,15 +424,16 @@ async function closeCurrentTddTests(version,request){
   const beforeDocuments=documents(),tasks=[...files.values()].sort((a,b)=>a.file.localeCompare(b.file));
   assert.ok(tasks.length<=Object.keys(targets).length,'One finite pass cannot exceed this fixture current TDD files');
   for(const task of tasks){
-    const selection=selectedTddInput(task,await ok('graph.export',{version,includePendingOrigins:true}));
+    const current=await ok('graph.export',{version,includePendingOrigins:true});
+    const selection=selectedTddInput(task,current);
     assert.equal(selection.origin,null);assert.equal(selection.intent.file,task.file);
     const context=await ok('tdd.create',{...selection.intent,evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
     assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);
-    const proposal=await host.propose(context);
+    const proposal=await host.propose(context,current);
     assert.deepEqual(proposal.decisions,[],'The current TDD closes its obligation without a body change');
     assert.equal(canonicalFact(proposal.graph),canonicalFact(graph()),'TEST closure cannot alter graph');
-    await ok('tdd.create',{...selection.intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...proposal}});
-    await observe(version,'tdd-creating','unchanged current TDD TEST '+task.id);
+    const applied=await ok('tdd.create',{...selection.intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...proposal}});
+    await observeApply(version,'tdd',task,applied,[],proposal);
   }
   assert.deepEqual(documents(),beforeDocuments,'Finite TDD TEST closure preserves all specification document bytes');
   const afterGraph=await ok('graph.export',{version,includePendingOrigins:true});
@@ -377,9 +445,11 @@ const versionA='v0.2',versionB='v0.10',versionC='v0.3';
 async function design(version,iteration){
   round=iteration===1?1:2;
   const request=iteration===1?'建立完整只读状态产品与父子验收':iteration===2?'保留身份、修改问候并新增共享需求':'分析完整需求，沿用已满足的现行设计';
+  fixtureChanges={...changesByRound[iteration-1]};
+  projections=new Map();previousPhase=null;
+  expectedBase=iteration===1?null:iteration===2?versionA:versionB;baselineEmpty=iteration===1;
   await ok('version.create',{version});
-  const opened=await observe(version,'empty','opened '+version);
-  assert.equal(opened.version.basedOn,iteration===1?null:iteration===2?versionA:versionB);
+  await observe(version,'empty','opened '+version);
   if(iteration===2){
     const metadata=path.join(project.metaRoot,'versions',versionA+'.yaml'),original=fs.readFileSync(metadata);
     // Deliberate historical fault: valid identity fields with a large invalid changes value.
@@ -389,15 +459,17 @@ async function design(version,iteration){
     try{
       const before=bytes(),header=unwrap(await readVersionHeader({project}));
       assert.equal(header.version,versionB);assert.equal(header.phase,'empty');assert.equal(header.basedOn,versionA);
+      const summary=await ok('session.get');
+      assert.equal(summary.active_version,versionB);assert.equal(summary.phase,'empty');assert.equal(summary.baseline_empty,false);
       const selected=await readVersionSnapshot({project,version:versionA});
       assert.equal(selected.ok,false);assert.equal(selected.code,'SOURCE_INVALID');assert.deepEqual(bytes(),before);
     }finally{fs.writeFileSync(metadata,original);}
   }
-  await write('prd',{id:prd},request,version);await ok('prd.confirm');
-  const prdState=await observe(version,'prd-confirm','confirmed PRD '+version);
+  await write('prd',{id:prd},request,version);
+  const prdState=await observeConfirmation(version,'prd',await ok('prd.confirm'));
   const expected=iteration===1?[[prd,'add'],[prd+':greeting','add'],[prd+':obsolete','add']]:
     iteration===2?[[prd+':greeting','modify'],[prd+':suffix','add']]:[];
-  assert.deepEqual(prdState.version.chunkStates.map(item=>[item.id,item.action,item.state]).sort(),
+  assert.deepEqual(prdState.chunkStates.map(item=>[item.id,item.action,item.state]).sort(),
     expected.map(([id,action])=>[id,action,'committed']).sort());
   for(const task of await host.modules())await write('fsd',task,request,version);await closeCurrentFsdTests(version,request);
   const context=await ok('fsd.confirm',{reviewContext:true}),submission=await host.review(context);
@@ -406,17 +478,16 @@ async function design(version,iteration){
     return target!==undefined&&item.checks.length===target.criteria.length&&item.checks.every(check=>check.verdict==='supported')&&
       canonicalFact(item.scenarios.map(scenario=>scenario.kind).sort())===canonicalFact([...target.required_scenario_kinds].sort());
   }),'Every applicable criterion and actual required scenario must match complete source lines');
-  await ok('fsd.confirm',{review:submission});
-  const fsdState=await observe(version,'fsd-confirm','confirmed FSD '+version);
-  assert.deepEqual(fsdState.layers.find(row=>row.layer==='fsd').committed,
+  const fsdState=await observeConfirmation(version,'fsd',await ok('fsd.confirm',{review:submission}));
+  assert.deepEqual(fsdState.chunkStates.filter(row=>row.layer==='fsd'&&row.state==='committed').map(row=>row.id).sort(),
     (iteration===1?[root,root+':TEST',root+':engine',leaf,leaf+':TEST',leaf+':greeting',leaf+':obsolete']:
       iteration===2?[root+':TEST',root+':engine',leaf+':TEST',leaf+':greeting']:[]).sort());
   for(const task of await host.tdds())await write('tdd',task,request,version);await closeCurrentTddTests(version,request);
-  await ok('tdd.confirm');
-  const tddState=await observe(version,'tdd-confirm','confirmed TDD '+version);
+  const tddState=await observeConfirmation(version,'tdd',await ok('tdd.confirm'));
+  assert.deepEqual(fixtureChanges,{},'Each independently expected sparse change was applied');
   const changedRoots=iteration===1?[rootTest,leafTest,greet,obsolete]:iteration===2?[rootTest,leafTest,greet]:[];
-  for(const change of tddState.version.chunkStates)assert.ok(['add','modify'].includes(change.action),change.id);
-  assert.deepEqual(tddState.layers.find(row=>row.layer==='tdd').committed,
+  for(const change of tddState.chunkStates)assert.ok(['add','modify'].includes(change.action),change.id);
+  assert.deepEqual(tddState.chunkStates.filter(row=>row.layer==='tdd'&&row.state==='committed').map(row=>row.id).sort(),
     (iteration===1?changedRoots.flatMap(id=>[id,id+':TEST']):iteration===2?[rootTest+':TEST',leafTest+':TEST',greet]:[]).sort());
   assert.deepEqual((await ok('version.status',{version})).by_action,iteration===1?{add:18}:iteration===2?{add:1,modify:8}:{});
   return changedRoots;
@@ -428,16 +499,78 @@ async function corruptions(version){
 async function generate(version,roots){
   for(const owner of roots){const delivery=await ok('delivery.prepare',{version,tddRootId:owner});await host.generate(delivery);await ok('generation.registerReceipt',{generationToken:delivery.generation_token});}
   assert.equal((await ok('generation.verifyReceipts',{version})).passed,true);
+  const before=bytes(),state=unwrap(await queryProjectState({project,version}));
+  assert.equal(state.version.version,version);assert.equal(state.version.phase,'tdd-confirm');
+  assert.deepEqual(state.layers,expectedLayers());assert.equal(state.generation.check.passed,true);
+  const selected={kind:'version',id:version};
+  const deliveries=state.generation.deliveries.filter(item=>item.active&&item.version.id===version);
+  const receipts=state.generation.receipts.filter(item=>item.active&&item.version.id===version);
+  assert.deepEqual(deliveries.map(item=>item.target).sort(),roots.map(id=>targets[id]).sort());
+  assert.deepEqual(receipts.map(item=>item.target).sort(),roots.map(id=>targets[id]).sort());
+  for(const owner of roots){
+    const target=targets[owner],delivery=deliveries.find(item=>item.target===target),receipt=receipts.find(item=>item.target===target);
+    assert.deepEqual(delivery.version,selected);assert.deepEqual(receipt.version,selected);
+    assert.equal(delivery.tdd,fileOf(owner));assert.equal(receipt.tdd,fileOf(owner));
+    assert.equal(receipt.deliveryId,delivery.id);assert.equal(receipt.artifactAction,'write');
+    assert.equal(receipt.artifactSha256,createHash('sha256').update(fs.readFileSync(target)).digest('hex'));
+  }
+  assert.deepEqual(unwrap(await queryProjectState({project,version})),state);
+  noGuidance(state);assert.deepEqual(bytes(),before);
+}
+function fixtureCodeFingerprint(){
+  const artifacts=Object.values(targets).sort((a,b)=>a.localeCompare(b)).map(file=>({
+    path:file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+  }));
+  return createHash('sha256').update(canonicalFact(artifacts)).digest('hex');
+}
+function storedExecution(record,version,codeFingerprint){
+  assert.ok(record,'Expected the original execution in the acceptance ledger');
+  assert.equal(record.kind,'acceptance');assert.equal(record.schema,'acceptance/1');assert.equal(record.version,version);
+  const bytes=Buffer.from(record.payload),payload=JSON.parse(bytes.toString('utf8'));
+  assert.equal(record.payloadHash,createHash('sha256').update(bytes).digest('hex'),record.id);
+  assert.deepEqual(Object.keys(payload).sort(),['command','evidence','materialFingerprint','schema'],record.id);
+  assert.equal(payload.schema,'ait-acceptance-result/1');
+  assert.equal(payload.evidence.id,record.id);assert.equal(payload.evidence.logRef,null);
+  assert.match(payload.materialFingerprint,/^[a-f0-9]{64}$/);
+  const sources=record.manifest.sources.filter(source=>source.id.startsWith('acceptance-round:'));
+  assert.equal(sources.length,1,record.id);
+  const [source]=sources;
+  const identity=/^acceptance-round:(acceptance\.run|version\.confirm):([A-Za-z0-9_-]{8,128})$/.exec(source.id);
+  assert.ok(identity,source.id);
+  assert.deepEqual(source,{kind:'command',id:source.id,view:'current',projection:'record',
+    version:{kind:'version',id:version},state:'loaded',sha256:codeFingerprint},record.id);
+  return {payload,source,purpose:identity[1],roundId:identity[2]};
+}
+function assertSuccessfulRound(ledger,observed,version,codeFingerprint,purpose){
+  const roundIds=new Set();
+  for(const item of observed){
+    const execution=storedExecution(ledger.find(record=>record.id===item.evidence_id),version,codeFingerprint);
+    assert.equal(execution.purpose,purpose,item.run_id);
+    assert.equal(execution.payload.evidence.runId,item.run_id);
+    assert.equal(execution.payload.evidence.status,'passed');
+    roundIds.add(execution.roundId);
+  }
+  assert.equal(roundIds.size,1);
+  return [...roundIds][0];
 }
 async function finish(version,first){
   const required=(await ok('version.inspect',{version})).acceptance.required_runs,runs=required.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
-  const parent=runs.find(run=>run.id==='module_root'),child=runs.find(run=>run.id==='module_leaf');assert.ok(parent&&child);parent.after=[child.id];
+  const parent=runs.find(run=>run.id==='module_root'),child=runs.find(run=>run.id==='module_leaf');
+  const dependent=runs.find(run=>run.id==='module_root_independent');
+  assert.ok(parent&&child&&dependent);parent.after=[child.id];dependent.after=[parent.id];
   if(first){
     const missing=await call('version.confirm',{version});assert.equal(missing.ok,false);assert.match(JSON.stringify(missing),/acceptance|test/i);
     const failing=runs.map(run=>run.id===parent.id?{...run,command:'"'+process.execPath+'" -e "process.exit(7)"'}:run);
     await ok('acceptance.set',{command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:failing}});const failed=await ok('acceptance.run');assert.equal(failed.passed,false);assert.equal(failed.ran,true);assert.equal(failed.exitCode,7);
     const before=bytes(),state=unwrap(await read('queryProjectState',{project})),history=unwrap(await read('queryHistory',{project,version}));
-    for(const records of [state.acceptance,history.acceptance]){assert.equal(records.check.passed,false);assert.ok(records.evidence.some(item=>item.runId===child.id&&item.status==='passed'));assert.ok(records.evidence.some(item=>item.runId===parent.id&&item.status==='failed'&&item.exitCode===7));}
+    for(const records of [state.acceptance,history.acceptance]){
+      assert.equal(records.check.passed,false);
+      assert.ok(records.evidence.some(item=>item.runId===child.id&&item.status==='passed'));
+      assert.ok(records.evidence.some(item=>item.runId===parent.id&&item.status==='failed'&&item.exitCode===7));
+      const skipped=records.evidence.find(item=>item.runId===dependent.id);
+      assert.equal(skipped?.status,'not-run');assert.equal(skipped.startedAt,null);assert.equal(skipped.exitCode,null);
+      assert.match(skipped.reason,/prerequisite/i);
+    }
     noGuidance(state);noGuidance(history);assert.deepEqual(bytes(),before);observations.push({version,label:'parent failed while child passed',parent:parent.id,child:child.id});
     const rejected=await call('version.confirm',{version});assert.equal(rejected.ok,false);assert.match(JSON.stringify(rejected),/acceptance|test/i);
   }
@@ -452,11 +585,20 @@ async function finish(version,first){
     }
     return outcome.layered.evidence;
   }
+  const codeFingerprint=fixtureCodeFingerprint();
   const independent=version===versionC?[]:successfulRun(await ok('acceptance.run'));
   const initial=successfulRun((await ok('version.confirm',{version})).acceptance);
   assert.ok(initial.every(item=>!independent.some(previous=>previous.evidence_id===item.evidence_id)), 'The final confirmation runs its own TEST set');
-  let final=initial;
+  const initialLedger=unwrap(await queryProjectState({project,version})).acceptance.ledger.records;
+  const initialRound=assertSuccessfulRound(initialLedger,initial,version,codeFingerprint,'version.confirm');
+  if(independent.length>0){
+    const independentRound=assertSuccessfulRound(initialLedger,independent,version,codeFingerprint,'acceptance.run');
+    assert.notEqual(initialRound,independentRound);
+  }
+  let final=initial,finalRound=initialRound;
   if(first){
+    let failedExecution;
+    let failedEvidence;
     // Use the same confirmed plan. Its real parent TEST fails when the fixture marker is present.
     fs.writeFileSync('fail-parent','fail this run only\n');
     try {
@@ -464,16 +606,45 @@ async function finish(version,first){
       assert.equal(rejected.ok,false);assert.match(JSON.stringify(rejected),/acceptance|test/i);
       const state=unwrap(await read('queryProjectState',{project}));
       assert.equal(state.version.confirmationToken,null);
-      assert.ok(state.acceptance.evidence.some(item=>item.runId===parent.id&&item.status==='failed'&&item.exitCode===1));
+      const failed=state.acceptance.evidence.find(item=>item.runId===parent.id&&item.status==='failed'&&item.exitCode===1);
+      assert.ok(failed);assert.equal(state.acceptance.check.passed,false);
+      const ledger=state.acceptance.ledger.records;
+      failedExecution=storedExecution(ledger.find(record=>record.id===failed.id),version,codeFingerprint);
+      assert.equal(failedExecution.purpose,'version.confirm');assert.deepEqual(failedExecution.payload.evidence,failed);
+      assert.notEqual(failedExecution.roundId,initialRound);
+      const failedExecutions=ledger.map(record=>storedExecution(record,version,codeFingerprint))
+        .filter(item=>item.source.id===failedExecution.source.id).map(item=>item.payload.evidence);
+      failedEvidence=new Map(failedExecutions.map(item=>[item.runId,item]));
+      assert.deepEqual([...failedEvidence.keys()].sort(),expectedRuns);
+      assert.ok(failedExecutions.every(item=>!initial.some(previous=>previous.evidence_id===item.id)), 'A fresh confirmation after success starts a new TEST round');
+      const skipped=failedEvidence.get(dependent.id);
+      assert.equal(skipped.status,'not-run');assert.equal(skipped.startedAt,null);assert.match(skipped.reason,/prerequisite/i);
+      for(const id of expectedRuns.filter(id=>id!==parent.id&&id!==dependent.id))assert.equal(failedEvidence.get(id).status,'passed',id);
       const attemptedMerge=await call('version.merge',{version});
       assert.equal(attemptedMerge.ok,false);
     }finally{fs.unlinkSync('fail-parent');}
     final=successfulRun((await ok('version.confirm',{version})).acceptance);
-    assert.ok(final.every(item=>!initial.some(previous=>previous.evidence_id===item.evidence_id)),'Retry must execute every required TEST again');
+    const rerun=[parent.id,dependent.id].sort();
+    assert.deepEqual(final.filter(item=>item.evidence_id!==failedEvidence.get(item.run_id).id).map(item=>item.run_id).sort(),rerun);
+    const ledger=unwrap(await queryProjectState({project,version})).acceptance.ledger.records;
+    finalRound=assertSuccessfulRound(ledger,final,version,codeFingerprint,'version.confirm');
+    assert.equal(finalRound,failedExecution.roundId);
+    const actual=ledger.map(record=>storedExecution(record,version,codeFingerprint))
+      .filter(item=>item.source.id===failedExecution.source.id).map(item=>item.payload.evidence);
+    assert.deepEqual(actual.filter(item=>item.id!==failedEvidence.get(item.runId).id).map(item=>item.runId).sort(),rerun);
+    for(const item of final.filter(item=>!rerun.includes(item.run_id))){
+      const retained=failedEvidence.get(item.run_id);
+      assert.equal(item.started_at,retained.startedAt,item.run_id);
+      assert.equal(item.finished_at,retained.finishedAt,item.run_id);
+    }
+    assert.ok(actual.some(item=>item.id===failedEvidence.get(parent.id).id&&item.status==='failed'));
+    assert.ok(actual.some(item=>item.id===failedEvidence.get(dependent.id).id&&item.status==='not-run'));
   }
   const confirmed=await observe(version,'version-confirmed','final confirmation '+version);
-  assert.equal(typeof confirmed.version.confirmationToken,'string');
+  assert.equal(typeof confirmed.confirmationToken,'string');
   const hostBeforeMerge=heads()[0];
+  assert.equal(confirmed.binding.hostCommit,hostBeforeMerge);
+  assert.equal(confirmed.binding.docsAnchor,version);
   assert.equal((await ok('version.merge',{version})).git,'committed');
   assert.equal(heads()[0],hostBeforeMerge);
   const docs=path.resolve('project-docs'),docsCommit=heads()[1];
@@ -482,8 +653,12 @@ async function finish(version,first){
   assert.equal(docsRef,version);assert.equal(git(docs,['rev-parse','refs/tags/'+docsRef]),docsCommit);
   await noActive();
   const before=bytes(),selected=unwrap(await read('queryHistory',{project,version}));
-  assert.equal(selected.versions.find(item=>item.version===version).phase,'merged');assert.equal(selected.acceptance.check.passed,true);
+  const merged=selected.versions.find(item=>item.version===version);
+  assert.equal(merged.phase,'merged');assert.equal(merged.basedOn,expectedBase);
+  assert.deepEqual(merged.binding,{docsCommit:null,hostCommit:hostBeforeMerge,docsAnchor:version,codeBase:confirmed.binding.codeBase});
+  assert.equal(selected.acceptance.check.passed,true);
   assert.deepEqual(selected.acceptance.evidence.map(item=>item.id).sort(),final.map(item=>item.evidence_id).sort());
+  assert.equal(assertSuccessfulRound(selected.acceptance.ledger.records,final,version,codeFingerprint,'version.confirm'),finalRound);
   assert.ok(selected.acceptance.evidence.every(item=>item.status==='passed'&&item.exitCode===0&&item.logRef===null));
   noGuidance(selected);assert.deepEqual(bytes(),before);reports.push({version,requiredRuns:required.length,merged:true});
   return selected;
@@ -507,8 +682,14 @@ async function relocatedHistory(updated,unchanged){
   // Model an archived result and an archived reference using genuine executions from the copied project.
   const original=updated.acceptance.evidence.find(item=>item.runId==='module_root');
   const later=unchanged.acceptance.evidence.find(item=>item.runId===original.runId);
-  const physical=(records,id)=>JSON.parse(Buffer.from(records.ledger.records.find(item=>item.id===id).payload).toString('utf8'));
-  const originalPayload=physical(updated.acceptance,original.id),laterPayload=physical(unchanged.acceptance,later.id);
+  const codeFingerprint=fixtureCodeFingerprint();
+  function physical(records,version,id){
+    const execution=storedExecution(records.ledger.records.find(item=>item.id===id),version,codeFingerprint);
+    assert.equal(execution.purpose,'version.confirm');
+    return execution;
+  }
+  const originalPayload=physical(updated.acceptance,versionB,original.id).payload;
+  const laterPayload=physical(unchanged.acceptance,versionC,later.id).payload;
   assert.equal(originalPayload.materialFingerprint,laterPayload.materialFingerprint);
   const logRef=path.join(project.metaRoot,'acceptance',versionB,'logs','module_root.log');
   const logSha256=createHash('sha256').update('Archived parent TEST output unavailable on this machine\n').digest('hex');
@@ -520,6 +701,10 @@ async function relocatedHistory(updated,unchanged){
     const recordFile=path.join(path.dirname(indexFile),'records',digest(id)+'.json');
     const envelope=JSON.parse(fs.readFileSync(recordFile,'utf8')),index=JSON.parse(fs.readFileSync(indexFile,'utf8'));
     assert.equal(envelope.record.id,id);
+    const {source}=physical(records,version,id),manifest=envelope.record.manifest;
+    const legacySources=manifest.sources.filter(entry=>entry.id!==source.id);
+    assert.equal(legacySources.length,manifest.sources.length-1,id);
+    envelope.record.manifest=unwrap(bindSources({policyVersion:manifest.policyVersion,sources:legacySources}));
     const payloadBytes=Buffer.from(canonicalFact(payload)+'\n'),payloadHash=digest(payloadBytes);
     envelope.record.payloadBase64=payloadBytes.toString('base64');envelope.record.payloadHash=payloadHash;
     const envelopeBytes=Buffer.from(canonicalFact(envelope)+'\n');
@@ -527,11 +712,20 @@ async function relocatedHistory(updated,unchanged){
     fs.writeFileSync(recordFile,envelopeBytes);fs.writeFileSync(indexFile,canonicalFact(index)+'\n');
     const confirmationFile=path.join(copy.metaRoot,'spec-confirmations',version+'.json');
     const confirmation=JSON.parse(fs.readFileSync(confirmationFile,'utf8'));
-    const {instanceId,...request}=confirmation.request;
-    confirmation.schema='ait-final-confirmation/1';confirmation.request={...request,creationMutationId:instanceId};
+    if(confirmation.schema==='ait-final-confirmation/2'){
+      const {instanceId,...request}=confirmation.request;
+      confirmation.schema='ait-final-confirmation/1';confirmation.request={...request,creationMutationId:instanceId};
+    }
     confirmation.result.acceptance.evidence=confirmation.result.acceptance.evidence.map(item=>item.id===id?evidence:item);
     fs.writeFileSync(confirmationFile,canonicalFact(confirmation)+'\n');
     return {payloadHash,recordFile};
+  }
+  // All selected results in a legacy confirmation belong to the legacy format.
+  // Keep each actual run and its timestamps, hash and version binding from the copied fixture.
+  for(const [version,history,selected] of [[versionB,updated,original],[versionC,unchanged,later]]){
+    for(const item of history.acceptance.evidence.filter(item=>item.id!==selected.id)){
+      replaceArchive(history.acceptance,version,item.id,physical(history.acceptance,version,item.id).payload,item);
+    }
   }
   const saved=replaceArchive(updated.acceptance,versionB,original.id,{...originalPayload,evidence:{...legacy,attempt:1},logSha256},legacy);
   const pointer={version:versionB,recordId:original.id,payloadHash:saved.payloadHash};
@@ -652,6 +846,9 @@ describe("unit_session_context", () => {
       expect(state).toMatchObject({ project: { projectModel: "spec-evolution/1", specificationState: "empty" }, version: null,
         layers: [], generation: null, acceptance: null });
       expect(await queryProjectState({ project })).toEqual({ ok: true, data: state });
+      expect(await executeOperation(root, "session.get", undefined)).toMatchObject({ active_version: null,
+        phase: null, baseline_empty: true, layers: Object.fromEntries(["prd", "fsd", "tdd"].map(
+          (layer) => [layer, { working: 0, staged: 0, committed: 0 }])) });
       expect(await queryHistory({ project })).toEqual({ ok: true, data: { versions: [], generation: null, acceptance: null } });
       noGuidance(state); expect(tree(root)).toEqual(before); expect(before.some(([file]) => file.endsWith("/state.md"))).toBe(false);
     });
@@ -696,10 +893,21 @@ describe("unit_session_context", () => {
       try {
         const summary = data(await queryHistory({ project }), "default lightweight owner history");
         expect(summary.versions.map((entry) => entry.version)).toEqual([VERSION]); expect(summary.generation).toBeNull(); expect(summary.acceptance).toBeNull();
+        expect(spy.mock.calls.filter(([input]) => selectedEvidence(input))).toEqual([]);
+        const session = await executeOperation(root, "session.get", undefined);
+        expect(session).toMatchObject({ project_root: root, active_version: VERSION, phase: "empty", baseline_empty: true,
+          layers: { prd: { working: 0, staged: 0, committed: 0 }, fsd: { working: 0, staged: 0, committed: 0 }, tdd: { working: 0, staged: 0, committed: 0 } } });
+        expect(session).not.toHaveProperty("pending_origins");
+        expect(await executeOperation(root, "session.get", undefined)).toEqual(session);
         expect(spy.mock.calls.filter(([input]) => selectedEvidence(input))).toEqual([]); spy.mockClear();
         const selected = data(await queryHistory({ project, version: VERSION }), "explicit complete selected evidence");
         expect(selected.generation).not.toBeNull(); expect(selected.acceptance).not.toBeNull();
-        expect(spy.mock.calls.some(([input]) => selectedEvidence(input))).toBe(true);
+        expect(spy.mock.calls.some(([input]) => selectedEvidence(input))).toBe(true); spy.mockClear();
+        const state = data(await queryProjectState({ project }), "explicit detailed state at the same active version");
+        expect(state.version?.version).toBe(VERSION);
+        expect(state.generation).not.toBeNull(); expect(state.acceptance).not.toBeNull();
+        expect(spy.mock.calls.filter(([input]) => selectedEvidence(input)).map(([input]) => input.kind))
+          .toEqual(expect.arrayContaining(["generation", "acceptance"]));
         noGuidance(selected);
       } finally { spy.mockRestore(); }
       expect(tree(root)).toEqual(before);
@@ -743,13 +951,29 @@ describe("unit_session_context", () => {
       try {
         const copied = original.toString("utf8").replace(/^version:.*$/m, "version: v2.0"); expect(copied).not.toBe(original.toString("utf8"));
         fs.writeFileSync(other, copied);
-        const conflicted = tree(root); expect(await queryProjectState({ project })).toMatchObject({ ok: false, code: "ACTIVE_VERSION_CONFLICT" }); expect(tree(root)).toEqual(conflicted);
+        const conflicted = tree(root);
+        expect(await queryProjectState({ project })).toMatchObject({ ok: false, code: "ACTIVE_VERSION_CONFLICT" });
+        await expect(executeOperation(root, "session.get", undefined)).rejects.toMatchObject({ code: "ACTIVE_VERSION_CONFLICT" });
+        expect(tree(root)).toEqual(conflicted);
       } finally { if (fs.existsSync(other)) fs.unlinkSync(other); }
       try {
         fs.writeFileSync(metadata, "negative fault: [broken metadata\n"); const corrupted = tree(root);
         expect((await queryProjectState({ project })).ok).toBe(false); expect((await queryHistory({ project })).ok).toBe(false);
+        await expect(executeOperation(root, "session.get", undefined)).rejects.toMatchObject({ code: "SOURCE_INVALID" });
         expect(tree(root)).toEqual(corrupted);
       } finally { fs.writeFileSync(metadata, original); }
+      // Negative source fault: pending-origin metadata is relevant even to the lightweight summary.
+      const pending = path.join(project.metaRoot, "spec-retiring", VERSION + ".json");
+      const previous = fs.existsSync(pending) ? fs.readFileSync(pending) : null;
+      fs.mkdirSync(path.dirname(pending), { recursive: true });
+      try {
+        fs.writeFileSync(pending, JSON.stringify({ schema: "ait-spec-retiring/2", continuation: { origins: "invalid" } }));
+        const corrupted = tree(root);
+        await expect(executeOperation(root, "session.get", undefined)).rejects.toMatchObject({ code: "SOURCE_INVALID" });
+        expect(tree(root)).toEqual(corrupted);
+      } finally {
+        if (previous === null) fs.unlinkSync(pending); else fs.writeFileSync(pending, previous);
+      }
       expect(data(await readVersionSnapshot({ project }), "original source restored after negative fault").version).toBe(VERSION);
     });
   });

@@ -6,7 +6,7 @@ import { loadModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import type * as Protocol from "../protocol/types.js";
 import { inspectProject, type Inspection } from "../init/init-manager.js";
-import { readVersionHistory, readVersionSnapshot, type VersionState } from "../versioning/version-manager.js";
+import { readVersionHistory, readVersionSnapshot, type SessionFacts, type VersionState } from "../versioning/version-manager.js";
 import { readSpecSnapshot } from "../specgraph/snapshot.js";
 import * as Generation from "./generation-receipts.js";
 import * as Acceptance from "../evidence/acceptance.js";
@@ -105,7 +105,17 @@ export interface History {
 function queryFailure(code: Protocol.ErrorCode, error: string): Protocol.Failure {
   return { ok: false, code, error };
 }
-function queryInput(value: unknown): value is { project: Protocol.ProjectContext; version?: string } {
+interface StateQueryInput {
+  project: Protocol.ProjectContext;
+  version?: Protocol.VersionId;
+}
+
+interface SessionQueryInput {
+  project: Protocol.ProjectContext;
+  projection: "session";
+}
+
+function queryInput(value: unknown): value is StateQueryInput {
   if (value === null || typeof value !== "object" || Array.isArray(value) ||
     Object.prototype.toString.call(value) !== "[object Object]") return false;
   const input = value as Record<string, unknown>;
@@ -148,8 +158,13 @@ async function stateEvidence(project: Protocol.ProjectContext, version: VersionS
   const acceptance = await Acceptance.readAcceptanceRecords({ project, version: version.version }); if (!acceptance.ok) return acceptance;
   return { ok: true, data: { generation: generation.data, acceptance: acceptance.data } };
 }
-export async function queryProjectState(input: { project: Protocol.ProjectContext; version?: Protocol.VersionId }): Protocol.AsyncResult<State> {
+export function queryProjectState(input: SessionQueryInput): Protocol.AsyncResult<SessionFacts>;
+export function queryProjectState(input: StateQueryInput): Protocol.AsyncResult<State>;
+export async function queryProjectState(input: StateQueryInput | SessionQueryInput): Protocol.AsyncResult<State | SessionFacts> {
   try {
+    if (input !== null && typeof input === "object" && "projection" in input) {
+      return await readVersionSnapshot(input);
+    }
     if (!queryInput(input)) return queryFailure("USAGE_ERROR", "Project state query input is invalid");
     const inspection = await checkedInspection(input.project); if (!inspection.ok) return inspection;
     const project = { ...input.project }; const selected = input.version;

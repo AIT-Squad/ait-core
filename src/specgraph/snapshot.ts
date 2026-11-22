@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { TextDecoder } from "node:util";
 
-import { parseSpecDocument } from "../doc-model/chunk-parser.js";
+import { isLegalChunkId, parseSpecDocument } from "../doc-model/chunk-parser.js";
 import {
   BaselineIndexSchema,
   SpecGraphSchema,
@@ -17,7 +17,11 @@ import {
   SpecsTestCoverageSchema,
   VersionIndexSchema,
   VersionMetaSchema,
+  encodeIndexedGraph,
+  encodeIndexedHistory,
+  encodeIndexedIndex,
   finalizeCapturedMutation,
+  hashIndexedRevisions,
   hashMutation,
   hashSnapshot,
   hashStorage,
@@ -26,6 +30,13 @@ import {
 } from "../doc-model/schemas.js";
 import type {
   BaselineIndex,
+  Index,
+  IndexedBusiness,
+  IndexedPhysical,
+  IndexedProjection,
+  IndexedView,
+  IndexedViewInput,
+  Scope,
   Spec as LegacySpec,
   SpecGraph,
   VersionIndex,
@@ -96,18 +107,23 @@ interface LegacyCombinedView {
   edges: Specs.Edge[];
 }
 
-interface GraphEnvelope {
-  nodes: Specs.NodeFact[];
-  edges: Specs.Edge[];
-  artifacts: Specs.ArtifactBinding[];
-  testCoverage: Specs.TestCoverage[];
-  interfaceExports: Specs.Snapshot["interfaceExports"];
-  dependencyUses: Specs.Snapshot["dependencyUses"];
-}
+type GraphEnvelope = IndexedView["graph"];
 
 interface RetiringEnvelope {
   slices: Specs.RetiringSlice[];
   continuation?: Specs.SpecContinuation;
+}
+
+interface NewViewSource {
+  version: Protocol.VersionRef;
+  versionMeta: VersionMeta | null;
+  profileState: Specs.ProfileState;
+  migration: NonNullable<Specs.Snapshot["migration"]> | null;
+  profileFile: StableFileState;
+  migrationFile: StableFileState | null;
+  legacySourceEntries: Specs.StorageEntry[];
+  includeMutation: boolean;
+  scope?: Scope;
 }
 
 interface ProfileEnvelope {
@@ -1146,15 +1162,34 @@ async function parseRetiringEnvelope(
   state: StableFileState,
   file: string,
   capture: Capture,
-  active?: Specs.Snapshot,
+  active: {
+    version: Protocol.VersionRef;
+    basedOn: Protocol.VersionId | null;
+    migration: Specs.Snapshot["migration"];
+    indexed?: true;
+    readChangeSource(revision: Specs.SemanticRevision, files: Protocol.SpecFile[]): Protocol.AsyncResult<RetirementSource>;
+  },
 ): Protocol.AsyncResult<RetiringEnvelope> {
   if (state.state === "absent") return success({ slices: [] });
   const decoded = decodeJsonEnvelope(state, file);
   if (!decoded.ok) return decoded;
+  if (active.indexed && !Buffer.from(state.bytes).equals(Buffer.from(historyProjectionJson(decoded.data) + "\n", "utf8"))) {
+    return failure("SOURCE_INVALID", "Retirement metadata is not encoded with the canonical storage codec", { file });
+  }
   if (decoded.data.schema === "ait-retirement-decisions/1") {
     if (!Array.isArray(decoded.data.slices)) return failure("SOURCE_INVALID", "Retirement decisions lack their member list", { file });
     const sources = new Map<string, RetirementSource>();
-    const required = new Set<string>(decoded.data.slices.map(slice => String(slice.sourceRevision)));
+    const required = new Map<Specs.SemanticRevision, Set<Protocol.SpecFile>>();
+    for (const raw of decoded.data.slices) {
+      const row = plainRecord(raw);
+      if (typeof row?.sourceRevision !== "string" || !SHA256_PATTERN.test(row.sourceRevision) ||
+          !Array.isArray(row.files) || row.files.some((file) => typeof file !== "string" || !isCanonicalSpecFile(file))) {
+        return failure("SOURCE_INVALID", "Invalid retirement source revision or file selection", { file });
+      }
+      const files = required.get(row.sourceRevision) ?? new Set<Protocol.SpecFile>();
+      for (const selected of row.files as Protocol.SpecFile[]) files.add(selected);
+      required.set(row.sourceRevision, files);
+    }
     const fromMigration = (migration: NonNullable<Specs.Snapshot["migration"]>): RetirementSource => {
       const chunks = new Map(migration.sourceChunks.map(chunk => [chunk.id, chunk]));
       return { chunks: migration.sourceChunks, documents: migration.sourceDocuments, edges: migration.sourceEdges,
@@ -1162,13 +1197,11 @@ async function parseRetiringEnvelope(
           ({ owner: artifact.owner!, target: artifact.path, tdd: chunks.get(artifact.owner!)!.file })),
         testCoverage: migration.sourceTestCoverage, interfaceExports: migration.sourceInterfaceExports, dependencyUses: migration.sourceDependencyUses };
     };
-    if (active?.migration !== undefined) sources.set(active.migration.observation.specRevision, fromMigration(active.migration));
-    if (active?.version.kind === "version") {
-      const rawMeta = await observeFile(capture, versionMetaPath(active.version.id)); if (!rawMeta.ok) return rawMeta;
-      const metadata = parseVersionMeta(rawMeta.data, versionMetaPath(active.version.id), active.version.id); if (!metadata.ok) return metadata;
-      let previous = metadata.data?.dependencies.based_on;
+    if (active.migration !== undefined) sources.set(active.migration.observation.specRevision, fromMigration(active.migration));
+    if (active.version.kind === "version") {
+      let previous = active.basedOn;
       const visited = new Set<string>([active.version.id]);
-      while (previous !== null && previous !== undefined && [...required].some(revision => !sources.has(revision))) {
+      while (previous !== null && [...required.keys()].some((revision) => !sources.has(revision))) {
         if (visited.has(previous)) return failure("SOURCE_INVALID", "Retirement version inheritance contains a cycle", { file });
         visited.add(previous);
         const migrationFile = migrationProbePath(previous), raw = await observeFile(capture, migrationFile); if (!raw.ok) return raw;
@@ -1177,9 +1210,8 @@ async function parseRetiringEnvelope(
         const meta = await readVersionIdentitySource(capture.project, previous); if (!meta.ok) return meta;
         previous = meta.data.identity.basedOn;
       }
-      for (const revision of required) if (!sources.has(revision)) {
-        const { readVersionChangeSource } = await import("../versioning/version-manager.js");
-        const source = await readVersionChangeSource({ project: capture.project, version: active.version.id, revision, current: active });
+      for (const [revision, files] of required) if (!sources.has(revision)) {
+        const source = await active.readChangeSource(revision, [...files]);
         if (!source.ok) return source;
         sources.set(revision, source.data);
       }
@@ -1358,7 +1390,10 @@ function verifyOriginSourceGraph(
 }
 
 function verifyContinuationHistory(
-  snapshot: Specs.Snapshot,
+  snapshot: Pick<Specs.Snapshot, "artifacts" | "continuation" | "migration" | "retiring" | "version"> & {
+    documents: readonly Pick<Specs.DocumentSnapshot, "file">[];
+    chunks: readonly Pick<Specs.Chunk, "id">[];
+  },
   history: Specs.ChangeHistory | null,
   file: string,
 ): Protocol.Result<null> {
@@ -1419,7 +1454,8 @@ function verifyContinuationHistory(
     if (matches[0]! > 0 && history.batches[matches[0]! - 1]!.candidateSemanticRevision !== origin.sourceRevision) {
       return failure("SOURCE_INVALID", `Origin ${origin.id} original semantic revision does not match its actual preceding history state`, { file, chunk: origin.root, field: "history.batches" });
     }
-    const slice = snapshot.retiring.find((item) => item.id === origin.sourceSliceId)!;
+    const slice = snapshot.retiring.find((item) => item.id === origin.sourceSliceId);
+    if (slice === undefined) return failure("SOURCE_MISSING", "Continuation has no original retirement slice", { file, chunk: origin.root });
     if (!slice.roots.includes(origin.root)) return failure("SOURCE_INVALID", `Origin ${origin.id} selects an archived context file rather than an original quarantine root`, { file, chunk: origin.root });
     let reachable = verifiedSlices.get(slice.id);
     if (reachable === undefined) {
@@ -1428,7 +1464,8 @@ function verifyContinuationHistory(
     }
     if (!reachable.has(origin.root)) return failure("SOURCE_INVALID", `Origin ${origin.id} is not traceable to its original PRD source`, { file, chunk: origin.root });
     const sourceChunks = slice.chunks.filter((chunk) => chunk.file === origin.file);
-    const document = slice.documents.find((item) => item.file === origin.file)!;
+    const document = slice.documents.find((item) => item.file === origin.file);
+    if (document === undefined) return failure("SOURCE_MISSING", "Continuation has no original document", { file: origin.file, chunk: origin.root });
     const selected = selectedById.get(origin.id);
     for (const { index, batch } of decisionsByOrigin.get(origin.id) ?? []) {
       if (index <= matches[0]!) return failure("SOURCE_INVALID", `Origin ${origin.id} was selected before its actual source trigger`, { file, chunk: origin.root, field: "history.batches" });
@@ -1571,6 +1608,40 @@ function isPreparedVersionMeta(
       : lifecycle.startCheckpoint === revision && Object.keys(lifecycle.checkpoints).length === 0);
 }
 
+/** An empty working root is valid only with its real opening source identity. */
+function hasPreparedOpeningSources(input: NewViewSource): boolean {
+  const ordinaryEmptyView =
+    input.profileState.persisted === "spec-evolution/1" &&
+    input.profileState.view === "spec-evolution/1" &&
+    input.profileState.transition === null &&
+    input.migration === null &&
+    input.profileFile.state === "loaded" &&
+    input.migrationFile?.state === "absent" &&
+    input.legacySourceEntries.length === 0;
+  if (ordinaryEmptyView) return true;
+  const baselineLayout = layoutFor({ kind: "baseline" }, false);
+  const legacySourceByPath = new Map(
+    input.legacySourceEntries.map((entry) => [entry.path, entry] as const),
+  );
+  const capturedLegacyGraph = legacySourceByPath.get(baselineLayout.graphPath);
+  const capturedLegacyIndex = legacySourceByPath.get(baselineLayout.indexPath);
+  return input.profileState.persisted === "legacy-v019" &&
+    input.profileState.view === "spec-evolution/1" &&
+    input.profileState.transition?.from === "legacy-v019" &&
+    input.profileState.transition.to === "spec-evolution/1" &&
+    input.migration !== null &&
+    input.profileState.transition.migrationRevision === input.migration.baselineFingerprint &&
+    input.profileFile.state === "absent" &&
+    input.migrationFile?.state === "loaded" &&
+    input.legacySourceEntries.length === 2 &&
+    capturedLegacyGraph?.key.role === "graph" &&
+    capturedLegacyGraph.key.version?.kind === "baseline" &&
+    capturedLegacyGraph.key.file === null &&
+    capturedLegacyIndex?.key.role === "index" &&
+    capturedLegacyIndex.key.version?.kind === "baseline" &&
+    capturedLegacyIndex.key.file === null;
+}
+
 function legacySourceFingerprint(
   project: Protocol.ProjectContext,
   layout: Specs.LayoutView,
@@ -1667,33 +1738,351 @@ function chunksFromNewGraph(
   return success(chunks);
 }
 
+interface CapturedIndex {
+  index: Index;
+  projection?: IndexedProjection;
+}
+
+function readIndexEnvelope(state: StableFileState, file: string): Protocol.Result<CapturedIndex> {
+  if (state.state === "absent") return success({ index: { documents: [], chunks: [] } });
+  const decoded = decodeJsonEnvelope(state, file);
+  if (!decoded.ok) return decoded;
+  const { schema, projection, documents, chunks } = decoded.data;
+  const keys = projection === undefined ? ["schema", "documents", "chunks"] : ["schema", "documents", "chunks", "projection"];
+  if (!hasExactKeys(decoded.data, keys) || schema !== "ait-spec-index/1" ||
+      (projection !== undefined && projection !== "indexed/1") || !Array.isArray(documents) || !Array.isArray(chunks)) {
+    return failure("SOURCE_INVALID", `${file} is not an ait-spec-index/1 envelope`, { file });
+  }
+  // The index codec validates every field before the stored rows are used as paths or ranges.
+  const index = { documents, chunks } as Index;
+  const encoded = encodeIndexedIndex(index, projection);
+  if (!encoded.ok) {
+    const field = encoded.details?.issues[0]?.field;
+    const location = /^index\.(documents|chunks)\.(\d+)/.exec(field ?? "");
+    const row = location === null ? null : plainRecord((location[1] === "documents" ? documents : chunks)[Number(location[2])]);
+    return failure("SOURCE_INVALID", encoded.error, {
+      file: typeof row?.file === "string" ? row.file : file,
+      ...(typeof row?.id === "string" ? { chunk: row.id } : {}),
+      ...(field === undefined ? {} : { field }),
+    });
+  }
+  const canonical = requireIndexedBytes(state, file, encoded);
+  if (!canonical.ok) return canonical;
+  return success({ index, ...(projection === undefined ? {} : { projection }) });
+}
+
+function requireIndexedBytes(
+  state: StableFileState,
+  file: Protocol.ProjectPath,
+  encoded: Protocol.Result<Uint8Array>,
+): Protocol.Result<null> {
+  if (!encoded.ok) return failure("SOURCE_INVALID", encoded.error, { file });
+  return state.state === "absent" || Buffer.from(state.bytes).equals(encoded.data)
+    ? success(null)
+    : failure("SOURCE_INVALID", `${file} is not encoded with the canonical storage codec`, { file });
+}
+
+interface IndexedSelection {
+  documents: ParsedCapturedDocument[];
+  origins: Map<Protocol.ProjectPath, Protocol.VersionRef>;
+  physical: IndexedPhysical[];
+}
+
+/** Locate the exact indexed bytes, examining only the selected files along the source chain. */
+async function readIndexedDocuments(
+  capture: Capture,
+  layout: Specs.LayoutView,
+  versionMeta: VersionMeta | null,
+  index: Index,
+  scope: Scope,
+  full: boolean,
+): Protocol.AsyncResult<IndexedSelection> {
+  const indexedDocuments = new Map(index.documents.map((document) => [document.file, document.sha256]));
+  const indexedChunks = new Map(index.chunks.map((chunk) => [chunk.id, chunk]));
+  const selected = new Map<Protocol.SpecFile, Protocol.ChunkId | undefined>();
+  for (const file of scope.files) selected.set(file, undefined);
+  for (const id of scope.ids) {
+    const row = indexedChunks.get(id);
+    if (row === undefined) return failure("SOURCE_MISSING", "Selected chunk is missing from the index", { chunk: id });
+    if (selected.get(row.file) === undefined) selected.set(row.file, id);
+  }
+  const ranges = new Map<Protocol.SpecFile, Index["chunks"]>();
+  for (const row of index.chunks) {
+    if (!selected.has(row.file)) continue;
+    const rows = ranges.get(row.file);
+    if (rows === undefined) ranges.set(row.file, [row]);
+    else rows.push(row);
+  }
+  const physical = new Map<Protocol.ProjectPath, IndexedPhysical["before"]>();
+  const origins = new Map<Protocol.ProjectPath, Protocol.VersionRef>();
+  const documents: ParsedCapturedDocument[] = [];
+  const pending = new Set([...selected.keys()].sort(compareText));
+  const auditMismatches = new Set<Protocol.SpecFile>();
+
+  const take = async (version: Protocol.VersionRef, own: boolean): Protocol.AsyncResult<null> => {
+    const root = layoutFor(version, false).documentsRoot;
+    for (const file of pending) {
+      const target = projectPath(root, file);
+      const rows = ranges.get(file) ?? [];
+      const chunk = selected.get(file) ?? rows[0]?.id;
+      const location = { file, ...(chunk === undefined ? {} : { chunk }) };
+      if (!isCanonicalSpecFile(file)) return failure("SOURCE_INVALID", "Indexed document path is invalid", location);
+      const read = await observeFile(capture, target);
+      if (!read.ok) return failure(read.code, read.error, location);
+      const state = read.data;
+      if (own) physical.set(target, physicalBefore(state));
+      const expected = indexedDocuments.get(file);
+      if (expected === undefined) {
+        if (state.state !== "absent") return failure("SOURCE_INVALID", "Selected target has existing bytes outside the index", location);
+        pending.delete(file);
+        continue;
+      }
+      if (state.state === "absent") continue;
+      if (state.sha256 !== expected) {
+        if (own) return failure("SOURCE_INVALID", "Selected document bytes do not match the index", location);
+        if (full) auditMismatches.add(file);
+        continue;
+      }
+
+      const text = decodeUtf8(state, file);
+      if (!text.ok) return failure(text.code, text.error, location);
+      rows.sort((left, right) => left.range.startByte - right.range.startByte);
+      const parsedInput = { file, version: layout.version, content: text.data };
+      const parsed = full ? parseSpecDocument(parsedInput) : parseSpecDocument({
+        ...parsedInput,
+        selection: {
+          before: {
+            ...parsedInput,
+            sha256: state.sha256,
+            headerEndByte: rows[0]?.range.startByte ?? state.bytes.byteLength,
+            chunks: rows.map((row) => row.range),
+          },
+          // The stored document SHA binds these ranges. Selection locates sources only.
+          changedIds: [],
+          expectedIds: rows.map((row) => row.id),
+        },
+      });
+      if (!parsed.ok) return parsed;
+      if (parsed.data.document.sha256 !== state.sha256 || parsed.data.chunks.length !== rows.length || rows.length === 0) {
+        return failure("SOURCE_INVALID", "Selected document has different bytes or chunks than its index", location);
+      }
+      for (const [position, actual] of parsed.data.chunks.entries()) {
+        const row = rows[position]!;
+        const range = parsed.data.document.chunks[position]!;
+        if (actual.id !== row.id || actual.title !== row.title || actual.summary !== row.summary || actual.startLine !== row.startLine ||
+            range.startByte !== row.range.startByte || range.endByte !== row.range.endByte || range.sha256 !== row.range.sha256) {
+          return failure("SOURCE_INVALID", "Selected chunk facts do not match the index", { file, chunk: row.id });
+        }
+      }
+      origins.set(target, version);
+      physical.set(target, physicalBefore(state));
+      documents.push({ projectPath: target, file, state, parsed: parsed.data });
+      pending.delete(file);
+    }
+    return success(null);
+  };
+
+  const own = await take(layout.version, true);
+  if (!own.ok) return own;
+  if (layout.version.kind === "version" && pending.size > 0) {
+    const baseline = await take({ kind: "baseline" }, false);
+    if (!baseline.ok) return baseline;
+    let previous = versionMeta?.dependencies.based_on ?? null;
+    const visited = new Set([layout.version.id]);
+    while (previous !== null && pending.size > 0) {
+      if (visited.has(previous)) return failure("SOURCE_INVALID", "Version inheritance contains a cycle", { file: layout.indexPath });
+      visited.add(previous);
+      const found = await take({ kind: "version", id: previous }, false);
+      if (!found.ok) return found;
+      if (pending.size === 0) break;
+      const meta = await readVersionIdentitySource(capture.project, previous);
+      if (!meta.ok) return meta;
+      previous = meta.data.identity.basedOn;
+    }
+  }
+  for (const file of pending) {
+    const chunk = selected.get(file) ?? ranges.get(file)?.[0]?.id;
+    const location = { file, ...(chunk === undefined ? {} : { chunk }) };
+    if (auditMismatches.has(file)) {
+      return failure("SOURCE_INVALID", "Selected specification has no original file matching its index", location);
+    }
+    return failure("SOURCE_MISSING", "Inherited specification has no matching original version file", location);
+  }
+  return success({ documents: documents.sort((a, b) => compareText(a.file, b.file)), origins,
+    physical: [...physical].map(([path, before]) => ({ path, before })) });
+}
+
+function physicalBefore(state: StableFileState | Specs.StorageEntry): IndexedPhysical["before"] {
+  return state.state === "loaded" ? { state: "loaded", sha256: state.sha256 } : { state: "absent" };
+}
+
+async function readIndexedView(
+  capture: Capture,
+  input: NewViewSource,
+  layout: Specs.LayoutView,
+  scope: Scope,
+  index: Index,
+  graph: GraphEnvelope,
+  core: { graph: StableFileState; index: StableFileState; retiring: StableFileState },
+): Protocol.AsyncResult<IndexedView> {
+  const graphBytes = requireIndexedBytes(core.graph, layout.graphPath, encodeIndexedGraph(graph));
+  if (!graphBytes.ok) return graphBytes;
+  const indexedNodes = new Map(index.chunks.map((chunk) => [chunk.id, chunk.file]));
+  for (const node of graph.nodes) {
+    if (indexedNodes.get(node.id) !== node.file || chunkLayer(node.file) !== node.layer) {
+      return failure("SOURCE_INVALID", "Graph node does not match the specification index", { file: node.file, chunk: node.id });
+    }
+    indexedNodes.delete(node.id);
+  }
+  for (const [chunk, file] of indexedNodes) {
+    return failure("SOURCE_INVALID", "Indexed chunk lacks its graph node", { file, chunk });
+  }
+
+  const selection = await readIndexedDocuments(capture, layout, input.versionMeta, index, scope, false);
+  if (!selection.ok) return selection;
+  let history: Specs.ChangeHistory | null = null;
+  const storage = new Map<Protocol.ProjectPath, IndexedPhysical["before"]>(
+    selection.data.physical.map(({ path, before }) => [path, before]),
+  );
+  storage.set(layout.graphPath, physicalBefore(core.graph));
+  storage.set(layout.indexPath, physicalBefore(core.index));
+  storage.set(layout.retiringPath, physicalBefore(core.retiring));
+  storage.set(PROFILE_PATH, physicalBefore(input.profileFile));
+  for (const entry of input.legacySourceEntries) storage.set(entry.path, physicalBefore(entry));
+
+  if (layout.historyPath !== null) {
+    const state = await observeFile(capture, layout.historyPath);
+    if (!state.ok) return state;
+    const parsed = parseHistoryEnvelope(state.data, layout.historyPath);
+    if (!parsed.ok) return parsed;
+    history = parsed.data;
+    if (history !== null) {
+      const encoded = requireIndexedBytes(state.data, layout.historyPath, encodeIndexedHistory(history));
+      if (!encoded.ok) return encoded;
+    }
+    storage.set(layout.historyPath, physicalBefore(state.data));
+  }
+  if (layout.migrationPath !== null) {
+    if (input.migrationFile === null) return failure("SOURCE_MISSING", "Migration storage was not captured", { file: layout.migrationPath });
+    storage.set(layout.migrationPath, physicalBefore(input.migrationFile));
+  }
+  for (const auxiliary of input.migration?.auxiliaryFiles ?? []) {
+    const state = await observeFile(capture, auxiliary.path);
+    if (!state.ok) return state;
+    if (state.data.state !== "loaded") return failure("SOURCE_MISSING", "Migration auxiliary source is missing", { file: auxiliary.path });
+    if (state.data.sha256 !== auxiliary.sha256) return failure("MIGRATION_STALE", "Migration auxiliary source changed", { file: auxiliary.path });
+    storage.set(auxiliary.path, physicalBefore(state.data));
+  }
+
+  const empty = index.documents.length === 0 && index.chunks.length === 0 &&
+    Object.values(graph).every((rows) => rows.length === 0) && history === null;
+  for (const [file, state] of [[layout.indexPath, core.index], [layout.graphPath, core.graph],
+    [layout.retiringPath, core.retiring]] as const) {
+    if (state.state === "absent" && (!empty || input.migration !== null)) {
+      return failure("SOURCE_MISSING", "Required specification metadata is missing", { file });
+    }
+  }
+  const configuration = await readConfiguration({ project: capture.project, profile: "spec-evolution/1" });
+  if (!configuration.ok) return configuration;
+  const policy = policyFromConfiguration(configuration.data);
+  const business: IndexedBusiness = { retiring: [], ...(input.migration === null ? {} : { migration: input.migration }) };
+  const original: IndexedViewInput = {
+    project: capture.project,
+    version: input.version,
+    index,
+    graph,
+    scope,
+    documents: selection.data.documents.map((document) => document.parsed.document),
+    origins: selection.data.documents.map(({ file, projectPath }) => ({ file, path: projectPath })),
+    physical: [...storage].map(([path, before]) => ({ path, before })).sort((a, b) => compareText(a.path, b.path)),
+    projection: "indexed/1",
+    profileState: input.profileState,
+    policy,
+    history,
+    business,
+  };
+  const retiring = await parseRetiringEnvelope(core.retiring, layout.retiringPath, capture, {
+    version: input.version,
+    basedOn: input.versionMeta?.dependencies.based_on ?? null,
+    migration: business.migration,
+    indexed: true,
+    async readChangeSource(revision, files) {
+      if (input.version.kind !== "version") return failure("SOURCE_MISSING", "Retirement source has no working version", { file: layout.retiringPath });
+      const active = hashIndexedRevisions(original);
+      if (!active.ok) return active;
+      const wanted = new Set(files);
+      const sourceScope: Scope = { ids: [], files: index.documents.filter(({ file }) => wanted.has(file)).map(({ file }) => file) };
+      const selected = await readIndexedDocuments(capture, layout, input.versionMeta, index, sourceScope, true);
+      if (!selected.ok) return selected;
+      const chunks = chunksFromNewGraph(selected.data.documents, graph.nodes.filter((node) => wanted.has(node.file)));
+      if (!chunks.ok) return chunks;
+      const { nodes: _nodes, ...relations } = graph;
+      const { readVersionChangeSource } = await import("../versioning/version-manager.js");
+      return readVersionChangeSource({ project: capture.project, version: input.version.id, revision, current: {
+        ...relations,
+        ...business,
+        project: capture.project,
+        version: input.version,
+        profile: "spec-evolution/1",
+        projection: "indexed/1",
+        documents: selected.data.documents.map((document) => document.parsed.document),
+        chunks: chunks.data,
+        revision: active.data.revision,
+      } });
+    },
+  });
+  if (!retiring.ok) return retiring;
+  business.retiring = retiring.data.slices;
+  if (retiring.data.continuation !== undefined) business.continuation = retiring.data.continuation;
+  const continuation = verifyContinuationHistory({
+    ...business,
+    version: input.version,
+    artifacts: graph.artifacts,
+    documents: index.documents,
+    chunks: index.chunks,
+  }, history, layout.historyPath ?? layout.retiringPath);
+  if (!continuation.ok) return continuation;
+  const revisions = hashIndexedRevisions(original);
+  if (!revisions.ok) return revisions;
+  if (input.version.kind === "version" && index.documents.length === 0) {
+    const prepared = empty && business.retiring.length === 0 && business.continuation === undefined &&
+      isPreparedVersionMeta(input.versionMeta, revisions.data.mutationRevision) && hasPreparedOpeningSources(input) &&
+      layout.historyPath !== null && storage.get(layout.historyPath)?.state === "absent" &&
+      core.graph.state === "loaded" && core.index.state === "loaded" && core.retiring.state === "loaded";
+    if (!prepared) {
+      try {
+        const root = await fs.promises.lstat(absoluteProjectPath(capture.project, layout.documentsRoot));
+        if (!root.isDirectory() || root.isSymbolicLink()) {
+          return failure("SOURCE_INVALID", "Working document root must be a real directory", { file: layout.documentsRoot });
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") return failure("SOURCE_MISSING", "Working document root is missing", { file: layout.documentsRoot });
+        return failure("READ_FAILED", error instanceof Error ? error.message : String(error), { file: layout.documentsRoot });
+      }
+    }
+  }
+  return success({ ...original, ...revisions.data });
+}
+
 async function readNewView(
   capture: Capture,
-  input: {
-    version: Protocol.VersionRef;
-    versionMeta: VersionMeta | null;
-    profileState: Specs.ProfileState;
-    migration: NonNullable<Specs.Snapshot["migration"]> | null;
-    profileFile: StableFileState;
-    migrationFile: StableFileState | null;
-    legacySourceEntries: Specs.StorageEntry[];
-    includeMutation: boolean;
-  },
-): Protocol.AsyncResult<Specs.Snapshot | Specs.MutationSnapshot> {
+  input: NewViewSource,
+): Protocol.AsyncResult<Specs.Snapshot | Specs.MutationSnapshot | IndexedView> {
   const migrationEnabled = input.migration !== null || input.profileState.transition !== null;
   const layout = layoutFor(input.version, migrationEnabled);
-  const missingRootFailure = (): Protocol.Result<Specs.Snapshot | Specs.MutationSnapshot> =>
+  const missingRootFailure = (): Protocol.Result<never> =>
     failure("SOURCE_MISSING", `document root is missing: ${layout.documentsRoot}`, {
       file: layout.documentsRoot,
     });
-  const capturedRoot = await observeDocumentRoot(
+  const capturedRoot = input.scope === undefined ? await observeDocumentRoot(
     capture,
     layout.documentsRoot,
     input.version,
     input.version.kind === "baseline",
     input.version.kind === "version",
-  );
-  if (!capturedRoot.ok) return capturedRoot;
+  ) : null;
+  if (capturedRoot !== null && !capturedRoot.ok) return capturedRoot;
   const documentRootMissing =
     capture.directories.get(layout.documentsRoot)?.exists === false;
   const graphState = await observeFile(capture, layout.graphPath);
@@ -1709,9 +2098,46 @@ async function readNewView(
     input.version,
   );
   if (!graph.ok) return graph;
+  let projection = input.versionMeta?.projection;
+  if (input.version.kind === "baseline" && indexState.data.state === "loaded") {
+    const stored = decodeJsonEnvelope(indexState.data, layout.indexPath);
+    if (!stored.ok) return stored;
+    if (stored.data.projection !== undefined && stored.data.projection !== "indexed/1") {
+      return failure("SOURCE_INVALID", "Baseline index uses an unknown revision projection", { file: layout.indexPath });
+    }
+    projection = stored.data.projection;
+  }
+  let indexed: CapturedIndex | undefined;
+  if (projection === "indexed/1" || input.scope !== undefined) {
+    if (input.version.kind === "version" && projection === undefined) {
+      return failure("SOURCE_INVALID", "This working version uses the original full-text revision projection", { file: versionMetaPath(input.version.id) });
+    }
+    const decoded = readIndexEnvelope(indexState.data, layout.indexPath);
+    if (!decoded.ok) return decoded;
+    indexed = decoded.data;
+    if (input.version.kind === "version" && indexed.projection !== undefined) {
+      return failure("SOURCE_INVALID", "Working projection must be recorded in version metadata", { file: layout.indexPath });
+    }
+    if (input.scope !== undefined) return readIndexedView(capture, input, layout, input.scope, indexed.index, graph.data, {
+      graph: graphState.data, index: indexState.data, retiring: retiringState.data,
+    });
+  }
+  if (capturedRoot === null) return failure("INTERNAL_ERROR", "Complete specification source was not captured");
   const effectiveDocuments = [...capturedRoot.data.documents];
   const inheritedVersions = new Map<string, Protocol.VersionRef>();
-  if (input.version.kind === "version" && input.migration === null) {
+  let indexedDocuments: ParsedCapturedDocument[] | undefined;
+  if (indexed !== undefined) {
+    const files = new Set(indexed.index.documents.map((document) => document.file));
+    for (const { file } of effectiveDocuments) {
+      if (!files.has(file)) return failure("SOURCE_INVALID", "Complete source contains an unindexed specification file", { file });
+    }
+    const selected = await readIndexedDocuments(capture, layout, input.versionMeta, indexed.index, { ids: [], files: [...files] }, true);
+    if (!selected.ok) return selected;
+    indexedDocuments = selected.data.documents;
+    for (const [filePath, version] of selected.data.origins) {
+      if (!sameVersion(version, input.version)) inheritedVersions.set(filePath, version);
+    }
+  } else if (input.version.kind === "version" && input.migration === null) {
     const index = indexState.data.state === "loaded" ? decodeJsonEnvelope(indexState.data, layout.indexPath) : null;
     if (index !== null && !index.ok) return index;
     const hashes = new Map<string, string>();
@@ -1746,7 +2172,7 @@ async function readNewView(
     }
     if (inherited.size > 0) return failure("SOURCE_MISSING", "Inherited specification has no matching original version file", { file: [...inherited][0]! });
   }
-  const documents = parseCapturedDocuments(effectiveDocuments, input.version);
+  const documents = indexedDocuments === undefined ? parseCapturedDocuments(effectiveDocuments, input.version) : success(indexedDocuments);
   if (!documents.ok) return documents;
   const chunks = chunksFromNewGraph(documents.data, graph.data.nodes);
   if (!chunks.ok) return chunks;
@@ -1755,6 +2181,7 @@ async function readNewView(
     profile: "spec-evolution/1",
     project: capture.project,
     version: input.version,
+    ...(projection === undefined ? {} : { projection }),
     chunks: chunks.data,
     edges: graph.data.edges,
     documents: documents.data.map((document) => document.parsed.document),
@@ -1766,7 +2193,16 @@ async function readNewView(
     retiring: [],
   });
   if (!active.ok) return active;
-  const retiring = await parseRetiringEnvelope(retiringState.data, layout.retiringPath, capture, active.data);
+  const retiring = await parseRetiringEnvelope(retiringState.data, layout.retiringPath, capture, {
+    version: input.version,
+    basedOn: input.versionMeta?.dependencies.based_on ?? null,
+    migration: active.data.migration,
+    async readChangeSource(revision) {
+      if (input.version.kind !== "version") return failure("SOURCE_MISSING", "Retirement source has no working version", { file: layout.retiringPath });
+      const { readVersionChangeSource } = await import("../versioning/version-manager.js");
+      return readVersionChangeSource({ project: capture.project, version: input.version.id, revision, current: active.data });
+    },
+  });
   if (!retiring.ok) return retiring;
   const { revision: _activeRevision, ...activeBody } = active.data;
   const semantic = finalizeSnapshot({ ...activeBody, retiring: retiring.data.slices,
@@ -1864,6 +2300,7 @@ async function readNewView(
   const capturedStorage: Omit<Specs.StorageSnapshot, "fingerprint"> = {
     protocol: "spec-storage/1",
     project: capture.project,
+    ...(projection === undefined ? {} : { projection }),
     layout: { view: layout, profilePath: PROFILE_PATH },
     completeRoots: [{
       version: input.version,
@@ -1932,40 +2369,10 @@ async function readNewView(
     );
   }
   const versionMetaMatches = isPreparedVersionMeta(input.versionMeta, consistency.revision);
-  const ordinaryEmptyView =
-    input.profileState.persisted === "spec-evolution/1" &&
-    input.profileState.view === "spec-evolution/1" &&
-    input.profileState.transition === null &&
-    input.migration === null &&
-    input.profileFile.state === "loaded" &&
-    input.migrationFile?.state === "absent" &&
-    input.legacySourceEntries.length === 0;
-  const baselineLayout = layoutFor({ kind: "baseline" }, false);
-  const legacySourceByPath = new Map(
-    input.legacySourceEntries.map((entry) => [entry.path, entry] as const),
-  );
-  const capturedLegacyGraph = legacySourceByPath.get(baselineLayout.graphPath);
-  const capturedLegacyIndex = legacySourceByPath.get(baselineLayout.indexPath);
-  const migrationEmptyView =
-    input.profileState.persisted === "legacy-v019" &&
-    input.profileState.view === "spec-evolution/1" &&
-    input.profileState.transition?.from === "legacy-v019" &&
-    input.profileState.transition.to === "spec-evolution/1" &&
-    input.migration !== null &&
-    input.profileState.transition.migrationRevision === input.migration.baselineFingerprint &&
-    input.profileFile.state === "absent" &&
-    input.migrationFile?.state === "loaded" &&
-    input.legacySourceEntries.length === 2 &&
-    capturedLegacyGraph?.key.role === "graph" &&
-    capturedLegacyGraph.key.version?.kind === "baseline" &&
-    capturedLegacyGraph.key.file === null &&
-    capturedLegacyIndex?.key.role === "index" &&
-    capturedLegacyIndex.key.version?.kind === "baseline" &&
-    capturedLegacyIndex.key.file === null;
   const missingRootIsLogicalEmpty = documentRootMissing &&
     input.version.kind === "version" &&
     versionMetaMatches &&
-    (ordinaryEmptyView || migrationEmptyView) &&
+    hasPreparedOpeningSources(input) &&
     graphState.data.state === "loaded" &&
     indexState.data.state === "loaded" &&
     retiringState.data.state === "loaded" &&
@@ -2511,7 +2918,8 @@ async function readSnapshot(
   project: Protocol.ProjectContext,
   version: Protocol.VersionRef,
   includeMutation: boolean,
-): Protocol.AsyncResult<Specs.Snapshot | Specs.MutationSnapshot> {
+  scope?: Scope,
+): Protocol.AsyncResult<Specs.Snapshot | Specs.MutationSnapshot | IndexedView> {
   const skeleton = await requireProjectSkeleton(project);
   if (!skeleton.ok) return skeleton;
   const capture = newCapture(project);
@@ -2531,6 +2939,9 @@ async function readSnapshot(
   if (profileFile.data.state === "loaded") {
     const parsedProfile = parseProfile(profileFile.data);
     if (!parsedProfile.ok) return parsedProfile;
+    if (scope !== undefined && !Buffer.from(profileFile.data.bytes).equals(Buffer.from(historyProjectionJson(parsedProfile.data) + "\n", "utf8"))) {
+      return failure("SOURCE_INVALID", "Profile metadata is not encoded with the canonical storage codec", { file: PROFILE_PATH });
+    }
     profile = parsedProfile.data;
   }
 
@@ -2552,7 +2963,7 @@ async function readSnapshot(
   }
 
   const newView = profile !== null || migration !== null;
-  let result: Protocol.Result<Specs.Snapshot | Specs.MutationSnapshot>;
+  let result: Protocol.Result<Specs.Snapshot | Specs.MutationSnapshot | IndexedView>;
   if (newView) {
     let profileState: Specs.ProfileState;
     const legacySourceEntries: Specs.StorageEntry[] = [];
@@ -2645,8 +3056,10 @@ async function readSnapshot(
       migrationFile,
       legacySourceEntries,
       includeMutation,
+      ...(scope === undefined ? {} : { scope }),
     });
   } else {
+    if (scope !== undefined) return failure("MIGRATION_REQUIRED", "Indexed reads require spec-evolution storage", { file: PROFILE_PATH });
     result = await readLegacyView(capture, {
       version,
       profileFile: profileFile.data,
@@ -2656,6 +3069,22 @@ async function readSnapshot(
   return result;
 }
 
+function readScope(value: unknown): Protocol.Result<Scope> {
+  const record = plainRecord(value);
+  if (record === null || !hasExactKeys(record, ["ids", "files"])) {
+    return failure("USAGE_ERROR", "scope requires ids and files arrays", { field: "scope" });
+  }
+  const ids = plainArray(record.ids);
+  const files = plainArray(record.files);
+  if (ids === null || ids.some((id) => typeof id !== "string" || !isLegalChunkId(id))) {
+    return failure("USAGE_ERROR", "scope.ids must contain valid chunk IDs", { field: "scope.ids" });
+  }
+  if (files === null || files.some((file) => typeof file !== "string" || !isCanonicalSpecFile(file))) {
+    return failure("USAGE_ERROR", "scope.files must contain canonical specification paths", { field: "scope.files" });
+  }
+  return success({ ids: [...new Set(ids as string[])].sort(compareText), files: [...new Set(files as string[])].sort(compareText) });
+}
+
 function readApiInput(
   input: unknown,
   expectedField: "expectedSemanticRevision" | "expectedMutationRevision",
@@ -2663,9 +3092,11 @@ function readApiInput(
   project: Protocol.ProjectContext;
   version: Protocol.VersionRef;
   expected: Protocol.Sha256 | undefined;
+  scope?: Scope;
 }> {
   const record = plainRecord(input);
   const allowed = ["project", "version", expectedField];
+  if (expectedField === "expectedMutationRevision") allowed.push("scope");
   if (
     record === null || !Object.hasOwn(record, "project") || !Object.hasOwn(record, "version") ||
     Object.keys(record).some((key) => !allowed.includes(key))
@@ -2684,7 +3115,10 @@ function readApiInput(
       field: expectedField,
     });
   }
-  return success({ project: project.data, version: version.data, expected: expected as string | undefined });
+  const base = { project: project.data, version: version.data, expected: expected as string | undefined };
+  if (!Object.hasOwn(record, "scope")) return success(base);
+  const scope = readScope(record.scope);
+  return scope.ok ? success({ ...base, scope: scope.data }) : scope;
 }
 
 interface SpecRoutingFact {
@@ -2830,18 +3264,23 @@ export async function readSpecSnapshot(input: {
   }
 }
 
-export async function readMutationSnapshot(input: {
+interface ReadMutationSnapshotInput {
   project: Protocol.ProjectContext;
   version: Protocol.VersionRef;
   expectedMutationRevision?: Specs.MutationRevision;
-}): Protocol.AsyncResult<Specs.MutationSnapshot> {
+}
+
+export function readMutationSnapshot(input: ReadMutationSnapshotInput & { scope: Scope }): Protocol.AsyncResult<IndexedView>;
+export function readMutationSnapshot(input: ReadMutationSnapshotInput): Protocol.AsyncResult<Specs.MutationSnapshot>;
+export async function readMutationSnapshot(input: ReadMutationSnapshotInput & { scope?: Scope }): Protocol.AsyncResult<Specs.MutationSnapshot | IndexedView> {
   try {
     const parsed = readApiInput(input, "expectedMutationRevision");
     if (!parsed.ok) return parsed;
-    const result = await readSnapshot(parsed.data.project, parsed.data.version, true);
+    const result = await readSnapshot(parsed.data.project, parsed.data.version, true, parsed.data.scope);
     if (!result.ok) return result;
-    const snapshot = result.data as Specs.MutationSnapshot;
-    if (parsed.data.expected !== undefined && parsed.data.expected !== snapshot.revision) {
+    const snapshot = result.data as Specs.MutationSnapshot | IndexedView;
+    const revision = "mutationRevision" in snapshot ? snapshot.mutationRevision : snapshot.revision;
+    if (parsed.data.expected !== undefined && parsed.data.expected !== revision) {
       return failure("STALE_INPUT", "expectedMutationRevision does not match the captured mutation snapshot", {
         field: "expectedMutationRevision",
         retryable: true,

@@ -560,6 +560,7 @@ export const HistoricalVersionLifecycleProjectionSchema: z.ZodType<HistoricalVer
 
 export const VersionMetaSchema = strictObj({
   version: z.string(),
+  projection: z.literal("indexed/1").optional(),
   created_at: datetime,
   merged_at: datetimeNullableOpt,
   owner: opt(z.string(), "system"),
@@ -952,6 +953,8 @@ export namespace Specs {
   }
 
   export interface Snapshot {
+    /** Missing for the original full-text revision projection. */
+    projection?: IndexedProjection | undefined;
     profile: Configuration.Profile;
     project: Protocol.ProjectContext;
     version: Protocol.VersionRef;
@@ -1118,6 +1121,7 @@ export namespace Specs {
 
   export interface StorageSnapshot {
     protocol: "spec-storage/1";
+    projection?: IndexedProjection | undefined;
     project: Protocol.ProjectContext;
     layout: { view: LayoutView; profilePath: Protocol.ProjectPath };
     completeRoots: {
@@ -1240,6 +1244,71 @@ export namespace Specs {
     document: DocumentSnapshot;
     chunks: ParsedSpecChunk[];
   }
+}
+
+export type IndexedProjection = "indexed/1";
+
+
+export interface Scope {
+  ids: Protocol.ChunkId[];
+  files: Protocol.SpecFile[];
+}
+
+export interface Index {
+  documents: { file: Protocol.SpecFile; sha256: Protocol.Sha256 }[];
+  chunks: {
+    id: Protocol.ChunkId;
+    file: Protocol.SpecFile;
+    title: string;
+    summary: string | null;
+    startLine: number;
+    range: Specs.ChunkRange;
+  }[];
+}
+
+export interface Graph {
+  nodes: Specs.NodeFact[];
+  edges: Specs.Edge[];
+  artifacts: Specs.ArtifactBinding[];
+  testCoverage: Specs.TestCoverage[];
+  interfaceExports: Specs.Snapshot["interfaceExports"];
+  dependencyUses: Specs.Snapshot["dependencyUses"];
+}
+
+export type IndexedBusiness = Pick<Specs.Snapshot, "retiring" | "continuation" | "migration">;
+export type IndexedPhysical = { path: Protocol.ProjectPath; before: Foundation.Before };
+export type IndexedOrigin = { file: Protocol.SpecFile; path: Protocol.ProjectPath };
+
+export type IndexedRevisions = {
+  revision: Specs.SemanticRevision;
+  mutationRevision: Specs.MutationRevision;
+  storageFingerprint: Specs.StorageFingerprint;
+  historyFingerprint: Specs.HistoryFingerprint;
+};
+
+export interface IndexedView extends IndexedRevisions {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  index: Index;
+  graph: Graph;
+  documents: Specs.DocumentSnapshot[];
+  scope: Scope;
+  projection: IndexedProjection;
+  physical: IndexedPhysical[];
+  origins: IndexedOrigin[];
+  history: Specs.ChangeHistory | null;
+  profileState: Specs.ProfileState;
+  policy: Specs.ValidationPolicy;
+  business: IndexedBusiness;
+}
+
+export interface IndexedProposal {
+  before: Specs.MutationRevision;
+  after: IndexedView;
+  touched: Protocol.ChunkId[];
+  writes: Foundation.WriteSet;
+  report: Protocol.CheckReport;
+  batch: Specs.ChangeBatch | null;
 }
 
 type SpecsInputCopyResult =
@@ -1968,6 +2037,7 @@ const specsSnapshotMigrationRaw = z
 
 const specsSnapshotObjectRaw = z
   .object({
+    projection: z.literal("indexed/1").optional(),
     profile: specsProfile,
     project: specsProjectContextRaw,
     version: specsVersionRefRaw,
@@ -2233,6 +2303,7 @@ const specsLayoutViewRaw = z
 const specsStorageSnapshotRaw = z
   .object({
     protocol: z.literal("spec-storage/1"),
+    projection: z.literal("indexed/1").optional(),
     project: specsProjectContextRaw,
     layout: z
       .object({
@@ -2703,6 +2774,9 @@ type SpecsHashDomain =
   | "semantic"
   | "storage"
   | "mutation"
+  | "semantic-indexed"
+  | "storage-indexed"
+  | "mutation-indexed"
   | "change"
   | "history"
   | "report"
@@ -3616,18 +3690,106 @@ function canonicalRetiringSlice(
   });
 }
 
-function semanticProjection(
-  snapshot: Omit<Specs.Snapshot, "revision">,
-): Protocol.Result<Record<string, unknown>> {
-  const parsed = parseSpecs(
-    specsSchema<Omit<Specs.Snapshot, "revision">>(
-      specsSnapshotWithoutRevisionRaw,
-    ),
-    snapshot,
-    "snapshot",
+function canonicalSnapshotMigration(migration: NonNullable<Specs.Snapshot["migration"]>): Protocol.Result<Record<string, unknown>> {
+  const sourceDocumentsValid = validateDocumentSet(
+    migration.sourceDocuments,
+    migration.sourceChunks,
+    "snapshot.migration.source",
   );
-  if (!parsed.ok) return parsed;
-  return semanticProjectionFromParsed(parsed.data);
+  if (!sourceDocumentsValid.ok) return sourceDocumentsValid;
+  const sourceChunks = canonicalChunks(
+    migration.sourceChunks,
+    "snapshot.migration.sourceChunks",
+  );
+  if (!sourceChunks.ok) return sourceChunks;
+  const sourceDocuments = canonicalDocuments(
+    migration.sourceDocuments,
+    "snapshot.migration.sourceDocuments",
+  );
+  if (!sourceDocuments.ok) return sourceDocuments;
+  const sourceEdges = canonicalEdges(
+    migration.sourceEdges,
+    "snapshot.migration.sourceEdges",
+  );
+  if (!sourceEdges.ok) return sourceEdges;
+  const sourceCoverage = canonicalCoverage(
+    migration.sourceTestCoverage,
+    "snapshot.migration.sourceTestCoverage",
+  );
+  if (!sourceCoverage.ok) return sourceCoverage;
+  const sourceExports = canonicalInterfaceExports(
+    migration.sourceInterfaceExports,
+    "snapshot.migration.sourceInterfaceExports",
+  );
+  if (!sourceExports.ok) return sourceExports;
+  const sourceUses = canonicalDependencyUses(
+    migration.sourceDependencyUses,
+    "snapshot.migration.sourceDependencyUses",
+  );
+  if (!sourceUses.ok) return sourceUses;
+  const migrationArtifacts = sortUniqueBy(
+    migration.artifacts,
+    (item) => item.path,
+    (left, right) => compareText(left.path, right.path),
+    "snapshot.migration.artifacts",
+  );
+  if (!migrationArtifacts.ok) return migrationArtifacts;
+  const auxiliaryFiles = sortUniqueBy(
+    migration.auxiliaryFiles,
+    (item) => item.path,
+    (left, right) => compareText(left.path, right.path),
+    "snapshot.migration.auxiliaryFiles",
+  );
+  if (!auxiliaryFiles.ok) return auxiliaryFiles;
+  const dispositions = canonicalMigrationDisposition(
+    migration.dispositions,
+    "snapshot.migration.dispositions",
+  );
+  if (!dispositions.ok) return dispositions;
+  const expectedArtifacts = sortUniqueBy(
+    migration.expectedArtifacts,
+    (item) => item.path,
+    (left, right) => compareText(left.path, right.path),
+    "snapshot.migration.expectedArtifacts",
+  );
+  if (!expectedArtifacts.ok) return expectedArtifacts;
+  const artifactStates = sortUniqueBy(
+    migration.artifactStates,
+    (item) => item.sourcePath,
+    (left, right) => compareText(left.sourcePath, right.sourcePath),
+    "snapshot.migration.artifactStates",
+  );
+  if (!artifactStates.ok) return artifactStates;
+  const authorizedEffects: typeof migration.authorizedEffects = [];
+  for (
+    let index = 0;
+    index < migration.authorizedEffects.length;
+    index += 1
+  ) {
+    const effect = migration.authorizedEffects[index]!;
+    const paths = sortUniqueStrings(
+      effect.paths,
+      `snapshot.migration.authorizedEffects[${index}].paths`,
+    );
+    if (!paths.ok) return paths;
+    authorizedEffects.push({ ...effect, paths: paths.data });
+  }
+  return specsSuccess({
+    ...migration,
+    sourceChunks: sourceChunks.data,
+    sourceDocuments: sourceDocuments.data,
+    sourceEdges: sourceEdges.data,
+    sourceTestCoverage: sourceCoverage.data,
+    sourceInterfaceExports: sourceExports.data,
+    sourceDependencyUses: sourceUses.data,
+    artifacts: migrationArtifacts.data,
+    auxiliaryFiles: auxiliaryFiles.data,
+    dispositions: dispositions.data,
+    expectedArtifacts: expectedArtifacts.data,
+    artifactStates: artifactStates.data,
+    // Effects remain in actual execution order; each finite path scope is a set.
+    authorizedEffects,
+  });
 }
 
 /** Canonical projection over this call's validated input copy. */
@@ -3687,108 +3849,8 @@ function semanticProjectionFromParsed(
     projectedRetiring.push(projected.data);
   }
 
-  let migration: Record<string, unknown> | undefined;
-  if (value.migration !== undefined) {
-    const sourceDocumentsValid = validateDocumentSet(
-      value.migration.sourceDocuments,
-      value.migration.sourceChunks,
-      "snapshot.migration.source",
-    );
-    if (!sourceDocumentsValid.ok) return sourceDocumentsValid;
-    const sourceChunks = canonicalChunks(
-      value.migration.sourceChunks,
-      "snapshot.migration.sourceChunks",
-    );
-    if (!sourceChunks.ok) return sourceChunks;
-    const sourceDocuments = canonicalDocuments(
-      value.migration.sourceDocuments,
-      "snapshot.migration.sourceDocuments",
-    );
-    if (!sourceDocuments.ok) return sourceDocuments;
-    const sourceEdges = canonicalEdges(
-      value.migration.sourceEdges,
-      "snapshot.migration.sourceEdges",
-    );
-    if (!sourceEdges.ok) return sourceEdges;
-    const sourceCoverage = canonicalCoverage(
-      value.migration.sourceTestCoverage,
-      "snapshot.migration.sourceTestCoverage",
-    );
-    if (!sourceCoverage.ok) return sourceCoverage;
-    const sourceExports = canonicalInterfaceExports(
-      value.migration.sourceInterfaceExports,
-      "snapshot.migration.sourceInterfaceExports",
-    );
-    if (!sourceExports.ok) return sourceExports;
-    const sourceUses = canonicalDependencyUses(
-      value.migration.sourceDependencyUses,
-      "snapshot.migration.sourceDependencyUses",
-    );
-    if (!sourceUses.ok) return sourceUses;
-    const migrationArtifacts = sortUniqueBy(
-      value.migration.artifacts,
-      (item) => item.path,
-      (left, right) => compareText(left.path, right.path),
-      "snapshot.migration.artifacts",
-    );
-    if (!migrationArtifacts.ok) return migrationArtifacts;
-    const auxiliaryFiles = sortUniqueBy(
-      value.migration.auxiliaryFiles,
-      (item) => item.path,
-      (left, right) => compareText(left.path, right.path),
-      "snapshot.migration.auxiliaryFiles",
-    );
-    if (!auxiliaryFiles.ok) return auxiliaryFiles;
-    const dispositions = canonicalMigrationDisposition(
-      value.migration.dispositions,
-      "snapshot.migration.dispositions",
-    );
-    if (!dispositions.ok) return dispositions;
-    const expectedArtifacts = sortUniqueBy(
-      value.migration.expectedArtifacts,
-      (item) => item.path,
-      (left, right) => compareText(left.path, right.path),
-      "snapshot.migration.expectedArtifacts",
-    );
-    if (!expectedArtifacts.ok) return expectedArtifacts;
-    const artifactStates = sortUniqueBy(
-      value.migration.artifactStates,
-      (item) => item.sourcePath,
-      (left, right) => compareText(left.sourcePath, right.sourcePath),
-      "snapshot.migration.artifactStates",
-    );
-    if (!artifactStates.ok) return artifactStates;
-    const authorizedEffects: typeof value.migration.authorizedEffects = [];
-    for (
-      let index = 0;
-      index < value.migration.authorizedEffects.length;
-      index += 1
-    ) {
-      const effect = value.migration.authorizedEffects[index]!;
-      const paths = sortUniqueStrings(
-        effect.paths,
-        `snapshot.migration.authorizedEffects[${index}].paths`,
-      );
-      if (!paths.ok) return paths;
-      authorizedEffects.push({ ...effect, paths: paths.data });
-    }
-    migration = {
-      ...value.migration,
-      sourceChunks: sourceChunks.data,
-      sourceDocuments: sourceDocuments.data,
-      sourceEdges: sourceEdges.data,
-      sourceTestCoverage: sourceCoverage.data,
-      sourceInterfaceExports: sourceExports.data,
-      sourceDependencyUses: sourceUses.data,
-      artifacts: migrationArtifacts.data,
-      auxiliaryFiles: auxiliaryFiles.data,
-      dispositions: dispositions.data,
-      expectedArtifacts: expectedArtifacts.data,
-      artifactStates: artifactStates.data,
-      // Effects remain in actual execution order; each finite path scope is a set.
-      authorizedEffects,
-    };
-  }
+  const migration = value.migration === undefined ? undefined : canonicalSnapshotMigration(value.migration);
+  if (migration !== undefined && !migration.ok) return migration;
 
   return specsSuccess({
     profile: value.profile,
@@ -3798,7 +3860,7 @@ function semanticProjectionFromParsed(
     documents: documents.data,
     artifacts: artifacts.data,
     testCoverage: coverage.data,
-    ...(migration === undefined ? {} : { migration }),
+    ...(migration === undefined ? {} : { migration: migration.data }),
     interfaceExports: exports.data,
     dependencyUses: uses.data,
     retiring: projectedRetiring,
@@ -3806,32 +3868,41 @@ function semanticProjectionFromParsed(
   });
 }
 
+export function hashSnapshot(snapshot: Omit<Specs.Snapshot, "revision">): Protocol.Result<Specs.SemanticRevision>;
+export function hashSnapshot(view: IndexedView): Protocol.Result<Specs.SemanticRevision>;
 export function hashSnapshot(
-  snapshot: Omit<Specs.Snapshot, "revision">,
+  input: Omit<Specs.Snapshot, "revision"> | IndexedView,
 ): Protocol.Result<Specs.SemanticRevision> {
-  const projection = semanticProjection(snapshot);
-  return projection.ok ? domainHash("semantic", projection.data) : projection;
+  if (input !== null && typeof input === "object" && "index" in input && "graph" in input) {
+    const parsed = parseIndexedView(input);
+    return parsed.ok ? hashIndexedSemantic(parsed.data) : parsed;
+  }
+  const parsed = parseSpecs(
+    specsSchema<Omit<Specs.Snapshot, "revision">>(specsSnapshotWithoutRevisionRaw),
+    input,
+    "snapshot",
+  );
+  return parsed.ok ? hashParsedSnapshot(parsed.data) : parsed;
 }
 
 function hashParsedSnapshot(
   snapshot: Omit<Specs.Snapshot, "revision">,
 ): Protocol.Result<Specs.SemanticRevision> {
+  if (snapshot.projection === "indexed/1") {
+    const index = canonicalIndexFile(snapshot);
+    if (!index.ok) return index;
+    const graph = canonicalGraphFile(snapshot);
+    if (!graph.ok) return graph;
+    return hashIndexedSemantic({
+      version: snapshot.version,
+      projection: snapshot.projection,
+      index: index.data,
+      graph: graph.data,
+      business: snapshot,
+    });
+  }
   const projection = semanticProjectionFromParsed(snapshot);
   return projection.ok ? domainHash("semantic", projection.data) : projection;
-}
-
-function storageProjection(
-  storage: Omit<Specs.StorageSnapshot, "fingerprint">,
-): Protocol.Result<Record<string, unknown>> {
-  const parsed = parseSpecs(
-    specsSchema<Omit<Specs.StorageSnapshot, "fingerprint">>(
-      specsStorageSnapshotWithoutFingerprintRaw,
-    ),
-    storage,
-    "storage",
-  );
-  if (!parsed.ok) return parsed;
-  return storageProjectionFromParsed(parsed.data);
 }
 
 /** Shape validation is complete; raw bytes and canonical storage invariants
@@ -3902,13 +3973,32 @@ function storageProjectionFromParsed(
 export function hashStorage(
   storage: Omit<Specs.StorageSnapshot, "fingerprint">,
 ): Protocol.Result<Specs.StorageFingerprint> {
-  const projection = storageProjection(storage);
-  return projection.ok ? domainHash("storage", projection.data) : projection;
+  const parsed = parseSpecs(
+    specsSchema<Omit<Specs.StorageSnapshot, "fingerprint">>(specsStorageSnapshotWithoutFingerprintRaw),
+    storage,
+    "storage",
+  );
+  return parsed.ok ? hashParsedStorage(parsed.data) : parsed;
 }
 
 function hashParsedStorage(
   storage: Omit<Specs.StorageSnapshot, "fingerprint">,
 ): Protocol.Result<Specs.StorageFingerprint> {
+  if (storage.projection === "indexed/1") {
+    const physical: IndexedPhysical[] = [];
+    const paths = new Set<Protocol.ProjectPath>();
+    for (const entry of storage.entries) {
+      if (paths.has(entry.path) || !isCanonicalProjectPath(entry.path)) {
+        return indexedSourceFailure("SOURCE_INVALID", "Invalid or duplicate captured storage path", { file: entry.path });
+      }
+      paths.add(entry.path);
+      if (entry.state === "loaded" && entry.sha256 !== rawSha256(entry.bytes)) {
+        return indexedSourceFailure("SOURCE_INVALID", "Captured storage bytes do not match their digest", { file: entry.path });
+      }
+      physical.push({ path: entry.path, before: beforeFor(entry) });
+    }
+    return hashIndexedStorage(physical, storage.layout.view, storage.layout.profilePath);
+  }
   const projection = storageProjectionFromParsed(storage);
   return projection.ok ? domainHash("storage", projection.data) : projection;
 }
@@ -4031,6 +4121,9 @@ export function hashMutation(
 function hashParsedMutation(
   snapshot: Omit<Specs.MutationSnapshot, "revision">,
 ): Protocol.Result<Specs.MutationRevision> {
+  if (snapshot.semantic.projection !== snapshot.storage.projection) {
+    return specsFailure("SOURCE_INVALID", "Semantic and storage revision projections differ", "mutation.storage.projection");
+  }
   const semantic = hashParsedSnapshot((({ revision: _revision, ...rest }) => rest)(snapshot.semantic));
   if (!semantic.ok) return semantic;
   if (semantic.data !== snapshot.semantic.revision) {
@@ -4051,6 +4144,15 @@ function hashParsedMutation(
   }
   const history = hashParsedHistory(snapshot.history);
   if (!history.ok) return history;
+  if (snapshot.semantic.projection === "indexed/1") {
+    return hashIndexedMutation({
+      revision: semantic.data,
+      storageFingerprint: storage.data,
+      historyFingerprint: history.data,
+      policy: snapshot.policy,
+      profileState: snapshot.profileState,
+    });
+  }
   const policy = canonicalPolicy(snapshot.policy, "mutation.policy");
   if (!policy.ok) return policy;
   return domainHash("mutation", {
@@ -4164,28 +4266,8 @@ export function hashEvidence(
   });
 }
 
-type CanonicalGraphFile = {
-  schema: "ait-specgraph/1";
-  nodes: Specs.NodeFact[];
-  edges: Specs.Edge[];
-  artifacts: Specs.ArtifactBinding[];
-  testCoverage: Specs.TestCoverage[];
-  interfaceExports: Specs.Snapshot["interfaceExports"];
-  dependencyUses: Specs.Snapshot["dependencyUses"];
-};
-
-type CanonicalIndexFile = {
-  schema: "ait-spec-index/1";
-  documents: { file: Protocol.SpecFile; sha256: Protocol.Sha256 }[];
-  chunks: {
-    id: Protocol.ChunkId;
-    file: Protocol.SpecFile;
-    title: string;
-    summary: string | null;
-    startLine: number;
-    range: Specs.ChunkRange;
-  }[];
-};
+type CanonicalGraphFile = Graph & { schema: "ait-specgraph/1" };
+type CanonicalIndexFile = Index & { schema: "ait-spec-index/1"; projection?: IndexedProjection | undefined };
 
 type CanonicalProfileFile = {
   schema: "ait-project-profile/1";
@@ -4193,9 +4275,8 @@ type CanonicalProfileFile = {
   basedOnVersion: Protocol.VersionId | null;
 };
 
-const specsGraphFileRaw = z
+const indexedGraphRaw = z
   .object({
-    schema: z.literal("ait-specgraph/1"),
     nodes: z.array(specsNodeFactRaw),
     edges: z.array(specsEdgeRaw),
     artifacts: z.array(specsArtifactBindingRaw),
@@ -4205,9 +4286,8 @@ const specsGraphFileRaw = z
   })
   .strict();
 
-const specsIndexFileRaw = z
+const indexedIndexRaw = z
   .object({
-    schema: z.literal("ait-spec-index/1"),
     documents: z.array(
       z
         .object({ file: specsNonEmptyString, sha256: specsSha256 })
@@ -4227,6 +4307,44 @@ const specsIndexFileRaw = z
     ),
   })
   .strict();
+
+const specsGraphFileRaw = indexedGraphRaw.extend({ schema: z.literal("ait-specgraph/1") });
+const specsIndexFileRaw = indexedIndexRaw.extend({
+  schema: z.literal("ait-spec-index/1"),
+  projection: z.literal("indexed/1").optional(),
+});
+
+const indexedBusinessRaw = specsSnapshotObjectRaw.pick({ retiring: true, continuation: true, migration: true });
+const indexedPhysicalRaw = strictObj({ path: specsNonEmptyString, before: specsBeforeRaw });
+const indexedOriginRaw = strictObj({ file: specsNonEmptyString, path: specsNonEmptyString });
+const indexedViewRaw = strictObj({
+  project: specsProjectContextRaw,
+  version: specsVersionRefRaw,
+  index: indexedIndexRaw,
+  graph: indexedGraphRaw,
+  documents: z.array(specsDocumentSnapshotRaw),
+  scope: strictObj({ ids: z.array(specsNonEmptyString), files: z.array(specsNonEmptyString) }),
+  projection: z.literal("indexed/1"),
+  physical: z.array(indexedPhysicalRaw),
+  origins: z.array(indexedOriginRaw),
+  history: specsChangeHistoryRaw.nullable(),
+  profileState: specsProfileStateRaw,
+  policy: specsValidationPolicyRaw,
+  business: indexedBusinessRaw,
+  revision: specsSha256.optional(),
+  mutationRevision: specsSha256.optional(),
+  storageFingerprint: specsSha256.optional(),
+  historyFingerprint: specsSha256.optional(),
+});
+
+export type IndexedViewInput = Omit<IndexedView, keyof IndexedRevisions> & Partial<IndexedRevisions>;
+
+function parseIndexedView(input: IndexedViewInput, captured = false): Protocol.Result<IndexedViewInput> {
+  const parsed = parseSpecs(specsSchema<IndexedViewInput>(indexedViewRaw), input, "indexedView");
+  if (!parsed.ok) return parsed;
+  const valid = validateIndexedSources(parsed.data, captured);
+  return valid.ok ? parsed : valid;
+}
 
 const specsHistoryFileRaw = z
   .object({
@@ -4362,7 +4480,7 @@ const specsProfileFileRaw = z
   .strict();
 
 function canonicalGraphFile(
-  snapshot: Specs.Snapshot,
+  snapshot: Omit<Specs.Snapshot, "revision">,
 ): Protocol.Result<CanonicalGraphFile> {
   const nodes = canonicalNodeFacts(
     snapshot.chunks.map(({ id, file, layer, containingChunk, role }) => ({
@@ -4406,7 +4524,7 @@ function canonicalGraphFile(
 }
 
 function canonicalIndexFile(
-  snapshot: Specs.Snapshot,
+  snapshot: Omit<Specs.Snapshot, "revision">,
 ): Protocol.Result<CanonicalIndexFile> {
   const valid = validateDocumentSet(
     snapshot.documents,
@@ -4425,6 +4543,7 @@ function canonicalIndexFile(
   }
   return specsSuccess({
     schema: "ait-spec-index/1",
+    ...(snapshot.version.kind === "baseline" && snapshot.projection !== undefined ? { projection: snapshot.projection } : {}),
     documents: documents.data.map(({ file, sha256 }) => ({ file, sha256 })),
     chunks: chunks.data.map((chunk) => ({
       id: chunk.id,
@@ -4571,9 +4690,439 @@ function canonicalIndexEnvelope(
   if (!chunks.ok) return chunks;
   return specsSuccess({
     schema: "ait-spec-index/1",
+    ...(value.projection === undefined ? {} : { projection: value.projection }),
     documents: documents.data,
     chunks: chunks.data,
   });
+}
+
+/** Encode the existing storage envelopes. The baseline index records the selected projection. */
+export function encodeIndexedIndex(index: Index, projection?: IndexedProjection): Protocol.Result<Uint8Array> {
+  const parsed = parseSpecs(specsSchema<CanonicalIndexFile>(specsIndexFileRaw), {
+    ...index,
+    schema: "ait-spec-index/1",
+    ...(projection === undefined ? {} : { projection }),
+  }, "index");
+  if (!parsed.ok) return parsed;
+  const normalized = canonicalIndexEnvelope(parsed.data, "index");
+  return normalized.ok ? encodeCanonicalFile(normalized.data) : normalized;
+}
+
+export function encodeIndexedGraph(graph: Graph): Protocol.Result<Uint8Array> {
+  const parsed = parseSpecs(specsSchema<CanonicalGraphFile>(specsGraphFileRaw), {
+    ...graph,
+    schema: "ait-specgraph/1",
+  }, "graph");
+  if (!parsed.ok) return parsed;
+  const normalized = canonicalGraphEnvelope(parsed.data, "graph");
+  return normalized.ok ? encodeCanonicalFile(normalized.data) : normalized;
+}
+
+export function encodeIndexedHistory(history: Specs.ChangeHistory): Protocol.Result<Uint8Array> {
+  const normalized = canonicalHistory(history, "history");
+  return normalized.ok
+    ? encodeCanonicalFile({ schema: "ait-spec-history/1", history: normalized.data })
+    : normalized;
+}
+
+function indexedSourceFailure(
+  code: "SOURCE_MISSING" | "SOURCE_INVALID" | "INVALID_PATH",
+  error: string,
+  location: { file?: string; chunk?: Protocol.ChunkId; field?: string },
+): Protocol.Failure {
+  return {
+    ok: false,
+    code,
+    error,
+    details: {
+      issues: [{ code, message: error, severity: "block", ...location }],
+      retryable: false,
+      effect: "none",
+    },
+  };
+}
+
+/** Source bytes are verified by the reader/parser. This binds its results to the index. */
+function validateIndexedSources(view: IndexedViewInput, checkPhysical: boolean): Protocol.Result<null> {
+  const files = new Map<Protocol.SpecFile, Protocol.Sha256>();
+  for (const entry of view.index.documents) {
+    const { file, sha256 } = entry;
+    if (!isCanonicalSpecFile(file) || files.has(file)) {
+      return indexedSourceFailure("SOURCE_INVALID", "Invalid or duplicate indexed document", { file });
+    }
+    files.set(file, sha256);
+  }
+
+  const chunks = new Map<Protocol.ChunkId, Index["chunks"][number]>();
+  const byFile = new Map<Protocol.SpecFile, Index["chunks"]>();
+  for (const entry of view.index.chunks) {
+    const { id, file, range } = entry;
+    if (chunks.has(id) || !files.has(file) || range.id !== id || range.endByte <= range.startByte) {
+      return indexedSourceFailure("SOURCE_INVALID", "Chunk index has an invalid file, identity, or range", { file, chunk: id });
+    }
+    chunks.set(id, entry);
+    const siblings = byFile.get(file);
+    if (siblings === undefined) byFile.set(file, [entry]);
+    else siblings.push(entry);
+  }
+  for (const entries of byFile.values()) {
+    entries.sort((left, right) => left.range.startByte - right.range.startByte);
+    let end = 0;
+    for (const { file, id, range } of entries) {
+      if (range.startByte < end) {
+        return indexedSourceFailure("SOURCE_INVALID", "Indexed chunk ranges overlap", { file, chunk: id });
+      }
+      end = range.endByte;
+    }
+  }
+  const nodes = new Set<Protocol.ChunkId>();
+  for (const { id, file, layer } of view.graph.nodes) {
+    if (nodes.has(id) || chunks.get(id)?.file !== file || !file.startsWith(layer + "/")) {
+      return indexedSourceFailure("SOURCE_INVALID", "A graph node does not match the chunk index", { file, chunk: id });
+    }
+    nodes.add(id);
+  }
+  for (const { id, file } of chunks.values()) {
+    if (!nodes.has(id)) return indexedSourceFailure("SOURCE_INVALID", "Indexed chunk lacks a graph node", { file, chunk: id });
+  }
+
+  const physical = new Map<Protocol.ProjectPath, Foundation.Before>();
+  for (const { path, before } of view.physical) {
+    if (!isCanonicalProjectPath(path) || physical.has(path)) {
+      return indexedSourceFailure("SOURCE_INVALID", "Invalid or duplicate physical path", { file: path });
+    }
+    physical.set(path, before);
+  }
+  const origins = new Map<Protocol.SpecFile, Protocol.ProjectPath>();
+  for (const { file, path } of view.origins) {
+    if (origins.has(file) || (checkPhysical && !files.has(file)) || !isCanonicalProjectPath(path) ||
+        (path !== documentStoragePath({ kind: "baseline" }, file) &&
+          (!path.startsWith("project-docs/versions/") ||
+           !canonicalVersionTagPattern.test(path.split("/")[2] ?? "") ||
+           !path.endsWith("/" + file) || path.split("/").length !== 3 + file.split("/").length))) {
+      return indexedSourceFailure("SOURCE_INVALID", "Invalid or duplicate selected document origin", { file });
+    }
+    origins.set(file, path);
+  }
+
+  const selected = new Set<Protocol.SpecFile>();
+  for (const id of view.scope.ids) {
+    const chunk = chunks.get(id);
+    if (chunk === undefined) {
+      if (checkPhysical) return indexedSourceFailure("SOURCE_MISSING", "Selected chunk is missing from the index", { chunk: id });
+      continue;
+    }
+    selected.add(chunk.file);
+  }
+  for (const file of view.scope.files) {
+    if (!isCanonicalSpecFile(file)) return indexedSourceFailure("INVALID_PATH", "Invalid scoped specification path", { file });
+    if (files.has(file)) selected.add(file);
+    else if (checkPhysical) {
+      const target = physical.get(documentStoragePath(view.version, file));
+      if (target?.state !== "absent") {
+        return indexedSourceFailure("SOURCE_MISSING", "Selected file has neither indexed content nor a captured absent target", { file });
+      }
+    }
+  }
+  const documents = new Set<Protocol.SpecFile>();
+  for (const document of view.documents) {
+    const { file } = document;
+    if (documents.has(file) || !selected.has(file) || files.get(file) !== document.sha256) {
+      return indexedSourceFailure("SOURCE_INVALID", "Selected document does not match the index and scope", { file });
+    }
+    const origin = origins.get(file);
+    const captured = origin === undefined ? undefined : physical.get(origin);
+    if (checkPhysical && (captured?.state !== "loaded" || captured.sha256 !== document.sha256)) {
+      return indexedSourceFailure(captured === undefined ? "SOURCE_MISSING" : "SOURCE_INVALID", "Selected origin does not match its physical prestate", { file });
+    }
+    const expected = byFile.get(file) ?? [];
+    const byteLength = Buffer.byteLength(document.content, "utf8");
+    if (document.headerEndByte > (expected[0]?.range.startByte ?? byteLength) ||
+        (expected.at(-1)?.range.endByte ?? 0) > byteLength) {
+      return indexedSourceFailure("SOURCE_INVALID", "A selected document range exceeds its content", { file });
+    }
+    if (document.chunks.length !== expected.length) {
+      return indexedSourceFailure("SOURCE_INVALID", "Selected document has a different set of chunk ranges", { file });
+    }
+    for (const [position, range] of document.chunks.entries()) {
+      const indexed = expected[position]!.range;
+      if (range.id !== indexed.id || range.startByte !== indexed.startByte ||
+          range.endByte !== indexed.endByte || range.sha256 !== indexed.sha256) {
+        return indexedSourceFailure("SOURCE_INVALID", "Selected document range does not match the index", { file, chunk: range.id });
+      }
+    }
+    documents.add(file);
+  }
+  for (const file of selected) {
+    if (!documents.has(file)) return indexedSourceFailure("SOURCE_MISSING", "Selected document is missing", { file });
+  }
+  if (checkPhysical) for (const file of origins.keys()) {
+    if (!documents.has(file)) return indexedSourceFailure("SOURCE_INVALID", "Document origin has no selected document", { file });
+  }
+  return specsSuccess(null);
+}
+
+function hashIndexedSemantic(input: Pick<IndexedView, "projection" | "version" | "index" | "graph" | "business">): Protocol.Result<Specs.SemanticRevision> {
+  const index = canonicalIndexEnvelope({
+    schema: "ait-spec-index/1",
+    documents: input.index.documents,
+    chunks: input.index.chunks,
+  }, "index");
+  if (!index.ok) return index;
+  const graph = canonicalGraphEnvelope({ ...input.graph, schema: "ait-specgraph/1" }, "graph");
+  if (!graph.ok) return graph;
+  const retiring = indexedRetirementBinding(input.business);
+  if (!retiring.ok) return retiring;
+  const migration = indexedMigrationBinding(input.business.migration);
+  if (!migration.ok) return migration;
+  const { schema: _indexSchema, projection: _storedProjection, ...indexedFacts } = index.data;
+  const { schema: _graphSchema, ...graphFacts } = graph.data;
+  return domainHash("semantic-indexed", {
+    projection: input.projection,
+    version: input.version,
+    index: indexedFacts,
+    graph: graphFacts,
+    retiring: retiring.data,
+    migration: migration.data,
+  });
+}
+
+/** Scoped reads use the verified original identities without rehashing historical text. */
+function indexedRetirementBinding(business: IndexedBusiness): Protocol.Result<Record<string, unknown>> {
+  const label = "indexedView.business.retiring";
+  const slices = sortUniqueBy(business.retiring, (slice) => slice.id,
+    (left, right) => compareText(left.id, right.id), label);
+  if (!slices.ok) return slices;
+  const projected: Record<string, unknown>[] = [];
+  for (const { id, sourceRevision, roots, documents, reason, obligations } of slices.data) {
+    const files = canonicalDocuments(documents, label + ".documents");
+    if (!files.ok) return files;
+    const identities = sortUniqueStrings(roots, label + ".roots");
+    if (!identities.ok) return identities;
+    const targets = sortUniqueBy(obligations, (item) => identityKey([item.owner, item.target]),
+      (left, right) => compareFields([left.owner, left.target], [right.owner, right.target]), label + ".obligations");
+    if (!targets.ok) return targets;
+    projected.push({ id, sourceRevision, roots: identities.data, reason, obligations: targets.data,
+      documents: files.data.map(({ file, sha256, version }) => ({ file, sha256, version })) });
+  }
+  if (business.continuation === undefined) return specsSuccess({ retiring: projected });
+  const continuation = canonicalContinuation(business.continuation, "indexedView.business.continuation");
+  return continuation.ok ? specsSuccess({ retiring: projected, continuation: continuation.data }) : continuation;
+}
+
+function indexedMigrationBinding(migration: Specs.Snapshot["migration"]): Protocol.Result<Record<string, unknown> | null> {
+  if (migration === undefined) return specsSuccess(null);
+  const label = "indexedView.business.migration";
+  const dispositions = canonicalMigrationDisposition(migration.dispositions, label + ".dispositions");
+  if (!dispositions.ok) return dispositions;
+  const artifactStates = sortUniqueBy(migration.artifactStates, (item) => item.sourcePath,
+    (left, right) => compareText(left.sourcePath, right.sourcePath), label + ".artifactStates");
+  if (!artifactStates.ok) return artifactStates;
+  // The baseline fingerprint binds verified immutable sources, their original graph and artifact inventory.
+  // Observation revisions and operation evidence can contain derived revisions and are checked separately.
+  return specsSuccess({ baselineFingerprint: migration.baselineFingerprint, dispositions: dispositions.data,
+    artifactStates: artifactStates.data });
+}
+
+function indexedMetadataPaths(layout: Specs.LayoutView, profilePath: Protocol.ProjectPath): Protocol.ProjectPath[] {
+  return [layout.graphPath, layout.indexPath, layout.retiringPath, profilePath,
+    ...(layout.historyPath === null ? [] : [layout.historyPath]),
+    ...(layout.migrationPath === null ? [] : [layout.migrationPath])].sort(compareText);
+}
+
+function hashIndexedStorage(physical: readonly IndexedPhysical[], layout: Specs.LayoutView, profilePath: Protocol.ProjectPath): Protocol.Result<Specs.StorageFingerprint> {
+  const byPath = new Map(physical.map(({ path, before }) => [path, before]));
+  const metadata: IndexedPhysical[] = [];
+  for (const path of indexedMetadataPaths(layout, profilePath)) {
+    const before = byPath.get(path);
+    if (before === undefined) return indexedSourceFailure("SOURCE_MISSING", "Metadata has no captured physical state", { file: path });
+    metadata.push({ path, before });
+  }
+  return domainHash("storage-indexed", { version: layout.version, metadata });
+}
+
+function hashIndexedMutation(input: Pick<IndexedRevisions, "revision" | "storageFingerprint" | "historyFingerprint"> & {
+  policy: Specs.ValidationPolicy;
+  profileState: Specs.ProfileState;
+}): Protocol.Result<Specs.MutationRevision> {
+  if (input.profileState.view !== input.policy.profile) {
+    return specsFailure("SOURCE_INVALID", "Indexed policy and profile state do not agree", "indexedView.profileState.view");
+  }
+  const policy = canonicalPolicy(input.policy, "mutation.policy");
+  if (!policy.ok) return policy;
+  return domainHash("mutation-indexed", {
+    semanticRevision: input.revision,
+    storageFingerprint: input.storageFingerprint,
+    historyFingerprint: input.historyFingerprint,
+    policy: policy.data,
+    profileState: input.profileState,
+  });
+}
+
+/** Revisions of a captured view or a candidate whose physical facts describe its metadata. */
+export function hashIndexedRevisions(input: IndexedViewInput): Protocol.Result<IndexedRevisions> {
+  const parsed = parseIndexedView(input, true);
+  return parsed.ok ? hashParsedIndexedRevisions(parsed.data) : parsed;
+}
+
+function hashParsedIndexedRevisions(view: IndexedViewInput): Protocol.Result<IndexedRevisions> {
+  const revision = hashIndexedSemantic(view);
+  if (!revision.ok) return revision;
+  if (view.version.kind === "baseline" && view.history !== null) {
+    return specsFailure("SOURCE_INVALID", "Baseline has no active change history", "indexedView.history");
+  }
+  const layout = expectedLayout(view.version, view.business.migration !== undefined || view.profileState.transition !== null);
+  const storage = hashIndexedStorage(view.physical, layout, "project-docs/.meta/profile.json");
+  if (!storage.ok) return storage;
+  const history = hashParsedHistory(view.history);
+  if (!history.ok) return history;
+  const revisions = { revision: revision.data, storageFingerprint: storage.data, historyFingerprint: history.data };
+  const mutation = hashIndexedMutation({ ...revisions, policy: view.policy, profileState: view.profileState });
+  return mutation.ok ? specsSuccess({ ...revisions, mutationRevision: mutation.data }) : mutation;
+}
+
+/** Build the write set from the captured target states and the selected changed documents. */
+export function materializeIndexedSpecStorage(input: {
+  before: IndexedView;
+  after: IndexedView;
+}): Protocol.Result<{ after: IndexedView; writes: Foundation.WriteSet }> {
+  const before = parseIndexedView(input.before, true);
+  if (!before.ok) return before;
+  const after = parseIndexedView(input.after);
+  if (!after.ok) return after;
+  if (!sameProject(before.data.project, after.data.project) || !sameVersion(before.data.version, after.data.version) ||
+      before.data.projection !== after.data.projection) {
+    return specsFailure("MUTATION_CONFLICT", "Indexed before and after must identify the same project and version", "after.version");
+  }
+  const bound = hashParsedIndexedRevisions(before.data);
+  if (!bound.ok) return bound;
+  for (const field of ["revision", "storageFingerprint", "historyFingerprint", "mutationRevision"] as const) {
+    if (before.data[field] !== bound.data[field]) {
+      return specsFailure("SOURCE_INVALID", "Captured indexed revision does not match its sources", "before." + field);
+    }
+  }
+
+  const candidate = after.data;
+  const layout = expectedLayout(candidate.version, candidate.business.migration !== undefined || candidate.profileState.transition !== null);
+  const baseline = candidate.version.kind === "baseline";
+  const physical = new Map(before.data.physical.map(({ path, before }) => [path, before]));
+  const changes: Foundation.Write[] = [];
+  const write = (path: Protocol.ProjectPath, bytes: Uint8Array, sha256 = rawSha256(bytes)): Protocol.Result<null> => {
+    const prior = physical.get(path);
+    if (prior === undefined) return indexedSourceFailure("SOURCE_MISSING", "Write target has no captured physical prestate", { file: path });
+    if (prior.state === "loaded" && prior.sha256 === sha256) return specsSuccess(null);
+    changes.push({ path, before: prior, action: "write", bytes });
+    physical.set(path, { state: "loaded", sha256 });
+    return specsSuccess(null);
+  };
+  const loaded = new Map(candidate.documents.map((document) => [document.file, document]));
+  const previousDocuments = new Map(before.data.index.documents.map(({ file, sha256 }) => [file, sha256]));
+  const originByFile = new Map(before.data.origins.map(({ file, path }) => [file, path]));
+  for (const { file, sha256 } of candidate.index.documents) {
+    const previous = previousDocuments.get(file);
+    previousDocuments.delete(file);
+    if (previous === sha256) continue;
+    const document = loaded.get(file);
+    if (document === undefined) return indexedSourceFailure("SOURCE_MISSING", "Changed document has no complete selected content", { file });
+    const bytes = new Uint8Array(Buffer.from(document.content, "utf8"));
+    const exact = decodeUtf8(bytes, file);
+    if (!exact.ok || exact.data !== document.content || rawSha256(bytes) !== sha256) {
+      return indexedSourceFailure("SOURCE_INVALID", "Changed document bytes do not match the candidate index", { file });
+    }
+    const path = documentStoragePath(candidate.version, file);
+    const written = write(path, bytes, sha256);
+    if (!written.ok) return written;
+    originByFile.set(file, path);
+  }
+  if (previousDocuments.size !== 0 && !baseline) {
+    return specsFailure("MUTATION_CONFLICT", "Ordinary indexed materialization cannot remove current specification files", "after.index.documents");
+  }
+  for (const [file, sha256] of previousDocuments) {
+    const path = documentStoragePath(candidate.version, file);
+    const prior = physical.get(path);
+    if (prior?.state !== "loaded" || prior.sha256 !== sha256) {
+      return indexedSourceFailure(prior === undefined ? "SOURCE_MISSING" : "SOURCE_INVALID", "Removed document has no matching physical prestate", { file });
+    }
+    changes.push({ path, before: prior, action: "delete" });
+    physical.set(path, { state: "absent" });
+  }
+
+  const graph = encodeIndexedGraph(candidate.graph);
+  if (!graph.ok) return graph;
+  const graphWrite = write(layout.graphPath, graph.data);
+  if (!graphWrite.ok) return graphWrite;
+  const index = encodeIndexedIndex(candidate.index, baseline ? candidate.projection : undefined);
+  if (!index.ok) return index;
+  const indexWrite = write(layout.indexPath, index.data);
+  if (!indexWrite.ok) return indexWrite;
+
+  if (layout.historyPath !== null && candidate.history !== null) {
+    const history = encodeIndexedHistory(candidate.history);
+    if (!history.ok) return history;
+    const historyWrite = write(layout.historyPath, history.data);
+    if (!historyWrite.ok) return historyWrite;
+  } else if (layout.historyPath !== null && physical.get(layout.historyPath)?.state === "loaded") {
+    return specsFailure("MUTATION_CONFLICT", "A loaded indexed history cannot be removed by materialization", "after.history");
+  }
+
+  const retiringChanged = !sameCanonicalData(
+    { retiring: before.data.business.retiring, continuation: before.data.business.continuation ?? null },
+    { retiring: candidate.business.retiring, continuation: candidate.business.continuation ?? null },
+  );
+  if (retiringChanged || physical.get(layout.retiringPath)?.state === "absent") {
+    const retiring = encodeRetiringRecord({
+      schema: "ait-spec-retiring/1",
+      slices: candidate.business.retiring,
+      ...(candidate.business.continuation === undefined ? {} : { continuation: candidate.business.continuation }),
+    });
+    if (!retiring.ok) return retiring;
+    const retiringWrite = write(layout.retiringPath, retiring.data);
+    if (!retiringWrite.ok) return retiringWrite;
+  }
+
+  if (layout.migrationPath !== null && candidate.business.migration !== undefined &&
+      (!sameCanonicalData(before.data.business.migration ?? null, candidate.business.migration) ||
+       physical.get(layout.migrationPath)?.state === "absent")) {
+    const migration = encodeIndexedMigration(candidate.business.migration);
+    if (!migration.ok) return migration;
+    const migrationWrite = write(layout.migrationPath, migration.data);
+    if (!migrationWrite.ok) return migrationWrite;
+  }
+
+  const origins: IndexedOrigin[] = [];
+  for (const document of candidate.documents) {
+    const path = originByFile.get(document.file);
+    if (path === undefined) return indexedSourceFailure("SOURCE_MISSING", "Candidate document has no physical origin", { file: document.file });
+    origins.push({ file: document.file, path });
+  }
+  const entries = new Set(candidate.index.chunks.map(({ id }) => id));
+  const next: IndexedViewInput = {
+    ...candidate,
+    scope: { ids: candidate.scope.ids.filter((id) => entries.has(id)), files: candidate.scope.files },
+    origins,
+    physical: [...physical].map(([path, before]) => ({ path, before })),
+  };
+  const valid = validateIndexedSources(next, true);
+  if (!valid.ok) return valid;
+  const revisions = hashParsedIndexedRevisions(next);
+  if (!revisions.ok) return revisions;
+  return specsSuccess({
+    after: { ...next, ...revisions.data },
+    writes: { scope: { root: candidate.project.cwd }, changes: changes.sort((a, b) => compareText(a.path, b.path)) },
+  });
+}
+
+function sameCanonicalData(left: unknown, right: unknown): boolean {
+  const a = canonicalJson(left);
+  const b = canonicalJson(right);
+  return a.ok && b.ok && a.data === b.data;
+}
+
+function encodeIndexedMigration(migration: NonNullable<Specs.Snapshot["migration"]>): Protocol.Result<Uint8Array> {
+  const normalized = canonicalSnapshotMigration(migration);
+  return normalized.ok
+    ? encodeCanonicalFile({ schema: "spec-migration/1", state: normalized.data })
+    : normalized;
 }
 
 function canonicalRetiringEnvelope(
@@ -5766,6 +6315,14 @@ function materializeParsedSpecStorage(
   );
   if (!physicalPrestate.ok) return physicalPrestate;
 
+  if (validateCapturedOnly && before.semantic.projection === "indexed/1") {
+    // The validators above account for all existing canonical metadata. Only
+    // explicit initialization can legitimately leave these records absent.
+    const hasChanges = [expected.graphPath, expected.indexPath, expected.retiringPath]
+      .some((path) => entryByPath.get(path)?.state === "absent");
+    return specsSuccess({ storageIsMaterialized: !hasChanges, hasChanges });
+  }
+
   const graph = canonicalGraphFile(after);
   if (!graph.ok) return graph;
   const graphBytes = encodeCanonicalFile(graph.data);
@@ -6137,6 +6694,7 @@ function materializeParsedSpecStorage(
   ])].sort(compareText);
   const nextWithoutFingerprint: Omit<Specs.StorageSnapshot, "fingerprint"> = {
     protocol: "spec-storage/1",
+    ...(after.projection === undefined ? {} : { projection: after.projection }),
     project: before.storage.project,
     layout: before.storage.layout,
     completeRoots: before.storage.completeRoots.map((root) =>

@@ -9,8 +9,9 @@
 //   缺省为 ait-core 自身 project-docs/.meta；目录不存在时该组 skip 并打印原因；
 // - 每个用例独立，零共享状态（临时目录用毕即删，语料只读）。
 
-import { createHash } from "node:crypto";
-import {
+import { execFileSync } from "node:child_process";
+import { createHash, Hash } from "node:crypto";
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -22,7 +23,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { ZodError, type z } from "zod";
 
@@ -34,6 +35,7 @@ import {
   parseText,
   readChunk,
 } from "../src/doc-model/chunk-parser.js";
+import * as chunkParser from "../src/doc-model/chunk-parser.js";
 import type { Chunk, ParsedFile } from "../src/doc-model/chunk-parser.js";
 import * as docModelSchemas from "../src/doc-model/schemas.js";
 import {
@@ -115,12 +117,15 @@ import type {
   VersionPhase,
   Specs,
 } from "../src/doc-model/schemas.js";
+import { commitWriteSet } from "../src/foundation/io.js";
 import { dumpModel, loadModel, saveModel } from "../src/foundation/yaml.js";
+import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
 import { scanContentRelations, validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   checkMigrationArtifactClosure,
   projectHistoricalSpecChange,
+  proposeConfirmedPromotion,
   proposePromotion,
   proposeSpecChange,
   proposeSpecRestore,
@@ -129,7 +134,8 @@ import {
   readTestScope,
   resolveArtifact,
 } from "../src/specgraph/model.js";
-import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
+import { readMutationSnapshot, readSpecSnapshot } from "../src/specgraph/snapshot.js";
+import { openVersion } from "../src/versioning/version-manager.js";
 
 // ---------------------------------------------------------------------------
 // 通用助手（不承载任何断言语义）
@@ -7532,7 +7538,304 @@ describe("unit_spec_model | source-bound whole-module coverage reentry", () => {
   });
 });
 
+const INDEXED_PRD_FILE = "prd/[PRD]-product.md";
+const INDEXED_PRD_ROOT = "[PRD]-product";
+const INDEXED_PRD_NEIGHBOR = "[PRD]-product:scope";
+const INDEXED_SIBLING_FILE = "fsd/[FSD]-product-storage.md";
+const INDEXED_WORK = { kind: "version", id: "v0.2" } as const;
+const INDEXED_BASE = { kind: "baseline" } as const;
+const INDEXED_SCOPE = { ids: [INDEXED_PRD_ROOT], files: [INDEXED_PRD_FILE] };
+const INDEXED_REQUEST = "调整共享需求的交付说明，继续保留模型与存储两个模块的归属和测试。";
+
+function indexedPrdRoot(note: string, closeFence = true): string {
+  return [
+    "<!-- @id:[PRD]-product -->",
+    "# Product",
+    "## 概述",
+    note,
+    "~~~markdown",
+    "<!-- @id:[PRD]-product:fenced -->",
+    ...(closeFence ? ["~~~", "    <!-- @id:[PRD]-product:indented -->"] : []),
+    "",
+  ].join("\r\n");
+}
+
+const INDEXED_NEIGHBOR_BYTES = [
+  "<!-- @id:[PRD]-product:scope -->",
+  "## 原有需求",
+  "**用户故事:** 作为开发者，我希望继承原有规格，以便持续维护两个模块。",
+  "#### 验收标准",
+  "1. 当读取原有规格时，系统应保留字节 Ω。",
+  "",
+].join("\r\n");
+
+async function withIndexedProject(run: (project: Protocol.ProjectContext, original: Specs.Snapshot) => Promise<void>) {
+  const cwd = mkdtempSync(join(tmpdir(), "ait-doc-model-indexed-"));
+  try {
+    const { documentsRoot } = layoutFor(INDEXED_BASE);
+    const project = { cwd, docsRoot: safeDiskPath(cwd, documentsRoot), metaRoot: join(cwd, "project-docs", ".meta") };
+    const home = join(cwd, "home");
+    const template = join(home, "git-template");
+    mkdirSync(template, { recursive: true });
+    for (const [key, value] of Object.entries({
+      HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: join(home, "gitconfig"), GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
+      GIT_TEMPLATE_DIR: template, GIT_ASKPASS: "", SSH_ASKPASS: "",
+      GIT_CONFIG: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_DIR: undefined, GIT_WORK_TREE: undefined,
+      GIT_INDEX_FILE: undefined, GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+      GIT_COMMON_DIR: undefined, GIT_NAMESPACE: undefined, GIT_AUTHOR_DATE: undefined, GIT_COMMITTER_DATE: undefined,
+    })) vi.stubEnv(key, value);
+
+    // Import a committed, pre-indexed baseline to exercise the ordinary historical upgrade path.
+    const original = rebuildFile(makeCompleteSnapshot(project, INDEXED_BASE), INDEXED_PRD_FILE, [
+      { id: INDEXED_PRD_ROOT, layer: "prd", role: "root", containingChunk: null, title: "Product", raw: indexedPrdRoot("基线 α") },
+      { id: INDEXED_PRD_NEIGHBOR, layer: "prd", role: "responsibility", containingChunk: INDEXED_PRD_ROOT,
+        title: "原有需求", raw: INDEXED_NEIGHBOR_BYTES },
+    ]);
+    seedStorage(cwd, makeMaterializedMutation(original).storage);
+    const prior = { kind: "version", id: "v0.1" } as const;
+    const historical = rehashSnapshot({ ...original, version: prior,
+      documents: original.documents.map((document) => ({ ...document, version: prior })),
+      chunks: original.chunks.map((chunk) => ({ ...chunk, source: { ...chunk.source, version: prior } })),
+    });
+    const historicalStorage = makeMaterializedMutation(historical).storage;
+    seedStorage(cwd, { ...historicalStorage, entries: historicalStorage.entries.filter(({ key }) => key.role !== "document") });
+    mkdirSync(safeDiskPath(cwd, layoutFor(prior).documentsRoot), { recursive: true });
+    const versions = join(project.metaRoot, "versions");
+    mkdirSync(versions, { recursive: true });
+    writeFileSync(join(versions, "v0.1.yaml"), [
+      "version: v0.1", "created_at: 2026-01-01T00:00:00Z", "phase: merged",
+      "revert_anchor:", "  docs_ref: refs/tags/ait/v0.1", "  code_result: null", "",
+    ].join("\n"));
+    const docsRepo = dirname(project.docsRoot);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: docsRepo, stdio: "pipe" });
+    git("init", "--quiet");
+    git("config", "core.autocrlf", "false");
+    git("config", "core.hooksPath", home);
+    git("add", "--", ".");
+    git("-c", "user.name=AIT Fixture", "-c", "user.email=ait@example.invalid", "commit", "--quiet", "-m", "historical two-module baseline");
+    git("tag", "ait/v0.1");
+    const baseline = expectOk(await readSpecSnapshot({ project, version: INDEXED_BASE }), "historical full baseline");
+    expect(baseline.revision).toBe(original.revision);
+    expect(baseline.projection).toBeUndefined();
+    expect(expectOk(await openVersion({ project, version: INDEXED_WORK.id }), "open indexed version"))
+      .toMatchObject({ version: INDEXED_WORK.id, basedOn: "v0.1", phase: "empty" });
+    await run(project, original);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+async function observeIndexedWork<T>(project: Protocol.ProjectContext, run: () => T | Promise<T>) {
+  const read = vi.spyOn(fs.promises, "readFile");
+  const parse = vi.spyOn(chunkParser, "parseSpecDocument");
+  const hash = vi.spyOn(Hash.prototype, "update");
+  try {
+    const value = await run();
+    const reads = read.mock.calls.flatMap(([path]) => {
+      if (typeof path !== "string" || !path.endsWith(".md")) return [];
+      const file = relative(project.cwd, path).replaceAll("\\", "/");
+      return file.startsWith("project-docs/") ? [file] : [];
+    });
+    const parses = parse.mock.calls.map(([input]) => input.file);
+    const digests = hash.mock.calls.flatMap(([input]: [unknown, ...unknown[]]) => {
+      if (typeof input === "string") return [input];
+      if (!ArrayBuffer.isView(input)) return [];
+      return [Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString("utf8")];
+    });
+    return { value, reads, parses, digests };
+  } finally {
+    hash.mockRestore();
+    parse.mockRestore();
+    read.mockRestore();
+  }
+}
+
+function indexedValidation(view: docModelSchemas.IndexedView): Specs.ValidationInput {
+  return { stage: "final", required: [], pendingAllowed: false, policy: view.policy };
+}
+
+function indexedModify(view: docModelSchemas.IndexedView, content: string): Specs.ChangeSet {
+  const row = view.index.chunks.find(({ id }) => id === INDEXED_PRD_ROOT)!;
+  const document = view.documents.find(({ file }) => file === INDEXED_PRD_FILE)!;
+  return { decisions: [{ action: "modify", id: row.id, reason: "修改共享需求原文", content,
+    before: { file: row.file, documentSha256: document.sha256, range: row.range } }], graph: emptyGraphDelta() };
+}
 describe("module_specgraph_model_doc_model_tests | source-bound whole-module coverage reentry", () => {
+  it("indexed/1 经正常讨论和受理两次写同一继承 ID，按有效批次提升最新原字节", { timeout: 60_000 }, async () => {
+    await withIndexedProject(async (project, original) => {
+      const layout = layoutFor(INDEXED_WORK);
+      const workingPath = `${layout.documentsRoot}/${INDEXED_PRD_FILE}`;
+      const baselinePath = `${layoutFor(INDEXED_BASE).documentsRoot}/${INDEXED_PRD_FILE}`;
+      const first = indexedPrdRoot("第一次增写 🧪\r\n保留中文和相邻块");
+      const second = indexedPrdRoot("第二次调整 Ω\r\n末次内容\r\n仍保留相邻块");
+      const baselineText = indexedPrdRoot("基线 α") + INDEXED_NEIGHBOR_BYTES;
+      let previousDocument = baselineText;
+      for (const [index, content] of [first, second].entries()) {
+        const discussion = expectOk(await reviewLayer({ project, layer: "prd", request: INDEXED_REQUEST,
+          scope: { kind: "prd", file: INDEXED_PRD_FILE } }), "review actual inherited PRD");
+        const before = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "selected before");
+        expect(before.projection).toBe("indexed/1");
+        expect(before.documents.map(({ file, content }) => ({ file, content })))
+          .toEqual([{ file: INDEXED_PRD_FILE, content: previousDocument }]);
+        expect(before.origins).toContainEqual({ file: INDEXED_PRD_FILE, path: index === 0 ? baselinePath : workingPath });
+        const physicalBefore = index === 0 ? { state: "absent" } : { state: "loaded", sha256: rawSha256(previousDocument) };
+        expect(before.physical).toContainEqual({ path: workingPath, before: physicalBefore });
+        const changes = indexedModify(before, content);
+        const proposal = expectOk(proposeSpecChange({ before, changes, validation: indexedValidation(before) }), "inspect finite proposal");
+        expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+        expect(proposal.writes.changes.filter(({ path }) => path.endsWith(".md")))
+          .toEqual([{ path: workingPath, before: physicalBefore, action: "write", bytes: new Uint8Array(Buffer.from(content + INDEXED_NEIGHBOR_BYTES)) }]);
+        expect(proposal.batch?.changes.decisions.map(({ id }) => id)).toEqual([INDEXED_PRD_ROOT]);
+
+        const accepted = await observeIndexedWork(project, () => applyLayerDecision({ project, layer: "prd",
+          request: INDEXED_REQUEST, contextToken: discussion.contextToken, changes }));
+        expectOk(accepted.value, `accept change ${index + 1}`);
+        expect(accepted.reads).toContain(index === 0 ? baselinePath : workingPath);
+        expect([...new Set(accepted.reads)]).toEqual([index === 0 ? baselinePath : workingPath]);
+        expect([...new Set(accepted.parses)]).toEqual([INDEXED_PRD_FILE]);
+        expect(accepted.digests).toContain(content);
+        expect(accepted.digests).toContain(content + INDEXED_NEIGHBOR_BYTES);
+        expect(accepted.digests).not.toContain(INDEXED_NEIGHBOR_BYTES);
+        for (const chunk of original.chunks.filter(({ file }) => file === INDEXED_SIBLING_FILE)) {
+          expect(accepted.digests).not.toContain(chunk.content);
+        }
+        expect(readFileSync(safeDiskPath(project.cwd, workingPath))).toEqual(Buffer.from(content + INDEXED_NEIGHBOR_BYTES));
+        expect(readFileSync(safeDiskPath(project.cwd, baselinePath))).toEqual(Buffer.from(baselineText));
+        previousDocument = content + INDEXED_NEIGHBOR_BYTES;
+      }
+
+      const selected = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "selected current");
+      const fullObservation = await observeIndexedWork(project, () => readMutationSnapshot({ project, version: INDEXED_WORK }));
+      const full = expectOk(fullObservation.value, "full current");
+      expect(fullObservation.reads).toContain(`${layoutFor(INDEXED_BASE).documentsRoot}/${INDEXED_SIBLING_FILE}`);
+      expect(fullObservation.parses).toContain(INDEXED_SIBLING_FILE);
+      expect(fullObservation.digests).toContain(INDEXED_NEIGHBOR_BYTES);
+      expect(full.semantic.revision).toBe(selected.revision);
+      expect(full.revision).toBe(selected.mutationRevision);
+      expect(full.storage.fingerprint).toBe(selected.storageFingerprint);
+      expect(expectOk(hashHistory(full.history), "full history identity")).toBe(selected.historyFingerprint);
+      const { revision: _revision, ...fullInput } = full.semantic;
+      expect(expectOk(hashSnapshot(fullInput), "explicit full semantic digest")).toBe(selected.revision);
+      expect(expectOk(hashSnapshot(selected), "indexed semantic digest")).toBe(selected.revision);
+      expect(selected.history?.batches.flatMap(({ changes }) => changes.decisions.map(({ id, action }) => ({ id, action }))))
+        .toEqual([{ id: INDEXED_PRD_ROOT, action: "modify" }, { id: INDEXED_PRD_ROOT, action: "modify" }]);
+      expect(full.semantic.chunks.find(({ id }) => id === INDEXED_PRD_NEIGHBOR)).toMatchObject({
+        startLine: second.split("\r\n").length, content: INDEXED_NEIGHBOR_BYTES, source: { sha256: rawSha256(INDEXED_NEIGHBOR_BYTES) },
+      });
+      expect(selected.documents[0]?.chunks).toEqual([
+        { id: INDEXED_PRD_ROOT, startByte: 0, endByte: Buffer.byteLength(second), sha256: rawSha256(second) },
+        { id: INDEXED_PRD_NEIGHBOR, startByte: Buffer.byteLength(second), endByte: Buffer.byteLength(previousDocument),
+          sha256: rawSha256(INDEXED_NEIGHBOR_BYTES) },
+      ]);
+      const coverage = readTestScope({ snapshot: full.semantic, target: "[FSD]-product-storage:TEST" });
+      expect(expectOk(coverage, "preserved real TEST use").targets[0]).toMatchObject({
+        id: "[FSD]-product-storage:TEST", testTdds: ["tdd/[TDD]-storage_module_tests.md"],
+        unitTargets: ["[TDD]-storage:TEST"],
+        requiredRuns: [{ id: "module_storage", testTdd: "tdd/[TDD]-storage_module_tests.md", scenario: "[TDD]-storage_module_tests:TEST" }],
+      });
+
+      // Exercise the promotion model against the actual admitted history and original source bindings.
+      const baseline = expectOk(await readMutationSnapshot({ project, version: INDEXED_BASE, scope: INDEXED_SCOPE }), "selected baseline");
+      const report = expectOk(validateSpec({ snapshot: full.semantic, validation: indexedValidation(selected) }), "explicit full gate");
+      expect(report.passed, JSON.stringify(report.issues)).toBe(true);
+      const promoted = await observeIndexedWork(project, () => proposeConfirmedPromotion({ baseline, working: selected,
+        changes: full.history!.batches, confirmed: {
+          semanticRevision: selected.revision, storageFingerprint: selected.storageFingerprint,
+          historyFingerprint: selected.historyFingerprint, policyFingerprint: selected.policy.fingerprint,
+          reportFingerprint: report.fingerprint, evidenceFingerprint: ZERO_SHA256,
+        } }));
+      const proposal = expectOk(promoted.value, "promote the effective repeated edits");
+      expect(proposal.writes.changes.filter(({ path }) => path.endsWith(".md")).map(({ path }) => path)).toEqual([baselinePath]);
+      expect(promoted.reads).toEqual([]);
+      expect(promoted.parses.filter((file) => file !== INDEXED_PRD_FILE)).toEqual([]);
+      expect(promoted.digests).not.toContain(INDEXED_NEIGHBOR_BYTES);
+      expectOk(await commitWriteSet({ writeSet: proposal.writes }), "persist baseline proposal");
+      const promotedFull = expectOk(await readSpecSnapshot({ project, version: INDEXED_BASE }), "promoted baseline");
+      expect(promotedFull).toMatchObject({ projection: "indexed/1", revision: proposal.after.revision });
+      expect(promotedFull.documents.find(({ file }) => file === INDEXED_PRD_FILE)?.content).toBe(previousDocument);
+      expect(promotedFull.documents.find(({ file }) => file === INDEXED_SIBLING_FILE))
+        .toEqual(original.documents.find(({ file }) => file === INDEXED_SIBLING_FILE));
+    });
+  });
+
+  it("indexed/1 拒绝吞掉相邻 ID、图属主损坏及真实无关原文损坏", { timeout: 60_000 }, async () => {
+    await withIndexedProject(async (project) => {
+      const before = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "selected original");
+      const badContent = indexedPrdRoot("未闭合围栏 🧪", false);
+      const swallowed = expectFailure(proposeSpecChange({ before, changes: indexedModify(before, badContent),
+        validation: indexedValidation(before) }), "unclosed fence suppresses the next real boundary");
+      expect(["SOURCE_INVALID", "SPEC_INVALID"]).toContain(swallowed.code);
+      expect(swallowed.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({
+        file: INDEXED_PRD_FILE, chunk: INDEXED_PRD_NEIGHBOR,
+      })]));
+      const neighborChanged = expectFailure(parseSpecDocument({
+        file: INDEXED_PRD_FILE, version: INDEXED_WORK, content: indexedPrdRoot("合法变更") + INDEXED_NEIGHBOR_BYTES.replace("Ω", "β"),
+        selection: { before: before.documents[0]!, changedIds: [INDEXED_PRD_ROOT], expectedIds: [INDEXED_PRD_ROOT, INDEXED_PRD_NEIGHBOR] },
+      }), "unselected bytes cannot change");
+      expect(neighborChanged).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+        file: INDEXED_PRD_FILE, chunk: INDEXED_PRD_NEIGHBOR,
+      })] } });
+
+      const empty = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: { ids: [], files: [] } }), "graph-only original");
+      expect(empty.documents).toEqual([]);
+      const graph = emptyGraphDelta();
+      graph.remove.push({ src: INDEXED_PRD_ROOT, dst: "[FSD]-product", rel: "derives" });
+      const parentless = expectFailure(proposeSpecChange({ before: empty, changes: { decisions: [], graph },
+        validation: indexedValidation(empty) }), "remove the last structural source");
+      expect(parentless).toMatchObject({ code: "SPEC_INVALID", details: { issues: expect.arrayContaining([
+        expect.objectContaining({ file: expect.stringMatching(/^fsd\//), chunk: expect.stringMatching(/^\[FSD\]-product/) }),
+      ]) } });
+
+      const modelTest = "[FSD]-product-model:TEST";
+      const storageTestTdd = "tdd/[TDD]-storage_module_tests.md";
+      const modelTdd = "tdd/[TDD]-model.md";
+      const worker = "[FSD]-product-model:worker";
+      const provider = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK,
+        scope: { ids: [worker], files: [modelTdd, storageTestTdd] } }), "only changed graph content bindings");
+      const missingInterface = emptyGraphDelta();
+      missingInterface.add.push({ src: "[FSD]-product-storage:repository", dst: worker, rel: "depends_on" });
+      const duplicateTarget = emptyGraphDelta();
+      duplicateTarget.artifactBindings.set.push({ owner: "[TDD]-model", tdd: modelTdd, target: "src/storage.ts" });
+      const wrongTestOwner = emptyGraphDelta();
+      const coverage = provider.graph.testCoverage.find(({ test }) => test === modelTest)!;
+      wrongTestOwner.testCoverage.set.push({ ...coverage, testTdds: [storageTestTdd] });
+      for (const [graph, issue] of [
+        [missingInterface, { code: "INTERFACE_MISSING", file: "fsd/[FSD]-product-model.md", chunk: worker }],
+        [duplicateTarget, { code: "TARGET_NOT_UNIQUE", file: "src/storage.ts" }],
+        [wrongTestOwner, { code: "TEST_COVERAGE_INVALID", file: "fsd/[FSD]-product-model.md", chunk: modelTest }],
+      ] as const) {
+        const proposal = expectOk(proposeSpecChange({ before: provider, changes: { decisions: [], graph },
+          validation: indexedValidation(provider) }), issue.code);
+        expect(proposal.report.passed).toBe(false);
+        expect(proposal.report.issues).toEqual(expect.arrayContaining([expect.objectContaining(issue)]));
+        expect(proposal.writes.changes).toEqual([]);
+        expect(proposal.batch).toBeNull();
+      }
+      const after = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "all rejected writes leave original identity");
+      expect(after.mutationRevision).toBe(before.mutationRevision);
+      expect(after.history).toEqual(before.history);
+      expect(existsSync(safeDiskPath(project.cwd, `${layoutFor(INDEXED_WORK).documentsRoot}/${INDEXED_PRD_FILE}`))).toBe(false);
+
+      // Explicit fault injection in the other module. Scoped reads still succeed, while an audit finds the real file.
+      const broken = `${layoutFor(INDEXED_BASE).documentsRoot}/${INDEXED_SIBLING_FILE}`;
+      writeFileSync(safeDiskPath(project.cwd, broken), "changed bytes outside the accepted scope\r\n损坏");
+      const scoped = await observeIndexedWork(project, () => readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE,
+        expectedMutationRevision: before.mutationRevision }));
+      expectOk(scoped.value, "unrelated corruption does not expand the limited read");
+      expect(scoped.reads).not.toContain(broken);
+      const full = await observeIndexedWork(project, () => readSpecSnapshot({ project, version: INDEXED_WORK }));
+      expect(full.reads).toContain(broken);
+      expect(expectFailure(full.value, "explicit full audit finds corrupted inherited source")).toMatchObject({
+        code: "SOURCE_INVALID", details: { issues: expect.arrayContaining([expect.objectContaining({
+          file: INDEXED_SIBLING_FILE, chunk: "[FSD]-product-storage",
+        })]) },
+      });
+    });
+  });
+
+
   it.each(["root-run-first", "leaf-runs-first"] as const)("真实隔离与完整 retain 的 %s 顺序恢复全部模块绑定及 required runs", (order) => {
     const fixture = isolateWholeCoverageModule(), originalBefore = cloneFixture(fixture.before); let current = retainWholeCoverageFsds(fixture);
     const ids = order === "root-run-first"

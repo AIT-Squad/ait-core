@@ -4,6 +4,7 @@ import { fingerprint } from "../foundation/hash.js";
 import { toPosixRel } from "../foundation/io.js";
 import type * as Protocol from "../protocol/types.js";
 import {
+  SpecsDocumentSnapshotSchema,
   SpecsParseSpecDocumentInputSchema,
   SpecsReadChunkInputSchema,
   SpecsSnapshotSchema,
@@ -344,8 +345,8 @@ function parserFailure(
   };
 }
 
-function rawUtf8Sha256(content: string): Protocol.Result<Protocol.Sha256> {
-  const result = fingerprint({ bytes: Buffer.from(content, "utf8"), mode: "raw" });
+function rawBytesSha256(bytes: Uint8Array): Protocol.Result<Protocol.Sha256> {
+  const result = fingerprint({ bytes, mode: "raw" });
   return result.ok ? { ok: true, data: result.data.sha256 } : result;
 }
 
@@ -504,17 +505,120 @@ function sameChunkRanges(left: Specs.ChunkRange[], right: Specs.ChunkRange[]): b
   });
 }
 
-/**
- * Parse a spec document without normalizing its text. Byte ranges and hashes are
- * over the exact UTF-8 encoding supplied by the caller; legacy parseText remains
- * an independent compatibility surface above.
- */
-export function parseSpecDocument(input: {
-  file: Protocol.SpecFile;
-  version: Protocol.VersionRef;
-  content: string;
-}): Protocol.Result<Specs.ParsedSpecDocument> {
-  const validated = SpecsParseSpecDocumentInputSchema.safeParse(input);
+const ParseSpecDocumentSelectionSchema = z.object({
+  before: SpecsDocumentSnapshotSchema,
+  changedIds: z.array(z.string()),
+  expectedIds: z.array(z.string()),
+}).strict();
+
+type ParseSpecDocumentSelection = z.infer<typeof ParseSpecDocumentSelectionSchema>;
+
+interface PreparedParseSelection {
+  expectedIds: Protocol.ChunkId[];
+  changedIds: Set<Protocol.ChunkId>;
+  beforeBytes: Buffer;
+  beforeRanges: Map<Protocol.ChunkId, Specs.ChunkRange>;
+  headerEndByte: number;
+}
+
+function prepareParseSelection(
+  selection: ParseSpecDocumentSelection,
+  file: Protocol.SpecFile,
+): Protocol.Result<PreparedParseSelection> {
+  const { before } = selection;
+  if (before.file !== file || findUnpairedSurrogate(before.content) !== null) {
+    return parserFailure("SOURCE_INVALID", "The original document is invalid for range parsing.", {
+      file,
+      field: "selection.before",
+      issueCode: "PARSE_SELECTION_SOURCE_INVALID",
+    });
+  }
+
+  const expectedIds = new Set<Protocol.ChunkId>();
+  for (const id of selection.expectedIds) {
+    if (!isLegalChunkId(id) || expectedIds.has(id)) {
+      return parserFailure("SPEC_INVALID", `Invalid or duplicate expected chunk id ${id}.`, {
+        file,
+        chunk: id,
+        field: "selection.expectedIds",
+        issueCode: "PARSE_SELECTION_EXPECTED_ID_INVALID",
+      });
+    }
+    expectedIds.add(id);
+  }
+  const changedIds = new Set<Protocol.ChunkId>();
+  for (const id of selection.changedIds) {
+    if (!expectedIds.has(id) || changedIds.has(id)) {
+      return parserFailure("SPEC_INVALID", `Invalid or duplicate changed chunk id ${id}.`, {
+        file,
+        chunk: id,
+        field: "selection.changedIds",
+        issueCode: "PARSE_SELECTION_CHANGED_ID_INVALID",
+      });
+    }
+    changedIds.add(id);
+  }
+
+  // The managed caller supplies an accepted document. Check the range layout
+  // here so byte comparisons cannot use clamped or overlapping buffer slices.
+  const beforeBytes = Buffer.from(before.content, "utf8");
+  const beforeRanges = new Map<Protocol.ChunkId, Specs.ChunkRange>();
+  let nextByte = before.headerEndByte;
+  for (const range of before.chunks) {
+    if (range.startByte !== nextByte || range.endByte <= range.startByte
+      || range.endByte > beforeBytes.length || beforeRanges.has(range.id)) {
+      return parserFailure("SOURCE_INVALID", `Invalid original range for chunk ${range.id}.`, {
+        file,
+        chunk: range.id,
+        field: "selection.before.chunks",
+        issueCode: "PARSE_SELECTION_RANGE_INVALID",
+      });
+    }
+    beforeRanges.set(range.id, range);
+    nextByte = range.endByte;
+  }
+  if (nextByte !== beforeBytes.length) {
+    return parserFailure("SOURCE_INVALID", "The original ranges do not cover the document.", {
+      file,
+      field: "selection.before.chunks",
+      issueCode: "PARSE_SELECTION_RANGE_INVALID",
+    });
+  }
+  return {
+    ok: true,
+    data: {
+      expectedIds: selection.expectedIds,
+      changedIds,
+      beforeBytes,
+      beforeRanges,
+      headerEndByte: before.headerEndByte,
+    },
+  };
+}
+
+/** Parse exact UTF-8 bytes. A managed selection reuses accepted chunk digests. */
+export function parseSpecDocument(
+  input: Specs.ParseSpecDocumentInput & { selection: ParseSpecDocumentSelection },
+): Protocol.Result<Specs.ParsedSpecDocument>;
+export function parseSpecDocument(
+  input: Specs.ParseSpecDocumentInput,
+): Protocol.Result<Specs.ParsedSpecDocument>;
+export function parseSpecDocument(input: unknown): Protocol.Result<Specs.ParsedSpecDocument> {
+  let selection: ParseSpecDocumentSelection | undefined;
+  let documentInput = input;
+  if (typeof input === "object" && input !== null && "selection" in input) {
+    const { selection: selectionInput, ...document } = input;
+    const validatedSelection = ParseSpecDocumentSelectionSchema.safeParse(selectionInput);
+    if (!validatedSelection.success) {
+      return parserFailure("USAGE_ERROR", "parseSpecDocument selection is invalid.", {
+        field: "selection",
+        issueCode: "PARSE_SPEC_DOCUMENT_INPUT_INVALID",
+      });
+    }
+    selection = validatedSelection.data;
+    documentInput = document;
+  }
+  const validated = SpecsParseSpecDocumentInputSchema.safeParse(documentInput);
   if (!validated.success) {
     return parserFailure("USAGE_ERROR", "parseSpecDocument input is invalid.", {
       field: "input",
@@ -537,12 +641,18 @@ export function parseSpecDocument(input: {
     );
   }
 
-  const documentDigest = rawUtf8Sha256(request.content);
+  const prepared = selection === undefined ? undefined : prepareParseSelection(selection, request.file);
+  if (prepared !== undefined && !prepared.ok) {
+    return prepared;
+  }
+  const selected = prepared?.data;
+  const bytes = Buffer.from(request.content, "utf8");
+  const documentDigest = rawBytesSha256(bytes);
   if (!documentDigest.ok) {
     return documentDigest;
   }
 
-  const totalBytes = Buffer.byteLength(request.content, "utf8");
+  const totalBytes = bytes.length;
   const ranges: Specs.ChunkRange[] = [];
   const chunks: Specs.ParsedSpecChunk[] = [];
   const seenIds = new Map<Protocol.ChunkId, number>();
@@ -554,21 +664,38 @@ export function parseSpecDocument(input: {
       return null;
     }
     const content = request.content.slice(current.startChar, endChar);
-    const digest = rawUtf8Sha256(content);
-    if (!digest.ok) {
-      return digest;
+    const chunkBytes = bytes.subarray(current.startByte, endByte);
+    let sha256: Protocol.Sha256;
+    if (selected !== undefined && !selected.changedIds.has(current.id)) {
+      const range = selected.beforeRanges.get(current.id);
+      if (range === undefined || !chunkBytes.equals(selected.beforeBytes.subarray(range.startByte, range.endByte))) {
+        return parserFailure("SOURCE_INVALID", `Chunk ${current.id} does not match its original bytes.`, {
+          file: request.file,
+          chunk: current.id,
+          field: "selection.before.chunks",
+          line: current.startLine,
+          issueCode: "PARSE_SELECTION_CHUNK_MISMATCH",
+        });
+      }
+      sha256 = range.sha256;
+    } else {
+      const digest = rawBytesSha256(chunkBytes);
+      if (!digest.ok) {
+        return digest;
+      }
+      sha256 = digest.data;
     }
     const source: Protocol.Source = {
       file: request.file,
       chunk: current.id,
       version: request.version,
-      sha256: digest.data,
+      sha256,
     };
     ranges.push({
       id: current.id,
       startByte: current.startByte,
       endByte,
-      sha256: digest.data,
+      sha256,
     });
     chunks.push({
       id: current.id,
@@ -611,6 +738,18 @@ export function parseSpecDocument(input: {
             issueCode: "CHUNK_ID_DUPLICATE",
           },
         );
+      }
+      if (selected !== undefined) {
+        const expected = selected.expectedIds[seenIds.size];
+        if (id !== expected) {
+          return parserFailure("SPEC_INVALID", `Unexpected Markdown chunk boundary for ${id}.`, {
+            file: request.file,
+            chunk: expected ?? id,
+            field: "selection.expectedIds",
+            line: line.line,
+            issueCode: "PARSE_SELECTION_BOUNDARY_MISMATCH",
+          });
+        }
       }
       const closed = closeCurrent(line.startChar, line.startByte);
       if (closed !== null) {
@@ -662,9 +801,30 @@ export function parseSpecDocument(input: {
     }
   }
 
+  const missingBoundary = selected?.expectedIds[seenIds.size];
+  if (missingBoundary !== undefined) {
+    return parserFailure("SPEC_INVALID", `Expected Markdown boundary for chunk ${missingBoundary} is missing.`, {
+      file: request.file,
+      chunk: missingBoundary,
+      field: "selection.expectedIds",
+      issueCode: "PARSE_SELECTION_BOUNDARY_MISMATCH",
+    });
+  }
   const closed = closeCurrent(request.content.length, totalBytes);
   if (closed !== null) {
     return closed;
+  }
+
+  const firstRange = ranges[0];
+  const headerEndByte = firstRange?.startByte ?? totalBytes;
+  if (selected !== undefined && !bytes.subarray(0, headerEndByte)
+    .equals(selected.beforeBytes.subarray(0, selected.headerEndByte))) {
+    return parserFailure("SOURCE_INVALID", "The document header does not match its original bytes.", {
+      file: request.file,
+      ...(firstRange === undefined ? {} : { chunk: firstRange.id }),
+      field: "selection.before.headerEndByte",
+      issueCode: "PARSE_SELECTION_HEADER_MISMATCH",
+    });
   }
 
   return {
@@ -675,7 +835,7 @@ export function parseSpecDocument(input: {
         version: request.version,
         content: request.content,
         sha256: documentDigest.data,
-        headerEndByte: ranges[0]?.startByte ?? totalBytes,
+        headerEndByte,
         chunks: ranges,
       },
       chunks,
@@ -757,8 +917,9 @@ function copyReaderFailure(failure: Protocol.Failure): Protocol.Failure {
     ...failure,
     ...(failure.details === undefined ? {} : {
       details: {
-        ...failure.details,
         issues: failure.details.issues.map((issue) => ({ ...issue })),
+        retryable: failure.details.retryable,
+        effect: failure.details.effect,
       },
     }),
   };

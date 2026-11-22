@@ -16,6 +16,7 @@ import type * as Protocol from "../src/protocol/types.js";
 import type { Specs } from "../src/doc-model/schemas.js";
 import { initializeProject } from "../src/init/init-manager.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
+import { readTestScope, resolveArtifact } from "../src/specgraph/model.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { confirmVersion, openVersion, readVersionSnapshot } from "../src/versioning/version-manager.js";
 import { mergeVersion } from "../src/versioning/merge-engine.js";
@@ -159,6 +160,7 @@ async function initialize(sandbox: Sandbox): Promise<Specs.MutationSnapshot> {
     binPath: path.join(ORIGINAL_ROOT, "dist", "src", "bin.js") } }), "actual evidence fixture initialization owner");
   expect(initialized.projectModel).toBe("spec-evolution/1");
   fs.writeFileSync(path.join(sandbox.project.cwd, ".gitignore"), "project-docs/\n/run-events.jsonl\n/fail-root_dogfood\n");
+  fs.mkdirSync(path.join(sandbox.project.cwd, ".empty-test-report"));
   for (const root of [sandbox.project.cwd, path.join(sandbox.project.cwd, "project-docs")]) {
     if (!fs.existsSync(path.join(root, ".git"))) { git(root, ["init"]); git(root, ["symbolic-ref", "HEAD", "refs/heads/main"]); }
     git(root, ["add", "-A"]); if (git(root, ["status", "--porcelain"]).length > 0) git(root, ["commit", "-m", "isolated acceptance baseline"]);
@@ -239,8 +241,19 @@ const behavior = JSON.parse(process.argv[3] || '{}');
     } else throw new Error('Unknown graph-bound integration run');
   }
   fs.appendFileSync(path.join(process.cwd(), 'run-events.jsonl'), JSON.stringify({ runId, pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: null }) + '\n');
-  if (behavior.mode === 'controlled' && fs.existsSync(path.join(process.cwd(), 'fail-' + runId))) {
-    process.stderr.write('actual controlled integration failure\n'); process.exitCode = 19;
+  const control = path.join(process.cwd(), 'fail-' + runId);
+  if (behavior.mode === 'controlled' && fs.existsSync(control)) {
+    if (fs.readFileSync(control, 'utf8') === 'empty-test-report\n') {
+      const { spawnSync } = require('node:child_process');
+      const empty = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
+        cwd: path.join(process.cwd(), '.empty-test-report'), encoding: 'utf8', timeout: 5000,
+      });
+      if (empty.error) throw empty.error;
+      assert.equal(empty.status, 0, empty.stderr);
+      process.stdout.write(empty.stdout);
+    } else {
+      process.stderr.write('actual controlled integration failure\n'); process.exitCode = 19;
+    }
   } else if (behavior.mode === 'exit') { process.stderr.write('actual requested integration failure\n'); process.exitCode = behavior.exitCode || 19; }
   else process.stdout.write('scenario=' + runId + ' assertions=passed\n');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
@@ -330,10 +343,10 @@ async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> =
   const shown = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "read graph run identities");
   const snapshot = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }), "read exact planning snapshot");
   const configuredRuns: Acceptance.TestRun[] = shown.scope.targets.flatMap((target) => target.requiredRuns.map((run) => {
-    const artifact = snapshot.semantic.artifacts.find((entry) => entry.tdd === run.testTdd);
-    if (artifact === undefined) throw new Error(`Required run ${run.id} has no actual test artifact`);
+    const artifact = data(resolveArtifact({ snapshot: snapshot.semantic, tdd: run.testTdd }), `resolve the graph-bound artifact for ${run.id}`);
     const behavior = behaviors[run.id] ?? {};
-    return { id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario, after: [], command: {
+    const after = run.id === "root_system_contract" ? ["root_dogfood"] : [];
+    return { id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario, after, command: {
       executable: process.execPath, args: [path.join(fixture.project.cwd, artifact.target), run.id, JSON.stringify(behavior)],
       cwd: fixture.project.cwd, timeoutMs: behavior.timeoutMs ?? 10_000,
     } };
@@ -439,8 +452,32 @@ async function advanceUnchangedVersion(fixture: Fixture): Promise<void> {
   }
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm inherited designs and artifact reuse").phase).toBe("tdd-confirm");
 }
-type ArchivedResult = { schema: "ait-acceptance-result/1"; evidence: Acceptance.Evidence;
-  command: Acceptance.Command; materialFingerprint: string; logSha256?: string };
+const ROUND_SOURCE_PREFIX = "acceptance-round:";
+type StructuredExecution = { schema: "ait-acceptance-result/1"; evidence: Acceptance.Evidence;
+  command: Acceptance.Command; materialFingerprint: string };
+function physicalExecution(ledger: AllLedgers["acceptance"], expected: Acceptance.Evidence, plan: Acceptance.Plan) {
+  const record = ledger.records.find((entry) => entry.id === expected.id);
+  if (record === undefined) throw new Error(`Missing saved execution ${expected.id}`);
+  const run = plan.runs.find((entry) => entry.id === expected.runId);
+  if (run === undefined) throw new Error(`Missing planned run ${expected.runId}`);
+  expect(digest(record.payload)).toBe(record.payloadHash);
+  const payload = JSON.parse(Buffer.from(record.payload).toString("utf8")) as StructuredExecution;
+  expect(payload).toStrictEqual({ schema: "ait-acceptance-result/1", evidence: expected,
+    command: run.command, materialFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
+
+  const sources = record.manifest.sources.filter((source) => source.id.startsWith(ROUND_SOURCE_PREFIX));
+  expect(sources).toHaveLength(1);
+  const source = sources[0]!;
+  const match = /^acceptance-round:(acceptance\.run|version\.confirm):(round-[A-Za-z0-9_-]+)$/.exec(source.id);
+  if (match === null) throw new Error(`Malformed round source ID ${source.id}`);
+  const purpose = match[1]!, roundId = match[2]!;
+  const artifacts = [...plan.sources.artifacts].sort((left, right) => left.path.localeCompare(right.path));
+  const codeFingerprint = digest(canonicalRecord(artifacts));
+  expect(source).toStrictEqual({ kind: "command", id: `${ROUND_SOURCE_PREFIX}${purpose}:${roundId}`,
+    view: "current", projection: "record", state: "loaded", version: { kind: "version", id: record.version },
+    sha256: codeFingerprint });
+  return { payload, round: { roundId, purpose, codeFingerprint: source.sha256 } };
+}
 function canonicalRecord(value: unknown): string {
   if (Array.isArray(value)) return "[" + value.map(canonicalRecord).join(",") + "]";
   if (value !== null && typeof value === "object") {
@@ -449,18 +486,24 @@ function canonicalRecord(value: unknown): string {
   }
   return JSON.stringify(value);
 }
-// Adapt only the archived fixture copy. The actual run facts and source manifests come from real confirmations.
+// Adapt real confirmation records in the archived fixture copy to the format that predates round sources.
 function replaceArchivedResult(project: Protocol.ProjectContext, ledger: Registry.LedgerSnapshot<string>, recordId: string,
   payload: unknown, projected: Acceptance.Evidence): string {
   const indexFile = path.join(project.cwd, ledger.index.path);
   const recordFile = path.join(path.dirname(indexFile), "records", digest(recordId) + ".json");
-  const envelope = JSON.parse(fs.readFileSync(recordFile, "utf8")) as { record: { id: string; payloadBase64: string; payloadHash: string } };
+  const envelope = JSON.parse(fs.readFileSync(recordFile, "utf8")) as {
+    record: { id: string; payloadBase64: string; payloadHash: string; manifest: Registry.Manifest };
+  };
   const index = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { records: { id: string; sha256: string }[] };
   expect(envelope.record.id).toBe(recordId);
   const payloadBytes = Buffer.from(canonicalRecord(payload) + "\n");
   const payloadHash = digest(payloadBytes);
   envelope.record.payloadBase64 = payloadBytes.toString("base64");
   envelope.record.payloadHash = payloadHash;
+  const manifest = envelope.record.manifest;
+  envelope.record.manifest = data(Registry.bindSources({ policyVersion: manifest.policyVersion,
+    sources: manifest.sources.filter((source) => !source.id.startsWith(ROUND_SOURCE_PREFIX)),
+  }), "bind the archived record's original sources");
   const envelopeBytes = Buffer.from(canonicalRecord(envelope) + "\n");
   index.records.find((entry) => entry.id === recordId)!.sha256 = digest(envelopeBytes);
   fs.writeFileSync(recordFile, envelopeBytes);
@@ -471,15 +514,24 @@ function replaceArchivedResult(project: Protocol.ProjectContext, ledger: Registr
   fs.writeFileSync(confirmationFile, canonicalRecord(confirmation) + "\n");
   return payloadHash;
 }
-async function assertHistoricalCompatibility(fixture: Fixture, original: Acceptance.Evidence, later: Acceptance.Evidence): Promise<void> {
+async function assertHistoricalCompatibility(fixture: Fixture, originalRound: Acceptance.Evidence[], originalPlan: Acceptance.Plan,
+  laterRound: Acceptance.Evidence[], laterPlan: Acceptance.Plan): Promise<void> {
+  const original = originalRound.find((entry) => entry.runId === "root_dogfood")!;
+  const later = laterRound.find((entry) => entry.runId === original.runId)!;
   const cwd = path.join(fixture.base, "historical copy 空格");
   fs.cpSync(fixture.project.cwd, cwd, { recursive: true, filter: (file) => ![".git", "run-events.jsonl"].includes(path.basename(file)) });
   const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
   const first = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "copied original execution ledger");
   const next = data(await Registry.readRecords({ project, version: NEXT_VERSION, kind: "acceptance" }), "copied later execution ledger");
-  const firstPayload = JSON.parse(Buffer.from(first.records.find((entry) => entry.id === original.id)!.payload).toString("utf8")) as ArchivedResult;
-  const nextPayload = JSON.parse(Buffer.from(next.records.find((entry) => entry.id === later.id)!.payload).toString("utf8")) as ArchivedResult;
+  const firstPayload = physicalExecution(first, original, originalPlan).payload;
+  const nextPayload = physicalExecution(next, later, laterPlan).payload;
   expect(nextPayload.materialFingerprint).toBe(firstPayload.materialFingerprint);
+  // Every execution selected by either archived confirmation must use the historical format.
+  for (const [ledger, round, selected, plan] of [[first, originalRound, original, originalPlan], [next, laterRound, later, laterPlan]] as const) {
+    for (const item of round) {
+      if (item.id !== selected.id) replaceArchivedResult(project, ledger, item.id, physicalExecution(ledger, item, plan).payload, item);
+    }
+  }
   const logDir = path.join(project.metaRoot, "acceptance", VERSION, "logs");
   const logRef = path.join(logDir, original.runId + ".log");
   const oldLog = Buffer.from("archived console output for " + original.runId + "\n");
@@ -511,8 +563,12 @@ async function assertHistoricalCompatibility(fixture: Fixture, original: Accepta
   expect(history.evidence.find((entry) => entry.runId === original.runId)).toEqual(legacy);
   const records = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "read the original and legacy reference");
   expect(records.inherited).toHaveLength(1);
-  expect(records.inherited?.[0]).toMatchObject({ evidence: inherited, reference: { id: later.id, version: NEXT_VERSION },
+  const archived = records.inherited?.[0];
+  expect(archived).toMatchObject({ evidence: inherited, reference: { id: later.id, version: NEXT_VERSION },
     original: { id: original.id, version: VERSION, payloadHash } });
+  for (const record of [archived!.reference, archived!.original]) {
+    expect(record.manifest.sources.some((source) => source.id.startsWith(ROUND_SOURCE_PREFIX))).toBe(false);
+  }
   expect(fs.existsSync(logDir)).toBe(false);
   expect(fs.existsSync(path.join(cwd, "run-events.jsonl"))).toBe(false);
   expect(tree(path.join(cwd, "project-docs"))).toEqual(withoutLogs);
@@ -589,7 +645,22 @@ describe("module_evidence_evidence_integration_tests", () => {
           expect(source.version).toEqual({ kind: "version", id: VERSION });
       }
       const plan = await configure(fixture);
-      expect(plan.runs.map((entry) => entry.id).sort()).toEqual(["quality_root", "root_dogfood", "root_system_contract", "unit_engine", "unit_secondary"]);
+      const [rootModule] = fixture.modules;
+      const graphScope = data(readTestScope({ snapshot: approved.snapshot.semantic, target: rootModule!.test }), "resolve the module TEST coverage from the active graph");
+      const rootTarget = graphScope.targets.find((entry) => entry.id === rootModule!.test);
+      expect(rootTarget).toMatchObject({ ownerFile: rootModule!.file, testTdds: [rootModule!.testFile],
+        unitTargets: expect.arrayContaining([IMPL_TEST, SECONDARY_TEST]) });
+      expect(data(resolveArtifact({ snapshot: approved.snapshot.semantic, tdd: rootModule!.testFile }), "resolve the shared TEST artifact owner"))
+        .toMatchObject({ tdd: rootModule!.testFile, owner: rootModule!.testRoot, target: rootModule!.artifact });
+      const runMappings = plan.runs.map(({ id, target, testTdd, scenario, command }) => ({ id, target, testTdd, scenario, script: command.args[0] }));
+      expect(runMappings).toEqual(expect.arrayContaining([
+        { id: "quality_root", target: `${rootModule!.testRoot}:TEST`, testTdd: rootModule!.testFile, scenario: null, script: path.join(fixture.project.cwd, rootModule!.artifact) },
+        { id: "root_dogfood", target: rootModule!.test, testTdd: rootModule!.testFile, scenario: `${rootModule!.testRoot}:TEST`, script: path.join(fixture.project.cwd, rootModule!.artifact) },
+        { id: "root_system_contract", target: rootModule!.test, testTdd: rootModule!.testFile, scenario: `${rootModule!.testRoot}:TEST`, script: path.join(fixture.project.cwd, rootModule!.artifact) },
+        { id: "unit_engine", target: IMPL_TEST, testTdd: rootModule!.testFile, scenario: null, script: path.join(fixture.project.cwd, rootModule!.artifact) },
+        { id: "unit_secondary", target: SECONDARY_TEST, testTdd: rootModule!.testFile, scenario: null, script: path.join(fixture.project.cwd, rootModule!.artifact) },
+      ]));
+      expect(runMappings).toHaveLength(5);
       const outcome = await run(fixture, plan);
       assertNewRuns(fixture, [], plan, outcome, []);
       const records = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "real layered acceptance records");
@@ -656,8 +727,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(events(fixture)).toEqual(secondVersionEvents);
       expect(data(await readVersionSnapshot({ project: fixture.project, version: NEXT_VERSION }), "read actual merged successor").phase).toBe("merged");
       expectHistory(allOriginalBytes);
-      await assertHistoricalCompatibility(fixture, firstConfirmation.acceptance.evidence.find((entry) => entry.runId === "root_dogfood")!,
-        secondConfirmation.acceptance.evidence.find((entry) => entry.runId === "root_dogfood")!);
+      await assertHistoricalCompatibility(fixture, firstConfirmation.acceptance.evidence, plan, secondConfirmation.acceptance.evidence, nextPlan);
       expectHistory(allOriginalBytes);
       expect(events(fixture)).toEqual(secondVersionEvents);
     });
@@ -686,9 +756,65 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(data(Registry.compareSources({ stored: record.manifest, current: record.manifest }), "fresh failed record").status).toBe("fresh");
       const replan = data(Acceptance.planAcceptance(await planInput(fixture, { root_dogfood: { mode: "controlled" } })), "unchanged inputs after failure");
       expect(replan.fingerprint).toBe(plan.fingerprint); expect(replan.reusableEvidenceIds).not.toContain(passedId); expectHistory(original);
-      fs.unlinkSync(path.join(fixture.project.cwd, "fail-root_dogfood")); const starts = events(fixture);
-      const selected = data(await confirmVersion({ project: fixture.project, version: VERSION, accepted: true }), "confirm the complete repaired plan");
-      assertNewRuns(fixture, starts, plan, selected.acceptance, [...first.evidence, ...failed.evidence]);
+      const confirmationRequest = { project: fixture.project, version: VERSION, accepted: true as const };
+      const control = path.join(fixture.project.cwd, "fail-root_dogfood");
+      fs.writeFileSync(control, "empty-test-report\n");
+      const starts = events(fixture);
+      const rejected = failure(await confirmVersion(confirmationRequest), "ACCEPTANCE_FAILED");
+      expect(rejected.details?.effect).toBe("partial");
+      expect(rejected.details?.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "ACCEPTANCE_FAILED", message: "TAP reported zero collected tests" }),
+        expect.objectContaining({ code: "ACCEPTANCE_NOT_RUN", message: "A required prerequisite did not pass" }),
+      ]));
+      expect(data(await readVersionSnapshot({ project: fixture.project, version: VERSION }), "failed TEST cannot confirm the version").phase).not.toBe("version-confirmed");
+      expect(plan.after.find((entry) => entry.run === "root_system_contract")?.prerequisites).toContain("root_dogfood");
+      const firstAttemptRuns = ["quality_root", "unit_engine", "unit_secondary", "root_dogfood"];
+      const startedByConfirmation = events(fixture);
+      expect(startedByConfirmation.slice(0, starts.length)).toEqual(starts);
+      expect(startedByConfirmation.slice(starts.length).map((entry) => entry.runId).sort()).toEqual(firstAttemptRuns.slice().sort());
+      const unfinished = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "saved TEST outcomes after a blocked confirmation");
+      expect(unfinished.check.passed).toBe(false);
+      const independentIds = new Set([...first.evidence, ...failed.evidence].map((entry) => entry.id));
+      const attempt = unfinished.evidence.filter((entry) => !independentIds.has(entry.id));
+      expect(attempt.map((entry) => entry.runId).sort()).toEqual([...firstAttemptRuns, "root_system_contract"].sort());
+      const emptyRun = attempt.find((entry) => entry.runId === "root_dogfood")!;
+      expect(emptyRun).toMatchObject({ status: "failed", exitCode: 0, reason: "TAP reported zero collected tests", signal: null, logRef: null });
+      expect(Date.parse(emptyRun.finishedAt!)).toBeGreaterThanOrEqual(Date.parse(emptyRun.startedAt!));
+      const blocked = attempt.find((entry) => entry.runId === "root_system_contract")!;
+      expect(blocked).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null, exitCode: null, signal: null, logRef: null,
+        reason: "A required prerequisite did not pass" });
+      const unfinishedRound = physicalExecution(unfinished.ledger, emptyRun, plan).round;
+      const standaloneRound = physicalExecution(unfinished.ledger, latest, plan).round;
+      expect(unfinishedRound.purpose).toBe("version.confirm");
+      expect(standaloneRound.purpose).toBe("acceptance.run");
+      expect(unfinishedRound.roundId).not.toBe(standaloneRound.roundId);
+      for (const item of attempt) expect(physicalExecution(unfinished.ledger, item, plan).round).toMatchObject({
+        roundId: unfinishedRound.roundId, codeFingerprint: unfinishedRound.codeFingerprint, purpose: "version.confirm",
+      });
+      const unfinishedHistory = protectedHistory(fixture, await ledgers(fixture));
+
+      fs.unlinkSync(control);
+      for (const source of plan.sources.artifacts) expect(digest(fs.readFileSync(path.join(fixture.project.cwd, source.path)))).toBe(source.sha256);
+      const selected = data(await confirmVersion(confirmationRequest), "finish the same confirmation after repairing TEST behavior");
+      expect(selected).toMatchObject({ version: VERSION, confirmed: true });
+      assertActualSuccess(selected.acceptance, plan);
+      const afterRetry = events(fixture);
+      expect(afterRetry.slice(0, startedByConfirmation.length)).toEqual(startedByConfirmation);
+      expect(afterRetry.slice(startedByConfirmation.length).map((entry) => entry.runId)).toEqual(["root_dogfood", "root_system_contract"]);
+      expect(new Set(afterRetry.map((entry) => entry.nonce)).size).toBe(afterRetry.length);
+      const completed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "read the completed confirmation round");
+      expect(completed.check.passed).toBe(true);
+      expect(completed.evidence).toHaveLength(unfinished.evidence.length + 2);
+      for (const entry of selected.acceptance.evidence) {
+        const preceding = attempt.find((item) => item.runId === entry.runId)!;
+        expect(completed.evidence.find((item) => item.id === entry.id)).toEqual(entry);
+        expect(independentIds.has(entry.id)).toBe(false);
+        if (preceding.status === "passed") expect(entry).toEqual(preceding);
+        else expect(attempt.map((item) => item.id)).not.toContain(entry.id);
+        expect(physicalExecution(completed.ledger, entry, plan).round).toMatchObject({ roundId: unfinishedRound.roundId,
+          codeFingerprint: unfinishedRound.codeFingerprint, purpose: "version.confirm" });
+      }
+      expectHistory(unfinishedHistory);
       expect((await review(fixture)).evaluated.status.state).toBe("valid");
       expect(data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: VERSION } }), "full confirmation leaves matching generation independent").check.passed).toBe(true);
       expectHistory(original);
@@ -874,6 +1000,59 @@ describe("module_evidence_evidence_integration_tests", () => {
         expect(firstSaved.records).toEqual([first]);
         const combined = data(Registry.proposeTransition({ project, existing: firstSaved,
           append: actual[kind].records, invalidations: [] }), "combine complete ordinary records");
+        if (kind === "acceptance") {
+          const treeBefore = tree(project.cwd);
+          const pathsBefore = fs.readdirSync(project.cwd, { recursive: true }).sort();
+          const indexPath = firstSaved.index.path;
+          const index = path.join(project.cwd, indexPath);
+          const indexBefore = fs.readFileSync(index);
+          expect(combined.changes.every((change) => change.action === "write")).toBe(true);
+          const indexWrite = combined.changes.find((change) => change.path === indexPath);
+          const laterWrite = combined.changes.find((change) => change.action === "write" && change.before.state === "absent");
+          if (indexWrite?.action !== "write" || laterWrite === undefined) throw new Error("Expected the index update and a new record");
+          const indexAfter = Buffer.from(indexWrite.bytes);
+          expect(indexAfter).not.toEqual(indexBefore);
+          const rename = fs.promises.rename;
+          for (const { file, effect, injection } of [
+            { file: indexPath, effect: "none", injection: "injected acceptance append index write failure" },
+            { file: laterWrite.path, effect: "rolled-back", injection: "injected acceptance append record write failure" },
+          ] as const) {
+            const target = path.join(project.cwd, file);
+            const completedRenames: string[] = [];
+            const injectedFaults: { completedRenames: string[]; indexBytes: Buffer }[] = [];
+            const injectFailure = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+              if (to === target && injectedFaults.length === 0) {
+                injectedFaults.push({ completedRenames: [...completedRenames], indexBytes: fs.readFileSync(index) });
+                throw Object.assign(new Error(injection), { code: "EACCES" });
+              }
+              await rename(from, to);
+              completedRenames.push(String(to));
+            });
+            try {
+              const fault = failure(await Foundation.commitWriteSet({ writeSet: combined }), "WRITE_FAILED");
+              const message = `Unable to write ${file}: ${injection}`;
+              expect(fault.error).toBe(message);
+              expect(fault.details).toEqual({ effect, retryable: false, issues: [
+                { code: "WRITE_FAILED", severity: "block", message, file },
+              ] });
+            } finally {
+              injectFailure.mockRestore();
+            }
+            expect(injectedFaults).toHaveLength(1);
+            const faultObserved = injectedFaults[0]!;
+            if (effect === "none") {
+              expect(faultObserved.completedRenames).toEqual([]);
+              expect(faultObserved.indexBytes).toEqual(indexBefore);
+            } else {
+              expect(faultObserved.completedRenames[0]).toBe(index);
+              expect(faultObserved.indexBytes).toEqual(indexAfter);
+            }
+            expect(fs.readFileSync(index)).toEqual(indexBefore);
+            expect(tree(project.cwd)).toEqual(treeBefore);
+            expect(fs.readdirSync(project.cwd, { recursive: true }).sort()).toEqual(pathsBefore);
+            expect(data(await Registry.readRecords({ project, version: VERSION, kind }), "ordinary ledger after rejected append")).toEqual(firstSaved);
+          }
+        }
         data(await Foundation.commitWriteSet({ writeSet: combined }), "commit finite ordinary ledger transition");
         for (const invalidation of actual[kind].invalidations) {
           const current = data(await Registry.readRecords({ project, version: VERSION, kind }), "read current ordinary invalidation history");

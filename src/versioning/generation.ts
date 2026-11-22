@@ -9,11 +9,13 @@
 import * as path from "node:path";
 import {
   SpecEvolutionVersionMetaSchema,
+  VersionMetaSchema,
   hashMutation,
   hashSnapshot,
   materializeSpecStorage,
-  type SpecEvolutionVersionMeta,
   type Specs,
+  type VersionLifecycleProjection,
+  type VersionMeta,
 } from "../doc-model/schemas.js";
 import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
@@ -44,10 +46,14 @@ import { resolveArtifact } from "../specgraph/model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import {
+  effectiveVersionBatches,
   readLayerSource,
   readLayerWorkingState,
+  readVersionHeader,
   readVersionSnapshot,
   versionMetadataLayout,
+  type LayerWorkingCapture,
+  type VersionHeader,
   type VersionState,
 } from "./version-manager.js";
 
@@ -306,37 +312,110 @@ function fileDesign(snapshot: Specs.Snapshot, tdd: Protocol.SpecFile) {
   };
 }
 
-export async function verifyConfirmedTdd(
-  mutation: Specs.MutationSnapshot,
-  state: VersionState,
-  tdd: Protocol.SpecFile,
-): Protocol.AsyncResult<null> {
+function generationPhase(state: VersionHeader, tdd: Protocol.SpecFile): Protocol.Result<null> {
+  if (!state.merged && (state.phase === "tdd-confirm" || state.phase === "version-confirmed")) return success(null);
+  return failure("TDD_NOT_CONFIRMED", `generation requires an unmerged tdd-confirm version, current phase is ${state.phase}`, {
+    file: tdd,
+  });
+}
+
+/** Track effective changes to each upstream fact, even when batches overlap after a reopen. */
+function upstreamChanges(history: Specs.ChangeHistory | null): Map<string, { chunk: Protocol.ChunkId; batch: string }> {
+  const latest = new Map<string, { chunk: Protocol.ChunkId; batch: string }>();
+  for (const { id, validation, changes: { decisions, graph } } of history?.batches ?? []) {
+    if (validation.stage !== "prd" && validation.stage !== "fsd") continue;
+    const change = (kind: string, chunk: Protocol.ChunkId, ...identity: string[]): void => {
+      latest.set([kind, chunk, ...identity].join("\0"), { chunk, batch: id });
+    };
+    for (const decision of decisions) {
+      if (decision.action !== "keep") change("content", decision.id);
+    }
+    for (const node of graph.nodes.set) change("node", node.id);
+    for (const chunk of graph.nodes.remove) change("node", chunk);
+    for (const { src, dst, rel } of [...graph.add, ...graph.remove]) {
+      if (rel === "depends_on") change("relation", src, rel, dst);
+      else change("relation", dst, rel, src);
+    }
+    for (const { test } of graph.testCoverage.set) change("coverage", test);
+    for (const test of graph.testCoverage.removeTests) change("coverage", test);
+    for (const entry of [...graph.interfaceExports.set, ...graph.interfaceExports.remove]) {
+      change("interface", entry.boundary, entry.symbol);
+    }
+    for (const { consumer, provider, symbols } of graph.dependencyUses.set) {
+      for (const symbol of symbols) change("dependency", consumer, provider, symbol);
+    }
+    for (const { consumer, provider, symbol } of graph.dependencyUses.remove) {
+      change("dependency", consumer, provider, symbol);
+    }
+  }
+  return latest;
+}
+
+function verifyRequiredUpstream(input: {
+  mutation: Specs.MutationSnapshot;
+  state: VersionHeader;
+  tdd: Protocol.SpecFile;
+  committed: ReadonlySet<string>;
+  pending: Protocol.Issue[];
+  before?: Specs.Snapshot;
+}): Protocol.Result<null> {
+  const { mutation, tdd, state, committed, pending, before } = input;
+  const staleIds = new Set<Protocol.ChunkId>();
+  for (const { chunk, batch } of upstreamChanges(mutation.history).values()) {
+    if (!committed.has(batch)) staleIds.add(chunk);
+  }
+  const impacts = pending.filter((issue) => issue.code === "IMPACT_PENDING");
+  if (staleIds.size === 0 && impacts.length === 0) return success(null);
+  const sources = resolveSources({
+    current: mutation.semantic, profile: "generation", target: tdd,
+    ...(before === undefined ? {} : { before, artifactAction: "delete" as const }),
+  });
+  if (!sources.ok) {
+    const phase = generationPhase(state, tdd);
+    if (phase.ok) return sources;
+    const located = sources.details?.issues.filter(({ chunk }) => chunk !== undefined && staleIds.has(chunk)) ?? [];
+    return located.length === 0 ? phase : blockedGate(`Necessary upstream sources are not confirmed: ${tdd}`, located);
+  }
+  const upper = new Map<Protocol.ChunkId, Protocol.SpecFile>();
+  for (const item of sources.data.items) {
+    if (item.view !== "current") continue;
+    for (const { chunk, file } of [item.source, ...item.coveredChunks]) {
+      if (file.startsWith("prd/") || file.startsWith("fsd/")) upper.set(chunk, file);
+    }
+  }
+  const issues = impacts.filter(({ chunk, file }) => chunk !== undefined && file !== undefined && upper.get(chunk) === file);
+  for (const [chunk, file] of upper) {
+    if (staleIds.has(chunk) && !issues.some((issue) => issue.chunk === chunk && issue.file === file)) {
+      issues.push({ code: "TDD_NOT_CONFIRMED", severity: "block", chunk, file,
+        message: `Necessary upstream source has an unconfirmed current change: ${chunk}` });
+    }
+  }
+  return issues.length === 0 ? success(null) : blockedGate(`Necessary upstream sources are not confirmed: ${tdd}`, issues);
+}
+
+async function verifyCurrentTddFile(input: {
+  mutation: Specs.MutationSnapshot;
+  state: VersionHeader;
+  tdd: Protocol.SpecFile;
+  working: LayerWorkingCapture;
+  committed: ReadonlySet<string>;
+  invalidated: ReadonlySet<string>;
+}): Protocol.AsyncResult<null> {
+  const { mutation, state, tdd, working, committed, invalidated } = input;
   const { project, version } = mutation.semantic;
   const design = fileDesign(mutation.semantic, tdd);
-  const working = await readLayerWorkingState({ project, version: state.version });
-  if (!working.ok) return working;
-  if (working.data === null) {
-    const committed = new Set(state.chunkStates.filter((entry) => entry.state === "committed").map((entry) => entry.id));
-    const uncommitted = design.chunks.find((chunk) => !committed.has(chunk.id));
-    return uncommitted === undefined ? success(null) : failure(
-      "TDD_NOT_CONFIRMED", `TDD chunk is not committed: ${uncommitted.id}`, { file: tdd, chunk: uncommitted.id },
-    );
-  }
-
-  const metadata = await readGenerationVersionMetadata({
-    project, version: state.version, revision: mutation.revision,
-  });
-  if (!metadata.ok) return metadata;
-  const { committedBatchIds, invalidatedBatchIds } = metadata.data.meta.lifecycle;
-  const committed = new Set(committedBatchIds);
-  const invalidated = new Set(invalidatedBatchIds);
   const ids = new Set(design.chunks.map((chunk) => chunk.id));
+  const impacts = working.state.pending.filter(({ code, file, chunk }) =>
+    code === "IMPACT_PENDING" && file === tdd && chunk !== undefined && ids.has(chunk));
+  if (impacts.length !== 0) return blockedGate(`TDD has unresolved current impacts: ${tdd}`, impacts);
   const unconfirmed = mutation.history?.batches.find((batch) => {
     if (committed.has(batch.id) || invalidated.has(batch.id)) return false;
     const { decisions, graph } = batch.changes;
     const affectsDetails = (edge: Specs.Edge) => edge.rel === "details" && ids.has(edge.dst);
-    return decisions.some((decision) => ids.has(decision.id)) ||
-      graph.nodes.set.some((node) => ids.has(node.id)) || graph.nodes.remove.some((id) => ids.has(id)) ||
+    return decisions.some((decision) => decision.action !== "keep" && (ids.has(decision.id) ||
+      decision.action !== "add" && decision.before.file === tdd ||
+      (decision.action === "add" || decision.action === "modify") && decision.placement?.file === tdd)) ||
+      graph.nodes.set.some((node) => node.file === tdd || ids.has(node.id)) || graph.nodes.remove.some((id) => ids.has(id)) ||
       graph.add.some(affectsDetails) || graph.remove.some(affectsDetails) ||
       graph.artifactBindings.set.some((binding) => binding.tdd === tdd || ids.has(binding.owner)) ||
       graph.artifactBindings.removeOwners.some((id) => ids.has(id)) ||
@@ -347,8 +426,12 @@ export async function verifyConfirmedTdd(
     return failure("TDD_NOT_CONFIRMED", `TDD has an unconfirmed current change: ${tdd}`, { file: tdd });
   }
 
-  const accepted = working.data.state.acceptedFiles.find((entry) => entry.file === tdd && entry.layer === "tdd");
-  if (accepted !== undefined) {
+  const registered = working.state.acceptedFiles.find((entry) => entry.file === tdd && entry.layer === "tdd");
+  // A stale retention does not approve the file in this epoch. A whole-file
+  // baseline inheritance can still be established from its independent source.
+  const accepted = registered?.batchId === null && registered.retainedEpoch !== working.state.epochs.tdd
+    ? undefined : registered;
+  if (accepted !== undefined && accepted.batchId !== null) {
     if (!committed.has(accepted.batchId)) {
       return failure("TDD_NOT_CONFIRMED", `TDD file analysis is not confirmed: ${tdd}`, { file: tdd });
     }
@@ -358,7 +441,7 @@ export async function verifyConfirmedTdd(
     }
   }
   const source = await readLayerSource({
-    project, version: state.version, source: accepted?.source ?? working.data.state.base,
+    project, version: state.version, source: accepted?.source ?? working.state.base,
   }, mutation);
   if (!source.ok) return source;
   const currentDesign = canonical(design);
@@ -381,15 +464,75 @@ export async function verifyConfirmedTdd(
   return success(null);
 }
 
+async function verifyVersionTdd(input: {
+  mutation: Specs.MutationSnapshot;
+  state: VersionHeader;
+  tdd: Protocol.SpecFile;
+  working: LayerWorkingCapture | null;
+  legacy?: VersionState;
+  before?: Specs.Snapshot;
+}): Protocol.AsyncResult<null> {
+  const { mutation, state, tdd, working, before } = input;
+  const { project, version } = mutation.semantic;
+  const phase = generationPhase(state, tdd);
+  if (state.merged || state.phase === "empty") return phase;
+  if (version.kind !== "version" || version.id !== state.version ||
+      state.revision !== null && state.revision !== mutation.revision) {
+    return failure("STALE_INPUT", `Version state does not describe the current TDD source: ${tdd}`, { file: tdd });
+  }
+  if (working === null) {
+    if (!phase.ok || before !== undefined) return phase;
+    const legacy = input.legacy === undefined
+      ? await readVersionSnapshot({ project, version: state.version }) : success(input.legacy);
+    if (!legacy.ok) return legacy;
+    const committed = new Set(legacy.data.chunkStates.filter((entry) => entry.state === "committed").map((entry) => entry.id));
+    const uncommitted = mutation.semantic.chunks.find((chunk) => chunk.file === tdd && !committed.has(chunk.id));
+    return uncommitted === undefined ? success(null) : failure(
+      "TDD_NOT_CONFIRMED", `TDD chunk is not committed: ${uncommitted.id}`, { file: tdd, chunk: uncommitted.id },
+    );
+  }
+  const metadata = await readGenerationVersionMetadata({ project, version: state.version, revision: mutation.revision });
+  if (!metadata.ok) return metadata;
+  if (working.state.base.revision !== metadata.data.meta.lifecycle.baseRevision || metadata.data.meta.phase !== state.phase) {
+    return failure("SOURCE_INVALID", `Current layer source does not match version metadata: ${tdd}`, { file: tdd });
+  }
+  const effective = effectiveVersionBatches({ meta: metadata.data.meta, history: mutation.history });
+  if (!effective.ok) return effective;
+  const committed = new Set(effective.data.map((batch) => batch.id));
+  const upper = verifyRequiredUpstream({ mutation, state, tdd, committed, pending: working.state.pending,
+    ...(before === undefined ? {} : { before }) });
+  if (!upper.ok) return upper;
+  if (!phase.ok || before !== undefined) return phase;
+  return verifyCurrentTddFile({ mutation, state, tdd, working, committed,
+    invalidated: new Set(metadata.data.meta.lifecycle.invalidatedBatchIds) });
+}
+
+export async function verifyConfirmedTdd(
+  mutation: Specs.MutationSnapshot,
+  state: VersionState,
+  tdd: Protocol.SpecFile,
+): Protocol.AsyncResult<null> {
+  const authority = { version: state.version, basedOn: state.basedOn, phase: state.phase,
+    revision: state.revision, merged: state.mergedAt !== null || state.phase === "merged" };
+  const phase = generationPhase(authority, tdd);
+  if (authority.merged || state.phase === "empty") return phase;
+  const working = await readLayerWorkingState({ project: mutation.semantic.project, version: state.version });
+  if (!working.ok) return working;
+  const confirmed = await verifyVersionTdd({ mutation, state: authority, tdd, working: working.data, legacy: state });
+  if (!confirmed.ok) return confirmed;
+  const artifact = resolveArtifact({ snapshot: mutation.semantic, tdd });
+  return artifact.ok ? success(null) : artifact;
+}
+
 async function readGenerationSource(input: {
   project: Protocol.ProjectContext;
   tdd: Protocol.SpecFile;
   version?: Protocol.VersionRef;
   artifactAction: "write" | "delete";
 }): Protocol.AsyncResult<GenerationSource> {
-  let state: VersionState | null = null;
+  let state: VersionHeader | null = null;
   if (input.version?.kind !== "baseline") {
-    const selected = await readVersionSnapshot({
+    const selected = await readVersionHeader({
       project: input.project,
       ...(input.version === undefined ? {} : { version: input.version.id }),
     });
@@ -422,14 +565,13 @@ async function readGenerationSource(input: {
     }
     return success({ project: input.project, mutation: baseline.data, artifact: artifact.data });
   }
-  if (state.mergedAt !== null || (state.phase !== "tdd-confirm" && state.phase !== "version-confirmed")) {
-    return failure("TDD_NOT_CONFIRMED", `generation requires an unmerged tdd-confirm version, current phase is ${state.phase}`, {
-      file: input.tdd,
-    });
-  }
+  const phase = generationPhase(state, input.tdd);
+  if (!phase.ok && (state.merged || state.phase === "empty" || input.artifactAction === "delete")) return phase;
   const version: Protocol.VersionRef = { kind: "version", id: state.version };
   const current = await readMutationSnapshot({ project: input.project, version });
   if (!current.ok) return current;
+  const working = await readLayerWorkingState({ project: input.project, version: state.version });
+  if (!working.ok) return working;
   let before: Specs.Snapshot | undefined;
   let retirementSource: Specs.SelectedRetirementSource | undefined;
   let artifact: Protocol.Result<Specs.ArtifactResolution>;
@@ -447,15 +589,14 @@ async function readGenerationSource(input: {
   } else {
     artifact = resolveArtifact({ snapshot: current.data.semantic, tdd: input.tdd });
   }
-  if (!artifact.ok) return artifact;
-  if (input.artifactAction === "write") {
-    const confirmed = await verifyConfirmedTdd(current.data, state, input.tdd);
-    if (!confirmed.ok) return confirmed;
-  }
+  if (!artifact.ok) return phase.ok ? artifact : phase;
+  const confirmed = await verifyVersionTdd({ mutation: current.data, state, tdd: input.tdd, working: working.data,
+    ...(before === undefined ? {} : { before }) });
+  if (!confirmed.ok) return confirmed;
   const governance = await evaluateLayerGovernance({
     project: input.project, version: state.version, stage: "tdd",
     required: [artifact.data.owner], pendingAllowed: false,
-  });
+  }, { current: current.data, working: working.data });
   if (!governance.ok) return governance;
   if (!governance.data.passed) {
     return blockedGate(`TDD governance is incomplete: ${input.tdd}`, governance.data.issues);
@@ -697,7 +838,7 @@ async function readGenerationVersionMetadata(input: {
 }): Protocol.AsyncResult<{
   file: Protocol.ProjectPath;
   sha256: Protocol.Sha256;
-  meta: SpecEvolutionVersionMeta & { lifecycle: NonNullable<SpecEvolutionVersionMeta["lifecycle"]> };
+  meta: VersionMeta & { lifecycle: VersionLifecycleProjection };
 }> {
   const layout = versionMetadataLayout({ version: input.version });
   if (!layout.ok) return layout;
@@ -716,8 +857,9 @@ async function readGenerationVersionMetadata(input: {
   }
   const decoded = decodeRecord({ format: "yaml", bytes: state.data.bytes });
   if (!decoded.ok) return decoded;
-  const parsed = SpecEvolutionVersionMetaSchema.safeParse(decoded.data.value);
-  if (!parsed.success || parsed.data.version !== input.version || parsed.data.lifecycle?.protocol !== "spec-lifecycle/2") {
+  const current = SpecEvolutionVersionMetaSchema.safeParse(decoded.data.value);
+  const parsed = current.success ? VersionMetaSchema.safeParse(decoded.data.value) : null;
+  if (!parsed?.success || parsed.data.version !== input.version || parsed.data.lifecycle?.protocol !== "spec-lifecycle/2") {
     return failure("SOURCE_INVALID", "version metadata lifecycle is invalid", {
       file: layout.data.projectPath,
     });
@@ -746,7 +888,8 @@ async function versionMetadataWrite(input: {
   });
   if (!read.ok) return read;
   const { file, sha256, meta } = read.data;
-  const next = { ...meta, lifecycle: { ...meta.lifecycle, mutationRevision: input.afterRevision } };
+  const { recovery_journal: _historical, ...current } = meta;
+  const next = { ...current, lifecycle: { ...current.lifecycle, mutationRevision: input.afterRevision } };
   return success({
     scope: { root: input.project.cwd },
     changes: [{

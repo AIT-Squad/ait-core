@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { isLegalChunkId } from "../doc-model/chunk-parser.js";
 import { VersionMetaSchema, type VersionMeta, type Specs } from "../doc-model/schemas.js";
-import { ensureWithin } from "../foundation/io.js";
+import { ensureWithin, normalizePath } from "../foundation/io.js";
 import { reportProgress } from "../foundation/progress.js";
 import { ProjectRootError, resolveProjectRoot, type ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
@@ -101,7 +102,7 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const placement = z.object({ file: nonemptyString, after_chunk: nonemptyString.nullable() }).strict();
 const decision = z.discriminatedUnion("action", [
   z.object({ id: nonemptyString, action: z.literal("add"), reason: nonemptyString, content: z.string(), placement }).strict(),
-  z.object({ id: nonemptyString, action: z.literal("modify"), reason: nonemptyString, before_hash: digest, content: z.string(), placement: placement.optional() }).strict(),
+  z.object({ id: nonemptyString, action: z.literal("modify"), reason: nonemptyString, before_hash: digest.optional(), content: z.string(), placement: placement.optional() }).strict(),
 ]);
 const edge = z.object({ src: nonemptyString, dst: nonemptyString, rel: z.enum(["derives", "decomposes", "details", "depends_on"]) }).strict();
 const graphChanges = z.object({
@@ -137,6 +138,7 @@ const evolution = z.discriminatedUnion("kind", [
     context.addIssue({ code: z.ZodIssueCode.custom, path: ["originResolution"], message: "originId and originResolution must be provided together" });
   }
 });
+type ParsedEvolutionApply = Extract<z.output<typeof evolution>, { kind: "apply" }>;
 const evolvedDocument = documentInput.extend({ evolution: evolution.optional() });
 const evolvedPrd = prdInput.extend({ evolution: evolution.optional() });
 const evolvedDecompose = decomposeInput.extend({ evolution: evolution.optional() });
@@ -563,12 +565,6 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
       if (value.dryRun !== true) effect();
       return push(root, value.dryRun === undefined ? {} : { dryRun: value.dryRun });
     }
-    case "session.get": {
-      parseInput(noInput, input, true);
-      const root = project();
-      const { getSessionContext } = await import("../orchestration/session-context.js");
-      return getSessionContext(root);
-    }
     case "generation.registerReceipt": {
       const value = parseInput(receiptInput, input);
       const root = project();
@@ -639,13 +635,28 @@ function sourceIdentity(value: unknown): string {
   return JSON.stringify(value) ?? "undefined";
 }
 
-function specFile(snapshot: Specs.Snapshot, layer: DocLayer, id: string, supplied?: string): string {
+function specFile(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "migration">, layer: DocLayer, id: string, supplied?: string): string {
   const existing = [...snapshot.chunks, ...(snapshot.migration?.sourceChunks ?? [])].find((chunk) => chunk.id === id);
   if (supplied === undefined && existing !== undefined) return existing.file;
   let file = (supplied ?? id).replace(/\\/g, "/");
   if (!file.startsWith(layer + "/")) file = layer + "/" + file;
   if (!file.endsWith(".md")) file += ".md";
   if (path.posix.normalize(file) !== file || file.includes("..") || !file.startsWith(layer + "/") || file.includes("\0")) throw new UsageError("规格文件路径非法");
+  return file;
+}
+
+function layerOperationFile(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "migration">, layer: DocLayer, id: string,
+  supplied: string | undefined, original: OriginalDecisionSource | null): string {
+  const file = original !== null && supplied === undefined && id === original.origin.root
+    ? original.origin.file : specFile(snapshot, layer, id, supplied);
+  if (layer !== "prd") return file;
+  if (!isLegalChunkId(id) || !id.startsWith("[PRD]-") || id.includes(":")) throw new UsageError("PRD id须为完整根chunk ID");
+  const roots = snapshot.chunks.filter((chunk) => chunk.layer === "prd" && chunk.role === "root");
+  if (roots.length > 1) return rejected("SOURCE_INVALID", "The current specifications have more than one PRD document root");
+  const root = roots[0];
+  if (root !== undefined && (root.id !== id || root.file !== file)) {
+    return rejected("SPEC_INVALID", "The requested PRD root or file is outside the current PRD document");
+  }
   return file;
 }
 
@@ -657,27 +668,33 @@ function uniqueRoot(snapshot: Specs.Snapshot, file: string): string {
   return root[0]!.id;
 }
 
-function selectedChunk(snapshot: Specs.Snapshot, id: string): Specs.Chunk {
-  const values = [...snapshot.chunks, ...(snapshot.migration?.sourceChunks ?? []), ...snapshot.retiring.flatMap((slice) => slice.chunks)].filter((chunk) => chunk.id === id);
-  const current = values.find((chunk) => snapshot.chunks.includes(chunk));
-  if (current !== undefined) return current;
-  if (values.length === 0) return rejected("MISSING_ENDPOINT", `Specification chunk is absent: ${id}`);
-  return values[0]!;
+function selectedChunk<T extends Specs.NodeFact>(snapshot: Pick<Specs.Snapshot, "migration" | "retiring"> & { chunks: T[] }, id: string): T | Specs.Chunk {
+  const chunk = snapshot.chunks.find((value) => value.id === id)
+    ?? snapshot.migration?.sourceChunks.find((value) => value.id === id)
+    ?? snapshot.retiring.flatMap((slice) => slice.chunks).find((value) => value.id === id);
+  return chunk ?? rejected("MISSING_ENDPOINT", `Specification chunk is absent: ${id}`);
 }
 
-function currentSourceRef(snapshot: Specs.Snapshot, chunk: Specs.Chunk, beforeHash: string): Specs.ChunkSourceRef {
+function currentSourceRef(snapshot: Pick<Layers.LayerApplyFacts, "documents" | "index">,
+  chunk: Layers.LayerApplyFacts["chunks"][number], beforeHash: string): Specs.ChunkSourceRef {
   if (chunk.source.sha256 !== beforeHash) {
     return rejected("CONTEXT_TOKEN_STALE", `Chunk before hash does not match the current discussion source: ${chunk.id}`);
   }
+  if (chunk.content === undefined) return rejected("SOURCE_MISSING", `Selected discussion chunk has no loaded body: ${chunk.id}`);
+  const indexed = snapshot.index;
+  // An indexed chunk describes the working view. Its complete selected document may be inherited.
   const documents = snapshot.documents.filter((document) => document.file === chunk.file &&
-    sourceIdentity(document.version) === sourceIdentity(chunk.source.version));
+    (indexed !== undefined || sourceIdentity(document.version) === sourceIdentity(chunk.source.version)));
   const document = documents[0];
   const ranges = document?.chunks.filter((range) => range.id === chunk.id && range.sha256 === beforeHash) ?? [];
-  if (documents.length !== 1 || document === undefined || ranges.length !== 1 ||
-      chunk.source.file !== chunk.file || chunk.source.chunk !== chunk.id) {
+  const range = ranges[0];
+  if (documents.length !== 1 || document === undefined || ranges.length !== 1 || range === undefined ||
+      chunk.source.file !== chunk.file || chunk.source.chunk !== chunk.id ||
+      indexed !== undefined && (!indexed.documents.some((entry) => entry.file === document.file && entry.sha256 === document.sha256) ||
+        !indexed.chunks.some((entry) => entry.id === chunk.id && entry.file === chunk.file && sourceIdentity(entry.range) === sourceIdentity(range)))) {
     return rejected("SOURCE_INVALID", `Chunk has no unique complete discussion source: ${chunk.id}`);
   }
-  return { file: document.file, documentSha256: document.sha256, range: { ...ranges[0]! } };
+  return { file: document.file, documentSha256: document.sha256, range: { ...range } };
 }
 
 interface OriginalDecisionSource {
@@ -688,7 +705,7 @@ interface OriginalDecisionSource {
 }
 
 /** Select only by the public source identity; Layer remains the admission authority. */
-function originalDecisionSource(snapshot: Specs.Snapshot, id: string | undefined, layer: DocLayer): OriginalDecisionSource | null {
+function originalDecisionSource(snapshot: Pick<Specs.Snapshot, "continuation" | "retiring">, id: string | undefined, layer: DocLayer): OriginalDecisionSource | null {
   if (id === undefined) return null;
   const origins = snapshot.continuation?.origins.filter((entry) => entry.id === id) ?? [];
   if (origins.length !== 1) return rejected("SOURCE_MISSING", "Origin does not select a unique current original source");
@@ -719,7 +736,7 @@ function originalDecisionSource(snapshot: Specs.Snapshot, id: string | undefined
   return { origin, slice, document, chunks };
 }
 
-function toChanges(snapshot: Specs.Snapshot, file: string, input: Public.EvolutionApply,
+function toChanges(snapshot: Layers.LayerApplyFacts, file: string, input: ParsedEvolutionApply,
   original: OriginalDecisionSource | null): Specs.ChangeSet {
   const graph = input.graph;
   const currentChunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
@@ -740,7 +757,7 @@ function toChanges(snapshot: Specs.Snapshot, file: string, input: Public.Evoluti
     if (current === undefined || current.file !== file) {
       return rejected("SPEC_INVALID", `Decision ${decision.id} is outside discussion target ${file}`);
     }
-    const before = currentSourceRef(snapshot, current, decision.before_hash);
+    const before = currentSourceRef(snapshot, current, decision.before_hash ?? current.source.sha256);
     if (current.content === decision.content) {
       return rejected("SPEC_INVALID", `Modified chunk ${decision.id} must change its current content`);
     }
@@ -761,12 +778,29 @@ function toChanges(snapshot: Specs.Snapshot, file: string, input: Public.Evoluti
     }) };
 }
 
-function selectedChunkFile(snapshot: Specs.Snapshot, graph: Public.GraphChanges, id: string): string {
+function applyMutationSources(input: ParsedEvolutionApply): { ids: string[]; files: string[] } {
+  const graph = input.graph;
+  const added = new Set(input.decisions.filter((decision) => decision.action === "add").map((decision) => decision.id));
+  const ids = new Set([
+    ...graph.artifacts.set.map((binding) => binding.tdd_root),
+    ...graph.artifacts.remove,
+    ...graph.add.filter((relationship) => relationship.rel === "depends_on").map((relationship) => relationship.dst),
+    ...graph.interfaces.set.map((entry) => entry.boundary_chunk),
+    ...graph.uses.set.map((entry) => entry.boundary_provider),
+    ...(input.migration?.chunks ?? []).filter((entry) => entry.action === "retain").flatMap((entry) => entry.target_ids),
+  ]);
+  for (const id of added) ids.delete(id);
+  const files = new Set(input.decisions.flatMap((decision) => decision.placement === undefined ? [] : [decision.placement.file]));
+  return { ids: [...ids], files: [...files] };
+}
+
+function selectedChunkFile(snapshot: Layers.LayerApplyFacts, graph: Public.GraphChanges, id: string): string {
   return graph.nodes.set.find((node) => node.id === id)?.file ?? selectedChunk(snapshot, id).file;
 }
 
 /** A completed source delete may retain one current, explicitly selected retirement. */
-function appliedRetirementSource(snapshot: Specs.Snapshot, changes: Specs.ChangeSet | undefined): OriginalDecisionSource | null {
+function appliedRetirementSource(snapshot: Pick<Layers.LayerApplyFacts, "continuation" | "retiring" | "chunks" | "documents" | "index">,
+  changes: Specs.ChangeSet | undefined): OriginalDecisionSource | null {
   if (changes?.continuation?.action !== "delete") return null;
   const origins = snapshot.continuation?.origins.filter((origin) => origin.id === changes.continuation!.originId) ?? [];
   if (origins.length === 0) return null; // FSD source deletion consumes its origin outright.
@@ -777,12 +811,13 @@ function appliedRetirementSource(snapshot: Specs.Snapshot, changes: Specs.Change
   const source = originalDecisionSource(snapshot, origin.id, "tdd")!;
   const bindings = source.slice.artifacts.filter((binding) => binding.owner === origin.root || binding.tdd === origin.file);
   const sourceIds = new Set(source.chunks.map((chunk) => chunk.id));
+  const currentFiles = snapshot.index?.documents ?? snapshot.documents;
   if (resolutions.length !== 1 || resolutions[0]!.action !== "delete" || resolutions[0]!.targetRoots.length !== 0 ||
       resolutions[0]!.retirement.tddRoot !== origin.root ||
       bindings.length !== 1 || bindings[0]!.owner !== origin.root || bindings[0]!.tdd !== origin.file ||
       bindings[0]!.target !== resolutions[0]!.retirement.target ||
       snapshot.chunks.some((chunk) => chunk.file === origin.file || sourceIds.has(chunk.id)) ||
-      snapshot.documents.some((document) => document.file === origin.file)) {
+      currentFiles.some((document) => document.file === origin.file)) {
     return rejected("SOURCE_INVALID", "Applied retirement has no unique exact selected original file");
   }
   return source;
@@ -790,7 +825,7 @@ function appliedRetirementSource(snapshot: Specs.Snapshot, changes: Specs.Change
 
 /** Resolve an old migration issue from its complete original document, never
  * from an ID-only guess or an unrelated archived file with the same name. */
-function migrationPendingSource(snapshot: Specs.Snapshot, issue: Protocol.Issue): {
+function migrationPendingSource(snapshot: Pick<Specs.Snapshot, "migration">, issue: Protocol.Issue): {
   root: Specs.Chunk; file: string; before: Specs.ChunkSourceRef;
 } | null {
   const migration = snapshot.migration;
@@ -829,7 +864,8 @@ function migrationPendingSource(snapshot: Specs.Snapshot, issue: Protocol.Issue)
     range: { ...document.chunks.find((range) => range.id === selected.id)! } } };
 }
 
-function projectPending(snapshot: Specs.Snapshot, issues: Protocol.Issue[], appliedChanges?: Specs.ChangeSet): Public.PendingScope[] {
+function projectPending(snapshot: Layers.LayerApplyFacts,
+  issues: Protocol.Issue[], appliedChanges?: Specs.ChangeSet): Public.PendingScope[] {
   const retirement = appliedRetirementSource(snapshot, appliedChanges);
   return issues.map((issue) => {
     const current = issue.chunk === undefined ? [] : snapshot.chunks.filter((item) => item.id === issue.chunk);
@@ -919,7 +955,30 @@ function capturedStateOrigins(state: { continuationSource?: Specs.Snapshot }): {
   return state.continuationSource === undefined ? {} : optionalPendingOrigins(state.continuationSource);
 }
 
-function stagedDeletionRoots(snapshot: Specs.Snapshot): string[] {
+function indexedPendingOrigins(snapshot: Pick<Specs.Snapshot, "continuation" | "retiring">): { pending_origins?: Public.PendingOriginView[] } {
+  const continuation = snapshot.continuation;
+  if (continuation === undefined) return {};
+  const resolved = new Set(continuation.resolutions.map(({ originId }) => originId));
+  const pending = continuation.origins.filter((origin) => !resolved.has(origin.id));
+  const pending_origins = pending.map((origin): Public.PendingOriginView => {
+    const { document, slice } = originalDecisionSource(snapshot, origin.id, origin.layer)!;
+    const bindings = slice.artifacts.filter((entry) => entry.owner === origin.root && entry.tdd === origin.file);
+    if (bindings.length !== (origin.layer === "tdd" ? 1 : 0)) {
+      return rejected("SOURCE_INVALID", "Pending origin has no unique artifact responsibility");
+    }
+    const binding = bindings[0];
+    return { id: origin.id, status: "pending-origin", version: { ...origin.sourceVersion }, source_revision: origin.sourceRevision,
+      slice_id: origin.sourceSliceId, root_id: origin.root, file: origin.file, layer: origin.layer, document_sha256: document.sha256,
+      isolation: { kind: origin.isolation.kind, provider_roots: [...origin.isolation.providerRoots] },
+      chunks: document.chunks.map((range) => ({ id: range.id, file: origin.file, document_sha256: document.sha256, range: { ...range } })),
+      artifact: binding === undefined ? null : { tdd_root: binding.owner, target_file: binding.target },
+      caused_by: { base_revision: origin.trigger.baseRevision, changes_sha256: origin.trigger.changesSha256, layer: origin.trigger.layer } };
+  });
+  pending_origins.sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+  return { pending_origins };
+}
+
+function stagedDeletionRoots(snapshot: Pick<Specs.Snapshot, "continuation" | "retiring">): string[] {
   // Quarantined source-only archives are not approved deletion decisions.
   // Only actual legacy obligations or a current selected retirement qualify.
   return [...new Set([
@@ -1103,6 +1162,11 @@ async function usesSpecEvolution(root: ProjectRoot, project: Protocol.ProjectCon
   return fact.persistedProfile === "spec-evolution/1" || fact.migration !== null;
 }
 
+function layerCommandRequest(context: Layers.LayerApplyCommandContext, layer: DocLayer, userRequest?: string): string {
+  const request = layer === "prd" ? userRequest : context.working?.state.originalRequest?.text ?? context.lifecycle?.state.originalRequest?.text;
+  return request ?? rejected("SOURCE_MISSING", "The original PRD request has not been recorded");
+}
+
 async function runControlledOperation(cwd: string, operation: string, input: unknown, execution: { effectsPossible: boolean }): Promise<object | null> {
   if (operation === "project.init") {
     const value = parseInput(initInput, input, true);
@@ -1140,6 +1204,7 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
   if (operation === "project.documentVersion" || operation === "guard.evaluate") return null;
   const parsed = controlledInput(operation, input);
   const root = resolveProjectRoot(cwd), project = Reads.projectContext(root);
+  if (operation === "session.get") return publicSessionOperation(project);
   if (operation === "governance.getPolicy") return Reads.readPublicPolicy(project);
   if (operation === "project.getRepositories") {
     const owner = await import("../init/repository-config.js");
@@ -1175,8 +1240,7 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
   }
   if (operation === "version.confirm" || operation === "version.merge" || operation === "version.revert" ||
       operation === "delivery.prepare" || operation === "generation.registerReceipt" || operation === "generation.verifyReceipts" ||
-      operation === "graph.export" || operation === "state.get" || operation === "state.render" || operation === "state.save" ||
-      operation === "session.get") {
+      operation === "graph.export" || operation === "state.get" || operation === "state.render" || operation === "state.save") {
     return runControlledDomainOperation(project, null, operation, parsed, execution);
   }
   if (operation === "version.list") return Reads.readPublicVersionHistory(project);
@@ -1211,26 +1275,25 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     return take(await Lifecycle.backfillTags({ project }));
   }
   if (/^(prd|fsd|tdd)\.create$/.test(operation) || operation === "fsd.decompose") {
-    const contextResult = await Layers.readLayerCommandContext({ project });
-    const context = !contextResult.ok && contextResult.code === "NO_ACTIVE_VERSION" ? null : take(contextResult);
     const layer: DocLayer = operation.startsWith("prd.") ? "prd" : operation.startsWith("tdd.") ? "tdd" : "fsd";
     const value = parsed as z.output<typeof evolvedDocument> & Partial<z.output<typeof evolvedDecompose>>;
     const evolving = value.evolution;
     if (evolving === undefined) return rejected("EVOLUTION_REQUIRED", "This project requires complete evolution decisions");
-    if (context === null) return rejected("NO_ACTIVE_VERSION", "There is no active version");
-    const snapshot = context.current.semantic;
-    if (evolving.includeArtifactPaths !== undefined && snapshot.migration === undefined) {
-      throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
-    }
-    const originalRequest = context.working?.state.originalRequest?.text ?? context.lifecycle?.state.originalRequest?.text ?? null;
-    const request = layer === "prd" ? evolving.userRequest! : originalRequest;
-    if (request === null) return rejected("SOURCE_MISSING", "The original PRD request has not been recorded");
     const id = operation === "fsd.decompose" ? value.childRootId! : value.id;
-    const original = originalDecisionSource(snapshot, evolving.originId, layer);
-    const file = original !== null && value.file === undefined && id === original.origin.root
-      ? original.origin.file : specFile(snapshot, layer, id, value.file);
-    const sourceScope = evolving.originId === undefined ? {} : { originId: evolving.originId };
+    const options = {
+      ...(evolving.includeChunkIds === undefined ? {} : { includeChunks: evolving.includeChunkIds }),
+      ...(evolving.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: evolving.includeArtifactPaths }),
+    };
     if (evolving.kind === "analyze") {
+      const context = take(await Layers.readLayerCommandContext({ project }));
+      const snapshot = context.current.semantic;
+      if (options.includeArtifactPaths !== undefined && snapshot.migration === undefined) {
+        throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
+      }
+      const request = layerCommandRequest(context, layer, evolving.userRequest);
+      const original = originalDecisionSource(snapshot, evolving.originId, layer);
+      const file = layerOperationFile(snapshot, layer, id, value.file, original);
+      const sourceScope = evolving.originId === undefined ? {} : { originId: evolving.originId };
       let scope: Layers.SpecScope;
       if (operation === "fsd.decompose") scope = { kind: "decompose", file, parent: value.parentSplit!, childRoot: id, ...sourceScope };
       else if (layer === "prd") scope = { kind: "prd", file };
@@ -1245,9 +1308,7 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       const pending = context.working === null
         ? take(await Layers.readLayerLifecycleView({ project, version: context.header.version })).pending
         : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING");
-      const discussion = take(await Layers.reviewLayerInContext({ project, layer, request, scope,
-        ...(evolving.includeChunkIds === undefined ? {} : { includeChunks: evolving.includeChunkIds }),
-        ...(evolving.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: evolving.includeArtifactPaths }) }, context));
+      const discussion = take(await Layers.reviewLayerInContext({ project, layer, request, scope, ...options }, context));
       const evolutionContext = discussionProjection(snapshot, discussion, pending, id,
         evolving.includeChunkIds ?? [], evolving.includeArtifactPaths);
       const background = discussion.input.items.map((item) => item.content).join("\n\n");
@@ -1256,12 +1317,35 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
         background: artifactSources === undefined ? background : background + "\n\n## 原制品来源\n\n" + JSON.stringify(artifactSources, null, 2),
         context_token: discussion.contextToken, evolution: evolutionContext };
     }
-    const changes = toChanges(snapshot, file, evolving as Public.EvolutionApply, original);
+    const { context, scope } = take(await Layers.readLayerApplyContext({
+      project, layer, contextToken: value.contextToken!, sources: applyMutationSources(evolving), ...options,
+      ...(evolving.userRequest === undefined ? {} : { request: evolving.userRequest }),
+    }));
+    const snapshot = Layers.layerApplyFacts(context);
+    if (options.includeArtifactPaths !== undefined && snapshot.migration === undefined) {
+      throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
+    }
+    const request = layerCommandRequest(context, layer, evolving.userRequest);
+    const kind = operation === "fsd.decompose" ? "decompose" : layer;
+    if (scope.kind !== kind || ("originId" in scope ? scope.originId : undefined) !== evolving.originId ||
+        scope.kind === "decompose" && (scope.childRoot !== id || scope.parent !== value.parentSplit) ||
+        (scope.kind === "fsd" || scope.kind === "tdd") && value.parent !== undefined && scope.parent !== value.parent) {
+      return rejected("CONTEXT_TOKEN_STALE", "Submitted target differs from the bound discussion scope");
+    }
+    const original = originalDecisionSource(snapshot, evolving.originId, layer);
+    const file = layerOperationFile(snapshot, layer, id, value.file, original);
+    if (scope.file !== file) return rejected("CONTEXT_TOKEN_STALE", "Submitted file differs from the bound discussion scope");
+    if ("kind" in context) {
+      const root = snapshot.chunks.find((chunk) => chunk.file === file && chunk.role === "root")
+        ?? evolving.graph.nodes.set.find((node) => node.file === file && node.role === "root");
+      if (!isLegalChunkId(id) || !id.startsWith(`[${layer.toUpperCase()}]-`) || id.includes(":") || root !== undefined && root.id !== id) {
+        return rejected("SPEC_INVALID", "Submitted root does not identify the discussed specification file");
+      }
+    }
+    const changes = toChanges(snapshot, file, evolving, original);
     execution.effectsPossible = true;
-    const applied = take(await Layers.applyLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes,
-      ...(evolving.includeChunkIds === undefined ? {} : { includeChunks: evolving.includeChunkIds }),
-      ...(evolving.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: evolving.includeArtifactPaths }) }, context));
-    const after = context.current.semantic;
+    const applied = take(await Layers.applyLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes, ...options }, context));
+    const after = Layers.layerApplyFacts(context);
     const changed = new Set(applied.changed);
     const beforeDeletions = new Set(stagedDeletionRoots(snapshot));
     const evolution: Public.EvolutionApplied = {
@@ -1272,8 +1356,8 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       pending: projectPending(after, context.working === null ? applied.pending
         : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING"), changes),
       staged_deletions: stagedDeletionRoots(after).filter((root) => !beforeDeletions.has(root)),
-      ...migrationSnapshotProjection(after),
-      ...optionalPendingOrigins(after),
+      ...migrationSnapshotProjection(context),
+      ...("kind" in context ? indexedPendingOrigins(after) : optionalPendingOrigins(context.current.semantic)),
     };
     const written = { mode: "written" as const, file, phase: Reads.publicVersionPhase(context.header.phase), evolution };
     if (operation === "fsd.decompose") {
@@ -1362,12 +1446,20 @@ function migrationProjection(state: Pick<Lifecycle.VersionState, "migration">): 
 }
 
 /** Project the committed command's actual migration facts without rereading VersionState. */
-function migrationSnapshotProjection(snapshot: Specs.Snapshot): { migration?: Public.MigrationProgress } {
-  const migration = snapshot.migration;
+function migrationSnapshotProjection(context: Layers.LayerApplyCommandContext): { migration?: Public.MigrationProgress } {
+  const { migration, project, artifacts } = Layers.layerApplyFacts(context);
   if (migration === undefined) return {};
-  const required = new Set(take(readMigrationArtifactSelection({ snapshot })).requiredPaths);
   const decidedChunks = new Set(migration.dispositions.chunks.map((item) => item.source_id));
   const decidedArtifacts = new Set(migration.dispositions.artifacts.map((item) => item.source_path));
+  let required: Set<string>;
+  if ("kind" in context) {
+    const identity = (file: string): string => take(normalizePath({ scope: { root: project.cwd }, path: file })).identity;
+    const boundPaths = new Set(artifacts.map(({ target }) => identity(target)));
+    required = new Set(migration.artifacts.filter((item) =>
+      item.owner !== null || decidedArtifacts.has(item.path) || boundPaths.has(identity(item.path))).map(({ path }) => path));
+  } else {
+    required = new Set(take(readMigrationArtifactSelection({ snapshot: context.current.semantic })).requiredPaths);
+  }
   const decidedAuxiliary = new Set(migration.dispositions.auxiliary_files.map((item) => item.path));
   const states = new Map(migration.artifactStates.map((item) => [item.sourcePath, item]));
   return migrationProjection({ migration: {
@@ -1415,19 +1507,13 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   if (operation === "version.confirm") {
     const value = parsed as Public.VersionMutationInput;
     execution.effectsPossible = true;
-    const result = take(await Lifecycle.confirmVersion({ project, version: value.version, accepted: true }));
-    const record = take(await Lifecycle.readFinalConfirmation({ project, version: value.version }));
-    if (record === null || record.result.confirmationToken !== result.confirmationToken || record.result.fingerprint !== result.fingerprint) {
-      return rejected("SOURCE_INVALID", "Completed confirmation has no matching ordinary confirmation record");
-    }
-    const current = await snapshot(value.version);
-    const view = take(await Acceptance.readAcceptanceView({ project, version: value.version }));
-    const configuration = take(await readConfiguration({ project, profile: current.profile }));
+    const result = take(await Lifecycle.confirmVersion({ project, version: value.version, accepted: true, includeObservation: true }));
+    const { artifactCount, snapshot: current, acceptance: view, generationEnforcement } = result.observed;
     const generation: Public.GenerationVerification = {
-      enforcement: configuration.configuredPolicy.generationReceipts, passed: true, findings: [],
+      enforcement: generationEnforcement, passed: true, findings: [],
     };
     return { version: result.version, passed: result.confirmed, plan_fingerprint: result.fingerprint,
-      planned_operations: record.request.artifactPaths.length, conflict_policy: "strict",
+      planned_operations: artifactCount, conflict_policy: "strict",
       acceptance: publicAcceptanceOutcome(result.acceptance, view, current),
       generation_receipts: generation, warnings: result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding),
       code_result: result.binding.hostCommit };
@@ -1575,7 +1661,7 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     if (operation === "graph.sync") { const owner = await import("../specgraph/graph-model.js"); return take(await owner.syncSpecgraph({ project })).graph; }
     const owner = await import("../indexing/index-manager.js"); return take(await owner.rebuildBaseline({ project })).index;
   }
-  if (operation === "state.get" || operation === "state.render" || operation === "state.save" || operation === "session.get") {
+  if (operation === "state.get" || operation === "state.render" || operation === "state.save") {
     return publicStateOperation(project, operation, parsed, execution);
   }
   if (operation === "graph.query") {
@@ -1681,9 +1767,8 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
     const result = take(await Acceptance.configureAcceptance({ project, command: value.command,
       ...(publicPlan === null ? {} : { publicPlan }) }));
     const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
-    const records = take(await Acceptance.readAcceptanceRecords({ project, version }));
-    const view: Acceptance.AcceptanceView = { version, command: result.command, plan: result.plan, publicPlan,
-      scope: result.scope, evidence: records.evidence, check: records.check, mode: "current" };
+    const saved = take(await Acceptance.readAcceptanceView({ project, version }));
+    const view: Acceptance.AcceptanceView = { ...saved, command: result.command, plan: result.plan, scope: result.scope };
     return { command: result.command, layered: Reads.projectAcceptanceStatus(view, current) };
   }
   if (operation === "acceptance.run") {
@@ -1701,29 +1786,26 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
   return { command: view.command, layered: Reads.projectAcceptanceStatus(view, current) };
 }
 
+async function publicSessionOperation(project: Protocol.ProjectContext): Promise<Public.SessionContext> {
+  const { version, phase: currentPhase, counts: layers, baselineEmpty, pendingOrigins } =
+    take(await Lifecycle.readVersionSnapshot({ project, projection: "session" }));
+  const phase = currentPhase === null ? null : Reads.publicVersionPhase(currentPhase);
+  return { project_root: project.cwd, active_version: version, phase, layers, baseline_empty: baselineEmpty,
+    text: ["项目：" + project.cwd, "活动版本：" + (version ?? "无"), "阶段：" + (phase ?? "无"),
+      ...(["prd", "fsd", "tdd"] as const).map((layer) => layer.toUpperCase() + "：working=" + layers[layer].working +
+        ", staged=" + layers[layer].staged + ", committed=" + layers[layer].committed),
+      "基线：" + (baselineEmpty ? "空" : "非空"),
+      ...(pendingOrigins.length === 0 ? [] : ["Pending origins: " + pendingOrigins.length,
+        ...pendingOrigins.map((origin) => "pending-origin " + origin.id + " · " + origin.layer.toUpperCase() + " · " + origin.root_id + " · " + origin.file)])].join("\n"),
+    ...(pendingOrigins.length === 0 ? {} : { pending_origins: pendingOrigins }) };
+}
+
 async function publicStateOperation(project: Protocol.ProjectContext, operation: string, parsed: object,
   execution: { effectsPossible: boolean }): Promise<object> {
   const query = await import("../orchestration/session-context.js");
   const value = parsed as Public.StateSaveInput;
   const state = take(await query.queryProjectState({ project, ...(value.version === undefined ? {} : { version: value.version }) }));
   const origins = capturedStateOrigins(state);
-  if (operation === "session.get") {
-    const counts = (layer: Protocol.Layer) => {
-      const row = state.layers.find((entry) => entry.layer === layer);
-      return { working: row?.working.length ?? 0, staged: row?.staged.length ?? 0, committed: row?.committed.length ?? 0 };
-    };
-    const phase = state.version === null ? null : Reads.publicVersionPhase(state.version.phase);
-    const layers = { prd: counts("prd"), fsd: counts("fsd"), tdd: counts("tdd") };
-    const baselineEmpty = state.project.specificationState === "empty";
-    return { project_root: project.cwd, active_version: state.version?.version ?? null, phase, layers, baseline_empty: baselineEmpty,
-      text: ["项目：" + project.cwd, "活动版本：" + (state.version?.version ?? "无"), "阶段：" + (phase ?? "无"),
-        ...(["prd", "fsd", "tdd"] as const).map((layer) => layer.toUpperCase() + "：working=" + layers[layer].working +
-          ", staged=" + layers[layer].staged + ", committed=" + layers[layer].committed),
-        "基线：" + (baselineEmpty ? "空" : "非空"),
-        ...(origins.pending_origins === undefined ? [] : ["Pending origins: " + origins.pending_origins.length,
-          ...origins.pending_origins.map((origin) => "pending-origin " + origin.id + " · " + origin.layer.toUpperCase() + " · " + origin.root_id + " · " + origin.file)])].join("\n"),
-      ...origins };
-  }
   if (state.version === null) return rejected("NO_VERSION", "There is no selected state version");
   const owner = await import("../state/state.js");
   const format = operation === "state.get" ? "json" : operation === "state.save" ? value.format ?? "markdown" : "markdown";

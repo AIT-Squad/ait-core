@@ -117,8 +117,6 @@ import { createCoreApi } from 'ait-core';
 import type * as T from 'ait-core';
 const api = createCoreApi({onProgress:event=>{const stage:T.ProgressStage=event.stage;void stage;},onCredential:async request=>request.canStore?{username:'alice',password:'secret',storage:'store'}:null});
 const graph:T.GraphChanges={nodes:{set:[],remove:[]},add:[],remove:[],artifacts:{set:[],remove:[]},tests:{set:[],remove:[]},interfaces:{set:[],remove:[]},uses:{set:[],remove:[]}};
-api.prd.create({id:'[PRD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest:'evolve existing requirement'}});
-api.prd.create({id:'[PRD]-consumer',contextToken:'opaque',evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'evolve existing requirement',decisions:[],graph}});
 api.fsd.create({id:'[FSD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
 const memory:T.R<T.MemoryDelivery>=api.delivery.prepare({tddRootId:'[TDD]-consumer'});
 const file:T.R<T.DeliveryPointer>=api.delivery.prepare({tddRootId:'[TDD]-consumer',output:'file'});
@@ -129,41 +127,78 @@ const preview:T.R<T.RollbackPreview>=api.version.revert({version:'v1.0',preview:
 const execute:T.R<T.VersionRevertResult>=api.version.revert({version:'v1.0',confirm:true});
 const ordinary:T.R<T.VersionInspection & T.EvolutionInspection>=api.version.inspect({version:'v1.0'});
 const decision:T.ApiResult<T.GuardDecision>=api.guard.evaluate({toolName:'write',input:{path:'src/file.ts'}});
-async function applyEdits(): Promise<void> {
+async function applyPrdDifference(proposal: 'add' | 'modify' | 'modify-with-digest' | 'empty'): Promise<void> {
   const id = '[PRD]-consumer';
-  const userRequest = 'Update one requirement and add a related requirement';
+  const userRequest = 'The existing requirement should explain what to do when a review fails.';
   const discussion = await api.prd.create({
     id, evolution: { protocol: 'spec-evolution/1', kind: 'analyze', userRequest },
   });
   if (!discussion.ok || discussion.data.mode !== 'discussion-context') return;
-  const source = discussion.data.evolution?.required_decisions[0];
-  if (source === undefined) return;
+  const context = discussion.data.evolution;
+  const source = context?.required_decisions[0];
+  if (context === undefined || source === undefined) return;
 
-  const addition: T.Decision = {
-    id: '[PRD]-consumer:new_requirement',
+  const addId = id + ':new_requirement';
+  const file = context.scope.file;
+  const addition = {
+    id: addId,
     action: 'add',
-    content: '<!-- @id:[PRD]-consumer:new_requirement -->\\n## New requirement',
-    placement: { file: 'prd/[PRD]-consumer.md', after_chunk: source.id },
+    content: '<!-- @id:' + addId + ' -->\\n## New requirement',
+    placement: { file, after_chunk: source.id },
     reason: 'Cover the related requirement',
-  };
-  const modification: T.Decision = {
+  } satisfies T.Decision;
+  const modification = {
     id: source.id,
     action: 'modify',
-    before_hash: source.before_hash,
     content: '<!-- @id:' + source.id + ' -->\\n## Revised requirement',
     reason: 'Update the existing requirement',
-  };
+  } satisfies T.Decision;
+  const oldDigest: string = source.before_hash;
+  const proposals = {
+    add: {
+      decisions: [addition],
+      graph: {
+        ...graph,
+        nodes: { set: [{ id: addId, file, layer: 'prd', containing_chunk: id, role: 'responsibility' }], remove: [] },
+      },
+    },
+    modify: { decisions: [modification], graph },
+    'modify-with-digest': { decisions: [{ ...modification, before_hash: oldDigest }], graph },
+    empty: { decisions: [], graph },
+  } satisfies Record<typeof proposal, Pick<T.EvolutionApply, 'decisions' | 'graph'>>;
+
   const applied = await api.prd.create({
     id, contextToken: discussion.data.context_token,
-    evolution: { protocol: 'spec-evolution/1', kind: 'apply', userRequest, decisions: [addition, modification], graph },
+    evolution: { protocol: 'spec-evolution/1', kind: 'apply', userRequest, ...proposals[proposal] },
   });
-  if (applied.ok && applied.data.mode === 'written') {
+  if (!applied.ok) {
+    const code: string = applied.code;
+    const effect: T.FailureDetails['effect'] | undefined = applied.details?.effect;
+    void code;
+    void effect;
+    return;
+  }
+  if (applied.data.mode === 'written') {
     for (const appliedDecision of applied.data.evolution?.decisions ?? []) {
       const action: 'add' | 'modify' = appliedDecision.action;
       void action;
     }
   }
 }
+
+function retireMigrationSource(source: T.MigrationContext['required_dispositions'][number]): T.MigrationDispositions {
+  return {
+    protocol: 'spec-migration/1',
+    chunks: [{
+      source_id: source.id, before_hash: source.hash, action: 'retire',
+      target_ids: [], reason: 'Retire the legacy chunk during migration',
+    }],
+    artifacts: [],
+    auxiliary_files: [],
+  };
+}
+
+const originResolution: T.OriginResolutionInput = { action: 'delete' };
 
 const historicalEvidence: T.TestEvidence = {
   evidence_id: 'previous-evidence', plan_id: 'previous-plan', test_chunk: '[FSD]-consumer:TEST',
@@ -201,7 +236,7 @@ async function inspect(): Promise<void> {
   }
 }
 void memory;void file;void deletion;void written;void review;void preview;void execute;void ordinary;void decision;
-void applyEdits;void evidenceWithoutLog;void inspect;
+void applyPrdDifference;void retireMigrationSource;void originResolution;void evidenceWithoutLog;void inspect;
 `;
 
 describe("quality_api_types_tests", () => {
@@ -246,16 +281,37 @@ describe("unit_api_types", () => {
   });
   it("rejects illegal control branches and unsupported public inputs", () => {
     const result = consumer(`${positive}
-const historicalDecision = { id: '[PRD]-consumer', before_hash: 'prior-content', reason: 'Old action' };
+const id = '[PRD]-consumer';
+const historicalDecision = { id, before_hash: 'a'.repeat(64), reason: 'Old action' };
 // @ts-expect-error keep is a historical action and is excluded from the write union
 const keep: T.Decision = { ...historicalDecision, action: 'keep' };
 // @ts-expect-error delete is a historical action and is excluded from the write union
 const remove: T.Decision = { ...historicalDecision, action: 'delete' };
+const edit = { id, content: 'Revised requirement', reason: 'Update the requirement' };
+// @ts-expect-error a supplied modify digest must be a string
+const invalidDigest: T.Decision = { ...edit, action: 'modify', before_hash: 17 };
+// @ts-expect-error optional modify digest may be omitted, but cannot be explicitly undefined
+const undefinedDigest: T.Decision = { ...edit, action: 'modify', before_hash: undefined };
+// @ts-expect-error add requires placement
+const missingPlacement: T.Decision = { ...edit, action: 'add' };
+// @ts-expect-error add does not accept an old digest
+const addWithDigest: T.Decision = { ...edit, action: 'add', placement: { file: 'prd/[PRD]-consumer.md', after_chunk: null }, before_hash: historicalDecision.before_hash };
+// @ts-expect-error a discussion source still includes its old digest
+const unboundSource: T.EvolutionContext['required_decisions'][number] = { id };
+const migrationChoice = { source_id: id, action: 'retire', reason: 'Retire old source' } as const;
+// @ts-expect-error a migration disposition still requires the original digest
+const unboundMigration: T.MigrationDispositions['chunks'][number] = { ...migrationChoice, target_ids: [] };
+const boundMigration: T.MigrationDispositions['chunks'][number] = {
+  ...migrationChoice, target_ids: [], before_hash: historicalDecision.before_hash,
+};
+// @ts-expect-error a migration source disposition cannot be submitted as an ordinary decision
+api.prd.create({id,contextToken:'opaque',evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'change',decisions:[boundMigration],graph}});
 function readLog(evidence: T.TestEvidence): string {
   // @ts-expect-error callers must handle a missing log reference
   return evidence.log_ref;
 }
-void keep;void remove;void readLog;
+void keep;void remove;void invalidDigest;void undefinedDigest;void missingPlacement;void addWithDigest;
+void unboundSource;void unboundMigration;void readLog;
 // @ts-expect-error controlled apply requires a context token
 api.prd.create({id:'[PRD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'change',decisions:[],graph}});
 // @ts-expect-error legacy content and controlled evolution cannot mix

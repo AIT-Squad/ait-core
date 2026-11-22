@@ -1254,17 +1254,24 @@ const runs=inspection.acceptance.required_runs.map(run=>({id:run.id,testChunkId:
 value(await core.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}}));
 if(process.platform==='win32'){const saved=JSON.parse(fs.readFileSync(path.join('project-docs','.meta','acceptance',version,'plan.local.json'),'utf8'));assert.equal(saved.plan.runs.length,runs.length);for(const run of saved.plan.runs){assert.equal(path.win32.isAbsolute(run.command.executable),true);assert.equal(run.command.executable.toLowerCase(),path.win32.normalize(expectedWindowsShell).toLowerCase());assert.deepEqual(run.command.args,['/d','/s','/c',runs.find(item=>item.id===run.id).command]);assert.equal(fs.statSync(run.command.executable).isFile(),true);}}
 const requiredIds=[...expectedRuns.keys()];
-const usedEvidence=new Set();
-function assertSuccessfulRunSet(result,before){
+const observedEvidenceIds=new Set();
+function assertSuccessfulRunSet(result,before,expectedExecutions=requiredIds.length,retainedEvidenceIds=new Set()){ 
   assert.equal(result.ran,true,JSON.stringify(result));assert.equal(result.passed,true,JSON.stringify(result));assert.equal(result.exitCode,0);
   assert.equal(result.layered.complete,true,JSON.stringify(result));assert.deepEqual(result.layered.uncovered_runs,[]);
   assert.deepEqual(result.layered.evidence.map(item=>item.run_id).sort(),requiredIds);
-  assert.equal(countRuns()-before,requiredIds.length);
-  for(const evidence of result.layered.evidence){
+  assert.equal(countRuns()-before,expectedExecutions);
+  const byRun=new Map(result.layered.evidence.map(item=>[item.run_id,item]));assert.equal(byRun.size,requiredIds.length);
+  assert.equal(new Set(result.layered.evidence.map(item=>item.evidence_id)).size,requiredIds.length);
+  const previousIds=new Set(observedEvidenceIds);
+  assert.deepEqual([...new Set([...byRun.values()].filter(item=>previousIds.has(item.evidence_id)).map(item=>item.evidence_id))].sort(),[...retainedEvidenceIds].sort());
+  for(const evidence of byRun.values()){
     assert.equal(evidence.test_chunk,expectedRuns.get(evidence.run_id));
     assert.equal(evidence.status,'passed');assert.equal(evidence.exit_code,0);assert.equal(evidence.signal,null);assert.equal(evidence.reason,null);assert.equal(evidence.log_ref,null);
-    assert.ok(evidence.started_at&&evidence.finished_at);assert.ok(!usedEvidence.has(evidence.evidence_id));usedEvidence.add(evidence.evidence_id);
+    assert.ok(evidence.started_at&&evidence.finished_at);
+    if(!previousIds.has(evidence.evidence_id))assert.ok(!observedEvidenceIds.has(evidence.evidence_id));
+    observedEvidenceIds.add(evidence.evidence_id);
   }
+  return byRun;
 }
 const checked=value(await core.acceptance.run());assertSuccessfulRunSet(checked,0);
 let before=countRuns();let confirmed=value(await core.version.confirm({version}));assert.equal(confirmed.passed,true);assertSuccessfulRunSet(confirmed.acceptance,before);
@@ -1274,14 +1281,43 @@ const repeated=value(await core.version.inspect({version}));assert.equal(repeate
 before=countRuns();fs.writeFileSync(failAt,String(before+requiredIds.length));
 const failed=await core.version.confirm({version});assert.equal(failed.ok,false,JSON.stringify(failed));assert.equal(failed.code,'ACCEPTANCE_FAILED');assert.equal(countRuns()-before,requiredIds.length);
 const failedInspection=value(await core.version.inspect({version}));assert.notEqual(failedInspection.confirmation.state,'valid');
-const failedEvidence=failedInspection.acceptance.evidence.filter(item=>item.status==='failed');
-assert.equal(failedEvidence.length,1);assert.equal(failedEvidence[0].exit_code,1);assert.equal(failedEvidence[0].log_ref,null);assert.ok(failedEvidence[0].reason);
+const failedRoundEvidence=failedInspection.acceptance.evidence.filter(item=>!observedEvidenceIds.has(item.evidence_id));
+assert.deepEqual(failedRoundEvidence.map(item=>item.run_id).sort(),requiredIds);
+assert.equal(new Set(failedRoundEvidence.map(item=>item.evidence_id)).size,requiredIds.length);
+for(const evidence of failedRoundEvidence){
+  assert.equal(evidence.test_chunk,expectedRuns.get(evidence.run_id));
+  assert.ok(evidence.started_at&&evidence.finished_at);
+  observedEvidenceIds.add(evidence.evidence_id);
+}
+const failures=failedInspection.acceptance.evidence.filter(item=>item.status==='failed');
+assert.equal(failures.length,1);
+const [failedEvidence]=failures;
+assert.ok(failedRoundEvidence.some(item=>item.evidence_id===failedEvidence.evidence_id));
+assert.equal(failedEvidence.exit_code,1);assert.equal(failedEvidence.log_ref,null);assert.ok(failedEvidence.reason);
+assert.deepEqual(failedInspection.acceptance.uncovered_runs,[failedEvidence.run_id]);
+const passedEvidence=failedRoundEvidence.filter(item=>item.status==='passed');
+assert.equal(passedEvidence.length,2);
 const blockedMerge=await core.version.merge({version});assert.equal(blockedMerge.ok,false);assert.ok(['CONFIRMATION_REQUIRED','CONFIRMATION_STALE'].includes(blockedMerge.code));
-fs.unlinkSync(failAt);before=countRuns();const retried=value(await core.version.confirm({version}));assertSuccessfulRunSet(retried.acceptance,before);
+fs.unlinkSync(failAt);
+before=countRuns();
+const retried=value(await core.version.confirm({version}));
+const retriedEvidence=assertSuccessfulRunSet(retried.acceptance,before,1,new Set(passedEvidence.map(item=>item.evidence_id)));
+for(const evidence of passedEvidence)assert.deepEqual(retriedEvidence.get(evidence.run_id),evidence);
+const rerunEvidence=retriedEvidence.get(failedEvidence.run_id);
+assert.notEqual(rerunEvidence.evidence_id,failedEvidence.evidence_id);
+assert.ok(rerunEvidence.started_at&&rerunEvidence.finished_at);
+const retriedInspection=value(await core.version.inspect({version}));
+assert.deepEqual(retriedInspection.acceptance.evidence.filter(item=>item.evidence_id===failedEvidence.evidence_id),[failedEvidence]);
+const failedInspectionIds=new Set(failedInspection.acceptance.evidence.map(item=>item.evidence_id));
+assert.deepEqual(retriedInspection.acceptance.evidence.filter(item=>!failedInspectionIds.has(item.evidence_id)),[rerunEvidence]);
+assert.equal(retriedInspection.acceptance.complete,true);
+assert.deepEqual(retriedInspection.acceptance.uncovered_runs,[]);
 const merged=value(await core.version.merge({version}));assert.equal(merged.version,version);
 const history=value(await core.version.list());assert.equal(history.versions.length,1);assert.equal(history.versions[0].merged,true);assert.equal(value(await core.session.get()).active_version,null);
 const historical=value(await core.version.inspect({version})).acceptance;
 assert.deepEqual(historical.evidence,retried.acceptance.layered.evidence);
+assert.equal(historical.complete,true);assert.deepEqual(historical.uncovered_runs,[]);
+assert.equal(countRuns()-before,1);
 const home=process.cwd(),relocated=path.join(path.dirname(traceFile),'relocated-project');
 fs.mkdirSync(relocated);
 fs.cpSync('project-docs',path.join(relocated,'project-docs'),{recursive:true});
@@ -1681,3 +1717,4 @@ describe("module_api_api_tests | public migration sources and worker transport",
     expect(snapshot(f.cwd)).toEqual(before);
   }, 20_000);
 });
+

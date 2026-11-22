@@ -11,7 +11,8 @@
 // 内联文档文本一律用行数组 join，避免 ``` 围栏自嵌套。
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, Hash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,18 +25,25 @@ import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
 import * as capturedYaml from "../src/foundation/yaml.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import * as documentParser from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
   hashChangeBatch,
+  hashEvidence,
+  hashHistory,
   hashMutation,
   hashSnapshot,
   hashStorage,
   materializeSpecStorage,
+  type IndexedProposal,
+  type IndexedView,
   type Spec,
   type SpecGraph,
   type Specs,
 } from "../src/doc-model/schemas.js";
 import * as capturedCodec from "../src/doc-model/schemas.js";
+import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
+import { validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   IndexManager,
@@ -60,6 +68,7 @@ import {
 } from "../src/specgraph/queries.js";
 import {
   projectHistoricalSpecChange,
+  proposeConfirmedPromotion,
   proposeSpecChange,
   proposeSpecRestore,
   queryRelations,
@@ -75,7 +84,7 @@ import {
 } from "../src/specgraph/snapshot.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
-import { prepareLayerChange } from "../src/versioning/version-manager.js";
+import { openVersion, prepareLayerChange } from "../src/versioning/version-manager.js";
 
 let tmpDirs: string[] = [];
 
@@ -3942,3 +3951,466 @@ describe("module_specgraph_specgraph_tests | necessary version identity reads", 
   );
 });
 
+
+const INDEXED_PARENT_BASELINE = { kind: "baseline" } as const;
+const INDEXED_PARENT_VERSION = { kind: "version", id: "v0.2" } as const;
+const INDEXED_PARENT_PRD = "prd/[PRD]-parent.md";
+const INDEXED_PARENT_SHARED = "[PRD]-parent:shared";
+const INDEXED_PARENT_NEIGHBOR = "[PRD]-parent:neighbor";
+const INDEXED_PARENT_MODULE = "fsd/[FSD]-parent.md";
+const INDEXED_PARENT_CHILD = "fsd/[FSD]-parent-engine.md";
+const INDEXED_PARENT_TEST_TDD = "tdd/[TDD]-specgraph_tests.md";
+const INDEXED_PARENT_IMPLEMENTATION_TDD = "tdd/[TDD]-parent_engine.md";
+const INDEXED_PARENT_REQUEST = "调整共享需求，保留模块和制品的归属及原始验收。";
+const INDEXED_PARENT_SCOPE = { ids: [INDEXED_PARENT_SHARED], files: [INDEXED_PARENT_PRD] };
+const INDEXED_PARENT_CHILD_EDGE: Specs.Edge = {
+  src: "[FSD]-parent:engine", dst: "[FSD]-parent-engine", rel: "decomposes",
+};
+const INDEXED_PARENT_DEPENDENCY: Specs.Edge = {
+  src: "[FSD]-parent-engine:leaf", dst: "[FSD]-parent-engine:provider", rel: "depends_on",
+};
+
+function indexedParentShared(text: string): string {
+  return [
+    `<!-- @id:${INDEXED_PARENT_SHARED} -->`,
+    "## 共享需求",
+    "**用户故事:** 作为维护者，我希望追踪共享需求，以便两个模块保留一致的来源。",
+    "#### 验收标准",
+    "1. 当按 ID 读取规格时，系统应返回对应的原始字节和结构归属。",
+    "",
+    text,
+    "",
+  ].join("\r\n");
+}
+
+function indexedParentHistory(
+  source: Specs.Snapshot,
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionRef,
+): Specs.Snapshot {
+  const { revision: _revision, ...semantic } = source;
+  const value = {
+    ...semantic,
+    project,
+    version,
+    documents: source.documents.map((document) => ({ ...document, version })),
+    chunks: source.chunks.map((chunk) => ({ ...chunk, source: { ...chunk.source, version } })),
+  };
+  return { ...value, revision: parentData(hashSnapshot(value), "historical snapshot identity") };
+}
+
+async function withIndexedParent<T>(run: (fixture: {
+  project: Protocol.ProjectContext;
+  original: Specs.Snapshot;
+  neighbor: string;
+}) => Promise<T>): Promise<T> {
+  const design = parentRecursiveChanges();
+  const root = design.definitions[0]!;
+  root.content = root.content.replaceAll("\n", "\r\n");
+  const shared = { ...parentRequirement(INDEXED_PARENT_SHARED, root.id), content: indexedParentShared("基线 α") };
+  const neighbor = parentRequirement(INDEXED_PARENT_NEIGHBOR, INDEXED_PARENT_SHARED);
+  neighbor.content = neighbor.content.replaceAll("\n", "\r\n");
+  design.definitions.push(shared, neighbor);
+  const added = parentChangeSet([shared, neighbor]);
+  const rootDecision = design.changes.decisions[0];
+  if (rootDecision?.action !== "add") throw new Error("Historical PRD root needs an add decision");
+  rootDecision.content = root.content;
+  design.changes.decisions.push(...added.decisions);
+  design.changes.graph.nodes.set.push(...added.graph.nodes.set);
+  design.changes.graph.add = design.changes.graph.add.filter((edge) => edge.rel !== "depends_on");
+  design.changes.graph.add.push(
+    { src: INDEXED_PARENT_SHARED, dst: "[FSD]-parent", rel: "derives" },
+    { src: INDEXED_PARENT_SHARED, dst: "[FSD]-parent:engine", rel: "derives" },
+  );
+  design.changes.graph.dependencyUses.set = [];
+  const readme = design.changes.graph.artifactBindings.set.find(({ owner }) => owner === "[TDD]-parent_provider")!;
+  readme.target = "README.md";
+  const legacy = await parentIntegratedFixture(design);
+
+  // Import one historical baseline. All edits under test enter through the current lifecycle.
+  const { project } = parentProject();
+  const empty = parentData(emptySpecState({ project }), "initialize managed baseline");
+  await parentCommitWrites({ project, writeSets: [empty.writes], label: "save baseline skeleton" });
+  const emptyBaseline = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_BASELINE }), "empty baseline state");
+  // The original full-text projection has a fixed semantic identity for the empty baseline.
+  expect(emptyBaseline.semantic.revision).toBe("0a1884aef4332bdc49d14988cab848b7ea74be798c34dec471d2f927624f61ac");
+  const prior = { kind: "version", id: "v0.1" } as const;
+  const original = indexedParentHistory(legacy.semanticAfter, project, INDEXED_PARENT_BASELINE);
+  const baseline = parentData(materializeSpecStorage({
+    before: emptyBaseline, after: original, history: null, profileState: emptyBaseline.profileState,
+  }), "materialize historical baseline");
+  const archivedBefore = parentEmptyWorkingPrestate(emptyBaseline, prior);
+  const archived = parentData(materializeSpecStorage({
+    before: archivedBefore, after: indexedParentHistory(legacy.semanticAfter, project, prior),
+    history: null, profileState: archivedBefore.profileState,
+  }), "materialize archived graph and index");
+  const archiveLayout = parentLayout(prior);
+  await parentCommitWrites({ project, label: "import archived facts and populated baseline", writeSets: [baseline.writes, {
+    scope: { root: project.cwd },
+    changes: [
+      ...archived.writes.changes.filter(({ path: file }) => !file.startsWith(archiveLayout.documentsRoot + "/")),
+      { path: "project-docs/.meta/versions/v0.1.yaml", before: { state: "absent" }, action: "write",
+        bytes: Buffer.from([
+          "version: v0.1", "created_at: 2026-01-01T00:00:00Z", "phase: merged",
+          "revert_anchor:", "  docs_ref: refs/tags/ait/v0.1", "  code_result: null", "",
+        ].join("\n"), "utf8") },
+    ],
+  }] });
+  const home = path.join(project.cwd, "git-home");
+  const template = path.join(home, "template");
+  fs.mkdirSync(template, { recursive: true });
+  fs.mkdirSync(parentProjectFile(project, archiveLayout.documentsRoot), { recursive: true });
+  const environment = {
+    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(home, "config"), GIT_CONFIG_COUNT: "0",
+    GIT_TEMPLATE_DIR: template, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    GIT_CONFIG: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_DIR: undefined, GIT_WORK_TREE: undefined,
+    GIT_INDEX_FILE: undefined, GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+    GIT_COMMON_DIR: undefined, GIT_NAMESPACE: undefined, GIT_AUTHOR_DATE: undefined, GIT_COMMITTER_DATE: undefined,
+  };
+  const previousEnvironment = Object.fromEntries(Object.keys(environment).map((name) => [name, process.env[name]]));
+  try {
+    for (const [name, value] of Object.entries(environment)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: path.dirname(project.docsRoot), stdio: "pipe" });
+    git("init", "--quiet");
+    git("config", "core.autocrlf", "false");
+    git("config", "core.hooksPath", template);
+    git("add", "--", ".");
+    git("-c", "user.name=AIT Fixture", "-c", "user.email=ait@example.invalid", "commit", "--quiet", "-m", "historical shared specification");
+    git("tag", "ait/v0.1");
+    const priorState = parentData(await readSpecSnapshot({ project, version: INDEXED_PARENT_BASELINE }), "read historical baseline");
+    expect(priorState.revision).toBe(original.revision);
+    expect(priorState.projection).toBeUndefined();
+    expect(parentData(await openVersion({ project, version: INDEXED_PARENT_VERSION.id }), "open inherited version"))
+      .toMatchObject({ phase: "empty", basedOn: prior.id });
+    return await run({ project, original, neighbor: neighbor.content });
+  } finally {
+    for (const [name, value] of Object.entries(previousEnvironment)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+async function observeIndexedParent<T>(project: Protocol.ProjectContext, run: () => T | Promise<T>) {
+  const read = vi.spyOn(fs.promises, "readFile");
+  const parse = vi.spyOn(documentParser, "parseSpecDocument");
+  const hash = vi.spyOn(Hash.prototype, "update");
+  try {
+    const value = await run();
+    const reads = read.mock.calls.flatMap(([file]) => {
+      if (typeof file !== "string" || !file.endsWith(".md")) return [];
+      const relative = path.relative(project.cwd, file).replaceAll("\\", "/");
+      return relative.startsWith("project-docs/") ? [relative] : [];
+    });
+    const parses = parse.mock.calls.map(([input]) => input.file);
+    const digests = hash.mock.calls.map(([input]: [string | NodeJS.ArrayBufferView, ...unknown[]]) =>
+      typeof input === "string" ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString("utf8"));
+    return { value, reads, parses, digests };
+  } finally {
+    hash.mockRestore();
+    parse.mockRestore();
+    read.mockRestore();
+  }
+}
+
+function indexedParentModification(view: IndexedView, content: string): Specs.ChangeSet {
+  const row = view.index.chunks.find(({ id }) => id === INDEXED_PARENT_SHARED)!;
+  const document = view.documents.find(({ file }) => file === INDEXED_PARENT_PRD)!;
+  const changes = parentEmptyChanges();
+  changes.decisions.push({ id: row.id, action: "modify", content, reason: INDEXED_PARENT_REQUEST,
+    before: { file: row.file, documentSha256: document.sha256, range: row.range } });
+  return changes;
+}
+
+function indexedParentValidation(view: IndexedView): Specs.ValidationInput {
+  return { stage: "final", required: [], pendingAllowed: false, policy: view.policy };
+}
+
+function expectIndexedParentBlock(
+  result: Protocol.Result<IndexedProposal>,
+  expected: Partial<Protocol.Issue>,
+): void {
+  if (!result.ok) {
+    expect(result.details?.effect).toBe("none");
+    expect(result.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining(expected)]));
+    return;
+  }
+  expect(result.data.report.passed).toBe(false);
+  expect(result.data.report.issues).toEqual(expect.arrayContaining([expect.objectContaining(expected)]));
+  expect(result.data.writes.changes).toEqual([]);
+  expect(result.data.batch).toBeNull();
+}
+
+describe("module_specgraph_specgraph_tests | managed indexed structure and finite promotion", () => {
+  it("keeps the latest accepted bytes for one inherited ID and retains two modules and their bound TESTs", { timeout: 60_000 }, async () => {
+    await withIndexedParent(async ({ project, original, neighbor }) => {
+      const baselineLayout = parentLayout(INDEXED_PARENT_BASELINE);
+      const versionLayout = parentLayout(INDEXED_PARENT_VERSION);
+      const baselinePath = `${baselineLayout.documentsRoot}/${INDEXED_PARENT_PRD}`;
+      const workingPath = `${versionLayout.documentsRoot}/${INDEXED_PARENT_PRD}`;
+      const baselineBytes = original.documents.find(({ file }) => file === INDEXED_PARENT_PRD)!.content;
+      const rootBytes = original.chunks.find(({ id }) => id === "[PRD]-parent")!.content;
+      const first = indexedParentShared("第一次增加汉字与 emoji 🧪\r\n继续保留公共验收。\r\n一次性补充");
+      const second = indexedParentShared("末次修改 Ω\r\n保留共享来源。");
+      const documentsOutsideScope = original.documents.filter(({ file }) => file !== INDEXED_PARENT_PRD);
+      const chunksOutsideScope = original.chunks.filter(({ file }) => file !== INDEXED_PARENT_PRD);
+      let previous = baselineBytes;
+
+      for (const [index, content] of [first, second].entries()) {
+        const discussion = parentData(await reviewLayer({ project, layer: "prd", request: INDEXED_PARENT_REQUEST,
+          scope: { kind: "prd", file: INDEXED_PARENT_PRD } }), `discuss accepted edit ${index + 1}`);
+        const before = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
+          scope: INDEXED_PARENT_SCOPE }), "read selected original bytes");
+        const sourcePath = index === 0 ? baselinePath : workingPath;
+        expect(before.origins).toContainEqual({ file: INDEXED_PARENT_PRD, path: sourcePath });
+        expect(before.documents).toEqual([expect.objectContaining({ file: INDEXED_PARENT_PRD, content: previous })]);
+        const physical = index === 0 ? { state: "absent" } : { state: "loaded", sha256: parentSha256(previous) };
+        expect(before.physical).toContainEqual({ path: workingPath, before: physical });
+        const changes = indexedParentModification(before, content);
+        const proposed = parentData(proposeSpecChange({ before, changes, validation: indexedParentValidation(before) }), "inspect finite PRD writes");
+        expect(proposed.report.passed, JSON.stringify(proposed.report.issues)).toBe(true);
+        const expected = rootBytes + content + neighbor;
+        expect(proposed.writes.changes.filter(({ path: file }) => file.endsWith(".md"))).toEqual([{
+          path: workingPath, before: physical, action: "write", bytes: new Uint8Array(Buffer.from(expected, "utf8")),
+        }]);
+        const applied = await observeIndexedParent(project, () => applyLayerDecision({ project, layer: "prd",
+          request: INDEXED_PARENT_REQUEST, contextToken: discussion.contextToken, changes }));
+        expect(parentData(applied.value, `accept edit ${index + 1}`).changed).toEqual([INDEXED_PARENT_SHARED]);
+        expect([...new Set(applied.reads)]).toEqual([sourcePath]);
+        expect([...new Set(applied.parses)]).toEqual([INDEXED_PARENT_PRD]);
+        expect(applied.digests).toEqual(expect.arrayContaining([content, expected]));
+        for (const unchanged of [rootBytes, neighbor, ...documentsOutsideScope.map(({ content }) => content),
+          ...chunksOutsideScope.map(({ content }) => content)]) {
+          expect(applied.digests).not.toContain(unchanged);
+        }
+        expect(fs.readFileSync(parentProjectFile(project, workingPath))).toEqual(Buffer.from(expected, "utf8"));
+        expect(fs.readFileSync(parentProjectFile(project, baselinePath))).toEqual(Buffer.from(baselineBytes, "utf8"));
+        previous = expected;
+      }
+
+      const working = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
+        scope: INDEXED_PARENT_SCOPE }), "read latest limited mutation");
+      const full = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION }), "read complete current mutation");
+      expect(working.revision).toBe(full.semantic.revision);
+      expect(working.mutationRevision).toBe(full.revision);
+      expect(working.storageFingerprint).toBe(full.storage.fingerprint);
+      expect(working.historyFingerprint).toBe(parentData(hashHistory(full.history), "compare effective history identities"));
+      const batches = full.history!.batches;
+      expect(batches.flatMap(({ changes }) => changes.decisions.map(({ id, action }) => [id, action]))).toEqual([
+        [INDEXED_PARENT_SHARED, "modify"], [INDEXED_PARENT_SHARED, "modify"],
+      ]);
+      const neighborStart = Buffer.byteLength(rootBytes) + Buffer.byteLength(second);
+      expect(working.documents[0]?.chunks).toEqual([
+        { id: "[PRD]-parent", startByte: 0, endByte: Buffer.byteLength(rootBytes), sha256: parentSha256(rootBytes) },
+        { id: INDEXED_PARENT_SHARED, startByte: Buffer.byteLength(rootBytes), endByte: neighborStart, sha256: parentSha256(second) },
+        { id: INDEXED_PARENT_NEIGHBOR, startByte: neighborStart, endByte: Buffer.byteLength(previous), sha256: parentSha256(neighbor) },
+      ]);
+      const neighborChunk = full.semantic.chunks.find(({ id }) => id === INDEXED_PARENT_NEIGHBOR);
+      expect(neighborChunk).toMatchObject({ content: neighbor, startLine: (rootBytes + second).split("\r\n").length });
+      expect(parentData(await querySpecRelations({ project, version: INDEXED_PARENT_VERSION.id,
+        target: INDEXED_PARENT_SHARED, direction: "out", rels: ["derives"] }), "query shared PRD origins").edges).toEqual([
+        { src: INDEXED_PARENT_SHARED, dst: "[FSD]-parent", rel: "derives" },
+        { src: INDEXED_PARENT_SHARED, dst: "[FSD]-parent:engine", rel: "derives" },
+      ]);
+      expect(parentData(await querySpecRelations({ project, version: INDEXED_PARENT_VERSION.id,
+        target: INDEXED_PARENT_CHILD_EDGE.dst, direction: "in", rels: ["decomposes"] }), "query real child ownership").edges)
+        .toEqual([INDEXED_PARENT_CHILD_EDGE]);
+      expect(parentData(resolveArtifact({ snapshot: full.semantic, tdd: INDEXED_PARENT_IMPLEMENTATION_TDD }), "actual implementation target"))
+        .toMatchObject({ fsd: INDEXED_PARENT_CHILD, owner: "[TDD]-parent_engine", target: "src/parent-engine.ts" });
+      expect(parentData(resolveArtifact({ snapshot: full.semantic, tdd: INDEXED_PARENT_TEST_TDD }), "parent TEST exception target"))
+        .toMatchObject({ fsd: INDEXED_PARENT_MODULE, owner: "[TDD]-specgraph_tests", target: "tests/specgraph.test.ts" });
+      expect(parentData(readTestScope({ snapshot: full.semantic, target: "[FSD]-parent" }), "managed parent TEST").targets)
+        .toEqual([expect.objectContaining({ id: "[FSD]-parent:TEST", childTests: ["[FSD]-parent-engine:TEST"],
+          testTdds: [INDEXED_PARENT_TEST_TDD], unitTargets: [], requiredRuns: [{ id: "module_specgraph_specgraph_tests",
+            testTdd: INDEXED_PARENT_TEST_TDD, scenario: "[TDD]-specgraph_tests:TEST" }] })]);
+
+      const promotionReport = parentData(validateSpec({ snapshot: full.semantic, validation: indexedParentValidation(working) }), "complete specification gate");
+      expect(promotionReport.passed, JSON.stringify(promotionReport.issues)).toBe(true);
+      const promoted = await observeIndexedParent(project, async () => {
+        const baseline = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_BASELINE,
+          scope: INDEXED_PARENT_SCOPE }), "read only the original promotion source");
+        const proposal = parentData(proposeConfirmedPromotion({ baseline, working, changes: batches, confirmed: {
+          semanticRevision: working.revision, storageFingerprint: working.storageFingerprint,
+          historyFingerprint: working.historyFingerprint, policyFingerprint: working.policy.fingerprint,
+          reportFingerprint: promotionReport.fingerprint,
+          evidenceFingerprint: parentData(hashEvidence({ protocol: "spec-evidence/1", semanticRevision: working.revision,
+            policyFingerprint: working.policy.fingerprint, checks: [] }), "empty external evidence input for the pure promotion model"),
+        } }), "model promotion of the actual accepted batches");
+        expect(proposal.touched).toEqual([INDEXED_PARENT_SHARED]);
+        const writes = proposal.writes.changes.map(({ path: file }) => file);
+        expect(writes).toEqual(expect.arrayContaining([baselinePath, baselineLayout.indexPath]));
+        expect(writes.filter((file) => ![baselinePath, baselineLayout.indexPath, baselineLayout.graphPath].includes(file))).toEqual([]);
+        parentData(await commitWriteSet({ writeSet: proposal.writes }), "persist the finite baseline write set");
+        return proposal;
+      });
+      expect([...new Set(promoted.reads)]).toEqual([baselinePath]);
+      expect(promoted.parses.filter((file) => file !== INDEXED_PARENT_PRD)).toEqual([]);
+      for (const unchanged of [rootBytes, neighbor, ...documentsOutsideScope.map(({ content }) => content),
+        ...chunksOutsideScope.map(({ content }) => content)]) {
+        expect(promoted.digests).not.toContain(unchanged);
+      }
+      const reloaded = parentData(await readSpecSnapshot({ project, version: INDEXED_PARENT_BASELINE }), "read promoted baseline");
+      expect(reloaded).toMatchObject({ projection: "indexed/1", revision: promoted.value.after.revision });
+      expect(reloaded.documents.find(({ file }) => file === INDEXED_PARENT_PRD)?.content).toBe(previous);
+      expect(reloaded.documents.filter(({ file }) => file !== INDEXED_PARENT_PRD)).toEqual(documentsOutsideScope);
+      expect(reloaded.edges).toEqual(original.edges);
+      expect(reloaded.artifacts).toEqual(original.artifacts);
+      expect(reloaded.testCoverage).toEqual(original.testCoverage);
+    });
+  });
+
+  it("writes only graph data for a real sibling edge and rejects broken ownership before saving", { timeout: 60_000 }, async () => {
+    await withIndexedParent(async ({ project, original }) => {
+      const read = (ids: Protocol.ChunkId[] = [], files: Protocol.SpecFile[] = []) =>
+        readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION, scope: { ids, files } });
+      const graph = parentData(await read(), "read a complete graph with no selected documents");
+      expect(graph.documents).toEqual([]);
+      const before = parentTreeSnapshot(project.cwd);
+      const empty = parentData(proposeSpecChange({ before: graph, changes: parentEmptyChanges(),
+        validation: indexedParentValidation(graph) }), "empty effective difference");
+      expect(empty.report.passed, JSON.stringify(empty.report.issues)).toBe(true);
+      expect(empty.writes.changes).toEqual([]);
+      expect(empty.batch).toBeNull();
+      expect(empty.after.mutationRevision).toBe(graph.mutationRevision);
+
+      const proposalFor = (view: IndexedView, graph: Specs.GraphDelta) =>
+        proposeSpecChange({ before: view, changes: { decisions: [], graph }, validation: indexedParentValidation(view) });
+      const lastParent = parentEmptyChanges().graph;
+      lastParent.remove.push(INDEXED_PARENT_CHILD_EDGE);
+      expectIndexedParentBlock(proposalFor(graph, lastParent), {
+        code: "SPEC_INVALID", severity: "block", file: INDEXED_PARENT_CHILD, chunk: INDEXED_PARENT_CHILD_EDGE.dst, field: "changes.graph",
+      });
+      const missingBinding = parentEmptyChanges().graph;
+      missingBinding.artifactBindings.removeOwners.push("[TDD]-parent_engine");
+      expectIndexedParentBlock(proposalFor(graph, missingBinding), {
+        code: "MUTATION_CONFLICT", severity: "block", file: INDEXED_PARENT_IMPLEMENTATION_TDD, chunk: "[TDD]-parent_engine",
+        field: "changes.graph.artifactBindings",
+      });
+      const wrongTest = parentEmptyChanges().graph;
+      const coverage = graph.graph.testCoverage.find(({ test }) => test === "[FSD]-parent:TEST")!;
+      wrongTest.testCoverage.set.push({ ...coverage, testTdds: ["tdd/[TDD]-parent_child_tests.md"] });
+      expectIndexedParentBlock(proposalFor(graph, wrongTest), {
+        code: "TEST_COVERAGE_INVALID", severity: "block", file: INDEXED_PARENT_MODULE, chunk: "[FSD]-parent:TEST",
+      });
+      const secondSource = parentEmptyChanges().graph;
+      secondSource.add.push({ src: "[FSD]-parent:TEST", dst: "[TDD]-parent_engine", rel: "details" });
+      expectIndexedParentBlock(proposalFor(graph, secondSource), {
+        code: "STRUCTURE_INVALID", severity: "block", file: INDEXED_PARENT_IMPLEMENTATION_TDD,
+      });
+      const crossLayer = parentEmptyChanges().graph;
+      crossLayer.add.push({ src: INDEXED_PARENT_SHARED, dst: "[TDD]-parent_engine", rel: "derives" });
+      expectIndexedParentBlock(proposalFor(graph, crossLayer), {
+        code: "STRUCTURE_INVALID", severity: "block", file: INDEXED_PARENT_PRD, chunk: INDEXED_PARENT_SHARED,
+      });
+      const implementation = parentData(await read([], [INDEXED_PARENT_IMPLEMENTATION_TDD]), "read affected artifact binding");
+      const collision = parentEmptyChanges().graph;
+      collision.artifactBindings.set.push({ tdd: INDEXED_PARENT_IMPLEMENTATION_TDD, owner: "[TDD]-parent_engine:TEST",
+        target: "README.md" });
+      expectIndexedParentBlock(proposalFor(implementation, collision), {
+        code: "TARGET_NOT_UNIQUE", severity: "block", file: process.platform === "win32" ? "readme.md" : "README.md",
+      });
+
+      const child = parentData(await read([INDEXED_PARENT_DEPENDENCY.dst]), "read only the dependency provider's file");
+      const unavailable = parentEmptyChanges().graph;
+      unavailable.add.push({ src: INDEXED_PARENT_DEPENDENCY.dst, dst: INDEXED_PARENT_DEPENDENCY.src, rel: "depends_on" });
+      expectIndexedParentBlock(proposalFor(child, unavailable), { code: "INTERFACE_MISSING",
+        severity: "block", file: INDEXED_PARENT_CHILD, chunk: INDEXED_PARENT_DEPENDENCY.src });
+      const unrelatedParent = parentEmptyChanges().graph;
+      unrelatedParent.add.push({ src: "[FSD]-parent:engine", dst: INDEXED_PARENT_DEPENDENCY.dst, rel: "depends_on" });
+      expectIndexedParentBlock(proposalFor(child, unrelatedParent), { code: "DEPENDENCY_INVALID",
+        severity: "block", file: INDEXED_PARENT_MODULE, chunk: "[FSD]-parent:engine" });
+      expect(parentTreeSnapshot(project.cwd)).toEqual(before);
+
+      const graphChange = parentEmptyChanges().graph;
+      graphChange.add.push(INDEXED_PARENT_DEPENDENCY);
+      graphChange.dependencyUses.set.push({ consumer: "[TDD]-parent_engine", provider: "[TDD]-parent_provider",
+        symbols: ["ParentProvider"], boundaryConsumer: INDEXED_PARENT_DEPENDENCY.src, boundaryProvider: INDEXED_PARENT_DEPENDENCY.dst });
+      const accepted = parentData(proposalFor(child, graphChange), "authorize real sibling dependency with interface usage");
+      expect(accepted.report.passed, JSON.stringify(accepted.report.issues)).toBe(true);
+      expect(accepted.batch?.changes.decisions).toEqual([]);
+      const layout = parentLayout(INDEXED_PARENT_VERSION);
+      expect(accepted.writes.changes.map(({ path: file }) => file).sort()).toEqual([layout.graphPath, layout.historyPath!].sort());
+      parentData(await commitWriteSet({ writeSet: accepted.writes }), "save finite graph-only proposal");
+      const full = parentData(await readSpecSnapshot({ project, version: INDEXED_PARENT_VERSION }), "full graph-only readback");
+      expect(full.documents.map(({ file, content, sha256 }) => ({ file, content, sha256 })))
+        .toEqual(original.documents.map(({ file, content, sha256 }) => ({ file, content, sha256 })));
+      expect(triplesOf(full.edges)).toEqual(triplesOf([...original.edges, INDEXED_PARENT_DEPENDENCY]));
+      expect(full.artifacts).toEqual(original.artifacts);
+      expect(full.testCoverage).toEqual(original.testCoverage);
+      expect(parentData(await querySpecRelations({ project, version: INDEXED_PARENT_VERSION.id,
+        target: INDEXED_PARENT_DEPENDENCY.src, direction: "out", rels: ["depends_on"] }), "query saved sibling dependency").edges)
+        .toEqual([INDEXED_PARENT_DEPENDENCY]);
+    });
+  });
+
+  it("projects README.md from the unique graph binding and rejects a conflicting declaration", { timeout: 60_000 }, async () => {
+    await withIndexedParent(async ({ project }) => {
+      const owner = "[TDD]-parent_provider";
+      const file = "tdd/[TDD]-parent_provider.md";
+      const before = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
+        scope: { ids: [owner], files: [file] } }), "read the actual README design and graph binding");
+      const row = before.index.chunks.find(({ id }) => id === owner)!;
+      const document = before.documents[0]!;
+      const rootBytes = Buffer.from(document.content).subarray(row.range.startByte, row.range.endByte).toString("utf8");
+      const adjacent = Buffer.from(document.content).subarray(row.range.endByte).toString("utf8");
+      expect(rootBytes).not.toContain("target_file:");
+      const newRoot = rootBytes.replace("完整职责与验收正文", "README 的职责与验收正文");
+      const propose = (content: string) => {
+        const changes = parentEmptyChanges();
+        changes.decisions.push({ id: owner, action: "modify", content, reason: "Revise the README design",
+          before: { file, documentSha256: document.sha256, range: row.range } });
+        return proposeSpecChange({ before, changes, validation: indexedParentValidation(before) });
+      };
+      const insertTarget = (name: string) => newRoot.replace("\n",
+        ["", "", "```yaml", `target_file: "${name}"`, "```", "", ""].join("\n"));
+      const saved = parentTreeSnapshot(project.cwd);
+      expectIndexedParentBlock(propose(insertTarget("wrong/README.md")), {
+        code: "MUTATION_CONFLICT", file, chunk: owner, field: "target_file", severity: "block",
+      });
+      expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+      const proposal = parentData(propose(newRoot), "project README from the real binding");
+      expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+      const written = proposal.writes.changes.filter(({ path: name }) => name.endsWith(".md"));
+      expect(written).toEqual([{ path: `${parentLayout(INDEXED_PARENT_VERSION).documentsRoot}/${file}`,
+        action: "write", before: { state: "absent" }, bytes: new Uint8Array(Buffer.from(insertTarget("README.md") + adjacent)) }]);
+      parentData(await commitWriteSet({ writeSet: proposal.writes }), "save selected README projection");
+      const full = parentData(await readSpecSnapshot({ project, version: INDEXED_PARENT_VERSION }), "read the saved README projection");
+      expect(full.documents.find((item) => item.file === file)?.content).toBe(insertTarget("README.md") + adjacent);
+      expect(parentData(resolveArtifact({ snapshot: full, tdd: file }), "query the unique README owner"))
+        .toMatchObject({ owner, tdd: file, fsd: INDEXED_PARENT_CHILD, target: "README.md" });
+    });
+  });
+
+  it("locates a swallowed ID and detects independently damaged source only on explicit full read", { timeout: 60_000 }, async () => {
+    await withIndexedParent(async ({ project }) => {
+      const before = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
+        scope: INDEXED_PARENT_SCOPE }), "read selected shared source");
+      const saved = parentTreeSnapshot(project.cwd);
+      expectIndexedParentBlock(proposeSpecChange({ before,
+        changes: indexedParentModification(before, indexedParentShared("未闭合围栏 🧪\r\n```ts\r\nconst bad = true;")),
+        validation: indexedParentValidation(before) }), { severity: "block", file: INDEXED_PARENT_PRD, chunk: INDEXED_PARENT_NEIGHBOR });
+      expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+
+      // Fault injection in a different inherited file, with the recorded index left intact.
+      const broken = `${parentLayout(INDEXED_PARENT_BASELINE).documentsRoot}/${INDEXED_PARENT_CHILD}`;
+      const brokenAbsolute = parentProjectFile(project, broken);
+      const originalBytes = fs.readFileSync(brokenAbsolute);
+      fs.writeFileSync(brokenAbsolute, Buffer.concat([originalBytes, Buffer.from("损坏 β\r\n", "utf8")]));
+      const damaged = parentTreeSnapshot(project.cwd);
+      const selected = await observeIndexedParent(project, () => readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
+        scope: INDEXED_PARENT_SCOPE, expectedMutationRevision: before.mutationRevision }));
+      expect(parentData(selected.value, "selected read with outside corruption").revision).toBe(before.revision);
+      expect(selected.reads).not.toContain(broken);
+      expect(selected.parses).not.toContain(INDEXED_PARENT_CHILD);
+      const complete = await observeIndexedParent(project, () => readSpecSnapshot({ project, version: INDEXED_PARENT_VERSION }));
+      expect(complete.reads).toContain(broken);
+      expect(complete.value).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none",
+        issues: expect.arrayContaining([expect.objectContaining({ file: INDEXED_PARENT_CHILD, chunk: INDEXED_PARENT_CHILD_EDGE.dst })]) } });
+      expect(parentTreeSnapshot(project.cwd)).toEqual(damaged);
+    });
+  });
+});

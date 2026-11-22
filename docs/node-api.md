@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述源码 0.4.3 的公开接口及 spec-evolution/1 扩展；过渡源码不代表已安装包已具备这些能力。0.4.1 不支持扩展字段，调用方须通过下述 capability 握手决定是否启用。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.45 规格对应的公开 Node 接口。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -166,26 +166,26 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | 能力握手 | 调用 core.governance.getPolicy()；检查 capabilities 中 spec_evolution、structured_graph、layered_acceptance、scoped_revert、failure_details、interface_review、publication_details、legacy_migration 均为 1，package_version 是实际包版本。缺能力时不发送新字段、不自动退回旧写法。 |
 | 新建版本 | version.create({version}) 只建立版本；prd.create 的 analyze 开始完整 PRD 需求分析。init 只建立空规格状态，没有 PRD/FSD 样板、虚构关系或预建版本。 |
 | 旧项目迁移 | init/check/读取保持 legacy-v019。只有 migration.eligible=true、无活动版本、baseline_fingerprint 未漂移时，version.create 的 migration 才进入显式受控迁移；合入前不把候选 profile 写成已迁移基线。 |
-| PRD analyze | id 加 evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest}；取得完整唯一 PRD、required_decisions、原文 hash、图/接口及 context_token。userRequest 在 PRD 分析/提交中必填；它是本轮完整原始诉求。 |
+| PRD analyze | id 加 evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest}；返回本项目唯一现行 PRD 的完整正文、本轮用户原话、已有块 ID、图与 `context_token`。`userRequest` 必填，分析和提交使用同一原文。 |
 | 后层 analyze | FSD/TDD/decompose 的 evolution 不含 userRequest；沿本轮已记录 PRD 诉求与从 PRD 开始的关联路径取上下文，包含 before/current 及路径 depends_on 的公共接口。 |
-| apply | 沿用同一讨论意图、原 `contextToken` 及 PRD 的完整原始 `userRequest`。`decisions` 只提交实际 `add`/`modify`，其余块继承最新工作态。`graph` 提交实际差异，正文无变化时用 `decisions:[]`。顶层 `content`、`action`、`overrides`、`skipContext` 不能与 `evolution` 混用。 |
+| apply | 沿用同一讨论意图、原 `contextToken` 及 PRD 的完整原始 `userRequest`。`decisions` 只提交实际 `add`/`modify`。修改使用模型从完整 PRD 选出的原 ID，可省略 `before_hash`，其余块继承最新工作态。`graph` 提交实际差异，正文无变化时用 `decisions:[]`。顶层 `content`、`action`、`overrides`、`skipContext` 不能与 `evolution` 混用。 |
 | 模块分解 | 一份 FSD 是一个模块，子 FSD 是子模块，层数不限。普通 chunk 在一个 FSD 中只能全部 decomposes 或全部 details；TEST 可直接 details 到测试 TDD。同父 chunk 之间才允许 depends_on，跨子模块依赖提升到共同父 FSD 中的两个边界 chunk。 |
 | 接口与测试 | 每个 FSD chunk 都保留明确“对外接口”标题，没有接口时该区段留空。接口参数、默认、返回、错误、重试与副作用放在具体 API 的表中；不增加特殊标记。每份 FSD 的 TEST 验收整个模块；TDD TEST 验证唯一制品的单元行为，测试代码本身也有唯一 TDD/制品属主。 |
-| 确认与返工 | PRD→FSD→TDD 逐层确认；FSD confirm 可先只读索取 reviewContext，审阅者提交匹配上下文指纹的完整 review。分层 revert 保留当前正文并重开对应层，失效受影响下游；最终 confirm 必须具备完整图、逐文件回执及当次完整执行全部 required_runs。 |
+| 确认与返工 | PRD→FSD→TDD 逐层确认；FSD confirm 可先只读索取 reviewContext，审阅者提交匹配上下文指纹的完整 review。分层 revert 保留当前正文并重开对应层，失效受影响下游；最终 confirm 要求完整图、有效制品证据及本轮全部 `required_runs` 的真实通过。新轮覆盖全部项目，未通过的同轮可按依赖补验。 |
 | 制品上下文 | delivery.prepare 的完整 TDD 文件加全部向上相关 chunk、原 PRD 诉求、沿路径 depends_on 的公共接口进入上下文。关系和正文按节点/边去重，不枚举所有简单路径；宿主完整核验 bundle bytes/SHA 后按唯一 target_file 生成。 |
 | 双仓锚点 | .meta 保存目标版本绑定的 code_result 与预写 docs_ref=vx.x。文档提交从该提交内 docs_ref 创建对应 tag。version.revert a 恢复文档与代码到 a 自身状态；缺 tag/代码绑定先拒绝，不猜父提交，不改远端。 |
 
 
 ## 失败与副作用
 
-已知业务失败返回 `{ok:false,code,error,details?}`。`details.effect` 只描述实际效果：`none` 尚未产生目标效果，`rolled_back` 已在该明确操作范围内回到原态，`partial` 仍有部分效果。`retryable` 只是事实提示，不能代替检查阶段、来源和实际结果。`issues` 为完整定位数组；没有恢复 ID、事务原请求封套或重放参数。
+已知业务失败返回 `{ok:false,code,error,details?}`。`details.effect` 记录实际效果。`none` 表示尚未产生目标效果，`rolled_back` 表示该操作已返回原态，`partial` 表示仍有部分效果。收到 `retryable:true` 后应按该方法核对阶段、来源和实际结果。`issues` 提供错误定位。
 
 | 字段/分支 | 精确含义 |
 | --- | --- |
 | details.issues | `{code:string,message:string,chunk_id?:string,file?:string}[]`；保留全部可公开定位，不含秘密。 |
-| TRANSPORT_RESULT_UNKNOWN | 严格为 `{ok:false,code:"TRANSPORT_RESULT_UNKNOWN",error:string}`，没有 details。宿主没有收到可信终态，不能据此推断无效果或重启可能仍在执行的验收/Git。先等待已启动工作结束并读取公开业务状态；这不提供通用恢复或一次执行承诺。 |
+| TRANSPORT_RESULT_UNKNOWN | 严格为 `{ok:false,code:"TRANSPORT_RESULT_UNKNOWN",error:string}`，没有 details。宿主没有收到可信终态，不能据此推断无效果或重启可能仍在执行的验收/Git。先等待已启动工作结束，再读取公开业务状态。 |
 | 已知验收未通过 | `acceptance.run` 可返回成功信封但 `passed=false`。legacy-v019 的 `version.confirm` 若取得无启动错误/信号且正整数退出码的确定验收终态，返回 `ACCEPTANCE_FAILED` 并省略 details；命令可能已改文件，省略不代表无副作用。 |
-| clone | 子进程非交互；已有匹配凭据直接使用，确有需要才调用宿主凭据界面。失败保留实际现场，再次显式 clone 只复用来源、分支和目录均匹配的真实仓库，不提供恢复句柄。 |
+| clone | 子进程非交互；已有匹配凭据直接使用，确有需要才调用宿主凭据界面。失败保留实际现场，再次显式 clone 只复用来源、分支和目录均匹配的真实仓库。 |
 | 主动 revert | 显式选择版本或非空 TDD 范围；预览只读，执行需 `confirm:true`，可选指纹必须仍匹配目标。层返工保留正文，不选择任意内容点。 |
 | 发布 | host 后 docs，各仓/各 ref 分别报告；保留 partial/unknown/not-run。远端推送非原子，失败不回滚已经发布的远端，不 force。 |
 
@@ -268,7 +268,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- |
 | 调用签名 | `core.project.clone(input: CloneInput): R<CloneResult>` |
 | 调用与缺省语义 | `docsUrl: string`；`hostUrl?: string`；`branch?: string`，代码仓分支；`docsBranch?: string`，文档仓分支。地址支持严格的 HTTPS/SSH URL、SCP 形式、完整 file URL 或绝对本地路径；不接受相对路径、畸形 URL 或内嵌凭据 |
-| 返回语义 | 在 client 绑定的空目录中先克隆文档仓，再按共享配置恢复代码仓；返回目录、是否续跑、两仓原始 origin URL/分支/提交、wrapper 路径及警告 |
+| 返回语义 | 在 client 绑定的空目录中先克隆文档仓，再按共享配置恢复代码仓；返回目录、是否复用已存在的匹配仓库、两仓原始 origin URL/分支/提交、wrapper 路径及警告 |
 | 错误、前置条件与副作用 | 写两套 Git 工作区、忽略项和 wrapper，并执行项目检查。常见 `CLONE_DIRECTORY_NOT_EMPTY`、`CLONE_REPOSITORY_MISMATCH`、`CLONE_PATH_CONFLICT`、`CLONE_GIT_FAILED`、`CLONE_BRANCH_NOT_FOUND`、`CLONE_STATE_INVALID`、`CLONE_PROJECT_INVALID` |
 | Node 用法 | `await core.project.clone({docsUrl:"https://example.com/team/product-docs.git"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <branch>] [--git-username <account>]` |
@@ -284,7 +284,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
 | data.directory | `string` | 所有成功结果 | 恢复项目的实际宿主根绝对路径。 |
-| data.resumed | `boolean` | 所有成功结果 | 本次是否复用了来源/分支均匹配的已有真实仓库；不是恢复句柄。 |
+| data.resumed | `boolean` | 所有成功结果 | 本次是否复用了来源/分支均匹配的已有真实仓库。 |
 | data.host | `ClonedRepository` | 所有成功结果 | 宿主仓结果；读取 status/detail 或 path/url/branch/commit，取决于本方法定义。 |
 | data.docs | `ClonedRepository` | 所有成功结果 | 文档仓结果，必须与 host 分别判断，不用一个外层 ok 代替两仓结果。 |
 | data.wrapper | `string` | 所有成功结果 | 当前机器项目入口的绝对路径。 |
@@ -405,6 +405,23 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | 拒绝 | MIGRATION_UNSUPPORTED能力未实现；MIGRATION_STALE基线改变；MIGRATION_INCOMPLETE只用于后续confirm的未闭合处置；已有活动仍ACTIVE_VERSION_EXISTS。来源/参数错误在效果前拒绝；其他失败按真实效果报告。 |
 | CLI | 原version create <v>新增可选--migration-file <UTF-8 JSON>，JSON为migration对象；不得接受任意profile或scope bypass。 |
 
+#### 显式迁移旧项目
+
+本例复用下方完整 Node 流程的包根导入以及 `Host`、`unwrap` 与 `evolve`。宿主在 `propose` 中逐文件读取完整 migration 来源，再提交真实处置。
+
+```ts
+export async function migrateLegacy(host:Host,version:string,userRequest:string){
+  const core=createCoreApi();
+  const policy=unwrap(await core.governance.getPolicy());
+  if(policy.capabilities?.legacy_migration!==1||!policy.migration?.eligible)
+    throw Error('迁移能力或实时前置不足，读取公开blockers');
+  return evolve(host,version,userRequest,{
+    protocol:'spec-migration/1',
+    baselineFingerprint:policy.migration.baseline_fingerprint,
+  });
+}
+```
+
 ### `core.version.commit`
 
 | 项目 | 规约 |
@@ -452,7 +469,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | 调用签名 | `core.version.confirm(input: VersionMutationInput): R<VersionConfirmResult>`；`VersionMutationInput=VersionInput`。 |
 | 参数与默认 | `version:string` 必填，格式 `vMAJOR.MINOR`；无默认，不接受其他字段。 |
 | 返回分支 | 成功为 `VersionConfirmResult`；`passed:true` 表示本次最终门禁通过，验收结果仍保留实际 ran/passed/exitCode 与 layered。 |
-| 前置与副作用 | 当前版本已到 `tdd-confirm`，完整规格、图、来源、接口审阅及逐文件生成、复用或既有退役义务均已核验。每次进入最终验收都实跑当次全部必需 run，包括单元、叶模块、父模块和根模块。相同输入的再确认、失败后的重试和已独立运行过 TEST 的确认都遵守此规则。全部通过后保存有效确认并按原规则绑定 `code_result`。 |
+| 前置与副作用 | 当前版本已到 `tdd-confirm`，规格、图、来源、接口审阅和逐文件生成、复用或既有退役义务均须核验。首次进入最终验收及每个新轮次按依赖执行全部必需 run，覆盖单元、叶模块、父模块和根模块。同版本最终确认失败后，产品与测试代码未变且证据仍适用时在本轮补验；产品或测试代码改变，或成功后主动再确认，从全计划开启新轮。本轮完整通过后保存有效确认并按原规则绑定 `code_result`。 |
 | 错误 | `CONFIRMATION_REQUIRED`、`IMPACT_UNRESOLVED`、`INVARIANT_VIOLATION`、`SPEC_CONTENT_MISMATCH`、`GENERATION_RECEIPTS_FAILED`、`ACCEPTANCE_FAILED`、`MIGRATION_INCOMPLETE`、实际来源/配置/Git/存储错误；进入最终验收后，本次失败、缺项、跳过、未启动或过期结果阻止有效确认，先前的成功确认也不能继续授权合入。 |
 | Node 用法 | `const confirmed = await core.version.confirm({version:"v0.2"});`，先检查 ok 再读 data。 |
 | CLI 调用 | `ait version confirm <version>`。 |
@@ -462,12 +479,14 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | version / passed | `string / true` | 实际确认版本与核验结论。 |
 | plan_fingerprint / planned_operations | `string / number` | 普通确认内容指纹及限定制品数量；由 core 记录，宿主不构造通用执行计划。 |
 | conflict_policy | `string` | 该确认实际采用的策略，不是自由输入。 |
-| acceptance | `AcceptanceResult` | 当次逐项实跑的结果。新规则下，成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`。每个必需 run 都由本次调用执行。 |
+| acceptance | `AcceptanceResult` | 本轮逐项真实结果。成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`，每个必需 run 均有本轮真实有效的通过证据。同轮补验保留已通过项的 `run_id`、`evidence_id`、`started_at`、`finished_at`，新执行项取得新证据。独立 `acceptance.run()` 的结果属于其自己的轮次。 |
 | generation_receipts | `GenerationVerification` | 同一确认核验的逐制品发现及策略。 |
 | warnings | `GovernanceFinding[]` | 未阻断发现，不等于测试通过。 |
 | code_result | `string \| null` | 实际宿主提交；无适用宿主仓才可为 null。 |
 
-收到已知失败后，通过 `version.inspect({version})`、`generation.status({version})` 和逐项验收证据定位本次失败，处理原因后重新调用 `version.confirm({version})`，当次重新执行整套必需 TEST。遇到 `TRANSPORT_RESULT_UNKNOWN`，先等待已启动工作结束并核对公开状态。legacy-v019 确定非零退出的 `ACCEPTANCE_FAILED` 见“失败与副作用”。迁移版本的 `baseline_fingerprint` 始终标识原基线。
+收到已知失败后，通过 `version.inspect({version})` 的 `acceptance` 状态和 `generation.status({version})` 定位原因，再调用相同的 `version.confirm({version})`。例如 `unit` 已通过、`module` 超时、依赖 `module` 的 `root` 是 `not_run`。若只调整 `module` 的超时且其它通过证据仍有效，重试时保留 `unit` 的原执行身份和起止时间，补验 `module`，其通过后再运行 `root`。本轮成功后调用 `version.merge({version})` 可使用这次确认。若在合入前主动再次调用 `version.confirm({version})`，则开启新轮，重新执行全部必需 run。
+
+遇到 `TRANSPORT_RESULT_UNKNOWN`，先等待已启动工作结束并核对公开状态。legacy-v019 确定非零退出的 `ACCEPTANCE_FAILED` 见“失败与副作用”。迁移版本的 `baseline_fingerprint` 始终标识原基线。
 
 ### `core.version.merge`
 
@@ -489,7 +508,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | plan_fingerprint | `string` | 所消费确认/实际合入的指纹投影。 |
 | generation_receipts / warnings | `GenerationVerification / GovernanceFinding[]` | 制品核验与未阻断发现。 |
 
-合入不推送远端；失败读取公开状态和实际本地仓库结果，不要求恢复 ID 或重新提交原事务请求。
+合入只操作本地。失败后读取公开状态，并核对实际本地仓库结果。
 
 ### `core.version.revert`
 
@@ -508,9 +527,32 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- |
 | RollbackPreview | `version:string;preview:true;scope:RollbackScope;paths:string[];fingerprint:string;issues:{code:string;message:string}[];repositories:{name:"docs"\|"host";directory:string;current_commit:string\|null;target_commit:string;changed_paths:string[]}[];binding:{docs_commit:string;code_commit:string;docs_ref:string}\|null`。路径由 repositories 区分两仓；binding 只在已合入整版本目标非空。预览不落盘。 |
 | VersionRevertResult | `version:string;reverted:true;mode:"merged"\|"unmerged";docs_anchor:string\|null;host_anchor:string\|null;removed_versions:string[];rollback?:RollbackResult`。新格式 rollback 列真实文件和失效 TDD/TEST；artifacts 保持 mode=unmerged，removed_versions=[]。 |
-| RollbackResult | `kind:"version"\|"artifacts"\|"layer";layer?:DocLayer;restored_files:string[];invalidated_tdds:string[];invalidated_tests:string[];remote_changed:false`。无恢复句柄。 |
+| RollbackResult | `kind:"version"\|"artifacts"\|"layer";layer?:DocLayer;restored_files:string[];invalidated_tdds:string[];invalidated_tests:string[];remote_changed:false`。 |
 
 需要保留正文返工时使用对应层 revert。仅制品回退不是设计复用确认；重新生成后重新登记回执、运行所需 TEST 并最终确认。未知结果先核对实际公开状态，不承诺重复执行只发生一次。
+
+#### 预览并执行指定制品回退
+
+本例复用下方完整 Node 流程的包根导入和 `unwrap`。
+
+```ts
+export async function previewArtifacts(version:string,tddRootIds:string[]){
+  const core=createCoreApi();
+  return unwrap(await core.version.revert({
+    version,rollback:{kind:'artifacts',tddRootIds},preview:true,
+  }));
+}
+export async function executeArtifactRevert(preview:T.RollbackPreview){
+  if(preview.scope.kind!=='artifacts')throw Error('需要明确制品范围');
+  const core=createCoreApi();
+  return unwrap(await core.version.revert({
+    version:preview.version,rollback:preview.scope,confirm:true,
+    expectedFingerprint:preview.fingerprint,
+  }));
+}
+```
+
+`previewArtifacts` 只读结果供宿主展示并由用户决定执行；执行时可选指纹仍核对同一目标。返回后读 generation/acceptance 状态，重新完成受影响的真实生成与 TEST；文档与制品的合入仍使用正常 confirm/merge。撤销整轮或回到已合入版本时同样预览 `rollback:{kind:"version"}`，执行的目标是该版本自身的 D/C，远端不变。
 
 ### `core.version.backfillTags`
 
@@ -561,8 +603,8 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | version / phase / based_on | `string / VersionPhase / string \| null` | 版本、当前阶段与原基线。新格式内部最终确认对外仍投影 tdd-confirm，以 confirmation.state 区分。 |
 | confirmation | `{state:"missing"\|"valid"\|"stale"\|"not_applicable";plan_fingerprint:string\|null;current_fingerprint:string\|null;planned_operations:number}` | 普通最终确认是否存在且仍有效。 |
 | bindings | `{docs_ref:string\|null;docs_commit:string\|null;code_base:string\|null;code_result:string\|null;docs_anchor_resolvable:boolean\|null;host_anchor_resolvable:boolean\|null}` | 文档标签/提交和真实代码绑定；解析性 null 表示未探测或不适用。 |
-| recovery | `VersionInspection["recovery"]` | 仅旧历史只读摘要。新格式固定 `{state:"none",phase:null,diagnostic:null}`；不构成恢复协议或参数入口。 |
-| evolution | `EvolutionVersionStatus`，可省略 | 完整原始用户诉求、语义 revision、pending、可选 migration/pending_origins；不返回事务账本。 |
+| recovery | `VersionInspection["recovery"]` | 仅旧历史只读摘要。新格式固定 `{state:"none",phase:null,diagnostic:null}`。 |
+| evolution | `EvolutionVersionStatus`，可省略 | 完整原始用户诉求、语义 revision、pending、可选 migration/pending_origins。 |
 | acceptance | `AcceptanceStatus`，可省略 | 历史或当前逐 TEST/run 的结构化证据。读取历史保留原退出码、信号、原因、时间及原 `log_ref`，旧日志文件缺失也能查询。新执行的 `log_ref` 为 `null`。 |
 | interface_review / review_context | `InterfaceReviewStatus / InterfaceReviewContext`，可省略 | 审阅状态与显式请求时的完整依据，二者与最终确认分开判断。 |
 | pending_origins | `PendingOriginView[]`，可省略 | 未处置旧来源身份与定位；active 下层为空不能解释成完成。 |
@@ -573,8 +615,8 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- |
 | 调用签名 | `core.prd.create(input: PrdInput): R<DocumentResult>` |
 | 调用与缺省语义 | 无额外缺省规则；输入按下表及该方法语义。 |
-| 返回语义 | 无正文取 PRD 讨论背景，有正文校验并写入 |
-| 错误、前置条件与副作用 | 讨论只读；写入更新文档、索引/图、相位。拒绝 `parent`；常见上下文、内容、冻结错误 |
+| 返回语义 | 现行 `analyze` 返回只读讨论 `discussion-context`，提供整份现行 PRD 与本轮完整用户原话。`apply` 返回 `written`，记录本次实际增改与图差异。旧调用按 `content` 是否存在区分两种结果。 |
+| 错误、前置条件与副作用 | 活动版本须为 `empty` 或 `prd-creating`。讨论只读，apply 写入正文、图/索引、实际变更决定及语义 revision。PRD 拒绝 `parent`。来源、内容、令牌和阶段失效按以下失败分支处理。 |
 | Node 用法 | `await core.prd.create({id:"[PRD]-product",evolution:{protocol:"spec-evolution/1",kind:"analyze",userRequest:"本轮完整用户诉求"}})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait prd create <id> [--content <text> 或 --content-file <path>] [--action add\|modify] [--context-token <token>] [--skip-context] [--overrides <id>] [--file <path>]` |
 | 新规范适用性 | 0.4.1 使用本条既有形态；能力探测通过后才使用同条下方的 spec-evolution/1 扩展，不以内部类型冒充公开参数。 |
@@ -607,26 +649,29 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 
 | 该 API 的 v1 新增输入 | 类型 | 必填/默认 | 精确含义 |
 | --- | --- | --- | --- |
-| evolution | EvolutionInput | 扩展可选字段 | 协议为 spec-evolution/1。analyze/apply均要求同一userRequest；apply另需decisions/graph，并在原顶层传contextToken。 |
-| 原 id/file | 原参数 | 保留 | id 是唯一 PRD 文件根；新项目由宿主选择合法根，已有项目通过 baselineSummary 查唯一无冒号根。 |
+| evolution | `EvolutionInput` | 旧调用可省略 | 现行协议为 `spec-evolution/1`，`kind` 为 `analyze` 或 `apply`。PRD 两种分支均必须传同一份 `userRequest`。 |
+| evolution.userRequest | `string` | analyze、apply 均必填，无默认 | 接受非空自由文本。直接传本轮完整用户原话，保留原文和换行。宿主从整份 PRD 中判断受影响的需求，用户只需说明诉求。 |
+| evolution.decisions | `Decision[]` | apply 必填，analyze 省略 | 新需求用 `add` 并提供新 ID、完整正文、插入位置及依据。实际修改用模型选出的原块 ID、完整更新正文及依据，`before_hash` 可省略，传入时 AIT 核对本次讨论中的旧摘要。无正文变化传 `[]`。 |
+| evolution.graph | `GraphChanges` | apply 必填，analyze 省略 | 明确送入实际图差异。各数组均必填，无差异传空数组。 |
+| 原 id/file | 原参数 | 保留 | `id` 是唯一 PRD 文件根。新项目由宿主选择合法根，已有项目通过 `search.baselineSummary({scope:"prd"})` 查唯一无冒号根。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
-| empty 或 prd-creating | 讨论不改阶段，成功 apply 进入/保持 prd-creating | token过期重新 analyze；成功后取得新的分析上下文再作下一次决定，过期 token 须重新 analyze |
+| empty 或 prd-creating | 讨论不改阶段，成功 apply 进入/保持 prd-creating | 提交后再次规划变更，或收到 `CONTEXT_TOKEN_STALE` 时，重新调用 `analyze` 获取当前完整讨论和新令牌。 |
 
 | v1 调用规则 | 内容 |
 | --- | --- |
 | origin参数 | PRD的analyze/apply均禁止originId和originResolution；本层只决定完整PRD，返回的下层pending_origins必须继续逐层处理。 |
-| 分析分支 | 不传顶层 content/action/overrides/skipContext/contextToken；传原 id/file/parent（或 parentSplit/childRootId）及 evolution={protocol:"spec-evolution/1",kind:"analyze",...}。PRD首次必须传非空userRequest；其他层禁止另传userRequest，从本轮已提交PRD继承。 |
-| 提交分支 | 沿用同一锚点和原 contextToken；evolution.kind=apply，提供decisions和graph。PRD还需回传分析时的原始userRequest，core据此复算token绑定；其他层不得另传诉求。顶层content/action/overrides/skipContext不传。只提交实际 `add` 或 `modify`。修改沿用旧 ID 并使用本次 `required_decisions` 返回的 `before_hash`。新增必须位于目标文件内并提供完整正文。其余块继承当前工作态。 |
+| 分析分支 | 以唯一 PRD 根 `id` 与可选 `file` 发起 `evolution:{protocol:"spec-evolution/1",kind:"analyze",userRequest}`。省略顶层 `content`、`action`、`overrides`、`skipContext` 和 `contextToken`。已有项目返回完整现行 PRD。首轮没有既有 PRD 时，现行正文来源为空。 |
+| 提交分支 | 沿用同一 `id`/`file`、原 `contextToken` 和分析时的原始 `userRequest`，调用 `evolution.kind="apply"`。修改用分析选出的已有需求 ID，提供修改后的完整块。新增在当前 PRD 文件内指定插入位置。省略未改块，AIT 继承其当前正文、身份和有效关系。 |
 | 返回兼容 | 继续返回 mode=discussion-context 或 written 及原字段；新增 data.evolution，分析为 EvolutionContext，提交为 EvolutionApplied。不能用字段缺失假装该实现支持v1。 |
 | 用户诉求保存 | analyze只读；首次PRD apply才把原始诉求和决定一起持久化。PRD返工后变更诉求必须重新analyze并在apply时替换本轮诉求来源，失效受影响下游。 |
 | 合法正文 | 每个content为该chunk完整Markdown，自身 @id 与该层标题正确。PRD需求有用户故事和编号验收；FSD每chunk含唯一 ### 对外接口，无接口留空且每文件有 :TEST；TDD每文件有 :TEST。content不得声明具体关系或手填target_file，后者由图投影补入。 |
 | 结构归属 | 新根FSD由parent建立PRD根归属，decompose由parentSplit建立子模块归属，新TDD由parent建立details归属；文件内chunk归属由core记录。其他需求映射/依赖须放graph.add。普通规格提交必须保留既有节点、身份及有效归属。 |
-| 输入完整性 | PRD分析含唯一完整现行PRD和原始诉求。下层含相关PRD的before/current、每层祖先前后态、当前整份目标文件、依赖接口及现有图/制品/测试绑定。before是该目标上次已承接的来源，current是最新有效来源；多次上游改动不能覆盖掉尚未传递的旧依据。共享来源以(id,view,hash)去重，origins合并，不枚举全路径。 |
+| 输入完整性 | `background` 是完整模型讨论正文，`evolution.original_request` 是原始用户诉求，`evolution.sources` 提供按来源投影的全文、块和接口。唯一现行 PRD 以完整文档参与分析，即使诉求只改一项。`required_decisions` 提供已有 ID 和可选提交的前态摘要。把完整输入交给模型，结合全篇选择原 ID。 |
 | 仅图变化 | `decisions:[]` 可以和真实、合法的边差异一起提交，端点须在讨论允许范围，变更后仍须满足唯一归属、需求追溯和 TEST 绑定。本次只新增一条合法边时，`evolution.decisions` 为 `[]`，`chunks` 包含该边两个端点。新增时省略 `file` 由合法根推导，已有文件复用原图位置。 |
 | 图变更 | graph中四种边端点必须真实存在或由同次合法add产生。remove精确匹配旧边，未列边保留；artifacts/tests的set只替换该owner/test键，remove为明确移除列表。模型检查及正文/图/决定/状态一次受控提交。 |
-| 关联写入范围 | 边变更须至少一端属于当前文件，另一端在讨论来源中或本次新增；制品映射仅限当前TDD根。测试绑定可在创建测试TDD时补写其覆盖的既有FSD/TDD TEST，须属于讨论返回的来源且包含当前测试TDD。不得借此修改无关模块或冻结层正文。 |
+| 关联写入范围 | 边变更须至少一端属于当前文件，另一端在讨论来源中或本次新增。制品映射仅限当前 TDD 根。测试绑定可在创建测试TDD时补写其覆盖的既有FSD/TDD TEST，须属于讨论返回的来源且包含当前测试TDD。不得借此修改无关模块或冻结层正文。 |
 | 新增依赖提供方 | 需要尚未进入上下文的既有模块时，先用search.baselineSummary或graph.query识别真实chunk，再在analyze的evolution.includeChunkIds追加其身份；core提取所需完整接口/上游并绑定token，apply回传相同集合。此字段只扩展只读依据，不扩大正文修改范围，也不允许裁剪自动必需来源。端点不存在报MISSING_ENDPOINT，仍缺来源报CONTEXT_SOURCE_REQUIRED，重新分析后再提交。 |
 | 分步完整性 | FSD阶段不要求尚不存在的TDD端点；TDD阶段可先建立实现文件，再创建测试文件并补齐真实测试绑定。未完成项进入pending，禁止虚构端点。层confirm只阻断本层未处置项，允许明确的下层待办；tdd.confirm要求全部有效规格/测试绑定闭合，退役制品则可待codegen删除。version.confirm/merge不得保留未闭合待办。 |
 | 修改后的自身 TEST | FSD 或 TDD 正文提交后，从 `version.inspect({version}).evolution.pending` 取得真实待办。受影响的本文件 TEST 须重新 `analyze` 并使用最新来源。已有判据仍适用时提交空差异，判据实际改变时用 `modify`。本层待办未处置时仍不能确认。 |
@@ -643,7 +688,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 
 | 跨文件来源处置 | 规则 |
 | --- | --- |
-| 明确本层来源 | `includeChunkIds` 选择真实附加来源。现行正常决定只为实际修改绑定本次 `before_hash`。旧来源、已存处置、待处理义务和共享身份按其来源读取，显式迁移继续使用 `MigrationDispositions`，不能借迁移删除现行节点。 |
+| 明确本层来源 | `includeChunkIds` 增加真实只读来源，传给 analyze 和 apply 的集合一致。普通 `modify` 可省略 `before_hash`，提供时 AIT 对照本次讨论中的对应块核对。旧来源、已存处置、待处理义务及共享身份按其来源读取。显式迁移继续使用 `MigrationDispositions`。 |
 | 制品退出 | 旧源独有TDD的retire决定将完整旧TDD文件及TEST、到原PRD的去重祖先/依赖、唯一原制品绑定物化进retiring；不会加入active图。delivery.prepare({tddRootId,artifactAction:"delete"})仅选该版本不可变旧绑定，write仅选active；同ID换父/换路径的old/current由角色分离，禁止双active owner。没有旧owner的制品不能无设计删除。 |
 
 | 成功结果完整分支 | 字段、类型与语义 |
@@ -656,10 +701,85 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | evolution.protocol / kind | `"spec-evolution/1" / "analyze"\|"apply"`；新格式必需。 |
 | includeChunkIds | `string[]` 可省略，默认[]；只扩展真实只读依据，不裁减自动来源、不扩大正文写集，analyze/apply相同。 |
 | includeArtifactPaths | `string[]` 可省略，默认[]；本方法只接受无选择，非空为 USAGE_ERROR，原文件接管选择仅 TDD current 允许。 |
-| decisions / graph | 仅 apply 必填，只传实际增改（无正文变化为 `decisions:[]`），修改的前态取本次 `required_decisions`，图差异用合法 `GraphChanges`；graph 的各数组均显式提供，无变更用[]。analyze 不传。 |
+| decisions / graph | apply 必填 `Decision[]` 与 `GraphChanges`。只传实际增改和明确图差异。可以省略普通修改的 `before_hash`。无正文变化用 `decisions:[]`，图中各无差异的数组传 `[]`。 |
 | migration | `MigrationDispositions` 可省略，仅显式迁移版本按当前层来源提供，普通版本禁止。 |
 | 返回分支与副作用 | analyze 完整只读讨论；apply 保存本文件正文、图、决定及语义 revision。普通规格操作不调用 Git。 |
 | 本方法失败补充 | `USAGE_ERROR`、`EVOLUTION_REQUIRED`、`EVOLUTION_INVALID`、`CONTEXT_TOKEN_STALE`、`IMPACT_UNRESOLVED`、`GRAPH_CHANGE_INVALID`、`SOURCE_MISSING`/`SOURCE_INVALID`；实际领域错误以 code 与完整 issues 为准。 |
+
+#### 用用户原话分析，再按原 ID 提交
+
+在 `empty` 或 `prd-creating` 的活动版本调用。`prdRootId` 是唯一 PRD 根。把用户输入原样交给 `analyze`，再把返回的完整 `background` 和 `evolution` 给模型。模型可以选择更新一个已有块、提出一个新块，或确认现有正文已满足诉求。以下示例处理这三个结果。
+
+~~~ts
+import type { ApiResult, CoreApi, Decision, EvolutionDiscussionResult, GraphChanges } from "ait-core";
+
+function readResult<T extends object>(result: ApiResult<T>): T {
+  if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code, details: result.details });
+  return result.data;
+}
+
+function emptyGraphChanges(): GraphChanges {
+  return {
+    nodes: { set: [], remove: [] },
+    add: [],
+    remove: [],
+    artifacts: { set: [], remove: [] },
+    tests: { set: [], remove: [] },
+    interfaces: { set: [], remove: [] },
+    uses: { set: [], remove: [] },
+  };
+}
+
+export async function applyPrdRevision(
+  core: CoreApi,
+  prdRootId: string,
+  userRequest: string,
+  decide: (discussion: EvolutionDiscussionResult) => Promise<Decision | null>,
+) {
+  const discussed = readResult(await core.prd.create({
+    id: prdRootId,
+    evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest },
+  }));
+  if (discussed.mode !== "discussion-context" || !discussed.evolution) {
+    throw new Error("缺少完整 PRD 讨论");
+  }
+  const change = await decide({ ...discussed, evolution: discussed.evolution });
+  const graph = emptyGraphChanges();
+  if (change?.action === "modify" &&
+      !discussed.evolution.required_decisions.some(chunk => chunk.id === change.id)) {
+    throw new Error("修改须使用本次讨论中的已有块 ID");
+  }
+  if (change?.action === "add") {
+    const root = change.id === prdRootId;
+    graph.nodes.set.push({
+      id: change.id,
+      file: discussed.evolution.scope.file,
+      layer: "prd",
+      containing_chunk: root ? null : prdRootId,
+      role: root ? "root" : "responsibility",
+    });
+  }
+  const written = readResult(await core.prd.create({
+    id: prdRootId,
+    contextToken: discussed.context_token,
+    evolution: {
+      protocol: "spec-evolution/1",
+      kind: "apply",
+      userRequest,
+      decisions: change === null ? [] : [change],
+      graph,
+    },
+  }));
+  if (written.mode !== "written" || !written.evolution) {
+    throw new Error("缺少完整 PRD 写入结果");
+  }
+  return written;
+}
+~~~
+
+- 修改时，模型从完整 PRD 选出原 ID，返回 `action:"modify"`、`id`、更新后的完整 `content` 和非空 `reason`。可附上本次 `required_decisions` 中对应的 `before_hash`。AIT 用原令牌校验讨论来源，并核对传入的摘要。
+- 新增时，模型返回 `action:"add"`、新 `id`、完整 `content`、非空 `reason` 及 `placement:{file:discussion.evolution.scope.file,after_chunk}`。`after_chunk:null` 表示文档头之后，字符串表示同文件的实际锚点。示例为该新增块声明图节点。
+- 没有必要更改时，模型返回 `null`。提交使用原令牌、`decisions:[]` 和各数组为空的 `graph`。成功时 `evolution.decisions` 与 `chunks` 均为空。JavaScript 请求中的普通 `keep`、`delete` 和非空 `graph.nodes.remove` 返回 `USAGE_ERROR`，同批其它差异一起拒绝。
 
 ### `core.prd.confirm`
 
@@ -714,7 +834,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- | --- | --- |
 | evolution | EvolutionInput | 扩展可选字段 | kind=analyze 不传 userRequest，继承本轮 PRD 已确认的原始诉求；kind=apply 使用原 contextToken，提交该文件的实际增改或空差异，未改身份继承当前工作态。 |
 | evolution.originId | `string` | 下层analyze/apply可省略；PRD禁止 | 从同版本 `pending_origins[].id` 原样取得，格式po-加64位小写SHA256；省略只分析current，pending-only目标不会被当成新文件。 |
-| evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；每个决定仍绑定本次完整旧来源hash。 |
+| evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；AIT 根据本次讨论核对所选旧来源的完整内容和身份。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -730,10 +850,38 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | evolution.protocol / kind | `"spec-evolution/1" / "analyze"\|"apply"`；新格式必需。 |
 | includeChunkIds | `string[]` 可省略，默认[]；只扩展真实只读依据，不裁减自动来源、不扩大正文写集，analyze/apply相同。 |
 | includeArtifactPaths | `string[]` 可省略，默认[]；本方法只接受无选择，非空为 USAGE_ERROR，原文件接管选择仅 TDD current 允许。 |
-| decisions / graph | 仅 apply 必填，只传实际增改（无正文变化为 `decisions:[]`），修改的前态取本次 `required_decisions`，图差异用合法 `GraphChanges`；graph 的各数组均显式提供，无变更用[]。analyze 不传。 |
+| decisions / graph | 仅 apply 必填，只传实际增改（无正文变化为 `decisions:[]`），普通 `modify` 沿用原 ID，`before_hash` 可省略，填入时由 AIT 对照本次 `required_decisions` 核对。`GraphChanges` 的各数组均需提供，无差异用 `[]`。analyze 省略 `decisions` 与 `graph`。 |
 | migration | `MigrationDispositions` 可省略，仅显式迁移版本按当前层来源提供，普通版本禁止。 |
 | 返回分支与副作用 | analyze 完整只读讨论；apply 保存本文件正文、图、决定及语义 revision。普通规格操作不调用 Git。 |
 | 本方法失败补充 | `USAGE_ERROR`、`EVOLUTION_REQUIRED`、`EVOLUTION_INVALID`、`CONTEXT_TOKEN_STALE`、`IMPACT_UNRESOLVED`、`GRAPH_CHANGE_INVALID`、`SOURCE_MISSING`/`SOURCE_INVALID`；实际领域错误以 code 与完整 issues 为准。 |
+
+#### 只新增一条合法需求追溯边
+
+本例复用 `core.prd.create` 示例的 `readResult` 和 `emptyGraphChanges`。宿主据本次完整 FSD 讨论选择一条合法的 `derives`，起点是一个真实 PRD 需求，终点是当前根 FSD 中的对应职责。如需引入本次讨论之外的既有依赖，先通过 `graph.query` 或 `search.baselineSummary` 取得真实提供方 ID，再用 `includeChunkIds` 重新 analyze，并在 apply 传入同一集合。
+
+~~~ts
+import type { CoreApi, EdgeInput, EvolutionContext } from "ait-core";
+
+export async function addReviewedFsdEdge(
+  core: CoreApi,
+  id: string,
+  chooseEdge: (context: EvolutionContext) => EdgeInput & { rel: "derives" },
+) {
+  const context = readResult(await core.fsd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze" } }));
+  if (context.mode !== "discussion-context" || !context.evolution) throw new Error("缺少完整 FSD 讨论");
+  const graph = emptyGraphChanges();
+  graph.add.push(chooseEdge(context.evolution));
+  const written = readResult(await core.fsd.create({
+    id,
+    contextToken: context.context_token,
+    evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph },
+  }));
+  if (written.mode !== "written" || !written.evolution) throw new Error("缺少完整 FSD 写入结果");
+  return { ...written, evolution: written.evolution };
+}
+~~~
+
+成功时 `written.evolution.decisions` 为 `[]`，`written.chunks` 包含新增边的 `src` 与 `dst`，按集合判断。`core.version.status({version}).data.by_action` 按每块最近一次的正文决定计数，纯图变化不增加正文动作计数。
 
 ### `core.fsd.confirm`
 
@@ -749,7 +897,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 
 | 审阅输入/结果 | 精确规则 |
 | --- | --- |
-| reviewer 与记录身份 | review.protocol="interface-review/1"；`mutationId:string` 是普通审阅记录 ID，`requestFingerprint` 原样取公开 context.request_fingerprint；reviewer 为 `{kind:"human"\|"model",identity:string}`，items 覆盖全部 target。此记录 ID 不授予通用事务重放。 |
+| reviewer 与记录身份 | review.protocol="interface-review/1"；`mutationId:string` 是普通审阅记录 ID，`requestFingerprint` 原样取公开 context.request_fingerprint；reviewer 为 `{kind:"human"\|"model",identity:string}`，items 覆盖全部 target。 |
 | checks / scenarios | 每 target 的12项 criterion 不重复，verdict 为 supported/not_applicable/blocked；给 rationale 和真实 anchors。scenarios 覆盖上下文要求的 kind，inputJson/expectedResultJson 是完整 JSON，continuation 说明后续处理，basis 指完整 source 内容中的1起始闭区间。 |
 | 结构与语义 | core 检查覆盖、类型、定位、hash、必要样例和 blocked；不机器证明语义理解。合法空接口保留标题并检查依赖。设计改变后重新取得上下文，原记录失效。 |
 | 后续门禁 | TDD confirm、生成、最终 confirm/merge 核对相关接口来源与审阅。设计审阅不能代替单元/模块/根 TEST。 |
@@ -812,7 +960,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- | --- | --- |
 | evolution | EvolutionInput | 扩展可选字段 | 保留 parentSplit/childRootId/file；kind=analyze 取得该父职责上下文，kind=apply 创建/调整子 FSD。普通迭代保留既有子模块节点及其合法归属。 |
 | evolution.originId | `string` | 下层analyze/apply可省略；PRD禁止 | 从同版本 `pending_origins[].id` 原样取得，格式po-加64位小写SHA256；省略只分析current，pending-only目标不会被当成新文件。 |
-| evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；每个决定仍绑定本次完整旧来源hash。 |
+| evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；AIT 根据本次讨论核对所选旧来源的完整内容和身份。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -828,7 +976,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | evolution.protocol / kind | `"spec-evolution/1" / "analyze"\|"apply"`；新格式必需。 |
 | includeChunkIds | `string[]` 可省略，默认[]；只扩展真实只读依据，不裁减自动来源、不扩大正文写集，analyze/apply相同。 |
 | includeArtifactPaths | `string[]` 可省略，默认[]；本方法只接受无选择，非空为 USAGE_ERROR，原文件接管选择仅 TDD current 允许。 |
-| decisions / graph | 仅 apply 必填，只传实际增改（无正文变化为 `decisions:[]`），修改的前态取本次 `required_decisions`，图差异用合法 `GraphChanges`；graph 的各数组均显式提供，无变更用[]。analyze 不传。 |
+| decisions / graph | 仅 apply 必填，只传实际增改（无正文变化为 `decisions:[]`），普通 `modify` 沿用原 ID，`before_hash` 可省略，填入时由 AIT 对照本次 `required_decisions` 核对。`GraphChanges` 的各数组均需提供，无差异用 `[]`。analyze 省略 `decisions` 与 `graph`。 |
 | migration | `MigrationDispositions` 可省略，仅显式迁移版本按当前层来源提供，普通版本禁止。 |
 | 返回分支与副作用 | analyze 完整只读讨论；apply 保存本文件正文、图、决定及语义 revision。普通规格操作不调用 Git。 |
 | 本方法失败补充 | `USAGE_ERROR`、`EVOLUTION_REQUIRED`、`EVOLUTION_INVALID`、`CONTEXT_TOKEN_STALE`、`IMPACT_UNRESOLVED`、`GRAPH_CHANGE_INVALID`、`SOURCE_MISSING`/`SOURCE_INVALID`；实际领域错误以 code 与完整 issues 为准。 |
@@ -850,7 +998,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | evolution | EvolutionInput | 扩展可选字段 | 保留 id/parent/file；target_file 不写进正文，提交 graph.artifacts.set。core 填充正文展示。 |
 | evolution.includeArtifactPaths | `string[] \| undefined` | 可省略；密集 0/1 项 | 省略、undefined、[]均无选择；非空仅 migration 当前 TDD 且无origin/continuation。analyze先取完整原文件来源，apply必须同一路径、原token及本scope唯一binding和明确处置；完整规约及短调用段见下表。 |
 | evolution.originId | `string` | 下层analyze/apply可省略；PRD禁止 | 从同版本 `pending_origins[].id` 原样取得，格式po-加64位小写SHA256；省略只分析current，pending-only目标不会被当成新文件。 |
-| evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；每个决定仍绑定本次完整旧来源hash。 |
+| evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；AIT 根据本次讨论核对所选旧来源的完整内容和身份。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -947,7 +1095,7 @@ export async function adoptTrackedUnownedFile(
 | 旧测试TDD跨父重入 | 调用参数、完整图输入与边界 |
 | --- | --- |
 | 选择原来源 | `id`和`file`固定为同版本`pending_origins`中该原TDD的`root_id`和`file`；`parent`明确选择真实current、在本轮FSD确认中已接受的新模块TEST。analyze传`evolution.originId`；apply传相同scope、原`contextToken`及`originId`与`originResolution:{action:"retain"或"modify"}`。不增加额外控制参数。 |
-| 原文件内容 | `required_decisions` 提供完整原文件的已有块与哈希。`retain` 继承其原始正文，`modify` 只提交实际改动，逐项使用返回的 `before_hash`。此受限分支保留原始来源和原块身份、根、规格文件和制品 `target_file`。 |
+| 原文件内容 | 原来源包含完整原文件、已有块和哈希。已有历史处置及当时的 `before_hash` 按其原版本解释。处置真实待办时，`originResolution.action:"retain"` 继承原正文，`"modify"` 仅提交实际增改。该受限分支保留原来源、块身份、根、规格文件及制品 `target_file`。 |
 | 唯一新父module绑定 | `graph.tests.set`可含自己的合法unit绑定，以及唯一新父TEST的完整`kind:"module"`绑定。现行绑定中的 `test_tdd_roots`及`runs[].test_tdd_root`填本TDD根chunk ID；保留原`subjects/child_tests/unit_targets`、所有既有测试根与每项run的`id/test_tdd_root/scenario_chunk`，只追加本根及一个全局新唯一run；该run的`test_tdd_root`为本根，`scenario_chunk`为本TDD真实自身TEST。不能用内部SpecFile代替根ID，不能删除或修改其他成员；集合/顺序的规范化不改变这些成员事实。 |
 | 同父与实现TDD | 同父重入承接原 coverage，无须另造 run。实现TDD重入所需父模块`unit_targets`由owner验证后补齐，不由调用方冗余提交一条上层module绑定来扩大写入范围。 |
 | 拒绝与后续处理 | 新父未current、未属于当前已确认FSD依据，或完整原来源无法验证时，在效果前拒绝。改上层正文、既有run、其他scope、结构/接口/依赖或换制品目标同样拒绝。允许的唯一module追加不要求FSD提前引用尚不存在的TDD，也不要求为此返工FSD；确需改变模块设计时仍在正确层显式修改。 |
@@ -967,8 +1115,40 @@ export async function adoptTrackedUnownedFile(
 | overrides | `string` 可省略，旧根重命名的被替换根；不支持 split 重命名，新格式 evolution 禁止。 |
 | contextToken / skipContext | `contextToken?:string`；`skipContext?:boolean=false`。旧写入默认须 contextToken，两者互斥；新格式 analyze 禁止 token，apply 必须 token，skipContext 禁止。 |
 | evolution | `EvolutionInput`，旧形态可省略；新格式必须以 analyze/apply 正常推进。includeChunkIds 默认[]，includeArtifactPaths 默认[]但仅迁移 TDD current 可非空；originId 与 originResolution 按本方法逐项规则。 |
-| 新格式返回 | 上方基础结果与 data.evolution 完整分支并存，不要求外部读取私有元数据。 |
+| decisions / graph | apply 必填 `Decision[]` 与 `GraphChanges`。普通 `modify` 保留原 ID，`before_hash` 可省略，提供时核对本次旧摘要。正文无变化用 `decisions:[]`，图中各无变化数组用 `[]`。analyze 省略这两个字段。 |
+| 新格式返回 | 上方基础结果与 data.evolution 完整分支并存。 |
 | 本方法失败补充 | `USAGE_ERROR`、`EVOLUTION_REQUIRED`、`EVOLUTION_INVALID`、`CONTEXT_TOKEN_STALE`、`IMPACT_UNRESOLVED`、`GRAPH_CHANGE_INVALID`、`SOURCE_MISSING`/`SOURCE_INVALID`；按实际阶段、来源和关系拒绝，不能以空成功绕过。 |
+
+#### 处置已返回的历史来源
+
+此例适用于 `fsd.create` 或 `tdd.create`，前提是当前版本已通过公开状态返回 `pending_origins`。原文件的完整来源和历史决定可以按原版本读取。现行 `decisions` 仍只提交实际增改，`originResolution` 则处置选中的旧来源。
+
+```ts
+import { createCoreApi } from "ait-core";
+import type * as T from "ait-core";
+
+function result<A extends object>(value:T.ApiResult<A>):A {
+  if(!value.ok)throw Object.assign(new Error(value.error),{code:value.code,details:value.details});
+  return value.data;
+}
+export async function resolveOriginal(
+  version:string, origin:T.PendingOriginView, parent:string,
+  action:T.OriginResolutionInput["action"],
+  decide:(context:T.EvolutionContext)=>Promise<Pick<T.EvolutionApply,"decisions"|"graph">>,
+){
+  const core=createCoreApi();
+  const current=result(await core.graph.export({version,includePendingOrigins:true}));
+  if(!current.pending_origins?.some(item=>item.id===origin.id))throw Error("原来源已变化，重新分析");
+  const intent={id:origin.root_id,file:origin.file,parent};
+  const discussed=result(await core[origin.layer].create({...intent,evolution:{protocol:"spec-evolution/1",kind:"analyze",originId:origin.id}}));
+  if(discussed.mode!=="discussion-context"||!discussed.evolution)throw Error("缺少完整讨论来源");
+  const proposal=await decide(discussed.evolution);
+  return result(await core[origin.layer].create({...intent,contextToken:discussed.context_token,evolution:{protocol:"spec-evolution/1",kind:"apply",originId:origin.id,originResolution:{action},...proposal}}));
+}
+
+```
+
+`decide` 使用完整上下文，只提交实际增改及合法图差异。历史来源中已经登记的摘要保持原义。选择 `retain` 或 `modify` 时，传入对应分支允许的有效现行父级。关闭父 origin 仍须处理实际存在的子义务。令牌过期重新讨论，缺失或损坏的真实旧来源须先处理。未闭合的来源阻止相应层确认及最终合入。
 
 ### `core.tdd.confirm`
 
@@ -1067,6 +1247,24 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | 删除返回 | 公共共享 DeliveryMetadata 加 `artifact_action:"delete";before_artifact_sha256:string`；memory 另有 content/target_state，file 另有 bundle_path。删除版 version:string。 |
 | 来源与范围错误 | pending-origin 未处置、未确认设计、不可读目标、缺旧字节或绑定均拒绝；不会用已登记 token 允许越唯一 target_file。普通生成/回执不调用 Git。 |
 
+#### 交付并登记已批准的退役制品
+
+完成该层待处置来源和 `tdd.confirm` 后，从 `generation.status({version})` 的 `retirements` 取得真实 `tdd_root`。此例复用 `core.tdd.create` 中的 `result`。
+
+```ts
+import { createCoreApi } from "ait-core";
+import type { DeletionMemory } from "ait-core";
+
+export async function deleteApprovedTarget(
+  version:string,tddRootId:string,remove:(delivery:DeletionMemory)=>Promise<void>,
+){
+  const core=createCoreApi();
+  const delivery=result(await core.delivery.prepare({version,tddRootId,artifactAction:"delete"}));
+  await remove(delivery); // 先核bytes/SHA并完整读content，只处理唯一target_file。
+  return result(await core.generation.registerReceipt({generationToken:delivery.generation_token,artifactAction:"delete"}));
+}
+```
+
 ### `core.acceptance.set`
 
 | 项目 | 规约 |
@@ -1075,7 +1273,7 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | 参数与默认 | `command:string` 必填、非空完整 shell 命令；`plan?:AcceptancePlan` 可省略。plan={protocol:"spec-evolution/1",version:string,runs:AcceptanceRun[]}，version 为当前版本，runs 非空，不含其他字段。 |
 | run 字段与默认 | `id:string` 必填、1–128个字母/数字/_/-；`testChunkId:string` 必填，取实际 required_runs 对应目标；`command?:string` 省略使用 set.command；`after?:string[]=[]` 只加前置；`timeoutMs?:number=600000`，整数1..2147483647毫秒。 |
 | 返回分支 | `{command:string\|null,layered?:AcceptanceStatus}`。v1 活动版本必有 layered，未配置时 plan/plan_fingerprint 为 null，evidence=[]，complete=false，required_runs 仍明确。 |
-| 前置与副作用 | 保存配置及计划，不执行测试。先读取 show().layered.required_runs，精确覆盖所有 run ID/test_chunk；同 TEST 的多个 run 不合并。命令/计划改变使相关旧证据失效；省略 plan 只保存默认命令，不造通过。 |
+| 前置与副作用 | 保存配置及计划。先读取 `show().layered.required_runs`，精确覆盖所有 run ID 与 `test_chunk`，同一 TEST 的多个 run 各自配置。命令或计划变化按影响使旧证据失效。只提高尚未通过项的 `timeoutMs` 时，同轮其余仍适用的通过可保留。省略 plan 只保存默认命令。 |
 | 错误 | `USAGE_ERROR`、`CONFIG_UNREADABLE`、`ACCEPTANCE_PLAN_INVALID`（缺项/重复/不存在目标/成环）、`ACCEPTANCE_PLAN_STALE`、实际配置写入或来源错误。 |
 | Node 用法 | `await core.acceptance.set({command,plan});`；command/plan 来自真实已声明 TEST/run 的宿主配置，完整多步示例见后文。 |
 | CLI 调用 | `ait acceptance set <command> [--plan-file <UTF-8 JSON>]`。 |
@@ -1101,17 +1299,17 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | 调用签名 | `core.acceptance.run():R<AcceptanceResult>`。 |
 | 参数与默认 | 无参数；使用已保存 command/plan，工作目录固定 client 项目根。 |
 | 返回分支 | `ran:boolean;passed:boolean;exitCode:number\|null;layered?:AcceptanceStatus`。legacy 未配置保留 `{ran:false,passed:true,exitCode:null}`，不能当已测试；新格式未配置/缺run/skip/失败不能 complete=true。 |
-| 前置与副作用 | 新格式须有活动版本、当前有效计划、实际实现及测试制品。按合法依赖顺序执行整份计划，保存每个 run 的结构化结果。TEST 命令可能改文件。普通 TEST 不因底层检查调用 Git。 |
+| 前置与副作用 | 新格式须有活动版本、有效计划及实际实现与测试制品。独立验收的新轮覆盖整份计划。失败后，若产品和测试代码未变，同轮按依赖补验未通过及随后可运行的项。每个实际执行的 run 保存结构化结果。TEST 命令可能改文件，普通 TEST 执行无需 Git。 |
 | 错误 | 新格式无活动版本报 `NO_ACTIVE_VERSION`，有活动版本但无计划报 `ACCEPTANCE_PLAN_REQUIRED`；另有 `ACCEPTANCE_PLAN_STALE`、`ACCEPTANCE_PLAN_INVALID`、`CONFIG_UNREADABLE` 及启动/存储错误；进程非零/超时通常为成功信封中的 failed 证据。 |
 | Node 用法 | `const tested=await core.acceptance.run();`；成功后还须检查 data.ran/data.passed/data.layered.complete。 |
 | CLI 调用 | `ait acceptance run`。 |
 
 | 结果判定 | 规约 |
 | --- | --- |
-| 逐项证据 | `TestEvidence` 保留 `evidence_id`、`plan_id`、`test_chunk`、`run_id`、状态、指纹、退出码、信号、原因、时间及 `log_ref:string\|null`。标准输出和标准错误仅供当次观察，结构化证据独立保存。本次执行的 `log_ref` 为 `null`。历史记录可能保留原日志路径，查询和最终确认都无需打开旧机器的日志。 |
+| 逐项证据 | `TestEvidence` 包含 `evidence_id`、`plan_id`、`test_chunk`、`run_id`、状态、指纹、退出码、信号、原因、起止时间及 `log_ref:string\|null`。同轮补验保留仍有效的通过项及其原 `evidence_id`、`started_at`、`finished_at`，新执行项有各自的新证据。新证据的 `log_ref` 为 `null`。标准输出和标准错误仅供当次观察。历史证据保留原日志引用，读取记录无需访问旧机器的日志。 |
 | 不完整 | 前置失败使后继 not_run 并说明原因；来源/制品变化使证据 stale；skipped/not_run/stale 都不通过。 |
-| 总体 | ran 表示至少启动一项；passed 仅当所有 required_runs 当前有效通过；exitCode 按计划稳定顺序取首个失败进程码，没有进程失败但证据不全为 null，全部执行通过为0。 |
-| 后续 | 全部实际执行且通过时返回 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`。响应丢失时先等待已启动工作并用 `show` 或 `inspect` 查询证据。最终确认会独立实跑全部必需 run。 |
+| 总体 | `ran` 表示有实际启动的 TEST。`passed` 只有本轮全部必需 run 有真实有效通过时为 `true`。`exitCode` 按计划稳定顺序取首个失败进程码，只有证据不全而无失败进程码时为 `null`，全部通过时为 `0`。 |
+| 后续 | 本轮全部通过时为 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`。成功后再主动调用 `acceptance.run()` 或产品/测试代码改变，开启覆盖全计划的新轮。最终确认有独立轮次，在 `version.confirm` 中按该入口的规则执行。响应丢失先等待已启动工作并用 `show` 或 `inspect` 查证据。 |
 
 ### `core.generation.registerReceipt`
 
@@ -1186,7 +1384,7 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | --- | --- | --- | --- |
 | data.version | `string` | 所有成功结果 | 本次对象所属版本；null 只在声明允许时表示基线交付或没有活动版本。 |
 | data.enforcement | `"report" \| "block"` | 所有成功结果 | 当前有效的 report/block 治理强度；v1 最终门禁仍必须满足新规范，不能用 report 绕过。 |
-| data.items | `GenerationItemStatus[]` | 所有成功结果 | 本次摘要或状态条目；排序及空值遵守本方法，不用摘要替代完整模型输入。 |
+| data.items | `GenerationItemStatus[]` | 所有成功结果 | 本版本生成候选的逐 TDD 状态。每项含 `tdd_root`、唯一 `target_file`、`artifact_state`、`artifact_sha256`、回执摘要及 `findings`。不传 `tddRootId` 时返回全部候选。 |
 
 | 新字段/失败 | 类型与语义 |
 | --- | --- |
@@ -2322,7 +2520,7 @@ export type DocLayer = "prd" | "fsd" | "tdd";
 
 export type Decision = { id: string; reason: string } & (
   | { action: "add"; content: string; placement: Placement }
-  | { action: "modify"; before_hash: string; content: string; placement?: Placement }
+  | { action: "modify"; before_hash?: string; content: string; placement?: Placement }
 );
 
 export interface EdgeInput {
@@ -2911,7 +3109,7 @@ export interface CoreApi {
 | 类型/字段 | 完整语义 |
 | --- | --- |
 | EvolutionAnalyze / EvolutionApply | protocol 固定 spec-evolution/1；analyze 不传 contextToken/decisions/graph，apply 顶层 contextToken 必填。PRD 两次都传同一完整 userRequest，其他层禁止。includeChunkIds 默认[]，只扩展依据，analyze/apply保持同一集合。 |
-| Decision / EvolutionApplied | 输入 `Decision` 只提交实际 `add` 和 `modify`，每项有真实 ID 和非空 `reason`。`add` 给完整正文及 `placement`，`modify` 给完整正文及本次 `required_decisions` 中对应的 `before_hash`，可选 `placement`。输出 `EvolutionApplied.decisions` 只返回实际正文增改的 `id` 和 `action`，纯图提交时为 `[]`。 |
+| Decision / EvolutionApplied | 输入 `Decision` 只提交实际 `add` 和 `modify`，每项有真实 ID 和非空 `reason`。`add` 给完整正文及 `placement`，`modify` 沿用原 ID、给更新后的完整正文，可选 `placement`。`before_hash` 可省略，提供时须等于本次 `required_decisions` 中对应的摘要。输出 `EvolutionApplied.decisions` 只返回实际正文增改的 `id` 和 `action`，纯图提交时为 `[]`。 |
 | Placement / NodeInput | file 为含层前缀及 .md 的规范规格文件；after_chunk=null 表示头部后首位，否则同文件保留/新增锚点。节点明确 layer/containing_chunk/role，不从名称猜；不能越当前文件写正文。 |
 | GraphChanges | nodes/artifacts/tests/interfaces/uses 各 set/remove 及 add/remove 均显式提供数组；空数组表示该类无变化。边精确增删，未列边保留，端点来自合法当前来源或同次新增，普通写入 `nodes.remove` 必须为空，既有节点及其合法归属继续有效；不预建不存在的下层对象。artifacts 只绑定当前 TDD 唯一 target_file，正文投影由 core 生成。 |
 | InterfaceBinding / DependencyUse | 明确公共 symbol 定义/实现与依赖的消费者/提供者边界；正文依赖不能代替图。只允许同父模块间 depends_on，跨子模块提升到共同父的边界。 |
@@ -2920,8 +3118,8 @@ export interface CoreApi {
 | PendingScope / pending_origins | pending 是需要再分析的真实范围；origin 是失去有效结构/依赖路径的完整旧文件来源，不能当作已批准删除。originId 必须取公开返回，同版本 analyze/apply；originResolution 仅该 apply 必填，PRD 禁止这两字段。 |
 | PendingOriginView / Edge | 图 flag=true 时两数组必有；current found/edges 与旧来源 origin_edges 分开。chunks.range 为完整 UTF-8 半开字节区间；source VersionRef、revision、slice 与文档 SHA 保持原身份。坏来源拒绝而非空成功。 |
 | Profile / VersionPhase | 当前写流程按新阶段推进，最终确认在公共状态投影为 tdd-confirm+confirmation.valid；prd_locked/impl_locked/coding/recovery-pending 仅为历史兼容读值。普通版本号为 vMAJOR.MINOR；图/索引 version:number 是存储格式号。 |
-| InterfaceReviewSubmission | mutationId 仅普通审阅记录身份；requestFingerprint/sourceFingerprint/anchors 对应本次完整公开 context。failure_recovery 是既有审阅场景分类，表达已知失败后的业务处理，不开放恢复参数。 |
-| GitCredentialRequest.attempt | 正常凭据回调次数，保留已交付认证契约；不是 TEST 执行账本或恢复控制参数。 |
+| InterfaceReviewSubmission | mutationId 仅普通审阅记录身份；requestFingerprint/sourceFingerprint/anchors 对应本次完整公开 context。failure_recovery 是既有审阅场景分类，表达已知失败后的业务处理。 |
+| GitCredentialRequest.attempt | 正常凭据回调次数，保留已交付认证契约。 |
 | FailureDetails | effect 为 none/rolled_back/partial；retryable 不等于重新启动副作用的授权；issues 保留完整定位。TRANSPORT_RESULT_UNKNOWN 没有 details。 |
 | GenerationStatus / 回执 | items/retirements/pending_origin_targets 含义分别为写候选/已批准退役/未决来源。历史 receipt_artifact_sha256 不因当前字节变化重写；artifact_state/artifact_sha256 是当前同路径观察，缺失/不可读均不能伪造 hash。 |
 
@@ -2936,127 +3134,11 @@ export interface CoreApi {
 | 字节还原 | encoding=utf8 仅在严格解码再编码与原字节相同；否则规范 base64。content 从 offset0 完整保留 BOM/CRLF/NUL/末尾状态，不截断；还原后同时核 byte_length 与64位小写 sha256。mode 是0..0o777低九位权限，不是 Git100644。 |
 | 文件选择 | includeArtifactPaths 省略/undefined/[] 无选择，字段输出省略；非空为密集0/1规范项目相对路径，仅活动迁移 TDD current、无 origin/continuation。analyze 提供唯一原 carrier，apply 复用同意图/token/path，在本 scope 同批绑定唯一 TDD 并给 reuse/regenerate 决定。 |
 | 复用与退役 | reuse 核原完整 raw 字节/mode/唯一属主及设计，独立 evidence，不产生 write Receipt，也不代替 TEST。regenerate 走交付/实际生成/回执。无旧 owner 文件不能 retire；旧 owner retire 交付完整旧设计并显式删除唯一目标后登记 DeletionReceipt。 |
-| RollbackScope | 只有 version/artifacts 两分支；artifacts 恢复选定 TDD 文件的版本起始状态；层 revert 保留正文重开。没有任意内容点选择、恢复 ID、公共事务身份或原请求重放。 |
-
-## 既有待处置来源与已批准退役
-
-下面只用于版本已经返回的 `pending_origins` 或已批准退役义务。原文件的完整来源和历史决定可以按原版本读取。现行 `decisions` 仍只提交实际增改，`originResolution` 则处置选中的旧来源。
-
-```ts
-import { createCoreApi } from "ait-core";
-import type * as T from "ait-core";
-
-function result<A extends object>(value:T.ApiResult<A>):A {
-  if(!value.ok)throw Object.assign(new Error(value.error),{code:value.code,details:value.details});
-  return value.data;
-}
-export async function resolveOriginal(
-  version:string, origin:T.PendingOriginView, parent:string,
-  action:T.OriginResolutionInput["action"],
-  decide:(context:T.EvolutionContext)=>Promise<Pick<T.EvolutionApply,"decisions"|"graph">>,
-){
-  const core=createCoreApi();
-  const current=result(await core.graph.export({version,includePendingOrigins:true}));
-  if(!current.pending_origins?.some(item=>item.id===origin.id))throw Error("原来源已变化，重新分析");
-  const intent={id:origin.root_id,file:origin.file,parent};
-  const discussed=result(await core[origin.layer].create({...intent,evolution:{protocol:"spec-evolution/1",kind:"analyze",originId:origin.id}}));
-  if(discussed.mode!=="discussion-context"||!discussed.evolution)throw Error("缺少完整讨论来源");
-  const proposal=await decide(discussed.evolution);
-  return result(await core[origin.layer].create({...intent,contextToken:discussed.context_token,evolution:{protocol:"spec-evolution/1",kind:"apply",originId:origin.id,originResolution:{action},...proposal}}));
-}
-export async function deleteApprovedTarget(
-  version:string,tddRootId:string,remove:(delivery:T.DeletionMemory)=>Promise<void>,
-){
-  const core=createCoreApi(); // 前置：已由调用方完成本层全部处置及tdd.confirm。
-  const delivery=result(await core.delivery.prepare({version,tddRootId,artifactAction:"delete"}));
-  await remove(delivery); // 先核bytes/SHA并完整读content，只处理唯一target_file。
-  return result(await core.generation.registerReceipt({generationToken:delivery.generation_token,artifactAction:"delete"}));
-}
-```
-
-`decide` 使用完整上下文和返回的 `before_hash`，只提交实际增改及合法图差异。依允许的旧来源重入规则，`retain` 或 `modify` 须选择有效的现行父级。关闭父 origin 仍须处理实际存在的子义务。令牌过期重新讨论，缺失或损坏的真实旧来源须先处理。未闭合的来源阻止相应层确认及最终合入。
-
-## 单块修改、空差异与纯图差异
-
-下面的函数在已打开相应设计层的活动版本调用。`userRequest` 是本轮完整原始诉求，`change.content` 是审阅后实际修改的单块完整 Markdown。纯图示例由宿主从当次完整 FSD 讨论选择一条可合法新增的 `derives` 边，从已存在的 PRD 需求指向唯一根 FSD 中对应的职责。边的增删仍须满足关系和绑定规则。
-
-~~~ts
-import type { ApiResult, CoreApi, Decision, EdgeInput, EvolutionContext, GraphChanges } from "ait-core";
-
-function readResult<T extends object>(result: ApiResult<T>): T {
-  if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code, details: result.details });
-  return result.data;
-}
-
-function emptyGraphChanges(): GraphChanges {
-  return {
-    nodes: { set: [], remove: [] },
-    add: [],
-    remove: [],
-    artifacts: { set: [], remove: [] },
-    tests: { set: [], remove: [] },
-    interfaces: { set: [], remove: [] },
-    uses: { set: [], remove: [] },
-  };
-}
-
-export async function applyPrdRevision(
-  core: CoreApi,
-  id: string,
-  userRequest: string,
-  decide: (context: EvolutionContext) => { id: string; content: string; reason: string } | null,
-) {
-  const context = readResult(await core.prd.create({
-    id,
-    evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest },
-  }));
-  if (context.mode !== "discussion-context" || !context.evolution) throw new Error("缺少完整 PRD 讨论");
-  const change = decide(context.evolution);
-  const decisions: Decision[] = [];
-  if (change !== null) {
-    const before = context.evolution.required_decisions.find(item => item.id === change.id);
-    if (!before) throw new Error("改动的块须来自本次完整讨论");
-    decisions.push({
-      id: change.id,
-      action: "modify",
-      before_hash: before.before_hash,
-      content: change.content,
-      reason: change.reason,
-    });
-  }
-  return readResult(await core.prd.create({
-    id,
-    contextToken: context.context_token,
-    evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest, decisions, graph: emptyGraphChanges() },
-  }));
-}
-
-export async function addReviewedFsdEdge(
-  core: CoreApi,
-  id: string,
-  chooseEdge: (context: EvolutionContext) => EdgeInput & { rel: "derives" },
-) {
-  const context = readResult(await core.fsd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze" } }));
-  if (context.mode !== "discussion-context" || !context.evolution) throw new Error("缺少完整 FSD 讨论");
-  const graph = emptyGraphChanges();
-  graph.add.push(chooseEdge(context.evolution));
-  const written = readResult(await core.fsd.create({
-    id,
-    contextToken: context.context_token,
-    evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph },
-  }));
-  if (written.mode !== "written" || !written.evolution) throw new Error("缺少完整 FSD 写入结果");
-  return { ...written, evolution: written.evolution };
-}
-~~~
-
-合法的单块修改返回一条 `modify` 正文决定。当 `decide` 返回 `null`，提交完整空差异，写入结果的 `evolution.decisions` 和 `chunks` 都是 `[]`。若 JavaScript 或 CLI JSON 将修改项的 `action` 改成 `"delete"` 或 `"keep"`，调用返回 `{ok:false,code:"USAGE_ERROR",error:string}`，同批正文和图变化均不写入。
-
-`addReviewedFsdEdge` 只增加一条 `derives` 边。成功时函数返回写入结果。`written.evolution.decisions` 为 `[]`，`written.chunks` 包含该边的 `src` 和 `dst` 两个 ID，顺序不作约定。Node API 和对应 CLI 命令的成功信封都使用 `data.evolution.decisions` 和 `data.chunks` 表示这两个结果。`core.version.status({version})` 或 `ait version status <version>` 的 `data.by_action` 按各块最近的正文决定计数，因此单纯增边不增加正文动作计数。
+| RollbackScope | 只有 version/artifacts 两分支；artifacts 恢复选定 TDD 文件的版本起始状态；层 revert 保留正文重开。 |
 
 ## 完整 Node 流程：首轮与第二轮
 
-`Host` 由调用方实现，负责需求分析、递归模块规划、审阅、隔离生成及 TEST 配置。首轮在空 PRD 中添加实际需求。第二轮仍分析整份 PRD 和完整原始诉求，每次只提交实际增改。旧块的 `before_hash` 取自当次讨论。未改部分沿用当前有效内容，原有条款足够时可提交空差异。
+`Host` 由调用方实现，负责需求分析、递归模块规划、审阅、隔离生成及 TEST 配置。首轮在空 PRD 中添加实际需求。第二轮仍分析整份 PRD 和完整原始诉求，每次只提交实际增改。修改沿用模型从完整现行 PRD 选出的原 ID。普通 `modify` 可以省略 `before_hash`，也可使用当次讨论中的对应摘要。未改部分沿用当前有效内容，原有条款足够时可提交空差异。
 
 ~~~ts
 import { createCoreApi } from 'ait-core';
@@ -3162,11 +3244,16 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   const retiredRoots=new Set((generation.retirements??[]).map(item=>item.tdd_root));
   const beforeGeneration=unwrap(await core.version.inspect({version}));
   const migrationArtifacts=beforeGeneration.evolution?.migration?.artifact_states??[];
+  const currentRoots=new Set(generation.items.map(item=>item.tdd_root));
+  const currentTargets=new Set(generation.items.map(item=>item.target_file));
+  if(currentRoots.size!==generation.items.length||currentTargets.size!==generation.items.length){
+    throw Error('TDD与现行制品的绑定须唯一');
+  }
   for(const id of new Set([...targets.map(task=>task.id),...reviewedTdds.map(item=>item.id)])){
-    const matches=generation.items.filter(item=>item.tdd_root===id);
-    const item=matches[0];
-    if(item===undefined&&retiredRoots.has(id))continue;
-    if(item===undefined||matches.length!==1)throw Error('TDD没有唯一现行制品绑定');
+    if(!currentRoots.has(id)&&!retiredRoots.has(id))throw Error('缺少TDD制品状态');
+  }
+  for(const item of generation.items){
+    const id=item.tdd_root;
     if(item.artifact_state==='unreadable')throw Error('制品不可读');
 
     const verifiedArtifact=item.artifact_state==='loaded'&&item.artifact_sha256!==null&&item.findings.length===0;
@@ -3198,11 +3285,15 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   if(inspection.acceptance===undefined)throw Error('缺少完整TEST范围');
   const acceptance=await host.acceptance(inspection.acceptance,version);
   unwrap(await core.acceptance.set(acceptance));
-  // 如需先独立运行 TEST，可调用 acceptance.run。最终确认仍会重跑全部必需 run。
+  // acceptance.run 属于独立轮次。本例直接进入该版本的首轮最终确认。
   const confirmed=unwrap(await core.version.confirm({version}));
   const tested=confirmed.acceptance;
-  if(!tested.ran||!tested.passed||tested.exitCode!==0||tested.layered?.complete!==true){
-    throw Error('本次最终确认未执行并通过全部必需 TEST');
+  const layered=tested.layered;
+  if(!tested.ran||!tested.passed||tested.exitCode!==0||!layered?.complete||
+    !layered.required_runs.every(run=>layered.evidence.some(evidence=>
+      evidence.run_id===run.id&&evidence.test_chunk===run.test_chunk&&evidence.status==='passed'&&
+      evidence.started_at!==null&&evidence.finished_at!==null))){
+    throw Error('本轮最终确认缺少必需 TEST 的真实通过');
   }
   const merged=unwrap(await core.version.merge({version}));
   return {confirmed,merged};
@@ -3214,43 +3305,10 @@ export async function twoRounds(host:Host){
 }
 ~~~
 
-`Host` 根据 `modules`、`tdds` 和公开待办逐文件处理影响。`required_decisions` 提供既有块和哈希，用于真正修改的块。普通 TDD 细化叶 FSD，模块 TEST 可独立产生测试 TDD。`reviewCurrentPending` 在当前层提交后取得最新待办，包括本次修改触发的自身 TEST。若既有测试判据仍适用，可在新讨论后提交空差异。选中的旧来源通过公开 `originId` 处置，剩余待办先交给宿主分析。失败原因核对并处理后可再次调用 `version.confirm`，它会重跑整套必需 TEST。
+`Host` 根据 `modules`、`tdds` 和公开待办逐文件处理影响。`required_decisions` 提供既有块和哈希，用于真正修改的块。普通 TDD 细化叶 FSD，模块 TEST 可独立产生测试 TDD。`reviewCurrentPending` 在当前层提交后取得最新待办，包括本次修改触发的自身 TEST。若既有测试判据仍适用，可在新讨论后提交空差异。选中的旧来源通过公开 `originId` 处置，剩余待办先交给宿主分析。最终确认失败后按 `core.version.confirm` 的结果表判断是同轮补验还是开启新轮，保留适用的本轮通过证据。
 
 
-示例逐项读取当前版本的制品状态。目标字节已加载且 findings 为空时，匹配当前字节的写入回执或已核验的复用都可以满足生成要求。普通复用没有写入回执，仍保持原字节。缺少有效证据的可写制品继续交付和生成。显式迁移中尚未完成的 regenerate 仍须实际改动目标字节并登记写入回执。整版核验和当次完整 TEST 随后照常执行。
-
-## 显式迁移与主动回退的公开调用
-
-以下复用上方已定义的 `Host`、`unwrap` 与 `evolve`；宿主必须在 propose 中逐文件消费完整 migration 来源并给出真实处置，不把候选直接变成新规格。
-
-```ts
-export async function migrateLegacy(host:Host,version:string,userRequest:string){
-  const core=createCoreApi();
-  const policy=unwrap(await core.governance.getPolicy());
-  if(policy.capabilities?.legacy_migration!==1||!policy.migration?.eligible)
-    throw Error('迁移能力或实时前置不足，读取公开blockers');
-  return evolve(host,version,userRequest,{
-    protocol:'spec-migration/1',
-    baselineFingerprint:policy.migration.baseline_fingerprint,
-  });
-}
-export async function previewArtifacts(version:string,tddRootIds:string[]){
-  const core=createCoreApi();
-  return unwrap(await core.version.revert({
-    version,rollback:{kind:'artifacts',tddRootIds},preview:true,
-  }));
-}
-export async function executeArtifactRevert(preview:T.RollbackPreview){
-  if(preview.scope.kind!=='artifacts')throw Error('需要明确制品范围');
-  const core=createCoreApi();
-  return unwrap(await core.version.revert({
-    version:preview.version,rollback:preview.scope,confirm:true,
-    expectedFingerprint:preview.fingerprint,
-  }));
-}
-```
-
-`previewArtifacts` 只读结果供宿主展示并由用户决定执行；执行时可选指纹仍核对同一目标。返回后读 generation/acceptance 状态，重新完成受影响的真实生成与 TEST；文档与制品的合入仍使用正常 confirm/merge。撤销整轮或回到已合入版本时同样预览 `rollback:{kind:"version"}`，执行的目标是该版本自身的 D/C，远端不变。
+示例检查当前版本的全部生成候选及退役义务。目标字节已加载且 findings 为空时，匹配当前字节的写入回执或已核验的复用都可以满足生成要求。普通复用没有写入回执，仍保持原字节。缺少有效证据的可写制品继续交付和生成。显式迁移中尚未完成的 regenerate 仍须实际改动目标字节并登记写入回执。随后核验整版制品与本轮全部必需 TEST 的真实通过。
 
 ## 从旧命名导出迁移
 

@@ -13,6 +13,7 @@ import type { LayerWorkingState } from "../src/versioning/version-manager.js";
 
 const owned = new Set<string>(), version = "v1.0", prd = "[PRD]-consumer", file = "prd/[PRD]-consumer.md";
 const request = "Maintain and evolve one coherent product requirement";
+const failureRequest = "Explain what happens when the requested output is unavailable.\nKeep the existing behavior for a successful request.";
 const retainedDispatchFixtures = new Set<string>();
 let dispatchTestTimedOut = false;
 beforeEach(() => {
@@ -70,10 +71,10 @@ async function analyze(root: string): Promise<T.EvolutionDiscussionResult> {
   expect(result).toMatchObject({ mode: "discussion-context", evolution: { protocol: "spec-evolution/1", original_request: request } });
   return result as T.EvolutionDiscussionResult;
 }
-async function firstPrd(root: string): Promise<void> {
+async function firstPrd(root: string, userRequest = request): Promise<void> {
   const api = publicClient(root);
   const context = publicDiscussion(publicData(await api.prd.create({ id: prd,
-    evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request },
+    evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest },
   }), "first PRD discussion"));
   const graph = emptyGraph();
   graph.nodes.set = [{ id: prd, file, layer: "prd", containing_chunk: null, role: "root" },
@@ -85,7 +86,7 @@ async function firstPrd(root: string): Promise<void> {
       content: "<!-- @id:" + prd + ":manage -->\n### Requirement management\n**用户故事:** 作为开发者，我希望维护完整需求，以便持续演进。\n\n#### 验收标准\n1. WHEN 用户提出修改 THEN 系统 SHALL 保留既有需求身份并提供变更分析。\n" },
   ];
   const written = publicWritten(publicData(await api.prd.create({ id: prd, contextToken: context.context_token,
-    evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions, graph },
+    evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest, decisions, graph },
   }), "first PRD apply"));
   expect(written.evolution.decisions).toEqual([{ id: prd, action: "add" }, { id: prd + ":manage", action: "add" }]);
 }
@@ -103,6 +104,32 @@ function publicDiscussion(result: T.DocumentResult): T.EvolutionDiscussionResult
   if (result.mode !== "discussion-context" || result.evolution === undefined) throw new Error("Expected the complete public evolution discussion");
   return result as T.EvolutionDiscussionResult;
 }
+function completePrd(discussion: T.EvolutionDiscussionResult, prdFile: string, expected: string, ids: string[]) {
+  const documents = discussion.evolution.sources.filter((source) =>
+    source.view === "current" && source.file === prdFile && source.projection === "document");
+  expect(documents).toHaveLength(1);
+  const document = documents[0]!;
+  const hash = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+  expect(document.content).toBe(expected);
+  expect(document.hash).toBe(hash(expected));
+  const starts = ids.map((id) => expected.indexOf(`<!-- @id:${id} -->`));
+  const chunks = new Map(ids.map((id, index) => {
+    const start = starts[index]!, end = starts[index + 1] ?? expected.length;
+    expect(start, `Missing or out-of-order fixture chunk ${id}`).toBeGreaterThanOrEqual(0);
+    expect(end, `Empty or out-of-order fixture chunk ${id}`).toBeGreaterThan(start);
+    return [id, expected.slice(start, end)] as const;
+  }));
+  expect(document.covered_chunks.map(({ id, file, hash }) => ({ id, file, hash }))).toEqual(
+    expect.arrayContaining([...chunks].map(([id, content]) => ({ id, file: prdFile, hash: hash(content) }))),
+  );
+  expect(document.covered_chunks).toHaveLength(ids.length);
+  expect(discussion.evolution.required_decisions).toEqual(
+    expect.arrayContaining([...chunks].map(([id, content]) => ({ id, before_hash: hash(content) }))),
+  );
+  expect(discussion.evolution.required_decisions).toHaveLength(ids.length);
+  return chunks;
+}
+
 function publicWritten(result: T.DocumentResult): T.EvolutionWrittenResult {
   if (result.mode !== "written" || result.evolution === undefined) throw new Error("Expected the complete public written evolution result");
   return result as T.EvolutionWrittenResult;
@@ -226,58 +253,70 @@ describe("unit_api_operations", () => {
     const root = directory(), api = publicClient(root), requirement = prd + ":manage";
     publicData(await api.project.init({ name: "consumer" }), "sparse PRD project init");
     publicData(await api.version.create({ version }), "sparse PRD version create");
-    await firstPrd(root);
-    const discuss = async () => publicDiscussion(publicData(await api.prd.create({ id: prd,
-      evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request },
-    }), "sparse PRD discussion"));
-    const discussionSource = (discussion: T.EvolutionDiscussionResult): T.SourceItem => {
-      const current = discussion.evolution.sources.find((source) => source.view === "current" && source.file === file && source.projection === "document");
-      if (current === undefined) throw new Error("PRD discussion omitted the complete current document");
-      expect(current.covered_chunks.map((chunk) => chunk.id).sort()).toEqual([prd, requirement].sort());
-      expect(discussion.evolution.required_decisions.map((item) => item.id).sort()).toEqual([prd, requirement].sort());
-      return current;
-    };
-    const beforeHash = (discussion: T.EvolutionDiscussionResult, id: string): string => {
-      const source = discussion.evolution.required_decisions.find((item) => item.id === id);
-      if (source === undefined) throw new Error("Missing discussed chunk: " + id);
-      return source.before_hash;
-    };
+    await firstPrd(root, failureRequest);
+    const analysis = { protocol: "spec-evolution/1", kind: "analyze", userRequest: failureRequest } as const;
+    const discuss = async () => publicDiscussion(publicData(await api.prd.create({ id: prd, evolution: analysis }), "sparse PRD discussion"));
     const evolution = (decisions: T.Decision[], graph = emptyGraph()) => ({
-      protocol: "spec-evolution/1" as const, kind: "apply" as const, userRequest: request, decisions, graph,
+      protocol: "spec-evolution/1" as const, kind: "apply" as const, userRequest: failureRequest, decisions, graph,
     });
     const proposalFile = path.join(directory(), "evolution.json");
-    const submitCli = async (token: string, proposal: ReturnType<typeof evolution>) => {
+    const submitCli = async (proposal: T.EvolutionInput, token?: string) => {
       fs.writeFileSync(proposalFile, JSON.stringify(proposal), "utf8");
       const previous = process.cwd();
       process.chdir(root);
       try {
-        return await dispatch(["prd", "create", prd, "--context-token", token, "--evolution-file", proposalFile]);
+        return await dispatch(["prd", "create", prd, "--evolution-file", proposalFile,
+          ...(token === undefined ? [] : ["--context-token", token])]);
       } finally {
         process.chdir(previous);
       }
     };
-    const first = await discuss(), originalSource = discussionSource(first);
-    const before = bytes(root);
-    const rootText = "<!-- @id:" + prd + " -->\n## Product requirements\nKeep the complete product understandable before any further editing.\n";
-    const rootDecision: T.Decision = { id: prd, action: "modify", before_hash: beforeHash(first, prd), content: rootText, reason: "Clarify only the product scope" };
-    expect(await api.prd.create({ id: prd, contextToken: "invalid-normal-discussion-token", evolution: evolution([rootDecision]) }))
+    const originalText = fs.readFileSync(path.join(root, "project-docs", "versions", version, file), "utf8");
+    const before = bytes(root), first = await discuss();
+    const initialChunks = completePrd(first, file, originalText, [prd, requirement]);
+    const cli = publicDiscussion(publicData(await submitCli(analysis), "CLI sparse PRD discussion") as unknown as T.DocumentResult);
+    expect(cli.evolution).toEqual(first.evolution);
+    expect(cli.evolution.original_request).toBe(failureRequest);
+    expect(cli.evolution.scope).toEqual({ root_id: prd, file, layer: "prd" });
+    expect(bytes(root)).toEqual(before);
+
+    const selected = [...initialChunks].find(([, content]) => content.includes("### Requirement management"));
+    expect(selected?.[0]).toBe(requirement);
+    if (selected === undefined) throw new Error("The complete PRD is missing the requirement selected for the failure case");
+    const failureCase = "2. WHEN 无法提供请求结果 THEN 系统 SHALL 说明失败原因。\n";
+    const editedText = selected[1] + failureCase;
+    const decision: T.Decision = { id: selected[0], action: "modify", content: editedText, reason: "Add the failure case to the existing requirement" };
+    const badHash = "0".repeat(64);
+    const stale = { ok: false, code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } };
+    expect(await api.prd.create({ id: prd, contextToken: "invalid-normal-discussion-token", evolution: evolution([decision]) }))
       .toMatchObject({ ok: false, code: "CONTEXT_TOKEN_INVALID", details: { effect: "none" } });
     expect(bytes(root)).toEqual(before);
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([{ ...decision, before_hash: badHash }]) })).toMatchObject(stale);
+    expect(bytes(root)).toEqual(before);
+    const invalidSpec = { ok: false, code: "SPEC_INVALID", details: { effect: "none" } };
+    const missing = prd + ":missing";
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([{ ...decision, id: missing }]) }))
+      .toMatchObject(invalidSpec);
+    expect(bytes(root)).toEqual(before);
+    expect(await api.prd.create({ id: "[PRD]-different", evolution: analysis })).toMatchObject(invalidSpec);
+    expect(bytes(root)).toEqual(before);
     for (const action of ["keep", "delete"] as const) {
-      const invalid = { id: prd, contextToken: first.context_token, evolution: { ...evolution([]), decisions: [
-        { id: requirement, action, before_hash: beforeHash(first, requirement), reason: "Historical decision supplied as a current write" },
-      ] } };
-      expect(await api.prd.create(invalid as unknown as T.PrdInput))
-        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      const invalid = { ...evolution([]), decisions: [
+        { id: requirement, action, before_hash: createHash("sha256").update(selected[1]).digest("hex"), reason: "Historical decision supplied as a current write" },
+      ] };
+      const rejected = { ok: false, code: "USAGE_ERROR", details: { effect: "none" } };
+      expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: invalid } as unknown as T.PrdInput)).toMatchObject(rejected);
+      expect(bytes(root)).toEqual(before);
+      expect(await submitCli(invalid as unknown as T.EvolutionInput, cli.context_token)).toMatchObject(rejected);
       expect(bytes(root)).toEqual(before);
     }
     const implicitRemoval = emptyGraph();
     implicitRemoval.nodes.remove.push(requirement);
-    const mixedProposal = evolution([rootDecision], implicitRemoval);
+    const mixedProposal = evolution([decision], implicitRemoval);
     const rejected = { ok: false, code: "USAGE_ERROR", details: { effect: "none" } };
     expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: mixedProposal })).toMatchObject(rejected);
     expect(bytes(root)).toEqual(before);
-    expect(await submitCli(first.context_token, mixedProposal)).toMatchObject(rejected);
+    expect(await submitCli(mixedProposal, cli.context_token)).toMatchObject(rejected);
     expect(bytes(root)).toEqual(before);
     const undecided = emptyGraph(), newId = prd + ":undecided";
     undecided.nodes.set.push({ id: newId, file, layer: "prd", containing_chunk: prd, role: "responsibility" });
@@ -285,44 +324,48 @@ describe("unit_api_operations", () => {
       .toMatchObject({ ok: false, code: "SPEC_INVALID", details: { effect: "none", issues: [expect.objectContaining({ chunk_id: newId })] } });
     expect(bytes(root)).toEqual(before);
 
-    const changed = publicWritten(publicData(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([rootDecision]) }), "Node sparse PRD apply"));
-    expect(changed).toMatchObject({ mode: "written", file, chunks: [prd], evolution: { decisions: [{ id: prd, action: "modify" }], staged_deletions: [] } });
-    const second = await discuss(), secondSource = discussionSource(second);
+    const changed = publicWritten(publicData(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([decision]) }), "Node sparse PRD apply"));
+    const written = { mode: "written", file, chunks: [requirement], evolution: { decisions: [{ id: requirement, action: "modify" }], staged_deletions: [] } };
+    expect(changed).toMatchObject(written);
+    const second = await discuss();
+    const secondText = originalText.replace(selected[1], editedText);
+    completePrd(second, file, secondText, [prd, requirement]);
     expect(second.context_token).not.toBe(first.context_token);
-    expect(secondSource.content).toContain(rootText.trim());
-    expect(beforeHash(second, prd)).not.toBe(beforeHash(first, prd));
-    expect(beforeHash(second, requirement)).toBe(beforeHash(first, requirement));
-    const requirementText = "<!-- @id:" + requirement + " -->\n### Requirement management\n" +
-      "**用户故事:** 作为开发者，我希望核对先前已接受的需求，再修改同一文档中的条款。\n\n" +
-      "#### 验收标准\n1. WHEN 修改已有需求 THEN 系统 SHALL 保留其他条款及其身份。\n";
-    const nextDecision: T.Decision = { id: requirement, action: "modify", before_hash: beforeHash(second, requirement),
-      content: requirementText, reason: "Change just the requirement after accepting the new product scope" };
+    const finalText = editedText.replace("说明失败原因", "说明失败原因并保留可重试信息");
+    const nextDecision: T.Decision = { ...decision, content: finalText, before_hash: createHash("sha256").update(editedText).digest("hex") };
     const currentBytes = bytes(root);
-    const stale = { ok: false, code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } };
     expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([nextDecision]) })).toMatchObject(stale);
     expect(bytes(root)).toEqual(currentBytes);
-    expect(await api.prd.create({ id: prd, contextToken: second.context_token, evolution: evolution([{ ...rootDecision, content: rootText.replace("understandable", "traceable") }]) })).toMatchObject(stale);
+    expect(await submitCli(evolution([{ ...nextDecision, before_hash: badHash }]), second.context_token)).toMatchObject(stale);
     expect(bytes(root)).toEqual(currentBytes);
-    expect(await submitCli(second.context_token, evolution([nextDecision]))).toMatchObject({ ok: true, data: { mode: "written", file,
-      chunks: [requirement], evolution: { decisions: [{ id: requirement, action: "modify" }], staged_deletions: [] } } });
+    expect(await submitCli(evolution([nextDecision]), second.context_token)).toMatchObject({ ok: true, data: written });
 
-    const after = await discuss(), afterSource = discussionSource(after);
-    expect(afterSource.content).toContain(rootText.trim());
-    expect(afterSource.content).toContain(requirementText.trim());
-    expect(beforeHash(after, prd)).toBe(beforeHash(second, prd));
-    expect(beforeHash(after, requirement)).not.toBe(beforeHash(first, requirement));
-    expect(afterSource.content).not.toBe(originalSource.content);
+    const after = await discuss();
+    const modifiedText = originalText.replace(selected[1], finalText);
+    completePrd(after, file, modifiedText, [prd, requirement]);
+    expect(after.evolution).toMatchObject({ relations: first.evolution.relations, bindings: first.evolution.bindings });
     const afterBytes = bytes(root);
-    expect(await api.prd.create({ id: prd, contextToken: after.context_token,
-      evolution: evolution([{ ...nextDecision, before_hash: beforeHash(after, requirement) }]),
-    })).toMatchObject({ ok: false, code: "SPEC_INVALID", details: { effect: "none" } });
+    expect(await api.prd.create({ id: prd, contextToken: after.context_token, evolution: evolution([{ ...decision, content: finalText }]) }))
+      .toMatchObject({ ok: false, code: "SPEC_INVALID", details: { effect: "none" } });
     expect(bytes(root)).toEqual(afterBytes);
     const unchanged = { mode: "written", file, chunks: [], evolution: { decisions: [], staged_deletions: [], pending: after.evolution.pending } };
     expect(await api.prd.create({ id: prd, contextToken: after.context_token, evolution: evolution([]) })).toMatchObject({ ok: true, data: unchanged });
-    expect(await submitCli((await discuss()).context_token, evolution([]))).toMatchObject({ ok: true, data: unchanged });
+    expect(await submitCli(evolution([]), (await discuss()).context_token)).toMatchObject({ ok: true, data: unchanged });
     const final = await discuss();
-    expect(discussionSource(final).content).toBe(afterSource.content);
+    completePrd(final, file, modifiedText, [prd, requirement]);
     expect(final.evolution).toMatchObject({ relations: after.evolution.relations, bindings: after.evolution.bindings, pending: after.evolution.pending });
+
+    const newRequirement = prd + ":audit";
+    const newText = `<!-- @id:${newRequirement} -->\n### Unavailable output audit\n` +
+      "**用户故事:** 作为审计人员，我希望查看已记录的失败事件，以便核实发生了什么。\n\n" +
+      "#### 验收标准\n1. WHEN 检查失败记录 THEN 系统 SHALL 显示故障时间和原因。\n";
+    const newGraph = emptyGraph();
+    newGraph.nodes.set.push({ id: newRequirement, layer: "prd", file, containing_chunk: prd, role: "responsibility" });
+    const add = { id: newRequirement, action: "add" as const, reason: "Give audit users an independent requirement",
+      content: newText, placement: { file, after_chunk: requirement } };
+    expect(await submitCli(evolution([add], newGraph), final.context_token)).toMatchObject({ ok: true, data: { mode: "written", file,
+      chunks: [newRequirement], evolution: { decisions: [{ id: newRequirement, action: "add" }], staged_deletions: [] } } });
+    completePrd(await discuss(), file, modifiedText + newText, [prd, requirement, newRequirement]);
   }, 180_000);
   it("keeps init check read-only and reports an existing active version before migration", async () => {
     const root = await active(), before = bytes(root);
@@ -344,6 +387,50 @@ describe("unit_api_reads", () => {
     expect(stats).toMatchObject({ docs: { prd: 0, fsd: 0, tdd: 0 }, chunks: 0, versions: [version] });
     expect(await executeOperation(root, "search.query", { query: "consumer" })).toEqual({ query: "consumer", count: 0, hits: [] });
     expect(bytes(root)).toEqual(before);
+  }, 120_000);
+  it("reads the public session summary without opening the detailed acceptance plan", async () => {
+    const root = await initialized(), api = publicClient(root);
+    const empty = { working: 0, staged: 0, committed: 0 };
+    const emptySummary = { project_root: root, active_version: null, phase: null,
+      baseline_empty: true, layers: { prd: empty, fsd: empty, tdd: empty } };
+    const initializedBytes = bytes(root);
+    expect(await api.session.get()).toMatchObject({ ok: true, data: emptySummary });
+    expect(bytes(root)).toEqual(initializedBytes);
+
+    publicData(await api.version.create({ version }), "session version create");
+    await firstPrd(root);
+    publicData(await api.acceptance.set({ command: "node --test" }), "configure the detailed acceptance plan");
+    const initial = { ...emptySummary, active_version: version, phase: "prd-creating",
+      layers: { prd: { ...empty, working: 2 }, fsd: empty, tdd: empty } };
+    expect(await api.session.get()).toMatchObject({ ok: true, data: initial });
+    publicData(await api.prd.confirm(), "commit the PRD in the session fixture");
+    const before = bytes(root);
+    const summary = publicData(await api.session.get(), "committed session summary");
+    expect(summary).toMatchObject({ ...initial, phase: "prd-confirm", layers: { prd: { ...empty, committed: 2 }, fsd: empty, tdd: empty } });
+    expect(summary.text).toContain("PRD：working=0, staged=0, committed=2");
+    expect(summary.pending_origins ?? []).toEqual([]);
+    const detailed = publicData(await api.state.get({ version }), "detailed session state");
+    expect(detailed).toMatchObject({ version, phase: summary.phase, committed: [prd, prd + ":manage"],
+      counts: { working: 0, staged: 0, committed: 2, prd: 2, fsd: 0, tdd: 0 } });
+    expect(bytes(root)).toEqual(before);
+
+    // Only the detailed read consumes this deliberately corrupted plan.
+    const plan = path.join(root, "project-docs", ".meta", "acceptance", version, "plan.local.json");
+    expect(fs.existsSync(plan)).toBe(true);
+    fs.writeFileSync(plan, "{ invalid acceptance plan\n", "utf8");
+    const corrupt = bytes(root);
+    expect(await api.state.get({ version })).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+      error: expect.stringContaining("plan.local.json"), details: { effect: "none" } });
+    expect(publicData(await api.session.get(), "session over an unrelated detailed fault")).toEqual(summary);
+    expect(bytes(root)).toEqual(corrupt);
+
+    // The summary still reports corruption in a source on its own read path.
+    const baselineIndex = path.join(root, "project-docs", ".meta", "chunks-index.yaml");
+    expect(fs.existsSync(baselineIndex)).toBe(true);
+    fs.writeFileSync(baselineIndex, "chunks: [broken\n", "utf8");
+    const corruptSummarySource = bytes(root);
+    expect(await api.session.get()).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(corruptSummarySource);
   }, 120_000);
   it("exposes capability promises and real package metadata without claiming a migration", async () => {
     const root = await initialized(), before = bytes(root), result = await executeOperation(root, "governance.getPolicy", undefined);
@@ -499,6 +586,58 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
     assertSources((await fsdAnalyze()).evolution, 2, 3);
   }, 300_000);
 
+  it("starts a second public iteration from the complete merged PRD and preserves neighboring requirements and edges", async () => {
+    await verifyRealNormalLifecycle(async (root, client, prdRoot, requirement, sibling) => {
+      const nextVersion = "v1.1", targetFile = `prd/${prdRoot}.md`;
+      const baselinePath = path.join(root, "project-docs", "docs", targetFile);
+      const baseline = fs.readFileSync(baselinePath, "utf8");
+      const mergedSummary = publicData(await client.session.get(), "merged session summary");
+      expect(mergedSummary).toMatchObject({ active_version: null, phase: null, baseline_empty: false });
+      publicData(await client.version.create({ version: nextVersion }), "open a public iteration over the merged PRD");
+      const analyze = async () => publicDiscussion(publicData(await client.prd.create({ id: prdRoot,
+        evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: failureRequest },
+      }), "analyze the whole merged PRD"));
+      const siblingEdges = async () => {
+        const graph = publicData(await client.graph.query({ version: nextVersion, target: sibling, direction: "out", rels: ["derives"] }), "query the neighboring PRD requirement");
+        expect(graph).toMatchObject({ found: true, target: sibling, direction: "out" });
+        return graph.edges.map(({ src, dst, rel }) => ({ src, dst, rel }));
+      };
+      const originalEdges = await siblingEdges();
+      expect(originalEdges).toEqual([{ src: sibling, dst: "[FSD]-scope:value", rel: "derives" }]);
+      const before = bytes(root), first = await analyze();
+      expect(first.evolution).toMatchObject({ original_request: failureRequest, scope: { root_id: prdRoot, file: targetFile, layer: "prd" } });
+      const ids = [prdRoot, requirement, sibling];
+      const chunks = completePrd(first, targetFile, baseline, ids);
+      expect(bytes(root)).toEqual(before);
+      const selected = [...chunks].find(([, content]) => content.includes("## Exact value"));
+      expect(selected?.[0]).toBe(requirement);
+      if (selected === undefined) throw new Error("The completed PRD omitted the existing output requirement");
+
+      const apply = async (discussion: T.EvolutionDiscussionResult, decisions: T.Decision[]) => publicWritten(publicData(await client.prd.create({
+        id: prdRoot, contextToken: discussion.context_token,
+        evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: failureRequest, decisions, graph: emptyGraph() },
+      }), "apply the decision from the same complete discussion"));
+      const firstChange = selected[1] + "3. WHEN 生成文件失败 THEN 系统 SHALL 报告故障原因。\n";
+      const edit = (content: string): T.Decision => ({ id: selected[0], action: "modify", content, reason: "Complete the failure behavior on the original ID" });
+      expect(await apply(first, [edit(firstChange)])).toMatchObject({ chunks: [requirement], evolution: { decisions: [{ id: requirement, action: "modify" }] } });
+      const second = await analyze();
+      completePrd(second, targetFile, baseline.replace(selected[1], firstChange), ids);
+      const lastChange = firstChange.replace("报告故障原因", "报告故障原因并明确是否可以重试");
+      expect(await apply(second, [edit(lastChange)])).toMatchObject({ chunks: [requirement], evolution: { decisions: [{ id: requirement, action: "modify" }] } });
+      const expected = baseline.replace(selected[1], lastChange);
+      const current = await analyze();
+      completePrd(current, targetFile, expected, ids);
+      expect(await apply(current, [])).toMatchObject({ chunks: [], evolution: { decisions: [], staged_deletions: [], pending: current.evolution.pending } });
+      const final = await analyze();
+      completePrd(final, targetFile, expected, ids);
+      expect(final.evolution).toMatchObject({ relations: first.evolution.relations, bindings: first.evolution.bindings });
+      expect(await siblingEdges()).toEqual(originalEdges);
+      publicData(await client.prd.confirm(), "confirm the second PRD");
+      expect(fs.readFileSync(path.join(root, "project-docs", "versions", nextVersion, targetFile), "utf8")).toBe(expected);
+      expect(fs.readFileSync(baselinePath, "utf8")).toBe(baseline);
+    });
+  }, 300_000);
+
   it("projects original requirement and current chunks through real controlled analysis without writing", async () => {
     const root = await active(); await firstPrd(root); const before = bytes(root), result = await analyze(root);
     expect(result.evolution.original_request).toBe(request);
@@ -527,7 +666,9 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
 
 // Preserve the original real iteration: three design layers, two artifacts,
 // three independent TEST processes, final confirmation and merge.
-async function verifyRealNormalLifecycle(): Promise<void> {
+async function verifyRealNormalLifecycle(
+  afterMerge?: (root: string, client: T.CoreApi, prdRoot: string, requirement: string, sibling: string) => Promise<void>,
+): Promise<void> {
   const { spawnSync } = await import("node:child_process");
   const fixture = await stateConsumerFixture(), project = {
     cwd: fixture.root, docsRoot: path.join(fixture.root, "project-docs/docs"), metaRoot: path.join(fixture.root, "project-docs/.meta"),
@@ -595,8 +736,10 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     await write("prd", p, undefined, [
       { id: p, role: "root", content: spec(p, "Exact file product", "Produce one deterministic value file and verify its complete module behavior.") },
       { id: p + ":value", role: "responsibility", content: spec(p + ":value", "Exact value", "**用户故事:** 作为调用者，我希望获得固定内容的制品文件，以便独立核验完整交付。\n#### 验收标准\n1. WHEN 读取生成文件 THEN 系统 SHALL 返回精确 answer=42 加换行。\n2. WHEN 验证模块 THEN 系统 SHALL 独立执行单元、模块和测试质量判据。") },
+      { id: p + ":review", role: "responsibility", content: spec(p + ":review", "Independent review", "**用户故事:** 作为审阅者，我希望核验交付，以便独立确认文件的实际内容。\n#### 验收标准\n1. WHEN 核验制品 THEN 系统 SHALL 提供可比较的文件内容。") },
     ], emptyGraph()); await call("prd.confirm");
-    const fd = emptyGraph(); fd.add.push({ src: p, dst: f, rel: "derives" }, { src: p + ":value", dst: f + ":value", rel: "derives" });
+    const fd = emptyGraph(); fd.add.push({ src: p, dst: f, rel: "derives" }, { src: p + ":value", dst: f + ":value", rel: "derives" },
+      { src: p + ":review", dst: f + ":value", rel: "derives" });
     await write("fsd", f, p, [
       { id: f, role: "root", content: spec(f, "Value module", "Own one deterministic text artifact. No runtime function, service or external API is exported.", true) },
       { id: f + ":value", role: "responsibility", content: spec(f + ":value", "Value file", "Produce fixtures/value.txt with the exact UTF-8 bytes answer=42 followed by LF. No executable API or dependency is exported.", true) },
@@ -604,6 +747,13 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     ], fd);
     const review = await call("fsd.confirm", { reviewContext: true }) as unknown as T.InterfaceReviewContext;
     expect(review.targets).toEqual([]);
+    const beforeInspection = bytes(fixture.root);
+    const plainInspection = publicData(await client.version.inspect({ version }), "inspect the explicit version");
+    expect(plainInspection).toMatchObject({ version, phase: "fsd-creating" });
+    expect(plainInspection).not.toHaveProperty("review_context");
+    expect(publicData(await client.version.inspect({ version, includeReviewContext: true }), "inspect with interface review context"))
+      .toMatchObject({ version, phase: "fsd-creating", review_context: { targets: [] } });
+    expect(bytes(fixture.root)).toEqual(beforeInspection);
     const confirmedFsd = await call("fsd.confirm");
     expect(confirmedFsd).toMatchObject({ phase: "fsd-confirm", interface_review: { state: "valid", required_targets: [], valid_targets: [] } });
     const tddChunks = (id: string, body: string, criteria: string): Array<{ id: string; role: "root" | "test"; content: string }> => [
@@ -643,7 +793,12 @@ async function verifyRealNormalLifecycle(): Promise<void> {
       expect.objectContaining({ src: f + ":value", dst: value, rel: "details" }),
     ]));
     expect(await call("graph.query", { version, target: f + ":value", rels: [] })).toMatchObject({ found: true, edges: [] });
-    expect(await call("graph.query", { version, target: f + ":value", direction: "in", rels: ["derives"] })).toMatchObject({ direction: "in", edges: [expect.objectContaining({ src: p + ":value", dst: f + ":value", rel: "derives" })] });
+    const inbound = await call("graph.query", { version, target: f + ":value", direction: "in", rels: ["derives"] }) as unknown as T.DepsResult;
+    expect(inbound).toMatchObject({ direction: "in", edges: expect.arrayContaining([
+      expect.objectContaining({ src: p + ":value", dst: f + ":value", rel: "derives" }),
+      expect.objectContaining({ src: p + ":review", dst: f + ":value", rel: "derives" }),
+    ]) });
+    expect(inbound.edges).toHaveLength(2);
     expect(await call("graph.query", { version, target: f + ":value", direction: "out", rels: ["details"], includePendingOrigins: true })).toMatchObject({ direction: "out", edges: [expect.objectContaining({ dst: value, rel: "details" })], pending_origins: [], origin_edges: [] });
     const failureMarker = path.join(fixture.home, "fail-module-scope");
     const outputs: Record<string, string> = { [value]: "answer=42\n", [tests]: [
@@ -724,6 +879,7 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     expect(historical.phase).toBe("merged");
     expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(confirmationEvidence));
     expect(bytes(fixture.root)).toEqual(beforeHistoricalRead);
+    if (afterMerge !== undefined) await afterMerge(fixture.root, client, p, p + ":value", p + ":review");
   } finally {
     homeSpy.mockRestore(); syncBuiltinESMExports();
     for (const [key, value] of previousEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

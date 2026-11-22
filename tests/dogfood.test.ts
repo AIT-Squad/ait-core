@@ -1216,8 +1216,24 @@ function testCriteria(id){
   if(isRoot||isLeaf)return '1. Execute '+(isRoot?'quality_root':'quality_leaf')+' in an independent Node test process; assert the shared assertion helpers accept matching exports/error codes and reject a missing/extra export, a missing throw, or a wrong code.\n2. Execute '+(isRoot?'module_root and module_root_independent':'module_leaf and unit_greeting')+' as separate required runs against the real greeting implementation; assert '+(round===1?'Hello, Ada!':'Welcome, Ada!')+' and all three rejection boundaries.\n3. Execute the real oldGreeting compatibility checks; leaf unit_obsolete independently exercises its own one-file contract.\n4. A child module passing does not substitute for this module process; the root independent case repeats the public contract and verifies calls leave the real source bytes unchanged.';
   throw Error('Unknown TEST contract '+id);
 }
-function tdd(id,title,target){const owner=id.replace(/:TEST$/,'');return spec(id,title,id.endsWith(':TEST')?testCriteria(id):'The only output is '+target+'. '+(owner===greet?'Export greet(name: string): string with exact '+(round===1?'Hello, ':'Welcome, ')+'name! output. Require a nonblank name of at most 64 characters; reject invalid type, blank name, or excess length with USAGE_ERROR / NAME_REQUIRED / NAME_TOO_LONG.':owner===obsolete?'Export oldGreeting(name: string): string; successful Ada returns old Ada. Require a nonblank name of at most 64 characters; reject invalid type, blank name, or excess length with USAGE_ERROR / NAME_REQUIRED / NAME_TOO_LONG.':'Generate real named quality, module and contract test cases, using the shared export/error assertion helpers and exact per-run collection filters. No business success is stubbed.'));}
+function tdd(id,title,target){
+  if(id.endsWith(':TEST'))return spec(id,title,testCriteria(id));
+  const owner=id;
+  const body=spec(id,title,'The only output is '+target+'. '+(owner===greet?'Export greet(name: string): string with exact '+(round===1?'Hello, ':'Welcome, ')+'name! output. Require a nonblank name of at most 64 characters; reject invalid type, blank name, or excess length with USAGE_ERROR / NAME_REQUIRED / NAME_TOO_LONG.':owner===obsolete?'Export oldGreeting(name: string): string; successful Ada returns old Ada. Require a nonblank name of at most 64 characters; reject invalid type, blank name, or excess length with USAGE_ERROR / NAME_REQUIRED / NAME_TOO_LONG.':'Generate real named quality, module and contract test cases, using the shared export/error assertion helpers and exact per-run collection filters. No business success is stubbed.'));
+  // Compare the graph-owned target projection with the accepted chunk bytes.
+  const fence=String.fromCharCode(96).repeat(3),heading=body.indexOf('\n')+1;
+  return body.slice(0,heading)+'\n'+fence+'yaml\ntarget_file: '+JSON.stringify(target)+'\n'+fence+'\n\n'+body.slice(heading);
+}
 function requirement(id,title){return spec(id,title,'**用户故事:** 作为调用者，我希望获得可验证的问候与持续改进，以便在迭代中保留需求身份。\n#### 验收标准\n1. WHEN 输入名称 Ada THEN 系统 SHALL 返回约定问候并保留可诊断拒绝边界。');}
+function prdChunks(profile){
+  const contents=new Map([
+    [prd,spec(prd,'完整产品规划','明确一份PRD、持续演进、模块和逐文件测试目标。')],
+    [prd+':greeting',requirement(prd+':greeting',profile===1?'可验证问候':'保留原身份的问候改进')],
+    [prd+':obsolete',requirement(prd+':obsolete','继续提供原有问候能力')],
+  ]);
+  if(profile!==1)contents.set(prd+':suffix',requirement(prd+':suffix','新增但复用原模块的能力'));
+  return contents;
+}
 function fsd(id,title,api=''){const text=id.endsWith(':TEST')?testCriteria(id):'This module owns its declared exports and exact success/rejection contract; tests run in independent module and unit processes.';return spec(id,title,text,true)+api+'\n';}
 function moduleBinding(which,units,previous){const isRoot=which===root,owner=isRoot?rootTest:leafTest;return {test_chunk:which+':TEST',kind:'module',test_tdd_roots:previous?.test_tdd_roots??[owner],subjects:isRoot?[root+':engine']:[leaf+':greeting',leaf+':obsolete'],child_tests:isRoot?[leaf+':TEST']:[],unit_targets:units,runs:previous?.runs??(isRoot?[{id:'module_root',test_tdd_root:owner,scenario_chunk:owner+':TEST'},{id:'module_root_independent',test_tdd_root:owner,scenario_chunk:owner+':TEST'}]:[{id:'module_leaf',test_tdd_root:owner,scenario_chunk:owner+':TEST'}])};}
 function unitBinding(owner,testRoot,run){return {test_chunk:owner+':TEST',kind:'unit',subjects:[owner],test_tdd_roots:[testRoot],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:testRoot,scenario_chunk:null}]};}
@@ -1241,10 +1257,9 @@ function draft(context,actualGraph){
   const has=id=>originalById.has(id);
   const addEdge=(src,dst,rel)=>{if(!actual.edges.some(edge=>edge.src===src&&edge.dst===dst&&edge.rel===rel))delta.add.push({src,dst,rel});};
   if(c.scope.layer==='prd'){
-    put(prd,spec(prd,'完整产品规划','明确一份PRD、持续演进、模块和逐文件测试目标。'),null,'root');
-    put(prd+':greeting',requirement(prd+':greeting',round===1?'可验证问候':'保留原身份的问候改进'),prd,'responsibility');
-    put(prd+':obsolete',requirement(prd+':obsolete','继续提供原有问候能力'),prd,'responsibility');
-    if(round!==1)put(prd+':suffix',requirement(prd+':suffix','新增但复用原模块的能力'),prd,'responsibility');
+    for(const [id,content] of prdChunks(round)){
+      put(id,content,id===prd?null:prd,id===prd?'root':'responsibility');
+    }
   }else if(c.scope.layer==='fsd'){
     const isRoot=f===fileOf(root),r=isRoot?root:leaf;
     put(r,fsd(r,isRoot?'根模块':'问候子模块'),null,'root');
@@ -1261,12 +1276,17 @@ function draft(context,actualGraph){
     put(r+':TEST',fsd(r+':TEST','完整模块TEST'),r,'test');
   }else{
     const owner=c.scope.root_id;
-    put(owner,tdd(owner,'唯一制品设计',targets[owner]),null,'root');
-    put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',targets[owner]),owner,'test');
+    const expectedBinding={tdd_root:owner,target_file:targets[owner]};
+    assert.equal(typeof expectedBinding.target_file,'string','A planned TDD has one fixture artifact');
+    const bindings=actual.artifacts.filter(binding=>binding.tdd_root===owner||binding.target_file===expectedBinding.target_file);
+    assert.deepEqual(bindings,has(owner)?[expectedBinding]:[],'The actual graph preserves the unique TDD binding');
+    if(!has(owner))delta.artifacts.set.push(expectedBinding);
+    const binding=(has(owner)?bindings:delta.artifacts.set)[0];
+    put(owner,tdd(owner,'唯一制品设计',binding.target_file),null,'root');
+    put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',binding.target_file),owner,'test');
     const parent=owner===rootTest?root+':TEST':owner===leafTest?leaf+':TEST':owner===greet?leaf+':greeting':leaf+':obsolete';
     addEdge(parent,owner,'details');
     if(!has(owner)){
-      delta.artifacts.set.push({tdd_root:owner,target_file:targets[owner]});
       if(owner===rootTest||owner===leafTest){
         delta.tests.set.push(unitBinding(owner,owner,owner===rootTest?'quality_root':'quality_leaf'));
         delta.tests.set.push(moduleBinding(owner===rootTest?root:leaf,[]));
@@ -1276,7 +1296,8 @@ function draft(context,actualGraph){
         delta.tests.set.push(moduleBinding(leaf,[...new Set([...(before?.unit_targets??[]),owner+':TEST'])],before));
       }
     }else{
-      assert.ok(c.bindings.artifacts.some(binding=>binding.tdd_root===owner&&binding.target_file===targets[owner]),'Current TDD retains its actual one-file binding');
+      assert.deepEqual(c.bindings.artifacts.filter(item=>item.tdd_root===owner||item.target_file===binding.target_file),
+        [binding],'The discussion binds the same current TDD to its actual artifact');
     }
   }
   const decisions=[];
@@ -1289,7 +1310,10 @@ function draft(context,actualGraph){
       decisions.push({id,action:'add',reason:'确属缺少的新规划块',content,placement:{file:f,after_chunk:after}});
     }else{
       assert.deepEqual(previous,fact,'An existing identity and its containing file stay in place');
-      if(currentContent(c,id)!==content)decisions.push({id,action:'modify',reason:'更新确有变化的完整正文',before_hash:originalById.get(id),content});
+      if(currentContent(c,id)!==content){
+        const before=c.scope.layer==='prd'&&configuration.version!=='v0.4'?{}:{before_hash:originalById.get(id)};
+        decisions.push({id,action:'modify',reason:'更新确有变化的完整正文',content,...before});
+      }
     }
     after=id;
   }
@@ -1306,6 +1330,29 @@ function currentContent(context,id){
   }
   assert.equal(candidates.size,1,'Expected full exact current chunk bytes for '+id);
   return [...candidates][0];
+}
+function assertCurrentPrd(context,expected){
+  assert.deepEqual(context.scope,{root_id:prd,file:fileOf(prd),layer:'prd'});
+  const files=context.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===fileOf(prd));
+  if(expected.size===0){
+    assert.deepEqual(files,[]);
+    assert.deepEqual(context.required_decisions,[]);
+    return;
+  }
+  const documents=files.filter(item=>item.projection==='document');
+  assert.equal(documents.length,1,'Analyze exposes one complete current PRD');
+  const [document]=documents;
+  assert.equal(document.id,prd);
+  assert.equal(document.content,[...expected.values()].join(''),'Analyze delivers exact PRD bytes in their current order');
+  assert.equal(document.hash,createHash('sha256').update(document.content).digest('hex'));
+  const identities=[...expected].map(([id,content])=>({id,hash:createHash('sha256').update(content).digest('hex')}));
+  const ordered=entries=>[...entries].sort((a,b)=>a.id.localeCompare(b.id));
+  assert.deepEqual(ordered(document.covered_chunks.map(({id,hash,file})=>{
+    assert.equal(file,fileOf(prd));
+    return {id,hash};
+  })),ordered(identities));
+  assert.deepEqual(ordered(context.required_decisions.map(({id,before_hash})=>({id,hash:before_hash}))),ordered(identities));
+  return document.content;
 }
 function artifactFor(delivery){
   if(delivery.target_file==='src/greeting.mjs')return 'export function greet(name){if(typeof name!=="string")throw Object.assign(new TypeError("string required"),{code:"USAGE_ERROR"});if(name.trim()==="")throw Object.assign(Error("name required"),{code:"NAME_REQUIRED"});if(name.length>64)throw Object.assign(Error("name too long"),{code:"NAME_TOO_LONG"});return '+JSON.stringify(round===1?'Hello, ':'Welcome, ')+'+name+"!";}\n';
@@ -1379,21 +1426,31 @@ async function write(layer,task,userRequest){
   const context=await run(method,{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',...request}});
   assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,userRequest);
   assert.deepEqual(context.evolution.pending_origins??[],[],'Ordinary development cannot manufacture historical origins');
+  const source=context.evolution;
+  const expectedPrd=configuration.basedOn===null?new Map():prdChunks(configuration.basedOn==='v0.1'?1:2);
+  const currentPrd=layer==='prd'?assertCurrentPrd(source,expectedPrd):undefined;
   const proposal=await host.propose(context);
-  const apply=(value)=>call(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...request,...value}});
+  const apply=value=>call(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...request,...value}});
+  const actions=proposal.decisions.map(({id,action})=>({id,action}));
+  if(layer==='prd'&&round===1){
+    assert.deepEqual(actions,[...prdChunks(round).keys()].map(id=>({id,action:'add'})));
+  }
   if(layer==='prd'&&round>1){
-    const source=context.evolution;
-    assert.equal(currentContent(source,prd+':obsolete'),requirement(prd+':obsolete','继续提供原有问候能力'));
-    assert.deepEqual(proposal.decisions.map(({id,action})=>({id,action})),round===2?[{id:prd+':greeting',action:'modify'},{id:prd+':suffix',action:'add'}]:[]);
+    assert.deepEqual(actions,round===2?[{id:prd+':greeting',action:'modify'},{id:prd+':suffix',action:'add'}]:[]);
     if(configuration.version==='v0.2'){
       const before=await run('version.inspect',{version:context.version}),beforeGraph=graphFacts(good(await host.readGraph(context.version)));
-      const beforeHash=source.required_decisions.find(item=>item.id===prd+':obsolete').before_hash;
-      const old={id:prd+':obsolete',before_hash:beforeHash,reason:'Exercise a rejected ordinary change alongside real work'};
+      const id=prd+':obsolete',outside=leaf+':obsolete';
+      assert.equal(beforeGraph.facts.get(outside)?.layer,'fsd');
+      const old={id,before_hash:source.required_decisions.find(item=>item.id===id).before_hash,reason:'Exercise a rejected ordinary change alongside real work'};
+      const [modify,add]=proposal.decisions;
+      assert.equal(Object.hasOwn(modify,'before_hash'),false,'A real ordinary modify uses the source already bound to the discussion');
       for(const [changes,code] of [
         [{...proposal,decisions:[...proposal.decisions,{...old,action:'keep'}]},'USAGE_ERROR'],
         [{...proposal,decisions:[...proposal.decisions,{...old,action:'delete'}]},'USAGE_ERROR'],
-        [{...proposal,decisions:[...proposal.decisions,{...old,action:'modify',content:currentContent(source,old.id)}]},'SPEC_INVALID'],
-        [{...proposal,graph:{...proposal.graph,nodes:{...proposal.graph.nodes,remove:[old.id]}}},'USAGE_ERROR'],
+        [{...proposal,decisions:[...proposal.decisions,{...old,action:'modify',content:expectedPrd.get(id)}]},'SPEC_INVALID'],
+        [{...proposal,decisions:[...proposal.decisions,{...modify,id:outside}]},'SPEC_INVALID'],
+        [{...proposal,decisions:[{...modify,before_hash:'0'.repeat(64)},add]},'CONTEXT_TOKEN_STALE'],
+        [{...proposal,graph:{...proposal.graph,nodes:{...proposal.graph.nodes,remove:[id]}}},'USAGE_ERROR'],
       ]){
         const denied=await apply(changes);assert.equal(denied.ok,false,JSON.stringify(denied));assert.equal(denied.code,code,JSON.stringify(denied));
       }
@@ -1404,9 +1461,14 @@ async function write(layer,task,userRequest){
     }
   }
   const result=good(await apply(proposal));
-  const actions=proposal.decisions.map(({id,action})=>({id,action}));
+  assert.equal(result.mode,'written');
   assert.deepEqual(result.evolution.decisions,actions);
   assert.deepEqual(result.evolution.staged_deletions,[]);
+  if(layer==='prd'&&round===3){
+    assert.equal(canonicalFact(proposal.graph),canonicalFact(graph()));
+    const after=await run(method,{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',...request}});
+    assert.equal(assertCurrentPrd(after.evolution,expectedPrd),currentPrd,'Empty apply preserves the full current PRD bytes');
+  }
   decisionsSeen.push(...actions.map(item=>item.action));
   return result;
 }
@@ -1434,11 +1496,11 @@ async function reviewCurrentTestPending(layer,version,userRequest){
   return reviewed;
 }
 host.acceptance=async(required,version)=>{assert.ok(required.required_runs.length>0);return {command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:required.required_runs.map(item=>({id:item.id,testChunkId:item.test_chunk,command:runCommand(item),after:item.id==='module_root_independent'?required.required_runs.filter(run=>run.id!==item.id).map(run=>run.id):[],timeoutMs:20000}))}};};
-function collectRuns(required,failedId){
+function collectRuns(expectedRuns,failedId){
   const lines=fs.readFileSync(runLog,'utf8').split('\n');
   if(lines.at(-1)==='')lines.pop();
   const events=lines.map(line=>JSON.parse(line));
-  assert.equal(events.length,required.length*2,'Every graph-defined TEST must start and finish in each invocation');
+  assert.equal(events.length,expectedRuns.length*2,'Exactly the expected TEST commands must start and finish in this attempt');
   const started=[];
   for(let index=0;index<events.length;index+=2){
     const start=events[index],end=events[index+1];
@@ -1446,13 +1508,18 @@ function collectRuns(required,failedId){
     assert.deepEqual(end,{id:start.id,state:start.id===failedId?'failed':'passed'});
     started.push(start.id);
   }
-  assert.deepEqual(started.sort(),required.map(item=>item.id).sort());
+  assert.deepEqual(started.sort(),[...expectedRuns].sort());
 }
-function assertEvidence(required,evidence,seen,failedId){
+function assertEvidence(required,evidence,seen,retained,failedId){
   const entries=required.map(item=>{
     const record=evidence.filter(entry=>entry.run_id===item.id).at(-1);
     assert.ok(record,'Missing actual evidence for '+item.id);
     assert.equal(record.test_chunk,item.test_chunk);
+    const previous=retained.get(item.id);
+    if(previous!==undefined){
+      assert.deepEqual(record,previous,'Same-round retry retains original successful execution for '+item.id);
+      return record;
+    }
     const failed=item.id===failedId;
     assert.equal(record.status,failed?'failed':'passed');
     assert.equal(record.exit_code,failed?1:0);
@@ -1500,9 +1567,9 @@ if(configuration.revert){
       bundleDirectories.push(path.dirname(delivery.bundle_path));delivery={...delivery,content:bytes.toString('utf8')};
     }else assert.equal(delivery.target_state,fs.existsSync(target)?'loaded':'absent');
     if(id===rootTest){
-      const requirements=[requirement(prd+':greeting',round===1?'可验证问候':'保留原身份的问候改进'),requirement(prd+':obsolete','继续提供原有问候能力')];
-      if(round!==1)requirements.push(requirement(prd+':suffix','新增但复用原模块的能力'));
-      for(const complete of requirements)assert.ok(delivery.content.includes(complete.trim()),'Root delivery carries every actual requirement');
+      for(const [requirementId,content] of prdChunks(round)){
+        if(requirementId!==prd)assert.ok(delivery.content.includes(content.trim()),'Root delivery carries full requirement '+requirementId);
+      }
     }
     await host.generate(delivery);assert.deepEqual(fs.readFileSync(target),expected);
     const receipt=await run('generation.registerReceipt',{generationToken:delivery.generation_token});
@@ -1549,15 +1616,16 @@ if(configuration.revert){
   assert.deepEqual(required.map(item=>item.id).sort(),['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete']);
   const acceptance=await host.acceptance(inspection.acceptance,version),seen=new Set();
   await run('acceptance.set',acceptance);
-  async function checkAttempt(operation,failedId){
+  async function checkAttempt(operation,{failedId,retained=new Map()}={}){
     fs.writeFileSync(runLog,'');
     const result=await call(operation,operation==='version.confirm'?{version}:undefined);
-    collectRuns(required,failedId);
+    collectRuns(required.map(item=>item.id).filter(id=>!retained.has(id)),failedId);
     if(failedId!==undefined){
       assert.equal(result.ok,false,JSON.stringify(result));assert.equal(result.code,'ACCEPTANCE_FAILED');
       const observed=await run('version.inspect',{version});assert.notEqual(observed.confirmation.state,'valid');
-      assertEvidence(required,observed.acceptance.evidence,seen,failedId);
-      return;
+      assert.equal(observed.acceptance.complete,false);
+      assert.deepEqual(observed.acceptance.uncovered_runs,[failedId]);
+      return assertEvidence(required,observed.acceptance.evidence,seen,retained,failedId);
     }
     const data=good(result),outcome=operation==='version.confirm'?data.acceptance:data;
     if(operation==='version.confirm')assert.equal(data.passed,true);
@@ -1565,25 +1633,36 @@ if(configuration.revert){
       {ran:true,passed:true,exitCode:0,complete:true});
     assert.deepEqual(outcome.layered.uncovered_runs,[]);
     assert.equal(outcome.layered.evidence.length,required.length);
-    return assertEvidence(required,outcome.layered.evidence,seen);
+    return assertEvidence(required,outcome.layered.evidence,seen,retained);
   }
-  await checkAttempt('acceptance.run');
+  if(round===1)await checkAttempt('acceptance.run');
   let finalEvidence=await checkAttempt('version.confirm');
   if(round===1){
     await checkAttempt('version.confirm');
+    const failedId='module_root_independent';
+    let failedAttempt;
     fs.writeFileSync(failRoot,'exercise a real root test failure');
-    try{await checkAttempt('version.confirm','module_root_independent');}
+    try{failedAttempt=await checkAttempt('version.confirm',{failedId});}
     finally{fs.unlinkSync(failRoot);}
+    const failedEvidence=failedAttempt.find(record=>record.run_id===failedId);
+    assert.ok(failedEvidence);
+    const retained=new Map(failedAttempt.filter(record=>record.status==='passed').map(record=>[record.run_id,record]));
+    assert.equal(retained.size,required.length-1);
     const previousEvents=fs.readFileSync(runLog);
     const blocked=await call('version.merge',{version});
     assert.equal(blocked.ok,false,JSON.stringify(blocked));assert.equal(blocked.code,'CONFIRMATION_REQUIRED');
     assert.deepEqual(fs.readFileSync(runLog),previousEvents);
-    finalEvidence=await checkAttempt('version.confirm');
+    finalEvidence=await checkAttempt('version.confirm',{retained});
+    const retried=await run('version.inspect',{version});
+    assert.equal(retried.confirmation.state,'valid');
+    assert.deepEqual(retried.acceptance.evidence.find(record=>record.evidence_id===failedEvidence.evidence_id),failedEvidence);
   }
   const finalEvents=fs.readFileSync(runLog);
   const merged=await run('version.merge',{version});assert.equal(merged.version,version);assert.equal(merged.git,'committed');assert.equal(merged.tag_created,true);
   assert.deepEqual(fs.readFileSync(runLog),finalEvents,'Merge consumes the final attempt without executing TEST');
   const historical=await run('version.inspect',{version});assert.equal(historical.confirmation.state,'not_applicable');
+  assert.equal(historical.acceptance.complete,true);
+  assert.equal(historical.acceptance.evidence.length,required.length);
   for(const record of finalEvidence)assert.deepEqual(historical.acceptance.evidence.find(item=>item.evidence_id===record.evidence_id),record);
   console.log(JSON.stringify({ok:true,data:{mode,version,merged:true,requiredRuns:required.length,decisions:decisionsSeen,generated,reused,basedOn:opened.based_on,profile:policy.capabilities.spec_evolution,bundleDirectories}}));
 }
@@ -1671,7 +1750,9 @@ describe("module_root_dogfood_tests", () => {
 		for (const [index, cwd] of [project, path.join(project, "project-docs")].entries()) {
 			const git = await runNode("git", ["rev-parse", "HEAD"], cwd); expect(git.status).toBe(0); expect(git.stdout.trim()).toBe(headsA[index]);
 		}
-		await installedCycle(upgraded, project, mode, "v0.4", 2, control, "v0.1");
+		const resumed = await installedCycle(upgraded, project, mode, "v0.4", 2, control, "v0.1");
+		expect(resumed).toMatchObject({ merged: true, basedOn: "v0.1", requiredRuns: 7 });
+		expect(new Set(resumed.decisions as string[])).toEqual(new Set(["modify", "add"]));
 		expect(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"))).toEqual(beforeSource[0]);
 		expect(fs.readFileSync(path.join(PROJECT_ROOT, "package-lock.json"))).toEqual(beforeSource[1]);
 		expect(await originalGitFacts()).toEqual(beforeOriginalGit);

@@ -6,6 +6,7 @@
  */
 
 import { posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { fingerprint } from "../foundation/hash.js";
 import type * as Protocol from "../protocol/types.js";
@@ -15,8 +16,9 @@ import {
   SpecsSnapshotSchema,
   SpecsValidationInputSchema,
 } from "../doc-model/schemas.js";
-import type { Specs } from "../doc-model/schemas.js";
+import type { IndexedView, Specs } from "../doc-model/schemas.js";
 import {
+  createChunkReader,
   parseSpecDocument,
   readChunk,
 } from "../doc-model/chunk-parser.js";
@@ -605,7 +607,7 @@ export function normalizeTargetFile(
 ): string {
   const path = value.replace(/\\/g, "/");
   const normalized = posix.normalize(path);
-  if (path.startsWith("/") || /^[a-z]:/i.test(path) ||
+  if (path.includes("\0") || path.startsWith("/") || /^[a-z]:/i.test(path) ||
     /^[a-z]:/i.test(normalized) || normalized === "." ||
     normalized === ".." || normalized.startsWith("../")) {
     throw Object.assign(new Error(`target_file 必须是项目内文件的相对路径：${value}`), {
@@ -710,6 +712,7 @@ const REL_COMMENT_RE = /<!--\s*@(ref|extract)\b[\s\S]*?-->/g;
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const REL_DECL_KEY_RE = /^(?:depends_on|derives)\s*:/m;
 const ALL_REL_DECL_KEY_RE = /^(?:derives|decomposes|details|depends_on)\s*:/m;
+const TARGET_DECLARATION_RE = /^ {0,3}(?:target_file|"target_file"|'target_file')\s*:/m;
 
 /** 同长反引号才闭合；未闭合 span 不遮蔽正文，也不跨过段落或围栏边界。 */
 function maskInlineCodeSpans(content: string): string {
@@ -852,10 +855,11 @@ interface IssueInput {
 }
 
 interface SpecIndexes {
-  chunks: Map<Protocol.ChunkId, Specs.Chunk>;
+  chunks: Map<Protocol.ChunkId, Specs.NodeFact>;
   documents: Map<Protocol.SpecFile, Specs.DocumentSnapshot>;
-  chunksByFile: Map<Protocol.SpecFile, Specs.Chunk[]>;
-  rootsByFile: Map<Protocol.SpecFile, Specs.Chunk>;
+  documentFiles: ReadonlySet<Protocol.SpecFile>;
+  chunksByFile: Map<Protocol.SpecFile, Specs.NodeFact[]>;
+  rootsByFile: Map<Protocol.SpecFile, Specs.NodeFact>;
   outgoing: Map<Protocol.ChunkId, Specs.Edge[]>;
   incoming: Map<Protocol.ChunkId, Specs.Edge[]>;
   structuralOutgoing: Map<Protocol.ChunkId, Set<Protocol.ChunkId>>;
@@ -1028,7 +1032,7 @@ function fileLayer(file: string): Protocol.Layer | null {
   return null;
 }
 
-function expectedSpecFile(root: Specs.Chunk): Protocol.SpecFile {
+function expectedSpecFile(root: Specs.NodeFact): Protocol.SpecFile {
   return `${root.layer}/${root.id}.md`;
 }
 
@@ -1143,14 +1147,17 @@ function appendFailureAsIssues(
   }));
 }
 
+type ValidationGraph = Omit<Specs.Snapshot, "chunks"> & { chunks: readonly Specs.NodeFact[] };
+
 function buildSpecIndexes(
-  snapshot: Specs.Snapshot,
+  snapshot: Pick<ValidationGraph, "chunks" | "documents" | "edges">,
   issues: Protocol.Issue[],
+  documentFiles?: ReadonlySet<Protocol.SpecFile>,
 ): SpecIndexes {
-  const chunks = new Map<Protocol.ChunkId, Specs.Chunk>();
+  const chunks = new Map<Protocol.ChunkId, Specs.NodeFact>();
   const documents = new Map<Protocol.SpecFile, Specs.DocumentSnapshot>();
-  const chunksByFile = new Map<Protocol.SpecFile, Specs.Chunk[]>();
-  const rootsByFile = new Map<Protocol.SpecFile, Specs.Chunk>();
+  const chunksByFile = new Map<Protocol.SpecFile, Specs.NodeFact[]>();
+  const rootsByFile = new Map<Protocol.SpecFile, Specs.NodeFact>();
   const outgoing = new Map<Protocol.ChunkId, Specs.Edge[]>();
   const incoming = new Map<Protocol.ChunkId, Specs.Edge[]>();
   const structuralOutgoing = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
@@ -1257,6 +1264,7 @@ function buildSpecIndexes(
   return {
     chunks,
     documents,
+    documentFiles: documentFiles ?? new Set(documents.keys()),
     chunksByFile,
     rootsByFile,
     outgoing,
@@ -1271,6 +1279,7 @@ function validateDocumentProjection(
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
 ): void {
+  const fullChunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
   for (const [file, document] of indexes.documents) {
     if (!sameVersionRef(document.version, snapshot.version)) {
       issues.push(makeIssue({
@@ -1311,7 +1320,8 @@ function validateDocumentProjection(
       }));
     }
     const recorded = indexes.chunksByFile.get(file) ?? [];
-    for (const chunk of recorded) {
+    for (const node of recorded) {
+      const chunk = fullChunks.get(node.id)!;
       const actualChunk = projected.get(chunk.id);
       if (actualChunk === undefined) {
         issues.push(makeIssue({
@@ -1357,7 +1367,7 @@ function validateDocumentProjection(
     }
   }
 
-  for (const chunk of indexes.chunks.values()) {
+  for (const chunk of snapshot.chunks) {
     if (chunk.source.file !== chunk.file || chunk.source.chunk !== chunk.id ||
       !sameVersionRef(chunk.source.version, snapshot.version) || !SHA256_RE.test(chunk.source.sha256)) {
       issues.push(makeIssue({
@@ -1382,12 +1392,12 @@ function validateDocumentProjection(
 }
 
 function validateStoredContentRelations(
-  snapshot: Specs.Snapshot,
-  indexes: SpecIndexes,
+  profile: Specs.Snapshot["profile"],
+  chunks: Iterable<Specs.Chunk>,
   issues: Protocol.Issue[],
 ): void {
-  if (snapshot.profile !== "spec-evolution/1") return;
-  for (const chunk of indexes.chunks.values()) {
+  if (profile !== "spec-evolution/1") return;
+  for (const chunk of chunks) {
     for (const violation of scanContentRelationsWithPolicy(chunk.content, chunk.layer, false, true)) {
       issues.push(makeIssue({
         code: violation.code,
@@ -1466,7 +1476,7 @@ function validateNewProfileNames(
 }
 
 interface EdgeValidationFacts {
-  prdRoots: Specs.Chunk[];
+  prdRoots: Specs.NodeFact[];
   rootFsdFile: Protocol.SpecFile | null;
   detailSourceFiles: Map<Protocol.SpecFile, Set<Protocol.SpecFile>>;
   testArtifactFiles: Set<Protocol.SpecFile>;
@@ -1474,13 +1484,14 @@ interface EdgeValidationFacts {
 }
 
 function validateEdgesAndReachability(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
 ): EdgeValidationFacts {
   const derivesTargetFiles = new Set<Protocol.SpecFile>();
   const detailSourceFiles = new Map<Protocol.SpecFile, Set<Protocol.SpecFile>>();
   const testArtifactFiles = new Set<Protocol.SpecFile>();
+  const implementationFiles = new Set<Protocol.SpecFile>();
   const dependencyEdges = new Set<string>();
   const dependencyPairs: Array<readonly [string, string]> = [];
 
@@ -1505,7 +1516,7 @@ function validateEdgesAndReachability(
       continue;
     }
 
-    let structuralTarget: Specs.Chunk | undefined;
+    let structuralTarget: Specs.NodeFact | undefined;
     if (edge.rel === "derives") {
       if (src.layer !== "prd" || dst.layer !== "fsd" || src.role === "test" || dst.role === "test") {
         issues.push(makeIssue({
@@ -1543,6 +1554,7 @@ function validateEdgesAndReachability(
       }
       addMapSet(detailSourceFiles, dst.file, src.file);
       if (src.role === "test") testArtifactFiles.add(dst.file);
+      else implementationFiles.add(dst.file);
       structuralTarget = indexes.rootsByFile.get(dst.file);
     } else {
       if (src.layer !== "fsd" || dst.layer !== "fsd" ||
@@ -1568,7 +1580,7 @@ function validateEdgesAndReachability(
   }
 
   const prdRoots = [...indexes.rootsByFile.values()].filter((root) => root.layer === "prd");
-  const prdDocuments = [...indexes.documents.keys()].filter((file) => fileLayer(file) === "prd");
+  const prdDocuments = [...indexes.documentFiles].filter((file) => fileLayer(file) === "prd");
   if ((snapshot.chunks.length > 0 || snapshot.profile === "spec-evolution/1") &&
     (prdRoots.length !== 1 || prdDocuments.length !== 1)) {
     issues.push(makeIssue({
@@ -1617,6 +1629,8 @@ function validateEdgesAndReachability(
     }
   }
 
+  for (const file of implementationFiles) testArtifactFiles.delete(file);
+
   const structuralPairs: Array<readonly [string, string]> = [];
   for (const [src, destinations] of indexes.structuralOutgoing) {
     for (const dst of destinations) structuralPairs.push([src, dst]);
@@ -1663,7 +1677,7 @@ interface ArtifactFacts {
 }
 
 function validateArtifactBindings(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
 ): ArtifactFacts {
@@ -1699,7 +1713,7 @@ function validateArtifactBindings(
       }));
     }
     if (fileLayer(binding.tdd) !== "tdd" || !binding.tdd.endsWith(".md") ||
-      !indexes.documents.has(binding.tdd)) {
+      !indexes.documentFiles.has(binding.tdd)) {
       issues.push(makeIssue({
         code: "ARTIFACT_BINDING_INVALID",
         message: `Artifact binding tdd must be an existing canonical TDD SpecFile: ${binding.tdd}.`,
@@ -1765,24 +1779,21 @@ function validateArtifactBindings(
   return { byTdd, byOwner, normalizedTargetByTdd };
 }
 
-interface InterfaceFacts {
-  byChunk: Map<Protocol.ChunkId, Specs.InterfaceText>;
-  exportsByBoundary: Map<Protocol.ChunkId, Map<string, Specs.Snapshot["interfaceExports"][number]>>;
-}
-
 function validateInterfaces(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   indexes: SpecIndexes,
   facts: EdgeValidationFacts,
   issues: Protocol.Issue[],
   severity: Protocol.Issue["severity"],
-): InterfaceFacts {
+  readInterface: (id: Protocol.ChunkId) => Protocol.Result<Specs.InterfaceText> | undefined,
+): void {
   const byChunk = new Map<Protocol.ChunkId, Specs.InterfaceText>();
   const exportsByBoundary = new Map<Protocol.ChunkId, Map<string, Specs.Snapshot["interfaceExports"][number]>>();
 
   for (const chunk of indexes.chunks.values()) {
     if (chunk.layer !== "fsd") continue;
-    const result = readChunk({ snapshot, chunk: chunk.id, projection: "public-interface" });
+    const result = readInterface(chunk.id);
+    if (result === undefined) continue;
     if (!result.ok) {
       appendFailureAsIssues(result, issues, {
         code: "INTERFACE_MISSING",
@@ -1808,7 +1819,7 @@ function validateInterfaces(
   for (const edge of snapshot.edges) {
     if (edge.rel !== "depends_on") continue;
     const provider = byChunk.get(edge.dst);
-    if (provider === undefined || provider.state !== "present" || provider.content.trim().length === 0) {
+    if (provider !== undefined && (provider.state !== "present" || provider.content.trim().length === 0)) {
       issues.push(makeIssue({
         code: "INTERFACE_MISSING",
         message: `Dependency provider ${edge.dst} must expose a non-empty public interface.`,
@@ -1850,7 +1861,7 @@ function validateInterfaces(
       continue;
     }
     const text = byChunk.get(exported.boundary);
-    if (text === undefined || text.state !== "present" || !containsSymbol(text.content, exported.symbol)) {
+    if (text !== undefined && (text.state !== "present" || !containsSymbol(text.content, exported.symbol))) {
       issues.push(makeIssue({
         code: "INTERFACE_INVALID",
         message: `Exported symbol ${exported.symbol} is not present in ${exported.boundary}'s real public interface.`,
@@ -1858,7 +1869,7 @@ function validateInterfaces(
         file: boundary.file,
         chunk: boundary.id,
       }));
-    } else {
+    } else if (text !== undefined) {
       const contract = fingerprint({ bytes: Buffer.from(text.content, "utf8"), mode: "raw" });
       if (!contract.ok || contract.data.sha256 !== exported.contractSha256) {
         issues.push(makeIssue({
@@ -1919,7 +1930,8 @@ function validateInterfaces(
     const providerInterface = byChunk.get(use.boundaryProvider);
     const exported = exportsByBoundary.get(use.boundaryProvider);
     for (const symbol of symbols) {
-      const inText = providerInterface?.state === "present" && containsSymbol(providerInterface.content, symbol);
+      if (providerInterface === undefined) continue;
+      const inText = providerInterface.state === "present" && containsSymbol(providerInterface.content, symbol);
       if (!inText && !exported?.has(symbol)) {
         issues.push(makeIssue({
           code: "DEPENDENCY_INVALID",
@@ -1933,7 +1945,6 @@ function validateInterfaces(
     }
   }
 
-  return { byChunk, exportsByBoundary };
 }
 
 interface RequiredExitResolution {
@@ -1954,7 +1965,7 @@ interface ContinuationFacts {
 /** Current and original source are separate semantic domains. Never merge a
  * slice's old edges, TEST subjects, or same-named roots into current indexes. */
 function validateContinuation(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   validation: Specs.ValidationInput,
   current: SpecIndexes,
   issues: Protocol.Issue[],
@@ -2010,17 +2021,19 @@ function validateContinuation(
     };
     const indexes = buildSpecIndexes(source, sourceIssues);
     validateDocumentProjection(source, indexes, sourceIssues);
-    validateStoredContentRelations(source, indexes, sourceIssues);
+    validateStoredContentRelations(source.profile, source.chunks, sourceIssues);
     validateNewProfileNames(indexes, sourceIssues, "block");
     const edges = validateEdgesAndReachability(source, indexes, sourceIssues);
     const artifacts = validateArtifactBindings(source, indexes, sourceIssues);
-    validateInterfaces(source, indexes, edges, sourceIssues, "block");
+    validateInterfaces(source, indexes, edges, sourceIssues, "block", (id) =>
+      readChunk({ snapshot: source, chunk: id, projection: "public-interface" }));
     // The original file may have been legitimately awaiting lower construction.
     // Only that construction completeness is pending; raw sources, real graph,
     // existing TEST records and API contracts must remain strictly valid.
     const sourceValidation: Specs.ValidationInput = { ...validation, stage: "prd", required: [], pendingAllowed: true };
     validateDownwardStructure(indexes, edges, sourceValidation, new Set(), sourceIssues, true, "block");
-    validateTestCoverage(source, indexes, edges, artifacts, sourceValidation, new Set(), sourceIssues, true, "block");
+    validateTestCoverage(source, indexes, edges, artifacts, sourceValidation, new Set(), sourceIssues, true, "block",
+      new Map(source.chunks.map((chunk) => [chunk.id, chunk])));
     const blockers = sourceIssues.filter((issue) => issue.severity === "block");
     for (const issue of blockers) issues.push({ ...issue,
       message: `Original continuation source ${slice.id}: ${issue.message}`,
@@ -2071,7 +2084,7 @@ function validateContinuation(
       || !slice.roots.includes(origin.root) || slice.obligations.length !== 0) reject("does not select its exact original quarantine file/root/version.");
     if (originFiles.has(origin.file)) reject("another current origin already selects this complete file.");
     originFiles.add(origin.file);
-    if (current.documents.has(origin.file) || fileChunks.some((chunk) => current.chunks.has(chunk.id))) reject("its original file or identities are also present in the current domain.");
+    if (current.documentFiles.has(origin.file) || fileChunks.some((chunk) => current.chunks.has(chunk.id))) reject("its original file or identities are also present in the current domain.");
     const triggerKey = `${origin.trigger.baseRevision}\u0000${origin.trigger.changesSha256}\u0000${origin.trigger.layer}`;
     const previousSlice = triggerSlices.get(triggerKey);
     if (previousSlice !== undefined && previousSlice !== slice.id) reject("one trigger batch must reference one shared immutable slice.");
@@ -2130,7 +2143,7 @@ function validatePendingOrigins(
 }
 
 function resolveRetiringRequired(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   id: Protocol.ChunkId,
 ): RequiredExitResolution {
   const slices = snapshot.retiring.filter((slice) => slice.roots.includes(id));
@@ -2166,7 +2179,7 @@ function resolveRetiringRequired(
 }
 
 function resolveMigrationRequired(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   indexes: SpecIndexes,
   id: Protocol.ChunkId,
 ): RequiredExitResolution {
@@ -2229,7 +2242,7 @@ function resolveMigrationRequired(
 }
 
 function buildRequiredScope(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   validation: Specs.ValidationInput,
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
@@ -2315,7 +2328,7 @@ function outgoingEdges(
 function targetTestChunk(
   indexes: SpecIndexes,
   file: Protocol.SpecFile,
-): Specs.Chunk | undefined {
+): Specs.NodeFact | undefined {
   return (indexes.chunksByFile.get(file) ?? []).find((chunk) => chunk.role === "test");
 }
 
@@ -2410,7 +2423,7 @@ function validateDownwardStructure(
 }
 
 function validateTestCoverage(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   indexes: SpecIndexes,
   edgeFacts: EdgeValidationFacts,
   artifactFacts: ArtifactFacts,
@@ -2419,6 +2432,7 @@ function validateTestCoverage(
   issues: Protocol.Issue[],
   strictNewProfile: boolean,
   newRuleSeverity: Protocol.Issue["severity"],
+  contentChunks: ReadonlyMap<Protocol.ChunkId, Specs.Chunk>,
 ): void {
   const coverageByTest = new Map<Protocol.ChunkId, Specs.TestCoverage[]>();
   const globalRunIds = new Map<string, Protocol.ChunkId>();
@@ -2437,7 +2451,8 @@ function validateTestCoverage(
       }));
     }
     for (const test of tests) {
-      if (!hasTestAssertions(test.content)) {
+      const content = contentChunks.get(test.id)?.content;
+      if (content !== undefined && !hasTestAssertions(content)) {
         issues.push(makeIssue({
           code: "TEST_INVALID",
           message: `TEST chunk ${test.id} has no non-empty, verifiable acceptance content.`,
@@ -2494,7 +2509,7 @@ function validateTestCoverage(
       }
     }
     for (const tdd of coverage.testTdds) {
-      if (fileLayer(tdd) !== "tdd" || !indexes.documents.has(tdd)) {
+      if (fileLayer(tdd) !== "tdd" || !indexes.documentFiles.has(tdd)) {
         issues.push(makeIssue({
           code: "TEST_COVERAGE_INVALID",
           message: `Coverage ${coverage.test} references non-canonical or missing test TDD ${tdd}.`,
@@ -2530,7 +2545,7 @@ function validateTestCoverage(
         globalRunIds.set(run.id, coverage.test);
       }
       if (!coverage.testTdds.includes(run.testTdd) ||
-        (run.scenario !== null && !indexes.chunks.has(run.scenario))) {
+        (run.scenario !== null && indexes.chunks.get(run.scenario)?.file !== run.testTdd)) {
         issues.push(makeIssue({
           code: "TEST_COVERAGE_INVALID",
           message: `Required run ${run.id} is not bound to this coverage's real test TDD or scenario.`,
@@ -2561,7 +2576,7 @@ function validateTestCoverage(
       }
       for (const edge of outgoingEdges(indexes, test.id, "details")) {
         const target = indexes.chunks.get(edge.dst);
-        if (target) testTddFiles.add(target.file);
+        if (target && edgeFacts.testArtifactFiles.has(target.file)) testTddFiles.add(target.file);
       }
       const expectedChildTests = new Set(
         [...childFiles].map((file) => targetTestChunk(indexes, file)?.id).filter((id): id is string => id !== undefined),
@@ -2634,7 +2649,7 @@ function validateTestCoverage(
 }
 
 function validateCompleteness(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   indexes: SpecIndexes,
   edgeFacts: EdgeValidationFacts,
   artifactFacts: ArtifactFacts,
@@ -2682,7 +2697,7 @@ function validateCompleteness(
 }
 
 function validatePolicy(
-  snapshot: Specs.Snapshot,
+  snapshot: ValidationGraph,
   validation: Specs.ValidationInput,
   issues: Protocol.Issue[],
 ): void {
@@ -2719,24 +2734,68 @@ function mergeFailureIssues(
   return result;
 }
 
-/**
- * Validate an immutable spec-evolution snapshot without file-system access.
- * Runtime schemas own representation safety, the parser owns Markdown/source
- * projections, and schemas.ts owns semantic/report hashing. This function only
- * applies graph, ownership, TEST, interface, dependency, naming, and stage
- * semantics over bounded indexes and traversals.
- */
-export function validateSpec(input: {
-  snapshot: Specs.Snapshot;
-  validation: Specs.ValidationInput;
-}): Protocol.Result<Protocol.CheckReport> {
-  const parsed = readSpecInput(input);
-  if (!parsed.ok) return parsed;
-  const { snapshot, validation } = parsed.data;
-  const issues: Protocol.Issue[] = [];
+function validateTargetDeclarations(
+  indexes: SpecIndexes,
+  artifactFacts: ArtifactFacts,
+  contentChunks: Iterable<Specs.Chunk>,
+  issues: Protocol.Issue[],
+): void {
+  for (const chunk of contentChunks) {
+    if (chunk.layer !== "tdd" || indexes.rootsByFile.get(chunk.file)?.id !== chunk.id) continue;
+    const target = artifactFacts.normalizedTargetByTdd.get(chunk.file);
+    let fence: { delimiter: string; yaml: boolean; lines: string[] } | undefined;
+    let declared = false;
+    const invalidDeclaration = () => issues.push(makeIssue({
+      code: "ARTIFACT_BINDING_INVALID", message: "target_file must agree with the file's unique graph-owned target.",
+      file: chunk.file, chunk: chunk.id, field: "target_file",
+    }));
+    for (const line of chunk.content.split(/\r\n|\r|\n/)) {
+      const marker = FENCE_RE.exec(line);
+      if (fence === undefined) {
+        if (marker !== null && (marker[1]![0] !== "`" || !marker[2]!.includes("`"))) {
+          fence = { delimiter: marker[1]!, yaml: marker[2]!.trim().toLowerCase() === "yaml", lines: [] };
+        }
+        continue;
+      }
+      if (marker === null || marker[1]![0] !== fence.delimiter[0] ||
+        marker[1]!.length < fence.delimiter.length || marker[2]!.trim() !== "") {
+        if (fence.yaml) fence.lines.push(line);
+        continue;
+      }
+      const yaml = fence.yaml ? fence.lines.join("\n") : null;
+      fence = undefined;
+      if (yaml === null || !TARGET_DECLARATION_RE.test(yaml)) continue;
+      try {
+        const record: unknown = parseYaml(yaml, { logLevel: "silent" });
+        const value = record !== null && typeof record === "object" && !Array.isArray(record) && "target_file" in record
+          ? record.target_file : undefined;
+        if (!declared && typeof value === "string" && value.trim() !== "" && target !== undefined &&
+          normalizeTargetFile(value) === target) {
+          declared = true;
+          continue;
+        }
+      } catch {
+        // Report an invalid YAML declaration or path with its specification identity.
+      }
+      invalidDeclaration();
+      declared = true;
+    }
+    if (fence?.yaml && TARGET_DECLARATION_RE.test(fence.lines.join("\n"))) invalidDeclaration();
+  }
+}
+
+type ReadInterface = (id: Protocol.ChunkId) => Protocol.Result<Specs.InterfaceText> | undefined;
+
+function validateGraph(
+  snapshot: ValidationGraph,
+  validation: Specs.ValidationInput,
+  indexes: SpecIndexes,
+  contentChunks: ReadonlyMap<Protocol.ChunkId, Specs.Chunk>,
+  readInterface: ReadInterface,
+  issues: Protocol.Issue[],
+): void {
   const strictNewProfile = snapshot.profile === "spec-evolution/1";
   const newRuleSeverity: Protocol.Issue["severity"] = strictNewProfile ? "block" : "warning";
-
   validatePolicy(snapshot, validation, issues);
   if (validation.stage === "codegen" && validation.required.length === 0) {
     issues.push(makeIssue({
@@ -2752,49 +2811,27 @@ export function validateSpec(input: {
     }));
   }
 
-  const indexes = buildSpecIndexes(snapshot, issues);
-  validateDocumentProjection(snapshot, indexes, issues);
-  validateStoredContentRelations(snapshot, indexes, issues);
+  validateStoredContentRelations(snapshot.profile, contentChunks.values(), issues);
   validateNewProfileNames(indexes, issues, newRuleSeverity);
   const edgeFacts = validateEdgesAndReachability(snapshot, indexes, issues);
   const continuation = validateContinuation(snapshot, validation, indexes, issues);
   const requiredScope = buildRequiredScope(snapshot, validation, indexes, issues, continuation);
   validatePendingOrigins(continuation, validation, issues);
   const artifactFacts = validateArtifactBindings(snapshot, indexes, issues);
-  validateInterfaces(snapshot, indexes, edgeFacts, issues, newRuleSeverity);
-  validateDownwardStructure(
-    indexes,
-    edgeFacts,
-    validation,
-    requiredScope,
-    issues,
-    strictNewProfile,
-    newRuleSeverity,
-  );
-  validateTestCoverage(
-    snapshot,
-    indexes,
-    edgeFacts,
-    artifactFacts,
-    validation,
-    requiredScope,
-    issues,
-    strictNewProfile,
-    newRuleSeverity,
-  );
-  validateCompleteness(
-    snapshot,
-    indexes,
-    edgeFacts,
-    artifactFacts,
-    validation,
-    requiredScope,
-    issues,
-    strictNewProfile,
-  );
+  if (strictNewProfile) validateTargetDeclarations(indexes, artifactFacts, contentChunks.values(), issues);
+  validateInterfaces(snapshot, indexes, edgeFacts, issues, newRuleSeverity, readInterface);
+  validateDownwardStructure(indexes, edgeFacts, validation, requiredScope, issues, strictNewProfile, newRuleSeverity);
+  validateTestCoverage(snapshot, indexes, edgeFacts, artifactFacts, validation, requiredScope, issues,
+    strictNewProfile, newRuleSeverity, contentChunks);
+  validateCompleteness(snapshot, indexes, edgeFacts, artifactFacts, validation, requiredScope, issues, strictNewProfile);
+}
 
-  const { revision: _recordedRevision, ...semanticSnapshot } = snapshot;
-  const candidate = hashSnapshot(semanticSnapshot);
+function finishReport(
+  revision: Specs.SemanticRevision,
+  candidate: Protocol.Result<Specs.SemanticRevision>,
+  validation: Specs.ValidationInput,
+  issues: Protocol.Issue[],
+): Protocol.Result<Protocol.CheckReport> {
   if (!candidate.ok) {
     return specFailure(
       candidate.code,
@@ -2802,10 +2839,10 @@ export function validateSpec(input: {
       mergeFailureIssues(issues, candidate),
     );
   }
-  if (snapshot.revision !== candidate.data) {
+  if (revision !== candidate.data) {
     issues.push(makeIssue({
       code: "SNAPSHOT_REVISION_MISMATCH",
-      message: `Snapshot revision ${snapshot.revision} does not match candidate semantic revision ${candidate.data}.`,
+      message: `Snapshot revision ${revision} does not match candidate semantic revision ${candidate.data}.`,
       field: "snapshot.revision",
     }));
   }
@@ -2835,4 +2872,162 @@ export function validateSpec(input: {
       fingerprint: reportHash.data,
     },
   };
+}
+
+function readIndexedContent(view: IndexedView): Protocol.Result<Map<Protocol.ChunkId, Specs.Chunk>> {
+  const nodes = new Map(view.graph.nodes.map((node) => [node.id, node]));
+  const entries = new Map(view.index.chunks.map((entry) => [entry.id, entry]));
+  const content = new Map<Protocol.ChunkId, Specs.Chunk>();
+
+  for (const document of view.documents) {
+    // The managed source already carries accepted chunk digests. Verify the
+    // selected document's original bytes and Markdown boundaries without
+    // hashing those chunks again.
+    const parsed = parseSpecDocument({
+      file: document.file,
+      version: document.version,
+      content: document.content,
+      selection: { before: document, changedIds: [], expectedIds: document.chunks.map((range) => range.id) },
+    });
+    if (!parsed.ok) return parsed;
+    const actual = parsed.data.document;
+    if (actual.sha256 !== document.sha256 || actual.headerEndByte !== document.headerEndByte ||
+      !sameChunkRanges(actual.chunks, document.chunks)) {
+      return specFailure("SOURCE_INVALID", `Document ${document.file} differs from its indexed source.`, [makeIssue({
+        code: "SOURCE_INVALID", message: "Document bytes and recorded ranges do not match.", file: document.file,
+      })]);
+    }
+    for (const chunk of parsed.data.chunks) {
+      const entry = entries.get(chunk.id)!;
+      if (chunk.title !== entry.title || chunk.summary !== entry.summary || chunk.startLine !== entry.startLine) {
+        return specFailure("SOURCE_INVALID", `Indexed metadata does not match chunk ${chunk.id}.`, [makeIssue({
+          code: "SOURCE_INVALID", message: "Title, summary or line does not match the selected source.",
+          file: document.file, chunk: chunk.id, line: chunk.startLine,
+        })]);
+      }
+      content.set(chunk.id, { ...nodes.get(chunk.id)!, ...chunk, file: document.file });
+    }
+  }
+  return { ok: true, data: content };
+}
+
+/** Read the same real Markdown heading from a verified selected chunk. */
+function readIndexedInterface(chunk: Specs.Chunk): Protocol.Result<Specs.InterfaceText> {
+  let fence: string | undefined;
+  let start: number | undefined;
+  let end: number | undefined;
+  let lineIndex = -1;
+  for (const line of chunk.content.matchAll(/[^\r\n]*(?:\r\n|\r|\n|$)/g)) {
+    lineIndex += 1;
+    const text = line[0].replace(/[\r\n]+$/, "");
+    if (fence !== undefined) {
+      const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(text)?.[1];
+      if (closing !== undefined && closing[0] === fence[0] && closing.length >= fence.length) fence = undefined;
+      continue;
+    }
+    const opening = FENCE_RE.exec(text);
+    if (opening !== null && (opening[1]![0] !== "`" || !opening[2]!.includes("`"))) {
+      fence = opening[1]!;
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/.exec(text);
+    if (heading === null) continue;
+    if (start !== undefined && end === undefined && heading[1]!.length <= 3) end = line.index;
+    if (heading[1] !== "###" || (heading[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim() !== "对外接口") continue;
+    if (start !== undefined) {
+      const message = `Chunk ${chunk.id} contains more than one public-interface heading.`;
+      return specFailure("SPEC_INVALID", message, [makeIssue({
+        code: "PUBLIC_INTERFACE_DUPLICATE", message, file: chunk.file, chunk: chunk.id,
+        field: "public-interface", line: chunk.startLine + lineIndex,
+      })]);
+    }
+    start = line.index + line[0].length;
+  }
+  if (start === undefined) return { ok: true, data: { state: "missing", source: chunk.source } };
+  const content = chunk.content.slice(start, end);
+  return { ok: true, data: content.trim() === ""
+    ? { state: "empty", source: chunk.source, heading: "对外接口", content: "" }
+    : { state: "present", source: chunk.source, heading: "对外接口", content } };
+}
+
+function validateIndexedSpec(input: {
+  view: IndexedView;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Protocol.CheckReport> {
+  if (Object.keys(input).length !== 2 || !Object.hasOwn(input, "validation")) {
+    return specFailure("USAGE_ERROR", "validateSpec input requires only view and validation.");
+  }
+  const validation = SpecsValidationInputSchema.safeParse(input.validation);
+  if (!validation.success) {
+    return specFailure("USAGE_ERROR", "validateSpec validation input is invalid.",
+      zodFailureIssues("validation", validation.error));
+  }
+  const view = input.view;
+  // The shared schema verifies the indexed graph, source bindings and selected
+  // document presence as part of computing this semantic projection.
+  const candidate = hashSnapshot(view);
+  if (!candidate.ok) return candidate;
+  if (!isDeepStrictEqual(view.policy, validation.data.policy) ||
+    view.profileState.view !== view.policy.profile) {
+    return specFailure("STALE_INPUT", "Validation policy does not match the indexed view.", [makeIssue({
+      code: "STALE_INPUT", message: "Use the policy captured with the current indexed view.", field: "validation.policy",
+    })]);
+  }
+  const content = readIndexedContent(view);
+  if (!content.ok) return content;
+  const snapshot: ValidationGraph = {
+    project: view.project,
+    version: view.version,
+    revision: view.revision,
+    profile: view.policy.profile,
+    chunks: view.graph.nodes,
+    documents: view.documents,
+    edges: view.graph.edges,
+    artifacts: view.graph.artifacts,
+    testCoverage: view.graph.testCoverage,
+    interfaceExports: view.graph.interfaceExports,
+    dependencyUses: view.graph.dependencyUses,
+    ...view.business,
+  };
+  const issues: Protocol.Issue[] = [];
+  const indexes = buildSpecIndexes(snapshot, issues, new Set(view.index.documents.map(({ file }) => file)));
+  validateGraph(snapshot, validation.data, indexes, content.data, (id) => {
+    const chunk = content.data.get(id);
+    return chunk === undefined ? undefined : readIndexedInterface(chunk);
+  }, issues);
+  return finishReport(view.revision, candidate, validation.data, issues);
+}
+
+/** Validate a complete inspection snapshot or the managed candidate and scope. */
+export function validateSpec(input: {
+  snapshot: Specs.Snapshot;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Protocol.CheckReport>;
+export function validateSpec(input: {
+  view: IndexedView;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Protocol.CheckReport>;
+export function validateSpec(input: {
+  snapshot: Specs.Snapshot;
+  validation: Specs.ValidationInput;
+} | {
+  view: IndexedView;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Protocol.CheckReport> {
+  if (input !== null && typeof input === "object" && "view" in input) {
+    return Object.hasOwn(input, "view") ? validateIndexedSpec(input)
+      : specFailure("USAGE_ERROR", "validateSpec input requires its own view property.");
+  }
+  const parsed = readSpecInput(input);
+  if (!parsed.ok) return parsed;
+  const { snapshot, validation } = parsed.data;
+  const issues: Protocol.Issue[] = [];
+  const indexes = buildSpecIndexes(snapshot, issues);
+  validateDocumentProjection(snapshot, indexes, issues);
+  const reader = createChunkReader({ snapshot });
+  if (!reader.ok) return reader;
+  validateGraph(snapshot, validation, indexes, new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk])),
+    (id) => reader.data.read(id, "public-interface"), issues);
+  const { revision, ...semantic } = snapshot;
+  return finishReport(revision, hashSnapshot(semantic), validation, issues);
 }

@@ -566,7 +566,7 @@ export type DocLayer = "prd" | "fsd" | "tdd";
 
 export type Decision = { id: string; reason: string } & (
   | { action: "add"; content: string; placement: Placement }
-  | { action: "modify"; before_hash: string; content: string; placement?: Placement }
+  | { action: "modify"; before_hash?: string; content: string; placement?: Placement }
 );
 
 export interface EdgeInput {

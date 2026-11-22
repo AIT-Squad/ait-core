@@ -1,7 +1,9 @@
 import { fingerprint } from "../foundation/hash.js";
 import { normalizePath } from "../foundation/io.js";
+import { decodeRecord } from "../foundation/yaml.js";
 import { parseSpecDocument, readChunk } from "../doc-model/chunk-parser.js";
 import {
+  SpecsChangeBatchSchema,
   SpecsChangeSetSchema,
   SpecsConfirmationSchema,
   SpecsMutationSnapshotSchema,
@@ -12,13 +14,19 @@ import {
   hashChangeBatch,
   hashEvidence,
   hashHistory,
+  hashIndexedRevisions,
   hashMutation,
+  hashReport,
   hashSnapshot,
+  materializeIndexedSpecStorage,
   materializeSpecStorage,
 } from "../doc-model/schemas.js";
-import type { Specs } from "../doc-model/schemas.js";
+import type { Graph, Index, IndexedBusiness, IndexedProposal, IndexedView, Specs } from "../doc-model/schemas.js";
 import { normalizeTargetFile, validateSpec } from "../new-model/validator.js";
 import type * as Protocol from "../protocol/types.js";
+import type * as Foundation from "../foundation/types.js";
+
+export type { Graph, Index, IndexedBusiness, IndexedProposal, IndexedView, Scope } from "../doc-model/schemas.js";
 
 type AnyRecord = Record<string, unknown>;
 type RuntimeSchema<T> = {
@@ -1492,10 +1500,16 @@ function interfaceContractHash(
   snapshot: Specs.Snapshot,
   boundary: Protocol.ChunkId,
 ): Protocol.Result<Protocol.Sha256> {
-  const projection = readChunk({ snapshot, chunk: boundary, projection: "public-interface" });
+  return hashInterfaceProjection(readChunk({ snapshot, chunk: boundary, projection: "public-interface" }), boundary);
+}
+
+function hashInterfaceProjection(
+  projection: Protocol.Result<Specs.InterfaceText>,
+  boundary: Protocol.ChunkId,
+): Protocol.Result<Protocol.Sha256> {
   if (!projection.ok) return projection;
-  if (projection.data.state === "missing") {
-    return failure("INTERFACE_MISSING", `Interface boundary ${boundary} has no real public-interface section.`, {
+  if (projection.data.state !== "present") {
+    return failure("INTERFACE_MISSING", `Interface boundary ${boundary} has no non-empty public-interface section.`, {
       chunk: boundary,
       field: "changes.graph.interfaceExports.set",
     });
@@ -1510,7 +1524,7 @@ function interfaceContractHash(
 function applyInterfaceExports(
   before: readonly Specs.Snapshot["interfaceExports"][number][],
   delta: Specs.GraphDelta,
-  snapshot: Specs.Snapshot,
+  contractHash: (boundary: Protocol.ChunkId) => Protocol.Result<Protocol.Sha256 | null>,
   touched: Set<Protocol.ChunkId>,
 ): Protocol.Result<Specs.Snapshot["interfaceExports"]> {
   const existing = uniqueMap(before, exportKey, "before.semantic.interfaceExports");
@@ -1535,9 +1549,9 @@ function applyInterfaceExports(
     touched.add(item.boundary);
   }
   for (const [key, item] of set.data) {
-    const contract = interfaceContractHash(snapshot, item.boundary);
+    const contract = contractHash(item.boundary);
     if (!contract.ok) return contract;
-    existing.data.set(key, { ...item, contractSha256: contract.data });
+    if (contract.data !== null) existing.data.set(key, { ...item, contractSha256: contract.data });
     touched.add(item.boundary);
     touched.add(item.definition);
     touched.add(item.implementation);
@@ -1623,7 +1637,7 @@ function applyGraph(
     artifacts.data,
     coverage.data,
   );
-  const exports = applyInterfaceExports(before.interfaceExports, delta, preliminary, touched);
+  const exports = applyInterfaceExports(before.interfaceExports, delta, (id) => interfaceContractHash(preliminary, id), touched);
   if (!exports.ok) return exports;
   const uses = applyDependencyUses(before.dependencyUses, delta, touched);
   if (!uses.ok) return uses;
@@ -1651,7 +1665,7 @@ export interface MigrationArtifactSelection {
 
 /** Pure identity checks; a matching path/hash is never original-source authority. */
 function migrationArtifactPath(
-  snapshot: Specs.Snapshot,
+  snapshot: Pick<Specs.Snapshot, "project">,
   value: Protocol.ProjectPath,
   field: string,
 ): Protocol.Result<string> {
@@ -1662,7 +1676,7 @@ function migrationArtifactPath(
 }
 
 function migrationArtifactPathMap<T>(
-  snapshot: Specs.Snapshot,
+  snapshot: Pick<Specs.Snapshot, "project">,
   values: readonly T[],
   pathOf: (value: T) => Protocol.ProjectPath,
   field: string,
@@ -1682,7 +1696,11 @@ function migrationArtifactPathMap<T>(
   return success(rows);
 }
 
-function migrationArtifactSelection(snapshot: Specs.Snapshot): Protocol.Result<MigrationArtifactSelection> {
+type MigrationGraphFacts = Pick<Specs.Snapshot, "project" | "migration" | "retiring" | "artifacts">;
+type MigrationNode = Specs.NodeFact & Partial<Pick<Specs.Chunk, "content" | "source">>;
+type MigrationStorageFact = Pick<Specs.StorageEntry, "path" | "key"> & Foundation.Before;
+
+function migrationArtifactSelection(snapshot: MigrationGraphFacts): Protocol.Result<MigrationArtifactSelection> {
   const migration = snapshot.migration;
   if (migration === undefined) return success({ requiredPaths: [], optionalPaths: [] });
   const sources = migrationArtifactPathMap(snapshot, migration.artifacts, (row) => row.path, "snapshot.migration.artifacts");
@@ -1793,7 +1811,7 @@ export function readMigrationArtifactSelection(input: {
 }
 
 function migrationArtifactClosure(
-  snapshot: Specs.Snapshot,
+  snapshot: MigrationGraphFacts & { chunks: readonly Specs.NodeFact[]; edges: readonly Specs.Edge[]; documents: readonly { file: Protocol.SpecFile }[] },
   evidence: "design" | "verified",
 ): Protocol.Result<null> {
   const selection = migrationArtifactSelection(snapshot);
@@ -1900,10 +1918,10 @@ export function checkMigrationArtifactClosure(input: {
 }
 
 function applyMigration(
-  before: Specs.MutationSnapshot,
+  before: { semantic: MigrationGraphFacts & { version: Protocol.VersionRef; chunks: readonly Specs.NodeFact[] }; storage: { entries: readonly MigrationStorageFact[] } },
   changes: Specs.ChangeSet,
   decisions: readonly DecisionMatch[],
-  finalChunks: readonly Specs.Chunk[],
+  finalChunks: readonly MigrationNode[],
   finalArtifacts: readonly Specs.ArtifactBinding[],
   validation: Specs.ValidationInput,
   purpose: "current" | "history" | "restore",
@@ -2054,7 +2072,7 @@ function applyMigration(
         });
       }
       const target = finalById.get(sourceId);
-      if (target === undefined || target.content !== source.content || target.source.sha256 !== source.source.sha256) {
+      if (target === undefined || target.content !== source.content || target.source?.sha256 !== source.source.sha256) {
         return failure("MIGRATION_INCOMPLETE", `Retained source ${sourceId} must exist with identical raw content.`, {
           chunk: sourceId,
           field: "changes.migration.chunks.target_ids",
@@ -2871,7 +2889,7 @@ function verifyContinuationHistory(snapshot: Specs.MutationSnapshot): Protocol.R
   return success(null);
 }
 
-function verifyContinuationOwnership(snapshot: Specs.Snapshot): Protocol.Result<null> {
+function verifyContinuationOwnership(snapshot: Pick<Specs.Snapshot, "artifacts" | "retiring" | "continuation">): Protocol.Result<null> {
   const targets = new Map<string, string>();
   const reserve = (target: string, owner: string): Protocol.Result<null> => {
     let normalized: string;
@@ -2909,7 +2927,10 @@ function verifyContinuationOwnership(snapshot: Specs.Snapshot): Protocol.Result<
   return success(null);
 }
 
-function structuralReachability(snapshot: Specs.Snapshot, excludedFiles = new Set<string>()): Protocol.Result<Set<string>> {
+function structuralReachability(
+  snapshot: { chunks: readonly Specs.NodeFact[]; edges: readonly Specs.Edge[] },
+  excludedFiles = new Set<string>(),
+): Protocol.Result<Set<string>> {
   const chunks = new Map(snapshot.chunks.filter((chunk) => !excludedFiles.has(chunk.file)).map((chunk) => [chunk.id, chunk]));
   const roots = [...chunks.values()].filter((chunk) => chunk.layer === "prd" && chunk.role === "root");
   if (roots.length !== 1) return failure("SPEC_INVALID", "Continuation requires exactly one current PRD root.", { field: "snapshot.chunks" });
@@ -3467,11 +3488,24 @@ function applyOriginSelection(
   return success({ ...candidate, continuation: { protocol: "spec-continuation/1", origins: origins.sort((a, b) => compareText(a.id, b.id)), resolutions: resolutions.sort((a, b) => compareText(a.originId, b.originId)) } });
 }
 
+type ContinuityFacts = Pick<Specs.Snapshot, "artifacts" | "testCoverage"> & {
+  chunks: readonly Specs.NodeFact[];
+};
+
+function artifactRebindingFailure(binding: Specs.ArtifactBinding): Protocol.Result<never> {
+  return failure("MUTATION_CONFLICT", `Current artifact ${binding.target} must retain its TDD owner.`, {
+    file: binding.tdd,
+    chunk: binding.owner,
+    field: "changes.graph.artifactBindings",
+  });
+}
+
 function requireCurrentSpecContinuity(
-  before: Specs.Snapshot,
-  candidate: Specs.Snapshot,
+  before: ContinuityFacts,
+  candidate: ContinuityFacts,
+  artifactRebindings?: ReadonlyMap<Protocol.ChunkId, IndexedArtifactRebinding>,
 ): Protocol.Result<null> {
-  const chunks = chunkById(candidate);
+  const chunks = new Map(candidate.chunks.map((chunk) => [chunk.id, chunk]));
   for (const old of before.chunks) {
     const next = chunks.get(old.id);
     if (next === undefined || next.file !== old.file || next.layer !== old.layer || next.role !== old.role) {
@@ -3485,12 +3519,8 @@ function requireCurrentSpecContinuity(
 
   const artifacts = new Map(candidate.artifacts.map((binding) => [binding.owner, binding]));
   for (const binding of before.artifacts) {
-    if (!deepEqual(binding, artifacts.get(binding.owner))) {
-      return failure("MUTATION_CONFLICT", `Current artifact ${binding.target} must retain its TDD owner.`, {
-        file: binding.tdd,
-        chunk: binding.owner,
-        field: "changes.graph.artifactBindings",
-      });
+    if (!deepEqual(binding, artifacts.get(binding.owner)) && artifactRebindings?.has(binding.owner) !== true) {
+      return artifactRebindingFailure(binding);
     }
   }
 
@@ -3659,6 +3689,7 @@ function applySemanticChanges(
     profile: before.semantic.profile,
     project: before.semantic.project,
     version: before.semantic.version,
+    ...(before.semantic.projection === undefined ? {} : { projection: before.semantic.projection }),
     chunks: current.chunks,
     edges: current.edges,
     documents: current.documents,
@@ -3673,14 +3704,14 @@ function applySemanticChanges(
     ...(current.continuation === undefined ? {} : { continuation: current.continuation }),
   };
   if (withoutRevision.continuation !== undefined && !restoring) {
-    const ownership = verifyContinuationOwnership({ ...withoutRevision, revision: ZERO_SHA256 });
+    const ownership = verifyContinuationOwnership(withoutRevision);
     if (!ownership.ok) return ownership;
   }
-  const selectedArtifacts = migrationArtifactSelection({ ...withoutRevision, revision: ZERO_SHA256 });
+  const selectedArtifacts = migrationArtifactSelection(withoutRevision);
   if (!selectedArtifacts.ok) return selectedArtifacts;
   if (!validation.pendingAllowed && (changes.migration !== undefined || withoutRevision.migration?.artifacts.some((source) => source.owner === null)) &&
       (validation.stage === "tdd" || validation.stage === "codegen" || validation.stage === "final")) {
-    const closed = migrationArtifactClosure({ ...withoutRevision, revision: ZERO_SHA256 }, "design");
+    const closed = migrationArtifactClosure(withoutRevision, "design");
     if (!closed.ok) return closed;
   }
   const revision = hashSnapshot(withoutRevision);
@@ -3797,13 +3828,659 @@ function completeProposal(input: {
   });
 }
 
+type IndexedChunk = Index["chunks"][number];
+type ContentDecision = Extract<Specs.Decision, { action: "add" | "modify" }>;
+
+function isIndexedView(value: unknown): value is IndexedView {
+  return value !== null && typeof value === "object" && Object.hasOwn(value, "projection");
+}
+
+function indexView(view: IndexedView): {
+  chunks: Map<Protocol.ChunkId, IndexedChunk>;
+  nodes: Map<Protocol.ChunkId, Specs.NodeFact>;
+  documents: Map<Protocol.SpecFile, Specs.DocumentSnapshot>;
+  digests: Map<Protocol.SpecFile, Index["documents"][number]>;
+} {
+  return {
+    chunks: new Map(view.index.chunks.map((chunk) => [chunk.id, chunk])),
+    nodes: new Map(view.graph.nodes.map((node) => [node.id, node])),
+    documents: new Map(view.documents.map((document) => [document.file, document])),
+    digests: new Map(view.index.documents.map((document) => [document.file, document])),
+  };
+}
+
+type IndexedFacts = ReturnType<typeof indexView>;
+
+function indexedChunkContent(document: Specs.DocumentSnapshot, range: Specs.ChunkRange): string {
+  return Buffer.from(document.content, "utf8").subarray(range.startByte, range.endByte).toString("utf8");
+}
+
+/** Project a selected FSD chunk whose exact range was supplied by the indexed reader. */
+function projectIndexedInterface(content: string, source: Protocol.Source, startLine: number): Protocol.Result<Specs.InterfaceText> {
+  let fence: string | undefined;
+  let start: number | undefined;
+  let end: number | undefined;
+  let line = startLine - 1;
+  for (const match of content.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+    line += 1;
+    const text = match[0].replace(/\r?\n$/, "");
+    if (fence !== undefined) {
+      const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(text)?.[1];
+      if (closing !== undefined && closing[0] === fence[0] && closing.length >= fence.length) fence = undefined;
+      continue;
+    }
+    const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(text);
+    if (opening !== null && (opening[1]![0] !== "`" || !opening[2]!.includes("`"))) {
+      fence = opening[1]!;
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/.exec(text);
+    if (heading === null) continue;
+    if (start !== undefined && end === undefined && heading[1]!.length <= 3) end = match.index;
+    if (heading[1] !== "###" || (heading[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim() !== "对外接口") continue;
+    if (start !== undefined) {
+      return failure("SPEC_INVALID", `Chunk ${source.chunk} contains duplicate public-interface headings.`, {
+        file: source.file, chunk: source.chunk, field: "public-interface", line,
+      });
+    }
+    start = match.index + match[0].length;
+  }
+  if (start === undefined) return success({ state: "missing", source });
+  const body = content.slice(start, end);
+  return success(body.trim() === ""
+    ? { state: "empty", source, heading: "对外接口", content: "" }
+    : { state: "present", source, heading: "对外接口", content: body });
+}
+
+/** A declaration is read only from its own top-level YAML fence. */
+function targetDeclaration(content: string, file: Protocol.SpecFile, chunk: Protocol.ChunkId): Protocol.Result<string | null> {
+  const lines = content.split(/\r?\n/);
+  let fence: { marker: string; width: number; start: number; yaml: boolean } | undefined;
+  let target: string | null = null;
+  const invalid = () => failure<string | null>("SPEC_INVALID", "Invalid or repeated target_file declaration.", { file, chunk, field: "target_file" });
+  for (const [line, value] of lines.entries()) {
+    if (fence === undefined) {
+      const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(value);
+      if (opening !== null && !(opening[1]![0] === "`" && opening[2]!.includes("`"))) {
+        fence = { marker: opening[1]![0]!, width: opening[1]!.length, start: line, yaml: opening[2]!.trim().toLowerCase() === "yaml" };
+      }
+      continue;
+    }
+    const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(value)?.[1];
+    if (closing === undefined || closing[0] !== fence.marker || closing.length < fence.width) continue;
+    if (fence.yaml) {
+      const body = lines.slice(fence.start + 1, line).join("\n");
+      const decoded = decodeRecord({ format: "yaml", bytes: Buffer.from(body, "utf8") });
+      if (decoded.ok) {
+        const record = decoded.data.value;
+        if (record !== null && typeof record === "object" && !Array.isArray(record) && Object.hasOwn(record, "target_file")) {
+          const declaration = record.target_file;
+          if (target !== null || typeof declaration !== "string" || declaration.trim() === "") return invalid();
+          target = declaration;
+        }
+      } else if (/^ {0,3}(?:target_file|"target_file"|'target_file')\s*:/m.test(body)) return invalid();
+    }
+    fence = undefined;
+  }
+  if (fence?.yaml && /^ {0,3}(?:target_file|"target_file"|'target_file')\s*:/m.test(lines.slice(fence.start + 1).join("\n"))) return invalid();
+  return success(target);
+}
+
+function projectIndexedTarget(input: {
+  project: Protocol.ProjectContext;
+  node: Specs.NodeFact;
+  content: string;
+  artifacts: readonly Specs.ArtifactBinding[];
+}): Protocol.Result<string> {
+  const { project, node, content, artifacts } = input;
+  if (node.layer !== "tdd" || node.role !== "root") return success(content);
+  const declaration = targetDeclaration(content, node.file, node.id);
+  if (!declaration.ok) return declaration;
+  const bindings = artifacts.filter((binding) => binding.tdd === node.file || binding.owner === node.id);
+  if (bindings.length === 0 && declaration.data === null) return success(content);
+  const binding = bindings[0];
+  if (bindings.length !== 1 || binding?.owner !== node.id || binding.tdd !== node.file) {
+    return failure(bindings.length === 0 ? "SOURCE_MISSING" : "TARGET_NOT_UNIQUE", "TDD root requires one graph-owned target.", {
+      file: node.file, chunk: node.id, field: "graph.artifacts",
+    });
+  }
+  const normalizedBinding = normalizePath({ scope: { root: project.cwd }, path: binding.target });
+  if (!normalizedBinding.ok || normalizedBinding.data.relative !== binding.target) {
+    return failure("INVALID_PATH", `Artifact target ${binding.target} is not canonical.`, { file: node.file, chunk: node.id });
+  }
+  if (declaration.data !== null) {
+    const normalized = normalizePath({ scope: { root: project.cwd }, path: declaration.data });
+    if (!normalized.ok || normalized.data.identity !== normalizedBinding.data.identity) {
+      return failure("MUTATION_CONFLICT", `TDD target_file disagrees with graph target ${binding.target}.`, {
+        file: node.file, chunk: node.id, field: "target_file",
+      });
+    }
+    return success(content);
+  }
+  const firstLine = content.indexOf("\n") + 1;
+  if (firstLine === 0) return failure("SOURCE_INVALID", "The TDD root must begin with its ID on a complete line.", { file: node.file, chunk: node.id });
+  const newline = content[firstLine - 2] === "\r" ? "\r\n" : "\n";
+  const fenced = ["", "```yaml", "target_file: " + JSON.stringify(binding.target), "```", "", ""].join(newline);
+  return success(content.slice(0, firstLine) + fenced + content.slice(firstLine));
+}
+
+function prepareIndexedEdits(
+  before: IndexedView,
+  facts: IndexedFacts,
+  changes: Specs.ChangeSet,
+  artifacts: Specs.ArtifactBinding[],
+): Protocol.Result<{ nodes: Specs.NodeFact[]; edits: Map<Protocol.SpecFile, ContentDecision[]>; changes: Specs.ChangeSet }> {
+  const removed = changes.graph.nodes.remove[0];
+  if (removed !== undefined) {
+    return failure("MUTATION_CONFLICT", `Current proposals cannot remove chunk ${removed}.`, {
+      chunk: removed, field: "changes.graph.nodes.remove",
+    });
+  }
+  const decisions = uniqueMap(changes.decisions, (decision) => decision.id, "changes.decisions");
+  if (!decisions.ok) return decisions;
+  const nodeSet = uniqueMap(changes.graph.nodes.set, (node) => node.id, "changes.graph.nodes.set");
+  if (!nodeSet.ok) return nodeSet;
+  const nodes = new Map(facts.nodes);
+  for (const [id, node] of nodeSet.data) {
+    const decision = decisions.data.get(id);
+    if (decision?.action !== "add" && decision?.action !== "modify") {
+      return failure("MUTATION_CONFLICT", `Node set ${id} is not backed by an active add or modify decision.`, {
+        chunk: id, field: "changes.graph.nodes.set",
+      });
+    }
+    if (deepEqual(nodes.get(id), node)) {
+      return failure("MUTATION_CONFLICT", `Unchanged node fact ${id} must not be recreated.`, {
+        chunk: id, field: "changes.graph.nodes.set",
+      });
+    }
+    nodes.set(id, node);
+  }
+  const edits = new Map<Protocol.SpecFile, ContentDecision[]>();
+  const projected: ContentDecision[] = [];
+  const bytesByFile = new Map<Protocol.SpecFile, Buffer>();
+  for (const decision of changes.decisions) {
+    const { id } = decision;
+    if (decision.action !== "add" && decision.action !== "modify") {
+      return failure("MUTATION_CONFLICT", "Current proposals accept only add and modify decisions.", { chunk: id, field: "changes.decisions.action" });
+    }
+    const old = facts.chunks.get(id);
+    const file = decision.placement?.file ?? old?.file;
+    const node = nodes.get(id);
+    if (file === undefined) return failure("SOURCE_MISSING", `Modified chunk ${id} is not active.`, { chunk: id });
+    if (node?.file !== file || (decision.action === "add" && old !== undefined) ||
+        (decision.action === "modify" && old !== undefined && old.file !== file)) {
+      return failure("MUTATION_CONFLICT", `Decision for ${id} and its retained node or placement disagree.`, { file, chunk: id, field: "changes.decisions" });
+    }
+    const document = facts.documents.get(file);
+    if (document === undefined && facts.digests.has(file)) {
+      return failure("SOURCE_MISSING", `The selected document for ${id} was not supplied.`, { file, chunk: id, field: "before.documents" });
+    }
+    if (decision.action === "modify") {
+      if (old === undefined || document === undefined) return failure("SOURCE_MISSING", `Modified chunk ${id} is not active.`, { file, chunk: id });
+      if (decision.before.file !== file || decision.before.documentSha256 !== document.sha256 || !deepEqual(decision.before.range, old.range)) {
+        return failure("STALE_INPUT", `Decision source for ${id} no longer matches its indexed range.`, { file, chunk: id, field: "changes.decisions.before" });
+      }
+    }
+    const projection = projectIndexedTarget({ project: before.project, node, content: decision.content, artifacts });
+    if (!projection.ok) return projection;
+    if (!projection.data.endsWith("\n") || /[\uD800-\uDFFF]/u.test(projection.data)) {
+      return failure("SOURCE_INVALID", `Decision content for ${id} must be lossless UTF-8 and end with a newline.`, { file, chunk: id, field: "changes.decisions.content" });
+    }
+    if (old !== undefined && document !== undefined) {
+      let bytes = bytesByFile.get(file);
+      if (bytes === undefined) {
+        bytes = Buffer.from(document.content, "utf8");
+        bytesByFile.set(file, bytes);
+      }
+      if (projection.data === bytes.subarray(old.range.startByte, old.range.endByte).toString("utf8")) {
+        return failure("MUTATION_CONFLICT", `Modified chunk ${id} must have changed content.`, { file, chunk: id, field: "changes.decisions.content" });
+      }
+    }
+    const final = { ...decision, content: projection.data };
+    const list = edits.get(file) ?? [];
+    list.push(final);
+    edits.set(file, list);
+    projected.push(final);
+  }
+  return success({ nodes: [...nodes.values()].sort((a, b) => compareText(a.id, b.id)), edits, changes: { ...changes, decisions: projected } });
+}
+
+function assembleIndexedDocument(input: {
+  file: Protocol.SpecFile;
+  version: Protocol.VersionRef;
+  original: Specs.DocumentSnapshot | undefined;
+  decisions: readonly ContentDecision[];
+}): Protocol.Result<Specs.ParsedSpecDocument> {
+  const { file, version, original, decisions } = input;
+  const oldBytes = Buffer.from(original?.content ?? "", "utf8");
+  const oldRanges = new Map(original?.chunks.map((range) => [range.id, range]));
+  const pending = new Map(decisions.map((decision) => [decision.id, decision]));
+  const segments = [oldBytes.subarray(0, original?.headerEndByte ?? 0)];
+  const expectedIds: Protocol.ChunkId[] = [];
+  const placementChildren = new Map<Protocol.ChunkId | null, Protocol.ChunkId[]>();
+  for (const decision of decisions) {
+    if (decision.placement === undefined) continue;
+    const after = decision.placement.after;
+    if (after === decision.id || (after !== null && !oldRanges.has(after) && !pending.has(after))) {
+      return failure("MUTATION_CONFLICT", `Invalid placement anchor for ${decision.id}.`, {
+        file, chunk: decision.id, field: "changes.decisions.placement.after",
+      });
+    }
+    const children = placementChildren.get(after) ?? [];
+    children.push(decision.id);
+    placementChildren.set(after, children);
+  }
+  function emit(id: Protocol.ChunkId): void {
+    expectedIds.push(id);
+    const change = pending.get(id);
+    if (change !== undefined) {
+      segments.push(Buffer.from(change.content, "utf8"));
+    } else {
+      const range = oldRanges.get(id)!;
+      segments.push(oldBytes.subarray(range.startByte, range.endByte));
+    }
+  }
+  function emitAfter(anchor: Protocol.ChunkId | null): void {
+    const queue = [...(placementChildren.get(anchor) ?? [])].reverse();
+    while (queue.length > 0) {
+      const child = queue.pop()!;
+      emit(child);
+      const descendants = placementChildren.get(child) ?? [];
+      for (let i = descendants.length - 1; i >= 0; i--) queue.push(descendants[i]!);
+    }
+  }
+  emitAfter(null);
+  for (const id of oldRanges.keys()) {
+    if (pending.get(id)?.placement !== undefined) continue;
+    emit(id);
+    emitAfter(id);
+  }
+  const expectedSize = oldRanges.size + decisions.filter((decision) => decision.action === "add").length;
+  if (expectedIds.length !== expectedSize) {
+    const missing = decisions.find((decision) => !expectedIds.includes(decision.id));
+    return failure("MUTATION_CONFLICT", `Unreachable or cyclic placement in ${file}.`, {
+      file, ...(missing === undefined ? {} : { chunk: missing.id }), field: "changes.decisions.placement",
+    });
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let content: string;
+  try {
+    content = decoder.decode(Buffer.concat(segments));
+  } catch {
+    return failure("SOURCE_INVALID", `Proposed document ${file} has an invalid UTF-8 byte boundary.`, { file });
+  }
+  const parsed = original === undefined
+    ? parseSpecDocument({ file, version, content })
+    : parseSpecDocument({ file, version, content, selection: { before: original, changedIds: [...pending.keys()], expectedIds } });
+  if (!parsed.ok) return parsed;
+  if (!deepEqual(parsed.data.chunks.map((chunk) => chunk.id), expectedIds)) {
+    return failure("SPEC_INVALID", `Document ${file} does not contain exactly its proposed chunk sequence.`, { file });
+  }
+  for (const chunk of parsed.data.chunks) {
+    const decision = pending.get(chunk.id);
+    if (decision !== undefined && chunk.content !== decision.content) {
+      return failure("SOURCE_INVALID", `Decision for ${chunk.id} is not the complete raw chunk at its placement.`, {
+        file, chunk: chunk.id, field: "changes.decisions.content",
+      });
+    }
+  }
+  return parsed;
+}
+
+function replaceIndexedDocuments(view: IndexedView, replacements: readonly Specs.ParsedSpecDocument[]): IndexedView {
+  const files = new Set(replacements.map(({ document }) => document.file));
+  const documents = view.documents.filter((document) => !files.has(document.file));
+  const documentIndex = view.index.documents.filter((document) => !files.has(document.file));
+  const chunks = view.index.chunks.filter((chunk) => !files.has(chunk.file));
+  const byFile = (a: { file: string }, b: { file: string }) => compareText(a.file, b.file);
+  for (const { document, chunks: parsed } of replacements) {
+    documents.push(document);
+    documentIndex.push({ file: document.file, sha256: document.sha256 });
+    for (const [i, chunk] of parsed.entries()) {
+      chunks.push({ id: chunk.id, file: document.file, title: chunk.title, summary: chunk.summary, startLine: chunk.startLine, range: document.chunks[i]! });
+    }
+  }
+  return { ...view, documents: documents.sort(byFile), index: { documents: documentIndex.sort(byFile), chunks: chunks.sort((a, b) => compareText(a.id, b.id)) } };
+}
+
+interface IndexedArtifactRebinding {
+  previous: Specs.ArtifactBinding;
+  target: Protocol.ProjectPath;
+}
+
+function indexedContinuity(
+  before: Graph,
+  after: Graph,
+  artifactRebindings: ReadonlyMap<Protocol.ChunkId, IndexedArtifactRebinding>,
+): Protocol.Result<null> {
+  const continuity = requireCurrentSpecContinuity(
+    { ...before, chunks: before.nodes }, { ...after, chunks: after.nodes }, artifactRebindings,
+  );
+  if (!continuity.ok) return continuity;
+  if (before.nodes.length === 0) return success(null);
+  const reachable = structuralReachability({ chunks: after.nodes, edges: after.edges });
+  if (!reachable.ok) return reachable;
+  const orphan = before.nodes.find((node) => !reachable.data.has(node.id));
+  return orphan === undefined ? success(null) : failure("SPEC_INVALID", `Current chunk ${orphan.id} has lost its last structural source.`, {
+    file: orphan.file, chunk: orphan.id, field: "changes.graph",
+  });
+}
+
+function applyIndexedBusiness(
+  before: IndexedView,
+  after: IndexedView,
+  changes: Specs.ChangeSet,
+  validation: Specs.ValidationInput,
+  touched: Set<Protocol.ChunkId>,
+): Protocol.Result<IndexedBusiness> {
+  let business = before.business;
+  if (changes.continuation !== undefined) {
+    return failure("MUTATION_CONFLICT", "A current apply must keep existing graph identities and cannot resolve a historical continuation as an ordinary change.", {
+      field: "changes.continuation",
+    });
+  }
+  const current = { ...business, project: before.project, version: before.version, chunks: before.graph.nodes, artifacts: before.graph.artifacts };
+  const migration = before.business.migration;
+  if (changes.migration !== undefined) {
+    const chunks = new Map<Protocol.ChunkId, MigrationNode>(after.graph.nodes.map((item) => [item.id, item]));
+    const required = new Set(changes.migration.chunks.filter((item) => item.action === "retain").flatMap((item) => item.target_ids));
+    const index = new Map(after.index.chunks.map((item) => [item.id, item]));
+    const documents = new Map(after.documents.map((item) => [item.file, item]));
+    for (const id of required) {
+      const entry = index.get(id);
+      const node = chunks.get(id);
+      const document = entry === undefined ? undefined : documents.get(entry.file);
+      if (entry === undefined || node === undefined || document === undefined) {
+        return failure("SOURCE_MISSING", `Retained migration chunk ${id} needs its exact selected source.`, {
+          ...(entry === undefined ? {} : { file: entry.file }), chunk: id, field: "changes.migration.chunks",
+        });
+      }
+      chunks.set(id, { ...node, content: indexedChunkContent(document, entry.range),
+        source: { file: entry.file, chunk: id, version: document.version, sha256: entry.range.sha256 } });
+    }
+    const auxiliaryPaths = new Set(changes.migration.auxiliary_files.map((item) => item.path));
+    const entries: MigrationStorageFact[] = before.physical.filter((item) => auxiliaryPaths.has(item.path))
+      .map(({ path, before: state }) => ({ path, key: { role: "auxiliary", version: null, file: path }, ...state }));
+    const result = applyMigration({ semantic: current, storage: { entries } }, changes, [], [...chunks.values()],
+      after.graph.artifacts, validation, "current");
+    if (!result.ok) return result;
+    if (result.data !== null) {
+      const retiring = reconcileMigrationRetiring({ existing: business.retiring, application: result.data });
+      if (!retiring.ok) return retiring;
+      for (const id of result.data.touched) touched.add(id);
+      business = { ...business, migration: result.data.migration, retiring: retiring.data };
+    }
+  }
+  const ready = { ...business, project: after.project, artifacts: after.graph.artifacts,
+    chunks: after.graph.nodes, edges: after.graph.edges, documents: after.index.documents };
+  if (business.continuation !== undefined) {
+    const valid = verifyContinuationOwnership(ready);
+    if (!valid.ok) return valid;
+  }
+  const selection = migrationArtifactSelection(ready);
+  if (!selection.ok) return selection;
+  if (!validation.pendingAllowed && (changes.migration !== undefined || migration?.artifacts.some((source) => source.owner === null)) &&
+      (validation.stage === "tdd" || validation.stage === "codegen" || validation.stage === "final")) {
+    const closed = migrationArtifactClosure(ready, "design");
+    if (!closed.ok) return closed;
+  }
+  return success(business);
+}
+
+function changedGraphSets(delta: Specs.GraphDelta, before: Graph, after: Graph): Specs.GraphDelta {
+  function changed<T, U>(requests: T[], old: U[], next: U[], key: (item: T | U) => string): T[] {
+    const previous = new Map(old.map((item) => [key(item), item]));
+    const current = new Map(next.map((item) => [key(item), item]));
+    return requests.filter((item) => !deepEqual(previous.get(key(item)), current.get(key(item))));
+  }
+  return {
+    ...delta,
+    artifactBindings: { ...delta.artifactBindings, set: changed(delta.artifactBindings.set, before.artifacts, after.artifacts, artifactKey) },
+    testCoverage: { ...delta.testCoverage, set: changed(delta.testCoverage.set, before.testCoverage, after.testCoverage, (item) => item.test) },
+    interfaceExports: { ...delta.interfaceExports, set: changed(delta.interfaceExports.set, before.interfaceExports, after.interfaceExports, exportKey) },
+    dependencyUses: { ...delta.dependencyUses, set: changed(delta.dependencyUses.set, before.dependencyUses, after.dependencyUses, useKey) },
+  };
+}
+
+function buildIndexedCandidate(input: {
+  before: IndexedView;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+  facts: IndexedFacts;
+}): Protocol.Result<{
+  after: IndexedView;
+  changes: Specs.ChangeSet;
+  touched: Protocol.ChunkId[];
+  issues: Protocol.Issue[];
+  artifactRebindings: Map<Protocol.ChunkId, IndexedArtifactRebinding>;
+}> {
+  const { before, changes, validation, facts } = input;
+  const touched = new Set<Protocol.ChunkId>();
+  const edges = applyEdges(before.graph.edges, changes.graph, touched);
+  if (!edges.ok) return edges;
+  const artifacts = applyArtifacts(before.graph.artifacts, changes.graph, touched);
+  if (!artifacts.ok) return artifacts;
+  const coverage = applyCoverage(before.graph.testCoverage, changes.graph, touched);
+  if (!coverage.ok) return coverage;
+  const uses = applyDependencyUses(before.graph.dependencyUses, changes.graph, touched);
+  if (!uses.ok) return uses;
+
+  const withProjection: Specs.ChangeSet = { ...changes, decisions: [...changes.decisions] };
+  const declared = new Set(changes.decisions.map((decision) => decision.id));
+  const existingBindings = new Map(before.graph.artifacts.map((binding) => [binding.owner, binding]));
+  const artifactRebindings = new Map<Protocol.ChunkId, IndexedArtifactRebinding>();
+  for (const binding of changes.graph.artifactBindings.set) {
+    const previous = existingBindings.get(binding.owner);
+    if (deepEqual(previous, binding)) continue;
+    if (declared.has(binding.owner)) {
+      if (previous !== undefined) return artifactRebindingFailure(previous);
+      continue;
+    }
+    if (previous !== undefined && previous.tdd !== binding.tdd) return artifactRebindingFailure(previous);
+    const node = facts.nodes.get(binding.owner);
+    const chunk = facts.chunks.get(binding.owner);
+    const document = facts.documents.get(binding.tdd);
+    if (node?.file !== binding.tdd || chunk === undefined || document === undefined) {
+      return failure("SOURCE_MISSING", `The selected TDD root for ${binding.target} was not supplied.`, { file: binding.tdd, chunk: binding.owner });
+    }
+    const content = indexedChunkContent(document, chunk.range);
+    if (previous !== undefined) {
+      const declaration = targetDeclaration(content, node.file, node.id);
+      if (!declaration.ok) return declaration;
+      if (declaration.data !== null) return artifactRebindingFailure(previous);
+      // Keep inherited bytes for validation of the requested graph binding.
+      // Only a reported target collision may take precedence over continuity.
+      let target: Protocol.ProjectPath;
+      try { target = normalizeTargetFile(binding.target); }
+      catch { return artifactRebindingFailure(previous); }
+      artifactRebindings.set(binding.owner, { previous, target });
+      continue;
+    }
+    const projected = projectIndexedTarget({ project: before.project, node, content, artifacts: artifacts.data });
+    if (!projected.ok) return projected;
+    if (projected.data !== content) {
+      withProjection.decisions.push({ id: node.id, action: "modify", content: projected.data,
+        before: { file: node.file, documentSha256: document.sha256, range: chunk.range },
+        reason: "Project the accepted graph binding into the TDD root." });
+    }
+  }
+  const edits = prepareIndexedEdits(before, facts, withProjection, artifacts.data);
+  if (!edits.ok) return edits;
+  const graph = { ...before.graph, nodes: edits.data.nodes, edges: edges.data, artifacts: artifacts.data,
+    testCoverage: coverage.data, dependencyUses: uses.data };
+  const continuity = indexedContinuity(before.graph, graph, artifactRebindings);
+  if (!continuity.ok) return continuity;
+  const replacements: Specs.ParsedSpecDocument[] = [];
+  const placements = new Map<Protocol.ChunkId, Specs.Placement>();
+  for (const [file, decisions] of edits.data.edits) {
+    const parsed = assembleIndexedDocument({ file, version: before.version, original: facts.documents.get(file), decisions });
+    if (!parsed.ok) return parsed;
+    replacements.push(parsed.data);
+    const selected = new Set(decisions.map((decision) => decision.id));
+    for (const [offset, range] of parsed.data.document.chunks.entries()) {
+      if (selected.has(range.id)) placements.set(range.id, { file, after: parsed.data.document.chunks[offset - 1]?.id ?? null });
+    }
+    for (const decision of decisions) touched.add(decision.id);
+  }
+  let after = replaceIndexedDocuments({ ...before, graph }, replacements);
+  const indexed = indexView(after);
+
+  type SelectedInterface = Exclude<Specs.InterfaceText, { state: "missing" }>;
+  const interfaces = new Map<Protocol.ChunkId, SelectedInterface>();
+  const readInterface = (id: Protocol.ChunkId): Protocol.Result<SelectedInterface> => {
+    const existing = interfaces.get(id);
+    if (existing !== undefined) return success(existing);
+    const chunk = indexed.chunks.get(id);
+    const document = chunk === undefined ? undefined : indexed.documents.get(chunk.file);
+    if (chunk === undefined || document === undefined) {
+      return failure("SOURCE_MISSING", `The public interface source of ${id} was not supplied.`, {
+        ...(chunk === undefined ? {} : { file: chunk.file }), chunk: id, field: "changes.graph.interfaceExports.set",
+      });
+    }
+    const projected = projectIndexedInterface(indexedChunkContent(document, chunk.range),
+      { file: chunk.file, version: document.version, chunk: id, sha256: chunk.range.sha256 }, chunk.startLine);
+    if (!projected.ok) return projected;
+    if (projected.data.state === "missing") {
+      return failure("INTERFACE_MISSING", `Interface boundary ${id} has no real public-interface section.`, { file: chunk.file, chunk: id });
+    }
+    interfaces.set(id, projected.data);
+    return success(projected.data);
+  };
+  const requiredInterfaces = new Set(changes.graph.add.filter((edge) => edge.rel === "depends_on").map((edge) => edge.dst));
+  for (const use of changes.graph.dependencyUses.set) requiredInterfaces.add(use.boundaryProvider);
+  for (const id of requiredInterfaces) {
+    const available = readInterface(id);
+    if (!available.ok) return available;
+  }
+
+  const issues: Protocol.Issue[] = [];
+  const contracts = new Map<Protocol.ChunkId, Protocol.Sha256 | null>();
+  const exports = applyInterfaceExports(before.graph.interfaceExports, changes.graph, (id) => {
+    const existing = contracts.get(id);
+    if (existing !== undefined) return success(existing);
+    const available = readInterface(id);
+    if (!available.ok) return available;
+    if (available.data.state === "empty") {
+      issues.push({ code: "INTERFACE_MISSING", severity: "block", file: available.data.source.file, chunk: id,
+        message: `Export boundary ${id} must expose a non-empty public interface.` });
+      contracts.set(id, null);
+      return success(null);
+    }
+    const contract = hashInterfaceProjection(available, id);
+    if (contract.ok) contracts.set(id, contract.data);
+    return contract;
+  }, touched);
+  if (!exports.ok) return exports;
+  after = { ...after, graph: { ...after.graph, interfaceExports: exports.data } };
+
+  const business = applyIndexedBusiness(before, after, edits.data.changes, validation, touched);
+  if (!business.ok) return business;
+  const actual = { ...edits.data.changes, graph: changedGraphSets(changes.graph, before.graph, after.graph),
+    decisions: edits.data.changes.decisions.map((decision) => {
+      const placement = placements.get(decision.id);
+      return placement === undefined || (decision.action !== "add" && decision.action !== "modify")
+        ? decision : { ...decision, placement };
+    }),
+  };
+  return success({ after: { ...after, business: business.data }, changes: actual,
+    touched: sortedUnique([...touched]), issues, artifactRebindings });
+}
+
+function verifyIndexedRevisions(view: IndexedView, label: string): Protocol.Result<null> {
+  const revisions = hashIndexedRevisions(view);
+  if (!revisions.ok) return revisions;
+  for (const field of ["revision", "storageFingerprint", "historyFingerprint", "mutationRevision"] as const) {
+    if (revisions.data[field] !== view[field]) {
+      return failure("SOURCE_INVALID", `${label} ${field} does not match its captured facts.`, { field: `${label}.${field}` });
+    }
+  }
+  return success(null);
+}
+
+function proposeIndexedSpecChange(input: {
+  before: IndexedView;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<IndexedProposal> {
+  const { before, changes, validation } = input;
+  const captured = verifyIndexedRevisions(before, "before");
+  if (!captured.ok) return captured;
+  const facts = indexView(before);
+  if (!deepEqual(before.policy, validation.policy)) {
+    return failure("STALE_INPUT", "Validation policy does not match the captured indexed view.", { field: "validation.policy" });
+  }
+  if (before.policy.profile !== "spec-evolution/1" || before.policy.strictCore !== true || before.profileState.view !== before.policy.profile) {
+    return failure("MIGRATION_REQUIRED", "Indexed proposals require a strict spec-evolution/1 view.", { field: "before.policy" });
+  }
+  const duplicateRequired = duplicate(validation.required);
+  if (duplicateRequired !== null) return failure("USAGE_ERROR", `Required chunk ${duplicateRequired} is repeated.`, { chunk: duplicateRequired, field: "validation.required" });
+  const candidate = buildIndexedCandidate({ before, changes, validation, facts });
+  if (!candidate.ok) return candidate;
+  const revision = hashSnapshot(candidate.data.after);
+  if (!revision.ok) return revision;
+  const after = { ...candidate.data.after, revision: revision.data };
+  const validated = validateSpec({ view: after, validation });
+  if (!validated.ok) return validated;
+  for (const { previous, target } of candidate.data.artifactRebindings.values()) {
+    if (!validated.data.issues.some((issue) =>
+      issue.severity === "block" && issue.code === "TARGET_NOT_UNIQUE" && issue.file === target)) {
+      return artifactRebindingFailure(previous);
+    }
+  }
+  let report = validated.data;
+  if (candidate.data.issues.length > 0) {
+    const issues = [...report.issues, ...candidate.data.issues.sort((left, right) => compareText(left.chunk ?? "", right.chunk ?? ""))];
+    const fingerprint = hashReport({ candidateRevision: revision.data, validation, issues });
+    if (!fingerprint.ok) return fingerprint;
+    report = { passed: false, issues, fingerprint: fingerprint.data };
+  }
+  const proposal = { before: before.mutationRevision, after, touched: candidate.data.touched, report };
+  if (!report.passed) {
+    return success({ ...proposal, writes: { scope: { root: before.project.cwd }, changes: [] }, batch: null });
+  }
+  const actual = candidate.data.changes;
+  if (actual.decisions.length === 0 && deepEqual(before.graph, after.graph) && deepEqual(before.business, after.business)) {
+    return success({ ...proposal, after: before, touched: [], writes: { scope: { root: before.project.cwd }, changes: [] }, batch: null });
+  }
+  const record: Omit<Specs.ChangeBatch, "id"> = {
+    baseRevision: before.mutationRevision, changes: actual, validation,
+    candidateSemanticRevision: revision.data, reportFingerprint: report.fingerprint,
+  };
+  const batchDigest = hashChangeBatch(record);
+  if (!batchDigest.ok) return batchDigest;
+  const batch = { ...record, id: `chg-${batchDigest.data}` };
+  const original: Specs.ChangeHistory = before.history ?? { protocol: "spec-change/1", basedOnRevision: before.mutationRevision, batches: [] };
+  const existing = original.batches.find((item) => item.id === batch.id);
+  if (existing !== undefined) return failure("MUTATION_CONFLICT", `Change batch ${batch.id} already exists in this history.`, { field: "before.history" });
+  const history = { ...original, batches: [...original.batches, batch] };
+  const stored = materializeIndexedSpecStorage({ before, after: { ...after, history } });
+  return stored.ok ? success({ ...proposal, ...stored.data, batch }) : stored;
+}
+
+export function proposeSpecChange(input: {
+  before: IndexedView;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<IndexedProposal>;
 export function proposeSpecChange(input: {
   before: Specs.MutationSnapshot;
   changes: Specs.ChangeSet;
   validation: Specs.ValidationInput;
-}): Protocol.Result<Specs.Proposal> {
+}): Protocol.Result<Specs.Proposal>;
+export function proposeSpecChange(input: {
+  before: Specs.MutationSnapshot | IndexedView;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+}): Protocol.Result<Specs.Proposal | IndexedProposal> {
   const record = readInputRecord(input, ["before", "changes", "validation"]);
   if (!record.ok) return record;
+  if (isIndexedView(record.data.before)) {
+    const changes = parseSchema(SpecsChangeSetSchema, record.data.changes, "input.changes", "USAGE_ERROR");
+    if (!changes.ok) return changes;
+    const validation = parseSchema(SpecsValidationInputSchema, record.data.validation, "input.validation", "USAGE_ERROR");
+    if (!validation.ok) return validation;
+    return proposeIndexedSpecChange({ before: record.data.before, changes: changes.data, validation: validation.data });
+  }
   const before = parseSchema(
     SpecsMutationSnapshotSchema,
     record.data.before,
@@ -4211,6 +4888,7 @@ function baselineProjection(
     profile: "spec-evolution/1",
     project: baseline.semantic.project,
     version: baselineVersion,
+    ...(working.semantic.projection === undefined ? {} : { projection: working.semantic.projection }),
     chunks: chunks.sort((left, right) => compareText(left.id, right.id)),
     edges: sortEdges(working.semantic.edges),
     documents: documents.sort((left, right) => compareText(left.file, right.file)),
@@ -4381,10 +5059,234 @@ export function proposePromotion(input: {
   return materializePromotion(baseline.data, working.data, proof.data);
 }
 
+function promotedIndexedDocument(input: {
+  version: Protocol.VersionRef;
+  file: Protocol.SpecFile;
+  original: Specs.DocumentSnapshot | undefined;
+  current: Specs.DocumentSnapshot;
+  decisions: ReadonlyMap<Protocol.ChunkId, Specs.Decision>;
+}): Protocol.Result<Specs.DocumentSnapshot> {
+  const { file, original, current, decisions } = input;
+  const prior = new Map(original?.chunks.map((range) => [range.id, range]));
+  const oldBytes = original === undefined ? undefined : Buffer.from(original.content, "utf8");
+  const workBytes = Buffer.from(current.content, "utf8");
+  const header = workBytes.subarray(0, current.headerEndByte);
+  if (oldBytes !== undefined && !header.equals(oldBytes.subarray(0, original!.headerEndByte))) {
+    return failure("CONFIRMATION_STALE", `Confirmed file ${file} changed its original header outside the accepted chunk decisions.`, { file });
+  }
+  if (original !== undefined) {
+    const orderOfUnchanged = (document: Specs.DocumentSnapshot) => document.chunks
+      .filter((range) => !decisions.has(range.id)).map((range) => range.id);
+    if (!deepEqual(orderOfUnchanged(original), orderOfUnchanged(current))) {
+      return failure("CONFIRMATION_STALE", "The confirmed file reorders unchanged chunks outside effective decisions.", { file });
+    }
+  }
+  const chunks: Specs.ChunkRange[] = [];
+  const finalIds = new Set<Protocol.ChunkId>();
+  for (const range of current.chunks) {
+    const id = range.id;
+    const before = prior.get(id);
+    const decision = decisions.get(id);
+    const bytes = workBytes.subarray(range.startByte, range.endByte);
+    if (decision === undefined || decision.action === "keep") {
+      if (before === undefined || oldBytes === undefined || before.sha256 !== range.sha256 ||
+          !bytes.equals(oldBytes.subarray(before.startByte, before.endByte))) {
+        return failure("CONFIRMATION_STALE", `Confirmed bytes for ${id} are outside its effective change records.`, { file, chunk: id });
+      }
+    } else if (!("content" in decision) || !bytes.equals(Buffer.from(decision.content, "utf8"))) {
+      return failure("CONFIRMATION_STALE", `Confirmed bytes for ${id} do not match the last effective decision.`, { file, chunk: id });
+    }
+    finalIds.add(id);
+    chunks.push({ ...range });
+  }
+  for (const id of prior.keys()) {
+    if (!finalIds.has(id) && decisions.get(id)?.action !== "delete") {
+      return failure("CONFIRMATION_STALE", `The effective batches do not remove missing baseline chunk ${id}.`, { file, chunk: id });
+    }
+  }
+  // Work and baseline share the confirmed effective ordering. The raw work
+  // document already holds exactly that byte assembly and its checked ranges.
+  return success({ ...current, version: input.version, chunks });
+}
+
+function proposeIndexedConfirmedPromotion(input: {
+  baseline: IndexedView;
+  working: IndexedView;
+  confirmed: Specs.Confirmation;
+  changes: Specs.ChangeBatch[];
+}): Protocol.Result<IndexedProposal> {
+  const { baseline, working, confirmed, changes } = input;
+  if (baseline.version.kind !== "baseline" || working.version.kind !== "version" || !sameProject(baseline.project, working.project) ||
+      confirmed.semanticRevision !== working.revision || confirmed.storageFingerprint !== working.storageFingerprint ||
+      confirmed.policyFingerprint !== working.policy.fingerprint || confirmed.historyFingerprint !== working.historyFingerprint) {
+    return failure("CONFIRMATION_STALE", "Promotion requires the specification bound to its saved confirmation.", { field: "confirmed" });
+  }
+  const current = verifyIndexedRevisions(working, "working");
+  if (!current.ok) return current;
+  const prior = verifyIndexedRevisions(baseline, "baseline");
+  if (!prior.ok) return prior;
+  if (changes.length === 0) {
+    // Rebind the working graph and index to the verified baseline identity
+    // before comparing them. The stored revisions include different versions.
+    if (!deepEqual(baseline.business, working.business) ||
+        !deepEqual(baseline.profileState, working.profileState) ||
+        !deepEqual(baseline.policy, working.policy)) {
+      return failure("CONFIRMATION_STALE", "Promotion without effective batches requires the original business, profile, and policy facts.", { field: "working" });
+    }
+    const workingAsBaseline = hashSnapshot({ ...baseline, index: working.index, graph: working.graph });
+    if (!workingAsBaseline.ok) return workingAsBaseline;
+    if (workingAsBaseline.data !== baseline.revision) {
+      return failure("CONFIRMATION_STALE", "Promotion without effective batches cannot change the baseline graph or index.", { field: "changes" });
+    }
+    // The first indexed promotion can add the projection marker to the
+    // baseline index. Its effective graph, documents, and history stay intact.
+    const stored = materializeIndexedSpecStorage({ before: baseline, after: baseline });
+    if (!stored.ok) return stored;
+    const extraWrite = stored.data.writes.changes.find((write) =>
+      write.action !== "write" || write.path !== "project-docs/.meta/chunks-index.yaml");
+    if (extraWrite !== undefined) {
+      return failure("CONFIRMATION_STALE", "Promotion without effective batches permits only the baseline index projection update.", { file: extraWrite.path });
+    }
+    return success({ before: baseline.mutationRevision, ...stored.data, batch: null, touched: [],
+      report: { passed: true, issues: [], fingerprint: confirmed.reportFingerprint } });
+  }
+  if (working.history === null) {
+    return failure("CONFIRMATION_STALE", "Effective promotion batches require their stored version history.", { field: "working.history" });
+  }
+  const beforeFacts = indexView(baseline);
+  const workFacts = indexView(working);
+  const positions = new Map(working.history.batches.map((batch, index) => [batch.id, { batch, index }]));
+  const decisions = new Map<Protocol.ChunkId, Specs.Decision>();
+  let last = -1;
+  for (const [index, batch] of changes.entries()) {
+    const registered = positions.get(batch.id);
+    if (registered === undefined || registered.index <= last || !deepEqual(registered.batch, batch)) {
+      return failure("CONFIRMATION_STALE", `Batch ${batch.id} is not bound to the confirmed history in acceptance order.`, { field: `changes[${index}]` });
+    }
+    last = registered.index;
+    for (const decision of batch.changes.decisions) decisions.set(decision.id, decision);
+  }
+  const graphTouched = changedGraphIds(baseline.graph, working.graph);
+  const changedPlacements = new Map<Protocol.ChunkId, Specs.Placement>();
+  for (const batch of changes) for (const decision of batch.changes.decisions) {
+    if ((decision.action === "add" || decision.action === "modify") && decision.placement !== undefined) {
+      changedPlacements.set(decision.id, decision.placement);
+    }
+  }
+  for (const [id, placement] of changedPlacements) {
+    const decision = decisions.get(id);
+    const indexed = workFacts.chunks.get(id);
+    if (decision?.action === "delete") continue;
+    if (indexed?.file !== placement.file) {
+      return failure("CONFIRMATION_STALE", `Confirmed location of ${id} no longer matches its effective placement.`, {
+        file: placement.file, chunk: id, field: "changes.decisions.placement",
+      });
+    }
+  }
+  const files = new Set<Protocol.SpecFile>();
+  for (const [id, decision] of decisions) {
+    const previous = beforeFacts.chunks.get(id);
+    const current = workFacts.chunks.get(id);
+    if (current !== undefined) files.add(current.file);
+    if (previous !== undefined) files.add(previous.file);
+    if (decision.action !== "delete" && current === undefined) {
+      return failure("CONFIRMATION_STALE", `Effective decision for ${id} has no current indexed chunk.`, { chunk: id, field: "changes.decisions" });
+    }
+  }
+  const baselineIndex = new Map(baseline.index.documents.map((entry) => [entry.file, entry.sha256]));
+  const workingIndex = new Map(working.index.documents.map((entry) => [entry.file, entry.sha256]));
+  const changed = new Set<Protocol.SpecFile>();
+  for (const file of new Set([...baselineIndex.keys(), ...workingIndex.keys()])) {
+    if (baselineIndex.get(file) === workingIndex.get(file)) continue;
+    if (!files.has(file)) {
+      return failure("CONFIRMATION_STALE", `The effective change records do not account for ${file}.`, { file, field: "changes" });
+    }
+    changed.add(file);
+  }
+  const documents = baseline.documents.filter((document) => !changed.has(document.file));
+  for (const file of changed) {
+    const original = beforeFacts.documents.get(file);
+    const current = workFacts.documents.get(file);
+    if ((baselineIndex.has(file) && original === undefined) || (workingIndex.has(file) && current === undefined)) {
+      return failure("SOURCE_MISSING", `Promotion is missing the selected original or working bytes for ${file}.`, { file, field: "documents" });
+    }
+    if (current === undefined) {
+      const retained = original?.chunks.find((range) => decisions.get(range.id)?.action !== "delete");
+      if (retained !== undefined) {
+        return failure("CONFIRMATION_STALE", `Promotion cannot remove live chunk ${retained.id}.`, { file, chunk: retained.id });
+      }
+      continue;
+    }
+    const promoted = promotedIndexedDocument({ version: baseline.version, file, original, current, decisions });
+    if (!promoted.ok) return promoted;
+    documents.push(promoted.data);
+  }
+  const after: IndexedView = {
+    ...baseline,
+    documents: documents.sort((a, b) => compareText(a.file, b.file)),
+    policy: working.policy,
+    graph: working.graph,
+    index: working.index,
+    history: null,
+    business: { retiring: [] },
+  };
+  const revision = hashSnapshot(after);
+  if (!revision.ok) return revision;
+  const stored = materializeIndexedSpecStorage({ before: baseline, after: { ...after, revision: revision.data } });
+  if (!stored.ok) return stored;
+  return success({ before: baseline.mutationRevision, ...stored.data, batch: null,
+    touched: sortedUnique([...decisions.keys(), ...graphTouched]),
+    report: { passed: true, issues: [], fingerprint: confirmed.reportFingerprint } });
+}
+
+function changedGraphIds(before: Graph, after: Graph): Protocol.ChunkId[] {
+  const touched = new Set<Protocol.ChunkId>();
+  const compare = <T>(previous: readonly T[], next: readonly T[], key: (value: T) => string, ids: (value: T) => readonly Protocol.ChunkId[]) => {
+    const old = new Map(previous.map((value) => [key(value), value]));
+    const current = new Map(next.map((value) => [key(value), value]));
+    for (const item of previous) if (!deepEqual(current.get(key(item)), item)) for (const id of ids(item)) touched.add(id);
+    for (const item of next) if (!deepEqual(old.get(key(item)), item)) for (const id of ids(item)) touched.add(id);
+  };
+  compare(before.nodes, after.nodes, (node) => node.id, (node) => [node.id]);
+  compare(before.edges, after.edges, edgeKey, (edge) => [edge.src, edge.dst]);
+  compare(before.artifacts, after.artifacts, artifactKey, (binding) => [binding.owner]);
+  compare(before.testCoverage, after.testCoverage, (coverage) => coverage.test, coverageIds);
+  compare(before.interfaceExports, after.interfaceExports, exportKey, exportIds);
+  compare(before.dependencyUses, after.dependencyUses, useKey, useIds);
+  return [...touched];
+}
+
 /** Promote the already confirmed version without repeating its terminal audit. */
 export function proposeConfirmedPromotion(input: {
+  baseline: IndexedView; working: IndexedView; confirmed: Specs.Confirmation; changes: Specs.ChangeBatch[];
+}): Protocol.Result<IndexedProposal>;
+export function proposeConfirmedPromotion(input: {
   baseline: Specs.MutationSnapshot; working: Specs.MutationSnapshot; confirmed: Specs.Confirmation;
-}): Protocol.Result<Specs.Proposal> {
+}): Protocol.Result<Specs.Proposal>;
+export function proposeConfirmedPromotion(input: {
+  baseline: Specs.MutationSnapshot; working: Specs.MutationSnapshot; confirmed: Specs.Confirmation;
+} | {
+  baseline: IndexedView; working: IndexedView; confirmed: Specs.Confirmation; changes: Specs.ChangeBatch[];
+}): Protocol.Result<Specs.Proposal | IndexedProposal> {
+  const record = readInputRecord(input, ["baseline", "working", "confirmed"], ["changes"]);
+  if (!record.ok) return record;
+  if ("changes" in input) {
+    if (!Object.hasOwn(record.data, "changes") || !Array.isArray(input.changes) || !isIndexedView(input.baseline) || !isIndexedView(input.working)) {
+      return failure("USAGE_ERROR", "Indexed promotion requires both indexed views and its effective change batches.", { field: "input" });
+    }
+    const confirmed = parseSchema(SpecsConfirmationSchema, input.confirmed, "input.confirmed", "USAGE_ERROR");
+    if (!confirmed.ok) return confirmed;
+    const changes: Specs.ChangeBatch[] = [];
+    for (const [index, batch] of input.changes.entries()) {
+      const parsed = parseSchema(SpecsChangeBatchSchema, batch, `input.changes[${index}]`, "SOURCE_INVALID");
+      if (!parsed.ok) return parsed;
+      changes.push(parsed.data);
+    }
+    return proposeIndexedConfirmedPromotion({ baseline: input.baseline, working: input.working, confirmed: confirmed.data, changes });
+  }
+  if (isIndexedView(input.baseline) || isIndexedView(input.working)) {
+    return failure("USAGE_ERROR", "Indexed promotion requires its effective change batches.", { field: "changes" });
+  }
   const history = hashHistory(input.working.history); if (!history.ok) return history;
   if (input.baseline.semantic.version.kind !== "baseline" || input.working.semantic.version.kind !== "version" ||
       !sameProject(input.baseline.semantic.project, input.working.semantic.project) ||
@@ -4552,7 +5454,7 @@ function mergeRestoreContinuation(input: {
     ...body, retiring: appended.data,
     ...(continuation === undefined ? {} : { continuation }),
   };
-  const ownership = verifyContinuationOwnership({ ...withoutRevision, revision: ZERO_SHA256 }); if (!ownership.ok) return ownership;
+  const ownership = verifyContinuationOwnership(withoutRevision); if (!ownership.ok) return ownership;
   const revision = hashSnapshot(withoutRevision);
   return revision.ok ? success({ ...withoutRevision, revision: revision.data }) : revision;
 }

@@ -61,6 +61,7 @@ import * as Evidence from "../evidence/registry.js";
 import { specType } from "../specgraph/graph-model.js";
 import { readMutationSnapshot, readVersionIdentity } from "../specgraph/snapshot.js";
 import {
+  layerFileDesignFingerprint,
   readFinalAcceptanceSources,
   readLayerOrigin as readLayerLifecycleState,
   readLayerRound,
@@ -1636,7 +1637,8 @@ const GENERATION_ACCEPTED_ANALYSIS = "generation-accepted-analysis";
 
 function acceptedAnalysisSource(version: Protocol.VersionRef, selected: LayerAcceptedFile): Evidence.SourceEntry {
   return { kind: "graph", id: GENERATION_ACCEPTED_ANALYSIS, view: "current", projection: "record", state: "loaded", version,
-    sha256: digest(canonical({ file: selected.file, batchId: selected.batchId, designFingerprint: selected.designFingerprint, source: selected.source })) };
+    sha256: digest(canonical({ file: selected.file, batchId: selected.batchId, designFingerprint: selected.designFingerprint, source: selected.source,
+      ...(selected.batchId === null ? { retainedEpoch: selected.retainedEpoch } : {}) })) };
 }
 
 function artifactModeSource(version: Protocol.VersionRef, mode: number): Evidence.SourceEntry {
@@ -1763,15 +1765,18 @@ interface AcceptedReuseReads {
   accepted: Map<string, Specs.Snapshot>;
 }
 
-/** Read the actual file-level analysis and retain the old all-keep interpretation. */
+/** Read the actual accepted source for a retained file or an unchanged ordinary design batch. */
 async function readAcceptedReuseSource(input: {
   snapshot: Specs.Snapshot;
   selected: LayerAcceptedFile;
+  tddEpoch: number;
   reads: AcceptedReuseReads;
   migration?: true;
 }): Protocol.AsyncResult<Specs.Snapshot | null> {
   const { snapshot, selected, reads } = input;
   if (snapshot.version.kind !== "version" || selected.layer !== "tdd") return resultSuccess(null);
+  if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > input.tddEpoch))
+    return resultSuccess(null);
   const version = snapshot.version.id;
   if (reads.current === undefined) {
     const current = await readMutationSnapshot({ project: snapshot.project, version: snapshot.version });
@@ -1781,48 +1786,50 @@ async function readAcceptedReuseSource(input: {
     reads.current = current.data;
     reads.batches = new Map((current.data.history?.batches ?? []).map(batch => [batch.id, batch]));
   }
-  const batch = reads.batches!.get(selected.batchId);
-  if (batch?.validation.stage !== "tdd") return resultSuccess(null);
   const reference = selected.source;
-  const ordinaryPath = `project-docs/.meta/changes/${batch.id}.yaml`;
   const sourceKey = canonical(reference);
-  if (reference.path.startsWith("project-docs/.meta/changes/")) {
-    if (reference.path !== ordinaryPath)
-      return resultFailure("SOURCE_INVALID", "Accepted reuse source belongs to another batch", { file: selected.file });
-    const bytes = await loadedBytes(snapshot.project, reference.path);
-    if (!bytes.ok) return bytes;
-    try {
-      const record = ChangeRecordSchema.safeParse(parseYaml(new TextDecoder("utf-8", { fatal: true }).decode(bytes.data), { uniqueKeys: true }));
-      if (!record.success || record.data.target !== selected.file || record.data.id !== batch.id ||
-          record.data.version !== version || record.data.base_hash !== batch.baseRevision || sha256Bytes(bytes.data) !== reference.sha256)
-        return resultFailure("SOURCE_INVALID", "Accepted reuse source does not identify this file and batch", { file: reference.path });
-    } catch {
-      return resultFailure("SOURCE_INVALID", "Accepted reuse source is not valid UTF-8 YAML", { file: reference.path });
+  if (selected.batchId !== null) {
+    const batch = reads.batches!.get(selected.batchId);
+    if (batch?.validation.stage !== "tdd") return resultSuccess(null);
+    const ordinaryPath = `project-docs/.meta/changes/${batch.id}.yaml`;
+    if (reference.path.startsWith("project-docs/.meta/changes/")) {
+      if (reference.path !== ordinaryPath)
+        return resultFailure("SOURCE_INVALID", "Accepted reuse source belongs to another batch", { file: selected.file });
+      const bytes = await loadedBytes(snapshot.project, reference.path);
+      if (!bytes.ok) return bytes;
+      try {
+        const record = ChangeRecordSchema.safeParse(parseYaml(new TextDecoder("utf-8", { fatal: true }).decode(bytes.data), { uniqueKeys: true }));
+        if (!record.success || record.data.target !== selected.file || record.data.id !== batch.id ||
+            record.data.version !== version || record.data.base_hash !== batch.baseRevision || sha256Bytes(bytes.data) !== reference.sha256)
+          return resultFailure("SOURCE_INVALID", "Accepted reuse source does not identify this file and batch", { file: reference.path });
+      } catch {
+        return resultFailure("SOURCE_INVALID", "Accepted reuse source is not valid UTF-8 YAML", { file: reference.path });
+      }
     }
-  }
-  if (reference.path !== ordinaryPath || batch.changes.decisions.length > 0) {
-    const graph = batch.changes.graph;
-    if (input.migration && (graph.nodes.set.length + graph.nodes.remove.length + graph.add.length + graph.remove.length +
-        graph.artifactBindings.set.length + graph.artifactBindings.removeOwners.length + graph.testCoverage.set.length +
-        graph.testCoverage.removeTests.length + graph.interfaceExports.set.length + graph.interfaceExports.remove.length +
-        graph.dependencyUses.set.length + graph.dependencyUses.remove.length !== 0)) return resultSuccess(null);
-    const latest = [...reads.batches!.values()].reverse().find(candidate => candidate.validation.stage === "tdd" &&
-      (candidate.changes.decisions.some(decision => decision.action !== "add" && decision.before.file === selected.file ||
-        (decision.action === "add" || decision.action === "modify") && decision.placement?.file === selected.file) ||
-        candidate.changes.graph.nodes.set.some(node => node.layer === "tdd" && node.file === selected.file)));
-    const documents = snapshot.documents.filter(document => document.file === selected.file);
-    const chunks = snapshot.chunks.filter(chunk => chunk.file === selected.file);
-    const document = documents[0];
-    const decisions = new Map(batch.changes.decisions.map(decision => [decision.id, decision]));
-    if (latest?.id !== batch.id || documents.length !== 1 || document === undefined ||
-        document.chunks.length !== chunks.length || batch.changes.decisions.length !== chunks.length || decisions.size !== chunks.length ||
-        chunks.some(chunk => {
-          const decision = decisions.get(chunk.id), ranges = document.chunks.filter(range => range.id === chunk.id);
-          const range = ranges[0];
-          return decision?.action !== "keep" || ranges.length !== 1 || range === undefined ||
-            chunk.source.sha256 !== range.sha256 || digest(chunk.content) !== range.sha256 ||
-            canonical(decision.before) !== canonical({ file: document.file, documentSha256: document.sha256, range });
-        })) return resultSuccess(null);
+    if (reference.path !== ordinaryPath || batch.changes.decisions.length > 0) {
+      const graph = batch.changes.graph;
+      if (input.migration && (graph.nodes.set.length + graph.nodes.remove.length + graph.add.length + graph.remove.length +
+          graph.artifactBindings.set.length + graph.artifactBindings.removeOwners.length + graph.testCoverage.set.length +
+          graph.testCoverage.removeTests.length + graph.interfaceExports.set.length + graph.interfaceExports.remove.length +
+          graph.dependencyUses.set.length + graph.dependencyUses.remove.length !== 0)) return resultSuccess(null);
+      const latest = [...reads.batches!.values()].reverse().find(candidate => candidate.validation.stage === "tdd" &&
+        (candidate.changes.decisions.some(decision => decision.action !== "add" && decision.before.file === selected.file ||
+          (decision.action === "add" || decision.action === "modify") && decision.placement?.file === selected.file) ||
+          candidate.changes.graph.nodes.set.some(node => node.layer === "tdd" && node.file === selected.file)));
+      const documents = snapshot.documents.filter(document => document.file === selected.file);
+      const chunks = snapshot.chunks.filter(chunk => chunk.file === selected.file);
+      const document = documents[0];
+      const decisions = new Map(batch.changes.decisions.map(decision => [decision.id, decision]));
+      if (latest?.id !== batch.id || documents.length !== 1 || document === undefined ||
+          document.chunks.length !== chunks.length || batch.changes.decisions.length !== chunks.length || decisions.size !== chunks.length ||
+          chunks.some(chunk => {
+            const decision = decisions.get(chunk.id), ranges = document.chunks.filter(range => range.id === chunk.id);
+            const range = ranges[0];
+            return decision?.action !== "keep" || ranges.length !== 1 || range === undefined ||
+              chunk.source.sha256 !== range.sha256 || digest(chunk.content) !== range.sha256 ||
+              canonical(decision.before) !== canonical({ file: document.file, documentSha256: document.sha256, range });
+          })) return resultSuccess(null);
+    }
   }
   let source = reads.accepted.get(sourceKey);
   if (source === undefined) {
@@ -1880,8 +1887,6 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       details:view.edges.filter(edge=>edge.rel==="details" && ids.has(edge.dst)),
       tests:view.testCoverage.filter(coverage=>ids.has(coverage.test))};
   };
-  const fileFingerprint=(view:Specs.Snapshot,file:Protocol.SpecFile)=>
-    digest("ait-core:layer-file-design/1\0"+canonical(fileDesign(view,file)));
   const sameFileDesign=(left:Specs.Snapshot,right:Specs.Snapshot,file:Protocol.SpecFile)=>{
     const projection=(view:Specs.Snapshot)=>{
       const design=fileDesign(view,file);
@@ -1942,12 +1947,12 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       const accepted=state.acceptedFiles.filter(entry=>entry.layer==="tdd" && entry.file===binding.tdd);
       if(accepted.length!==1)continue;
       const selected=accepted[0]!;
-      if(selected.designFingerprint!==fileFingerprint(snapshot,binding.tdd))continue;
-      const analysis = await readAcceptedReuseSource({ snapshot, selected, reads: acceptedReads });
+      if(selected.designFingerprint!==layerFileDesignFingerprint(snapshot,binding.tdd))continue;
+      const analysis = await readAcceptedReuseSource({ snapshot, selected, tddEpoch: round.tddEpoch, reads: acceptedReads });
       if (!analysis.ok) return analysis;
       if (analysis.data === null) continue;
       const acceptedSource = analysis.data;
-      if(!normalBinding(acceptedSource,binding) || fileFingerprint(acceptedSource,binding.tdd)!==selected.designFingerprint ||
+      if(!normalBinding(acceptedSource,binding) || layerFileDesignFingerprint(acceptedSource,binding.tdd)!==selected.designFingerprint ||
         !sameFileDesign(snapshot,acceptedSource,binding.tdd))continue;
       const acceptedSnapshot=acceptedSource;
       const reader=createChunkReader({snapshot:acceptedSnapshot});if(!reader.ok)return reader;
@@ -3348,21 +3353,20 @@ async function reviewedMigrationReuse(input: {
     documents: view.documents.filter(document => document.file === reuse.tdd), artifacts: view.artifacts.filter(binding => binding.tdd === reuse.tdd),
     details: view.edges.filter(edge => edge.rel === "details" && ids.has(edge.dst)),
     tests: view.testCoverage.filter(coverage => ids.has(coverage.test)) });
-  const fileFingerprint = (view: Specs.Snapshot) => digest("ait-core:layer-file-design/1\0" + canonical(fileDesign(view)));
   const selected = working.acceptedFiles.filter(accepted => accepted.layer === "tdd" && accepted.file === reuse.tdd);
   if (documents.length !== 1 || document === undefined || chunks.length !== document.chunks.length || selected.length !== 1 ||
-      selected[0]!.designFingerprint !== fileFingerprint(snapshot) || working.pending.some(issue => issue.file === reuse.tdd || issue.file === reuse.target ||
+      selected[0]!.designFingerprint !== layerFileDesignFingerprint(snapshot, reuse.tdd) || working.pending.some(issue => issue.file === reuse.tdd || issue.file === reuse.target ||
         issue.chunk !== undefined && ids.has(issue.chunk)) || snapshot.continuation?.origins.some(origin => origin.file === reuse.tdd &&
         !snapshot.continuation!.resolutions.some(resolution => resolution.originId === origin.id))) return resultSuccess(false);
   const previousDocument = entry.record.manifest.sources.filter(source => source.kind === "chunk" && source.view === "current" &&
     source.projection === "document" && source.id === candidate.tddRoot);
   if (previousDocument.length !== 1 || previousDocument[0]!.state !== "loaded" || previousDocument[0]!.sha256 !== document.sha256 ||
       previousDocument[0]!.version === null || !sameProtocolVersion(previousDocument[0]!.version!, snapshot.version)) return resultSuccess(false);
-  const analysis = await readAcceptedReuseSource({ snapshot, selected: selected[0]!, reads, migration: true });
+  const analysis = await readAcceptedReuseSource({ snapshot, selected: selected[0]!, tddEpoch: round.tddEpoch, reads, migration: true });
   if (!analysis.ok) return analysis;
   if (analysis.data === null) return resultSuccess(false);
   const accepted = analysis.data;
-  if (!normalBinding(accepted, bindings[0]!) || fileFingerprint(accepted) !== selected[0]!.designFingerprint ||
+  if (!normalBinding(accepted, bindings[0]!) || layerFileDesignFingerprint(accepted, reuse.tdd) !== selected[0]!.designFingerprint ||
       canonical(fileDesign(accepted)) !== canonical(fileDesign(snapshot))) return resultSuccess(false);
   const acceptedDispositions = accepted.migration?.dispositions.artifacts.filter(item => item.source_path === reuse.sourcePath) ?? [];
   const acceptedOrigins = accepted.migration?.artifacts.filter(item => item.path === reuse.sourcePath) ?? [];
@@ -4179,7 +4183,8 @@ export async function verifyGeneration(input: {
   changedFiles: Protocol.ProjectPath[];
 }): Protocol.AsyncResult<Protocol.CheckReport> {
   const object = plainRecord(input);
-  if (object === null || !exactKeys(object, ["project", "version", "snapshot", "changedFiles"])) {
+  if (object === null || !exactKeys(object, ["project", "version", "snapshot", "changedFiles"]) ||
+      !validGenerationProject(object.project) || plainRecord(object.snapshot) === null) {
     return resultFailure("USAGE_ERROR", "verifyGeneration input is invalid");
   }
   const version = parseVersionRef(object.version, "input.version");

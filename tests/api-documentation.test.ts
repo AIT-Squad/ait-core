@@ -13,7 +13,8 @@ import { resolveProjectRoot } from "../src/foundation/root.js";
 import { listVersions, projectContext } from "../src/api/read-models.js";
 import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import { normalizeTargetFile } from "../src/new-model/validator.js";
-import { readRecords } from "../src/evidence/registry.js";
+import { bindSources, readRecords } from "../src/evidence/registry.js";
+import type { Manifest } from "../src/evidence/registry.js";
 
 // Documentation is an independently governed artifact. Only temporary fixtures
 // below are written directly; the real project specification is always read-only.
@@ -59,7 +60,7 @@ function fences(markdown: string): Fence[] {
 
 function nodeExamples(): string[] {
   return fences(document(DOCS[0]))
-    .filter((fence) => fence.language === "ts" && /from ["']ait-core["']/.test(fence.text))
+    .filter((fence) => fence.language === "ts" && (/from ["']ait-core["']/.test(fence.text) || /^export async function /m.test(fence.text)))
     .map((fence) => fence.text);
 }
 
@@ -79,6 +80,24 @@ function exampleContaining(fragment: string): string {
   const examples = nodeExamples().filter((example) => example.includes(fragment));
   expect(examples, `One executable Node example must contain ${fragment}`).toHaveLength(1);
   return examples[0]!;
+}
+
+// The reference labels these fragments as using the bindings of another example.
+// Join the fragments into one module and keep each shared import binding once.
+function withDocumentedImports(...fragments: string[]): string {
+  const bindings = new Map<string, string>();
+  return fragments.map((fragment) => fragment.replace(/^import (type )?\{ ([^}]+) \} from (["']ait-core["']);$/gm,
+    (_line, typeOnly: string | undefined, imports: string, module: string) => {
+      const unique = imports.split(", ").filter((binding) => {
+        const kind = typeOnly ?? "value";
+        const previous = bindings.get(binding);
+        if (previous === kind || previous === "value") return false;
+        expect(previous, `Duplicate local binding in a documented example: ${binding}`).toBeUndefined();
+        bindings.set(binding, kind);
+        return true;
+      });
+      return unique.length === 0 ? "" : `import ${typeOnly ?? ""}{ ${unique.join(", ")} } from ${module};`;
+    })).join("\n");
 }
 
 function unwrap<T extends object>(result: ApiResult<T>): T {
@@ -246,11 +265,11 @@ function copyHistoricalProject(from: string, folder: string): string {
   return cwd;
 }
 
-function replaceHistoricalPayload(cwd: string, relativeIndex: string, id: string, payload: object): void {
+function replaceHistoricalPayload(cwd: string, relativeIndex: string, id: string, payload: object, roundSourceId?: string): void {
   const indexFile = path.join(cwd, relativeIndex);
   const recordFile = path.join(path.dirname(indexFile), "records", hash(id) + ".json");
   const envelope = JSON.parse(fs.readFileSync(recordFile, "utf8")) as {
-    record: { id: string; payloadBase64: string; payloadHash: string };
+    record: { id: string; payloadBase64: string; payloadHash: string; manifest: Manifest };
   };
   const index = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { records: { id: string; sha256: string }[] };
   const entries = index.records.filter((entry) => entry.id === id);
@@ -259,8 +278,16 @@ function replaceHistoricalPayload(cwd: string, relativeIndex: string, id: string
   const payloadBytes = Buffer.from(JSON.stringify(payload) + "\n");
   envelope.record.payloadBase64 = payloadBytes.toString("base64");
   envelope.record.payloadHash = hash(payloadBytes);
-  // The existing index and envelope are canonical JSON. Replacing their leaf
-  // values keeps the on-disk key order while binding both to the new payload.
+  if (roundSourceId !== undefined) {
+    const manifest = envelope.record.manifest;
+    const sources = manifest.sources.filter((entry) => entry.kind !== "command" || entry.id !== roundSourceId);
+    expect(sources).toHaveLength(manifest.sources.length - 1);
+    const binding = bindSources({ policyVersion: manifest.policyVersion, sources });
+    if (!binding.ok) throw new Error(binding.code + ": " + binding.error);
+    manifest.fingerprint = binding.data.fingerprint;
+    manifest.sources = sources;
+  }
+  // Keep the canonical key order of the stored envelope and index when rebinding their bytes.
   const envelopeBytes = Buffer.from(JSON.stringify(envelope) + "\n");
   entries[0]!.sha256 = hash(envelopeBytes);
   fs.writeFileSync(recordFile, envelopeBytes);
@@ -322,7 +349,17 @@ function fsd(id,title,api=''){const text=id.endsWith(':TEST')?testCriteria(id):'
 function moduleBinding(which,units,previous){const isRoot=which===root,owner=isRoot?rootTest:leafTest;return {test_chunk:which+':TEST',kind:'module',test_tdd_roots:previous?.test_tdd_roots??[owner],subjects:isRoot?[root+':engine']:[leaf+':greeting',leaf+':obsolete'],child_tests:isRoot?[leaf+':TEST']:[],unit_targets:units,runs:previous?.runs??(isRoot?[{id:'module_root',test_tdd_root:owner,scenario_chunk:owner+':TEST'},{id:'module_root_independent',test_tdd_root:owner,scenario_chunk:owner+':TEST'}]:[{id:'module_leaf',test_tdd_root:owner,scenario_chunk:owner+':TEST'}])};}
 function unitBinding(owner,testRoot,run){return {test_chunk:owner+':TEST',kind:'unit',subjects:[owner],test_tdd_roots:[testRoot],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:testRoot,scenario_chunk:null}]};}
 let round=1;
-const calls=[],delivered=[];let observedBusinessFailure=null;
+const calls=[],delivered=[];
+const testStarts=path.resolve('scratch','test-starts.txt');
+const moduleFailure=path.resolve('scratch','fail-leaf-module');
+let standaloneEvidence, failedConfirmation, finalEvidence;
+function startedRuns(){return fs.existsSync(testStarts)?fs.readFileSync(testStarts,'utf8').trim().split('\n').filter(Boolean):[];}
+function checkStarts(previous,expected){
+  const actual=startedRuns().slice(previous);
+  assert.deepEqual([...actual].sort(),[...expected].sort(),'Actual TEST callbacks started');
+  if(actual.includes('module_leaf')&&actual.includes('unit_greeting'))assert.ok(actual.indexOf('module_leaf')>actual.indexOf('unit_greeting'));
+  for(const rootRun of ['module_root','module_root_independent'])if(actual.includes(rootRun))assert.ok(actual.indexOf(rootRun)>actual.indexOf('module_leaf'));
+}
 const nextId=()=>randomUUID().replaceAll('-','_');
 function graphFacts(graph){
   assert.ok(Array.isArray(graph.specs)&&Array.isArray(graph.edges),'Read the actual public graph projection');
@@ -395,14 +432,15 @@ function artifactFor(delivery){
   const isRoot=delivery.target_file.includes('root_module'),expected=round===1?'Hello, Ada!':'Welcome, Ada!',quality=isRoot?'quality_root':'quality_leaf';
   const lines=['import test from "node:test";','import assert from "node:assert/strict";','import fs from "node:fs";','import {fileURLToPath} from "node:url";','import * as api from "../src/greeting.mjs";',
     'const greetingFile=fileURLToPath(new URL("../src/greeting.mjs",import.meta.url)),legacyFile=fileURLToPath(new URL("../src/obsolete.mjs",import.meta.url));',
+    'function observed(name,body){test(name,()=>{fs.appendFileSync('+JSON.stringify(testStarts)+',name+"\\n");return body();});}',
     'function expectCode(call,code){assert.throws(call,{code});}',
     'function expectExports(value,names){assert.deepEqual(Object.keys(value).sort(),[...names].sort());}',
     'function greetingContract(){expectExports(api,["greet"]);assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.equal(typeof api.greet("Ada"),"string");assert.ok(api.greet("Ada").endsWith("!"));expectCode(()=>api.greet(42),"USAGE_ERROR");expectCode(()=>api.greet("closed"),"PHASE_NOT_OPEN");expectCode(()=>api.greet("unavailable"),"SOURCE_UNAVAILABLE");}',
     'async function legacyContract(){assert.equal(fs.existsSync(legacyFile),true);const old=await import("../src/obsolete.mjs");expectExports(old,["oldGreeting"]);assert.equal(old.oldGreeting("Ada"),"old Ada");expectCode(()=>old.oldGreeting(42),"USAGE_ERROR");expectCode(()=>old.oldGreeting("closed"),"PHASE_NOT_OPEN");expectCode(()=>old.oldGreeting("unavailable"),"SOURCE_UNAVAILABLE");}',
-    'test('+JSON.stringify(quality)+',()=>{expectExports({greet(){}},["greet"]);assert.throws(()=>expectExports({},["greet"]),{code:"ERR_ASSERTION"});assert.throws(()=>expectExports({greet(){},extra(){}},["greet"]),{code:"ERR_ASSERTION"});expectCode(()=>{throw Object.assign(Error("known"),{code:"USAGE_ERROR"});},"USAGE_ERROR");assert.throws(()=>expectCode(()=>{},"USAGE_ERROR"),{code:"ERR_ASSERTION"});assert.throws(()=>expectCode(()=>{throw Object.assign(Error("wrong"),{code:"OTHER"});},"USAGE_ERROR"),{code:"ERR_ASSERTION"});});',
-    'test('+JSON.stringify(isRoot?'module_root':'module_leaf')+',async()=>{greetingContract();await legacyContract();});'];
-  if(isRoot)lines.push('test("module_root_independent",async()=>{const before=fs.readFileSync(greetingFile);greetingContract();await legacyContract();assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.deepEqual(fs.readFileSync(greetingFile),before);});');
-  else{lines.push('test("unit_greeting",()=>greetingContract());','test("unit_obsolete",async()=>legacyContract());');}
+    'observed('+JSON.stringify(quality)+',()=>{expectExports({greet(){}},["greet"]);assert.throws(()=>expectExports({},["greet"]),{code:"ERR_ASSERTION"});assert.throws(()=>expectExports({greet(){},extra(){}},["greet"]),{code:"ERR_ASSERTION"});expectCode(()=>{throw Object.assign(Error("known"),{code:"USAGE_ERROR"});},"USAGE_ERROR");assert.throws(()=>expectCode(()=>{},"USAGE_ERROR"),{code:"ERR_ASSERTION"});assert.throws(()=>expectCode(()=>{throw Object.assign(Error("wrong"),{code:"OTHER"});},"USAGE_ERROR"),{code:"ERR_ASSERTION"});});',
+    'observed('+JSON.stringify(isRoot?'module_root':'module_leaf')+',async()=>{greetingContract();await legacyContract();'+(isRoot?'':'assert.ok(!fs.existsSync('+JSON.stringify(moduleFailure)+'),"Leaf module fixture fails while its external trigger exists");')+'});'];
+  if(isRoot)lines.push('observed("module_root_independent",async()=>{const before=fs.readFileSync(greetingFile);greetingContract();await legacyContract();assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.deepEqual(fs.readFileSync(greetingFile),before);});');
+  else{lines.push('observed("unit_greeting",()=>greetingContract());','observed("unit_obsolete",async()=>legacyContract());');}
   return lines.join('\n')+'\n';
 }
 function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
@@ -416,28 +454,80 @@ const host={
   async review(context){return {protocol:'interface-review/1',mutationId:nextId(),requestFingerprint:context.request_fingerprint,reviewer:{kind:'model',identity:'actual-docs-consumer'},items:context.targets.map(target=>{const source=context.sources.find(item=>item.chunk_id===target.target_chunk);assert.ok(source);const api=/export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];assert.ok(api);const line=source.content.split('\n').findIndex(value=>value.includes('export function'))+1;assert.ok(line>0);const anchor={sourceId:source.source_id,startLine:line,endLine:line};return {targetChunk:target.target_chunk,sourceFingerprint:target.source_fingerprint,checks:target.criteria.map(criterion=>({criterion,verdict:'supported',rationale:'实际表格定义必填字符串、结果及稳定失败，宿主逐项核对消费。',anchors:[anchor]})),scenarios:target.required_scenario_kinds.map((kind,index)=>({id:kind+'_'+index,kind,api,inputJson:JSON.stringify(kind==='invalid_input'?42:kind==='state_boundary'?'closed':kind==='failure_recovery'?'unavailable':'Ada'),expectedResultJson:JSON.stringify(kind==='success'||kind==='compatibility'?(round===1?'Hello, Ada!':'Welcome, Ada!'):{settled:'rejected',error:{code:kind==='invalid_input'?'USAGE_ERROR':kind==='state_boundary'?'PHASE_NOT_OPEN':'SOURCE_UNAVAILABLE'}}),continuation:'await真实结果；失败报告真实原因并停止本次调用。',basis:[anchor]}))};})};},
   async generate(delivery){assert.equal(Buffer.byteLength(delivery.content),delivery.bytes);assert.equal(createHash('sha256').update(delivery.content).digest('hex'),delivery.sha256);assert.ok(delivery.content.includes(delivery.tdd_root));assert.ok(delivery.content.includes('[PRD]-product'));fs.mkdirSync(path.dirname(delivery.target_file),{recursive:true});fs.writeFileSync(delivery.target_file,artifactFor(delivery));delivered.push({version:delivery.version,root:delivery.tdd_root,token:delivery.generation_token,target:delivery.target_file});},
   async removeTarget(delivery){assert.fail('Ordinary iteration unexpectedly delivered a deletion for '+delivery.target_file);},
-  async acceptance(required,version){assert.ok(required.required_runs.length>0);const runs=required.required_runs.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
-    if(round===1&&observedBusinessFailure===null){const api=createCoreApi(),failedRuns=runs.map((run,index)=>index===0?{...run,command:'"'+process.execPath+'" -e "process.exit(7)"'}:run);
-      unwrap(await api.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:failedRuns}}));
-      observedBusinessFailure=await api.acceptance.run();assert.equal(observedBusinessFailure.ok,true);assert.equal(observedBusinessFailure.data.ran,true);assert.equal(observedBusinessFailure.data.passed,false);assert.equal(observedBusinessFailure.data.exitCode,7);calls.push('actual-business-failure');}
-    return {command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}};}
+  async acceptance(required,version){
+    const runs=required.required_runs.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
+    const input={command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}};
+    if(round===1){
+      const api=createCoreApi();
+      unwrap(await api.acceptance.set(input));
+      const before=fixtureArtifacts();
+      let offset=startedRuns().length;
+      fs.writeFileSync(moduleFailure,'force one real module assertion to fail');
+      // A failed acceptance business result still returns a CLI success envelope.
+      const failed=unwrap(cliResult(0,['acceptance','run']));
+      assert.deepEqual([failed.ran,failed.passed,failed.exitCode],[true,false,1]);
+      assert.equal(failed.layered.complete,false);
+      checkStarts(offset,initialStarts);
+      const evidence=failedRound(failed.layered);
+      fs.unlinkSync(moduleFailure);
+      assert.deepEqual(fixtureArtifacts(),before);
+      offset=startedRuns().length;
+      const retried=unwrap(await api.acceptance.run());
+      standaloneEvidence=passedRound(retried);
+      checkRetry(evidence,standaloneEvidence);
+      checkStarts(offset,retryStarts);
+    }
+    return input;
+  },
 };
 
 const testRuns=['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete'];
-function confirmedEvidence(result){
-  assert.equal(result.passed,true);
-  const {ran,passed,exitCode,layered}=result.acceptance;
-  assert.deepEqual({ran,passed,exitCode},{ran:true,passed:true,exitCode:0});
-  assert.equal(layered.complete,true);
+const retryStarts=['module_leaf','module_root','module_root_independent'];
+const initialStarts=['module_leaf','quality_leaf','quality_root','unit_greeting','unit_obsolete'];
+function fixtureArtifacts(){return Object.values(targets).map(target=>fs.readFileSync(target));}
+function evidenceByRun(layered){
   assert.deepEqual(layered.required_runs.map(run=>run.id).sort(),testRuns);
   assert.deepEqual(layered.evidence.map(item=>item.run_id).sort(),testRuns);
+  assert.equal(new Set(layered.evidence.map(item=>item.evidence_id)).size,testRuns.length);
+  return new Map(layered.evidence.map(item=>[item.run_id,item]));
+}
+function passedRound({ran,passed,exitCode,layered}){
+  assert.deepEqual({ran,passed,exitCode},{ran:true,passed:true,exitCode:0});
+  assert.equal(layered.complete,true);
   for(const item of layered.evidence){
     assert.deepEqual([item.status,item.exit_code,item.signal,item.reason,item.log_ref],['passed',0,null,null,null]);
     assert.ok(Number.isFinite(Date.parse(item.started_at))&&Date.parse(item.finished_at)>=Date.parse(item.started_at));
   }
-  const ids=new Set(layered.evidence.map(item=>item.evidence_id));
-  assert.equal(ids.size,testRuns.length);
-  return ids;
+  return evidenceByRun(layered);
+}
+function failedRound(layered){
+  const evidence=evidenceByRun(layered), leaf=evidence.get('module_leaf');
+  assert.equal(layered.complete,false);
+  assert.equal(leaf.status,'failed');
+  assert.equal(leaf.exit_code,1);
+  assert.ok(leaf.started_at!==null&&leaf.finished_at!==null);
+  for(const id of retryStarts.slice(1)){
+    const root=evidence.get(id);
+    assert.deepEqual([root.status,root.started_at,root.finished_at,root.exit_code],['not_run',null,null,null]);
+  }
+  for(const id of initialStarts.filter(id=>id!=='module_leaf')){
+    const item=evidence.get(id);
+    assert.deepEqual([item.status,item.exit_code],['passed',0]);
+    assert.ok(item.started_at!==null&&item.finished_at!==null);
+  }
+  return evidence;
+}
+function checkRetry(previous,current){
+  for(const [id,item] of current){
+    const prior=previous.get(id);
+    if(retryStarts.includes(id))assert.notEqual(item.evidence_id,prior.evidence_id,'A newly started run has new evidence: '+id);
+    else assert.deepEqual([item.evidence_id,item.started_at,item.finished_at],
+      [prior.evidence_id,prior.started_at,prior.finished_at],'A passing prerequisite keeps its original execution: '+id);
+  }
+}
+function checkNewRound(previous,current){
+  const priorIds=new Set([...previous.values()].map(item=>item.evidence_id));
+  for(const item of current.values())assert.ok(!priorIds.has(item.evidence_id),'A full round reruns '+item.run_id);
 }
 function cliResult(exitCode,args){
   const result=spawnSync(process.execPath,[cliBin,...args],{encoding:'utf8',windowsHide:true,timeout:240000,maxBuffer:8*1024*1024});
@@ -451,12 +541,71 @@ function cliEvolution(args,evolution,contextToken,expected=0){
   fs.writeFileSync(file,JSON.stringify(evolution),'utf8');
   return cliResult(expected,[...args,'--evolution-file',file,...(contextToken===undefined?[]:['--context-token',contextToken])]);
 }
-function verifyCurrentConfirmations(version,first){
-  const firstIds=confirmedEvidence(first);
-  if(round!==2)return;
-  const second=cliResult(0,['version','confirm',version]);
-  assert.equal(second.ok,true,JSON.stringify(second));
-  for(const id of confirmedEvidence(second.data))assert.ok(!firstIds.has(id),'Each run has a new execution identity');
+async function prepareCurrentConfirmation(api,version){
+  if(round===2){
+    const before=fixtureArtifacts();
+    const offset=startedRuns().length;
+    fs.writeFileSync(moduleFailure,'force a failure in the first final confirmation');
+    const rejected=cliResult(1,['version','confirm',version]);
+    assert.equal(rejected.ok,false);
+    assert.equal(rejected.code,'ACCEPTANCE_FAILED');
+    const inspected=cliResult(0,['version','status',version,'--inspect']);
+    assert.equal(inspected.ok,true);
+    assert.equal(inspected.data.phase,'tdd-confirm');
+    assert.equal(inspected.data.confirmation.state,'missing');
+    assert.deepEqual(inspected.data.acceptance,unwrap(await api.version.inspect({version})).acceptance);
+    failedConfirmation=failedRound(inspected.data.acceptance);
+    assert.deepEqual(unwrap(await api.search.baselineSummary({scope:'prd'})).items.map(item=>item.id).sort(),[prd,prd+':greeting',prd+':obsolete']);
+    const early=await api.version.merge({version});
+    assert.equal(early.ok,false);
+    assert.equal(early.code,'CONFIRMATION_REQUIRED');
+    checkStarts(offset,initialStarts);
+    fs.unlinkSync(moduleFailure);
+    assert.deepEqual(fixtureArtifacts(),before);
+  }
+  return startedRuns().length;
+}
+let firstConfirmationCodeFingerprint;
+async function verifyCurrentConfirmations(api,version,first,offset){
+  assert.deepEqual([first.version,first.passed],[version,true]);
+  assert.match(first.code_result,/^[0-9a-f]{40,64}$/u);
+  const firstEvidence=passedRound(first.acceptance);
+  if(round===1){
+    checkStarts(offset,testRuns);
+    checkNewRound(standaloneEvidence,firstEvidence);
+    finalEvidence=firstEvidence;
+    const artifacts=Object.values(targets).sort((left,right)=>left.localeCompare(right)).map(file=>({
+      path:file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+    }));
+    firstConfirmationCodeFingerprint=createHash('sha256').update(JSON.stringify(artifacts)).digest('hex');
+  }else{
+    checkStarts(offset,retryStarts);
+    checkRetry(failedConfirmation,firstEvidence);
+    const afterRetry=startedRuns().length;
+    const second=cliResult(0,['version','confirm',version]);
+    assert.equal(second.ok,true,JSON.stringify(second));
+    finalEvidence=passedRound(second.data.acceptance);
+    checkNewRound(firstEvidence,finalEvidence);
+    checkStarts(afterRetry,testRuns);
+    const current=unwrap(await api.version.inspect({version}));
+    assert.equal(current.confirmation.state,'valid');
+    assert.equal(current.acceptance.complete,true);
+    const currentIds=new Set(second.data.acceptance.layered.evidence.map(item=>item.evidence_id));
+    const currentEvidence=current.acceptance.evidence.filter(item=>currentIds.has(item.evidence_id));
+    assert.deepEqual(evidenceByRun({...current.acceptance,evidence:currentEvidence}),finalEvidence);
+  }
+  return startedRuns().length;
+}
+async function verifyActualMerge(api,version,merged,offset){
+  assert.deepEqual([merged.version,merged.git,merged.tag_created],[version,'committed',true]);
+  assert.match(merged.commit,/^[0-9a-f]{40,64}$/u);
+  checkStarts(offset,[]);
+  const current=unwrap(await api.version.inspect({version}));
+  assert.equal(current.phase,'merged');
+  assert.equal(current.bindings.docs_ref,version);
+  assert.equal(current.bindings.docs_commit,null);
+  assert.equal(current.acceptance.complete,true);
+  assert.deepEqual(evidenceByRun(current.acceptance),finalEvidence);
 }
 function checkWritten(result,decisions,touched){
   assert.equal(result.mode,'written');
@@ -464,34 +613,64 @@ function checkWritten(result,decisions,touched){
   assert.deepEqual([...result.chunks].sort(),[...touched].sort(),'written touched chunks');
   assert.deepEqual(result.evolution.staged_deletions,[]);
 }
+function currentPrd(discussion,request,expected){
+  assert.equal(discussion.mode,'discussion-context');
+  assert.equal(discussion.id,prd);
+  const context=discussion.evolution;
+  assert.equal(context.original_request,request);
+  assert.deepEqual(context.scope,{root_id:prd,file:fileOf(prd),layer:'prd'});
+  const documents=context.sources.filter(item=>item.file===context.scope.file&&item.view==='current'&&item.state==='active'&&item.projection==='document');
+  assert.equal(documents.length,1,'The model receives one entire current PRD');
+  const source=documents[0];
+  assert.deepEqual(source.covered_chunks.map(item=>item.id).sort(),Object.keys(expected).sort());
+  assert.deepEqual(context.required_decisions.map(item=>item.id).sort(),Object.keys(expected).sort());
+  const chunks=new Map([...source.content.matchAll(/^<!-- @id:(.+) -->$/gm)].map((marker,index,markers)=>
+    [marker[1],source.content.slice(marker.index,markers[index+1]?.index)]));
+  assert.deepEqual([...chunks.keys()].sort(),Object.keys(expected).sort());
+  for(const [id,text] of Object.entries(expected)){
+    const raw=chunks.get(id);
+    assert.equal(raw.trimEnd(),text.trimEnd(),'Complete current text of '+id);
+    assert.ok(discussion.background.includes(text.trimEnd()));
+  }
+  assert.equal(source.hash,createHash('sha256').update(source.content).digest('hex'));
+  return source.content;
+}
 async function exerciseSparseDocuments(api){
-  const version='v0.3',request='只调整现行问候条款，随后分别核对空差异与图关系。';
+  const version='v0.3',request='请让默认问候更亲切，保持现有兼容性。\n另需安静模式只显示错误，并能稳定导出问候记录。';
   assert.equal(cliResult(0,['version','create',version]).ok,true);
-  const requirementId=prd+':greeting', untouched=prd+':obsolete', file=fileOf(prd);
+  const requirementId=prd+':greeting', untouched=prd+':obsolete';
+  const rootText=spec(prd,'完整产品规划','明确一份PRD、持续演进、模块和逐文件测试目标。');
   const nodeText=requirement(requirementId,'同一身份的节点调用修改');
   const untouchedText=requirement(untouched,'既有问候的兼容性');
-  const fromNode=await applyPrdRevision(api,prd,request,context=>{
-    assert.ok(context.required_decisions.some(item=>item.id===requirementId));
-    return {id:requirementId,content:nodeText,reason:'Only this existing requirement changes'};
+  const beforeNode={ [prd]:rootText,[requirementId]:requirement(requirementId,'可验证问候'),[untouched]:untouchedText };
+  const beforeGraphChange=unwrap(await api.graph.export({version}));
+  const fromNode=await applyPrdRevision(api,prd,request,async discussion=>{
+    const complete=currentPrd(discussion,request,beforeNode);
+    const marker=/^<!-- @id:(.+) -->\n## 可验证问候$/m.exec(complete);
+    assert.ok(marker);
+    return {id:marker[1],action:'modify',content:nodeText,reason:'Only this existing requirement changes'};
   });
   checkWritten(fromNode,[{id:requirementId,action:'modify'}],[requirementId]);
   assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
-  checkWritten(await applyPrdRevision(api,prd,request,()=>null),[],[]);
+  let expected={...beforeNode,[requirementId]:nodeText};
+  checkWritten(await applyPrdRevision(api,prd,request,async discussion=>{
+    currentPrd(discussion,request,expected);
+    return null;
+  }),[],[]);
+  assert.deepEqual(graphFacts(unwrap(await api.graph.export({version}))).edges,graphFacts(beforeGraphChange).edges);
   assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
   const args=['prd','create',prd], analyze={protocol:'spec-evolution/1',kind:'analyze',userRequest:request};
   const discussed=()=>{
     const result=cliEvolution(args,analyze);
     assert.equal(result.ok,true,JSON.stringify(result));
-    assert.equal(result.data.mode,'discussion-context');
-    assert.equal(result.data.evolution.original_request,request);
-    return result.data;
+    const content=currentPrd(result.data,request,expected);
+    return {discussion:result.data,content};
   };
-  const currentDocument=context=>context.evolution.sources.find(item=>item.file===file&&item.view==='current'&&item.projection==='document').content;
-  const current=discussed(), original=currentDocument(current);
-  assert.ok(original.includes(nodeText));
-  assert.ok(original.includes(untouchedText));
-  const beforeHash=current.evolution.required_decisions.find(item=>item.id===requirementId).before_hash;
-  const change={id:requirementId,action:'modify',before_hash:beforeHash,reason:'Revise one existing clause through the CLI carrier',content:requirement(requirementId,'同一身份的命令行修改')};
+  const {discussion:current,content:original}=discussed();
+  const selected=/^<!-- @id:(.+) -->\n## 同一身份的节点调用修改$/m.exec(original);
+  assert.ok(selected);
+  const beforeHash=current.evolution.required_decisions.find(item=>item.id===selected[1]).before_hash;
+  const change={id:selected[1],action:'modify',reason:'Revise one existing clause through the CLI carrier',content:requirement(requirementId,'同一身份的命令行修改')};
   const proposal={...analyze,kind:'apply',decisions:[change],graph:graph()};
   const invalidGraph=graph();invalidGraph.nodes.remove.push(untouched);
   const beforeStatus=unwrap(await api.version.status({version}));
@@ -509,22 +688,35 @@ async function exerciseSparseDocuments(api){
       assert.equal(result.details?.effect,'none');
     }
   }
+  const wrongHash={...proposal,decisions:[{...change,before_hash:'0'.repeat(64)}]};
+  for(const result of [await api.prd.create({id:prd,contextToken:current.context_token,evolution:wrongHash}),cliEvolution(args,wrongHash,current.context_token,1)]){
+    assert.equal(result.ok,false);
+    assert.equal(result.code,'CONTEXT_TOKEN_STALE');
+    assert.equal(result.details?.effect,'none');
+  }
   assert.deepEqual(unwrap(await api.version.status({version})),beforeStatus);
   assert.deepEqual(unwrap(await api.graph.export({version})),beforeGraph);
-  assert.equal(currentDocument(discussed()),original);
+  assert.equal(discussed().content,original);
   const modified=cliEvolution(args,proposal,current.context_token);
   assert.equal(modified.ok,true,JSON.stringify(modified));
   checkWritten(modified.data,[{id:requirementId,action:'modify'}],[requirementId]);
-  const after=discussed(), afterDocument=currentDocument(after);
-  assert.ok(afterDocument.includes(untouchedText));
-  assert.ok(afterDocument.includes(change.content));
+  expected={...expected,[requirementId]:change.content};
+  const {discussion:afterOmitted}=discussed();
+  const supplied={...change,content:requirement(requirementId,'显式核对原摘要的问候修改'),
+    before_hash:afterOmitted.evolution.required_decisions.find(item=>item.id===change.id).before_hash};
+  assert.notEqual(supplied.before_hash,beforeHash);
+  const checked=cliEvolution(args,{...proposal,decisions:[supplied]},afterOmitted.context_token);
+  assert.equal(checked.ok,true,JSON.stringify(checked));
+  checkWritten(checked.data,[{id:requirementId,action:'modify'}],[requirementId]);
+  expected={...expected,[requirementId]:supplied.content};
+  const {discussion:after,content:afterDocument}=discussed();
   const statusAfter=unwrap(await api.version.status({version}));
   assert.deepEqual(statusAfter.by_action,{modify:1});
   const empty=cliEvolution(args,{...proposal,decisions:[]},after.context_token);
   assert.equal(empty.ok,true,JSON.stringify(empty));
   checkWritten(empty.data,[],[]);
   assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1});
-  assert.equal(currentDocument(discussed()),afterDocument);
+  assert.equal(discussed().content,afterDocument);
   unwrap(await api.prd.confirm());
 
   const edgeFor=id=>({src:id,dst:root,rel:'derives'});
@@ -572,6 +764,39 @@ async function exerciseSparseDocuments(api){
   const cliStatus=cliResult(0,['version','status',version]);
   assert.equal(cliStatus.ok,true,JSON.stringify(cliStatus));
   assert.deepEqual(cliStatus.data.by_action,{modify:1});
+
+  // Return to the PRD through its public layer lifecycle before adding independent requirements.
+  unwrap(await api.prd.revert());
+  const visibility=prd+':visibility',format=prd+':format';
+  const visibilityText=spec(visibility,'输出可见性','**用户故事:** 作为操作员，我希望在安静模式中隐藏普通消息。\n#### 验收标准\n1. 安静模式只输出诊断消息。');
+  const formatText=spec(format,'导出格式','**用户故事:** 作为集成人员，我希望能用于导出审计的问候记录。\n#### 验收标准\n1. 导出返回 UTF-8 JSON，含原始姓名及问候字段。');
+  const added=await applyPrdRevision(api,prd,request,async discussion=>{
+    currentPrd(discussion,request,expected);
+    const context=discussion.evolution;
+    return {id:visibility,action:'add',reason:'现行问候和兼容性均不涉及诊断可见性，原来源 '+context.source_revision,
+      content:visibilityText,placement:{file:context.scope.file,after_chunk:untouched}};
+  });
+  checkWritten(added,[{id:visibility,action:'add'}],[visibility]);
+  expected={...expected,[visibility]:visibilityText};
+  const formatDiscussion=cliEvolution(args,analyze);
+  assert.equal(formatDiscussion.ok,true);
+  currentPrd(formatDiscussion.data,request,expected);
+  const context=formatDiscussion.data.evolution;
+  const addGraph=graph();
+  addGraph.nodes.set.push(node(format,context.scope.file,'prd',prd,'responsibility'));
+  const addedThroughCli=cliEvolution(args,{...analyze,kind:'apply',graph:addGraph,decisions:[{
+    id:format,action:'add',reason:'诊断可见性与已有问候条款均不定义导出，原来源 '+context.source_revision,
+    content:formatText,placement:{file:context.scope.file,after_chunk:visibility},
+  }]},formatDiscussion.data.context_token);
+  assert.equal(addedThroughCli.ok,true);
+  checkWritten(addedThroughCli.data,[{id:format,action:'add'}],[format]);
+  expected={...expected,[format]:formatText};
+  assert.deepEqual(edgeKeys(await readAllEdges()),edgeKeys(expectedFinal));
+  const finalPrd=cliEvolution(args,analyze);
+  assert.equal(finalPrd.ok,true);
+  const finalDocument=currentPrd(finalPrd.data,request,expected);
+  assert.ok(finalDocument.indexOf(visibilityText)<finalDocument.indexOf(formatText));
+  assert.deepEqual(unwrap(await api.version.status({version})).by_action,{modify:1,add:2});
 }
 `;
 
@@ -653,8 +878,15 @@ describe("independently governed public documentation", () => {
 
   it("typechecks complete reference declarations and actual executable TypeScript fences against the public package", () => {
     const examples = nodeExamples(); expect(examples.length).toBeGreaterThanOrEqual(4);
+    const groups = [
+      ["export async function evolve(", "export async function migrateLegacy(", "export async function previewArtifacts("],
+      ["export async function applyPrdRevision(", "export async function addReviewedFsdEdge("],
+      ["export async function resolveOriginal(", "export async function deleteApprovedTarget("],
+    ].map((fragments) => fragments.map(exampleContaining));
+    const shared = new Set(groups.flat());
+    const standalone = [...examples.filter((example) => !shared.has(example)), ...groups.map((group) => withDocumentedImports(...group))];
     const config = ts.readConfigFile(path.join(ROOT, "tsconfig.json"), ts.sys.readFile), options = ts.parseJsonConfigFileContent(config.config, ts.sys, ROOT).options;
-    const virtual = new Map(examples.map((example, index) => [path.join(ROOT, "tests", `documentation-example-${index}.mts`), example]));
+    const virtual = new Map(standalone.map((example, index) => [path.join(ROOT, "tests", `documentation-example-${index}.mts`), example]));
     for (const [index, file] of DOCS.entries()) virtual.set(path.join(ROOT, "tests", `documentation-reference-${index}.mts`), referenceTypes(file));
     const host = ts.createCompilerHost(options), read = host.readFile.bind(host), exists = host.fileExists.bind(host);
     host.readFile = (file) => virtual.get(path.normalize(file)) ?? read(file); host.fileExists = (file) => virtual.has(path.normalize(file)) || exists(file);
@@ -692,15 +924,27 @@ console.log('DOC_RESULT='+JSON.stringify({neighbors,summary:unwrap(await api.sea
   it("executes the complete Node example and its sparse Node and CLI requests with actual confirmation evidence", async () => {
     const cwd = fixtureDirectory();
     const originalExample = exampleContaining("export async function evolve(");
+    const confirm = "const confirmed=unwrap(await core.version.confirm({version}));";
     const merge = "const merged=unwrap(await core.version.merge({version}));";
+    expect(originalExample.split(confirm)).toHaveLength(2);
     expect(originalExample.split(merge)).toHaveLength(2);
-    const example = originalExample.replace(merge, "await verifyOrdinaryReuse(version);\n  verifyCurrentConfirmations(version,confirmed);\n  " + merge)
-      + "\n" + exampleContaining("export async function applyPrdRevision(");
+    const example = withDocumentedImports(
+      originalExample.replace(confirm, "const startOfConfirmation=await prepareCurrentConfirmation(core,version);\n  " + confirm)
+        .replace(merge, "await verifyOrdinaryReuse(version);\n  const startOfMerge=await verifyCurrentConfirmations(core,version,confirmed,startOfConfirmation);\n  "
+          + "const merged=round===1?unwrap(await core.version.merge({version})):unwrap(cliResult(0,['version','merge',version]));"
+          + "\n  await verifyActualMerge(core,version,merged,startOfMerge);"),
+      exampleContaining("export async function applyPrdRevision("),
+      exampleContaining("export async function addReviewedFsdEdge("),
+    );
     const harness = `const cliBin = ${JSON.stringify(BIN)};\n` + HOST_SOURCE + String.raw`
 const first=await evolve(host,'v0.1','建立完整可测试问候产品并保留既有兼容能力');
 assert.equal(first.confirmed.passed,true);assert.ok(first.merged.merged_chunks.includes(greet));
-assert.ok(calls.includes('actual-business-failure'));assert.equal(observedBusinessFailure.data.passed,false);
+assert.ok(standaloneEvidence.has('module_root'));
 const api=createCoreApi();
+const firstConfirmation={
+  evidenceIds:first.confirmed.acceptance.layered.evidence.map(item=>item.evidence_id),
+  codeFingerprint:firstConfirmationCodeFingerprint,
+};
 const firstSummary=unwrap(await api.search.baselineSummary());
 assert.ok(firstSummary.items.some(item=>item.summary===null));
 const oldBytes=fs.readFileSync('src/obsolete.mjs');
@@ -737,9 +981,10 @@ const reverted=unwrap(await api.version.revert({version:'v0.1',confirm:true,expe
 assert.equal(reverted.rollback.remote_changed,false);assert.deepEqual(fs.readFileSync('src/obsolete.mjs'),oldBytes);
 const restored=await import(pathToFileURL(path.resolve('src/greeting.mjs')).href+'?restored');assert.equal(restored.greet('Ada'),'Hello, Ada!');
 await exerciseSparseDocuments(api);
-console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({version,target})=>({version,target}))}));`;
+console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:delivered.map(({version,target})=>({version,target}))}));`;
     const actual = await executeExample(cwd, example, harness, 900_000) as {
       deliveries: { version: string; target: string }[];
+      firstConfirmation: { evidenceIds: string[]; codeFingerprint: string };
       reverted: { rollback: { remote_changed: boolean } };
     };
     const revisedTargets = ["src/greeting.mjs", "tests/leaf_module.test.mjs", "tests/root_module.test.mjs"];
@@ -767,19 +1012,49 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     if (!records.ok) throw new Error(records.code + ": " + records.error);
     const ledger = records.data;
     const id = evidence.evidence_id;
-    const original = ledger.records.find((record) => record.id === id);
-    if (original === undefined) throw new Error("The passing execution must have its own acceptance record: " + id);
-    const carrier = JSON.parse(Buffer.from(original.payload).toString("utf8")) as {
-      schema: string;
-      evidence: { id: string; runId: string; logRef: string | null };
-    };
-    expect(carrier.schema).toBe("ait-acceptance-result/1");
-    expect(carrier.evidence).toMatchObject({ id, runId: evidence.run_id, logRef: null });
     const logRef = path.join(resolveProjectRoot(cwd).meta, "acceptance", version, "logs", "previous-machine.log");
     expect(fs.existsSync(logRef)).toBe(false);
-    const oldEvidence = { ...carrier.evidence, logRef };
-    const oldPayload = { ...carrier, evidence: { ...oldEvidence, attempt: 1 }, logSha256: hash("Archived console output\n") };
-    replaceHistoricalPayload(archive, ledger.index.path, id, oldPayload);
+    expect(acceptance.evidence.map((item) => item.evidence_id).sort()).toEqual([...actual.firstConfirmation.evidenceIds].sort());
+    const roundSourceIds = new Set<string>();
+    // Convert the full final round together so the legacy archive retains every execution ID.
+    const archivedPayloads = new Map(acceptance.evidence.map((item) => {
+      const original = ledger.records.find((record) => record.id === item.evidence_id);
+      if (original === undefined) throw new Error("Missing acceptance execution " + item.evidence_id);
+      const carrier = JSON.parse(Buffer.from(original.payload).toString("utf8")) as {
+        schema: string;
+        evidence: { id: string; runId: string; logRef: string | null };
+        command: object;
+        materialFingerprint: string;
+      };
+      expect(Object.keys(carrier).sort()).toEqual(["command", "evidence", "materialFingerprint", "schema"]);
+      expect(carrier.schema).toBe("ait-acceptance-result/1");
+      expect(carrier.evidence).toMatchObject({ id: item.evidence_id, runId: item.run_id, logRef: null });
+      expect(carrier.evidence).not.toHaveProperty("attempt");
+      expect(original.version).toBe(version);
+      const roundSources = original.manifest.sources.filter((entry) => entry.id.startsWith("acceptance-round:"));
+      expect(roundSources).toHaveLength(1);
+      const roundSource = roundSources[0]!;
+      expect(roundSource).toEqual({
+        kind: "command",
+        id: expect.stringMatching(/^acceptance-round:version\.confirm:[A-Za-z0-9_-]{8,128}$/u),
+        view: "current",
+        projection: "record",
+        version: { kind: "version", id: version },
+        state: "loaded",
+        sha256: actual.firstConfirmation.codeFingerprint,
+      });
+      roundSourceIds.add(roundSource.id);
+      const log = item.evidence_id === id ? logRef : null;
+      const payload = {
+        schema: carrier.schema, command: carrier.command, materialFingerprint: carrier.materialFingerprint,
+        evidence: { ...carrier.evidence, logRef: log, attempt: 1 },
+        ...(log === null ? {} : { logSha256: hash("Archived console output\n") }),
+      };
+      replaceHistoricalPayload(archive, ledger.index.path, item.evidence_id, payload, roundSource.id);
+      return [item.evidence_id, { current: carrier.evidence, payload }] as const;
+    }));
+    expect(roundSourceIds.size).toBe(1);
+    const legacyUnit = archivedPayloads.get(id)!;
 
     const confirmationFile = path.join(project.metaRoot, "spec-confirmations", version + ".json");
     const confirmation = JSON.parse(fs.readFileSync(confirmationFile, "utf8")) as {
@@ -790,13 +1065,18 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     expect(confirmation.schema).toBe("ait-final-confirmation/2");
     const { instanceId, ...request } = confirmation.request;
     const confirmationEvidence = confirmation.result.acceptance.evidence.filter((item) => item.id === id);
-    expect(confirmationEvidence).toEqual([carrier.evidence]);
+    expect(confirmationEvidence).toEqual([legacyUnit.current]);
     const oldConfirmation = {
       ...confirmation,
       schema: "ait-final-confirmation/1",
       request: { ...request, creationMutationId: instanceId },
     };
-    oldConfirmation.result.acceptance.evidence = confirmation.result.acceptance.evidence.map((item) => item.id === id ? oldEvidence : item);
+    oldConfirmation.result.acceptance.evidence = confirmation.result.acceptance.evidence.map((item) => {
+      const original = archivedPayloads.get(item.id);
+      expect(original?.current).toEqual(item);
+      const { attempt: _legacy, ...archived } = original!.payload.evidence;
+      return archived;
+    });
     fs.writeFileSync(confirmationFile, JSON.stringify(oldConfirmation) + "\n");
 
     const expectedHistory = {
@@ -819,7 +1099,9 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     const damaged = copyHistoricalProject(archive, "history with mismatched execution ID");
     const wrongId = "different_archived_execution";
     expect(ledger.records.map((record) => record.id)).not.toContain(wrongId);
-    replaceHistoricalPayload(damaged, ledger.index.path, id, { ...oldPayload, evidence: { ...oldPayload.evidence, id: wrongId } });
+    replaceHistoricalPayload(damaged, ledger.index.path, id, {
+      ...legacyUnit.payload, evidence: { ...legacyUnit.payload.evidence, id: wrongId },
+    });
     const damagedBytes = metadataBytes(damaged);
     const failure = { ok: false, code: "SOURCE_INVALID", error: expect.stringContaining(id + " has inconsistent identity") };
     expect(await client(damaged).version.inspect({ version })).toMatchObject(failure);
@@ -860,9 +1142,11 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     expect(await core.search.query({ query: "demo" })).toEqual(await core.search.query({ query: "demo", scope: "baseline", regexp: false }));
     expect(await core.acceptance.run()).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
     expect(await core.state.get()).toMatchObject({ ok: false, code: "NO_VERSION" });
+    const historicalInput = { version: "v0.1", recoveryId: "historical-record" };
+    expect(await Reflect.apply(core.version.inspect, core.version, [historicalInput])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
     for (const input of [{ target: "x", direction: "from" }, { target: "x", signal: null }, { target: "x", cancel: true }]) expect(await Reflect.apply(core.graph.query, core.graph, [input])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
     for (const input of [{ signal: null }, { cancel: true }]) expect(() => Reflect.apply(createCoreApi, undefined, [input])).toThrow(/未知参数/);
-    for (const args of [["deps", "x", "--direction", "from"], ["state", "--cancel"], ["version", "status", "--capabilities", "--inspect"]]) {
+    for (const args of [["deps", "x", "--direction", "from"], ["state", "--cancel"], ["version", "status", "--capabilities", "--inspect"], ["version", "status", "v0.1", "--inspect", "--recovery-id", "historical-record"]]) {
       const actual = await run(cwd, [BIN, ...args]); expect(actual.status).toBe(1); expect(parseEnvelope(actual)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
     }
     const guard = core.guard.evaluate({ toolName: "write", input: { path: "project-docs/docs/prd/demo.md" } }); expect(guard).not.toBeInstanceOf(Promise); expect(unwrap(guard).decision).toBe("block");
@@ -897,10 +1181,36 @@ describe("unit_package_readme", () => {
     for (const match of readme.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) if (!/^(?:https?:|#)/.test(match[1]!)) expect(fs.existsSync(path.resolve(ROOT, match[1]!.split("#")[0]!)), match[1]).toBe(true);
     expect(readme).toMatch(/npm|tarball/); expect(readme).toMatch(/clone/); expect(readme).toMatch(/credential|凭据/);
     expect(readme).not.toMatch(/password:\s*['"][^'"]+['"]/);
-    // This transition explicitly leaves README bytes unchanged; the new exact
-    // references are independently owned by api_docs and cli_docs.
+    expect(readme).toMatch(/完整 PRD/u);
+    expect(readme).toMatch(/before_hash[^\n]*可省略[^\n]*真实旧摘要/u);
+    expect(readme).toMatch(/同一入口[^\n]*代码未变[^\n]*补验[^\n]*证据 ID 与起止时间沿用[^\n]*全量新轮次/u);
   });
 });
+
+function ordinaryDocumentationDecisions(file: typeof DOCS[number]): void {
+  const tree = ts.createSourceFile(file, referenceTypes(file), ts.ScriptTarget.Latest, true);
+  const decision = tree.statements.find((node) => ts.isTypeAliasDeclaration(node) && node.name.text === "Decision");
+  if (decision === undefined || !ts.isTypeAliasDeclaration(decision)) throw new Error(`${file} lacks its ordinary Decision declaration`);
+  const members = new Map<string, ts.PropertySignature[]>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isTypeLiteralNode(node)) {
+      const fields = node.members.filter(ts.isPropertySignature);
+      const action = fields.find((field) => propertyName(field.name) === "action")?.type;
+      if (action !== undefined) {
+        expect(ts.isLiteralTypeNode(action)).toBe(true);
+        members.set(action.getText(tree).replace(/["']/g, ""), fields);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(decision.type);
+  expect([...members.keys()].sort()).toEqual(["add", "modify"]);
+  const field = (branch: string, name: string) => members.get(branch)!.find((member) => propertyName(member.name) === name);
+  expect(field("add", "placement")?.getText(tree)).toMatch(/^placement:\s*Placement/u);
+  expect(field("add", "before_hash")).toBeUndefined();
+  expect(field("modify", "before_hash")?.getText(tree)).toMatch(/^before_hash\?:\s*string/u);
+  for (const action of ["add", "modify"]) expect(field(action, "content")?.getText(tree)).toMatch(/^content:\s*string/u);
+}
 
 describe("unit_api_docs", () => {
   it("describes exact public unions, capability checks and complete requirement sources", () => {
@@ -916,10 +1226,20 @@ describe("unit_api_docs", () => {
     expect(versions[0]!.slice(3).join(" ")).toMatch(/null[^\n]*基线|基线[^\n]*null/u);
     expect(text).not.toMatch(/from ['"](?:\.\.?\/|.*contracts\.js)/);
     expect(nodeExamples().some((example) => example.includes("export async function twoRounds"))).toBe(true);
-    expect(exampleContaining("export async function applyPrdRevision(")).toMatch(/before_hash:\s*before\.before_hash/u);
-    expect(text).toMatch(/data\.by_action[^\n]*历史[^\n]*\x60add\x60[^\n]*\x60modify\x60[^\n]*\x60delete\x60[^\n]*\x60keep\x60/u);
+    const prd = exampleContaining("export async function applyPrdRevision(");
+    expect(prd).toMatch(/kind:\s*"analyze", userRequest/u);
+    expect(prd).toMatch(/await decide\(\{ \.\.\.discussed, evolution: discussed\.evolution \}\)/u);
+    expect(prd).toMatch(/contextToken:\s*discussed\.context_token/u);
+    expect(prd).toMatch(/decisions:\s*change === null \? \[\] : \[change\]/u);
+    ordinaryDocumentationDecisions(DOCS[0]);
+    expect(text).toMatch(/data\.by_action[^\n]*当前普通写入仅计 `add`、`modify`[^\n]*历史 `add`、`modify`、`delete`、`keep`/u);
+    const final = text.split("### `core.version.confirm`")[1]!.split("### `core.version.merge`")[0]!;
+    expect(final).toMatch(/同轮补验[^\n]*evidence_id[^\n]*started_at[^\n]*finished_at/u);
+    expect(final).toMatch(/再次调用[^\n]*开启新轮[^\n]*全部必需 run/u);
     expect(text).toMatch(/log_ref[^\n]*null/u);
     expect(nodeExamples().join("\n")).not.toMatch(/as any|skipContext|\.meta\//);
+    const inspect = text.split("### `core.version.inspect`")[1]?.split("### ")[0];
+    expect(inspect).toMatch(/recovery[^\n]*历史只读摘要/u);
   });
 });
 
@@ -930,9 +1250,21 @@ describe("unit_cli_docs", () => {
     const scripts = fences(text).filter((fence) => fence.language === "powershell" && fence.text.includes("function Apply-Spec")); expect(scripts).toHaveLength(1);
     expect(scripts[0]!.text).not.toMatch(/import.*ait-core|createCoreApi|\.meta[/\\].*Set-Content/);
     expect(scripts[0]!.text).toContain("$context.context_token"); expect(scripts[0]!.text).toContain("$delivery.generation_token");
-    expect(text).toMatch(/before_hash\s*=\s*\$prior\[0\]\.before_hash/u);
+    ordinaryDocumentationDecisions(DOCS[1]);
+    const modify = fences(text).find((fence) => fence.language === "powershell" && /action='modify'/.test(fence.text));
+    expect(modify?.text).toMatch(/id=\$prior\[0\]\.id; action='modify'/u);
+    expect(modify?.text).not.toContain("before_hash");
+    expect(text).toMatch(/同轮补验[^\n]*evidence_id[^\n]*started_at[^\n]*finished_at/u);
+    expect(text).toMatch(/首次确认[^\n]*全量开始[^\n]*再次确认[^\n]*全量开始/u);
     expect(text).toMatch(/无正文或图差异[^\n]*written\.chunks[^\n]*为空/u);
     expect(text).toMatch(/仅边变更时[^\n]*decisions:\[\][^\n]*specgraph query/u);
+    const examples = fences(text);
+    const analyze = examples.find((fence) => fence.language === "json" && fence.text.includes('"kind":"analyze","userRequest"'));
+    const analyzed: unknown = JSON.parse(analyze?.text ?? "null");
+    expect(analyzed).toEqual({ protocol: "spec-evolution/1", kind: "analyze", userRequest: expect.stringMatching(/^[^:[\]]+。$/u) });
+    const addition = examples.find((fence) => fence.language === "powershell" && /action='add'/.test(fence.text));
+    expect(addition?.text).toMatch(/placement=\s*@\{file=\$scope\.file;\s*after_chunk=\$scope\.root_id/u);
+    expect(addition?.text).toMatch(/nodes\.set/u);
     expect(text).toMatch(/log_ref[^\n]*null/u);
   });
 });

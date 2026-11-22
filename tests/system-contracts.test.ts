@@ -1941,7 +1941,10 @@ function tdd(id,title,target){
   const design=owner===greet?'Export greet(name: string): string with exact '+(round===1?'Hello, ':'Welcome, ')+'name! output and USAGE_ERROR / PHASE_NOT_OPEN / GREETING_UNAVAILABLE rejection.':
     owner===obsolete?'Export oldGreeting(name: string): string; successful Ada returns old Ada; reject invalid type, closed and unavailable with USAGE_ERROR / PHASE_NOT_OPEN / GREETING_UNAVAILABLE.':
       'Generate real named quality, module and contract test cases using exact per-run collection filters.';
-  return spec(id,title,'The only output is '+target+'. '+design);
+  const fence=String.fromCharCode(96).repeat(3);
+  const body=spec(id,title,'The only output is '+target+'. '+design);
+  const heading=body.indexOf('\n')+1;
+  return body.slice(0,heading)+'\n'+fence+'yaml\ntarget_file: '+JSON.stringify(target)+'\n'+fence+'\n\n'+body.slice(heading);
 }
 function requirement(id,title){return spec(id,title,'**用户故事:** 作为调用者，我希望获得可验证的问候与持续改进，以便在迭代中保留需求身份。\n#### 验收标准\n1. WHEN 输入名称 Ada THEN 系统 SHALL 返回约定问候并保留可诊断拒绝边界。');}
 function fsd(id,title,api=''){const text=id.endsWith(':TEST')?testCriteria(id):'This module owns its declared exports and exact success/rejection contract; tests run in independent module and unit processes.';return spec(id,title,text,true)+api+'\n';}
@@ -2068,19 +2071,25 @@ function draft(context,actualGraph,intent){
       delta.tests.set.push({...previous,subjects,child_tests:childTests,unit_targets:unitTargets});
     }
   }else{
-    const owner=c.scope.root_id;
-    put(owner,tdd(owner,'唯一制品设计',targets[owner]),null,'root');
-    put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',targets[owner]),owner,'test');
+    const owner=c.scope.root_id,target=targets[owner];
+    assert.ok(target,'A planned TDD must have an explicit unique artifact target');
+    if(has(owner)){
+      const currentBindings=c.bindings.artifacts.filter(binding=>binding.tdd_root===owner);
+      assert.equal(currentBindings.length,1,'The existing TDD has one actual graph binding');
+      assert.equal(currentBindings[0].target_file,target,'The existing TDD keeps its independently planned target');
+    }
+    put(owner,tdd(owner,'唯一制品设计',target),null,'root');
+    put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',target),owner,'test');
     addEdge(intent.parent,owner,'details');
     if(!has(owner)){
-      delta.artifacts.set.push({tdd_root:owner,target_file:targets[owner]});
+      delta.artifacts.set.push({tdd_root:owner,target_file:target});
       const isTest=owner===rootTest||owner===leafTest;
       const module=owner===rootTest?root:leaf;
       const previous=c.bindings.tests.find(test=>test.test_chunk===module+':TEST');
       const units=[...new Set([...(previous?.unit_targets??[]),...(isTest?[]:[owner+':TEST'])])];
       const run=isTest?(owner===rootTest?'quality_root':'quality_leaf'):(owner===greet?'unit_greeting':'unit_obsolete');
       delta.tests.set.push(unitBinding(owner,isTest?owner:leafTest,run),moduleBinding(module,units,previous));
-    }else assert.ok(c.bindings.artifacts.some(binding=>binding.tdd_root===owner&&binding.target_file===targets[owner]),'Current TDD retains its actual one-file binding');
+    }
   }
   const wantedMap=new Map(wanted.map(item=>[item.id,item]));
   const currentContent=id=>{const expected=c.required_decisions.find(item=>item.id===id).before_hash,candidates=new Set();for(const source of c.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===f)){const marker='<!-- @id:'+id+' -->\n',start=source.content.indexOf(marker);if(start<0)continue;const next=source.content.indexOf('\n<!-- @id:',start+marker.length),raw=source.content.slice(start,next<0?undefined:next+1);if(createHash('sha256').update(raw).digest('hex')===expected)candidates.add(raw);}assert.equal(candidates.size,1,'Expected full exact current chunk bytes for '+id);return [...candidates][0];};
@@ -2175,6 +2184,13 @@ async function write(layer,task,request,scope='normal'){
     assert.deepEqual(proposal.decisions.map(item=>[item.id,item.action]),[[prd+':greeting','modify'],[prd+':suffix','add']]);
     proposal={decisions:[proposal.decisions[0]],graph:graph()};
     const before=docs(),original=await ok('graph.export',{version}),state=await ok('version.inspect',{version});
+    const complete=context.evolution.sources.filter(source=>source.view==='current'&&source.state==='active'&&
+      source.projection==='document'&&source.file===fileOf(prd));
+    assert.equal(complete.length,1,'Ordinary iteration must receive the complete current PRD');
+    const baseline=fs.readFileSync(path.resolve('project-docs','docs',fileOf(prd)));
+    assert.deepEqual(Buffer.from(complete[0].content),baseline);
+    assert.equal(complete[0].hash,createHash('sha256').update(baseline).digest('hex'));
+    assert.deepEqual(complete[0].covered_chunks.map(chunk=>chunk.id).sort(),[prd,prd+':greeting',prd+':obsolete']);
     const shared=prd+':obsolete',source=context.evolution.required_decisions.find(item=>item.id===shared);assert.ok(source);
     for(const action of ['keep','delete']){
       const historyAction={id:shared,action,before_hash:source.before_hash,reason:'Explicit historical action in a current write'};
@@ -2187,8 +2203,11 @@ async function write(layer,task,request,scope='normal'){
   }
   if(scope==='sparse-second'){
     assert.deepEqual(proposal.decisions.map(item=>[item.id,item.action]),[[prd+':suffix','add']]);
-    assert.ok(context.evolution.sources.some(source=>source.view==='current'&&source.file===fileOf(prd)&&
-      source.content.includes('保留原身份的问候改进')&&source.content.includes('保留原有问候能力')));
+    const complete=context.evolution.sources.filter(source=>source.view==='current'&&source.projection==='document'&&
+      source.file===fileOf(prd));
+    assert.equal(complete.length,1,'The second discussion must include the complete revised PRD');
+    assert.deepEqual(complete[0].covered_chunks.map(chunk=>chunk.id).sort(),[prd,prd+':greeting',prd+':obsolete']);
+    assert.ok(complete[0].content.includes('保留原身份的问候改进')&&complete[0].content.includes('保留原有问候能力'));
   }
   if(scope==='edge-only'){
     const delta=graph();delta.add.push({src:prd+':obsolete',dst:root,rel:'derives'});
@@ -2244,6 +2263,12 @@ async function closeCurrentTddTests(version,request){
   const after=await ok('version.inspect',{version});
   assert.equal(after.evolution.pending.filter(item=>item.layer==='tdd'||item.layer==='fsd').length,0,'One review of current TEST targets closes all actual same-layer obligations');
 }
+async function confirmDesignLayer(version,layer,expected,review){
+  const confirmed=await ok(layer+'.confirm',review===undefined?undefined:{review});
+  assert.equal(confirmed.version,version);
+  assert.equal(confirmed.phase,layer+'-confirm');
+  assert.deepEqual([...confirmed.confirmed].sort(),[...expected].sort(),'All effective '+layer.toUpperCase()+' chunks in '+version);
+}
 async function design(version,iteration,expectedBase){
   round=iteration;
   const request=iteration===1?'建立完整系统和问候能力':iteration===2?'修改现有问候并新增同模块需求':'完整复核现有产品与模块并继续交付';
@@ -2254,16 +2279,27 @@ async function design(version,iteration,expectedBase){
     result=await write('prd',{id:prd},request,'sparse-second');
     const status=await ok('version.status',{version});assert.deepEqual(status.by_action,{modify:1,add:1});
   }else result=await write('prd',{id:prd},request,iteration===3?'closure':'normal');
-  await ok('prd.confirm');
+  await confirmDesignLayer(version,'prd',[prd,prd+':greeting',prd+':obsolete',...(iteration===1?[]:[prd+':suffix'])]);
   const modules=await host.modules(result);
   if(iteration===2)await write('fsd',modules[0],request,'edge-only');
   for(const task of modules)await write('fsd',task,request);
   await closeCurrentFsdTests(version,request);
-  const review=await ok('fsd.confirm',{reviewContext:true}),submission=await host.review(review);assert.ok(submission.items.every(item=>item.checks.every(check=>check.verdict!=='blocked')&&item.scenarios.length>0),'The actual source must support every applicable criterion and scenario');await ok('fsd.confirm',{review:submission});
-  const tasks=await host.tdds();
-  for(const task of tasks)await write('tdd',task,request);
+  const review=await ok('fsd.confirm',{reviewContext:true}),submission=await host.review(review);assert.ok(submission.items.every(item=>item.checks.every(check=>check.verdict!=='blocked')&&item.scenarios.length>0),'The actual source must support every applicable criterion and scenario');await confirmDesignLayer(version,'fsd',[root,root+':engine',root+':TEST',leaf,leaf+':greeting',leaf+':obsolete',leaf+':TEST'],submission);
+  const tasks=await host.tdds(),tddDecisions=[];
+  for(const task of tasks){
+    const applied=await write('tdd',task,request);
+    tddDecisions.push(...applied.evolution.decisions.map(({id,action})=>[id,action]));
+  }
+  if(iteration>1)assert.deepEqual(tddDecisions,iteration===2?[[greet,'modify']]:[],
+    'Inherited TDD bodies and their target projections produce no write decisions');
   await closeCurrentTddTests(version,request);
-  await ok('tdd.confirm');return [...new Set(tasks.map(task=>task.id))];
+  if(iteration===1){
+    const before=docs();
+    reject(await call('delivery.prepare',{tddRootId:greet,version}),'TDD_NOT_CONFIRMED');
+    assert.deepEqual(docs(),before,'Generation before TDD confirmation cannot publish a delivery');
+  }
+  await confirmDesignLayer(version,'tdd',Object.keys(targets).flatMap(owner=>[owner,owner+':TEST']));
+  return [...new Set(tasks.map(task=>task.id))];
 }
 async function generate(version,roots,{missingReceipt=false,restore=false,corruptSource=false}={}){
   let pending=null;
@@ -2340,7 +2376,7 @@ function installedCli(args,cwd=process.cwd()){
   assert.equal(executed.status,envelope.ok?0:1,executed.stderr);
   return envelope;
 }
-function checkInvocation(required,evidence,events,seen,failed){
+function checkInvocation(required,evidence,events,seen,failed,retained){
   const blocked=failed?['module_root','module_root_independent']:[];
   assert.equal(evidence.length,required.length);
   assert.deepEqual(evidence.map(item=>item.run_id).sort(),required.map(item=>item.id).sort());
@@ -2348,6 +2384,13 @@ function checkInvocation(required,evidence,events,seen,failed){
   for(const run of required){
     const item=evidence.find(candidate=>candidate.run_id===run.id),actual=events.filter(event=>event.run===run.id);
     assert.equal(item.test_chunk,run.test_chunk);
+    const previous=retained.find(candidate=>candidate.run_id===run.id);
+    if(previous!==undefined){
+      assert.equal(previous.status,'passed');
+      assert.deepEqual(item,previous,'Retry must preserve the original execution identity, times and result for '+run.id);
+      assert.deepEqual(actual,[],'Retry must not restart already passed '+run.id);
+      continue;
+    }
     assert.ok(item.evidence_id&&!seen.has(item.evidence_id));seen.add(item.evidence_id);
     assert.match(item.source_fingerprint,/^[a-f0-9]{64}$/);
     assert.equal(item.log_ref,null);assert.equal(item.signal,null);
@@ -2367,18 +2410,23 @@ function checkInvocation(required,evidence,events,seen,failed){
       [rawHash(targets[run.test_tdd_root]),rawHash(targets[greet]),rawHash(targets[obsolete])]);
   }
   const started=events.filter(event=>event.stage==='start');
-  assert.deepEqual(started.map(event=>event.run).sort(),required.map(item=>item.id).filter(id=>!blocked.includes(id)).sort());
+  const retainedIds=retained.map(item=>item.run_id);
+  assert.deepEqual(started.map(event=>event.run).sort(),required.map(item=>item.id)
+    .filter(id=>!blocked.includes(id)&&!retainedIds.includes(id)).sort());
   assert.equal(new Set(started.map(event=>event.invocation)).size,started.length,'Every started run has its own actual process');
   if(!failed)for(const id of ['module_root','module_root_independent']){
-    assert.ok(events.findIndex(item=>item.run==='module_leaf'&&item.stage==='finish')<events.findIndex(item=>item.run===id&&item.stage==='start'));
+    const leafFinished=events.findIndex(item=>item.run==='module_leaf'&&item.stage==='finish');
+    const rootStarted=events.findIndex(item=>item.run===id&&item.stage==='start');
+    assert.ok(leafFinished>=0&&leafFinished<rootStarted,'Parent '+id+' must follow the passing leaf process');
   }
+  return started.map(event=>event.run).sort();
 }
-async function finish(version,{repeat=false,cli=false}={}){
+async function finish(version,{standalone=false,repeat=false,cli=false}={}){
   const inspect=()=>ok('version.inspect',{version});
   const required=(await inspect()).acceptance.required_runs;
   assert.deepEqual(required.map(item=>item.id).sort(),['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete']);
   const empty=trace().length;
-  reject(await call('acceptance.run'),'ACCEPTANCE_PLAN_REQUIRED');
+  if(standalone)reject(await call('acceptance.run'),'ACCEPTANCE_PLAN_REQUIRED');
   reject(await call('version.confirm',{version}),'ACCEPTANCE_PLAN_REQUIRED');
   assert.equal(trace().length,empty);
   const runs=required.map(item=>({id:item.id,testChunkId:item.test_chunk,command:runCommand(item),timeoutMs:20000,after:[]}));
@@ -2387,7 +2435,8 @@ async function finish(version,{repeat=false,cli=false}={}){
   assert.equal(trace().length,empty);
   await ok('acceptance.set',configuration);assert.equal(trace().length,empty);
   const seen=new Set(),attempts=[];
-  const execute=async(kind,failed=null)=>{
+  let roundFingerprints=null;
+  const execute=async(kind,{failed=null,retained=[]}={})=>{
     const before=trace().length;
     if(failed!==null)process.env.AIT_SYSTEM_CONTRACT_FAIL_RUN=failed;
     try{
@@ -2407,25 +2456,49 @@ async function finish(version,{repeat=false,cli=false}={}){
         assert.equal(accepted.layered.complete,true);assert.deepEqual(accepted.layered.uncovered_runs,[]);
         evidence=accepted.layered.evidence;
       }
-      checkInvocation(required,evidence,trace().slice(before),seen,failed);
+      const started=checkInvocation(required,evidence,trace().slice(before),seen,failed,retained);
       const fingerprints=Object.fromEntries(evidence.map(item=>[item.run_id,item.source_fingerprint]));
-      if(attempts.length>0)assert.deepEqual(fingerprints,attempts[0].fingerprints,'Identical source material stays bound across independent executions');
-      attempts.push({kind,passed:failed===null,ids:evidence.map(item=>item.evidence_id),fingerprints});
+      if(roundFingerprints!==null)assert.deepEqual(fingerprints,roundFingerprints,'Identical source material stays bound across executions');
+      roundFingerprints=fingerprints;
+      attempts.push({kind,passed:failed===null,ids:evidence.map(item=>item.evidence_id),started});
+      return evidence;
     }finally{delete process.env.AIT_SYSTEM_CONTRACT_FAIL_RUN;}
   };
-  await execute('run');
+  if(standalone)await execute('run');
   await execute('confirm');
   if(repeat){
     await execute('confirm');
-    await execute('confirm','module_leaf');
+    const failed='module_leaf';
+    await execute('confirm',{failed});
     const before=trace().length;
     reject(await call('version.merge',{version}),'CONFIRMATION_REQUIRED');
-    assert.equal(trace().length,before);
-    await execute('confirm');
+    assert.equal(trace().length,before,'A rejected merge must not launch TEST');
+
+    // A new receipt binds different managed code while the preceding confirmation is incomplete.
+    const delivery=await ok('delivery.prepare',{tddRootId:greet,version});
+    assert.equal(delivery.target_file,targets[greet]);
+    const oldArtifactHash=createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex');
+    fs.appendFileSync(delivery.target_file,'\n// Keep the public greeting unchanged while exercising new execution sources.\n');
+    const newArtifactHash=createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex');
+    assert.notEqual(newArtifactHash,oldArtifactHash);
+    const receipt=await ok('generation.registerReceipt',{generationToken:delivery.generation_token});
+    assert.equal(receipt.artifact_sha256,newArtifactHash);
+    const verified=await ok('generation.verifyReceipts',{version});
+    assert.equal(verified.passed,true);assert.deepEqual(verified.findings,[]);
+    const oldFingerprints=roundFingerprints;
+    await ok('acceptance.set',configuration);
+    assert.equal(trace().length,before,'Generation and acceptance configuration must not launch TEST');
+    roundFingerprints=null;
+    const incomplete=await execute('confirm',{failed});
+    assert.notEqual(roundFingerprints.unit_greeting,oldFingerprints.unit_greeting);
+    const retained=incomplete.filter(item=>item.status==='passed');
+    assert.deepEqual(retained.map(item=>item.run_id).sort(),['quality_leaf','quality_root','unit_greeting','unit_obsolete']);
+    await execute('confirm',{retained});
   }
   const before=trace().length;
   const merged=cli?unwrap(installedCli(['version','merge',version])):await ok('version.merge',{version});
-  assert.equal(merged.git,'committed');assert.equal(trace().length,before,'Merge consumes the current successful attempt');
+  const mergeStarts=trace().length-before;
+  assert.equal(merged.git,'committed');assert.equal(mergeStarts,0,'Merge consumes the current successful attempt without launching TEST');
   const docsRoot=path.resolve('project-docs');
   assert.equal(git(docsRoot,['rev-parse','refs/tags/'+version]),heads()[1]);
   assert.equal((await ok('session.get')).active_version,null);
@@ -2434,7 +2507,8 @@ async function finish(version,{repeat=false,cli=false}={}){
   assert.deepEqual(historical.acceptance,(await inspect()).acceptance);
   const accepted=attempts.at(-1);
   assert.ok(accepted.ids.every(id=>historical.acceptance.evidence.some(item=>item.evidence_id===id&&item.log_ref===null)));
-  reports.push({version,requiredRuns:required.length,merged:true,attempts:attempts.map(item=>({kind:item.kind,passed:item.passed,count:item.ids.length})),cli});
+  reports.push({version,requiredRuns:required.length,merged:true,mergeStarts,
+    attempts:attempts.map(item=>({kind:item.kind,passed:item.passed,count:item.ids.length,started:item.started})),cli});
   return historical.acceptance;
 }
 async function reworkTdd(version,roots){
@@ -2447,16 +2521,17 @@ async function reworkTdd(version,roots){
   assert.deepEqual(await ok('graph.export'),graphBefore);
   const request=(await ok('version.inspect',{version})).evolution.original_request;
   for(const task of await host.tdds())await write('tdd',task,request);
-  await closeCurrentTddTests(version,request);await ok('tdd.confirm');
+  await closeCurrentTddTests(version,request);
+  await confirmDesignLayer(version,'tdd',roots.flatMap(owner=>[owner,owner+':TEST']));
   calls.push('active-layer-rework:'+version);
 }
 process.env.AIT_SYSTEM_CONTRACT_TRACE=path.join(path.dirname(fileURLToPath(import.meta.url)),'current-system-contract.trace');
 fs.writeFileSync(process.env.AIT_SYSTEM_CONTRACT_TRACE,'');
 assert.equal((await ok('project.init',{name:'product'})).project_model,'spec-evolution/1');
 assert.equal((await ok('governance.getPolicy')).capabilities.spec_evolution,1);
-let roots=await design('v0.9',1,null);await generate('v0.9',roots,{missingReceipt:true,corruptSource:true});await reworkTdd('v0.9',roots);await generate('v0.9',roots);await finish('v0.9',{repeat:true});
+let roots=await design('v0.9',1,null);await generate('v0.9',roots,{missingReceipt:true,corruptSource:true});await reworkTdd('v0.9',roots);await generate('v0.9',roots);await finish('v0.9',{standalone:true,repeat:true});
 const a=heads(),aArtifacts=tree(path.resolve('src')),aGraph=await ok('graph.export'),aDocs=tree(path.resolve('project-docs','docs'));
-roots=await design('v0.2',2,'v0.9');await generate('v0.2',roots,{restore:true});await finish('v0.2',{cli:true});assert.equal(fs.existsSync('src/obsolete.mjs'),true);
+roots=await design('v0.2',2,'v0.9');await generate('v0.2',roots,{restore:true});await finish('v0.2',{standalone:true,cli:true});assert.equal(fs.existsSync('src/obsolete.mjs'),true);
 const bGraph=await ok('graph.export'),bDocs=tree(path.resolve('project-docs','docs'));
 roots=await design('v0.3',3,'v0.2');await generate('v0.3',roots);await finish('v0.3');
 assert.deepEqual(tree(path.resolve('project-docs','docs')),bDocs);
@@ -2563,12 +2638,16 @@ describe("module_root_system_contract_tests", () => {
         historyWithoutLogs: true, edgeOnly: true, sharedRemovalRejected: true, decisions: ["add", "modify"] } });
       expect(report.data.reports.map((item: Data) => item.version)).toEqual(["v0.9", "v0.2", "v0.3", "v0.4"]);
       expect(report.data.reports.map((item: Data) => item.cli)).toEqual([false, true, false, false]);
-      const ordinaryAttempts = [{ kind: "run", passed: true, count: 7 }, { kind: "confirm", passed: true, count: 7 }];
+      const allRuns = ["module_leaf", "module_root", "module_root_independent", "quality_leaf", "quality_root", "unit_greeting", "unit_obsolete"];
+      const standalone = { kind: "run", passed: true, count: 7, started: allRuns };
+      const full = { kind: "confirm", passed: true, count: 7, started: allRuns };
+      const failed = { kind: "confirm", passed: false, count: 7,
+        started: ["module_leaf", "quality_leaf", "quality_root", "unit_greeting", "unit_obsolete"] };
+      const retry = { kind: "confirm", passed: true, count: 7, started: ["module_leaf", "module_root", "module_root_independent"] };
+      const expectedAttempts = [[standalone, full, full, failed, failed, retry], [standalone, full], [full], [full]];
       for (const [index, reportItem] of (report.data.reports as Data[]).entries()) {
-        expect(reportItem).toMatchObject({ merged: true, requiredRuns: 7 });
-        expect(reportItem.attempts).toEqual(index === 0 ? [...ordinaryAttempts,
-          { kind: "confirm", passed: true, count: 7 }, { kind: "confirm", passed: false, count: 7 },
-          { kind: "confirm", passed: true, count: 7 }] : ordinaryAttempts);
+        expect(reportItem).toMatchObject({ merged: true, requiredRuns: 7, mergeStarts: 0 });
+        expect(reportItem.attempts).toEqual(expectedAttempts[index]);
       }
       const metadata = yaml(metaFile(cwd, "v0.4"));
       expect(metadata.revert_anchor.docs_ref).toBe("v0.4");
@@ -3017,7 +3096,29 @@ async function ok(method,input){const result=await call(method,input);assert.equ
 function tree(directory){const output={};if(!fs.existsSync(directory))return output;function walk(at){for(const entry of fs.readdirSync(at,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){assert.equal(entry.isSymbolicLink(),false);if(entry.name==='.git')continue;const file=path.join(at,entry.name);if(entry.isDirectory())walk(file);else output[path.relative(directory,file).replaceAll('\\','/')]=digest(fs.readFileSync(file));}}walk(directory);return output;}
 const managed=()=>tree(path.resolve('project-docs'));
 function sourceFrom(context,selector){assert.ok(selector&&typeof selector.id==='string'&&typeof selector.hash==='string');const list=context.evolution.sources.filter(item=>['id','file','view','state','hash','projection'].every(key=>selector[key]===undefined||item[key]===selector[key]));assert.equal(list.length,1,'Reviewed source selector must match exactly one complete real context item: '+JSON.stringify(selector));const item=list[0];assert.ok(['document','content'].includes(item.projection),'A writable source decision requires its complete source, not only a projected interface');assert.equal(digest(Buffer.from(item.content)),item.hash);if(selector.contentRef)assert.equal(item.content,ref(selector.contentRef).toString('utf8'));return item;}
-function reviewedDecision(context,item){const result={id:item.id,action:item.action,reason:item.reason};assert.ok(typeof item.reason==='string'&&item.reason.trim());if(item.action==='add'){assert.ok(item.placement);result.content=item.contentRef?ref(item.contentRef).toString('utf8'):item.content;result.placement=item.placement;assert.equal(typeof result.content,'string');}else{const source=sourceFrom(context,item.sourceSelector),required=context.evolution.required_decisions.find(x=>x.id===item.id);assert.ok(required,'Decision must concern an actual required source');const reviewedHash=item.beforeHash??item.sourceSelector.chunkHash;assert.match(reviewedHash??'',/^[a-f0-9]{64}$/,'Reviewed exact chunk before hash is required');if(source.projection==='content'){assert.equal(source.id,item.id);assert.equal(source.hash,reviewedHash);}else{const covered=source.covered_chunks.filter(chunk=>chunk.id===item.id&&chunk.file===source.file&&chunk.hash===reviewedHash);assert.equal(covered.length,1,'Complete selected document must actually contain the writable source chunk and hash');}result.before_hash=reviewedHash;if(item.action==='modify'){result.content=item.contentRef?ref(item.contentRef).toString('utf8'):item.content;assert.equal(typeof result.content,'string');if(item.placement)result.placement=item.placement;}assert.ok(['keep','modify','delete'].includes(item.action));}return result;}
+function reviewedDecision(context,item){
+ const {id,action,reason}=item,decision={id,action,reason};
+ assert.ok(typeof reason==='string'&&reason.trim());
+ assert.ok(['add','modify','keep','delete'].includes(action));
+ if(action==='add'||action==='modify'){
+   decision.content=item.contentRef?ref(item.contentRef).toString('utf8'):item.content;
+   assert.equal(typeof decision.content,'string');
+   if(action==='add')assert.ok(item.placement);
+   if(item.placement)decision.placement=item.placement;
+ }
+ if(action==='add')return {decision};
+ const source=sourceFrom(context,item.sourceSelector);
+ const reviewedHash=item.beforeHash??item.sourceSelector.chunkHash;
+ assert.match(reviewedHash??'',/^[a-f0-9]{64}$/,'Reviewed exact chunk before hash is required');
+ if(source.projection==='content'){
+   assert.equal(source.id,id);assert.equal(source.hash,reviewedHash);
+ }else{
+   const covered=source.covered_chunks.filter(chunk=>chunk.id===id&&chunk.file===source.file&&chunk.hash===reviewedHash);
+   assert.equal(covered.length,1,'Complete selected document must contain the reviewed source chunk and hash');
+ }
+ decision.before_hash=reviewedHash;
+ return {decision,source};
+}
 function resolveOrigin(actualGraph,selector){const found=(actualGraph.pending_origins??[]).filter(origin=>['root_id','file','layer','source_revision','document_sha256'].every(key=>selector[key]===undefined||origin[key]===selector[key]));assert.equal(found.length,1,'Explicit reviewed origin must match uniquely');return found[0];}
 async function applyTask(layer,task,request){
  const method=task.method??layer+'.create';assert.ok([layer+'.create',...(layer==='fsd'?['fsd.decompose']:[])].includes(method));const intent=structuredClone(task.intent);let origin;
@@ -3026,16 +3127,58 @@ async function applyTask(layer,task,request){
  const analyze={protocol:'spec-evolution/1',kind:'analyze',...selection,...(layer==='prd'?{userRequest:request}:{})};
  const context=await ok(method,{...intent,evolution:analyze});assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.scope.layer,layer);assert.equal(context.evolution.original_request,request);
  if(context.evolution.migration){assert.equal(context.evolution.migration.sources.length,corpus.expected.requiredOldSourceCount);assert.equal(new Set(context.evolution.migration.sources.map(source=>source.id)).size,corpus.expected.requiredOldSourceCount);}
- assert.ok(Array.isArray(task.decisions)&&task.decisions.length>0,'Every task needs explicit reviewed dispositions');const mapped=task.decisions.map(item=>reviewedDecision(context,item));
- assert.deepEqual([...mapped.filter(item=>item.action!=='add').map(item=>item.id)].sort(),context.evolution.required_decisions.map(item=>item.id).sort(),'No automatic keep/retire completion is permitted');
+ assert.ok(Array.isArray(task.decisions),'Every task needs its reviewed decision list, which may be an empty diff');
+ const mapped=task.decisions.map(item=>reviewedDecision(context,item));
  const graph=task.graphRef?data(task.graphRef):task.graph;assert.ok(graph&&graph.nodes&&graph.artifacts&&graph.tests&&graph.interfaces&&graph.uses);
  const migration=task.migrationRef?data(task.migrationRef):task.migration;
- const decisions=mapped.filter(item=>item.action==='add'||item.action==='modify');
- for(const item of mapped.filter(item=>item.action==='delete')){
-   assert.ok(migration?.chunks?.some(disposition=>disposition.source_id===item.id&&
-     disposition.before_hash===item.before_hash&&disposition.action==='retire'),
-     'A historical deletion needs a separately reviewed migration retirement for '+item.id);
+ const required=new Map(context.evolution.required_decisions.map(item=>[item.id,item.before_hash]));
+ const reviewedRequired=new Set(),decisions=[];
+ for(const {decision,source} of mapped){
+   const {id,action,before_hash}=decision;
+   if(action==='add'){decisions.push(decision);continue;}
+   if(source.view==='before'){
+     const selectedOrigin=origin&&source.continuation?.origin_id===origin.id;
+     if(selectedOrigin){
+       assert.equal(required.get(id),before_hash,'Reviewed origin chunk must match its exact required source');
+       assert.ok(['retain','modify','delete'].includes(task.originResolution?.action));
+       reviewedRequired.add(id);
+       if(action==='keep'||action==='delete'){
+         assert.ok(action==='keep'?task.originResolution.action!=='delete':task.originResolution.action!=='retain');
+         continue;
+       }
+       assert.equal(task.originResolution.action,'modify');
+       assert.ok(context.evolution.sources.some(current=>current.view==='current'&&current.file===context.evolution.scope.file&&
+         (current.projection==='content'&&current.id===id&&current.hash===before_hash||
+           current.projection==='document'&&current.covered_chunks.some(chunk=>chunk.id===id&&chunk.hash===before_hash))),
+         'An origin modification must also match the exact current writable chunk');
+       decisions.push(decision);
+       continue;
+     }
+     const disposition=migration?.chunks?.find(item=>item.source_id===id&&item.before_hash===before_hash);
+     assert.ok(disposition,'A historical source needs its exact reviewed migration disposition: '+id);
+     assert.ok(context.evolution.migration?.sources.some(item=>item.id===id&&item.hash===before_hash));
+     if(action==='delete'){
+       assert.ok(['retire','replace'].includes(disposition.action)&&!disposition.target_ids.includes(id),
+         'The historical disposition must explicitly retire or replace '+id);
+       continue;
+     }
+     if(action==='keep'){
+       assert.equal(disposition.action,'retain','Historical retain belongs to the migration disposition');
+       continue;
+     }
+     assert.ok(disposition.action==='replace'&&disposition.target_ids.includes(id),
+       'A historical in-place modification needs a reviewed same-ID replacement');
+   }else{
+     assert.equal(source.view,'current');assert.equal(source.state,'active');
+     assert.equal(source.file,context.evolution.scope.file);
+     assert.notEqual(action,'delete','An ordinary current task cannot delete '+id);
+   }
+   assert.equal(required.get(id),before_hash,'Reviewed input must match the current writable source: '+id);
+   assert.equal(reviewedRequired.has(id),false,'A writable source must be reviewed once: '+id);
+   reviewedRequired.add(id);
+   if(action==='modify')decisions.push(decision);
  }
+ assert.deepEqual([...reviewedRequired].sort(),[...required.keys()].sort(),'All required current or selected-origin sources must be reviewed');
  const apply={...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...selection,
    ...(layer==='prd'?{userRequest:request}:{}),decisions,graph,...(migration?{migration}:{}),...(origin?{originResolution:task.originResolution}:{})}};
  if(task.negativeOmitRequired){
@@ -3046,8 +3189,8 @@ async function applyTask(layer,task,request){
      bad.evolution.migration.chunks=bad.evolution.migration.chunks.filter(disposition=>disposition.source_id!==source.id);
      const result=await call(method,bad);assert.equal(result.ok,false);assert.equal(result.code,'MIGRATION_INCOMPLETE');
    }else{
-     const archived=mapped.find(item=>item.action==='keep'||item.action==='delete');assert.ok(archived);
-     bad.evolution.decisions.push(archived);
+     const archived=mapped.find(({decision})=>decision.action==='keep'||decision.action==='delete');assert.ok(archived);
+     bad.evolution.decisions.push(archived.decision);
      const result=await call(method,bad);assert.equal(result.ok,false);assert.equal(result.code,'USAGE_ERROR');
    }
    assert.deepEqual(managed(),before);

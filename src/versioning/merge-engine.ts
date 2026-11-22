@@ -1,9 +1,9 @@
 /**
  * [TDD]-merge_engine — confirmed specification promotion and repository binding.
  *
- * Final confirmation and promotion share the same business reconciliation.
- * Merge checks that confirmation at entry, writes only its finite participants,
- * then asks repository-history to commit D and create the tag recorded inside D.
+ * Merge consumes the saved confirmation and its effective changes, writes the
+ * affected participants, then asks repository-history to commit D and create
+ * the tag recorded inside D.
  * Original file bytes live only in this call; merged history is never rewritten.
  */
 
@@ -19,19 +19,18 @@ import { runGitSync } from "../git/runner.js";
 import { parseText, type ParsedFile } from "../doc-model/chunk-parser.js";
 import {
   VersionMetaSchema, SpecEvolutionVersionMetaSchema,
-  type GenerationVerification, type ReconciliationOperation, type ReconciliationPlan,
-  type SpecEvolutionVersionMeta, type VersionMeta,
+  type GenerationVerification, type IndexedView, type ReconciliationOperation, type ReconciliationPlan,
+  type Scope, type SpecEvolutionVersionMeta, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import { makeUri, specType, SpecGraphStore } from "../specgraph/graph-model.js";
 import { evaluateGovernance, type GovernanceFinding } from "../new-model/governance.js";
 import { readVersionArtifacts, verifyGenerationReceipts } from "../orchestration/generation-receipts.js";
 import {
-  assertSpecIntegrity, buildReconciliation, inputFingerprint,
+  assertSpecIntegrity, buildReconciliation, effectiveVersionBatches, inputFingerprint,
   readFinalConfirmation, listLayerSourcePaths, versionMetadataLayout,
-  type ConflictPolicy,
+  type ConflictPolicy, type FinalConfirmationRecord,
 } from "./version-manager.js";
-import type { Specs } from "../doc-model/schemas.js";
 import { proposeConfirmedPromotion } from "../specgraph/model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import * as RepositoryHistory from "../init/repository-history.js";
@@ -220,7 +219,7 @@ async function restoreMergeFiles(project: Protocol.ProjectContext, saved: MergeF
 /** Select normal version sources and evidence, never unrelated directory contents. */
 async function collectMergeSourcePaths(input: {
   project: Protocol.ProjectContext; version: string;
-  working: Specs.MutationSnapshot;
+  workingPaths: Protocol.ProjectPath[];
   changes: Foundation.Write[];
 }): Protocol.AsyncResult<string[]> {
   const paths = new Set<string>();
@@ -233,12 +232,8 @@ async function collectMergeSourcePaths(input: {
     paths.add(relative);
     return mergeSuccess(null);
   };
-  // The promotion write set records the actual baseline changes. Keep the
-  // version's own specification storage for historical reads of this version.
-  for (const entry of input.working.storage.entries) {
-    if (entry.state !== "loaded" || entry.key.role === "auxiliary" ||
-        entry.key.version?.kind !== "version" || entry.key.version.id !== input.version) continue;
-    const selected = add(entry.path); if (!selected.ok) return selected;
+  for (const relative of input.workingPaths) {
+    const selected = add(relative); if (!selected.ok) return selected;
   }
   for (const change of input.changes) { const selected = add(change.path); if (!selected.ok) return selected; }
   const confirmation = add("project-docs/.meta/spec-confirmations/" + input.version + ".json");
@@ -289,6 +284,119 @@ async function collectMergeSourcePaths(input: {
   return mergeSuccess([...paths].sort());
 }
 
+interface MergePromotion {
+  writes: Foundation.WriteSet;
+  touched: Protocol.ChunkId[];
+  workingPaths: Protocol.ProjectPath[];
+}
+
+const MERGE_BASELINE: Protocol.VersionRef = { kind: "baseline" };
+const BASELINE_INDEX = "project-docs/.meta/chunks-index.yaml";
+const EMPTY_SCOPE: Scope = { ids: [], files: [] };
+
+function stalePromotion(): Protocol.Failure {
+  return mergeFailure("CONFIRMATION_STALE", "merge requires the confirmed version and its original baseline");
+}
+
+async function readFullPromotion(project: Protocol.ProjectContext, version: Protocol.VersionId,
+  confirmed: FinalConfirmationRecord): Protocol.AsyncResult<MergePromotion> {
+  const baseline = await readMutationSnapshot({ project, version: MERGE_BASELINE });
+  if (!baseline.ok) return baseline;
+  if (baseline.data.revision !== confirmed.request.source.baselineRevision) return stalePromotion();
+  const working = await readMutationSnapshot({ project, version: { kind: "version", id: version } });
+  if (!working.ok) return working;
+  if (working.data.revision !== confirmed.request.source.mutationRevision) return stalePromotion();
+  const proposal = proposeConfirmedPromotion({ baseline: baseline.data, working: working.data, confirmed: confirmed.confirmation });
+  if (!proposal.ok) return proposal;
+  const workingPaths = working.data.storage.entries.filter((entry) =>
+    entry.state === "loaded" && entry.key.role !== "auxiliary" &&
+    entry.key.version?.kind === "version" && entry.key.version.id === version).map((entry) => entry.path);
+  return mergeSuccess({ writes: proposal.data.writes, touched: proposal.data.touched, workingPaths });
+}
+
+/** Compare an old baseline with the identity recorded before its first indexed promotion. */
+async function verifyPromotionBaseline(project: Protocol.ProjectContext, baseline: IndexedView,
+  expected: Specs.MutationRevision): Protocol.AsyncResult<null> {
+  if (baseline.mutationRevision === expected) return mergeSuccess(null);
+  const index = await readBytes({ scope: { root: project.cwd }, path: BASELINE_INDEX });
+  if (!index.ok) return index;
+  if (index.data.state === "unreadable") return mergeFailure("READ_FAILED", index.data.issue.message, { issues: [index.data.issue] });
+  if (index.data.state === "loaded") {
+    const decoded = decodeRecord({ format: "json", bytes: index.data.bytes });
+    if (!decoded.ok) return decoded;
+    const envelope = decoded.data.value;
+    if (envelope !== null && typeof envelope === "object" && Object.hasOwn(envelope, "projection")) return stalePromotion();
+  }
+  const original = await readMutationSnapshot({ project, version: MERGE_BASELINE });
+  if (!original.ok) return original;
+  return original.data.revision === expected ? mergeSuccess(null) : stalePromotion();
+}
+
+/** Read only files that can be affected by the last effective decision for each ID. */
+function promotionScopes(baseline: IndexedView, working: IndexedView, batches: Specs.ChangeBatch[]):
+  { baseline: Scope; working: Scope } {
+  const decisions = new Map<Protocol.ChunkId, Specs.Decision>();
+  for (const batch of batches) for (const decision of batch.changes.decisions) decisions.set(decision.id, decision);
+  const baselineIds: Protocol.ChunkId[] = [], workingIds: Protocol.ChunkId[] = [];
+  const files = new Set<Protocol.SpecFile>();
+  for (const [view, ids] of [[baseline, baselineIds], [working, workingIds]] as const) {
+    for (const { id, file } of view.index.chunks) {
+      if (!decisions.has(id)) continue;
+      ids.push(id);
+      files.add(file);
+    }
+  }
+  for (const decision of decisions.values()) {
+    if ((decision.action === "add" || decision.action === "modify") && decision.placement !== undefined) {
+      files.add(decision.placement.file);
+    }
+  }
+  const paths = [...files];
+  return { baseline: { ids: baselineIds, files: paths }, working: { ids: workingIds, files: paths } };
+}
+
+function indexedWorkingPaths(working: IndexedView, version: Protocol.VersionId): Protocol.ProjectPath[] {
+  const metadata = new Set([
+    `project-docs/.meta/chunks-index-${version}.yaml`, `project-docs/.meta/specgraph-${version}.yaml`,
+    `project-docs/.meta/spec-history/${version}.json`, `project-docs/.meta/spec-retiring/${version}.json`,
+    `project-docs/.meta/spec-migration/${version}.json`,
+  ]);
+  const ownDocuments = `project-docs/versions/${version}/`;
+  return working.physical.filter(({ path, before }) =>
+    before.state === "loaded" && (metadata.has(path) || path.startsWith(ownDocuments))).map(({ path }) => path);
+}
+
+async function readIndexedPromotion(project: Protocol.ProjectContext, meta: SpecEvolutionVersionMeta,
+  confirmed: FinalConfirmationRecord): Protocol.AsyncResult<MergePromotion> {
+  const version = { kind: "version", id: meta.version } as const;
+  const baseline = await readMutationSnapshot({ project, version: MERGE_BASELINE, scope: EMPTY_SCOPE });
+  if (!baseline.ok) {
+    // An explicit first migration still needs the legacy baseline/profile transition.
+    return baseline.code === "MIGRATION_REQUIRED" ? readFullPromotion(project, meta.version, confirmed) : baseline;
+  }
+  const baselineBinding = await verifyPromotionBaseline(project, baseline.data, confirmed.request.source.baselineRevision);
+  if (!baselineBinding.ok) return baselineBinding;
+  const working = await readMutationSnapshot({ project, version, scope: EMPTY_SCOPE });
+  if (!working.ok) return working;
+  if (working.data.mutationRevision !== confirmed.request.source.mutationRevision) return stalePromotion();
+  const batches = effectiveVersionBatches({ meta: { ...meta, recovery_journal: null }, history: working.data.history });
+  if (!batches.ok) return batches;
+  const scopes = promotionScopes(baseline.data, working.data, batches.data);
+  const selectedBaseline = scopes.baseline.files.length === 0 ? baseline :
+    await readMutationSnapshot({ project, version: MERGE_BASELINE, scope: scopes.baseline });
+  if (!selectedBaseline.ok) return selectedBaseline;
+  const selectedWorking = scopes.working.files.length === 0 ? working :
+    await readMutationSnapshot({ project, version, scope: scopes.working });
+  if (!selectedWorking.ok) return selectedWorking;
+  if (selectedBaseline.data.mutationRevision !== baseline.data.mutationRevision ||
+      selectedWorking.data.mutationRevision !== working.data.mutationRevision) return stalePromotion();
+  const proposal = proposeConfirmedPromotion({ baseline: selectedBaseline.data, working: selectedWorking.data,
+    confirmed: confirmed.confirmation, changes: batches.data });
+  if (!proposal.ok) return proposal;
+  return mergeSuccess({ writes: proposal.data.writes, touched: proposal.data.touched,
+    workingPaths: indexedWorkingPaths(selectedWorking.data, meta.version) });
+}
+
 export async function mergeVersion(input: {
   project: Protocol.ProjectContext; version: Protocol.VersionId; accepted: true; confirmationToken: string;
 }): Protocol.AsyncResult<Merged> {
@@ -316,18 +424,12 @@ export async function mergeVersion(input: {
     if (!confirmed.ok) return staleMergeConfirmation(confirmed);
     if (confirmed.data === null) return mergeFailure("CONFIRMATION_REQUIRED", "merge has no actual final confirmation");
     if (confirmed.data.result.confirmationToken !== confirmationToken) return mergeFailure("CONFIRMATION_STALE", "confirmation token does not match the saved current result");
-    const baseline = await readMutationSnapshot({ project, version: { kind: "baseline" } }); if (!baseline.ok) return baseline;
-    const snapshot = await readMutationSnapshot({ project, version: { kind: "version", id: version } }); if (!snapshot.ok) return snapshot;
-    if (baseline.data.revision !== confirmed.data.request.source.baselineRevision ||
-        snapshot.data.revision !== confirmed.data.request.source.mutationRevision)
-      return mergeFailure("CONFIRMATION_STALE", "merge requires the confirmed version and its original baseline");
+    const proposal = metadata.data.meta.projection === "indexed/1"
+      ? await readIndexedPromotion(project, metadata.data.meta, confirmed.data)
+      : await readFullPromotion(project, version, confirmed.data);
+    if (!proposal.ok) return proposal;
     const code = verifyMergeCodeBinding(project, confirmed.data.result.binding.hostCommit);
     if (!code.ok) return code;
-    const proposal = proposeConfirmedPromotion({
-      baseline: baseline.data, working: snapshot.data,
-      confirmed: confirmed.data.confirmation,
-    });
-    if (!proposal.ok) return proposal;
     const nextMeta = SpecEvolutionVersionMetaSchema.safeParse({
       ...metadata.data.meta, phase: "merged", merged_at: new Date().toISOString(),
       snapshot: null, docs_commit: null, confirmed_plan: null,
@@ -343,7 +445,9 @@ export async function mergeVersion(input: {
         mergePathIdentity(proposal.data.writes.scope.root) !== mergePathIdentity(project.cwd)) {
       return mergeFailure("MUTATION_CONFLICT", "merge participants duplicate paths or use another project");
     }
-    const sources = await collectMergeSourcePaths({ project, version, working: snapshot.data, changes });
+    const sources = await collectMergeSourcePaths({
+      project, version, workingPaths: proposal.data.workingPaths, changes,
+    });
     if (!sources.ok) return sources;
     const originals = await captureMergeFiles(project, changes.map((change) => change.path));
     if (!originals.ok) return originals;
