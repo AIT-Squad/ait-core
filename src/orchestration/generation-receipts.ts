@@ -30,6 +30,8 @@ import {
   createSourceResolver,
   resolveRetiringSourceProfile,
   resolveSources,
+  selectDiscussionTargets,
+  type ConfirmedDiscussionSource,
   type SourceResolver,
 } from "../context/sources.js";
 import {
@@ -63,6 +65,7 @@ import { readMutationSnapshot, readVersionIdentity } from "../specgraph/snapshot
 import {
   layerFileDesignFingerprint,
   readFinalAcceptanceSources,
+  readLayerConfirmations,
   readLayerOrigin as readLayerLifecycleState,
   readLayerRound,
   readLayerSource,
@@ -1634,11 +1637,20 @@ function normalBinding(snapshot:Specs.Snapshot,binding:Specs.ArtifactBinding):bo
 }
 const GENERATION_ARTIFACT_MODE = "generation-artifact-mode";
 const GENERATION_ACCEPTED_ANALYSIS = "generation-accepted-analysis";
+const GENERATION_CONFIRMATIONS = "generation-confirmations";
+
+type GenerationConfirmationSource = { confirmationId: Protocol.Sha256; source: Protocol.ChunkId };
+
+function compareConfirmationSources(left: GenerationConfirmationSource, right: GenerationConfirmationSource): number {
+  return compare(left.confirmationId, right.confirmationId) || compare(left.source, right.source);
+}
 
 function acceptedAnalysisSource(version: Protocol.VersionRef, selected: LayerAcceptedFile): Evidence.SourceEntry {
   return { kind: "graph", id: GENERATION_ACCEPTED_ANALYSIS, view: "current", projection: "record", state: "loaded", version,
     sha256: digest(canonical({ file: selected.file, batchId: selected.batchId, designFingerprint: selected.designFingerprint, source: selected.source,
-      ...(selected.batchId === null ? { retainedEpoch: selected.retainedEpoch } : {}) })) };
+      ...(selected.batchId === null ? { retainedEpoch: selected.retainedEpoch } : {}),
+      ...(selected.confirmationIds?.length ? { confirmationIds: [...selected.confirmationIds].sort(compare) } : {}),
+      ...(selected.confirmationSources?.length ? { confirmationSources: [...selected.confirmationSources].sort(compareConfirmationSources) } : {}) })) };
 }
 
 function artifactModeSource(version: Protocol.VersionRef, mode: number): Evidence.SourceEntry {
@@ -1668,7 +1680,8 @@ function matchesReceiptDelivery(receipt: Evidence.Manifest, delivery: Evidence.M
 
 function designProjection(manifest:Evidence.Manifest):string {
   return canonical({policyVersion:manifest.policyVersion,sources:manifest.sources.filter(source=>
-    source.id!=="generation-instance" && source.id!==GENERATION_ARTIFACT_MODE && source.id!==GENERATION_ACCEPTED_ANALYSIS)
+    source.id!=="generation-instance" && source.id!==GENERATION_ARTIFACT_MODE &&
+    source.id!==GENERATION_ACCEPTED_ANALYSIS && source.id!==GENERATION_CONFIRMATIONS)
     .map(source=>({...source,version:null})).sort((a,b)=>compare(canonical(a),canonical(b)))});
 }
 /** A reopened layer keeps the artifact bytes, while its old results stay inactive. */
@@ -1676,7 +1689,7 @@ async function currentRoundReuseCandidates(
   snapshot:Specs.Snapshot,decoded:DecodedGenerationLedger,
   round:{instanceId:string;epochs:{tdd:number}},baselineFingerprint:string,
   observed:Map<string,RawArtifactFact>=new Map(),targets?:ReadonlySet<string>,
-  reads?: { resolver: SourceResolver; configuration: Configuration.Snapshot; validatedSnapshot: true },
+  reads?: { resolver?: SourceResolver; configuration?: Configuration.Snapshot; validatedSnapshot?: true; analysis: AcceptedReuseReads },
 ):Protocol.AsyncResult<ArtifactReuseCandidate[]> {
   if(snapshot.version.kind!=="version" || round.epochs.tdd===0)return resultSuccess([]);
   const version=snapshot.version.id;
@@ -1696,6 +1709,7 @@ async function currentRoundReuseCandidates(
     if(pending.delete(identity))instances.add(identity);
   }
   const result:ArtifactReuseCandidate[]=[];
+  const analysis = reads?.analysis ?? { accepted: new Map() };
   for(const binding of [...snapshot.artifacts].sort((a,b)=>compare(a.target,b.target))){
     if(targets!==undefined && !targets.has(binding.target))continue;
     if(!normalBinding(snapshot,binding))continue;
@@ -1714,9 +1728,16 @@ async function currentRoundReuseCandidates(
     }
     const context=generationSourceContext(snapshot,binding.tdd,binding.target,reads?.resolver);if(!context.ok)return context;
     if(context.data.items.some(item=>item.view!=="current"))continue;
-    const manifest=await generationManifest({snapshot,context:context.data,
+    const design=await generationManifest({snapshot,context:context.data,
       round:{instanceId:round.instanceId,tddEpoch:round.epochs.tdd},
-      ...(reads===undefined?{}:{configuration:reads.configuration,validatedSnapshot:reads.validatedSnapshot})});if(!manifest.ok)return manifest;
+      ...(reads?.configuration===undefined?{}:{configuration:reads.configuration}),
+      ...(reads?.validatedSnapshot===undefined?{}:{validatedSnapshot:reads.validatedSnapshot})});if(!design.ok)return design;
+    const approved = await ordinaryGenerationAnalysis(snapshot, binding.tdd, analysis);
+    if (!approved.ok) return approved;
+    if (approved.data.sources.length > 0 && (approved.data.selected === undefined ||
+      approved.data.selected.designFingerprint !== layerFileDesignFingerprint(snapshot, binding.tdd))) continue;
+    const manifest = await bindCurrentGenerationAnalysis(snapshot, binding.tdd, design.data, analysis);
+    if (!manifest.ok) return manifest;
     const known=observed.get(binding.target);
     const fact=known===undefined?await inspectRawArtifactFact(snapshot.project,binding.target):resultSuccess(known);if(!fact.ok)return fact;
     if(fact.data.state!=="loaded")continue;
@@ -1724,6 +1745,8 @@ async function currentRoundReuseCandidates(
     const matches=sources.filter(entry=>designProjection(entry.record.manifest)===designProjection(manifest.data) &&
       matchesArtifactMode(entry.record.manifest, snapshot.version, artifactMode) &&
       !entry.record.manifest.sources.some(source=>source.id===GENERATION_ACCEPTED_ANALYSIS) &&
+      canonical(entry.record.manifest.sources.filter(source => source.id === GENERATION_CONFIRMATIONS)) ===
+        canonical(manifest.data.sources.filter(source => source.id === GENERATION_CONFIRMATIONS)) &&
       (entry.payload.type==="reuse" ? entry.payload.reuse.artifactSha256 :
         entry.payload.type==="receipt" && entry.payload.receipt.artifactAction==="write" ? entry.payload.receipt.artifactSha256 : null)===artifactHash &&
       (retained===undefined || entry.record.manifest.fingerprint===retained.source!.designFingerprint &&
@@ -1759,10 +1782,118 @@ async function currentRoundReuseCandidates(
   }
   return resultSuccess(result);
 }
-interface AcceptedReuseReads {
+interface GenerationAnalysisReads {
+  working?: Awaited<ReturnType<typeof readLayerWorkingState>>;
   current?: Specs.MutationSnapshot;
+  confirmationTargets?: Map<Protocol.SpecFile, Map<Protocol.ChunkId, ConfirmedDiscussionSource[]>>;
+  confirmationSources?: Map<Protocol.SpecFile, GenerationConfirmationSource[]>;
+  accepted?: Map<string, Specs.Snapshot>;
+}
+
+interface AcceptedReuseReads extends GenerationAnalysisReads {
   batches?: Map<string, Specs.ChangeBatch>;
   accepted: Map<string, Specs.Snapshot>;
+}
+
+async function currentAnalysisSnapshot(snapshot: Specs.Snapshot, reads: GenerationAnalysisReads): Protocol.AsyncResult<Specs.MutationSnapshot> {
+  if (reads.current === undefined) {
+    const current = await readMutationSnapshot({ project: snapshot.project, version: snapshot.version });
+    if (!current.ok) return current;
+    reads.current = current.data;
+  }
+  if (reads.current.semantic.revision !== snapshot.revision)
+    return resultFailure("STALE_INPUT", "Accepted analysis differs from the current working design");
+  return resultSuccess(reads.current);
+}
+
+async function ordinaryGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Protocol.SpecFile,
+  reads: GenerationAnalysisReads): Protocol.AsyncResult<{ sources: GenerationConfirmationSource[]; selected?: LayerAcceptedFile }> {
+  if (snapshot.version.kind !== "version" || snapshot.profile !== GENERATION_RULE_VERSION || snapshot.migration !== undefined)
+    return resultSuccess({ sources: [] });
+  const { project, version } = snapshot;
+  reads.working ??= await readLayerWorkingState({ project, version: version.id });
+  if (!reads.working.ok) return reads.working;
+  const working = reads.working.data?.state;
+  if (working === undefined || !working.confirmations?.some(record => record.layer === "fsd" && !record.invalidated))
+    return resultSuccess({ sources: [] });
+  if (reads.confirmationTargets === undefined) {
+    const current = await currentAnalysisSnapshot(snapshot, reads);
+    if (!current.ok) return current;
+    const records = await readLayerConfirmations({ project, version: version.id, layer: "fsd", projection: "identities" }, current.data);
+    if (!records.ok) return records;
+    const chunks = new Map(snapshot.chunks.map(chunk => [chunk.id, chunk]));
+    const bySource = new Map<Protocol.ChunkId, ConfirmedDiscussionSource[]>();
+    for (const record of records.data) for (const source of record.changedChunks) {
+      if (chunks.get(source)?.layer !== "fsd") continue;
+      const confirmed = bySource.get(source) ?? [];
+      confirmed.push({ source, batchId: record.id, reason: "Effective FSD confirmation" });
+      bySource.set(source, confirmed);
+    }
+    const targets = new Map<Protocol.SpecFile, Map<Protocol.ChunkId, ConfirmedDiscussionSource[]>>();
+    for (const edge of snapshot.edges) {
+      const target = chunks.get(edge.dst), confirmed = bySource.get(edge.src);
+      if (edge.rel !== "details" || target?.layer !== "tdd" || confirmed === undefined) continue;
+      const parents = targets.get(target.file) ?? new Map();
+      parents.set(edge.src, confirmed);
+      targets.set(target.file, parents);
+    }
+    reads.confirmationTargets = targets;
+  }
+  reads.confirmationSources ??= new Map();
+  let sources = reads.confirmationSources.get(tdd);
+  if (sources === undefined) {
+    const required = new Map<string, GenerationConfirmationSource>();
+    for (const [parent, confirmed] of reads.confirmationTargets.get(tdd) ?? []) {
+      const selected = selectDiscussionTargets({ snapshot, scope: { kind: "tdd", file: tdd, parent }, confirmed });
+      if (!selected.ok) return selected;
+      for (const item of selected.data.targets) {
+        if (item.batchId === null) continue;
+        const source = { confirmationId: item.batchId, source: item.source };
+        required.set(canonical(source), source);
+      }
+    }
+    sources = [...required.values()].sort(compareConfirmationSources);
+    reads.confirmationSources.set(tdd, sources);
+  }
+  if (sources.length === 0) return resultSuccess({ sources });
+  const selections = working.acceptedFiles.filter(entry => entry.layer === "tdd" && entry.file === tdd);
+  const selected = selections[0];
+  const consumed = new Set(selected?.confirmationSources?.map(canonical));
+  // One FSD confirmation can carry several independent sources into this same TDD.
+  return selections.length === 1 && selected !== undefined && sources.every(source => consumed.has(canonical(source)))
+    ? resultSuccess({ sources, selected }) : resultSuccess({ sources });
+}
+
+function bindGenerationConfirmations(manifest: Evidence.Manifest, version: Protocol.VersionRef,
+  confirmations: readonly GenerationConfirmationSource[]): Protocol.Result<Evidence.Manifest> {
+  if (confirmations.length === 0) return resultSuccess(manifest);
+  const source: Evidence.SourceEntry = { kind: "graph", id: GENERATION_CONFIRMATIONS, view: "current", projection: "record",
+    state: "loaded", version, sha256: digest(canonical(confirmations)) };
+  return Evidence.bindSources({ policyVersion: manifest.policyVersion, sources: [...manifest.sources, source] });
+}
+
+async function bindCurrentGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Protocol.SpecFile, manifest: Evidence.Manifest,
+  reads: GenerationAnalysisReads = {}): Protocol.AsyncResult<Evidence.Manifest> {
+  const current = await ordinaryGenerationAnalysis(snapshot, tdd, reads);
+  if (!current.ok) return current;
+  if (current.data.sources.length === 0 || snapshot.version.kind !== "version") return resultSuccess(manifest);
+  const selected = current.data.selected;
+  if (selected === undefined)
+    return resultFailure("TDD_NOT_CONFIRMED", "The TDD has not accepted every current confirmed FSD source", { file: tdd });
+  if (layerFileDesignFingerprint(snapshot, tdd) !== selected.designFingerprint)
+    return resultFailure("STALE_INPUT", "The accepted TDD analysis differs from the current design", { file: tdd });
+  reads.accepted ??= new Map();
+  const sourceKey = canonical(selected.source);
+  let accepted = reads.accepted.get(sourceKey);
+  if (accepted === undefined) {
+    const source = await readLayerSource({ project: snapshot.project, version: snapshot.version.id, source: selected.source }, reads.current);
+    if (!source.ok) return source;
+    accepted = source.data;
+    reads.accepted.set(sourceKey, accepted);
+  }
+  if (layerFileDesignFingerprint(accepted, tdd) !== selected.designFingerprint)
+    return resultFailure("STALE_INPUT", "The recorded discussion source differs from the accepted TDD design", { file: tdd });
+  return bindGenerationConfirmations(manifest, snapshot.version, current.data.sources);
 }
 
 /** Read the actual accepted source for a retained file or an unchanged ordinary design batch. */
@@ -1778,14 +1909,9 @@ async function readAcceptedReuseSource(input: {
   if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > input.tddEpoch))
     return resultSuccess(null);
   const version = snapshot.version.id;
-  if (reads.current === undefined) {
-    const current = await readMutationSnapshot({ project: snapshot.project, version: snapshot.version });
-    if (!current.ok) return current;
-    if (current.data.semantic.revision !== snapshot.revision)
-      return resultFailure("STALE_INPUT", "Accepted reuse snapshot differs from the current working design", { file: selected.file });
-    reads.current = current.data;
-    reads.batches = new Map((current.data.history?.batches ?? []).map(batch => [batch.id, batch]));
-  }
+  const current = await currentAnalysisSnapshot(snapshot, reads);
+  if (!current.ok) return current;
+  reads.batches ??= new Map((current.data.history?.batches ?? []).map(batch => [batch.id, batch]));
   const reference = selected.source;
   const sourceKey = canonical(reference);
   if (selected.batchId !== null) {
@@ -1819,13 +1945,16 @@ async function readAcceptedReuseSource(input: {
       const documents = snapshot.documents.filter(document => document.file === selected.file);
       const chunks = snapshot.chunks.filter(chunk => chunk.file === selected.file);
       const document = documents[0];
-      const decisions = new Map(batch.changes.decisions.map(decision => [decision.id, decision]));
-      if (latest?.id !== batch.id || documents.length !== 1 || document === undefined ||
-          document.chunks.length !== chunks.length || batch.changes.decisions.length !== chunks.length || decisions.size !== chunks.length ||
-          chunks.some(chunk => {
-            const decision = decisions.get(chunk.id), ranges = document.chunks.filter(range => range.id === chunk.id);
+      const decisions = input.migration ? batch.changes.decisions : batch.changes.decisions.filter(decision =>
+        (decision.action !== "add" && decision.before.file === selected.file) ||
+        ((decision.action === "add" || decision.action === "modify") && decision.placement?.file === selected.file));
+      const chunksById = new Map(chunks.map(chunk => [chunk.id, chunk]));
+      if (documents.length !== 1 || document === undefined || document.chunks.length !== chunks.length ||
+          (input.migration && decisions.length !== chunks.length) || new Set(decisions.map(decision => decision.id)).size !== decisions.length ||
+          (decisions.length > 0 && latest?.id !== batch.id) || decisions.some(decision => {
+            const chunk = chunksById.get(decision.id), ranges = document.chunks.filter(range => range.id === decision.id);
             const range = ranges[0];
-            return decision?.action !== "keep" || ranges.length !== 1 || range === undefined ||
+            return decision.action !== "keep" || chunk === undefined || ranges.length !== 1 || range === undefined ||
               chunk.source.sha256 !== range.sha256 || digest(chunk.content) !== range.sha256 ||
               canonical(decision.before) !== canonical({ file: document.file, documentSha256: document.sha256, range });
           })) return resultSuccess(null);
@@ -1850,17 +1979,20 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   configuration: Configuration.Snapshot;
   validatedSnapshot: true;
   artifactFor: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
+  analysis?: AcceptedReuseReads;
 }):Protocol.AsyncResult<ArtifactReuseCandidate[]> {
   if(snapshot.version.kind!=="version" || snapshot.profile!==GENERATION_RULE_VERSION || snapshot.artifacts.length===0)return resultSuccess([]);
   const lifecycle=await readLayerLifecycleState({project:snapshot.project,version:snapshot.version.id});if(!lifecycle.ok)return lifecycle;
   const metadata=observed===undefined ? await readVersionIdentity({ project: snapshot.project, version: snapshot.version.id })
     : resultSuccess(observed.identity);
   if (!metadata.ok) return metadata;
+  const acceptedReads: AcceptedReuseReads = observed?.analysis ?? { accepted: new Map() };
   const currentRecords=observed===undefined
     ?await readDecodedGenerationLedger({project:snapshot.project,version:snapshot.version}):resultSuccess(observed.decoded);
   if(!currentRecords.ok)return currentRecords;
   const retained=observed===undefined
-    ?await currentRoundReuseCandidates(snapshot,currentRecords.data,lifecycle.data.state,lifecycle.data.state.base.semantic.revision)
+    ?await currentRoundReuseCandidates(snapshot,currentRecords.data,lifecycle.data.state,lifecycle.data.state.base.semantic.revision,
+      new Map(), undefined, { analysis: acceptedReads })
     :resultSuccess<ArtifactReuseCandidate[]>([]);
   if(!retained.ok)return retained;
   const basedOn=metadata.data.basedOn;
@@ -1878,8 +2010,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   const sourceRecords=await readDecodedGenerationLedger({project:snapshot.project,version:{kind:"version",id:basedOn}});if(!sourceRecords.ok)return sourceRecords;
   const result:ArtifactReuseCandidate[]=[...retained.data];
   const round={instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd};
-  let working:Awaited<ReturnType<typeof readLayerWorkingState>>|undefined;
-  const acceptedReads: AcceptedReuseReads = { accepted: new Map() };
+
   const fileDesign=(view:Specs.Snapshot,file:Protocol.SpecFile)=>{
     const chunks=view.chunks.filter(chunk=>chunk.file===file),ids=new Set(chunks.map(chunk=>chunk.id));
     return {chunks,documents:view.documents.filter(document=>document.file===file),
@@ -1929,14 +2060,16 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     let acceptedAnalysis: LayerAcceptedFile | undefined;
     const sameSources=designProjection(manifest.data)===designProjection(baseManifest.data) &&
       designProjection(manifest.data)===designProjection(original.record.manifest);
-    if(!sameSources){
-      // A changed ancestor requires this round's accepted analysis for the entire file.
+    const confirmed = await ordinaryGenerationAnalysis(snapshot, binding.tdd, acceptedReads);
+    if (!confirmed.ok) return confirmed;
+    if(!sameSources || confirmed.data.sources.length > 0){
+      // An effective upper-layer confirmation requires this file's accepted analysis even if the current source bytes match the baseline.
       if(designProjection(baseManifest.data)!==designProjection(original.record.manifest) ||
         !sameFileDesign(snapshot,base,binding.tdd) || !sameFileDesign(snapshot,source,binding.tdd))continue;
-      working??=await readLayerWorkingState({project:snapshot.project,version:snapshot.version.id});
-      if(!working.ok)return working;
-      if(working.data===null)continue;
-      const state=working.data.state;
+      acceptedReads.working??=await readLayerWorkingState({project:snapshot.project,version:snapshot.version.id});
+      if(!acceptedReads.working.ok)return acceptedReads.working;
+      if(acceptedReads.working.data===null)continue;
+      const state=acceptedReads.working.data.state;
       if(state.instanceId!==round.instanceId || state.epochs.tdd!==round.tddEpoch)
         return resultFailure("SOURCE_INVALID","Accepted reuse belongs to another working round",{file:binding.tdd});
       const chunks=snapshot.chunks.filter(chunk=>chunk.file===binding.tdd),ids=new Set(chunks.map(chunk=>chunk.id));
@@ -1947,7 +2080,8 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       const accepted=state.acceptedFiles.filter(entry=>entry.layer==="tdd" && entry.file===binding.tdd);
       if(accepted.length!==1)continue;
       const selected=accepted[0]!;
-      if(selected.designFingerprint!==layerFileDesignFingerprint(snapshot,binding.tdd))continue;
+      if((confirmed.data.sources.length > 0 && confirmed.data.selected !== selected) ||
+        selected.designFingerprint!==layerFileDesignFingerprint(snapshot,binding.tdd))continue;
       const analysis = await readAcceptedReuseSource({ snapshot, selected, tddEpoch: round.tddEpoch, reads: acceptedReads });
       if (!analysis.ok) return analysis;
       if (analysis.data === null) continue;
@@ -2056,7 +2190,10 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const sourceIdentity:ArtifactReuseSource={version:basedOn,tdd:binding.tdd,target:binding.target,
       designFingerprint:original.record.manifest.fingerprint,artifactFingerprint:artifactHash};
     const analysisRequired = active[0] === undefined || active[0].record.manifest.sources.some(entry => entry.id === GENERATION_ACCEPTED_ANALYSIS);
-    const sources = [...manifest.data.sources];
+    const confirmationBound = manifest.data.sources.some(source => source.id === GENERATION_CONFIRMATIONS)
+      ? manifest : bindGenerationConfirmations(manifest.data, snapshot.version, confirmed.data.sources);
+    if (!confirmationBound.ok) return confirmationBound;
+    const sources = [...confirmationBound.data.sources];
     if (active[0] === undefined || hasArtifactMode(active[0].record.manifest))
       sources.push(artifactModeSource(snapshot.version, fact.data.mode));
     if (acceptedAnalysis !== undefined && analysisRequired)
@@ -3023,7 +3160,8 @@ export async function readGenerationRecords(input:{
       const known=facts.get(target);if(known!==undefined)return resultSuccess(known);
       const fact=await inspectRawArtifactFact(input.project,target);if(fact.ok)facts.set(target,fact.data);return fact;
     };
-    const reads={resolver:resolver.data,configuration:configuration.data,validatedSnapshot:true as const,artifactFor:factFor};
+    const analysis: AcceptedReuseReads = { accepted: new Map() };
+    const reads={resolver:resolver.data,configuration:configuration.data,validatedSnapshot:true as const,artifactFor:factFor,analysis};
     const qualified = new Set<string>(), manifests = new Map<string, Protocol.Result<Evidence.Manifest>>();
     let originals: ArtifactOriginalIndex | undefined, openingConfigurationRevision: string | undefined;
     if (snapshot.data.migration !== undefined && round?.ok) {
@@ -3123,6 +3261,7 @@ export async function readGenerationRecords(input:{
           const context=generationSourceContext(snapshot.data,tdd,target,reads.resolver);
           current=context.ok?await generationManifest({snapshot:snapshot.data,context:context.data,
             configuration:reads.configuration,validatedSnapshot:reads.validatedSnapshot,...(round?.ok?{round:round.data}:{})}):context;
+          if (current.ok) current = await bindCurrentGenerationAnalysis(snapshot.data, tdd, current.data, analysis);
           manifests.set(entry.record.id, current);
         }
         const fact=await factFor(target);if(!fact.ok)return fact;
@@ -3256,16 +3395,12 @@ function projectProjection(value: Protocol.ProjectContext): Foundation.JsonValue
   };
 }
 
-interface ReviewedMigrationReuseReads extends AcceptedReuseReads {
-  working?: Awaited<ReturnType<typeof readLayerWorkingState>>;
-}
-
 /** Accepted file analysis can establish a new reuse after a source change. */
 async function reviewedMigrationReuse(input: {
   snapshot: Specs.Snapshot; candidate: ArtifactReuseCandidate; decoded: DecodedGenerationLedger;
   entry: DecodedGenerationLedger["entries"][number]; round: { instanceId: string; tddEpoch: number };
   fact: RawArtifactFact; originals: ArtifactOriginalIndex; openingConfigurationRevision?: string;
-  reads: ReviewedMigrationReuseReads;
+  reads: AcceptedReuseReads;
   sourceReads?: MigrationSourceReads;
 }): Protocol.AsyncResult<boolean> {
   const { snapshot, candidate, decoded, entry, round, fact, originals, reads } = input;
@@ -3476,7 +3611,7 @@ export async function planArtifactReuses(input: {
     evidenceRecord: Evidence.Record<Protocol.VersionId> | null;
   }[] = [];
   let originals: ArtifactOriginalIndex | undefined, openingConfigurationRevision: string | undefined;
-  const reviewedReads: ReviewedMigrationReuseReads = { accepted: new Map() };
+  const reviewedReads: AcceptedReuseReads = { accepted: new Map() };
   for (const candidate of candidates.data) {
     if (candidate.kind !== kind) return resultFailure("SOURCE_INVALID", "Artifact reuse candidates mix origin kinds");
     if (kind === "normal-baseline") {
@@ -3784,7 +3919,9 @@ export async function planDeliveryRegistration(input:{
     }
     return resultFailure("SOURCE_MISSING","Delete requires a loaded original target");
   }
-  const manifest=await generationManifest({snapshot,context});if(!manifest.ok)return manifest;
+  const design=await generationManifest({snapshot,context});if(!design.ok)return design;
+  const manifest = action === "write" ? await bindCurrentGenerationAnalysis(snapshot, context.tdd, design.data) : design;
+  if (!manifest.ok) return manifest;
   const decoded=await readDecodedGenerationLedger({project:snapshot.project,version:snapshot.version});if(!decoded.ok)return decoded;
   const expected:ExpectedArtifactObservation={artifacts:[{path:context.target,sha256:fact.data.state==="loaded"?fact.data.sha256:null}],fingerprint:""};
   expected.fingerprint=expectedFingerprint(expected.artifacts);
@@ -3834,7 +3971,10 @@ export async function revalidateDeliveryRegistration(input:{
   if(decoded.data.ledger.fingerprint!==prepared.ledger.beforeFingerprint)return resultFailure("STALE_INPUT","Generation records changed since preparation");
   const fact=await inspectArtifactFact(prepared.project,prepared.record.target);if(!fact.ok)return fact;
   if(!contextArtifactMatchesFact(context.artifact,fact.data))return resultFailure("STALE_INPUT","Target changed since preparation");
-  const manifest=await generationManifest({snapshot,context});if(!manifest.ok)return manifest;
+  const design=await generationManifest({snapshot,context});if(!design.ok)return design;
+  const manifest = prepared.record.artifactAction === "write"
+    ? await bindCurrentGenerationAnalysis(snapshot, context.tdd, design.data) : design;
+  if (!manifest.ok) return manifest;
   const fresh=Evidence.compareSources({stored:prepared.evidenceRecord.manifest,current:manifest.data});if(!fresh.ok)return fresh;
   return fresh.data.status==="fresh"?resultSuccess(null):resultFailure("STALE_INPUT","Generation sources changed since preparation");
 }
@@ -3940,6 +4080,7 @@ async function currentManifestForDelivery(input: {
   configuration?: Configuration.Snapshot;
   validatedSnapshot?: true;
   artifactFor?: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
+  analysis?: GenerationAnalysisReads;
 }): Protocol.AsyncResult<Evidence.Manifest> {
   let context: Protocol.Result<GenerationSourceContext>;
   if (input.delivery.artifactAction === "write") {
@@ -4018,7 +4159,9 @@ async function currentManifestForDelivery(input: {
   if (current.data.policyVersion !== input.stored.policyVersion) {
     return resultFailure("STALE_INPUT", "Generation evidence policy identity changed");
   }
-  return current;
+  return input.delivery.artifactAction === "write"
+    ? bindCurrentGenerationAnalysis(input.snapshot, input.delivery.tdd, current.data, input.analysis)
+    : current;
 }
 
 function sameTokenBinding(left: TokenBinding, right: TokenBinding): boolean {

@@ -245,6 +245,7 @@ ait version status --capabilities
 | --- | --- |
 | Node映射 | `core.version.status / core.governance.getPolicy / core.version.inspect` |
 | 成功data | 普通状态为 `{version,phase,working,staged,committed,by_action,pending_origins?}`；inspect 为 `{version,phase,based_on,confirmation,bindings,recovery}`，按实际来源追加 `evolution`、`acceptance`、`interface_review`、`review_context`、`pending_origins`；capabilities 返回有效治理策略及能力/迁移预检。 |
+| 领取设计待办 | 读取 `data.evolution.pending[]` 的 `layer`、`root_id`、`file`、`causes` 和 `reason`。用同版本现行图核对父职责、子模块或模块 TEST 后，通过该层的 `create` 或 `fsd decompose` 取得完整讨论，适用的已确认变化随 `data.evolution.upstream_changes` 返回。原来源另取 `data.pending_origins[]` 的真实身份。查询本身只读。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 只读；`--capabilities` 与 `--inspect` 互斥；`--include-review-context` 仅与 inspect 同用；全部选项拒绝重复，显式版本不存在报 `VERSION_NOT_FOUND`。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
@@ -265,6 +266,8 @@ ait version confirm <version>
 | --- | --- |
 | Node映射 | `core.version.confirm` |
 | 成功data | {version,passed:true,plan_fingerprint,planned_operations,conflict_policy,acceptance,generation_receipts,warnings,code_result}。 |
+| 最终确认调度 | 运行前读取执行机器的物理 CPU 核心总数，并以该数限制同时运行的 TEST。各 run 的图自动前置和计划 `after` 全部有效通过后才就绪。每项结束即将空位分配给就绪项。失败或超时只阻断其依赖分支，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 及原因，其他就绪分支继续。 |
+| 逐项结果 | 以 `run_id` 对应原计划，`acceptance.layered.evidence` 按计划顺序返回。`ran` 表示本次调用有启动项，`passed` 与 `layered.complete` 判断整轮覆盖。失败用 `version status <version> --inspect` 的 `data.acceptance.evidence` 读取该轮的失败和受阻状态。 |
 | 旧版确定验收失败 | legacy-v019 的验收进程正常正整数退出、无启动错误且无信号时，返回 `{ok:false,code:"ACCEPTANCE_FAILED",error}`，CLI退出1且省略details，不生成有效新确认。实际命令可能已改文件；不能据此自动重试或推断无效果。其它不确定终态和执行后的失败仍按权威原结果／TRANSPORT_RESULT_UNKNOWN处理，spec-evolution/1不变。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
@@ -363,7 +366,7 @@ ait prd create <id> [--evolution-file <path>] [--context-token <token>] [--file 
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 仅活动版本；PRD原诉求userRequest必填，分析完整唯一PRD。 analyze 只读，apply 只提交实际增改或空差异。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
-日常需求先运行 analyze。以下 `prd-analyze.json` 示例中的 `userRequest` 是用户交给宿主的原话，可以是一句需求或多段 Markdown。已有项目从 `ait baseline-summary --scope prd --format json` 的 `data` 数组中取得唯一的 `[PRD]-名称` 根 ID，条目 ID 带 `:` 后缀。新项目若由 `init` 建了根骨架，也使用该根。项目确实没有 PRD 文件时，将 `$PrdRoot` 设为本轮拟新建的 PRD 根 ID。
+日常需求先运行 analyze。以下 `prd-analyze.json` 示例中的 `userRequest` 是用户交给宿主的原话，可以是一句需求或多段 Markdown。已有项目从 `ait baseline-summary --scope prd --format json` 的 `data` 数组中取得唯一的 `[PRD]-名称` 根 ID，同文档的子块 ID 带 `:` 后缀。项目确实没有 PRD 文件时，将 `$PrdRoot` 设为本轮拟新建的 PRD 根 ID。
 
 ```json
 {"protocol":"spec-evolution/1","kind":"analyze","userRequest":"已有导出能力也应能保留字段顺序。"}
@@ -388,10 +391,10 @@ ait prd confirm
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.prd.confirm` |
-| 成功data | `{version:string,confirmed:string[],phase:VersionPhase}`，confirmed 是本层确认的 chunk ID 数组。 |
+| 成功data | `{version:string,confirmed:string[],phase:VersionPhase,confirmed_batches?:string[]}`。`confirmed` 是本层确认的 chunk ID。普通规格确认必返 `confirmed_batches`，按生效顺序列出本次确认的实际变更批次 ID。无新增变更时为 `[]`。历史兼容结果可省略。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 确认本轮 PRD 决定并开放 FSD 设计。先处置 PRD 层实际待办。已明确列出的 FSD/TDD 待办可留给下层。成功进入 `prd-confirm`，本命令只确认规格。 |
+| 副作用/错误/重试 | 确认本轮 PRD 决定并开放 FSD 设计。先处置 PRD 层实际待办。已明确列出的 FSD/TDD 待办可留给下层。成功进入 `prd-confirm`，再用 `fsd create` 进入根设计及 `fsd decompose` 递归取得实际模块的讨论。PRD 层未开放、尚有本层待办（`IMPACT_UNRESOLVED`）或来源及关系核验失败时，保留错误定位，FSD 阶段仍未开放。 |
 
 ### `prd revert`
 
@@ -434,9 +437,14 @@ ait fsd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | --- | --- |
 | Node映射 | `core.fsd.create` |
 | 成功data | {mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}或{mode:"written",layer,id,file,chunks,edges,phase,evolution}。 |
+| 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有。根据已确认 PRD 的变更、根规划和图关系选择当前文件需要承接的来源。同一批次的同一来源通过多条路径影响当前文件时，去重合并责任与原因。不同确认保留各自条目。确无相关已确认变化返回 `[]`。PRD、历史兼容及迁移原来源讨论允许省略该字段。 |
+| `batch_id` / `source_id` | 均为 `string`。`batch_id` 是上层实际确认的批次 ID，可与上层确认返回的 `confirmed_batches` 对照。`source_id` 是上层变更 chunk 的稳定 ID。 |
+| `source_revision` / `revision` | 均为 `string`，分别是该批次确认变化前后的来源修订。 |
+| `target_ids` / `reasons` | 均为 `string[]`。`target_ids` 是当前文件受影响的责任 ID，`reasons` 是去重的实际关联原因。 |
+| `before` / `after` | 均为 `string \| null`，是相应修订的完整源 chunk 正文。没有对应态时为 `null`，例如新增时 `before` 为 `null`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 仅活动版本；继承PRD原始诉求，禁止另传userRequest。 analyze 只读，apply 只提交实际增改或空差异。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 仅活动版本，且 PRD 已确认。继承 PRD 原始诉求，禁止另传 userRequest。analyze 只读，提供相关 PRD 前后态、根规划、当前目标完整正文及依赖接口与必要类型。apply 只提交实际增改或空差异。未确认时报 `PRD_NOT_CONFIRMED`。源缺失或损坏按实际诊断返回。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
 
@@ -454,10 +462,10 @@ ait fsd confirm [--review-context | --review-file <path>]
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.fsd.confirm` |
-| 成功data | 上下文分支:{protocol,version,rule_version,request_fingerprint,targets,sources}；确认分支:{version,confirmed:string[],phase,interface_review?}。 |
+| 成功data | 上下文分支 `{protocol,version,rule_version,request_fingerprint,targets,sources}`。确认分支 `{version,confirmed:string[],phase,confirmed_batches?:string[],interface_review?}`。普通规格实际确认必返 `confirmed_batches`，按生效顺序列出本次确认的实际变更批次 ID，确无新增变更时为 `[]`。历史兼容结果可省略。`--review-context` 只提供审阅来源，无批次字段。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 确认根 FSD 和所有递归模块的现行设计、模块 TEST 与接口审阅。完成实际 FSD 待办后，可用 `--review-context` 取得完整审阅来源。必需审阅记录缺失或失效时，通过 `--review-file` 提交本次审阅结果。成功确认后开放 TDD 设计。 |
+| 副作用/错误/重试 | 确认根 FSD 和所有递归模块的现行设计、模块 TEST 与接口审阅。完成实际 FSD 待办后，可用 `--review-context` 取得完整审阅来源。必需审阅记录缺失或失效时，通过 `--review-file` 提交本次审阅结果。实际确认成功后进入 `fsd-confirm`，再用 `tdd create` 按叶职责或模块 TEST 细化。待办、审阅失效或来源错误会阻断确认，保留具体定位。 |
 
 ### `fsd revert`
 
@@ -501,9 +509,10 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | `--evolution-file <path>` | 既有UTF-8 JSON载体；current迁移TDD可选includeArtifactPaths密集0/1路径，analyze/apply一致。空/省略兼容，非空分支、完整原carrier及短调用段见下表；不增加flag。 |
 | Node映射 | `core.tdd.create` |
 | 成功data | {mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}或{mode:"written",layer,id,file,chunks,edges,phase,evolution}。 |
+| 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。从已确认 FSD 的相关叶职责或模块 TEST 取得当前文件所需的确认变化，上溯需求和祖先，并提供完整目标设计、依赖公开接口与类型。测试 TDD 的背景还提供图所绑定的现行测试制品全文。确无相关确认变化为 `[]`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 仅活动版本；继承PRD原始诉求，禁止另传userRequest。 analyze 只读，apply 只提交实际增改或空差异。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 仅活动版本，且 FSD 已确认。继承 PRD 原始诉求，禁止另传 userRequest。analyze 只读，apply 只提交实际增改或空差异。未确认时报 `FSD_NOT_CONFIRMED`。来源或目标绑定缺坏按实际诊断拒绝。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
 
@@ -630,10 +639,10 @@ ait tdd confirm
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.tdd.confirm` |
-| 成功data | `{version:string,confirmed:string[],phase:VersionPhase}`，confirmed 是本层确认的 chunk ID 数组。 |
+| 成功data | `{version:string,confirmed:string[],phase:VersionPhase,confirmed_batches?:string[]}`。`confirmed` 是本层确认的 chunk ID。普通规格确认必返 `confirmed_batches`，按生效顺序列出本次确认的实际变更批次 ID。无新增变更时为 `[]`。历史兼容结果可省略。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 确认全部现行规格处置、文件的唯一 TDD 属主、单元 TEST 和模块 TEST 设计。成功后可交付待生成的实现及测试制品。`version confirm` 在生成回执核验后执行实际验收。 |
+| 副作用/错误/重试 | 确认全部现行规格处置、文件的唯一 TDD 属主、单元 TEST 和模块 TEST 设计。本层尚有待办、来源或属主不合法时按实际错误阻断确认。成功进入 `tdd-confirm`，再用 `codegen prepare` 为每个有效目标取得独立交付。经过本层确认且仍有效的继承 TDD 与本版修改的 TDD 同样可交付。`version confirm` 在生成回执核验后执行实际验收。 |
 
 确认前用`ait version status <version> --inspect`核对`evolution.pending`及`pending_origins`。正文修改后出现的本文件 TEST 待办须用最新来源重新 analyze。判据仍适用时提交空差异，需要修改时只提交实际 `modify`。处理真实待办后才confirm，不以重复confirm或无条件revert消除待办。
 
@@ -683,9 +692,10 @@ ait fsd decompose <parentSplit> <childRootId> [--evolution-file <path>] [--conte
 | --- | --- |
 | Node映射 | `core.fsd.decompose` |
 | 成功data | Discussion 或 DecomposeWritten，完整字段见后文；新格式各分支必有 evolution。 |
+| 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。从本次父职责、模块树和同父依赖定位子模块，提供本文件相关的已确认 PRD 变化、父级现行设计及目标原文。确无相关已确认变化为 `[]`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 不接受--parent/--version；新格式图通过显式 chunk ID 连边，递归层数不限。apply 只提交真实增改或空差异，完整上游与原文取自公开讨论。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 不接受--parent/--version；新格式图通过显式 chunk ID 连边，在 `fsd-creating` 阶段对已有父职责递归分解，层数不限，之后统一执行 `fsd confirm`。父职责缺失、层未开放或来源无法核实时按实际诊断拒绝。apply 只提交真实增改或空差异，完整上游与原文取自公开讨论。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
 
@@ -705,6 +715,8 @@ ait codegen prepare <tddRootId> [--version <v>] [--artifact-action delete]
 | --- | --- |
 | Node映射 | `core.delivery.prepare` |
 | 成功data | {bundle_path,sha256,bytes,version,target_file,tdd_root,source_file,generation_token,artifact_action?,before_artifact_sha256?}。 |
+| 普通交付准入 | 工作版本需要当前 `tdd-confirm` 下仍有效的目标设计，允许已确认且仍有效的继承 TDD。上游再次确认造成该目标仍待分析时，返回具体未承接来源和位置。 |
+| 交付正文与写入范围 | 含目标整份 TDD 的各 chunk 和 TEST、全部相关 FSD 祖先及 PRD 需求、路径上 `depends_on` 提供方的完整公开接口和所需类型。测试制品还携带其实际被测职责及相关测试判据。节点、边和正文去重，保留各来源用途。`target_file` 取 SpecGraph 的唯一绑定。宿主核对 `bundle_path` 原字节的 `bytes`、`sha256`，完整阅读包内来源和目标前态后，只生成该 `target_file`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 固定 output:file，组装并登记完整生成交付；不调用模型、不生成或删除目标。按返回的 `bytes` 和 `sha256` 核验原交付文件，完整读取正文及 `Current target artifact` 区段。区段内 `target_file` 与指针一致，`state` 为 `loaded`、`absent` 或 `unreadable`。已加载时包含精确原文，不存在时可新建，不可读时停止。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
@@ -1192,6 +1204,10 @@ type TestBinding = {
 };
 type InterfaceBinding = {boundary_chunk:string;symbol:string;definition_chunk:string;implementation_chunk:string};
 type DependencyUse = {consumer_chunk:string;provider_chunk:string;symbols:string[];boundary_consumer:string;boundary_provider:string};
+type UpstreamChange = {
+  batch_id:string;source_id:string;source_revision:string;revision:string;
+  target_ids:string[];reasons:string[];before:string|null;after:string|null
+};
 type EvolutionContext = {
   protocol:'spec-evolution/1';original_request:string;source_revision:string;
   scope:{root_id:string;file:string;layer:Layer};required_decisions:{id:string;before_hash:string}[];
@@ -1201,7 +1217,7 @@ type EvolutionContext = {
   interfaces:InterfaceBinding[];dependency_uses:DependencyUse[];
   before_interfaces:InterfaceBinding[];before_dependency_uses:DependencyUse[];
   required_test_targets:string[];allowed_new_root:string;
-  migration?:MigrationContext;pending_origins?:PendingOrigin[]
+  upstream_changes?:UpstreamChange[];migration?:MigrationContext;pending_origins?:PendingOrigin[]
 };
 type Placement = {file:string;after_chunk:string|null};
 type Decision = {id:string;reason:string} & (
@@ -1296,7 +1312,7 @@ type AcceptanceStatus = {
 | `ran` | 本次调用是否实际启动至少一个 TEST 进程。legacy 在没有配置命令时可返回 `ran:false, passed:true, exitCode:null`。 |
 | `passed`、`layered.complete` | 新格式下表示当前轮所有 `required_runs` 都有有效的实际通过。相同未完成轮次的补验可承接本轮此前已有的通过。 |
 | `exitCode` | 完整通过为 0。失败时按计划的稳定顺序取首个失败进程的退出码。没有失败进程码且证据未齐时为 `null`。 |
-| `layered.required_runs`、`layered.uncovered_runs`、`layered.evidence` | 分别是完整必需项、尚未覆盖的项，以及整轮的逐项证据。前置失败时，受阻项记录为 `not_run` 并给出原因。`not_run`、`skipped` 和 `stale` 无法计入通过。 |
+| `layered.required_runs`、`layered.uncovered_runs`、`layered.evidence` | 分别是完整必需项、尚未覆盖的项，以及整轮的逐项证据。最终确认的逐项证据以 `run_id` 按计划顺序返回。前置失败或超时使依赖项为 `not_run`，并给出原因。其他就绪分支继续。`not_run`、`skipped` 和 `stale` 无法计入通过。 |
 | `evidence_id`、`started_at`、`finished_at` | 同轮沿用的通过项保留原执行身份及起止时间。新实际启动的项带本次执行证据。按 `run_id` 比较前后身份和启动时间可以识别实际补跑项。 |
 
 `TestEvidence` 保留 run 身份、状态、退出码、信号、原因与起止时间。新执行只保留结构化证据，`log_ref` 固定为 `null`。旧记录可能保留原路径。异地取得双仓后，可用 `ait version status <记录所属版本> --inspect` 读取 `acceptance.evidence`。历史结果以原记录的状态和时间为准，原机器控制台文件是否存在不影响读取。历史记录用于查证当时的运行，当前版本仍按自己的确认轮验收。
@@ -1375,7 +1391,7 @@ function Apply-Spec([string[]]$BaseArgs,[string]$ProposalFile,[bool]$Prd=$false,
     if ($context.mode -cne 'discussion-context' -or $null -eq $context.evolution) { throw '缺少完整演进上下文' }
     Write-JsonUtf8 $context (Join-Path $DraftRoot 'current-context.json')
     Write-Host ($context | ConvertTo-Json -Depth 100)
-    # 完整读取本次 background 和 sources，只为实际 add/modify 编写决定。
+    # 完整读取本次 background、sources 及下层讨论的 upstream_changes，只为实际增改编写决定。
     $null=Read-Host "完成本次完整 apply 草稿 $ProposalFile 后按 Enter"
     if (-not (Test-Path -LiteralPath $ProposalFile)) { throw "缺少完整apply草稿：$ProposalFile" }
     $proposal=Get-Content -LiteralPath $ProposalFile -Raw -Encoding utf8 | ConvertFrom-Json
@@ -1426,8 +1442,9 @@ $capabilityValues=@(
 if ($null -eq $policy.capabilities -or @($capabilityValues | Where-Object { $_ -ne 1 }).Count) { throw '安装包缺少所需公开能力' }
 $null=Invoke-Ait @('version','create',$Version)
 $prd=Apply-Spec @('prd','create',$PrdRoot) (Join-Path $DraftRoot 'prd-apply.json') $true
-$null=Invoke-Ait @('prd','confirm')
-$null=Read-Host '依据已确认 PRD 及真实 pending_origins 填写 fsd-tasks.json 后按 Enter'
+$prdConfirmed=Invoke-Ait @('prd','confirm')
+Write-JsonUtf8 $prdConfirmed (Join-Path $DraftRoot 'prd-confirmed.json')
+$null=Read-Host '根据 PRD 确认批次和 version status --inspect 的真实待办填写 fsd-tasks.json 后按 Enter'
 $fsdTasks=Get-Content (Join-Path $DraftRoot 'fsd-tasks.json') -Raw -Encoding utf8 | ConvertFrom-Json
 foreach ($task in $fsdTasks) {
     if ($task.parentSplit) { $stageArgs=@('fsd','decompose',$task.parentSplit,$task.childRootId) }
@@ -1440,8 +1457,9 @@ $review=Invoke-Ait @('fsd','confirm','--review-context')
 Write-JsonUtf8 $review (Join-Path $DraftRoot 'review-context.json')
 # 人或模型完整读取所有 sources，按 targets 的真实判据/scenario/anchors 完成审阅。
 $null=Read-Host '完成 review.json（mutationId 仅普通审阅记录 ID）后按 Enter'
-$null=Invoke-Ait @('fsd','confirm','--review-file',(Join-Path $DraftRoot 'review.json'))
-$null=Read-Host '依据已确认模块及真实 pending_origins 填写 tdd-tasks.json 后按 Enter'
+$fsdConfirmed=Invoke-Ait @('fsd','confirm','--review-file',(Join-Path $DraftRoot 'review.json'))
+Write-JsonUtf8 $fsdConfirmed (Join-Path $DraftRoot 'fsd-confirmed.json')
+$null=Read-Host '根据 FSD 确认批次和 version status --inspect 的真实待办填写 tdd-tasks.json 后按 Enter'
 $tddTasks=@(Get-Content (Join-Path $DraftRoot 'tdd-tasks.json') -Raw -Encoding utf8 | ConvertFrom-Json)
 foreach ($task in $tddTasks) {
     $stageArgs=@('tdd','create',$task.id)
@@ -1450,7 +1468,8 @@ foreach ($task in $tddTasks) {
     $null=Apply-Spec $stageArgs $task.proposalFile $false $task.originId $task.includeChunkIds
 }
 $null=Review-CurrentPending 'tdd'
-$null=Invoke-Ait @('tdd','confirm')
+$tddConfirmed=Invoke-Ait @('tdd','confirm')
+Write-JsonUtf8 $tddConfirmed (Join-Path $DraftRoot 'tdd-confirmed.json')
 $generationStatus=Invoke-Ait @('codegen','verify','--version',$Version)
 Write-JsonUtf8 $generationStatus (Join-Path $DraftRoot 'generation-findings.json')
 $null=Read-Host '结合本轮已确认 TDD、实际制品变更与回执发现，完成 delivery-tasks.json 后按 Enter'
@@ -1568,6 +1587,51 @@ Write-JsonUtf8 $proposal $ProposalFile
 
 仅边变更时 `decisions:[]`，返回的 `evolution.decisions` 仍为空。通过写入结果、对应版本的 `specgraph query` 与 inspect 待办观察实际的关系与影响。新写入拒绝旧 `keep`、`delete`、同文 `modify`、非空 `nodes.remove`、替换现有 ID 或移除最后合法结构、属主、TEST 绑定的提案。同批合法修改也不会提交。
 
+### 从两次确认取得下层讨论
+
+在同一活动版本修改一条已有需求，记其三个真实正文状态为 A0、A1、A2。下面沿用模板中的 `Invoke-Ait`、`Apply-Spec` 和 `Write-JsonUtf8`。两次 PRD 草稿使用相同的现行 PRD 根和需求块 ID。`Apply-Spec` 会为每次修改取得新令牌并等待真实草稿，草稿只提交实际修改和合法图差异。先完成 A0→A1 的 PRD 确认，再从只读待办选择受影响的现行 FSD 文件。
+
+```powershell
+$null=Apply-Spec @('prd','create',$PrdRoot) (Join-Path $DraftRoot 'prd-a1.json') $true
+$a1=Invoke-Ait @('prd','confirm')
+$pending=(Invoke-Ait @('version','status',$Version,'--inspect')).evolution.pending
+$fsdPending=@($pending | Where-Object { $_.layer -ceq 'fsd' })
+$fsdPending | Select-Object root_id,file,causes,reason
+$fsdId=Read-Host '选择受影响的现行 FSD 根 ID'
+$fsd=@($fsdPending | Where-Object { $_.root_id -ceq $fsdId })
+if ($fsd.Count -ne 1) { throw '请选择一个实际 FSD 文件待办' }
+$target=@('fsd','create',$fsd[0].root_id,'--file',$fsd[0].file)
+$analyzeFile=Join-Path $DraftRoot 'downstream-analyze.json'
+Write-JsonUtf8 @{protocol='spec-evolution/1';kind='analyze'} $analyzeFile
+$first=Invoke-Ait ($target+@('--evolution-file',$analyzeFile))
+$first.evolution.upstream_changes | Where-Object { $_.batch_id -cin $a1.confirmed_batches } |
+    Select-Object source_id,batch_id,source_revision,revision,before,after,target_ids,reasons
+$null=Apply-Spec $target (Join-Path $DraftRoot 'fsd-a1.json')
+
+$null=Invoke-Ait @('prd','revert')
+$null=Apply-Spec @('prd','create',$PrdRoot) (Join-Path $DraftRoot 'prd-a2.json') $true
+$a2=Invoke-Ait @('prd','confirm')
+$second=Invoke-Ait ($target+@('--evolution-file',$analyzeFile))
+$second.evolution.upstream_changes | Where-Object { $_.batch_id -cin $a2.confirmed_batches } |
+    Select-Object source_id,batch_id,source_revision,revision,before,after,target_ids,reasons
+```
+
+首次条目给出 A0 和 A1。第二次条目保留相同 `source_id`，使用第二次实际确认返回的批次 ID，并给出 A1 和 A2。已完成的 A0→A1 讨论及其令牌只承接实际消费过的来源。按第二次有效讨论继续处置 A1→A2。递归分解时，从本轮根 FSD 设计和现行图选真实父职责 `$ParentSplit`。`$ChildRoot` 是该职责的现行子模块根，或本轮为新增子模块选择的根。
+
+```powershell
+$child=Invoke-Ait @('fsd','decompose',$ParentSplit,$ChildRoot,'--evolution-file',$analyzeFile)
+$child.evolution.upstream_changes | Select-Object batch_id,source_id,target_ids,reasons
+```
+
+处置本轮 FSD 待办并按模板完成实际 `fsd confirm`。从已确认模块的真实 `:TEST`、同版本图 `details` 边和 TEST 绑定选择 `$ModuleTest` 与现行 `$TestTddRoot`。首次细化时，`$TestTddRoot` 使用本轮拟建立的真实测试设计根。包括有子模块的父 FSD 在内，各模块自己的 TEST 都可以直接细化。
+
+```powershell
+$test=Invoke-Ait @('tdd','create',$TestTddRoot,'--parent',$ModuleTest,'--evolution-file',$analyzeFile)
+$test.evolution.upstream_changes | Select-Object batch_id,source_id,before,after,target_ids,reasons
+```
+
+宿主还要完整读取各次讨论的 `background` 和 `sources`，以及测试 TDD 已绑定的当前测试文件原文。之后用对应讨论的令牌提交实际改动或空差异，完成 `tdd confirm` 再领取该测试制品的 `codegen prepare` 交付。
+
 ## 同轮补验、再次确认与历史结果
 
 下面用独立验收观察一次真实的同轮补验。用它替换上方模板中的单次 `acceptance run` 检查。示例从实际业务失败继续，适用于同一工作版本且产品和测试代码字节未变的情况，例如某个进程超时且只需要增加该项的 `timeoutMs`。如果修复了代码，下一次调用会执行全套。完成补验后再执行首次 `Confirm-Current $Version`，该确认另起全量轮。
@@ -1596,6 +1660,27 @@ if (-not $tested.ran -or -not $tested.passed -or $tested.exitCode -ne 0 -or
 ```
 
 `started_in_retry` 是脚本根据结构化证据计算的显示列。首次尝试的通过项沿用原证据 ID 和时间。失败项和前置完成后实际运行的后继有新证据。整轮通过时，`layered.evidence` 仍覆盖所有必需项。最终确认的同轮补验使用相同的判断。若 `version confirm` 返回已知的 `ACCEPTANCE_FAILED`，查阅 `version status <version> --inspect` 的 `acceptance.evidence` 保存本轮失败状态，处理真实原因，再调用 `version confirm <version>`，对照成功结果的 `acceptance.layered.evidence`。
+
+对于最终确认，可在真实计划中观察两个独立 run 汇合到一个后继。对应后继的 `after` 使用计划中实际存在的两个前置 run ID。物理核上限允许时，两个就绪项可同时开始。一个前置失败或超时时，另一个及其他独立分支可继续，汇合项报告 `not_run` 及原因。以下片段替换模板中的单次 `Confirm-Current`，读取实际失败和补验结果。
+
+```powershell
+$firstConfirm=(& ait version confirm $Version) | ConvertFrom-Json
+if ($firstConfirm.ok) {
+    $confirmed=$firstConfirm.data
+} elseif ($firstConfirm.code -ceq 'ACCEPTANCE_FAILED') {
+    $failed=(Invoke-Ait @('version','status',$Version,'--inspect')).acceptance
+    $failed.evidence | Select-Object run_id,evidence_id,status,reason,started_at,finished_at
+    $null=Read-Host '按逐项结果处置实际失败。处理完成后按 Enter 再确认'
+    $confirmed=Confirm-Current $Version
+    $confirmed.acceptance.layered.plan.runs | Select-Object id,after
+    $confirmed.acceptance.layered.evidence |
+        Select-Object run_id,evidence_id,status,reason,started_at,finished_at
+} else {
+    throw $firstConfirm.error
+}
+```
+
+比较计划 `runs[].id` 与结果 `evidence[].run_id` 可核对返回顺序。代码未变且证据仍适用的同轮重验保留通过项的原身份与起止时间，补齐失败项和前置通过后实际启动的汇合项。代码发生变化时，这次确认开始全量新轮。
 
 若要观察相同版本的两次执行，在上方模板合入前用以下两次明确调用替换单次确认。两次成功的确认分别有各自整轮所有必需 run 的证据，`run_id` 对应同一个计划声明，`evidence_id` 及起止时间来自各次实际执行。首次最终确认已经通过时，新的确认仍从全套 TEST 开始。若新的验收失败，须处理该次失败并取得有效确认后再合入。
 

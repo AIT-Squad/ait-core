@@ -22,7 +22,7 @@ import {
   parseDecodedCheckpointSnapshot, hashDecodedMutationSnapshot,
   hashChangeBatch, hashEvidence, hashHistory, hashIndexedRevisions, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage,
   type Action, type ChangeRecord, type ChangeType, type GenerationVerification,
-  type ReconciliationOperation, type ReconciliationPlan, type Specs,
+  type ReconciliationOperation, type ReconciliationPlan, type RetirementSource, type Specs,
   type LayerLifecycleState, type VersionLifecycleProjection,
   type VersionChunkEntry, type VersionIndex, type VersionMeta, type VersionPhase,
 } from "../doc-model/schemas.js";
@@ -190,7 +190,35 @@ export interface LayerAcceptedFile {
   designFingerprint: Protocol.Sha256;
   source: LayerSourceRef;
   retainedEpoch?: number | undefined;
+  confirmationIds?: Protocol.Sha256[] | undefined;
+  confirmationSources?: { confirmationId: Protocol.Sha256; source: Protocol.ChunkId }[] | undefined;
 }
+
+interface LayerConfirmationRecord {
+  id: Protocol.Sha256;
+  layer: Protocol.Layer;
+  beforeRevision: Specs.SemanticRevision;
+  afterRevision: Specs.SemanticRevision;
+  beforeIndex: number;
+  afterIndex: number;
+  changes: { id: string; sha256: Protocol.Sha256 }[];
+  invalidated?: true | undefined;
+}
+
+export interface LayerConfirmationIdentity {
+  id: Protocol.Sha256;
+  layer: Protocol.Layer;
+  batchIds: string[];
+  beforeRevision: Specs.SemanticRevision;
+  afterRevision: Specs.SemanticRevision;
+  changedChunks: Protocol.ChunkId[];
+}
+
+export interface LayerConfirmedSource extends LayerConfirmationIdentity {
+  before: RetirementSource;
+  after: RetirementSource;
+}
+
 export interface LayerWorkingState {
   schema: "ait-layer-current/1";
   version: Protocol.VersionId;
@@ -203,6 +231,7 @@ export interface LayerWorkingState {
   historyHead: string | null;
   pending: Protocol.Issue[];
   acceptedFiles: LayerAcceptedFile[];
+  confirmations?: LayerConfirmationRecord[] | undefined;
 }
 export interface LayerWorkingCapture { state: LayerWorkingState; before: Uint8Array; }
 
@@ -1252,6 +1281,18 @@ const layerSourceRefSchema = z.object({
   configurationRevision: z.string().regex(SHA256_PATTERN).optional(), selection: retainedLayerSelectionSchema.optional(),
 }).strict().transform(({ configurationRevision, selection, ...source }): LayerSourceRef => ({ ...source,
   ...(configurationRevision === undefined ? {} : { configurationRevision }), ...(selection === undefined ? {} : { selection }) }));
+const confirmationDigest = z.string().regex(SHA256_PATTERN);
+const layerConfirmationSchema = z.object({
+  id: confirmationDigest,
+  layer: z.enum(["prd", "fsd", "tdd"]),
+  beforeRevision: confirmationDigest,
+  afterRevision: confirmationDigest,
+  beforeIndex: z.number().int().nonnegative().safe(),
+  afterIndex: z.number().int().nonnegative().safe(),
+  changes: z.array(z.object({ id: z.string().regex(/^chg-[0-9a-f]{64}$/), sha256: confirmationDigest }).strict()),
+  invalidated: z.literal(true).optional(),
+}).strict();
+
 const layerWorkingStateSchema = z.object({
   schema: z.literal("ait-layer-current/1"), version: z.string().regex(VERSION_ID_PATTERN), instanceId: z.string().min(1),
   epochs: z.object({ prd: z.number().int().nonnegative().safe(), fsd: z.number().int().nonnegative().safe(), tdd: z.number().int().nonnegative().safe() }).strict(),
@@ -1270,7 +1311,10 @@ const layerWorkingStateSchema = z.object({
     file: z.string().min(1), layer: z.enum(["prd", "fsd", "tdd"]), batchId: z.string().min(1).nullable(),
     designFingerprint: z.string().regex(SHA256_PATTERN), source: layerSourceRefSchema,
     retainedEpoch: z.number().int().nonnegative().safe().optional(),
+    confirmationIds: z.array(confirmationDigest).refine(ids => new Set(ids).size === ids.length).optional(),
+    confirmationSources: z.array(z.object({ confirmationId: confirmationDigest, source: z.string().min(1) }).strict()).optional(),
   }).strict()),
+  confirmations: z.array(layerConfirmationSchema).optional(),
 }).strict();
 
 function checkedLayerSourceRef(value: unknown, version: string, role: "base" | "accepted"): Protocol.Result<LayerSourceRef> {
@@ -1287,6 +1331,11 @@ function checkedLayerSourceRef(value: unknown, version: string, role: "base" | "
   return success(source);
 }
 
+function layerConfirmationId(state: Pick<LayerWorkingState, "version" | "instanceId">,
+  ordinal: number, body: Omit<LayerConfirmationRecord, "id" | "invalidated">): Protocol.Sha256 {
+  return lifecycleDomainHash("ait-layer-confirmation/1", { version: state.version, instanceId: state.instanceId, ordinal, ...body });
+}
+
 function checkedLayerWorkingState(value: unknown, version: string): Protocol.Result<LayerWorkingState> {
   if (!plainBusinessData(value)) return failure("SOURCE_INVALID", "layer current state is not finite business data");
   const parsed = layerWorkingStateSchema.safeParse(value);
@@ -1300,8 +1349,49 @@ function checkedLayerWorkingState(value: unknown, version: string): Protocol.Res
   if (state.base.selection !== undefined || state.version !== version || ![layerBasePath(version), metaProjectPath(version)].includes(state.base.path) ||
       (state.historyLength === 0) !== (state.historyHead === null))
     return failure("SOURCE_INVALID", "layer current state has inconsistent version, base or history identity", { file: lifecyclePath(version) });
+  const confirmations = new Map<Protocol.Sha256, LayerConfirmationRecord>();
+  const lastByLayer = new Map<Protocol.Layer, LayerConfirmationRecord>();
+  for (const [ordinal, confirmation] of (state.confirmations ?? []).entries()) {
+    const { id, invalidated: _invalidated, ...body } = confirmation;
+    const previous = lastByLayer.get(body.layer);
+    if (id !== layerConfirmationId(state, ordinal, body) || body.beforeIndex > body.afterIndex ||
+        body.afterIndex > state.historyLength || (previous !== undefined &&
+          (previous.afterIndex !== body.beforeIndex || previous.afterRevision !== body.beforeRevision))) {
+      return failure("SOURCE_INVALID", "Layer confirmation has an invalid historical boundary", { file: lifecyclePath(version), field: "confirmations" });
+    }
+    confirmations.set(id, confirmation);
+    lastByLayer.set(body.layer, confirmation);
+  }
   const seen = new Set<string>(), sources = new Map<string, LayerSourceRef>();
   for (const accepted of state.acceptedFiles) {
+    for (const id of accepted.confirmationIds ?? []) {
+      const source = confirmations.get(id);
+      if (source === undefined || layerRank(source.layer) >= layerRank(accepted.layer)) {
+        return failure("SOURCE_INVALID", "Accepted file refers to an unknown or non-upstream layer confirmation", { file: accepted.file, field: "confirmationIds" });
+      }
+    }
+    if (accepted.confirmationSources !== undefined) {
+      const paired = new Set<Protocol.Sha256>();
+      const declared = new Set(accepted.confirmationIds ?? []);
+      const pairs = new Set<string>();
+      for (const { confirmationId, source } of accepted.confirmationSources) {
+        const confirmation = confirmations.get(confirmationId);
+        const key = canonicalJson([confirmationId, source]);
+        if (confirmation === undefined || layerRank(confirmation.layer) + 1 !== layerRank(accepted.layer) ||
+            !source.startsWith("[" + confirmation.layer.toUpperCase() + "]-") || pairs.has(key) || !declared.has(confirmationId)) {
+          return failure("SOURCE_INVALID", "Accepted file has an unknown, duplicate or unrelated confirmed source", {
+            file: accepted.file, chunk: source, field: "confirmationSources",
+          });
+        }
+        pairs.add(key);
+        paired.add(confirmationId);
+      }
+      if (paired.size !== declared.size) {
+        return failure("SOURCE_INVALID", "Accepted file confirmation IDs differ from its exact source references", {
+          file: accepted.file, field: "confirmationSources",
+        });
+      }
+    }
     const parts = accepted.file.split("/");
     const key = process.platform === "win32" ? accepted.file.toLowerCase() : accepted.file;
     if (!accepted.file.startsWith(accepted.layer + "/") || !accepted.file.endsWith(".md") ||
@@ -1358,6 +1448,16 @@ async function readLayerCurrentHistory(project: Protocol.ProjectContext, version
   return success(parsed.data);
 }
 
+function acceptedConfirmationSources(state: LayerWorkingState): Map<Protocol.Sha256, { file: Protocol.SpecFile; source: Protocol.ChunkId }[]> {
+  const byConfirmation = new Map<Protocol.Sha256, { file: Protocol.SpecFile; source: Protocol.ChunkId }[]>();
+  for (const { file, confirmationSources } of state.acceptedFiles) for (const { confirmationId, source } of confirmationSources ?? []) {
+    const members = byConfirmation.get(confirmationId) ?? [];
+    members.push({ file, source });
+    byConfirmation.set(confirmationId, members);
+  }
+  return byConfirmation;
+}
+
 function checkLayerWorkingHistory(state: LayerWorkingState, history: Specs.ChangeHistory | null): Protocol.Result<null> {
   const batches = history?.batches ?? [], file = lifecyclePath(state.version);
   if (state.historyLength > batches.length || (state.historyLength > 0 && batches[state.historyLength - 1]?.id !== state.historyHead) ||
@@ -1372,6 +1472,36 @@ function checkLayerWorkingHistory(state: LayerWorkingState, history: Specs.Chang
     ids.set(id, index);
     if (index >= state.historyLength && changesLayerDesign(batch))
       return failure("SOURCE_INVALID", "layer current state has an unregistered design change", { file, field: "historyLength" });
+  }
+  const acceptedSources = acceptedConfirmationSources(state);
+  for (const confirmation of state.confirmations ?? []) {
+    const references = acceptedSources.get(confirmation.id);
+    const members = new Set<Protocol.ChunkId>();
+    if (confirmation.changes.length === 0 && (confirmation.beforeIndex !== confirmation.afterIndex ||
+        confirmation.beforeRevision !== confirmation.afterRevision)) {
+      return failure("SOURCE_INVALID", "Empty layer confirmation cannot change its historical boundary", { file, field: "confirmations" });
+    }
+    let previous = confirmation.beforeIndex - 1;
+    for (const change of confirmation.changes) {
+      const index = ids.get(change.id);
+      if (index === undefined) return failure("SOURCE_MISSING", "Confirmed change is missing from this version's ordinary history", { file, field: change.id });
+      if (index <= previous || index >= confirmation.afterIndex || !ordinaryLayerSourceBatch(batches[index]!) ||
+          batches[index]!.validation.stage !== confirmation.layer) {
+        return failure("SOURCE_INVALID", "Confirmed changes do not belong to their recorded layer boundary", { file, field: change.id });
+      }
+      if (references !== undefined) for (const member of batchTouchedIds(batches[index]!)) members.add(member);
+      previous = index;
+    }
+    const missing = references?.find(({ source }) => !members.has(source));
+    if (missing !== undefined) {
+      return failure("SOURCE_INVALID", "Accepted source does not belong to the referenced layer confirmation", {
+        file: missing.file, chunk: missing.source, field: "confirmationSources",
+      });
+    }
+    if (confirmation.changes.length > 0 && (previous + 1 !== confirmation.afterIndex ||
+        batches[previous]!.candidateSemanticRevision !== confirmation.afterRevision)) {
+      return failure("SOURCE_INVALID", "Layer confirmation after-state differs from its final accepted change", { file, field: confirmation.id });
+    }
   }
   for (const accepted of state.acceptedFiles) {
     const retained = accepted.batchId === null && accepted.source.selection !== undefined;
@@ -2015,7 +2145,7 @@ Protocol.AsyncResult<Specs.Snapshot> {
 /** Resolve a past graph from actual changed rows, without running old commands. */
 export async function readVersionChangeSource(input: { project: Protocol.ProjectContext; version: string;
   revision: string; current: Specs.Snapshot; history?: Specs.ChangeHistory | null; files?: Protocol.SpecFile[];
-}): Protocol.AsyncResult<import("../doc-model/schemas.js").RetirementSource> {
+}): Protocol.AsyncResult<RetirementSource> {
   const rows = sourceRows(input.current);
   const wanted = input.files === undefined ? null : new Set(input.files);
   const history = input.history === undefined ? await readLayerCurrentHistory(input.project, input.version) : success(input.history);
@@ -2038,11 +2168,16 @@ export async function readVersionChangeSource(input: { project: Protocol.Project
     found = change.data.before.beforeRevision === input.revision;
   }
   if (!found) return failure("SOURCE_MISSING", "Original specification revision has no actual version change record");
+  return materializeSourceRows(rows, input.current.version, wanted);
+}
+
+function materializeSourceRows(rows: Record<string, ChangeRows>, version: Protocol.VersionRef,
+  wanted: ReadonlySet<Protocol.SpecFile> | null): Protocol.Result<RetirementSource> {
   const documents: Specs.DocumentSnapshot[] = [];
   for (const value of Object.values(rows.documents!)) {
     const document = value as { file: string; content: string };
     if (wanted !== null && !wanted.has(document.file)) continue;
-    const parsed = parseSpecDocument({ ...document, version: input.current.version }); if (!parsed.ok) return parsed;
+    const parsed = parseSpecDocument({ ...document, version }); if (!parsed.ok) return parsed;
     documents.push(parsed.data.document);
   }
   const captured = new Map(documents.map(document => [document.file, {
@@ -2062,6 +2197,277 @@ export async function readVersionChangeSource(input: { project: Protocol.Project
     artifacts: Object.values(rows.artifacts!) as Specs.ArtifactBinding[], testCoverage: Object.values(rows.testCoverage!) as Specs.TestCoverage[],
     interfaceExports: Object.values(rows.interfaceExports!) as Specs.Snapshot["interfaceExports"],
     dependencyUses: Object.values(rows.dependencyUses!) as Specs.Snapshot["dependencyUses"] });
+}
+
+type LayerChangeRows = Record<typeof sourceGroups[number], ChangeRows>;
+type SavedLayerChange = Extract<Awaited<ReturnType<typeof readSourceChange>>, { ok: true }>["data"];
+
+function emptyLayerChangeRows(): LayerChangeRows {
+  return { documents: {}, chunks: {}, edges: {}, artifacts: {}, testCoverage: {}, interfaceExports: {}, dependencyUses: {} };
+}
+
+function accumulateLayerChange(target: { before: LayerChangeRows; after: LayerChangeRows }, change: SavedLayerChange): Protocol.Result<null> {
+  for (const group of new Set([...Object.keys(change.before.rows), ...Object.keys(change.after.rows)])) {
+    if (!sourceGroups.some(candidate => candidate === group)) {
+      return failure("SOURCE_INVALID", "Confirmed change contains an unknown source group", { file: change.record.target });
+    }
+    const key = group as keyof LayerChangeRows;
+    const before = change.before.rows[key], after = change.after.rows[key];
+    if (before === undefined || before === null || typeof before !== "object" || Array.isArray(before) ||
+        after === undefined || after === null || typeof after !== "object" || Array.isArray(after) ||
+        Object.keys(before).length !== Object.keys(after).length || Object.keys(before).some(id => !Object.hasOwn(after, id))) {
+      return failure("SOURCE_INVALID", "Confirmed change has mismatched source rows", { file: change.record.target });
+    }
+    for (const [id, value] of Object.entries(before)) {
+      if (!Object.hasOwn(target.before[key], id)) target.before[key][id] = value;
+      target.after[key][id] = after[id];
+    }
+  }
+  return success(null);
+}
+
+function confirmedChangeIds(rows: { before: LayerChangeRows; after: LayerChangeRows }, batches: readonly Specs.ChangeBatch[]): Protocol.ChunkId[] {
+  const ids = new Set<Protocol.ChunkId>();
+  const changed = (group: keyof LayerChangeRows, key: string): boolean =>
+    canonicalJson(rows.before[group][key]) !== canonicalJson(rows.after[group][key]);
+  for (const batch of batches) {
+    for (const { id } of batch.changes.decisions) {
+      const before = rows.before.chunks[id] as Specs.Chunk | null | undefined;
+      const after = rows.after.chunks[id] as Specs.Chunk | null | undefined;
+      if (before?.source.sha256 !== after?.source.sha256 || before?.file !== after?.file) ids.add(id);
+    }
+    for (const fact of layerGraphChanges(batch.changes.graph)) {
+      if (fact.group === "chunks") {
+        const before = rows.before.chunks[fact.key] as Specs.Chunk | null | undefined;
+        const after = rows.after.chunks[fact.key] as Specs.Chunk | null | undefined;
+        if (before?.file !== after?.file || before?.role !== after?.role || before?.containingChunk !== after?.containingChunk ||
+            before?.source.sha256 !== after?.source.sha256) ids.add(fact.owner);
+      } else if (fact.group === "edges" && changed("edges", fact.key)) {
+        const edge = (rows.after.edges[fact.key] ?? rows.before.edges[fact.key]) as Specs.Edge;
+        ids.add(edge.src);
+        ids.add(edge.dst);
+      } else if (fact.group === "dependencyUses") {
+        if (Object.keys(rows.after.dependencyUses).some(key => {
+          const [consumer, provider] = JSON.parse(key) as string[];
+          return canonicalJson([consumer, provider]) === fact.key && changed("dependencyUses", key);
+        })) ids.add(fact.owner);
+      } else if (changed(fact.group, fact.key)) {
+        ids.add(fact.owner);
+      }
+    }
+  }
+  return [...ids].sort(compareStr);
+}
+
+function fileKeysForBatch(batch: Specs.ChangeBatch): Protocol.SpecFile[] {
+  const files = new Set<Protocol.SpecFile>();
+  for (const decision of batch.changes.decisions) {
+    if (decision.action === "add") files.add(decision.placement.file);
+    else {
+      files.add(decision.before.file);
+      if (decision.action === "modify" && decision.placement !== undefined) files.add(decision.placement.file);
+    }
+  }
+  for (const node of batch.changes.graph.nodes.set) files.add(node.file);
+  return [...files];
+}
+
+function confirmationRowSelected(group: keyof LayerChangeRows, key: string, row: unknown,
+  files: ReadonlySet<Protocol.SpecFile>, ids: ReadonlySet<Protocol.ChunkId>): boolean {
+  if (group === "documents") return files.has(key);
+  if (group === "chunks" || group === "artifacts" || group === "testCoverage") return ids.has(key);
+  if (row === null || row === undefined) return false;
+  if (group === "edges") {
+    const edge = row as Specs.Edge;
+    return ids.has(edge.src) || ids.has(edge.dst);
+  }
+  if (group === "interfaceExports") return ids.has((row as Specs.Snapshot["interfaceExports"][number]).boundary);
+  const use = row as Specs.Snapshot["dependencyUses"][number];
+  return [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider].some(id => ids.has(id));
+}
+
+function selectedConfirmationRows(snapshot: Specs.Snapshot | IndexedView,
+  files: ReadonlySet<Protocol.SpecFile>, ids: ReadonlySet<Protocol.ChunkId>): LayerChangeRows {
+  const rows = emptyLayerChangeRows();
+  if ("index" in snapshot) {
+    const nodes = new Map(snapshot.graph.nodes.filter(({ id }) => ids.has(id)).map(node => [node.id, node]));
+    for (const { range, ...row } of snapshot.index.chunks) {
+      if (!ids.has(row.id)) continue;
+      const node = nodes.get(row.id)!;
+      rows.chunks[row.id] = { ...row, layer: node.layer, role: node.role, containingChunk: node.containingChunk,
+        source: { version: snapshot.version, file: row.file, chunk: row.id, sha256: range.sha256 } };
+    }
+  } else {
+    rows.chunks = Object.fromEntries(snapshot.chunks.filter(({ id }) => ids.has(id)).map(({ content: _body, ...chunk }) => [chunk.id, chunk]));
+  }
+  for (const document of snapshot.documents) if (files.has(document.file)) {
+    rows.documents[document.file] = { file: document.file, content: document.content };
+  }
+  const graph = "index" in snapshot ? snapshot.graph : snapshot;
+  for (const group of ["edges", "artifacts", "testCoverage", "interfaceExports", "dependencyUses"] as const) {
+    for (const entry of graph[group]) {
+      const key = group === "artifacts" || group === "testCoverage"
+        ? sourceRowKey(group, entry as unknown as Record<string, unknown>) : "";
+      if (confirmationRowSelected(group, key, entry, files, ids)) {
+        rows[group][key || sourceRowKey(group, entry as unknown as Record<string, unknown>)] = entry;
+      }
+    }
+  }
+  return rows;
+}
+
+function rewindLayerConfirmationRows(rows: LayerChangeRows, change: SavedLayerChange,
+  files: ReadonlySet<Protocol.SpecFile>, ids: ReadonlySet<Protocol.ChunkId>): void {
+  for (const group of sourceGroups) {
+    for (const [key, value] of Object.entries(change.before.rows[group] ?? {})) {
+      if (!confirmationRowSelected(group, key, value ?? change.after.rows[group]?.[key], files, ids)) continue;
+      if (value === null) delete rows[group][key];
+      else rows[group][key] = value;
+    }
+  }
+}
+
+type ReadLayerConfirmationsInput = { project: Protocol.ProjectContext; version: Protocol.VersionId; layer: Protocol.Layer };
+
+/** Read the actual confirmation batches, with scoped source material for discussion callers. */
+export function readLayerConfirmations(input: ReadLayerConfirmationsInput & { projection: "identities" },
+  observed?: Specs.MutationSnapshot): Protocol.AsyncResult<LayerConfirmationIdentity[]>;
+export function readLayerConfirmations(input: ReadLayerConfirmationsInput & { projection?: never },
+  observed?: Specs.MutationSnapshot): Protocol.AsyncResult<LayerConfirmedSource[]>;
+export async function readLayerConfirmations(input: ReadLayerConfirmationsInput & { projection?: "identities" },
+  observed?: Specs.MutationSnapshot): Protocol.AsyncResult<LayerConfirmationIdentity[] | LayerConfirmedSource[]> {
+  try {
+    const fields = input?.projection === undefined ? ["project", "version", "layer"] : ["project", "version", "layer", "projection"];
+    if (!exactJson(input, fields) || !["prd", "fsd", "tdd"].includes(input.layer) ||
+        input.projection !== undefined && input.projection !== "identities") {
+      return failure("USAGE_ERROR", "Layer confirmations require project, version and layer");
+    }
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    const metadata = await readVersionMetaState(project.data, version.data); if (!metadata.ok) return metadata;
+    if (phaseRank(metadata.data.meta.phase as Protocol.Phase) < phaseRank(phaseForLayer(input.layer, true))) return success([]);
+    const versionRef = { kind: "version" as const, id: version.data };
+    if (observed !== undefined && (!sameProjectContext(observed.semantic.project, project.data) ||
+        !sameVersionRef(observed.semantic.version, versionRef) || observed.revision !== metadata.data.meta.lifecycle?.mutationRevision)) {
+      return failure("STALE_INPUT", "Layer confirmation observation differs from the current version");
+    }
+    const state = await readLayerStateRecord(project.data, version.data, observed?.history); if (!state.ok) return state;
+    if (state.data.kind !== "current") return success([]);
+    const working = state.data.capture.state;
+    const records = (working.confirmations ?? []).filter(record => record.layer === input.layer && !record.invalidated);
+    if (records.length === 0) return success([]);
+    const acceptedSources = acceptedConfirmationSources(working);
+    const batches = state.data.history?.batches ?? [];
+    const byId = new Map(batches.map(batch => [batch.id, batch]));
+    const saved = new Map<string, SavedLayerChange>();
+    const load = async (batch: Specs.ChangeBatch, expected?: string): Protocol.AsyncResult<SavedLayerChange> => {
+      const cached = saved.get(batch.id);
+      const read = cached === undefined ? await readSourceChange(project.data, version.data, batch.id) : success(cached);
+      if (!read.ok) return read;
+      const { record, after, bytes } = read.data;
+      if (record.base_hash !== batch.baseRevision || after.afterRevision !== batch.candidateSemanticRevision ||
+          expected !== undefined && sha256Bytes(bytes) !== expected) {
+        return failure("SOURCE_INVALID", "Layer confirmation differs from its actual accepted change", { file: record.target });
+      }
+      saved.set(batch.id, read.data);
+      return read;
+    };
+    const selected: { record: LayerConfirmationRecord; identity: LayerConfirmationIdentity; files: Set<Protocol.SpecFile> }[] = [];
+    for (const record of records) {
+      const rows = { before: emptyLayerChangeRows(), after: emptyLayerChangeRows() };
+      const selectedBatches: Specs.ChangeBatch[] = [];
+      for (const change of record.changes) {
+        const batch = byId.get(change.id)!;
+        const read = await load(batch, change.sha256); if (!read.ok) return read;
+        const combined = accumulateLayerChange(rows, read.data); if (!combined.ok) return combined;
+        selectedBatches.push(batch);
+      }
+      const { id, layer, beforeRevision, afterRevision } = record;
+      const changedChunks = confirmedChangeIds(rows, selectedBatches);
+      const changed = new Set(changedChunks);
+      const missing = acceptedSources.get(id)?.find(({ source }) => !changed.has(source));
+      if (missing !== undefined) {
+        return failure("SOURCE_INVALID", "Accepted source is absent from the referenced confirmation's actual changes", {
+          file: missing.file, chunk: missing.source, field: "confirmationSources",
+        });
+      }
+      const files = new Set(Object.keys(rows.before.documents));
+      for (const chunk of changedChunks) for (const side of [rows.before, rows.after]) {
+        const member = side.chunks[chunk] as Specs.Chunk | null | undefined;
+        if (member !== undefined && member !== null) files.add(member.file);
+      }
+      selected.push({ record, files, identity: { id, layer, beforeRevision, afterRevision, changedChunks,
+        batchIds: record.changes.map(change => change.id) } });
+    }
+    if (input.projection === "identities") return success(selected.map(({ identity }) => identity));
+    const affected = new Set(selected.flatMap(({ identity }) => identity.changedChunks));
+    const indexed = observed === undefined && affected.size > 0
+      ? await readMutationSnapshot({ project: project.data, version: versionRef, scope: { ids: [], files: [] } }) : success(null);
+    if (!indexed.ok) return indexed;
+    if (indexed.data !== null && indexed.data.mutationRevision !== metadata.data.meta.lifecycle?.mutationRevision) {
+      return failure("STALE_INPUT", "Layer confirmation index differs from the current version");
+    }
+    const currentFile = new Map((observed?.semantic.chunks ?? indexed.data?.index.chunks ?? [])
+      .filter(({ id }) => affected.has(id)).map(({ id, file }) => [id, file]));
+    const indexByScope = new Map<string, number[]>();
+    const historicalFiles = new Map<Protocol.ChunkId, Set<Protocol.SpecFile>>();
+    const allFiles = new Set([...currentFile.values(), ...selected.flatMap(({ files }) => [...files])]);
+    for (const batch of batches) for (const decision of batch.changes.decisions) {
+      if (!affected.has(decision.id)) continue;
+      const files = historicalFiles.get(decision.id) ?? new Set<Protocol.SpecFile>();
+      if (decision.action === "add") files.add(decision.placement.file);
+      else {
+        files.add(decision.before.file);
+        if (decision.action === "modify" && decision.placement !== undefined) files.add(decision.placement.file);
+      }
+      historicalFiles.set(decision.id, files);
+      for (const file of files) allFiles.add(file);
+    }
+    const addPosition = (key: string, position: number): void => {
+      const positions = indexByScope.get(key);
+      if (positions === undefined) indexByScope.set(key, [position]);
+      else positions.push(position);
+    };
+    for (const [position, batch] of batches.entries()) {
+      if (!ordinaryLayerSourceBatch(batch) || !changesLayerDesign(batch)) continue;
+      for (const id of batchTouchedIds(batch)) if (affected.has(id)) addPosition(id, position);
+      for (const file of fileKeysForBatch(batch)) if (allFiles.has(file)) addPosition(file, position);
+    }
+    const result: LayerConfirmedSource[] = [];
+    for (const { record, identity, files } of selected) {
+      const ids = new Set(identity.changedChunks);
+      for (const id of ids) {
+        const file = currentFile.get(id);
+        if (file !== undefined) files.add(file);
+        for (const historical of historicalFiles.get(id) ?? []) files.add(historical);
+      }
+      if (ids.size === 0) {
+        const empty: RetirementSource = { documents: [], chunks: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] };
+        result.push({ ...identity, before: empty, after: empty });
+        continue;
+      }
+      const currentFiles = new Set(indexed.data?.index.documents.map(document => document.file));
+      const current = observed === undefined ? await readMutationSnapshot({ project: project.data, version: versionRef,
+        scope: { ids: [], files: [...files].filter(file => currentFiles.has(file)) },
+        expectedMutationRevision: indexed.data!.mutationRevision }) : success(observed.semantic);
+      if (!current.ok) return current;
+      const rows = selectedConfirmationRows(current.data, files, ids);
+      const positions = [...new Set([...files, ...ids].flatMap(key => indexByScope.get(key) ?? []))]
+        .filter(position => position >= record.beforeIndex).sort((left, right) => right - left);
+      let after: RetirementSource | undefined;
+      for (const position of positions) {
+        if (after === undefined && position < record.afterIndex) {
+          const view = materializeSourceRows(rows, versionRef, files); if (!view.ok) return view;
+          after = view.data;
+        }
+        const read = await load(batches[position]!); if (!read.ok) return read;
+        rewindLayerConfirmationRows(rows, read.data, files, ids);
+      }
+      const before = materializeSourceRows(rows, versionRef, files); if (!before.ok) return before;
+      result.push({ ...identity, before: before.data, after: after ?? before.data });
+    }
+    return success(result);
+  } catch (error) { return caughtFailure(error, "cannot read layer confirmations"); }
 }
 
 type LayerManifestIdentity = Pick<LayerSourceRef, "path" | "sha256">;
@@ -3447,7 +3853,9 @@ function retainedLayerFiles(state: LayerWorkingState, snapshot: Specs.Snapshot, 
   if (state.originalRequest === null) return [];
   const liveFiles = new Set(snapshot.chunks.filter(chunk => chunk.layer === layer).map(chunk => chunk.file));
   const documents = new Set(snapshot.documents.map(document => document.file));
+  const invalidated = new Set((state.confirmations ?? []).filter(record => record.invalidated).map(record => record.id));
   return state.acceptedFiles.filter(entry => entry.layer === layer &&
+    !entry.confirmationIds?.some(id => invalidated.has(id)) &&
     (entry.retainedEpoch === state.epochs[layer] || entry.batchId !== null && newlyAccepted.has(entry.batchId) ||
       includeOldSelections && entry.batchId === null) &&
     liveFiles.has(entry.file) && documents.has(entry.file) &&
@@ -3869,6 +4277,36 @@ async function prepareIndexedVersionProgress(input: IndexedVersionProgressInput,
     writes: metaWrite(project, metadata.data, next) });
 }
 
+async function planLayerConfirmationRecord(project: Protocol.ProjectContext, state: LayerWorkingState,
+  layer: Protocol.Layer, snapshot: Specs.MutationSnapshot, committedIds: readonly string[]): Protocol.AsyncResult<LayerConfirmationRecord> {
+  const records = state.confirmations ?? [];
+  const previous = [...records].reverse().find(record => record.layer === layer);
+  const batches = snapshot.history?.batches ?? [];
+  const committed = new Set(committedIds);
+  const changes: LayerConfirmationRecord["changes"] = [];
+  let beforeIndex = previous?.afterIndex;
+  let beforeRevision = previous?.afterRevision;
+  let afterIndex = previous?.afterIndex;
+  let afterRevision = previous?.afterRevision;
+  for (let index = previous?.afterIndex ?? 0; index < batches.length; index++) {
+    const batch = batches[index]!;
+    if (!committed.has(batch.id) || !stageMatchesLayer(batch, layer) || !ordinaryLayerSourceBatch(batch) || !changesLayerDesign(batch)) continue;
+    const source = await readSourceChange(project, state.version, batch.id); if (!source.ok) return source;
+    if (source.data.record.base_hash !== batch.baseRevision || source.data.after.afterRevision !== batch.candidateSemanticRevision) {
+      return failure("SOURCE_INVALID", "Layer confirmation change differs from its accepted batch", { file: source.data.record.target });
+    }
+    if (Object.keys(source.data.after.rows).length === 0) continue;
+    beforeIndex ??= index;
+    beforeRevision ??= source.data.before.beforeRevision;
+    afterIndex = index + 1;
+    afterRevision = source.data.after.afterRevision;
+    changes.push({ id: batch.id, sha256: sha256Bytes(source.data.bytes) });
+  }
+  const body = { layer, beforeIndex: beforeIndex ?? state.historyLength, afterIndex: afterIndex ?? state.historyLength,
+    beforeRevision: beforeRevision ?? state.semanticRevision, afterRevision: afterRevision ?? state.semanticRevision, changes };
+  return success({ id: layerConfirmationId(state, records.length, body), ...body });
+}
+
 export function prepareVersionProgress(input: IndexedVersionProgressInput): Protocol.AsyncResult<VersionProgressProposal>;
 export function prepareVersionProgress(input: PrepareVersionProgressInput): Protocol.AsyncResult<VersionProgressProposal>;
 export async function prepareVersionProgress(input: VersionProgressDispatch): Protocol.AsyncResult<VersionProgressProposal> {
@@ -3906,6 +4344,16 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
     const batches = working.data.history?.batches ?? [], committedSet = new Set(lifecycle.committedBatchIds), invalidatedSet = new Set(lifecycle.invalidatedBatchIds);
     let committedIds = [...committedSet], invalidatedIds = [...invalidatedSet];
     let committed: string[] = [], reopened: string[] = [], changes: string[] = [], invalidatedChanges: string[] = [];
+    const confirmingLayer = input.commit === "pending" && input.nextPhase === phaseForLayer(input.layer, true);
+    const updatingLayerState = confirmingLayer || input.commit === "reopen";
+    let layerCapture: LayerWorkingCapture | null = null;
+    if (updatingLayerState) {
+      const captured = await readLayerStateRecord(project.data, version.data, before.data.history); if (!captured.ok) return captured;
+      if (captured.data.kind !== "current" || captured.data.capture.state.base.revision !== lifecycle.baseRevision) {
+        return failure("SOURCE_INVALID", "Layer transition has no current working source", { file: lifecyclePath(version.data) });
+      }
+      layerCapture = captured.data.capture;
+    }
     if (input.commit === "none") {
       const previous = new Set((before.data.history?.batches ?? []).map((batch) => batch.id));
       const appended = batches.filter((batch) => !previous.has(batch.id));
@@ -3929,7 +4377,7 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
       if (conflict !== undefined) return failure("PHASE_NOT_OPEN", "chunk is locked; reopen before changing it", {chunk:conflict});
     } else if (input.commit === "pending") {
       let eligible = batches.filter((batch) => stageMatchesLayer(batch,input.layer) && !committedSet.has(batch.id) && !invalidatedSet.has(batch.id));
-      const confirming = input.nextPhase === phaseForLayer(input.layer,true);
+      const confirming = confirmingLayer;
       if (confirming) {
         const closed = continuationPhaseGate(working.data.semantic,input.layer); if (!closed.ok) return closed;
         const report = validateSpec({snapshot:working.data.semantic,validation:{stage:input.layer,pendingAllowed:input.layer!=="tdd",policy:working.data.policy,
@@ -3944,11 +4392,7 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
         const eligibleIds = new Set(eligible.map(batch => batch.id));
         let reconfirmedBatches: ReadonlySet<string> = retained;
         if (meta.projection === "indexed/1") {
-          const captured = await readLayerStateRecord(project.data, version.data, before.data.history);
-          if (!captured.ok) return captured;
-          if (captured.data.kind !== "current" || captured.data.capture.state.base.revision !== lifecycle.baseRevision)
-            return failure("SOURCE_INVALID", "Layer confirmation has no current working source");
-          const state = captured.data.capture.state;
+          const state = layerCapture!.state;
           if (state.originalRequest === null) return failure("SOURCE_MISSING", "Layer confirmation requires the original PRD request");
           const pending = pendingForLayer(state, working.data.semantic, input.layer);
           if (pending.length > 0) return failure("IMPACT_UNRESOLVED", "Layer confirmation has unresolved impacts", { issues: pending });
@@ -4015,9 +4459,40 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
     const nextLifecycle: VersionLifecycleProjection={protocol:"spec-lifecycle/2",mutationRevision:working.data.revision,
       committedBatchIds:committedIds,invalidatedBatchIds:invalidatedIds,baseRevision:lifecycle.baseRevision};
     const nextMeta=phaseCompatibility({...meta,lifecycle:nextLifecycle},input.nextPhase);
+    const writes = metaWrite(project.data, metadata.data, nextMeta);
+    if (layerCapture !== null) {
+      const { state } = layerCapture;
+      let next: LayerWorkingState = state;
+      if (input.commit === "reopen" || working.data.revision !== before.data.revision) {
+        const tail = batches.at(-1);
+        next = { ...state, historyLength: batches.length, historyHead: tail?.id ?? null,
+          semanticRevision: tail?.candidateSemanticRevision ?? state.semanticRevision };
+      }
+      if (confirmingLayer) {
+        const confirmation = await planLayerConfirmationRecord(project.data, state, input.layer, working.data, committedIds);
+        if (!confirmation.ok) return confirmation;
+        next = { ...next, confirmations: [...(state.confirmations ?? []), confirmation.data] };
+      } else {
+        const affected = new Set(reopened);
+        const semantic = before.data.semantic;
+        const known = [...semantic.chunks, ...(semantic.migration?.sourceChunks ?? []), ...semantic.retiring.flatMap(slice => slice.chunks)];
+        const layers = new Set(known.filter(chunk => affected.has(chunk.id)).map(chunk => chunk.layer));
+        const epochs = { ...state.epochs };
+        for (const layer of ["prd", "fsd", "tdd"] as const) {
+          if (layer === input.layer || layerRank(layer) > layerRank(input.layer) && layers.has(layer)) epochs[layer]++;
+        }
+        const confirmations = state.confirmations?.map(record => layerRank(record.layer) > layerRank(input.layer) && layers.has(record.layer)
+          ? { ...record, invalidated: true as const } : record);
+        next = { ...next, epochs, ...(confirmations === undefined ? {} : { confirmations }) };
+      }
+      const stateWrite = planLayerWorkingState({ project: project.data, capture: layerCapture, state: next });
+      if (!stateWrite.ok) return stateWrite;
+      const history = checkLayerWorkingHistory(next, working.data.history); if (!history.ok) return history;
+      writes.changes.push(...stateWrite.data.changes);
+    }
     return success({sourceRevision:writeSetSourceRevision({project:project.data,version:version.data,mutationRevision:before.data.revision,meta:metadata.data,profile:working.data.semantic.profile}),
       versionRevision:versionProjectionRevision(nextMeta),version:version.data,layer:input.layer,commit:input.commit,phase:input.nextPhase,
-      committed,reopened,changes,invalidatedChanges,writes:metaWrite(project.data,metadata.data,nextMeta)});
+      committed,reopened,changes,invalidatedChanges,writes});
   } catch(error) {return caughtFailure(error,"prepareVersionProgress failed");}
 }
 function versionLayout(
@@ -5824,6 +6299,10 @@ async function collectFinalFacts(input: {
   const state = creation.data.kind === "current" ? creation.data.capture.state : creation.data.state;
   if (state.base.revision !== lifecycle.baseRevision) return failure("SOURCE_INVALID", "version base differs from its lifecycle metadata");
   for (const layer of ["prd", "fsd", "tdd"] as const) {
+    const confirmations = "confirmations" in state ? state.confirmations?.filter(record => record.layer === layer) : undefined;
+    if (confirmations !== undefined && confirmations.length > 0 && confirmations.at(-1)!.invalidated) {
+      return failure("CONFIRMATION_REQUIRED", "A layer's most recent confirmation was invalidated", { field: layer });
+    }
     if (confirmBatches(lifecycle, snapshot.data.history, layer).length > 0) continue;
     const retained = meta.data.meta.projection === "indexed/1" && "pending" in state
       ? retainedLayerFiles(state, snapshot.data.semantic, layer) : [];

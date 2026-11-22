@@ -106,6 +106,7 @@ import {
   readFinalConfirmation,
   evaluateFinalVersion,
   readLayerOrigin as readLayerLifecycleState,
+  readLayerConfirmations,
   readLayerLifecycleState as readHistoricalLayerLifecycleState,
   readLayerWorkingState,
   prepareLayerSource,
@@ -6086,42 +6087,103 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         });
         const batch = (await snapshot()).history!.batches.at(-1)!;
         expect(batch.changes.decisions.map((entry) => [entry.id, entry.action])).toEqual([[id, "modify"]]);
-        return batch.id;
+        return batch;
       };
+      const confirmations = async (layer: Protocol.Layer) => e4Data(await readLayerConfirmations({
+        project, version: e3VERSION, layer, projection: "identities",
+      }), `${layer} confirmation identities`);
+      const confirmedSources = async () => e4Data(await readLayerConfirmations({
+        project, version: e3VERSION, layer: "tdd",
+      }), "complete TDD confirmation sources");
       await e4Design(fixture);
+      const initial = await snapshot();
+      for (const [layer, chunk] of [["prd", e3PRD_REQ], ["fsd", e3FSD_RESP], ["tdd", e3IMPL_ROOT]] as const) {
+        const records = await confirmations(layer);
+        expect(records).toHaveLength(1);
+        const batches = initial.history!.batches.filter((batch) => batch.validation.stage === layer);
+        expect(records[0]).toMatchObject({ layer, batchIds: batches.map((batch) => batch.id),
+          afterRevision: batches.at(-1)!.candidateSemanticRevision, changedChunks: expect.arrayContaining([chunk]) });
+        expect(records[0]!.beforeRevision).not.toBe(records[0]!.afterRevision);
+      }
+      const [initialFsd] = await confirmations("fsd");
+      const [initialTdd] = await confirmations("tdd");
       e4Data(await reopenLayer({ project, layer: "tdd" }), "open for two real updates to one TDD chunk");
+      expect(await confirmations("tdd")).toEqual([]);
       const earlier = await modify("tdd", e3IMPL_FILE, e3FSD_RESP, e3IMPL_ROOT, "Preserve the first implementation detail.");
       const latest = await modify("tdd", e3IMPL_FILE, e3FSD_RESP, e3IMPL_ROOT, "Preserve the second implementation detail.");
       await e4ReviewTestDesign(project);
-      expect(e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm two real updates").confirmedChunks).toContain(e3IMPL_ROOT);
-      expect(e2ReadMeta(project).lifecycle?.committedBatchIds).toEqual(expect.arrayContaining([earlier, latest]));
+      const firstConfirmation = e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm two real updates");
+      expect(firstConfirmation.confirmedChunks).toContain(e3IMPL_ROOT);
+      expect(firstConfirmation.confirmedBatchIds).toEqual(expect.arrayContaining([earlier.id, latest.id]));
+      expect(e2ReadMeta(project).lifecycle?.committedBatchIds).toEqual(expect.arrayContaining([earlier.id, latest.id]));
+      const firstIdentities = await confirmations("tdd");
+      expect(firstIdentities).toEqual([initialTdd, expect.objectContaining({ layer: "tdd",
+        batchIds: [earlier.id, latest.id], beforeRevision: initialTdd!.afterRevision,
+        afterRevision: latest.candidateSemanticRevision, changedChunks: [e3IMPL_ROOT] })]);
+      const firstIdentity = firstIdentities[1]!;
+      expect(firstIdentity.id).not.toBe(initialTdd!.id);
+      const firstSource = (await confirmedSources())[1]!;
+      const originalImplementation = initial.semantic.chunks.find((chunk) => chunk.id === e3IMPL_ROOT)!;
+      const firstDesign = await snapshot();
+      expect(firstConfirmation.revision).toBe(firstDesign.revision);
+      const revisedImplementation = firstDesign.semantic.chunks.find((chunk) => chunk.id === e3IMPL_ROOT)!;
+      expect(firstSource).toMatchObject(firstIdentity);
+      expect(firstSource.before.chunks.find(({ id }) => id === e3IMPL_ROOT)?.content).toBe(originalImplementation.content);
+      expect(firstSource.after.chunks.find(({ id }) => id === e3IMPL_ROOT)?.content).toBe(revisedImplementation.content);
+      expect(revisedImplementation.content).toContain("Preserve the first implementation detail.");
+      expect(revisedImplementation.content).toContain("Preserve the second implementation detail.");
       const first = await e4Prepare(project);
 
       e4Data(await reopenLayer({ project, layer: "tdd" }), "reopen while preserving the current TDD body");
-      expect(e2ReadMeta(project).lifecycle?.invalidatedBatchIds).toEqual(expect.arrayContaining([earlier, latest]));
+      expect(await confirmations("tdd")).toEqual([]);
+      expect(e2ReadMeta(project).lifecycle?.invalidatedBatchIds).toEqual(expect.arrayContaining([earlier.id, latest.id]));
       e4Failure(await prepareGeneration({ project, tdd: e3IMPL_FILE }), "TDD_NOT_CONFIRMED");
       const added = await modify("tdd", e3TEST_FILE, e3FSD_TEST, e3TEST_ROOT, "Record the new independent test design detail.");
       const beforeEmpty = await snapshot();
+      const versionDirectory = path.join(fixture.root.root, "versions", e3VERSION);
+      const beforeEmptyFiles = treeDigest(versionDirectory);
+      const changeDirectory = path.join(project.metaRoot, "changes");
+      const beforeEmptyChanges = treeDigest(changeDirectory);
       await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP },
         { decisions: [], graph: e3EmptyGraph() });
       const afterEmpty = await snapshot();
       expect(afterEmpty.history).toEqual(beforeEmpty.history);
       expect(afterEmpty.semantic).toEqual(beforeEmpty.semantic);
+      expectSameDigest(beforeEmptyFiles, treeDigest(versionDirectory));
+      expectSameDigest(beforeEmptyChanges, treeDigest(changeDirectory));
       const working = e4Data(await readLayerWorkingState({ project, version: e3VERSION }), "current real retained and new TDD sources");
       if (working === null) throw new Error("Reopened TDD has no current analysis sources");
       const accepted = working.state.acceptedFiles.find((entry) => entry.file === e3IMPL_FILE)!;
       expect(accepted).toMatchObject({ batchId: null, retainedEpoch: working.state.epochs.tdd });
-      expect(working.state.acceptedFiles.find((entry) => entry.file === e3TEST_FILE)?.batchId).toBe(added);
+      expect(accepted.confirmationIds).toEqual([initialFsd!.id]);
+      expect(accepted.confirmationSources).toContainEqual({ confirmationId: initialFsd!.id, source: e3FSD_RESP });
+      expect(working.state.acceptedFiles.find((entry) => entry.file === e3TEST_FILE)?.batchId).toBe(added.id);
       const confirmed = e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm existing and new batches together");
+      expect(confirmed.confirmedBatchIds).toEqual(expect.arrayContaining([latest.id, added.id]));
+      const secondIdentities = await confirmations("tdd");
+      expect(secondIdentities).toEqual([...firstIdentities, expect.objectContaining({ layer: "tdd",
+        batchIds: [added.id], beforeRevision: firstIdentity.afterRevision,
+        afterRevision: added.candidateSemanticRevision, changedChunks: [e3TEST_ROOT] })]);
+      const secondIdentity = secondIdentities[2]!;
+      expect(secondIdentity.id).not.toBe(firstIdentity.id);
+      const [, historicalFirst, secondSource] = await confirmedSources();
+      expect(historicalFirst).toMatchObject(firstIdentity);
+      expect(historicalFirst!.before.chunks.find(({ id }) => id === e3IMPL_ROOT)?.content).toBe(originalImplementation.content);
+      expect(historicalFirst!.after.chunks.find(({ id }) => id === e3IMPL_ROOT)?.content).toBe(revisedImplementation.content);
+      expect(secondSource).toMatchObject(secondIdentity);
+      expect(secondSource!.after.chunks.find(({ id }) => id === e3TEST_ROOT)?.content)
+        .toContain("Record the new independent test design detail.");
       const ids = [e3IMPL_ROOT, e3IMPL_TEST, e3TEST_ROOT, e3TEST_TEST].sort();
       expect([...confirmed.confirmedChunks].sort()).toEqual(ids);
       const Api = await import("../src/api/operations.js");
       const status = await Api.executeOperation(project.cwd, "version.status", { version: e3VERSION });
       expect(status).toMatchObject({ phase: "tdd-confirm", working: [], staged: [], committed: expect.arrayContaining(ids) });
       const batches = e2ReadMeta(project).lifecycle!;
-      expect(batches.committedBatchIds).toEqual(expect.arrayContaining([latest, added]));
-      expect(batches.invalidatedBatchIds).not.toContain(latest);
+      expect(batches.committedBatchIds).toEqual(expect.arrayContaining([latest.id, added.id]));
+      expect(batches.invalidatedBatchIds).not.toContain(latest.id);
       const reread = await snapshot();
+      expect(confirmed.revision).toBe(reread.revision);
+      expectSameDigest(beforeEmptyFiles, treeDigest(versionDirectory));
       const retained = e4Data(await readLayerSource({ project, version: e3VERSION, source: accepted.source }), "real accepted implementation source");
       const implementation = reread.semantic.chunks.find((entry) => entry.id === e3IMPL_ROOT)!;
       expect(retained.chunks.find((entry) => entry.id === e3IMPL_ROOT)).toEqual(implementation);
@@ -6133,13 +6195,52 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       expect((await e4Prepare(project, e3TEST_FILE)).record.target).toBe(e4TEST_ARTIFACT);
 
       e4Data(await reopenLayer({ project, layer: "fsd" }), "reopen a necessary upstream design");
-      await modify("fsd", e3FSD_FILE, e3PRD_ROOT, e3FSD_RESP, "Record a new upstream design decision.");
+      expect(await confirmations("fsd")).toEqual([]);
+      expect(await confirmations("tdd")).toEqual([]);
+      const upstreamNote = "Record a new upstream design decision.";
+      const upstream = await modify("fsd", e3FSD_FILE, e3PRD_ROOT, e3FSD_RESP, upstreamNote);
       expect(await Api.executeOperation(project.cwd, "version.status", { version: e3VERSION }))
         .toMatchObject({ phase: "fsd-creating", working: expect.arrayContaining([e3FSD_RESP]) });
       const rejected = e4Failure(await prepareGeneration({ project, tdd: e3IMPL_FILE }), "TDD_NOT_CONFIRMED");
       expect(rejected.details?.issues).toEqual(expect.arrayContaining([
         expect.objectContaining({ file: e3FSD_FILE, chunk: e3FSD_RESP, severity: "block" }),
       ]));
+      await e4SiblingConfirmFsd(fixture, e3VERSION);
+      const updatedFsdRecords = await confirmations("fsd");
+      expect(updatedFsdRecords).toEqual([initialFsd, expect.objectContaining({ layer: "fsd",
+        batchIds: [upstream.id], beforeRevision: initialFsd!.afterRevision,
+        afterRevision: upstream.candidateSemanticRevision, changedChunks: [e3FSD_RESP] })]);
+      const updatedFsd = updatedFsdRecords[1]!;
+      expect(updatedFsd.id).not.toBe(initialFsd!.id);
+
+      const scope = { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP } as const;
+      const discussion = e4Data(await reviewLayer({ project, layer: "tdd", request: e3REQUEST, scope }),
+        "discuss only the unconsumed FSD confirmation for the retained implementation");
+      const changes = discussion.input.upstreamChanges.filter(({ source }) => source === e3FSD_RESP);
+      const originalFsd = initial.semantic.chunks.find(({ id }) => id === e3FSD_RESP)!;
+      expect(changes).toEqual([expect.objectContaining({ confirmationId: updatedFsd.id, batchIds: [upstream.id],
+        beforeRevision: updatedFsd.beforeRevision, afterRevision: updatedFsd.afterRevision,
+        before: expect.objectContaining({ content: originalFsd.content }),
+        after: expect.objectContaining({ content: expect.stringContaining(upstreamNote) }) })]);
+      const beforeRetention = treeDigest(versionDirectory);
+      e4Data(await applyLayerDecision({ project, layer: "tdd", request: e3REQUEST, contextToken: discussion.contextToken,
+        changes: { decisions: [], graph: e3EmptyGraph() } }), "accept the fresh FSD source without changing TDD bytes");
+      await e4ReviewTestDesign(project);
+      expectSameDigest(beforeRetention, treeDigest(versionDirectory));
+      const updatedWorking = e4Data(await readLayerWorkingState({ project, version: e3VERSION }), "updated TDD source pairs");
+      expect(updatedWorking?.state.acceptedFiles.find(({ file }) => file === e3IMPL_FILE)).toMatchObject({
+        batchId: null, confirmationSources: expect.arrayContaining([
+          { confirmationId: initialFsd!.id, source: e3FSD_RESP },
+          { confirmationId: updatedFsd.id, source: e3FSD_RESP },
+        ]),
+      });
+      expect(e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm the freshly retained TDD").phase).toBe("tdd-confirm");
+      const retainedRecords = await confirmations("tdd");
+      expect(retainedRecords).toEqual([expect.objectContaining({ layer: "tdd", batchIds: [], changedChunks: [],
+        beforeRevision: secondIdentity.afterRevision, afterRevision: secondIdentity.afterRevision })]);
+      expect(retainedRecords[0]!.id).not.toBe(secondIdentity.id);
+      expect((await e4Prepare(project)).record.target).toBe(e4IMPL_ARTIFACT);
+      expectSameDigest(beforeRetention, treeDigest(versionDirectory));
     });
   });
 
@@ -6223,6 +6324,10 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         e4ExpectProcesses(fixture, firstEvents, firstPlan);
         const firstBinding = (await merge(first)).binding;
         const firstBaseline = await snapshot({ kind: "baseline" });
+        const firstTddConfirmations = e4Data(await readLayerConfirmations({
+          project, version: e3VERSION, layer: "tdd", projection: "identities",
+        }), "original merged TDD confirmation identities");
+        expect(firstTddConfirmations).toHaveLength(1);
         const firstMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
         const firstLedger = treeDigest(path.join(project.metaRoot, "evidence", e3VERSION));
         const firstCode = fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT));
@@ -6340,9 +6445,18 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(firstBinding.hostCommit);
         expect(fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT))).toEqual(firstCode);
         expect(await snapshot({ kind: "baseline" })).toEqual(firstBaseline);
+        expect(e4Data(await readLayerConfirmations({
+          project, version: e3VERSION, layer: "tdd", projection: "identities",
+        }), "restored original TDD confirmation identities")).toEqual(firstTddConfirmations);
         expect(e4Data(await openVersion({ project, version: restoredRound }), "open from restored baseline"))
           .toMatchObject({ basedOn: e3VERSION, binding: { codeBase: firstBinding.hostCommit } });
         await e4ExpectFreshBaselineRound(project, restoredRound, firstBaseline);
+        e4Failure(await prepareGeneration({ project, tdd: e3IMPL_FILE }), "TDD_NOT_CONFIRMED");
+        for (const layer of ["prd", "fsd", "tdd"] as const) await e4ReviewUnchangedLayer(fixture, restoredRound, layer);
+        const restoredDesign = await snapshot({ kind: "version", id: restoredRound });
+        expect(restoredDesign.history).toBeNull();
+        expect(treeDigest(path.join(root.root, "versions", restoredRound, "tdd"))).toEqual(new Map());
+        expect((await e4Prepare(project)).record.target).toBe(e4IMPL_ARTIFACT);
       });
     });
     it("reads saved legacy execution and reuse records when the original machine log is absent", { timeout: 300_000 }, async () => {

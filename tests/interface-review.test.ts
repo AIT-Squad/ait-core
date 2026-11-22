@@ -1135,8 +1135,35 @@ async function withReviewLifecycle<T>(
 async function mergeReviewBaseline(fixture: RegistryFixture): Promise<void> {
   const project = fixture.project;
   await applyReviewLifecycle(project, "tdd", { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST }, reviewTddBirth(true));
-  await applyReviewLifecycle(project, "tdd", { kind: "tdd", file: LIFECYCLE_IMPL_FILE, parent: CONSUMER }, reviewTddBirth(false));
+  const implementationScope = { kind: "tdd", file: LIFECYCLE_IMPL_FILE, parent: CONSUMER } as const;
+  await applyReviewLifecycle(project, "tdd", implementationScope, reviewTddBirth(false));
   const before = await reviewSemantic(project);
+
+  // The first discussion binds the new TDD to CONSUMER. Its new details edges
+  // make the other two confirmed responsibilities available for this discussion.
+  const discussion = expectOk(await reviewLayer({
+    project, layer: "tdd", scope: implementationScope, request: LIFECYCLE_REQUEST,
+  }), "discuss the implementation TDD's additional confirmed sources");
+  const additionalDetails = [
+    [EMPTY_INTERFACE, `${LIFECYCLE_IMPL}:internal_only`],
+    [PROVIDER, `${LIFECYCLE_IMPL}:provider`],
+  ] as const;
+  expect(discussion.input.upstreamChanges).toMatchObject(additionalDetails.map(([source, target]) => {
+    const chunk = before.chunks.find((entry) => entry.id === source)!;
+    return {
+      source,
+      confirmationId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      after: { source: chunk.source, content: chunk.content },
+      targetChunks: [target],
+      relations: [{ src: source, dst: target, rel: "details" }],
+    };
+  }));
+  const retainedImplementation = expectOk(await applyLayerDecision({
+    project, layer: "tdd", request: LIFECYCLE_REQUEST, contextToken: discussion.contextToken,
+    changes: { decisions: [], graph: emptyReviewGraph() },
+  }), "accept the implementation TDD's additional sources with an empty difference");
+  expect(retainedImplementation).toMatchObject({ changed: [], retained: [] });
+
   const unchanged = await applyReviewLifecycle(
     project, "tdd", { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST },
     { decisions: [], graph: emptyReviewGraph() },

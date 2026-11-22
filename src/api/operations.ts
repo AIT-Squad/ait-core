@@ -1086,8 +1086,9 @@ function discussionMigrationDispositions(context: Layers.Discussion["input"], la
     .map((chunk) => ({ id: chunk.id, file: chunk.file, layer: chunk.layer, hash: chunk.source.sha256 }));
 }
 
-function discussionProjection(snapshot: Specs.Snapshot, discussion: Layers.Discussion, pending: Protocol.Issue[], expectedRoot: string,
+function discussionProjection(command: Layers.LayerCommandContext, discussion: Layers.Discussion, pending: Protocol.Issue[], expectedRoot: string,
   includeChunkIds: readonly string[], artifactPaths?: readonly string[]): Public.EvolutionContext {
+  const snapshot = command.current.semantic;
   const context = discussion.input;
   const artifactSources = discussionArtifactSources(context, artifactPaths);
   const file = context.scope.file;
@@ -1110,7 +1111,20 @@ function discussionProjection(snapshot: Specs.Snapshot, discussion: Layers.Discu
     if (roots.length > 1) return rejected("SOURCE_INVALID", "Original test binding has ambiguous complete source documents");
     return roots[0] ?? uniqueRoot(snapshot, file);
   };
+  const upstreamChanges = layer !== "prd" && command.working !== null && context.migration === undefined && !originalScope
+    ? context.upstreamChanges.map((change) => ({
+      // Confirmed sources already combine all paths for one confirmation and chunk.
+      batch_id: change.batchId,
+      source_id: change.source,
+      source_revision: change.beforeRevision,
+      revision: change.afterRevision,
+      target_ids: [...change.targetChunks],
+      reasons: [...change.reasons],
+      before: change.before?.content ?? null,
+      after: change.after?.content ?? null,
+    })) : undefined;
   return { protocol: "spec-evolution/1", original_request: context.request, source_revision: context.revision,
+    ...(upstreamChanges === undefined ? {} : { upstream_changes: upstreamChanges }),
     scope: { root_id: root?.id ?? expectedRoot, file, layer },
     required_decisions: required, sources, relations: context.relations.map((edge) => ({ ...edge })), before_relations: context.beforeRelations.map((edge) => ({ ...edge })),
     pending: projectPending(snapshot, pending), bindings: projectedBindings(snapshot, context.bindings), before_bindings: projectedBindings(snapshot, context.beforeBindings, originalRoot),
@@ -1309,9 +1323,13 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
         ? take(await Layers.readLayerLifecycleView({ project, version: context.header.version })).pending
         : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING");
       const discussion = take(await Layers.reviewLayerInContext({ project, layer, request, scope, ...options }, context));
-      const evolutionContext = discussionProjection(snapshot, discussion, pending, id,
+      const evolutionContext = discussionProjection(context, discussion, pending, id,
         evolving.includeChunkIds ?? [], evolving.includeArtifactPaths);
-      const background = discussion.input.items.map((item) => item.content).join("\n\n");
+      let background = discussion.input.items.map((item) => item.content).join("\n\n");
+      const testArtifact = discussion.input.testArtifact;
+      if (testArtifact?.state === "loaded") {
+        background += "\n\n## 现行测试文件\n\n" + testArtifact.target + "\n\n" + testArtifact.content;
+      }
       const artifactSources = evolutionContext.migration?.artifact_sources;
       return { mode: "discussion-context", version: context.header.version, layer, id, parent: "parent" in scope ? scope.parent ?? null : null,
         background: artifactSources === undefined ? background : background + "\n\n## 原制品来源\n\n" + JSON.stringify(artifactSources, null, 2),
@@ -1596,7 +1614,8 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
       const result = take(await Layers.confirmLayer({ project, layer,
         ...(layer !== "fsd" || value.review === undefined ? {} : { review: value.review as Public.InterfaceReviewSubmission }) }));
       return { version: result.version, confirmed: result.confirmedChunks, phase: Reads.publicVersionPhase(result.phase),
-        ...(result.interfaceReview === undefined ? {} : { interface_review: result.interfaceReview }) };
+        confirmed_batches: result.confirmedBatchIds,
+        ...(result.interfaceReview === undefined ? {} : { interface_review: result.interfaceReview }) } satisfies Public.LayerConfirmResult;
     }
     const result = take(await Layers.reopenLayer({ project, layer }));
     const current = result.invalidatedTdds === undefined || result.invalidatedTests === undefined ? await snapshot(chosen.id) : null;

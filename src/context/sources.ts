@@ -337,6 +337,228 @@ function edgeIdentity(edge: Specs.Edge): string {
   return `${edge.src}\u0000${edge.rel}\u0000${edge.dst}`;
 }
 
+export interface ConfirmedDiscussionSource {
+  source: Protocol.ChunkId;
+  batchId: string;
+  reason: string;
+}
+
+export interface DiscussionTarget {
+  source: Protocol.ChunkId;
+  batchId: string | null;
+  file: Protocol.SpecFile;
+  targetChunks: Protocol.ChunkId[];
+  relations: Specs.Edge[];
+  reasons: string[];
+  testArtifact?: Specs.ArtifactBinding;
+}
+
+/** Select from confirmed graph facts before reading the selected target's source closure. */
+export function selectDiscussionTargets(input: {
+  snapshot: {
+    chunks: readonly Specs.NodeFact[];
+    edges: readonly Specs.Edge[];
+    artifacts: readonly Specs.ArtifactBinding[];
+  };
+  scope: Scope;
+  confirmed: readonly ConfirmedDiscussionSource[];
+}): Protocol.Result<{ targets: DiscussionTarget[]; testArtifact?: Specs.ArtifactBinding }> {
+  const { snapshot, scope, confirmed } = input;
+  if (scope.kind === "prd") return success({ targets: [] });
+  const layer = scope.kind === "tdd" ? "tdd" : "fsd";
+  if (!isCanonicalSpecFile(scope.file) || specLayer(scope.file) !== layer) {
+    return failure("USAGE_ERROR", "Discussion target file does not match its layer.", { file: scope.file });
+  }
+
+  const nodes = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const existing = new Set(snapshot.chunks.filter((chunk) => chunk.file === scope.file).map((chunk) => chunk.id));
+  const outgoing = new Map<Protocol.ChunkId, Specs.Edge[]>();
+  const consumers = new Map<Protocol.ChunkId, Specs.Edge[]>();
+  const targetDetails = new Map<Protocol.ChunkId, Specs.Edge[]>();
+  const nonLeafFiles = new Set<Protocol.SpecFile>();
+  const childFiles = new Set<Protocol.SpecFile>();
+  const rootFiles = new Set<Protocol.SpecFile>();
+  for (const edge of snapshot.edges) {
+    addMapValue(outgoing, edge.src, edge);
+    if (edge.rel === "depends_on") addMapValue(consumers, edge.dst, edge);
+    if (scope.kind === "tdd" && edge.rel === "details" && existing.has(edge.dst) && nodes.get(edge.dst)?.layer === "tdd") {
+      addMapValue(targetDetails, edge.src, edge);
+    }
+    if (edge.rel === "derives") {
+      const target = nodes.get(edge.dst);
+      if (target?.layer === "fsd") rootFiles.add(target.file);
+    }
+    if (edge.rel === "decomposes") {
+      const parent = nodes.get(edge.src);
+      const child = nodes.get(edge.dst);
+      if (parent?.layer === "fsd" && parent.role === "responsibility") nonLeafFiles.add(parent.file);
+      if (child?.layer === "fsd" && child.role === "root") childFiles.add(child.file);
+    }
+  }
+  const parent = scope.parent === undefined ? undefined : nodes.get(scope.parent);
+  if (scope.parent !== undefined && parent === undefined) {
+    return failure("SOURCE_MISSING", `Discussion parent ${scope.parent} is missing.`, {
+      file: scope.file, chunk: scope.parent,
+    });
+  }
+  if (parent !== undefined && (scope.kind === "fsd" ? parent.layer !== "prd" :
+    parent.layer !== "fsd" || (parent.role !== "responsibility" && (scope.kind !== "tdd" || parent.role !== "test")))) {
+    return failure("DEPENDENCY_INVALID", `Discussion parent ${parent.id} cannot own this target.`, {
+      file: scope.file, chunk: parent.id,
+    });
+  }
+  const parentIsPrdRoot = parent?.layer === "prd" && parent.role === "root" && parent.containingChunk === null;
+  if (scope.kind === "fsd") {
+    const prdFiles = new Set(snapshot.chunks.filter((chunk) => chunk.layer === "prd").map((chunk) => chunk.file));
+    if (prdFiles.size > 1) return failure("SPEC_INVALID", "Current snapshot contains more than one PRD SpecFile.");
+    if (childFiles.has(scope.file) || (rootFiles.size > 0 && !rootFiles.has(scope.file))) {
+      return success({ targets: [] });
+    }
+    if (parent !== undefined && !parentIsPrdRoot && !(outgoing.get(parent.id) ?? []).some((edge) =>
+      edge.rel === "derives" && existing.has(edge.dst) && nodes.get(edge.dst)?.role !== "test")) {
+      return failure("DEPENDENCY_INVALID", `PRD source ${parent.id} does not own ${scope.file}.`, {
+        file: scope.file, chunk: parent.id,
+      });
+    }
+  }
+  if (scope.kind === "tdd" && parent?.role === "responsibility" && nonLeafFiles.has(parent.file)) {
+    return failure("DEPENDENCY_INVALID", `Non-leaf responsibility ${parent.id} cannot detail a TDD.`, {
+      file: scope.file, chunk: parent.id,
+    });
+  }
+
+  if (scope.kind === "tdd" && existing.size !== 0) {
+    if (parent === undefined || !targetDetails.has(parent.id)) {
+      return failure("STALE_INPUT", `Discussion parent ${scope.parent} does not own existing target ${scope.file}.`, {
+        file: scope.file, chunk: scope.parent,
+      });
+    }
+    for (const owner of targetDetails.keys()) {
+      const node = nodes.get(owner);
+      if (node?.layer !== "fsd" || (node.role !== "responsibility" && node.role !== "test")) {
+        return failure("SOURCE_INVALID", `TDD file ${scope.file} has an invalid details source.`, {
+          file: scope.file, chunk: owner,
+        });
+      }
+      if (node.file !== parent.file) {
+        return failure("TARGET_NOT_UNIQUE", `TDD file ${scope.file} aggregates details from multiple FSD files.`, {
+          file: scope.file, chunk: owner,
+        });
+      }
+    }
+  }
+
+  const selected = new Map<string, DiscussionTarget>();
+  const add = (
+    source: Omit<ConfirmedDiscussionSource, "batchId"> & { batchId: string | null },
+    reasons: string[],
+    edge?: Specs.Edge,
+    dependency?: Specs.Edge,
+  ): void => {
+    const key = JSON.stringify([source.source, source.batchId, scope.file]);
+    let target = selected.get(key);
+    if (target === undefined) {
+      target = {
+        source: source.source, batchId: source.batchId, file: scope.file, targetChunks: [], relations: [], reasons: [],
+      };
+      selected.set(key, target);
+    }
+    target.reasons.push(source.reason, ...reasons);
+    if (edge !== undefined) {
+      target.targetChunks.push(edge.dst);
+      target.relations.push({ ...edge });
+    }
+    if (dependency !== undefined) target.relations.push({ ...dependency });
+  };
+
+  for (const source of confirmed) {
+    const node = nodes.get(source.source);
+    if (node === undefined) {
+      return failure("SOURCE_MISSING", `Confirmed discussion source ${source.source} is missing.`, { chunk: source.source });
+    }
+    if (scope.kind === "fsd") {
+      if (node.layer !== "prd" || (parent !== undefined &&
+        (parentIsPrdRoot ? node.file !== parent.file : node.id !== parent.id))) continue;
+      const derives = (outgoing.get(node.id) ?? []).filter((edge) => edge.rel === "derives");
+      for (const edge of derives) {
+        const target = nodes.get(edge.dst);
+        if (target?.layer === "fsd" && target.role !== "test" && target.file === scope.file) {
+          add(source, ["Confirmed PRD change derives this FSD responsibility."], edge);
+        }
+      }
+      if (derives.length === 0) add(source, ["Confirmed PRD change needs root FSD planning."]);
+    } else if (scope.kind === "tdd") {
+      if (existing.size === 0) {
+        if (node.id === scope.parent) {
+          add(source, ["Confirmed FSD responsibility or TEST requires a new TDD."]);
+        }
+        continue;
+      }
+      if (node.role === "responsibility" && nonLeafFiles.has(node.file)) continue;
+      for (const edge of targetDetails.get(node.id) ?? []) {
+        add(source, ["Confirmed FSD responsibility or TEST details this TDD."], edge);
+      }
+    }
+  }
+
+  if (scope.kind === "decompose" && parent !== undefined) {
+    const decomposes = (outgoing.get(parent.id) ?? []).filter((edge) => edge.rel === "decomposes");
+    const children = decomposes.filter((edge) => edge.dst === scope.childRoot && existing.has(edge.dst) &&
+      nodes.get(edge.dst)?.role === "root");
+    const newChild = decomposes.length === 0 && existing.size === 0 && !nodes.has(scope.childRoot);
+    if (children.length !== 0 || newChild) {
+      const parentSources = confirmed.filter((source) => source.source === parent.id);
+      const dependencySources = confirmed.flatMap((source) => {
+        const provider = nodes.get(source.source);
+        if (provider?.layer !== "fsd" || provider.role !== "responsibility" || provider.file !== parent.file) return [];
+        return (consumers.get(provider.id) ?? []).filter((edge) => edge.src === parent.id)
+          .map((edge) => ({ source, edge }));
+      });
+      const child = children[0];
+      const reason = child === undefined ? "The selected parent responsibility requires a new child FSD." :
+        "The selected parent responsibility decomposes into this child FSD.";
+      for (const source of parentSources) add(source, [reason], child);
+      for (const { source, edge } of dependencySources) {
+        add(source, ["The selected parent consumes this confirmed provider in the same FSD file.", reason], child, edge);
+      }
+      if (parentSources.length === 0 && dependencySources.length === 0) {
+        add({ source: parent.id, batchId: null, reason: "The command selected this parent responsibility." }, [reason], child);
+      }
+    }
+  }
+
+  let testArtifact: Specs.ArtifactBinding | undefined;
+  if (scope.kind === "tdd" && parent?.role === "test" && existing.size !== 0 &&
+    [...targetDetails.keys()].every((owner) => nodes.get(owner)?.role === "test")) {
+    if (targetDetails.size !== 1) {
+      return failure("TARGET_NOT_UNIQUE", `Existing test TDD ${scope.file} needs one TEST details source.`, {
+        file: scope.file, chunk: parent.id,
+      });
+    }
+    const bindings = snapshot.artifacts.filter((binding) => binding.tdd === scope.file);
+    const binding = bindings[0];
+    if (bindings.length !== 1 || binding === undefined || !existing.has(binding.owner) ||
+        nodes.get(binding.owner)?.role !== "root") {
+      return failure("TARGET_NOT_UNIQUE", `Existing test TDD ${scope.file} needs one current test artifact binding.`, {
+        file: scope.file, chunk: parent.id,
+      });
+    }
+    testArtifact = { ...binding };
+  }
+
+  const targets = [...selected.values()].map((target) => ({
+    ...target,
+    ...(testArtifact === undefined ? {} : { testArtifact: { ...testArtifact } }),
+    targetChunks: sortedUnique(target.targetChunks),
+    relations: [...new Map(target.relations.map((edge) => [edgeIdentity(edge), edge])).values()]
+      .sort((left, right) => compareText(edgeIdentity(left), edgeIdentity(right))),
+    reasons: sortedUnique(target.reasons),
+  })).sort((left, right) => compareFields(
+    [left.source, left.batchId ?? "", left.file], [right.source, right.batchId ?? "", right.file],
+  ));
+  return success({ targets, ...(testArtifact === undefined ? {} : { testArtifact }) });
+}
+
 function compareSourceEdges(left: Bundle["edges"][number], right: Bundle["edges"][number]): number {
   return compareFields(
     [left.view, left.edge.src, left.edge.rel, left.edge.dst, left.continuation?.originId ?? ""],
@@ -1344,8 +1566,13 @@ function validateScope(
     if (targetExists && typeof parent === "string") {
       const root = rootOfFile(index, target);
       if (!root.ok) return root;
-      const linked = (index.outgoing.get(parent) ?? []).some((edge) =>
-        edge.dst === root.data.id && (edge.rel === "derives" || edge.rel === "decomposes"));
+      const anchor = index.chunks.get(parent)!;
+      const fromPrdFile = anchor.layer === "prd" && anchor.role === "root" && anchor.containingChunk === null;
+      const linked = anchor.layer === "prd"
+        ? (index.chunksByFile.get(target) ?? []).some((chunk) => chunk.role !== "test" &&
+          (index.incoming.get(chunk.id) ?? []).some((edge) => edge.rel === "derives" &&
+            (fromPrdFile ? index.chunks.get(edge.src)?.file === anchor.file : edge.src === parent)))
+        : (index.outgoing.get(parent) ?? []).some((edge) => edge.dst === root.data.id && edge.rel === "decomposes");
       if (!linked) {
         return failure("STALE_INPUT", `scope parent ${parent} does not own existing target ${target}.`, {
           file: target,

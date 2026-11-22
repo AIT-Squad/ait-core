@@ -130,6 +130,27 @@ function completePrd(discussion: T.EvolutionDiscussionResult, prdFile: string, e
   return chunks;
 }
 
+function assertUpstreamChanges(
+  context: T.EvolutionContext,
+  batchId: string,
+  expected: Array<{ source_id: string; before: string | null; after: string; target_ids: string[] }>,
+): NonNullable<T.EvolutionContext["upstream_changes"]>[number][] {
+  const changes = context.upstream_changes;
+  if (changes === undefined) throw new Error("Missing confirmed upstream changes in an ordinary FSD discussion");
+  expect(changes.map(({ source_id }) => source_id).sort()).toEqual(expected.map(({ source_id }) => source_id).sort());
+  return expected.map((item) => {
+    const change = changes.find(({ source_id }) => source_id === item.source_id)!;
+    expect(change.batch_id).toBe(batchId);
+    expect(change.source_revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(change.revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(change.before).toBe(item.before);
+    expect(change.after).toBe(item.after);
+    expect([...change.target_ids].sort()).toEqual([...item.target_ids].sort());
+    expect(change.reasons.length).toBeGreaterThan(0);
+    return change;
+  });
+}
+
 function publicWritten(result: T.DocumentResult): T.EvolutionWrittenResult {
   if (result.mode !== "written" || result.evolution === undefined) throw new Error("Expected the complete public written evolution result");
   return result as T.EvolutionWrittenResult;
@@ -457,15 +478,17 @@ describe("unit_api_reads", () => {
 });
 
 describe("module_api_dispatch_api_dispatch_tests", () => {
-  it("persists cumulative public pending and advances a lower file's before source only after it actually accepts the latest upstream design", async () => {
+  it("exposes only confirmed PRD changes and advances the FSD before source after downstream acceptance", async () => {
     const root = directory(), api = publicClient(root);
     publicData(await api.project.init({ name: "consumer" }), "public project init");
     publicData(await api.version.create({ version }), "public version create");
     const requirement = prd + ":manage", auditRequirement = prd + ":audit";
     const fsd = "[FSD]-consumer", fsdFile = "fsd/" + fsd + ".md";
     const responsibility = fsd + ":manage", auditResponsibility = fsd + ":audit", moduleTest = fsd + ":TEST";
-    const requirementText = (revision: number): string => "<!-- @id:" + requirement + " -->\n## Requirement management\n" +
-      "**用户故事:** 作为开发者，我希望维护完整需求第" + revision + "次决定，以便持续演进。\n\n" +
+    const rootText = "<!-- @id:" + prd + " -->\n## Consumer product\nMaintain one complete current product and its real module design.\n";
+    const auditText = "<!-- @id:" + auditRequirement + " -->\n## Requirement audit\n**用户故事:** 作为维护者，我希望核对需求是否被模块承担。\n\n#### 验收标准\n1. WHEN 查询需求 THEN 系统 SHALL 显示真实的设计关系。\n";
+    const requirementText = (revision: number, draft = false): string => "<!-- @id:" + requirement + " -->\n## Requirement management\n" +
+      "**用户故事:** 作为开发者，我希望维护完整需求第" + revision + (draft ? "次草稿" : "次决定") + "，以便持续演进。\n\n" +
       "#### 验收标准\n1. WHEN 用户提出修改 THEN 系统 SHALL 保留既有需求身份并提供变更分析。\n";
     const prdAnalyze = async (client = publicClient(root)) => publicDiscussion(publicData(await client.prd.create({ id: prd,
       evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }), "public PRD discussion"));
@@ -476,16 +499,60 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
     publicWritten(publicData(await api.prd.create({ id: prd, contextToken: first.context_token,
       evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, graph: prdGraph, decisions: [
         { id: prd, action: "add", reason: "Create the complete product boundary", placement: { file, after_chunk: null },
-          content: "<!-- @id:" + prd + " -->\n## Consumer product\nMaintain one complete current product and its real module design.\n" },
+          content: rootText },
         { id: requirement, action: "add", reason: "Create the original accepted user requirement", content: requirementText(0),
           placement: { file, after_chunk: prd } },
         { id: auditRequirement, action: "add", reason: "Establish the separate audit requirement", placement: { file, after_chunk: requirement },
-          content: "<!-- @id:" + auditRequirement + " -->\n## Requirement audit\n**用户故事:** 作为维护者，我希望核对需求是否被模块承担。\n\n#### 验收标准\n1. WHEN 查询需求 THEN 系统 SHALL 显示真实的设计关系。\n" },
+          content: auditText },
       ] } }), "public first PRD apply"));
-    publicData(await api.prd.confirm(), "public first PRD confirm");
-    const fsdAnalyze = async (client = publicClient(root)) => publicDiscussion(publicData(await client.fsd.create({ id: fsd,
-      parent: prd, evolution: { protocol: "spec-evolution/1", kind: "analyze" } }), "public FSD discussion"));
+    const prdIds = [prd, requirement, auditRequirement];
+    const prdDocument = (content: string): string => rootText + content + auditText;
+    const readPrd = async (content: string) => {
+      const discussion = await prdAnalyze();
+      const chunks = completePrd(discussion, file, prdDocument(content), prdIds);
+      return { chunks, content: chunks.get(requirement)! };
+    };
+    const confirmedBatches = new Set<string>();
+    const confirmPrd = async (newBatchCount: number): Promise<string> => {
+      const result = publicData(await api.prd.confirm(), "public PRD confirmation");
+      expect(result).toMatchObject({ version, phase: "prd-confirm" });
+      expect([...result.confirmed].sort()).toEqual([...prdIds].sort());
+      const ids = result.confirmed_batches;
+      if (ids === undefined) throw new Error("Missing public confirmed batch IDs");
+      expect(new Set(ids).size).toBe(ids.length);
+      const newIds = ids.filter((id) => !confirmedBatches.has(id));
+      expect(newIds).toHaveLength(newBatchCount);
+      for (const id of ids) {
+        expect(id).toEqual(expect.any(String));
+        expect(id.length).toBeGreaterThan(0);
+        confirmedBatches.add(id);
+      }
+      return newIds.at(-1)!;
+    };
+    const fsdInput = { id: fsd, parent: prd, evolution: { protocol: "spec-evolution/1", kind: "analyze" } } as const;
+    const fsdAnalyze = async (client = publicClient(root)) => publicDiscussion(publicData(await client.fsd.create(fsdInput), "public FSD discussion"));
+    const inspect = async () => publicData(await publicClient(root).version.inspect({ version }), "fresh public pending query");
+    const fsdPending = (result: Awaited<ReturnType<typeof inspect>>) => {
+      expect(result.evolution?.original_request).toBe(request);
+      return result.evolution!.pending.filter(({ file }) => file === fsdFile);
+    };
+    const assertDraftClosed = async (): Promise<void> => {
+      const before = bytes(root);
+      expect(await publicClient(root).fsd.create(fsdInput)).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN", details: { effect: "none" } });
+      const state = await inspect();
+      expect(state.phase).toBe("prd-creating");
+      expect(fsdPending(state)).toEqual([]);
+      expect(bytes(root)).toEqual(before);
+    };
+    const a0 = await readPrd(requirementText(0));
+    await assertDraftClosed();
+    const birthBatch = await confirmPrd(1);
     const firstFsd = await fsdAnalyze(api), fsdGraph = emptyGraph();
+    expect(firstFsd.evolution.scope).toEqual({ root_id: fsd, file: fsdFile, layer: "fsd" });
+    expect(firstFsd.evolution.required_decisions).toEqual([]);
+    const [, birth] = assertUpstreamChanges(firstFsd.evolution, birthBatch, prdIds.map((source_id) => ({
+      source_id, before: null, after: a0.chunks.get(source_id)!, target_ids: [],
+    })));
     const fsdContents = [
       { id: fsd, role: "root" as const, content: `<!-- @id:${fsd} -->\n## Consumer module\nMaintain the actual whole requirement document and one leaf responsibility.\n### 对外接口\n` },
       { id: responsibility, role: "responsibility" as const, content: `<!-- @id:${responsibility} -->\n## Requirement design\nKeep the current complete requirement as this responsibility's source. No executable public API is exported.\n### 对外接口\n` },
@@ -519,37 +586,46 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
     fsdGraph.add.push(edge);
     const stateFile = path.join(root, "project-docs/.meta/spec-lifecycle/" + version + ".json");
     const working = (): LayerWorkingState => JSON.parse(fs.readFileSync(stateFile, "utf8")) as LayerWorkingState;
-    const initialSource = working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source;
+    const currentFsdSource = () => working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source;
+    const initialSource = currentFsdSource();
     expect(working().schema).toBe("ait-layer-current/1");
     const baseReference = working().base;
-    const changePrd = async (revision: number, client = publicClient(root)): Promise<T.EvolutionWrittenResult> => {
-      const discussion = await prdAnalyze(client);
-      expect(discussion.evolution.required_decisions.map((item) => item.id).sort()).toEqual([prd, requirement, auditRequirement].sort());
-      const source = discussion.evolution.required_decisions.find((item) => item.id === requirement);
-      if (source === undefined) throw new Error("Missing current source for the requirement modification");
+    const changePrd = async (prior: Awaited<ReturnType<typeof readPrd>>, content: string): Promise<void> => {
+      const discussion = await prdAnalyze();
+      const chunks = completePrd(discussion, file, prdDocument(prior.content), prdIds);
+      expect(chunks).toEqual(prior.chunks);
+      const source = discussion.evolution.required_decisions.find((item) => item.id === requirement)!;
       const decisions: T.Decision[] = [{ id: requirement, action: "modify", before_hash: source.before_hash,
-        content: requirementText(revision), reason: "Apply the actual upstream requirement change" }];
-      const written = publicWritten(publicData(await client.prd.create({ id: prd, contextToken: discussion.context_token,
+        content, reason: "Apply the actual upstream requirement change" }];
+      const written = publicWritten(publicData(await publicClient(root).prd.create({ id: prd, contextToken: discussion.context_token,
         evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions, graph: emptyGraph() } }), "public changed PRD apply"));
-      expect(written.evolution.decisions).toEqual([{ id: requirement, action: "modify" }]);
-      return written;
+      expect(written).toMatchObject({ file, chunks: [requirement], phase: "prd-creating", evolution: {
+        decisions: [{ id: requirement, action: "modify" }], staged_deletions: [],
+      } });
+      expect(written.evolution.pending.filter(({ file }) => file === fsdFile)).toEqual([]);
+      await assertDraftClosed();
     };
-    publicData(await api.prd.revert(), "public upstream reopen");
-    await changePrd(1, api);
-    const changedTwice = await changePrd(2);
-    expect(changedTwice.evolution.pending).toEqual(expect.arrayContaining([expect.objectContaining({ root_id: fsd, file: fsdFile, layer: "fsd" })]));
-    const inspection = publicData(await publicClient(root).version.inspect({ version }), "fresh public pending query");
-    expect(inspection.evolution?.pending).toEqual(expect.arrayContaining(changedTwice.evolution.pending));
-    expect(inspection.evolution?.original_request).toBe(request);
-    expect(working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source).toEqual(initialSource);
-    publicData(await api.prd.confirm(), "public changed PRD confirmation");
-    const beforeReads = bytes(root), delayed = await fsdAnalyze();
-    const assertSources = (context: T.EvolutionContext, oldRevision: number, currentRevision: number): void => {
+    const targetIds = [responsibility, auditResponsibility];
+    const assertConfirmedPending = async (): Promise<void> => {
+      const state = await inspect();
+      expect(state.phase).toBe("prd-confirm");
+      expect(state.evolution!.pending.filter(({ layer }) => layer === "prd")).toEqual([]);
+      const pending = fsdPending(state);
+      for (const entry of pending) expect(entry).toMatchObject({ root_id: fsd, file: fsdFile, layer: "fsd" });
+      expect(pending.flatMap(({ causes }) => causes).sort()).toEqual([...targetIds].sort());
+    };
+    const assertSources = (context: T.EvolutionContext, oldContent: string, currentContent: string): void => {
       expect(context.original_request).toBe(request);
       expect(context.scope).toEqual({ root_id: fsd, file: fsdFile, layer: "fsd" });
       expect(context.required_decisions.map((item) => item.id).sort()).toEqual(fsdContents.map((chunk) => chunk.id).sort());
-      expect(context.sources.some((source) => source.view === "before" && source.file === file && source.content.includes(requirementText(oldRevision).trim()))).toBe(true);
-      expect(context.sources.some((source) => source.view === "current" && source.file === file && source.content.includes(requirementText(currentRevision).trim()))).toBe(true);
+      for (const [view, content] of [["before", oldContent], ["current", currentContent]] as const) {
+        const documents = context.sources.filter((source) => source.view === view && source.file === file && source.projection === "document");
+        expect(documents).toHaveLength(1);
+        expect(documents[0]!.content).toBe(prdDocument(content));
+        expect(documents[0]!.covered_chunks).toEqual(expect.arrayContaining([
+          expect.objectContaining({ id: requirement, file, hash: createHash("sha256").update(content).digest("hex") }),
+        ]));
+      }
       for (const item of context.required_decisions) expect(context.sources.some((source) => source.view === "current" && source.file === fsdFile &&
         source.covered_chunks.some((chunk) => chunk.id === item.id && chunk.hash === item.before_hash))).toBe(true);
       expect(context.relations).toEqual(expect.arrayContaining(fsdGraph.add));
@@ -559,31 +635,63 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       expect(context.dependency_uses).toEqual([]); expect(context.before_dependency_uses).toEqual([]);
       expect(context).not.toHaveProperty("migration");
     };
-    assertSources(delayed.evolution, 0, 2);
+    publicData(await api.prd.revert(), "public upstream reopen");
+    const draftText = requirementText(1, true);
+    await changePrd(a0, draftText);
+    const draft = await readPrd(draftText);
+    await changePrd(draft, requirementText(1));
+    const a1 = await readPrd(requirementText(1));
+    expect(currentFsdSource()).toEqual(initialSource);
+    const a1Batch = await confirmPrd(2);
+    const beforeReads = bytes(root);
+    await assertConfirmedPending();
+    const firstChange = await fsdAnalyze();
+    assertSources(firstChange.evolution, a0.content, a1.content);
+    const [firstConfirmedChange] = assertUpstreamChanges(firstChange.evolution, a1Batch, [
+      { source_id: requirement, before: a0.content, after: a1.content, target_ids: targetIds },
+    ]);
+    expect(firstConfirmedChange!.source_revision).toBe(birth!.revision);
+    expect(currentFsdSource()).toEqual(initialSource);
     expect(bytes(root)).toEqual(beforeReads);
-    const retained = publicWritten(publicData(await api.fsd.create({ id: fsd, parent: prd, contextToken: delayed.context_token,
+    const retained = publicWritten(publicData(await api.fsd.create({ id: fsd, parent: prd, contextToken: firstChange.context_token,
       evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: emptyGraph() },
     }), "public actual downstream acceptance"));
-    expect(retained).toMatchObject({ chunks: [], evolution: { decisions: [], staged_deletions: [] } });
-    const acceptedSource = working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source;
+    expect(retained).toMatchObject({ chunks: [], phase: "fsd-creating", evolution: { decisions: [], staged_deletions: [] } });
+    const acceptedSource = currentFsdSource();
     expect(acceptedSource).not.toEqual(initialSource);
     expect(working().pending.filter((issue) => issue.code === "IMPACT_PENDING" && issue.file === fsdFile)).toEqual([]);
+    expect(fsdPending(await inspect())).toEqual([]);
+    const reviewedFsd = (await fsdAnalyze()).evolution;
+    expect(reviewedFsd.upstream_changes).toEqual([]);
+    expect(ownDocument(reviewedFsd)?.content).toBe(ownDocument(afterEdge)?.content);
     publicData(await api.prd.revert(), "public second upstream reopen");
-    await changePrd(3);
-    publicData(await api.prd.confirm(), "public third upstream confirmation");
-    const latest = await fsdAnalyze();
-    assertSources(latest.evolution, 2, 3);
-    expect(working().acceptedFiles.find((entry) => entry.file === fsdFile)!.source).toEqual(acceptedSource);
+    await changePrd(a1, requirementText(2));
+    const a2 = await readPrd(requirementText(2));
+    const a2Batch = await confirmPrd(1);
+    const beforeLatestReads = bytes(root);
+    await assertConfirmedPending();
+    const assertLatest = (context: T.EvolutionContext): void => {
+      assertSources(context, a1.content, a2.content);
+      const [secondConfirmedChange] = assertUpstreamChanges(context, a2Batch, [
+        { source_id: requirement, before: a1.content, after: a2.content, target_ids: targetIds },
+      ]);
+      expect(secondConfirmedChange!.source_revision).toBe(firstConfirmedChange!.revision);
+    };
+    assertLatest((await fsdAnalyze()).evolution);
+    expect(bytes(root)).toEqual(beforeLatestReads);
+    expect(currentFsdSource()).toEqual(acceptedSource);
     expect(working().base).toEqual(baseReference);
     expect(fs.existsSync(path.join(root, "project-docs/.meta/spec-lifecycle/v1.0.base.json"))).toBe(false);
     const sourceFile = path.join(root, acceptedSource.path), sourceBytes = fs.readFileSync(sourceFile);
     fs.rmSync(sourceFile); // Deliberate negative fixture; a public read cannot repair this source from history.
-    const missing = bytes(root);
-    expect(await publicClient(root).fsd.create({ id: fsd, parent: prd,
-      evolution: { protocol: "spec-evolution/1", kind: "analyze" } })).toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none" } });
-    expect(bytes(root)).toEqual(missing);
-    fs.writeFileSync(sourceFile, sourceBytes);
-    assertSources((await fsdAnalyze()).evolution, 2, 3);
+    try {
+      const missing = bytes(root);
+      expect(await publicClient(root).fsd.create(fsdInput)).toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none" } });
+      expect(bytes(root)).toEqual(missing);
+    } finally {
+      fs.writeFileSync(sourceFile, sourceBytes);
+    }
+    assertLatest((await fsdAnalyze()).evolution);
   }, 300_000);
 
   it("starts a second public iteration from the complete merged PRD and preserves neighboring requirements and edges", async () => {

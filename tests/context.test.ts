@@ -15,6 +15,7 @@ import {
   materializeSources,
   createSourceResolver,
   resolveSources,
+  selectDiscussionTargets,
 } from "../src/context/sources.js";
 import * as discussionSources from "../src/context/sources.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
@@ -27,7 +28,7 @@ import {
   materializeSpecStorage,
   type Specs,
 } from "../src/doc-model/schemas.js";
-import { commitWriteSet } from "../src/foundation/io.js";
+import { commitWriteSet, readBytes } from "../src/foundation/io.js";
 import {
   analyzeImpact as contextAnalyzeImpact,
   buildDiscussionInput,
@@ -71,6 +72,7 @@ const UNRELATED = "[FSD]-product:unrelated";
 const ROOT_TEST = "[FSD]-product:TEST";
 const PRIVATE_ROOT = "[FSD]-product-provider_private";
 const PRIVATE_ENGINE = "[FSD]-product-provider_private:engine";
+const PRIVATE_ENGINE_SUPPORT = "[FSD]-product-provider_private:engine_support";
 const PRIVATE_TEST = "[FSD]-product-provider_private:TEST";
 const CONSUMER_TDD = "[TDD]-consumer";
 const CONSUMER_ADDED = "[TDD]-consumer:added_rule";
@@ -99,6 +101,7 @@ type RichSnapshotOptions = {
   includeLegacyDependency?: boolean;
   rootTestSubjects?: Protocol.ChunkId[];
   consumerEvolution?: boolean;
+  sharedEngineDesign?: boolean;
 };
 
 interface FixtureChunkDefinition {
@@ -396,6 +399,13 @@ function makeRichSnapshot(
       role: "responsibility",
       raw: chunkRaw(PRIVATE_ENGINE, "私有引擎", "INTERNAL_SECRET_PROVIDER_ENGINE\n### 对外接口\nexport function privateEngine(): void;\n"),
     },
+    ...(options.sharedEngineDesign ? [{
+      id: PRIVATE_ENGINE_SUPPORT,
+      layer: "fsd",
+      containingChunk: PRIVATE_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(PRIVATE_ENGINE_SUPPORT, "引擎支持", "同一文件同时实现引擎及其支持职责。\n### 对外接口\n"),
+    } satisfies FixtureChunkDefinition] : []),
     {
       id: PRIVATE_TEST,
       layer: "fsd",
@@ -502,6 +512,9 @@ function makeRichSnapshot(
     { src: SHARED, dst: SHARED_TDD, rel: "details" },
     { src: UNRELATED, dst: UNRELATED_TDD, rel: "details" },
     { src: PRIVATE_ENGINE, dst: PROVIDER_ENGINE_TDD, rel: "details" },
+    ...(options.sharedEngineDesign ? [{
+      src: PRIVATE_ENGINE_SUPPORT, dst: PROVIDER_ENGINE_TDD, rel: "details",
+    } satisfies Specs.Edge] : []),
     { src: ROOT_TEST, dst: MODULE_TEST_TDD, rel: "details" },
     { src: PRIVATE_TEST, dst: PRIVATE_TEST_TDD, rel: "details" },
   ];
@@ -535,7 +548,7 @@ function makeRichSnapshot(
     {
       test: PRIVATE_TEST,
       kind: "module",
-      subjects: [PRIVATE_ENGINE],
+      subjects: options.sharedEngineDesign ? [PRIVATE_ENGINE, PRIVATE_ENGINE_SUPPORT] : [PRIVATE_ENGINE],
       testTdds: [PRIVATE_TEST_TDD_FILE],
       childTests: [],
       unitTargets: [`${PROVIDER_ENGINE_TDD}:TEST`],
@@ -2853,6 +2866,39 @@ describe("unit_graph_queries | bounded origin-aware impact", () => {
 });
 
 describe("unit_codegen_prepare | pure discussion and generation contexts", () => {
+  it("carries a confirmed same-parent provider only to the selected consuming child", () => {
+    const snapshot = makePrdIsolationSnapshot({ dependency: true });
+    const consumer = `${FSD_ROOT}:a`;
+    const provider = `${FSD_ROOT}:b`;
+    const childRoot = `${FSD_ROOT}-a`;
+    const file = `fsd/${childRoot}.md`;
+    const scope = { kind: "decompose" as const, file, parent: consumer, childRoot };
+    const result = expectOk(selectDiscussionTargets({ snapshot, scope, confirmed: [
+      { source: provider, batchId: "fsd-confirmation-2", reason: "Changed the public interface." },
+      { source: consumer, batchId: "fsd-confirmation-1", reason: "Changed the consuming responsibility." },
+      { source: `${FSD_ROOT}-b:impl`, batchId: "fsd-confirmation-2", reason: "Changed a private implementation." },
+    ] }), "select the consuming child through its same-parent dependency");
+    const decomposes = { src: consumer, dst: childRoot, rel: "decomposes" };
+    const dependsOn = { src: consumer, dst: provider, rel: "depends_on" };
+    expect(result.targets).toEqual([
+      { source: consumer, batchId: "fsd-confirmation-1", file, targetChunks: [childRoot], relations: [decomposes],
+        reasons: ["Changed the consuming responsibility.", "The selected parent responsibility decomposes into this child FSD."] },
+      { source: provider, batchId: "fsd-confirmation-2", file, targetChunks: [childRoot], relations: [decomposes, dependsOn],
+        reasons: ["Changed the public interface.", "The selected parent consumes this confirmed provider in the same FSD file.",
+          "The selected parent responsibility decomposes into this child FSD."] },
+    ]);
+    const discussion = expectOk(buildDiscussionInput({
+      scope, before: snapshot, current: snapshot, request: "更新消费模块与提供方的公共接口约定",
+    }), "assemble the selected consuming child's discussion");
+    const providerItems = discussion.items.filter((item) => item.view === "current" && item.source.chunk === provider);
+    expect(providerItems).toHaveLength(1);
+    expect(providerItems[0]).toMatchObject({ projection: "public-interface",
+      content: "export interface BInput { readonly value: string }\nexport function callB(input: BInput): Promise<string>;\n" });
+    const deliveredFiles = discussion.items.map((item) => item.source.file);
+    expect(deliveredFiles).not.toContain(`fsd/${FSD_ROOT}-b.md`);
+    expect(deliveredFiles).not.toContain("tdd/[TDD]-isolated_b.md");
+  });
+
   it("binds the whole eight-chunk PRD with empty, single, and multiple actual changes", () => {
     const before = makeRichSnapshot(defaultProject(), { providerVariant: "old" }).snapshot;
     const current = makeRichSnapshot(defaultProject(), { providerVariant: "new" }).snapshot;
@@ -3101,6 +3147,110 @@ describe("unit_codegen_prepare | pure discussion and generation contexts", () =>
 });
 
 describe("module_context_context_tests | production codec finite writes and reader composition", () => {
+  it("retains each confirmed source and batch and delivers only the graph-bound current test file", async () => {
+    const { project } = createWorkspace();
+    const { snapshot } = makeRichSnapshot(project, { sharedEngineDesign: true });
+    const firstRequirement = REQUIREMENTS[4]!;
+    const secondRequirement = REQUIREMENTS[5]!;
+    const firstReason = "Changed the first shared requirement.";
+    const secondReason = "Confirmed its distinct acceptance change.";
+    const firstBatch = "prd-confirmation-1";
+    const secondBatch = "prd-confirmation-2";
+    const commonReason = "Confirmed PRD change derives this FSD responsibility.";
+    const rootTargets = expectOk(selectDiscussionTargets({
+      snapshot,
+      scope: { kind: "fsd", file: ROOT_FSD_FILE, parent: PRD_ROOT },
+      confirmed: [
+        { source: firstRequirement, batchId: secondBatch, reason: "Changed the same requirement again." },
+        { source: secondRequirement, batchId: secondBatch, reason: "Changed the second shared requirement." },
+        { source: firstRequirement, batchId: firstBatch, reason: firstReason },
+        { source: firstRequirement, batchId: firstBatch, reason: secondReason },
+        { source: firstRequirement, batchId: firstBatch, reason: firstReason },
+        { source: PROVIDER, batchId: secondBatch, reason: "Changed a provider responsibility." },
+      ],
+    }), "select shared responsibilities below the PRD root");
+    expect(rootTargets.targets).toEqual([
+      { source: firstRequirement, batchId: firstBatch, file: ROOT_FSD_FILE, targetChunks: [SHARED],
+        relations: [{ src: firstRequirement, dst: SHARED, rel: "derives" }],
+        reasons: [firstReason, commonReason, secondReason] },
+      { source: firstRequirement, batchId: secondBatch, file: ROOT_FSD_FILE, targetChunks: [SHARED],
+        relations: [{ src: firstRequirement, dst: SHARED, rel: "derives" }],
+        reasons: ["Changed the same requirement again.", commonReason] },
+      { source: secondRequirement, batchId: secondBatch, file: ROOT_FSD_FILE, targetChunks: [SHARED],
+        relations: [{ src: secondRequirement, dst: SHARED, rel: "derives" }],
+        reasons: ["Changed the second shared requirement.", commonReason] },
+    ]);
+
+    const fsdBatch = "fsd-confirmation-1";
+    const confirmed = [
+      { source: PRIVATE_ENGINE_SUPPORT, batchId: fsdBatch, reason: "Changed engine support." },
+      { source: ROOT_TEST, batchId: fsdBatch, reason: "Changed the root test scenario." },
+      { source: PRIVATE_ENGINE, batchId: fsdBatch, reason: "Changed the engine." },
+      { source: PRIVATE_TEST, batchId: fsdBatch, reason: "Changed a private test scenario." },
+    ];
+    const detailReason = "Confirmed FSD responsibility or TEST details this TDD.";
+    const implementation = expectOk(selectDiscussionTargets({ snapshot, confirmed,
+      scope: { kind: "tdd", file: PROVIDER_ENGINE_TDD_FILE, parent: PRIVATE_ENGINE },
+    }), "select implementation details for both responsibilities of the leaf file");
+    expect(implementation.targets).toEqual([
+      { source: PRIVATE_ENGINE, batchId: fsdBatch, file: PROVIDER_ENGINE_TDD_FILE, targetChunks: [PROVIDER_ENGINE_TDD],
+        relations: [{ src: PRIVATE_ENGINE, dst: PROVIDER_ENGINE_TDD, rel: "details" }],
+        reasons: ["Changed the engine.", detailReason] },
+      { source: PRIVATE_ENGINE_SUPPORT, batchId: fsdBatch, file: PROVIDER_ENGINE_TDD_FILE, targetChunks: [PROVIDER_ENGINE_TDD],
+        relations: [{ src: PRIVATE_ENGINE_SUPPORT, dst: PROVIDER_ENGINE_TDD, rel: "details" }],
+        reasons: ["Changed engine support.", detailReason] },
+    ]);
+    expect(implementation.testArtifact).toBeUndefined();
+
+    const testScope = { kind: "tdd" as const, file: MODULE_TEST_TDD_FILE, parent: ROOT_TEST };
+    const binding = { tdd: MODULE_TEST_TDD_FILE, owner: MODULE_TEST_TDD, target: "tests/product-module.test.ts" };
+    const moduleTest = expectOk(selectDiscussionTargets({ snapshot, scope: testScope, confirmed }),
+      "select the root TEST through its details edge even on a non-leaf module");
+    expect(moduleTest).toEqual({ testArtifact: binding, targets: [
+      { source: ROOT_TEST, batchId: fsdBatch, file: MODULE_TEST_TDD_FILE, targetChunks: [MODULE_TEST_TDD],
+        relations: [{ src: ROOT_TEST, dst: MODULE_TEST_TDD, rel: "details" }],
+        reasons: ["Changed the root test scenario.", detailReason], testArtifact: binding },
+    ] });
+    const unchangedTest = expectOk(selectDiscussionTargets({ snapshot, scope: testScope, confirmed: [] }),
+      "find the existing test file without a new upper-layer confirmation");
+    expect(unchangedTest).toEqual({ targets: [], testArtifact: binding });
+    const selectedBinding = unchangedTest.testArtifact!;
+    const currentAssertion = 'expect(actual.status).toBe("ready");';
+    const contents = [
+      'import { expect, it } from "vitest";',
+      'it("reports readiness", () => {',
+      '  const actual = { status: "ready" };',
+      `  ${currentAssertion}`,
+      "});",
+      "// 当前模块断言",
+    ].join("\r\n");
+    const privateTarget = "tests/provider-private.test.ts";
+    const privateAssertion = 'expect(secret).toEqual("private fixture");';
+    mkdirSync(join(project.cwd, "tests"));
+    writeFileSync(join(project.cwd, binding.target), contents, "utf8");
+    writeFileSync(join(project.cwd, privateTarget), privateAssertion, "utf8");
+    const observation = expectOk(await readBytes({ scope: { root: project.cwd }, path: selectedBinding.target }),
+      "read the selected test artifact from disk");
+    if (observation.state !== "loaded") throw new Error("expected the bound test file to exist");
+    const discussionInput = { scope: testScope, before: snapshot, current: snapshot,
+      request: "审阅现有根模块测试的实际断言" };
+    const discussion = expectOk(buildDiscussionInput({ ...discussionInput, testArtifact: {
+      target: selectedBinding.target, state: "loaded", content: Buffer.from(observation.bytes).toString("utf8"),
+      sha256: observation.sha256,
+    } }), "assemble the selected existing test discussion");
+    expect(discussion.testArtifact).toEqual({ target: binding.target, state: "loaded", content: contents,
+      sha256: sha256(contents) });
+    expect(discussion.bindings.artifacts).toEqual([binding]);
+    const deliveredFiles = discussion.items.map((item) => item.source.file);
+    expect(deliveredFiles).not.toContain(PRIVATE_TEST_TDD_FILE);
+    expect(deliveredFiles).not.toContain(PROVIDER_ENGINE_TDD_FILE);
+    expect(JSON.stringify(discussion)).not.toContain(privateAssertion);
+    const wrongFile = expectFailure(buildDiscussionInput({ ...discussionInput, testArtifact: {
+      target: privateTarget, state: "loaded", content: privateAssertion, sha256: sha256(privateAssertion),
+    } }), "reject a real test file owned by another module");
+    expect(wrongFile.code).toBe("TARGET_NOT_UNIQUE");
+  });
+
   it("persists two immutable revisions, reloads them, and aligns discussion, generation, review, and impact", async () => {
     const workspace = createWorkspace();
     const beforeFixture = makeRichSnapshot(workspace.project, {

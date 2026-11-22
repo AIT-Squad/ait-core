@@ -335,10 +335,10 @@ function pendingMigrationRoot(snapshot: Specs.Snapshot, issue: Protocol.Issue): 
   return { root, file };
 }
 
-function pendingScopes(snapshot: Specs.Snapshot, pending: Protocol.Issue[], pendingOrigins?: PendingOriginView[]): PendingScope[] {
+function pendingScopes(snapshot: Specs.Snapshot, pending: Protocol.Issue[], pendingOrigins?: PendingOriginView[], deduplicate = false): PendingScope[] {
   // Reuse only this inspection's pure projection of the same immutable snapshot.
   let projectedOrigins = pendingOrigins;
-  return pending.map((issue) => {
+  const projected: PendingScope[] = pending.map((issue) => {
     const current = issue.chunk === undefined ? [] : snapshot.chunks.filter((entry) => entry.id === issue.chunk);
     if (current.length > 1) return sourceError("SOURCE_INVALID", "Pending current chunk is ambiguous");
     const chunk = current[0];
@@ -366,6 +366,14 @@ function pendingScopes(snapshot: Specs.Snapshot, pending: Protocol.Issue[], pend
     }
     return { root_id: root.id, file, layer: root.layer, causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message };
   });
+  if (!deduplicate) return projected;
+  // Keep the domain order and preserve each affected responsibility and reason.
+  const unique = new Map<string, PendingScope>();
+  for (const scope of projected) {
+    const identity = JSON.stringify([scope.file, scope.layer, scope.root_id, scope.causes, scope.reason]);
+    unique.set(identity, scope);
+  }
+  return [...unique.values()];
 }
 
 export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapshot: Specs.Snapshot): AcceptanceStatus {
@@ -440,7 +448,7 @@ export async function readPublicVersionInspection(project: Protocol.ProjectConte
     recovery: { state: "none", phase: null, diagnostic: null },
     ...originProjection,
     evolution: { protocol: "spec-evolution/1", original_request: lifecycle.originalRequest, revision: state.revision,
-      pending: pendingScopes(snapshot, lifecycle.pending, pendingOrigins),
+      pending: pendingScopes(snapshot, lifecycle.pending, pendingOrigins, snapshot.migration === undefined && state.phase !== "merged"),
       ...originProjection,
       ...(migration === undefined ? {} : { migration }) },
     acceptance: projectAcceptanceStatus(acceptance, snapshot),

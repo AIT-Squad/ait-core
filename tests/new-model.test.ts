@@ -13,6 +13,9 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { executeOperation } from "../src/api/operations.js";
+import type { Decision, EvolutionDiscussionResult, GraphChanges, LayerConfirmResult } from "../src/api/types.js";
+
 import type { ProjectRoot } from "../src/foundation/root.js";
 import * as atomicIo from "../src/foundation/io.js";
 import { loadModel, loadYaml, saveModel } from "../src/foundation/yaml.js";
@@ -5334,6 +5337,180 @@ describe("module_versioning_new_model_tests", () => {
       version: fixture.version,
     }), "read TDD creating state").phase).toBe("tdd-creating");
   });
+
+  it("passes each confirmed PRD change through the selected FSD and the separate implementation and module TEST files", { timeout: 300_000 }, async () => {
+    await e4WithBirthFixture(2, async (fixture) => {
+      const [root, leaf] = fixture.modules;
+      if (root === undefined || leaf === undefined) throw new Error("Expected a root and a leaf FSD");
+      const plans = await e4CompleteBirths(fixture);
+      await e4AcceptUnchangedFiles(fixture, plans);
+      e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm the starting file designs");
+
+      const run = (command: string, input: object = {}) => executeOperation(fixture.project.cwd, command, input);
+      const prd = { id: E2_PRD_ROOT, file: E2_PRD_FILE };
+      const rootFsd = { id: root.root, file: root.file, parent: E2_PRD_ROOT };
+      const childFsd = { childRootId: leaf.root, file: leaf.file, parentSplit: root.responsibility };
+      const graph: GraphChanges = { nodes: { set: [], remove: [] }, add: [], remove: [],
+        artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] },
+        interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } };
+      const analyze = async (command: string, scope: object) => {
+        const result = await run(command, { ...scope, evolution: {
+          protocol: "spec-evolution/1", kind: "analyze",
+          ...(command === "prd.create" ? { userRequest: fixture.request } : {}),
+        } }) as EvolutionDiscussionResult;
+        expect(result.mode).toBe("discussion-context");
+        expect(result.evolution.original_request).toBe(fixture.request);
+        return result;
+      };
+      const apply = (command: string, scope: object, discussion: EvolutionDiscussionResult, decisions: Decision[]) =>
+        run(command, { ...scope, contextToken: discussion.context_token,
+          evolution: { protocol: "spec-evolution/1", kind: "apply", decisions, graph,
+            ...(command === "prd.create" ? { userRequest: fixture.request } : {}) } });
+      const decision = (discussion: EvolutionDiscussionResult, id: string, content: string): Decision => {
+        const source = discussion.evolution.required_decisions.find((entry) => entry.id === id);
+        if (source === undefined) throw new Error("Missing actual discussion source for " + id);
+        return { id, action: "modify", before_hash: source.before_hash, content, reason: "承接本次已确认的设计依据" };
+      };
+      const assertWrite = async (command: string, scope: { file: string }, discussion: EvolutionDiscussionResult, decisions: Decision[]) => {
+        const result = await apply(command, scope, discussion, decisions);
+        expect(result).toMatchObject({ mode: "written", file: scope.file,
+          evolution: { decisions: decisions.map(({ id, action }) => ({ id, action })) } });
+        if (command === "fsd.decompose") {
+          expect(result).toMatchObject({ src: root.responsibility, dst: leaf.root, rel: "decomposes" });
+        } else {
+          expect(result).toMatchObject({ chunks: expect.arrayContaining(decisions.map(({ id }) => id)) });
+        }
+        const written = e2ProjectPath(fixture, "project-docs/versions/" + fixture.version + "/" + scope.file);
+        const actual = (await v028Current(fixture)).semantic;
+        expect(fs.readFileSync(written, "utf8")).toBe(actual.documents.find(({ file }) => file === scope.file)?.content);
+        for (const edit of decisions) {
+          expect(actual.chunks.find(({ id }) => id === edit.id)).toMatchObject({ file: scope.file, content: edit.content });
+        }
+      };
+      const append = async (discussion: EvolutionDiscussionResult, notes: Readonly<Record<string, string>>) => {
+        const before = (await v028Current(fixture)).semantic;
+        return Object.entries(notes).map(([id, note]) => {
+          const chunk = before.chunks.find((entry) => entry.id === id);
+          if (chunk === undefined) throw new Error("Missing current fixture chunk " + id);
+          const content = chunk.layer === "fsd"
+            ? chunk.content.replace("\n### 对外接口\n", "\n" + note + "\n### 对外接口\n")
+            : chunk.content + "\n" + note + "\n";
+          expect(content).not.toBe(chunk.content);
+          return decision(discussion, id, content);
+        });
+      };
+      const initial = (await v028Current(fixture)).semantic;
+      const initialChunk = (id: string) => {
+        const chunk = initial.chunks.find((entry) => entry.id === id);
+        if (chunk === undefined) throw new Error("Missing initial fixture chunk " + id);
+        return chunk.content;
+      };
+      const a0 = initialChunk(E2_PRD_REQUIREMENT);
+      expect(a0).toBe(e2PrdRequirementContent());
+      const a1 = e2PrdRequirementContent("A1 已确认的批量导出判据");
+      const a2 = e2PrdRequirementContent("A2 已确认的失败恢复判据");
+      const editPrd = async (content: string, rootContent?: string) => {
+        const discussion = await analyze("prd.create", prd);
+        const edits = [decision(discussion, E2_PRD_REQUIREMENT, content)];
+        if (rootContent !== undefined) edits.push(decision(discussion, E2_PRD_ROOT, rootContent));
+        await assertWrite("prd.create", prd, discussion, edits);
+      };
+      const confirm = async (layer: "prd" | "fsd", input: object = {}) => {
+        const result = await run(layer + ".confirm", input) as LayerConfirmResult;
+        expect(result.phase).toBe(layer + "-confirm");
+        const batches = result.confirmed_batches;
+        if (batches === undefined || batches.length === 0) throw new Error("Expected actual confirmed batches for " + layer);
+        return { result, batches };
+      };
+      const confirmedChange = (discussion: EvolutionDiscussionResult, source: string, target: string,
+        before: string, after: string, batches: readonly string[]) => {
+        const matches = discussion.evolution.upstream_changes?.filter((change) => change.source_id === source);
+        expect(matches).toEqual([expect.objectContaining({ before, after, target_ids: [target],
+          reasons: expect.arrayContaining([expect.any(String)]) })]);
+        const change = matches![0]!;
+        expect(batches).toContain(change.batch_id);
+        return change.batch_id;
+      };
+
+      await run("prd.revert");
+      await editPrd(a1);
+      await expect(run("fsd.create", { ...rootFsd, evolution: { protocol: "spec-evolution/1", kind: "analyze" } }))
+        .rejects.toMatchObject({ code: "PHASE_NOT_OPEN" });
+      const { batches: firstBatches } = await confirm("prd");
+      const firstRoot = await analyze("fsd.create", rootFsd);
+      expect(firstRoot.evolution.scope).toEqual({ root_id: root.root, file: root.file, layer: "fsd" });
+      const first = confirmedChange(firstRoot, E2_PRD_REQUIREMENT, root.responsibility, a0, a1, firstBatches);
+      expect(firstRoot.evolution.upstream_changes?.map(({ source_id }) => source_id)).toEqual([E2_PRD_REQUIREMENT]);
+      await assertWrite("fsd.create", rootFsd, firstRoot, await append(firstRoot, { [root.responsibility]: "A1 模块导出责任。" }));
+      const firstChild = await analyze("fsd.decompose", childFsd);
+      expect(firstChild.evolution.scope).toEqual({ root_id: leaf.root, file: leaf.file, layer: "fsd" });
+      expect(confirmedChange(firstChild, E2_PRD_REQUIREMENT, leaf.root, a0, a1, firstBatches)).toBe(first);
+      await assertWrite("fsd.decompose", childFsd, firstChild, await append(firstChild, { [leaf.responsibility]: "A1 叶模块处理。" }));
+
+      await run("prd.revert");
+      const unconfirmed = e2PrdRequirementContent("仅存在于 PRD 工作态的草稿");
+      await editPrd(unconfirmed);
+      const rootBefore = initialChunk(E2_PRD_ROOT);
+      expect(rootBefore).toBe(e2PrdRootContent());
+      const rootAfter = e2PrdRootContent("明确跨模块保留导出失败依据");
+      await editPrd(a2, rootAfter);
+      const { batches: secondBatches } = await confirm("prd");
+      const secondRoot = await analyze("fsd.create", rootFsd);
+      const second = confirmedChange(secondRoot, E2_PRD_REQUIREMENT, root.responsibility, a1, a2, secondBatches);
+      expect(second).not.toBe(first);
+      expect(confirmedChange(secondRoot, E2_PRD_ROOT, root.root, rootBefore, rootAfter, secondBatches)).toBe(second);
+      expect(secondRoot.evolution.upstream_changes?.map(({ source_id }) => source_id).sort())
+        .toEqual([E2_PRD_ROOT, E2_PRD_REQUIREMENT].sort());
+      const protectedBefore = treeSnapshot(fixture.root);
+      await expect(apply("fsd.create", rootFsd, firstRoot, [])).rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE" });
+      expect(treeSnapshot(fixture.root)).toEqual(protectedBefore);
+      await assertWrite("fsd.create", rootFsd, secondRoot, await append(secondRoot, { [root.responsibility]: "A2 模块恢复责任。" }));
+      const secondChild = await analyze("fsd.decompose", childFsd);
+      expect(confirmedChange(secondChild, E2_PRD_REQUIREMENT, leaf.root, a1, a2, secondBatches)).toBe(second);
+      const leafEdits = await append(secondChild, {
+        [leaf.responsibility]: "A2 叶模块恢复路径。", [leaf.test]: "A2 模块独立验收恢复行为。",
+      });
+      await assertWrite("fsd.decompose", childFsd, secondChild, leafEdits);
+      const review = await e2ReviewContext(fixture);
+      expect(review.context.targets.map(({ target_chunk }) => target_chunk).sort())
+        .toEqual([root.responsibility, leaf.responsibility].sort());
+      const fsd = await confirm("fsd", { review: e4BirthReview(review.context) });
+      expect(fsd.result.interface_review?.state).toBe("valid");
+
+      const implementation = plans.at(-1)!;
+      const moduleTest = plans[1]!;
+      for (const [plan, parent, note] of [
+        [implementation, leaf.responsibility, "A2 实现的文件级恢复约束。"],
+        [moduleTest, leaf.test, "A2 独立模块测试判据。"],
+      ] as const) {
+        const scope = { id: plan.root, file: plan.file, parent };
+        const discussion = await analyze("tdd.create", scope);
+        expect(discussion.evolution.scope).toEqual({ root_id: plan.root, file: plan.file, layer: "tdd" });
+        const acceptedFsd = leafEdits.find(({ id }) => id === parent);
+        if (acceptedFsd === undefined) throw new Error("Missing applied FSD change for " + parent);
+        confirmedChange(discussion, parent, plan.root, initialChunk(parent), acceptedFsd.content, fsd.batches);
+        expect(discussion.evolution.bindings.artifacts).toContainEqual({ tdd_root: plan.root, target_file: plan.target });
+        await assertWrite("tdd.create", scope, discussion, await append(discussion, { [plan.root]: note }));
+      }
+      const current = await v028Current(fixture);
+      expect(current.semantic.artifacts.filter(({ tdd }) => [implementation.file, moduleTest.file].includes(tdd)))
+        .toEqual(expect.arrayContaining([implementation, moduleTest].map((plan) => ({
+          owner: plan.root, tdd: plan.file, target: plan.target,
+        }))));
+      expect(current.semantic.testCoverage).toContainEqual({
+        test: leaf.test, kind: "module", subjects: [leaf.responsibility], childTests: [], unitTargets: [implementation.test],
+        testTdds: [moduleTest.file], requiredRuns: [{ id: "birth_module_1_1_0", testTdd: moduleTest.file, scenario: moduleTest.test }],
+      });
+      expect(current.semantic.testCoverage).toContainEqual({
+        test: implementation.test, kind: "unit", subjects: [implementation.root], childTests: [], unitTargets: [],
+        testTdds: [moduleTest.file], requiredRuns: [{ id: "birth_unit_engine", testTdd: moduleTest.file, scenario: null }],
+      });
+      expect((await c21Impacts(fixture)).filter((issue) => issue.file?.startsWith("fsd/"))).toEqual([]);
+      await e4AcceptUnchangedFiles(fixture, plans.filter(({ file }) => file !== implementation.file && file !== moduleTest.file));
+      expect(await c21Impacts(fixture)).toEqual([]);
+      expect(await run("tdd.confirm")).toMatchObject({ phase: "tdd-confirm" });
+    });
+  });
 });
 
 // C21 repairs use actual layer operations and fault only their temporary stores.
@@ -5399,6 +5576,39 @@ function e25ExpectDiscussionSource(discussion: Discussion, view: "before" | "cur
 }
 
 describe("unit_model_manager | current pending and accepted sources", () => {
+  it("delivers two unconsumed confirmations of the same requirement in confirmed order", { timeout: 60_000 }, async () => {
+    const { fixture } = await e2FsdReadyFixture();
+    const before = e2PrdRequirementContent();
+    const intermediate = e2PrdRequirementContent("已确认的第一次修改");
+    const latest = e2PrdRequirementContent("已确认的第二次修改");
+    for (const content of [intermediate, latest]) {
+      e2Data(await reopenLayer({ project: fixture.project, layer: "prd" }), "reopen the current PRD");
+      const current = await v028Current(fixture);
+      await e2ReviewAndApply({ fixture, layer: "prd", scope: { kind: "prd", file: E2_PRD_FILE }, changes: (discussion) => ({
+        decisions: e2SparseDecisions({ discussion, snapshot: current.semantic, modifications: { [E2_PRD_REQUIREMENT]: content } }),
+        graph: e2EmptyGraphDelta(),
+      }) });
+      expect(e2Data(await confirmLayer({ project: fixture.project, layer: "prd" }), "confirm the selected requirement").phase).toBe("prd-confirm");
+    }
+    const bytes = treeSnapshot(fixture.root);
+    const discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "fsd", request: fixture.request,
+      scope: C21_ROOT_SCOPE }), "review both confirmed changes before accepting the FSD file");
+    const records = discussion.input.upstreamChanges.filter(({ source }) => source === E2_PRD_REQUIREMENT);
+    expect(records.map((change) => ({ before: change.before?.content, after: change.after?.content, targets: change.targetChunks }))).toEqual([
+      { before, after: intermediate, targets: [E2_FSD_RESPONSIBILITY] },
+      { before: intermediate, after: latest, targets: [E2_FSD_RESPONSIBILITY] },
+    ]);
+    expect(new Set(records.map(({ confirmationId }) => confirmationId)).size).toBe(2);
+    expect(records.every(({ confirmationId }) => confirmationId !== null)).toBe(true);
+    expect(treeSnapshot(fixture.root)).toEqual(bytes);
+    const accepted = e2Data(await applyLayerDecision({ project: fixture.project, layer: "fsd", request: fixture.request,
+      contextToken: discussion.contextToken, changes: { decisions: [], graph: e2EmptyGraphDelta() } }), "accept both sources for the existing FSD design");
+    expect(accepted.changed).toEqual([]);
+    const again = e2Data(await reviewLayer({ project: fixture.project, layer: "fsd", request: fixture.request,
+      scope: C21_ROOT_SCOPE }), "reread the FSD discussion after accepting both confirmations");
+    expect(again.input.upstreamChanges.filter(({ source }) => source === E2_PRD_REQUIREMENT)).toEqual([]);
+  });
+
   it("applies a bounded PRD edit, preserves shared module sources and settles only the module that accepts the impact", { timeout: 120_000 }, async () => {
     const fixture = await e2OpenFixture(), shared = `${E2_PRD_ROOT}:shared`;
     const prd = e2PrdChanges();
@@ -5442,8 +5652,7 @@ describe("unit_model_manager | current pending and accepted sources", () => {
     expect(original.semantic.chunks.find((chunk) => chunk.id === shared)?.content)
       .toBe(initial.semantic.chunks.find((chunk) => chunk.id === shared)?.content);
     expect(original.semantic.edges).toEqual(initial.semantic.edges);
-    expect((await c21Impacts(fixture)).map((issue) => issue.file))
-      .toEqual(expect.arrayContaining([E2_FSD_FILE, E2_CHILD_FSD_FILE]));
+    expect((await c21Impacts(fixture)).filter((issue) => issue.file === E2_FSD_FILE || issue.file === E2_CHILD_FSD_FILE)).toEqual([]);
     const discussion = await review();
     const rejectGraph = e2EmptyGraphDelta();
     rejectGraph.nodes.remove.push(E2_PRD_REQUIREMENT);
@@ -5473,17 +5682,19 @@ describe("unit_model_manager | current pending and accepted sources", () => {
     expect(child.input.relations).toContainEqual(retainedEdge);
     expect(child.input.relations).not.toContainEqual(removedEdge);
     const pending = await c21Impacts(fixture);
-    expect(pending.map((issue) => issue.chunk)).toEqual(expect.arrayContaining(C21_CHILD_IDS));
-    const accepted = await c21DecideFile({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE });
-    expect(accepted.applied).toMatchObject({ changed: [], retained: [] });
-    const remaining = await c21Impacts(fixture);
-    expect(remaining).toEqual(pending.filter((issue) => issue.file !== E2_CHILD_FSD_FILE));
-    expect(remaining.some((issue) => issue.file === E2_FSD_FILE)).toBe(true);
+    expect(pending).toContainEqual(expect.objectContaining({ file: E2_FSD_FILE, chunk: E2_FSD_ROOT }));
+    expect(pending.filter((issue) => issue.file === E2_CHILD_FSD_FILE)).toEqual([]);
+    const acceptedRoot = await c21DecideFile({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE });
+    expect(acceptedRoot.applied).toMatchObject({ changed: [], retained: [] });
+    const childPending = await c21Impacts(fixture);
+    expect(childPending).toContainEqual(expect.objectContaining({ file: E2_CHILD_FSD_FILE, chunk: E2_CHILD_FSD_ROOT }));
+    const acceptedChild = await c21DecideFile({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE });
+    expect(acceptedChild.applied).toMatchObject({ changed: [], retained: [] });
+    expect(await c21Impacts(fixture)).toEqual(childPending.filter((issue) => issue.file !== E2_CHILD_FSD_FILE));
     const inherited = await v028Current(fixture);
     expect(inherited.semantic.documents).toEqual(after.semantic.documents);
     expect(inherited.semantic.edges).toEqual(after.semantic.edges);
     expect(inherited.history?.batches).toEqual(after.history?.batches);
-    await c21DecideFile({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE });
   });
 
   it("keeps a same-ID migrated PRD source immutable while later current decisions consume its accepted design", { timeout: 120_000 }, async () => {
@@ -5588,9 +5799,9 @@ describe("unit_model_manager | current pending and accepted sources", () => {
       propose.mockClear(); impact.mockClear();
       const state = await e25Working(fixture);
       const pending = await c21Impacts(fixture);
-      expect(pending.filter((issue) => C21_CHILD_IDS.includes(issue.chunk!)).map((issue) => issue.chunk).sort()).toEqual(C21_CHILD_IDS);
+      expect(pending.filter((issue) => C21_CHILD_IDS.includes(issue.chunk!)).map((issue) => issue.chunk).sort()).toEqual([E2_CHILD_FSD_ROOT]);
       expect(state.pending.filter((issue) => issue.code === "IMPACT_PENDING" && C21_CHILD_IDS.includes(issue.chunk!))
-        .map((issue) => issue.chunk).sort()).toEqual(C21_CHILD_IDS);
+        .map((issue) => issue.chunk).sort()).toEqual([E2_CHILD_FSD_ROOT]);
       const lifecycle = e2Data(await readLayerLifecycleView({ project: fixture.project, version: fixture.version }), "reread persisted lifecycle");
       expect(lifecycle.pending).toEqual(pending);
       expect(state.pending.filter((issue) => issue.code === "IMPACT_PENDING")).toEqual(pending);
@@ -5779,13 +5990,11 @@ describe("c21_model_manager", () => {
     await c21DecideFile({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE });
     const parent = await c21DecideFile({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE,
       append: { [E2_FSD_RESPONSIBILITY]: "新的子模块责任约束。" } });
-    const affected = parent.applied.pending.filter((issue) => issue.code === "IMPACT_PENDING" &&
-      issue.chunk !== undefined && C21_CHILD_IDS.includes(issue.chunk));
-    expect(affected.map((issue) => issue.chunk).sort()).toEqual(C21_CHILD_IDS);
+    expect(parent.applied.changed).toEqual([E2_FSD_RESPONSIBILITY]);
     const pending = await c21Impacts(fixture);
-    expect(pending.filter((issue) => C21_CHILD_IDS.includes(issue.chunk!)).map((issue) => issue.chunk).sort())
-      .toEqual(C21_CHILD_IDS);
-    expect(pending.filter((issue) => C21_CHILD_IDS.includes(issue.chunk!)).every((issue) => issue.file === E2_CHILD_FSD_FILE)).toBe(true);
+    expect(pending.filter((issue) => issue.file === E2_CHILD_FSD_FILE)).toEqual([
+      expect.objectContaining({ code: "IMPACT_PENDING", chunk: E2_CHILD_FSD_ROOT }),
+    ]);
     const reviewed = await e2ReviewContext(fixture);
     const submission = e2ReviewSubmission(reviewed.context);
     expect(e2Data(evaluateInterfaceReview({ context: reviewed.context, existing: [], submission }),
@@ -5793,7 +6002,7 @@ describe("c21_model_manager", () => {
     const beforeConfirm = treeSnapshot(fixture.root);
     const refused = e2Failure(await confirmLayer({ project: fixture.project, layer: "fsd", review: submission }), "SPEC_INVALID");
     expect(refused.details?.issues.filter((issue) => issue.code === "IMPACT_PENDING").map((issue) => issue.chunk).sort())
-      .toEqual(C21_CHILD_IDS);
+      .toEqual([E2_CHILD_FSD_ROOT]);
     expect(treeSnapshot(fixture.root)).toEqual(beforeConfirm);
     const state = e2Data(await readVersionSnapshot({ project: fixture.project, version: fixture.version }), "C21 current state pending");
     expect(state.pending.filter((issue) => issue.code === "IMPACT_PENDING").map((issue) => issue.chunk).sort())
@@ -5803,7 +6012,7 @@ describe("c21_model_manager", () => {
     await c21DecideFile({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE,
       append: { [E2_FSD_RESPONSIBILITY]: "又一次改变子模块前提。" } });
     expect((await c21Impacts(fixture)).filter((issue) => C21_CHILD_IDS.includes(issue.chunk!)).map((issue) => issue.chunk).sort())
-      .toEqual(C21_CHILD_IDS);
+      .toEqual([E2_CHILD_FSD_ROOT]);
     const history = e2Data(await readMutationSnapshot({ project: fixture.project,
       version: { kind: "version", id: fixture.version } }), "C21 real history order").history!;
     const changed = history.batches.flatMap((batch) => batch.changes.decisions).filter((decision) =>
@@ -6161,12 +6370,8 @@ describe("unit_model_manager | recursive TDD birth", () => {
       const first = await e4TestBirthPlan(fixture, 0);
       const applied = await e4ApplyBirth(fixture, first);
       const afterFirst = await e4BirthSnapshot(fixture);
-      const firstChange = expectAcceptedTddBirth(fixture, first, fixture.acceptedFsd, afterFirst, applied.applied);
-      const raw = e2Data(queryImpact({ before: fixture.acceptedFsd.semantic, after: afterFirst.semantic, changes: firstChange }), "full recursive birth impact");
-      expect(raw.affected.map((entry) => entry.chunk)).toEqual(expect.arrayContaining([
-        fixture.modules[1]!.root, fixture.modules[2]!.root, fixture.modules[2]!.test,
-      ]));
-      expect(applied.applied.pending.filter((issue) => issue.code === "IMPACT_PENDING" && fsdIds.has(issue.chunk!))).toEqual([]);
+      expectAcceptedTddBirth(fixture, first, fixture.acceptedFsd, afterFirst, applied.applied);
+      expect(applied.applied.pending.filter((issue) => issue.code === "IMPACT_PENDING")).toEqual([]);
       const second = await e4TestBirthPlan(fixture, 0, 2);
       await e4ApplyBirth(fixture, second);
       const plans = [first, second];
@@ -6184,7 +6389,7 @@ describe("unit_model_manager | recursive TDD birth", () => {
       expect(current.semantic.testCoverage.find((entry) => entry.test === fixture.modules[2]!.test)?.unitTargets).toEqual([implementation.test]);
       const pending = await c21Impacts(fixture);
       expect(pending.filter((issue) => fsdIds.has(issue.chunk!))).toEqual([]);
-      expect(pending.map((issue) => issue.chunk)).toContain(first.root);
+      expect(pending).toEqual([]);
       expect(current.semantic.documents.filter((document) => document.file.startsWith("fsd/")))
         .toEqual(fixture.acceptedFsd.semantic.documents.filter((document) => document.file.startsWith("fsd/")));
       expect(current.semantic.edges.filter((edge) => edge.rel !== "details")).toEqual(fixture.acceptedFsd.semantic.edges);
@@ -6270,43 +6475,27 @@ describe("unit_model_manager | recursive TDD birth", () => {
     });
   });
 
-  it("keeps a real earlier FSD impact unresolved after a later legitimate test birth and still blocks TDD confirmation", { timeout: 180_000 }, async () => {
+  it("keeps an existing TEST coverage edit and a new root test birth within the confirmed FSD boundary", { timeout: 180_000 }, async () => {
     await e4WithBirthFixture(2, async (fixture) => {
       const plans = await e4CompleteBirths(fixture);
-      await e4AcceptUnchangedFiles(fixture, plans);
-      const current = await e4BirthSnapshot(fixture);
-      const leafTest = plans[1]!;
+      const current = await e4BirthSnapshot(fixture), leafTest = plans[1]!;
       const unit = current.semantic.testCoverage.find((entry) => entry.test === leafTest.test)!;
-      // A unit TEST may explicitly cover its actual details source. Changing
-      // this existing coverage is design work, distinct from a new-file birth.
+      const coverage = { ...unit, subjects: [...unit.subjects, fixture.modules[1]!.test].sort() };
       const graph = e2EmptyGraphDelta();
-      graph.testCoverage.set.push({ ...unit, subjects: [...unit.subjects, fixture.modules[1]!.test] });
-      const changes: Specs.ChangeSet = { graph, decisions: [] };
-      const changed = await e2ReviewAndApply({ fixture, layer: "tdd", scope: leafTest.scope,
-        changes });
+      graph.testCoverage.set.push(coverage);
+      const changed = await e2ReviewAndApply({ fixture, layer: "tdd", scope: leafTest.scope, changes: { graph, decisions: [] } });
       const afterChange = await e4BirthSnapshot(fixture);
-      const raw = e2Data(queryImpact({ before: current.semantic, after: afterChange.semantic, changes }), "existing TEST coverage actual upflow");
-      expect(raw.affected.map((entry) => entry.chunk)).toContain(fixture.modules[0]!.test);
-      expect(changed.applied.pending).toEqual(expect.arrayContaining([
-        expect.objectContaining({ code: "IMPACT_PENDING", chunk: fixture.modules[0]!.test }),
-      ]));
-      const previous = await c21Impacts(fixture);
-      const oldFsd = previous.filter((issue) => issue.chunk === fixture.modules[0]!.test);
-      expect(oldFsd).toHaveLength(1);
-      const originalHistory = structuredClone((await e4BirthSnapshot(fixture)).history!.batches);
+      expect(afterChange.semantic.testCoverage.find((entry) => entry.test === leafTest.test)).toEqual(coverage);
+      expect(afterChange.semantic.documents).toEqual(current.semantic.documents);
+      expect(changed.applied.pending.filter((issue) => issue.code === "IMPACT_PENDING")).toEqual([]);
       const next = await e4TestBirthPlan(fixture, 0, 2);
       const born = await e4ApplyBirth(fixture, next);
-      expect(born.applied.pending.filter((issue) => issue.code === "IMPACT_PENDING" && issue.chunk?.startsWith("[FSD]-"))).toEqual([]);
-      expect(await c21Impacts(fixture)).toEqual(expect.arrayContaining(oldFsd));
-      expect((await e4BirthSnapshot(fixture)).history!.batches.slice(0, originalHistory.length)).toEqual(originalHistory);
-      await e4AcceptUnchangedFiles(fixture, [...plans, next]);
-      expect(await c21Impacts(fixture)).toEqual(expect.arrayContaining(oldFsd));
-      const before = e4BirthImage(fixture);
-      const refused = e2Failure(await confirmLayer({ project: fixture.project, layer: "tdd" }), "SPEC_INVALID");
-      expect(refused.details?.issues).toEqual(expect.arrayContaining([
-        expect.objectContaining({ code: "IMPACT_PENDING", chunk: fixture.modules[0]!.test, severity: "block" }),
-      ]));
-      expect(e4BirthImage(fixture)).toEqual(before);
+      const afterBirth = await e4BirthSnapshot(fixture);
+      expectAcceptedTddBirth(fixture, next, afterChange, afterBirth, born.applied);
+      expect(afterBirth.semantic.testCoverage.find((entry) => entry.test === leafTest.test)).toEqual(coverage);
+      expect(await c21Impacts(fixture)).toEqual([]);
+      await e2ExpectFsdUnchanged(fixture, fixture.acceptedFsd.semantic);
+      expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm coverage and new test design").phase).toBe("tdd-confirm");
     });
   });
 });
@@ -6341,7 +6530,7 @@ async function e4PrepareRevisionHarness(): Promise<{
       await e4RevisionStep(`birth module ${index}`, () => e4ApplyBirth(fixture, plan));
       plans.push(plan);
     }
-    const implementation = await e4ImplementationBirthPlan(fixture);
+    const implementation = v029MultipleDetails(await e4ImplementationBirthPlan(fixture), 3);
     await e4RevisionStep("birth implementation", () => e4ApplyBirth(fixture, implementation));
     plans.push(implementation);
     await e4RevisionStep("fresh initial decisions", () => e4AcceptUnchangedFiles(fixture, plans));
@@ -6404,15 +6593,16 @@ function e4ExpectRevisionStructure(before: Specs.Snapshot, after: Specs.Snapshot
     .toEqual(before.chunks.map(({ id, file: chunkFile, layer, containingChunk, role }) => ({ id, file: chunkFile, layer, containingChunk, role })));
 }
 
-async function e4ExpectRevisionPropagation(ready: E4RevisionReady, proposed: Awaited<ReturnType<typeof e4RevisionInput>>, applied: Applied) {
+async function e4ExpectAppliedRevision(ready: E4RevisionReady, proposed: Awaited<ReturnType<typeof e4RevisionInput>>, applied: Applied) {
   const after = await e4BirthSnapshot(ready.fixture), implementation = ready.plans.at(-1)!;
-  const raw = e2Data(queryImpact({ before: proposed.before.semantic, after: after.semantic,
-    changes: proposed.input.changes }), "unfiltered existing TDD body impact");
-  expect(raw.affected.map((entry) => entry.chunk)).toEqual(expect.arrayContaining(ready.fixture.modules.map((module) => module.test)));
-  expect(raw.affected.some((entry) => entry.origins.includes(E2_PRD_REQUIREMENT))).toBe(true);
-  expect(applied.pending.filter((issue) => issue.code === "IMPACT_PENDING" && issue.chunk?.startsWith("[FSD]-"))).toEqual([]);
-  expect(applied.pending.filter((issue) => issue.code === "IMPACT_PENDING").map((issue) => issue.chunk))
-    .toEqual(expect.arrayContaining(ready.plans.slice(0, -1).map((plan) => plan.root)));
+  expect(applied.pending.filter((issue) => issue.code === "IMPACT_PENDING")).toEqual([]);
+  expect(await c21Impacts(ready.fixture)).toEqual([]);
+  expect([...applied.changed].sort()).toEqual(proposed.input.changes.decisions.map(({ id }) => id).sort());
+  for (const decision of proposed.input.changes.decisions) {
+    if (decision.action !== "modify") throw new Error("Expected a real TDD modification");
+    expect(after.semantic.chunks.find(({ id }) => id === decision.id))
+      .toMatchObject({ file: implementation.file, content: decision.content });
+  }
   e4ExpectRevisionStructure(proposed.before.semantic, after.semantic, implementation.file);
   return after;
 }
@@ -6422,24 +6612,20 @@ describe("unit_model_manager | existing TDD body revision", () => {
   beforeEach(async () => { harness = await e4RevisionStep("prepare real confirmed FSD and completed TDD births", e4PrepareRevisionHarness); }, 300_000);
   afterEach(async () => { if (harness !== undefined) await harness.settle(); }, 30_000);
 
-  it("modifies the existing root and unit TEST after real births, keeps raw upper impact and confirms fresh downstream decisions without FSD reopen", { timeout: 180_000 }, async () => {
+  it("modifies the existing root, responsibility and unit TEST in one file without creating FSD work", { timeout: 180_000 }, async () => {
     await harness.run(async (ready) => {
       const { fixture, plans } = ready, implementation = plans.at(-1)!;
-      const proposed = await e4RevisionInput(ready, { [implementation.root]: "实际实现设计的新边界；完整原设计继续保留。",
-        [implementation.test]: "单元TEST增加相同接口的错误恢复判据。" });
-      expect(proposed.input.changes.decisions.filter((decision) => decision.action === "modify").map((decision) => decision.id).sort())
-        .toEqual([implementation.root, implementation.test].sort());
-      const applied = e2Data(await e4RevisionStep("apply existing root and TEST bodies", () => applyLayerDecision(proposed.input)), "apply body revision");
-      await e4ExpectRevisionPropagation(ready, proposed, applied);
-      const pending = await c21Impacts(fixture);
-      expect(pending.some((issue) => issue.chunk === plans[0]!.root)).toBe(true);
-      expect(pending.some((issue) => issue.chunk?.startsWith("[FSD]-"))).toBe(false);
-      const image = e4BirthImage(fixture);
-      const refused = e2Failure(await confirmLayer({ project: fixture.project, layer: "tdd" }), "SPEC_INVALID");
-      expect(refused.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: "IMPACT_PENDING" })]));
-      expect(e4BirthImage(fixture)).toEqual(image);
-      await e4RevisionStep("fresh downstream TDD decisions", () => e4AcceptUnchangedFiles(fixture, plans));
-      expect(await c21Impacts(fixture)).toEqual([]);
+      const responsibility = implementation.root + ":module";
+      const proposed = await e4RevisionInput(ready, {
+        [implementation.root]: "实际实现设计的新边界；完整原设计继续保留。",
+        [responsibility]: "修订同一文件的普通实现职责。",
+        [implementation.test]: "单元TEST增加相同接口的错误恢复判据。",
+      });
+      const applied = e2Data(await e4RevisionStep("apply root, responsibility and TEST bodies", () => applyLayerDecision(proposed.input)), "apply body revision");
+      const after = await e4ExpectAppliedRevision(ready, proposed, applied);
+      const batch = expectAcceptedTddBatch(fixture, implementation.file, proposed.before, after, applied);
+      expect(batch.changes.decisions.map(({ id, action }) => ({ id, action }))).toEqual(expect.arrayContaining(
+        [implementation.root, responsibility, implementation.test].map((id) => ({ id, action: "modify" }))));
       expect(e2Data(await e4RevisionStep("confirm revised TDD layer", () => confirmLayer({ project: fixture.project, layer: "tdd" })), "confirm revised TDD").phase).toBe("tdd-confirm");
       const ledger = e2ReadLedger(fixture);
       expect(ledger.epochs).toMatchObject({ prd: fixture.acceptedEpochs.prd, fsd: fixture.acceptedEpochs.fsd });
@@ -6447,9 +6633,9 @@ describe("unit_model_manager | existing TDD body revision", () => {
     });
   });
 
-  it("reopens only TDD after real confirmation and receipt, modifies only its unit TEST, invalidates evidence and requires fresh decisions", { timeout: 180_000 }, async () => {
+  it("reopens only TDD after a receipt and changes its unit TEST while the FSD review stays valid", { timeout: 180_000 }, async () => {
     await harness.run(async (ready) => {
-      const { fixture, plans } = ready, implementation = plans.at(-1)!;
+      const { fixture } = ready, implementation = ready.plans.at(-1)!;
       e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "initial TDD confirm before reopening");
       const prepared = e2Data(await prepareGeneration({ project: fixture.project, tdd: implementation.file, output: "memory" }), "real implementation delivery");
       if (prepared.mode !== "prepare") throw new Error("Expected actual generation delivery");
@@ -6482,13 +6668,12 @@ describe("unit_model_manager | existing TDD body revision", () => {
       expect(proposed.input.changes.decisions.map(({ id, action }) => ({ id, action })))
         .toEqual([{ id: implementation.test, action: "modify" }]);
       const applied = e2Data(await applyLayerDecision(proposed.input), "apply existing unit TEST alone");
-      await e4ExpectRevisionPropagation(ready, proposed, applied);
+      await e4ExpectAppliedRevision(ready, proposed, applied);
       const evidenceAfter = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "generation" }), "generation evidence after TDD body change");
       expect(evidenceAfter.activeIds.filter((id) => evidenceBefore.activeIds.includes(id))).toEqual([]);
       for (const original of evidenceBefore.records) expect(evidenceAfter.records.find((entry) => entry.id === original.id)).toEqual(original);
       await expectOriginalReview();
       expect(fs.readFileSync(artifact, "utf8")).toBe("export const bodyRevision = 1;\n");
-      await e4AcceptUnchangedFiles(fixture, plans);
       expect(await c21Impacts(fixture)).toEqual([]);
       expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "reconfirm revised unit TEST").phase).toBe("tdd-confirm");
       await expectOriginalReview();
@@ -6498,24 +6683,17 @@ describe("unit_model_manager | existing TDD body revision", () => {
     });
   });
 
-  it("retains the raw TEST impact and settles the covered file without an explicit keep", { timeout: 120_000 }, async () => {
+  it("records a root-only modification and preserves the same file’s TEST", { timeout: 120_000 }, async () => {
     await harness.run(async (ready) => {
       const implementation = ready.plans.at(-1)!;
       const proposed = await e4RevisionInput(ready, { [implementation.root]: "只有根正文发生实际变化。" });
       expect(proposed.input.changes.decisions.map(({ id, action }) => ({ id, action })))
         .toEqual([{ id: implementation.root, action: "modify" }]);
       const applied = e2Data(await applyLayerDecision(proposed.input), "modify only the root with its TEST covered by discussion");
-      await e4ExpectRevisionPropagation(ready, proposed, applied);
-      expect(applied.pending).toEqual(expect.arrayContaining([expect.objectContaining({ code: "IMPACT_PENDING", chunk: implementation.test })]));
-      const pending = await c21Impacts(ready.fixture);
       expect(applied.retained).toEqual([]);
-      expect(pending.some((issue) => issue.code === "IMPACT_PENDING" && issue.chunk === implementation.test)).toBe(false);
-      expect(pending.filter((issue) => issue.code === "IMPACT_PENDING").map((issue) => issue.chunk))
-        .toEqual(expect.arrayContaining(ready.plans.slice(0, -1).map((plan) => plan.root)));
-      const after = await e4BirthSnapshot(ready.fixture);
+      const after = await e4ExpectAppliedRevision(ready, proposed, applied);
       expect(after.semantic.chunks.find((chunk) => chunk.id === implementation.test)?.content)
         .toBe(proposed.before.semantic.chunks.find((chunk) => chunk.id === implementation.test)?.content);
-      await e4AcceptUnchangedFiles(ready.fixture, ready.plans.slice(0, -1));
       expect(await c21Impacts(ready.fixture)).toEqual([]);
     });
   });
@@ -6563,7 +6741,7 @@ describe("unit_model_manager | existing TDD body revision", () => {
     });
   });
 
-  it("does not divert forbidden cross-file, node, artifact, coverage, API or dependency changes into the body-only branch", { timeout: 180_000 }, async () => {
+  it("enforces file ownership for mixed body and graph decisions", { timeout: 180_000 }, async () => {
     await harness.run(async (ready) => {
       const { fixture, plans } = ready, implementation = plans.at(-1)!;
       for (const kind of ["cross-file", "upper-body", "add", "delete", "node", "artifact", "coverage", "runs", "depends-on", "interface", "dependency-use"] as const) {
@@ -6622,20 +6800,17 @@ describe("unit_model_manager | existing TDD body revision", () => {
           expect(result.details?.effect ?? "none", kind).toBe("none");
           expect(e4BirthImage(fixture), kind).toEqual(before);
         } else {
-          // Some structural edits are valid ordinary design work. The exact
-          // current batch must still produce upper design obligations.
-          expect(result.data.pending, kind).toEqual(expect.arrayContaining([
-            expect.objectContaining({ code: "IMPACT_PENDING", chunk: fixture.modules[0]!.test }),
-          ]));
-          expect(await c21Impacts(fixture), kind).toEqual(expect.arrayContaining([
-            expect.objectContaining({ code: "IMPACT_PENDING", chunk: fixture.modules[0]!.test }),
-          ]));
+          expect(result.data.pending.filter((issue) => issue.code === "IMPACT_PENDING"), kind).toEqual([]);
+          expect(await c21Impacts(fixture), kind).toEqual([]);
+          const accepted = await e4BirthSnapshot(fixture);
+          expect(accepted.semantic.chunks.find(({ id }) => id === implementation.root)?.content).toBe(changes.decisions[0]?.action === "modify" ? changes.decisions[0].content : undefined);
+          await e2ExpectFsdUnchanged(fixture, current);
         }
       }
     });
   });
 
-  it("preserves older upper pending and mixed origins even when a later real coverage restore has the same final structure", { timeout: 180_000 }, async () => {
+  it("records a TEST coverage revision and restoration without adding an FSD obligation", { timeout: 180_000 }, async () => {
     await harness.run(async (ready) => {
       const { fixture, plans } = ready, leafTest = plans[1]!, implementation = plans.at(-1)!;
       const initial = await e4BirthSnapshot(fixture);
@@ -6649,25 +6824,21 @@ describe("unit_model_manager | existing TDD body revision", () => {
           changes: { graph, decisions: e2SparseDecisions({ discussion, snapshot: before.semantic }) } });
       };
       await applyCoverage(alteredCoverage, "actual earlier coverage design change");
-      const oldPending = (await c21Impacts(fixture)).filter((issue) => issue.chunk === fixture.modules[0]!.test);
-      expect(oldPending).toHaveLength(1);
-      const originalHistory = structuredClone((await e4BirthSnapshot(fixture)).history!.batches);
+      const changed = await e4BirthSnapshot(fixture);
+      expect(changed.semantic.testCoverage.find((entry) => entry.test === leafTest.test)).toEqual({
+        ...alteredCoverage, subjects: [...alteredCoverage.subjects].sort(),
+      });
+      expect(await c21Impacts(fixture)).toEqual([]);
       await applyCoverage(originalCoverage, "real explicit coverage restoration");
       const restored = await e4BirthSnapshot(fixture);
       expect(restored.semantic.edges).toEqual(initial.semantic.edges);
       expect(restored.semantic.artifacts).toEqual(initial.semantic.artifacts);
       expect(restored.semantic.testCoverage).toEqual(initial.semantic.testCoverage);
       expect(restored.history!.batches.length).toBe(initial.history!.batches.length + 2);
-      const proposed = await e4RevisionInput(ready, { [implementation.root]: "不能以最终净结构相同抹掉中间覆盖设计和旧上层义务。" });
-      const result = e2Data(await applyLayerDecision(proposed.input), "body modification after non-birth structural history");
-      expect(result.pending.filter((issue) => issue.code === "IMPACT_PENDING" && issue.chunk === fixture.modules[0]!.test)).toEqual([]);
-      expect(await c21Impacts(fixture)).toEqual(expect.arrayContaining(oldPending));
-      expect((await e4BirthSnapshot(fixture)).history!.batches.slice(0, originalHistory.length)).toEqual(originalHistory);
-      await e4AcceptUnchangedFiles(fixture, plans);
-      expect(await c21Impacts(fixture)).toEqual(expect.arrayContaining(oldPending));
-      const before = e4BirthImage(fixture), refused = e2Failure(await confirmLayer({ project: fixture.project, layer: "tdd" }), "SPEC_INVALID");
-      expect(refused.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: "IMPACT_PENDING", chunk: fixture.modules[0]!.test })]));
-      expect(e4BirthImage(fixture)).toEqual(before);
+      const proposed = await e4RevisionInput(ready, { [implementation.root]: "覆盖恢复后的完整根设计。" });
+      const result = e2Data(await applyLayerDecision(proposed.input), "body revision after a recorded coverage restoration");
+      await e4ExpectAppliedRevision(ready, proposed, result);
+      expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm TDD after coverage restoration").phase).toBe("tdd-confirm");
     });
   });
 
@@ -7202,18 +7373,10 @@ describe("unit_model_manager | first TEST birth and coverage order", () => {
       await expectNoNewUpper(firstApplied);
       const firstState = await e4BirthSnapshot(fixture), firstCoverageStored = firstState.semantic.testCoverage.find((coverage) => coverage.test === root.test)!;
       expect(firstCoverageStored.requiredRuns.map((run) => run.id)).toEqual(firstCoverage.requiredRuns.map((run) => run.id).sort());
-      const firstChange = expectAcceptedTddBirth(fixture, first, accepted, firstState, firstApplied.applied);
-      const firstRaw = e2Data(queryImpact({ before: accepted.semantic, after: firstState.semantic, changes: firstChange }), "E9 actual raw first-birth impact remains available");
-      const alphaImpact = { origin: E2_PRD_REQUIREMENT, from: root.responsibility, to: alpha.root,
-        view: "current", relation: "decomposes" };
-      const betaImpact = { origin: E2_PRD_ROOT, from: `${root.root}:beta`, to: beta.root,
-        view: "current", relation: "decomposes" };
-      expect(firstRaw.affected).toEqual(expect.arrayContaining([
-        expect.objectContaining({ chunk: alpha.root, origins: [E2_PRD_REQUIREMENT], reasons: [JSON.stringify(alphaImpact)] }),
-        expect.objectContaining({ chunk: beta.root, origins: [E2_PRD_ROOT], reasons: [JSON.stringify(betaImpact)] }),
-      ]));
-      expect(firstRaw.affected.map((item) => item.chunk)).not.toContain(first.root);
-
+      expectAcceptedTddBirth(fixture, first, accepted, firstState, firstApplied.applied);
+      expect(firstCoverageStored).toMatchObject({
+        subjects: [root.responsibility, root.root + ":beta"].sort(), childTests: [alpha.test, beta.test].sort(),
+      });
       const second = await e4TestBirthPlan(fixture, 0, 2), secondCoverage = second.changes.graph.testCoverage.set.find((coverage) => coverage.kind === "module")!;
       expect(secondCoverage.testTdds).toHaveLength(2); expect(secondCoverage.requiredRuns).toHaveLength(3);
       secondCoverage.testTdds.reverse(); secondCoverage.requiredRuns.reverse();
@@ -7224,12 +7387,6 @@ describe("unit_model_manager | first TEST birth and coverage order", () => {
       await expectNoNewUpper(await e6Birth(fixture, implementation));
       const betaImplementation = await e6AdditionalImplementation({ ...fixture, modules: [beta] }, 3);
       await expectNoNewUpper(await e6Birth(fixture, betaImplementation));
-      const lowerPending = await c21Impacts(fixture);
-      const rootTestFiles = new Set([first.file, second.file]);
-      const pendingRootTests = lowerPending.filter((issue) => issue.code === "IMPACT_PENDING" && issue.file !== undefined && rootTestFiles.has(issue.file));
-      expect(pendingRootTests.length, JSON.stringify(lowerPending)).toBeGreaterThan(0);
-      expect(pendingRootTests.every((issue) => [first.root, first.test, second.root, second.test].includes(issue.chunk!))).toBe(true);
-      await e6AcceptUnchangedTdds(fixture);
       expect(await c21Impacts(fixture)).toEqual([]);
       expect(e2Data(await e6Confirm(fixture, { project: fixture.project, layer: "tdd" }), "E9 real complete TDD confirmation without upper reopen").phase).toBe("tdd-confirm");
       expect((await e4BirthSnapshot(fixture)).history!.batches.slice(0, oldHistory.length)).toEqual(oldHistory);
@@ -7401,11 +7558,23 @@ describe("unit_model_manager | v028_finite_apply", () => {
     const contexts = vi.spyOn(interfaceReviews, "buildInterfaceReviewContext");
     try {
       const scope: SpecScope = { kind: "tdd", file: E2_TDD_FILE, parent: E2_CHILD_TEST };
-      const born = await e2ReviewAndApply({ fixture, layer: "tdd", scope, changes: e2FsdTestOnlyTddChanges() });
+      const changes = e2FsdTestOnlyTddChanges();
+      const moduleCoverage: Specs.TestCoverage = {
+        test: E2_CHILD_TEST,
+        kind: "module",
+        subjects: [E2_CHILD_RESPONSIBILITY],
+        testTdds: [E2_TDD_FILE],
+        childTests: [],
+        unitTargets: [],
+        requiredRuns: [{ id: "module_e2_child_test", testTdd: E2_TDD_FILE, scenario: E2_TDD_TEST }],
+      };
+      changes.graph.testCoverage.set.push(moduleCoverage);
+      const born = await e2ReviewAndApply({ fixture, layer: "tdd", scope, changes });
       expect(born.applied.changed).toEqual(expect.arrayContaining([E2_TDD_ROOT, E2_TDD_TEST]));
       let current = await v028Current(fixture);
       expect(current.semantic.edges).toContainEqual({ src: E2_CHILD_TEST, dst: E2_TDD_ROOT, rel: "details" });
       expect(current.semantic.artifacts).toContainEqual({ owner: E2_TDD_ROOT, tdd: E2_TDD_FILE, target: "tests/e2-module.test.ts" });
+      expect(current.semantic.testCoverage.find((entry) => entry.test === E2_CHILD_TEST)).toEqual(moduleCoverage);
       expect(contexts).not.toHaveBeenCalled();
       await v028ExpectValidReview(fixture, original, reviewed.context);
       const coverage = current.semantic.testCoverage.find((entry) => entry.test === E2_TDD_TEST)!;
@@ -7732,7 +7901,7 @@ function v029MultipleDetails(plan: E4BirthPlan, count: number): E4BirthPlan {
 }
 
 async function v029Birth(input: { fixture: E2Fixture; plan: E4BirthPlan; includeArtifactPaths?: string[];
-  previousUpper?: Protocol.Issue[]; expectedRaw?: string[] }): Promise<Specs.MutationSnapshot> {
+}): Promise<Specs.MutationSnapshot> {
   const { fixture, plan } = input, before = await v028Current(fixture);
   const discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "tdd", request: fixture.request,
     scope: plan.scope, ...(input.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: input.includeArtifactPaths }) }), "v029 complete real birth discussion");
@@ -7749,67 +7918,14 @@ async function v029Birth(input: { fixture: E2Fixture; plan: E4BirthPlan; include
   const applied = e2Data(await applyLayerDecision({ project: fixture.project, layer: "tdd", request: fixture.request,
     contextToken: discussion.contextToken, changes: plan.changes,
     ...(input.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: input.includeArtifactPaths }) }), "v029 actual multi-chunk birth");
-  const after = await v028Current(fixture), born = plan.changes.graph.nodes.set.map((entry) => entry.id);
-  const accepted = expectAcceptedTddBirth(fixture, plan, before, after, applied);
+  const after = await v028Current(fixture);
+  expectAcceptedTddBirth(fixture, plan, before, after, applied);
   expect(after.semantic.documents.filter((entry) => entry.file !== plan.file))
     .toEqual(before.semantic.documents);
   await e2ExpectFsdUnchanged(fixture, before.semantic);
-  const raw = e2Data(queryImpact({ before: before.semantic, after: after.semantic, changes: accepted }), "v029 unfiltered birth evidence");
-  // Explicit new decisions are direct seeds, not indirect affected objects.
-  // Their complete content and edges were checked above; retain the actual
-  // raw graph and each indirect object's real requirement origin here.
-  expect(raw.affected.filter((entry) => born.includes(entry.chunk))).toEqual([]);
-  expect(raw.beforeEdges).toEqual(before.semantic.edges);
-  expect(raw.afterEdges).toEqual(after.semantic.edges);
-  expect(raw.fingerprint).toMatch(/^[0-9a-f]{64}$/);
-  const hasStructuralRoute = (from: string, to: string): boolean => {
-    const visited = new Set<string>(), queue = [from];
-    for (let cursor = 0; cursor < queue.length; cursor += 1) {
-      const current = queue[cursor]!;
-      if (current === to) return true;
-      if (visited.has(current)) continue;
-      visited.add(current);
-      queue.push(...after.semantic.edges.filter((edge) => edge.src === current &&
-        (edge.rel === "derives" || edge.rel === "decomposes" || edge.rel === "details")).map((edge) => edge.dst));
-      queue.push(...after.semantic.chunks.filter((chunk) => chunk.containingChunk === current).map((chunk) => chunk.id));
-    }
-    return false;
-  };
-  const coverageSources = plan.changes.graph.testCoverage.set.flatMap((coverage) =>
-    [coverage.test, ...coverage.subjects, ...coverage.childTests, ...coverage.unitTargets]);
-  const realTestParents = coverageSources.map((id) => after.semantic.chunks.find((chunk) => chunk.id === id))
-    .filter((chunk): chunk is Specs.Chunk => chunk?.layer === "fsd" && chunk.role === "test" && chunk.containingChunk !== null);
-  for (const affected of raw.affected) {
-    expect(affected.origins.length).toBeGreaterThan(0);
-    for (const id of affected.origins) {
-      const origins = after.semantic.chunks.filter((chunk) => chunk.id === id);
-      expect(origins).toHaveLength(1);
-      const origin = origins[0]!;
-      expect(origin.layer).toBe("prd");
-      e25ExpectDiscussionSource(discussion, "current", before.semantic, id);
-      const source = e2Data(readChunk({ snapshot: after.semantic, chunk: id, projection: "full" }), "v029 exact raw PRD origin source");
-      expect(source.source).toEqual(origin.source);
-      expect(e2Sha256(source.content)).toBe(origin.source.sha256);
-      if (origin.role === "root") {
-        expect(realTestParents.some((test) => {
-          const parent = after.semantic.chunks.find((chunk) => chunk.id === test.containingChunk);
-          return parent?.layer === "fsd" && parent.role === "root" && parent.file === test.file &&
-            hasStructuralRoute(id, parent.id);
-        }), `PRD root ${id} must reach a real declared TEST structural parent`).toBe(true);
-      } else {
-        expect(origin.role).toBe("responsibility");
-        expect([...born, ...coverageSources].some((target) => hasStructuralRoute(id, target)),
-          `PRD requirement ${id} must reach a real birth or coverage source`).toBe(true);
-      }
-    }
-  }
-  if (input.expectedRaw !== undefined) {
-    expect(input.expectedRaw.length).toBeGreaterThan(0);
-    expect(raw.affected.map((entry) => entry.chunk)).toEqual(expect.arrayContaining(input.expectedRaw));
-  }
+  const pending = await c21Impacts(fixture);
+  expect(pending.filter((issue) => issue.chunk?.startsWith("[FSD]-"))).toEqual([]);
   expect(applied.pending.filter((issue) => issue.code === "IMPACT_PENDING" && issue.chunk?.startsWith("[FSD]-"))).toEqual([]);
-  const pending = await c21Impacts(fixture), previousUpper = input.previousUpper ?? [];
-  expect(pending.filter((issue) => issue.chunk?.startsWith("[FSD]-"))).toEqual(previousUpper);
   const oldImplementations = before.semantic.artifacts.filter((entry) => !entry.target.startsWith("tests/"))
     .flatMap((entry) => before.semantic.chunks.filter((chunk) => chunk.file === entry.tdd).map((chunk) => chunk.id));
   expect(applied.pending.filter((issue) => issue.code === "IMPACT_PENDING" && oldImplementations.includes(issue.chunk!))).toEqual([]);
@@ -7821,15 +7937,15 @@ describe("unit_model_manager | v029_multi_chunk_details", () => {
     await e4WithBirthFixture(2, async (fixture) => {
       expect(fixture.acceptedFsd.semantic.continuation).toBeUndefined();
       const first = v029MultipleDetails(await e4TestBirthPlan(fixture, 0), 3);
-      await v029Birth({ fixture, plan: first, expectedRaw: [fixture.modules[1]!.root, fixture.modules[1]!.responsibility] });
+      await v029Birth({ fixture, plan: first });
       const leaf = v029MultipleDetails(await e4TestBirthPlan(fixture, 1), 3);
-      await v029Birth({ fixture, plan: leaf, expectedRaw: [fixture.modules[0]!.test] });
+      await v029Birth({ fixture, plan: leaf });
       const implementation = v029MultipleDetails(await e4ImplementationBirthPlan(fixture), count);
-      const withImplementation = await v029Birth({ fixture, plan: implementation, expectedRaw: [fixture.modules[0]!.test] });
+      const withImplementation = await v029Birth({ fixture, plan: implementation });
       const module = fixture.modules[1]!, oldCoverage = withImplementation.semantic.testCoverage.find((entry) => entry.test === module.test)!;
       expect(oldCoverage.unitTargets).toEqual([implementation.test]);
       const appended = v029MultipleDetails(await e4TestBirthPlan(fixture, 1, 2), 3);
-      const after = await v029Birth({ fixture, plan: appended, expectedRaw: [fixture.modules[0]!.test] });
+      const after = await v029Birth({ fixture, plan: appended });
       const coverage = after.semantic.testCoverage.find((entry) => entry.test === module.test)!;
       expect(coverage.subjects).toEqual(oldCoverage.subjects);
       expect(coverage.childTests).toEqual(oldCoverage.childTests);
@@ -7839,11 +7955,6 @@ describe("unit_model_manager | v029_multi_chunk_details", () => {
       expect(coverage.requiredRuns).toHaveLength(oldCoverage.requiredRuns.length + 1);
       expect(after.semantic.testCoverage.find((entry) => entry.test === appended.test)?.requiredRuns[0]?.scenario).toBeNull();
       expect(coverage.requiredRuns.find((run) => run.testTdd === appended.file)?.scenario).toBe(appended.test);
-      const combinationPending = await c21Impacts(fixture);
-      expect(combinationPending.some((issue) => [first.root, first.test, leaf.root, leaf.test].includes(issue.chunk!))).toBe(true);
-      const blocked = e2Failure(await confirmLayer({ project: fixture.project, layer: "tdd" }), "SPEC_INVALID");
-      expect(blocked.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: "IMPACT_PENDING" })]));
-      await e4AcceptUnchangedFiles(fixture, [first, leaf, implementation, appended]);
       expect(await c21Impacts(fixture)).toEqual([]);
       expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "v029 real complete multi-details confirmation").phase).toBe("tdd-confirm");
       const confirmed = await v028Current(fixture);
@@ -7855,7 +7966,7 @@ describe("unit_model_manager | v029_multi_chunk_details", () => {
     });
   });
 
-  it("rejects foreign-FSD and missing real birth facts, then preserves a prior real upper obligation across a legal seven-edge append", { timeout: 300_000 }, async () => {
+  it("rejects foreign ownership and missing birth facts before accepting a seven-edge append", { timeout: 300_000 }, async () => {
     await e4WithBirthFixture(2, async (fixture) => {
       const plans = await e4CompleteBirths(fixture);
       await e4AcceptUnchangedFiles(fixture, plans);
@@ -7875,21 +7986,14 @@ describe("unit_model_manager | v029_multi_chunk_details", () => {
       }
       const before = await v028Current(fixture), leaf = plans[1]!, graph = e2EmptyGraphDelta();
       const unit = before.semantic.testCoverage.find((entry) => entry.test === leaf.test)!;
-      graph.testCoverage.set.push({ ...structuredClone(unit), subjects: [...unit.subjects, fixture.modules[1]!.test] });
-      const discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "tdd", request: fixture.request, scope: leaf.scope }), "v029 earlier legitimate coverage design change");
-      const changes = { graph, decisions: e2SparseDecisions({ discussion, snapshot: before.semantic }) };
-      e2Data(await applyLayerDecision({ project: fixture.project, layer: "tdd", request: fixture.request,
-        contextToken: discussion.contextToken, changes }), "v029 persist actual prior upper impact");
-      const changed = await v028Current(fixture), raw = e2Data(queryImpact({ before: before.semantic, after: changed.semantic, changes }), "v029 prior raw coverage impact");
-      const previousUpper = (await c21Impacts(fixture)).filter((issue) => issue.chunk?.startsWith("[FSD]-"));
-      expect(previousUpper).toEqual([expect.objectContaining({ code: "IMPACT_PENDING", chunk: fixture.modules[0]!.test })]);
-      expect(raw.affected.map((entry) => entry.chunk)).toContain(fixture.modules[0]!.test);
-      await v029Birth({ fixture, plan: valid, previousUpper, expectedRaw: [fixture.modules[0]!.test] });
-      await e4AcceptUnchangedFiles(fixture, [...plans, valid]);
-      expect(await c21Impacts(fixture)).toEqual(expect.arrayContaining(previousUpper));
-      const stable = e4BirthImage(fixture), refused = e2Failure(await confirmLayer({ project: fixture.project, layer: "tdd" }), "SPEC_INVALID");
-      expect(refused.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ code: "IMPACT_PENDING", chunk: fixture.modules[0]!.test, severity: "block" })]));
-      expect(e4BirthImage(fixture)).toEqual(stable);
+      const coverage = { ...unit, subjects: [...unit.subjects, fixture.modules[1]!.test].sort() };
+      graph.testCoverage.set.push(coverage);
+      const changed = await e2ReviewAndApply({ fixture, layer: "tdd", scope: leaf.scope, changes: { graph, decisions: [] } });
+      expect(changed.applied.pending.filter(({ code }) => code === "IMPACT_PENDING")).toEqual([]);
+      const after = await v029Birth({ fixture, plan: valid });
+      expect(after.semantic.testCoverage.find((entry) => entry.test === leaf.test)).toEqual(coverage);
+      expect(await c21Impacts(fixture)).toEqual([]);
+      expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm the seven-edge append").phase).toBe("tdd-confirm");
     });
   });
 });

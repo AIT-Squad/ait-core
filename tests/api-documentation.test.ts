@@ -346,6 +346,10 @@ function testCriteria(id){
 function tdd(id,title,target){const fence=String.fromCharCode(96).repeat(3),owner=id.replace(/:TEST$/,'');return spec(id,title,id.endsWith(':TEST')?testCriteria(id):'The only output is '+target+'. '+(owner===greet?'Export greet(name: string): string with exact '+(round===1?'Hello, ':'Welcome, ')+'name! output and USAGE_ERROR / PHASE_NOT_OPEN / SOURCE_UNAVAILABLE rejection.':owner===obsolete?'Export oldGreeting(name: string): string; successful Ada returns old Ada; reject invalid type, closed and unavailable with USAGE_ERROR / PHASE_NOT_OPEN / SOURCE_UNAVAILABLE.':'Generate real named quality, module and contract test cases, using the shared export/error assertion helpers and exact per-run collection filters. No business success is stubbed.')+'\n'+fence+'yaml\ntarget_file: '+target+'\n'+fence);}
 function requirement(id,title){return spec(id,title,'**用户故事:** 作为调用者，我希望获得可验证的问候与持续改进，以便在迭代中保留需求身份。\n#### 验收标准\n1. WHEN 输入名称 Ada THEN 系统 SHALL 返回约定问候并保留可诊断拒绝边界。');}
 function fsd(id,title,api=''){const text=id.endsWith(':TEST')?testCriteria(id):'This module owns its declared exports and exact success/rejection contract; tests run in independent module and unit processes.';return spec(id,title,text,true)+api+'\n';}
+function greetingFsd(output){
+  return fsd(leaf+':greeting','可复用问候','export function greet(name: string): string;\nname必填字符串，无默认；Ada 的返回为 '+output+'；非法输入USAGE_ERROR，状态关闭PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE。');
+}
+function leafTestFsd(output){return fsd(leaf+':TEST','完整模块TEST，核对 '+output);}
 function moduleBinding(which,units,previous){const isRoot=which===root,owner=isRoot?rootTest:leafTest;return {test_chunk:which+':TEST',kind:'module',test_tdd_roots:previous?.test_tdd_roots??[owner],subjects:isRoot?[root+':engine']:[leaf+':greeting',leaf+':obsolete'],child_tests:isRoot?[leaf+':TEST']:[],unit_targets:units,runs:previous?.runs??(isRoot?[{id:'module_root',test_tdd_root:owner,scenario_chunk:owner+':TEST'},{id:'module_root_independent',test_tdd_root:owner,scenario_chunk:owner+':TEST'}]:[{id:'module_leaf',test_tdd_root:owner,scenario_chunk:owner+':TEST'}])};}
 function unitBinding(owner,testRoot,run){return {test_chunk:owner+':TEST',kind:'unit',subjects:[owner],test_tdd_roots:[testRoot],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:testRoot,scenario_chunk:null}]};}
 let round=1;
@@ -385,10 +389,10 @@ function draft(context,actualGraph){
     put(r,fsd(r,isRoot?'根模块':'问候子模块'),null,'root');
     if(isRoot){put(root+':engine',fsd(root+':engine','问候边界','export function greet(name: string): string;\nname必填字符串，无默认；返回约定问候；非法输入USAGE_ERROR，关闭状态PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE，失败后报告真实原因并停止本次调用。'),root,'responsibility');
       addEdge(prd,root,'derives');addEdge(prd+':greeting',root+':engine','derives');addEdge(prd+':obsolete',root+':engine','derives');
-    }else{put(leaf+':greeting',fsd(leaf+':greeting','可复用问候','export function greet(name: string): string;\nname必填字符串，无默认；返回约定问候；非法输入USAGE_ERROR，状态关闭PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE。'),leaf,'responsibility');
+    }else{put(leaf+':greeting',greetingFsd(round===1?'Hello, Ada!':'Welcome, Ada!'),leaf,'responsibility');
       put(leaf+':obsolete',fsd(leaf+':obsolete','兼容问候','export function oldGreeting(name: string): string;\nname必填字符串，无默认；返回旧问候；非法输入USAGE_ERROR，状态关闭PHASE_NOT_OPEN，来源不可用SOURCE_UNAVAILABLE。'),leaf,'responsibility');
       addEdge(root+':engine',leaf,'decomposes');}
-    put(r+':TEST',fsd(r+':TEST','完整模块TEST'),r,'test');
+    put(r+':TEST',isRoot?fsd(r+':TEST','完整模块TEST'):leafTestFsd(round===1?'Hello, Ada!':'Welcome, Ada!'),r,'test');
   }else{
     const owner=c.scope.root_id;
     put(owner,tdd(owner,'唯一制品设计',targets[owner]),null,'root');put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',targets[owner]),owner,'test');
@@ -408,7 +412,8 @@ function draft(context,actualGraph){
   for(const item of c.required_decisions){
     const desired=wantedMap.get(item.id);
     if(desired!==undefined&&currentContent(item.id).trimEnd()!==desired.content.trimEnd()){
-      decisions.push({id:item.id,action:'modify',reason:'Update the actual text and retain its accepted identity',before_hash:item.before_hash,content:desired.content});
+      decisions.push({id:item.id,action:'modify',reason:'Update the actual text and retain its accepted identity',
+        ...(c.scope.layer==='prd'&&round===2?{}:{before_hash:item.before_hash}),content:desired.content});
     }
   }
   let after=null;for(const item of wanted){if(!has(item.id))decisions.push({id:item.id,action:'add',reason:'确属缺少的新规划块',content:item.content,placement:{file:f,after_chunk:after}});after=item.id;}
@@ -444,18 +449,79 @@ function artifactFor(delivery){
   return lines.join('\n')+'\n';
 }
 function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
+const cliDiscussions=new Map(), nodeDiscussions=new Map();
+function observeCliDiscussion(args,id){
+  const result=cliEvolution(args,{protocol:'spec-evolution/1',kind:'analyze'});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.data.mode,'discussion-context');
+  assert.equal(result.data.evolution.scope.root_id,id);
+  cliDiscussions.set(id,result.data.evolution);
+}
+async function currentDesign(layer){
+  const api=createCoreApi(), {active_version:version}=unwrap(await api.session.get());
+  const inspection=unwrap(await api.version.inspect({version}));
+  assert.equal(inspection.version,version);
+  const graph=graphFacts(unwrap(await api.graph.export({version})));
+  const pendingFor=id=>{
+    const matches=inspection.evolution.pending.filter(item=>item.layer===layer&&item.root_id===id);
+    assert.equal(matches.length,1,'Public '+layer+' pending identifies the current file for '+id);
+    const [item]=matches;
+    assert.equal(item.file,fileOf(id));
+    assert.equal(graph.facts.get(item.root_id).file,item.file);
+    assert.ok(item.causes.length>0&&item.reason.length>0);
+    return item;
+  };
+  return {...graph,pendingFor};
+}
 const host={
-  async propose(context){assert.ok(context.context_token);assert.ok(context.evolution);const result=host.readGraph===undefined?await createCoreApi().graph.export({version:context.version,includePendingOrigins:true}):await host.readGraph(context.version);assert.equal(result.ok,true,JSON.stringify(result));return draft(context,result.data);},
-  async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
+  async propose(context){
+    assert.ok(context.context_token);assert.ok(context.evolution);
+    const {root_id:id}=context.evolution.scope;
+    if(round===2&&context.evolution.scope.layer!=='prd'&&!nodeDiscussions.has(id)){
+      nodeDiscussions.set(id,context.evolution);
+      if(id===leaf)observeCliDiscussion(['fsd','decompose',context.parent,id,'--file',context.evolution.scope.file],id);
+    }
+    const result=host.readGraph===undefined?await createCoreApi().graph.export({version:context.version,includePendingOrigins:true}):await host.readGraph(context.version);
+    assert.equal(result.ok,true,JSON.stringify(result));
+    return draft(context,result.data);
+  },
+  async modules(){
+    if(round===1)return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];
+    const {edges,facts,pendingFor}=await currentDesign('fsd');
+    const pending=pendingFor(root);
+    assert.deepEqual(edges.filter(edge=>edge.rel==='derives'&&edge.dst===pending.root_id),[{src:prd,dst:root,rel:'derives'}]);
+    const children=edges.filter(edge=>edge.rel==='decomposes'&&facts.get(edge.src).file===pending.file);
+    assert.deepEqual(children,[{src:root+':engine',dst:leaf,rel:'decomposes'}]);
+    observeCliDiscussion(['fsd','create',pending.root_id,'--file',pending.file],pending.root_id);
+    const [child]=children;
+    return [{id:pending.root_id,file:pending.file},{id:child.dst,parentSplit:child.src,childRootId:child.dst}];
+  },
   async tdds(){
-    return [{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},
+    const planned=[{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},
       {id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];
+    if(round===1)return planned;
+    const {edges,artifacts,pendingFor}=await currentDesign('tdd');
+    for(const task of planned.filter(item=>item.id===greet||item.id===leafTest)){
+      const pending=pendingFor(task.id);
+      const parents=edges.filter(edge=>edge.rel==='details'&&edge.dst===pending.root_id);
+      assert.deepEqual(parents,[{src:task.parent,dst:task.id,rel:'details'}]);
+      const [parent]=parents;
+      assert.deepEqual(artifacts.filter(item=>item.tdd_root===pending.root_id),[{tdd_root:task.id,target_file:targets[task.id]}]);
+      Object.assign(task,{id:pending.root_id,parent:parent.src,file:pending.file});
+      observeCliDiscussion(['tdd','create',pending.root_id,'--parent',parent.src,'--file',pending.file],pending.root_id);
+    }
+    return planned;
   },
   async review(context){return {protocol:'interface-review/1',mutationId:nextId(),requestFingerprint:context.request_fingerprint,reviewer:{kind:'model',identity:'actual-docs-consumer'},items:context.targets.map(target=>{const source=context.sources.find(item=>item.chunk_id===target.target_chunk);assert.ok(source);const api=/export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];assert.ok(api);const line=source.content.split('\n').findIndex(value=>value.includes('export function'))+1;assert.ok(line>0);const anchor={sourceId:source.source_id,startLine:line,endLine:line};return {targetChunk:target.target_chunk,sourceFingerprint:target.source_fingerprint,checks:target.criteria.map(criterion=>({criterion,verdict:'supported',rationale:'实际表格定义必填字符串、结果及稳定失败，宿主逐项核对消费。',anchors:[anchor]})),scenarios:target.required_scenario_kinds.map((kind,index)=>({id:kind+'_'+index,kind,api,inputJson:JSON.stringify(kind==='invalid_input'?42:kind==='state_boundary'?'closed':kind==='failure_recovery'?'unavailable':'Ada'),expectedResultJson:JSON.stringify(kind==='success'||kind==='compatibility'?(round===1?'Hello, Ada!':'Welcome, Ada!'):{settled:'rejected',error:{code:kind==='invalid_input'?'USAGE_ERROR':kind==='state_boundary'?'PHASE_NOT_OPEN':'SOURCE_UNAVAILABLE'}}),continuation:'await真实结果；失败报告真实原因并停止本次调用。',basis:[anchor]}))};})};},
   async generate(delivery){assert.equal(Buffer.byteLength(delivery.content),delivery.bytes);assert.equal(createHash('sha256').update(delivery.content).digest('hex'),delivery.sha256);assert.ok(delivery.content.includes(delivery.tdd_root));assert.ok(delivery.content.includes('[PRD]-product'));fs.mkdirSync(path.dirname(delivery.target_file),{recursive:true});fs.writeFileSync(delivery.target_file,artifactFor(delivery));delivered.push({version:delivery.version,root:delivery.tdd_root,token:delivery.generation_token,target:delivery.target_file});},
   async removeTarget(delivery){assert.fail('Ordinary iteration unexpectedly delivered a deletion for '+delivery.target_file);},
   async acceptance(required,version){
-    const runs=required.required_runs.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
+    const order=['quality_leaf','quality_root','unit_greeting','unit_obsolete','module_leaf','module_root','module_root_independent'];
+    assert.deepEqual(required.required_runs.map(run=>run.id).sort(),[...order].sort());
+    const runs=order.map(id=>{
+      const run=required.required_runs.find(item=>item.id===id);
+      return {id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000};
+    });
     const input={command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}};
     if(round===1){
       const api=createCoreApi();
@@ -509,6 +575,8 @@ function failedRound(layered){
   for(const id of retryStarts.slice(1)){
     const root=evidence.get(id);
     assert.deepEqual([root.status,root.started_at,root.finished_at,root.exit_code],['not_run',null,null,null]);
+    assert.match(root.reason,/prerequisite/i);
+    assert.equal(root.signal,null);
   }
   for(const id of initialStarts.filter(id=>id!=='module_leaf')){
     const item=evidence.get(id);
@@ -570,6 +638,8 @@ async function verifyCurrentConfirmations(api,version,first,offset){
   assert.deepEqual([first.version,first.passed],[version,true]);
   assert.match(first.code_result,/^[0-9a-f]{40,64}$/u);
   const firstEvidence=passedRound(first.acceptance);
+  assert.deepEqual(first.acceptance.layered.evidence.map(item=>item.run_id),
+    first.acceptance.layered.plan.runs.map(run=>run.id),'Final confirmation returns the configured plan order');
   if(round===1){
     checkStarts(offset,testRuns);
     checkNewRound(standaloneEvidence,firstEvidence);
@@ -585,6 +655,8 @@ async function verifyCurrentConfirmations(api,version,first,offset){
     const second=cliResult(0,['version','confirm',version]);
     assert.equal(second.ok,true,JSON.stringify(second));
     finalEvidence=passedRound(second.data.acceptance);
+    assert.deepEqual(second.data.acceptance.layered.evidence.map(item=>item.run_id),
+      second.data.acceptance.layered.plan.runs.map(run=>run.id),'CLI confirmation preserves the same plan order');
     checkNewRound(firstEvidence,finalEvidence);
     checkStarts(afterRetry,testRuns);
     const current=unwrap(await api.version.inspect({version}));
@@ -634,6 +706,48 @@ function currentPrd(discussion,request,expected){
   }
   assert.equal(source.hash,createHash('sha256').update(source.content).digest('hex'));
   return source.content;
+}
+function checkConfirmedSources(first,second){
+  const sha256=/^[a-f0-9]{64}$/;
+  for(const [layer,name] of [['prd','prdConfirmation'],['fsd','fsdConfirmation'],['tdd','tddConfirmation']]){
+    assert.deepEqual([second[name].version,second[name].phase],['v0.2',layer+'-confirm']);
+    const batches=second[name].confirmed_batches;
+    assert.ok(Array.isArray(batches)&&batches.length>0&&batches.every(id=>typeof id==='string'&&id.length>0));
+    assert.equal(new Set(batches).size,batches.length);
+    assert.ok(batches.every(id=>!first[name].confirmed_batches.includes(id)));
+  }
+  const required=prd+':greeting';
+  const oldPrd=requirement(required,'可验证问候'),newPrd=requirement(required,'保留原身份的问候改进');
+  const checks=[
+    [root,'fsd',second.prdConfirmation,required,root+':engine',oldPrd,newPrd],
+    [leaf,'fsd',second.prdConfirmation,required,leaf,oldPrd,newPrd],
+    [greet,'tdd',second.fsdConfirmation,leaf+':greeting',greet,greetingFsd('Hello, Ada!'),greetingFsd('Welcome, Ada!')],
+    [leafTest,'tdd',second.fsdConfirmation,leaf+':TEST',leafTest,leafTestFsd('Hello, Ada!'),leafTestFsd('Welcome, Ada!')],
+  ];
+  for(const [id,layer,confirmation,sourceId,targetId,before,after] of checks){
+    const node=nodeDiscussions.get(id);
+    assert.deepEqual(node.scope,{root_id:id,file:fileOf(id),layer});
+    assert.equal(node.original_request,'修改既有问候并保留未改的兼容需求');
+    const matching=node.upstream_changes.filter(change=>change.source_id===sourceId&&
+      confirmation.confirmed_batches.includes(change.batch_id));
+    assert.equal(matching.length,1,'One entry for the confirmed change of '+sourceId+' in '+node.scope.file);
+    const [change]=matching;
+    assert.deepEqual(Object.keys(change).sort(),['after','batch_id','before','reasons','revision','source_id','source_revision','target_ids']);
+    assert.match(change.source_revision,sha256);
+    assert.match(change.revision,sha256);
+    assert.notEqual(change.source_revision,change.revision);
+    assert.equal(change.before.trimEnd(),before.trimEnd(),'Complete upstream text before confirmation');
+    assert.equal(change.after.trimEnd(),after.trimEnd(),'Complete upstream text after confirmation');
+    assert.ok(change.target_ids.includes(targetId));
+    assert.equal(new Set(change.target_ids).size,change.target_ids.length);
+    assert.ok(change.reasons.length>0&&change.reasons.every(reason=>typeof reason==='string'&&reason.length>0));
+    assert.equal(new Set(change.reasons).size,change.reasons.length);
+    if(cliDiscussions.has(id)){
+      const cli=cliDiscussions.get(id);
+      assert.deepEqual(cli.scope,node.scope);
+      assert.deepEqual(cli.upstream_changes,node.upstream_changes,'CLI and Node read the same confirmed sources of '+id);
+    }
+  }
 }
 async function exerciseSparseDocuments(api){
   const version='v0.3',request='请让默认问候更亲切，保持现有兼容性。\n另需安静模式只显示错误，并能稳定导出问候记录。';
@@ -965,6 +1079,7 @@ async function verifyOrdinaryReuse(version){
 }
 round=2;
 const second=await evolve(host,'v0.2','修改既有问候并保留未改的兼容需求');
+checkConfirmedSources(first,second);
 assert.equal(second.confirmed.passed,true);
 assert.ok(calls.includes('empty:'+fileOf(root)));
 assert.deepEqual(fs.readFileSync('src/obsolete.mjs'),oldBytes);
@@ -1212,7 +1327,61 @@ function ordinaryDocumentationDecisions(file: typeof DOCS[number]): void {
   for (const action of ["add", "modify"]) expect(field(action, "content")?.getText(tree)).toMatch(/^content:\s*string/u);
 }
 
+function documentedMethodRows(file: typeof DOCS[number], method: string): string[][] {
+  const lines = document(file).split("\n");
+  const heading = "### `" + method + "`";
+  const start = lines.indexOf(heading);
+  expect(start, file + " has a dedicated entry for " + method).toBeGreaterThanOrEqual(0);
+  const end = lines.findIndex((line, index) => index > start && /^#{2,3} /u.test(line));
+  return trackedDocumentationTables(lines.slice(start + 1, end < 0 ? undefined : end).join("\n")).flat();
+}
+
+function documentedMethodRow(file: typeof DOCS[number], method: string, label: string): string {
+  const rows = documentedMethodRows(file, method).filter((row) => trackedDocumentationField(row[0] ?? "") === label);
+  expect(rows, method + " documents " + label + " in its own table").toHaveLength(1);
+  return rows[0]!.slice(1).join(" ").replaceAll("`", "");
+}
+
+function checkDocumentedLayerConfirmations(file: typeof DOCS[number], node: boolean): void {
+  for (const layer of ["prd", "fsd", "tdd"]) {
+    const method = node ? "core." + layer + ".confirm" : layer + " confirm";
+    const result = documentedMethodRow(file, method, node ? "返回分支" : "成功data");
+    expect(result).toMatch(/confirmed_batches\?:\s*string\[\]/u);
+    expect(result).toMatch(/普通[^。]*确认[^。]*confirmed_batches|confirmed_batches[^。]*普通[^。]*确认/u);
+    expect(result).toMatch(/按生效顺序[^。]*(?:批次 ID|变更批次)/u);
+    expect(result).toMatch(/(?:无|没有)[^。]*\[\]/u);
+    expect(result).toMatch(/兼容[^。]*可(?:以)?省略/u);
+    if (layer === "fsd") expect(result).toMatch(node ? /reviewContext=true[^；。]*confirmed_batches/u : /--review-context[^。]*无批次字段/u);
+  }
+}
+
 describe("unit_api_docs", () => {
+  it("documents confirmed design batches, their complete downstream source and final confirmation scheduling in each method table", () => {
+    const file = DOCS[0];
+    checkDocumentedLayerConfirmations(file, true);
+    const sources = [
+      ["core.fsd.create", /根模块[^。]*已确认 PRD/u],
+      ["core.fsd.decompose", /子模块[^。]*上层来源/u],
+      ["core.tdd.create", /当前文件设计[^。]*已确认 FSD/u],
+    ] as const;
+    for (const [method, selection] of sources) {
+      const row = documentedMethodRow(file, method, "evolution.upstream_changes");
+      for (const requirement of [selection, /普通 analyze[^。]*\[\]/u, /历史兼容[^。]*迁移[^。]*originId[^。]*可省略/u,
+        /batch_id\s*:\s*string[^。]*(?:上层确认|confirmed_batches|变更批次)/u,
+        /source_id\s*:\s*string[^。]*稳定[^。]*chunk\s*ID/u,
+        /source_revision:string[^。]*revision:string[^。]*前、后修订/u,
+        /target_ids:string\[\][^。]*当前文件[^。]*reasons:string\[\][^。]*去重[^。]*原因/u,
+        /before、after[^。]*string \| null[^。]*完整[^。]*chunk 正文[^。]*null/u,
+        /多条路径[^。]*合并原因[^。]*不同确认[^。]*分别保留/u]) expect(row, method).toMatch(requirement);
+    }
+    const schedule = documentedMethodRow(file, "core.version.confirm", "TEST 调度");
+    expect(schedule).toMatch(/物理 CPU 核心总数[^。]*同时运行[^。]*上限/u);
+    expect(schedule).toMatch(/after[^。]*前置[^。]*通过/u);
+    expect(schedule).toMatch(/失败或超时[^。]*阻断依赖分支[^。]*not_run[^。]*reason[^。]*其他就绪分支继续/u);
+    const result = documentedMethodRow(file, "core.version.confirm", "acceptance");
+    expect(result).toMatch(/layered\.evidence[^。]*计划顺序[^。]*run_id/u);
+    expect(result).toMatch(/同轮补验[^。]*evidence_id[^。]*started_at[^。]*finished_at[^。]*新证据/u);
+  });
   it("describes exact public unions, capability checks and complete requirement sources", () => {
     const text = document(DOCS[0]);
     expect([...text.matchAll(/^### `core\./gm)]).toHaveLength(47);
@@ -1244,6 +1413,45 @@ describe("unit_api_docs", () => {
 });
 
 describe("unit_cli_docs", () => {
+  it("documents the CLI carriers and exact confirmed source fields where consumers use them", () => {
+    const file = DOCS[1];
+    checkDocumentedLayerConfirmations(file, false);
+    for (const [method, selection] of [["fsd create", /已确认 PRD[^。]*图关系/u],
+      ["fsd decompose", /父职责[^。]*模块树[^。]*已确认 PRD/u],
+      ["tdd create", /已确认 FSD[^。]*模块 TEST/u]] as const) {
+      const row = documentedMethodRow(file, method, "普通 analyze 的上游来源");
+      expect(row, method).toMatch(/data\.evolution\.upstream_changes 必有/u);
+      expect(row, method).toMatch(selection);
+      expect(row, method).toMatch(/无相关[^。]*\[\]/u);
+      if (method !== "fsd create") expect(row).toContain("[fsd create](#fsd-create)");
+      const rows = documentedMethodRows(file, method);
+      expect(rows.some(([label]) => label?.includes("--evolution-file")), method).toBe(true);
+      expect(rows.some(([label]) => label?.includes("--context-token")), method).toBe(true);
+    }
+    const fields = [
+      ["batch_id / source_id", [/均为\s+string/u, /batch_id[^。]*(?:确认|变更批次)/u,
+        /confirmed_batches/u, /source_id[^。]*稳定[^。]*ID/u]],
+      ["source_revision / revision", [/均为 string[^。]*前后的来源修订/u]],
+      ["target_ids / reasons", [/均为 string\[\][^。]*。[^。]*当前文件[^。]*责任 ID[^。]*去重[^。]*原因/u]],
+      ["before / after", [/string \| null[^。]*完整源 chunk 正文[^。]*。[^。]*before 为 null/u]],
+    ] as const;
+    for (const [field, semantics] of fields) {
+      const row = documentedMethodRow(file, "fsd create", field);
+      for (const pattern of semantics) expect(row, field).toMatch(pattern);
+    }
+    const batchExample = fences(document(file)).find((fence) =>
+      fence.language === "powershell" && fence.text.includes(".evolution.upstream_changes") && fence.text.includes(".confirmed_batches"));
+    expect(batchExample, "the executable CLI example consumes the returned batch IDs").toBeDefined();
+    expect(batchExample!.text.match(/\$_\.batch_id\s+-cin\s+\$\w+\.confirmed_batches/gu)).toHaveLength(2);
+    const scope = documentedMethodRow(file, "fsd create", "普通 analyze 的上游来源");
+    expect(scope).toMatch(/多条路径[^。]*去重[^。]*。[^。]*不同确认[^。]*保留/u);
+    expect(scope).toMatch(/历史兼容[^。]*迁移原来源[^。]*允许省略/u);
+    const schedule = documentedMethodRow(file, "version confirm", "最终确认调度");
+    expect(schedule).toMatch(/物理 CPU 核心总数[^。]*限制同时运行/u);
+    expect(schedule).toMatch(/前置[^。]*after[^。]*有效通过/u);
+    expect(schedule).toMatch(/失败或超时[^。]*阻断[^。]*not_run[^。]*其他就绪分支继续/u);
+    expect(documentedMethodRow(file, "version confirm", "逐项结果")).toMatch(/run_id[^。]*layered\.evidence[^。]*计划顺序/u);
+  });
   it("describes actual CLI-only JSON carriers, review, delete, effect and summary boundaries", () => {
     const text = document(DOCS[1]);
     for (const term of ["--evolution-file", "--migration-file", "--review-file", "--review-context", "--plan-file", "--rollback-file", "--include-review-context", "--artifact-action delete", "expected-fingerprint", "stdout", "stderr", "baseline-summary"]) expect(text).toContain(term);

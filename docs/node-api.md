@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.45 规格对应的公开 Node 接口。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.46 规格对应的公开 Node 接口。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -470,6 +470,7 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | 参数与默认 | `version:string` 必填，格式 `vMAJOR.MINOR`；无默认，不接受其他字段。 |
 | 返回分支 | 成功为 `VersionConfirmResult`；`passed:true` 表示本次最终门禁通过，验收结果仍保留实际 ran/passed/exitCode 与 layered。 |
 | 前置与副作用 | 当前版本已到 `tdd-confirm`，规格、图、来源、接口审阅和逐文件生成、复用或既有退役义务均须核验。首次进入最终验收及每个新轮次按依赖执行全部必需 run，覆盖单元、叶模块、父模块和根模块。同版本最终确认失败后，产品与测试代码未变且证据仍适用时在本轮补验；产品或测试代码改变，或成功后主动再确认，从全计划开启新轮。本轮完整通过后保存有效确认并按原规则绑定 `code_result`。 |
+| TEST 调度 | 启动 TEST 前读取执行机器的物理 CPU 核心总数，以该值为同时运行的 TEST 数量上限。每项须等显式 `after` 和图推导的全部前置在本轮真实通过。任一项结束，空闲位置立即启动已就绪项。失败或超时只阻断依赖分支，受阻项记录 `status:"not_run"`、`reason`，`started_at`、`finished_at` 和 `exit_code` 为 `null`；其他就绪分支继续执行。无法取得有效物理核心数时返回 `READ_FAILED`。 |
 | 错误 | `CONFIRMATION_REQUIRED`、`IMPACT_UNRESOLVED`、`INVARIANT_VIOLATION`、`SPEC_CONTENT_MISMATCH`、`GENERATION_RECEIPTS_FAILED`、`ACCEPTANCE_FAILED`、`MIGRATION_INCOMPLETE`、实际来源/配置/Git/存储错误；进入最终验收后，本次失败、缺项、跳过、未启动或过期结果阻止有效确认，先前的成功确认也不能继续授权合入。 |
 | Node 用法 | `const confirmed = await core.version.confirm({version:"v0.2"});`，先检查 ok 再读 data。 |
 | CLI 调用 | `ait version confirm <version>`。 |
@@ -479,12 +480,12 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | version / passed | `string / true` | 实际确认版本与核验结论。 |
 | plan_fingerprint / planned_operations | `string / number` | 普通确认内容指纹及限定制品数量；由 core 记录，宿主不构造通用执行计划。 |
 | conflict_policy | `string` | 该确认实际采用的策略，不是自由输入。 |
-| acceptance | `AcceptanceResult` | 本轮逐项真实结果。成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`，每个必需 run 均有本轮真实有效的通过证据。同轮补验保留已通过项的 `run_id`、`evidence_id`、`started_at`、`finished_at`，新执行项取得新证据。独立 `acceptance.run()` 的结果属于其自己的轮次。 |
+| acceptance | `AcceptanceResult` | `layered.evidence` 按计划顺序列出本轮证据，以 `run_id` 对应计划中的 run。各项保留实际的退出码、信号、状态和时间。`ran` 表示本次调用实际启动过 TEST，`exitCode` 取计划顺序中的首个非零进程码；没有非零进程码时取最后一个实际启动项的退出码，未启动则为 `null`。成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`，每个必需 run 均有本轮真实有效的通过证据。同轮补验保留已通过项的 `run_id`、`evidence_id`、`started_at`、`finished_at`，新执行项取得新证据。独立 `acceptance.run()` 的结果属于其自己的轮次。 |
 | generation_receipts | `GenerationVerification` | 同一确认核验的逐制品发现及策略。 |
 | warnings | `GovernanceFinding[]` | 未阻断发现，不等于测试通过。 |
 | code_result | `string \| null` | 实际宿主提交；无适用宿主仓才可为 null。 |
 
-收到已知失败后，通过 `version.inspect({version})` 的 `acceptance` 状态和 `generation.status({version})` 定位原因，再调用相同的 `version.confirm({version})`。例如 `unit` 已通过、`module` 超时、依赖 `module` 的 `root` 是 `not_run`。若只调整 `module` 的超时且其它通过证据仍有效，重试时保留 `unit` 的原执行身份和起止时间，补验 `module`，其通过后再运行 `root`。本轮成功后调用 `version.merge({version})` 可使用这次确认。若在合入前主动再次调用 `version.confirm({version})`，则开启新轮，重新执行全部必需 run。
+收到已知失败后，通过 `version.inspect({version})` 的 `acceptance` 状态和 `generation.status({version})` 定位原因，再调用相同的 `version.confirm({version})`。例如在已有图前置的基础上，两个就绪的模块 run `module-a`、`module-b` 在物理核容量足够时可同时启动，根 run 的 `after` 等待两者。若 `module-a` 超时，`module-b` 仍可通过，`root` 登记为 `not_run`。若只调高 `module-a` 的超时且其它通过证据仍有效，同轮重试保留 `module-b` 的原执行身份和起止时间，补验 `module-a`，随后在所有前置通过时运行 `root`。本轮成功后调用 `version.merge({version})` 可使用这次确认。若在合入前主动再次调用 `version.confirm({version})`，则开启新轮，重新执行全部必需 run。
 
 遇到 `TRANSPORT_RESULT_UNKNOWN`，先等待已启动工作结束并核对公开状态。legacy-v019 确定非零退出的 `ACCEPTANCE_FAILED` 见“失败与副作用”。迁移版本的 `baseline_fingerprint` 始终标识原基线。
 
@@ -787,7 +788,7 @@ export async function applyPrdRevision(
 | --- | --- |
 | 调用签名 | `core.prd.confirm():R<LayerConfirmResult>`。 |
 | 参数与默认 | 无参数，无业务字段。 |
-| 返回分支 | `version:string;confirmed:string[];phase:VersionPhase`，无额外内容点。 |
+| 返回分支 | `version:string;confirmed:string[];phase:VersionPhase`。普通确认的 `confirmed_batches?:string[]` 按生效顺序返回本次确认实际纳入的变更批次 ID；没有批次在本次生效时为 `[]`。兼容结果可以省略此字段。 |
 | 前置与副作用 | prd-creating 且完整 PRD 决定闭合，冻结 PRD 为 prd-confirm；保留真实下层待办。写设计状态与变更，不运行测试或提交 Git。 |
 | 错误 | `PRD_LAYER_NOT_OPEN`、`PHASE_NOT_OPEN`、`IMPACT_UNRESOLVED`、`CONTENT_INVALID` 或来源/关系错误；失败不开放 FSD。 |
 | Node 用法 | `const locked=await core.prd.confirm();`。 |
@@ -843,6 +844,7 @@ export async function applyPrdRevision(
 | 成功结果完整分支 | 字段、类型与语义 |
 | --- | --- |
 | discussion-context | `mode:"discussion-context";version:string;layer:DocLayer;id:string;parent:string\|null;background:string;context_token:string;evolution?:EvolutionContext`。完整 background 与 evolution 供模型全文读取；新格式 analyze 必有 evolution，讨论不推进阶段。 |
+| `evolution.upstream_changes` | 普通 `analyze` 返回影响当前根模块文件的已确认 PRD 来源，无相关变化时为 `[]`。历史兼容、显式迁移及 `originId` 旧来源讨论可省略。每项的 `batch_id:string` 是该来源在本次上层确认中最后生效的变更批次 ID，可与该次确认返回的 `confirmed_batches` 对照。`source_id:string` 为稳定的上层 chunk ID。`source_revision:string`、`revision:string` 分别标识这条来源的前、后修订，外层 `evolution.source_revision` 绑定本次讨论。`target_ids:string[]` 列当前文件被影响的责任 ID，`reasons:string[]` 列去重后的传播原因。`before`、`after` 各为 `string \| null`，分别给完整的前、后 chunk 正文，缺少对应态时为 `null`，例如新增块的 `before`。同一块在一次确认前多次提交时，仍给首次变更前的正文和最终生效后的正文。同一来源沿多条路径到达当前文件时合并原因，不同确认分别保留。 |
 | written | `mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied`。新格式 apply 必有 evolution，包含 revision/decisions/pending/staged_deletions、可选 migration/pending_origins。`decisions` 列出本次实际正文增改，`chunks` 列出实际触及的块。只新增一条合法边时 `decisions` 为 `[]`，`chunks` 包含两个端点。正文和图均无差异时两者均为 `[]`。当前普通 `staged_deletions` 为空；written 不含 version，不等于已确认/生成/验收。 |
 
 | 本方法演进字段与默认 | 规约 |
@@ -889,7 +891,7 @@ export async function addReviewedFsdEdge(
 | --- | --- |
 | 调用签名 | `core.fsd.confirm(input: { reviewContext: true; review?: never }): R<InterfaceReviewContext>`<br>`core.fsd.confirm(input?: { reviewContext?: false; review?: InterfaceReviewSubmission }): R<LayerConfirmResult>` |
 | 参数与默认 | `reviewContext?:boolean=false`；true 与 review 互斥。`review?:InterfaceReviewSubmission` 可省略，但必需审阅记录缺失/失效时不得省略以绕过。未知字段拒绝。 |
-| 返回分支 | reviewContext=true 直接返回完整 protocol/version/rule_version/request_fingerprint/targets/sources，不含 confirmed/phase，不冻结或写审阅；实际确认返回 version/confirmed/phase 及 `interface_review?:InterfaceReviewStatus`，新格式须 state=valid。 |
+| 返回分支 | reviewContext=true 直接返回完整 protocol/version/rule_version/request_fingerprint/targets/sources，只读预览，不含 `confirmed`、`phase`、`confirmed_batches`，不冻结或写审阅；实际确认返回 `version`、`confirmed`、`phase` 及 `interface_review?:InterfaceReviewStatus`，新格式须 `state=valid`。普通确认的 `confirmed_batches?:string[]` 按生效顺序返回本次确认实际纳入的变更批次 ID；没有批次在本次生效时为 `[]`。兼容结果可以省略此字段。 |
 | 前置与副作用 | fsd-creating 且全部受影响递归模块已处置；先取得完整审阅依据，宿主逐 target 按12项判据给真实定位和完整调用示例。提交审阅与冻结 FSD 同次保存，成功 phase=fsd-confirm；不运行测试、不提交 Git。 |
 | 错误 | `IMPACT_UNRESOLVED`、`INTERFACE_REVIEW_REQUIRED`、`INTERFACE_REVIEW_INVALID`、`INTERFACE_REVIEW_STALE`、`INTERFACE_REVIEW_BLOCKED`、阶段/来源/图错误；失败不保存有效确认或伪造通过。 |
 | Node 用法 | `const context=await core.fsd.confirm({reviewContext:true});`；完整审阅后提交 `await core.fsd.confirm({review});`，review 来自该成功 context。 |
@@ -969,6 +971,7 @@ export async function addReviewedFsdEdge(
 | 完整扩展结果 | 语义 |
 | --- | --- |
 | discussion-context | `DiscussionResult`：mode/version/layer/id/parent/background/context_token；新格式另有完整 `evolution:EvolutionContext`。 |
+| `evolution.upstream_changes` | 普通 `analyze` 返回此子模块文件承接的上层来源，无相关变化时为 `[]`。历史兼容、显式迁移及 `originId` 旧来源讨论可省略。每项的 `batch_id:string` 是该来源在本次上层确认中最后生效的变更批次 ID，可与该次确认返回的 `confirmed_batches` 对照。递归分解还可提供父模块尚未冻结的实际变更，此类来源的 `batch_id` 取父文件对该来源最后受理的变更批次 ID。`source_id:string` 为稳定的上层 chunk ID。`source_revision:string`、`revision:string` 分别标识这条来源的前、后修订，外层 `evolution.source_revision` 绑定本次讨论。`target_ids:string[]` 列当前文件被影响的责任 ID，`reasons:string[]` 列去重后的传播原因。`before`、`after` 各为 `string \| null`，分别给完整的前、后 chunk 正文，缺少对应态时为 `null`，例如新增块的 `before`。同一块在一次确认前多次提交时，仍给首次变更前的正文和最终生效后的正文。同一来源沿多条路径到达当前文件时合并原因，不同确认分别保留。 |
 | written | `DecomposeWrittenResult`：mode="written"、src/dst/rel="decomposes"/file/phase、可选 audit；新格式另有 `evolution:EvolutionApplied`，无 version/id/chunks 字段。 |
 
 | 本方法演进字段与默认 | 规约 |
@@ -1104,6 +1107,8 @@ export async function adoptTrackedUnownedFile(
 | 成功结果完整分支 | 字段、类型与语义 |
 | --- | --- |
 | discussion-context | `mode:"discussion-context";version:string;layer:DocLayer;id:string;parent:string\|null;background:string;context_token:string;evolution?:EvolutionContext`。完整 background 与 evolution 供模型全文读取；新格式 analyze 必有 evolution，讨论不推进阶段。 |
+| `evolution.upstream_changes` | 普通 `analyze` 返回影响当前文件设计的已确认 FSD 来源，无相关变化时为 `[]`。历史兼容、显式迁移及 `originId` 旧来源讨论可省略。每项的 `batch_id:string` 是该来源在本次上层确认中最后生效的变更批次 ID，可与该次确认返回的 `confirmed_batches` 对照。`source_id:string` 为稳定的上层 chunk ID。`source_revision:string`、`revision:string` 分别标识这条来源的前、后修订，外层 `evolution.source_revision` 绑定本次讨论。`target_ids:string[]` 列当前文件被影响的责任 ID，`reasons:string[]` 列去重后的传播原因。`before`、`after` 各为 `string \| null`，分别给完整的前、后 chunk 正文，缺少对应态时为 `null`，例如新增块的 `before`。同一块在一次确认前多次提交时，仍给首次变更前的正文和最终生效后的正文。同一来源沿多条路径到达当前文件时合并原因，不同确认分别保留。 |
+| 普通测试制品现状 | 对已在图中绑定唯一制品的普通测试 TDD，`background` 的“现行测试文件”段给出实际路径及工作区完整 UTF-8 正文，保留空文件。目标尚不存在时省略该段；不可读或无法按 UTF-8 解码时讨论失败并返回定位。新建未绑定的测试设计没有该段。该内容由图自动定位，`includeArtifactPaths` 仍仅用于本方法既有的迁移原制品接管分支。 |
 | written | `mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied`。新格式 apply 必有 evolution，包含 revision/decisions/pending/staged_deletions、可选 migration/pending_origins。`decisions` 列出本次实际正文增改，`chunks` 列出实际触及的块。只新增一条合法边时 `decisions` 为 `[]`，`chunks` 包含两个端点。正文和图均无差异时两者均为 `[]`。当前普通 `staged_deletions` 为空；written 不含 version，不等于已确认/生成/验收。 |
 
 | 本方法全部基础输入 | 类型、默认与组合 |
@@ -1156,7 +1161,7 @@ export async function resolveOriginal(
 | --- | --- |
 | 调用签名 | `core.tdd.confirm():R<LayerConfirmResult>`。 |
 | 参数与默认 | 无参数，无业务字段。 |
-| 返回分支 | `version:string;confirmed:string[];phase:VersionPhase`，成功 phase=tdd-confirm；不含任意内容点或测试通过承诺。 |
+| 返回分支 | `version:string;confirmed:string[];phase:VersionPhase`，成功时 `phase="tdd-confirm"`。普通确认的 `confirmed_batches?:string[]` 按生效顺序返回本次确认实际纳入的变更批次 ID；没有批次在本次生效时为 `[]`。兼容结果可以省略此字段。 |
 | 前置与副作用 | tdd-creating 且文件设计、来源决定、唯一属主、全部有效 FSD/TDD TEST 绑定闭合；先查看 inspect.evolution.pending/pending_origins，修改后自身 TEST 必须使用新 analyze 重新处置。保存设计确认；不运行测试或提交 Git。 |
 | 迁移与复用 | required 原来源需在对应 scope 完整 apply；reuse 核验不可变原字节、mode、唯一属主及已审阅设计，保存独立 reuse evidence；不产生 write Receipt，不接受自报 evidence_id。regenerate 可待实际生成，retire 可待明确删除；最终确认前所有必需文件和 TEST 必须完成。 |
 | 错误 | `TDD_LAYER_NOT_OPEN`、`PHASE_NOT_OPEN`、`IMPACT_UNRESOLVED`、`MIGRATION_INCOMPLETE`、`DUPLICATE_TARGET_FILE`、测试绑定/来源/审阅错误。 |
@@ -1299,16 +1304,16 @@ export async function deleteApprovedTarget(
 | 调用签名 | `core.acceptance.run():R<AcceptanceResult>`。 |
 | 参数与默认 | 无参数；使用已保存 command/plan，工作目录固定 client 项目根。 |
 | 返回分支 | `ran:boolean;passed:boolean;exitCode:number\|null;layered?:AcceptanceStatus`。legacy 未配置保留 `{ran:false,passed:true,exitCode:null}`，不能当已测试；新格式未配置/缺run/skip/失败不能 complete=true。 |
-| 前置与副作用 | 新格式须有活动版本、有效计划及实际实现与测试制品。独立验收的新轮覆盖整份计划。失败后，若产品和测试代码未变，同轮按依赖补验未通过及随后可运行的项。每个实际执行的 run 保存结构化结果。TEST 命令可能改文件，普通 TEST 执行无需 Git。 |
+| 前置与副作用 | 新格式须有活动版本、有效计划及实际实现与测试制品。独立验收的新轮覆盖整份计划，按依赖顺序逐项执行。失败后，若产品和测试代码未变，同轮按依赖补验未通过及随后可运行的项。每个实际执行的 run 保存结构化结果。TEST 命令可能改文件，普通 TEST 执行无需 Git。 |
 | 错误 | 新格式无活动版本报 `NO_ACTIVE_VERSION`，有活动版本但无计划报 `ACCEPTANCE_PLAN_REQUIRED`；另有 `ACCEPTANCE_PLAN_STALE`、`ACCEPTANCE_PLAN_INVALID`、`CONFIG_UNREADABLE` 及启动/存储错误；进程非零/超时通常为成功信封中的 failed 证据。 |
 | Node 用法 | `const tested=await core.acceptance.run();`；成功后还须检查 data.ran/data.passed/data.layered.complete。 |
 | CLI 调用 | `ait acceptance run`。 |
 
 | 结果判定 | 规约 |
 | --- | --- |
-| 逐项证据 | `TestEvidence` 包含 `evidence_id`、`plan_id`、`test_chunk`、`run_id`、状态、指纹、退出码、信号、原因、起止时间及 `log_ref:string\|null`。同轮补验保留仍有效的通过项及其原 `evidence_id`、`started_at`、`finished_at`，新执行项有各自的新证据。新证据的 `log_ref` 为 `null`。标准输出和标准错误仅供当次观察。历史证据保留原日志引用，读取记录无需访问旧机器的日志。 |
+| 逐项证据 | `TestEvidence` 包含 `evidence_id`、`plan_id`、`test_chunk`、`run_id`、状态、指纹、退出码、信号、原因、起止时间及 `log_ref:string\|null`。同轮补验保留仍有效的通过项及其原 `run_id`、`evidence_id`、`started_at`、`finished_at`，新执行项有各自的新证据。新证据的 `log_ref` 为 `null`。标准输出和标准错误仅供当次观察。历史证据保留原日志引用，读取记录无需访问旧机器的日志。 |
 | 不完整 | 前置失败使后继 not_run 并说明原因；来源/制品变化使证据 stale；skipped/not_run/stale 都不通过。 |
-| 总体 | `ran` 表示有实际启动的 TEST。`passed` 只有本轮全部必需 run 有真实有效通过时为 `true`。`exitCode` 按计划稳定顺序取首个失败进程码，只有证据不全而无失败进程码时为 `null`，全部通过时为 `0`。 |
+| 总体 | `ran` 表示本次调用实际启动过 TEST。`passed` 只有本轮全部必需 run 有真实有效通过时为 `true`。`exitCode` 按计划稳定顺序取首个非零进程码；无非零进程码则取实际启动的最后一项退出码，未启动则为 `null`。 |
 | 后续 | 本轮全部通过时为 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`。成功后再主动调用 `acceptance.run()` 或产品/测试代码改变，开启覆盖全计划的新轮。最终确认有独立轮次，在 `version.confirm` 中按该入口的规则执行。响应丢失先等待已启动工作并用 `show` 或 `inspect` 查证据。 |
 
 ### `core.generation.registerReceipt`
@@ -2683,6 +2688,16 @@ export interface EvolutionContext {
   protocol: Profile;
   original_request: string;
   source_revision: string;
+  upstream_changes?: {
+    batch_id: string;
+    source_id: string;
+    source_revision: string;
+    revision: string;
+    target_ids: string[];
+    reasons: string[];
+    before: string | null;
+    after: string | null;
+  }[];
   scope: { root_id: string; file: string; layer: DocLayer };
   required_decisions: { id: string; before_hash: string }[];
   sources: SourceItem[];
@@ -2883,7 +2898,7 @@ export interface RollbackResult {
 }
 
 export interface VersionRevertResult {version:string;reverted:true;mode:"unmerged"|"merged";docs_anchor:string|null;host_anchor:string|null;removed_versions:string[];rollback?:RollbackResult;}
-export interface LayerConfirmResult {version:string;confirmed:string[];phase:VersionPhase;interface_review?:InterfaceReviewStatus;}
+export interface LayerConfirmResult {version:string;confirmed:string[];phase:VersionPhase;confirmed_batches?:string[];interface_review?:InterfaceReviewStatus;}
 export interface LayerRevertResult {version:string;reverted:string[];phase:VersionPhase;rollback?:RollbackResult;}
 export interface DiscussionResult {mode:"discussion-context";version:string;layer:DocLayer;id:string;parent:string|null;background:string;context_token:string;evolution?:EvolutionContext;}
 export interface DocumentWrittenResult {mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied;}
@@ -3115,6 +3130,7 @@ export interface CoreApi {
 | InterfaceBinding / DependencyUse | 明确公共 symbol 定义/实现与依赖的消费者/提供者边界；正文依赖不能代替图。只允许同父模块间 depends_on，跨子模块提升到共同父的边界。 |
 | TestBinding | test_chunk 为实际 TEST；test_tdd_roots 和 runs[].test_tdd_root 均为完整 TDD 根 ID，不能传文件路径。kind/subjects/child_tests/unit_targets/runs 显式给出；run ID 固定且全量保留各场景。实际覆盖、分层前置与 required_runs 由 core 校验。 |
 | SourceItem | before 为目标上次已承接来源，current 为最新有效来源；content 按 projection 给完整文档/chunk/接口，hash 不混用。covered_chunks 列整文覆盖，roles/origins 合并保留不同用途与需求因果；共享来源去重，不枚举全部路径。 |
+| EvolutionContext.upstream_changes / LayerConfirmResult.confirmed_batches | 普通下层讨论按实际来源提供 `upstream_changes`，本文件无相关变化时为 `[]`。PRD、历史兼容及迁移或旧来源讨论可省略。已确认来源的 `batch_id` 取该来源在对应上层确认中最后生效的变更批次 ID，可与该次确认的 `confirmed_batches` 对照。递归分解另可提供父模块尚未冻结的变化，其 `batch_id` 取父文件对该来源最后受理的真实变更批次 ID。一次确认前多次提交同一块时，`before` 和 `after` 仍是首次变更前和最终生效后的正文，来源项的 `source_revision` 和 `revision` 分别标识前、后修订。 |
 | PendingScope / pending_origins | pending 是需要再分析的真实范围；origin 是失去有效结构/依赖路径的完整旧文件来源，不能当作已批准删除。originId 必须取公开返回，同版本 analyze/apply；originResolution 仅该 apply 必填，PRD 禁止这两字段。 |
 | PendingOriginView / Edge | 图 flag=true 时两数组必有；current found/edges 与旧来源 origin_edges 分开。chunks.range 为完整 UTF-8 半开字节区间；source VersionRef、revision、slice 与文档 SHA 保持原身份。坏来源拒绝而非空成功。 |
 | Profile / VersionPhase | 当前写流程按新阶段推进，最终确认在公共状态投影为 tdd-confirm+confirmation.valid；prd_locked/impl_locked/coding/recovery-pending 仅为历史兼容读值。普通版本号为 vMAJOR.MINOR；图/索引 version:number 是存储格式号。 |
@@ -3215,7 +3231,7 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   const id=roots[0]?.id??'[PRD]-product';
   const context=discussion(unwrap(await core.prd.create({id,evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest}})));
   const prd=written(unwrap(await core.prd.create({id,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest,...await host.propose(context)}})));
-  unwrap(await core.prd.confirm());
+  const prdConfirmation=unwrap(await core.prd.confirm());
   const fsds:(T.EvolutionWrittenResult|T.EvolutionDecomposeWrittenResult)[]=[];
   for(const task of await host.modules(prd)){
     if(task.parentSplit!==undefined){
@@ -3231,7 +3247,7 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   }
   for(const reviewed of await reviewCurrentPending(core,host,version,'fsd'))fsds.push(reviewed);
   const review=unwrap(await core.fsd.confirm({reviewContext:true}));
-  unwrap(await core.fsd.confirm({review:await host.review(review)}));
+  const fsdConfirmation=unwrap(await core.fsd.confirm({review:await host.review(review)}));
   const targets=await host.tdds(fsds);
   for(const task of targets){
     const intent={id:task.id,...(task.parent===undefined?{}:{parent:task.parent}),...(task.file===undefined?{}:{file:task.file})};
@@ -3239,7 +3255,7 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
     unwrap(await core.tdd.create({...intent,contextToken:c.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...selectedSources(task),...originApply(task),...await host.propose(c)}}));
   }
   const reviewedTdds=await reviewCurrentPending(core,host,version,'tdd');
-  unwrap(await core.tdd.confirm());
+  const tddConfirmation=unwrap(await core.tdd.confirm());
   const generation=unwrap(await core.generation.status({version}));
   const retiredRoots=new Set((generation.retirements??[]).map(item=>item.tdd_root));
   const beforeGeneration=unwrap(await core.version.inspect({version}));
@@ -3296,7 +3312,7 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
     throw Error('本轮最终确认缺少必需 TEST 的真实通过');
   }
   const merged=unwrap(await core.version.merge({version}));
-  return {confirmed,merged};
+  return {prdConfirmation,fsdConfirmation,tddConfirmation,confirmed,merged};
 }
 
 export async function twoRounds(host:Host){
@@ -3305,7 +3321,7 @@ export async function twoRounds(host:Host){
 }
 ~~~
 
-`Host` 根据 `modules`、`tdds` 和公开待办逐文件处理影响。`required_decisions` 提供既有块和哈希，用于真正修改的块。普通 TDD 细化叶 FSD，模块 TEST 可独立产生测试 TDD。`reviewCurrentPending` 在当前层提交后取得最新待办，包括本次修改触发的自身 TEST。若既有测试判据仍适用，可在新讨论后提交空差异。选中的旧来源通过公开 `originId` 处置，剩余待办先交给宿主分析。最终确认失败后按 `core.version.confirm` 的结果表判断是同轮补验还是开启新轮，保留适用的本轮通过证据。
+`Host` 根据 `modules`、`tdds` 和公开待办逐文件处理影响。示例中的三次规格确认分别提供 `confirmed_batches`；每次 `host.propose(c)` 消费对应方法返回的完整讨论。普通 FSD 或 TDD 讨论使用 `c.evolution.upstream_changes` 中该文件的来源、前后修订和正文作设计判断。以 `change` 表示数组中的一项，可用 `prdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 PRD 已确认来源，用 `fsdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 FSD 已确认来源。递归分解中的未冻结父模块变化随讨论一并交付。`required_decisions` 提供既有块和哈希，用于真正修改的块。普通 TDD 细化叶 FSD，模块 TEST 可独立产生测试 TDD。`reviewCurrentPending` 在当前层提交后取得最新待办，包括本次修改触发的自身 TEST。若既有测试判据仍适用，可在新讨论后提交空差异。选中的旧来源通过公开 `originId` 处置，剩余待办先交给宿主分析。最终确认失败后按 `core.version.confirm` 的结果表判断是同轮补验还是开启新轮，保留适用的本轮通过证据。
 
 
 示例检查当前版本的全部生成候选及退役义务。目标字节已加载且 findings 为空时，匹配当前字节的写入回执或已核验的复用都可以满足生成要求。普通复用没有写入回执，仍保持原字节。缺少有效证据的可写制品继续交付和生成。显式迁移中尚未完成的 regenerate 仍须实际改动目标字节并登记写入回执。随后核验整版制品与本轮全部必需 TEST 的真实通过。

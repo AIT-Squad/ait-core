@@ -78,7 +78,7 @@ import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { loadModel, saveModel } from "../src/foundation/yaml.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
-import { NewModelManager, applyLayerDecision, confirmLayer, reviewLayer,
+import { NewModelManager, applyLayerDecision, confirmLayer, reopenLayer, reviewLayer,
   type CreateOpts, type DocLayer } from "../src/new-model/model-manager.js";
 import { buildGenerationContext, codegenPrepare } from "../src/new-model/codegen.js";
 import * as CodegenContext from "../src/new-model/codegen.js";
@@ -1475,6 +1475,101 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
     const second = await confirmAll(reuseVersion);
     const earlier = new Set([...original.acceptance.evidence, ...first.acceptance.evidence].map(entry => entry.id));
     expect(second.acceptance.evidence.every(entry => !earlier.has(entry.id))).toBe(true);
+    const priorDelivery = await deliverCurrent(testFile, "memory");
+    expect(await resolveGenerationToken({ project, generationToken: priorDelivery.token })).toMatchObject({
+      ok: true, data: { deliveryId: priorDelivery.record.id, tdd: testFile, target: tests.target },
+    });
+    expect(e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the confirmed FSD").phase).toBe("fsd-creating");
+    const fsdSource = await snapshot(reuseVersion);
+    const fsdDocument = fsdSource.semantic.documents.find(item => item.file === scopes.fsd.file)!;
+    const oldModuleTest = fsdSource.semantic.chunks.find(item => item.id === moduleTest)!;
+    const currentCriterion = "2. Assert that the representative negative input -3 returns -6.";
+    const fsdChange = empty();
+    fsdChange.decisions = [{ id: moduleTest, action: "modify",
+      before: { file: fsdDocument.file, documentSha256: fsdDocument.sha256,
+        range: fsdDocument.chunks.find(item => item.id === moduleTest)! },
+      content: oldModuleTest.content.replace("1. Assert the managed behavior for representative inputs.",
+        `1. Assert the managed behavior for representative inputs.\n${currentCriterion}`),
+      reason: "Make the already exercised negative input an explicit module TEST criterion." }];
+    expect((await apply("fsd", scopes.fsd, fsdChange)).applied.changed).toEqual([moduleTest]);
+    const pendingFsd = e3Image(workspace);
+    expect(await prepareGeneration({ project, tdd: testFile })).toMatchObject({
+      ok: false, code: "TDD_NOT_CONFIRMED", details: { effect: "none", issues: expect.arrayContaining([
+        expect.objectContaining({ file: scopes.fsd.file, chunk: moduleTest, severity: "block" }),
+      ]) },
+    });
+    expect(e3Image(workspace)).toEqual(pendingFsd);
+
+    await confirmDesign("fsd");
+    const pendingTdd = await snapshot(reuseVersion);
+    expect(designs(pendingTdd)).toEqual(designs(analyzed));
+    expect(fs.readFileSync(testPath)).toEqual(testProgram);
+    const beforeReanalysis = e3Image(workspace);
+    expect((await reusePlan(pendingTdd.semantic, "prior-analysis-cannot-reuse")).records.map(entry => entry.target))
+      .not.toContain(tests.target);
+    expect(await prepareGeneration({ project, tdd: testFile })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
+    const oldReceipt = { project, generationToken: priorDelivery.token, changedFiles: [tests.target] };
+    expect(await completeGeneration(oldReceipt)).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    const testSources = [implementation.id, implTest];
+    expect(await applyLayerDecision({ project, layer: "tdd", request, changes: empty(),
+      includeChunks: testSources, contextToken: reviewedTests.discussion.contextToken }))
+      .toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE" });
+    expect(e3Image(workspace)).toEqual(beforeReanalysis);
+
+    await apply("tdd", scopes.impl, empty());
+    const reanalyzed = await apply("tdd", scopes.test, empty(), testSources);
+    expect(reanalyzed.applied.changed).toEqual([]);
+    expect(reanalyzed.discussion.input.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ view: "current", content: expect.stringContaining(currentCriterion) }),
+    ]));
+    await confirmDesign("tdd");
+    const confirmedDesign = await snapshot(reuseVersion);
+    expect(designs(confirmedDesign)).toEqual(designs(analyzed));
+    const renewed = e3Data(await readRecords(reuseVersion), "reuse after current upstream confirmation");
+    expect(renewed.check).toMatchObject({ passed: true, issues: [] });
+    const activeTestReuses = renewed.reuses.filter(entry => entry.target === tests.target && entry.active);
+    expect(activeTestReuses).toEqual([expect.objectContaining({ tdd: testFile, artifactSha256: sha256(testProgram) })]);
+    expect(reused.reuses.map(entry => entry.id)).not.toContain(activeTestReuses[0]!.id);
+    expect(renewed.receipts).toEqual([]);
+
+    const currentDelivery = await deliverCurrent(testFile, "memory");
+    if (currentDelivery.output !== "memory") throw new Error("Expected the current complete TEST delivery");
+    expect(currentDelivery.record).toMatchObject({ version: { kind: "version", id: reuseVersion },
+      target: tests.target, tdd: testFile, beforeArtifactSha256: sha256(testProgram) });
+    expect(currentDelivery.content).toContain(currentCriterion);
+    expect(currentDelivery.content).toContain(confirmedDesign.semantic.documents.find(item => item.file === testFile)!.content);
+    expect(currentDelivery.content).toContain(testProgram.toString("utf8"));
+    expect(currentDelivery.content).toContain(newCriterion);
+    const currentReceipt = { project, generationToken: currentDelivery.token, changedFiles: [currentDelivery.record.target] };
+    const beforeRejectedReceipt = e3Image(workspace);
+    expect(await completeGeneration(oldReceipt)).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(await completeGeneration({ ...currentReceipt, changedFiles: [implementation.target] }))
+      .toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { effect: "none" } });
+    expect(await completeGeneration(currentReceipt)).toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+    expect(e3Image(workspace)).toEqual(beforeRejectedReceipt);
+
+    const updatedTest = Buffer.from(testProgram.toString("utf8")
+      .replace("[0, -3, 7].map(double), [0, -6, 14]", "[0, -3, 7, -1].map(double), [0, -6, 14, -2]"));
+    expect(updatedTest).not.toEqual(testProgram);
+    fs.writeFileSync(path.join(cwd, currentDelivery.record.target), updatedTest);
+    const currentWrite = e3Data(await completeGeneration(currentReceipt), "write only the current confirmed TEST target");
+    expect(currentWrite).toMatchObject({ mode: "result", receipt: { deliveryId: currentDelivery.record.id,
+      tdd: testFile, target: tests.target, artifactAction: "write", artifactSha256: sha256(updatedTest), active: true } });
+    const finalRecords = e3Data(await readRecords(reuseVersion), "current receipt alongside independent reuse");
+    expect(finalRecords.check).toMatchObject({ passed: true, issues: [] });
+    expect(finalRecords.reuses.filter(entry => entry.active).map(entry => entry.target)).toEqual([implementation.target]);
+    expect(fs.readFileSync(implementationPath)).toEqual(existingBytes);
+    expect(fs.readFileSync(testPath)).toEqual(updatedTest);
+    expect((await snapshot(reuseVersion)).semantic.documents).toEqual(confirmedDesign.semantic.documents);
+    await configure(reuseVersion);
+    await confirmAll(reuseVersion);
+    const inheritedDelivery = await deliverCurrent(implFile, "memory");
+    if (inheritedDelivery.output !== "memory") throw new Error("Expected the inherited implementation delivery");
+    expect(inheritedDelivery.record).toMatchObject({ tdd: implFile, target: implementation.target,
+      beforeArtifactSha256: sha256(existingBytes) });
+    expect(inheritedDelivery.content).toContain(inherited.content);
+    expect(inheritedDelivery.content).toContain(newCriterion);
+    expect(inheritedDelivery.content).toContain(existingBytes.toString("utf8"));
   }, 120_000);
 });
 

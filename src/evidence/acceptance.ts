@@ -1,8 +1,10 @@
 /** [TDD]-acceptance_engine: real graph-bound TEST runs and ordinary evidence. */
 import { createHash, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
 import { z } from "zod";
 
 import { SpecsSnapshotSchema, SpecsTestTargetSchema, VersionMetaSchema, SpecEvolutionVersionMetaSchema, hashMutation, hashSnapshot, materializeSpecStorage, type Specs } from "../doc-model/schemas.js";
@@ -1582,10 +1584,10 @@ function progress(handler: Protocol.ProgressHandler | undefined, operationId: st
   status: "started" | "completed" | "failed"): void {
   try { handler?.({ operationId, operation, stage: "acceptance", status }); } catch { /* Observers cannot change execution facts. */ }
 }
-function resultId(existing: Evidence[]): string {
+function resultIds(existing: Evidence[], count: number): string[] {
   const millis = String(Date.now()).padStart(13, "0"); const prefix = "ar-" + millis + "-";
   const sequence = existing.reduce((max, item) => item.id.startsWith(prefix) ? Math.max(max, Number(item.id.slice(prefix.length, prefix.length + 6)) || 0) : max, 0) + 1;
-  return prefix + String(sequence).padStart(6, "0") + "-" + randomUUID();
+  return Array.from({ length: count }, (_, index) => prefix + String(sequence + index).padStart(6, "0") + "-" + randomUUID());
 }
 function redactProcessMessage(value: string): string {
   let redacted = value.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1[redacted]@");
@@ -1688,6 +1690,56 @@ async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarte
   }
   return { evidence, issues };
 }
+const readProcessorInfo = promisify(execFile);
+
+async function physicalCoreCount(): Protocol.AsyncResult<number> {
+  try {
+    let count: number;
+    if (process.platform === "win32") {
+      const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const { stdout } = await readProcessorInfo(powershell, ["-NoProfile", "-NonInteractive", "-Command",
+        "Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop | ForEach-Object { $_.NumberOfCores }"],
+        { encoding: "utf8", windowsHide: true });
+      const packages = stdout.trim().split(/\r?\n/).map((cores) => Number(cores.trim()));
+      if (packages.some((cores) => !Number.isSafeInteger(cores) || cores < 1))
+        return fail("READ_FAILED", "Windows reported an invalid physical core count");
+      count = packages.reduce((total, cores) => total + cores, 0);
+    } else if (process.platform === "linux") {
+      const root = "/sys/devices/system/cpu";
+      const online = (await readFile(path.join(root, "online"), "utf8")).trim().split(",");
+      if (online.some((range) => !/^\d+(?:-\d+)?$/.test(range)))
+        return fail("READ_FAILED", "Linux reported invalid CPU topology");
+      const ranges = online.map((range) => {
+        const [first, last] = range.split("-");
+        return { first: Number(first), last: Number(last ?? first) };
+      });
+      const processors = (await readdir(root)).filter((name) => {
+        const match = /^cpu(\d+)$/.exec(name);
+        if (match === null) return false;
+        const cpu = Number(match[1]);
+        return ranges.some(({ first, last }) => cpu >= first && cpu <= last);
+      });
+      // Sibling lists identify all hardware threads sharing a physical core.
+      const siblings = await Promise.all(processors.map(async (processor) =>
+        (await readFile(path.join(root, processor, "topology", "thread_siblings_list"), "utf8")).trim()));
+      if (siblings.some((list) => !/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/.test(list)))
+        return fail("READ_FAILED", "Linux reported invalid physical core siblings");
+      count = new Set(siblings).size;
+    } else if (process.platform === "darwin") {
+      const { stdout } = await readProcessorInfo("/usr/sbin/sysctl", ["-n", "hw.physicalcpu"], { encoding: "utf8" });
+      count = Number(stdout.trim());
+    } else {
+      return fail("READ_FAILED", "Physical core discovery is unavailable on this host platform");
+    }
+    if (!Number.isSafeInteger(count) || count < 1)
+      return fail("READ_FAILED", "The host did not report a valid positive physical core count");
+    return success(count);
+  } catch (error) {
+    const message = redactProcessMessage(error instanceof Error ? error.message : String(error));
+    return fail("READ_FAILED", "Could not read physical CPU topology: " + message);
+  }
+}
+
 function codeFingerprint(plan: Plan): Protocol.Sha256 {
   return sha(canonical([...plan.sources.artifacts].sort((a, b) => a.path.localeCompare(b.path))));
 }
@@ -1727,6 +1779,59 @@ function selectRound(plan: Plan, purpose: AcceptancePurpose, records: Records,
   }
   return success({ identity: { roundId: `round-${randomUUID()}`, purpose, codeFingerprint: fingerprint }, retained: new Map() });
 }
+type ProcessResult = Awaited<ReturnType<typeof runProcess>>;
+
+function prerequisiteBlocked(run: TestRun, id: string, plan: Plan, sourceFingerprint: string): ProcessResult {
+  const reason = "A required prerequisite did not pass";
+  return { evidence: { id, planId: plan.id, runId: run.id, target: run.target, status: "not-run", sourceFingerprint,
+    startedAt: null, finishedAt: null, exitCode: null, signal: null, logRef: null, reason },
+    issues: [issue("ACCEPTANCE_NOT_RUN", reason, run.id)] };
+}
+
+async function scheduleConfirmation(plan: Plan, evidenceByRun: Map<string, Evidence>, existing: Evidence[], coreCount: number,
+  onStarted: () => void): Promise<ProcessResult[]> {
+  const runs = plan.runs.filter((run) => !evidenceByRun.has(run.id));
+  const ids = resultIds(existing, runs.length);
+  const pending = new Map(runs.map((run, index) => [run.id, { run, evidenceId: ids[index]! }]));
+  const prerequisites = new Map(plan.after.map((entry) => [entry.run, entry.prerequisites]));
+  const fingerprints = new Map(plan.runFingerprints.map((entry) => [entry.runId, entry.fingerprint]));
+  const results = new Map<string, ProcessResult>();
+  const active = new Map<string, Promise<void>>();
+  const finish = (result: ProcessResult): void => {
+    const { runId } = result.evidence;
+    results.set(runId, result);
+    evidenceByRun.set(runId, result.evidence);
+  };
+  try {
+    while (pending.size > 0 || active.size > 0) {
+      for (const [runId, { run, evidenceId }] of pending) {
+        if (active.size >= coreCount) break;
+        const required = prerequisites.get(runId)!;
+        if (required.some((id) => {
+          const prerequisite = evidenceByRun.get(id);
+          return prerequisite !== undefined && prerequisite.status !== "passed";
+        })) {
+          pending.delete(runId);
+          finish(prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!));
+        } else if (required.every((id) => evidenceByRun.get(id)?.status === "passed")) {
+          pending.delete(runId);
+          active.set(runId, runProcess(run, evidenceId, plan, onStarted).then((result) => {
+            finish(result);
+            active.delete(runId);
+          }));
+        }
+      }
+      if (active.size > 0) await Promise.race(active.values());
+      else if (pending.size > 0) throw new Error("No remaining TEST can satisfy its prerequisites");
+    }
+  } catch (error) {
+    // Keep awaiting processes that already started if the scheduler itself fails.
+    await Promise.allSettled(active.values());
+    throw error;
+  }
+  return runs.map((run) => results.get(run.id)!);
+}
+
 function makeOutcome(plan: Plan, evidence: Evidence[], executed: Evidence[], issues: Protocol.Issue[]): Outcome {
   const byRun = new Map(evidence.map(entry => [entry.runId, entry]));
   const ordered = plan.runs.map(run => byRun.get(run.id)!);
@@ -1777,29 +1882,31 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       roundManifestByRun.set(runId, bound.data);
     }
     const evidenceByRun = round.data.retained;
-    const executed: Evidence[] = [];
-    const issues: Protocol.Issue[] = [];
+    const cores = input.purpose === "version.confirm" ? await physicalCoreCount() : success(1);
+    if (!cores.ok) return cores;
     progressId = "acceptance-" + randomUUID();
     progress(input.onProgress, progressId, input.purpose, "started");
-    for (const run of plan.runs) {
-      if (evidenceByRun.has(run.id)) continue;
-      const id = resultId([...facts.data.records.evidence, ...executed]);
-      const prerequisites = prerequisitesByRun.get(run.id)!;
-      let item: Evidence;
-      if (prerequisites.some(prerequisite => evidenceByRun.get(prerequisite)?.status !== "passed")) {
-        const reason = "A required prerequisite did not pass";
-        item = { id, planId: plan.id, runId: run.id, target: run.target, status: "not-run",
-          sourceFingerprint: fingerprints.get(run.id)!, startedAt: null, finishedAt: null, exitCode: null, signal: null,
-          logRef: null, reason };
-        issues.push(issue("ACCEPTANCE_NOT_RUN", reason, run.id));
-      } else {
-        const result = await runProcess(run, id, plan, () => { started = true; });
-        item = result.evidence;
-        issues.push(...result.issues);
+    const onStarted = (): void => { started = true; };
+    let results: ProcessResult[];
+    if (input.purpose === "version.confirm") {
+      results = await scheduleConfirmation(plan, evidenceByRun, facts.data.records.evidence, cores.data, onStarted);
+    } else {
+      const previous = [...facts.data.records.evidence];
+      results = [];
+      for (const run of plan.runs) {
+        if (evidenceByRun.has(run.id)) continue;
+        const id = resultIds(previous, 1)[0]!;
+        const prerequisites = prerequisitesByRun.get(run.id)!;
+        const result = prerequisites.some((prerequisite) => evidenceByRun.get(prerequisite)?.status !== "passed")
+          ? prerequisiteBlocked(run, id, plan, fingerprints.get(run.id)!)
+          : await runProcess(run, id, plan, onStarted);
+        previous.push(result.evidence);
+        results.push(result);
+        evidenceByRun.set(run.id, result.evidence);
       }
-      executed.push(item);
-      evidenceByRun.set(run.id, item);
     }
+    const executed = results.map((result) => result.evidence);
+    const issues = results.flatMap((result) => result.issues);
     const outcome = makeOutcome(plan, [...evidenceByRun.values()], executed, issues);
     const runsById = new Map(plan.runs.map(run => [run.id, run]));
     const records = executed.map((item): Registry.Record<Protocol.VersionId> => {

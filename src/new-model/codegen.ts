@@ -165,6 +165,8 @@ export interface InputBundle {
   };
   migration?: Specs.Snapshot["migration"];
   artifactSources?: ArtifactSource[];
+  /** Complete current file observation for this discussion's existing test TDD. */
+  testArtifact?: ArtifactText;
   pendingOrigins?: Specs.ContinuationOrigin[];
   fingerprint: Protocol.Sha256;
   complete: true;
@@ -177,6 +179,7 @@ interface DiscussionInput {
   current: Specs.Snapshot;
   includeChunks?: Protocol.ChunkId[];
   artifactSources?: ArtifactSource[];
+  testArtifact?: ArtifactText;
 }
 
 /** Complete sources shared only within one synchronous discussion command. */
@@ -898,6 +901,33 @@ function parseArtifactSources(
   }]);
 }
 
+/** Check that an observation belongs to the selected, graph-owned test file. */
+function resolveDiscussionTestArtifact(
+  scope: Scope,
+  snapshot: Specs.Snapshot,
+): Protocol.Result<Specs.ArtifactResolution> {
+  if (scope.kind !== "tdd" || scope.originId !== undefined) {
+    return failure("USAGE_ERROR", "testArtifact requires an ordinary current test TDD discussion");
+  }
+  const targetIds = new Set(snapshot.chunks.filter((chunk) =>
+    chunk.layer === "tdd" && chunk.file === scope.file).map((chunk) => chunk.id));
+  const parents = new Set(snapshot.edges.filter((edge) =>
+    edge.rel === "details" && targetIds.has(edge.dst)).map((edge) => edge.src));
+  const parent = snapshot.chunks.find((chunk) => chunk.id === scope.parent);
+  if (parents.size !== 1 || !parents.has(scope.parent) ||
+      parent?.layer !== "fsd" || parent.role !== "test") {
+    return failure("SOURCE_INVALID", `Test artifact discussion requires the unique FSD TEST owner of ${scope.file}`);
+  }
+  const coverage = snapshot.testCoverage.find((entry) => entry.test === parent.id);
+  if (coverage === undefined) {
+    return failure("SOURCE_MISSING", `TEST ${parent.id} has no coverage for ${scope.file}`);
+  }
+  if (coverage.kind !== "module" || !coverage.testTdds.includes(scope.file)) {
+    return failure("SOURCE_INVALID", `TEST ${parent.id} does not bind the test TDD ${scope.file}`);
+  }
+  return resolveArtifact({ snapshot, tdd: scope.file });
+}
+
 function prepareDiscussion(
   input: DiscussionInput,
   initialDecisions?: Specs.Decision[],
@@ -941,6 +971,14 @@ function prepareDiscussion(
   const validDecisions = validateDiscussionDecisions(decisions, input.scope, decisionSources);
   if (!validDecisions.ok) return validDecisions;
   const items = contextItems(sources.data, input.current);
+  let testArtifact: ArtifactText | undefined;
+  if (input.testArtifact !== undefined) {
+    const binding = resolveDiscussionTestArtifact(input.scope, input.current);
+    if (!binding.ok) return binding;
+    const valid = validateArtifactText(input.testArtifact, binding.data.target, input.current.project);
+    if (!valid.ok) return valid;
+    testArtifact = { ...input.testArtifact };
+  }
   const relations = relationsFor(sources.data, "current");
   const beforeRelations = relationsFor(sources.data, "before");
   const bindings = projectBindings(input.current, sources.data, "current");
@@ -969,6 +1007,7 @@ function prepareDiscussion(
     beforeBindings,
     migration: input.current.migration,
     ...(artifactSources.data.length === 0 ? {} : { artifactSources: artifactSources.data }),
+    ...(testArtifact === undefined ? {} : { testArtifact }),
     ...(sources.data.pendingOrigins === undefined ? {} : { pendingOrigins: sources.data.pendingOrigins }),
   };
   const shared = {
@@ -983,6 +1022,7 @@ function prepareDiscussion(
     beforeBindings,
     ...(input.current.migration === undefined ? {} : { migration: input.current.migration }),
     ...(artifactSources.data.length === 0 ? {} : { artifactSources: artifactSources.data }),
+    ...(testArtifact === undefined ? {} : { testArtifact }),
     ...(sources.data.pendingOrigins === undefined ? {} : { pendingOrigins: structuredClone(sources.data.pendingOrigins) }),
   };
   const bundleWithDecisions = (selected: Specs.Decision[]): InputBundle => ({
@@ -1022,10 +1062,16 @@ export function buildDiscussionInput(
 function validateArtifactText(
   artifact: ArtifactText,
   target: Protocol.ProjectPath,
+  project: Protocol.ProjectContext,
 ): Protocol.Result<null> {
-  if (artifact === null || typeof artifact !== "object" ||
+  if (artifact === null || typeof artifact !== "object" || Array.isArray(artifact) ||
       typeof artifact.target !== "string" || artifact.target.length === 0) {
     return failure("SOURCE_INVALID", "artifact must be one valid loaded, absent, or unreadable state");
+  }
+  const normalized = normalizePath({ scope: { root: project.cwd }, path: artifact.target });
+  if (!normalized.ok) return normalized;
+  if (normalized.data.relative !== artifact.target) {
+    return failure("INVALID_PATH", `Artifact target ${artifact.target} is not a canonical project path`);
   }
   if (artifact.target !== target) {
     return failure(
@@ -1033,8 +1079,16 @@ function validateArtifactText(
       `Artifact target ${artifact.target} does not match resolved target ${target}`,
     );
   }
+  const fields = ["state", "target"];
+  if (artifact.state === "unreadable") fields.push("issue");
+  if (artifact.state === "loaded") fields.push("content", "sha256");
+  if (Object.keys(artifact).some((field) => !fields.includes(field))) {
+    return failure("USAGE_ERROR", `Artifact target ${target} has fields outside its state`);
+  }
   if (artifact.state === "unreadable") {
-    if (artifact.issue === null || typeof artifact.issue !== "object") {
+    if (artifact.issue === null || typeof artifact.issue !== "object" ||
+        typeof artifact.issue.code !== "string" || typeof artifact.issue.message !== "string" ||
+        (artifact.issue.severity !== "block" && artifact.issue.severity !== "warning")) {
       return failure("SOURCE_INVALID", `Unreadable artifact ${target} has no structured issue`);
     }
     return failure("READ_FAILED", `Artifact target ${target} is unreadable`, artifact.issue);
@@ -1043,7 +1097,11 @@ function validateArtifactText(
     if (typeof artifact.content !== "string" || typeof artifact.sha256 !== "string") {
       return failure("SOURCE_INVALID", `Loaded artifact ${target} requires content and sha256`);
     }
-    if (sha256Text(artifact.content) !== artifact.sha256) {
+    const bytes = Buffer.from(artifact.content, "utf8");
+    if (new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) !== artifact.content) {
+      return failure("SOURCE_INVALID", `Artifact target ${target} is not exact UTF-8 text`);
+    }
+    if (createHash("sha256").update(bytes).digest("hex") !== artifact.sha256) {
       return failure("STALE_INPUT", `Artifact content hash does not match ${artifact.sha256}`);
     }
     return success(null);
@@ -1064,7 +1122,10 @@ export function buildGenerationContext(input: {
   artifactAction?: "write" | "delete";
   before?: Specs.Snapshot;
 }): Protocol.Result<GenerationContext> {
-  const action = input.artifactAction ?? "write";
+  const action = input.artifactAction === undefined ? "write" : input.artifactAction;
+  if (action !== "write" && action !== "delete") {
+    return failure("USAGE_ERROR", "artifactAction must be write or delete");
+  }
   if (action === "delete" && input.before === undefined) {
     return failure("SOURCE_MISSING", "Deleting an artifact requires its before snapshot");
   }
@@ -1091,7 +1152,7 @@ export function buildGenerationContext(input: {
   const bindingSnapshot = action === "delete" ? input.before! : input.snapshot;
   const artifact = resolveArtifact({ snapshot: bindingSnapshot, tdd: input.tdd });
   if (!artifact.ok) return artifact;
-  const validArtifact = validateArtifactText(input.artifact, artifact.data.target);
+  const validArtifact = validateArtifactText(input.artifact, artifact.data.target, input.snapshot.project);
   if (!validArtifact.ok) return validArtifact;
   if (action === "delete" && input.artifact.state === "absent") {
     return failure("SOURCE_MISSING", `Artifact target ${artifact.data.target} is already absent`);
@@ -1377,7 +1438,8 @@ function readTargetFile(
 ): { state: "loaded" | "absent" | "unreadable"; content?: string } {
   const abs = ensureWithin(root.cwd, rel);
   try {
-    return { state: "loaded", content: fs.readFileSync(abs, "utf-8") };
+    const bytes = fs.readFileSync(abs);
+    return { state: "loaded", content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
   } catch (err) {
     if (isEnoent(err)) {
       return { state: "absent" };

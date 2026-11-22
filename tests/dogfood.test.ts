@@ -1496,19 +1496,34 @@ async function reviewCurrentTestPending(layer,version,userRequest){
   return reviewed;
 }
 host.acceptance=async(required,version)=>{assert.ok(required.required_runs.length>0);return {command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:required.required_runs.map(item=>({id:item.id,testChunkId:item.test_chunk,command:runCommand(item),after:item.id==='module_root_independent'?required.required_runs.filter(run=>run.id!==item.id).map(run=>run.id):[],timeoutMs:20000}))}};};
-function collectRuns(expectedRuns,failedId){
+function collectRuns(expectedRuns,plan,retained,failedId){
   const lines=fs.readFileSync(runLog,'utf8').split('\n');
   if(lines.at(-1)==='')lines.pop();
   const events=lines.map(line=>JSON.parse(line));
   assert.equal(events.length,expectedRuns.length*2,'Exactly the expected TEST commands must start and finish in this attempt');
-  const started=[];
-  for(let index=0;index<events.length;index+=2){
-    const start=events[index],end=events[index+1];
-    assert.equal(start.state,'started');
-    assert.deepEqual(end,{id:start.id,state:start.id===failedId?'failed':'passed'});
-    started.push(start.id);
+  const expected=new Set(expectedRuns),configured=new Map(plan.runs.map(run=>[run.id,run]));
+  const states=new Map();
+  for(const event of events){
+    const {id,state}=event;
+    assert.ok(expected.has(id),'Unexpected TEST event for '+id);
+    const previous=states.get(id);
+    if(state==='started'){
+      assert.deepEqual(event,{id,state:'started'});
+      assert.equal(previous,undefined,'Duplicate TEST start for '+id);
+      const run=configured.get(id);
+      assert.ok(run,'Missing configured TEST run for '+id);
+      for(const prerequisite of run.after){
+        const status=expected.has(prerequisite)?states.get(prerequisite):retained.get(prerequisite)?.status;
+        assert.equal(status,'passed',prerequisite+' must pass before '+id+' starts');
+      }
+    }else{
+      assert.equal(previous,'started','Expected one TEST terminal after the start for '+id);
+      assert.deepEqual(event,{id,state:id===failedId?'failed':'passed'});
+    }
+    states.set(id,state);
   }
-  assert.deepEqual(started.sort(),[...expectedRuns].sort());
+  assert.deepEqual([...states.keys()].sort(),[...expectedRuns].sort());
+  for(const id of expectedRuns)assert.equal(states.get(id),id===failedId?'failed':'passed','Missing TEST terminal for '+id);
 }
 function assertEvidence(required,evidence,seen,retained,failedId){
   const entries=required.map(item=>{
@@ -1619,7 +1634,7 @@ if(configuration.revert){
   async function checkAttempt(operation,{failedId,retained=new Map()}={}){
     fs.writeFileSync(runLog,'');
     const result=await call(operation,operation==='version.confirm'?{version}:undefined);
-    collectRuns(required.map(item=>item.id).filter(id=>!retained.has(id)),failedId);
+    collectRuns(required.map(item=>item.id).filter(id=>!retained.has(id)),acceptance.plan,retained,failedId);
     if(failedId!==undefined){
       assert.equal(result.ok,false,JSON.stringify(result));assert.equal(result.code,'ACCEPTANCE_FAILED');
       const observed=await run('version.inspect',{version});assert.notEqual(observed.confirmation.state,'valid');

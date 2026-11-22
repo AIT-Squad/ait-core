@@ -117,7 +117,6 @@ import { createCoreApi } from 'ait-core';
 import type * as T from 'ait-core';
 const api = createCoreApi({onProgress:event=>{const stage:T.ProgressStage=event.stage;void stage;},onCredential:async request=>request.canStore?{username:'alice',password:'secret',storage:'store'}:null});
 const graph:T.GraphChanges={nodes:{set:[],remove:[]},add:[],remove:[],artifacts:{set:[],remove:[]},tests:{set:[],remove:[]},interfaces:{set:[],remove:[]},uses:{set:[],remove:[]}};
-api.fsd.create({id:'[FSD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
 const memory:T.R<T.MemoryDelivery>=api.delivery.prepare({tddRootId:'[TDD]-consumer'});
 const file:T.R<T.DeliveryPointer>=api.delivery.prepare({tddRootId:'[TDD]-consumer',output:'file'});
 const deletion:T.R<T.DeletionReceipt>=api.generation.registerReceipt({generationToken:'opaque',artifactAction:'delete'});
@@ -127,6 +126,91 @@ const preview:T.R<T.RollbackPreview>=api.version.revert({version:'v1.0',preview:
 const execute:T.R<T.VersionRevertResult>=api.version.revert({version:'v1.0',confirm:true});
 const ordinary:T.R<T.VersionInspection & T.EvolutionInspection>=api.version.inspect({version:'v1.0'});
 const decision:T.ApiResult<T.GuardDecision>=api.guard.evaluate({toolName:'write',input:{path:'src/file.ts'}});
+type UpstreamChange = NonNullable<T.EvolutionContext['upstream_changes']>[number];
+const upstreamChange = {
+  batch_id: 'confirmed-batch', source_id: '[FSD]-consumer:implementation',
+  source_revision: 'before-confirmation', revision: 'after-confirmation',
+  target_ids: ['[TDD]-consumer'], reasons: ['The confirmed design supplies this file'],
+  before: null, after: 'Confirmed design',
+} satisfies UpstreamChange;
+
+async function readLowerLayerChanges(): Promise<void> {
+  const evolution = { protocol: 'spec-evolution/1', kind: 'analyze' } as const;
+  const fsd = await api.fsd.create({ id: '[FSD]-consumer', evolution });
+  const child = await api.fsd.decompose({
+    parentSplit: '[FSD]-consumer:implementation', childRootId: '[FSD]-consumer-child', evolution,
+  });
+  const tdd = await api.tdd.create({ id: '[TDD]-consumer', evolution });
+  for (const result of [fsd, child, tdd]) {
+    if (!result.ok || result.data.mode !== 'discussion-context') continue;
+    for (const change of result.data.evolution?.upstream_changes ?? []) {
+      const batchId: string = change.batch_id;
+      const sourceId: string = change.source_id;
+      const sourceRevision: string = change.source_revision;
+      const revision: string = change.revision;
+      const targetIds: string[] = change.target_ids;
+      const reasons: string[] = change.reasons;
+      const before: string | null = change.before;
+      const after: string | null = change.after;
+      void batchId; void sourceId; void sourceRevision; void revision;
+      void targetIds; void reasons; void before; void after;
+    }
+  }
+}
+
+async function readConfirmedBatches(): Promise<void> {
+  const prd = await api.prd.confirm();
+  const fsd = await api.fsd.confirm();
+  const tdd = await api.tdd.confirm();
+  for (const result of [prd, fsd, tdd]) {
+    if (result.ok) {
+      const batchIds: string[] | undefined = result.data.confirmed_batches;
+      void batchIds;
+    }
+  }
+}
+
+const legacyConfirmation: T.LayerConfirmResult = {
+  version: 'v1.0', confirmed: ['[FSD]-consumer'], phase: 'fsd-confirm',
+};
+const confirmationWithBatches: T.LayerConfirmResult = {
+  ...legacyConfirmation, confirmed_batches: [upstreamChange.batch_id],
+};
+const confirmationWithoutBatches: T.LayerConfirmResult = { ...legacyConfirmation, confirmed_batches: [] };
+
+const legacyDiscussion: T.DiscussionResult = {
+  mode: 'discussion-context', version: 'v1.0', layer: 'fsd', id: '[FSD]-consumer',
+  parent: '[PRD]-consumer', background: 'Existing module design', context_token: 'opaque',
+};
+const oldEvolutionContext: T.EvolutionContext = {
+  protocol: 'spec-evolution/1', original_request: 'Explain how failed reviews are handled.',
+  source_revision: 'before-confirmation',
+  scope: { root_id: '[PRD]-consumer', file: 'prd/[PRD]-consumer.md', layer: 'prd' },
+  required_decisions: [], sources: [], relations: [], before_relations: [], pending: [],
+  bindings: { artifacts: [], tests: [] }, before_bindings: { artifacts: [], tests: [] },
+  interfaces: [], dependency_uses: [], before_interfaces: [], before_dependency_uses: [],
+  required_test_targets: [], allowed_new_root: '[PRD]-consumer',
+};
+const prdDiscussion: T.EvolutionDiscussionResult = {
+  ...legacyDiscussion, layer: 'prd', id: '[PRD]-consumer', parent: null, evolution: oldEvolutionContext,
+};
+const compatibilityDiscussion: T.EvolutionDiscussionResult = {
+  ...legacyDiscussion,
+  evolution: {
+    ...oldEvolutionContext,
+    scope: { root_id: '[FSD]-consumer', file: 'fsd/[FSD]-consumer.md', layer: 'fsd' },
+    allowed_new_root: '[FSD]-consumer',
+  },
+};
+const noRelatedChanges: T.EvolutionContext = { ...compatibilityDiscussion.evolution, upstream_changes: [] };
+const contextWithChange: T.EvolutionContext = {
+  ...compatibilityDiscussion.evolution,
+  upstream_changes: [
+    upstreamChange,
+    { ...upstreamChange, source_id: '[FSD]-consumer:previous_design', before: 'Previous design', after: null },
+  ],
+};
+
 async function applyPrdDifference(proposal: 'add' | 'modify' | 'modify-with-digest' | 'empty'): Promise<void> {
   const id = '[PRD]-consumer';
   const userRequest = 'The existing requirement should explain what to do when a review fails.';
@@ -237,6 +321,9 @@ async function inspect(): Promise<void> {
 }
 void memory;void file;void deletion;void written;void review;void preview;void execute;void ordinary;void decision;
 void applyPrdDifference;void retireMigrationSource;void originResolution;void evidenceWithoutLog;void inspect;
+void readLowerLayerChanges; void readConfirmedBatches;
+void confirmationWithBatches; void confirmationWithoutBatches;
+void prdDiscussion; void noRelatedChanges; void contextWithChange;
 `;
 
 describe("quality_api_types_tests", () => {
@@ -298,6 +385,20 @@ const missingPlacement: T.Decision = { ...edit, action: 'add' };
 const addWithDigest: T.Decision = { ...edit, action: 'add', placement: { file: 'prd/[PRD]-consumer.md', after_chunk: null }, before_hash: historicalDecision.before_hash };
 // @ts-expect-error a discussion source still includes its old digest
 const unboundSource: T.EvolutionContext['required_decisions'][number] = { id };
+// @ts-expect-error the source revision must be a string
+const invalidSourceRevision: UpstreamChange = { ...upstreamChange, source_revision: 17 };
+// @ts-expect-error the confirmed revision must be a string
+const invalidConfirmedRevision: UpstreamChange = { ...upstreamChange, revision: 17 };
+const { source_id: omittedSourceId, ...changeWithoutSourceId } = upstreamChange;
+// @ts-expect-error an upstream change must identify the source chunk
+const unboundUpstreamChange: UpstreamChange = changeWithoutSourceId;
+// @ts-expect-error confirmed batch IDs are strings
+const invalidConfirmedBatches: T.LayerConfirmResult = { ...legacyConfirmation, confirmed_batches: [17] };
+// @ts-expect-error callers cannot supply their own list of upstream changes
+api.fsd.create({ id: '[FSD]-consumer', evolution: { protocol: 'spec-evolution/1', kind: 'analyze', upstream_changes: [] } });
+// @ts-expect-error callers cannot select the batch IDs reported by confirmation
+api.fsd.confirm({ confirmed_batches: [] });
+void invalidSourceRevision; void invalidConfirmedRevision; void omittedSourceId; void unboundUpstreamChange; void invalidConfirmedBatches;
 const migrationChoice = { source_id: id, action: 'retire', reason: 'Retire old source' } as const;
 // @ts-expect-error a migration disposition still requires the original digest
 const unboundMigration: T.MigrationDispositions['chunks'][number] = { ...migrationChoice, target_ids: [] };

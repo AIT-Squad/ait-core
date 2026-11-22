@@ -729,6 +729,17 @@ export interface EvolutionContext {
   protocol: Profile;
   original_request: string;
   source_revision: string;
+  /** Present for ordinary FSD/TDD analysis. An empty array means no related confirmed changes. */
+  upstream_changes?: {
+    batch_id: string;
+    source_id: string;
+    source_revision: string;
+    revision: string;
+    target_ids: string[];
+    reasons: string[];
+    before: string | null;
+    after: string | null;
+  }[];
   scope: { root_id: string; file: string; layer: DocLayer };
   required_decisions: { id: string; before_hash: string }[];
   sources: SourceItem[];
@@ -932,6 +943,8 @@ export interface RollbackResult {
 
 export type VersionRevertResult = LegacyVersionRevertResult & { rollback?: RollbackResult };
 export type LayerConfirmResult = LegacyLayerConfirmResult & {
+  /** IDs of the change batches confirmed by this call. Legacy results may omit this field. */
+  confirmed_batches?: string[];
   interface_review?: InterfaceReviewStatus;
 };
 export type LayerRevertResult = LegacyLayerRevertResult & { rollback?: RollbackResult };
