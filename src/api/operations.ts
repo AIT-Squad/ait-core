@@ -35,6 +35,7 @@ class UsageError extends Error {
 const nonemptyString = z.string().refine((value) => value.trim().length > 0, "字符串不能为空");
 const versionName = z.string().regex(/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/, "版本名须为vMAJOR.MINOR");
 const selectedVersionName = z.union([versionName, z.literal("baseline")]);
+const contentMode = z.enum(["inline", "references"]);
 const noInput = z.object({}).strict();
 const versionInput = z.object({ version: versionName }).strict();
 const optionalVersionInput = z.object({ version: versionName.optional() }).strict();
@@ -76,6 +77,7 @@ const prepareInput = z.object({
   tddRootId: nonemptyString,
   version: selectedVersionName.optional(),
   output: z.enum(["memory", "file"]).optional(),
+  contentMode: contentMode.optional(),
 }).strict();
 const graphInput = z.object({
   target: nonemptyString,
@@ -127,7 +129,7 @@ const artifactProjectPath = nonemptyString.refine((value) => !value.includes("\0
   !value.startsWith("/") && !/^[a-z]:/i.test(value) &&
   value.split("/").every((part) => part !== "" && part !== "." && part !== ".."), "制品路径须为规范项目相对路径");
 const evolution = z.discriminatedUnion("kind", [
-  z.object({ protocol: z.literal("spec-evolution/1"), kind: z.literal("analyze"), userRequest: nonemptyString.optional(), includeChunkIds: z.array(nonemptyString).optional(), includeArtifactPaths: z.array(artifactProjectPath).max(1).optional(), originId: originId.optional() }).strict(),
+  z.object({ protocol: z.literal("spec-evolution/1"), kind: z.literal("analyze"), contentMode: contentMode.optional(), userRequest: nonemptyString.optional(), includeChunkIds: z.array(nonemptyString).optional(), includeArtifactPaths: z.array(artifactProjectPath).max(1).optional(), originId: originId.optional() }).strict(),
   z.object({ protocol: z.literal("spec-evolution/1"), kind: z.literal("apply"), userRequest: nonemptyString.optional(), includeChunkIds: z.array(nonemptyString).optional(), includeArtifactPaths: z.array(artifactProjectPath).max(1).optional(), decisions: z.array(decision), graph: graphChanges, migration: migrationDispositions.optional(), originId: originId.optional(), originResolution: originResolution.optional() }).strict(),
 ]).superRefine((value, context) => {
   if (Object.hasOwn(value, "originId") && value.originId === undefined) {
@@ -421,6 +423,7 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
         tddRoot: value.tddRootId,
         ...(version === undefined ? {} : { version }),
         ...(value.output === undefined ? {} : { output: value.output }),
+        ...(value.contentMode === undefined ? {} : { contentMode: value.contentMode }),
       });
     }
     case "graph.query": {
@@ -660,7 +663,7 @@ function layerOperationFile(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "m
   return file;
 }
 
-function uniqueRoot(snapshot: Specs.Snapshot, file: string): string {
+function uniqueRoot(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "migration" | "retiring">, file: string): string {
   const current = snapshot.chunks.filter((chunk) => chunk.file === file && chunk.role === "root");
   const root = current.length > 0 ? current : [...(snapshot.migration?.sourceChunks ?? []), ...snapshot.retiring.flatMap((slice) => slice.chunks)]
     .filter((chunk) => chunk.file === file && chunk.role === "root").filter((chunk, index, all) => all.findIndex((entry) => entry.id === chunk.id) === index);
@@ -987,7 +990,8 @@ function stagedDeletionRoots(snapshot: Pick<Specs.Snapshot, "continuation" | "re
   ])].sort();
 }
 
-function projectedBindings(snapshot: Specs.Snapshot, bindings: { artifacts: Specs.ArtifactBinding[]; tests: Specs.TestCoverage[] },
+function projectedBindings(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "migration" | "retiring">,
+  bindings: { artifacts: Specs.ArtifactBinding[]; tests: Specs.TestCoverage[] },
   sourceRoot: (file: string) => string = (file) => uniqueRoot(snapshot, file)): Public.EvolutionContext["bindings"] {
   return { artifacts: bindings.artifacts.map((item) => ({ tdd_root: item.owner, target_file: item.target })),
     tests: bindings.tests.map((test) => ({ test_chunk: test.test, kind: test.kind,
@@ -996,9 +1000,9 @@ function projectedBindings(snapshot: Specs.Snapshot, bindings: { artifacts: Spec
 }
 
 /** Bind a required decision to its writable owner source, not an earlier context item. */
-function discussionDecisionHash(snapshot: Specs.Snapshot, context: Layers.Discussion["input"], id: string): string {
+function discussionDecisionHash(snapshot: Layers.LayerApplyFacts, context: Layers.Discussion["input"], id: string): string {
   const originId = context.scope.kind === "prd" ? undefined : context.scope.originId;
-  let chunks: readonly Specs.Chunk[], documents: readonly Specs.DocumentSnapshot[], view: "before" | "current";
+  let chunks: readonly Layers.LayerApplyFacts["chunks"][number][], documents: readonly Specs.DocumentSnapshot[], view: "before" | "current";
   if (originId !== undefined) {
     const layer = context.scope.kind === "decompose" ? "fsd" : context.scope.kind;
     const selected = originalDecisionSource(snapshot, originId, layer)!;
@@ -1013,13 +1017,15 @@ function discussionDecisionHash(snapshot: Specs.Snapshot, context: Layers.Discus
   const matches = chunks.filter((chunk) => chunk.id === id);
   if (matches.length !== 1) return rejected(matches.length === 0 ? "SOURCE_MISSING" : "SOURCE_INVALID", "Discussion required decision has no unique writable chunk source");
   const chunk = matches[0]!, expected = chunk.source;
+  const index = view === "current" ? snapshot.index : undefined;
   const sourceDocuments = documents.filter((document) => document.file === chunk.file &&
-    sourceIdentity(document.version) === sourceIdentity(expected.version));
-  if (expected.file !== chunk.file || expected.chunk !== id || sourceDocuments.length !== 1 ||
-      sourceDocuments[0]!.chunks.filter((range) => range.id === id && range.sha256 === expected.sha256).length !== 1) {
+    (index !== undefined || sourceIdentity(document.version) === sourceIdentity(expected.version)));
+  const document = sourceDocuments[0];
+  if (expected.file !== chunk.file || expected.chunk !== id || sourceDocuments.length !== 1 || document === undefined ||
+      document.chunks.filter((range) => range.id === id && range.sha256 === expected.sha256).length !== 1 ||
+      index !== undefined && !index.documents.some(({ file, sha256 }) => file === document.file && sha256 === document.sha256)) {
     return rejected("SOURCE_INVALID", "Discussion required decision has inconsistent owner document identity");
   }
-  const document = sourceDocuments[0]!;
   let complete = false;
   for (const item of context.items) {
     if (item.view !== view || view === "current" && item.state !== "active" ||
@@ -1033,7 +1039,7 @@ function discussionDecisionHash(snapshot: Specs.Snapshot, context: Layers.Discus
       return rejected("SOURCE_INVALID", "Discussion required decision has conflicting source identities");
     }
     if (item.projection === "document" ? item.source.sha256 !== document.sha256 || item.content !== document.content ||
-        sourceIdentity(item.source.version) !== sourceIdentity(document.version)
+        sourceIdentity(item.source.version) !== sourceIdentity(index === undefined ? document.version : expected.version)
       : item.content !== chunk.content) return rejected("SOURCE_INVALID", "Discussion required decision lacks its exact complete source bytes");
     complete = true;
   }
@@ -1086,9 +1092,35 @@ function discussionMigrationDispositions(context: Layers.Discussion["input"], la
     .map((chunk) => ({ id: chunk.id, file: chunk.file, layer: chunk.layer, hash: chunk.source.sha256 }));
 }
 
-function discussionProjection(command: Layers.LayerCommandContext, discussion: Layers.Discussion, pending: Protocol.Issue[], expectedRoot: string,
+function discussionPendingProjection(snapshot: Layers.LayerApplyFacts, issues: Protocol.Issue[],
+  targetStates: Layers.Discussion["input"]["targetStates"]): Public.PendingScope[] {
+  const pending = projectPending(snapshot, issues);
+  if (targetStates === undefined || targetStates.length === 0) return pending;
+
+  const scopesByTarget = new Map(pending.flatMap((scope) => scope.causes.map((id) =>
+    [JSON.stringify([scope.file, id]), scope] as const)));
+  for (const { file, id, state, blocked_by, sources } of targetStates) {
+    const target = { id, state, blocked_by: [...blocked_by],
+      sources: sources.map(({ source_id, confirmation_id, batch_id }) => ({ source_id, confirmation_id, batch_id })) };
+    const scope = scopesByTarget.get(JSON.stringify([file, id]));
+    if (scope !== undefined) {
+      scope.targets = [target];
+      continue;
+    }
+    const roots = snapshot.chunks.filter((chunk) => chunk.file === file && chunk.role === "root");
+    const root = roots[0];
+    if (roots.length !== 1 || root === undefined) {
+      return rejected("SOURCE_INVALID", "Pending discussion target has no unique specification file root");
+    }
+    pending.push({ root_id: root.id, file, layer: root.layer, causes: [id],
+      reason: "Affected specification requires analysis of its confirmed upstream sources.", targets: [target] });
+  }
+  return pending;
+}
+
+function discussionProjection(command: Layers.LayerApplyCommandContext, discussion: Layers.Discussion, pending: Protocol.Issue[], expectedRoot: string,
   includeChunkIds: readonly string[], artifactPaths?: readonly string[]): Public.EvolutionContext {
-  const snapshot = command.current.semantic;
+  const snapshot = Layers.layerApplyFacts(command);
   const context = discussion.input;
   const artifactSources = discussionArtifactSources(context, artifactPaths);
   const file = context.scope.file;
@@ -1127,13 +1159,14 @@ function discussionProjection(command: Layers.LayerCommandContext, discussion: L
     ...(upstreamChanges === undefined ? {} : { upstream_changes: upstreamChanges }),
     scope: { root_id: root?.id ?? expectedRoot, file, layer },
     required_decisions: required, sources, relations: context.relations.map((edge) => ({ ...edge })), before_relations: context.beforeRelations.map((edge) => ({ ...edge })),
-    pending: projectPending(snapshot, pending), bindings: projectedBindings(snapshot, context.bindings), before_bindings: projectedBindings(snapshot, context.beforeBindings, originalRoot),
+    pending: discussionPendingProjection(snapshot, pending, context.targetStates),
+    bindings: projectedBindings(snapshot, context.bindings), before_bindings: projectedBindings(snapshot, context.beforeBindings, originalRoot),
     interfaces: context.interfaceExports.map((value) => ({ boundary_chunk: value.boundary, symbol: value.symbol, definition_chunk: value.definition, implementation_chunk: value.implementation })),
     dependency_uses: context.dependencyUses.map((value) => ({ consumer_chunk: value.consumer, provider_chunk: value.provider, symbols: [...value.symbols], boundary_consumer: value.boundaryConsumer, boundary_provider: value.boundaryProvider })),
     before_interfaces: context.beforeInterfaceExports.map((value) => ({ boundary_chunk: value.boundary, symbol: value.symbol, definition_chunk: value.definition, implementation_chunk: value.implementation })),
     before_dependency_uses: context.beforeDependencyUses.map((value) => ({ consumer_chunk: value.consumer, provider_chunk: value.provider, symbols: [...value.symbols], boundary_consumer: value.boundaryConsumer, boundary_provider: value.boundaryProvider })),
     required_test_targets: context.bindings.tests.map((test) => test.test), allowed_new_root: expectedRoot,
-    ...optionalPendingOrigins(snapshot),
+    ...("kind" in command ? indexedPendingOrigins(snapshot) : optionalPendingOrigins(command.current.semantic)),
     ...(context.migration === undefined ? {} : { migration: {
       protocol: "spec-migration/1", baseline_fingerprint: context.migration.baselineFingerprint,
       source_profile: "legacy-v019", target_profile: "spec-evolution/1",
@@ -1144,6 +1177,40 @@ function discussionProjection(command: Layers.LayerCommandContext, discussion: L
       ...(artifactSources === undefined ? {} : { artifact_sources: artifactSources }),
       auxiliary_files: context.migration.auxiliaryFiles.map((file) => ({ ...file })), dispositions: context.migration.dispositions,
     } }) };
+}
+
+function referencedDiscussion(identity: Omit<Public.ReferencedDiscussion, "mode" | "texts" | "background_refs" | "evolution">,
+  background: string[], context: Public.EvolutionContext): Public.ReferencedDiscussion {
+  const texts: string[] = [];
+  const references = new Map<string, Public.TextRef>();
+  const reference = (text: string): Public.TextRef => {
+    const existing = references.get(text);
+    if (existing !== undefined) return existing;
+    const bytes = Buffer.from(text, "utf8");
+    if (bytes.toString("utf8") !== text) return rejected("SOURCE_INVALID", "Discussion contains invalid UTF-8 text");
+    const value = { text_index: texts.length, start_byte: 0, end_byte: bytes.length };
+    references.set(text, value);
+    texts.push(text);
+    return value;
+  };
+  const withContentRef = <T extends { content: string }>({ content, ...fields }: T): Public.WithContentRef<T> =>
+    ({ ...fields, content_ref: reference(content) });
+
+  const background_refs = background.map(reference);
+  const { sources, upstream_changes, migration, ...facts } = context;
+  const evolution: Public.ReferencedContext = {
+    ...facts,
+    sources: sources.map(withContentRef),
+    ...(upstream_changes === undefined ? {} : { upstream_changes: upstream_changes.map(({ before, after, ...source }) => ({
+      ...source, before_ref: before === null ? null : reference(before), after_ref: after === null ? null : reference(after),
+    })) }),
+  };
+  if (migration !== undefined) {
+    const { sources, artifact_sources, ...facts } = migration;
+    evolution.migration = { ...facts, sources: sources.map(withContentRef),
+      ...(artifact_sources === undefined ? {} : { artifact_sources: artifact_sources.map(withContentRef) }) };
+  }
+  return { ...identity, mode: "discussion-context-references", texts, background_refs, evolution };
 }
 
 async function projectInitProjection(result: ProjectInitResult, status: "fresh" | "existing"): Promise<Public.InitResult> {
@@ -1299,8 +1366,9 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       ...(evolving.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: evolving.includeArtifactPaths }),
     };
     if (evolving.kind === "analyze") {
-      const context = take(await Layers.readLayerCommandContext({ project }));
-      const snapshot = context.current.semantic;
+      const context = take(await Layers.readLayerDiscussionContext({ project, layer,
+        ...(evolving.originId === undefined ? {} : { originId: evolving.originId }) }));
+      const snapshot = Layers.layerApplyFacts(context);
       if (options.includeArtifactPaths !== undefined && snapshot.migration === undefined) {
         throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
       }
@@ -1319,21 +1387,31 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
         if (parent === undefined) return rejected("MISSING_ENDPOINT", "TDD has no declared details parent");
         scope = { kind: "tdd", file, parent, ...sourceScope };
       }
+      const discussion = take(await Layers.reviewLayerInContext({ project, layer, request, scope, ...options }, context));
+      // Only the historical lifecycle needs to reconstruct pending from its recorded changes.
       const pending = context.working === null
         ? take(await Layers.readLayerLifecycleView({ project, version: context.header.version })).pending
         : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING");
-      const discussion = take(await Layers.reviewLayerInContext({ project, layer, request, scope, ...options }, context));
       const evolutionContext = discussionProjection(context, discussion, pending, id,
         evolving.includeChunkIds ?? [], evolving.includeArtifactPaths);
-      let background = discussion.input.items.map((item) => item.content).join("\n\n");
+      const background: string[] = [];
+      for (const item of discussion.input.items) {
+        if (background.length > 0) background.push("\n\n");
+        background.push(item.content);
+      }
       const testArtifact = discussion.input.testArtifact;
       if (testArtifact?.state === "loaded") {
-        background += "\n\n## 现行测试文件\n\n" + testArtifact.target + "\n\n" + testArtifact.content;
+        background.push("\n\n## 现行测试文件\n\n", testArtifact.target, "\n\n", testArtifact.content);
       }
       const artifactSources = evolutionContext.migration?.artifact_sources;
-      return { mode: "discussion-context", version: context.header.version, layer, id, parent: "parent" in scope ? scope.parent ?? null : null,
-        background: artifactSources === undefined ? background : background + "\n\n## 原制品来源\n\n" + JSON.stringify(artifactSources, null, 2),
-        context_token: discussion.contextToken, evolution: evolutionContext };
+      if (artifactSources !== undefined) {
+        background.push("\n\n## 原制品来源\n\n", JSON.stringify(artifactSources, null, 2));
+      }
+      const identity = { version: context.header.version, layer, id, parent: "parent" in scope ? scope.parent ?? null : null,
+        context_token: discussion.contextToken };
+      if (evolving.contentMode === "references") return referencedDiscussion(identity, background, evolutionContext);
+      return { ...identity, mode: "discussion-context", background: background.join(""),
+        evolution: evolutionContext } satisfies Public.EvolutionDiscussionResult;
     }
     const { context, scope } = take(await Layers.readLayerApplyContext({
       project, layer, contextToken: value.contextToken!, sources: applyMutationSources(evolving), ...options,
@@ -1362,7 +1440,12 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     }
     const changes = toChanges(snapshot, file, evolving, original);
     execution.effectsPossible = true;
-    const applied = take(await Layers.applyLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes, ...options }, context));
+    const result = await Layers.applyLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes, ...options }, context);
+    // Only the ordinary apply owner reports a blocked target in this specification file.
+    const blockedTarget = !result.ok && layer !== "prd" && evolving.originId === undefined && snapshot.migration === undefined &&
+      result.code === "IMPACT_UNRESOLVED" && result.details?.effect === "none" && result.details.issues.some((issue) =>
+        issue.code === "IMPACT_UNRESOLVED" && issue.severity === "block" && issue.file === file && issue.chunk !== undefined);
+    const applied = take(blockedTarget ? { ...result, code: "SPEC_INVALID" as const } : result);
     const after = Layers.layerApplyFacts(context);
     const changed = new Set(applied.changed);
     const beforeDeletions = new Set(stagedDeletionRoots(snapshot));
@@ -1635,7 +1718,9 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
       execution.effectsPossible = true;
       const result = take(await owner.prepareGeneration({ project, tdd: chunk.file,
         ...(value.version === undefined ? {} : { version: value.version }),
-        output: value.output ?? "memory", ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) }));
+        output: value.output ?? "memory",
+        ...(value.contentMode === undefined ? {} : { contentMode: value.contentMode }),
+        ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) }));
       if (result.mode !== "prepare") return rejected("SOURCE_INVALID", "Generation owner returned the wrong branch");
       const delivery = result.delivery, ref = delivery.record.version;
       const document = [...current.documents, ...current.retiring.flatMap((slice) => slice.documents), ...(current.migration?.sourceDocuments ?? [])]
@@ -1646,10 +1731,10 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
           : path.join(path.dirname(project.docsRoot), "versions", document.version.id, chunk.file), generation_token: delivery.token,
         ...(delivery.record.artifactAction === "delete" ? { artifact_action: "delete", before_artifact_sha256: delivery.record.beforeArtifactSha256 } : {}) };
       if (delivery.output === "file") return { ...metadata, bundle_path: delivery.path };
-      const artifact = take(await Generation.inspectArtifact({ project, target: delivery.record.target }));
-      if (artifact.state === "unreadable") return take({ ok: false, code: "READ_FAILED", error: artifact.issue.message,
-        details: { effect: "partial", retryable: false, issues: [artifact.issue] } });
-      return { ...metadata, content: delivery.content, target_state: artifact.state };
+      const content = typeof delivery.content === "string" ? delivery.content
+        : (await import("../new-model/codegen.js")).encodeGenerationContentReferences(delivery.content).toString("utf8");
+      const target_state = delivery.record.beforeArtifactSha256 === null ? "absent" : "loaded";
+      return { ...metadata, content, target_state } satisfies Public.MemoryDelivery;
     }
     const value = parsed as Public.GenerationReceiptInput;
     const binding = take(await Generation.resolveGenerationToken({ project, generationToken: value.generationToken }));

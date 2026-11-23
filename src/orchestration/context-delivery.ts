@@ -4,21 +4,27 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { DeliveryPointer, MemoryDelivery } from "../api/types.js";
+import type { Bundle as GenerationSources } from "../context/sources.js";
 import { reportProgress, type ProgressStage } from "../foundation/progress.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import type * as Foundation from "../foundation/types.js";
 import {
   buildGenerationContext,
+  buildGenerationContentReferences,
   codegenPrepare,
+  encodeGenerationContentReferences,
+  type ArtifactText,
   type CodegenBundle,
   type ContextRole,
+  type GenerationContentReferences,
   type GenerationContext,
+  type ReferencedGenerationContext,
 } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
 import { SpecsSnapshotSchema, type Specs } from "../doc-model/schemas.js";
 import { readSpecSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
-import { readVersionSnapshot } from "../versioning/version-manager.js";
+import { readVersionHeader } from "../versioning/version-manager.js";
 import {
   issueGenerationToken,
   planDeliveryRegistration,
@@ -121,6 +127,7 @@ function renderBundle(root: ProjectRoot, bundle: CodegenBundle): string {
 
 export interface PreparedDelivery {
   schema: "ait-prepared-delivery/2";
+  contentMode?: "references";
   context: GenerationContext;
   registration: PreparedDeliveryRegistration;
   carrier:
@@ -133,11 +140,28 @@ export interface PreparedDelivery {
   fingerprint: Protocol.Sha256;
 }
 
-interface NewPlanInput {
-  context: GenerationContext;
-  snapshot: Specs.Snapshot;
+type InlinePreparedDelivery = PreparedDelivery & { contentMode?: undefined };
+
+export type ContextDelivery = Exclude<Delivery, { output: "memory" }> |
+  (Omit<Extract<Delivery, { output: "memory" }>, "content"> & { content: string | GenerationContentReferences });
+
+interface DeliveryPlanOptions {
   output?: "memory" | "file";
   artifactAction?: "write" | "delete";
+  contentMode?: "inline" | "references" | undefined;
+}
+
+interface NewPlanInput extends DeliveryPlanOptions {
+  context: GenerationContext;
+  snapshot: Specs.Snapshot;
+}
+
+interface ArtifactDeliveryPlanInput extends DeliveryPlanOptions {
+  snapshot: Specs.Snapshot;
+  tdd: Protocol.SpecFile;
+  artifact: ArtifactText;
+  before?: Specs.Snapshot;
+  selectedSources?: GenerationSources;
 }
 
 interface NewPrepareInput {
@@ -234,6 +258,7 @@ function checkedContext(input: {
   context: GenerationContext;
   snapshot: Specs.Snapshot;
   artifactAction: "write" | "delete";
+  contentMode?: "inline" | "references" | undefined;
 }): Protocol.Result<GenerationContext> {
   const context = plainRecord(input.context);
   const required = [
@@ -287,20 +312,27 @@ function checkedContext(input: {
       })
     : undefined;
   if (before !== undefined && !before.ok) return before;
-  const built = buildGenerationContext({
+  const source = {
     snapshot: input.snapshot,
     tdd: input.context.tdd,
     artifact: input.context.artifact,
     artifactAction: input.artifactAction,
     ...(before === undefined ? {} : { before: before.data }),
-  });
+  };
+  const built = buildGenerationContext(source);
   if (!built.ok) return built;
   if (canonical(built.data) !== canonical(input.context)) {
     return failure("STALE_INPUT", "GenerationContext differs from its complete current sources or target", {
       file: input.context.tdd,
     });
   }
-  return success(structuredClone(built.data));
+  if (input.contentMode !== "references") return built;
+  const referenced = buildGenerationContentReferences(source);
+  return referenced.ok ? success(referenceRegistrationContext(referenced.data)) : referenced;
+}
+
+function referenceRegistrationContext(context: ReferencedGenerationContext): GenerationContext {
+  return { ...context, content: encodeGenerationContentReferences(context.content).toString("utf8") };
 }
 
 function fileCarrier(
@@ -350,13 +382,68 @@ function preparedFingerprint(value: Omit<PreparedDelivery, "fingerprint">): Prot
   return sha256(canonical(value));
 }
 
+function validDeliveryOptions(input: Record<string, unknown>): boolean {
+  return (input.contentMode === undefined || input.contentMode === "inline" || input.contentMode === "references") &&
+    (input.output === undefined || input.output === "memory" || input.output === "file") &&
+    (input.artifactAction === undefined || input.artifactAction === "write" || input.artifactAction === "delete");
+}
+
+async function planPreparedContext(context: GenerationContext, snapshot: Specs.Snapshot,
+  options: DeliveryPlanOptions): Protocol.AsyncResult<PreparedDelivery> {
+  const registration = await planDeliveryRegistration({ context, snapshot, artifactAction: options.artifactAction ?? "write" });
+  if (!registration.ok) return registration;
+  const carrier = await planCarrier({ project: snapshot.project, context, registration: registration.data, output: options.output ?? "memory" });
+  if (!carrier.ok) return carrier;
+  const prepared: Omit<PreparedDelivery, "fingerprint"> = {
+    schema: "ait-prepared-delivery/2",
+    ...(options.contentMode === "references" ? { contentMode: options.contentMode } : {}),
+    context,
+    registration: registration.data,
+    carrier: carrier.data,
+  };
+  return success({ ...prepared, fingerprint: preparedFingerprint(prepared) });
+}
+
+/** Assemble one carrier from the confirmed artifact and the current source selection. */
+export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+  try {
+    const object = plainRecord(input);
+    if (object === null || !exactKeys(object, ["snapshot", "tdd", "artifact"],
+      ["output", "artifactAction", "contentMode", "before", "selectedSources"]) || !validDeliveryOptions(object) ||
+      typeof object.tdd !== "string" || object.tdd.length === 0 || plainRecord(object.artifact) === null) {
+      return failure("USAGE_ERROR", "planDeliveryFromArtifact input is invalid", { field: "input" });
+    }
+    const snapshot = SpecsSnapshotSchema.safeParse(input.snapshot);
+    if (!snapshot.success) {
+      return failure("USAGE_ERROR", "snapshot must be a complete specification snapshot", { field: "input.snapshot" });
+    }
+    const artifactAction = input.artifactAction ?? "write";
+    const before = artifactAction === "delete" && input.before === undefined
+      ? resolveRetiringBeforeSnapshot({ snapshot: snapshot.data, tdd: input.tdd, target: input.artifact.target })
+      : success(input.before);
+    if (!before.ok) return before;
+    const source = { snapshot: snapshot.data, tdd: input.tdd, artifact: input.artifact, artifactAction,
+      ...(before.data === undefined ? {} : { before: before.data }),
+      ...(input.selectedSources === undefined ? {} : { selectedSources: input.selectedSources }) };
+    if (input.contentMode !== "references") {
+      const context = buildGenerationContext(source);
+      return context.ok ? await planPreparedContext(context.data, snapshot.data, input) : context;
+    }
+    const referenced = buildGenerationContentReferences(source);
+    if (!referenced.ok) return referenced;
+    return await planPreparedContext(referenceRegistrationContext(referenced.data), snapshot.data, input);
+  } catch (error) {
+    return failure("SOURCE_INVALID", "Unable to prepare delivery: " + String(error));
+  }
+}
+
+export function planDelivery(input: NewPlanInput & { contentMode?: "inline" | undefined }): Protocol.AsyncResult<InlinePreparedDelivery>;
+export function planDelivery(input: NewPlanInput): Protocol.AsyncResult<PreparedDelivery>;
 export async function planDelivery(input: NewPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
-    if (object === null || !exactKeys(object, ["context", "snapshot"], ["output", "artifactAction"]) ||
-        (object.output !== undefined && object.output !== "memory" && object.output !== "file") ||
-        (object.artifactAction !== undefined && object.artifactAction !== "write" &&
-         object.artifactAction !== "delete")) {
+    if (object === null || !exactKeys(object, ["context", "snapshot"], ["output", "artifactAction", "contentMode"]) ||
+        !validDeliveryOptions(object)) {
       return failure("USAGE_ERROR", "planDelivery input is invalid", { field: "input" });
     }
     const snapshot = SpecsSnapshotSchema.safeParse(object.snapshot);
@@ -366,28 +453,9 @@ export async function planDelivery(input: NewPlanInput): Protocol.AsyncResult<Pr
       });
     }
     const artifactAction = input.artifactAction ?? "write";
-    const context = checkedContext({ context: input.context, snapshot: snapshot.data, artifactAction });
+    const context = checkedContext({ context: input.context, snapshot: snapshot.data, artifactAction, contentMode: input.contentMode });
     if (!context.ok) return context;
-    const registration = await planDeliveryRegistration({
-      context: context.data,
-      snapshot: snapshot.data,
-      artifactAction,
-    });
-    if (!registration.ok) return registration;
-    const carrier = await planCarrier({
-      project: snapshot.data.project,
-      context: context.data,
-      registration: registration.data,
-      output: input.output ?? "memory",
-    });
-    if (!carrier.ok) return carrier;
-    const prepared: Omit<PreparedDelivery, "fingerprint"> = {
-      schema: "ait-prepared-delivery/2",
-      context: context.data,
-      registration: registration.data,
-      carrier: carrier.data,
-    };
-    return success({ ...prepared, fingerprint: preparedFingerprint(prepared) });
+    return await planPreparedContext(context.data, snapshot.data, input);
   } catch (error) {
     return failure("SOURCE_INVALID", "Unable to prepare delivery: " + String(error));
   }
@@ -396,7 +464,8 @@ export async function planDelivery(input: NewPlanInput): Protocol.AsyncResult<Pr
 function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
   const object = plainRecord(value);
   if (object === null ||
-      !exactKeys(object, ["schema", "context", "registration", "carrier", "fingerprint"]) ||
+      !exactKeys(object, ["schema", "context", "registration", "carrier", "fingerprint"], ["contentMode"]) ||
+      (object.contentMode !== undefined && object.contentMode !== "references") ||
       object.schema !== "ait-prepared-delivery/2" || typeof object.fingerprint !== "string" ||
       plainRecord(object.context) === null || plainRecord(object.registration) === null ||
       plainRecord(object.carrier) === null) {
@@ -425,6 +494,7 @@ function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
     const record = registration.record;
     const context = prepared.context;
     if (!/^gdl_[0-9a-f]{32}$/.test(record.id) ||
+        pathIdentity(path.resolve(registration.writes.scope.root)) !== pathIdentity(path.resolve(registration.project.cwd)) ||
         !sameVersion(registration.version, context.version) ||
         !sameVersion(record.version, context.version) ||
         registration.sourceRevision !== context.revision ||
@@ -461,7 +531,69 @@ function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
   return success(prepared);
 }
 
-async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncResult<Delivery> {
+type FileDeliveryCarrier = Extract<PreparedDelivery["carrier"], { output: "file" }>;
+
+async function discardDeliveryFile(carrier: FileDeliveryCarrier, createdDirectory: boolean,
+  reason: Protocol.Failure): Promise<Protocol.Failure> {
+  const cleanupIssues: Protocol.Issue[] = [];
+  const recordError = (error: unknown, file: string): void => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      cleanupIssues.push({ code: "WRITE_FAILED", message: String(error), file, severity: "block" });
+    }
+  };
+  try { await fs.promises.unlink(carrier.path); }
+  catch (error) { recordError(error, carrier.path); }
+  if (createdDirectory) {
+    const directory = path.dirname(carrier.path);
+    try { await fs.promises.rmdir(directory); }
+    catch (error) { recordError(error, directory); }
+  }
+  return { ...reason, details: {
+    issues: [...(reason.details?.issues ?? [{ code: reason.code, message: reason.error, severity: "block" }]), ...cleanupIssues],
+    retryable: reason.details?.retryable ?? false,
+    effect: cleanupIssues.length > 0 || reason.details?.effect === "partial" ? "partial" : "rolled-back",
+  } };
+}
+
+async function writePreparedDelivery(prepared: PreparedDelivery): Protocol.AsyncResult<null> {
+  const { carrier, registration, context } = prepared;
+  if (carrier.output === "memory") {
+    const registered = await applyFileSets({ fileSets: [registration.writes] });
+    return registered.ok ? success(null) : registered;
+  }
+
+  let createdDirectory = false;
+  try { await fs.promises.lstat(path.dirname(carrier.path)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return failure("READ_FAILED", "Unable to inspect the bundle directory: " + String(error), { file: carrier.path });
+    }
+    createdDirectory = true;
+  }
+  const written = await applyFileSets({ fileSets: [carrier.writeSet] });
+  if (!written.ok) return written;
+  try {
+    const actual = await fs.promises.readFile(carrier.path);
+    if (actual.byteLength !== context.bytes || sha256(actual) !== context.sha256) {
+      return discardDeliveryFile(carrier, createdDirectory,
+        failure("DELIVERY_FAILED", "Stored bundle differs from the prepared delivery bytes", { file: carrier.path }));
+    }
+  } catch (error) {
+    return discardDeliveryFile(carrier, createdDirectory,
+      failure("READ_FAILED", "Unable to read the stored bundle: " + String(error), { file: carrier.path }));
+  }
+  try {
+    const registered = await applyFileSets({ fileSets: [registration.writes] });
+    return registered.ok ? success(null) : discardDeliveryFile(carrier, createdDirectory, registered);
+  } catch (error) {
+    const reason = failure("WRITE_FAILED", "Unable to publish the generation delivery: " + String(error));
+    return discardDeliveryFile(carrier, createdDirectory, {
+      ...reason, details: { ...reason.details!, effect: "partial" },
+    });
+  }
+}
+
+async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncResult<ContextDelivery> {
   const object = plainRecord(input);
   if (object === null || !exactKeys(object, ["prepared"])) {
     return failure("USAGE_ERROR", "prepareDelivery requires only prepared", { field: "input" });
@@ -469,15 +601,16 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
   const parsed = checkedPrepared(object.prepared);
   if (!parsed.ok) return parsed;
   const prepared = parsed.data;
+  let memoryContent: string | GenerationContentReferences = prepared.context.content;
   try {
     const registration = prepared.registration;
     if (registration.version.kind === "version") {
-      const version = await readVersionSnapshot({
+      const version = await readVersionHeader({
         project: registration.project,
         version: registration.version.id,
       });
       if (!version.ok) return version;
-      if (version.data.mergedAt !== null ||
+      if (version.data.merged ||
           (version.data.phase !== "tdd-confirm" && version.data.phase !== "version-confirmed")) {
         return failure("IMPACT_UNRESOLVED", "TDD must be confirmed in an unmerged version before delivery");
       }
@@ -485,33 +618,28 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
     const snapshot = await readSpecSnapshot({
       project: registration.project,
       version: registration.version,
+      expectedSemanticRevision: prepared.context.revision,
     });
     if (!snapshot.ok) return snapshot;
-    const context = checkedContext({
+    const valid = await revalidateDeliveryRegistration({
+      prepared: registration,
       context: prepared.context,
       snapshot: snapshot.data,
       artifactAction: registration.record.artifactAction,
     });
-    if (!context.ok) return context;
-    const valid = await revalidateDeliveryRegistration({
-      prepared: registration,
-      context: context.data,
-      snapshot: snapshot.data,
-      artifactAction: registration.record.artifactAction,
-    });
     if (!valid.ok) return valid;
+    if (prepared.contentMode === "references" && prepared.carrier.output === "memory") {
+      const content = JSON.parse(prepared.context.content) as GenerationContentReferences;
+      if (content.mode !== "generation-content-references" || !Array.isArray(content.texts) || !Array.isArray(content.content_refs)) {
+        return failure("SOURCE_INVALID", "Prepared reference carrier is invalid");
+      }
+      memoryContent = content;
+    }
   } catch (error) {
     return failure("SOURCE_INVALID", "Unable to validate delivery input: " + String(error));
   }
 
-  // The carrier precedes publication. A failed finite write combination restores
-  // the old ordinary record index together with this call's selected files.
-  const written = await applyFileSets({
-    fileSets: [
-      ...(prepared.carrier.output === "file" ? [prepared.carrier.writeSet] : []),
-      prepared.registration.writes,
-    ],
-  });
+  const written = await writePreparedDelivery(prepared);
   if (!written.ok) return written;
   const metadata = {
     record: prepared.registration.record,
@@ -521,7 +649,7 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
   };
   return success(prepared.carrier.output === "file"
     ? { ...metadata, output: "file", path: prepared.carrier.path }
-    : { ...metadata, output: "memory", content: prepared.context.content });
+    : { ...metadata, output: "memory", content: memoryContent });
 }
 
 /** Only the original read-only assembly may attribute a failure to zero effects. */
@@ -617,7 +745,8 @@ function legacyPrepareDelivery(
   }
 }
 
-export function prepareDelivery(input: NewPrepareInput): Protocol.AsyncResult<Delivery>;
+export function prepareDelivery(input: { prepared: InlinePreparedDelivery }): Protocol.AsyncResult<Delivery>;
+export function prepareDelivery(input: NewPrepareInput): Protocol.AsyncResult<ContextDelivery>;
 export function prepareDelivery(
   root: ProjectRoot,
   opts: DeliveryOptions & { output: "file" },
@@ -633,7 +762,7 @@ export function prepareDelivery(
 export function prepareDelivery(
   rootOrInput: ProjectRoot | NewPrepareInput,
   opts?: DeliveryOptions,
-): MemoryDelivery | DeliveryPointer | Protocol.AsyncResult<Delivery> {
+): MemoryDelivery | DeliveryPointer | Protocol.AsyncResult<ContextDelivery> {
   if (opts === undefined) {
     return executePreparedDelivery(rootOrInput as NewPrepareInput);
   }

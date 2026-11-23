@@ -41,8 +41,10 @@ import { resolveRetiringBeforeSnapshot } from "../src/orchestration/generation-r
 import { projectHistoricalSpecChange, proposeSpecChange } from "../src/specgraph/model.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import {
+  queryConfirmedImpact,
   queryImpact,
   traceImpact,
+  type ConfirmedImpactBatch,
 } from "../src/specgraph/queries.js";
 import {
   readMutationSnapshot,
@@ -2899,6 +2901,121 @@ describe("unit_codegen_prepare | pure discussion and generation contexts", () =>
     expect(deliveredFiles).not.toContain("tdd/[TDD]-isolated_b.md");
   });
 
+  it("preserves structural and same-parent contract sources across confirmations and limits private and dependency changes", () => {
+    const consumer = `${FSD_ROOT}:a`, provider = `${FSD_ROOT}:b`, independent = `${FSD_ROOT}:c`;
+    const childRoot = `${FSD_ROOT}-a`, consumption = `${childRoot}:impl`;
+    const providerImplementation = `${FSD_ROOT}-b:impl`;
+    const rootScope = { kind: "fsd" as const, file: ROOT_FSD_FILE, parent: PRD_ROOT };
+    const childScope = { kind: "decompose" as const, file: `fsd/${childRoot}.md`, parent: consumer, childRoot };
+    const oldDependency = { src: consumer, dst: provider, rel: "depends_on" } as const;
+    const newDependency = { src: consumer, dst: independent, rel: "depends_on" } as const;
+    const derives = { src: ISOLATION_A, dst: consumer, rel: "derives" } as const;
+    const origin = { source_id: ISOLATION_A, confirmation_id: "confirm-1", batch_id: "prd-batch-1" };
+    const independentOrigin = { source_id: ISOLATION_B, confirmation_id: "confirm-1", batch_id: "prd-batch-1" };
+    const laterOrigin = { source_id: ISOLATION_A, confirmation_id: "confirm-2", batch_id: "provider-batch-2" };
+    const notice = "Callers must handle a shared provider timeout.";
+    const initial = makePrdIsolationSnapshot({ jointImpact: {} });
+    const first = makePrdIsolationSnapshot({ a: "A_CONFIRMED_FIRST", b: "C_INDEPENDENT_FIRST", jointImpact: {} });
+    const roundTwo = { a: "A_CONFIRMED_SECOND", b: "C_INDEPENDENT_FIRST" };
+    const second = makePrdIsolationSnapshot({ ...roundTwo, jointImpact: { notice } });
+    const firstBatch: ConfirmedImpactBatch = { before: initial, after: first, sources: [origin, independentOrigin, origin] };
+    const secondBatch: ConfirmedImpactBatch = { before: first, after: second,
+      sources: [{ ...laterOrigin, parent: provider }], commonContracts: [provider] };
+    const blocked = expectOk(selectDiscussionTargets({ snapshot: second, scope: rootScope, confirmed: [],
+      impact: { batches: [firstBatch, secondBatch], pendingProviders: [provider] } }), "select both confirmed batches");
+    const consumerState = blocked.targetStates?.find(({ id }) => id === consumer);
+    expect(consumerState).toMatchObject({ file: ROOT_FSD_FILE, state: "blocked", blocked_by: [provider] });
+    expect(consumerState?.sources.map(({ reasons: _reasons, ...source }) => source)).toEqual([origin, laterOrigin]);
+    expect(consumerState?.sources[0]?.reasons).toContainEqual({
+      origin: ISOLATION_A, from: ISOLATION_A, to: consumer, relation: "derives", view: "current",
+    });
+    expect(consumerState?.sources[1]?.reasons).toContainEqual({
+      origin: ISOLATION_A, from: provider, to: consumer, relation: "depends_on", view: "current",
+    });
+    expect(blocked.targetStates?.filter(({ id }) => id === consumer)).toHaveLength(1);
+    expect(blocked.targetStates?.find(({ id }) => id === provider)).toMatchObject({ state: "ready", blocked_by: [] });
+    expect(blocked.targetStates?.find(({ id }) => id === independent)).toMatchObject({ state: "ready", blocked_by: [],
+      sources: [expect.objectContaining(independentOrigin)] });
+    expect(blocked.targets.find(({ confirmationId, source }) => confirmationId === "confirm-1" && source === ISOLATION_A))
+      .toMatchObject({ beforeRelations: expect.arrayContaining([derives]), relations: expect.arrayContaining([derives]) });
+    expect(blocked.targets.find(({ confirmationId }) => confirmationId === "confirm-2"))
+      .toMatchObject({ beforeRelations: expect.arrayContaining([oldDependency]), relations: expect.arrayContaining([oldDependency]) });
+
+    const ready = expectOk(selectDiscussionTargets({ snapshot: second, scope: rootScope, confirmed: [],
+      impact: { batches: [secondBatch] } }), "select the outstanding confirmation after provider acceptance");
+    expect(ready.targetStates?.find(({ id }) => id === consumer)).toMatchObject({ state: "ready", blocked_by: [],
+      sources: [expect.objectContaining(laterOrigin)] });
+    const structuralChild = expectOk(selectDiscussionTargets({ snapshot: first, scope: childScope, confirmed: [],
+      impact: { batches: [firstBatch] } }), "follow the accepted responsibility into its existing child");
+    expect(structuralChild.targetStates?.find(({ id }) => id === childRoot)?.sources).toEqual([expect.objectContaining(origin)]);
+
+    const sourceReader = vi.spyOn(chunkReaders, "parseSpecDocument");
+    try {
+      for (const [before, current, beforeRequirement, currentRequirement] of [
+        [initial, first, "A_ORIGINAL_REQUIREMENT", "A_CONFIRMED_FIRST"],
+        [first, second, "A_CONFIRMED_FIRST", "A_CONFIRMED_SECOND"],
+      ] as const) {
+        const discussion = expectOk(buildDiscussionInput({ scope: childScope, before, current,
+          request: "复核两次确认的需求原文及提供方契约" }), "read a confirmed pair with the real consumer closure");
+        const requirement = (view: "before" | "current") => discussion.items.find((item) =>
+          item.view === view && item.source.file === PRD_FILE && item.projection === "document");
+        expect(requirement("before")?.content).toContain(beforeRequirement);
+        expect(requirement("current")?.content).toContain(currentRequirement);
+        expect(discussion.requiredDecisions).not.toContain(provider);
+        if (current === second) {
+          const contract = discussion.items.filter((item) => item.source.chunk === provider && item.projection === "public-interface");
+          expect(contract.map(({ view }) => view).sort()).toEqual(["before", "current"]);
+          expect(contract.find(({ view }) => view === "before")?.content).not.toContain(notice);
+          expect(contract.find(({ view }) => view === "current")?.content).toBe(`${notice}\n` +
+            "export interface BInput { readonly value: string }\nexport function callB(input: BInput): Promise<string>;\n");
+          expect(discussion.items.find((item) => item.view === "current" && item.source.chunk === `${FSD_ROOT}-b`)?.content)
+            .toContain("export interface BInput { readonly value: string }");
+        }
+      }
+      expect(sourceReader.mock.calls).not.toHaveLength(0);
+      const privateFiles = [`fsd/${FSD_ROOT}-c.md`, "tdd/[TDD]-isolated_b.md", "tdd/[TDD]-isolated_c.md"];
+      expect(sourceReader.mock.calls.filter(([input]) => privateFiles.includes(input.file))).toEqual([]);
+    } finally {
+      sourceReader.mockRestore();
+    }
+
+    const analyze = (before: Specs.Snapshot, after: Specs.Snapshot, source: string, layer: "fsd" | "tdd") =>
+      expectOk(queryConfirmedImpact({ current: after, layer, batches: [{ before, after,
+        sources: [{ source_id: source, confirmation_id: "confirm-fsd", batch_id: `batch-${source}` }],
+      }] }), `select ${layer} impact for ${source}`);
+    const privateBody = "Private caching changes without a public change.\n";
+    const privateUpdate = makePrdIsolationSnapshot({ ...roundTwo, jointImpact: { notice, privateBody } });
+    const privateImpact = analyze(second, privateUpdate, providerImplementation, "tdd");
+    expect(privateImpact.targets.map(({ id }) => id)).toEqual(expect.arrayContaining([
+      "[TDD]-isolated_b", "[TDD]-isolated_b_tests",
+    ]));
+    expect(privateImpact.targets.map(({ id }) => id)).not.toContain("[TDD]-isolated_a");
+    expect(analyze(second, privateUpdate, providerImplementation, "fsd").targets.map(({ id }) => id)).not.toContain(consumer);
+
+    const sharedTypeFixture = { notice, privateBody, secondaryConsumer: true };
+    const beforeType = makePrdIsolationSnapshot({ ...roundTwo, jointImpact: sharedTypeFixture });
+    const typeUpdate = makePrdIsolationSnapshot({ ...roundTwo, jointImpact: { ...sharedTypeFixture, sharedType: "number" } });
+    expect(beforeType.dependencyUses.find(({ boundaryConsumer }) => boundaryConsumer === independent)).toMatchObject({
+      boundaryProvider: provider, consumer: `${FSD_ROOT}-c:impl`, symbols: ["readBStatus"],
+    });
+    const typeImpact = analyze(beforeType, typeUpdate, `${FSD_ROOT}-b`, "fsd");
+    expect(typeImpact.targets.find(({ id }) => id === consumption)?.sources[0]?.reasons).toContainEqual({
+      origin: `${FSD_ROOT}-b`, from: consumer, to: consumption, relation: "depends_on", view: "current",
+    });
+    expect(typeImpact.targets.map(({ id }) => id)).not.toContain(independent);
+    expect(typeImpact.targets.map(({ id }) => id)).not.toContain(`${FSD_ROOT}-c:impl`);
+    const swapped = makePrdIsolationSnapshot({ ...roundTwo,
+      jointImpact: { ...sharedTypeFixture, sharedType: "number", provider: "c" } });
+    const relationImpact = analyze(typeUpdate, swapped, consumer, "fsd");
+    const changedTargets = relationImpact.targets.map(({ id }) => id);
+    expect(changedTargets).toEqual(expect.arrayContaining([consumer, consumption]));
+    expect(changedTargets.filter((id) => [provider, independent, providerImplementation, `${FSD_ROOT}-c:impl`].includes(id))).toEqual([]);
+    expect(relationImpact.batches[0]?.beforeEdges).toContainEqual(oldDependency);
+    expect(relationImpact.batches[0]?.beforeEdges).not.toContainEqual(newDependency);
+    expect(relationImpact.batches[0]?.afterEdges).toContainEqual(newDependency);
+    expect(relationImpact.batches[0]?.afterEdges).not.toContainEqual(oldDependency);
+  });
+
   it("binds the whole eight-chunk PRD with empty, single, and multiple actual changes", () => {
     const before = makeRichSnapshot(defaultProject(), { providerVariant: "old" }).snapshot;
     const current = makeRichSnapshot(defaultProject(), { providerVariant: "new" }).snapshot;
@@ -3520,7 +3637,20 @@ const ISOLATION_B = `${PRD_ROOT}:isolated_b`;
 const ISOLATION_A_FILE = "tdd/[TDD]-isolated_a.md";
 const ISOLATION_A_TEST_FILE = "tdd/[TDD]-isolated_a_tests.md";
 
-function makePrdIsolationSnapshot(options: { a?: string; b?: string; dependency?: boolean } = {}): Specs.Snapshot {
+interface JointImpactFixtureOptions {
+  notice?: string;
+  sharedType?: string;
+  privateBody?: string;
+  provider?: "b" | "c";
+  secondaryConsumer?: boolean;
+}
+
+function makePrdIsolationSnapshot(options: {
+  a?: string;
+  b?: string;
+  dependency?: boolean;
+  jointImpact?: JointImpactFixtureOptions;
+} = {}): Specs.Snapshot {
   const version = VERSION, docs: FixtureDocument[] = [], edges: Specs.Edge[] = [];
   const artifacts: Specs.ArtifactBinding[] = [], coverage: Specs.TestCoverage[] = [];
   const definition = (id: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.Chunk["role"], body: string): FixtureChunkDefinition =>
@@ -3530,15 +3660,27 @@ function makePrdIsolationSnapshot(options: { a?: string; b?: string; dependency?
     definition(ISOLATION_A, "prd", PRD_ROOT, "responsibility", `**用户故事:** 作为A使用者，我希望A独立可靠，以便隔离B变化。\n#### 验收标准\n1. A保持 ${options.a ?? "A_ORIGINAL_REQUIREMENT"}。\n`),
     definition(ISOLATION_B, "prd", PRD_ROOT, "responsibility", `**用户故事:** 作为B使用者，我希望B独立演进，以便保留A依据。\n#### 验收标准\n1. B保持 ${options.b ?? "B_ORIGINAL_REQUIREMENT"}。\n`),
   ], "\r\n"));
-  const rootSubjects = [`${FSD_ROOT}:a`, `${FSD_ROOT}:b`];
+  const joint = options.jointImpact;
+  const moduleKeys = joint === undefined ? ["a", "b"] : ["a", "b", "c"];
+  const rootSubjects = moduleKeys.map((key) => `${FSD_ROOT}:${key}`);
+  const sharedType = `export interface BInput { readonly value: ${joint?.sharedType ?? "string"} }\n`;
+  const contracts = moduleKeys.map((key) => {
+    const name = key.toUpperCase();
+    const input = key === "b" ? sharedType : `export interface ${name}Input { readonly value: string }\n`;
+    const notice = key === "b" && joint?.notice !== undefined ? `${joint.notice}\n` : "";
+    const otherExport = key === "b" && joint?.secondaryConsumer === true ? "export function readBStatus(): string;\n" : "";
+    return `${notice}${input}export function call${name}(input: ${name}Input): Promise<string>;\n${otherExport}`;
+  });
   docs.push(fixtureDocument(ROOT_FSD_FILE, version, "# 产品模块\n", [
     definition(FSD_ROOT, "fsd", null, "root", "组织A/B独立模块。\n### 对外接口\n"),
     ...rootSubjects.map((id, index) => definition(id, "fsd", FSD_ROOT, "responsibility",
-      `独立${index === 0 ? "A" : "B"}模块。\n### 对外接口\nexport interface ${index === 0 ? "A" : "B"}Input { readonly value: string }\nexport function ${index === 0 ? "callA" : "callB"}(input: ${index === 0 ? "A" : "B"}Input): Promise<string>;\n`)),
+      `独立${moduleKeys[index]!.toUpperCase()}模块。\n### 对外接口\n${contracts[index]!}`)),
     definition(ROOT_TEST, "fsd", FSD_ROOT, "test", "组合验证A/B及每个独立模块的成功与拒绝。\n### 对外接口\n"),
   ]));
   edges.push({ src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
-    { src: ISOLATION_A, dst: rootSubjects[0]!, rel: "derives" }, { src: ISOLATION_B, dst: rootSubjects[1]!, rel: "derives" });
+    { src: ISOLATION_A, dst: rootSubjects[0]!, rel: "derives" },
+    { src: joint === undefined ? ISOLATION_B : ISOLATION_A, dst: rootSubjects[1]!, rel: "derives" });
+  if (joint !== undefined) edges.push({ src: ISOLATION_B, dst: rootSubjects[2]!, rel: "derives" });
   const addTdd = (id: string, parent: string, target: string) => {
     const file = `tdd/${id}.md`, test = `${id}:TEST`;
     docs.push(fixtureDocument(file, version, `# 完整文件前言 ${id} Ω\r\n`, [
@@ -3551,12 +3693,12 @@ function makePrdIsolationSnapshot(options: { a?: string; b?: string; dependency?
     return { id, file, test };
   };
   const moduleTests: string[] = [];
-  for (const key of ["a", "b"]) {
+  for (const key of moduleKeys) {
     const root = `${FSD_ROOT}-${key}`, file = `fsd/${root}.md`, responsibility = `${root}:impl`, test = `${root}:TEST`;
     moduleTests.push(test);
     docs.push(fixtureDocument(file, version, `# ${key}子模块\n`, [
-      definition(root, "fsd", null, "root", `独立${key}子模块边界。\n### 对外接口\n`),
-      definition(responsibility, "fsd", root, "responsibility", `${key}_PRIVATE_IMPLEMENTATION_BOUNDARY\n### 对外接口\nexport function implement${key.toUpperCase()}(): string;\n`),
+      definition(root, "fsd", null, "root", `独立${key}子模块边界。\n### 对外接口\n${key === "b" && joint !== undefined ? sharedType : ""}`),
+      definition(responsibility, "fsd", root, "responsibility", `${key}_PRIVATE_IMPLEMENTATION_BOUNDARY\n${key === "b" ? joint?.privateBody ?? "" : ""}### 对外接口\nexport function implement${key.toUpperCase()}(): string;\n`),
       definition(test, "fsd", root, "test", `验证${key}成功、失败及恢复。\n### 对外接口\n`),
     ]));
     edges.push({ src: `${FSD_ROOT}:${key}`, dst: root, rel: "decomposes" });
@@ -3574,12 +3716,39 @@ function makePrdIsolationSnapshot(options: { a?: string; b?: string; dependency?
     requiredRuns: [{ id: "isolated_root", testTdd: rootTest.file, scenario: rootTest.test }] },
   { test: rootTest.test, kind: "unit", subjects: [rootTest.id], testTdds: [rootTest.file], childTests: [], unitTargets: [],
     requiredRuns: [{ id: "isolated_root_quality", testTdd: rootTest.file, scenario: null }] });
-  if (options.dependency) edges.push({ src: rootSubjects[0]!, dst: rootSubjects[1]!, rel: "depends_on" });
-  return snapshotFromParts({ project: defaultProject("D:/single-prd-isolation"), version, documents: docs, edges, artifacts, testCoverage: coverage,
-    interfaceExports: options.dependency ? [{ boundary: rootSubjects[1]!, symbol: "callB", definition: rootSubjects[1]!,
-      implementation: `${FSD_ROOT}-b:impl`, contractSha256: sha256("export interface BInput { readonly value: string }\nexport function callB(input: BInput): Promise<string>;\n") }] : [],
-    dependencyUses: options.dependency ? [{ consumer: `${FSD_ROOT}-a:impl`, provider: `${FSD_ROOT}:b`, symbols: ["callB"],
-      boundaryConsumer: rootSubjects[0]!, boundaryProvider: rootSubjects[1]! }] : [] });
+  const interfaceExports: Specs.Snapshot["interfaceExports"] = [];
+  const dependencyUses: Specs.Snapshot["dependencyUses"] = [];
+  if (options.dependency || joint !== undefined) {
+    const provider = joint?.provider ?? "b";
+    const providerBoundary = `${FSD_ROOT}:${provider}`;
+    const b = `${FSD_ROOT}:b`;
+    edges.push({ src: rootSubjects[0]!, dst: providerBoundary, rel: "depends_on" });
+    interfaceExports.push({ boundary: b, symbol: "callB", definition: b,
+      implementation: `${FSD_ROOT}-b:impl`, contractSha256: sha256(contracts[1]!) });
+    if (joint !== undefined) {
+      const c = `${FSD_ROOT}:c`;
+      interfaceExports.push(
+        { boundary: b, symbol: "BInput", definition: `${FSD_ROOT}-b`,
+          implementation: `${FSD_ROOT}-b:impl`, contractSha256: sha256(contracts[1]!) },
+        { boundary: c, symbol: "callC", definition: c,
+          implementation: `${FSD_ROOT}-c:impl`, contractSha256: sha256(contracts[2]!) },
+      );
+    }
+    const symbols = provider === "c" ? ["callC"] : joint === undefined ? ["callB"] : ["BInput", "callB"];
+    dependencyUses.push({ consumer: `${FSD_ROOT}-a:impl`, provider: providerBoundary, symbols,
+      boundaryConsumer: rootSubjects[0]!, boundaryProvider: providerBoundary });
+  }
+  if (joint?.secondaryConsumer === true) {
+    const consumer = `${FSD_ROOT}:c`;
+    const provider = `${FSD_ROOT}:b`;
+    edges.push({ src: consumer, dst: provider, rel: "depends_on" });
+    interfaceExports.push({ boundary: provider, symbol: "readBStatus", definition: provider,
+      implementation: `${FSD_ROOT}-b:impl`, contractSha256: sha256(contracts[1]!) });
+    dependencyUses.push({ consumer: `${FSD_ROOT}-c:impl`, provider, symbols: ["readBStatus"],
+      boundaryConsumer: consumer, boundaryProvider: provider });
+  }
+  return snapshotFromParts({ project: defaultProject("D:/single-prd-isolation"), version, documents: docs,
+    edges, artifacts, testCoverage: coverage, interfaceExports, dependencyUses });
 }
 
 type SelectedSourceBundle = Extract<ReturnType<typeof resolveSources>, { ok: true }>["data"];

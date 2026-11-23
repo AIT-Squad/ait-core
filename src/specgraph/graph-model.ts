@@ -34,6 +34,7 @@ import {
   hashSnapshot,
   hashStorage,
   materializeSpecStorage,
+  type IndexedView,
   type SpecGraph,
   type Spec,
   type Edge as GraphEdge,
@@ -818,6 +819,11 @@ const VERSION_ID_PATTERN = /^v\d+\.\d+$/;
 const ZERO_SHA256 = "0".repeat(64);
 const NEW_PROFILE_PATH = "project-docs/.meta/profile.json";
 const NEW_GRAPH_SCHEMA = "ait-specgraph/1";
+const graphStorageIdentitySchema = VersionMetaSchema.innerType().pick({
+  version: true,
+  projection: true,
+  storage_format: true,
+}).strip();
 
 function resultSuccess<T>(data: T): Protocol.Result<T> {
   return { ok: true, data };
@@ -1026,8 +1032,14 @@ function emptyStoredGraph(): Specs.StoredGraph {
   return { version: 1, updated: null, specs: [], edges: [] };
 }
 
+type StoredGraphProjection = Pick<Specs.Snapshot,
+  "version" | "edges" | "artifacts" | "testCoverage" | "interfaceExports" | "dependencyUses"> & {
+  chunks: Pick<Specs.Chunk, "id" | "file" | "title" | "layer" | "containingChunk" | "role">[];
+};
+
 function snapshotStoredGraph(
-  snapshot: Specs.Snapshot,
+  snapshot: StoredGraphProjection,
+  file = graphProjectPath(snapshot.version.kind === "version" ? snapshot.version.id : undefined),
 ): Protocol.Result<Specs.StoredGraph> {
   const version = graphVersionLabel(snapshot.version);
   const artifacts = new Map<Protocol.ChunkId, Specs.ArtifactBinding>();
@@ -1091,6 +1103,7 @@ function snapshotStoredGraph(
   }).sort((left, right) => compareStr(left.uri, right.uri));
   const uriById = new Map(specs.map((spec) => [spec.chunk_id, spec.uri]));
   const edges: Specs.StoredGraph["edges"] = [];
+  const seen = new Set<string>();
   for (const edge of snapshot.edges) {
     const src = uriById.get(edge.src);
     const dst = uriById.get(edge.dst);
@@ -1098,9 +1111,12 @@ function snapshotStoredGraph(
       return resultFailure(
         "SOURCE_INVALID",
         `authoritative edge has a missing endpoint: ${edge.src} -[${edge.rel}]-> ${edge.dst}`,
-        { field: "snapshot.edges" },
+        { file, field: "edges" },
       );
     }
+    const key = JSON.stringify([edge.rel, edge.src, edge.dst]);
+    if (seen.has(key)) continue;
+    seen.add(key);
     edges.push({
       src,
       dst,
@@ -1129,12 +1145,47 @@ function caughtFailure<T>(error: unknown, operation: string): Protocol.Result<T>
   return resultFailure("READ_FAILED", `${operation}: ${String((error as Error)?.message ?? error)}`);
 }
 
-/**
- * Read one stored graph without composing baseline and version state. Legacy
- * YAML is returned verbatim as a StoredGraph model. A strict new-profile graph
- * is exposed through a lossless authoritative-fact projection; this adapter
- * never reads Markdown to invent relations or artifact ownership.
- */
+async function usesDeltaGraph(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionId,
+): Protocol.AsyncResult<boolean> {
+  const file = `project-docs/.meta/versions/${version}.yaml`;
+  const state = await observeProjectFile(project, file);
+  if (!state.ok) return state;
+  if (state.data.state === "absent") return resultSuccess(false);
+  const identity = decodeYamlState(state.data, file, graphStorageIdentitySchema,
+    () => { throw new Error(`version metadata was not captured: ${file}`); }, "SOURCE_INVALID");
+  if (!identity.ok) return identity;
+  if (identity.data.version !== version) {
+    return resultFailure("SOURCE_INVALID", `${file} identifies ${identity.data.version}, not ${version}`, {
+      file, field: "version",
+    });
+  }
+  if (identity.data.storage_format !== undefined && identity.data.projection !== "indexed/1") {
+    return resultFailure("SOURCE_INVALID", "Delta graph storage requires the indexed revision projection", {
+      file, field: "storage_format",
+    });
+  }
+  return resultSuccess(identity.data.storage_format === "delta/1");
+}
+
+function indexedStoredGraph(view: IndexedView, file: Protocol.ProjectPath): Protocol.Result<Specs.StoredGraph> {
+  const { nodes, ...relations } = view.graph;
+  const index = new Map(view.index.chunks.map((row) => [row.id, row]));
+  const chunks: StoredGraphProjection["chunks"] = [];
+  for (const node of nodes) {
+    const row = index.get(node.id);
+    if (row?.file !== node.file) {
+      return resultFailure("SOURCE_INVALID", `Graph node ${node.id} has no matching index row`, {
+        file, field: "nodes",
+      });
+    }
+    chunks.push({ ...node, title: row.title });
+  }
+  return snapshotStoredGraph({ version: view.version, chunks, ...relations }, file);
+}
+
+/** Export the selected view while keeping historical graphs on their original storage codec. */
 export async function readStoredGraph(input: {
   project: Protocol.ProjectContext;
   version?: Protocol.VersionId;
@@ -1142,8 +1193,27 @@ export async function readStoredGraph(input: {
   try {
     const parsed = canonicalStoredInput(input);
     if (!parsed.ok) return parsed;
-    const file = graphProjectPath(parsed.data.version);
-    const state = await observeProjectFile(parsed.data.project, file);
+    const { project, version } = parsed.data;
+    const file = graphProjectPath(version);
+    if (version !== undefined) {
+      const usesDelta = await usesDeltaGraph(project, version);
+      if (!usesDelta.ok) return usesDelta;
+      if (usesDelta.data) {
+        const view = await readMutationSnapshot({ project, version: { kind: "version", id: version },
+          scope: { ids: [], files: [] } });
+        if (!view.ok) {
+          const issue = view.details?.issues[0];
+          if (view.code === "SOURCE_INVALID" && issue?.file !== undefined &&
+              /^project-docs\/\.meta\/specgraph(?:-v\d+\.\d+)?\.yaml$/.test(issue.file)) {
+            return { ...view, code: "GRAPH_UNREADABLE" };
+          }
+          return view;
+        }
+        const projected = indexedStoredGraph(view.data, file);
+        return projected.ok ? resultSuccess({ graph: projected.data }) : projected;
+      }
+    }
+    const state = await observeProjectFile(project, file);
     if (!state.ok) return state;
     if (state.data.state === "absent") {
       return resultSuccess({ graph: emptyStoredGraph() });
@@ -1163,10 +1233,8 @@ export async function readStoredGraph(input: {
     const record = plainDataRecord(value);
     if (record?.schema === NEW_GRAPH_SCHEMA) {
       const semantic = await readSpecSnapshot({
-        project: parsed.data.project,
-        version: parsed.data.version === undefined
-          ? { kind: "baseline" }
-          : { kind: "version", id: parsed.data.version },
+        project,
+        version: version === undefined ? { kind: "baseline" } : { kind: "version", id: version },
       });
       if (!semantic.ok) return semantic;
       const projected = snapshotStoredGraph(semantic.data);

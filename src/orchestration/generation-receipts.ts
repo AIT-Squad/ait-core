@@ -20,18 +20,17 @@ import {
   type GenerationReceipt,
   type GenerationState,
   type GenerationVerification,
+  type IndexedView,
   type VersionChunkEntry,
   type VersionIndex,
   type VersionMeta,
   type Specs,
 } from "../doc-model/schemas.js";
-import { ChunkParseError, createChunkReader, parseText } from "../doc-model/chunk-parser.js";
+import { ChunkParseError, createChunkReader, parseText, type ChunkReader } from "../doc-model/chunk-parser.js";
 import {
   createSourceResolver,
   resolveRetiringSourceProfile,
   resolveSources,
-  selectDiscussionTargets,
-  type ConfirmedDiscussionSource,
   type SourceResolver,
 } from "../context/sources.js";
 import {
@@ -62,6 +61,7 @@ import type * as Protocol from "../protocol/types.js";
 import * as Evidence from "../evidence/registry.js";
 import { specType } from "../specgraph/graph-model.js";
 import { readMutationSnapshot, readVersionIdentity } from "../specgraph/snapshot.js";
+import { queryConfirmedImpact, type ConfirmedImpactBatch } from "../specgraph/queries.js";
 import {
   layerFileDesignFingerprint,
   readFinalAcceptanceSources,
@@ -71,6 +71,8 @@ import {
   readLayerSource,
   readLayerWorkingState,
   type LayerAcceptedFile,
+  type LayerAcceptedSource,
+  type LayerConfirmedGraph,
 } from "../versioning/version-manager.js";
 import { applyFileSets } from "../transactions/mutations.js";
 
@@ -767,11 +769,22 @@ export interface PreparedGenerationResult {
   artifactAction: "write" | "delete"; deliveryId: string; receipt: Receipt;
   evidenceRecord: Evidence.Record<Evidence.EvidenceVersion>; writes: Foundation.WriteSet;
 }
+export type ArtifactConfirmationTarget = {
+  owner: Protocol.ChunkId;
+  tdd: Protocol.SpecFile;
+  target: Protocol.ProjectPath;
+} & (
+  | { state: "reuse"; evidenceId: string }
+  | { state: "generate"; analysisSource: LayerAcceptedFile["source"] }
+  | { state: "blocked"; issue: Protocol.Issue }
+);
+
 export interface PreparedArtifactReuses {
   kind: "migration" | "normal-baseline"; project: Protocol.ProjectContext;
   version: Protocol.VersionId; sourceRevision: Protocol.Sha256; mutationId: string;
   requestFingerprint: Protocol.Sha256; ledgerBeforeFingerprint: Protocol.Sha256;
   records: ArtifactReuseRecord[]; evidenceRecords: Evidence.Record<Protocol.VersionId>[];
+  targets?: ArtifactConfirmationTarget[];
   writes: Foundation.WriteSet;
 }
 export interface PreparedVersionArtifacts {
@@ -1149,10 +1162,65 @@ function generationPolicyFingerprint(
   }));
 }
 
+function generationUsesEffectiveSources(snapshot: Specs.Snapshot, context: GenerationSourceContext): boolean {
+  return snapshot.version.kind === "version" && snapshot.profile === GENERATION_RULE_VERSION &&
+    snapshot.migration === undefined && context.items.every(item => item.view === "current");
+}
+
+function effectiveGenerationItems(snapshot: Specs.Snapshot, context: GenerationSourceContext): GenerationSourceContext["items"] {
+  const targets = new Set(snapshot.chunks.filter(chunk => chunk.file === context.tdd).map(chunk => chunk.id));
+  const direct = new Set(snapshot.edges.filter(edge => edge.rel === "details" && targets.has(edge.dst)).map(edge => edge.src));
+  const byId = new Map(snapshot.chunks.map(chunk => [chunk.id, chunk]));
+  const consumers = new Set(direct);
+  for (const item of context.items) {
+    for (const source of [item.source, ...item.coveredChunks]) {
+      const chunk = byId.get(source.chunk);
+      if (chunk?.layer === "fsd" && chunk.role !== "root") consumers.add(chunk.id);
+    }
+  }
+  // Containment brings the root product text into every delivery. Actual derives edges to a consumed
+  // design responsibility identify which requirements also bind this target's generation evidence.
+  const requirements = new Set(snapshot.edges.filter(edge => edge.rel === "derives" && consumers.has(edge.dst)).map(edge => edge.src));
+  return context.items.filter(item => {
+    if (item.projection !== "full") return true;
+    const id = item.source.chunk;
+    const layer = byId.get(id)?.layer;
+    if (layer === "prd") return requirements.has(id) || item.roles.some(role => role === "dependency" || role === "test");
+    return layer !== "fsd" || direct.has(id) || item.roles.some(role => role !== "ancestor");
+  });
+}
+
+function matchesAcceptedGenerationItem(snapshot: Specs.Snapshot, reader: ChunkReader, item: GenerationSourceContext["items"][number],
+  compareSource: (accepted: Protocol.Source, current: Protocol.Source) => boolean = (accepted, current) => canonical(accepted) === canonical(current)): boolean {
+  if (item.projection === "document") {
+    const documents = snapshot.documents.filter(document => document.file === item.source.file);
+    const roots = snapshot.chunks.filter(chunk => chunk.file === item.source.file && chunk.role === "root" && chunk.containingChunk === null);
+    const document = documents[0];
+    if (documents.length !== 1 || document === undefined || roots.length !== 1 || roots[0]!.id !== item.source.chunk ||
+        !compareSource({ file: document.file, chunk: roots[0]!.id, version: document.version, sha256: document.sha256 }, item.source) ||
+        document.content !== item.content || document.chunks.length !== item.coveredChunks.length) return false;
+  } else if (item.projection === "public-interface") {
+    const read = reader.read(item.source.chunk, "public-interface");
+    if (!read.ok || read.data.state === "missing" || !compareSource(read.data.source, item.source) || read.data.content !== item.content) return false;
+  } else {
+    const read = reader.read(item.source.chunk, "full");
+    if (!read.ok || !compareSource(read.data.source, item.source) || read.data.content !== item.content) return false;
+  }
+  return item.coveredChunks.every(covered => {
+    const read = reader.read(covered.chunk, "full");
+    return read.ok && compareSource(read.data.source, covered);
+  });
+}
+
+function usesEffectiveGenerationManifest(manifest: Evidence.Manifest): boolean {
+  return manifest.sources.some(source => source.kind === "graph" && source.id.startsWith("generation-effective-closure:"));
+}
+
 function generationClosureProjection(input: {
   snapshot: Specs.Snapshot;
   context: GenerationSourceContext;
   validatedSnapshot?: true;
+  effective?: true;
 }): Protocol.Result<Foundation.JsonValue> {
   const selection = selectedRetirementSource(input.snapshot, input.context.tdd, input.context.target, input.validatedSnapshot);
   if (!selection.ok) return selection;
@@ -1168,9 +1236,12 @@ function generationClosureProjection(input: {
     ids.add(item.source.chunk);
     for (const source of item.coveredChunks) ids.add(source.chunk);
   }
+  const targetIds = new Set(input.snapshot.chunks.filter(chunk => chunk.file === input.context.tdd).map(chunk => chunk.id));
   const projectedEdges = new Map<string, Foundation.JsonValue>();
   for (const edge of input.snapshot.edges) {
-    if (!currentIds.has(edge.src) && !currentIds.has(edge.dst)) continue;
+    if (input.effective === true
+      ? !currentIds.has(edge.src) || !currentIds.has(edge.dst)
+      : !currentIds.has(edge.src) && !currentIds.has(edge.dst)) continue;
     const projected = { view: "current", edge };
     projectedEdges.set(canonical(projected), projected as unknown as Foundation.JsonValue);
   }
@@ -1208,9 +1279,9 @@ function generationClosureProjection(input: {
     );
   }
   const interfaceExports = input.snapshot.interfaceExports
-    .filter((entry) =>
-      currentIds.has(entry.boundary) || currentIds.has(entry.definition) ||
-      currentIds.has(entry.implementation))
+    .filter((entry) => input.effective === true
+      ? currentIds.has(entry.boundary) && currentIds.has(entry.definition)
+      : currentIds.has(entry.boundary) || currentIds.has(entry.definition) || currentIds.has(entry.implementation))
     .sort((left, right) => compare(canonical(left), canonical(right)));
   const beforeInterfaceExports = retiringSlices.flatMap((slice) =>
     slice.interfaceExports
@@ -1220,9 +1291,11 @@ function generationClosureProjection(input: {
       .map((entry) => ({ view: "before", slice: slice.id, entry })))
     .sort((left, right) => compare(canonical(left), canonical(right)));
   const dependencyUses = input.snapshot.dependencyUses
-    .filter((entry) =>
-      currentIds.has(entry.consumer) || currentIds.has(entry.provider) ||
-      currentIds.has(entry.boundaryConsumer) || currentIds.has(entry.boundaryProvider))
+    .filter((entry) => input.effective === true
+      ? (currentIds.has(entry.consumer) || currentIds.has(entry.boundaryConsumer)) &&
+        (currentIds.has(entry.provider) || currentIds.has(entry.boundaryProvider))
+      : currentIds.has(entry.consumer) || currentIds.has(entry.provider) ||
+        currentIds.has(entry.boundaryConsumer) || currentIds.has(entry.boundaryProvider))
     .map((entry) => ({ ...entry, symbols: [...entry.symbols].sort(compare) }))
     .sort((left, right) => compare(canonical(left), canonical(right)));
   const beforeDependencyUses = retiringSlices.flatMap((slice) =>
@@ -1237,10 +1310,11 @@ function generationClosureProjection(input: {
       })))
     .sort((left, right) => compare(canonical(left), canonical(right)));
   const testCoverage = input.snapshot.testCoverage
-    .filter((entry) =>
-      currentIds.has(entry.test) || entry.subjects.some((id) => currentIds.has(id)) ||
-      entry.childTests.some((id) => currentIds.has(id)) ||
-      entry.unitTargets.some((id) => currentIds.has(id)))
+    .filter((entry) => input.effective === true
+      ? currentIds.has(entry.test) || entry.testTdds.includes(input.context.tdd) ||
+        entry.subjects.some(id => targetIds.has(id)) || entry.unitTargets.some(id => targetIds.has(id))
+      : currentIds.has(entry.test) || entry.subjects.some(id => currentIds.has(id)) ||
+        entry.childTests.some(id => currentIds.has(id)) || entry.unitTargets.some(id => currentIds.has(id)))
     .sort((left, right) => compare(left.test, right.test));
   const beforeTestCoverage = retiringSlices.flatMap((slice) =>
     slice.testCoverage
@@ -1269,13 +1343,17 @@ async function generationManifest(input: {
   round?: { instanceId: string; tddEpoch: number };
   configuration?: Configuration.Snapshot;
   validatedSnapshot?: true;
+  legacyDesign?: boolean;
+  effectiveDesign?: true;
 }): Protocol.AsyncResult<Evidence.Manifest> {
+  const effective = input.legacyDesign !== true &&
+    (input.effectiveDesign === true || generationUsesEffectiveSources(input.snapshot, input.context));
   const configuration = input.policy === undefined && input.configuration === undefined ? await readConfiguration({
     project: input.snapshot.project,
     profile: input.snapshot.profile,
   }) : null;
   if (configuration !== null && !configuration.ok) return configuration;
-  const closure = generationClosureProjection(input);
+  const closure = generationClosureProjection({ ...input, ...(effective ? { effective: true as const } : {}) });
   if (!closure.ok) return closure;
   const sources = new Map<string, Evidence.SourceEntry>();
   const add = (entry: Evidence.SourceEntry): Protocol.Result<null> => {
@@ -1294,7 +1372,8 @@ async function generationManifest(input: {
     sources.set(key, entry);
     return resultSuccess(null);
   };
-  for (const item of input.context.items) {
+  const items = effective ? effectiveGenerationItems(input.snapshot, input.context) : input.context.items;
+  for (const item of items) {
     const primary = add({
       kind: "chunk",
       id: item.source.chunk,
@@ -1320,7 +1399,7 @@ async function generationManifest(input: {
   }
   const graph = add({
     kind: "graph",
-    id: `generation-closure:${input.context.tdd}`,
+    id: effective ? `generation-effective-closure:${input.context.tdd}` : `generation-closure:${input.context.tdd}`,
     view: "current",
     projection: "record",
     version: copyProtocolVersion(input.snapshot.version),
@@ -1444,6 +1523,7 @@ function artifactReuseOriginFingerprint(input: {
 async function artifactReuseCandidates(
   snapshot: Specs.Snapshot,
   observations?: { round: { instanceId: string; tddEpoch: number }; facts: Map<string, RawArtifactFact>; sourceReads?: MigrationSourceReads },
+  ordinary?: OrdinaryReuseReads,
 ): Protocol.AsyncResult<ArtifactReuseCandidate[]> {
   if (snapshot.version.kind !== "version") {
     return resultFailure("USAGE_ERROR", "Artifact reuse requires one working version snapshot", {
@@ -1451,7 +1531,7 @@ async function artifactReuseCandidates(
     });
   }
   const migration = snapshot.migration;
-  if (migration === undefined) return normalBaselineReuseCandidates(snapshot);
+  if (migration === undefined) return normalBaselineReuseCandidates(snapshot, undefined, ordinary);
   let round = observations?.round;
   if (round === undefined) {
     const readRound = await readLayerRound({ project: snapshot.project, version: snapshot.version.id });
@@ -1639,10 +1719,11 @@ const GENERATION_ARTIFACT_MODE = "generation-artifact-mode";
 const GENERATION_ACCEPTED_ANALYSIS = "generation-accepted-analysis";
 const GENERATION_CONFIRMATIONS = "generation-confirmations";
 
-type GenerationConfirmationSource = { confirmationId: Protocol.Sha256; source: Protocol.ChunkId };
+type GenerationConfirmationSource = LayerAcceptedSource & { target: Protocol.ChunkId };
 
-function compareConfirmationSources(left: GenerationConfirmationSource, right: GenerationConfirmationSource): number {
-  return compare(left.confirmationId, right.confirmationId) || compare(left.source, right.source);
+function compareConfirmationSources(left: LayerAcceptedSource, right: LayerAcceptedSource): number {
+  return compare(left.confirmationId, right.confirmationId) || compare(left.source, right.source) ||
+    compare(left.target ?? "", right.target ?? "");
 }
 
 function acceptedAnalysisSource(version: Protocol.VersionRef, selected: LayerAcceptedFile): Evidence.SourceEntry {
@@ -1729,6 +1810,7 @@ async function currentRoundReuseCandidates(
     const context=generationSourceContext(snapshot,binding.tdd,binding.target,reads?.resolver);if(!context.ok)return context;
     if(context.data.items.some(item=>item.view!=="current"))continue;
     const design=await generationManifest({snapshot,context:context.data,
+      legacyDesign: activeEntry !== undefined && !usesEffectiveGenerationManifest(activeEntry.record.manifest),
       round:{instanceId:round.instanceId,tddEpoch:round.epochs.tdd},
       ...(reads?.configuration===undefined?{}:{configuration:reads.configuration}),
       ...(reads?.validatedSnapshot===undefined?{}:{validatedSnapshot:reads.validatedSnapshot})});if(!design.ok)return design;
@@ -1736,13 +1818,21 @@ async function currentRoundReuseCandidates(
     if (!approved.ok) return approved;
     if (approved.data.sources.length > 0 && (approved.data.selected === undefined ||
       approved.data.selected.designFingerprint !== layerFileDesignFingerprint(snapshot, binding.tdd))) continue;
-    const manifest = await bindCurrentGenerationAnalysis(snapshot, binding.tdd, design.data, analysis);
+    const manifest = await bindCurrentGenerationAnalysis(snapshot, binding.tdd, design.data, analysis, activeEntry?.record.manifest);
     if (!manifest.ok) return manifest;
     const known=observed.get(binding.target);
     const fact=known===undefined?await inspectRawArtifactFact(snapshot.project,binding.target):resultSuccess(known);if(!fact.ok)return fact;
     if(fact.data.state!=="loaded")continue;
     const artifactHash=fact.data.sha256, artifactMode=fact.data.mode;
-    const matches=sources.filter(entry=>designProjection(entry.record.manifest)===designProjection(manifest.data) &&
+    const newerDesign = usesEffectiveGenerationManifest(manifest.data);
+    const legacyDesign = newerDesign && sources.some(entry => !usesEffectiveGenerationManifest(entry.record.manifest))
+      ? await generationManifest({ snapshot, context: context.data, legacyDesign: true,
+        round: { instanceId: round.instanceId, tddEpoch: round.epochs.tdd },
+        ...(reads?.configuration === undefined ? {} : { configuration: reads.configuration }),
+        ...(reads?.validatedSnapshot === undefined ? {} : { validatedSnapshot: reads.validatedSnapshot }) }) : design;
+    if (!legacyDesign.ok) return legacyDesign;
+    const matches=sources.filter(entry=>designProjection(entry.record.manifest)===designProjection(
+      usesEffectiveGenerationManifest(entry.record.manifest) ? manifest.data : legacyDesign.data) &&
       matchesArtifactMode(entry.record.manifest, snapshot.version, artifactMode) &&
       !entry.record.manifest.sources.some(source=>source.id===GENERATION_ACCEPTED_ANALYSIS) &&
       canonical(entry.record.manifest.sources.filter(source => source.id === GENERATION_CONFIRMATIONS)) ===
@@ -1784,10 +1874,10 @@ async function currentRoundReuseCandidates(
 }
 interface GenerationAnalysisReads {
   working?: Awaited<ReturnType<typeof readLayerWorkingState>>;
-  current?: Specs.MutationSnapshot;
-  confirmationTargets?: Map<Protocol.SpecFile, Map<Protocol.ChunkId, ConfirmedDiscussionSource[]>>;
+  current?: Specs.MutationSnapshot | IndexedView;
   confirmationSources?: Map<Protocol.SpecFile, GenerationConfirmationSource[]>;
   accepted?: Map<string, Specs.Snapshot>;
+  currentResolver?: SourceResolver;
 }
 
 interface AcceptedReuseReads extends GenerationAnalysisReads {
@@ -1795,15 +1885,116 @@ interface AcceptedReuseReads extends GenerationAnalysisReads {
   accepted: Map<string, Specs.Snapshot>;
 }
 
-async function currentAnalysisSnapshot(snapshot: Specs.Snapshot, reads: GenerationAnalysisReads): Protocol.AsyncResult<Specs.MutationSnapshot> {
+async function currentAnalysisSnapshot(snapshot: Specs.Snapshot, reads: GenerationAnalysisReads):
+Protocol.AsyncResult<Specs.MutationSnapshot | IndexedView> {
   if (reads.current === undefined) {
-    const current = await readMutationSnapshot({ project: snapshot.project, version: snapshot.version });
+    const input = { project: snapshot.project, version: snapshot.version };
+    const current = snapshot.projection === "indexed/1" && snapshot.migration === undefined
+      ? await readMutationSnapshot({ ...input, scope: { ids: [], files: [] } })
+      : await readMutationSnapshot(input);
     if (!current.ok) return current;
     reads.current = current.data;
   }
-  if (reads.current.semantic.revision !== snapshot.revision)
-    return resultFailure("STALE_INPUT", "Accepted analysis differs from the current working design");
-  return resultSuccess(reads.current);
+  const revision = "semantic" in reads.current ? reads.current.semantic.revision : reads.current.revision;
+  return revision === snapshot.revision ? resultSuccess(reads.current)
+    : resultFailure("STALE_INPUT", "Accepted analysis differs from the current working design");
+}
+
+/** Attribute net confirmation changes to the actual accepted batches that touched those facts. */
+function confirmedGenerationBatches(records: LayerConfirmedGraph[], history: Specs.ChangeHistory | null):
+Protocol.Result<ConfirmedImpactBatch[]> {
+  const byId = new Map((history?.batches ?? []).map(batch => [batch.id, batch]));
+  const result: ConfirmedImpactBatch[] = [];
+  for (const record of records) {
+    const selected = new Set(record.changedChunks);
+    const nodes = new Map([...record.before.chunks, ...record.after.chunks].map(chunk => [chunk.id, chunk.layer]));
+    const sourceBatches = new Map<Protocol.ChunkId, string>();
+    const changed = <T>(before: readonly T[], after: readonly T[], key: (item: T) => string): Set<string> => {
+      const group = (entries: readonly T[]) => {
+        const byKey = new Map<string, string[]>();
+        for (const entry of entries) {
+          const identity = key(entry);
+          const values = byKey.get(identity) ?? [];
+          values.push(canonical(entry));
+          byKey.set(identity, values);
+        }
+        return byKey;
+      };
+      const prior = group(before), current = group(after);
+      return new Set([...new Set([...prior.keys(), ...current.keys()])].filter(key =>
+        canonical((prior.get(key) ?? []).sort(compare)) !== canonical((current.get(key) ?? []).sort(compare))));
+    };
+    const nodeIdentity = (chunk: LayerConfirmedGraph["before"]["chunks"][number]) => ({
+      id: chunk.id, file: chunk.file, layer: chunk.layer, role: chunk.role, containingChunk: chunk.containingChunk,
+    });
+    const nodeFacts = (chunks: LayerConfirmedGraph["before"]["chunks"]) => chunks.map(chunk => ({
+      ...nodeIdentity(chunk), sha256: chunk.source.sha256,
+    }));
+    const edgeKey = (edge: Specs.Edge) => canonical([edge.src, edge.rel, edge.dst]);
+    const contractKey = (entry: { boundary: string; symbol: string }) => canonical([entry.boundary, entry.symbol]);
+    const useKey = (entry: { consumer: string; provider: string }) => canonical([entry.consumer, entry.provider]);
+    const chunks = changed(nodeFacts(record.before.chunks), nodeFacts(record.after.chunks), entry => entry.id);
+    const edges = changed(record.before.edges, record.after.edges, edgeKey);
+    const tests = changed(record.before.testCoverage, record.after.testCoverage, entry => entry.test);
+    const contracts = changed(record.before.interfaceExports, record.after.interfaceExports, contractKey);
+    const uses = changed(record.before.dependencyUses, record.after.dependencyUses, useKey);
+    const priorRoots = new Map(record.before.chunks.filter(chunk => chunk.layer === "fsd" && chunk.role === "root")
+      .map(chunk => [chunk.id, nodeIdentity(chunk)]));
+    const substantive = new Set<Protocol.ChunkId>();
+    for (const view of [record.before, record.after]) {
+      for (const edge of view.edges) {
+        if (edges.has(edgeKey(edge)) || edge.rel === "details") {
+          substantive.add(edge.src);
+          substantive.add(edge.dst);
+        }
+      }
+      for (const entry of view.interfaceExports) if (contracts.has(contractKey(entry))) {
+        for (const id of [entry.boundary, entry.definition, entry.implementation]) substantive.add(id);
+      }
+      for (const entry of view.dependencyUses) if (uses.has(useKey(entry))) {
+        for (const id of [entry.consumer, entry.provider, entry.boundaryConsumer, entry.boundaryProvider]) substantive.add(id);
+      }
+      for (const entry of view.testCoverage) {
+        for (const id of entry.subjects) substantive.add(id);
+        if (tests.has(entry.test)) for (const id of [entry.test, ...entry.childTests, ...entry.unitTargets]) substantive.add(id);
+      }
+    }
+    // The graph query also propagates through file containment. An unchanged root identity with
+    // only a background body edit cannot originate new file-level consumption through containment.
+    const backgroundRoots = new Set(record.after.chunks.filter(chunk => !substantive.has(chunk.id) &&
+      canonical(priorRoots.get(chunk.id)) === canonical(nodeIdentity(chunk))).map(chunk => chunk.id));
+    for (const id of record.batchIds) {
+      const batch = byId.get(id);
+      if (batch?.validation.stage !== "fsd")
+        return resultFailure("SOURCE_INVALID", "FSD confirmation lacks its accepted batch", { field: "confirmations" });
+      const include = (source: Protocol.ChunkId): void => {
+        if (selected.has(source) && nodes.get(source) === "fsd" && !backgroundRoots.has(source)) sourceBatches.set(source, id);
+      };
+      const { decisions, graph } = batch.changes;
+      for (const source of [...decisions.map(decision => decision.id), ...graph.nodes.set.map(node => node.id), ...graph.nodes.remove]) {
+        if (chunks.has(source)) include(source);
+      }
+      for (const edge of [...graph.add, ...graph.remove]) {
+        if (edges.has(edgeKey(edge))) include(edge.rel === "depends_on" ? edge.src : edge.dst);
+      }
+      for (const test of [...graph.testCoverage.set.map(entry => entry.test), ...graph.testCoverage.removeTests]) {
+        if (tests.has(test)) include(test);
+      }
+      for (const entry of [...graph.interfaceExports.set, ...graph.interfaceExports.remove]) {
+        if (contracts.has(contractKey(entry))) include(entry.boundary);
+      }
+      for (const entry of [...graph.dependencyUses.set, ...graph.dependencyUses.remove]) {
+        if (uses.has(useKey(entry))) include(entry.consumer);
+      }
+    }
+    if (sourceBatches.size > 0) result.push({
+      before: record.before,
+      after: record.after,
+      capturedIds: [...nodes.keys()],
+      sources: [...sourceBatches].map(([source_id, batch_id]) => ({ source_id, batch_id, confirmation_id: record.id })),
+    });
+  }
+  return resultSuccess(result);
 }
 
 async function ordinaryGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Protocol.SpecFile,
@@ -1816,56 +2007,62 @@ async function ordinaryGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Protoco
   const working = reads.working.data?.state;
   if (working === undefined || !working.confirmations?.some(record => record.layer === "fsd" && !record.invalidated))
     return resultSuccess({ sources: [] });
-  if (reads.confirmationTargets === undefined) {
+  if (reads.confirmationSources === undefined) {
     const current = await currentAnalysisSnapshot(snapshot, reads);
     if (!current.ok) return current;
-    const records = await readLayerConfirmations({ project, version: version.id, layer: "fsd", projection: "identities" }, current.data);
+    const records = await readLayerConfirmations({ project, version: version.id, layer: "fsd", projection: "graph" }, current.data);
     if (!records.ok) return records;
-    const chunks = new Map(snapshot.chunks.map(chunk => [chunk.id, chunk]));
-    const bySource = new Map<Protocol.ChunkId, ConfirmedDiscussionSource[]>();
-    for (const record of records.data) for (const source of record.changedChunks) {
-      if (chunks.get(source)?.layer !== "fsd") continue;
-      const confirmed = bySource.get(source) ?? [];
-      confirmed.push({ source, batchId: record.id, reason: "Effective FSD confirmation" });
-      bySource.set(source, confirmed);
-    }
-    const targets = new Map<Protocol.SpecFile, Map<Protocol.ChunkId, ConfirmedDiscussionSource[]>>();
+    const batches = confirmedGenerationBatches(records.data, current.data.history);
+    if (!batches.ok) return batches;
+    const impact = queryConfirmedImpact({ current: snapshot, batches: batches.data, layer: "tdd" });
+    if (!impact.ok) return impact;
+    const ownerById = new Map(snapshot.chunks.map(chunk => [chunk.id, chunk.file]));
+    const ownersByFile = new Map<Protocol.SpecFile, Set<Protocol.ChunkId>>();
     for (const edge of snapshot.edges) {
-      const target = chunks.get(edge.dst), confirmed = bySource.get(edge.src);
-      if (edge.rel !== "details" || target?.layer !== "tdd" || confirmed === undefined) continue;
-      const parents = targets.get(target.file) ?? new Map();
-      parents.set(edge.src, confirmed);
-      targets.set(target.file, parents);
+      if (edge.rel !== "details") continue;
+      const file = ownerById.get(edge.dst);
+      if (file === undefined) continue;
+      const owners = ownersByFile.get(file) ?? new Set();
+      owners.add(edge.src);
+      ownersByFile.set(file, owners);
     }
-    reads.confirmationTargets = targets;
-  }
-  reads.confirmationSources ??= new Map();
-  let sources = reads.confirmationSources.get(tdd);
-  if (sources === undefined) {
-    const required = new Map<string, GenerationConfirmationSource>();
-    for (const [parent, confirmed] of reads.confirmationTargets.get(tdd) ?? []) {
-      const selected = selectDiscussionTargets({ snapshot, scope: { kind: "tdd", file: tdd, parent }, confirmed });
-      if (!selected.ok) return selected;
-      for (const item of selected.data.targets) {
-        if (item.batchId === null) continue;
-        const source = { confirmationId: item.batchId, source: item.source };
-        required.set(canonical(source), source);
+    const sourceKey = (source: { source_id: string; confirmation_id: string | null; batch_id: string }) =>
+      canonical([source.confirmation_id, source.batch_id, source.source_id]);
+    const detailsBySource = new Map<string, Specs.Edge[]>();
+    for (const batch of impact.data.batches) for (const source of batch.sources) {
+      const key = sourceKey(source);
+      const details = detailsBySource.get(key) ?? [];
+      for (const edge of [...batch.beforeEdges, ...batch.afterEdges]) if (edge.rel === "details") details.push(edge);
+      detailsBySource.set(key, details);
+    }
+    const byFile = new Map<Protocol.SpecFile, GenerationConfirmationSource[]>();
+    for (const target of impact.data.targets) {
+      const sources = byFile.get(target.file) ?? [];
+      const owners = ownersByFile.get(target.file);
+      for (const source of target.sources) {
+        if (source.confirmation_id === null || !detailsBySource.get(sourceKey(source))?.some(edge =>
+          owners?.has(edge.src) && ownerById.get(edge.dst) === target.file)) continue;
+        sources.push({ confirmationId: source.confirmation_id, source: source.source_id, target: target.id });
       }
+      byFile.set(target.file, sources);
     }
-    sources = [...required.values()].sort(compareConfirmationSources);
-    reads.confirmationSources.set(tdd, sources);
+    reads.confirmationSources = new Map([...byFile].map(([file, sources]) =>
+      [file, [...new Map(sources.map(source => [canonical(source), source])).values()].sort(compareConfirmationSources)]));
   }
+  const sources = reads.confirmationSources.get(tdd) ?? [];
   if (sources.length === 0) return resultSuccess({ sources });
   const selections = working.acceptedFiles.filter(entry => entry.layer === "tdd" && entry.file === tdd);
   const selected = selections[0];
-  const consumed = new Set(selected?.confirmationSources?.map(canonical));
-  // One FSD confirmation can carry several independent sources into this same TDD.
-  return selections.length === 1 && selected !== undefined && sources.every(source => consumed.has(canonical(source)))
+  const consumed = selected?.confirmationSources ?? [];
+  return selections.length === 1 && selected !== undefined && sources.every(source => consumed.some(entry =>
+    entry.confirmationId === source.confirmationId && entry.source === source.source &&
+    entry.parentBatchId === undefined && (entry.target === source.target || entry.target === undefined &&
+      sources.filter(item => item.confirmationId === source.confirmationId && item.source === source.source).length === 1)))
     ? resultSuccess({ sources, selected }) : resultSuccess({ sources });
 }
 
 function bindGenerationConfirmations(manifest: Evidence.Manifest, version: Protocol.VersionRef,
-  confirmations: readonly GenerationConfirmationSource[]): Protocol.Result<Evidence.Manifest> {
+  confirmations: readonly LayerAcceptedSource[]): Protocol.Result<Evidence.Manifest> {
   if (confirmations.length === 0) return resultSuccess(manifest);
   const source: Evidence.SourceEntry = { kind: "graph", id: GENERATION_CONFIRMATIONS, view: "current", projection: "record",
     state: "loaded", version, sha256: digest(canonical(confirmations)) };
@@ -1873,7 +2070,7 @@ function bindGenerationConfirmations(manifest: Evidence.Manifest, version: Proto
 }
 
 async function bindCurrentGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Protocol.SpecFile, manifest: Evidence.Manifest,
-  reads: GenerationAnalysisReads = {}): Protocol.AsyncResult<Evidence.Manifest> {
+  reads: GenerationAnalysisReads = {}, stored?: Evidence.Manifest): Protocol.AsyncResult<Evidence.Manifest> {
   const current = await ordinaryGenerationAnalysis(snapshot, tdd, reads);
   if (!current.ok) return current;
   if (current.data.sources.length === 0 || snapshot.version.kind !== "version") return resultSuccess(manifest);
@@ -1882,18 +2079,95 @@ async function bindCurrentGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Prot
     return resultFailure("TDD_NOT_CONFIRMED", "The TDD has not accepted every current confirmed FSD source", { file: tdd });
   if (layerFileDesignFingerprint(snapshot, tdd) !== selected.designFingerprint)
     return resultFailure("STALE_INPUT", "The accepted TDD analysis differs from the current design", { file: tdd });
-  reads.accepted ??= new Map();
-  const sourceKey = canonical(selected.source);
-  let accepted = reads.accepted.get(sourceKey);
-  if (accepted === undefined) {
-    const source = await readLayerSource({ project: snapshot.project, version: snapshot.version.id, source: selected.source }, reads.current);
-    if (!source.ok) return source;
-    accepted = source.data;
-    reads.accepted.set(sourceKey, accepted);
-  }
-  if (layerFileDesignFingerprint(accepted, tdd) !== selected.designFingerprint)
+  const working = reads.working?.ok === true ? reads.working.data?.state : undefined;
+  if (working === undefined) return resultFailure("SOURCE_MISSING", "Accepted TDD analysis has no working state", { file: tdd });
+  const read = await readOrdinaryAcceptedGenerationSource(snapshot, selected, working.epochs.tdd, reads);
+  if (!read.ok) return read;
+  if (read.data === null)
+    return resultFailure("TDD_NOT_CONFIRMED", "The retained TDD analysis belongs to a prior epoch", { file: tdd });
+  if (layerFileDesignFingerprint(read.data, tdd) !== selected.designFingerprint)
     return resultFailure("STALE_INPUT", "The recorded discussion source differs from the accepted TDD design", { file: tdd });
+  if (stored !== undefined && !usesEffectiveGenerationManifest(stored)) {
+    const legacy = [...new Map(current.data.sources.map(({ confirmationId, source }) =>
+      [canonical([confirmationId, source]), { confirmationId, source }])).values()].sort(compareConfirmationSources);
+    return bindGenerationConfirmations(manifest, snapshot.version, legacy);
+  }
   return bindGenerationConfirmations(manifest, snapshot.version, current.data.sources);
+}
+
+/** A retained source is current across later TDD writes only when they explain the entire epoch advance. */
+function hasOrdinaryTddWritesSinceAcceptance(selected: LayerAcceptedFile, tddEpoch: number, history: Specs.ChangeHistory | null): boolean {
+  const selection = selected.source.selection;
+  const retainedEpoch = selected.retainedEpoch;
+  if (selection === undefined || retainedEpoch === undefined || history === null) return false;
+  const anchorId = path.posix.basename(selected.source.path, ".yaml");
+  const anchor = history.batches.findIndex(batch => batch.id === anchorId && batch.candidateSemanticRevision === selection.sourceRevision);
+  if (anchor < 0) return false;
+  let writes = 0;
+  for (const batch of history.batches.slice(anchor + 1)) {
+    const { stage, pendingAllowed } = batch.validation;
+    if (!pendingAllowed || (stage !== "prd" && stage !== "fsd" && stage !== "tdd")) continue;
+    if (stage !== "tdd" || batch.changes.migration !== undefined || batch.changes.continuation !== undefined) return false;
+    if (batch.changes.decisions.some(decision => (decision.action !== "add" && decision.before.file === selected.file) ||
+        ((decision.action === "add" || decision.action === "modify") && decision.placement?.file === selected.file))) return false;
+    writes += 1;
+  }
+  // A reopen advances the epoch without an ordinary TDD write.
+  return writes === tddEpoch - retainedEpoch;
+}
+
+function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selected: LayerAcceptedFile, source: Specs.Snapshot,
+  reads: GenerationAnalysisReads): Protocol.Result<boolean> {
+  const { file } = selected;
+  const binding = snapshot.artifacts.find(entry => entry.tdd === file);
+  if (binding === undefined || !normalBinding(snapshot, binding) || !normalBinding(source, binding) ||
+      layerFileDesignFingerprint(snapshot, file) !== selected.designFingerprint ||
+      layerFileDesignFingerprint(source, file) !== selected.designFingerprint) return resultSuccess(false);
+  const coverage = testGenerationCoverage(snapshot, file);
+  if (canonical(coverage) !== canonical(testGenerationCoverage(source, file))) return resultSuccess(false);
+  if (reads.currentResolver === undefined) {
+    const resolver = createSourceResolver({ current: snapshot });
+    if (!resolver.ok) return resolver;
+    reads.currentResolver = resolver.data;
+  }
+  const context = generationSourceContext(snapshot, file, binding.target, reads.currentResolver);
+  if (!context.ok) return context;
+  const reader = createChunkReader({ snapshot: source });
+  if (!reader.ok) return reader;
+  const tested = consumedTestGenerationItems(snapshot, context.data, coverage);
+  const interfaces = effectiveGenerationItems(snapshot, context.data).filter(item => item.projection === "public-interface");
+  return resultSuccess([...new Set([...tested, ...interfaces])].every(item =>
+    matchesAcceptedGenerationItem(source, reader.data, item, sameConsumedTestSource)));
+}
+
+/** Validate the actual reference before checking whether a prior retained decision still applies. */
+async function readOrdinaryAcceptedGenerationSource(snapshot: Specs.Snapshot, selected: LayerAcceptedFile,
+  tddEpoch: number, reads: GenerationAnalysisReads): Protocol.AsyncResult<Specs.Snapshot | null> {
+  if (snapshot.version.kind !== "version") return resultFailure("USAGE_ERROR", "Accepted analysis requires a working version");
+  if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > tddEpoch)) {
+    return resultFailure("SOURCE_INVALID", "Retained analysis has an invalid TDD epoch", { file: selected.file });
+  }
+  const current = await currentAnalysisSnapshot(snapshot, reads);
+  if (!current.ok) return current;
+  const priorEpoch = selected.batchId === null && selected.retainedEpoch !== tddEpoch;
+  const reference = selected.source;
+  const key = canonical(reference);
+  reads.accepted ??= new Map();
+  const cached = reads.accepted.get(key);
+  const source = cached === undefined
+    ? await readLayerSource({ project: snapshot.project, version: snapshot.version.id, source: reference },
+      current.data, priorEpoch ? "historical" : "current")
+    : resultSuccess(cached);
+  if (!source.ok) return source;
+  if (priorEpoch) {
+    if (snapshot.migration !== undefined || snapshot.profile !== GENERATION_RULE_VERSION ||
+        !hasOrdinaryTddWritesSinceAcceptance(selected, tddEpoch, current.data.history)) return resultSuccess(null);
+    const matches = retainedGenerationDesignMatches(snapshot, selected, source.data, reads);
+    if (!matches.ok) return matches;
+    if (!matches.data) return resultSuccess(null);
+  }
+  reads.accepted.set(key, source.data);
+  return source;
 }
 
 /** Read the actual accepted source for a retained file or an unchanged ordinary design batch. */
@@ -1906,6 +2180,8 @@ async function readAcceptedReuseSource(input: {
 }): Protocol.AsyncResult<Specs.Snapshot | null> {
   const { snapshot, selected, reads } = input;
   if (snapshot.version.kind !== "version" || selected.layer !== "tdd") return resultSuccess(null);
+  if (selected.batchId === null && input.migration !== true)
+    return readOrdinaryAcceptedGenerationSource(snapshot, selected, input.tddEpoch, reads);
   if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > input.tddEpoch))
     return resultSuccess(null);
   const version = snapshot.version.id;
@@ -1962,12 +2238,19 @@ async function readAcceptedReuseSource(input: {
   }
   let source = reads.accepted.get(sourceKey);
   if (source === undefined) {
-    const read = await readLayerSource({ project: snapshot.project, version, source: reference }, reads.current);
+    const read = await readLayerSource({ project: snapshot.project, version, source: reference }, reads.current, input.migration ? "historical" : "current");
     if (!read.ok) return read;
     source = read.data;
     reads.accepted.set(sourceKey, source);
   }
   return resultSuccess(source);
+}
+
+interface OrdinaryReuseReads {
+  opening?: Awaited<ReturnType<typeof readLayerLifecycleState>>;
+  analysis: AcceptedReuseReads;
+  decoded?: DecodedGenerationLedger;
+  openingResolver?: SourceResolver;
 }
 
 async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?: {
@@ -1980,33 +2263,41 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   validatedSnapshot: true;
   artifactFor: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
   analysis?: AcceptedReuseReads;
-}):Protocol.AsyncResult<ArtifactReuseCandidate[]> {
+}, ordinary: OrdinaryReuseReads = { analysis: { accepted: new Map() } }):Protocol.AsyncResult<ArtifactReuseCandidate[]> {
   if(snapshot.version.kind!=="version" || snapshot.profile!==GENERATION_RULE_VERSION || snapshot.artifacts.length===0)return resultSuccess([]);
-  const lifecycle=await readLayerLifecycleState({project:snapshot.project,version:snapshot.version.id});if(!lifecycle.ok)return lifecycle;
+  ordinary.opening ??= await readLayerLifecycleState({project:snapshot.project,version:snapshot.version.id});
+  const lifecycle = ordinary.opening;
+  if (!lifecycle.ok) return lifecycle;
   const metadata=observed===undefined ? await readVersionIdentity({ project: snapshot.project, version: snapshot.version.id })
     : resultSuccess(observed.identity);
   if (!metadata.ok) return metadata;
-  const acceptedReads: AcceptedReuseReads = observed?.analysis ?? { accepted: new Map() };
-  const currentRecords=observed===undefined
-    ?await readDecodedGenerationLedger({project:snapshot.project,version:snapshot.version}):resultSuccess(observed.decoded);
+  const acceptedReads = observed?.analysis ?? ordinary.analysis;
+  const decoded = observed?.decoded ?? ordinary.decoded;
+  const currentRecords = decoded === undefined ? await readDecodedGenerationLedger({ project: snapshot.project, version: snapshot.version })
+    : resultSuccess(decoded);
   if(!currentRecords.ok)return currentRecords;
-  const retained=observed===undefined
-    ?await currentRoundReuseCandidates(snapshot,currentRecords.data,lifecycle.data.state,lifecycle.data.state.base.semantic.revision,
-      new Map(), undefined, { analysis: acceptedReads })
-    :resultSuccess<ArtifactReuseCandidate[]>([]);
-  if(!retained.ok)return retained;
-  const basedOn=metadata.data.basedOn;
-  if(basedOn===null)return retained;
-  if(!isGenerationVersion(basedOn) || basedOn===snapshot.version.id)return resultFailure("SOURCE_INVALID","Baseline source version is invalid");
-  const historical=await readFinalAcceptanceSources({project:snapshot.project,version:basedOn});if(!historical.ok)return historical;
-  const source=historical.data.snapshot.semantic,base=lifecycle.data.state.base.semantic;
+  const basedOn = metadata.data.basedOn;
+  if (basedOn === null && (observed !== undefined || lifecycle.data.state.epochs.tdd === 0)) return resultSuccess([]);
   const currentResolver = observed === undefined ? createSourceResolver({ current: snapshot }) : resultSuccess(observed.resolver);
   if (!currentResolver.ok) return currentResolver;
-  const baseResolver = createSourceResolver({ current: base });
-  if (!baseResolver.ok) return baseResolver;
+  acceptedReads.currentResolver = currentResolver.data;
   const configuration = observed === undefined ? await readConfiguration({ project: snapshot.project, profile: snapshot.profile })
     : resultSuccess(observed.configuration);
   if (!configuration.ok) return configuration;
+  const retained = observed === undefined
+    ? await currentRoundReuseCandidates(snapshot, currentRecords.data, lifecycle.data.state, lifecycle.data.state.base.semantic.revision,
+      new Map(), undefined, { analysis: acceptedReads, resolver: currentResolver.data, configuration: configuration.data, validatedSnapshot: true })
+    : resultSuccess<ArtifactReuseCandidate[]>([]);
+  if (!retained.ok || basedOn === null) return retained;
+  if (!isGenerationVersion(basedOn) || basedOn === snapshot.version.id) return resultFailure("SOURCE_INVALID", "Baseline source version is invalid");
+  const historical = await readFinalAcceptanceSources({ project: snapshot.project, version: basedOn });
+  if (!historical.ok) return historical;
+  const source = historical.data.snapshot.semantic, base = lifecycle.data.state.base.semantic;
+  const baseResolver = createSourceResolver({ current: base });
+  if (!baseResolver.ok) return baseResolver;
+  ordinary.openingResolver = baseResolver.data;
+  const sourceResolver = createSourceResolver({ current: source });
+  if (!sourceResolver.ok) return sourceResolver;
   const sourceRecords=await readDecodedGenerationLedger({project:snapshot.project,version:{kind:"version",id:basedOn}});if(!sourceRecords.ok)return sourceRecords;
   const result:ArtifactReuseCandidate[]=[...retained.data];
   const round={instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd};
@@ -2036,10 +2327,10 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const active=currentRecords.data.entries.filter(entry=>entry.active && entry.payload.type==="reuse" && entry.payload.reuse.target===binding.target);
     if(active.length>1)return resultFailure("SOURCE_INVALID","Multiple current reuse records",{file:binding.target});
     const currentManifest = active[0] === undefined ? undefined : observed?.manifests.get(active[0].record.id);
-    const manifest=currentManifest ?? await generationManifest({snapshot,context:context.data,round,configuration:configuration.data,validatedSnapshot:true});
+    const legacy = active[0] !== undefined && !usesEffectiveGenerationManifest(active[0].record.manifest);
+    const manifest=currentManifest ?? await generationManifest({snapshot,context:context.data,round,
+      configuration:configuration.data,validatedSnapshot:true,legacyDesign:legacy});
     if(!manifest.ok)return manifest;
-    const baseManifest=await generationManifest({snapshot:base,context:baseContext.data,round,configuration:configuration.data,validatedSnapshot:true});
-    if(!baseManifest.ok)return baseManifest;
     const matches=sourceRecords.data.entries.filter(entry=>entry.active && (entry.payload.type==="reuse"
       ? entry.payload.reuse.tdd===binding.tdd && entry.payload.reuse.target===binding.target
       : entry.payload.type==="receipt" && entry.payload.receipt.artifactAction==="write" &&
@@ -2057,14 +2348,33 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const artifactHash=payload.type==="reuse"?payload.reuse.artifactSha256:
       payload.receipt.artifactAction==="write"?payload.receipt.artifactSha256:null;
     if(artifactHash===null)continue;
+    const historicalContext = generationSourceContext(source, binding.tdd, binding.target, sourceResolver.data);
+    if (!historicalContext.ok) return historicalContext;
+    const originalPolicy = original.record.manifest.sources.find(entry => entry.kind === "policy" && entry.id === "generation-policy");
+    if (originalPolicy === undefined) return resultFailure("SOURCE_INVALID", "Parent result lacks its generation policy", { file: binding.tdd });
+    const historicalEvidence = await generationManifest({ snapshot: source, context: historicalContext.data, round,
+      policy: originalPolicy, validatedSnapshot: true, legacyDesign: !usesEffectiveGenerationManifest(original.record.manifest),
+      effectiveDesign: true });
+    if (!historicalEvidence.ok) return historicalEvidence;
+    if (designProjection(historicalEvidence.data) !== designProjection(original.record.manifest)) continue;
+    const inheritedDesign = usesEffectiveGenerationManifest(historicalEvidence.data) ? historicalEvidence : await generationManifest({
+      snapshot: source, context: historicalContext.data, round, policy: originalPolicy, validatedSnapshot: true, effectiveDesign: true,
+    });
+    if (!inheritedDesign.ok) return inheritedDesign;
+    const baseDesign = await generationManifest({ snapshot: base, context: baseContext.data, round,
+      configuration: configuration.data, validatedSnapshot: true, effectiveDesign: true });
+    if (!baseDesign.ok) return baseDesign;
+    const currentDesign = legacy ? await generationManifest({ snapshot, context: context.data, round,
+      configuration: configuration.data, validatedSnapshot: true, effectiveDesign: true }) : manifest;
+    if (!currentDesign.ok) return currentDesign;
+    const validOpeningDesign = designProjection(baseDesign.data) === designProjection(inheritedDesign.data);
+    const sameSources = validOpeningDesign && designProjection(currentDesign.data) === designProjection(baseDesign.data);
     let acceptedAnalysis: LayerAcceptedFile | undefined;
-    const sameSources=designProjection(manifest.data)===designProjection(baseManifest.data) &&
-      designProjection(manifest.data)===designProjection(original.record.manifest);
     const confirmed = await ordinaryGenerationAnalysis(snapshot, binding.tdd, acceptedReads);
     if (!confirmed.ok) return confirmed;
     if(!sameSources || confirmed.data.sources.length > 0){
       // An effective upper-layer confirmation requires this file's accepted analysis even if the current source bytes match the baseline.
-      if(designProjection(baseManifest.data)!==designProjection(original.record.manifest) ||
+      if(!validOpeningDesign ||
         !sameFileDesign(snapshot,base,binding.tdd) || !sameFileDesign(snapshot,source,binding.tdd))continue;
       acceptedReads.working??=await readLayerWorkingState({project:snapshot.project,version:snapshot.version.id});
       if(!acceptedReads.working.ok)return acceptedReads.working;
@@ -2124,34 +2434,17 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
           if(subject.layer==="tdd" && sameFileDesign(snapshot,base,subject.file))inheritedTestTdds.add(subject.file);
         }
       }
-      if(context.data.items.some(item=>{
+      if(effectiveGenerationItems(snapshot, context.data).some(item=>{
         if(item.roles.includes("test") && (item.projection==="document"
           ?inheritedTestTdds.has(item.source.file) && !acceptedSnapshot.documents.some(document=>document.file===item.source.file)
           :inheritedTestChunks.has(item.source.chunk) && !acceptedSnapshot.chunks.some(chunk=>chunk.id===item.source.chunk)) &&
           baseContext.data.items.some(original=>original.view==="current" && original.roles.includes("test") &&
             original.projection===item.projection && original.content===item.content && canonical(original.source)===canonical(item.source) &&
             canonical(original.coveredChunks)===canonical(item.coveredChunks)))return false;
-        if(item.projection==="document"){
-          const documents=acceptedSnapshot.documents.filter(document=>document.file===item.source.file),document=documents[0];
-          const roots=acceptedSnapshot.chunks.filter(chunk=>chunk.file===item.source.file && chunk.role==="root" && chunk.containingChunk===null);
-          if(documents.length!==1 || document===undefined || roots.length!==1 || roots[0]!.id!==item.source.chunk ||
-            canonical({file:document.file,chunk:roots[0]!.id,version:document.version,sha256:document.sha256})!==canonical(item.source) ||
-            document.content!==item.content || document.chunks.length!==item.coveredChunks.length)return true;
-        } else if(item.projection==="public-interface"){
-          const read=reader.data.read(item.source.chunk,"public-interface");
-          if(!read.ok || read.data.state==="missing" || canonical(read.data.source)!==canonical(item.source) ||
-            read.data.content!==item.content)return true;
-        } else {
-          const read=reader.data.read(item.source.chunk,"full");
-          if(!read.ok || canonical(read.data.source)!==canonical(item.source) || read.data.content!==item.content)return true;
-        }
-        return item.coveredChunks.some(covered=>{
-          const read=reader.data.read(covered.chunk,"full");
-          return !read.ok || canonical(read.data.source)!==canonical(covered);
-        });
+        return !matchesAcceptedGenerationItem(acceptedSnapshot, reader.data, item);
       }))continue;
       const acceptedIds=new Set(acceptedSource.chunks.map(chunk=>chunk.id)),relatedIds=new Set<string>();
-      for(const item of context.data.items){relatedIds.add(item.source.chunk);for(const covered of item.coveredChunks)relatedIds.add(covered.chunk);}
+      for(const item of effectiveGenerationItems(snapshot, context.data)){relatedIds.add(item.source.chunk);for(const covered of item.coveredChunks)relatedIds.add(covered.chunk);}
       const coverageIds=new Set(acceptedSource.testCoverage.map(coverage=>coverage.test));
       const relations=(view:Specs.Snapshot)=>({
         edges:view.edges.filter(edge=>acceptedIds.has(edge.src) && acceptedIds.has(edge.dst) &&
@@ -2162,7 +2455,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
         exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].every(id=>acceptedIds.has(id)) &&
           [entry.boundary,entry.definition,entry.implementation].some(id=>relatedIds.has(id))),
         uses:view.dependencyUses.filter(entry=>[entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].every(id=>acceptedIds.has(id)) &&
-          [entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].some(id=>relatedIds.has(id)))
+          (relatedIds.has(entry.consumer) || relatedIds.has(entry.boundaryConsumer)))
           .map(entry=>({...entry,symbols:[...entry.symbols].sort(compare)})),
       });
       if(canonical(relations(snapshot))!==canonical(relations(acceptedSource)))continue;
@@ -3260,8 +3553,8 @@ export async function readGenerationRecords(input:{
         else{
           const context=generationSourceContext(snapshot.data,tdd,target,reads.resolver);
           current=context.ok?await generationManifest({snapshot:snapshot.data,context:context.data,
-            configuration:reads.configuration,validatedSnapshot:reads.validatedSnapshot,...(round?.ok?{round:round.data}:{})}):context;
-          if (current.ok) current = await bindCurrentGenerationAnalysis(snapshot.data, tdd, current.data, analysis);
+            legacyDesign: !usesEffectiveGenerationManifest(entry.record.manifest), configuration:reads.configuration,validatedSnapshot:reads.validatedSnapshot,...(round?.ok?{round:round.data}:{})}):context;
+          if (current.ok) current = await bindCurrentGenerationAnalysis(snapshot.data, tdd, current.data, analysis, entry.record.manifest);
           manifests.set(entry.record.id, current);
         }
         const fact=await factFor(target);if(!fact.ok)return fact;
@@ -3567,7 +3860,190 @@ async function reviewedMigrationReuse(input: {
   return resultSuccess(true);
 }
 
-/** Plan all explicit, byte-identical migration artifact reuses as one Evidence transition. */
+function testGenerationCoverage(snapshot: Specs.Snapshot, file: Protocol.SpecFile): Specs.TestCoverage[] {
+  const chunks = new Set(snapshot.chunks.filter(chunk => chunk.file === file).map(chunk => chunk.id));
+  const parents = new Set(snapshot.edges.filter(edge => edge.rel === "details" && chunks.has(edge.dst)).map(edge => edge.src));
+  return snapshot.testCoverage.filter(coverage => parents.has(coverage.test) && coverage.testTdds.includes(file))
+    .sort((left, right) => compare(left.test, right.test));
+}
+
+function consumedTestGenerationItems(snapshot: Specs.Snapshot, context: GenerationSourceContext, coverage: readonly Specs.TestCoverage[]):
+GenerationSourceContext["items"] {
+  const byId = new Map(snapshot.chunks.map(chunk => [chunk.id, chunk]));
+  const roots = new Map(snapshot.chunks.filter(chunk => chunk.role === "root" && chunk.containingChunk === null).map(chunk => [chunk.file, chunk.id]));
+  const testedIds = new Set<Protocol.ChunkId>();
+  const testedFiles = new Set<Protocol.SpecFile>();
+  const childBoundaries = new Set<Protocol.ChunkId>();
+  for (const row of coverage) {
+    testedIds.add(row.test);
+    for (const id of [...row.subjects, ...row.unitTargets, ...row.childTests]) {
+      testedIds.add(id);
+      const chunk = byId.get(id);
+      if (chunk?.layer === "tdd" && chunk.file !== context.tdd) testedFiles.add(chunk.file);
+    }
+    for (const child of row.childTests) {
+      const file = byId.get(child)?.file;
+      const root = file === undefined ? undefined : roots.get(file);
+      if (root !== undefined) childBoundaries.add(root);
+    }
+  }
+  return context.items.filter(item => item.view === "current" && (item.projection === "document"
+    ? testedFiles.has(item.source.file)
+    : testedIds.has(item.source.chunk) || item.projection === "public-interface" && childBoundaries.has(item.source.chunk)));
+}
+
+function sameConsumedTestSource(accepted: Protocol.Source, current: Protocol.Source): boolean {
+  // The enclosing accepted snapshot already binds the project and working version. A
+  // scoped capture and the complete view may label inherited bytes by different versions.
+  return accepted.file === current.file && accepted.chunk === current.chunk && accepted.sha256 === current.sha256;
+}
+
+/** The test's own accepted discussion can bind design that arrived after the upper-layer confirmation. */
+function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: Specs.Snapshot, binding: Specs.ArtifactBinding,
+  reads: OrdinaryReuseReads): Protocol.Result<{ changed: boolean; items: GenerationSourceContext["items"]; coverage: Specs.TestCoverage[] }> {
+  const coverage = testGenerationCoverage(snapshot, binding.tdd);
+  const openingCoverage = testGenerationCoverage(opening, binding.tdd);
+  if (coverage.length === 0) return resultSuccess({ changed: openingCoverage.length > 0, items: [], coverage });
+  if (reads.analysis.currentResolver === undefined) {
+    const resolver = createSourceResolver({ current: snapshot });
+    if (!resolver.ok) return resolver;
+    reads.analysis.currentResolver = resolver.data;
+  }
+  const context = generationSourceContext(snapshot, binding.tdd, binding.target, reads.analysis.currentResolver);
+  if (!context.ok) return context;
+  const current = consumedTestGenerationItems(snapshot, context.data, coverage);
+  if (!normalBinding(opening, binding)) return resultSuccess({ changed: true, items: current, coverage });
+  if (reads.openingResolver === undefined) {
+    const resolver = createSourceResolver({ current: opening });
+    if (!resolver.ok) return resolver;
+    reads.openingResolver = resolver.data;
+  }
+  const original = generationSourceContext(opening, binding.tdd, binding.target, reads.openingResolver);
+  if (!original.ok) return original;
+  const design = (item: GenerationSourceContext["items"][number]) => canonical({
+    projection: item.projection, file: item.source.file, chunk: item.source.chunk, sha256: item.source.sha256,
+    covered: item.coveredChunks.map(({ file, chunk, sha256 }) => ({ file, chunk, sha256 })),
+  });
+  const previous = consumedTestGenerationItems(opening, original.data, openingCoverage);
+  const previousDesign = new Set(previous.map(design));
+  const items = current.filter(item => !previousDesign.has(design(item)));
+  const changed = items.length > 0 || current.length !== previous.length ||
+    canonical(coverage) !== canonical(openingCoverage);
+  return resultSuccess({ changed, items, coverage });
+}
+
+/** Confirmation may defer genuine new or revised designs to generation. */
+async function ordinaryArtifactTargets(snapshot: Specs.Snapshot, records: ArtifactReuseRecord[], reads: OrdinaryReuseReads):
+Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
+  if (snapshot.version.kind !== "version" || snapshot.artifacts.length === 0) return resultSuccess([]);
+  const { project, version } = snapshot;
+  reads.opening ??= await readLayerLifecycleState({ project, version: version.id });
+  if (!reads.opening.ok) return reads.opening;
+  const opening = reads.opening.data.state.base.semantic;
+  reads.analysis.working ??= await readLayerWorkingState({ project, version: version.id });
+  if (!reads.analysis.working.ok) return reads.analysis.working;
+  const working = reads.analysis.working.data?.state;
+  const reuses = new Map(records.map(record => [record.target, record]));
+  const entries = reads.decoded?.entries ?? [];
+  const targets: ArtifactConfirmationTarget[] = [];
+  for (const binding of [...snapshot.artifacts].sort((left, right) => compare(left.target, right.target))) {
+    const { owner, tdd, target } = binding;
+    if (!normalBinding(snapshot, binding)) {
+      const error = "Artifact lacks one current TDD owner: " + target;
+      return resultFailure("TARGET_NOT_UNIQUE", error, { issues: [generationIssue("TARGET_NOT_UNIQUE", error, { file: tdd, chunk: owner })] });
+    }
+    const reuse = reuses.get(target);
+    if (reuse !== undefined) {
+      targets.push({ ...binding, state: "reuse", evidenceId: reuse.id });
+      continue;
+    }
+    const approval = await ordinaryGenerationAnalysis(snapshot, tdd, reads.analysis);
+    if (!approval.ok) return approval;
+    const matches = entries.filter(entry => entry.active && entry.payload.type === "receipt" &&
+      entry.payload.receipt.artifactAction === "write" && entry.payload.receipt.target === target);
+    if (matches.length > 1) return resultFailure("SOURCE_INVALID", "Artifact has multiple active write receipts: " + target, { file: tdd });
+    const entry = matches[0];
+    if (entry?.payload.type === "receipt" && entry.payload.receipt.artifactAction === "write") {
+      const receipt = entry.payload.receipt;
+      const parent = entries.find(item => item.active && item.record.id === receipt.deliveryId);
+      if (parent?.payload.type !== "delivery" || parent.payload.delivery.tdd !== receipt.tdd ||
+          parent.payload.delivery.target !== target || parent.payload.delivery.artifactAction !== "write" ||
+          parent.payload.delivery.beforeArtifactSha256 === receipt.artifactSha256 ||
+          receipt.id !== stableId("grc", { deliveryId: receipt.deliveryId, action: "write", targetSha256: receipt.artifactSha256 }) ||
+          canonical(entry.payload.changedFiles) !== canonical([target]) || !matchesReceiptDelivery(entry.record.manifest, parent.record.manifest)) {
+        return resultFailure("SOURCE_INVALID", "Active write receipt does not match its delivery: " + target, { file: tdd });
+      }
+      if (receipt.tdd === tdd) {
+        const artifact = await inspectRawArtifactFact(project, target);
+        if (!artifact.ok) return artifact;
+        const manifest = await currentManifestForDelivery({ snapshot, delivery: parent.payload.delivery,
+          stored: parent.record.manifest, analysis: reads.analysis });
+        if (!manifest.ok && ["SOURCE_INVALID", "READ_FAILED", "INVALID_PATH", "CONFIG_UNREADABLE"].includes(manifest.code)) return manifest;
+        if (manifest.ok && artifact.data.state === "loaded" && artifact.data.sha256 === receipt.artifactSha256 &&
+            matchesArtifactMode(entry.record.manifest, version, artifact.data.mode)) {
+          const freshness = Evidence.compareSources({ stored: parent.record.manifest, current: manifest.data });
+          if (!freshness.ok) return freshness;
+          if (freshness.data.status === "fresh") {
+            targets.push({ ...binding, state: "reuse", evidenceId: receipt.id });
+            continue;
+          }
+        }
+      }
+    }
+    const old = opening.artifacts.find(item => item.target === target || item.tdd === tdd || item.owner === owner);
+    const currentDesign = layerFileDesignFingerprint(snapshot, tdd);
+    const testChanges = changedTestGenerationSources(snapshot, opening, binding, reads);
+    if (!testChanges.ok) return testChanges;
+    const designChanged = old === undefined || canonical(old) !== canonical(binding) || testChanges.data.changed ||
+      layerFileDesignFingerprint(opening, tdd) !== currentDesign || approval.data.sources.length > 0;
+    const accepted = working?.acceptedFiles.filter(item => item.layer === "tdd" && item.file === tdd) ?? [];
+    if (accepted.length > 1) return resultFailure("SOURCE_INVALID", "Artifact has multiple accepted analyses: " + target, { file: tdd });
+    const selection = accepted[0];
+    const currentIds = new Set(snapshot.chunks.filter(chunk => chunk.file === tdd).map(chunk => chunk.id));
+    const pending = working?.pending.some(issue => issue.file === tdd || issue.file === target ||
+      issue.chunk !== undefined && currentIds.has(issue.chunk)) === true;
+    let missingTestSource: { chunk: Protocol.ChunkId; field: string } | undefined;
+    if (designChanged && !pending && accepted.length === 1 && selection !== undefined &&
+        selection.designFingerprint === currentDesign &&
+        (approval.data.sources.length === 0 || approval.data.selected === selection) && working !== undefined) {
+      const read = await readOrdinaryAcceptedGenerationSource(snapshot, selection, working.epochs.tdd, reads.analysis);
+      if (!read.ok) return read;
+      const acceptedSource = read.data;
+      if (acceptedSource !== null && normalBinding(acceptedSource, binding) && layerFileDesignFingerprint(acceptedSource, tdd) === currentDesign) {
+        if (testChanges.data.changed) {
+          const acceptedCoverage = testGenerationCoverage(acceptedSource, tdd);
+          const coverageByTest = new Map(acceptedCoverage.map(row => [row.test, canonical(row)]));
+          const unmatched = testChanges.data.coverage.find(row => coverageByTest.get(row.test) !== canonical(row));
+          if (unmatched !== undefined || acceptedCoverage.length !== testChanges.data.coverage.length) {
+            missingTestSource = { chunk: unmatched?.test ?? acceptedCoverage[0]?.test ?? owner, field: "testCoverage" };
+          } else {
+            const reader = createChunkReader({ snapshot: acceptedSource });
+            if (!reader.ok) return reader;
+            const unmatched = testChanges.data.items.find(item => !matchesAcceptedGenerationItem(acceptedSource,
+              reader.data, item, sameConsumedTestSource));
+            if (unmatched !== undefined) missingTestSource = { chunk: unmatched.source.chunk, field: unmatched.source.file };
+          }
+        }
+        if (missingTestSource === undefined) {
+          targets.push({ ...binding, state: "generate", analysisSource: selection.source });
+          continue;
+        }
+      }
+    }
+    const missing = approval.data.sources.find(source => !selection?.confirmationSources?.some(item =>
+      item.confirmationId === source.confirmationId && item.source === source.source && item.target === source.target));
+    const detail = missing !== undefined ? " and source " + missing.source
+      : missingTestSource === undefined ? "" : " and TEST source " + missingTestSource.chunk;
+    targets.push({ ...binding, state: "blocked", issue: generationIssue("GENERATION_INVALID", designChanged
+      ? "Artifact lacks accepted analysis of its current design" + detail + ": " + target
+      : "Unchanged artifact lacks matching original evidence and bytes: " + target,
+    { file: tdd, chunk: missing?.target ?? missingTestSource?.chunk ?? owner,
+      ...(missingTestSource === undefined ? {} : { field: missingTestSource.field }) }) });
+  }
+  return resultSuccess(targets);
+}
+
+/** Plan byte-identical reuse and identify designs that can proceed to generation. */
 export async function planArtifactReuses(input: {
   snapshot: Specs.Snapshot;
   mutationId: string;
@@ -3595,14 +4071,12 @@ export async function planArtifactReuses(input: {
   const sourceReads:MigrationSourceReads|undefined=snapshot.migration!==undefined && round?.ok
     ? {project:snapshot.project,version,instanceId:round.data.instanceId,migration:snapshot.migration}:undefined;
   const facts = new Map<string, RawArtifactFact>();
-  const candidates = await artifactReuseCandidates(snapshot, round?.ok ? { round: round.data, facts,
-    ...(sourceReads===undefined?{}:{sourceReads}) } : undefined);
-  if (!candidates.ok) return candidates;
-  const decoded = await readDecodedGenerationLedger({
-    project: snapshot.project,
-    version: snapshot.version,
-  });
+  const decoded = await readDecodedGenerationLedger({ project: snapshot.project, version: snapshot.version });
   if (!decoded.ok) return decoded;
+  const ordinary: OrdinaryReuseReads = { analysis: { accepted: new Map() }, decoded: decoded.data };
+  const candidates = await artifactReuseCandidates(snapshot, round?.ok ? { round: round.data, facts,
+    ...(sourceReads===undefined?{}:{sourceReads}) } : undefined, ordinary);
+  if (!candidates.ok) return candidates;
   const existingById = new Map(decoded.data.entries.map((entry) =>
     [entry.record.id, entry] as const));
   const selections: {
@@ -3746,6 +4220,9 @@ export async function planArtifactReuses(input: {
     compare(left.record.target, right.record.target) ||
     compare(left.record.id, right.record.id));
   const records = selections.map((selection) => selection.record);
+  const targets = kind === "normal-baseline" && snapshot.profile === GENERATION_RULE_VERSION
+    ? await ordinaryArtifactTargets(snapshot, records, ordinary) : null;
+  if (targets !== null && !targets.ok) return targets;
   const requestFingerprint = digest(canonical({
     ...(kind === "normal-baseline" ? { kind } : {}),
     project: projectProjection(snapshot.project),
@@ -3825,6 +4302,7 @@ export async function planArtifactReuses(input: {
     ledgerBeforeFingerprint: decoded.data.ledger.fingerprint,
     records,
     evidenceRecords,
+    ...(targets === null ? {} : { targets: targets.data }),
     writes: writes.data,
   });
 }
@@ -4148,6 +4626,7 @@ async function currentManifestForDelivery(input: {
   const current = await generationManifest({
     snapshot: input.snapshot,
     context: context.data,
+    legacyDesign: !usesEffectiveGenerationManifest(input.stored),
     ...(input.policy === undefined ? {} : { policy: input.policy }),
     ...(input.round === undefined ? {} : { round: input.round }),
     ...(input.configuration === undefined ? {} : { configuration: input.configuration }),
@@ -4160,7 +4639,7 @@ async function currentManifestForDelivery(input: {
     return resultFailure("STALE_INPUT", "Generation evidence policy identity changed");
   }
   return input.delivery.artifactAction === "write"
-    ? bindCurrentGenerationAnalysis(input.snapshot, input.delivery.tdd, current.data, input.analysis)
+    ? bindCurrentGenerationAnalysis(input.snapshot, input.delivery.tdd, current.data, input.analysis, input.stored)
     : current;
 }
 

@@ -15,6 +15,12 @@ import {
 import type { Scope } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
 import { resolveArtifact } from "../specgraph/model.js";
+import {
+  queryConfirmedImpact,
+  type ConfirmedImpactBatch,
+  type ConfirmedImpactGraph,
+  type ConfirmedImpactTarget,
+} from "../specgraph/queries.js";
 import { normalizeTargetFile } from "../new-model/validator.js";
 
 export type Profile =
@@ -35,8 +41,13 @@ export interface ResolveInput {
 
 /** Package-internal reuse during one synchronous context assembly. */
 export interface SourceResolver {
-  resolve(input: Omit<ResolveInput, "current" | "before">): Protocol.Result<Bundle>;
+  resolve(input: SourcesRequest): Protocol.Result<Bundle>;
 }
+
+/** File-level selection is retained by the layer coordinator for discussion and apply. */
+export type SourcesRequest = Omit<ResolveInput, "current" | "before"> & {
+  discussionTargets?: readonly Protocol.ChunkId[];
+};
 
 export type SourceView = "before" | "current";
 export type SourceProjection = "content" | "public-interface" | "document";
@@ -351,19 +362,34 @@ export interface DiscussionTarget {
   relations: Specs.Edge[];
   reasons: string[];
   testArtifact?: Specs.ArtifactBinding;
+  confirmationId?: string | null;
+  beforeRelations?: Specs.Edge[];
+}
+
+export interface DiscussionImpactSelection {
+  batches: readonly ConfirmedImpactBatch[];
+  pendingProviders?: readonly Protocol.ChunkId[];
+}
+
+type DiscussionGraph = Pick<ConfirmedImpactGraph, "chunks" | "edges"> & {
+  artifacts: readonly Specs.ArtifactBinding[];
+} & Partial<Pick<ConfirmedImpactGraph, "testCoverage" | "interfaceExports" | "dependencyUses">>;
+
+export interface DiscussionTargetSelection {
+  targets: DiscussionTarget[];
+  testArtifact?: Specs.ArtifactBinding;
+  targetStates?: ConfirmedImpactTarget[];
+  layer?: "fsd" | "tdd";
 }
 
 /** Select from confirmed graph facts before reading the selected target's source closure. */
 export function selectDiscussionTargets(input: {
-  snapshot: {
-    chunks: readonly Specs.NodeFact[];
-    edges: readonly Specs.Edge[];
-    artifacts: readonly Specs.ArtifactBinding[];
-  };
+  snapshot: DiscussionGraph;
   scope: Scope;
   confirmed: readonly ConfirmedDiscussionSource[];
-}): Protocol.Result<{ targets: DiscussionTarget[]; testArtifact?: Specs.ArtifactBinding }> {
-  const { snapshot, scope, confirmed } = input;
+  impact?: DiscussionImpactSelection;
+}): Protocol.Result<DiscussionTargetSelection> {
+  const { snapshot, scope, confirmed, impact } = input;
   if (scope.kind === "prd") return success({ targets: [] });
   const layer = scope.kind === "tdd" ? "tdd" : "fsd";
   if (!isCanonicalSpecFile(scope.file) || specLayer(scope.file) !== layer) {
@@ -449,13 +475,24 @@ export function selectDiscussionTargets(input: {
   }
 
   const selected = new Map<string, DiscussionTarget>();
+  let targetStates: ConfirmedImpactTarget[] | undefined;
+  if (impact !== undefined) {
+    const queried = selectConfirmedDiscussionImpact({ snapshot, scope, impact, targetDetails });
+    if (!queried.ok) return queried;
+    targetStates = queried.data.targetStates;
+    for (const target of queried.data.targets) {
+      selected.set(JSON.stringify([target.source, target.batchId, target.file, target.confirmationId]), target);
+    }
+  }
   const add = (
     source: Omit<ConfirmedDiscussionSource, "batchId"> & { batchId: string | null },
     reasons: string[],
     edge?: Specs.Edge,
     dependency?: Specs.Edge,
   ): void => {
-    const key = JSON.stringify([source.source, source.batchId, scope.file]);
+    const key = impact === undefined
+      ? JSON.stringify([source.source, source.batchId, scope.file])
+      : JSON.stringify([source.source, source.batchId, scope.file, source.batchId]);
     let target = selected.get(key);
     if (target === undefined) {
       target = {
@@ -474,6 +511,8 @@ export function selectDiscussionTargets(input: {
   for (const source of confirmed) {
     const node = nodes.get(source.source);
     if (node === undefined) {
+      if (impact?.batches.some((batch) => batch.sources.some(({ source_id }) => source_id === source.source)
+        && batch.before.chunks.some(({ id }) => id === source.source))) continue;
       return failure("SOURCE_MISSING", `Confirmed discussion source ${source.source} is missing.`, { chunk: source.source });
     }
     if (scope.kind === "fsd") {
@@ -483,7 +522,7 @@ export function selectDiscussionTargets(input: {
       for (const edge of derives) {
         const target = nodes.get(edge.dst);
         if (target?.layer === "fsd" && target.role !== "test" && target.file === scope.file) {
-          add(source, ["Confirmed PRD change derives this FSD responsibility."], edge);
+          if (impact === undefined) add(source, ["Confirmed PRD change derives this FSD responsibility."], edge);
         }
       }
       if (derives.length === 0) add(source, ["Confirmed PRD change needs root FSD planning."]);
@@ -495,7 +534,7 @@ export function selectDiscussionTargets(input: {
         continue;
       }
       if (node.role === "responsibility" && nonLeafFiles.has(node.file)) continue;
-      for (const edge of targetDetails.get(node.id) ?? []) {
+      if (impact === undefined) for (const edge of targetDetails.get(node.id) ?? []) {
         add(source, ["Confirmed FSD responsibility or TEST details this TDD."], edge);
       }
     }
@@ -508,7 +547,7 @@ export function selectDiscussionTargets(input: {
     const newChild = decomposes.length === 0 && existing.size === 0 && !nodes.has(scope.childRoot);
     if (children.length !== 0 || newChild) {
       const parentSources = confirmed.filter((source) => source.source === parent.id);
-      const dependencySources = confirmed.flatMap((source) => {
+      const dependencySources = impact !== undefined ? [] : confirmed.flatMap((source) => {
         const provider = nodes.get(source.source);
         if (provider?.layer !== "fsd" || provider.role !== "responsibility" || provider.file !== parent.file) return [];
         return (consumers.get(provider.id) ?? []).filter((edge) => edge.src === parent.id)
@@ -517,11 +556,11 @@ export function selectDiscussionTargets(input: {
       const child = children[0];
       const reason = child === undefined ? "The selected parent responsibility requires a new child FSD." :
         "The selected parent responsibility decomposes into this child FSD.";
-      for (const source of parentSources) add(source, [reason], child);
+      if (impact === undefined || newChild) for (const source of parentSources) add(source, [reason], child);
       for (const { source, edge } of dependencySources) {
         add(source, ["The selected parent consumes this confirmed provider in the same FSD file.", reason], child, edge);
       }
-      if (parentSources.length === 0 && dependencySources.length === 0) {
+      if (selected.size === 0 && parentSources.length === 0 && dependencySources.length === 0) {
         add({ source: parent.id, batchId: null, reason: "The command selected this parent responsibility." }, [reason], child);
       }
     }
@@ -553,10 +592,159 @@ export function selectDiscussionTargets(input: {
     relations: [...new Map(target.relations.map((edge) => [edgeIdentity(edge), edge])).values()]
       .sort((left, right) => compareText(edgeIdentity(left), edgeIdentity(right))),
     reasons: sortedUnique(target.reasons),
+    ...(target.beforeRelations === undefined ? {} : { beforeRelations: uniqueEdges(target.beforeRelations) }),
   })).sort((left, right) => compareFields(
-    [left.source, left.batchId ?? "", left.file], [right.source, right.batchId ?? "", right.file],
+    [left.source, left.confirmationId ?? "", left.batchId ?? "", left.file],
+    [right.source, right.confirmationId ?? "", right.batchId ?? "", right.file],
   ));
-  return success({ targets, ...(testArtifact === undefined ? {} : { testArtifact }) });
+  return success({ targets, ...(testArtifact === undefined ? {} : { testArtifact }),
+    ...(targetStates === undefined ? {} : { targetStates, layer }) });
+}
+
+function uniqueEdges(edges: readonly Specs.Edge[]): Specs.Edge[] {
+  return [...new Map(edges.map((edge) => [edgeIdentity(edge), { ...edge }])).values()]
+    .sort((a, b) => compareText(edgeIdentity(a), edgeIdentity(b)));
+}
+
+function selectConfirmedDiscussionImpact(input: {
+  snapshot: DiscussionGraph;
+  scope: Exclude<Scope, { kind: "prd" }>;
+  impact: DiscussionImpactSelection;
+  targetDetails: ReadonlyMap<Protocol.ChunkId, Specs.Edge[]>;
+}): Protocol.Result<{ targets: DiscussionTarget[]; targetStates: ConfirmedImpactTarget[] }> {
+  const { snapshot, scope, impact, targetDetails } = input;
+  const graph: ConfirmedImpactGraph = {
+    chunks: snapshot.chunks, edges: snapshot.edges,
+    testCoverage: snapshot.testCoverage ?? [], interfaceExports: snapshot.interfaceExports ?? [],
+    dependencyUses: snapshot.dependencyUses ?? [],
+  };
+  const queried = queryConfirmedImpact({ current: graph, batches: impact.batches,
+    layer: scope.kind === "tdd" ? "tdd" : "fsd", ...(impact.pendingProviders === undefined ? {} : { pendingProviders: impact.pendingProviders }) });
+  if (!queried.ok) return queried;
+  const keyOf = (source: Pick<ConfirmedImpactTarget["sources"][number], "confirmation_id" | "batch_id" | "source_id">): string =>
+    JSON.stringify([source.confirmation_id, source.batch_id, source.source_id]);
+  const evidence = new Map<string, typeof queried.data.batches>();
+  for (const batch of queried.data.batches) for (const source of batch.sources) {
+    addMapValue(evidence, keyOf(source), batch);
+  }
+  const targetStates: ConfirmedImpactTarget[] = [];
+  const grouped = new Map<string, DiscussionTarget>();
+  const nodes = new Map(graph.chunks.map((node) => [node.id, node] as const));
+  const ownerIds = new Set(targetDetails.keys());
+  const rootResponsibilities = new Set(graph.edges.filter((edge) => edge.rel === "derives"
+    && nodes.get(edge.dst)?.file === scope.file).map(({ dst }) => dst));
+  for (const target of queried.data.targets) {
+    if (target.file !== scope.file) continue;
+    const sources: ConfirmedImpactTarget["sources"] = [];
+    for (const source of target.sources) {
+      const key = keyOf(source);
+      const before: Specs.Edge[] = [];
+      const after: Specs.Edge[] = [];
+      let eligible = false;
+      for (const proof of evidence.get(key) ?? []) {
+        const reasons = proof.reasons.filter((reason) => reason.origin === source.source_id);
+        const dependencies = new Set(reasons.filter((reason) => reason.relation === "depends_on")
+          .map(({ from, to }) => JSON.stringify([to, from])));
+        const sourceEligible = (edge: Specs.Edge): boolean => {
+          if (edge.rel === "depends_on") return dependencies.has(JSON.stringify([edge.src, edge.dst]));
+          if (scope.kind === "fsd") return edge.rel === "derives" && edge.src === source.source_id
+            && (edge.dst === target.id || nodes.get(edge.dst)?.file === scope.file);
+          if (scope.kind === "decompose") return edge.rel === "decomposes" && edge.src === scope.parent && edge.dst === scope.childRoot;
+          return edge.rel === "details" && ownerIds.has(edge.src) && nodes.get(edge.dst)?.file === scope.file;
+        };
+        const old = proof.beforeEdges.filter(sourceEligible);
+        const next = proof.afterEdges.filter(sourceEligible);
+        const fromSibling = scope.kind === "fsd" && rootResponsibilities.has(target.id)
+          && source.reasons.some((reason) => reason.relation === "depends_on" && reason.to === target.id);
+        if (fromSibling || old.some((edge) => edge.rel !== "depends_on") || next.some((edge) => edge.rel !== "depends_on")) eligible = true;
+        before.push(...old);
+        after.push(...next);
+      }
+      if (!eligible) continue;
+      sources.push(source);
+      const groupedTarget: DiscussionTarget = grouped.get(key) ?? {
+        source: source.source_id, batchId: source.batch_id, confirmationId: source.confirmation_id,
+        file: scope.file, targetChunks: [], reasons: [], relations: [], beforeRelations: [],
+      };
+      groupedTarget.targetChunks.push(target.id);
+      groupedTarget.beforeRelations!.push(...before);
+      groupedTarget.relations.push(...after);
+      for (const reason of source.reasons) groupedTarget.reasons.push(canonical(reason));
+      grouped.set(key, groupedTarget);
+    }
+    if (sources.length > 0) targetStates.push({ ...target, sources });
+  }
+  return success({ targets: [...grouped.values()], targetStates });
+}
+
+/** Enumerate the exact specification files for an ordinary design closure before loading text. */
+export function selectDiscussionSourceFiles(input: {
+  snapshot: DiscussionGraph;
+  scope: Exclude<Scope, { kind: "prd" }>;
+  targetChunks: readonly Protocol.ChunkId[];
+}): Protocol.Result<Protocol.SpecFile[]> {
+  const { snapshot, scope } = input;
+  if (!isCanonicalSpecFile(scope.file) || specLayer(scope.file) !== (scope.kind === "tdd" ? "tdd" : "fsd")) {
+    return failure("USAGE_ERROR", "Discussion target file does not match its layer.", { file: scope.file });
+  }
+  const nodes = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk] as const));
+  for (const id of input.targetChunks) {
+    const node = nodes.get(id);
+    if (node === undefined) continue;
+    if (node.file !== scope.file) {
+      return failure("SOURCE_INVALID", `Selected discussion target ${id} does not belong to ${scope.file}.`, { file: scope.file, chunk: id });
+    }
+  }
+  const incoming = new Map<Protocol.ChunkId, Specs.Edge[]>();
+  const outgoing = new Map<Protocol.ChunkId, Specs.Edge[]>();
+  for (const edge of snapshot.edges) {
+    addMapValue(incoming, edge.dst, edge);
+    addMapValue(outgoing, edge.src, edge);
+  }
+  const seeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
+  for (const id of input.targetChunks) if (nodes.has(id)) addRole(seeds, id, "target");
+  if (scope.parent !== undefined && nodes.has(scope.parent)) addRole(seeds, scope.parent, "ancestor");
+  const files = new Set<Protocol.SpecFile>();
+  if (snapshot.chunks.some((chunk) => chunk.file === scope.file)) files.add(scope.file);
+  if (seeds.size === 0) {
+    for (const chunk of snapshot.chunks) {
+      if (chunk.layer === "prd" && chunk.role === "root" && chunk.containingChunk === null) addRole(seeds, chunk.id, "ancestor");
+    }
+  }
+  const upstream = walkUpstream({ view: "current", chunks: nodes, incoming }, seeds);
+  if (!upstream.ok) return upstream;
+  const closure = new Set(upstream.data.selected.keys());
+  for (const id of closure) files.add(nodes.get(id)!.file);
+  const projected = walkDependencyFiles({ snapshot, nodes, outgoing, closure, files });
+  if (!projected.ok) return projected;
+  return success(sortedUnique(files));
+}
+
+function walkDependencyFiles(input: {
+  snapshot: DiscussionGraph;
+  nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
+  outgoing: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]>;
+  closure: ReadonlySet<Protocol.ChunkId>;
+  files: Set<Protocol.SpecFile>;
+}): Protocol.Result<null> {
+  const exportsByBoundary = new Map<Protocol.ChunkId, Specs.Snapshot["interfaceExports"][number][]>();
+  for (const exported of input.snapshot.interfaceExports ?? []) addMapValue(exportsByBoundary, exported.boundary, exported);
+  const seeds = [...input.closure].filter((id) => input.nodes.get(id)?.layer === "fsd").map((boundary) => ({ boundary, origin: "" }));
+  return visitDependencyProviders({ nodes: input.nodes, outgoing: input.outgoing, uses: input.snapshot.dependencyUses ?? [],
+    selected: input.closure, seeds, visit({ provider, uses, origin, queue }) {
+      input.files.add(provider.file);
+      const symbols = new Set(uses.flatMap((use) => use.symbols));
+      for (const entry of exportsByBoundary.get(provider.id) ?? []) {
+        if (symbols.size > 0 && !symbols.has(entry.symbol)) continue;
+        const definition = input.nodes.get(entry.definition);
+        if (definition === undefined) {
+          return failure("SOURCE_MISSING", `Exported type definition ${entry.definition} is missing.`, { chunk: entry.definition });
+        }
+        input.files.add(definition.file);
+      }
+      queue.push({ boundary: provider.id, origin });
+      return success(null);
+    } });
 }
 
 function compareSourceEdges(left: Bundle["edges"][number], right: Bundle["edges"][number]): number {
@@ -753,7 +941,7 @@ function loadDocument(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.R
   return loaded;
 }
 
-function fileChunks(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Result<Specs.Chunk[]> {
+function indexedFileChunks(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Result<Specs.Chunk[]> {
   const chunks = index.chunksByFile.get(file) ?? [];
   const hasDocument = index.documents.has(file);
   if (chunks.length === 0 && !hasDocument) return success([]);
@@ -763,13 +951,18 @@ function fileChunks(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Res
       field: chunks.length === 0 ? `${index.view}.chunks` : `${index.view}.documents`,
     });
   }
-  const loaded = loadDocument(index, file);
-  if (!loaded.ok) return loaded;
   return success(chunks);
 }
 
+function fileChunks(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Result<Specs.Chunk[]> {
+  const chunks = indexedFileChunks(index, file);
+  if (!chunks.ok || chunks.data.length === 0) return chunks;
+  const loaded = loadDocument(index, file);
+  return loaded.ok ? chunks : loaded;
+}
+
 function rootOfFile(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Result<Specs.Chunk> {
-  const chunks = fileChunks(index, file);
+  const chunks = indexedFileChunks(index, file);
   if (!chunks.ok) return chunks;
   const roots = chunks.data.filter((chunk) => chunk.role === "root" && chunk.containingChunk === null);
   if (roots.length !== 1) {
@@ -1037,7 +1230,8 @@ function addLink(
 }
 
 function walkUpstream(
-  index: SnapshotIndex,
+  index: { view: SourceView; chunks: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
+    incoming: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]> },
   seeds: Map<Protocol.ChunkId, Set<SourceRole>>,
 ): Protocol.Result<Closure> {
   const selected = new Map<Protocol.ChunkId, Set<SourceRole>>();
@@ -1201,37 +1395,70 @@ function interfaceWithTypes(input: {
   return success(true);
 }
 
+function scopedDependencyUses(
+  recorded: readonly Specs.Snapshot["dependencyUses"][number][],
+  selected: { has(chunk: Protocol.ChunkId): boolean },
+  boundary: Protocol.ChunkId,
+): readonly Specs.Snapshot["dependencyUses"][number][] {
+  if (!selected.has(boundary)) return recorded;
+  return recorded.filter((use) => use.consumer === use.boundaryConsumer || selected.has(use.consumer));
+}
+
+function visitDependencyProviders(input: {
+  nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
+  outgoing: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]>;
+  uses: readonly Specs.Snapshot["dependencyUses"][number][];
+  seeds: readonly { boundary: Protocol.ChunkId; origin: Protocol.ChunkId }[];
+  selected?: { has(chunk: Protocol.ChunkId): boolean };
+  visit(input: { edge: Specs.Edge; provider: Specs.NodeFact; origin: Protocol.ChunkId;
+    uses: readonly Specs.Snapshot["dependencyUses"][number][];
+    queue: { boundary: Protocol.ChunkId; origin: Protocol.ChunkId }[] }): Protocol.Result<null>;
+}): Protocol.Result<null> {
+  const key = (consumer: Protocol.ChunkId, provider: Protocol.ChunkId): string => JSON.stringify([consumer, provider]);
+  const byBoundary = new Map<string, Specs.Snapshot["dependencyUses"][number][]>();
+  for (const use of input.uses) addMapValue(byBoundary, key(use.boundaryConsumer, use.boundaryProvider), use);
+  const queue = [...input.seeds];
+  const seen = new Set<string>();
+  for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    const current = queue[cursor]!;
+    const state = key(current.boundary, current.origin);
+    if (seen.has(state)) continue;
+    seen.add(state);
+    for (const edge of input.outgoing.get(current.boundary) ?? []) {
+      if (edge.rel !== "depends_on") continue;
+      const provider = input.nodes.get(edge.dst);
+      if (provider === undefined || provider.layer !== "fsd") {
+        return failure("DEPENDENCY_INVALID", `Dependency ${edge.src} -> ${edge.dst} has no real FSD provider.`, { chunk: edge.dst });
+      }
+      const all = byBoundary.get(key(edge.src, edge.dst)) ?? [];
+      const uses = input.selected === undefined ? all : scopedDependencyUses(all, input.selected, current.boundary);
+      if (all.length > 0 && uses.length === 0) continue;
+      const result = input.visit({ edge, provider, origin: current.origin, uses, queue });
+      if (!result.ok) return result;
+    }
+  }
+  return success(null);
+}
+
 function expandDependencies(input: {
   index: SnapshotIndex;
   closure: Closure;
   collector: SourceCollector;
   state: SelectionState;
   prdProjection: "content" | "document";
+  restrictUses?: boolean;
 }): Protocol.Result<null> {
   const queue: { boundary: Protocol.ChunkId; origin: Protocol.ChunkId }[] = [];
   for (const [id, origins] of input.closure.origins) {
     if (input.index.chunks.get(id)?.layer !== "fsd") continue;
     for (const origin of origins) queue.push({ boundary: id, origin });
   }
-  const seen = new Set<string>();
-  for (let cursor = 0; cursor < queue.length; cursor += 1) {
-    const current = queue[cursor]!;
-    const stateKey = `${current.boundary}\u0000${current.origin}`;
-    if (seen.has(stateKey)) continue;
-    seen.add(stateKey);
-    for (const edge of input.index.outgoing.get(current.boundary) ?? []) {
-      if (edge.rel !== "depends_on") continue;
-      const provider = input.index.chunks.get(edge.dst);
-      if (provider === undefined || provider.layer !== "fsd") {
-        return failure("DEPENDENCY_INVALID", `Dependency ${edge.src} -> ${edge.dst} has no real FSD provider.`, {
-          chunk: edge.dst,
-          field: `${input.index.view}.edges`,
-        });
-      }
+  return visitDependencyProviders({ nodes: input.index.chunks, outgoing: input.index.outgoing,
+    uses: input.index.snapshot.dependencyUses, seeds: queue,
+    ...(input.restrictUses ? { selected: input.closure.selected } : {}),
+    visit({ edge, provider, origin, uses, queue }) {
       input.collector.addEdge(input.index.view, edge);
       input.state.evidence.add(canonical({ view: input.index.view, dependencyEdge: edge }));
-      const uses = input.index.snapshot.dependencyUses.filter((record) =>
-        record.boundaryConsumer === edge.src && record.boundaryProvider === edge.dst);
       const symbols = new Set<string>();
       for (const use of uses) {
         input.state.evidence.add(canonical({ view: input.index.view, dependencyUse: use }));
@@ -1251,7 +1478,7 @@ function expandDependencies(input: {
           for (const originalEdge of upstream.data.edges) input.collector.addEdge(input.index.view, originalEdge);
           for (const [id, roles] of upstream.data.selected) {
             const chunk = input.index.chunks.get(id)!;
-            const origins = new Set([current.origin, ...upstream.data.origins.get(id)!]);
+            const origins = new Set([origin, ...upstream.data.origins.get(id)!]);
             const sourceRoles = new Set(roles);
             if (chunk.layer === "prd") sourceRoles.add("requirement");
             const added = chunk.layer === "prd" && input.prdProjection === "document"
@@ -1262,7 +1489,7 @@ function expandDependencies(input: {
               for (const origin of origins) queue.push({ boundary: id, origin });
             }
           }
-          continue;
+          return success(null);
         }
       }
       const projected = interfaceWithTypes({
@@ -1270,16 +1497,16 @@ function expandDependencies(input: {
         collector: input.collector,
         state: input.state,
         boundary: provider.id,
-        origins: [current.origin],
+        origins: [origin],
         roles: ["dependency"],
         ...(symbols.size === 0 ? {} : { symbols }),
         requireNonEmpty: true,
       });
       if (!projected.ok) return projected;
-      queue.push({ boundary: provider.id, origin: current.origin });
-    }
-  }
-  return success(null);
+      queue.push({ boundary: provider.id, origin });
+      return success(null);
+    },
+  });
 }
 
 function collectClosure(input: {
@@ -1291,6 +1518,7 @@ function collectClosure(input: {
   prdProjection: "content" | "document";
   suppressContent?: ReadonlySet<Protocol.ChunkId>;
   childBoundaries?: ReadonlySet<Protocol.ChunkId>;
+  restrictUses?: boolean;
 }): Protocol.Result<Closure> {
   const closure = walkUpstream(input.index, input.seeds);
   if (!closure.ok) return closure;
@@ -1316,6 +1544,7 @@ function collectClosure(input: {
     collector: input.collector,
     state: input.state,
     prdProjection: input.prdProjection,
+    ...(input.restrictUses === undefined ? {} : { restrictUses: input.restrictUses }),
   });
   if (!dependencies.ok) return dependencies;
   for (const boundary of input.childBoundaries ?? []) {
@@ -1349,7 +1578,7 @@ function addFileSeeds(
   seeds: Map<Protocol.ChunkId, Set<SourceRole>>,
   role: SourceRole,
 ): Protocol.Result<Specs.Chunk[]> {
-  const chunks = fileChunks(index, file);
+  const chunks = indexedFileChunks(index, file);
   if (!chunks.ok) return chunks;
   for (const chunk of chunks.data) addSeed(seeds, chunk.id, role);
   return chunks;
@@ -1448,18 +1677,42 @@ function collectExistingTarget(input: {
   profile: Profile;
   collector: SourceCollector;
   state: SelectionState;
+  discussionTargets?: ReadonlySet<Protocol.ChunkId>;
+  discussionScope?: Exclude<Scope, { kind: "prd" }>;
 }): Protocol.Result<Closure> {
   const seeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
   const fullDocuments = new Set<Protocol.SpecFile>();
   const childBoundaries = new Set<Protocol.ChunkId>();
-  const chunks = addFileSeeds(input.index, input.target, seeds, "target");
+  const chunks = indexedFileChunks(input.index, input.target);
   if (!chunks.ok) return chunks;
   if (chunks.data.length === 0) {
     return failure("SOURCE_MISSING", `${input.index.view} target ${input.target} is missing.`, {
       file: input.target,
     });
   }
+  for (const chunk of chunks.data) {
+    if (input.discussionTargets === undefined || input.discussionTargets.has(chunk.id)) addSeed(seeds, chunk.id, "target");
+  }
   if (input.profile !== "interface-review") fullDocuments.add(input.target);
+  if (input.discussionTargets !== undefined) {
+    const scope = input.discussionScope;
+    if (scope?.parent !== undefined && input.index.chunks.has(scope.parent)) addSeed(seeds, scope.parent, "ancestor");
+    if (!chunks.data.some((chunk) => input.discussionTargets!.has(chunk.id))) {
+      const root = rootOfFile(input.index, input.target);
+      if (!root.ok) return root;
+      const captured = input.collector.addDocument(input.index, input.target, [root.data.id], ["ancestor"]);
+      if (!captured.ok) return captured;
+    }
+    if (seeds.size === 0) {
+      const prd = uniquePrdFile(input.index);
+      if (!prd.ok) return prd;
+      if (prd.data !== null) {
+        const root = rootOfFile(input.index, prd.data);
+        if (!root.ok) return root;
+        addSeed(seeds, root.data.id, "requirement");
+      }
+    }
+  }
   if (input.profile === "generation") {
     const tests = generationTestSeeds({
       index: input.index,
@@ -1484,6 +1737,7 @@ function collectExistingTarget(input: {
     prdProjection: input.profile === "generation" ? "content" : "document",
     ...(suppressContent === undefined ? {} : { suppressContent }),
     childBoundaries,
+    ...(input.discussionTargets === undefined ? {} : { restrictUses: true }),
   });
   if (!closure.ok) return closure;
   if (input.profile === "interface-review") {
@@ -2087,7 +2341,7 @@ function uniquePrdFile(index: SnapshotIndex): Protocol.Result<Protocol.SpecFile 
   return success(files.size === 0 ? null : [...files][0]!);
 }
 
-function fingerprintBundle(input: {
+interface BundleFingerprintInput {
   profile: Profile;
   target: Protocol.SpecFile;
   scope: Scope | null;
@@ -2100,8 +2354,94 @@ function fingerprintBundle(input: {
   evidence: readonly string[];
   pendingOrigins?: Specs.ContinuationOrigin[];
   retirementSource?: Specs.SelectedRetirementSource;
-}): Protocol.Sha256 {
+}
+
+function fingerprintBundle(input: BundleFingerprintInput): Protocol.Sha256 {
   return sha256(canonical(input));
+}
+
+type GenerationSelectionInput = Pick<ResolveInput, "current" | "before" | "target"> & {
+  artifactAction: "write" | "delete";
+  bundle: Bundle;
+};
+
+// The captured facts travel with the trusted selection inside the current operation.
+const generationSelection = Symbol("generationSelection");
+interface GenerationSelection {
+  current: string;
+  before: string | null;
+  target: Protocol.SpecFile;
+  action: "write" | "delete";
+  fingerprint: Protocol.Sha256;
+  metadata: string;
+  texts: readonly string[];
+}
+
+type SelectedGenerationBundle = Bundle & { [generationSelection]?: GenerationSelection };
+
+function generationSnapshotIdentity(snapshot: Specs.Snapshot): string {
+  return canonical({
+    project: snapshot.project, version: snapshot.version, revision: snapshot.revision, profile: snapshot.profile,
+    ...(snapshot.projection === undefined ? {} : { projection: snapshot.projection }),
+  });
+}
+
+function generationSelectionMetadata(bundle: Bundle): string {
+  return canonical({
+    items: bundle.items.map(({ text: _text, ...item }) => item),
+    edges: bundle.edges,
+    ...(bundle.retirementSource === undefined ? {} : { retirementSource: bundle.retirementSource }),
+  });
+}
+
+/** Verify the complete selection already made for this generation request. */
+export function verifySelectedGenerationSources(input: GenerationSelectionInput): Protocol.Result<null> {
+  const fields = ownRecord(input, ["bundle", "current", "target", "artifactAction"], ["before"]);
+  if (!fields.ok) return fields;
+  if (input.artifactAction !== "write" && input.artifactAction !== "delete") {
+    return failure("USAGE_ERROR", "artifactAction must be write or delete.", { field: "input.artifactAction" });
+  }
+  if (input.artifactAction === "delete" && input.before === undefined) {
+    return failure("SOURCE_MISSING", "Generation delete requires its original before selection.", { field: "input.before" });
+  }
+  const bundle = input.bundle as SelectedGenerationBundle | null | undefined;
+  const selected = bundle?.[generationSelection];
+  if (bundle == null || selected === undefined) {
+    return failure("SOURCE_INVALID", "Generation sources have no original selection for this request.", { field: "input.bundle" });
+  }
+  if (input.target !== selected.target || input.artifactAction !== selected.action) {
+    return failure("STALE_INPUT", "Selected generation sources belong to a different target or action.", { field: "input.bundle" });
+  }
+  const bundleFields = ownRecord(bundle, ["items", "edges", "fingerprint"], ["retirementSource"], "input.bundle");
+  if (!bundleFields.ok) return bundleFields;
+  try {
+    const before = input.before === undefined ? null : generationSnapshotIdentity(input.before);
+    if (generationSnapshotIdentity(input.current) !== selected.current || before !== selected.before) {
+      return failure("STALE_INPUT", "Selected generation sources belong to a different snapshot revision.", { field: "input.bundle" });
+    }
+    if (bundle.fingerprint === selected.fingerprint && bundle.items.length === selected.texts.length
+      && generationSelectionMetadata(bundle) === selected.metadata
+      && selected.texts.every((text, index) => bundle.items[index]?.text === text)) {
+      return success(null);
+    }
+  } catch {
+    // Malformed ordinary source facts fail the same integrity check.
+  }
+  return failure("SOURCE_INVALID", "Selected generation source content or relationships changed.", { field: "input.bundle" });
+}
+
+function bindGenerationSelection(bundle: Bundle, input: Pick<ResolveInput, "current" | "before" | "target">,
+  action: "write" | "delete"): void {
+  const selected: GenerationSelection = {
+    current: generationSnapshotIdentity(input.current),
+    before: input.before === undefined ? null : generationSnapshotIdentity(input.before),
+    target: input.target,
+    action,
+    fingerprint: bundle.fingerprint,
+    metadata: generationSelectionMetadata(bundle),
+    texts: bundle.items.map(({ text }) => text),
+  };
+  Object.defineProperty(bundle, generationSelection, { value: selected });
 }
 
 export function createSourceResolver(input: {
@@ -2122,15 +2462,15 @@ export function createSourceResolver(input: {
   if (!before.ok) return before;
   const indexes: SourceIndexes = { current: current.data, migration: migration.data, before: before.data };
   return success({
-    resolve(request: Omit<ResolveInput, "current" | "before">) {
-      const options = ownRecord(request, ["profile", "target"], ["scope", "artifactAction", "includeChunks"]);
+    resolve(request: SourcesRequest) {
+      const options = ownRecord(request, ["profile", "target"], ["scope", "artifactAction", "includeChunks", "discussionTargets"]);
       if (!options.ok) return options;
       // Each caller owns its result while these indexes stay reusable.
       return structuredClone(resolveSourcesWithIndexes({
         ...options.data,
         current: indexes.current.snapshot,
         ...(indexes.before === null ? {} : { before: indexes.before.snapshot }),
-      } as ResolveInput, indexes));
+      } as ResolveInput & SourcesRequest, indexes));
     },
   });
 }
@@ -2139,11 +2479,12 @@ export function resolveSources(input: ResolveInput): Protocol.Result<Bundle> {
   return resolveSourcesWithIndexes(input);
 }
 
-function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes): Protocol.Result<Bundle> {
+function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes?: SourceIndexes): Protocol.Result<Bundle> {
   const record = ownRecord(
     input,
     ["current", "profile", "target"],
-    ["before", "scope", "artifactAction", "includeChunks"],
+    indexes === undefined ? ["before", "scope", "artifactAction", "includeChunks"]
+      : ["before", "scope", "artifactAction", "includeChunks", "discussionTargets"],
   );
   if (!record.ok) return record;
   if (typeof record.data.profile !== "string" || !(PROFILES as readonly string[]).includes(record.data.profile)) {
@@ -2226,10 +2567,27 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
   const state: SelectionState = { evidence: new Set(),
     migrationDiscussion: profile === "prd-discussion" || profile === "design-discussion" ? migration.data : null,
     legacyRetirement: null };
-  const currentTarget = fileChunks(current.data, target);
+  const currentTarget = indexedFileChunks(current.data, target);
   if (!currentTarget.ok) return currentTarget;
-  const beforeTarget = before.data === null ? success<Specs.Chunk[]>([]) : fileChunks(before.data, target);
+  const beforeTarget = before.data === null ? success<Specs.Chunk[]>([]) : indexedFileChunks(before.data, target);
   if (!beforeTarget.ok) return beforeTarget;
+  let discussionTargets: Set<Protocol.ChunkId> | undefined;
+  if (record.data.discussionTargets !== undefined) {
+    if (profile !== "design-discussion" || origin !== null || currentSnapshot.migration !== undefined) {
+      return failure("USAGE_ERROR", "Selected discussion targets require an ordinary design discussion.", { field: "input.discussionTargets" });
+    }
+    const ids = stringArray(record.data.discussionTargets, "input.discussionTargets");
+    if (!ids.ok) return ids;
+    if (new Set(ids.data).size !== ids.data.length) {
+      return failure("USAGE_ERROR", "discussionTargets cannot contain duplicates.", { field: "input.discussionTargets" });
+    }
+    const existing = new Set(currentTarget.data.map(({ id }) => id));
+    for (const id of ids.data) {
+      if (!existing.has(id)) return failure("SOURCE_MISSING", `Discussion target ${id} is not present in ${target}.`, { file: target, chunk: id });
+    }
+    discussionTargets = new Set(ids.data);
+    state.evidence.add(canonical({ target, discussionTargets: sortedUnique(discussionTargets) }));
+  }
   const pendingOrigins = currentSnapshot.continuation?.origins.filter((item) =>
     !currentSnapshot.continuation!.resolutions.some((resolution) => resolution.originId === item.id)) ?? [];
   const pendingTarget = pendingOrigins.filter((item) => item.file === target);
@@ -2372,6 +2730,8 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
           profile,
           collector,
           state,
+          ...(discussionTargets === undefined ? {} : { discussionTargets,
+            ...(scope === null || scope.kind === "prd" ? {} : { discussionScope: scope }) }),
         });
         if (!added.ok) return added;
       }
@@ -2382,6 +2742,8 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
           profile,
           collector,
           state,
+          ...(discussionTargets === undefined ? {} : { discussionTargets,
+            ...(scope === null || scope.kind === "prd" ? {} : { discussionScope: scope }) }),
         });
         if (!added.ok) return added;
       }
@@ -2416,7 +2778,7 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
       sourceVersion: { ...retirementSource.sourceVersion },
     } }),
   };
-  const fingerprint = fingerprintBundle({
+  const fingerprintInput: BundleFingerprintInput = {
     profile,
     target,
     scope,
@@ -2428,8 +2790,13 @@ function resolveSourcesWithIndexes(input: ResolveInput, indexes?: SourceIndexes)
     edges: complete.edges,
     evidence: sortedUnique(state.evidence),
     ...optional,
-  });
-  return success({ ...complete, fingerprint, ...optional });
+  };
+  const bundle: Bundle = { ...complete, fingerprint: fingerprintBundle(fingerprintInput), ...optional };
+  if (indexes === undefined && profile === "generation" && scope === null && includes.data.length === 0) {
+    bindGenerationSelection(bundle, { current: currentSnapshot, target,
+      ...(beforeSnapshot === null ? {} : { before: beforeSnapshot }) }, artifactAction);
+  }
+  return success(bundle);
 }
 
 function parseVersion(value: unknown, field: string): Protocol.Result<Protocol.VersionRef> {

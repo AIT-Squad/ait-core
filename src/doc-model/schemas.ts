@@ -561,6 +561,7 @@ export const HistoricalVersionLifecycleProjectionSchema: z.ZodType<HistoricalVer
 export const VersionMetaSchema = strictObj({
   version: z.string(),
   projection: z.literal("indexed/1").optional(),
+  storage_format: z.literal("delta/1").optional(),
   created_at: datetime,
   merged_at: datetimeNullableOpt,
   owner: opt(z.string(), "system"),
@@ -607,6 +608,13 @@ export const SpecEvolutionVersionMetaSchema = VersionMetaSchema.innerType()
     lifecycle: VersionLifecycleProjectionSchema.optional(),
   })
   .superRefine((meta, ctx) => {
+    if (meta.storage_format === "delta/1" && meta.projection !== "indexed/1") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["storage_format"],
+        message: "delta/1 storage requires the indexed/1 projection",
+      });
+    }
     if (!canonicalVersionTagPattern.test(meta.version)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -1121,6 +1129,8 @@ export namespace Specs {
 
   export interface StorageSnapshot {
     protocol: "spec-storage/1";
+    /** Present only for a working version stored relative to its effective parent. */
+    deltaBase?: IndexedDeltaBase | undefined;
     projection?: IndexedProjection | undefined;
     project: Protocol.ProjectContext;
     layout: { view: LayoutView; profilePath: Protocol.ProjectPath };
@@ -1248,6 +1258,12 @@ export namespace Specs {
 
 export type IndexedProjection = "indexed/1";
 
+/** Effective parent facts used to encode a working version's physical delta. */
+export interface IndexedDeltaBase {
+  index: Index;
+  graph: Graph;
+}
+
 
 export interface Scope {
   ids: Protocol.ChunkId[];
@@ -1287,6 +1303,7 @@ export type IndexedRevisions = {
 };
 
 export interface IndexedView extends IndexedRevisions {
+  deltaBase?: IndexedDeltaBase | undefined;
   project: Protocol.ProjectContext;
   version: Protocol.VersionRef;
   index: Index;
@@ -2303,6 +2320,7 @@ const specsLayoutViewRaw = z
 const specsStorageSnapshotRaw = z
   .object({
     protocol: z.literal("spec-storage/1"),
+    deltaBase: z.lazy(() => indexedDeltaBaseRaw).optional(),
     projection: z.literal("indexed/1").optional(),
     project: specsProjectContextRaw,
     layout: z
@@ -3984,6 +4002,10 @@ export function hashStorage(
 function hashParsedStorage(
   storage: Omit<Specs.StorageSnapshot, "fingerprint">,
 ): Protocol.Result<Specs.StorageFingerprint> {
+  if (storage.deltaBase !== undefined &&
+      (storage.projection !== "indexed/1" || storage.layout.view.version.kind !== "version")) {
+    return specsFailure("SOURCE_INVALID", "A delta base requires indexed working-version storage", "storage.deltaBase");
+  }
   if (storage.projection === "indexed/1") {
     const physical: IndexedPhysical[] = [];
     const paths = new Set<Protocol.ProjectPath>();
@@ -4314,10 +4336,13 @@ const specsIndexFileRaw = indexedIndexRaw.extend({
   projection: z.literal("indexed/1").optional(),
 });
 
+const indexedDeltaBaseRaw = strictObj({ index: indexedIndexRaw, graph: indexedGraphRaw });
+
 const indexedBusinessRaw = specsSnapshotObjectRaw.pick({ retiring: true, continuation: true, migration: true });
 const indexedPhysicalRaw = strictObj({ path: specsNonEmptyString, before: specsBeforeRaw });
 const indexedOriginRaw = strictObj({ file: specsNonEmptyString, path: specsNonEmptyString });
 const indexedViewRaw = strictObj({
+  deltaBase: indexedDeltaBaseRaw.optional(),
   project: specsProjectContextRaw,
   version: specsVersionRefRaw,
   index: indexedIndexRaw,
@@ -4556,6 +4581,16 @@ function canonicalIndexFile(
   });
 }
 
+/** Project a full, verified parent snapshot to the facts needed by a physical delta. */
+export function projectIndexedDeltaBase(snapshot: Specs.Snapshot): Protocol.Result<IndexedDeltaBase> {
+  const index = canonicalIndexFile(snapshot);
+  if (!index.ok) return index;
+  const graph = canonicalGraphFile(snapshot);
+  if (!graph.ok) return graph;
+  const { schema: _schema, ...graphRows } = graph.data;
+  return specsSuccess({ index: { documents: index.data.documents, chunks: index.data.chunks }, graph: graphRows });
+}
+
 function encodeCanonicalFile(value: unknown): Protocol.Result<Uint8Array> {
   const encoded = canonicalJson(value);
   return encoded.ok
@@ -4696,26 +4731,222 @@ function canonicalIndexEnvelope(
   });
 }
 
-/** Encode the existing storage envelopes. The baseline index records the selected projection. */
-export function encodeIndexedIndex(index: Index, projection?: IndexedProjection): Protocol.Result<Uint8Array> {
+function normalizeIndexedIndex(index: Index, label: string, projection?: IndexedProjection): Protocol.Result<CanonicalIndexFile> {
   const parsed = parseSpecs(specsSchema<CanonicalIndexFile>(specsIndexFileRaw), {
     ...index,
     schema: "ait-spec-index/1",
     ...(projection === undefined ? {} : { projection }),
-  }, "index");
-  if (!parsed.ok) return parsed;
-  const normalized = canonicalIndexEnvelope(parsed.data, "index");
+  }, label);
+  return parsed.ok ? canonicalIndexEnvelope(parsed.data, label) : parsed;
+}
+
+function normalizeIndexedGraph(graph: Graph, label: string): Protocol.Result<CanonicalGraphFile> {
+  const parsed = parseSpecs(specsSchema<CanonicalGraphFile>(specsGraphFileRaw), {
+    ...graph,
+    schema: "ait-specgraph/1",
+  }, label);
+  return parsed.ok ? canonicalGraphEnvelope(parsed.data, label) : parsed;
+}
+
+/** The baseline index records the selected logical projection. */
+export function encodeIndexedIndex(index: Index, projection?: IndexedProjection): Protocol.Result<Uint8Array> {
+  const normalized = normalizeIndexedIndex(index, "index", projection);
   return normalized.ok ? encodeCanonicalFile(normalized.data) : normalized;
 }
 
 export function encodeIndexedGraph(graph: Graph): Protocol.Result<Uint8Array> {
-  const parsed = parseSpecs(specsSchema<CanonicalGraphFile>(specsGraphFileRaw), {
-    ...graph,
-    schema: "ait-specgraph/1",
-  }, "graph");
-  if (!parsed.ok) return parsed;
-  const normalized = canonicalGraphEnvelope(parsed.data, "graph");
+  const normalized = normalizeIndexedGraph(graph, "graph");
   return normalized.ok ? encodeCanonicalFile(normalized.data) : normalized;
+}
+
+type DeltaRowKey = string | readonly string[];
+type RowDelta<Row, Key extends DeltaRowKey> = { set: Row[]; remove: Key[] };
+
+function rowDeltaSchema<Row extends z.ZodTypeAny, Key extends z.ZodTypeAny>(
+  rows: z.ZodArray<Row>,
+  key: Key,
+) {
+  return strictObj({ set: rows, remove: z.array(key) });
+}
+
+const indexedIndexDeltaRaw = strictObj({
+  schema: z.literal("ait-spec-index/1"),
+  documents: rowDeltaSchema(indexedIndexRaw.shape.documents, specsNonEmptyString),
+  chunks: rowDeltaSchema(indexedIndexRaw.shape.chunks, specsNonEmptyString),
+});
+const indexedGraphDeltaRaw = strictObj({
+  schema: z.literal("ait-specgraph/1"),
+  nodes: rowDeltaSchema(indexedGraphRaw.shape.nodes, specsNonEmptyString),
+  edges: rowDeltaSchema(indexedGraphRaw.shape.edges, z.tuple([specsRelation, specsNonEmptyString, specsNonEmptyString])),
+  artifacts: rowDeltaSchema(indexedGraphRaw.shape.artifacts, specsNonEmptyString),
+  testCoverage: rowDeltaSchema(indexedGraphRaw.shape.testCoverage, specsNonEmptyString),
+  interfaceExports: rowDeltaSchema(indexedGraphRaw.shape.interfaceExports, z.tuple([specsNonEmptyString, specsNonEmptyString])),
+  dependencyUses: rowDeltaSchema(indexedGraphRaw.shape.dependencyUses, z.tuple([specsNonEmptyString, specsNonEmptyString])),
+});
+
+type IndexDelta = z.infer<typeof indexedIndexDeltaRaw>;
+type GraphFileDelta = z.infer<typeof indexedGraphDeltaRaw>;
+
+const documentKey = (row: Index["documents"][number]) => row.file;
+const chunkKey = (row: { id: Protocol.ChunkId }) => row.id;
+const graphEdgeKey = (row: Specs.Edge): [Protocol.Relation, string, string] => [row.rel, row.src, row.dst];
+const artifactOwnerKey = (row: Specs.ArtifactBinding) => row.owner;
+const coverageTestKey = (row: Specs.TestCoverage) => row.test;
+const interfaceExportKey = (row: InterfaceExport): [string, string] => [row.boundary, row.symbol];
+const dependencyUseKey = (row: DependencyUse): [string, string] => [row.consumer, row.provider];
+
+function deltaRowIdentity(key: DeltaRowKey): string {
+  return typeof key === "string" ? key : identityKey(key);
+}
+
+function mapDeltaRows<Row, Key extends DeltaRowKey>(
+  rows: readonly Row[],
+  keyOf: (row: Row) => Key,
+  label: string,
+): Protocol.Result<Map<string, Row>> {
+  const byKey = new Map<string, Row>();
+  for (const row of rows) {
+    const key = deltaRowIdentity(keyOf(row));
+    if (byKey.has(key)) return specsFailure("SOURCE_INVALID", `${label} contains duplicate identity ${key}`, label);
+    byKey.set(key, row);
+  }
+  return specsSuccess(byKey);
+}
+
+function diffDeltaRows<Row, Key extends DeltaRowKey>(
+  parent: readonly Row[],
+  current: readonly Row[],
+  keyOf: (row: Row) => Key,
+  label: string,
+): Protocol.Result<RowDelta<Row, Key>> {
+  const previous = mapDeltaRows(parent, keyOf, label);
+  if (!previous.ok) return previous;
+  const next = mapDeltaRows(current, keyOf, label);
+  if (!next.ok) return next;
+  const set = current.filter((row) => {
+    const old = previous.data.get(deltaRowIdentity(keyOf(row)));
+    return old === undefined || !sameCanonicalData(old, row);
+  });
+  const remove = parent.map(keyOf).filter((key) => !next.data.has(deltaRowIdentity(key)));
+  return specsSuccess({ set, remove });
+}
+
+function applyDeltaRows<Row, Key extends DeltaRowKey>(
+  parent: readonly Row[],
+  delta: RowDelta<Row, Key>,
+  keyOf: (row: Row) => Key,
+  label: string,
+): Protocol.Result<Row[]> {
+  const mapped = mapDeltaRows(parent, keyOf, label);
+  if (!mapped.ok) return mapped;
+  const affected = new Set<string>();
+  for (const identity of delta.remove) {
+    const key = deltaRowIdentity(identity);
+    if (!mapped.data.delete(key)) return specsFailure("SOURCE_INVALID", `${label} cannot remove missing or repeated identity ${key}`, label);
+    affected.add(key);
+  }
+  for (const row of delta.set) {
+    const key = deltaRowIdentity(keyOf(row));
+    const previous = mapped.data.get(key);
+    if (affected.has(key) || (previous !== undefined && sameCanonicalData(previous, row))) {
+      return specsFailure("SOURCE_INVALID", `${label} has a repeated or unchanged set row for ${key}`, label);
+    }
+    affected.add(key);
+    mapped.data.set(key, row);
+  }
+  return specsSuccess([...mapped.data.values()]);
+}
+
+function projectIndexedIndexDelta(parent: Index, current: Index): Protocol.Result<IndexDelta> {
+  const before = normalizeIndexedIndex(parent, "index.parent");
+  if (!before.ok) return before;
+  const after = normalizeIndexedIndex(current, "index");
+  if (!after.ok) return after;
+  const documents = diffDeltaRows(before.data.documents, after.data.documents, documentKey, "index.documents");
+  if (!documents.ok) return documents;
+  const chunks = diffDeltaRows(before.data.chunks, after.data.chunks, chunkKey, "index.chunks");
+  if (!chunks.ok) return chunks;
+  return specsSuccess({ schema: "ait-spec-index/1", documents: documents.data, chunks: chunks.data });
+}
+
+/** Encode differences against the fixed parent, independent of earlier writes to this version. */
+export function encodeIndexedIndexDelta(parent: Index, current: Index): Protocol.Result<Uint8Array> {
+  const delta = projectIndexedIndexDelta(parent, current);
+  return delta.ok ? encodeCanonicalFile(delta.data) : delta;
+}
+
+export function decodeIndexedIndexDelta(value: unknown, parent: Index): Protocol.Result<Index> {
+  const input = parseSpecs(specsSchema<IndexDelta>(indexedIndexDeltaRaw), value, "index.delta");
+  if (!input.ok) return specsFailure("SOURCE_INVALID", input.error, input.details?.issues[0]?.field);
+  const documents = applyDeltaRows(parent.documents, input.data.documents, documentKey, "index.documents");
+  if (!documents.ok) return documents;
+  const chunks = applyDeltaRows(parent.chunks, input.data.chunks, chunkKey, "index.chunks");
+  if (!chunks.ok) return chunks;
+  const normalized = normalizeIndexedIndex({ documents: documents.data, chunks: chunks.data }, "index");
+  if (!normalized.ok) return normalized;
+  return specsSuccess({ documents: normalized.data.documents, chunks: normalized.data.chunks });
+}
+
+function projectIndexedGraphDelta(parent: Graph, current: Graph): Protocol.Result<GraphFileDelta> {
+  const before = normalizeIndexedGraph(parent, "graph.parent");
+  if (!before.ok) return before;
+  const after = normalizeIndexedGraph(current, "graph");
+  if (!after.ok) return after;
+  const nodes = diffDeltaRows(before.data.nodes, after.data.nodes, chunkKey, "graph.nodes");
+  if (!nodes.ok) return nodes;
+  const edges = diffDeltaRows(before.data.edges, after.data.edges, graphEdgeKey, "graph.edges");
+  if (!edges.ok) return edges;
+  const artifacts = diffDeltaRows(before.data.artifacts, after.data.artifacts, artifactOwnerKey, "graph.artifacts");
+  if (!artifacts.ok) return artifacts;
+  const testCoverage = diffDeltaRows(before.data.testCoverage, after.data.testCoverage, coverageTestKey, "graph.testCoverage");
+  if (!testCoverage.ok) return testCoverage;
+  const interfaceExports = diffDeltaRows(before.data.interfaceExports, after.data.interfaceExports, interfaceExportKey, "graph.interfaceExports");
+  if (!interfaceExports.ok) return interfaceExports;
+  const dependencyUses = diffDeltaRows(before.data.dependencyUses, after.data.dependencyUses, dependencyUseKey, "graph.dependencyUses");
+  if (!dependencyUses.ok) return dependencyUses;
+  return specsSuccess({ schema: "ait-specgraph/1", nodes: nodes.data, edges: edges.data,
+    artifacts: artifacts.data, testCoverage: testCoverage.data, interfaceExports: interfaceExports.data,
+    dependencyUses: dependencyUses.data });
+}
+
+export function encodeIndexedGraphDelta(parent: Graph, current: Graph): Protocol.Result<Uint8Array> {
+  const delta = projectIndexedGraphDelta(parent, current);
+  return delta.ok ? encodeCanonicalFile(delta.data) : delta;
+}
+
+/** A captured absent file is already materialized when its effective delta is empty. */
+function encodePhysicalDelta(
+  delta: Protocol.Result<IndexDelta | GraphFileDelta>,
+  before: Foundation.Before | undefined,
+): Protocol.Result<Uint8Array | null> {
+  if (!delta.ok) return delta;
+  const { schema: _schema, ...rows } = delta.data;
+  if (before?.state === "absent" && Object.values(rows).every(({ set, remove }) => set.length === 0 && remove.length === 0)) {
+    return specsSuccess(null);
+  }
+  return encodeCanonicalFile(delta.data);
+}
+
+export function decodeIndexedGraphDelta(value: unknown, parent: Graph): Protocol.Result<Graph> {
+  const input = parseSpecs(specsSchema<GraphFileDelta>(indexedGraphDeltaRaw), value, "graph.delta");
+  if (!input.ok) return specsFailure("SOURCE_INVALID", input.error, input.details?.issues[0]?.field);
+  const nodes = applyDeltaRows(parent.nodes, input.data.nodes, chunkKey, "graph.nodes");
+  if (!nodes.ok) return nodes;
+  const edges = applyDeltaRows(parent.edges, input.data.edges, graphEdgeKey, "graph.edges");
+  if (!edges.ok) return edges;
+  const artifacts = applyDeltaRows(parent.artifacts, input.data.artifacts, artifactOwnerKey, "graph.artifacts");
+  if (!artifacts.ok) return artifacts;
+  const testCoverage = applyDeltaRows(parent.testCoverage, input.data.testCoverage, coverageTestKey, "graph.testCoverage");
+  if (!testCoverage.ok) return testCoverage;
+  const interfaceExports = applyDeltaRows(parent.interfaceExports, input.data.interfaceExports, interfaceExportKey, "graph.interfaceExports");
+  if (!interfaceExports.ok) return interfaceExports;
+  const dependencyUses = applyDeltaRows(parent.dependencyUses, input.data.dependencyUses, dependencyUseKey, "graph.dependencyUses");
+  if (!dependencyUses.ok) return dependencyUses;
+  const normalized = normalizeIndexedGraph({ nodes: nodes.data, edges: edges.data, artifacts: artifacts.data,
+    testCoverage: testCoverage.data, interfaceExports: interfaceExports.data, dependencyUses: dependencyUses.data }, "graph");
+  if (!normalized.ok) return normalized;
+  const { schema: _schema, ...graph } = normalized.data;
+  return specsSuccess(graph);
 }
 
 export function encodeIndexedHistory(history: Specs.ChangeHistory): Protocol.Result<Uint8Array> {
@@ -4744,6 +4975,9 @@ function indexedSourceFailure(
 
 /** Source bytes are verified by the reader/parser. This binds its results to the index. */
 function validateIndexedSources(view: IndexedViewInput, checkPhysical: boolean): Protocol.Result<null> {
+  if (view.deltaBase !== undefined && view.version.kind !== "version") {
+    return specsFailure("SOURCE_INVALID", "The formal baseline uses complete storage", "indexedView.deltaBase");
+  }
   const files = new Map<Protocol.SpecFile, Protocol.Sha256>();
   for (const entry of view.index.documents) {
     const { file, sha256 } = entry;
@@ -5047,14 +5281,23 @@ export function materializeIndexedSpecStorage(input: {
     physical.set(path, { state: "absent" });
   }
 
-  const graph = encodeIndexedGraph(candidate.graph);
+  const deltaBase = before.data.deltaBase;
+  const graph = deltaBase === undefined
+    ? encodeIndexedGraph(candidate.graph)
+    : encodePhysicalDelta(projectIndexedGraphDelta(deltaBase.graph, candidate.graph), physical.get(layout.graphPath));
   if (!graph.ok) return graph;
-  const graphWrite = write(layout.graphPath, graph.data);
-  if (!graphWrite.ok) return graphWrite;
-  const index = encodeIndexedIndex(candidate.index, baseline ? candidate.projection : undefined);
+  if (graph.data !== null) {
+    const graphWrite = write(layout.graphPath, graph.data);
+    if (!graphWrite.ok) return graphWrite;
+  }
+  const index = deltaBase === undefined
+    ? encodeIndexedIndex(candidate.index, baseline ? candidate.projection : undefined)
+    : encodePhysicalDelta(projectIndexedIndexDelta(deltaBase.index, candidate.index), physical.get(layout.indexPath));
   if (!index.ok) return index;
-  const indexWrite = write(layout.indexPath, index.data);
-  if (!indexWrite.ok) return indexWrite;
+  if (index.data !== null) {
+    const indexWrite = write(layout.indexPath, index.data);
+    if (!indexWrite.ok) return indexWrite;
+  }
 
   if (layout.historyPath !== null && candidate.history !== null) {
     const history = encodeIndexedHistory(candidate.history);
@@ -5096,8 +5339,10 @@ export function materializeIndexedSpecStorage(input: {
     origins.push({ file: document.file, path });
   }
   const entries = new Set(candidate.index.chunks.map(({ id }) => id));
+  const { deltaBase: _candidateBase, ...nextCandidate } = candidate;
   const next: IndexedViewInput = {
-    ...candidate,
+    ...nextCandidate,
+    ...(deltaBase === undefined ? {} : { deltaBase }),
     scope: { ids: candidate.scope.ids.filter((id) => entries.has(id)), files: candidate.scope.files },
     origins,
     physical: [...physical].map(([path, before]) => ({ path, before })),
@@ -5401,6 +5646,22 @@ function checkMutationIntegrity(
       );
 }
 
+function compareDeltaFile(
+  entry: Specs.StorageEntry | undefined,
+  delta: Protocol.Result<IndexDelta | GraphFileDelta>,
+  file: Protocol.ProjectPath,
+): Protocol.Result<null> {
+  const expected = encodePhysicalDelta(delta, entry);
+  if (!expected.ok) return expected;
+  if (expected.data === null) return specsSuccess(null);
+  if (entry?.state !== "loaded") {
+    return indexedSourceFailure("SOURCE_MISSING", "Captured storage is missing a nonempty delta", { file });
+  }
+  return bytesEqual(entry.bytes, expected.data)
+    ? specsSuccess(null)
+    : indexedSourceFailure("SOURCE_INVALID", "Captured delta does not match its parent and effective rows", { file });
+}
+
 function verifyNewProfileStorageConsistency(
   before: Specs.MutationSnapshot,
   expected: Specs.LayoutView,
@@ -5483,12 +5744,14 @@ function verifyNewProfileStorageConsistency(
     if (!profileCanonical.ok) return profileCanonical;
   }
 
+  const deltaBase = before.storage.deltaBase;
   const expectedGraph = canonicalGraphFile(before.semantic);
   if (!expectedGraph.ok) return expectedGraph;
   const graphEntry = entryByPath.get(expected.graphPath);
-  if (graphEntry?.state === "absent" && allowMissingCore) {
-    // Explicit initialization captures absent metadata before its first materialization.
-  } else {
+  if (deltaBase !== undefined) {
+    const compared = compareDeltaFile(graphEntry, projectIndexedGraphDelta(deltaBase.graph, expectedGraph.data), expected.graphPath);
+    if (!compared.ok) return compared;
+  } else if (graphEntry?.state !== "absent" || !allowMissingCore) {
     const loaded = requireLoadedEntry(graphEntry, "before.storage.graph");
     if (!loaded.ok) return loaded;
     const parsed = decodeStrictJsonFile(
@@ -5499,21 +5762,17 @@ function verifyNewProfileStorageConsistency(
     if (!parsed.ok) return parsed;
     const normalized = canonicalGraphEnvelope(parsed.data, "before.storage.graph");
     if (!normalized.ok) return normalized;
-    const compared = compareCanonicalFile(
-      loaded.data,
-      normalized.data,
-      expectedGraph.data,
-      "before.storage.graph",
-    );
+    const compared = compareCanonicalFile(loaded.data, normalized.data, expectedGraph.data, "before.storage.graph");
     if (!compared.ok) return compared;
   }
 
   const expectedIndex = canonicalIndexFile(before.semantic);
   if (!expectedIndex.ok) return expectedIndex;
   const indexEntry = entryByPath.get(expected.indexPath);
-  if (indexEntry?.state === "absent" && allowMissingCore) {
-    // Same explicit initialization exception as graph.
-  } else {
+  if (deltaBase !== undefined) {
+    const compared = compareDeltaFile(indexEntry, projectIndexedIndexDelta(deltaBase.index, expectedIndex.data), expected.indexPath);
+    if (!compared.ok) return compared;
+  } else if (indexEntry?.state !== "absent" || !allowMissingCore) {
     const loaded = requireLoadedEntry(indexEntry, "before.storage.index");
     if (!loaded.ok) return loaded;
     const parsed = decodeStrictJsonFile(
@@ -5524,12 +5783,7 @@ function verifyNewProfileStorageConsistency(
     if (!parsed.ok) return parsed;
     const normalized = canonicalIndexEnvelope(parsed.data, "before.storage.index");
     if (!normalized.ok) return normalized;
-    const compared = compareCanonicalFile(
-      loaded.data,
-      normalized.data,
-      expectedIndex.data,
-      "before.storage.index",
-    );
+    const compared = compareCanonicalFile(loaded.data, normalized.data, expectedIndex.data, "before.storage.index");
     if (!compared.ok) return compared;
   }
 
@@ -6315,21 +6569,29 @@ function materializeParsedSpecStorage(
   );
   if (!physicalPrestate.ok) return physicalPrestate;
 
-  if (validateCapturedOnly && before.semantic.projection === "indexed/1") {
-    // The validators above account for all existing canonical metadata. Only
-    // explicit initialization can legitimately leave these records absent.
-    const hasChanges = [expected.graphPath, expected.indexPath, expected.retiringPath]
-      .some((path) => entryByPath.get(path)?.state === "absent");
+  const deltaBase = before.storage.deltaBase;
+  if (validateCapturedOnly) {
+    // A validated absent graph or index already represents an empty delta.
+    const requiredFiles = deltaBase === undefined
+      ? [expected.graphPath, expected.indexPath, expected.retiringPath]
+      : [expected.retiringPath];
+    const hasChanges = requiredFiles.some((path) => entryByPath.get(path)?.state === "absent");
     return specsSuccess({ storageIsMaterialized: !hasChanges, hasChanges });
   }
 
   const graph = canonicalGraphFile(after);
   if (!graph.ok) return graph;
-  const graphBytes = encodeCanonicalFile(graph.data);
+  const graphEntry = entryByPath.get(expected.graphPath)!;
+  const graphBytes = deltaBase === undefined
+    ? encodeCanonicalFile(graph.data)
+    : encodePhysicalDelta(projectIndexedGraphDelta(deltaBase.graph, graph.data), graphEntry);
   if (!graphBytes.ok) return graphBytes;
   const index = canonicalIndexFile(after);
   if (!index.ok) return index;
-  const indexBytes = encodeCanonicalFile(index.data);
+  const indexEntry = entryByPath.get(expected.indexPath)!;
+  const indexBytes = deltaBase === undefined
+    ? encodeCanonicalFile(index.data)
+    : encodePhysicalDelta(projectIndexedIndexDelta(deltaBase.index, index.data), indexEntry);
   if (!indexBytes.ok) return indexBytes;
   const storedRetiring = entryByPath.get(expected.retiringPath);
   const unchangedRetiring = JSON.stringify(before.semantic.retiring) === JSON.stringify(after.retiring) &&
@@ -6374,15 +6636,14 @@ function materializeParsedSpecStorage(
     migrationBytes = encodedMigration.data;
   }
 
-  const desired = validateCapturedOnly ? null : new Map<string, Specs.StorageEntry>();
-  let hasChanges = false;
+  const desired = new Map<string, Specs.StorageEntry>();
   for (const document of after.documents) {
     const path = documentStoragePath(after.version, document.file);
     const inherited = entryByPath.has(path) ? undefined : inheritedDocument(entryByPath.values(), after.version, document);
     if (inherited !== undefined) {
       if (!bytesEqual(inherited.bytes, Buffer.from(document.content, "utf8")))
         return specsFailure("SOURCE_INVALID", "inherited document content differs from its original bytes", "after.documents");
-      if (desired !== null) desired.set(inherited.path, inherited);
+      desired.set(inherited.path, inherited);
       continue;
     }
     if (
@@ -6423,49 +6684,15 @@ function materializeParsedSpecStorage(
         "before.storage.entries",
       );
     }
-    if (desired === null) {
-      if (beforeEntry?.state !== "loaded" || beforeEntry.sha256 !== document.sha256 ||
-          !bytesEqual(beforeEntry.bytes, bytes)) hasChanges = true;
-    } else {
-      desired.set(path, rawEntry(path, key, bytes));
-    }
-  }
-  if (desired === null) {
-    const differsFromCaptured = (pathValue: string, bytes: Uint8Array): boolean => {
-      const entry = entryByPath.get(pathValue);
-      return entry?.state !== "loaded" || entry.sha256 !== rawSha256(bytes) ||
-        !bytesEqual(entry.bytes, bytes);
-    };
-    if (differsFromCaptured(expected.graphPath, graphBytes.data) ||
-        differsFromCaptured(expected.indexPath, indexBytes.data) ||
-        differsFromCaptured(expected.retiringPath, retiringBytes.data)) hasChanges = true;
-    if (expected.historyPath !== null && historyBytes !== null &&
-        differsFromCaptured(expected.historyPath, historyBytes)) hasChanges = true;
-    if (expected.migrationPath !== null && migrationBytes !== null &&
-        differsFromCaptured(expected.migrationPath, migrationBytes)) hasChanges = true;
-
-    // This branch has the same captured semantic/history/profile on both sides,
-    // so it cannot promote a profile, remove a document, or archive an auxiliary.
-    // The complete-root and fixed-key checks above ensure all retained entries
-    // and root memberships stay identical. Storage hashing canonically sorts
-    // their keys and paths, so a no-write result has the captured fingerprint.
-    return specsSuccess({ storageIsMaterialized: !hasChanges, hasChanges });
+    desired.set(path, rawEntry(path, key, bytes));
   }
   desired.set(
     expected.graphPath,
-    rawEntry(
-      expected.graphPath,
-      { role: "graph", version: after.version, file: null },
-      graphBytes.data,
-    ),
+    graphBytes.data === null ? graphEntry : rawEntry(expected.graphPath, graphEntry.key, graphBytes.data),
   );
   desired.set(
     expected.indexPath,
-    rawEntry(
-      expected.indexPath,
-      { role: "index", version: after.version, file: null },
-      indexBytes.data,
-    ),
+    indexBytes.data === null ? indexEntry : rawEntry(expected.indexPath, indexEntry.key, indexBytes.data),
   );
   desired.set(
     expected.retiringPath,
@@ -6694,6 +6921,7 @@ function materializeParsedSpecStorage(
   ])].sort(compareText);
   const nextWithoutFingerprint: Omit<Specs.StorageSnapshot, "fingerprint"> = {
     protocol: "spec-storage/1",
+    ...(deltaBase === undefined ? {} : { deltaBase }),
     ...(after.projection === undefined ? {} : { projection: after.projection }),
     project: before.storage.project,
     layout: before.storage.layout,

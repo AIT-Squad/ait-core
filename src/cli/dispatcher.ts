@@ -49,7 +49,7 @@ interface CommandContext {
 interface CommandSpec {
   positionals: readonly string[];
   minimumPositionals?: number;
-  rejectDuplicateFlags?: boolean;
+  rejectDuplicateFlags?: true | readonly string[];
   flags: Record<string, FlagKind>;
   enums?: Record<string, readonly string[]>;
   requiredFlags?: readonly string[];
@@ -91,7 +91,8 @@ function parseArgs(
       if (kind === undefined) {
         throw new UsageError(`未知 flag：--${name}`);
       }
-      if ((spec.rejectDuplicateFlags === true || name === "include-pending-origins") && Object.hasOwn(flags, name)) {
+      if (Object.hasOwn(flags, name) &&
+          (spec.rejectDuplicateFlags === true || spec.rejectDuplicateFlags?.includes(name))) {
         throw new UsageError(`参数非法：重复 flag --${name}`);
       }
       if (kind === "boolean") {
@@ -309,6 +310,7 @@ function docRevert(layer: DocLayer): CommandSpec {
 function depsLike(withFilters = false): CommandSpec {
   return {
     positionals: ["target"],
+    ...(withFilters ? { rejectDuplicateFlags: ["include-pending-origins"] } : {}),
     flags: {
       direction: "value",
       ...(withFilters ? {
@@ -489,14 +491,19 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   "codegen prepare": {
     positionals: ["tddRootId"],
-    flags: { version: "value", "artifact-action": "value" },
-    enums: { "artifact-action": ["delete"] },
-    run: ({ core, args, flags }) => core.delivery.prepare({
-      tddRootId: args[0]!,
-      ...(typeof flags.version === "string" ? { version: flags.version } : {}),
-      output: "file",
-      ...(flags["artifact-action"] === "delete" ? { artifactAction: "delete" } : {}),
-    }),
+    rejectDuplicateFlags: ["content-mode"],
+    flags: { version: "value", "artifact-action": "value", "content-mode": "value" },
+    enums: { "artifact-action": ["delete"], "content-mode": ["inline", "references"] },
+    run: ({ core, args, flags }) => {
+      const contentMode = flags["content-mode"];
+      return core.delivery.prepare({
+        tddRootId: args[0]!,
+        ...(typeof flags.version === "string" ? { version: flags.version } : {}),
+        output: "file",
+        ...(flags["artifact-action"] === "delete" ? { artifactAction: "delete" } : {}),
+        ...(contentMode === "inline" || contentMode === "references" ? { contentMode } : {}),
+      });
+    },
   },
   "codegen receipt": {
     positionals: [],
@@ -530,6 +537,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   "specgraph export": {
     positionals: [],
+    rejectDuplicateFlags: ["include-pending-origins"],
     flags: { version: "value", "include-pending-origins": "boolean" },
     run: ({ core, flags }) => {
       const input = { ...(typeof flags.version === "string" ? { version: flags.version } : {}),

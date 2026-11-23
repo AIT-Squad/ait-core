@@ -4494,6 +4494,26 @@ describe("unit_schemas | 严格 Specs schema 与共享 hash/storage", () => {
 // ---------------------------------------------------------------------------
 
 describe("unit_schemas | 普通生命周期/2 与所选制品原态", () => {
+  it("reads the physical delta format only with the indexed projection and preserves the real parent", () => {
+    const parent = { based_on: "v0.1", conflicts_with: [], merge_after: [] };
+    const base = { version: "v0.2", created_at: ISO, phase: "empty", dependencies: parent, projection: "indexed/1" };
+    const current = { ...base, storage_format: "delta/1" };
+    const original = cloneFixture(current);
+    const decoded = SpecEvolutionVersionMetaSchema.parse(parseYaml(dumpModel(current)));
+    expect(decoded).toMatchObject({ version: "v0.2", projection: "indexed/1", storage_format: "delta/1", dependencies: parent });
+    expect(SpecEvolutionVersionMetaSchema.parse(parseYaml(dumpModel(base)))).not.toHaveProperty("storage_format");
+    const { projection: _projection, ...unmarked } = current;
+    const withoutProjection = SpecEvolutionVersionMetaSchema.safeParse(unmarked);
+    expect(withoutProjection.success).toBe(false);
+    if (withoutProjection.success) throw new Error("Physical delta metadata requires its logical projection");
+    expect(issuePaths(withoutProjection.error)).toContain("storage_format");
+    expect(SpecEvolutionVersionMetaSchema.safeParse({ ...current, storage_format: "delta/2" }).success).toBe(false);
+    const historical = VersionMetaSchema.parse(MIN_VERSION_META);
+    expect(historical.revert_anchor?.docs_ref).toBe("refs/tags/ait/v3.5");
+    expect(historical).not.toHaveProperty("storage_format");
+    expect(current).toEqual(original);
+  });
+
   it("LayerLifecycleState 保留完整 base、原始诉求、工作轮次和层 epoch；新 lifecycle/2 配对 base.revision", () => {
     const base = makeMaterializedMutation(makeCompleteSnapshot());
     const text = "完整原始诉求\r\n保留 Unicode Ω 与尾白。  \r\n";
@@ -7662,7 +7682,195 @@ function indexedModify(view: docModelSchemas.IndexedView, content: string): Spec
   return { decisions: [{ action: "modify", id: row.id, reason: "修改共享需求原文", content,
     before: { file: row.file, documentSha256: document.sha256, range: row.range } }], graph: emptyGraphDelta() };
 }
+function captureInheritedDelta(source: Specs.Snapshot, files: readonly Protocol.SpecFile[]): docModelSchemas.IndexedView {
+  const deltaBase = expectOk(docModelSchemas.projectIndexedDeltaBase(source), "project complete parent index and graph");
+  const parentLayout = layoutFor(source.version), layout = layoutFor(INDEXED_WORK);
+  const storage = makeMaterializedMutation(source);
+  const oldMetadata = (role: "profile" | "retiring") => {
+    const entry = storage.storage.entries.find((item) => item.key.role === role);
+    if (entry?.state !== "loaded") throw new Error("Missing pure inherited fixture metadata for " + role);
+    return { state: "loaded" as const, sha256: entry.sha256 };
+  };
+  const documents = files.map((file) => {
+    const document = source.documents.find((item) => item.file === file);
+    if (document === undefined) throw new Error("Missing pure inherited fixture document " + file);
+    return { ...cloneFixture(document), version: INDEXED_WORK };
+  });
+  const origins = documents.map(({ file }) => ({ file, path: parentLayout.documentsRoot + "/" + file }));
+  const physical: docModelSchemas.IndexedPhysical[] = [
+    ...[layout.graphPath, layout.indexPath, layout.historyPath!].map((path) => ({ path, before: { state: "absent" as const } })),
+    { path: storage.storage.layout.profilePath, before: oldMetadata("profile") },
+    { path: layout.retiringPath, before: oldMetadata("retiring") },
+    ...documents.flatMap(({ file, sha256 }, index): docModelSchemas.IndexedPhysical[] => [
+      { path: origins[index]!.path, before: { state: "loaded", sha256 } },
+      { path: layout.documentsRoot + "/" + file, before: { state: "absent" } },
+    ]),
+  ];
+  const input: docModelSchemas.IndexedViewInput = { projection: "indexed/1", project: source.project, version: INDEXED_WORK,
+    deltaBase, ...cloneFixture(deltaBase), documents, physical, origins, scope: { ids: [], files: [...files] },
+    history: null, policy: storage.policy, profileState: storage.profileState, business: { retiring: [] } };
+  return { ...input, ...expectOk(docModelSchemas.hashIndexedRevisions(input), "capture inherited indexed identity") };
+}
+
 describe("module_specgraph_model_doc_model_tests | source-bound whole-module coverage reentry", () => {
+  it("composes a physical graph delta over the parent and blocks both inherited and same-batch cycles before writing", () => {
+    const source = makeCompleteSnapshot();
+    const file = "fsd/[FSD]-product.md";
+    const a = "[FSD]-product:model", b = "[FSD]-product:storage", c = "[FSD]-product:diagnostic";
+    const edge = (src: string, dst: string): Specs.Edge => ({ src, dst, rel: "depends_on" });
+    const use = (consumer: string, provider: string, symbol: string): Specs.Snapshot["dependencyUses"][number] =>
+      ({ consumer, provider, boundaryConsumer: consumer, boundaryProvider: provider, symbols: [symbol] });
+    const oldEdge = edge(a, b), newEdge = edge(b, a);
+    source.interfaceExports = ([[a, "ModelApi"], [b, "StorageApi"]] as const).map(([boundary, symbol]) => {
+      const contract = expectOk(readChunk({ snapshot: source, chunk: boundary, projection: "public-interface" }), "real parent contract");
+      if (contract.state !== "present") throw new Error("Missing fixture contract " + symbol);
+      return { boundary, symbol, definition: boundary, implementation: boundary, contractSha256: rawSha256(contract.content) };
+    });
+    const parent = rehashSnapshot(source);
+    const current = captureInheritedDelta(parent, [file]);
+    const layout = layoutFor(INDEXED_WORK);
+    const original = cloneFixture(current), originalParent = cloneFixture(parent);
+    const validation: Specs.ValidationInput = { stage: "fsd", required: [], pendingAllowed: true, policy: current.policy };
+    const emptyRows = { set: [], remove: [] };
+    const empty = expectOk(proposeSpecChange({ before: current, validation, changes: { decisions: [], graph: emptyGraphDelta() } }), "legal empty proposal");
+    expect(empty.report.passed, JSON.stringify(empty.report.issues)).toBe(true);
+    expect(empty).toMatchObject({ batch: null, touched: [], writes: { changes: [] } });
+    expect(empty.after).toEqual(current);
+    expect(expectOk(docModelSchemas.materializeIndexedSpecStorage({ before: current, after: current }), "intentionally absent empty delta"))
+      .toEqual({ after: current, writes: { scope: { root: current.project.cwd }, changes: [] } });
+    const emptyGraph = { schema: "ait-specgraph/1", nodes: emptyRows, edges: emptyRows, artifacts: emptyRows, testCoverage: emptyRows,
+      interfaceExports: emptyRows, dependencyUses: emptyRows };
+    const unchanged = expectOk(docModelSchemas.encodeIndexedGraphDelta(current.graph, current.graph), "explicit empty graph envelope");
+    expect(JSON.parse(Buffer.from(unchanged).toString("utf8"))).toEqual(emptyGraph);
+    expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(emptyGraph, current.graph), "inherit rows omitted from the empty delta")).toEqual(current.graph);
+
+    const cycleCandidate = (before: docModelSchemas.IndexedView, additions: Specs.Edge[], uses: Specs.Snapshot["dependencyUses"], ids: string[]) => {
+      const seen = cloneFixture(before);
+      const graph = emptyGraphDelta(); graph.add = additions; graph.dependencyUses.set = uses;
+      const proposal = expectOk(proposeSpecChange({ before, validation, changes: { decisions: [], graph } }), "inspect blocked dependency candidate");
+      expect(proposal.report.passed).toBe(false);
+      const issue = proposal.report.issues.find(({ code }) => code === "DEPENDENCY_CYCLE");
+      expect(issue?.severity).toBe("block");
+      for (const id of ids) expect(issue?.message).toContain(id);
+      expect(proposal.batch).toBeNull();
+      expect(proposal.writes).toEqual({ scope: { root: before.project.cwd }, changes: [] });
+      expect(proposal.after.graph.edges).toEqual(expect.arrayContaining([...before.graph.edges, ...additions]));
+      expect(proposal.after.physical).toEqual(before.physical);
+      expect(before).toEqual(seen);
+    };
+    cycleCandidate(current, [newEdge], [use(b, a, "ModelApi")], [a, b]);
+    const thirdContract = "export interface DiagnosticApi { diagnose(): string }\n";
+    const noDependencies = rebuildFile(parent, file, [...fileInputs(parent, file), {
+      id: c, role: "responsibility", layer: "fsd", containingChunk: "[FSD]-product", title: "Diagnostic boundary",
+      raw: "<!-- @id:" + c + " -->\n## Diagnostic boundary\n### 对外接口\n" + thirdContract,
+    }]);
+    noDependencies.edges = noDependencies.edges.filter(({ rel }) => rel !== "depends_on");
+    noDependencies.dependencyUses = [];
+    noDependencies.interfaceExports.push({ boundary: c, symbol: "DiagnosticApi", definition: c, implementation: c, contractSha256: rawSha256(thirdContract) });
+    noDependencies.testCoverage.find(({ test }) => test === "[FSD]-product:TEST")!.subjects.push(c);
+    cycleCandidate(captureInheritedDelta(rehashSnapshot(noDependencies), [file]), [oldEdge, edge(b, c), edge(c, a)],
+      [use(a, b, "StorageApi"), use(b, c, "DiagnosticApi"), use(c, a, "ModelApi")], [a, b, c]);
+
+    const coverage = cloneFixture(current.graph.testCoverage.find(({ test }) => test === "[FSD]-product:TEST")!);
+    coverage.requiredRuns.push({ ...coverage.requiredRuns[0]!, id: "module_product_followup" });
+    const replacementUse = use(b, a, "ModelApi");
+    const delta = emptyGraphDelta();
+    delta.add = [newEdge]; delta.remove = [oldEdge];
+    delta.dependencyUses.set = [replacementUse]; delta.dependencyUses.remove = [{ consumer: a, provider: b, symbol: "StorageApi" }];
+    delta.testCoverage.set = [coverage];
+    const changes = { decisions: [], graph: delta } satisfies Specs.ChangeSet;
+    const result = expectOk(proposeSpecChange({ before: current, validation, changes }), "swap a valid inherited dependency and extend its module coverage");
+    expect(result.report.passed, JSON.stringify(result.report.issues)).toBe(true);
+    expect(result.batch?.changes).toEqual(changes);
+    expect(result.writes.changes.map(({ path }) => path)).toEqual([layout.graphPath, layout.historyPath!].sort());
+    const graphWrite = result.writes.changes.find(({ path }) => path === layout.graphPath);
+    if (graphWrite?.action !== "write") throw new Error("The accepted graph change must emit a row delta");
+    expect(graphWrite.before).toEqual({ state: "absent" });
+    const encoded = JSON.parse(Buffer.from(graphWrite.bytes).toString("utf8"));
+    expect(encoded).toEqual({ ...emptyGraph, edges: { set: [newEdge], remove: [["depends_on", a, b]] },
+      dependencyUses: { set: [replacementUse], remove: [[a, b]] }, testCoverage: { set: [coverage], remove: [] } });
+    const expectedGraph = { ...current.graph, edges: current.graph.edges.map((item) => item.rel === "depends_on" ? newEdge : item),
+      dependencyUses: [replacementUse], testCoverage: current.graph.testCoverage.map((item) => item.test === coverage.test ? coverage : item) };
+    expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(encoded, current.graph), "read the effective graph over the original parent"))
+      .toEqual(expectedGraph);
+    expect(result.after.graph).toEqual(expectedGraph);
+    expect(graphWrite.bytes).toEqual(expectOk(docModelSchemas.encodeIndexedGraphDelta(current.graph, expectedGraph), "canonical physical graph delta"));
+    expect(result.after.documents).toEqual(current.documents);
+    expect(result.after.index).toEqual(current.index);
+    expect(result.after.deltaBase).toEqual(current.deltaBase);
+    const unchangedRow = expectFailure(docModelSchemas.decodeIndexedGraphDelta({ ...encoded,
+      nodes: { set: [current.graph.nodes[0]!], remove: [] } }, current.graph), "reject the redundant inherited node declaration");
+    expect(unchangedRow).toMatchObject({ code: "SOURCE_INVALID", details: { effect: "none", issues: [expect.objectContaining({ field: "graph.nodes" })] } });
+    expect(current).toEqual(original);
+    expect(parent).toEqual(originalParent);
+  });
+
+  it("materializes only inherited source range changes and refuses a write target without a physical prestate", () => {
+    const previousRoot = indexedPrdRoot("原始 α"), replacement = indexedPrdRoot("扩充真实范围 🧪\r\n第二行 Ω");
+    const parent = rebuildFile(makeCompleteSnapshot(), INDEXED_PRD_FILE, [
+      { id: INDEXED_PRD_ROOT, layer: "prd", role: "root", containingChunk: null, title: "Product", raw: previousRoot },
+      { id: INDEXED_PRD_NEIGHBOR, layer: "prd", role: "responsibility", containingChunk: INDEXED_PRD_ROOT,
+        title: "原有需求", raw: INDEXED_NEIGHBOR_BYTES },
+    ]);
+    const before = captureInheritedDelta(parent, [INDEXED_PRD_FILE]), original = cloneFixture(before);
+    const layout = layoutFor(INDEXED_WORK), target = layout.documentsRoot + "/" + INDEXED_PRD_FILE;
+    const changes = indexedModify(before, replacement);
+    const proposal = expectOk(proposeSpecChange({ before, changes, validation: indexedValidation(before) }), "accept the selected inherited range");
+    expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+    expect(proposal.batch?.changes.decisions).toEqual([expect.objectContaining({ id: INDEXED_PRD_ROOT, action: "modify", content: replacement })]);
+    expect(proposal.writes.changes.map(({ path }) => path)).toEqual([target, layout.indexPath, layout.historyPath!].sort());
+    const content = replacement + INDEXED_NEIGHBOR_BYTES;
+    expect(proposal.writes.changes).toContainEqual({ path: target, before: { state: "absent" }, action: "write", bytes: new Uint8Array(Buffer.from(content)) });
+    const indexWrite = proposal.writes.changes.find(({ path }) => path === layout.indexPath);
+    if (indexWrite?.action !== "write") throw new Error("Missing actual sparse index envelope");
+    const indexDelta = JSON.parse(Buffer.from(indexWrite.bytes).toString("utf8"));
+    const rootRange = { id: INDEXED_PRD_ROOT, startByte: 0, endByte: Buffer.byteLength(replacement), sha256: rawSha256(replacement) };
+    const neighborRange = { id: INDEXED_PRD_NEIGHBOR, startByte: rootRange.endByte, endByte: Buffer.byteLength(content), sha256: rawSha256(INDEXED_NEIGHBOR_BYTES) };
+    const rootRow = { ...before.index.chunks.find(({ id }) => id === INDEXED_PRD_ROOT)!, range: rootRange };
+    const neighborRow = { ...before.index.chunks.find(({ id }) => id === INDEXED_PRD_NEIGHBOR)!, range: neighborRange, startLine: replacement.split("\r\n").length };
+    const documentRow = { file: INDEXED_PRD_FILE, sha256: rawSha256(content) };
+    expect(indexDelta).toEqual({ schema: "ait-spec-index/1", documents: { set: [documentRow], remove: [] },
+      chunks: { set: [rootRow, neighborRow], remove: [] } });
+    const expectedIndex = { documents: before.index.documents.map((row) => row.file === INDEXED_PRD_FILE ? documentRow : row),
+      chunks: before.index.chunks.map((row) => row.id === INDEXED_PRD_ROOT ? rootRow : row.id === INDEXED_PRD_NEIGHBOR ? neighborRow : row) };
+    expect(expectOk(docModelSchemas.decodeIndexedIndexDelta(indexDelta, before.index), "reconstruct inherited index with only changed rows"))
+      .toEqual(expectedIndex);
+    expect(proposal.after.index).toEqual(expectedIndex);
+    expect(indexWrite.bytes).toEqual(expectOk(docModelSchemas.encodeIndexedIndexDelta(before.index, expectedIndex), "canonical physical index delta"));
+    expect(proposal.after.documents).toEqual([{ ...before.documents[0]!, content, sha256: documentRow.sha256, chunks: [rootRange, neighborRange] }]);
+    expect(proposal.after.origins).toEqual([{ file: INDEXED_PRD_FILE, path: target }]);
+    expect(expectFailure(docModelSchemas.decodeIndexedIndexDelta({ ...indexDelta,
+      documents: { set: [documentRow], remove: ["prd/[PRD]-ghost.md"] } }, before.index), "reject removing an unobserved parent row").code).toBe("SOURCE_INVALID");
+    const partial = { ...before, physical: before.physical.filter(({ path }) => path !== target) };
+    const undeclared = { ...partial, ...expectOk(docModelSchemas.hashIndexedRevisions(partial), "inherited read does not declare a local write prestate") };
+    const missing = expectFailure(docModelSchemas.materializeIndexedSpecStorage({ before: undeclared, after: proposal.after }), "cannot write an undeclared inherited target");
+    expect(missing).toMatchObject({ code: "SOURCE_MISSING", details: { effect: "none", issues: [expect.objectContaining({ file: target })] } });
+    expect(before).toEqual(original);
+  });
+
+  it("renders a missing target_file from the unique graph binding and rejects a conflicting authored declaration", () => {
+    const source = makeCompleteSnapshot(), file = "tdd/[TDD]-model.md", id = "[TDD]-model";
+    const before = captureInheritedDelta(source, [file]), original = cloneFixture(before);
+    const initial = source.chunks.find((chunk) => chunk.id === id)!.content;
+    expect(initial).not.toContain("target_file:");
+    const content = initial + "以原来的唯一文件为目标，保留相邻的原始规格。\n";
+    const change = (body: string) => ({ before, changes: modifyChunkChange(source, id, body), validation: indexedValidation(before) });
+    const declaration = ["", "```yaml", 'target_file: "src/model.ts"', "```", "", ""].join("\n");
+    const marker = "<!-- @id:" + id + " -->\n";
+    const projected = content.replace(marker, marker + declaration);
+    const target = layoutFor(INDEXED_WORK).documentsRoot + "/" + file;
+    const result = expectOk(proposeSpecChange(change(content)), "render inherited graph binding in the actual selected root");
+    expect(result.report.passed, JSON.stringify(result.report.issues)).toBe(true);
+    const parsed = result.after.documents.find((document) => document.file === file)!;
+    expect(parsed.content).toBe(projected + source.chunks.filter((chunk) => chunk.file === file && chunk.id !== id).map(({ content }) => content).join(""));
+    expect(result.writes.changes.find(({ path }) => path === target)).toEqual({ path: target, before: { state: "absent" },
+      action: "write", bytes: new Uint8Array(Buffer.from(parsed.content)) });
+    expect(result.after.graph.artifacts).toEqual(before.graph.artifacts);
+    const conflicting = expectFailure(proposeSpecChange(change(projected.replace("src/model.ts", "src/storage.ts"))), "reject a declaration that disagrees with the graph");
+    expect(conflicting).toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({ file, chunk: id, field: "target_file" })] } });
+    expect(before).toEqual(original);
+  });
+
   it("indexed/1 经正常讨论和受理两次写同一继承 ID，按有效批次提升最新原字节", { timeout: 60_000 }, async () => {
     await withIndexedProject(async (project, original) => {
       const layout = layoutFor(INDEXED_WORK);

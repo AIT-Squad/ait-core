@@ -258,28 +258,210 @@ describe("module_delivery_distribution_tests", () => {
       const installed = path.join(consumer, "node_modules/ait-core"); expect(fs.lstatSync(installed).isSymbolicLink()).toBe(false);
       assertNextActionFiles(boundary, files, (file) => fs.readFileSync(path.join(installed, file), "utf8"));
       for (const file of files.filter((file) => file.startsWith(nextActionStem))) expect(hash(fs.readFileSync(path.join(installed, file)))).toBe(hash(fs.readFileSync(path.join(source, file))));
-      for (const relative of ["package.json", "README.md", "docs/node-api.md", "docs/cli.md"]) expect(hash(fs.readFileSync(path.join(installed, relative)))).toBe(hash(fs.readFileSync(path.join(source, relative))));
+      const runtimeFiles = ["dist/src/index.js", "dist/src/index.d.ts", "dist/src/bin.js", "dist/src/api/worker.js", "dist/src/git/worker.js"];
+      for (const relative of ["package.json", "README.md", "docs/node-api.md", "docs/cli.md", ...runtimeFiles]) {
+        expect(hash(fs.readFileSync(path.join(installed, relative))), relative).toBe(hash(fs.readFileSync(path.join(source, relative))));
+      }
+      const installedEntry = fs.realpathSync(path.join(installed, "dist/src/index.js"));
       const script = path.join(consumer, "consumer.mjs");
-      fs.writeFileSync(script, `import assert from 'node:assert/strict';import * as api from 'ait-core';import fs from 'node:fs';const before=fs.readdirSync('.');assert.deepEqual(Object.keys(api).sort(),['createCoreApi','dispatch']);const core=api.createCoreApi();assert.equal(Object.values(core).reduce((n,g)=>n+Object.keys(g).length,0),47);assert.deepEqual(fs.readdirSync('.'),before);const version=await core.project.documentVersion();assert.deepEqual(version,{ok:true,data:{version:'unversioned'}});const check=await core.project.init({check:true});assert.equal(check.ok,true);assert.equal(check.data.ok,false);assert.deepEqual(fs.readdirSync('.'),before);console.log(JSON.stringify({exports:Object.keys(api).sort(),methods:47}));`);
-      const executed = await execute("Installed Node consumer", consumer, fixture.env, process.execPath, [script], deadline); expect(executed.exit, executed.diagnostic).toBe(0); expect(JSON.parse(executed.stdout)).toEqual({ exports: expectedRuntime, methods: 47 });
+      fs.writeFileSync(script, `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import * as api from "ait-core";
+const before = fs.readdirSync(".");
+assert.deepEqual(Object.keys(api).sort(), ["createCoreApi", "dispatch"]);
+const core = api.createCoreApi();
+assert.equal(Object.values(core).reduce((n, group) => n + Object.keys(group).length, 0), 47);
+assert.deepEqual(fs.readdirSync("."), before);
+assert.deepEqual(await core.project.documentVersion(), { ok: true, data: { version: "unversioned" } });
+const check = await core.project.init({ check: true });
+assert.equal(check.ok, true);
+assert.equal(check.data.ok, false);
+assert.deepEqual(fs.readdirSync("."), before);
+const entry = fs.realpathSync(fileURLToPath(import.meta.resolve("ait-core")));
+console.log(JSON.stringify({ entry, exports: Object.keys(api).sort(), methods: 47 }));
+`);
+      const executed = await execute("Installed Node consumer", consumer, fixture.env, process.execPath, [script], deadline);
+      expect(executed.exit, executed.diagnostic).toBe(0);
+      expect(JSON.parse(executed.stdout), executed.diagnostic).toEqual({ entry: installedEntry, exports: expectedRuntime, methods: 47 });
       const consumerTs = path.join(consumer, "consumer.mts");
-      fs.writeFileSync(consumerTs, "import {createCoreApi} from 'ait-core';import type * as T from 'ait-core';\n// @ts-expect-error Advice types stay absent in both the transition and retired package.\nimport type {NextAction} from 'ait-core';\n// @ts-expect-error The former runtime advice type is also absent.\nimport type {RuntimeNextAction} from 'ait-core';\nconst c=createCoreApi();const p:T.R<T.MemoryDelivery>=c.delivery.prepare({tddRootId:'[TDD]-one'});const r:T.R<T.VersionInspection & T.EvolutionInspection>=c.version.inspect({version:'v1.0'});void p;void r;\n");
-      const typed = await execute("Installed TypeScript consumer", consumer, fixture.env, process.execPath, [path.join(source, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--typeRoots", path.join(source, "node_modules/@types"), consumerTs], deadline);
+      fs.writeFileSync(consumerTs, `
+import { createCoreApi } from "ait-core";
+import type * as T from "ait-core";
+// @ts-expect-error Advice types stay absent in both the transition and retired package.
+import type { NextAction } from "ait-core";
+// @ts-expect-error The former runtime advice type is also absent.
+import type { RuntimeNextAction } from "ait-core";
+
+type Equal<A, B> = [A] extends [B] ? [B] extends [A] ? true : false : false;
+function checkType<T extends true>(): void {}
+const core = createCoreApi();
+const id = "[FSD]-distribution";
+const version = "v1.0";
+const policy = core.governance.getPolicy();
+checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["chunk_readiness"], 1 | undefined>>();
+checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["context_references"], 1 | undefined>>();
+checkType<Equal<typeof policy, T.R<T.EffectiveGovernancePolicy>>>();
+const analysis = { protocol: "spec-evolution/1", kind: "analyze" } as const;
+const contentMode: "inline" | "references" = Math.random() > 0.5 ? "inline" : "references";
+const omitted = core.fsd.create({ id, evolution: analysis });
+const inline = core.fsd.create({ id, evolution: { ...analysis, contentMode: "inline" } });
+const referenced = core.fsd.create({ id, evolution: { ...analysis, contentMode: "references" } });
+const dynamic = core.fsd.create({ id, evolution: { ...analysis, contentMode } });
+checkType<Equal<typeof omitted, T.R<T.DocumentResult>>>();
+checkType<Equal<typeof inline, T.R<T.DocumentResult>>>();
+checkType<Equal<typeof referenced, T.R<T.ReferencedDiscussion>>>();
+checkType<Equal<typeof dynamic, T.R<T.DocumentResult | T.ReferencedDiscussion>>>();
+const baselineGraph = core.graph.export();
+const graph = core.graph.export({ version });
+const extendedGraph = core.graph.export({ version, includePendingOrigins: true });
+checkType<Equal<typeof baselineGraph, T.R<T.SpecGraph>>>();
+checkType<Equal<typeof graph, T.R<T.SpecGraph>>>();
+checkType<Equal<typeof extendedGraph, T.R<T.GraphExportResult>>>();
+const memory = core.delivery.prepare({ tddRootId: "[TDD]-one" });
+const referenceMemory = core.delivery.prepare({ tddRootId: "[TDD]-one", contentMode: "references" });
+const referenceFile = core.delivery.prepare({ tddRootId: "[TDD]-one", contentMode: "references", output: "file" });
+checkType<Equal<typeof memory, T.R<T.MemoryDelivery>>>();
+checkType<Equal<typeof referenceMemory, T.R<T.MemoryDelivery>>>();
+checkType<Equal<typeof referenceFile, T.R<T.DeliveryPointer>>>();
+checkType<Equal<T.MemoryDelivery["content"], string>>();
+const inspection = core.version.inspect({ version });
+checkType<Equal<typeof inspection, T.R<T.VersionInspection & T.EvolutionInspection>>>();
+`);
+      const typed = await execute("Clean source compiler checking installed consumer declarations", consumer, fixture.env, process.execPath, [path.join(source, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--typeRoots", path.join(source, "node_modules/@types"), consumerTs], deadline);
       expect(typed.exit, typed.diagnostic).toBe(0);
       const bin = path.join(installed, "dist/src/bin.js"), missing = await execute("Installed CLI usage error", consumer, fixture.env, process.execPath, [bin], deadline); expect(missing.exit, missing.diagnostic).toBe(1); expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
       const initialized = await execute("Installed CLI init", consumer, fixture.env, process.execPath, [bin, "init", "--name", "distribution"], deadline); expect(initialized.exit, initialized.diagnostic).toBe(0); expect(JSON.parse(initialized.stdout)).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" } });
       const reference = fs.readFileSync(path.join(installed, "docs/node-api.md"), "utf8").replace(/\r\n/g, "\n");
-      const example = [...reference.matchAll(/(?:```|~~~)ts\n([\s\S]*?)(?:```|~~~)/g)].map((match) => match[1]!).find((text) => text.includes("const core: CoreApi"));
-      expect(example).toBeDefined();
-      const documented = ts.transpileModule(example!, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
-      const documentScript = path.join(consumer, "documented-consumer.mjs"); fs.writeFileSync(documentScript, documented + "\nconsole.log('DISTRIBUTION_DOC='+JSON.stringify(result));\n");
-      const documentResult = await execute("Documented Node consumer", consumer, fixture.env, process.execPath, [documentScript], deadline); expect(documentResult.exit, documentResult.diagnostic).toBe(0);
-      const recordLine = documentResult.stdout.split(/\r?\n/).filter((line) => line.startsWith("DISTRIBUTION_DOC=")); expect(recordLine).toHaveLength(1);
-      expect(JSON.parse(recordLine[0]!.slice("DISTRIBUTION_DOC=".length))).toMatchObject({ ok: true, data: { active_version: null, phase: null, baseline_empty: true } });
-      const wrapper = path.join(consumer, "project-docs/.ait", process.platform === "win32" ? "ait-cli.cmd" : "ait-cli"); expect(fs.readFileSync(wrapper, "utf8")).toContain(path.join(installed, "dist/src/bin.js"));
-      const capabilities = await execute("Installed CLI capabilities", consumer, fixture.env, process.execPath, [bin, "version", "status", "--capabilities"], deadline); expect(capabilities.exit, capabilities.diagnostic).toBe(0); expect(JSON.parse(capabilities.stdout)).toMatchObject({ ok: true, data: { capabilities: { package_version: record.version, spec_evolution: 1 } } });
-      const wrapperRun = process.platform === "win32" ? await execute("Generated Windows wrapper", consumer, fixture.env, process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `""${wrapper}" --version"`], deadline, true) : await execute("Generated wrapper", consumer, fixture.env, wrapper, ["--version"], deadline);
-      expect(wrapperRun.exit, wrapperRun.diagnostic).toBe(0); expect(JSON.parse(wrapperRun.stdout)).toEqual({ ok: true, data: { version: "unversioned" } });
+      const snippets = [...reference.matchAll(/^(?<fence>\x60{3}|\x7e{3})ts\n(?<body>[\s\S]*?)^\k<fence>$/gm)].map((match) => match.groups!.body!);
+      const example = snippets.find((text) => text.includes("const core: CoreApi"));
+      const prdExample = snippets.find((text) => text.includes("function readResult<T extends object>"));
+      const fsdExample = snippets.find((text) => text.includes("export async function readFsdDiscussion"));
+      if (!example || !prdExample || !fsdExample) throw new Error("Installed Node reference lacks its session or discussion example");
+      const wrapper = path.join(consumer, "project-docs/.ait", process.platform === "win32" ? "ait-cli.cmd" : "ait-cli");
+      expect(fs.readFileSync(wrapper, "utf8")).toContain(bin);
+      const runWrapper = (stage: string, args: string[]) => process.platform === "win32"
+        ? execute(stage, consumer, fixture.env, process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", '""' + wrapper + '" ' + args.join(" ") + '"'], deadline, true)
+        : execute(stage, consumer, fixture.env, wrapper, args, deadline);
+      const wrapperRun = await runWrapper("Generated wrapper document version", ["--version"]);
+      expect(wrapperRun.exit, wrapperRun.diagnostic).toBe(0);
+      expect(JSON.parse(wrapperRun.stdout)).toEqual({ ok: true, data: { version: "unversioned" } });
+      const capabilities = await execute("Installed CLI capabilities", consumer, fixture.env, process.execPath, [bin, "version", "status", "--capabilities"], deadline);
+      expect(capabilities.exit, capabilities.diagnostic).toBe(0);
+      const capabilitiesData = JSON.parse(capabilities.stdout);
+      expect(capabilitiesData).toMatchObject({ ok: true, data: { capabilities: {
+        package_version: record.version, spec_evolution: 1, chunk_readiness: 1, context_references: 1,
+      } } });
+      const wrapperCapabilities = await runWrapper("Generated wrapper capabilities", ["version", "status", "--capabilities"]);
+      expect(wrapperCapabilities.exit, wrapperCapabilities.diagnostic).toBe(0);
+      expect(JSON.parse(wrapperCapabilities.stdout)).toEqual(capabilitiesData);
+
+      const version = "v1.0", fsd = "[FSD]-distribution";
+      const discussionModule = path.join(consumer, "documented-discussion.mjs");
+      const snippetsForDiscussion = "import type { ApiResult } from 'ait-core';\n" +
+        prdExample.slice(prdExample.indexOf("function readResult"), prdExample.indexOf("function emptyGraphChanges")) + fsdExample;
+      const transpile = (text: string) => ts.transpileModule(text, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+      }).outputText;
+      fs.writeFileSync(discussionModule, transpile(snippetsForDiscussion));
+      const documentScript = path.join(consumer, "documented-consumer.mjs");
+      fs.writeFileSync(documentScript, transpile(example) + "\nconst fixture = " + JSON.stringify({ version, fsd }) + "\n" + String.raw`
+import assert from "node:assert/strict";
+import { readFsdDiscussion } from "./documented-discussion.mjs";
+const unwrap = result => {
+  assert.equal(result.ok, true, JSON.stringify(result));
+  return result.data;
+};
+const session = result;
+const policy = unwrap(await core.governance.getPolicy());
+const { version, fsd } = fixture;
+const prd = "[PRD]-distribution", requirement = prd + ":workflow", file = "prd/" + prd + ".md";
+const userRequest = "使用已安装的包读取独立发行流程。";
+assert.equal(unwrap(await core.version.create({ version })).version, version);
+const analysis = { protocol: "spec-evolution/1", kind: "analyze" };
+const initial = unwrap(await core.prd.create({ id: prd, evolution: { ...analysis, userRequest } }));
+assert.equal(initial.mode, "discussion-context");
+const rootText = "<!-- @id:" + prd + " -->\n## 发行项目\n通过已安装的包读取发行规格。\n";
+const detail = "**用户故事:** 作为维护者，我希望核对 Unicode 正文 雪 🧪。\n\n#### 验收标准\n1. WHEN 读取发行规格 THEN 系统 SHALL 保留完整原始文字。\n";
+const requirementText = "<!-- @id:" + requirement + " -->\n## 发行流程\n" + detail;
+const graphChanges = {
+  nodes: { set: [
+    { id: prd, file, layer: "prd", containing_chunk: null, role: "root" },
+    { id: requirement, file, layer: "prd", containing_chunk: prd, role: "responsibility" },
+  ], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] },
+  interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
+};
+const written = unwrap(await core.prd.create({ id: prd, contextToken: initial.context_token,
+  evolution: { ...analysis, kind: "apply", userRequest, graph: graphChanges, decisions: [
+    { id: prd, action: "add", reason: "Create the fixture product", content: rootText, placement: { file, after_chunk: null } },
+    { id: requirement, action: "add", reason: "Create the fixture requirement", content: requirementText, placement: { file, after_chunk: prd } },
+  ] },
+}));
+assert.equal(written.mode, "written");
+unwrap(await core.prd.confirm());
+const inline = await readFsdDiscussion(core, fsd, false);
+const references = await readFsdDiscussion(core, fsd, true);
+assert.equal(inline.discussion.mode, "discussion-context");
+assert.equal(references.discussion.mode, "discussion-context-references");
+assert.ok(inline.background.includes(detail));
+assert.equal(references.background, inline.background);
+assert.deepEqual(references.sources, inline.sources);
+assert.deepEqual(references.changes, inline.changes);
+const fsdFile = "fsd/" + fsd + ".md", responsibility = fsd + ":workflow", test = fsd + ":TEST";
+const fsdChunks = [
+  { id: fsd, role: "root", parent: null, after: null, title: "发行模块", text: "读取已安装包的规格图。" },
+  { id: responsibility, role: "responsibility", parent: fsd, after: fsd, title: "读取规格", text: "读取同一版本的公开图。" },
+  { id: test, role: "test", parent: fsd, after: responsibility, title: "模块 TEST", text: [
+    "1. 安装后的 Node 包根导出选定工作版本时，断言节点集合包含本轮两个 PRD 块、FSD 根、职责和本 TEST，并按 URI 核对两条 derives；缺省导出的基线节点仍为空。",
+    "2. 安装后的 CLI 使用同一版本及原来源选项导出时，断言完整 JSON 结果与 Node 的同版图一致。",
+    "3. 用已安装包的文档样例分别读取缺省讨论和显式引用讨论，断言 UTF-8 字节引用还原后的背景、来源及变更与内联结果一致。",
+  ].join("\n") },
+];
+const fsdGraph = { ...graphChanges,
+  nodes: { set: fsdChunks.map(({ id, role, parent }) => ({ id, role, layer: "fsd", containing_chunk: parent, file: fsdFile })), remove: [] },
+  add: [{ src: prd, dst: fsd, rel: "derives" }, { src: requirement, dst: responsibility, rel: "derives" }],
+};
+const proposed = unwrap(await core.fsd.create({ id: fsd, parent: prd, evolution: analysis }));
+const fsdWritten = unwrap(await core.fsd.create({ id: fsd, parent: prd, contextToken: proposed.context_token,
+  evolution: { ...analysis, kind: "apply", graph: fsdGraph, decisions: fsdChunks.map(({ id, after, title, text }) => ({
+    id, action: "add", reason: "Establish the selected graph's fixture relations", placement: { file: fsdFile, after_chunk: after },
+    content: "<!-- @id:" + id + " -->\n## " + title + "\n" + text + "\n### 对外接口\n",
+  })) },
+}));
+assert.equal(fsdWritten.mode, "written");
+const graph = unwrap(await core.graph.export({ version, includePendingOrigins: true }));
+const nodes = new Map(graph.specs.map(node => [node.chunk_id, node.uri]));
+assert.deepEqual(graph.specs.map(node => node.chunk_id).sort(), [prd, requirement, fsd, responsibility, test].sort());
+for (const edge of fsdGraph.add) {
+  assert.ok(graph.edges.some(({ src, dst, rel }) => src === nodes.get(edge.src) && dst === nodes.get(edge.dst) && rel === edge.rel));
+}
+const finalDiscussion = await readFsdDiscussion(core, fsd, true);
+assert.equal(finalDiscussion.discussion.mode, "discussion-context-references");
+assert.deepEqual(graph.pending_origins, []);
+assert.deepEqual(graph.origin_edges, []);
+assert.deepEqual(unwrap(await core.graph.export({ version })).specs, graph.specs);
+assert.deepEqual(unwrap(await core.graph.export()).specs, []);
+console.log("DISTRIBUTION_DOC=" + JSON.stringify({ session, policy, graph, discussion: finalDiscussion.discussion }));
+`);
+      const documentResult = await execute("Installed documentation and Node consumer", consumer, fixture.env, process.execPath, [documentScript], deadline);
+      expect(documentResult.exit, documentResult.diagnostic).toBe(0);
+      const recordLine = documentResult.stdout.split(/\r?\n/).filter((line) => line.startsWith("DISTRIBUTION_DOC="));
+      expect(recordLine).toHaveLength(1);
+      const consumed = JSON.parse(recordLine[0]!.slice("DISTRIBUTION_DOC=".length));
+      expect(consumed.session).toMatchObject({ ok: true, data: { active_version: null, phase: null, baseline_empty: true } });
+      expect(consumed.policy.capabilities).toEqual(capabilitiesData.data.capabilities);
+
+      const graphExport = await execute("Installed CLI selected version graph", consumer, fixture.env, process.execPath,
+        [bin, "specgraph", "export", "--version", version, "--include-pending-origins"], deadline);
+      expect(graphExport.exit, graphExport.diagnostic).toBe(0);
+      expect(JSON.parse(graphExport.stdout)).toEqual({ ok: true, data: consumed.graph });
+      const requestPath = path.join(fixture.base, "distribution-analysis.json");
+      fs.writeFileSync(requestPath, JSON.stringify({ protocol: "spec-evolution/1", kind: "analyze", contentMode: "references" }), "utf8");
+      const discussion = await execute("Installed CLI referenced discussion", consumer, fixture.env, process.execPath,
+        [bin, "fsd", "create", fsd, "--evolution-file", requestPath], deadline);
+      expect(discussion.exit, discussion.diagnostic).toBe(0);
+      expect(JSON.parse(discussion.stdout)).toEqual({ ok: true, data: consumed.discussion });
     } finally { expect(sourceFacts()).toEqual(original); }
   }, distributionTestTimeout);
 });

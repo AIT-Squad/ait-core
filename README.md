@@ -8,7 +8,7 @@ ait-core 是以 TypeScript 实现的规格演进与制品治理核心。项目�
                        → version confirm（受管 TEST 与最终确认）→ version merge → 新基线
 ```
 
-本文适用于 npm 包 **ait-core 0.4.3** 和项目版本 **v0.45** 定稿的 `spec-evolution/1` 工作流。core 提供 ESM 库和统一的 `ait` CLI。CLI 适配同一公共 Node API。ait-pi、ait-skill 等宿主负责模型调用、内容生成与工具拦截。
+本文适用于 npm 包 **ait-core 0.4.3** 的 `spec-evolution/1` 工作流，示例采用 **v0.47** 规格对应的公开接口。core 提供 ESM 库和统一的 `ait` CLI。CLI 适配同一公共 Node API。ait-pi、ait-skill 等宿主负责模型调用、内容生成与工具拦截。
 
 - [Node API 参考](docs/node-api.md) 提供完整类型、方法、结果字段及宿主集成示例。
 - [CLI 参考](docs/cli.md) 提供命令、参数、文件交付及纯 CLI 的 PowerShell 调用模板。
@@ -138,7 +138,7 @@ Node 的 `evolution` 对象和 CLI 的 `--evolution-file` 使用公开协议 `sp
 }
 ```
 
-以下是首轮 CLI 调用模板。`v0.1` 与 `[PRD]-product` 可替换为调用方选择的合法版本和初始根。后续迭代使用新版本和现行唯一 PRD 根，现行根可从 `ait baseline-summary --scope prd` 取得。apply 文件由宿主在完整讨论后按本次结果编写，`--context-token` 使用同一目标此次 analyze 返回的真实 `context_token`。
+以下是首轮 CLI 调用模板。`v0.1` 与 `[PRD]-product` 可替换为调用方选择的合法版本和初始根。后续迭代使用新版本和现行唯一 PRD 根，见下方第二轮示例。apply 文件由宿主在完整讨论后按本次结果编写，`--context-token` 使用同一目标此次 analyze 返回的真实 `context_token`。
 
 ```sh
 ait version create v0.1
@@ -158,6 +158,73 @@ ait prd confirm
 PRD 确认后，`fsd create` 分析或调整根模块，`fsd decompose <parentSplit> <childRootId>` 逐层处理子模块。FSD 设计完成后，以 `fsd confirm --review-context` 取得完整接口审阅依据，经真实审阅后用 `--review-file` 提交确认。随后以 `tdd create` 逐文件分析和提交，在图中绑定制品与 TEST，再执行 `tdd confirm`。依据各层公开结果及 `version status <version> --inspect` 处置真实的 `pending` 和 `pending_origins`。修改使当前层 TEST 产生新待办时，对最新来源重新分析。
 
 可执行的首轮、后续迭代、单块修改、空差异与仅边变更示例见 [Node 完整流程](docs/node-api.md#完整-node-流程首轮与第二轮)和 [CLI PowerShell 模板](docs/cli.md#完整-powershell-调用模板)。
+
+### 第二轮迭代：从正式基线定位现有模块
+
+首轮合入后，从项目根开始下一轮。先读正式基线，再开新版本并导出它的完整有效图。此时新轮尚无规格差异，导出仍包含从父基线继承的节点与边。`project-docs/versions/<version>/` 只保存该轮改动及记录，未改的规格从基线继承。以下两种入口任选一种，使用尚未占用的版本号。
+
+**Node ESM。** 将以下内容保存为 `next-round.mjs`，从项目根运行 `node next-round.mjs v0.2 "用户原话"`。
+
+```js
+import { createCoreApi } from "ait-core";
+
+const [version, userRequest] = process.argv.slice(2);
+if (!version || !userRequest?.trim()) throw new Error("请提供新版本号和本轮用户原话");
+const core = createCoreApi();
+function take(result) {
+  if (!result.ok) throw new Error(`${result.code}: ${result.error}`);
+  return result.data;
+}
+
+const baseline = take(await core.graph.export());
+const [prd, ...otherRoots] = baseline.specs.filter(node => node.type === "prd" && !node.chunk_id.includes(":"));
+if (!prd || otherRoots.length) throw new Error("正式基线须有唯一 PRD 根");
+const opened = take(await core.version.create({ version }));
+const graph = take(await core.graph.export({ version: opened.version }));
+const byUri = new Map(graph.specs.map(node => [node.uri, node]));
+for (const edge of graph.edges.filter(edge => edge.rel === "derives" && byUri.get(edge.src)?.chunk_id === prd.chunk_id)) {
+  const module = byUri.get(edge.dst);
+  if (!module) throw new Error("继承边缺少目标节点");
+  console.log({ root: module.chunk_id, file: module.file, parent: prd.chunk_id });
+}
+const discussion = take(await core.prd.create({ id: prd.chunk_id,
+  evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest } }));
+if (discussion.mode !== "discussion-context" || !discussion.evolution) throw new Error("缺少完整 PRD 讨论");
+console.dir(discussion, { depth: null, maxArrayLength: null, maxStringLength: null });
+```
+
+**CLI（PowerShell 7）。** 在项目根运行。将 `$Version` 设为下一轮版本，草稿 JSON 放在受管目录之外。
+
+```powershell
+function Invoke-Ait([string[]]$CliArgs) {
+    $stdout = & ait @CliArgs
+    $exit = $LASTEXITCODE
+    $result = ($stdout -join [Environment]::NewLine) | ConvertFrom-Json
+    if ($exit -ne 0 -or -not $result.ok) { throw "$($result.code): $($result.error)" }
+    return $result.data
+}
+$Version = Read-Host "输入新版本号"
+$UserRequest = Read-Host "输入本轮用户原话"
+$baseline = Invoke-Ait @('specgraph', 'export')
+$prd = @($baseline.specs | Where-Object { $_.type -ceq 'prd' -and $_.chunk_id -cnotmatch ':' })
+if ($prd.Count -ne 1) { throw '正式基线须有唯一 PRD 根' }
+$opened = Invoke-Ait @('version', 'create', $Version)
+$graph = Invoke-Ait @('specgraph', 'export', '--version', $opened.version)
+$byUri = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+foreach ($node in $graph.specs) { $byUri.Add($node.uri, $node) }
+$graph.edges | Where-Object { $_.rel -ceq 'derives' -and $byUri[$_.src].chunk_id -ceq $prd[0].chunk_id } |
+    ForEach-Object { $byUri[$_.dst] } | Select-Object chunk_id, file
+$draft = Join-Path $PWD.Path 'next-prd-analyze.json'
+@{protocol='spec-evolution/1'; kind='analyze'; userRequest=$UserRequest} |
+    ConvertTo-Json | Set-Content -LiteralPath $draft -Encoding utf8NoBOM
+$discussion = Invoke-Ait @('prd', 'create', $prd[0].chunk_id, '--evolution-file', $draft)
+if ($discussion.mode -cne 'discussion-context' -or $null -eq $discussion.evolution) { throw '缺少完整 PRD 讨论' }
+$discussion | ConvertTo-Json -Depth 100
+```
+
+默认讨论返回完整内联正文。宿主把 `background` 和 `evolution.sources` 中的整份现行 PRD 连同用户原话交给模型。用本次的 `context_token` 提交实际 `add`、`modify` 或空差异，未涉及的块和关系继续继承。PRD 确认后，按该版本公开待办选择要讨论的模块。导出图的 `edges[].src` 和 `dst` 对应节点 `specs[].uri`，调用下层命令时使用节点的 `chunk_id` 和 `file`。
+
+逐目标就绪、旧来源扩展和可选引用正文的用法见 [Node API 参考](docs/node-api.md)和 [CLI 参考](docs/cli.md)。
 
 ### 交付、生成与回执
 

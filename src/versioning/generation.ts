@@ -20,14 +20,14 @@ import {
 import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
 import { fingerprint } from "../foundation/hash.js";
-import { resolveSources } from "../context/sources.js";
+import { resolveSources, type Bundle as GenerationSources } from "../context/sources.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { decodeRecord, dumpModel } from "../foundation/yaml.js";
-import { buildGenerationContext, type ArtifactText } from "../new-model/codegen.js";
+import type { ArtifactText } from "../new-model/codegen.js";
 import { evaluateLayerGovernance } from "../new-model/governance.js";
 import { validateSpec } from "../new-model/validator.js";
-import { planDelivery, prepareDelivery } from "../orchestration/context-delivery.js";
+import { planDeliveryFromArtifact, prepareDelivery, type ContextDelivery } from "../orchestration/context-delivery.js";
 import {
   inspectArtifact,
   planGenerationResult,
@@ -57,8 +57,8 @@ import {
   type VersionState,
 } from "./version-manager.js";
 
-export type CodegenResult =
-  | { mode: "prepare"; delivery: Delivery }
+export type CodegenResult<Delivered extends ContextDelivery = ContextDelivery> =
+  | { mode: "prepare"; delivery: Delivered }
   | { mode: "result"; receipt: Receipt };
 
 interface GenerationSource {
@@ -67,6 +67,7 @@ interface GenerationSource {
   artifact: Specs.ArtifactResolution;
   before?: Specs.Snapshot;
   retirementSource?: Specs.SelectedRetirementSource;
+  selectedSources?: GenerationSources;
 }
 
 interface MigrationReuseReplacement {
@@ -358,18 +359,19 @@ function verifyRequiredUpstream(input: {
   committed: ReadonlySet<string>;
   pending: Protocol.Issue[];
   before?: Specs.Snapshot;
-}): Protocol.Result<null> {
-  const { mutation, tdd, state, committed, pending, before } = input;
+  selectedSources?: GenerationSources;
+}): Protocol.Result<GenerationSources | undefined> {
+  const { mutation, tdd, state, committed, pending, before, selectedSources } = input;
   const staleIds = new Set<Protocol.ChunkId>();
   for (const { chunk, batch } of upstreamChanges(mutation.history).values()) {
     if (!committed.has(batch)) staleIds.add(chunk);
   }
   const impacts = pending.filter((issue) => issue.code === "IMPACT_PENDING");
-  if (staleIds.size === 0 && impacts.length === 0) return success(null);
-  const sources = resolveSources({
+  if (staleIds.size === 0 && impacts.length === 0) return success(selectedSources);
+  const sources = selectedSources === undefined ? resolveSources({
     current: mutation.semantic, profile: "generation", target: tdd,
     ...(before === undefined ? {} : { before, artifactAction: "delete" as const }),
-  });
+  }) : success(selectedSources);
   if (!sources.ok) {
     const phase = generationPhase(state, tdd);
     if (phase.ok) return sources;
@@ -390,7 +392,7 @@ function verifyRequiredUpstream(input: {
         message: `Necessary upstream source has an unconfirmed current change: ${chunk}` });
     }
   }
-  return issues.length === 0 ? success(null) : blockedGate(`Necessary upstream sources are not confirmed: ${tdd}`, issues);
+  return issues.length === 0 ? success(sources.data) : blockedGate(`Necessary upstream sources are not confirmed: ${tdd}`, issues);
 }
 
 async function verifyCurrentTddFile(input: {
@@ -471,23 +473,24 @@ async function verifyVersionTdd(input: {
   working: LayerWorkingCapture | null;
   legacy?: VersionState;
   before?: Specs.Snapshot;
-}): Protocol.AsyncResult<null> {
-  const { mutation, state, tdd, working, before } = input;
+  selectedSources?: GenerationSources;
+}): Protocol.AsyncResult<GenerationSources | undefined> {
+  const { mutation, state, tdd, working, before, selectedSources } = input;
   const { project, version } = mutation.semantic;
   const phase = generationPhase(state, tdd);
-  if (state.merged || state.phase === "empty") return phase;
+  if (state.merged || state.phase === "empty") return phase.ok ? success(selectedSources) : phase;
   if (version.kind !== "version" || version.id !== state.version ||
       state.revision !== null && state.revision !== mutation.revision) {
     return failure("STALE_INPUT", `Version state does not describe the current TDD source: ${tdd}`, { file: tdd });
   }
   if (working === null) {
-    if (!phase.ok || before !== undefined) return phase;
+    if (!phase.ok || before !== undefined) return phase.ok ? success(selectedSources) : phase;
     const legacy = input.legacy === undefined
       ? await readVersionSnapshot({ project, version: state.version }) : success(input.legacy);
     if (!legacy.ok) return legacy;
     const committed = new Set(legacy.data.chunkStates.filter((entry) => entry.state === "committed").map((entry) => entry.id));
     const uncommitted = mutation.semantic.chunks.find((chunk) => chunk.file === tdd && !committed.has(chunk.id));
-    return uncommitted === undefined ? success(null) : failure(
+    return uncommitted === undefined ? success(selectedSources) : failure(
       "TDD_NOT_CONFIRMED", `TDD chunk is not committed: ${uncommitted.id}`, { file: tdd, chunk: uncommitted.id },
     );
   }
@@ -500,11 +503,14 @@ async function verifyVersionTdd(input: {
   if (!effective.ok) return effective;
   const committed = new Set(effective.data.map((batch) => batch.id));
   const upper = verifyRequiredUpstream({ mutation, state, tdd, committed, pending: working.state.pending,
-    ...(before === undefined ? {} : { before }) });
+    ...(before === undefined ? {} : { before }),
+    ...(selectedSources === undefined ? {} : { selectedSources }) });
   if (!upper.ok) return upper;
-  if (!phase.ok || before !== undefined) return phase;
-  return verifyCurrentTddFile({ mutation, state, tdd, working, committed,
+  if (!phase.ok) return phase;
+  if (before !== undefined) return upper;
+  const confirmed = await verifyCurrentTddFile({ mutation, state, tdd, working, committed,
     invalidated: new Set(metadata.data.meta.lifecycle.invalidatedBatchIds) });
+  return confirmed.ok ? upper : confirmed;
 }
 
 export async function verifyConfirmedTdd(
@@ -573,7 +579,7 @@ async function readGenerationSource(input: {
   const working = await readLayerWorkingState({ project: input.project, version: state.version });
   if (!working.ok) return working;
   let before: Specs.Snapshot | undefined;
-  let retirementSource: Specs.SelectedRetirementSource | undefined;
+  let selectedSources: GenerationSources | undefined;
   let artifact: Protocol.Result<Specs.ArtifactResolution>;
   if (input.artifactAction === "delete") {
     const retiring = resolveRetiringBeforeSnapshot({ snapshot: current.data.semantic, tdd: input.tdd });
@@ -585,26 +591,34 @@ async function readGenerationSource(input: {
       profile: "generation", target: input.tdd, artifactAction: "delete",
     });
     if (!sources.ok) return sources;
-    retirementSource = sources.data.retirementSource;
+    selectedSources = sources.data;
   } else {
     artifact = resolveArtifact({ snapshot: current.data.semantic, tdd: input.tdd });
   }
   if (!artifact.ok) return phase.ok ? artifact : phase;
   const confirmed = await verifyVersionTdd({ mutation: current.data, state, tdd: input.tdd, working: working.data,
-    ...(before === undefined ? {} : { before }) });
+    ...(before === undefined ? {} : { before }),
+    ...(selectedSources === undefined ? {} : { selectedSources }) });
   if (!confirmed.ok) return confirmed;
+  selectedSources = confirmed.data;
   const governance = await evaluateLayerGovernance({
     project: input.project, version: state.version, stage: "tdd",
     required: [artifact.data.owner], pendingAllowed: false,
   }, { current: current.data, working: working.data });
   if (!governance.ok) return governance;
-  if (!governance.data.passed) {
-    return blockedGate(`TDD governance is incomplete: ${input.tdd}`, governance.data.issues);
+  // The ordinary file gate already checked this target and its actual upstream impacts.
+  const issues = working.data !== null && before === undefined && current.data.semantic.migration === undefined
+    ? governance.data.issues.filter(({ code }) => code !== "IMPACT_PENDING")
+    : governance.data.issues;
+  if (issues.some(({ severity }) => severity === "block")) {
+    return blockedGate(`TDD governance is incomplete: ${input.tdd}`, issues);
   }
+  const retirementSource = selectedSources?.retirementSource;
   return success({
     project: input.project, mutation: current.data, artifact: artifact.data,
     ...(before === undefined ? {} : { before }),
     ...(retirementSource === undefined ? {} : { retirementSource }),
+    ...(selectedSources === undefined ? {} : { selectedSources }),
   });
 }
 
@@ -751,18 +765,26 @@ async function verifyMigrationSource(input: {
   return success(null);
 }
 
-export async function prepareGeneration(input: {
+interface PrepareGenerationInput {
   project: Protocol.ProjectContext;
   tdd: Protocol.SpecFile;
   version?: string;
   output?: "memory" | "file";
+  contentMode?: "inline" | "references";
   artifactAction?: "write" | "delete";
-}): Protocol.AsyncResult<CodegenResult> {
+}
+
+export function prepareGeneration(
+  input: PrepareGenerationInput & { contentMode?: "inline" },
+): Protocol.AsyncResult<CodegenResult<Delivery>>;
+export function prepareGeneration(input: PrepareGenerationInput): Protocol.AsyncResult<CodegenResult>;
+export async function prepareGeneration(input: PrepareGenerationInput): Protocol.AsyncResult<CodegenResult> {
   try {
     const object = plainRecord(input);
     if (object === null || !Object.hasOwn(object, "project") || !Object.hasOwn(object, "tdd") ||
-        !exactKeys(object, ["project", "tdd", "version", "output", "artifactAction"]) ||
+        !exactKeys(object, ["project", "tdd", "version", "output", "contentMode", "artifactAction"]) ||
         (object.output !== undefined && object.output !== "memory" && object.output !== "file") ||
+        (object.contentMode !== undefined && object.contentMode !== "inline" && object.contentMode !== "references") ||
         (object.artifactAction !== undefined && object.artifactAction !== "write" && object.artifactAction !== "delete")) {
       return failure("USAGE_ERROR", "prepareGeneration input is invalid", { field: "input" });
     }
@@ -792,16 +814,16 @@ export async function prepareGeneration(input: {
       : { state: "absent", target: inspected.data.target };
     const migration = await verifyMigrationSource({ source: source.data, artifact });
     if (!migration.ok) return migration;
-    const context = buildGenerationContext({
-      snapshot: source.data.mutation.semantic, tdd: tdd.data, artifact, artifactAction,
-      ...(source.data.before === undefined ? {} : { before: source.data.before }),
-    });
-    if (!context.ok) return context;
-    const prepared = await planDelivery({
-      context: context.data,
-      snapshot: source.data.mutation.semantic,
-      output: (object.output ?? "memory") as "memory" | "file",
+    const { mutation, before, selectedSources } = source.data;
+    const prepared = await planDeliveryFromArtifact({
+      snapshot: mutation.semantic,
+      tdd: tdd.data,
+      artifact,
+      output: object.output ?? "memory",
+      contentMode: object.contentMode ?? "inline",
       artifactAction,
+      ...(before === undefined ? {} : { before }),
+      ...(selectedSources === undefined ? {} : { selectedSources }),
     });
     if (!prepared.ok) return prepared;
     if (allowed.data !== null &&

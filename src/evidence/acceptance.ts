@@ -240,7 +240,8 @@ function graphSources(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: T
     const id = queue[index]!;
     const current = snapshot.chunks.find(chunk => chunk.id === id);
     if (current?.containingChunk !== undefined && current.containingChunk !== null) add(current.containingChunk);
-    if (current?.layer === "tdd" || current?.layer === "fsd" && providers.has(id))
+    // Whole-file expansion follows a TDD source or a selected FSD provider module root.
+    if (current?.layer === "tdd" || current?.layer === "fsd" && current.role === "root" && providers.has(id))
       for (const chunk of snapshot.chunks) if (chunk.file === current.file) add(chunk.id, providers.has(id));
     for (const edge of snapshot.edges) {
       const next = edge.dst === id && edge.rel !== "depends_on" ? edge.src : edge.src === id &&

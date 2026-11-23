@@ -9,8 +9,9 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { initializeProject } from "../src/init/init-manager.js";
 import { executeOperation } from "../src/api/operations.js";
+import type { EvolutionInspection, PendingScope, VersionInspection } from "../src/api/types.js";
 import { getSessionContext, queryHistory, queryProjectState } from "../src/orchestration/session-context.js";
-import { openVersion, readVersionSnapshot, VersionManager } from "../src/versioning/version-manager.js";
+import { openVersion, readLayerConfirmations, readVersionSnapshot, VersionManager } from "../src/versioning/version-manager.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import * as Registry from "../src/evidence/registry.js";
@@ -183,24 +184,15 @@ function selectedTddInput(task,actualGraph){
 
   return {intent:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent})},origin:null,deleting:false};
 }
-function currentFsdClosureTasks(inspection,actualGraph){
-  assert.equal(inspection.evolution.protocol,'spec-evolution/1');const actual=graphFacts(actualGraph),files=new Map();
-  for(const pending of inspection.evolution.pending.filter(item=>item.layer==='fsd')){
-    const roots=[...actual.facts.values()].filter(fact=>fact.file===pending.file&&fact.layer==='fsd'&&fact.role==='root');
-    assert.equal(roots.length,1,'Same-layer closure requires a genuine current complete module');assert.equal(roots[0].id,pending.root_id);
-    assert.ok(pending.causes.length>0&&pending.causes.every(id=>{const fact=actual.facts.get(id);return fact?.file===pending.file&&fact.layer==='fsd'&&fact.role==='test';}),'This closure only reviews actual current FSD TEST obligations');
-    const root=roots[0],decomposes=actual.edges.filter(edge=>edge.rel==='decomposes'&&edge.dst===root.id);
-    let task;
-    if(decomposes.length){assert.equal(decomposes.length,1);assert.equal(actual.facts.get(decomposes[0].src)?.layer,'fsd');task={id:root.id,file:root.file,parentSplit:decomposes[0].src,childRootId:root.id};}
-    else{const parents=actual.edges.filter(edge=>edge.rel==='derives'&&edge.dst===root.id&&actual.facts.get(edge.src)?.layer==='prd'&&actual.facts.get(edge.src)?.role==='root');assert.equal(parents.length,1);task={id:root.id,file:root.file,parent:parents[0].src};}
-    files.set(root.file,task);
-  }
-  return [...files.values()].sort((a,b)=>a.file.localeCompare(b.file));
-}
-function draft(context,actualGraph){
+function draft(context,actualGraph,moduleTest){
   const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],actual=graphFacts(actualGraph);
   const put=(id,content,parent,role)=>wanted.push({id,content,fact:node(id,f,c.scope.layer,parent,role)});
-  const has=id=>c.required_decisions.some(item=>item.id===id);
+  const required=new Map(c.required_decisions.map(item=>[item.id,item]));
+  if(moduleTest!==undefined){
+    assert.equal(c.scope.layer,'fsd');
+    assert.equal(moduleTest,c.scope.root_id+':TEST');
+    assert.equal(required.has(moduleTest),false,'The module TEST has no independent confirmed-source obligation');
+  }
   const addEdge=(src,dst,rel)=>{if(!actual.edges.some(edge=>edge.src===src&&edge.dst===dst&&edge.rel===rel))delta.add.push({src,dst,rel});};
   if(c.scope.layer==='prd'){
     put(prd,spec(prd,'完整产品规划','明确一份PRD、持续演进、模块和逐文件测试目标。'),null,'root');
@@ -226,7 +218,7 @@ function draft(context,actualGraph){
     put(owner+':TEST',tdd(owner+':TEST','文件级单元TEST',targets[owner]),owner,'test');
     const parent=owner===rootTest?root+':TEST':owner===leafTest?leaf+':TEST':owner===greet?leaf+':greeting':leaf+':obsolete';
     addEdge(parent,owner,'details');
-    if(!has(owner)){
+    if(!actual.facts.has(owner)){
       delta.artifacts.set.push({tdd_root:owner,target_file:targets[owner]});
       if(owner===rootTest||owner===leafTest){
         delta.tests.set.push(unitBinding(owner,owner,owner===rootTest?'quality_root':'quality_leaf'));
@@ -238,33 +230,42 @@ function draft(context,actualGraph){
         delta.tests.set.push(moduleBinding(leaf,[...new Set([...(previous?.unit_targets??[]),owner+':TEST'])],previous));
       }
     }else{
-      assert.ok(c.bindings.artifacts.some(binding=>binding.tdd_root===owner&&binding.target_file===targets[owner]),'Current TDD retains its actual one-file binding');
+      assert.deepEqual(actual.artifacts.filter(binding=>binding.tdd_root===owner),
+        [{tdd_root:owner,target_file:targets[owner]}],'Current TDD retains its actual one-file binding');
     }
   }
   assert.ok(c.required_decisions.every(item=>wanted.some(value=>value.id===item.id)),'The fixture considers each discussed current chunk');
   const decisions=[];
   let after=null;
   for(const {id,content,fact} of wanted){
-    const existing=c.required_decisions.find(item=>item.id===id);
-    if(existing===undefined){
-      assert.equal(actual.facts.has(id),false);
-      decisions.push({id,action:'add',reason:'确属缺少的新规划块',content,placement:{file:f,after_chunk:after}});
-      delta.nodes.set.push(fact);
-    }else{
-      assert.deepEqual(actual.facts.get(id),fact,'An existing chunk preserves its authoritative identity and placement');
-      const candidates=new Set(),marker='<!-- @id:'+id+' -->\n';
-      for(const source of c.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===f)){
-        const start=source.content.indexOf(marker);
-        if(start<0)continue;
-        const next=source.content.indexOf('\n<!-- @id:',start+marker.length),raw=source.content.slice(start,next<0?undefined:next+1);
-        if(createHash('sha256').update(raw).digest('hex')===existing.before_hash)candidates.add(raw);
-      }
-      assert.equal(candidates.size,1,'Expected full exact current chunk bytes for '+id);
-      if([...candidates][0].trimEnd()!==content.trimEnd()){
-        decisions.push({id,action:'modify',reason:'Apply the actual contract change under its original identity',before_hash:existing.before_hash,content});
-      }
-    }
+    const previous=after;
     after=id;
+    const current=actual.facts.get(id),selection=required.get(id);
+    if(current===undefined){
+      assert.equal(selection,undefined,'A new chunk cannot have a current decision hash');
+      assert.notEqual(id,moduleTest,'An accompanying module TEST must already exist');
+      decisions.push({id,action:'add',reason:'确属缺少的新规划块',content,placement:{file:f,after_chunk:previous}});
+      delta.nodes.set.push(fact);
+      continue;
+    }
+    assert.deepEqual(current,fact,'An existing chunk preserves its authoritative identity and placement');
+    if(selection===undefined&&id!==moduleTest)continue;
+    const candidates=new Map(),marker='<!-- @id:'+id+' -->\n';
+    for(const source of c.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===f)){
+      const start=source.content.indexOf(marker);
+      if(start<0)continue;
+      const next=source.content.indexOf('\n<!-- @id:',start+marker.length),raw=source.content.slice(start,next<0?undefined:next+1);
+      const hash=createHash('sha256').update(raw).digest('hex');
+      const matchesIncludedTest=id===moduleTest&&(
+        (source.id===id&&source.hash===hash)||
+        source.covered_chunks.some(chunk=>chunk.id===id&&chunk.file===f&&chunk.hash===hash));
+      if(selection?.before_hash===hash||matchesIncludedTest)candidates.set(hash,raw);
+    }
+    assert.equal(candidates.size,1,'Expected full exact current chunk bytes for '+id);
+    const [[before_hash,before]]=candidates;
+    if(before.trimEnd()!==content.trimEnd()){
+      decisions.push({id,action:'modify',reason:'Apply the actual contract change under its original identity',before_hash,content});
+    }
   }
   delta.artifacts.set=delta.artifacts.set.filter(binding=>!actual.artifacts.some(previous=>canonicalFact(previous)===canonicalFact(binding)));
   delta.tests.set=delta.tests.set.filter(binding=>!actual.tests.some(previous=>canonicalCoverage(previous)===canonicalCoverage(binding)));
@@ -288,12 +289,12 @@ function artifactFor(delivery){
 }
 function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
 const host={
-  async propose(context,current){
+  async propose(context,current,moduleTest){
     assert.ok(context.context_token);assert.ok(context.evolution);
     const graph=current??await host.readGraph(context.version).then(result=>{
       assert.equal(result.ok,true,JSON.stringify(result));return result.data;
     });
-    return draft(context,graph);
+    return draft(context,graph,moduleTest);
   },
   async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
   async tdds(){const tasks=[{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},{id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];return [...tasks,{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'}];},
@@ -304,6 +305,7 @@ const host={
 const READVIEW_FLOW_CONTROLLER = String.raw`const {createCoreApi}=await import(process.argv[2]);
 const {queryProjectState,queryHistory}=await import(new URL('./orchestration/session-context.js',process.argv[2]).href);
 const {readVersionHeader,readVersionSnapshot}=await import(new URL('./versioning/version-manager.js',process.argv[2]).href);
+const {readMutationSnapshot}=await import(new URL('./specgraph/snapshot.js',process.argv[2]).href);
 const {bindSources}=await import(new URL('./evidence/registry.js',process.argv[2]).href);
 const {homedir}=await import('node:os');
 const {spawnSync}=await import('node:child_process');
@@ -390,25 +392,62 @@ async function observeConfirmation(version,layer,result){
   return await observe(version,layer+'-confirm','confirmed '+layer.toUpperCase()+' '+version);
 }
 async function noActive(){const before=bytes(),state=unwrap(await read('queryProjectState',{project}));assert.equal(state.version,null);assert.equal(state.project.specificationState,'populated');assert.deepEqual(state.layers,[]);assert.equal(state.generation,null);assert.equal(state.acceptance,null);const session=await ok('session.get');assert.equal(session.active_version,null);assert.equal(session.phase,null);assert.equal(session.baseline_empty,false);for(const layer of Object.values(session.layers))assert.deepEqual(layer,{working:0,staged:0,committed:0});noGuidance(state);assert.deepEqual(bytes(),before);return state;}
-async function write(layer,task,request,version,emptyOnly=false){
+async function write(layer,task,request,version,{moduleTest,unchangedTargets}={}){
   const decomposing=task.parentSplit!==undefined,method=decomposing?'fsd.decompose':layer+'.create';
   const current=layer==='tdd'?await ok('graph.export',{version,includePendingOrigins:true}):null;
   const selection=current===null?null:selectedTddInput(task,current);
   const intent=selection!==null?selection.intent:decomposing?{parentSplit:task.parentSplit,childRootId:task.childRootId,...(task.file===undefined?{}:{file:task.file})}:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent}),...(task.file===undefined?{}:{file:task.file})};
-  const context=await ok(method,{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{})}});
-  assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);const proposal=await host.propose(context,current);
-  if(emptyOnly){assert.equal(layer,'fsd');assert.deepEqual(proposal.decisions,[],'The current module closes its obligation without a body change');assert.deepEqual(proposal.graph,graph());}
-  const applied=await ok(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...(layer==='prd'?{userRequest:request}:{}),...proposal}});
-  const ids=emptyOnly?[]:fixtureChanges[task.id]??[];
+  const sourceOptions={...(layer==='prd'?{userRequest:request}:{}),...(moduleTest===undefined?{}:{includeChunkIds:[moduleTest]})};
+  const context=await ok(method,{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',...sourceOptions}});
+  assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);
+  if(unchangedTargets!==undefined){
+    const required=context.evolution.required_decisions.map(({id})=>id).sort();
+    assert.deepEqual(required,unchangedTargets.map(({id})=>id).sort());
+    const discussed=context.evolution.pending.filter(({file})=>file===context.evolution.scope.file)
+      .flatMap(({targets=[]})=>targets).sort(compareById);
+    assert.deepEqual(discussed,unchangedTargets,'The fresh discussion selects the inspected targets and their actual sources');
+    for(const target of discussed){
+      assert.ok(context.evolution.upstream_changes.some(change=>change.target_ids.includes(target.id)&&
+        (change.before!==null||change.after!==null)),'An unchanged leaf target must have actual upstream material: '+target.id);
+    }
+  }
+  const proposal=await host.propose(context,current,moduleTest);
+  if(unchangedTargets!==undefined){
+    assert.deepEqual(proposal.decisions,[],'The leaf targets close their source obligations without body changes');
+    assert.deepEqual(proposal.graph,graph());
+  }
+  const applied=await ok(method,{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...sourceOptions,...proposal}});
+  const ids=unchangedTargets===undefined?fixtureChanges[task.id]??[]:[];
   await observeApply(version,layer,task,applied,ids,proposal);
-  if(!emptyOnly)delete fixtureChanges[task.id];
+  if(unchangedTargets===undefined)delete fixtureChanges[task.id];
 }
-async function closeCurrentFsdTests(version,request){
-  const before=await ok('version.inspect',{version}),actualGraph=await ok('graph.export',{version,includePendingOrigins:true}),tasks=currentFsdClosureTasks(before,actualGraph);
-  const documents=()=>({baseline:tree(path.resolve('project-docs','docs','fsd')),current:tree(path.resolve('project-docs','versions',version,'fsd'))}),bytesBefore=documents();
-  for(const task of tasks)await write('fsd',task,request,version,true);
-  assert.deepEqual(documents(),bytesBefore,'The bounded TEST review consumes actual pending without document byte changes');
-  const after=await ok('version.inspect',{version});assert.equal(after.evolution.pending.filter(item=>item.layer==='fsd').length,0,'A finite review must close every actual current same-layer TEST obligation');
+async function reviewUnchangedFsdLeafTargets(version,request,task){
+  const inspection=await ok('version.inspect',{version});
+  const pending=inspection.evolution.pending.filter(item=>item.layer==='fsd'&&item.file===fileOf(leaf));
+  const expected=[leaf,leaf+':obsolete'];
+  assert.deepEqual(pending.flatMap(({causes})=>causes).sort(),expected);
+  const unchangedTargets=pending.flatMap(({targets=[]})=>targets).sort(compareById);
+  assert.deepEqual(unchangedTargets.map(({id,state,blocked_by})=>({id,state,blocked_by})),
+    expected.map(id=>({id,state:'ready',blocked_by:[]})));
+  const versionRef={kind:'version',id:version};
+  const {history}=unwrap(await readMutationSnapshot({project,version:versionRef}));
+  assert.deepEqual(history.batches.map(batch=>batch.changes.decisions.map(({id,action})=>[id,action])),[
+    [[prd+':greeting','modify'],[prd+':suffix','add']],
+    [[root+':engine','modify'],[root+':TEST','modify']],
+    [[leaf+':greeting','modify'],[leaf+':TEST','modify']],
+  ]);
+  const [,parentBatch]=history.batches;
+  for(const target of unchangedTargets){
+    assert.deepEqual(target.sources.map(({source_id})=>source_id).sort(),[prd+':greeting',prd+':suffix']);
+    assert.ok(target.sources.every(({confirmation_id,batch_id})=>confirmation_id!==null&&batch_id===parentBatch.id),
+      'Each leaf target inherits the confirmed requirements through the actual parent batch');
+  }
+  const documents=()=>({baseline:tree(path.resolve('project-docs','docs','fsd')),current:tree(path.resolve('project-docs','versions',version,'fsd'))});
+  const before=documents();
+  await write('fsd',task,request,version,{unchangedTargets});
+  assert.deepEqual(documents(),before,'Reviewing the unchanged leaf targets preserves all FSD document bytes');
+  assert.deepEqual(unwrap(await readMutationSnapshot({project,version:versionRef})).history,history,
+    'An empty review adds no design batch');
 }
 async function closeCurrentTddTests(version,request){
   const inspection=await ok('version.inspect',{version}),beforeGraph=await ok('graph.export',{version,includePendingOrigins:true}),actual=graphFacts(beforeGraph),files=new Map();
@@ -417,6 +456,8 @@ async function closeCurrentTddTests(version,request){
     assert.equal(roots.length,1,'Current TEST closure requires a unique actual current TDD file');assert.equal(roots[0].id,pending.root_id);
     assert.ok(pending.causes.length>0&&pending.causes.every(id=>{const fact=actual.facts.get(id);return fact?.file===pending.file&&fact.layer==='tdd'&&fact.role==='test';}),
       'Finite closure only consumes actual current TDD TEST obligations');
+    assert.ok(pending.targets?.length>0&&pending.targets.every(target=>target.state==='ready'&&target.sources.length>0),
+      'A TDD TEST review needs a ready target with an actual upstream source');
     files.set(pending.file,{id:roots[0].id,file:pending.file});
   }
   const documents=()=>({baseline:tree(path.resolve('project-docs','docs')),prd:tree(path.resolve('project-docs','versions',version,'prd')),
@@ -442,6 +483,16 @@ async function closeCurrentTddTests(version,request){
   assert.equal(after.evolution.pending.filter(item=>item.layer==='tdd'||item.layer==='fsd').length,0,'One bounded pass closes all actual same-layer pending');
 }
 const versionA='v0.2',versionB='v0.10',versionC='v0.3';
+async function readSameLayerTestPending(version){
+  const inspection=await ok('version.inspect',{version});
+  assert.equal(inspection.version,version);
+  assert.equal(inspection.phase,'tdd-creating');
+  const selected=inspection.evolution.pending.flatMap(({file,root_id,layer,causes,targets=[]})=>
+    targets.flatMap(({id,state,blocked_by,sources})=>sources.filter(({confirmation_id})=>confirmation_id===null)
+      .map(source=>({file,root_id,layer,causes,id,state,blocked_by,source}))));
+  // Structural and coverage diagnostics can cite the same selected source for one target.
+  return [...new Map(selected.map(item=>[canonicalFact(item),item])).values()];
+}
 async function design(version,iteration){
   round=iteration===1?1:2;
   const request=iteration===1?'建立完整只读状态产品与父子验收':iteration===2?'保留身份、修改问候并新增共享需求':'分析完整需求，沿用已满足的现行设计';
@@ -471,7 +522,12 @@ async function design(version,iteration){
     iteration===2?[[prd+':greeting','modify'],[prd+':suffix','add']]:[];
   assert.deepEqual(prdState.chunkStates.map(item=>[item.id,item.action,item.state]).sort(),
     expected.map(([id,action])=>[id,action,'committed']).sort());
-  for(const task of await host.modules())await write('fsd',task,request,version);await closeCurrentFsdTests(version,request);
+  for(const task of await host.modules()){
+    await write('fsd',task,request,version,iteration===2?{moduleTest:task.id+':TEST'}:{});
+    if(iteration===2&&task.id===leaf)await reviewUnchangedFsdLeafTargets(version,request,task);
+  }
+  const fsdPending=(await ok('version.inspect',{version})).evolution.pending.filter(item=>item.layer==='fsd');
+  assert.deepEqual(fsdPending,[],'FSD confirmation requires all actual design obligations to be reviewed');
   const context=await ok('fsd.confirm',{reviewContext:true}),submission=await host.review(context);
   assert.ok(submission.items.every(item=>{
     const target=context.targets.find(target=>target.target_chunk===item.targetChunk);
@@ -482,7 +538,32 @@ async function design(version,iteration){
   assert.deepEqual(fsdState.chunkStates.filter(row=>row.layer==='fsd'&&row.state==='committed').map(row=>row.id).sort(),
     (iteration===1?[root,root+':TEST',root+':engine',leaf,leaf+':TEST',leaf+':greeting',leaf+':obsolete']:
       iteration===2?[root+':TEST',root+':engine',leaf+':TEST',leaf+':greeting']:[]).sort());
-  for(const task of await host.tdds())await write('tdd',task,request,version);await closeCurrentTddTests(version,request);
+  let lateTestPending;
+  for(const task of await host.tdds()){
+    const observeLeaf=iteration===2&&task.id===leafTest;
+    if(observeLeaf&&lateTestPending!==undefined){
+      assert.deepEqual(await readSameLayerTestPending(version),lateTestPending,
+        'Unrelated TDD writes leave the leaf TEST source pending until its own review');
+    }
+    await write('tdd',task,request,version);
+    if(observeLeaf){
+      assert.deepEqual(await readSameLayerTestPending(version),[],
+        'The accepted leaf TEST has no same-layer source pending');
+    }else if(iteration===2&&task.id===greet){
+      const {history}=unwrap(await readMutationSnapshot({project,version:{kind:'version',id:version}}));
+      const batch=history?.batches.at(-1);
+      assert.ok(batch,'The late implementation change has an actual saved batch');
+      assert.equal(batch.validation.stage,'tdd');
+      assert.deepEqual(batch.changes.decisions.map(({id,action})=>({id,action})),[{id:greet,action:'modify'}]);
+      lateTestPending=[{
+        file:fileOf(leafTest),root_id:leafTest,layer:'tdd',causes:[leafTest],id:leafTest,state:'ready',blocked_by:[],
+        source:{source_id:greet,batch_id:batch.id,confirmation_id:null},
+      }];
+      assert.deepEqual(await readSameLayerTestPending(version),lateTestPending,
+        'Only the TEST covering the changed implementation receives its actual same-layer batch');
+    }
+  }
+  await closeCurrentTddTests(version,request);
   const tddState=await observeConfirmation(version,'tdd',await ok('tdd.confirm'));
   assert.deepEqual(fixtureChanges,{},'Each independently expected sparse change was applied');
   const changedRoots=iteration===1?[rootTest,leafTest,greet,obsolete]:iteration===2?[rootTest,leafTest,greet]:[];
@@ -835,6 +916,174 @@ describe("module_versioning_version_readview_tests", () => {
         }
       }
       expect(fs.existsSync(path.join(root, "project-docs", "docs", "prd", "[PRD]-product.md"))).toBe(true);
+    });
+  });
+  it("reads exact sources and actions for two same-file FSD targets across two PRD confirmations", { timeout: 180_000 }, async () => {
+    await fixture(async ({ root, project }) => {
+      const version = { kind: "version", id: VERSION } as const;
+      const prd = "[PRD]-readview_targets", fsd = "[FSD]-readview_targets";
+      const consumerSource = prd + ":consumer", providerSource = prd + ":provider";
+      const consumer = fsd + ":consumer", provider = fsd + ":provider", test = fsd + ":TEST";
+      const prdIds = [prd, consumerSource, providerSource], fsdIds = [fsd, consumer, provider, test];
+      const scopes = { prd: { kind: "prd", file: "prd/" + prd + ".md" },
+        fsd: { kind: "fsd", file: "fsd/" + fsd + ".md", parent: prd } } as const;
+      const request = "核对同一模块中提供方和使用方各自的确认来源与设计状态。";
+      const emptyGraph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
+        artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
+        interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
+      const snapshot = async () => data(await readMutationSnapshot({ project, version }), "read the current design and batch history");
+      const review = async (layer: "prd" | "fsd") => data(await reviewLayer({ project, layer, scope: scopes[layer], request }),
+        "discuss the actual " + layer + " file");
+      const apply = async (layer: "prd" | "fsd", contextToken: string, decisions: Specs.Decision[], graph = emptyGraph()) => {
+        const result = await applyLayerDecision({ project, layer, request, contextToken, changes: { decisions, graph } });
+        return data(result, result.ok ? "apply " + layer + " decisions" : "apply " + layer + " decisions " + JSON.stringify(result.details?.issues));
+      };
+      const birth = async (layer: "prd" | "fsd", ids: string[], bodies: string[], graph: Specs.GraphDelta) => {
+        const { file } = scopes[layer];
+        graph.nodes.set = ids.map((id, index) => ({ id, file, layer, containingChunk: index === 0 ? null : ids[0]!,
+          role: index === 0 ? "root" : id === test ? "test" : "responsibility" }));
+        await apply(layer, (await review(layer)).contextToken, ids.map((id, index) => ({ id, action: "add",
+          reason: "Establish an independently reviewable requirement or responsibility",
+          content: "<!-- @id:" + id + " -->\n" + bodies[index], placement: { file, after: ids[index - 1] ?? null } })), graph);
+      };
+      const modify = (taken: Specs.MutationSnapshot, id: string, note: string, content?: string): Specs.Decision => {
+        const chunk = taken.semantic.chunks.find((entry) => entry.id === id)!;
+        const document = taken.semantic.documents.find(({ file }) => file === chunk.file)!;
+        return { id, action: "modify", reason: note, before: { file: document.file, documentSha256: document.sha256,
+          range: document.chunks.find((entry) => entry.id === id)! }, content: content ?? (chunk.content + "\n" + note + "\n") };
+      };
+      const body = (taken: Specs.MutationSnapshot, id: string) => taken.semantic.chunks.find((entry) => entry.id === id)!.content;
+      const requirement = (title: string, responsibility: string) => "## " + title + "\n" +
+        "**用户故事:** 作为维护者，我希望" + responsibility + "，以便保留独立的验收依据。\n" +
+        "### 验收标准\n1. WHEN 查询该职责 THEN 系统 SHALL 返回其对应的确认来源。\n";
+      const design = (title: string, symbol: string, text: string) =>
+        "## " + title + "\n" + text + "\n### 对外接口\nexport function " + symbol + "(input: string): Promise<string>;\n";
+      data(await openVersion({ project, version: VERSION }), "open the real version");
+      await birth("prd", prdIds, ["## 来源产品\n展示真实的确认前后值。\n", requirement("使用方需求", "核对使用方的确认"),
+        requirement("提供方需求", "核对提供方的确认")], emptyGraph());
+      data(await confirmLayer({ project, layer: "prd" }), "confirm the initial requirements");
+      const graph = emptyGraph();
+      graph.add.push({ src: prd, dst: fsd, rel: "derives" }, { src: consumerSource, dst: consumer, rel: "derives" },
+        { src: providerSource, dst: provider, rel: "derives" }, { src: consumer, dst: provider, rel: "depends_on" });
+      const providerExport = { boundary: provider, symbol: "readConfirmation", definition: provider, implementation: provider };
+      graph.interfaceExports.set.push(providerExport);
+      graph.dependencyUses.set.push({ consumer, provider, symbols: ["readConfirmation"], boundaryConsumer: consumer, boundaryProvider: provider });
+      await birth("fsd", fsdIds, [design("同文件的职责", "readModule", "定义两项可独立受理的职责。"),
+        design("使用方职责", "readConsumer", "使用提供方契约核对确认来源。"),
+        design("提供方职责", "readConfirmation", "提供所选确认的来源事实。"),
+        design("模块 TEST", "verifyModule", "1. WHEN 分别受理两项职责 THEN 系统 SHALL 保留各自的来源与等待状态。")], graph);
+
+      const sourceQuery = { project, version: VERSION, layer: "prd" } as const;
+      const readBodies = (confirmationId: string) => readLayerConfirmations({ ...sourceQuery,
+        sources: [{ confirmationId, sourceIds: [consumerSource, providerSource] }] });
+      const confirmRequirements = async (consumerNote: string, providerNote: string) => {
+        const before = await snapshot();
+        data(await reopenLayer({ project, layer: "prd" }), "reopen the requirements with their bodies intact");
+        await apply("prd", (await review("prd")).contextToken, [modify(before, consumerSource, consumerNote)]);
+        const afterConsumer = await snapshot();
+        await apply("prd", (await review("prd")).contextToken, [modify(afterConsumer, providerSource, providerNote)]);
+        const after = await snapshot();
+        const consumerBatch = afterConsumer.history!.batches.at(-1)!.id;
+        const providerBatch = after.history!.batches.at(-1)!.id;
+        expect(consumerBatch).not.toBe(providerBatch);
+        data(await confirmLayer({ project, layer: "prd" }), "confirm the two independently applied requirements");
+        const bytes = tree(root);
+        const confirmations = data(await readLayerConfirmations({ ...sourceQuery, projection: "identities" }), "confirmed PRD identities");
+        const confirmation = confirmations.at(-1)!;
+        expect(confirmation.batchIds).toEqual([consumerBatch, providerBatch]);
+        expect(confirmation.changedChunks).toEqual([consumerSource, providerSource]);
+        const sources = data(await readBodies(confirmation.id), "read exact selected confirmation bodies");
+        expect(sources).toHaveLength(1);
+        const selected = sources[0]!;
+        expect(selected.id).toBe(confirmation.id);
+        const ids = [consumerSource, providerSource];
+        expect(selected.before.chunks.map(({ id, content }) => [id, content])).toEqual(ids.map((id) => [id, body(before, id)]));
+        expect(selected.after.chunks.map(({ id, content }) => [id, content])).toEqual(ids.map((id) => [id, body(after, id)]));
+        expect(selected.after.chunks[0]!.content).toContain(consumerNote);
+        expect(selected.after.chunks[1]!.content).toContain(providerNote);
+        expect(tree(root)).toEqual(bytes);
+        return { confirmation, selected, consumerBatch, providerBatch };
+      };
+
+      type Target = NonNullable<PendingScope["targets"]>[number];
+      const observe = async (phase: "prd-confirm" | "fsd-creating", providerAction: "add" | "modify", expected: Target[]) => {
+        const bytes = tree(root);
+        const state = data(await queryProjectState({ project }), "query detailed project state");
+        const detailed = data(await readVersionSnapshot({ project, version: VERSION }), "query recorded chunk actions");
+        const session = await executeOperation(root, "session.get", undefined);
+        const inspection = await executeOperation(root, "version.inspect", { version: VERSION }) as VersionInspection & EvolutionInspection;
+        expect(detailed).toMatchObject({ version: VERSION, phase, basedOn: null });
+        expect(state.version?.chunkStates).toEqual(detailed.chunkStates);
+        expect(detailed.chunkStates.map(({ id, layer, action }) => ({ id, layer, action })).sort((a, b) => a.id.localeCompare(b.id)))
+          .toEqual([{ id: prd, layer: "prd", action: "add" }, { id: consumerSource, layer: "prd", action: "modify" },
+            { id: providerSource, layer: "prd", action: "modify" }, ...fsdIds.map((id) => ({ id, layer: "fsd", action: id === provider ? providerAction : "add" }))]
+            .sort((a, b) => a.id.localeCompare(b.id)));
+        expect(state.layers.find(({ layer }) => layer === "prd")?.committed).toEqual(expect.arrayContaining([consumerSource, providerSource]));
+        expect(state.layers.find(({ layer }) => layer === "fsd")).toEqual({ layer: "fsd", working: [...fsdIds].sort(), staged: [], committed: [] });
+        for (const row of state.layers) {
+          for (const actionState of ["working", "staged", "committed"] as const) {
+            const ids = detailed.chunkStates.filter(({ layer, state }) => layer === row.layer && state === actionState).map(({ id }) => id);
+            expect(row[actionState]).toEqual(ids.sort());
+          }
+        }
+        const counts = Object.fromEntries(state.layers.map(({ layer, working, staged, committed }) =>
+          [layer, { working: working.length, staged: staged.length, committed: committed.length }]));
+        expect(session).toMatchObject({ active_version: VERSION, phase, baseline_empty: true });
+        expect(session).toHaveProperty("layers", counts);
+        expect(inspection).toMatchObject({ version: VERSION, phase, based_on: null });
+        expect(inspection.evolution!.pending.filter(({ file, targets }) => file === scopes.fsd.file && targets !== undefined)
+          .map(({ file, root_id, layer, causes, targets }) => ({ file, root_id, layer, causes, targets })))
+          .toEqual(expected.map((target) => ({ file: scopes.fsd.file, root_id: fsd, layer: "fsd", causes: [target.id], targets: [target] })));
+        expect(tree(root)).toEqual(bytes);
+        return detailed.chunkStates;
+      };
+      const targets = ({ confirmation, consumerBatch, providerBatch }: Awaited<ReturnType<typeof confirmRequirements>>): [Target, Target] => [
+        { id: consumer, state: "blocked", blocked_by: [provider], sources: [
+          { source_id: consumerSource, confirmation_id: confirmation.id, batch_id: consumerBatch }] },
+        { id: provider, state: "ready", blocked_by: [], sources: [
+          { source_id: providerSource, confirmation_id: confirmation.id, batch_id: providerBatch }] },
+      ];
+      const ready = (target: Target): Target => ({ ...target, state: "ready", blocked_by: [] });
+      const accept = async (id: string, decisions: Specs.Decision[], graph = emptyGraph()) => {
+        const discussion = await review("fsd");
+        expect(discussion.input.requiredDecisions).toEqual([id]);
+        await apply("fsd", discussion.contextToken, decisions, graph);
+      };
+
+      const first = await confirmRequirements("Use the first independent consumer criterion.", "Publish the first provider criterion.");
+      const [firstConsumer, firstProvider] = targets(first);
+      await observe("prd-confirm", "add", [firstConsumer, firstProvider]);
+      const beforeProvider = await snapshot();
+      const originalSignature = "export function readConfirmation(input: string): Promise<string>;";
+      const revisedSignature = 'export function readConfirmation(input: string, projection?: "identities" | "bodies"): Promise<string>;';
+      const providerText = body(beforeProvider, provider);
+      expect(providerText).toContain(originalSignature + "\n");
+      expect(beforeProvider.semantic.interfaceExports).toEqual([{ ...providerExport, contractSha256: hash(Buffer.from(originalSignature + "\n")) }]);
+      const revisedGraph = emptyGraph();
+      revisedGraph.interfaceExports.set.push(providerExport);
+      await accept(provider, [modify(beforeProvider, provider, "Publish the accepted provider signature.",
+        providerText.replace(originalSignature, revisedSignature))], revisedGraph);
+      const afterProvider = await snapshot();
+      expect(body(afterProvider, provider)).toContain(revisedSignature + "\n");
+      expect(afterProvider.semantic.interfaceExports).toEqual([{ ...providerExport, contractSha256: hash(Buffer.from(revisedSignature + "\n")) }]);
+      expect(afterProvider.semantic.dependencyUses).toEqual(beforeProvider.semantic.dependencyUses);
+      const firstActions = await observe("fsd-creating", "modify", [ready(firstConsumer)]);
+      await accept(consumer, []);
+      expect(await observe("fsd-creating", "modify", [])).toEqual(firstActions);
+
+      const second = await confirmRequirements("Use the second independent consumer criterion.", "Publish the second provider criterion.");
+      expect(second.confirmation.id).not.toBe(first.confirmation.id);
+      expect(second.selected.before.chunks.map(({ id, content }) => [id, content]))
+        .toEqual(first.selected.after.chunks.map(({ id, content }) => [id, content]));
+      const bytes = tree(root);
+      expect(data(await readBodies(first.confirmation.id), "first confirmation still selects its own historical source")).toEqual([first.selected]);
+      expect(tree(root)).toEqual(bytes);
+      const [secondConsumer, secondProvider] = targets(second);
+      const secondActions = await observe("prd-confirm", "modify", [secondConsumer, secondProvider]);
+      await accept(provider, []);
+      expect(await observe("fsd-creating", "modify", [ready(secondConsumer)])).toEqual(secondActions);
+      await accept(consumer, []);
+      expect(await observe("fsd-creating", "modify", [])).toEqual(secondActions);
     });
   });
 });

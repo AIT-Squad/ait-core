@@ -6,6 +6,7 @@ import type * as Protocol from "../protocol/types.js";
 import { SpecsSnapshotSchema, hashSnapshot, type Specs } from "../doc-model/schemas.js";
 import { readConfiguration } from "../foundation/config.js";
 import { readBytes } from "../foundation/io.js";
+import type { ConfirmedImpactTarget } from "../specgraph/queries.js";
 import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import { readLayerLifecycleView } from "../new-model/model-manager.js";
 import * as Generation from "../orchestration/generation-receipts.js";
@@ -335,10 +336,13 @@ function pendingMigrationRoot(snapshot: Specs.Snapshot, issue: Protocol.Issue): 
   return { root, file };
 }
 
-function pendingScopes(snapshot: Specs.Snapshot, pending: Protocol.Issue[], pendingOrigins?: PendingOriginView[], deduplicate = false): PendingScope[] {
+function pendingScopes(snapshot: Specs.Snapshot, lifecycle: { pending: Protocol.Issue[]; targetStates?: readonly ConfirmedImpactTarget[] },
+  pendingOrigins?: PendingOriginView[], ordinaryCurrent = false): PendingScope[] {
+  const targets = new Map((ordinaryCurrent ? lifecycle.targetStates ?? [] : []).map((target) =>
+    [JSON.stringify([target.file, target.id]), target] as const));
   // Reuse only this inspection's pure projection of the same immutable snapshot.
   let projectedOrigins = pendingOrigins;
-  const projected: PendingScope[] = pending.map((issue) => {
+  const projected: PendingScope[] = lifecycle.pending.map((issue) => {
     const current = issue.chunk === undefined ? [] : snapshot.chunks.filter((entry) => entry.id === issue.chunk);
     if (current.length > 1) return sourceError("SOURCE_INVALID", "Pending current chunk is ambiguous");
     const chunk = current[0];
@@ -364,9 +368,12 @@ function pendingScopes(snapshot: Specs.Snapshot, pending: Protocol.Issue[], pend
       return { root_id: origins[0]!.root_id, file, layer: origins[0]!.layer,
         causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message };
     }
-    return { root_id: root.id, file, layer: root.layer, causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message };
+    const target = targets.get(JSON.stringify([file, issue.chunk]));
+    return { root_id: root.id, file, layer: root.layer, causes: issue.chunk === undefined ? [] : [issue.chunk], reason: issue.message,
+      ...(target === undefined ? {} : { targets: [{ id: target.id, state: target.state, blocked_by: [...target.blocked_by],
+        sources: target.sources.map(({ source_id, confirmation_id, batch_id }) => ({ source_id, confirmation_id, batch_id })) }] }) };
   });
-  if (!deduplicate) return projected;
+  if (!ordinaryCurrent) return projected;
   // Keep the domain order and preserve each affected responsibility and reason.
   const unique = new Map<string, PendingScope>();
   for (const scope of projected) {
@@ -448,7 +455,7 @@ export async function readPublicVersionInspection(project: Protocol.ProjectConte
     recovery: { state: "none", phase: null, diagnostic: null },
     ...originProjection,
     evolution: { protocol: "spec-evolution/1", original_request: lifecycle.originalRequest, revision: state.revision,
-      pending: pendingScopes(snapshot, lifecycle.pending, pendingOrigins, snapshot.migration === undefined && state.phase !== "merged"),
+      pending: pendingScopes(snapshot, lifecycle, pendingOrigins, snapshot.migration === undefined && state.phase !== "merged"),
       ...originProjection,
       ...(migration === undefined ? {} : { migration }) },
     acceptance: projectAcceptanceStatus(acceptance, snapshot),
@@ -602,7 +609,8 @@ async function implementedCapabilities(): Promise<Capabilities> {
     return sourceError("SOURCE_INVALID", "Installed package metadata has no valid version");
   }
   return { spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
-    failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1, package_version: metadata.version };
+    failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1,
+    chunk_readiness: 1, context_references: 1, package_version: metadata.version };
 }
 
 export async function readPublicPolicy(project: Protocol.ProjectContext): Promise<EffectiveGovernancePolicy> {

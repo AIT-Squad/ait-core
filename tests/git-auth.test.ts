@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
 import {
   appendFileSync,
@@ -14,6 +14,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -60,13 +61,86 @@ function recordFullAuthStage(stage: string, detail: Record<string, unknown> = {}
   appendFileSync(fullAuthEvidence.file, encoded + "\n");
 }
 
-function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
-  return execFileSync("git", args, {
-    cwd,
-    env: { ...process.env, ...env },
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+interface FixtureProcessOptions {
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  input?: string;
+  pipeStdin?: boolean;
+  timeout?: number;
+}
+
+function captureProcess(
+  executable: string,
+  args: string[],
+  { cwd, env, input, pipeStdin = input !== undefined, timeout }: FixtureProcessOptions,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  // Keep the Vitest event loop available while Git, its helpers, and Node run.
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, {
+      cwd,
+      env: { ...process.env, ...env },
+      stdio: [pipeStdin ? "pipe" : "ignore", "pipe", "pipe"],
+      timeout,
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", (status) => resolve({ status, stdout, stderr }));
+    child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPIPE") reject(error);
+    });
+    child.stdin?.end(input);
   });
+}
+
+async function runFixtureNode<T>(program: string, options: FixtureProcessOptions & { input: string }): Promise<T> {
+  const readInput = `
+    process.stdin.setEncoding("utf8");
+    let text = "";
+    for await (const chunk of process.stdin) text += chunk;
+    const fixtureInput = JSON.parse(text);
+  `;
+  const { status, stdout, stderr } = await captureProcess(
+    process.execPath, ["--input-type=module", "--eval", readInput + program], options,
+  );
+  if (status !== 0) throw new Error(`Fixture Node process exited with ${status}: ${stderr}`);
+  return JSON.parse(stdout) as T;
+}
+
+interface CoreGitFunctions {
+  inspectRepository: typeof inspectRepository;
+  resolveRemoteContext: typeof resolveRemoteContext;
+  executeGit: typeof executeGit;
+}
+
+function readCoreGitFacts<Method extends keyof CoreGitFunctions, Name extends string>(
+  method: Method,
+  inputs: Record<Name, Parameters<CoreGitFunctions[Method]>[0]>,
+  gitEnv: NodeJS.ProcessEnv,
+): Promise<Record<Name, Awaited<ReturnType<CoreGitFunctions[Method]>>>> {
+  const module = method === "executeGit" ? "runner.js" : "credentials.js";
+  return runFixtureNode(`
+    const { entry, method, inputs } = fixtureInput;
+    const git = await import(entry);
+    const results = {};
+    for (const [name, input] of Object.entries(inputs)) {
+      results[name] = await git[method](input);
+    }
+    process.stdout.write(JSON.stringify(results));
+  `, {
+    cwd: process.cwd(),
+    env: gitEnv,
+    input: JSON.stringify({ entry: pathToFileURL(join(repositoryRoot, "dist", "src", "git", module)).href, method, inputs }),
+  });
+}
+
+async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): Promise<string> {
+  const { status, stdout, stderr } = await captureProcess("git", args, { cwd, env });
+  if (status !== 0) throw new Error(`Fixture git ${args[0]} exited with ${status}: ${stderr}`);
+  return stdout;
 }
 
 async function freePort(): Promise<number> {
@@ -169,19 +243,19 @@ function isolatedGitEnvironment(name: string, options: { shortHome?: boolean } =
   };
 }
 
-function createWorkingRepository(
+async function createWorkingRepository(
   name: string,
   gitEnv: NodeJS.ProcessEnv,
   commit = true,
-): string {
+): Promise<string> {
   const repository = mkdtempSync(join(fixture.root, `${name}-`));
-  git(repository, ["init", "--quiet", "--initial-branch=main"], gitEnv);
-  git(repository, ["config", "user.name", "AIT auth fixture"], gitEnv);
-  git(repository, ["config", "user.email", "fixture@example.invalid"], gitEnv);
+  await git(repository, ["init", "--quiet", "--initial-branch=main"], gitEnv);
+  await git(repository, ["config", "user.name", "AIT auth fixture"], gitEnv);
+  await git(repository, ["config", "user.email", "fixture@example.invalid"], gitEnv);
   if (commit) {
     writeFileSync(join(repository, "tracked.txt"), "tracked fixture\n", "utf8");
-    git(repository, ["add", "tracked.txt"], gitEnv);
-    git(repository, ["commit", "--quiet", "-m", "fixture commit"], gitEnv);
+    await git(repository, ["add", "tracked.txt"], gitEnv);
+    await git(repository, ["commit", "--quiet", "-m", "fixture commit"], gitEnv);
   }
   return repository;
 }
@@ -225,8 +299,13 @@ async function execute(path = "alpha.git", operation: "read" | "write" = "read")
   return await executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], target.options);
 }
 
-function approve(url: string, username: string, password: string): void {
-  execFileSync("git", ["credential", "approve"], { cwd: fixture.client, env: { ...process.env, ...env() }, input: `url=${url}\nusername=${username}\npassword=${password}\n\n`, encoding: "utf8" });
+async function approve(url: string, username: string, password: string): Promise<void> {
+  const { status } = await captureProcess("git", ["credential", "approve"], {
+    cwd: fixture.client,
+    env: env(),
+    input: `url=${url}\nusername=${username}\npassword=${password}\n\n`,
+  });
+  if (status !== 0) throw new Error(`Fixture git credential approve exited with ${status}`);
 }
 
 function storeText(): string {
@@ -241,15 +320,15 @@ beforeAll(async () => {
   const repos = join(root, "repos"); const client = join(root, "client");
   mkdirSync(repos); mkdirSync(client); mkdirSync(join(root, "xdg"));
   for (const name of ["alpha.git", "beta.git", "public.git", "denied.git"]) {
-    git(repos, ["init", "--bare", name]);
-    git(join(repos, name), ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    await git(repos, ["init", "--bare", name]);
+    await git(join(repos, name), ["symbolic-ref", "HEAD", "refs/heads/main"]);
   }
-  const seed = join(root, "seed"); mkdirSync(seed); git(seed, ["init", "--initial-branch=main"]);
-  git(seed, ["config", "user.name", "AIT auth fixture"]); git(seed, ["config", "user.email", "fixture@example.invalid"]);
+  const seed = join(root, "seed"); mkdirSync(seed); await git(seed, ["init", "--initial-branch=main"]);
+  await git(seed, ["config", "user.name", "AIT auth fixture"]); await git(seed, ["config", "user.email", "fixture@example.invalid"]);
   writeFileSync(join(seed, "README.md"), "isolated smart HTTP authentication fixture\n", "utf8");
-  git(seed, ["add", "README.md"]); git(seed, ["commit", "-m", "seed"]);
+  await git(seed, ["add", "README.md"]); await git(seed, ["commit", "-m", "seed"]);
   for (const name of ["alpha.git", "beta.git", "public.git", "denied.git"]) {
-    git(seed, ["push", join(repos, name), "main"]);
+    await git(seed, ["push", join(repos, name), "main"]);
   }
   const store = join(root, "credentials.txt"); const config = join(root, "gitconfig");
   writeFileSync(config, `[credential]\n\thelper = store --file=${store.replace(/\\/gu, "/")}\n\tuseHttpPath = true\n`, "utf8");
@@ -294,7 +373,7 @@ afterEach((context) => {
   });
 });
 
-beforeEach(() => { writeFileSync(fixture.store, "", "utf8"); });
+beforeEach(() => writeFile(fixture.store, "", "utf8"));
 
 describe("quality_git_auth_tests | fixture isolation and fault observation", { timeout: 30_000 }, () => {
   it("collects all stable groups without focused or skipped cases", () => {
@@ -309,7 +388,7 @@ describe("quality_git_auth_tests | fixture isolation and fault observation", { t
 
   it("keeps repository inspection read-only, including the real Git index", async () => {
     const isolated = isolatedGitEnvironment("quality-readonly");
-    const repository = createWorkingRepository("quality-repository", isolated.env);
+    const repository = await createWorkingRepository("quality-repository", isolated.env);
     const tracked = join(repository, "tracked.txt");
     const index = join(repository, ".git", "index");
     const originalTracked = readFileSync(tracked);
@@ -362,14 +441,14 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
     const broken = mkdtempSync(join(isolated.home, "broken-repository-"));
     mkdirSync(join(broken, ".git"));
     writeFileSync(join(broken, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
-    const empty = createWorkingRepository("empty-repository", isolated.env, false);
+    const empty = await createWorkingRepository("empty-repository", isolated.env, false);
 
-    const states = await withProcessGitEnvironment(isolated.env, async () => ({
-      missing: await inspectRepository({ cwd: missing }),
-      nonRepository: await inspectRepository({ cwd: nonRepository }),
-      broken: await inspectRepository({ cwd: broken }),
-      empty: await inspectRepository({ cwd: empty }),
-    }));
+    const states = await readCoreGitFacts("inspectRepository", {
+      missing: { cwd: missing },
+      nonRepository: { cwd: nonRepository },
+      broken: { cwd: broken },
+      empty: { cwd: empty },
+    }, isolated.env);
 
     expect(states.missing).toMatchObject({ ok: false, code: "GIT_FAILED" });
     expect(states.nonRepository).toEqual({
@@ -394,23 +473,22 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
 
   it("returns exact branch, upstream, staged, modified, untracked, and detached facts", async () => {
     const isolated = isolatedGitEnvironment("repository-facts");
-    const repository = createWorkingRepository("repository-facts", isolated.env);
+    const repository = await createWorkingRepository("repository-facts", isolated.env);
     const bare = join(isolated.home, "upstream.git");
-    git(isolated.home, ["init", "--quiet", "--bare", bare], isolated.env);
-    git(repository, ["remote", "add", "origin", bare], isolated.env);
-    git(repository, ["push", "--quiet", "--set-upstream", "origin", "main"], isolated.env);
+    await git(isolated.home, ["init", "--quiet", "--bare", bare], isolated.env);
+    await git(repository, ["remote", "add", "origin", bare], isolated.env);
+    await git(repository, ["push", "--quiet", "--set-upstream", "origin", "main"], isolated.env);
     writeFileSync(join(repository, "staged.txt"), "initial staged\n", "utf8");
     writeFileSync(join(repository, "modified.txt"), "initial modified\n", "utf8");
-    git(repository, ["add", "staged.txt", "modified.txt"], isolated.env);
-    git(repository, ["commit", "--quiet", "-m", "add status files"], isolated.env);
+    await git(repository, ["add", "staged.txt", "modified.txt"], isolated.env);
+    await git(repository, ["commit", "--quiet", "-m", "add status files"], isolated.env);
     writeFileSync(join(repository, "staged.txt"), "staged change\n", "utf8");
-    git(repository, ["add", "staged.txt"], isolated.env);
+    await git(repository, ["add", "staged.txt"], isolated.env);
     writeFileSync(join(repository, "modified.txt"), "modified change\n", "utf8");
     const unicodePath = "未跟踪 文件.txt";
     writeFileSync(join(repository, unicodePath), "untracked\n", "utf8");
 
-    const attached = await withProcessGitEnvironment(isolated.env, () =>
-      inspectRepository({ cwd: repository }));
+    const { attached } = await readCoreGitFacts("inspectRepository", { attached: { cwd: repository } }, isolated.env);
     expect(attached).toMatchObject({
       ok: true,
       data: {
@@ -425,10 +503,9 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
     if (!attached.ok || !attached.data.available) throw new Error("expected an attached repository");
     expect(attached.data.head).toMatch(/^[0-9a-f]{40}$/u);
 
-    const detachedRepository = createWorkingRepository("detached-repository", isolated.env);
-    git(detachedRepository, ["checkout", "--quiet", "--detach", "HEAD"], isolated.env);
-    const detached = await withProcessGitEnvironment(isolated.env, () =>
-      inspectRepository({ cwd: detachedRepository }));
+    const detachedRepository = await createWorkingRepository("detached-repository", isolated.env);
+    await git(detachedRepository, ["checkout", "--quiet", "--detach", "HEAD"], isolated.env);
+    const { detached } = await readCoreGitFacts("inspectRepository", { detached: { cwd: detachedRepository } }, isolated.env);
     expect(detached).toMatchObject({
       ok: true,
       data: { available: true, branch: null, upstream: null },
@@ -439,23 +516,23 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
 
   it("resolves insteadOf and pushInsteadOf without mutating repository identity", async () => {
     const isolated = isolatedGitEnvironment("remote-context");
-    const repository = createWorkingRepository("remote-context", isolated.env);
+    const repository = await createWorkingRepository("remote-context", isolated.env);
     const originalUrl = "https://identity.ait.invalid/alpha.git";
     const pushPrefix = "ssh://git@push.ait.invalid/";
-    git(repository, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://identity.ait.invalid/"], isolated.env);
-    git(repository, ["config", "--global", `url.${pushPrefix}.pushInsteadOf`, "https://identity.ait.invalid/"], isolated.env);
-    git(repository, ["config", "--global", `credential.${fixture.baseUrl}/alpha.git.useHttpPath`, "true"], isolated.env);
-    git(repository, ["config", "--global", `credential.${fixture.baseUrl}/alpha.git.username`, "configured-account"], isolated.env);
+    await git(repository, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://identity.ait.invalid/"], isolated.env);
+    await git(repository, ["config", "--global", `url.${pushPrefix}.pushInsteadOf`, "https://identity.ait.invalid/"], isolated.env);
+    await git(repository, ["config", "--global", `credential.${fixture.baseUrl}/alpha.git.useHttpPath`, "true"], isolated.env);
+    await git(repository, ["config", "--global", `credential.${fixture.baseUrl}/alpha.git.username`, "configured-account"], isolated.env);
     const configBefore = readFileSync(isolated.config, "utf8");
     const indexBefore = readFileSync(join(repository, ".git", "index"));
 
-    const contexts = await withProcessGitEnvironment(isolated.env, async () => ({
-      read: await resolveRemoteContext({ cwd: repository, url: originalUrl, purpose: "read" }),
-      explicit: await resolveRemoteContext({ cwd: repository, url: originalUrl, purpose: "read", username: "selected-account" }),
-      write: await resolveRemoteContext({ cwd: repository, url: originalUrl, purpose: "write" }),
-      local: await resolveRemoteContext({ cwd: repository, url: repository, purpose: "read" }),
-      ssh: await resolveRemoteContext({ cwd: repository, url: "git@ssh.ait.invalid:repo.git", purpose: "read" }),
-    }));
+    const contexts = await readCoreGitFacts("resolveRemoteContext", {
+      read: { cwd: repository, url: originalUrl, purpose: "read" },
+      explicit: { cwd: repository, url: originalUrl, purpose: "read", username: "selected-account" },
+      write: { cwd: repository, url: originalUrl, purpose: "write" },
+      local: { cwd: repository, url: repository, purpose: "read" },
+      ssh: { cwd: repository, url: "git@ssh.ait.invalid:repo.git", purpose: "read" },
+    }, isolated.env);
 
     expect(contexts.read).toEqual({
       ok: true,
@@ -488,20 +565,20 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
 
   it("executes literal argv in a Unicode path and returns nonzero Git outcomes as facts", async () => {
     const isolated = isolatedGitEnvironment("unicode-execution");
-    const repository = createWorkingRepository("执行 仓库", isolated.env, false);
+    const repository = await createWorkingRepository("执行 仓库", isolated.env, false);
     const file = "你好 world.txt";
     writeFileSync(join(repository, file), "Unicode payload\n", "utf8");
-    git(repository, ["add", file], isolated.env);
-    git(repository, ["commit", "--quiet", "-m", "Unicode commit"], isolated.env);
+    await git(repository, ["add", file], isolated.env);
+    await git(repository, ["commit", "--quiet", "-m", "Unicode commit"], isolated.env);
 
-    const results = await withProcessGitEnvironment(isolated.env, async () => ({
-      found: await executeGit({ cwd: repository, command: { args: ["show", `HEAD:${file}`], purpose: "local" } }),
-      missing: await executeGit({ cwd: repository, command: { args: ["show", "HEAD:missing file.txt"], purpose: "local" } }),
-      invalidLocal: await executeGit({
+    const results = await readCoreGitFacts("executeGit", {
+      found: { cwd: repository, command: { args: ["show", `HEAD:${file}`], purpose: "local" } },
+      missing: { cwd: repository, command: { args: ["show", "HEAD:missing file.txt"], purpose: "local" } },
+      invalidLocal: {
         cwd: repository,
         command: { args: ["status"], purpose: "local", remote: fixture.baseUrl } as never,
-      }),
-    }));
+      },
+    }, isolated.env);
 
     expect(results.found).toEqual({
       ok: true,
@@ -515,33 +592,33 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
 
   it("maps anonymous, 401, 403, 404, and transport outcomes from real HTTP operations", async () => {
     const denied = remote("denied.git");
-    approve(denied.url, "alice", secrets.alice);
+    await approve(denied.url, "alice", secrets.alice);
     const storedBefore = storeText();
     const offlinePort = await freePort();
     const offlineUrl = `http://127.0.0.1:${offlinePort}/offline.git`;
 
-    const results = await withProcessGitEnvironment(env(), async () => ({
-      anonymous: await executeGit({
+    const results = await readCoreGitFacts("executeGit", {
+      anonymous: {
         cwd: fixture.client,
         command: { args: ["ls-remote", `${fixture.baseUrl}/public.git`, "HEAD"], purpose: "read", remote: `${fixture.baseUrl}/public.git` },
-      }),
-      required: await executeGit({
+      },
+      required: {
         cwd: fixture.client,
         command: { args: ["ls-remote", `${fixture.baseUrl}/alpha.git`, "HEAD"], purpose: "read", remote: `${fixture.baseUrl}/alpha.git` },
-      }),
-      denied: await executeGit({
+      },
+      denied: {
         cwd: fixture.client,
         command: { args: ["ls-remote", denied.url, "HEAD"], purpose: "read", remote: denied.url },
-      }),
-      undetermined: await executeGit({
+      },
+      undetermined: {
         cwd: fixture.client,
         command: { args: ["ls-remote", `${fixture.baseUrl}/missing.git`, "HEAD"], purpose: "read", remote: `${fixture.baseUrl}/missing.git` },
-      }),
-      transport: await executeGit({
+      },
+      transport: {
         cwd: fixture.client,
         command: { args: ["ls-remote", offlineUrl, "HEAD"], purpose: "read", remote: offlineUrl },
-      }),
-    }));
+      },
+    }, env());
 
     expect(results.anonymous).toMatchObject({ ok: true, data: { exitCode: 0, failureKind: "none" } });
     expect(results.required).toMatchObject({ ok: false, code: "GIT_AUTH_REQUIRED" });
@@ -561,9 +638,9 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
 
   it("maps partially applied helper setup to outer GIT_FAILED with STORE_FAILED diagnostics", async () => {
     const isolated = isolatedGitEnvironment("partial-helper-setup");
-    const repository = createWorkingRepository("partial-helper-repository", isolated.env, false);
+    const repository = await createWorkingRepository("partial-helper-repository", isolated.env, false);
     const target = remote();
-    git(repository, ["config", `credential.${target.url}.helper`, ""], isolated.env);
+    await git(repository, ["config", `credential.${target.url}.helper`, ""], isolated.env);
 
     const result = await withProcessGitEnvironment(isolated.env, () => executeGit({
       cwd: repository,
@@ -693,7 +770,7 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
   }, 30_000);
 
   it("uses an existing helper credential without invoking the callback", async () => {
-    const target = remote(); approve(target.url, "alice", secrets.alice);
+    const target = remote(); await approve(target.url, "alice", secrets.alice);
     let calls = 0;
     const result = await withGitAuthentication({ onCredential: () => { calls += 1; return null; } }, () => execute());
     expect(result.status).toBe(0); expect(result.stdout).toMatch(/^[0-9a-f]{40}\s+HEAD/mu); expect(calls).toBe(0); expect(allText(result)).not.toContain(secrets.alice);
@@ -708,14 +785,14 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
   });
 
   it("reads a public repository anonymously and never asks", async () => {
-    const unrelated = remote("alpha.git"); approve(unrelated.url, "alice", secrets.alice);
+    const unrelated = remote("alpha.git"); await approve(unrelated.url, "alice", secrets.alice);
     const before = storeText(); let calls = 0;
     const result = await withGitAuthentication({ onCredential: () => { calls += 1; return { username: "alice", password: secrets.alice }; } }, () => execute("public.git"));
     expect(result.status).toBe(0); expect(calls).toBe(0); expect(storeText()).toBe(before);
   });
 
   it("suppresses credential and remote trace output even when tracing is inherited", async () => {
-    const target = remote(); approve(target.url, "alice", secrets.alice);
+    const target = remote(); await approve(target.url, "alice", secrets.alice);
     const trace = join(fixture.root, "sensitive-trace.log");
     const result = await withGitAuthentication({}, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], {
       env: env({ DEBUG: "simple-git:*", GIT_TRACE: trace, GIT_TRACE_CURL: trace }), remote: target.options.remote,
@@ -736,7 +813,7 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
   });
 
   it("respects an explicit account hint instead of cycling two accounts", async () => {
-    const target = remote("beta.git"); approve(target.url, "alice", secrets.alice); approve(target.url, "bob", secrets.bob);
+    const target = remote("beta.git"); await approve(target.url, "alice", secrets.alice); await approve(target.url, "bob", secrets.bob);
     let calls = 0;
     const result = await withGitAuthentication({ username: "bob", onCredential: () => { calls += 1; return null; } }, () => execute("beta.git"));
     expect(result.status).toBe(0); expect(calls).toBe(0);
@@ -744,25 +821,25 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
 
   it("allows one bounded replacement after a rejected credential", async () => {
     const rejected = ["dummy", "rejected", "token", "v018"].join("-");
-    const target = remote(); approve(target.url, "alice", rejected); let calls = 0;
+    const target = remote(); await approve(target.url, "alice", rejected); let calls = 0;
     const result = await withGitAuthentication({ onCredential: (request) => { calls += 1; expect(request.reason).toBe("rejected"); return { username: "replacement", password: secrets.replacement }; } }, () => execute());
     expect(result.status).toBe(0); expect(calls).toBe(1); expect(allText(result)).not.toContain(rejected);
   });
 
   it("classifies 403 as denied and retains the stored credential", async () => {
-    const target = remote("denied.git"); approve(target.url, "alice", secrets.alice); const before = storeText();
+    const target = remote("denied.git"); await approve(target.url, "alice", secrets.alice); const before = storeText();
     const result = await withGitAuthentication({}, () => execute("denied.git"));
     expect(code(result)).toBe("GIT_REMOTE_ACCESS_DENIED"); expect(storeText()).toBe(before);
   });
 
   it("does not replace a forbidden account with another password for the same account", async () => {
-    const target = remote("denied.git"); approve(target.url, "alice", secrets.alice); const before = storeText();
+    const target = remote("denied.git"); await approve(target.url, "alice", secrets.alice); const before = storeText();
     const result = await withGitAuthentication({ onCredential: () => ({ username: "alice", password: secrets.replacement }) }, () => execute("denied.git"));
     expect(code(result)).toBe("GIT_REMOTE_ACCESS_DENIED"); expect(storeText()).toBe(before);
   });
 
   it("can switch account after permission denial and retains the other account", async () => {
-    const target = remote("beta.git"); approve(target.url, "alice", secrets.alice);
+    const target = remote("beta.git"); await approve(target.url, "alice", secrets.alice);
     const result = await withGitAuthentication({ onCredential: (request) => {
       expect(request.reason).toBe("denied"); return { username: "bob", password: secrets.bob };
     } }, () => execute("beta.git"));
@@ -770,7 +847,7 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
   });
 
   it("stops after a single rejected replacement", async () => {
-    const target = remote(); approve(target.url, "alice", "wrong-fixture-password"); let calls = 0;
+    const target = remote(); await approve(target.url, "alice", "wrong-fixture-password"); let calls = 0;
     const result = await withGitAuthentication({ onCredential: () => {
       calls += 1; return { username: "alice", password: "still-wrong-fixture-password" };
     } }, () => execute());
@@ -798,8 +875,8 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
     } }, () => executeAuthenticatedGit(fixture.client, ["ls-remote", target.url, "HEAD"], options));
     expect(first.status, allText(first)).toBe(0);
     expect(seen).toEqual([{ url: target.url, operation: "read", reason: "missing", attempt: 1, canStore: false }]);
-    expect(git(fixture.client, ["config", "--global", "--get-urlmatch", "credential.helper", target.url], isolated.env).trim()).toBe("store");
-    expect(git(fixture.client, ["config", "--global", "--get-urlmatch", "credential.useHttpPath", target.url], isolated.env).trim()).toBe("true");
+    expect((await git(fixture.client, ["config", "--global", "--get-urlmatch", "credential.helper", target.url], isolated.env)).trim()).toBe("store");
+    expect((await git(fixture.client, ["config", "--global", "--get-urlmatch", "credential.useHttpPath", target.url], isolated.env)).trim()).toBe("true");
     expect(readFileSync(isolated.store, "utf8")).toContain(`/alpha.git`);
     expect(readFileSync(isolated.config, "utf8")).not.toContain(secrets.alice);
     expect(readFileSync(isolated.config, "utf8")).not.toContain("beta.git");
@@ -868,8 +945,8 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
   it("does not bypass a stronger repository-local empty helper reset", async () => {
     const isolated = isolatedGitEnvironment("local-reset"); const target = remote();
     const local = join(isolated.home, "repository"); mkdirSync(local);
-    git(local, ["init", "--quiet"], isolated.env);
-    git(local, ["config", `credential.${target.url}.helper`, ""], isolated.env);
+    await git(local, ["init", "--quiet"], isolated.env);
+    await git(local, ["config", `credential.${target.url}.helper`, ""], isolated.env);
     try {
       const result = await withGitAuthentication({ onCredential: (request) => {
         expect(request.canStore).toBe(false); return { username: "alice", password: secrets.alice, storage: "store" };
@@ -878,7 +955,7 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
       }));
       expect(code(result)).toBe("GIT_CREDENTIAL_STORE_FAILED"); expect(existsSync(isolated.store)).toBe(false);
     } finally {
-      git(local, ["config", "--unset-all", `credential.${target.url}.helper`], isolated.env);
+      await git(local, ["config", "--unset-all", `credential.${target.url}.helper`], isolated.env);
     }
   });
 
@@ -921,66 +998,73 @@ describe("unit_git_credentials | Git authentication and identity contracts", { t
   it("bridges a public API credential callback in the main thread without exposing its secret", async () => {
     const cwd = mkdtempSync(join(fixture.root, "api-clone-"));
     const isolated = isolatedGitEnvironment("api-bridge");
-    const previousCwd = process.cwd();
-    const previousConfig = process.env.GIT_CONFIG_GLOBAL;
-    const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
-    const previousHome = process.env.HOME;
-    const previousUserProfile = process.env.USERPROFILE;
-    const previousXdg = process.env.XDG_CONFIG_HOME;
-    let calls = 0;
-    try {
-      process.env.GIT_CONFIG_GLOBAL = isolated.config;
-      process.env.GIT_CONFIG_NOSYSTEM = "1";
-      process.env.HOME = isolated.home;
-      process.env.USERPROFILE = isolated.home;
-      process.env.XDG_CONFIG_HOME = String(isolated.env.XDG_CONFIG_HOME);
-      git(cwd, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://ait-fixture.invalid/"], isolated.env);
+    const docsUrl = "https://ait-fixture.invalid/alpha.git";
+    await git(cwd, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://ait-fixture.invalid/"], isolated.env);
+
+    // The credential callback still runs on the public API caller's main thread.
+    // Give that caller its own cwd and Git environment while Vitest awaits the result.
+    const { result, requests, secretExposed } = await runFixtureNode<{
+      result: Awaited<ReturnType<ReturnType<typeof createCoreApi>["project"]["clone"]>> | null;
+      requests: Array<Pick<GitCredentialRequest, "reason" | "canStore"> & { mainThread: boolean }>;
+      secretExposed: boolean;
+    }>(`
+      import { isMainThread } from "node:worker_threads";
+      const { entry, cwd, docsUrl, password } = fixtureInput;
+      const { createCoreApi } = await import(entry);
+      const requests = [];
+      const previousCwd = process.cwd();
       process.chdir(cwd);
-      const api = createCoreApi({ onCredential: async (request: GitCredentialRequest) => {
-        calls += 1;
-        expect(request.reason).toBe("missing");
-        expect(request.canStore).toBe(false);
+      const api = createCoreApi({ onCredential: async (request) => {
+        requests.push({ reason: request.reason, canStore: request.canStore, mainThread: isMainThread });
+        if (request.reason !== "missing" || request.canStore !== false) return null;
         await Promise.resolve();
-        return { username: "alice", password: secrets.alice, storage: "store" };
+        return { username: "alice", password, storage: "store" };
       } });
       process.chdir(previousCwd);
-      const result = await api.project.clone({ docsUrl: "https://ait-fixture.invalid/alpha.git" });
-      expect(calls).toBe(1);
-      expect(JSON.stringify(result)).not.toContain(secrets.alice);
-      // alpha.git is a real authenticated Git repository, but deliberately has
-      // no AIT repository association. Report that configuration error while
-      // keeping the docs repository already fetched by this call.
-      expect(result).toMatchObject({ ok: false, code: "REPOSITORIES_NOT_FOUND", details: {
-        effect: "partial",
-        issues: expect.arrayContaining([expect.objectContaining({ code: "REPOSITORIES_NOT_FOUND" })]),
-      } });
-      if (result.ok) throw new Error("Expected the authenticated docs clone to report its missing repository association");
-      const docs = join(cwd, "project-docs"), metadata = join(docs, ".meta", "repositories.yaml");
-      expect(result.error).toContain(metadata);
-      expect(result.error).toContain(docs);
-      expect(existsSync(join(docs, ".git"))).toBe(true);
-      expect(existsSync(join(cwd, ".git"))).toBe(false);
-      expect(existsSync(metadata)).toBe(false);
-      expect(readFileSync(join(docs, "README.md"), "utf8")).toBe("isolated smart HTTP authentication fixture\n");
-      expect(git(docs, ["config", "--local", "--get", "remote.origin.url"], isolated.env).trim()).toBe("https://ait-fixture.invalid/alpha.git");
-      const head = git(docs, ["rev-parse", "HEAD"], isolated.env).trim();
-      expect(head).toBe(git(join(fixture.root, "repos", "alpha.git"), ["rev-parse", "refs/heads/main"], isolated.env).trim());
-    } finally {
-      process.chdir(previousCwd);
-      if (previousConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previousConfig;
-      if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
-      if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
-      if (previousUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousUserProfile;
-      if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
-    }
+      const result = await api.project.clone({ docsUrl });
+      const payload = JSON.stringify({ result, requests, secretExposed: false });
+      process.stdout.write(payload.includes(password)
+        ? JSON.stringify({ result: null, requests: [], secretExposed: true })
+        : payload);
+    `, {
+      cwd: process.cwd(),
+      env: isolated.env,
+      input: JSON.stringify({
+        entry: pathToFileURL(join(repositoryRoot, "dist", "src", "index.js")).href,
+        cwd,
+        docsUrl,
+        password: secrets.alice,
+      }),
+    });
+    expect(secretExposed).toBe(false);
+    expect(requests).toEqual([{ reason: "missing", canStore: false, mainThread: true }]);
+    // alpha.git is a real authenticated Git repository, but deliberately has
+    // no AIT repository association. Report that configuration error while
+    // keeping the docs repository already fetched by this call.
+    expect(result).toMatchObject({ ok: false, code: "REPOSITORIES_NOT_FOUND", details: {
+      effect: "partial",
+      issues: expect.arrayContaining([expect.objectContaining({ code: "REPOSITORIES_NOT_FOUND" })]),
+    } });
+    if (!result || result.ok) throw new Error("Expected the authenticated docs clone to report its missing repository association");
+    const docs = join(cwd, "project-docs"), metadata = join(docs, ".meta", "repositories.yaml");
+    expect(result.error).toContain(metadata);
+    expect(result.error).toContain(docs);
+    expect(existsSync(join(docs, ".git"))).toBe(true);
+    expect(existsSync(join(cwd, ".git"))).toBe(false);
+    expect(existsSync(metadata)).toBe(false);
+    expect(readFileSync(join(docs, "README.md"), "utf8")).toBe("isolated smart HTTP authentication fixture\n");
+    expect((await git(docs, ["config", "--local", "--get", "remote.origin.url"], isolated.env)).trim()).toBe(docsUrl);
+    const head = (await git(docs, ["rev-parse", "HEAD"], isolated.env)).trim();
+    expect(head).toBe((await git(join(fixture.root, "repos", "alpha.git"), ["rev-parse", "refs/heads/main"], isolated.env)).trim());
   }, 30_000);
 
   it("reports a stable safe code when the CLI has no TTY for credential input", async () => {
     const entry = pathToFileURL(join(repositoryRoot, "dist", "src", "cli", "authentication.js")).href;
     const program = "const m=await import(process.argv[1]);try{await m.requestGitCredential({url:'http://127.0.0.1/repo.git',operation:'read',reason:'missing',attempt:1,canStore:true});console.log('NO_ERROR')}catch(e){console.log(JSON.stringify({code:e.code,message:e.message}))}";
-    const output = execFileSync(process.execPath, ["--input-type=module", "--eval", program, entry], {
-      cwd: process.cwd(), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+    const { status, stdout: output } = await captureProcess(process.execPath, ["--input-type=module", "--eval", program, entry], {
+      cwd: process.cwd(), pipeStdin: true,
     });
+    expect(status).toBe(0);
     expect(JSON.parse(output) as { code: string }).toMatchObject({ code: "GIT_AUTH_REQUIRED" });
     expect(output).not.toContain(secrets.alice);
   });
@@ -1010,7 +1094,7 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       process.env.HOME = isolated.home; process.env.USERPROFILE = isolated.home;
       process.env.XDG_CONFIG_HOME = String(isolated.env.XDG_CONFIG_HOME);
       recordFullAuthStage("module:environment-configured");
-      git(source, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://ait-fixture.invalid/"], isolated.env);
+      await git(source, ["config", "--global", `url.${fixture.baseUrl}/.insteadOf`, "https://ait-fixture.invalid/"], isolated.env);
       process.chdir(source);
       const setup = createCoreApi({ onProgress: (event) => recordFullAuthStage("setup-owner:" + event.stage + ":" + event.status) });
       recordFullAuthStage("module:init-started");
@@ -1021,9 +1105,9 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       recordFullAuthStage("module:repositories-settled", { response: associated });
       expect(associated).toMatchObject({ ok: true });
       const docs = join(source, "project-docs");
-      git(docs, ["config", "user.name", "AIT auth fixture"]); git(docs, ["config", "user.email", "fixture@example.invalid"]);
-      git(docs, ["checkout", "-B", "main"]); git(docs, ["add", "."]); git(docs, ["commit", "-m", "publish fixture"]);
-      git(fixture.root, ["clone", "--bare", docs, join(fixture.root, "repos", "docs.git")]);
+      await git(docs, ["config", "user.name", "AIT auth fixture"]); await git(docs, ["config", "user.email", "fixture@example.invalid"]);
+      await git(docs, ["checkout", "-B", "main"]); await git(docs, ["add", "."]); await git(docs, ["commit", "-m", "publish fixture"]);
+      await git(fixture.root, ["clone", "--bare", docs, join(fixture.root, "repos", "docs.git")]);
       recordFullAuthStage("module:actual-docs-remote-ready");
       process.chdir(cwd);
       const requested: string[] = [];
@@ -1043,7 +1127,7 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       recordFullAuthStage("module:dual-auth-clone-settled", { response: cloned });
       expect(cloned, JSON.stringify(cloned)).toMatchObject({ ok: true });
       expect(requested).toEqual([`${fixture.baseUrl}/docs.git`, `${fixture.baseUrl}/beta.git`]);
-      expect(git(cwd, ["remote", "get-url", "--push", "origin"]).trim()).toBe(`${fixture.baseUrl}/beta.git`);
+      expect((await git(cwd, ["remote", "get-url", "--push", "origin"])).trim()).toBe(`${fixture.baseUrl}/beta.git`);
       const inspected = await inspectRepository({ cwd });
       expect(inspected).toMatchObject({ ok: true, data: { available: true, branch: "main" } });
       const localRead = await executeGit({
@@ -1061,9 +1145,9 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       });
       expect(anonymousRead).toMatchObject({ ok: true, data: { exitCode: 0, failureKind: "none" } });
       expect(requested).toHaveLength(2);
-      git(cwd, ["config", "user.name", "AIT auth fixture"]); git(cwd, ["config", "user.email", "fixture@example.invalid"]);
+      await git(cwd, ["config", "user.name", "AIT auth fixture"]); await git(cwd, ["config", "user.email", "fixture@example.invalid"]);
       writeFileSync(join(cwd, "pushed.txt"), "real authenticated push\n", "utf8");
-      git(cwd, ["add", "pushed.txt"]); git(cwd, ["commit", "-m", "authenticated push"]);
+      await git(cwd, ["add", "pushed.txt"]); await git(cwd, ["commit", "-m", "authenticated push"]);
       recordFullAuthStage("module:authenticated-push-started");
       const pushed = await api.publish.push();
       recordFullAuthStage("module:authenticated-push-settled", { response: pushed });
@@ -1073,7 +1157,7 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       expect(readFileSync(isolated.config, "utf8")).not.toContain(secrets.bob);
       expect(readFileSync(isolated.store, "utf8")).toContain("/docs.git");
       expect(readFileSync(isolated.store, "utf8")).toContain("/beta.git");
-      expect(git(join(fixture.root, "repos", "beta.git"), ["show", "main:pushed.txt"])).toBe("real authenticated push\n");
+      expect(await git(join(fixture.root, "repos", "beta.git"), ["show", "main:pushed.txt"])).toBe("real authenticated push\n");
       expect(JSON.stringify({ cloned, inspected, localRead, anonymousRead, pushed })).not.toContain(secrets.bob);
       recordFullAuthStage("module:all-original-assertions-completed", { passed: true });
     } catch (error) {
@@ -1095,11 +1179,10 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
 });
 
 describe("unit_git_credentials | CLI compatibility", { timeout: 30_000 }, () => {
-  it("returns one JSON result from the actual non-TTY clone CLI", () => {
+  it("returns one JSON result from the actual non-TTY clone CLI", async () => {
     const cwd = mkdtempSync(join(fixture.root, "cli-clone-"));
-    const result = spawnSync(process.execPath, [join(repositoryRoot, "dist/src/bin.js"), "clone", "https://ait-fixture.invalid/alpha.git", "--git-username", "alice"], {
-      cwd, env: { ...process.env, ...env() }, encoding: "utf8", timeout: 30_000,
-      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    const result = await captureProcess(process.execPath, [join(repositoryRoot, "dist/src/bin.js"), "clone", "https://ait-fixture.invalid/alpha.git", "--git-username", "alice"], {
+      cwd, env: env(), timeout: 30_000, pipeStdin: true,
     });
     expect(result.status).toBe(1);
     expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, code: "GIT_AUTH_REQUIRED" });

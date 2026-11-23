@@ -3764,6 +3764,7 @@ function completeProposal(input: {
   changes: Specs.ChangeSet;
   validation: Specs.ValidationInput;
   candidate: SemanticChangeResult;
+  current?: true;
 }): Protocol.Result<Specs.Proposal> {
   const report = validateSpec({
     snapshot: input.candidate.snapshot,
@@ -3792,6 +3793,16 @@ function completeProposal(input: {
       },
       report: report.data,
       touched: input.candidate.touched,
+    });
+  }
+  if (input.current === true && deepEqual(input.candidate.snapshot, input.before.semantic)) {
+    return success({
+      before: input.before.revision,
+      after: input.before,
+      history: proposalHistoryOrEmpty(input.before),
+      writes: { scope: { root: input.before.semantic.project.cwd }, changes: [] },
+      report: report.data,
+      touched: [],
     });
   }
   const history = appendHistoryBatch(
@@ -4227,7 +4238,9 @@ function applyIndexedBusiness(
   return success(business);
 }
 
-function changedGraphSets(delta: Specs.GraphDelta, before: Graph, after: Graph): Specs.GraphDelta {
+type GraphSetRecords = Pick<Graph, "artifacts" | "testCoverage" | "interfaceExports" | "dependencyUses">;
+
+function changedGraphSets(delta: Specs.GraphDelta, before: GraphSetRecords, after: GraphSetRecords): Specs.GraphDelta {
   function changed<T, U>(requests: T[], old: U[], next: U[], key: (item: T | U) => string): T[] {
     const previous = new Map(old.map((item) => [key(item), item]));
     const current = new Map(next.map((item) => [key(item), item]));
@@ -4252,6 +4265,7 @@ function buildIndexedCandidate(input: {
   changes: Specs.ChangeSet;
   touched: Protocol.ChunkId[];
   issues: Protocol.Issue[];
+  interfaceFailure?: Protocol.Failure;
   artifactRebindings: Map<Protocol.ChunkId, IndexedArtifactRebinding>;
 }> {
   const { before, changes, validation, facts } = input;
@@ -4348,9 +4362,13 @@ function buildIndexedCandidate(input: {
   };
   const requiredInterfaces = new Set(changes.graph.add.filter((edge) => edge.rel === "depends_on").map((edge) => edge.dst));
   for (const use of changes.graph.dependencyUses.set) requiredInterfaces.add(use.boundaryProvider);
+  let interfaceFailure: Protocol.Failure | undefined;
   for (const id of requiredInterfaces) {
     const available = readInterface(id);
-    if (!available.ok) return available;
+    if (!available.ok) {
+      interfaceFailure = available;
+      break;
+    }
   }
 
   const issues: Protocol.Issue[] = [];
@@ -4359,7 +4377,10 @@ function buildIndexedCandidate(input: {
     const existing = contracts.get(id);
     if (existing !== undefined) return success(existing);
     const available = readInterface(id);
-    if (!available.ok) return available;
+    if (!available.ok) {
+      interfaceFailure ??= available;
+      return success(null);
+    }
     if (available.data.state === "empty") {
       issues.push({ code: "INTERFACE_MISSING", severity: "block", file: available.data.source.file, chunk: id,
         message: `Export boundary ${id} must expose a non-empty public interface.` });
@@ -4383,7 +4404,8 @@ function buildIndexedCandidate(input: {
     }),
   };
   return success({ after: { ...after, business: business.data }, changes: actual,
-    touched: sortedUnique([...touched]), issues, artifactRebindings });
+    touched: sortedUnique([...touched]), issues, artifactRebindings,
+    ...(interfaceFailure === undefined ? {} : { interfaceFailure }) });
 }
 
 function verifyIndexedRevisions(view: IndexedView, label: string): Protocol.Result<null> {
@@ -4421,6 +4443,10 @@ function proposeIndexedSpecChange(input: {
   const after = { ...candidate.data.after, revision: revision.data };
   const validated = validateSpec({ view: after, validation });
   if (!validated.ok) return validated;
+  const interfaceFailure = candidate.data.interfaceFailure;
+  // Check the whole candidate even when an interface source was unavailable.
+  if (interfaceFailure !== undefined && !validated.data.issues.some(({ code }) =>
+    code === "DEPENDENCY_CYCLE" || code === "SPEC_CYCLE")) return interfaceFailure;
   for (const { previous, target } of candidate.data.artifactRebindings.values()) {
     if (!validated.data.issues.some((issue) =>
       issue.severity === "block" && issue.code === "TARGET_NOT_UNIQUE" && issue.file === target)) {
@@ -4428,8 +4454,9 @@ function proposeIndexedSpecChange(input: {
     }
   }
   let report = validated.data;
-  if (candidate.data.issues.length > 0) {
-    const issues = [...report.issues, ...candidate.data.issues.sort((left, right) => compareText(left.chunk ?? "", right.chunk ?? ""))];
+  const candidateIssues = [...candidate.data.issues, ...(interfaceFailure?.details?.issues ?? [])];
+  if (candidateIssues.length > 0) {
+    const issues = [...report.issues, ...candidateIssues.sort((left, right) => compareText(left.chunk ?? "", right.chunk ?? ""))];
     const fingerprint = hashReport({ candidateRevision: revision.data, validation, issues });
     if (!fingerprint.ok) return fingerprint;
     report = { passed: false, issues, fingerprint: fingerprint.data };
@@ -4544,11 +4571,13 @@ export function proposeSpecChange(input: {
   }
   const candidate = applySemanticChanges(before.data, changes.data, validation.data, "current");
   if (!candidate.ok) return candidate;
+  const actual = { ...changes.data, graph: changedGraphSets(changes.data.graph, before.data.semantic, candidate.data.snapshot) };
   return completeProposal({
     before: before.data,
-    changes: changes.data,
+    changes: actual,
     validation: validation.data,
     candidate: candidate.data,
+    current: true,
   });
 }
 

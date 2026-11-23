@@ -618,7 +618,9 @@ async function buildManagedPublication(fixture: NewPublicationFixture) {
   const chunk = (id: string, title: string, body: string, fsd = false) => "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n" + (fsd ? "### 对外接口\n" : "");
   const node = (id: string, file: string, layer: Protocol.Layer, parent: string | null, role: NodeInput["role"]): NodeInput => ({ id, file, layer, containing_chunk: parent, role });
   const current = async () => data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "actual initialized module snapshot");
-  async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], contents: Array<{ id: string; content: string }>, delta: GraphChanges) {
+  async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"],
+    contents: Array<{ id: string; content: string }>, delta: GraphChanges,
+    covered?: { batchId: string; sources: readonly string[] }) {
     const id = scope.kind === "decompose" ? scope.childRoot : Object.keys(files).find((key) => files[key] === scope.file)!;
     const invoke = (step: { kind: "analyze" } | { kind: "apply"; contextToken: string; decisions: Decision[]; graph: GraphChanges }) => {
       const protocol = "spec-evolution/1" as const;
@@ -646,20 +648,39 @@ async function buildManagedPublication(fixture: NewPublicationFixture) {
     expect(discussion.evolution.scope).toEqual({ root_id: id, file: scope.file, layer });
     expect(discussion.evolution.original_request).toBe(request);
     const document = before.semantic.documents.find((entry) => entry.file === scope.file);
-    expect(discussion.evolution.required_decisions.map((entry) => entry.id).sort())
-      .toEqual((document?.chunks.map((entry) => entry.id) ?? []).sort());
-    const decisions: Decision[] = discussion.evolution.required_decisions.map((entry) => {
-      const source = before.semantic.chunks.find((candidate) => candidate.id === entry.id);
-      if (source === undefined) throw new Error("Required current source missing: " + entry.id);
-      // Clarify the existing fixture prose without changing any reviewed interface.
-      const boundary = source.content.indexOf("### 对外接口");
-      const note = "\n复核：组合验收使用同一版已合入的代码与文档。\n\n";
-      const content = boundary < 0 ? source.content.trimEnd() + "\n" + note
-        : source.content.slice(0, boundary) + note + source.content.slice(boundary);
-      return { id: entry.id, action: "modify", before_hash: entry.before_hash, content,
-        reason: "明确本文件在双仓组合验收中的绑定" };
-    });
-    let after: string | null = null;
+    const documentIds = document?.chunks.map((entry) => entry.id) ?? [];
+    expect([...documentIds].sort()).toEqual(before.semantic.chunks.filter((entry) => entry.file === scope.file)
+      .map((entry) => entry.id).sort());
+    const ready = covered === undefined ? [] : [{ id, before_hash: document?.chunks.find((entry) => entry.id === id)?.sha256 }];
+    expect(discussion.evolution.required_decisions).toEqual(ready);
+    if (scope.file === files[rootTests]) {
+      expect(document).toBeUndefined();
+      expect(before.semantic.documents.some((entry) => entry.file === files[leafTests])).toBe(false);
+      const ids = new Set(discussion.evolution.sources.filter((source) => source.view === "current" && source.state === "active")
+        .flatMap((source) => [source.id, ...source.covered_chunks.map((entry) => entry.id)]));
+      expect([...ids]).toEqual(expect.arrayContaining([root + ":TEST", root + ":engine", leaf + ":TEST"]));
+    }
+    if (covered !== undefined) {
+      expect(documentIds).toEqual([leafTests, leafTests + ":TEST"]);
+      const readyScopes = discussion.evolution.pending.filter((entry) => entry.file === scope.file && entry.targets !== undefined);
+      expect(readyScopes).toEqual([expect.objectContaining({ root_id: leafTests, layer: "tdd", causes: [leafTests],
+        targets: [expect.objectContaining({ id: leafTests, state: "ready", blocked_by: [] })],
+      })]);
+      const sources = readyScopes[0]!.targets![0]!.sources.filter((source) => source.confirmation_id === null);
+      expect([...sources].sort((left, right) => left.source_id.localeCompare(right.source_id)))
+        .toEqual([...covered.sources].sort().map((source_id) => ({ source_id, confirmation_id: null, batch_id: covered.batchId })));
+      const upstream = discussion.evolution.upstream_changes?.filter((entry) => entry.batch_id === covered.batchId);
+      expect(upstream?.map((entry) => entry.source_id).sort()).toEqual([...covered.sources].sort());
+      for (const source of covered.sources) {
+        const accepted = before.semantic.chunks.find((entry) => entry.id === source);
+        expect(accepted).toMatchObject({ file: files[implementation] });
+        expect(upstream?.find((entry) => entry.source_id === source)).toMatchObject({
+          target_ids: [id], before: null, after: accepted!.content,
+        });
+      }
+    }
+    const decisions: Decision[] = [];
+    let after = document?.chunks.at(-1)?.id ?? null;
     for (const value of contents) {
       decisions.push({ id: value.id, action: "add", content: value.content, reason: "建立实际缺少的需求、模块或制品设计",
         placement: { file: scope.file, after_chunk: after } });
@@ -672,35 +693,43 @@ async function buildManagedPublication(fixture: NewPublicationFixture) {
       ? { file: scope.file, src: scope.parent, dst: id, rel: "decomposes" }
       : { file: scope.file, layer, id });
     expect(result.evolution.revision).toMatch(/^[0-9a-f]{64}$/u);
-    return decisions;
+    expect(result.evolution.decisions.map(({ id, action }) => [id, action]).sort())
+      .toEqual(decisions.map(({ id, action }) => [id, action]).sort());
+    if (covered !== undefined) expect(result.evolution.pending.filter((entry) => entry.file === scope.file)).toEqual([]);
   }
   async function reviewPending(layer: "fsd" | "tdd") {
-    const before = await current(), pending = data(await readPendingLayerImpacts({ project, version }), "actual initialized layer pending");
-    const pendingFiles = [...new Set(pending.map((issue) => issue.file))];
-    for (const file of pendingFiles) {
+    const before = await current();
+    const pending = data(await readPendingLayerImpacts({ project, version }), "actual initialized layer pending");
+    if (layer === "tdd") {
+      const file = files[leafTests]!;
+      expect([...new Set(pending.map((issue) => issue.file))]).toEqual([file]);
+      expect([...new Set(pending.map((issue) => issue.chunk))]).toEqual([leafTests]);
       const owners = before.semantic.chunks.filter((entry) => entry.file === file && entry.role === "root");
-      expect(owners).toHaveLength(1); expect(owners[0]!.layer).toBe(layer);
-    }
-    expect(pendingFiles.length).toBeLessThanOrEqual(before.semantic.documents.filter((entry) => entry.file.startsWith(layer + "/")).length);
-    for (const file of pendingFiles.sort()) {
-      const latest = await current(), owner = latest.semantic.chunks.find((entry) => entry.file === file && entry.role === "root")!;
-      const parents = latest.semantic.edges.filter((edge) => edge.dst === owner.id && ["derives", "decomposes", "details"].includes(edge.rel));
-      expect(parents).toHaveLength(1);
-      const edge = parents[0]!, scope: Parameters<typeof reviewLayer>[0]["scope"] = edge.rel === "decomposes"
-        ? { kind: "decompose", file: file!, parent: edge.src, childRoot: owner.id }
-        : layer === "fsd" ? { kind: "fsd", file: file!, parent: edge.src } : { kind: "tdd", file: file!, parent: edge.src };
-      const decisions = await apply(layer, scope, [], graph());
-      const semantic = (await current()).semantic;
-      expect(semantic.edges).toEqual(latest.semantic.edges);
-      expect(semantic.artifacts).toEqual(latest.semantic.artifacts);
-      expect(semantic.testCoverage).toEqual(latest.semantic.testCoverage);
-      if (decisions.length === 0) expect(semantic).toEqual(latest.semantic);
-      else expect(semantic.chunks.filter((entry) => entry.file === file).map((entry) => ({ id: entry.id, content: entry.content.trim() }))
-        .sort((left, right) => left.id.localeCompare(right.id)))
-        .toEqual(decisions.map((entry) => {
-          if (entry.action !== "modify") throw new Error("Unexpected retained-file decision: " + entry.action);
-          return { id: entry.id, content: entry.content.trim() };
-        }).sort((left, right) => left.id.localeCompare(right.id)));
+      expect(owners).toEqual([expect.objectContaining({ id: leafTests, layer })]);
+      expect(before.semantic.edges.filter((edge) => edge.dst === leafTests && ["derives", "decomposes", "details"].includes(edge.rel)))
+        .toEqual([{ src: leaf + ":TEST", dst: leafTests, rel: "details" }]);
+      const sources = [implementation, implementation + ":TEST"];
+      const moduleBindings = before.semantic.testCoverage.filter((entry) => entry.kind === "module");
+      expect(moduleBindings).toHaveLength(2);
+      expect(moduleBindings).toEqual(expect.arrayContaining([
+        { test: root + ":TEST", kind: "module", subjects: [root + ":engine"], testTdds: [files[rootTests]],
+          childTests: [leaf + ":TEST"], unitTargets: [],
+          requiredRuns: [{ id: "module_native_init_root", testTdd: files[rootTests], scenario: rootTests + ":TEST" }] },
+        { test: leaf + ":TEST", kind: "module", subjects: [leaf + ":identity"], testTdds: [file],
+          childTests: [], unitTargets: [implementation + ":TEST"],
+          requiredRuns: [{ id: "module_native_init_leaf", testTdd: file, scenario: leafTests + ":TEST" }] },
+      ]));
+      const batch = before.history?.batches.at(-1);
+      if (batch === undefined) throw new Error("Accepted implementation TDD batch missing");
+      expect(batch.validation.stage).toBe("tdd");
+      expect(batch.changes.decisions.map((entry) => [entry.id, entry.action]).sort())
+        .toEqual([...sources].sort().map((source) => [source, "add"]));
+      await apply("tdd", { kind: "tdd", file, parent: leaf + ":TEST" }, [], graph(), { batchId: batch.id, sources });
+      const after = await current();
+      expect(after.semantic).toEqual(before.semantic);
+      expect(after.history).toEqual(before.history);
+    } else {
+      expect(pending).toEqual([]);
     }
     expect(data(await readPendingLayerImpacts({ project, version }), "pending after finite source-bound reviews")).toEqual([]);
     expect((await current()).semantic.continuation?.origins ?? []).toEqual([]);

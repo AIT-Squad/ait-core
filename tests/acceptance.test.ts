@@ -19,7 +19,7 @@ import type * as Protocol from "../src/protocol/types.js";
 import type { Specs } from "../src/doc-model/schemas.js";
 import { initializeProject } from "../src/init/init-manager.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
-import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
+import { applyLayerDecision, confirmLayer, reviewLayer, type Discussion } from "../src/new-model/model-manager.js";
 import { confirmVersion, openVersion, readVersionSnapshot } from "../src/versioning/version-manager.js";
 import { mergeVersion } from "../src/versioning/merge-engine.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
@@ -178,10 +178,11 @@ function removeOwned(base: string): void {
   expect(outsideOriginalRoot(resolved)).toBe(true);
   fs.rmSync(resolved, { recursive: true, force: true });
 }
-async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
+async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>,
+  allocate: () => string = () => fs.mkdtempSync(path.join(os.tmpdir(), "ait-acceptance-test-"))): Promise<T> {
   if (fixtureInProgress || fixtureTimedOut) throw new Error("A previous timed-out fixture is still active; its environment must be preserved");
+  const base = allocate();
   fixtureInProgress = true;
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ait-acceptance-test-"));
   const home = path.join(base, "home"); const cwd = path.join(base, "project 空格 space");
   fs.mkdirSync(home); fs.mkdirSync(cwd);
   const docsRoot = path.join(cwd, "project-docs", "docs"), metaRoot = path.join(cwd, "project-docs", ".meta");
@@ -230,10 +231,11 @@ function fsdChunk(chunk: string, title: string, api = ""): string {
 function tddChunk(chunk: string, target: string, title: string): string {
   return `<!-- @id:${chunk} -->\n## ${title}\n\`\`\`yaml\ntarget_file: ${target}\n\`\`\`\n实际验证文件内容、独立进程、失败退出与来源变化，不复制其他模块结果。\n`;
 }
-async function apply(fixture: Fixture, layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], changes: Specs.ChangeSet,
-  includedSources: Specs.Chunk[] = []): Promise<void> {
+async function apply(fixture: Fixture, layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"],
+  change: Specs.ChangeSet | ((input: Discussion["input"]) => Specs.ChangeSet),
+  includedSources: Specs.Chunk[] = [], request: string = REQUEST): Promise<Discussion["input"]> {
   const selection = includedSources.length === 0 ? {} : { includeChunks: includedSources.map((chunk) => chunk.id) };
-  const discussion = data(await reviewLayer({ project: fixture.project, layer, request: REQUEST, scope, ...selection }), `${layer} discuss`);
+  const discussion = data(await reviewLayer({ project: fixture.project, layer, request, scope, ...selection }), `${layer} discuss`);
   for (const source of includedSources) {
     const item = discussion.input.items.find((entry) => entry.view === "current" && entry.state === "active" &&
       (entry.projection === "full" && entry.source.chunk === source.id || entry.projection === "document" && entry.coveredChunks.some((covered) => covered.chunk === source.id)));
@@ -243,8 +245,10 @@ async function apply(fixture: Fixture, layer: Protocol.Layer, scope: Parameters<
       expect(item.coveredChunks).toContainEqual(source.source); expect(item.content).toContain(source.content);
     } else { expect(item.source).toEqual(source.source); expect(item.content).toBe(source.content); }
   }
-  data(await applyLayerDecision({ project: fixture.project, layer, request: REQUEST, contextToken: discussion.contextToken,
+  const changes = typeof change === "function" ? change(discussion.input) : change;
+  data(await applyLayerDecision({ project: fixture.project, layer, request, contextToken: discussion.contextToken,
     changes, ...selection }), `${layer} apply`);
+  return discussion.input;
 }
 async function initialize(sandbox: Sandbox): Promise<Specs.MutationSnapshot> {
   const initialized = data(await initializeProject({ cwd: sandbox.project.cwd,
@@ -327,6 +331,10 @@ assert.equal(await api('input'), 'ok');
 await assert.rejects(api(42), { code: 'USAGE_ERROR' });
 await assert.rejects(api('state-boundary'), { code: 'PHASE_NOT_OPEN' });
 await assert.rejects(api('io-failure'), { code: 'READ_FAILED' });
+if (runId === 'unit_engine' && path.basename(__filename) === 'leaf.test.cjs') {
+  assert.equal(await layer2('input'), 'ok');
+  await assert.rejects(layer2(42), { code: 'USAGE_ERROR' });
+}
 if (runId === 'root_system_contract') assert.throws(() => sum('2', 3), TypeError);
 else if (runId === 'root_dogfood') assert.deepEqual([sum(1, 2), sum(3, 4)], [3, 7]);
 else if (runId === 'module_parent') assert.equal(sum(sum(1, 2), 4), 7);
@@ -408,11 +416,12 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
     { test: leaf.test, kind: "module", subjects: [leaf.responsibility], testTdds: [leaf.testFile], childTests: [], unitTargets: [IMPL_TEST], requiredRuns: leaf.runs.map((run) => ({ id: run, testTdd: leaf.testFile, scenario: `${leaf.testRoot}:TEST` })) });
   await apply(fixture, "tdd", { kind: "tdd", file: IMPL_FILE, parent: leaf.responsibility }, { graph: implementationGraph, decisions: [
     add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "完整实现文件设计"), null), add(IMPL_TEST, IMPL_FILE, tddChunk(IMPL_TEST, IMPL_ARTIFACT, "TEST 文件单元标准"), IMPL_ROOT)] });
+  // All following decisions consume the same untouched test bodies.
+  const testDesign = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: VERSION } }), "current test designs");
   // A prior birth cannot discharge the later influence from coverage changes.
   for (const current of modules) {
-    const snapshot = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: VERSION } }), "current test design");
     await apply(fixture, "tdd", { kind: "tdd", file: current.testFile, parent: current.test }, { graph: graph(), decisions: [] },
-      snapshot.semantic.chunks.filter((chunk) => chunk.file === current.testFile));
+      testDesign.semantic.chunks.filter((chunk) => chunk.file === current.testFile));
   }
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm actual TDD").phase).toBe("tdd-confirm");
   for (const [file, target, content] of [[IMPL_FILE, IMPL_ARTIFACT, IMPLEMENTATION], ...modules.map((current) => [current.testFile, current.artifact, TEST_PROGRAM])]) {
@@ -425,8 +434,54 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
   expect(data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: VERSION } }), "actual generation records").check.passed).toBe(true);
   return fixture;
 }
+function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, depth: 1 | 3) {
+  const parent = os.tmpdir();
+  let base: string | undefined;
+  let origin: { directory: string; fixture: Fixture; seed: Seed } | undefined;
+
+  afterAll(() => {
+    if (origin !== undefined) removeOwned(origin.directory);
+  });
+
+  return async <T>(work: (fixture: Fixture, seed: Seed) => Promise<T>): Promise<T> => withSandbox(async (sandbox) => {
+    if (origin === undefined) {
+      const fixture = await makeFixture(sandbox, depth);
+      const seed = await prepare(fixture);
+      const directory = fs.mkdtempSync(path.join(parent, "ait-acceptance-test-template-"));
+      // Retain both Git repositories and every original source byte in an unused copy.
+      origin = { directory, fixture, seed };
+      try {
+        fs.cpSync(sandbox.base, directory, { recursive: true, verbatimSymlinks: true });
+      } catch (error) {
+        removeOwned(directory);
+        origin = undefined;
+        throw error;
+      }
+    } else {
+      // Restore to the original absolute path. Project identity and command cwd are path-bound.
+      fs.cpSync(origin.directory, sandbox.base, { recursive: true, verbatimSymlinks: true });
+      expect(sandbox.project).toEqual(origin.fixture.project);
+    }
+    return work(structuredClone(origin.fixture), structuredClone(origin.seed));
+  }, () => {
+    // Successful cases remove this directory. A failed case keeps its original
+    // location and bytes for diagnostics, so the next case makes a new fixture.
+    if (base === undefined || fs.existsSync(base)) {
+      if (origin !== undefined) removeOwned(origin.directory);
+      origin = undefined;
+      base = fs.mkdtempSync(path.join(parent, "ait-acceptance-test-"));
+    } else {
+      fs.mkdirSync(base);
+    }
+    return base;
+  });
+}
+
+const rootFixture = fixtureTemplate(async () => undefined, 1);
+const layeredFixture = fixtureTemplate(async () => undefined, 3);
+
 async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1): Promise<T> {
-  return withSandbox(async (sandbox) => work(await makeFixture(sandbox, depth)));
+  return (depth === 1 ? rootFixture : layeredFixture)(work);
 }
 function events(fixture: Pick<Fixture, "project">): Event[] {
   const file = path.join(fixture.project.cwd, "run-events.jsonl");
@@ -554,63 +609,137 @@ async function assertPublicConfirmation(fixture: Fixture, plan: Acceptance.Plan,
 }
 
 type ContinuityChange = "unchanged" | "source" | "coverage";
-async function retainDocument(fixture: Fixture, version: string, layer: Protocol.Layer,
-  scope: Parameters<typeof reviewLayer>[0]["scope"], file: string, change: ContinuityChange = "unchanged", includeImplementation = false): Promise<void> {
-  const snapshot = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }), "read next-round document sources");
-  const document = snapshot.semantic.documents.find((entry) => entry.file === file);
-  if (document === undefined) throw new Error(`Missing actual inherited document ${file}`);
-  const delta = graph();
-  const decisions: Specs.Decision[] = [];
-  if (change === "source") {
-    const range = document.chunks.find((entry) => entry.id === IMPL_ROOT)!;
-    const chunk = snapshot.semantic.chunks.find((entry) => entry.id === IMPL_ROOT)!;
-    decisions.push({ id: IMPL_ROOT, action: "modify", before: { file, documentSha256: document.sha256, range },
-      content: chunk.content + "\nsum 将两个参数组成数组并逐项核对 number 类型，再按既有约定相加或拒绝；返回值与错误保持兼容。\n",
-      reason: "实际变更相关文件设计，保留其余设计与制品。" });
-  }
-  if (change === "coverage") {
-    const leaf = fixture.modules.at(-1)!;
-    // This existing responsibility is the implementation's actual details
-    // source. An internal TDD chunk would not be a legal unit-test subject.
-    delta.testCoverage.set.push({ test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT, leaf.responsibility], testTdds: [leaf.testFile],
-      childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_engine", testTdd: leaf.testFile, scenario: null }] });
-  }
-  await apply(fixture, layer, scope, { graph: delta, decisions },
-    includeImplementation ? snapshot.semantic.chunks.filter((chunk) => chunk.file === IMPL_FILE) : []);
+const CONTINUITY_DESIGN = {
+  source: {
+    request: "维护者要求求和结果为负零时统一返回正零，使区分正负零的调用方获得稳定结果。",
+    criterion: "WHEN 两个求和操作数均为负零 THEN 入口 SHALL 返回正零，使用 Object.is 验证。",
+    design: "求和入口在既有数值校验后相加，将负零结果规范为正零。",
+  },
+  coverage: {
+    request: "维护者要求对叶模块的文本入口新增独立的文件级验收。",
+    criterion: "WHEN 单独执行文件单元场景 THEN 场景 SHALL 直接验证叶模块文本入口接受文本并拒绝非文本。",
+    design: "由单独运行的文件单元场景验证叶模块文本入口的合法文本结果与非文本拒绝。",
+  },
+} as const;
+
+async function continuitySnapshot(fixture: Fixture, version: string): Promise<Specs.Snapshot> {
+  return data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }),
+    "read current continuity sources").semantic;
 }
+
+function appendContinuityDesign(snapshot: Specs.Snapshot, id: string, text: string, reason: string): Specs.Decision {
+  const chunk = snapshot.chunks.find((entry) => entry.id === id);
+  const document = snapshot.documents.find((entry) => entry.file === chunk?.file);
+  const range = document?.chunks.find((entry) => entry.id === id);
+  if (chunk === undefined || document === undefined || range === undefined) throw new Error("Missing current design for " + id);
+  return { id, action: "modify", before: { file: chunk.file, documentSha256: document.sha256, range },
+    content: chunk.content + "\n" + text + "\n", reason };
+}
+
+function assertContinuitySource(discussion: Discussion["input"], target: string, edge: Specs.Edge, acceptedText: string): void {
+  expect(discussion.targetStates?.find(({ id }) => id === target)).toMatchObject({ state: "ready", blocked_by: [] });
+  const upstream = discussion.upstreamChanges.find(({ source, targetChunks }) => source === edge.src && targetChunks.includes(target));
+  expect(upstream?.afterRelations).toContainEqual(edge);
+  expect(upstream?.after?.content).toContain(acceptedText);
+  expect(upstream?.before?.content).not.toContain(acceptedText);
+}
+
 async function advanceContinuityVersion(fixture: Fixture, version: string, change: ContinuityChange = "unchanged"): Promise<void> {
   const opened = data(await openVersion({ project: fixture.project, version }), "open real next baseline round");
   expect(opened).toMatchObject({ version, phase: "empty", basedOn: version === NEXT_VERSION ? VERSION : NEXT_VERSION });
-  const prdRoot = "[PRD]-acceptance_fixture", prdFile = `prd/${prdRoot}.md`;
-  await retainDocument(fixture, version, "prd", { kind: "prd", file: prdFile }, prdFile);
-  expect(data(await confirmLayer({ project: fixture.project, layer: "prd" }), "confirm retained next-round PRD").phase).toBe("prd-confirm");
-  const retainFsd = async (includeImplementation = false): Promise<void> => {
-    for (let index = 0; index < fixture.modules.length; index += 1) {
-      const current = fixture.modules[index]!, parent = fixture.modules[index - 1];
-      await retainDocument(fixture, version, "fsd", parent === undefined ? { kind: "fsd", file: current.file, parent: prdRoot }
-        : { kind: "decompose", file: current.file, parent: parent.responsibility, childRoot: current.root }, current.file, "unchanged", includeImplementation);
+  const prdRoot = "[PRD]-acceptance_fixture", requirement = prdRoot + ":layered_runs", prdFile = "prd/" + prdRoot + ".md";
+  const revision = change === "unchanged" ? undefined : CONTINUITY_DESIGN[change];
+  const request = revision?.request ?? REQUEST;
+  const retained = { graph: graph(), decisions: [] };
+  const prdChange = revision === undefined ? retained : { graph: graph(), decisions: [appendContinuityDesign(
+    await continuitySnapshot(fixture, version), requirement, "2. " + revision.criterion, revision.request)] };
+  await apply(fixture, "prd", { kind: "prd", file: prdFile }, prdChange, [], request);
+  expect(data(await confirmLayer({ project: fixture.project, layer: "prd" }), "confirm next-round PRD").phase).toBe("prd-confirm");
+
+  for (let index = 0; index < fixture.modules.length; index += 1) {
+    const current = fixture.modules[index]!, parent = fixture.modules[index - 1];
+    const scope: Parameters<typeof reviewLayer>[0]["scope"] = parent === undefined ? { kind: "fsd", file: current.file, parent: prdRoot }
+      : { kind: "decompose", file: current.file, parent: parent.responsibility, childRoot: current.root };
+    if (revision === undefined) {
+      await apply(fixture, "fsd", scope, retained, [], request);
+      continue;
     }
-    const fsd = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }), "next-round unchanged FSD");
-    const reviews = data(await readInterfaceReviewRecords({ project: fixture.project, version }), "next-round real review records");
-    const context = data(buildInterfaceReviewContext({ snapshot: fsd.semantic, existing: reviews.records }), "next-round interface sources");
-    expect(data(await confirmLayer({ project: fixture.project, layer: "fsd", review: reviewSubmission(context) }), "confirm retained next-round FSD").phase).toBe("fsd-confirm");
-  };
-  await retainFsd();
+    const edge: Specs.Edge = parent === undefined ? { src: requirement, dst: current.responsibility, rel: "derives" }
+      : { src: parent.responsibility, dst: current.root, rel: "decomposes" };
+    const snapshot = await continuitySnapshot(fixture, version);
+    const decision = appendContinuityDesign(snapshot, current.responsibility, "### 本轮责任约束\n" + revision.design, revision.request);
+    const discussion = await apply(fixture, "fsd", scope, (discussion) => {
+      assertContinuitySource(discussion, current.responsibility, edge, parent === undefined ? revision.criterion : revision.design);
+      return { graph: graph(), decisions: [decision] };
+    }, [], request);
+    if (discussion.targetStates?.some(({ id, state }) => id !== current.responsibility && state === "ready")) {
+      await apply(fixture, "fsd", scope, retained, [], request);
+    }
+  }
+  const fsd = await continuitySnapshot(fixture, version);
+  const reviews = data(await readInterfaceReviewRecords({ project: fixture.project, version }), "next-round real review records");
+  const context = data(buildInterfaceReviewContext({ snapshot: fsd, existing: reviews.records }), "next-round interface sources");
+  expect(data(await confirmLayer({ project: fixture.project, layer: "fsd", review: reviewSubmission(context) }), "confirm next-round FSD").phase).toBe("fsd-confirm");
+
   const beforeDesign = change === "unchanged" ? null : data(Acceptance.planAcceptance(await planInput(fixture, {}, version)), "observe unchanged bytes before the design decision");
   const testBytes = change === "unchanged" ? [] : fixture.modules.map((current) => ({ current, bytes: fs.readFileSync(path.join(fixture.project.cwd, current.artifact)) }));
   const leaf = fixture.modules.at(-1)!;
-  await retainDocument(fixture, version, "tdd", { kind: "tdd", file: IMPL_FILE, parent: leaf.responsibility }, IMPL_FILE, change);
-  if (change === "coverage") {
-    // The changed unit coverage affects each locked FSD TEST. Reopen the
-    // fixture's actual FSD layer and settle those decisions before TDD again.
-    expect(data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen fixture FSD for actual coverage influence").phase).toBe("fsd-creating");
-    await retainFsd(true);
-    await retainDocument(fixture, version, "tdd", { kind: "tdd", file: IMPL_FILE, parent: leaf.responsibility }, IMPL_FILE);
+  const implScope = { kind: "tdd", file: IMPL_FILE, parent: leaf.responsibility } as const;
+  const changedSource = change === "source" ? IMPL_ROOT : change === "coverage" ? IMPL_TEST : undefined;
+  if (revision === undefined || changedSource === undefined) {
+    await apply(fixture, "tdd", implScope, retained, [], request);
+  } else {
+    const snapshot = await continuitySnapshot(fixture, version);
+    const delta = graph();
+    const decisions: Specs.Decision[] = [];
+    if (change === "source") {
+      decisions.push(appendContinuityDesign(snapshot, IMPL_ROOT,
+        "sum 保留参数类型检查。相加后使用 Object.is 判断负零并返回正零，其余结果原样返回。", revision.request));
+    } else {
+      const coverage = snapshot.testCoverage.find(({ test }) => test === IMPL_TEST);
+      if (coverage === undefined) throw new Error("Missing current implementation unit coverage");
+      expect(coverage.subjects).toEqual([IMPL_ROOT]);
+      delta.testCoverage.set.push({ ...coverage, subjects: [...coverage.subjects, leaf.responsibility] });
+    }
+    const discussion = await apply(fixture, "tdd", implScope, (discussion) => {
+      assertContinuitySource(discussion, changedSource, { src: leaf.responsibility, dst: IMPL_ROOT, rel: "details" }, revision.design);
+      return { graph: delta, decisions };
+    }, [], request);
+    if (discussion.targetStates?.some(({ id, state }) => id !== changedSource && state === "ready")) {
+      await apply(fixture, "tdd", implScope, retained, [], request);
+    }
   }
-  // Accept each testing file after the actual implementation/coverage decision,
-  // so its public lifecycle analysis discharges that decision's real influence.
-  for (const current of fixture.modules) await retainDocument(fixture, version, "tdd",
-    { kind: "tdd", file: current.testFile, parent: current.test }, current.testFile, "unchanged", change !== "unchanged");
+
+  const implementationSources = revision === undefined ? [] : (await continuitySnapshot(fixture, version)).chunks
+    .filter(({ file }) => file === IMPL_FILE);
+  for (const current of [...fixture.modules].reverse()) {
+    const background = current === leaf ? [] : implementationSources;
+    await apply(fixture, "tdd", { kind: "tdd", file: current.testFile, parent: current.test }, (discussion) => {
+      const covered = discussion.upstreamChanges.filter(({ confirmationId, source }) =>
+        confirmationId === null && (source === IMPL_ROOT || source === IMPL_TEST));
+      if (changedSource === undefined || current !== leaf) {
+        expect(covered).toEqual([]);
+      } else {
+        expect(discussion.targetStates?.find(({ id }) => id === current.testRoot)).toMatchObject({ state: "ready", blocked_by: [] });
+        expect(covered).toHaveLength(1);
+        const source = covered[0]!;
+        expect(source.source).toBe(changedSource);
+        expect(source.targetChunks).toEqual([current.testRoot]);
+        expect(source.batchIds).toContain(source.batchId);
+        expect(source.beforeRevision).not.toBe(source.afterRevision);
+        expect(source.before?.source).toMatchObject({ chunk: changedSource, file: IMPL_FILE });
+        expect(source.after?.source).toMatchObject({ chunk: changedSource, file: IMPL_FILE });
+        if (change === "source") {
+          expect(source.after?.source.sha256).not.toBe(source.before?.source.sha256);
+          expect(source.after?.content).toContain("使用 Object.is 判断负零");
+        } else {
+          expect(source.after?.source.sha256).toBe(source.before?.source.sha256);
+          expect(source.after?.content).toBe(source.before?.content);
+        }
+      }
+      return retained;
+    }, background, request);
+  }
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm actual next-round TDD").phase).toBe("tdd-confirm");
   if (change !== "unchanged") {
     // Compare the real design/coverage change before writing any new artifact.
@@ -633,9 +762,18 @@ async function advanceContinuityVersion(fixture: Fixture, version: string, chang
     expect(afterDesign.issues.some((issue) => issue.code === "GENERATION_INVALID")).toBe(true);
     const prepared = data(await prepareGeneration({ project: fixture.project, version, tdd: IMPL_FILE }), "deliver changed implementation design");
     if (prepared.mode !== "prepare") throw new Error("Changed design did not produce a real generation delivery");
-    expect(REVISED_IMPLEMENTATION).not.toBe(IMPLEMENTATION);
-    fs.writeFileSync(path.join(fixture.project.cwd, IMPL_ARTIFACT), REVISED_IMPLEMENTATION);
+    const implementation = change === "source" ? IMPLEMENTATION.replace("return a + b;",
+      "const result = a + b; return Object.is(result, -0) ? 0 : result;") : REVISED_IMPLEMENTATION;
+    expect(implementation).not.toBe(IMPLEMENTATION);
+    const artifact = path.join(fixture.project.cwd, IMPL_ARTIFACT);
+    fs.writeFileSync(artifact, implementation);
     data(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token, changedFiles: [IMPL_ARTIFACT] }), "bind actual artifact to changed design");
+    if (change === "source") {
+      const requireArtifact = createRequire(import.meta.url);
+      const { sum } = requireArtifact(artifact) as { sum(a: number, b: number): number };
+      delete requireArtifact.cache[artifact];
+      expect(sum(-0, -0)).toBe(0);
+    }
     const generation = data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: version } }), "verify real changed-round generation and reviewed test reuse");
     expect(generation.check.passed, JSON.stringify(generation.check.issues)).toBe(true);
     for (const { current, bytes } of testBytes) {
@@ -648,20 +786,20 @@ async function advanceContinuityVersion(fixture: Fixture, version: string, chang
   }
 }
 async function mergeAcceptedVersion(fixture: Fixture, plan: Acceptance.Plan,
-  previous: Acceptance.Evidence[] = []): Promise<VersionOwner.FinalConfirmation> {
+  previous: Acceptance.Evidence[] = []) {
   const before = events(fixture);
   const confirmation = data(await confirmVersion({ project: fixture.project, version: plan.version, accepted: true }), "confirm complete current TEST plan");
   assertRealEvidence(confirmation.acceptance, plan);
   assertNewResults(confirmation.acceptance, previous);
   assertRunEvents(fixture, plan, before, undefined, "parallel");
-  await assertRecordedRuns(fixture, plan, confirmation.acceptance, "version.confirm");
+  const records = await assertRecordedRuns(fixture, plan, confirmation.acceptance, "version.confirm");
   const completed = events(fixture);
   const saved = data(await VersionOwner.readFinalConfirmation({ project: fixture.project, version: plan.version }), "read saved continuity confirmation");
   expect(saved?.result.acceptance).toEqual(confirmation.acceptance);
   expect(data(await mergeVersion({ project: fixture.project, version: plan.version, accepted: true,
     confirmationToken: confirmation.confirmationToken }), "merge current confirmed version").merged).toBe(true);
   expect(events(fixture)).toEqual(completed);
-  return confirmation;
+  return { confirmation, records };
 }
 interface ReferencePointer { version: string; recordId: string; payloadHash: string; }
 interface ReferencePayload { schema: "acceptance-reference/1"; source: ReferencePointer; original: ReferencePointer;
@@ -1656,10 +1794,6 @@ describe("module_acceptance_acceptance_tests", () => {
 describe("module_acceptance_acceptance_tests | historical ordinary results", () => {
   it("retries a failed confirmation and reads the merged result without starting TESTs", { timeout: 600_000 }, async () => {
     await withFixture(async (fixture) => {
-      for (const root of [fixture.project.cwd, path.dirname(fixture.project.docsRoot)]) {
-        git(root, ["config", "--local", "user.name", "historical-acceptance-fixture"]);
-        git(root, ["config", "--local", "user.email", "historical-acceptance@localhost"]);
-      }
       const { plan, publicPlan } = await configurePublic(fixture, true);
       const control = path.join(fixture.project.cwd, "fail-root_dogfood");
       fs.writeFileSync(control, "fail the first real historical run\n");
@@ -1720,11 +1854,16 @@ describe("module_acceptance_acceptance_tests | historical ordinary results", () 
 });
 
 describe("module_acceptance_acceptance_tests | merged baseline continuity", () => {
+  // Every continuation starts with the same real merged history. Only its new
+  // version, configuration, child processes and resulting evidence belong to the case.
+  const withMergedBaseline = fixtureTemplate(async (fixture) => {
+    const { plan } = await configurePublic(fixture);
+    return { plan, ...await mergeAcceptedVersion(fixture, plan) };
+  }, 3);
+
   it("fully confirms two real versions with unchanged artifacts and reads both merged outcomes", { timeout: 600_000 }, async () => {
-    await withFixture(async (fixture) => {
-      const { plan: baselinePlan } = await configurePublic(fixture);
-      const firstConfirmation = await mergeAcceptedVersion(fixture, baselinePlan);
-      const firstLedger = data(await Registry.readRecords({ project: fixture.project, version: VERSION, kind: "acceptance" }), "original executed results");
+    await withMergedBaseline(async (fixture, { plan: baselinePlan, confirmation: firstConfirmation, records }) => {
+      const firstLedger = records.ledger;
       const firstArtifacts = baselinePlan.sources.artifacts;
       const counter = events(fixture);
       await advanceContinuityVersion(fixture, NEXT_VERSION);
@@ -1734,7 +1873,7 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
       const beforeConfirm = data(await Acceptance.readAcceptanceView({ project: fixture.project, version: NEXT_VERSION }), "unexecuted current view");
       expect(beforeConfirm.check.passed).toBe(false); expect(beforeConfirm.evidence).toEqual([]);
       expect(events(fixture)).toEqual(counter);
-      const secondConfirmation = await mergeAcceptedVersion(fixture, next.plan, firstConfirmation.acceptance.evidence);
+      const { confirmation: secondConfirmation } = await mergeAcceptedVersion(fixture, next.plan, firstConfirmation.acceptance.evidence);
       const completed = events(fixture), before = tree(fixture.base);
       expect(completed).toHaveLength(counter.length + next.plan.runs.length);
       for (const [version, expected] of [[VERSION, firstConfirmation], [NEXT_VERSION, secondConfirmation]] as const) {
@@ -1744,7 +1883,7 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
       }
       expect(data(await Registry.readRecords({ project: fixture.project, version: VERSION, kind: "acceptance" }), "original structured history remains unchanged")).toEqual(firstLedger);
       expect(tree(fixture.base)).toEqual(before); expect(events(fixture)).toEqual(completed);
-    }, 3);
+    });
   });
 
   it.each([
@@ -1753,10 +1892,7 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
     { kind: "source", changed: ["unit_engine", "module_leaf", "module_parent", "root_dogfood", "root_system_contract"] },
     { kind: "coverage", changed: ["unit_engine", "module_leaf", "module_parent", "root_dogfood", "root_system_contract"] },
   ] as const)("executes every required run after a real $kind change while binding the affected sources", { timeout: 600_000 }, async ({ kind, changed }) => {
-    await withFixture(async (fixture) => {
-      const { plan: baselinePlan } = await configurePublic(fixture);
-      const original = (await mergeAcceptedVersion(fixture, baselinePlan)).acceptance;
-      const before = await assertRecordedRuns(fixture, baselinePlan, original, "version.confirm");
+    await withMergedBaseline(async (fixture, { plan: baselinePlan, confirmation: original, records: before }) => {
       const counter = events(fixture);
       await advanceContinuityVersion(fixture, NEXT_VERSION, kind === "source" || kind === "coverage" ? kind : "unchanged");
       if (kind === "artifact") {
@@ -1768,7 +1904,7 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
       const { plan } = await configurePublic(fixture, false, NEXT_VERSION, false, kind === "command" ? { unit_engine: ' "--changed-real-command"' } : {});
       const changedArtifacts = plan.sources.artifacts.filter((entry) => baselinePlan.sources.artifacts.find((old) => old.path === entry.path)?.sha256 !== entry.sha256);
       expect(changedArtifacts.map((entry) => entry.path)).toEqual(kind === "command" ? [] : [IMPL_ARTIFACT]);
-      const confirmation = await mergeAcceptedVersion(fixture, plan, original.evidence);
+      const { confirmation, records: after } = await mergeAcceptedVersion(fixture, plan, original.acceptance.evidence);
       const outcome = confirmation.acceptance;
       const observed = events(fixture).slice(counter.length).map((entry) => entry.runId);
       expect([...observed].sort()).toEqual(plan.runs.map(({ id }) => id).sort());
@@ -1783,20 +1919,22 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
         expect(Date.parse(recordedByRun.get(dependent)!.startedAt!), dependent)
           .toBeGreaterThanOrEqual(Date.parse(recordedByRun.get(prerequisite)!.finishedAt!));
       }
-      const after = await assertRecordedRuns(fixture, plan, outcome, "version.confirm");
       const changedMaterials = [...after.payloads].filter(([runId, payload]) => payload.materialFingerprint !== before.payloads.get(runId)!.materialFingerprint)
         .map(([runId]) => runId).sort();
-      expect(changedMaterials).toEqual([...changed].sort());
+      // Parent and leaf file quality runs also see their changed upper module contracts.
+      const upstream = kind === "source" || kind === "coverage" ? ["quality_parent", "quality_leaf"] : [];
+      expect(changedMaterials).toEqual([...changed, ...upstream].sort());
       expect(after.ledger.records).toHaveLength(plan.runs.length);
       const view = data(await Acceptance.readAcceptanceView({ project: fixture.project, version: NEXT_VERSION, mode: "historical" }), "second merged version has its own executions");
       expect(view.check.passed).toBe(true); expect(evidenceByRun(view.evidence)).toEqual(evidenceByRun(outcome.evidence));
-    }, 3);
+    });
   });
 
   it("ignores a descriptive default label for explicit identical commands and still runs an explicit acceptance request", { timeout: 600_000 }, async () => {
     await withFixture(async (fixture) => {
       const { plan: baselinePlan } = await configurePublic(fixture);
-      const original = (await mergeAcceptedVersion(fixture, baselinePlan)).acceptance;
+      const { confirmation } = await mergeAcceptedVersion(fixture, baselinePlan);
+      const original = confirmation.acceptance;
       await advanceContinuityVersion(fixture, NEXT_VERSION);
       const { plan, publicPlan } = await configurePublic(fixture, false, NEXT_VERSION);
       const changed = data(await Acceptance.configureAcceptance({ project: fixture.project, command: "new human-readable default label", plan, publicPlan }), "save a label with all actual run commands explicit");
@@ -1817,7 +1955,8 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
   it("keeps current failed, not-run and invalidated results authoritative over merged baseline passes", { timeout: 600_000 }, async () => {
     await withFixture(async (fixture) => {
       const { plan: baselinePlan } = await configurePublic(fixture, false, VERSION, true);
-      const original = (await mergeAcceptedVersion(fixture, baselinePlan)).acceptance;
+      const { confirmation: baseline } = await mergeAcceptedVersion(fixture, baselinePlan);
+      const original = baseline.acceptance;
       await advanceContinuityVersion(fixture, NEXT_VERSION);
       const { plan } = await configurePublic(fixture, false, NEXT_VERSION, true);
       const beforeFirst = events(fixture);
@@ -1864,7 +2003,7 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
         expect(stale.currentPlan!.reusableEvidenceIds).not.toContain(original.evidence.find((entry) => entry.runId === runId)!.id);
       }
       const beforeRerun = events(fixture);
-      const confirmation = await mergeAcceptedVersion(fixture, plan, repaired.evidence);
+      const { confirmation } = await mergeAcceptedVersion(fixture, plan, repaired.evidence);
       expect(events(fixture)).toHaveLength(beforeRerun.length + plan.runs.length);
       assertRealEvidence(confirmation.acceptance, plan);
     }, 3);
@@ -1873,16 +2012,13 @@ describe("module_acceptance_acceptance_tests | merged baseline continuity", () =
   it("reads migrated historical executions and compact references in a copy without logs, and rejects damaged origins", { timeout: 600_000 }, async () => {
     await withFixture(async (fixture) => {
       const { plan: baselinePlan } = await configurePublic(fixture);
-      const first = (await mergeAcceptedVersion(fixture, baselinePlan)).acceptance;
-      const baseline = await assertRecordedRuns(fixture, baselinePlan, first, "version.confirm");
+      const { confirmation: first, records: baseline } = await mergeAcceptedVersion(fixture, baselinePlan);
       await advanceContinuityVersion(fixture, NEXT_VERSION);
       const { plan } = await configurePublic(fixture, false, NEXT_VERSION);
-      const second = (await mergeAcceptedVersion(fixture, plan, first.evidence)).acceptance;
-      const following = await assertRecordedRuns(fixture, plan, second, "version.confirm");
+      const { confirmation: second, records: following } = await mergeAcceptedVersion(fixture, plan, first.acceptance.evidence);
       await advanceContinuityVersion(fixture, THIRD_VERSION);
       const thirdPlan = (await configurePublic(fixture, false, THIRD_VERSION)).plan;
-      const third = (await mergeAcceptedVersion(fixture, thirdPlan, [...first.evidence, ...second.evidence])).acceptance;
-      const latest = await assertRecordedRuns(fixture, thirdPlan, third, "version.confirm");
+      const { records: latest } = await mergeAcceptedVersion(fixture, thirdPlan, [...first.acceptance.evidence, ...second.acceptance.evidence]);
       const cwd = path.join(fixture.base, "copied historical project");
       fs.cpSync(fixture.project.cwd, cwd, { recursive: true, filter: (file) => ![".git", "run-events.jsonl"].includes(path.basename(file)) });
       const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };

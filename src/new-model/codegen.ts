@@ -17,10 +17,13 @@ import * as path from "node:path";
 import { TextDecoder } from "node:util";
 import { parse as parseYaml } from "yaml";
 import {
+  createSourceResolver,
   materializeSources,
   resolveSources,
+  verifySelectedGenerationSources,
   type Bundle as SourcesBundle,
   type Item as SourcesItem,
+  type SourcesRequest,
 } from "../context/sources.js";
 import {
   ChunkParseError,
@@ -180,6 +183,7 @@ interface DiscussionInput {
   includeChunks?: Protocol.ChunkId[];
   artifactSources?: ArtifactSource[];
   testArtifact?: ArtifactText;
+  discussionTargets?: readonly Protocol.ChunkId[];
 }
 
 /** Complete sources shared only within one synchronous discussion command. */
@@ -201,6 +205,24 @@ export interface GenerationContext {
   complete: true;
   retirementSource?: Specs.SelectedRetirementSource;
 }
+
+export interface TextRef {
+  /** Zero-based index in this carrier's texts array. */
+  text_index: number;
+  /** Half-open UTF-8 byte range within the referenced text. */
+  start_byte: number;
+  end_byte: number;
+}
+
+export interface GenerationContentReferences {
+  mode: "generation-content-references";
+  texts: string[];
+  content_refs: TextRef[];
+}
+
+export type ReferencedGenerationContext = Omit<GenerationContext, "content"> & {
+  content: GenerationContentReferences;
+};
 
 export interface Impact {
   before: Protocol.Sha256;
@@ -709,17 +731,21 @@ function prepareDiscussionDecisionSources(
   bundle: SourcesBundle,
   includeChunks: readonly Protocol.ChunkId[],
   origin: DiscussionOrigin | null,
+  discussionTargets?: readonly Protocol.ChunkId[],
 ): DiscussionDecisionSources {
+  const selected = discussionTargets === undefined ? undefined : new Set(discussionTargets);
   const currentIds = new Set<Protocol.ChunkId>();
   const activeContent = new Map<Protocol.ChunkId, string>();
   for (const chunk of current.chunks) {
     currentIds.add(chunk.id);
-    if (chunk.file === file) activeContent.set(chunk.id, chunk.content);
+    if (chunk.file === file && (selected === undefined || selected.has(chunk.id))) {
+      activeContent.set(chunk.id, chunk.content);
+    }
   }
   const activeIds = new Set(activeContent.keys());
-  const historicalIds = origin === null
-    ? historicalDecisionIds(current, bundle, includeChunks)
-    : new Set(origin.slice.chunks.filter((chunk) => chunk.file === origin.origin.file).map((chunk) => chunk.id));
+  const historicalIds = origin !== null
+    ? new Set(origin.slice.chunks.filter((chunk) => chunk.file === origin.origin.file).map((chunk) => chunk.id))
+    : selected === undefined ? historicalDecisionIds(current, bundle, includeChunks) : [];
   return {
     currentIds,
     activeContent,
@@ -949,14 +975,22 @@ function prepareDiscussion(
   }
   const artifactSources = parseArtifactSources(input.artifactSources, input.scope, input.current);
   if (!artifactSources.ok) return artifactSources;
-  const sources = resolveSources({
-    current: input.current,
-    before: input.before,
+  const snapshots = { current: input.current, before: input.before };
+  const selection: Omit<SourcesRequest, "discussionTargets"> = {
     profile: input.scope.kind === "prd" ? "prd-discussion" : "design-discussion",
     target: input.scope.file,
     scope: input.scope,
     ...(input.includeChunks === undefined ? {} : { includeChunks: input.includeChunks }),
-  });
+  };
+  const discussionTargets = input.discussionTargets;
+  let sources: Protocol.Result<SourcesBundle>;
+  if (discussionTargets === undefined) {
+    sources = resolveSources({ ...snapshots, ...selection });
+  } else {
+    const resolver = createSourceResolver(snapshots);
+    if (!resolver.ok) return resolver;
+    sources = resolver.data.resolve({ ...selection, discussionTargets });
+  }
   if (!sources.ok) return sources;
   const origin = discussionOrigin(input.current, input.scope, sources.data);
   if (!origin.ok) return origin;
@@ -967,6 +1001,7 @@ function prepareDiscussion(
     sources.data,
     includeChunks,
     origin.data,
+    discussionTargets,
   );
   const validDecisions = validateDiscussionDecisions(decisions, input.scope, decisionSources);
   if (!validDecisions.ok) return validDecisions;
@@ -1111,17 +1146,19 @@ function validateArtifactText(
     : failure("SOURCE_INVALID", "artifact state must be loaded, absent, or unreadable");
 }
 
-/**
- * Assemble one complete in-memory generation context. No file IO, delivery token,
- * lifecycle transition, or model invocation occurs here.
- */
-export function buildGenerationContext(input: {
+interface GenerationContextInput {
   snapshot: Specs.Snapshot;
   tdd: Protocol.SpecFile;
   artifact: ArtifactText;
   artifactAction?: "write" | "delete";
   before?: Specs.Snapshot;
-}): Protocol.Result<GenerationContext> {
+  selectedSources?: SourcesBundle;
+}
+
+function selectGenerationSources(input: GenerationContextInput): Protocol.Result<{
+  sources: SourcesBundle;
+  target: Protocol.ProjectPath;
+}> {
   const action = input.artifactAction === undefined ? "write" : input.artifactAction;
   if (action !== "write" && action !== "delete") {
     return failure("USAGE_ERROR", "artifactAction must be write or delete");
@@ -1129,15 +1166,22 @@ export function buildGenerationContext(input: {
   if (action === "delete" && input.before === undefined) {
     return failure("SOURCE_MISSING", "Deleting an artifact requires its before snapshot");
   }
-  const sources = resolveSources({
+  const sourceInput = {
     current: input.snapshot,
     ...(input.before === undefined ? {} : { before: input.before }),
-    profile: "generation",
     target: input.tdd,
     artifactAction: action,
-  });
-  if (!sources.ok) return sources;
-  if (action !== "delete" && sources.data.retirementSource !== undefined) {
+  } as const;
+  let sources = input.selectedSources;
+  if (sources === undefined) {
+    const resolved = resolveSources({ ...sourceInput, profile: "generation" });
+    if (!resolved.ok) return resolved;
+    sources = resolved.data;
+  } else {
+    const verified = verifySelectedGenerationSources({ ...sourceInput, bundle: sources });
+    if (!verified.ok) return verified;
+  }
+  if (action !== "delete" && sources.retirementSource !== undefined) {
     return failure("SOURCE_INVALID", "Write generation context cannot carry a retirement source");
   }
   if (input.before !== undefined && !sameProject(input.before.project, input.snapshot.project)) {
@@ -1157,7 +1201,33 @@ export function buildGenerationContext(input: {
   if (action === "delete" && input.artifact.state === "absent") {
     return failure("SOURCE_MISSING", `Artifact target ${artifact.data.target} is already absent`);
   }
-  const materialized = materializeSources({ bundle: sources.data });
+  return success({ sources, target: artifact.data.target });
+}
+
+/** Preserve the target observation and raw text in both generation carriers. */
+function* artifactContentParts(artifact: ArtifactText): Iterable<string> {
+  const metadata = {
+    target_file: artifact.target,
+    state: artifact.state,
+    sha256: artifact.state === "loaded" ? artifact.sha256 : null,
+    bytes: artifact.state === "loaded" ? Buffer.byteLength(artifact.content, "utf8") : 0,
+  };
+  yield `\n\n## Current target artifact\n\n${JSON.stringify(metadata, null, 2)}\n`;
+  if (artifact.state === "loaded") {
+    yield "\n### Exact current target content\n\n";
+    yield artifact.content;
+  }
+}
+
+/**
+ * Assemble one complete in-memory generation context. No file IO, delivery token,
+ * lifecycle transition, or model invocation occurs here.
+ */
+export function buildGenerationContext(input: GenerationContextInput): Protocol.Result<GenerationContext> {
+  const selected = selectGenerationSources(input);
+  if (!selected.ok) return selected;
+  const { sources, target } = selected.data;
+  const materialized = materializeSources({ bundle: sources });
   if (!materialized.ok) return materialized;
   const actualBytes = Buffer.byteLength(materialized.data.content, "utf8");
   const actualSha256 = sha256Text(materialized.data.content);
@@ -1167,30 +1237,87 @@ export function buildGenerationContext(input: {
       "Materialized source content, UTF-8 byte count, and SHA-256 do not describe one value",
     );
   }
-  const artifactMetadata = {
-    target_file: artifact.data.target,
-    state: input.artifact.state,
-    sha256: input.artifact.state === "loaded" ? input.artifact.sha256 : null,
-    bytes: input.artifact.state === "loaded" ? Buffer.byteLength(input.artifact.content, "utf8") : 0,
-  };
-  // The delivered carrier is self-contained. Keep the validated target's raw
-  // text intact, including CRLF and a missing final newline, after its metadata.
-  const content = `${materialized.data.content}\n\n## Current target artifact\n\n${JSON.stringify(artifactMetadata, null, 2)}\n`
-    + (input.artifact.state === "loaded"
-      ? `\n### Exact current target content\n\n${input.artifact.content}`
-      : "");
+  const content = [materialized.data.content, ...artifactContentParts(input.artifact)].join("");
   return success({
     version: input.snapshot.version,
     revision: input.snapshot.revision,
     tdd: input.tdd,
-    target: artifact.data.target,
-    items: contextItems(sources.data, input.snapshot),
+    target,
+    items: contextItems(sources, input.snapshot),
     artifact: input.artifact,
     content,
     bytes: Buffer.byteLength(content, "utf8"),
     sha256: sha256Text(content),
     complete: true,
-    ...(sources.data.retirementSource === undefined ? {} : { retirementSource: structuredClone(sources.data.retirementSource) }),
+    ...(sources.retirementSource === undefined ? {} : { retirementSource: structuredClone(sources.retirementSource) }),
+  });
+}
+
+/** Format the selected generation sources in the order used by materializeSources. */
+function* sourceContentParts(bundle: SourcesBundle): Iterable<string> {
+  const { edges, fingerprint, pendingOrigins, retirementSource } = bundle;
+  yield "# AIT source bundle\n\n";
+  yield `${canonicalJson({ edges, fingerprint, pendingOrigins, retirementSource })}\n`;
+  for (const item of bundle.items) {
+    const metadata = {
+      view: item.view,
+      source: item.source,
+      projection: item.projection,
+      coveredChunks: item.coveredChunks,
+      origins: item.origins,
+      roles: item.roles,
+      continuation: item.continuation,
+      textBytes: Buffer.byteLength(item.text, "utf8"),
+      textSha256: sha256Text(item.text),
+    };
+    yield `\n## Source ${item.key}\n${canonicalJson(metadata)}\n\n`;
+    yield item.text;
+    yield `\n\n<!-- end-source:${item.key} -->\n`;
+  }
+}
+
+/** Produce the exact UTF-8 JSON used for delivery and its fingerprint. */
+export function encodeGenerationContentReferences(content: GenerationContentReferences): Buffer {
+  const { mode, texts, content_refs } = content;
+  return Buffer.from(JSON.stringify({ mode, texts, content_refs }), "utf8");
+}
+
+/** Assemble the complete generation text as ranges into unique UTF-8 texts. */
+export function buildGenerationContentReferences(input: GenerationContextInput): Protocol.Result<ReferencedGenerationContext> {
+  const selected = selectGenerationSources(input);
+  if (!selected.ok) return selected;
+  const { sources, target } = selected.data;
+  const texts: string[] = [];
+  const contentRefs: TextRef[] = [];
+  const byText = new Map<string, TextRef>();
+
+  const append = (parts: Iterable<string>): void => {
+    for (const text of parts) {
+      let reference = byText.get(text);
+      if (reference === undefined) {
+        reference = { text_index: texts.length, start_byte: 0, end_byte: Buffer.byteLength(text, "utf8") };
+        byText.set(text, reference);
+        texts.push(text);
+      }
+      contentRefs.push(reference);
+    }
+  };
+  append(sourceContentParts(sources));
+  append(artifactContentParts(input.artifact));
+  const content: GenerationContentReferences = { mode: "generation-content-references", texts, content_refs: contentRefs };
+  const encoded = encodeGenerationContentReferences(content);
+  return success({
+    version: input.snapshot.version,
+    revision: input.snapshot.revision,
+    tdd: input.tdd,
+    target,
+    items: contextItems(sources, input.snapshot),
+    artifact: input.artifact,
+    content,
+    bytes: encoded.length,
+    sha256: createHash("sha256").update(encoded).digest("hex"),
+    complete: true,
+    ...(sources.retirementSource === undefined ? {} : { retirementSource: structuredClone(sources.retirementSource) }),
   });
 }
 

@@ -48,7 +48,7 @@ import { commitWriteSet } from "../src/foundation/io.js";
 import type { WriteSet } from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
-import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer, type Applied } from "../src/new-model/model-manager.js";
+import { applyLayerDecision, confirmLayer, readPendingLayerImpacts, reopenLayer, reviewLayer, type Applied } from "../src/new-model/model-manager.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot, readVersionIdentity } from "../src/specgraph/snapshot.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
@@ -1134,42 +1134,59 @@ async function withReviewLifecycle<T>(
 
 async function mergeReviewBaseline(fixture: RegistryFixture): Promise<void> {
   const project = fixture.project;
-  await applyReviewLifecycle(project, "tdd", { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST }, reviewTddBirth(true));
+  const testScope = { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST } as const;
+  await applyReviewLifecycle(project, "tdd", testScope, reviewTddBirth(true));
   const implementationScope = { kind: "tdd", file: LIFECYCLE_IMPL_FILE, parent: CONSUMER } as const;
-  await applyReviewLifecycle(project, "tdd", implementationScope, reviewTddBirth(false));
-  const before = await reviewSemantic(project);
+  const created = await applyReviewLifecycle(project, "tdd", implementationScope, reviewTddBirth(false));
+  const implementationBirthSnapshot = expectOk(await readMutationSnapshot({ project, version: VERSION_REF }), "read accepted implementation birth");
+  const before = implementationBirthSnapshot.semantic;
+  const batch = implementationBirthSnapshot.history?.batches.at(-1);
+  if (batch === undefined) throw new Error("Implementation birth has no accepted batch");
+  const implementationDetails: Specs.Edge[] = [
+    { src: CONSUMER, dst: LIFECYCLE_IMPL, rel: "details" },
+    { src: EMPTY_INTERFACE, dst: `${LIFECYCLE_IMPL}:internal_only`, rel: "details" },
+    { src: PROVIDER, dst: `${LIFECYCLE_IMPL}:provider`, rel: "details" },
+  ];
+  const implementationChunks = [...implementationDetails.map(({ dst }) => dst), LIFECYCLE_IMPL_TEST].sort(compareText);
+  expect(created.revision).toBe(implementationBirthSnapshot.revision);
+  expect(batch.validation.stage).toBe("tdd");
+  expect(batch.changes.decisions.map(({ id, action }) => ({ id, action }))).toEqual(expect.arrayContaining(
+    implementationChunks.map((id) => ({ id, action: "add" })),
+  ));
+  expect(batch.changes.graph.add).toEqual(expect.arrayContaining(implementationDetails));
+  expect(before.edges).toEqual(expect.arrayContaining(implementationDetails));
 
-  // The first discussion binds the new TDD to CONSUMER. Its new details edges
-  // make the other two confirmed responsibilities available for this discussion.
-  const discussion = expectOk(await reviewLayer({
+  const implementationDiscussion = expectOk(await reviewLayer({
     project, layer: "tdd", scope: implementationScope, request: LIFECYCLE_REQUEST,
-  }), "discuss the implementation TDD's additional confirmed sources");
-  const additionalDetails = [
-    [EMPTY_INTERFACE, `${LIFECYCLE_IMPL}:internal_only`],
-    [PROVIDER, `${LIFECYCLE_IMPL}:provider`],
-  ] as const;
-  expect(discussion.input.upstreamChanges).toMatchObject(additionalDetails.map(([source, target]) => {
-    const chunk = before.chunks.find((entry) => entry.id === source)!;
-    return {
-      source,
-      confirmationId: expect.stringMatching(/^[a-f0-9]{64}$/),
-      after: { source: chunk.source, content: chunk.content },
-      targetChunks: [target],
-      relations: [{ src: source, dst: target, rel: "details" }],
-    };
-  }));
-  const retainedImplementation = expectOk(await applyLayerDecision({
-    project, layer: "tdd", request: LIFECYCLE_REQUEST, contextToken: discussion.contextToken,
-    changes: { decisions: [], graph: emptyReviewGraph() },
-  }), "accept the implementation TDD's additional sources with an empty difference");
-  expect(retainedImplementation).toMatchObject({ changed: [], retained: [] });
+  }), "check for outstanding implementation sources after birth");
+  expect(implementationDiscussion.input.upstreamChanges).toEqual([]);
+  expect(implementationDiscussion.input.targetStates ?? []).toEqual([]);
 
-  const unchanged = await applyReviewLifecycle(
-    project, "tdd", { kind: "tdd", file: DOWNSTREAM_TEST_TDD_FILE, parent: MODULE_TEST },
-    { decisions: [], graph: emptyReviewGraph() },
-  );
+  const testDiscussion = expectOk(await reviewLayer({
+    project, layer: "tdd", scope: testScope, request: LIFECYCLE_REQUEST,
+  }), "discuss the implementation sources covered by the module test");
+  const covered = testDiscussion.input.upstreamChanges.filter(({ confirmationId }) => confirmationId === null);
+  expect(covered.map(({ source }) => source).sort(compareText)).toEqual(implementationChunks);
+  for (const change of covered) {
+    const chunk = before.chunks.find(({ id }) => id === change.source)!;
+    expect(change).toMatchObject({
+      batchId: batch.id, before: null, after: { source: chunk.source, content: chunk.content },
+      targetChunks: [DOWNSTREAM_TEST_TDD],
+    });
+  }
+  expect(testDiscussion.input.targetStates).toEqual(expect.arrayContaining([expect.objectContaining({
+    id: DOWNSTREAM_TEST_TDD, state: "ready", blocked_by: [],
+  })]));
+  const unchanged = expectOk(await applyLayerDecision({
+    project, layer: "tdd", request: LIFECYCLE_REQUEST, contextToken: testDiscussion.contextToken,
+    changes: { decisions: [], graph: emptyReviewGraph() },
+  }), "accept the covered implementation sources with an empty test design difference");
   expect(unchanged).toMatchObject({ changed: [], retained: [] });
-  expect(await reviewSemantic(project)).toEqual(before);
+  const pending = expectOk(await readPendingLayerImpacts({ project, version: VERSION_ID }), "read pending sources after test design acceptance");
+  expect(pending.filter(({ file, field }) => file === testScope.file && field?.startsWith("testCoverage:"))).toEqual([]);
+  const settled = expectOk(await readMutationSnapshot({ project, version: VERSION_REF }), "read settled review designs");
+  expect(settled.semantic).toEqual(before);
+  expect(settled.history).toEqual(implementationBirthSnapshot.history);
   expectOk(await confirmLayer({ project, layer: "tdd" }), "confirm actual review TDD");
   const implementation = "exports.publicCall = async (input) => { if (!input || typeof input.value !== 'string') return { ok: false, code: 'INVALID_INPUT' }; return { ok: true, value: input.value }; };\nexports.consumerCall = async (input) => { const result = await exports.publicCall(input); if (!result.ok) throw new TypeError(result.code); return result.value; };\n";
   const testProgram = [
@@ -2603,7 +2620,41 @@ describe("module_review_interface_review_tests", () => {
       const priorSubmission = makeSubmission(context);
       const ledger = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read review before provider change");
       expect(ledger.activeIds).toHaveLength(1);
-      expectOk(await reopenLayer({ project, layer: "fsd" }), "reopen actual FSD for a provider change");
+      expectOk(await reopenLayer({ project, layer: "prd" }), "reopen PRD for the provider requirement change");
+      const requirement = before.chunks.find(({ id }) => id === REQUIREMENT)!;
+      const prd = before.documents.find(({ file }) => file === PRD_FILE)!;
+      const requirementRange = prd.chunks.find(({ id }) => id === REQUIREMENT)!;
+      const requirementContent = requirement.content.replace(
+        "能构造输入并解释每个结果分支。",
+        "能构造输入、解释每个结果分支，并可通过可选的 mode 字段选择安全模式。",
+      );
+      expect(requirementContent).not.toBe(requirement.content);
+      const changedRequirement = await applyReviewLifecycle(project, "prd", { kind: "prd", file: PRD_FILE }, {
+        decisions: [{
+          id: REQUIREMENT, action: "modify",
+          before: { file: PRD_FILE, documentSha256: prd.sha256, range: requirementRange },
+          content: requirementContent, reason: "Require an optional safe mode on the real provider input.",
+        }],
+        graph: emptyReviewGraph(),
+      });
+      expect(changedRequirement).toMatchObject({ changed: [REQUIREMENT], retained: [] });
+      const prdConfirmation = expectOk(await confirmLayer({ project, layer: "prd" }), "confirm the changed provider requirement");
+      const fsdScope = { kind: "fsd", file: FSD_FILE, parent: PRD_ROOT } as const;
+      const providerDiscussion = expectOk(await reviewLayer({
+        project, layer: "fsd", scope: fsdScope, request: LIFECYCLE_REQUEST,
+      }), "discuss the provider and its waiting consumer");
+      const source = providerDiscussion.input.upstreamChanges.find(({ source }) => source === REQUIREMENT)!;
+      expect(source).toMatchObject({
+        confirmationId: expect.stringMatching(/^[a-f0-9]{64}$/),
+        before: { source: requirement.source, content: requirement.content },
+        after: { content: requirementContent }, targetChunks: [CONSUMER, PROVIDER],
+      });
+      expect(prdConfirmation.confirmedBatchIds).toContain(source.batchId);
+      const confirmedSource = { source_id: REQUIREMENT, batch_id: source.batchId, confirmation_id: source.confirmationId };
+      expect(providerDiscussion.input.targetStates).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: PROVIDER, state: "ready", blocked_by: [], sources: [expect.objectContaining(confirmedSource)] }),
+        expect.objectContaining({ id: CONSUMER, state: "blocked", blocked_by: [PROVIDER], sources: [expect.objectContaining(confirmedSource)] }),
+      ]));
       const document = before.documents.find((entry) => entry.file === FSD_FILE)!;
       const provider = before.chunks.find((entry) => entry.id === PROVIDER)!;
       const range = document.chunks.find((entry) => entry.id === PROVIDER)!;
@@ -2614,14 +2665,31 @@ describe("module_review_interface_review_tests", () => {
       expect(content).not.toBe(provider.content);
       const graph = emptyReviewGraph();
       graph.interfaceExports.set = before.interfaceExports.map(({ contractSha256: _hash, ...entry }) => entry);
-      const applied = await applyReviewLifecycle(project, "fsd", { kind: "fsd", file: FSD_FILE, parent: PRD_ROOT }, {
-        decisions: [{
-          id: PROVIDER, action: "modify", before: { file: FSD_FILE, documentSha256: document.sha256, range },
-          content, reason: "Add the optional safe mode to the provider input contract.",
-        }],
-        graph,
-      });
+      const applied = expectOk(await applyLayerDecision({
+        project, layer: "fsd", request: LIFECYCLE_REQUEST, contextToken: providerDiscussion.contextToken,
+        changes: {
+          decisions: [{
+            id: PROVIDER, action: "modify", before: { file: FSD_FILE, documentSha256: document.sha256, range },
+            content, reason: "Add the optional safe mode to the provider input contract.",
+          }],
+          graph,
+        },
+      }), "accept the ready provider contract change");
       expect(applied).toMatchObject({ changed: [PROVIDER], retained: [] });
+      const consumerDiscussion = expectOk(await reviewLayer({
+        project, layer: "fsd", scope: fsdScope, request: LIFECYCLE_REQUEST,
+      }), "discuss the consumer after its provider was accepted");
+      expect(consumerDiscussion.input.targetStates).toEqual([expect.objectContaining({
+        id: CONSUMER, state: "ready", blocked_by: [], sources: [expect.objectContaining(confirmedSource)],
+      })]);
+      expect(consumerDiscussion.input.upstreamChanges).toEqual([expect.objectContaining({
+        source: REQUIREMENT, batchId: source.batchId, confirmationId: source.confirmationId, targetChunks: [CONSUMER],
+      })]);
+      const retainedConsumer = expectOk(await applyLayerDecision({
+        project, layer: "fsd", request: LIFECYCLE_REQUEST, contextToken: consumerDiscussion.contextToken,
+        changes: { decisions: [], graph: emptyReviewGraph() },
+      }), "accept the consumer source without changing its design");
+      expect(retainedConsumer).toMatchObject({ changed: [], retained: [] });
       const after = await reviewSemantic(project);
       expect(after.chunks.find((chunk) => chunk.id === PROVIDER)?.content).toBe(content);
       expect(after.chunks.find((chunk) => chunk.id === CONSUMER)?.content)

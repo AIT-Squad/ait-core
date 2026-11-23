@@ -34,6 +34,7 @@ import {
   IndexManager,
   IndexError,
   VersionIndexError,
+  readEffectiveIndex,
   rebuildBaseline as rebuildStoredBaseline,
   type VersionChunkEntry,
   type VersionIndex,
@@ -49,7 +50,9 @@ import {
   readSpecSnapshot,
 } from "../src/specgraph/snapshot.js";
 import { proposeSpecChange } from "../src/specgraph/model.js";
+import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
 import { validateSpec } from "../src/new-model/validator.js";
+import { openVersion } from "../src/versioning/version-manager.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
 
@@ -974,7 +977,7 @@ function e1Document(
 function e1Snapshot(
   project: Protocol.ProjectContext,
   version: Protocol.VersionRef,
-  implementationText = "实现保持初始行为。",
+  projection?: Specs.Snapshot["projection"],
 ): Specs.Snapshot {
   const prdContent = [
     "# 产品文件头  ",
@@ -1010,7 +1013,7 @@ function e1Snapshot(
     "",
     "<!-- @id:[TDD]-widget -->",
     "## Widget implementation",
-    implementationText,
+    "实现保持初始行为。",
     "",
     "<!-- @id:[TDD]-widget:TEST -->",
     "## Widget implementation TEST",
@@ -1084,6 +1087,7 @@ function e1Snapshot(
     profile: "spec-evolution/1",
     project: e1Clone(project),
     version: e1Clone(version),
+    ...(projection === undefined ? {} : { projection }),
     chunks,
     documents,
     edges: [
@@ -2145,7 +2149,250 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
   });
 });
 
+async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
+  parent: { kind: "version"; id: string };
+  version: { kind: "version"; id: string };
+}) => Promise<void>): Promise<void> {
+  const fixture = e1ProjectFixture();
+  const { project } = fixture;
+  const baseline = { kind: "baseline" } as const;
+  const parent = { kind: "version", id: "v0.22" } as const;
+  const version = { kind: "version", id: E1_VERSION } as const;
+  const projection = "indexed/1";
+  const initialized = e1Data(emptySpecState({ project }), "prepare empty index fixture");
+  await e1CommitWriteSets({ project, writeSets: [initialized.writes], label: "initialize index fixture" });
+  const initial = e1Data(await readMutationSnapshot({ project, version: baseline }), "read initialized index");
+  const populated = e1Data(materializeSpecStorage({ before: initial, after: e1Snapshot(project, baseline, projection),
+    history: null, profileState: initial.profileState }), "prepare the populated indexed baseline");
+  const archive = e1EmptyWorkingPrestate(initial, parent);
+  const parentSnapshot = e1Snapshot(project, parent, projection);
+  const archived = e1Data(materializeSpecStorage({ before: archive, after: parentSnapshot,
+    history: null, profileState: archive.profileState }), "prepare the complete indexed parent");
+  const meta = VersionMetaSchema.parse({ version: parent.id, projection, created_at: "2026-11-07T00:00:00Z",
+    merged_at: "2026-11-07T00:00:00Z", phase: "merged",
+    revert_anchor: { docs_ref: `refs/tags/ait/${parent.id}`, code_result: null } });
+  await e1CommitWriteSets({ project, writeSets: [populated.writes, archived.writes, e1WriteSet(project, [
+    { path: `project-docs/.meta/versions/${parent.id}.yaml`, before: { state: "absent" }, action: "write",
+      bytes: Buffer.from(dumpModel(meta), "utf8") },
+  ])], label: "import complete historical index, graph and documents" });
+
+  const home = path.join(fixture.base, "git-home");
+  const template = path.join(home, "template");
+  fs.mkdirSync(template, { recursive: true });
+  const environment = {
+    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home,
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(home, "config"), GIT_CONFIG_COUNT: "0",
+    GIT_TEMPLATE_DIR: template, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    GIT_CONFIG: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_DIR: undefined, GIT_WORK_TREE: undefined,
+    GIT_INDEX_FILE: undefined, GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+    GIT_COMMON_DIR: undefined, GIT_NAMESPACE: undefined, GIT_AUTHOR_DATE: undefined, GIT_COMMITTER_DATE: undefined,
+  };
+  const previous = Object.entries(environment).map(([key, value]) => ({ key, value, original: process.env[key] }));
+  try {
+    for (const { key, value } of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", args, { cwd: path.dirname(project.docsRoot), encoding: "utf8" });
+      expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+    };
+    git("init", "--quiet");
+    git("config", "core.autocrlf", "false");
+    git("config", "core.hooksPath", template);
+    git("add", "--", ".");
+    git("-c", "user.name=AIT Fixture", "-c", "user.email=ait@example.invalid", "commit", "--quiet", "-m", "complete historical index fixture");
+    git("tag", `ait/${parent.id}`);
+    expect(e1Data(await readSpecSnapshot({ project, version: parent }), "read the saved parent snapshot").revision)
+      .toBe(parentSnapshot.revision);
+    expect(e1Data(await openVersion({ project, version: version.id }), "open an ordinary indexed child"))
+      .toMatchObject({ phase: "empty", basedOn: parent.id });
+    await run({ ...fixture, parent, version });
+  } finally {
+    for (const { key, original } of previous) {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    }
+  }
+}
+
+async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: () => Promise<T>) {
+  const asyncRead = vi.spyOn(e1MutableFs.promises, "readFile");
+  const syncRead = vi.spyOn(e1MutableFs, "readFileSync");
+  const write = vi.spyOn(e1MutableFs.promises, "writeFile");
+  const rename = vi.spyOn(e1MutableFs.promises, "rename");
+  try {
+    const value = await run();
+    const markdown = [...asyncRead.mock.calls, ...syncRead.mock.calls].flatMap(([file]) => {
+      if (typeof file !== "string" || !file.endsWith(".md")) return [];
+      return [toPosixRel(project.cwd, file)];
+    });
+    expect(write).not.toHaveBeenCalled();
+    expect(rename).not.toHaveBeenCalled();
+    return { value, markdown: [...new Set(markdown)].sort() };
+  } finally {
+    asyncRead.mockRestore();
+    syncRead.mockRestore();
+    write.mockRestore();
+    rename.mockRestore();
+  }
+}
+
 describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、重载与维护", () => {
+  it("reads inherited index rows and graph edges, then the exact accepted delta and its original parent", { timeout: 60_000 }, async () => {
+    await withE1InheritedIndex(async ({ base, project, parent, version }) => {
+      const id = "[PRD]-widget";
+      const file = "prd/[PRD]-widget.md";
+      const fsdFile = "fsd/[FSD]-widget.md";
+      const unrelatedFile = "tdd/[TDD]-widget.md";
+      const layout = e1Layout(version);
+      const initialTitle = "Widget product";
+      const editedTitle = "Widget product updated";
+      const derive: Specs.Edge = { src: id, dst: "[FSD]-widget", rel: "derives" };
+      const extraDerive: Specs.Edge = { src: id, dst: "[FSD]-widget:engine", rel: "derives" };
+      const index = new IndexManager(resolveProjectRoot(base));
+      const workspace = path.dirname(project.docsRoot);
+      const readIndex = (selectedVersion = version) => readEffectiveIndex({ project, version: selectedVersion });
+      const readGraph = (id: string) => readStoredGraph({ project, version: id });
+      const readDocument = (selectedVersion = version) => readMutationSnapshot({ project, version: selectedVersion,
+        scope: { ids: [id], files: [] } });
+      const readEdges = (id: string) => querySpecRelations({ project, version: id, target: derive.src, direction: "out", rels: ["derives"] });
+      const expectDeltaAbsent = () => {
+        for (const source of [
+          layout.indexPath, layout.graphPath, `${layout.documentsRoot}/${file}`,
+          `${layout.documentsRoot}/${fsdFile}`, `${layout.documentsRoot}/${unrelatedFile}`,
+        ]) {
+          expect(fs.existsSync(e1ProjectFile(project, source)), source).toBe(false);
+        }
+      };
+      expectDeltaAbsent();
+      const beforeRead = e1TreeDigests(workspace);
+      const initial = await e1ObserveIndexedRead(project, async () => ({
+        current: e1Data(await readIndex(), "read an inherited effective index"),
+        original: e1Data(await readIndex(parent), "read the complete parent index"),
+        graph: e1Data(await readGraph(version.id), "export inherited graph").graph,
+        edges: e1Data(await readEdges(version.id), "read inherited PRD relations").edges,
+        actions: index.loadVersionIndex(version.id),
+      }));
+      expect(initial.markdown).toEqual([]);
+      expect(initial.value.current.index).toEqual(initial.value.original.index);
+      expect(initial.value.current.index.chunks.find((row) => row.id === id)).toMatchObject({ file, title: initialTitle });
+      expect(initial.value.current.index.documents.map(({ file }) => file)).toContain(unrelatedFile);
+      expect(initial.value.graph.specs.map(({ chunk_id }) => chunk_id).sort())
+        .toEqual(initial.value.current.index.chunks.map(({ id }) => id).sort());
+      expect(initial.value.edges).toEqual([derive]);
+      expect(initial.value.actions.chunks).toEqual([]);
+      expect(initial.value.actions.stats.total_chunks).toBe(0);
+      expect(index.queryVersion(version.id, id)).toBeNull();
+      expectDeltaAbsent();
+      expect(e1TreeDigests(workspace)).toEqual(beforeRead);
+
+      const inheritedDocument = await e1ObserveIndexedRead(project, () => readDocument());
+      const inheritedView = e1Data(inheritedDocument.value, "read a single inherited specification document");
+      expect(inheritedDocument.markdown).toContain(`project-docs/docs/${file}`);
+      expect(inheritedDocument.markdown.every((candidate) => candidate.endsWith(`/${file}`))).toBe(true);
+      expect(inheritedView.documents.map(({ file }) => file)).toEqual([file]);
+      const row = inheritedView.index.chunks.find((candidate) => candidate.id === id)!;
+      const document = inheritedView.documents[0]!;
+      const oldChunk = Buffer.from(document.content, "utf8").subarray(row.range.startByte, row.range.endByte).toString("utf8");
+      expect(oldChunk).toContain(initialTitle);
+      const content = oldChunk.replace(initialTitle, editedTitle);
+      const scope = { kind: "prd" as const, file };
+      const request = "更新一项确定的产品索引行并登记真实的追加设计关系。";
+      const discussion = e1Data(await reviewLayer({ project, layer: "prd", request, scope }), "review inherited PRD");
+      const graph = e1EmptyGraphDelta();
+      graph.add.push(extraDerive);
+      const applied = e1Data(await applyLayerDecision({ project, layer: "prd", request, contextToken: discussion.contextToken,
+        changes: { decisions: [{ id, action: "modify", before: { file, documentSha256: document.sha256, range: row.range },
+          content, reason: request }], graph } }), "accept the actual row and relation change");
+      expect(applied.changed).toEqual([extraDerive.src, extraDerive.dst].sort());
+      expect(fs.existsSync(e1ProjectFile(project, `${layout.documentsRoot}/${fsdFile}`))).toBe(false);
+      expect(fs.existsSync(e1ProjectFile(project, `${layout.documentsRoot}/${unrelatedFile}`))).toBe(false);
+
+      const beforeExport = e1TreeDigests(workspace);
+      for (const source of [`docs/${fsdFile}`, `versions/${parent.id}/${fsdFile}`]) {
+        expect(beforeRead.has(source), source).toBe(true);
+        expect(beforeExport.get(source), source).toBe(beforeRead.get(source));
+      }
+      const changed = await e1ObserveIndexedRead(project, async () => ({
+        current: e1Data(await readIndex(), "read the accepted index delta"),
+        original: e1Data(await readIndex(parent), "read the independently bound original index"),
+        currentGraph: e1Data(await readGraph(version.id), "export the accepted graph delta").graph,
+        currentEdges: e1Data(await readEdges(version.id), "query the accepted relation").edges,
+        originalEdges: e1Data(await readEdges(parent.id), "query the original relation").edges,
+        actions: index.loadVersionIndex(version.id),
+      }));
+      expect(changed.markdown).toEqual([]);
+      const originalGraph = e1Data(await readGraph(parent.id), "export the complete historical graph").graph;
+      expect(changed.value.original).toEqual(initial.value.original);
+      expect(changed.value.current.revision).not.toBe(initial.value.current.revision);
+      expect(changed.value.current.index.chunks.filter((row) => row.id !== id))
+        .toEqual(initial.value.current.index.chunks.filter((row) => row.id !== id));
+      expect(changed.value.current.index.chunks.find((row) => row.id === id)).toMatchObject({ title: editedTitle,
+        range: { sha256: e1Sha256(content) } });
+      expect(changed.value.current.index.documents.filter((row) => row.file !== file))
+        .toEqual(initial.value.current.index.documents.filter((row) => row.file !== file));
+      expect(changed.value.actions.stats).toMatchObject({ total_chunks: 1, by_action: { modify: 1 } });
+      expect(changed.value.actions.chunks).toEqual([expect.objectContaining({ id, action: "modify", heading: editedTitle })]);
+      expect(index.queryVersion(version.id, id)).toEqual(changed.value.actions.chunks[0]);
+      expect(index.queryVersion(version.id, extraDerive.dst)).toBeNull();
+      expect(changed.value.originalEdges).toEqual([derive]);
+      expect(changed.value.currentEdges).toEqual([derive, extraDerive]);
+      const extraStoredEdge = (label: string) => ({ src: `spec:prd:${label}:${id}`,
+        dst: `spec:fsd:${label}:${extraDerive.dst}`, rel: extraDerive.rel });
+      expect(changed.value.currentGraph.edges).toContainEqual(expect.objectContaining(extraStoredEdge(version.id)));
+      expect(originalGraph.edges).not.toContainEqual(expect.objectContaining(extraStoredEdge(parent.id)));
+      expect(originalGraph.specs.find(({ chunk_id }) => chunk_id === id)?.title).toBe(initialTitle);
+      expect(changed.value.currentGraph.specs.find(({ chunk_id }) => chunk_id === id)?.title).toBe(editedTitle);
+      expect(e1Data(await readGraph(version.id), "repeat the same export").graph).toEqual(changed.value.currentGraph);
+
+      const currentDocument = await e1ObserveIndexedRead(project, () => readDocument());
+      const originalDocument = await e1ObserveIndexedRead(project, () => readDocument(parent));
+      const target = `${layout.documentsRoot}/${file}`;
+      expect(currentDocument.markdown).toEqual([target]);
+      expect(originalDocument.markdown).toEqual([`${e1Layout(parent).documentsRoot}/${file}`]);
+      expect(e1Data(currentDocument.value, "read the current edited document").documents[0]?.content).toContain(editedTitle);
+      expect(e1Data(originalDocument.value, "read the historical original document").documents[0]?.content).toBe(document.content);
+      expect(e1TreeDigests(workspace)).toEqual(beforeExport);
+
+      for (const [sourceFile, badCode, read] of [
+        [layout.indexPath, "SOURCE_INVALID", readIndex],
+        [layout.graphPath, "GRAPH_UNREADABLE", () => readGraph(version.id)],
+      ] as const) {
+        const absolute = e1ProjectFile(project, sourceFile);
+        const bytes = fs.readFileSync(absolute);
+        for (const fault of ["corrupt", "missing"] as const) {
+          if (fault === "corrupt") fs.writeFileSync(absolute, "{broken: [", "utf8");
+          else fs.unlinkSync(absolute);
+          const damaged = e1TreeDigests(workspace);
+          const observed = await e1ObserveIndexedRead(project, async () => await read());
+          expect(observed.markdown).toEqual([]);
+          expect(observed.value).toMatchObject({ ok: false, code: fault === "missing" ? "SOURCE_MISSING" : badCode,
+            details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file: sourceFile })]) } });
+          expect(e1Data(await readIndex(parent), "the original bound index remains readable")).toEqual(initial.value.original);
+          expect(e1TreeDigests(workspace)).toEqual(damaged);
+        }
+        fs.writeFileSync(absolute, bytes);
+      }
+      fs.unlinkSync(e1ProjectFile(project, target));
+      const missing = e1TreeDigests(workspace);
+      expect(await readDocument()).toMatchObject({ ok: false, code: "SOURCE_MISSING", error: expect.stringContaining(target),
+        details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file, chunk: id })]) } });
+      const unaffectedExport = await e1ObserveIndexedRead(project, () => readGraph(version.id));
+      expect(unaffectedExport.markdown).toEqual([]);
+      expect(e1Data(unaffectedExport.value, "graph-only export does not require the missing body").graph).toEqual(changed.value.currentGraph);
+      expect(e1TreeDigests(workspace)).toEqual(missing);
+
+      const parentIndex = e1Layout(parent).indexPath;
+      fs.unlinkSync(e1ProjectFile(project, parentIndex));
+      const missingParent = e1TreeDigests(workspace);
+      const parentFailure = await e1ObserveIndexedRead(project, () => readIndex());
+      expect(parentFailure.markdown).toEqual([]);
+      expect(parentFailure.value).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+        details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file: parentIndex })]) } });
+      expect(e1TreeDigests(workspace)).toEqual(missingParent);
+    });
+  });
   it("真实 empty init → controlled materialization → pure proposal → finite writes → reload", async () => {
     const fixture = await e1CreateIntegratedFixture();
     const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };

@@ -254,6 +254,7 @@ export type FsdConfirmInput =
 
 export interface DeliveryPrepareInput {
   tddRootId: string;
+  contentMode?: "inline" | "references";
   version?: string;
   output?: "memory" | "file";
   artifactAction?: "delete";
@@ -546,6 +547,8 @@ export interface Capabilities {
   interface_review: 1;
   publication_details: 1;
   legacy_migration: 1;
+  chunk_readiness?: 1;
+  context_references?: 1;
   package_version: string;
 }
 
@@ -624,6 +627,7 @@ export interface GraphChanges {
 export interface EvolutionAnalyze {
   protocol: Profile;
   kind: "analyze";
+  contentMode?: "inline";
   userRequest?: string;
   includeChunkIds?: string[];
   /** Zero or one frozen unowned artifact path; migration TDD current scope only. */
@@ -638,6 +642,7 @@ export interface EvolutionAnalyze {
 export type EvolutionApply = {
   protocol: Profile;
   kind: "apply";
+  contentMode?: never;
   userRequest?: string;
   includeChunkIds?: string[];
   /** Must match the original analyze selection and context token. */
@@ -723,6 +728,16 @@ export interface PendingScope {
   layer: DocLayer;
   causes: string[];
   reason: string;
+  targets?: {
+    id: string;
+    state: "ready" | "blocked";
+    blocked_by: string[];
+    sources: {
+      source_id: string;
+      confirmation_id: string | null;
+      batch_id: string;
+    }[];
+  }[];
 }
 
 export interface EvolutionContext {
@@ -948,6 +963,41 @@ export type LayerConfirmResult = LegacyLayerConfirmResult & {
   interface_review?: InterfaceReviewStatus;
 };
 export type LayerRevertResult = LegacyLayerRevertResult & { rollback?: RollbackResult };
+export type TextRef = {
+  text_index: number;
+  start_byte: number;
+  end_byte: number;
+};
+
+export type WithContentRef<T> = Omit<T, "content"> & { content_ref: TextRef };
+
+type ChangeSource = NonNullable<EvolutionContext["upstream_changes"]>[number];
+type Migration = NonNullable<EvolutionContext["migration"]>;
+
+export type ReferencedContext = Omit<EvolutionContext, "sources" | "upstream_changes" | "migration"> & {
+  sources: WithContentRef<SourceItem>[];
+  upstream_changes?: (Omit<ChangeSource, "before" | "after"> & {
+    before_ref: TextRef | null;
+    after_ref: TextRef | null;
+  })[];
+  migration?: Omit<Migration, "sources" | "artifact_sources"> & {
+    sources: WithContentRef<Migration["sources"][number]>[];
+    artifact_sources?: WithContentRef<NonNullable<Migration["artifact_sources"]>[number]>[];
+  };
+};
+
+export type ReferencedDiscussion = Omit<LegacyDiscussionResult, "mode" | "background"> & {
+  mode: "discussion-context-references";
+  texts: string[];
+  background_refs: TextRef[];
+  evolution: ReferencedContext;
+};
+
+export type WithAnalysisMode<I, M extends "inline" | "references"> =
+  I extends { evolution: infer E extends { kind: "analyze" } }
+    ? Omit<I, "evolution"> & { evolution: Omit<E, "contentMode"> & { contentMode: M } }
+    : never;
+
 export type DiscussionResult = LegacyDiscussionResult & { evolution?: EvolutionContext };
 export type DocumentWrittenResult = LegacyWrittenResult & { evolution?: EvolutionApplied };
 export type DecomposeWrittenResult = LegacyDecomposeWrittenResult & { evolution?: EvolutionApplied };
@@ -1064,21 +1114,37 @@ export interface VersionApi {
 }
 
 export interface PrdApi {
+  create(input: WithAnalysisMode<PrdInput, "references">): R<ReferencedDiscussion>;
   create(input: PrdInput): R<DocumentResult>;
+  create(
+    input: PrdInput | WithAnalysisMode<PrdInput, "inline" | "references">,
+  ): R<DocumentResult | ReferencedDiscussion>;
   confirm(): R<LayerConfirmResult>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;
 }
 
 export interface FsdApi {
+  create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>;
   create(input: DocumentInput): R<DocumentResult>;
+  create(
+    input: DocumentInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
+  ): R<DocumentResult | ReferencedDiscussion>;
   confirm(input: { reviewContext: true; review?: never }): R<InterfaceReviewContext>;
   confirm(input?: { reviewContext?: false; review?: InterfaceReviewSubmission }): R<LayerConfirmResult>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;
+  decompose(input: WithAnalysisMode<DecomposeInput, "references">): R<ReferencedDiscussion>;
   decompose(input: DecomposeInput): R<DecomposeResult>;
+  decompose(
+    input: DecomposeInput | WithAnalysisMode<DecomposeInput, "inline" | "references">,
+  ): R<DecomposeResult | ReferencedDiscussion>;
 }
 
 export interface TddApi {
+  create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>;
   create(input: DocumentInput): R<DocumentResult>;
+  create(
+    input: DocumentInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
+  ): R<DocumentResult | ReferencedDiscussion>;
   confirm(): R<LayerConfirmResult>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;
 }

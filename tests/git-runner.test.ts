@@ -128,7 +128,7 @@ function compiledRunnerUrl(): string {
 }
 
 function spawnExecuteGit(
-  repository: string,
+  cwd: string,
   alias: string,
   timeoutMs: number,
 ) {
@@ -150,7 +150,7 @@ function spawnExecuteGit(
     "--eval",
     script,
     compiledRunnerUrl(),
-    repository,
+    cwd,
     alias,
     String(timeoutMs),
   ], {
@@ -240,17 +240,18 @@ afterEach(async () => {
   const pidFile = windowsTimeoutAliasPidFile;
   windowsTimeoutAliasPidFile = undefined;
   const directories = temporaryDirectories.splice(0);
+  const windowsAliasDirectory = pidFile === undefined ? undefined : path.dirname(pidFile);
   if (pidFile !== undefined) await waitForWindowsTimeoutAliasExit(pidFile);
   for (const directory of directories) {
     if (!isOwnedTemporaryDirectory(directory)) {
       throw new Error("Refusing to clean an unowned test directory: " + directory);
     }
-    fs.rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100,
-    });
+    if (directory === windowsAliasDirectory) {
+      // Windows can briefly keep handles open after the alias process has exited.
+      await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } else {
+      fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
   }
 });
 
@@ -641,28 +642,37 @@ describe("unit_git_worker", () => {
   });
 
   it("classifies an actual delayed Git alias as a timeout", async () => {
-    const repository = makeRepository();
     const windows = process.platform === "win32";
-    const marker = path.join(repository, windows ? "delay.pid" : "delay-completed.marker");
-    writeGitAlias(
-      repository,
-      "delay",
-      [
-        "import fs from 'node:fs';",
-        "const marker = " + JSON.stringify(marker) + ";",
-        "if (process.platform === 'win32') {",
-        "  fs.writeFileSync(marker, String(process.pid) + '\\n', 'utf8');",
-        "}",
-        "setTimeout(() => {",
-        "  if (process.platform !== 'win32') fs.writeFileSync(marker, 'completed\\n', 'utf8');",
-        "  process.exit(0);",
-        "}, process.platform === 'win32' ? 2_000 : 300);",
-      ].join("\n"),
-    );
+    // Git for Windows can leave an alias shell running briefly after killing Git.
+    // Keep its working directory outside the fixture directories that we remove.
+    const cwd = windows ? os.tmpdir() : makeRepository();
+    const fixtureDirectory = windows ? isolatedGitRoot : cwd;
+    const marker = path.join(fixtureDirectory, windows ? "delay.pid" : "delay-completed.marker");
+    const alias = windows ? "ait-fixture-delay" : "delay";
+    const script = [
+      "import fs from 'node:fs';",
+      "const marker = " + JSON.stringify(marker) + ";",
+      "if (process.platform === 'win32') {",
+      "  fs.writeFileSync(marker, String(process.pid) + '\\n', 'utf8');",
+      "}",
+      "setTimeout(() => {",
+      "  if (process.platform !== 'win32') fs.writeFileSync(marker, 'completed\\n', 'utf8');",
+      "  process.exit(0);",
+      "}, process.platform === 'win32' ? 2_000 : 300);",
+    ].join("\n");
 
-    if (windows) windowsTimeoutAliasPidFile = marker;
+    if (windows) {
+      const scriptPath = path.join(fixtureDirectory, "ait-delay.mjs");
+      fs.writeFileSync(scriptPath, script, "utf8");
+      const shellPath = scriptPath.replaceAll("\\", "/").replaceAll("'", "'\\''");
+      nativeGit(cwd, ["config", "--global", "alias." + alias, "!node '" + shellPath + "'"]);
+      windowsTimeoutAliasPidFile = marker;
+    } else {
+      writeGitAlias(cwd, alias, script);
+    }
+
     // Give Git for Windows time to launch the alias before the deliberate idle period.
-    const child = spawnExecuteGit(repository, "delay", windows ? 1_000 : 40);
+    const child = spawnExecuteGit(cwd, alias, windows ? 1_000 : 40);
     if (!windows) await waitForPathOrTimeout(marker, 2_000);
 
     expect(child.error).toBeUndefined();

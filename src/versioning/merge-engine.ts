@@ -18,7 +18,7 @@ import type * as Protocol from "../protocol/types.js";
 import { runGitSync } from "../git/runner.js";
 import { parseText, type ParsedFile } from "../doc-model/chunk-parser.js";
 import {
-  VersionMetaSchema, SpecEvolutionVersionMetaSchema,
+  VersionMetaSchema, SpecEvolutionVersionMetaSchema, hashSnapshot,
   type GenerationVerification, type IndexedView, type ReconciliationOperation, type ReconciliationPlan,
   type Scope, type SpecEvolutionVersionMeta, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
@@ -352,7 +352,17 @@ function promotionScopes(baseline: IndexedView, working: IndexedView, batches: S
     }
   }
   const paths = [...files];
-  return { baseline: { ids: baselineIds, files: paths }, working: { ids: workingIds, files: paths } };
+  const workingScope = { ids: workingIds, files: paths };
+  if (working.deltaBase === undefined) {
+    return { baseline: { ids: baselineIds, files: paths }, working: workingScope };
+  }
+
+  const before = new Map(baseline.index.documents.map(({ file, sha256 }) => [file, sha256]));
+  const after = new Map(working.index.documents.map(({ file, sha256 }) => [file, sha256]));
+  // Keep the actual version sources in the commit, including a file whose last
+  // accepted value matches the parent again. Only differing bytes need promotion.
+  return { baseline: { ids: [], files: paths.filter((file) => before.get(file) !== after.get(file)) },
+    working: workingScope };
 }
 
 function indexedWorkingPaths(working: IndexedView, version: Protocol.VersionId): Protocol.ProjectPath[] {
@@ -369,16 +379,32 @@ function indexedWorkingPaths(working: IndexedView, version: Protocol.VersionId):
 async function readIndexedPromotion(project: Protocol.ProjectContext, meta: SpecEvolutionVersionMeta,
   confirmed: FinalConfirmationRecord): Protocol.AsyncResult<MergePromotion> {
   const version = { kind: "version", id: meta.version } as const;
+  const delta = meta.storage_format === "delta/1";
   const baseline = await readMutationSnapshot({ project, version: MERGE_BASELINE, scope: EMPTY_SCOPE });
   if (!baseline.ok) {
-    // An explicit first migration still needs the legacy baseline/profile transition.
-    return baseline.code === "MIGRATION_REQUIRED" ? readFullPromotion(project, meta.version, confirmed) : baseline;
+    // The established full format still serves the explicit profile transition.
+    return !delta && baseline.code === "MIGRATION_REQUIRED" ? readFullPromotion(project, meta.version, confirmed) : baseline;
   }
-  const baselineBinding = await verifyPromotionBaseline(project, baseline.data, confirmed.request.source.baselineRevision);
-  if (!baselineBinding.ok) return baselineBinding;
+  const expectedBaseline = confirmed.request.source.baselineRevision;
+  if (delta) {
+    if (baseline.data.mutationRevision !== expectedBaseline) return stalePromotion();
+  } else {
+    const baselineBinding = await verifyPromotionBaseline(project, baseline.data, expectedBaseline);
+    if (!baselineBinding.ok) return baselineBinding;
+  }
+
   const working = await readMutationSnapshot({ project, version, scope: EMPTY_SCOPE });
   if (!working.ok) return working;
   if (working.data.mutationRevision !== confirmed.request.source.mutationRevision) return stalePromotion();
+  if (delta) {
+    const parent = working.data.deltaBase;
+    if (parent === undefined) return mergeFailure("SOURCE_INVALID", "The confirmed delta version has no fixed parent projection");
+    // Rebind the resolved parent index and graph to the baseline identity for a
+    // comparison of effective rows. The selected working view keeps its parent.
+    const parentAsBaseline = hashSnapshot({ ...baseline.data, index: parent.index, graph: parent.graph });
+    if (!parentAsBaseline.ok) return parentAsBaseline;
+    if (parentAsBaseline.data !== baseline.data.revision) return stalePromotion();
+  }
   const batches = effectiveVersionBatches({ meta: { ...meta, recovery_journal: null }, history: working.data.history });
   if (!batches.ok) return batches;
   const scopes = promotionScopes(baseline.data, working.data, batches.data);

@@ -17,12 +17,14 @@ import type { Specs } from "../src/doc-model/schemas.js";
 import { initializeProject } from "../src/init/init-manager.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import { readTestScope, resolveArtifact } from "../src/specgraph/model.js";
+import type { GenerationContentReferences } from "../src/new-model/codegen.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { confirmVersion, openVersion, readVersionSnapshot } from "../src/versioning/version-manager.js";
 import { mergeVersion } from "../src/versioning/merge-engine.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 import { executeRevert, planRevert } from "../src/versioning/recovery.js";
-import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
+import { planDeliveryFromArtifact, prepareDelivery } from "../src/orchestration/context-delivery.js";
+import { inspectArtifact, readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 
 const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = "v1.0";
@@ -259,7 +261,108 @@ const behavior = JSON.parse(process.argv[3] || '{}');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 `;
 
-async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3): Promise<Fixture> {
+async function recordReferencedImplementation(fixture: Fixture, artifactContent: string): Promise<void> {
+  const { project } = fixture;
+  const owner = fixture.modules.at(-1)!;
+  const provider = `${owner.root}:secondary`;
+  const sharedRequirement = `${PRD_ROOT}:layered_runs`;
+  const snapshot = data(await readMutationSnapshot({ project, version: { kind: "version", id: VERSION } }),
+    "read confirmed shared generation sources").semantic;
+  const target = data(resolveArtifact({ snapshot, tdd: IMPL_FILE }), "resolve the selected implementation only").target;
+  expect(target).toBe(IMPL_ARTIFACT);
+  const beforeSelection = tree(project.cwd);
+  const missing = "tdd/[TDD]-missing_selection.md";
+  expect(failure(await prepareGeneration({ project, tdd: missing, contentMode: "references" }), "SOURCE_MISSING").details?.issues)
+    .toEqual(expect.arrayContaining([expect.objectContaining({ file: missing })]));
+  expect(tree(project.cwd)).toEqual(beforeSelection);
+
+  const defaultResult = data(await prepareGeneration({ project, tdd: IMPL_FILE }), "confirmed default inline delivery");
+  if (defaultResult.mode !== "prepare" || defaultResult.delivery.output !== "memory") throw new Error("Expected default inline text");
+  const inline = defaultResult.delivery;
+  const inlineBytes = Buffer.from(inline.content, "utf8");
+  expect(inline).toMatchObject({ bytes: inlineBytes.byteLength, sha256: digest(inlineBytes), record: {
+    target, tdd: IMPL_FILE, sourceRevision: snapshot.revision, contextSha256: digest(inlineBytes),
+  } });
+  const defaultText = inlineBytes.toString("utf8");
+  expect(defaultText).toContain(snapshot.documents.find(({ file }) => file === IMPL_FILE)!.content);
+  expect(defaultText).toContain("export type EvidenceOperand = number;");
+  expect(defaultText).toContain("export function multiply(a: EvidenceOperand, b: EvidenceOperand): number;");
+  const sources = [...defaultText.matchAll(/^## Source [a-f0-9]{64}\n(\{[^\n]+\})$/gm)].map((match) => JSON.parse(match[1]!) as {
+    source: Protocol.Source; view: string; projection: string; roles: string[]; origins: string[];
+  });
+  expect(sources.filter(({ source, view }) => source.chunk === sharedRequirement && view === "current")).toEqual([
+    expect.objectContaining({ roles: expect.arrayContaining(["requirement"]) }),
+  ]);
+  expect(sources.filter(({ source, view }) => source.chunk === provider && view === "current")).toEqual([
+    expect.objectContaining({ projection: "public-interface", roles: expect.arrayContaining(["dependency", "type"]),
+      origins: expect.arrayContaining([sharedRequirement]) }),
+  ]);
+
+  // Keep the real external carrier under the sandbox's owned base for cleanup.
+  const tmpdir = vi.spyOn(mutableOs, "tmpdir").mockReturnValue(fixture.base);
+  syncBuiltinESMExports();
+  const fileResult = await prepareGeneration({ project, tdd: IMPL_FILE, contentMode: "references", output: "file" })
+    .finally(() => { tmpdir.mockRestore(); syncBuiltinESMExports(); });
+  const prepared = data(fileResult, "confirmed reference file delivery");
+  if (prepared.mode !== "prepare" || prepared.delivery.output !== "file") throw new Error("Expected a reference file");
+  const reference = prepared.delivery;
+  expect(path.relative(project.cwd, reference.path).startsWith(`..${path.sep}`)).toBe(true);
+  const carrier = fs.readFileSync(reference.path);
+  expect(reference).toMatchObject({ bytes: carrier.byteLength, sha256: digest(carrier), record: {
+    target, tdd: IMPL_FILE, sourceRevision: snapshot.revision, contextSha256: digest(carrier),
+  } });
+  expect(reference.sha256).not.toBe(inline.sha256);
+  const compact = JSON.parse(carrier.toString("utf8")) as GenerationContentReferences;
+  expect(compact.mode).toBe("generation-content-references");
+  expect(new Set(compact.texts).size).toBe(compact.texts.length);
+  const textBytes = compact.texts.map((text) => Buffer.from(text, "utf8"));
+  const pieces = compact.content_refs.map(({ text_index, start_byte, end_byte }) => {
+    expect([text_index, start_byte, end_byte].every(Number.isSafeInteger)).toBe(true);
+    const text = textBytes[text_index];
+    if (text === undefined) throw new Error("Reference points outside its own text table");
+    expect(start_byte).toBeGreaterThanOrEqual(0);
+    expect(end_byte).toBeGreaterThanOrEqual(start_byte);
+    expect(end_byte).toBeLessThanOrEqual(text.byteLength);
+    for (const offset of [start_byte, end_byte]) expect(offset === text.byteLength || (text[offset]! & 0xc0) !== 0x80).toBe(true);
+    return text.subarray(start_byte, end_byte);
+  });
+  expect(Buffer.concat(pieces)).toEqual(inlineBytes);
+
+  const beforeRejectedResults = tree(project.cwd);
+  const secondaryArtifact = data(await inspectArtifact({ project, target: SECONDARY_ARTIFACT }), "observe the other real target");
+  if (secondaryArtifact.state !== "absent") throw new Error("The secondary target must start absent");
+  const secondaryPlan = data(await planDeliveryFromArtifact({ snapshot, tdd: SECONDARY_FILE, artifact: secondaryArtifact,
+    output: "memory", contentMode: "references" }), "plan the other confirmed target references");
+  const swapped = { ...secondaryPlan, context: { ...secondaryPlan.context, content: carrier.toString("utf8") } };
+  failure(await prepareDelivery({ prepared: swapped }), "SOURCE_INVALID");
+  failure(await completeGeneration({ project, generationToken: secondaryPlan.registration.token, changedFiles: [SECONDARY_ARTIFACT] }), "STALE_INPUT");
+  failure(await completeGeneration({ project, generationToken: inline.token, changedFiles: [target] }), "STALE_INPUT");
+  failure(await completeGeneration({ project, generationToken: reference.token, changedFiles: [SECONDARY_ARTIFACT] }), "GENERATION_INVALID");
+  failure(await completeGeneration({ project, generationToken: reference.token, changedFiles: [target, SECONDARY_ARTIFACT] }), "GENERATION_INVALID");
+  expect(tree(project.cwd)).toEqual(beforeRejectedResults);
+  const artifact = path.join(project.cwd, target);
+  fs.mkdirSync(path.dirname(artifact), { recursive: true });
+  fs.writeFileSync(artifact, artifactContent);
+  const receipt = data(await completeGeneration({ project, generationToken: reference.token, changedFiles: [target] }),
+    "register the actual unique implementation against its reference carrier");
+  expect(receipt).toMatchObject({ mode: "result", receipt: {
+    deliveryId: reference.record.id, tdd: IMPL_FILE, target, artifactSha256: digest(fs.readFileSync(artifact)), active: true,
+  } });
+  const generated = data(await readGenerationRecords({ project, version: snapshot.version, mode: "historical" }),
+    "read the delivery records behind the implementation receipt");
+  for (const [delivery, bytes, active] of [[inline, inlineBytes, false], [reference, carrier, true]] as const) {
+    const record = generated.ledger.records.find(({ id }) => id === delivery.record.id)!;
+    expect(digest(record.payload)).toBe(record.payloadHash);
+    expect(JSON.parse(Buffer.from(record.payload).toString("utf8"))).toMatchObject({ type: "delivery",
+      delivery: { id: delivery.record.id, tdd: IMPL_FILE, target, contextSha256: digest(bytes) },
+      contextBytes: bytes.byteLength, tokenDigest: digest(delivery.token),
+    });
+    expect(generated.ledger.activeIds.includes(record.id)).toBe(active);
+  }
+  expect(generated.receipts.map(({ deliveryId }) => deliveryId)).toEqual([reference.record.id]);
+}
+
+async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3, withReferenceReceipt = false): Promise<Fixture> {
   const baseline = await initialize(sandbox); const modules = moduleDefinitions(depth); const fixture = { ...sandbox, baseline, modules };
   expect(data(await openVersion({ project: fixture.project, version: VERSION }), "open actual version").phase).toBe("empty");
   const prdRoot = PRD_ROOT, requirement = `${prdRoot}:layered_runs`, prdFile = PRD_FILE;
@@ -277,10 +380,20 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3): Promise<Fixture>
     if (parent === undefined) change.add.push({ src: prdRoot, dst: current.root, rel: "derives" }, { src: requirement, dst: current.responsibility, rel: "derives" });
     else change.add.push({ src: parent.responsibility, dst: current.root, rel: "decomposes" });
     const api = `export function layer${index}(input: string): Promise<string>;`;
+    const secondaryApi = withReferenceReceipt
+      ? "export type EvidenceOperand = number;\nexport function multiply(a: EvidenceOperand, b: EvidenceOperand): number;"
+      : "export function multiply(a: number, b: number): number;";
+    if (withReferenceReceipt) {
+      change.add.push({ src: requirement, dst: secondary, rel: "derives" },
+        { src: current.responsibility, dst: secondary, rel: "depends_on" });
+      change.interfaceExports.set.push({ boundary: secondary, symbol: "EvidenceOperand", definition: secondary, implementation: secondary });
+      change.dependencyUses.set.push({ consumer: current.responsibility, provider: secondary, symbols: ["EvidenceOperand", "multiply"],
+        boundaryConsumer: current.responsibility, boundaryProvider: secondary });
+    }
     await apply(fixture, "fsd", parent === undefined ? { kind: "fsd", file: current.file, parent: prdRoot } : { kind: "decompose", file: current.file, parent: parent.responsibility, childRoot: current.root }, {
       graph: change, decisions: [add(current.root, current.file, fsdChunk(current.root, "实际模块根"), null),
         add(current.responsibility, current.file, fsdChunk(current.responsibility, "实际组合职责", api), current.root),
-        add(secondary, current.file, fsdChunk(secondary, "独立次要实现职责", "export function multiply(a: number, b: number): number;"), current.responsibility),
+        add(secondary, current.file, fsdChunk(secondary, "独立次要实现职责", secondaryApi), current.responsibility),
         add(current.test, current.file, fsdChunk(current.test, "TEST 独立模块场景"), secondary)] });
   }
   const fsd = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: VERSION } }), "actual FSD source");
@@ -323,6 +436,10 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3): Promise<Fixture>
   }
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm actual TDD").phase).toBe("tdd-confirm");
   for (const [file, target, content] of [[IMPL_FILE, IMPL_ARTIFACT, IMPLEMENTATION], [SECONDARY_FILE, SECONDARY_ARTIFACT, SECONDARY_BYTES], ...modules.map((current) => [current.testFile, current.artifact, TEST_PROGRAM])]) {
+    if (withReferenceReceipt && file === IMPL_FILE) {
+      await recordReferencedImplementation(fixture, `${IMPLEMENTATION}const sum = module.exports.sum;\nmodule.exports.sum = (a, b) => require('./secondary.cjs').multiply(sum(a, b), 1);\n`);
+      continue;
+    }
     const prepared = data(await prepareGeneration({ project: fixture.project, tdd: file! }), "actual generation delivery");
     if (prepared.mode !== "prepare") throw new Error("Generation returned a receipt before writing an artifact");
     const artifact = path.join(fixture.project.cwd, target!); fs.mkdirSync(path.dirname(artifact), { recursive: true }); fs.writeFileSync(artifact, content!);
@@ -332,8 +449,8 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3): Promise<Fixture>
   expect(data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: VERSION } }), "actual generation records").check.passed).toBe(true);
   return fixture;
 }
-async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1): Promise<T> {
-  return withSandbox(async (sandbox) => work(await makeFixture(sandbox, depth)));
+async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1, withReferenceReceipt = false): Promise<T> {
+  return withSandbox(async (sandbox) => work(await makeFixture(sandbox, depth, withReferenceReceipt)));
 }
 function events(fixture: Fixture): Event[] {
   const file = path.join(fixture.project.cwd, "run-events.jsonl");
@@ -730,7 +847,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       await assertHistoricalCompatibility(fixture, firstConfirmation.acceptance.evidence, plan, secondConfirmation.acceptance.evidence, nextPlan);
       expectHistory(allOriginalBytes);
       expect(events(fixture)).toEqual(secondVersionEvents);
-    });
+    }, 1, true);
   });
 
   it("keeps review and generation valid when the latest real test fails with unchanged fresh sources", { timeout: 180_000 }, async () => {

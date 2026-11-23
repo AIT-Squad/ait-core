@@ -26,23 +26,29 @@ import {
 } from "../foundation/io.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import type * as Foundation from "../foundation/types.js";
-import { decodeRecord, dumpModel, loadModel, saveModel } from "../foundation/yaml.js";
+import { decodeRecord, dumpModel, loadModel, loadYaml, saveModel } from "../foundation/yaml.js";
 import {
   ChunkParseError,
+  parseSpecDocument,
   parseText,
   type Chunk,
 } from "../doc-model/chunk-parser.js";
 import {
   BaselineIndexSchema,
   SpecsBaselineIndexSchema,
+  SpecsChangeHistorySchema,
   VersionIndexSchema,
-  materializeSpecStorage,
+  VersionMetaSchema,
+  encodeIndexedHistory,
+  encodeIndexedIndex,
   type BaselineChunkEntry,
   type BaselineIndex,
+  type Index,
   type Specs,
   type VersionChunkEntry,
   type VersionIndex,
   type VersionIndexStats,
+  type VersionMeta,
 } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
@@ -87,8 +93,8 @@ export class IndexError extends Error {
 export class VersionIndexError extends Error {
   readonly code = "VERSION_NOT_FOUND" as const;
 
-  constructor(version: string) {
-    super(`版本索引不存在: ${version}`);
+  constructor(version: string, file?: string) {
+    super(`版本索引不存在: ${version}${file === undefined ? "" : `: ${file}`}`);
     this.name = "VersionIndexError";
   }
 }
@@ -461,7 +467,7 @@ function planLegacyBaseline(
  * 形状。能由既有 legacy parser 无歧义取得时沿用实际层级，否则使用最小合法层级；
  * 持久化的新索引始终由 schemas.ts 的 canonical codec 唯一生成，不使用此适配值。
  */
-function compatibilityHeadingLevel(chunk: Specs.Chunk): number {
+function compatibilityHeadingLevel(chunk: Pick<Specs.Chunk, "id" | "file" | "content" | "title">): number {
   try {
     const parsed = parseText(chunk.content, chunk.file).chunks.find(
       (candidate) => candidate.id === chunk.id && candidate.heading === chunk.title,
@@ -504,40 +510,24 @@ function adaptNewBaselineIndex(
 function planNewBaseline(
   before: Specs.MutationSnapshot,
 ): Protocol.Result<BaselineRebuildPlan> {
-  const materialized = materializeSpecStorage({
-    before,
-    after: before.semantic,
-    history: before.history,
-    profileState: before.profileState,
-  });
-  if (!materialized.ok) return materialized;
-
-  const indexPath = before.storage.layout.view.indexPath;
-  const writes: Foundation.Write[] = [];
-  for (const change of materialized.data.writes.changes) {
-    if (change.path === indexPath) {
-      writes.push(change);
-      continue;
-    }
-    return resultFailure(
-      "SOURCE_INVALID",
-      `索引重建产生了索引范围外的写入: ${change.path}`,
-      { file: change.path },
-    );
+  const entry = baselineIndexEntry(before);
+  if (!entry.ok) return entry;
+  const { documents, chunks, projection } = before.semantic;
+  const ranges = new Map(documents.flatMap((document) => document.chunks.map((range) => [range.id, range] as const)));
+  const rows: Index["chunks"] = [];
+  for (const { id, file, title, summary, startLine } of chunks) {
+    const range = ranges.get(id);
+    if (range === undefined) return resultFailure("SOURCE_MISSING", "基线索引没有已核对的块范围: " + id, { file });
+    rows.push({ id, file, title, summary, startLine, range });
   }
-  if (writes.length > 1) {
-    return resultFailure(
-      "TARGET_NOT_UNIQUE",
-      `索引重建产生多个目标写入: ${indexPath}`,
-      { file: indexPath },
-    );
-  }
+  const bytes = encodeIndexedIndex({ documents: documents.map(({ file, sha256 }) => ({ file, sha256 })), chunks: rows }, projection);
+  if (!bytes.ok) return bytes;
   const index = adaptNewBaselineIndex(before.semantic);
   if (!index.ok) return index;
-  return resultSuccess({
-    index: index.data,
-    writes: { scope: materialized.data.writes.scope, changes: writes },
-  });
+  const previous = entry.data;
+  const changes: Foundation.Write[] = previous.state === "loaded" && Buffer.from(previous.bytes).equals(bytes.data) ? []
+    : [{ path: previous.path, before: beforeFor(previous), action: "write", bytes: bytes.data }];
+  return resultSuccess({ index: index.data, writes: { scope: { root: before.semantic.project.cwd }, changes } });
 }
 
 function planBaselineRebuild(
@@ -595,6 +585,81 @@ export async function rebuildBaseline(input: {
       `rebuildBaseline 发生未预期错误: ${errorMessage(error)}`,
     );
   }
+}
+
+/** Effective index of the selected current-format version, captured without opening its Markdown. */
+export async function readEffectiveIndex(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  expectedMutationRevision?: Specs.MutationRevision;
+}): Protocol.AsyncResult<{ index: Index; revision: Specs.SemanticRevision }> {
+  const selected = await readMutationSnapshot({ ...input, scope: { files: [], ids: [] } });
+  return selected.ok ? resultSuccess({ index: selected.data.index, revision: selected.data.revision }) : selected;
+}
+
+function readCurrentActionHistory(file: string, meta: VersionMeta): Specs.ChangeHistory | null {
+  const lifecycle = meta.lifecycle!;
+  const referenced = new Set([...lifecycle.committedBatchIds, ...lifecycle.invalidatedBatchIds]);
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(file);
+  } catch (error) {
+    if (isEnoent(error) && referenced.size === 0) return null;
+    throw unreadable(file, error);
+  }
+  const record = decodeRecord({ format: "json", bytes });
+  const value = record.ok ? plainDataRecord(record.data.value) : null;
+  const parsed = SpecsChangeHistorySchema.safeParse(value?.history);
+  if (value?.schema !== "ait-spec-history/1" || Object.keys(value).length !== 2 || !parsed.success) {
+    throw unreadable(file, "版本动作历史不符合 ait-spec-history/1");
+  }
+  const canonical = encodeIndexedHistory(parsed.data);
+  if (!canonical.ok || !bytes.equals(canonical.data)) {
+    throw unreadable(file, canonical.ok ? "版本动作历史未按规范编码" : canonical.error);
+  }
+  const available = new Set(parsed.data.batches.map(({ id }) => id));
+  for (const id of referenced) if (!available.has(id)) {
+    throw unreadable(file, "版本元数据引用缺失的历史批次: " + id);
+  }
+  return parsed.data;
+}
+
+function changeChunkHeading(version: string, file: string, id: string, content: string):
+  { heading: string; level: number; summary: string | null } {
+  const parsed = parseSpecDocument({ file, version: { kind: "version", id: version }, content });
+  if (!parsed.ok) throw new Error(parsed.error);
+  const chunk = parsed.data.chunks.find((candidate) => candidate.id === id);
+  if (chunk === undefined) throw new Error("历史动作正文不包含已登记的块: " + id);
+  const level = compatibilityHeadingLevel({ ...chunk, file: chunk.source.file });
+  return { heading: chunk.title, level, summary: chunk.summary };
+}
+
+function currentActionRows(meta: VersionMeta, history: Specs.ChangeHistory | null): VersionIndex {
+  const committed = new Set(meta.lifecycle!.committedBatchIds);
+  const stateById = new Map<string, VersionChunkEntry>();
+  const chunks: VersionChunkEntry[] = [];
+  for (const batch of history?.batches ?? []) {
+    for (const decision of batch.changes.decisions) {
+      if (decision.action === "keep") continue;
+      const hasBody = decision.action === "add" || decision.action === "modify";
+      const file = decision.action === "add" ? decision.placement.file
+        : decision.action === "modify" ? decision.placement?.file ?? decision.before.file : decision.before.file;
+      const body = hasBody ? changeChunkHeading(meta.version, file, decision.id, decision.content) : undefined;
+      const previous = stateById.get(decision.id);
+      const entry: VersionChunkEntry = { id: decision.id, file: hasBody ? stripMdExt(file) : null,
+        heading: body?.heading ?? null, level: body?.level ?? null,
+        summary: hasBody ? body?.summary ?? previous?.summary ?? null : null,
+        action: decision.action, state: committed.has(batch.id) ? "committed" : "working",
+        commit_id: committed.has(batch.id) ? batch.id : null, overrides: null, amends: null, insert_after: null,
+        base_hash: decision.action === "add" ? null : decision.before.range.sha256, source_req: null,
+        discussion_usage: null, metadata: { change_batch: batch.id } };
+      chunks.push(entry);
+      stateById.set(decision.id, entry);
+    }
+  }
+  return { version: 1, scope: "version", version_name: meta.version, based_on_hash: null,
+    status: meta.phase === "merged" || meta.merged_at !== null ? "merged" : "developing",
+    chunks, commits: [], stats: computeStats(chunks) };
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +736,10 @@ export class IndexManager {
    */
   queryVersion(version: string, chunkId: string): VersionChunkEntry | null {
     const matches = this.allVersionRecords(version, chunkId);
-    return matches.length === 0 ? null : latestRecord(matches);
+    if (matches.length === 0) return null;
+    const last = matches[matches.length - 1]!;
+    return typeof last.metadata.change_batch === "string" && /^chg-[0-9a-f]{64}$/.test(last.metadata.change_batch)
+      ? last : latestRecord(matches);
   }
 
   /** 按写入序返回版本索引中全部同名记录。 */
@@ -692,14 +760,24 @@ export class IndexManager {
     }
   }
 
-  /** 加载版本索引；文件不存在抛 VersionIndexError(VERSION_NOT_FOUND)，损坏抛 IndexError(INDEX_UNREADABLE)。 */
+  /** Load only this version's actions. Current-format inherited rows are effective index facts. */
   loadVersionIndex(version: string): VersionIndex {
     const p = this.indexPath(version);
+    const meta = this.readCurrentMetadata(version);
+    if (meta !== null) {
+      const historyPath = ensureWithin(this.root.root, path.join(this.root.meta, "spec-history", version + ".json"));
+      const history = readCurrentActionHistory(historyPath, meta);
+      try {
+        return currentActionRows(meta, history);
+      } catch (error) {
+        throw unreadable(historyPath, error);
+      }
+    }
     try {
       return loadModel(p, VersionIndexSchema);
     } catch (err) {
       if (isEnoent(err)) {
-        throw new VersionIndexError(version);
+        throw new VersionIndexError(version, p);
       }
       throw unreadable(p, err);
     }
@@ -711,6 +789,9 @@ export class IndexManager {
    */
   saveVersionIndex(index: VersionIndex): void {
     const p = this.indexPath(index.version_name);
+    if (this.readCurrentMetadata(index.version_name) !== null) {
+      throw new IndexError("INDEX_READONLY", "当前版本动作由已受理历史生成，索引由规格存储维护: " + p);
+    }
     let onDisk: VersionIndex | null = null;
     try {
       onDisk = loadModel(p, VersionIndexSchema);
@@ -746,6 +827,22 @@ export class IndexManager {
   // -------------------------------------------------------------------------
   // 内部辅助（不导出）
   // -------------------------------------------------------------------------
+
+  private readCurrentMetadata(version: string): VersionMeta | null {
+    if (!/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(version)) return null;
+    const file = ensureWithin(this.root.root, path.join(this.root.meta, "versions", version + ".yaml"));
+    try {
+      const raw = plainDataRecord(loadYaml(file));
+      if (raw === null || (raw.projection === undefined && raw.storage_format === undefined && raw.lifecycle === undefined)) return null;
+      const meta = VersionMetaSchema.parse(raw);
+      if (meta.version !== version) throw new Error("版本元数据与文件名不一致: " + version);
+      if (meta.lifecycle === undefined) throw new Error("当前版本缺少生命周期身份: " + version);
+      return meta;
+    } catch (error) {
+      if (isEnoent(error)) return null;
+      throw unreadable(file, error);
+    }
+  }
 
   /** 索引文件绝对路径；version 缺省为 baseline，派生路径经越界守卫。 */
   private indexPath(version?: string): string {

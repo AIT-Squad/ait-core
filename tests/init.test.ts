@@ -1413,7 +1413,7 @@ describe("module_init_init_tests", () => {
       const chunk = (id: string, title: string, body: string, fsd = false) => "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n" + (fsd ? "### 对外接口\n" : "");
       const node = (id: string, file: string, layer: Protocol.Layer, parent: string | null, role: Specs.NodeFact["role"]): Specs.NodeFact => ({ id, file, layer, containingChunk: parent, role });
       const current = async () => initData(await readSpecSnapshot({ project, version: { kind: "version", id: version } }), "actual complete initialized module snapshot");
-      async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], contents: Array<{ id: string; content: string }>, delta: Specs.GraphDelta) {
+      async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], contents: Array<{ id: string; content: string }>, delta: Specs.GraphDelta, expectedReady: readonly string[] = []) {
         const before = await current(), image = hashTree(cwd), discussion = initData(await reviewLayer({ project, layer, request, scope }), "complete native init " + layer + " discussion");
         expect(hashTree(cwd)).toEqual(image);
         // The token is opaque; the real apply owner verifies its source and
@@ -1422,7 +1422,18 @@ describe("module_init_init_tests", () => {
         expect(discussion.mode).toBe("discussion"); expect(discussion.version).toBe(version); expect(discussion.input.scope).toEqual(scope);
         expect(discussion.input.request).toBe(request);
         const document = before.documents.find((entry) => entry.file === scope.file);
-        expect([...discussion.input.requiredDecisions].sort()).toEqual((document?.chunks.map((entry) => entry.id) ?? []).sort());
+        const graphChunks = before.chunks.filter((entry) => entry.file === scope.file).map((entry) => entry.id).sort();
+        expect((document?.chunks.map((entry) => entry.id) ?? []).sort()).toEqual(graphChunks);
+        expect([...discussion.input.requiredDecisions].sort()).toEqual([...expectedReady].sort());
+        if (expectedReady.includes(leafTests)) {
+          expect(graphChunks).toEqual([leafTests, leafTests + ":TEST"]);
+          expect(discussion.input.targetStates).toEqual([expect.objectContaining({
+            file: scope.file, id: leafTests, state: "ready", sources: expect.arrayContaining([
+              expect.objectContaining({ source_id: implementation }),
+              expect.objectContaining({ source_id: implementation + ":TEST" }),
+            ]),
+          })]);
+        }
         const decisions: Specs.Decision[] = [];
         let after = document?.chunks.at(-1)?.id ?? null;
         for (const { id, content } of contents) {
@@ -1442,8 +1453,9 @@ describe("module_init_init_tests", () => {
         expect(result.revision).toMatch(/^[0-9a-f]{64}$/u);
         return result;
       }
-      async function reviewPending(layer: "fsd" | "tdd") {
+      async function reviewPending(layer: "fsd" | "tdd", expectedReady: readonly string[] = []) {
         const before = await current(), pending = initData(await readPendingLayerImpacts({ project, version }), "actual initialized layer pending");
+        expect([...new Set(pending.map((issue) => issue.chunk))].sort()).toEqual([...expectedReady].sort());
         const pendingFiles = [...new Set(pending.map((issue) => issue.file))];
         for (const file of pendingFiles) {
           const owners = before.chunks.filter((entry) => entry.file === file && entry.role === "root");
@@ -1457,7 +1469,8 @@ describe("module_init_init_tests", () => {
           const edge = parents[0]!, scope: Parameters<typeof reviewLayer>[0]["scope"] = edge.rel === "decomposes"
             ? { kind: "decompose", file: file!, parent: edge.src, childRoot: owner.id }
             : layer === "fsd" ? { kind: "fsd", file: file!, parent: edge.src } : { kind: "tdd", file: file!, parent: edge.src };
-          const reviewed = await apply(layer, scope, [], graph());
+          const readyInFile = expectedReady.filter((id) => latest.chunks.some((entry) => entry.file === file && entry.id === id));
+          const reviewed = await apply(layer, scope, [], graph(), readyInFile);
           expect(reviewed.changed).toEqual([]);
           expect(await current()).toEqual(latest);
         }
@@ -1481,7 +1494,7 @@ describe("module_init_init_tests", () => {
       const originalPrd = (await current()).documents.find((entry) => entry.file === prdScope.file);
       const repeatedInitCriterion = "2. WHEN 对已有项目普通重复初始化 THEN 系统 SHALL 保留原有规格字节和文件属主。";
       const revised = await apply("prd", prdScope, [{ id: requirement,
-        content: chunk(requirement, "可验证的模块起点", initialRequirement + "\n" + repeatedInitCriterion) }], graph());
+        content: chunk(requirement, "可验证的模块起点", initialRequirement + "\n" + repeatedInitCriterion) }], graph(), [prd, requirement]);
       expect(revised.changed).toEqual([requirement]);
       const revisedPrd = (await current()).documents.find((entry) => entry.file === prdScope.file);
       expect(revisedPrd?.content).toContain(repeatedInitCriterion);
@@ -1524,7 +1537,7 @@ describe("module_init_init_tests", () => {
       await birth(rootTests, root + ":TEST", rootTests, "quality_native_init_root", moduleCoverage(root, rootTests, []));
       await birth(leafTests, leaf + ":TEST", leafTests, "quality_native_init_leaf", moduleCoverage(leaf, leafTests, []));
       await birth(implementation, leaf + ":identity", leafTests, "unit_native_init_identity", moduleCoverage(leaf, leafTests, [implementation + ":TEST"]));
-      await reviewPending("tdd");
+      await reviewPending("tdd", [leafTests]);
       expect(initData(await confirmLayer({ project, layer: "tdd" }), "actual initialized complete file-TDD confirmation").phase).toBe("tdd-confirm");
       const final = await current(); expect(final.chunks).toHaveLength(14); expect(final.artifacts).toHaveLength(3); expect(final.testCoverage).toHaveLength(5);
       expect(initData(await readPendingLayerImpacts({ project, version }), "actual fully confirmed initialized pending")).toEqual([]);

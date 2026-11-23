@@ -280,7 +280,6 @@ describe("legacy compatibility and stable public contracts", () => {
     const inspectVersion: (input: T.InspectVersionInput) => T.R<T.VersionInspection & T.EvolutionInspection> = core.version.inspect;
     expectTypeOf(inspectVersion).returns.toEqualTypeOf<T.R<T.VersionInspection & T.EvolutionInspection>>();
     for (const layer of [core.prd, core.fsd, core.tdd]) {
-      expectTypeOf(layer.create).returns.toEqualTypeOf<T.R<T.DocumentResult>>();
       expectTypeOf(layer.revert).returns.toEqualTypeOf<T.R<T.LayerRevertResult>>();
     }
     expectTypeOf(core.prd.confirm).returns.toEqualTypeOf<T.R<T.LayerConfirmResult>>();
@@ -292,7 +291,6 @@ describe("legacy compatibility and stable public contracts", () => {
       batch_id: string; source_id: string; source_revision: string; revision: string;
       target_ids: string[]; reasons: string[]; before: string | null; after: string | null;
     }> | undefined>();
-    expectTypeOf(core.fsd.decompose).returns.toEqualTypeOf<T.R<T.DecomposeResult>>();
     expectTypeOf(core.graph.query).returns.toEqualTypeOf<T.R<T.DepsResult>>();
     expectTypeOf(core.graph.impact).returns.toEqualTypeOf<T.R<T.ImpactResult>>();
     expectTypeOf(core.graph.sync).returns.toEqualTypeOf<T.R<T.SpecGraph>>();
@@ -321,6 +319,26 @@ describe("legacy compatibility and stable public contracts", () => {
     expectTypeOf(core.guard.evaluate).returns.toEqualTypeOf<T.ApiResult<T.GuardDecision>>();
     // Compile-only consumers also lock overload narrowing and forbidden inputs.
     const compileOnly = (): void => {
+      const analysis = { protocol: "spec-evolution/1", kind: "analyze" } as const;
+      const prdAnalysis = { ...analysis, userRequest: "Review the existing requirement" };
+      const contentMode: "inline" | "references" = Math.random() > 0.5 ? "inline" : "references";
+      const decomposition = { parentSplit: FSD + ":branch", childRootId: CHILD };
+      expectTypeOf(core.prd.create({ id: PRD })).toEqualTypeOf<T.R<T.DocumentResult>>();
+      expectTypeOf(core.prd.create({ id: PRD, evolution: { ...prdAnalysis, contentMode: "inline" } })).toEqualTypeOf<T.R<T.DocumentResult>>();
+      expectTypeOf(core.prd.create({ id: PRD, evolution: { ...prdAnalysis, contentMode: "references" } })).toEqualTypeOf<T.R<T.ReferencedDiscussion>>();
+      expectTypeOf(core.prd.create({ id: PRD, evolution: { ...prdAnalysis, contentMode } })).toEqualTypeOf<T.R<T.DocumentResult | T.ReferencedDiscussion>>();
+      for (const [layer, id] of [[core.fsd, FSD], [core.tdd, TDD]] as const) {
+        expectTypeOf(layer.create({ id, evolution: analysis })).toEqualTypeOf<T.R<T.DocumentResult>>();
+        expectTypeOf(layer.create({ id, evolution: { ...analysis, contentMode: "inline" } })).toEqualTypeOf<T.R<T.DocumentResult>>();
+        expectTypeOf(layer.create({ id, evolution: { ...analysis, contentMode: "references" } })).toEqualTypeOf<T.R<T.ReferencedDiscussion>>();
+        expectTypeOf(layer.create({ id, evolution: { ...analysis, contentMode } })).toEqualTypeOf<T.R<T.DocumentResult | T.ReferencedDiscussion>>();
+      }
+      expectTypeOf(core.fsd.decompose(decomposition)).toEqualTypeOf<T.R<T.DecomposeResult>>();
+      expectTypeOf(core.fsd.decompose({ ...decomposition, evolution: { ...analysis, contentMode: "inline" } })).toEqualTypeOf<T.R<T.DecomposeResult>>();
+      expectTypeOf(core.fsd.decompose({ ...decomposition, evolution: { ...analysis, contentMode: "references" } })).toEqualTypeOf<T.R<T.ReferencedDiscussion>>();
+      expectTypeOf(core.fsd.decompose({ ...decomposition, evolution: { ...analysis, contentMode } })).toEqualTypeOf<T.R<T.DecomposeResult | T.ReferencedDiscussion>>();
+      // @ts-expect-error Only analysis selects the discussion representation.
+      core.fsd.create({ id: FSD, contextToken: "opaque", evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: {} as T.GraphChanges, contentMode: "references" } });
       expectTypeOf(core.graph.export()).toEqualTypeOf<T.R<T.SpecGraph>>();
       expectTypeOf(core.graph.export({ version: VERSION, includePendingOrigins: false })).toEqualTypeOf<T.R<T.SpecGraph>>();
       expectTypeOf(core.graph.export({ version: VERSION, includePendingOrigins: true })).toEqualTypeOf<T.R<T.GraphExportResult>>();
@@ -466,6 +484,7 @@ describe("legacy compatibility and stable public contracts", () => {
       const analyze = { protocol: "spec-evolution/1", kind: "analyze", originId: original };
       const apply = { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: changes };
       for (const evolution of [{ ...analyze, originResolution: { action: "retain" } }, { ...analyze, unsupported: true },
+        { ...analyze, contentMode: "compact" }, { ...analyze, contentMode: null }, { ...apply, contentMode: "inline" },
         { ...apply, originId: original }, { ...apply, originResolution: { action: "delete" } },
         { ...apply, originId: original, originResolution: { action: "retain", unsupported: true } }]) {
         error(await lower({ id: FSD, ...(evolution.kind === "apply" ? { contextToken: "opaque" } : {}), evolution }), "USAGE_ERROR");
@@ -478,6 +497,7 @@ describe("legacy compatibility and stable public contracts", () => {
         [f.core.fsd.create, { id: FSD, contextToken: "opaque", evolution: { ...apply, mutationId: "retired" } }],
         [f.core.fsd.create, { id: FSD, evolution: { protocol: "spec-evolution/1", kind: "analyze", upstream_changes: [] } }],
         [f.core.fsd.confirm, { confirmed_batches: [] }],
+        [f.core.delivery.prepare, { tddRootId: TDD, contentMode: "compact" }],
         [f.core.version.confirm, { version: VERSION, acceptance: { ran: true, passed: true, exitCode: 0 } }],
         [f.core.acceptance.set, { command: "never executed", plan: { protocol: "spec-evolution/1", version: VERSION, mutationId: "retired", runs: [] } }],
       ] as const) error(await (method as (input: unknown) => T.R<object>)(input), "USAGE_ERROR");
@@ -1198,6 +1218,8 @@ describe("module_api_api_tests", () => {
     // Timing evidence stays outside the governed project and both output pipes.
     const actual = await node(cwd, `const traceFile=${JSON.stringify(traceFile)},expectedWindowsShell=${JSON.stringify(expectedWindowsShell)};\n` + String.raw`
 const {createCoreApi,dispatch}=await import(entry);
+const {spawnSync}=await import('node:child_process');
+const {fileURLToPath}=await import('node:url');
 if(process.platform==='win32'){assert.deepEqual(Object.keys(process.env).filter(key=>key.toUpperCase()==='COMSPEC'),['COMSPEC']);assert.equal(process.env.COMSPEC,expectedWindowsShell);assert.deepEqual(Object.keys(process.env).filter(key=>key.toUpperCase()==='SYSTEMROOT'),['SYSTEMROOT']);}
 const trace=record=>fs.appendFileSync(traceFile,JSON.stringify({at:new Date().toISOString(),...record})+'\n');
 const raw=createCoreApi({onProgress:event=>trace({kind:'progress',...event})});
@@ -1209,19 +1231,40 @@ const core=Object.fromEntries(Object.entries(raw).map(([group,methods])=>[group,
 const value=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
 const version='v1.0',request='完整公共接口初建，含文件级单元测试和整个模块的独立验收。';
 const prd='[PRD]-new_api',fsd='[FSD]-new_api',tdd='[TDD]-new_api',tests='[TDD]-new_api_tests';
+const requirement=prd+':generate',auditRequirement=prd+':audit';
+const engine=fsd+':engine',auditor=fsd+':auditor',moduleTest=fsd+':TEST';
+const inputAudit=tdd+':input_audit';
 const target='src/new_api.mjs',testTarget='tests/new_api.test.mjs',fence=String.fromCharCode(96).repeat(3);
 const file=id=>(id.startsWith('[PRD]')?'prd/':id.startsWith('[FSD]')?'fsd/':'tdd/')+id+'.md';
 const graph=()=>({nodes:{set:[],remove:[]},add:[],remove:[],artifacts:{set:[],remove:[]},tests:{set:[],remove:[]},interfaces:{set:[],remove:[]},uses:{set:[],remove:[]}});
 const chunk=(id,title,text,interfaceText)=>'<!-- @id:'+id+' -->\n## '+title+'\n'+text+'\n'+(interfaceText===undefined?'':'### 对外接口\n'+interfaceText+'\n');
 const node=(id,layer,parent,role)=>({id,file:file(layer==='prd'?prd:layer==='fsd'?fsd:id.split(':')[0]),layer,containing_chunk:parent,role});
-const moduleCoverage=units=>({test_chunk:fsd+':TEST',kind:'module',subjects:[fsd+':engine'],test_tdd_roots:[tests],child_tests:[],unit_targets:units,runs:[{id:'module_new_api',test_tdd_root:tests,scenario_chunk:tests+':TEST'}]});
+const moduleCoverage=units=>({
+  test_chunk:moduleTest,kind:'module',subjects:[auditor,engine],test_tdd_roots:[tests],
+  child_tests:[],unit_targets:units,runs:[{id:'module_new_api',test_tdd_root:tests,scenario_chunk:tests+':TEST'}],
+});
 const unitCoverage=(id,run)=>({test_chunk:id+':TEST',kind:'unit',subjects:[id],test_tdd_roots:[tests],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:tests,scenario_chunk:null}]});
 const analyzeLower={protocol:'spec-evolution/1',kind:'analyze'};
 const lowerInput=(id,parent)=>({id,parent,evolution:analyzeLower});
-async function discussCli(layer,id,parent,evolution=analyzeLower){
+function cliProcess(args,expectedStatus=0){
+  const temp=path.dirname(traceFile);
+  const bin=fileURLToPath(new URL('./bin.js',entry));
+  const result=spawnSync(process.execPath,[bin,...args],{encoding:'utf8',windowsHide:true,timeout:20_000,
+    env:{...process.env,TMP:temp,TEMP:temp,TMPDIR:temp}});
+  assert.ifError(result.error);
+  assert.equal(result.status,expectedStatus,result.stdout+result.stderr);
+  const lines=result.stdout.trimEnd().split(/\r?\n/u);
+  assert.equal(lines.length,1,result.stdout);
+  return JSON.parse(lines[0]);
+}
+function downstreamArgs(layer,id,parent,evolution,token){
   const source=path.join(path.dirname(traceFile),'downstream-evolution.json');
   fs.writeFileSync(source,JSON.stringify(evolution));
-  return dispatch([layer,'create',id,'--parent',parent,'--evolution-file',source]);
+  return [layer,'create',id,'--parent',parent,'--evolution-file',source,
+    ...(token===undefined?[]:['--context-token',token])];
+}
+function discussCli(layer,id,parent,evolution=analyzeLower){
+  return dispatch(downstreamArgs(layer,id,parent,evolution));
 }
 function assertLayerConfirmation(result,version,layer,expectedChunks,batchCount){
   assert.equal(result.version,version);
@@ -1250,6 +1293,32 @@ function assertSource(context,sourceId,before,after,targetId){
   assert.equal(new Set(change.reasons).size,change.reasons.length);
   return change;
 }
+function referenceReader(texts){
+  assert.ok(Array.isArray(texts)&&texts.every(text=>typeof text==='string'));
+  assert.equal(new Set(texts).size,texts.length);
+  const buffers=texts.map(text=>Buffer.from(text,'utf8'));
+  const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+  return ({text_index,start_byte,end_byte})=>{
+    assert.ok([text_index,start_byte,end_byte].every(Number.isSafeInteger));
+    const bytes=buffers[text_index];
+    assert.ok(bytes!==undefined&&start_byte>=0&&end_byte>=start_byte&&end_byte<=bytes.length);
+    return decoder.decode(bytes.subarray(start_byte,end_byte));
+  };
+}
+function assertDiscussionReferences(inline,referenced){
+  const {mode,texts,background_refs,evolution,...identity}=referenced;
+  assert.equal(mode,'discussion-context-references');
+  assert.equal(Object.hasOwn(referenced,'background'),false);
+  const read=referenceReader(texts);
+  const {sources,upstream_changes,...facts}=evolution;
+  const changes=upstream_changes?.map(({before_ref,after_ref,...change})=>({...change,
+    before:before_ref===null?null:read(before_ref),after:after_ref===null?null:read(after_ref),
+  }));
+  assert.deepEqual({...identity,mode:'discussion-context',background:background_refs.map(read).join(''),evolution:{...facts,
+    sources:sources.map(({content_ref,...source})=>({...source,content:read(content_ref)})),
+    ...(changes===undefined?{}:{upstream_changes:changes}),
+  }},inline);
+}
 async function assertDiscussionParity(layer,id,parent){
   const context=value(await core[layer].create(lowerInput(id,parent)));
   const cliContext=value(await discussCli(layer,id,parent));
@@ -1272,25 +1341,74 @@ async function apply(layer,id,parent,contents,changes){
   assert.deepEqual(applied.evolution.decisions.map(item=>item.id).sort(),decisions.map(item=>item.id).sort());
   return applied;
 }
+async function assertReferenceParity(layer,id,parent,inline){
+  const explicit=value(await core[layer].create({id,parent,evolution:{...analyzeLower,contentMode:'inline'}}));
+  assert.deepEqual(explicit,inline);
+  assert.deepEqual(value(cliProcess(downstreamArgs(layer,id,parent,analyzeLower))),inline);
+  const evolution={...analyzeLower,contentMode:'references'};
+  const referenced=value(await core[layer].create({id,parent,evolution}));
+  assertDiscussionReferences(inline,referenced);
+  const cliReferences=value(cliProcess(downstreamArgs(layer,id,parent,evolution)));
+  assertDiscussionReferences(inline,cliReferences);
+  return referenced;
+}
 const initialized=value(await core.project.init({name:'new_api'}));assert.equal(initialized.project_model,'spec-evolution/1');assert.equal(initialized.specification_state,'empty');assert.equal(initialized.chunks,0);
-const policy=value(await core.governance.getPolicy());assert.equal(policy.capabilities.spec_evolution,1);value(await core.version.create({version}));
-let changes=graph();changes.nodes.set=[node(prd,'prd',null,'root'),node(prd+':generate','prd',prd,'responsibility')];
-await apply('prd',prd,undefined,[{id:prd,content:chunk(prd,'公共产品规划','保持一份PRD、模块TEST与逐文件交付的完整边界。')},{id:prd+':generate',content:chunk(prd+':generate','完整公共消费','**用户故事:** 作为开发者，我希望使用完整公共接口生成和验证文件，以便持续迭代。\n#### 验收标准\n1. WHEN 提交完整设计 THEN 系统 SHALL 提供可校验交付和真实逐项验收。')}],changes);
-assertLayerConfirmation(value(await core.prd.confirm()),version,'prd',[prd,prd+':generate'],1);
-changes=graph();changes.nodes.set=[node(fsd,'fsd',null,'root'),node(fsd+':engine','fsd',fsd,'responsibility'),node(fsd+':TEST','fsd',fsd,'test')];changes.add=[{src:prd,dst:fsd,rel:'derives'},{src:prd+':generate',dst:fsd+':engine',rel:'derives'}];
-await apply('fsd',fsd,prd,[{id:fsd,content:chunk(fsd,'可复用模块','提供问候和完整模块验收。','')},{id:fsd+':engine',content:chunk(fsd+':engine','问候接口','name必填字符串，无默认；返回字符串问候；非法输入USAGE_ERROR，关闭状态PHASE_NOT_OPEN，依赖不可用SERVICE_UNAVAILABLE。','export function greet(name: string): string;')},{id:fsd+':TEST',content:chunk(fsd+':TEST','模块独立TEST','实际验收本模块，单元通过不代替模块通过。','')}],changes);
+const policy=value(await core.governance.getPolicy());
+assert.equal(policy.capabilities.spec_evolution,1);
+assert.equal(policy.capabilities.chunk_readiness,1);
+assert.equal(policy.capabilities.context_references,1);
+assert.deepEqual(value(cliProcess(['version','status','--capabilities'])).capabilities,policy.capabilities);
+value(await core.version.create({version}));
+const auditRequest=chunk(auditRequirement,'追溯审核','**用户故事:** 作为开发者，我希望问候设计具有独立的追溯审核，以便发现无效输入。\n#### 验收标准\n1. WHEN 使用公开问候契约 THEN 系统 SHALL 检查输入。');
+let changes=graph();changes.nodes.set=[node(prd,'prd',null,'root'),node(auditRequirement,'prd',prd,'responsibility'),node(requirement,'prd',prd,'responsibility')];
+await apply('prd',prd,undefined,[
+  {id:prd,content:chunk(prd,'公共产品规划','保持一份PRD、模块TEST与逐文件交付的完整边界。')},
+  {id:auditRequirement,content:auditRequest},
+  {id:requirement,content:chunk(requirement,'完整公共消费','**用户故事:** 作为开发者，我希望使用完整公共接口生成和验证文件，以便持续迭代。\n#### 验收标准\n1. WHEN 提交完整设计 THEN 系统 SHALL 提供可校验交付和真实逐项验收。')},
+],changes);
+assertLayerConfirmation(value(await core.prd.confirm()),version,'prd',[prd,auditRequirement,requirement],1);
+const firstFsd=value(await core.fsd.create(lowerInput(fsd,prd)));
+assertSource(firstFsd,auditRequirement,null,auditRequest);
+const firstFsdReferences=value(await core.fsd.create({id:fsd,parent:prd,evolution:{...analyzeLower,contentMode:'references'}}));
+assertDiscussionReferences(firstFsd,firstFsdReferences);
+assert.equal(firstFsdReferences.evolution.upstream_changes.find(change=>change.source_id===auditRequirement).before_ref,null);
+changes=graph();
+changes.nodes.set=[node(fsd,'fsd',null,'root'),node(auditor,'fsd',fsd,'responsibility'),node(engine,'fsd',fsd,'responsibility'),node(moduleTest,'fsd',fsd,'test')];
+changes.add=[{src:prd,dst:fsd,rel:'derives'},{src:requirement,dst:engine,rel:'derives'},
+  {src:requirement,dst:auditor,rel:'derives'},{src:auditRequirement,dst:auditor,rel:'derives'},
+  {src:auditor,dst:engine,rel:'depends_on'}];
+changes.interfaces.set=[{boundary_chunk:engine,definition_chunk:engine,implementation_chunk:engine,symbol:'greet'}];
+changes.uses.set=[{consumer_chunk:auditor,provider_chunk:engine,boundary_consumer:auditor,boundary_provider:engine,symbols:['greet']}];
+const auditDesign=chunk(auditor,'问候追溯审核','依赖 greet 的公开接口审核字符串输入与错误约定。','');
+const originalSignature='export function greet(name: string): string;';
+const moduleTestContent=chunk(moduleTest,'模块独立TEST','实际验收本模块，单元通过不代替模块通过。','');
+await apply('fsd',fsd,prd,[
+  {id:fsd,content:chunk(fsd,'可复用模块','提供问候和完整模块验收。','')},
+  {id:auditor,content:auditDesign},
+  {id:engine,content:chunk(engine,'问候接口','name必填字符串，无默认；返回字符串问候；非法输入USAGE_ERROR，关闭状态PHASE_NOT_OPEN，依赖不可用SERVICE_UNAVAILABLE。',originalSignature)},
+  {id:moduleTest,content:moduleTestContent},
+],changes);
 function reviewSubmission(review,mutationId){return {protocol:'interface-review/1',mutationId,requestFingerprint:review.request_fingerprint,reviewer:{kind:'model',identity:'public-module-consumer'},items:review.targets.map(target=>{const source=review.sources.find(item=>item.chunk_id===target.target_chunk);assert.ok(source);const line=source.content.split('\n').findIndex(text=>text.includes('export function'))+1;assert.ok(line>0);const anchor={sourceId:source.source_id,startLine:line,endLine:line};return {targetChunk:target.target_chunk,sourceFingerprint:target.source_fingerprint,checks:target.criteria.map(criterion=>({criterion,verdict:'supported',rationale:'实际字符串输入、结果、拒绝、顺序与依赖失败处理界限逐项明确。',anchors:[anchor]})),scenarios:target.required_scenario_kinds.map((kind,index)=>({id:kind+'_'+index,kind,api:'greet',inputJson:JSON.stringify(kind==='invalid_input'?42:kind==='state_boundary'?'closed':kind==='failure_recovery'?'unavailable':'Ada'),expectedResultJson:JSON.stringify(kind==='success'||kind==='compatibility'?'Hello, Ada!':{settled:'rejected',error:{code:kind==='invalid_input'?'USAGE_ERROR':kind==='state_boundary'?'PHASE_NOT_OPEN':'SERVICE_UNAVAILABLE'}}),continuation:'读取结果；依赖失败时报告原因，条件满足后发起新调用。',basis:[anchor]}))};})};}
 const review=value(await core.fsd.confirm({reviewContext:true}));
 const fsdConfirmed=value(await core.fsd.confirm({review:reviewSubmission(review,'public-new-review')}));
-assertLayerConfirmation(fsdConfirmed,version,'fsd',[fsd,fsd+':engine',fsd+':TEST'],1);
+assertLayerConfirmation(fsdConfirmed,version,'fsd',[fsd,auditor,engine,moduleTest],1);
 assert.equal(fsdConfirmed.interface_review.state,'valid');
 assert.equal(Object.hasOwn(review,'confirmed_batches'),false);
+const initialTestContext=await assertDiscussionParity('tdd',tests,moduleTest);
+const initialTestSource=assertSource(initialTestContext,moduleTest,null,moduleTestContent);
+assert.ok(fsdConfirmed.confirmed_batches.includes(initialTestSource.batch_id));
 changes=graph();changes.nodes.set=[node(tests,'tdd',null,'root'),node(tests+':TEST','tdd',tests,'test')];changes.add=[{src:fsd+':TEST',dst:tests,rel:'details'}];changes.artifacts.set=[{tdd_root:tests,target_file:testTarget}];changes.tests.set=[moduleCoverage([]),unitCoverage(tests,'quality_new_api')];
 await apply('tdd',tests,fsd+':TEST',[{id:tests,content:chunk(tests,'独立测试制品',fence+'yaml\ntarget_file: '+testTarget+'\n'+fence+'\nNode标准testrunner实际断言模块成功、输入拒绝和依赖失败。')},{id:tests+':TEST',content:chunk(tests+':TEST','测试文件质量','1. 执行 node --test tests/new_api.test.mjs，必须收集并运行 actual module and unit cases 真实用例，不使用 only、skip 或 todo。\n2. 用例必须导入 src/new_api.mjs 的真实 greet，断言 greet("Ada") 等于 "Hello, Ada!"。\n3. 同一真实用例逐项断言 greet(42)、greet("closed")、greet("unavailable") 分别抛出 USAGE_ERROR、PHASE_NOT_OPEN、SERVICE_UNAVAILABLE。\n4. 所有断言成功时 Node 测试进程退出码为 0；任一断言失败时必须退出非 0，不能吞掉失败或直接伪报通过。')}],changes);
-changes=graph();changes.nodes.set=[node(tdd,'tdd',null,'root'),node(tdd+':TEST','tdd',tdd,'test')];changes.add=[{src:fsd+':engine',dst:tdd,rel:'details'}];changes.artifacts.set=[{tdd_root:tdd,target_file:target}];changes.tests.set=[unitCoverage(tdd,'unit_new_api'),moduleCoverage([tdd+':TEST'])];
-await apply('tdd',tdd,fsd+':engine',[{id:tdd,content:chunk(tdd,'单文件实现',fence+'yaml\ntarget_file: '+target+'\n'+fence+'\n导出greet；完整规格结束标记：雪 🧪 é。')},{id:tdd+':TEST',content:chunk(tdd+':TEST','文件单元TEST','1. tests/new_api.test.mjs 调用真实 greet("Ada")，断言返回精确字符串 "Hello, Ada!"。\n2. 调用 greet(42)，断言同步抛出 code 为 USAGE_ERROR 的异常。\n3. 调用 greet("closed")，断言同步抛出 code 为 PHASE_NOT_OPEN 的异常。\n4. 调用 greet("unavailable")，断言同步抛出 code 为 SERVICE_UNAVAILABLE 的异常；四项均通过后独立 Node 测试进程才能退出 0。')}],changes);
+changes=graph();
+changes.nodes.set=[node(tdd,'tdd',null,'root'),node(inputAudit,'tdd',tdd,'responsibility'),node(tdd+':TEST','tdd',tdd,'test')];
+changes.add=[{src:engine,dst:tdd,rel:'details'},{src:auditor,dst:inputAudit,rel:'details'}];
+changes.artifacts.set=[{tdd_root:tdd,target_file:target}];
+changes.tests.set=[unitCoverage(tdd,'unit_new_api'),moduleCoverage([tdd+':TEST'])];
+await apply('tdd',tdd,fsd+':engine',[{id:tdd,content:chunk(tdd,'单文件实现',fence+'yaml\ntarget_file: '+target+'\n'+fence+'\n导出greet；完整规格结束标记：雪 🧪 é。')},
+  {id:inputAudit,content:chunk(inputAudit,'问候输入与错误审核','greet 在生成问候前验证输入类型。非字符串同步抛出 USAGE_ERROR，关闭状态和依赖不可用分别抛出 PHASE_NOT_OPEN 和 SERVICE_UNAVAILABLE。文件单元 TEST 使用实际 greet 核对三个错误码。')},
+  {id:tdd+':TEST',content:chunk(tdd+':TEST','文件单元TEST','1. tests/new_api.test.mjs 调用真实 greet("Ada")，断言返回精确字符串 "Hello, Ada!"。\n2. 调用 greet(42)，断言同步抛出 code 为 USAGE_ERROR 的异常。\n3. 调用 greet("closed")，断言同步抛出 code 为 PHASE_NOT_OPEN 的异常。\n4. 调用 greet("unavailable")，断言同步抛出 code 为 SERVICE_UNAVAILABLE 的异常；四项均通过后独立 Node 测试进程才能退出 0。')}],changes);
 await apply('tdd',tests,fsd+':TEST',[],graph());
-assertLayerConfirmation(value(await dispatch(['tdd','confirm'])),version,'tdd',[tdd,tdd+':TEST',tests,tests+':TEST'],2);
+assertLayerConfirmation(value(await dispatch(['tdd','confirm'])),version,'tdd',[tdd,inputAudit,tdd+':TEST',tests,tests+':TEST'],2);
 const runTrace=path.join(path.dirname(traceFile),'actual-test-runs.txt');
 const failAt=path.join(path.dirname(traceFile),'fail-run.txt');
 const readRuns=()=>fs.existsSync(runTrace)?fs.readFileSync(runTrace,'utf8').trim().split('\n'):[];
@@ -1416,7 +1534,6 @@ const discuss=()=>core.prd.create({id:prd,evolution:analyze});
 const first=value(await discuss());
 assert.ok(first.background.includes('完整公共消费'));
 assert.ok(first.evolution.sources.some(source=>source.projection==='document'&&source.file===file(prd)));
-const requirement=prd+':generate';
 const modify={id:requirement,action:'modify',reason:'修改已有需求',before_hash:first.evolution.required_decisions.find(item=>item.id===requirement).before_hash,
   content:chunk(requirement,'连续演进公共消费','**用户故事:** 作为开发者，我希望沿原模块处理修改，以便保持可追溯的持续演进。\n#### 验收标准\n1. WHEN 更新既有公共需求 THEN 系统 SHALL 保留对应的模块与可核验制品。')};
 const applyPrd=(context,decisions,delta=graph())=>({id:prd,contextToken:context.context_token,
@@ -1463,7 +1580,15 @@ for(const send of [input=>core.prd.create(input),applyCli]){
   assert.equal(refusal.ok,false,JSON.stringify(refusal));assert.equal(refusal.code,'USAGE_ERROR');assert.deepEqual(readWorkspace(),beforeRejected);
   const sameText=await send(applyPrd(first,[{...modify,content:unchangedContent}]));
   assert.equal(sameText.ok,false,JSON.stringify(sameText));assert.equal(sameText.code,'SPEC_INVALID');assert.deepEqual(readWorkspace(),beforeRejected);
-  const unlinkModule=graph();unlinkModule.remove=[{src:prd,dst:fsd,rel:'derives'},{src:requirement,dst:fsd+':engine',rel:'derives'}];
+  const specsByUri=new Map(baselineGraph.specs.map(spec=>[spec.uri,spec]));
+  const unlinkModule=graph();
+  unlinkModule.remove=baselineGraph.edges.flatMap(({src,dst,rel})=>{
+    const source=specsByUri.get(src),destination=specsByUri.get(dst);
+    if(rel!=='derives'||source?.file!==file(prd)||destination?.file!==file(fsd)) return [];
+    return [{src:source.chunk_id,dst:destination.chunk_id,rel}];
+  });
+  assert.deepEqual(unlinkModule.remove.map(({src,dst})=>[src,dst]).sort(),
+    [[prd,fsd],[requirement,engine],[requirement,auditor],[auditRequirement,auditor]].sort());
   const unlinked=await send(applyPrd(first,[modify],unlinkModule));
   assert.equal(unlinked.ok,false,JSON.stringify(unlinked));assert.equal(unlinked.code,'SPEC_INVALID');assert.deepEqual(readWorkspace(),beforeRejected);
 }
@@ -1471,10 +1596,15 @@ const modified=value(await core.prd.create(applyPrd(first,[modify])));
 assert.deepEqual(modified.evolution.decisions,[{id:requirement,action:'modify'}]);assert.deepEqual(modified.chunks,[requirement]);
 assert.deepEqual(value(await core.version.status({version:next})).by_action,{modify:1});
 let current=value(await discuss());
-const cliRootChange={id:prd,action:'modify',reason:'补充连续维护范围',before_hash:current.evolution.required_decisions.find(item=>item.id===prd).before_hash,
-  content:chunk(prd,'公共产品规划','保持一份 PRD。模块 TEST 和逐文件交付覆盖初建与连续维护。')};
-const cliWritten=value(await applyCli(applyPrd(current,[cliRootChange])));
-assert.deepEqual(cliWritten.evolution.decisions,[{id:prd,action:'modify'}]);assert.deepEqual(cliWritten.chunks,[prd]);
+const auditStart=completePrd.content.indexOf('<!-- @id:'+auditRequirement+' -->');
+assert.ok(auditStart>=0&&auditStart<requirementStart);
+const beforeAudit=completePrd.content.slice(auditStart,requirementStart);
+const auditEdit={id:auditRequirement,action:'modify',reason:'提供独立的审核事实',
+  before_hash:current.evolution.required_decisions.find(item=>item.id===auditRequirement).before_hash,
+  content:auditRequest.replace('检查输入。','检查输入。\n保留审核凭证 雪 🧪 é。')};
+const cliWritten=value(await applyCli(applyPrd(current,[auditEdit])));
+assert.deepEqual(cliWritten.evolution.decisions,[{id:auditRequirement,action:'modify'}]);
+assert.deepEqual(cliWritten.chunks,[auditRequirement]);
 for(const send of [input=>core.prd.create(input),applyCli]){
   current=value(await discuss());
   const unchanged=value(await send(applyPrd(current,[])));
@@ -1495,60 +1625,189 @@ async function assertPhaseRefusal(layer,id,parent){
   assert.deepEqual(await discussCli(layer,id,parent),result);
   assert.deepEqual(readWorkspace(),before);
 }
-async function applyLower(layer,id,parent,context,decisions=[]){
-  const evolution={protocol:'spec-evolution/1',kind:'apply',decisions,graph:graph()};
+async function applyLower(layer,id,parent,context,decisions=[],delta=graph()){
+  const evolution={protocol:'spec-evolution/1',kind:'apply',decisions,graph:delta};
   const result=value(await core[layer].create({id,parent,contextToken:context.context_token,evolution}));
   assert.equal(result.mode,'written');
   assert.deepEqual([...result.chunks].sort(),decisions.map(decision=>decision.id).sort());
   return result;
 }
+const fileTargets=(pending)=>pending.filter(scope=>scope.file===file(fsd)).flatMap(scope=>scope.targets??[])
+  .sort((left,right)=>left.id.localeCompare(right.id));
+const inspectTargets=async()=>fileTargets(value(await core.version.inspect({version:next})).evolution.pending);
+const emptyApply={protocol:'spec-evolution/1',kind:'apply',decisions:[],graph:graph()};
+const lowerApply=(context,evolution=emptyApply)=>core.fsd.create({id:fsd,parent:prd,contextToken:context.context_token,evolution});
+
 await assertPhaseRefusal('fsd',fsd,prd);
 const nextPrd=value(await dispatch(['prd','confirm']));
-assertLayerConfirmation(nextPrd,next,'prd',[prd,requirement],2);
-const fsdContext=await assertDiscussionParity('fsd',fsd,prd);
+assertLayerConfirmation(nextPrd,next,'prd',[requirement,auditRequirement],2);
+const fsdContext=value(await core.fsd.create(lowerInput(fsd,prd)));
 assert.equal(fsdContext.evolution.original_request,nextRequest);
 assert.ok(fsdContext.evolution.sources.some(source=>source.view==='current'&&source.file===file(prd)&&source.content.includes('连续演进公共消费')));
-const prdSource=assertSource(fsdContext,requirement,unchangedContent,modify.content,fsd+':engine');
-assert.ok(nextPrd.confirmed_batches.includes(prdSource.batch_id),JSON.stringify({confirmed:nextPrd.confirmed_batches,source:prdSource.batch_id}));
+const prdSource=assertSource(fsdContext,requirement,unchangedContent,modify.content,engine);
+const auditSource=assertSource(fsdContext,auditRequirement,beforeAudit,auditEdit.content,auditor);
+for(const {batch_id} of [prdSource,auditSource]) assert.ok(nextPrd.confirmed_batches.includes(batch_id));
+assert.notEqual(prdSource.batch_id,auditSource.batch_id);
+assert.deepEqual([...prdSource.target_ids].sort(),[auditor,engine].sort());
+assert.deepEqual(auditSource.target_ids,[auditor]);
 const forged=await discussCli('fsd',fsd,prd,{...analyzeLower,upstream_changes:[prdSource]});
 assert.equal(forged.ok,false,JSON.stringify(forged));assert.equal(forged.code,'USAGE_ERROR');
-const engine=fsd+':engine',moduleTest=fsd+':TEST';
-const fsdBefore=fsdContext.evolution.sources.find(source=>source.view==='current'&&source.projection==='document'&&source.file===file(fsd));
+
+const beforeBlocked=readWorkspace();
+const pending=await inspectTargets();
+assert.deepEqual(fileTargets(fsdContext.evolution.pending),pending);
+assert.deepEqual(fileTargets(value(cliProcess(['version','status',next,'--inspect'])).evolution.pending),pending);
+const provider=pending.find(target=>target.id===engine),consumer=pending.find(target=>target.id===auditor);
+assert.ok(provider&&consumer);
+assert.equal(provider.state,'ready');
+assert.deepEqual(provider.blocked_by,[]);
+assert.deepEqual(provider.sources.map(({source_id,batch_id})=>[source_id,batch_id]),[[requirement,prdSource.batch_id]]);
+assert.equal(consumer.state,'blocked');
+assert.deepEqual(consumer.blocked_by,[engine]);
+assert.deepEqual(consumer.sources.map(({source_id,batch_id})=>[source_id,batch_id]).sort(),
+  [[requirement,prdSource.batch_id],[auditRequirement,auditSource.batch_id]].sort());
+for(const source of [...provider.sources,...consumer.sources]) assert.match(source.confirmation_id,/^[a-f0-9]{64}$/u);
+assert.ok(fsdContext.evolution.required_decisions.some(({id})=>id===engine));
+assert.equal(fsdContext.evolution.required_decisions.some(({id})=>id===auditor),false);
+const referenced=await assertReferenceParity('fsd',fsd,prd,fsdContext);
+const auditAfter=referenced.evolution.upstream_changes.find(change=>change.source_id===auditRequirement).after_ref;
+const auditText=referenceReader(referenced.texts)(auditAfter);
+assert.ok(auditText.includes('\n保留审核凭证 雪 🧪 é。'));
+assert.ok(Buffer.byteLength(auditText)>auditText.length);
+assert.deepEqual(readWorkspace(),beforeBlocked);
+
+const attempt={...emptyApply,decisions:[{id:auditor,action:'modify',reason:'先修改存在前置条件的审核',
+  content:auditDesign.replace('错误约定','全部错误约定')}]};
+const blocked=await lowerApply(fsdContext,attempt);
+assert.equal(blocked.ok,false,JSON.stringify(blocked));
+assert.equal(blocked.code,'SPEC_INVALID');
+assert.ok(blocked.error.includes(auditor)&&blocked.error.includes(engine),blocked.error);
+assert.equal(blocked.details.effect,'none');
+assert.ok(blocked.details.issues.some(issue=>issue.chunk_id===auditor&&issue.file===file(fsd)));
+assert.deepEqual(readWorkspace(),beforeBlocked);
+assert.deepEqual(cliProcess(downstreamArgs('fsd',fsd,prd,attempt,referenced.context_token),1),blocked);
+assert.deepEqual(readWorkspace(),beforeBlocked);
+
+const accepted=await applyLower('fsd',fsd,prd,referenced);
+assert.deepEqual(accepted.evolution.decisions,[]);
+assert.deepEqual(accepted.evolution.staged_deletions,[]);
+assert.deepEqual(await inspectTargets(),[{...consumer,state:'ready',blocked_by:[]}]);
+const afterProvider=readWorkspace();
+const stale=await lowerApply(fsdContext);
+assert.equal(stale.ok,false,JSON.stringify(stale));
+assert.equal(stale.code,'CONTEXT_TOKEN_STALE');
+assert.equal(stale.details.effect,'none');
+assert.deepEqual(readWorkspace(),afterProvider);
+const remaining=value(await core.fsd.create(lowerInput(fsd,prd)));
+assert.deepEqual(remaining.evolution.required_decisions.map(({id})=>id),[auditor]);
+assert.deepEqual(remaining.evolution.upstream_changes.map(({source_id,target_ids})=>[source_id,target_ids]).sort(),
+  [[requirement,[auditor]],[auditRequirement,[auditor]]].sort());
+const acceptedConsumer=value(cliProcess(downstreamArgs('fsd',fsd,prd,emptyApply,remaining.context_token)));
+assert.equal(acceptedConsumer.mode,'written');
+assert.deepEqual(acceptedConsumer.chunks,[]);
+assert.deepEqual(await inspectTargets(),[]);
+
+value(await core.prd.revert());
+current=value(await discuss());
+const nextRequirement=modify.content.replace('可核验制品。','可核验制品，并公开具名的访客参数。');
+const providerRequest={id:requirement,action:'modify',reason:'明确下一次契约变更范围',content:nextRequirement,
+  before_hash:current.evolution.required_decisions.find(item=>item.id===requirement).before_hash};
+value(await core.prd.create(applyPrd(current,[providerRequest])));
+value(await core.prd.confirm());
+const updatedFsd=await assertDiscussionParity('fsd',fsd,prd);
+const fsdBefore=updatedFsd.evolution.sources.find(source=>source.view==='current'&&source.projection==='document'&&source.file===file(fsd));
 assert.ok(fsdBefore);
 const engineStart=fsdBefore.content.indexOf('<!-- @id:'+engine+' -->');
 const testStart=fsdBefore.content.indexOf('<!-- @id:'+moduleTest+' -->');
 assert.ok(engineStart>=0&&testStart>engineStart);
 const beforeEngine=fsdBefore.content.slice(engineStart,testStart);
-const beforeModuleTest=fsdBefore.content.slice(testStart);
-const engineContent=chunk(engine,'问候接口','name必填字符串，无默认；返回字符串问候；非法输入USAGE_ERROR，关闭状态PHASE_NOT_OPEN，依赖不可用SERVICE_UNAVAILABLE。原模块与公开契约沿用。','export function greet(name: string): string;');
-const moduleTestContent=chunk(moduleTest,'模块独立TEST','实际验收本模块，并核对原接口行为完整继承。','');
-await applyLower('fsd',fsd,prd,fsdContext,[
-  {id:engine,action:'modify',reason:'沿用公共接口并处理需求变化',content:engineContent},
-  {id:moduleTest,action:'modify',reason:'核对原模块验收可继续使用',content:moduleTestContent},
-]);
+const updatedSignature='export function greet(guest: string): string;';
+const engineContent=chunk(engine,'问候接口','guest必填字符串，无默认；返回字符串问候；非法输入USAGE_ERROR，关闭状态PHASE_NOT_OPEN，依赖不可用SERVICE_UNAVAILABLE。原模块的公开行为沿用。',updatedSignature);
+const greetBindings=updatedFsd.evolution.interfaces.filter(({boundary_chunk,symbol})=>boundary_chunk===engine&&symbol==='greet');
+assert.deepEqual(greetBindings,[{boundary_chunk:engine,definition_chunk:engine,implementation_chunk:engine,symbol:'greet'}]);
+const providerGraph=graph();
+providerGraph.interfaces.set=greetBindings;
+await applyLower('fsd',fsd,prd,updatedFsd,[
+  {id:engine,action:'modify',reason:'明确提供给审核方的访客参数',content:engineContent},
+],providerGraph);
+const updatedConsumer=await assertDiscussionParity('fsd',fsd,prd);
+assert.deepEqual(updatedConsumer.evolution.required_decisions.map(({id})=>id),[auditor]);
+assert.deepEqual(updatedConsumer.evolution.interfaces.filter(({boundary_chunk,symbol})=>boundary_chunk===engine&&symbol==='greet'),greetBindings);
+assert.ok(updatedConsumer.evolution.sources.some(source=>source.view==='current'&&source.file===file(fsd)&&source.content.includes(updatedSignature)));
+const updatedAudit=auditDesign.replace('审核字符串输入','审核 guest 字符串输入');
+const acceptedAudit=await applyLower('fsd',fsd,prd,updatedConsumer,[{id:auditor,action:'modify',
+  reason:'按已受理的供方契约调整追溯审核',content:updatedAudit}]);
+assert.deepEqual(acceptedAudit.evolution.decisions,[{id:auditor,action:'modify'}]);
+assert.deepEqual(await inspectTargets(),[]);
 await assertPhaseRefusal('tdd',tdd,engine);
 const nextReview=value(await dispatch(['fsd','confirm','--review-context']));
 assert.equal(Object.hasOwn(nextReview,'confirmed_batches'),false);
 const reviewPath=path.join(path.dirname(traceFile),'downstream-review.json');
 fs.writeFileSync(reviewPath,JSON.stringify(reviewSubmission(nextReview,'public-next-review')));
 const nextFsd=value(await dispatch(['fsd','confirm','--review-file',reviewPath]));
-assertLayerConfirmation(nextFsd,next,'fsd',[fsd,engine,moduleTest],1);
+assertLayerConfirmation(nextFsd,next,'fsd',[fsd,auditor,engine,moduleTest],2);
 assert.equal(nextFsd.interface_review.state,'valid');
 const implContext=await assertDiscussionParity('tdd',tdd,engine);
 const engineSource=assertSource(implContext,engine,beforeEngine,engineContent,tdd);
-assert.ok(nextFsd.confirmed_batches.includes(engineSource.batch_id),JSON.stringify({confirmed:nextFsd.confirmed_batches,source:engineSource.batch_id}));
+const auditDesignSource=assertSource(implContext,auditor,auditDesign,updatedAudit,inputAudit);
+assert.deepEqual([engineSource.batch_id,auditDesignSource.batch_id].sort(),[...nextFsd.confirmed_batches].sort());
 await applyLower('tdd',tdd,engine,implContext);
 const testContext=await assertDiscussionParity('tdd',tests,moduleTest);
-const testSource=assertSource(testContext,moduleTest,beforeModuleTest,moduleTestContent,tests);
-assert.ok(nextFsd.confirmed_batches.includes(testSource.batch_id));
+assert.equal(testContext.evolution.upstream_changes.some(change=>change.source_id===moduleTest),false);
 assert.ok(testContext.background.includes(testTarget));
-assert.ok(testContext.background.includes(fs.readFileSync(testTarget,'utf8')));
+const originalTest=fs.readFileSync(testTarget);
+assert.ok(testContext.background.includes(originalTest.toString('utf8')));
+try{
+  fs.writeFileSync(testTarget,'');
+  const inlineEmpty=value(await core.tdd.create(lowerInput(tests,moduleTest)));
+  assert.ok(inlineEmpty.background.endsWith(testTarget+'\n\n'));
+  const emptyReferences=value(await core.tdd.create({id:tests,parent:moduleTest,evolution:{...analyzeLower,contentMode:'references'}}));
+  assertDiscussionReferences(inlineEmpty,emptyReferences);
+  const empty=emptyReferences.background_refs.at(-1);
+  assert.equal(empty.start_byte,empty.end_byte);
+  assert.equal(referenceReader(emptyReferences.texts)(empty),'');
+}finally{fs.writeFileSync(testTarget,originalTest);}
 await applyLower('tdd',tests,moduleTest,testContext);
 assertLayerConfirmation(value(await core.tdd.confirm()),next,'tdd',[tdd,tests],0);
 const originalTarget=fs.readFileSync(target);
 const inherited=value(await core.delivery.prepare({tddRootId:tdd,version:next}));
 assert.equal(inherited.version,next);assert.equal(inherited.tdd_root,tdd);assert.equal(inherited.target_file,target);
 assert.equal(inherited.target_state,'loaded');assert.ok(inherited.content.includes(originalTarget.toString('utf8')));
+const prepareArgs=['codegen','prepare',tdd,'--version',next];
+const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+const assertBundle=(pointer,carrier)=>{
+  assert.equal(Object.hasOwn(pointer,'content'),false);
+  for(const key of ['version','tdd_root','target_file','source_file']) assert.equal(pointer[key],inherited[key]);
+  const bytes=fs.readFileSync(pointer.bundle_path);
+  assert.deepEqual(bytes,carrier);
+  assert.equal(bytes.length,pointer.bytes);
+  assert.equal(hash(bytes),pointer.sha256);
+};
+const inlineBytes=Buffer.from(inherited.content,'utf8');
+assert.equal(hash(inlineBytes),inherited.sha256);
+assertBundle(value(cliProcess(prepareArgs)),inlineBytes);
+assertBundle(value(cliProcess([...prepareArgs,'--content-mode','inline'])),inlineBytes);
+const referenceDelivery=value(await core.delivery.prepare({tddRootId:tdd,version:next,contentMode:'references'}));
+assert.equal(typeof referenceDelivery.content,'string');
+const referenceBytes=Buffer.from(referenceDelivery.content,'utf8');
+const carrier=JSON.parse(referenceDelivery.content);
+assert.equal(carrier.mode,'generation-content-references');
+assert.equal(carrier.content_refs.map(referenceReader(carrier.texts)).join(''),inherited.content);
+assert.equal(referenceDelivery.bytes,referenceBytes.length);
+assert.equal(referenceDelivery.sha256,hash(referenceBytes));
+assert.notEqual(referenceDelivery.sha256,inherited.sha256);
+const cliReference=value(cliProcess([...prepareArgs,'--content-mode','references']));
+assertBundle(cliReference,referenceBytes);
+assert.equal(cliReference.sha256,referenceDelivery.sha256);
+const beforeInvalidMode=readWorkspace();
+for(const args of [[...prepareArgs,'--content-mode','compact'],[...prepareArgs,'--content-mode'],
+  [...prepareArgs,'--content-mode','inline','--content-mode','references'],
+  ['version','status',next,'--content-mode','references']]){
+  const invalid=cliProcess(args,1);
+  assert.equal(invalid.ok,false,JSON.stringify(invalid));
+  assert.equal(invalid.code,'USAGE_ERROR');
+}
+assert.deepEqual(readWorkspace(),beforeInvalidMode);
 assert.deepEqual(fs.readFileSync(target),originalTarget);
 const preview=value(await core.version.revert({version:next,preview:true}));assert.equal(preview.preview,true);assert.equal(preview.scope.kind,'version');
 assert.equal(value(await core.version.revert({version:next,confirm:true})).reverted,true);assert.deepEqual(value(await core.version.list()).versions.map(item=>item.version),[version]);

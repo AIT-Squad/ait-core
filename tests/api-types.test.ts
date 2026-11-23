@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import ts from "typescript";
+import type { ReferencedContext, ReferencedDiscussion, TextRef } from "ait-core";
 
 const require = createRequire(import.meta.url);
 const packageEntry = require.resolve("ait-core");
@@ -119,6 +120,8 @@ const api = createCoreApi({onProgress:event=>{const stage:T.ProgressStage=event.
 const graph:T.GraphChanges={nodes:{set:[],remove:[]},add:[],remove:[],artifacts:{set:[],remove:[]},tests:{set:[],remove:[]},interfaces:{set:[],remove:[]},uses:{set:[],remove:[]}};
 const memory:T.R<T.MemoryDelivery>=api.delivery.prepare({tddRootId:'[TDD]-consumer'});
 const file:T.R<T.DeliveryPointer>=api.delivery.prepare({tddRootId:'[TDD]-consumer',output:'file'});
+const referencedFile:T.R<T.DeliveryPointer>=api.delivery.prepare({tddRootId:'[TDD]-consumer',output:'file',contentMode:'references'});
+const referencedMemory:T.R<T.MemoryDelivery>=api.delivery.prepare({tddRootId:'[TDD]-consumer',output:'memory',contentMode:'references'});
 const deletion:T.R<T.DeletionReceipt>=api.generation.registerReceipt({generationToken:'opaque',artifactAction:'delete'});
 const written:T.R<T.GenerationReceipt>=api.generation.registerReceipt({generationToken:'opaque'});
 const review:T.R<T.InterfaceReviewContext>=api.fsd.confirm({reviewContext:true});
@@ -134,6 +137,71 @@ const upstreamChange = {
   before: null, after: 'Confirmed design',
 } satisfies UpstreamChange;
 
+type Equal<Actual, Expected> = (<Value>() => Value extends Actual ? 1 : 2) extends
+  (<Value>() => Value extends Expected ? 1 : 2) ? true : false;
+type Assert<Condition extends true> = Condition;
+type DiscussionReturns<Document extends object, Decompose extends object> = readonly [
+  T.R<Document>, T.R<Document>, T.R<Document>, T.R<Decompose>,
+];
+
+function discussionModes(contentMode: 'inline' | 'references'): void {
+  const evolution = { protocol: 'spec-evolution/1', kind: 'analyze' } as const;
+  const prd = { id: '[PRD]-consumer' };
+  const fsd = { id: '[FSD]-consumer' };
+  const tdd = { id: '[TDD]-consumer' };
+  const child = { parentSplit: '[FSD]-consumer:implementation', childRootId: '[FSD]-consumer-child' };
+  const prdEvolution = { ...evolution, userRequest: '补充接口要求' };
+  const defaults = [
+    api.prd.create({ ...prd, evolution: prdEvolution }), api.fsd.create({ ...fsd, evolution }),
+    api.tdd.create({ ...tdd, evolution }), api.fsd.decompose({ ...child, evolution }),
+  ] as const;
+  const inline = { ...evolution, contentMode: 'inline' } as const;
+  const explicitInline = [
+    api.prd.create({ ...prd, evolution: { ...prdEvolution, contentMode: 'inline' } }), api.fsd.create({ ...fsd, evolution: inline }),
+    api.tdd.create({ ...tdd, evolution: inline }), api.fsd.decompose({ ...child, evolution: inline }),
+  ] as const;
+  const references = { ...evolution, contentMode: 'references' } as const;
+  const explicitReferences = [
+    api.prd.create({ ...prd, evolution: { ...prdEvolution, contentMode: 'references' } }), api.fsd.create({ ...fsd, evolution: references }),
+    api.tdd.create({ ...tdd, evolution: references }), api.fsd.decompose({ ...child, evolution: references }),
+  ] as const;
+  const variable = { ...evolution, contentMode };
+  const selected = [
+    api.prd.create({ ...prd, evolution: { ...prdEvolution, contentMode } }), api.fsd.create({ ...fsd, evolution: variable }),
+    api.tdd.create({ ...tdd, evolution: variable }), api.fsd.decompose({ ...child, evolution: variable }),
+  ] as const;
+  type Inline = DiscussionReturns<T.DocumentResult, T.DecomposeResult>;
+  type References = DiscussionReturns<T.ReferencedDiscussion, T.ReferencedDiscussion>;
+  type Variable = DiscussionReturns<T.DocumentResult | T.ReferencedDiscussion, T.DecomposeResult | T.ReferencedDiscussion>;
+  const asserted: [Assert<Equal<typeof defaults, Inline>>, Assert<Equal<typeof explicitInline, Inline>>,
+    Assert<Equal<typeof explicitReferences, References>>, Assert<Equal<typeof selected, Variable>>] = [true, true, true, true];
+  void asserted;
+}
+
+async function readReferenceDiscussion(): Promise<void> {
+  const result = await api.tdd.create({ id: '[TDD]-consumer', evolution: {
+    protocol: 'spec-evolution/1', kind: 'analyze', contentMode: 'references',
+  } });
+  if (!result.ok) return;
+  const { texts, background_refs, context_token, evolution } = result.data;
+  const resolve = ({text_index, start_byte, end_byte}: T.TextRef): string => {
+    const text = texts[text_index];
+    if (text === undefined) throw new RangeError('Unknown discussion text index');
+    return Buffer.from(text, 'utf8').subarray(start_byte, end_byte).toString('utf8');
+  };
+  const background: string = background_refs.map(resolve).join('');
+  const sources: string[] = evolution.sources.map(({ content_ref }) => resolve(content_ref));
+  const changes: Array<{ before: string | null; after: string | null }> = (evolution.upstream_changes ?? []).map((change) => ({
+    before: change.before_ref === null ? null : resolve(change.before_ref),
+    after: change.after_ref === null ? null : resolve(change.after_ref),
+  }));
+  const originals: string[] = (evolution.migration?.sources ?? []).map(({ content_ref }) => resolve(content_ref));
+  const artifactSources: Buffer[] = (evolution.migration?.artifact_sources ?? []).map(({ content_ref, encoding }) =>
+    Buffer.from(resolve(content_ref), encoding));
+  const token: string = context_token;
+  void background; void sources; void changes; void originals; void artifactSources; void token;
+}
+
 async function readLowerLayerChanges(): Promise<void> {
   const evolution = { protocol: 'spec-evolution/1', kind: 'analyze' } as const;
   const fsd = await api.fsd.create({ id: '[FSD]-consumer', evolution });
@@ -143,6 +211,9 @@ async function readLowerLayerChanges(): Promise<void> {
   const tdd = await api.tdd.create({ id: '[TDD]-consumer', evolution });
   for (const result of [fsd, child, tdd]) {
     if (!result.ok || result.data.mode !== 'discussion-context') continue;
+    const background: string = result.data.background;
+    const sources: string[] = (result.data.evolution?.sources ?? []).map(({ content }) => content);
+    void background; void sources;
     for (const change of result.data.evolution?.upstream_changes ?? []) {
       const batchId: string = change.batch_id;
       const sourceId: string = change.source_id;
@@ -210,6 +281,35 @@ const contextWithChange: T.EvolutionContext = {
     { ...upstreamChange, source_id: '[FSD]-consumer:previous_design', before: 'Previous design', after: null },
   ],
 };
+
+type PendingTarget = NonNullable<T.PendingScope['targets']>[number];
+const ready = {
+  id: '[FSD]-consumer:implementation', state: 'ready', blocked_by: [],
+  sources: [{ source_id: '[PRD]-consumer:design', confirmation_id: 'design-confirmation', batch_id: 'design-batch' }],
+} satisfies PendingTarget;
+const blocked = {
+  id: '[FSD]-consumer:verification', state: 'blocked', blocked_by: [ready.id],
+  sources: [{ source_id: '[PRD]-consumer:verification', confirmation_id: null, batch_id: 'verification-batch' }],
+} satisfies PendingTarget;
+const oldScope: T.PendingScope = {
+  ...compatibilityDiscussion.evolution.scope, causes: [ready.id, blocked.id], reason: 'Review both responsibilities',
+};
+const pending: T.PendingScope = { ...oldScope, targets: [ready, blocked] };
+const currentContext: T.EvolutionContext = { ...contextWithChange, pending: [pending] };
+const oldCapabilities: T.Capabilities = {
+  spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1, failure_details: 1,
+  interface_review: 1, publication_details: 1, legacy_migration: 1, package_version: '0.4.3',
+};
+const currentCapabilities: T.Capabilities = { ...oldCapabilities, chunk_readiness: 1, context_references: 1 };
+
+async function readCapabilities(): Promise<void> {
+  const result = await api.governance.getPolicy();
+  if (result.ok) {
+    const readiness: 1 | undefined = result.data.capabilities?.chunk_readiness;
+    const references: 1 | undefined = result.data.capabilities?.context_references;
+    void readiness; void references;
+  }
+}
 
 async function applyPrdDifference(proposal: 'add' | 'modify' | 'modify-with-digest' | 'empty'): Promise<void> {
   const id = '[PRD]-consumer';
@@ -311,6 +411,17 @@ async function inspect(): Promise<void> {
     void logRef;
     void exitCode;
   }
+  for (const scope of response.data.evolution?.pending ?? []) {
+    for (const target of scope.targets ?? []) {
+      const state: 'ready' | 'blocked' = target.state;
+      const providers: string[] = target.blocked_by;
+      for (const source of target.sources) {
+        const identity: [string, string | null, string] = [source.source_id, source.confirmation_id, source.batch_id];
+        void identity;
+      }
+      void state; void providers;
+    }
+  }
   const status = await api.version.status({ version });
   if (status.ok) {
     const retained: number | undefined = status.data.by_action['keep'];
@@ -324,6 +435,8 @@ void applyPrdDifference;void retireMigrationSource;void originResolution;void ev
 void readLowerLayerChanges; void readConfirmedBatches;
 void confirmationWithBatches; void confirmationWithoutBatches;
 void prdDiscussion; void noRelatedChanges; void contextWithChange;
+void discussionModes; void readReferenceDiscussion; void referencedFile; void referencedMemory;
+void currentContext; void currentCapabilities; void readCapabilities;
 `;
 
 describe("quality_api_types_tests", () => {
@@ -369,6 +482,26 @@ describe("unit_api_types", () => {
   it("rejects illegal control branches and unsupported public inputs", () => {
     const result = consumer(`${positive}
 const id = '[PRD]-consumer';
+const apply = { protocol: 'spec-evolution/1', kind: 'apply', decisions: [], graph } satisfies T.EvolutionApply;
+// @ts-expect-error even explicit inline is restricted to analysis
+api.prd.create({ id, contextToken: 'opaque', evolution: { ...apply, userRequest: 'change', contentMode: 'inline' } });
+// @ts-expect-error references is restricted to analysis for document creates
+api.fsd.create({ id: '[FSD]-consumer', contextToken: 'opaque', evolution: { ...apply, contentMode: 'references' } });
+// @ts-expect-error references is restricted to analysis for decomposition
+api.fsd.decompose({ parentSplit: ready.id, childRootId: '[FSD]-consumer-child', contextToken: 'opaque', evolution: { ...apply, contentMode: 'references' } });
+// @ts-expect-error unknown content modes cannot select a fallback overload
+api.tdd.create({ id: '[TDD]-consumer', evolution: { protocol: 'spec-evolution/1', kind: 'analyze', contentMode: 'auto' } });
+// @ts-expect-error a pending target requires its own ID
+const missingTarget: PendingTarget = { state: 'ready', blocked_by: [], sources: ready.sources };
+// @ts-expect-error blockers are chunk IDs rather than a boolean
+const invalidBlockers: PendingTarget = { ...blocked, blocked_by: [true] };
+// @ts-expect-error a source requires its batch ID even when the confirmation is null
+const missingBatch: PendingTarget['sources'][number] = { source_id: id, confirmation_id: null };
+// @ts-expect-error capability levels are the literal 1 when present
+const wrongCapability: T.Capabilities = { ...oldCapabilities, chunk_readiness: 0 };
+// @ts-expect-error byte offsets are numbers
+const wrongTextRef: T.TextRef = { text_index: 0, start_byte: '1', end_byte: 4 };
+void missingTarget; void invalidBlockers; void missingBatch; void wrongCapability; void wrongTextRef;
 const historicalDecision = { id, before_hash: 'a'.repeat(64), reason: 'Old action' };
 // @ts-expect-error keep is a historical action and is excluded from the write union
 const keep: T.Decision = { ...historicalDecision, action: 'keep' };
@@ -441,6 +574,47 @@ void credential;void unknown;
 });
 
 describe("module_api_contracts_api_types_tests", () => {
+  it("reconstructs ordered UTF-8 references and distinguishes empty text from an absent source", () => {
+    const file = "fsd/[FSD]-consumer.md";
+    const id = "[FSD]-consumer";
+    const shared: TextRef = { text_index: 0, start_byte: 3, end_byte: 13 };
+    const empty: TextRef = { text_index: 0, start_byte: 13, end_byte: 13 };
+    const source = {
+      id, file, version: "v1.0", view: "current", state: "active", hash: "a".repeat(64),
+      roles: ["dependency"], origins: ["[PRD]-consumer"], projection: "public-interface", covered_chunks: [],
+      content_ref: shared,
+    } satisfies ReferencedContext["sources"][number];
+    const upstream = {
+      batch_id: "first-confirmation-batch", source_id: "[PRD]-consumer", source_revision: "prior-revision",
+      revision: "confirmed-revision", target_ids: [id], reasons: ["The interface follows this requirement"],
+      before_ref: null, after_ref: shared,
+    } satisfies NonNullable<ReferencedContext["upstream_changes"]>[number];
+    const discussion: ReferencedDiscussion = {
+      mode: "discussion-context-references", version: "v1.0", layer: "fsd", id,
+      parent: "[PRD]-consumer", context_token: "discussion-token", texts: ["前规格😀后"],
+      background_refs: [{ text_index: 0, start_byte: 0, end_byte: 3 }, shared, shared,
+        { text_index: 0, start_byte: 13, end_byte: 16 }],
+      evolution: {
+        protocol: "spec-evolution/1", original_request: "补充接口要求", source_revision: "confirmed-revision",
+        scope: { root_id: id, file, layer: "fsd" }, required_decisions: [], sources: [source],
+        relations: [], before_relations: [], pending: [], bindings: { artifacts: [], tests: [] },
+        before_bindings: { artifacts: [], tests: [] }, interfaces: [], dependency_uses: [], before_interfaces: [],
+        before_dependency_uses: [], required_test_targets: [], allowed_new_root: id,
+        upstream_changes: [upstream, { ...upstream, batch_id: "second-confirmation-batch", before_ref: shared, after_ref: empty }],
+      },
+    };
+    const decode = (ref: TextRef): string => {
+      const text = discussion.texts[ref.text_index];
+      if (text === undefined) throw new RangeError("Unknown discussion text index");
+      return Buffer.from(text, "utf8").subarray(ref.start_byte, ref.end_byte).toString("utf8");
+    };
+    expect(discussion.background_refs.map(decode).join("")).toBe("前规格😀规格😀后");
+    expect(discussion.evolution.sources.map(({ content_ref }) => decode(content_ref))).toEqual(["规格😀"]);
+    expect(discussion.evolution.upstream_changes?.map(({ before_ref, after_ref }) => [
+      before_ref === null ? null : decode(before_ref), after_ref === null ? null : decode(after_ref),
+    ])).toEqual([[null, "规格😀"], ["规格😀", ""]]);
+  });
+
   it("reports incorrect preview and execution result use as separate compile errors", () => {
     const result = consumer(`${positive}
 async function misuse():Promise<void>{const result=await api.version.revert({version:'v1.0',preview:true});if(result.ok){
