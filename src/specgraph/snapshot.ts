@@ -153,6 +153,7 @@ export interface GraphResult {
 }
 
 const PROFILE_PATH = "project-docs/.meta/profile.json";
+const DIRECT_GRAPH_SCHEMA = "ait-specgraph/2";
 const ZERO_SHA256 = "0".repeat(64);
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const VERSION_PATTERN = /^v\d+\.\d+$/;
@@ -682,7 +683,7 @@ function sortEdges(edges: readonly Specs.Edge[]): Specs.Edge[] {
 
 function sortArtifacts(bindings: readonly Specs.ArtifactBinding[]): Specs.ArtifactBinding[] {
   return [...bindings].sort((left, right) =>
-    compareFields([left.tdd, left.owner], [right.tdd, right.owner]));
+    compareFields([left.tdd ?? "", left.owner], [right.tdd ?? "", right.owner]));
 }
 
 function canonicalCoverage(records: readonly Specs.TestCoverage[]): Specs.TestCoverage[] {
@@ -1124,8 +1125,24 @@ function parseGraphEnvelope(
     "interfaceExports",
     "dependencyUses",
   ];
-  if (!hasExactKeys(decoded.data, keys) || decoded.data.schema !== "ait-specgraph/1") {
-    return failure("SOURCE_INVALID", `${file} is not an ait-specgraph/1 envelope`, { file });
+  const { schema } = decoded.data;
+  if (!hasExactKeys(decoded.data, keys) || (schema !== "ait-specgraph/1" && schema !== DIRECT_GRAPH_SCHEMA)) {
+    return failure("SOURCE_INVALID", `${file} is not a supported specgraph envelope`, { file });
+  }
+  if (schema === DIRECT_GRAPH_SCHEMA) {
+    const graph = {
+      graphSchema: schema,
+      nodes: decoded.data.nodes,
+      edges: decoded.data.edges,
+      artifacts: decoded.data.artifacts,
+      testCoverage: decoded.data.testCoverage,
+      interfaceExports: decoded.data.interfaceExports,
+      dependencyUses: decoded.data.dependencyUses,
+    } as GraphEnvelope;
+    const checked = requireIndexedBytes(state, file, encodeIndexedGraph(graph));
+    if (!checked.ok) return checked;
+    const facts = verifyDirectFileMembership(graph, file);
+    return facts.ok ? success(graph) : facts;
   }
   const nodesRaw = arrayField(decoded.data, "nodes", file);
   if (!nodesRaw.ok) return nodesRaw;
@@ -1230,7 +1247,11 @@ async function parseRetiringEnvelope(
         visited.add(previous);
         const migrationFile = migrationProbePath(previous), raw = await observeFile(capture, migrationFile); if (!raw.ok) return raw;
         const migration = parseMigrationEnvelope(raw.data, migrationFile); if (!migration.ok) return migration;
-        if (migration.data !== null) sources.set(migration.data.observation.specRevision, fromMigration(migration.data));
+        if (migration.data !== null) {
+          const original = validateMigrationState(capture.project, { kind: "version", id: previous }, migration.data, migrationFile);
+          if (!original.ok) return original;
+          sources.set(original.data.observation.specRevision, fromMigration(original.data));
+        }
         const meta = await readVersionIdentitySource(capture.project, previous); if (!meta.ok) return meta;
         previous = meta.data.identity.basedOn;
       }
@@ -1537,7 +1558,9 @@ function verifyContinuationHistory(
       return failure("SOURCE_INVALID", `Origin ${origin.id} source is also present in current documents/chunks`, { file, chunk: origin.root });
     }
     if (origin.layer === "tdd") {
-      const bindings = slice.artifacts.filter((binding) => binding.owner === origin.root && binding.tdd === origin.file);
+      const root = sourceChunks.find((chunk) => chunk.id === origin.root && chunk.role === "root");
+      const bindings = slice.artifacts.filter((binding) => binding.owner === origin.root &&
+        (binding.tdd === undefined ? root?.file === origin.file : binding.tdd === origin.file));
       if (bindings.length !== 1) return failure("SOURCE_INVALID", `Origin ${origin.id} has no unique original artifact binding`, { file, chunk: origin.root });
       const checked = reserve(bindings[0]!.target, `origin:${origin.id}`); if (!checked.ok) return checked;
     }
@@ -1558,6 +1581,9 @@ function parseMigrationEnvelope(
   ) {
     return failure("SOURCE_INVALID", `${file} is not a spec-migration/1 envelope`, { file });
   }
+  if (plainRecord(decoded.data.state) === null) {
+    return failure("SOURCE_INVALID", "Migration envelope must contain an object state", { file, field: "state" });
+  }
   return success(decoded.data.state as NonNullable<Specs.Snapshot["migration"]>);
 }
 
@@ -1572,6 +1598,7 @@ function validateMigrationState(
     project,
     version,
     revision: ZERO_SHA256,
+    ...(migration?.targetGraphSchema === undefined ? {} : { graphSchema: migration.targetGraphSchema }),
     chunks: [],
     edges: [],
     documents: [],
@@ -1634,15 +1661,21 @@ function isPreparedVersionMeta(
 
 /** An empty working root is valid only with its real opening source identity. */
 function hasPreparedOpeningSources(input: NewViewSource): boolean {
-  const ordinaryEmptyView =
+  const persistedNodeView =
     input.profileState.persisted === "spec-evolution/1" &&
     input.profileState.view === "spec-evolution/1" &&
     input.profileState.transition === null &&
-    input.migration === null &&
     input.profileFile.state === "loaded" &&
-    input.migrationFile?.state === "absent" &&
     input.legacySourceEntries.length === 0;
-  if (ordinaryEmptyView) return true;
+  if (persistedNodeView) {
+    if (input.migration === null) return input.migrationFile?.state === "absent";
+    // readNewView already checked the recorded target against the actual graph.
+    return input.migrationFile?.state === "loaded" &&
+      input.migration.sourceProfile === "spec-evolution/1" &&
+      input.migration.sourceGraphSchema === "ait-specgraph/1" &&
+      input.migration.targetGraphSchema === DIRECT_GRAPH_SCHEMA &&
+      input.versionIdentity?.merged === false && input.versionIdentity.basedOn !== null;
+  }
   const baselineLayout = layoutFor({ kind: "baseline" }, false);
   const legacySourceByPath = new Map(
     input.legacySourceEntries.map((entry) => [entry.path, entry] as const),
@@ -1800,7 +1833,10 @@ function requireIndexedBytes(
   file: Protocol.ProjectPath,
   encoded: Protocol.Result<Uint8Array>,
 ): Protocol.Result<null> {
-  if (!encoded.ok) return failure("SOURCE_INVALID", encoded.error, { file });
+  if (!encoded.ok) {
+    const field = encoded.details?.issues[0]?.field;
+    return failure("SOURCE_INVALID", encoded.error, { file, ...(field === undefined ? {} : { field }) });
+  }
   return state.state === "absent" || Buffer.from(state.bytes).equals(encoded.data)
     ? success(null)
     : failure("SOURCE_INVALID", `${file} is not encoded with the canonical storage codec`, { file });
@@ -1831,6 +1867,46 @@ async function readIndexedHistory(
     if (!canonical.ok) return canonical;
   }
   return success({ state: state.data, history: history.data });
+}
+
+function verifyDirectFileMembership(graph: GraphEnvelope, graphPath: Protocol.ProjectPath): Protocol.Result<null> {
+  if (graph.graphSchema !== DIRECT_GRAPH_SCHEMA) return success(null);
+  const roots = new Map<Protocol.SpecFile, Specs.NodeFact>();
+  for (const node of graph.nodes) {
+    const location = { file: node.file, chunk: node.id };
+    if (!isCanonicalSpecFile(node.file) || chunkLayer(node.file) !== node.layer) {
+      return failure("SOURCE_INVALID", "Graph node does not match its specification file and layer", location);
+    }
+    if (node.role !== "root") continue;
+    if (node.containingChunk !== null || roots.has(node.file)) {
+      return failure("SOURCE_INVALID", "Specification file requires one real root node", location);
+    }
+    roots.set(node.file, node);
+  }
+  for (const node of graph.nodes) {
+    if (node.role === "root") continue;
+    const root = roots.get(node.file);
+    if (root === undefined || node.containingChunk !== root.id ||
+        (node.role === "test") !== (node.id === root.id + ":TEST") ||
+        (node.role === "test" && node.layer === "prd")) {
+      return failure("SOURCE_INVALID", "Graph node does not belong to the real root of its specification file", {
+        file: node.file, chunk: node.id, field: "graph.nodes.containingChunk",
+      });
+    }
+  }
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  for (const edge of graph.edges) {
+    const invalid = [edge.src, edge.dst].find((id) => {
+      const node = nodes.get(id);
+      return node === undefined || node.role === "test";
+    });
+    if (invalid !== undefined) {
+      return failure("SPEC_INVALID", "Business edges must connect present non-TEST nodes", {
+        file: nodes.get(invalid)?.file ?? graphPath, chunk: invalid, field: "graph.edges",
+      });
+    }
+  }
+  return success(null);
 }
 
 function verifyIndexGraphBinding(index: Index, graph: GraphEnvelope): Protocol.Result<null> {
@@ -1907,12 +1983,52 @@ function verifyDeltaHistoryRevision(
   return success(null);
 }
 
+/** Resolve the empty opening using the version’s own immutable source binding. */
+async function readParentlessGraph(
+  capture: Capture,
+  version: Protocol.VersionId,
+  emptyGraph: GraphEnvelope,
+): Protocol.AsyncResult<GraphEnvelope> {
+  const file = `project-docs/.meta/spec-lifecycle/${version}.json`;
+  const stored = await observeFile(capture, file);
+  if (!stored.ok) return stored;
+  if (stored.data.state === "absent") return success(emptyGraph);
+  const decoded = decodeJsonEnvelope(stored.data, file);
+  if (!decoded.ok) return decoded;
+  if (decoded.data.schema === "ait-layer-lifecycle/2") return success(emptyGraph);
+  const base = plainRecord(decoded.data.base);
+  if (decoded.data.schema !== "ait-layer-current/1" || decoded.data.version !== version ||
+      base?.path !== versionMetaPath(version) || typeof base.sha256 !== "string" || !SHA256_PATTERN.test(base.sha256)) {
+    return failure("SOURCE_INVALID", "The parentless opening has no valid original semantic binding", { file, field: "base" });
+  }
+  // Resolve against the version's captured opening, since today's baseline
+  // may already contain this version or use a different format after promotion.
+  const opening: Omit<Specs.Snapshot, "revision"> = {
+    profile: "spec-evolution/1",
+    project: capture.project,
+    version: { kind: "version", id: version },
+    projection: "indexed/1",
+    chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [],
+    interfaceExports: [], dependencyUses: [], retiring: [],
+  };
+  const original = hashSnapshot(opening);
+  if (!original.ok) return original;
+  if (base.sha256 === original.data) return success(emptyGraph);
+  const direct = hashSnapshot({ ...opening, graphSchema: DIRECT_GRAPH_SCHEMA });
+  if (!direct.ok) return direct;
+  if (base.sha256 === direct.data) return success({ ...emptyGraph, graphSchema: DIRECT_GRAPH_SCHEMA });
+  return failure("SOURCE_INVALID", "The parentless opening does not match an empty graph of its original format", {
+    file, field: "base.sha256",
+  });
+}
+
 /** Compose the fixed parent chain using metadata only, from the original full source forward. */
 async function readIndexedDeltaCore(
   capture: Capture,
   selected: VersionIdentity,
   selectedLayout: Specs.LayoutView,
   selectedCore: { graph: StableFileState; index: StableFileState },
+  selectedMigration: Specs.Snapshot["migration"],
 ): Protocol.AsyncResult<CapturedDeltaCore> {
   const chain = [selected];
   const visited = new Set<Protocol.VersionId>([selected.version]);
@@ -1965,14 +2081,21 @@ async function readIndexedDeltaCore(
       if (index.data.projection !== undefined) {
         return failure("SOURCE_INVALID", "Working projection must be recorded in version metadata", { file: layout.indexPath });
       }
-      const canonical = requireIndexedBytes(graphState.data, layout.graphPath, encodeIndexedGraph(graph.data));
-      if (!canonical.ok) return canonical;
+      if (graph.data.graphSchema === undefined) {
+        const canonical = requireIndexedBytes(graphState.data, layout.graphPath, encodeIndexedGraph(graph.data));
+        if (!canonical.ok) return canonical;
+      }
       const binding = verifyIndexGraphBinding(index.data.index, graph.data);
       if (!binding.ok) return binding;
       effective = { index: index.data.index, graph: graph.data };
       continue;
     }
 
+    if (versionIdentity.basedOn === null) {
+      const opening = await readParentlessGraph(capture, versionIdentity.version, effective.graph);
+      if (!opening.ok) return opening;
+      effective = { ...effective, graph: opening.data };
+    }
     let history: CapturedHistory | undefined;
     if (current || graphState.data.state === "absent" || indexState.data.state === "absent") {
       const captured = await readIndexedHistory(current ? (file) => observeFile(capture, file) : readAncestor, layout);
@@ -1984,6 +2107,26 @@ async function readIndexedDeltaCore(
     const base = effective;
     const graph = readDeltaFile(graphState.data, layout.graphPath, base.graph, decodeIndexedGraphDelta, encodeIndexedGraphDelta);
     if (!graph.ok) return graph;
+    const facts = verifyDirectFileMembership(graph.data, layout.graphPath);
+    if (!facts.ok) return facts;
+    if (graph.data.graphSchema !== base.graph.graphSchema) {
+      const file = migrationProbePath(versionIdentity.version);
+      let migration = selectedMigration;
+      if (!current) {
+        const recorded = await readAncestor(file);
+        if (!recorded.ok) return recorded;
+        const parsed = parseMigrationEnvelope(recorded.data, file);
+        if (!parsed.ok) return parsed;
+        if (parsed.data === null) return failure("SOURCE_MISSING", "The original graph migration source is missing", { file });
+        const checked = validateMigrationState(capture.project, version, parsed.data, file);
+        if (!checked.ok) return checked;
+        migration = checked.data;
+      }
+      if (migration === undefined) return failure("SOURCE_MISSING", "Graph format changed without its original migration source", { file });
+      if (migration.sourceGraphSchema !== "ait-specgraph/1" || migration.targetGraphSchema !== graph.data.graphSchema) {
+        return failure("SOURCE_INVALID", "Migration does not bind the actual parent and effective graph formats", { file });
+      }
+    }
     const index = readDeltaFile(indexState.data, layout.indexPath, base.index, decodeIndexedIndexDelta, encodeIndexedIndexDelta);
     if (!index.ok) return index;
     const binding = verifyIndexGraphBinding(index.data, graph.data);
@@ -2065,7 +2208,7 @@ async function readIndexedDocuments(
       }
       if (state.sha256 !== expected) {
         if (own || bound) return failure("SOURCE_INVALID", `Selected document bytes do not match the index: ${target}`, location);
-        if (full) auditMismatches.add(file);
+        auditMismatches.add(file);
         continue;
       }
       if (owner !== undefined && !bound && !own) continue;
@@ -2164,8 +2307,16 @@ async function readIndexedView(
   delta: CapturedDeltaCore | undefined,
 ): Protocol.AsyncResult<IndexedView> {
   if (delta === undefined) {
-    const graphBytes = requireIndexedBytes(core.graph, layout.graphPath, encodeIndexedGraph(graph));
-    if (!graphBytes.ok) return graphBytes;
+    if (core.graph.state === "absent" && index.chunks.length > 0) {
+      return failure("SOURCE_MISSING", "Required specification graph source is missing", { file: layout.graphPath });
+    }
+    if (core.index.state === "absent" && graph.nodes.length > 0) {
+      return failure("SOURCE_MISSING", "Required specification index source is missing", { file: layout.indexPath });
+    }
+    if (graph.graphSchema === undefined) {
+      const graphBytes = requireIndexedBytes(core.graph, layout.graphPath, encodeIndexedGraph(graph));
+      if (!graphBytes.ok) return graphBytes;
+    }
     const binding = verifyIndexGraphBinding(index, graph);
     if (!binding.ok) return binding;
   }
@@ -2204,7 +2355,9 @@ async function readIndexedView(
   }
 
   const empty = index.documents.length === 0 && index.chunks.length === 0 &&
-    Object.values(graph).every((rows) => rows.length === 0) && history === null;
+    graph.nodes.length === 0 && graph.edges.length === 0 && graph.artifacts.length === 0 &&
+    graph.testCoverage.length === 0 && graph.interfaceExports.length === 0 &&
+    graph.dependencyUses.length === 0 && history === null;
   for (const [file, state] of [[layout.indexPath, core.index], [layout.graphPath, core.graph],
     [layout.retiringPath, core.retiring]] as const) {
     if (state.state === "absent" && (!empty || input.migration !== null) &&
@@ -2284,7 +2437,7 @@ async function readIndexedView(
       isPreparedVersionMeta(input.versionMeta, revisions.data.mutationRevision) && hasPreparedOpeningSources(input) &&
       layout.historyPath !== null && storage.get(layout.historyPath)?.state === "absent" &&
       core.graph.state === "loaded" && core.index.state === "loaded" && core.retiring.state === "loaded";
-    if (!prepared) {
+    if (!prepared || input.migration?.sourceGraphSchema === "ait-specgraph/1") {
       try {
         const root = await fs.promises.lstat(absoluteProjectPath(capture.project, layout.documentsRoot));
         if (!root.isDirectory() || root.isSymbolicLink()) {
@@ -2292,8 +2445,11 @@ async function readIndexedView(
         }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") return failure("SOURCE_MISSING", "Working document root is missing", { file: layout.documentsRoot });
-        return failure("READ_FAILED", error instanceof Error ? error.message : String(error), { file: layout.documentsRoot });
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          if (!prepared || code === "ENOTDIR") return failure("SOURCE_MISSING", "Working document root is missing", { file: layout.documentsRoot });
+        } else {
+          return failure("READ_FAILED", error instanceof Error ? error.message : String(error), { file: layout.documentsRoot });
+        }
       }
     }
   }
@@ -2328,7 +2484,7 @@ async function readNewView(
   const core = { graph: graphState.data, index: indexState.data, retiring: retiringState.data };
   let delta: CapturedDeltaCore | undefined;
   if (input.versionIdentity?.storageFormat === "delta/1") {
-    const captured = await readIndexedDeltaCore(capture, input.versionIdentity, layout, core);
+    const captured = await readIndexedDeltaCore(capture, input.versionIdentity, layout, core, input.migration ?? undefined);
     if (!captured.ok) return captured;
     delta = captured.data;
   }
@@ -2336,6 +2492,12 @@ async function readNewView(
     ? parseGraphEnvelope(graphState.data, layout.graphPath, capture.project, input.version)
     : success(delta.graph);
   if (!graph.ok) return graph;
+  if (input.migration?.targetGraphSchema !== undefined && graph.data.graphSchema !== input.migration.targetGraphSchema) {
+    const file = layout.migrationPath ?? layout.graphPath;
+    return graphState.data.state === "absent"
+      ? failure("SOURCE_MISSING", "The selected migration graph source is missing", { file: layout.graphPath })
+      : failure("SOURCE_INVALID", "Migration target format does not match the effective graph", { file });
+  }
   let projection = input.versionIdentity?.projection;
   if (input.version.kind === "baseline" && indexState.data.state === "loaded") {
     const stored = decodeJsonEnvelope(indexState.data, layout.indexPath);
@@ -2344,6 +2506,10 @@ async function readNewView(
       return failure("SOURCE_INVALID", "Baseline index uses an unknown revision projection", { file: layout.indexPath });
     }
     projection = stored.data.projection;
+  }
+  if (delta === undefined && indexState.data.state === "absent" && graph.data.nodes.length !== 0 &&
+      graph.data.graphSchema === DIRECT_GRAPH_SCHEMA) {
+    return failure("SOURCE_MISSING", "Required specification index source is missing", { file: layout.indexPath });
   }
   let indexed: CapturedIndex | undefined;
   if (projection === "indexed/1" || input.scope !== undefined) {
@@ -2421,10 +2587,14 @@ async function readNewView(
   }
   const documents = indexedDocuments === undefined ? parseCapturedDocuments(effectiveDocuments, input.version) : success(indexedDocuments);
   if (!documents.ok) return documents;
+  if (graphState.data.state === "absent" && delta === undefined && documents.data.length !== 0) {
+    return failure("SOURCE_MISSING", "Required specification graph source is missing", { file: layout.graphPath });
+  }
   const chunks = chunksFromNewGraph(documents.data, graph.data.nodes);
   if (!chunks.ok) return chunks;
 
   const active = finalizeSnapshot({
+    ...(graph.data.graphSchema === undefined ? {} : { graphSchema: graph.data.graphSchema }),
     profile: "spec-evolution/1",
     project: capture.project,
     version: input.version,
@@ -3244,7 +3414,8 @@ async function readSnapshot(
           file: PROFILE_PATH,
         });
       }
-      if (migration !== null && selectedIdentity?.merged === true) {
+      if (migration !== null && selectedIdentity?.merged === true && migration.sourceGraphSchema === undefined &&
+          migration.sourceProfile !== "spec-evolution/1") {
         // The selected history retains its migration source profile. Capture
         // the actual current profile bytes without treating today's baseline
         // as the legacy source that this version already migrated.
@@ -3269,6 +3440,9 @@ async function readSnapshot(
     } else {
       if (version.kind !== "version" || migration === null) {
         return failure("MIGRATION_REQUIRED", "a profile-less new view requires an explicit migration version");
+      }
+      if (migration.sourceGraphSchema !== undefined || migration.sourceProfile === "spec-evolution/1") {
+        return failure("SOURCE_MISSING", "A Node graph conversion requires its persisted project profile", { file: PROFILE_PATH });
       }
       if (
         typeof migration.baselineFingerprint !== "string" ||

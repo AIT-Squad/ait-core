@@ -1,8 +1,8 @@
 /** Public, transport-independent contracts. All imports and exports are type-only. */
 import type {
   BaselineIndex,
-  GenerationReceipt,
-  GenerationVerification,
+  GenerationReceipt as StoredGenerationReceipt,
+  GenerationVerification as StoredGenerationVerification,
   SpecGraph,
   VersionPhase,
 } from "../doc-model/schemas.js";
@@ -27,7 +27,7 @@ import type { SessionContext as LegacySessionContext } from "../orchestration/se
 import type { SearchHit } from "../search/keyword-search.js";
 import type { EdgeRel, ViewEdge } from "../specgraph/graph-model.js";
 import type { ImpactResult } from "../specgraph/queries.js";
-import type { MergeResult as VersionMergeResult } from "../versioning/merge-engine.js";
+import type { MergeResult as LegacyVersionMergeResult } from "../versioning/merge-engine.js";
 import type { PushReport as LegacyPushReport } from "../versioning/publish.js";
 import type {
   AcceptanceOutcome as LegacyAcceptanceResult,
@@ -45,8 +45,6 @@ export type {
   BaselineChunkEntry,
   BaselineIndex,
   Edge as StoredEdge,
-  GenerationReceipt,
-  GenerationVerification,
   Spec,
   SpecGraph,
   VersionPhase,
@@ -75,7 +73,6 @@ export type { LayerCounts } from "../orchestration/session-context.js";
 export type { SearchHit } from "../search/keyword-search.js";
 export type { EdgeRel, ViewEdge } from "../specgraph/graph-model.js";
 export type { ImpactResult } from "../specgraph/queries.js";
-export type { MergeResult as VersionMergeResult } from "../versioning/merge-engine.js";
 export type { PushResult } from "../versioning/publish.js";
 export type {
   BackfillRevertTagsResult as BackfillTagsResult,
@@ -252,13 +249,47 @@ export type FsdConfirmInput =
   | { reviewContext: true; review?: never }
   | { reviewContext?: false; review?: InterfaceReviewSubmission };
 
-export interface DeliveryPrepareInput {
-  tddRootId: string;
+export type ArtifactOwnerIdentity =
+  | { tdd_root: string; owner_chunk_id?: never; owner_file?: never; owner_kind?: never }
+  | { tdd_root: string; owner_chunk_id: string; owner_file: string; owner_kind: "tdd-root" }
+  | { tdd_root?: never; owner_chunk_id: string; owner_file: string; owner_kind: "fsd-test" | "tdd-test" };
+
+export type GenerationReceipt = ArtifactOwnerIdentity & Pick<
+  StoredGenerationReceipt,
+  "version" | "target_file" | "bundle_sha256" | "artifact_sha256" | "generated_at"
+>;
+
+export interface GenerationVerification extends Pick<StoredGenerationVerification, "enforcement" | "passed"> {
+  findings: (ArtifactOwnerIdentity & Pick<
+    StoredGenerationVerification["findings"][number],
+    "code" | "target_file" | "message"
+  >)[];
+}
+
+export type TddRootGenerationToken = string & {
+  readonly __aitTddRootGenerationToken: unique symbol;
+};
+
+export type TddRootDelivery<T extends object> = T & {
+  tdd_root: string;
+  generation_token: TddRootGenerationToken;
+};
+
+export type TddRootGenerationStatus = Omit<GenerationStatus, "items" | "retirements" | "pending_origin_targets"> & {
+  items: (GenerationItemStatus & { tdd_root: string })[];
+  retirements?: (RetirementStatus & { tdd_root: string })[];
+  pending_origin_targets?: (PendingOriginTarget & { tdd_root: string })[];
+};
+
+export type DeliveryPrepareInput = (
+  | { tddRootId: string; ownerChunkId?: never }
+  | { ownerChunkId: string; tddRootId?: never }
+) & {
   contentMode?: "inline" | "references";
   version?: string;
   output?: "memory" | "file";
   artifactAction?: "delete";
-}
+};
 
 export interface GraphQueryInput {
   target: string;
@@ -307,9 +338,10 @@ export interface GenerationReceiptInput {
   artifactAction?: "delete";
 }
 
-export interface GenerationStatusInput extends VersionInput {
-  tddRootId?: string;
-}
+export type GenerationStatusInput = VersionInput & (
+  | { tddRootId?: string; ownerChunkId?: never }
+  | { ownerChunkId: string; tddRootId?: never }
+);
 
 export interface GuardEvaluateInput {
   toolName: string;
@@ -341,6 +373,7 @@ export interface VersionCreateResult {
   version: string;
   created_at: string;
   based_on: string | null;
+  graph_schema?: "ait-specgraph/1" | "ait-specgraph/2";
   interface_profile?: Profile;
   migration?: MigrationVersion;
 }
@@ -357,27 +390,27 @@ export interface VersionStatus {
   staged: string[];
   committed: string[];
   by_action: Record<string, number>;
+  graph_schema?: "ait-specgraph/1" | "ait-specgraph/2";
   pending_origins?: PendingOriginView[];
 }
 
-export interface DeliveryMetadata {
+export type DeliveryMetadata = ArtifactOwnerIdentity & {
   sha256: string;
   bytes: number;
   version: string | null;
   target_file: string;
-  tdd_root: string;
   source_file: string;
   generation_token: string;
-}
+};
 
-export interface MemoryDelivery extends DeliveryMetadata {
+export type MemoryDelivery = DeliveryMetadata & {
   content: string;
   target_state: "loaded" | "absent" | "unreadable";
-}
+};
 
-export interface DeliveryPointer extends DeliveryMetadata {
+export type DeliveryPointer = DeliveryMetadata & {
   bundle_path: string;
-}
+};
 
 export interface DepsResult extends PendingGraphExtension {
   found: boolean;
@@ -500,8 +533,7 @@ export interface VersionInspection {
   };
 }
 
-export interface GenerationItemStatus {
-  tdd_root: string;
+export type GenerationItemStatus = ArtifactOwnerIdentity & {
   target_file: string;
   delivery_present: boolean;
   receipt_present: boolean;
@@ -509,7 +541,7 @@ export interface GenerationItemStatus {
   artifact_sha256: string | null;
   receipt_artifact_sha256: string | null;
   findings: Array<{ code: string; message: string }>;
-}
+};
 
 export interface GenerationStatus {
   version: string;
@@ -549,6 +581,7 @@ export interface Capabilities {
   legacy_migration: 1;
   chunk_readiness?: 1;
   context_references?: 1;
+  direct_test_artifacts?: 1;
   package_version: string;
 }
 
@@ -578,20 +611,29 @@ export interface EdgeInput {
   rel: EdgeRel;
 }
 
-export interface ArtifactInput {
-  tdd_root: string;
+export type ArtifactInput = (
+  | { tdd_root: string; owner_chunk?: never }
+  | { owner_chunk: string; tdd_root?: never }
+) & {
   target_file: string;
-}
+};
 
-export interface TestBinding {
+export type TestBinding = {
   test_chunk: string;
   kind: "unit" | "module";
-  test_tdd_roots: string[];
   subjects: string[];
   child_tests: string[];
   unit_targets: string[];
-  runs: { id: string; test_tdd_root: string; scenario_chunk: string | null }[];
-}
+} & (
+  | {
+      test_tdd_roots: string[];
+      runs: { id: string; test_tdd_root: string; scenario_chunk: string | null }[];
+    }
+  | {
+      test_tdd_roots: [];
+      runs: { id: string; test_tdd_root?: never; scenario_chunk: string | null }[];
+    }
+);
 
 export interface InterfaceBinding {
   boundary_chunk: string;
@@ -715,12 +757,11 @@ export interface PendingGraphExtension {
 
 export type GraphExportResult = SpecGraph & PendingGraphExtension;
 
-export interface PendingOriginTarget {
+export type PendingOriginTarget = ArtifactOwnerIdentity & {
   origin_id: string;
-  tdd_root: string;
   target_file: string;
   status: "blocked-pending-origin";
-}
+};
 
 export interface PendingScope {
   root_id: string;
@@ -791,7 +832,9 @@ export interface MigrationRequest {
 export interface MigrationVersion {
   protocol: "spec-migration/1";
   baseline_fingerprint: string;
-  source_profile: "legacy-v019";
+  source_profile: "legacy-v019" | "spec-evolution/1";
+  source_graph_schema?: "ait-specgraph/1";
+  target_graph_schema?: "ait-specgraph/2";
   target_profile: Profile;
 }
 
@@ -804,13 +847,15 @@ export interface MigrationDispositions {
     target_ids: string[];
     reason: string;
   }[];
-  artifacts: {
+  artifacts: ({
     source_path: string;
     before_sha256: string;
     action: "reuse" | "regenerate" | "retire";
-    target_tdd_root: string | null;
     reason: string;
-  }[];
+  } & (
+    | { target_tdd_root: string | null; target_owner_chunk?: never }
+    | { target_owner_chunk: string | null; target_tdd_root?: never }
+  ))[];
   auxiliary_files: {
     path: string;
     before_sha256: string;
@@ -854,19 +899,23 @@ export interface MigrationProgress {
     spec_revision: string;
     config_revision: string;
   };
-  artifact_states: {
+  artifact_states: ({
     source_path: string;
-    target_tdd_root: string | null;
     action: "reuse" | "regenerate" | "retire";
     status: "pending" | "verified" | "stale";
     before_sha256: string;
     current_sha256: string | null;
     evidence_id: string | null;
-  }[];
+  } & (
+    | { target_tdd_root: string | null; target_owner_chunk?: never }
+    | { target_owner_chunk: string | null; target_tdd_root?: never }
+  ))[];
 }
 
 export interface MigrationPreflight {
-  source_profile: "legacy-v019";
+  source_profile: "legacy-v019" | "spec-evolution/1";
+  source_graph_schema?: "ait-specgraph/1";
+  target_graph_schema?: "ait-specgraph/2";
   target_profile: Profile;
   baseline_fingerprint: string;
   eligible: boolean;
@@ -911,7 +960,7 @@ export interface AcceptanceStatus {
   required_runs: {
     id: string;
     test_chunk: string;
-    test_tdd_root: string;
+    test_tdd_root?: string;
     scenario_chunk: string | null;
   }[];
   uncovered_runs: string[];
@@ -922,13 +971,19 @@ export interface AcceptanceStatus {
 
 export type AcceptanceResult = LegacyAcceptanceResult & { layered?: AcceptanceStatus };
 export type AcceptanceOutcome = AcceptanceResult;
-export type VersionConfirmResult = Omit<LegacyVersionConfirmResult, "acceptance"> & {
+export type VersionConfirmResult = Omit<LegacyVersionConfirmResult, "acceptance" | "generation_receipts"> & {
   acceptance: AcceptanceResult;
+  generation_receipts: GenerationVerification;
+};
+
+export type VersionMergeResult = Omit<LegacyVersionMergeResult, "generation_receipts"> & {
+  generation_receipts: GenerationVerification;
 };
 
 export type RollbackScope =
-  | { kind: "version"; tddRootIds?: never }
-  | { kind: "artifacts"; tddRootIds: string[] };
+  | { kind: "version"; tddRootIds?: never; ownerChunkIds?: never }
+  | { kind: "artifacts"; tddRootIds: string[]; ownerChunkIds?: never }
+  | { kind: "artifacts"; ownerChunkIds: string[]; tddRootIds?: never };
 
 export interface RollbackPreview {
   version: string;
@@ -1025,24 +1080,22 @@ export interface EvolutionInspection {
   pending_origins?: PendingOriginView[];
 }
 
-export interface RetirementStatus {
-  tdd_root: string;
+export type RetirementStatus = ArtifactOwnerIdentity & {
   target_file: string;
   status: "pending" | "prepared" | "deleted";
   before_artifact_sha256: string;
   findings: { code: string; message: string }[];
-}
+};
 
-export interface DeletionReceipt {
+export type DeletionReceipt = ArtifactOwnerIdentity & {
   artifact_action: "delete";
   artifact_state: "absent";
-  tdd_root: string;
   target_file: string;
   version: string;
   bundle_sha256: string;
   before_artifact_sha256: string;
   deleted_at: string;
-}
+};
 
 export type DeletionMemory = MemoryDelivery & {
   artifact_action: "delete";
@@ -1150,6 +1203,29 @@ export interface TddApi {
 }
 
 export interface DeliveryApi {
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction: "delete";
+    output: "file";
+  }): R<TddRootDelivery<DeletionPointer>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction: "delete";
+    output?: "memory";
+  }): R<TddRootDelivery<DeletionMemory>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction?: never;
+    output: "file";
+  }): R<TddRootDelivery<DeliveryPointer>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction?: never;
+    output?: "memory";
+  }): R<TddRootDelivery<MemoryDelivery>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+  }): R<TddRootDelivery<MemoryDelivery | DeliveryPointer | DeletionMemory | DeletionPointer>>;
   prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output: "file" }): R<DeletionPointer>;
   prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output?: "memory" }): R<DeletionMemory>;
   prepare(input: DeliveryPrepareInput & { artifactAction?: never; output: "file" }): R<DeliveryPointer>;
@@ -1197,10 +1273,22 @@ export interface SessionApi {
 }
 
 export interface GenerationApi {
+  registerReceipt(input: GenerationReceiptInput & {
+    generationToken: TddRootGenerationToken;
+    artifactAction: "delete";
+  }): R<DeletionReceipt & { tdd_root: string }>;
+  registerReceipt(input: GenerationReceiptInput & {
+    generationToken: TddRootGenerationToken;
+    artifactAction?: never;
+  }): R<GenerationReceipt & { tdd_root: string }>;
+  registerReceipt(input: GenerationReceiptInput & {
+    generationToken: TddRootGenerationToken;
+  }): R<(GenerationReceipt | DeletionReceipt) & { tdd_root: string }>;
   registerReceipt(input: GenerationReceiptInput & { artifactAction: "delete" }): R<DeletionReceipt>;
   registerReceipt(input: GenerationReceiptInput & { artifactAction?: never }): R<GenerationReceipt>;
   registerReceipt(input: GenerationReceiptInput): R<GenerationReceipt | DeletionReceipt>;
   verifyReceipts(input: VersionInput): R<GenerationVerification>;
+  status(input: GenerationStatusInput & { tddRootId: string }): R<TddRootGenerationStatus>;
   status(input: GenerationStatusInput): R<GenerationStatus>;
 }
 

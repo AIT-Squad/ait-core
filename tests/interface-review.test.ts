@@ -21,7 +21,7 @@ import {
   resolveSources,
 } from "../src/context/sources.js";
 import * as Sources from "../src/context/sources.js";
-import { hashSnapshot, type Specs } from "../src/doc-model/schemas.js";
+import { encodeIndexedGraph, hashSnapshot, type Specs } from "../src/doc-model/schemas.js";
 import {
   bindSources,
   proposeRecord,
@@ -1098,6 +1098,11 @@ async function withReviewLifecycle<T>(
     fs.mkdirSync(path.join(fixture.project.metaRoot, "versions"), { recursive: true });
     const empty = expectOk(emptySpecState({ project: fixture.project }), "initialize real review baseline");
     expectOk(await commitWriteSet({ writeSet: empty.writes }), "save real empty baseline");
+    // This D19 lifecycle fixture exercises the historical derivation and test TDD edges.
+    const historicalGraph = expectOk(encodeIndexedGraph({
+      nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+    }), "encode historical review baseline graph");
+    fs.writeFileSync(path.join(fixture.project.metaRoot, "specgraph.yaml"), historicalGraph);
     if (repositories) {
       fs.writeFileSync(path.join(fixture.root, ".gitignore"), "project-docs/\n");
       const docs = path.dirname(fixture.project.docsRoot);

@@ -280,6 +280,46 @@ export type SpecGraph = z.infer<typeof SpecGraphSchema>;
 
 const generationDatetime = z.preprocess(toIso, z.string().datetime({ offset: true, local: true }));
 
+const generationOwnerFields = {
+  tdd_root: z.string().optional(),
+  owner: z.string().min(1).optional(),
+  ownerFile: z.string().refine((file) => isCanonicalSpecFile(file) && !file.startsWith("prd/")).optional(),
+};
+
+type StoredGenerationOwner = {
+  tdd_root?: string | undefined;
+  owner?: string | undefined;
+  ownerFile?: string | undefined;
+};
+
+function refineStoredGenerationOwner(
+  value: StoredGenerationOwner,
+  context: z.RefinementCtx,
+): void {
+  const { tdd_root, owner, ownerFile } = value;
+  if (owner === undefined && ownerFile === undefined && tdd_root !== undefined) return;
+  if (owner === undefined || ownerFile === undefined ||
+      (tdd_root !== undefined && (tdd_root !== owner || !ownerFile.startsWith("tdd/")))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["ownerFile"],
+      message: "generation requires the historical TDD root or the actual owner and specification file" });
+  }
+}
+
+function refineStoredGenerationTarget(
+  value: StoredGenerationOwner & { target_file: string },
+  context: z.RefinementCtx,
+): void {
+  refineStoredGenerationOwner(value, context);
+  if (value.owner !== undefined && !isCanonicalProjectPath(value.target_file)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["target_file"],
+      message: "a direct generation record must bind a canonical project target" });
+  }
+}
+
+function storedGenerationOwner(value: StoredGenerationOwner): string | undefined {
+  return value.owner ?? value.tdd_root;
+}
+
 export const GenerationArtifactStateSchema = strictObj({
   state: z.enum(["loaded", "absent", "unreadable"]),
   sha256: sha256Schema.nullable(),
@@ -296,13 +336,13 @@ export type GenerationArtifactState = z.infer<typeof GenerationArtifactStateSche
 
 export const StoredGenerationReceiptSchema = strictObj({
   version: z.string().nullable(),
-  tdd_root: z.string(),
+  ...generationOwnerFields,
   target_file: z.string(),
   bundle_sha256: sha256Schema,
   artifact_sha256: sha256Schema,
   generated_at: generationDatetime,
   delivery_id: z.string(),
-});
+}).superRefine(refineStoredGenerationTarget);
 export type StoredGenerationReceipt = z.infer<typeof StoredGenerationReceiptSchema>;
 export type GenerationReceipt = Omit<StoredGenerationReceipt, "delivery_id">;
 
@@ -311,15 +351,16 @@ export const GenerationDeliveryRecordSchema = strictObj({
   token_digest: sha256Schema,
   version: z.string().nullable(),
   version_created_at: generationDatetime.nullable(),
-  tdd_root: z.string(),
+  ...generationOwnerFields,
   target_file: z.string(),
   bundle_sha256: sha256Schema,
   spec_fingerprint: sha256Schema,
   before_artifact: GenerationArtifactStateSchema,
   receipt: StoredGenerationReceiptSchema.nullable(),
 }).superRefine((v, ctx) => {
+  refineStoredGenerationTarget(v, ctx);
   if (v.receipt === null) return;
-  for (const field of ["delivery_id", "version", "tdd_root", "target_file", "bundle_sha256"] as const) {
+  for (const field of ["delivery_id", "version", "tdd_root", "owner", "ownerFile", "target_file", "bundle_sha256"] as const) {
     if (v.receipt[field] !== v[field]) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -335,25 +376,27 @@ export const GenerationStateSchema = strictObj({
   epoch: z.string(),
   deliveries: z.array(GenerationDeliveryRecordSchema),
 }).superRefine((v, ctx) => {
-  for (const field of ["tdd_root", "delivery_id", "token_digest"] as const) {
+  for (const field of ["owner", "delivery_id", "token_digest"] as const) {
     const seen = new Set<string>();
-    v.deliveries.forEach((delivery, index) => {
-      if (seen.has(delivery[field])) {
+    for (const [index, delivery] of v.deliveries.entries()) {
+      const identity = field === "owner" ? storedGenerationOwner(delivery) : delivery[field];
+      if (identity === undefined) continue;
+      if (seen.has(identity)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ["deliveries", index, field],
+          path: ["deliveries", index, field === "owner" && delivery.owner === undefined ? "tdd_root" : field],
           message: `generation deliveries must have unique ${field}`,
         });
       }
-      seen.add(delivery[field]);
-    });
+      seen.add(identity);
+    }
   }
 });
 export type GenerationState = z.infer<typeof GenerationStateSchema>;
 
 const generationDeliveryInputFields = {
   version: z.string().nullable(),
-  tdd_root: z.string(),
+  ...generationOwnerFields,
   target_file: z.string(),
   bundle_sha256: sha256Schema,
   bytes: intSchema.nonnegative(),
@@ -370,7 +413,7 @@ export const GenerationDeliveryInputSchema = z.union([
     bundle_path: z.string(),
     content: z.never().optional(),
   }),
-]);
+]).superRefine(refineStoredGenerationTarget);
 export type GenerationDeliveryInput = z.infer<typeof GenerationDeliveryInputSchema>;
 
 export const GenerationVerificationSchema = strictObj({
@@ -378,10 +421,10 @@ export const GenerationVerificationSchema = strictObj({
   passed: z.boolean(),
   findings: z.array(strictObj({
     code: z.string(),
-    tdd_root: z.string(),
+    ...generationOwnerFields,
     target_file: z.string(),
     message: z.string(),
-  })),
+  }).superRefine(refineStoredGenerationOwner)),
 });
 export type GenerationVerification = z.infer<typeof GenerationVerificationSchema>;
 
@@ -495,7 +538,8 @@ export interface ArtifactOriginals {
   entries: ({
     target: Protocol.ProjectPath;
     owner: Protocol.ChunkId;
-    tdd: Protocol.SpecFile;
+    tdd?: Protocol.SpecFile | undefined;
+    ownerFile?: Protocol.SpecFile | undefined;
   } & (
     | { state: "absent" }
     | { state: "loaded"; sha256: Protocol.Sha256; mode: number; bytesFile: string }
@@ -763,7 +807,8 @@ export namespace Specs {
   }
 
   export interface ArtifactBinding {
-    tdd: Protocol.SpecFile;
+    /** Present in the original graph format only. */
+    tdd?: Protocol.SpecFile | undefined;
     owner: Protocol.ChunkId;
     target: Protocol.ProjectPath;
   }
@@ -777,7 +822,7 @@ export namespace Specs {
     unitTargets: Protocol.ChunkId[];
     requiredRuns: {
       id: string;
-      testTdd: Protocol.SpecFile;
+      testTdd?: Protocol.SpecFile | undefined;
       scenario: Protocol.ChunkId | null;
     }[];
   }
@@ -869,13 +914,15 @@ export namespace Specs {
         target_ids: string[];
         reason: string;
       }[];
-      artifacts: {
+      artifacts: ({
         source_path: string;
         before_sha256: string;
         action: "reuse" | "regenerate" | "retire";
-        target_tdd_root: string | null;
         reason: string;
-      }[];
+      } & (
+        | { target_tdd_root: string | null; target_owner_chunk?: never }
+        | { target_owner_chunk: string | null; target_tdd_root?: never }
+      ))[];
       auxiliary_files: {
         path: string;
         before_sha256: string;
@@ -961,6 +1008,8 @@ export namespace Specs {
   }
 
   export interface Snapshot {
+    /** Missing for the original graph format. */
+    graphSchema?: "ait-specgraph/2" | undefined;
     /** Missing for the original full-text revision projection. */
     projection?: IndexedProjection | undefined;
     profile: Configuration.Profile;
@@ -974,6 +1023,9 @@ export namespace Specs {
     testCoverage: TestCoverage[];
     migration?: {
       protocol: "spec-migration/1";
+      sourceProfile?: Configuration.Profile | undefined;
+      sourceGraphSchema?: "ait-specgraph/1" | undefined;
+      targetGraphSchema?: "ait-specgraph/2" | undefined;
       baselineFingerprint: Protocol.Sha256;
       sourceChunks: Chunk[];
       sourceEdges: Edge[];
@@ -1018,15 +1070,17 @@ export namespace Specs {
         after: Protocol.Sha256;
         paths: Protocol.ProjectPath[];
       }[];
-      artifactStates: {
+      artifactStates: ({
         sourcePath: Protocol.ProjectPath;
-        targetTddRoot: Protocol.ChunkId | null;
         action: "reuse" | "regenerate" | "retire";
         status: "pending" | "verified" | "stale";
         beforeSha256: Protocol.Sha256;
         currentSha256: Protocol.Sha256 | null;
         evidenceId: string | null;
-      }[];
+      } & (
+        | { targetTddRoot: Protocol.ChunkId | null; targetOwnerChunk?: never }
+        | { targetOwnerChunk: Protocol.ChunkId | null; targetTddRoot?: never }
+      ))[];
     };
     interfaceExports: {
       boundary: Protocol.ChunkId;
@@ -1218,6 +1272,7 @@ export namespace Specs {
 
   export interface TestTarget {
     id: Protocol.ChunkId;
+    targetFile?: Protocol.ProjectPath | undefined;
     kind: "unit" | "module";
     ownerFile: Protocol.SpecFile;
     subjectChunks: Protocol.ChunkId[];
@@ -1234,7 +1289,9 @@ export namespace Specs {
   }
 
   export interface ArtifactResolution {
-    tdd: Protocol.SpecFile;
+    tdd?: Protocol.SpecFile | undefined;
+    ownerFile?: Protocol.SpecFile | undefined;
+    ownerKind?: "tdd-root" | "fsd-test" | "tdd-test" | undefined;
     fsd: Protocol.SpecFile;
     owner: Protocol.ChunkId;
     target: Protocol.ProjectPath;
@@ -1283,6 +1340,8 @@ export interface Index {
 }
 
 export interface Graph {
+  /** Present when the effective graph uses direct TEST ownership. */
+  graphSchema?: "ait-specgraph/2" | undefined;
   nodes: Specs.NodeFact[];
   edges: Specs.Edge[];
   artifacts: Specs.ArtifactBinding[];
@@ -1618,7 +1677,7 @@ const specsEdgeRaw = z
 
 const specsArtifactBindingRaw = z
   .object({
-    tdd: specsNonEmptyString,
+    tdd: specsNonEmptyString.optional(),
     owner: specsNonEmptyString,
     target: specsNonEmptyString,
   })
@@ -1627,7 +1686,7 @@ const specsArtifactBindingRaw = z
 const specsRequiredRunRaw = z
   .object({
     id: specsNonEmptyString,
-    testTdd: specsNonEmptyString,
+    testTdd: specsNonEmptyString.optional(),
     scenario: specsNonEmptyString.nullable(),
   })
   .strict();
@@ -1642,7 +1701,29 @@ const specsTestCoverageRaw = z
     unitTargets: z.array(specsNonEmptyString),
     requiredRuns: z.array(specsRequiredRunRaw).min(1),
   })
-  .strict();
+  .strict()
+  .superRefine((coverage, context) => {
+    const direct = coverage.requiredRuns[0]?.testTdd === undefined;
+    refineTestCoverageFormat(coverage, direct, context);
+  });
+
+function refineTestCoverageFormat(
+  value: Pick<Specs.TestCoverage, "testTdds" | "requiredRuns">,
+  direct: boolean,
+  context: z.RefinementCtx,
+  path: (string | number)[] = [],
+): void {
+  if (direct && value.testTdds.length !== 0) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: [...path, "testTdds"],
+      message: "direct TEST coverage requires an empty testTdds list" });
+  }
+  for (const [index, run] of value.requiredRuns.entries()) {
+    if ((run.testTdd === undefined) !== direct || (direct && Object.hasOwn(run, "testTdd"))) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: [...path, "requiredRuns", index, "testTdd"],
+        message: direct ? "a direct TEST run must omit testTdd" : "a historical TEST run requires testTdd" });
+    }
+  }
+}
 
 const specsChunkRangeRaw = z
   .object({
@@ -1808,6 +1889,31 @@ const specsGraphDeltaRaw = z
   })
   .strict();
 
+const migrationDispositionArtifactFields = {
+  source_path: specsNonEmptyString,
+  before_sha256: specsSha256,
+  action: z.enum(["reuse", "regenerate", "retire"]),
+  reason: specsNonEmptyString,
+};
+const migrationDispositionArtifactRaw = z.union([
+  strictObj({ ...migrationDispositionArtifactFields, target_tdd_root: specsNonEmptyString.nullable() }),
+  strictObj({ ...migrationDispositionArtifactFields, target_owner_chunk: specsNonEmptyString.nullable() })
+    .superRefine((value, context) => refineMigrationOwner(value.action, value.target_owner_chunk,
+      "target_owner_chunk", context)),
+]);
+
+function refineMigrationOwner(
+  action: "reuse" | "regenerate" | "retire",
+  owner: Protocol.ChunkId | null,
+  field: string,
+  context: z.RefinementCtx,
+): void {
+  if ((action === "retire") !== (owner === null)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: [field],
+      message: "retirement requires a null target; reuse and regeneration require a target owner" });
+  }
+}
+
 const specsMigrationDispositionRaw = z
   .object({
     protocol: z.literal("spec-migration/1"),
@@ -1822,17 +1928,7 @@ const specsMigrationDispositionRaw = z
         })
         .strict(),
     ),
-    artifacts: z.array(
-      z
-        .object({
-          source_path: specsNonEmptyString,
-          before_sha256: specsSha256,
-          action: z.enum(["reuse", "regenerate", "retire"]),
-          target_tdd_root: specsNonEmptyString.nullable(),
-          reason: specsNonEmptyString,
-        })
-        .strict(),
-    ),
+    artifacts: z.array(migrationDispositionArtifactRaw),
     auxiliary_files: z.array(
       z
         .object({
@@ -1973,9 +2069,25 @@ const specsRetiringSliceRaw = z
   })
   .strict();
 
+const migrationArtifactStateFields = {
+  sourcePath: specsNonEmptyString,
+  action: z.enum(["reuse", "regenerate", "retire"]),
+  status: z.enum(["pending", "verified", "stale"]),
+  beforeSha256: specsSha256,
+  currentSha256: specsSha256.nullable(),
+  evidenceId: specsNonEmptyString.nullable(),
+};
+const migrationArtifactStateRaw = z.union([
+  strictObj({ ...migrationArtifactStateFields, targetTddRoot: specsNonEmptyString.nullable() }),
+  strictObj({ ...migrationArtifactStateFields, targetOwnerChunk: specsNonEmptyString.nullable() }),
+]);
+
 const specsSnapshotMigrationRaw = z
   .object({
     protocol: z.literal("spec-migration/1"),
+    sourceProfile: specsProfile.optional(),
+    sourceGraphSchema: z.literal("ait-specgraph/1").optional(),
+    targetGraphSchema: z.literal("ait-specgraph/2").optional(),
     baselineFingerprint: specsSha256,
     sourceChunks: z.array(specsChunkRaw),
     sourceEdges: z.array(specsEdgeRaw),
@@ -2036,24 +2148,57 @@ const specsSnapshotMigrationRaw = z
         })
         .strict(),
     ),
-    artifactStates: z.array(
-      z
-        .object({
-          sourcePath: specsNonEmptyString,
-          targetTddRoot: specsNonEmptyString.nullable(),
-          action: z.enum(["reuse", "regenerate", "retire"]),
-          status: z.enum(["pending", "verified", "stale"]),
-          beforeSha256: specsSha256,
-          currentSha256: specsSha256.nullable(),
-          evidenceId: specsNonEmptyString.nullable(),
-        })
-        .strict(),
-    ),
+    artifactStates: z.array(migrationArtifactStateRaw),
   })
-  .strict();
+  .strict()
+  .superRefine((migration, context) => {
+    const direct = migration.targetGraphSchema === "ait-specgraph/2";
+    for (const [index, disposition] of migration.dispositions.artifacts.entries()) {
+      if (("target_owner_chunk" in disposition) !== direct) {
+        context.addIssue({ code: z.ZodIssueCode.custom, path: ["dispositions", "artifacts", index],
+          message: "migration disposition target must match the target graph format" });
+      }
+    }
+    const dispositionsBySource = direct
+      ? new Map(migration.dispositions.artifacts.map((entry) => [entry.source_path, entry]))
+      : undefined;
+    const sourceDigests = direct
+      ? new Map(migration.artifacts.map((entry) => [entry.path, entry.sha256]))
+      : undefined;
+    for (const [index, state] of migration.artifactStates.entries()) {
+      const directState = "targetOwnerChunk" in state;
+      const path = ["artifactStates", index];
+      if (directState !== direct) {
+        context.addIssue({ code: z.ZodIssueCode.custom, path,
+          message: "migration artifact state target must match the target graph format" });
+        continue;
+      }
+      if (!directState) continue;
+
+      const disposition = dispositionsBySource?.get(state.sourcePath);
+      if (disposition === undefined) {
+        // The opening observation has no new owner until this source is dispositioned.
+        if (state.targetOwnerChunk !== null || state.action !== "regenerate" ||
+            state.status !== "pending" || state.evidenceId !== null ||
+            state.currentSha256 !== state.beforeSha256 ||
+            sourceDigests?.get(state.sourcePath) !== state.beforeSha256) {
+          context.addIssue({ code: z.ZodIssueCode.custom, path,
+            message: "migration artifact without a disposition must retain its pending source observation" });
+        }
+        continue;
+      }
+      if (!("target_owner_chunk" in disposition) || state.action !== disposition.action ||
+          state.beforeSha256 !== disposition.before_sha256 ||
+          state.targetOwnerChunk !== disposition.target_owner_chunk) {
+        context.addIssue({ code: z.ZodIssueCode.custom, path: [...path, "targetOwnerChunk"],
+          message: "migration artifact state must match the accepted disposition for its source path" });
+      }
+    }
+  });
 
 const specsSnapshotObjectRaw = z
   .object({
+    graphSchema: z.literal("ait-specgraph/2").optional(),
     projection: z.literal("indexed/1").optional(),
     profile: specsProfile,
     project: specsProjectContextRaw,
@@ -2072,19 +2217,27 @@ const specsSnapshotObjectRaw = z
   })
   .strict();
 
-function refineSnapshotContinuation(
-  value: { continuation?: Specs.SpecContinuation | undefined; retiring: Specs.RetiringSlice[] },
+function refineSnapshot(
+  value: Pick<Specs.Snapshot, "chunks" | "artifacts" | "testCoverage" | "retiring" | "graphSchema"> & {
+    continuation?: Specs.SpecContinuation | undefined;
+    migration?: Pick<NonNullable<Specs.Snapshot["migration"]>, "targetGraphSchema"> | undefined;
+  },
   context: z.RefinementCtx,
 ): void {
+  refineGraphFormat(value, value.chunks, value.graphSchema ?? "ait-specgraph/1", context);
+  if (value.migration?.targetGraphSchema !== undefined && value.migration.targetGraphSchema !== value.graphSchema) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["migration", "targetGraphSchema"],
+      message: "migration target graph format must match its snapshot" });
+  }
   if (value.continuation === undefined) return;
   const result = canonicalContinuation(value.continuation, "snapshot.continuation", value.retiring);
   if (!result.ok) context.addIssue({ code: z.ZodIssueCode.custom, message: result.error });
 }
 
-const specsSnapshotRaw = specsSnapshotObjectRaw.superRefine(refineSnapshotContinuation);
+const specsSnapshotRaw = specsSnapshotObjectRaw.superRefine(refineSnapshot);
 const specsSnapshotWithoutRevisionRaw = specsSnapshotObjectRaw
   .omit({ revision: true })
-  .superRefine(refineSnapshotContinuation);
+  .superRefine(refineSnapshot);
 
 const specsChunkTextRaw = z
   .object({ source: specsSourceRaw, content: z.string() })
@@ -2455,6 +2608,7 @@ const specsTestTargetRaw = z
   .object({
     id: specsNonEmptyString,
     kind: z.enum(["unit", "module"]),
+    targetFile: specsNonEmptyString.refine(isCanonicalProjectPath).optional(),
     ownerFile: specsNonEmptyString,
     subjectChunks: z.array(specsNonEmptyString),
     testTdds: z.array(specsNonEmptyString),
@@ -2462,7 +2616,9 @@ const specsTestTargetRaw = z
     unitTargets: z.array(specsNonEmptyString),
     requiredRuns: z.array(specsRequiredRunRaw).min(1),
   })
-  .strict();
+  .strict()
+  .superRefine((test, context) => refineTestCoverageFormat(test,
+    test.targetFile !== undefined || test.requiredRuns[0]?.testTdd === undefined, context));
 
 const specsTestScopeRaw = z
   .object({
@@ -2474,13 +2630,27 @@ const specsTestScopeRaw = z
 
 const specsArtifactResolutionRaw = z
   .object({
-    tdd: specsNonEmptyString,
+    tdd: specsNonEmptyString.optional(),
+    ownerFile: specsNonEmptyString.refine(isCanonicalSpecFile).optional(),
+    ownerKind: z.enum(["tdd-root", "fsd-test", "tdd-test"]).optional(),
     fsd: specsNonEmptyString,
     owner: specsNonEmptyString,
     target: specsNonEmptyString,
     revision: specsSha256,
   })
-  .strict();
+  .strict()
+  .superRefine(({ tdd, ownerFile, ownerKind, target }, context) => {
+    const legacy = ownerFile === undefined && ownerKind === undefined;
+    if (legacy ? tdd === undefined : (
+      ownerFile === undefined || ownerKind === undefined ||
+      !ownerFile.startsWith(ownerKind === "fsd-test" ? "fsd/" : "tdd/") ||
+      (tdd !== undefined && (ownerKind !== "tdd-root" || tdd !== ownerFile)) ||
+      !isCanonicalProjectPath(target)
+    )) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["ownerFile"],
+        message: "artifact resolution must identify its actual owner file and kind" });
+    }
+  });
 
 const specsParsedSpecChunkRaw = z
   .object({
@@ -2554,7 +2724,10 @@ const artifactOriginalFields = {
   owner: specsNonEmptyString,
   tdd: specsNonEmptyString.refine(
     (file) => isCanonicalSpecFile(file) && file.startsWith("tdd/"),
-  ),
+  ).optional(),
+  ownerFile: specsNonEmptyString.refine(
+    (file) => isCanonicalSpecFile(file) && !file.startsWith("prd/"),
+  ).optional(),
 };
 
 export const ArtifactOriginalsSchema = specsSchema<ArtifactOriginals>(
@@ -2575,9 +2748,12 @@ export const ArtifactOriginalsSchema = specsSchema<ArtifactOriginals>(
   }).superRefine((originals, ctx) => {
     const targets = new Set<string>();
     originals.entries.forEach((entry, index) => {
-      const targetKey = process.platform === "win32"
-        ? entry.target.toLowerCase()
-        : entry.target;
+      if ((entry.tdd === undefined && entry.ownerFile === undefined) ||
+          (entry.tdd !== undefined && entry.ownerFile !== undefined && entry.tdd !== entry.ownerFile)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["entries", index, "ownerFile"],
+          message: "artifact original requires its actual owner file" });
+      }
+      const targetKey = projectPathIdentity(entry.target);
       if (targets.has(targetKey)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -2888,12 +3064,16 @@ function canonicalDocuments(
 function canonicalArtifacts(
   artifacts: readonly Specs.ArtifactBinding[],
   label: string,
+  schema?: SpecGraphFormat,
 ): Protocol.Result<Specs.ArtifactBinding[]> {
+  if (schema === "ait-specgraph/2" || (schema === undefined && artifacts.every(({ tdd }) => tdd === undefined))) {
+    return sortUniqueBy(artifacts, (artifact) => artifact.owner,
+      (left, right) => compareText(left.owner, right.owner), label);
+  }
   return sortUniqueBy(
     artifacts,
-    (artifact) => identityKey([artifact.tdd, artifact.owner]),
-    (left, right) =>
-      compareFields([left.tdd, left.owner], [right.tdd, right.owner]),
+    (artifact) => identityKey([artifact.tdd ?? null, artifact.owner]),
+    (left, right) => compareFields([left.tdd ?? "", left.owner], [right.tdd ?? "", right.owner]),
     label,
   );
 }
@@ -3281,6 +3461,21 @@ function canonicalMigrationDisposition(
     `${label}.artifacts`,
   );
   if (!artifacts.ok) return artifacts;
+  const outputOwners = new Set<Protocol.ChunkId>();
+  const sourcePaths = new Set<Protocol.ProjectPath>();
+  for (const artifact of artifacts.data) {
+    if (artifact.target_owner_chunk === undefined) continue;
+    const key = projectPathIdentity(artifact.source_path);
+    if (!isCanonicalProjectPath(artifact.source_path) || sourcePaths.has(key)) {
+      return specsFailure("SOURCE_INVALID", "Migration must identify a unique canonical source path", `${label}.artifacts`);
+    }
+    sourcePaths.add(key);
+    if (artifact.target_owner_chunk === null) continue;
+    if (outputOwners.has(artifact.target_owner_chunk)) {
+      return specsFailure("TARGET_NOT_UNIQUE", "Migration requires a distinct output owner for each source file", `${label}.artifacts`);
+    }
+    outputOwners.add(artifact.target_owner_chunk);
+  }
   const auxiliaryFiles = sortUniqueBy(
     migration.auxiliary_files,
     (item) => item.path,
@@ -3586,7 +3781,10 @@ function canonicalContinuation(
     }
     if (sourceSlices !== undefined) {
       const bindings = slices.get(origin.sourceSliceId)!.artifacts.filter((binding) => binding.owner === origin.root);
-      if (bindings.length !== 1 || bindings[0]!.tdd !== origin.file || bindings[0]!.target !== resolution.retirement.target) {
+      const binding = bindings[0];
+      const owner = slices.get(origin.sourceSliceId)!.chunks.find((chunk) => chunk.id === origin.root);
+      if (bindings.length !== 1 || binding === undefined ||
+          (binding.tdd ?? owner?.file) !== origin.file || binding.target !== resolution.retirement.target) {
         return specsFailure("SOURCE_INVALID", `${label} resolution does not select the unique original binding`, label);
       }
     }
@@ -3828,7 +4026,7 @@ function semanticProjectionFromParsed(
   if (!documents.ok) return documents;
   const edges = canonicalEdges(value.edges, "snapshot.edges");
   if (!edges.ok) return edges;
-  const artifacts = canonicalArtifacts(value.artifacts, "snapshot.artifacts");
+  const artifacts = canonicalArtifacts(value.artifacts, "snapshot.artifacts", value.graphSchema ?? "ait-specgraph/1");
   if (!artifacts.ok) return artifacts;
   const coverage = canonicalCoverage(
     value.testCoverage,
@@ -3871,6 +4069,7 @@ function semanticProjectionFromParsed(
   if (migration !== undefined && !migration.ok) return migration;
 
   return specsSuccess({
+    ...(value.graphSchema === undefined ? {} : { graphSchema: value.graphSchema }),
     profile: value.profile,
     version: value.version,
     chunks: chunks.data,
@@ -3915,7 +4114,7 @@ function hashParsedSnapshot(
       version: snapshot.version,
       projection: snapshot.projection,
       index: index.data,
-      graph: graph.data,
+      graph: graphFacts(graph.data),
       business: snapshot,
     });
   }
@@ -4288,7 +4487,63 @@ export function hashEvidence(
   });
 }
 
-type CanonicalGraphFile = Graph & { schema: "ait-specgraph/1" };
+type SpecGraphFormat = "ait-specgraph/1" | "ait-specgraph/2";
+type GraphRows = Omit<Graph, "graphSchema">;
+type CanonicalGraphFile = GraphRows & { schema: SpecGraphFormat };
+
+function refineGraphFormat(
+  graph: Pick<GraphRows, "artifacts" | "testCoverage">,
+  nodes: readonly Specs.NodeFact[],
+  schema: SpecGraphFormat,
+  context: z.RefinementCtx,
+): void {
+  const direct = schema === "ait-specgraph/2";
+  const nodesById = direct ? new Map(nodes.map(node => [node.id, node])) : undefined;
+  const owners = new Set<Protocol.ChunkId>();
+  const targets = new Set<Protocol.ProjectPath>();
+  for (const [index, binding] of graph.artifacts.entries()) {
+    if ((binding.tdd === undefined) !== direct || (direct && Object.hasOwn(binding, "tdd"))) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["artifacts", index, "tdd"],
+        message: direct ? "a direct graph binding must omit tdd" : "an original graph binding requires tdd" });
+    }
+    if (nodesById === undefined) continue;
+    const owner = nodesById.get(binding.owner);
+    const root = owner?.containingChunk == null ? undefined : nodesById.get(owner.containingChunk);
+    const ordinary = owner?.layer === "tdd" && owner.role === "root" && owner.containingChunk === null;
+    const test = owner?.role === "test" && owner.layer !== "prd" && root?.role === "root" &&
+      root.layer === owner.layer && root.file === owner.file && root.containingChunk === null;
+    if ((!ordinary && !test) || owner === undefined || !isCanonicalSpecFile(owner.file) ||
+        !owner.file.startsWith(`${owner.layer}/`)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["artifacts", index, "owner"],
+        message: "artifact owner must be a TDD root or a TEST belonging to its actual file root" });
+    }
+    if (!isCanonicalProjectPath(binding.target)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["artifacts", index, "target"],
+        message: "a direct graph target must be a canonical project path" });
+    }
+    const target = projectPathIdentity(binding.target);
+    if (owners.has(binding.owner) || targets.has(target)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["artifacts", index],
+        message: "artifact owner and normalized target must each be unique" });
+    }
+    owners.add(binding.owner);
+    targets.add(target);
+  }
+  for (const [index, coverage] of graph.testCoverage.entries()) {
+    refineTestCoverageFormat(coverage, direct, context, ["testCoverage", index]);
+    if (nodesById === undefined) continue;
+    const owner = nodesById.get(coverage.test);
+    if (owner?.role !== "test" || owner.layer !== (coverage.kind === "unit" ? "tdd" : "fsd")) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["testCoverage", index, "test"],
+        message: "unit and module coverage require a TEST in the corresponding TDD or FSD" });
+    }
+  }
+}
+
+function graphFacts(value: CanonicalGraphFile): Graph {
+  const { schema, ...rows } = value;
+  return schema === "ait-specgraph/2" ? { ...rows, graphSchema: schema } : rows;
+}
 type CanonicalIndexFile = Index & { schema: "ait-spec-index/1"; projection?: IndexedProjection | undefined };
 
 type CanonicalProfileFile = {
@@ -4297,7 +4552,7 @@ type CanonicalProfileFile = {
   basedOnVersion: Protocol.VersionId | null;
 };
 
-const indexedGraphRaw = z
+const indexedGraphRowsRaw = z
   .object({
     nodes: z.array(specsNodeFactRaw),
     edges: z.array(specsEdgeRaw),
@@ -4330,7 +4585,10 @@ const indexedIndexRaw = z
   })
   .strict();
 
-const specsGraphFileRaw = indexedGraphRaw.extend({ schema: z.literal("ait-specgraph/1") });
+const indexedGraphRaw = indexedGraphRowsRaw.extend({ graphSchema: z.literal("ait-specgraph/2").optional() })
+  .superRefine((graph, context) => refineGraphFormat(graph, graph.nodes, graph.graphSchema ?? "ait-specgraph/1", context));
+const specsGraphFileRaw = indexedGraphRowsRaw.extend({ schema: z.enum(["ait-specgraph/1", "ait-specgraph/2"]) })
+  .superRefine((graph, context) => refineGraphFormat(graph, graph.nodes, graph.schema, context));
 const specsIndexFileRaw = indexedIndexRaw.extend({
   schema: z.literal("ait-spec-index/1"),
   projection: z.literal("indexed/1").optional(),
@@ -4518,34 +4776,15 @@ function canonicalGraphFile(
     "graph.nodes",
   );
   if (!nodes.ok) return nodes;
-  const edges = canonicalEdges(snapshot.edges, "graph.edges");
-  if (!edges.ok) return edges;
-  const artifacts = canonicalArtifacts(snapshot.artifacts, "graph.artifacts");
-  if (!artifacts.ok) return artifacts;
-  const testCoverage = canonicalCoverage(
-    snapshot.testCoverage,
-    "graph.testCoverage",
-  );
-  if (!testCoverage.ok) return testCoverage;
-  const interfaceExports = canonicalInterfaceExports(
-    snapshot.interfaceExports,
-    "graph.interfaceExports",
-  );
-  if (!interfaceExports.ok) return interfaceExports;
-  const dependencyUses = canonicalDependencyUses(
-    snapshot.dependencyUses,
-    "graph.dependencyUses",
-  );
-  if (!dependencyUses.ok) return dependencyUses;
-  return specsSuccess({
-    schema: "ait-specgraph/1",
+  return canonicalGraphEnvelope({
+    schema: snapshot.graphSchema ?? "ait-specgraph/1",
     nodes: nodes.data,
-    edges: edges.data,
-    artifacts: artifacts.data,
-    testCoverage: testCoverage.data,
-    interfaceExports: interfaceExports.data,
-    dependencyUses: dependencyUses.data,
-  });
+    edges: snapshot.edges,
+    artifacts: snapshot.artifacts,
+    testCoverage: snapshot.testCoverage,
+    interfaceExports: snapshot.interfaceExports,
+    dependencyUses: snapshot.dependencyUses,
+  }, "graph");
 }
 
 function canonicalIndexFile(
@@ -4587,8 +4826,7 @@ export function projectIndexedDeltaBase(snapshot: Specs.Snapshot): Protocol.Resu
   if (!index.ok) return index;
   const graph = canonicalGraphFile(snapshot);
   if (!graph.ok) return graph;
-  const { schema: _schema, ...graphRows } = graph.data;
-  return specsSuccess({ index: { documents: index.data.documents, chunks: index.data.chunks }, graph: graphRows });
+  return specsSuccess({ index: { documents: index.data.documents, chunks: index.data.chunks }, graph: graphFacts(graph.data) });
 }
 
 function encodeCanonicalFile(value: unknown): Protocol.Result<Uint8Array> {
@@ -4677,7 +4915,7 @@ function canonicalGraphEnvelope(
   if (!nodes.ok) return nodes;
   const edges = canonicalEdges(value.edges, `${label}.edges`);
   if (!edges.ok) return edges;
-  const artifacts = canonicalArtifacts(value.artifacts, `${label}.artifacts`);
+  const artifacts = canonicalArtifacts(value.artifacts, `${label}.artifacts`, value.schema);
   if (!artifacts.ok) return artifacts;
   const testCoverage = canonicalCoverage(
     value.testCoverage,
@@ -4695,7 +4933,7 @@ function canonicalGraphEnvelope(
   );
   if (!dependencyUses.ok) return dependencyUses;
   return specsSuccess({
-    schema: "ait-specgraph/1",
+    schema: value.schema,
     nodes: nodes.data,
     edges: edges.data,
     artifacts: artifacts.data,
@@ -4741,9 +4979,13 @@ function normalizeIndexedIndex(index: Index, label: string, projection?: Indexed
 }
 
 function normalizeIndexedGraph(graph: Graph, label: string): Protocol.Result<CanonicalGraphFile> {
+  if (graph === null || typeof graph !== "object" || Array.isArray(graph)) {
+    return specsFailure("USAGE_ERROR", "Graph must be an object", label);
+  }
+  const { graphSchema, ...rows } = graph;
   const parsed = parseSpecs(specsSchema<CanonicalGraphFile>(specsGraphFileRaw), {
-    ...graph,
-    schema: "ait-specgraph/1",
+    ...rows,
+    schema: graphSchema ?? "ait-specgraph/1",
   }, label);
   return parsed.ok ? canonicalGraphEnvelope(parsed.data, label) : parsed;
 }
@@ -4775,13 +5017,13 @@ const indexedIndexDeltaRaw = strictObj({
   chunks: rowDeltaSchema(indexedIndexRaw.shape.chunks, specsNonEmptyString),
 });
 const indexedGraphDeltaRaw = strictObj({
-  schema: z.literal("ait-specgraph/1"),
-  nodes: rowDeltaSchema(indexedGraphRaw.shape.nodes, specsNonEmptyString),
-  edges: rowDeltaSchema(indexedGraphRaw.shape.edges, z.tuple([specsRelation, specsNonEmptyString, specsNonEmptyString])),
-  artifacts: rowDeltaSchema(indexedGraphRaw.shape.artifacts, specsNonEmptyString),
-  testCoverage: rowDeltaSchema(indexedGraphRaw.shape.testCoverage, specsNonEmptyString),
-  interfaceExports: rowDeltaSchema(indexedGraphRaw.shape.interfaceExports, z.tuple([specsNonEmptyString, specsNonEmptyString])),
-  dependencyUses: rowDeltaSchema(indexedGraphRaw.shape.dependencyUses, z.tuple([specsNonEmptyString, specsNonEmptyString])),
+  schema: z.enum(["ait-specgraph/1", "ait-specgraph/2"]),
+  nodes: rowDeltaSchema(indexedGraphRowsRaw.shape.nodes, specsNonEmptyString),
+  edges: rowDeltaSchema(indexedGraphRowsRaw.shape.edges, z.tuple([specsRelation, specsNonEmptyString, specsNonEmptyString])),
+  artifacts: rowDeltaSchema(indexedGraphRowsRaw.shape.artifacts, specsNonEmptyString),
+  testCoverage: rowDeltaSchema(indexedGraphRowsRaw.shape.testCoverage, specsNonEmptyString),
+  interfaceExports: rowDeltaSchema(indexedGraphRowsRaw.shape.interfaceExports, z.tuple([specsNonEmptyString, specsNonEmptyString])),
+  dependencyUses: rowDeltaSchema(indexedGraphRowsRaw.shape.dependencyUses, z.tuple([specsNonEmptyString, specsNonEmptyString])),
 });
 
 type IndexDelta = z.infer<typeof indexedIndexDeltaRaw>;
@@ -4888,6 +5130,9 @@ export function decodeIndexedIndexDelta(value: unknown, parent: Index): Protocol
 }
 
 function projectIndexedGraphDelta(parent: Graph, current: Graph): Protocol.Result<GraphFileDelta> {
+  if (parent.graphSchema !== undefined && current.graphSchema === undefined) {
+    return specsFailure("SOURCE_INVALID", "An indexed graph delta cannot return to the original graph format", "graph.schema");
+  }
   const before = normalizeIndexedGraph(parent, "graph.parent");
   if (!before.ok) return before;
   const after = normalizeIndexedGraph(current, "graph");
@@ -4904,7 +5149,7 @@ function projectIndexedGraphDelta(parent: Graph, current: Graph): Protocol.Resul
   if (!interfaceExports.ok) return interfaceExports;
   const dependencyUses = diffDeltaRows(before.data.dependencyUses, after.data.dependencyUses, dependencyUseKey, "graph.dependencyUses");
   if (!dependencyUses.ok) return dependencyUses;
-  return specsSuccess({ schema: "ait-specgraph/1", nodes: nodes.data, edges: edges.data,
+  return specsSuccess({ schema: after.data.schema, nodes: nodes.data, edges: edges.data,
     artifacts: artifacts.data, testCoverage: testCoverage.data, interfaceExports: interfaceExports.data,
     dependencyUses: dependencyUses.data });
 }
@@ -4918,10 +5163,11 @@ export function encodeIndexedGraphDelta(parent: Graph, current: Graph): Protocol
 function encodePhysicalDelta(
   delta: Protocol.Result<IndexDelta | GraphFileDelta>,
   before: Foundation.Before | undefined,
+  persistEmpty = false,
 ): Protocol.Result<Uint8Array | null> {
   if (!delta.ok) return delta;
   const { schema: _schema, ...rows } = delta.data;
-  if (before?.state === "absent" && Object.values(rows).every(({ set, remove }) => set.length === 0 && remove.length === 0)) {
+  if (!persistEmpty && before?.state === "absent" && Object.values(rows).every(({ set, remove }) => set.length === 0 && remove.length === 0)) {
     return specsSuccess(null);
   }
   return encodeCanonicalFile(delta.data);
@@ -4930,6 +5176,9 @@ function encodePhysicalDelta(
 export function decodeIndexedGraphDelta(value: unknown, parent: Graph): Protocol.Result<Graph> {
   const input = parseSpecs(specsSchema<GraphFileDelta>(indexedGraphDeltaRaw), value, "graph.delta");
   if (!input.ok) return specsFailure("SOURCE_INVALID", input.error, input.details?.issues[0]?.field);
+  if (parent.graphSchema !== undefined && input.data.schema !== parent.graphSchema) {
+    return specsFailure("SOURCE_INVALID", "An indexed graph delta cannot return to the original graph format", "graph.delta.schema");
+  }
   const nodes = applyDeltaRows(parent.nodes, input.data.nodes, chunkKey, "graph.nodes");
   if (!nodes.ok) return nodes;
   const edges = applyDeltaRows(parent.edges, input.data.edges, graphEdgeKey, "graph.edges");
@@ -4942,11 +5191,10 @@ export function decodeIndexedGraphDelta(value: unknown, parent: Graph): Protocol
   if (!interfaceExports.ok) return interfaceExports;
   const dependencyUses = applyDeltaRows(parent.dependencyUses, input.data.dependencyUses, dependencyUseKey, "graph.dependencyUses");
   if (!dependencyUses.ok) return dependencyUses;
-  const normalized = normalizeIndexedGraph({ nodes: nodes.data, edges: edges.data, artifacts: artifacts.data,
-    testCoverage: testCoverage.data, interfaceExports: interfaceExports.data, dependencyUses: dependencyUses.data }, "graph");
-  if (!normalized.ok) return normalized;
-  const { schema: _schema, ...graph } = normalized.data;
-  return specsSuccess(graph);
+  const normalized = normalizeIndexedGraph(graphFacts({ schema: input.data.schema,
+    nodes: nodes.data, edges: edges.data, artifacts: artifacts.data, testCoverage: testCoverage.data,
+    interfaceExports: interfaceExports.data, dependencyUses: dependencyUses.data }), "graph");
+  return normalized.ok ? specsSuccess(graphFacts(normalized.data)) : normalized;
 }
 
 export function encodeIndexedHistory(history: Specs.ChangeHistory): Protocol.Result<Uint8Array> {
@@ -5103,8 +5351,13 @@ function hashIndexedSemantic(input: Pick<IndexedView, "projection" | "version" |
     chunks: input.index.chunks,
   }, "index");
   if (!index.ok) return index;
-  const graph = canonicalGraphEnvelope({ ...input.graph, schema: "ait-specgraph/1" }, "graph");
+  const { graphSchema, ...graphRows } = input.graph;
+  const graph = canonicalGraphEnvelope({ ...graphRows, schema: graphSchema ?? "ait-specgraph/1" }, "graph");
   if (!graph.ok) return graph;
+  const migrationGraph = input.business.migration?.targetGraphSchema;
+  if (migrationGraph !== undefined && migrationGraph !== graphSchema) {
+    return specsFailure("SOURCE_INVALID", "Migration target graph format must match its indexed view", "indexedView.business.migration.targetGraphSchema");
+  }
   const retiring = indexedRetirementBinding(input.business);
   if (!retiring.ok) return retiring;
   const migration = indexedMigrationBinding(input.business.migration);
@@ -5114,6 +5367,7 @@ function hashIndexedSemantic(input: Pick<IndexedView, "projection" | "version" |
   return domainHash("semantic-indexed", {
     projection: input.projection,
     version: input.version,
+    ...(graphSchema === undefined ? {} : { graphSchema }),
     index: indexedFacts,
     graph: graphFacts,
     retiring: retiring.data,
@@ -5154,8 +5408,24 @@ function indexedMigrationBinding(migration: Specs.Snapshot["migration"]): Protoc
   if (!artifactStates.ok) return artifactStates;
   // The baseline fingerprint binds verified immutable sources, their original graph and artifact inventory.
   // Observation revisions and operation evidence can contain derived revisions and are checked separately.
-  return specsSuccess({ baselineFingerprint: migration.baselineFingerprint, dispositions: dispositions.data,
-    artifactStates: artifactStates.data });
+  return specsSuccess({ baselineFingerprint: migration.baselineFingerprint,
+    ...(migration.sourceProfile === undefined ? {} : { sourceProfile: migration.sourceProfile }),
+    ...(migration.sourceGraphSchema === undefined ? {} : { sourceGraphSchema: migration.sourceGraphSchema }),
+    ...(migration.targetGraphSchema === undefined ? {} : { targetGraphSchema: migration.targetGraphSchema }),
+    dispositions: dispositions.data, artifactStates: artifactStates.data });
+}
+
+function validateGraphFormatChange(
+  before: Graph["graphSchema"],
+  after: Graph["graphSchema"],
+  version: Protocol.VersionRef,
+  migration: Specs.Snapshot["migration"],
+): Protocol.Result<null> {
+  if (before === after) return specsSuccess(null);
+  if (after !== undefined && (version.kind === "baseline" || migration?.targetGraphSchema === after)) {
+    return specsSuccess(null);
+  }
+  return specsFailure("MIGRATION_REQUIRED", "Changing the graph format requires explicit conversion", "graphSchema");
 }
 
 function indexedMetadataPaths(layout: Specs.LayoutView, profilePath: Protocol.ProjectPath): Protocol.ProjectPath[] {
@@ -5228,6 +5498,9 @@ export function materializeIndexedSpecStorage(input: {
       before.data.projection !== after.data.projection) {
     return specsFailure("MUTATION_CONFLICT", "Indexed before and after must identify the same project and version", "after.version");
   }
+  const graphFormat = validateGraphFormatChange(before.data.graph.graphSchema, after.data.graph.graphSchema,
+    after.data.version, after.data.business.migration);
+  if (!graphFormat.ok) return graphFormat;
   const bound = hashParsedIndexedRevisions(before.data);
   if (!bound.ok) return bound;
   for (const field of ["revision", "storageFingerprint", "historyFingerprint", "mutationRevision"] as const) {
@@ -5284,7 +5557,8 @@ export function materializeIndexedSpecStorage(input: {
   const deltaBase = before.data.deltaBase;
   const graph = deltaBase === undefined
     ? encodeIndexedGraph(candidate.graph)
-    : encodePhysicalDelta(projectIndexedGraphDelta(deltaBase.graph, candidate.graph), physical.get(layout.graphPath));
+    : encodePhysicalDelta(projectIndexedGraphDelta(deltaBase.graph, candidate.graph), physical.get(layout.graphPath),
+      deltaBase.graph.graphSchema !== candidate.graph.graphSchema);
   if (!graph.ok) return graph;
   if (graph.data !== null) {
     const graphWrite = write(layout.graphPath, graph.data);
@@ -5551,6 +5825,10 @@ function inheritedDocument(
     documentStoragePath(entry.key.version, document.file) === entry.path && entry.sha256 === document.sha256);
 }
 
+function projectPathIdentity(value: Protocol.ProjectPath): string {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
 function isCanonicalProjectPath(value: string): boolean {
   return (
     value.length > 0 &&
@@ -5650,8 +5928,9 @@ function compareDeltaFile(
   entry: Specs.StorageEntry | undefined,
   delta: Protocol.Result<IndexDelta | GraphFileDelta>,
   file: Protocol.ProjectPath,
+  persistEmpty = false,
 ): Protocol.Result<null> {
-  const expected = encodePhysicalDelta(delta, entry);
+  const expected = encodePhysicalDelta(delta, entry, persistEmpty);
   if (!expected.ok) return expected;
   if (expected.data === null) return specsSuccess(null);
   if (entry?.state !== "loaded") {
@@ -5749,7 +6028,9 @@ function verifyNewProfileStorageConsistency(
   if (!expectedGraph.ok) return expectedGraph;
   const graphEntry = entryByPath.get(expected.graphPath);
   if (deltaBase !== undefined) {
-    const compared = compareDeltaFile(graphEntry, projectIndexedGraphDelta(deltaBase.graph, expectedGraph.data), expected.graphPath);
+    const compared = compareDeltaFile(graphEntry,
+      projectIndexedGraphDelta(deltaBase.graph, graphFacts(expectedGraph.data)), expected.graphPath,
+      deltaBase.graph.graphSchema !== before.semantic.graphSchema);
     if (!compared.ok) return compared;
   } else if (graphEntry?.state !== "absent" || !allowMissingCore) {
     const loaded = requireLoadedEntry(graphEntry, "before.storage.graph");
@@ -6260,8 +6541,13 @@ function materializeParsedSpecStorage(
       "profileState.transition",
     );
   }
+  const graphFormat = validateGraphFormatChange(before.semantic.graphSchema, after.graphSchema, after.version, after.migration);
+  if (!graphFormat.ok) return graphFormat;
+  const nodeConversion = after.migration?.sourceGraphSchema === "ait-specgraph/1" &&
+    after.migration.targetGraphSchema === after.graphSchema && after.graphSchema !== undefined &&
+    profileState.persisted === "spec-evolution/1";
   if (
-    !isPromotion &&
+    !isPromotion && !nodeConversion &&
     ((profileState.transition === null) !== (after.migration === undefined))
   ) {
     return specsFailure(
@@ -6271,7 +6557,7 @@ function materializeParsedSpecStorage(
     );
   }
   if (
-    after.migration !== undefined &&
+    after.migration !== undefined && !nodeConversion &&
     profileState.transition?.migrationRevision !==
       after.migration.baselineFingerprint
   ) {
@@ -6584,7 +6870,8 @@ function materializeParsedSpecStorage(
   const graphEntry = entryByPath.get(expected.graphPath)!;
   const graphBytes = deltaBase === undefined
     ? encodeCanonicalFile(graph.data)
-    : encodePhysicalDelta(projectIndexedGraphDelta(deltaBase.graph, graph.data), graphEntry);
+    : encodePhysicalDelta(projectIndexedGraphDelta(deltaBase.graph, graphFacts(graph.data)), graphEntry,
+      deltaBase.graph.graphSchema !== after.graphSchema);
   if (!graphBytes.ok) return graphBytes;
   const index = canonicalIndexFile(after);
   if (!index.ok) return index;

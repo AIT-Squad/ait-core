@@ -8,9 +8,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { parse, stringify } from "yaml";
 import { createCoreApi } from "../src/index.js";
-import type { ApiResult, CoreApi } from "../src/index.js";
+import type { ApiResult, CoreApi, DocumentResult, GraphChanges, TestBinding } from "../src/index.js";
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { listVersions, projectContext } from "../src/api/read-models.js";
+import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import { normalizeTargetFile } from "../src/new-model/validator.js";
 import { bindSources, readRecords } from "../src/evidence/registry.js";
@@ -234,10 +235,21 @@ function parseEnvelope(result: ProcessResult): Record<string, unknown> {
   return value;
 }
 
-async function initialized(): Promise<{ cwd: string; core: CoreApi }> {
+// Both the Vitest callers and the documented subprocesses use this initialized fixture.
+function seedHistoricalGraph(cwd: string): void {
+  // Omitting graphSchema selects the original /1 envelope without changing the initialized index.
+  const encoded = encodeIndexedGraph({
+    nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+  });
+  if (!encoded.ok) throw new Error(`${encoded.code}: ${encoded.error}`);
+  fs.writeFileSync(path.join(cwd, "project-docs", ".meta", "specgraph.yaml"), encoded.data);
+}
+
+async function initialized(historical = false): Promise<{ cwd: string; core: CoreApi }> {
   const cwd = fixtureDirectory();
   const core = client(cwd);
   unwrap(await core.project.init({ name: "demo" }));
+  if (historical) seedHistoricalGraph(cwd);
   return { cwd, core };
 }
 
@@ -1118,7 +1130,8 @@ describe("independently governed public documentation", () => {
       expect(owner!.role).toBe("root");
       expect(owner!.containingChunk).toBeNull();
       expect(binding.owner).not.toContain(":");
-      expect(binding.tdd).toBe(owner!.file);
+      if (snapshot.graphSchema === "ait-specgraph/2") expect(binding.tdd).toBeUndefined();
+      else expect(binding.tdd).toBe(owner!.file);
       const parents = snapshot.edges.filter((edge) => edge.rel === "details" && edge.dst === binding.owner);
       expect(parents).toHaveLength(1);
       const parent = snapshot.chunks.find((chunk) => chunk.id === parents[0]!.src);
@@ -1129,7 +1142,8 @@ describe("independently governed public documentation", () => {
   });
 
   it("documents every typed and runtime method with its real input and return signature", () => {
-    const expected = apiMethods(), text = document(DOCS[0]), compact = (value: string) => value.replace(/\\\|/g, "|").replace(/\s+/g, "");
+    const expected = apiMethods(), text = document(DOCS[0]);
+    const compact = (value: string) => value.replace(/\\\|/g, "|").replace(/\((GenerationReceipt|DeletionReceipt)\)/g, "$1").replace(/\s+/g, "");
     const entries = [...text.matchAll(/^### `(core\.([\w]+\.[\w]+))`\n([\s\S]*?)(?=^### |^## |$(?![\s\S]))/gm)];
     expect(entries).toHaveLength(47);
     expect(entries.map((entry) => entry[2]).sort()).toEqual([...expected.keys()].sort());
@@ -1155,14 +1169,36 @@ describe("independently governed public documentation", () => {
       ["export async function evolve(", "export async function migrateLegacy(", "export async function previewArtifacts("],
       ["export async function applyPrdRevision(", "export async function addReviewedFsdEdge(",
         "export async function readFsdDiscussion(", "export async function acceptProviderThenConsumer(",
-        "export async function prepareReferencedBundle(", "export async function inheritedModules("],
+        "export async function prepareReferencedBundle(", "export async function inheritedModules(",
+        "export async function generateFileAndTests(", "export async function generationRepairCandidates("],
       ["export async function resolveOriginal(", "export async function deleteApprovedTarget("],
     ].map((fragments) => fragments.map(exampleContaining));
     const shared = new Set(groups.flat());
     const standalone = [...examples.filter((example) => !shared.has(example)), ...groups.map((group) => withDocumentedImports(...group))];
     const config = ts.readConfigFile(path.join(ROOT, "tsconfig.json"), ts.sys.readFile), options = ts.parseJsonConfigFileContent(config.config, ts.sys, ROOT).options;
     const virtual = new Map(standalone.map((example, index) => [path.join(ROOT, "tests", `documentation-example-${index}.mts`), example]));
-    for (const [index, file] of DOCS.entries()) virtual.set(path.join(ROOT, "tests", `documentation-reference-${index}.mts`), referenceTypes(file));
+    const rootTokenOverloads = `
+async function checkRootToken(core: CoreApi) {
+  const delivery = await core.delivery.prepare({ tddRootId: "actual-root" });
+  if (!delivery.ok) return;
+  const direct = await core.generation.registerReceipt({ generationToken: delivery.data.generation_token });
+  if (direct.ok) { const root: string = direct.data.tdd_root; void root; }
+  const token: string = delivery.data.generation_token;
+  const generic = await core.generation.registerReceipt({ generationToken: token });
+  if (generic.ok) {
+    // @ts-expect-error A deserialized string has no static guarantee of a TDD root.
+    const root: string = generic.data.tdd_root; void root;
+    if (generic.data.owner_kind === "tdd-test" || generic.data.owner_kind === "fsd-test") {
+      const omitted: undefined = generic.data.tdd_root; void omitted;
+    }
+  }
+}
+`;
+    for (const [index, file] of DOCS.entries()) {
+      const types = referenceTypes(file);
+      virtual.set(path.join(ROOT, "tests", `documentation-reference-${index}.mts`), index === 0 ? types + rootTokenOverloads : types);
+    }
+    virtual.set(path.join(ROOT, "tests", "documentation-public-root-token.mts"), 'import type { CoreApi } from "ait-core";\n' + rootTokenOverloads);
     const host = ts.createCompilerHost(options), read = host.readFile.bind(host), exists = host.fileExists.bind(host);
     host.readFile = (file) => virtual.get(path.normalize(file)) ?? read(file); host.fileExists = (file) => virtual.has(path.normalize(file)) || exists(file);
     host.getSourceFile = (file, version) => { const text = host.readFile(file); return text === undefined ? undefined : ts.createSourceFile(file, text, version, true); };
@@ -1171,11 +1207,11 @@ describe("independently governed public documentation", () => {
   }, 30_000);
 
   it("runs the documented package import and graph/summary examples in an isolated project", async () => {
-    const { cwd, core } = await initialized();
+    const { cwd, core } = await initialized(true);
     const imported = await executeExample(cwd, exampleContaining("const core: CoreApi"), "console.log('DOC_RESULT=' + JSON.stringify(result));");
     expect(imported).toEqual({ ok: true, data: unwrap(await core.session.get()) });
     const setup = HOST_SOURCE + String.raw`
-const api=createCoreApi();unwrap(await api.version.create({version:'v0.13'}));
+const api=createCoreApi();assert.equal(unwrap(await api.version.create({version:'v0.13'})).graph_schema,'ait-specgraph/1');
 let context=unwrap(await api.prd.create({id:prd,evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest:'原文、图与摘要真实消费'}}));
 unwrap(await api.prd.create({id:prd,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'原文、图与摘要真实消费',...await host.propose(context)}}));unwrap(await api.prd.confirm());
 for(const task of await host.modules()){
@@ -1197,7 +1233,7 @@ console.log('DOC_RESULT='+JSON.stringify({neighbors,summary:unwrap(await api.sea
   }, 300_000);
 
   it("executes the complete Node example and its sparse Node and CLI requests with actual confirmation evidence", async () => {
-    const cwd = fixtureDirectory();
+    const { cwd } = await initialized(true);
     const originalExample = exampleContaining("export async function evolve(");
     const opened = "const opened=unwrap(await core.version.create({version,...(migration===undefined?{}:{migration})}));";
     const inherited = "const inherited=unwrap(await core.graph.export({version:opened.version}));";
@@ -1209,7 +1245,7 @@ console.log('DOC_RESULT='+JSON.stringify({neighbors,summary:unwrap(await api.sea
     expect(originalExample.split(merge)).toHaveLength(2);
     const example = withDocumentedImports(
       originalExample.replace(opened, "const baseline=round===2?unwrap(await core.graph.export()):null;\n  " + opened)
-        .replace(inherited, inherited + "\n  if(round===2)await verifyOpeningGraph(core,opened,baseline,inherited);")
+        .replace(inherited, inherited + "\n  assert.equal(opened.graph_schema,'ait-specgraph/1');\n  if(round===2)await verifyOpeningGraph(core,opened,baseline,inherited);")
         .replace(confirm, "const startOfConfirmation=await prepareCurrentConfirmation(core,version);\n  " + confirm)
         .replace(merge, "await verifyOrdinaryReuse(version);\n  const startOfMerge=await verifyCurrentConfirmations(core,version,confirmed,startOfConfirmation);\n  "
           + "const merged=round===1?unwrap(await core.version.merge({version})):unwrap(cliResult(0,['version','merge',version]));"
@@ -1260,6 +1296,24 @@ const summary=unwrap(await api.search.baselineSummary());
 assert.equal(summary.items.filter(item=>item.id===prd).length,1);
 assert.ok(summary.items.some(item=>item.id===prd+':obsolete'));
 const history=unwrap(await api.version.inspect({version:'v0.1'}));
+const historicalStatus=unwrap(await api.version.status({version:'v0.1'}));
+assert.equal(historicalStatus.graph_schema,'ait-specgraph/1');
+assert.deepEqual(unwrap(cliResult(0,['version','status','v0.1'])),historicalStatus);
+const historicalGraph=unwrap(await api.graph.export({version:'v0.1'}));
+assert.deepEqual(unwrap(cliResult(0,['specgraph','export','--version','v0.1'])),historicalGraph);
+const historicalTest=historicalGraph.specs.find(node=>node.chunk_id===leaf+':TEST');
+const historicalOwner=historicalGraph.specs.find(node=>node.chunk_id===leafTest);
+assert.ok(historicalTest&&historicalOwner);
+assert.deepEqual(historicalOwner.metadata.artifact_binding,{tdd:historicalOwner.file,owner:leafTest,target:targets[leafTest]});
+assert.ok(historicalGraph.edges.some(edge=>edge.src===historicalTest.uri&&edge.dst===historicalOwner.uri&&edge.rel==='details'));
+assert.deepEqual(historicalTest.metadata.test_coverage.testTdds,[historicalOwner.file]);
+assert.ok(historicalTest.metadata.test_coverage.requiredRuns.every(run=>run.testTdd===historicalOwner.file));
+const historicalGeneration=unwrap(await api.generation.status({version:'v0.1',tddRootId:leafTest}));
+assert.equal(historicalGeneration.items.length,1);
+assert.equal(historicalGeneration.items[0].tdd_root,leafTest);
+assert.equal(historicalGeneration.items[0].target_file,targets[leafTest]);
+assert.ok(!Object.hasOwn(historicalGeneration.items[0],'owner_kind'));
+assert.deepEqual(unwrap(cliResult(0,['codegen','verify','--version','v0.1'])),unwrap(await api.generation.verifyReceipts({version:'v0.1'})));
 assert.ok(history.acceptance.evidence.some(item=>item.run_id==='unit_obsolete'&&item.status==='passed'&&item.log_ref===null));
 const cliHistory=cliResult(0,['version','status','v0.1','--inspect']);
 assert.equal(cliHistory.ok,true);
@@ -1400,9 +1454,270 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
     expect(metadataBytes(cwd)).toEqual(originalBytes);
   }, 960_000);
 
-  it("executes every documented baseline-summary form and preserves JSON/YAML projections, nulls and baseline-only scope", async () => {
+  it("executes the documented direct TEST generation and repair paths with real Node and CLI owners", async () => {
     const { cwd, core } = await initialized();
-    unwrap(await core.version.create({ version: "v0.13" }));
+    const version = "v0.48", protocol = "spec-evolution/1" as const;
+    const analyze = { protocol, kind: "analyze" as const };
+    const apply = { protocol, kind: "apply" as const };
+    const prd = "[PRD]-documentation", fsd = "[FSD]-documentation", responsibility = fsd + ":report";
+    const root = "[TDD]-documentation_report", unit = root + ":TEST", module = fsd + ":TEST";
+    const prdFile = `prd/${prd}.md`, fsdFile = `fsd/${fsd}.md`, tddFile = `tdd/${root}.md`;
+    const implementation = "src/report.txt", unitFile = "tests/report.unit.mjs", moduleFile = "tests/report.module.mjs";
+    const userRequest = "生成并独立验证报告：雪🌏";
+    const report = "报告：雪🌏\n";
+    const design = "Write the complete report as UTF-8 with one LF.";
+    const moduleCriterion = "Check the module's public report bytes from an independent process.";
+    const graph = (): GraphChanges => ({
+      nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+      tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
+    });
+    const add = (id: string, file: string, after_chunk: string | null, title: string, body: string) => ({
+      id, action: "add" as const, reason: userRequest, placement: { file, after_chunk },
+      content: `<!-- @id:${id} -->\n## ${title}\n${body}\n`,
+    });
+    const discussionToken = (value: DocumentResult): string => {
+      if (value.mode !== "discussion-context") throw new Error("Expected a real discussion token");
+      return value.context_token;
+    };
+    expect(unwrap(await core.version.create({ version })).graph_schema).toBe("ait-specgraph/2");
+    const prdGraph = graph();
+    prdGraph.nodes.set.push(
+      { id: prd, file: prdFile, layer: "prd", role: "root", containing_chunk: null },
+      { id: prd + ":report", file: prdFile, layer: "prd", role: "responsibility", containing_chunk: prd },
+    );
+    const prdToken = discussionToken(unwrap(await core.prd.create({ id: prd, evolution: { ...analyze, userRequest } })));
+    unwrap(await core.prd.create({ id: prd, contextToken: prdToken, evolution: { ...apply, userRequest, graph: prdGraph, decisions: [
+      add(prd, prdFile, null, "Report scope", userRequest),
+      add(prd + ":report", prdFile, prd, "Read the published report",
+        "**用户故事:** 作为读者，我希望查看完整报告。\n\n### 验收标准\n1. WHEN 读取报告 THEN 系统 SHALL 返回完整 UTF-8 内容。"),
+    ] } }));
+    unwrap(await core.prd.confirm());
+
+    const fsdIntent = { id: fsd, file: fsdFile, parent: prd };
+    const fsdGraph = graph();
+    fsdGraph.nodes.set.push(
+      { id: fsd, file: fsdFile, layer: "fsd", role: "root", containing_chunk: null },
+      { id: responsibility, file: fsdFile, layer: "fsd", role: "responsibility", containing_chunk: fsd },
+      { id: module, file: fsdFile, layer: "fsd", role: "test", containing_chunk: fsd },
+    );
+    fsdGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
+    fsdGraph.artifacts.set.push({ owner_chunk: module, target_file: moduleFile });
+    const moduleCoverage = (unit_targets: string[]): TestBinding => ({
+      test_chunk: module, kind: "module", test_tdd_roots: [], subjects: [responsibility], child_tests: [], unit_targets,
+      runs: [{ id: "module_report", scenario_chunk: module }],
+    });
+    fsdGraph.tests.set.push(moduleCoverage([]));
+    const fsdToken = discussionToken(unwrap(await core.fsd.create({ ...fsdIntent, evolution: analyze })));
+    unwrap(await core.fsd.create({ ...fsdIntent, contextToken: fsdToken, evolution: { ...apply, graph: fsdGraph, decisions: [
+      add(fsd, fsdFile, null, "Report module", "Publish the documented report.\n\n### 对外接口\n"),
+      add(responsibility, fsdFile, fsd, "Report file", design + "\n\n### 对外接口\n"),
+      add(module, fsdFile, responsibility, "Module report TEST", `1. WHEN the report is published THEN ${moduleCriterion}\n\n### 对外接口\n`),
+    ] } }));
+    unwrap(await core.fsd.confirm());
+
+    const tddIntent = { id: root, file: tddFile, parent: responsibility };
+    const tddGraph = graph();
+    tddGraph.nodes.set.push(
+      { id: root, file: tddFile, layer: "tdd", role: "root", containing_chunk: null },
+      { id: unit, file: tddFile, layer: "tdd", role: "test", containing_chunk: root },
+    );
+    tddGraph.add.push({ src: responsibility, dst: root, rel: "details" });
+    tddGraph.artifacts.set.push({ owner_chunk: root, target_file: implementation }, { owner_chunk: unit, target_file: unitFile });
+    tddGraph.tests.set.push({ test_chunk: unit, kind: "unit", test_tdd_roots: [], subjects: [root], child_tests: [], unit_targets: [],
+      runs: [{ id: "unit_report", scenario_chunk: null }] }, moduleCoverage([unit]));
+    const tddToken = discussionToken(unwrap(await core.tdd.create({ ...tddIntent, evolution: analyze })));
+    unwrap(await core.tdd.create({ ...tddIntent, contextToken: tddToken, evolution: { ...apply, graph: tddGraph, decisions: [
+      add(root, tddFile, null, "UTF-8 report implementation", design),
+      add(unit, tddFile, root, "Report unit TEST", "1. WHEN the file is generated THEN check its complete bytes."),
+    ] } }));
+    unwrap(await core.tdd.confirm());
+
+    const nodeExample = withDocumentedImports(
+      exampleContaining("export async function applyPrdRevision("),
+      exampleContaining("export async function generateFileAndTests("),
+      exampleContaining("export async function generationRepairCandidates("),
+    );
+    const cliExamples = fences(document(DOCS[1])).filter((fence) => fence.language === "powershell" && fence.text.includes("$ownerGraph"));
+    expect(cliExamples).toHaveLength(1);
+    const cliExample = cliExamples[0]!;
+    expect(cliExample.text).toMatch(/'specgraph', 'export', '--version', \$Version/u);
+    expect(cliExample.text).toMatch(/'codegen', 'prepare', \$owner\.chunk_id, '--version', \$Version, '--content-mode', 'references'/u);
+    expect(cliExample.text).toMatch(/'codegen', 'receipt', '--generation-token', \$delivery\.generation_token/u);
+    expect(cliExample.text).toMatch(/'codegen', 'verify', '--version', \$Version/u);
+    const carriers = path.join(path.dirname(cwd), "delivery-carriers");
+    fs.mkdirSync(carriers);
+    const fixture = { version, prdToken, root, unit, module, fsd, responsibility, tddFile, fsdFile,
+      implementation, unitFile, moduleFile, report, design, moduleCriterion, bin: BIN, carriers };
+    const observed = await executeExample(cwd, nodeExample, `const fixture = ${JSON.stringify(fixture)};\n` + String.raw`
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createCoreApi } from 'ait-core';
+const {version,prdToken,root,unit,module,fsd,responsibility,tddFile,fsdFile,implementation,unitFile,moduleFile,report,design,moduleCriterion,bin,carriers}=fixture;
+const core=createCoreApi();
+function cli(args,status=0){
+  const result=spawnSync(process.execPath,[bin,...args],{encoding:'utf8',windowsHide:true,timeout:45000,
+    env:{...process.env,TEMP:carriers,TMP:carriers,TMPDIR:carriers}});
+  assert.ifError(result.error);
+  assert.equal(result.status,status,result.stdout+result.stderr);
+  return JSON.parse(result.stdout);
+}
+const graph=readResult(await core.graph.export({version}));
+assert.deepEqual(readResult(cli(['specgraph','export','--version',version])),graph);
+const owners=[
+  {id:root,file:tddFile,kind:'tdd-root',target:implementation,containing:null},
+  {id:unit,file:tddFile,kind:'tdd-test',target:unitFile,containing:root},
+  {id:module,file:fsdFile,kind:'fsd-test',target:moduleFile,containing:fsd},
+];
+for(const owner of owners){
+  const nodes=graph.specs.filter(node=>node.metadata.artifact_binding?.target===owner.target);
+  assert.equal(nodes.length,1,owner.target);
+  assert.equal(nodes[0].chunk_id,owner.id);
+  assert.equal(nodes[0].file,owner.file);
+  assert.equal(nodes[0].metadata.artifact_binding.owner,owner.id);
+  assert.equal(nodes[0].metadata.containingChunk,owner.containing);
+}
+assert.deepEqual(readResult(await core.graph.query({version,target:root,direction:'in',rels:['details']})).edges
+  .map(({src,dst,rel})=>({src,dst,rel})),[{src:responsibility,dst:root,rel:'details'}]);
+const runs=readResult(await core.acceptance.show()).layered.required_runs;
+for(const [id,owner] of [['unit_report',unit],['module_report',module]]){
+  const run=runs.find(item=>item.id===id);
+  assert.equal(run?.test_chunk,owner);
+  assert.ok(!Object.hasOwn(run,'test_tdd_root'));
+}
+const rejected=await core.delivery.prepare({version,tddRootId:unit});
+assert.equal(rejected.code,'USAGE_ERROR');
+assert.equal((await core.delivery.prepare({version,tddRootId:root,ownerChunkId:unit})).code,'USAGE_ERROR');
+assert.equal((await core.delivery.prepare({version,ownerChunkId:responsibility})).code,'SPEC_INVALID');
+assert.equal(cli(['codegen','prepare',responsibility,'--version',version],1).code,'SPEC_INVALID');
+const missing=root+':missing';
+assert.equal((await core.delivery.prepare({version,tddRootId:missing})).code,'TDD_NOT_FOUND');
+assert.equal((await core.delivery.prepare({version,ownerChunkId:missing})).code,'MISSING_ENDPOINT');
+assert.equal(cli(['codegen','prepare',missing,'--version',version],1).code,'MISSING_ENDPOINT');
+assert.equal(cli(['codegen','prepare',unit,'--content-mode','bad','--version',version],1).code,'USAGE_ERROR');
+assert.equal((await core.generation.registerReceipt({generationToken:prdToken})).code,'GENERATION_INVALID');
+assert.equal(cli(['codegen','receipt','--generation-token',prdToken],1).code,'GENERATION_INVALID');
+function checkOwner(value,owner){
+  assert.deepEqual([value.owner_chunk_id,value.owner_file,value.owner_kind,value.target_file,value.version],
+    [owner.id,owner.file,owner.kind,owner.target,version],owner.id);
+  if(owner.kind==='tdd-root')assert.equal(value.tdd_root,owner.id);
+  else assert.ok(!Object.hasOwn(value,'tdd_root'),owner.id);
+}
+const checksum=text=>createHash('sha256').update(text).digest('hex');
+const pendingFiles=owners.filter(owner=>owner.kind!=='tdd-test').map(owner=>{
+  const pointer=readResult(cli(['codegen','prepare',owner.id,'--version',version]));
+  checkOwner(pointer,owner);
+  assert.equal(path.dirname(path.dirname(pointer.bundle_path)),fs.realpathSync(carriers));
+  const bytes=fs.readFileSync(pointer.bundle_path);
+  assert.equal(bytes.byteLength,pointer.bytes);
+  assert.equal(checksum(bytes),pointer.sha256);
+  assert.ok(bytes.toString('utf8').startsWith('# AIT source bundle'));
+  return pointer;
+});
+const testedMetadata={tested_file:implementation,state:'loaded',sha256:checksum(report),bytes:Buffer.byteLength(report)};
+function checkTested(body){
+  const tested=body.split('\n\n## Current tested artifact\n\n');
+  assert.equal(tested.length,2);
+  const [observation,original]=tested[1].split('\n\n### Exact current tested content\n\n');
+  assert.deepEqual(JSON.parse(observation),testedMetadata);
+  assert.ok(original.startsWith(report+'\n\n## Current target artifact\n\n'));
+  assert.ok(tested[0].includes(design));
+}
+const testProgram='import test from "node:test";\nimport assert from "node:assert/strict";\nimport fs from "node:fs";\ntest("report",()=>assert.equal(fs.readFileSync(new URL("../src/report.txt",import.meta.url),"utf8"),'+JSON.stringify(report)+'));\n';
+function write(target,text){fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text,'utf8');}
+const memory=new Map();
+const verified=await generateFileAndTests(core,version,root,async delivery=>{
+  const owner=owners.find(item=>item.target===delivery.target_file);
+  checkOwner(delivery,owner);
+  assert.equal(delivery.target_state,'absent');
+  assert.ok(!Object.hasOwn(delivery,'bundle_path'));
+  assert.ok(delivery.content.startsWith('# AIT source bundle'));
+  if(owner.kind==='tdd-test')checkTested(delivery.content);
+  if(owner.kind==='fsd-test')assert.ok(delivery.content.includes(moduleCriterion));
+  assert.equal(typeof delivery.generation_token,'string');
+  assert.notEqual(delivery.generation_token,prdToken);
+  write(owner.target,owner.kind==='tdd-root'?report:testProgram);
+  memory.set(owner.id,delivery);
+});
+assert.deepEqual([...memory.keys()],[root,unit,module]);
+assert.equal(new Set([...memory.values()].map(value=>value.generation_token)).size,3);
+for(const pointer of pendingFiles){
+  assert.notEqual(memory.get(pointer.owner_chunk_id).generation_token,pointer.generation_token);
+  assert.equal(cli(['codegen','receipt','--generation-token',pointer.generation_token],1).code,'STALE_INPUT');
+}
+assert.equal(verified.passed,true);
+assert.deepEqual(verified.findings,[]);
+for(const owner of owners){
+  const status=readResult(await core.generation.status({version,ownerChunkId:owner.id}));
+  assert.equal(status.items.length,1);
+  checkOwner({...status.items[0],version},owner);
+  const generated=owner.kind==='tdd-root'?report:testProgram;
+  assert.equal(status.items[0].receipt_present,true);
+  assert.equal(status.items[0].receipt_artifact_sha256,checksum(generated));
+  assert.deepEqual(status.items[0].findings,[]);
+}
+
+// Read the same reference carrier through the Node and CLI routes before repairing its receipt.
+const referenced=readResult(await core.delivery.prepare({version,ownerChunkId:unit,contentMode:'references'}));
+const pointer=readResult(cli(['codegen','prepare',unit,'--version',version,'--content-mode','references']));
+checkOwner(pointer,owners[1]);
+assert.ok(!Object.hasOwn(pointer,'target_state')&&!Object.hasOwn(pointer,'content'));
+assert.equal(path.dirname(path.dirname(pointer.bundle_path)),fs.realpathSync(carriers));
+const bytes=fs.readFileSync(pointer.bundle_path);
+assert.equal(bytes.byteLength,pointer.bytes);
+assert.equal(checksum(bytes),pointer.sha256);
+assert.deepEqual(bytes,Buffer.from(referenced.content,'utf8'));
+const encoded=JSON.parse(bytes.toString('utf8'));
+assert.equal(encoded.mode,'generation-content-references');
+const decoder=new TextDecoder('utf-8',{fatal:true});
+const body=encoded.content_refs.map(ref=>decoder.decode(Buffer.from(encoded.texts[ref.text_index]).subarray(ref.start_byte,ref.end_byte))).join('');
+checkTested(body);
+assert.ok(body.endsWith(testProgram));
+assert.equal((await core.generation.registerReceipt({generationToken:referenced.generation_token})).code,'STALE_INPUT');
+assert.notEqual(pointer.generation_token,referenced.generation_token);
+assert.equal((await core.generation.registerReceipt({generationToken:pointer.generation_token,artifactAction:'delete'})).code,'GENERATION_INVALID');
+assert.equal(cli(['codegen','receipt','--generation-token',pointer.generation_token,'--artifact-action','delete'],1).code,'GENERATION_INVALID');
+write(unitFile,testProgram+'// CLI generation\n');
+const receipt=readResult(cli(['codegen','receipt','--generation-token',pointer.generation_token]));
+checkOwner(receipt,owners[1]);
+assert.equal(receipt.bundle_sha256,pointer.sha256);
+assert.equal(receipt.artifact_sha256,checksum(testProgram+'// CLI generation\n'));
+
+write(moduleFile,testProgram+'// stale module output\n');
+const stale=readResult(cli(['codegen','verify','--version',version]));
+assert.deepEqual(stale,readResult(await core.generation.verifyReceipts({version})));
+assert.equal(stale.enforcement,'report');
+assert.equal(stale.passed,true);
+assert.ok(stale.findings.some(finding=>finding.code==='GENERATION_ARTIFACT_CHANGED'));
+for(const finding of stale.findings)checkOwner({...finding,version},owners[2]);
+const repair=await generationRepairCandidates(core,version);
+assert.equal(repair.passed,true);
+assert.deepEqual(repair.deferred,[]);
+assert.equal(repair.candidates.length,1);
+checkOwner({...repair.candidates[0],version},owners[2]);
+const repaired=await regenerateCandidate(core,version,repair.candidates[0],async delivery=>{
+  checkOwner(delivery,owners[2]);
+  assert.equal(delivery.target_state,'loaded');
+  write(delivery.target_file,testProgram+'// repaired module output\n');
+});
+checkOwner(repaired,owners[2]);
+assert.equal(repaired.artifact_sha256,checksum(testProgram+'// repaired module output\n'));
+assert.equal(fs.readFileSync(implementation,'utf8'),report);
+const final=readResult(cli(['codegen','verify','--version',version]));
+assert.equal(final.passed,true);
+assert.deepEqual(final.findings,[]);
+console.log('DOC_RESULT='+JSON.stringify(owners.map(({id,kind,target})=>({id,kind,target}))));`, 240_000);
+    expect(observed).toEqual([
+      { id: root, kind: "tdd-root", target: implementation },
+      { id: unit, kind: "tdd-test", target: unitFile },
+      { id: module, kind: "fsd-test", target: moduleFile },
+    ]);
+  }, 300_000);
+
+  it("executes every documented baseline-summary form and preserves JSON/YAML projections, nulls and baseline-only scope", async () => {
+    const { cwd, core } = await initialized(true);
+    expect(unwrap(await core.version.create({ version: "v0.13" })).graph_schema).toBe("ait-specgraph/1");
     const request = "活动版本需求不会被基线摘要提前接受", id = "[PRD]-summary";
     const context = unwrap(await core.prd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }));
     if (context.mode !== "discussion-context") throw new Error("Expected actual analysis");
@@ -1425,7 +1740,7 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
   it("checks documented defaults, rejected cancellation/legacy inputs and outer-success semantics against running interfaces", async () => {
     const { cwd, core } = await initialized(), before = metadataBytes(cwd), gitBefore = repositoryBytes(cwd);
     const policy = unwrap(await core.governance.getPolicy());
-    expect(policy.capabilities).toMatchObject({ chunk_readiness: 1, context_references: 1 });
+    expect(policy.capabilities).toMatchObject({ chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1 });
     const cliPolicy = await run(cwd, [BIN, "version", "status", "--capabilities"]);
     expect(cliPolicy.status).toBe(0);
     expect(parseEnvelope(cliPolicy)).toEqual({ ok: true, data: policy });
@@ -1481,6 +1796,12 @@ describe("unit_package_readme", () => {
     expect(quickstart).toContain("userRequest");
     expect(readme).toMatch(/before_hash[^\n]*可省略[^\n]*真实旧摘要/u);
     expect(readme).toMatch(/同一入口[^\n]*代码未变[^\n]*补验[^\n]*证据 ID 与起止时间沿用[^\n]*全量新轮次/u);
+    const delivery = readme.split(/\r?\n### 交付、生成与回执\r?\n/u)[1]?.split(/\r?\n### /u)[0] ?? "";
+    expect(delivery).toMatch(/artifact_binding\.owner[^\n]*chunk_id[^\n]*artifact_binding\.target[^\n]*containingChunk/u);
+    expect(delivery).toMatch(/tdd-test[^\n]*TDD 全文[^\n]*现有代码[^\n]*现有单测文件内容/u);
+    expect(delivery).toMatch(/tested_file[^\n]*只读[^\n]*absent/u);
+    expect(delivery).toMatch(/tddRootId[^\n]*旧图[^\n]*ownerChunkId[^\n]*三类属主/u);
+    expect(readme).toMatch(/source_graph_schema:"ait-specgraph\/1"[^\n]*target_graph_schema:"ait-specgraph\/2"[^\n]*target_owner_chunk/u);
   });
 });
 
@@ -1541,6 +1862,9 @@ describe("unit_api_docs", () => {
   it("documents confirmed design batches, their complete downstream source and final confirmation scheduling in each method table", () => {
     const file = DOCS[0];
     checkDocumentedLayerConfirmations(file, true);
+    expect(documentedMethodRow(file, "core.delivery.prepare", "调用与缺省语义")).toMatch(/tddRootId.*ownerChunkId.*恰选一个.*memory.*inline/u);
+    expect(documentedMethodRow(file, "core.delivery.prepare", "测试输入与写入范围")).toMatch(/containingChunk.*TDD.*Current tested artifact.*tested_file.*Current target artifact/u);
+    expect(documentedMethodRow(file, "core.generation.registerReceipt", "TypeScript 结果")).toMatch(/generation_token.*tdd_root.*string.*string.*通用联合/u);
     const sources = [
       ["core.fsd.create", /根模块[^。]*已确认 PRD/u],
       ["core.fsd.decompose", /子模块[^。]*上层来源/u],
@@ -1592,7 +1916,7 @@ describe("unit_api_docs", () => {
     expect(documentedMethodRow(DOCS[0], "core.version.inspect", "evolution.pending[].targets")).toMatch(/blocked_by.*source_id.*confirmation_id.*batch_id/u);
     expect(documentedMethodRow(DOCS[0], "core.graph.export", "调用与缺省语义")).toMatch(/正式基线.*完整有效图.*空增量.*继承/u);
     expect(documentedMethodRow(DOCS[0], "core.delivery.prepare", "input.contentMode")).toMatch(/默认.*inline.*references/u);
-    for (const capability of ["chunk_readiness", "context_references"]) {
+    for (const capability of ["chunk_readiness", "context_references", "direct_test_artifacts"]) {
       expect(documentedMethodRow(DOCS[0], "core.governance.getPolicy", "data.capabilities." + capability)).toMatch(/1.*可省略/u);
     }
     expect(text).toMatch(/data\.by_action[^\n]*当前普通写入仅计 `add`、`modify`[^\n]*历史 `add`、`modify`、`delete`、`keep`/u);
@@ -1617,10 +1941,15 @@ describe("unit_cli_docs", () => {
       expect(documentedMethodRow(file, command, "references 成功结果")).toMatch(/texts.*background_refs.*content_ref/u);
     }
     expect(documentedMethodRow(file, "version status", "pending[].targets")).toMatch(/ready.*blocked.*blocked_by.*source_id.*confirmation_id.*batch_id/u);
-    expect(documentedMethodRow(file, "version status", "--capabilities 的能力位")).toMatch(/chunk_readiness.*context_references.*可选/u);
+    const capabilities = documentedMethodRow(file, "version status", "--capabilities 的能力位");
+    expect(capabilities).toMatch(/chunk_readiness\?:1.*context_references\?:1.*direct_test_artifacts\?:1/u);
     expect(documentedMethodRow(file, "specgraph export", "--version <v>")).toMatch(/正式基线.*完整有效图.*继承/u);
     expect(documentedMethodRow(file, "codegen prepare", "--content-mode <inline|references>")).toMatch(/默认.*inline.*references.*重复.*USAGE_ERROR/u);
     expect(documentedMethodRow(file, "codegen prepare", "文件载体")).toMatch(/content_refs.*UTF-8.*bytes.*sha256/u);
+    expect(documentedMethodRow(file, "codegen prepare", "<ownerChunkId>")).toMatch(/specgraph export.*普通 TDD 根.*FSD 模块 TEST.*TDD 单测 TEST/u);
+    expect(documentedMethodRow(file, "codegen prepare", "/2 直接 TEST")).toMatch(/owner_chunk_id.*owner_file.*owner_kind.*fsd-test.*tdd-test.*省略.*tdd_root/u);
+    expect(documentedMethodRow(file, "codegen prepare", "原图 TDD")).toMatch(/tdd_root.*原版实际文件属主.*省略.*owner_\*/u);
+    expect(documentedMethodRow(file, "codegen receipt", "--generation-token <token>")).toMatch(/必填字符串.*本次成功 prepare.*data\.generation_token/u);
     for (const [method, selection] of [["fsd create", /已确认 PRD[^。]*图关系/u],
       ["fsd decompose", /父职责[^。]*模块树[^。]*已确认 PRD/u],
       ["tdd create", /已确认 FSD[^。]*模块 TEST/u]] as const) {

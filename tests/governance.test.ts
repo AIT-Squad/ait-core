@@ -10,6 +10,7 @@ import { dispatch } from "../src/cli/dispatcher.js";
 import { configureAcceptance, readAcceptanceView, verifyAcceptance } from "../src/evidence/acceptance.js";
 import * as interfaceReviewFacts from "../src/evidence/interface-review.js";
 import {
+  encodeIndexedGraph,
   hashSnapshot,
   materializeSpecStorage,
   VersionMetaSchema,
@@ -26,7 +27,7 @@ import {
 } from "../src/evidence/interface-review.js";
 import { resolveProjectRoot, type ProjectRoot } from "../src/foundation/root.js";
 import type * as Foundation from "../src/foundation/types.js";
-import { loadModel } from "../src/foundation/yaml.js";
+import { encodeRecord, loadModel } from "../src/foundation/yaml.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
 import { initProject } from "../src/init/init-manager.js";
 import {
@@ -39,6 +40,7 @@ import { NewModelManager, type CreateOpts, type DocLayer } from "../src/new-mode
 import { validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { combinedView, emptySpecState, SpecGraphStore } from "../src/specgraph/graph-model.js";
+import { resolveArtifact } from "../src/specgraph/model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import * as specQueries from "../src/specgraph/queries.js";
 import { applyFileSets } from "../src/transactions/mutations.js";
@@ -188,6 +190,7 @@ function emptyFixture(): Fixture {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ait-governance-"));
   temporaryRoots.add(cwd);
   git(cwd, "init", "--quiet");
+  // The historical Python-shaped initializer supplies the legacy CLI graph.
   initProject(cwd, { name: "governance-fixture" });
   const root = resolveProjectRoot(cwd);
   git(cwd, "add", "-A");
@@ -848,6 +851,14 @@ async function governanceE2CommitWrites(input: {
   expect(result.changed.length, `${input.label} must persist real fixture files`).toBeGreaterThan(0);
 }
 
+function seedHistoricalGovernanceGraph(project: Protocol.ProjectContext): void {
+  // Seed the empty Node /1 envelope before opening or committing any version.
+  const graph = governanceE2Data(encodeIndexedGraph({
+    nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+  }), "encode the canonical historical governance graph");
+  fs.writeFileSync(path.join(project.metaRoot, "specgraph.yaml"), graph);
+}
+
 function governanceE2Document(
   file: Protocol.SpecFile,
   version: Protocol.VersionRef,
@@ -1158,6 +1169,7 @@ async function governanceE2CreateProject(): Promise<GovernanceE2Fixture> {
     writeSets: [initial.writes],
     label: "initialize governance E2 project",
   });
+  seedHistoricalGovernanceGraph(project);
   return fixture;
 }
 
@@ -1846,6 +1858,22 @@ const GOVERNANCE_FLOW_CHILD_TEST = `${GOVERNANCE_FLOW_CHILD}:TEST`;
 const GOVERNANCE_FLOW_CHILD_FILE = `fsd/${GOVERNANCE_FLOW_CHILD}.md`;
 const GOVERNANCE_FLOW_REQUEST = "逐层处置真实影响，完整保留来源、明确决定和失败时的原始字节。";
 
+const GOVERNANCE_MODULE_TARGET = "tests/governance-flow-module.cjs";
+const GOVERNANCE_LEAF_TARGET = "tests/governance-flow-leaf-module.cjs";
+const GOVERNANCE_UNIT_TARGET = "tests/governance-flow-engine.test.cjs";
+
+type GovernanceGraphFormat = "ait-specgraph/1" | "ait-specgraph/2";
+
+function governanceModuleCoverage(leaf: boolean, unitTargets: string[] = []): Specs.TestCoverage {
+  return {
+    test: leaf ? GOVERNANCE_FLOW_CHILD_TEST : GOVERNANCE_FLOW_TEST,
+    kind: "module",
+    subjects: [leaf ? GOVERNANCE_FLOW_CHILD_RESPONSIBILITY : GOVERNANCE_FLOW_RESPONSIBILITY],
+    testTdds: [], childTests: [], unitTargets,
+    requiredRuns: [{ id: leaf ? "governance_leaf" : "governance_module", scenario: null }],
+  };
+}
+
 function governanceFlowGraph(): Specs.GraphDelta {
   return {
     nodes: { set: [], remove: [] }, add: [], remove: [],
@@ -1890,7 +1918,7 @@ function governanceFlowInitializeRepositories(project: Protocol.ProjectContext):
   }
 }
 
-async function governanceFlowOpen(withRepositories = false): Promise<GovernanceE2Fixture> {
+async function governanceFlowOpen(withRepositories = false, format: GovernanceGraphFormat = "ait-specgraph/1"): Promise<GovernanceE2Fixture> {
   const cwd = governanceE2TemporaryRoot("ait-governance-lifecycle-");
   const project = {
     cwd,
@@ -1914,10 +1942,12 @@ async function governanceFlowOpen(withRepositories = false): Promise<GovernanceE
     writeSets: [initial.writes],
     label: "initialize actual layer governance fixture",
   });
+  if (format === "ait-specgraph/1") seedHistoricalGovernanceGraph(project);
   if (withRepositories) governanceFlowInitializeRepositories(project);
   expect(governanceE2Data(await openVersion({
     project, version: fixture.version, title: "C21 governance layer obligations",
   }), "open actual layer governance version").phase).toBe("empty");
+  expect((await governanceFlowSnapshot(fixture)).semantic.graphSchema ?? "ait-specgraph/1").toBe(format);
   return fixture;
 }
 
@@ -1940,8 +1970,8 @@ async function governanceFlowApply(input: {
   return { discussion, applied, input: applyInput };
 }
 
-async function governanceFlowReady(withRepositories = false): Promise<GovernanceE2Fixture> {
-  const fixture = await governanceFlowOpen(withRepositories);
+async function governanceFlowReady(withRepositories = false, format: GovernanceGraphFormat = "ait-specgraph/1"): Promise<GovernanceE2Fixture> {
+  const fixture = await governanceFlowOpen(withRepositories, format);
   const prdGraph = governanceFlowGraph();
   prdGraph.nodes.set = [
     governanceFlowNode(GOVERNANCE_FLOW_PRD, GOVERNANCE_FLOW_PRD_FILE, "prd", null, "root"),
@@ -1962,10 +1992,13 @@ async function governanceFlowReady(withRepositories = false): Promise<Governance
     governanceFlowNode(GOVERNANCE_FLOW_RESPONSIBILITY, GOVERNANCE_FLOW_FSD_FILE, "fsd", GOVERNANCE_FLOW_FSD, "responsibility"),
     governanceFlowNode(GOVERNANCE_FLOW_TEST, GOVERNANCE_FLOW_FSD_FILE, "fsd", GOVERNANCE_FLOW_FSD, "test"),
   ];
-  rootGraph.add = [
-    { src: GOVERNANCE_FLOW_PRD, dst: GOVERNANCE_FLOW_FSD, rel: "derives" },
-    { src: GOVERNANCE_FLOW_REQUIREMENT, dst: GOVERNANCE_FLOW_RESPONSIBILITY, rel: "derives" },
-  ];
+  rootGraph.add = [{ src: GOVERNANCE_FLOW_PRD, dst: GOVERNANCE_FLOW_FSD, rel: "derives" }];
+  if (format === "ait-specgraph/1") {
+    rootGraph.add.push({ src: GOVERNANCE_FLOW_REQUIREMENT, dst: GOVERNANCE_FLOW_RESPONSIBILITY, rel: "derives" });
+  } else {
+    rootGraph.artifactBindings.set = [{ owner: GOVERNANCE_FLOW_TEST, target: GOVERNANCE_MODULE_TARGET }];
+    rootGraph.testCoverage.set = [governanceModuleCoverage(false)];
+  }
   await governanceFlowApply({
     fixture, layer: "fsd", scope: { kind: "fsd", file: GOVERNANCE_FLOW_FSD_FILE, parent: GOVERNANCE_FLOW_PRD },
     changes: { graph: rootGraph, decisions: [
@@ -1981,6 +2014,12 @@ async function governanceFlowReady(withRepositories = false): Promise<Governance
     governanceFlowNode(GOVERNANCE_FLOW_CHILD_TEST, GOVERNANCE_FLOW_CHILD_FILE, "fsd", GOVERNANCE_FLOW_CHILD, "test"),
   ];
   childGraph.add = [{ src: GOVERNANCE_FLOW_RESPONSIBILITY, dst: GOVERNANCE_FLOW_CHILD, rel: "decomposes" }];
+  if (format === "ait-specgraph/2") {
+    childGraph.artifactBindings.set = [{ owner: GOVERNANCE_FLOW_CHILD_TEST, target: GOVERNANCE_LEAF_TARGET }];
+    childGraph.testCoverage.set = [governanceModuleCoverage(true), {
+      ...governanceModuleCoverage(false), childTests: [GOVERNANCE_FLOW_CHILD_TEST],
+    }];
+  }
   await governanceFlowApply({
     fixture, layer: "fsd", scope: { kind: "decompose", parent: GOVERNANCE_FLOW_RESPONSIBILITY, childRoot: GOVERNANCE_FLOW_CHILD, file: GOVERNANCE_FLOW_CHILD_FILE },
     changes: { graph: childGraph, decisions: [
@@ -2138,7 +2177,228 @@ function governanceChildSourceBlocks(awaited: readonly string[]): Protocol.Issue
   );
 }
 
+function governanceDirectImplementation(root: string, scope: Extract<SpecScope, { kind: "tdd" }>): Specs.ChangeSet {
+  const unit = root + ":TEST";
+  const graph = governanceFlowGraph();
+  graph.nodes.set = [
+    governanceFlowNode(root, scope.file, "tdd", null, "root"),
+    governanceFlowNode(unit, scope.file, "tdd", root, "test"),
+  ];
+  graph.add = [{ src: scope.parent, dst: root, rel: "details" }];
+  graph.artifactBindings.set = [
+    { owner: root, target: GOVERNANCE_FLOW_IMPL_TARGET }, { owner: unit, target: GOVERNANCE_UNIT_TARGET },
+  ];
+  graph.testCoverage.set = [{
+    test: unit, kind: "unit", subjects: [root], testTdds: [], childTests: [], unitTargets: [],
+    requiredRuns: [{ id: "governance_engine", scenario: null }],
+  }, governanceModuleCoverage(true, [unit])];
+  return { graph, decisions: [
+    governanceFlowAdd(root, scope.file, governanceE2TddChunk(root, "Direct implementation", "将空白输入解析为拒绝结果。"), null),
+    governanceFlowAdd(unit, scope.file, governanceE2TddChunk(unit, "Direct unit TEST", "用空字符串与有效输入验证 govern 的拒绝和成功结果。"), root),
+  ] };
+}
+
 describe("governance_current_impact_obligations", () => {
+  it("admits each direct file role only with its real graph, current design and confirmed upstream", { timeout: 90_000 }, async () => {
+    const fixture = await governanceFlowReady(false, "ait-specgraph/2");
+    const { project, version } = fixture;
+    const versionRef = { kind: "version", id: version } as const;
+    const root = GOVERNANCE_FLOW_IMPL_TDD;
+    const unit = root + ":TEST";
+    const scope = { kind: "tdd", file: "tdd/" + root + ".md", parent: GOVERNANCE_FLOW_CHILD_RESPONSIBILITY } as const;
+    const childScope = { kind: "decompose", file: GOVERNANCE_FLOW_CHILD_FILE,
+      parent: GOVERNANCE_FLOW_RESPONSIBILITY, childRoot: GOVERNANCE_FLOW_CHILD } as const;
+    const targets = [
+      { owner: root, ownerFile: scope.file, ownerKind: "tdd-root", target: GOVERNANCE_FLOW_IMPL_TARGET },
+      { owner: GOVERNANCE_FLOW_CHILD_TEST, ownerFile: GOVERNANCE_FLOW_CHILD_FILE, ownerKind: "fsd-test", target: GOVERNANCE_LEAF_TARGET },
+      { owner: unit, ownerFile: scope.file, ownerKind: "tdd-test", target: GOVERNANCE_UNIT_TARGET },
+    ] as const;
+    const prepare = (owner: string) => prepareGeneration({ project, version, owner, contentMode: "inline" });
+    const confirmFsd = async () => governanceE2Data(await confirmLayer({ project, layer: "fsd",
+      review: governanceE2Submission(await governanceE2ReviewContext(fixture)),
+    }), "confirm directly bound module TEST designs");
+    const firstFsd = await confirmFsd();
+    expect(firstFsd).toMatchObject({ phase: "fsd-confirm", interfaceReview: { state: "valid" } });
+    const firstConfirmation = governanceE2Data(await readLayerConfirmations({ project, version, layer: "fsd", projection: "identities" }),
+      "read the FSD confirmation that owns the initial leaf responsibility");
+    expect(firstConfirmation).toHaveLength(1);
+    expect(firstConfirmation[0]?.batchIds).toEqual(firstFsd.confirmedBatchIds);
+    const beforeBirth = await governanceFlowSnapshot(fixture);
+
+    const discussion = governanceE2Data(await reviewLayer({ project, layer: "tdd", request: GOVERNANCE_FLOW_REQUEST, scope }),
+      "discuss the direct ordinary and unit owners under the actual leaf responsibility");
+    const apply = (changes: Specs.ChangeSet) => applyLayerDecision({ project, layer: "tdd",
+      request: GOVERNANCE_FLOW_REQUEST, contextToken: discussion.contextToken, changes });
+    const proposed = governanceDirectImplementation(root, scope);
+    const forgedParent = structuredClone(proposed);
+    forgedParent.graph.add.push({ src: GOVERNANCE_FLOW_CHILD_TEST, dst: root, rel: "details" });
+    const wrongCoverage = structuredClone(proposed);
+    wrongCoverage.graph.testCoverage.set[0]!.subjects = [GOVERNANCE_FLOW_RESPONSIBILITY];
+    const beforeReject = treeSnapshot(project.cwd);
+    const parentFailure = governanceE2Failure(await apply(forgedParent), "SPEC_INVALID");
+    expect(parentFailure.details).toMatchObject({ effect: "none", issues: [expect.objectContaining({
+      file: scope.file, chunk: root, field: "changes.graph", severity: "block",
+    })] });
+    expect(parentFailure.error).toContain(GOVERNANCE_FLOW_CHILD_TEST);
+    expect(treeSnapshot(project.cwd)).toEqual(beforeReject);
+    const coverageFailure = governanceE2Failure(await apply(wrongCoverage), "SPEC_INVALID");
+    expect(coverageFailure.details?.effect).toBe("none");
+    expect(coverageFailure.details?.issues).toContainEqual(expect.objectContaining({
+      code: "TEST_COVERAGE_INVALID", chunk: unit, file: scope.file, severity: "block",
+    }));
+    expect(treeSnapshot(project.cwd)).toEqual(beforeReject);
+    const created = governanceE2Data(await apply(proposed), "apply the actual implementation and direct unit TEST");
+    // The FSD responsibility is the details source, and the module TEST gains the new unit prerequisite.
+    expect(created).toMatchObject({ changed: [GOVERNANCE_FLOW_CHILD_TEST, scope.parent, root, unit], retained: [] });
+    const afterBirth = await governanceFlowSnapshot(fixture);
+    const birth = afterBirth.history?.batches.at(-1);
+    expect(birth?.validation.stage).toBe("tdd");
+    expect(birth?.changes.decisions.map(({ id, action }) => [id, action])).toEqual([[root, "add"], [unit, "add"]]);
+    expect(birth?.changes.graph.add).toEqual([{ src: scope.parent, dst: root, rel: "details" }]);
+    expect(afterBirth.semantic.edges.filter(({ dst }) => dst === root || dst === unit))
+      .toEqual([{ src: scope.parent, dst: root, rel: "details" }]);
+    expect(beforeBirth.semantic.testCoverage.find(({ test }) => test === GOVERNANCE_FLOW_CHILD_TEST))
+      .toMatchObject({ subjects: [scope.parent], unitTargets: [] });
+    expect(afterBirth.semantic.testCoverage.find(({ test }) => test === GOVERNANCE_FLOW_CHILD_TEST))
+      .toEqual({ ...governanceModuleCoverage(true), unitTargets: [unit] });
+    expect(afterBirth.semantic.testCoverage.find(({ test }) => test === unit)).toMatchObject({
+      kind: "unit", subjects: [root], testTdds: [], childTests: [], unitTargets: [],
+    });
+    const upperDocuments = (result: Specs.MutationSnapshot) => result.semantic.documents.filter(({ file }) => file.startsWith("fsd/"));
+    expect(upperDocuments(afterBirth)).toEqual(upperDocuments(beforeBirth));
+    expect(governanceE2Data(await readLayerWorkingState({ project, version }), "read the first accepted TDD source")
+      ?.state.acceptedFiles.find(({ file }) => file === scope.file)?.confirmationSources)
+      .toEqual([{ confirmationId: firstConfirmation[0]!.id, source: scope.parent, target: root }]);
+    const draftTree = treeSnapshot(project.cwd);
+    for (const { owner } of targets) {
+      const blocked = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
+      expect(blocked.error).toContain("current phase is tdd-creating");
+      expect(blocked.details?.effect).toBe("none");
+    }
+    expect(treeSnapshot(project.cwd)).toEqual(draftTree);
+
+    const parentNote = "由子模块拒绝纯空白输入并区分有效请求";
+    const parent = await governanceFlowEditParent(fixture, parentNote);
+    expect(parent.applied.changed).toEqual([GOVERNANCE_FLOW_RESPONSIBILITY]);
+    const prdConfirmations = governanceE2Data(await readLayerConfirmations({ project, version, layer: "prd", projection: "identities" }),
+      "read the confirmed requirement for the parent responsibility");
+    const prdConfirmation = prdConfirmations.at(-1);
+    const parentDesign = await governanceFlowSnapshot(fixture);
+    const prdBatch = parentDesign.history?.batches.find(({ id, changes }) => prdConfirmation?.batchIds.includes(id) &&
+      changes.decisions.some(({ id, action }) => id === GOVERNANCE_FLOW_REQUIREMENT && action === "modify"));
+    const parentBatch = parentDesign.history?.batches.at(-1);
+    if (prdConfirmation === undefined || prdBatch === undefined || parentBatch === undefined) {
+      throw new Error("Missing the requirement confirmation or parent responsibility batch");
+    }
+    expect(parent.discussion.input.upstreamChanges).toContainEqual(expect.objectContaining({
+      source: GOVERNANCE_FLOW_REQUIREMENT, confirmationId: prdConfirmation.id, batchId: prdBatch.id,
+      targetChunks: expect.arrayContaining([GOVERNANCE_FLOW_FSD]),
+      before: expect.objectContaining({ content: expect.stringContaining("保留所有实际影响并逐层处置") }),
+      after: expect.objectContaining({ content: expect.stringContaining(parentNote) }),
+    }));
+    expect(governanceE2Data(await readLayerWorkingState({ project, version }), "read the accepted parent responsibility source")
+      ?.state.acceptedFiles.find(({ file }) => file === GOVERNANCE_FLOW_FSD_FILE)?.confirmationSources)
+      .toContainEqual({ confirmationId: prdConfirmation.id, source: GOVERNANCE_FLOW_REQUIREMENT, target: GOVERNANCE_FLOW_RESPONSIBILITY });
+
+    const changed = await governanceFlowEdit({ fixture, layer: "fsd", scope: childScope,
+      modifications: { [scope.parent]: governanceE2FsdChunk(scope.parent, "Engine", "拒绝纯空白输入并区分有效请求。",
+        "export function govern(input: string): Promise<{ accepted: boolean }>;") },
+    });
+    expect(changed.discussion.input.upstreamChanges).toContainEqual(expect.objectContaining({
+      source: GOVERNANCE_FLOW_RESPONSIBILITY, confirmationId: null, batchId: parentBatch.id,
+      targetChunks: expect.arrayContaining([GOVERNANCE_FLOW_CHILD]),
+      before: expect.objectContaining({ content: expect.stringContaining("将明确决定交给递归子模块。") }),
+      after: expect.objectContaining({ content: expect.stringContaining(parentNote) }),
+      afterRelations: expect.arrayContaining([{ src: GOVERNANCE_FLOW_RESPONSIBILITY, dst: GOVERNANCE_FLOW_CHILD, rel: "decomposes" }]),
+    }));
+    expect(changed.applied.changed).toEqual([scope.parent]);
+    await governanceFlowEdit({ fixture, layer: "fsd", scope: childScope });
+    const unconfirmedTree = treeSnapshot(project.cwd);
+    for (const { owner } of targets) {
+      const blocked = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
+      expect(blocked.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+        expect.objectContaining({ file: GOVERNANCE_FLOW_CHILD_FILE, chunk: scope.parent, severity: "block" }),
+      ]) });
+    }
+    expect(treeSnapshot(project.cwd)).toEqual(unconfirmedTree);
+    expect((await confirmFsd()).phase).toBe("fsd-confirm");
+    const current = await governanceFlowSnapshot(fixture);
+    const fsdConfirmations = governanceE2Data(await readLayerConfirmations({ project, version, layer: "fsd", projection: "identities" }),
+      "read the actual amended FSD confirmation");
+    const confirmed = fsdConfirmations.at(-1)!;
+    const amendment = current.history?.batches.find(({ id, changes }) => confirmed.batchIds.includes(id) &&
+      changes.decisions.some(({ id, action }) => id === scope.parent && action === "modify"));
+    if (amendment === undefined) throw new Error("Missing the confirmed leaf responsibility change");
+    const waitingTree = treeSnapshot(project.cwd);
+    const next = governanceE2Data(await reviewLayer({ project, layer: "tdd", request: GOVERNANCE_FLOW_REQUEST, scope }),
+      "read the actual confirmed FSD change that still needs TDD analysis");
+    expect(next.input.upstreamChanges).toContainEqual(expect.objectContaining({
+      source: scope.parent, confirmationId: confirmed.id, batchId: amendment.id,
+      targetChunks: expect.arrayContaining([root]),
+      before: expect.objectContaining({ content: expect.stringContaining("执行父责任和失败分支。") }),
+      after: expect.objectContaining({ content: expect.stringContaining("拒绝纯空白输入并区分有效请求。") }),
+      afterRelations: expect.arrayContaining(proposed.graph.add),
+    }));
+    expect(governanceE2Data(await readPendingLayerImpacts({ project, version }), "read reported unresolved upstream work"))
+      .toContainEqual(expect.objectContaining({ code: "IMPACT_PENDING", file: scope.file, chunk: root }));
+    expect(governanceE2Data(await readVersionSnapshot({ project, version }), "read FSD-confirmed stage").phase).toBe("fsd-confirm");
+    for (const { owner } of targets) {
+      const blocked = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
+      expect(blocked.details?.effect).toBe("none");
+    }
+    expect(treeSnapshot(project.cwd)).toEqual(waitingTree);
+    const accepted = governanceE2Data(await applyLayerDecision({ project, layer: "tdd", request: GOVERNANCE_FLOW_REQUEST,
+      contextToken: next.contextToken, changes: { graph: governanceFlowGraph(), decisions: [] },
+    }), "accept the amended source with no TDD design difference");
+    expect(accepted).toMatchObject({ changed: [], retained: [] });
+    const afterAnalysis = await governanceFlowSnapshot(fixture);
+    expect(afterAnalysis.semantic).toEqual(current.semantic);
+    expect(afterAnalysis.history).toEqual(current.history);
+    expect(governanceE2Data(await readLayerWorkingState({ project, version }), "read accepted FSD change identity")
+      ?.state.acceptedFiles.find(({ file }) => file === scope.file)?.confirmationSources)
+      .toContainEqual({ confirmationId: confirmed.id, source: scope.parent, target: root });
+    expect(governanceE2Data(await confirmLayer({ project, layer: "tdd" }), "confirm the analysed file designs").phase).toBe("tdd-confirm");
+
+    const implementation = 'module.exports = async (input) => ({ accepted: input.trim().length > 0 });\n';
+    for (const { owner, ownerFile, ownerKind, target } of targets) {
+      expect(governanceE2Data(resolveArtifact({ snapshot: afterAnalysis.semantic, owner }), "resolve exact file role"))
+        .toMatchObject({ owner, ownerFile, ownerKind, target, fsd: GOVERNANCE_FLOW_CHILD_FILE });
+      const absent = governanceE2TargetPath(fixture, target);
+      fs.mkdirSync(absent, { recursive: true });
+      const unreadableTree = treeSnapshot(project.cwd);
+      const unreadable = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
+      expect(unreadable.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+        expect.objectContaining({ code: "READ_FAILED", severity: "block", file: target }),
+      ]) });
+      expect(treeSnapshot(project.cwd)).toEqual(unreadableTree);
+      fs.rmdirSync(absent);
+      const generated = governanceE2Data(await prepare(owner), "admit " + ownerKind + " with a confirmed file owner");
+      if (generated.mode !== "prepare" || generated.delivery.output !== "memory") throw new Error("Missing delivery for " + owner);
+      expect(generated.delivery.record).toMatchObject({ owner, ownerFile, target, version: versionRef, beforeArtifactSha256: null });
+      const { content } = generated.delivery;
+      expect(content).toContain('"target_file": "' + target + '"');
+      expect(content).toContain("拒绝纯空白输入并区分有效请求。");
+      if (ownerKind === "fsd-test") {
+        expect(content).toContain("细化真实的层操作。");
+        expect(content).toContain("验证实际执行、拒绝与恢复。");
+      } else {
+        expect(content).toContain("将空白输入解析为拒绝结果。");
+        expect(content).toContain("用空字符串与有效输入验证 govern 的拒绝和成功结果。");
+      }
+      if (ownerKind === "tdd-test") {
+        expect(content).toContain('"tested_file": "' + GOVERNANCE_FLOW_IMPL_TARGET + '"');
+        expect(content).toContain(implementation);
+      } else {
+        expect(content).not.toContain('"tested_file"');
+      }
+      if (ownerKind === "tdd-root") {
+        fs.writeFileSync(absent, implementation);
+        expect(governanceE2Data(await completeGeneration({ project, generationToken: generated.delivery.token, changedFiles: [target] }),
+          "receipt the actual ordinary file")).toMatchObject({ mode: "result", receipt: { owner, target, artifactSha256: governanceE2Sha256(implementation) } });
+      }
+    }
+  });
+
   it("runs the public lifecycle through independent unit, child and root TEST, then reads its merged history", { timeout: 120_000 }, async () => {
     const fixture = await governanceFlowReady(true);
     const { project, version } = fixture;
@@ -2822,12 +3082,15 @@ describe("governance_current_impact_obligations", () => {
     const { project: _semanticProject, ...semantic } = opening.semantic;
     const { project: _storageProject, entries, ...storage } = opening.storage;
     // Encode a historical inline record from the facts captured at opening.
-    const inlineBytes = Buffer.from(JSON.stringify({ ...state, base: { ...state.base, semantic, storage: {
+    const wire = { ...state, base: { ...state.base, semantic, storage: {
       ...storage, entries: entries.map((entry) => entry.state === "absent" ? entry : {
         path: entry.path, key: entry.key, state: entry.state, sha256: entry.sha256,
         bytesBase64: Buffer.from(entry.bytes).toString("base64"),
       }),
-    } } }));
+    } } };
+    const { bytes } = governanceE2Data(encodeRecord({ format: "json", value: JSON.parse(JSON.stringify(wire)) }),
+      "encode the historical inline lifecycle with its canonical JSON terminator");
+    const inlineBytes = Buffer.from(bytes);
     fs.writeFileSync(ledger, inlineBytes);
     const before = treeSnapshot(fixture.project.cwd);
     expect(governanceE2Data(await readLayerWorkingState(input), "classify older inline record")).toBeNull();
@@ -3332,20 +3595,34 @@ describe("governance_current_impact_obligations", () => {
     ["missing", "SOURCE_MISSING"], ["corrupt", "SOURCE_INVALID"], ["foreign version", "SOURCE_INVALID"],
   ] as const)("C21-02 propagates a %s real lifecycle ledger with zero repair writes", { timeout: 90_000 }, async (fault, code) => {
     const fixture = await governanceFlowReady();
+    const { project, version } = fixture;
     const snapshot = await governanceFlowSnapshot(fixture);
     expect(snapshot.history?.batches.length).toBeGreaterThan(0);
-    const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
+    const ledgerFile = `project-docs/.meta/spec-lifecycle/${version}.json`;
+    const ledgerPath = governanceE2TargetPath(fixture, ledgerFile);
     const original = fs.readFileSync(ledgerPath);
     const ledger = JSON.parse(original.toString("utf8"));
     expect(ledger.originalRequest.text).toBe(GOVERNANCE_FLOW_REQUEST);
+    const request: Parameters<typeof evaluateLayerGovernance>[0] = { project, version, stage: "prd", required: [], pendingAllowed: true };
+    const expectedError = {
+      missing: "version has no current layer business state",
+      corrupt: `${ledgerFile} is not valid UTF-8`,
+      "foreign version": "The parentless opening has no valid original semantic binding",
+    }[fault];
     if (fault === "missing") fs.unlinkSync(ledgerPath);
     else if (fault === "corrupt") fs.writeFileSync(ledgerPath, Buffer.concat([original, Buffer.from([0xff])]));
     else fs.writeFileSync(ledgerPath, `${JSON.stringify({ ...ledger, version: "v9.9" })}\n`);
-    const before = treeSnapshot(fixture.project.cwd);
-    const failure = governanceE2Failure(await governanceFlowGate(fixture, { stage: "prd", required: [] }), code);
-    expect(failure.details?.effect).toBe("none");
-    expect(treeSnapshot(fixture.project.cwd)).toEqual(before);
-    expect((await governanceFlowSnapshot(fixture)).history).toEqual(snapshot.history);
+    const before = treeSnapshot(project.cwd);
+    const failure = governanceE2Failure(await evaluateLayerGovernance(request), code);
+    expect(failure.error).toBe(expectedError);
+    expect(failure.details).toMatchObject({ effect: "none", issues: [expect.objectContaining({
+      code, file: ledgerFile, severity: "block",
+      ...(fault === "foreign version" ? { field: "base" } : {}),
+    })] });
+    expect(treeSnapshot(project.cwd)).toEqual(before);
+    // Restore the fixture explicitly only after proving the gate made zero repairs.
+    fs.writeFileSync(ledgerPath, original);
+    expect(await governanceFlowSnapshot(fixture)).toEqual(snapshot);
   });
 
   it("C21-01 rejects an outdated discussion source across sequential calls without changing snapshot or history", { timeout: 90_000 }, async () => {

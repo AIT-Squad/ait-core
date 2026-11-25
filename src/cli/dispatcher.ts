@@ -16,6 +16,7 @@ import type {
   CoreApi,
   CoreApiOptions,
   CoreResult,
+  DeliveryPrepareInput,
   Direction,
   DocumentInput,
   PrdInput,
@@ -490,19 +491,26 @@ const COMMANDS: Record<string, CommandSpec> = {
     } as DecomposeInput),
   },
   "codegen prepare": {
-    positionals: ["tddRootId"],
+    positionals: ["ownerChunkId"],
     rejectDuplicateFlags: ["content-mode"],
     flags: { version: "value", "artifact-action": "value", "content-mode": "value" },
     enums: { "artifact-action": ["delete"], "content-mode": ["inline", "references"] },
-    run: ({ core, args, flags }) => {
+    run: async ({ core, args, flags }) => {
+      const ownerChunkId = args[0]!;
+      const options: Omit<DeliveryPrepareInput, "ownerChunkId" | "tddRootId"> = { output: "file" };
+      if (typeof flags.version === "string") options.version = flags.version;
+      if (flags["artifact-action"] === "delete") options.artifactAction = "delete";
       const contentMode = flags["content-mode"];
-      return core.delivery.prepare({
-        tddRootId: args[0]!,
-        ...(typeof flags.version === "string" ? { version: flags.version } : {}),
-        output: "file",
-        ...(flags["artifact-action"] === "delete" ? { artifactAction: "delete" } : {}),
-        ...(contentMode === "inline" || contentMode === "references" ? { contentMode } : {}),
-      });
+      if (contentMode === "inline" || contentMode === "references") options.contentMode = contentMode;
+
+      const result = await core.delivery.prepare({ ...options, ownerChunkId });
+      // The public API rejects the selector before any effects on legacy-v019.
+      // Both Node graph formats resolve the requested owner in the primary call.
+      if (!result.ok && result.code === "USAGE_ERROR" && result.details?.effect === "none" &&
+          result.error === "ownerChunkId requires a Node specification graph") {
+        return core.delivery.prepare({ ...options, tddRootId: ownerChunkId });
+      }
+      return result;
     },
   },
   "codegen receipt": {

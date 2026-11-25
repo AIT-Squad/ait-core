@@ -8,7 +8,7 @@ ait-core 是以 TypeScript 实现的规格演进与制品治理核心。项目�
                        → version confirm（受管 TEST 与最终确认）→ version merge → 新基线
 ```
 
-本文适用于 npm 包 **ait-core 0.4.3** 的 `spec-evolution/1` 工作流，示例采用 **v0.47** 规格对应的公开接口。core 提供 ESM 库和统一的 `ait` CLI。CLI 适配同一公共 Node API。ait-pi、ait-skill 等宿主负责模型调用、内容生成与工具拦截。
+本文适用于 npm 包 **ait-core 0.4.3** 的 `spec-evolution/1` 工作流，示例采用 **v0.48** 规格对应的公开接口。core 提供 ESM 库和统一的 `ait` CLI。CLI 适配同一公共 Node API。ait-pi、ait-skill 等宿主负责模型调用、内容生成与工具拦截。
 
 - [Node API 参考](docs/node-api.md) 提供完整类型、方法、结果字段及宿主集成示例。
 - [CLI 参考](docs/cli.md) 提供命令、参数、文件交付及纯 CLI 的 PowerShell 调用模板。
@@ -90,7 +90,7 @@ npm exec -- ait init --check
 
 之后从包含 `project-docs/` 的项目根运行命令，不要进入 `project-docs/` 运行。也可使用初始化或克隆生成的项目本地 wrapper：POSIX 为 `./project-docs/.ait/ait-cli`，Windows 为 `.\project-docs\.ait\ait-cli.cmd`。已有项目无需重复初始化；需要更新 wrapper 时使用 `npm exec -- ait init --refresh-wrapper`。
 
-`init` 建立合法空骨架、独立文档仓、空索引／图和本机入口，不预造 PRD、FSD、关系或工作版本。`init --check` 的外层 `ok` 表示调用成功，还须检查 `data.ok` 和 `missing`；合法的空规格状态可以就绪。`version create` 才建立一轮工作版本。
+`init` 为新项目建立合法空骨架、独立文档仓、空索引、`ait-specgraph/2` 空图和本机入口，不预造 PRD、FSD、关系或工作版本。`init --check` 的外层 `ok` 表示调用成功，还须检查 `data.ok` 和 `missing`；合法的空规格状态可以就绪。`version create` 才建立一轮工作版本。
 
 维护者应在发布可克隆的文档仓前，先在现有项目根写入共享仓库关联：
 
@@ -107,7 +107,7 @@ ait repos show
 
 在宿主项目根创建 `createCoreApi()` client。它绑定创建当时的 `process.cwd()`，可在空目录调用 `core.project.init()` 或 `core.project.clone({docsUrl})`。`dispatch` 使用调用当时的目录。除同步判定 `core.guard.evaluate(...)` 外，业务方法均返回 `Promise<ApiResult<T>>`，先检查 `ok` 再读取 `data`。宿主根据公开事实决定下一步，同一项目的写调用按顺序完成。进度和凭据回调应避免重入 AIT 写调用。
 
-接入前可用 `core.governance.getPolicy()` 或 `ait version status --capabilities` 核对 `package_version` 与所需能力，例如 `spec_evolution:1`、`structured_graph:1`、`layered_acceptance:1`。能力不足或参数被拒绝时停止对应流程，保留分析、图和 TEST 门禁。工厂选项、完整 Node 示例与公开类型见 [Node API 参考](docs/node-api.md)。
+接入前可用 `core.governance.getPolicy()` 或 `ait version status --capabilities` 核对 `package_version` 与所需能力，例如 `spec_evolution:1`、`structured_graph:1`、`layered_acceptance:1`。`capabilities.direct_test_artifacts:1` 表示安装包支持 TEST 直接持有测试文件。使用这一能力前，再用 `core.version.status({version})` 或 `ait version status <version>` 确认所选版本的 `graph_schema` 为 `ait-specgraph/2`。能力不足或参数被拒绝时停止对应流程，保留分析、图和 TEST 门禁。工厂选项、完整 Node 示例与公开类型见 [Node API 参考](docs/node-api.md)。
 
 ## 规格到制品的流程
 
@@ -117,16 +117,16 @@ ait repos show
 | --- | --- |
 | PRD | 唯一现行产品需求，包含用户故事和编号验收标准；向下承接一个根 FSD。 |
 | FSD | 每文件一个模块，子 FSD 为子模块，递归层数不限。每模块有自己的 TEST 和明确的“对外接口”区段。 |
-| TDD | 每文件描述一个制品的完整详细设计及单元 TEST；制品可为源码、测试、文档或配置。 |
+| TDD | 在 `ait-specgraph/2` 中，每份 TDD 描述一个普通制品（如源码、文档、配置）的完整设计。根 chunk 持有普通制品，同一 TDD 的 TEST 持有单测文件。 |
 | SpecGraph | 保存 chunk→chunk 的关系、接口绑定、TEST 覆盖与唯一制品属主；规格正文不另写关系声明。 |
 
-`derives` 表达需求承接，`decomposes` 由 FSD 职责 chunk 指向子模块根，`details` 由叶职责或 TEST 指向文件 TDD。一个 FSD 的普通职责统一选择继续分解或细化文件，不能混用；TEST 可以直接细化测试 TDD。`depends_on` 只连接同一父 FSD 内的兄弟 chunk；跨子树协作在最近共同父模块的两个边界 chunk 定义，不跨层直连任意后代。
+在 `ait-specgraph/2` 中，`derives` 从唯一 PRD 根指向顶层 FSD 根。非叶 FSD 的普通职责用 `decomposes` 指向子模块根，叶 FSD 的普通职责用 `details` 指向普通 TDD 根。同一 FSD 的普通职责统一采用其中一种向下关系。`depends_on` 连接同一父 FSD 内的兄弟职责。跨子树协作使用最近共同父模块中的两个职责边界。
 
-制品归属由 `graph.artifacts` 绑定 TDD 根与唯一 `target_file`，core 将其投影到 TDD 正文；不要手填正文目标或让多个 TDD 共同拥有一个文件。接口的边界、定义、实现及消费位置也由图绑定。
+两类 TEST 的业务入边和出边均为空。节点的 `containingChunk` 保存所属根，图中的 `graph.artifacts.set` 用 `owner_chunk` 与 `target_file` 把普通根或 TEST 绑定到唯一制品，`graph.tests` 单独登记覆盖和运行项。core 将文件路径投影到对应属主的规格正文。接口的边界、定义、实现和消费位置也由图绑定。`ait-specgraph/1` 中已有的 TEST → 测试 TDD 关系和制品绑定继续按所选旧版读取。
 
 ### 分析、决定与逐层确认
 
-Node 的 `evolution` 对象和 CLI 的 `--evolution-file` 使用公开协议 `spec-evolution/1`。以 `kind:"analyze"` 读取完整 `background`、`evolution.sources`、相关图和 `required_decisions`。即使只想修改一个既有块，宿主也要向模型提供整份现行 PRD 和原话。PRD 的 analyze 与 apply 都传同一份 `userRequest`，包括其中的换行。FSD、TDD 沿关系读取相应的 PRD 前后正文、现有设计及依赖接口，并继承已记录的用户原话。
+Node 的 `evolution` 对象和 CLI 的 `--evolution-file` 使用公开协议 `spec-evolution/1`。以 `kind:"analyze"` 读取完整 `background`、`evolution.sources`、相关图和 `required_decisions`。即使只想修改一个既有块，宿主也要向模型提供整份现行 PRD 和原话。PRD 的 analyze 与 apply 都传同一份 `userRequest`，包括其中的换行。顶层 FSD 讨论取得完整 PRD 和已记录的用户原话。`ait-specgraph/2` 的下层 FSD、TDD 和生成交付使用本轮有效确认的 PRD 变化、实际父职责和所需接口，已有条款足以指导纠错时，可在对应子文件分析并修正第一处偏差。
 
 例如，将实际用户原话写入 UTF-8 的 `prd-analyze.json`。
 
@@ -155,7 +155,7 @@ ait prd confirm
 
 成功的 apply 在受理时即保存实际改动，按 chunk ID 记录所属文件、受理后的正文和真实图差异。后续分析承接最新受理状态。已确认内容需要修改时，先按层返工。各层 `confirm` 核对已有记录、审阅与该层待办，然后开放下一阶段。层确认由此承接实际改动与空差异两种路径。
 
-PRD 确认后，`fsd create` 分析或调整根模块，`fsd decompose <parentSplit> <childRootId>` 逐层处理子模块。FSD 设计完成后，以 `fsd confirm --review-context` 取得完整接口审阅依据，经真实审阅后用 `--review-file` 提交确认。随后以 `tdd create` 逐文件分析和提交，在图中绑定制品与 TEST，再执行 `tdd confirm`。依据各层公开结果及 `version status <version> --inspect` 处置真实的 `pending` 和 `pending_origins`。修改使当前层 TEST 产生新待办时，对最新来源重新分析。
+PRD 确认后，`fsd create` 分析或调整根模块，`fsd decompose <parentSplit> <childRootId>` 逐层处理子模块。FSD 设计完成后，以 `fsd confirm --review-context` 取得完整接口审阅依据，经真实审阅后用 `--review-file` 提交确认。在 `ait-specgraph/2` 中，模块 TEST 的制品归属随 FSD 设计确认。随后以 `tdd create` 逐文件分析和提交普通 TDD、其普通制品与单测绑定，再执行 `tdd confirm`。依据各层公开结果及 `version status <version> --inspect` 处置真实的 `pending` 和 `pending_origins`。修改使当前层 TEST 产生新待办时，对最新来源重新分析。
 
 可执行的首轮、后续迭代、单块修改、空差异与仅边变更示例见 [Node 完整流程](docs/node-api.md#完整-node-流程首轮与第二轮)和 [CLI PowerShell 模板](docs/cli.md#完整-powershell-调用模板)。
 
@@ -228,18 +228,79 @@ $discussion | ConvertTo-Json -Depth 100
 
 ### 交付、生成与回执
 
-`codegen prepare`／`core.delivery.prepare` 组装完整 TDD 文件、向上追溯至 PRD 的相关路径块、原用户诉求与路径依赖公共接口，并按来源去重。来源仍有效的已确认继承 TDD 也可以交付。AIT 负责准备生成上下文，宿主核对 UTF-8 字节数与 SHA-256，完整读取正文和目标状态，再调用模型并只修改指定 `target_file`。测试文件也须有独立 TDD，分别交付、生成和登记。
+设计确认后，从 `core.graph.export({version})` 或 `ait specgraph export --version <version>` 的 `specs` 选择文件目标。`metadata.artifact_binding.owner` 是实际属主的 `chunk_id`，`metadata.artifact_binding.target` 是相对项目根的制品路径。`metadata.containingChunk` 将 TEST 定位到同一版本的被测根。`core.generation.status({version})` 也会按实际属主列出文件和核验发现。
 
-```sh
-ait codegen prepare "<实际 TDD 根>" --version "<实际版本>"
-# 核对实际 bundle_path、bytes、sha256，完整读取；宿主生成唯一目标。
-ait codegen receipt --generation-token "<本次实际 generation_token>"
-ait codegen verify --version "<实际版本>"
+| `ait-specgraph/2` 属主 | 图节点 | 生成包中的主要依据 | 唯一写入目标 |
+| --- | --- | --- | --- |
+| 普通 TDD 根（`tdd-root`） | `type=tdd`，`role=root` | 目标 TDD 全文、上游职责、本轮有效需求变化和依赖接口 | 根 chunk 绑定的普通制品 |
+| FSD TEST（`fsd-test`） | `type=fsd`，`role=test` | 所属 FSD 根正文、TEST 判据、被测职责、模块入口及所需接口、现有验收文件内容 | TEST 绑定的模块验收文件，包括根模块验收 |
+| TDD TEST（`tdd-test`） | `type=tdd`，`role=test` | 所属 TDD 全文（含被测根和 TEST）、从被测根绑定读取的普通制品路径与现有代码、现有单测文件内容及所需接口 | TEST 绑定的单测文件 |
+
+每份生成包都记录唯一 `target_file` 的现状。单测生成包另以 `tested_file` 标记从被测 TDD 根读取的只读普通制品。已有文件提供完整原文，真实缺失的文件保留路径和 `absent` 状态，必要来源不可读时停止生成。被测根正文与其他所需正文重合时共享一次。只用于反查父职责的祖先根仅提供定位身份。来源仍有效的已确认继承制品也可以交付。
+
+Node 的 `core.delivery.prepare` 恰选 `tddRootId` 或 `ownerChunkId`。显式 `tddRootId` 在新图中选择普通根，在旧图中兼容该版真实 TDD 根。`ownerChunkId` 可选新图三类属主。新图返回 `owner_chunk_id`、`owner_file`、`owner_kind` 与 `target_file`，普通根同时返回 `tdd_root`，两类 TEST 省略 `tdd_root`。TypeScript 可将显式 TDD 根调用返回的 `generation_token` 原样传给 `registerReceipt`，成功回执的 `tdd_root` 仍为必有字符串。通用选择和按字符串读取的令牌按实际角色判读结果。
+
+CLI 的 `codegen prepare` 接收实际属主 ID 作为位置参数，固定返回仓外 `bundle_path`，目标状态在包内。Node 缺省返回内联 `content` 和 `target_state`，可用 `output:"file"` 选择文件交付。两个入口默认使用完整内联正文。选用 `contentMode:"references"` 或 `--content-mode references` 时，宿主核对该次载体的 UTF-8 字节数与 SHA-256 后，按同次引用还原完整正文。宿主把完整生成包交给模型，实际写入仅限 `target_file`。
+
+**Node ESM。** 在项目根从宿主调用下面的函数。`targetFile` 取自所选版本已确认图中的真实绑定。`generate` 由宿主提供，读取完整 `content` 并写入唯一 `target_file`。
+
+```js
+import { createHash } from "node:crypto";
+import { createCoreApi } from "ait-core";
+
+export async function generateArtifact(version, targetFile, generate) {
+  const core = createCoreApi();
+  function data(result) {
+    if (!result.ok) throw new Error(result.code + ": " + result.error);
+    return result.data;
+  }
+  const graph = data(await core.graph.export({ version }));
+  const owners = graph.specs.filter(node =>
+    node.metadata.artifact_binding?.owner === node.chunk_id &&
+    node.metadata.artifact_binding.target === targetFile);
+  if (owners.length !== 1) throw new Error("目标须有唯一属主");
+  const owner = owners[0];
+  const selection = owner.type === "tdd" && owner.metadata.role === "root"
+    ? { tddRootId: owner.chunk_id } : { ownerChunkId: owner.chunk_id };
+  const delivery = data(await core.delivery.prepare({ version, ...selection }));
+  const bytes = Buffer.from(delivery.content, "utf8");
+  if (delivery.target_state === "unreadable" ||
+      bytes.length !== delivery.bytes || createHash("sha256").update(bytes).digest("hex") !== delivery.sha256) {
+    throw new Error("目标不可读或生成包校验失败");
+  }
+  await generate(delivery);
+  return data(await core.generation.registerReceipt({ generationToken: delivery.generation_token }));
+}
 ```
 
-CLI 固定文件交付，返回仓外 `bundle_path`、长度、校验值和令牌，目标状态在 bundle 中。Node 默认内存交付，`content` 包含同源完整正文，可选 `output:"file"`。区分已有目标、首次生成目标与读取失败。目标不可读时，处理原因后再交付。实际写入后，`core.generation.registerReceipt` 或 `codegen receipt` 从真实制品原字节计算 SHA-256，并使用本次 `prepare` 的实际令牌。同一 TDD 重新成功交付会使旧令牌和回执失效。变更已登记的制品后，应重新取得有效交付并登记回执。`codegen verify` 或 `core.generation.verifyReceipts` 需指定版本，并检查 `enforcement/passed/findings`。
+**CLI（PowerShell 7）。** 复用前面的 `Invoke-Ait`，将 `$Version` 设为已完成 `tdd confirm` 的工作版本。用图中实际路径选择一份普通、模块验收或单测制品。
 
-已有批准退役义务的版本沿用 `codegen prepare ... --artifact-action delete` 交付。宿主只删除指定制品，再以同一动作登记回执，核对实际不存在状态。Node 可从 `core.generation.status({version})` 的 `retirements` 读取已批准义务。CLI 流程见 [CLI PowerShell 模板](docs/cli.md#完整-powershell-调用模板)。普通增改协议不能借退役分支删除当前设计或制品。
+```powershell
+$graph = Invoke-Ait @('specgraph', 'export', '--version', $Version)
+$path = Read-Host '输入图中 artifact_binding.target 的项目相对路径'
+$owners = @($graph.specs | Where-Object {
+    $_.metadata.artifact_binding.owner -ceq $_.chunk_id -and
+    $_.metadata.artifact_binding.target -ceq $path
+})
+if ($owners.Count -ne 1) { throw '目标须有唯一属主' }
+$delivery = Invoke-Ait @('codegen', 'prepare', $owners[0].chunk_id, '--version', $Version)
+$bundle = Get-Item -LiteralPath $delivery.bundle_path
+if ($bundle.Length -ne $delivery.bytes -or (Get-FileHash -LiteralPath $bundle.FullName).Hash -ine $delivery.sha256) {
+    throw '生成包校验失败'
+}
+Get-Content -LiteralPath $bundle.FullName -Raw -Encoding utf8
+```
+
+查看包内目标状态和完整正文。模型完成实际写入后，用本次返回的令牌登记回执。所有制品就绪后核验整版。
+
+```powershell
+Invoke-Ait @('codegen', 'receipt', '--generation-token', $delivery.generation_token)
+Invoke-Ait @('codegen', 'verify', '--version', $Version)
+```
+
+回执从实际文件原字节计算 SHA-256，令牌已绑定该次交付的版本、属主与唯一目标。同一属主再次成功准备后应使用新令牌，已登记字节又发生变化时应重新交付并登记。Node 使用 `core.generation.verifyReceipts({version})`，CLI 使用 `ait codegen verify --version <version>` 核验整版。两种入口均检查 `enforcement`、`passed` 与 `findings`，按新图发现的 `owner_chunk_id` 或历史结果中的 `tdd_root` 定位要补生成的文件。
+
+已有批准退役义务的版本继续使用 `codegen prepare ... --artifact-action delete`，宿主根据返回的实际目标执行删除，再以同一动作登记回执。普通规格增改须保留已有规格身份。完整调用和错误分支见 [Node API 参考](docs/node-api.md)和 [CLI 参考](docs/cli.md)。
 
 ### 受管 TEST 与合入
 
@@ -249,7 +310,7 @@ CLI 固定文件交付，返回仓外 `bundle_path`、长度、校验值和令�
 | FSD TEST | 整个模块及其子模块组合；子层通过不能替代本模块验收。 |
 | 根模块 TEST | 完整项目的端到端验收。 |
 
-TEST 覆盖、测试制品与固定 run 身份通过 SpecGraph 保存。先 `acceptance show` 取得本轮 `layered.required_runs`，再按实际测试制品配置完整 `AcceptancePlan`，每个 run 精确匹配真实 `id/testChunkId`。CLI 使用 `acceptance set <command> --plan-file <UTF-8 JSON>`，Node 使用 `core.acceptance.set({command,plan})`。保存计划后可用 `acceptance run` 做独立验收。
+TEST 覆盖、测试制品与固定 run 身份通过 SpecGraph 保存。新图的每个 run 按 `test_chunk` 定位该 TEST 直接绑定的文件，旧图按实际 `test_tdd_root` 读取。先 `acceptance show` 取得本轮 `layered.required_runs`，再按实际测试制品配置完整 `AcceptancePlan`，每个 run 精确匹配真实 `id/testChunkId`。CLI 使用 `acceptance set <command> --plan-file <UTF-8 JSON>`，Node 使用 `core.acceptance.set({command,plan})`。保存计划后可用 `acceptance run` 做独立验收。
 
 `acceptance run` 和 `version confirm` 分别计算验收覆盖。每个新轮次都按依赖顺序运行该版完整计划，从文件单元 TEST 经各级模块到根 TEST。同一入口失败或超时后，产品与测试代码未变且证据仍适用时，可用同一入口补验。比如单元已通过、模块超时、根 TEST 等待模块，单元的证据 ID 与起止时间沿用，重新执行模块，模块通过后执行根 TEST。只调整失败项的超时可承接其他通过项。产品或测试代码变化、新版本、成功后主动重验都开启全量新轮次。
 
@@ -274,7 +335,7 @@ ait version merge "<实际版本>"
 
 `version revert <version> --preview` 只读展示目标、文件、双仓绑定和指纹。核对后用同一版本／范围加 `--confirm` 执行，可用 `--expected-fingerprint` 传入实际预览指纹。默认撤销未合入轮次，或恢复到指定已合入版本**自身**的文档与代码状态；缺少标签或代码绑定会拒绝，远端不变。
 
-仅制品回退使用 `--rollback-file`，JSON 为 `{ "kind":"artifacts", "tddRootIds":["<真实 TDD 根>"] }`。它只适用于当前未合入版本，将选定文件恢复为本轮开始的字节或原不存在状态，保留设计确认，失效关联回执、TEST 和最终确认。之后重新生成、登记和验收。完整范围、结果及失败处理见参考文档，不手写受管规格或元数据来实现回退。
+仅制品回退只适用于当前未合入版本。预览时，Node 将 `rollback:{kind:"artifacts",ownerChunkIds}` 和 `preview:true` 传给 `core.version.revert`，CLI 将同一范围对象写入 UTF-8 JSON 后传给 `--rollback-file`，并加 `--preview`。在新图中，`ownerChunkIds` 可单独选择任一普通文件、模块验收文件或单测文件。兼容选项 `tddRootIds` 使用所选版本的真实 TDD 根。两组 ID 恰选一组，列表非空且成员唯一。核对预览路径后，沿用同一范围确认执行，恢复选定文件本轮开始的字节或原不存在状态。规格确认保留，关联回执、TEST 和最终确认失效。重新生成、登记并完成相关验收后，再做最终确认。
 
 ## 结果与错误处理
 
@@ -299,7 +360,7 @@ generation_receipts:
 
 回执关联最新交付、当前规格与制品 SHA-256；重新交付、规格变化或登记后再次修改制品，都可能使回执失效。它证明字节关联，不认证 agent 身份、不证明模型完整读取，也不保证业务语义正确；业务正确性仍需真实制品验收。
 
-已合入版本的回执属于历史只读证据：核验使用该版本保留的 TDD/交付定位和历史记录身份，不套用后来 baseline 的 `target_file`，也不会因为当时的 write token 已过期就把字节仍一致的历史回执改判为无效。它仍会报告历史制品缺失、不可读、字节改变或记录身份不一致；历史源损坏也不会被伪装成“当前文件不存在”。这种比对不会重新认证旧上下文的完整指纹或业务语义，也不写文件、重新 prepare 或为过期令牌新建记录。旧 token 不得用于 `registerReceipt`；当前变化应创建新版本并形成新的交付、回执、验收与合入记录。
+已合入版本的回执属于历史只读证据：核验使用该版本保留的文件属主、交付定位和历史记录身份，不套用后来 baseline 的 `target_file`，也不会因为当时的 write token 已过期就把字节仍一致的历史回执改判为无效。它仍会报告历史制品缺失、不可读、字节改变或记录身份不一致；历史源损坏也不会被伪装成“当前文件不存在”。这种比对不会重新认证旧上下文的完整指纹或业务语义，也不写文件、重新 prepare 或为过期令牌新建记录。旧 token 不得用于 `registerReceipt`；当前变化应创建新版本并形成新的交付、回执、验收与合入记录。
 
 `core.guard.evaluate(...)` 是同步纯判定函数。宿主在每次实际执行工具前调用它，并落实 `block` 决定。受保护路径包括 `project-docs/docs/`、`project-docs/versions/`、`project-docs/.meta/`，应经 AIT 正式接口修改。守卫不会限制普通源码只能由指定生成器写入，宿主仍须单独限制生成任务的目标范围。
 
@@ -307,9 +368,16 @@ generation_receipts:
 
 ## 兼容方向与版本号
 
-兼容方向是 **ait-core 接管 Python 版 AIT 管理的历史项目**。读取历史、`init --check` 和刷新 wrapper 不会自动迁移正文／图，也不承诺 Python 实现能够读取 Node 新写的数据或两者写出相同字节。接手从已合入基线开始，不在活动版本中混用新旧 writer、临时讨论 token 或确认计划。
+已有 Node 项目的普通 `version create` 继承实际正式基线的图格式，`ait-specgraph/1` 会继续使用 /1 的 TDD 根和测试 TDD 约定。`init`、`init --check`、刷新 wrapper 和只读图导出同样保持既有格式。显式指定旧版查询时，读取该版本自己的图、TEST 与证据。转换工作版合入后，正式基线才采用 `ait-specgraph/2`，之前已合入的 /1 版本仍可按原图只读查询。
 
-旧格式基线进入新工作流需显式迁移：读取 `core.governance.getPolicy()`／`ait version status --capabilities` 的实时迁移预检，确认 `legacy_migration:1`、`migration.eligible:true` 且无活动版本，再以返回的 `baseline_fingerprint` 构造 `spec-migration/1` 请求。Node 将其传给 `version.create({version,migration})`；CLI 使用 `version create <version> --migration-file <UTF-8 JSON>`。继续完整 PRD→FSD→TDD 的来源处置、制品核验和 TEST，合入后才成为后续普通迭代的新基线。不要直接写 profile、复制候选图或通过省略字段绕过迁移。
+从已合入基线显式转换或接管时，先用 `core.governance.getPolicy()` 或 `ait version status --capabilities` 读取实时预检。两条路径均要求 `capabilities.legacy_migration:1`、`migration.eligible:true` 且无活动版本。预检不通过时读取 `migration.blockers`。
+
+| 现有基线 | 预检识别 | 承接方式 |
+| --- | --- | --- |
+| Node `ait-specgraph/1` | `source_profile:"spec-evolution/1"`、`source_graph_schema:"ait-specgraph/1"`、`target_graph_schema:"ait-specgraph/2"`，安装包还须有 `capabilities.direct_test_artifacts:1` | 显式开转换工作版，按原图取得旧测试 TDD 及制品来源，通过对应 FSD/TDD 的讨论与处置，把测试文件承接给真实 TEST，必要时重新生成。以 `target_owner_chunk` 指明该文件的新图属主。 |
+| Python AIT 历史项目 | `source_profile:"legacy-v019"`，使用该来源的迁移预检 | 从已合入状态接管，按公开讨论中的历史来源、文件与辅助资料完成处置。旧历史保持原字节，活动版本使用同一套 writer 与本轮签发的令牌。 |
+
+两条路径均将预检实际返回的 `baseline_fingerprint` 原样作为 `baselineFingerprint`。Node 调用 `core.version.create({version,migration:{protocol:"spec-migration/1",baselineFingerprint}})`，CLI 将同一 `migration` 对象存为 UTF-8 JSON 并传给 `ait version create <version> --migration-file <JSON>`。工作版仍走完整 PRD、FSD、TDD、制品与受管 TEST 流程，成功合入后才成为后续普通迭代的基线。Python 版能否读取 Node 新写记录取决于相应实现支持的格式。
 
 旧命名导出迁移到包根的分组 API，例如从 `getSessionContext` 迁到 `core.session.get()`，从独立令牌签发迁到 `core.delivery.prepare(...)`。完整替换表见 [Node 从旧命名导出迁移](docs/node-api.md#从旧命名导出迁移)。
 
@@ -317,4 +385,5 @@ generation_receipts:
 | --- | --- |
 | npm 包版本 `0.4.3` | 工具分发版本，见 `package.json`、`npm ls ait-core --depth=0` 或公开能力的 `package_version`。 |
 | AIT 项目版本 `vMAJOR.MINOR` | 一轮项目迭代；`ait --version` 返回项目记录中数值最大的文档版本，没有记录或不在项目根时为 `unversioned`，不能据此判断工具包版本或项目健康。 |
+| 规格图格式 `ait-specgraph/1` 或 `ait-specgraph/2` | 由所选版本的 `graph_schema` 指明。规格演进输入协议继续使用 `spec-evolution/1`。 |
 | 项目 Git 标签与代码提交 | 文档合入提交内保存该版本的 `docs_ref` 和实际 `code_result`；文档标签从该提交记录创建，绑定对应代码提交，用于双仓追溯与回退。它不是 npm 版本标签。 |

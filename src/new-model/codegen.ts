@@ -180,10 +180,13 @@ interface DiscussionInput {
   request: string;
   before: Specs.Snapshot;
   current: Specs.Snapshot;
+  /** Graph facts captured with the discussion sources. */
+  navigation?: SourcesRequest["navigation"];
   includeChunks?: Protocol.ChunkId[];
   artifactSources?: ArtifactSource[];
   testArtifact?: ArtifactText;
   discussionTargets?: readonly Protocol.ChunkId[];
+  prdChanges?: SourcesRequest["prdChanges"];
 }
 
 /** Complete sources shared only within one synchronous discussion command. */
@@ -195,10 +198,13 @@ export interface PreparedDiscussionInput {
 export interface GenerationContext {
   version: Protocol.VersionRef;
   revision: Protocol.Sha256;
-  tdd: Protocol.SpecFile;
+  tdd?: Protocol.SpecFile;
+  owner?: Protocol.ChunkId;
+  ownerFile?: Protocol.SpecFile;
   target: Protocol.ProjectPath;
   items: Item[];
   artifact: ArtifactText;
+  testedArtifact?: ArtifactText;
   content: string;
   bytes: number;
   sha256: Protocol.Sha256;
@@ -542,10 +548,11 @@ function artifactCandidates(
     chunks: readonly Specs.Chunk[],
   ): void => {
     for (const binding of bindings) {
-      const owner = chunks.find((chunk) =>
-        chunk.id === binding.owner &&
-        chunk.file === binding.tdd &&
-        chunk.layer === "tdd");
+      const owner = chunks.find((chunk) => chunk.id === binding.owner &&
+        (binding.tdd === undefined
+          ? (chunk.layer === "tdd" && chunk.role === "root") ||
+            ((chunk.layer === "fsd" || chunk.layer === "tdd") && chunk.role === "test")
+          : chunk.file === binding.tdd && chunk.layer === "tdd"));
       if (owner !== undefined) out.push({ binding, owner });
     }
   };
@@ -607,7 +614,7 @@ function projectBindings(
       coverage.childTests.some((id) => selected.ids.has(id)) ||
       coverage.unitTargets.some((id) => selected.ids.has(id)) ||
       coverage.testTdds.some((file) => selected.files.has(file)) ||
-      coverage.requiredRuns.some((run) => selected.files.has(run.testTdd)))
+      coverage.requiredRuns.some((run) => run.testTdd !== undefined && selected.files.has(run.testTdd)))
     .filter((coverage) => {
       if (testKeys.has(coverage.test)) return false;
       testKeys.add(coverage.test);
@@ -932,7 +939,20 @@ function resolveDiscussionTestArtifact(
   scope: Scope,
   snapshot: Specs.Snapshot,
 ): Protocol.Result<Specs.ArtifactResolution> {
-  if (scope.kind !== "tdd" || scope.originId !== undefined) {
+  if (scope.kind === "prd" || scope.originId !== undefined) {
+    return failure("USAGE_ERROR", "testArtifact requires a current FSD or TDD discussion");
+  }
+  if (snapshot.graphSchema === "ait-specgraph/2") {
+    const layer = scope.kind === "tdd" ? "tdd" : "fsd";
+    const tests = snapshot.chunks.filter((chunk) =>
+      chunk.file === scope.file && chunk.layer === layer && chunk.role === "test");
+    if (tests.length !== 1) {
+      return failure(tests.length === 0 ? "SOURCE_MISSING" : "TARGET_NOT_UNIQUE",
+        `Discussion requires one TEST for ${scope.file}`);
+    }
+    return resolveArtifact({ snapshot, owner: tests[0]!.id });
+  }
+  if (scope.kind !== "tdd") {
     return failure("USAGE_ERROR", "testArtifact requires an ordinary current test TDD discussion");
   }
   const targetIds = new Set(snapshot.chunks.filter((chunk) =>
@@ -980,7 +1000,11 @@ function prepareDiscussion(
     profile: input.scope.kind === "prd" ? "prd-discussion" : "design-discussion",
     target: input.scope.file,
     scope: input.scope,
+    ...(input.current.graphSchema === "ait-specgraph/2" && input.navigation !== undefined
+      ? { navigation: input.navigation }
+      : {}),
     ...(input.includeChunks === undefined ? {} : { includeChunks: input.includeChunks }),
+    ...(input.prdChanges === undefined ? {} : { prdChanges: input.prdChanges }),
   };
   const discussionTargets = input.discussionTargets;
   let sources: Protocol.Result<SourcesBundle>;
@@ -1148,17 +1172,32 @@ function validateArtifactText(
 
 interface GenerationContextInput {
   snapshot: Specs.Snapshot;
-  tdd: Protocol.SpecFile;
+  tdd?: Protocol.SpecFile;
+  owner?: Protocol.ChunkId;
+  prdChanges?: SourcesRequest["prdChanges"];
   artifact: ArtifactText;
+  testedArtifact?: ArtifactText;
   artifactAction?: "write" | "delete";
   before?: Specs.Snapshot;
   selectedSources?: SourcesBundle;
 }
 
+type GenerationTarget = Pick<GenerationContext, "target" | "tdd" | "owner" | "ownerFile" | "testedArtifact">;
+
 function selectGenerationSources(input: GenerationContextInput): Protocol.Result<{
   sources: SourcesBundle;
-  target: Protocol.ProjectPath;
+  target: GenerationTarget;
 }> {
+  if (input === null || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).some((field) => ![
+        "snapshot", "tdd", "owner", "prdChanges", "artifact", "testedArtifact",
+        "artifactAction", "before", "selectedSources",
+      ].includes(field))) {
+    return failure("USAGE_ERROR", "Generation requires a complete context input with declared fields");
+  }
+  if ((input.tdd === undefined) === (input.owner === undefined)) {
+    return failure("USAGE_ERROR", "Exactly one of tdd or owner is required");
+  }
   const action = input.artifactAction === undefined ? "write" : input.artifactAction;
   if (action !== "write" && action !== "delete") {
     return failure("USAGE_ERROR", "artifactAction must be write or delete");
@@ -1166,11 +1205,19 @@ function selectGenerationSources(input: GenerationContextInput): Protocol.Result
   if (action === "delete" && input.before === undefined) {
     return failure("SOURCE_MISSING", "Deleting an artifact requires its before snapshot");
   }
+  const bindingSnapshot = action === "delete" ? input.before! : input.snapshot;
+  const ownerBinding = input.owner === undefined
+    ? undefined
+    : resolveArtifact({ snapshot: bindingSnapshot, owner: input.owner });
+  if (ownerBinding !== undefined && !ownerBinding.ok) return ownerBinding;
+  const specFile = ownerBinding?.data.ownerFile ?? input.tdd!;
   const sourceInput = {
     current: input.snapshot,
     ...(input.before === undefined ? {} : { before: input.before }),
-    target: input.tdd,
+    target: specFile,
     artifactAction: action,
+    ...(input.owner === undefined ? {} : { owner: input.owner }),
+    ...(input.prdChanges === undefined ? {} : { prdChanges: input.prdChanges }),
   } as const;
   let sources = input.selectedSources;
   if (sources === undefined) {
@@ -1193,29 +1240,64 @@ function selectGenerationSources(input: GenerationContextInput): Protocol.Result
     && !sameVersionRef(input.before.version, input.snapshot.version)) {
     return failure("STALE_INPUT", "before and current snapshots belong to different VersionRefs");
   }
-  const bindingSnapshot = action === "delete" ? input.before! : input.snapshot;
-  const artifact = resolveArtifact({ snapshot: bindingSnapshot, tdd: input.tdd });
-  if (!artifact.ok) return artifact;
-  const validArtifact = validateArtifactText(input.artifact, artifact.data.target, input.snapshot.project);
+  const binding = ownerBinding ?? resolveArtifact({ snapshot: bindingSnapshot, tdd: specFile });
+  if (!binding.ok) return binding;
+  const { target, tdd } = binding.data;
+  const validArtifact = validateArtifactText(input.artifact, target, input.snapshot.project);
   if (!validArtifact.ok) return validArtifact;
   if (action === "delete" && input.artifact.state === "absent") {
-    return failure("SOURCE_MISSING", `Artifact target ${artifact.data.target} is already absent`);
+    return failure("SOURCE_MISSING", `Artifact target ${target} is already absent`);
   }
-  return success({ sources, target: artifact.data.target });
+
+  const testedArtifact = input.testedArtifact;
+  if (action === "write" && ownerBinding?.data.ownerKind === "tdd-test") {
+    const owner = ownerBinding.data.owner;
+    if (testedArtifact === undefined) {
+      return failure("SOURCE_MISSING", `TEST ${owner} requires the current tested artifact`);
+    }
+    const root = bindingSnapshot.chunks.find((chunk) => chunk.id === owner)?.containingChunk;
+    if (root === undefined || root === null) {
+      return failure("SOURCE_MISSING", `TEST ${owner} has no containing TDD root`);
+    }
+    const tested = resolveArtifact({ snapshot: bindingSnapshot, owner: root });
+    if (!tested.ok) return tested;
+    if (tested.data.ownerKind !== "tdd-root" || tested.data.ownerFile !== specFile) {
+      return failure("SPEC_INVALID", `TEST ${owner} must belong to the root of ${specFile}`);
+    }
+    const validTested = validateArtifactText(testedArtifact, tested.data.target, input.snapshot.project);
+    if (!validTested.ok) return validTested;
+  } else if (testedArtifact !== undefined) {
+    return failure("USAGE_ERROR", "testedArtifact is only valid when writing a TDD TEST artifact");
+  }
+
+  return success({ sources, target: {
+    target,
+    ...(tdd === undefined ? {} : { tdd }),
+    ...(ownerBinding === undefined ? {} : { owner: ownerBinding.data.owner, ownerFile: specFile }),
+    ...(testedArtifact === undefined ? {} : { testedArtifact }),
+  } });
 }
 
-/** Preserve the target observation and raw text in both generation carriers. */
-function* artifactContentParts(artifact: ArtifactText): Iterable<string> {
-  const metadata = {
-    target_file: artifact.target,
-    state: artifact.state,
-    sha256: artifact.state === "loaded" ? artifact.sha256 : null,
-    bytes: artifact.state === "loaded" ? Buffer.byteLength(artifact.content, "utf8") : 0,
-  };
-  yield `\n\n## Current target artifact\n\n${JSON.stringify(metadata, null, 2)}\n`;
-  if (artifact.state === "loaded") {
-    yield "\n### Exact current target content\n\n";
-    yield artifact.content;
+/** Preserve the separate artifact observations and raw text in both carriers. */
+function* artifactContentParts(artifact: ArtifactText, testedArtifact?: ArtifactText): Iterable<string> {
+  const observations = [
+    ...(testedArtifact === undefined ? [] : [
+      { artifact: testedArtifact, kind: "tested", pathField: "tested_file" },
+    ]),
+    { artifact, kind: "target", pathField: "target_file" },
+  ];
+  for (const { artifact: observation, kind, pathField } of observations) {
+    const metadata = {
+      [pathField]: observation.target,
+      state: observation.state,
+      sha256: observation.state === "loaded" ? observation.sha256 : null,
+      bytes: observation.state === "loaded" ? Buffer.byteLength(observation.content, "utf8") : 0,
+    };
+    yield `\n\n## Current ${kind} artifact\n\n${JSON.stringify(metadata, null, 2)}\n`;
+    if (observation.state === "loaded") {
+      yield `\n### Exact current ${kind} content\n\n`;
+      yield observation.content;
+    }
   }
 }
 
@@ -1237,12 +1319,11 @@ export function buildGenerationContext(input: GenerationContextInput): Protocol.
       "Materialized source content, UTF-8 byte count, and SHA-256 do not describe one value",
     );
   }
-  const content = [materialized.data.content, ...artifactContentParts(input.artifact)].join("");
+  const content = [materialized.data.content, ...artifactContentParts(input.artifact, target.testedArtifact)].join("");
   return success({
     version: input.snapshot.version,
     revision: input.snapshot.revision,
-    tdd: input.tdd,
-    target,
+    ...target,
     items: contextItems(sources, input.snapshot),
     artifact: input.artifact,
     content,
@@ -1303,14 +1384,13 @@ export function buildGenerationContentReferences(input: GenerationContextInput):
     }
   };
   append(sourceContentParts(sources));
-  append(artifactContentParts(input.artifact));
+  append(artifactContentParts(input.artifact, target.testedArtifact));
   const content: GenerationContentReferences = { mode: "generation-content-references", texts, content_refs: contentRefs };
   const encoded = encodeGenerationContentReferences(content);
   return success({
     version: input.snapshot.version,
     revision: input.snapshot.revision,
-    tdd: input.tdd,
-    target,
+    ...target,
     items: contextItems(sources, input.snapshot),
     artifact: input.artifact,
     content,

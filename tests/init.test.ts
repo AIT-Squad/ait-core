@@ -28,6 +28,7 @@ import { loadYaml } from "../src/foundation/yaml.js";
 import {
   BaselineIndexSchema,
   SpecGraphSchema,
+  encodeIndexedGraph,
   type Specs,
 } from "../src/doc-model/schemas.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
@@ -869,6 +870,23 @@ function initData<T>(result: Protocol.Result<T>, label: string): T {
   if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
   return result.data;
 }
+const EMPTY_GRAPH_ROWS = {
+  nodes: [],
+  edges: [],
+  artifacts: [],
+  testCoverage: [],
+  interfaceExports: [],
+  dependencyUses: [],
+};
+
+/** Use the canonical /1 graph as historical input in an initialized project. */
+function installHistoricalGraph(project: Protocol.ProjectContext): string {
+  const graphPath = path.join(project.metaRoot, "specgraph.yaml");
+  const graph = initData(encodeIndexedGraph(EMPTY_GRAPH_ROWS), "encode the historical /1 graph");
+  fs.writeFileSync(graphPath, graph);
+  return graphPath;
+}
+
 async function withNativeInit<T>(work: (input: { base: string; cwd: string; home: string; project: Protocol.ProjectContext;
   entrypoint: { nodePath: string; binPath: string } }) => Promise<T>): Promise<T> {
   if (initTimedOut || nativeInitInProgress)
@@ -960,8 +978,9 @@ describe("unit_init_manager", () => {
       const first = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "new baseline initialization");
       expect(first).toMatchObject({ context: project, projectModel: "spec-evolution/1", specificationState: "empty" });
       const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty baseline");
-      expect(baseline.chunks).toEqual([]); expect(baseline.edges).toEqual([]); expect(baseline.artifacts).toEqual([]);
-      expect([...hashTree(project.docsRoot).keys()].some((file) => /\[(?:PRD|FSD)\]-/.test(file))).toBe(false);
+      expect(loadYaml(path.join(project.metaRoot, "specgraph.yaml"))).toEqual({ schema: "ait-specgraph/2", ...EMPTY_GRAPH_ROWS });
+      expect(baseline).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [] });
+      expect(hashTree(project.docsRoot).size).toBe(0);
       expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false); expect(fs.existsSync(path.join(cwd, ".gitignore"))).toBe(false);
       const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim(), before = snapshotTree(cwd);
       expect(path.resolve(gitAt(docs, ["rev-parse", "--show-toplevel"]).trim())).toBe(path.resolve(docs));
@@ -1049,9 +1068,15 @@ describe("unit_init_manager", () => {
     });
   });
 
-  it("preserves a valid existing Node wrapper until an explicit refresh replaces only that file", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, entrypoint }) => {
-      initData(await initializeProject({ cwd, entrypoint }), "initialize before explicit wrapper replacement");
+  it("preserves a valid Node wrapper and historical /1 graph until an explicit refresh replaces only the wrapper", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before loading the historical graph");
+      const graphPath = installHistoricalGraph(project);
+      const initialGraph = fs.readFileSync(graphPath);
+      const baselineRef = { kind: "baseline" } as const;
+      const baseline = initData(await readSpecSnapshot({ project, version: baselineRef }), "read historical /1 baseline");
+      expect(baseline).toMatchObject({ profile: "spec-evolution/1", chunks: [], edges: [] });
+      expect(baseline).not.toHaveProperty("graphSchema");
       const alternateBin = path.join(cwd, "另一个 包入口.js");
       fs.copyFileSync(entrypoint.binPath, alternateBin);
       const alternateEntrypoint = { nodePath: entrypoint.nodePath, binPath: alternateBin };
@@ -1063,9 +1088,12 @@ describe("unit_init_manager", () => {
       expect(repeated.skipped).toContain(CURRENT_REL);
       expect(fs.readFileSync(wrapper)).toEqual(alternateBytes);
       expect(snapshotTree(cwd)).toEqual(before);
-      expect(initData(await inspectProject({ cwd }), "inspect stored Node target").ready).toBe(true);
+      expect(initData(await inspectProject({ cwd }), "inspect stored Node target")).toMatchObject({
+        ready: true, projectModel: "spec-evolution/1", specificationState: "empty",
+      });
       expect(initData(await inspectProject({ cwd, entrypoint }), "inspect requested Node target")).toMatchObject({ ready: false,
         issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      expect(snapshotTree(cwd)).toEqual(before);
 
       const unchanged = hashTree(cwd); unchanged.delete(CURRENT_REL);
       const refreshed = initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Node wrapper refresh");
@@ -1074,6 +1102,9 @@ describe("unit_init_manager", () => {
       const after = hashTree(cwd); after.delete(CURRENT_REL);
       expect(after).toEqual(unchanged);
       expect(initData(await inspectProject({ cwd, entrypoint }), "refreshed local entrypoint").ready).toBe(true);
+      expect(fs.readFileSync(graphPath)).toEqual(initialGraph);
+      expect(loadYaml(graphPath)).toEqual({ schema: "ait-specgraph/1", ...EMPTY_GRAPH_ROWS });
+      expect(initData(await readSpecSnapshot({ project, version: baselineRef }), "read /1 baseline after check and refresh")).toEqual(baseline);
     });
   });
 
@@ -1201,7 +1232,18 @@ describe("module_init_init_tests", () => {
       initData(await initializeProject({ cwd, name: "workflow_demo", entrypoint }), "actual init for independent module scenario");
       const checked = runWrapper(cwd, ["init", "--check"], "project.init");
       expect(checked).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
-      expect(initData(await openVersion({ project, version: "v1.0" }), "actual version creation").phase).toBe("empty");
+      const graphPath = path.join(project.metaRoot, "specgraph.yaml");
+      const baselineGraph = fs.readFileSync(graphPath);
+      const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read actual /2 baseline before opening");
+      expect(baseline).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], edges: [], documents: [] });
+      const version = "v1.0";
+      expect(initData(await openVersion({ project, version }), "actual version creation")).toMatchObject({ version, phase: "empty", basedOn: null });
+      const working = initData(await readSpecSnapshot({ project, version: { kind: "version", id: version } }), "read actual /2 working graph");
+      expect(working).toMatchObject({
+        version: { kind: "version", id: version }, graphSchema: "ait-specgraph/2",
+        chunks: [], edges: [], documents: [], artifacts: [], testCoverage: [],
+      });
+      expect(fs.readFileSync(graphPath)).toEqual(baselineGraph);
       const before = hashTree(cwd), head = gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim();
       const context = initData(await reviewLayer({ project, layer: "prd", request: "完整讨论新产品需求，不能用初始化样板替代规格。",
         scope: { kind: "prd", file: "prd/[PRD]-workflow_demo.md" } }), "real full PRD discussion");
@@ -1400,7 +1442,7 @@ function initializedModuleReview(context: Extract<ReturnType<typeof buildInterfa
 }
 
 describe("module_init_init_tests", () => {
-  it("independently closes complete current-profile PRD and recursive FSD to file TDD confirmation after actual initialization", { timeout: 600_000 }, async () => {
+  it("independently closes complete /1 PRD and recursive FSD to file TDD confirmation after actual initialization", { timeout: 600_000 }, async () => {
     await withNativeInit(async ({ cwd, project, home, entrypoint }) => {
       const version = "v1.0", request = "从合法空项目完整讨论产品，递归拆分可复用模块，并逐文件设计实现与各级TEST；初始化不能伪造规格。";
       const prd = "[PRD]-native_init", root = "[FSD]-native_init", leaf = "[FSD]-native_init-engine";
@@ -1478,11 +1520,16 @@ describe("module_init_init_tests", () => {
         expect((await current()).continuation?.origins ?? []).toEqual([]);
       }
       initData(await initializeProject({ cwd, name: "native_init", entrypoint }), "independent actual native initialization");
+      // This scenario retains the historical separate test TDDs and their /1 edges.
+      const graphPath = installHistoricalGraph(project);
+      expect(loadYaml(graphPath)).toMatchObject({ schema: "ait-specgraph/1" });
       expect(os.homedir()).toBe(home); expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
-      const empty = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty initialized baseline");
+      const empty = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty historical baseline");
+      expect(empty).not.toHaveProperty("graphSchema");
       expect(empty.chunks).toEqual([]); expect(empty.edges).toEqual([]); expect(hashTree(project.docsRoot).size).toBe(0);
       expect(runWrapper(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
       expect(initData(await openVersion({ project, version }), "actual initialized version open").phase).toBe("empty");
+      expect(await current()).not.toHaveProperty("graphSchema");
       const prdScope = { kind: "prd", file: files[prd]! } as const;
       const requirement = prd + ":start";
       const initialRequirement = "**用户故事:** 作为开发者，我希望空项目能持续形成完整模块和文件设计，以便后续生成不丢失需求身份。\n#### 验收标准\n1. WHEN 初始化并完成逐层讨论 THEN 系统 SHALL 保留唯一文件属主、PRD追溯链及独立TEST。";
@@ -1539,7 +1586,9 @@ describe("module_init_init_tests", () => {
       await birth(implementation, leaf + ":identity", leafTests, "unit_native_init_identity", moduleCoverage(leaf, leafTests, [implementation + ":TEST"]));
       await reviewPending("tdd", [leafTests]);
       expect(initData(await confirmLayer({ project, layer: "tdd" }), "actual initialized complete file-TDD confirmation").phase).toBe("tdd-confirm");
-      const final = await current(); expect(final.chunks).toHaveLength(14); expect(final.artifacts).toHaveLength(3); expect(final.testCoverage).toHaveLength(5);
+      const final = await current();
+      expect(final).not.toHaveProperty("graphSchema");
+      expect(final.chunks).toHaveLength(14); expect(final.artifacts).toHaveLength(3); expect(final.testCoverage).toHaveLength(5);
       expect(initData(await readPendingLayerImpacts({ project, version }), "actual fully confirmed initialized pending")).toEqual([]);
       expect(final.continuation?.origins ?? []).toEqual([]);
       expect(final.edges.filter((edge) => edge.rel === "derives").every((edge) => final.chunks.find((entry) => entry.id === edge.dst)?.file === files[root])).toBe(true);

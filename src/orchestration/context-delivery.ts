@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { DeliveryPointer, MemoryDelivery } from "../api/types.js";
-import type { Bundle as GenerationSources } from "../context/sources.js";
+import type { Bundle as GenerationSources, ResolveInput as SourceRequest } from "../context/sources.js";
 import { reportProgress, type ProgressStage } from "../foundation/progress.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import type * as Foundation from "../foundation/types.js";
@@ -22,10 +22,12 @@ import {
 } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
 import { SpecsSnapshotSchema, type Specs } from "../doc-model/schemas.js";
+import { resolveArtifact } from "../specgraph/model.js";
 import { readSpecSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import { readVersionHeader } from "../versioning/version-manager.js";
 import {
+  inspectArtifact,
   issueGenerationToken,
   planDeliveryRegistration,
   revalidateDeliveryRegistration,
@@ -154,14 +156,17 @@ interface DeliveryPlanOptions {
 interface NewPlanInput extends DeliveryPlanOptions {
   context: GenerationContext;
   snapshot: Specs.Snapshot;
+  prdChanges?: SourceRequest["prdChanges"];
 }
 
 interface ArtifactDeliveryPlanInput extends DeliveryPlanOptions {
   snapshot: Specs.Snapshot;
-  tdd: Protocol.SpecFile;
+  tdd?: Protocol.SpecFile;
+  owner?: Protocol.ChunkId;
   artifact: ArtifactText;
   before?: Specs.Snapshot;
   selectedSources?: GenerationSources;
+  prdChanges?: SourceRequest["prdChanges"];
 }
 
 interface NewPrepareInput {
@@ -259,16 +264,21 @@ function checkedContext(input: {
   snapshot: Specs.Snapshot;
   artifactAction: "write" | "delete";
   contentMode?: "inline" | "references" | undefined;
+  prdChanges?: SourceRequest["prdChanges"];
 }): Protocol.Result<GenerationContext> {
   const context = plainRecord(input.context);
   const required = [
-    "version", "revision", "tdd", "target", "items", "artifact",
-    "content", "bytes", "sha256", "complete",
+    "version", "revision", "target", "items", "artifact", "content", "bytes", "sha256", "complete",
   ];
-  if (context === null || !exactKeys(context, required, ["retirementSource"]) ||
+  if (context === null || !exactKeys(context, required,
+      ["tdd", "owner", "ownerFile", "testedArtifact", "retirementSource"]) ||
       !versionRef(context.version) ||
       typeof context.revision !== "string" ||
-      typeof context.tdd !== "string" || context.tdd.length === 0 ||
+      (context.tdd !== undefined && (typeof context.tdd !== "string" || context.tdd.length === 0)) ||
+      (context.owner === undefined
+        ? context.tdd === undefined || context.ownerFile !== undefined
+        : typeof context.owner !== "string" || context.owner.length === 0 ||
+          typeof context.ownerFile !== "string" || context.ownerFile.length === 0) ||
       typeof context.target !== "string" || context.target.length === 0 ||
       !Array.isArray(context.items) || typeof context.content !== "string" ||
       !Number.isSafeInteger(context.bytes) || (context.bytes as number) < 0 ||
@@ -304,31 +314,67 @@ function checkedContext(input: {
       issues: [issue],
     });
   }
-  const before = input.artifactAction === "delete"
-    ? resolveRetiringBeforeSnapshot({
-        snapshot: input.snapshot,
-        tdd: input.context.tdd,
-        target: input.context.target,
-      })
-    : undefined;
-  if (before !== undefined && !before.ok) return before;
+  const { tdd, owner, ownerFile, target, testedArtifact } = input.context;
+  const specFile = ownerFile ?? tdd;
+  const before = retirementBefore(input.snapshot, input.artifactAction, specFile, target);
+  if (!before.ok) return before;
   const source = {
     snapshot: input.snapshot,
-    tdd: input.context.tdd,
+    ...(owner === undefined ? { tdd: tdd! } : { owner }),
     artifact: input.context.artifact,
     artifactAction: input.artifactAction,
-    ...(before === undefined ? {} : { before: before.data }),
+    ...(before.data === undefined ? {} : { before: before.data }),
+    ...(testedArtifact === undefined ? {} : { testedArtifact }),
+    ...(input.prdChanges === undefined ? {} : { prdChanges: input.prdChanges }),
   };
   const built = buildGenerationContext(source);
   if (!built.ok) return built;
   if (canonical(built.data) !== canonical(input.context)) {
     return failure("STALE_INPUT", "GenerationContext differs from its complete current sources or target", {
-      file: input.context.tdd,
+      ...(specFile === undefined ? {} : { file: specFile }),
     });
   }
   if (input.contentMode !== "references") return built;
   const referenced = buildGenerationContentReferences(source);
   return referenced.ok ? success(referenceRegistrationContext(referenced.data)) : referenced;
+}
+
+function retirementBefore(
+  snapshot: Specs.Snapshot,
+  action: "write" | "delete",
+  tdd: Protocol.SpecFile | undefined,
+  target: Protocol.ProjectPath,
+  before?: Specs.Snapshot,
+): Protocol.Result<Specs.Snapshot | undefined> {
+  if (action !== "delete" || before !== undefined) return success(before);
+  if (tdd === undefined || !tdd.startsWith("tdd/")) {
+    return failure("SOURCE_MISSING", "Artifact deletion requires its approved historical source", { file: target });
+  }
+  return resolveRetiringBeforeSnapshot({ snapshot, tdd, target });
+}
+
+async function readTestedArtifact(
+  snapshot: Specs.Snapshot,
+  owner: Protocol.ChunkId | undefined,
+  target: Protocol.ProjectPath,
+): Protocol.AsyncResult<ArtifactText | undefined> {
+  if (snapshot.graphSchema !== "ait-specgraph/2" || owner === undefined) return success(undefined);
+  const selected = resolveArtifact({ snapshot, owner });
+  if (!selected.ok) return selected;
+  if (selected.data.target !== target) {
+    return failure("STALE_INPUT", "Target file differs from the selected artifact owner", { file: target });
+  }
+  if (selected.data.ownerKind !== "tdd-test") return success(undefined);
+  const root = snapshot.chunks.find((chunk) => chunk.id === owner)?.containingChunk;
+  if (root === undefined || root === null) {
+    return failure("SOURCE_MISSING", "The selected TEST has no containing TDD root", { file: selected.data.ownerFile });
+  }
+  const tested = resolveArtifact({ snapshot, owner: root });
+  if (!tested.ok) return tested;
+  const observation = await inspectArtifact({ project: snapshot.project, target: tested.data.target });
+  if (!observation.ok || observation.data.state !== "loaded") return observation;
+  const { content, sha256, state, target: testedTarget } = observation.data;
+  return success({ content, sha256, state, target: testedTarget });
 }
 
 function referenceRegistrationContext(context: ReferencedGenerationContext): GenerationContext {
@@ -408,9 +454,12 @@ async function planPreparedContext(context: GenerationContext, snapshot: Specs.S
 export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
-    if (object === null || !exactKeys(object, ["snapshot", "tdd", "artifact"],
-      ["output", "artifactAction", "contentMode", "before", "selectedSources"]) || !validDeliveryOptions(object) ||
-      typeof object.tdd !== "string" || object.tdd.length === 0 || plainRecord(object.artifact) === null) {
+    if (object === null || !exactKeys(object, ["snapshot", "artifact"],
+      ["tdd", "owner", "output", "artifactAction", "contentMode", "before", "selectedSources", "prdChanges"]) ||
+      !validDeliveryOptions(object) || plainRecord(object.artifact) === null ||
+      (object.owner === undefined
+        ? typeof object.tdd !== "string" || object.tdd.length === 0
+        : object.tdd !== undefined || typeof object.owner !== "string" || object.owner.length === 0)) {
       return failure("USAGE_ERROR", "planDeliveryFromArtifact input is invalid", { field: "input" });
     }
     const snapshot = SpecsSnapshotSchema.safeParse(input.snapshot);
@@ -418,13 +467,23 @@ export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput)
       return failure("USAGE_ERROR", "snapshot must be a complete specification snapshot", { field: "input.snapshot" });
     }
     const artifactAction = input.artifactAction ?? "write";
-    const before = artifactAction === "delete" && input.before === undefined
-      ? resolveRetiringBeforeSnapshot({ snapshot: snapshot.data, tdd: input.tdd, target: input.artifact.target })
-      : success(input.before);
+    const { artifact, tdd, owner, prdChanges, selectedSources } = input;
+    const before = retirementBefore(snapshot.data, artifactAction, tdd, artifact.target, input.before);
     if (!before.ok) return before;
-    const source = { snapshot: snapshot.data, tdd: input.tdd, artifact: input.artifact, artifactAction,
+    const tested = artifactAction === "write"
+      ? await readTestedArtifact(snapshot.data, owner, artifact.target)
+      : success(undefined);
+    if (!tested.ok) return tested;
+    const source = {
+      snapshot: snapshot.data,
+      ...(owner === undefined ? { tdd: tdd! } : { owner }),
+      artifact,
+      artifactAction,
       ...(before.data === undefined ? {} : { before: before.data }),
-      ...(input.selectedSources === undefined ? {} : { selectedSources: input.selectedSources }) };
+      ...(tested.data === undefined ? {} : { testedArtifact: tested.data }),
+      ...(prdChanges === undefined ? {} : { prdChanges }),
+      ...(selectedSources === undefined ? {} : { selectedSources }),
+    };
     if (input.contentMode !== "references") {
       const context = buildGenerationContext(source);
       return context.ok ? await planPreparedContext(context.data, snapshot.data, input) : context;
@@ -442,7 +501,7 @@ export function planDelivery(input: NewPlanInput): Protocol.AsyncResult<Prepared
 export async function planDelivery(input: NewPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
-    if (object === null || !exactKeys(object, ["context", "snapshot"], ["output", "artifactAction", "contentMode"]) ||
+    if (object === null || !exactKeys(object, ["context", "snapshot"], ["output", "artifactAction", "contentMode", "prdChanges"]) ||
         !validDeliveryOptions(object)) {
       return failure("USAGE_ERROR", "planDelivery input is invalid", { field: "input" });
     }
@@ -453,7 +512,8 @@ export async function planDelivery(input: NewPlanInput): Protocol.AsyncResult<Pr
       });
     }
     const artifactAction = input.artifactAction ?? "write";
-    const context = checkedContext({ context: input.context, snapshot: snapshot.data, artifactAction, contentMode: input.contentMode });
+    const context = checkedContext({ context: input.context, snapshot: snapshot.data, artifactAction,
+      contentMode: input.contentMode, prdChanges: input.prdChanges });
     if (!context.ok) return context;
     return await planPreparedContext(context.data, snapshot.data, input);
   } catch (error) {
@@ -491,7 +551,7 @@ function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
     if (preparedFingerprint(ordinary) !== prepared.fingerprint) {
       return failure("SOURCE_INVALID", "PreparedDelivery content fingerprint is invalid");
     }
-    const record = registration.record;
+    const record: Delivery["record"] & Pick<GenerationContext, "owner" | "ownerFile"> = registration.record;
     const context = prepared.context;
     if (!/^gdl_[0-9a-f]{32}$/.test(record.id) ||
         pathIdentity(path.resolve(registration.writes.scope.root)) !== pathIdentity(path.resolve(registration.project.cwd)) ||
@@ -499,6 +559,7 @@ function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
         !sameVersion(record.version, context.version) ||
         registration.sourceRevision !== context.revision ||
         record.sourceRevision !== context.revision || record.tdd !== context.tdd ||
+        record.owner !== context.owner || record.ownerFile !== context.ownerFile ||
         record.target !== context.target || record.contextSha256 !== context.sha256 ||
         registration.context.bytes !== context.bytes ||
         registration.context.sha256 !== context.sha256 ||
@@ -671,7 +732,7 @@ function legacyDeliveryPreflight<T>(work: () => T): T {
 function legacyPrepareDelivery(
   root: ProjectRoot,
   opts: DeliveryOptions,
-): MemoryDelivery | DeliveryPointer {
+): (MemoryDelivery | DeliveryPointer) & { tdd_root: string } {
   // 版本与来源门禁先于任何交付目录、文件或令牌写入。
   const { bundle, content, bytes, metadata } = deliveryStage("assemble", () => legacyDeliveryPreflight(() => {
     const bundle = codegenPrepare(root, opts.version ?? null, opts.tddRoot);
@@ -750,15 +811,15 @@ export function prepareDelivery(input: NewPrepareInput): Protocol.AsyncResult<Co
 export function prepareDelivery(
   root: ProjectRoot,
   opts: DeliveryOptions & { output: "file" },
-): DeliveryPointer;
+): DeliveryPointer & { tdd_root: string };
 export function prepareDelivery(
   root: ProjectRoot,
   opts: DeliveryOptions & { output?: "memory" },
-): MemoryDelivery;
+): MemoryDelivery & { tdd_root: string };
 export function prepareDelivery(
   root: ProjectRoot,
   opts: DeliveryOptions,
-): MemoryDelivery | DeliveryPointer;
+): (MemoryDelivery | DeliveryPointer) & { tdd_root: string };
 export function prepareDelivery(
   rootOrInput: ProjectRoot | NewPrepareInput,
   opts?: DeliveryOptions,

@@ -393,6 +393,160 @@ const historicalEvidence: T.TestEvidence = {
 };
 const evidenceWithoutLog: T.TestEvidence = { ...historicalEvidence, log_ref: null };
 
+const tddRootId = '[TDD]-consumer';
+const fsdTestId = '[FSD]-consumer:TEST';
+const tddTestId = '[TDD]-consumer:TEST';
+
+async function readKnownRootDeliveries(version: string, output: 'memory' | 'file', action: 'write' | 'delete'): Promise<void> {
+  const prepare = {
+    write: {
+      memory: () => api.delivery.prepare({ version, tddRootId }),
+      file: () => api.delivery.prepare({ version, tddRootId, output: 'file' }),
+    },
+    delete: {
+      memory: () => api.delivery.prepare({ version, tddRootId, artifactAction: 'delete', output: 'memory' }),
+      file: () => api.delivery.prepare({ version, tddRootId, artifactAction: 'delete', output: 'file' }),
+    },
+  } satisfies {
+    write: { memory: () => T.R<T.TddRootDelivery<T.MemoryDelivery>>; file: () => T.R<T.TddRootDelivery<T.DeliveryPointer>> };
+    delete: { memory: () => T.R<T.TddRootDelivery<T.DeletionMemory>>; file: () => T.R<T.TddRootDelivery<T.DeletionPointer>> };
+  };
+  if (action === 'write') {
+    const delivery = await prepare.write[output]();
+    if (!delivery.ok) return;
+    const root: string = delivery.data.tdd_root;
+    const receipt = await api.generation.registerReceipt({ generationToken: delivery.data.generation_token });
+    if (receipt.ok) {
+      const written: [string, string] = [receipt.data.tdd_root, receipt.data.artifact_sha256];
+      void written;
+    }
+    const generationToken: string = delivery.data.generation_token;
+    const generic = await api.generation.registerReceipt({ generationToken });
+    if (generic.ok) {
+      // @ts-expect-error a plain string token does not imply a TDD root receipt
+      const genericRoot: string = generic.data.tdd_root;
+      readArtifactOwner(generic.data);
+      void genericRoot;
+    }
+    void root;
+    return;
+  }
+
+  const delivery = await prepare.delete[output]();
+  if (!delivery.ok) return;
+  const preparedDeletion: [string, 'delete', string] = [
+    delivery.data.tdd_root, delivery.data.artifact_action, delivery.data.before_artifact_sha256,
+  ];
+  const receipt = await api.generation.registerReceipt({ generationToken: delivery.data.generation_token, artifactAction: 'delete' });
+  if (receipt.ok) {
+    const deleted: [string, 'absent'] = [receipt.data.tdd_root, receipt.data.artifact_state];
+    void deleted;
+  }
+  const generationToken: string = delivery.data.generation_token;
+  const generic = await api.generation.registerReceipt({ generationToken, artifactAction: 'delete' });
+  if (generic.ok) {
+    // @ts-expect-error a plain string token does not imply a TDD root deletion receipt
+    const genericRoot: string = generic.data.tdd_root;
+    readArtifactOwner(generic.data);
+    void genericRoot;
+  }
+  void preparedDeletion;
+}
+
+function readArtifactOwner(owner: T.ArtifactOwnerIdentity): string {
+  if (owner.owner_kind === undefined) {
+    const legacyRoot: string = owner.tdd_root;
+    return legacyRoot;
+  }
+  const owned: [string, string] = [owner.owner_chunk_id, owner.owner_file];
+  if (owner.owner_kind === 'tdd-root') {
+    const root: string = owner.tdd_root;
+    return root;
+  }
+  const kind: 'fsd-test' | 'tdd-test' = owner.owner_kind;
+  const root: undefined = owner.tdd_root;
+  void kind; void root;
+  return owned[0];
+}
+
+async function readGenericDeliveriesAndFindings(version: string): Promise<void> {
+  for (const ownerChunkId of [tddRootId, fsdTestId, tddTestId]) {
+    const memory = await api.delivery.prepare({ version, ownerChunkId });
+    if (memory.ok) {
+      // @ts-expect-error a generic owner selector may return a TEST delivery
+      const root: string = memory.data.tdd_root;
+      const content: string = memory.data.content;
+      readArtifactOwner(memory.data);
+      const decodedToken: unknown = JSON.parse(JSON.stringify(memory.data.generation_token));
+      if (typeof decodedToken === 'string') {
+        const receipt = await api.generation.registerReceipt({ generationToken: decodedToken });
+        if (receipt.ok) readArtifactOwner(receipt.data);
+      }
+      void root; void content;
+    }
+    const file = await api.delivery.prepare({ version, ownerChunkId, output: 'file' });
+    if (file.ok) {
+      // @ts-expect-error file output preserves the generic owner identity
+      const root: string = file.data.tdd_root;
+      const bundlePath: string = file.data.bundle_path;
+      readArtifactOwner(file.data);
+      void root; void bundlePath;
+    }
+    const filtered = await api.generation.status({ version, ownerChunkId });
+    if (filtered.ok) {
+      for (const item of filtered.data.items) {
+        // @ts-expect-error a generic owner filter does not imply a TDD root status entry
+        const root: string = item.tdd_root;
+        readArtifactOwner(item);
+        void root;
+      }
+    }
+  }
+  const known = await api.generation.status({ version, tddRootId });
+  if (known.ok) {
+    const roots: string[] = [
+      ...known.data.items, ...(known.data.retirements ?? []), ...(known.data.pending_origin_targets ?? []),
+    ].map((item) => item.tdd_root);
+    void roots;
+  }
+  const all = await api.generation.status({ version });
+  if (all.ok) {
+    for (const item of all.data.items) {
+      // @ts-expect-error the whole version can contain TEST status entries
+      const root: string = item.tdd_root;
+      readArtifactOwner(item);
+      void root;
+    }
+  }
+  const verified = await api.generation.verifyReceipts({ version });
+  if (verified.ok) {
+    for (const finding of verified.data.findings) {
+      // @ts-expect-error a whole-version finding can identify a TEST instead of a TDD root
+      const root: string = finding.tdd_root;
+      const diagnostic: [string, string, string] = [finding.target_file, finding.code, finding.message];
+      readArtifactOwner(finding);
+      void root; void diagnostic;
+    }
+  }
+}
+
+const missingArtifact = { code: 'GENERATION_ARTIFACT_MISSING', message: 'The artifact is missing' };
+const fsdTestFinding = {
+  ...missingArtifact, owner_kind: 'fsd-test', owner_chunk_id: fsdTestId,
+  owner_file: 'fsd/[FSD]-consumer.md', target_file: 'tests/consumer.module.test.ts',
+} satisfies T.GenerationVerification['findings'][number];
+const currentFindings = [
+  { ...missingArtifact, owner_kind: 'tdd-root', owner_chunk_id: tddRootId, tdd_root: tddRootId,
+    owner_file: 'tdd/[TDD]-consumer.md', target_file: 'src/consumer.ts' },
+  fsdTestFinding,
+  { ...missingArtifact, owner_kind: 'tdd-test', owner_chunk_id: tddTestId,
+    owner_file: 'tdd/[TDD]-consumer.md', target_file: 'tests/consumer.unit.test.ts' },
+] satisfies T.GenerationVerification['findings'];
+const legacyFinding = {
+  ...missingArtifact, tdd_root: '[TDD]-consumer-test', target_file: 'tests/legacy-consumer.test.ts',
+} satisfies T.GenerationVerification['findings'][number];
+void readKnownRootDeliveries; void readGenericDeliveriesAndFindings; void currentFindings; void legacyFinding;
+
 async function inspect(): Promise<void> {
   const response = await ordinary;
   if (!response.ok) {
@@ -423,7 +577,7 @@ async function inspect(): Promise<void> {
     }
   }
   const status = await api.version.status({ version });
-  if (status.ok) {
+  if (status.ok && status.data.graph_schema === 'ait-specgraph/1') {
     const retained: number | undefined = status.data.by_action['keep'];
     const removed: number | undefined = status.data.by_action['delete'];
     void retained;
@@ -567,6 +721,15 @@ const credential:T.GitCredentialResponse={username:'alice',password:'secret',sto
 // @ts-expect-error reserved unknown transport result cannot claim a domain effect
 const unknown:T.TransportResultUnknown={ok:false,code:'TRANSPORT_RESULT_UNKNOWN',error:'unknown',details:{effect:'none',retryable:false,issues:[]}};
 void credential;void unknown;
+// @ts-expect-error prepare requires a root or owner selector
+api.delivery.prepare({ version: 'v1.0' });
+// @ts-expect-error the two prepare selectors are mutually exclusive
+api.delivery.prepare({ tddRootId, ownerChunkId: fsdTestId, output: 'file' });
+// @ts-expect-error the two status selectors are mutually exclusive
+api.generation.status({ version: 'v1.0', tddRootId, ownerChunkId: tddTestId });
+// @ts-expect-error a verification finding for a TEST cannot carry a TDD root field
+const testFindingWithRoot: T.GenerationVerification['findings'][number] = { ...fsdTestFinding, tdd_root: tddRootId };
+void testFindingWithRoot;
 `);
     expect(result.implementationReads).toEqual([]);
     expect(result.diagnostics).toEqual([]);

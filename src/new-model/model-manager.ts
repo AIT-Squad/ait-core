@@ -64,7 +64,7 @@ import {
   type LayerLifecycleState,
 } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
-import { selectDiscussionSourceFiles, selectDiscussionTargets, type DiscussionTarget } from "../context/sources.js";
+import { selectDiscussionSourceFiles, selectDiscussionTargets, type DiscussionTarget, type SourcesRequest } from "../context/sources.js";
 import {
   buildDiscussionInput,
   prepareDiscussionInput,
@@ -1280,21 +1280,23 @@ function checkSelectedArtifactDecision(input: {
   const migration = input.snapshot.migration;
   if (migration === undefined) return input.paths.length === 0 ? lifecycleSuccess(null)
     : lifecycleFailure("USAGE_ERROR", "Artifact selection requires a migration");
-  const roots = input.snapshot.chunks.filter((chunk) => chunk.file === input.scope.file && chunk.layer === "tdd" && chunk.role === "root" && chunk.containingChunk === null);
-  const ownBindings = input.snapshot.artifacts.filter((binding) => binding.tdd === input.scope.file || roots.some((root) => root.id === binding.owner));
+  const direct = input.snapshot.graphSchema === "ait-specgraph/2";
+  const owners = new Set(input.snapshot.chunks.filter((chunk) => chunk.file === input.scope.file && chunk.layer === "tdd" &&
+    (chunk.role === "root" && chunk.containingChunk === null || direct && chunk.role === "test")).map(({ id }) => id));
+  const ownBindings = input.snapshot.artifacts.filter((binding) => binding.tdd === input.scope.file || owners.has(binding.owner));
   const selected = migration.artifacts.filter((source) => source.owner === null && (input.paths.includes(source.path) ||
     ownBindings.some((binding) => binding.target === source.path) || input.changes.migration?.artifacts.some((item) => item.source_path === source.path)));
   if (selected.length === 0 && input.paths.length === 0) return lifecycleSuccess(null);
+  const matching = ownBindings.filter(({ target }) => target === selected[0]?.path);
   if (input.scope.kind !== "tdd" || input.scope.originId !== undefined || input.changes.continuation !== undefined ||
-      input.paths.length !== 1 || selected.length !== 1 || selected[0]!.path !== input.paths[0] ||
-      roots.length !== 1 || ownBindings.length !== 1 || ownBindings[0]!.owner !== roots[0]!.id ||
-      ownBindings[0]!.tdd !== input.scope.file || ownBindings[0]!.target !== selected[0]!.path) {
+      input.paths.length !== 1 || selected.length !== 1 || selected[0]!.path !== input.paths[0] || matching.length !== 1 ||
+      !owners.has(matching[0]!.owner) || (!direct && (owners.size !== 1 || ownBindings.length !== 1 || matching[0]!.tdd !== input.scope.file))) {
     return lifecycleFailure("MUTATION_CONFLICT", "Unowned artifact requires its selected current TDD and unique same-path binding", { field: "changes.graph.artifactBindings" });
   }
   const source = selected[0]!, explicit = input.changes.migration?.artifacts.filter((entry) => entry.source_path === source.path) ?? [];
   const dispositions = explicit.length === 0 ? migration.dispositions.artifacts.filter((entry) => entry.source_path === source.path) : explicit;
   if (dispositions.length !== 1 || dispositions[0]!.before_sha256 !== source.sha256 ||
-      dispositions[0]!.target_tdd_root !== roots[0]!.id ||
+      (dispositions[0]!.target_owner_chunk ?? dispositions[0]!.target_tdd_root) !== matching[0]!.owner ||
       (dispositions[0]!.action !== "reuse" && dispositions[0]!.action !== "regenerate")) {
     return lifecycleFailure("MIGRATION_INCOMPLETE", "Selected original artifact requires one explicit source-bound reuse or regenerate disposition", { file: source.path });
   }
@@ -1838,6 +1840,24 @@ function validateTddBirthModuleCoverage(input: {
   return lifecycleSuccess(true);
 }
 
+function isDirectDecompositionCoverageBirth(changes: Specs.ChangeSet, current: LayerApplyFacts,
+  scope: Extract<SpecScope, { kind: "decompose" }>, coverage: Specs.TestCoverage): boolean {
+  if (coverage.kind !== "module" || current.chunks.some(({ file }) => file === scope.file) ||
+      !changes.graph.add.some(({ src, dst, rel }) => src === scope.parent && dst === scope.childRoot && rel === "decomposes")) return false;
+  const parent = current.chunks.find(({ id }) => id === scope.parent);
+  const owner = current.chunks.find(({ id }) => id === coverage.test);
+  const previous = current.testCoverage.find(({ test }) => test === coverage.test);
+  if (parent?.layer !== "fsd" || parent.role !== "responsibility" || owner?.file !== parent.file ||
+      owner.role !== "test" || previous?.kind !== "module") return false;
+  const added = new Set(changes.decisions.flatMap((decision) =>
+    decision.action === "add" && decision.placement.file === scope.file ? [decision.id] : []));
+  const childTests = changes.graph.nodes.set.filter(({ id, file, layer, role, containingChunk }) => file === scope.file &&
+    layer === "fsd" && role === "test" && containingChunk === scope.childRoot && added.has(id));
+  return childTests.length === 1 && added.has(scope.childRoot) && sameTestCoverage(coverage, {
+    ...previous, childTests: sortedUniqueStrings([...previous.childTests, childTests[0]!.id]),
+  });
+}
+
 function validateLayerChangeScope(input: {
   changes: Specs.ChangeSet;
   current: LayerApplyFacts;
@@ -1846,6 +1866,8 @@ function validateLayerChangeScope(input: {
   originRefinement?: OriginRefinementProof;
 }): Protocol.Result<null> {
   const { changes, current, layer, scope } = input;
+  const direct = current.graphSchema === "ait-specgraph/2";
+  const ordinaryDirect = direct && isOrdinaryScope(current, scope);
   const decisions = new Set(changes.decisions.map((decision) => decision.id));
   const currentNodes = new Map(current.chunks.map((chunk) => [chunk.id, chunk]));
   const belongsToScope = (node: Specs.NodeFact | undefined): boolean =>
@@ -1880,7 +1902,19 @@ function validateLayerChangeScope(input: {
       });
     }
     const hasOwner = edge.rel === "depends_on" ? belongsToScope(source)
-      : belongsToScope(target) || (layer === "prd" && edge.rel === "derives" && belongsToScope(source));
+      : belongsToScope(target) || (!direct && layer === "prd" && edge.rel === "derives" && belongsToScope(source));
+    if (ordinaryDirect) {
+      const forbiddenTest = source.role === "test" || target.role === "test";
+      const parentRel = scope.kind === "decompose" ? "decomposes" : scope.kind === "tdd" ? "details" : "derives";
+      const outOfScopeParent = edge.rel !== "depends_on" && (!adding || scope.kind === "prd" || edge.rel !== parentRel ||
+        (scope.kind === "fsd" ? source.layer !== "prd" || source.role !== "root" : edge.src !== scope.parent) ||
+        (scope.kind === "decompose" && edge.dst !== scope.childRoot));
+      if (forbiddenTest || outOfScopeParent) {
+        return lifecycleFailure("SPEC_INVALID", `Edge ${edge.src} -> ${edge.dst} does not match the discussed structural scope`, {
+          chunk: edge.dst, file: scope.file, field: "changes.graph",
+        });
+      }
+    }
     if (!hasOwner) {
       return lifecycleFailure("SPEC_INVALID", `Edge ${edge.src} -> ${edge.dst} is outside the discussed target scope`, {
         chunk: edge.src,
@@ -1904,11 +1938,16 @@ function validateLayerChangeScope(input: {
   for (const owner of changes.graph.artifactBindings.removeOwners) {
     const checked = requireOwner(owner, "changes.graph.artifactBindings.removeOwners");
     if (!checked.ok) return checked;
+    if (ordinaryDirect) return lifecycleFailure("MUTATION_CONFLICT", "Ordinary proposals cannot remove the artifact binding for " + owner, {
+      file: scope.file, chunk: owner, field: "changes.graph.artifactBindings.removeOwners",
+    });
   }
   for (const coverage of changes.graph.testCoverage.set) {
+    if (direct && scope.kind === "decompose" && scope.originId === undefined &&
+        isDirectDecompositionCoverageBirth(changes, current, scope, coverage)) continue;
     if (!allowedOwner(coverage.test) && layer === "tdd") {
       const refinement = input.originRefinement;
-      if (refinement !== undefined && refinement.before === input.current && refinement.changes === changes &&
+      if (!direct && refinement !== undefined && refinement.before === input.current && refinement.changes === changes &&
           refinement.scope === input.scope && coverage.test === refinement.moduleTest &&
           sameTestCoverage(coverage, refinement.moduleCoverage) && refinement.excluded.has(coverage.test)) continue;
       const birthCoverage = validateTddBirthModuleCoverage({
@@ -1926,6 +1965,9 @@ function validateLayerChangeScope(input: {
   for (const test of changes.graph.testCoverage.removeTests) {
     const checked = requireOwner(test, "changes.graph.testCoverage.removeTests");
     if (!checked.ok) return checked;
+    if (ordinaryDirect) return lifecycleFailure("MUTATION_CONFLICT", "Ordinary proposals cannot remove the TEST coverage for " + test, {
+      file: scope.file, chunk: test, field: "changes.graph.testCoverage.removeTests",
+    });
   }
   for (const item of changes.graph.interfaceExports.set) {
     const checked = requireOwner(item.boundary, "changes.graph.interfaceExports.set");
@@ -1983,35 +2025,38 @@ function governanceReportFailure<T>(
   });
 }
 
-/** Recognize only this apply's byte-identical migration upflow, using its actual facts. */
 /** Prove that an immutable source disposition only changes the current file's migration bookkeeping. */
 function dispositionReusesLocalBinding(input: {
-  before: Pick<LayerApplyFacts, "migration" | "artifacts" | "chunks" | "interfaceExports" | "dependencyUses" | "edges">;
+  before: Pick<LayerApplyFacts, "graphSchema" | "migration" | "artifacts" | "chunks" | "interfaceExports" | "dependencyUses" | "edges">;
   after: Pick<LayerApplyFacts, "migration">;
   changes: Pick<Specs.ChangeSet, "migration">;
   source: Pick<Specs.NodeFact, "id">;
-  root: Pick<Specs.NodeFact, "id" | "file">;
+  target: Pick<Specs.NodeFact, "id" | "file">;
 }): boolean {
-  const { before, after, changes, source, root } = input;
+  const { before, after, changes, source, target } = input;
   const migration = before.migration, accepted = after.migration, delta = changes.migration;
   if (migration === undefined || accepted === undefined || delta === undefined ||
       migration.baselineFingerprint !== accepted.baselineFingerprint || delta.auxiliary_files.length > 0) return false;
-  const bindings = before.artifacts.filter((binding) => binding.owner === root.id || binding.tdd === root.file);
+  const direct = before.graphSchema === "ait-specgraph/2";
+  const bindings = before.artifacts.filter((binding) => binding.owner === target.id || (!direct && binding.tdd === target.file));
   const originals = migration.artifacts.filter((artifact) => artifact.owner === source.id);
   if (bindings.length !== 1 || originals.length !== 1) return false;
   const binding = bindings[0]!, original = originals[0]!;
-  if (binding.owner !== root.id || binding.tdd !== root.file || binding.target !== original.path ||
+  if (binding.owner !== target.id || binding.tdd !== (direct ? undefined : target.file) || binding.target !== original.path ||
       before.artifacts.filter((entry) => entry.target === binding.target).length !== 1) return false;
   // A public binding or another module's coverage can give this TDD its own
   // design obligations even when its local artifact path is unchanged.
-  const ids = new Set(before.chunks.filter((chunk) => chunk.file === root.file).map((chunk) => chunk.id));
+  const ids = new Set(before.chunks.filter((chunk) => chunk.file === target.file).map((chunk) => chunk.id));
   if (before.interfaceExports.some((entry) => [entry.boundary, entry.definition, entry.implementation].some((id) => ids.has(id))) ||
       before.dependencyUses.some((entry) => [entry.consumer, entry.provider, entry.boundaryConsumer, entry.boundaryProvider].some((id) => ids.has(id))) ||
       before.edges.some((edge) => edge.rel === "depends_on" && (ids.has(edge.src) || ids.has(edge.dst)))) return false;
   const dispositions = accepted.dispositions.artifacts.filter((entry) => entry.source_path === original.path);
   const disposition = dispositions[0];
-  if (dispositions.length !== 1 || disposition === undefined || disposition.before_sha256 !== original.sha256 ||
-      disposition.target_tdd_root !== root.id || (disposition.action !== "reuse" && disposition.action !== "regenerate")) return false;
+  if (dispositions.length !== 1 || disposition === undefined || disposition.before_sha256 !== original.sha256) return false;
+  if (direct) {
+    if (disposition.target_owner_chunk !== target.id || disposition.action !== "reuse") return false;
+  } else if (disposition.target_tdd_root !== target.id ||
+      (disposition.action !== "reuse" && disposition.action !== "regenerate")) return false;
   return delta.artifacts.every((entry) => entry.source_path === original.path && semanticEqual(entry, disposition));
 }
 
@@ -2030,7 +2075,8 @@ function administrativeMigrationImpacts(input: {
       changes.continuation !== undefined || dispositions === undefined || dispositions.length === 0 || graphChanged(changes)) return none;
   // A disposition may update migration bookkeeping, but no active design,
   // source byte, contract, edge, binding, or coverage may have changed.
-  if (!semanticEqual(before.chunks, after.chunks) ||
+  if (before.graphSchema !== after.graphSchema ||
+      !semanticEqual(before.chunks, after.chunks) ||
       !semanticEqual(before.documents, after.documents) ||
       !semanticEqual(before.edges, after.edges) ||
       !semanticEqual(before.artifacts, after.artifacts) ||
@@ -2058,6 +2104,9 @@ function administrativeMigrationImpacts(input: {
   const decisions = new Map(changes.decisions.map((decision) => [decision.id, decision]));
   if (decisions.size !== changes.decisions.length) return none;
   const dispositionOnly = decisions.size === 0;
+  const testDisposition = dispositionOnly && before.graphSchema === "ait-specgraph/2" && dispositions.length === 1 &&
+    sameStringMembers(dispositions[0]!.target_ids, [unitTest.id]);
+  const dispositionTarget = testDisposition ? unitTest : root;
   const rootDecision = decisions.get(root.id);
   const sameIdentityRoot = rootDecision?.action === "modify" && rootDecision.content === root.content &&
     dispositions.some((disposition) => disposition.source_id === root.id &&
@@ -2076,14 +2125,14 @@ function administrativeMigrationImpacts(input: {
   for (const disposition of dispositions) {
     const sources = migration.sourceChunks.filter((chunk) => chunk.id === disposition.source_id);
     const source = sources[0];
-    const sameIdentitySource = (dispositionOnly || sameIdentityRoot) && source?.id === root.id &&
-      source.role === "root" && source.containingChunk === null;
+    const sameIdentitySource = !testDisposition && (dispositionOnly || sameIdentityRoot) &&
+      source?.id === root.id && source.role === "root" && source.containingChunk === null;
     if (sourceIds.has(disposition.source_id) || sources.length !== 1 || source === undefined ||
         source.layer !== "tdd" ||
         (before.chunks.some((chunk) => chunk.id === source.id) && !sameIdentitySource) ||
         disposition.before_hash !== source.source.sha256 ||
         (disposition.action !== "retain" && disposition.action !== "replace") ||
-        !sameStringMembers(disposition.target_ids, [root.id]) ||
+        !sameStringMembers(disposition.target_ids, [dispositionTarget.id]) ||
         !accepted.some((entry) => entry.source_id === source.id && entry.before_hash === disposition.before_hash &&
           entry.action === disposition.action && sameStringMembers(entry.target_ids, disposition.target_ids))) return none;
     const sourceDocuments = migration.sourceDocuments.filter((document) => document.file === source.file);
@@ -2096,7 +2145,7 @@ function administrativeMigrationImpacts(input: {
       // The current apply already bound the immutable document to this
       // discussion. Require the same managed original and the current owner.
       if (dispositions.length !== 1 || source.role !== "root" || source.containingChunk !== null ||
-          !dispositionReusesLocalBinding({ before, after, changes, source, root })) return none;
+          !dispositionReusesLocalBinding({ before, after, changes, source, target: dispositionTarget })) return none;
     } else {
       // Older stored batches carried the original byte range as a decision.
       const decision = decisions.get(source.id);
@@ -2159,13 +2208,16 @@ function administrativeMigrationImpacts(input: {
     return sameStringMembers([...origins], affected[0]!.origins) ? origins : null;
   };
   const includeOwn = dispositionOnly || sameIdentityRoot;
-  const unitOrigins = includeOwn ? administrativeOrigins(root.id, unitTest.id) : null;
-  if (includeOwn && unitOrigins === null) return none;
+  // Reusing a direct TEST artifact starts the coverage trace at its TEST owner.
+  const startsAtRoot = includeOwn && !testDisposition;
+  const unitOrigins = startsAtRoot ? administrativeOrigins(root.id, unitTest.id) : null;
+  if (startsAtRoot && unitOrigins === null) return none;
   if (owner.role === "test") return new Set(includeOwn ? ownIds : []);
   const moduleOrigins = administrativeOrigins(unitTest.id, moduleTest.id);
   if (moduleOrigins === null || (unitOrigins !== null && !sameStringMembers([...unitOrigins], [...moduleOrigins]))) return none;
   // Keep raw lineage and evidence invalidation. This exclusion applies only
   // to impacts created by this batch, never to a prior pending obligation.
+  if (testDisposition) return new Set([unitTest.id, moduleTest.id]);
   return new Set(includeOwn ? [...ownIds, moduleTest.id] : [moduleTest.id]);
 }
 
@@ -2680,7 +2732,7 @@ function tddExecutionOnlyImpacts(before: LayerApplyFacts, after: LayerApplyFacts
       before.chunks.find((chunk) => chunk.id === decision.id)?.content !==
         after.chunks.find((chunk) => chunk.id === decision.id)?.content).map((decision) => decision.id),
     ...(changes.migration?.artifacts.flatMap((entry) =>
-      entry.action === "regenerate" && entry.target_tdd_root !== null ? [entry.target_tdd_root] : []) ?? []),
+      entry.action === "regenerate" ? [entry.target_owner_chunk ?? entry.target_tdd_root].filter((id) => id != null) : []) ?? []),
   ]);
   const reasons: TddExecutionReason[] = [];
   const byTarget = new Map<string, TddExecutionReason[]>();
@@ -2929,7 +2981,9 @@ function exactLayerEvidenceChanges(before: LayerApplyFacts, after: LayerApplyFac
     graphFacts.push((ids) => ids.has(edge.src) && ids.has(edge.dst));
   });
   delta(before.artifacts, after.artifacts, (binding) => {
-    graphIds.add(binding.owner); targets.add(binding.target); files.add(binding.tdd);
+    graphIds.add(binding.owner); targets.add(binding.target);
+    const file = binding.tdd ?? current.get(binding.owner)?.file ?? old.get(binding.owner)?.file;
+    if (file !== undefined) files.add(file);
     graphFacts.push((ids) => ids.has(binding.owner));
   });
   delta(before.testCoverage, after.testCoverage, (coverage) => {
@@ -2951,11 +3005,13 @@ function exactLayerEvidenceChanges(before: LayerApplyFacts, after: LayerApplyFac
     if (semanticEqual(previous ?? null, next ?? null)) continue;
     targets.add(target);
     for (const disposition of [previous, next]) {
-      if (disposition?.target_tdd_root === null || disposition?.target_tdd_root === undefined) continue;
-      const owner = disposition.target_tdd_root;
+      const owner = disposition?.target_owner_chunk ?? disposition?.target_tdd_root;
+      if (owner == null) continue;
       graphIds.add(owner);
       for (const binding of [...before.artifacts, ...after.artifacts]) if (binding.owner === owner) {
-        targets.add(binding.target); files.add(binding.tdd);
+        targets.add(binding.target);
+        const file = binding.tdd ?? current.get(owner)?.file ?? old.get(owner)?.file;
+        if (file !== undefined) files.add(file);
       }
     }
   }
@@ -3545,10 +3601,11 @@ function planReuseConfirmationState(input: {
     }
     const targets = input.prepared.targets ?? [];
     const byPath = new Map(targets.map((entry) => [entry.target, entry] as const));
+    const ownerFiles = new Map(snapshot.chunks.map(({ id, file }) => [id, file] as const));
     if (byPath.size !== targets.length || targets.length !== snapshot.artifacts.length ||
         snapshot.artifacts.some((binding) => {
           const selected = byPath.get(binding.target);
-          return selected === undefined || selected.tdd !== binding.tdd || selected.owner !== binding.owner;
+          return selected === undefined || selected.tdd !== (binding.tdd ?? ownerFiles.get(binding.owner)) || selected.owner !== binding.owner;
         })) {
       return lifecycleFailure("SOURCE_INVALID", "Ordinary artifact plan differs from the current TDD bindings");
     }
@@ -3596,15 +3653,15 @@ function planReuseConfirmationState(input: {
     const expected = migration.expectedArtifacts.filter((entry) => entry.path === target);
     const disposition = migration.dispositions.artifacts.filter((entry) =>
       entry.source_path === target && entry.action === "reuse");
-    const roots = snapshot.chunks.filter((chunk) =>
-      chunk.layer === "tdd" && chunk.role === "root" && chunk.containingChunk === null &&
-      chunk.file === record.tdd);
+    const direct = snapshot.graphSchema === "ait-specgraph/2";
+    const owners = snapshot.chunks.filter((chunk) => direct ? chunk.id === record.owner && chunk.file === record.ownerFile
+      : chunk.layer === "tdd" && chunk.role === "root" && chunk.containingChunk === null && chunk.file === record.tdd);
     const state = states.get(target);
     if (expected.length !== 1 || expected[0]!.sha256 !== record.beforeSha256 ||
-        disposition.length !== 1 || roots.length !== 1 ||
-        disposition[0]!.target_tdd_root !== roots[0]!.id ||
+        disposition.length !== 1 || owners.length !== 1 ||
+        (disposition[0]!.target_owner_chunk ?? disposition[0]!.target_tdd_root) !== owners[0]!.id ||
         state === undefined || state.action !== "reuse" ||
-        state.targetTddRoot !== roots[0]!.id || state.beforeSha256 !== record.beforeSha256 ||
+        (state.targetOwnerChunk ?? state.targetTddRoot) !== owners[0]!.id || state.beforeSha256 !== record.beforeSha256 ||
         state.currentSha256 !== record.artifactSha256 || state.status === "stale") {
       return lifecycleFailure("MIGRATION_STALE", `Artifact reuse state is inconsistent: ${target}`, {
         file: target,
@@ -3951,6 +4008,7 @@ function indexedImpactGraph(facts: IndexedImpactFacts, wholeFile: boolean) {
     if (!wholeFile) continue;
     const files = new Set([...test.testTdds, ...test.requiredRuns.map((run) => run.testTdd)]);
     for (const file of files) {
+      if (file === undefined) continue;
       const root = roots.get(file);
       if (root !== undefined) coverage.push({ from: test.test, to: root });
     }
@@ -4371,17 +4429,20 @@ async function checkAcceptedArtifactAnalysis(snapshot: Specs.MutationSnapshot, s
     const bindings = snapshot.semantic.artifacts.filter((binding) => binding.target === source.path);
     if (bindings.length !== 1) return lifecycleFailure("MIGRATION_INCOMPLETE", "Selected artifact requires a unique current TDD owner", { file: source.path });
     const binding = bindings[0]!;
-    const accepted = state.acceptedFiles.filter((entry) => entry.layer === "tdd" && entry.file === binding.tdd);
+    const owner = snapshot.semantic.chunks.find(({ id }) => id === binding.owner);
+    const file = binding.tdd ?? owner?.file;
+    if (file === undefined) return lifecycleFailure("SOURCE_INVALID", "Selected artifact binding has no specification owner", { file: source.path, chunk: binding.owner });
+    const accepted = state.acceptedFiles.filter((entry) => entry.layer === (owner?.layer ?? "tdd") && entry.file === file);
     const dispositions = migration.dispositions.artifacts.filter((entry) => entry.source_path === source.path &&
-      entry.before_sha256 === source.sha256 && entry.target_tdd_root === binding.owner &&
+      entry.before_sha256 === source.sha256 && (entry.target_owner_chunk ?? entry.target_tdd_root) === binding.owner &&
       (entry.action === "reuse" || entry.action === "regenerate"));
     if (dispositions.length !== 1 || accepted.length !== 1 ||
-        accepted[0]!.designFingerprint !== fileDesignFingerprint(snapshot.semantic, binding.tdd))
+        accepted[0]!.designFingerprint !== fileDesignFingerprint(snapshot.semantic, file))
       return lifecycleFailure("MIGRATION_INCOMPLETE", "Selected artifact lacks its complete current design decision", { file: source.path, chunk: binding.owner });
     const original = await readLayerSource({ project: snapshot.semantic.project, version: state.version, source: accepted[0]!.source }, snapshot);
     if (!original.ok) return original;
     const originalMigration = original.data.migration;
-    if (fileDesignFingerprint(original.data, binding.tdd) !== accepted[0]!.designFingerprint ||
+    if (fileDesignFingerprint(original.data, file) !== accepted[0]!.designFingerprint ||
         originalMigration === undefined || originalMigration.baselineFingerprint !== migration.baselineFingerprint ||
         !originalMigration.artifacts.some((entry) => entry.path === source.path && entry.sha256 === source.sha256 && entry.owner === null) ||
         !originalMigration.dispositions.artifacts.some((entry) => semanticEqual(entry, dispositions[0])))
@@ -4412,6 +4473,24 @@ function nextTestDesignPending(input: {
   const chunks = new Map(after.chunks.map((chunk) => [chunk.id, chunk] as const));
   const localChanges = [...changed].filter((id) => chunks.get(id)?.file === scope.file);
   if (localChanges.length === 0) return [];
+  if (after.graphSchema === "ait-specgraph/2") {
+    const existing = new Set(before.artifacts.map(({ owner }) => owner));
+    const bindings = new Map(after.artifacts.map((binding) => [binding.owner, binding] as const));
+    return after.testCoverage.flatMap((coverage): Protocol.Issue[] => {
+      const test = chunks.get(coverage.test);
+      const binding = bindings.get(coverage.test);
+      if (coverage.kind !== "unit" || test?.layer !== "tdd" || test.role !== "test" || binding === undefined ||
+          !existing.has(test.id) || changed.has(test.id)) return [];
+      const sources = localChanges.filter((id) => {
+        const change = chunks.get(id);
+        return change !== undefined && change.role !== "test" && (coverage.subjects.includes(id) ||
+          change.containingChunk !== null && coverage.subjects.includes(change.containingChunk));
+      });
+      return sources.map((source) => ({ code: "IMPACT_PENDING", severity: "warning", file: test.file, chunk: test.id,
+        field: "testCoverage:" + batch.id + ":" + source,
+        message: "Test design " + test.id + " (" + binding.target + ") requires analysis of covered source " + source + " from batch " + batch.id + "." }));
+    });
+  }
 
   const existing = new Set(before.artifacts.map(({ tdd }) => tdd));
   const artifacts = new Map(after.artifacts.map((binding) => [binding.tdd, binding] as const));
@@ -4702,8 +4781,11 @@ function commandLifecycle(context: LayerApplyCommandContext): Protocol.Result<Pi
   return state === undefined ? lifecycleFailure("SOURCE_MISSING", "The current layer lifecycle is unavailable") : lifecycleSuccess(state);
 }
 
+type DiscussionNavigation = Pick<IndexedView["graph"], "nodes" | "edges">;
+
 interface DiscussionPrior {
   snapshot: Specs.Snapshot;
+  navigation?: DiscussionNavigation;
   referenceRevision: Protocol.Sha256;
   reference?: LayerSourceRef;
 }
@@ -4754,6 +4836,12 @@ function discussionTestBinding(selection: {
   targets: readonly DiscussionTarget[]; testArtifact?: Specs.ArtifactBinding;
 }): Specs.ArtifactBinding | undefined {
   return selection.testArtifact ?? selection.targets.find(({ testArtifact }) => testArtifact !== undefined)?.testArtifact;
+}
+
+function directDiscussionTestBinding(graph: DiscussionGraph, scope: SpecScope): Specs.ArtifactBinding | undefined {
+  if (graph.graphSchema !== "ait-specgraph/2" || scope.kind === "prd" || scopeOriginId(scope) !== undefined) return undefined;
+  const test = graph.chunks.find(({ file, role }) => file === scope.file && role === "test");
+  return test === undefined ? undefined : graph.artifacts.find(({ owner }) => owner === test.id);
 }
 
 function discussionTestArtifactFingerprint(artifact: ArtifactText | undefined): Protocol.Sha256 | null {
@@ -4907,7 +4995,9 @@ function upstreamChange(target: DiscussionTarget, source: Protocol.ChunkId,
     relations: target.relations, targetChunks: target.targetChunks, reasons: target.reasons };
 }
 
-type DiscussionGraph = Pick<LayerApplyFacts, "chunks" | "edges" | "artifacts" | "testCoverage" | "interfaceExports" | "dependencyUses">;
+type DiscussionGraph = Pick<LayerApplyFacts,
+  "graphSchema" | "chunks" | "edges" | "artifacts" | "testCoverage" | "interfaceExports" | "dependencyUses">;
+type ConfirmedPrdChanges = NonNullable<SourcesRequest["prdChanges"]>;
 
 type DiscussionObservation = Specs.MutationSnapshot | IndexedView;
 type DiscussionChangeSource<T extends LayerConfirmedGraph | LayerConfirmedSource> = Pick<T,
@@ -5070,7 +5160,8 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
       ready.push(target);
     }
     state.sources.push({ source_id: source, confirmation_id: null, batch_id: batchId,
-      reasons: [{ origin: source, from: source, to: target, view: "current", relation: "details" }] });
+      reasons: graph.graphSchema === "ait-specgraph/2" ? []
+        : [{ origin: source, from: source, to: target, view: "current", relation: "details" }] });
   }
   const planning: DiscussionPlanningSource[] = [];
   for (const target of selection.data.targets) {
@@ -5091,7 +5182,8 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
     });
     return targetChunks.length === 0 ? [] : [{ ...target, targetChunks }];
   });
-  const testArtifact = discussionTestBinding(selection.data);
+  const testArtifact = graph.graphSchema === "ait-specgraph/2" ? directDiscussionTestBinding(graph, scope)
+    : discussionTestBinding(selection.data);
   return lifecycleSuccess({ targets, targetStates, ready: sortedUniqueStrings(ready), blocked, selected: selected.sort(compareDiscussionSourceKeys),
     planning: [...new Map(planning.map((entry) => [discussionSourceIdentity(entry), entry])).values()].sort(compareDiscussionSourceKeys),
     testSources,
@@ -5220,9 +5312,54 @@ function pendingDiscussionIssues(pending: readonly DiscussionSourceBinding["pend
       : "Affected specification " + chunk + " is waiting for provider " + providers.join(", ") + "." }));
 }
 
+async function readDiscussionPrdChanges(input: {
+  project: Protocol.ProjectContext; state: LayerWorkingState; observed: DiscussionObservation; graph: DiscussionGraph;
+  confirmed?: readonly ConfirmedDiscussionBatch[];
+}): Protocol.AsyncResult<{ changes: ConfirmedPrdChanges; material: LayerConfirmedSource[] }> {
+  const { project, state, observed } = input;
+  const confirmed = input.confirmed === undefined ? await readConfirmedDiscussionBatches({ ...input, layer: "fsd" })
+    : lifecycleSuccess(input.confirmed);
+  if (!confirmed.ok) return confirmed;
+  const byBatch = new Map(observed.history?.batches.map((batch) => [batch.id, batch] as const));
+  const candidates = new Map<Protocol.Sha256, Map<Protocol.ChunkId, string>>();
+  const selected: { confirmationId: Protocol.Sha256; sourceIds: Protocol.ChunkId[] }[] = [];
+  for (const { record, impact } of confirmed.data) {
+    const ids = new Set(impact.sources.map(({ source_id }) => source_id));
+    const confirmationId = impact.sources[0]?.confirmation_id;
+    if (confirmationId == null) continue;
+    const prior = new Map(record.before.chunks.map((chunk) => [chunk.id, chunk] as const));
+    const next = new Map(record.after.chunks.map((chunk) => [chunk.id, chunk] as const));
+    const changes = new Map<Protocol.ChunkId, string>();
+    for (const batchId of record.batchIds) {
+      for (const { id, action } of byBatch.get(batchId)?.changes.decisions ?? []) {
+        const after = next.get(id);
+        if ((action === "add" || action === "modify") && ids.has(id) && after?.layer === "prd" &&
+            prior.get(id)?.source.sha256 !== after.source.sha256) changes.set(id, batchId);
+      }
+    }
+    candidates.set(confirmationId, changes);
+    selected.push({ confirmationId, sourceIds: sortedUniqueStrings(ids) });
+  }
+  if (selected.length === 0) return lifecycleSuccess({ changes: [], material: [] });
+  const read = await readLayerConfirmations({ project, version: state.version, layer: "prd", sources: selected }, observed);
+  if (!read.ok) return read;
+  const changes: ConfirmedPrdChanges[number][] = [];
+  for (const record of read.data) {
+    const prior = new Map(record.before.chunks.map((chunk) => [chunk.id, chunk] as const));
+    const current = new Map(record.after.chunks.map((chunk) => [chunk.id, chunk] as const));
+    for (const [chunk, batchId] of candidates.get(record.id) ?? []) {
+      const after = current.get(chunk);
+      if (after === undefined) return lifecycleFailure("SOURCE_MISSING", "Confirmed PRD change lost its accepted body", { chunk });
+      changes.push({ chunk, confirmationId: record.id, batchId, before: prior.get(chunk) ?? null, after });
+    }
+  }
+  return lifecycleSuccess({ changes, material: read.data });
+}
+
 async function readSelectedDiscussionChanges(input: {
   project: Protocol.ProjectContext; state: LayerWorkingState; scope: DownstreamScope; observed: DiscussionObservation;
   selected: DownstreamSelection; batches: readonly ConfirmedDiscussionBatch[]; confirmed: readonly ConfirmedDiscussionBatch[];
+  prdMaterial?: LayerConfirmedSource[];
 }): Protocol.AsyncResult<DiscussionUpstreamChange[]> {
   const { project, scope, state, observed, selected, batches, confirmed } = input;
   type ImpactSource = ConfirmedImpactBatch["sources"][number];
@@ -5241,8 +5378,10 @@ async function readSelectedDiscussionChanges(input: {
     }
   }
   if (links.length === 0) return lifecycleSuccess([]);
-  const read = await readLayerConfirmations({ project, version: state.version, layer: scope.kind === "tdd" ? "fsd" : "prd",
-    sources: [...sources].map(([confirmationId, ids]) => ({ confirmationId, sourceIds: [...ids] })) }, observed);
+  const read = input.prdMaterial === undefined
+    ? await readLayerConfirmations({ project, version: state.version, layer: scope.kind === "tdd" ? "fsd" : "prd",
+        sources: [...sources].map(([confirmationId, ids]) => ({ confirmationId, sourceIds: [...ids] })) }, observed)
+    : lifecycleSuccess(input.prdMaterial);
   if (!read.ok) return read;
   const material = new Map(read.data.map((entry) => [entry.id, entry] as const));
   const confirmationOrder = new Map((state.confirmations ?? []).map(({ id, afterIndex }) => [id, afterIndex] as const));
@@ -5372,6 +5511,16 @@ async function readTestDesignChanges(input: {
 
 /** Select the direct tested contracts available for this ordinary test TDD. */
 function testDiscussionChunks(graph: DiscussionGraph, scope: DownstreamScope, selected: DownstreamSelection): Protocol.ChunkId[] {
+  if (graph.graphSchema === "ait-specgraph/2") {
+    const tests = new Set(graph.chunks.filter(({ file, role }) => file === scope.file && role === "test").map(({ id }) => id));
+    const parent = scope.kind !== "fsd" && !graph.chunks.some(({ file }) => file === scope.file)
+      ? graph.chunks.find(({ id }) => id === scope.parent) : undefined;
+    const parentTest = parent === undefined ? undefined : graph.chunks.find(({ file, layer, role }) =>
+      file === parent.file && layer === "fsd" && role === "test");
+    return sortedUniqueStrings([...(parentTest === undefined ? [] : [parentTest.id]),
+      ...selected.testSources.map(({ source }) => source), ...graph.testCoverage
+      .filter(({ test }) => tests.has(test)).flatMap(({ subjects, unitTargets, childTests }) => [...subjects, ...unitTargets, ...childTests])]);
+  }
   if (scope.kind !== "tdd") return [];
   const nodes = new Map(graph.chunks.map((chunk) => [chunk.id, chunk] as const));
   const byFile = groupImpactFacts(graph.chunks, ({ file }) => file);
@@ -5431,8 +5580,16 @@ function acceptedDecompositionBirth(input: {
   const selected = selectDownstreamScope(after, scope, state, candidates, binding.pending.map(({ chunk }) => chunk), []);
   if (!selected.ok) return selected;
   const planned = new Set(binding.planning.map(discussionSourceIdentity));
-  return lifecycleSuccess(selected.data.selected.filter(({ target, ...source }) =>
-    submitted.has(target) && planned.has(discussionSourceIdentity(source))));
+  const accepted = selected.data.selected.filter(({ target, ...source }) =>
+    submitted.has(target) && planned.has(discussionSourceIdentity(source)));
+  if (after.graphSchema === "ait-specgraph/2") {
+    const rootSources = accepted.filter(({ target }) => target === scope.childRoot);
+    for (const { id, file, containingChunk, role } of after.chunks) {
+      if (file !== scope.file || role !== "responsibility" || containingChunk !== scope.childRoot || !submitted.has(id)) continue;
+      for (const source of rootSources) accepted.push({ ...source, target: id });
+    }
+  }
+  return lifecycleSuccess(accepted);
 }
 
 interface ModuleTestDecision {
@@ -5454,6 +5611,46 @@ function selectModuleTestDecision(scope: DownstreamScope, current: DiscussionGra
   return responsibilities.size === 0 ? undefined : { id: tests[0]!.id, responsibilities };
 }
 
+function directCorrectionTargets(input: {
+  graph: DiscussionGraph; scope: DownstreamScope; state: LayerWorkingState; selected: DownstreamSelection;
+  confirmed: readonly ConfirmedDiscussionBatch[];
+}): { confirmation: Protocol.Sha256; parent: { id: Protocol.ChunkId; file: Protocol.SpecFile; sha256: Protocol.Sha256 };
+  structural: { src: Protocol.ChunkId; dst: Protocol.ChunkId; rel: Protocol.Relation }; targets: Protocol.ChunkId[] } | undefined {
+  const { graph, scope, state, selected, confirmed } = input;
+  if (graph.graphSchema !== "ait-specgraph/2" || scope.kind === "fsd") return undefined;
+  const incomingLayer = scope.kind === "tdd" ? "fsd" : "prd";
+  const confirmation = state.confirmations?.filter(({ layer, invalidated }) => layer === incomingLayer && !invalidated).at(-1);
+  const parent = graph.chunks.find(({ id }) => id === scope.parent);
+  const root = graph.chunks.find(({ file, role, containingChunk }) => file === scope.file && role === "root" && containingChunk === null);
+  if (confirmation === undefined || confirmed.some(({ impact }) => impact.sources.some(({ confirmation_id }) => confirmation_id === confirmation.id)) ||
+      parent?.layer !== "fsd" || parent.role !== "responsibility" || root === undefined ||
+      state.pending.some(({ code, chunk }) => code === "IMPACT_PENDING" && chunk === parent.id)) return undefined;
+  const structural = graph.edges.filter(({ rel, dst }) => rel !== "depends_on" && dst === root.id);
+  if (structural.length !== 1 || structural[0]!.src !== parent.id ||
+      structural[0]!.rel !== (scope.kind === "decompose" ? "decomposes" : "details") ||
+      scope.kind === "decompose" && scope.childRoot !== root.id) return undefined;
+  const waiting = new Set([...selected.blocked.map(({ target }) => target), ...state.pending.flatMap(({ code, chunk }) =>
+    code === "IMPACT_PENDING" && chunk !== undefined ? [chunk] : [])]);
+  const targets = sortedUniqueStrings(graph.chunks.filter(({ file, id }) => file === root.file && !waiting.has(id)).map(({ id }) => id));
+  return { confirmation: confirmation.id, parent: { id: parent.id, file: parent.file, sha256: parent.source.sha256 },
+    structural: structural[0]!, targets };
+}
+
+interface DirectFileDecision {
+  root: Protocol.ChunkId;
+  members: ReadonlySet<Protocol.ChunkId>;
+}
+
+function readyDirectFile(graph: DiscussionGraph, scope: DownstreamScope, binding: DiscussionSourceBinding): DirectFileDecision | undefined {
+  if (graph.graphSchema !== "ait-specgraph/2") return undefined;
+  const root = graph.chunks.find(({ file, role, containingChunk }) => file === scope.file && role === "root" && containingChunk === null);
+  if (root === undefined || !binding.ready.includes(root.id)) return undefined;
+  const waiting = new Set(binding.pending.map(({ chunk }) => chunk));
+  const members = new Set(graph.chunks.filter(({ file, role, containingChunk, id }) => file === scope.file &&
+    role === "responsibility" && containingChunk === root.id && !waiting.has(id)).map(({ id }) => id));
+  return { root: root.id, members };
+}
+
 async function prepareDownstreamDiscussion(input: {
   project: Protocol.ProjectContext; scope: DownstreamScope; current: DiscussionGraph; state: LayerWorkingState;
   observed: DiscussionObservation;
@@ -5462,8 +5659,12 @@ async function prepareDownstreamDiscussion(input: {
   testChunks: Protocol.ChunkId[];
   writableTargets: Protocol.ChunkId[];
   moduleTest?: ModuleTestDecision;
+  directTest?: Protocol.ChunkId;
+  directFile?: DirectFileDecision;
   acceptedBirth(after: DiscussionGraph, changes: Specs.ChangeSet): Protocol.Result<DiscussionSourceKey[]>;
-  readChanges(observation?: DiscussionObservation): Protocol.AsyncResult<DiscussionUpstreamChange[]>;
+  readChanges(observation?: DiscussionObservation): Protocol.AsyncResult<{
+    upstream: DiscussionUpstreamChange[]; prdChanges?: ConfirmedPrdChanges;
+  }>;
 }> {
   const { project, scope, current, state, observed } = input;
   const collected = await collectDiscussionSelections({ ...input, graph: current, layer: scope.kind === "tdd" ? "tdd" : "fsd" });
@@ -5473,20 +5674,37 @@ async function prepareDownstreamDiscussion(input: {
   const testChunks = testDiscussionChunks(current, scope, selected);
   const artifact = await readDiscussionTestArtifact(project, selected.testArtifact);
   if (!artifact.ok) return artifact;
-  const binding = { available: downstreamContractFingerprint(current, state, scope, selected, testChunks),
-    selected: selected.selected, ready: selected.ready, blocked: selected.blocked, planning: selected.planning,
+  const correction = directCorrectionTargets({ graph: current, scope, state, selected, confirmed });
+  const ready = correction === undefined ? selected.ready : sortedUniqueStrings([...selected.ready, ...correction.targets]);
+  const available = downstreamContractFingerprint(current, state, scope, { ...selected, ready }, testChunks);
+  const binding = { available: correction === undefined ? available : domainFingerprint("layer-discussion-correction/1", {
+      available, correction,
+    }), selected: selected.selected, ready, blocked: selected.blocked, planning: selected.planning,
     pending, testArtifact: discussionTestArtifactFingerprint(artifact.data) };
-  const moduleTest = selectModuleTestDecision(scope, current, binding);
-  // Include the local TEST as a writable source without assigning it a confirmed-source obligation.
-  const writableTargets = moduleTest === undefined ? binding.ready : sortedUniqueStrings([...binding.ready, moduleTest.id]);
+  const direct = current.graphSchema === "ait-specgraph/2";
+  const moduleTest = direct ? undefined : selectModuleTestDecision(scope, current, binding);
+  const directTest = direct ? current.chunks.find(({ id, file, role }) => file === scope.file && role === "test" &&
+    !pending.some(({ chunk, providers }) => chunk === id && providers.length > 0))?.id : undefined;
+  // Optional local TEST design does not create or consume an upstream change by itself.
+  const test = directTest ?? moduleTest?.id;
+  const directFile = readyDirectFile(current, scope, binding);
+  const writableTargets = sortedUniqueStrings([...ready, ...(test === undefined ? [] : [test]), ...(directFile?.members ?? [])]);
   return lifecycleSuccess({ binding, targetStates: selected.targetStates, testChunks, writableTargets,
     ...(moduleTest === undefined ? {} : { moduleTest }),
+    ...(directTest === undefined ? {} : { directTest }),
+    ...(directFile === undefined ? {} : { directFile }),
     acceptedBirth: (after, changes) => acceptedDecompositionBirth({ scope, before: current, after, changes, state, batches, binding }),
     readChanges: async (observation = observed) => {
-      const upstream = await readSelectedDiscussionChanges({ project, state, scope, selected, batches, confirmed, observed: observation });
+      const prd = current.graphSchema === "ait-specgraph/2"
+        ? await readDiscussionPrdChanges({ project, state, observed: observation, graph: current,
+            ...(scope.kind === "tdd" ? {} : { confirmed }) }) : lifecycleSuccess(null);
+      if (!prd.ok) return prd;
+      const upstream = await readSelectedDiscussionChanges({ project, state, scope, selected, batches, confirmed, observed: observation,
+        ...(scope.kind !== "tdd" && prd.data !== null ? { prdMaterial: prd.data.material } : {}) });
       if (!upstream.ok) return upstream;
       const covered = await readTestDesignChanges({ project, state, scope, observed: observation, graph: current, sources: selected.testSources });
-      return covered.ok ? lifecycleSuccess([...upstream.data, ...covered.data]) : covered;
+      return covered.ok ? lifecycleSuccess({ upstream: [...upstream.data, ...covered.data],
+        ...(prd.data === null ? {} : { prdChanges: prd.data.changes }) }) : covered;
     },
     ...(artifact.data === undefined ? {} : { testArtifact: artifact.data }) });
 }
@@ -5523,7 +5741,8 @@ function ordinaryDecisionOwners(changes: Specs.ChangeSet, current: DiscussionGra
 }
 
 function selectedOrdinaryDecision(binding: DiscussionSourceBinding | undefined, scope: SpecScope,
-  current: DiscussionGraph, changes: Specs.ChangeSet, moduleTest?: ModuleTestDecision,
+  current: DiscussionGraph, changes: Specs.ChangeSet, moduleTest?: ModuleTestDecision, directTest?: Protocol.ChunkId,
+  directFile?: DirectFileDecision,
 ): Protocol.Result<{ settled: ReadonlySet<Protocol.ChunkId>; accepted: DiscussionSourceKey[] } | null> {
   if (binding === undefined || scope.kind === "prd") return lifecycleSuccess(null);
   const owners = ordinaryDecisionOwners(changes, current, scope.file);
@@ -5541,13 +5760,15 @@ function selectedOrdinaryDecision(binding: DiscussionSourceBinding | undefined, 
   for (const { src, dst, rel } of changes.graph.add) {
     const matches = scope.kind === "decompose" ? (rel === "decomposes" && src === scope.parent && dst === scope.childRoot ? binding.planning : [])
       : scope.kind === "tdd" ? (rel === "details" && src === scope.parent ? binding.planning : [])
-        : (rel === "derives" ? binding.planning.filter(({ source }) => source === src) : []);
+        : (rel === "derives" ? binding.planning.filter(({ source }) => current.graphSchema === "ait-specgraph/2" || source === src) : []);
     if (matches.length > 0) planning.set(dst, matches);
   }
   const settled = new Set<Protocol.ChunkId>();
+  const selectedMembers = new Map<Protocol.ChunkId, Protocol.ChunkId>();
   const empty = changes.decisions.length === 0 && !graphChanged(changes);
   if (empty) for (const id of binding.ready) settled.add(id);
-  const testOwner = scope.kind === "tdd" ? current.artifacts.find(({ tdd }) => tdd === scope.file)?.owner : undefined;
+  const testOwner = scope.kind === "tdd" && current.graphSchema !== "ait-specgraph/2"
+    ? current.artifacts.find(({ tdd }) => tdd === scope.file)?.owner : undefined;
   const testSourceOwner = testOwner !== undefined && binding.testArtifact !== null && ready.has(testOwner) &&
     binding.pending.some(({ file, chunk }) => file === scope.file && chunk === testOwner) &&
     !binding.selected.some(({ target }) => target === testOwner) ? testOwner : undefined;
@@ -5567,7 +5788,20 @@ function selectedOrdinaryDecision(binding: DiscussionSourceBinding | undefined, 
     if (providers !== undefined) return lifecycleFailure("IMPACT_UNRESOLVED",
       "Target " + id + " is waiting for provider " + providers.join(", "), { file: scope.file, chunk: id });
     if (ready.has(id) || planning.has(id)) { settled.add(id); continue; }
-    if (id === accompanyingTest) continue;
+    if (id === accompanyingTest || (id === directTest && !waiting.has(id))) continue;
+    const addition = additions.get(id);
+    // In /2 the upstream business edge ends at the real file root. The
+    // command can decide which local responsibilities consume that source.
+    const memberOf = directFile?.members.has(id) === true ? directFile.root
+      : current.graphSchema === "ait-specgraph/2" && addition?.role === "responsibility" && addition.containingChunk !== null &&
+        (addition.containingChunk === directFile?.root || planning.has(addition.containingChunk)) ? addition.containingChunk : undefined;
+    if (memberOf !== undefined) {
+      settled.add(memberOf);
+      selectedMembers.set(id, memberOf);
+      continue;
+    }
+    if (current.graphSchema === "ait-specgraph/2" && addition?.role === "test" &&
+        addition.containingChunk !== null && (ready.has(addition.containingChunk) || planning.has(addition.containingChunk))) continue;
     // A covered test-design source can require changes in the owning TDD's
     // internal chunks. Its root obligation never clears an upper-layer source.
     if (testSourceOwner !== undefined && existing.has(id) && !waiting.has(id)) {
@@ -5586,6 +5820,10 @@ function selectedOrdinaryDecision(binding: DiscussionSourceBinding | undefined, 
   const accepted = [...binding.selected.filter(({ target }) => settled.has(target)),
     ...[...planning].flatMap(([target, facts]) => settled.has(target) && (scope.kind !== "decompose" || existing.size !== 0)
       ? facts.map((fact) => ({ ...fact, target })) : [])];
+  const sourcesByRoot = groupImpactFacts(accepted, ({ target }) => target);
+  for (const [target, root] of selectedMembers) {
+    for (const source of sourcesByRoot.get(root) ?? []) accepted.push({ ...source, target });
+  }
   return lifecycleSuccess({ settled, accepted });
 }
 
@@ -5768,15 +6006,19 @@ function materializeAcceptedSource(snapshot: LayerApplyFacts,
   // a request to materialize every sibling test subtree into this source.
   const migration = snapshot.migration;
   const selectedArtifactPaths = new Set(sources.artifactPaths);
-  for (const binding of snapshot.artifacts) if (binding.tdd === file) selectedArtifactPaths.add(binding.target);
+  const localOwners = new Set(snapshot.chunks.filter((chunk) => chunk.file === file).map(({ id }) => id));
+  for (const binding of snapshot.artifacts) if (binding.tdd === file || snapshot.graphSchema === "ait-specgraph/2" && localOwners.has(binding.owner)) {
+    selectedArtifactPaths.add(binding.target);
+  }
   const originalFiles = new Set(sources.originalFiles);
   const originalChunks = migration?.sourceChunks.filter((chunk) => originalFiles.has(chunk.file)) ?? [];
   const originalIds = new Set(originalChunks.map((chunk) => chunk.id));
   const selected: Omit<Specs.Snapshot, "revision"> = { profile: snapshot.profile, project: snapshot.project, version: snapshot.version,
-    chunks, documents,
+    ...(snapshot.graphSchema === undefined ? {} : { graphSchema: snapshot.graphSchema }), chunks, documents,
     edges: snapshot.edges.filter((edge) => ids.has(edge.src) && ids.has(edge.dst)),
     artifacts: snapshot.artifacts.filter((binding) => ids.has(binding.owner)),
-    testCoverage: snapshot.testCoverage.filter((coverage) => coverageIds.has(coverage.test)),
+    testCoverage: snapshot.testCoverage.filter(({ test }) => coverageIds.has(test) &&
+      (snapshot.graphSchema !== "ait-specgraph/2" || ids.has(test))),
     interfaceExports: snapshot.interfaceExports.filter((entry) => relevant.has(entry.boundary) && ids.has(entry.definition) && ids.has(entry.implementation)),
     dependencyUses: snapshot.dependencyUses.filter((use) => (relevant.has(use.consumer) || relevant.has(use.boundaryConsumer)) &&
       [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider].every((id) => ids.has(id))),
@@ -5793,7 +6035,9 @@ function materializeAcceptedSource(snapshot: LayerApplyFacts,
       artifactStates: migration.artifactStates.filter((entry) => selectedArtifactPaths.has(entry.sourcePath)),
       authorizedEffects: migration.authorizedEffects.filter((effect) => effect.paths.some((entry) => selectedArtifactPaths.has(entry))) } }),
     retiring: [] };
-  if (snapshot.index !== undefined && migration === undefined) return hashAcceptedIndexedSource(selected);
+  if (snapshot.index !== undefined && migration === undefined && snapshot.graphSchema !== "ait-specgraph/2") {
+    return hashAcceptedIndexedSource(selected);
+  }
   const accepted = rehashLifecycleSemantic(selected);
   if (!accepted.ok) return accepted;
   const reader = createChunkReader({ snapshot: accepted.data }); if (!reader.ok) return reader;
@@ -5908,8 +6152,11 @@ function indexedDiscussionPrior(reference: LayerSourceRef): Protocol.Sha256 {
   return domainFingerprint("layer-discussion-prior/1", reference as unknown as Foundation.JsonValue);
 }
 
-function indexedDiscussionArtifacts(artifacts: readonly ArtifactSource[]): Protocol.Sha256 {
-  return domainFingerprint("layer-discussion-artifacts/1", artifacts as unknown as Foundation.JsonValue);
+function indexedDiscussionArtifacts(artifacts: readonly ArtifactSource[], testArtifact?: ArtifactText): Protocol.Sha256 {
+  const source = domainFingerprint("layer-discussion-artifacts/1", artifacts as unknown as Foundation.JsonValue);
+  return testArtifact === undefined ? source : domainFingerprint("layer-discussion-artifacts/2", {
+    source, test: discussionTestArtifactFingerprint(testArtifact),
+  });
 }
 
 function captureIndexedDiscussion(token: ContextTokenPayload, snapshot: LayerApplyFacts, bundle: InputBundle,
@@ -5927,7 +6174,8 @@ function captureIndexedDiscussion(token: ContextTokenPayload, snapshot: LayerApp
   const discussion = { revision: snapshot.revision, prior: indexedDiscussionPrior(reference), current,
     targetChunks: writableTargets ?? sortedUniqueStrings([...discussedTargetChunks(bundle,
       snapshot.documents.find(({ file }) => file === token.scope.file))]),
-    artifacts: indexedDiscussionArtifacts(bundle.artifactSources ?? []),
+    artifacts: indexedDiscussionArtifacts(bundle.artifactSources ?? [],
+      snapshot.migration === undefined ? undefined : bundle.testArtifact),
     tests: sortedUniqueStrings(bundle.bindings.tests.map((coverage) => coverage.test)),
     originalFiles: snapshot.migration === undefined ? [] : sortedUniqueStrings(bundle.items
       .filter((item) => item.view === "before").map((item) => item.source.file)) };
@@ -6036,7 +6284,7 @@ async function loadIndexedDesignContext(project: Protocol.ProjectContext, header
     working: working.data, lifecycle: null });
 }
 
-/** Form the verified complete documents for this one source closure. */
+/** Keep complete verified documents in the text snapshot. Navigation uses the separate graph. */
 function indexedDiscussionSnapshot(view: IndexedView, version: Protocol.VersionRef = view.version,
   opening = false): Protocol.Result<Specs.Snapshot> {
   const facts = indexedLayerFacts(view);
@@ -6044,9 +6292,11 @@ function indexedDiscussionSnapshot(view: IndexedView, version: Protocol.VersionR
     : [{ ...chunk, source: { ...chunk.source, version }, content }]);
   const ids = new Set(chunks.map(({ id }) => id));
   const snapshot: Omit<Specs.Snapshot, "revision"> = { project: facts.project, profile: facts.profile, version,
+    ...(facts.graphSchema === undefined ? {} : { graphSchema: facts.graphSchema }),
     documents: facts.documents.map((document) => ({ ...document, version })), chunks,
     edges: facts.edges.filter(({ src, dst }) => ids.has(src) && ids.has(dst)),
-    artifacts: facts.artifacts.filter(({ owner }) => ids.has(owner)), testCoverage: facts.testCoverage,
+    artifacts: facts.artifacts.filter(({ owner }) => ids.has(owner)),
+    testCoverage: facts.graphSchema === "ait-specgraph/2" ? facts.testCoverage.filter(({ test }) => ids.has(test)) : facts.testCoverage,
     interfaceExports: facts.interfaceExports.filter(({ boundary }) => ids.has(boundary)),
     dependencyUses: facts.dependencyUses.filter(({ boundaryConsumer, boundaryProvider }) => ids.has(boundaryConsumer) && ids.has(boundaryProvider)),
     retiring: opening ? [] : facts.retiring,
@@ -6063,14 +6313,28 @@ async function readIndexedDiscussionPrior(input: {
   const accepted = working.state.acceptedFiles.filter((entry) => entry.file === scope.file && entry.layer === scopeLayer(scope));
   if (accepted.length > 1) return lifecycleFailure("SOURCE_INVALID", "Target has multiple accepted source references", { file: scope.file });
   const reference = accepted[0]?.source ?? working.state.base;
-  const result = (snapshot: Specs.Snapshot): DiscussionPrior => ({ snapshot, reference, referenceRevision: reference.revision });
+  const result = (snapshot: Specs.Snapshot, navigation?: DiscussionNavigation): DiscussionPrior => ({
+    snapshot, reference, referenceRevision: reference.revision,
+    ...(navigation === undefined ? {} : { navigation }),
+  });
   const referenceInput = { project, version: header.version, source: reference };
   if (reference.path !== "project-docs/.meta/versions/" + header.version + ".yaml") {
     const previous = await readLayerSource(referenceInput, selected);
-    return previous.ok ? lifecycleSuccess(result(previous.data)) : previous;
+    if (!previous.ok) return previous;
+    if (previous.data.graphSchema !== "ait-specgraph/2" || !reference.path.startsWith("project-docs/.meta/changes/")) {
+      return lifecycleSuccess(result(previous.data));
+    }
+    const batchId = path.posix.basename(reference.path, ".yaml");
+    const revision = reference.selection?.sourceRevision ?? selected.history?.batches.find(({ id }) => id === batchId)?.candidateSemanticRevision;
+    if (revision === undefined) return lifecycleFailure("SOURCE_MISSING", "Accepted discussion lost its graph revision", { file: reference.path });
+    // The accepted body selection can omit navigation-only files. Recover the graph at that acceptance.
+    const graph = await readVersionChangeSource({ project, version: header.version, current: selected,
+      history: selected.history, revision, projection: "graph" });
+    return graph.ok ? lifecycleSuccess(result(previous.data, { nodes: graph.data.chunks.map(nodeFact), edges: graph.data.edges })) : graph;
   }
   if (header.basedOn === null) {
-    const empty = indexedDiscussionSnapshot({ ...selected, documents: [], graph: { nodes: [], edges: [], artifacts: [],
+    const empty = indexedDiscussionSnapshot({ ...selected, documents: [], graph: { graphSchema: selected.graph.graphSchema,
+      nodes: [], edges: [], artifacts: [],
       testCoverage: [], interfaceExports: [], dependencyUses: [] }, index: { documents: [], chunks: [] } }, selected.version, true);
     if (!empty.ok) return empty;
     const { revision: _revision, ...base } = empty.data;
@@ -6094,7 +6358,8 @@ async function readIndexedDiscussionPrior(input: {
   const available = new Set(priorGraph.chunks.filter(({ file }) => file === scope.file).map(({ id }) => id));
   if (available.size === 0) {
     const snapshot = indexedDiscussionSnapshot(metadata.data, selected.version, true);
-    return snapshot.ok ? lifecycleSuccess(result(snapshot.data)) : snapshot;
+    return snapshot.ok ? lifecycleSuccess(result(snapshot.data,
+      metadata.data.graph.graphSchema === "ait-specgraph/2" ? metadata.data.graph : undefined)) : snapshot;
   }
   const files = selectDiscussionSourceFiles({ snapshot: priorGraph, scope, targetChunks: targets.filter((id) => available.has(id)) });
   if (!files.ok) return files;
@@ -6102,7 +6367,8 @@ async function readIndexedDiscussionPrior(input: {
     expectedMutationRevision: metadata.data.mutationRevision });
   if (!previous.ok) return previous;
   const snapshot = indexedDiscussionSnapshot(previous.data, selected.version, true);
-  return snapshot.ok ? lifecycleSuccess(result(snapshot.data)) : snapshot;
+  return snapshot.ok ? lifecycleSuccess(result(snapshot.data,
+    previous.data.graph.graphSchema === "ait-specgraph/2" ? previous.data.graph : undefined)) : snapshot;
 }
 
 export async function reviewLayer(input: ReviewLayerInput): Protocol.AsyncResult<Discussion> {
@@ -6134,6 +6400,8 @@ async function reviewLayerFromContext(input: Required<ReviewLayerInput>, context
   if (!lifecycle.ok) return lifecycle;
   const allowed = requestAllowed(lifecycle.data, input.layer, input.request);
   if (!allowed.ok) return allowed;
+  const directScope = validateDirectDiscussionScope(facts, input.scope);
+  if (!directScope.ok) return directScope;
   if ("kind" in context) {
     if (input.scope.kind === "prd" || !isOrdinaryScope(facts, input.scope)) {
       const complete = await loadLayerCommandContext(input.project, header, context.working);
@@ -6152,10 +6420,22 @@ async function reviewLayerFromContext(input: Required<ReviewLayerInput>, context
   if (!downstream.ok) return downstream;
   const before = await discussionBefore(input.project, context, input.scope);
   if (!before.ok) return before;
-  const changes = downstream.data === null ? lifecycleSuccess<DiscussionUpstreamChange[]>([]) : await downstream.data.readChanges();
-  if (!changes.ok) return changes;
+  const neutral = { upstream: [] as DiscussionUpstreamChange[] };
+  const material = downstream.data !== null ? await downstream.data.readChanges() : lifecycleSuccess(neutral);
+  if (!material.ok) return material;
+  const prd = downstream.data === null && current.semantic.graphSchema === "ait-specgraph/2" && context.working !== null &&
+    input.scope.kind !== "prd" && scopeOriginId(input.scope) === undefined
+    ? await readDiscussionPrdChanges({ project: input.project, state: context.working.state, observed: current,
+        graph: current.semantic }) : lifecycleSuccess(null);
+  if (!prd.ok) return prd;
+  const testArtifact = downstream.data === null
+    ? await readDiscussionTestArtifact(input.project, directDiscussionTestBinding(current.semantic, input.scope))
+    : lifecycleSuccess(downstream.data.testArtifact);
+  if (!testArtifact.ok) return testArtifact;
+  const sources = { ...material.data, ...(prd.data === null ? {} : { prdChanges: prd.data.changes }),
+    ...(testArtifact.data === undefined ? {} : { testArtifact: testArtifact.data }) };
   return assembleLayerDiscussion({ input, lifecycle: lifecycle.data, current: current.semantic, facts: current.semantic,
-    mutationRevision: current.revision, before: before.data, downstream: downstream.data, changes: changes.data, source: source.data,
+    mutationRevision: current.revision, before: before.data, downstream: downstream.data, ...sources, source: source.data,
     ...(artifacts.data === undefined ? {} : { artifacts: artifacts.data }) });
 }
 
@@ -6180,6 +6460,9 @@ async function reviewIndexedDesign(input: {
   const files = selectDiscussionSourceFiles({ snapshot: facts, scope, targetChunks: downstream.data.writableTargets });
   if (!files.ok) return files;
   const sourceFiles = new Set(files.data);
+  if (facts.graphSchema === "ait-specgraph/2" && scope.kind === "fsd") {
+    for (const chunk of facts.chunks) if (chunk.layer === "prd" && chunk.role === "root") sourceFiles.add(chunk.file);
+  }
   const nodes = new Map(facts.chunks.map((chunk) => [chunk.id, chunk] as const));
   const includedByFile = new Map<Protocol.SpecFile, (typeof facts.chunks)[number][]>();
   const includeChunks = sortedUniqueStrings([...command.includeChunks, ...downstream.data.testChunks]);
@@ -6205,13 +6488,15 @@ async function reviewIndexedDesign(input: {
   if (!materialized.ok) return materialized;
   const current = indexedDiscussionSnapshot(materialized.data);
   if (!current.ok) return current;
-  const before = await readIndexedDiscussionPrior({ project: command.project, context: { ...context, selected: materialized.data }, scope, targets: downstream.data.binding.ready });
+  const before = await readIndexedDiscussionPrior({ project: command.project, context: { ...context, selected: materialized.data }, scope,
+    targets: facts.graphSchema === "ait-specgraph/2" ? downstream.data.writableTargets : downstream.data.binding.ready });
   if (!before.ok) return before;
   const changes = await downstream.data.readChanges(materialized.data);
   if (!changes.ok) return changes;
   const loaded = indexedLayerFacts(materialized.data);
   const discussion = assembleLayerDiscussion({ input: command, lifecycle, current: current.data, facts: loaded,
-    mutationRevision: selected.mutationRevision, before: before.data, downstream: downstream.data, changes: changes.data, source: null });
+    mutationRevision: selected.mutationRevision, before: before.data, downstream: downstream.data, ...changes.data, source: null,
+    ...(facts.graphSchema === "ait-specgraph/2" ? { navigation: materialized.data.graph } : {}) });
   if (discussion.ok) {
     context.selected = materialized.data;
     context.facts = loaded;
@@ -6222,16 +6507,21 @@ async function reviewIndexedDesign(input: {
 function assembleLayerDiscussion(input: {
   input: Required<ReviewLayerInput>; lifecycle: Pick<LayerLifecycleState, "version" | "instanceId" | "epochs">;
   current: Specs.Snapshot; facts: LayerApplyFacts; before: DiscussionPrior; mutationRevision: Specs.MutationRevision;
-  downstream: PreparedDownstreamDiscussion | null; changes: DiscussionUpstreamChange[];
-  source: LayerOriginSource | null; artifacts?: ArtifactSource[];
+  downstream: PreparedDownstreamDiscussion | null; upstream: DiscussionUpstreamChange[]; prdChanges?: ConfirmedPrdChanges;
+  source: LayerOriginSource | null; artifacts?: ArtifactSource[]; testArtifact?: ArtifactText;
+  navigation?: DiscussionNavigation;
 }): Protocol.Result<Discussion> {
   const { input: command, lifecycle, current, facts, before, downstream, source, artifacts } = input;
-  const testArtifact = downstream?.testArtifact;
+  const testArtifact = input.testArtifact ?? downstream?.testArtifact;
   const includeChunks = sortedUniqueStrings([...command.includeChunks, ...(downstream?.testChunks ?? [])]);
+  const navigation = (graph: DiscussionNavigation): DiscussionNavigation => ({ nodes: graph.nodes, edges: graph.edges });
   const bundleInput = { scope: command.scope, request: command.request, before: before.snapshot, current,
+    ...(input.navigation === undefined ? {} : { navigation: { current: navigation(input.navigation),
+      ...(before.navigation === undefined ? {} : { before: navigation(before.navigation) }) } }),
     ...(includeChunks.length === 0 ? {} : { includeChunks }),
     ...(artifacts === undefined ? {} : { artifactSources: artifacts }),
     ...(testArtifact === undefined ? {} : { testArtifact }),
+    ...(input.prdChanges === undefined ? {} : { prdChanges: input.prdChanges }),
     ...(downstream === null ? {} : { discussionTargets: downstream.writableTargets }) };
   const bundle = buildDiscussionInput(bundleInput);
   if (!bundle.ok) return bundle;
@@ -6257,10 +6547,11 @@ function assembleLayerDiscussion(input: {
   }
   return lifecycleSuccess({ mode: "discussion", version: lifecycle.version,
     input: { ...bundle.data, revision: facts.revision,
-      ...(downstream === null ? {} : { requiredDecisions: downstream.binding.ready }),
+      ...(downstream === null ? {} : { requiredDecisions: facts.graphSchema === "ait-specgraph/2"
+        ? downstream.writableTargets : downstream.binding.ready }),
       interfaceExports: active.exports, dependencyUses: active.uses,
       beforeInterfaceExports: old.exports, beforeDependencyUses: old.uses,
-      upstreamChanges: input.changes, ...(downstream === null ? {} : { targetStates: downstream.targetStates }) },
+      upstreamChanges: input.upstream, ...(downstream === null ? {} : { targetStates: downstream.targetStates }) },
     contextToken: encodeContextToken(payload) });
 }
 
@@ -6392,11 +6683,59 @@ export async function applyLayerDecisionInContext(input: ApplyLayerDecisionInput
 
 type CheckedLayerDecision = Required<ApplyLayerDecisionInput> & { token: ContextTokenPayload };
 
-function validateIndexedDiscussionScope(view: IndexedView, scope: SpecScope): Protocol.Result<null> {
+function validateDirectDiscussionScope(graph: DiscussionGraph, scope: SpecScope): Protocol.Result<null> {
+  if (graph.graphSchema !== "ait-specgraph/2" || scope.kind === "prd" || scopeOriginId(scope) !== undefined) return lifecycleSuccess(null);
+  const target = graph.chunks.filter(({ file }) => file === scope.file);
+  const roots = target.filter(({ role, containingChunk }) => role === "root" && containingChunk === null);
+  const root = roots[0];
+  if (target.length > 0 && (roots.length !== 1 || root?.layer !== scopeLayer(scope))) {
+    return lifecycleFailure("SOURCE_INVALID", "Discussion target must belong to one root in the current layer", { file: scope.file });
+  }
+  const parent = graph.chunks.find(({ id }) => id === scope.parent);
+  if (scope.kind === "fsd") {
+    const prdRoots = graph.chunks.filter(({ layer, role, containingChunk }) => layer === "prd" && role === "root" && containingChunk === null);
+    const prd = prdRoots[0];
+    if (prd === undefined || prdRoots.length !== 1) {
+      return lifecycleFailure("SOURCE_INVALID", "Top-level FSD discussion requires the unique current PRD root", { file: scope.file });
+    }
+    if (scope.parent !== undefined && (parent?.layer !== "prd" || parent.file !== prd.file)) {
+      return lifecycleFailure("DEPENDENCY_INVALID", "Top-level FSD discussion requires the actual PRD file", { file: scope.file, chunk: scope.parent });
+    }
+    const derives = graph.edges.filter(({ rel }) => rel === "derives");
+    if (root === undefined ? derives.length === 0
+      : derives.length === 1 && derives[0]!.src === prd.id && derives[0]!.dst === root.id) return lifecycleSuccess(null);
+    return lifecycleFailure("DEPENDENCY_INVALID", "Discussion does not select the top-level FSD owned by the current PRD root", { file: scope.file });
+  }
+  if (parent === undefined) return lifecycleFailure("SOURCE_MISSING", "Discussion has no real parent", { file: scope.file, chunk: scope.parent });
+  if (parent.layer !== "fsd" || parent.role !== "responsibility" || parent.file === scope.file) {
+    return lifecycleFailure("DEPENDENCY_INVALID", "Discussion parent must be the owning FSD responsibility", { file: scope.file, chunk: parent.id });
+  }
+  const structure = scope.kind === "tdd" ? "details" : "decomposes";
+  const members = new Set(graph.chunks.filter(({ file }) => file === parent.file).map(({ id }) => id));
+  if (graph.edges.some(({ rel, src }) => rel !== "depends_on" && rel !== "derives" && rel !== structure && members.has(src))) {
+    return lifecycleFailure("DEPENDENCY_INVALID", "The parent FSD uses a different structural role", { file: parent.file, chunk: parent.id });
+  }
+  if (root === undefined) {
+    if (scope.kind === "decompose" && (graph.chunks.some(({ id }) => id === scope.childRoot) ||
+        graph.edges.some(({ rel, src }) => rel === "decomposes" && src === parent.id))) {
+      return lifecycleFailure("SPEC_INVALID", "Decomposition cannot replace an existing child identity", { file: scope.file, chunk: scope.childRoot });
+    }
+    return lifecycleSuccess(null);
+  }
+  const ownership = graph.edges.filter(({ rel, dst }) => rel !== "depends_on" && dst === root.id);
+  if (ownership.length !== 1 || ownership[0]!.rel !== structure || ownership[0]!.src !== parent.id ||
+      scope.kind === "decompose" && scope.childRoot !== root.id) {
+    return lifecycleFailure("CONTEXT_TOKEN_STALE", "Discussion parent does not own the current target", { file: scope.file, chunk: parent.id });
+  }
+  return lifecycleSuccess(null);
+}
+
+function validateIndexedDiscussionScope(view: IndexedView, scope: SpecScope, facts: LayerApplyFacts): Protocol.Result<null> {
   if (scopeOriginId(scope) !== undefined || !scope.file.startsWith(scopeLayer(scope) + "/") ||
       !scope.file.endsWith(".md") || !isCanonicalArtifactSourcePath(scope.file)) {
     return lifecycleFailure("SPEC_INVALID", "Discussion does not identify a current specification target", { file: scope.file });
   }
+  if (view.graph.graphSchema === "ait-specgraph/2") return validateDirectDiscussionScope(facts, scope);
   const target = view.graph.nodes.filter((node) => node.file === scope.file);
   if (scope.kind === "prd" || scope.parent === undefined) return lifecycleSuccess(null);
   const parentId = scope.parent;
@@ -6473,7 +6812,7 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   }
   const sources = indexedDiscussionSources(selected, token, reference);
   if (!sources.ok) return sources;
-  const owned = validateIndexedDiscussionScope(selected, scope);
+  const owned = validateIndexedDiscussionScope(selected, scope, context.facts);
   if (!owned.ok) return owned;
   const downstream = await verifyIndexedDownstreamDiscussion({ view: selected, facts: context.facts, state, token });
   if (!downstream.ok) return downstream;
@@ -6521,14 +6860,23 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   if (!scoped.ok) return scoped;
   const moduleTest = downstream.data?.moduleTest;
   const coveredModuleTest = moduleTest !== undefined && sources.data.targetChunks?.includes(moduleTest.id) ? moduleTest : undefined;
-  const selectedDecision = selectedOrdinaryDecision(token.downstream, scope, beforeFacts, changes, coveredModuleTest);
+  const directTest = downstream.data?.directTest;
+  const selectedDecision = selectedOrdinaryDecision(token.downstream, scope, beforeFacts, changes, coveredModuleTest,
+    directTest !== undefined && sources.data.targetChunks?.includes(directTest) ? directTest : undefined,
+    downstream.data?.directFile);
   if (!selectedDecision.ok) return selectedDecision;
   const migrationDispositions = discussedMigrationDispositions({ snapshot: beforeFacts, layer, includeChunks: input.includeChunks,
     changes, indexedDiscussion: { scope, originalFiles: sources.data.originalFiles } });
   if (!migrationDispositions.ok) return migrationDispositions;
   const artifacts = await selectedArtifactSources({ current: { semantic: beforeFacts }, layer, scope, paths: input.includeArtifactPaths });
   if (!artifacts.ok) return artifacts;
-  if (token.indexedDiscussion?.artifacts !== indexedDiscussionArtifacts(artifacts.data ?? [])) {
+  const observedTest = beforeFacts.migration === undefined ? lifecycleSuccess(undefined)
+    : await readDiscussionTestArtifact(project, directDiscussionTestBinding(beforeFacts, scope));
+  if (!observedTest.ok) return observedTest;
+  if (observedTest.data?.state === "unreadable") return lifecycleFailure("READ_FAILED", "The bound test artifact is unreadable", {
+    issues: [observedTest.data.issue], file: observedTest.data.target,
+  });
+  if (token.indexedDiscussion?.artifacts !== indexedDiscussionArtifacts(artifacts.data ?? [], observedTest.data)) {
     return lifecycleFailure("CONTEXT_TOKEN_STALE", "Selected migration artifact changed after discussion");
   }
   const removed = changes.graph.nodes.remove[0];
@@ -6697,27 +7045,39 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
     ? await prepareDownstreamDiscussion({ project: input.project, scope: input.token.scope, current: current.data.semantic,
         observed: current.data, state: working.state }) : lifecycleSuccess(null);
   if (!downstream.ok) return downstream;
-  const testArtifact = downstream.data?.testArtifact;
+  const observedTest = downstream.data === null
+    ? await readDiscussionTestArtifact(input.project, directDiscussionTestBinding(current.data.semantic, input.token.scope))
+    : lifecycleSuccess(downstream.data.testArtifact);
+  if (!observedTest.ok) return observedTest;
+  const testArtifact = observedTest.data;
   if (testArtifact?.state === "unreadable") return lifecycleFailure("READ_FAILED", "The bound test artifact is unreadable", {
     issues: [testArtifact.issue], file: testArtifact.target,
   });
   if (!semanticEqual(input.token.downstream ?? null, downstream.data?.binding ?? null)) {
     return lifecycleFailure("CONTEXT_TOKEN_STALE", "The selected upper-layer sources or test artifact changed after discussion", { file: input.token.scope.file });
   }
+  const scopedPrd = current.data.semantic.graphSchema === "ait-specgraph/2" &&
+    input.token.scope.kind !== "prd" && scopeOriginId(input.token.scope) === undefined;
+  const prd = scopedPrd ? await readDiscussionPrdChanges({ project: input.project, state: working.state,
+    observed: current.data, graph: current.data.semantic }) : lifecycleSuccess(null);
+  if (!prd.ok) return prd;
   const includeChunks = sortedUniqueStrings([...input.includeChunks, ...(downstream.data?.testChunks ?? [])]);
   const bundleInput = { scope: input.token.scope, request: input.request,
     before: before.data.snapshot, current: current.data.semantic,
     ...(includeChunks.length === 0 ? {} : { includeChunks }),
     ...(artifacts.data === undefined ? {} : { artifactSources: artifacts.data }),
     ...(testArtifact === undefined ? {} : { testArtifact }),
+    ...(prd.data === null ? {} : { prdChanges: prd.data.changes }),
     ...(downstream.data === null ? {} : { discussionTargets: downstream.data.writableTargets }) };
   const prepared = prepareDiscussionInput(bundleInput);
   if (!prepared.ok) return prepared;
   const matches = tokenMatches(input.token, { bundle: prepared.data.input, sourceBeforeRevision: before.data.referenceRevision });
   if (!matches.ok) return matches;
   const scope = input.token.scope;
+  const directScope = validateDirectDiscussionScope(current.data.semantic, scope);
+  if (!directScope.ok) return directScope;
   const selectedDecision = selectedOrdinaryDecision(input.token.downstream, scope, current.data.semantic, input.changes,
-    downstream.data?.moduleTest);
+    downstream.data?.moduleTest, downstream.data?.directTest, downstream.data?.directFile);
   if (!selectedDecision.ok) return selectedDecision;
   const decisionBundle = prepared.data.withDecisions(input.changes.decisions);
   if (!decisionBundle.ok) return decisionBundle;

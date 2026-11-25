@@ -240,7 +240,10 @@ const STRICT_TDD_CHUNK = [
 	"",
 ].join("\n");
 
-function makeStrictSemanticSnapshot(project: Protocol.ProjectContext): Specs.Snapshot {
+function makeStrictSemanticSnapshot(
+	project: Protocol.ProjectContext,
+	graphSchema: Specs.Snapshot["graphSchema"],
+): Specs.Snapshot {
 	const tdd = modelDocument(
 		"tdd/mixed.md",
 		BASELINE_VERSION,
@@ -275,6 +278,7 @@ function makeStrictSemanticSnapshot(project: Protocol.ProjectContext): Specs.Sna
 		}],
 	);
 	return rehashSnapshot({
+		...(graphSchema === undefined ? {} : { graphSchema }),
 		profile: "spec-evolution/1",
 		project,
 		version: BASELINE_VERSION,
@@ -315,7 +319,7 @@ async function makeStrictSearchFixture(): Promise<StrictSearchFixture> {
 		await readMutationSnapshot({ project: requestedProject, version: BASELINE_VERSION }),
 		"read empty strict search state",
 	);
-	const desired = makeStrictSemanticSnapshot(before.semantic.project);
+	const desired = makeStrictSemanticSnapshot(before.semantic.project, before.semantic.graphSchema);
 	const materialized = resultData(
 		materializeSpecStorage({
 			before,

@@ -1,5 +1,5 @@
 // [TDD]-specgraph_tests — 图存储、纯模型、组合读取与查询的模块验收。
-// 同时覆盖 legacy-v019 历史读取与 spec-evolution/1 的真实业务门禁。
+// 同时覆盖 legacy-v019、历史 ait-specgraph/1 和现行 ait-specgraph/2。
 //
 // v0.5 形态约束（与 Python 版 specgraph.py 一致）：
 // - `specs` 是**数组**（按 uri 排序），节点身份是 uri，索引靠 `.find()`/位置而非字符串键；
@@ -28,6 +28,7 @@ import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import * as documentParser from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
+  encodeIndexedGraph,
   hashChangeBatch,
   hashEvidence,
   hashHistory,
@@ -1954,7 +1955,7 @@ describe("真实语料", () => {
 });
 
 // ---------------------------------------------------------------------------
-// spec-evolution/1 — parent SpecGraph model + store acceptance
+// ait-specgraph/1 — historical parent SpecGraph model + store acceptance
 //
 // This fixture deliberately starts from emptySpecState, creates an isolated
 // working view through the production materializer and commitWriteSet,
@@ -2173,6 +2174,24 @@ function parentEmptyWorkingPrestate(
   return {
     ...mutationWithoutRevision,
     revision: parentData(hashMutation(mutationWithoutRevision), "hash empty working mutation"),
+  };
+}
+
+function historicalParentEmptyState(project: Protocol.ProjectContext) {
+  const { snapshot, writes } = parentData(emptySpecState({ project }), "initialize fixture layout");
+  const { graphSchema: _schema, revision: _revision, ...semantic } = snapshot;
+  const bytes = parentData(encodeIndexedGraph({
+    nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+  }), "encode the historical ait-specgraph/1 envelope");
+  const graphPath = parentLayout({ kind: "baseline" }).graphPath;
+  expect(writes.changes.filter((write) => write.path === graphPath)).toHaveLength(1);
+  return {
+    snapshot: { ...semantic, revision: parentData(hashSnapshot(semantic), "hash the historical empty snapshot") },
+    writes: {
+      ...writes,
+      changes: writes.changes.map((write) => write.path === graphPath && write.action === "write"
+        ? { ...write, bytes } : write),
+    },
   };
 }
 
@@ -2428,7 +2447,7 @@ async function parentIntegratedFixture(design?: {
   const fixture = parentProject();
   const version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
   const commits: ParentCommitResult[] = [];
-  const empty = parentData(emptySpecState({ project: fixture.project }), "emptySpecState");
+  const empty = historicalParentEmptyState(fixture.project);
   commits.push(await parentCommitWrites({
     project: fixture.project,
     writeSets: [empty.writes],
@@ -2439,6 +2458,7 @@ async function parentIntegratedFixture(design?: {
     version: { kind: "baseline" },
   }), "read initialized baseline");
 
+  expect(baseline.semantic.graphSchema).toBeUndefined();
   const workingPrestate = parentEmptyWorkingPrestate(baseline, version);
   const materializedWorking = parentData(materializeSpecStorage({
     before: workingPrestate,
@@ -2536,7 +2556,9 @@ describe("quality_specgraph_tests", () => {
     const first = parentData(emptySpecState(input), "ordinary empty-state request");
     const second = parentData(emptySpecState({ project: { ...project } }), "equivalent ordinary request");
     expect(first).toEqual(second);
-    expect(first.snapshot).toMatchObject({ chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [] });
+    expect(first.snapshot).toMatchObject({
+      graphSchema: "ait-specgraph/2", chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [],
+    });
     expect(first.writes.changes).toHaveLength(4);
     expect(first.writes.changes.every((change) => change.action === "write" && change.before.state === "absent")).toBe(true);
     expect(first.writes.changes.map((change) => [change.path, change.action === "write" ? Buffer.from(change.bytes).toString("hex") : null]))
@@ -2766,7 +2788,7 @@ describe("module_specgraph_specgraph_tests | captured semantic reads", () => {
 
   it("preserves missing-root error priority for an actual empty stored view without accepting malformed earlier graph data", async () => {
     const fixture = parentProject(), version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
-    const empty = parentData(emptySpecState({ project: fixture.project }), "initialize missing-root baseline");
+    const empty = historicalParentEmptyState(fixture.project);
     await parentCommitWrites({ project: fixture.project, writeSets: [empty.writes], label: "commit baseline for missing-root case" });
     const baseline = parentData(await readMutationSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "read empty real baseline");
     const prestate = parentEmptyWorkingPrestate(baseline, version);
@@ -4098,7 +4120,7 @@ async function withIndexedParent<T>(run: (fixture: {
 
   // Import one historical baseline. All edits under test enter through the current lifecycle.
   const { project } = parentProject();
-  const empty = parentData(emptySpecState({ project }), "initialize managed baseline");
+  const empty = historicalParentEmptyState(project);
   await parentCommitWrites({ project, writeSets: [empty.writes], label: "save baseline skeleton" });
   const emptyBaseline = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_BASELINE }), "empty baseline state");
   // The original full-text projection has a fixed semantic identity for the empty baseline.
@@ -4125,10 +4147,31 @@ async function withIndexedParent<T>(run: (fixture: {
         ].join("\n"), "utf8") },
     ],
   }] });
+  fs.mkdirSync(parentProjectFile(project, archiveLayout.documentsRoot), { recursive: true });
+  return withParentGitIsolation(project, async (template) => {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: path.dirname(project.docsRoot), stdio: "pipe" });
+    git("init", "--quiet");
+    git("config", "core.autocrlf", "false");
+    git("config", "core.hooksPath", template);
+    git("add", "--", ".");
+    git("-c", "user.name=AIT Fixture", "-c", "user.email=ait@example.invalid", "commit", "--quiet", "-m", "historical shared specification");
+    git("tag", "ait/v0.1");
+    const priorState = parentData(await readSpecSnapshot({ project, version: INDEXED_PARENT_BASELINE }), "read historical baseline");
+    expect(priorState.revision).toBe(original.revision);
+    expect(priorState.projection).toBeUndefined();
+    expect(parentData(await openVersion({ project, version: INDEXED_PARENT_VERSION.id }), "open inherited version"))
+      .toMatchObject({ phase: "empty", basedOn: prior.id });
+    return await run({ project, original, neighbor: neighbor.content });
+  });
+}
+
+async function withParentGitIsolation<T>(
+  project: Protocol.ProjectContext,
+  run: (template: string) => Promise<T>,
+): Promise<T> {
   const home = path.join(project.cwd, "git-home");
   const template = path.join(home, "template");
   fs.mkdirSync(template, { recursive: true });
-  fs.mkdirSync(parentProjectFile(project, archiveLayout.documentsRoot), { recursive: true });
   const environment = {
     HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home,
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(home, "config"), GIT_CONFIG_COUNT: "0",
@@ -4143,19 +4186,7 @@ async function withIndexedParent<T>(run: (fixture: {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    const git = (...args: string[]) => execFileSync("git", args, { cwd: path.dirname(project.docsRoot), stdio: "pipe" });
-    git("init", "--quiet");
-    git("config", "core.autocrlf", "false");
-    git("config", "core.hooksPath", template);
-    git("add", "--", ".");
-    git("-c", "user.name=AIT Fixture", "-c", "user.email=ait@example.invalid", "commit", "--quiet", "-m", "historical shared specification");
-    git("tag", "ait/v0.1");
-    const priorState = parentData(await readSpecSnapshot({ project, version: INDEXED_PARENT_BASELINE }), "read historical baseline");
-    expect(priorState.revision).toBe(original.revision);
-    expect(priorState.projection).toBeUndefined();
-    expect(parentData(await openVersion({ project, version: INDEXED_PARENT_VERSION.id }), "open inherited version"))
-      .toMatchObject({ phase: "empty", basedOn: prior.id });
-    return await run({ project, original, neighbor: neighbor.content });
+    return await run(template);
   } finally {
     for (const [name, value] of Object.entries(previousEnvironment)) {
       if (value === undefined) delete process.env[name];
@@ -4622,5 +4653,225 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
         issues: expect.arrayContaining([expect.objectContaining({ file: INDEXED_PARENT_CHILD, chunk: INDEXED_PARENT_CHILD_EDGE.dst })]) } });
       expect(parentTreeSnapshot(project.cwd)).toEqual(damaged);
     });
+  });
+});
+
+const DIRECT_PARENT_ROOT = "[FSD]-parent";
+const DIRECT_PARENT_TEST = "[FSD]-parent:TEST";
+const DIRECT_ENGINE_ROOT = "[TDD]-parent_engine";
+const DIRECT_ENGINE_DESIGN = "[TDD]-parent_engine:design";
+const DIRECT_ENGINE_TEST = "[TDD]-parent_engine:TEST";
+const DIRECT_PRD_DETAIL = "[PRD]-parent:trace";
+const DIRECT_PARENT_EDGES: Specs.Edge[] = [
+  { src: "[PRD]-parent", dst: DIRECT_PARENT_ROOT, rel: "derives" },
+  INDEXED_PARENT_CHILD_EDGE,
+  { src: INDEXED_PARENT_DEPENDENCY.src, dst: DIRECT_ENGINE_ROOT, rel: "details" },
+  { src: INDEXED_PARENT_DEPENDENCY.dst, dst: "[TDD]-parent_provider", rel: "details" },
+  INDEXED_PARENT_DEPENDENCY,
+];
+
+function directParentDesign() {
+  const { definitions: historical, changes: historicalChanges } = parentRecursiveChanges();
+  const definitions = historical.filter(({ file }) => file !== INDEXED_PARENT_TEST_TDD &&
+    file !== "tdd/[TDD]-parent_child_tests.md");
+  const leaf = definitions.find(({ id }) => id === INDEXED_PARENT_DEPENDENCY.src)!;
+  leaf.content += "export interface ParentLeaf { read(): string }\n";
+  const unit = definitions.findIndex(({ id }) => id === DIRECT_ENGINE_TEST);
+  definitions[unit]!.after = DIRECT_ENGINE_DESIGN;
+  definitions.splice(unit, 0, {
+    id: DIRECT_ENGINE_DESIGN, file: INDEXED_PARENT_IMPLEMENTATION_TDD, layer: "tdd",
+    containingChunk: DIRECT_ENGINE_ROOT, role: "responsibility", after: DIRECT_ENGINE_ROOT,
+    content: "<!-- @id:[TDD]-parent_engine:design -->\n## Internal design\nRead the captured graph without writes.\n",
+  });
+  definitions.push(parentRequirement(DIRECT_PRD_DETAIL, "[PRD]-parent"));
+  const changes = parentChangeSet(definitions);
+  changes.graph.add = structuredClone(DIRECT_PARENT_EDGES);
+  changes.graph.artifactBindings.set = [
+    { owner: DIRECT_ENGINE_ROOT, target: "src/parent-engine.ts" },
+    { owner: "[TDD]-parent_provider", target: "src/parent-provider.ts" },
+    { owner: DIRECT_PARENT_TEST, target: "tests/parent-module.test.ts" },
+    { owner: "[FSD]-parent-engine:TEST", target: "tests/parent-child.test.ts" },
+    { owner: DIRECT_ENGINE_TEST, target: "tests/parent-engine.test.ts" },
+    { owner: "[TDD]-parent_provider:TEST", target: "tests/parent-provider.test.ts" },
+  ];
+  changes.graph.testCoverage.set = historicalChanges.graph.testCoverage.set
+    .filter(({ test }) => test !== "[TDD]-specgraph_tests:TEST" && test !== "[TDD]-parent_child_tests:TEST")
+    .map((coverage) => ({
+      ...coverage,
+      testTdds: [],
+      requiredRuns: coverage.requiredRuns.map(({ id }) => ({
+        id, scenario: coverage.kind === "module" ? coverage.test : null,
+      })),
+    }));
+  changes.graph.dependencyUses.set = [indexedParentDependencyUse(INDEXED_PARENT_DEPENDENCY)];
+  return { definitions, changes };
+}
+
+async function directParentProject(files: Protocol.SpecFile[] = []) {
+  const { project } = parentProject();
+  const empty = parentData(emptySpecState({ project }), "prepare a new direct TEST project");
+  expect(empty.snapshot.graphSchema).toBe("ait-specgraph/2");
+  await parentCommitWrites({ project, writeSets: [empty.writes], label: "initialize direct TEST baseline" });
+  const version = { kind: "version", id: "v0.1" } as const;
+  const opened = await withParentGitIsolation(project, () => openVersion({ project, version: version.id }));
+  expect(parentData(opened, "open first direct TEST version")).toMatchObject({ phase: "empty", basedOn: null });
+  const before = parentData(await readMutationSnapshot({ project, version, scope: { ids: [], files } }),
+    "read the actual first working graph");
+  expect(before.graph).toMatchObject({ graphSchema: "ait-specgraph/2", nodes: [], edges: [] });
+  return { project, version, before };
+}
+
+function directParentProposal(before: IndexedView, changes: Specs.ChangeSet) {
+  return proposeSpecChange({ before, changes, validation: indexedParentValidation(before) });
+}
+
+async function saveDirectParent(before: IndexedView, changes: Specs.ChangeSet): Promise<void> {
+  const proposal = parentData(directParentProposal(before, changes), "propose the direct TEST specification");
+  expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+  expect(proposal.batch).not.toBeNull();
+  parentData(await commitWriteSet({ writeSet: proposal.writes }), "save the actual direct TEST graph and specifications");
+}
+
+describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
+  it("round-trips the three structural relations and a sibling dependency with separate TEST scope and file owners", async () => {
+    const { definitions, changes } = directParentDesign();
+    const { project, version, before } = await directParentProject([...new Set(definitions.map(({ file }) => file))]);
+    await saveDirectParent(before, changes);
+    const saved = parentTreeSnapshot(project.cwd);
+    const snapshot = parentData(await readSpecSnapshot({ project, version }), "read the saved /2 specification");
+    expect(snapshot.graphSchema).toBe("ait-specgraph/2");
+    expect(triplesOf(snapshot.edges)).toEqual(triplesOf(DIRECT_PARENT_EDGES));
+
+    const { graph } = parentData(await readStoredGraph({ project, version: version.id }), "export the saved /2 graph");
+    const idsByUri = new Map(graph.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
+    expect(triplesOf(graph.edges.map(({ src, dst, rel }) => ({ src: idsByUri.get(src)!, dst: idsByUri.get(dst)!, rel }))))
+      .toEqual(triplesOf(DIRECT_PARENT_EDGES));
+    for (const { id } of definitions) {
+      const expected = DIRECT_PARENT_EDGES.filter(({ src, dst }) => src === id || dst === id);
+      const result = parentData(await querySpecRelations({ project, version: version.id, target: id }), "query actual /2 relations");
+      expect(result.found, id).toBe(true);
+      expect(triplesOf(result.edges), id).toEqual(triplesOf(expected));
+    }
+
+    for (const { owner, kind, file, fsd, root, target } of [
+      { owner: DIRECT_ENGINE_ROOT, kind: "tdd-root", file: INDEXED_PARENT_IMPLEMENTATION_TDD,
+        fsd: INDEXED_PARENT_CHILD, root: null, target: "src/parent-engine.ts" },
+      { owner: DIRECT_PARENT_TEST, kind: "fsd-test", file: INDEXED_PARENT_MODULE,
+        fsd: INDEXED_PARENT_MODULE, root: DIRECT_PARENT_ROOT, target: "tests/parent-module.test.ts" },
+      { owner: DIRECT_ENGINE_TEST, kind: "tdd-test", file: INDEXED_PARENT_IMPLEMENTATION_TDD,
+        fsd: INDEXED_PARENT_CHILD, root: DIRECT_ENGINE_ROOT, target: "tests/parent-engine.test.ts" },
+    ] as const) {
+      const node = nodeById(graph, owner);
+      expect(node?.metadata).toMatchObject({ containingChunk: root, artifact_binding: { owner, target } });
+      expect(node?.metadata["artifact_binding"]).toEqual({ owner, target });
+      expect(parentData(resolveArtifact({ snapshot, owner }), "resolve by the real owner"))
+        .toMatchObject({ owner, ownerKind: kind, ownerFile: file, fsd, target });
+      expect(snapshot.chunks.find(({ id }) => id === owner)?.content).toContain('target_file: "' + target + '"');
+    }
+    for (const [test, kind, subjects, targetFile] of [
+      [DIRECT_PARENT_TEST, "module", ["[FSD]-parent:engine"], "tests/parent-module.test.ts"],
+      [DIRECT_ENGINE_TEST, "unit", [DIRECT_ENGINE_ROOT], "tests/parent-engine.test.ts"],
+    ] as const) {
+      expect(nodeById(graph, test)?.metadata["test_coverage"]).toMatchObject({ test, kind, subjects, testTdds: [] });
+      const scope = parentData(readTestScope({ snapshot, target: test }), "read TEST coverage separately from edges");
+      expect(scope.pending).toEqual([]);
+      expect(scope.targets).toEqual([expect.objectContaining({ id: test, kind, targetFile, subjectChunks: subjects })]);
+    }
+    expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+  });
+
+  it("rejects extra structural edges, a cross-parent dependency and a duplicate target before writing", async () => {
+    const { definitions, changes } = directParentDesign();
+    const { project, version, before } = await directParentProject([...new Set(definitions.map(({ file }) => file))]);
+    const saved = parentTreeSnapshot(project.cwd);
+    const original = structuredClone(before);
+    for (const { edge, file, code } of [
+      { edge: { src: DIRECT_PRD_DETAIL, dst: DIRECT_PARENT_ROOT, rel: "derives" }, file: INDEXED_PARENT_MODULE, code: "SPEC_INVALID" },
+      { edge: { src: INDEXED_PARENT_DEPENDENCY.src, dst: DIRECT_ENGINE_DESIGN, rel: "details" },
+        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
+      { edge: { src: DIRECT_PARENT_TEST, dst: DIRECT_ENGINE_ROOT, rel: "details" },
+        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
+      { edge: { src: INDEXED_PARENT_DEPENDENCY.src, dst: DIRECT_ENGINE_TEST, rel: "details" },
+        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
+      { edge: { src: INDEXED_PARENT_DEPENDENCY.dst, dst: DIRECT_ENGINE_ROOT, rel: "details" },
+        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
+      { edge: { src: "[FSD]-parent:engine", dst: INDEXED_PARENT_DEPENDENCY.dst, rel: "depends_on" },
+        file: INDEXED_PARENT_CHILD, code: "DEPENDENCY_INVALID" },
+    ] as const) {
+      const invalid = structuredClone(changes);
+      invalid.graph.add.push(edge);
+      expectIndexedParentBlock(directParentProposal(before, invalid), {
+        code, severity: "block", file, chunk: edge.dst, field: "changes.graph",
+      });
+      expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+    }
+    const collision = structuredClone(changes);
+    collision.graph.artifactBindings.set.find(({ owner }) => owner === DIRECT_ENGINE_TEST)!.target = "src/parent-engine.ts";
+    const duplicate = directParentProposal(before, collision);
+    expectIndexedParentBlock(duplicate, { code: "TARGET_NOT_UNIQUE", severity: "block",
+      file: INDEXED_PARENT_IMPLEMENTATION_TDD, field: "changes.graph.artifactBindings" });
+    const issues = duplicate.ok ? duplicate.data.report.issues : duplicate.details?.issues;
+    expect(issues?.find(({ code }) => code === "TARGET_NOT_UNIQUE")?.message).toContain("src/parent-engine.ts");
+    expect(before).toEqual(original);
+    expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+    const result = parentData(await querySpecRelations({ project, version: version.id, target: DIRECT_ENGINE_ROOT }),
+      "read the still-empty working graph after the rejected batches");
+    expect(result).toMatchObject({ found: false, edges: [] });
+    expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+  });
+
+  it("rejects structural and sibling dependency cycles and retains the effective valid graph", async () => {
+    const { definitions, changes } = directParentDesign();
+    const cycleRoots = ["[FSD]-cycle_a", "[FSD]-cycle_b"];
+    const cycleFiles = cycleRoots.map((root) => "fsd/" + root + ".md");
+    const files = [...new Set([...definitions.map(({ file }) => file), ...cycleFiles])];
+    const { project, version, before } = await directParentProject(files);
+    const emptyInput = structuredClone(before);
+    const emptyFiles = parentTreeSnapshot(project.cwd);
+    const cyclicModules = cycleRoots.flatMap((root, i): ParentChunkDefinition[] => {
+      const file = cycleFiles[i]!;
+      const member = root + ":next";
+      return [
+        { id: root, file, layer: "fsd", role: "root", containingChunk: null, after: null,
+          content: ["<!-- @id:" + root + " -->", "## Cyclic module", "### 对外接口", ""].join("\n") },
+        { id: member, file, layer: "fsd", role: "responsibility", containingChunk: root, after: root,
+          content: ["<!-- @id:" + member + " -->", "## Recursion", "### 对外接口", ""].join("\n") },
+      ];
+    });
+    const structure = structuredClone(changes);
+    const additions = parentChangeSet(cyclicModules);
+    structure.decisions.push(...additions.decisions);
+    structure.graph.nodes.set.push(...additions.graph.nodes.set);
+    structure.graph.add.push(
+      { src: cycleRoots[0] + ":next", dst: cycleRoots[1]!, rel: "decomposes" },
+      { src: cycleRoots[1] + ":next", dst: cycleRoots[0]!, rel: "decomposes" },
+    );
+    const proposedStructure = directParentProposal(before, structure);
+    expectIndexedParentBlock(proposedStructure, { code: "SPEC_CYCLE", severity: "block" });
+    const structureIssues = proposedStructure.ok ? proposedStructure.data.report.issues : proposedStructure.details?.issues;
+    for (const id of cycleRoots) expect(structureIssues?.find(({ code }) => code === "SPEC_CYCLE")?.message).toContain(id);
+    expect(before).toEqual(emptyInput);
+    expect(parentTreeSnapshot(project.cwd)).toEqual(emptyFiles);
+
+    await saveDirectParent(before, changes);
+    const scope = { ids: [], files: [INDEXED_PARENT_CHILD] };
+    const read = () => readMutationSnapshot({ project, version, scope });
+    const current = parentData(await read(), "capture the valid direct graph");
+    const original = structuredClone(current);
+    const saved = parentTreeSnapshot(project.cwd);
+    const closing: Specs.Edge = { src: INDEXED_PARENT_DEPENDENCY.dst, dst: INDEXED_PARENT_DEPENDENCY.src, rel: "depends_on" };
+    const dependency = parentEmptyChanges();
+    dependency.graph.add = [closing];
+    dependency.graph.dependencyUses.set = [{ consumer: closing.src, provider: closing.dst, symbols: ["ParentLeaf"],
+      boundaryConsumer: closing.src, boundaryProvider: closing.dst }];
+    const proposedDependency = directParentProposal(current, dependency);
+    expectIndexedParentBlock(proposedDependency, { code: "DEPENDENCY_CYCLE", severity: "block", file: INDEXED_PARENT_CHILD });
+    const dependencyIssues = proposedDependency.ok ? proposedDependency.data.report.issues : proposedDependency.details?.issues;
+    for (const id of [closing.src, closing.dst]) {
+      expect(dependencyIssues?.find(({ code }) => code === "DEPENDENCY_CYCLE")?.message).toContain(id);
+    }
+    expect(current).toEqual(original);
+    expect(parentData(await read(), "read after the dependency cycle rejection")).toEqual(original);
+    expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
   });
 });

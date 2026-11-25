@@ -31,6 +31,7 @@ import {
   createSourceResolver,
   resolveRetiringSourceProfile,
   resolveSources,
+  type ResolveInput,
   type SourceResolver,
 } from "../context/sources.js";
 import {
@@ -63,6 +64,7 @@ import { specType } from "../specgraph/graph-model.js";
 import { readMutationSnapshot, readVersionIdentity } from "../specgraph/snapshot.js";
 import { queryConfirmedImpact, type ConfirmedImpactBatch } from "../specgraph/queries.js";
 import {
+  effectiveVersionBatches,
   layerFileDesignFingerprint,
   readFinalAcceptanceSources,
   readLayerConfirmations,
@@ -70,6 +72,7 @@ import {
   readLayerRound,
   readLayerSource,
   readLayerWorkingState,
+  readVersionChangeSource,
   type LayerAcceptedFile,
   type LayerAcceptedSource,
   type LayerConfirmedGraph,
@@ -327,8 +330,28 @@ function validateDelivery(root: ProjectRoot, delivery: GenerationDeliveryInput, 
   }
 }
 
+function hasLegacyGenerationOwner<T extends Pick<GenerationDeliveryRecord, "tdd_root" | "owner" | "ownerFile">>(
+  value: T,
+): value is T & { tdd_root: string } {
+  return value.owner === undefined && value.ownerFile === undefined &&
+    typeof value.tdd_root === "string" && value.tdd_root.length > 0;
+}
+
+function legacyGenerationDeliveries(deliveries: readonly GenerationDeliveryRecord[]): (GenerationDeliveryRecord & { tdd_root: string })[] {
+  return deliveries.filter((entry): entry is GenerationDeliveryRecord & { tdd_root: string } => {
+    if (entry.owner !== undefined || entry.ownerFile !== undefined) return false;
+    if (!hasLegacyGenerationOwner(entry)) {
+      throw new GenerationError("GENERATION_SPEC_CHANGED", "旧格式交付记录缺少有效的 TDD 根");
+    }
+    return true;
+  });
+}
+
 export function issueGenerationToken(root: ProjectRoot, delivery: GenerationDeliveryInput): string {
   delivery = GenerationDeliveryInputSchema.parse(delivery);
+  if (!hasLegacyGenerationOwner(delivery)) {
+    throw new GenerationError("GENERATION_TOKEN_INVALID", "旧格式生成交付必须绑定非空的 TDD 根");
+  }
   const session = createCodegenReadSession(root, delivery.version);
   const bundle = session.prepare(delivery.tdd_root);
   if (bundle.version !== delivery.version || bundle.tddRoot !== delivery.tdd_root ||
@@ -339,7 +362,7 @@ export function issueGenerationToken(root: ProjectRoot, delivery: GenerationDeli
   if (store.version?.merged) throw new GenerationError("GENERATION_TOKEN_STALE", "已合入版本不能签发生成令牌");
   validateDelivery(root, delivery, bundle);
   const epoch = store.state?.epoch ?? crypto.randomUUID();
-  const record: GenerationDeliveryRecord = {
+  const record = {
     delivery_id: crypto.randomUUID(),
     token_digest: "",
     version: bundle.version,
@@ -350,13 +373,15 @@ export function issueGenerationToken(root: ProjectRoot, delivery: GenerationDeli
     spec_fingerprint: specFingerprint(store, bundle, epoch, session),
     before_artifact: readArtifact(root, bundle.targetFile),
     receipt: null,
-  };
+  } satisfies GenerationDeliveryRecord;
   const token = `gen-v1.${epoch}.${crypto.randomBytes(32).toString("hex")}`;
   record.token_digest = digest(token);
-  const deliveries = (store.state?.deliveries ?? []).filter((entry) => entry.tdd_root !== record.tdd_root);
-  deliveries.push(record);
-  deliveries.sort((a, b) => compare(a.tdd_root, b.tdd_root));
-  saveStore(root, store, { epoch, deliveries });
+  const existing = store.state?.deliveries ?? [];
+  const legacy = legacyGenerationDeliveries(existing).filter(entry => entry.tdd_root !== record.tdd_root);
+  legacy.push(record);
+  legacy.sort((a, b) => compare(a.tdd_root, b.tdd_root));
+  const direct = existing.filter(entry => entry.owner !== undefined);
+  saveStore(root, store, { epoch, deliveries: [...legacy, ...direct] });
   return token;
 }
 
@@ -377,6 +402,9 @@ function currentBundle(
   record: GenerationDeliveryRecord,
   getSession: () => CodegenReadSession,
 ): { bundle: CodegenBundle; session: CodegenReadSession } {
+  if (!hasLegacyGenerationOwner(record)) {
+    throw new GenerationError("GENERATION_SPEC_CHANGED", "旧格式交付记录缺少有效的 TDD 根");
+  }
   try {
     const session = getSession();
     const bundle = session.prepare(record.tdd_root);
@@ -524,7 +552,7 @@ function candidateFinding(
   getSession: () => CodegenReadSession,
   prepared?: { bundle: CodegenBundle; session: CodegenReadSession },
 ): { code: string; message: string } | null {
-  const record = store.state?.deliveries.find((entry) => entry.tdd_root === candidate.tdd_root);
+  const record = store.state?.deliveries.find(entry => hasLegacyGenerationOwner(entry) && entry.tdd_root === candidate.tdd_root);
   if (record === undefined || record.receipt === null) {
     return { code: "GENERATION_RECEIPT_MISSING", message: "缺少与最新交付绑定的生成回执" };
   }
@@ -563,8 +591,8 @@ function scanGenerationReceipts(root: ProjectRoot, version: string, tddRootId?: 
   const policy = enforcement(root);
   const context = loadVersion(root, version);
   const store: GenerationStore = { state: context.meta.generation, version: context };
-  const deliveries = (store.state?.deliveries ?? [])
-    .filter((record) => tddRootId === undefined || record.tdd_root === tddRootId);
+  const deliveries = legacyGenerationDeliveries(store.state?.deliveries ?? [])
+    .filter(record => tddRootId === undefined || record.tdd_root === tddRootId);
   const index = new GenerationIndexManager(root, context.meta.version, context.index);
   const artifacts = new Map<string, GenerationArtifactState>();
   const mergedSources = new Map<string, ReturnType<typeof parseText>>();
@@ -630,10 +658,9 @@ function scanGenerationReceipts(root: ProjectRoot, version: string, tddRootId?: 
 
   const scanned = [...result.values()].sort((a, b) =>
     compare(a.candidate.tdd_root, b.candidate.tdd_root) || compare(a.candidate.target_file, b.candidate.target_file));
-  const findings: GenerationVerification["findings"] = [];
-  for (const { candidate, finding } of scanned) {
-    if (finding !== null) findings.push({ ...finding, tdd_root: candidate.tdd_root, target_file: candidate.target_file });
-  }
+  const findings = scanned.flatMap(({ candidate, finding }) => finding === null ? [] : [
+    { ...finding, tdd_root: candidate.tdd_root, target_file: candidate.target_file },
+  ]);
   findings.sort((a, b) => compare(a.tdd_root, b.tdd_root) || compare(a.target_file, b.target_file) || compare(a.code, b.code));
   return {
     context,
@@ -689,10 +716,37 @@ export function invalidateGeneration(root: ProjectRoot, version: string): void {
 
 // Ordinary generation evidence and this round's selected artifact originals.
 export type ArtifactState = ArtifactText;
-export interface DeliveryRecord {
+interface GenerationOwnerFields {
+  tdd?: Protocol.SpecFile;
+  owner?: Protocol.ChunkId;
+  ownerFile?: Protocol.SpecFile;
+}
+const GENERATION_RECORD_PROTOCOL = "generation/1" as const;
+
+function recordSpecFile(value: { tdd?: Protocol.SpecFile | undefined; ownerFile?: Protocol.SpecFile | undefined }): Protocol.SpecFile {
+  return (value.ownerFile ?? value.tdd)!;
+}
+
+function generationOwnerProjection(value: GenerationOwnerFields) {
+  return {
+    ...(value.tdd === undefined ? {} : { tdd: value.tdd }),
+    ...(value.owner === undefined ? {} : { owner: value.owner }),
+    ...(value.ownerFile === undefined ? {} : { ownerFile: value.ownerFile }),
+  };
+}
+
+function sameGenerationOwner(left: GenerationOwnerFields, right: GenerationOwnerFields): boolean {
+  return left.tdd === right.tdd && left.owner === right.owner && left.ownerFile === right.ownerFile;
+}
+
+function sameGenerationSlot(left: GenerationOwnerFields & { target: string }, right: GenerationOwnerFields & { target: string }): boolean {
+  if (left.target === right.target) return true;
+  if (left.owner !== undefined && right.owner !== undefined) return left.owner === right.owner;
+  return left.tdd !== undefined && left.tdd === right.tdd;
+}
+export interface DeliveryRecord extends GenerationOwnerFields {
   id: string;
   version: Protocol.VersionRef;
-  tdd: Protocol.SpecFile;
   target: Protocol.ProjectPath;
   sourceRevision: Protocol.Sha256;
   contextSha256: Protocol.Sha256;
@@ -706,24 +760,24 @@ export interface DeliveryRecord {
 export type Delivery = {
   record: DeliveryRecord; token: string; bytes: number; sha256: Protocol.Sha256;
 } & ({ output: "memory"; content: string } | { output: "file"; path: Protocol.AbsolutePath });
-export interface WrittenReceipt {
+export interface WrittenReceipt extends GenerationOwnerFields {
   id: string; deliveryId: string; version: Protocol.VersionRef;
-  tdd: Protocol.SpecFile; target: Protocol.ProjectPath; artifactSha256: Protocol.Sha256;
+  target: Protocol.ProjectPath; artifactSha256: Protocol.Sha256;
   createdAt: Protocol.Timestamp; active: boolean; artifactAction: "write";
 }
-export interface DeletedReceipt {
+export interface DeletedReceipt extends GenerationOwnerFields {
   id: string; deliveryId: string; version: Protocol.VersionRef;
-  tdd: Protocol.SpecFile; target: Protocol.ProjectPath; beforeArtifactSha256: Protocol.Sha256;
+  target: Protocol.ProjectPath; beforeArtifactSha256: Protocol.Sha256;
   createdAt: Protocol.Timestamp; active: boolean; artifactAction: "delete"; artifactState: "absent";
   retirementSource?: Specs.SelectedRetirementSource;
 }
 export type Receipt = WrittenReceipt | DeletedReceipt;
-export interface ArtifactReuseSource {
-  version: Protocol.VersionId; tdd: Protocol.SpecFile; target: Protocol.ProjectPath;
+export interface ArtifactReuseSource extends GenerationOwnerFields {
+  version: Protocol.VersionId; target: Protocol.ProjectPath;
   designFingerprint: Protocol.Sha256; artifactFingerprint: Protocol.Sha256;
 }
-export interface ArtifactReuseRecord {
-  id: string; version: Protocol.VersionId; tdd: Protocol.SpecFile; target: Protocol.ProjectPath;
+export interface ArtifactReuseRecord extends GenerationOwnerFields {
+  id: string; version: Protocol.VersionId; target: Protocol.ProjectPath;
   sourcePath: Protocol.ProjectPath; baselineFingerprint: Protocol.Sha256;
   originFingerprint: Protocol.Sha256; beforeSha256: Protocol.Sha256;
   artifactSha256: Protocol.Sha256; designFingerprint: Protocol.Sha256;
@@ -738,8 +792,8 @@ export interface GenerationTokenPayload {
   schema: "ait-generation-token/2"; projectKey: Protocol.Sha256;
   version: Protocol.VersionRef; deliveryId: string;
 }
-export interface TokenBinding {
-  version: Protocol.VersionRef; deliveryId: string; tdd: Protocol.SpecFile;
+export interface TokenBinding extends GenerationOwnerFields {
+  version: Protocol.VersionRef; deliveryId: string;
   target: Protocol.ProjectPath; artifactAction: "write" | "delete";
   sourceRevision: Protocol.Sha256; contextSha256: Protocol.Sha256;
   ledgerFingerprint: Protocol.Sha256; retirementSource?: Specs.SelectedRetirementSource;
@@ -749,11 +803,11 @@ export interface ExpectedArtifactObservation {
   fingerprint: Protocol.Sha256;
 }
 export type GenerationEvidencePayload =
-  | { protocol: "generation/1"; type: "delivery"; delivery: Omit<DeliveryRecord,"active">;
+  | { protocol: typeof GENERATION_RECORD_PROTOCOL; type: "delivery"; delivery: Omit<DeliveryRecord,"active">;
       contextBytes: number; tokenDigest: string; restoreSha256: string; expected: ExpectedArtifactObservation }
-  | { protocol: "generation/1"; type: "receipt";
+  | { protocol: typeof GENERATION_RECORD_PROTOCOL; type: "receipt";
       receipt: Omit<WrittenReceipt,"active"> | Omit<DeletedReceipt,"active">; changedFiles: string[] }
-  | { protocol: "generation/1"; type: "reuse"; reuse: Omit<ArtifactReuseRecord,"active"> };
+  | { protocol: typeof GENERATION_RECORD_PROTOCOL; type: "reuse"; reuse: Omit<ArtifactReuseRecord,"active"> };
 export interface PreparedDeliveryRegistration {
   project: Protocol.ProjectContext; version: Protocol.VersionRef; sourceRevision: Protocol.Sha256;
   fingerprint: Protocol.Sha256; record: DeliveryRecord; token: string; tokenDigest: Protocol.Sha256;
@@ -806,15 +860,18 @@ export interface MigrationArtifactSource {
   original: { state: "loaded"; bytes: Uint8Array; sha256: Protocol.Sha256; mode: number };
   current: RawArtifactFact; originalBytesMatch: boolean;
 }
-const NEW_GENERATION_PROTOCOL = "generation/1" as const;
 const GENERATION_RULE_VERSION = "spec-evolution/1" as const;
 const GENERATION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const GENERATION_VERSION_PATTERN = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const GENERATION_SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const GENERATION_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 const TOKEN_V2_PATTERN = /^gen-v2\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})$/;
-type GenerationSourceContext = Pick<GenerationContext,"items"|"tdd"|"target">
-  & { retirementSource?: Specs.SelectedRetirementSource };
+type GenerationSourceContext = Pick<GenerationContext, "items" | "owner" | "ownerFile" | "target" | "retirementSource" | "testedArtifact">
+  & { tdd: Protocol.SpecFile };
+
+function deliverySourceContext(context: GenerationContext): GenerationSourceContext {
+  return { ...context, tdd: recordSpecFile(context) };
+}
 
 function selectedRetirementSource(snapshot: Specs.Snapshot, tdd: string, target?: string, validatedSnapshot?: true): Protocol.Result<Specs.SelectedRetirementSource | undefined> {
   let value = snapshot;
@@ -867,7 +924,8 @@ function resultFailure(
   message: string,
   options: {
     field?: string;
-    file?: string;
+    file?: string | undefined;
+    chunk?: Protocol.ChunkId;
     retryable?: boolean;
     effect?: "none" | "rolled-back" | "partial";
     issues?: Protocol.Issue[];
@@ -879,6 +937,7 @@ function resultFailure(
     severity: "block" as const,
     ...(options.field === undefined ? {} : { field: options.field }),
     ...(options.file === undefined ? {} : { file: options.file }),
+    ...(options.chunk === undefined ? {} : { chunk: options.chunk }),
   }];
   return {
     ok: false,
@@ -1164,7 +1223,9 @@ function generationPolicyFingerprint(
 
 function generationUsesEffectiveSources(snapshot: Specs.Snapshot, context: GenerationSourceContext): boolean {
   return snapshot.version.kind === "version" && snapshot.profile === GENERATION_RULE_VERSION &&
-    snapshot.migration === undefined && context.items.every(item => item.view === "current");
+    snapshot.migration === undefined && (context.items.every(item => item.view === "current") ||
+      snapshot.graphSchema === "ait-specgraph/2" && context.owner !== undefined &&
+      snapshot.artifacts.some(binding => binding.owner === context.owner && binding.target === context.target));
 }
 
 function effectiveGenerationItems(snapshot: Specs.Snapshot, context: GenerationSourceContext): GenerationSourceContext["items"] {
@@ -1216,6 +1277,18 @@ function usesEffectiveGenerationManifest(manifest: Evidence.Manifest): boolean {
   return manifest.sources.some(source => source.kind === "graph" && source.id.startsWith("generation-effective-closure:"));
 }
 
+function testedArtifactTarget(snapshot: Specs.Snapshot, context: GenerationSourceContext): Protocol.Result<string | undefined> {
+  if (snapshot.graphSchema !== "ait-specgraph/2" || context.owner === undefined) return resultSuccess(undefined);
+  const test = snapshot.chunks.find(chunk => chunk.id === context.owner);
+  if (test?.layer !== "tdd" || test.role !== "test") return resultSuccess(undefined);
+  const root = snapshot.chunks.find(chunk => chunk.id === test.containingChunk);
+  const bindings = snapshot.artifacts.filter(binding => binding.owner === root?.id);
+  if (root?.layer !== "tdd" || root.role !== "root" || root.file !== test.file || bindings.length !== 1 ||
+    !normalBinding(snapshot, bindings[0]!) || bindings[0]!.target === context.target)
+    return resultFailure("SOURCE_MISSING", "TEST has no unique tested artifact", { file: test.file, chunk: test.id });
+  return resultSuccess(bindings[0]!.target);
+}
+
 function generationClosureProjection(input: {
   snapshot: Specs.Snapshot;
   context: GenerationSourceContext;
@@ -1253,10 +1326,12 @@ function generationClosureProjection(input: {
     }
   }
   const currentBindings = input.snapshot.artifacts.filter((binding) =>
-    binding.tdd === input.context.tdd && binding.target === input.context.target);
+    binding.target === input.context.target &&
+    (input.context.owner === undefined ? recordSpecFile(bindingOwnerFields(input.snapshot, binding)) === input.context.tdd : binding.owner === input.context.owner));
   const beforeBindings = retiringSlices.flatMap((slice) =>
     slice.artifacts
-      .filter((binding) => binding.tdd === input.context.tdd && binding.target === input.context.target &&
+      .filter((binding) => retiringBindingFile(slice,binding) === input.context.tdd && binding.target === input.context.target &&
+        (input.context.owner === undefined || binding.owner === input.context.owner) &&
         (selection.data !== undefined ? binding.owner === selection.data.tddRoot
           : slice.obligations.some((obligation) => obligation.owner === binding.owner && obligation.target === binding.target)))
       .map((binding) => ({ slice: slice.id, binding })));
@@ -1345,6 +1420,7 @@ async function generationManifest(input: {
   validatedSnapshot?: true;
   legacyDesign?: boolean;
   effectiveDesign?: true;
+  artifactFor?: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
 }): Protocol.AsyncResult<Evidence.Manifest> {
   const effective = input.legacyDesign !== true &&
     (input.effectiveDesign === true || generationUsesEffectiveSources(input.snapshot, input.context));
@@ -1397,9 +1473,29 @@ async function generationManifest(input: {
       if (!coveredResult.ok) return coveredResult;
     }
   }
+  const testedTarget = testedArtifactTarget(input.snapshot, input.context);
+  if (!testedTarget.ok) return testedTarget;
+  if (input.context.testedArtifact !== undefined && input.context.testedArtifact.target !== testedTarget.data) {
+    return resultFailure("SOURCE_INVALID", "Generation context does not identify its exact tested artifact", { file: input.context.target });
+  }
+  if (testedTarget.data !== undefined) {
+    const fact = await (input.artifactFor === undefined ? inspectRawArtifactFact(input.snapshot.project, testedTarget.data)
+      : input.artifactFor(testedTarget.data));
+    if (!fact.ok) return fact;
+    const sha256 = fact.data.state === "loaded" ? fact.data.sha256 : null;
+    const observation = input.context.testedArtifact;
+    if (observation !== undefined && (observation.state !== fact.data.state ||
+      (observation.state === "loaded" && observation.sha256 !== sha256))) {
+      return resultFailure("STALE_INPUT", "Tested artifact differs from the generation context", { file: testedTarget.data });
+    }
+    const tested = add({ kind: "artifact", id: testedTarget.data, view: "current", projection: "raw",
+      version: copyProtocolVersion(input.snapshot.version), state: fact.data.state, sha256 });
+    if (!tested.ok) return tested;
+  }
+  const closureId = input.context.owner ?? input.context.tdd;
   const graph = add({
     kind: "graph",
-    id: effective ? `generation-effective-closure:${input.context.tdd}` : `generation-closure:${input.context.tdd}`,
+    id: effective ? `generation-effective-closure:${closureId}` : `generation-closure:${closureId}`,
     view: "current",
     projection: "record",
     version: copyProtocolVersion(input.snapshot.version),
@@ -1450,6 +1546,14 @@ type MigrationArtifactState = NonNullable<
   Specs.Snapshot["migration"]
 >["artifactStates"][number];
 
+function dispositionArtifactOwner(disposition: MigrationArtifactDisposition): Protocol.ChunkId | null | undefined {
+  return disposition.target_owner_chunk !== undefined ? disposition.target_owner_chunk : disposition.target_tdd_root;
+}
+
+function migrationArtifactOwner(state: MigrationArtifactState): Protocol.ChunkId | null | undefined {
+  return state.targetOwnerChunk !== undefined ? state.targetOwnerChunk : state.targetTddRoot;
+}
+
 interface ArtifactReuseCandidate {
   kind: "migration" | "normal-baseline";
   tddRoot: Protocol.ChunkId;
@@ -1458,21 +1562,25 @@ interface ArtifactReuseCandidate {
   values: Omit<ArtifactReuseRecord, "id" | "createdAt" | "active">;
 }
 
-function generationSourceContext(
+async function generationSourceContext(
   snapshot: Specs.Snapshot,
   tdd: Protocol.SpecFile,
   target: Protocol.ProjectPath,
   resolver?: SourceResolver,
-): Protocol.Result<GenerationSourceContext> {
-  const bindings = snapshot.artifacts.filter((binding) => binding.tdd === tdd && binding.target === target);
+  owner?: Protocol.ChunkId,
+  analysis?: GenerationAnalysisReads,
+): Protocol.AsyncResult<GenerationSourceContext> {
+  const bindings = snapshot.artifacts.filter((binding) => binding.target === target &&
+    (owner === undefined ? bindingOwnerFields(snapshot, binding).tdd === tdd :
+      binding.owner === owner && recordSpecFile(bindingOwnerFields(snapshot, binding)) === tdd));
   if (bindings.length !== 1 || !normalBinding(snapshot, bindings[0]!)) {
     return resultFailure("TARGET_NOT_UNIQUE", "Generation requires its exact unique current target", { file: tdd });
   }
-  const sources = resolver === undefined ? resolveSources({
-    current: snapshot,
-    profile: "generation",
-    target: tdd,
-  }) : resolver.resolve({ profile: "generation", target: tdd });
+  const prdChanges = await generationPrdChanges(snapshot, analysis);
+  if (!prdChanges.ok) return prdChanges;
+  const request = { profile: "generation" as const, target: tdd,
+    ...(owner === undefined ? {} : { owner }), ...(prdChanges.data === undefined ? {} : { prdChanges: prdChanges.data }) };
+  const sources = resolver === undefined ? resolveSources({ current: snapshot, ...request }) : resolver.resolve(request);
   if (!sources.ok) return sources;
   return resultSuccess({
     items: sources.data.items.map((item) => ({
@@ -1495,6 +1603,7 @@ function generationSourceContext(
     })),
     tdd,
     target,
+    ...(owner === undefined ? {} : { owner, ownerFile: tdd }),
   });
 }
 
@@ -1543,6 +1652,10 @@ async function artifactReuseCandidates(
   const dispositions = migration.dispositions.artifacts
     .filter((entry) => entry.action === "reuse")
     .sort((left, right) => compare(left.source_path, right.source_path));
+  if (dispositions.length === 0) return resultSuccess([]);
+  const resolver = createSourceResolver({ current: snapshot });
+  if (!resolver.ok) return resolver;
+  const analysis = ordinary?.analysis ?? {};
   const candidates: ArtifactReuseCandidate[] = [];
   let previousPath: string | undefined;
   for (const disposition of dispositions) {
@@ -1552,8 +1665,9 @@ async function artifactReuseCandidates(
       });
     }
     previousPath = disposition.source_path;
-    if (disposition.target_tdd_root === null) {
-      return resultFailure("MIGRATION_STALE", `Reuse disposition has no target TDD: ${disposition.source_path}`, {
+    const targetOwner = dispositionArtifactOwner(disposition);
+    if (targetOwner === null || targetOwner === undefined) {
+      return resultFailure("MIGRATION_STALE", `Reuse disposition has no target owner: ${disposition.source_path}`, {
         file: disposition.source_path,
       });
     }
@@ -1604,18 +1718,17 @@ async function artifactReuseCandidates(
       );
     }
     const targetChunks = snapshot.chunks.filter((entry) =>
-      entry.id === disposition.target_tdd_root && entry.layer === "tdd" &&
-      entry.role === "root" && entry.containingChunk === null);
+      entry.id === targetOwner);
     if (targetChunks.length !== 1) {
       return resultFailure(
         targetChunks.length === 0 ? "SOURCE_MISSING" : "TARGET_NOT_UNIQUE",
-        `Reuse target TDD is not unique: ${disposition.target_tdd_root}`,
+        `Reuse target TDD is not unique: ${targetOwner}`,
         { field: "snapshot.chunks" },
       );
     }
     const targetChunk = targetChunks[0]!;
     const ownerBindings = snapshot.artifacts.filter((entry) =>
-      entry.owner === disposition.target_tdd_root);
+      entry.owner === targetOwner);
     const targetBindings = snapshot.artifacts.filter((entry) =>
       entry.target === disposition.source_path);
     if (ownerBindings.length !== 1 || targetBindings.length !== 1 ||
@@ -1628,7 +1741,9 @@ async function artifactReuseCandidates(
       );
     }
     const binding = ownerBindings[0]!;
-    if (binding.tdd !== targetChunk.file || binding.target !== disposition.source_path) {
+    const ownerFields = bindingOwnerFields(snapshot, binding);
+    const specFile = recordSpecFile(ownerFields);
+    if (!normalBinding(snapshot, binding) || specFile !== targetChunk.file || binding.target !== disposition.source_path) {
       return resultFailure("MIGRATION_STALE", `Reuse must preserve the original artifact path`, {
         file: disposition.source_path,
         field: "snapshot.artifacts",
@@ -1644,7 +1759,7 @@ async function artifactReuseCandidates(
     const states = migration.artifactStates.filter((entry) =>
       entry.sourcePath === disposition.source_path);
     if (states.length !== 1 || states[0]!.action !== "reuse" ||
-        states[0]!.targetTddRoot !== disposition.target_tdd_root ||
+        migrationArtifactOwner(states[0]!) !== targetOwner ||
         states[0]!.beforeSha256 !== disposition.before_sha256 ||
         states[0]!.currentSha256 !== disposition.before_sha256 ||
         states[0]!.status === "stale") {
@@ -1663,7 +1778,7 @@ async function artifactReuseCandidates(
         retryable: true,
       });
     }
-    const context = generationSourceContext(snapshot, binding.tdd, binding.target);
+    const context = await generationSourceContext(snapshot, specFile, binding.target, resolver.data, ownerFields.owner, analysis);
     if (!context.ok) return context;
     const manifest = await generationManifest({ snapshot, context: context.data, round });
     if (!manifest.ok) return manifest;
@@ -1681,19 +1796,19 @@ async function artifactReuseCandidates(
         originals=saved.data.originals;
       }
       const original=await migrationReuseOriginal({snapshot,round,originals,fact:fact.data,
-        tdd:binding.tdd,target:binding.target,owner:binding.owner,reads:sourceReads});if(!original.ok)return original;
+        tdd:specFile,target:binding.target,owner:binding.owner,reads:sourceReads});if(!original.ok)return original;
       if(original.data===null)return resultFailure("MIGRATION_STALE","Owned reuse must preserve baseline bytes and mode",{file:binding.target});
       originFingerprint = artifactReuseOriginFingerprint({ migration, disposition, sourceArtifact,
         sourceChunk: sourceChunk!, sourceDocument: sourceDocuments[0]! });
     }
     candidates.push({
       kind: "migration",
-      tddRoot: disposition.target_tdd_root,
+      tddRoot: targetOwner,
       manifest: manifest.data,
       state: states[0]!,
       values: {
         version: snapshot.version.id,
-        tdd: binding.tdd,
+        ...ownerFields,
         target: binding.target,
         sourcePath: disposition.source_path,
         baselineFingerprint: migration.baselineFingerprint,
@@ -1706,11 +1821,41 @@ async function artifactReuseCandidates(
   }
   candidates.sort((left, right) =>
     compare(left.values.target, right.values.target) ||
-    compare(left.values.tdd, right.values.tdd));
+    compare(recordSpecFile(left.values), recordSpecFile(right.values)));
   return resultSuccess(candidates);
 }
 
+function retiringBindingFile(slice: Specs.RetiringSlice, binding: Specs.ArtifactBinding): Protocol.SpecFile | undefined {
+  return binding.tdd ?? slice.chunks.find(chunk => chunk.id === binding.owner)?.file;
+}
+
+function bindingOwnerFields(snapshot: Specs.Snapshot, binding: Specs.ArtifactBinding): GenerationOwnerFields {
+  if (snapshot.graphSchema !== "ait-specgraph/2") return binding.tdd === undefined ? {} : { tdd: binding.tdd };
+  const owner = snapshot.chunks.find(chunk => chunk.id === binding.owner);
+  return owner === undefined ? {} : { owner: owner.id, ownerFile: owner.file,
+    ...(owner.layer === "tdd" && owner.role === "root" ? { tdd: owner.file } : {}) };
+}
+
+function recordMatchesBinding(snapshot: Specs.Snapshot, record: GenerationOwnerFields & { target: string },
+  binding: Specs.ArtifactBinding): boolean {
+  if (record.target !== binding.target) return false;
+  const expected = bindingOwnerFields(snapshot, binding);
+  if (record.owner === undefined && expected.owner !== undefined) {
+    return expected.tdd !== undefined && record.tdd === expected.tdd && record.ownerFile === undefined;
+  }
+  return sameGenerationOwner(record, expected);
+}
+
 function normalBinding(snapshot:Specs.Snapshot,binding:Specs.ArtifactBinding):boolean {
+  if (snapshot.graphSchema === "ait-specgraph/2") {
+    const owners = snapshot.chunks.filter(chunk => chunk.id === binding.owner);
+    const owner = owners[0];
+    const bindings = snapshot.artifacts.filter(entry => entry.owner === binding.owner || entry.target === binding.target);
+    return binding.tdd === undefined && owners.length === 1 && owner !== undefined && bindings.length === 1 &&
+      canonical(bindings[0]) === canonical(binding) &&
+      (owner.layer === "tdd" && owner.role === "root" && owner.containingChunk === null ||
+        (owner.layer === "fsd" || owner.layer === "tdd") && owner.role === "test" && owner.containingChunk !== null);
+  }
   const roots=snapshot.chunks.filter(chunk=>chunk.layer==="tdd" && chunk.role==="root" && chunk.containingChunk===null && chunk.file===binding.tdd);
   const bindings=snapshot.artifacts.filter(entry=>entry.owner===binding.owner || entry.target===binding.target || entry.tdd===binding.tdd);
   return roots.length===1 && roots[0]!.id===binding.owner && bindings.length===1 && canonical(bindings[0])===canonical(binding);
@@ -1794,31 +1939,34 @@ async function currentRoundReuseCandidates(
   for(const binding of [...snapshot.artifacts].sort((a,b)=>compare(a.target,b.target))){
     if(targets!==undefined && !targets.has(binding.target))continue;
     if(!normalBinding(snapshot,binding))continue;
+    const ownerFields = bindingOwnerFields(snapshot, binding), specFile = recordSpecFile(ownerFields);
     const active=decoded.entries.filter(entry=>entry.active && entry.payload.type==="reuse" && entry.payload.reuse.target===binding.target);
     if(active.length>1)return resultFailure("SOURCE_INVALID","Multiple current reuse records",{file:binding.target});
     const activeEntry=active[0];
     const retained=activeEntry?.payload.type==="reuse" ? activeEntry.payload.reuse : undefined;
     if(retained!==undefined && retained.source?.version!==version)continue;
     const sources=historical.filter(entry=>(entry.payload.type==="reuse"
-      ? entry.payload.reuse.tdd===binding.tdd && entry.payload.reuse.target===binding.target
-      : entry.payload.type==="receipt" && entry.payload.receipt.tdd===binding.tdd && entry.payload.receipt.target===binding.target) &&
+      ? recordMatchesBinding(snapshot,entry.payload.reuse,binding)
+      : entry.payload.type==="receipt" && recordMatchesBinding(snapshot,entry.payload.receipt,binding)) &&
       instances.has(instanceFor(entry.record.manifest) ?? ""));
     if(sources.length===0){
-      if(retained!==undefined)return resultFailure("SOURCE_INVALID","Current-round reuse has no original business result",{file:binding.tdd});
+      if(retained!==undefined)return resultFailure("SOURCE_INVALID","Current-round reuse has no original business result",{file:specFile});
       continue;
     }
-    const context=generationSourceContext(snapshot,binding.tdd,binding.target,reads?.resolver);if(!context.ok)return context;
-    if(context.data.items.some(item=>item.view!=="current"))continue;
+    const context=await generationSourceContext(snapshot,specFile,binding.target,reads?.resolver,ownerFields.owner,analysis);if(!context.ok)return context;
+    if(snapshot.graphSchema!=="ait-specgraph/2" && context.data.items.some(item=>item.view!=="current"))continue;
     const design=await generationManifest({snapshot,context:context.data,
       legacyDesign: activeEntry !== undefined && !usesEffectiveGenerationManifest(activeEntry.record.manifest),
       round:{instanceId:round.instanceId,tddEpoch:round.epochs.tdd},
       ...(reads?.configuration===undefined?{}:{configuration:reads.configuration}),
       ...(reads?.validatedSnapshot===undefined?{}:{validatedSnapshot:reads.validatedSnapshot})});if(!design.ok)return design;
-    const approved = await ordinaryGenerationAnalysis(snapshot, binding.tdd, analysis);
+    const approved = specFile.startsWith("tdd/") ? await ordinaryGenerationAnalysis(snapshot, specFile, analysis)
+      : resultSuccess({ sources: [], selected: undefined });
     if (!approved.ok) return approved;
     if (approved.data.sources.length > 0 && (approved.data.selected === undefined ||
-      approved.data.selected.designFingerprint !== layerFileDesignFingerprint(snapshot, binding.tdd))) continue;
-    const manifest = await bindCurrentGenerationAnalysis(snapshot, binding.tdd, design.data, analysis, activeEntry?.record.manifest);
+      approved.data.selected.designFingerprint !== layerFileDesignFingerprint(snapshot, specFile))) continue;
+    const manifest = specFile.startsWith("tdd/")
+      ? await bindCurrentGenerationAnalysis(snapshot, specFile, design.data, analysis, activeEntry?.record.manifest) : design;
     if (!manifest.ok) return manifest;
     const known=observed.get(binding.target);
     const fact=known===undefined?await inspectRawArtifactFact(snapshot.project,binding.target):resultSuccess(known);if(!fact.ok)return fact;
@@ -1849,30 +1997,33 @@ async function currentRoundReuseCandidates(
       const deliveries=decoded.entries.filter(entry=>entry.payload.type==="delivery" && entry.record.id===receipt.deliveryId);
       const delivery=deliveries[0];
       if(receipt.artifactAction!=="write" || deliveries.length!==1 || delivery?.payload.type!=="delivery" || delivery.active ||
-        delivery.payload.delivery.artifactAction!=="write" || delivery.payload.delivery.tdd!==binding.tdd ||
-        delivery.payload.delivery.target!==binding.target || delivery.payload.delivery.beforeArtifactSha256===receipt.artifactSha256 ||
+        delivery.payload.delivery.artifactAction!=="write" || !sameGenerationOwner(delivery.payload.delivery,receipt) ||
+        delivery.payload.delivery.target!==binding.target ||
         !sameProtocolVersion(delivery.payload.delivery.version,snapshot.version) ||
         !matchesReceiptDelivery(original.record.manifest, delivery.record.manifest) ||
         canonical(original.payload.changedFiles)!==canonical([binding.target]) ||
         receipt.id!==stableId("grc",{deliveryId:receipt.deliveryId,action:"write",targetSha256:receipt.artifactSha256}))
-        return resultFailure("SOURCE_INVALID","Current-round reuse receipt has no exact original changed-file delivery",{file:binding.tdd});
+        return resultFailure("SOURCE_INVALID","Current-round reuse receipt has no exact original write delivery",{file:specFile});
     } else if(original.payload.type!=="reuse" || original.payload.reuse.source===undefined ||
       original.payload.reuse.beforeSha256!==artifactHash)
-      return resultFailure("SOURCE_INVALID","Current-round reuse has no ordinary reuse source",{file:binding.tdd});
-    const source:ArtifactReuseSource={version,tdd:binding.tdd,target:binding.target,
+      return resultFailure("SOURCE_INVALID","Current-round reuse has no ordinary reuse source",{file:specFile});
+    const source:ArtifactReuseSource={version,...generationOwnerProjection(generationResult(original.payload)),target:binding.target,
       designFingerprint:original.record.manifest.fingerprint,artifactFingerprint:artifactHash};
     const reuseManifest = activeEntry === undefined || hasArtifactMode(activeEntry.record.manifest)
       ? withArtifactMode(manifest.data, snapshot.version, fact.data.mode) : manifest;
     if (!reuseManifest.ok) return reuseManifest;
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,
       state:{status:retained===undefined?"pending":"verified",evidenceId:retained?.id ?? null},
-      values:{version,tdd:binding.tdd,target:binding.target,sourcePath:binding.target,baselineFingerprint,
+      values:{version,...ownerFields,target:binding.target,sourcePath:binding.target,baselineFingerprint,
         originFingerprint:digest(canonical(source)),beforeSha256:artifactHash,artifactSha256:artifactHash,
         designFingerprint:reuseManifest.data.fingerprint,source}});
   }
   return resultSuccess(result);
 }
+type PrdChange = NonNullable<ResolveInput["prdChanges"]>[number];
+
 interface GenerationAnalysisReads {
+  prdChanges?: Map<Protocol.VersionId, Protocol.AsyncResult<PrdChange[]>>;
   working?: Awaited<ReturnType<typeof readLayerWorkingState>>;
   current?: Specs.MutationSnapshot | IndexedView;
   confirmationSources?: Map<Protocol.SpecFile, GenerationConfirmationSource[]>;
@@ -1898,6 +2049,48 @@ Protocol.AsyncResult<Specs.MutationSnapshot | IndexedView> {
   const revision = "semantic" in reads.current ? reads.current.semantic.revision : reads.current.revision;
   return revision === snapshot.revision ? resultSuccess(reads.current)
     : resultFailure("STALE_INPUT", "Accepted analysis differs from the current working design");
+}
+
+function generationPrdChanges(snapshot: Specs.Snapshot, reads: GenerationAnalysisReads = {}): Protocol.AsyncResult<PrdChange[] | undefined> {
+  if (snapshot.graphSchema !== "ait-specgraph/2" || snapshot.version.kind !== "version") return Promise.resolve(resultSuccess(undefined));
+  const { id } = snapshot.version;
+  reads.prdChanges ??= new Map();
+  let sources = reads.prdChanges.get(id);
+  if (sources === undefined) {
+    sources = readGenerationPrdChanges(snapshot, id, reads);
+    reads.prdChanges.set(id, sources);
+  }
+  return sources;
+}
+
+async function readGenerationPrdChanges(snapshot: Specs.Snapshot, version: Protocol.VersionId,
+  reads: GenerationAnalysisReads): Protocol.AsyncResult<PrdChange[]> {
+  const observed = await currentAnalysisSnapshot(snapshot, reads);
+  if (!observed.ok) return observed;
+  const confirmations = await readLayerConfirmations({ project: snapshot.project, version, layer: "prd" }, observed.data);
+  if (!confirmations.ok) return confirmations;
+  const batches = new Map(observed.data.history?.batches.map(batch => [batch.id, batch]));
+  const changes: PrdChange[] = [];
+  for (const confirmation of confirmations.data) {
+    const before = new Map(confirmation.before.chunks.map(chunk => [chunk.id, chunk]));
+    const after = new Map(confirmation.after.chunks.map(chunk => [chunk.id, chunk]));
+    const contentBatch = new Map<Protocol.ChunkId, string>();
+    for (const batchId of confirmation.batchIds) {
+      const batch = batches.get(batchId);
+      if (batch === undefined) return resultFailure("SOURCE_MISSING", "PRD confirmation refers to an unavailable batch", { field: batchId });
+      for (const decision of batch.changes.decisions) {
+        if (decision.action === "add" || decision.action === "modify") contentBatch.set(decision.id, batchId);
+      }
+    }
+    for (const chunk of confirmation.changedChunks) {
+      const prior = before.get(chunk) ?? null;
+      const next = after.get(chunk);
+      const batchId = contentBatch.get(chunk);
+      if (next?.layer === "prd" && prior?.source.sha256 !== next.source.sha256 && batchId !== undefined)
+        changes.push({ chunk, before: prior, after: next, confirmationId: confirmation.id, batchId });
+    }
+  }
+  return resultSuccess(changes);
 }
 
 /** Attribute net confirmation changes to the actual accepted batches that touched those facts. */
@@ -2116,10 +2309,10 @@ function hasOrdinaryTddWritesSinceAcceptance(selected: LayerAcceptedFile, tddEpo
   return writes === tddEpoch - retainedEpoch;
 }
 
-function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selected: LayerAcceptedFile, source: Specs.Snapshot,
-  reads: GenerationAnalysisReads): Protocol.Result<boolean> {
+async function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selected: LayerAcceptedFile, source: Specs.Snapshot,
+  reads: GenerationAnalysisReads): Protocol.AsyncResult<boolean> {
   const { file } = selected;
-  const binding = snapshot.artifacts.find(entry => entry.tdd === file);
+  const binding = snapshot.artifacts.find(entry => bindingOwnerFields(snapshot, entry).tdd === file);
   if (binding === undefined || !normalBinding(snapshot, binding) || !normalBinding(source, binding) ||
       layerFileDesignFingerprint(snapshot, file) !== selected.designFingerprint ||
       layerFileDesignFingerprint(source, file) !== selected.designFingerprint) return resultSuccess(false);
@@ -2130,7 +2323,7 @@ function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selected: Lay
     if (!resolver.ok) return resolver;
     reads.currentResolver = resolver.data;
   }
-  const context = generationSourceContext(snapshot, file, binding.target, reads.currentResolver);
+  const context = await generationSourceContext(snapshot, file, binding.target, reads.currentResolver, bindingOwnerFields(snapshot,binding).owner, reads);
   if (!context.ok) return context;
   const reader = createChunkReader({ snapshot: source });
   if (!reader.ok) return reader;
@@ -2162,7 +2355,7 @@ async function readOrdinaryAcceptedGenerationSource(snapshot: Specs.Snapshot, se
   if (priorEpoch) {
     if (snapshot.migration !== undefined || snapshot.profile !== GENERATION_RULE_VERSION ||
         !hasOrdinaryTddWritesSinceAcceptance(selected, tddEpoch, current.data.history)) return resultSuccess(null);
-    const matches = retainedGenerationDesignMatches(snapshot, selected, source.data, reads);
+    const matches = await retainedGenerationDesignMatches(snapshot, selected, source.data, reads);
     if (!matches.ok) return matches;
     if (!matches.data) return resultSuccess(null);
   }
@@ -2246,11 +2439,19 @@ async function readAcceptedReuseSource(input: {
   return resultSuccess(source);
 }
 
+/** The opening view precedes this version's accepted PRD batches. */
+function openingGenerationReads(opening: Specs.Snapshot): GenerationAnalysisReads {
+  return opening.version.kind === "version"
+    ? { prdChanges: new Map([[opening.version.id, Promise.resolve(resultSuccess<PrdChange[]>([]))]]) }
+    : {};
+}
+
 interface OrdinaryReuseReads {
   opening?: Awaited<ReturnType<typeof readLayerLifecycleState>>;
   analysis: AcceptedReuseReads;
   decoded?: DecodedGenerationLedger;
   openingResolver?: SourceResolver;
+  openingAnalysis?: GenerationAnalysisReads;
 }
 
 async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?: {
@@ -2293,6 +2494,8 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   const historical = await readFinalAcceptanceSources({ project: snapshot.project, version: basedOn });
   if (!historical.ok) return historical;
   const source = historical.data.snapshot.semantic, base = lifecycle.data.state.base.semantic;
+  const historicalAnalysis: GenerationAnalysisReads = { current: historical.data.snapshot };
+  const baseAnalysis = ordinary.openingAnalysis ??= openingGenerationReads(base);
   const baseResolver = createSourceResolver({ current: base });
   if (!baseResolver.ok) return baseResolver;
   ordinary.openingResolver = baseResolver.data;
@@ -2305,7 +2508,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   const fileDesign=(view:Specs.Snapshot,file:Protocol.SpecFile)=>{
     const chunks=view.chunks.filter(chunk=>chunk.file===file),ids=new Set(chunks.map(chunk=>chunk.id));
     return {chunks,documents:view.documents.filter(document=>document.file===file),
-      artifacts:view.artifacts.filter(entry=>entry.tdd===file),
+      artifacts:view.artifacts.filter(entry=>recordSpecFile(bindingOwnerFields(view,entry))===file),
       details:view.edges.filter(edge=>edge.rel==="details" && ids.has(edge.dst)),
       tests:view.testCoverage.filter(coverage=>ids.has(coverage.test))};
   };
@@ -2321,9 +2524,10 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     if ((observed !== undefined && !observed.targets.has(binding.target)) ||
         result.some(candidate => candidate.values.target === binding.target)) continue;
     if(!normalBinding(snapshot,binding) || !normalBinding(base,binding) || !normalBinding(source,binding))continue;
-    const context=generationSourceContext(snapshot,binding.tdd,binding.target,currentResolver.data);if(!context.ok)return context;
-    const baseContext=generationSourceContext(base,binding.tdd,binding.target,baseResolver.data);if(!baseContext.ok)return baseContext;
-    if(context.data.items.some(item=>item.view!=="current"))continue;
+    const ownerFields = bindingOwnerFields(snapshot, binding), specFile = recordSpecFile(ownerFields);
+    const context=await generationSourceContext(snapshot,specFile,binding.target,currentResolver.data,ownerFields.owner,acceptedReads);if(!context.ok)return context;
+    const baseContext=await generationSourceContext(base,specFile,binding.target,baseResolver.data,ownerFields.owner,baseAnalysis);if(!baseContext.ok)return baseContext;
+    if(snapshot.graphSchema!=="ait-specgraph/2" && context.data.items.some(item=>item.view!=="current"))continue;
     const active=currentRecords.data.entries.filter(entry=>entry.active && entry.payload.type==="reuse" && entry.payload.reuse.target===binding.target);
     if(active.length>1)return resultFailure("SOURCE_INVALID","Multiple current reuse records",{file:binding.target});
     const currentManifest = active[0] === undefined ? undefined : observed?.manifests.get(active[0].record.id);
@@ -2332,26 +2536,26 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       configuration:configuration.data,validatedSnapshot:true,legacyDesign:legacy});
     if(!manifest.ok)return manifest;
     const matches=sourceRecords.data.entries.filter(entry=>entry.active && (entry.payload.type==="reuse"
-      ? entry.payload.reuse.tdd===binding.tdd && entry.payload.reuse.target===binding.target
+      ? recordMatchesBinding(source,entry.payload.reuse,binding)
       : entry.payload.type==="receipt" && entry.payload.receipt.artifactAction==="write" &&
-        entry.payload.receipt.tdd===binding.tdd && entry.payload.receipt.target===binding.target));
+        recordMatchesBinding(source,entry.payload.receipt,binding)));
     if(matches.length!==1)continue;
     const original=matches[0]!,payload=original.payload;
     if(payload.type!=="reuse" && payload.type!=="receipt")continue;
     if(payload.type==="receipt") {
       const receipt=payload.receipt;
       const deliveries=sourceRecords.data.entries.filter(entry=>entry.active && entry.payload.type==="delivery" &&
-        entry.payload.delivery.id===receipt.deliveryId && entry.payload.delivery.tdd===receipt.tdd &&
+        entry.payload.delivery.id===receipt.deliveryId && sameGenerationOwner(entry.payload.delivery,receipt) &&
         entry.payload.delivery.target===receipt.target && matchesReceiptDelivery(original.record.manifest, entry.record.manifest));
-      if(deliveries.length!==1)return resultFailure("SOURCE_INVALID","Baseline receipt has no unique delivery",{file:binding.tdd});
+      if(deliveries.length!==1)return resultFailure("SOURCE_INVALID","Baseline receipt has no unique delivery",{file:specFile});
     }
     const artifactHash=payload.type==="reuse"?payload.reuse.artifactSha256:
       payload.receipt.artifactAction==="write"?payload.receipt.artifactSha256:null;
     if(artifactHash===null)continue;
-    const historicalContext = generationSourceContext(source, binding.tdd, binding.target, sourceResolver.data);
+    const historicalContext = await generationSourceContext(source, specFile, binding.target, sourceResolver.data, generationResult(payload).owner, historicalAnalysis);
     if (!historicalContext.ok) return historicalContext;
     const originalPolicy = original.record.manifest.sources.find(entry => entry.kind === "policy" && entry.id === "generation-policy");
-    if (originalPolicy === undefined) return resultFailure("SOURCE_INVALID", "Parent result lacks its generation policy", { file: binding.tdd });
+    if (originalPolicy === undefined) return resultFailure("SOURCE_INVALID", "Parent result lacks its generation policy", { file: specFile });
     const historicalEvidence = await generationManifest({ snapshot: source, context: historicalContext.data, round,
       policy: originalPolicy, validatedSnapshot: true, legacyDesign: !usesEffectiveGenerationManifest(original.record.manifest),
       effectiveDesign: true });
@@ -2370,34 +2574,36 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const validOpeningDesign = designProjection(baseDesign.data) === designProjection(inheritedDesign.data);
     const sameSources = validOpeningDesign && designProjection(currentDesign.data) === designProjection(baseDesign.data);
     let acceptedAnalysis: LayerAcceptedFile | undefined;
-    const confirmed = await ordinaryGenerationAnalysis(snapshot, binding.tdd, acceptedReads);
+    const confirmed = specFile.startsWith("tdd/") ? await ordinaryGenerationAnalysis(snapshot, specFile, acceptedReads)
+      : resultSuccess({ sources: [], selected: undefined });
     if (!confirmed.ok) return confirmed;
     if(!sameSources || confirmed.data.sources.length > 0){
+      if (!specFile.startsWith("tdd/")) continue;
       // An effective upper-layer confirmation requires this file's accepted analysis even if the current source bytes match the baseline.
       if(!validOpeningDesign ||
-        !sameFileDesign(snapshot,base,binding.tdd) || !sameFileDesign(snapshot,source,binding.tdd))continue;
+        !sameFileDesign(snapshot,base,specFile) || !sameFileDesign(snapshot,source,specFile))continue;
       acceptedReads.working??=await readLayerWorkingState({project:snapshot.project,version:snapshot.version.id});
       if(!acceptedReads.working.ok)return acceptedReads.working;
       if(acceptedReads.working.data===null)continue;
       const state=acceptedReads.working.data.state;
       if(state.instanceId!==round.instanceId || state.epochs.tdd!==round.tddEpoch)
-        return resultFailure("SOURCE_INVALID","Accepted reuse belongs to another working round",{file:binding.tdd});
-      const chunks=snapshot.chunks.filter(chunk=>chunk.file===binding.tdd),ids=new Set(chunks.map(chunk=>chunk.id));
-      if(state.pending.some(issue=>issue.file===binding.tdd || issue.file===binding.target ||
+        return resultFailure("SOURCE_INVALID","Accepted reuse belongs to another working round",{file:specFile});
+      const chunks=snapshot.chunks.filter(chunk=>chunk.file===specFile),ids=new Set(chunks.map(chunk=>chunk.id));
+      if(state.pending.some(issue=>issue.file===specFile || issue.file===binding.target ||
         issue.chunk!==undefined && ids.has(issue.chunk)))continue;
-      if(snapshot.continuation?.origins.some(origin=>origin.file===binding.tdd &&
+      if(snapshot.continuation?.origins.some(origin=>origin.file===specFile &&
         !snapshot.continuation!.resolutions.some(resolution=>resolution.originId===origin.id)))continue;
-      const accepted=state.acceptedFiles.filter(entry=>entry.layer==="tdd" && entry.file===binding.tdd);
+      const accepted=state.acceptedFiles.filter(entry=>entry.layer==="tdd" && entry.file===specFile);
       if(accepted.length!==1)continue;
       const selected=accepted[0]!;
       if((confirmed.data.sources.length > 0 && confirmed.data.selected !== selected) ||
-        selected.designFingerprint!==layerFileDesignFingerprint(snapshot,binding.tdd))continue;
+        selected.designFingerprint!==layerFileDesignFingerprint(snapshot,specFile))continue;
       const analysis = await readAcceptedReuseSource({ snapshot, selected, tddEpoch: round.tddEpoch, reads: acceptedReads });
       if (!analysis.ok) return analysis;
       if (analysis.data === null) continue;
       const acceptedSource = analysis.data;
-      if(!normalBinding(acceptedSource,binding) || layerFileDesignFingerprint(acceptedSource,binding.tdd)!==selected.designFingerprint ||
-        !sameFileDesign(snapshot,acceptedSource,binding.tdd))continue;
+      if(!normalBinding(acceptedSource,binding) || layerFileDesignFingerprint(acceptedSource,specFile)!==selected.designFingerprint ||
+        !sameFileDesign(snapshot,acceptedSource,specFile))continue;
       const acceptedSnapshot=acceptedSource;
       const reader=createChunkReader({snapshot:acceptedSnapshot});if(!reader.ok)return reader;
       const inheritedTestTdds=new Set<string>(),inheritedTestChunks=new Set<string>(),generationIds=new Set<string>();
@@ -2462,25 +2668,25 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       acceptedAnalysis = selected;
       if(payload.type==="receipt"){
         const parents=sourceRecords.data.entries.filter(entry=>entry.active && entry.payload.type==="delivery" &&
-          (entry.payload.delivery.tdd===binding.tdd || entry.payload.delivery.target===binding.target));
+          entry.payload.delivery.target===binding.target);
         const parent=parents[0];
         if(payload.receipt.artifactAction!=="write" || parents.length!==1 || parent?.payload.type!=="delivery" ||
           parent.record.id!==payload.receipt.deliveryId || parent.payload.delivery.artifactAction!=="write" ||
-          parent.payload.delivery.beforeArtifactSha256===artifactHash || parent.payload.delivery.retirementSource!==undefined ||
+          parent.payload.delivery.retirementSource!==undefined ||
           canonical(payload.changedFiles)!==canonical([binding.target]) ||
           payload.receipt.id!==stableId("grc",{deliveryId:payload.receipt.deliveryId,action:"write",targetSha256:artifactHash}))
-          return resultFailure("SOURCE_INVALID","Baseline keep reuse has no exact original changed-file delivery",{file:binding.tdd});
+          return resultFailure("SOURCE_INVALID","Baseline keep reuse has no exact original write delivery",{file:specFile});
       } else if(payload.reuse.beforeSha256!==artifactHash || sourceRecords.data.entries.some(entry=>entry.active &&
         (entry.payload.type==="delivery" || entry.payload.type==="receipt") &&
         (entry.payload.type==="delivery"?entry.payload.delivery.target:entry.payload.receipt.target)===binding.target))
-        return resultFailure("SOURCE_INVALID","Baseline keep reuse has no unique unchanged original result",{file:binding.tdd});
+        return resultFailure("SOURCE_INVALID","Baseline keep reuse has no unique unchanged original result",{file:specFile});
     }
     const fact = observed === undefined ? await inspectRawArtifactFact(snapshot.project, binding.target)
       : await observed.artifactFor(binding.target);
     if (!fact.ok) return fact;
     if(fact.data.state!=="loaded" || fact.data.sha256!==artifactHash ||
       !matchesArtifactMode(original.record.manifest, source.version, fact.data.mode))continue;
-    const sourceIdentity:ArtifactReuseSource={version:basedOn,tdd:binding.tdd,target:binding.target,
+    const sourceIdentity:ArtifactReuseSource={version:basedOn,...generationOwnerProjection(generationResult(payload)),target:binding.target,
       designFingerprint:original.record.manifest.fingerprint,artifactFingerprint:artifactHash};
     const analysisRequired = active[0] === undefined || active[0].record.manifest.sources.some(entry => entry.id === GENERATION_ACCEPTED_ANALYSIS);
     const confirmationBound = manifest.data.sources.some(source => source.id === GENERATION_CONFIRMATIONS)
@@ -2495,7 +2701,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     if (!reuseManifest.ok) return reuseManifest;
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,
       state:{status:active.length===1?"verified":"pending",evidenceId:active[0]?.record.id ?? null},
-      values:{version:snapshot.version.id,tdd:binding.tdd,target:binding.target,sourcePath:binding.target,
+      values:{version:snapshot.version.id,...ownerFields,target:binding.target,sourcePath:binding.target,
         baselineFingerprint:base.revision,originFingerprint:digest(canonical(sourceIdentity)),beforeSha256:artifactHash,
         artifactSha256:artifactHash,designFingerprint:reuseManifest.data.fingerprint,source:sourceIdentity}});
   }
@@ -2510,7 +2716,7 @@ function deliveryProjection(
   return {
     id: value.id,
     version: versionProjection(value.version),
-    tdd: value.tdd,
+    ...generationOwnerProjection(value),
     target: value.target,
     sourceRevision: value.sourceRevision,
     contextSha256: value.contextSha256,
@@ -2531,7 +2737,7 @@ function receiptProjection(
     id: value.id,
     deliveryId: value.deliveryId,
     version: versionProjection(value.version),
-    tdd: value.tdd,
+    ...generationOwnerProjection(value),
     target: value.target,
     createdAt: value.createdAt,
     ...(includeActive && "active" in value ? { active: value.active } : {}),
@@ -2554,7 +2760,7 @@ function reuseProjection(
   return {
     id: value.id,
     version: value.version,
-    tdd: value.tdd,
+    ...generationOwnerProjection(value),
     target: value.target,
     sourcePath: value.sourcePath,
     baselineFingerprint: value.baselineFingerprint,
@@ -2633,18 +2839,36 @@ function parseExpected(
   return resultSuccess({ artifacts, fingerprint: record.fingerprint });
 }
 
+function normalSpecFile(value: unknown): value is Protocol.SpecFile {
+  return normalCanonicalPath(value) && /^(?:fsd|tdd)\/.+\.md$/.test(value);
+}
+
+function storedOwnerKeys(record: Record<string, unknown>): string[] {
+  return ["tdd", "owner", "ownerFile"].filter(key => Object.hasOwn(record, key));
+}
+
+function storedOwner(record: Record<string, unknown>): GenerationOwnerFields | undefined {
+  if (!Object.hasOwn(record, "owner") && !Object.hasOwn(record, "ownerFile")) {
+    return typeof record.tdd === "string" && record.tdd.length > 0 ? { tdd: record.tdd } : undefined;
+  }
+  if (typeof record.owner !== "string" || record.owner.length === 0 || !normalSpecFile(record.ownerFile) ||
+    (Object.hasOwn(record, "tdd") && (!normalCanonicalPath(record.tdd, true) || record.tdd !== record.ownerFile))) return undefined;
+  return { owner: record.owner, ownerFile: record.ownerFile, ...(typeof record.tdd === "string" ? { tdd: record.tdd } : {}) };
+}
+
 function parseStoredDelivery(
   value: unknown,
   field: string,
 ): Protocol.Result<Omit<DeliveryRecord, "active">> {
   const record = plainRecord(value);
+  const identity = record === null ? undefined : storedOwner(record);
   const keys = [
-    "id", "version", "tdd", "target", "sourceRevision", "contextSha256",
+    "id", "version", ...storedOwnerKeys(record ?? {}), "target", "sourceRevision", "contextSha256",
     "artifactAction", "beforeArtifactSha256", "createdAt", "beforeRestoreRef",
     ...(record !== null && Object.hasOwn(record, "retirementSource") ? ["retirementSource"] : []),
   ];
   if (record === null || !exactKeys(record, keys) || !isGenerationId(record.id) ||
-      typeof record.tdd !== "string" || record.tdd.length === 0 ||
+      identity === undefined ||
       typeof record.target !== "string" || record.target.length === 0 ||
       !isGenerationSha(record.sourceRevision) || !isGenerationSha(record.contextSha256) ||
       (record.artifactAction !== "write" && record.artifactAction !== "delete") ||
@@ -2662,12 +2886,12 @@ function parseStoredDelivery(
     });
   }
   const retirement = Object.hasOwn(record, "retirementSource")
-    ? checkedRetirementSource(record.retirementSource, record.artifactAction as string, record.tdd as string, record.target as string) : null;
+    ? checkedRetirementSource(record.retirementSource, record.artifactAction as string, recordSpecFile(identity), record.target as string) : null;
   if (retirement !== null && !retirement.ok) return retirement;
   return resultSuccess({
     id: record.id,
     version: version.data,
-    tdd: record.tdd,
+    ...identity,
     target: record.target,
     sourceRevision: record.sourceRevision,
     contextSha256: record.contextSha256,
@@ -2684,16 +2908,16 @@ function parseStoredReceipt(
   field: string,
 ): Protocol.Result<Omit<WrittenReceipt, "active"> | Omit<DeletedReceipt, "active">> {
   const record = plainRecord(value);
+  const identity = record === null ? undefined : storedOwner(record);
   if (record === null || typeof record.artifactAction !== "string") {
     return resultFailure("SOURCE_INVALID", `${field} is not a receipt`, { field });
   }
-  const common = ["id", "deliveryId", "version", "tdd", "target", "createdAt", "artifactAction"];
+  const common = ["id", "deliveryId", "version", ...storedOwnerKeys(record ?? {}), "target", "createdAt", "artifactAction"];
   const branch = record.artifactAction === "write"
     ? [...common, "artifactSha256"]
     : [...common, "beforeArtifactSha256", "artifactState", ...(Object.hasOwn(record, "retirementSource") ? ["retirementSource"] : [])];
   if (!exactKeys(record, branch) || !isGenerationId(record.id) ||
-      !isGenerationId(record.deliveryId) || typeof record.tdd !== "string" ||
-      record.tdd.length === 0 || typeof record.target !== "string" ||
+      !isGenerationId(record.deliveryId) || identity === undefined || typeof record.target !== "string" ||
       record.target.length === 0 || !isGenerationTimestamp(record.createdAt)) {
     return resultFailure("SOURCE_INVALID", `${field} is not a valid receipt`, { field });
   }
@@ -2704,7 +2928,7 @@ function parseStoredReceipt(
       id: record.id,
       deliveryId: record.deliveryId,
       version: version.data,
-      tdd: record.tdd,
+      ...identity,
       target: record.target,
       artifactSha256: record.artifactSha256,
       createdAt: record.createdAt,
@@ -2717,13 +2941,13 @@ function parseStoredReceipt(
     record.artifactState === "absent"
   ) {
     const retirement = Object.hasOwn(record, "retirementSource")
-      ? checkedRetirementSource(record.retirementSource, "delete", record.tdd as string, record.target as string) : null;
+      ? checkedRetirementSource(record.retirementSource, "delete", recordSpecFile(identity), record.target as string) : null;
     if (retirement !== null && !retirement.ok) return retirement;
     return resultSuccess({
       id: record.id,
       deliveryId: record.deliveryId,
       version: version.data,
-      tdd: record.tdd,
+      ...identity,
       target: record.target,
       beforeArtifactSha256: record.beforeArtifactSha256,
       createdAt: record.createdAt,
@@ -2741,15 +2965,15 @@ function parseStoredReuse(
   field: string,
 ): Protocol.Result<Omit<ArtifactReuseRecord, "active">> {
   const record = plainRecord(value);
+  const identity = record === null ? undefined : storedOwner(record);
   const keys = [
-    "id", "version", "tdd", "target", "sourcePath", "baselineFingerprint",
+    "id", "version", ...storedOwnerKeys(record ?? {}), "target", "sourcePath", "baselineFingerprint",
     "originFingerprint", "beforeSha256", "artifactSha256", "designFingerprint",
     "createdAt", ...(record !== null && Object.hasOwn(record, "source") ? ["source"] : []),
-    ...(record !== null && Object.hasOwn(record, "baselineOrigin") ? ["baselineOrigin"] : []),
+    ...(identity?.owner === undefined && record !== null && Object.hasOwn(record, "baselineOrigin") ? ["baselineOrigin"] : []),
   ];
   if (record === null || !exactKeys(record, keys) || !isGenerationId(record.id) ||
-      !isGenerationVersion(record.version) || typeof record.tdd !== "string" ||
-      record.tdd.length === 0 || typeof record.target !== "string" ||
+      !isGenerationVersion(record.version) || identity === undefined || typeof record.target !== "string" ||
       record.target.length === 0 || typeof record.sourcePath !== "string" ||
       record.sourcePath.length === 0 || record.sourcePath !== record.target ||
       !isGenerationSha(record.baselineFingerprint) ||
@@ -2765,12 +2989,13 @@ function parseStoredReuse(
   const legacy=plainRecord(record.baselineOrigin),legacySource=plainRecord(legacy?.source);
   const source=record.source===undefined
     ? (legacySource!==null && isGenerationVersion(legacySource.version)
-      ? {version:legacySource.version,tdd:record.tdd,target:record.target,
+      ? {version:legacySource.version,...identity,target:record.target,
           designFingerprint:record.designFingerprint,artifactFingerprint:record.artifactSha256} : undefined)
     : parseReuseSource(record.source);
   if(record.source!==undefined && source===undefined)return resultFailure("SOURCE_INVALID",field+".source is invalid",{field});
   if(record.source!==undefined && source!==undefined &&
-    (source.tdd!==record.tdd || source.target!==record.target ||
+    (source.target!==record.target || (source.owner !== undefined ? !sameGenerationOwner(source,identity) :
+      source.tdd !== identity.tdd) ||
       source.artifactFingerprint!==record.beforeSha256 || record.beforeSha256!==record.artifactSha256 ||
       digest(canonical(source))!==record.originFingerprint)) {
     return resultFailure("SOURCE_INVALID",field+".source does not identify its original business result",{field});
@@ -2778,7 +3003,7 @@ function parseStoredReuse(
   return resultSuccess({
     id: record.id,
     version: record.version,
-    tdd: record.tdd,
+    ...identity,
     target: record.target,
     sourcePath: record.sourcePath,
     baselineFingerprint: record.baselineFingerprint,
@@ -2800,18 +3025,19 @@ function normalCanonicalPath(value: unknown, tdd = false): value is string {
 
 function parseReuseSource(value:unknown):ArtifactReuseSource|undefined {
   const source=plainRecord(value);
-  if(source===null || !exactKeys(source,["version","tdd","target","designFingerprint","artifactFingerprint"]) ||
-    !isGenerationVersion(source.version) || !normalCanonicalPath(source.tdd,true) || !normalCanonicalPath(source.target) ||
+  const identity=source===null?undefined:storedOwner(source);
+  if(source===null || identity===undefined || !exactKeys(source,["version",...storedOwnerKeys(source),"target","designFingerprint","artifactFingerprint"]) ||
+    !isGenerationVersion(source.version) || !normalSpecFile(recordSpecFile(identity)) || !normalCanonicalPath(source.target) ||
     !isGenerationSha(source.designFingerprint) || !isGenerationSha(source.artifactFingerprint))return undefined;
   return source as unknown as ArtifactReuseSource;
 }
 function payloadProjection(value:GenerationEvidencePayload):Foundation.JsonValue {
-  if(value.type==="delivery")return {protocol:NEW_GENERATION_PROTOCOL,type:"delivery",
+  if(value.type==="delivery")return {protocol:value.protocol,type:"delivery",
     delivery:deliveryProjection(value.delivery,false),contextBytes:value.contextBytes,tokenDigest:value.tokenDigest,
     restoreSha256:value.restoreSha256,expected:expectedProjection(value.expected)};
-  if(value.type==="receipt")return {protocol:NEW_GENERATION_PROTOCOL,type:"receipt",
+  if(value.type==="receipt")return {protocol:value.protocol,type:"receipt",
     receipt:receiptProjection(value.receipt,false),changedFiles:[...value.changedFiles]};
-  return {protocol:NEW_GENERATION_PROTOCOL,type:"reuse",reuse:reuseProjection(value.reuse,false)};
+  return {protocol:value.protocol,type:"reuse",reuse:reuseProjection(value.reuse,false)};
 }
 function encodeGenerationPayload(value:GenerationEvidencePayload):Uint8Array{return canonicalBytes(payloadProjection(value));}
 /** Historical execution fields remain in their original bytes and are never consulted. */
@@ -2820,9 +3046,10 @@ function decodeGenerationPayload(record:Evidence.Record<Evidence.EvidenceVersion
   try{value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(record.payload));}
   catch{return resultFailure("SOURCE_INVALID","Generation payload is not UTF-8 JSON: " + record.id);}
   const object=plainRecord(value);
-  if(object===null || object.protocol!==NEW_GENERATION_PROTOCOL ||
+  if(object===null || object.protocol!==GENERATION_RECORD_PROTOCOL ||
     !Buffer.from(canonicalBytes(object as Foundation.JsonValue)).equals(Buffer.from(record.payload)))
     return resultFailure("SOURCE_INVALID","Generation payload encoding is invalid: " + record.id);
+  const protocol=object.protocol;
   const legacy=Object.hasOwn(object,"mutationId") || Object.hasOwn(object,"requestFingerprint");
   if(legacy && (!isGenerationId(object.mutationId) || !isGenerationSha(object.requestFingerprint)))
     return resultFailure("SOURCE_INVALID","Historical generation identity is invalid");
@@ -2840,17 +3067,17 @@ function decodeGenerationPayload(record:Evidence.Record<Evidence.EvidenceVersion
     isGenerationSha(object.tokenDigest) && isGenerationSha(object.restoreSha256)) {
     const delivery=parseStoredDelivery(object.delivery,"delivery");if(!delivery.ok)return delivery;
     const expected=parseExpected(object.expected,"expected");if(!expected.ok)return expected;
-    return resultSuccess({protocol:NEW_GENERATION_PROTOCOL,type:"delivery",delivery:delivery.data,expected:expected.data,
+    return resultSuccess({protocol,type:"delivery",delivery:delivery.data,expected:expected.data,
       contextBytes:Number(object.contextBytes),tokenDigest:object.tokenDigest,restoreSha256:object.restoreSha256});
   }
   if(object.type==="receipt" && exactKeys(object,[...envelope,"receipt","changedFiles",...oldImage])) {
     const receipt=parseStoredReceipt(object.receipt,"receipt");if(!receipt.ok)return receipt;
     const changed=sortedUniqueStrings(object.changedFiles,"changedFiles",true);if(!changed.ok)return changed;
-    return resultSuccess({protocol:NEW_GENERATION_PROTOCOL,type:"receipt",receipt:receipt.data,changedFiles:changed.data});
+    return resultSuccess({protocol,type:"receipt",receipt:receipt.data,changedFiles:changed.data});
   }
   if(object.type==="reuse" && exactKeys(object,[...envelope,"reuse"])) {
     const reuse=parseStoredReuse(object.reuse,"reuse");if(!reuse.ok)return reuse;
-    return resultSuccess({protocol:NEW_GENERATION_PROTOCOL,type:"reuse",reuse:reuse.data});
+    return resultSuccess({protocol,type:"reuse",reuse:reuse.data});
   }
   return resultFailure("SOURCE_INVALID","Generation payload branch is invalid: " + record.id);
 }
@@ -2988,11 +3215,11 @@ function qualifyReopenedMigrationNewCompletion(input: {
       migration.dispositions.artifacts.some((disposition) => disposition.source_path === receipt.target) ||
       migration.artifactStates.some((state) => state.sourcePath === receipt.target || state.evidenceId === receipt.id))
     return resultSuccess(false);
-  const bindings = snapshot.artifacts.filter((binding) => binding.tdd === receipt.tdd && binding.target === receipt.target);
+  const bindings = snapshot.artifacts.filter((binding) => recordMatchesBinding(snapshot, receipt, binding));
   const originalsForTarget = originals.entries.filter((original) => original.target === receipt.target), original = originalsForTarget[0];
   const expected = migration.expectedArtifacts.filter((artifact) => artifact.path === receipt.target);
   if (bindings.length !== 1 || !normalBinding(snapshot, bindings[0]!) || originalsForTarget.length !== 1 ||
-      original?.state !== "absent" || original.owner !== bindings[0]!.owner || original.tdd !== receipt.tdd ||
+      original?.state !== "absent" || original.owner !== bindings[0]!.owner || recordSpecFile(original) !== recordSpecFile(receipt) ||
       expected.length !== 1 || expected[0]!.sha256 !== receipt.artifactSha256 ||
       fact.state !== "loaded" || fact.target !== receipt.target || fact.sha256 !== receipt.artifactSha256) return resultSuccess(false);
   const parents = decoded.entries.filter((other) => other.record.id === receipt.deliveryId), parent = parents[0];
@@ -3002,7 +3229,7 @@ function qualifyReopenedMigrationNewCompletion(input: {
   const ref = originalRef(snapshot.project, snapshot.version.id, original);
   if (!ref.ok) return ref;
   if (delivery.createdAt !== parent.record.recordedAt || Date.parse(receipt.createdAt) < Date.parse(delivery.createdAt) ||
-      delivery.tdd !== receipt.tdd || delivery.target !== receipt.target || delivery.artifactAction !== "write" ||
+      !sameGenerationOwner(delivery, receipt) || delivery.target !== receipt.target || delivery.artifactAction !== "write" ||
       delivery.beforeArtifactSha256 !== null || delivery.retirementSource !== undefined ||
       !sameProtocolVersion(delivery.version, receipt.version) ||
       canonical(parent.record.manifest) !== canonical(entry.record.manifest) ||
@@ -3015,7 +3242,7 @@ function qualifyReopenedMigrationNewCompletion(input: {
     if (other === entry || other === parent) return false;
     const value = other.payload.type === "delivery" ? other.payload.delivery :
       other.payload.type === "receipt" ? other.payload.receipt : other.payload.reuse;
-    return (value.target === receipt.target || value.tdd === receipt.tdd) &&
+    return value.target === receipt.target &&
       (other.active || other.payload.type !== "delivery" && Date.parse(other.record.recordedAt) >= Date.parse(entry.record.recordedAt));
   })) return resultSuccess(false);
   return reopenedMigrationSourcesMatch({ snapshot, round, stored: entry.record.manifest, current: input.current });
@@ -3057,7 +3284,7 @@ async function qualifyReopenedMigrationCompletion(input: {
   const expected = migration.expectedArtifacts.filter((artifact) => artifact.path === state.sourcePath);
   if (origins.length !== 1 || origin === undefined || dispositions.length !== 1 || disposition === undefined ||
       state.beforeSha256 !== origin.sha256 || disposition.before_sha256 !== origin.sha256 ||
-      state.action !== disposition.action || state.targetTddRoot !== disposition.target_tdd_root ||
+      state.action !== disposition.action || migrationArtifactOwner(state) !== dispositionArtifactOwner(disposition) ||
       expected.length !== 1 || expected[0]!.sha256 !== state.currentSha256) return resultSuccess(false);
   const deliveryId = entry.payload.type === "receipt" ? entry.payload.receipt.deliveryId : null;
   const parent = deliveryId === null ? undefined : decoded.entries.find((other) => other.record.id === deliveryId);
@@ -3065,23 +3292,23 @@ async function qualifyReopenedMigrationCompletion(input: {
     if (other === entry || other === parent) return false;
     const value = other.payload.type === "delivery" ? other.payload.delivery :
       other.payload.type === "receipt" ? other.payload.receipt : other.payload.reuse;
-    return (value.target === result.target || value.tdd === result.tdd) &&
+    return value.target === result.target &&
       (other.active || other.payload.type !== "delivery" && Date.parse(other.record.recordedAt) >= Date.parse(entry.record.recordedAt));
   })) return resultSuccess(false);
   const matchingSources = reopenedMigrationSourcesMatch({ snapshot, round, stored: entry.record.manifest, current: input.current });
   if (!matchingSources.ok || !matchingSources.data) return matchingSources;
-  const owner = artifactOwner(snapshot, result.tdd, result.target);
+  const owner = generationRecordOwner(snapshot, result);
   if (!owner.ok) return resultSuccess(false);
   if (entry.payload.type === "reuse") {
     const reuse = entry.payload.reuse;
     const original = await migrationReuseOriginal({ snapshot, round, originals, fact,
-      tdd: reuse.tdd, target: reuse.target, owner: owner.data,
+      tdd: recordSpecFile(reuse), target: reuse.target, owner: owner.data,
       ...(input.sourceReads === undefined ? {} : { reads: input.sourceReads }) });
     if (!original.ok) return original;
     if (original.data === null || original.data.sha256 !== origin.sha256) return resultSuccess(false);
-    const bindings = snapshot.artifacts.filter((binding) => binding.tdd === reuse.tdd && binding.target === reuse.target);
+    const bindings = snapshot.artifacts.filter((binding) => recordMatchesBinding(snapshot, reuse, binding));
     if (state.action !== "reuse" || bindings.length !== 1 || !normalBinding(snapshot, bindings[0]!) ||
-        state.targetTddRoot !== bindings[0]!.owner || reuse.version !== snapshot.version.id ||
+        migrationArtifactOwner(state) !== bindings[0]!.owner || reuse.version !== snapshot.version.id ||
         reuse.source !== undefined || reuse.sourcePath !== origin.path || reuse.beforeSha256 !== origin.sha256 ||
         reuse.artifactSha256 !== origin.sha256 || state.currentSha256 !== origin.sha256 ||
         reuse.baselineFingerprint !== migration.baselineFingerprint || reuse.designFingerprint !== entry.record.manifest.fingerprint ||
@@ -3099,7 +3326,7 @@ async function qualifyReopenedMigrationCompletion(input: {
         document.file === chunk.file && document.chunks.some((range) => range.id === chunk.id));
       if (chunks.length !== 1 || chunk === undefined || documents.length !== 1) return resultSuccess(false);
       const effects = migration.authorizedEffects.filter((effect) => effect.kind === "reuse" && effect.paths.includes(reuse.target) &&
-        reuse.id === stableId("greuse", { mutationId: effect.mutationId, version: reuse.version, tdd: reuse.tdd,
+        reuse.id === stableId("greuse", { mutationId: effect.mutationId, version: reuse.version, ...generationOwnerProjection(reuse),
           target: reuse.target, originFingerprint: reuse.originFingerprint, artifactSha256: reuse.artifactSha256,
           designFingerprint: reuse.designFingerprint }));
       if (effects.length !== 1) return resultSuccess(false);
@@ -3114,7 +3341,7 @@ async function qualifyReopenedMigrationCompletion(input: {
   const receipt = entry.payload.receipt;
   const originalsForTarget = originals.entries.filter((original) => original.target === result.target), original = originalsForTarget[0];
   if (originalsForTarget.length !== 1 || original?.state !== "loaded" || original.owner !== owner.data ||
-      original.tdd !== result.tdd || original.sha256 !== origin.sha256) return resultSuccess(false);
+      recordSpecFile(original) !== recordSpecFile(result) || original.sha256 !== origin.sha256) return resultSuccess(false);
   const ref = originalRef(snapshot.project, snapshot.version.id, original);
   if (!ref.ok) return ref;
   const bytes = await loadedBytes(snapshot.project, ref.data);
@@ -3123,7 +3350,7 @@ async function qualifyReopenedMigrationCompletion(input: {
   if (parent?.payload.type !== "delivery" || parent.active !== entry.active || !onlyTddReopenInvalidations(decoded, parent)) return resultSuccess(false);
   const delivery = parent.payload.delivery;
   if (delivery.createdAt !== parent.record.recordedAt || Date.parse(receipt.createdAt) < Date.parse(delivery.createdAt) ||
-      delivery.tdd !== receipt.tdd || delivery.target !== receipt.target || delivery.artifactAction !== receipt.artifactAction ||
+      !sameGenerationOwner(delivery, receipt) || delivery.target !== receipt.target || delivery.artifactAction !== receipt.artifactAction ||
       !sameProtocolVersion(delivery.version, receipt.version) || !sameProtocolVersion(receipt.version, snapshot.version) ||
       !sameRetirementSource(delivery.retirementSource, receipt.artifactAction === "delete" ? receipt.retirementSource : undefined) ||
       canonical(parent.record.manifest) !== canonical(entry.record.manifest) ||
@@ -3133,15 +3360,15 @@ async function qualifyReopenedMigrationCompletion(input: {
         targetSha256: receipt.artifactAction === "write" ? receipt.artifactSha256 : null }) ||
       delivery.beforeRestoreRef !== ref.data || parent.payload.restoreSha256 !== original.sha256) return resultSuccess(false);
   if (receipt.artifactAction === "write") {
-    const bindings = snapshot.artifacts.filter((binding) => binding.tdd === receipt.tdd && binding.target === receipt.target);
+    const bindings = snapshot.artifacts.filter((binding) => recordMatchesBinding(snapshot, receipt, binding));
     return resultSuccess(state.action === "regenerate" && bindings.length === 1 && normalBinding(snapshot, bindings[0]!) &&
-      state.targetTddRoot === bindings[0]!.owner && state.currentSha256 === receipt.artifactSha256 &&
-      delivery.beforeArtifactSha256 !== receipt.artifactSha256 && fact.state === "loaded" &&
-      fact.sha256 === receipt.artifactSha256 && fact.mode === original.mode);
+      migrationArtifactOwner(state) === bindings[0]!.owner && state.currentSha256 === receipt.artifactSha256 &&
+      fact.state === "loaded" && fact.sha256 === receipt.artifactSha256 && fact.mode === original.mode);
   }
-  const before = resolveRetiringBeforeSnapshot({ snapshot, tdd: receipt.tdd, target: receipt.target });
+  const before = resolveRetiringBeforeSnapshot({ snapshot, tdd: recordSpecFile(receipt), target: receipt.target });
   if (!before.ok) return before;
-  const bindings = before.data.artifacts.filter((binding) => binding.tdd === receipt.tdd && binding.target === receipt.target);
+  const bindings = before.data.artifacts.filter((binding) => binding.target === receipt.target &&
+    recordSpecFile(bindingOwnerFields(before.data, binding)) === recordSpecFile(receipt));
   return resultSuccess(state.action === "retire" && state.currentSha256 === null && fact.state === "absent" &&
     origin.owner === owner.data && bindings.length === 1 && normalBinding(before.data, bindings[0]!) &&
     bindings[0]!.owner === owner.data && !snapshot.artifacts.some((binding) => binding.target === receipt.target) &&
@@ -3163,7 +3390,7 @@ function checkFingerprint(issues: readonly Protocol.Issue[]): Protocol.Sha256 {
 function generationIssue(
   code: string,
   message: string,
-  options: { file?: string; chunk?: string; field?: string } = {},
+  options: { file?: string | undefined; chunk?: string; field?: string } = {},
 ): Protocol.Issue {
   return {
     code,
@@ -3180,7 +3407,7 @@ function reuseMatchesCandidate(
   candidate: ArtifactReuseCandidate,
 ): boolean {
   return reuse.version === candidate.values.version &&
-    reuse.tdd === candidate.values.tdd && reuse.target === candidate.values.target &&
+    sameGenerationOwner(reuse, candidate.values) && reuse.target === candidate.values.target &&
     reuse.sourcePath === candidate.values.sourcePath &&
     reuse.baselineFingerprint === candidate.values.baselineFingerprint &&
     reuse.originFingerprint === candidate.values.originFingerprint &&
@@ -3260,6 +3487,7 @@ export async function readInheritedRetirements(input: {
   const candidates: {
     slice: Specs.RetiringSlice;
     binding: Specs.ArtifactBinding;
+    file: Protocol.SpecFile;
     obligation: Specs.RetiringSlice["obligations"][number];
     matches: InheritedRetirement[];
   }[] = [];
@@ -3270,14 +3498,15 @@ export async function readInheritedRetirements(input: {
       if (snapshot.artifacts.some((entry) => entry.target === obligation.target)) continue;
       const bindings = slice.artifacts.filter((entry) =>
         entry.owner === obligation.owner && entry.target === obligation.target);
-      if (bindings.length !== 1 || slice.artifacts.filter((entry) => entry.tdd === bindings[0]!.tdd).length !== 1) {
+      const file = bindings.length === 1 ? retiringBindingFile(slice,bindings[0]!) : undefined;
+      if (file === undefined || bindings.length !== 1) {
         return resultFailure("SOURCE_INVALID", "Inherited retirement has no unique original owner", { file: obligation.target });
       }
       if (candidateTargets.has(obligation.target)) {
         return resultFailure("SOURCE_INVALID", "Inherited retirement target has multiple original obligations", { file: obligation.target });
       }
       candidateTargets.add(obligation.target);
-      candidates.push({ slice, binding: bindings[0]!, obligation, matches: [] });
+      candidates.push({ slice, binding: bindings[0]!, file, obligation, matches: [] });
     }
   }
   if (candidates.length === 0) return resultSuccess([]);
@@ -3321,12 +3550,13 @@ export async function readInheritedRetirements(input: {
     if (!decoded.ok) return decoded;
     let sourceRound: { instanceId: string; tddEpoch: number } | undefined;
     for (const candidate of retained) {
-      const { binding, obligation } = candidate;
+      const { binding, file, obligation } = candidate;
       if (sourceSnapshot.artifacts.some((entry) => entry.target === binding.target)) {
         return resultFailure("SOURCE_INVALID", "Historical retirement target still has an active owner", { file: binding.target });
       }
       const receipts = decoded.data.entries.filter((entry) => entry.active && entry.payload.type === "receipt" &&
-        entry.payload.receipt.artifactAction === "delete" && entry.payload.receipt.tdd === binding.tdd &&
+        entry.payload.receipt.artifactAction === "delete" && recordSpecFile(entry.payload.receipt) === file &&
+        (binding.tdd === undefined ? entry.payload.receipt.owner === binding.owner : entry.payload.receipt.owner === undefined) &&
         entry.payload.receipt.target === binding.target);
       if (receipts.length > 1) return resultFailure("SOURCE_INVALID", "Historical retirement has multiple active delete receipts", { file: binding.target });
       const entry = receipts[0];
@@ -3335,13 +3565,13 @@ export async function readInheritedRetirements(input: {
       const parents = decoded.data.entries.filter((item) => item.active && item.payload.type === "delivery" && item.record.id === receipt.deliveryId);
       const parent = parents[0];
       const deliveries = decoded.data.entries.filter((item) => item.active && item.payload.type === "delivery" &&
-        (item.payload.delivery.tdd === binding.tdd || item.payload.delivery.target === binding.target));
+        item.payload.delivery.target === binding.target);
       if (parents.length !== 1 || parent?.payload.type !== "delivery" || deliveries.length !== 1 || deliveries[0] !== parent ||
           decoded.data.entries.some((item) => item.active && item.payload.type === "reuse" && item.payload.reuse.target === binding.target)) {
         return resultFailure("SOURCE_INVALID", "Historical retirement receipt has no unique active delivery", { file: binding.target });
       }
       const delivery = parent.payload.delivery;
-      if (delivery.artifactAction !== "delete" || delivery.tdd !== binding.tdd || delivery.target !== binding.target ||
+      if (delivery.artifactAction !== "delete" || !sameGenerationOwner(delivery,receipt) || delivery.target !== binding.target ||
           delivery.retirementSource !== undefined || receipt.retirementSource !== undefined ||
           delivery.beforeArtifactSha256 === null || delivery.beforeArtifactSha256 !== receipt.beforeArtifactSha256 ||
           !sameProtocolVersion(delivery.version, receipt.version) ||
@@ -3372,7 +3602,7 @@ export async function readInheritedRetirements(input: {
       if (fresh.data.status !== "fresh") {
         return resultFailure("SOURCE_INVALID", "Historical retirement delivery no longer matches its complete original sources", { file: binding.target });
       }
-      candidate.matches.push({ sliceId: candidate.slice.id, owner: binding.owner, tdd: binding.tdd, target: binding.target,
+      candidate.matches.push({ sliceId: candidate.slice.id, owner: binding.owner, tdd: file, target: binding.target,
         sourceVersion, delivery: { ...delivery, active: true }, receipt: { ...receipt, active: true },
         deliveryRecord: parent.record, receiptRecord: entry.record });
     }
@@ -3384,14 +3614,16 @@ export async function readInheritedRetirements(input: {
 }
 
 export async function readGenerationRecords(input:{
-  project:Protocol.ProjectContext;version:Protocol.VersionRef;tdd?:Protocol.SpecFile;mode?:"current"|"historical";
+  project:Protocol.ProjectContext;version:Protocol.VersionRef;tdd?: Protocol.SpecFile | undefined; owner?: Protocol.ChunkId; target?: Protocol.ProjectPath; mode?:"current"|"historical";
   observed?: { snapshot: Specs.Snapshot };
 }):Protocol.AsyncResult<Records>{
   const object=plainRecord(input);
   if(object===null || !Object.hasOwn(object,"project") || !Object.hasOwn(object,"version") ||
-    Object.keys(object).some(key=>!["project","version","tdd","mode","observed"].includes(key)) ||
+    Object.keys(object).some(key=>!["project","version","tdd","owner","target","mode","observed"].includes(key)) ||
     !validGenerationProject(object.project) ||
-    object.tdd!==undefined && !normalCanonicalPath(object.tdd,true) ||
+    object.tdd!==undefined && !normalSpecFile(object.tdd) ||
+    object.owner!==undefined && (typeof object.owner!=="string" || object.owner.length===0) ||
+    object.target!==undefined && !normalCanonicalPath(object.target) ||
     object.mode!==undefined && object.mode!=="current" && object.mode!=="historical")
     return resultFailure("USAGE_ERROR","readGenerationRecords input is invalid");
   const observation=object.observed===undefined?null:plainRecord(object.observed);
@@ -3399,8 +3631,12 @@ export async function readGenerationRecords(input:{
     return resultFailure("USAGE_ERROR","observed requires only snapshot");
   const version=parseVersionRef(input.version,"version");if(!version.ok)return version;
   const decoded=await readDecodedGenerationLedger({project:input.project,version:version.data});if(!decoded.ok)return decoded;
-  const selected=decoded.data.entries.filter(entry=>input.tdd===undefined || (entry.payload.type==="delivery"?entry.payload.delivery.tdd:
-    entry.payload.type==="receipt"?entry.payload.receipt.tdd:entry.payload.reuse.tdd)===input.tdd);
+  const selected = decoded.data.entries.filter(entry => {
+    const result = generationResult(entry.payload);
+    return (input.tdd === undefined || recordSpecFile(result) === input.tdd) &&
+      (input.owner === undefined || result.owner === input.owner) &&
+      (input.target === undefined || result.target === input.target);
+  });
   const deliveries:DeliveryRecord[]=[],receipts:Receipt[]=[],reuses:ArtifactReuseRecord[]=[],issues:Protocol.Issue[]=[];
   for(const entry of selected){
     if(entry.payload.type==="delivery")deliveries.push({...entry.payload.delivery,active:entry.active});
@@ -3411,7 +3647,7 @@ export async function readGenerationRecords(input:{
   for(const entry of selected){
     if(entry.payload.type!=="receipt")continue;
     const receipt=entry.payload.receipt,parent=deliveryById.get(receipt.deliveryId);
-    if(parent?.payload.type!=="delivery" || parent.payload.delivery.tdd!==receipt.tdd ||
+    if(parent?.payload.type!=="delivery" || !sameGenerationOwner(parent.payload.delivery,receipt) ||
       parent.payload.delivery.target!==receipt.target || parent.payload.delivery.artifactAction!==receipt.artifactAction ||
       !sameProtocolVersion(parent.payload.delivery.version,receipt.version) ||
       !sameRetirementSource(parent.payload.delivery.retirementSource,receipt.artifactAction==="delete"?receipt.retirementSource:undefined) ||
@@ -3421,10 +3657,10 @@ export async function readGenerationRecords(input:{
       receipt.id!==stableId("grc",{deliveryId:receipt.deliveryId,action:receipt.artifactAction,
         targetSha256:receipt.artifactAction==="write"?receipt.artifactSha256:null}) ||
       receipt.artifactAction==="delete" && parent.payload.delivery.beforeArtifactSha256!==receipt.beforeArtifactSha256)
-      issues.push(generationIssue("SOURCE_INVALID","Receipt does not match its exact delivery: " + receipt.id,{file:receipt.tdd}));
+      issues.push(generationIssue("SOURCE_INVALID","Receipt does not match its exact delivery: " + receipt.id,{file:recordSpecFile(receipt)}));
   }
   for(const delivery of deliveries.filter(entry=>entry.active)){
-    if(deliveries.filter(entry=>entry.active && (entry.tdd===delivery.tdd || entry.target===delivery.target)).length!==1 ||
+    if(deliveries.filter(entry=>entry.active && sameGenerationSlot(entry,delivery)).length!==1 ||
       receipts.filter(entry=>entry.active && entry.deliveryId===delivery.id).length>1)
       issues.push(generationIssue("SOURCE_INVALID","Multiple active generation records for target",{file:delivery.target}));
   }
@@ -3471,12 +3707,12 @@ export async function readGenerationRecords(input:{
           if (other === entry || other === parent) return false;
           const value = other.payload.type === "delivery" ? other.payload.delivery :
             other.payload.type === "receipt" ? other.payload.receipt : other.payload.reuse;
-          return (value.target === result.target || value.tdd === result.tdd) &&
+          return value.target === result.target &&
             (other.active || other.payload.type !== "delivery" && Date.parse(other.record.recordedAt) >= Date.parse(entry.record.recordedAt));
         }))) continue;
         let current: Protocol.Result<Evidence.Manifest>;
         if (entry.payload.type === "reuse") {
-          const context = generationSourceContext(snapshot.data, result.tdd, result.target, reads.resolver);
+          const context = await generationSourceContext(snapshot.data, recordSpecFile(result), result.target, reads.resolver, result.owner, analysis);
           current = context.ok ? await generationManifest({ snapshot: snapshot.data, context: context.data, round: round.data,
             configuration: reads.configuration, validatedSnapshot: reads.validatedSnapshot }) : context;
         } else if (parent?.payload.type === "delivery") {
@@ -3515,7 +3751,7 @@ export async function readGenerationRecords(input:{
           }
         }
         if (!entry.active) issues.push(generationIssue("MIGRATION_STALE",
-          current.ok ? "Completed migration result does not qualify after TDD reopen" : current.error, { file: result.tdd }));
+          current.ok ? "Completed migration result does not qualify after TDD reopen" : current.error, { file: recordSpecFile(result) }));
       }
       for (const result of [...deliveries, ...receipts, ...reuses]) {
         if (qualified.has(result.id)) result.active = true;
@@ -3529,11 +3765,11 @@ export async function readGenerationRecords(input:{
     for(const entry of selected.filter(entry=>entry.active || qualified.has(entry.record.id))){
       let current:Protocol.Result<Evidence.Manifest>,target:string,tdd:string;
       if(entry.payload.type==="delivery"){
-        const delivery=entry.payload.delivery;target=delivery.target;tdd=delivery.tdd;
+        const delivery=entry.payload.delivery;target=delivery.target;tdd=recordSpecFile(delivery);
         current=manifests.get(entry.record.id) ?? await currentManifestForDelivery({snapshot:snapshot.data,delivery,stored:entry.record.manifest,
           ...reads,...(round?.ok?{round:round.data}:{})});
       } else if(entry.payload.type==="receipt"){
-        const receipt=entry.payload.receipt,parent=deliveryById.get(receipt.deliveryId);target=receipt.target;tdd=receipt.tdd;
+        const receipt=entry.payload.receipt,parent=deliveryById.get(receipt.deliveryId);target=receipt.target;tdd=recordSpecFile(receipt);
         if(parent?.payload.type!=="delivery")continue;
         current=manifests.get(entry.record.id) ?? await currentManifestForDelivery({snapshot:snapshot.data,delivery:parent.payload.delivery,stored:entry.record.manifest,
           ...reads,...(round?.ok?{round:round.data}:{})});
@@ -3543,18 +3779,18 @@ export async function readGenerationRecords(input:{
         if(receipt.artifactAction==="write"?fact.data.state!=="loaded" || fact.data.sha256!==receipt.artifactSha256:fact.data.state!=="absent")
           issues.push(generationIssue("GENERATION_ARTIFACT_CHANGED","Actual artifact differs from its receipt",{file:target}));
       } else {
-        const reuse=entry.payload.reuse;target=reuse.target;tdd=reuse.tdd;
-        const bindings=snapshot.data.artifacts.filter(binding=>binding.tdd===tdd && binding.target===target);
+        const reuse=entry.payload.reuse;target=reuse.target;tdd=recordSpecFile(reuse);
+        const bindings=snapshot.data.artifacts.filter(binding=>recordMatchesBinding(snapshot.data,reuse,binding));
         if(bindings.length!==1 || !normalBinding(snapshot.data,bindings[0]!)){
           issues.push(generationIssue("TARGET_NOT_UNIQUE","Reuse has no unique current owner",{file:tdd}));continue;
         }
         const knownManifest=manifests.get(entry.record.id);
         if(knownManifest!==undefined)current=knownManifest;
         else{
-          const context=generationSourceContext(snapshot.data,tdd,target,reads.resolver);
+          const context=await generationSourceContext(snapshot.data,tdd,target,reads.resolver,reuse.owner,analysis);
           current=context.ok?await generationManifest({snapshot:snapshot.data,context:context.data,
-            legacyDesign: !usesEffectiveGenerationManifest(entry.record.manifest), configuration:reads.configuration,validatedSnapshot:reads.validatedSnapshot,...(round?.ok?{round:round.data}:{})}):context;
-          if (current.ok) current = await bindCurrentGenerationAnalysis(snapshot.data, tdd, current.data, analysis, entry.record.manifest);
+            legacyDesign: !usesEffectiveGenerationManifest(entry.record.manifest), configuration:reads.configuration,validatedSnapshot:reads.validatedSnapshot,artifactFor:factFor,...(round?.ok?{round:round.data}:{})}):context;
+          if (current.ok && tdd.startsWith("tdd/")) current = await bindCurrentGenerationAnalysis(snapshot.data, tdd, current.data, analysis, entry.record.manifest);
           manifests.set(entry.record.id, current);
         }
         const fact=await factFor(target);if(!fact.ok)return fact;
@@ -3569,12 +3805,12 @@ export async function readGenerationRecords(input:{
           const migration=snapshot.data.migration;
           const state=migration.artifactStates.filter(state=>state.sourcePath===reuse.sourcePath);
           if(state.length!==1 || state[0]!.status!=="verified" || state[0]!.evidenceId!==reuse.id ||
-            state[0]!.currentSha256!==reuse.artifactSha256 || state[0]!.targetTddRoot!==bindings[0]!.owner)
+            state[0]!.currentSha256!==reuse.artifactSha256 || migrationArtifactOwner(state[0]!)!==bindings[0]!.owner)
             issues.push(generationIssue("MIGRATION_STALE","Reuse does not match the current explicit migration decision",{file:tdd}));
           const dispositions=migration.dispositions.artifacts.filter(disposition=>disposition.source_path===reuse.sourcePath);
           const origins=migration.artifacts.filter(origin=>origin.path===reuse.sourcePath);
           if(dispositions.length!==1 || origins.length!==1 || dispositions[0]!.action!=="reuse" ||
-            dispositions[0]!.target_tdd_root!==bindings[0]!.owner || dispositions[0]!.before_sha256!==reuse.beforeSha256 ||
+            dispositionArtifactOwner(dispositions[0]!)!==bindings[0]!.owner || dispositions[0]!.before_sha256!==reuse.beforeSha256 ||
             reuse.baselineFingerprint!==migration.baselineFingerprint) {
             issues.push(generationIssue("MIGRATION_STALE","Reuse source or decision changed",{file:tdd}));
           } else if(origins[0]!.owner===null && version.data.kind==="version" && !qualified.has(entry.record.id)) {
@@ -3621,9 +3857,9 @@ export async function readGenerationRecords(input:{
             identity: identity.data, manifests, targets: new Set(inherited.map(reuse => reuse.target)) });
           if (!candidates.ok) return candidates;
           for (const reuse of inherited) {
-            const candidate = candidates.data.find(item => item.values.tdd === reuse.tdd && item.values.target === reuse.target);
+            const candidate = candidates.data.find(item => sameGenerationOwner(item.values,reuse) && item.values.target === reuse.target);
             if (candidate === undefined || !reuseMatchesCandidate(reuse, candidate) || candidate.state.evidenceId !== reuse.id)
-              issues.push(generationIssue("GENERATION_SPEC_CHANGED", "Baseline reuse no longer matches its original result and complete analysis", { file: reuse.tdd }));
+              issues.push(generationIssue("GENERATION_SPEC_CHANGED", "Baseline reuse no longer matches its original result and complete analysis", { file: recordSpecFile(reuse) }));
           }
         }
       }
@@ -3635,9 +3871,9 @@ export async function readGenerationRecords(input:{
         lifecycle.data.state.base.semantic.revision,facts,new Set(roundReuses.map(reuse=>reuse.target)),reads);
       if(!candidates.ok)return candidates;
       for(const reuse of roundReuses){
-        const matches=candidates.data.filter(candidate=>candidate.values.tdd===reuse.tdd && candidate.values.target===reuse.target);
+        const matches=candidates.data.filter(candidate=>sameGenerationOwner(candidate.values,reuse) && candidate.values.target===reuse.target);
         if(matches.length!==1 || !reuseMatchesCandidate(reuse,matches[0]!) || matches[0]!.state.evidenceId!==reuse.id)
-          issues.push(generationIssue("GENERATION_SPEC_CHANGED","Current-round reuse no longer matches its original result and complete design",{file:reuse.tdd}));
+          issues.push(generationIssue("GENERATION_SPEC_CHANGED","Current-round reuse no longer matches its original result and complete design",{file:recordSpecFile(reuse)}));
       }
     }
   }
@@ -3671,7 +3907,7 @@ export async function resolveGenerationToken(input:{project:Protocol.ProjectCont
   const current=await currentManifestForDelivery({snapshot:snapshot.data,delivery,stored:entry.record.manifest});if(!current.ok)return current;
   const freshness=Evidence.compareSources({stored:entry.record.manifest,current:current.data});if(!freshness.ok)return freshness;
   if(freshness.data.status!=="fresh")return resultFailure("STALE_INPUT","Token source or working round changed");
-  return resultSuccess({version:delivery.version,deliveryId:delivery.id,tdd:delivery.tdd,target:delivery.target,
+  return resultSuccess({version:delivery.version,deliveryId:delivery.id,...generationOwnerProjection(delivery),target:delivery.target,
     artifactAction:delivery.artifactAction,sourceRevision:delivery.sourceRevision,contextSha256:delivery.contextSha256,
     ledgerFingerprint:decoded.data.ledger.fingerprint,...(delivery.retirementSource===undefined?{}:{retirementSource:delivery.retirementSource})});
 }
@@ -3703,7 +3939,7 @@ async function reviewedMigrationReuse(input: {
     return resultSuccess(false);
   const reuse = entry.payload.reuse, value = candidate.values;
   if (reuse.createdAt !== entry.record.recordedAt || reuse.version !== snapshot.version.id || reuse.source !== undefined ||
-      reuse.tdd !== value.tdd || reuse.target !== value.target || reuse.sourcePath !== value.sourcePath ||
+      !sameGenerationOwner(reuse, value) || reuse.target !== value.target || reuse.sourcePath !== value.sourcePath ||
       reuse.baselineFingerprint !== migration.baselineFingerprint || reuse.baselineFingerprint !== value.baselineFingerprint ||
       reuse.beforeSha256 !== value.beforeSha256 || reuse.artifactSha256 !== value.artifactSha256 ||
       reuse.beforeSha256 !== reuse.artifactSha256 || reuse.designFingerprint !== entry.record.manifest.fingerprint)
@@ -3715,7 +3951,7 @@ async function reviewedMigrationReuse(input: {
         if (other === entry) return false;
         const result = other.payload.type === "reuse" ? other.payload.reuse :
           other.payload.type === "receipt" ? other.payload.receipt : other.payload.delivery;
-        return (result.target === reuse.target || result.tdd === reuse.tdd) &&
+        return result.target === reuse.target &&
           (other.active || other.payload.type !== "delivery" && Date.parse(other.record.recordedAt) >= Date.parse(entry.record.recordedAt));
       })) return resultSuccess(false);
   const instances = entry.record.manifest.sources.filter(source => source.id === "generation-instance"), instance = instances[0];
@@ -3729,27 +3965,27 @@ async function reviewedMigrationReuse(input: {
   const policies = (manifest: Evidence.Manifest) => manifest.sources.filter(source => source.kind === "policy");
   if (entry.record.manifest.policyVersion !== candidate.manifest.policyVersion ||
       canonical(policies(entry.record.manifest)) !== canonical(policies(candidate.manifest))) return resultSuccess(false);
-  const bindings = snapshot.artifacts.filter(binding => binding.target === reuse.target || binding.tdd === reuse.tdd || binding.owner === candidate.tddRoot);
+  const bindings = snapshot.artifacts.filter(binding => binding.target === reuse.target || binding.owner === candidate.tddRoot);
   if (bindings.length !== 1 || !normalBinding(snapshot, bindings[0]!) || bindings[0]!.owner !== candidate.tddRoot ||
-      bindings[0]!.target !== reuse.target || bindings[0]!.tdd !== reuse.tdd) return resultSuccess(false);
+      !recordMatchesBinding(snapshot, reuse, bindings[0]!)) return resultSuccess(false);
   const states = migration.artifactStates.filter(state => state.sourcePath === reuse.sourcePath || state.evidenceId === reuse.id), state = states[0];
   const origins = migration.artifacts.filter(origin => origin.path === reuse.sourcePath), origin = origins[0];
   const dispositions = migration.dispositions.artifacts.filter(disposition => disposition.source_path === reuse.sourcePath), disposition = dispositions[0];
   const expected = migration.expectedArtifacts.filter(artifact => artifact.path === reuse.sourcePath);
   if (states.length !== 1 || state === undefined || state.action !== "reuse" || state.status !== "verified" || state.evidenceId !== reuse.id ||
-      state.targetTddRoot !== candidate.tddRoot || state.beforeSha256 !== reuse.beforeSha256 || state.currentSha256 !== reuse.artifactSha256 ||
+      migrationArtifactOwner(state) !== candidate.tddRoot || state.beforeSha256 !== reuse.beforeSha256 || state.currentSha256 !== reuse.artifactSha256 ||
       origins.length !== 1 || origin === undefined || origin.sha256 !== reuse.beforeSha256 ||
       dispositions.length !== 1 || disposition === undefined || disposition.action !== "reuse" ||
-      disposition.before_sha256 !== origin.sha256 || disposition.target_tdd_root !== candidate.tddRoot ||
+      disposition.before_sha256 !== origin.sha256 || dispositionArtifactOwner(disposition) !== candidate.tddRoot ||
       expected.length !== 1 || expected[0]!.sha256 !== reuse.artifactSha256 ||
       fact.target !== reuse.target || fact.sha256 !== origin.sha256) return resultSuccess(false);
   const original = await migrationReuseOriginal({ snapshot, round, originals, fact,
-    tdd: reuse.tdd, target: reuse.target, owner: candidate.tddRoot,
+    tdd: recordSpecFile(reuse), target: reuse.target, owner: candidate.tddRoot,
     ...(input.sourceReads === undefined ? {} : { reads: input.sourceReads }) });
   if (!original.ok) return original;
   if (original.data === null || original.data.sha256 !== origin.sha256 || fact.mode !== original.data.mode) return resultSuccess(false);
   const effects = migration.authorizedEffects.filter(effect => effect.kind === "reuse" && effect.paths.includes(reuse.target) &&
-    reuse.id === stableId("greuse", { mutationId: effect.mutationId, version: reuse.version, tdd: reuse.tdd,
+    reuse.id === stableId("greuse", { mutationId: effect.mutationId, version: reuse.version, ...generationOwnerProjection(reuse),
       target: reuse.target, originFingerprint: reuse.originFingerprint, artifactSha256: reuse.artifactSha256,
       designFingerprint: reuse.designFingerprint }));
   if (effects.length !== 1) return resultSuccess(false);
@@ -3774,17 +4010,17 @@ async function reviewedMigrationReuse(input: {
   if (reads.working.data === null) return resultSuccess(false);
   const working = reads.working.data.state;
   if (working.instanceId !== round.instanceId || working.epochs.tdd !== round.tddEpoch)
-    return resultFailure("SOURCE_INVALID", "Reviewed migration reuse belongs to another working round", { file: reuse.tdd });
-  const chunks = snapshot.chunks.filter(chunk => chunk.file === reuse.tdd), ids = new Set(chunks.map(chunk => chunk.id));
-  const documents = snapshot.documents.filter(document => document.file === reuse.tdd), document = documents[0];
-  const fileDesign = (view: Specs.Snapshot) => ({ chunks: view.chunks.filter(chunk => chunk.file === reuse.tdd),
-    documents: view.documents.filter(document => document.file === reuse.tdd), artifacts: view.artifacts.filter(binding => binding.tdd === reuse.tdd),
+    return resultFailure("SOURCE_INVALID", "Reviewed migration reuse belongs to another working round", { file: recordSpecFile(reuse) });
+  const chunks = snapshot.chunks.filter(chunk => chunk.file === recordSpecFile(reuse)), ids = new Set(chunks.map(chunk => chunk.id));
+  const documents = snapshot.documents.filter(document => document.file === recordSpecFile(reuse)), document = documents[0];
+  const fileDesign = (view: Specs.Snapshot) => ({ chunks: view.chunks.filter(chunk => chunk.file === recordSpecFile(reuse)),
+    documents: view.documents.filter(document => document.file === recordSpecFile(reuse)), artifacts: view.artifacts.filter(binding => recordMatchesBinding(view, reuse, binding)),
     details: view.edges.filter(edge => edge.rel === "details" && ids.has(edge.dst)),
     tests: view.testCoverage.filter(coverage => ids.has(coverage.test)) });
-  const selected = working.acceptedFiles.filter(accepted => accepted.layer === "tdd" && accepted.file === reuse.tdd);
+  const selected = working.acceptedFiles.filter(accepted => accepted.layer === "tdd" && accepted.file === recordSpecFile(reuse));
   if (documents.length !== 1 || document === undefined || chunks.length !== document.chunks.length || selected.length !== 1 ||
-      selected[0]!.designFingerprint !== layerFileDesignFingerprint(snapshot, reuse.tdd) || working.pending.some(issue => issue.file === reuse.tdd || issue.file === reuse.target ||
-        issue.chunk !== undefined && ids.has(issue.chunk)) || snapshot.continuation?.origins.some(origin => origin.file === reuse.tdd &&
+      selected[0]!.designFingerprint !== layerFileDesignFingerprint(snapshot, recordSpecFile(reuse)) || working.pending.some(issue => issue.file === recordSpecFile(reuse) || issue.file === reuse.target ||
+        issue.chunk !== undefined && ids.has(issue.chunk)) || snapshot.continuation?.origins.some(origin => origin.file === recordSpecFile(reuse) &&
         !snapshot.continuation!.resolutions.some(resolution => resolution.originId === origin.id))) return resultSuccess(false);
   const previousDocument = entry.record.manifest.sources.filter(source => source.kind === "chunk" && source.view === "current" &&
     source.projection === "document" && source.id === candidate.tddRoot);
@@ -3794,14 +4030,14 @@ async function reviewedMigrationReuse(input: {
   if (!analysis.ok) return analysis;
   if (analysis.data === null) return resultSuccess(false);
   const accepted = analysis.data;
-  if (!normalBinding(accepted, bindings[0]!) || layerFileDesignFingerprint(accepted, reuse.tdd) !== selected[0]!.designFingerprint ||
+  if (!normalBinding(accepted, bindings[0]!) || layerFileDesignFingerprint(accepted, recordSpecFile(reuse)) !== selected[0]!.designFingerprint ||
       canonical(fileDesign(accepted)) !== canonical(fileDesign(snapshot))) return resultSuccess(false);
   const acceptedDispositions = accepted.migration?.dispositions.artifacts.filter(item => item.source_path === reuse.sourcePath) ?? [];
   const acceptedOrigins = accepted.migration?.artifacts.filter(item => item.path === reuse.sourcePath) ?? [];
   if (accepted.migration?.baselineFingerprint !== migration.baselineFingerprint || acceptedDispositions.length !== 1 ||
       canonical(acceptedDispositions[0]) !== canonical(disposition) || acceptedOrigins.length !== 1 ||
       canonical(acceptedOrigins[0]) !== canonical(origin)) return resultSuccess(false);
-  const context = generationSourceContext(snapshot, reuse.tdd, reuse.target); if (!context.ok) return context;
+  const context = await generationSourceContext(snapshot, recordSpecFile(reuse), reuse.target, undefined, reuse.owner, reads); if (!context.ok) return context;
   if (context.data.items.some(item => item.view !== "current")) return resultSuccess(false);
   const reader = createChunkReader({ snapshot: accepted }); if (!reader.ok) return reader;
   for (const item of context.data.items) {
@@ -3812,26 +4048,26 @@ async function reviewedMigrationReuse(input: {
           canonical({ file: current.file, chunk: roots[0]!.id, version: current.version, sha256: current.sha256 }) !== canonical(item.source) ||
           current.content !== item.content || current.chunks.length !== item.coveredChunks.length)
         return resultFailure("MIGRATION_STALE", `Reviewed keep source omits or changes required generation document ${item.source.file}`, {
-          file: reuse.tdd, field: item.source.file,
+          file: recordSpecFile(reuse), field: item.source.file,
         });
     } else if (item.projection === "public-interface") {
       const source = reader.data.read(item.source.chunk, "public-interface");
       if (!source.ok || source.data.state === "missing" || canonical(source.data.source) !== canonical(item.source) || source.data.content !== item.content)
         return resultFailure("MIGRATION_STALE", `Reviewed keep source omits or changes required generation interface ${item.source.chunk}`, {
-          file: reuse.tdd, field: item.source.chunk,
+          file: recordSpecFile(reuse), field: item.source.chunk,
         });
     } else {
       const source = reader.data.read(item.source.chunk, "full");
       if (!source.ok || canonical(source.data.source) !== canonical(item.source) || source.data.content !== item.content)
         return resultFailure("MIGRATION_STALE", `Reviewed keep source omits or changes required generation chunk ${item.source.chunk}`, {
-          file: reuse.tdd, field: item.source.chunk,
+          file: recordSpecFile(reuse), field: item.source.chunk,
         });
     }
     for (const covered of item.coveredChunks) {
       const source = reader.data.read(covered.chunk, "full");
       if (!source.ok || canonical(source.data.source) !== canonical(covered))
         return resultFailure("MIGRATION_STALE", `Reviewed keep source omits or changes required covered chunk ${covered.chunk}`, {
-          file: reuse.tdd, field: covered.chunk,
+          file: recordSpecFile(reuse), field: covered.chunk,
         });
     }
   }
@@ -3856,11 +4092,15 @@ async function reviewedMigrationReuse(input: {
       .map(entry => ({ ...entry, symbols: [...entry.symbols].sort(compare) })),
   });
   if (canonical(relations(snapshot)) !== canonical(relations(accepted)))
-    return resultFailure("MIGRATION_STALE", "Reviewed keep source graph differs from the required current generation closure", { file: reuse.tdd });
+    return resultFailure("MIGRATION_STALE", "Reviewed keep source graph differs from the required current generation closure", { file: recordSpecFile(reuse) });
   return resultSuccess(true);
 }
 
-function testGenerationCoverage(snapshot: Specs.Snapshot, file: Protocol.SpecFile): Specs.TestCoverage[] {
+function testGenerationCoverage(snapshot: Specs.Snapshot, file: Protocol.SpecFile, owner?: Protocol.ChunkId): Specs.TestCoverage[] {
+  if (snapshot.graphSchema === "ait-specgraph/2") {
+    const test = snapshot.chunks.find(chunk => chunk.id === owner && chunk.file === file && chunk.role === "test");
+    return test === undefined ? [] : snapshot.testCoverage.filter(coverage => coverage.test === test.id);
+  }
   const chunks = new Set(snapshot.chunks.filter(chunk => chunk.file === file).map(chunk => chunk.id));
   const parents = new Set(snapshot.edges.filter(edge => edge.rel === "details" && chunks.has(edge.dst)).map(edge => edge.src));
   return snapshot.testCoverage.filter(coverage => parents.has(coverage.test) && coverage.testTdds.includes(file))
@@ -3876,10 +4116,14 @@ GenerationSourceContext["items"] {
   const childBoundaries = new Set<Protocol.ChunkId>();
   for (const row of coverage) {
     testedIds.add(row.test);
+    if (snapshot.graphSchema === "ait-specgraph/2") {
+      const rootId = byId.get(row.test)?.containingChunk;
+      if (rootId !== undefined && rootId !== null) testedIds.add(rootId);
+    }
     for (const id of [...row.subjects, ...row.unitTargets, ...row.childTests]) {
       testedIds.add(id);
       const chunk = byId.get(id);
-      if (chunk?.layer === "tdd" && chunk.file !== context.tdd) testedFiles.add(chunk.file);
+      if (chunk?.layer === "tdd" && (snapshot.graphSchema === "ait-specgraph/2" || chunk.file !== context.tdd)) testedFiles.add(chunk.file);
     }
     for (const child of row.childTests) {
       const file = byId.get(child)?.file;
@@ -3899,17 +4143,19 @@ function sameConsumedTestSource(accepted: Protocol.Source, current: Protocol.Sou
 }
 
 /** The test's own accepted discussion can bind design that arrived after the upper-layer confirmation. */
-function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: Specs.Snapshot, binding: Specs.ArtifactBinding,
-  reads: OrdinaryReuseReads): Protocol.Result<{ changed: boolean; items: GenerationSourceContext["items"]; coverage: Specs.TestCoverage[] }> {
-  const coverage = testGenerationCoverage(snapshot, binding.tdd);
-  const openingCoverage = testGenerationCoverage(opening, binding.tdd);
+async function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: Specs.Snapshot, binding: Specs.ArtifactBinding,
+  reads: OrdinaryReuseReads): Protocol.AsyncResult<{ changed: boolean; items: GenerationSourceContext["items"]; coverage: Specs.TestCoverage[] }> {
+  const identity = bindingOwnerFields(snapshot, binding);
+  const specFile = recordSpecFile(identity);
+  const coverage = testGenerationCoverage(snapshot, specFile, identity.owner);
+  const openingCoverage = testGenerationCoverage(opening, specFile, identity.owner);
   if (coverage.length === 0) return resultSuccess({ changed: openingCoverage.length > 0, items: [], coverage });
   if (reads.analysis.currentResolver === undefined) {
     const resolver = createSourceResolver({ current: snapshot });
     if (!resolver.ok) return resolver;
     reads.analysis.currentResolver = resolver.data;
   }
-  const context = generationSourceContext(snapshot, binding.tdd, binding.target, reads.analysis.currentResolver);
+  const context = await generationSourceContext(snapshot, specFile, binding.target, reads.analysis.currentResolver, identity.owner, reads.analysis);
   if (!context.ok) return context;
   const current = consumedTestGenerationItems(snapshot, context.data, coverage);
   if (!normalBinding(opening, binding)) return resultSuccess({ changed: true, items: current, coverage });
@@ -3918,7 +4164,7 @@ function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: Specs.S
     if (!resolver.ok) return resolver;
     reads.openingResolver = resolver.data;
   }
-  const original = generationSourceContext(opening, binding.tdd, binding.target, reads.openingResolver);
+  const original = await generationSourceContext(opening, specFile, binding.target, reads.openingResolver, identity.owner, reads.openingAnalysis ??= openingGenerationReads(opening));
   if (!original.ok) return original;
   const design = (item: GenerationSourceContext["items"][number]) => canonical({
     projection: item.projection, file: item.source.file, chunk: item.source.chunk, sha256: item.source.sha256,
@@ -3930,6 +4176,111 @@ function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: Specs.S
   const changed = items.length > 0 || current.length !== previous.length ||
     canonical(coverage) !== canonical(openingCoverage);
   return resultSuccess({ changed, items, coverage });
+}
+
+/** A TDD birth can extend a confirmed module's unit prerequisites without changing its FSD design. */
+async function readAppendedModuleCoverage(input: {
+  snapshot: Specs.Snapshot;
+  accepted: Specs.Snapshot;
+  selection: LayerAcceptedFile;
+  binding: Specs.ArtifactBinding;
+  reads: GenerationAnalysisReads;
+}): Protocol.AsyncResult<Specs.TestCoverage | null> {
+  const { snapshot, accepted, selection, binding, reads } = input;
+  if (snapshot.graphSchema !== "ait-specgraph/2" || accepted.graphSchema !== "ait-specgraph/2" ||
+      selection.layer !== "fsd" || snapshot.version.kind !== "version") return resultSuccess(null);
+  const file = selection.file, owner = binding.owner;
+  const [prior] = testGenerationCoverage(accepted, file, owner);
+  const [current] = testGenerationCoverage(snapshot, file, owner);
+  if (prior?.kind !== "module" || current?.kind !== "module" ||
+      canonical({ ...current, unitTargets: prior.unitTargets }) !== canonical(prior) ||
+      current.unitTargets.length <= prior.unitTargets.length ||
+      prior.unitTargets.some(unit => !current.unitTargets.includes(unit))) return resultSuccess(null);
+  const originalDesign = { ...snapshot, testCoverage: snapshot.testCoverage.map(row => row.test === owner ? prior : row) };
+  if (layerFileDesignFingerprint(originalDesign, file) !== selection.designFingerprint) return resultSuccess(null);
+
+  const working = reads.working?.ok ? reads.working.data?.state : undefined;
+  const confirmation = [...(working?.confirmations ?? [])].reverse().find(record => record.layer === "fsd" && !record.invalidated);
+  if (confirmation === undefined) return resultSuccess(null);
+  const project = snapshot.project, version = snapshot.version.id;
+  const observed = await currentAnalysisSnapshot(snapshot, reads);
+  if (!observed.ok) return observed;
+  const confirmations = await readLayerConfirmations({ project, version, layer: "fsd", projection: "identities" }, observed.data);
+  if (!confirmations.ok) return confirmations;
+  if (!confirmations.data.some(record => record.id === confirmation.id && record.afterRevision === confirmation.afterRevision)) {
+    return resultSuccess(null);
+  }
+  const history = observed.data.history;
+  const meta = await versionIdentity(project, version);
+  if (!meta.ok) return meta;
+  const lifecycle = meta.data.lifecycle;
+  if (lifecycle?.protocol !== "spec-lifecycle/2" || lifecycle.baseRevision !== working?.base.revision) return resultSuccess(null);
+  const committed = effectiveVersionBatches({ meta: meta.data, history });
+  if (!committed.ok) return committed;
+  const acceptedIds = new Set(committed.data.map(batch => batch.id));
+  const confirmedFsdBatches = (history?.batches ?? []).slice(0, confirmation.afterIndex);
+  if (selection.batchId !== null && (!acceptedIds.has(selection.batchId) ||
+      !confirmedFsdBatches.some(batch => batch.id === selection.batchId && batch.validation.stage === "fsd"))) {
+    return resultSuccess(null);
+  }
+
+  const readGraphAt = (revision: Specs.SemanticRevision) => readVersionChangeSource({ project, version,
+    revision, current: snapshot, history, projection: "graph", files: [file] });
+  const confirmed = await readGraphAt(confirmation.afterRevision);
+  if (!confirmed.ok) return confirmed;
+  if (canonical(confirmed.data.testCoverage.filter(row => row.test === owner)) !== canonical([prior])) return resultSuccess(null);
+
+  const invalidated = new Set(lifecycle.invalidatedBatchIds);
+  let latest = prior;
+  for (const batch of (history?.batches ?? []).slice(confirmation.afterIndex)) {
+    const graph = batch.changes.graph;
+    const rows = graph.testCoverage.set.filter(row => row.test === owner);
+    if (rows.length === 0 && !graph.testCoverage.removeTests.includes(owner)) continue;
+    const next = rows[0];
+    if (rows.length !== 1 || next === undefined || graph.testCoverage.removeTests.includes(owner) ||
+        batch.validation.stage !== "tdd" || invalidated.has(batch.id) ||
+        (!acceptedIds.has(batch.id) && (meta.data.phase !== "tdd-creating" || !batch.validation.pendingAllowed)) ||
+        canonical({ ...next, unitTargets: latest.unitTargets }) !== canonical(latest) ||
+        latest.unitTargets.some(unit => !next.unitTargets.includes(unit))) return resultSuccess(null);
+    const added = next.unitTargets.filter(unit => !latest.unitTargets.includes(unit));
+    if (added.length === 0 || new Set(next.unitTargets).size !== next.unitTargets.length ||
+        added.some(unit => !current.unitTargets.includes(unit) || !isModuleUnitTestBirth(snapshot, prior, batch, unit))) {
+      return resultSuccess(null);
+    }
+    const recorded = await readGraphAt(batch.candidateSemanticRevision);
+    if (!recorded.ok) return recorded;
+    if (canonical(recorded.data.testCoverage.filter(row => row.test === owner)) !== canonical([next])) return resultSuccess(null);
+    latest = next;
+  }
+  return resultSuccess(canonical(latest) === canonical(current) ? current : null);
+}
+
+function isModuleUnitTestBirth(snapshot: Specs.Snapshot, module: Specs.TestCoverage, batch: Specs.ChangeBatch,
+  id: Protocol.ChunkId): boolean {
+  const { graph, decisions } = batch.changes;
+  const unit = graph.nodes.set.find(node => node.id === id && node.layer === "tdd" && node.role === "test");
+  const root = graph.nodes.set.find(node => node.id === unit?.containingChunk && node.layer === "tdd" &&
+    node.role === "root" && node.containingChunk === null && node.file === unit?.file);
+  if (unit === undefined || root === undefined ||
+      [unit, root].some(node => !decisions.some(decision => decision.action === "add" &&
+        decision.id === node.id && decision.placement.file === node.file))) return false;
+  const details = snapshot.edges.filter(edge => edge.rel === "details" && edge.dst === root.id);
+  const detail = details[0];
+  if (details.length !== 1 || detail === undefined || !module.subjects.includes(detail.src) ||
+      !graph.add.some(edge => edge.rel === detail.rel && edge.src === detail.src && edge.dst === detail.dst)) return false;
+  const source = snapshot.chunks.find(chunk => chunk.id === detail.src);
+  const moduleOwner = snapshot.chunks.find(chunk => chunk.id === module.test);
+  const currentUnit = snapshot.chunks.find(chunk => chunk.id === id);
+  const currentRoot = snapshot.chunks.find(chunk => chunk.id === root.id);
+  const bindings = snapshot.artifacts.filter(binding => binding.owner === id);
+  const coverage = snapshot.testCoverage.filter(row => row.test === id);
+  return source?.layer === "fsd" && source.role === "responsibility" && source.file === moduleOwner?.file &&
+    currentUnit?.layer === "tdd" && currentUnit.role === "test" && currentUnit.containingChunk === root.id && currentUnit.file === root.file &&
+    currentRoot?.layer === "tdd" && currentRoot.role === "root" && currentRoot.containingChunk === null && currentRoot.file === root.file &&
+    bindings.length === 1 && normalBinding(snapshot, bindings[0]!) &&
+    graph.artifactBindings.set.some(binding => binding.owner === id && binding.target === bindings[0]!.target) &&
+    coverage.length === 1 && coverage[0]?.kind === "unit" && canonical(coverage[0].subjects) === canonical([root.id]) &&
+    graph.testCoverage.set.some(row => row.test === id && row.kind === "unit" && canonical(row.subjects) === canonical([root.id]));
 }
 
 /** Confirmation may defer genuine new or revised designs to generation. */
@@ -3947,17 +4298,21 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
   const entries = reads.decoded?.entries ?? [];
   const targets: ArtifactConfirmationTarget[] = [];
   for (const binding of [...snapshot.artifacts].sort((left, right) => compare(left.target, right.target))) {
-    const { owner, tdd, target } = binding;
+    const { owner, target } = binding;
+    const tdd = recordSpecFile(bindingOwnerFields(snapshot, binding));
+    const targetIdentity = { owner, tdd, target };
+    const layer = tdd?.startsWith("fsd/") ? "fsd" as const : "tdd" as const;
     if (!normalBinding(snapshot, binding)) {
       const error = "Artifact lacks one current TDD owner: " + target;
       return resultFailure("TARGET_NOT_UNIQUE", error, { issues: [generationIssue("TARGET_NOT_UNIQUE", error, { file: tdd, chunk: owner })] });
     }
     const reuse = reuses.get(target);
     if (reuse !== undefined) {
-      targets.push({ ...binding, state: "reuse", evidenceId: reuse.id });
+      targets.push({ ...targetIdentity, state: "reuse", evidenceId: reuse.id });
       continue;
     }
-    const approval = await ordinaryGenerationAnalysis(snapshot, tdd, reads.analysis);
+    const approval = layer === "tdd" ? await ordinaryGenerationAnalysis(snapshot, tdd, reads.analysis)
+      : resultSuccess({ sources: [], selected: undefined });
     if (!approval.ok) return approval;
     const matches = entries.filter(entry => entry.active && entry.payload.type === "receipt" &&
       entry.payload.receipt.artifactAction === "write" && entry.payload.receipt.target === target);
@@ -3966,14 +4321,13 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
     if (entry?.payload.type === "receipt" && entry.payload.receipt.artifactAction === "write") {
       const receipt = entry.payload.receipt;
       const parent = entries.find(item => item.active && item.record.id === receipt.deliveryId);
-      if (parent?.payload.type !== "delivery" || parent.payload.delivery.tdd !== receipt.tdd ||
+      if (parent?.payload.type !== "delivery" || !sameGenerationOwner(parent.payload.delivery, receipt) ||
           parent.payload.delivery.target !== target || parent.payload.delivery.artifactAction !== "write" ||
-          parent.payload.delivery.beforeArtifactSha256 === receipt.artifactSha256 ||
           receipt.id !== stableId("grc", { deliveryId: receipt.deliveryId, action: "write", targetSha256: receipt.artifactSha256 }) ||
           canonical(entry.payload.changedFiles) !== canonical([target]) || !matchesReceiptDelivery(entry.record.manifest, parent.record.manifest)) {
         return resultFailure("SOURCE_INVALID", "Active write receipt does not match its delivery: " + target, { file: tdd });
       }
-      if (receipt.tdd === tdd) {
+      if (recordMatchesBinding(snapshot, receipt, binding)) {
         const artifact = await inspectRawArtifactFact(project, target);
         if (!artifact.ok) return artifact;
         const manifest = await currentManifestForDelivery({ snapshot, delivery: parent.payload.delivery,
@@ -3984,34 +4338,42 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
           const freshness = Evidence.compareSources({ stored: parent.record.manifest, current: manifest.data });
           if (!freshness.ok) return freshness;
           if (freshness.data.status === "fresh") {
-            targets.push({ ...binding, state: "reuse", evidenceId: receipt.id });
+            targets.push({ ...targetIdentity, state: "reuse", evidenceId: receipt.id });
             continue;
           }
         }
       }
     }
-    const old = opening.artifacts.find(item => item.target === target || item.tdd === tdd || item.owner === owner);
+    const old = opening.artifacts.find(item => item.target === target || item.owner === owner);
     const currentDesign = layerFileDesignFingerprint(snapshot, tdd);
-    const testChanges = changedTestGenerationSources(snapshot, opening, binding, reads);
+    const testChanges = await changedTestGenerationSources(snapshot, opening, binding, reads);
     if (!testChanges.ok) return testChanges;
     const designChanged = old === undefined || canonical(old) !== canonical(binding) || testChanges.data.changed ||
       layerFileDesignFingerprint(opening, tdd) !== currentDesign || approval.data.sources.length > 0;
-    const accepted = working?.acceptedFiles.filter(item => item.layer === "tdd" && item.file === tdd) ?? [];
+    const accepted = working?.acceptedFiles.filter(item => item.layer === layer && item.file === tdd) ?? [];
     if (accepted.length > 1) return resultFailure("SOURCE_INVALID", "Artifact has multiple accepted analyses: " + target, { file: tdd });
     const selection = accepted[0];
     const currentIds = new Set(snapshot.chunks.filter(chunk => chunk.file === tdd).map(chunk => chunk.id));
     const pending = working?.pending.some(issue => issue.file === tdd || issue.file === target ||
       issue.chunk !== undefined && currentIds.has(issue.chunk)) === true;
     let missingTestSource: { chunk: Protocol.ChunkId; field: string } | undefined;
-    if (designChanged && !pending && accepted.length === 1 && selection !== undefined &&
-        selection.designFingerprint === currentDesign &&
+    const directModule = snapshot.graphSchema === "ait-specgraph/2" && layer === "fsd";
+    if (designChanged && !pending && selection !== undefined &&
+        (selection.designFingerprint === currentDesign || directModule) &&
         (approval.data.sources.length === 0 || approval.data.selected === selection) && working !== undefined) {
-      const read = await readOrdinaryAcceptedGenerationSource(snapshot, selection, working.epochs.tdd, reads.analysis);
+      const read = await readOrdinaryAcceptedGenerationSource(snapshot, selection, working.epochs[layer], reads.analysis);
       if (!read.ok) return read;
       const acceptedSource = read.data;
-      if (acceptedSource !== null && normalBinding(acceptedSource, binding) && layerFileDesignFingerprint(acceptedSource, tdd) === currentDesign) {
-        if (testChanges.data.changed) {
-          const acceptedCoverage = testGenerationCoverage(acceptedSource, tdd);
+      if (acceptedSource !== null && normalBinding(acceptedSource, binding) &&
+          layerFileDesignFingerprint(acceptedSource, tdd) === selection.designFingerprint) {
+        const coverageAppend = directModule && selection.designFingerprint !== currentDesign
+          ? await readAppendedModuleCoverage({ snapshot, accepted: acceptedSource, selection, binding, reads: reads.analysis })
+          : resultSuccess(null);
+        if (!coverageAppend.ok) return coverageAppend;
+        if (selection.designFingerprint !== currentDesign && coverageAppend.data === null) {
+          missingTestSource = { chunk: owner, field: "testCoverage" };
+        } else if (testChanges.data.changed) {
+          const acceptedCoverage = coverageAppend.data === null ? testGenerationCoverage(acceptedSource, tdd, owner) : [coverageAppend.data];
           const coverageByTest = new Map(acceptedCoverage.map(row => [row.test, canonical(row)]));
           const unmatched = testChanges.data.coverage.find(row => coverageByTest.get(row.test) !== canonical(row));
           if (unmatched !== undefined || acceptedCoverage.length !== testChanges.data.coverage.length) {
@@ -4025,7 +4387,7 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
           }
         }
         if (missingTestSource === undefined) {
-          targets.push({ ...binding, state: "generate", analysisSource: selection.source });
+          targets.push({ ...targetIdentity, state: "generate", analysisSource: selection.source });
           continue;
         }
       }
@@ -4034,7 +4396,7 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
       item.confirmationId === source.confirmationId && item.source === source.source && item.target === source.target));
     const detail = missing !== undefined ? " and source " + missing.source
       : missingTestSource === undefined ? "" : " and TEST source " + missingTestSource.chunk;
-    targets.push({ ...binding, state: "blocked", issue: generationIssue("GENERATION_INVALID", designChanged
+    targets.push({ ...targetIdentity, state: "blocked", issue: generationIssue("GENERATION_INVALID", designChanged
       ? "Artifact lacks accepted analysis of its current design" + detail + ": " + target
       : "Unchanged artifact lacks matching original evidence and bytes: " + target,
     { file: tdd, chunk: missing?.target ?? missingTestSource?.chunk ?? owner,
@@ -4099,7 +4461,7 @@ export async function planArtifactReuses(input: {
         const receiptSources = entry.record.manifest.sources.filter(source => source.id !== GENERATION_ARTIFACT_MODE);
         const candidateSources = candidate.manifest.sources.filter(source =>
           source.id !== GENERATION_ARTIFACT_MODE && source.id !== GENERATION_ACCEPTED_ANALYSIS);
-        if (receipt?.artifactAction !== "write" || receipt.tdd !== candidate.values.tdd ||
+        if (receipt?.artifactAction !== "write" || !sameGenerationOwner(receipt, candidate.values) ||
             receipt.artifactSha256 !== candidate.values.artifactSha256 || delivery?.payload.type !== "delivery" ||
             !matchesReceiptDelivery(entry.record.manifest, delivery.record.manifest) ||
             entry.record.manifest.policyVersion !== candidate.manifest.policyVersion ||
@@ -4187,7 +4549,7 @@ export async function planArtifactReuses(input: {
     const id = stableId("greuse", {
       mutationId: object.mutationId as string,
       version: candidate.values.version,
-      tdd: candidate.values.tdd,
+      ...generationOwnerProjection(candidate.values),
       target: candidate.values.target,
       originFingerprint: candidate.values.originFingerprint,
       artifactSha256: candidate.values.artifactSha256,
@@ -4239,7 +4601,7 @@ export async function planArtifactReuses(input: {
     const stored = { ...record } as Partial<ArtifactReuseRecord>;
     delete stored.active;
     const payload: GenerationEvidencePayload = {
-      protocol: NEW_GENERATION_PROTOCOL,
+      protocol: GENERATION_RECORD_PROTOCOL,
       type: "reuse",
       reuse: stored as Omit<ArtifactReuseRecord, "active">,
     };
@@ -4256,19 +4618,9 @@ export async function planArtifactReuses(input: {
     };
   });
   const desiredIds = new Set(records.map((record) => record.id));
-  const affectedTdds = new Set(records.map((record) => record.tdd));
+  const affectedTargets = new Set(records.map(record => record.target));
   const invalidateIds = decoded.data.entries
-    .filter((entry) => {
-      if (!entry.active || desiredIds.has(entry.record.id)) return false;
-      const tdd = entry.payload.type === "delivery"
-        ? entry.payload.delivery.tdd
-        : entry.payload.type === "receipt"
-          ? entry.payload.receipt.tdd
-          : entry.payload.type === "reuse"
-            ? entry.payload.reuse.tdd
-            : null;
-      return tdd !== null && affectedTdds.has(tdd);
-    })
+    .filter(entry => entry.active && !desiredIds.has(entry.record.id) && affectedTargets.has(generationResult(entry.payload).target))
     .map((entry) => entry.record.id)
     .sort(compare);
   const invalidations: Evidence.Invalidation<Protocol.VersionId>[] = invalidateIds.length === 0
@@ -4332,15 +4684,13 @@ function contextArtifactMatchesFact(
       artifact.sha256 === fact.sha256 && artifact.content === fact.content;
 }
 
-function activeGenerationIdsForTdd(
-  ledger: DecodedGenerationLedger,
-  tdd: Protocol.SpecFile,
-): string[] {
+function generationResult(payload: GenerationEvidencePayload): GenerationOwnerFields & { target: string } {
+  return payload.type === "delivery" ? payload.delivery : payload.type === "receipt" ? payload.receipt : payload.reuse;
+}
+
+function activeGenerationIdsForTarget(ledger: DecodedGenerationLedger, record: GenerationOwnerFields & { target: string }): string[] {
   return ledger.entries
-    .filter((entry) => entry.active &&
-      ((entry.payload.type === "delivery" && entry.payload.delivery.tdd === tdd) ||
-       (entry.payload.type === "receipt" && entry.payload.receipt.tdd === tdd) ||
-       (entry.payload.type === "reuse" && entry.payload.reuse.tdd === tdd)))
+    .filter(entry => entry.active && sameGenerationSlot(generationResult(entry.payload), record))
     .map((entry) => entry.record.id)
     .sort(compare);
 }
@@ -4351,12 +4701,24 @@ function registrationFingerprint(prepared:Omit<PreparedDeliveryRegistration,"fin
     ledger:prepared.ledger,evidencePayloadHash:prepared.evidenceRecord.payloadHash,
     manifest:prepared.evidenceRecord.manifest.fingerprint,writes:writeSetProjection(prepared.writes)}));
 }
+function generationRecordOwner(snapshot: Specs.Snapshot, record: GenerationOwnerFields & { target: string }): Protocol.Result<string> {
+  if (record.owner === undefined) return artifactOwner(snapshot, recordSpecFile(record), record.target);
+  const binding = snapshot.artifacts.find(item => item.owner === record.owner && item.target === record.target);
+  if (binding !== undefined && normalBinding(snapshot, binding) && recordMatchesBinding(snapshot, record, binding)) return resultSuccess(binding.owner);
+  if (binding === undefined && record.ownerFile !== undefined) {
+    const before = resolveRetiringBeforeSnapshot({ snapshot, tdd: record.ownerFile, target: record.target });
+    const old = before.ok ? before.data.artifacts.find(item => item.owner === record.owner && item.target === record.target) : undefined;
+    if (before.ok && old !== undefined && recordMatchesBinding(before.data, record, old) && normalBinding(before.data,old)) return resultSuccess(old.owner);
+  }
+  return resultFailure("TARGET_NOT_UNIQUE", "Generation record requires its exact artifact owner", { file: record.target });
+}
+
 function artifactOwner(snapshot:Specs.Snapshot,tdd:string,target:string):Protocol.Result<string>{
   const selected=selectedRetirementSource(snapshot,tdd,target);if(!selected.ok)return selected;
   if(selected.data!==undefined)return resultSuccess(selected.data.tddRoot);
-  const current=snapshot.artifacts.filter(binding=>binding.tdd===tdd && binding.target===target);
+  const current=snapshot.artifacts.filter(binding=>bindingOwnerFields(snapshot,binding).tdd===tdd && binding.target===target);
   if(current.length===1 && normalBinding(snapshot,current[0]!))return resultSuccess(current[0]!.owner);
-  const old=snapshot.retiring.flatMap(slice=>slice.artifacts.filter(binding=>binding.tdd===tdd && binding.target===target &&
+  const old=snapshot.retiring.flatMap(slice=>slice.artifacts.filter(binding=>retiringBindingFile(slice,binding)===tdd && binding.target===target &&
     slice.obligations.some(obligation=>obligation.owner===binding.owner && obligation.target===binding.target)));
   return old.length===1?resultSuccess(old[0]!.owner):resultFailure("TARGET_NOT_UNIQUE","Artifact requires its unique TDD owner",{file:target});
 }
@@ -4374,22 +4736,32 @@ export async function planDeliveryRegistration(input:{
     const meta=await versionIdentity(snapshot.project,snapshot.version.id);if(!meta.ok)return meta;
     if(meta.data.phase!=="tdd-confirm" && meta.data.phase!=="version-confirmed")return resultFailure("IMPACT_UNRESOLVED","TDD must be confirmed before generation");
   }
-  const selected=selectedRetirementSource(snapshot,context.tdd,context.target);if(!selected.ok)return selected;
+  const specFile = recordSpecFile(context);
+  if (!normalSpecFile(specFile) || (context.owner === undefined ? context.ownerFile !== undefined : context.ownerFile !== specFile))
+    return resultFailure("SOURCE_INVALID", "Delivery requires its exact artifact owner", { file: context.target });
+  const selected=selectedRetirementSource(snapshot,specFile,context.target);if(!selected.ok)return selected;
   const contextSource=(context as GenerationSourceContext).retirementSource;
   if(action==="write"?selected.data!==undefined || contextSource!==undefined:
     !sameRetirementSource(selected.data,contextSource))return resultFailure("SOURCE_INVALID","Generation retirement selection differs");
   if(action==="delete" && selected.data===undefined &&
     !snapshot.retiring.some(slice=>slice.obligations.some(obligation=>obligation.target===context.target)))
     return resultFailure("SOURCE_MISSING","Delete requires an explicit retirement decision");
-  const owner=artifactOwner(snapshot,context.tdd,context.target);if(!owner.ok)return owner;
+  const owner = generationRecordOwner(snapshot, context);
+  if (!owner.ok) return owner;
+  const source = deliverySourceContext(context);
+  const testedTarget = action === "write" ? testedArtifactTarget(snapshot, source) : resultSuccess(undefined);
+  if (!testedTarget.ok) return testedTarget;
+  if (testedTarget.data !== context.testedArtifact?.target) {
+    return resultFailure("SOURCE_INVALID", "Generation context omits or misidentifies the tested artifact", { file: context.target });
+  }
   const fact=await inspectArtifactFact(snapshot.project,context.target);if(!fact.ok)return fact;
   if(!contextArtifactMatchesFact(context.artifact,fact.data))return resultFailure("STALE_INPUT","Target differs from context",{file:context.target});
   if(action==="delete" && fact.data.state!=="loaded"){
     const inherited=await readInheritedRetirements({project:snapshot.project,snapshot});if(!inherited.ok)return inherited;
-    if(inherited.data.some(entry=>entry.tdd===context.tdd && entry.target===context.target))
+    if(inherited.data.some(entry=>entry.tdd===specFile && entry.target===context.target))
       return resultFailure("GENERATION_INVALID","The inherited retirement already has its historical completed deletion",{file:context.target});
     if (snapshot.migration !== undefined) {
-      const completed = await readGenerationRecords({ project: snapshot.project, version: snapshot.version, tdd: context.tdd, mode: "current" });
+      const completed = await readGenerationRecords({ project: snapshot.project, version: snapshot.version, tdd: specFile, mode: "current" });
       if (!completed.ok) return completed;
       if (completed.data.check.passed && completed.data.receipts.some((receipt) => receipt.active && receipt.artifactAction === "delete" &&
           receipt.target === context.target && sameRetirementSource(receipt.retirementSource, selected.data)))
@@ -4397,31 +4769,31 @@ export async function planDeliveryRegistration(input:{
     }
     return resultFailure("SOURCE_MISSING","Delete requires a loaded original target");
   }
-  const design=await generationManifest({snapshot,context});if(!design.ok)return design;
-  const manifest = action === "write" ? await bindCurrentGenerationAnalysis(snapshot, context.tdd, design.data) : design;
+  const design=await generationManifest({snapshot,context:source});if(!design.ok)return design;
+  const manifest = action === "write" && specFile.startsWith("tdd/") ? await bindCurrentGenerationAnalysis(snapshot, specFile, design.data) : design;
   if (!manifest.ok) return manifest;
   const decoded=await readDecodedGenerationLedger({project:snapshot.project,version:snapshot.version});if(!decoded.ok)return decoded;
   const expected:ExpectedArtifactObservation={artifacts:[{path:context.target,sha256:fact.data.state==="loaded"?fact.data.sha256:null}],fingerprint:""};
   expected.fingerprint=expectedFingerprint(expected.artifacts);
   const scope=snapshot.version.kind==="version"?snapshot.version.id:"baseline";
-  const original=await planOriginals(snapshot.project,scope,[{target:context.target,tdd:context.tdd,owner:owner.data}],new Map([[context.target,fact.data]]));
+  const original=await planOriginals(snapshot.project,scope,[{target:context.target,...generationOwnerProjection(context),owner:owner.data}],new Map([[context.target,fact.data]]));
   if(!original.ok)return original;
   const entry=original.data.originals.entries.find(entry=>entry.target===context.target)!;
   const ref=originalRef(snapshot.project,scope,entry);if(!ref.ok)return ref;
   const restoreSha256=entry.state==="loaded"?entry.sha256:digest(canonical({target:entry.target,state:"absent"}));
   const deliveryId="gdl_"+crypto.randomUUID().replace(/-/g,"");
   const token=issueTokenV2({schema:"ait-generation-token/2",projectKey:projectKey(snapshot.project),version:snapshot.version,deliveryId});
-  const record:DeliveryRecord={id:deliveryId,version:copyProtocolVersion(snapshot.version),tdd:context.tdd,target:context.target,
+  const record:DeliveryRecord={id:deliveryId,version:copyProtocolVersion(snapshot.version),...generationOwnerProjection(context),target:context.target,
     sourceRevision:snapshot.revision,contextSha256:context.sha256,artifactAction:action,
     beforeArtifactSha256:fact.data.state==="loaded"?fact.data.sha256:null,createdAt:recordedAt,active:true,beforeRestoreRef:ref.data,
     ...(selected.data===undefined?{}:{retirementSource:selected.data})};
   const {active:_active,...stored}=record;
-  const payload:GenerationEvidencePayload={protocol:NEW_GENERATION_PROTOCOL,type:"delivery",delivery:stored,
+  const payload:GenerationEvidencePayload={protocol:GENERATION_RECORD_PROTOCOL,type:"delivery",delivery:stored,
     contextBytes:context.bytes,tokenDigest:digest(token),restoreSha256,expected};
   const payloadBytes=encodeGenerationPayload(payload);
   const evidenceRecord:Evidence.Record<Evidence.EvidenceVersion>={id:deliveryId,kind:"generation",schema:"generation/1",
     version:evidenceVersion(snapshot.version),recordedAt,payload:payloadBytes,payloadHash:sha256Bytes(payloadBytes),manifest:manifest.data};
-  const ids=activeGenerationIdsForTdd(decoded.data,context.tdd);
+  const ids=activeGenerationIdsForTarget(decoded.data,record);
   const evidence=Evidence.proposeTransition({project:snapshot.project,existing:decoded.data.ledger,append:[evidenceRecord],
     invalidations:ids.length===0?[]:[{id:stableId("ginv",{before:decoded.data.ledger.fingerprint,append:deliveryId,ids}),
       version:evidenceVersion(snapshot.version),kind:"generation",recordIds:ids,reason:"generation-redelivery"}]});
@@ -4449,9 +4821,9 @@ export async function revalidateDeliveryRegistration(input:{
   if(decoded.data.ledger.fingerprint!==prepared.ledger.beforeFingerprint)return resultFailure("STALE_INPUT","Generation records changed since preparation");
   const fact=await inspectArtifactFact(prepared.project,prepared.record.target);if(!fact.ok)return fact;
   if(!contextArtifactMatchesFact(context.artifact,fact.data))return resultFailure("STALE_INPUT","Target changed since preparation");
-  const design=await generationManifest({snapshot,context});if(!design.ok)return design;
-  const manifest = prepared.record.artifactAction === "write"
-    ? await bindCurrentGenerationAnalysis(snapshot, context.tdd, design.data) : design;
+  const design=await generationManifest({snapshot,context:deliverySourceContext(context)});if(!design.ok)return design;
+  const manifest = prepared.record.artifactAction === "write" && recordSpecFile(context).startsWith("tdd/")
+    ? await bindCurrentGenerationAnalysis(snapshot, recordSpecFile(context), design.data) : design;
   if (!manifest.ok) return manifest;
   const fresh=Evidence.compareSources({stored:prepared.evidenceRecord.manifest,current:manifest.data});if(!fresh.ok)return fresh;
   return fresh.data.status==="fresh"?resultSuccess(null):resultFailure("STALE_INPUT","Generation sources changed since preparation");
@@ -4467,7 +4839,7 @@ export function resolveRetiringBeforeSnapshot(input: {
   if (object === null || !Object.hasOwn(object, "snapshot") ||
       !Object.hasOwn(object, "tdd") ||
       Object.keys(object).some((key) => !["snapshot", "tdd", "target"].includes(key)) ||
-      typeof object.tdd !== "string" || !object.tdd.startsWith("tdd/") ||
+      typeof object.tdd !== "string" || !(object.tdd.startsWith("tdd/") || object.tdd.startsWith("fsd/")) ||
       !object.tdd.endsWith(".md") || path.posix.basename(object.tdd) === ".md" ||
       object.tdd.includes("\0") || object.tdd.includes(":") ||
       object.tdd.includes("\\") || path.posix.isAbsolute(object.tdd) ||
@@ -4494,7 +4866,7 @@ export function resolveRetiringBeforeSnapshot(input: {
   if (!selected.ok) return selected;
   const matches = selected.data === undefined ? snapshot.retiring.flatMap((slice) =>
     slice.artifacts
-      .filter((binding) => binding.tdd === object.tdd &&
+      .filter((binding) => retiringBindingFile(slice,binding) === object.tdd &&
         (target === null || binding.target === target.data))
       .flatMap((binding) => slice.obligations
         .filter((obligation) => obligation.owner === binding.owner &&
@@ -4511,7 +4883,8 @@ export function resolveRetiringBeforeSnapshot(input: {
     );
   }
   const slice = matches[0]!;
-  const bindings = slice.artifacts.filter((binding) => binding.tdd === object.tdd);
+  const bindings = slice.artifacts.filter(binding => retiringBindingFile(slice,binding) === object.tdd &&
+    (target === null || binding.target === target.data));
   if (bindings.length !== 1 ||
       (target !== null && bindings[0]!.target !== target.data)) {
     return resultFailure(
@@ -4533,6 +4906,7 @@ export function resolveRetiringBeforeSnapshot(input: {
   const historical: Omit<Specs.Snapshot, "revision"> = {
     profile: sourceProfile.data,
     project: snapshot.project,
+    ...(bindings[0]!.tdd === undefined ? { graphSchema: "ait-specgraph/2" as const } : {}),
     version: copyProtocolVersion(historicalVersion),
     chunks: slice.chunks,
     edges: slice.edges,
@@ -4560,6 +4934,7 @@ async function currentManifestForDelivery(input: {
   artifactFor?: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
   analysis?: GenerationAnalysisReads;
 }): Protocol.AsyncResult<Evidence.Manifest> {
+  const specFile = recordSpecFile(input.delivery);
   let context: Protocol.Result<GenerationSourceContext>;
   if (input.delivery.artifactAction === "write") {
     if (input.delivery.retirementSource !== undefined) return resultFailure("SOURCE_INVALID", "Write delivery cannot carry retirement source");
@@ -4570,11 +4945,11 @@ async function currentManifestForDelivery(input: {
       try { new TextDecoder("utf-8", { fatal: true }).decode(fact.data.bytes); }
       catch { return resultFailure("SOURCE_INVALID", "Artifact is not UTF-8: " + input.delivery.target, { file: input.delivery.target }); }
     }
-    context = generationSourceContext(input.snapshot, input.delivery.tdd, input.delivery.target, input.resolver);
+    context = await generationSourceContext(input.snapshot, specFile, input.delivery.target, input.resolver, input.delivery.owner, input.analysis);
   } else {
     const before = resolveRetiringBeforeSnapshot({
       snapshot: input.snapshot,
-      tdd: input.delivery.tdd,
+      tdd: specFile,
       target: input.delivery.target,
     });
     if (!before.ok) return before;
@@ -4583,18 +4958,19 @@ async function currentManifestForDelivery(input: {
       return resultFailure(
         "STALE_INPUT",
         "Delete before snapshot does not match the unique retiring source",
-        { file: input.delivery.tdd, retryable: true },
+        { file: specFile, retryable: true },
       );
     }
     const sources = resolveSources({
       current: input.snapshot,
       before: before.data,
       profile: "generation",
-      target: input.delivery.tdd,
+      target: specFile,
       artifactAction: "delete",
+      ...(input.delivery.owner === undefined ? {} : { owner: input.delivery.owner }),
     });
     if (sources.ok && !sameRetirementSource(sources.data.retirementSource, input.delivery.retirementSource)) {
-      return resultFailure("STALE_INPUT", "Delivery retirement source differs from the exact current selected resolution", { file: input.delivery.tdd });
+      return resultFailure("STALE_INPUT", "Delivery retirement source differs from the exact current selected resolution", { file: specFile });
     }
     context = sources.ok
       ? resultSuccess({
@@ -4616,7 +4992,8 @@ async function currentManifestForDelivery(input: {
             origins: [...item.origins],
             reasons: [],
           })),
-          tdd: input.delivery.tdd,
+          tdd: specFile,
+          ...(input.delivery.owner === undefined ? {} : { owner: input.delivery.owner, ownerFile: specFile }),
           target: input.delivery.target,
           ...(sources.data.retirementSource === undefined ? {} : { retirementSource: sources.data.retirementSource }),
         })
@@ -4631,6 +5008,7 @@ async function currentManifestForDelivery(input: {
     ...(input.round === undefined ? {} : { round: input.round }),
     ...(input.configuration === undefined ? {} : { configuration: input.configuration }),
     ...(input.validatedSnapshot === undefined ? {} : { validatedSnapshot: input.validatedSnapshot }),
+    ...(input.artifactFor === undefined ? {} : { artifactFor: input.artifactFor }),
   });
   if (!current.ok) return current;
   // Preserve the stored policy identity; a policy protocol change is stale,
@@ -4638,14 +5016,14 @@ async function currentManifestForDelivery(input: {
   if (current.data.policyVersion !== input.stored.policyVersion) {
     return resultFailure("STALE_INPUT", "Generation evidence policy identity changed");
   }
-  return input.delivery.artifactAction === "write"
-    ? bindCurrentGenerationAnalysis(input.snapshot, input.delivery.tdd, current.data, input.analysis, input.stored)
+  return input.delivery.artifactAction === "write" && specFile.startsWith("tdd/")
+    ? bindCurrentGenerationAnalysis(input.snapshot, specFile, current.data, input.analysis, input.stored)
     : current;
 }
 
 function sameTokenBinding(left: TokenBinding, right: TokenBinding): boolean {
   return sameProtocolVersion(left.version, right.version) &&
-    left.deliveryId === right.deliveryId && left.tdd === right.tdd &&
+    left.deliveryId === right.deliveryId && sameGenerationOwner(left, right) &&
     left.target === right.target && left.artifactAction === right.artifactAction &&
     left.sourceRevision === right.sourceRevision &&
     left.contextSha256 === right.contextSha256 &&
@@ -4680,18 +5058,19 @@ export async function planGenerationResult(input:{
   if(fresh.data.status!=="fresh")return resultFailure("STALE_INPUT","Delivery design changed after prepare");
   const fact=await inspectRawArtifactFact(input.project,delivery.target);if(!fact.ok)return fact;
   const actual=fact.data.state==="loaded"?fact.data.sha256:null;
-  if(actual===delivery.beforeArtifactSha256)return resultFailure("GENERATION_INVALID","The delivery target did not actually change",{file:delivery.target});
+  if(action==="delete" && actual===delivery.beforeArtifactSha256)
+    return resultFailure("GENERATION_INVALID","The delivery target did not actually change",{file:delivery.target});
   if(action==="write"?fact.data.state!=="loaded":fact.data.state!=="absent" || delivery.beforeArtifactSha256===null)
     return resultFailure("GENERATION_INVALID","Actual target does not match " + action,{file:delivery.target});
   const existing=decoded.data.entries.filter(entry=>entry.active && entry.payload.type==="receipt" && entry.payload.receipt.deliveryId===delivery.id);
   if(existing.length>0)return resultFailure("GENERATION_INVALID","Delivery already has a receipt; prepare again for a new generation");
   const id=stableId("grc",{deliveryId:delivery.id,action,targetSha256:actual});
-  const common={id,deliveryId:delivery.id,version:copyProtocolVersion(delivery.version),tdd:delivery.tdd,target:delivery.target,createdAt:recordedAt,active:true};
+  const common={id,deliveryId:delivery.id,version:copyProtocolVersion(delivery.version),...generationOwnerProjection(delivery),target:delivery.target,createdAt:recordedAt,active:true};
   const receipt:Receipt=action==="write"?{...common,artifactAction:"write",artifactSha256:actual!}:
     {...common,artifactAction:"delete",artifactState:"absent",beforeArtifactSha256:delivery.beforeArtifactSha256!,
       ...(delivery.retirementSource===undefined?{}:{retirementSource:delivery.retirementSource})};
   const {active:_active,...stored}=receipt;
-  const payload=encodeGenerationPayload({protocol:NEW_GENERATION_PROTOCOL,type:"receipt",receipt:stored,changedFiles:changed.data});
+  const payload=encodeGenerationPayload({protocol:entry.payload.protocol,type:"receipt",receipt:stored,changedFiles:changed.data});
   const receiptManifest = input.snapshot.migration === undefined && action === "write" && fact.data.state === "loaded"
     ? withArtifactMode(manifest.data, delivery.version, fact.data.mode) : manifest;
   if (!receiptManifest.ok) return receiptManifest;
@@ -4713,7 +5092,7 @@ export async function recordGenerationResult(input:{prepared:PreparedGenerationR
   const binding=await resolveGenerationToken({project:prepared.project,generationToken:prepared.generationToken});
   if(!binding.ok)return binding;
   if(!sameTokenBinding(binding.data,prepared.tokenBinding) || prepared.receipt.deliveryId!==binding.data.deliveryId ||
-    prepared.receipt.tdd!==binding.data.tdd || prepared.receipt.target!==binding.data.target ||
+    !sameGenerationOwner(prepared.receipt,binding.data) || prepared.receipt.target!==binding.data.target ||
     prepared.receipt.artifactAction!==binding.data.artifactAction || !sameProtocolVersion(prepared.receipt.version,binding.data.version))
     return resultFailure("STALE_INPUT","Prepared receipt does not match its active delivery");
   const fact=await inspectRawArtifactFact(prepared.project,prepared.receipt.target);if(!fact.ok)return fact;
@@ -4722,16 +5101,16 @@ export async function recordGenerationResult(input:{prepared:PreparedGenerationR
     : fact.data.state!=="absent")return resultFailure("STALE_INPUT","Prepared receipt no longer describes the actual target");
   const records=await readDecodedGenerationLedger({project:prepared.project,version:prepared.version});if(!records.ok)return records;
   const parent=records.data.entries.find(entry=>entry.active && entry.record.id===prepared.receipt.deliveryId);
-  if(parent?.payload.type!=="delivery" ||
+  if(parent?.payload.type!=="delivery" || parent.payload.protocol!==decoded.data.protocol ||
+    !sameGenerationOwner(parent.payload.delivery,prepared.receipt) ||
     !(prepared.receipt.artifactAction === "write" ? matchesReceiptDelivery(prepared.evidenceRecord.manifest, parent.record.manifest)
       : canonical(parent.record.manifest)===canonical(prepared.evidenceRecord.manifest)) ||
     (fact.data.state === "loaded" && !matchesArtifactMode(prepared.evidenceRecord.manifest, prepared.version, fact.data.mode)) ||
     prepared.receipt.id!==stableId("grc",{deliveryId:prepared.receipt.deliveryId,action:prepared.receipt.artifactAction,
       targetSha256:prepared.receipt.artifactAction==="write"?prepared.receipt.artifactSha256:null}) ||
     canonical(decoded.data.changedFiles)!==canonical([prepared.receipt.target]) ||
-    prepared.receipt.artifactAction==="write" && parent.payload.delivery.beforeArtifactSha256===prepared.receipt.artifactSha256 ||
     prepared.receipt.artifactAction==="delete" && parent.payload.delivery.beforeArtifactSha256!==prepared.receipt.beforeArtifactSha256)
-    return resultFailure("SOURCE_INVALID","Prepared receipt does not describe a real change from its delivery");
+    return resultFailure("SOURCE_INVALID","Prepared receipt does not match its delivery");
   const writes=Evidence.proposeRecord({project:prepared.project,record:prepared.evidenceRecord,existing:records.data.ledger});
   if(!writes.ok)return writes;
   if(canonical(writeSetProjection(writes.data))!==canonical(writeSetProjection(prepared.writes)))
@@ -4752,10 +5131,15 @@ export function proposeGenerationInvalidation(input: {
   }
   const tdds = sortedUniqueStrings(object.affectedTdds, "input.affectedTdds", true);
   if (!tdds.ok) return tdds;
-  const records = object.records as Records;
   if (tdds.data.length === 0) {
+    const records = object.records as Records;
     return resultSuccess({ids:[],reason:object.reason,writes:{scope:{root:records.ledger.project.cwd},changes:[]}});
   }
+  return planGenerationInvalidation(object.records as Records, object.reason, record => tdds.data.includes(recordSpecFile(record)));
+}
+
+function planGenerationInvalidation(records: Records, reason: string,
+  matches: (record: GenerationOwnerFields & { target: string }) => boolean): Protocol.Result<Invalidations> {
   const active = new Set(records.ledger.activeIds);
   const selected: string[] = [];
   for (const record of records.ledger.records) {
@@ -4763,24 +5147,21 @@ export function proposeGenerationInvalidation(input: {
     const payload = decodeGenerationPayload(record);
     if (!payload.ok) return payload;
     if (payload.data === null) continue;
-    if (
-      (payload.data.type === "delivery" && tdds.data.includes(payload.data.delivery.tdd)) ||
-      (payload.data.type === "receipt" && tdds.data.includes(payload.data.receipt.tdd)) ||
-      (payload.data.type === "reuse" && tdds.data.includes(payload.data.reuse.tdd))
-    ) selected.push(record.id);
+    const result = generationResult(payload.data);
+    if (matches(result)) selected.push(record.id);
   }
   selected.sort(compare);
   if (selected.length === 0) {
     return resultSuccess({
       ids: [],
-      reason: object.reason,
+      reason,
       writes: { scope: { root: records.ledger.project.cwd }, changes: [] },
     });
   }
   const eventId = stableId("ginv", {
     before: records.ledger.fingerprint,
     ids: selected,
-    reason: object.reason,
+    reason,
   });
   const writes = Evidence.proposeTransition({
     project: records.ledger.project,
@@ -4791,11 +5172,11 @@ export function proposeGenerationInvalidation(input: {
       version: records.ledger.version,
       kind: "generation",
       recordIds: selected,
-      reason: object.reason,
+      reason,
     }],
   });
   if (!writes.ok) return writes;
-  return resultSuccess({ ids: selected, reason: object.reason, writes: writes.data });
+  return resultSuccess({ ids: selected, reason, writes: writes.data });
 }
 
 export async function verifyGeneration(input: {
@@ -4833,8 +5214,11 @@ export async function verifyGeneration(input: {
   const retirements=new Map<string,{tdd:string;target:string;sliceId?:string;owner?:string;source?:Specs.SelectedRetirementSource}>();
   for(const slice of snapshot.retiring)for(const obligation of slice.obligations){
     const binding=slice.artifacts.find(binding=>binding.owner===obligation.owner && binding.target===obligation.target);
-    if(binding!==undefined && !snapshot.artifacts.some(current=>current.target===binding.target))
-      retirements.set(binding.tdd+"\0"+binding.target,{tdd:binding.tdd,target:binding.target,sliceId:slice.id,owner:obligation.owner});
+    if(binding!==undefined && !snapshot.artifacts.some(current=>current.target===binding.target)) {
+      const file = retiringBindingFile(slice,binding);
+      if (file === undefined) return resultFailure("SOURCE_INVALID", "Retiring artifact lacks its original owner file", { file: binding.target });
+      retirements.set(file+"\0"+binding.target,{tdd:file,target:binding.target,sliceId:slice.id,owner:obligation.owner});
+    }
   }
   for(const resolution of snapshot.continuation?.resolutions ?? []){
     const origin=snapshot.continuation!.origins.find(origin=>origin.id===resolution.originId);
@@ -4846,7 +5230,7 @@ export async function verifyGeneration(input: {
   for(const retirement of retirements.values()){
     if(retirement.source===undefined && !changed.data.includes(retirement.target) && inherited.data.some(entry=>entry.sliceId===retirement.sliceId &&
       entry.owner===retirement.owner && entry.tdd===retirement.tdd && entry.target===retirement.target))continue;
-    const receipts=activeReceipts.filter(receipt=>receipt.artifactAction==="delete" && receipt.tdd===retirement.tdd &&
+    const receipts=activeReceipts.filter(receipt=>receipt.artifactAction==="delete" && recordSpecFile(receipt)===retirement.tdd && (receipt.owner===undefined || receipt.owner===retirement.owner || receipt.owner===retirement.source?.tddRoot) &&
       receipt.target===retirement.target && sameRetirementSource(receipt.retirementSource,retirement.source));
     if(receipts.length!==1)issues.push(generationIssue("GENERATION_INVALID","Retirement requires one exact absent receipt",{file:retirement.target}));
   }
@@ -4857,8 +5241,8 @@ export async function verifyGeneration(input: {
     }
     if (snapshot.profile !== GENERATION_RULE_VERSION) continue;
     const receipts = activeReceipts.filter((entry) => entry.artifactAction === "write"
-      && entry.tdd === binding.tdd && entry.target === binding.target);
-    const reuses = activeReuses.filter((entry) => entry.tdd === binding.tdd && entry.target === binding.target);
+      && recordMatchesBinding(snapshot,entry,binding));
+    const reuses = activeReuses.filter((entry) => recordMatchesBinding(snapshot,entry,binding));
     if (receipts.length + reuses.length !== 1) {
       issues.push(generationIssue("GENERATION_INVALID", "Current artifact requires one valid write receipt or explicit reuse", { file: binding.target }));
     }
@@ -4885,7 +5269,7 @@ export async function verifyGeneration(input: {
       continue;
     }
     const receipt = activeReceipts.find((entry) =>
-      entry.target === changedFile && entry.tdd === binding.tdd);
+      recordMatchesBinding(snapshot,entry,binding));
     if (receipt === undefined) {
       issues.push(generationIssue(
         "GENERATION_INVALID",
@@ -4942,7 +5326,7 @@ async function readOriginals(project:Protocol.ProjectContext,version:string,roun
   }catch{return resultFailure("SOURCE_INVALID","Artifact originals are not UTF-8 JSON");}
 }
 async function planOriginals(
-  project:Protocol.ProjectContext,version:string,targets:{target:string;owner:string;tdd:string}[],
+  project:Protocol.ProjectContext,version:string,targets:(GenerationOwnerFields & {target:string;owner:string})[],
   known:Map<string,RawArtifactFact>=new Map(),
 ):Protocol.AsyncResult<{originals:ArtifactOriginalIndex;writes:Foundation.WriteSet}>{
   const read=await readOriginals(project,version);if(!read.ok)return read;
@@ -4950,11 +5334,11 @@ async function planOriginals(
   const root=generationDirectory(project,version);if(!root.ok)return root;
   for(const target of [...targets].sort((a,b)=>compare(a.target,b.target))){
     const normalized=normalizeProjectPath(project,target.target,"target");if(!normalized.ok)return normalized;
-    if(normalized.data!==target.target || !normalCanonicalPath(target.tdd,true) || typeof target.owner!=="string" || target.owner.length===0)
+    if(normalized.data!==target.target || !normalSpecFile(recordSpecFile(target)) || typeof target.owner!=="string" || target.owner.length===0)
       return resultFailure("USAGE_ERROR","Artifact original requires its canonical target and TDD owner");
     const old=originals.entries.find(entry=>entry.target===target.target);
     if(old!==undefined){
-      if(old.owner!==target.owner || old.tdd!==target.tdd)return resultFailure("TARGET_NOT_UNIQUE","Artifact original has another selected owner",{file:target.target});
+      if(old.owner!==target.owner || recordSpecFile(old)!==recordSpecFile(target))return resultFailure("TARGET_NOT_UNIQUE","Artifact original has another selected owner",{file:target.target});
       if(old.state==="loaded"){
         const bytes=await loadedBytes(project,root.data+"/"+old.bytesFile);if(!bytes.ok)return bytes;
         if(sha256Bytes(bytes.data)!==old.sha256)return resultFailure("SOURCE_INVALID","Selected original bytes differ",{file:target.target});
@@ -4987,7 +5371,7 @@ export async function readVersionArtifacts(input:{
   return result.ok?resultSuccess(result.data.originals as ArtifactOriginals):result;
 }
 export async function planVersionArtifacts(input:{
-  snapshot:Specs.Snapshot;version:Protocol.VersionId;targets:{target:string;owner:string;tdd:string}[];
+  snapshot:Specs.Snapshot;version:Protocol.VersionId;targets:(GenerationOwnerFields & {target:string;owner:string})[];
 }):Protocol.AsyncResult<PreparedVersionArtifacts>{
   const object=plainRecord(input);
   if(object===null || !exactKeys(object,["snapshot","version","targets"]) || !isGenerationVersion(input.version) ||
@@ -4997,8 +5381,10 @@ export async function planVersionArtifacts(input:{
     return resultFailure("STALE_INPUT","Artifact originals require the current version");
   for(const entry of input.targets){
     const record=plainRecord(entry);
-    if(record===null || !exactKeys(record,["target","owner","tdd"]))return resultFailure("USAGE_ERROR","Artifact original target is invalid");
-    const owner=artifactOwner(input.snapshot,entry.tdd,entry.target);if(!owner.ok)return owner;
+    if(record===null || !exactKeys(record,["target","owner",...storedOwnerKeys(record).filter(key=>key!=="owner")]) ||
+      !normalSpecFile(recordSpecFile(entry)))return resultFailure("USAGE_ERROR","Artifact original target is invalid");
+    const owner=entry.ownerFile===undefined ? artifactOwner(input.snapshot,recordSpecFile(entry),entry.target)
+      : generationRecordOwner(input.snapshot,entry);if(!owner.ok)return owner;
     if(owner.data!==entry.owner)return resultFailure("TARGET_NOT_UNIQUE","Artifact original owner differs from snapshot");
   }
   const result=await planOriginals(input.snapshot.project,input.version,input.targets);if(!result.ok)return result;
@@ -5021,7 +5407,7 @@ export async function planArtifactRestore(input:{
     const entry=original.data.entries.find(entry=>entry.target===target);
     if(entry===undefined)return resultFailure("SOURCE_MISSING","Selected target has no original in this working round",{file:target});
     const fact=await inspectRawArtifactFact(input.project,target);if(!fact.ok)return fact;
-    affected.add(entry.tdd);
+    affected.add(recordSpecFile(entry));
     if(entry.state==="absent")changes.push({path:target,before:factBefore(fact.data),action:"delete"});
     else{
       const ref=originalRef(input.project,version.data.id,entry);if(!ref.ok)return ref;
@@ -5031,13 +5417,13 @@ export async function planArtifactRestore(input:{
     }
   }
   const records=await readGenerationRecords({project:input.project,version:version.data,mode:"historical"});if(!records.ok)return records;
-  for(const entry of records.data.deliveries)if(targets.data.includes(entry.target))affected.add(entry.tdd);
-  for(const entry of records.data.reuses)if(targets.data.includes(entry.target))affected.add(entry.tdd);
+  for(const entry of records.data.deliveries)if(targets.data.includes(entry.target))affected.add(recordSpecFile(entry));
+  for(const entry of records.data.reuses)if(targets.data.includes(entry.target))affected.add(recordSpecFile(entry));
   const affectedTdds=[...affected].sort(compare);
-  const invalidations=proposeGenerationInvalidation({records:records.data,affectedTdds,reason:"artifact-revert"});if(!invalidations.ok)return invalidations;
+  const invalidations=planGenerationInvalidation(records.data,"artifact-revert",entry=>targets.data.includes(entry.target));if(!invalidations.ok)return invalidations;
   return resultSuccess({project:input.project,version:version.data,writes:{scope:{root:input.project.cwd},changes},
     affectedTdds,invalidations:invalidations.data,
-    invalidateDeliveryIds:records.data.deliveries.filter(entry=>entry.active && affected.has(entry.tdd)).map(entry=>entry.id).sort(compare)});
+    invalidateDeliveryIds:records.data.deliveries.filter(entry=>entry.active && targets.data.includes(entry.target)).map(entry=>entry.id).sort(compare)});
 }
 interface MigrationSourceCatalog {
   hostCommit:string;
@@ -5092,7 +5478,7 @@ async function migrationReuseOriginal(input:{
   if(origins.length!==1 || origin===undefined || origin.sha256!==fact.sha256)return resultSuccess(null);
   const saved=originals.entries.filter(entry=>entry.target===input.target),entry=saved[0];
   if(saved.length!==0){
-    if(saved.length!==1 || entry?.state!=="loaded" || entry.owner!==input.owner || entry.tdd!==input.tdd ||
+    if(saved.length!==1 || entry?.state!=="loaded" || entry.owner!==input.owner || recordSpecFile(entry)!==input.tdd ||
       entry.sha256!==origin.sha256 || entry.mode!==fact.mode)return resultSuccess(null);
     const ref=originalRef(snapshot.project,snapshot.version.id,entry);if(!ref.ok)return ref;
     const bytes=await loadedBytes(snapshot.project,ref.data);if(!bytes.ok)return bytes;

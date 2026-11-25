@@ -84,6 +84,9 @@ interface OriginDomain {
   index: SnapshotIndex;
 }
 type TraceReason = TracedImpact["reasons"][number];
+type SupportKind = "test-coverage" | "test-owner" | "dependency-use";
+type SupportReason = Omit<TraceReason, "relation"> & { kind: SupportKind };
+type InternalImpact = TracedImpact & { supportReasons: SupportReason[] };
 type InterfaceExport = Specs.Snapshot["interfaceExports"][number];
 type DependencyUse = Specs.Snapshot["dependencyUses"][number];
 
@@ -93,6 +96,7 @@ type ImpactChunk = Specs.NodeFact & {
 };
 
 interface GraphFacts<Chunk extends Specs.NodeFact = Specs.Chunk> {
+  graphSchema?: Specs.Snapshot["graphSchema"];
   chunks: readonly Chunk[];
   edges: readonly Specs.Edge[];
   testCoverage: readonly Specs.TestCoverage[];
@@ -107,10 +111,13 @@ interface PropagationStep {
 }
 
 interface SnapshotIndex<Chunk extends Specs.NodeFact = Specs.Chunk> {
+  direct: boolean;
   chunks: Map<Protocol.ChunkId, Chunk>;
+  responsibilitiesByOwner: Map<Protocol.ChunkId, Protocol.ChunkId[]>;
+  testsByOwner: Map<Protocol.ChunkId, Protocol.ChunkId[]>;
   structuralOut: Map<Protocol.ChunkId, PropagationStep[]>;
   structuralIn: Map<Protocol.ChunkId, PropagationStep[]>;
-  coverageOut: Map<Protocol.ChunkId, PropagationStep[]>;
+  coverageOut: Map<Protocol.ChunkId, Set<Protocol.ChunkId>>;
   dependencyIncoming: Map<Protocol.ChunkId, Specs.Edge[]>;
   dependencyUses: Map<Protocol.ChunkId, DependencyUse[]>;
   exportsByBoundary: Map<Protocol.ChunkId, InterfaceExport[]>;
@@ -133,7 +140,7 @@ interface ScopedSeed {
   origin?: Protocol.ChunkId;
   automatic?: true;
   local?: true;
-  reason?: PropagationStep;
+  reason?: PropagationStep | Omit<SupportReason, "view" | "origin">;
 }
 
 type MigrationSnapshot = NonNullable<Specs.Snapshot["migration"]>;
@@ -411,9 +418,18 @@ function buildSnapshotIndex<Chunk extends Specs.NodeFact>(
     chunks.set(chunk.id, chunk);
   }
 
+  const direct = facts.graphSchema === "ait-specgraph/2";
+  const legacyWholeFile = wholeFileStructural && !direct;
+  const responsibilitiesByOwner = new Map<Protocol.ChunkId, Protocol.ChunkId[]>();
+  const testsByOwner = new Map<Protocol.ChunkId, Protocol.ChunkId[]>();
   const structuralOut = new Map<Protocol.ChunkId, PropagationStep[]>();
   const structuralIn = new Map<Protocol.ChunkId, PropagationStep[]>();
-  const coverageOut = new Map<Protocol.ChunkId, PropagationStep[]>();
+  const coverageOut = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
+  const addCoverage = (subject: Protocol.ChunkId, test: Protocol.ChunkId): void => {
+    const targets = coverageOut.get(subject) ?? new Set<Protocol.ChunkId>();
+    targets.add(test);
+    coverageOut.set(subject, targets);
+  };
   const dependencyIncoming = new Map<Protocol.ChunkId, Specs.Edge[]>();
   const dependencyUses = new Map<Protocol.ChunkId, DependencyUse[]>();
   const exportsByBoundary = new Map<Protocol.ChunkId, InterfaceExport[]>();
@@ -430,6 +446,12 @@ function buildSnapshotIndex<Chunk extends Specs.NodeFact>(
         field: `${field}.chunks.containingChunk`,
         chunk: chunk.id,
       });
+    }
+    if (direct) {
+      if (chunk.role === "responsibility") addMapValue(responsibilitiesByOwner, parent.id, chunk.id);
+      // Ownership participates in cycle detection for navigation.
+      structuralPairs.push([parent.id, chunk.id]);
+      continue;
     }
     const step: PropagationStep = {
       from: parent.id,
@@ -463,7 +485,7 @@ function buildSnapshotIndex<Chunk extends Specs.NodeFact>(
       // internal. A PRD requirement's derives endpoint is a precise FSD
       // responsibility: lifting it to the shared root would broadcast to
       // unrelated sibling modules. File reachability is not impact scope.
-      const fileRoot = wholeFileStructural && edge.rel === "details"
+      const fileRoot = legacyWholeFile && edge.rel === "details"
         ? facts.chunks.find((chunk) => chunk.file === target.file && chunk.role === "root" && chunk.containingChunk === null)?.id : undefined;
       const step: PropagationStep = { from: edge.src, to: fileRoot ?? edge.dst, relation: edge.rel };
       addStep(structuralOut, step);
@@ -476,29 +498,33 @@ function buildSnapshotIndex<Chunk extends Specs.NodeFact>(
   }
 
   for (const coverage of facts.testCoverage) {
-    if (!chunks.has(coverage.test)) continue;
+    const test = chunks.get(coverage.test);
+    if (test === undefined) continue;
+    if (direct && test.role === "test" && test.containingChunk !== null) {
+      addMapValue(testsByOwner, test.containingChunk, test.id);
+    }
     for (const subject of coverage.subjects) {
       if (chunks.has(subject)) {
-        addStep(coverageOut, { from: subject, to: coverage.test, relation: "details" });
+        addCoverage(subject, coverage.test);
       }
     }
     for (const child of coverage.childTests) {
       if (chunks.has(child)) {
-        addStep(coverageOut, { from: child, to: coverage.test, relation: "details" });
+        addCoverage(child, coverage.test);
       }
     }
     for (const unit of coverage.unitTargets) {
       if (chunks.has(unit)) {
-        addStep(coverageOut, { from: unit, to: coverage.test, relation: "details" });
+        addCoverage(unit, coverage.test);
       }
     }
-    if (wholeFileStructural) {
+    if (legacyWholeFile) {
       const files = new Set([...coverage.testTdds, ...coverage.requiredRuns.map((run) => run.testTdd)]);
       for (const file of files) for (const chunk of facts.chunks) {
-        if (chunk.file === file && chunk.role === "root") addStep(coverageOut, { from: coverage.test, to: chunk.id, relation: "details" });
+        if (chunk.file === file && chunk.role === "root") addCoverage(coverage.test, chunk.id);
       }
       for (const run of coverage.requiredRuns) if (run.scenario !== null && chunks.has(run.scenario)) {
-        addStep(coverageOut, { from: coverage.test, to: run.scenario, relation: "details" });
+        addCoverage(coverage.test, run.scenario);
       }
     }
   }
@@ -513,7 +539,10 @@ function buildSnapshotIndex<Chunk extends Specs.NodeFact>(
   }
 
   return success({
+    direct,
     chunks,
+    responsibilitiesByOwner,
+    testsByOwner,
     structuralOut,
     structuralIn,
     coverageOut,
@@ -525,6 +554,28 @@ function buildSnapshotIndex<Chunk extends Specs.NodeFact>(
     structuralPairs,
     dependencyPairs,
   });
+}
+
+function* downwardSteps(index: SnapshotIndex<Specs.NodeFact>, id: Protocol.ChunkId): Iterable<PropagationStep> {
+  yield* index.structuralOut.get(id) ?? [];
+  if (!index.direct) return;
+  const chunk = index.chunks.get(id);
+  if (chunk?.layer === "prd" && chunk.role === "responsibility" && chunk.containingChunk !== null) {
+    for (const step of index.structuralOut.get(chunk.containingChunk) ?? []) {
+      if (step.relation === "derives") yield step;
+    }
+  }
+  if (chunk?.layer === "fsd" && chunk.role === "root") {
+    for (const responsibility of index.responsibilitiesByOwner.get(id) ?? []) {
+      yield* index.structuralOut.get(responsibility) ?? [];
+    }
+  }
+}
+
+function* upstreamIds(index: SnapshotIndex<Specs.NodeFact>, id: Protocol.ChunkId): Iterable<Protocol.ChunkId> {
+  for (const step of index.structuralIn.get(id) ?? []) yield step.to;
+  const owner = index.direct ? index.chunks.get(id)?.containingChunk : undefined;
+  if (owner != null) yield owner;
 }
 
 function cycleIssues(scope: ScopeName, index: SnapshotIndex<Specs.NodeFact>): Protocol.Issue[] {
@@ -561,8 +612,8 @@ function findOrigins(index: SnapshotIndex<Specs.NodeFact>, start: Protocol.Chunk
     visited.add(node);
     const chunk = index.chunks.get(node);
     if (chunk?.layer === "prd") origins.add(node);
-    for (const step of index.structuralIn.get(node) ?? []) {
-      if (!visited.has(step.to)) queue.push(step.to);
+    for (const upstream of upstreamIds(index, node)) {
+      if (!visited.has(upstream)) queue.push(upstream);
     }
   }
   const prd = [...origins];
@@ -645,6 +696,7 @@ function reasonFor(
 
 function activeGraph(snapshot: Specs.Snapshot): GraphFacts {
   return {
+    graphSchema: snapshot.graphSchema,
     chunks: snapshot.chunks,
     edges: snapshot.edges,
     testCoverage: snapshot.testCoverage,
@@ -804,7 +856,7 @@ function traceImpactWithSeeds(
   explicitSeeds?: readonly ScopedSeed[],
   migrationBridges: readonly MigrationBridge[] = [],
   suppliedDomains?: readonly OriginDomain[],
-): Protocol.Result<TracedImpact> {
+): Protocol.Result<InternalImpact> {
   const wholeFileStructural = input.before.continuation !== undefined || input.current.continuation !== undefined || (suppliedDomains?.length ?? 0) > 0;
   const beforeActive = buildSnapshotIndex(activeGraph(input.before), "before", wholeFileStructural);
   if (!beforeActive.ok) return beforeActive;
@@ -840,7 +892,7 @@ function traceImpactInDomains(
   migrationBridges: readonly MigrationBridge[],
   originalSources: readonly OriginDomain[],
   contractChanges?: { byView: ReturnType<typeof changedContracts>["byView"]; common: ReadonlySet<Protocol.ChunkId> },
-): Protocol.Result<TracedImpact> {
+): Protocol.Result<InternalImpact> {
   const checkedIndexes = new Set<SnapshotIndex<ImpactChunk>>();
   const issues = [...indexes.entries()].flatMap(([scope, index]) => {
     if (checkedIndexes.has(index)) return [];
@@ -850,7 +902,7 @@ function traceImpactInDomains(
     [right.code, right.field ?? "", right.chunk ?? "", right.message],
   ));
   if (issues.length > 0) {
-    return success({ affected: [], reasons: [], issues });
+    return success({ affected: [], reasons: [], issues, supportReasons: [] });
   }
 
   const beforeEdges = new Set(input.before.edges.map(edgeKey));
@@ -875,6 +927,7 @@ function traceImpactInDomains(
   const confirmedImpact = contractChanges !== undefined;
   const affectedFacts = new Set<string>();
   const reasons = new Map<string, TraceReason>();
+  const supportReasons = new Map<string, SupportReason>();
 
   const addAffected = (
     scope: ScopeName,
@@ -900,13 +953,16 @@ function traceImpactInDomains(
     node: Protocol.ChunkId,
     origin: Protocol.ChunkId,
     capabilities: number,
-    reason: TraceReason | null,
+    reason: TraceReason | SupportReason | null,
     markAffected: boolean,
     forceAffected = false,
   ): void => {
     const index = indexes.get(scope);
     if (index === undefined || !index.chunks.has(node)) return;
-    if (reason !== null) reasons.set(reasonKey(reason), reason);
+    if (reason !== null) {
+      if ("relation" in reason) reasons.set(reasonKey(reason), reason);
+      else supportReasons.set(JSON.stringify(reason), reason);
+    }
     if (markAffected) addAffected(scope, node, origin, forceAffected);
     const key = stateKey(scope, node, origin);
     const previous = seenCapabilities.get(key) ?? 0;
@@ -942,7 +998,9 @@ function traceImpactInDomains(
       for (const use of uses) {
         const step: PropagationStep = { from: dependency.src, to: use.consumer, relation: "depends_on" };
         enqueue(scope, use.consumer, origin, downward,
-          use.consumer === dependency.src ? null : reasonFor(view, origin, step), true);
+          use.consumer === dependency.src ? null : index.direct
+            ? { view, origin, from: dependency.src, to: use.consumer, kind: "dependency-use" }
+            : reasonFor(view, origin, step), true);
       }
     }
   };
@@ -980,7 +1038,9 @@ function traceImpactInDomains(
       for (const origin of seed.origin === undefined ? findOrigins(index, seed.id) : [seed.origin]) {
         if (confirmedImpact) changedSeeds.add(stateKey(scope, seed.id, origin));
         enqueue(scope, seed.id, origin, seed.local === true ? LOCAL_DOWNWARD_CAPABILITY : DOWNWARD_CAPABILITY,
-          seed.reason === undefined ? null : reasonFor(scopeView(scope), origin, seed.reason),
+          seed.reason === undefined ? null : "relation" in seed.reason
+            ? reasonFor(scopeView(scope), origin, seed.reason)
+            : { ...seed.reason, view: scopeView(scope), origin },
           seed.automatic === true, seed.automatic === true);
       }
     }
@@ -1061,7 +1121,9 @@ function traceImpactInDomains(
               use.consumer,
               origin,
               consumerDownward,
-              reasonFor(view, origin, useStep),
+              index.direct
+                ? { view, origin, from: edge.src, to: use.consumer, kind: "dependency-use" }
+                : reasonFor(view, origin, useStep),
               true,
             );
           }
@@ -1102,16 +1164,29 @@ function traceImpactInDomains(
     const changedBoundaries = contractChanges?.byView.get(state.scope);
 
     if (descend || descendLocally) {
-      for (const step of index.structuralOut.get(state.node) ?? []) {
+      for (const step of downwardSteps(index, state.node)) {
         enqueue(state.scope, step.to, state.origin, descend ? DOWNWARD_CAPABILITY : LOCAL_DOWNWARD_CAPABILITY,
           reasonFor(view, state.origin, step), true);
       }
     }
 
     if (firstVisit) {
-      for (const step of index.coverageOut.get(state.node) ?? []) {
-        enqueue(state.scope, step.to, state.origin, consumerDownward,
-          reasonFor(view, state.origin, step), true);
+      const coveredTests = index.coverageOut.get(state.node);
+      for (const test of coveredTests ?? []) {
+        const from = state.node;
+        enqueue(state.scope, test, state.origin, consumerDownward, index.direct
+          ? { view, origin: state.origin, from, to: test, kind: "test-coverage" }
+          : reasonFor(view, state.origin, { from, to: test, relation: "details" }), true);
+      }
+      if (index.direct) {
+        const chunk = index.chunks.get(state.node);
+        const owner = chunk?.role === "root" ? chunk.id
+          : chunk?.layer === "tdd" && chunk.role === "responsibility" ? chunk.containingChunk : null;
+        for (const test of owner == null ? [] : index.testsByOwner.get(owner) ?? []) {
+          if (coveredTests?.has(test) === true) continue;
+          enqueue(state.scope, test, state.origin, consumerDownward,
+            { view, origin: state.origin, from: state.node, to: test, kind: "test-owner" }, true);
+        }
       }
       const definitionBoundaries = new Set(definitions.map((item) => item.boundary));
       const boundaries = new Set([
@@ -1122,7 +1197,8 @@ function traceImpactInDomains(
         if (boundary === state.node) continue;
         const step: PropagationStep = { from: state.node, to: boundary, relation: "details" };
         const capability = !confirmedImpact && definitionBoundaries.has(boundary) ? EXTERNAL_CAPABILITY : 0;
-        enqueue(state.scope, boundary, state.origin, capability, reasonFor(view, state.origin, step), !confirmedImpact);
+        enqueue(state.scope, boundary, state.origin, capability,
+          index.direct ? null : reasonFor(view, state.origin, step), !confirmedImpact && !index.direct);
       }
     }
 
@@ -1170,12 +1246,18 @@ function traceImpactInDomains(
       [left.view, left.origin, left.from, left.relation, left.to],
       [right.view, right.origin, right.from, right.relation, right.to],
     ));
-  return success({ affected: affectedResult, reasons: reasonResult, issues: [] });
+  return success({ affected: affectedResult, reasons: reasonResult, issues: [],
+    supportReasons: [...supportReasons.values()].filter((reason) => affected.has(reason.to)),
+  });
 }
 
 export function traceImpact(input: ImpactInput): Protocol.Result<TracedImpact> {
   const parsed = parseTraceInput(input);
-  return parsed.ok ? traceImpactWithSeeds(parsed.data) : parsed;
+  if (!parsed.ok) return parsed;
+  const traced = traceImpactWithSeeds(parsed.data);
+  if (!traced.ok) return traced;
+  const { affected, reasons, issues } = traced.data;
+  return success({ affected, reasons, issues });
 }
 
 /** Graph facts selected by the caller; no document body is required. */
@@ -1214,9 +1296,11 @@ export interface ConfirmedImpactResult {
 
 function confirmedGraph(current: ConfirmedImpactGraph, captured: ConfirmedImpactGraph,
   capturedIds: readonly Protocol.ChunkId[] | undefined): ConfirmedImpactGraph {
-  if (capturedIds === undefined) return captured;
+  const graphSchema = captured.graphSchema ?? current.graphSchema;
+  if (capturedIds === undefined) return { ...captured, graphSchema };
   const ids = new Set(capturedIds);
   return {
+    graphSchema,
     chunks: [...current.chunks.filter(({ id }) => !ids.has(id)), ...captured.chunks],
     edges: [...current.edges.filter(({ src, dst }) => !ids.has(src) && !ids.has(dst)), ...captured.edges],
     testCoverage: [...current.testCoverage.filter(({ test }) => !ids.has(test)), ...captured.testCoverage],
@@ -1286,6 +1370,8 @@ function pendingContractProviders(index: SnapshotIndex<ImpactChunk>, pending: Re
         for (const step of index.structuralIn.get(id) ?? []) {
           if (step.relation !== "derives") queue.push(step.to);
         }
+        const owner = index.direct ? index.chunks.get(id)?.containingChunk : undefined;
+        if (owner != null) queue.push(owner);
       }
     }
   }
@@ -1369,8 +1455,10 @@ export function queryConfirmedImpact(input: {
           ...(originsByAnchor.get(use.consumer) ?? []), ...(originsByAnchor.get(use.boundaryConsumer) ?? []),
         ]);
         for (const origin of origins) {
-          const edge: PropagationStep = { from: use.boundaryProvider, to: use.consumer, relation: "depends_on" };
-          seeds.push({ id: use.consumer, scopes: [scope], origin, local: true, automatic: true, reason: edge });
+          const direct = side.graphSchema === "ait-specgraph/2";
+          seeds.push({ id: use.consumer, scopes: [scope], origin, local: true, automatic: true, reason: direct
+            ? { from: use.boundaryProvider, to: use.consumer, kind: "dependency-use" }
+            : { from: use.boundaryProvider, to: use.consumer, relation: "depends_on" } });
         }
       }
     }
@@ -1673,6 +1761,7 @@ function querySeeds(
   migrationDispositions: readonly MigrationDisposition[],
 ): Protocol.Result<ScopedSeed[]> {
   const seeds = new Map<Protocol.ChunkId, Set<ScopeName>>();
+  const directTestChanges: ScopedSeed[] = [];
   const add = (id: Protocol.ChunkId, scope: ScopeName): void => {
     const scopes = seeds.get(id);
     if (scopes === undefined) seeds.set(id, new Set([scope]));
@@ -1767,24 +1856,29 @@ function querySeeds(
       childTests: [...coverage.childTests].sort(compareText),
       unitTargets: [...coverage.unitTargets].sort(compareText),
       requiredRuns: [...coverage.requiredRuns].sort((left, right) => compareFields(
-        [left.id, left.testTdd, left.scenario ?? ""],
-        [right.id, right.testTdd, right.scenario ?? ""],
+        [left.id, left.testTdd ?? "", left.scenario ?? ""],
+        [right.id, right.testTdd ?? "", right.scenario ?? ""],
       )),
     });
   for (const test of coverageTests) {
     const previous = beforeCoverage.get(test);
     const current = afterCoverage.get(test);
     if (coverageValue(previous) === coverageValue(current)) continue;
-    if (previous !== undefined) add(test, "before-active");
-    if (current !== undefined) add(test, "current-active");
-    for (const field of ["subjects", "childTests", "unitTargets"] as const) {
-      const previousMembers = new Set(previous?.[field] ?? []);
-      const currentMembers = new Set(current?.[field] ?? []);
-      for (const member of previousMembers) {
-        if (!currentMembers.has(member)) add(member, "before-active");
+    for (const [snapshot, side, opposite, scope] of [
+      [before, previous, current, "before-active"],
+      [after, current, previous, "current-active"],
+    ] as const) {
+      if (side === undefined) continue;
+      if (snapshot.graphSchema === "ait-specgraph/2") {
+        directTestChanges.push({ id: test, scopes: [scope], automatic: true });
+        continue;
       }
-      for (const member of currentMembers) {
-        if (!previousMembers.has(member)) add(member, "current-active");
+      add(test, scope);
+      for (const field of ["subjects", "childTests", "unitTargets"] as const) {
+        const other = new Set(opposite?.[field] ?? []);
+        for (const member of side[field]) {
+          if (!other.has(member)) add(member, scope);
+        }
       }
     }
   }
@@ -1803,9 +1897,10 @@ function querySeeds(
   for (const use of changes.graph.dependencyUses.remove) {
     add(use.consumer, "before-active");
   }
-  return success([...seeds.entries()]
-    .map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText) }))
-    .sort((left, right) => compareText(left.id, right.id)));
+  return success([
+    ...[...seeds.entries()].map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText) })),
+    ...directTestChanges,
+  ].sort((left, right) => compareText(left.id, right.id)));
 }
 
 function queryMigrationBridges(
@@ -1896,13 +1991,15 @@ function automaticOriginSeeds(before: Specs.Snapshot, after: Specs.Snapshot, dom
     if (previous !== undefined && next !== undefined && coverageValue(previous) === coverageValue(next)) continue;
     if (previous !== undefined) add(test, "before-active");
     if (next !== undefined) add(test, "current-active");
-    for (const field of ["subjects", "childTests", "unitTargets"] as const) {
-      for (const id of previous?.[field] ?? []) if (!next?.[field].includes(id)) add(id, "before-active");
-      for (const id of next?.[field] ?? []) if (!previous?.[field].includes(id)) add(id, "current-active");
-    }
-    for (const [record, scope] of [[previous, "before-active"], [next, "current-active"]] as const) {
-      for (const run of record?.requiredRuns ?? []) if (run.scenario !== null) add(run.scenario, scope);
-      for (const file of record?.testTdds ?? []) for (const chunk of (scope === "before-active" ? before : after).chunks) {
+    for (const [snapshot, record, opposite, scope] of [
+      [before, previous, next, "before-active"], [after, next, previous, "current-active"],
+    ] as const) {
+      if (record === undefined || snapshot.graphSchema === "ait-specgraph/2") continue;
+      for (const field of ["subjects", "childTests", "unitTargets"] as const) {
+        for (const id of record[field]) if (!opposite?.[field].includes(id)) add(id, scope);
+      }
+      for (const run of record.requiredRuns) if (run.scenario !== null) add(run.scenario, scope);
+      for (const file of record.testTdds) for (const chunk of snapshot.chunks) {
         if (chunk.file === file && (chunk.role === "root" || chunk.role === "test")) add(chunk.id, scope);
       }
     }
@@ -2011,13 +2108,13 @@ export function queryImpact(input: QueryImpactInput): Protocol.Result<Impact> {
   }
 
   const reasonsByChunk = new Map<Protocol.ChunkId, Set<string>>();
-  for (const reason of traced.data.reasons) {
+  for (const reason of [...traced.data.reasons, ...traced.data.supportReasons]) {
     let values = reasonsByChunk.get(reason.to);
     if (values === undefined) {
       values = new Set();
       reasonsByChunk.set(reason.to, values);
     }
-    values.add(reasonText(reason));
+    values.add("relation" in reason ? reasonText(reason) : JSON.stringify(reason));
   }
   const affectedResult = traced.data.affected.map((item) => ({
     chunk: item.chunk,

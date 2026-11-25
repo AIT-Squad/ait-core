@@ -19,10 +19,11 @@ import { resolveProjectRoot } from "../src/foundation/root.js";
 import { commitWriteSet, toPosixRel } from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
-import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
   SpecsMutationSnapshotSchema,
+  encodeIndexedGraph,
   hashMutation,
   hashSnapshot,
   hashStorage,
@@ -50,7 +51,7 @@ import {
   readSpecSnapshot,
 } from "../src/specgraph/snapshot.js";
 import { proposeSpecChange } from "../src/specgraph/model.js";
-import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
+import { applyLayerDecision, confirmLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import { openVersion } from "../src/versioning/version-manager.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
@@ -1154,6 +1155,128 @@ function e1Snapshot(
   };
 }
 
+// Old graph fixtures retain the /1 envelope even though new projects initialize /2.
+function e1OriginalGraphWrites(project: Protocol.ProjectContext): Foundation.WriteSet {
+  const { writes } = e1Data(emptySpecState({ project }), "prepare project layout");
+  const graphPath = e1Layout({ kind: "baseline" }).graphPath;
+  const bytes = e1Data(encodeIndexedGraph({
+    nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+  }), "encode the original /1 graph envelope");
+  return { ...writes, changes: writes.changes.map((change) =>
+    change.path === graphPath && change.action === "write" ? { ...change, bytes } : change) };
+}
+
+const DIRECT_EXECUTE = "[FSD]-widget-engine:execute";
+const DIRECT_REPORT = "[FSD]-widget-engine:report";
+const DIRECT_EXECUTE_SYMBOL = "execute";
+const DIRECT_INTERFACES: Readonly<Record<string, string>> = {
+  "[FSD]-widget:engine": 'export function runWidget(input: string): { ok: true; report: string } | { ok: false; code: "EMPTY_INPUT" };',
+  [DIRECT_EXECUTE]: 'export function execute(input: string): { ok: true; value: string } | { ok: false; code: "EMPTY_INPUT" };',
+  [DIRECT_REPORT]: 'export function formatReport(input: string): { ok: true; report: string } | { ok: false; code: "EMPTY_INPUT" };',
+};
+
+const DIRECT_EXECUTE_USE: Specs.Snapshot["dependencyUses"][number] = {
+  consumer: DIRECT_REPORT,
+  provider: DIRECT_EXECUTE,
+  boundaryConsumer: DIRECT_REPORT,
+  boundaryProvider: DIRECT_EXECUTE,
+  symbols: [DIRECT_EXECUTE_SYMBOL],
+};
+
+const DIRECT_GRAPH_EDGES: Specs.Edge[] = [
+  { src: "[PRD]-widget", dst: "[FSD]-widget", rel: "derives" },
+  { src: "[FSD]-widget:engine", dst: "[FSD]-widget-engine", rel: "decomposes" },
+  { src: DIRECT_REPORT, dst: DIRECT_EXECUTE, rel: "depends_on" },
+  { src: "[FSD]-widget-engine:execute", dst: "[TDD]-widget", rel: "details" },
+  { src: "[FSD]-widget-engine:report", dst: "[TDD]-report", rel: "details" },
+];
+
+const DIRECT_GRAPH_BINDINGS: Specs.ArtifactBinding[] = [
+  { owner: "[FSD]-widget:TEST", target: "tests/widget.test.ts" },
+  { owner: "[FSD]-widget-engine:TEST", target: "tests/engine.test.ts" },
+  { owner: "[TDD]-widget", target: "src/widget.ts" },
+  { owner: "[TDD]-widget:TEST", target: "tests/widget.unit.test.ts" },
+  { owner: "[TDD]-report", target: "src/report.ts" },
+  { owner: "[TDD]-report:TEST", target: "tests/report.unit.test.ts" },
+];
+
+function e1DirectSnapshot(project: Protocol.ProjectContext, version: Protocol.VersionRef): Specs.Snapshot {
+  const original = e1Snapshot(project, version, "indexed/1");
+  const prdFile = "prd/[PRD]-widget.md";
+  const coverage: Specs.TestCoverage[] = [
+    { test: "[FSD]-widget:TEST", kind: "module", subjects: ["[FSD]-widget:engine"],
+      testTdds: [], childTests: ["[FSD]-widget-engine:TEST"], unitTargets: [],
+      requiredRuns: [{ id: "module_widget", scenario: null }] },
+    { test: "[FSD]-widget-engine:TEST", kind: "module",
+      subjects: ["[FSD]-widget-engine:execute", "[FSD]-widget-engine:report"], testTdds: [],
+      childTests: [], unitTargets: ["[TDD]-report:TEST", "[TDD]-widget:TEST"],
+      requiredRuns: [{ id: "module_engine", scenario: null }] },
+    { test: "[TDD]-widget:TEST", kind: "unit", subjects: ["[TDD]-widget"], testTdds: [],
+      childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_widget", scenario: null }] },
+    { test: "[TDD]-report:TEST", kind: "unit", subjects: ["[TDD]-report"], testTdds: [],
+      childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_report", scenario: null }] },
+  ];
+  const designs = [
+    { root: "[FSD]-widget", layer: "fsd", responsibilities: ["engine"], acceptance: [
+      'WHEN a user submits "Alpha", THEN the widget SHALL return { ok: true, report: "Widget: ALPHA" }.',
+      'WHEN a user submits an empty string, THEN the widget SHALL return { ok: false, code: "EMPTY_INPUT" }.',
+    ] },
+    { root: "[FSD]-widget-engine", layer: "fsd", responsibilities: ["execute", "report"], acceptance: [
+      'WHEN the engine formats "Alpha", THEN it SHALL consume the execute result and emit the report "Widget: ALPHA".',
+      'WHEN execution rejects an empty string, THEN the engine SHALL return EMPTY_INPUT and emit zero report lines.',
+    ] },
+    { root: "[TDD]-widget", layer: "tdd", responsibilities: ["input"], acceptance: [
+      'WHEN execute receives "Alpha", THEN it SHALL return { ok: true, value: "ALPHA" }.',
+      'WHEN execute receives an empty string, THEN it SHALL return { ok: false, code: "EMPTY_INPUT" }.',
+    ] },
+    { root: "[TDD]-report", layer: "tdd", responsibilities: [], acceptance: [
+      'WHEN execute returns a value of "ALPHA", THEN formatReport SHALL return { ok: true, report: "Widget: ALPHA" }.',
+      'WHEN execute returns EMPTY_INPUT, THEN formatReport SHALL return that error without a report field.',
+    ] },
+  ] as const;
+  const designDocuments = designs.map(({ root, layer, responsibilities, acceptance }) => {
+    const facts: E1ChunkFact[] = [{ id: root, layer, containingChunk: null, role: "root" },
+      ...responsibilities.map((name) => ({ id: `${root}:${name}`, layer, containingChunk: root,
+        role: "responsibility" as const })),
+      { id: `${root}:TEST`, layer, containingChunk: root, role: "test" }];
+    const content = facts.map(({ id, role }) => {
+      const target = DIRECT_GRAPH_BINDINGS.find(({ owner }) => owner === id)?.target;
+      const lines = [`<!-- @id:${id} -->`, `## ${id}`, ""];
+      if (role === "test") {
+        lines.push("### 验收标准", "", ...acceptance.map((criterion, index) => `${index + 1}. ${criterion}`), "");
+      } else {
+        lines.push(id === DIRECT_REPORT ? "Call execute, format its value, and pass through EMPTY_INPUT."
+          : "Describe the widget behavior.", "");
+      }
+      if (target !== undefined) lines.push("```yaml", `target_file: ${target}`, "```", "");
+      if (layer === "fsd") {
+        lines.push("### 对外接口", "");
+        const definition = DIRECT_INTERFACES[id];
+        if (definition !== undefined) lines.push(definition, "");
+      }
+      return lines.join("\n");
+    }).join("\n");
+    return e1Document(`${layer}/${root}.md`, version, content, facts);
+  });
+  const { revision: _originalRevision, ...body } = original;
+  const semantic: Omit<Specs.Snapshot, "revision"> = {
+    ...body, graphSchema: "ait-specgraph/2",
+    documents: [original.documents.find(({ file }) => file === prdFile)!, ...designDocuments.map(({ document }) => document)],
+    chunks: [original.chunks.find(({ id }) => id === "[PRD]-widget")!, ...designDocuments.flatMap(({ chunks }) => chunks)],
+    edges: DIRECT_GRAPH_EDGES, artifacts: DIRECT_GRAPH_BINDINGS, testCoverage: coverage,
+    dependencyUses: [DIRECT_EXECUTE_USE],
+  };
+  const projectionSource = { ...semantic, revision: e1Data(hashSnapshot(semantic), "hash interface projection source") };
+  const contract = e1Data(readChunk({ snapshot: projectionSource, chunk: DIRECT_EXECUTE, projection: "public-interface" }),
+    "read the execute contract from its specification");
+  if (contract.state !== "present") throw new Error(`execute interface is ${contract.state}`);
+  const withExports: Omit<Specs.Snapshot, "revision"> = { ...semantic, interfaceExports: [{
+    boundary: DIRECT_EXECUTE, definition: DIRECT_EXECUTE, implementation: "[TDD]-widget",
+    symbol: DIRECT_EXECUTE_SYMBOL, contractSha256: e1Sha256(contract.content),
+  }] };
+  return { ...withExports, revision: e1Data(hashSnapshot(withExports), "hash the /2 archive fixture") };
+}
+
 function e1Layout(version: Protocol.VersionRef): Specs.LayoutView {
   if (version.kind === "baseline") {
     return {
@@ -1198,9 +1321,11 @@ function e1RehashMutation(
 function e1EmptyWorkingPrestate(
   baseline: Specs.MutationSnapshot,
   version: Protocol.VersionRef,
+  graphSchema?: Specs.Snapshot["graphSchema"],
 ): Specs.MutationSnapshot {
   const layout = e1Layout(version);
   const semanticWithoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    ...(graphSchema === undefined ? {} : { graphSchema }),
     profile: "spec-evolution/1",
     project: e1Clone(baseline.semantic.project),
     version: e1Clone(version),
@@ -1368,10 +1493,10 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
   const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
   const commits: Foundation.CommitResult[] = [];
 
-  const empty = e1Data(emptySpecState({ project: fixture.project }), "emptySpecState");
+  const initWrites = e1OriginalGraphWrites(fixture.project);
   commits.push(await e1CommitWriteSets({
     project: fixture.project,
-    writeSets: [empty.writes],
+    writeSets: [initWrites],
     label: "empty baseline initialization",
   }));
 
@@ -1496,7 +1621,7 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
   }), "reload committed working semantic snapshot");
   return {
     ...fixture,
-    initWrites: empty.writes,
+    initWrites,
     baseline,
     workingBefore,
     workingAfter,
@@ -1763,6 +1888,7 @@ describe("unit_graph_model | 空状态、权威边与真实 graph store", () => 
     const first = e1Data(emptySpecState({ project: fixture.project }), "first empty state");
     const second = e1Data(emptySpecState({ project: fixture.project }), "second empty state");
     expect(first.snapshot).toEqual(second.snapshot);
+    expect(first.snapshot.graphSchema).toBe("ait-specgraph/2");
     expect(first.writes.scope.root).toBe(fixture.project.cwd);
     expect(first.writes.changes.map((change) => change.path).sort()).toEqual([
       "project-docs/.meta/chunks-index.yaml",
@@ -2152,29 +2278,23 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
 async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
   parent: { kind: "version"; id: string };
   version: { kind: "version"; id: string };
-}) => Promise<void>): Promise<void> {
+  historical: { kind: "version"; id: string };
+}) => Promise<void>, schema: "ait-specgraph/1" | "ait-specgraph/2" = "ait-specgraph/1"): Promise<void> {
   const fixture = e1ProjectFixture();
   const { project } = fixture;
   const baseline = { kind: "baseline" } as const;
+  const direct = schema === "ait-specgraph/2";
+  const historical = { kind: "version", id: "v0.20" } as const;
   const parent = { kind: "version", id: "v0.22" } as const;
-  const version = { kind: "version", id: E1_VERSION } as const;
+  // Keep the original non-monotonic case. The /2 case advances from its two tagged imports.
+  const version = { kind: "version", id: direct ? "v0.23" : E1_VERSION } as const;
   const projection = "indexed/1";
-  const initialized = e1Data(emptySpecState({ project }), "prepare empty index fixture");
-  await e1CommitWriteSets({ project, writeSets: [initialized.writes], label: "initialize index fixture" });
+  const source = (selected: Protocol.VersionRef, directFormat: boolean) => directFormat
+    ? e1DirectSnapshot(project, selected) : e1Snapshot(project, selected, projection);
+  const parentSnapshot = source(parent, direct);
+  const initialized = e1OriginalGraphWrites(project);
+  await e1CommitWriteSets({ project, writeSets: [initialized], label: "initialize the original index fixture" });
   const initial = e1Data(await readMutationSnapshot({ project, version: baseline }), "read initialized index");
-  const populated = e1Data(materializeSpecStorage({ before: initial, after: e1Snapshot(project, baseline, projection),
-    history: null, profileState: initial.profileState }), "prepare the populated indexed baseline");
-  const archive = e1EmptyWorkingPrestate(initial, parent);
-  const parentSnapshot = e1Snapshot(project, parent, projection);
-  const archived = e1Data(materializeSpecStorage({ before: archive, after: parentSnapshot,
-    history: null, profileState: archive.profileState }), "prepare the complete indexed parent");
-  const meta = VersionMetaSchema.parse({ version: parent.id, projection, created_at: "2026-11-07T00:00:00Z",
-    merged_at: "2026-11-07T00:00:00Z", phase: "merged",
-    revert_anchor: { docs_ref: `refs/tags/ait/${parent.id}`, code_result: null } });
-  await e1CommitWriteSets({ project, writeSets: [populated.writes, archived.writes, e1WriteSet(project, [
-    { path: `project-docs/.meta/versions/${parent.id}.yaml`, before: { state: "absent" }, action: "write",
-      bytes: Buffer.from(dumpModel(meta), "utf8") },
-  ])], label: "import complete historical index, graph and documents" });
 
   const home = path.join(fixture.base, "git-home");
   const template = path.join(home, "template");
@@ -2193,21 +2313,60 @@ async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    const git = (...args: string[]) => {
-      const result = spawnSync("git", args, { cwd: path.dirname(project.docsRoot), encoding: "utf8" });
+    const docsCwd = path.dirname(project.docsRoot);
+    const gitIn = (cwd: string, ...args: string[]) => {
+      const result = spawnSync("git", args, { cwd, encoding: "utf8" });
       expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+      return result.stdout.trim();
     };
-    git("init", "--quiet");
-    git("config", "core.autocrlf", "false");
-    git("config", "core.hooksPath", template);
-    git("add", "--", ".");
-    git("-c", "user.name=AIT Fixture", "-c", "user.email=ait@example.invalid", "commit", "--quiet", "-m", "complete historical index fixture");
-    git("tag", `ait/${parent.id}`);
-    expect(e1Data(await readSpecSnapshot({ project, version: parent }), "read the saved parent snapshot").revision)
-      .toBe(parentSnapshot.revision);
+    const configure = (cwd: string) => {
+      gitIn(cwd, "init", "--quiet");
+      gitIn(cwd, "config", "core.autocrlf", "false");
+      gitIn(cwd, "config", "core.hooksPath", template);
+    };
+    const commit = (cwd: string, message: string, ...flags: string[]) => {
+      gitIn(cwd, "-c", "user.name=AIT Fixture", "-c", "user.email=ait@example.invalid",
+        "commit", "--quiet", ...flags, "-m", message);
+      return gitIn(cwd, "rev-parse", "HEAD");
+    };
+    configure(docsCwd);
+    if (direct) configure(project.cwd);
+
+    const importArchive = async (snapshot: Specs.Snapshot, mergedAt: string, basedOn: string | null,
+      codeBase: string | null): Promise<string | null> => {
+      if (snapshot.version.kind !== "version") throw new Error("archive must have a version");
+      const id = snapshot.version.id;
+      const directFormat = snapshot.graphSchema === "ait-specgraph/2";
+      const live = e1Data(await readMutationSnapshot({ project, version: baseline }), `read the baseline before ${id}`);
+      const populated = e1Data(materializeSpecStorage({ before: live, after: source(baseline, directFormat),
+        history: null, profileState: live.profileState }), `prepare the committed baseline for ${id}`);
+      const archive = e1EmptyWorkingPrestate(initial, snapshot.version, snapshot.graphSchema);
+      const stored = e1Data(materializeSpecStorage({ before: archive, after: snapshot,
+        history: null, profileState: archive.profileState }), `prepare the complete archive ${id}`);
+      const codeResult = direct ? commit(project.cwd, `host fixture for ${id}`, "--allow-empty") : null;
+      const tag = `ait/${id}`;
+      const meta = VersionMetaSchema.parse({ version: id, projection, created_at: mergedAt, merged_at: mergedAt,
+        phase: "merged", dependencies: { based_on: basedOn }, code_base: codeBase, code_result: codeResult,
+        revert_anchor: { docs_ref: `refs/tags/${tag}`, code_result: codeResult } });
+      const metadata = e1WriteSet(project, [{ path: `project-docs/.meta/versions/${id}.yaml`, before: { state: "absent" },
+        action: "write", bytes: Buffer.from(dumpModel(meta), "utf8") }]);
+      await e1CommitWriteSets({ project, writeSets: [populated.writes, stored.writes, metadata],
+        label: `import the original index, graph and documents for ${id}` });
+      gitIn(docsCwd, "add", "--", ".");
+      const docsCommit = commit(docsCwd, `document fixture for ${id}`);
+      gitIn(docsCwd, "tag", tag);
+      expect(gitIn(docsCwd, "rev-parse", `refs/tags/${tag}^{commit}`)).toBe(docsCommit);
+      expect(e1Data(await readSpecSnapshot({ project, version: snapshot.version }), `read committed archive ${id}`).revision)
+        .toBe(snapshot.revision);
+      return codeResult;
+    };
+
+    const historicalCode = direct
+      ? await importArchive(source(historical, false), "2026-11-06T00:00:00Z", null, null) : null;
+    const parentCode = await importArchive(parentSnapshot, "2026-11-07T00:00:00Z", direct ? historical.id : null, historicalCode);
     expect(e1Data(await openVersion({ project, version: version.id }), "open an ordinary indexed child"))
-      .toMatchObject({ phase: "empty", basedOn: parent.id });
-    await run({ ...fixture, parent, version });
+      .toMatchObject({ phase: "empty", basedOn: parent.id, binding: { codeBase: parentCode } });
+    await run({ ...fixture, parent, version, historical: direct ? historical : parent });
   } finally {
     for (const { key, original } of previous) {
       if (original === undefined) delete process.env[key];
@@ -2239,6 +2398,127 @@ async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: ()
 }
 
 describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、重载与维护", () => {
+  it("keeps direct TEST ownership and actual edges across the baseline, confirmed delta and original graph", { timeout: 60_000 }, async () => {
+    await withE1InheritedIndex(async ({ project, parent, version, historical }) => {
+      const baseline = { kind: "baseline" } as const;
+      const prd = "[PRD]-widget";
+      const top = "[FSD]-widget";
+      const engine = "[FSD]-widget-engine";
+      const engineFile = "fsd/[FSD]-widget-engine.md";
+      const moduleTest = `${engine}:TEST`;
+      const prdFile = "prd/[PRD]-widget.md";
+      const oldTdd = "[TDD]-widget_tests";
+      const oldTddFile = "tdd/[TDD]-widget_tests.md";
+      const layout = e1Layout(version);
+      const workspace = path.dirname(project.docsRoot);
+      const archiveGraph = e1Data(await readStoredGraph({ project, version: historical.id }), "read the original /1 export").graph;
+      expect(archiveGraph.specs.find(({ chunk_id }) => chunk_id === oldTdd)).toMatchObject({
+        uri: `spec:tdd:${historical.id}:${oldTdd}`, file: oldTddFile,
+        metadata: { role: "root", containingChunk: null,
+          artifact_binding: { tdd: oldTddFile, owner: oldTdd, target: "tests/widget.test.ts" } },
+      });
+      expect(archiveGraph.specs.filter(({ file }) => file === "fsd/[FSD]-widget.md")
+        .map(({ chunk_id, metadata }) => [chunk_id, metadata.role, metadata.containingChunk])).toEqual([
+        [top, "root", null], [`${top}:TEST`, "test", top], [`${top}:engine`, "responsibility", top],
+      ]);
+      expect(archiveGraph.edges).toContainEqual(expect.objectContaining({
+        src: `spec:fsd:${historical.id}:${top}:TEST`, dst: `spec:tdd:${historical.id}:${oldTdd}`, rel: "details",
+      }));
+      expect(archiveGraph.specs.find(({ chunk_id }) => chunk_id === `${oldTdd}:TEST`)).toMatchObject({
+        file: oldTddFile, metadata: { role: "test", containingChunk: oldTdd,
+          test_coverage: { testTdds: [oldTddFile],
+            requiredRuns: [{ id: "quality_widget_tests", testTdd: oldTddFile, scenario: null }] } },
+      });
+
+      for (const file of [layout.indexPath, layout.graphPath, `${layout.documentsRoot}/${engineFile}`]) {
+        expect(fs.existsSync(e1ProjectFile(project, file)), file).toBe(false);
+      }
+      const selected = e1Data(await readMutationSnapshot({ project, version, scope: { ids: [prd], files: [] } }),
+        "read the inherited PRD before applying a change");
+      const row = selected.index.chunks.find(({ id }) => id === prd)!;
+      const document = selected.documents[0]!;
+      const original = Buffer.from(document.content, "utf8").subarray(row.range.startByte, row.range.endByte).toString("utf8");
+      const title = "Widget product with a clarified title";
+      const content = original.replace("Widget product", title);
+      const request = "明确产品标题，保留已受理的模块责任和覆盖。";
+      const discussion = e1Data(await reviewLayer({ project, layer: "prd", request, scope: { kind: "prd", file: prdFile } }),
+        "discuss the inherited /2 PRD");
+      const applied = e1Data(await applyLayerDecision({ project, layer: "prd", request, contextToken: discussion.contextToken,
+        changes: { decisions: [{ id: prd, action: "modify", reason: request,
+          before: { file: prdFile, documentSha256: document.sha256, range: row.range }, content }],
+          graph: e1EmptyGraphDelta() } }), "apply the /2 index delta");
+      expect(applied.changed).toEqual([prd]);
+      expect(e1Data(await confirmLayer({ project, layer: "prd" }), "confirm the /2 PRD delta")).toMatchObject({
+        version: version.id, phase: "prd-confirm", confirmedChunks: [prd],
+      });
+      expect(fs.existsSync(e1ProjectFile(project, layout.indexPath))).toBe(true);
+      expect(fs.existsSync(e1ProjectFile(project, layout.graphPath))).toBe(false);
+      expect(fs.existsSync(e1ProjectFile(project, `${layout.documentsRoot}/${engineFile}`))).toBe(false);
+
+      const before = e1TreeDigests(workspace);
+      const parentGraph = e1Data(await readStoredGraph({ project, version: parent.id }), "read the actual /2 parent").graph;
+      const reads = await e1ObserveIndexedRead(project, async () => ({
+        baseline: e1Data(await readStoredGraph({ project }), "read /2 baseline graph").graph,
+        working: e1Data(await readStoredGraph({ project, version: version.id }), "read confirmed /2 graph").graph,
+        index: e1Data(await readEffectiveIndex({ project, version }), "read the confirmed /2 index"),
+        test: e1Data(await querySpecRelations({ project, version: version.id, target: moduleTest }),
+          "query the TEST node independently of its coverage"),
+      }));
+      expect(reads.markdown).toEqual([]);
+      expect(reads.value.index.index.chunks.find(({ id }) => id === prd)).toMatchObject({
+        title, file: prdFile, range: { sha256: e1Sha256(content) },
+      });
+      expect(reads.value.test).toMatchObject({ found: true, edges: [] });
+      for (const [label, graph, expectedTitle] of [
+        ["baseline", reads.value.baseline, "Widget product"],
+        [version.id, reads.value.working, title],
+        [parent.id, parentGraph, "Widget product"],
+      ] as const) {
+        const uri = (id: string) => `spec:${id.slice(1, 4).toLowerCase()}:${label}:${id}`;
+        const nodes = graph.specs.filter(({ file }) => file === engineFile);
+        expect(nodes.map(({ chunk_id, metadata, version: sourceVersion, uri: nodeUri }) =>
+          [chunk_id, metadata.role, metadata.containingChunk, sourceVersion, nodeUri])).toEqual([
+          [engine, "root", null, label, uri(engine)],
+          [moduleTest, "test", engine, label, uri(moduleTest)],
+          [`${engine}:execute`, "responsibility", engine, label, uri(`${engine}:execute`)],
+          [`${engine}:report`, "responsibility", engine, label, uri(`${engine}:report`)],
+        ]);
+        expect(graph.specs.find(({ chunk_id }) => chunk_id === prd)?.title).toBe(expectedTitle);
+        expect(graph.specs.some(({ file }) => file === oldTddFile)).toBe(false);
+        const bindings = graph.specs.filter(({ metadata }) => metadata.artifact_binding !== undefined)
+          .map(({ chunk_id, metadata }) => ({ id: chunk_id, binding: metadata.artifact_binding }));
+        expect(bindings).toHaveLength(DIRECT_GRAPH_BINDINGS.length);
+        expect(bindings).toEqual(expect.arrayContaining(
+          DIRECT_GRAPH_BINDINGS.map((binding) => ({ id: binding.owner, binding })),
+        ));
+        expect(nodes.find(({ chunk_id }) => chunk_id === moduleTest)?.metadata.test_coverage).toMatchObject({
+          test: moduleTest, kind: "module", subjects: [`${engine}:execute`, `${engine}:report`], testTdds: [],
+          childTests: [], unitTargets: ["[TDD]-report:TEST", "[TDD]-widget:TEST"],
+          requiredRuns: [{ id: "module_engine", scenario: null }],
+        });
+        expect(nodes.find(({ chunk_id }) => chunk_id === DIRECT_EXECUTE)?.metadata.interface_exports).toEqual([{
+          boundary: DIRECT_EXECUTE, definition: DIRECT_EXECUTE, implementation: "[TDD]-widget",
+          symbol: DIRECT_EXECUTE_SYMBOL, contractSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+        }]);
+        expect(nodes.find(({ chunk_id }) => chunk_id === DIRECT_REPORT)?.metadata.dependency_uses).toEqual([DIRECT_EXECUTE_USE]);
+        expect(graph.edges).toHaveLength(DIRECT_GRAPH_EDGES.length);
+        expect(graph.edges.map(({ src, dst, rel }) => ({ src, dst, rel }))).toEqual(expect.arrayContaining(
+          DIRECT_GRAPH_EDGES.map(({ src, dst, rel }) => ({ src: uri(src), dst: uri(dst), rel })),
+        ));
+      }
+      const fileReads = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version: baseline,
+        scope: { ids: [moduleTest], files: [engineFile] } }));
+      expect(fileReads.markdown).toEqual([`project-docs/docs/${engineFile}`]);
+      const view = e1Data(fileReads.value, "read the complete selected module specification");
+      expect(view.documents.map(({ file }) => file)).toEqual([engineFile]);
+      expect(view.documents[0]?.chunks.map(({ id }) => id)).toEqual([engine, `${engine}:execute`, `${engine}:report`, moduleTest]);
+      expect(view.documents[0]?.content).toBe(fs.readFileSync(e1ProjectFile(project, `project-docs/docs/${engineFile}`), "utf8"));
+      expect(e1Data(await readStoredGraph({ project, version: historical.id }), "reread the original /1 export").graph)
+        .toEqual(archiveGraph);
+      expect(e1TreeDigests(workspace)).toEqual(before);
+    }, "ait-specgraph/2");
+  });
+
   it("reads inherited index rows and graph edges, then the exact accepted delta and its original parent", { timeout: 60_000 }, async () => {
     await withE1InheritedIndex(async ({ base, project, parent, version }) => {
       const id = "[PRD]-widget";

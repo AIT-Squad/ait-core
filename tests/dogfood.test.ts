@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse as parseYaml } from "yaml";
 import type { CoreResult } from "../src/api/types.js";
 import { initProject as initializeLegacyFixture } from "../src/init/init-manager.js";
+import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, "..");
@@ -30,22 +31,32 @@ beforeEach(() => { assertDogfoodFixtureActive(); });
 const isolatedKeys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "npm_config_cache"];
 const originalEnvironment = new Map(isolatedKeys.map((key) => [key, process.env[key]]));
 let privateHome: string | undefined;
-function isolateEnvironment(): void {
+function configureFixtureEnvironment(env: NodeJS.ProcessEnv): string {
 	assertDogfoodFixtureActive();
-	if (privateHome !== undefined) return;
-	privateHome = fs.mkdtempSync(path.join(os.tmpdir(), "ait-dgh-")); tmpDirs.push(privateHome);
-	fs.writeFileSync(path.join(privateHome, "gitconfig"), "[user]\n\tname = Dogfood Test\n\temail = dogfood@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n", "utf8");
-	for (const key of isolatedKeys) delete process.env[key];
-	Object.assign(process.env, { HOME: privateHome, USERPROFILE: privateHome, XDG_CONFIG_HOME: path.join(privateHome, "xdg"),
-		GIT_CONFIG_GLOBAL: path.join(privateHome, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(privateHome, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
-		GIT_AUTHOR_NAME: "Dogfood Test", GIT_AUTHOR_EMAIL: "dogfood@example.invalid", GIT_COMMITTER_NAME: "Dogfood Test", GIT_COMMITTER_EMAIL: "dogfood@example.invalid", npm_config_cache: path.join(privateHome, "npm-cache") });
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "ait-dgh-"));
+	tmpDirs.push(home);
+	const gitConfig = path.join(home, "gitconfig");
+	fs.writeFileSync(gitConfig, "[user]\n\tname = Dogfood Test\n\temail = dogfood@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n", "utf8");
+	const isolatedNames = new Set(process.platform === "win32" ? isolatedKeys.map(key => key.toUpperCase()) : isolatedKeys);
+	for (const key of Object.keys(env)) {
+		if (isolatedNames.has(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key];
+	}
+	Object.assign(env, { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
+		GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_SYSTEM: gitConfig, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
+		GIT_AUTHOR_NAME: "Dogfood Test", GIT_AUTHOR_EMAIL: "dogfood@example.invalid", GIT_COMMITTER_NAME: "Dogfood Test", GIT_COMMITTER_EMAIL: "dogfood@example.invalid", npm_config_cache: path.join(home, "npm-cache") });
+	return home;
 }
 
-function mkTmp(): string {
-	isolateEnvironment();
+function makeFixtureDirectory(): string {
+	assertDogfoodFixtureActive();
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-dogfood-含空格 测试-"));
 	tmpDirs.push(dir);
 	return dir;
+}
+
+function mkTmp(): string {
+	privateHome ??= configureFixtureEnvironment(process.env);
+	return makeFixtureDirectory();
 }
 
 afterEach((context) => {
@@ -110,17 +121,17 @@ function runNode(
 	});
 }
 
-async function runNpm(args: string[], cwd: string): Promise<BinRun> {
+async function runNpm(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<BinRun> {
 	// Windows 不直接 spawn npm.cmd：由 Node 执行同一 npm CLI，参数始终走 argv。
-	const cli = process.env.npm_execpath ??
+	const cli = env.npm_execpath ??
 		path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 	if (fs.existsSync(cli) && /\.[cm]?js$/i.test(cli)) {
-		return runNode(process.execPath, [cli, ...args], cwd, LONG_TIMEOUT);
+		return runNode(process.execPath, [cli, ...args], cwd, LONG_TIMEOUT, { env });
 	}
 	if (process.platform === "win32") {
 		throw new Error("无法定位 npm.cmd 对应的 npm-cli.js；请通过 npm test 运行安装验收。");
 	}
-	return runNode("npm", args, cwd, LONG_TIMEOUT);
+	return runNode("npm", args, cwd, LONG_TIMEOUT, { env });
 }
 
 interface PackageManifest {
@@ -140,6 +151,7 @@ interface PackResult {
 }
 
 interface Installation {
+	env: NodeJS.ProcessEnv;
 	consumer: string;
 	packageRoot: string;
 	bin: string;
@@ -176,12 +188,12 @@ function assertBuild(project = PROJECT_ROOT): void {
 	}
 }
 
-async function packPackage(source: string, destination: string, builtCopy = false): Promise<PackResult> {
+async function packPackage(source: string, destination: string, builtCopy = false, env = process.env): Promise<PackResult> {
 	// pretest 已构建全仓；测试中的 prepack 不能重写其它测试正在加载的共享 worker。
 	// 升级 staging 仅复用此前通过校验的 tarball 分发文件，不含源码/tsconfig。
 	if (!builtCopy) assertBuild(source);
 	const args = ["pack", "--json", "--ignore-scripts", "--pack-destination", destination];
-	const result = await runNpm(args, source);
+	const result = await runNpm(args, source, env);
 	expect(result.status, `npm pack 失败：${result.stderr}\n${result.stdout}`).toBe(0);
 	const packs = JSON.parse(result.stdout) as PackResult[];
 	expect(packs).toHaveLength(1);
@@ -199,9 +211,9 @@ async function packPackage(source: string, destination: string, builtCopy = fals
 	return pack;
 }
 
-async function installTarball(consumer: string, tarball: string, pack: PackResult): Promise<Installation> {
+async function installTarball(consumer: string, tarball: string, pack: PackResult, env = process.env): Promise<Installation> {
 	expect(path.isAbsolute(tarball)).toBe(true);
-	const result = await runNpm(["install", tarball, "--no-audit", "--no-fund"], consumer);
+	const result = await runNpm(["install", tarball, "--no-audit", "--no-fund"], consumer, env);
 	expect(result.status,
 		`真实 tarball 安装失败（含依赖下载等环境失败，不可 skip 或改用 link）：${result.stderr}\n${result.stdout}`,
 	).toBe(0);
@@ -221,20 +233,21 @@ async function installTarball(consumer: string, tarball: string, pack: PackResul
 	}
 	const readme = fs.readFileSync(path.join(packageRoot, "README.md"), "utf8");
 	for (const document of ["docs/node-api.md", "docs/cli.md"]) expect(readme).toContain(document);
-	return { consumer, packageRoot, manifest, pack, tarball, bin: path.resolve(packageRoot, manifest.bin.ait) };
+	return { env, consumer, packageRoot, manifest, pack, tarball, bin: path.resolve(packageRoot, manifest.bin.ait) };
 }
 
-async function makeInstallation(): Promise<Installation> {
-	const tarballDir = mkTmp();
-	const pack = await packPackage(PROJECT_ROOT, tarballDir);
-	const consumer = mkTmp();
+async function makeInstallation(env?: NodeJS.ProcessEnv): Promise<Installation> {
+	const temporaryDirectory = env === undefined ? mkTmp : makeFixtureDirectory;
+	const tarballDir = temporaryDirectory();
+	const pack = await packPackage(PROJECT_ROOT, tarballDir, false, env);
+	const consumer = temporaryDirectory();
 	fs.writeFileSync(path.join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
-	return installTarball(consumer, path.join(tarballDir, pack.filename), pack);
+	return installTarball(consumer, path.join(tarballDir, pack.filename), pack, env);
 }
 
 function runBin(installation: Installation, cwd: string, argv: string[]): Promise<BinRun> {
 	expect(installation.bin.startsWith(installation.packageRoot + path.sep)).toBe(true);
-	return runNode(process.execPath, [installation.bin, ...argv], cwd);
+	return runNode(process.execPath, [installation.bin, ...argv], cwd, 60_000, { env: installation.env });
 }
 
 async function legacyProject(installation: Installation, project: string): Promise<void> {
@@ -251,11 +264,11 @@ function runWrapper(installation: Installation, cwd: string, argv: string[]): Pr
 	const content = fs.readFileSync(wrapper, "utf8");
 	expect(content).toContain(installation.bin);
 	expect(content).toContain(process.execPath);
-	if (process.platform !== "win32") return runNode(wrapper, argv, cwd);
+	if (process.platform !== "win32") return runNode(wrapper, argv, cwd, 60_000, { env: installation.env });
 
 	// cmd 的命令文本只含固定环境变量名；正文/路径不插入 shell 字符串。
 	// 延迟展开避免调用 shell 提前解释参数，wrapper 自身仍负责原样转发。
-	const env = { ...process.env };
+	const env = { ...installation.env };
 	const parameters = [wrapper, ...argv].map((arg, index) => {
 		expect(arg, "Windows wrapper fixture 参数不得含双引号或 NUL；正文可用 --content-file")
 			.not.toMatch(/["\0]/);
@@ -263,7 +276,7 @@ function runWrapper(installation: Installation, cwd: string, argv: string[]): Pr
 		env[name] = arg.replace(/(\\+)$/, "$1$1");
 		return `"!${name}!"`;
 	});
-	return runNode(process.env.ComSpec ?? "cmd.exe", [
+	return runNode(installation.env.ComSpec ?? "cmd.exe", [
 		"/d", "/s", "/v:on", "/c", `"${parameters.join(" ")}"`,
 	], cwd, 60_000, { env, windowsVerbatimArguments: true });
 }
@@ -1394,7 +1407,7 @@ const host={
 };
 `;
 
-const INSTALLED_FLOW_CONTROLLER = String.raw`
+const INSTALLED_FLOW_RUNTIME = String.raw`
 import {spawnSync} from 'node:child_process';
 const configuration=JSON.parse(process.argv[2]),mode=configuration.mode;
 round=configuration.round;
@@ -1408,11 +1421,12 @@ const save=value=>{const file=path.join(configuration.control,'carrier-'+(++carr
 async function call(method,input){
   if(mode==='node'){const [group,name]=method.split('.');return nodeClient[group][name](input);}
   let argv=[];const optional=(flag,value)=>{if(value!==undefined)argv.push(flag,String(value));};
-  if(method==='project.init')argv=['init','--name','product'];
+  if(method==='project.init'){argv=['init'];if(input?.refreshWrapper)argv.push('--refresh-wrapper');else argv.push('--name','product');}
   else if(method==='project.documentVersion')argv=['--version'];
   else if(method==='project.setRepositories')argv=['repos','set','--host-url',input.hostUrl,'--docs-url',input.docsUrl,'--host-branch',input.hostBranch,'--docs-branch',input.docsBranch];
   else if(method==='project.clone')argv=['clone',input.docsUrl,'--branch',input.branch,'--docs-branch',input.docsBranch];
-  else if(method==='version.create')argv=['version','create',input.version];
+  else if(method==='version.create'){argv=['version','create',input.version];if(input.migration)argv.push('--migration-file',save(input.migration));}
+  else if(method==='version.status')argv=['version','status',input.version];
   else if(method==='version.inspect')argv=['version','status',input.version,'--inspect'];
   else if(method==='version.confirm'||method==='version.merge')argv=['version',method.split('.')[1],input.version];
   else if(method==='version.revert'){argv=['version','revert',input.version];if(input.preview)argv.push('--preview');if(input.confirm)argv.push('--confirm');optional('--expected-fingerprint',input.expectedFingerprint);if(input.rollback)argv.push('--rollback-file',save(input.rollback));}
@@ -1420,8 +1434,9 @@ async function call(method,input){
   else if(method==='graph.export'){argv=['specgraph','export'];optional('--version',input.version);if(input.includePendingOrigins===true)argv.push('--include-pending-origins');}
   else if(method==='fsd.decompose'){argv=['fsd','decompose',input.parentSplit,input.childRootId,'--evolution-file',save(input.evolution)];optional('--file',input.file);optional('--context-token',input.contextToken);}
   else if(/^(prd|fsd|tdd)\.create$/.test(method)){argv=[method.split('.')[0],'create',input.id,'--evolution-file',save(input.evolution)];optional('--parent',input.parent);optional('--file',input.file);optional('--context-token',input.contextToken);}
+  else if(method==='fsd.revert')argv=['fsd','revert'];
   else if(/^(prd|fsd|tdd)\.confirm$/.test(method)){argv=[method.split('.')[0],'confirm'];if(input?.reviewContext)argv.push('--review-context');if(input?.review)argv.push('--review-file',save(input.review));}
-  else if(method==='delivery.prepare'){argv=['codegen','prepare',input.tddRootId,'--version',input.version];optional('--artifact-action',input.artifactAction);optional('--content-mode',input.contentMode);}
+  else if(method==='delivery.prepare'){argv=['codegen','prepare',input.ownerChunkId??input.tddRootId,'--version',input.version];optional('--artifact-action',input.artifactAction);optional('--content-mode',input.contentMode);}
   else if(method==='generation.registerReceipt'){argv=['codegen','receipt','--generation-token',input.generationToken];optional('--artifact-action',input.artifactAction);}
   else if(method==='generation.verifyReceipts')argv=['codegen','verify','--version',input.version];
   else if(method==='acceptance.set')argv=['acceptance','set',input.command,'--plan-file',save(input.plan)];
@@ -1698,6 +1713,42 @@ function assertEvidence(required,evidence,seen,retained,failedId){
   return entries;
 }
 const packageVersion=policy=>policy.capabilities.package_version;
+
+async function bindFixtureRepositories(){
+  const {hostUrl,docsUrl,hostBranch,docsBranch}=configuration.repositories;
+  const {repositories}=await run('project.setRepositories',configuration.repositories);
+  assert.deepEqual(repositories.host,{url:hostUrl,branch:hostBranch});
+  assert.deepEqual(repositories.docs,{url:docsUrl,branch:docsBranch,path:'project-docs'});
+  const docs=path.resolve('project-docs');
+  fixtureGit(docs,['add','--','.meta/repositories.yaml']);
+  fixtureGit(docs,['commit','-m','Bind isolated local clone repositories']);
+}
+
+function fixtureGit(cwd,args){
+  const result=spawnSync('git',['--no-optional-locks',...args],{cwd,env:process.env,encoding:'utf8',windowsHide:true});
+  assert.ifError(result.error);assert.equal(result.status,0,result.stderr);
+  return result.stdout.trim();
+}
+
+async function seedGraphOne(){
+  // Only the empty historical envelope comes from the fixture codec. All /1
+  // design, artifacts, receipts, TEST evidence and tags come from the installed tool.
+  const docs=path.resolve('project-docs'), file='.meta/specgraph.yaml';
+  assert.ok(path.basename(process.cwd()).startsWith('ait-dogfood-'));
+  const actual=JSON.parse(fs.readFileSync(path.join(docs,file),'utf8'));
+  assert.deepEqual(actual,{schema:'ait-specgraph/2',nodes:[],edges:[],artifacts:[],testCoverage:[],interfaceExports:[],dependencyUses:[]});
+  const initialized=await readGraph('baseline','initialized-direct-graph');
+  assert.deepEqual([initialized.specs,initialized.edges],[[],[]]);
+  const bytes=Buffer.from(configuration.historicalGraph,'base64');
+  assert.deepEqual(JSON.parse(bytes.toString('utf8')),{...actual,schema:'ait-specgraph/1'});
+  fs.writeFileSync(path.join(docs,file),bytes);
+  assert.deepEqual(fs.readFileSync(path.join(docs,file)),bytes);
+  fixtureGit(docs,['add','--',file]);
+  fixtureGit(docs,['commit','-m','Empty historical Node graph fixture']);
+}
+`;
+
+const INSTALLED_FLOW_CONTROLLER = String.raw`
 if(configuration.revert){
   const parent=await readGraph(configuration.version,'before-revert');assertPath(parent,provider);
   const unchanged=projectFiles();
@@ -1721,22 +1772,17 @@ if(configuration.revert){
     assert.equal(path.relative(path.resolve('project-docs'),cloned.docs.path),'');
     assert.deepEqual({host:cloned.host.commit,docs:cloned.docs.commit},configuration.expectedHeads);
     assert.ok(fs.statSync(cloned.wrapper).isFile());
-  }else good(await call('project.init',{}));
-  if(configuration.repositories){
-    const repo=await run('project.setRepositories',configuration.repositories);
-    assert.equal(repo.repositories.host.url,configuration.repositories.hostUrl);
-    assert.equal(repo.repositories.docs.url,configuration.repositories.docsUrl);
-    const cwd=path.resolve('project-docs');
-    for(const args of [['add','--','.meta/repositories.yaml'],['commit','-m','bind isolated local clone repositories']]){
-      const result=spawnSync('git',args,{cwd,env:process.env,encoding:'utf8',windowsHide:true});
-      assert.ifError(result.error);assert.equal(result.status,0,result.stderr);
-    }
+  }else {
+    await run('project.init',{});
+    if(configuration.basedOn===null)await seedGraphOne();
   }
+  if(configuration.repositories)await bindFixtureRepositories();
   const policy=await run('governance.getPolicy');assert.equal(policy.capabilities.spec_evolution,1);
   assert.equal(packageVersion(policy),configuration.packageVersion);
   const base=configuration.basedOn;
   const parent=base===null?null:await readGraph(base,'parent-before-open');
   const opened=await run('version.create',{version});assert.equal(opened.based_on,base);
+  assert.equal(opened.graph_schema,'ait-specgraph/1');
   if(parent!==null){
     const files=recordStorage(version,'opening');
     assert.ok(files.some(([name])=>name==='.meta/versions/'+version+'.yaml'));
@@ -1913,22 +1959,539 @@ if(configuration.revert){
 }
 `;
 
+const INSTALLED_ROLE_FLOW = String.raw`
+const rolePrd='[PRD]-roles', roleFsd='[FSD]-roles', roleTdd='[TDD]-roles_greet';
+const roleRequirement=rolePrd+':greet', roleResponsibility=roleFsd+':greet';
+const roleModule=roleFsd+':TEST', roleUnit=roleTdd+':TEST', oldTest='[TDD]-roles_tests';
+const roleImplementation='src/roles_greet.mjs', roleModuleFile='tests/roles_module.test.mjs', roleUnitFile='tests/roles_unit.test.mjs';
+const roleProtocol='spec-evolution/1', migrationProtocol='spec-migration/1';
+const legacySchema='ait-specgraph/1', directSchema='ait-specgraph/2';
+const scenario=configuration.roleScenario, version=configuration.version;
+const legacy=scenario==='historical', conversion=scenario==='conversion';
+const request='承接真实问候约束及其模块与单测。';
+const prdRootBody=spec(rolePrd,'问候规划','角色验证项目的完整需求。');
+const prdReqBody=(name,result)=>spec(roleRequirement,'问候约定',
+  '**用户故事:** 作为访客，我希望收到包含原名的问候，以便确认服务可用。\n\n#### 验收标准\n1. WHEN 输入 '+name+' THEN 系统 SHALL 返回 '+result+'。');
+const fsdRootMarker='Roles fixture module narrative.';
+const fsdRootBody=spec(roleFsd,'问候模块',fsdRootMarker,true);
+const fsdRoleBody=spec(roleResponsibility,'生成问候','组合固定前缀与顾客姓名。',true)+
+  'export function greet(name: string): string;\n输入必填字符串。类型错误返回 USAGE_ERROR，成功返回带名称的问候。\n';
+const fsdTestBody=spec(roleModule,'TEST 模块验收',
+  '#### 验收标准\n1. WHEN 模块处理雪 THEN 模块验收 SHALL 断言 Hello, 雪!。\n2. WHEN 输入数字 THEN SHALL 断言 USAGE_ERROR，随后输入 Ada 仍成功。\n3. WHEN 输入空字符串 THEN SHALL 断言 Hello, !。',true);
+const tddRootMarker='Roles fixture implementation narrative.';
+const tddRootBody=spec(roleTdd,'问候实现',tddRootMarker+' 导出 greet，保留原名和固定前缀，非字符串抛出 USAGE_ERROR。');
+const tddTestBody=spec(roleUnit,'TEST 文件单测','#### 验收标准\n1. WHEN greet 接收 Ada THEN 文件单测 SHALL 断言 Hello, Ada!。\n2. WHEN greet 接收数字 THEN SHALL 断言 USAGE_ERROR。');
+const legacyTddBody=spec(oldTest,'旧测试文件','保留模块、制品单测和测试文件自己的运行边界。');
+const legacyTestBody=spec(oldTest+':TEST','TEST 旧测试文件','#### 验收标准\n1. WHEN 选择旧测试文件的质量场景 THEN SHALL 实际断言空名称结果、非字符串拒绝及其后的成功调用。\n2. WHEN 模块或单测选择同一文件 THEN SHALL 分开验证 Unicode 问候与 Ada 问候。');
+const roleOwners=[
+  {id:roleTdd,kind:'tdd-root',file:fileOf(roleTdd),target:roleImplementation},
+  ...(legacy?[{id:oldTest,kind:'tdd-root',file:fileOf(oldTest),target:roleModuleFile}]:[
+    {id:roleModule,kind:'fsd-test',file:fileOf(roleFsd),target:roleModuleFile},
+    {id:roleUnit,kind:'tdd-test',file:fileOf(roleTdd),target:roleUnitFile},
+  ]),
+];
+const historicalRelation={src:roleRequirement,dst:roleResponsibility,rel:'derives'};
+const historicalTestLink={src:roleModule,dst:oldTest,rel:'details'};
+const roleEdges=[{src:rolePrd,dst:roleFsd,rel:'derives'},{src:roleResponsibility,dst:roleTdd,rel:'details'},
+  ...(legacy?[historicalRelation,historicalTestLink]:[])];
+const roleRunIds=['role_module','role_quality','role_unit'];
+const migrationSources={
+  prd:[rolePrd,roleRequirement],
+  fsd:[roleFsd,roleResponsibility,roleModule],
+  tdd:[roleTdd,roleUnit,oldTest,oldTest+':TEST'],
+};
+
+function roleChunks(delta,fileRoot,layer,entries){
+  const file=fileOf(fileRoot);
+  return entries.map(([id,body,role],index)=>{
+    delta.nodes.set.push(node(id,file,layer,role==='root'?null:fileRoot,role));
+    return {id,action:'add',reason:'建立本场景的完整契约',content:body,placement:{file,after_chunk:index===0?null:entries[index-1][0]}};
+  });
+}
+function ownedFile(id,target){return legacy?{tdd_root:id,target_file:target}:{owner_chunk:id,target_file:target};}
+function roleBinding(test,kind,subject,unitTargets,runs,useOldTest=legacy){
+  return {test_chunk:test,kind,subjects:[subject],child_tests:[],unit_targets:unitTargets,test_tdd_roots:useOldTest?[oldTest]:[],
+    runs:runs.map(id=>({id,scenario_chunk:useOldTest&&kind==='module'?oldTest+':TEST':null,...(useOldTest?{test_tdd_root:oldTest}:{})}))};
+}
+function moduleBindingForRoles(units){
+  return roleBinding(roleModule,'module',roleResponsibility,units,legacy?['role_module']:['role_module','role_quality']);
+}
+async function roleAnalyze(method,intent,params={}){
+  const before=projectFiles();
+  const value=await run(method,{...intent,evolution:{protocol:roleProtocol,kind:'analyze',...params}});
+  assert.equal(value.mode,'discussion-context');
+  assert.equal(value.version,version);
+  assert.equal(typeof value.context_token,'string');
+  assert.deepEqual(projectFiles(),before,'Role discussions have no project writes');
+  return value;
+}
+function roleApply(method,intent,discussion,proposal,params={}){
+  return call(method,{...intent,contextToken:discussion.context_token,
+    evolution:{protocol:roleProtocol,kind:'apply',...params,...proposal}});
+}
+function migrationChoices(discussion,layer,artifacts=[]){
+  const original=discussion.evolution.migration;
+  assert.equal(original.source_graph_schema,legacySchema);
+  assert.equal(original.target_graph_schema,directSchema);
+  assert.equal(original.baseline_fingerprint,migration.baselineFingerprint);
+  assert.deepEqual(original.required_dispositions.map(({id})=>id).sort(),[...migrationSources[layer]].sort(),layer);
+  const chunks=original.required_dispositions.map(({id,file,layer:sourceLayer,hash:before_hash})=>{
+    const source=original.sources.find(row=>row.id===id);
+    assert.ok(source,id);
+    assert.deepEqual([source.file,source.layer,sourceLayer,source.hash,hash(source.content)],[file,layer,layer,before_hash,before_hash],id);
+    return {source_id:id,before_hash,action:'replace',target_ids:id===oldTest||id===oldTest+':TEST'?[roleModule,roleUnit]:[id],
+      reason:'从原版本承接完整规格与原测试判据'};
+  });
+  return {protocol:migrationProtocol,chunks,artifacts,auxiliary_files:[]};
+}
+function oldArtifactDisposition(discussion,target,owner,expectedBytes){
+  const source=discussion.evolution.migration.artifacts.find(row=>row.path===target);
+  assert.ok(source,'Old artifact must be in the frozen source catalog');
+  assert.equal(source.sha256,hash(expectedBytes));
+  assert.equal(source.old_tdd_root,target===roleModuleFile?oldTest:roleTdd);
+  return {source_path:source.path,before_sha256:source.sha256,action:'regenerate',target_owner_chunk:owner,
+    reason:'以相同项目路径与批准的新图属主交付实际更新的文件'};
+}
+function assertRoleGraph(value,expectedVersion){
+  const facts=graphFactsDirect(value);
+  assert.deepEqual(facts.edges.map(canonicalFact).sort(),roleEdges.map(canonicalFact).sort());
+  for(const item of value.specs){
+    assert.equal(item.version,expectedVersion);
+    assert.equal(item.uri,'spec:'+item.type+':'+expectedVersion+':'+item.chunk_id);
+  }
+  assert.deepEqual(facts.owners,roleOwners.map(({id,target})=>canonicalFact([id,target])).sort());
+  for(const {id,kind,file,target} of roleOwners){
+    const info=facts.nodes.get(id);
+    assert.equal(info.file,file);
+    assert.equal(info.metadata.role,kind==='tdd-root'?'root':'test');
+    assert.equal(info.metadata.containingChunk,kind==='tdd-root'?null:kind==='fsd-test'?roleFsd:roleTdd);
+    assert.deepEqual(info.metadata.artifact_binding,legacy?{owner:id,target,tdd:file}:{owner:id,target});
+    if(kind!=='tdd-root')assert.ok(facts.edges.every(edge=>edge.src!==id&&edge.dst!==id),'TEST has no business endpoints');
+  }
+  if(!legacy){
+    assert.equal(facts.nodes.has(oldTest),false);
+    assert.deepEqual(facts.nodes.get(roleModule).metadata.test_coverage.unitTargets,[roleUnit]);
+    assert.deepEqual(facts.nodes.get(roleUnit).metadata.test_coverage.subjects,[roleTdd]);
+  }
+  return facts;
+}
+function graphFactsDirect(value){
+  const nodes=new Map(value.specs.map(item=>[item.chunk_id,item]));
+  const uris=new Map(value.specs.map(item=>[item.uri,item.chunk_id]));
+  assert.equal(nodes.size,value.specs.length);assert.equal(uris.size,value.specs.length);
+  return {nodes,edges:value.edges.map(({src,dst,rel})=>{
+    assert.ok(uris.has(src)&&uris.has(dst),'Graph edge must use the version URI of each endpoint');
+    return {src:uris.get(src),dst:uris.get(dst),rel};
+  }),owners:value.specs.flatMap(item=>{
+    const binding=item.metadata.artifact_binding;
+    return binding===undefined?[]:[canonicalFact([binding.owner,binding.target])];
+  }).sort()};
+}
+function roleProgram(target){
+  if(target===roleImplementation)return (legacy?'// Original Node implementation\n':'// Direct graph implementation\n')+
+    'export function greet(name) { if (typeof name !== "string") throw Object.assign(new TypeError("string required"), { code: "USAGE_ERROR" }); return "Hello, " + name + "!"; }\n';
+  const runs=legacy?roleRunIds:target===roleModuleFile?['role_module','role_quality']:['role_unit'];
+  const checks={
+    role_module:'assert.equal(greet("雪"), "Hello, 雪!");',
+    role_unit:'assert.equal(greet("Ada"), "Hello, Ada!");',
+    role_quality:'assert.equal(greet(""), "Hello, !");',
+  };
+  const lines=[
+    'import assert from "node:assert/strict";', 'import nodeTest from "node:test";', 'import fs from "node:fs";',
+    'import { createHash } from "node:crypto";', 'import { greet } from "../src/roles_greet.mjs";',
+    'const run = process.argv[2];', 'assert.ok('+JSON.stringify(runs)+'.includes(run), "Invalid declared run");',
+    'const digest = file => createHash("sha256").update(fs.readFileSync(new URL(file, import.meta.url))).digest("hex");',
+    'const log = state => fs.appendFileSync(process.env.AIT_DOGFOOD_RUN_LOG, JSON.stringify({run,state,pid:process.pid,test:digest(import.meta.url),implementation:digest("../src/roles_greet.mjs")}) + "\\n");',
+    'nodeTest(run, () => {', '  log("started");',
+    ...runs.map(id=>'  if (run === '+JSON.stringify(id)+') '+checks[id]),
+    '  assert.throws(() => greet(42), { code: "USAGE_ERROR" });',
+    '  assert.equal(greet("Ada"), "Hello, Ada!");', '  log("passed");', '});',
+  ];
+  return lines.join('\n')+'\n';
+}
+async function generateRole(owner,originalBytes){
+  const {id,kind,file,target}=owner;
+  const delivery=await run('delivery.prepare',{version,...(legacy?{tddRootId:id}:{ownerChunkId:id})});
+  let bytes;
+  if(mode==='cli'){
+    assert.equal(Object.hasOwn(delivery,'content'),false);
+    assert.equal(Object.hasOwn(delivery,'target_state'),false);
+    assert.ok(path.isAbsolute(delivery.bundle_path));
+    bundleDirectories.push(path.dirname(delivery.bundle_path));
+    bytes=fs.readFileSync(delivery.bundle_path);
+  }else{
+    assert.equal(Object.hasOwn(delivery,'bundle_path'),false);
+    bytes=Buffer.from(delivery.content,'utf8');
+  }
+  assert.equal(delivery.version,version);
+  assert.equal(delivery.target_file,target);
+  assert.ok(typeof delivery.generation_token==='string'&&delivery.generation_token.length>0);
+  assert.equal(delivery.bytes,bytes.length);assert.equal(delivery.sha256,hash(bytes));
+  const body=bytes.toString('utf8');
+  assert.ok(body.includes('<!-- @id:'+id+' -->'),'Complete selected design must be in the real bundle');
+  if(mode==='node')assert.equal(delivery.target_state,fs.existsSync(target)?'loaded':'absent');
+  if(originalBytes!==undefined){
+    const marker='\n### Exact current target content\n\n';
+    const offset=body.lastIndexOf(marker);
+    assert.ok(offset>=0,'Expected complete original target bytes in the installed delivery');
+    assert.deepEqual(Buffer.from(body.slice(offset+marker.length),'utf8'),originalBytes);
+  }
+  const assertOwner=value=>{
+    if(legacy||kind==='tdd-root')assert.equal(value.tdd_root,id);
+    else assert.equal(Object.hasOwn(value,'tdd_root'),false);
+    if(!legacy)assert.deepEqual([value.owner_chunk_id,value.owner_file,value.owner_kind],[id,file,kind]);
+  };
+  assertOwner(delivery);
+  if(!legacy){
+    assert.equal(body.split(fsdRootMarker).length-1,kind==='fsd-test'?1:0,'Module root body is present only as a tested root');
+    assert.equal(body.split(tddRootMarker).length-1,kind==='fsd-test'?0:1,'TDD root body is included once in its owned file and unit deliveries');
+    if(kind==='tdd-test')assert.ok(body.includes(roleProgram(roleImplementation).trim()),'Unit design has the actual immutable implementation input');
+  }
+  const before=projectFiles();
+  fs.mkdirSync(path.dirname(target),{recursive:true});
+  fs.writeFileSync(target,roleProgram(target));
+  before.set(target,fs.readFileSync(target));
+  assert.deepEqual(projectFiles(),before,'The generator modifies only the selected file');
+  const generationToken=JSON.parse(JSON.stringify(delivery.generation_token));
+  const receipt=await run('generation.registerReceipt',{generationToken});
+  assertOwner(receipt);
+  if(!legacy){
+    const registered=projectFiles();
+    assert.deepEqual(await run('generation.registerReceipt',{generationToken}),receipt);
+    assert.deepEqual(projectFiles(),registered,'The same receipt token does not append another record');
+  }
+  assert.deepEqual([receipt.version,receipt.target_file,receipt.bundle_sha256,receipt.artifact_sha256],
+    [version,target,delivery.sha256,hash(fs.readFileSync(target))]);
+  return {id,kind,file,target,artifactSha256:receipt.artifact_sha256,deliveryBytes:bytes.length};
+}
+async function confirmRoleRuns(){
+  const inspection=await run('version.inspect',{version});
+  const ids=inspection.acceptance.required_runs.map(run=>run.id).sort();
+  assert.deepEqual(ids,roleRunIds);
+  const runOwner=(id)=>id==='role_unit'?roleUnit:id==='role_quality'&&legacy?oldTest+':TEST':roleModule;
+  const runTarget=(id)=>id==='role_unit'&&!legacy?roleUnitFile:roleModuleFile;
+  const runs=ids.map(id=>({id,testChunkId:runOwner(id),command:'"'+process.execPath+'" "'+runTarget(id)+'" '+id}));
+  for(const row of inspection.acceptance.required_runs){
+    assert.equal(row.test_chunk,runOwner(row.id));
+    if(legacy)assert.equal(row.test_tdd_root,oldTest);
+    else assert.equal(Object.hasOwn(row,'test_tdd_root'),false);
+  }
+  await run('acceptance.set',{command:'node --test',plan:{protocol:roleProtocol,version,runs}});
+  fs.writeFileSync(runLog,'');
+  const confirmed=await run('version.confirm',{version});
+  assert.equal(confirmed.passed,true);
+  const {ran,passed,exitCode,layered}=confirmed.acceptance;
+  assert.deepEqual({ran,passed,exitCode}, {ran:true,passed:true,exitCode:0});
+  assert.equal(layered.complete,true);
+  const log=fs.readFileSync(runLog,'utf8');
+  const events=log.trim().split('\n').map(line=>JSON.parse(line));
+  assert.equal(events.length,ids.length*2);
+  for(const id of ids){
+    const evidence=layered.evidence.find(entry=>entry.run_id===id);
+    assert.equal(evidence.test_chunk,runOwner(id));
+    assert.deepEqual([evidence.status,evidence.exit_code,evidence.reason,evidence.log_ref],['passed',0,null,null]);
+    assert.ok(evidence.evidence_id&&Date.parse(evidence.started_at)<=Date.parse(evidence.finished_at));
+    const runEvents=events.filter(event=>event.run===id);
+    assert.deepEqual(runEvents.map(event=>event.state),['started','passed']);
+    assert.equal(runEvents[0].pid,runEvents[1].pid);
+    for(const event of runEvents)assert.deepEqual([event.test,event.implementation],[runTarget(id),roleImplementation].map(file=>hash(fs.readFileSync(file))));
+  }
+  assert.equal(new Set(events.map(entry=>entry.pid)).size,ids.length,'Each test scenario uses its own process');
+  const position=(id,state)=>events.findIndex(event=>event.run===id&&event.state===state);
+  for(const id of legacy?['role_module']:['role_module','role_quality']){
+    assert.ok(position('role_unit','passed')<position(id,'started'),id+' starts after its actual file unit prerequisite passes');
+  }
+  if(legacy)assert.ok(position('role_quality','passed')<position('role_module','started'));
+  const hostCommit=fixtureGit(process.cwd(),['rev-parse','HEAD']);
+  assert.equal(confirmed.code_result,hostCommit);
+  const merged=await run('version.merge',{version});
+  assert.deepEqual([merged.version,merged.git,merged.tag_created],[version,'committed',true]);
+  assert.equal(fs.readFileSync(runLog,'utf8'),log,'Merge runs no additional TEST process');
+  const history=await run('version.inspect',{version});
+  assert.equal(history.acceptance.complete,true);
+  const byRun=entries=>[...entries].sort((left,right)=>left.run_id.localeCompare(right.run_id));
+  assert.deepEqual(byRun(history.acceptance.evidence),byRun(layered.evidence));
+  assert.equal(history.bindings.code_result,hostCommit);
+  assert.equal(fixtureGit(process.cwd(),['rev-parse','HEAD']),hostCommit);
+  assert.equal(history.bindings.docs_ref,version);
+  // The merged metadata stores the tag as its document anchor.
+  assert.equal(history.bindings.docs_commit,null);
+  const docs=path.resolve('project-docs');
+  assert.equal(merged.commit,fixtureGit(docs,['rev-parse','refs/tags/'+version+'^{commit}']));
+  assert.equal(merged.commit,fixtureGit(docs,['rev-parse','HEAD']));
+  return {ran,passed,exitCode,runIds:ids,evidence:layered.evidence};
+}
+
+if(conversion){
+  const cloned=await run('project.clone',{docsUrl:configuration.clone.docsUrl,branch:'main',docsBranch:'main'});
+  assert.equal(cloned.resumed,false);
+  assert.equal(path.relative(process.cwd(),cloned.directory),'');
+  assert.equal(path.relative(path.resolve('project-docs'),cloned.docs.path),'');
+  assert.equal(cloned.docs.url,configuration.clone.docsUrl);
+  assert.ok(fs.statSync(cloned.wrapper).isFile());
+  assert.deepEqual({host:cloned.host.commit,docs:cloned.docs.commit},configuration.expectedHeads);
+}
+const sourceSnapshot=conversion?{graph:await readGraph(configuration.basedOn,'historical-parent'),module:fs.readFileSync(roleModuleFile),implementation:fs.readFileSync(roleImplementation),
+  acceptance:(await run('version.inspect',{version:configuration.basedOn})).acceptance}:null;
+if(scenario==='fresh'||legacy){
+  fs.writeFileSync('.gitignore','project-docs/\n');
+  fixtureGit(process.cwd(),['init','--initial-branch=main','--template=']);
+  fixtureGit(process.cwd(),['add','--','.gitignore']);
+  fixtureGit(process.cwd(),['commit','-m','Independent role fixture host']);
+  const init=await run('project.init',{});
+  assert.equal(init.specification_state,'empty');
+  const empty=await readGraph(undefined,'empty-baseline');
+  assert.deepEqual([empty.specs,empty.edges],[[],[]]);
+  if(legacy){
+    await seedGraphOne();
+    await bindFixtureRepositories();
+  }
+}
+if(conversion){
+  const old=await run('version.status',{version:configuration.basedOn});
+  assert.equal(old.phase,'merged');assert.equal(old.graph_schema,legacySchema);
+  const prior=graphFactsDirect(sourceSnapshot.graph);
+  for(const edge of [historicalRelation,historicalTestLink])assert.ok(prior.edges.some(row=>canonicalFact(row)===canonicalFact(edge)));
+  assert.equal(prior.nodes.get(oldTest).metadata.artifact_binding.target,roleModuleFile);
+  for(const id of [roleModule,roleUnit])assert.deepEqual(prior.nodes.get(id).metadata.test_coverage.testTdds,[fileOf(oldTest)]);
+  const parent=sourceSnapshot.graph;
+  await run('project.init',{refreshWrapper:true});
+  assert.deepEqual(graphMeaning(await readGraph(configuration.basedOn,'after-refresh')),graphMeaning(parent));
+  assert.deepEqual(fs.readFileSync(roleModuleFile),sourceSnapshot.module);
+}
+const candidatePolicy=await run('governance.getPolicy');
+assert.equal(packageVersion(candidatePolicy),configuration.packageVersion);
+assert.equal(candidatePolicy.capabilities.direct_test_artifacts,1);
+let migration;
+if(conversion){
+  const prior=candidatePolicy.migration;
+  assert.deepEqual([prior.source_profile,prior.source_graph_schema,prior.target_graph_schema,prior.eligible,prior.blockers],
+    [roleProtocol,legacySchema,directSchema,true,[]]);
+  assert.match(prior.baseline_fingerprint,/^[a-f0-9]{64}$/);
+  migration={protocol:migrationProtocol,baselineFingerprint:prior.baseline_fingerprint};
+}else if(scenario==='fresh'||scenario==='iteration')assert.equal(candidatePolicy.migration,undefined);
+const opened=await run('version.create',{version,...(migration===undefined?{}:{migration})});
+assert.deepEqual([opened.based_on,opened.graph_schema],[configuration.basedOn,legacy?legacySchema:directSchema]);
+if(conversion){
+  assert.deepEqual([opened.migration.source_graph_schema,opened.migration.target_graph_schema,opened.migration.baseline_fingerprint],
+    [legacySchema,directSchema,migration.baselineFingerprint]);
+  const current=await readGraph(version,'conversion-before-design');
+  assert.deepEqual([current.specs,current.edges],[[],[]]);
+  assert.deepEqual(fs.readFileSync(roleModuleFile),sourceSnapshot.module);
+  assert.deepEqual(fs.readFileSync(roleImplementation),sourceSnapshot.implementation);
+}
+const prdIntent={id:rolePrd}, fsdIntent={id:roleFsd,parent:rolePrd}, tddIntent={id:roleTdd,parent:roleResponsibility};
+const originalRequirement=prdReqBody('Ada','Hello, Ada!'), nextRequirement=prdReqBody('雪','Hello, 雪!');
+const prdParams={userRequest:scenario==='iteration'?'把现有问候验收样例改为雪，保留原需求身份。':request,
+  ...(conversion?{includeChunkIds:migrationSources.prd}:{})};
+const prdDiscussion=await roleAnalyze('prd.create',prdIntent,prdParams);
+assert.equal(prdDiscussion.evolution.original_request,prdParams.userRequest);
+const prdDelta=graph();
+let prdDecisions;
+if(scenario==='iteration'){
+  const inherited=await readGraph(version,'iteration-inherited');
+  assertRoleGraph(inherited,version);
+  const documents=prdDiscussion.evolution.sources.filter(source=>source.projection==='document'&&source.file===fileOf(rolePrd)&&source.view==='current');
+  assert.deepEqual(documents.map(({content})=>content),[prdRootBody+originalRequirement]);
+  prdDecisions=[{id:roleRequirement,action:'modify',reason:'在原验收条款中改用 Unicode 姓名',content:nextRequirement}];
+}else{
+  prdDecisions=roleChunks(prdDelta,rolePrd,'prd',[[rolePrd,prdRootBody,'root'],[roleRequirement,originalRequirement,'responsibility']]);
+}
+const prdProposal={decisions:prdDecisions,graph:prdDelta};
+if(conversion){
+  const before=prdDiscussion.evolution.migration.sources.find(source=>source.id===roleRequirement);
+  assert.equal(before.content,originalRequirement);
+  assert.equal(before.hash,hash(originalRequirement));
+  prdProposal.migration=migrationChoices(prdDiscussion,'prd');
+}
+const written=good(await roleApply('prd.create',prdIntent,prdDiscussion,prdProposal,prdParams));
+const applied=written.evolution.decisions;
+assert.deepEqual(applied,prdDecisions.map(({id,action})=>({id,action})));
+const prdConfirmation=await run('prd.confirm');
+assert.equal(prdConfirmation.phase,'prd-confirm');
+if(conversion){
+  const progress=(await run('version.inspect',{version})).evolution.migration;
+  assert.deepEqual([...progress.pending_source_ids].sort(),[...migrationSources.fsd,...migrationSources.tdd].sort());
+}
+if(scenario==='iteration'){
+  const next=await roleAnalyze('fsd.create',fsdIntent);
+  const prdDocuments=next.evolution.sources.filter(source=>source.projection==='document'&&source.file===fileOf(rolePrd)&&source.view==='current');
+  assert.deepEqual(prdDocuments.map(({content})=>content),[prdRootBody+nextRequirement]);
+  assert.deepEqual(next.evolution.upstream_changes.map(({source_id,before,after})=>({source_id,before,after})),
+    [{source_id:roleRequirement,before:originalRequirement,after:nextRequirement}]);
+  assertRoleGraph(await readGraph(version,'iteration-after-prd'),version);
+  console.log(JSON.stringify({ok:true,data:{scenario,version,basedOn:opened.based_on,graphSchema:opened.graph_schema,decisions:applied,bundleDirectories}}));
+}else {
+  const fsdParams=conversion?{includeChunkIds:migrationSources.fsd}:{};
+  const fsdDiscussion=await roleAnalyze('fsd.create',fsdIntent,fsdParams);
+  const fsdDelta=graph();
+  fsdDelta.add.push(roleEdges[0]);
+  if(legacy)fsdDelta.add.push(historicalRelation);
+  else{
+    fsdDelta.artifacts.set.push(ownedFile(roleModule,roleModuleFile));
+    fsdDelta.tests.set.push(moduleBindingForRoles([]));
+  }
+  const fsdDecisions=roleChunks(fsdDelta,roleFsd,'fsd',[
+    [roleFsd,fsdRootBody,'root'],[roleResponsibility,fsdRoleBody,'responsibility'],[roleModule,fsdTestBody,'test'],
+  ]);
+  const fsdProposal={decisions:fsdDecisions,graph:fsdDelta};
+  if(conversion){
+    const original=fsdDiscussion.evolution.migration;
+    assert.ok(original.edges.some(edge=>canonicalFact(edge)===canonicalFact(historicalTestLink)));
+    const oldTestSource=original.artifact_sources?.find(source=>source.path===roleModuleFile);
+    if(oldTestSource!==undefined){
+      const bytes=Buffer.from(oldTestSource.content,oldTestSource.encoding);
+      assert.deepEqual(bytes,sourceSnapshot.module);
+      assert.equal(oldTestSource.byte_length,bytes.length);
+      assert.equal(oldTestSource.sha256,hash(bytes));
+    }
+    assert.match(sourceSnapshot.module.toString('utf8'),/greet\("雪"\).*Hello, 雪!/);
+    assert.match(sourceSnapshot.module.toString('utf8'),/greet\("Ada"\).*Hello, Ada!/);
+    fsdProposal.migration=migrationChoices(fsdDiscussion,'fsd');
+  }
+  if(scenario==='fresh'){
+    const before=projectFiles();
+    for(const illegal of [historicalRelation,{src:rolePrd,dst:roleModule,rel:'derives'}]){
+      const bad=await roleApply('fsd.create',fsdIntent,fsdDiscussion,{...fsdProposal,graph:{...fsdDelta,add:[...fsdDelta.add,illegal]}});
+      rejectZero(bad,'SPEC_INVALID');
+      assert.ok(bad.details.issues.some(issue=>issue.chunk_id===illegal.dst),JSON.stringify(bad));
+      assert.deepEqual(projectFiles(),before);
+    }
+  }
+  const acceptedFsd=good(await roleApply('fsd.create',fsdIntent,fsdDiscussion,fsdProposal,fsdParams));
+  assert.ok(acceptedFsd.edges.some(edge=>canonicalFact(edge)===canonicalFact(roleEdges[0])));
+  const review=await run('fsd.confirm',{reviewContext:true});
+  assert.equal((await run('fsd.confirm',{review:await host.review(review)})).phase,'fsd-confirm');
+  if(conversion){
+    const progress=(await run('version.inspect',{version})).evolution.migration;
+    assert.deepEqual([...progress.pending_source_ids].sort(),[...migrationSources.tdd].sort());
+  }
+  if(legacy){
+    const intent={id:oldTest,parent:roleModule};
+    const discussion=await roleAnalyze('tdd.create',intent);
+    const delta=graph();
+    delta.add.push(historicalTestLink);
+    delta.artifacts.set.push(ownedFile(oldTest,roleModuleFile));
+    delta.tests.set.push(roleBinding(oldTest+':TEST','unit',oldTest,[],['role_quality']),moduleBindingForRoles([]));
+    const decisions=roleChunks(delta,oldTest,'tdd',[[oldTest,legacyTddBody,'root'],[oldTest+':TEST',legacyTestBody,'test']]);
+    good(await roleApply('tdd.create',intent,discussion,{decisions,graph:delta}));
+  }
+  const tddParams=conversion?{includeChunkIds:migrationSources.tdd}:{};
+  const tddDiscussion=await roleAnalyze('tdd.create',tddIntent,tddParams);
+  const tddDelta=graph();
+  tddDelta.add.push(roleEdges[1]);
+  tddDelta.artifacts.set.push(ownedFile(roleTdd,roleImplementation));
+  if(!legacy)tddDelta.artifacts.set.push(ownedFile(roleUnit,roleUnitFile));
+  tddDelta.tests.set.push(roleBinding(roleUnit,'unit',roleTdd,[],['role_unit']),moduleBindingForRoles([roleUnit]));
+  const tddDecisions=roleChunks(tddDelta,roleTdd,'tdd',[[roleTdd,tddRootBody,'root'],[roleUnit,tddTestBody,'test']]);
+  const tddProposal={decisions:tddDecisions,graph:tddDelta};
+  if(conversion){
+    tddProposal.migration=migrationChoices(tddDiscussion,'tdd',[
+      oldArtifactDisposition(tddDiscussion,roleImplementation,roleTdd,sourceSnapshot.implementation),
+      oldArtifactDisposition(tddDiscussion,roleModuleFile,roleModule,sourceSnapshot.module),
+    ]);
+  }
+  if(scenario==='fresh'){
+    const before=projectFiles();
+    for(const [delta,code,owner] of [
+      [{...tddDelta,add:[...tddDelta.add,{src:roleModule,dst:roleTdd,rel:'details'}]},'SPEC_INVALID',roleTdd],
+      [{...tddDelta,add:[...tddDelta.add,{src:roleResponsibility,dst:roleUnit,rel:'details'}]},'SPEC_INVALID',roleUnit],
+      [{...tddDelta,artifacts:{set:[ownedFile(roleTdd,roleImplementation),ownedFile(roleUnit,roleImplementation)],remove:[]}},'TARGET_NOT_UNIQUE',roleUnit],
+    ]){
+      const bad=await roleApply('tdd.create',tddIntent,tddDiscussion,{...tddProposal,graph:delta},tddParams);
+      rejectZero(bad,code);
+      assert.ok(bad.details.issues.some(issue=>issue.chunk_id===owner),JSON.stringify(bad));
+      assert.deepEqual(projectFiles(),before);
+    }
+  }
+  const acceptedTdd=good(await roleApply('tdd.create',tddIntent,tddDiscussion,tddProposal,tddParams));
+  assert.ok(acceptedTdd.edges.some(edge=>canonicalFact(edge)===canonicalFact(roleEdges[1])));
+  if(legacy||conversion){
+    // Coverage born during TDD is now part of the established module design.
+    assert.equal((await run('fsd.revert')).phase,'fsd-creating');
+    const module=await roleAnalyze('fsd.create',fsdIntent);
+    if(conversion){
+      assert.ok(module.background.includes(sourceSnapshot.module.toString('utf8')),
+        'The installed discussion carries the complete original test while the target still has its original bytes');
+    }
+    good(await roleApply('fsd.create',fsdIntent,module,{decisions:[],graph:graph()}));
+    const reviewed=await run('fsd.confirm',{reviewContext:true});
+    assert.equal((await run('fsd.confirm',{review:await host.review(reviewed)})).phase,'fsd-confirm');
+    const designs=legacy?[{intent:{id:oldTest,parent:roleModule},params:{includeChunkIds:[roleTdd,roleUnit]}},{intent:tddIntent,params:{}}]
+      :[{intent:tddIntent,params:{}}];
+    for(const {intent,params} of designs){
+      const discussion=await roleAnalyze('tdd.create',intent,params);
+      good(await roleApply('tdd.create',intent,discussion,{decisions:[],graph:graph()},params));
+    }
+  }
+  const afterDesign=await run('version.inspect',{version});
+  if(conversion)assert.deepEqual(afterDesign.evolution.migration.pending_source_ids,[]);
+  // Creating unit coverage can leave the TEST chunk itself awaiting a fresh discussion.
+  for(const {root_id,file} of new Map(afterDesign.evolution.pending.filter(row=>row.layer==='tdd').map(row=>[row.file,row])).values()){
+    const intent={id:root_id,file};
+    const context=await roleAnalyze('tdd.create',intent);
+    good(await roleApply('tdd.create',intent,context,{decisions:[],graph:graph()}));
+  }
+  assert.equal((await run('tdd.confirm')).phase,'tdd-confirm');
+  assertRoleGraph(await readGraph(version,'design-confirmed'),version);
+  const generated=[];
+  const originalFiles=conversion?new Map([[roleImplementation,sourceSnapshot.implementation],[roleModuleFile,sourceSnapshot.module]]):new Map();
+  for(const owner of roleOwners)generated.push(await generateRole(owner,originalFiles.get(owner.target)));
+  const verification=await run('generation.verifyReceipts',{version});
+  assert.deepEqual([verification.passed,verification.findings],[true,[]]);
+  if(mode==='node'&&!legacy){
+    const status=await run('generation.status',{version});
+    assert.deepEqual(status.items.map(item=>item.owner_chunk_id).sort(),roleOwners.map(({id})=>id).sort());
+    for(const item of status.items){
+      const receipt=generated.find(({id})=>id===item.owner_chunk_id);
+      assert.deepEqual([item.owner_file,item.owner_kind,item.target_file],[receipt.file,receipt.kind,receipt.target]);
+      assert.deepEqual([item.artifact_state,item.delivery_present,item.receipt_present,item.artifact_sha256,item.receipt_artifact_sha256,item.findings],
+        ['loaded',true,true,receipt.artifactSha256,receipt.artifactSha256,[]]);
+    }
+  }
+  if(conversion){
+    const progress=(await run('version.inspect',{version})).evolution.migration;
+    assert.deepEqual([progress.pending_source_ids,progress.pending_artifacts,progress.pending_auxiliary_files],[[],[],[]]);
+    for(const [target,owner] of [[roleImplementation,roleTdd],[roleModuleFile,roleModule]]){
+      const state=progress.artifact_states.find(row=>row.source_path===target);
+      assert.deepEqual([state.target_owner_chunk,state.status,state.current_sha256],[owner,'verified',hash(fs.readFileSync(target))]);
+    }
+  }
+  const outcome=await confirmRoleRuns();
+  assertRoleGraph(await readGraph(version,'merged'),version);
+  if(conversion){
+    assert.equal((await run('version.status',{version:configuration.basedOn})).graph_schema,legacySchema);
+    const historical=await readGraph(configuration.basedOn,'historical-after-conversion');
+    assert.deepEqual(graphIdentity(historical),graphIdentity(sourceSnapshot.graph));
+    assert.deepEqual(graphMeaning(historical),graphMeaning(sourceSnapshot.graph));
+    assert.deepEqual((await run('version.inspect',{version:configuration.basedOn})).acceptance,sourceSnapshot.acceptance);
+  }
+  assert.equal((await run('version.status',{version})).graph_schema,legacy?legacySchema:directSchema);
+  console.log(JSON.stringify({ok:true,data:{scenario,version,basedOn:opened.based_on,graphSchema:opened.graph_schema,generated,outcome,bundleDirectories}}));
+}
+`;
+
 type FixtureHeads = { host: string; docs: string };
 interface CycleOptions {
 	repositories?: { hostUrl: string; docsUrl: string; hostBranch: "main"; docsBranch: "main" };
 	clone?: { docsUrl: string };
 	expectedHeads?: FixtureHeads;
 	revert?: boolean;
+	roleScenario?: "fresh" | "historical" | "conversion" | "iteration";
 }
 
 async function installedCycle(installation: Installation, project: string, mode: "node" | "cli", version: string,
 	round: number, control: string, basedOn: string | null, options: CycleOptions = {}): Promise<Record<string, unknown>> {
 	const script = path.join(installation.consumer, "installed-current-flow.mjs");
-	fs.writeFileSync(script, INSTALLED_FLOW_PLANNER + "\n" + INSTALLED_FLOW_CONTROLLER);
-	const configuration = { mode, version, round, control, basedOn, bin: installation.bin,
+	const controller = options.roleScenario === undefined ? INSTALLED_FLOW_CONTROLLER : INSTALLED_ROLE_FLOW;
+	fs.writeFileSync(script, [INSTALLED_FLOW_PLANNER, INSTALLED_FLOW_RUNTIME, controller].join("\n"));
+	const historical = encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] });
+	if (!historical.ok) throw new Error(historical.code + ": " + historical.error);
+	const historicalGraph = Buffer.from(historical.data).toString("base64");
+	const configuration = { mode, version, round, control, basedOn, bin: installation.bin, historicalGraph,
 		packageVersion: installation.manifest.version, ...options,
 		userRequest: round === 1 ? "建立完整可测试问候与旧能力" : round === 2 ? "修改原问候并新增共享模块需求，保留无关旧能力" : "继续复核既有需求、模块与测试并保持原稳定身份" };
-	const result = await runNode(process.execPath, [script, JSON.stringify(configuration)], project, 600_000);
+	const result = await runNode(process.execPath, [script, JSON.stringify(configuration)], project, 600_000, { env: installation.env });
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	const report = goodInstalledResult(parseSingleJson(result));
 	for (const directory of (report.bundleDirectories ?? []) as string[]) {
@@ -1943,7 +2506,7 @@ function goodInstalledResult(result: CoreResult): Record<string, unknown> {
 }
 
 async function upgradeForCurrentFlow(installation: Installation): Promise<Installation> {
-	const staging = mkTmp(), destination = mkTmp();
+	const staging = makeFixtureDirectory(), destination = makeFixtureDirectory();
 	for (const file of installation.pack.files) {
 		const target = path.join(staging, file.path); fs.mkdirSync(path.dirname(target), { recursive: true });
 		fs.copyFileSync(path.join(installation.packageRoot, file.path), target);
@@ -1951,18 +2514,18 @@ async function upgradeForCurrentFlow(installation: Installation): Promise<Instal
 	const manifestPath = path.join(staging, "package.json"), manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as PackageManifest;
 	manifest.version = manifest.version.replace(/-(?:.+)$/, "") + "-current-flow-upgrade";
 	fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
-	const pack = await packPackage(staging, destination, true);
-	const consumer = mkTmp();
+	const pack = await packPackage(staging, destination, true, installation.env);
+	const consumer = makeFixtureDirectory();
 	fs.writeFileSync(path.join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
-	const upgraded = await installTarball(consumer, path.join(destination, pack.filename), pack);
+	const upgraded = await installTarball(consumer, path.join(destination, pack.filename), pack, installation.env);
 	expect(upgraded.manifest.version).not.toBe(installation.manifest.version);
 	return upgraded;
 }
 
-async function originalGitFacts(): Promise<unknown> {
-	const head = await runNode("git", ["--no-optional-locks", "rev-parse", "HEAD"], PROJECT_ROOT);
-	const status = await runNode("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"], PROJECT_ROOT);
-	const index = await runNode("git", ["--no-optional-locks", "rev-parse", "--git-path", "index"], PROJECT_ROOT);
+async function originalGitFacts(env: NodeJS.ProcessEnv): Promise<unknown> {
+	const head = await runNode("git", ["--no-optional-locks", "rev-parse", "HEAD"], PROJECT_ROOT, 60_000, { env });
+	const status = await runNode("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"], PROJECT_ROOT, 60_000, { env });
+	const index = await runNode("git", ["--no-optional-locks", "rev-parse", "--git-path", "index"], PROJECT_ROOT, 60_000, { env });
 	const file = index.status === 0 ? path.resolve(PROJECT_ROOT, index.stdout.trim()) : null;
 	return { head, status, index: file !== null && fs.existsSync(file) ? createHash("sha256").update(fs.readFileSync(file)).digest("hex") : "absent" };
 }
@@ -1977,26 +2540,30 @@ describe("quality_dogfood_tests", () => {
 });
 
 describe("module_root_dogfood_tests", () => {
-	it.each(["node", "cli"] as const)("installed %s channel independently completes a/b/c, wrapper refresh, all root runs and true dual-repository return to a", async (mode) => {
-		const installation = await makeInstallation(), bootstrap = mkTmp(), project = mkTmp(), control = mkTmp();
-		const hostRemote = mkTmp(), docsRemote = mkTmp();
+	async function runInstalledChannel(mode: "node" | "cli"): Promise<void> {
+		const env = { ...process.env };
+		configureFixtureEnvironment(env);
+		const installation = await makeInstallation(env);
+		const bootstrap = makeFixtureDirectory(), project = makeFixtureDirectory(), control = makeFixtureDirectory();
+		const hostRemote = makeFixtureDirectory(), docsRemote = makeFixtureDirectory();
 		const git = async (cwd: string, args: string[]): Promise<string> => {
-			const result = await runNode("git", ["--no-optional-locks", ...args], cwd);
+			const result = await runNode("git", ["--no-optional-locks", ...args], cwd, 60_000, { env });
 			expect(result.status, result.stderr).toBe(0);
 			return result.stdout.trim();
 		};
 		const docs = (directory: string) => path.join(directory, "project-docs");
 		const heads = async (directory: string): Promise<FixtureHeads> => {
-			const [host, document] = await Promise.all([git(directory, ["rev-parse", "HEAD"]), git(docs(directory), ["rev-parse", "HEAD"])]);
+			const host = await git(directory, ["rev-parse", "HEAD"]);
+			const document = await git(docs(directory), ["rev-parse", "HEAD"]);
 			return { host, docs: document };
 		};
-		await Promise.all([hostRemote, docsRemote].map(directory => git(directory, ["init", "--bare", "--initial-branch=main", "--template="])));
+		for (const directory of [hostRemote, docsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
 		fs.writeFileSync(path.join(bootstrap, ".gitignore"), "project-docs/\n");
 		for (const args of [["init", "--initial-branch=main", "--template="], ["add", "--", ".gitignore"], ["-c", "commit.gpgSign=false", "commit", "-m", "root fixture infrastructure"]]) {
 			await git(bootstrap, args);
 		}
 		const beforeSource = [fs.readFileSync(path.join(PROJECT_ROOT, "package.json")), fs.readFileSync(path.join(PROJECT_ROOT, "package-lock.json"))];
-		const beforeOriginalGit = await originalGitFacts();
+		const beforeOriginalGit = await originalGitFacts(env);
 		const repositories = { hostUrl: pathToFileURL(hostRemote).href, docsUrl: pathToFileURL(docsRemote).href,
 			hostBranch: "main", docsBranch: "main" } as const;
 		const first = await installedCycle(installation, bootstrap, mode, "v0.1", 1, control, null, { repositories });
@@ -2005,8 +2572,8 @@ describe("module_root_dogfood_tests", () => {
 		const docsA = treeSnapshot(path.join(docs(bootstrap), "docs"));
 		const sourceA = fs.readFileSync(path.join(bootstrap, "src/greeting.mjs"));
 		const compatibleArtifact = fs.readFileSync(path.join(bootstrap, "src/obsolete.mjs"));
-		await Promise.all([git(bootstrap, ["push", "--", repositories.hostUrl, "refs/heads/main"]),
-			git(docs(bootstrap), ["push", "--", repositories.docsUrl, "refs/heads/main", "refs/tags/v0.1"])]);
+		await git(bootstrap, ["push", "--", repositories.hostUrl, "refs/heads/main"]);
+		await git(docs(bootstrap), ["push", "--", repositories.docsUrl, "refs/heads/main", "refs/tags/v0.1"]);
 		const second = await installedCycle(installation, project, mode, "v0.2", 2, control, "v0.1", { clone: { docsUrl: repositories.docsUrl }, expectedHeads: headsA });
 		expect(second).toMatchObject({ cloned: true, merged: true, basedOn: "v0.1" });
 		expect(new Set(second.decisions as string[])).toEqual(new Set(["modify", "add"]));
@@ -2057,8 +2624,49 @@ describe("module_root_dogfood_tests", () => {
 			tarballBytes: fs.statSync(installation.tarball).size, tarballSha256: createHash("sha256").update(fs.readFileSync(installation.tarball)).digest("hex"),
 			node: process.version, internalReadBytes: null, peakTestProcessRssBytes: null,
 			versions: [first, second, unchanged, reverted, resumed].map(({ version, observations }) => ({ version, observations })) }));
+
+		const roleControl = makeFixtureDirectory(), fresh = makeFixtureDirectory();
+		const oldProject = makeFixtureDirectory(), convertedProject = makeFixtureDirectory();
+		const oldHostRemote = makeFixtureDirectory(), oldDocsRemote = makeFixtureDirectory();
+		for (const directory of [oldHostRemote, oldDocsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
+		const oldRepositories = { hostUrl: pathToFileURL(oldHostRemote).href, docsUrl: pathToFileURL(oldDocsRemote).href,
+			hostBranch: "main", docsBranch: "main" } as const;
+		const freshResult = await installedCycle(installation, fresh, mode, "v1.0", 1, roleControl, null, { roleScenario: "fresh" });
+		const oldResult = await installedCycle(installation, oldProject, mode, "v1.0", 1, roleControl, null, { roleScenario: "historical", repositories: oldRepositories });
+		expect(oldResult).toMatchObject({ graphSchema: "ait-specgraph/1", outcome: { ran: true, passed: true, exitCode: 0 } });
+		const oldHeads = await heads(oldProject);
+		await git(oldProject, ["push", "--", oldRepositories.hostUrl, "refs/heads/main"]);
+		await git(docs(oldProject), ["push", "--", oldRepositories.docsUrl, "refs/heads/main", "refs/tags/v1.0"]);
+		const oldOriginal = treeSnapshot(path.join(docs(oldProject), "docs"));
+		const converted = await installedCycle(installation, convertedProject, mode, "v1.1", 1, roleControl, "v1.0", {
+			roleScenario: "conversion", clone: { docsUrl: oldRepositories.docsUrl }, expectedHeads: oldHeads,
+		});
+		const iteration = await installedCycle(installation, convertedProject, mode, "v1.2", 1, roleControl, "v1.1", { roleScenario: "iteration" });
+		expect(iteration).toMatchObject({ graphSchema: "ait-specgraph/2", basedOn: "v1.1", decisions: [{ id: "[PRD]-roles:greet", action: "modify" }] });
+		for (const result of [freshResult, converted]) {
+			expect(result).toMatchObject({ graphSchema: "ait-specgraph/2", outcome: { ran: true, passed: true, exitCode: 0,
+				runIds: ["role_module", "role_quality", "role_unit"] } });
+			expect((result.generated as { kind: string }[]).map(({ kind }) => kind)).toEqual(["tdd-root", "fsd-test", "tdd-test"]);
+		}
+		expect([freshResult.basedOn, converted.basedOn]).toEqual([null, "v1.0"]);
+		expect(await heads(oldProject)).toEqual(oldHeads);
+		expect(treeSnapshot(path.join(docs(oldProject), "docs"))).toEqual(oldOriginal);
+		console.info("Installed direct TEST graph results", JSON.stringify({ mode, freshResult, oldResult, converted, iteration }));
 		expect(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"))).toEqual(beforeSource[0]);
 		expect(fs.readFileSync(path.join(PROJECT_ROOT, "package-lock.json"))).toEqual(beforeSource[1]);
-		expect(await originalGitFacts()).toEqual(beforeOriginalGit);
+		expect(await originalGitFacts(env)).toEqual(beforeOriginalGit);
+	}
+
+	it("installed Node and CLI channels independently complete a/b/c, wrapper refresh, all root runs and true dual-repository return to a", async () => {
+		const channels = ["node", "cli"] as const;
+		// Keep the fixture lifecycle open until both channels have finished.
+		const results = await Promise.allSettled(channels.map(mode => runInstalledChannel(mode)));
+		const failures = results.flatMap((result, index) => {
+			if (result.status === "fulfilled") return [];
+			const cause: unknown = result.reason;
+			const diagnostic = cause instanceof Error ? cause.stack ?? cause.message : String(cause);
+			return [new Error(`${channels[index]} channel failed:\n${diagnostic}`, { cause })];
+		});
+		if (failures.length > 0) throw new AggregateError(failures, failures.map(failure => failure.message).join("\n\n"));
 	}, 2_700_000);
 });

@@ -177,6 +177,7 @@ interface RetainedLayerSelection {
   sourceRevision: Protocol.Sha256;
   files: Protocol.SpecFile[];
   testChunks: Protocol.ChunkId[];
+  graphSchema?: Specs.Snapshot["graphSchema"];
   interfaceSymbols?: string[] | undefined;
   dependencyKeys?: string[] | undefined;
   interfaceBoundaries?: Protocol.ChunkId[] | undefined;
@@ -276,15 +277,20 @@ type VersionProgressDispatch = Omit<PrepareVersionProgressInput, "before" | "wor
   before: Specs.MutationSnapshot | IndexedView;
   working: Specs.MutationSnapshot | IndexedView;
 };
-export interface MigrationInspection { protocol: "spec-migration/1"; sourceProfile: "legacy-v019";
-  targetProfile: "spec-evolution/1"; baselineFingerprint: Protocol.Sha256; eligible: boolean;
-  blockers: { code: string; message: string }[]; }
-export interface MigrationPreflight {
+interface MigrationIdentity {
   protocol: "spec-migration/1";
-  sourceProfile: "legacy-v019";
+  sourceProfile: Specs.Snapshot["profile"];
+  sourceGraphSchema?: "ait-specgraph/1";
   targetProfile: "spec-evolution/1";
-  eligible: true;
+  targetGraphSchema: "ait-specgraph/2";
   baselineFingerprint: Protocol.Sha256;
+}
+export interface MigrationInspection extends MigrationIdentity {
+  eligible: boolean;
+  blockers: { code: string; message: string }[];
+}
+export interface MigrationPreflight extends MigrationIdentity {
+  eligible: true;
   baselineRevision: Specs.MutationRevision;
   configurationRevision: Protocol.Sha256;
   hostCommit: string;
@@ -1294,7 +1300,8 @@ const selectedMembers = z.array(z.string().min(1)).refine(values => values.lengt
 const retainedLayerSelectionSchema = z.object({
   file: selectedSpecFile, revision: z.string().regex(SHA256_PATTERN), sourceRevision: z.string().regex(SHA256_PATTERN),
   files: z.array(selectedSpecFile).refine(values => values.length === new Set(values).size),
-  testChunks: selectedMembers, interfaceSymbols: selectedMembers.optional(), dependencyKeys: selectedMembers.optional(),
+  testChunks: selectedMembers, graphSchema: z.literal("ait-specgraph/2").optional(),
+  interfaceSymbols: selectedMembers.optional(), dependencyKeys: selectedMembers.optional(),
   interfaceBoundaries: selectedMembers.optional(), dependencyConsumers: selectedMembers.optional(),
   migrationFiles: z.array(selectedSpecFile).refine(values => values.length === new Set(values).size).optional(),
   migration: z.record(z.unknown()).optional(),
@@ -1821,6 +1828,7 @@ NonNullable<SourceChange["selection"]> {
     dependencyConsumers.has(canonicalJson([consumer, boundaryConsumer])) &&
     [consumer, provider, boundaryConsumer, boundaryProvider].every(id => ids.has(id)));
   const selection: NonNullable<SourceChange["selection"]> = { revision: snapshot.revision,
+    ...(snapshot.graphSchema === undefined ? {} : { graphSchema: snapshot.graphSchema }),
     files: snapshot.documents.map(document => document.file), testChunks: snapshot.testCoverage.map(test => test.test),
     ...(completeExports.length === snapshot.interfaceExports.length && completeUses.length === snapshot.dependencyUses.length
       ? { interfaceBoundaries: [...interfaceBoundaries], dependencyConsumers: [...dependencyConsumers] }
@@ -1834,6 +1842,7 @@ NonNullable<SourceChange["selection"]> {
 }
 
 function containsLayerSource(snapshot: Specs.Snapshot, selection: Specs.Snapshot): boolean {
+  if (snapshot.graphSchema !== selection.graphSchema) return false;
   const files = new Set(selection.documents.map(document => document.file));
   const actual = sourceRows({ ...snapshot,
     documents: snapshot.documents.filter(document => files.has(document.file)),
@@ -1844,6 +1853,9 @@ function containsLayerSource(snapshot: Specs.Snapshot, selection: Specs.Snapshot
 }
 
 function checkIndexedLayerSource(view: IndexedView, selected: Specs.Snapshot, file: Protocol.SpecFile): Protocol.Result<null> {
+  if (selected.graphSchema !== view.graph.graphSchema) {
+    return failure("SOURCE_INVALID", "Retained source has a different graph format from its version", { file });
+  }
   const indexed = new Map(view.index.chunks.map(row => [row.id, row]));
   const documents = new Map(view.index.documents.map(row => [row.file, row.sha256]));
   const files = new Set(selected.documents.map(document => document.file));
@@ -1861,7 +1873,7 @@ function checkIndexedLayerSource(view: IndexedView, selected: Specs.Snapshot, fi
   const ids = new Set(nodes.filter(node => node.file === file).map(node => node.id));
   const selectedIds = new Set(selected.chunks.filter(chunk => chunk.file === file && indexed.has(chunk.id)).map(chunk => chunk.id));
   const targetDesign = (owner: { artifacts: Specs.ArtifactBinding[]; edges: Specs.Edge[]; testCoverage: Specs.TestCoverage[] }) => ({
-    artifacts: owner.artifacts.filter(binding => binding.tdd === file),
+    artifacts: owner.artifacts.filter(binding => graph.graphSchema === "ait-specgraph/2" ? ids.has(binding.owner) : binding.tdd === file),
     details: owner.edges.filter(edge => edge.rel === "details" && ids.has(edge.dst)),
     tests: owner.testCoverage.filter(coverage => ids.has(coverage.test)),
   });
@@ -2208,6 +2220,7 @@ Protocol.AsyncResult<Specs.Snapshot> {
         dependencyConsumers.has(canonicalJson([item.consumer, item.boundaryConsumer])) &&
         [item.consumer, item.provider, item.boundaryConsumer, item.boundaryProvider].every(id => ids.has(id)));
     const value = { profile: "semantic" in current.data ? current.data.semantic.profile : current.data.policy.profile,
+      ...(selection.graphSchema === undefined ? {} : { graphSchema: selection.graphSchema }),
       project, version: { kind: "version", id: version },
       revision: selection.revision, documents, chunks,
       edges: (Object.values(rows.edges!) as Specs.Edge[]).filter(edge => ids.has(edge.src) && ids.has(edge.dst)),
@@ -2890,8 +2903,14 @@ Protocol.AsyncResult<Specs.MutationSnapshot> {
   const configuration = await readConfiguration({ project, profile: semantic.profile });
   if (!configuration.ok) return configuration;
   const policy = validationPolicy(configuration);
+  if (migration !== undefined) {
+    const catalog = await checkMigrationOpeningInstance(project, current, migration.observation.hostCommit);
+    if (!catalog.ok) return catalog;
+    if (metadata.code_base !== migration.observation.hostCommit)
+      return failure("SOURCE_INVALID", "migration opening host differs from its version metadata", { file: reference.path });
+  }
   let baseline: OpeningStorageSources;
-  if (migration === undefined) {
+  if (migration === undefined || migration.sourceProfile === "spec-evolution/1") {
     const rawProfile = await readBytes({ scope: { root: project.cwd }, path: PROFILE_PATH });
     if (!rawProfile.ok) return rawProfile;
     if (rawProfile.data.state === "unreadable")
@@ -2912,10 +2931,6 @@ Protocol.AsyncResult<Specs.MutationSnapshot> {
     baseline = { semantic: { project }, storage: { entries }, policy,
       profileState: { persisted: semantic.profile, view: semantic.profile, sourceFingerprint: sha256, transition: null } };
   } else {
-    const catalog = await checkMigrationOpeningInstance(project, current, migration.observation.hostCommit);
-    if (!catalog.ok) return catalog;
-    if (metadata.code_base !== migration.observation.hostCommit)
-      return failure("SOURCE_INVALID", "migration opening host differs from its version metadata", { file: reference.path });
     const original = await readMutationSnapshot({ project, version: { kind: "baseline" } });
     if (!original.ok) return original;
     if (original.data.profileState.persisted !== "legacy-v019")
@@ -2988,6 +3003,7 @@ async function readOpeningSemantic(project: Protocol.ProjectContext, version: Pr
     await readSpecSnapshot({ project, version: { kind: "version", id: version } });
   if (current !== undefined && !current.ok) return current;
   const empty = { profile: current?.data.profile ?? "spec-evolution/1" as const, project,
+    ...(current?.data.graphSchema === undefined ? {} : { graphSchema: current.data.graphSchema }),
     ...(metadata.projection === undefined ? {} : { projection: metadata.projection }),
     version: { kind: "version" as const, id: version },
     chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [] };
@@ -2998,7 +3014,8 @@ async function readOpeningSemantic(project: Protocol.ProjectContext, version: Pr
         configRevision: reference.configurationRevision ?? original.observation.configRevision },
       dispositions: { protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [] },
       expectedArtifacts: original.artifacts.map(artifact => ({ path: artifact.path, sha256: artifact.sha256 })), authorizedEffects: [],
-      artifactStates: original.artifacts.map(artifact => ({ sourcePath: artifact.path, targetTddRoot: null,
+      artifactStates: original.artifacts.map(artifact => ({ sourcePath: artifact.path,
+        ...(original.targetGraphSchema === "ait-specgraph/2" ? { targetOwnerChunk: null } : { targetTddRoot: null }),
         action: "regenerate", status: "pending", beforeSha256: artifact.sha256, currentSha256: artifact.sha256, evidenceId: null })) };
     const base = rehashSnapshot({ ...empty, migration }); if (!base.ok) return base;
     return base.data.revision === reference.sha256 ? base : failure("SOURCE_INVALID", "Original migration source no longer matches its version");
@@ -3009,8 +3026,12 @@ async function readOpeningSemantic(project: Protocol.ProjectContext, version: Pr
   if (basedOn === null || basedOn === undefined) {
     const base = rehashSnapshot(empty); if (!base.ok) return base;
     if (base.data.revision === reference.sha256) return base;
-    if (metadata.storage_format === "delta/1")
-      return failure("SOURCE_INVALID", "Parentless opening revision is inconsistent with its empty baseline", { file: reference.path });
+    if (metadata.storage_format === "delta/1") {
+      const direct = rehashSnapshot({ ...empty, graphSchema: "ait-specgraph/2" });
+      if (!direct.ok) return direct;
+      return direct.data.revision === reference.sha256 ? direct : failure("SOURCE_INVALID",
+        "Parentless opening revision differs from both supported empty graph formats", { file: reference.path });
+    }
     const original = await readSpecSnapshot({ project, version: { kind: "baseline" } }); if (!original.ok) return original;
     const { revision: _originalRevision, migration: _originalMigration, continuation: _originalContinuation,
       projection: _originalProjection, ...originalBody } = original.data;
@@ -3156,7 +3177,7 @@ function batchTouchedIds(batch: Specs.ChangeBatch): Protocol.ChunkId[] {
     if ("target_ids" in disposition) disposition.target_ids.forEach(add);
   }
   for (const disposition of batch.changes.migration?.artifacts ?? []) {
-    if ("target_tdd_root" in disposition && disposition.target_tdd_root !== null) add(disposition.target_tdd_root);
+    add(disposition.target_owner_chunk ?? disposition.target_tdd_root ?? undefined);
   }
   return output;
 }
@@ -3601,6 +3622,7 @@ function lockedCoverageBirthAllowed(input: {
   batch: Specs.ChangeBatch;
   coverage: Specs.TestCoverage;
   previous: Specs.TestCoverage | undefined;
+  graphSchema?: Specs.Snapshot["graphSchema"];
   locked: ReadonlySet<Protocol.ChunkId>;
   existing: ReadonlySet<Protocol.ChunkId>;
   currentNodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
@@ -3630,7 +3652,7 @@ function lockedCoverageBirthAllowed(input: {
     .map((edge) => currentNodes.get(edge.src))
     .filter((parent): parent is Specs.NodeFact =>
       parent !== undefined && parent.layer === "fsd" &&
-      (parent.role === "responsibility" || parent.role === "test"));
+      (parent.role === "responsibility" || input.graphSchema === undefined && parent.role === "test"));
   if (parents.length !== 1) return false;
   const parent = parents[0]!;
   const moduleTests = [...currentNodes.values()].filter((node) =>
@@ -3674,7 +3696,7 @@ function lockedCoverageBirthAllowed(input: {
 function lockedWriteConflict(
   batches: readonly Specs.ChangeBatch[],
   locked: ReadonlySet<Protocol.ChunkId>,
-  before: { chunks: readonly Specs.NodeFact[]; testCoverage: Specs.TestCoverage[] },
+  before: { graphSchema?: Specs.Snapshot["graphSchema"]; chunks: readonly Specs.NodeFact[]; testCoverage: Specs.TestCoverage[] },
   working: { testCoverage: Specs.TestCoverage[] },
   existingAttachments: ReadonlySet<string> = new Set(),
   originCoverage: ReadonlyMap<string, Specs.TestCoverage> = new Map(),
@@ -3712,6 +3734,7 @@ function lockedWriteConflict(
           batch,
           coverage: nextCoverage,
           previous: coverage.get(nextCoverage.test),
+          graphSchema: before.graphSchema,
           locked,
           existing,
           currentNodes,
@@ -4019,8 +4042,9 @@ function confirmBatches(
 export function layerFileDesignFingerprint(snapshot: Specs.Snapshot, file: Protocol.SpecFile): Protocol.Sha256 {
   const chunks = snapshot.chunks.filter(chunk => chunk.file === file);
   const ids = new Set(chunks.map(chunk => chunk.id));
-  const design = { chunks, documents: snapshot.documents.filter(document => document.file === file),
-    artifacts: snapshot.artifacts.filter(binding => binding.tdd === file),
+  const design = { ...(snapshot.graphSchema === undefined ? {} : { graphSchema: snapshot.graphSchema }),
+    chunks, documents: snapshot.documents.filter(document => document.file === file),
+    artifacts: snapshot.artifacts.filter(binding => snapshot.graphSchema === "ait-specgraph/2" ? ids.has(binding.owner) : binding.tdd === file),
     details: snapshot.edges.filter(edge => edge.rel === "details" && ids.has(edge.dst)),
     tests: snapshot.testCoverage.filter(coverage => ids.has(coverage.test)) };
   return sha256Hex(`ait-core:layer-file-design/1\0${canonicalJson(design)}`);
@@ -4085,7 +4109,7 @@ Protocol.AsyncResult<boolean> {
       if ((prior !== undefined && prior.test !== test) || !sameCoverageRecord(next.data, edit) ||
           !sameCoverageRecord(next.data, comparableCoverage.get(test)) || sameCoverageRecord(prior, next.data) ||
           !lockedCoverageBirthAllowed({ batch, coverage: next.data, previous: prior,
-            locked: affected, existing, currentNodes, newNodes }) ||
+            graphSchema: current.graphSchema, locked: affected, existing, currentNodes, newNodes }) ||
           ![...newNodes.values()].some(node => node.role === "root" && node.file === change.data.record.target)) {
         return success(false);
       }
@@ -4183,10 +4207,12 @@ function validateReuseProgress(input: PrepareVersionProgressInput): Protocol.Res
       continue;
     }
     const source = old.artifacts.filter((entry) => entry.path === file);
-    const disposition = old.dispositions.artifacts.filter((entry) => entry.source_path === file && entry.action === "reuse");
-    const binding = before.semantic.artifacts.filter((entry) => entry.target === file && entry.owner === state.targetTddRoot);
-    if (source.length !== 1 || disposition.length !== 1 || binding.length !== 1 ||
-        disposition[0]!.target_tdd_root !== state.targetTddRoot || state.action !== "reuse" ||
+    const dispositions = old.dispositions.artifacts.filter((entry) => entry.source_path === file && entry.action === "reuse");
+    const disposition = dispositions[0];
+    const owner = state.targetOwnerChunk ?? state.targetTddRoot;
+    const binding = before.semantic.artifacts.filter((entry) => entry.target === file && entry.owner === owner);
+    if (source.length !== 1 || dispositions.length !== 1 || binding.length !== 1 ||
+        (disposition?.target_owner_chunk ?? disposition?.target_tdd_root) !== owner || state.action !== "reuse" ||
         state.beforeSha256 !== source[0]!.sha256 || state.currentSha256 !== source[0]!.sha256 ||
         old.expectedArtifacts.filter((entry) => entry.path === file && entry.sha256 === state.currentSha256).length !== 1)
       return failure("MIGRATION_STALE", "reuse bookkeeping lacks its byte-identical selected source and unique owner", { file });
@@ -4445,8 +4471,9 @@ async function prepareIndexedVersionProgress(input: IndexedVersionProgressInput,
     }
     const allowed = await confirmedExistingAttachments({ request: input, meta, batches: appended, locked, retainedUpper });
     if (!allowed.ok) return allowed;
-    const conflict = lockedWriteConflict(appended, locked, { chunks: before.graph.nodes, testCoverage: before.graph.testCoverage },
-      working.graph, allowed.data);
+    const conflict = lockedWriteConflict(appended, locked, {
+      graphSchema: before.graph.graphSchema, chunks: before.graph.nodes, testCoverage: before.graph.testCoverage,
+    }, working.graph, allowed.data);
     if (conflict !== undefined) return failure("PHASE_NOT_OPEN", "chunk is locked; reopen before changing it", { chunk: conflict });
   }
   const next = phaseCompatibility({ ...meta, lifecycle: { ...lifecycle, mutationRevision: working.mutationRevision } }, input.nextPhase);
@@ -4846,6 +4873,7 @@ function migrationSemantic(input: {
     project: input.baseline.semantic.project,
     version: input.version,
     projection: "indexed/1",
+    graphSchema: "ait-specgraph/2",
     chunks: [],
     edges: [],
     documents: [],
@@ -4853,6 +4881,9 @@ function migrationSemantic(input: {
     testCoverage: [],
     migration: {
       protocol: "spec-migration/1",
+      sourceProfile: input.baseline.semantic.profile,
+      ...(input.baseline.semantic.profile === "spec-evolution/1" ? { sourceGraphSchema: "ait-specgraph/1" as const } : {}),
+      targetGraphSchema: "ait-specgraph/2",
       baselineFingerprint: input.fingerprint,
       sourceChunks: input.baseline.semantic.chunks,
       sourceEdges: input.baseline.semantic.edges,
@@ -4882,7 +4913,7 @@ function migrationSemantic(input: {
       authorizedEffects: [],
       artifactStates: input.artifacts.map((artifact) => ({
         sourcePath: artifact.path,
-        targetTddRoot: null,
+        targetOwnerChunk: null,
         action: "regenerate" as const,
         status: "pending" as const,
         beforeSha256: artifact.sha256,
@@ -5043,18 +5074,24 @@ async function migrationCandidates(project:Protocol.ProjectContext,hostCommit:st
   return success({hostCommit,entries,fingerprint:lifecycleDomainHash("ait-migration-source-directory/2",{hostCommit,entries})});
 }
 async function collectMigrationPreflight(project:Protocol.ProjectContext,options:{checkActivity?:boolean;blockers?:MigrationInspection["blockers"]}={}):Protocol.AsyncResult<MigrationPreflightDetail>{
+  let hasMergedVersion: boolean | undefined;
   if(options.checkActivity!==false){
     const states=await listVersionMetaStates(project);if(!states.ok)return states;
+    hasMergedVersion = states.data.some(({ meta }) => isMerged(meta));
     const active=activeVersionsFromMeta(states.data.map((state)=>({version:state.meta.version,meta:state.meta})));
     if(active.length>0){const code=active.length===1?"ACTIVE_VERSION_EXISTS":"ACTIVE_VERSION_CONFLICT";
       const message="migration requires no active version: "+active.join(", ");
       if(options.blockers===undefined)return failure(code,message);options.blockers.push({code,message});}
-    if(states.data.length>0&&!states.data.some((state)=>isMerged(state.meta))){const message="migration requires a merged baseline";
+    if(states.data.length>0&&!hasMergedVersion){const message="migration requires a merged baseline";
       if(options.blockers===undefined)return failure("PROJECT_NOT_READY",message);options.blockers.push({code:"PROJECT_NOT_READY",message});}
   }
   const baseline=await readMutationSnapshot({project,version:{kind:"baseline"}});if(!baseline.ok)return baseline;
-  if(baseline.data.semantic.profile!=="legacy-v019")return failure("MIGRATION_UNSUPPORTED","migration requires a legacy-v019 baseline");
-  const configuration=await readConfiguration({project,profile:"legacy-v019"});if(!configuration.ok)return configuration;
+  const { profile: sourceProfile, graphSchema } = baseline.data.semantic;
+  if (graphSchema === "ait-specgraph/2") return failure("MIGRATION_UNSUPPORTED", "The current baseline already uses direct TEST ownership");
+  if (sourceProfile === "spec-evolution/1" && hasMergedVersion === false) {
+    return failure("MIGRATION_UNSUPPORTED", "Graph conversion requires an already merged original Node graph");
+  }
+  const configuration=await readConfiguration({project,profile:sourceProfile});if(!configuration.ok)return configuration;
   const sources=await readArtifactSources(project,baseline.data.semantic);if(!sources.ok)return sources;
   const host=gitObservation(project.cwd);if(!host.ok)return host;
   const docs=gitObservation(path.dirname(project.docsRoot));if(!docs.ok)return docs;
@@ -5072,7 +5109,9 @@ async function collectMigrationPreflight(project:Protocol.ProjectContext,options
     artifacts.set(identity,owned===undefined?{path:candidate.path,sha256:candidate.sha256,owner:null}:{...owned,path:candidate.path});}
   const all=[...artifacts.values()].sort((a,b)=>compareStr(a.path,b.path));
   try{readRepositories(project.cwd);}catch(error){return caughtFailure(error,"migration repository configuration is unavailable");}
-  return success({result:{protocol:"spec-migration/1",sourceProfile:"legacy-v019",targetProfile:"spec-evolution/1",eligible:true,
+  return success({result:{protocol:"spec-migration/1",sourceProfile,targetProfile:"spec-evolution/1",eligible:true,
+    ...(sourceProfile === "spec-evolution/1" ? { sourceGraphSchema: "ait-specgraph/1" as const } : {}),
+    targetGraphSchema: "ait-specgraph/2",
     baselineFingerprint:baseline.data.revision,baselineRevision:baseline.data.revision,configurationRevision:configuration.data.fingerprint,
     hostCommit:host.data.head,docsCommit:docs.data.head},baseline:baseline.data,
     artifacts:all,auxiliaryFiles:sources.data.auxiliaryFiles,artifactCandidates:candidates.data});
@@ -5087,7 +5126,9 @@ export async function inspectMigrationPreflight(input:{project:Protocol.ProjectC
   try{if(!exactJson(input,["project"]))return failure("USAGE_ERROR","migration inspection requires only project");
     const project=validateProjectContext(input.project);if(!project.ok)return project;
     const blockers:MigrationInspection["blockers"]=[];const result=await collectMigrationPreflight(project.data,{blockers});if(!result.ok)return result;
-    return success({protocol:"spec-migration/1",sourceProfile:"legacy-v019",targetProfile:"spec-evolution/1",baselineFingerprint:result.data.result.baselineFingerprint,eligible:blockers.length===0,blockers});
+    const { protocol, sourceProfile, sourceGraphSchema, targetProfile, targetGraphSchema, baselineFingerprint } = result.data.result;
+    return success({ protocol, sourceProfile, ...(sourceGraphSchema === undefined ? {} : { sourceGraphSchema }),
+      targetProfile, targetGraphSchema, baselineFingerprint, eligible: blockers.length === 0, blockers });
   }catch(error){return caughtFailure(error,"inspectMigrationPreflight failed");}
 }
 async function historicalVersionBinding(project:Protocol.ProjectContext,meta:VersionMeta):Protocol.AsyncResult<VersionBinding>{
@@ -5110,7 +5151,8 @@ async function migrationOpeningPrestate(prestate: Pick<Specs.MutationSnapshot, "
   baseline: OpeningStorageSources, migration: NonNullable<Specs.Snapshot["migration"]>,
   operation: "open" | "read"): Protocol.AsyncResult<Specs.MutationSnapshot> {
   const project = prestate.semantic.project;
-  const legacyEntries = baseline.storage.entries.filter(entry => entry.key.role === "graph" || entry.key.role === "index");
+  const legacyEntries = migration.sourceProfile === "spec-evolution/1" ? [] :
+    baseline.storage.entries.filter(entry => entry.key.role === "graph" || entry.key.role === "index");
   const auxiliaryEntries: Specs.StorageEntry[] = [];
   for (const auxiliary of migration.auxiliaryFiles) {
     const state = await readBytes({ scope: { root: project.cwd }, path: auxiliary.path });
@@ -5130,6 +5172,9 @@ async function migrationOpeningPrestate(prestate: Pick<Specs.MutationSnapshot, "
   const storage = rehashStorage({ ...previousStorage,
     entries: [...previousStorage.entries, ...legacyEntries, ...auxiliaryEntries] });
   if (!storage.ok) return storage;
+  if (migration.sourceProfile === "spec-evolution/1") {
+    return rehashMutation({ ...prestate, storage: storage.data, history: null, profileState: baseline.profileState });
+  }
   const { projection: _projection, ...legacyStorage } = previousStorage;
   const legacySourceFingerprint = hashStorage({ ...legacyStorage, completeRoots: [], entries: legacyEntries });
   if (!legacySourceFingerprint.ok) return legacySourceFingerprint;
@@ -5592,7 +5637,8 @@ function projectSessionOrigins(sources: Pick<Specs.Snapshot, "continuation" | "r
     if (resolved.has(origin.id)) continue;
     const slice = slices.get(origin.sourceSliceId);
     const document = slice?.documents.find(entry => entry.file === origin.file);
-    const bindings = slice?.artifacts.filter(entry => entry.owner === origin.root && entry.tdd === origin.file) ?? [];
+    const owner = slice?.chunks.find(chunk => chunk.id === origin.root && chunk.role === "root");
+    const bindings = slice?.artifacts.filter(entry => entry.owner === origin.root && (entry.tdd ?? owner?.file) === origin.file) ?? [];
     if (slice === undefined || document === undefined || document.sha256 !== origin.documentSha256 ||
         bindings.length !== (origin.layer === "tdd" ? 1 : 0)) {
       return failure("SOURCE_INVALID", "Pending origin does not bind to its original document and artifact facts", { file: origin.file, chunk: origin.root });
@@ -6023,6 +6069,12 @@ export async function openVersion(input:{project:Protocol.ProjectContext;version
       : baseline.data.index.documents.length === 0;
     const parent = await openingBaseline(project.data, version.data, emptyBaseline, versions.data, migration?.result.docsCommit);
     if (!parent.ok) return parent;
+    if (migration?.result.sourceGraphSchema === "ait-specgraph/1") {
+      if (parent.data === null) return failure("MIGRATION_UNSUPPORTED", "Graph conversion requires the actual merged Node baseline version");
+      if (parent.data.hostCommit !== migration.result.hostCommit) {
+        return failure("MIGRATION_STALE", "Graph conversion requires the code commit bound to the merged Node baseline");
+      }
+    }
     const host = migration !== undefined ? success({ head: migration.result.hostCommit }) :
       parent.data !== null ? success({ head: parent.data.hostCommit }) : repositoryObservation(project.data.cwd);
     if (!host.ok) return host;
@@ -6294,6 +6346,15 @@ function sameFinalStoredRecord(left: Registry.Record<Registry.EvidenceVersion>, 
   return canonicalJson(leftFields) === canonicalJson(rightFields) && Buffer.from(leftPayload).equals(Buffer.from(rightPayload));
 }
 
+function generationOwnsArtifact(record: { target: Protocol.ProjectPath; tdd?: Protocol.SpecFile | undefined;
+  owner?: Protocol.ChunkId | undefined; ownerFile?: Protocol.SpecFile | undefined }, binding: Specs.ArtifactBinding,
+  ownerFile: Protocol.SpecFile | undefined): boolean {
+  if (record.target !== binding.target) return false;
+  return binding.tdd === undefined
+    ? ownerFile !== undefined && record.owner === binding.owner && record.ownerFile === ownerFile
+    : record.tdd === binding.tdd;
+}
+
 interface FinalAcceptanceRecord {
   original: Registry.Record<Protocol.VersionId>;
   reference: Registry.Record<Protocol.VersionId> | null;
@@ -6402,14 +6463,14 @@ function finalIndexedView(current: Specs.MutationSnapshot, historyFingerprint: S
     index.chunks.push({ id, file, title, summary, startLine, range });
     nodes.push({ id, file, layer, role, containingChunk });
   }
-  const { edges, artifacts, testCoverage, interfaceExports, dependencyUses, retiring, continuation, migration } = snapshot;
+  const { graphSchema, edges, artifacts, testCoverage, interfaceExports, dependencyUses, retiring, continuation, migration } = snapshot;
   const { deltaBase } = current.storage;
   const physical: IndexedView["physical"] = current.storage.entries.filter(entry => entry.key.role !== "document")
     .map(entry => ({ path: entry.path, before: entry.state === "loaded" ? { state: "loaded", sha256: entry.sha256 } : { state: "absent" } }));
   return success({
     project: snapshot.project, version: snapshot.version, projection: "indexed/1", index,
     ...(deltaBase === undefined ? {} : { deltaBase }),
-    graph: { nodes, edges, artifacts, testCoverage, interfaceExports, dependencyUses },
+    graph: { ...(graphSchema === undefined ? {} : { graphSchema }), nodes, edges, artifacts, testCoverage, interfaceExports, dependencyUses },
     documents: [], scope: { ids: [], files: [] }, physical, origins: [],
     business: { retiring, ...(continuation === undefined ? {} : { continuation }), ...(migration === undefined ? {} : { migration }) },
     revision: snapshot.revision, mutationRevision: current.revision, storageFingerprint: current.storage.fingerprint,
@@ -6609,14 +6670,19 @@ async function collectFinalFacts(input: {
     if (state.data.state === "unreadable") return failure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
     artifacts.push({ path: file, sha256: state.data.state === "absent" ? null : state.data.sha256 });
   }
+  const ownerFiles = new Map(snapshot.data.semantic.chunks.map(({ id, file }) => [id, file]));
+  const artifactHashes = new Map(artifacts.map(({ path, sha256 }) => [path, sha256]));
   for (const binding of snapshot.data.semantic.artifacts) {
-    const actual = artifacts.find((entry) => entry.path === binding.target);
+    const ownerFile = ownerFiles.get(binding.owner);
+    const artifactHash = artifactHashes.get(binding.target);
     const receipt = generation.data.receipts.find((entry) => entry.active && entry.artifactAction === "write" &&
-      entry.target === binding.target && entry.tdd === binding.tdd && entry.artifactSha256 === actual?.sha256);
-    const reuse = generation.data.reuses.find((entry) => entry.active && entry.target === binding.target &&
-      entry.tdd === binding.tdd && entry.artifactSha256 === actual?.sha256);
+      generationOwnsArtifact(entry, binding, ownerFile) && entry.artifactSha256 === artifactHash);
+    const reuse = generation.data.reuses.find((entry) => entry.active &&
+      generationOwnsArtifact(entry, binding, ownerFile) && entry.artifactSha256 === artifactHash);
     const selected = receipt ?? reuse;
-    if (selected === undefined) return failure("GENERATION_INVALID", "artifact has no current source-bound receipt or reuse: " + binding.target);
+    if (selected === undefined) return failure("GENERATION_INVALID", "artifact has no current source-bound receipt or reuse: " + binding.target, {
+      file: binding.target, chunk: binding.owner,
+    });
     const stored = checkedFinalGenerationRecord(generation.data, snapshot.data.semantic, receipt === undefined ? "reuse" : "receipt", selected);
     if (!stored.ok) return stored;
     checks.push(finalCheck({ id: selected.id, kind: receipt === undefined ? "reuse" : "generation",
@@ -6638,11 +6704,11 @@ async function collectFinalFacts(input: {
         sourceFingerprint: inherited.receiptRecord.manifest.fingerprint }));
       continue;
     }
-    const receipt = generation.data.receipts.find((entry) => entry.active && entry.artifactAction === "delete" &&
-      entry.target === obligation.target && entry.tdd === binding?.tdd &&
+    const ownerFile = slice.chunks.find(({ id }) => id === obligation.owner)?.file;
+    const receipt = binding === undefined ? undefined : generation.data.receipts.find((entry) =>
+      entry.active && entry.artifactAction === "delete" && generationOwnsArtifact(entry, binding, ownerFile) &&
       (obligation.evidenceId === null || entry.id === obligation.evidenceId));
-    if (receipt === undefined ||
-        artifacts.find((entry) => entry.path === obligation.target)?.sha256 !== null) {
+    if (receipt === undefined || artifactHashes.get(obligation.target) !== null) {
       return failure("GENERATION_INVALID", "retirement has no actual delete receipt: " + obligation.target);
     }
     const stored = checkedFinalGenerationRecord(generation.data, snapshot.data.semantic, "receipt", receipt);
@@ -6667,7 +6733,7 @@ async function collectFinalFacts(input: {
       entry.tdd === selected.file && entry.target === selected.source.target && hasSelectedRetirementSource(entry, selected.source));
     const receipt = receipts[0];
     if (receipts.length !== 1 || receipt === undefined ||
-        artifacts.find((entry) => entry.path === selected.source.target)?.sha256 !== null) return failure("GENERATION_INVALID", "selected retirement has no unique active actual absent receipt: " + selected.source.originId, {
+        artifactHashes.get(selected.source.target) !== null) return failure("GENERATION_INVALID", "selected retirement has no unique active actual absent receipt: " + selected.source.originId, {
       file: selected.source.target, chunk: selected.source.tddRoot,
     });
     const storedDelivery = checkedFinalGenerationRecord(generation.data, snapshot.data.semantic, "delivery", delivery);
@@ -6714,6 +6780,22 @@ async function collectFinalFacts(input: {
         planned.data.fingerprint !== configuration.data.plan.fingerprint) return failure("ACCEPTANCE_PLAN_INVALID",
       "acceptance plan is empty, blocked, or stale", { issues: planned.data.issues });
     plan = planned.data;
+    if (snapshot.data.semantic.graphSchema === "ait-specgraph/2") {
+      const artifactByOwner = new Map(snapshot.data.semantic.artifacts.map(binding => [binding.owner, binding.target]));
+      const required = new Map(snapshot.data.semantic.testCoverage.flatMap(coverage => coverage.requiredRuns.map(run =>
+        [run.id, { owner: coverage.test, scenario: run.scenario }] as const)));
+      const supplied = new Set<string>();
+      for (const run of plan.runs) {
+        const expected = required.get(run.id);
+        const target = expected === undefined ? undefined : artifactByOwner.get(expected.owner);
+        if (expected === undefined || supplied.has(run.id) || run.target !== expected.owner || run.scenario !== expected.scenario ||
+            target === undefined || !("targetFile" in run) || run.targetFile !== target || run.testTdd !== undefined) {
+          return failure("ACCEPTANCE_PLAN_INVALID", "Configured run does not match its direct TEST owner and bound file", { chunk: run.target });
+        }
+        supplied.add(run.id);
+      }
+      if (supplied.size !== required.size) return failure("ACCEPTANCE_PLAN_INVALID", "Configured plan omits a required direct TEST run");
+    }
   }
   const latest = new Map<string, Acceptance.Evidence>();
   for (const record of records.data.evidence) {

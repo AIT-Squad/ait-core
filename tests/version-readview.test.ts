@@ -9,16 +9,18 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { initializeProject } from "../src/init/init-manager.js";
 import { executeOperation } from "../src/api/operations.js";
-import type { EvolutionInspection, PendingScope, VersionInspection } from "../src/api/types.js";
+import type { EvolutionInspection, GenerationStatus, MemoryDelivery, PendingScope, VersionInspection, VersionStatus } from "../src/api/types.js";
 import { getSessionContext, queryHistory, queryProjectState } from "../src/orchestration/session-context.js";
-import { openVersion, readLayerConfirmations, readVersionSnapshot, VersionManager } from "../src/versioning/version-manager.js";
+import { openVersion, readLayerConfirmations, readVersionSnapshot, versionMetadataLayout, VersionManager } from "../src/versioning/version-manager.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
-import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
+import { readMutationSnapshot, readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import * as Registry from "../src/evidence/registry.js";
 import type * as Protocol from "../src/protocol/types.js";
-import { hashChangeBatch, VersionIndexSchema, type Specs } from "../src/doc-model/schemas.js";
+import { encodeIndexedGraph, encodeIndexedHistory, encodeIndexedIndex, hashChangeBatch, hashSnapshot,
+  projectIndexedDeltaBase, VersionIndexSchema, type Specs } from "../src/doc-model/schemas.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
+import { validateSpec } from "../src/new-model/validator.js";
 
 const SOURCE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TEMP = path.resolve(os.tmpdir());
@@ -76,6 +78,14 @@ async function fixture<T>(work: (input: { root: string; home: string; project: P
     homeSpy.mockRestore(); syncBuiltinESMExports(); for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
 }
+function useOriginalGraph(project: Protocol.ProjectContext): void {
+  // Supply the original, empty graph envelope before exercising the public lifecycle.
+  const graph = data(encodeIndexedGraph({
+    nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+  }), "encode the original empty graph");
+  fs.writeFileSync(path.join(project.metaRoot, "specgraph.yaml"), graph);
+}
+
 function noGuidance(value: unknown): void {
   if (value === null || typeof value !== "object" || value instanceof Uint8Array) return;
   for (const [key, child] of Object.entries(value)) {
@@ -499,7 +509,7 @@ async function design(version,iteration){
   fixtureChanges={...changesByRound[iteration-1]};
   projections=new Map();previousPhase=null;
   expectedBase=iteration===1?null:iteration===2?versionA:versionB;baselineEmpty=iteration===1;
-  await ok('version.create',{version});
+  assert.equal((await ok('version.create',{version})).graph_schema,'ait-specgraph/1');
   await observe(version,'empty','opened '+version);
   if(iteration===2){
     const metadata=path.join(project.metaRoot,'versions',versionA+'.yaml'),original=fs.readFileSync(metadata);
@@ -636,6 +646,7 @@ function assertSuccessfulRound(ledger,observed,version,codeFingerprint,purpose){
 }
 async function finish(version,first){
   const required=(await ok('version.inspect',{version})).acceptance.required_runs,runs=required.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
+  assert.equal((await ok('version.status',{version})).graph_schema,'ait-specgraph/1');
   const parent=runs.find(run=>run.id==='module_root'),child=runs.find(run=>run.id==='module_leaf');
   const dependent=runs.find(run=>run.id==='module_root_independent');
   assert.ok(parent&&child&&dependent);parent.after=[child.id];dependent.after=[parent.id];
@@ -738,6 +749,12 @@ async function finish(version,first){
   assert.equal(merged.phase,'merged');assert.equal(merged.basedOn,expectedBase);
   assert.deepEqual(merged.binding,{docsCommit:null,hostCommit:hostBeforeMerge,docsAnchor:version,codeBase:confirmed.binding.codeBase});
   assert.equal(selected.acceptance.check.passed,true);
+  const historicalInspection=await ok('version.inspect',{version});
+  assert.deepEqual(historicalInspection.acceptance.required_runs,required);
+  assert.ok(historicalInspection.acceptance.complete);
+  const oldTest=(await ok('generation.status',{version})).items.find(item=>item.target_file===targets[rootTest]);
+  assert.equal(oldTest.tdd_root,rootTest);
+  assert.equal(Object.hasOwn(oldTest,'owner_chunk_id'),false);
   assert.deepEqual(selected.acceptance.evidence.map(item=>item.id).sort(),final.map(item=>item.evidence_id).sort());
   assert.equal(assertSuccessfulRound(selected.acceptance.ledger.records,final,version,codeFingerprint,'version.confirm'),finalRound);
   assert.ok(selected.acceptance.evidence.every(item=>item.status==='passed'&&item.exitCode===0&&item.logRef===null));
@@ -902,6 +919,7 @@ describe("quality_version_readview_tests", () => {
 describe("module_versioning_version_readview_tests", () => {
   it("reads all actual layer phases, independent parent failure, merged numeric history and rollback despite a retained later tag", { timeout: 600_000 }, async () => {
     await fixture(async ({ root, home, project }) => {
+      useOriginalGraph(project);
       const script = path.join(home, "readview-lifecycle.mjs");
       fs.writeFileSync(script, READVIEW_FLOW_PLANNER + "\n" + READVIEW_FLOW_CONTROLLER);
       const result = await runReadviewLifecycle(script, project);
@@ -921,6 +939,7 @@ describe("module_versioning_version_readview_tests", () => {
   it("reads exact sources and actions for two same-file FSD targets across two PRD confirmations", { timeout: 180_000 }, async () => {
     await fixture(async ({ root, project }) => {
       const version = { kind: "version", id: VERSION } as const;
+      useOriginalGraph(project);
       const prd = "[PRD]-readview_targets", fsd = "[FSD]-readview_targets";
       const consumerSource = prd + ":consumer", providerSource = prd + ":provider";
       const consumer = fsd + ":consumer", provider = fsd + ":provider", test = fsd + ":TEST";
@@ -1084,6 +1103,222 @@ describe("module_versioning_version_readview_tests", () => {
       expect(await observe("fsd-creating", "modify", [ready(secondConsumer)])).toEqual(secondActions);
       await accept(consumer, []);
       expect(await observe("fsd-creating", "modify", [])).toEqual(secondActions);
+    });
+  });
+  it("reads direct file owners and sparse changes from the selected working and merged graphs", { timeout: 180_000 }, async () => {
+    await fixture(async ({ root, project }) => {
+      const prd = "[PRD]-readview_roles", requirement = prd + ":format";
+      const parent = "[FSD]-readview_roles", parentDuty = parent + ":display", parentTest = parent + ":TEST";
+      const leaf = "[FSD]-readview_roles-display", leafDuty = leaf + ":format", leafTest = leaf + ":TEST";
+      const implementation = "[TDD]-readview_format", format = implementation + ":format", unitTest = implementation + ":TEST";
+      const prdFile = "prd/" + prd + ".md", parentFile = "fsd/" + parent + ".md";
+      const leafFile = "fsd/" + leaf + ".md", tddFile = "tdd/" + implementation + ".md";
+      const implementationPath = "src/readview-format.cjs", unitPath = "tests/readview-format-unit.cjs";
+      const leafPath = "tests/readview-display-module.cjs", parentPath = "tests/readview-root-module.cjs";
+      const request = "对普通制品、文件单测和两层模块验收分别核对实际文件、状态及历史。";
+      const version = { kind: "version", id: VERSION } as const;
+      const work = { kind: "version", id: "v1.1" } as const;
+      const baseline = { kind: "baseline" } as const;
+      const snapshot = async (selected: Protocol.VersionRef) =>
+        data(await readSpecSnapshot({ project, version: selected }), "read graph for " + JSON.stringify(selected));
+      const emptyGraph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
+        artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
+        interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
+      const coverage = (test: string, kind: Specs.TestCoverage["kind"], subject: string, run: string): Specs.TestCoverage => ({
+        test, kind, subjects: [subject], testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: run, scenario: null }],
+      });
+      const writeDesign = async (scope: Parameters<typeof reviewLayer>[0]["scope"], graph: Specs.GraphDelta,
+        chunks: { id: string; role: Specs.NodeFact["role"]; body: string }[]) => {
+        const layer = scope.kind === "decompose" ? "fsd" : scope.kind;
+        const input = { project, layer, request };
+        const discussion = data(await reviewLayer({ ...input, scope }), "discuss " + scope.file);
+        graph.nodes.set = chunks.map(({ id, role }) => ({ id, file: scope.file, layer, role,
+          containingChunk: role === "root" ? null : chunks[0]!.id }));
+        const decisions: Specs.Decision[] = chunks.map(({ id, body }, index) => ({ id, action: "add", reason: request,
+          placement: { file: scope.file, after: chunks[index - 1]?.id ?? null }, content: "<!-- @id:" + id + " -->\n" + body + "\n" }));
+        data(await applyLayerDecision({ ...input, contextToken: discussion.contextToken, changes: { graph, decisions } }),
+          "apply " + scope.file);
+      };
+      const confirm = async (layer: Protocol.Layer) => {
+        expect(data(await confirmLayer({ project, layer }), "confirm " + layer).phase).toBe(layer + "-confirm");
+      };
+      const versionStatus = (id: string) => executeOperation(root, "version.status", { version: id }) as Promise<VersionStatus>;
+      const generationStatus = (id: string) => executeOperation(root, "generation.status", { version: id }) as Promise<GenerationStatus>;
+      const inspect = (id: string) => executeOperation(root, "version.inspect", { version: id }) as Promise<VersionInspection & EvolutionInspection>;
+
+      expect(await snapshot(baseline)).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], artifacts: [], testCoverage: [] });
+      data(await openVersion({ project, version: VERSION }), "open the new-format project");
+      await writeDesign({ kind: "prd", file: prdFile }, emptyGraph(), [
+        { id: prd, role: "root", body: "## 规格状态产品\n按实际文件展示来源。" },
+        { id: requirement, role: "responsibility", body: "## 显示阶段\n**用户故事:** 作为维护者，我希望读取阶段与其证明文件。\n### 验收标准\n1. WHEN 阶段已确认 THEN 系统 SHALL 显示其实际状态。" },
+      ]);
+      await confirm("prd");
+      const parentCoverage = coverage(parentTest, "module", parentDuty, "readview_parent");
+      const parentGraph = emptyGraph();
+      parentGraph.add.push({ src: prd, dst: parent, rel: "derives" });
+      parentGraph.artifactBindings.set.push({ owner: parentTest, target: parentPath });
+      parentGraph.testCoverage.set.push(parentCoverage);
+      await writeDesign({ kind: "fsd", file: parentFile, parent: prd }, parentGraph, [
+        { id: parent, role: "root", body: "## 版本状态模块\n### 对外接口\n" },
+        { id: parentDuty, role: "responsibility", body: "## 展示子模块\n子模块负责格式化阶段。\n### 对外接口\n" },
+        { id: parentTest, role: "test", body: "## TEST 根模块验收\n1. WHEN 组合阶段显示 THEN 验收 SHALL 核对两个阶段的完整输出顺序。\n### 对外接口\n" },
+      ]);
+      const leafCoverage = coverage(leafTest, "module", leafDuty, "readview_leaf");
+      const leafGraph = emptyGraph();
+      leafGraph.add.push({ src: parentDuty, dst: leaf, rel: "decomposes" });
+      leafGraph.artifactBindings.set.push({ owner: leafTest, target: leafPath });
+      leafGraph.testCoverage.set.push(leafCoverage, { ...parentCoverage, childTests: [leafTest] });
+      await writeDesign({ kind: "decompose", file: leafFile, parent: parentDuty, childRoot: leaf }, leafGraph, [
+        { id: leaf, role: "root", body: "## 显示模块\n### 对外接口\n" },
+        { id: leafDuty, role: "responsibility", body: "## 阶段格式\n显示已确认或工作中的阶段。\n### 对外接口\n" },
+        { id: leafTest, role: "test", body: "## TEST 叶模块验收\n1. WHEN 格式化阶段 THEN 验收 SHALL 核对阶段文本及非法输入。\n### 对外接口\n" },
+      ]);
+      await confirm("fsd");
+      const tddGraph = emptyGraph();
+      tddGraph.add.push({ src: leafDuty, dst: implementation, rel: "details" });
+      tddGraph.artifactBindings.set.push({ owner: implementation, target: implementationPath }, { owner: unitTest, target: unitPath });
+      tddGraph.testCoverage.set.push(coverage(unitTest, "unit", implementation, "readview_unit"), { ...leafCoverage, unitTargets: [unitTest] });
+      const tddScope = { kind: "tdd", file: tddFile, parent: leafDuty } as const;
+      await writeDesign(tddScope, tddGraph, [
+        { id: implementation, role: "root", body: "## 阶段显示文件\n严格接收字符串阶段名称。" },
+        { id: format, role: "responsibility", body: "## 结果格式\n返回 stage: 前缀和原阶段名称。" },
+        { id: unitTest, role: "test", body: "## TEST 文件验证\n1. WHEN 输入 confirmed THEN 单测 SHALL 核对精确的 stage:confirmed 输出。" },
+      ]);
+      // The implementation birth supplies unit coverage for the existing leaf TEST. Confirm the affected designs through their own scopes.
+      data(await reopenLayer({ project, layer: "fsd" }), "reopen module coverage for its newly linked unit");
+      await writeDesign({ kind: "fsd", file: parentFile, parent: prd }, emptyGraph(), []);
+      await writeDesign({ kind: "decompose", file: leafFile, parent: parentDuty, childRoot: leaf }, emptyGraph(), []);
+      await confirm("fsd");
+      await writeDesign(tddScope, emptyGraph(), []);
+      await confirm("tdd");
+
+      const subjects = [prd, requirement, parent, parentDuty, parentTest, leaf, leafDuty, leafTest, implementation, format, unitTest].sort();
+      const working = data(await queryProjectState({ project }), "working version state after design");
+      expect(working.version?.chunkStates.map(({ id, state, action }) => [id, state, action]).sort())
+        .toEqual(subjects.map((id) => [id, "committed", "add"]));
+      const workingStatus = await versionStatus(VERSION);
+      expect(workingStatus).toMatchObject({ phase: "tdd-confirm", graph_schema: "ait-specgraph/2" });
+      expect(workingStatus.by_action).toEqual({ add: 11 });
+      expect([...workingStatus.committed].sort()).toEqual(subjects);
+      const activeGraph = await snapshot(version);
+      expect(activeGraph.edges).toEqual(expect.arrayContaining([
+        { src: prd, dst: parent, rel: "derives" }, { src: parentDuty, dst: leaf, rel: "decomposes" },
+        { src: leafDuty, dst: implementation, rel: "details" },
+      ]));
+      expect(activeGraph.edges).toHaveLength(3);
+      expect(activeGraph.chunks.filter(({ file }) => file === tddFile).map(({ id, role, containingChunk }) => ({ id, role, containingChunk })))
+        .toEqual(expect.arrayContaining([
+          { id: implementation, role: "root", containingChunk: null }, { id: format, role: "responsibility", containingChunk: implementation },
+          { id: unitTest, role: "test", containingChunk: implementation },
+        ]));
+      expect(activeGraph.testCoverage).toEqual(expect.arrayContaining([
+        { ...parentCoverage, childTests: [leafTest] }, { ...leafCoverage, unitTargets: [unitTest] },
+        coverage(unitTest, "unit", implementation, "readview_unit"),
+      ]));
+      expect(activeGraph.testCoverage).toHaveLength(3);
+      const artifacts = [
+        { id: implementation, file: tddFile, target: implementationPath, kind: "tdd-root", bytes:
+          "exports.format = stage => { if (typeof stage !== 'string') throw new TypeError('stage'); return 'stage:' + stage; };\n" },
+        { id: unitTest, file: tddFile, target: unitPath, kind: "tdd-test", bytes:
+          "require('node:assert/strict').equal(require('../src/readview-format.cjs').format('confirmed'), 'stage:confirmed');\n" },
+        { id: leafTest, file: leafFile, target: leafPath, kind: "fsd-test", bytes:
+          "const assert = require('node:assert/strict'); const { format } = require('../src/readview-format.cjs'); assert.equal(format('working'), 'stage:working'); assert.throws(() => format(null), TypeError);\n" },
+        { id: parentTest, file: parentFile, target: parentPath, kind: "fsd-test", bytes:
+          "const assert = require('node:assert/strict'); const { format } = require('../src/readview-format.cjs'); assert.equal(['working', 'confirmed'].map(format).join(' / '), 'stage:working / stage:confirmed');\n" },
+      ] as const;
+      const ownerFields = (artifact: (typeof artifacts)[number]) => ({ owner_chunk_id: artifact.id, owner_file: artifact.file,
+        owner_kind: artifact.kind, target_file: artifact.target });
+      const assertGeneration = async (id: string, generated: boolean) => {
+        const status = await generationStatus(id);
+        expect(status.items).toHaveLength(artifacts.length);
+        for (const artifact of artifacts) {
+          const item = status.items.find(({ target_file }) => target_file === artifact.target);
+          expect(item).toMatchObject({ ...ownerFields(artifact), receipt_present: generated,
+            delivery_present: generated, artifact_state: generated ? "loaded" : "absent" });
+          if (artifact.kind === "tdd-root") expect(item).toHaveProperty("tdd_root", implementation);
+          else expect(item).not.toHaveProperty("tdd_root");
+        }
+      };
+      await assertGeneration(VERSION, false);
+      for (const artifact of artifacts) {
+        const delivery = await executeOperation(root, "delivery.prepare", { version: VERSION, ownerChunkId: artifact.id }) as MemoryDelivery;
+        expect(delivery).toMatchObject(ownerFields(artifact));
+        const target = path.join(root, artifact.target);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, artifact.bytes);
+        const receipt = await executeOperation(root, "generation.registerReceipt", { generationToken: delivery.generation_token });
+        expect(receipt).toMatchObject({ ...ownerFields(artifact), artifact_sha256: hash(Buffer.from(artifact.bytes)) });
+      }
+      await assertGeneration(VERSION, true);
+      const current = data(await queryProjectState({ project }), "current evidence for direct owners");
+      expect(current.generation?.receipts.map(({ owner, ownerFile, target, artifactAction }) => ({ owner, ownerFile, target, artifactAction })))
+        .toEqual(expect.arrayContaining(artifacts.map(({ id, file, target }) => ({ owner: id, ownerFile: file, target, artifactAction: "write" }))));
+      expect(current.generation?.receipts).toHaveLength(artifacts.length);
+      const runs = [
+        { id: "readview_unit", testChunkId: unitTest, target: unitPath },
+        { id: "readview_leaf", testChunkId: leafTest, target: leafPath },
+        { id: "readview_parent", testChunkId: parentTest, target: parentPath },
+      ];
+      const requiredRuns = runs.map(({ id, testChunkId }) => ({ id, test_chunk: testChunkId, scenario_chunk: null }));
+      const currentRuns = (await inspect(VERSION)).acceptance?.required_runs;
+      expect(currentRuns).toEqual(expect.arrayContaining(requiredRuns));
+      expect(currentRuns).toHaveLength(runs.length);
+      expect(currentRuns?.every((run) => !Object.hasOwn(run, "test_tdd_root"))).toBe(true);
+      await executeOperation(root, "acceptance.set", { command: "node", plan: { protocol: "spec-evolution/1", version: VERSION,
+        runs: runs.map(({ id, testChunkId, target }) => ({ id, testChunkId, command: '"' + process.execPath + '" "' + target + '"' })) } });
+      expect(await executeOperation(root, "version.confirm", { version: VERSION })).toMatchObject({
+        acceptance: { ran: true, passed: true, exitCode: 0 },
+      });
+      await executeOperation(root, "version.merge", { version: VERSION });
+      expect((await snapshot(baseline)).artifacts).toEqual(activeGraph.artifacts);
+      data(await openVersion({ project, version: work.id }), "open a working version from the merged direct graph");
+      const opened = await versionStatus(work.id);
+      expect(opened).toMatchObject({ phase: "empty", graph_schema: "ait-specgraph/2", working: [], committed: [] });
+      expect(opened.by_action).toEqual({});
+      const inherited = await snapshot(work);
+      const priorChunk = inherited.chunks.find(({ id }) => id === requirement);
+      const priorDocument = inherited.documents.find(({ file }) => file === prdFile);
+      const range = priorDocument?.chunks.find(({ id }) => id === requirement);
+      if (priorChunk === undefined || priorDocument === undefined || range === undefined) {
+        throw new Error("The selected parent has no exact source for the requirement");
+      }
+      const nextRequest = "在原需求身份上补充工作阶段的表现。";
+      const discussion = data(await reviewLayer({ project, layer: "prd", request: nextRequest, scope: { kind: "prd", file: prdFile } }),
+        "discuss the inherited requirement in the next version");
+      data(await applyLayerDecision({ project, layer: "prd", request: nextRequest, contextToken: discussion.contextToken, changes: {
+        decisions: [{ id: requirement, action: "modify", reason: nextRequest,
+          before: { file: prdFile, documentSha256: priorDocument.sha256, range },
+          content: priorChunk.content + "\n明确保留工作阶段的原名称。\n" }], graph: emptyGraph(),
+      } }), "modify only the concrete requirement");
+      const readBefore = tree(root);
+      const nextStatus = await versionStatus(work.id);
+      expect(nextStatus).toMatchObject({ phase: "prd-creating", graph_schema: "ait-specgraph/2", working: [requirement], committed: [] });
+      expect(nextStatus.by_action).toEqual({ modify: 1 });
+      const mergedStatus = await versionStatus(VERSION);
+      expect(mergedStatus).toMatchObject({ phase: "merged", graph_schema: "ait-specgraph/2" });
+      expect(mergedStatus.by_action).toEqual({ add: 11 });
+      expect([...mergedStatus.committed].sort()).toEqual(subjects);
+      const currentGraph = await snapshot(work), archivedGraph = await snapshot(version);
+      expect(currentGraph.artifacts).toEqual(activeGraph.artifacts);
+      expect(archivedGraph.testCoverage).toEqual(activeGraph.testCoverage);
+      expect(currentGraph.chunks.find(({ id }) => id === requirement)?.content).toContain("明确保留工作阶段的原名称。");
+      expect(archivedGraph.chunks.find(({ id }) => id === requirement)?.content).toBe(priorChunk.content);
+      expect(data(await queryProjectState({ project }), "active inherited version").version).toMatchObject({ version: work.id, basedOn: VERSION });
+      const historical = data(await queryHistory({ project, version: VERSION }), "explicit history while another version is active");
+      expect(historical.versions.find(({ version: id }) => id === VERSION)).toMatchObject({ phase: "merged", basedOn: null });
+      expect(historical.generation?.receipts).toEqual(current.generation?.receipts);
+      expect((await inspect(VERSION)).acceptance).toMatchObject({ complete: true, required_runs: expect.arrayContaining(requiredRuns),
+        evidence: expect.arrayContaining(runs.map(({ id, testChunkId }) => expect.objectContaining({
+          run_id: id, test_chunk: testChunkId, status: "passed", exit_code: 0,
+        }))),
+      });
+      await assertGeneration(VERSION, true);
+      const inheritedArtifacts = (await generationStatus(work.id)).items;
+      expect(inheritedArtifacts).toHaveLength(artifacts.length);
+      for (const artifact of artifacts) {
+        expect(inheritedArtifacts.find(({ target_file }) => target_file === artifact.target)).toMatchObject(ownerFields(artifact));
+      }
+      expect(tree(root)).toEqual(readBefore);
     });
   });
 });
@@ -1264,26 +1499,64 @@ describe("unit_session_context", () => {
   it("reads all four original actions from saved spec-evolution history", { timeout: 120_000 }, async () => {
     await fixture(async ({ root, project }) => {
       // A merged archive input for the historical reader. Current writes are exercised separately.
+      const baseline = { kind: "baseline" } as const;
+      const version = { kind: "version", id: VERSION } as const;
       const prd = "[PRD]-archived_actions", file = "prd/[PRD]-archived_actions.md";
       const added = prd + ":added", changed = prd + ":changed", deleted = prd + ":deleted";
-      const chunk = (id: string, title: string) => "<!-- @id:" + id + " -->\n## " + title + "\n";
-      const baseText = chunk(prd, "Archived requirements") + chunk(changed, "Original requirement") + chunk(deleted, "Old requirement");
-      const parsed = data(parseSpecDocument({ file, version: { kind: "baseline" }, content: baseText }), "original archived PRD bytes");
-      const oldSource = (id: string): Specs.ChunkSourceRef => {
-        const range = parsed.document.chunks.find((entry) => entry.id === id);
-        if (range === undefined) throw new Error("Archived fixture is missing " + id);
-        return { file, documentSha256: parsed.document.sha256, range };
+      const rootText = "<!-- @id:" + prd + " -->\n## Archived requirements\n";
+      const requirementText = (id: string, title: string, outcome: string) =>
+        "<!-- @id:" + id + " -->\n## " + title + "\n" +
+        "**用户故事:** 作为维护者，我希望读取当前的需求结果。\n" +
+        "### 验收标准\n1. WHEN 查看需求 THEN 系统 SHALL " + outcome + "。\n";
+      const baseText = rootText + requirementText(changed, "Original requirement", "显示原规则") +
+        requirementText(deleted, "Old requirement", "显示旧条目");
+      const addedText = requirementText(added, "New requirement", "显示新增条目");
+      const changedText = requirementText(changed, "Revised requirement", "显示修订后的规则");
+      const writeOriginal = (selected: Protocol.VersionRef, content: string): Specs.Snapshot => {
+        const { document, chunks } = data(parseSpecDocument({ file, version: selected, content }), "parse the historical fixture document");
+        const semantic: Omit<Specs.Snapshot, "revision"> = {
+          profile: "spec-evolution/1", project, version: selected, documents: [document], edges: [], artifacts: [],
+          testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [],
+          chunks: chunks.map((entry) => ({ ...entry, file, layer: "prd", containingChunk: entry.id === prd ? null : prd,
+            role: entry.id === prd ? "root" : "responsibility" })),
+        };
+        const revision = data(hashSnapshot(semantic), "hash the original-format fixture snapshot");
+        const { index, graph } = data(projectIndexedDeltaBase({ ...semantic, revision }), "project the archived graph and index");
+        const suffix = selected.kind === "baseline" ? "" : "-" + selected.id;
+        const docsRoot = selected.kind === "baseline" ? project.docsRoot : path.join(path.dirname(project.docsRoot), "versions", selected.id);
+        const documentPath = path.join(docsRoot, file);
+        fs.mkdirSync(path.dirname(documentPath), { recursive: true });
+        fs.writeFileSync(documentPath, content);
+        fs.writeFileSync(path.join(project.metaRoot, "specgraph" + suffix + ".yaml"),
+          data(encodeIndexedGraph(graph), "encode the original graph"));
+        fs.writeFileSync(path.join(project.metaRoot, "chunks-index" + suffix + ".yaml"),
+          data(encodeIndexedIndex(index), "encode the original document index"));
+        return { ...semantic, revision };
       };
-      const addedText = chunk(added, "New requirement"), changedText = chunk(changed, "Revised requirement");
-      const baseRevision = hash(Buffer.from(baseText));
-      const archivedText = chunk(prd, "Archived requirements") + changedText + addedText;
-      const candidateSemanticRevision = hash(Buffer.from(archivedText));
       const timestamp = "2025-01-02T03:04:05.000Z";
+      const metadata = data(versionMetadataLayout({ version: VERSION }), "locate the archive version metadata");
+      const metadataPath = path.join(project.cwd, metadata.projectPath);
+      const retiring = path.join(project.metaRoot, "spec-retiring");
+      fs.copyFileSync(path.join(retiring, "baseline.json"), path.join(retiring, VERSION + ".json"));
+      fs.writeFileSync(metadataPath, ["version: " + VERSION, "phase: empty", "created_at: " + JSON.stringify(timestamp), ""].join("\n"));
+      writeOriginal(baseline, baseText);
+      writeOriginal(version, baseText);
+      const original = data(await readMutationSnapshot({ project, version }), "read the actual archive prestate");
+      const originalDocument = original.semantic.documents.find((document) => document.file === file);
+      if (originalDocument === undefined) throw new Error("Archived fixture is missing the prestate document");
+      const oldSource = (id: string): Specs.ChunkSourceRef => {
+        const range = originalDocument.chunks.find((entry) => entry.id === id);
+        if (range === undefined) throw new Error("Archived fixture is missing " + id);
+        return { file, documentSha256: originalDocument.sha256, range };
+      };
+      const archivedText = rootText + changedText + addedText;
+      const candidate = writeOriginal(version, archivedText);
+      writeOriginal(baseline, archivedText);
+      const validation: Specs.ValidationInput = { stage: "prd", required: [prd, changed, added], pendingAllowed: true, policy: original.policy };
+      const report = data(validateSpec({ snapshot: candidate, validation }), "validate the archived PRD result");
+      expect(report.passed, JSON.stringify(report.issues)).toBe(true);
       const batch: Omit<Specs.ChangeBatch, "id"> = {
-        baseRevision, candidateSemanticRevision, reportFingerprint: hash(Buffer.from("historical validation report")),
-        validation: { stage: "prd", required: [prd, changed, deleted], pendingAllowed: true,
-          policy: { profile: "spec-evolution/1", strictCore: true, fingerprint: hash(Buffer.from("archive policy")),
-            configuredPolicy: { generationReceipts: "report", targetFileExistence: "warn", derivesResidue: "warn", artifactScopes: [] } } },
+        baseRevision: original.revision, candidateSemanticRevision: candidate.revision, reportFingerprint: report.fingerprint, validation,
         changes: { decisions: [
           { id: prd, action: "keep", reason: "Original root already covered the request", before: oldSource(prd) },
           { id: changed, action: "modify", reason: "Revised the original requirement", before: oldSource(changed), content: changedText },
@@ -1293,22 +1566,27 @@ describe("unit_session_context", () => {
           add: [], remove: [], artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
           interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } } },
       };
-      const id = data(hashChangeBatch(batch), "historical batch identity");
-      const archivedHistory: Specs.ChangeHistory = { protocol: "spec-change/1", basedOnRevision: baseRevision, batches: [{ id, ...batch }] };
+      const id = "chg-" + data(hashChangeBatch(batch), "historical change fingerprint");
+      const archivedHistory: Specs.ChangeHistory = { protocol: "spec-change/1", basedOnRevision: original.revision, batches: [{ id, ...batch }] };
       const historyRoot = path.join(project.metaRoot, "spec-history");
-      const metadataRoot = path.join(project.metaRoot, "versions");
       fs.mkdirSync(historyRoot, { recursive: true });
-      fs.mkdirSync(metadataRoot, { recursive: true });
-      fs.writeFileSync(path.join(historyRoot, VERSION + ".json"), JSON.stringify({ schema: "ait-spec-history/1", history: archivedHistory }));
-      fs.writeFileSync(path.join(metadataRoot, VERSION + ".yaml"), [
+      fs.writeFileSync(path.join(historyRoot, VERSION + ".json"), data(encodeIndexedHistory(archivedHistory), "encode the four archived actions"));
+      const archived = data(await readMutationSnapshot({ project, version }), "read the encoded archive and its mutation revision");
+      expect(archived.semantic.revision).toBe(candidate.revision);
+      expect(archived.history?.batches.map((entry) => entry.id)).toEqual([id]);
+      fs.writeFileSync(metadataPath, [
         "version: " + VERSION, "phase: merged", "created_at: " + JSON.stringify(timestamp), "merged_at: " + JSON.stringify(timestamp),
-        "lifecycle:", "  protocol: spec-lifecycle/1", "  mutationRevision: " + candidateSemanticRevision,
-        "  committedBatchIds:", "    - " + id, "  invalidatedBatchIds: []", "  startCheckpoint: " + baseRevision, "  checkpoints: {}", "",
+        "lifecycle:", "  protocol: spec-lifecycle/1", "  mutationRevision: " + archived.revision,
+        "  committedBatchIds:", "    - " + id, "  invalidatedBatchIds: []", "  startCheckpoint: " + original.revision, "  checkpoints: {}", "",
       ].join("\n"));
 
       const before = tree(root);
+      const graph = data(await readSpecSnapshot({ project, version }), "read the complete selected historical source");
+      expect(graph.graphSchema).toBeUndefined();
+      expect(graph.version).toEqual(version);
+      expect(graph.documents.map(({ file: sourceFile, content }) => [sourceFile, content])).toEqual([[file, archivedText]]);
       const snapshot = data(await readVersionSnapshot({ project, version: VERSION }), "selected archived changes");
-      expect(snapshot.phase).toBe("merged");
+      expect(snapshot).toMatchObject({ phase: "merged", version: VERSION, revision: archived.revision });
       expect(snapshot.chunkStates).toEqual([
         { id: prd, layer: "prd", state: "committed", action: "keep" },
         { id: changed, layer: "prd", state: "committed", action: "modify" },

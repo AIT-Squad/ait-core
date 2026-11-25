@@ -31,6 +31,9 @@ import { emptySpecState, SpecGraphStore } from "../specgraph/graph-model.js";
 import { readSpecSnapshot } from "../specgraph/snapshot.js";
 import { readRepositories } from "./repository-config.js";
 
+const DEFAULT_DOCS_GITIGNORE =
+  "versions/*/state.md\n.meta/snapshots/\n.ait/\n.meta/config.local.yaml\n.meta/acceptance/*/plan.local.json\n";
+
 export interface InitResult {
   createdFiles: string[];
   chunks: number;
@@ -337,12 +340,12 @@ export function initProject(cwd: string, opts?: InitOpts): InitResult {
 
   /**
    * initDocsRepo：docs 仓 git init + 基线提交；仓内 .gitignore 隔离
-   * 版本状态文件、快照/宿主状态/机器特定配置字段。
+   * 版本状态文件、快照、宿主状态以及本机配置和验收计划。
    */
   const initDocsRepo = (): void => {
     writeOnce(
       path.join(root.root, ".gitignore"),
-      "versions/*/state.md\n.meta/snapshots/\n.ait/\n.meta/config.local.yaml\n",
+      DEFAULT_DOCS_GITIGNORE,
     );
     if (fs.existsSync(path.join(root.root, ".git"))) {
       skipped.push(rel(path.join(root.root, ".git")));
@@ -904,7 +907,7 @@ export async function initializeProject(input: { cwd: Protocol.AbsolutePath; nam
       else changes.push({ path: relative, before: before.data, action: "write", bytes: Buffer.from(content), ...(mode === undefined ? {} : { afterMode: mode }) });
       return initSuccess(null);
     };
-    const ignore = append("project-docs/.gitignore", "versions/*/state.md\n.meta/snapshots/\n.ait/\n.meta/config.local.yaml\n"); if (!ignore.ok) return ignore;
+    const ignore = append("project-docs/.gitignore", DEFAULT_DOCS_GITIGNORE); if (!ignore.ok) return ignore;
     const wrapperWrite = append(toPosixRel(cwd, wrapper), initWrapper(entrypoint.data), false, isWindows() ? undefined : 0o755); if (!wrapperWrite.ok) return wrapperWrite;
     if (initPathKind(path.join(cwd, ".git")) !== "absent") {
       const before = initBefore(path.join(cwd, ".gitignore")); if (!before.ok) return before;

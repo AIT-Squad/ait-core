@@ -9,7 +9,7 @@ import {
   hashHistory, hashMutation, hashSnapshot, materializeSpecStorage,
   type ArtifactOriginals, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
-import { parseSpecDocument } from "../doc-model/chunk-parser.js";
+import { isLegalChunkId, parseSpecDocument } from "../doc-model/chunk-parser.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { decodeRecord, dumpModel } from "../foundation/yaml.js";
@@ -25,13 +25,14 @@ import {
 } from "../orchestration/generation-receipts.js";
 import type * as Protocol from "../protocol/types.js";
 import { extractTargetFile } from "../specgraph/graph-model.js";
-import { readMigrationArtifactSelection } from "../specgraph/model.js";
+import { readMigrationArtifactSelection, resolveArtifact } from "../specgraph/model.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import { runGitSync } from "../git/runner.js";
 import { verifyConfirmedTdd } from "./generation.js";
 import {
-  listLayerSourcePaths, readLayerOrigin, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
+  effectiveVersionBatches, layerFileDesignFingerprint, listLayerSourcePaths, readLayerOrigin, readLayerSource,
+  readLayerWorkingState, readVersionChangeSource, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
   type VersionState,
 } from "./version-manager.js";
 
@@ -47,7 +48,7 @@ type Effect = "none" | "rolled-back" | "partial";
 export type RevertTarget =
   | { kind: "discard"; version: Protocol.VersionId }
   | { kind: "merged"; version: Protocol.VersionId }
-  | { kind: "artifacts"; version: Protocol.VersionId; tdds: Protocol.SpecFile[] };
+  | { kind: "artifacts"; version: Protocol.VersionId; tdds?: Protocol.SpecFile[]; owners?: Protocol.ChunkId[] };
 
 export interface RevertPlan {
   target: RevertTarget;
@@ -79,11 +80,12 @@ interface RevertSelection {
 
 function success<T>(data: T): Protocol.Result<T> { return { ok: true, data }; }
 function failure(code: Protocol.ErrorCode, error: string, options: {
-  file?: string; field?: string; issues?: Protocol.Issue[]; retryable?: boolean; effect?: Effect;
+  file?: string; chunk?: string; field?: string; issues?: Protocol.Issue[]; retryable?: boolean; effect?: Effect;
 } = {}): Protocol.Failure {
   return { ok: false, code, error, details: {
     issues: options.issues ?? [{ code, message: error, severity: "block",
       ...(options.file === undefined ? {} : { file: options.file }),
+      ...(options.chunk === undefined ? {} : { chunk: options.chunk }),
       ...(options.field === undefined ? {} : { field: options.field }) }],
     retryable: options.retryable ?? false, effect: options.effect ?? "none",
   } };
@@ -153,20 +155,29 @@ function canonicalTarget(value: unknown): Protocol.Result<RevertTarget> {
   if (record.kind === "discard" || record.kind === "merged")
     return exactKeys(record, ["kind", "version"]) ? success({ kind: record.kind, version: record.version })
       : failure("USAGE_ERROR", "target has unknown fields", { field: "target" });
-  if (record.kind !== "artifacts" || !exactKeys(record, ["kind", "version", "tdds"]) ||
-      !Array.isArray(record.tdds) || record.tdds.length === 0 || Object.keys(record.tdds).length !== record.tdds.length)
-    return failure("USAGE_ERROR", "artifacts requires a nonempty, unique list of TDD files", { field: "target.tdds" });
-  const tdds: string[] = [];
-  for (let index = 0; index < record.tdds.length; index += 1) {
-    const tdd: unknown = record.tdds[index];
-    if (!Object.hasOwn(record.tdds, index) || !canonicalRelative(tdd) || !tdd.startsWith("tdd/") ||
-        !tdd.endsWith(".md") || tdd.includes(":") || path.posix.basename(tdd) === ".md")
-      return failure("USAGE_ERROR", "target.tdds must contain canonical TDD SpecFiles", { field: `target.tdds[${index}]` });
-    if (tdds.some((other) => pathIdentity(other) === pathIdentity(tdd)))
-      return failure("USAGE_ERROR", "target.tdds must be unique", { field: "target.tdds" });
-    tdds.push(tdd);
+  const hasTdds = Object.hasOwn(record, "tdds"), hasOwners = Object.hasOwn(record, "owners");
+  if (record.kind !== "artifacts" || hasTdds === hasOwners)
+    return failure("USAGE_ERROR", "artifacts requires exactly one of tdds or owners", { field: "target" });
+  const field = hasTdds ? "tdds" : "owners";
+  const values = record[field];
+  if (!exactKeys(record, ["kind", "version", field]) || !Array.isArray(values) || values.length === 0 ||
+      Object.keys(values).length !== values.length)
+    return failure("USAGE_ERROR", `target.${field} must be a nonempty list`, { field: `target.${field}` });
+  const selected: string[] = [], identities = new Set<string>();
+  for (let index = 0; index < values.length; index += 1) {
+    const item: unknown = values[index];
+    const valid = hasTdds ? canonicalRelative(item) && item.startsWith("tdd/") && item.endsWith(".md") &&
+      !item.includes(":") && path.posix.basename(item) !== ".md" : typeof item === "string" && isLegalChunkId(item);
+    if (!Object.hasOwn(values, index) || typeof item !== "string" || !valid)
+      return failure("USAGE_ERROR", `target.${field} has an invalid entry`, { field: `target.${field}[${index}]` });
+    const identity = hasTdds ? relativeIdentity(item) : item;
+    if (identities.has(identity))
+      return failure("USAGE_ERROR", `target.${field} must be unique`, { field: `target.${field}` });
+    identities.add(identity);
+    selected.push(item);
   }
-  return success({ kind: "artifacts", version: record.version, tdds: tdds.sort(compare) });
+  return success({ kind: "artifacts", version: record.version,
+    ...(hasTdds ? { tdds: selected.sort(compare) } : { owners: selected.sort(compare) }) });
 }
 async function readVersionMeta(project: Protocol.ProjectContext, version: Protocol.VersionId): Protocol.AsyncResult<VersionMetaState> {
   const layout = versionMetadataLayout({ version }); if (!layout.ok) return layout;
@@ -272,8 +283,8 @@ function planMigrationArtifactRestore(input: {
   for (const [artifactPath, after] of selected) expected.set(artifactPath, { path: artifactPath, sha256: after });
   const artifactStates: typeof migration.artifactStates = [];
   for (const state of migration.artifactStates) {
-    const bindings = state.targetTddRoot === null ? []
-      : input.snapshot.semantic.artifacts.filter((binding) => binding.owner === state.targetTddRoot);
+    const owner = state.targetOwnerChunk ?? state.targetTddRoot ?? null;
+    const bindings = owner === null ? [] : input.snapshot.semantic.artifacts.filter((binding) => binding.owner === owner);
     if (bindings.length > 1) {
       return failure("TARGET_NOT_UNIQUE", `migration restore state has multiple target bindings: ${state.sourcePath}`, {
         file: state.sourcePath,
@@ -297,7 +308,7 @@ function planMigrationArtifactRestore(input: {
     }
     const dispositions = migration.dispositions.artifacts.filter((disposition) =>
       disposition.source_path === state.sourcePath && disposition.before_sha256 === state.beforeSha256
-      && disposition.action === state.action && disposition.target_tdd_root === state.targetTddRoot);
+      && disposition.action === state.action && (disposition.target_owner_chunk ?? disposition.target_tdd_root ?? null) === owner);
     const actual = expected.get(currentPath);
     if (dispositions.length !== 1 || actual === undefined) {
       return failure("MIGRATION_STALE", `migration restore state does not match its approved disposition: ${state.sourcePath}`, {
@@ -338,8 +349,9 @@ function planMigrationArtifactRestore(input: {
   const semanticRevision = hashSnapshot(semantic);
   if (!semanticRevision.ok) return semanticRevision;
   const afterSemantic: Specs.Snapshot = { ...semantic, revision: semanticRevision.data };
-  const required = uniqueSorted(afterSemantic.chunks.filter((chunk) => chunk.layer === "tdd")
-    .map((chunk) => chunk.id));
+  const required = uniqueSorted(afterSemantic.graphSchema === "ait-specgraph/2"
+    ? input.target.owners ?? []
+    : afterSemantic.chunks.filter((chunk) => chunk.layer === "tdd").map((chunk) => chunk.id));
   if (required.length === 0) {
     return failure("TDD_NOT_CONFIRMED", "Migration artifact restore bookkeeping requires real TDD validation subjects");
   }
@@ -373,21 +385,29 @@ function planMigrationArtifactRestore(input: {
 
 
 function affectedScopeIds(
-  snapshot: Specs.Snapshot, tdds: readonly string[], paths: readonly string[], records: AcceptanceRecords,
+  snapshot: Specs.Snapshot, selection: { tdds: readonly string[]; owners: readonly string[] },
+  paths: readonly string[], records: AcceptanceRecords,
 ): string[] {
-  const selected = new Set(tdds), artifacts = new Set(paths), sources = new Set<string>(), tests = new Set<string>();
-  const chunks = [...snapshot.chunks, ...(snapshot.migration?.sourceChunks ?? [])];
-  const coverage = [...snapshot.testCoverage, ...(snapshot.migration?.sourceTestCoverage ?? [])];
-  for (const slice of snapshot.retiring) {
-    for (const chunk of slice.chunks) chunks.push(chunk);
-    for (const entry of slice.testCoverage) coverage.push(entry);
+  const selected = new Set(selection.tdds), artifacts = new Set(paths), sources = new Set(selection.owners), tests = new Set<string>();
+  const legacy = selected.size > 0;
+  const coverage = [...snapshot.testCoverage];
+  if (legacy) {
+    const chunks = [...snapshot.chunks, ...(snapshot.migration?.sourceChunks ?? [])];
+    for (const entry of snapshot.migration?.sourceTestCoverage ?? []) coverage.push(entry);
+    for (const slice of snapshot.retiring) {
+      for (const chunk of slice.chunks) chunks.push(chunk);
+      for (const entry of slice.testCoverage) coverage.push(entry);
+    }
+    for (const chunk of chunks) if (selected.has(chunk.file)) sources.add(chunk.id);
   }
-  for (const chunk of chunks) if (selected.has(chunk.file)) sources.add(chunk.id);
+  for (const entry of coverage) if (sources.has(entry.test)) tests.add(entry.test);
   const targets = new Map(records.evidence.map((item) => [item.id, item.target]));
+  for (const item of records.inherited ?? []) targets.set(item.reference.id, item.evidence.target);
   const active = new Set(records.ledger.activeIds);
   for (const record of records.ledger.records) {
     if (!active.has(record.id) || !record.manifest.sources.some((source) =>
-      source.kind === "chunk" && sources.has(source.id) || source.kind === "artifact" && artifacts.has(source.id))) continue;
+      source.kind === "artifact" && artifacts.has(source.id) ||
+      legacy && source.kind === "chunk" && sources.has(source.id))) continue;
     const target = targets.get(record.id);
     if (target !== undefined) tests.add(target);
   }
@@ -408,11 +428,6 @@ function affectedScopeIds(
 async function verifyConfirmedRestoreTdd(
   mutation: Specs.MutationSnapshot, state: VersionState, tdd: Protocol.SpecFile,
 ): Protocol.AsyncResult<null> {
-  const snapshot = mutation.semantic;
-  if (!snapshot.chunks.some((chunk) => chunk.file === tdd)) {
-    const retiring = resolveRetiringBeforeSnapshot({ snapshot, tdd });
-    return retiring.ok ? success(null) : retiring;
-  }
   const confirmed = await verifyConfirmedTdd(mutation, state, tdd);
   if (confirmed.ok || confirmed.code !== "TDD_NOT_CONFIRMED") return confirmed;
   return failure("PHASE_NOT_OPEN", `TDD is not fully confirmed: ${tdd}`, { file: tdd });
@@ -456,7 +471,10 @@ async function ledgerCleanupPaths(project: Protocol.ProjectContext, version: str
       paths.push(`${base}/records/${sha256(record.id)}.json`);
       if (kind !== "acceptance") continue;
       const decoded = decodeRecord({ format: "json", bytes: record.payload }); if (!decoded.ok) return decoded;
-      const payload = plainRecord(decoded.data.value), evidence = plainRecord(payload?.evidence);
+      const payload = plainRecord(decoded.data.value);
+      // Inherited evidence references earlier results and owns no log in this round.
+      if (payload?.schema === "acceptance-reference/1") continue;
+      const evidence = plainRecord(payload?.evidence);
       if (payload?.schema !== "ait-acceptance-result/1" || evidence === null ||
           !(evidence.logRef === null || typeof evidence.logRef === "string"))
         return failure("SOURCE_INVALID", "Acceptance record has no readable owned log reference", { file: `${base}/records/${sha256(record.id)}.json` });
@@ -526,40 +544,196 @@ async function discardCleanup(input: {
   return deletePaths(input.project, files);
 }
 
+type ArtifactRevertTarget = Extract<RevertTarget, { kind: "artifacts" }>;
+type OriginalEntry = ArtifactOriginals["entries"][number];
+
+function findArtifactOriginal(
+  originals: ArtifactOriginals, binding: { owner: Protocol.ChunkId; target: Protocol.ProjectPath }, file: Protocol.SpecFile,
+): Protocol.Result<OriginalEntry> {
+  const entry = originals.entries.find((original) => original.target === binding.target);
+  if (entry === undefined)
+    return failure("SOURCE_MISSING", "Selected artifact has no original in this round", { file: binding.target, chunk: binding.owner });
+  if (entry.owner !== binding.owner || (entry.ownerFile ?? entry.tdd) !== file)
+    return failure("TARGET_NOT_UNIQUE", "Selected artifact original belongs to another owner", { file: binding.target, chunk: binding.owner });
+  return success(entry);
+}
+
+async function verifyConfirmedModuleTest(
+  mutation: Specs.MutationSnapshot, meta: VersionMetaState, file: Protocol.SpecFile, owner: Protocol.ChunkId,
+): Protocol.AsyncResult<null> {
+  const { semantic, history } = mutation;
+  const { project, version } = semantic;
+  if (version.kind !== "version") return failure("SOURCE_INVALID", "Module TEST requires a working version", { file });
+  const working = await readLayerWorkingState({ project, version: version.id });
+  if (!working.ok) return working;
+  if (working.data === null || meta.meta.lifecycle?.protocol !== "spec-lifecycle/2" ||
+      working.data.state.base.revision !== meta.meta.lifecycle.baseRevision)
+    return failure("SOURCE_INVALID", "Module TEST has no matching version source", { file });
+  const { state } = working.data;
+  const committed = effectiveVersionBatches({ meta: meta.meta, history });
+  if (!committed.ok) return committed;
+  const pending = state.pending.some((issue) => issue.code === "IMPACT_PENDING" &&
+    (issue.file === file || issue.chunk === owner));
+  const committedIds = new Set(committed.data.map((batch) => batch.id));
+  const closed = new Set([...committedIds, ...meta.meta.lifecycle.invalidatedBatchIds]);
+  const ids = new Set(semantic.chunks.filter((chunk) => chunk.file === file).map((chunk) => chunk.id));
+  const unconfirmed = history?.batches.some(({ id, changes: { decisions, graph } }) => !closed.has(id) && (
+    decisions.some((decision) => decision.action !== "keep" && (ids.has(decision.id) ||
+      decision.action !== "add" && decision.before.file === file ||
+      (decision.action === "add" || decision.action === "modify") && decision.placement?.file === file)) ||
+    graph.nodes.set.some((node) => node.file === file) || graph.nodes.remove.some((node) => ids.has(node)) ||
+    graph.artifactBindings.set.some((binding) => ids.has(binding.owner)) ||
+    graph.artifactBindings.removeOwners.some((owner) => ids.has(owner)) ||
+    graph.testCoverage.set.some((coverage) => ids.has(coverage.test)) ||
+    graph.testCoverage.removeTests.some((test) => ids.has(test))));
+  const registered = state.acceptedFiles.find((entry) => entry.layer === "fsd" && entry.file === file);
+  const accepted = registered?.batchId === null && registered.retainedEpoch !== state.epochs.fsd ? undefined : registered;
+  if (pending || unconfirmed || accepted?.batchId != null && !committedIds.has(accepted.batchId))
+    return failure("PHASE_NOT_OPEN", "Module TEST design is not fully confirmed", { file });
+  const source = await readLayerSource({ project, version: version.id, source: accepted?.source ?? state.base }, mutation);
+  if (!source.ok) return source;
+  const design = layerFileDesignFingerprint(source.data, file);
+  if (accepted !== undefined && design !== accepted.designFingerprint)
+    return failure("SOURCE_INVALID", "Accepted module TEST source differs from its design fingerprint", { file });
+  if (layerFileDesignFingerprint(semantic, file) === design) return success(null);
+
+  // TDD confirmation may attach unit coverage without changing the confirmed FSD design.
+  const withoutCoverage = { ...semantic, testCoverage: semantic.testCoverage.filter((coverage) => coverage.test !== owner) };
+  const confirmedCoverage = source.data.testCoverage.find((coverage) => coverage.test === owner);
+  if (confirmedCoverage !== undefined) withoutCoverage.testCoverage.push(confirmedCoverage);
+  if (layerFileDesignFingerprint(withoutCoverage, file) === design) {
+    const coverageBatch = [...(history?.batches ?? [])].reverse().find((batch) =>
+      batch.changes.graph.testCoverage.set.some((row) => row.test === owner) || batch.changes.graph.testCoverage.removeTests.includes(owner));
+    if (coverageBatch?.validation.stage === "tdd" && committedIds.has(coverageBatch.id)) {
+      const confirmedSource = await readVersionChangeSource({ project, version: version.id, current: semantic, history,
+        revision: coverageBatch.candidateSemanticRevision, projection: "graph", files: [file] });
+      if (!confirmedSource.ok) return confirmedSource;
+      const currentCoverage = semantic.testCoverage.find((coverage) => coverage.test === owner);
+      if (currentCoverage !== undefined && canonical(currentCoverage) ===
+          canonical(confirmedSource.data.testCoverage.find((coverage) => coverage.test === owner))) return success(null);
+    }
+  }
+  return failure("PHASE_NOT_OPEN", "Module TEST differs from its confirmed source", { file });
+}
+
+async function selectArtifactOriginals(input: {
+  mutation: Specs.MutationSnapshot; state: VersionState; meta: VersionMetaState;
+  target: ArtifactRevertTarget; originals: ArtifactOriginals;
+}): Protocol.AsyncResult<OriginalEntry[]> {
+  const { mutation, state, meta, target, originals } = input;
+  const snapshot = mutation.semantic;
+  const selected: OriginalEntry[] = [];
+  if (snapshot.graphSchema !== "ait-specgraph/2") {
+    if (target.tdds === undefined)
+      return failure("USAGE_ERROR", "This graph requires target.tdds", { field: "target.tdds" });
+    for (const tdd of target.tdds) {
+      const current = snapshot.chunks.some((chunk) => chunk.file === tdd);
+      if (current) {
+        const confirmed = await verifyConfirmedRestoreTdd(mutation, state, tdd);
+        if (!confirmed.ok) return confirmed;
+        const binding = resolveArtifact({ snapshot, tdd });
+        if (!binding.ok) return binding;
+        const entry = findArtifactOriginal(originals, binding.data, tdd);
+        if (!entry.ok) {
+          if (entry.code !== "SOURCE_MISSING") return entry;
+          if (originals.entries.some((original) => (original.ownerFile ?? original.tdd) === tdd))
+            return failure("SOURCE_MISSING", "Selected artifact has no original in this round", { file: binding.data.target });
+          return failure("SOURCE_MISSING", `TDD has no artifact original in this round: ${tdd}`, { file: tdd });
+        }
+        selected.push(entry.data);
+      }
+      const currentTargets = new Set(snapshot.artifacts.filter((binding) => binding.tdd === tdd).map((binding) => binding.target));
+      const historicalEntries = originals.entries.filter((entry) => (entry.ownerFile ?? entry.tdd) === tdd &&
+        !currentTargets.has(entry.target));
+      if (!current && historicalEntries.length === 0) {
+        const historical = resolveRetiringBeforeSnapshot({ snapshot, tdd });
+        if (!historical.ok) return historical;
+        return failure("SOURCE_MISSING", `TDD has no artifact original in this round: ${tdd}`, { file: tdd });
+      }
+      for (const entry of historicalEntries) {
+        const historical = resolveRetiringBeforeSnapshot({ snapshot, tdd, target: entry.target });
+        if (!historical.ok) return historical;
+        const retired = resolveArtifact({ snapshot: historical.data, tdd });
+        if (!retired.ok) return retired;
+        if (retired.data.target !== entry.target || retired.data.owner !== entry.owner ||
+            snapshot.artifacts.some((binding) => relativeIdentity(binding.target) === relativeIdentity(entry.target)))
+          return failure("TARGET_NOT_UNIQUE", "Retiring artifact original does not match its exclusive owner", { file: entry.target });
+        selected.push(entry);
+      }
+    }
+    return success(selected);
+  }
+  if (target.owners === undefined)
+    return failure("USAGE_ERROR", "This graph requires target.owners", { field: "target.owners" });
+  const confirmedFiles = new Set<Protocol.SpecFile>();
+  for (const owner of target.owners) {
+    const current = snapshot.chunks.find((chunk) => chunk.id === owner);
+    let source = snapshot;
+    let retiringTarget: Protocol.ProjectPath | undefined;
+    if (current === undefined) {
+      const originalsForOwner = originals.entries.filter((entry) => entry.owner === owner);
+      const prior = originalsForOwner[0];
+      if (prior === undefined)
+        return failure("SOURCE_MISSING", "Artifact owner has no source in this round", { chunk: owner });
+      if (originalsForOwner.length !== 1)
+        return failure("TARGET_NOT_UNIQUE", "Retiring artifact owner must identify one original", { chunk: owner });
+      const tdd = prior.ownerFile ?? prior.tdd;
+      if (tdd === undefined) return failure("SOURCE_INVALID", "Retiring artifact original has no source file", { chunk: owner });
+      const retiring = resolveRetiringBeforeSnapshot({ snapshot, tdd, target: prior.target });
+      if (!retiring.ok) return retiring;
+      if (snapshot.artifacts.some((binding) => relativeIdentity(binding.target) === relativeIdentity(prior.target)))
+        return failure("TARGET_NOT_UNIQUE", "Retiring artifact has a current owner", { file: prior.target, chunk: owner });
+      source = retiring.data;
+      retiringTarget = prior.target;
+    }
+    const binding = resolveArtifact({ snapshot: source, owner });
+    if (!binding.ok) return binding;
+    if (retiringTarget !== undefined && binding.data.target !== retiringTarget)
+      return failure("SOURCE_INVALID", "Retiring artifact binding differs from its original path", { file: retiringTarget, chunk: owner });
+    const { ownerFile: file, ownerKind } = binding.data;
+    if (current !== undefined && !confirmedFiles.has(file)) {
+      const confirmed = ownerKind === "fsd-test" ? await verifyConfirmedModuleTest(mutation, meta, file, owner)
+        : await verifyConfirmedRestoreTdd(mutation, state, file);
+      if (!confirmed.ok) return confirmed;
+      confirmedFiles.add(file);
+    }
+    const entry = findArtifactOriginal(originals, binding.data, file);
+    if (!entry.ok) return entry;
+    selected.push(entry.data);
+  }
+  return success(selected);
+}
+
 async function selectArtifactRevert(input: {
-  project: Protocol.ProjectContext; target: Extract<RevertTarget, { kind: "artifacts" }>;
+  project: Protocol.ProjectContext; target: ArtifactRevertTarget;
 }): Protocol.AsyncResult<RevertSelection> {
   const state = await readVersionSnapshot({ project: input.project }); if (!state.ok) return state;
   if (state.data.version !== input.target.version || !["tdd-confirm", "version-confirmed"].includes(state.data.phase))
     return failure("PHASE_NOT_OPEN", "Artifact revert requires the current confirmed TDD version");
   const snapshot = await readMutationSnapshot({ project: input.project, version: { kind: "version", id: input.target.version } }); if (!snapshot.ok) return snapshot;
+  const meta = await readVersionMeta(input.project, input.target.version); if (!meta.ok) return meta;
   const originals = await readVersionArtifacts({ project: input.project, version: input.target.version }); if (!originals.ok) return originals;
-  const targets = new Set<string>();
-  for (const tdd of input.target.tdds) {
-    const confirmed = await verifyConfirmedRestoreTdd(snapshot.data, state.data, tdd);
-    if (!confirmed.ok) return confirmed;
-    const bindings = snapshot.data.semantic.artifacts.filter((binding) => binding.tdd === tdd);
-    const selected = originals.data.entries.filter((entry) => entry.tdd === tdd || bindings.some((binding) => binding.target === entry.target));
-    if (selected.length === 0) return failure("SOURCE_MISSING", `TDD has no artifact original in this round: ${tdd}`, { file: tdd });
-    for (const entry of selected) targets.add(entry.target);
-    for (const binding of bindings) if (!originals.data.entries.some((entry) => entry.target === binding.target))
-      return failure("SOURCE_MISSING", "Selected artifact has no original in this round", { file: binding.target });
-  }
-  const owner = await planArtifactRestore({ project: input.project, version: { kind: "version", id: input.target.version }, targets: uniqueSorted([...targets]) });
+  const selected = await selectArtifactOriginals({ mutation: snapshot.data, state: state.data, meta: meta.data,
+    target: input.target, originals: originals.data });
+  if (!selected.ok) return selected;
+  const targets = uniqueSorted(selected.data.map((entry) => entry.target));
+  const owner = await planArtifactRestore({ project: input.project, version: { kind: "version", id: input.target.version }, targets });
   if (!owner.ok) return owner;
   const migration = planMigrationArtifactRestore({ snapshot: snapshot.data, target: input.target, owner: owner.data }); if (!migration.ok) return migration;
-  const meta = await readVersionMeta(input.project, input.target.version); if (!meta.ok) return meta;
   const phase = await artifactPhaseWrite({ project: input.project, meta: meta.data,
     beforeRevision: snapshot.data.revision, afterRevision: migration.data.after.revision }); if (!phase.ok) return phase;
   const records = await readAcceptanceRecords({ project: input.project, version: input.target.version }); if (!records.ok) return records;
-  const affected = affectedScopeIds(snapshot.data.semantic, owner.data.affectedTdds,
-    owner.data.writes.changes.map((change) => change.path), records.data);
+  const affected = affectedScopeIds(snapshot.data.semantic, {
+    tdds: input.target.tdds === undefined ? [] : owner.data.affectedTdds,
+    owners: input.target.owners ?? [],
+  }, targets, records.data);
   const evidence = proposeAcceptanceInvalidation({ records: records.data, affected, reason: "artifact-restore" });
   if (!evidence.ok) return evidence;
   const final = await deletePaths(input.project, [`project-docs/.meta/spec-confirmations/${input.target.version}.json`]); if (!final.ok) return final;
   return selectFileWrites({ project: input.project, target: input.target,
     sets: [owner.data.writes, owner.data.invalidations.writes, evidence.data.writes, migration.data.writes, phase.data, final.data],
-    source: { revision: snapshot.data.revision, meta: meta.data.sha256, originals: originals.data,
+    source: { revision: snapshot.data.revision, meta: meta.data.sha256,
+      originals: { ...originals.data, entries: selected.data },
       invalidatedDeliveries: owner.data.invalidateDeliveryIds, invalidatedEvidence: evidence.data.evidenceIds },
     preserveSpecs: true, invalidatedVersions: [], restoredVersion: input.target.version, phase: "tdd-confirm" });
 }
@@ -823,15 +997,18 @@ function committedOwnership(input: {
   for (const [source, bytes] of graphs.data) {
     const decoded = decodeRecord({ format: "yaml", bytes }); if (!decoded.ok) return decoded;
     const graph = plainRecord(decoded.data.value);
-    if (graph?.schema === "ait-specgraph/1") {
+    if (graph?.schema === "ait-specgraph/1" || graph?.schema === "ait-specgraph/2") {
+      const direct = graph.schema === "ait-specgraph/2";
       const nodes = SpecsNodeFactSchema.array().safeParse(graph.nodes);
       if (!nodes.success) return failure("SOURCE_INVALID", "Committed specification ownership is invalid", { file: BASELINE_GRAPH });
-      const roots = new Map<string, string>();
+      const graphOwners = new Map<string, Specs.NodeFact>();
       for (const node of nodes.data) {
         if (!isDocumentPath(node.file) || !node.file.startsWith(`${node.layer}/`))
           return failure("SOURCE_INVALID", "Committed graph has an invalid specification path", { file: node.file });
         addDocument(node.id, node.file);
-        if (node.layer === "tdd" && node.role === "root") roots.set(node.id, node.file);
+        if (node.layer === "tdd" && node.role === "root" && (!direct || node.containingChunk === null) ||
+            direct && node.layer !== "prd" && node.role === "test" && node.containingChunk !== null && node.id === `${node.containingChunk}:TEST`)
+          graphOwners.set(node.id, node);
       }
       if (hostPaths.size === 0) continue;
       const bindings = SpecsArtifactBindingSchema.array().safeParse(graph.artifacts);
@@ -841,7 +1018,9 @@ function committedOwnership(input: {
         if (!canonicalRelative(binding.target))
           return failure("SOURCE_INVALID", "Committed graph has an invalid artifact path", { file: binding.target });
         const target = relativeIdentity(binding.target);
-        if (roots.get(binding.owner) !== binding.tdd || targets.has(target) || owners.has(binding.owner))
+        const owner = graphOwners.get(binding.owner);
+        if (owner === undefined || binding.tdd !== (direct ? undefined : owner.file) ||
+            targets.has(target) || owners.has(binding.owner))
           return failure("SOURCE_INVALID", "Committed artifact ownership is ambiguous", { file: binding.target });
         targets.add(target);
         owners.add(binding.owner);

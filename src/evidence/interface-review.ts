@@ -1988,6 +1988,7 @@ async function readRequiredReviewTargets(view: ReviewSourceView): Protocol.Async
     }
     if (chunks.length !== nodes.length) return failure("SOURCE_INVALID", "FSD source and graph nodes do not match.");
     snapshot = { project: view.project, version: view.version, profile: view.profileState.view, revision: view.revision,
+      ...(view.graph.graphSchema === undefined ? {} : { graphSchema: view.graph.graphSchema }),
       chunks, documents: fsdFiles.map((file) => documents.get(file)!), edges: view.graph.edges,
       artifacts: [], testCoverage: [], interfaceExports: view.graph.interfaceExports, dependencyUses: view.graph.dependencyUses,
       retiring: [] };
@@ -2031,6 +2032,7 @@ function reviewSourceRevision(view: ReviewSourceView): Protocol.Sha256 {
   return reviewFingerprint({
     rule: RULE_VERSION,
     version: view.version,
+    ...(graph.graphSchema === undefined ? {} : { graphSchema: graph.graphSchema }),
     profile: indexed ? view.profileState.view : view.profile,
     documents: sorted(documents.filter(({ file }) => file.startsWith("prd/") || file.startsWith("fsd/"))
       .map(({ file, sha256: hash }) => ({ file, hash }))),
@@ -2162,10 +2164,11 @@ function buildReviewRecord(input: {
 
 /** Build a review-only snapshot from complete documents chosen for the review. */
 function reviewSnapshotFromDocuments(snapshot: Pick<Specs.Snapshot,
-  "project" | "version" | "profile" | "edges" | "interfaceExports" | "dependencyUses">,
+  "project" | "version" | "profile" | "graphSchema" | "edges" | "interfaceExports" | "dependencyUses">,
   chunks: Specs.Chunk[], documents: Specs.DocumentSnapshot[]): ReviewResult<Specs.Snapshot> {
   const ids = new Set(chunks.map(({ id }) => id));
   const body = { project: snapshot.project, version: snapshot.version, profile: snapshot.profile, chunks, documents,
+    ...(snapshot.graphSchema === undefined ? {} : { graphSchema: snapshot.graphSchema }),
     edges: snapshot.edges.filter(({ src, dst }) => ids.has(src) && ids.has(dst)),
     interfaceExports: snapshot.interfaceExports.filter(({ boundary }) => ids.has(boundary)),
     dependencyUses: snapshot.dependencyUses.filter(({ consumer, boundaryConsumer }) => ids.has(consumer) || ids.has(boundaryConsumer)),

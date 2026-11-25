@@ -415,6 +415,29 @@ function stateReviewContext(value: unknown): boolean {
     stateList(value.sources, (entry) => stateInput(entry, ["source_id", "chunk_id", "file", "hash", "content"]) &&
       [entry.source_id, entry.chunk_id, entry.file, entry.content].every(stateText) && stateHash(entry.hash));
 }
+function stateProjectPath(value: unknown): value is string {
+  return stateText(value) && !value.includes("\\") && !value.includes(":") && !value.includes("\0") &&
+    value.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+}
+
+type StateArtifactRole = NonNullable<Specs.ArtifactResolution["ownerKind"]> | "legacy-tdd";
+function stateArtifactRole(tdd: unknown, owner: unknown, ownerFile: unknown): StateArtifactRole | undefined {
+  if (owner === undefined && ownerFile === undefined) return stateProjectPath(tdd) ? "legacy-tdd" : undefined;
+  if (!stateText(owner) || !stateProjectPath(ownerFile) || !ownerFile.endsWith(".md")) return undefined;
+  const root = path.posix.basename(ownerFile, ".md");
+  if (ownerFile.startsWith("tdd/") && root.startsWith("[TDD]-")) {
+    if (owner === root && tdd === ownerFile) return "tdd-root";
+    if (owner === root + ":TEST" && tdd === undefined) return "tdd-test";
+  }
+  if (ownerFile.startsWith("fsd/") && root.startsWith("[FSD]-") && owner === root + ":TEST" && tdd === undefined)
+    return "fsd-test";
+  return undefined;
+}
+
+function stateArtifactIdentity(entry: Record<string, unknown>): boolean {
+  return stateProjectPath(entry.target) && stateArtifactRole(entry.tdd, entry.owner, entry.ownerFile) !== undefined;
+}
+
 function stateMigration(value: unknown): boolean {
   return value === undefined || stateInput(value, ["protocol", "baselineFingerprint", "pendingSourceIds", "pendingArtifacts", "pendingAuxiliaryFiles", "observation", "artifactStates"]) &&
     value.protocol === "spec-migration/1" && stateHash(value.baselineFingerprint) &&
@@ -422,11 +445,29 @@ function stateMigration(value: unknown): boolean {
     stateInput(value.observation, ["revision", "hostCommit", "docsCommit", "specRevision", "configRevision"]) &&
     [value.observation.revision, value.observation.specRevision, value.observation.configRevision].every(stateHash) &&
     [value.observation.hostCommit, value.observation.docsCommit].every(stateText) &&
-    stateList(value.artifactStates, (entry) => stateInput(entry, ["sourcePath", "targetTddRoot", "action", "status", "beforeSha256", "currentSha256", "evidenceId"]) &&
-      stateText(entry.sourcePath) && stateNullableText(entry.targetTddRoot) && ["reuse", "regenerate", "retire"].includes(entry.action as string) &&
+    stateList(value.artifactStates, (entry) => stateInput(entry,
+      ["sourcePath", "targetTddRoot", "targetOwnerChunk", "action", "status", "beforeSha256", "currentSha256", "evidenceId"],
+      ["sourcePath", "action", "status", "beforeSha256", "currentSha256", "evidenceId"]) &&
+      Object.hasOwn(entry, "targetTddRoot") !== Object.hasOwn(entry, "targetOwnerChunk") &&
+      stateNullableText(Object.hasOwn(entry, "targetOwnerChunk") ? entry.targetOwnerChunk : entry.targetTddRoot) &&
+      stateProjectPath(entry.sourcePath) && ["reuse", "regenerate", "retire"].includes(entry.action as string) &&
       ["pending", "verified", "stale"].includes(entry.status as string) && stateHash(entry.beforeSha256) &&
       (entry.currentSha256 === null || stateHash(entry.currentSha256)) && stateNullableText(entry.evidenceId));
 }
+
+function stateLedgerRecord(value: unknown, kind: "generation" | "acceptance", version?: string): value is { id: string } {
+  return stateInput(value, ["id", "kind", "schema", "version", "recordedAt", "payload", "payloadHash", "manifest"]) &&
+    stateText(value.id) && value.kind === kind && stateVersion(value.version) && (version === undefined || value.version === version) &&
+    stateText(value.schema) && stateText(value.recordedAt) && value.payload instanceof Uint8Array &&
+    stateHash(value.payloadHash) && stateRawHash(value.payload) === value.payloadHash &&
+    stateInput(value.manifest, ["policyVersion", "sources", "fingerprint"]) && stateText(value.manifest.policyVersion) && stateHash(value.manifest.fingerprint) &&
+    stateList(value.manifest.sources, (source) => stateInput(source, ["kind", "view", "projection", "version", "id", "state", "sha256"]) &&
+      ["chunk", "graph", "artifact", "configuration", "command", "policy"].includes(source.kind as string) && ["before", "current"].includes(source.view as string) &&
+      ["raw", "content", "public-interface", "record", "document"].includes(source.projection as string) &&
+      (source.version === null || stateVersionRef(source.version)) && stateText(source.id) &&
+      (source.state === "absent" && source.sha256 === null || source.state === "loaded" && stateHash(source.sha256)));
+}
+
 function stateLedger(value: unknown, version: string, kind: "generation" | "acceptance"): boolean {
   if (!stateInput(value, ["project", "version", "kind", "records", "invalidations", "activeIds", "index", "fingerprint"]) ||
     !stateContext(value.project) || value.version !== version || value.kind !== kind || !stateHash(value.fingerprint) || !stateStrings(value.activeIds) ||
@@ -435,52 +476,75 @@ function stateLedger(value: unknown, version: string, kind: "generation" | "acce
       stateInput(value.index.before, ["state", "sha256"]) && value.index.before.state === "loaded" && stateHash(value.index.before.sha256))) return false;
   const recordIds = new Set<string>();
   if (!stateList(value.records, (record) => {
-    if (!stateInput(record, ["id", "kind", "schema", "version", "recordedAt", "payload", "payloadHash", "manifest"]) ||
-      !stateText(record.id) || recordIds.has(record.id) || record.kind !== kind || record.version !== version ||
-      !stateText(record.schema) || !stateText(record.recordedAt) || !(record.payload instanceof Uint8Array) ||
-      !stateHash(record.payloadHash) || stateRawHash(record.payload) !== record.payloadHash ||
-      !stateInput(record.manifest, ["policyVersion", "sources", "fingerprint"]) || !stateText(record.manifest.policyVersion) || !stateHash(record.manifest.fingerprint) ||
-      !stateList(record.manifest.sources, (source) => stateInput(source, ["kind", "view", "projection", "version", "id", "state", "sha256"]) &&
-        ["chunk", "graph", "artifact", "configuration", "command", "policy"].includes(source.kind as string) && ["before", "current"].includes(source.view as string) &&
-        ["raw", "content", "public-interface", "record", "document"].includes(source.projection as string) &&
-        (source.version === null || stateVersionRef(source.version)) && stateText(source.id) &&
-        (source.state === "absent" && source.sha256 === null || source.state === "loaded" && stateHash(source.sha256)))) return false;
-    recordIds.add(record.id); return true;
+    if (!stateLedgerRecord(record, kind, version) || recordIds.has(record.id)) return false;
+    recordIds.add(record.id);
+    return true;
   })) return false;
   return new Set(value.activeIds).size === value.activeIds.length && value.activeIds.every((id) => recordIds.has(id)) &&
     stateList(value.invalidations, (event) => stateInput(event, ["id", "version", "kind", "recordIds", "reason"]) &&
       stateText(event.id) && event.version === version && event.kind === kind && stateStrings(event.recordIds) && stateText(event.reason));
 }
-function stateRecords(value: unknown, version: string, kind: "generation" | "acceptance"): boolean {
-  if (!stateInput(value, kind === "generation" ? ["deliveries", "receipts", "reuses", "check", "ledger"] : ["evidence", "check", "ledger"]) ||
-    !stateCheck(value.check) || !stateLedger(value.ledger, version, kind)) return false;
-  if (kind === "acceptance") return stateList(value.evidence, (entry) => stateInput(entry,
-    ["id", "planId", "runId", "target", "status", "sourceFingerprint", "startedAt", "finishedAt", "exitCode", "signal", "logRef", "reason"]) &&
+
+function stateAcceptanceEvidence(entry: unknown): boolean {
+  return stateInput(entry, ["id", "planId", "runId", "target", "status", "sourceFingerprint", "startedAt", "finishedAt", "exitCode", "signal", "logRef", "reason"]) &&
     [entry.id, entry.planId, entry.runId, entry.target].every(stateText) &&
     ["passed", "failed", "not-run", "skipped", "stale"].includes(entry.status as string) && stateHash(entry.sourceFingerprint) &&
     [entry.startedAt, entry.finishedAt, entry.signal, entry.logRef, entry.reason].every(stateNullableText) &&
-    (entry.exitCode === null || Number.isSafeInteger(entry.exitCode)));
-  return stateList(value.deliveries, (entry) => stateInput(entry,
-    ["id", "version", "tdd", "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef", "retirementSource"],
-    ["id", "version", "tdd", "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef"]) &&
-    [entry.id, entry.tdd, entry.target, entry.createdAt, entry.beforeRestoreRef].every(stateText) && stateVersionRef(entry.version) &&
-    [entry.sourceRevision, entry.contextSha256].every(stateHash) && ["write", "delete"].includes(entry.artifactAction as string) &&
-    (entry.beforeArtifactSha256 === null || stateHash(entry.beforeArtifactSha256)) && typeof entry.active === "boolean" &&
-    stateRetirementSource(entry)) &&
-    stateList(value.receipts, (entry) => stateInput(entry, ["id", "deliveryId", "version", "tdd", "target", "artifactSha256", "beforeArtifactSha256", "createdAt", "active", "artifactAction", "artifactState", "retirementSource"],
-      ["id", "deliveryId", "version", "tdd", "target", "createdAt", "active", "artifactAction"]) &&
-      [entry.id, entry.deliveryId, entry.tdd, entry.target, entry.createdAt].every(stateText) && stateVersionRef(entry.version) && typeof entry.active === "boolean" &&
+    (entry.exitCode === null || Number.isSafeInteger(entry.exitCode));
+}
+
+function stateAcceptanceRecords(value: unknown, version: string): boolean {
+  return stateInput(value, ["evidence", "check", "ledger", "inherited"], ["evidence", "check", "ledger"]) &&
+    stateCheck(value.check) && stateLedger(value.ledger, version, "acceptance") &&
+    stateList(value.evidence, stateAcceptanceEvidence) &&
+    (value.inherited === undefined || stateList(value.inherited, (entry) =>
+      stateInput(entry, ["evidence", "reference", "original"]) && stateAcceptanceEvidence(entry.evidence) &&
+      stateLedgerRecord(entry.reference, "acceptance", version) && stateLedgerRecord(entry.original, "acceptance")));
+}
+
+const STATE_OWNER_KEYS = ["tdd", "owner", "ownerFile"] as const;
+function stateGenerationVersion(value: unknown, version: string): boolean {
+  return stateInput(value, ["kind", "id"]) && value.kind === "version" && value.id === version;
+}
+
+function stateGenerationRecords(value: unknown, version: string): boolean {
+  if (!stateInput(value, ["deliveries", "receipts", "reuses", "check", "ledger"]) ||
+    !stateCheck(value.check) || !stateLedger(value.ledger, version, "generation")) return false;
+  const deliveries = new Map<string, Record<string, unknown>>();
+  return stateList(value.deliveries, (entry) => {
+    if (!stateInput(entry,
+      ["id", "version", ...STATE_OWNER_KEYS, "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef", "retirementSource"],
+      ["id", "version", "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef"]) ||
+      !stateText(entry.id) || deliveries.has(entry.id) || !stateArtifactIdentity(entry) || !stateGenerationVersion(entry.version, version) ||
+      ![entry.createdAt, entry.beforeRestoreRef].every(stateText) || ![entry.sourceRevision, entry.contextSha256].every(stateHash) ||
+      !["write", "delete"].includes(entry.artifactAction as string) ||
+      (entry.beforeArtifactSha256 !== null && !stateHash(entry.beforeArtifactSha256)) || typeof entry.active !== "boolean" ||
+      !stateRetirementSource(entry)) return false;
+    deliveries.set(entry.id, entry);
+    return true;
+  }) && stateList(value.receipts, (entry) => {
+    if (!stateInput(entry,
+      ["id", "deliveryId", "version", ...STATE_OWNER_KEYS, "target", "artifactSha256", "beforeArtifactSha256", "createdAt", "active", "artifactAction", "artifactState", "retirementSource"],
+      ["id", "deliveryId", "version", "target", "createdAt", "active", "artifactAction"]) ||
+      !stateText(entry.deliveryId) || ![entry.id, entry.createdAt].every(stateText) ||
+      !stateArtifactIdentity(entry) || !stateGenerationVersion(entry.version, version) || typeof entry.active !== "boolean") return false;
+    const delivery = deliveries.get(entry.deliveryId);
+    return delivery !== undefined && [...STATE_OWNER_KEYS, "target", "artifactAction"].every((key) => delivery[key] === entry[key]) &&
       (entry.artifactAction === "write" && stateHash(entry.artifactSha256) && entry.beforeArtifactSha256 === undefined && entry.artifactState === undefined ||
         entry.artifactAction === "delete" && stateHash(entry.beforeArtifactSha256) && entry.artifactState === "absent" && entry.artifactSha256 === undefined) &&
-      stateRetirementSource(entry)) &&
-    stateList(value.reuses, (entry) => stateInput(entry, ["id", "version", "tdd", "target", "sourcePath", "baselineFingerprint", "originFingerprint", "beforeSha256", "artifactSha256", "designFingerprint", "createdAt", "active", "source"],
-      ["id", "version", "tdd", "target", "sourcePath", "baselineFingerprint", "originFingerprint", "beforeSha256", "artifactSha256", "designFingerprint", "createdAt", "active"]) &&
-      [entry.id, entry.tdd, entry.target, entry.sourcePath, entry.createdAt].every(stateText) && stateVersion(entry.version) &&
-      [entry.baselineFingerprint, entry.originFingerprint, entry.beforeSha256, entry.artifactSha256, entry.designFingerprint].every(stateHash) && typeof entry.active === "boolean" &&
-      (entry.source === undefined || stateInput(entry.source, ["version", "tdd", "target", "designFingerprint", "artifactFingerprint"]) &&
-        stateVersion(entry.source.version) && [entry.source.tdd, entry.source.target].every(stateText) &&
-        [entry.source.designFingerprint, entry.source.artifactFingerprint].every(stateHash)));
+      stateRetirementSource(entry);
+  }) && stateList(value.reuses, (entry) => stateInput(entry,
+    ["id", "version", ...STATE_OWNER_KEYS, "target", "sourcePath", "baselineFingerprint", "originFingerprint", "beforeSha256", "artifactSha256", "designFingerprint", "createdAt", "active", "source"],
+    ["id", "version", "target", "sourcePath", "baselineFingerprint", "originFingerprint", "beforeSha256", "artifactSha256", "designFingerprint", "createdAt", "active"]) &&
+    [entry.id, entry.createdAt].every(stateText) && stateArtifactIdentity(entry) && stateProjectPath(entry.sourcePath) && entry.version === version &&
+    [entry.baselineFingerprint, entry.originFingerprint, entry.beforeSha256, entry.artifactSha256, entry.designFingerprint].every(stateHash) && typeof entry.active === "boolean" &&
+    (entry.source === undefined || stateInput(entry.source,
+      ["version", ...STATE_OWNER_KEYS, "target", "designFingerprint", "artifactFingerprint"],
+      ["version", "target", "designFingerprint", "artifactFingerprint"]) &&
+      stateVersion(entry.source.version) && stateArtifactIdentity(entry.source) &&
+      [entry.source.designFingerprint, entry.source.artifactFingerprint].every(stateHash)));
 }
+
 function stateRetirementSource(entry: Record<string, unknown>): boolean {
   if (!Object.hasOwn(entry, "retirementSource")) return true;
   const parsed = SpecsSelectedRetirementSourceSchema.safeParse(entry.retirementSource);
@@ -520,7 +584,7 @@ function checkedState(value: unknown): Protocol.Result<State> {
         !Object.values(copy.version.binding).every(stateNullableText) || !stateIssues(copy.version.pending) || !stateNullableText(copy.version.confirmationToken) ||
         !stateReview(copy.version.interfaceReview) || !stateReviewContext(copy.version.interfaceReviewContext) || !stateMigration(copy.version.migration) ||
         !Array.isArray(copy.version.chunkStates) || copy.layers.length !== 3 || copy.project.context === null ||
-        !stateRecords(copy.generation, copy.version.version, "generation") || !stateRecords(copy.acceptance, copy.version.version, "acceptance")) ||
+        !stateGenerationRecords(copy.generation, copy.version.version) || !stateAcceptanceRecords(copy.acceptance, copy.version.version)) ||
       copy.version === null && (copy.layers.length !== 0 || copy.generation !== null || copy.acceptance !== null))
       return stateFailure("USAGE_ERROR", "State is not the complete owner query value");
     const continuation = stateContinuationSource(copy); if (!continuation.ok) return continuation;
@@ -548,6 +612,60 @@ function checkedState(value: unknown): Protocol.Result<State> {
     return { ok: true, data: freezeStateData(copy) };
   } catch { return stateFailure("USAGE_ERROR", "State must be complete ordinary data with original raw evidence bytes"); }
 }
+function stateMarkdownText(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").replace(/[\\|\x60]/g, "\\$&");
+}
+
+function appendStateArtifactFiles(lines: string[], generation: NonNullable<State["generation"]>): void {
+  const files = new Map<string, { role: StateArtifactRole; owner: string; specFile: string; target: string; records: Set<string> }>();
+  const add = (entry: NonNullable<State["generation"]>["deliveries"][number] |
+    NonNullable<State["generation"]>["receipts"][number] | NonNullable<State["generation"]>["reuses"][number], record: string) => {
+    const role = stateArtifactRole(entry.tdd, entry.owner, entry.ownerFile)!;
+    const specFile = (entry.ownerFile ?? entry.tdd)!;
+    const owner = entry.owner ?? "-";
+    const key = JSON.stringify([role, owner, specFile, entry.target]);
+    let file = files.get(key);
+    if (file === undefined) {
+      file = { role, owner, specFile, target: entry.target, records: new Set() };
+      files.set(key, file);
+    }
+    file.records.add(record);
+  };
+  for (const entry of generation.deliveries) add(entry, "交付");
+  for (const entry of generation.receipts) add(entry, entry.artifactAction === "delete" ? "删除回执" : "写入回执");
+  for (const entry of generation.reuses) add(entry, "复用");
+  if (files.size === 0) return;
+  lines.push("### 制品文件", "", "| 角色 | 属主 Chunk | 规格文件 | 目标文件 | 记录 |", "|---|---|---|---|---|");
+  for (const { role, owner, specFile, target, records } of files.values()) {
+    const cells = [role, owner, specFile, target, [...records].join("、")].map(stateMarkdownText);
+    lines.push("| " + cells.join(" | ") + " |");
+  }
+  lines.push("");
+}
+
+function appendStatePending(lines: string[], state: State): void {
+  const pending = state.version?.pending ?? [];
+  const continuation = state.continuationSource?.continuation;
+  const resolved = new Set(continuation?.resolutions.map(({ originId }) => originId));
+  const origins = continuation?.origins.filter(({ id }) => !resolved.has(id)) ?? [];
+  if (pending.length === 0 && origins.length === 0) return;
+  const migrationOwners = new Map(state.version?.migration?.artifactStates.map(
+    (entry) => [entry.sourcePath, entry.targetOwnerChunk ?? entry.targetTddRoot] as const));
+  lines.push("### 待办", "");
+  for (const issue of pending) {
+    const chunk = issue.chunk ?? (issue.code === "MIGRATION_ARTIFACT_PENDING" && issue.file !== undefined
+      ? migrationOwners.get(issue.file) : undefined);
+    const location = [chunk, issue.file].filter((value) => value !== undefined && value !== null).join(" · ");
+    const detail = location.length === 0 ? issue.message : location + " · " + issue.message;
+    lines.push("- " + stateMarkdownText(issue.code + " — " + detail));
+  }
+  for (const origin of origins) {
+    const version = origin.sourceVersion.kind === "baseline" ? "baseline" : origin.sourceVersion.id;
+    lines.push("- " + stateMarkdownText("pending-origin — " + origin.root + " · " + origin.file + " · " + version));
+  }
+  lines.push("");
+}
+
 function renderOwnerState(input: { state: State; format?: "markdown" | "json" }): Protocol.Result<Rendered> {
   if (!stateInput(input, ["state", "format"], ["state"]) || input.format !== undefined && !["markdown", "json"].includes(input.format))
     return stateFailure("USAGE_ERROR", "State render input is invalid");
@@ -562,6 +680,8 @@ function renderOwnerState(input: { state: State; format?: "markdown" | "json" })
       lines.push("| " + kind + " | " + row[kind].length + " | " + (row[kind].map((id) => "\`" + id + "\`").join(", ") || "-") + " |");
     lines.push("");
   }
+  if (state.generation !== null) appendStateArtifactFiles(lines, state.generation);
+  appendStatePending(lines, state);
   return { ok: true, data: { format: "markdown", content: lines.join("\n") + "\n" } };
 }
 export function renderState(input: { state: State; format?: "markdown" | "json" }): Protocol.Result<Rendered>;

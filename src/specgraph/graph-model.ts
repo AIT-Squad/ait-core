@@ -818,7 +818,11 @@ interface GraphSyncUpdate {
 const VERSION_ID_PATTERN = /^v\d+\.\d+$/;
 const ZERO_SHA256 = "0".repeat(64);
 const NEW_PROFILE_PATH = "project-docs/.meta/profile.json";
-const NEW_GRAPH_SCHEMA = "ait-specgraph/1";
+const SEMANTIC_GRAPH_SCHEMA_V1 = "ait-specgraph/1";
+const DIRECT_TEST_GRAPH_SCHEMA = "ait-specgraph/2";
+const BUSINESS_RELATIONS: ReadonlySet<string> = new Set<EdgeRel>([
+  "derives", "decomposes", "details", "depends_on",
+]);
 const graphStorageIdentitySchema = VersionMetaSchema.innerType().pick({
   version: true,
   projection: true,
@@ -887,7 +891,8 @@ function canonicalProjectContext(input: unknown): Protocol.Result<Protocol.Proje
     );
   }
   for (const field of ["cwd", "docsRoot", "metaRoot"] as const) {
-    if (typeof record[field] !== "string" || !path.isAbsolute(record[field] as string)) {
+    const value = record[field];
+    if (typeof value !== "string" || value.includes("\0") || !path.isAbsolute(value)) {
       return resultFailure("INVALID_PATH", `project.${field} must be an absolute path`, {
         field: `project.${field}`,
       });
@@ -982,11 +987,12 @@ async function observeProjectFile(
 function decodeUtf8(
   state: Extract<StableFileState, { state: "loaded" }>,
   file: string,
+  code: Protocol.ErrorCode = "SOURCE_INVALID",
 ): Protocol.Result<string> {
   try {
     return resultSuccess(new TextDecoder("utf-8", { fatal: true }).decode(state.bytes));
   } catch {
-    return resultFailure("SOURCE_INVALID", `${file} is not valid UTF-8`, { file });
+    return resultFailure(code, `${file} is not valid UTF-8`, { file });
   }
 }
 
@@ -1008,7 +1014,7 @@ function decodeYamlState<T>(
   code: Protocol.ErrorCode,
 ): Protocol.Result<T> {
   if (state.state === "absent") return resultSuccess(absent());
-  const text = decodeUtf8(state, file);
+  const text = decodeUtf8(state, file, code);
   if (!text.ok) return text;
   let value: unknown;
   try {
@@ -1066,7 +1072,7 @@ function snapshotStoredGraph(
     };
     const binding = artifacts.get(chunk.id);
     if (binding !== undefined) metadata["artifact_binding"] = {
-      tdd: binding.tdd,
+      ...(binding.tdd === undefined ? {} : { tdd: binding.tdd }),
       owner: binding.owner,
       target: binding.target,
     };
@@ -1078,7 +1084,12 @@ function snapshotStoredGraph(
       testTdds: [...test.testTdds],
       childTests: [...test.childTests],
       unitTargets: [...test.unitTargets],
-      requiredRuns: test.requiredRuns.map((run) => ({ ...run })),
+      requiredRuns: test.requiredRuns.map(({ id, testTdd, scenario }) => {
+        const run: Record<string, Foundation.JsonValue> = { id };
+        if (testTdd !== undefined) run["testTdd"] = testTdd;
+        run["scenario"] = scenario;
+        return run;
+      }),
     };
     const boundaryExports = exportsByBoundary.get(chunk.id);
     if (boundaryExports !== undefined) {
@@ -1105,6 +1116,11 @@ function snapshotStoredGraph(
   const edges: Specs.StoredGraph["edges"] = [];
   const seen = new Set<string>();
   for (const edge of snapshot.edges) {
+    if (!BUSINESS_RELATIONS.has(edge.rel)) {
+      return resultFailure("GRAPH_UNREADABLE", `Graph contains unsupported relation ${edge.rel}`, {
+        file, field: "edges.rel",
+      });
+    }
     const src = uriById.get(edge.src);
     const dst = uriById.get(edge.dst);
     if (src === undefined || dst === undefined) {
@@ -1185,6 +1201,32 @@ function indexedStoredGraph(view: IndexedView, file: Protocol.ProjectPath): Prot
   return snapshotStoredGraph({ version: view.version, chunks, ...relations }, file);
 }
 
+function storedGraphReadFailure(failure: Protocol.Failure): Protocol.Failure {
+  if (failure.code !== "SOURCE_INVALID" || failure.details === undefined) return failure;
+  const graphFile = /^project-docs\/\.meta\/specgraph(?:-v\d+\.\d+)?\.yaml(?=\.|$)/;
+  let graphIssue = false;
+  const issues = failure.details.issues.map((issue) => {
+    const file = (issue.file ?? issue.field)?.match(graphFile)?.[0];
+    if (file === undefined) return issue;
+    graphIssue = true;
+    return { ...issue, file, code: "GRAPH_UNREADABLE" };
+  });
+  return graphIssue
+    ? { ...failure, code: "GRAPH_UNREADABLE", details: { ...failure.details, issues } }
+    : failure;
+}
+
+async function readIndexedStoredGraph(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionRef,
+  file: Protocol.ProjectPath,
+): Protocol.AsyncResult<{ graph: Specs.StoredGraph }> {
+  const view = await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } });
+  if (!view.ok) return storedGraphReadFailure(view);
+  const projected = indexedStoredGraph(view.data, file);
+  return projected.ok ? resultSuccess({ graph: projected.data }) : projected;
+}
+
 /** Export the selected view while keeping historical graphs on their original storage codec. */
 export async function readStoredGraph(input: {
   project: Protocol.ProjectContext;
@@ -1195,30 +1237,20 @@ export async function readStoredGraph(input: {
     if (!parsed.ok) return parsed;
     const { project, version } = parsed.data;
     const file = graphProjectPath(version);
+    const selected: Protocol.VersionRef = version === undefined
+      ? { kind: "baseline" }
+      : { kind: "version", id: version };
     if (version !== undefined) {
       const usesDelta = await usesDeltaGraph(project, version);
       if (!usesDelta.ok) return usesDelta;
-      if (usesDelta.data) {
-        const view = await readMutationSnapshot({ project, version: { kind: "version", id: version },
-          scope: { ids: [], files: [] } });
-        if (!view.ok) {
-          const issue = view.details?.issues[0];
-          if (view.code === "SOURCE_INVALID" && issue?.file !== undefined &&
-              /^project-docs\/\.meta\/specgraph(?:-v\d+\.\d+)?\.yaml$/.test(issue.file)) {
-            return { ...view, code: "GRAPH_UNREADABLE" };
-          }
-          return view;
-        }
-        const projected = indexedStoredGraph(view.data, file);
-        return projected.ok ? resultSuccess({ graph: projected.data }) : projected;
-      }
+      if (usesDelta.data) return await readIndexedStoredGraph(project, selected, file);
     }
     const state = await observeProjectFile(project, file);
     if (!state.ok) return state;
     if (state.data.state === "absent") {
       return resultSuccess({ graph: emptyStoredGraph() });
     }
-    const text = decodeUtf8(state.data, file);
+    const text = decodeUtf8(state.data, file, "GRAPH_UNREADABLE");
     if (!text.ok) return text;
     let value: unknown;
     try {
@@ -1231,20 +1263,16 @@ export async function readStoredGraph(input: {
     const legacy = SpecsStoredGraphSchema.safeParse(value ?? {});
     if (legacy.success) return resultSuccess({ graph: legacy.data });
     const record = plainDataRecord(value);
-    if (record?.schema === NEW_GRAPH_SCHEMA) {
-      const semantic = await readSpecSnapshot({
-        project,
-        version: version === undefined ? { kind: "baseline" } : { kind: "version", id: version },
-      });
-      if (!semantic.ok) return semantic;
-      const projected = snapshotStoredGraph(semantic.data);
+    if (record?.schema === DIRECT_TEST_GRAPH_SCHEMA && selected.kind === "baseline") {
+      return await readIndexedStoredGraph(project, selected, file);
+    }
+    if (record?.schema === SEMANTIC_GRAPH_SCHEMA_V1 || record?.schema === DIRECT_TEST_GRAPH_SCHEMA) {
+      const semantic = await readSpecSnapshot({ project, version: selected });
+      if (!semantic.ok) return storedGraphReadFailure(semantic);
+      const projected = snapshotStoredGraph(semantic.data, file);
       return projected.ok ? resultSuccess({ graph: projected.data }) : projected;
     }
-    return resultFailure(
-      "GRAPH_UNREADABLE",
-      `${file} is neither a supported StoredGraph nor an ${NEW_GRAPH_SCHEMA} graph`,
-      { file },
-    );
+    return resultFailure("GRAPH_UNREADABLE", `${file} has an unsupported graph format`, { file });
   } catch (error) {
     return caughtFailure(error, "readStoredGraph failed");
   }
@@ -1336,7 +1364,7 @@ function preserveAuthoritativeEdges(
         { file, field: "edges.metadata.source" },
       );
     }
-    if (!["derives", "decomposes", "details", "depends_on"].includes(edge.rel)) {
+    if (!BUSINESS_RELATIONS.has(edge.rel)) {
       return resultFailure("SOURCE_INVALID", `${file} contains unsupported relation ${edge.rel}`, {
         file,
         field: "edges.rel",
@@ -1725,6 +1753,7 @@ export function emptySpecState(input: {
   if (!project.ok) return project;
   const version: Protocol.VersionRef = { kind: "baseline" };
   const semanticWithoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    graphSchema: DIRECT_TEST_GRAPH_SCHEMA,
     profile: "spec-evolution/1",
     project: project.data,
     version,

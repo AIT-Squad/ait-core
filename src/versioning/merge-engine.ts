@@ -18,7 +18,7 @@ import type * as Protocol from "../protocol/types.js";
 import { runGitSync } from "../git/runner.js";
 import { parseText, type ParsedFile } from "../doc-model/chunk-parser.js";
 import {
-  VersionMetaSchema, SpecEvolutionVersionMetaSchema, hashSnapshot,
+  ArtifactOriginalsSchema, VersionMetaSchema, SpecEvolutionVersionMetaSchema, hashSnapshot,
   type GenerationVerification, type IndexedView, type ReconciliationOperation, type ReconciliationPlan,
   type Scope, type SpecEvolutionVersionMeta, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
@@ -218,9 +218,11 @@ async function restoreMergeFiles(project: Protocol.ProjectContext, saved: MergeF
 
 /** Select normal version sources and evidence, never unrelated directory contents. */
 async function collectMergeSourcePaths(input: {
-  project: Protocol.ProjectContext; version: string;
+  project: Protocol.ProjectContext; version: string; instanceId: string;
   workingPaths: Protocol.ProjectPath[];
   changes: Foundation.Write[];
+  delta: boolean;
+  archiveMigrationCatalog: boolean;
 }): Protocol.AsyncResult<string[]> {
   const paths = new Set<string>();
   const add = (relative: string): Protocol.Result<null> => {
@@ -256,16 +258,34 @@ async function collectMergeSourcePaths(input: {
       }
     }
   }
-  const originals = await readVersionArtifacts({ project: input.project, version: input.version });
-  if (!originals.ok) return originals;
+  // The confirmed instance identifies the originals index in a sparse version.
+  // The full reader retains the historical opening and migration catalog checks.
+  const originals = input.delta && !input.archiveMigrationCatalog ? null :
+    await readVersionArtifacts({ project: input.project, version: input.version });
+  if (originals !== null && !originals.ok) return originals;
   const originalsRoot = "project-docs/.meta/generation/" + input.version;
-  const originalsIndex = await readBytes({ scope: { root: input.project.cwd }, path: originalsRoot + "/originals.json" });
+  const originalsIndexPath = originalsRoot + "/originals.json";
+  const originalsIndex = await readBytes({ scope: { root: input.project.cwd }, path: originalsIndexPath });
   if (!originalsIndex.ok) return originalsIndex;
   if (originalsIndex.data.state === "unreadable") return mergeFailure("READ_FAILED", originalsIndex.data.issue.message, { issues: [originalsIndex.data.issue] });
+  let entries = originals?.data.entries ?? [];
   if (originalsIndex.data.state === "loaded") {
-    const selected = add(originalsRoot + "/originals.json"); if (!selected.ok) return selected;
-  } else if (originals.data.entries.length > 0) return mergeFailure("SOURCE_MISSING", "selected artifact originals have no index");
-  for (const original of originals.data.entries) {
+    if (originals === null) {
+      const decoded = decodeRecord({ format: "json", bytes: originalsIndex.data.bytes });
+      const parsed = decoded.ok ? ArtifactOriginalsSchema.safeParse(decoded.data.value) : null;
+      if (parsed === null || !parsed.success || parsed.data.version !== input.version || parsed.data.instanceId !== input.instanceId) {
+        const message = "Artifact originals index has invalid data or belongs to another round";
+        return mergeFailure("SOURCE_INVALID", message, { issues: [{ code: "SOURCE_INVALID", message,
+          severity: "block", file: originalsIndexPath }] });
+      }
+      entries = parsed.data.entries;
+    }
+    const selected = add(originalsIndexPath); if (!selected.ok) return selected;
+  } else if (entries.length > 0) return mergeFailure("SOURCE_MISSING", "selected artifact originals have no index");
+  if (input.archiveMigrationCatalog) {
+    const selected = add(originalsRoot + "/migration-sources.json"); if (!selected.ok) return selected;
+  }
+  for (const original of entries) {
     if (original.state === "absent") continue;
     const relative = originalsRoot + "/" + original.bytesFile;
     const state = await readBytes({ scope: { root: input.project.cwd }, path: relative });
@@ -288,6 +308,7 @@ interface MergePromotion {
   writes: Foundation.WriteSet;
   touched: Protocol.ChunkId[];
   workingPaths: Protocol.ProjectPath[];
+  archiveMigrationCatalog: boolean;
 }
 
 const MERGE_BASELINE: Protocol.VersionRef = { kind: "baseline" };
@@ -311,7 +332,8 @@ async function readFullPromotion(project: Protocol.ProjectContext, version: Prot
   const workingPaths = working.data.storage.entries.filter((entry) =>
     entry.state === "loaded" && entry.key.role !== "auxiliary" &&
     entry.key.version?.kind === "version" && entry.key.version.id === version).map((entry) => entry.path);
-  return mergeSuccess({ writes: proposal.data.writes, touched: proposal.data.touched, workingPaths });
+  return mergeSuccess({ writes: proposal.data.writes, touched: proposal.data.touched, workingPaths,
+    archiveMigrationCatalog: working.data.semantic.migration?.targetGraphSchema === "ait-specgraph/2" });
 }
 
 /** Compare an old baseline with the identity recorded before its first indexed promotion. */
@@ -353,15 +375,35 @@ function promotionScopes(baseline: IndexedView, working: IndexedView, batches: S
   }
   const paths = [...files];
   const workingScope = { ids: workingIds, files: paths };
+  let baselinePaths = paths;
+  const migration = working.business.migration;
+  if (baseline.graph.graphSchema === undefined && working.graph.graphSchema === "ait-specgraph/2" &&
+      migration?.sourceGraphSchema === "ait-specgraph/1" && migration.targetGraphSchema === "ait-specgraph/2") {
+    // A conversion can retire a complete old document through migration
+    // dispositions. The promotion model checks the selected original bytes.
+    const exitingSources = new Set<Protocol.ChunkId>();
+    for (const batch of batches) {
+      for (const { source_id, action } of batch.changes.migration?.chunks ?? []) {
+        if (action === "retire" || action === "replace") exitingSources.add(source_id);
+        else exitingSources.delete(source_id);
+      }
+    }
+    const currentFiles = new Set(working.index.documents.map(({ file }) => file));
+    const selected = new Set(paths);
+    for (const { id, file } of baseline.index.chunks) {
+      if (exitingSources.has(id) && !currentFiles.has(file)) selected.add(file);
+    }
+    baselinePaths = [...selected];
+  }
   if (working.deltaBase === undefined) {
-    return { baseline: { ids: baselineIds, files: paths }, working: workingScope };
+    return { baseline: { ids: baselineIds, files: baselinePaths }, working: workingScope };
   }
 
   const before = new Map(baseline.index.documents.map(({ file, sha256 }) => [file, sha256]));
   const after = new Map(working.index.documents.map(({ file, sha256 }) => [file, sha256]));
   // Keep the actual version sources in the commit, including a file whose last
   // accepted value matches the parent again. Only differing bytes need promotion.
-  return { baseline: { ids: [], files: paths.filter((file) => before.get(file) !== after.get(file)) },
+  return { baseline: { ids: [], files: baselinePaths.filter((file) => before.get(file) !== after.get(file)) },
     working: workingScope };
 }
 
@@ -420,7 +462,8 @@ async function readIndexedPromotion(project: Protocol.ProjectContext, meta: Spec
     confirmed: confirmed.confirmation, changes: batches.data });
   if (!proposal.ok) return proposal;
   return mergeSuccess({ writes: proposal.data.writes, touched: proposal.data.touched,
-    workingPaths: indexedWorkingPaths(selectedWorking.data, meta.version) });
+    workingPaths: indexedWorkingPaths(selectedWorking.data, meta.version),
+    archiveMigrationCatalog: selectedWorking.data.business.migration?.targetGraphSchema === "ait-specgraph/2" });
 }
 
 export async function mergeVersion(input: {
@@ -472,7 +515,8 @@ export async function mergeVersion(input: {
       return mergeFailure("MUTATION_CONFLICT", "merge participants duplicate paths or use another project");
     }
     const sources = await collectMergeSourcePaths({
-      project, version, workingPaths: proposal.data.workingPaths, changes,
+      project, version, instanceId: confirmed.data.request.instanceId, workingPaths: proposal.data.workingPaths, changes,
+      delta: metadata.data.meta.storage_format === "delta/1", archiveMigrationCatalog: proposal.data.archiveMigrationCatalog,
     });
     if (!sources.ok) return sources;
     const originals = await captureMergeFiles(project, changes.map((change) => change.path));

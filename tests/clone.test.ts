@@ -13,6 +13,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createCoreApi } from "../src/index.js";
 import type { ApiResult, CoreApi } from "../src/index.js";
 import type { GraphChanges, NodeInput, Decision, TestBinding } from "../src/api/types.js";
+import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 import { cloneProject } from "../src/init/clone-manager.js";
 import { initProject as initializeLegacyFixture } from "../src/init/init-manager.js";
 import { validateRepositoryUrl, writeRepositories as writeLegacyRepositories } from "../src/init/repository-config.js";
@@ -194,7 +195,7 @@ interface Fixture {
 
 async function makeFixture(options: {
   hostBranch?: string; docsBranch?: string; hostTree?: Record<string, string>; rootLabel?: string;
-  omitBranches?: boolean; profile?: "legacy-v019";
+  omitBranches?: boolean; profile?: "legacy-v019"; historicalGraph?: boolean;
 } = {}): Promise<Fixture> {
   const root = directory(options.rootLabel ?? "remotes"), hostBranch = options.hostBranch ?? "trunk-host", docsBranch = options.docsBranch ?? "specs-live";
   const hostWork = path.join(root, "host work"), docsWork = path.join(root, "docs work");
@@ -208,7 +209,16 @@ async function makeFixture(options: {
   git(root, "clone", "--bare", hostWork, hostRemote); git(hostRemote, "symbolic-ref", "HEAD", "refs/heads/" + hostBranch);
   fs.mkdirSync(docsWork);
   if (options.profile === "legacy-v019") initializeLegacyFixture(docsWork, { name: "clone-fixture" });
-  else unwrap(await api(docsWork).project.init({ name: "clone-fixture" }));
+  else {
+    unwrap(await api(docsWork).project.init({ name: "clone-fixture" }));
+    if (options.historicalGraph) {
+      // Start the historical release from the canonical /1 empty graph.
+      const graph = cloneOwnerData(encodeIndexedGraph({
+        nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+      }), "encode the historical clone graph");
+      fs.writeFileSync(path.join(cloneContext(docsWork).metaRoot, "specgraph.yaml"), graph);
+    }
+  }
   const repositories = path.join(docsWork, "project-docs", ".meta", "repositories.yaml");
   const repositoryInput = { hostUrl: hostRemote, docsUrl: docsRemote, ...(options.omitBranches ? {} : { hostBranch, docsBranch }) };
   if (options.profile === "legacy-v019") writeLegacyRepositories(docsWork, repositoryInput);
@@ -607,10 +617,10 @@ const server=http.createServer((req,res)=>{
 const timer=setInterval(()=>{if(!fs.existsSync(cfg.ready)||fs.existsSync(cfg.stop)){clearInterval(timer);server.close(()=>process.exit(0));}},25);
 `;
 
-/** A populated source is earned through the public lifecycle, including real
- * generation receipts and required execution; no graph or phase is hand-set. */
+/** Publish the /1 fixture through the public lifecycle with real receipts and TEST results. */
 async function makePopulatedCloneFixture(): Promise<Fixture> {
-  const fixture = await makeFixture(), work = path.join(fixture.root, "docs work"), docs = path.join(work, "project-docs"), core = api(work);
+  const fixture = await makeFixture({ historicalGraph: true });
+  const work = path.join(fixture.root, "docs work"), docs = path.join(work, "project-docs"), core = api(work);
   git(work, "init", "-b", fixture.hostBranch); fs.writeFileSync(path.join(work, ".gitignore"), "/project-docs/\n");
   fs.writeFileSync(path.join(work, "README.md"), "real populated clone host\n"); git(work, "add", ".gitignore", "README.md"); git(work, "commit", "-m", "real populated host start");
   const version = POPULATED_CLONE_VERSION, request = "生成可复用文件和真实单元/模块验收，使完整规格可由克隆接手。";
@@ -794,6 +804,8 @@ describe("module_clone_clone_tests | populated full baseline", () => {
       docs: { commit: fixture.docsHead, branch: fixture.docsBranch } });
     const snapshot = cloneOwnerData(await readMutationSnapshot({ project: cloneContext(cwd), version: { kind: "baseline" } }), "cloned populated baseline");
     expect(snapshot.semantic.profile).toBe("spec-evolution/1"); expect(snapshot.semantic.chunks.length).toBeGreaterThan(0);
+    expect(snapshot.semantic.graphSchema).toBeUndefined();
+    expect(snapshot.semantic.edges).toContainEqual({ src: "[PRD]-clone_populated:generate", dst: "[FSD]-clone_populated:engine", rel: "derives" });
     expect(git(docs, "ls-tree", "-r", "HEAD").split(/\r?\n/u).filter(Boolean)).toEqual(expected);
     expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
     expect(git(cwd, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + fixture.hostBranch);

@@ -9,6 +9,7 @@ import { posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { fingerprint } from "../foundation/hash.js";
+import { normalizePath } from "../foundation/io.js";
 import type * as Protocol from "../protocol/types.js";
 import {
   hashReport,
@@ -713,6 +714,7 @@ const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const REL_DECL_KEY_RE = /^(?:depends_on|derives)\s*:/m;
 const ALL_REL_DECL_KEY_RE = /^(?:derives|decomposes|details|depends_on)\s*:/m;
 const TARGET_DECLARATION_RE = /^ {0,3}(?:target_file|"target_file"|'target_file')\s*:/m;
+const TARGET_DECLARATION_RE_WITH_VALUE = /^ {0,3}(?:target_file|"target_file"|'target_file')[ \t]*:[^\r\n]*/gm;
 
 /** 同长反引号才闭合；未闭合 span 不遮蔽正文，也不跨过段落或围栏边界。 */
 function maskInlineCodeSpans(content: string): string {
@@ -1064,8 +1066,9 @@ function containsSymbol(content: string, symbol: string): boolean {
   return content.includes(symbol);
 }
 
-function hasTestAssertions(content: string): boolean {
-  const body = content
+function hasTestAssertions(content: string, direct: boolean): boolean {
+  const testContent = direct ? content.replace(TARGET_DECLARATION_RE_WITH_VALUE, "") : content;
+  const body = testContent
     .replace(/<!--\s*@id:[\s\S]*?-->/g, "")
     .replace(/^#{1,6}\s+.*$/gm, "")
     .trim();
@@ -1150,7 +1153,7 @@ function appendFailureAsIssues(
 type ValidationGraph = Omit<Specs.Snapshot, "chunks"> & { chunks: readonly Specs.NodeFact[] };
 
 function buildSpecIndexes(
-  snapshot: Pick<ValidationGraph, "chunks" | "documents" | "edges">,
+  snapshot: Pick<ValidationGraph, "graphSchema" | "chunks" | "documents" | "edges">,
   issues: Protocol.Issue[],
   documentFiles?: ReadonlySet<Protocol.SpecFile>,
 ): SpecIndexes {
@@ -1162,6 +1165,8 @@ function buildSpecIndexes(
   const incoming = new Map<Protocol.ChunkId, Specs.Edge[]>();
   const structuralOutgoing = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
   const structuralIncoming = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
+
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
 
   for (const chunk of snapshot.chunks) {
     if (chunks.has(chunk.id)) {
@@ -1189,7 +1194,7 @@ function buildSpecIndexes(
   }
 
   for (const [file, fileChunks] of chunksByFile) {
-    const roots = fileChunks.filter((chunk) => chunk.containingChunk === null);
+    const roots = fileChunks.filter((chunk) => chunk.containingChunk === null && (!direct || chunk.role === "root"));
     if (roots.length !== 1) {
       issues.push(makeIssue({
         code: "FILE_ROOT_INVALID",
@@ -1204,6 +1209,17 @@ function buildSpecIndexes(
         issues.push(makeIssue({
           code: "CONTAINMENT_INVALID",
           message: `Chunk ${chunk.id} role and containingChunk disagree.`,
+          file,
+          chunk: chunk.id,
+          field: "role",
+        }));
+      }
+      if (direct && chunk.containingChunk !== null &&
+        (chunk.role === "test" ? chunk.layer === "prd" || chunk.id !== `${chunk.containingChunk}:TEST`
+          : isAcceptanceSplit(chunk.id))) {
+        issues.push(makeIssue({
+          code: "CONTAINMENT_INVALID",
+          message: `Only the reserved TEST member of an FSD or TDD root may have the test role: ${chunk.id}.`,
           file,
           chunk: chunk.id,
           field: "role",
@@ -1240,8 +1256,20 @@ function buildSpecIndexes(
           field: "containingChunk",
         }));
       }
+      if (direct && parent !== rootsByFile.get(file)) continue;
       addMapSet(structuralOutgoing, parent.id, chunk.id);
       addMapSet(structuralIncoming, chunk.id, parent.id);
+    }
+  }
+
+  const activeFiles = documentFiles ?? new Set(documents.keys());
+  if (direct) for (const file of activeFiles) {
+    if (!chunksByFile.has(file)) {
+      issues.push(makeIssue({
+        code: "FILE_ROOT_INVALID",
+        message: `Specification file ${file} has no real graph root.`,
+        file,
+      }));
     }
   }
 
@@ -1264,7 +1292,7 @@ function buildSpecIndexes(
   return {
     chunks,
     documents,
-    documentFiles: documentFiles ?? new Set(documents.keys()),
+    documentFiles: activeFiles,
     chunksByFile,
     rootsByFile,
     outgoing,
@@ -1476,6 +1504,7 @@ function validateNewProfileNames(
 }
 
 interface EdgeValidationFacts {
+  direct: boolean;
   prdRoots: Specs.NodeFact[];
   rootFsdFile: Protocol.SpecFile | null;
   detailSourceFiles: Map<Protocol.SpecFile, Set<Protocol.SpecFile>>;
@@ -1488,6 +1517,7 @@ function validateEdgesAndReachability(
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
 ): EdgeValidationFacts {
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
   const derivesTargetFiles = new Set<Protocol.SpecFile>();
   const detailSourceFiles = new Map<Protocol.SpecFile, Set<Protocol.SpecFile>>();
   const testArtifactFiles = new Set<Protocol.SpecFile>();
@@ -1516,12 +1546,26 @@ function validateEdgesAndReachability(
       continue;
     }
 
+    if (direct && (src.role === "test" || dst.role === "test")) {
+      const test = src.role === "test" ? src : dst;
+      issues.push(makeIssue({
+        code: edge.rel === "depends_on" ? "DEPENDENCY_INVALID" : "STRUCTURE_INVALID",
+        message: `TEST cannot be a business edge endpoint: ${edge.src} -[${edge.rel}]-> ${edge.dst}.`,
+        file: test.file,
+        chunk: test.id,
+      }));
+      continue;
+    }
+
     let structuralTarget: Specs.NodeFact | undefined;
     if (edge.rel === "derives") {
-      if (src.layer !== "prd" || dst.layer !== "fsd" || src.role === "test" || dst.role === "test") {
+      if (src.layer !== "prd" || dst.layer !== "fsd" || src.role === "test" || dst.role === "test" ||
+        (direct && (src !== indexes.rootsByFile.get(src.file) || dst !== indexes.rootsByFile.get(dst.file)))) {
         issues.push(makeIssue({
           code: "STRUCTURE_INVALID",
-          message: `derives must connect a real PRD chunk to a non-TEST FSD chunk: ${edge.src} -> ${edge.dst}.`,
+          message: direct
+            ? `derives must connect the PRD root to the top-level FSD root: ${edge.src} -> ${edge.dst}.`
+            : `derives must connect a real PRD chunk to a non-TEST FSD chunk: ${edge.src} -> ${edge.dst}.`,
           file: src.file,
           chunk: src.id,
         }));
@@ -1531,7 +1575,9 @@ function validateEdgesAndReachability(
       structuralTarget = indexes.rootsByFile.get(dst.file);
     } else if (edge.rel === "decomposes") {
       if (src.layer !== "fsd" || src.role !== "responsibility" ||
-        dst.layer !== "fsd" || dst.role !== "root" || src.file === dst.file) {
+        dst.layer !== "fsd" || dst.role !== "root" || src.file === dst.file ||
+        (direct && (src.containingChunk !== indexes.rootsByFile.get(src.file)?.id ||
+          dst !== indexes.rootsByFile.get(dst.file)))) {
         issues.push(makeIssue({
           code: "STRUCTURE_INVALID",
           message: `decomposes must connect an FSD responsibility to a different child FSD root: ${edge.src} -> ${edge.dst}.`,
@@ -1543,10 +1589,13 @@ function validateEdgesAndReachability(
       structuralTarget = dst;
     } else if (edge.rel === "details") {
       if (src.layer !== "fsd" || (src.role !== "responsibility" && src.role !== "test") ||
-        dst.layer !== "tdd") {
+        dst.layer !== "tdd" || (direct && (src.containingChunk !== indexes.rootsByFile.get(src.file)?.id ||
+          dst !== indexes.rootsByFile.get(dst.file)))) {
         issues.push(makeIssue({
           code: "STRUCTURE_INVALID",
-          message: `details must connect an FSD responsibility or TEST to a real TDD chunk: ${edge.src} -> ${edge.dst}.`,
+          message: direct
+            ? `details must connect a leaf FSD responsibility to an ordinary TDD root: ${edge.src} -> ${edge.dst}.`
+            : `details must connect an FSD responsibility or TEST to a real TDD chunk: ${edge.src} -> ${edge.dst}.`,
           file: src.file,
           chunk: src.id,
         }));
@@ -1560,7 +1609,8 @@ function validateEdgesAndReachability(
       if (src.layer !== "fsd" || dst.layer !== "fsd" ||
         src.role !== "responsibility" || dst.role !== "responsibility" ||
         src.id === dst.id || src.file !== dst.file ||
-        src.containingChunk !== dst.containingChunk) {
+        src.containingChunk !== dst.containingChunk ||
+        (direct && (src.containingChunk === null || src.containingChunk !== indexes.rootsByFile.get(src.file)?.id))) {
         issues.push(makeIssue({
           code: "DEPENDENCY_INVALID",
           message: `depends_on must connect distinct sibling responsibilities in one FSD file: ${edge.src} -> ${edge.dst}.`,
@@ -1581,7 +1631,8 @@ function validateEdgesAndReachability(
 
   const prdRoots = [...indexes.rootsByFile.values()].filter((root) => root.layer === "prd");
   const prdDocuments = [...indexes.documentFiles].filter((file) => fileLayer(file) === "prd");
-  if ((snapshot.chunks.length > 0 || snapshot.profile === "spec-evolution/1") &&
+  const hasSpecifications = direct ? indexes.documentFiles.size > 0 : snapshot.profile === "spec-evolution/1";
+  if ((snapshot.chunks.length > 0 || hasSpecifications) &&
     (prdRoots.length !== 1 || prdDocuments.length !== 1)) {
     issues.push(makeIssue({
       code: "PRD_NOT_UNIQUE",
@@ -1597,11 +1648,23 @@ function validateEdgesAndReachability(
   const rootFsdFile = derivesTargetFiles.size === 1 ? [...derivesTargetFiles][0]! : null;
 
   for (const root of indexes.rootsByFile.values()) {
+    if (direct && root.layer === "tdd") {
+      const parentCount = indexes.structuralIncoming.get(root.id)?.size ?? 0;
+      if (parentCount > 1) {
+        issues.push(makeIssue({
+          code: "STRUCTURE_INVALID",
+          message: `Ordinary TDD root ${root.id} must have one direct details source; found ${parentCount}.`,
+          file: root.file,
+          chunk: root.id,
+        }));
+      }
+    }
     if (root.layer !== "fsd") continue;
-    const decompositionParents = (indexes.incoming.get(root.id) ?? [])
-      .filter((edge) => edge.rel === "decomposes" && indexes.chunks.has(edge.src));
+    const parentCount = direct
+      ? (indexes.structuralIncoming.get(root.id)?.size ?? 0) - (root.file === rootFsdFile ? 1 : 0)
+      : (indexes.incoming.get(root.id) ?? []).filter((edge) => edge.rel === "decomposes" && indexes.chunks.has(edge.src)).length;
     if (root.file === rootFsdFile) {
-      if (decompositionParents.length > 0) {
+      if (parentCount > 0) {
         issues.push(makeIssue({
           code: "STRUCTURE_INVALID",
           message: `Root FSD file ${root.file} cannot also be a decomposed child module.`,
@@ -1609,10 +1672,10 @@ function validateEdgesAndReachability(
           chunk: root.id,
         }));
       }
-    } else if (decompositionParents.length !== 1) {
+    } else if (parentCount !== 1) {
       issues.push(makeIssue({
         code: "STRUCTURE_INVALID",
-        message: `Child FSD root ${root.id} must have exactly one decomposes parent; found ${decompositionParents.length}.`,
+        message: `Child FSD root ${root.id} must have exactly one decomposes parent; found ${parentCount}.`,
         file: root.file,
         chunk: root.id,
       }));
@@ -1640,6 +1703,8 @@ function validateEdgesAndReachability(
     issues.push(makeIssue({
       code: "SPEC_CYCLE",
       message: `Specification containment/structure graph contains a cycle: ${structuralCycle.join(", ")}.`,
+      chunk: direct ? structuralCycle[0] : undefined,
+      file: direct ? indexes.chunks.get(structuralCycle[0]!)?.file : undefined,
     }));
   }
   const dependencyCycle = kahnResidual(uniquePairs(dependencyPairs));
@@ -1647,6 +1712,8 @@ function validateEdgesAndReachability(
     issues.push(makeIssue({
       code: "DEPENDENCY_CYCLE",
       message: `FSD sibling dependency graph contains a cycle: ${dependencyCycle.join(", ")}.`,
+      chunk: direct ? dependencyCycle[0] : undefined,
+      file: direct ? indexes.chunks.get(dependencyCycle[0]!)?.file : undefined,
     }));
   }
 
@@ -1662,6 +1729,7 @@ function validateEdgesAndReachability(
   }
 
   return {
+    direct,
     prdRoots,
     rootFsdFile,
     detailSourceFiles,
@@ -1674,6 +1742,73 @@ interface ArtifactFacts {
   byTdd: Map<Protocol.SpecFile, Specs.ArtifactBinding[]>;
   byOwner: Map<Protocol.ChunkId, Specs.ArtifactBinding[]>;
   normalizedTargetByTdd: Map<Protocol.SpecFile, Protocol.ProjectPath>;
+  normalizedTargetByOwner: Map<Protocol.ChunkId, string>;
+}
+
+function isDirectArtifactOwner(chunk: Specs.NodeFact, root: Specs.NodeFact | undefined): boolean {
+  if (root === undefined || chunk.layer !== root.layer) return false;
+  if (chunk.id === root.id) return chunk.layer === "tdd" && chunk.role === "root";
+  return chunk.layer !== "prd" && chunk.role === "test" && chunk.containingChunk === root.id &&
+    chunk.id === `${root.id}:TEST`;
+}
+
+function validateDirectArtifactBindings(
+  snapshot: ValidationGraph,
+  indexes: SpecIndexes,
+  issues: Protocol.Issue[],
+): ArtifactFacts {
+  const byOwner = new Map<Protocol.ChunkId, Specs.ArtifactBinding[]>();
+  const normalizedTargetByOwner = new Map<Protocol.ChunkId, string>();
+  const ownersByTarget = new Map<string, Protocol.ChunkId>();
+  const scope = { root: snapshot.project.cwd };
+  for (const binding of snapshot.artifacts) {
+    const owner = indexes.chunks.get(binding.owner);
+    const root = owner === undefined ? undefined : indexes.rootsByFile.get(owner.file);
+    if (binding.tdd !== undefined || owner === undefined || !isDirectArtifactOwner(owner, root) ||
+      !indexes.documentFiles.has(owner.file)) {
+      issues.push(makeIssue({
+        code: "ARTIFACT_BINDING_INVALID",
+        message: `Artifact owner ${binding.owner} must be a real ordinary TDD root or an FSD or TDD TEST.`,
+        file: owner?.file,
+        chunk: binding.owner,
+        field: "owner",
+      }));
+      continue;
+    }
+    if (byOwner.has(owner.id)) {
+      issues.push(makeIssue({
+        code: "TARGET_NOT_UNIQUE",
+        message: `Artifact owner ${owner.id} must bind exactly one file.`,
+        file: owner.file,
+        chunk: owner.id,
+      }));
+    }
+    addMapValue(byOwner, owner.id, binding);
+    const normalized = normalizePath({ scope, path: binding.target });
+    if (!normalized.ok || normalized.data.relative !== binding.target) {
+      issues.push(makeIssue({
+        code: "ARTIFACT_BINDING_INVALID",
+        message: `Artifact target ${binding.target} must be a canonical project-relative file path.`,
+        file: binding.target,
+        chunk: owner.id,
+        field: "target",
+      }));
+      continue;
+    }
+    const identity = normalized.data.identity;
+    const previous = ownersByTarget.get(identity);
+    if (previous !== undefined && previous !== owner.id) {
+      issues.push(makeIssue({
+        code: "TARGET_NOT_UNIQUE",
+        message: `Artifact target ${binding.target} is owned by both ${previous} and ${owner.id}.`,
+        file: binding.target,
+        chunk: owner.id,
+      }));
+    }
+    ownersByTarget.set(identity, owner.id);
+    normalizedTargetByOwner.set(owner.id, identity);
+  }
+  return { byTdd: new Map(), byOwner, normalizedTargetByTdd: new Map(), normalizedTargetByOwner };
 }
 
 function validateArtifactBindings(
@@ -1681,6 +1816,8 @@ function validateArtifactBindings(
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
 ): ArtifactFacts {
+  if (snapshot.graphSchema === "ait-specgraph/2") return validateDirectArtifactBindings(snapshot, indexes, issues);
+
   const byTdd = new Map<Protocol.SpecFile, Specs.ArtifactBinding[]>();
   const byOwner = new Map<Protocol.ChunkId, Specs.ArtifactBinding[]>();
   const byTarget = new Map<string, Specs.ArtifactBinding[]>();
@@ -1699,6 +1836,15 @@ function validateArtifactBindings(
       continue;
     }
     seen.add(identity);
+    if (binding.tdd === undefined) {
+      issues.push(makeIssue({
+        code: "ARTIFACT_BINDING_INVALID",
+        message: `Original graph artifact binding for ${binding.owner} requires its TDD file.`,
+        chunk: binding.owner,
+        field: "tdd",
+      }));
+      continue;
+    }
     addMapValue(byTdd, binding.tdd, binding);
     addMapValue(byOwner, binding.owner, binding);
 
@@ -1767,7 +1913,7 @@ function validateArtifactBindings(
     }
   }
   for (const [target, bindings] of byTarget) {
-    const owners = new Set(bindings.map((binding) => binding.tdd));
+    const owners = new Set(bindings.flatMap((binding) => binding.tdd === undefined ? [] : [binding.tdd]));
     if (owners.size > 1) {
       issues.push(makeIssue({
         code: "TARGET_NOT_UNIQUE",
@@ -1776,7 +1922,7 @@ function validateArtifactBindings(
       }));
     }
   }
-  return { byTdd, byOwner, normalizedTargetByTdd };
+  return { byTdd, byOwner, normalizedTargetByTdd, normalizedTargetByOwner: new Map() };
 }
 
 function validateInterfaces(
@@ -2157,10 +2303,13 @@ function resolveRetiringRequired(
     return { accepted: false, reason: `retiring exit seed ${id} has no unique old source chunk` };
   }
   const source = sources[0]!;
+  const archivedRoot = slice.chunks.find((chunk) => chunk.file === source.file && chunk.containingChunk === null && chunk.role === "root");
+  const directOwner = snapshot.graphSchema === "ait-specgraph/2" && isDirectArtifactOwner(source, archivedRoot);
+  const matchesFileOwner = (binding: Specs.ArtifactBinding) => binding.tdd === undefined ? directOwner : binding.tdd === source.file;
   const bindings = slice.artifacts.filter((binding) => binding.owner === id);
   const obligations = slice.obligations.filter((obligation) => obligation.owner === id);
   for (const binding of bindings) {
-    if (binding.tdd !== source.file || !obligations.some((item) => item.target === binding.target)) {
+    if (!matchesFileOwner(binding) || !obligations.some((item) => item.target === binding.target)) {
       return {
         accepted: false,
         reason: `retiring exit seed ${id} has an artifact binding without a matching old-file obligation`,
@@ -2168,7 +2317,7 @@ function resolveRetiringRequired(
     }
   }
   for (const obligation of obligations) {
-    if (!bindings.some((binding) => binding.tdd === source.file && binding.target === obligation.target)) {
+    if (!bindings.some((binding) => matchesFileOwner(binding) && binding.target === obligation.target)) {
       return {
         accepted: false,
         reason: `retiring exit seed ${id} has an obligation without a matching old artifact binding`,
@@ -2223,19 +2372,24 @@ function resolveMigrationRequired(
       };
     }
     const artifactDisposition = artifactDispositions[0]!;
+    const direct = migration.targetGraphSchema === "ait-specgraph/2";
+    const targetOwner = direct ? artifactDisposition.target_owner_chunk : artifactDisposition.target_tdd_root;
     if (artifactDisposition.action === "retire") {
-      if (artifact.owner === null || artifactDisposition.target_tdd_root !== null) {
+      if (artifact.owner === null || targetOwner !== null) {
         return {
           accepted: false,
           reason: `retired migration artifact ${artifact.path} is not bound to the exiting owner ${id}`,
         };
       }
-    } else if (artifactDisposition.target_tdd_root === null ||
-      !indexes.chunks.has(artifactDisposition.target_tdd_root)) {
-      return {
-        accepted: false,
-        reason: `migration artifact ${artifact.path} has no active target TDD root`,
-      };
+    } else {
+      const target = targetOwner == null ? undefined : indexes.chunks.get(targetOwner);
+      if (target === undefined || (direct && !isDirectArtifactOwner(target, indexes.rootsByFile.get(target.file)))) {
+        return {
+          accepted: false,
+          reason: direct ? `migration artifact ${artifact.path} has no active target artifact owner`
+            : `migration artifact ${artifact.path} has no active target TDD root`,
+        };
+      }
     }
   }
   return { accepted: true };
@@ -2396,6 +2550,7 @@ function validateDownwardStructure(
         }));
       }
     }
+    if (facts.direct) continue;
     for (const test of tests) {
       const testDetails = outgoingEdges(indexes, test.id, "details");
       if (testDetails.length === 0) {
@@ -2434,6 +2589,7 @@ function validateTestCoverage(
   newRuleSeverity: Protocol.Issue["severity"],
   contentChunks: ReadonlyMap<Protocol.ChunkId, Specs.Chunk>,
 ): void {
+  const direct = edgeFacts.direct;
   const coverageByTest = new Map<Protocol.ChunkId, Specs.TestCoverage[]>();
   const globalRunIds = new Map<string, Protocol.ChunkId>();
 
@@ -2452,7 +2608,7 @@ function validateTestCoverage(
     }
     for (const test of tests) {
       const content = contentChunks.get(test.id)?.content;
-      if (content !== undefined && !hasTestAssertions(content)) {
+      if (content !== undefined && !hasTestAssertions(content, direct)) {
         issues.push(makeIssue({
           code: "TEST_INVALID",
           message: `TEST chunk ${test.id} has no non-empty, verifiable acceptance content.`,
@@ -2508,6 +2664,15 @@ function validateTestCoverage(
         }));
       }
     }
+    if (direct && coverage.testTdds.length !== 0) {
+      issues.push(makeIssue({
+        code: "TEST_COVERAGE_INVALID",
+        message: `Direct TEST ${test.id} obtains its test file from its own binding.`,
+        file: test.file,
+        chunk: test.id,
+        field: "testTdds",
+      }));
+    }
     for (const tdd of coverage.testTdds) {
       if (fileLayer(tdd) !== "tdd" || !indexes.documentFiles.has(tdd)) {
         issues.push(makeIssue({
@@ -2520,7 +2685,15 @@ function validateTestCoverage(
         }));
       }
     }
-    if (coverage.requiredRuns.length === 0) {
+    if (direct && coverage.requiredRuns.length === 0) {
+      addPending(issues, validation, requiredScope, strictNewProfile, {
+        owner: test.id,
+        closeAt: "tdd",
+        message: `TEST ${test.id} has no graph-owned required run yet.`,
+        file: test.file,
+        field: "requiredRuns",
+      });
+    } else if (coverage.requiredRuns.length === 0) {
       issues.push(makeIssue({
         code: "TEST_COVERAGE_INVALID",
         message: `Coverage ${coverage.test} must declare at least one real required run.`,
@@ -2544,11 +2717,18 @@ function validateTestCoverage(
       } else {
         globalRunIds.set(run.id, coverage.test);
       }
-      if (!coverage.testTdds.includes(run.testTdd) ||
-        (run.scenario !== null && indexes.chunks.get(run.scenario)?.file !== run.testTdd)) {
+      const scenario = run.scenario === null ? undefined : indexes.chunks.get(run.scenario);
+      const runInvalid = direct
+        ? run.testTdd !== undefined || (run.scenario !== null && (coverage.kind !== "module" ||
+          scenario === undefined || scenario.file !== test.file || scenario.role === "root"))
+        : run.testTdd === undefined || !coverage.testTdds.includes(run.testTdd) ||
+          (run.scenario !== null && scenario?.file !== run.testTdd);
+      if (runInvalid) {
         issues.push(makeIssue({
           code: "TEST_COVERAGE_INVALID",
-          message: `Required run ${run.id} is not bound to this coverage's real test TDD or scenario.`,
+          message: direct
+            ? `Required run ${run.id} must use ${test.id}'s own test file and a local module scenario when specified.`
+            : `Required run ${run.id} is not bound to this coverage's real test TDD or scenario.`,
           severity: newRuleSeverity,
           file: test.file,
           chunk: coverage.test,
@@ -2585,16 +2765,30 @@ function validateTestCoverage(
         [...unitFiles].map((file) => targetTestChunk(indexes, file)?.id).filter((id): id is string => id !== undefined),
       );
       if (![...expectedSubjects].every((id) => coverage.subjects.includes(id)) ||
-        coverage.subjects.some((id) => !isDescendant(id, indexes.rootsByFile.get(test.file)?.id ?? "", indexes.structuralOutgoing)) ||
+        coverage.subjects.some((id) => (direct && indexes.chunks.get(id)?.role === "test") ||
+          !isDescendant(id, indexes.rootsByFile.get(test.file)?.id ?? "", indexes.structuralOutgoing)) ||
         !setEquals(new Set(coverage.childTests), expectedChildTests) ||
         !setEquals(new Set(coverage.unitTargets), expectedUnitTargets) ||
         !setEquals(new Set(coverage.testTdds), testTddFiles)) {
         issues.push(makeIssue({
           code: "TEST_COVERAGE_INVALID",
-          message: `Module TEST ${coverage.test} does not match its file responsibilities, direct child TESTs, unit targets, and test TDDs.`,
+          message: direct
+            ? `Module TEST ${coverage.test} does not match its responsibilities, direct child TESTs, and unit targets.`
+            : `Module TEST ${coverage.test} does not match its file responsibilities, direct child TESTs, unit targets, and test TDDs.`,
           severity: newRuleSeverity,
           file: test.file,
           chunk: coverage.test,
+        }));
+      }
+    } else if (direct) {
+      const root = indexes.rootsByFile.get(test.file);
+      if (root === undefined || !setEquals(new Set(coverage.subjects), new Set([root.id])) ||
+        coverage.childTests.length > 0 || coverage.unitTargets.length > 0) {
+        issues.push(makeIssue({
+          code: "TEST_COVERAGE_INVALID",
+          message: `Unit TEST ${coverage.test} must cover the ordinary artifact of its own TDD root.`,
+          file: test.file,
+          chunk: test.id,
         }));
       }
     } else {
@@ -2628,6 +2822,14 @@ function validateTestCoverage(
 
   for (const chunk of indexes.chunks.values()) {
     if (chunk.role !== "test" || (chunk.layer !== "fsd" && chunk.layer !== "tdd")) continue;
+    if (direct && !artifactFacts.byOwner.has(chunk.id)) {
+      addPending(issues, validation, requiredScope, strictNewProfile, {
+        owner: chunk.id,
+        closeAt: "tdd",
+        message: `TEST ${chunk.id} has no unique test artifact binding yet.`,
+        file: chunk.file,
+      });
+    }
     const records = coverageByTest.get(chunk.id) ?? [];
     if (records.length === 0) {
       addPending(issues, validation, requiredScope, strictNewProfile, {
@@ -2669,8 +2871,8 @@ function validateCompleteness(
         file: root.file,
       });
     }
-    const bindings = artifactFacts.byTdd.get(root.file) ?? [];
-    if (bindings.length === 0) {
+    const bindings = edgeFacts.direct ? artifactFacts.byOwner.get(root.id) : artifactFacts.byTdd.get(root.file);
+    if (bindings === undefined || bindings.length === 0) {
       addPending(issues, validation, requiredScope, strictNewProfile, {
         owner: root.id,
         closeAt: "tdd",
@@ -2715,10 +2917,11 @@ function validatePolicy(
       field: "validation.policy.fingerprint",
     }));
   }
-  if (snapshot.profile === "spec-evolution/1" && !validation.policy.strictCore) {
+  if ((snapshot.graphSchema === "ait-specgraph/2" || snapshot.profile === "spec-evolution/1") && !validation.policy.strictCore) {
     issues.push(makeIssue({
       code: "POLICY_INVALID",
-      message: "spec-evolution/1 requires strictCore=true; report/warn policy cannot disable core invariants.",
+      message: snapshot.graphSchema === "ait-specgraph/2" ? "ait-specgraph/2 requires strictCore=true."
+        : "spec-evolution/1 requires strictCore=true; report/warn policy cannot disable core invariants.",
       field: "validation.policy.strictCore",
     }));
   }
@@ -2735,18 +2938,25 @@ function mergeFailureIssues(
 }
 
 function validateTargetDeclarations(
+  snapshot: ValidationGraph,
   indexes: SpecIndexes,
   artifactFacts: ArtifactFacts,
   contentChunks: Iterable<Specs.Chunk>,
   issues: Protocol.Issue[],
 ): void {
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
+  const scope = { root: snapshot.project.cwd };
   for (const chunk of contentChunks) {
-    if (chunk.layer !== "tdd" || indexes.rootsByFile.get(chunk.file)?.id !== chunk.id) continue;
-    const target = artifactFacts.normalizedTargetByTdd.get(chunk.file);
+    const root = indexes.rootsByFile.get(chunk.file);
+    if (!direct && (chunk.layer !== "tdd" || root?.id !== chunk.id)) continue;
+    const target = direct ? artifactFacts.normalizedTargetByOwner.get(chunk.id)
+      : artifactFacts.normalizedTargetByTdd.get(chunk.file);
     let fence: { delimiter: string; yaml: boolean; lines: string[] } | undefined;
     let declared = false;
     const invalidDeclaration = () => issues.push(makeIssue({
-      code: "ARTIFACT_BINDING_INVALID", message: "target_file must agree with the file's unique graph-owned target.",
+      code: "ARTIFACT_BINDING_INVALID", message: direct
+        ? "target_file must occur on its unique graph artifact owner and match that owner's target."
+        : "target_file must agree with the file's unique graph-owned target.",
       file: chunk.file, chunk: chunk.id, field: "target_file",
     }));
     for (const line of chunk.content.split(/\r\n|\r|\n/)) {
@@ -2764,23 +2974,31 @@ function validateTargetDeclarations(
       }
       const yaml = fence.yaml ? fence.lines.join("\n") : null;
       fence = undefined;
-      if (yaml === null || !TARGET_DECLARATION_RE.test(yaml)) continue;
+      if (yaml === null) continue;
+      const containsDeclaration = TARGET_DECLARATION_RE.test(yaml);
+      if (!direct && !containsDeclaration) continue;
       try {
         const record: unknown = parseYaml(yaml, { logLevel: "silent" });
-        const value = record !== null && typeof record === "object" && !Array.isArray(record) && "target_file" in record
-          ? record.target_file : undefined;
-        if (!declared && typeof value === "string" && value.trim() !== "" && target !== undefined &&
-          normalizeTargetFile(value) === target) {
-          declared = true;
-          continue;
+        const hasDeclaration = record !== null && typeof record === "object" && !Array.isArray(record) && "target_file" in record;
+        if (direct && !hasDeclaration && !containsDeclaration) continue;
+        const value = hasDeclaration ? record.target_file : undefined;
+        if (!declared && typeof value === "string" && value.trim() !== "" && target !== undefined) {
+          const normalized = direct ? normalizePath({ scope, path: value }) : undefined;
+          const matches = direct ? normalized?.ok && normalized.data.identity === target
+            : normalizeTargetFile(value) === target;
+          if (matches) {
+            declared = true;
+            continue;
+          }
         }
       } catch {
-        // Report an invalid YAML declaration or path with its specification identity.
+        if (!containsDeclaration) continue;
       }
       invalidDeclaration();
       declared = true;
     }
-    if (fence?.yaml && TARGET_DECLARATION_RE.test(fence.lines.join("\n"))) invalidDeclaration();
+    if ((fence?.yaml && TARGET_DECLARATION_RE.test(fence.lines.join("\n"))) ||
+      (direct && target !== undefined && !declared)) invalidDeclaration();
   }
 }
 
@@ -2794,7 +3012,8 @@ function validateGraph(
   readInterface: ReadInterface,
   issues: Protocol.Issue[],
 ): void {
-  const strictNewProfile = snapshot.profile === "spec-evolution/1";
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
+  const strictNewProfile = direct || snapshot.profile === "spec-evolution/1";
   const newRuleSeverity: Protocol.Issue["severity"] = strictNewProfile ? "block" : "warning";
   validatePolicy(snapshot, validation, issues);
   if (validation.stage === "codegen" && validation.required.length === 0) {
@@ -2804,7 +3023,7 @@ function validateGraph(
       field: "validation.required",
     }));
   }
-  if (!strictNewProfile && validation.stage === "final" && snapshot.chunks.length === 0) {
+  if ((direct || !strictNewProfile) && validation.stage === "final" && snapshot.chunks.length === 0) {
     issues.push(makeIssue({
       code: "SPEC_INVALID",
       message: "An empty initialized snapshot cannot be presented as a completed final specification.",
@@ -2818,7 +3037,7 @@ function validateGraph(
   const requiredScope = buildRequiredScope(snapshot, validation, indexes, issues, continuation);
   validatePendingOrigins(continuation, validation, issues);
   const artifactFacts = validateArtifactBindings(snapshot, indexes, issues);
-  if (strictNewProfile) validateTargetDeclarations(indexes, artifactFacts, contentChunks.values(), issues);
+  if (strictNewProfile) validateTargetDeclarations(snapshot, indexes, artifactFacts, contentChunks.values(), issues);
   validateInterfaces(snapshot, indexes, edgeFacts, issues, newRuleSeverity, readInterface);
   validateDownwardStructure(indexes, edgeFacts, validation, requiredScope, issues, strictNewProfile, newRuleSeverity);
   validateTestCoverage(snapshot, indexes, edgeFacts, artifactFacts, validation, requiredScope, issues,
@@ -2973,6 +3192,8 @@ function validateIndexedSpec(input: {
       code: "STALE_INPUT", message: "Use the policy captured with the current indexed view.", field: "validation.policy",
     })]);
   }
+  // Every indexed file and graph node participates in structural validation,
+  // including final-stage reports. Only selected documents need fresh parsing.
   const content = readIndexedContent(view);
   if (!content.ok) return content;
   const snapshot: ValidationGraph = {
@@ -2980,6 +3201,7 @@ function validateIndexedSpec(input: {
     version: view.version,
     revision: view.revision,
     profile: view.policy.profile,
+    ...(view.graph.graphSchema === undefined ? {} : { graphSchema: view.graph.graphSchema }),
     chunks: view.graph.nodes,
     documents: view.documents,
     edges: view.graph.edges,

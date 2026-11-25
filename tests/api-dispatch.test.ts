@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createCoreApi, dispatch } from "../src/index.js";
 import { executeOperation } from "../src/api/operations.js";
+import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 import type * as T from "../src/index.js";
 import type { LayerWorkingState } from "../src/versioning/version-manager.js";
 
@@ -56,6 +57,19 @@ function bytes(root: string): Record<string, string> {
 }
 const emptyGraph = (): T.GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
   tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+function seedHistoricalGraph(root: string): void {
+  // Omitting graphSchema encodes the canonical historical /1 envelope.
+  const graph = encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] });
+  if (!graph.ok) throw new Error("Could not encode the historical dispatch graph: " + graph.error);
+  fs.writeFileSync(path.join(root, "project-docs", ".meta", "specgraph.yaml"), graph.data);
+}
+
+async function dispatchFrom(root: string, args: string[]): ReturnType<typeof dispatch> {
+  const previous = process.cwd();
+  process.chdir(root);
+  try { return await dispatch(args); } finally { process.chdir(previous); }
+}
+
 async function initialized(): Promise<string> {
   const root = directory();
   const result = await executeOperation(root, "project.init", { name: "consumer" });
@@ -288,6 +302,9 @@ describe("unit_api_operations", () => {
       protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions: [], graph: emptyGraph(), contentMode: "references",
     } }],
     ["delivery.prepare", { tddRootId: "[TDD]-consumer", contentMode: null }],
+    ["delivery.prepare", { version, tddRootId: "[TDD]-consumer", ownerChunkId: "[TDD]-consumer:TEST" }],
+    ["generation.status", { version, tddRootId: "[TDD]-consumer", ownerChunkId: "[TDD]-consumer:TEST" }],
+    ["version.revert", { version, rollback: { kind: "artifacts", tddRootIds: ["[TDD]-consumer"], ownerChunkIds: ["[TDD]-consumer:TEST"] } }],
     ["graph.export", { version, includePendingOrigins: "true" }],
   ] as const)("rejects invalid union branches without writes: %s", async (operation, input) => {
     const root = directory(), before = bytes(root);
@@ -500,7 +517,7 @@ describe("unit_api_reads", () => {
     const root = await initialized(), before = bytes(root), result = await executeOperation(root, "governance.getPolicy", undefined);
     expect(result).toMatchObject({ capabilities: { spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
       failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1,
-      chunk_readiness: 1, context_references: 1, package_version: expect.any(String) } });
+      chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1, package_version: expect.any(String) } });
     expect(bytes(root)).toEqual(before);
   }, 120_000);
   it("reports an unreadable stored graph through public export without replacing its bytes", async () => {
@@ -535,7 +552,8 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
   it("exposes only confirmed PRD changes and advances the FSD before source after downstream acceptance", async () => {
     const root = directory(), api = publicClient(root);
     publicData(await api.project.init({ name: "consumer" }), "public project init");
-    publicData(await api.version.create({ version }), "public version create");
+    seedHistoricalGraph(root);
+    expect(publicData(await api.version.create({ version }), "public version create").graph_schema).toBe("ait-specgraph/1");
     const requirement = prd + ":manage", auditRequirement = prd + ":audit";
     const fsd = "[FSD]-consumer", fsdFile = "fsd/" + fsd + ".md";
     const responsibility = fsd + ":manage", auditResponsibility = fsd + ":audit", moduleTest = fsd + ":TEST";
@@ -1005,6 +1023,249 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
     });
   }, 300_000);
 
+  it("dispatches direct TEST owners, independent runs and scoped rollback, then corrects an inherited file after empty upstream decisions", async () => {
+    await withDispatchRepositories("ait-specgraph/2", async ({ fixture, client }) => {
+      const { root, home } = fixture;
+      const cli = (args: string[]) => dispatchFrom(root, args);
+      const fsd = "[FSD]-consumer", responsibility = fsd + ":value", moduleTest = fsd + ":TEST";
+      const tdd = "[TDD]-consumer_value", unitTest = tdd + ":TEST";
+      const fsdFile = "fsd/" + fsd + ".md", tddFile = "tdd/" + tdd + ".md";
+      const ordinaryPath = "fixtures/direct_value.txt", unitPath = "tests/direct_value.unit.mjs", modulePath = "tests/direct_value.module.mjs";
+      const ordinaryContent = "answer=雪\n";
+      const leafContract = "The file must contain answer=雪 and one LF; the product does not export a callable interface.";
+      const draftDesign = "Write answer=雪 with the host's platform newline.";
+      const correctedDesign = "Write answer=雪 followed by an LF byte on every platform.";
+      const protocol = "spec-evolution/1" as const;
+      const analysis = { protocol, kind: "analyze" as const };
+      const emptyDecision = { protocol, kind: "apply" as const, decisions: [], graph: emptyGraph() };
+      const noWrite = { ok: false, details: { effect: "none" } };
+      const hash = (input: Buffer | string) => createHash("sha256").update(input).digest("hex");
+      const chunk = (id: string, title: string, text: string, design = false) =>
+        "<!-- @id:" + id + " -->\n## " + title + "\n" + text + "\n" + (design ? "### 对外接口\n" : "");
+      const node = (id: string, ownerFile: string, layer: "fsd" | "tdd", containing: string | null, role: T.NodeInput["role"]): T.NodeInput =>
+        ({ id, file: ownerFile, layer, containing_chunk: containing, role });
+      const add = (id: string, content: string, destination: string, after: string | null): T.Decision =>
+        ({ id, action: "add", content, reason: "Record the file contract and its independent verification", placement: { file: destination, after_chunk: after } });
+      const status = async (selectedVersion = version) => publicData(await client.version.status({ version: selectedVersion }), "read the selected graph format");
+      expect(await status()).toMatchObject({ graph_schema: "ait-specgraph/2", phase: "empty" });
+      const baseline = publicData(await client.graph.export(), "initial empty direct graph");
+      expect(baseline).toMatchObject({ specs: [], edges: [] });
+      expect(publicData(await client.governance.getPolicy(), "direct test capability")).not.toHaveProperty("migration");
+      await firstPrd(root, failureRequest);
+      publicData(await client.prd.confirm(), "confirm the direct graph product requirements");
+
+      const fsdIntent = { id: fsd, file: fsdFile, parent: prd };
+      const tddIntent = { id: tdd, file: tddFile, parent: responsibility };
+      const derive = { src: prd, dst: fsd, rel: "derives" } as const;
+      const detail = { src: responsibility, dst: tdd, rel: "details" } as const;
+      const leaf = chunk(responsibility, "Actual file responsibility", leafContract, true);
+      const fsdGraph = emptyGraph();
+      const moduleCoverage = (unit_targets: string[]): T.TestBinding => ({ test_chunk: moduleTest, kind: "module",
+        test_tdd_roots: [], subjects: [responsibility], child_tests: [], unit_targets, runs: [{ id: "direct_module", scenario_chunk: moduleTest }] });
+      fsdGraph.nodes.set.push(node(fsd, fsdFile, "fsd", null, "root"), node(responsibility, fsdFile, "fsd", fsd, "responsibility"), node(moduleTest, fsdFile, "fsd", fsd, "test"));
+      fsdGraph.add.push(derive);
+      fsdGraph.artifacts.set.push({ owner_chunk: moduleTest, target_file: modulePath });
+      fsdGraph.tests.set.push(moduleCoverage([]));
+      const analyzeFsd = async () => publicDiscussion(publicData(await client.fsd.create({ ...fsdIntent, evolution: analysis }), "discuss the direct module"));
+      const analyzeTdd = async () => publicDiscussion(publicData(await client.tdd.create({ ...tddIntent, evolution: analysis }), "discuss the direct file"));
+      const fsdContext = await analyzeFsd();
+      publicWritten(publicData(await client.fsd.create({ ...fsdIntent, contextToken: fsdContext.context_token,
+        evolution: { ...emptyDecision, graph: fsdGraph, decisions: [
+          add(fsd, chunk(fsd, "Unicode value module", "Produce the exact value and verify the public module behavior.", true), fsdFile, null),
+          add(responsibility, leaf, fsdFile, fsd),
+          add(moduleTest, chunk(moduleTest, "Independent module test", "1. WHEN the module runs THEN it reads the actual value and checks its complete bytes.", true), fsdFile, responsibility),
+        ] },
+      }), "write the module and its direct TEST"));
+      publicData(await client.fsd.confirm(), "confirm the module with its direct TEST");
+
+      const tddGraph = emptyGraph();
+      const originalDesign = chunk(tdd, "Unicode value implementation", draftDesign);
+      const unitDesign = chunk(unitTest, "Independent file test", "1. WHEN the file is generated THEN verify the exact Unicode value and newline bytes.");
+      tddGraph.nodes.set.push(node(tdd, tddFile, "tdd", null, "root"), node(unitTest, tddFile, "tdd", tdd, "test"));
+      tddGraph.add.push(detail);
+      tddGraph.artifacts.set.push({ owner_chunk: tdd, target_file: ordinaryPath }, { owner_chunk: unitTest, target_file: unitPath });
+      tddGraph.tests.set.push({ test_chunk: unitTest, kind: "unit", test_tdd_roots: [], subjects: [tdd], child_tests: [], unit_targets: [],
+        runs: [{ id: "direct_unit", scenario_chunk: null }] }, moduleCoverage([unitTest]));
+      const tddContext = await analyzeTdd();
+      const fileApply = { ...tddIntent, contextToken: tddContext.context_token, evolution: { ...emptyDecision, graph: tddGraph,
+        decisions: [add(tdd, originalDesign, tddFile, null), add(unitTest, unitDesign, tddFile, tdd)] } };
+      const badGraph = structuredClone(tddGraph);
+      badGraph.artifacts.set[1] = { owner_chunk: unitTest, target_file: ordinaryPath };
+      const beforeConflict = bytes(root);
+      const conflictMessage = "Artifact owner and target must be unique for " + ordinaryPath + ".";
+      expect(await client.tdd.create({ ...fileApply, evolution: { ...fileApply.evolution, graph: badGraph } })).toEqual({
+        ok: false, code: "TARGET_NOT_UNIQUE", error: conflictMessage,
+        details: { effect: "none", retryable: false, issues: [
+          { code: "TARGET_NOT_UNIQUE", message: conflictMessage, chunk_id: unitTest, file: tddFile },
+        ] },
+      });
+      expect(bytes(root)).toEqual(beforeConflict);
+      publicWritten(publicData(await client.tdd.create(fileApply), "write the implementation and its direct unit TEST"));
+      const beforeEarlyPrepare = bytes(root);
+      expect(await client.delivery.prepare({ version, ownerChunkId: unitTest })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
+      expect(bytes(root)).toEqual(beforeEarlyPrepare);
+      publicData(await client.tdd.confirm(), "confirm the direct file design");
+
+      const readOnly = bytes(root);
+      const graph = publicData(await client.graph.export({ version }), "export the complete direct graph");
+      expect(exportedRelations(graph)).toEqual(expect.arrayContaining([derive, detail]));
+      expect(graph.edges).toHaveLength(2);
+      expect(graph).not.toHaveProperty("pending_origins");
+      expect(graph).not.toHaveProperty("origin_edges");
+      expect(publicData(await client.graph.export({ version, includePendingOrigins: true }), "export the direct graph with history fields"))
+        .toEqual({ ...graph, pending_origins: [], origin_edges: [] });
+      expect(await cli(["specgraph", "export", "--version", version])).toEqual({ ok: true, data: graph });
+      const relations = publicData(await client.graph.query({ version, target: tdd, direction: "in", rels: ["details"] }), "resolve the same exported URI relation");
+      expect(relations.edges.map(({ src, dst, rel }) => ({ src, dst, rel }))).toEqual([detail]);
+      expect(publicData(await client.graph.export(), "keep the official baseline empty until merge")).toEqual(baseline);
+      expect(bytes(root)).toEqual(readOnly);
+
+      const executableTest = (name: string) => [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "import fs from 'node:fs';",
+        "test(" + JSON.stringify(name) + ", () => assert.deepEqual(fs.readFileSync(new URL('../" + ordinaryPath + "', import.meta.url)), Buffer.from(" + JSON.stringify(ordinaryContent) + ")));",
+      ].join("\n") + "\n";
+      const owners = [
+        { id: tdd, ownerFile: tddFile, kind: "tdd-root", target: ordinaryPath, layer: "tdd", containing: null, output: ordinaryContent },
+        { id: unitTest, ownerFile: tddFile, kind: "tdd-test", target: unitPath, layer: "tdd", containing: tdd, output: executableTest("direct_unit") },
+        { id: moduleTest, ownerFile: fsdFile, kind: "fsd-test", target: modulePath, layer: "fsd", containing: fsd, output: executableTest("direct_module") },
+      ] as const;
+      const assertOwner = (value: object, owner: typeof owners[number]) => {
+        expect(value).toMatchObject({ owner_chunk_id: owner.id, owner_file: owner.ownerFile, owner_kind: owner.kind, target_file: owner.target });
+        if (owner.kind === "tdd-root") expect(value).toHaveProperty("tdd_root", owner.id);
+        else expect(value).not.toHaveProperty("tdd_root");
+      };
+      const beforeRejectedOwners = bytes(root);
+      expect(await client.delivery.prepare({ version, tddRootId: unitTest })).toMatchObject({ ...noWrite, code: "USAGE_ERROR" });
+      expect(await client.delivery.prepare({ version, ownerChunkId: responsibility })).toMatchObject({ ...noWrite, code: "SPEC_INVALID" });
+      expect(await client.delivery.prepare({ version, ownerChunkId: tdd + ":absent" })).toMatchObject({ ...noWrite, code: "MISSING_ENDPOINT" });
+      expect(bytes(root)).toEqual(beforeRejectedOwners);
+      const beforeGeneration = publicData(await client.generation.status({ version }), "select three physical targets by their owners");
+      expect(beforeGeneration.items.map(({ owner_chunk_id }) => owner_chunk_id).sort()).toEqual(owners.map(({ id }) => id).sort());
+      for (const owner of owners) {
+        const exported = graph.specs.find(({ chunk_id }) => chunk_id === owner.id);
+        expect(exported).toMatchObject({ type: owner.layer, file: owner.ownerFile,
+          metadata: { role: owner.containing === null ? "root" : "test", containingChunk: owner.containing,
+            artifact_binding: { owner: owner.id, target: owner.target } } });
+        if (owner.containing !== null) expect(exported?.metadata.test_coverage).toMatchObject({ test: owner.id, testTdds: [] });
+        assertOwner(beforeGeneration.items.find(({ owner_chunk_id }) => owner_chunk_id === owner.id)!, owner);
+      }
+      const carriers = path.join(home, "dispatch-bundles");
+      fs.mkdirSync(carriers);
+      for (const key of ["TMP", "TEMP", "TMPDIR"]) process.env[key] = carriers;
+      const generate = async (owner: typeof owners[number]) => {
+        const intent = owner.kind === "tdd-root" ? { tddRootId: owner.id } : { ownerChunkId: owner.id };
+        const memory = publicData(await client.delivery.prepare({ version, ...intent }), "prepare Node delivery for " + owner.id);
+        assertOwner(memory, owner);
+        expect(memory).toMatchObject({ version, target_state: "absent", source_file: path.join(root, "project-docs", "versions", version, owner.ownerFile) });
+        expect(memory.content).toContain("<!-- @id:" + owner.id + " -->");
+        if (owner.kind === "tdd-test") expect(memory.content).toContain(ordinaryContent);
+        expect(memory.sha256).toBe(hash(memory.content));
+        expect(memory.bytes).toBe(Buffer.byteLength(memory.content));
+        const pointer = publicData(await cli(["codegen", "prepare", owner.id, "--version", version]), "prepare CLI delivery for " + owner.id) as unknown as T.DeliveryPointer;
+        assertOwner(pointer, owner);
+        expect(pointer).toMatchObject({ version, source_file: memory.source_file, sha256: memory.sha256, bytes: memory.bytes });
+        const relative = path.relative(carriers, pointer.bundle_path);
+        expect(relative && !relative.startsWith("..") && !path.isAbsolute(relative)).toBe(true);
+        expect(fs.readFileSync(pointer.bundle_path)).toEqual(Buffer.from(memory.content));
+        const output = path.join(root, owner.target);
+        fs.mkdirSync(path.dirname(output), { recursive: true });
+        fs.writeFileSync(output, owner.output, "utf8");
+        const token = pointer.generation_token;
+        const receipt = publicData(await client.generation.registerReceipt({ generationToken: token }), "record the actual output of " + owner.id);
+        assertOwner(receipt, owner);
+        expect(receipt).toMatchObject({ version, artifact_sha256: hash(owner.output), bundle_sha256: pointer.sha256 });
+        expect(await cli(["codegen", "receipt", "--generation-token", token])).toEqual({ ok: true, data: receipt });
+      };
+      for (const owner of owners) await generate(owner);
+      const verified = publicData(await client.generation.verifyReceipts({ version }), "verify each independently generated file");
+      expect(verified).toMatchObject({ passed: true, findings: [] });
+      expect(await cli(["codegen", "verify", "--version", version])).toEqual({ ok: true, data: verified });
+      const runs = [
+        { id: "direct_unit", testChunkId: unitTest, command: '"' + process.execPath + '" --test "' + unitPath + '"' },
+        { id: "direct_module", testChunkId: moduleTest, command: '"' + process.execPath + '" --test "' + modulePath + '"' },
+      ];
+      publicData(await client.acceptance.set({ command: runs[0]!.command, plan: { protocol, version, runs } }), "configure both direct TESTs");
+      const acceptance = publicData(await client.acceptance.run(), "run the independent TEST files");
+      expect(acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
+      expect(acceptance.layered!.evidence.map(({ run_id, test_chunk, status, exit_code }) => ({ run_id, test_chunk, status, exit_code })))
+        .toEqual(runs.map(({ id, testChunkId }) => ({ run_id: id, test_chunk: testChunkId, status: "passed", exit_code: 0 })));
+
+      const rollback: T.RollbackScope = { kind: "artifacts", ownerChunkIds: [unitTest] };
+      const rollbackFile = path.join(home, "rollback.json");
+      fs.writeFileSync(rollbackFile, JSON.stringify(rollback));
+      const beforePreview = bytes(root);
+      const preview = publicData(await client.version.revert({ version, rollback, preview: true }), "preview a unit TEST-only rollback");
+      expect(preview).toMatchObject({ version, scope: rollback, issues: [] });
+      const artifactPaths = (paths: string[]) => paths.filter((entry) => !entry.startsWith("project-docs/.meta/"));
+      expect(artifactPaths(preview.paths)).toEqual([unitPath]);
+      expect(await cli(["version", "revert", version, "--rollback-file", rollbackFile, "--preview"])).toEqual({ ok: true, data: preview });
+      expect(bytes(root)).toEqual(beforePreview);
+      expect(await client.version.revert({ version, rollback, confirm: true, expectedFingerprint: "0".repeat(64) })).toMatchObject({ ...noWrite, code: "STALE_INPUT" });
+      expect(bytes(root)).toEqual(beforePreview);
+      const unitRevert = publicData(await cli(["version", "revert", version, "--rollback-file", rollbackFile, "--confirm", "--expected-fingerprint", preview.fingerprint]),
+        "restore the original absence of the unit TEST through CLI") as unknown as T.VersionRevertResult;
+      expect(unitRevert).toMatchObject({ reverted: true, removed_versions: [], rollback: { kind: "artifacts", invalidated_tdds: [],
+        invalidated_tests: [moduleTest, unitTest].sort(), remote_changed: false } });
+      expect(artifactPaths(unitRevert.rollback!.restored_files)).toEqual([unitPath]);
+      expect(fs.existsSync(path.join(root, unitPath))).toBe(false);
+      expect(fs.readFileSync(path.join(root, ordinaryPath), "utf8")).toBe(ordinaryContent);
+      expect(fs.readFileSync(path.join(root, modulePath), "utf8")).toBe(owners[2].output);
+      expect(await status()).toMatchObject({ phase: "tdd-confirm", graph_schema: "ait-specgraph/2" });
+      expect(publicData(await client.graph.export({ version }), "preserve the approved design during file rollback")).toEqual(graph);
+      const afterRollback = publicData(await client.generation.status({ version }), "read the independent file statuses after rollback");
+      expect(afterRollback.items.find(({ owner_chunk_id }) => owner_chunk_id === unitTest)).toMatchObject({ artifact_state: "absent", receipt_present: false });
+      for (const id of [tdd, moduleTest]) expect(afterRollback.items.find(({ owner_chunk_id }) => owner_chunk_id === id)).toMatchObject({ artifact_state: "loaded", receipt_present: true });
+      await generate(owners[1]);
+      const ordinaryRollback: T.RollbackScope = { kind: "artifacts", ownerChunkIds: [tdd] };
+      const ordinaryPreview = publicData(await client.version.revert({ version, rollback: ordinaryRollback, preview: true }), "preview the ordinary file alone");
+      expect(artifactPaths(ordinaryPreview.paths)).toEqual([ordinaryPath]);
+      const ordinaryRevert = publicData(await client.version.revert({ version, rollback: ordinaryRollback, confirm: true,
+        expectedFingerprint: ordinaryPreview.fingerprint }), "restore the original absence of the ordinary file through Node");
+      expect(ordinaryRevert.rollback).toMatchObject({ kind: "artifacts", invalidated_tdds: [tdd], invalidated_tests: [moduleTest, unitTest].sort(), remote_changed: false });
+      expect(artifactPaths(ordinaryRevert.rollback!.restored_files)).toEqual([ordinaryPath]);
+      expect(fs.existsSync(path.join(root, ordinaryPath))).toBe(false);
+      for (const owner of owners.slice(1)) expect(fs.readFileSync(path.join(root, owner.target), "utf8")).toBe(owner.output);
+      await generate(owners[0]);
+      publicData(await client.version.confirm({ version }), "confirm the restored artifacts and the actual acceptance runs");
+      publicData(await client.version.merge({ version }), "merge the direct graph before the second round");
+
+      const nextVersion = "v1.1";
+      const mergedGraph = publicData(await client.graph.export(), "read the merged direct baseline");
+      expect(publicData(await client.version.create({ version: nextVersion }), "open the inherited direct graph")).toMatchObject({ based_on: version, graph_schema: "ait-specgraph/2" });
+      expect(exportedRelations(publicData(await client.graph.export({ version: nextVersion }), "read every inherited edge")))
+        .toEqual(exportedRelations(mergedGraph));
+      const prdContext = publicDiscussion(publicData(await client.prd.create({ id: prd, evolution: { ...analysis, userRequest: failureRequest } }), "analyze without changing PRD"));
+      expect(publicWritten(publicData(await client.prd.create({ id: prd, contextToken: prdContext.context_token,
+        evolution: { ...emptyDecision, userRequest: failureRequest } }), "accept the unchanged product requirements")).chunks).toEqual([]);
+      expect(publicData(await client.prd.confirm(), "confirm empty PRD change set").confirmed_batches).toEqual([]);
+      const fsdInherited = await analyzeFsd();
+      expect(fsdInherited.evolution.upstream_changes).toEqual([]);
+      expect(publicWritten(publicData(await client.fsd.create({ ...fsdIntent, contextToken: fsdInherited.context_token, evolution: emptyDecision }),
+        "accept the unchanged module contract")).chunks).toEqual([]);
+      expect(publicData(await client.fsd.confirm(), "confirm empty FSD change set").confirmed_batches).toEqual([]);
+      const beforeCorrection = bytes(root);
+      const correction = await analyzeTdd();
+      expect(correction.evolution.upstream_changes).toEqual([]);
+      expect(correction.evolution.sources).toContainEqual(expect.objectContaining({ id: responsibility, view: "current", content: expect.stringContaining(leafContract) }));
+      const original = correction.evolution.sources.find(({ file, view, projection }) => file === tddFile && view === "current" && projection === "document");
+      expect(original?.content).toContain(draftDesign);
+      expect(correction.evolution.required_decisions).toContainEqual(expect.objectContaining({ id: tdd }));
+      expect(bytes(root)).toEqual(beforeCorrection);
+      const fixed = chunk(tdd, "Unicode value implementation", correctedDesign);
+      expect(publicWritten(publicData(await client.tdd.create({ ...tddIntent, contextToken: correction.context_token, evolution: {
+        ...emptyDecision, decisions: [{ id: tdd, action: "modify", reason: "Use the line ending already specified by the confirmed parent", content: fixed }],
+      } }), "correct the inherited implementation from the existing parent contract"))).toMatchObject({ chunks: [tdd], evolution: { decisions: [{ id: tdd, action: "modify" }] } });
+      const current = await analyzeTdd();
+      expect(current.evolution.sources.find(({ file, view, projection }) => file === tddFile && view === "current" && projection === "document")?.content)
+        .toBe(original!.content.replace(draftDesign, correctedDesign));
+      expect(fs.readFileSync(path.join(root, "project-docs", "docs", tddFile), "utf8")).toBe(original!.content);
+      expect(exportedRelations(publicData(await client.graph.export({ version: nextVersion }), "preserve edges during the correction")))
+        .toEqual(exportedRelations(mergedGraph));
+    });
+  }, 600_000);
+
   it("projects original requirement and current chunks through real controlled analysis without writing", async () => {
     const root = await active(); await firstPrd(root); const before = bytes(root), result = await analyze(root);
     expect(result.evolution.original_request).toBe(request);
@@ -1031,27 +1292,25 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
   }, 390_000);
 });
 
-// Preserve the original real iteration: three design layers, two artifacts,
-// three independent TEST processes, final confirmation and merge.
-async function verifyRealNormalLifecycle(
-  afterMerge?: (root: string, client: T.CoreApi, prdRoot: string, requirement: string, sibling: string) => Promise<void>,
+async function withDispatchRepositories(
+  format: "ait-specgraph/1" | "ait-specgraph/2",
+  exercise: (sandbox: {
+    fixture: Awaited<ReturnType<typeof stateConsumerFixture>>;
+    project: { cwd: string; docsRoot: string; metaRoot: string };
+    client: T.CoreApi;
+    git: (directory: string, args: string[]) => string;
+  }) => Promise<void>,
 ): Promise<void> {
   const { spawnSync } = await import("node:child_process");
   const fixture = await stateConsumerFixture(), project = {
     cwd: fixture.root, docsRoot: path.join(fixture.root, "project-docs/docs"), metaRoot: path.join(fixture.root, "project-docs/.meta"),
   };
-  const h = (value: Uint8Array | string): string => createHash("sha256").update(value).digest("hex");
-  const environmentKeys = [...new Set([...Object.keys(process.env), ...Object.keys(fixture.environment)])];
+  const environmentKeys = [...new Set([...Object.keys(process.env), ...Object.keys(fixture.environment), "TMP", "TEMP", "TMPDIR"])];
   const previousEnvironment = new Map(environmentKeys.map((key) => [key, process.env[key]]));
   for (const key of environmentKeys) { const value = fixture.environment[key]; if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
   const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(fixture.home); syncBuiltinESMExports();
   const client = publicClient(fixture.root);
-  const call = async (operation: string, input?: object): Promise<Record<string, unknown>> => {
-    const [group, name] = operation.split(".") as [keyof T.CoreApi, string];
-    const members = client[group] as unknown as Record<string, (value?: object) => Promise<T.ApiResult<Record<string, unknown>>>>;
-    return publicData(await members[name]!(input), operation);
-  };
   const git = (directory: string, args: string[]): string => {
     const result = spawnSync("git", ["--no-optional-locks", ...args], { cwd: directory, env: process.env, windowsHide: true, encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0); return result.stdout.trim();
@@ -1066,7 +1325,9 @@ async function verifyRealNormalLifecycle(
       ["commit.gpgsign", "false"], ["tag.gpgsign", "false"]]) git(fixture.root, ["config", "--file", gitConfig, key!, value!]);
     git(fixture.root, ["init", "-b", "main"]); git(fixture.root, ["config", "user.name", "dispatch_scope"]);
     git(fixture.root, ["config", "user.email", "scope@example.invalid"]); git(fixture.root, ["commit", "--allow-empty", "-m", "scope fixture baseline"]);
-    await fixture.run("setup");
+    publicData(await client.project.init({ name: "dispatch_scope" }), "initialize isolated dispatch project");
+    if (format === "ait-specgraph/1") seedHistoricalGraph(fixture.root);
+    expect(publicData(await client.version.create({ version }), "open isolated dispatch version").graph_schema).toBe(format);
     for (const repository of [fixture.root, path.dirname(project.docsRoot)]) {
       expect(path.resolve(git(repository, ["rev-parse", "--show-toplevel"]))).toBe(path.resolve(repository));
       expect(path.resolve(git(repository, ["rev-parse", "--absolute-git-dir"]))).toBe(path.join(repository, ".git"));
@@ -1078,6 +1339,24 @@ async function verifyRealNormalLifecycle(
       expect(git(repository, ["tag", "--list", version])).toBe("");
       expect(git(repository, ["diff", "--cached", "--name-only"])).toBe("");
     }
+    await exercise({ fixture, project, client, git });
+  } finally {
+    homeSpy.mockRestore(); syncBuiltinESMExports();
+    for (const [key, value] of previousEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+}
+// Preserve the original real iteration: three design layers, two artifacts,
+// three independent TEST processes, final confirmation and merge.
+async function verifyRealNormalLifecycle(
+  afterMerge?: (root: string, client: T.CoreApi, prdRoot: string, requirement: string, sibling: string) => Promise<void>,
+): Promise<void> {
+  await withDispatchRepositories("ait-specgraph/1", async ({ fixture, project, client, git }) => {
+    const h = (value: Uint8Array | string): string => createHash("sha256").update(value).digest("hex");
+    const call = async (operation: string, input?: object): Promise<Record<string, unknown>> => {
+      const [group, name] = operation.split(".") as [keyof T.CoreApi, string];
+      const members = client[group] as unknown as Record<string, (value?: object) => Promise<T.ApiResult<Record<string, unknown>>>>;
+      return publicData(await members[name]!(input), operation);
+    };
     const p = "[PRD]-scope", f = "[FSD]-scope", value = "[TDD]-scope_value", tests = "[TDD]-scope_tests";
     const files: Record<string, string> = { [p]: "prd/" + p + ".md", [f]: "fsd/" + f + ".md", [value]: "tdd/" + value + ".md", [tests]: "tdd/" + tests + ".md" };
     const spec = (id: string, title: string, body: string, fsd = false): string => `<!-- @id:${id} -->\n## ${title}\n${body}\n${fsd ? "### 对外接口\n" : ""}`;
@@ -1300,10 +1579,7 @@ async function verifyRealNormalLifecycle(
     expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(confirmationEvidence));
     expect(bytes(fixture.root)).toEqual(beforeHistoricalRead);
     if (afterMerge !== undefined) await afterMerge(fixture.root, client, p, p + ":value", p + ":review");
-  } finally {
-    homeSpy.mockRestore(); syncBuiltinESMExports();
-    for (const [key, value] of previousEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-  }
+  });
 }
 
 describe("unit_api_operations", () => {

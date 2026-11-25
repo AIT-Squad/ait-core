@@ -10,10 +10,16 @@ import { fileURLToPath } from "node:url";
 import * as OwnerState from "../src/state/state.js";
 import * as CompatibilityState from "../src/cli/state.js";
 import { initializeProject } from "../src/init/init-manager.js";
-import { queryProjectState, type State as QueriedState } from "../src/orchestration/session-context.js";
-import { openVersion, readVersionSnapshot } from "../src/versioning/version-manager.js";
+import { queryHistory, queryProjectState, type State as QueriedState } from "../src/orchestration/session-context.js";
+import { confirmVersion, openVersion, readMigrationPreflight, readVersionSnapshot } from "../src/versioning/version-manager.js";
+import { mergeVersion } from "../src/versioning/merge-engine.js";
+import { writeRepositories } from "../src/init/repository-config.js";
+import { executeGit } from "../src/git/runner.js";
+import { configureAcceptance, planAcceptance, readAcceptanceConfiguration, readAcceptanceSources, type TestRun } from "../src/evidence/acceptance.js";
+import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
-import { readLayerLifecycleView } from "../src/new-model/model-manager.js";
+import { applyLayerDecision, confirmLayer, readLayerLifecycleView, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
+import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   loadVersionState,
@@ -25,11 +31,13 @@ import {
 import {
   BaselineIndexSchema,
   ChangeRecordSchema,
+  encodeIndexedGraph,
   SpecGraphSchema,
   VersionChunkEntrySchema,
   VersionIndexSchema,
   VersionMetaSchema,
   type Action,
+  type Specs,
   type State,
   type VersionChunkEntry,
   type VersionMeta,
@@ -99,7 +107,8 @@ function readOnly<T>(root: ProjectRoot, operation: () => T): T {
   }
 }
 
-const graph = SpecGraphSchema.parse({
+const legacyGraph = SpecGraphSchema.parse({
+  version: 1,
   updated: TIME,
   specs: [
     { uri: "spec:fsd:baseline:[FSD]-graph_only", chunk_id: "[FSD]-graph_only", title: "GRAPH_ONLY" },
@@ -121,7 +130,7 @@ function fixture(): ProjectRoot {
     updated: TIME,
     chunks: [{ id: "[PRD]-baseline", file: "prd/baseline", heading: "BASELINE_ONLY", level: 2 }],
   }));
-  saveModel(path.join(root.meta, "specgraph.yaml"), graph);
+  saveModel(path.join(root.meta, "specgraph.yaml"), legacyGraph);
   saveModel(path.join(root.meta, "changes", "chg-old.yaml"), ChangeRecordSchema.parse({
     id: "chg-old", version: "v0.9", type: "MODIFY", target: "prd/baseline#[PRD]-baseline",
     date: TIME, message: "HISTORY_ONLY", base_content: "旧内容", new_content: "新内容",
@@ -168,7 +177,7 @@ function seedVersion(
     chunks,
     commits: [{ id: "commit-old", timestamp: TIME, message: "HISTORY_ONLY", chunks: ["[PRD]-legacy"] }],
   }));
-  saveModel(path.join(root.meta, `specgraph-${version}.yaml`), graph);
+  saveModel(path.join(root.meta, `specgraph-${version}.yaml`), legacyGraph);
   for (const entry of chunks) {
     if (entry.file === null) continue;
     const target = path.join(root.root, "versions", version, `${entry.file}.md`);
@@ -249,6 +258,209 @@ async function nativeStateFixture<T>(work: (input: { root: string; home: string;
     }
   }
 }
+const STATE_REQUIREMENT = "[PRD]-state_fixture";
+const STATE_MODULE = "[FSD]-state_fixture";
+const STATE_RESPONSIBILITY = STATE_MODULE + ":display";
+const STATE_IMPLEMENTATION = "[TDD]-state_fixture_display";
+const STATE_MODULE_TEST = STATE_MODULE + ":TEST";
+const STATE_UNIT_TEST = STATE_IMPLEMENTATION + ":TEST";
+const STATE_PRD_FILE = `prd/${STATE_REQUIREMENT}.md`;
+const STATE_FSD_FILE = `fsd/${STATE_MODULE}.md`;
+const STATE_TDD_FILE = `tdd/${STATE_IMPLEMENTATION}.md`;
+const STATE_IMPLEMENTATION_TARGET = "src/display.cjs";
+const STATE_MODULE_TARGET = "tests/display-module.cjs";
+const STATE_UNIT_TARGET = "tests/display-unit.cjs";
+const STATE_REQUEST = "记录和展示普通制品、模块验收和单测各自的属主与来源。";
+
+function stateGraph(): Specs.GraphDelta {
+  return {
+    nodes: { set: [], remove: [] }, add: [], remove: [], artifactBindings: { set: [], removeOwners: [] },
+    testCoverage: { set: [], removeTests: [] }, interfaceExports: { set: [], remove: [] },
+    dependencyUses: { set: [], remove: [] },
+  };
+}
+
+function stateDesignChunk(
+  id: string, file: string, layer: Protocol.Layer, containingChunk: string | null,
+  role: Specs.NodeFact["role"], after: string | null, body: string,
+): { node: Specs.NodeFact; decision: Specs.Decision } {
+  return {
+    node: { id, file, layer, containingChunk, role },
+    decision: { id, action: "add", placement: { file, after }, content: `<!-- @id:${id} -->\n${body}\n`, reason: STATE_REQUEST },
+  };
+}
+
+async function applyStateDesign(
+  project: Protocol.ProjectContext, scope: Exclude<Parameters<typeof reviewLayer>[0]["scope"], { kind: "decompose" }>,
+  graph: Specs.GraphDelta, chunks: ReturnType<typeof stateDesignChunk>[] = [],
+  includeChunks: string[] = [],
+): Promise<void> {
+  const layer = scope.kind;
+  graph.nodes.set.push(...chunks.map(({ node }) => node));
+  const request = { project, layer, request: STATE_REQUEST, includeChunks };
+  const discussion = stateData(await reviewLayer({ ...request, scope }), `review state fixture ${scope.file}`);
+  stateData(await applyLayerDecision({ ...request, contextToken: discussion.contextToken,
+    changes: { graph, decisions: chunks.map(({ decision }) => decision) } }), `apply state fixture ${scope.file}`);
+}
+
+function stateTestCoverage(test: string, kind: "module" | "unit", subject: string, id: string): Specs.TestCoverage {
+  return { test, kind, subjects: [subject], testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id, scenario: null }] };
+}
+
+async function designStateModule(project: Protocol.ProjectContext, historical = false): Promise<void> {
+  const requirement = `${STATE_REQUIREMENT}:display`;
+  await applyStateDesign(project, { kind: "prd", file: STATE_PRD_FILE }, stateGraph(), [
+    stateDesignChunk(STATE_REQUIREMENT, STATE_PRD_FILE, "prd", null, "root", null, "## 状态示例\n记录制品文件的真实归属。"),
+    stateDesignChunk(requirement, STATE_PRD_FILE, "prd", STATE_REQUIREMENT, "responsibility", STATE_REQUIREMENT,
+      "## 显示可读状态\n**用户故事:** 作为维护者，我希望区分来源和测试文件。\n#### 验收标准\n1. WHEN 读取已登记制品 THEN 系统 SHALL 显示真实文件。"),
+  ]);
+  expect(stateData(await confirmLayer({ project, layer: "prd" }), "confirm state fixture PRD").phase).toBe("prd-confirm");
+  const fsd = stateGraph();
+  fsd.add.push({ src: STATE_REQUIREMENT, dst: STATE_MODULE, rel: "derives" });
+  if (historical) fsd.add.push({ src: requirement, dst: STATE_RESPONSIBILITY, rel: "derives" });
+  else {
+    fsd.artifactBindings.set.push({ owner: STATE_MODULE_TEST, target: STATE_MODULE_TARGET });
+    fsd.testCoverage.set.push(stateTestCoverage(STATE_MODULE_TEST, "module", STATE_RESPONSIBILITY, "state_module"));
+  }
+  await applyStateDesign(project, { kind: "fsd", file: STATE_FSD_FILE, parent: STATE_REQUIREMENT }, fsd, [
+    stateDesignChunk(STATE_MODULE, STATE_FSD_FILE, "fsd", null, "root", null, "## 状态模块\n管理当前流程的展示。\n### 对外接口\n"),
+    stateDesignChunk(STATE_RESPONSIBILITY, STATE_FSD_FILE, "fsd", STATE_MODULE, "responsibility", STATE_MODULE,
+      "## 显示阶段\n根据实际阶段返回相应信息。\n### 对外接口\n"),
+    stateDesignChunk(STATE_MODULE_TEST, STATE_FSD_FILE, "fsd", STATE_MODULE, "test", STATE_RESPONSIBILITY,
+      "## TEST 模块验收\n1. WHEN 读取模块的当前阶段 THEN 测试 SHALL 核对组合结果。\n### 对外接口\n"),
+  ]);
+  expect(stateData(await confirmLayer({ project, layer: "fsd" }), "confirm state fixture FSD").phase).toBe("fsd-confirm");
+}
+
+async function designDirectStateArtifacts(project: Protocol.ProjectContext): Promise<void> {
+  await designStateModule(project);
+  const tdd = stateGraph();
+  tdd.add.push({ src: STATE_RESPONSIBILITY, dst: STATE_IMPLEMENTATION, rel: "details" });
+  tdd.artifactBindings.set.push({ owner: STATE_IMPLEMENTATION, target: STATE_IMPLEMENTATION_TARGET },
+    { owner: STATE_UNIT_TEST, target: STATE_UNIT_TARGET });
+  const moduleCoverage = stateTestCoverage(STATE_MODULE_TEST, "module", STATE_RESPONSIBILITY, "state_module");
+  moduleCoverage.unitTargets.push(STATE_UNIT_TEST);
+  tdd.testCoverage.set.push(stateTestCoverage(STATE_UNIT_TEST, "unit", STATE_IMPLEMENTATION, "state_unit"), moduleCoverage);
+  const scope = { kind: "tdd", file: STATE_TDD_FILE, parent: STATE_RESPONSIBILITY } as const;
+  await applyStateDesign(project, scope, tdd, [
+    stateDesignChunk(STATE_IMPLEMENTATION, STATE_TDD_FILE, "tdd", null, "root", null,
+      "## 状态文件\n有效的阶段名称可显示，其他值须明确拒绝。"),
+    stateDesignChunk(STATE_UNIT_TEST, STATE_TDD_FILE, "tdd", STATE_IMPLEMENTATION, "test", STATE_IMPLEMENTATION,
+      "## TEST 文件验证\n1. WHEN 输入合法阶段 THEN 单测 SHALL 验证阶段值，非法输入须抛出异常。"),
+  ]);
+  stateData(await reopenLayer({ project, layer: "fsd" }), "reopen the state module to confirm its unit coverage");
+  await applyStateDesign(project, { kind: "fsd", file: STATE_FSD_FILE, parent: STATE_REQUIREMENT }, stateGraph());
+  stateData(await confirmLayer({ project, layer: "fsd" }), "reconfirm state module coverage");
+  await applyStateDesign(project, scope, stateGraph());
+  expect(stateData(await confirmLayer({ project, layer: "tdd" }), "confirm direct state artifacts").phase).toBe("tdd-confirm");
+}
+
+async function writeStateArtifact(
+  project: Protocol.ProjectContext, selector: { owner: string } | { tdd: string }, target: string, content: string,
+) {
+  const prepared = stateData(await prepareGeneration({ project, ...selector }), `prepare ${target}`);
+  if (prepared.mode !== "prepare") throw new Error(`No delivery for ${target}`);
+  expect(prepared.delivery.record.target).toBe(target);
+  const output = path.join(project.cwd, target);
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  fs.writeFileSync(output, content);
+  const completed = stateData(await completeGeneration({ project, generationToken: prepared.delivery.token,
+    changedFiles: [target] }), `record ${target}`);
+  if (completed.mode !== "result") throw new Error(`No receipt for ${target}`);
+  expect(completed.receipt).toMatchObject({ target, artifactAction: "write", artifactSha256: stateHash(content) });
+  return { delivery: prepared.delivery.record, receipt: completed.receipt };
+}
+
+const HISTORICAL_TEST_ROOT = "[TDD]-state_fixture_test";
+const HISTORICAL_TEST_ID = HISTORICAL_TEST_ROOT + ":TEST";
+const HISTORICAL_TEST_FILE = `tdd/${HISTORICAL_TEST_ROOT}.md`;
+const MIGRATED_VERSION = "v1.1";
+const STATE_IMPLEMENTATION_BYTES = "exports.display = phase => { if (typeof phase !== 'string') throw new TypeError('phase'); return phase; };\n";
+
+async function stateFixtureGit(cwd: string, ...args: string[]): Promise<void> {
+  const result = stateData(await executeGit({ cwd, command: { purpose: "local", args } }), `fixture Git ${args[0]}`);
+  expect(result.exitCode, result.stderr).toBe(0);
+}
+
+async function openHistoricalStateFixture(project: Protocol.ProjectContext): Promise<void> {
+  const docs = path.dirname(project.docsRoot);
+  // Keep the initialized baseline empty and encode it using the original graph format.
+  const graph = stateData(encodeIndexedGraph({
+    nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+  }), "encode the empty historical graph");
+  fs.writeFileSync(path.join(project.metaRoot, "specgraph.yaml"), graph);
+  fs.writeFileSync(path.join(project.cwd, ".gitignore"), "/project-docs/\n");
+  await stateFixtureGit(project.cwd, "init", "--template=", "--initial-branch=main");
+  await stateFixtureGit(project.cwd, "add", "-A");
+  await stateFixtureGit(project.cwd, "commit", "--no-gpg-sign", "--no-verify", "-m", "isolated historical host");
+  stateData(await writeRepositories({ project, value: { hostUrl: project.cwd, docsUrl: docs, hostBranch: "main", docsBranch: "main" } }),
+    "bind the isolated historical repositories");
+  fs.appendFileSync(path.join(docs, ".gitignore"), ".meta/acceptance/**/plan.local.json\n");
+  await stateFixtureGit(docs, "add", ".gitignore", ".meta/specgraph.yaml", ".meta/repositories.yaml");
+  await stateFixtureGit(docs, "commit", "--no-gpg-sign", "--no-verify", "-m", "isolated historical graph baseline");
+  stateData(await openVersion({ project, version: NEW_VERSION }), "open the historical state version");
+}
+
+function historicalStateCoverage(test: string, kind: "module" | "unit", subject: string, run: string): Specs.TestCoverage {
+  return { ...stateTestCoverage(test, kind, subject, run), testTdds: [HISTORICAL_TEST_FILE],
+    requiredRuns: [{ id: run, testTdd: HISTORICAL_TEST_FILE, scenario: kind === "module" ? HISTORICAL_TEST_ID : null }] };
+}
+
+async function designHistoricalStateArtifacts(project: Protocol.ProjectContext): Promise<void> {
+  await designStateModule(project, true);
+  const testScope = { kind: "tdd", file: HISTORICAL_TEST_FILE, parent: STATE_MODULE_TEST } as const;
+  const implScope = { kind: "tdd", file: STATE_TDD_FILE, parent: STATE_RESPONSIBILITY } as const;
+  const moduleCoverage = historicalStateCoverage(STATE_MODULE_TEST, "module", STATE_RESPONSIBILITY, "state_module");
+  const testGraph = stateGraph();
+  testGraph.add.push({ src: STATE_MODULE_TEST, dst: HISTORICAL_TEST_ROOT, rel: "details" });
+  testGraph.artifactBindings.set.push({ tdd: HISTORICAL_TEST_FILE, owner: HISTORICAL_TEST_ROOT, target: STATE_MODULE_TARGET });
+  testGraph.testCoverage.set.push(historicalStateCoverage(HISTORICAL_TEST_ID, "unit", HISTORICAL_TEST_ROOT, "state_test_quality"), moduleCoverage);
+  await applyStateDesign(project, testScope, testGraph, [
+    stateDesignChunk(HISTORICAL_TEST_ROOT, HISTORICAL_TEST_FILE, "tdd", null, "root", null,
+      "## 旧测试文件设计\n按每个运行身份执行独立断言。"),
+    stateDesignChunk(HISTORICAL_TEST_ID, HISTORICAL_TEST_FILE, "tdd", HISTORICAL_TEST_ROOT, "test", HISTORICAL_TEST_ROOT,
+      "## TEST 运行与模块验证\n1. WHEN 运行模块场景 THEN 测试 SHALL 核对实际显示。\n2. WHEN 运行质量场景 THEN 测试 SHALL 核对实际公开入口。"),
+  ]);
+  const implGraph = stateGraph();
+  implGraph.add.push({ src: STATE_RESPONSIBILITY, dst: STATE_IMPLEMENTATION, rel: "details" });
+  implGraph.artifactBindings.set.push({ tdd: STATE_TDD_FILE, owner: STATE_IMPLEMENTATION, target: STATE_IMPLEMENTATION_TARGET });
+  implGraph.testCoverage.set.push(historicalStateCoverage(STATE_UNIT_TEST, "unit", STATE_IMPLEMENTATION, "state_unit"),
+    { ...moduleCoverage, unitTargets: [STATE_UNIT_TEST] });
+  await applyStateDesign(project, implScope, implGraph, [
+    stateDesignChunk(STATE_IMPLEMENTATION, STATE_TDD_FILE, "tdd", null, "root", null,
+      "## 旧普通文件设计\n返回实际阶段值，非法输入抛出异常。"),
+    stateDesignChunk(STATE_UNIT_TEST, STATE_TDD_FILE, "tdd", STATE_IMPLEMENTATION, "test", STATE_IMPLEMENTATION,
+      "## TEST 原文件验证\n1. WHEN 输入为空 THEN 单测 SHALL 验证异常。"),
+  ]);
+  stateData(await reopenLayer({ project, layer: "fsd" }), "reopen historical module coverage");
+  await applyStateDesign(project, { kind: "fsd", file: STATE_FSD_FILE, parent: STATE_REQUIREMENT }, stateGraph());
+  stateData(await confirmLayer({ project, layer: "fsd" }), "reconfirm historical module coverage");
+  await applyStateDesign(project, testScope, stateGraph(), [], [STATE_IMPLEMENTATION, STATE_UNIT_TEST]);
+  await applyStateDesign(project, implScope, stateGraph());
+  stateData(await confirmLayer({ project, layer: "tdd" }), "confirm historical state design");
+}
+
+async function mergeHistoricalStateFixture(project: Protocol.ProjectContext): Promise<void> {
+  const version = { kind: "version", id: NEW_VERSION } as const;
+  const semantic = stateData(await readSpecSnapshot({ project, version }), "historical state graph to merge");
+  const config = stateData(await readAcceptanceConfiguration({ project }), "historical state TEST scope");
+  const runs: TestRun[] = config.scope.targets.flatMap((target) => target.requiredRuns.map((run) => {
+    expect(run.testTdd).toBe(HISTORICAL_TEST_FILE);
+    return { id: run.id, target: target.id, testTdd: HISTORICAL_TEST_FILE, scenario: run.scenario, after: [],
+      command: { executable: process.execPath, cwd: project.cwd, args: [path.join(project.cwd, STATE_MODULE_TARGET), run.id] } };
+  }));
+  expect(runs.map(({ id }) => id).sort()).toEqual(["state_module", "state_test_quality", "state_unit"]);
+  const generation = stateData(await readGenerationRecords({ project, version }), "historical generation for TEST plan");
+  const sources = stateData(await readAcceptanceSources({ project, version: NEW_VERSION, configuredRuns: runs }), "historical state TEST sources");
+  const plan = stateData(planAcceptance({ version: NEW_VERSION, snapshot: semantic, affected: [], generation,
+    existing: [], configuredRuns: runs, sources }), "plan historical state TEST runs");
+  stateData(await configureAcceptance({ project, command: "historical state fixture", plan }), "configure historical state TEST runs");
+  const confirmation = stateData(await confirmVersion({ project, version: NEW_VERSION, accepted: true }), "confirm historical state version");
+  expect(confirmation.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+  stateData(await mergeVersion({ project, version: NEW_VERSION, accepted: true,
+    confirmationToken: confirmation.confirmationToken }), "merge historical state version");
+}
+
 describe("unit_state_panel", () => {
   it("keeps compatibility exports identical and rejects invalid ordinary State input", () => {
     expect(CompatibilityState.renderState).toBe(OwnerState.renderState);
@@ -399,6 +611,137 @@ describe("unit_state_api", () => {
 });
 
 describe("module_api_presentation_state_tests", () => {
+  it("shows each direct artifact owner and its real receipt in one version", { timeout: 120_000 }, async () => {
+    await nativeStateFixture(async ({ root, project }) => {
+      await designDirectStateArtifacts(project);
+      const version = { kind: "version", id: NEW_VERSION } as const;
+      const semantic = stateData(await readOnlyAsync(root, () => readSpecSnapshot({ project, version })), "direct artifact graph");
+      expect(semantic.graphSchema).toBe("ait-specgraph/2");
+      const artifacts = [
+        { role: "tdd-root", owner: STATE_IMPLEMENTATION, ownerFile: STATE_TDD_FILE, target: STATE_IMPLEMENTATION_TARGET,
+          tdd: STATE_TDD_FILE, content: STATE_IMPLEMENTATION_BYTES },
+        { role: "fsd-test", owner: STATE_MODULE_TEST, ownerFile: STATE_FSD_FILE, target: STATE_MODULE_TARGET,
+          content: "require('node:assert/strict').equal(require('../src/display.cjs').display('confirmed'), 'confirmed');\n" },
+        { role: "tdd-test", owner: STATE_UNIT_TEST, ownerFile: STATE_TDD_FILE, target: STATE_UNIT_TARGET,
+          content: "require('node:assert/strict').throws(() => require('../src/display.cjs').display(null), TypeError);\n" },
+      ] as const;
+      const issued: Awaited<ReturnType<typeof writeStateArtifact>>[] = [];
+      for (const artifact of artifacts) {
+        issued.push(await writeStateArtifact(project, { owner: artifact.owner }, artifact.target, artifact.content));
+      }
+      const before = snapshot(root);
+      const state = stateData(await queryProjectState({ project }), "actual state with all three receipts");
+      const json = stateData(renderState({ state, format: "json" }), "direct artifact JSON");
+      const markdown = stateData(renderState({ state }), "direct artifact Markdown");
+      if (json.format !== "json" || markdown.format !== "markdown") throw new Error("Unexpected state display format");
+      expect(json.state.version).toMatchObject({ version: NEW_VERSION, phase: "tdd-confirm" });
+      expect(json.state.generation?.deliveries).toHaveLength(3);
+      expect(json.state.generation?.receipts).toHaveLength(3);
+      expect(json.state.generation?.check).toMatchObject({ passed: true, issues: [] });
+      for (const [index, artifact] of artifacts.entries()) {
+        const { owner, ownerFile, target, role } = artifact;
+        const original = issued[index]!;
+        expect(semantic.artifacts).toContainEqual({ owner, target });
+        const delivery = json.state.generation?.deliveries.find((entry) => entry.id === original.delivery.id);
+        const receipt = json.state.generation?.receipts.find((entry) => entry.id === original.receipt.id);
+        expect(delivery).toMatchObject({ owner, ownerFile, target, version, active: true });
+        expect(receipt).toMatchObject({ owner, ownerFile, target, version, active: true,
+          deliveryId: original.delivery.id, artifactSha256: stateHash(artifact.content) });
+        if ("tdd" in artifact) {
+          expect(delivery?.tdd).toBe(artifact.tdd);
+          expect(receipt?.tdd).toBe(artifact.tdd);
+        } else {
+          expect(delivery).not.toHaveProperty("tdd");
+          expect(receipt).not.toHaveProperty("tdd");
+        }
+        expect(markdown.content.split("\n")).toContain(`| ${role} | ${owner} | ${ownerFile} | ${target} | 交付、写入回执 |`);
+      }
+      expect(snapshot(root)).toEqual(before);
+      const saved = stateData(await OwnerState.saveStateView({ project, state, output: STATE_OUTPUT }), "save direct artifact state");
+      expect(saved).toEqual({ path: path.resolve(root, STATE_OUTPUT), sha256: stateHash(markdown.content) });
+      expectOnlyDisplayChanged(root, before, markdown.content);
+      expect(await readOnlyAsync(root, () => queryProjectState({ project }))).toEqual({ ok: true, data: state });
+
+      const missingOwnerFile = structuredClone(state);
+      const moduleReceipt = missingOwnerFile.generation?.receipts.find(({ owner }) => owner === STATE_MODULE_TEST);
+      if (moduleReceipt === undefined) throw new Error("Missing module TEST receipt fixture");
+      delete moduleReceipt.ownerFile;
+      for (const format of ["json", "markdown"] as const) {
+        expect(renderState({ state: missingOwnerFile, format })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      }
+      moduleReceipt.ownerFile = STATE_TDD_FILE;
+      expect(renderState({ state: missingOwnerFile, format: "json" })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    });
+  });
+
+  it("renders original history while a real graph conversion keeps its new pending ownership fields", { timeout: 120_000 }, async () => {
+    await nativeStateFixture(async ({ root, project }) => {
+      await openHistoricalStateFixture(project);
+      await designHistoricalStateArtifacts(project);
+      const historicRef = { kind: "version", id: NEW_VERSION } as const;
+      expect(stateData(await readSpecSnapshot({ project, version: historicRef }), "actual original graph").graphSchema).toBeUndefined();
+      const implementation = await writeStateArtifact(project, { tdd: STATE_TDD_FILE }, STATE_IMPLEMENTATION_TARGET, STATE_IMPLEMENTATION_BYTES);
+      const historicalTestBytes = `const assert = require('node:assert/strict');
+const { display } = require('../src/display.cjs');
+switch (process.argv[2]) {
+  case 'state_module': assert.equal(display('confirmed'), 'confirmed'); break;
+  case 'state_test_quality': assert.equal(typeof display, 'function'); break;
+  case 'state_unit': assert.throws(() => display(null), TypeError); break;
+  default: assert.fail('Unrecognized historical test run');
+}
+`;
+      const historicalTest = await writeStateArtifact(project, { tdd: HISTORICAL_TEST_FILE }, STATE_MODULE_TARGET, historicalTestBytes);
+      await mergeHistoricalStateFixture(project);
+      const preflight = stateData(await readMigrationPreflight({ project }), "preflight the original state graph");
+      expect(preflight).toMatchObject({ sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2", eligible: true });
+      stateData(await openVersion({ project, version: MIGRATED_VERSION, migration: { protocol: "spec-migration/1",
+        baselineFingerprint: preflight.baselineFingerprint } }), "open the actual state graph conversion");
+
+      const before = snapshot(root);
+      const historical = stateData(await queryHistory({ project, version: NEW_VERSION }), "version-scoped historical generation");
+      const historicalState = stateData(await queryProjectState({ project, version: NEW_VERSION }), "explicit original state");
+      const historicalJSON = stateData(renderState({ state: historicalState, format: "json" }), "historical JSON");
+      const historicalMarkdown = stateData(renderState({ state: historicalState }), "historical Markdown");
+      if (historicalJSON.format !== "json" || historicalMarkdown.format !== "markdown") throw new Error("Missing original state formats");
+      expect(historicalJSON.state.version).toMatchObject({ version: NEW_VERSION, phase: "merged" });
+      expect(historicalJSON.state.generation).toEqual(historical.generation);
+      expect(historicalJSON.state.generation?.receipts).toHaveLength(2);
+      for (const [issued, tdd, target, bytes] of [
+        [implementation, STATE_TDD_FILE, STATE_IMPLEMENTATION_TARGET, STATE_IMPLEMENTATION_BYTES],
+        [historicalTest, HISTORICAL_TEST_FILE, STATE_MODULE_TARGET, historicalTestBytes],
+      ] as const) {
+        const delivery = historicalJSON.state.generation?.deliveries.find(({ id }) => id === issued.delivery.id);
+        const receipt = historicalJSON.state.generation?.receipts.find(({ id }) => id === issued.receipt.id);
+        expect(delivery).toMatchObject({ tdd, target, version: historicRef });
+        expect(receipt).toMatchObject({ tdd, target, version: historicRef, deliveryId: issued.delivery.id,
+          artifactSha256: stateHash(bytes) });
+        expect(delivery).not.toHaveProperty("ownerFile");
+        expect(receipt).not.toHaveProperty("ownerFile");
+        expect(historicalMarkdown.content.split("\n")).toContain(`| legacy-tdd | - | ${tdd} | ${target} | 交付、写入回执 |`);
+      }
+
+      const current = stateData(await queryProjectState({ project }), "actual conversion state");
+      const currentJSON = stateData(renderState({ state: current, format: "json" }), "conversion JSON");
+      const currentMarkdown = stateData(renderState({ state: current }), "conversion Markdown");
+      if (currentJSON.format !== "json" || currentMarkdown.format !== "markdown") throw new Error("Missing conversion state formats");
+      expect(currentJSON.state.version).toMatchObject({ version: MIGRATED_VERSION, basedOn: NEW_VERSION, phase: "empty" });
+      const conversion = currentJSON.state.version?.migration;
+      expect(conversion?.baselineFingerprint).toBe(preflight.baselineFingerprint);
+      expect(conversion?.artifactStates).toEqual(expect.arrayContaining([
+        { sourcePath: STATE_IMPLEMENTATION_TARGET, targetOwnerChunk: null, action: "regenerate", status: "pending",
+          beforeSha256: stateHash(STATE_IMPLEMENTATION_BYTES), currentSha256: stateHash(STATE_IMPLEMENTATION_BYTES), evidenceId: null },
+        { sourcePath: STATE_MODULE_TARGET, targetOwnerChunk: null, action: "regenerate", status: "pending",
+          beforeSha256: stateHash(historicalTestBytes), currentSha256: stateHash(historicalTestBytes), evidenceId: null },
+      ]));
+      expect(conversion?.artifactStates.every((entry) => !("targetTddRoot" in entry))).toBe(true);
+      expect(currentJSON.state.generation?.receipts).toEqual([]);
+      expect(currentMarkdown.content).toContain(`# AIT State — ${MIGRATED_VERSION}`);
+      expect(currentMarkdown.content).toContain(`MIGRATION_ARTIFACT_PENDING — ${STATE_MODULE_TARGET}`);
+      expect(currentMarkdown.content).not.toContain("legacy-tdd");
+      expect(snapshot(root)).toEqual(before);
+    }, false);
+  });
+
   it("saves the fixed Markdown display and preserves complete state, semantic sources and lifecycle", { timeout: 120_000 }, async () => {
     await nativeStateFixture(async ({ root, home, project }) => {
       const actual = stateData(await readOnlyAsync(root, () => queryProjectState({ project })), "actual State before save");

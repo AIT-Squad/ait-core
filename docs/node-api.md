@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.47 规格对应的公开 Node 接口。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.48 规格对应的公开 Node 接口，包含按所选版本图格式使用的直接 TEST 制品。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -159,20 +159,21 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 
 ## 能力、输入分支与生命周期
 
-所有可选字段用省略表达缺省；只有明确包含 null 的字段才接受 null。空数组是确无成员或显式清空指定集合，不等于缺来源或读取失败。参数形态和互斥在探测项目之前校验。业务关系只由 SpecGraph 的 chunk→chunk 边表达，正文不声明 derives/decomposes/details/depends_on；TDD 正文的 target_file 是图中唯一制品绑定的投影。
+所有可选字段用省略表达缺省；只有明确包含 null 的字段才接受 null。空数组是确无成员或显式清空指定集合，不等于缺来源或读取失败。参数形态和互斥在探测项目之前校验。业务关系只由 SpecGraph 的 chunk→chunk 边表达，正文不声明 derives/decomposes/details/depends_on；普通 TDD 根及每个 TEST 的 `target_file` 分别由各自唯一的图绑定投影到正文。
 
 | 场景 | 输入与判断 |
 | --- | --- |
 | 能力握手 | 调用 core.governance.getPolicy()；检查 capabilities 中 spec_evolution、structured_graph、layered_acceptance、scoped_revert、failure_details、interface_review、publication_details、legacy_migration 均为 1，package_version 是实际包版本。选择正文引用前检查 `context_references === 1`，按目标就绪状态安排受理前检查 `chunk_readiness === 1`。两项能力分别判断，缺省时继续按已支持的旧结果形状消费。 |
+| 图格式 | 使用 `version.create` 返回的 `graph_schema` 或 `core.version.status({version})` 查询版本格式。新建项目的空基线使用 `ait-specgraph/2`。已有项目普通开版沿用实际基线格式。旧 Node 图 `ait-specgraph/1` 由显式迁移工作版本转换，合入后成为正式基线。两个图格式的演进请求仍使用 `protocol:"spec-evolution/1"`。 |
 | 新建版本 | version.create({version}) 只建立版本；prd.create 的 analyze 开始完整 PRD 需求分析。init 只建立空规格状态，没有 PRD/FSD 样板、虚构关系或预建版本。 |
 | 旧项目迁移 | init/check/读取保持 legacy-v019。只有 migration.eligible=true、无活动版本、baseline_fingerprint 未漂移时，version.create 的 migration 才进入显式受控迁移；合入前不把候选 profile 写成已迁移基线。 |
 | PRD analyze | id 加 evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest}；返回本项目唯一现行 PRD 的完整正文、本轮用户原话、已有块 ID、图与 `context_token`。`userRequest` 必填，分析和提交使用同一原文。 |
-| 后层 analyze | FSD/TDD/decompose 的 evolution 不含 userRequest；沿本轮已记录 PRD 诉求与从 PRD 开始的关联路径取上下文，包含 before/current 及路径 depends_on 的公共接口。 |
+| 后层 analyze | FSD、TDD 及 decompose 继承本轮用户原话。`ait-specgraph/2` 的顶层 FSD 取得完整已确认的 PRD，更下层讨论及制品生成取得本版已确认且仍有效的 PRD 增量，新增包含新正文，修改包含前后正文，空差异给零项。另有实际父职责、目标设计及所需公开接口。 |
 | apply | 沿用同一讨论意图、原 `contextToken` 及 PRD 的完整原始 `userRequest`。`decisions` 只提交实际 `add`/`modify`。修改使用模型从完整 PRD 选出的原 ID，可省略 `before_hash`，其余块继承最新工作态。`graph` 提交实际差异，正文无变化时用 `decisions:[]`。顶层 `content`、`action`、`overrides`、`skipContext` 不能与 `evolution` 混用。 |
-| 模块分解 | 一份 FSD 是一个模块，子 FSD 是子模块，层数不限。普通 chunk 在一个 FSD 中只能全部 decomposes 或全部 details；TEST 可直接 details 到测试 TDD。同父 chunk 之间才允许 depends_on，跨子模块依赖提升到共同父 FSD 中的两个边界 chunk。 |
-| 接口与测试 | 每个 FSD chunk 都保留明确“对外接口”标题，没有接口时该区段留空。接口参数、默认、返回、错误、重试与副作用放在具体 API 的表中；不增加特殊标记。每份 FSD 的 TEST 验收整个模块；TDD TEST 验证唯一制品的单元行为，测试代码本身也有唯一 TDD/制品属主。 |
+| 模块分解 | 新图只有 PRD 根到顶层 FSD 根的一条 derives。每份 FSD 表示一个模块，普通具体功能chunk 统一分解到子 FSD 根或统一细化到普通 TDD 根，递归深度由模块决定。depends_on 连接同父的使用方与提供方。 |
+| 接口与测试 | FSD 的 chunk 均保留对外接口区段，各参数、默认值、返回与失败含义列在具体 API 内。新图的 FSD TEST 直接拥有模块验收文件，TDD TEST 直接拥有普通文件的单测文件。每个 TEST 的业务入边及出向规格边为零。旧图的测试 TDD 按该版原绑定解释。 |
 | 确认与返工 | PRD→FSD→TDD 逐层确认；FSD confirm 可先只读索取 reviewContext，审阅者提交匹配上下文指纹的完整 review。分层 revert 保留当前正文并重开对应层，失效受影响下游；最终 confirm 要求完整图、有效制品证据及本轮全部 `required_runs` 的真实通过。新轮覆盖全部项目，未通过的同轮可按依赖补验。 |
-| 制品上下文 | delivery.prepare 的完整 TDD 文件加全部向上相关 chunk、原 PRD 诉求、沿路径 depends_on 的公共接口进入上下文。关系和正文按节点/边去重，不枚举所有简单路径；宿主完整核验 bundle bytes/SHA 后按唯一 target_file 生成。 |
+| 制品上下文 | 普通生成取得目标 TDD 全文、直接上游叶职责和逐层父具体功能chunk。借 FSD 根 ID 导航时跳过其正文。履行本版 PRD 增量和既有依赖接口交付规则。模块 TEST 取得模块判据、边界及被测对象，TDD TEST 取得被测 TDD、普通制品和必要接口。 |
 | 双仓锚点 | .meta 保存目标版本绑定的 code_result 与预写 docs_ref=vx.x。文档提交从该提交内 docs_ref 创建对应 tag。version.revert a 恢复文档与代码到 a 自身状态；缺 tag/代码绑定先拒绝，不猜父提交，不改远端。 |
 
 
@@ -186,7 +187,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | TRANSPORT_RESULT_UNKNOWN | 严格为 `{ok:false,code:"TRANSPORT_RESULT_UNKNOWN",error:string}`，没有 details。宿主没有收到可信终态，不能据此推断无效果或重启可能仍在执行的验收/Git。先等待已启动工作结束，再读取公开业务状态。 |
 | 已知验收未通过 | `acceptance.run` 可返回成功信封但 `passed=false`。legacy-v019 的 `version.confirm` 若取得无启动错误/信号且正整数退出码的确定验收终态，返回 `ACCEPTANCE_FAILED` 并省略 details；命令可能已改文件，省略不代表无副作用。 |
 | clone | 子进程非交互；已有匹配凭据直接使用，确有需要才调用宿主凭据界面。失败保留实际现场，再次显式 clone 只复用来源、分支和目录均匹配的真实仓库。 |
-| 主动 revert | 显式选择版本或非空 TDD 范围；预览只读，执行需 `confirm:true`，可选指纹必须仍匹配目标。层返工保留正文，不选择任意内容点。 |
+| 主动 revert | 显式选择整版本或非空的文件属主列表，仅制品操作按所选版本的真实绑定定位。预览只读；执行需 confirm:true，提供的指纹必须匹配。分层返工保留正文。 |
 | 发布 | host 后 docs，各仓/各 ref 分别报告；保留 partial/unknown/not-run。远端推送非原子，失败不回滚已经发布的远端，不 force。 |
 
 参数、来源、关系和阶段在效果前检查；普通规格、图/索引、交付/回执、状态和 TEST 不为底层校验调用 Git。Git 只用于明确版本与仓库业务。一次命令期间按单写者约定执行，不建立外围持续监测、持久续作或通用补偿协议。只读查询不隐式修复、sync、reindex 或推进确认。
@@ -250,7 +251,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | 受控扩展协议 | 参数、结果与规则 |
 | --- | --- |
 | 新增结果 | 支持新协议的实现保留原InitResponse分支及字段，新增project_model:legacy-v019/spec-evolution/1/null与specification_state:uninitialized/empty/populated/invalid。check的data.ok仍表示项目就绪，区别外层ok。 |
-| 新项目 | init仅建立project-docs骨架、合法空索引/图、项目格式记录、独立文档仓、忽略规则和本机wrapper；不建立PRD/FSD占位节点、边、工作版本或假确认。fresh初始化的chunks/specs均为0。 |
+| 新项目 | init仅建立project-docs骨架、合法空索引/图、项目格式记录、独立文档仓、忽略规则和本机wrapper；不建立PRD/FSD占位节点、边、工作版本或假确认。fresh初始化的chunks/specs均为0。新建项目的合法空图采用 `ait-specgraph/2`。重复 init、check 或刷新入口保留既有格式。 |
 | 就绪检查 | 新格式允许规格为空，check应对有效empty返回data.ok=true；只判断所需基础结构/存储/入口，不要求尚不存在的PRD/FSD。损坏空索引、半初始化或格式不明返回准确missing或错误。 |
 | 旧项目与刷新 | 已有合法规格原样保留，init和check不迁移旧正文/图；refreshWrapper仅刷新入口。旧版本行为只用于兼容解释，新行为须以当前能力握手为准。 |
 | 首轮 | init→version.create→prd.create分析/apply→prd.confirm→fsd.create/decompose→fsd.confirm审阅与确认→tdd.create/confirm→codegen；无完整PRD不开放FSD，不在init提前填造内容。 |
@@ -388,6 +389,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | data.version | `string` | 所有成功结果 | 本次对象所属版本；null 只在声明允许时表示基线交付或没有活动版本。 |
 | data.created_at | `string` | 所有成功结果 | 该版本创建时间，ISO 8601；不用于决定当前活动版本。 |
 | data.based_on | `string \| null` | 所有成功结果 | 本轮直接继承的实际基线。显式回退后取回退目标，空项目为 null。 |
+| data.graph_schema | `"ait-specgraph/1" \| "ait-specgraph/2"` | 所选版本有 Node 图格式时 | 普通开版继承实际基线。显式转换工作版返回 `ait-specgraph/2`。历史无格式字段时保留缺省。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -399,13 +401,13 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 
 | 迁移候选输入/结果 | 规约 |
 | --- | --- |
-| 签名扩展 | `create(input:VersionInput & {migration?:{ protocol:'spec-migration/1'; baselineFingerprint:string; }}):R<VersionCreateResult & {interface_profile?:Profile;migration?:{protocol:"spec-migration/1";baseline_fingerprint:string;source_profile:"legacy-v019";target_profile:Profile}}>` |
-| 入口 | migration.baselineFingerprint原样取governance.getPolicy的实时值；同一项目无活动版本、source_profile=legacy-v019且eligible=true。普通参数形状保持，没有此字段则不隐式迁移。 |
-| 成功 | 建立唯一迁移工作版本，interface_profile=spec-evolution/1；源基线仍legacy，当前阶段待完整PRD；不批量导入候选，不先创建伪规格。 |
+| 签名扩展 | `create(input:VersionCreateInput):R<VersionCreateResult>`。`migration?:{protocol:"spec-migration/1";baselineFingerprint:string}`，省略时普通开版。 |
+| 入口 | `migration.baselineFingerprint` 取实时 `getPolicy().data.migration.baseline_fingerprint`。`legacy_migration:1`、`eligible:true` 且无活动版时方可提交。从旧 Node 图转换还需 `direct_test_artifacts:1`，`source_profile:"spec-evolution/1"`、`source_graph_schema:"ait-specgraph/1"`、`target_graph_schema:"ait-specgraph/2"`。原 `legacy-v019` 按该来源预检。 |
+| 成功 | 建立以原已合入基线为依据的工作版本。`migration` 返回实际来源与目标 `source_profile`、`target_profile`、`baseline_fingerprint`，旧 Node 图另有 `source_graph_schema` 和 `target_graph_schema`。原图继续只读解释，合入前仍是正式基线。 |
 | 拒绝 | MIGRATION_UNSUPPORTED能力未实现；MIGRATION_STALE基线改变；MIGRATION_INCOMPLETE只用于后续confirm的未闭合处置；已有活动仍ACTIVE_VERSION_EXISTS。来源/参数错误在效果前拒绝；其他失败按真实效果报告。 |
 | CLI | 原version create <v>新增可选--migration-file <UTF-8 JSON>，JSON为migration对象；不得接受任意profile或scope bypass。 |
 
-#### 显式迁移旧项目
+#### 显式转换旧图或迁移旧项目
 
 本例复用下方完整 Node 流程的包根导入以及 `Host`、`unwrap` 与 `evolve`。宿主在 `propose` 中逐文件读取完整 migration 来源，再提交真实处置。
 
@@ -415,6 +417,12 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
   const policy=unwrap(await core.governance.getPolicy());
   if(policy.capabilities?.legacy_migration!==1||!policy.migration?.eligible)
     throw Error('迁移能力或实时前置不足，读取公开blockers');
+  if(policy.migration.source_profile==='spec-evolution/1' &&
+     (policy.capabilities.direct_test_artifacts!==1 ||
+      policy.migration.source_graph_schema!=='ait-specgraph/1' ||
+      policy.migration.target_graph_schema!=='ait-specgraph/2')) {
+    throw Error('旧 Node 图的转换能力或源、目标格式不匹配');
+  }
   return evolve(host,version,userRequest,{
     protocol:'spec-migration/1',
     baselineFingerprint:policy.migration.baseline_fingerprint,
@@ -457,6 +465,7 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | data.staged | `string[]` | 所有成功结果 | 已暂存、尚未提交的 chunk ID 清单。 |
 | data.committed | `string[]` | 所有成功结果 | 已提交到本轮版本记录的 chunk ID 清单，不等于远端已发布。 |
 | data.by_action | `Record<string, number>` | 所有成功结果 | 按所查版本各块最近的正文决定计数。当前普通写入仅计 `add`、`modify`，纯图变化不增加正文动作计数。历史 `add`、`modify`、`delete`、`keep` 按原记录解释。 |
+| data.graph_schema | `"ait-specgraph/1" \| "ait-specgraph/2"` | 所查版本有 Node 图时 | 工作版或已合入版的实际图格式。其他历史格式可省略。 |
 
 | 待处置来源字段 | 类型、条件与含义 |
 | --- | --- |
@@ -482,6 +491,7 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | conflict_policy | `string` | 该确认实际采用的策略，不是自由输入。 |
 | acceptance | `AcceptanceResult` | `layered.evidence` 按计划顺序列出本轮证据，以 `run_id` 对应计划中的 run。各项保留实际的退出码、信号、状态和时间。`ran` 表示本次调用实际启动过 TEST，`exitCode` 取计划顺序中的首个非零进程码；没有非零进程码时取最后一个实际启动项的退出码，未启动则为 `null`。成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`，每个必需 run 均有本轮真实有效的通过证据。同轮补验保留已通过项的 `run_id`、`evidence_id`、`started_at`、`finished_at`，新执行项取得新证据。独立 `acceptance.run()` 的结果属于其自己的轮次。 |
 | generation_receipts | `GenerationVerification` | 同一确认核验的逐制品发现及策略。 |
+| generation_receipts.findings | `GenerationVerification["findings"]` | 各项使用所选工作图的真实属主。新图两类 TEST 通过 `owner_chunk_id`、`owner_file`、`owner_kind` 定位。普通根另有 `tdd_root`，历史旧图仍返回该版原 `tdd_root`。 |
 | warnings | `GovernanceFinding[]` | 未阻断发现，不等于测试通过。 |
 | code_result | `string \| null` | 实际宿主提交；无适用宿主仓才可为 null。 |
 
@@ -517,7 +527,8 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | --- | --- |
 | 调用签名 | `core.version.revert(input: VersionRevertInput & { preview: true }): R<RollbackPreview>`<br>`core.version.revert(input: VersionRevertInput & { preview?: false }): R<VersionRevertResult>`<br>`core.version.revert(input: VersionRevertInput): R<VersionRevertResult \| RollbackPreview>` |
 | 输入字段与默认 | `version:string` 必填 `vMAJOR.MINOR`；`preview?:boolean=false`；`confirm?:boolean=false`；`rollback?:RollbackScope={kind:"version"}`；`expectedFingerprint?:string` 可省略，提供时必须是仍匹配目标的64位小写 SHA-256。 |
-| 范围联合 | `rollback.kind="version"` 时禁止 tddRootIds；`kind="artifacts"` 时 `tddRootIds:string[]` 必填、非空、唯一，成员为真实 TDD 根 ID，不能是文件路径。没有其他字段。 |
+| 范围联合 | `rollback.kind="version"` 时省略两种 ID 列表。`kind="artifacts"` 时恰选 `tddRootIds:string[]` 或 `ownerChunkIds:string[]`，非空且成员唯一。后者按实际属主选择普通 TDD 根、FSD TEST 或 TDD TEST。每个 ID 按所选版本的真实图解析到唯一文件。缺失、重复、路径或混用列表在执行前拒绝。 |
+| 单独回退 TEST | 仅对未合入的活动版执行。可单独选择同份 TDD 的普通文件或单测文件。`restored_files` 返回实际恢复或撤除的路径，`invalidated_tdds`、`invalidated_tests` 指明失效范围。回退后按实际状态重新生成、登记回执并完成受影响的 TEST 及最终确认。 |
 | 返回分支 | `preview:true` 只读返回范围、仓库与 fingerprint，忽略 confirm，不执行；执行必须 `confirm:true`，否则 USAGE_ERROR。 |
 | 前置与副作用 | version 范围撤销未合入轮次，或恢复到已合入目标自身的文档 D/代码 C；目标绑定缺失先拒绝。artifacts 仅对当前未合入版本，恢复选定文件的版本起始字节或原不存在状态，保留设计确认，失效关联回执/TEST/最终确认。远端不变。 |
 | 错误 | `USAGE_ERROR`、`REVERT_PRECHECK_FAILED`、`STALE_INPUT`（可选 fingerprint 不匹配）、`REVERT_FAILED`、`GIT_FAILED` 或来源/绑定错误。旧 legacy 无宿主绑定的明确兼容分支可仅恢复文档，不能代替新格式完整双仓要求。 |
@@ -543,6 +554,10 @@ export async function previewArtifacts(version:string,tddRootIds:string[]){
     version,rollback:{kind:'artifacts',tddRootIds},preview:true,
   }));
 }
+export async function previewOwnedFiles(version:string,ownerChunkIds:string[]){
+  const core=createCoreApi();
+  return unwrap(await core.version.revert({version, rollback:{kind:"artifacts",ownerChunkIds}, preview:true}));
+}
 export async function executeArtifactRevert(preview:T.RollbackPreview){
   if(preview.scope.kind!=='artifacts')throw Error('需要明确制品范围');
   const core=createCoreApi();
@@ -553,7 +568,7 @@ export async function executeArtifactRevert(preview:T.RollbackPreview){
 }
 ```
 
-`previewArtifacts` 只读结果供宿主展示并由用户决定执行；执行时可选指纹仍核对同一目标。返回后读 generation/acceptance 状态，重新完成受影响的真实生成与 TEST；文档与制品的合入仍使用正常 confirm/merge。撤销整轮或回到已合入版本时同样预览 `rollback:{kind:"version"}`，执行的目标是该版本自身的 D/C，远端不变。
+`previewArtifacts` 和 `previewOwnedFiles` 的只读结果供宿主展示并由用户决定执行。需要只回退已有 TDD 的单测时，将制品交付示例中的图查询所得单测 TEST ID 作为 `ownerChunkIds` 唯一成员；执行时可选指纹仍核对同一目标。返回后读 generation/acceptance 状态，重新完成受影响的真实生成与 TEST；文档与制品的合入仍使用正常 confirm/merge。撤销整轮或回到已合入版本时同样预览 `rollback:{kind:"version"}`，执行的目标是该版本自身的 D/C，远端不变。
 
 ### `core.version.backfillTags`
 
@@ -674,7 +689,7 @@ export async function executeArtifactRevert(preview:T.RollbackPreview){
 | 输入完整性 | `background` 是完整模型讨论正文，`evolution.original_request` 是原始用户诉求，`evolution.sources` 提供按来源投影的全文、块和接口。唯一现行 PRD 以完整文档参与分析，即使诉求只改一项。`required_decisions` 提供已有 ID 和可选提交的前态摘要。把完整输入交给模型，结合全篇选择原 ID。 |
 | 仅图变化 | `decisions:[]` 可以和真实、合法的边差异一起提交，端点须在讨论允许范围，变更后仍须满足唯一归属、需求追溯和 TEST 绑定。本次只新增一条合法边时，`evolution.decisions` 为 `[]`，`chunks` 包含该边两个端点。新增时省略 `file` 由合法根推导，已有文件复用原图位置。 |
 | 图变更 | graph中四种边端点必须真实存在或由同次合法add产生。remove精确匹配旧边，未列边保留；artifacts/tests的set只替换该owner/test键，remove为明确移除列表。模型检查及正文/图/决定/状态一次受控提交。 |
-| 关联写入范围 | 边变更须至少一端属于当前文件，另一端在讨论来源中或本次新增。制品映射仅限当前 TDD 根。测试绑定可在创建测试TDD时补写其覆盖的既有FSD/TDD TEST，须属于讨论返回的来源且包含当前测试TDD。不得借此修改无关模块或冻结层正文。 |
+| 关联写入范围 | 边的两端须为当前文件与本次真实来源或同批新增的对象。/2 中没有 TEST 业务边，制品与覆盖使用所属规格的独立绑定；/1 的旧测试 TDD 跨父登记参见 `core.tdd.create`。其它模块或冻结层正文不得借此写入。 |
 | 新增依赖提供方 | 需要尚未进入上下文的既有模块时，先用search.baselineSummary或graph.query识别真实chunk，再在analyze的evolution.includeChunkIds追加其身份；core提取所需完整接口/上游并绑定token，apply回传相同集合。此字段只扩展只读依据，不扩大正文修改范围，也不允许裁剪自动必需来源。端点不存在报MISSING_ENDPOINT，仍缺来源报CONTEXT_SOURCE_REQUIRED，重新分析后再提交。 |
 | 分步完整性 | FSD阶段不要求尚不存在的TDD端点；TDD阶段可先建立实现文件，再创建测试文件并补齐真实测试绑定。未完成项进入pending，禁止虚构端点。层confirm只阻断本层未处置项，允许明确的下层待办；tdd.confirm要求全部有效规格/测试绑定闭合，退役制品则可待codegen删除。version.confirm/merge不得保留未闭合待办。 |
 | 修改后的自身 TEST | FSD 或 TDD 正文提交后，从 `version.inspect({version}).evolution.pending` 取得真实待办。受影响的本文件 TEST 须重新 `analyze` 并使用最新来源。已有判据仍适用时提交空差异，判据实际改变时用 `modify`。本层待办未处置时仍不能确认。 |
@@ -818,6 +833,7 @@ export async function applyPrdRevision(
 | 调用签名 | `core.fsd.create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>`<br>`core.fsd.create(input: DocumentInput): R<DocumentResult>`<br>`core.fsd.create(input: DocumentInput \| WithAnalysisMode<DocumentInput, "inline" \| "references">): R<DocumentResult \| ReferencedDiscussion>` |
 | 调用与缺省语义 | `evolution.kind="analyze"` 的 `contentMode` 默认 `"inline"`。传模式变量时按成功结果的 `data.mode` 缩窄。既有 apply 和旧调用继续使用原参数。 |
 | 返回语义 | `analyze` 只读。省略模式或显式 `"inline"` 返回 `discussion-context`，`"references"` 返回 `discussion-context-references`。提供当前根模块及实际确认的上游来源。新增根以实际 PRD 根为父。 `apply` 返回 `written`。旧调用按是否提供 `content` 区分讨论与写入。 |
+| 顶层与下层来源 | /2 顶层 FSD 的讨论始终包含完整已确认 PRD；只有内部需求块变化时也完整交付。子模块讨论按当前轮有效的 PRD 增量和实际父职责选取来源。 |
 | 错误、前置条件与副作用 | 讨论只读，写入有持久化；需 PRD 已确认，常见 `PRD_NOT_CONFIRMED`、FSD 声明及关系错误。非法正文模式或 apply 携带 `contentMode` 返回 `USAGE_ERROR`。普通 apply 提交仍等待提供方的目标时，写入前返回 `SPEC_INVALID`，`details.effect` 为 `none`。 |
 | Node 用法 | `await core.fsd.create({id:"[FSD]-product",parent:"[PRD]-product",evolution:{protocol:"spec-evolution/1",kind:"analyze"}})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait fsd create <id> [共用正文选项] [--parent <prdRootId>]` |
@@ -826,7 +842,7 @@ export async function applyPrdRevision(
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
 | input.id | `string` | 必填 | 必填完整 chunk ID：[PRD]/[FSD]/[TDD]-名称，名称为小写字母/数字/下划线及连字符分段；可带 :子块（TEST 保留大写）。层必须与方法一致。v1 analyze/apply 均以目标文件根 ID 为锚点。 |
-| input.parent | `string \| undefined` | 可省略 | 新根 FSD 必填现行 PRD 根；新 TDD 必填 FSD 责任或 TEST chunk；已有合法关联且不改父级时可省略。显式值与已有父冲突即拒绝，不隐式迁移父级。 |
+| input.parent | `string \| undefined` | 可省略 | 新根 FSD 必填现行 PRD 根；新 TDD 的父级按 `core.tdd.create` 的所选图格式区分；已有合法关联且不改父级时可省略。显式值与已有父冲突即拒绝，不隐式迁移父级。 |
 | input.content | `string \| undefined` | 可省略 | 旧调用：省略取得背景，提供（含空串）进入写入。v1 evolution 输入存在时顶层 content 必须省略，正文放在 decisions 的对应 chunk；返回仍沿用原 mode。 |
 | input.action | `"add" \| "modify" \| undefined` | 可省略 | 缺省时，ID 已在基线则为 `modify`，否则为 `add`；显式值不绕过已有 chunk 或修改目标检查 |
 | input.overrides | `string \| undefined` | 可省略 | 可选，被替换的基线根 ID，用于根重命名；不支持借此重命名 split |
@@ -840,6 +856,8 @@ export async function applyPrdRevision(
 | evolution.contentMode | `"inline" \| "references"` | 仅 analyze 可选，默认 `"inline"` | 省略和显式 `"inline"` 都返回原讨论正文。`"references"` 返回引用讨论，需要 `capabilities.context_references === 1`。apply 中出现该字段或传非法值、`null`，返回 `USAGE_ERROR`。 |
 | evolution.originId | `string` | 下层analyze/apply可省略；PRD禁止 | 从同版本 `pending_origins[].id` 原样取得，格式po-加64位小写SHA256；省略只分析current，pending-only目标不会被当成新文件。 |
 | evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；AIT 根据本次讨论核对所选旧来源的完整内容和身份。 |
+| `ait-specgraph/2` 的模块 TEST | `GraphChanges` | apply 时按本文件提交 | 模块 TEST 的 ID 取当前 FSD 实际 TEST 节点。apply 在 `graph.artifacts.set` 中提供 `{owner_chunk:<TEST ID>,target_file:<项目相对路径>}`。`graph.tests.set` 以该 TEST 为 `test_chunk`、`kind:"module"`，另填 `subjects`、`child_tests`、`unit_targets`、`runs`。`test_tdd_roots` 为 `[]`，每个 run 给 `id` 与 `scenario_chunk` 并省略 `test_tdd_root`。TEST 没有业务入边及出边。 |
+| 显式转换旧模块测试 | `MigrationContext` / `MigrationDispositions` | 仅显式转换 | analyze 从本次所选 TEST、原覆盖和旧属主取得测试文件，`evolution.migration.artifact_sources` 携带其完整原字节载体与来源。apply 对每条旧路径以 `source_path`、`before_sha256` 与 `action` 记录处置。`reuse`、`regenerate` 的 `target_owner_chunk` 为已选定的新属主，`retire` 为 `null`；与 `target_tdd_root` 恰选一个。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -863,22 +881,24 @@ export async function applyPrdRevision(
 | 返回分支与副作用 | analyze 完整只读讨论；apply 保存本文件正文、图、决定及语义 revision。普通规格操作不调用 Git。 |
 | 本方法失败补充 | `USAGE_ERROR`、`EVOLUTION_REQUIRED`、`EVOLUTION_INVALID`、`CONTEXT_TOKEN_STALE`、`SPEC_INVALID`、`IMPACT_UNRESOLVED`、`GRAPH_CHANGE_INVALID`、`SOURCE_MISSING`/`SOURCE_INVALID`；实际领域错误以 code 与完整 issues 为准。 |
 
-#### 只新增一条合法需求追溯边
+#### 只新增一条合法规格关系
 
-本例复用 `core.prd.create` 示例的 `readResult` 和 `emptyGraphChanges`。宿主据本次完整 FSD 讨论选择一条合法的 `derives`，起点是一个真实 PRD 需求，终点是当前根 FSD 中的对应职责。如需引入本次讨论之外的既有依赖，先通过 `graph.query` 或 `search.baselineSummary` 取得真实提供方 ID，再用 `includeChunkIds` 重新 analyze，并在 apply 传入同一集合。
+本例复用 `core.prd.create` 示例的 `readResult` 和 `emptyGraphChanges`。宿主据本次完整讨论选择一条合法关系。`ait-specgraph/2` 的 `derives` 只能连接 PRD 根与顶层 FSD 根，已存在时保持原边。若要在该格式演示纯图增量，可选择同一父 FSD 的两个普通职责之间缺少的合法 `depends_on`，并登记所用接口符号。如需引入本次讨论之外的既有依赖，先通过 `graph.query` 或 `search.baselineSummary` 取得真实提供方 ID，再用 `includeChunkIds` 重新 analyze，并在 apply 传入同一集合。
 
 ~~~ts
-import type { CoreApi, EdgeInput, EvolutionContext } from "ait-core";
+import type { CoreApi, EdgeInput, EvolutionContext, GraphChanges } from "ait-core";
 
 export async function addReviewedFsdEdge(
   core: CoreApi,
   id: string,
-  chooseEdge: (context: EvolutionContext) => EdgeInput & { rel: "derives" },
+  chooseEdge: (context: EvolutionContext) => EdgeInput,
+  uses: GraphChanges["uses"]["set"] = [],
 ) {
   const context = readResult(await core.fsd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze" } }));
   if (context.mode !== "discussion-context" || !context.evolution) throw new Error("缺少完整 FSD 讨论");
   const graph = emptyGraphChanges();
   graph.add.push(chooseEdge(context.evolution));
+  graph.uses.set.push(...uses);
   const written = readResult(await core.fsd.create({
     id,
     contextToken: context.context_token,
@@ -1056,6 +1076,7 @@ export async function acceptProviderThenConsumer(
 | 调用签名 | `core.fsd.decompose(input: WithAnalysisMode<DecomposeInput, "references">): R<ReferencedDiscussion>`<br>`core.fsd.decompose(input: DecomposeInput): R<DecomposeResult>`<br>`core.fsd.decompose(input: DecomposeInput \| WithAnalysisMode<DecomposeInput, "inline" \| "references">): R<DecomposeResult \| ReferencedDiscussion>` |
 | 调用与缺省语义 | `evolution.kind="analyze"` 的 `contentMode` 默认 `"inline"`。传模式变量时按成功结果的 `data.mode` 缩窄。既有 apply 和旧调用继续使用原参数。 |
 | 返回语义 | `analyze` 只读。省略模式或显式 `"inline"` 返回 `discussion-context`，`"references"` 返回 `discussion-context-references`。提供所选父职责与子模块的实际承接来源。 `apply` 返回 `written`。旧调用按是否提供 `content` 区分讨论与写入。 |
+| 定位已有偏差 | 上层条款已经明确时，从同版图的 `decomposes` 读实际父职责与子模块根，在 `parentSplit`、`childRootId` 与 `file` 指定的范围按完整讨论修正第一处偏差。无须改动已充分的上层正文。 |
 | 错误、前置条件与副作用 | 写入原子维护子文档及关系；常见 `MISSING_ENDPOINT`、`FSD_LAYER_NOT_OPEN`、上下文及关系错误。非法正文模式或 apply 携带 `contentMode` 返回 `USAGE_ERROR`。普通 apply 提交仍等待提供方的目标时，写入前返回 `SPEC_INVALID`，`details.effect` 为 `none`。 |
 | Node 用法 | `await core.fsd.decompose({parentSplit:"[FSD]-product:module",childRootId:"[FSD]-product-module",evolution:{protocol:"spec-evolution/1",kind:"analyze"}})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait fsd decompose <parentSplit> <childRootId> [共用正文选项]` |
@@ -1095,6 +1116,8 @@ export async function acceptProviderThenConsumer(
 | evolution.contentMode | `"inline" \| "references"` | 仅 analyze 可选，默认 `"inline"` | 省略和显式 `"inline"` 都返回原讨论正文。`"references"` 返回引用讨论，需要 `capabilities.context_references === 1`。apply 中出现该字段或传非法值、`null`，返回 `USAGE_ERROR`。 |
 | evolution.originId | `string` | 下层analyze/apply可省略；PRD禁止 | 从同版本 `pending_origins[].id` 原样取得，格式po-加64位小写SHA256；省略只分析current，pending-only目标不会被当成新文件。 |
 | evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；AIT 根据本次讨论核对所选旧来源的完整内容和身份。 |
+| `ait-specgraph/2` 的模块 TEST | `GraphChanges` | apply 时按本文件提交 | 模块 TEST 的 ID 取当前 FSD 实际 TEST 节点。apply 在 `graph.artifacts.set` 中提供 `{owner_chunk:<TEST ID>,target_file:<项目相对路径>}`。`graph.tests.set` 以该 TEST 为 `test_chunk`、`kind:"module"`，另填 `subjects`、`child_tests`、`unit_targets`、`runs`。`test_tdd_roots` 为 `[]`，每个 run 给 `id` 与 `scenario_chunk` 并省略 `test_tdd_root`。TEST 没有业务入边及出边。 |
+| 显式转换旧模块测试 | `MigrationContext` / `MigrationDispositions` | 仅显式转换 | analyze 从本次所选 TEST、原覆盖和旧属主取得测试文件，`evolution.migration.artifact_sources` 携带其完整原字节载体与来源。apply 对每条旧路径以 `source_path`、`before_sha256` 与 `action` 记录处置。`reuse`、`regenerate` 的 `target_owner_chunk` 为已选定的新属主，`retire` 为 `null`；与 `target_tdd_root` 恰选一个。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -1124,7 +1147,7 @@ export async function acceptProviderThenConsumer(
 | --- | --- |
 | 调用签名 | `core.tdd.create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>`<br>`core.tdd.create(input: DocumentInput): R<DocumentResult>`<br>`core.tdd.create(input: DocumentInput \| WithAnalysisMode<DocumentInput, "inline" \| "references">): R<DocumentResult \| ReferencedDiscussion>` |
 | 调用与缺省语义 | `evolution.kind="analyze"` 的 `contentMode` 默认 `"inline"`。传模式变量时按成功结果的 `data.mode` 缩窄。既有 apply 和旧调用继续使用原参数。 |
-| 返回语义 | `analyze` 只读。省略模式或显式 `"inline"` 返回 `discussion-context`，`"references"` 返回 `discussion-context-references`。提供 FSD 叶职责或 TEST 所有的文件设计来源。 `apply` 返回 `written`。旧调用按是否提供 `content` 区分讨论与写入。 |
+| 返回语义 | `analyze` 只读。省略模式或显式 `"inline"` 返回 `discussion-context`，`"references"` 返回 `discussion-context-references`。在 /2 提供已确认的 FSD 叶职责、有效需求变化、当前 TDD 及其 TEST 的来源。旧图仍支持原来的测试 TDD 来源。 `apply` 返回 `written`。旧调用按是否提供 `content` 区分讨论与写入。 |
 | 错误、前置条件与副作用 | 需 FSD 已确认；校验唯一目标文件及父级。常见 `FSD_NOT_CONFIRMED`、`TDD_TARGET_FILE_REQUIRED`、`DUPLICATE_TARGET_FILE`、`TDD_MULTI_PARENT`。非法正文模式或 apply 携带 `contentMode` 返回 `USAGE_ERROR`。普通 apply 提交仍等待提供方的目标时，写入前返回 `SPEC_INVALID`，`details.effect` 为 `none`。 |
 | Node 用法 | `await core.tdd.create({id:"[TDD]-file",parent:"[FSD]-product:file",evolution:{protocol:"spec-evolution/1",kind:"analyze"}})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait tdd create <id> [共用正文选项] [--parent <fsdSplitId>]` |
@@ -1135,6 +1158,8 @@ export async function acceptProviderThenConsumer(
 | evolution | EvolutionInput | 扩展可选字段 | 保留 id/parent/file；target_file 不写进正文，提交 graph.artifacts.set。core 填充正文展示。 |
 | evolution.contentMode | `"inline" \| "references"` | 仅 analyze 可选，默认 `"inline"` | 省略和显式 `"inline"` 都返回原讨论正文。`"references"` 返回引用讨论，需要 `capabilities.context_references === 1`。apply 中出现该字段或传非法值、`null`，返回 `USAGE_ERROR`。 |
 | evolution.includeArtifactPaths | `string[] \| undefined` | 可省略；密集 0/1 项 | 省略、undefined、[]均无选择；非空仅 migration 当前 TDD 且无origin/continuation。analyze先取完整原文件来源，apply必须同一路径、原token及本scope唯一binding和明确处置；完整规约及短调用段见下表。 |
+| /2 根与单测绑定 | `GraphChanges` | apply 按本文件提交 | 在同一份 TDD 中，普通根与真实 `role:"test"` 的 chunk 分别以 `artifacts.set` 的 `owner_chunk` 各绑定一个不同的 `target_file`。兼容 `tdd_root` 只选普通根。以 `tests.set[].test_chunk` 选单测 TEST，`kind:"unit"`，覆盖 `subjects` 指向被测根，`child_tests`、`unit_targets`、`test_tdd_roots` 为 `[]`，run 指定 `id`、`scenario_chunk:null` 并省略 `test_tdd_root`。 |
+| 显式转换旧单测 | `MigrationContext` / `MigrationDispositions` | 仅显式转换 | 已有测试按原 TEST、历史覆盖与真实旧属主自动读取原字节，见 `evolution.migration.artifact_sources`。apply 按原 `path`、`sha256` 提交 `source_path`、`before_sha256` 与明确处置。新图的 `target_owner_chunk` 选本 TDD 根或 TEST，批准退役填 `null`，与 `target_tdd_root` 互斥。 |
 | evolution.originId | `string` | 下层analyze/apply可省略；PRD禁止 | 从同版本 `pending_origins[].id` 原样取得，格式po-加64位小写SHA256；省略只分析current，pending-only目标不会被当成新文件。 |
 | evolution.originResolution | `{action:"retain"\|"modify"\|"delete"}` | 仅origin apply必填 | 与originId同时提供；analyze和普通current apply禁止。retain逐块承接原文件，modify调整或重归属，delete明确退出原文件；AIT 根据本次讨论核对所选旧来源的完整内容和身份。 |
 
@@ -1213,10 +1238,11 @@ export async function adoptTrackedUnownedFile(
   const disposition = dispositions?.[0];
   const root = discussed.evolution.scope.root_id;
   if (dispositions?.length !== 1 || disposition === undefined ||
-      disposition.before_sha256 !== original.sha256 || disposition.target_tdd_root !== root ||
+      disposition.before_sha256 !== original.sha256 ||
+      (disposition.target_owner_chunk ?? disposition.target_tdd_root) !== root ||
       (disposition.action !== "reuse" && disposition.action !== "regenerate"))
     throw Error("缺少本 scope 的明确 reuse/regenerate 决定");
-  if (!proposal.graph.artifacts.set.some(item => item.tdd_root === root && item.target_file === original.path))
+  if (!proposal.graph.artifacts.set.some(item => (item.owner_chunk ?? item.tdd_root) === root && item.target_file === original.path))
     throw Error("缺少同批唯一目标绑定");
   return sourceResult(await core.tdd.create({
     ...intent, contextToken: discussed.context_token,
@@ -1230,7 +1256,7 @@ export async function adoptTrackedUnownedFile(
 
 此函数只完成一次实际讨论和提交。其后按公开 pending 完成本层决定、`tdd.confirm`、需要的生成回执以及全部 required runs；不会把 `written` 或 reuse evidence 当作版本已验收。普通后继版本从完整 PRD 继续分析，只提交实际增改或空差异，历史 reuse 的原来源保持不变，查询中的当前文件观察仍须独立判断。
 
-| 旧测试TDD跨父重入 | 调用参数、完整图输入与边界 |
+| 旧测试 TDD 跨父重入（仅 `ait-specgraph/1`） | 调用参数、完整图输入与边界 |
 | --- | --- |
 | 选择原来源 | `id`和`file`固定为同版本`pending_origins`中该原TDD的`root_id`和`file`；`parent`明确选择真实current、在本轮FSD确认中已接受的新模块TEST。analyze传`evolution.originId`；apply传相同scope、原`contextToken`及`originId`与`originResolution:{action:"retain"或"modify"}`。不增加额外控制参数。 |
 | 原文件内容 | 原来源包含完整原文件、已有块和哈希。已有历史处置及当时的 `before_hash` 按其原版本解释。处置真实待办时，`originResolution.action:"retain"` 继承原正文，`"modify"` 仅提交实际增改。该受限分支保留原来源、块身份、根、规格文件及制品 `target_file`。 |
@@ -1245,13 +1271,13 @@ export async function adoptTrackedUnownedFile(
 | discussion-context-references | `ReferencedDiscussion`。保留 `version`、`layer`、`id`、`parent`、`context_token`。`texts:string[]` 和有序 `background_refs:TextRef[]` 还原完整背景。`evolution` 为 `ReferencedContext`，来源正文读取 `content_ref`，前后完整正文读取可空的 `before_ref` 与 `after_ref`。参见 `core.fsd.create` 的引用还原示例。 |
 | `evolution.pending[].targets` | `targets?: {id:string;state:"ready"\|"blocked";blocked_by:string[];sources:{source_id:string;confirmation_id:string\|null;batch_id:string}[]}[]`。普通讨论列出实际目标及各自来源。`ready` 是当前可受理目标，`blocked` 先处理 `blocked_by` 指明的提供方。`required_decisions` 仅列本次可提交的已有目标；`sources` 还包含只读依据。 |
 | `evolution.upstream_changes` | 普通 `analyze` 返回影响当前文件设计的已确认 FSD 来源，无相关变化时为 `[]`。历史兼容、显式迁移及 `originId` 旧来源讨论可省略。每项的 `batch_id:string` 是该来源在本次上层确认中最后生效的变更批次 ID，可与该次确认返回的 `confirmed_batches` 对照。`source_id:string` 为稳定的上层 chunk ID。`source_revision:string`、`revision:string` 分别标识这条来源的前、后修订，外层 `evolution.source_revision` 绑定本次讨论。`target_ids:string[]` 列当前文件被影响的责任 ID，`reasons:string[]` 列去重后的传播原因。`before`、`after` 各为 `string \| null`，分别给完整的前、后 chunk 正文，缺少对应态时为 `null`，例如新增块的 `before`。同一块在一次确认前多次提交时，仍给首次变更前的正文和最终生效后的正文。同一来源沿多条路径到达当前文件时合并原因，不同确认分别保留。 |
-| 普通测试制品现状 | 对已在图中绑定唯一制品的普通测试 TDD，完整背景的“现行测试文件”段给出实际路径及工作区完整 UTF-8 正文，保留空文件。引用分支按 `background_refs` 还原后可读同一段。目标尚不存在时省略该段；不可读或无法按 UTF-8 解码时讨论失败并返回定位。新建未绑定的测试设计没有该段。该内容由图自动定位，`includeArtifactPaths` 仍仅用于本方法既有的迁移原制品接管分支。 |
+| 普通测试制品现状 | 对 /2 中已绑定制品的 TDD TEST，或 /1 中已绑定唯一制品的旧测试 TDD，完整背景的“现行测试文件”段给出实际路径及工作区完整 UTF-8 正文，保留空文件。引用分支按 `background_refs` 还原后可读同一段。目标尚不存在时省略该段；不可读或无法按 UTF-8 解码时讨论失败并返回定位。新建未绑定的测试设计没有该段。该内容由图自动定位，`includeArtifactPaths` 仍仅用于本方法既有的迁移原制品接管分支。 |
 | written | `mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied`。新格式 apply 必有 evolution，包含 revision/decisions/pending/staged_deletions、可选 migration/pending_origins。`decisions` 列出本次实际正文增改，`chunks` 列出实际触及的块。只新增一条合法边时 `decisions` 为 `[]`，`chunks` 包含两个端点。正文和图均无差异时两者均为 `[]`。当前普通 `staged_deletions` 为空；written 不含 version，不等于已确认/生成/验收。 |
 
 | 本方法全部基础输入 | 类型、默认与组合 |
 | --- | --- |
 | id | `string` 必填；本文件 TDD 根 ID。 |
-| parent | `string` 可省略；新文件必填真实 FSD 叶职责或 TEST，已有合法父关联不变时可省略，冲突拒绝。 |
+| parent | `string` 可省略；新文件必填真实父级。`ait-specgraph/2` 仅接受叶 FSD 的普通责任 chunk；旧 `ait-specgraph/1` 流程的测试 TDD 可沿用真实 TEST 父级。已有合法父级不变时省略，显式冲突则拒绝。 |
 | file | `string` 可省略；规范 tdd/[TDD]-name.md，已有沿用原图位置，新文件省略可从合法根推导；禁止越根/跨层。 |
 | content / action | `content?:string` 省略为旧讨论、存在为旧写入；`action?:"add"\|"modify"` 省略按原 ID 是否在基线判定。新格式 evolution 分支两字段必须省略，完整正文放 decisions。 |
 | overrides | `string` 可省略，旧根重命名的被替换根；不支持 split 重命名，新格式 evolution 禁止。 |
@@ -1325,21 +1351,25 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 
 | 项目 | 规约 |
 | --- | --- |
-| 调用签名 | `core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output: "file" }): R<DeletionPointer>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output?: "memory" }): R<DeletionMemory>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction?: never; output: "file" }): R<DeliveryPointer>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction?: never; output?: "memory" }): R<MemoryDelivery>`<br>`core.delivery.prepare(input: DeliveryPrepareInput): R<MemoryDelivery \| DeliveryPointer \| DeletionMemory \| DeletionPointer>` |
-| 调用与缺省语义 | `tddRootId: string`；`version?: string` 默认活动版本、无活动版本时读取基线；`output?: "memory" \| "file"` 默认 `"memory"`；`contentMode?: "inline" \| "references"` 默认 `"inline"`。两个选项独立。 |
+| 调用签名 | `core.delivery.prepare(input: DeliveryPrepareInput & { tddRootId: string; artifactAction: "delete"; output: "file"; }): R<TddRootDelivery<DeletionPointer>>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { tddRootId: string; artifactAction: "delete"; output?: "memory"; }): R<TddRootDelivery<DeletionMemory>>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { tddRootId: string; artifactAction?: never; output: "file"; }): R<TddRootDelivery<DeliveryPointer>>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { tddRootId: string; artifactAction?: never; output?: "memory"; }): R<TddRootDelivery<MemoryDelivery>>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { tddRootId: string; }): R<TddRootDelivery<MemoryDelivery \| DeliveryPointer \| DeletionMemory \| DeletionPointer>>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output: "file" }): R<DeletionPointer>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output?: "memory" }): R<DeletionMemory>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction?: never; output: "file" }): R<DeliveryPointer>`<br>`core.delivery.prepare(input: DeliveryPrepareInput & { artifactAction?: never; output?: "memory" }): R<MemoryDelivery>`<br>`core.delivery.prepare(input: DeliveryPrepareInput): R<MemoryDelivery \| DeliveryPointer \| DeletionMemory \| DeletionPointer>` |
+| 调用与缺省语义 | `tddRootId` 与 `ownerChunkId` 恰选一个。`version` 省略时取活动版，无活动取正式基线。`output` 缺省 `"memory"`，`contentMode` 缺省 `"inline"`，二者独立。普通写入省略 `artifactAction`，已批准退役用 `"delete"`。 |
 | 返回语义 | 普通写入的 `output:"file"` 返回 `DeliveryPointer`，省略 output 或选择 `"memory"` 返回 `MemoryDelivery`。已批准退役显式传 `artifactAction:"delete"`，对应 `DeletionPointer` 或 `DeletionMemory`。`contentMode` 改变交付正文编码，保留这些响应类型。 |
+| TypeScript 已知根令牌 | `TddRootGenerationToken` 是字符串的静态子类型。以 tddRootId 请求时，成功结果的 tdd_root 和原样传递的 generation_token 定位该 TDD 根。通用 ownerChunkId 的结果由实际角色区分；Node 和 CLI 的运行时令牌均为普通字符串。 |
 | 错误、前置条件与副作用 | 有效请求按所选版本与阶段核验唯一目标，登记交付并签发令牌。`output:"file"` 另写仓外交付文件。非法 `output`、`contentMode`、`null` 或未知字段返回 `USAGE_ERROR`。阶段或来源错误包括 `VERSION_NOT_FOUND`、`TDD_NOT_CONFIRMED`、`TDD_NOT_FOUND`、`TARGET_FILE_MISSING`、`CODEGEN_SOURCE_MISSING`、`CODEGEN_CHUNK_MISSING`、`TRACE_BROKEN`、`SPEC_CYCLE`。 |
+| 属主选择错误 | 选择缺失、重复或用 `tddRootId` 指向已知非 TDD 根为 `USAGE_ERROR`。未知兼容根为 `TDD_NOT_FOUND`，未知通用 ID 为 `MISSING_ENDPOINT`，无文件属主资格为 `SPEC_INVALID`，缺目标绑定为 `TARGET_FILE_MISSING`。 |
 | Node 用法 | `await core.delivery.prepare({tddRootId:"[TDD]-file",version:"v0.2"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
-| CLI 调用 | `ait codegen prepare <tddRootId> [--version <v>] [--content-mode <inline\|references>]` |
+| CLI 调用 | `ait codegen prepare <属主chunk ID> [--version <v>] [--content-mode <inline\|references>]` |
 | CLI 与 Node 的既有差异 | CLI 固定输出文件，可用 `--content-mode` 选择正文编码。Node 缺省为 `output:"memory"`，也可选择 `"file"`。 |
 | 新规范适用性 | 0.4.1 使用本条既有形态；能力探测通过后才使用同条下方的 spec-evolution/1 扩展，不以内部类型冒充公开参数。 |
 
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
-| input.tddRootId | `string` | 必填 | TDD 根 chunk ID，不能替换为文件路径。 |
+| input.tddRootId | `string` | 和 ownerChunkId 恰选一个 | 从所选版本原图读取 TDD 根，旧图已有测试 TDD 可沿用。在新图中只接受普通 TDD 根。 |
+| input.ownerChunkId | `string` | 和 tddRootId 恰选一个 | 从所选版本的公开图取得实际属主 ID。接受普通 TDD 根、模块 TEST 或单测 TEST。未公开 direct_test_artifacts 能力时只使用兼容参数。 |
 | input.version | `string \| undefined` | 可省略 | 省略活动版本，无活动取基线；显式版本按本方法状态约束处理。 |
 | input.output | `"file" \| "memory"` | 可省略，默认 `"memory"` | `"file"` 返回 `bundle_path`。CLI 固定输出文件。 |
 | input.contentMode | `"inline" \| "references"` | 可省略，默认 `"inline"` | `"inline"` 交付原完整正文。具备 `context_references:1` 时可选 `"references"`，在内存字符串或文件中交付 UTF-8 JSON，结构见下方。CLI 对应 `--content-mode inline` 或 `--content-mode references`。 |
+| input.artifactAction | `"delete"` | 可省略 | 省略准备写入。仅对已明确批准的现有退役义务传 `"delete"`。`"write"`、`null` 及其它值均无此输入分支。 |
 
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
@@ -1348,11 +1378,15 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | data.bytes | `number` | memory 与 file 均有 | 实际 UTF-8 字节数，不是 JS content.length。 |
 | data.version | `string \| null` | memory 与 file 均有 | 本次对象所属版本；null 只在声明允许时表示基线交付或没有活动版本。 |
 | data.target_file | `string` | memory 与 file 均有 | 唯一制品路径，相对 client 绑定的宿主根。 |
-| data.tdd_root | `string` | memory 与 file 均有 | 生成来源 TDD 根 chunk ID，不是文件路径。 |
-| data.source_file | `string` | memory 与 file 均有 | 该 TDD 规格正文实际来源路径。 |
+| data.tdd_root | `string` | 原图 TDD 结果或新图普通 TDD 根 | 值为真实 TDD 根 ID。新图两类 TEST 成功时省略。 |
+| data.owner_chunk_id | `string` | `ait-specgraph/2` | 本次交付实际属主的完整 chunk ID。 |
+| data.owner_file | `string` | `ait-specgraph/2` | 属主所在的规格文件，相对于规格目录，如 `fsd/[FSD]-orders.md`。 |
+| data.owner_kind | `"tdd-root" \| "fsd-test" \| "tdd-test"` | `ait-specgraph/2` | 分别为普通文件、模块验收文件和单元测试文件。 |
+| data.source_file | `string` | memory 与 file 均有 | 本次读取的实际规格正文绝对路径，可能来自本版或继承源。`owner_file` 则相对于规格根。 |
 | data.generation_token | `string` | memory 与 file 均有 | 本次有效交付令牌，用于 registerReceipt；过期时重新取得交付，不能自行修改。 |
 | data.content | `string` | `input.output` 省略或 `"memory"` | 内联模式返回完整原正文。引用模式返回完整 JSON 字符串 `{mode:"generation-content-references",texts:string[],content_refs:TextRef[]}`。按 `content_refs` 顺序拼接 UTF-8 字节区间还原全文。 |
 | data.target_state | `"loaded" \| "absent" \| "unreadable"` | input.output 省略或 "memory" | loaded 已读取；absent 不存在；unreadable 存在但不可读。unreadable 必须停止生成。 |
+| data.artifact_action / before_artifact_sha256 | `"delete"` / `string` | 仅删除交付 | 本次准备的退役动作及核验的旧原始文件 SHA-256，内存、文件两种载体均有。普通交付省略。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -1363,6 +1397,7 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | mode/载体 | `output:"memory"` 有 `content` 与 `target_state`，`"file"` 有 `bundle_path`。引用模式在字符串或文件中交付判别值为 `generation-content-references` 的 JSON。还原当前规格正文后，从 `## Current target artifact` 下的 JSON 读取 `target_file` 和 `state`。 |
 | 基线/工作版本 | 只有明确知道version=null为基线交付时才按基线语义使用；v1新版本生成必须绑定当前活动version，不能用基线token替代。 |
 | 读取失败 | loaded可生成，absent按新建，unreadable停止并处理读取问题；不能把已登记交付等同允许覆盖不可读文件。 |
+| 测试输入与写入范围 | TEST 从所选图的 `containingChunk` 定位并必读被测根，重合的根正文只交付一次。模块 TEST 取得所属 FSD 根、TEST 判据、被验收职责、前置及调用契约。单测取得完整所属 TDD、必要接口和 TEST 文件现状，并通过该 TDD 根绑定读取普通文件。正文 `## Current tested artifact` 提供 `tested_file`、`state`、`sha256` 与 `bytes`，`loaded` 时随附完整当前代码，真实 `absent` 时保留路径，读取错误失败。`## Current target artifact` 及内存的 `target_state` 描述这次实际生成的文件。仅用于反查父职责的祖先根只取 ID。宿主只写本次 `target_file`。 |
 
 | 已批准制品退役的兼容分支 | 输入与返回规则 |
 | --- | --- |
@@ -1476,6 +1511,89 @@ export async function prepareReferencedBundle(
 
 调用 `core.delivery.prepare({version,tddRootId})` 或显式传 `contentMode:"inline"` 时，`data.content` 直接提供完整生成正文。旧项目的内联正文仍使用 `target_state:` 行，内存结果也可读取 `data.target_state`。现行与旧式载体均按各自交付的 `bytes` 和 `sha256` 核验原始字节，再处理同次 `target_file`。
 
+#### 生成同一 TDD 的普通文件、单测及其模块验收文件
+
+`version` 取已完成 `tdd.confirm()` 的活动版本。`tddRootId` 取该版本普通 TDD 的根 ID，例如本轮 `tdd.create` 的 `written.id`。以下函数复用前文的 `readResult`。`generate` 是宿主的真实生成过程，须完整读取、核验交付，并仅修改该次 `target_file`。同一 TDD 的普通文件先生成，之后准备单测，使单测交付包含其当前实现。
+
+```ts
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
+import type { CoreApi, MemoryDelivery, Spec } from "ait-core";
+
+function boundPath(node: Spec): string {
+  const binding = node.metadata.artifact_binding;
+  if (typeof binding !== "object" || binding === null ||
+      !("owner" in binding) || binding.owner !== node.chunk_id ||
+      !("target" in binding) || typeof binding.target !== "string") {
+    throw new Error("缺少该属主的唯一文件绑定");
+  }
+  return binding.target;
+}
+
+function checkDelivery(delivery: MemoryDelivery, version: string, target: string): void {
+  const bytes = Buffer.from(delivery.content, "utf8");
+  if (delivery.version !== version || delivery.target_file !== target ||
+      delivery.target_state === "unreadable" || bytes.byteLength !== delivery.bytes ||
+      createHash("sha256").update(bytes).digest("hex") !== delivery.sha256) {
+    throw new Error("交付版本、目标、可读性或字节校验失败");
+  }
+}
+
+export async function generateFileAndTests(
+  core: CoreApi, version: string, tddRootId: string,
+  generate: (delivery: MemoryDelivery) => Promise<void>,
+) {
+  const policy = readResult(await core.governance.getPolicy());
+  const status = readResult(await core.version.status({ version }));
+  if (policy.capabilities?.direct_test_artifacts !== 1 || status.graph_schema !== "ait-specgraph/2") {
+    throw new Error("本调用需要支持直接 TEST 的当前工作图");
+  }
+  const view = readResult(await core.graph.export({ version }));
+  const root = view.specs.find(node => node.chunk_id === tddRootId &&
+    node.type === "tdd" && node.metadata.role === "root" && node.metadata.containingChunk === null);
+  if (root === undefined) throw new Error("缺少该版本的普通 TDD 根");
+  const leaf = view.specs.find(node => node.type === "fsd" &&
+    view.edges.some(edge => edge.rel === "details" && edge.src === node.uri && edge.dst === root.uri));
+  const moduleRoot = leaf?.metadata.containingChunk;
+  if (typeof moduleRoot !== "string") throw new Error("缺少拥有叶职责的 FSD 根");
+  const unit = view.specs.find(node => node.type === "tdd" && node.metadata.role === "test" &&
+    node.metadata.containingChunk === root.chunk_id);
+  const moduleTest = view.specs.find(node => node.type === "fsd" && node.metadata.role === "test" &&
+    node.metadata.containingChunk === moduleRoot);
+  if (unit === undefined || moduleTest === undefined) throw new Error("缺少实际 TEST 属主");
+  const filePath = boundPath(root);
+  const unitPath = boundPath(unit);
+  const modulePath = boundPath(moduleTest);
+  if (new Set([filePath, unitPath, modulePath]).size !== 3) throw new Error("三个目标须各自唯一");
+
+  const rootDelivery = readResult(await core.delivery.prepare({ version, tddRootId: root.chunk_id }));
+  checkDelivery(rootDelivery, version, filePath);
+  await generate(rootDelivery);
+  const rootReceipt = readResult(await core.generation.registerReceipt({
+    generationToken: rootDelivery.generation_token,
+  }));
+  const confirmedRoot: string = rootReceipt.tdd_root;
+  if (confirmedRoot !== root.chunk_id) throw new Error("回执根与交付不匹配");
+
+  for (const [test, ownerKind, target] of [[unit, "tdd-test", unitPath], [moduleTest, "fsd-test", modulePath]] as const) {
+    const delivery = readResult(await core.delivery.prepare({ version, ownerChunkId: test.chunk_id }));
+    checkDelivery(delivery, version, target);
+    if (delivery.owner_kind !== ownerKind || delivery.owner_chunk_id !== test.chunk_id ||
+        delivery.owner_file !== test.file || delivery.tdd_root !== undefined) {
+      throw new Error("TEST 交付属主与所选图不一致");
+    }
+    await generate(delivery);
+    const token: string = delivery.generation_token;
+    const receipt = readResult(await core.generation.registerReceipt({ generationToken: token }));
+    if (receipt.owner_kind !== ownerKind || receipt.owner_chunk_id !== test.chunk_id ||
+        receipt.target_file !== target) throw new Error("TEST 回执属主或文件不一致");
+  }
+  return readResult(await core.generation.verifyReceipts({ version }));
+}
+```
+
+`rootDelivery.generation_token` 原样传入回执时保留 TypeScript 的根类型。作为普通 `string` 持有的令牌仍可直接登记，成功后用 `owner_kind` 或真实 `tdd_root` 区分返回分支。以上调用按三个身份分别产生回执。`verifyReceipts` 检查整版，任何其他文件的发现仍会返回。先处理 `findings` 并检查 `passed`，再进入验收。
+
 ### `core.acceptance.set`
 
 | 项目 | 规约 |
@@ -1485,6 +1603,7 @@ export async function prepareReferencedBundle(
 | run 字段与默认 | `id:string` 必填、1–128个字母/数字/_/-；`testChunkId:string` 必填，取实际 required_runs 对应目标；`command?:string` 省略使用 set.command；`after?:string[]=[]` 只加前置；`timeoutMs?:number=600000`，整数1..2147483647毫秒。 |
 | 返回分支 | `{command:string\|null,layered?:AcceptanceStatus}`。v1 活动版本必有 layered，未配置时 plan/plan_fingerprint 为 null，evidence=[]，complete=false，required_runs 仍明确。 |
 | 前置与副作用 | 保存配置及计划。先读取 `show().layered.required_runs`，精确覆盖所有 run ID 与 `test_chunk`，同一 TEST 的多个 run 各自配置。命令或计划变化按影响使旧证据失效。只提高尚未通过项的 `timeoutMs` 时，同轮其余仍适用的通过可保留。省略 plan 只保存默认命令。 |
+| TEST 文件与 run | `ait-specgraph/2` 的 `required_runs[].test_chunk` 直接指向 TEST 的唯一测试文件，在同版 `graph.export` 查对应 `metadata.artifact_binding.target`，`required_runs[].test_tdd_root` 省略。`plan.runs[].testChunkId` 填原 `test_chunk`，命令来自实际配置。已合入旧版的 `test_tdd_root` 继续按其原测试 TDD 解释。 |
 | 错误 | `USAGE_ERROR`、`CONFIG_UNREADABLE`、`ACCEPTANCE_PLAN_INVALID`（缺项/重复/不存在目标/成环）、`ACCEPTANCE_PLAN_STALE`、实际配置写入或来源错误。 |
 | Node 用法 | `await core.acceptance.set({command,plan});`；command/plan 来自真实已声明 TEST/run 的宿主配置，完整多步示例见后文。 |
 | CLI 调用 | `ait acceptance set <command> [--plan-file <UTF-8 JSON>]`。 |
@@ -1498,6 +1617,7 @@ export async function prepareReferencedBundle(
 | 调用签名 | `core.acceptance.show():R<AcceptanceConfigResult>`。 |
 | 参数与默认 | 无参数。 |
 | 返回分支 | `command:string\|null` 是本地覆盖共享后的有效命令；活动新格式追加 `layered:AcceptanceStatus`，未配置仍提供 required_targets/required_runs/uncovered_runs。无 v1 活动版本时 layered 可省略，历史版本从 inspect 读取。 |
+| 必需项 | `layered.required_runs` 各项含 `id`、`test_chunk`、`scenario_chunk:string\|null`。/1 对原测试 TDD 另有 `test_tdd_root`；/2 按当前图 TEST 的直接文件绑定查路径并省略该字段。 |
 | 前置与副作用 | 只读，不执行命令、不生成通过记录。 |
 | 错误 | `CONFIG_UNREADABLE` 或来源/存储错误，不降级为空状态。 |
 | Node 用法 | `const configuration=await core.acceptance.show();`。 |
@@ -1526,9 +1646,10 @@ export async function prepareReferencedBundle(
 
 | 项目 | 规约 |
 | --- | --- |
-| 调用签名 | `core.generation.registerReceipt(input: GenerationReceiptInput & { artifactAction: "delete" }): R<DeletionReceipt>`<br>`core.generation.registerReceipt(input: GenerationReceiptInput & { artifactAction?: never }): R<GenerationReceipt>`<br>`core.generation.registerReceipt(input: GenerationReceiptInput): R<GenerationReceipt \| DeletionReceipt>` |
+| 调用签名 | `core.generation.registerReceipt(input: GenerationReceiptInput & { generationToken: TddRootGenerationToken; artifactAction: "delete"; }): R<DeletionReceipt & { tdd_root: string }>`<br>`core.generation.registerReceipt(input: GenerationReceiptInput & { generationToken: TddRootGenerationToken; artifactAction?: never; }): R<GenerationReceipt & { tdd_root: string }>`<br>`core.generation.registerReceipt(input: GenerationReceiptInput & { generationToken: TddRootGenerationToken; }): R<(GenerationReceipt \| DeletionReceipt) & { tdd_root: string }>`<br>`core.generation.registerReceipt(input: GenerationReceiptInput & { artifactAction: "delete" }): R<DeletionReceipt>`<br>`core.generation.registerReceipt(input: GenerationReceiptInput & { artifactAction?: never }): R<GenerationReceipt>`<br>`core.generation.registerReceipt(input: GenerationReceiptInput): R<GenerationReceipt \| DeletionReceipt>` |
 | 调用与缺省语义 | `generationToken: string`，由本次 `delivery.prepare` 返回 |
 | 返回语义 | 按有效令牌读取目标实际字节，由 core 计算制品 SHA-256 并登记 |
+| TypeScript 结果 | 显式 TDD 根交付的 generation_token 原样传入时，成功回执的 tdd_root 为 string。反序列化后声明为 string 的令牌使用通用联合。登记所需运行时字段仍为 generationToken 及适用的退役动作，真实属主由 AIT 查询。 |
 | 错误、前置条件与副作用 | 写回执；不接受调用方提供的制品 hash。常见 `GENERATION_TOKEN_INVALID`、`GENERATION_TOKEN_STALE`、`GENERATION_SPEC_CHANGED`、`GENERATION_ARTIFACT_MISSING`、`GENERATION_ARTIFACT_UNREADABLE`、`GENERATION_ARTIFACT_CHANGED` |
 | Node 用法 | `await core.generation.registerReceipt({generationToken:delivery.generation_token})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait codegen receipt --generation-token <token>` |
@@ -1536,10 +1657,14 @@ export async function prepareReferencedBundle(
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
 | input.generationToken | `string` | 必填 | 本次有效交付返回的 generation_token；不能自造或使用已失效 token。 |
+| 属主输入 | 无额外 ID 参数 | Node 与 CLI 相同 | 从准备交付返回的令牌确定属主、目标与操作。 |
 
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
-| data.tdd_root | `string` | 所有成功结果 | 生成来源 TDD 根 chunk ID，不是文件路径。 |
+| data.tdd_root | `string` | 旧图 TDD 或新图普通 TDD | 已登记交付的 TDD 根。新图两类 TEST 省略此字段。 |
+| data.owner_chunk_id | `string` | `ait-specgraph/2` | 本次交付实际属主的完整 chunk ID。 |
+| data.owner_file | `string` | `ait-specgraph/2` | 属主所在的规格文件，相对于规格目录，如 `fsd/[FSD]-orders.md`。 |
+| data.owner_kind | `"tdd-root" \| "fsd-test" \| "tdd-test"` | `ait-specgraph/2` | 分别为普通文件、模块验收文件和单元测试文件。 |
 | data.target_file | `string` | 所有成功结果 | 唯一制品路径，相对 client 绑定的宿主根。 |
 | data.version | `string \| null` | 所有成功结果 | 本次对象所属版本；null 只在声明允许时表示基线交付或没有活动版本。 |
 | data.bundle_sha256 | `string` | 所有成功结果 | 登记回执所绑定的完整生成交付 hash。 |
@@ -1553,8 +1678,8 @@ export async function prepareReferencedBundle(
 | 输入/结果分支补充 | 完整规约 |
 | --- | --- |
 | input.artifactAction | 可省略；仅 `"delete"` 为显式删除，必须与 prepare 的动作一致，未知动作/字段 USAGE_ERROR。 |
-| write | `GenerationReceipt`：version:string|null、tdd_root/target_file/bundle_sha256/artifact_sha256/generated_at 全为 string。 |
-| delete | `DeletionReceipt`：artifact_action="delete"、artifact_state="absent"、tdd_root/target_file/version/bundle_sha256/before_artifact_sha256/deleted_at 全为 string；无 artifact_sha256/generated_at。 |
+| write | `GenerationReceipt` 含交付的真实属主分支及 target_file、version、bundle_sha256、artifact_sha256、generated_at。后两项取自实际写入。 |
+| delete | `DeletionReceipt` 含来源版本实际属主分支及 target_file、version、bundle_sha256、before_artifact_sha256、deleted_at。artifact_action 为 delete，artifact_state 为 absent。 |
 | 副作用/失败 | 只登记实际结果，不替宿主生成或删除；动作不匹配、文件仍在、前态或 token 失效均拒绝。 |
 
 ### `core.generation.verifyReceipts`
@@ -1572,30 +1697,84 @@ export async function prepareReferencedBundle(
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
 | data.enforcement | `"report" \| "block"` | 所有成功结果 | 当前有效的 report/block 治理强度；v1 最终门禁仍必须满足新规范，不能用 report 绕过。 |
-| data.passed | `boolean` | 所有成功结果 | 业务核验结论，不等同外层调用成功；同时检查 ran/enforcement/findings 等适用字段。 |
-| data.findings | `{ code: string; message: string; tdd_root: string; target_file: string; }[]` | 所有成功结果 | 实际核验发现的逐对象列表，含错误码、消息和适用目标。 |
+| data.passed | `boolean` | 所有成功结果 | 本次回执核验的业务结论。外层 `ok` 只表示取得核验结果，还需读取 `enforcement` 和 `findings`。 |
+| data.findings | `(ArtifactOwnerIdentity & { code:string; message:string; target_file:string })[]` | 所有成功结果 | 逐项核对真实属主、文件和回执。新图报告 owner_chunk_id、owner_file 和 owner_kind，两类 TEST 省略 tdd_root。旧图保留原 TDD 标识；无发现返回 []。 |
+
+#### 从整版核验发现定位待补文件
+
+以下复用 `readResult`。只展示时消费 `target_file`、`code` 与 `message`。补生成前先确认状态仍属于所查工作版本，并区分写入、既有退役及旧来源待处置。
+
+```ts
+import type { CoreApi, GenerationItemStatus, MemoryDelivery } from "ait-core";
+
+export async function generationRepairCandidates(core: CoreApi, version: string) {
+  const verification = readResult(await core.generation.verifyReceipts({ version }));
+  const candidates = new Map<string, GenerationItemStatus>();
+  const deferred: typeof verification.findings = [];
+  const status = readResult(await core.generation.status({ version }));
+  for (const item of status.items) {
+    if (item.findings.length === 0) continue;
+    const id = item.owner_chunk_id ?? item.tdd_root;
+    const selected = item.owner_chunk_id === undefined
+      ? readResult(await core.generation.status({ version, tddRootId: item.tdd_root }))
+      : readResult(await core.generation.status({ version, ownerChunkId: item.owner_chunk_id }));
+    const write = selected.items.find(entry => entry.target_file === item.target_file &&
+      (entry.owner_chunk_id ?? entry.tdd_root) === id);
+    if (write !== undefined && write.artifact_state !== "unreadable") {
+      candidates.set(JSON.stringify([id, write.target_file]), write);
+    }
+  }
+  for (const finding of verification.findings) {
+    const ownerId = finding.owner_chunk_id ?? finding.tdd_root;
+    if (!candidates.has(JSON.stringify([ownerId, finding.target_file]))) deferred.push(finding);
+  }
+  return { passed: verification.passed, candidates: [...candidates.values()], deferred };
+}
+
+export async function regenerateCandidate(
+  core: CoreApi, version: string, item: GenerationItemStatus,
+  generate: (delivery: MemoryDelivery) => Promise<void>,
+) {
+  const delivery = item.owner_chunk_id === undefined
+    ? readResult(await core.delivery.prepare({ version, tddRootId: item.tdd_root }))
+    : readResult(await core.delivery.prepare({ version, ownerChunkId: item.owner_chunk_id }));
+  // 复用上面的 checkDelivery，核对完整载体和本次的唯一写入目标。
+  checkDelivery(delivery, version, item.target_file);
+  if ((delivery.owner_chunk_id ?? delivery.tdd_root) !== (item.owner_chunk_id ?? item.tdd_root)) {
+    throw new Error("新交付与实际待补属主不一致");
+  }
+  await generate(delivery);
+  return readResult(await core.generation.registerReceipt({ generationToken: delivery.generation_token }));
+}
+```
+
+对选中的普通写入候选重新调用 `delivery.prepare` 并使用它自己的新令牌。旧调用使用该项的 `tdd_root`。新图可以使用该项的 `owner_chunk_id`，其中 `owner_kind` 区分普通文件、模块验收与单测。生成后重新登记并核验整版。
 
 ### `core.generation.status`
 
 | 项目 | 规约 |
 | --- | --- |
-| 调用签名 | `core.generation.status(input: GenerationStatusInput): R<GenerationStatus>` |
-| 调用与缺省语义 | `version: string`；`tddRootId?: string`，缺省为该版本全部生成候选 |
-| 返回语义 | 返回逐 TDD 的交付、回执、实际文件状态与发现；可按 `tddRootId` 筛选 |
-| 错误、前置条件与副作用 | 只读；候选可为空，指定根不在候选中报 `TDD_NOT_FOUND`；无效版本报 `VERSION_NOT_FOUND`，无法解析规格时不伪造 absent |
+| 调用签名 | `core.generation.status(input: GenerationStatusInput & { tddRootId: string }): R<TddRootGenerationStatus>`<br>`core.generation.status(input: GenerationStatusInput): R<GenerationStatus>` |
+| 调用与缺省语义 | `version` 必填。`tddRootId` 或 `ownerChunkId` 最多选一个。两者均省略返回所选版本的全部候选。 |
+| 返回语义 | 逐属主返回交付、回执、实际文件与发现。新图按 owner_kind 区分普通文件、模块验收文件和单测文件。 |
+| 按根筛选的类型 | 公开的已知 tddRootId 筛选使返回的逐项 tdd_root 必有。ownerChunkId 或整版查询按真实属主返回；只显示失败时读 target_file 和原因，补生成按每项属主选择。 |
+| 错误、前置条件与副作用 | 只读。旧筛选未命中为 `TDD_NOT_FOUND`，通用筛选未命中为 `MISSING_ENDPOINT`，冲突字段为 `USAGE_ERROR`，无效版本为 `VERSION_NOT_FOUND`。读错不产生 absent。 |
 | Node 用法 | `await core.generation.status({version:"v0.2"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | 无一一对应的已定稿命令，不为展示方便虚构。 |
 
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
-| input.tddRootId | `string \| undefined` | 可省略 | TDD 根 chunk ID，不能替换为文件路径。 |
+| input.tddRootId | `string` | 可省略，和 ownerChunkId 互斥 | 兼容所选版本的 TDD 根查询。 |
+| input.ownerChunkId | `string` | 可省略，和 tddRootId 互斥 | 按新图实际属主 ID 筛选，不接受文件路径。 |
 | input.version | `string` | 必填 | 必填、非空且不得含路径分隔符/NUL，不得为 . 或 ..；宿主新建使用 v<major>.<minor>（如 v0.20），按数值比较。不要用工具包版本代替项目版本。 |
 
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
 | data.version | `string` | 所有成功结果 | 本次对象所属版本；null 只在声明允许时表示基线交付或没有活动版本。 |
 | data.enforcement | `"report" \| "block"` | 所有成功结果 | 当前有效的 report/block 治理强度；v1 最终门禁仍必须满足新规范，不能用 report 绕过。 |
-| data.items | `GenerationItemStatus[]` | 所有成功结果 | 本版本生成候选的逐 TDD 状态。每项含 `tdd_root`、唯一 `target_file`、`artifact_state`、`artifact_sha256`、回执摘要及 `findings`。不传 `tddRootId` 时返回全部候选。 |
+| data.items | `GenerationItemStatus[]`（按 `tddRootId` 筛选时逐项含 `tdd_root:string`） | 所有成功结果 | 每项返回真实的属主、唯一 `target_file`、交付与回执存在性、实际文件状态、两个可空 SHA-256 及 `findings`。整版及 `ownerChunkId` 查询同回执使用 `ArtifactOwnerIdentity`，旧图返回原 `tdd_root`，新图为普通根与两类 TEST 返回 `owner_chunk_id`、`owner_file`、`owner_kind`，其中仅普通根保留 `tdd_root`。 |
+| data.retirements | `RetirementStatus[]`，可省略 | 有退役投影时 | 各项使用该旧来源的真实属主，含 `pending`、`prepared` 或 `deleted`、`before_artifact_sha256` 及 `findings`。同版写入候选留在 `items`。 |
+| data.pending_origin_targets | `PendingOriginTarget[]`，可省略 | 有未处置的适用原来源时 | 各项含 `origin_id`、实际属主、`target_file` 及 `status:"blocked-pending-origin"`，先按旧来源处置。 |
 
 | 新字段/失败 | 类型与语义 |
 | --- | --- |
@@ -1610,6 +1789,7 @@ export async function prepareReferencedBundle(
 | 调用签名 | `core.graph.query(input: GraphQueryInput): R<DepsResult>` |
 | 调用与缺省语义 | `target: string`；`direction?: "in" \| "out" \| "both" = "both"`；`rels?: EdgeRel[]`，缺省不过滤；`version?: string`，默认活动版本、无活动版本时基线 |
 | 返回语义 | 当前基线叠加所选版本的直接邻边，默认活动版本/基线、双向、不过滤关系 |
+| 属主和覆盖 | 查询边只返回按方向及关系筛选的真实业务邻边。`ait-specgraph/2` 的 TEST 可以 `found:true` 且 `edges:[]`。通过同版 `graph.export({version}).data.specs[].metadata` 读取所属根、文件绑定与测试覆盖。 |
 | 错误、前置条件与副作用 | 只读；非法方向/关系 `USAGE_ERROR`，显式版本不存在 `VERSION_NOT_FOUND`，默认选择冲突 `ACTIVE_VERSION_CONFLICT` |
 | Node 用法 | `await core.graph.query({target:"[FSD]-product",direction:"both",includePendingOrigins:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait specgraph query <target> [--direction <in\|out\|both>] [--derives] [--decomposes] [--details] [--depends-on] [--version <v>] [--include-pending-origins]；ait deps <target> [--direction <in\|out\|both>]` |
@@ -1679,7 +1859,7 @@ export async function prepareReferencedBundle(
 | 调用签名 | `core.graph.export(input?: GraphExportInput & { includePendingOrigins?: false }): R<SpecGraph>`<br>`core.graph.export(input: GraphExportInput): R<GraphExportResult>` |
 | 调用与缺省语义 | 省略 `version` 或使用 `"baseline"` 时读取正式基线。传 `vMAJOR.MINOR` 读取该版本的完整有效图。增量版由 AIT 基于该版本绑定的父基线和本版增量还原，空增量仍包含继承节点与边。旧完整格式按原版本读取。 |
 | 返回语义 | `SpecGraph` 包含所选有效节点和边，边的 `src`、`dst` 是对应节点的 `uri`。`graph.query` 按同版关系返回 chunk ID。显式 `includePendingOrigins:true` 返回 `GraphExportResult`，增加独立的原来源和原边。 |
-| 错误、前置条件与副作用 | 只读，不更新图或切换工作树。合法空基线返回空节点与边。损坏存储图返回 `GRAPH_UNREADABLE`，其他坏来源按 `SOURCE_INVALID`、`SOURCE_MISSING` 或 `READ_FAILED` 等实际错误定位。旧格式缺失存储图时可返回空图。核对版本身份请使用 `version.inspect`。 |
+| 错误、前置条件与副作用 | 只读，不更新图或切换工作树。合法空基线返回空节点与边。损坏存储图返回 `GRAPH_UNREADABLE`，其他坏来源按 `SOURCE_INVALID`、`SOURCE_MISSING` 或 `READ_FAILED` 等实际错误定位。旧格式缺失存储图时可返回空图。使用 `version.status({version})` 的 `graph_schema` 读取所选版本的图格式。 |
 | Node 用法 | `await core.graph.export({version:"v0.2",includePendingOrigins:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait specgraph export [--version <v>] [--include-pending-origins]` |
 
@@ -1693,6 +1873,9 @@ export async function prepareReferencedBundle(
 | data.version | `number` | 所有成功结果 | 存储图格式的数字版本，不是项目迭代版本。 |
 | data.updated | `string \| null` | 所有成功结果 | 索引/图最后记录更新时间，可能为 null；不是版本确认依据。 |
 | data.specs | `{ type: string; file: string; version: string; uri: string; title: string; chunk_id: string; metadata: Record<string, unknown>; }[]` | 所有成功结果 | 所选版本的有效节点，包含从绑定基线继承的成员。 |
+| data.specs[].metadata.role / containingChunk | `string` / `string \| null` | spec-evolution/1 节点 | 同一节点的 type 和 role 区分普通 TDD 根与 FSD 或 TDD 的 TEST。根的 containingChunk 为 null，其余为所属根 ID。节点所属规格由 file 取得。 |
+| data.specs[].metadata.artifact_binding | `{owner:string;target:string;tdd?:string}` | 该节点是文件属主时 | owner 等于这个节点的 chunk_id，target 是相对项目根的真实文件路径。原图含 tdd 规格路径。新图直接 TEST 由节点的 file 定位所属规格。CLI 用同一 specgraph export --version 读取，再将实际 chunk_id 传给 codegen prepare。 |
+| data.specs[].metadata.test_coverage | `{test:string;kind:"module"\|"unit";subjects:string[];testTdds:string[];childTests:string[];unitTargets:string[];requiredRuns:{id:string;testTdd?:string;scenario:string\|null}[]}` | 有覆盖登记的 TEST | 新图 `testTdds` 为 `[]`，run 省略 `testTdd`。以 test 指明 TEST，subjects、childTests、unitTargets 与 requiredRuns 分别表示被测对象、子模块前置、文件单测前置及运行场景。文件属主使用同节点的 artifact_binding 查询。覆盖信息单独留在 metadata。 |
 | data.edges | `{ metadata: Record<string, unknown>; src: string; dst: string; rel: string; weight: number; }[]` | 所有成功结果 | 有效图关系，包含本版增删结果与仍有效的继承边。端点为 `specs[].uri`。 |
 | data.pending_origins | `PendingOriginView[]` | includePendingOrigins=true必有 | 同一选定版本未决原文件；缺省baseline不自动改成活动版本。 |
 | data.origin_edges | `PendingOriginEdge[]` | includePendingOrigins=true必有 | 按原 `VersionRef` 和 `origin_id` 独立列出。打开此选项时 `specs` 和 `edges` 仍为同一有效图。 |
@@ -1974,15 +2157,16 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 
 | v1 新增结果 | 类型/规则 |
 | --- | --- |
-| data.capabilities | `Capabilities`，可省略。包含 `package_version` 和既有的八项能力 `spec_evolution`、`structured_graph`、`layered_acceptance`、`scoped_revert`、`failure_details`、`interface_review`、`publication_details`、`legacy_migration`。每项能力值为 `1`。下两行列出可选能力。 |
+| data.capabilities | `Capabilities`，可省略。包含 `package_version` 和既有的八项能力 `spec_evolution`、`structured_graph`、`layered_acceptance`、`scoped_revert`、`failure_details`、`interface_review`、`publication_details`、`legacy_migration`。每项能力值为 `1`。随后列出可选能力。 |
 | data.capabilities.chunk_readiness | `1`，可省略。值为 `1` 时，本运行时支持按 chunk 目标读取确认来源与就绪状态。见 `version.inspect` 与普通下层讨论。 |
 | data.capabilities.context_references | `1`，可省略。值为 `1` 时，可为 analyze 或 `delivery.prepare` 选择 `contentMode:"references"`。 |
-| 运行时判定 | getPolicy 失败时处理项目或配置错误。成功后逐项检查能力值是否为 `1`。旧实现可能省略两项或整个 `capabilities`。`package_version` 用于报告实际安装版本。 |
+| data.capabilities.direct_test_artifacts | `1`，可省略。值为 `1` 时支持 `ait-specgraph/2` 的直接 TEST 与按属主选择制品。另用 `version.status({version}).data.graph_schema` 判断所查版本格式。 |
+| 运行时判定 | getPolicy 失败时处理项目或配置错误。成功后逐项检查能力值是否为 `1`。旧实现可能省略可选能力或整个 `capabilities`。`package_version` 用于报告实际安装版本。 |
 | 策略优先级 | v1工作版本强制新结构、上下文、回执、测试门禁；旧enforcement字段用于历史解释和既有报告，不得把report当作新版本可跳过。 |
 
 | 迁移预检公开输出 | 类型 | 语义 |
 | --- | --- | --- |
-| data.migration | {source_profile:"legacy-v019";target_profile:"spec-evolution/1";baseline_fingerprint:string;eligible:boolean;blockers:{code:string;message:string}[]} | 仅真实旧项目且迁移能力已验证时返回；无活动版本、基线可读、两仓/范围与项目状态预检后eligible才true；只读不启用新profile。 |
+| data.migration | `MigrationPreflight`，可省略 | 基线为 `legacy-v019` 或旧 Node 图时返回来源、目标、实时基线指纹、`eligible` 与 `blockers`。旧 Node 图额外返回 `source_graph_schema:"ait-specgraph/1"` 与 `target_graph_schema:"ait-specgraph/2"`。有活动版本或缺已合入的 Node 基线时读取阻断清单。预检只读，实际转换在 `version.create` 核对两仓及本轮来源。 |
 | 能力缺失 | 规则 | legacy_migration不为1或migration缺失时停止迁移，不手写配置。source fingerprint覆盖实际当前基线和制品原字节，不能复用D4离线报告hash充作实时值。 |
 
 | 活动迁移预检 | 规则 |
@@ -2031,8 +2215,24 @@ export interface BaselineIndex {version:number;scope:"global";updated:string|nul
 export interface Spec {uri:string;title:string;type:string;version:string;chunk_id:string;file:string;metadata:Record<string,unknown>;}
 export interface StoredEdge {src:string;dst:string;rel:string;weight:number;metadata:Record<string,unknown>;}
 export interface SpecGraph {version:number;updated:string|null;specs:Spec[];edges:StoredEdge[];}
-export interface GenerationReceipt {version:string|null;tdd_root:string;target_file:string;bundle_sha256:string;artifact_sha256:string;generated_at:string;}
-export interface GenerationVerification {enforcement:"report"|"block";passed:boolean;findings:{code:string;tdd_root:string;target_file:string;message:string}[];}
+export type ArtifactOwnerIdentity =
+  | { tdd_root: string; owner_chunk_id?: never; owner_file?: never; owner_kind?: never }
+  | { tdd_root: string; owner_chunk_id: string; owner_file: string; owner_kind: "tdd-root" }
+  | { tdd_root?: never; owner_chunk_id: string; owner_file: string; owner_kind: "fsd-test" | "tdd-test" };
+
+export type GenerationReceipt = ArtifactOwnerIdentity & {
+  version: string | null;
+  target_file: string;
+  bundle_sha256: string;
+  artifact_sha256: string;
+  generated_at: string;
+};
+
+export interface GenerationVerification {
+  enforcement: "report" | "block";
+  passed: boolean;
+  findings: (ArtifactOwnerIdentity & { code: string; target_file: string; message: string })[];
+}
 
 export interface CloneInput {
   docsUrl: string;
@@ -2451,13 +2651,15 @@ export type FsdConfirmInput =
   | { reviewContext: true; review?: never }
   | { reviewContext?: false; review?: InterfaceReviewSubmission };
 
-export interface DeliveryPrepareInput {
-  tddRootId: string;
+export type DeliveryPrepareInput = (
+  | { tddRootId: string; ownerChunkId?: never }
+  | { ownerChunkId: string; tddRootId?: never }
+) & {
   contentMode?: "inline" | "references";
   version?: string;
   output?: "memory" | "file";
   artifactAction?: "delete";
-}
+};
 
 export interface GraphQueryInput {
   target: string;
@@ -2506,9 +2708,10 @@ export interface GenerationReceiptInput {
   artifactAction?: "delete";
 }
 
-export interface GenerationStatusInput extends VersionInput {
-  tddRootId?: string;
-}
+export type GenerationStatusInput = VersionInput & (
+  | { tddRootId?: string; ownerChunkId?: never }
+  | { ownerChunkId: string; tddRootId?: never }
+);
 
 export interface GuardEvaluateInput {
   toolName: string;
@@ -2537,6 +2740,7 @@ export interface VersionCreateResult {
   version: string;
   created_at: string;
   based_on: string | null;
+  graph_schema?: "ait-specgraph/1" | "ait-specgraph/2";
   interface_profile?: Profile;
   migration?: MigrationVersion;
 }
@@ -2553,27 +2757,34 @@ export interface VersionStatus {
   staged: string[];
   committed: string[];
   by_action: Record<string, number>;
+  graph_schema?: "ait-specgraph/1" | "ait-specgraph/2";
   pending_origins?: PendingOriginView[];
 }
 
-export interface DeliveryMetadata {
+export type DeliveryMetadata = ArtifactOwnerIdentity & {
   sha256: string;
   bytes: number;
   version: string | null;
   target_file: string;
-  tdd_root: string;
   source_file: string;
   generation_token: string;
-}
+};
 
-export interface MemoryDelivery extends DeliveryMetadata {
+export type MemoryDelivery = DeliveryMetadata & {
   content: string;
   target_state: "loaded" | "absent" | "unreadable";
-}
+};
 
-export interface DeliveryPointer extends DeliveryMetadata {
-  bundle_path: string;
-}
+export type DeliveryPointer = DeliveryMetadata & { bundle_path: string };
+
+export type TddRootGenerationToken = string & {
+  readonly __aitTddRootGenerationToken: unique symbol;
+};
+
+export type TddRootDelivery<T extends object> = T & {
+  tdd_root: string;
+  generation_token: TddRootGenerationToken;
+};
 
 export interface DepsResult extends PendingGraphExtension {
   found: boolean;
@@ -2696,8 +2907,7 @@ export interface VersionInspection {
   };
 }
 
-export interface GenerationItemStatus {
-  tdd_root: string;
+export type GenerationItemStatus = ArtifactOwnerIdentity & {
   target_file: string;
   delivery_present: boolean;
   receipt_present: boolean;
@@ -2705,7 +2915,7 @@ export interface GenerationItemStatus {
   artifact_sha256: string | null;
   receipt_artifact_sha256: string | null;
   findings: Array<{ code: string; message: string }>;
-}
+};
 
 export interface GenerationStatus {
   version: string;
@@ -2715,6 +2925,12 @@ export interface GenerationStatus {
   /** Unresolved sources are not approved artifact deletion obligations. */
   pending_origin_targets?: PendingOriginTarget[];
 }
+
+export type TddRootGenerationStatus = Omit<GenerationStatus, "items" | "retirements" | "pending_origin_targets"> & {
+  items: (GenerationItemStatus & { tdd_root: string })[];
+  retirements?: (RetirementStatus & { tdd_root: string })[];
+  pending_origin_targets?: (PendingOriginTarget & { tdd_root: string })[];
+};
 
 export interface EffectiveGovernancePolicy {
   generation_receipts: { enforcement: "report" | "block" };
@@ -2735,6 +2951,7 @@ export type Profile = "spec-evolution/1";
 
 /** Presence of a capability is a verified runtime promise, not version guessing. */
 export interface Capabilities {
+  direct_test_artifacts?: 1;
   spec_evolution: 1;
   structured_graph: 1;
   layered_acceptance: 1;
@@ -2774,20 +2991,21 @@ export interface EdgeInput {
   rel: EdgeRel;
 }
 
-export interface ArtifactInput {
-  tdd_root: string;
-  target_file: string;
-}
+export type ArtifactInput = (
+  | { tdd_root: string; owner_chunk?: never }
+  | { owner_chunk: string; tdd_root?: never }
+) & { target_file: string };
 
-export interface TestBinding {
+export type TestBinding = {
   test_chunk: string;
   kind: "unit" | "module";
-  test_tdd_roots: string[];
   subjects: string[];
   child_tests: string[];
   unit_targets: string[];
-  runs: { id: string; test_tdd_root: string; scenario_chunk: string | null }[];
-}
+} & (
+  | { test_tdd_roots: string[]; runs: { id: string; test_tdd_root: string; scenario_chunk: string | null }[] }
+  | { test_tdd_roots: []; runs: { id: string; test_tdd_root?: never; scenario_chunk: string | null }[] }
+);
 
 export interface InterfaceBinding {
   boundary_chunk: string;
@@ -2911,12 +3129,11 @@ export interface PendingGraphExtension {
 
 export type GraphExportResult = SpecGraph & PendingGraphExtension;
 
-export interface PendingOriginTarget {
+export type PendingOriginTarget = ArtifactOwnerIdentity & {
   origin_id: string;
-  tdd_root: string;
   target_file: string;
   status: "blocked-pending-origin";
-}
+};
 
 export interface PendingScope {
   root_id: string;
@@ -2986,7 +3203,9 @@ export interface MigrationRequest {
 export interface MigrationVersion {
   protocol: "spec-migration/1";
   baseline_fingerprint: string;
-  source_profile: "legacy-v019";
+  source_profile: "legacy-v019" | "spec-evolution/1";
+  source_graph_schema?: "ait-specgraph/1";
+  target_graph_schema?: "ait-specgraph/2";
   target_profile: Profile;
 }
 
@@ -2999,13 +3218,15 @@ export interface MigrationDispositions {
     target_ids: string[];
     reason: string;
   }[];
-  artifacts: {
+  artifacts: ({
     source_path: string;
     before_sha256: string;
     action: "reuse" | "regenerate" | "retire";
-    target_tdd_root: string | null;
     reason: string;
-  }[];
+  } & (
+    | { target_tdd_root: string | null; target_owner_chunk?: never }
+    | { target_owner_chunk: string | null; target_tdd_root?: never }
+  ))[];
   auxiliary_files: {
     path: string;
     before_sha256: string;
@@ -3030,7 +3251,7 @@ export interface MigrationContext extends MigrationVersion {
   edges: EdgeInput[];
   required_dispositions: { id: string; file: string; layer: DocLayer; hash: string }[];
   artifacts: { path: string; sha256: string; old_tdd_root: string | null }[];
-  /** Present only for one valid nonempty includeArtifactPaths selection. */
+  /** Frozen artifact bytes for an explicit selection or a converted TEST in this scope. */
   artifact_sources?: MigrationArtifactSource[];
   auxiliary_files: { path: string; sha256: string }[];
   dispositions: MigrationDispositions;
@@ -3049,19 +3270,23 @@ export interface MigrationProgress {
     spec_revision: string;
     config_revision: string;
   };
-  artifact_states: {
+  artifact_states: ({
     source_path: string;
-    target_tdd_root: string | null;
     action: "reuse" | "regenerate" | "retire";
     status: "pending" | "verified" | "stale";
     before_sha256: string;
     current_sha256: string | null;
     evidence_id: string | null;
-  }[];
+  } & (
+    | { target_tdd_root: string | null; target_owner_chunk?: never }
+    | { target_owner_chunk: string | null; target_tdd_root?: never }
+  ))[];
 }
 
 export interface MigrationPreflight {
-  source_profile: "legacy-v019";
+  source_profile: "legacy-v019" | "spec-evolution/1";
+  source_graph_schema?: "ait-specgraph/1";
+  target_graph_schema?: "ait-specgraph/2";
   target_profile: Profile;
   baseline_fingerprint: string;
   eligible: boolean;
@@ -3106,7 +3331,7 @@ export interface AcceptanceStatus {
   required_runs: {
     id: string;
     test_chunk: string;
-    test_tdd_root: string;
+    test_tdd_root?: string;
     scenario_chunk: string | null;
   }[];
   uncovered_runs: string[];
@@ -3120,8 +3345,9 @@ export type AcceptanceOutcome = AcceptanceResult;
 export interface VersionConfirmResult { version:string;passed:true;plan_fingerprint:string;planned_operations:number;conflict_policy:string;acceptance:AcceptanceResult;generation_receipts:GenerationVerification;warnings:GovernanceFinding[];code_result:string|null; }
 
 export type RollbackScope =
-  | { kind: "version"; tddRootIds?: never }
-  | { kind: "artifacts"; tddRootIds: string[] };
+  | { kind: "version"; tddRootIds?: never; ownerChunkIds?: never }
+  | { kind: "artifacts"; tddRootIds: string[]; ownerChunkIds?: never }
+  | { kind: "artifacts"; ownerChunkIds: string[]; tddRootIds?: never };
 
 export interface RollbackPreview {
   version: string;
@@ -3209,24 +3435,22 @@ export interface EvolutionInspection {
   pending_origins?: PendingOriginView[];
 }
 
-export interface RetirementStatus {
-  tdd_root: string;
+export type RetirementStatus = ArtifactOwnerIdentity & {
   target_file: string;
   status: "pending" | "prepared" | "deleted";
   before_artifact_sha256: string;
   findings: { code: string; message: string }[];
-}
+};
 
-export interface DeletionReceipt {
+export type DeletionReceipt = ArtifactOwnerIdentity & {
   artifact_action: "delete";
   artifact_state: "absent";
-  tdd_root: string;
   target_file: string;
   version: string;
   bundle_sha256: string;
   before_artifact_sha256: string;
   deleted_at: string;
-}
+};
 
 export type DeletionMemory = MemoryDelivery & {
   artifact_action: "delete";
@@ -3334,6 +3558,29 @@ export interface TddApi {
 }
 
 export interface DeliveryApi {
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction: "delete";
+    output: "file";
+  }): R<TddRootDelivery<DeletionPointer>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction: "delete";
+    output?: "memory";
+  }): R<TddRootDelivery<DeletionMemory>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction?: never;
+    output: "file";
+  }): R<TddRootDelivery<DeliveryPointer>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction?: never;
+    output?: "memory";
+  }): R<TddRootDelivery<MemoryDelivery>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+  }): R<TddRootDelivery<MemoryDelivery | DeliveryPointer | DeletionMemory | DeletionPointer>>;
   prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output: "file" }): R<DeletionPointer>;
   prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output?: "memory" }): R<DeletionMemory>;
   prepare(input: DeliveryPrepareInput & { artifactAction?: never; output: "file" }): R<DeliveryPointer>;
@@ -3381,10 +3628,22 @@ export interface SessionApi {
 }
 
 export interface GenerationApi {
+  registerReceipt(input: GenerationReceiptInput & {
+    generationToken: TddRootGenerationToken;
+    artifactAction: "delete";
+  }): R<DeletionReceipt & { tdd_root: string }>;
+  registerReceipt(input: GenerationReceiptInput & {
+    generationToken: TddRootGenerationToken;
+    artifactAction?: never;
+  }): R<GenerationReceipt & { tdd_root: string }>;
+  registerReceipt(input: GenerationReceiptInput & {
+    generationToken: TddRootGenerationToken;
+  }): R<(GenerationReceipt | DeletionReceipt) & { tdd_root: string }>;
   registerReceipt(input: GenerationReceiptInput & { artifactAction: "delete" }): R<DeletionReceipt>;
   registerReceipt(input: GenerationReceiptInput & { artifactAction?: never }): R<GenerationReceipt>;
   registerReceipt(input: GenerationReceiptInput): R<GenerationReceipt | DeletionReceipt>;
   verifyReceipts(input: VersionInput): R<GenerationVerification>;
+  status(input: GenerationStatusInput & { tddRootId: string }): R<TddRootGenerationStatus>;
   status(input: GenerationStatusInput): R<GenerationStatus>;
 }
 
@@ -3424,9 +3683,9 @@ export interface CoreApi {
 | EvolutionAnalyze / EvolutionApply | protocol 固定 spec-evolution/1；analyze 不传 contextToken/decisions/graph，apply 顶层 contextToken 必填。PRD 两次都传同一完整 userRequest，其他层禁止。includeChunkIds 默认[]，只扩展依据，analyze/apply保持同一集合。 |
 | Decision / EvolutionApplied | 输入 `Decision` 只提交实际 `add` 和 `modify`，每项有真实 ID 和非空 `reason`。`add` 给完整正文及 `placement`，`modify` 沿用原 ID、给更新后的完整正文，可选 `placement`。`before_hash` 可省略，提供时须等于本次 `required_decisions` 中对应的摘要。输出 `EvolutionApplied.decisions` 只返回实际正文增改的 `id` 和 `action`，纯图提交时为 `[]`。 |
 | Placement / NodeInput | file 为含层前缀及 .md 的规范规格文件；after_chunk=null 表示头部后首位，否则同文件保留/新增锚点。节点明确 layer/containing_chunk/role，不从名称猜；不能越当前文件写正文。 |
-| GraphChanges | nodes/artifacts/tests/interfaces/uses 各 set/remove 及 add/remove 均显式提供数组；空数组表示该类无变化。边精确增删，未列边保留，端点来自合法当前来源或同次新增，普通写入 `nodes.remove` 必须为空，既有节点及其合法归属继续有效；不预建不存在的下层对象。artifacts 只绑定当前 TDD 唯一 target_file，正文投影由 core 生成。 |
+| GraphChanges | nodes、artifacts、tests、interfaces、uses 各 `set`、`remove` 及边 `add`、`remove` 均给数组。空数组表示该类无差异。普通写入 `nodes.remove` 为空，旧节点保有合法归属。/2 的 `artifacts.set` 以 `owner_chunk` 为普通 TDD 根、FSD TEST 或 TDD TEST 各绑定唯一 `target_file`，兼容 `tdd_root` 仅用于普通根。路径由图投影，正文不声明绑定。 |
 | InterfaceBinding / DependencyUse | 明确公共 symbol 定义/实现与依赖的消费者/提供者边界；正文依赖不能代替图。只允许同父模块间 depends_on，跨子模块提升到共同父的边界。 |
-| TestBinding | test_chunk 为实际 TEST；test_tdd_roots 和 runs[].test_tdd_root 均为完整 TDD 根 ID，不能传文件路径。kind/subjects/child_tests/unit_targets/runs 显式给出；run ID 固定且全量保留各场景。实际覆盖、分层前置与 required_runs 由 core 校验。 |
+| TestBinding | `test_chunk` 使用真实 TEST ID。/2 中 `test_tdd_roots` 为 `[]`，每个 `runs` 只给 `id`、`scenario_chunk`。`subjects` 列真实被测对象，`child_tests` 列直接子模块 TEST，`unit_targets` 列文件单测前置。/1 保留测试 TDD 根 ID、每个 run 的 `test_tdd_root` 及原覆盖。两者均以图和当前阶段校验，不能用文件路径作 ID。 |
 | SourceItem | before 为目标上次已承接来源，current 为最新有效来源；content 按 projection 给完整文档/chunk/接口，hash 不混用。covered_chunks 列整文覆盖，roles/origins 合并保留不同用途与需求因果；共享来源去重，不枚举全部路径。 |
 | EvolutionContext.upstream_changes / LayerConfirmResult.confirmed_batches | 普通下层讨论按实际来源提供 `upstream_changes`，本文件无相关变化时为 `[]`。PRD、历史兼容及迁移或旧来源讨论可省略。已确认来源的 `batch_id` 取该来源在对应上层确认中最后生效的变更批次 ID，可与该次确认的 `confirmed_batches` 对照。递归分解另可提供父模块尚未冻结的变化，其 `batch_id` 取父文件对该来源最后受理的真实变更批次 ID。一次确认前多次提交同一块时，`before` 和 `after` 仍是首次变更前和最终生效后的正文，来源项的 `source_revision` 和 `revision` 分别标识前、后修订。 |
 | PendingScope / pending_origins | `pending` 保留待处理文件及现有定位字段。`targets` 可选，每个实际目标有独立的状态、提供方和确认来源。`pending_origins` 列未处置的完整旧文件来源。`originId` 取同版公开结果，`originResolution` 在选定原来源的 apply 中必填。 |
@@ -3441,14 +3700,14 @@ export interface CoreApi {
 
 | 类型/字段 | 完整语义 |
 | --- | --- |
-| MigrationRequest / Preflight | baselineFingerprint 原样取实时 policy.migration.baseline_fingerprint；eligible=true 且无活动版本才显式开迁移，旧读取不自动改 profile。候选版本合入前源基线仍 legacy-v019。 |
-| MigrationDispositions | chunks 每源明确 retain/replace/retire 和完整 target_ids；artifacts 每原 path/hash 明确 reuse/regenerate/retire 与目标；auxiliary_files 明确 keep/archive。hash 取完整来源，不代替正常 decisions/graph。仅当前迁移范围可处置，不批量回填候选图。 |
+| MigrationRequest / Preflight | `baselineFingerprint` 原样取实时预检。`eligible:true` 且无活动版才显式开迁移。转换旧 Node 图另核对 `direct_test_artifacts:1` 及 `source_graph_schema:"ait-specgraph/1"`、`target_graph_schema:"ait-specgraph/2"`。合入前正式基线保持源格式。 |
+| MigrationDispositions | `chunks` 的每个来源明确 `retain`、`replace` 或 `retire` 与 `target_ids`。`artifacts` 逐原路径和 SHA-256 作 `reuse`、`regenerate`、`retire` 决定，目标填 `target_owner_chunk`（/2）或 `target_tdd_root`（旧形状），复用和重生成给真实目标，退役给 `null`。`auxiliary_files` 明确 `keep` 或 `archive`。只在本次讨论范围处置原对象，同时提交正常 `decisions`、`graph`。 |
 | MigrationProgress | baseline_fingerprint 是不可变原来源；observation 是正常已记录业务进度。pending_* 真实保留未完成项，artifact_states 只列 required 文件及当前证据。未选、未处置且未绑定的 owner:null 候选不成为待办。 |
 | MigrationArtifactSource | 严格7字段：path/sha256/byte_length/mode/encoding/content/host_commit。原完整 raw 字节载体，不是 chunk，不加入 sources/required_decisions/图。host_commit 绑定原来源，不能拿当前 HEAD 代替；不含事务或任意内容点身份。 |
 | 字节还原 | encoding=utf8 仅在严格解码再编码与原字节相同；否则规范 base64。content 从 offset0 完整保留 BOM/CRLF/NUL/末尾状态，不截断；还原后同时核 byte_length 与64位小写 sha256。mode 是0..0o777低九位权限，不是 Git100644。 |
 | 文件选择 | includeArtifactPaths 省略/undefined/[] 无选择，字段输出省略；非空为密集0/1规范项目相对路径，仅活动迁移 TDD current、无 origin/continuation。analyze 提供唯一原 carrier，apply 复用同意图/token/path，在本 scope 同批绑定唯一 TDD 并给 reuse/regenerate 决定。 |
 | 复用与退役 | reuse 核原完整 raw 字节/mode/唯一属主及设计，独立 evidence，不产生 write Receipt，也不代替 TEST。regenerate 走交付/实际生成/回执。无旧 owner 文件不能 retire；旧 owner retire 交付完整旧设计并显式删除唯一目标后登记 DeletionReceipt。 |
-| RollbackScope | 只有 version/artifacts 两分支；artifacts 恢复选定 TDD 文件的版本起始状态；层 revert 保留正文重开。 |
+| RollbackScope | 仅 `version` 和 `artifacts` 两个分支。仅制品回退按所选属主恢复文件的版本起始状态，`tddRootIds`、`ownerChunkIds` 恰选一个列表。层 revert 保留正文重开。 |
 
 ## 完整 Node 流程：首轮与第二轮
 
@@ -3552,6 +3811,8 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   if(!policy.capabilities||[policy.capabilities.spec_evolution,policy.capabilities.structured_graph,policy.capabilities.layered_acceptance,policy.capabilities.scoped_revert,policy.capabilities.failure_details,policy.capabilities.interface_review,policy.capabilities.publication_details,policy.capabilities.legacy_migration,policy.capabilities.chunk_readiness].some(value=>value!==1))throw Error('当前安装不支持完整演进');
   const opened=unwrap(await core.version.create({version,...(migration===undefined?{}:{migration})}));
   const inherited=unwrap(await core.graph.export({version:opened.version}));
+  if(opened.graph_schema==='ait-specgraph/2'&&policy.capabilities.direct_test_artifacts!==1)
+    throw Error('当前构建未报告直接 TEST 能力');
   const roots=inherited.specs.filter(node=>node.type==='prd'&&!node.chunk_id.includes(':'));
   if(roots.length>1)throw Error('基线必须只有一个完整PRD根');
   const id=roots[0]?.chunk_id??'[PRD]-product';
@@ -3583,32 +3844,35 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   const reviewedTdds=await reviewCurrentPending(core,host,version,'tdd');
   const tddConfirmation=unwrap(await core.tdd.confirm());
   const generation=unwrap(await core.generation.status({version}));
-  const retiredRoots=new Set((generation.retirements??[]).map(item=>item.tdd_root));
+  const ownerId=(item:T.ArtifactOwnerIdentity):string=>item.owner_chunk_id??item.tdd_root;
+  const retiredOwners=new Set((generation.retirements??[]).map(ownerId));
   const beforeGeneration=unwrap(await core.version.inspect({version}));
   const migrationArtifacts=beforeGeneration.evolution?.migration?.artifact_states??[];
-  const currentRoots=new Set(generation.items.map(item=>item.tdd_root));
+  const currentOwners=new Set(generation.items.map(ownerId));
   const currentTargets=new Set(generation.items.map(item=>item.target_file));
-  if(currentRoots.size!==generation.items.length||currentTargets.size!==generation.items.length){
-    throw Error('TDD与现行制品的绑定须唯一');
+  if(currentOwners.size!==generation.items.length||currentTargets.size!==generation.items.length){
+    throw Error('属主与现行制品的绑定须唯一');
   }
   for(const id of new Set([...targets.map(task=>task.id),...reviewedTdds.map(item=>item.id)])){
-    if(!currentRoots.has(id)&&!retiredRoots.has(id))throw Error('缺少TDD制品状态');
+    if(!currentOwners.has(id)&&!retiredOwners.has(id))throw Error('缺少TDD制品状态');
   }
   for(const item of generation.items){
-    const id=item.tdd_root;
+    const id=ownerId(item);
     if(item.artifact_state==='unreadable')throw Error('制品不可读');
 
     const verifiedArtifact=item.artifact_state==='loaded'&&item.artifact_sha256!==null&&item.findings.length===0;
     const hasReceipt=verifiedArtifact&&item.receipt_present&&item.receipt_artifact_sha256===item.artifact_sha256;
     const hasReuse=verifiedArtifact&&!item.receipt_present&&item.receipt_artifact_sha256===null;
-    const migrationReady=migrationArtifacts.filter(entry=>entry.target_tdd_root===id).every(entry=>
+    const migrationReady=migrationArtifacts.filter(entry=>(entry.target_owner_chunk??entry.target_tdd_root)===id).every(entry=>
       entry.status==='verified'&&entry.evidence_id!==null&&entry.current_sha256===item.artifact_sha256&&
       (entry.action==='regenerate'&&hasReceipt||
        entry.action==='reuse'&&hasReuse&&entry.source_path===item.target_file&&entry.before_sha256===item.artifact_sha256));
     if((hasReceipt||hasReuse)&&migrationReady)continue;
 
-    const delivery=unwrap(await core.delivery.prepare({tddRootId:id,version}));
-    if(delivery.version!==version||delivery.tdd_root!==id||delivery.target_file!==item.target_file){
+    const delivery=item.tdd_root===undefined
+      ? unwrap(await core.delivery.prepare({ownerChunkId:item.owner_chunk_id,version}))
+      : unwrap(await core.delivery.prepare({tddRootId:item.tdd_root,version}));
+    if(delivery.version!==version||ownerId(delivery)!==id||delivery.target_file!==item.target_file){
       throw Error('交付未匹配当前版本的唯一制品');
     }
     if(delivery.target_state==='unreadable')throw Error('制品不可读');
@@ -3617,7 +3881,9 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   }
   for(const item of generation.retirements??[]){
     if(item.status==='deleted')continue;
-    const delivery=unwrap(await core.delivery.prepare({tddRootId:item.tdd_root,version,artifactAction:'delete'}));
+    const delivery=item.tdd_root===undefined
+      ? unwrap(await core.delivery.prepare({ownerChunkId:item.owner_chunk_id,version,artifactAction:'delete'}))
+      : unwrap(await core.delivery.prepare({tddRootId:item.tdd_root,version,artifactAction:'delete'}));
     await host.removeTarget(delivery);
     unwrap(await core.generation.registerReceipt({generationToken:delivery.generation_token,artifactAction:'delete'}));
   }
@@ -3647,7 +3913,7 @@ export async function twoRounds(host:Host){
 }
 ~~~
 
-`Host` 根据 `modules`、`tdds` 和公开待办逐文件处理影响。示例中的三次规格确认分别提供 `confirmed_batches`；每次 `host.propose(c)` 消费对应方法返回的完整讨论。普通 FSD 或 TDD 讨论使用 `c.evolution.upstream_changes` 中该文件的来源、前后修订和正文作设计判断。若同文件有被阻塞的目标，按 `core.fsd.create` 的受理示例先处理就绪提供方，刷新讨论后仅提交本次可受理的目标。以 `change` 表示数组中的一项，可用 `prdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 PRD 已确认来源，用 `fsdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 FSD 已确认来源。递归分解中的未冻结父模块变化随讨论一并交付。普通 TDD 细化叶 FSD，模块 TEST 可独立产生测试 TDD。选中的旧来源通过公开 `originId` 处置。最终确认失败后按 `core.version.confirm` 的结果表判断是同轮补验还是开启新轮，保留适用的本轮通过证据。
+`Host` 根据 `modules`、`tdds` 和公开待办逐文件处理影响。示例中的三次规格确认分别提供 `confirmed_batches`；每次 `host.propose(c)` 消费对应方法返回的完整讨论。普通 FSD 或 TDD 讨论使用 `c.evolution.upstream_changes` 中该文件的来源、前后修订和正文作设计判断。若同文件有被阻塞的目标，按 `core.fsd.create` 的受理示例先处理就绪提供方，刷新讨论后仅提交本次可受理的目标。以 `change` 表示数组中的一项，可用 `prdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 PRD 已确认来源，用 `fsdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 FSD 已确认来源。递归分解中的未冻结父模块变化随讨论一并交付。/2 的普通 TDD 由叶 FSD 的具体职责细化，FSD TEST 在本层直接绑定模块验收文件，TDD TEST 绑定自己的单测文件。/1 的测试 TDD 按原图和原来源消费。选中的旧来源通过公开 `originId` 处置。最终确认失败后按 `core.version.confirm` 的结果表判断是同轮补验还是开启新轮，保留适用的本轮通过证据。
 
 `reviewCurrentPending` 每提交一次就重新读取本层待办，优先处理就绪目标。父职责受理后新出现的子 FSD，或同一文件中剩余的就绪目标，由宿主根据新讨论的实际来源再次提案。子 FSD 的 `parentSplit` 从当前图的传入 `decomposes` 边取得，同一组 `parentSplit`、`childRootId` 和 `file` 用于 `fsd.decompose` 的分析与提交，提交沿用该次讨论令牌。普通根 FSD 和 TDD 分别用各自的 `create`。原有正文、关系或测试判据仍适用时，宿主可交付空差异以受理本次就绪目标。只剩阻塞目标、发现未处置的旧来源或提交未消除任何本次选中的目标及其来源待办时，流程停下等待审阅。
 

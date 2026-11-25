@@ -180,19 +180,38 @@ Protocol.AsyncResult<{ version: VersionState; continuationSource?: Specs.Snapsho
   return { ok: true, data: { version: state, ...(continuationSource === undefined ? {} : { continuationSource }) } };
 }
 
-async function stateEvidence(project: Protocol.ProjectContext, version: VersionState):
+async function stateEvidence(project: Protocol.ProjectContext, version: VersionState, observed?: Specs.Snapshot):
   Protocol.AsyncResult<{ generation: Generation.Records; acceptance: Acceptance.Records }> {
-  const historical = version.phase === "merged" || version.mergedAt !== null;
-  const generation = await Generation.readGenerationRecords({ project, version: { kind: "version", id: version.version },
-    mode: historical ? "historical" : "current" }); if (!generation.ok) return generation;
-  if (historical) {
-    const view = await Acceptance.readAcceptanceView({ project, version: version.version, mode: "historical" }); if (!view.ok) return view;
+  const ref: Protocol.VersionRef = { kind: "version", id: version.version };
+  if (version.phase === "merged" || version.mergedAt !== null) {
+    const generation = await Generation.readGenerationRecords({ project, version: ref, mode: "historical" });
+    if (!generation.ok) return generation;
+    const view = await Acceptance.readAcceptanceView({ project, version: version.version, mode: "historical" });
+    if (!view.ok) return view;
     const ledger = await import("../evidence/registry.js");
-    const records = await ledger.readRecords({ project, version: version.version, kind: "acceptance" }); if (!records.ok) return records;
+    const records = await ledger.readRecords({ project, version: version.version, kind: "acceptance" });
+    if (!records.ok) return records;
     return { ok: true, data: { generation: generation.data,
       acceptance: { evidence: view.data.evidence, check: view.data.check, ledger: records.data } } };
   }
-  const acceptance = await Acceptance.readAcceptanceRecords({ project, version: version.version }); if (!acceptance.ok) return acceptance;
+
+  let snapshot = observed;
+  if (snapshot === undefined) {
+    const selected = await readMutationSnapshot({ project, version: ref });
+    if (!selected.ok) return selected;
+    snapshot = selected.data.semantic;
+  }
+  if (snapshot.graphSchema === "ait-specgraph/2") {
+    // The evidence owners use this version's graph for both ordinary files and direct TEST owners.
+    const facts = await Acceptance.readCurrentAcceptanceFacts({ project, version: version.version, observed: { snapshot } });
+    if (!facts.ok) return facts;
+    return { ok: true, data: { generation: facts.data.generation, acceptance: facts.data.records } };
+  }
+
+  const generation = await Generation.readGenerationRecords({ project, version: ref, observed: { snapshot } });
+  if (!generation.ok) return generation;
+  const acceptance = await Acceptance.readAcceptanceRecords({ project, version: version.version });
+  if (!acceptance.ok) return acceptance;
   return { ok: true, data: { generation: generation.data, acceptance: acceptance.data } };
 }
 export function queryProjectState(input: SessionQueryInput): Protocol.AsyncResult<SessionFacts>;
@@ -212,7 +231,8 @@ export async function queryProjectState(input: StateQueryInput | SessionQueryInp
       return { ok: true, data: { project: inspection.data, version: null, layers: [], generation: null, acceptance: null } };
     }
     const source = await stateVersionSources(project, version.data); if (!source.ok) return source;
-    const records = await stateEvidence(project, source.data.version); if (!records.ok) return records;
+    const records = await stateEvidence(project, source.data.version, source.data.continuationSource);
+    if (!records.ok) return records;
     const layers: State["layers"] = (["prd", "fsd", "tdd"] as const).map((layer) => ({ layer,
       working: [], staged: [], committed: [] }));
     const seen = new Set<Protocol.ChunkId>();

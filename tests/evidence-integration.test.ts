@@ -13,7 +13,7 @@ import * as Registry from "../src/evidence/registry.js";
 import { buildInterfaceReviewContext, evaluateInterfaceReview, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 import * as Foundation from "../src/foundation/io.js";
 import type * as Protocol from "../src/protocol/types.js";
-import type { Specs } from "../src/doc-model/schemas.js";
+import { encodeIndexedGraph, type Specs } from "../src/doc-model/schemas.js";
 import { initializeProject } from "../src/init/init-manager.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import { readTestScope, resolveArtifact } from "../src/specgraph/model.js";
@@ -24,7 +24,7 @@ import { mergeVersion } from "../src/versioning/merge-engine.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 import { planDeliveryFromArtifact, prepareDelivery } from "../src/orchestration/context-delivery.js";
-import { inspectArtifact, readGenerationRecords } from "../src/orchestration/generation-receipts.js";
+import { inspectArtifact, readGenerationRecords, verifyGeneration } from "../src/orchestration/generation-receipts.js";
 
 const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = "v1.0";
@@ -152,15 +152,29 @@ function fsdChunk(chunk: string, title: string, api = ""): string {
 function tddChunk(chunk: string, target: string, title: string): string {
   return `<!-- @id:${chunk} -->\n## ${title}\n\`\`\`yaml\ntarget_file: ${target}\n\`\`\`\n实际验证文件内容、独立进程、失败退出与来源变化，不复制其他模块结果。\n`;
 }
-async function apply(fixture: Fixture, layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], changes: Specs.ChangeSet): Promise<void> {
+async function apply(fixture: Sandbox, layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"], changes: Specs.ChangeSet): Promise<void> {
   const discussion = data(await reviewLayer({ project: fixture.project, layer, request: REQUEST, scope }), `${layer} discuss`);
   data(await applyLayerDecision({ project: fixture.project, layer, request: REQUEST, contextToken: discussion.contextToken,
     changes }), `${layer} apply`);
 }
-async function initialize(sandbox: Sandbox): Promise<Specs.MutationSnapshot> {
+async function initialize(sandbox: Sandbox, historicalGraph = false): Promise<Specs.MutationSnapshot> {
   const initialized = data(await initializeProject({ cwd: sandbox.project.cwd, entrypoint: { nodePath: process.execPath,
     binPath: path.join(ORIGINAL_ROOT, "dist", "src", "bin.js") } }), "actual evidence fixture initialization owner");
   expect(initialized.projectModel).toBe("spec-evolution/1");
+  if (historicalGraph) {
+    // The compatibility fixture starts from the real profile and index, with an empty /1 graph.
+    const baseline = data(await readMutationSnapshot({ project: sandbox.project, version: { kind: "baseline" } }),
+      "read the fresh project before selecting the historical graph");
+    expect(baseline.semantic.graphSchema).toBe("ait-specgraph/2");
+    const graphEntry = baseline.storage.entries.find(({ key }) => key.role === "graph");
+    if (graphEntry?.state !== "loaded") throw new Error("The initialized baseline graph must exist");
+    const bytes = data(encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [],
+      interfaceExports: [], dependencyUses: [] }), "encode the canonical empty /1 graph");
+    const written = data(await Foundation.commitWriteSet({ writeSet: { scope: { root: sandbox.project.cwd }, changes: [{
+      path: graphEntry.path, before: { state: "loaded", sha256: graphEntry.sha256 }, action: "write", bytes,
+    }] } }), "write the historical graph in the isolated fixture");
+    expect(written.changed).toEqual([graphEntry.path]);
+  }
   fs.writeFileSync(path.join(sandbox.project.cwd, ".gitignore"), "project-docs/\n/run-events.jsonl\n/fail-root_dogfood\n");
   fs.mkdirSync(path.join(sandbox.project.cwd, ".empty-test-report"));
   for (const root of [sandbox.project.cwd, path.join(sandbox.project.cwd, "project-docs")]) {
@@ -279,6 +293,7 @@ async function recordReferencedImplementation(fixture: Fixture, artifactContent:
   const defaultResult = data(await prepareGeneration({ project, tdd: IMPL_FILE }), "confirmed default inline delivery");
   if (defaultResult.mode !== "prepare" || defaultResult.delivery.output !== "memory") throw new Error("Expected default inline text");
   const inline = defaultResult.delivery;
+  if (typeof inline.content !== "string") throw new Error("Expected default inline delivery as text");
   const inlineBytes = Buffer.from(inline.content, "utf8");
   expect(inline).toMatchObject({ bytes: inlineBytes.byteLength, sha256: digest(inlineBytes), record: {
     target, tdd: IMPL_FILE, sourceRevision: snapshot.revision, contextSha256: digest(inlineBytes),
@@ -359,11 +374,15 @@ async function recordReferencedImplementation(fixture: Fixture, artifactContent:
     });
     expect(generated.ledger.activeIds.includes(record.id)).toBe(active);
   }
-  expect(generated.receipts.map(({ deliveryId }) => deliveryId)).toEqual([reference.record.id]);
+  expect(generated.receipts).toEqual([expect.objectContaining({ deliveryId: reference.record.id,
+    tdd: IMPL_FILE, target: IMPL_ARTIFACT, version: snapshot.version })]);
+  expect(generated.receipts[0]!.ownerFile).toBeUndefined();
 }
 
 async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3, withReferenceReceipt = false): Promise<Fixture> {
-  const baseline = await initialize(sandbox); const modules = moduleDefinitions(depth); const fixture = { ...sandbox, baseline, modules };
+  const baseline = await initialize(sandbox, true);
+  expect(baseline.semantic.graphSchema).toBeUndefined();
+  const modules = moduleDefinitions(depth); const fixture = { ...sandbox, baseline, modules };
   expect(data(await openVersion({ project: fixture.project, version: VERSION }), "open actual version").phase).toBe("empty");
   const prdRoot = PRD_ROOT, requirement = `${prdRoot}:layered_runs`, prdFile = PRD_FILE;
   const prdGraph = graph(); prdGraph.nodes.set.push(node(prdRoot, prdFile, "prd", null, "root"), node(requirement, prdFile, "prd", prdRoot, "responsibility"));
@@ -452,18 +471,23 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3, withReferenceRece
 async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1, withReferenceReceipt = false): Promise<T> {
   return withSandbox(async (sandbox) => work(await makeFixture(sandbox, depth, withReferenceReceipt)));
 }
-function events(fixture: Fixture): Event[] {
+function events(fixture: Sandbox): Event[] {
   const file = path.join(fixture.project.cwd, "run-events.jsonl");
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Event) : [];
 }
 async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> = {}, version = VERSION) {
   const shown = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "read graph run identities");
   const snapshot = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }), "read exact planning snapshot");
+  expect(snapshot.semantic.graphSchema).toBeUndefined();
   const configuredRuns: Acceptance.TestRun[] = shown.scope.targets.flatMap((target) => target.requiredRuns.map((run) => {
-    const artifact = data(resolveArtifact({ snapshot: snapshot.semantic, tdd: run.testTdd }), `resolve the graph-bound artifact for ${run.id}`);
+    const testTdd = run.testTdd;
+    if (testTdd === undefined || testTdd.trim() === "" || !target.testTdds.includes(testTdd)) {
+      throw new Error(`Historical run ${run.id} has no bound test TDD in ${target.id}`);
+    }
+    const artifact = data(resolveArtifact({ snapshot: snapshot.semantic, tdd: testTdd }), `resolve the graph-bound artifact for ${run.id}`);
     const behavior = behaviors[run.id] ?? {};
     const after = run.id === "root_system_contract" ? ["root_dogfood"] : [];
-    return { id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario, after, command: {
+    return { id: run.id, target: target.id, testTdd, scenario: run.scenario, after, command: {
       executable: process.execPath, args: [path.join(fixture.project.cwd, artifact.target), run.id, JSON.stringify(behavior)],
       cwd: fixture.project.cwd, timeoutMs: behavior.timeoutMs ?? 10_000,
     } };
@@ -496,7 +520,7 @@ function assertActualSuccess(outcome: Acceptance.Outcome, plan: Acceptance.Plan)
     expect(Date.parse(evidence.finishedAt ?? "")).toBeGreaterThanOrEqual(Date.parse(evidence.startedAt!));
   }
 }
-function assertNewRuns(fixture: Fixture, before: Event[], plan: Acceptance.Plan,
+function assertNewRuns(fixture: Sandbox, before: Event[], plan: Acceptance.Plan,
   outcome: Acceptance.Outcome, previous: Acceptance.Evidence[]): void {
   assertActualSuccess(outcome, plan);
   const observed = events(fixture);
@@ -523,15 +547,15 @@ function tree(root: string): [string, string][] {
 }
 const KINDS = ["review", "generation", "acceptance"] as const;
 type AllLedgers = Record<typeof KINDS[number], Registry.LedgerSnapshot<Protocol.VersionId>>;
-async function ledgers(fixture: Fixture): Promise<AllLedgers> {
+async function ledgers(fixture: Sandbox): Promise<AllLedgers> {
   const result = {} as AllLedgers;
   for (const kind of KINDS) result[kind] = data(await Registry.readRecords({ project: fixture.project, version: VERSION, kind }), `actual ${kind} ledger`);
   return result;
 }
-function envelopePath(fixture: Fixture, kind: typeof KINDS[number], recordId: string): string {
+function envelopePath(fixture: Sandbox, kind: typeof KINDS[number], recordId: string): string {
   return path.join(fixture.project.metaRoot, "evidence", VERSION, kind, "records", `${digest(recordId)}.json`);
 }
-function protectedHistory(fixture: Fixture, records: AllLedgers): Map<string, string> {
+function protectedHistory(fixture: Sandbox, records: AllLedgers): Map<string, string> {
   const saved = new Map<string, string>();
   for (const kind of KINDS) for (const record of records[kind].records) {
     const absolute = envelopePath(fixture, kind, record.id);
@@ -542,7 +566,7 @@ function protectedHistory(fixture: Fixture, records: AllLedgers): Map<string, st
 function expectHistory(saved: Map<string, string>): void {
   for (const [file, expected] of saved) { expect(fs.existsSync(file), file).toBe(true); expect(digest(fs.readFileSync(file)), file).toBe(expected); }
 }
-async function review(fixture: Fixture, version = VERSION) {
+async function review(fixture: Sandbox, version = VERSION) {
   const snapshot = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }), "actual review source snapshot");
   const records = data(await readInterfaceReviewRecords({ project: fixture.project, version }), "actual review records");
   const context = data(buildInterfaceReviewContext({ snapshot: snapshot.semantic, existing: records.records }), "actual review source context");
@@ -696,7 +720,7 @@ describe("quality_evidence_integration_tests", () => {
     let owned = "";
     await withSandbox(async (sandbox) => {
       owned = sandbox.base; const baseline = await initialize(sandbox);
-      expect(baseline.semantic.profile).toBe("spec-evolution/1"); expect(baseline.semantic.chunks).toEqual([]);
+      expect(baseline.semantic).toMatchObject({ profile: "spec-evolution/1", graphSchema: "ait-specgraph/2", chunks: [] });
       const relative = path.relative(ORIGINAL_ROOT, sandbox.base);
       expect(os.homedir()).toBe(sandbox.home); expect(path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)).toBe(true);
       for (const directory of [sandbox.project.cwd, path.join(sandbox.project.cwd, "project-docs")]) {
@@ -729,6 +753,291 @@ describe("module_evidence_evidence_integration_tests | source equality is not bu
 });
 
 describe("module_evidence_evidence_integration_tests", () => {
+  it("binds the implementation, unit TEST and module TEST to separate real deliveries and run evidence", { timeout: 180_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const { project } = sandbox;
+      const version = { kind: "version", id: VERSION } as const;
+      expect((await initialize(sandbox)).semantic.graphSchema).toBe("ait-specgraph/2");
+      expect(data(await openVersion({ project, version: VERSION }), "open the direct TEST version").phase).toBe("empty");
+
+      const requirement = `${PRD_ROOT}:direct_evidence`;
+      const prd = graph();
+      prd.nodes.set = [node(PRD_ROOT, PRD_FILE, "prd", null, "root"), node(requirement, PRD_FILE, "prd", PRD_ROOT, "responsibility")];
+      await apply(sandbox, "prd", { kind: "prd", file: PRD_FILE }, { graph: prd, decisions: [
+        add(PRD_ROOT, PRD_FILE, `<!-- @id:${PRD_ROOT} -->\n## 受管证据\n验证实际文件及其独立测试依据。\n`, null),
+        add(requirement, PRD_FILE, `<!-- @id:${requirement} -->\n## 运算与独立测试\n**用户故事:** 作为维护者，我希望分别验证求和与模块组合行为。\n#### 验收标准\n1. WHEN 输入合法数值 THEN 系统 SHALL 返回正确的求和值。\n`, PRD_ROOT),
+      ] });
+      expect(data(await confirmLayer({ project, layer: "prd" }), "confirm direct PRD").phase).toBe("prd-confirm");
+
+      const parent = "[FSD]-evidence_fixture";
+      const parentFile = `fsd/${parent}.md`;
+      const parentResponsibility = `${parent}:operations`;
+      const parentTest = `${parent}:TEST`;
+      const parentTarget = "tests/direct-parent.test.cjs";
+      const parentRun = "direct_parent";
+      const parentScope = { kind: "fsd", file: parentFile, parent: PRD_ROOT } as const;
+      const module = "[FSD]-evidence_fixture-operations";
+      const moduleFile = `fsd/${module}.md`;
+      const responsibility = `${module}:engine`;
+      const moduleTest = `${module}:TEST`;
+      const moduleTarget = "tests/direct-module.test.cjs";
+      const unitTarget = "tests/direct-engine.test.cjs";
+      const moduleRun = "direct_module";
+      const unitRun = "direct_unit";
+      const contract = "export function layer0(input: string): Promise<string>;";
+      const moduleCriterion = "通过公开入口核对组合运算及关闭状态拒绝。";
+      const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [responsibility],
+        testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: moduleRun, scenario: null }] };
+      const fsdScope = { kind: "decompose", file: moduleFile, parent: parentResponsibility, childRoot: module } as const;
+      const top = graph();
+      top.nodes.set = [node(parent, parentFile, "fsd", null, "root"), node(parentResponsibility, parentFile, "fsd", parent, "responsibility"),
+        node(parentTest, parentFile, "fsd", parent, "test")];
+      top.add = [{ src: PRD_ROOT, dst: parent, rel: "derives" }];
+      top.artifactBindings.set = [{ owner: parentTest, target: parentTarget }];
+      const parentCoverage: Specs.TestCoverage = { test: parentTest, kind: "module", subjects: [parentResponsibility], testTdds: [], childTests: [],
+        unitTargets: [], requiredRuns: [{ id: parentRun, scenario: null }] };
+      top.testCoverage.set = [parentCoverage];
+      await apply(sandbox, "fsd", parentScope, { graph: top, decisions: [
+        add(parent, parentFile, fsdChunk(parent, "产品组合验收边界"), null),
+        add(parentResponsibility, parentFile, fsdChunk(parentResponsibility, "运算子模块"), parent),
+        add(parentTest, parentFile, fsdChunk(parentTest, "TEST 端到端组合验收"), parentResponsibility),
+      ] });
+      const fsd = graph();
+      fsd.nodes.set = [node(module, moduleFile, "fsd", null, "root"), node(responsibility, moduleFile, "fsd", module, "responsibility"),
+        node(moduleTest, moduleFile, "fsd", module, "test")];
+      fsd.add = [{ src: parentResponsibility, dst: module, rel: "decomposes" }];
+      fsd.artifactBindings.set = [{ owner: moduleTest, target: moduleTarget }];
+      fsd.testCoverage.set = [moduleCoverage, { ...parentCoverage, childTests: [moduleTest] }];
+      await apply(sandbox, "fsd", fsdScope, { graph: fsd, decisions: [
+        add(module, moduleFile, fsdChunk(module, "运算模块真实边界"), null),
+        add(responsibility, moduleFile, fsdChunk(responsibility, "提供运算状态接口", contract), module),
+        add(moduleTest, moduleFile, fsdChunk(moduleTest, "TEST 模块验收").replace("### 对外接口", `${moduleCriterion}\n### 对外接口`), responsibility),
+      ] });
+
+      const pendingReview = await review(sandbox);
+      expect(pendingReview.context.targets.map(({ target_chunk }) => target_chunk)).toEqual([responsibility]);
+      expect(data(await confirmLayer({ project, layer: "fsd", review: reviewSubmission(pendingReview.context) }),
+        "confirm the module's real reviewed interface").phase).toBe("fsd-confirm");
+
+      const tddScope = { kind: "tdd", file: IMPL_FILE, parent: responsibility } as const;
+      const tdd = graph();
+      tdd.nodes.set = [node(IMPL_ROOT, IMPL_FILE, "tdd", null, "root"), node(IMPL_TEST, IMPL_FILE, "tdd", IMPL_ROOT, "test")];
+      tdd.add = [{ src: responsibility, dst: IMPL_ROOT, rel: "details" }];
+      tdd.artifactBindings.set = [{ owner: IMPL_ROOT, target: IMPL_ARTIFACT }, { owner: IMPL_TEST, target: unitTarget }];
+      tdd.testCoverage.set = [
+        { test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
+          requiredRuns: [{ id: unitRun, scenario: null }] },
+        { ...moduleCoverage, unitTargets: [IMPL_TEST] },
+      ];
+      await apply(sandbox, "tdd", tddScope, { graph: tdd, decisions: [
+        add(IMPL_ROOT, IMPL_FILE, `<!-- @id:${IMPL_ROOT} -->\n## 运算普通文件的完整设计\n验证两个数值后求和，非法输入抛出 TypeError。\n通过独立入口读取状态，关闭时拒绝。\n`, null),
+        add(IMPL_TEST, IMPL_FILE, `<!-- @id:${IMPL_TEST} -->\n## TEST 运算文件单元判据\n### 验收判据\n1. 输入 2 与 3 时，断言 sum 返回 5。\n2. 将第一个参数替换为字符串 "2" 时，断言 sum 抛出 TypeError。\n`, IMPL_ROOT),
+      ] });
+      data(await reopenLayer({ project, layer: "fsd" }), "review the completed module unit coverage");
+      await apply(sandbox, "fsd", parentScope, { graph: graph(), decisions: [] });
+      await apply(sandbox, "fsd", fsdScope, { graph: graph(), decisions: [] });
+      const refreshedReview = await review(sandbox);
+      expect(data(await confirmLayer({ project, layer: "fsd", review: reviewSubmission(refreshedReview.context) }),
+        "reconfirm the actual module coverage").phase).toBe("fsd-confirm");
+      await apply(sandbox, "tdd", tddScope, { graph: graph(), decisions: [] });
+      expect(data(await confirmLayer({ project, layer: "tdd" }), "confirm direct TEST design").phase).toBe("tdd-confirm");
+      expect((await review(sandbox)).evaluated.status.state).toBe("valid");
+
+      const snapshot = data(await readMutationSnapshot({ project, version }), "read the confirmed direct TEST graph").semantic;
+      const scopes = [parentTest, moduleTest, IMPL_TEST].map((target) => data(readTestScope({ snapshot, target }), `read TEST coverage for ${target}`));
+      expect(scopes.flatMap(({ pending }) => pending)).toEqual([]);
+      const targets = scopes.flatMap((scope) => scope.targets);
+      expect(targets).toHaveLength(3);
+      expect(targets).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: parentTest, ownerFile: parentFile, targetFile: parentTarget, kind: "module",
+          subjectChunks: [parentResponsibility], childTests: [moduleTest], unitTargets: [], requiredRuns: [{ id: parentRun, scenario: null }] }),
+        expect.objectContaining({ id: moduleTest, ownerFile: moduleFile, targetFile: moduleTarget, kind: "module",
+          subjectChunks: [responsibility], testTdds: [], unitTargets: [IMPL_TEST], requiredRuns: [{ id: moduleRun, scenario: null }] }),
+        expect.objectContaining({ id: IMPL_TEST, ownerFile: IMPL_FILE, targetFile: unitTarget, kind: "unit",
+          subjectChunks: [IMPL_ROOT], testTdds: [], requiredRuns: [{ id: unitRun, scenario: null }] }),
+      ]));
+      expect(snapshot.artifacts).toHaveLength(4);
+      for (const [owner, target] of [[IMPL_ROOT, IMPL_ARTIFACT], [IMPL_TEST, unitTarget], [moduleTest, moduleTarget], [parentTest, parentTarget]] as const) {
+        const chunk = snapshot.chunks.find(({ id }) => id === owner);
+        expect(chunk?.content).toMatch(new RegExp(`^target_file: ["']?${target.replaceAll(".", "\\.")}["']?$`, "m"));
+      }
+
+      const implementationBytes = `${IMPLEMENTATION}// 被测字节 雪 🧪  \r\n`;
+      const program = (name: string, assertions: string) => [
+        "const assert = require('node:assert/strict');",
+        "const { test } = require('node:test');",
+        "const { appendFileSync } = require('node:fs');",
+        "const { randomUUID } = require('node:crypto');",
+        "const { sum, layer0 } = require('../src/engine.cjs');",
+        `test(${JSON.stringify(name)}, async () => {`,
+        assertions,
+        `  appendFileSync('run-events.jsonl', JSON.stringify({ runId: ${JSON.stringify(name)}, pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: null }) + '\\n');`,
+        "});\n",
+      ].join("\n");
+      const owners = [
+        { owner: IMPL_ROOT, ownerFile: IMPL_FILE, ownerKind: "tdd-root", target: IMPL_ARTIFACT, bytes: implementationBytes },
+        { owner: moduleTest, ownerFile: moduleFile, ownerKind: "fsd-test", target: moduleTarget,
+          bytes: program(moduleRun, "  assert.equal(sum(sum(2, 3), -2), 3);\n  assert.equal(await layer0('input'), 'ok');\n  await assert.rejects(layer0('state-boundary'), { code: 'PHASE_NOT_OPEN' });") },
+        { owner: IMPL_TEST, ownerFile: IMPL_FILE, ownerKind: "tdd-test", target: unitTarget,
+          bytes: program(unitRun, "  assert.equal(sum(2, 3), 5);\n  assert.throws(() => sum('2', 3), TypeError);") },
+        { owner: parentTest, ownerFile: parentFile, ownerKind: "fsd-test", target: parentTarget,
+          bytes: program(parentRun, "  const status = await layer0('parent');\n  assert.deepEqual([status, sum(sum(8, -3), 0)], ['ok', 5]);") },
+      ] as const;
+      const tddText = snapshot.documents.find(({ file }) => file === IMPL_FILE)!.content;
+      const deliveryIds = new Set<string>();
+      const receiptIds = new Map<string, string>();
+      for (const { owner, ownerFile, ownerKind, target, bytes } of owners) {
+        const identity = { owner, ownerFile, target };
+        expect(data(resolveArtifact({ snapshot, owner }), `resolve ${owner}`)).toMatchObject({ ...identity, ownerKind });
+        const inline = data(await prepareGeneration({ project, version: VERSION, owner }), `deliver ${owner}`);
+        if (inline.mode !== "prepare" || inline.delivery.output !== "memory" || typeof inline.delivery.content !== "string") {
+          throw new Error(`Expected inline memory text for ${owner}`);
+        }
+        expect(inline.delivery.record).toMatchObject({ ...identity, version });
+        expect(inline.delivery).toMatchObject({ bytes: Buffer.byteLength(inline.delivery.content), sha256: digest(inline.delivery.content) });
+        expect(inline.delivery.content).toContain(`"target_file": "${target}"`);
+        expect(inline.delivery.content).toContain('"state": "absent"');
+        if (owner !== IMPL_TEST) expect(inline.delivery.content).not.toContain("## Current tested artifact");
+
+        let delivery: Pick<typeof inline.delivery, "record" | "token"> = inline.delivery;
+        if (owner === IMPL_ROOT) {
+          expect(inline.delivery.content).toContain(tddText);
+        } else if (owner === moduleTest) {
+          expect(inline.delivery.content).toContain(moduleCriterion);
+          expect(inline.delivery.content).toContain(contract);
+        } else if (owner === IMPL_TEST) {
+          expect(inline.delivery.content).toContain(tddText);
+          expect(inline.delivery.content).toContain(`"tested_file": "${IMPL_ARTIFACT}"`);
+          expect(inline.delivery.content).toContain(`"sha256": "${digest(implementationBytes)}"`);
+          expect(inline.delivery.content).toContain(implementationBytes);
+          const refs = data(await prepareGeneration({ project, version: VERSION, owner, contentMode: "references" }), "deliver unit TEST by reference");
+          if (refs.mode !== "prepare" || refs.delivery.output !== "memory" || typeof refs.delivery.content === "string") {
+            throw new Error("Expected structured reference memory delivery for the unit TEST");
+          }
+          const material = refs.delivery.content;
+          expect(material.mode).toBe("generation-content-references");
+          const carrier = Buffer.from(JSON.stringify({ mode: material.mode, texts: material.texts, content_refs: material.content_refs }), "utf8");
+          expect(material.texts.filter((text) => text === implementationBytes)).toHaveLength(1);
+          const expanded = Buffer.concat(material.content_refs.map(({ text_index, start_byte, end_byte }) =>
+            Buffer.from(material.texts[text_index]!).subarray(start_byte, end_byte)));
+          expect(expanded).toEqual(Buffer.from(inline.delivery.content));
+          expect(refs.delivery.record).toMatchObject({ ...identity, version, contextSha256: digest(carrier) });
+          expect(refs.delivery).toMatchObject({ bytes: carrier.byteLength, sha256: digest(carrier) });
+          expect(refs.delivery.sha256).not.toBe(inline.delivery.sha256);
+          failure(await completeGeneration({ project, generationToken: inline.delivery.token, changedFiles: [target] }), "STALE_INPUT");
+          failure(await completeGeneration({ project, generationToken: refs.delivery.token, changedFiles: [IMPL_ARTIFACT] }), "GENERATION_INVALID");
+          delivery = refs.delivery;
+        }
+        const output = path.join(project.cwd, target);
+        fs.mkdirSync(path.dirname(output), { recursive: true });
+        fs.writeFileSync(output, bytes);
+        const completed = data(await completeGeneration({ project, generationToken: delivery.token, changedFiles: [target] }), `receipt for ${owner}`);
+        expect(completed).toMatchObject({ mode: "result", receipt: { ...identity, version, deliveryId: delivery.record.id,
+          artifactAction: "write", artifactSha256: digest(bytes), active: true } });
+        if (completed.mode !== "result") throw new Error(`Missing receipt for ${owner}`);
+        deliveryIds.add(delivery.record.id);
+        receiptIds.set(owner, completed.receipt.id);
+      }
+      expect(deliveryIds.size).toBe(owners.length);
+      expect(new Set(receiptIds.values()).size).toBe(owners.length);
+      const generation = data(await readGenerationRecords({ project, version }), "verify the current records for all three owners");
+      expect(generation.check).toMatchObject({ passed: true, issues: [] });
+      expect(generation.receipts).toHaveLength(owners.length);
+      const receipt = generation.ledger.records.find(({ id }) => id === receiptIds.get(IMPL_TEST))!;
+      expect(receipt.manifest.sources).toContainEqual({ kind: "artifact", id: IMPL_ARTIFACT, view: "current", projection: "raw",
+        version, state: "loaded", sha256: digest(implementationBytes) });
+      const changedFiles = [...new Set(owners.map(({ target }) => target))].sort();
+      expect(changedFiles).toHaveLength(owners.length);
+      const verified = data(await verifyGeneration({ project, version, snapshot, changedFiles }),
+        "verify the separately generated product and TEST files");
+      expect(verified).toMatchObject({ passed: true, issues: [] });
+
+      const configuredRuns: Acceptance.TestRun[] = [
+        { id: unitRun, target: IMPL_TEST, targetFile: unitTarget, scenario: null, after: [], command: {
+          executable: process.execPath, args: ["--test", "--test-reporter=tap", path.join(project.cwd, unitTarget)], cwd: project.cwd, timeoutMs: 10_000 } },
+        { id: moduleRun, target: moduleTest, targetFile: moduleTarget, scenario: null, after: [], command: {
+          executable: process.execPath, args: ["--test", "--test-reporter=tap", path.join(project.cwd, moduleTarget)], cwd: project.cwd, timeoutMs: 10_000 } },
+        { id: parentRun, target: parentTest, targetFile: parentTarget, scenario: null, after: [], command: {
+          executable: process.execPath, args: ["--test", "--test-reporter=tap", path.join(project.cwd, parentTarget)], cwd: project.cwd, timeoutMs: 10_000 } },
+      ];
+      const sources = data(await Acceptance.readAcceptanceSources({ project, version: VERSION, configuredRuns }), "read the actual code and TEST bytes");
+      expect(sources.artifacts).toEqual(owners.map(({ target, bytes }) => ({ path: target, sha256: digest(bytes) }))
+        .sort((left, right) => left.path.localeCompare(right.path)));
+      const planInput = { version: VERSION, snapshot, generation, configuredRuns, sources, existing: [], affected: [] };
+      failure(Acceptance.planAcceptance({ ...planInput, configuredRuns: [{ ...configuredRuns[0]!, target: IMPL_ROOT }, ...configuredRuns.slice(1)] }), "ACCEPTANCE_PLAN_INVALID");
+      const plan = data(Acceptance.planAcceptance(planInput), "plan only the real unit and module TEST owners");
+      expect(plan.runs).toEqual(configuredRuns.map((run) => ({ ...run, command: {
+        ...run.command, executable: path.normalize(process.execPath), cwd: path.resolve(project.cwd), env: {},
+      } })));
+      expect(plan.after).toEqual([
+        { run: unitRun, prerequisites: [] }, { run: moduleRun, prerequisites: [unitRun] }, { run: parentRun, prerequisites: [moduleRun] },
+      ]);
+      const saved = data(await Acceptance.configureAcceptance({ project, command: "direct TEST acceptance", plan }), "save the direct TEST plan");
+      expect(saved.check).toMatchObject({ passed: true, issues: [] });
+      if (saved.plan === null) throw new Error("Missing direct TEST acceptance plan");
+      expect(events(sandbox)).toEqual([]);
+      const final = data(await confirmVersion({ project, version: VERSION, accepted: true }), "confirm by executing the independent direct TEST files");
+      expect(final).toMatchObject({ version: VERSION, confirmed: true });
+      assertNewRuns(sandbox, [], saved.plan, final.acceptance, []);
+      expect(events(sandbox).map(({ runId }) => runId)).toEqual([unitRun, moduleRun, parentRun]);
+      const accepted = data(await Acceptance.readAcceptanceRecords({ project, version: VERSION }), "read separately saved direct TEST results");
+      expect(accepted.check).toMatchObject({ passed: true, issues: [] });
+      expect(accepted.evidence).toHaveLength(3);
+      const unitEvidence = final.acceptance.evidence.find(({ runId }) => runId === unitRun)!;
+      const moduleEvidence = final.acceptance.evidence.find(({ runId }) => runId === moduleRun)!;
+      const parentEvidence = final.acceptance.evidence.find(({ runId }) => runId === parentRun)!;
+      for (const evidence of final.acceptance.evidence) {
+        expect(physicalExecution(accepted.ledger, evidence, saved.plan).round.purpose).toBe("version.confirm");
+        expect(accepted.evidence).toContainEqual(evidence);
+      }
+      const wrongOwnerEvidence = final.acceptance.evidence.map((evidence) =>
+        evidence.id === unitEvidence.id ? { ...evidence, target: IMPL_ROOT } : evidence);
+      failure(Acceptance.verifyAcceptance({ plan: saved.plan, evidence: wrongOwnerEvidence,
+        currentFingerprint: saved.plan.fingerprint }), "SOURCE_INVALID");
+      for (const [evidence, expectedOwners] of [[unitEvidence, [IMPL_ROOT, IMPL_TEST]],
+        [moduleEvidence, [IMPL_ROOT, IMPL_TEST, moduleTest]], [parentEvidence, owners.map(({ owner }) => owner)]] as const) {
+        const record = accepted.ledger.records.find(({ id }) => id === evidence.id)!;
+        const artifactSources = record.manifest.sources.filter(({ kind }) => kind === "artifact");
+        expect(artifactSources).toHaveLength(expectedOwners.length);
+        for (const owner of expectedOwners) {
+          const { target, bytes } = owners.find((entry) => entry.owner === owner)!;
+          expect(artifactSources).toContainEqual({ kind: "artifact", id: target, view: "current", projection: "raw",
+            version, state: "loaded", sha256: digest(bytes) });
+        }
+      }
+      const originalHistory = protectedHistory(sandbox, await ledgers(sandbox));
+      const executions = events(sandbox);
+
+      fs.appendFileSync(path.join(project.cwd, parentTarget), "// explicit parent TEST byte drift\n");
+      const current = data(await Acceptance.readCurrentAcceptanceFacts({ project, version: VERSION }), "observe exactly the changed parent TEST artifact");
+      expect(current.records.evidence).toContainEqual(unitEvidence);
+      expect(current.records.evidence).toContainEqual(moduleEvidence);
+      expect(current.records.evidence).toContainEqual(expect.objectContaining({ id: parentEvidence.id, status: "stale" }));
+      expect(current.records.check.passed).toBe(false);
+      const currentPlan = current.currentPlan;
+      if (currentPlan === null) throw new Error("Expected the current source-bound direct TEST plan");
+      expect(currentPlan.reusableEvidenceIds).toEqual([unitEvidence.id, moduleEvidence.id]);
+      expect(currentPlan.runFingerprints).toEqual([
+        { runId: unitRun, fingerprint: unitEvidence.sourceFingerprint },
+        { runId: moduleRun, fingerprint: moduleEvidence.sourceFingerprint },
+        { runId: parentRun, fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      ]);
+      expect(currentPlan.runFingerprints[2]!.fingerprint).not.toBe(parentEvidence.sourceFingerprint);
+      expect((await review(sandbox)).evaluated.status.state).toBe("valid");
+      for (const { owner, ownerFile, target, bytes } of owners) {
+        const selected = data(await readGenerationRecords({ project, version, owner }), `current generation result for ${owner}`);
+        expect(selected.check.passed).toBe(owner !== parentTest);
+        if (owner === parentTest) expect(selected.check.issues).toContainEqual(expect.objectContaining({
+          code: "GENERATION_ARTIFACT_CHANGED", file: parentTarget,
+        }));
+        const history = data(await readGenerationRecords({ project, version, owner, mode: "historical" }), `original receipt for ${owner}`);
+        expect(history.receipts).toEqual([expect.objectContaining({ id: receiptIds.get(owner), owner, ownerFile,
+          version, target, artifactSha256: digest(bytes) })]);
+      }
+      expectHistory(originalHistory);
+      expect(events(sandbox)).toEqual(executions);
+    });
+  });
   it("keeps genuine artifact and review reuse separate from two independent full confirmations", { timeout: 180_000 }, async () => {
     await withFixture(async (fixture) => {
       const approved = await review(fixture); expect(approved.evaluated.status.state).toBe("valid");

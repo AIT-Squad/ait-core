@@ -7,7 +7,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import type * as Protocol from "../src/protocol/types.js";
-import type { Specs } from "../src/doc-model/schemas.js";
+import { hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
+import type { Write } from "../src/foundation/types.js";
+import { decodeRecord, dumpModel } from "../src/foundation/yaml.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import { NewModelManager, applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
@@ -18,10 +20,11 @@ import * as Generation from "../src/orchestration/generation-receipts.js";
 import { prepareDelivery } from "../src/orchestration/context-delivery.js";
 import { prepareGeneration, completeGeneration } from "../src/versioning/generation.js";
 import { VersionManager, openVersion, readMigrationPreflight, readVersionSnapshot, readLayerWorkingState, readLayerSource,
-  confirmVersion, readFinalConfirmation } from "../src/versioning/version-manager.js";
+  confirmVersion, readFinalConfirmation, versionMetadataLayout } from "../src/versioning/version-manager.js";
 import { versionMerge, mergeVersion } from "../src/versioning/merge-engine.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
+import { resolveArtifact } from "../src/specgraph/model.js";
 import { executeOperation } from "../src/api/operations.js";
 import type { VersionConfirmResult } from "../src/api/types.js";
 
@@ -247,7 +250,7 @@ function reviewSubmission(context: ReturnType<typeof buildInterfaceReviewContext
 async function snapshot(project: Protocol.ProjectContext, version = VERSION): Promise<Specs.MutationSnapshot> {
   return data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "current snapshot");
 }
-async function apply(project: Protocol.ProjectContext, layer: Protocol.Layer, file: string, changes: Specs.ChangeSet,
+async function layerProposal(project: Protocol.ProjectContext, layer: Protocol.Layer, file: string, changes: Specs.ChangeSet,
   includeArtifactPaths?: string[], includeChunks?: string[]) {
   const scope: Parameters<typeof reviewLayer>[0]["scope"] = layer === "prd" ? { kind: "prd", file } :
     { kind: layer, file, parent: layer === "fsd" ? PRD : file === TEST.file || file === SIBLING.file ? MODULE_TEST : RESPONSIBILITY };
@@ -271,8 +274,13 @@ async function apply(project: Protocol.ProjectContext, layer: Protocol.Layer, fi
     expect(supplied.source.version).toEqual(original.source.version);
     expect(supplied.content).toBe(supplied.projection === "document" ? document.content : original.content);
   }
-  const input = { project, layer, request: REQUEST, changes, contextToken: discussion.contextToken, ...selection };
-  data(await applyLayerDecision(input), layer + " decision"); return input;
+  return { project, layer, request: REQUEST, changes, contextToken: discussion.contextToken, ...selection };
+}
+async function apply(project: Protocol.ProjectContext, layer: Protocol.Layer, file: string, changes: Specs.ChangeSet,
+  includeArtifactPaths?: string[], includeChunks?: string[]) {
+  const input = await layerProposal(project, layer, file, changes, includeArtifactPaths, includeChunks);
+  data(await applyLayerDecision(input), layer + " decision");
+  return input;
 }
 function noSpecEdits(): Specs.ChangeSet {
   return { graph: emptyGraph(), decisions: [] };
@@ -295,7 +303,7 @@ function sourceDisposition(current: Specs.Snapshot, layer: Protocol.Layer, chang
   return { ...changes, migration: { protocol: "spec-migration/1", chunks, artifacts: [], auxiliary_files: [] } };
 }
 interface Fixture { root: ProjectRoot; project: Protocol.ProjectContext; originals: Map<string, Buffer>; legacyBytes: Map<string, Buffer> }
-async function legacyFixture(withSibling = false): Promise<Fixture> {
+function fixtureRepositories(): { root: ProjectRoot; project: Protocol.ProjectContext } {
   const base = temporary(), docs = path.join(base, "project-docs"), root: ProjectRoot = {
     cwd: base, root: docs, docs: path.join(docs, "docs"), meta: path.join(docs, ".meta") };
   for (const directory of [root.docs, path.join(root.docs, "prd"), path.join(root.docs, "fsd"), path.join(root.docs, "tdd"),
@@ -304,6 +312,10 @@ async function legacyFixture(withSibling = false): Promise<Fixture> {
   fs.writeFileSync(path.join(docs, ".gitignore"), ".meta/snapshots/\n.ait/\nconfig.local.yaml\n.meta/acceptance/**/plan.local.json\n");
   initRepository(base); commit(base, "initial host"); initRepository(docs); commit(docs, "initial documentation");
   writeRepositories(base, { hostUrl: base, docsUrl: docs, hostBranch: "main", docsBranch: "main" }); commit(docs, "repository identities");
+  return { root, project: { cwd: base, docsRoot: root.docs, metaRoot: root.meta } };
+}
+async function legacyFixture(withSibling = false): Promise<Fixture> {
+  const { root, project } = fixtureRepositories(), base = project.cwd, docs = root.root;
   const vm = new VersionManager(root), model = new NewModelManager(root); vm.versionCreate(LEGACY);
   const create = async (layer: Protocol.Layer, id: string, content: string, parent?: string): Promise<void> => {
     const context = await model.createDocument(layer, id, parent === undefined ? {} : { parent });
@@ -336,7 +348,6 @@ async function legacyFixture(withSibling = false): Promise<Fixture> {
   commit(base, "tracked original unowned implementation and TEST");
   const originals = new Map([OWNED.target, UNOWNED.target, TEST.target, RETIRED.target, ...(withSibling ? [SIBLING.target] : [])]
     .map(target => [target, fs.readFileSync(path.join(base, target))]));
-  const project = { cwd: base, docsRoot: root.docs, metaRoot: root.meta };
   const legacyBytes = new Map([...bytesUnder(path.join(docs, "versions", LEGACY))].map(([file, bytes]) => [path.join(docs, "versions", LEGACY, file), bytes]));
   for (const file of [path.join(root.meta, "versions", LEGACY + ".yaml"), path.join(root.meta, "specgraph-" + LEGACY + ".yaml"), path.join(root.meta, "chunks-index-" + LEGACY + ".yaml")]) {
     if (fs.existsSync(file)) legacyBytes.set(file, fs.readFileSync(file));
@@ -365,10 +376,67 @@ async function retainTdds(project: Protocol.ProjectContext, version = VERSION, w
     await apply(project, "tdd", artifact.file, noSpecEdits(), unowned === undefined ? undefined : [artifact.target], includeChunks);
   }
 }
+async function openHistoricalMigration(project: Protocol.ProjectContext): Promise<void> {
+  const preflight = data(await readMigrationPreflight({ project }), "real legacy preflight");
+  expect(preflight).toMatchObject({ sourceProfile: "legacy-v019", targetGraphSchema: "ait-specgraph/2" });
+  data(await openVersion({ project, version: VERSION, migration: { protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint } }), "migration open");
+  const current = await snapshot(project), capture = data(await readLayerWorkingState({ project, version: VERSION }), "empty migration opening")!;
+  const { graphSchema, migration, revision: _semanticRevision, ...emptyBody } = current.semantic;
+  expect(graphSchema).toBe("ait-specgraph/2");
+  expect(current.history).toBeNull();
+  expect(capture.state).toMatchObject({ originalRequest: null, historyLength: 0, historyHead: null, acceptedFiles: [] });
+  const { sourceProfile: _sourceProfile, targetGraphSchema: _targetFormat, artifactStates, ...original } = migration!;
+
+  // Re-encode just the empty historical opening in /1 with the production
+  // codecs. Real source documents, graph, artifact hashes and catalog remain
+  // from preflight. Every subsequent decision, confirmation and receipt is live.
+  const legacy = { ...emptyBody, migration: { ...original, artifactStates: artifactStates.map(
+    ({ targetOwnerChunk: _targetOwner, ...state }) => ({ ...state, targetTddRoot: null }),
+  ) } };
+  const historical: Specs.Snapshot = { ...legacy, revision: data(hashSnapshot(legacy), "historical opening semantics") };
+  const workingRoles = new Set<Specs.StorageRole>(["graph", "index", "history", "migration", "retiring"]);
+  const { fingerprint: _fingerprint, ...observedStorage } = current.storage;
+  const emptyStorage = { ...observedStorage, entries: observedStorage.entries.map((entry): Specs.StorageEntry =>
+    workingRoles.has(entry.key.role) && entry.key.version?.kind === "version"
+      ? { path: entry.path, key: entry.key, state: "absent" } : entry) };
+  const storage = { ...emptyStorage, fingerprint: data(hashStorage(emptyStorage), "historical prestate storage") };
+  const semantic = { ...emptyBody, revision: data(hashSnapshot(emptyBody), "historical prestate semantics") };
+  const prestate = { semantic, storage, history: null, policy: current.policy, profileState: current.profileState };
+  const before = { ...prestate, revision: data(hashMutation(prestate), "historical prestate revision") };
+  const encoded = data(materializeSpecStorage({ before, after: historical, history: null, profileState: current.profileState }), "encode an empty historical /1 opening");
+  const revision = data(hashMutation({ ...prestate, semantic: historical, storage: encoded.storage }), "historical opening revision");
+  const changes: Write[] = encoded.writes.changes.map(write => {
+    const actual = current.storage.entries.find(entry => entry.path === write.path);
+    return actual?.state === "loaded" ? { ...write, before: { state: "loaded", sha256: actual.sha256 } } : write;
+  });
+  const metadataPath = data(versionMetadataLayout({ version: VERSION }), "historical metadata path").projectPath;
+  const metadataBytes = fs.readFileSync(path.join(project.cwd, metadataPath));
+  const metadata = data(decodeRecord({ format: "yaml", bytes: metadataBytes }), "opening metadata").value as {
+    lifecycle: { baseRevision: string; mutationRevision: string };
+  };
+  expect(metadata.lifecycle.baseRevision).toBe(current.revision);
+  metadata.lifecycle.baseRevision = revision;
+  metadata.lifecycle.mutationRevision = revision;
+  const state = { ...capture.state, semanticRevision: historical.revision,
+    base: { ...capture.state.base, sha256: historical.revision, revision } };
+  changes.push(
+    { path: metadataPath, before: { state: "loaded", sha256: sha(metadataBytes) },
+      action: "write", bytes: Buffer.from(dumpModel(metadata)) },
+    { path: `project-docs/.meta/spec-lifecycle/${VERSION}.json`, before: { state: "loaded", sha256: sha(capture.before) },
+      action: "write", bytes: Buffer.from(JSON.stringify(state) + "\n") },
+  );
+  data(await commitWriteSet({ writeSet: { scope: { root: project.cwd }, changes } }), "materialize isolated historical opening fixture");
+  const observed = await snapshot(project);
+  expect(observed.revision).toBe(revision);
+  expect(observed.semantic).toEqual(historical);
+  expect(observed.semantic.graphSchema).toBeUndefined();
+  expect(data(await readLayerSource({ project, version: VERSION, source: state.base }, observed), "read actual historical opening basis"))
+    .toEqual(historical);
+}
+
 async function migrationFixture(withSibling = false): Promise<Fixture> {
   const fixture = await legacyFixture(withSibling), { project } = fixture;
-  const preflight = data(await readMigrationPreflight({ project }), "real legacy preflight");
-  data(await openVersion({ project, version: VERSION, migration: { protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint } }), "migration open");
+  await openHistoricalMigration(project);
   const catalogPath = path.join(project.metaRoot, "generation", VERSION, "migration-sources.json"), catalogBytes = fs.readFileSync(catalogPath);
   // The same-ID current root is a real addition in the new view. Its original
   // body and the cross-ID requirement still need separate source dispositions.
@@ -445,12 +513,15 @@ async function migrationFixture(withSibling = false): Promise<Fixture> {
 }
 async function configure(project: Protocol.ProjectContext, afterQuality = false, version = VERSION, changedCommandRun?: string): Promise<Acceptance.Plan> {
   const current = await snapshot(project, version), configuration = data(await Acceptance.readAcceptanceConfiguration({ project }), "required TEST scope");
-  const runs: Acceptance.TestRun[] = configuration.scope.targets.flatMap(target => target.requiredRuns.map(run => ({
-    id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario,
-    after: afterQuality && run.id !== TEST.run ? [TEST.run] : [], command: { executable: process.execPath,
-      args: [...(run.id === changedCommandRun ? ["--no-warnings"] : []),
-        path.join(project.cwd, current.semantic.artifacts.find(artifact => artifact.tdd === run.testTdd)!.target), run.id],
-      cwd: project.cwd, timeoutMs: 10_000 } })));
+  const runs: Acceptance.TestRun[] = configuration.scope.targets.flatMap(target => target.requiredRuns.map(run => {
+    const testTdd = run.testTdd;
+    const targetFile = testTdd === undefined ? target.targetFile : current.semantic.artifacts.find(artifact => artifact.tdd === testTdd)?.target;
+    if (targetFile === undefined) throw new Error("Missing real TEST file for " + run.id);
+    return { id: run.id, target: target.id, ...(testTdd === undefined ? { targetFile } : { testTdd }), scenario: run.scenario,
+      after: afterQuality && run.id !== TEST.run ? [TEST.run] : [], command: { executable: process.execPath,
+        args: [...(run.id === changedCommandRun ? ["--no-warnings"] : []), path.join(project.cwd, targetFile), run.id],
+        cwd: project.cwd, timeoutMs: 10_000 } };
+  }));
   const plan = data(Acceptance.planAcceptance({ version, snapshot: current.semantic, affected: [], configuredRuns: runs,
     generation: data(await Generation.readGenerationRecords({ project, version: { kind: "version", id: version } }), "plan generation"),
     existing: data(await Acceptance.readAcceptanceRecords({ project, version }), "plan original TEST records").evidence,
@@ -551,7 +622,258 @@ function expectOriginalRecords(before: Registry.LedgerSnapshot<Registry.Evidence
   for (const record of before.records) expect(after.records.find(item => item.id === record.id)).toEqual(record);
 }
 
+const CONVERTED = "v1.1";
+const DIRECT_UNIT = { owner: OWNED.root + ":TEST", target: "tests/reopen_unit.cjs" };
+const CONVERSION_MODULE_RUN = "module_reopen";
+const conversionProgram = (kind: "mixed" | "module" | "unit"): string => {
+  const moduleCases = String.raw`
+    case 'module_reopen':
+      assert.equal(value.value, 1);
+      assert.equal(await value.generateValue('input'), 'ok');
+      assert.equal(await value.generateValue('ordinary'), 'ordinary');
+      break;
+    case 'quality_reopen_test':
+      assert.equal(typeof value.generateValue, 'function');
+      break;`;
+  const unitCase = String.raw`
+    case 'unit_reopen_owned':
+      await assert.rejects(value.generateValue(42), {code:'USAGE_ERROR'});
+      await assert.rejects(value.generateValue('state-boundary'), {code:'PHASE_NOT_OPEN'});
+      await assert.rejects(value.generateValue('failure-recovery'), {code:'READ_FAILED'});
+      break;`;
+  return String.raw`'use strict';
+const assert = require('node:assert/strict'), fs = require('node:fs');
+const value = require('../src/owned.cjs'), run = process.argv[2];
+(async () => {
+  switch (run) {${kind === "unit" ? "" : moduleCases}${kind === "module" ? "" : unitCase}
+    default: assert.fail('unexpected TEST run ' + run);
+  }
+  fs.appendFileSync('.git/reopen-events.jsonl', JSON.stringify({run, pid:process.pid}) + '\n');
+})().catch(error => {console.error(error); process.exitCode = 1;});
+`;
+};
+function conversionModuleCoverage(unitTargets: string[]): Specs.TestCoverage {
+  return { test: MODULE_TEST, kind: "module", subjects: [RESPONSIBILITY], testTdds: [], childTests: [], unitTargets,
+    requiredRuns: [{ id: CONVERSION_MODULE_RUN, scenario: null }, { id: TEST.run, scenario: null }] };
+}
+function conversionFsdChanges(direct: boolean): Specs.ChangeSet {
+  const changes = fsdChanges();
+  changes.decisions[2] = add(MODULE_TEST, FSD_FILE,
+    `<!-- @id:${MODULE_TEST} -->\n## TEST 模块验收\n` +
+    (direct ? `\`\`\`yaml\ntarget_file: ${TEST.target}\n\`\`\`\n` : "") +
+    "1. WHEN 模块 TEST 验收执行 THEN 系统 SHALL 验证 value=1、input 返回 ok、普通字符串原样返回，并核对导出函数。\n" +
+    "### 对外接口\nexport function verifyGeneration(input: string): Promise<string>;\n", RESPONSIBILITY);
+  if (direct) {
+    changes.graph.add = [{ src: PRD, dst: FSD, rel: "derives" }];
+    changes.graph.artifactBindings.set = [{ owner: MODULE_TEST, target: TEST.target }];
+    changes.graph.testCoverage.set = [conversionModuleCoverage([])];
+  }
+  return changes;
+}
+function conversionTddChanges(): Specs.ChangeSet {
+  const changes = tddChanges(OWNED, []);
+  changes.decisions[1] = add(DIRECT_UNIT.owner, OWNED.file,
+    `<!-- @id:${DIRECT_UNIT.owner} -->\n## TEST 独立单测\n\`\`\`yaml\ntarget_file: ${DIRECT_UNIT.target}\n\`\`\`\n` +
+    "1. WHEN 输入为非字符串 THEN 单测 SHALL 断言 USAGE_ERROR。\n" +
+    "2. WHEN 触发状态或读取失败 THEN 单测 SHALL 分别断言 PHASE_NOT_OPEN 与 READ_FAILED。\n", OWNED.root);
+  changes.graph.artifactBindings.set = [{ owner: OWNED.root, target: OWNED.target }, DIRECT_UNIT];
+  changes.graph.testCoverage.set = [{ test: DIRECT_UNIT.owner, kind: "unit", subjects: [OWNED.root], testTdds: [], childTests: [],
+    unitTargets: [], requiredRuns: [{ id: OWNED.run, scenario: null }] }, conversionModuleCoverage([DIRECT_UNIT.owner])];
+  return changes;
+}
+async function writeGeneration(project: Protocol.ProjectContext, selector: { tdd: string } | { owner: string }, target: string, source: string) {
+  const prepared = data(await prepareGeneration({ project, ...selector }), "prepare generation for " + target);
+  if (prepared.mode !== "prepare") throw new Error("Expected generation delivery for " + target);
+  fs.writeFileSync(path.join(project.cwd, target), source);
+  const completed = data(await completeGeneration({ project, generationToken: prepared.delivery.token, changedFiles: [target] }), "register " + target);
+  if (completed.mode !== "result") throw new Error("Expected generation receipt for " + target);
+  expect(completed.receipt).toMatchObject({ target, artifactSha256: sha(source), artifactAction: "write", active: true });
+  return completed.receipt;
+}
+async function mergedGraphOneFixture() {
+  const { root, project } = fixtureRepositories();
+  // These empty historical storage envelopes select /1. The baseline design,
+  // files, run evidence and merged version are all created through AIT below.
+  for (const [file, value] of Object.entries({
+    "profile.json": { schema: "ait-project-profile/1", profile: "spec-evolution/1", basedOnVersion: null },
+    "chunks-index.yaml": { schema: "ait-spec-index/1", documents: [], chunks: [] },
+    "specgraph.yaml": { schema: "ait-specgraph/1", nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] },
+  })) fs.writeFileSync(path.join(project.metaRoot, file), JSON.stringify(value) + "\n", { flag: "wx" });
+  commit(root.root, "historical empty Node repository");
+  data(await openVersion({ project, version: VERSION }), "ordinary historical Node version");
+  expect((await snapshot(project)).semantic.graphSchema).toBeUndefined();
+  await apply(project, "prd", PRD_FILE, prdChanges());
+  data(await confirmLayer({ project, layer: "prd" }), "historical PRD confirm");
+  await apply(project, "fsd", FSD_FILE, conversionFsdChanges(false));
+  await confirmFsd(project);
+  await apply(project, "tdd", TEST.file, tddChanges(TEST, []));
+  await apply(project, "tdd", OWNED.file, tddChanges(OWNED, []));
+  data(await reopenLayer({ project, layer: "fsd" }), "review historical module coverage after TDD birth");
+  await apply(project, "fsd", FSD_FILE, noSpecEdits());
+  await confirmFsd(project);
+  await apply(project, "tdd", TEST.file, noSpecEdits(), undefined, [OWNED.root, DIRECT_UNIT.owner]);
+  await apply(project, "tdd", OWNED.file, noSpecEdits());
+  data(await confirmLayer({ project, layer: "tdd" }), "historical TDD confirm");
+  await writeGeneration(project, { tdd: OWNED.file }, OWNED.target, implementation());
+  await writeGeneration(project, { tdd: TEST.file }, TEST.target, conversionProgram("mixed"));
+  const acceptance = await expectPublicConfirmation(project, await configure(project), []);
+  const confirmation = data(await readFinalConfirmation({ project, version: VERSION }), "historical final confirmation")!;
+  data(await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: confirmation.result.confirmationToken }), "merge actual /1 version");
+  return { project, acceptance };
+}
+function conversionDispositions(current: Specs.Snapshot, layer: Protocol.Layer): NonNullable<Specs.ChangeSet["migration"]> {
+  const migration = current.migration!;
+  return { protocol: "spec-migration/1", chunks: migration.sourceChunks.filter(source => source.layer === layer).map(source => ({
+    source_id: source.id, before_hash: source.source.sha256, action: "replace" as const,
+    target_ids: source.file === TEST.file ? [MODULE_TEST, DIRECT_UNIT.owner] : [source.id],
+    reason: "依据真实旧文件、原边和原覆盖承接本层设计。",
+  })), artifacts: [], auxiliary_files: [] };
+}
+
 describe("migration_tdd_reopen_continuity", () => {
+  it("converts the actual merged /1 graph and separates the old shared TEST into two direct owners across reopen", { timeout: 300_000 }, async () => isolated(async () => {
+    const { project, acceptance: previous } = await mergedGraphOneFixture();
+    const baselineRef = { kind: "baseline" as const };
+    const oldBaseline = data(await readMutationSnapshot({ project, version: baselineRef }), "actual merged graph before conversion").semantic;
+    const formerVersion = (await snapshot(project)).semantic;
+    expect(oldBaseline.graphSchema).toBeUndefined();
+    expect(formerVersion.graphSchema).toBeUndefined();
+    const oldTestLink = { src: MODULE_TEST, dst: TEST.root, rel: "details" };
+    const oldRequirementLink = { src: REQUIREMENT, dst: RESPONSIBILITY, rel: "derives" };
+    expect(oldBaseline.edges).toEqual(expect.arrayContaining([oldTestLink, oldRequirementLink]));
+    for (const id of [MODULE_TEST, DIRECT_UNIT.owner]) {
+      expect(oldBaseline.testCoverage.find(row => row.test === id)?.testTdds).toEqual([TEST.file]);
+    }
+    expect(previous.evidence.map(row => row.runId).sort()).toEqual([CONVERSION_MODULE_RUN, OWNED.run, TEST.run].sort());
+    const oldCode = fs.readFileSync(path.join(project.cwd, OWNED.target));
+    const oldTest = fs.readFileSync(path.join(project.cwd, TEST.target));
+    expect(oldTest.toString("utf8")).toContain("assert.equal(await value.generateValue('input'), 'ok')");
+    expect(oldTest.toString("utf8")).toContain("assert.rejects(value.generateValue(42), {code:'USAGE_ERROR'})");
+    const oldGraph = fs.readFileSync(path.join(project.metaRoot, "specgraph.yaml"));
+    const preflight = data(await readMigrationPreflight({ project }), "actual merged Node conversion preflight");
+    expect(preflight).toMatchObject({ sourceProfile: "spec-evolution/1", sourceGraphSchema: "ait-specgraph/1",
+      targetGraphSchema: "ait-specgraph/2", eligible: true });
+    const opened = data(await openVersion({ project, version: CONVERTED,
+      migration: { protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint } }), "explicit conversion");
+    expect(opened).toMatchObject({ basedOn: VERSION, phase: "empty", migration: {
+      pendingArtifacts: [OWNED.target, TEST.target], baselineFingerprint: preflight.baselineFingerprint,
+    } });
+    const empty = (await snapshot(project, CONVERTED)).semantic;
+    const original = empty.migration!;
+    expect(empty).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], edges: [], artifacts: [], testCoverage: [] });
+    expect(original).toMatchObject({ sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2",
+      sourceEdges: oldBaseline.edges, sourceDocuments: oldBaseline.documents, sourceTestCoverage: oldBaseline.testCoverage, dispositions: { protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [] } });
+    expect(original.artifacts).toEqual(expect.arrayContaining([
+      { path: OWNED.target, owner: OWNED.root, sha256: sha(oldCode) }, { path: TEST.target, owner: TEST.root, sha256: sha(oldTest) },
+    ]));
+    expect(original.artifactStates).toEqual(expect.arrayContaining(original.artifacts.map(source => ({
+      sourcePath: source.path, targetOwnerChunk: null, action: "regenerate", status: "pending",
+      beforeSha256: source.sha256, currentSha256: source.sha256, evidenceId: null,
+    }))));
+    expect(fs.readFileSync(path.join(project.metaRoot, "specgraph.yaml"))).toEqual(oldGraph);
+    expect(fs.readFileSync(path.join(project.cwd, TEST.target))).toEqual(oldTest);
+
+    await apply(project, "prd", PRD_FILE, prdChanges());
+    const pendingPrd = data(await readVersionSnapshot({ project, version: CONVERTED }), "PRD still requires explicit old-source dispositions");
+    expect(pendingPrd.migration?.pendingSourceIds).toEqual(expect.arrayContaining([PRD, REQUIREMENT]));
+    await apply(project, "prd", PRD_FILE, { ...noSpecEdits(), migration: conversionDispositions(empty, "prd") });
+    data(await confirmLayer({ project, layer: "prd" }), "conversion PRD confirm");
+    await apply(project, "fsd", FSD_FILE, { ...conversionFsdChanges(true), migration: conversionDispositions(empty, "fsd") });
+    await confirmFsd(project, CONVERTED);
+
+    const ordinary = { source_path: OWNED.target, before_sha256: sha(oldCode), action: "reuse" as const,
+      target_owner_chunk: OWNED.root, reason: "保持普通实现的原路径和原字节。" };
+    const mixed = { source_path: TEST.target, before_sha256: sha(oldTest), action: "regenerate" as const,
+      target_owner_chunk: MODULE_TEST, reason: "原混合测试文件的模块断言由模块 TEST 单独接管。" };
+    const tdd = conversionTddChanges();
+    const migration = { ...conversionDispositions(empty, "tdd"), artifacts: [ordinary, mixed] };
+    const beforeDecisions = await snapshot(project, CONVERTED);
+    const proposal = await layerProposal(project, "tdd", OWNED.file, { ...tdd, migration });
+    const rejectTargets = async (artifacts: typeof migration.artifacts, code: string) => {
+      expect(await applyLayerDecision({ ...proposal, changes: { ...tdd, migration: { ...migration, artifacts } } }))
+        .toMatchObject({ ok: false, code });
+      expect(await snapshot(project, CONVERTED)).toEqual(beforeDecisions);
+      expect(fs.readFileSync(path.join(project.cwd, TEST.target))).toEqual(oldTest);
+    };
+    await rejectTargets([ordinary, { ...mixed, target_owner_chunk: ordinary.target_owner_chunk }], "TARGET_NOT_UNIQUE");
+    await rejectTargets([{ ...ordinary, target_owner_chunk: MODULE_TEST }, { ...mixed, target_owner_chunk: OWNED.root }], "MUTATION_CONFLICT");
+    const { target_owner_chunk: _owner, ...legacyTarget } = mixed;
+    expect(await applyLayerDecision({ ...proposal, changes: { ...tdd, migration: { ...migration,
+      artifacts: [ordinary, { ...legacyTarget, target_tdd_root: TEST.root }],
+    } } })).toMatchObject({ ok: false, code: "MUTATION_CONFLICT" });
+    expect(await snapshot(project, CONVERTED)).toEqual(beforeDecisions);
+    data(await applyLayerDecision(proposal), "distinct ordinary root and direct TEST dispositions");
+    data(await reopenLayer({ project, layer: "fsd" }), "account for actual new unit coverage");
+    await apply(project, "fsd", FSD_FILE, noSpecEdits());
+    await confirmFsd(project, CONVERTED);
+    await apply(project, "tdd", OWNED.file, noSpecEdits());
+    data(await confirmLayer({ project, layer: "tdd" }), "conversion TDD confirm");
+    const design = (await snapshot(project, CONVERTED)).semantic;
+    expect(design.edges).not.toContainEqual(oldTestLink);
+    expect(design.edges).not.toContainEqual(oldRequirementLink);
+    expect(design.artifacts).toHaveLength(3);
+    for (const [row, ownerFile, ownerKind] of [
+      [{ owner: OWNED.root, target: OWNED.target }, OWNED.file, "tdd-root"],
+      [{ owner: MODULE_TEST, target: TEST.target }, FSD_FILE, "fsd-test"],
+      [DIRECT_UNIT, OWNED.file, "tdd-test"],
+    ] as const) {
+      expect(design.artifacts.filter(binding => binding.target === row.target)).toEqual([row]);
+      expect(data(resolveArtifact({ snapshot: design, owner: row.owner }), "resolve actual /2 artifact owner"))
+        .toMatchObject({ ...row, ownerFile, ownerKind });
+    }
+    expect(design.testCoverage.find(row => row.test === MODULE_TEST)).toEqual(conversionModuleCoverage([DIRECT_UNIT.owner]));
+    expect(design.testCoverage.find(row => row.test === DIRECT_UNIT.owner)).toMatchObject({
+      kind: "unit", subjects: [OWNED.root], testTdds: [], requiredRuns: [{ id: OWNED.run, scenario: null }],
+    });
+    expect(design.migration?.dispositions.chunks.find(row => row.source_id === TEST.root)?.target_ids)
+      .toEqual(expect.arrayContaining([MODULE_TEST, DIRECT_UNIT.owner]));
+    expect(design.migration?.dispositions.artifacts).toEqual(expect.arrayContaining([ordinary, mixed]));
+    expect(await confirmVersion({ project, version: CONVERTED, accepted: true })).toMatchObject({ ok: false, code: "MIGRATION_INCOMPLETE" });
+
+    const moduleReceipt = await writeGeneration(project, { owner: MODULE_TEST }, TEST.target, conversionProgram("module"));
+    const unitReceipt = await writeGeneration(project, { owner: DIRECT_UNIT.owner }, DIRECT_UNIT.target, conversionProgram("unit"));
+    const originalFiles = data(await Generation.readVersionArtifacts({ project, version: CONVERTED }), "saved bytes for the old mixed TEST");
+    const originalTest = originalFiles.entries.find(entry => entry.target === TEST.target);
+    if (originalTest?.state !== "loaded") throw new Error("The actual old mixed TEST must have saved original bytes");
+    expect(originalTest.sha256).toBe(sha(oldTest));
+    expect(fs.readFileSync(path.join(project.metaRoot, "generation", CONVERTED, originalTest.bytesFile))).toEqual(oldTest);
+    expect(fs.readFileSync(path.join(project.cwd, OWNED.target))).toEqual(oldCode);
+    const generated = data(await Generation.readGenerationRecords({ project, version: { kind: "version", id: CONVERTED } }), "real /2 generation records");
+    expect(generated.check.passed, JSON.stringify(generated.check.issues)).toBe(true);
+    expect(generated.receipts.filter(row => row.active)).toEqual(expect.arrayContaining([moduleReceipt, unitReceipt]));
+    const plan = await configure(project, false, CONVERTED);
+    expect(plan.runs.map(row => [row.id, row.target, row.targetFile])).toEqual(expect.arrayContaining([
+      [CONVERSION_MODULE_RUN, MODULE_TEST, TEST.target], [OWNED.run, DIRECT_UNIT.owner, DIRECT_UNIT.target], [TEST.run, MODULE_TEST, TEST.target],
+    ]));
+    const first = await expectPublicConfirmation(project, plan, previous.evidence);
+    const priorConfirmation = data(await readFinalConfirmation({ project, version: CONVERTED }), "pre-reopen final result")!;
+    const beforeReopen = (await snapshot(project, CONVERTED)).semantic;
+    data(await reopenLayer({ project, layer: "tdd" }), "reopen the actual conversion");
+    expect(await mergeVersion({ project, version: CONVERTED, accepted: true, confirmationToken: priorConfirmation.result.confirmationToken }))
+      .toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+    expect(data(await readFinalConfirmation({ project, version: CONVERTED }), "conversion reopened final result")).toBeNull();
+    const reopened = (await snapshot(project, CONVERTED)).semantic;
+    for (const field of ["graphSchema", "documents", "edges", "artifacts", "testCoverage"] as const) expect(reopened[field]).toEqual(beforeReopen[field]);
+    expect(reopened.migration?.sourceEdges).toEqual(original.sourceEdges);
+    expect(reopened.migration?.sourceTestCoverage).toEqual(original.sourceTestCoverage);
+    await apply(project, "tdd", OWNED.file, noSpecEdits());
+    data(await confirmLayer({ project, layer: "tdd" }), "reconfirm unchanged /2 design");
+    const afterReopen = data(await Generation.readGenerationRecords({ project, version: { kind: "version", id: CONVERTED } }), "requalified /2 generation records");
+    expectOriginalRecords(generated.ledger, afterReopen.ledger);
+    expect(afterReopen.receipts.filter(row => row.active)).toEqual(expect.arrayContaining([moduleReceipt, unitReceipt]));
+    await expectPublicConfirmation(project, await configure(project, false, CONVERTED), [...previous.evidence, ...first.evidence]);
+    const final = data(await readFinalConfirmation({ project, version: CONVERTED }), "reconfirmed /2 version")!;
+    data(await mergeVersion({ project, version: CONVERTED, accepted: true, confirmationToken: final.result.confirmationToken }), "merge actual /2 version");
+    const promoted = data(await readMutationSnapshot({ project, version: baselineRef }), "promoted /2 graph").semantic;
+    expect(promoted).toMatchObject({ graphSchema: "ait-specgraph/2", edges: design.edges, artifacts: design.artifacts, testCoverage: design.testCoverage });
+    const historical = (await snapshot(project)).semantic;
+    expect(historical).toMatchObject({ documents: formerVersion.documents, edges: formerVersion.edges,
+      artifacts: formerVersion.artifacts, testCoverage: formerVersion.testCoverage });
+    expect(historical.graphSchema).toBeUndefined();
+    expect(data(await Acceptance.readAcceptanceView({ project, version: VERSION, mode: "historical" }), "authentic historical shared TEST results"))
+      .toMatchObject({ mode: "historical", evidence: previous.evidence, check: { passed: true } });
+  }));
+
   it("retains real owned/unowned reuse and completed deletion on TDD reopen while expiring write tokens and final confirmation", { timeout: 300_000 }, async () => isolated(async () => {
     const fixture = await migrationFixture(), { project } = fixture;
     const plan = await configure(project), outcome = await run(project, plan);

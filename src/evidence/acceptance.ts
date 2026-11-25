@@ -23,7 +23,7 @@ import { readFinalAcceptanceSources, readVersionHeader, versionMetadataLayout } 
 export interface Command { executable: string; args: string[]; cwd: Protocol.AbsolutePath;
   env?: Readonly<Record<string, string>>; timeoutMs?: number; }
 export interface TestRun { id: string; target: Protocol.ChunkId; command: Command;
-  testTdd: Protocol.SpecFile; scenario: Protocol.ChunkId | null; after: string[]; }
+  testTdd?: Protocol.SpecFile | undefined; targetFile?: Protocol.ProjectPath; scenario: Protocol.ChunkId | null; after: string[]; }
 export interface ExecutionSources {
   configurationFingerprint: Protocol.Sha256; defaultCommand: string | null;
   /** Effective policy for explicit runs. Older plans use their original configuration fingerprint. */
@@ -112,8 +112,11 @@ const issueSchema = z.object({ code: textSchema, message: textSchema, severity: 
   file: z.string().optional(), chunk: z.string().optional(), field: z.string().optional(), line: z.number().int().positive().optional() }).strict();
 const commandSchema = z.object({ executable: textSchema, args: z.array(z.string().refine((value) => !value.includes("\0"))),
   cwd: textSchema, env: z.record(z.string()).optional(), timeoutMs: z.number().int().min(1).max(2147483647).optional() }).strict();
-const runSchema = z.object({ id: textSchema, target: textSchema, command: commandSchema, testTdd: textSchema,
-  scenario: textSchema.nullable(), after: z.array(textSchema) }).strict();
+const runSchema = z.object({ id: textSchema, target: textSchema, command: commandSchema,
+  testTdd: textSchema.optional(), targetFile: textSchema.optional(),
+  scenario: textSchema.nullable(), after: z.array(textSchema) }).strict()
+  .refine(run => (run.testTdd === undefined) !== (run.targetFile === undefined),
+    { message: "run must bind one test TDD or one direct TEST file" });
 const sourcesSchema = z.object({ configurationFingerprint: hashSchema, defaultCommand: textSchema.nullable(),
   runConfigurationFingerprint: hashSchema.optional(),
   artifacts: z.array(z.object({ path: textSchema, sha256: hashSchema }).strict()) }).strict();
@@ -222,6 +225,14 @@ function scopeOf(snapshot: Specs.Snapshot): Protocol.Result<Specs.TestScope> {
   }
   return success({ revision: snapshot.revision, targets: [...targets.values()].sort((a, b) => a.id.localeCompare(b.id)), pending });
 }
+function runTestSource(target: Specs.TestTarget, required: Specs.TestTarget["requiredRuns"][number]): Pick<TestRun, "testTdd" | "targetFile"> {
+  if (target.targetFile !== undefined) return { targetFile: target.targetFile };
+  return required.testTdd === undefined ? {} : { testTdd: required.testTdd };
+}
+function matchesRequiredRun(run: TestRun, target: Specs.TestTarget, required: Specs.TestTarget["requiredRuns"][number]): boolean {
+  return run.id === required.id && run.target === target.id && run.scenario === required.scenario &&
+    run.testTdd === required.testTdd && run.targetFile === target.targetFile;
+}
 interface RunGraphSources {
   chunks: Pick<Specs.Chunk, "id" | "file" | "role" | "layer" | "content" | "source">[];
   edges: Specs.Edge[]; artifacts: Specs.ArtifactBinding[];
@@ -230,7 +241,9 @@ interface RunGraphSources {
 function graphSources(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: TestRun): RunGraphSources {
   const ids = new Set([target.id, ...target.subjectChunks, ...target.unitTargets]);
   const providers = new Set<string>();
-  for (const chunk of snapshot.chunks) if (chunk.file === run.testTdd) ids.add(chunk.id);
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
+  if (direct && run.scenario !== null) ids.add(run.scenario);
+  if (run.testTdd !== undefined) for (const chunk of snapshot.chunks) if (chunk.file === run.testTdd) ids.add(chunk.id);
   const queue = [...ids];
   const add = (id: string, provider = false): void => {
     const fresh = !ids.has(id), expanded = provider && !providers.has(id);
@@ -258,14 +271,15 @@ function graphSources(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: T
   return { chunks: chunks.map((chunk) => ({ id: chunk.id, file: chunk.file, role: chunk.role, layer: chunk.layer,
       content: chunk.content, source: chunk.source })),
     edges: snapshot.edges.filter((edge) => ids.has(edge.src) && ids.has(edge.dst)).sort((a, b) => canonical(a).localeCompare(canonical(b))),
-    artifacts: snapshot.artifacts.filter((binding) => files.has(binding.tdd)).sort((a, b) => a.target.localeCompare(b.target)),
+    artifacts: snapshot.artifacts.filter(binding => direct ? ids.has(binding.owner) : binding.tdd !== undefined && files.has(binding.tdd))
+      .sort((a, b) => a.target.localeCompare(b.target)),
     exports: snapshot.interfaceExports.filter((item) => ids.has(item.boundary) || ids.has(item.definition) || ids.has(item.implementation)).sort((a, b) => canonical(a).localeCompare(canonical(b))),
     uses: snapshot.dependencyUses.filter((item) => ids.has(item.consumer) || ids.has(item.provider)).sort((a, b) => canonical(a).localeCompare(canonical(b))) };
 }
 /** Exact historical closure; it is accepted only after complete-material coverage is checked. */
 function historicalGraphSources(snapshot: Specs.Snapshot, target: Specs.TestTarget, run: TestRun): RunGraphSources {
   const ids = new Set([target.id, ...target.subjectChunks, ...target.unitTargets]);
-  for (const chunk of snapshot.chunks) if (chunk.file === run.testTdd) ids.add(chunk.id);
+  if (run.testTdd !== undefined) for (const chunk of snapshot.chunks) if (chunk.file === run.testTdd) ids.add(chunk.id);
   const queue = [...ids];
   for (let index = 0; index < queue.length; index += 1) for (const edge of snapshot.edges) {
     const id = queue[index]!, next = edge.dst === id && edge.rel !== "depends_on" ? edge.src
@@ -276,7 +290,7 @@ function historicalGraphSources(snapshot: Specs.Snapshot, target: Specs.TestTarg
   const files = new Set(chunks.map(chunk => chunk.file));
   return { chunks: chunks.map(chunk => ({ id: chunk.id, file: chunk.file, role: chunk.role, layer: chunk.layer, content: chunk.content, source: chunk.source })),
     edges: snapshot.edges.filter(edge => ids.has(edge.src) && ids.has(edge.dst)).sort((a, b) => canonical(a).localeCompare(canonical(b))),
-    artifacts: snapshot.artifacts.filter(binding => files.has(binding.tdd)).sort((a, b) => a.target.localeCompare(b.target)),
+    artifacts: snapshot.artifacts.filter(binding => binding.tdd !== undefined && files.has(binding.tdd)).sort((a, b) => a.target.localeCompare(b.target)),
     exports: snapshot.interfaceExports.filter(item => ids.has(item.boundary) || ids.has(item.definition) || ids.has(item.implementation)),
     uses: snapshot.dependencyUses.filter(item => ids.has(item.consumer) || ids.has(item.provider)) };
 }
@@ -313,6 +327,8 @@ function runMaterial(snapshot: Specs.Snapshot, run: TestRun, target: Specs.TestT
 }
 function automaticPrerequisites(snapshot: Specs.Snapshot, targets: Specs.TestTarget[], target: Specs.TestTarget): string[] {
   const childIds = new Set([...target.childTests, ...target.unitTargets]);
+  if (snapshot.graphSchema === "ait-specgraph/2")
+    return sorted(targets.filter(candidate => childIds.has(candidate.id)).flatMap(candidate => candidate.requiredRuns.map(run => run.id)));
   const ownerChunks = new Set(snapshot.chunks.filter(chunk => chunk.file === target.ownerFile).map(chunk => chunk.id));
   const refinementFiles = new Set(target.testTdds), childModuleFiles = new Set<string>();
   if (target.kind === "module") for (const edge of snapshot.edges) {
@@ -428,10 +444,10 @@ function parsedPlan(value: unknown, historical = false): Protocol.Result<Plan> {
         runFingerprints: plan.runFingerprints, sources: plan.sources })) !== plan.fingerprint) || plan.id !== `ap-${plan.fingerprint}`)
     return fail("ACCEPTANCE_PLAN_INVALID", "plan fingerprint or run identities are not canonical");
   const positions = new Map(plan.runs.map((run, index) => [run.id, index]));
-  const required = plan.targets.flatMap((target) => target.requiredRuns.map((run) => ({ ...run, target: target.id })));
-  if (new Set(required.map((run) => run.id)).size !== required.length || plan.after.length !== plan.runs.length ||
+  const required = plan.targets.flatMap(target => target.requiredRuns.map(spec => ({ spec, target })));
+  if (new Set(required.map(entry => entry.spec.id)).size !== required.length || plan.after.length !== plan.runs.length ||
     new Set(plan.after.map((entry) => entry.run)).size !== plan.runs.length ||
-    plan.runs.some((run) => !required.some((entry) => entry.id === run.id && entry.target === run.target && entry.testTdd === run.testTdd && entry.scenario === run.scenario)) ||
+    plan.runs.some(run => !required.some(({ target, spec }) => matchesRequiredRun(run, target, spec))) ||
     plan.after.some((entry) => !positions.has(entry.run) || new Set(entry.prerequisites).size !== entry.prerequisites.length ||
       entry.prerequisites.some((id) => !positions.has(id) || positions.get(id)! >= positions.get(entry.run)!)) ||
     plan.runs.some((run) => run.after.some((id) => !plan.after.find((entry) => entry.run === run.id)?.prerequisites.includes(id))))
@@ -484,6 +500,25 @@ function tddReopenOnlyIds(ledger: Registry.LedgerSnapshot<Registry.EvidenceVersi
   for (const id of otherwiseInvalid) reopened.delete(id);
   return reopened;
 }
+function matchesGenerationArtifact(snapshot: Specs.Snapshot, binding: Specs.ArtifactBinding,
+  record: Generation.WrittenReceipt | Generation.ArtifactReuseRecord): boolean {
+  if (record.target !== binding.target) return false;
+  if (snapshot.graphSchema !== "ait-specgraph/2")
+    return binding.tdd !== undefined && record.tdd === binding.tdd && record.owner === undefined && record.ownerFile === undefined;
+  const owner = snapshot.chunks.find(chunk => chunk.id === binding.owner);
+  if (owner === undefined) return false;
+  const rootTdd = owner.layer === "tdd" && owner.role === "root" ? owner.file : undefined;
+  return record.tdd === rootTdd && (record.owner === owner.id && record.ownerFile === owner.file ||
+    rootTdd !== undefined && record.owner === undefined && record.ownerFile === undefined);
+}
+function verifiedArtifactHashes(snapshot: Specs.Snapshot, binding: Specs.ArtifactBinding, generation: Generation.Records): Set<string> {
+  const hashes = new Set<string>();
+  for (const receipt of generation.receipts)
+    if (receipt.active && receipt.artifactAction === "write" && matchesGenerationArtifact(snapshot, binding, receipt)) hashes.add(receipt.artifactSha256);
+  for (const reuse of generation.reuses)
+    if (reuse.active && matchesGenerationArtifact(snapshot, binding, reuse)) hashes.add(reuse.artifactSha256);
+  return hashes;
+}
 /** Retired artifacts cannot supply a current TEST input; retain their exact completed pair. */
 function completedMigrationRetirementIds(snapshot: Specs.Snapshot, generation: Generation.Records): Set<string> {
   const allowed = new Set<string>(), migration = snapshot.migration;
@@ -493,23 +528,28 @@ function completedMigrationRetirementIds(snapshot: Specs.Snapshot, generation: G
   for (const receipt of generation.receipts) {
     if (!receipt.active || receipt.artifactAction !== "delete" || receipt.artifactState !== "absent" ||
         receipt.version.kind !== "version" || receipt.version.id !== version || !reopened.has(receipt.id) ||
-        snapshot.artifacts.some(binding => binding.target === receipt.target || binding.tdd === receipt.tdd)) continue;
+        snapshot.artifacts.some(binding => binding.target === receipt.target || (receipt.owner === undefined
+          ? receipt.tdd !== undefined && binding.tdd === receipt.tdd : binding.owner === receipt.owner))) continue;
     const states = migration.artifactStates.filter(state => state.sourcePath === receipt.target), state = states[0];
     const origins = migration.artifacts.filter(origin => origin.path === receipt.target), origin = origins[0];
     const dispositions = migration.dispositions.artifacts.filter(disposition => disposition.source_path === receipt.target), disposition = dispositions[0];
     const expected = migration.expectedArtifacts.filter(artifact => artifact.path === receipt.target);
     if (states.length !== 1 || state?.action !== "retire" || state.status !== "verified" || state.evidenceId !== receipt.id ||
         state.currentSha256 !== null || origins.length !== 1 || origin === undefined || origin.owner === null ||
-        dispositions.length !== 1 || disposition?.action !== "retire" || disposition.target_tdd_root !== state.targetTddRoot ||
+        dispositions.length !== 1 || disposition?.action !== "retire" ||
+        (snapshot.graphSchema === "ait-specgraph/2" ? disposition.target_owner_chunk !== state.targetOwnerChunk
+          : disposition.target_tdd_root !== state.targetTddRoot) ||
         expected.length !== 1 || expected[0]?.sha256 !== null || state.beforeSha256 !== origin.sha256 ||
         disposition.before_sha256 !== origin.sha256 || receipt.beforeArtifactSha256 !== origin.sha256 ||
-        !migration.sourceChunks.some(chunk => chunk.id === origin.owner && chunk.layer === "tdd" && chunk.file === receipt.tdd)) continue;
+        !migration.sourceChunks.some(chunk => chunk.id === origin.owner && (receipt.owner === undefined
+          ? chunk.layer === "tdd" && chunk.file === receipt.tdd : chunk.id === receipt.owner && chunk.file === receipt.ownerFile))) continue;
     const deliveries = generation.deliveries.filter(delivery => delivery.id === receipt.deliveryId), delivery = deliveries[0];
     const stored = records.get(receipt.id), parent = records.get(receipt.deliveryId);
     if (deliveries.length !== 1 || delivery === undefined || !delivery.active || !reopened.has(delivery.id) ||
         stored === undefined || parent === undefined || stored.version !== version || parent.version !== version ||
         delivery.version.kind !== "version" || delivery.version.id !== version || delivery.artifactAction !== "delete" ||
-        delivery.tdd !== receipt.tdd || delivery.target !== receipt.target || delivery.beforeArtifactSha256 !== receipt.beforeArtifactSha256 ||
+        delivery.tdd !== receipt.tdd || delivery.owner !== receipt.owner || delivery.ownerFile !== receipt.ownerFile ||
+        delivery.target !== receipt.target || delivery.beforeArtifactSha256 !== receipt.beforeArtifactSha256 ||
         receipt.createdAt !== stored.recordedAt || delivery.createdAt !== parent.recordedAt || receipt.createdAt < delivery.createdAt ||
         !same(delivery.retirementSource, receipt.retirementSource) || !same(stored.manifest, parent.manifest) ||
         receipt.id !== `grc_${sha(canonical({ deliveryId: delivery.id, action: "delete", targetSha256: null })).slice(0, 48)}`) continue;
@@ -549,6 +589,15 @@ function buildAcceptancePlan(input: Parameters<typeof planAcceptance>[0], observ
       input.affected.some((id) => typeof id !== "string" || !snapshot.chunks.some((chunk) => chunk.id === id)))
       return fail("USAGE_ERROR", "affected must contain unique real chunk IDs");
     const scope = observedScope === undefined ? scopeOf(snapshot) : success(observedScope); if (!scope.ok) return scope;
+    if (snapshot.graphSchema === "ait-specgraph/2") {
+      const testLayers = new Map(snapshot.chunks.filter(chunk => chunk.role === "test").map(chunk => [chunk.id, chunk.layer]));
+      for (const target of scope.data.targets) {
+        if (target.childTests.includes(target.id) || target.unitTargets.includes(target.id) ||
+          target.kind === "unit" && (target.childTests.length > 0 || target.unitTargets.length > 0) ||
+          target.childTests.some(id => testLayers.get(id) !== "fsd") || target.unitTargets.some(id => testLayers.get(id) !== "tdd"))
+          return fail("ACCEPTANCE_PLAN_INVALID", `TEST ${target.id} has invalid graph prerequisites`);
+      }
+    }
     if (input.generation === null || !Array.isArray(input.generation.deliveries) || !Array.isArray(input.generation.receipts) ||
       !Array.isArray(input.generation.reuses) || input.generation.ledger === undefined || !input.generation.check)
       return fail("SOURCE_INVALID", "generation must be a complete real Records value");
@@ -600,8 +649,7 @@ function buildAcceptancePlan(input: Parameters<typeof planAcceptance>[0], observ
     for (const supplied of input.configuredRuns) {
       const parsed = parse<TestRun>(runSchema, supplied, "configuredRun"); if (!parsed.ok) return parsed;
       const value = parsed.data; const binding = required.get(value.id);
-      if (binding === undefined || runs.has(value.id) || binding.target.id !== value.target ||
-        binding.spec.testTdd !== value.testTdd || binding.spec.scenario !== value.scenario)
+      if (binding === undefined || runs.has(value.id) || !matchesRequiredRun(value, binding.target, binding.spec))
         return fail("ACCEPTANCE_PLAN_INVALID", `run ${value.id} does not match its exact graph identity`);
       if (new Set(value.after).size !== value.after.length) return fail("ACCEPTANCE_PLAN_INVALID", `Run ${value.id} repeats a prerequisite`);
       const command = normalizeCommand(value.command, snapshot.project); if (!command.ok) return command;
@@ -615,15 +663,13 @@ function buildAcceptancePlan(input: Parameters<typeof planAcceptance>[0], observ
       return fail("SOURCE_INVALID", "execution sources contain duplicate paths");
     if (sources.artifacts.some((entry) => !snapshot.artifacts.some((binding) => binding.target === entry.path)))
       return fail("SOURCE_INVALID", "Execution sources contain an unbound artifact");
-    const artifactInputs = new Map<string, { target: string; sha256: string; tdd: string }>();
+    const verifiedBindings: Specs.ArtifactBinding[] = [];
     for (const binding of snapshot.artifacts) {
       const actual = sourcesByPath.get(binding.target);
-      const receipts = input.generation.receipts.filter((entry) => entry.active && entry.artifactAction === "write" && entry.tdd === binding.tdd && entry.target === binding.target);
-      const reuses = input.generation.reuses.filter((entry) => entry.active && entry.tdd === binding.tdd && entry.target === binding.target);
-      const hashes = new Set([...receipts.map((entry) => entry.artifactAction === "write" ? entry.artifactSha256 : ""), ...reuses.map((entry) => entry.artifactSha256)]);
+      const hashes = verifiedArtifactHashes(snapshot, binding, input.generation);
       if (actual === undefined || hashes.size !== 1 || !hashes.has(actual)) {
         issues.push(issue("GENERATION_INVALID", `Artifact ${binding.target} has no matching current generation or reuse evidence`));
-      } else artifactInputs.set(binding.tdd, { target: binding.target, sha256: actual, tdd: binding.tdd });
+      } else verifiedBindings.push(binding);
     }
     issues.push(...input.generation.check.issues);
     if (!input.generation.check.passed && input.generation.check.issues.length === 0) issues.push(issue("GENERATION_INVALID", "Generation verification did not pass"));
@@ -634,7 +680,10 @@ function buildAcceptancePlan(input: Parameters<typeof planAcceptance>[0], observ
       const after = sorted([...run.after, ...auto]);
       if (after.some((id) => id === run.id || !required.has(id))) return fail("ACCEPTANCE_PLAN_INVALID", `run ${run.id} has a self or missing prerequisite`);
       prerequisites.set(run.id, after);
-      if (!artifactInputs.has(run.testTdd)) issues.push(issue("ACCEPTANCE_TEST_ARTIFACT_MISSING", `run ${run.id} requires its actual test artifact`, run.id));
+      const hasTestArtifact = snapshot.graphSchema === "ait-specgraph/2"
+        ? verifiedBindings.some(binding => binding.owner === run.target && binding.target === run.targetFile)
+        : verifiedBindings.some(binding => binding.tdd === run.testTdd);
+      if (!hasTestArtifact) issues.push(issue("ACCEPTANCE_TEST_ARTIFACT_MISSING", `run ${run.id} requires its actual test artifact`, run.id));
     }
     const ordered: TestRun[] = []; const remaining = new Set(runs.keys());
     while (remaining.size > 0) {
@@ -885,12 +934,16 @@ async function qualifyMigrationReopenEvidence(snapshot: Specs.Snapshot, generati
   if (!round.ok || round.data.tddEpoch === 0) return round.ok ? success(baseline) : round;
   const generationRecords = new Map(generation.ledger.records.map((record) => [record.id, record]));
   const completed = [...generation.reuses, ...generation.receipts.filter((receipt): receipt is Generation.WrittenReceipt => receipt.artifactAction === "write")];
-  const currentBindings = new Set(snapshot.artifacts.map((binding) => canonical([binding.tdd, binding.target])));
-  const proofKey = (entry: { tdd: string; target: string; artifactSha256: string }): string => canonical([entry.tdd, entry.target, entry.artifactSha256]);
+  const currentBindings = new Map(snapshot.artifacts.map(binding => [binding.target, binding]));
+  const hasCurrentBinding = (entry: typeof completed[number]): boolean => {
+    const binding = currentBindings.get(entry.target);
+    return binding !== undefined && matchesGenerationArtifact(snapshot, binding, entry);
+  };
+  const proofKey = (entry: typeof completed[number]): string => canonical([entry.target, entry.artifactSha256]);
   const currentProofs = new Set<string>();
   for (const entry of completed) {
     const record = generationRecords.get(entry.id);
-    if (entry.active && record !== undefined && currentBindings.has(canonical([entry.tdd, entry.target]))) currentProofs.add(proofKey(entry));
+    if (entry.active && record !== undefined && hasCurrentBinding(entry)) currentProofs.add(proofKey(entry));
   }
   const reopenedSources = new Set<string>(), conflicting = new Set<string>();
   for (const event of generation.ledger.invalidations) for (const id of event.recordIds) {
@@ -899,7 +952,7 @@ async function qualifyMigrationReopenEvidence(snapshot: Specs.Snapshot, generati
   }
   const proofs: { target: string; hash: string; instance: string; recordedAt: string }[] = [];
   for (const entry of completed) {
-    if (!currentBindings.has(canonical([entry.tdd, entry.target]))) continue;
+    if (!hasCurrentBinding(entry)) continue;
     const record = generationRecords.get(entry.id);
     if (record === undefined || record.version !== current.version || record.recordedAt !== entry.createdAt || !currentProofs.has(proofKey(entry)) || conflicting.has(entry.id) || (!entry.active && !reopenedSources.has(entry.id))) continue;
     const instances = record.manifest.sources.filter((source) => source.id === "generation-instance"), instance = instances[0];
@@ -1002,7 +1055,7 @@ async function originalMaterial(project: Protocol.ProjectContext, result: Resolv
     if (scope === undefined) { const read = scopeOf(snapshot); if (!read.ok) return read; scope = read.data; observation.scopes.set(record.version, scope); }
     const target = scope.targets.find(entry => entry.id === actual.target), spec = target?.requiredRuns.find(entry => entry.id === actual.runId);
     if (target === undefined || spec === undefined || scope.pending.some(entry => entry.severity === "block")) return success(null);
-    const run: TestRun = { id: actual.runId, target: actual.target, testTdd: spec.testTdd, scenario: spec.scenario,
+    const run: TestRun = { id: actual.runId, target: actual.target, ...runTestSource(target, spec), scenario: spec.scenario,
       command: payload.command, after: [] };
     const closure = graphSources(snapshot, target, run), manifest = record.manifest;
     const source = (kind: Registry.SourceEntry["kind"], id: string): Registry.SourceEntry | null => {
@@ -1026,13 +1079,13 @@ async function originalMaterial(project: Protocol.ProjectContext, result: Resolv
     const automatic = automaticPrerequisites(snapshot, scope.targets, target);
     const recorded = sorted(manifest.sources.filter(entry => entry.kind === "command" && entry.id.startsWith("acceptance-run:") &&
       entry.id !== `acceptance-run:${run.id}`).map(entry => entry.id.slice("acceptance-run:".length)));
-    const historicalClosure = historicalGraphSources(snapshot, target, run);
+    const historicalClosure = snapshot.graphSchema === "ait-specgraph/2" ? null : historicalGraphSources(snapshot, target, run);
     const graphFor = (prerequisites: string[], graph = closure) => ({ target,
       chunks: graph.chunks.map(chunk => ({ id: chunk.id, file: chunk.file, role: chunk.role, layer: chunk.layer })),
       edges: graph.edges, artifacts: graph.artifacts, exports: graph.exports, uses: graph.uses, prerequisites });
     const graphHash = source("graph", `acceptance-closure:${run.id}`)?.sha256;
     const prerequisites = [automatic, recorded].find(candidate => automatic.every(id => candidate.includes(id)) &&
-      (graphHash === sha(canonical(graphFor(candidate))) || completeHistoricalClosure(snapshot, target, run) &&
+      (graphHash === sha(canonical(graphFor(candidate))) || historicalClosure !== null && completeHistoricalClosure(snapshot, target, run) &&
         graphHash === sha(canonical(graphFor(candidate, historicalClosure)))));
     if (prerequisites === undefined) return success(null);
     const originalRaw = await observedRaw(project, record.version, observation); if (!originalRaw.ok) return originalRaw;
@@ -1133,9 +1186,7 @@ async function collectSources(project: Protocol.ProjectContext, snapshot: Specs.
   const artifacts: ExecutionSources["artifacts"] = [];
   for (const binding of [...snapshot.artifacts].sort((a, b) => a.target.localeCompare(b.target))) {
     if (generation?.check.passed) {
-      const hashes = new Set([...generation.receipts.filter((entry): entry is Generation.WrittenReceipt => entry.active &&
-        entry.artifactAction === "write" && entry.target === binding.target && entry.tdd === binding.tdd).map(entry => entry.artifactSha256),
-      ...generation.reuses.filter(entry => entry.active && entry.target === binding.target && entry.tdd === binding.tdd).map(entry => entry.artifactSha256)]);
+      const hashes = verifiedArtifactHashes(snapshot, binding, generation);
       if (hashes.size === 1) { artifacts.push({ path: binding.target, sha256: [...hashes][0]! }); continue; }
     }
     const artifact = await Generation.inspectArtifact({ project, target: binding.target }); if (!artifact.ok) return artifact;
@@ -1325,9 +1376,12 @@ async function planFromPublicConfiguration(project: Protocol.ProjectContext, sna
   const configuredRuns: TestRun[] = [];
   const targets = new Map(scope.targets.map(target => [target.id, target]));
   for (const run of parsed.data.runs) {
-    const required = targets.get(run.testChunkId)?.requiredRuns.find(entry => entry.id === run.id);
-    if (required === undefined) return fail("ACCEPTANCE_PLAN_INVALID", `Run ${run.id} has no declared graph identity`);
-    configuredRuns.push({ id: run.id, target: run.testChunkId, testTdd: required.testTdd, scenario: required.scenario, after: run.after,
+    const target = targets.get(run.testChunkId);
+    const required = target?.requiredRuns.find(entry => entry.id === run.id);
+    if (target === undefined || required === undefined) return fail("ACCEPTANCE_PLAN_INVALID", `Run ${run.id} has no declared graph identity`);
+    if (snapshot.graphSchema === "ait-specgraph/2" && target.targetFile === undefined)
+      return fail("ACCEPTANCE_PLAN_INVALID", `TEST ${target.id} has no bound test file`, scope.pending);
+    configuredRuns.push({ id: run.id, target: run.testChunkId, ...runTestSource(target, required), scenario: required.scenario, after: run.after,
       command: { executable, cwd: project.cwd, args: windows ? ["/d", "/s", "/c", run.command] : ["-c", run.command], timeoutMs: run.timeoutMs } });
   }
   const generation = await Generation.readGenerationRecords({ project, version: { kind: "version", id: version }, observed: { snapshot } });

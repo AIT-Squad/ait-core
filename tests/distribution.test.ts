@@ -262,7 +262,9 @@ describe("module_delivery_distribution_tests", () => {
       for (const relative of ["package.json", "README.md", "docs/node-api.md", "docs/cli.md", ...runtimeFiles]) {
         expect(hash(fs.readFileSync(path.join(installed, relative))), relative).toBe(hash(fs.readFileSync(path.join(source, relative))));
       }
-      const installedEntry = fs.realpathSync(path.join(installed, "dist/src/index.js"));
+      const installedManifest = JSON.parse(fs.readFileSync(path.join(installed, "package.json"), "utf8"));
+      expect(installedManifest).toMatchObject({ name: "ait-core", version: record.version });
+      const installedEntry = fs.realpathSync(path.join(installed, installedManifest.main));
       const script = path.join(consumer, "consumer.mjs");
       fs.writeFileSync(script, `
 import assert from "node:assert/strict";
@@ -302,7 +304,9 @@ const version = "v1.0";
 const policy = core.governance.getPolicy();
 checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["chunk_readiness"], 1 | undefined>>();
 checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["context_references"], 1 | undefined>>();
+checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["direct_test_artifacts"], 1 | undefined>>();
 checkType<Equal<typeof policy, T.R<T.EffectiveGovernancePolicy>>>();
+checkType<Equal<T.VersionStatus["graph_schema"], "ait-specgraph/1" | "ait-specgraph/2" | undefined>>();
 const analysis = { protocol: "spec-evolution/1", kind: "analyze" } as const;
 const contentMode: "inline" | "references" = Math.random() > 0.5 ? "inline" : "references";
 const omitted = core.fsd.create({ id, evolution: analysis });
@@ -322,16 +326,34 @@ checkType<Equal<typeof extendedGraph, T.R<T.GraphExportResult>>>();
 const memory = core.delivery.prepare({ tddRootId: "[TDD]-one" });
 const referenceMemory = core.delivery.prepare({ tddRootId: "[TDD]-one", contentMode: "references" });
 const referenceFile = core.delivery.prepare({ tddRootId: "[TDD]-one", contentMode: "references", output: "file" });
-checkType<Equal<typeof memory, T.R<T.MemoryDelivery>>>();
-checkType<Equal<typeof referenceMemory, T.R<T.MemoryDelivery>>>();
-checkType<Equal<typeof referenceFile, T.R<T.DeliveryPointer>>>();
+checkType<Equal<typeof memory, T.R<T.TddRootDelivery<T.MemoryDelivery>>>>();
+checkType<Equal<typeof referenceMemory, T.R<T.TddRootDelivery<T.MemoryDelivery>>>>();
+checkType<Equal<typeof referenceFile, T.R<T.TddRootDelivery<T.DeliveryPointer>>>>();
+const testMemory = core.delivery.prepare({ ownerChunkId: "[TDD]-one:TEST", contentMode: "references" });
+const testFile = core.delivery.prepare({ ownerChunkId: "[FSD]-distribution:TEST", output: "file" });
+checkType<Equal<typeof testMemory, T.R<T.MemoryDelivery>>>();
+checkType<Equal<typeof testFile, T.R<T.DeliveryPointer>>>();
+// @ts-expect-error A request selects a single artifact owner.
+core.delivery.prepare({ tddRootId: "[TDD]-one", ownerChunkId: "[TDD]-one:TEST" });
+async function checkReceiptTypes() {
+  const prepared = await memory;
+  if (!prepared.ok) return;
+  const known = await core.generation.registerReceipt({ generationToken: prepared.data.generation_token });
+  if (known.ok) checkType<Equal<typeof known.data.tdd_root, string>>();
+  const token: string = prepared.data.generation_token;
+  const general = await core.generation.registerReceipt({ generationToken: token });
+  if (general.ok) {
+    checkType<Equal<typeof general.data.tdd_root, string | undefined>>();
+    if (general.data.owner_kind === "tdd-test") checkType<Equal<typeof general.data.owner_chunk_id, string>>();
+  }
+}
 checkType<Equal<T.MemoryDelivery["content"], string>>();
 const inspection = core.version.inspect({ version });
 checkType<Equal<typeof inspection, T.R<T.VersionInspection & T.EvolutionInspection>>>();
 `);
       const typed = await execute("Clean source compiler checking installed consumer declarations", consumer, fixture.env, process.execPath, [path.join(source, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--typeRoots", path.join(source, "node_modules/@types"), consumerTs], deadline);
       expect(typed.exit, typed.diagnostic).toBe(0);
-      const bin = path.join(installed, "dist/src/bin.js"), missing = await execute("Installed CLI usage error", consumer, fixture.env, process.execPath, [bin], deadline); expect(missing.exit, missing.diagnostic).toBe(1); expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      const bin = fs.realpathSync(path.join(installed, installedManifest.bin.ait)), missing = await execute("Installed CLI usage error", consumer, fixture.env, process.execPath, [bin], deadline); expect(missing.exit, missing.diagnostic).toBe(1); expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
       const initialized = await execute("Installed CLI init", consumer, fixture.env, process.execPath, [bin, "init", "--name", "distribution"], deadline); expect(initialized.exit, initialized.diagnostic).toBe(0); expect(JSON.parse(initialized.stdout)).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" } });
       const reference = fs.readFileSync(path.join(installed, "docs/node-api.md"), "utf8").replace(/\r\n/g, "\n");
       const snippets = [...reference.matchAll(/^(?<fence>\x60{3}|\x7e{3})ts\n(?<body>[\s\S]*?)^\k<fence>$/gm)].map((match) => match.groups!.body!);
@@ -351,11 +373,36 @@ checkType<Equal<typeof inspection, T.R<T.VersionInspection & T.EvolutionInspecti
       expect(capabilities.exit, capabilities.diagnostic).toBe(0);
       const capabilitiesData = JSON.parse(capabilities.stdout);
       expect(capabilitiesData).toMatchObject({ ok: true, data: { capabilities: {
-        package_version: record.version, spec_evolution: 1, chunk_readiness: 1, context_references: 1,
+        package_version: record.version, spec_evolution: 1, chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1,
       } } });
       const wrapperCapabilities = await runWrapper("Generated wrapper capabilities", ["version", "status", "--capabilities"]);
       expect(wrapperCapabilities.exit, wrapperCapabilities.diagnostic).toBe(0);
       expect(JSON.parse(wrapperCapabilities.stdout)).toEqual(capabilitiesData);
+
+      // Use the installed build to encode the historical empty baseline before opening a version.
+      const seeded = await execute("Encode the canonical historical graph", consumer, fixture.env, process.execPath,
+        ["--input-type=module", "-e", `
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [codec, graphFile] = process.argv.slice(1);
+const { encodeIndexedGraph } = await import(pathToFileURL(codec).href);
+// In the production codec, an omitted graphSchema selects ait-specgraph/1.
+const graph = encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] });
+if (!graph.ok) throw new Error("Could not encode the historical distribution graph: " + graph.error);
+fs.writeFileSync(graphFile, graph.data);
+`, path.join(installed, "dist/src/doc-model/schemas.js"), path.join(consumer, "project-docs/.meta/specgraph.yaml")], deadline);
+      expect(seeded.exit, seeded.diagnostic).toBe(0);
+      const directProject = path.join(consumer, "direct-project");
+      fs.mkdirSync(directProject);
+      const initializedDirect = await execute("Installed CLI init for the direct TEST graph", directProject, fixture.env,
+        process.execPath, [bin, "init", "--name", "distribution"], deadline);
+      expect(initializedDirect.exit, initializedDirect.diagnostic).toBe(0);
+      expect(JSON.parse(initializedDirect.stdout)).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" } });
+      const readme = fs.readFileSync(path.join(installed, "README.md"), "utf8").replace(/\r\n/g, "\n");
+      const generationExample = [...readme.matchAll(/^\x60{3}js\n([\s\S]*?)^\x60{3}$/gm)]
+        .map((match) => match[1]!).find((body) => body.includes("export async function generateArtifact("));
+      if (!generationExample) throw new Error("Installed README lacks its graph-based generation example");
+      fs.writeFileSync(path.join(consumer, "documented-generation.mjs"), generationExample);
 
       const version = "v1.0", fsd = "[FSD]-distribution";
       const discussionModule = path.join(consumer, "documented-discussion.mjs");
@@ -369,6 +416,10 @@ checkType<Equal<typeof inspection, T.R<T.VersionInspection & T.EvolutionInspecti
       fs.writeFileSync(documentScript, transpile(example) + "\nconst fixture = " + JSON.stringify({ version, fsd }) + "\n" + String.raw`
 import assert from "node:assert/strict";
 import { readFsdDiscussion } from "./documented-discussion.mjs";
+import { generateArtifact } from "./documented-generation.mjs";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 const unwrap = result => {
   assert.equal(result.ok, true, JSON.stringify(result));
   return result.data;
@@ -376,9 +427,14 @@ const unwrap = result => {
 const session = result;
 const policy = unwrap(await core.governance.getPolicy());
 const { version, fsd } = fixture;
+const graphSchema = process.argv[2];
+assert.ok(graphSchema === "ait-specgraph/1" || graphSchema === "ait-specgraph/2");
+const direct = graphSchema === "ait-specgraph/2";
 const prd = "[PRD]-distribution", requirement = prd + ":workflow", file = "prd/" + prd + ".md";
 const userRequest = "使用已安装的包读取独立发行流程。";
-assert.equal(unwrap(await core.version.create({ version })).version, version);
+const opened = unwrap(await core.version.create({ version }));
+assert.equal(opened.version, version);
+assert.equal(opened.graph_schema, graphSchema);
 const analysis = { protocol: "spec-evolution/1", kind: "analyze" };
 const initial = unwrap(await core.prd.create({ id: prd, evolution: { ...analysis, userRequest } }));
 assert.equal(initial.mode, "discussion-context");
@@ -409,18 +465,28 @@ assert.equal(references.background, inline.background);
 assert.deepEqual(references.sources, inline.sources);
 assert.deepEqual(references.changes, inline.changes);
 const fsdFile = "fsd/" + fsd + ".md", responsibility = fsd + ":workflow", test = fsd + ":TEST";
+const modulePath = "tests/distribution.module.mjs";
+const moduleCoverage = (unitTargets) => ({ test_chunk: test, kind: "module", subjects: [responsibility],
+  child_tests: [], unit_targets: unitTargets, test_tdd_roots: [], runs: [{ id: "distribution_module", scenario_chunk: test }] });
 const fsdChunks = [
   { id: fsd, role: "root", parent: null, after: null, title: "发行模块", text: "读取已安装包的规格图。" },
   { id: responsibility, role: "responsibility", parent: fsd, after: fsd, title: "读取规格", text: "读取同一版本的公开图。" },
   { id: test, role: "test", parent: fsd, after: responsibility, title: "模块 TEST", text: [
-    "1. 安装后的 Node 包根导出选定工作版本时，断言节点集合包含本轮两个 PRD 块、FSD 根、职责和本 TEST，并按 URI 核对两条 derives；缺省导出的基线节点仍为空。",
+    direct
+      ? "1. 从公开图找到模块验收代码并取得被测模块和职责的完整内容。"
+      : "1. 安装后的 Node 包根导出选定工作版本时，断言节点集合包含本轮两个 PRD 块、FSD 根、职责和本 TEST，并按 URI 核对两条 derives；缺省导出的基线节点仍为空。",
     "2. 安装后的 CLI 使用同一版本及原来源选项导出时，断言完整 JSON 结果与 Node 的同版图一致。",
     "3. 用已安装包的文档样例分别读取缺省讨论和显式引用讨论，断言 UTF-8 字节引用还原后的背景、来源及变更与内联结果一致。",
   ].join("\n") },
 ];
 const fsdGraph = { ...graphChanges,
   nodes: { set: fsdChunks.map(({ id, role, parent }) => ({ id, role, layer: "fsd", containing_chunk: parent, file: fsdFile })), remove: [] },
-  add: [{ src: prd, dst: fsd, rel: "derives" }, { src: requirement, dst: responsibility, rel: "derives" }],
+  add: direct ? [{ src: prd, dst: fsd, rel: "derives" }]
+    : [{ src: prd, dst: fsd, rel: "derives" }, { src: requirement, dst: responsibility, rel: "derives" }],
+  ...(direct ? {
+    artifacts: { set: [{ owner_chunk: test, target_file: modulePath }], remove: [] },
+    tests: { set: [moduleCoverage([])], remove: [] },
+  } : {}),
 };
 const proposed = unwrap(await core.fsd.create({ id: fsd, parent: prd, evolution: analysis }));
 const fsdWritten = unwrap(await core.fsd.create({ id: fsd, parent: prd, contextToken: proposed.context_token,
@@ -430,38 +496,190 @@ const fsdWritten = unwrap(await core.fsd.create({ id: fsd, parent: prd, contextT
   })) },
 }));
 assert.equal(fsdWritten.mode, "written");
-const graph = unwrap(await core.graph.export({ version, includePendingOrigins: true }));
-const nodes = new Map(graph.specs.map(node => [node.chunk_id, node.uri]));
-assert.deepEqual(graph.specs.map(node => node.chunk_id).sort(), [prd, requirement, fsd, responsibility, test].sort());
-for (const edge of fsdGraph.add) {
-  assert.ok(graph.edges.some(({ src, dst, rel }) => src === nodes.get(edge.src) && dst === nodes.get(edge.dst) && rel === edge.rel));
-}
 const finalDiscussion = await readFsdDiscussion(core, fsd, true);
 assert.equal(finalDiscussion.discussion.mode, "discussion-context-references");
+const expectedNodes = [prd, requirement, fsd, responsibility, test];
+const expectedEdges = [...fsdGraph.add];
+const tdd = "[TDD]-distribution_file", unitTest = tdd + ":TEST", tddFile = "tdd/" + tdd + ".md";
+const implementationPath = "src/distribution-value.mjs", unitPath = "tests/distribution.unit.mjs";
+const implementation = 'export const distributionValue = "雪 🧪";\n';
+const design = "保留被测文件的完整 Unicode 源代码。";
+if (direct) {
+  unwrap(await core.fsd.confirm());
+  const tddIntent = { id: tdd, parent: responsibility, file: tddFile };
+  const tddDiscussion = unwrap(await core.tdd.create({ ...tddIntent, evolution: analysis }));
+  const detail = { src: responsibility, dst: tdd, rel: "details" };
+  const writtenTdd = unwrap(await core.tdd.create({ ...tddIntent, contextToken: tddDiscussion.context_token,
+    evolution: { ...analysis, kind: "apply", graph: {
+      ...graphChanges,
+      nodes: { set: [
+        { id: tdd, file: tddFile, layer: "tdd", containing_chunk: null, role: "root" },
+        { id: unitTest, file: tddFile, layer: "tdd", containing_chunk: tdd, role: "test" },
+      ], remove: [] },
+      add: [detail],
+      artifacts: { set: [
+        { owner_chunk: tdd, target_file: implementationPath }, { owner_chunk: unitTest, target_file: unitPath },
+      ], remove: [] },
+      tests: { set: [moduleCoverage([unitTest]), {
+        test_chunk: unitTest, kind: "unit", subjects: [tdd], child_tests: [], unit_targets: [],
+        test_tdd_roots: [], runs: [{ id: "distribution_unit", scenario_chunk: null }],
+      }], remove: [] },
+    }, decisions: [
+      { id: tdd, action: "add", reason: "Define the tested implementation", placement: { file: tddFile, after_chunk: null },
+        content: "<!-- @id:" + tdd + " -->\n## 发行制品\n" + design + "\n" },
+      { id: unitTest, action: "add", reason: "Define its independent test", placement: { file: tddFile, after_chunk: tdd },
+        content: "<!-- @id:" + unitTest + " -->\n## 文件 TEST\n1. 检验对外值与原始 Unicode 字节。\n" },
+    ] },
+  }));
+  assert.equal(writtenTdd.mode, "written");
+  unwrap(await core.tdd.confirm());
+  expectedNodes.push(tdd, unitTest);
+  expectedEdges.push(detail);
+}
+const graph = unwrap(await core.graph.export({ version, includePendingOrigins: true }));
+const nodes = new Map(graph.specs.map(node => [node.chunk_id, node]));
+assert.deepEqual(graph.specs.map(node => node.chunk_id).sort(), expectedNodes.sort());
+assert.equal(graph.edges.length, expectedEdges.length);
+for (const edge of expectedEdges) {
+  assert.ok(graph.edges.some(({ src, dst, rel }) => src === nodes.get(edge.src).uri && dst === nodes.get(edge.dst).uri && rel === edge.rel));
+}
 assert.deepEqual(graph.pending_origins, []);
 assert.deepEqual(graph.origin_edges, []);
 assert.deepEqual(unwrap(await core.graph.export({ version })).specs, graph.specs);
 assert.deepEqual(unwrap(await core.graph.export()).specs, []);
-console.log("DISTRIBUTION_DOC=" + JSON.stringify({ session, policy, graph, discussion: finalDiscussion.discussion }));
+const status = unwrap(await core.version.status({ version }));
+assert.equal(status.graph_schema, graphSchema);
+const deliveries = [];
+let rejected;
+if (direct) {
+  const digest = (content) => createHash("sha256").update(content).digest("hex");
+  const receipt = await generateArtifact(version, implementationPath, async (delivery) => {
+    assert.equal(delivery.owner_kind, "tdd-root");
+    assert.equal(delivery.tdd_root, tdd);
+    assert.equal(delivery.target_file, implementationPath);
+    assert.equal(delivery.target_state, "absent");
+    fs.mkdirSync(path.dirname(delivery.target_file), { recursive: true });
+    fs.writeFileSync(delivery.target_file, implementation, "utf8");
+  });
+  assert.equal(receipt.tdd_root, tdd);
+  assert.equal(receipt.artifact_sha256, digest(implementation));
+  const wanted = [
+    { id: test, containing: fsd, ownerFile: fsdFile, kind: "fsd-test", target: modulePath, subjects: [responsibility], basis: [
+      fsdChunks[0].text, fsdChunks[1].text, fsdChunks[2].text.split("\n")[0],
+    ] },
+    { id: unitTest, containing: tdd, ownerFile: tddFile, kind: "tdd-test", target: unitPath, subjects: [tdd], basis: [design, implementation] },
+  ];
+  for (const owner of wanted) {
+    const node = graph.specs.find(({ metadata }) => metadata.artifact_binding?.target === owner.target);
+    assert.equal(node?.chunk_id, owner.id);
+    assert.equal(node.file, owner.ownerFile);
+    assert.equal(node.metadata.role, "test");
+    assert.equal(node.metadata.containingChunk, owner.containing);
+    assert.deepEqual(node.metadata.artifact_binding, { owner: node.chunk_id, target: owner.target });
+    assert.deepEqual(node.metadata.test_coverage.subjects, owner.subjects);
+    const delivery = unwrap(await core.delivery.prepare({ version, ownerChunkId: node.chunk_id }));
+    assert.equal(delivery.owner_chunk_id, owner.id);
+    assert.equal(delivery.owner_file, owner.ownerFile);
+    assert.equal(delivery.owner_kind, owner.kind);
+    assert.equal(delivery.target_file, owner.target);
+    assert.equal(delivery.target_state, "absent");
+    assert.equal("tdd_root" in delivery, false);
+    assert.equal(Buffer.byteLength(delivery.content, "utf8"), delivery.bytes);
+    assert.equal(digest(delivery.content), delivery.sha256);
+    for (const basis of owner.basis) assert.ok(delivery.content.includes(basis), basis);
+    if (owner.kind === "tdd-test") {
+      const tested = { tested_file: implementationPath, state: "loaded", sha256: digest(implementation), bytes: Buffer.byteLength(implementation, "utf8") };
+      assert.ok(delivery.content.includes("## Current tested artifact\n\n" + JSON.stringify(tested, null, 2)));
+      assert.ok(delivery.content.includes("### Exact current tested content\n\n" + implementation));
+    } else assert.ok(!delivery.content.includes("## Current tested artifact"));
+    deliveries.push({ ...owner, bytes: delivery.bytes, sha256: delivery.sha256 });
+  }
+  rejected = await core.delivery.prepare({ version, ownerChunkId: nodes.get(responsibility).chunk_id });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, "SPEC_INVALID");
+}
+console.log("DISTRIBUTION_DOC=" + JSON.stringify({ session, policy, graph, status, discussion: finalDiscussion.discussion, deliveries, rejected }));
 `);
-      const documentResult = await execute("Installed documentation and Node consumer", consumer, fixture.env, process.execPath, [documentScript], deadline);
-      expect(documentResult.exit, documentResult.diagnostic).toBe(0);
-      const recordLine = documentResult.stdout.split(/\r?\n/).filter((line) => line.startsWith("DISTRIBUTION_DOC="));
-      expect(recordLine).toHaveLength(1);
-      const consumed = JSON.parse(recordLine[0]!.slice("DISTRIBUTION_DOC=".length));
-      expect(consumed.session).toMatchObject({ ok: true, data: { active_version: null, phase: null, baseline_empty: true } });
-      expect(consumed.policy.capabilities).toEqual(capabilitiesData.data.capabilities);
-
-      const graphExport = await execute("Installed CLI selected version graph", consumer, fixture.env, process.execPath,
-        [bin, "specgraph", "export", "--version", version, "--include-pending-origins"], deadline);
-      expect(graphExport.exit, graphExport.diagnostic).toBe(0);
-      expect(JSON.parse(graphExport.stdout)).toEqual({ ok: true, data: consumed.graph });
+      const runInstalled = (stage: string, cwd: string, args: string[]) => execute(stage, cwd, fixture.env, process.execPath, args, deadline);
+      const readDocumentedProject = async (cwd: string, schema: "ait-specgraph/1" | "ait-specgraph/2") => {
+        const documentResult = await runInstalled("Installed documentation and Node consumer (" + schema + ")", cwd, [documentScript, schema]);
+        expect(documentResult.exit, documentResult.diagnostic).toBe(0);
+        const recordLine = documentResult.stdout.split(/\r?\n/).filter((line) => line.startsWith("DISTRIBUTION_DOC="));
+        expect(recordLine).toHaveLength(1);
+        const consumed = JSON.parse(recordLine[0]!.slice("DISTRIBUTION_DOC=".length));
+        expect(consumed.session).toMatchObject({ ok: true, data: { active_version: null, phase: null, baseline_empty: true } });
+        expect(consumed.policy.capabilities).toEqual(capabilitiesData.data.capabilities);
+        const toolPolicy = await runInstalled("Installed CLI capabilities (" + schema + ")", cwd, [bin, "version", "status", "--capabilities"]);
+        expect(toolPolicy.exit, toolPolicy.diagnostic).toBe(0);
+        expect(JSON.parse(toolPolicy.stdout).data.capabilities).toEqual(capabilitiesData.data.capabilities);
+        const versionStatus = await runInstalled("Installed CLI selected version format (" + schema + ")", cwd, [bin, "version", "status", version]);
+        expect(versionStatus.exit, versionStatus.diagnostic).toBe(0);
+        expect(JSON.parse(versionStatus.stdout)).toEqual({ ok: true, data: consumed.status });
+        expect(consumed.status.graph_schema).toBe(schema);
+        const graphExport = await runInstalled("Installed CLI selected version graph (" + schema + ")", cwd,
+          [bin, "specgraph", "export", "--version", version, "--include-pending-origins"]);
+        expect(graphExport.exit, graphExport.diagnostic).toBe(0);
+        const exported = JSON.parse(graphExport.stdout);
+        expect(exported).toEqual({ ok: true, data: consumed.graph });
+        return { consumed, cliGraph: exported.data };
+      };
+      const { consumed } = await readDocumentedProject(consumer, "ait-specgraph/1");
       const requestPath = path.join(fixture.base, "distribution-analysis.json");
       fs.writeFileSync(requestPath, JSON.stringify({ protocol: "spec-evolution/1", kind: "analyze", contentMode: "references" }), "utf8");
       const discussion = await execute("Installed CLI referenced discussion", consumer, fixture.env, process.execPath,
         [bin, "fsd", "create", fsd, "--evolution-file", requestPath], deadline);
       expect(discussion.exit, discussion.diagnostic).toBe(0);
       expect(JSON.parse(discussion.stdout)).toEqual({ ok: true, data: consumed.discussion });
+
+      const { consumed: direct, cliGraph } = await readDocumentedProject(directProject, "ait-specgraph/2");
+      expect(direct.deliveries.map((item: { kind: string }) => item.kind)).toEqual(["fsd-test", "tdd-test"]);
+      for (const owner of direct.deliveries as { id: string; ownerFile: string; kind: string; target: string; bytes: number; sha256: string; basis: string[] }[]) {
+        const matches = (cliGraph.specs as { chunk_id: string; metadata: { artifact_binding?: { target: string } } }[])
+          .filter(({ metadata }) => metadata.artifact_binding?.target === owner.target);
+        expect(matches).toHaveLength(1);
+        expect(matches[0]!.chunk_id).toBe(owner.id);
+        const prepared = await runInstalled("Installed CLI prepare " + owner.kind, directProject,
+          [bin, "codegen", "prepare", matches[0]!.chunk_id, "--version", version, "--content-mode", "references"]);
+        expect(prepared.exit, prepared.diagnostic).toBe(0);
+        const pointer = JSON.parse(prepared.stdout);
+        expect(pointer).toMatchObject({ ok: true, data: { version, owner_chunk_id: owner.id,
+          owner_file: owner.ownerFile, owner_kind: owner.kind, target_file: owner.target } });
+        expect(pointer.data).not.toHaveProperty("tdd_root");
+        const bundle = fs.readFileSync(pointer.data.bundle_path);
+        expect(bundle.byteLength).toBe(pointer.data.bytes);
+        expect(hash(bundle)).toBe(pointer.data.sha256);
+        const referenced = JSON.parse(bundle.toString("utf8")) as {
+          mode: string; texts: string[]; content_refs: { text_index: number; start_byte: number; end_byte: number }[];
+        };
+        expect(referenced.mode).toBe("generation-content-references");
+        const bytes = referenced.texts.map((value) => Buffer.from(value, "utf8"));
+        const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+        const inline = Buffer.concat(referenced.content_refs.map(({ text_index, start_byte, end_byte }) => {
+          expect([text_index, start_byte, end_byte].every(Number.isSafeInteger)).toBe(true);
+          const value = bytes[text_index];
+          expect(value).toBeDefined();
+          expect(start_byte).toBeGreaterThanOrEqual(0);
+          expect(end_byte).toBeGreaterThanOrEqual(start_byte);
+          expect(end_byte).toBeLessThanOrEqual(value!.byteLength);
+          const segment = value!.subarray(start_byte, end_byte);
+          utf8.decode(segment);
+          return segment;
+        }));
+        expect(inline.byteLength).toBe(owner.bytes);
+        expect(hash(inline)).toBe(owner.sha256);
+        const content = utf8.decode(inline);
+        for (const basis of owner.basis) expect(content).toContain(basis);
+      }
+      const rejected = await runInstalled("Installed CLI rejects a responsibility as a file owner", directProject,
+        [bin, "codegen", "prepare", fsd + ":workflow", "--version", version]);
+      expect(rejected.exit, rejected.diagnostic).toBe(1);
+      expect(JSON.parse(rejected.stdout)).toEqual(direct.rejected);
+      console.info(JSON.stringify({ distribution: {
+        name: installedManifest.name, version: installedManifest.version,
+        tarball: { file: record.filename, sha256: hash(fs.readFileSync(tarball)) },
+        node: { executable: process.execPath, version: process.version },
+        entrypoints: [installedEntry, bin, wrapper].map((file) => ({ file, sha256: hash(fs.readFileSync(file)) })),
+      } }));
     } finally { expect(sourceFacts()).toEqual(original); }
   }, distributionTestTimeout);
 });

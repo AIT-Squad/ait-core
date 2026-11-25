@@ -3,6 +3,9 @@ import { createHash } from "node:crypto";
 import {
   hashSnapshot,
   SpecsSnapshotSchema,
+  SpecsChunkSchema,
+  SpecsEdgeSchema,
+  SpecsNodeFactSchema,
   SpecsContinuationOriginSchema,
   SpecsSelectedRetirementSourceSchema,
 } from "../doc-model/schemas.js";
@@ -29,9 +32,25 @@ export type Profile =
   | "generation"
   | "interface-review";
 
+interface PrdChange {
+  chunk: Protocol.ChunkId;
+  before: Specs.Chunk | null;
+  after: Specs.Chunk;
+  confirmationId: string;
+  batchId: string;
+}
+
+interface NavigationGraph {
+  nodes: readonly Specs.NodeFact[];
+  edges: readonly Specs.Edge[];
+}
+
 export interface ResolveInput {
+  owner?: Protocol.ChunkId;
+  prdChanges?: readonly PrdChange[];
   current: Specs.Snapshot;
   before?: Specs.Snapshot;
+  navigation?: { current: NavigationGraph; before?: NavigationGraph };
   profile: Profile;
   target: Protocol.SpecFile;
   scope?: Scope extends infer T ? T extends { kind: "prd" } ? T : T & { originId?: string } : never;
@@ -111,6 +130,8 @@ export interface Impact {
 }
 
 type PlainRecord = Record<string, unknown>;
+type PrdProjection = "content" | "document" | "changes";
+
 type MutableItem = Omit<Item, "origins" | "roles"> & {
   originSet: Set<Protocol.ChunkId>;
   roleSet: Set<SourceRole>;
@@ -124,6 +145,10 @@ interface SnapshotIndex {
   documents: Map<Protocol.SpecFile, Specs.DocumentSnapshot>;
   incoming: Map<Protocol.ChunkId, Specs.Edge[]>;
   outgoing: Map<Protocol.ChunkId, Specs.Edge[]>;
+  navigation?: {
+    nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
+    nodesByFile: ReadonlyMap<Protocol.SpecFile, readonly Specs.NodeFact[]>;
+  };
   coverage: Map<Protocol.ChunkId, Specs.TestCoverage>;
   parsedDocuments: Map<Protocol.SpecFile, Protocol.Result<Specs.ParsedSpecDocument>>;
   interfaces: Map<Protocol.ChunkId, Protocol.Result<Specs.InterfaceText>>;
@@ -143,6 +168,7 @@ interface SourceIndexes {
 
 interface Closure {
   selected: Map<Protocol.ChunkId, Set<SourceRole>>;
+  navigation: Set<Protocol.ChunkId>;
   origins: Map<Protocol.ChunkId, Set<Protocol.ChunkId>>;
   edges: Specs.Edge[];
 }
@@ -315,6 +341,10 @@ function isCanonicalSpecFile(file: string): boolean {
   return specLayer(file) !== null && file.endsWith(".md");
 }
 
+function isDirectGraph(snapshot: Pick<Specs.Snapshot, "graphSchema">): boolean {
+  return snapshot.graphSchema === "ait-specgraph/2";
+}
+
 function stripRevision(snapshot: Specs.Snapshot): Omit<Specs.Snapshot, "revision"> {
   const { revision: _revision, ...semantic } = snapshot;
   return semantic;
@@ -371,7 +401,7 @@ export interface DiscussionImpactSelection {
   pendingProviders?: readonly Protocol.ChunkId[];
 }
 
-type DiscussionGraph = Pick<ConfirmedImpactGraph, "chunks" | "edges"> & {
+type DiscussionGraph = Pick<ConfirmedImpactGraph, "chunks" | "edges"> & Pick<Specs.Snapshot, "graphSchema"> & {
   artifacts: readonly Specs.ArtifactBinding[];
 } & Partial<Pick<ConfirmedImpactGraph, "testCoverage" | "interfaceExports" | "dependencyUses">>;
 
@@ -390,6 +420,7 @@ export function selectDiscussionTargets(input: {
   impact?: DiscussionImpactSelection;
 }): Protocol.Result<DiscussionTargetSelection> {
   const { snapshot, scope, confirmed, impact } = input;
+  const direct = isDirectGraph(snapshot);
   if (scope.kind === "prd") return success({ targets: [] });
   const layer = scope.kind === "tdd" ? "tdd" : "fsd";
   if (!isCanonicalSpecFile(scope.file) || specLayer(scope.file) !== layer) {
@@ -404,15 +435,22 @@ export function selectDiscussionTargets(input: {
   const nonLeafFiles = new Set<Protocol.SpecFile>();
   const childFiles = new Set<Protocol.SpecFile>();
   const rootFiles = new Set<Protocol.SpecFile>();
+  let rootDerives: Specs.Edge | undefined;
   for (const edge of snapshot.edges) {
     addMapValue(outgoing, edge.src, edge);
     if (edge.rel === "depends_on") addMapValue(consumers, edge.dst, edge);
     if (scope.kind === "tdd" && edge.rel === "details" && existing.has(edge.dst) && nodes.get(edge.dst)?.layer === "tdd") {
+      if (direct && (nodes.get(edge.dst)?.role !== "root" || nodes.get(edge.src)?.role !== "responsibility")) {
+        return failure("SOURCE_INVALID", "Direct details must lead from an FSD responsibility to the TDD root.", { file: scope.file, chunk: edge.dst });
+      }
       addMapValue(targetDetails, edge.src, edge);
     }
     if (edge.rel === "derives") {
       const target = nodes.get(edge.dst);
-      if (target?.layer === "fsd") rootFiles.add(target.file);
+      if (target?.layer === "fsd") {
+        rootFiles.add(target.file);
+        if (target.file === scope.file && target.role === "root" && nodes.get(edge.src)?.role === "root") rootDerives = edge;
+      }
     }
     if (edge.rel === "decomposes") {
       const parent = nodes.get(edge.src);
@@ -428,7 +466,7 @@ export function selectDiscussionTargets(input: {
     });
   }
   if (parent !== undefined && (scope.kind === "fsd" ? parent.layer !== "prd" :
-    parent.layer !== "fsd" || (parent.role !== "responsibility" && (scope.kind !== "tdd" || parent.role !== "test")))) {
+    parent.layer !== "fsd" || (parent.role !== "responsibility" && (direct || scope.kind !== "tdd" || parent.role !== "test")))) {
     return failure("DEPENDENCY_INVALID", `Discussion parent ${parent.id} cannot own this target.`, {
       file: scope.file, chunk: parent.id,
     });
@@ -440,8 +478,9 @@ export function selectDiscussionTargets(input: {
     if (childFiles.has(scope.file) || (rootFiles.size > 0 && !rootFiles.has(scope.file))) {
       return success({ targets: [] });
     }
-    if (parent !== undefined && !parentIsPrdRoot && !(outgoing.get(parent.id) ?? []).some((edge) =>
-      edge.rel === "derives" && existing.has(edge.dst) && nodes.get(edge.dst)?.role !== "test")) {
+    if (parent !== undefined && !parentIsPrdRoot && (direct ? rootDerives !== undefined &&
+      nodes.get(rootDerives.src)?.file !== parent.file : !(outgoing.get(parent.id) ?? []).some((edge) =>
+      edge.rel === "derives" && existing.has(edge.dst) && nodes.get(edge.dst)?.role !== "test"))) {
       return failure("DEPENDENCY_INVALID", `PRD source ${parent.id} does not own ${scope.file}.`, {
         file: scope.file, chunk: parent.id,
       });
@@ -454,6 +493,9 @@ export function selectDiscussionTargets(input: {
   }
 
   if (scope.kind === "tdd" && existing.size !== 0) {
+    if (direct && [...targetDetails.values()].reduce((count, edges) => count + edges.length, 0) > 1) {
+      return failure("TARGET_NOT_UNIQUE", `TDD file ${scope.file} must have one details source.`, { file: scope.file });
+    }
     if (parent === undefined || !targetDetails.has(parent.id)) {
       return failure("STALE_INPUT", `Discussion parent ${scope.parent} does not own existing target ${scope.file}.`, {
         file: scope.file, chunk: scope.parent,
@@ -518,6 +560,16 @@ export function selectDiscussionTargets(input: {
     if (scope.kind === "fsd") {
       if (node.layer !== "prd" || (parent !== undefined &&
         (parentIsPrdRoot ? node.file !== parent.file : node.id !== parent.id))) continue;
+      if (direct && rootDerives !== undefined && nodes.get(rootDerives.src)?.file === node.file) {
+        const hasImpact = targetStates?.some(({ sources }) => sources.some((fact) =>
+          fact.source_id === source.source && fact.batch_id === source.batchId)) === true;
+        if (!hasImpact) {
+          // The structural edge identifies the file. A concrete responsibility is
+          // only selected when the confirmed impact supplies that evidence.
+          add(source, ["Confirmed PRD change requires review of the root FSD."], impact === undefined ? rootDerives : undefined);
+        }
+        continue;
+      }
       const derives = (outgoing.get(node.id) ?? []).filter((edge) => edge.rel === "derives");
       for (const edge of derives) {
         const target = nodes.get(edge.dst);
@@ -613,7 +665,9 @@ function selectConfirmedDiscussionImpact(input: {
   targetDetails: ReadonlyMap<Protocol.ChunkId, Specs.Edge[]>;
 }): Protocol.Result<{ targets: DiscussionTarget[]; targetStates: ConfirmedImpactTarget[] }> {
   const { snapshot, scope, impact, targetDetails } = input;
+  const direct = isDirectGraph(snapshot);
   const graph: ConfirmedImpactGraph = {
+    graphSchema: snapshot.graphSchema,
     chunks: snapshot.chunks, edges: snapshot.edges,
     testCoverage: snapshot.testCoverage ?? [], interfaceExports: snapshot.interfaceExports ?? [],
     dependencyUses: snapshot.dependencyUses ?? [],
@@ -645,15 +699,20 @@ function selectConfirmedDiscussionImpact(input: {
         const reasons = proof.reasons.filter((reason) => reason.origin === source.source_id);
         const dependencies = new Set(reasons.filter((reason) => reason.relation === "depends_on")
           .map(({ from, to }) => JSON.stringify([to, from])));
-        const sourceEligible = (edge: Specs.Edge): boolean => {
+        // The /2 trace already followed the PRD chunk through its containing
+        // root. Match its actual derives edge in the corresponding graph view.
+        const derivations = direct && scope.kind === "fsd" ? new Set(reasons.filter(({ relation }) => relation === "derives")
+          .map(({ view, from, to }) => JSON.stringify([view, from, to]))) : undefined;
+        const sourceEligible = (view: SourceView, edge: Specs.Edge): boolean => {
           if (edge.rel === "depends_on") return dependencies.has(JSON.stringify([edge.src, edge.dst]));
-          if (scope.kind === "fsd") return edge.rel === "derives" && edge.src === source.source_id
+          if (scope.kind === "fsd") return edge.rel === "derives"
+            && (derivations === undefined ? edge.src === source.source_id : derivations.has(JSON.stringify([view, edge.src, edge.dst])))
             && (edge.dst === target.id || nodes.get(edge.dst)?.file === scope.file);
           if (scope.kind === "decompose") return edge.rel === "decomposes" && edge.src === scope.parent && edge.dst === scope.childRoot;
           return edge.rel === "details" && ownerIds.has(edge.src) && nodes.get(edge.dst)?.file === scope.file;
         };
-        const old = proof.beforeEdges.filter(sourceEligible);
-        const next = proof.afterEdges.filter(sourceEligible);
+        const old = proof.beforeEdges.filter((edge) => sourceEligible("before", edge));
+        const next = proof.afterEdges.filter((edge) => sourceEligible("current", edge));
         const fromSibling = scope.kind === "fsd" && rootResponsibilities.has(target.id)
           && source.reasons.some((reason) => reason.relation === "depends_on" && reason.to === target.id);
         if (fromSibling || old.some((edge) => edge.rel !== "depends_on") || next.some((edge) => edge.rel !== "depends_on")) eligible = true;
@@ -703,18 +762,34 @@ export function selectDiscussionSourceFiles(input: {
   }
   const seeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
   for (const id of input.targetChunks) if (nodes.has(id)) addRole(seeds, id, "target");
-  if (scope.parent !== undefined && nodes.has(scope.parent)) addRole(seeds, scope.parent, "ancestor");
+  const targetNodes = snapshot.chunks.filter(({ file }) => file === scope.file);
   const files = new Set<Protocol.SpecFile>();
-  if (snapshot.chunks.some((chunk) => chunk.file === scope.file)) files.add(scope.file);
+  if (targetNodes.length !== 0) files.add(scope.file);
+  if (isDirectGraph(snapshot) && targetNodes.length !== 0) {
+    // Historical files must select material under their recorded parent.
+    const roots = targetNodes.filter(({ role, containingChunk }) => role === "root" && containingChunk === null);
+    if (roots.length !== 1) {
+      return failure("SOURCE_INVALID", `Discussion target ${scope.file} does not have exactly one real root.`, { file: scope.file });
+    }
+    if (seeds.size === 0) addRole(seeds, roots[0]!.id, "ancestor");
+  }
+  const parent = scope.parent === undefined ? undefined : nodes.get(scope.parent);
+  if (parent !== undefined && (!isDirectGraph(snapshot) || targetNodes.length === 0 || parent.layer === "prd")) {
+    addRole(seeds, parent.id, "ancestor");
+  }
   if (seeds.size === 0) {
     for (const chunk of snapshot.chunks) {
       if (chunk.layer === "prd" && chunk.role === "root" && chunk.containingChunk === null) addRole(seeds, chunk.id, "ancestor");
     }
   }
-  const upstream = walkUpstream({ view: "current", chunks: nodes, incoming }, seeds);
+  const upstream = walkUpstream({ view: "current", chunks: nodes, incoming, graphSchema: snapshot.graphSchema }, seeds);
   if (!upstream.ok) return upstream;
-  const closure = new Set(upstream.data.selected.keys());
-  for (const id of closure) files.add(nodes.get(id)!.file);
+  const fullPrd = scope.kind === "fsd" && !upstream.data.edges.some((edge) => edge.rel === "decomposes");
+  const closure = new Set([...upstream.data.selected.keys()].filter((id) => !upstream.data.navigation.has(id)));
+  for (const id of closure) {
+    const node = nodes.get(id)!;
+    if (!isDirectGraph(snapshot) || node.layer !== "prd" || fullPrd) files.add(node.file);
+  }
   const projected = walkDependencyFiles({ snapshot, nodes, outgoing, closure, files });
   if (!projected.ok) return projected;
   return success(sortedUnique(files));
@@ -794,27 +869,8 @@ function buildIndex(view: SourceView, snapshot: Specs.Snapshot): Protocol.Result
     documents.set(document.file, document);
   }
 
-  const incoming = new Map<Protocol.ChunkId, Specs.Edge[]>();
-  const outgoing = new Map<Protocol.ChunkId, Specs.Edge[]>();
-  const seenEdges = new Set<string>();
-  for (const edge of snapshot.edges) {
-    const identity = edgeIdentity(edge);
-    if (seenEdges.has(identity)) {
-      return failure("SOURCE_INVALID", `${view} snapshot contains duplicate edge ${edge.src} -> ${edge.dst}.`, {
-        chunk: edge.src,
-        field: `${view}.edges`,
-      });
-    }
-    if (!chunks.has(edge.src) || !chunks.has(edge.dst)) {
-      return failure("SOURCE_INVALID", `${view} edge ${edge.src} -> ${edge.dst} has a missing endpoint.`, {
-        chunk: chunks.has(edge.src) ? edge.dst : edge.src,
-        field: `${view}.edges`,
-      });
-    }
-    seenEdges.add(identity);
-    addMapValue(incoming, edge.dst, edge);
-    addMapValue(outgoing, edge.src, edge);
-  }
+  const edges = indexEdges(view, snapshot.edges, chunks, `${view}.edges`);
+  if (!edges.ok) return edges;
 
   const coverage = new Map<Protocol.ChunkId, Specs.TestCoverage>();
   for (const record of snapshot.testCoverage) {
@@ -832,12 +888,91 @@ function buildIndex(view: SourceView, snapshot: Specs.Snapshot): Protocol.Result
     chunks,
     chunksByFile,
     documents,
-    incoming,
-    outgoing,
+    incoming: edges.data.incoming,
+    outgoing: edges.data.outgoing,
     coverage,
     parsedDocuments: new Map(),
     interfaces: new Map(),
   });
+}
+
+function indexEdges(
+  view: SourceView,
+  edges: readonly Specs.Edge[],
+  nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>,
+  field: string,
+): Protocol.Result<Pick<SnapshotIndex, "incoming" | "outgoing"> & { identities: Set<string> }> {
+  const incoming = new Map<Protocol.ChunkId, Specs.Edge[]>();
+  const outgoing = new Map<Protocol.ChunkId, Specs.Edge[]>();
+  const identities = new Set<string>();
+  for (const edge of edges) {
+    const identity = edgeIdentity(edge);
+    if (identities.has(identity)) {
+      return failure("SOURCE_INVALID", `${view} snapshot contains duplicate edge ${edge.src} -> ${edge.dst}.`, { chunk: edge.src, field });
+    }
+    if (!nodes.has(edge.src) || !nodes.has(edge.dst)) {
+      return failure("SOURCE_INVALID", `${view} edge ${edge.src} -> ${edge.dst} has a missing endpoint.`, {
+        chunk: nodes.has(edge.src) ? edge.dst : edge.src, field,
+      });
+    }
+    identities.add(identity);
+    addMapValue(incoming, edge.dst, edge);
+    addMapValue(outgoing, edge.src, edge);
+  }
+  return success({ incoming, outgoing, identities });
+}
+
+function withDiscussionNavigation(index: SnapshotIndex, value: unknown): Protocol.Result<SnapshotIndex> {
+  if (value === undefined || !isDirectGraph(index.snapshot)) return success(index);
+  const field = `input.navigation.${index.view}`;
+  const graph = ownRecord(value, ["nodes", "edges"], [], field);
+  if (!graph.ok) return graph;
+  const nodeValues = denseArray(graph.data.nodes, `${field}.nodes`);
+  if (!nodeValues.ok) return nodeValues;
+  const edgeValues = denseArray(graph.data.edges, `${field}.edges`);
+  if (!edgeValues.ok) return edgeValues;
+
+  const nodes = new Map<Protocol.ChunkId, Specs.NodeFact>();
+  const nodesByFile = new Map<Protocol.SpecFile, Specs.NodeFact[]>();
+  for (const value of nodeValues.data) {
+    const parsed = SpecsNodeFactSchema.safeParse(value);
+    if (!parsed.success) return failure("SOURCE_INVALID", `${index.view} navigation requires valid node facts.`, { field: `${field}.nodes` });
+    const node = parsed.data;
+    if (nodes.has(node.id) || !isCanonicalSpecFile(node.file) || specLayer(node.file) !== node.layer ||
+      (node.role === "root") !== (node.containingChunk === null)) {
+      return failure("SOURCE_INVALID", `${index.view} navigation contains an invalid or duplicate node ${node.id}.`, {
+        file: node.file, chunk: node.id, field: `${field}.nodes`,
+      });
+    }
+    nodes.set(node.id, node);
+    addMapValue(nodesByFile, node.file, node);
+  }
+  for (const chunk of index.chunks.values()) {
+    const node = nodes.get(chunk.id);
+    if (node === undefined || node.file !== chunk.file || node.layer !== chunk.layer ||
+      node.role !== chunk.role || node.containingChunk !== chunk.containingChunk) {
+      return failure("SOURCE_INVALID", `${index.view} navigation does not match the loaded chunk ${chunk.id}.`, {
+        file: chunk.file, chunk: chunk.id, field: `${field}.nodes`,
+      });
+    }
+  }
+
+  const edges: Specs.Edge[] = [];
+  for (const value of edgeValues.data) {
+    const parsed = SpecsEdgeSchema.safeParse(value);
+    if (!parsed.success) return failure("SOURCE_INVALID", `${index.view} navigation requires valid edges.`, { field: `${field}.edges` });
+    edges.push(parsed.data);
+  }
+  const linked = indexEdges(index.view, edges, nodes, `${field}.edges`);
+  if (!linked.ok) return linked;
+  for (const edge of index.snapshot.edges) {
+    if (!linked.data.identities.has(edgeIdentity(edge))) {
+      return failure("SOURCE_INVALID", `${index.view} navigation omits a loaded relation ${edge.src} -> ${edge.dst}.`, {
+        chunk: edge.dst, field: `${field}.edges`,
+      });
+    }
+  }
+  return success({ ...index, incoming: linked.data.incoming, outgoing: linked.data.outgoing, navigation: { nodes, nodesByFile } });
 }
 
 function migrationSourceIndex(snapshot: Specs.Snapshot): Protocol.Result<SnapshotIndex | null> {
@@ -853,7 +988,7 @@ function migrationSourceIndex(snapshot: Specs.Snapshot): Protocol.Result<Snapsho
     });
   }
   const sourceSnapshot: Specs.Snapshot = {
-    profile: "legacy-v019",
+    profile: migration.sourceProfile ?? "legacy-v019",
     project: snapshot.project,
     version,
     revision: migration.baselineFingerprint,
@@ -944,11 +1079,20 @@ function loadDocument(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.R
 function indexedFileChunks(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Result<Specs.Chunk[]> {
   const chunks = index.chunksByFile.get(file) ?? [];
   const hasDocument = index.documents.has(file);
-  if (chunks.length === 0 && !hasDocument) return success([]);
+  if (chunks.length === 0 && !hasDocument) {
+    return index.navigation?.nodesByFile.has(file) === true
+      ? failure("SOURCE_MISSING", `${index.view} source document ${file} is missing.`, { file, field: `${index.view}.documents` })
+      : success([]);
+  }
   if (chunks.length === 0 || !hasDocument) {
     return failure("SOURCE_INVALID", `${index.view} SpecFile ${file} has incomplete document/chunk state.`, {
       file,
       field: chunks.length === 0 ? `${index.view}.chunks` : `${index.view}.documents`,
+    });
+  }
+  if (index.navigation !== undefined && index.navigation.nodesByFile.get(file)?.length !== chunks.length) {
+    return failure("SOURCE_INVALID", `${index.view} SpecFile ${file} does not match its navigation membership.`, {
+      file, field: `${index.view}.chunks`,
     });
   }
   return success(chunks);
@@ -1022,6 +1166,10 @@ function publicInterface(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.R
 
 function sourceVersionKey(version: Protocol.VersionRef): string {
   return version.kind === "baseline" ? "baseline" : `version:${version.id}`;
+}
+
+function sameSource(left: Protocol.Source, right: Protocol.Source): boolean {
+  return left.file === right.file && left.chunk === right.chunk && left.sha256 === right.sha256 && sameVersion(left.version, right.version);
 }
 
 function copySource(source: Protocol.Source): Protocol.Source {
@@ -1170,6 +1318,16 @@ class SourceCollector {
     return success(null);
   }
 
+  addPrdChange(view: SourceView, chunk: Specs.Chunk): void {
+    for (const item of this.documents.values()) {
+      if (item.view === view && item.coveredChunks.some((source) => sameSource(source, chunk.source))) {
+        this.merge(item, [chunk.id], ["requirement"]);
+        return;
+      }
+    }
+    this.add(view, chunk.source, "content", [], chunk.content, [chunk.id], ["requirement"]);
+  }
+
   addInterface(
     index: SnapshotIndex,
     projected: Exclude<Specs.InterfaceText, { state: "missing" }>,
@@ -1229,12 +1387,22 @@ function addLink(
   else children.add(child);
 }
 
+function isDirectStructuralParent(child: Specs.NodeFact, parent: Specs.NodeFact | undefined, relation: Protocol.Relation): boolean {
+  if (relation === "derives") {
+    return child.layer === "fsd" && parent?.layer === "prd" && parent.role === "root" && parent.containingChunk === null;
+  }
+  return parent?.layer === "fsd" && parent.role === "responsibility" && parent.file !== child.file &&
+    (child.layer === "tdd" ? relation === "details" : relation === "decomposes");
+}
+
 function walkUpstream(
   index: { view: SourceView; chunks: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
-    incoming: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]> },
+    incoming: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]>;
+    graphSchema?: Specs.Snapshot["graphSchema"] },
   seeds: Map<Protocol.ChunkId, Set<SourceRole>>,
 ): Protocol.Result<Closure> {
   const selected = new Map<Protocol.ChunkId, Set<SourceRole>>();
+  const navigation = new Set<Protocol.ChunkId>();
   const links = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
   const traversed = new Map<string, Specs.Edge>();
   const queue: Protocol.ChunkId[] = [];
@@ -1256,19 +1424,42 @@ function walkUpstream(
     expanded.add(id);
     if (chunk.containingChunk !== null) {
       const container = index.chunks.get(chunk.containingChunk);
-      if (container === undefined || container.file !== chunk.file) {
+      if (container === undefined || container.file !== chunk.file || (isDirectGraph(index) &&
+        (container.layer !== chunk.layer || container.role !== "root" || container.containingChunk !== null))) {
         return failure("SOURCE_INVALID", `${index.view} chunk ${id} has an invalid containing chunk.`, {
           file: chunk.file,
           chunk: id,
           field: `${index.view}.chunks.containingChunk`,
         });
       }
+      if (isDirectGraph(index) && container.layer !== "prd" && !seeds.has(container.id)) {
+        navigation.add(container.id);
+      }
       addRole(selected, container.id, "ancestor");
       addLink(links, container.id, id);
       queue.push(container.id);
     }
-    for (const edge of index.incoming.get(id) ?? []) {
-      if (!STRUCTURAL_RELATIONS.has(edge.rel)) continue;
+    const structural = (index.incoming.get(id) ?? []).filter((edge) => STRUCTURAL_RELATIONS.has(edge.rel));
+    if (isDirectGraph(index) && chunk.layer === "prd" && structural.length !== 0) {
+      return failure("SOURCE_INVALID", `${index.view} PRD chunk ${id} cannot have a structural parent.`, {
+        file: chunk.file, chunk: id, field: `${index.view}.edges`,
+      });
+    }
+    if (isDirectGraph(index) && chunk.layer !== "prd") {
+      const relationship = structural[0];
+      if (chunk.role === "root" && structural.length !== 1) {
+        return failure(structural.length === 0 ? "SOURCE_MISSING" : "TARGET_NOT_UNIQUE", `${index.view} root ${id} needs one structural parent.`, {
+          file: chunk.file, chunk: id, field: `${index.view}.edges`,
+        });
+      }
+      if ((chunk.role !== "root" && relationship !== undefined) || (relationship !== undefined &&
+        !isDirectStructuralParent(chunk, index.chunks.get(relationship.src), relationship.rel))) {
+        return failure("SOURCE_INVALID", `${index.view} chunk ${id} has an invalid structural parent.`, {
+          file: chunk.file, chunk: id, field: `${index.view}.edges`,
+        });
+      }
+    }
+    for (const edge of structural) {
       traversed.set(edgeIdentity(edge), edge);
       addRole(selected, edge.src, "ancestor");
       addLink(links, edge.src, id);
@@ -1304,7 +1495,7 @@ function walkUpstream(
       });
     }
   }
-  return success({ selected, origins, edges: [...traversed.values()] });
+  return success({ selected, navigation, origins, edges: [...traversed.values()] });
 }
 
 function interfaceWithTypes(input: {
@@ -1445,18 +1636,29 @@ function expandDependencies(input: {
   closure: Closure;
   collector: SourceCollector;
   state: SelectionState;
-  prdProjection: "content" | "document";
+  prdProjection: PrdProjection;
   restrictUses?: boolean;
 }): Protocol.Result<null> {
   const queue: { boundary: Protocol.ChunkId; origin: Protocol.ChunkId }[] = [];
+  const nodes = input.index.navigation?.nodes ?? input.index.chunks;
   for (const [id, origins] of input.closure.origins) {
-    if (input.index.chunks.get(id)?.layer !== "fsd") continue;
+    if (nodes.get(id)?.layer !== "fsd" || input.closure.navigation.has(id)) continue;
     for (const origin of origins) queue.push({ boundary: id, origin });
   }
-  return visitDependencyProviders({ nodes: input.index.chunks, outgoing: input.index.outgoing,
+  return visitDependencyProviders({ nodes, outgoing: input.index.outgoing,
     uses: input.index.snapshot.dependencyUses, seeds: queue,
     ...(input.restrictUses ? { selected: input.closure.selected } : {}),
     visit({ edge, provider, origin, uses, queue }) {
+      if (input.index.navigation !== undefined) {
+        const consumer = nodes.get(edge.src)!;
+        if (consumer.id === provider.id || consumer.layer !== "fsd" || consumer.role !== "responsibility" ||
+          provider.role !== "responsibility" || consumer.file !== provider.file || consumer.containingChunk === null ||
+          consumer.containingChunk !== provider.containingChunk) {
+          return failure("DEPENDENCY_INVALID", `Dependency ${edge.src} -> ${edge.dst} does not connect sibling FSD responsibilities.`, {
+            chunk: edge.dst, field: `input.navigation.${input.index.view}.edges`,
+          });
+        }
+      }
       input.collector.addEdge(input.index.view, edge);
       input.state.evidence.add(canonical({ view: input.index.view, dependencyEdge: edge }));
       const symbols = new Set<string>();
@@ -1478,6 +1680,7 @@ function expandDependencies(input: {
           for (const originalEdge of upstream.data.edges) input.collector.addEdge(input.index.view, originalEdge);
           for (const [id, roles] of upstream.data.selected) {
             const chunk = input.index.chunks.get(id)!;
+            if (chunk.layer === "prd" && input.prdProjection === "changes") continue;
             const origins = new Set([origin, ...upstream.data.origins.get(id)!]);
             const sourceRoles = new Set(roles);
             if (chunk.layer === "prd") sourceRoles.add("requirement");
@@ -1515,23 +1718,26 @@ function collectClosure(input: {
   state: SelectionState;
   seeds: Map<Protocol.ChunkId, Set<SourceRole>>;
   fullDocuments: Set<Protocol.SpecFile>;
-  prdProjection: "content" | "document";
+  prdProjection: PrdProjection;
   suppressContent?: ReadonlySet<Protocol.ChunkId>;
   childBoundaries?: ReadonlySet<Protocol.ChunkId>;
   restrictUses?: boolean;
 }): Protocol.Result<Closure> {
-  const closure = walkUpstream(input.index, input.seeds);
+  const nodes = input.index.navigation?.nodes ?? input.index.chunks;
+  const closure = walkUpstream({ view: input.index.view, chunks: nodes, incoming: input.index.incoming,
+    graphSchema: input.index.snapshot.graphSchema }, input.seeds);
   if (!closure.ok) return closure;
   for (const edge of closure.data.edges) input.collector.addEdge(input.index.view, edge);
   for (const [id, roles] of closure.data.selected) {
-    const chunk = input.index.chunks.get(id)!;
+    const chunk = nodes.get(id)!;
     const origins = closure.data.origins.get(id)!;
     const effectiveRoles = new Set(roles);
     if (chunk.layer === "prd") effectiveRoles.add("requirement");
     let added: Protocol.Result<null>;
     if ((chunk.layer === "prd" && input.prdProjection === "document") || input.fullDocuments.has(chunk.file)) {
       added = input.collector.addDocument(input.index, chunk.file, origins, effectiveRoles);
-    } else if (input.suppressContent?.has(id) === true) {
+    } else if (closure.data.navigation.has(id) || input.suppressContent?.has(id) === true ||
+      (input.prdProjection === "changes" && chunk.layer === "prd")) {
       added = success(null);
     } else {
       added = input.collector.addContent(input.index, id, origins, effectiveRoles);
@@ -1550,6 +1756,11 @@ function collectClosure(input: {
   for (const boundary of input.childBoundaries ?? []) {
     const origins = closure.data.origins.get(boundary);
     if (origins === undefined) continue;
+    if (isDirectGraph(input.index.snapshot)) {
+      const section = publicInterface(input.index, boundary);
+      if (!section.ok) return section;
+      if (section.data.state === "missing" && !input.index.snapshot.interfaceExports.some((entry) => entry.boundary === boundary)) continue;
+    }
     const projected = interfaceWithTypes({
       index: input.index,
       collector: input.collector,
@@ -1671,6 +1882,115 @@ function generationTestSeeds(input: {
   return success(null);
 }
 
+function generationOwner(index: SnapshotIndex, target: Protocol.SpecFile, owner?: Protocol.ChunkId): Protocol.Result<Specs.Chunk> {
+  if (owner === undefined && specLayer(target) !== "tdd") {
+    return failure("USAGE_ERROR", "An FSD generation target requires its TEST owner.", { file: target, field: "input.owner" });
+  }
+  const resolved = resolveArtifact(owner === undefined
+    ? { snapshot: index.snapshot, tdd: target }
+    : { snapshot: index.snapshot, owner });
+  if (!resolved.ok) return resolved;
+  const selected = index.chunks.get(resolved.data.owner)!;
+  if (selected.file !== target) {
+    return failure("USAGE_ERROR", "Generation owner does not belong to target.", { file: target, chunk: selected.id, field: "input.owner" });
+  }
+  return success(selected);
+}
+
+function collectDirectGeneration(input: {
+  index: SnapshotIndex;
+  target: Protocol.SpecFile;
+  owner?: Protocol.ChunkId | undefined;
+  collector: SourceCollector;
+  state: SelectionState;
+  prdProjection: "content" | "changes";
+}): Protocol.Result<Closure> {
+  const { index, target, collector, state } = input;
+  const selected = generationOwner(index, target, input.owner);
+  if (!selected.ok) return selected;
+  const owner = selected.data;
+  const seeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
+  const fullDocuments = new Set<Protocol.SpecFile>();
+  const childBoundaries = new Set<Protocol.ChunkId>();
+  addSeed(seeds, owner.id, "target");
+  if (owner.layer === "tdd") {
+    const chunks = addFileSeeds(index, target, seeds, owner.role === "test" ? "test" : "target");
+    if (!chunks.ok) return chunks;
+    fullDocuments.add(target);
+  }
+  if (owner.role === "test") {
+    const root = rootOfFile(index, owner.file);
+    if (!root.ok) return root;
+    addSeed(seeds, root.data.id, "test");
+    addSeed(seeds, owner.id, "test");
+    const coverage = index.coverage.get(owner.id);
+    if (coverage === undefined || coverage.requiredRuns.length === 0) {
+      return failure("SOURCE_MISSING", `TEST ${owner.id} has no complete test coverage.`, { file: target, chunk: owner.id });
+    }
+    state.evidence.add(canonical({ view: index.view, testCoverage: coverage }));
+    if (owner.layer === "tdd") {
+      if (coverage.kind !== "unit" || coverage.subjects.length !== 1 || coverage.subjects[0] !== root.data.id ||
+          coverage.childTests.length !== 0 || coverage.unitTargets.length !== 0 ||
+          coverage.requiredRuns.some((run) => run.scenario !== null)) {
+        return failure("SOURCE_INVALID", `TEST ${owner.id} must cover its own TDD root.`, { file: target, chunk: owner.id });
+      }
+      const tested = generationOwner(index, owner.file, root.data.id);
+      if (!tested.ok) return tested;
+    } else {
+      if (coverage.kind !== "module") {
+        return failure("SOURCE_INVALID", `TEST ${owner.id} requires module coverage.`, { file: target, chunk: owner.id });
+      }
+      const responsibilities = (index.chunksByFile.get(target) ?? []).filter((chunk) => chunk.role === "responsibility");
+      const covered = new Set(coverage.subjects);
+      for (const responsibility of responsibilities) {
+        if (!covered.has(responsibility.id)) {
+          return failure("SOURCE_INVALID", `TEST ${owner.id} omits module responsibility ${responsibility.id}.`, {
+            file: target, chunk: responsibility.id, field: "testCoverage.subjects",
+          });
+        }
+        addSeed(seeds, responsibility.id, "test");
+      }
+      for (const subject of coverage.subjects) {
+        const chunk = index.chunks.get(subject);
+        if (chunk === undefined || chunk.role === "test") {
+          return failure("SOURCE_INVALID", `TEST ${owner.id} has an invalid subject ${subject}.`, { file: target, chunk: subject });
+        }
+      }
+      for (const { scenario } of coverage.requiredRuns) {
+        if (scenario === null) continue;
+        const chunk = index.chunks.get(scenario);
+        if (chunk?.file !== target || chunk.role === "root") {
+          return failure("SOURCE_INVALID", `TEST ${owner.id} has an invalid module scenario ${scenario}.`, { file: target, chunk: scenario });
+        }
+        addSeed(seeds, scenario, "test");
+      }
+      for (const childId of coverage.childTests) {
+        const child = index.chunks.get(childId);
+        const childRoot = child?.containingChunk == null ? undefined : index.chunks.get(child.containingChunk);
+        const parentEdge = childRoot === undefined ? undefined : (index.incoming.get(childRoot.id) ?? []).find((edge) =>
+          edge.rel === "decomposes" && index.chunks.get(edge.src)?.file === target);
+        const parent = parentEdge === undefined ? undefined : index.chunks.get(parentEdge.src);
+        if (child?.layer !== "fsd" || child.role !== "test" || childRoot?.role !== "root" || parent?.role !== "responsibility") {
+          return failure("SOURCE_INVALID", `TEST ${owner.id} references invalid direct child TEST ${childId}.`, { file: target, chunk: childId });
+        }
+        addSeed(seeds, child.id, "test");
+        childBoundaries.add(childRoot.id);
+        childBoundaries.add(parent.id);
+      }
+      for (const unitId of coverage.unitTargets) {
+        const unit = index.chunks.get(unitId);
+        const parent = unit?.containingChunk == null ? undefined : (index.incoming.get(unit.containingChunk) ?? []).find((edge) =>
+          edge.rel === "details" && index.chunks.get(edge.src)?.file === target);
+        if (unit?.layer !== "tdd" || unit.role !== "test" || parent === undefined) {
+          return failure("SOURCE_INVALID", `TEST ${owner.id} references invalid covered unit TEST ${unitId}.`, { file: target, chunk: unitId });
+        }
+      }
+    }
+  }
+  return collectClosure({ index, collector, state, seeds, fullDocuments, childBoundaries, prdProjection: input.prdProjection,
+    restrictUses: true });
+}
+
 function collectExistingTarget(input: {
   index: SnapshotIndex;
   target: Protocol.SpecFile;
@@ -1679,7 +1999,13 @@ function collectExistingTarget(input: {
   state: SelectionState;
   discussionTargets?: ReadonlySet<Protocol.ChunkId>;
   discussionScope?: Exclude<Scope, { kind: "prd" }>;
+  owner?: Protocol.ChunkId | undefined;
+  prdProjection?: PrdProjection;
 }): Protocol.Result<Closure> {
+  const direct = isDirectGraph(input.index.snapshot);
+  if (direct && input.profile === "generation") {
+    return collectDirectGeneration({ ...input, prdProjection: input.prdProjection === "changes" ? "changes" : "content" });
+  }
   const seeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
   const fullDocuments = new Set<Protocol.SpecFile>();
   const childBoundaries = new Set<Protocol.ChunkId>();
@@ -1696,12 +2022,20 @@ function collectExistingTarget(input: {
   if (input.profile !== "interface-review") fullDocuments.add(input.target);
   if (input.discussionTargets !== undefined) {
     const scope = input.discussionScope;
-    if (scope?.parent !== undefined && input.index.chunks.has(scope.parent)) addSeed(seeds, scope.parent, "ancestor");
+    const nodes = input.index.navigation?.nodes ?? input.index.chunks;
+    // The previous target leads to its own parent through its own graph.
+    const parent = scope?.parent === undefined ? undefined : nodes.get(scope.parent);
+    if (parent !== undefined && (input.index.navigation === undefined || input.index.view === "current" || parent.layer === "prd")) {
+      addSeed(seeds, parent.id, "ancestor");
+    }
     if (!chunks.data.some((chunk) => input.discussionTargets!.has(chunk.id))) {
       const root = rootOfFile(input.index, input.target);
       if (!root.ok) return root;
-      const captured = input.collector.addDocument(input.index, input.target, [root.data.id], ["ancestor"]);
-      if (!captured.ok) return captured;
+      if (direct) addSeed(seeds, root.data.id, "ancestor");
+      else {
+        const captured = input.collector.addDocument(input.index, input.target, [root.data.id], ["ancestor"]);
+        if (!captured.ok) return captured;
+      }
     }
     if (seeds.size === 0) {
       const prd = uniquePrdFile(input.index);
@@ -1734,7 +2068,7 @@ function collectExistingTarget(input: {
     state: input.state,
     seeds,
     fullDocuments,
-    prdProjection: input.profile === "generation" ? "content" : "document",
+    prdProjection: input.prdProjection ?? (input.profile === "generation" ? "content" : "document"),
     ...(suppressContent === undefined ? {} : { suppressContent }),
     childBoundaries,
     ...(input.discussionTargets === undefined ? {} : { restrictUses: true }),
@@ -1788,6 +2122,8 @@ function validateScope(
   const parent = base.data.parent;
   const childRoot = base.data.childRoot;
   const originId = base.data.originId;
+  const nodes = index.navigation?.nodes ?? index.chunks;
+  const nodesByFile = index.navigation?.nodesByFile ?? index.chunksByFile;
   if (originId !== undefined && (typeof originId !== "string" || !/^po-[0-9a-f]{64}$/.test(originId))) {
     return failure("USAGE_ERROR", "scope.originId must be an exact pending origin identity.", { field: "input.scope.originId" });
   }
@@ -1811,7 +2147,7 @@ function validateScope(
     if (specLayer(target) !== "fsd" || childRoot !== undefined) {
       return failure("USAGE_ERROR", "fsd scope is invalid for target.", { field: "input.scope" });
     }
-    if (parent !== undefined && !index.chunks.has(parent as string)) {
+    if (parent !== undefined && !nodes.has(parent as string)) {
       return failure("SOURCE_MISSING", `scope parent ${String(parent)} is missing.`, {
         chunk: parent as string,
         field: "input.scope.parent",
@@ -1820,12 +2156,12 @@ function validateScope(
     if (targetExists && typeof parent === "string") {
       const root = rootOfFile(index, target);
       if (!root.ok) return root;
-      const anchor = index.chunks.get(parent)!;
+      const anchor = nodes.get(parent)!;
       const fromPrdFile = anchor.layer === "prd" && anchor.role === "root" && anchor.containingChunk === null;
       const linked = anchor.layer === "prd"
-        ? (index.chunksByFile.get(target) ?? []).some((chunk) => chunk.role !== "test" &&
+        ? (nodesByFile.get(target) ?? []).some((chunk) => chunk.role !== "test" &&
           (index.incoming.get(chunk.id) ?? []).some((edge) => edge.rel === "derives" &&
-            (fromPrdFile ? index.chunks.get(edge.src)?.file === anchor.file : edge.src === parent)))
+            (fromPrdFile || isDirectGraph(index.snapshot) ? nodes.get(edge.src)?.file === anchor.file : edge.src === parent)))
         : (index.outgoing.get(parent) ?? []).some((edge) => edge.dst === root.data.id && edge.rel === "decomposes");
       if (!linked) {
         return failure("STALE_INPUT", `scope parent ${parent} does not own existing target ${target}.`, {
@@ -1843,13 +2179,17 @@ function validateScope(
         field: "input.scope",
       });
     }
-    if (!index.chunks.has(parent)) {
+    const parentNode = nodes.get(parent);
+    if (parentNode === undefined) {
       return failure("SOURCE_MISSING", `scope parent ${parent} is missing.`, {
         chunk: parent,
         field: "input.scope.parent",
       });
     }
-    if (!targetExists && index.chunks.has(childRoot)) {
+    if (index.navigation !== undefined && (parentNode.layer !== "fsd" || parentNode.role !== "responsibility" || parentNode.file === target)) {
+      return failure("DEPENDENCY_INVALID", "Direct decomposition requires an owning FSD responsibility.", { file: target, chunk: parent });
+    }
+    if (!targetExists && nodes.has(childRoot)) {
       return failure("USAGE_ERROR", `scope childRoot ${childRoot} already exists.`, {
         chunk: childRoot,
         field: "input.scope.childRoot",
@@ -1873,14 +2213,18 @@ function validateScope(
   if (specLayer(target) !== "tdd" || typeof parent !== "string" || childRoot !== undefined) {
     return failure("USAGE_ERROR", "tdd scope requires parent and a TDD file.", { field: "input.scope" });
   }
-  if (!index.chunks.has(parent)) {
+  const parentNode = nodes.get(parent);
+  if (parentNode === undefined) {
     return failure("SOURCE_MISSING", `scope parent ${parent} is missing.`, {
       chunk: parent,
       field: "input.scope.parent",
     });
   }
+  if (isDirectGraph(index.snapshot) && (parentNode.layer !== "fsd" || parentNode.role !== "responsibility")) {
+    return failure("DEPENDENCY_INVALID", "A direct TDD requires a leaf FSD responsibility as its parent.", { file: target, chunk: parent });
+  }
   if (targetExists) {
-    const targetIds = new Set(index.chunksByFile.get(target)?.map((chunk) => chunk.id) ?? []);
+    const targetIds = new Set(nodesByFile.get(target)?.map((chunk) => chunk.id) ?? []);
     const linked = (index.outgoing.get(parent) ?? []).some((edge) =>
       edge.rel === "details" && targetIds.has(edge.dst));
     if (!linked) {
@@ -1908,7 +2252,7 @@ function seedsForMissingTarget(
     addSeed(seeds, scope.parent, "ancestor");
     return success(seeds);
   }
-  const roots = [...index.chunks.values()].filter((chunk) =>
+  const roots = [...(index.navigation?.nodes ?? index.chunks).values()].filter((chunk) =>
     chunk.layer === "prd" && chunk.role === "root" && chunk.containingChunk === null);
   if (roots.length !== 1) {
     return failure("SOURCE_MISSING", "A new root FSD requires one real PRD root anchor.", {
@@ -1922,6 +2266,7 @@ function seedsForMissingTarget(
 function collectMissingTarget(input: {
   index: SnapshotIndex;
   scope: Scope;
+  prdProjection?: PrdProjection;
   collector: SourceCollector;
   state: SelectionState;
 }): Protocol.Result<Closure | null> {
@@ -1934,7 +2279,7 @@ function collectMissingTarget(input: {
     state: input.state,
     seeds: seeds.data,
     fullDocuments: new Set(),
-    prdProjection: "document",
+    prdProjection: input.prdProjection ?? "document",
   });
 }
 
@@ -2067,7 +2412,9 @@ function collectOriginSource(input: {
         if (!input.source.index.chunks.has(id)) return failure("SOURCE_MISSING", `Origin TEST ${coverage.test} has missing source ${id}.`, { chunk: id });
         if (!ids.has(id)) { ids.add(id); addSeed(seeds, id, "test"); changed = true; }
       }
-      for (const file of new Set([...coverage.testTdds, ...coverage.requiredRuns.map((run) => run.testTdd)])) {
+      const testFiles = new Set([...coverage.testTdds, ...coverage.requiredRuns.flatMap(({ testTdd }) =>
+        testTdd === undefined ? [] : [testTdd])]);
+      for (const file of testFiles) {
         const chunks = fileChunks(input.source.index, file); if (!chunks.ok) return chunks;
         if (chunks.data.length === 0) return failure("SOURCE_MISSING", `Origin TEST ${coverage.test} is missing original test TDD ${file}.`, { file });
         fullDocuments.add(file);
@@ -2116,21 +2463,27 @@ export function resolveRetiringSourceProfile(input: {
       });
     }
   }
-  return success("legacy-v019");
+  return success(migration.sourceProfile ?? "legacy-v019");
 }
 
 function validateRetiringTarget(input: {
   before: SnapshotIndex;
   current: SnapshotIndex;
   target: Protocol.SpecFile;
+  owner?: Protocol.ChunkId | undefined;
 }): Protocol.Result<{ binding: Specs.ArtifactBinding; retirementSource?: Specs.SelectedRetirementSource }> {
-  const beforeRoot = rootOfFile(input.before, input.target);
-  if (!beforeRoot.ok) return beforeRoot;
+  const direct = isDirectGraph(input.before.snapshot);
+  const beforeOwner = direct || input.owner !== undefined
+    ? generationOwner(input.before, input.target, input.owner) : rootOfFile(input.before, input.target);
+  if (!beforeOwner.ok) return beforeOwner;
+  const ownsTarget = (binding: Specs.ArtifactBinding): boolean => direct
+    ? binding.owner === beforeOwner.data.id : binding.tdd === input.target;
   const selected = (input.current.snapshot.continuation?.resolutions ?? []).flatMap((resolution) => {
     const origin = input.current.snapshot.continuation!.origins.find((candidate) => candidate.id === resolution.originId)!;
-    if (origin.file !== input.target) return [];
+    if (origin.file !== input.target || origin.root !== beforeOwner.data.id) return [];
     const slice = input.current.snapshot.retiring.find((candidate) => candidate.id === origin.sourceSliceId)!;
-    const binding = slice.artifacts.find((candidate) => candidate.owner === origin.root && candidate.tdd === origin.file)!;
+    const binding = slice.artifacts.find((candidate) => candidate.owner === origin.root && ownsTarget(candidate));
+    if (binding === undefined) return [];
     const retirementSource: Specs.SelectedRetirementSource = {
       originId: origin.id, decisionSha256: resolution.decisionSha256, bindingSha256: resolution.retirement.bindingSha256,
       sourceSliceId: origin.sourceSliceId, sourceVersion: origin.sourceVersion, sourceRevision: origin.sourceRevision,
@@ -2139,7 +2492,7 @@ function validateRetiringTarget(input: {
     return [{ slice, binding, retirementSource }];
   });
   const legacy = input.current.snapshot.retiring.flatMap((slice) =>
-    slice.artifacts.filter((binding) => binding.tdd === input.target)
+    slice.artifacts.filter(ownsTarget)
       .flatMap((binding) => slice.obligations.filter((obligation) =>
         obligation.owner === binding.owner && obligation.target === binding.target)
         .map(() => ({ slice, binding }))));
@@ -2150,7 +2503,7 @@ function validateRetiringTarget(input: {
       `Delete target ${input.target} has no unique approved retiring source.`,
       {
         file: input.target,
-        chunk: beforeRoot.data.id,
+        chunk: beforeOwner.data.id,
         field: "current.retiring",
       },
     );
@@ -2161,13 +2514,13 @@ function validateRetiringTarget(input: {
     const exactSource = originSource(input.current.snapshot, retirementSource.originId);
     if (!exactSource.ok) return exactSource;
   }
-  const beforeBindings = input.before.snapshot.artifacts.filter((artifact) => artifact.tdd === input.target);
-  if (binding.owner !== beforeRoot.data.id
-    || slice.artifacts.filter((artifact) => artifact.tdd === input.target).length !== 1
+  const beforeBindings = input.before.snapshot.artifacts.filter(ownsTarget);
+  if (binding.owner !== beforeOwner.data.id
+    || slice.artifacts.filter(ownsTarget).length !== 1
     || beforeBindings.length !== 1 || canonical(beforeBindings[0]) !== canonical(binding)) {
     return failure("SOURCE_INVALID", `Retiring source for ${input.target} has no matching artifact binding.`, {
       file: input.target,
-      chunk: beforeRoot.data.id,
+      chunk: beforeOwner.data.id,
       field: "current.retiring.artifacts",
     });
   }
@@ -2176,7 +2529,7 @@ function validateRetiringTarget(input: {
     || slice.chunks.some((chunk) => !sameVersion(chunk.source.version, version))) {
     return failure("SOURCE_INVALID", `Retiring source for ${input.target} has a different historical VersionRef.`, {
       file: input.target,
-      chunk: beforeRoot.data.id,
+      chunk: beforeOwner.data.id,
       field: "current.retiring",
     });
   }
@@ -2185,12 +2538,13 @@ function validateRetiringTarget(input: {
   if (sourceProfile.data !== input.before.snapshot.profile) {
     return failure("SOURCE_INVALID", `Retiring source for ${input.target} has a different historical profile.`, {
       file: input.target,
-      chunk: beforeRoot.data.id,
+      chunk: beforeOwner.data.id,
       field: "input.before.profile",
     });
   }
   const historical: Omit<Specs.Snapshot, "revision"> = {
     profile: sourceProfile.data,
+    ...(direct ? { graphSchema: "ait-specgraph/2" as const } : {}),
     project: input.current.snapshot.project,
     version,
     chunks: slice.chunks,
@@ -2206,9 +2560,7 @@ function validateRetiringTarget(input: {
   if (!revision.ok) return revision;
   const historicalIndex = buildIndex("before", { ...historical, revision: revision.data });
   if (!historicalIndex.ok) return historicalIndex;
-  const retiredRoot = rootOfFile(historicalIndex.data, input.target);
-  if (!retiredRoot.ok) return retiredRoot;
-  if (retiredRoot.data.id !== binding.owner) {
+  if (historicalIndex.data.chunks.get(binding.owner)?.file !== input.target) {
     return failure("SOURCE_INVALID", `Retiring source for ${input.target} has a different artifact owner.`, {
       file: input.target,
       chunk: binding.owner,
@@ -2245,7 +2597,7 @@ function validateRetiringTarget(input: {
     })) {
     return failure("SOURCE_INVALID", `Retiring source for ${input.target} does not preserve its complete immutable before state.`, {
       file: input.target,
-      chunk: beforeRoot.data.id,
+      chunk: beforeOwner.data.id,
       field: "current.retiring",
     });
   }
@@ -2281,17 +2633,19 @@ function collectIncludeChunks(input: {
   includeChunks: readonly Protocol.ChunkId[];
   collector: SourceCollector;
   state: SelectionState;
-  prdProjection: "content" | "document";
+  prdProjection: PrdProjection;
 }): Protocol.Result<null> {
   if (input.includeChunks.length === 0) return success(null);
   const activeSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
   const migrationSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
   for (const id of input.includeChunks) {
-    const active = input.index.chunks.has(id);
+    const selected = input.index.chunks.get(id);
+    const active = selected !== undefined;
     const historical = input.migration?.chunks.has(id) === true;
-    if (active) {
-      addSeed(activeSeeds, id, "ancestor");
+    if (selected?.layer === "prd" && input.prdProjection === "changes") {
+      return failure("USAGE_ERROR", "Lower-layer inputs receive PRD text through confirmed changes.", { chunk: id, field: "input.includeChunks" });
     }
+    if (active) addSeed(activeSeeds, id, "ancestor");
     // One stable ID can identify both the new design and its immutable
     // migration source. Resolve each graph independently, preserving both hashes.
     if (historical) {
@@ -2322,7 +2676,7 @@ function collectIncludeChunks(input: {
       state: input.state,
       seeds: migrationSeeds,
       fullDocuments: new Set(),
-      prdProjection: input.prdProjection,
+      prdProjection: input.prdProjection === "changes" ? "content" : input.prdProjection,
     });
     if (!migration.ok) return migration;
   }
@@ -2330,7 +2684,8 @@ function collectIncludeChunks(input: {
 }
 
 function uniquePrdFile(index: SnapshotIndex): Protocol.Result<Protocol.SpecFile | null> {
-  const files = new Set([...index.chunks.values()]
+  const nodes = index.navigation?.nodes ?? index.chunks;
+  const files = new Set([...nodes.values()]
     .filter((chunk) => chunk.layer === "prd")
     .map((chunk) => chunk.file));
   if (files.size > 1) {
@@ -2341,9 +2696,54 @@ function uniquePrdFile(index: SnapshotIndex): Protocol.Result<Protocol.SpecFile 
   return success(files.size === 0 ? null : [...files][0]!);
 }
 
+function parsePrdChanges(value: unknown, version: Protocol.VersionRef): Protocol.Result<PrdChange[]> {
+  if (value === undefined) return success([]);
+  const array = denseArray(value, "input.prdChanges");
+  if (!array.ok) return array;
+  const changes: PrdChange[] = [];
+  const seen = new Set<string>();
+  for (const [position, entry] of array.data.entries()) {
+    const field = `input.prdChanges[${position}]`;
+    const record = ownRecord(entry, ["chunk", "before", "after", "confirmationId", "batchId"], [], field);
+    if (!record.ok) return record;
+    const { chunk, confirmationId, batchId } = record.data;
+    if (typeof chunk !== "string" || chunk.length === 0 || typeof confirmationId !== "string" || confirmationId.trim().length === 0 ||
+        typeof batchId !== "string" || batchId.trim().length === 0) {
+      return failure("USAGE_ERROR", "PRD changes require a chunk, confirmation, and accepted batch.", { field });
+    }
+    const after = SpecsChunkSchema.safeParse(record.data.after);
+    const before = record.data.before === null ? null : SpecsChunkSchema.safeParse(record.data.before);
+    if (!after.success || before?.success === false) {
+      return failure("SOURCE_INVALID", `PRD change ${chunk} lacks a complete source chunk.`, { field, chunk });
+    }
+    const validSource = (source: Specs.Chunk): boolean => source.layer === "prd" && source.id === chunk &&
+      isCanonicalSpecFile(source.file) && specLayer(source.file) === "prd" && source.source.file === source.file &&
+      source.source.chunk === chunk && sameVersion(source.source.version, version) &&
+      !hasUnpairedSurrogate(source.content) && source.source.sha256 === sha256(source.content);
+    if (!validSource(after.data) || (before !== null && (!validSource(before.data) ||
+        before.data.source.sha256 === after.data.source.sha256))) {
+      return failure("SOURCE_INVALID", `PRD change ${chunk} does not match its version, identity, or original bytes.`, { field, chunk });
+    }
+    const key = canonical([confirmationId, batchId, chunk]);
+    if (seen.has(key)) return failure("USAGE_ERROR", `PRD change ${chunk} repeats the same confirmation and batch.`, { field, chunk });
+    seen.add(key);
+    changes.push({ chunk, confirmationId, batchId, before: before?.data ?? null, after: after.data });
+  }
+  return success(changes);
+}
+
+function collectPrdChanges(changes: readonly PrdChange[], collector: SourceCollector, state: SelectionState): void {
+  for (const { chunk, before, after, confirmationId, batchId } of changes) {
+    state.evidence.add(canonical({ prdChange: { chunk, confirmationId, batchId, before: before?.source ?? null, after: after.source } }));
+    if (before !== null) collector.addPrdChange("before", before);
+    collector.addPrdChange("current", after);
+  }
+}
+
 interface BundleFingerprintInput {
   profile: Profile;
   target: Protocol.SpecFile;
+  owner?: Protocol.ChunkId;
   scope: Scope | null;
   artifactAction: "write" | "delete";
   includeChunks: readonly string[];
@@ -2360,7 +2760,7 @@ function fingerprintBundle(input: BundleFingerprintInput): Protocol.Sha256 {
   return sha256(canonical(input));
 }
 
-type GenerationSelectionInput = Pick<ResolveInput, "current" | "before" | "target"> & {
+type GenerationSelectionInput = Pick<ResolveInput, "current" | "before" | "target" | "owner" | "prdChanges"> & {
   artifactAction: "write" | "delete";
   bundle: Bundle;
 };
@@ -2371,6 +2771,8 @@ interface GenerationSelection {
   current: string;
   before: string | null;
   target: Protocol.SpecFile;
+  owner: Protocol.ChunkId | null;
+  prdChanges: string | null;
   action: "write" | "delete";
   fingerprint: Protocol.Sha256;
   metadata: string;
@@ -2382,6 +2784,7 @@ type SelectedGenerationBundle = Bundle & { [generationSelection]?: GenerationSel
 function generationSnapshotIdentity(snapshot: Specs.Snapshot): string {
   return canonical({
     project: snapshot.project, version: snapshot.version, revision: snapshot.revision, profile: snapshot.profile,
+    ...(snapshot.graphSchema === undefined ? {} : { graphSchema: snapshot.graphSchema }),
     ...(snapshot.projection === undefined ? {} : { projection: snapshot.projection }),
   });
 }
@@ -2396,7 +2799,7 @@ function generationSelectionMetadata(bundle: Bundle): string {
 
 /** Verify the complete selection already made for this generation request. */
 export function verifySelectedGenerationSources(input: GenerationSelectionInput): Protocol.Result<null> {
-  const fields = ownRecord(input, ["bundle", "current", "target", "artifactAction"], ["before"]);
+  const fields = ownRecord(input, ["bundle", "current", "target", "artifactAction"], ["before", "owner", "prdChanges"]);
   if (!fields.ok) return fields;
   if (input.artifactAction !== "write" && input.artifactAction !== "delete") {
     return failure("USAGE_ERROR", "artifactAction must be write or delete.", { field: "input.artifactAction" });
@@ -2409,12 +2812,17 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput)
   if (bundle == null || selected === undefined) {
     return failure("SOURCE_INVALID", "Generation sources have no original selection for this request.", { field: "input.bundle" });
   }
-  if (input.target !== selected.target || input.artifactAction !== selected.action) {
-    return failure("STALE_INPUT", "Selected generation sources belong to a different target or action.", { field: "input.bundle" });
+  if (input.target !== selected.target || (input.owner ?? null) !== selected.owner || input.artifactAction !== selected.action) {
+    return failure("STALE_INPUT", "Selected generation sources belong to a different target, owner, or action.", { field: "input.bundle" });
   }
   const bundleFields = ownRecord(bundle, ["items", "edges", "fingerprint"], ["retirementSource"], "input.bundle");
   if (!bundleFields.ok) return bundleFields;
   try {
+    const changes = parsePrdChanges(input.prdChanges, input.current.version);
+    if (!changes.ok) return changes;
+    if ((input.prdChanges === undefined ? null : canonical(changes.data)) !== selected.prdChanges) {
+      return failure("STALE_INPUT", "Selected generation sources belong to different confirmed PRD changes.", { field: "input.prdChanges" });
+    }
     const before = input.before === undefined ? null : generationSnapshotIdentity(input.before);
     if (generationSnapshotIdentity(input.current) !== selected.current || before !== selected.before) {
       return failure("STALE_INPUT", "Selected generation sources belong to a different snapshot revision.", { field: "input.bundle" });
@@ -2430,12 +2838,14 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput)
   return failure("SOURCE_INVALID", "Selected generation source content or relationships changed.", { field: "input.bundle" });
 }
 
-function bindGenerationSelection(bundle: Bundle, input: Pick<ResolveInput, "current" | "before" | "target">,
+function bindGenerationSelection(bundle: Bundle, input: Omit<GenerationSelectionInput, "bundle" | "artifactAction">,
   action: "write" | "delete"): void {
   const selected: GenerationSelection = {
     current: generationSnapshotIdentity(input.current),
     before: input.before === undefined ? null : generationSnapshotIdentity(input.before),
     target: input.target,
+    owner: input.owner ?? null,
+    prdChanges: input.prdChanges === undefined ? null : canonical(input.prdChanges),
     action,
     fingerprint: bundle.fingerprint,
     metadata: generationSelectionMetadata(bundle),
@@ -2463,7 +2873,7 @@ export function createSourceResolver(input: {
   const indexes: SourceIndexes = { current: current.data, migration: migration.data, before: before.data };
   return success({
     resolve(request: SourcesRequest) {
-      const options = ownRecord(request, ["profile", "target"], ["scope", "artifactAction", "includeChunks", "discussionTargets"]);
+      const options = ownRecord(request, ["profile", "target"], ["scope", "artifactAction", "includeChunks", "discussionTargets", "owner", "prdChanges", "navigation"]);
       if (!options.ok) return options;
       // Each caller owns its result while these indexes stay reusable.
       return structuredClone(resolveSourcesWithIndexes({
@@ -2483,22 +2893,25 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
   const record = ownRecord(
     input,
     ["current", "profile", "target"],
-    indexes === undefined ? ["before", "scope", "artifactAction", "includeChunks"]
-      : ["before", "scope", "artifactAction", "includeChunks", "discussionTargets"],
+    ["before", "scope", "artifactAction", "includeChunks", "owner", "prdChanges", "navigation",
+      ...(indexes === undefined ? [] : ["discussionTargets"])],
   );
   if (!record.ok) return record;
   if (typeof record.data.profile !== "string" || !(PROFILES as readonly string[]).includes(record.data.profile)) {
     return failure("USAGE_ERROR", "profile is invalid.", { field: "input.profile" });
   }
   const profile = record.data.profile as Profile;
-  const prdProjection = profile === "generation" ? "content" : "document";
+  const owner = record.data.owner;
+  if (owner !== undefined && (profile !== "generation" || typeof owner !== "string" || owner.length === 0)) {
+    return failure("USAGE_ERROR", "owner must be an exact chunk id and is valid only for generation.", { field: "input.owner" });
+  }
   if (typeof record.data.target !== "string" || !isCanonicalSpecFile(record.data.target)) {
     return failure("USAGE_ERROR", "target must be a canonical PRD/FSD/TDD SpecFile.", {
       field: "input.target",
     });
   }
   const target = record.data.target;
-  const artifactAction = record.data.artifactAction ?? "write";
+  const artifactAction = record.data.artifactAction === undefined ? "write" : record.data.artifactAction;
   if (artifactAction !== "write" && artifactAction !== "delete") {
     return failure("USAGE_ERROR", "artifactAction must be write or delete.", {
       field: "input.artifactAction",
@@ -2525,19 +2938,37 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
   if (!views.ok) return views;
   const currentSnapshot = views.data.current;
   const beforeSnapshot = views.data.before;
+  const changes = parsePrdChanges(record.data.prdChanges, currentSnapshot.version);
+  if (!changes.ok) return changes;
+  const direct = isDirectGraph(currentSnapshot);
   if (beforeSnapshot !== null && artifactAction !== "delete"
     && !sameVersion(beforeSnapshot.version, currentSnapshot.version)) {
     return failure("STALE_INPUT", "before and current snapshots belong to different VersionRefs.", {
       field: "input.before.version",
     });
   }
-  const current = indexes === undefined ? buildIndex("current", currentSnapshot) : success(indexes.current);
+  const navigation = direct && profile === "design-discussion" && record.data.navigation !== undefined
+    ? ownRecord(record.data.navigation, ["current"], ["before"], "input.navigation")
+    : success<PlainRecord>({});
+  if (!navigation.ok) return navigation;
+  if (Object.hasOwn(navigation.data, "current") && navigation.data.current === undefined) {
+    return failure("USAGE_ERROR", "Current navigation is required when passing discussion navigation.", { field: "input.navigation.current" });
+  }
+  if (beforeSnapshot === null && navigation.data.before !== undefined) {
+    return failure("USAGE_ERROR", "Before navigation requires a before snapshot.", { field: "input.navigation.before" });
+  }
+  const currentIndex = indexes === undefined ? buildIndex("current", currentSnapshot) : success(indexes.current);
+  if (!currentIndex.ok) return currentIndex;
+  const current = withDiscussionNavigation(currentIndex.data, navigation.data.current);
   if (!current.ok) return current;
   const migration = indexes === undefined ? migrationSourceIndex(currentSnapshot) : success(indexes.migration);
   if (!migration.ok) return migration;
-  const before = indexes === undefined
+  const beforeIndex = indexes === undefined
     ? beforeSnapshot === null ? success<SnapshotIndex | null>(null) : buildIndex("before", beforeSnapshot)
     : success(indexes.before);
+  if (!beforeIndex.ok) return beforeIndex;
+  const before = beforeIndex.data === null ? success<SnapshotIndex | null>(null)
+    : withDiscussionNavigation(beforeIndex.data, navigation.data.before);
   if (!before.ok) return before;
 
   let scope: Scope | null = null;
@@ -2555,7 +2986,8 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
         return failure("USAGE_ERROR", "Origin scope must select the original specification layer.", { file: target, field: "input.scope" });
       }
     }
-    const targetExists = current.data.chunksByFile.has(target) || current.data.documents.has(target);
+    const targetFiles = current.data.navigation?.nodesByFile ?? current.data.chunksByFile;
+    const targetExists = targetFiles.has(target) || current.data.documents.has(target);
     const parent = rawScope.data.parent;
     const scopeIndex = origin !== null && typeof parent === "string" && !current.data.chunks.has(parent)
       ? origin.index : current.data;
@@ -2569,6 +3001,16 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
     legacyRetirement: null };
   const currentTarget = indexedFileChunks(current.data, target);
   if (!currentTarget.ok) return currentTarget;
+  const currentTargetNodes = current.data.navigation?.nodesByFile.get(target) ?? currentTarget.data;
+  const lowerDiscussion = profile === "design-discussion" && (specLayer(target) === "tdd" || scope?.kind === "decompose" ||
+    currentTargetNodes.some((node) => node.role === "root" &&
+      (current.data.incoming.get(node.id) ?? []).some((edge) => edge.rel === "decomposes")));
+  const usesPrdChanges = direct && origin === null && artifactAction === "write" && (profile === "generation" || lowerDiscussion);
+  if (usesPrdChanges && currentSnapshot.version.kind === "version" && record.data.prdChanges === undefined) {
+    return failure("SOURCE_MISSING", "The active version's confirmed PRD changes are required.", { field: "input.prdChanges" });
+  }
+  const prdProjection: PrdProjection = usesPrdChanges && (profile === "design-discussion" || currentSnapshot.version.kind === "version")
+    ? "changes" : profile === "generation" ? "content" : "document";
   const beforeTarget = before.data === null ? success<Specs.Chunk[]>([]) : indexedFileChunks(before.data, target);
   if (!beforeTarget.ok) return beforeTarget;
   let discussionTargets: Set<Protocol.ChunkId> | undefined;
@@ -2649,7 +3091,8 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
       if (!added.ok) return added;
     }
   } else {
-    if (profile === "generation" && specLayer(target) !== "tdd") {
+    if (profile === "generation" && specLayer(target) !== "tdd" &&
+      (specLayer(target) !== "fsd" || owner === undefined || !isDirectGraph((artifactAction === "delete" ? beforeSnapshot : currentSnapshot) ?? currentSnapshot))) {
       return failure("USAGE_ERROR", "generation target must be a TDD SpecFile.", {
         file: target,
         field: "input.target",
@@ -2662,7 +3105,7 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
           field: "input.before",
         });
       }
-      const retiring = validateRetiringTarget({ before: before.data, current: current.data, target });
+      const retiring = validateRetiringTarget({ before: before.data, current: current.data, target, owner });
       if (!retiring.ok) return retiring;
       retirementSource = retiring.data.retirementSource;
       if (current.data.snapshot.artifacts.some((binding) => normalizeTargetFile(binding.target) === normalizeTargetFile(retiring.data.binding.target))) {
@@ -2671,8 +3114,11 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
           field: "input.current.artifacts",
         });
       }
-      if (currentTarget.data.length !== 0) {
-        const active = resolveArtifact({ snapshot: current.data.snapshot, tdd: target });
+      if (currentTarget.data.length !== 0 && (owner === undefined ||
+        current.data.snapshot.artifacts.some((binding) => binding.owner === owner))) {
+        const active = resolveArtifact(owner === undefined
+          ? { snapshot: current.data.snapshot, tdd: target }
+          : { snapshot: current.data.snapshot, owner });
         if (!active.ok) return active;
         if (active.data.owner !== retiring.data.binding.owner || active.data.target === retiring.data.binding.target) {
           return failure("SOURCE_INVALID", `Active TDD ${target} does not have a distinct successor artifact binding.`, {
@@ -2691,10 +3137,13 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
         profile,
         collector,
         state,
+        owner,
+        prdProjection: "content",
       });
       if (!old.ok) return old;
       const survivingSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
       for (const id of old.data.selected.keys()) {
+        if (old.data.navigation.has(id)) continue;
         const chunk = current.data.chunks.get(id);
         if (chunk !== undefined && chunk.file !== target) addSeed(survivingSeeds, id, "ancestor");
       }
@@ -2720,28 +3169,37 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
           });
         }
         if (scope !== null) {
-          const added = collectMissingTarget({ index: current.data, scope, collector, state });
+          const added = collectMissingTarget({ index: current.data, scope, collector, state, prdProjection });
           if (!added.ok) return added;
         }
       } else {
+        if (profile === "generation" && owner !== undefined && !direct) {
+          const selected = generationOwner(current.data, target, owner);
+          if (!selected.ok) return selected;
+        }
         const added = collectExistingTarget({
           index: current.data,
           target,
           profile,
           collector,
           state,
+          owner,
+          prdProjection,
           ...(discussionTargets === undefined ? {} : { discussionTargets,
             ...(scope === null || scope.kind === "prd" ? {} : { discussionScope: scope }) }),
         });
         if (!added.ok) return added;
       }
-      if (before.data !== null && beforeTarget.data.length !== 0) {
+      if (before.data !== null && beforeTarget.data.length !== 0 &&
+        (profile !== "generation" || owner === undefined || before.data.chunks.has(owner))) {
         const added = collectExistingTarget({
           index: before.data,
           target,
           profile,
           collector,
           state,
+          owner,
+          prdProjection,
           ...(discussionTargets === undefined ? {} : { discussionTargets,
             ...(scope === null || scope.kind === "prd" ? {} : { discussionScope: scope }) }),
         });
@@ -2759,6 +3217,9 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
     prdProjection,
   });
   if (!included.ok) return included;
+  if (direct && origin === null && artifactAction === "write" && (profile === "generation" || profile === "design-discussion")) {
+    collectPrdChanges(changes.data, collector, state);
+  }
   const complete = collector.finish();
   if (originalMaterial !== null) {
     for (const item of originalMaterial.items) complete.items.push(item);
@@ -2781,6 +3242,7 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
   const fingerprintInput: BundleFingerprintInput = {
     profile,
     target,
+    ...(owner === undefined ? {} : { owner }),
     scope,
     artifactAction,
     includeChunks: sortedUnique(includes.data),
@@ -2794,6 +3256,8 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
   const bundle: Bundle = { ...complete, fingerprint: fingerprintBundle(fingerprintInput), ...optional };
   if (indexes === undefined && profile === "generation" && scope === null && includes.data.length === 0) {
     bindGenerationSelection(bundle, { current: currentSnapshot, target,
+      ...(owner === undefined ? {} : { owner }),
+      ...(record.data.prdChanges === undefined ? {} : { prdChanges: changes.data }),
       ...(beforeSnapshot === null ? {} : { before: beforeSnapshot }) }, artifactAction);
   }
   return success(bundle);

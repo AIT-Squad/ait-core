@@ -97,7 +97,11 @@ const saveInput = optionalVersionInput.extend({ format: z.enum(["markdown", "jso
 const commandInput = z.object({ command: nonemptyString }).strict();
 const pushInput = z.object({ dryRun: z.boolean().optional() }).strict();
 const receiptInput = z.object({ generationToken: nonemptyString }).strict();
-const generationInput = versionInput.extend({ tddRootId: nonemptyString.optional() });
+const legacyGenerationInput = versionInput.extend({ tddRootId: nonemptyString.optional() });
+const generationInput = z.union([
+  legacyGenerationInput,
+  versionInput.extend({ ownerChunkId: nonemptyString }),
+]);
 const guardInput = z.object({ toolName: nonemptyString, input: z.unknown() }).strict();
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -107,20 +111,42 @@ const decision = z.discriminatedUnion("action", [
   z.object({ id: nonemptyString, action: z.literal("modify"), reason: nonemptyString, before_hash: digest.optional(), content: z.string(), placement: placement.optional() }).strict(),
 ]);
 const edge = z.object({ src: nonemptyString, dst: nonemptyString, rel: z.enum(["derives", "decomposes", "details", "depends_on"]) }).strict();
+const artifactInput = z.union([
+  z.object({ tdd_root: nonemptyString, target_file: nonemptyString }).strict(),
+  z.object({ owner_chunk: nonemptyString, target_file: nonemptyString }).strict(),
+]);
+const testFields = {
+  test_chunk: nonemptyString,
+  kind: z.enum(["unit", "module"]),
+  subjects: z.array(nonemptyString),
+  child_tests: z.array(nonemptyString),
+  unit_targets: z.array(nonemptyString),
+};
+const testRun = z.object({ id: nonemptyString, scenario_chunk: nonemptyString.nullable() }).strict();
+const testBinding = z.union([
+  z.object({ ...testFields, test_tdd_roots: z.array(nonemptyString),
+    runs: z.array(testRun.extend({ test_tdd_root: nonemptyString })) }).strict(),
+  z.object({ ...testFields, test_tdd_roots: z.tuple([]), runs: z.array(testRun) }).strict(),
+]);
 const graphChanges = z.object({
   nodes: z.object({
     set: z.array(z.object({ id: nonemptyString, file: nonemptyString, layer: z.enum(["prd", "fsd", "tdd"]), containing_chunk: nonemptyString.nullable(), role: z.enum(["root", "responsibility", "test"]) }).strict()),
     remove: z.array(nonemptyString).length(0, "当前规格提交不能删除现行节点"),
   }).strict(),
   add: z.array(edge), remove: z.array(edge),
-  artifacts: z.object({ set: z.array(z.object({ tdd_root: nonemptyString, target_file: nonemptyString }).strict()), remove: z.array(nonemptyString) }).strict(),
-  tests: z.object({ set: z.array(z.object({ test_chunk: nonemptyString, kind: z.enum(["unit", "module"]), test_tdd_roots: z.array(nonemptyString), subjects: z.array(nonemptyString), child_tests: z.array(nonemptyString), unit_targets: z.array(nonemptyString), runs: z.array(z.object({ id: nonemptyString, test_tdd_root: nonemptyString, scenario_chunk: nonemptyString.nullable() }).strict()) }).strict()), remove: z.array(nonemptyString) }).strict(),
+  artifacts: z.object({ set: z.array(artifactInput), remove: z.array(nonemptyString) }).strict(),
+  tests: z.object({ set: z.array(testBinding), remove: z.array(nonemptyString) }).strict(),
   interfaces: z.object({ set: z.array(z.object({ boundary_chunk: nonemptyString, symbol: nonemptyString, definition_chunk: nonemptyString, implementation_chunk: nonemptyString }).strict()), remove: z.array(z.object({ boundary_chunk: nonemptyString, symbol: nonemptyString }).strict()) }).strict(),
   uses: z.object({ set: z.array(z.object({ consumer_chunk: nonemptyString, provider_chunk: nonemptyString, symbols: z.array(nonemptyString), boundary_consumer: nonemptyString, boundary_provider: nonemptyString }).strict()), remove: z.array(z.object({ consumer_chunk: nonemptyString, provider_chunk: nonemptyString, symbol: nonemptyString }).strict()) }).strict(),
 }).strict();
+const migrationArtifact = z.object({ source_path: nonemptyString, before_sha256: digest,
+  action: z.enum(["reuse", "regenerate", "retire"]), reason: nonemptyString }).strict();
 const migrationDispositions = z.object({ protocol: z.literal("spec-migration/1"),
   chunks: z.array(z.object({ source_id: nonemptyString, before_hash: digest, action: z.enum(["retain", "replace", "retire"]), target_ids: z.array(nonemptyString), reason: nonemptyString }).strict()),
-  artifacts: z.array(z.object({ source_path: nonemptyString, before_sha256: digest, action: z.enum(["reuse", "regenerate", "retire"]), target_tdd_root: nonemptyString.nullable(), reason: nonemptyString }).strict()),
+  artifacts: z.array(z.union([
+    migrationArtifact.extend({ target_tdd_root: nonemptyString.nullable() }),
+    migrationArtifact.extend({ target_owner_chunk: nonemptyString.nullable() }),
+  ])),
   auxiliary_files: z.array(z.object({ path: nonemptyString, before_sha256: digest, action: z.enum(["keep", "archive"]), reason: nonemptyString }).strict()),
 }).strict();
 const originId = z.string().regex(/^po-[0-9a-f]{64}$/);
@@ -149,16 +175,25 @@ const versionMutationInput = versionInput;
 const versionCreateInput = versionInput.extend({ migration: z.object({ protocol: z.literal("spec-migration/1"), baselineFingerprint: digest }).strict().optional() });
 const versionInspectInput = versionInput.extend({ includeReviewContext: z.boolean().optional() });
 const fsdConfirmInput = z.object({ reviewContext: z.boolean().optional(), review: z.unknown().optional() }).strict();
-const rollback = z.discriminatedUnion("kind", [z.object({ kind: z.literal("version") }).strict(), z.object({ kind: z.literal("artifacts"), tddRootIds: z.array(nonemptyString).min(1).refine((ids) => new Set(ids).size === ids.length, "tddRootIds须唯一") }).strict()]);
+const rollbackIds = z.array(nonemptyString).min(1).refine((ids) => new Set(ids).size === ids.length, "回退属主ID须唯一");
+const rollback = z.union([
+  z.object({ kind: z.literal("version") }).strict(),
+  z.object({ kind: z.literal("artifacts"), tddRootIds: rollbackIds }).strict(),
+  z.object({ kind: z.literal("artifacts"), ownerChunkIds: rollbackIds }).strict(),
+]);
 const controlledRevertInput = revertInput.extend({ rollback: rollback.optional(), preview: z.boolean().optional(), expectedFingerprint: digest.optional() });
 const acceptancePlan = z.object({ protocol: z.literal("spec-evolution/1"), version: versionName,
   runs: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), testChunkId: nonemptyString, command: nonemptyString.optional(), after: z.array(nonemptyString).optional(), timeoutMs: z.number().int().min(1).max(2147483647).optional() }).strict()).min(1) }).strict();
 const acceptanceInput = commandInput.extend({ plan: acceptancePlan.optional() });
-const controlledPrepareInput = prepareInput.extend({ artifactAction: z.literal("delete").optional() });
+const controlledPrepareFields = { ...prepareInput.omit({ tddRootId: true }).shape, artifactAction: z.literal("delete").optional() };
+const controlledPrepareInput = z.union([
+  z.object({ ...controlledPrepareFields, tddRootId: nonemptyString }).strict(),
+  z.object({ ...controlledPrepareFields, ownerChunkId: nonemptyString }).strict(),
+]);
 const controlledReceiptInput = receiptInput.extend({ artifactAction: z.literal("delete").optional() });
 
 /** Validate before resolving a project or invoking any domain operation. */
-function parseInput<S extends z.AnyZodObject>(schema: S, input: unknown, optional = false): z.output<S> {
+function parseInput<S extends z.ZodTypeAny>(schema: S, input: unknown, optional = false): z.output<S> {
   reportProgress("validate", "started");
   try {
     const value = input === undefined && optional ? {} : input;
@@ -581,7 +616,7 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
       return verifyGenerationReceipts(root, version);
     }
     case "generation.status": {
-      const value = parseInput(generationInput, input);
+      const value = parseInput(legacyGenerationInput, input);
       const root = project();
       const { generationStatus } = await import("./read-models.js");
       return generationStatus(root, {
@@ -769,10 +804,21 @@ function toChanges(snapshot: Layers.LayerApplyFacts, file: string, input: Parsed
   }), graph: {
     nodes: { set: graph.nodes.set.map((node) => ({ id: node.id, file: node.file, layer: node.layer, containingChunk: node.containing_chunk, role: node.role })), remove: [...graph.nodes.remove] },
     add: graph.add.map((edge) => ({ ...edge })), remove: graph.remove.map((edge) => ({ ...edge })),
-    artifactBindings: { set: graph.artifacts.set.map((binding) => ({ owner: binding.tdd_root, tdd: selectedChunkFile(snapshot, graph, binding.tdd_root), target: binding.target_file })), removeOwners: [...graph.artifacts.remove] },
+    artifactBindings: { set: graph.artifacts.set.map((binding): Specs.ArtifactBinding => {
+      if ("owner_chunk" in binding) return { owner: binding.owner_chunk, target: binding.target_file };
+      if (snapshot.graphSchema === "ait-specgraph/2") {
+        const owner = graph.nodes.set.find((node) => node.id === binding.tdd_root) ?? currentChunks.get(binding.tdd_root);
+        if (owner?.layer !== "tdd" || owner.role !== "root") {
+          return rejected("SPEC_INVALID", "The tdd_root artifact selector requires an ordinary TDD root");
+        }
+        return { owner: binding.tdd_root, target: binding.target_file };
+      }
+      return { owner: binding.tdd_root, tdd: selectedChunkFile(snapshot, graph, binding.tdd_root), target: binding.target_file };
+    }), removeOwners: [...graph.artifacts.remove] },
     testCoverage: { set: graph.tests.set.map((test) => ({ test: test.test_chunk, kind: test.kind, subjects: [...test.subjects],
       testTdds: test.test_tdd_roots.map((id) => selectedChunkFile(snapshot, graph, id)), childTests: [...test.child_tests], unitTargets: [...test.unit_targets],
-      requiredRuns: test.runs.map((run) => ({ id: run.id, testTdd: selectedChunkFile(snapshot, graph, run.test_tdd_root), scenario: run.scenario_chunk })) })), removeTests: [...graph.tests.remove] },
+      requiredRuns: test.runs.map((run) => ({ id: run.id, scenario: run.scenario_chunk,
+        ...("test_tdd_root" in run ? { testTdd: selectedChunkFile(snapshot, graph, run.test_tdd_root) } : {}) })) })), removeTests: [...graph.tests.remove] },
     interfaceExports: { set: graph.interfaces.set.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol, definition: value.definition_chunk, implementation: value.implementation_chunk })), remove: graph.interfaces.remove.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol })) },
     dependencyUses: { set: graph.uses.set.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbols: [...value.symbols], boundaryConsumer: value.boundary_consumer, boundaryProvider: value.boundary_provider })), remove: graph.uses.remove.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbol: value.symbol })) },
   }, ...(input.migration === undefined ? {} : { migration: input.migration }),
@@ -785,7 +831,7 @@ function applyMutationSources(input: ParsedEvolutionApply): { ids: string[]; fil
   const graph = input.graph;
   const added = new Set(input.decisions.filter((decision) => decision.action === "add").map((decision) => decision.id));
   const ids = new Set([
-    ...graph.artifacts.set.map((binding) => binding.tdd_root),
+    ...graph.artifacts.set.map((binding) => "owner_chunk" in binding ? binding.owner_chunk : binding.tdd_root),
     ...graph.artifacts.remove,
     ...graph.add.filter((relationship) => relationship.rel === "depends_on").map((relationship) => relationship.dst),
     ...graph.interfaces.set.map((entry) => entry.boundary_chunk),
@@ -965,7 +1011,8 @@ function indexedPendingOrigins(snapshot: Pick<Specs.Snapshot, "continuation" | "
   const pending = continuation.origins.filter((origin) => !resolved.has(origin.id));
   const pending_origins = pending.map((origin): Public.PendingOriginView => {
     const { document, slice } = originalDecisionSource(snapshot, origin.id, origin.layer)!;
-    const bindings = slice.artifacts.filter((entry) => entry.owner === origin.root && entry.tdd === origin.file);
+    const bindings = slice.artifacts.filter((entry) => entry.owner === origin.root && (entry.tdd === origin.file ||
+      entry.tdd === undefined && slice.chunks.some((chunk) => chunk.id === entry.owner && chunk.file === origin.file)));
     if (bindings.length !== (origin.layer === "tdd" ? 1 : 0)) {
       return rejected("SOURCE_INVALID", "Pending origin has no unique artifact responsibility");
     }
@@ -993,10 +1040,21 @@ function stagedDeletionRoots(snapshot: Pick<Specs.Snapshot, "continuation" | "re
 function projectedBindings(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "migration" | "retiring">,
   bindings: { artifacts: Specs.ArtifactBinding[]; tests: Specs.TestCoverage[] },
   sourceRoot: (file: string) => string = (file) => uniqueRoot(snapshot, file)): Public.EvolutionContext["bindings"] {
-  return { artifacts: bindings.artifacts.map((item) => ({ tdd_root: item.owner, target_file: item.target })),
-    tests: bindings.tests.map((test) => ({ test_chunk: test.test, kind: test.kind,
-      test_tdd_roots: test.testTdds.map(sourceRoot), subjects: [...test.subjects], child_tests: [...test.childTests],
-      unit_targets: [...test.unitTargets], runs: test.requiredRuns.map((run) => ({ id: run.id, test_tdd_root: sourceRoot(run.testTdd), scenario_chunk: run.scenario })) })) };
+  return {
+    artifacts: bindings.artifacts.map((item) => item.tdd === undefined
+      ? { owner_chunk: item.owner, target_file: item.target } : { tdd_root: item.owner, target_file: item.target }),
+    tests: bindings.tests.map((test): Public.TestBinding => {
+      const common = { test_chunk: test.test, kind: test.kind, subjects: [...test.subjects],
+        child_tests: [...test.childTests], unit_targets: [...test.unitTargets] };
+      if (test.testTdds.length === 0 && test.requiredRuns.every((run) => run.testTdd === undefined)) {
+        return { ...common, test_tdd_roots: [], runs: test.requiredRuns.map((run) => ({ id: run.id, scenario_chunk: run.scenario })) };
+      }
+      return { ...common, test_tdd_roots: test.testTdds.map(sourceRoot), runs: test.requiredRuns.map((run) => {
+        if (run.testTdd === undefined) return rejected("SOURCE_INVALID", "Legacy TEST run is missing its TDD source");
+        return { id: run.id, test_tdd_root: sourceRoot(run.testTdd), scenario_chunk: run.scenario };
+      }) };
+    }),
+  };
 }
 
 /** Bind a required decision to its writable owner source, not an earlier context item. */
@@ -1048,14 +1106,21 @@ function discussionDecisionHash(snapshot: Layers.LayerApplyFacts, context: Layer
 }
 
 function discussionArtifactSources(context: Layers.Discussion["input"], selection?: readonly string[]): Public.MigrationArtifactSource[] | undefined {
-  const sources = context.artifactSources ?? [];
-  if (selection === undefined || selection.length === 0) {
-    if (sources.length !== 0) return rejected("SOURCE_INVALID", "Discussion returned an unselected original artifact source");
-    return undefined;
-  }
-  if (context.scope.kind !== "tdd" || context.scope.originId !== undefined || context.migration === undefined ||
-      selection.length !== 1 || sources.length !== 1 || sources[0]!.path !== selection[0]) {
+  const sources = context.artifactSources ?? [], migration = context.migration;
+  const currentScope = context.scope.kind !== "prd" && context.scope.originId === undefined;
+  const explicitlySelected = selection?.length === 1 ? selection[0] : undefined;
+  if (selection !== undefined && selection.length > 0 && (explicitlySelected === undefined ||
+      context.scope.kind !== "tdd" || !currentScope || migration === undefined ||
+      sources.filter((source) => source.path === explicitlySelected).length !== 1)) {
     return rejected(sources.length === 0 ? "SOURCE_MISSING" : "SOURCE_INVALID", "Discussion original artifact source does not match its selection");
+  }
+  if (sources.length === 0) return undefined;
+  const ownedConversion = currentScope && migration?.sourceGraphSchema === "ait-specgraph/1" && migration.targetGraphSchema === "ait-specgraph/2";
+  const uniquePaths = new Set(sources.map((source) => source.path));
+  if (uniquePaths.size !== sources.length || sources.some((source) => source.path !== explicitlySelected &&
+      (!ownedConversion || !migration?.artifacts.some((original) => original.path === source.path &&
+        original.sha256 === source.sha256 && original.owner !== null)))) {
+    return rejected("SOURCE_INVALID", "Discussion returned an unselected original artifact source");
   }
   return sources.map((source) => ({ path: source.path, sha256: source.sha256, byte_length: source.byteLength,
     mode: source.mode, encoding: source.encoding, content: source.content,
@@ -1168,8 +1233,7 @@ function discussionProjection(command: Layers.LayerApplyCommandContext, discussi
     required_test_targets: context.bindings.tests.map((test) => test.test), allowed_new_root: expectedRoot,
     ...("kind" in command ? indexedPendingOrigins(snapshot) : optionalPendingOrigins(command.current.semantic)),
     ...(context.migration === undefined ? {} : { migration: {
-      protocol: "spec-migration/1", baseline_fingerprint: context.migration.baselineFingerprint,
-      source_profile: "legacy-v019", target_profile: "spec-evolution/1",
+      ...migrationVersionProjection(context.migration),
       sources: context.migration.sourceChunks.map((chunk) => ({ id: chunk.id, file: chunk.file, layer: chunk.layer, content: chunk.content, hash: chunk.source.sha256 })),
       edges: context.migration.sourceEdges.map((edge) => ({ ...edge })),
       required_dispositions: discussionMigrationDispositions(context, layer, includeChunkIds),
@@ -1314,6 +1378,9 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     }
   }
   if (!controlled) {
+    if ((operation === "delivery.prepare" || operation === "generation.status") && "ownerChunkId" in parsed) {
+      return rejected("USAGE_ERROR", "ownerChunkId requires a Node specification graph");
+    }
     if (operation === "tdd.create" && (parsed as z.output<typeof evolvedDocument>).evolution?.includeArtifactPaths?.length) {
       throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
     }
@@ -1330,9 +1397,10 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     execution.effectsPossible = true;
     const state = take(await Lifecycle.openVersion({ project, version: value.version,
       ...(value.migration === undefined ? {} : { migration: value.migration }) }));
+    const selected = take(await readMutationSnapshot({ project, version: { kind: "version", id: state.version }, scope: { ids: [], files: [] } }));
     return { version: state.version, created_at: state.createdAt, based_on: state.basedOn, interface_profile: "spec-evolution/1",
-      ...(state.migration === undefined ? {} : { migration: { protocol: "spec-migration/1", baseline_fingerprint: state.migration.baselineFingerprint,
-        source_profile: "legacy-v019", target_profile: "spec-evolution/1" } }) };
+      graph_schema: selected.graph.graphSchema ?? "ait-specgraph/1",
+      ...(selected.business.migration === undefined ? {} : { migration: migrationVersionProjection(selected.business.migration) }) };
   }
   if (operation === "version.status") {
     const value = parsed as Public.VersionInput;
@@ -1344,7 +1412,7 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       working: state.chunkStates.filter((chunk) => chunk.state === "working").map((chunk) => chunk.id),
       staged: state.chunkStates.filter((chunk) => chunk.state === "staged").map((chunk) => chunk.id),
       committed: state.chunkStates.filter((chunk) => chunk.state === "committed").map((chunk) => chunk.id), by_action,
-      ...optionalPendingOrigins(snapshot) };
+      ...graphFormatProjection(snapshot), ...optionalPendingOrigins(snapshot) };
   }
   if (operation === "generation.status") return Reads.readPublicGenerationStatus(project, parsed as Public.GenerationStatusInput);
   if (operation === "version.commit") {
@@ -1534,6 +1602,17 @@ function publicFinding(issue: Protocol.Issue): Public.GovernanceFinding {
     ...(issue.chunk === undefined ? {} : { chunkId: issue.chunk }), ...(issue.file === undefined ? {} : { file: issue.file }) };
 }
 
+function graphFormatProjection(snapshot: Pick<Specs.Snapshot, "profile" | "graphSchema">): Pick<Public.VersionStatus, "graph_schema"> {
+  return snapshot.profile === "spec-evolution/1" ? { graph_schema: snapshot.graphSchema ?? "ait-specgraph/1" } : {};
+}
+
+function migrationVersionProjection(migration: NonNullable<Specs.Snapshot["migration"]>): Public.MigrationVersion {
+  return { protocol: migration.protocol, baseline_fingerprint: migration.baselineFingerprint,
+    source_profile: migration.sourceProfile ?? "legacy-v019", target_profile: "spec-evolution/1",
+    ...(migration.sourceGraphSchema === undefined ? {} : { source_graph_schema: migration.sourceGraphSchema }),
+    ...(migration.targetGraphSchema === undefined ? {} : { target_graph_schema: migration.targetGraphSchema }) };
+}
+
 function migrationProjection(state: Pick<Lifecycle.VersionState, "migration">): { migration?: Public.MigrationProgress } {
   const value = state.migration;
   if (value === undefined) return {};
@@ -1542,7 +1621,8 @@ function migrationProjection(state: Pick<Lifecycle.VersionState, "migration">): 
     pending_auxiliary_files: [...value.pendingAuxiliaryFiles],
     observation: { revision: value.observation.revision, host_commit: value.observation.hostCommit, docs_commit: value.observation.docsCommit,
       spec_revision: value.observation.specRevision, config_revision: value.observation.configRevision },
-    artifact_states: value.artifactStates.map((item) => ({ source_path: item.sourcePath, target_tdd_root: item.targetTddRoot,
+    artifact_states: value.artifactStates.map((item) => ({ source_path: item.sourcePath,
+      ...(item.targetTddRoot === undefined ? { target_owner_chunk: item.targetOwnerChunk } : { target_tdd_root: item.targetTddRoot }),
       action: item.action, status: item.status, before_sha256: item.beforeSha256, current_sha256: item.currentSha256, evidence_id: item.evidenceId })) } };
 }
 
@@ -1574,12 +1654,13 @@ function migrationSnapshotProjection(context: Layers.LayerApplyCommandContext): 
 }
 
 /** Project only affected TEST identities from the actual pre-revert graph. */
-function artifactRevertInvalidations(snapshot: Specs.Snapshot, tdds: readonly string[]): { tdds: string[]; tests: string[] } {
-  const files = new Set(tdds);
+function artifactRevertInvalidations(snapshot: Specs.Snapshot,
+  selection: { tdds?: readonly string[]; owners?: readonly string[] }): { tdds: string[]; tests: string[] } {
+  const files = new Set(selection.tdds ?? []);
   const chunks = [...snapshot.chunks, ...snapshot.retiring.flatMap((slice) => slice.chunks), ...(snapshot.migration?.sourceChunks ?? [])];
-  const affected = new Set(chunks.filter((chunk) => files.has(chunk.file)).map((chunk) => chunk.id));
+  const affected = new Set([...(selection.owners ?? []), ...chunks.filter((chunk) => files.has(chunk.file)).map((chunk) => chunk.id)]);
   const coverage = [...snapshot.testCoverage, ...snapshot.retiring.flatMap((slice) => slice.testCoverage), ...(snapshot.migration?.sourceTestCoverage ?? [])];
-  const roots = [...new Set(chunks.filter((chunk) => files.has(chunk.file) && chunk.layer === "tdd" && chunk.role === "root").map((chunk) => chunk.id))].sort();
+  const roots = [...new Set(chunks.filter((chunk) => affected.has(chunk.id) && chunk.layer === "tdd" && chunk.role === "root").map((chunk) => chunk.id))].sort();
   let added = true;
   while (added) {
     added = false;
@@ -1642,14 +1723,19 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     const owner = await import("../versioning/recovery.js");
     const state = take(await Lifecycle.readVersionSnapshot({ project, version: value.version }));
     const current = scope.kind === "artifacts" ? await snapshot(value.version) : null;
-    const tdds = scope.kind !== "artifacts" ? [] : scope.tddRootIds.map((id) => {
-      const chunk = selectedChunk(current!, id);
-      if (chunk.role !== "root" || chunk.layer !== "tdd") throw new UsageError("tddRootIds须选择真实TDD根");
-      return chunk.file;
-    });
-    const target: import("../versioning/recovery.js").RevertTarget = scope.kind === "version"
-      ? { kind: state.phase === "merged" ? "merged" : "discard", version: value.version }
-      : { kind: "artifacts", version: value.version, tdds };
+    let target: import("../versioning/recovery.js").RevertTarget;
+    if (scope.kind === "version" || current === null) {
+      target = { kind: state.phase === "merged" ? "merged" : "discard", version: value.version };
+    } else {
+      const ids = scope.tddRootIds ?? scope.ownerChunkIds!;
+      const direct = current.graphSchema === "ait-specgraph/2";
+      const files = scope.tddRootIds === undefined && direct ? [] : ids.map((id) => {
+        const chunk = selectedChunk(current, id);
+        if (chunk.role !== "root" || chunk.layer !== "tdd") throw new UsageError("此回退范围须选择真实TDD根");
+        return chunk.file;
+      });
+      target = { kind: "artifacts", version: value.version, ...(direct ? { owners: ids } : { tdds: files }) };
+    }
     const plan = take(await owner.planRevert({ project, target }));
     if (value.expectedFingerprint !== undefined && value.expectedFingerprint !== plan.fingerprint) {
       return rejected("STALE_INPUT", "Revert target does not match expectedFingerprint");
@@ -1662,8 +1748,8 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
         binding: plan.binding === null ? null : { docs_commit: plan.binding.docsCommit, code_commit: plan.binding.hostCommit, docs_ref: plan.binding.docsAnchor } };
     }
     const invalidatedTdds = new Set<string>(), invalidatedTests = new Set<string>();
-    if (current !== null) {
-      const affected = artifactRevertInvalidations(current, tdds);
+    if (current !== null && target.kind === "artifacts") {
+      const affected = artifactRevertInvalidations(current, target);
       affected.tdds.forEach((id) => invalidatedTdds.add(id)); affected.tests.forEach((id) => invalidatedTests.add(id));
     } else {
       for (const removed of plan.invalidatedVersions) {
@@ -1712,23 +1798,37 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   if (operation === "delivery.prepare" || operation === "generation.registerReceipt") {
     const owner = await import("../versioning/generation.js");
     if (operation === "delivery.prepare") {
-      const value = parsed as Public.DeliveryPrepareInput, current = await snapshot(value.version);
-      const chunk = selectedChunk(current, value.tddRootId);
-      if (chunk.layer !== "tdd" || chunk.role !== "root") throw new UsageError("tddRootId须选择真实TDD根");
+      const value = parsed as Public.DeliveryPrepareInput;
+      const current = await snapshot(value.version);
+      const deleting = value.artifactAction === "delete";
+      const chunks = deleting ? current.retiring.flatMap((slice) => slice.chunks) : current.chunks;
+      const requestedOwner = value.tddRootId === undefined ? value.ownerChunkId : value.tddRootId;
+      const chunk = chunks.find((entry) => entry.id === requestedOwner);
+      if (!deleting && chunk === undefined && stagedDeletionRoots(current).includes(requestedOwner)) {
+        return rejected("ARTIFACT_ACTION_REQUIRED", `Retiring artifact requires the delete action: ${requestedOwner}`);
+      }
+      let selection: { tdd: string } | { owner: string };
+      if (value.tddRootId !== undefined) {
+        if (chunk === undefined) return rejected("TDD_NOT_FOUND", `TDD root is absent: ${value.tddRootId}`);
+        if (chunk.layer !== "tdd" || chunk.role !== "root") throw new UsageError("tddRootId须选择真实TDD根");
+        selection = deleting ? { owner: chunk.id } : { tdd: chunk.file };
+      } else {
+        if (chunk === undefined) return rejected("MISSING_ENDPOINT", `Specification chunk is absent: ${value.ownerChunkId}`);
+        selection = { owner: value.ownerChunkId };
+      }
+      const physicalSource = deleting ? null : await indexedGenerationSourceFile(current, chunk.file);
       execution.effectsPossible = true;
-      const result = take(await owner.prepareGeneration({ project, tdd: chunk.file,
-        ...(value.version === undefined ? {} : { version: value.version }),
-        output: value.output ?? "memory",
+      const result = take(await owner.prepareGeneration({ project, ...selection,
+        version: current.version.kind === "version" ? current.version.id : "baseline", output: value.output ?? "memory",
         ...(value.contentMode === undefined ? {} : { contentMode: value.contentMode }),
         ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) }));
       if (result.mode !== "prepare") return rejected("SOURCE_INVALID", "Generation owner returned the wrong branch");
       const delivery = result.delivery, ref = delivery.record.version;
-      const document = [...current.documents, ...current.retiring.flatMap((slice) => slice.documents), ...(current.migration?.sourceDocuments ?? [])]
-        .find((document) => document.file === delivery.record.tdd);
-      if (document === undefined) return rejected("SOURCE_MISSING", "Generation source document identity is absent");
-      const metadata = { sha256: delivery.sha256, bytes: delivery.bytes, version: ref.kind === "version" ? ref.id : null,
-        target_file: delivery.record.target, tdd_root: chunk.id, source_file: document.version.kind === "baseline" ? path.join(project.docsRoot, chunk.file)
-          : path.join(path.dirname(project.docsRoot), "versions", document.version.id, chunk.file), generation_token: delivery.token,
+      const { identity, document } = publicGenerationSource(current, delivery.record);
+      const sourceFile = physicalSource ?? (document.version.kind === "baseline" ? path.join(project.docsRoot, document.file)
+        : path.join(path.dirname(project.docsRoot), "versions", document.version.id, document.file));
+      const metadata = { ...identity, sha256: delivery.sha256, bytes: delivery.bytes, version: ref.kind === "version" ? ref.id : null,
+        target_file: delivery.record.target, source_file: sourceFile, generation_token: delivery.token,
         ...(delivery.record.artifactAction === "delete" ? { artifact_action: "delete", before_artifact_sha256: delivery.record.beforeArtifactSha256 } : {}) };
       if (delivery.output === "file") return { ...metadata, bundle_path: delivery.path };
       const content = typeof delivery.content === "string" ? delivery.content
@@ -1738,17 +1838,24 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     }
     const value = parsed as Public.GenerationReceiptInput;
     const binding = take(await Generation.resolveGenerationToken({ project, generationToken: value.generationToken }));
+    const current = await snapshot(binding.version.kind === "version" ? binding.version.id : "baseline");
+    const { identity } = publicGenerationSource(current, binding);
     execution.effectsPossible = true;
-    const result = take(await owner.completeGeneration({ project, generationToken: value.generationToken,
-      changedFiles: [binding.target], ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) }));
-    if (result.mode !== "result") return rejected("SOURCE_INVALID", "Generation owner returned the wrong branch");
-    const receipt = result.receipt, current = await snapshot(receipt.version.kind === "version" ? receipt.version.id : "baseline");
-    const records = take(await Generation.readGenerationRecords({ project, version: receipt.version, tdd: receipt.tdd }));
-    const delivery = records.deliveries.find((entry) => entry.id === receipt.deliveryId);
-    if (delivery === undefined) return rejected("SOURCE_MISSING", "Receipt original delivery is absent");
-    const root = receipt.artifactAction === "delete" && receipt.retirementSource !== undefined ? receipt.retirementSource.tddRoot : uniqueRoot(current, receipt.tdd);
-    const common = { version: receipt.version.kind === "version" ? receipt.version.id : null, tdd_root: root,
-      target_file: receipt.target, bundle_sha256: delivery.contextSha256 };
+    const completed = await owner.completeGeneration({ project, generationToken: value.generationToken,
+      changedFiles: [binding.target], ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) });
+    let receipt: Generation.Receipt;
+    if (current.profile === "spec-evolution/1" && !completed.ok && completed.code === "GENERATION_INVALID" &&
+        completed.details?.effect === "none" && completed.error === "Delivery already has a receipt; prepare again for a new generation") {
+      // This rejection follows the completion owner's token, phase, action and source checks.
+      execution.effectsPossible = false;
+      receipt = await readRepeatedGenerationReceipt(project, current, binding, completed);
+    } else {
+      const result = take(completed);
+      if (result.mode !== "result") return rejected("SOURCE_INVALID", "Generation owner returned the wrong branch");
+      receipt = result.receipt;
+    }
+    const common = { ...identity, version: receipt.version.kind === "version" ? receipt.version.id : null,
+      target_file: receipt.target, bundle_sha256: binding.contextSha256 };
     return receipt.artifactAction === "delete" ? { ...common, artifact_action: "delete", artifact_state: "absent", before_artifact_sha256: receipt.beforeArtifactSha256, deleted_at: receipt.createdAt }
       : { ...common, artifact_sha256: receipt.artifactSha256, generated_at: receipt.createdAt };
   }
@@ -1840,10 +1947,64 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   return null;
 }
 
+/** Return only a still-valid receipt from the token's exact ledger slot. */
+async function readRepeatedGenerationReceipt(project: Protocol.ProjectContext, snapshot: Specs.Snapshot,
+  binding: Generation.TokenBinding, duplicate: Protocol.Failure): Promise<Generation.Receipt> {
+  const records = take(await Generation.readGenerationRecords({ project, version: binding.version,
+    tdd: binding.ownerFile ?? binding.tdd, ...(binding.owner === undefined ? {} : { owner: binding.owner }),
+    target: binding.target, mode: "current", observed: { snapshot } }));
+  if (!records.check.passed) {
+    return take<Generation.Receipt>({ ...duplicate, details: { effect: "none", retryable: false, issues: records.check.issues } });
+  }
+  const receipt = records.receipts.find((entry) => entry.deliveryId === binding.deliveryId &&
+    entry.artifactAction === binding.artifactAction && records.ledger.activeIds.includes(entry.id));
+  return receipt ?? take<Generation.Receipt>(duplicate);
+}
+
+/** Resolve the delivery's recorded owner and its actual source document in the selected graph. */
+function publicGenerationSource(current: Specs.Snapshot,
+  record: Pick<Generation.DeliveryRecord, "tdd" | "owner" | "ownerFile" | "target" | "artifactAction">):
+  { identity: Public.ArtifactOwnerIdentity; document: Specs.DocumentSnapshot } {
+  const file = record.ownerFile ?? record.tdd ?? rejected("SOURCE_MISSING", "Generation source file identity is absent");
+  const source = record.artifactAction === "delete"
+    ? take(Generation.resolveRetiringBeforeSnapshot({ snapshot: current, tdd: file, target: record.target })) : current;
+  const binding = source.artifacts.find((entry) => entry.target === record.target);
+  const owner = source.chunks.find((chunk) => chunk.id === binding?.owner && chunk.file === file);
+  const document = source.documents.find((entry) => entry.file === file);
+  if (owner === undefined || document === undefined || (record.owner !== undefined && record.owner !== owner.id)) {
+    return rejected("SOURCE_MISSING", "Generation source document or artifact owner is absent");
+  }
+  const root = owner.layer === "tdd" && owner.role === "root";
+  if (source.graphSchema !== "ait-specgraph/2") {
+    if (!root) return rejected("SOURCE_INVALID", "Legacy generation owner is not a TDD root");
+    return { identity: { tdd_root: owner.id }, document };
+  }
+  const common = { owner_chunk_id: owner.id, owner_file: owner.file };
+  if (root) return { identity: { ...common, tdd_root: owner.id, owner_kind: "tdd-root" }, document };
+  if (owner.role === "test" && (owner.layer === "fsd" || owner.layer === "tdd")) {
+    return { identity: { ...common, owner_kind: owner.layer === "fsd" ? "fsd-test" : "tdd-test" }, document };
+  }
+  return rejected("SOURCE_INVALID", "Generation record identifies an invalid artifact owner role");
+}
+
+async function indexedGenerationSourceFile(snapshot: Specs.Snapshot, file: Specs.DocumentSnapshot["file"]): Promise<string | null> {
+  if (snapshot.projection !== "indexed/1" || snapshot.version.kind !== "version") return null;
+  const { project, version } = snapshot;
+  const selected = take(await readMutationSnapshot({ project, version, scope: { ids: [], files: [file] } }));
+  const origin = selected.origins.find((entry) => entry.file === file);
+  if (origin === undefined) return rejected("SOURCE_MISSING", "Generation source document has no physical origin");
+  return path.join(project.cwd, origin.path);
+}
+
 async function verifyPublicGeneration(project: Protocol.ProjectContext, version: string): Promise<Public.GenerationVerification> {
   const status = await Reads.readPublicGenerationStatus(project, { version });
-  const findings = [...status.items.flatMap((item) => item.findings.map((finding) => ({ ...finding, tdd_root: item.tdd_root, target_file: item.target_file }))),
-    ...(status.retirements ?? []).flatMap((item) => item.findings.map((finding) => ({ ...finding, tdd_root: item.tdd_root, target_file: item.target_file })))];
+  const findings = [...status.items, ...(status.retirements ?? [])].flatMap((item) => {
+    const { tdd_root, owner_chunk_id, owner_file, owner_kind, target_file } = item;
+    const identity: Public.ArtifactOwnerIdentity = owner_kind === undefined ? { tdd_root }
+      : owner_kind === "tdd-root" ? { tdd_root, owner_chunk_id, owner_file, owner_kind }
+        : { owner_chunk_id, owner_file, owner_kind };
+    return item.findings.map((finding) => ({ ...identity, ...finding, target_file }));
+  });
   return { enforcement: status.enforcement, passed: findings.length === 0 || status.enforcement === "report", findings };
 }
 

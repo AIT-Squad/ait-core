@@ -36,6 +36,8 @@ import {
 import type {
   EffectiveGovernancePolicy,
   GenerationStatus,
+  GenerationStatusInput,
+  ArtifactOwnerIdentity,
   VersionInspection,
   VersionSummary,
   AcceptanceStatus,
@@ -88,7 +90,8 @@ export function projectPendingGraph(input: {
       const ids = new Set(slice.chunks.map((chunk) => chunk.id));
       if (input.target !== undefined && !ids.has(input.target)) continue;
       const document = slice.documents.find((entry) => entry.file === origin.file)!;
-      const bindings = slice.artifacts.filter((entry) => entry.owner === origin.root && entry.tdd === origin.file);
+      const bindings = slice.artifacts.filter((entry) => entry.owner === origin.root &&
+        (entry.tdd ?? slice.chunks.find((chunk) => chunk.id === entry.owner)?.file) === origin.file);
       if (origin.layer === "tdd" ? bindings.length !== 1 : bindings.length !== 0) return fail("SOURCE_INVALID", "Pending origin has no unique artifact responsibility");
       pending_origins.push({ id: origin.id, status: "pending-origin", version: { ...origin.sourceVersion }, source_revision: origin.sourceRevision,
         slice_id: origin.sourceSliceId, root_id: origin.root, file: origin.file, layer: origin.layer, document_sha256: origin.documentSha256,
@@ -292,9 +295,11 @@ export async function readPublicVersionHistory(project: Protocol.ProjectContext)
     created_at: state.createdAt, merged_at: state.mergedAt, based_on: state.basedOn })) };
 }
 
-function rootForFile(snapshot: Specs.Snapshot, file: string): string {
-  const roots = snapshot.chunks.filter((chunk) => chunk.file === file && chunk.role === "root");
-  if (roots.length !== 1) return sourceError("SOURCE_INVALID", `Specification file has no unique root: ${file}`);
+function testTddRoot(snapshot: Specs.Snapshot, file: Protocol.SpecFile | undefined): string {
+  if (file === undefined) return sourceError("SOURCE_INVALID", "A legacy TEST run has no test TDD");
+  const roots = snapshot.chunks.filter((chunk) => chunk.file === file && chunk.layer === "tdd" &&
+    chunk.role === "root" && chunk.containingChunk === null);
+  if (roots.length !== 1) return sourceError("SOURCE_INVALID", `Test TDD file has no unique root: ${file}`);
   return roots[0]!.id;
 }
 
@@ -384,8 +389,10 @@ function pendingScopes(snapshot: Specs.Snapshot, lifecycle: { pending: Protocol.
 }
 
 export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapshot: Specs.Snapshot): AcceptanceStatus {
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
   const required = view.scope.targets.flatMap((target) => target.requiredRuns.map((run) => ({
-    id: run.id, test_chunk: target.id, test_tdd_root: rootForFile(snapshot, run.testTdd), scenario_chunk: run.scenario,
+    id: run.id, test_chunk: target.id, scenario_chunk: run.scenario,
+    ...(direct ? {} : { test_tdd_root: testTddRoot(snapshot, run.testTdd) }),
   })));
   const historical = view.mode === "historical";
   const uncovered = required.filter((run) => {
@@ -399,10 +406,15 @@ export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapsho
     const latest = view.evidence.filter((entry) => entry.runId === run.id && entry.target === run.test_chunk).at(-1);
     return latest === undefined || latest.status !== "passed" || expected === undefined || latest.sourceFingerprint !== expected;
   }).map((run) => run.id);
+  const { publicPlan } = view;
+  const plan = direct && publicPlan !== null && view.plan !== null
+    ? { ...publicPlan, runs: publicPlan.runs.map((run) => ({ ...run,
+      after: [...(view.plan!.after.find((entry) => entry.run === run.id)?.prerequisites ?? run.after)] })) }
+    : publicPlan;
   return { protocol: "spec-evolution/1", version: view.version, plan_fingerprint: view.plan?.fingerprint ?? null,
     required_targets: view.scope.targets.map((target) => target.id),
     uncovered_targets: [...new Set(required.filter((run) => uncovered.includes(run.id)).map((run) => run.test_chunk))],
-    required_runs: required, uncovered_runs: uncovered, plan: view.publicPlan,
+    required_runs: required, uncovered_runs: uncovered, plan,
     evidence: view.evidence.map((item) => ({ evidence_id: item.id, plan_id: item.planId, test_chunk: item.target,
       run_id: item.runId, status: item.status === "not-run" ? "not_run" : item.status,
       source_fingerprint: item.sourceFingerprint, exit_code: item.exitCode, signal: item.signal, reason: item.reason,
@@ -421,7 +433,8 @@ function migrationProgress(state: VersionState): EvolutionVersionStatus["migrati
       docs_commit: value.observation.docsCommit, spec_revision: value.observation.specRevision,
       config_revision: value.observation.configRevision },
     artifact_states: value.artifactStates.map((item) => ({ source_path: item.sourcePath,
-      target_tdd_root: item.targetTddRoot, action: item.action, status: item.status,
+      ...(item.targetOwnerChunk === undefined ? { target_tdd_root: item.targetTddRoot } : { target_owner_chunk: item.targetOwnerChunk }),
+      action: item.action, status: item.status,
       before_sha256: item.beforeSha256, current_sha256: item.currentSha256, evidence_id: item.evidenceId })) };
 }
 
@@ -463,69 +476,132 @@ export async function readPublicVersionInspection(project: Protocol.ProjectConte
     ...(state.interfaceReviewContext === undefined ? {} : { review_context: state.interfaceReviewContext }) };
 }
 
+interface GenerationTarget {
+  binding: Specs.ArtifactBinding;
+  file: Protocol.SpecFile;
+  identity: ArtifactOwnerIdentity;
+}
+
+function generationTarget(binding: Specs.ArtifactBinding, chunks: ReadonlyMap<Protocol.ChunkId, Specs.Chunk>, direct: boolean): GenerationTarget {
+  const owner = chunks.get(binding.owner);
+  const root = owner?.layer === "tdd" && owner.role === "root" && owner.containingChunk === null;
+  if (owner === undefined || (direct ? binding.tdd !== undefined : !root || binding.tdd !== owner.file)) {
+    return sourceError("SOURCE_INVALID", `Generation target has an invalid owner: ${binding.target}`);
+  }
+  if (!direct) return { binding, file: owner.file, identity: { tdd_root: owner.id } };
+  const common = { owner_chunk_id: owner.id, owner_file: owner.file };
+  if (root) return { binding, file: owner.file, identity: { ...common, tdd_root: owner.id, owner_kind: "tdd-root" } };
+  if (owner.role === "test" && owner.containingChunk !== null && (owner.layer === "fsd" || owner.layer === "tdd")) {
+    return { binding, file: owner.file, identity: { ...common, owner_kind: owner.layer === "fsd" ? "fsd-test" : "tdd-test" } };
+  }
+  return sourceError("SOURCE_INVALID", `Generation target has an invalid owner role: ${binding.target}`);
+}
+
+function matchesGenerationRecord(target: GenerationTarget, record: Pick<Generation.DeliveryRecord, "target" | "owner" | "ownerFile" | "tdd">): boolean {
+  if (record.target !== target.binding.target) return false;
+  if (record.owner === undefined) return target.identity.tdd_root !== undefined && record.tdd === target.file && record.ownerFile === undefined;
+  return record.owner === target.binding.owner && record.ownerFile === target.file &&
+    record.tdd === (target.identity.tdd_root === undefined ? undefined : target.file);
+}
+
 /** Generation owns ledger/receipt validation; API only reads the actual target. */
-export async function readPublicGenerationStatus(project: Protocol.ProjectContext, input: { version: string; tddRootId?: string }): Promise<GenerationStatus> {
+export async function readPublicGenerationStatus(project: Protocol.ProjectContext, input: GenerationStatusInput): Promise<GenerationStatus> {
+  const ref = { kind: "version", id: input.version } as const;
   const version = requireResult(await readVersionSnapshot({ project, version: input.version }));
-  const observed = requireResult(await readSpecSnapshot({ project, version: { kind: "version", id: input.version } }));
+  const observed = requireResult(await readSpecSnapshot({ project, version: ref }));
   const snapshot = version.phase === "merged" && observed.profile === "spec-evolution/1"
     ? requireResult(await readFinalAcceptanceSources({ project, version: input.version })).snapshot.semantic : observed;
-  if (snapshot.profile !== "spec-evolution/1") return generationStatus({ cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot }, input);
+  if (snapshot.profile !== "spec-evolution/1") {
+    if (input.ownerChunkId !== undefined) return sourceError("USAGE_ERROR", "ownerChunkId requires a Node specification graph");
+    return generationStatus({ cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot }, input);
+  }
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
   const mode = version.phase === "merged" ? "historical" as const : "current" as const;
+  const ownerId = input.ownerChunkId ?? input.tddRootId;
+  const selectedByInput = ({ binding, identity }: GenerationTarget): boolean => ownerId === undefined ||
+    (input.tddRootId === undefined ? binding.owner === ownerId : identity.tdd_root === ownerId);
+  const chunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+  const active = snapshot.artifacts.map((binding) => generationTarget(binding, chunks, direct)).filter(selectedByInput);
+  const seenTargets = new Set<string>();
+  for (const { binding } of active) {
+    const key = process.platform === "win32" ? binding.target.toLowerCase() : binding.target;
+    if (seenTargets.has(key)) return sourceError("SOURCE_INVALID", `Generation target has multiple owners: ${binding.target}`);
+    seenTargets.add(key);
+  }
+  const slices = new Map(snapshot.retiring.map((slice) => [slice.id, slice]));
+  const retiringTarget = (slice: Specs.RetiringSlice, binding: Specs.ArtifactBinding): GenerationTarget =>
+    generationTarget(binding, new Map(slice.chunks.map((chunk) => [chunk.id, chunk])), binding.tdd === undefined);
   const pendingProjection = snapshot.continuation === undefined ? undefined : requireResult(projectPendingGraph({ snapshot }));
-  const pendingTargets = pendingProjection?.pending_origins.filter((origin) => origin.artifact !== null &&
-    (input.tddRootId === undefined || origin.root_id === input.tddRootId)).map((origin) => ({ origin_id: origin.id,
-      tdd_root: origin.artifact!.tdd_root, target_file: origin.artifact!.target_file, status: "blocked-pending-origin" as const }));
-  const active = snapshot.artifacts.filter((binding) => input.tddRootId === undefined || binding.owner === input.tddRootId);
+  const pendingTargets = pendingProjection?.pending_origins.flatMap((origin) => {
+    if (origin.artifact === null || ownerId !== undefined && origin.root_id !== ownerId) return [];
+    const slice = slices.get(origin.slice_id)!;
+    const binding = slice.artifacts.find((entry) => entry.owner === origin.root_id && entry.target === origin.artifact!.target_file)!;
+    return [{ ...retiringTarget(slice, binding).identity, origin_id: origin.id,
+      target_file: binding.target, status: "blocked-pending-origin" as const }];
+  });
   const selected = snapshot.continuation?.resolutions.map((resolution) => {
     const origin = snapshot.continuation!.origins.find((entry) => entry.id === resolution.originId)!;
-    const slice = snapshot.retiring.find((entry) => entry.id === origin.sourceSliceId)!;
-    const binding = slice.artifacts.find((entry) => entry.owner === origin.root && entry.tdd === origin.file)!;
-    return { binding, source: { originId: origin.id, decisionSha256: resolution.decisionSha256, bindingSha256: resolution.retirement.bindingSha256,
+    const slice = slices.get(origin.sourceSliceId)!;
+    const binding = slice.artifacts.find((entry) => entry.owner === origin.root && entry.target === resolution.retirement.target)!;
+    return { ...retiringTarget(slice, binding), sliceId: slice.id, selection: {
+      originId: origin.id, decisionSha256: resolution.decisionSha256, bindingSha256: resolution.retirement.bindingSha256,
       sourceSliceId: origin.sourceSliceId, sourceVersion: origin.sourceVersion, sourceRevision: origin.sourceRevision,
-      documentSha256: origin.documentSha256, tddRoot: origin.root, target: resolution.retirement.target } satisfies Specs.SelectedRetirementSource };
+      documentSha256: origin.documentSha256, tddRoot: origin.root, target: resolution.retirement.target,
+    } satisfies Specs.SelectedRetirementSource };
   }) ?? [];
   const retiring = snapshot.retiring.flatMap((slice) => slice.artifacts.filter((binding) =>
     slice.obligations.some((entry) => entry.owner === binding.owner && entry.target === binding.target))
-    .map((binding) => ({ binding, sliceId: slice.id, selection: undefined as Specs.SelectedRetirementSource | undefined })))
-    .concat(selected.map((entry) => ({ binding: entry.binding, sliceId: entry.source.sourceSliceId, selection: entry.source })))
-    .filter(({ binding }) => input.tddRootId === undefined || binding.owner === input.tddRootId);
-  const selectedFiles = input.tddRootId === undefined ? [] : [...new Set([
-    ...active.map((binding) => binding.tdd), ...retiring.map(({ binding }) => binding.tdd),
-  ])];
-  if (input.tddRootId !== undefined && selectedFiles.length === 0) {
+    .map((binding) => ({ ...retiringTarget(slice, binding), sliceId: slice.id, selection: undefined as Specs.SelectedRetirementSource | undefined })))
+    .concat(selected).filter(selectedByInput);
+  const candidates = [...active, ...retiring];
+  if (ownerId !== undefined && candidates.length === 0) {
     if (pendingTargets?.length) return { version: input.version,
       enforcement: requireResult(await readConfiguration({ project, profile: snapshot.profile })).configuredPolicy.generationReceipts,
       items: [], retirements: [], pending_origin_targets: pendingTargets };
-    return sourceError("TDD_NOT_FOUND", "Requested TDD is not a generation candidate");
+    return sourceError(input.tddRootId === undefined ? "MISSING_ENDPOINT" : "TDD_NOT_FOUND", "Requested owner is not a generation candidate");
   }
-  const records = requireResult(await Generation.readGenerationRecords({ project, version: { kind: "version", id: input.version }, mode,
-    ...(selectedFiles.length === 1 ? { tdd: selectedFiles[0]! } : {}),
-    ...(mode === "current" ? { observed: { snapshot } } : {}) }));
+  const keys = ownerId === undefined ? [] : [...new Set(candidates.map(({ binding }) => binding.target))];
+  const files = ownerId === undefined ? [] : [...new Set(candidates.map(({ file }) => file))];
+  const readRecords = async (filter: { target?: string; tdd?: string } = {}): Promise<Generation.Records> =>
+    requireResult(await Generation.readGenerationRecords({ project, version: ref, mode, ...filter,
+      ...(mode === "current" ? { observed: { snapshot } } : {}) }));
+  const records = await readRecords(direct && keys.length === 1 ? { target: keys[0]! }
+    : !direct && files.length === 1 ? { tdd: files[0]! } : {});
   if (mode === "historical" && !records.check.passed) {
     const issue = records.check.issues[0]!;
     return sourceError(issue.code, issue.message);
   }
   const inherited = retiring.some((entry) => entry.selection === undefined)
     ? requireResult(await Generation.readInheritedRetirements({ project, snapshot })) : [];
-  const findingsFor = (binding: Specs.ArtifactBinding) => records.check.issues.filter((issue) =>
-    issue.chunk === undefined && issue.file === undefined || issue.chunk === binding.owner || issue.file === binding.target || issue.file === binding.tdd)
+  const candidateCountByFile = new Map<string, number>();
+  for (const { file } of candidates) candidateCountByFile.set(file, (candidateCountByFile.get(file) ?? 0) + 1);
+  // Some ledger findings identify a spec file only. Narrow those reads when the file has several owners.
+  const recordsFor = async ({ binding, file }: GenerationTarget): Promise<Generation.Records> =>
+    direct && (candidateCountByFile.get(file) ?? 0) > 1 &&
+      records.check.issues.some((issue) => issue.file === file && issue.chunk === undefined)
+      ? readRecords({ target: binding.target }) : records;
+  const findingsFor = ({ binding, file }: GenerationTarget, source: Generation.Records) => source.check.issues.filter((issue) =>
+    direct ? (issue.chunk === undefined || issue.chunk === binding.owner) &&
+      (issue.file === undefined || issue.file === binding.target || issue.file === file)
+      : issue.chunk === undefined && issue.file === undefined || issue.chunk === binding.owner || issue.file === binding.target || issue.file === file)
     .map(({ code, message }) => ({ code, message }));
   const newest = <Entry extends { createdAt: string; id: string }>(entries: Entry[]): Entry | undefined =>
     entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0];
   const items: GenerationStatus["items"] = [];
-  for (const binding of active) {
-    const matchesBinding = (entry: { tdd: Protocol.SpecFile; target: Protocol.ProjectPath }) =>
-      entry.tdd === binding.tdd && entry.target === binding.target;
+  for (const target of active) {
+    const { binding, identity } = target;
+    const source = await recordsFor(target);
+    const matchesBinding = (entry: Parameters<typeof matchesGenerationRecord>[1]) => matchesGenerationRecord(target, entry);
     const historicalResult = mode === "historical" ? snapshot.migration?.artifactStates.find((entry) =>
-      entry.targetTddRoot === binding.owner && entry.status === "verified" && entry.currentSha256 !== null) : undefined;
+      (entry.targetOwnerChunk ?? entry.targetTddRoot) === binding.owner && entry.status === "verified" && entry.currentSha256 !== null) : undefined;
     const matchesResult = (entry: { id: string; active: boolean }) =>
       historicalResult?.evidenceId != null ? entry.id === historicalResult.evidenceId : entry.active;
-    const writeDeliveries = records.deliveries.filter((entry) => matchesBinding(entry) && entry.artifactAction === "write");
+    const writeDeliveries = source.deliveries.filter((entry) => matchesBinding(entry) && entry.artifactAction === "write");
     const currentDelivery = newest(writeDeliveries.filter((entry) => entry.active));
-    const receipt = newest(records.receipts.filter((entry): entry is Generation.WrittenReceipt =>
+    const receipt = newest(source.receipts.filter((entry): entry is Generation.WrittenReceipt =>
       matchesBinding(entry) && entry.artifactAction === "write" && matchesResult(entry) &&
       (mode === "historical" || currentDelivery === undefined || entry.deliveryId === currentDelivery.id)));
-    const reuse = newest(records.reuses.filter((entry) => matchesBinding(entry) && matchesResult(entry)));
+    const reuse = newest(source.reuses.filter((entry) => matchesBinding(entry) && matchesResult(entry)));
     const delivery = mode === "historical" && receipt !== undefined
       ? writeDeliveries.find((entry) => entry.id === receipt.deliveryId) : currentDelivery;
     const recordedHash = receipt?.artifactSha256 ?? reuse?.artifactSha256 ?? null;
@@ -536,7 +612,7 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
       }
     }
     const artifact = requireResult(await readBytes({ scope: { root: project.cwd }, path: binding.target }));
-    const findings = findingsFor(binding);
+    const findings = findingsFor(target, source);
     if (recordedHash === null) {
       findings.push({ code: "GENERATION_RECEIPT_MISSING", message: "No verified receipt or reuse record exists for this artifact" });
     }
@@ -546,7 +622,7 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
     else if (recordedHash !== null && recordedHash !== artifact.sha256) {
       findings.push({ code: "GENERATION_ARTIFACT_CHANGED", message: currentLabel + "The current artifact differs from its recorded result" });
     }
-    items.push({ tdd_root: binding.owner, target_file: binding.target, delivery_present: delivery !== undefined,
+    items.push({ ...identity, target_file: binding.target, delivery_present: delivery !== undefined,
       receipt_present: receipt !== undefined, artifact_state: mode === "historical" ? "loaded" : artifact.state,
       artifact_sha256: mode === "historical" ? recordedHash : artifact.state === "loaded" ? artifact.sha256 : null,
       receipt_artifact_sha256: receipt?.artifactSha256 ?? null, findings });
@@ -558,17 +634,22 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
     left.originId === right.originId && left.sourceSliceId === right.sourceSliceId && left.decisionSha256 === right.decisionSha256 &&
     left.bindingSha256 === right.bindingSha256 && left.documentSha256 === right.documentSha256 && left.sourceRevision === right.sourceRevision &&
     left.tddRoot === right.tddRoot && left.target === right.target && sameVersion(left.sourceVersion, right.sourceVersion);
-  for (const { binding, sliceId, selection } of retiring) {
+  for (const target of retiring) {
+    const { binding, file, identity, sliceId, selection } = target;
+    const source = await recordsFor(target);
+    const findings = findingsFor(target, source);
     const completed = selection === undefined ? inherited.find((entry) => entry.sliceId === sliceId &&
-      entry.owner === binding.owner && entry.tdd === binding.tdd && entry.target === binding.target) : undefined;
+      entry.owner === binding.owner && entry.tdd === file && entry.target === binding.target) : undefined;
     if (completed !== undefined) {
-      retirements.push({ tdd_root: binding.owner, target_file: binding.target, status: "deleted",
-        before_artifact_sha256: completed.receipt.beforeArtifactSha256, findings: findingsFor(binding) });
+      retirements.push({ ...identity, target_file: binding.target, status: "deleted",
+        before_artifact_sha256: completed.receipt.beforeArtifactSha256, findings });
       continue;
     }
     const sameSelection = (source: Specs.SelectedRetirementSource | undefined): boolean => selection === undefined ? source === undefined : sameRetirement(source, selection);
-    const delivery = [...records.deliveries].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
-    const receipt = [...records.receipts].reverse().find((entry) => entry.tdd === binding.tdd && entry.target === binding.target && entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource));
+    const delivery = newest(source.deliveries.filter((entry) => matchesGenerationRecord(target, entry) &&
+      entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource)));
+    const receipt = newest(source.receipts.filter((entry): entry is Generation.DeletedReceipt => matchesGenerationRecord(target, entry) &&
+      entry.artifactAction === "delete" && entry.active && sameSelection(entry.retirementSource)));
     if (mode === "historical" && receipt === undefined) {
       return sourceError("SOURCE_MISSING", `Historical retirement result is missing: ${binding.target}`);
     }
@@ -579,7 +660,7 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
       if (actual.state === "unreadable") return sourceError(actual.issue.code, actual.issue.message);
       if (actual.state !== "loaded") return sourceError("SOURCE_MISSING", "Retiring artifact is absent before its delete delivery");
       const original = start.entries.find((entry) => entry.target === binding.target);
-      if (original !== undefined && (original.tdd !== binding.tdd || original.owner !== binding.owner)) {
+      if (original !== undefined && ((original.ownerFile ?? original.tdd) !== file || original.owner !== binding.owner)) {
         return sourceError("SOURCE_INVALID", "Retiring artifact original has another selected owner");
       }
       if (original?.state === "loaded") {
@@ -592,15 +673,19 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
           return sourceError("SOURCE_MISSING", "Selected retirement has no matching protected original artifact bytes before its delete delivery");
         }
       }
-      retirements.push({ tdd_root: binding.owner, target_file: binding.target, status: "pending",
-        before_artifact_sha256: original?.state === "loaded" ? original.sha256 : actual.sha256, findings: findingsFor(binding) });
-    } else retirements.push({ tdd_root: binding.owner, target_file: binding.target,
-      status: receipt === undefined ? "prepared" : "deleted", before_artifact_sha256: before, findings: findingsFor(binding) });
+      retirements.push({ ...identity, target_file: binding.target, status: "pending",
+        before_artifact_sha256: original?.state === "loaded" ? original.sha256 : actual.sha256, findings });
+    } else retirements.push({ ...identity, target_file: binding.target,
+      status: receipt === undefined ? "prepared" : "deleted", before_artifact_sha256: before, findings });
   }
   const configuration = requireResult(await readConfiguration({ project, profile: snapshot.profile }));
+  const ownerKey = (item: ArtifactOwnerIdentity): string => item.owner_kind === undefined ? item.tdd_root : item.owner_chunk_id;
+  const compareText = (a: string, b: string): number => direct ? (a < b ? -1 : a > b ? 1 : 0) : a.localeCompare(b);
+  const compareTargets = (a: ArtifactOwnerIdentity & { target_file: string }, b: ArtifactOwnerIdentity & { target_file: string }): number =>
+    compareText(ownerKey(a), ownerKey(b)) || compareText(a.target_file, b.target_file);
   return { version: input.version, enforcement: configuration.configuredPolicy.generationReceipts,
-    items: items.sort((a, b) => a.tdd_root.localeCompare(b.tdd_root) || a.target_file.localeCompare(b.target_file)), retirements,
-    ...(pendingTargets === undefined ? {} : { pending_origin_targets: pendingTargets }) };
+    items: items.sort(compareTargets), retirements: direct ? retirements.sort(compareTargets) : retirements,
+    ...(pendingTargets === undefined ? {} : { pending_origin_targets: direct ? pendingTargets.sort(compareTargets) : pendingTargets }) };
 }
 
 async function implementedCapabilities(): Promise<Capabilities> {
@@ -610,7 +695,7 @@ async function implementedCapabilities(): Promise<Capabilities> {
   }
   return { spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
     failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1,
-    chunk_readiness: 1, context_references: 1, package_version: metadata.version };
+    chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1, package_version: metadata.version };
 }
 
 export async function readPublicPolicy(project: Protocol.ProjectContext): Promise<EffectiveGovernancePolicy> {
@@ -622,7 +707,7 @@ export async function readPublicPolicy(project: Protocol.ProjectContext): Promis
     artifact_scopes: policy.artifactScopes.map((scope) => ({ prefix: scope.prefix, parent_suffix: scope.parentSuffix,
       enforcement: scope.enforcement, exempt_paths: [...scope.exemptPaths], exempt_test_splits: [...scope.exemptTestSplits] })),
     capabilities: await implementedCapabilities() };
-  if (snapshot.profile === "legacy-v019") {
+  if (snapshot.graphSchema !== "ait-specgraph/2") {
     const root: ProjectRoot = { cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
     const versions = new IndexManager(root).listVersions().map((version) => loadVersionMeta(root, version));
     const active = versions.filter((meta) => !isMerged(meta));
@@ -631,11 +716,12 @@ export async function readPublicPolicy(project: Protocol.ProjectContext): Promis
       blockers.push({ code: active.length === 1 ? "ACTIVE_VERSION_EXISTS" : "ACTIVE_VERSION_CONFLICT",
         message: "migration requires no active version: " + active.map((meta) => meta.version).join(", ") });
     }
-    if (versions.length > 0 && !versions.some(isMerged)) {
+    if ((snapshot.profile === "spec-evolution/1" || versions.length > 0) && !versions.some(isMerged)) {
       blockers.push({ code: "PROJECT_NOT_READY", message: "migration requires a merged baseline" });
     }
     // Policy reports ordinary baseline readiness; repository checks belong to version.create.
-    result.migration = { source_profile: "legacy-v019", target_profile: "spec-evolution/1",
+    result.migration = { source_profile: snapshot.profile, target_profile: "spec-evolution/1",
+      ...(snapshot.profile === "spec-evolution/1" ? { source_graph_schema: "ait-specgraph/1", target_graph_schema: "ait-specgraph/2" } : {}),
       baseline_fingerprint: baseline.revision, eligible: blockers.length === 0, blockers };
   }
   return result;
