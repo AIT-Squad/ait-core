@@ -27,6 +27,7 @@ import {
   encodeIndexedGraph,
   hashChangeBatch,
   hashSnapshot,
+  type IndexedView,
   type Specs,
 } from "../src/doc-model/schemas.js";
 import { IndexManager } from "../src/indexing/index-manager.js";
@@ -8039,7 +8040,10 @@ async function e7WithSiblingFixture(work: (fixture: E4BirthFixture) => Promise<v
         : { kind: "decompose", file: module.file, childRoot: module.root, parent } });
     }
     const review = await e2ReviewContext(fixture);
-    expect(e2Data(await confirmLayer({ project, layer: "fsd", review: e4BirthReview(review.context) }), "birth real FSD confirm").phase).toBe("fsd-confirm");
+    const confirmed = await confirmLayer({ project, layer: "fsd",
+      ...(review.context.targets.length === 0 ? {} : { review: e4BirthReview(review.context) }),
+    });
+    expect(e2Data(confirmed, "birth real FSD confirm").phase).toBe("fsd-confirm");
     const acceptedFsd = e2Data(await readMutationSnapshot({ project, version: { kind: "version", id: fixture.version } }), "read confirmed FSD view");
     await work({ ...fixture, base, home, modules, acceptedFsd, acceptedEpochs: { ...e2ReadLedger(fixture).epochs } });
     completed = true;
@@ -8267,7 +8271,10 @@ describe("unit_model_manager | v028_finite_apply", () => {
         const born = e2Data(await applyLayerDecision({ project: fixture.project, layer: "tdd", request: fixture.request,
           contextToken: discussion.contextToken, changes: implementation.changes }), "apply actual complete TDD birth");
         expect(proposals).toHaveBeenCalledTimes(1);
-        expect(proposals.mock.calls[0]![0].before).toMatchObject({ projection: "indexed/1" });
+        const implementationPath = "project-docs/versions/" + fixture.version + "/" + implementation.file;
+        expect(proposals.mock.calls[0]![0].before).toMatchObject({ projection: "indexed/1",
+          physical: expect.arrayContaining([{ path: implementationPath, before: { state: "absent" } }]),
+        });
         expect(contexts).not.toHaveBeenCalled();
         expect(born.changed).toEqual(expect.arrayContaining([implementation.root, implementation.test]));
         await e4AcceptUnchangedFiles(fixture, [moduleTest, implementation]);
@@ -8341,6 +8348,24 @@ describe("unit_model_manager | v028_finite_apply", () => {
           changes,
           validation: { stage: "tdd", required: next.input.requiredDecisions },
         });
+        // Vitest exposes only the last overload in mock.calls. The spy records both branches.
+        const proposalBefore = proposals.mock.calls[0]![0].before as IndexedView | Specs.MutationSnapshot;
+        if (!("projection" in proposalBefore) || proposalBefore.projection !== "indexed/1") {
+          throw new Error("Expected indexed TDD proposal input");
+        }
+        expect(proposalBefore.origins).toEqual([{ file: implementation.file, path: implementationPath }]);
+        expect(proposalBefore.physical).toContainEqual({ path: implementationPath, before: { state: "loaded",
+          sha256: e2Sha256(Buffer.from(original[implementationPath.slice("project-docs/".length)]!, "base64")) } });
+        expect(proposalBefore.physical.map(({ path: file }) => file)).not.toContain(
+          "project-docs/versions/" + fixture.version + "/" + moduleTest.file);
+        for (const name of ["specgraph", "chunks-index"]) {
+          const file = ".meta/" + name + "-" + fixture.version + ".yaml";
+          const bytes = original[file];
+          const before = bytes === undefined ? { state: "absent" } : {
+            state: "loaded", sha256: e2Sha256(Buffer.from(bytes, "base64")),
+          };
+          expect(proposalBefore.physical).toContainEqual({ path: "project-docs/" + file, before });
+        }
         expect(contexts).not.toHaveBeenCalled();
         expect(applied.changed).toContain(implementation.root);
         expect(applied.retained).toEqual([]);

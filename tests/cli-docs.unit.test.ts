@@ -1,0 +1,862 @@
+import { describe, expect, it } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { parse } from "yaml";
+import type {
+  AcceptanceOutcome, DocumentResult, GenerationVerification, GraphChanges,
+  LayerConfirmResult, SpecGraph, TestBinding,
+} from "../src/index.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLI_DOC = "docs/cli.md";
+const source = (file: string): string => fs.readFileSync(path.join(ROOT, file), "utf8");
+
+function document(file: typeof CLI_DOC): string {
+  const bytes = fs.readFileSync(path.join(ROOT, file));
+  expect(bytes.length, `${file} must contain the reference document`).toBeGreaterThan(0);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n/g, "\n");
+}
+
+interface Fence { language: string; text: string }
+function fences(markdown: string): Fence[] {
+  const result: Fence[] = [];
+  const lines = markdown.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const opening = /^(`{3,}|~{3,})([\w-]*)\s*$/.exec(lines[i]!);
+    if (!opening) continue;
+    const marker = opening[1]!;
+    const body: string[] = [];
+    i += 1;
+    while (i < lines.length && !new RegExp(`^${marker[0]}{${marker.length},}\\s*$`).test(lines[i]!)) {
+      body.push(lines[i++]!);
+    }
+    expect(i, "Unclosed Markdown code fence").toBeLessThan(lines.length);
+    result.push({ language: opening[2]!, text: body.join("\n") });
+  }
+  return result;
+}
+function referenceTypes(file: typeof CLI_DOC): string {
+  const declarations = fences(document(file)).filter((fence) => {
+    if (fence.language !== "ts") return false;
+    const tree = ts.createSourceFile(file, fence.text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    return tree.statements.some((node) => (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) && node.name.text === "EvolutionContext");
+  });
+  expect(declarations, `${file} supplies one complete local type reference`).toHaveLength(1);
+  expect(declarations[0]!.text, `${file} types must close without private modules`).not.toMatch(/^\s*(?:import\b|export\s+(?:type\s+)?\{[^}]*\}\s+from\b)/mu);
+  return declarations[0]!.text;
+}
+
+function ast(file: string): ts.SourceFile {
+  return ts.createSourceFile(file, source(file), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+}
+
+function propertyName(node: ts.PropertyName): string {
+  if (ts.isIdentifier(node) || ts.isStringLiteral(node)) return node.text;
+  throw new Error(`Unsupported public property name: ${node.getText()}`);
+}
+
+function ordinaryDocumentationDecisions(file: typeof CLI_DOC): void {
+  const tree = ts.createSourceFile(file, referenceTypes(file), ts.ScriptTarget.Latest, true);
+  const decision = tree.statements.find((node) => ts.isTypeAliasDeclaration(node) && node.name.text === "Decision");
+  if (decision === undefined || !ts.isTypeAliasDeclaration(decision)) throw new Error(`${file} lacks its ordinary Decision declaration`);
+  const members = new Map<string, ts.PropertySignature[]>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isTypeLiteralNode(node)) {
+      const fields = node.members.filter(ts.isPropertySignature);
+      const action = fields.find((field) => propertyName(field.name) === "action")?.type;
+      if (action !== undefined) {
+        expect(ts.isLiteralTypeNode(action)).toBe(true);
+        members.set(action.getText(tree).replace(/["']/g, ""), fields);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(decision.type);
+  expect([...members.keys()].sort()).toEqual(["add", "modify"]);
+  const field = (branch: string, name: string) => members.get(branch)!.find((member) => propertyName(member.name) === name);
+  expect(field("add", "placement")?.getText(tree)).toMatch(/^placement:\s*Placement/u);
+  expect(field("add", "before_hash")).toBeUndefined();
+  expect(field("modify", "before_hash")?.getText(tree)).toMatch(/^before_hash\?:\s*string/u);
+  for (const action of ["add", "modify"]) expect(field(action, "content")?.getText(tree)).toMatch(/^content:\s*string/u);
+}
+
+function documentedMethodSection(file: typeof CLI_DOC, method: string): string {
+  const lines = document(file).split("\n");
+  const heading = "### `" + method + "`";
+  const start = lines.indexOf(heading);
+  expect(start, file + " has a dedicated entry for " + method).toBeGreaterThanOrEqual(0);
+  const end = lines.findIndex((line, index) => index > start && /^#{2,3} /u.test(line));
+  return lines.slice(start + 1, end < 0 ? undefined : end).join("\n");
+}
+
+function documentedMethodRows(file: typeof CLI_DOC, method: string): string[][] {
+  return trackedDocumentationTables(documentedMethodSection(file, method)).flat();
+}
+
+function documentedMethodRow(file: typeof CLI_DOC, method: string, label: string): string {
+  const rows = documentedMethodRows(file, method).filter((row) => trackedDocumentationField(row[0] ?? "") === label);
+  expect(rows, method + " documents " + label + " in its own table").toHaveLength(1);
+  return rows[0]!.slice(1).join(" ").replaceAll("`", "");
+}
+
+function checkDocumentedLayerConfirmations(file: typeof CLI_DOC): void {
+  for (const layer of ["prd", "fsd", "tdd"]) {
+    const method = layer + " confirm";
+    const result = documentedMethodRow(file, method, "成功data");
+    expect(result).toMatch(/confirmed_batches\?:\s*string\[\]/u);
+    expect(result).toMatch(/普通[^。]*确认[^。]*confirmed_batches|confirmed_batches[^。]*普通[^。]*确认/u);
+    expect(result).toMatch(/按生效顺序[^。]*(?:批次 ID|变更批次)/u);
+    expect(result).toMatch(/(?:无|没有)[^。]*\[\]/u);
+    expect(result).toMatch(/兼容[^。]*可(?:以)?省略/u);
+    if (layer === "fsd") expect(result).toMatch(/--review-context[^。]*无批次字段/u);
+  }
+}
+
+
+function objectLiteral(node: ts.Node | undefined, label: string): ts.ObjectLiteralExpression {
+  if (node === undefined || !ts.isObjectLiteralExpression(node)) throw new Error("Missing " + label);
+  return node;
+}
+
+function initializer(object: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined {
+  const property = object.properties.filter(ts.isPropertyAssignment).find((item) => propertyName(item.name) === name);
+  return property?.initializer;
+}
+
+function dispatcherDeclarations() {
+  const tree = ast("src/cli/dispatcher.ts");
+  const variables = tree.statements.filter(ts.isVariableStatement).flatMap((node) => [...node.declarationList.declarations]);
+  const variable = (name: string) => variables.find((item) => item.name.getText(tree) === name)?.initializer;
+  const factory = (name: string) => {
+    const statement = tree.statements.filter(ts.isFunctionDeclaration).find((node) => node.name?.text === name);
+    const returned = statement?.body?.statements.filter(ts.isReturnStatement)[0]?.expression;
+    return objectLiteral(returned, name);
+  };
+  return { variable, factory, routes: objectLiteral(variable("COMMANDS"), "COMMANDS") };
+}
+
+function checkDocumentedRoutes(file: typeof CLI_DOC): void {
+  const { variable, factory, routes } = dispatcherDeclarations();
+  const actual = new Map<string, string[]>([["--version", []]]);
+  for (const route of routes.properties) {
+    if (!ts.isPropertyAssignment(route)) throw new Error("Every route must have an explicit name");
+    const name = propertyName(route.name);
+    const expression = route.initializer;
+    let flags: string[];
+    if (ts.isCallExpression(expression)) {
+      const called = expression.expression.getText();
+      if (called === "docCreate") {
+        const flagsName = initializer(factory(called), "flags")?.getText() ?? "";
+        flags = flagNames(objectLiteral(variable(flagsName), flagsName));
+        // The parser forwards parent but the public PRD input rejects it.
+        if (name === "prd create") flags = flags.filter((flag) => flag !== "parent");
+      } else if (called === "docConfirm") {
+        const conditional = initializer(factory(called), "flags");
+        if (conditional === undefined || !ts.isConditionalExpression(conditional)) throw new Error("Missing review flags");
+        flags = flagNames(objectLiteral(name === "fsd confirm" ? conditional.whenTrue : conditional.whenFalse, name));
+      } else if (called === "depsLike") {
+        const object = objectLiteral(initializer(factory(called), "flags"), name);
+        flags = flagNames(object);
+        if (expression.arguments[0]?.kind === ts.SyntaxKind.TrueKeyword) {
+          const spread = object.properties.find(ts.isSpreadAssignment)?.expression;
+          const condition = spread !== undefined && ts.isParenthesizedExpression(spread) ? spread.expression : spread;
+          if (condition === undefined || !ts.isConditionalExpression(condition) || !ts.isAsExpression(condition.whenTrue)) {
+            throw new Error("Missing graph filter flags");
+          }
+          flags.push(...flagNames(objectLiteral(condition.whenTrue.expression, name)));
+        }
+      } else if (called === "docRevert") {
+        flags = flagNames(objectLiteral(initializer(factory(called), "flags"), name));
+      } else {
+        throw new Error("Unhandled command factory " + called);
+      }
+    } else {
+      const flagSpec = initializer(objectLiteral(expression, name), "flags");
+      const flagObject = flagSpec !== undefined && ts.isIdentifier(flagSpec) ? variable(flagSpec.text) : flagSpec;
+      flags = flagNames(objectLiteral(flagObject, name));
+    }
+    actual.set(name, flags);
+  }
+
+  expect(actual.size).toBe(39);
+  const text = document(file);
+  const catalogue = text.split("## 39 条 CLI 路由\n")[1]?.split("\n## ")[0];
+  expect(catalogue).toBeDefined();
+  const headings = [...catalogue!.matchAll(/^### `([^\n]+)`$/gmu)].map((match) => match[1]!);
+  expect(headings.sort()).toEqual([...actual.keys()].sort());
+  for (const [name, flags] of actual) {
+    const entry = documentedMethodSection(file, name);
+    const syntax = fences(entry).filter((fence) => fence.language === "text").flatMap((fence) => fence.text.split("\n"));
+    expect(syntax.length, name).toBeGreaterThan(0);
+    for (const line of syntax) expect(line === "ait " + name || line.startsWith("ait " + name + " "), line).toBe(true);
+    const parameterTable = trackedDocumentationTables(entry).find((rows) => rows[0]?.[0] === "参数");
+    expect(parameterTable, name).toBeDefined();
+    const documentedFlags = parameterTable!.slice(1).flatMap(([label]) =>
+      [...(label ?? "").matchAll(/--([\w-]+)/gu)].map((match) => match[1]!));
+    expect([...new Set(documentedFlags)].sort(), name).toEqual([...flags].sort());
+    expect(documentedMethodRow(file, name, "Node映射"), name).toMatch(/core\./u);
+    expect(documentedMethodRow(file, name, "成功data"), name).not.toBe("");
+    expect(documentedMethodRow(file, name, "退出码"), name).toMatch(/ok=true退出0.*ok=false退出1/u);
+    expect(documentedMethodRow(file, name, "副作用/错误/重试"), name).not.toBe("");
+  }
+}
+
+function flagNames(object: ts.ObjectLiteralExpression): string[] {
+  return object.properties.filter(ts.isPropertyAssignment).map((flag) => propertyName(flag.name));
+}
+
+
+type TextRef = { text_index: number; start_byte: number; end_byte: number };
+type CliFailure = { ok: false; code: string; error: string };
+
+function readTextRef(texts: string[], { text_index, start_byte, end_byte }: TextRef): string {
+  expect(Number.isSafeInteger(text_index) && text_index >= 0 && text_index < texts.length).toBe(true);
+  const bytes = Buffer.from(texts[text_index]!, "utf8");
+  expect(Number.isSafeInteger(start_byte) && Number.isSafeInteger(end_byte)).toBe(true);
+  expect(0 <= start_byte && start_byte <= end_byte && end_byte <= bytes.length).toBe(true);
+  for (const endpoint of [start_byte, end_byte]) {
+    if (endpoint < bytes.length) expect(bytes[endpoint]! & 0xc0).not.toBe(0x80);
+  }
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(start_byte, end_byte));
+}
+
+type ExpectedBundleArtifact = { kind: "tested" | "target"; file: string; content?: string };
+
+function assertReferencedGenerationParts(parts: readonly string[], artifacts: readonly ExpectedBundleArtifact[]): void {
+  expect(parts[0]).toBe("# AIT source bundle\n\n");
+  expect(JSON.parse(parts[1]!)).toMatchObject({ edges: expect.any(Array) });
+  let index = 2;
+  while (parts[index]?.startsWith("\n## Source ")) {
+    const header = /^\n## Source ([0-9a-f]{64})\n(\{[^\n]*\})\n\n$/u.exec(parts[index]!);
+    if (header === null) throw new Error("The ordered source header is malformed");
+    const meta = JSON.parse(header[2]!) as { textBytes: number; textSha256: string };
+    const content = parts[index + 1];
+    if (content === undefined) throw new Error("The ordered source has no complete body");
+    expect(Buffer.byteLength(content, "utf8")).toBe(meta.textBytes);
+    expect(createHash("sha256").update(content, "utf8").digest("hex")).toBe(meta.textSha256);
+    expect(parts[index + 2]).toBe("\n\n<!-- end-source:" + header[1] + " -->\n");
+    index += 3;
+  }
+  expect(index).toBeGreaterThan(2);
+  for (const { kind, file, content } of artifacts) {
+    const prefix = "\n\n## Current " + kind + " artifact\n\n";
+    const segment = parts[index++];
+    expect(segment?.startsWith(prefix)).toBe(true);
+    const observed = JSON.parse(segment!.slice(prefix.length));
+    const pathField = kind === "tested" ? "tested_file" : "target_file";
+    if (content === undefined) {
+      expect(observed).toEqual({ [pathField]: file, state: "absent", bytes: 0, sha256: null });
+    } else {
+      expect(observed).toEqual({ [pathField]: file, state: "loaded", bytes: Buffer.byteLength(content, "utf8"),
+        sha256: createHash("sha256").update(content, "utf8").digest("hex") });
+      expect(parts[index++]).toBe("\n### Exact current " + kind + " content\n\n");
+      expect(parts[index++]).toBe(content);
+    }
+  }
+  expect(index).toBe(parts.length);
+}
+
+function emptyGraph(): GraphChanges {
+  return {
+    nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+    tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
+  };
+}
+
+function exerciseDocumentedCli(analyzeExample: string): void {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ait-cli-reference-"));
+  const cwd = path.join(temp, "project");
+  const home = path.join(temp, "home");
+  const config = path.join(home, "gitconfig");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
+  Object.assign(env, {
+    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home,
+    GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
+    TEMP: temp, TMP: temp, TMPDIR: temp,
+  });
+  const bin = path.join(ROOT, "dist/src/bin.js");
+  let observedProgress = false;
+  const launch = (args: string[], status: number): string => {
+    const proc = spawnSync(process.execPath, [bin, ...args], {
+      cwd, env, encoding: "utf8", windowsHide: true, timeout: 45_000, maxBuffer: 16 * 1024 * 1024,
+    });
+    if (proc.error !== undefined) throw proc.error;
+    expect(proc.status, args.join(" ") + "\n" + proc.stdout + proc.stderr).toBe(status);
+    for (const line of proc.stderr.trim().split(/\r?\n/u).filter(Boolean)) {
+      expect(JSON.parse(line)).toMatchObject({ operationId: expect.any(String), operation: expect.any(String),
+        stage: expect.any(String), status: expect.stringMatching(/^(?:started|completed|failed)$/u) });
+      observedProgress = true;
+    }
+    return proc.stdout.trim();
+  };
+  const envelope = <T,>(args: string[], status = 0): { ok: true; data: T } | CliFailure => {
+    const stdout = launch(args, status);
+    expect(stdout.split(/\r?\n/u), args.join(" ") + " emits exactly one final envelope").toHaveLength(1);
+    const value = JSON.parse(stdout) as { ok: true; data: T } | CliFailure;
+    expect(value.ok).toBe(status === 0);
+    return value;
+  };
+  const invoke = <T,>(...args: string[]): T => {
+    const result = envelope<T>(args);
+    if (!result.ok) throw new Error(result.code + ": " + result.error);
+    return result.data;
+  };
+  const reject = (args: string[], code = "USAGE_ERROR") => {
+    expect(envelope(args, 1)).toMatchObject({ ok: false, code, error: expect.any(String) });
+  };
+  const jsonFile = (name: string, body: unknown): string => {
+    const file = path.join(temp, name);
+    fs.writeFileSync(file, JSON.stringify(body), "utf8");
+    return file;
+  };
+  const protocol = "spec-evolution/1";
+  const analyze = { protocol, kind: "analyze" };
+  const prdAnalyze = JSON.parse(analyzeExample) as { protocol: string; kind: "analyze"; userRequest: string };
+  const discussion = (args: string[], body: object = analyze) => {
+    const context = invoke<DocumentResult>(...args, "--evolution-file", jsonFile("analyze.json", body));
+    if (context.mode !== "discussion-context" || context.evolution === undefined) throw new Error("Missing inline discussion");
+    return { ...context, evolution: context.evolution };
+  };
+  const apply = (args: string[], token: string, decisions: unknown[], graph: GraphChanges, userRequest?: string) =>
+    invoke<{ mode: string; chunks: string[] }>(...args, "--evolution-file",
+      jsonFile("apply.json", { protocol, kind: "apply", userRequest, decisions, graph }), "--context-token", token);
+  const add = (id: string, file: string, after_chunk: string | null, heading: string, body: string) => ({
+    id, action: "add", reason: prdAnalyze.userRequest,
+    placement: { file, after_chunk }, content: '<!-- @id:' + id + ' -->\n## ' + heading + '\n' + body + '\n',
+  });
+  const prd = "[PRD]-documentation";
+  const requirement = prd + ":report";
+  const fsd = "[FSD]-documentation";
+  const responsibility = fsd + ":report";
+  const module = fsd + ":TEST";
+  const tdd = "[TDD]-documentation_report";
+  const unit = tdd + ":TEST";
+  const prdFile = 'prd/' + prd + '.md';
+  const fsdFile = 'fsd/' + fsd + '.md';
+  const tddFile = 'tdd/' + tdd + '.md';
+  const implementation = "src/report.txt";
+  const unitFile = "tests/report.unit.mjs";
+  const moduleFile = "tests/report.module.mjs";
+  const report = "报告：雪🌏\n";
+  const version = "v0.1";
+  const prdArgs = ["prd", "create", prd, "--file", prdFile];
+  const fsdArgs = ["fsd", "create", fsd, "--file", fsdFile, "--parent", prd];
+  const tddArgs = ["tdd", "create", tdd, "--file", tddFile, "--parent", responsibility];
+  const moduleCoverage = (targets: string[]): TestBinding => ({
+    test_chunk: module, kind: "module", test_tdd_roots: [], subjects: [responsibility], child_tests: [], unit_targets: targets,
+    runs: [{ id: "module_report", scenario_chunk: module }],
+  });
+  const graphExport = (...args: string[]) => invoke<SpecGraph>("specgraph", "export", ...args);
+  try {
+    fs.mkdirSync(cwd);
+    fs.mkdirSync(home);
+    fs.writeFileSync(config, "[user]\n\tname = Documentation Test\n\temail = docs@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n");
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "project-docs/\n");
+    for (const args of [["init", "--initial-branch=main", "--template="], ["add", "--", ".gitignore"],
+      ["commit", "-m", "Isolated CLI documentation fixture"]]) {
+      execFileSync("git", args, { cwd, env, windowsHide: true, stdio: "pipe" });
+    }
+    expect(invoke<{ok: boolean}>("init", "--check").ok).toBe(false);
+    invoke("init", "--name", "demo");
+    expect(invoke("version", "status", "--capabilities")).toMatchObject({
+      capabilities: { direct_test_artifacts: 1, context_references: 1 },
+    });
+    for (const args of [
+      ["unknown"], ["--version", "extra"], ["init", "--check=true"], ["init", "--check", "--refresh-wrapper"],
+      ["version", "confirm", version, "--root", cwd], ["version", "confirm", version, "--cancel"],
+      ["version", "status", "--capabilities", "--capabilities"], ["version", "status", "--capabilities", version],
+      ["fsd", "confirm", "--review-context", "--review-file", "unused.json"], ["codegen", "receipt"],
+      [...prdArgs, "--content", "text", "--content-file", "unused.md"],
+      [...fsdArgs, "--evolution-file", "unused.json", "--content", "text"],
+      ["codegen", "prepare", tdd, "--content-mode", "inline", "--content-mode", "references"],
+    ]) reject(args);
+    expect(invoke("version", "create", version)).toMatchObject({ graph_schema: "ait-specgraph/2" });
+    const prdContext = discussion(prdArgs, prdAnalyze);
+    expect(prdContext.evolution.original_request).toBe(prdAnalyze.userRequest);
+    const prdGraph = emptyGraph();
+    prdGraph.nodes.set.push(
+      { id: prd, file: prdFile, layer: "prd", role: "root", containing_chunk: null },
+      { id: requirement, file: prdFile, layer: "prd", role: "responsibility", containing_chunk: prd },
+    );
+    const requirementBody = "**用户故事:** 作为读者，我希望查看完整报告。\n\n### 验收标准\n1. WHEN 读取报告 THEN 系统 SHALL 返回完整 UTF-8 内容。";
+    const firstRequirement = add(requirement, prdFile, prd, "Read the published report", requirementBody);
+    expect(apply(prdArgs, prdContext.context_token, [add(prd, prdFile, null, "Report scope", prdAnalyze.userRequest),
+      firstRequirement], prdGraph, prdAnalyze.userRequest).mode).toBe("written");
+    expect(parse(launch(["baseline-summary"], 0))).toEqual([]);
+    expect(envelope(["baseline-summary", "--scope", "prd", "--format", "json"])).toEqual({ ok: true, data: [] });
+    invoke("prd", "confirm");
+    const fsdContext = discussion(fsdArgs);
+    const explicitInline = discussion(fsdArgs, { ...analyze, contentMode: "inline" });
+    expect(explicitInline.background).toBe(fsdContext.background);
+    const refs = invoke<{ mode: string; texts: string[]; background_refs: TextRef[]; evolution: {
+      sources: { id: string; content_ref: TextRef }[];
+    } }>(...fsdArgs, "--evolution-file", jsonFile("references.json", { ...analyze, contentMode: "references" }));
+    expect(refs.mode).toBe("discussion-context-references");
+    expect(refs.background_refs.map((ref) => readTextRef(refs.texts, ref)).join("")).toBe(fsdContext.background);
+    expect(refs.evolution.sources.map(({ id, content_ref }) => ({ id, content: readTextRef(refs.texts, content_ref) })))
+      .toEqual(fsdContext.evolution.sources.map(({ id, content }) => ({ id, content })));
+    expect(readTextRef(["前需求😀后"], { text_index: 0, start_byte: 3, end_byte: 13 })).toBe("需求😀");
+    const fsdGraph = emptyGraph();
+    fsdGraph.nodes.set.push(
+      { id: fsd, file: fsdFile, layer: "fsd", role: "root", containing_chunk: null },
+      { id: responsibility, file: fsdFile, layer: "fsd", role: "responsibility", containing_chunk: fsd },
+      { id: module, file: fsdFile, layer: "fsd", role: "test", containing_chunk: fsd },
+    );
+    fsdGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
+    fsdGraph.artifacts.set.push({ owner_chunk: module, target_file: moduleFile });
+    fsdGraph.tests.set.push(moduleCoverage([]));
+    apply(fsdArgs, fsdContext.context_token, [
+      add(fsd, fsdFile, null, "Report module", "Publish the documented report.\n\n### 对外接口\n"),
+      add(responsibility, fsdFile, fsd, "Report file", "Write the complete UTF-8 report.\n\n### 对外接口\n"),
+      add(module, fsdFile, responsibility, "Module report TEST", "1. WHEN published THEN independently check the report.\n\n### 对外接口\n"),
+    ], fsdGraph);
+    invoke("fsd", "confirm");
+    const tddContext = discussion(tddArgs);
+    const tddGraph = emptyGraph();
+    tddGraph.nodes.set.push(
+      { id: tdd, file: tddFile, layer: "tdd", role: "root", containing_chunk: null },
+      { id: unit, file: tddFile, layer: "tdd", role: "test", containing_chunk: tdd },
+    );
+    tddGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
+    tddGraph.artifacts.set.push({ owner_chunk: tdd, target_file: implementation }, { owner_chunk: unit, target_file: unitFile });
+    tddGraph.tests.set.push({ test_chunk: unit, kind: "unit", test_tdd_roots: [], subjects: [tdd], child_tests: [], unit_targets: [],
+      runs: [{ id: "unit_report", scenario_chunk: null }, { id: "unit_retry", scenario_chunk: null }] }, moduleCoverage([unit]));
+    apply(tddArgs, tddContext.context_token, [
+      add(tdd, tddFile, null, "UTF-8 report implementation", "Write 报告：雪🌏 with one LF."),
+      add(unit, tddFile, tdd, "Report unit TEST", "1. WHEN generated THEN check its complete bytes."),
+    ], tddGraph);
+    invoke("tdd", "confirm");
+
+    const exported = graphExport("--version", version);
+    const byUri = new Map(exported.specs.map((node) => [node.uri, node.chunk_id]));
+    expect(exported.edges.map(({ src, dst, rel }) => [byUri.get(src), byUri.get(dst), rel]))
+      .toContainEqual([responsibility, tdd, "details"]);
+    const owners = exported.specs.filter((node) => {
+      const binding = node.metadata.artifact_binding as { owner?: string } | undefined;
+      return binding?.owner === node.chunk_id;
+    });
+    expect(owners.map(({ chunk_id }) => chunk_id).sort()).toEqual([tdd, unit, module].sort());
+    const testBody = 'import assert from "node:assert/strict";\nimport fs from "node:fs";\n' +
+      'assert.equal(fs.readFileSync(new URL("../src/report.txt", import.meta.url), "utf8"), ' + JSON.stringify(report) + ');\n';
+    const retryGate = path.join(temp, "allow-retry");
+    const gatedBody = testBody + 'if (process.argv.includes("--retry") && !fs.existsSync(' + JSON.stringify(retryGate) + ')) process.exitCode = 7;\n';
+    const bodies = new Map([[implementation, report], [unitFile, gatedBody], [moduleFile, testBody]]);
+    type Delivery = { bundle_path: string; bytes: number; sha256: string; generation_token: string; target_file: string;
+      owner_chunk_id: string; owner_kind: string; owner_file: string; tdd_root?: string };
+    const verification = () => invoke<GenerationVerification>("codegen", "verify", "--version", version);
+    expect(verification().findings).toEqual(expect.arrayContaining([expect.objectContaining({ target_file: unitFile, owner_chunk_id: unit })]));
+    const orderedOwners = [...owners].sort((left, right) => Number(right.chunk_id === tdd) - Number(left.chunk_id === tdd));
+    for (const node of orderedOwners) {
+      const binding = node.metadata.artifact_binding as { target: string };
+      const prepare = ["codegen", "prepare", node.chunk_id, "--version", version];
+      const mode = node.chunk_id === tdd ? [] : ["--content-mode", "references"];
+      const delivery = invoke<Delivery>(...prepare, ...mode);
+      expect(delivery).toMatchObject({ owner_chunk_id: node.chunk_id, owner_file: node.file, target_file: binding.target,
+        owner_kind: node.chunk_id === tdd ? "tdd-root" : node.type + "-test" });
+      if (node.chunk_id === tdd) expect(delivery.tdd_root).toBe(tdd);
+      else expect(delivery).not.toHaveProperty("tdd_root");
+      const bytes = fs.readFileSync(delivery.bundle_path);
+      expect(bytes.length).toBe(delivery.bytes);
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(delivery.sha256);
+      const carrier = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      let bundle = carrier;
+      if (mode.length > 0) {
+        const encoded = JSON.parse(carrier) as { mode: string; texts: string[]; content_refs: TextRef[] };
+        expect(encoded.mode).toBe("generation-content-references");
+        expect(encoded.content_refs.length).toBeGreaterThan(0);
+        const parts = encoded.content_refs.map((ref) => readTextRef(encoded.texts, ref));
+        expect(encoded.texts.every((text) => typeof text === "string")).toBe(true);
+        const containing = node.metadata.containingChunk;
+        const testedRoots = exported.specs.filter(({ chunk_id, type, metadata }) => chunk_id === containing &&
+          type === "tdd" && metadata.role === "root" &&
+          (metadata.artifact_binding as { owner?: string } | undefined)?.owner === chunk_id);
+        const target: ExpectedBundleArtifact = { kind: "target", file: delivery.target_file };
+        if (node.chunk_id === unit) {
+          expect(testedRoots).toHaveLength(1);
+          const tested = testedRoots[0]!.metadata.artifact_binding as { target: string };
+          expect(tested.target).toBe(implementation);
+          assertReferencedGenerationParts(parts, [{ kind: "tested", file: tested.target, content: report }, target]);
+        } else {
+          assertReferencedGenerationParts(parts, [target]);
+        }
+        bundle = parts.join("");
+      }
+      expect(bundle).toMatch(/^# AIT source bundle/u);
+      const targetState = bundle.split("\n## Current target artifact\n").at(-1);
+      expect(JSON.parse(targetState!)).toMatchObject({ target_file: delivery.target_file, state: "absent" });
+      if (node.chunk_id === unit) {
+        const tested = bundle.split("\n## Current tested artifact\n")[1];
+        const [metadata, exact] = tested?.split("\n### Exact current tested content\n") ?? [];
+        expect(JSON.parse(metadata!)).toEqual({ tested_file: implementation, state: "loaded",
+          bytes: Buffer.byteLength(report), sha256: createHash("sha256").update(report).digest("hex") });
+        expect(exact?.startsWith("\n" + report)).toBe(true);
+      }
+      const body = bodies.get(delivery.target_file);
+      if (body === undefined) throw new Error("Unexpected target " + delivery.target_file);
+      const artifact = path.join(cwd, delivery.target_file);
+      fs.mkdirSync(path.dirname(artifact), { recursive: true });
+      fs.writeFileSync(artifact, body);
+      expect(invoke("codegen", "receipt", "--generation-token", delivery.generation_token)).toMatchObject({
+        owner_chunk_id: node.chunk_id, target_file: delivery.target_file, bundle_sha256: delivery.sha256,
+      });
+    }
+    expect(verification()).toMatchObject({ passed: true, findings: [] });
+
+    const required = invoke<{ layered: { required_runs: { id: string; test_chunk: string }[] } }>("acceptance", "show");
+    const unitRunIds = ["unit_report", "unit_retry"];
+    const requiredRunIds = [...unitRunIds, "module_report"].sort();
+    expect(required.layered.required_runs.map(({ id }) => id).sort()).toEqual(requiredRunIds);
+    expect(required.layered.required_runs).toEqual(expect.arrayContaining([
+      ...unitRunIds.map((id) => expect.objectContaining({ id, test_chunk: unit })),
+      expect.objectContaining({ id: "module_report", test_chunk: module }),
+    ]));
+    const plan = { protocol, version, runs: required.layered.required_runs.map(({ id, test_chunk }) => ({
+      id, testChunkId: test_chunk,
+      command: id === "unit_retry" ? "node " + unitFile + " --retry" : id === "module_report" ? "node --test " + moduleFile : undefined,
+      after: id === "module_report" ? unitRunIds : [],
+    })) };
+    invoke("acceptance", "set", "node --test " + unitFile, "--plan-file", jsonFile("plan.json", plan));
+    const first = invoke<AcceptanceOutcome>("acceptance", "run");
+    expect(first).toMatchObject({ ran: true, passed: false, exitCode: 7, layered: { complete: false } });
+    expect(first.layered?.evidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ run_id: "unit_report", status: "passed", log_ref: null }),
+      expect.objectContaining({ run_id: "unit_retry", status: "failed", exit_code: 7, log_ref: null }),
+      expect.objectContaining({ run_id: "module_report", status: "not_run", started_at: null }),
+    ]));
+    fs.writeFileSync(retryGate, "ready");
+    const retry = invoke<AcceptanceOutcome>("acceptance", "run");
+    expect(retry).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
+    const retained = first.layered?.evidence.find(({ run_id }) => run_id === "unit_report");
+    expect(retry.layered?.evidence.find(({ run_id }) => run_id === "unit_report")).toEqual(retained);
+    expect(retry.layered?.evidence.filter(({ evidence_id, started_at }) => evidence_id !== retained?.evidence_id && started_at !== null)
+      .map(({ run_id }) => run_id).sort()).toEqual(["module_report", "unit_retry"]);
+    const confirm = () => invoke<{ acceptance: AcceptanceOutcome }>("version", "confirm", version).acceptance;
+    const completed = confirm();
+    const confirmed = confirm();
+    for (const attempt of [retry, completed, confirmed]) {
+      expect(attempt).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
+      const evidence = attempt.layered?.evidence;
+      expect(evidence?.map(({ run_id }) => run_id).sort()).toEqual(requiredRunIds);
+      const moduleResult = evidence?.find(({ run_id }) => run_id === "module_report");
+      expect(moduleResult?.status).toBe("passed");
+      if (moduleResult?.started_at == null) throw new Error("The module run has no start time");
+      for (const id of unitRunIds) {
+        const prerequisite = evidence?.find(({ run_id }) => run_id === id);
+        expect(prerequisite?.status).toBe("passed");
+        if (prerequisite?.finished_at == null) throw new Error("The prerequisite has no finish time: " + id);
+        expect(Date.parse(prerequisite.finished_at)).toBeLessThanOrEqual(Date.parse(moduleResult.started_at));
+      }
+    }
+    const oldEvidence = new Set(completed.layered?.evidence.map(({ evidence_id }) => evidence_id));
+    expect(confirmed.layered?.evidence.every(({ evidence_id, log_ref }) => !oldEvidence.has(evidence_id) && log_ref === null)).toBe(true);
+    invoke("version", "merge", version);
+    const history = invoke<{ acceptance: { evidence: unknown[] } }>("version", "status", version, "--inspect");
+    expect(history.acceptance.evidence).toEqual(confirmed.layered?.evidence);
+
+    const baseline = graphExport();
+    const opened = invoke<{ version: string }>("version", "create", "v0.2");
+    const inherited = graphExport("--version", opened.version);
+    expect(inherited.specs.map(({ chunk_id }) => chunk_id).sort()).toEqual(baseline.specs.map(({ chunk_id }) => chunk_id).sort());
+    expect(inherited.edges.map(({ rel }) => rel).sort()).toEqual(baseline.edges.map(({ rel }) => rel).sort());
+    const next = discussion(prdArgs, prdAnalyze);
+    const rootBefore = next.evolution.required_decisions.find(({ id }) => id === prd);
+    expect(rootBefore).toBeDefined();
+    const removal = emptyGraph();
+    removal.nodes.remove.push(requirement);
+    reject([...prdArgs, "--evolution-file", jsonFile("remove.json", { protocol, kind: "apply", userRequest: prdAnalyze.userRequest,
+      decisions: [], graph: removal }), "--context-token", next.context_token]);
+    const current = discussion(prdArgs, prdAnalyze);
+    expect(current.evolution).toEqual(next.evolution);
+    const changed = { id: requirement, action: "modify", reason: prdAnalyze.userRequest,
+      content: firstRequirement.content.replace("完整报告", "完整排序报告") };
+    expect(apply(prdArgs, current.context_token, [changed], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([requirement]);
+    const revised = discussion(prdArgs, prdAnalyze);
+    expect(revised.evolution.required_decisions.find(({ id }) => id === prd)).toEqual(rootBefore);
+    expect(apply(prdArgs, revised.context_token, [], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([]);
+    const a1 = invoke<LayerConfirmResult>("prd", "confirm");
+    expect(a1.confirmed_batches?.length).toBeGreaterThan(0);
+    const downstream = discussion(fsdArgs);
+    const fromFirst = downstream.evolution.upstream_changes?.find((item) =>
+      item.source_id === requirement && a1.confirmed_batches?.includes(item.batch_id));
+    expect(fromFirst?.before).toContain("完整报告");
+    expect(fromFirst?.after).toContain("完整排序报告");
+    expect(apply(fsdArgs, downstream.context_token, [], emptyGraph()).chunks).toEqual([]);
+    invoke("prd", "revert");
+    const reanalysis = discussion(prdArgs, prdAnalyze);
+    const secondChange = { ...changed, content: changed.content.replace("完整排序报告", "保留字段顺序的完整报告") };
+    expect(apply(prdArgs, reanalysis.context_token, [secondChange], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([requirement]);
+    const a2 = invoke<LayerConfirmResult>("prd", "confirm");
+    expect(a2.confirmed_batches?.length).toBeGreaterThan(0);
+    const fromSecond = discussion(fsdArgs).evolution.upstream_changes?.find((item) =>
+      item.source_id === requirement && a2.confirmed_batches?.includes(item.batch_id));
+    expect(fromSecond?.batch_id).not.toBe(fromFirst?.batch_id);
+    expect(fromSecond?.before).toBe(fromFirst?.after);
+    expect(fromSecond?.after).toContain("保留字段顺序的完整报告");
+    expect(observedProgress).toBe(true);
+  } finally {
+    if (path.dirname(temp) !== path.resolve(os.tmpdir()) || !path.basename(temp).startsWith("ait-cli-reference-")) {
+      throw new Error("Unexpected CLI fixture path " + temp);
+    }
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}
+
+describe("unit_cli_docs", () => {
+  it("documents the CLI carriers and exact confirmed source fields where consumers use them", () => {
+    const file = CLI_DOC;
+    checkDocumentedRoutes(file);
+    checkDocumentedLayerConfirmations(file);
+    for (const command of ["prd create", "fsd create", "fsd decompose", "tdd create"]) {
+      const mode = documentedMethodRow(file, command, "analyze JSON 的 contentMode");
+      expect(mode).toMatch(/默认.*inline.*references/u);
+      expect(mode).toMatch(/apply[^。]*USAGE_ERROR/u);
+      expect(documentedMethodRow(file, command, "references 成功结果")).toMatch(/texts.*background_refs.*content_ref/u);
+    }
+    expect(documentedMethodRow(file, "version status", "pending[].targets")).toMatch(/ready.*blocked.*blocked_by.*source_id.*confirmation_id.*batch_id/u);
+    const capabilities = documentedMethodRow(file, "version status", "--capabilities 的能力位");
+    expect(capabilities).toMatch(/chunk_readiness\?:1.*context_references\?:1.*direct_test_artifacts\?:1/u);
+    expect(documentedMethodRow(file, "specgraph export", "--version <v>")).toMatch(/正式基线.*完整有效图.*继承/u);
+    expect(documentedMethodRow(file, "codegen prepare", "--content-mode <inline|references>")).toMatch(/默认.*inline.*references.*重复.*USAGE_ERROR/u);
+    expect(documentedMethodRow(file, "codegen prepare", "文件载体")).toMatch(/content_refs.*UTF-8.*bytes.*sha256/u);
+    const template = fences(document(file)).find(({ language, text }) => language === "powershell" &&
+      text.includes("function Read-AitGenerationBundle"));
+    expect(template?.text).toContain("[System.Text.Json.JsonDocument]::Parse");
+    expect(template?.text).toContain("$text.GetString()");
+    expect(template?.text).toContain("$sourceMeta.textSha256");
+    expect(template?.text).toContain("$Owner.metadata.containingChunk");
+    expect(template?.text).toContain("if ($i -ne $parts.Count)");
+    expect(documentedMethodRow(file, "codegen prepare", "<ownerChunkId>")).toMatch(/specgraph export.*普通 TDD 根.*FSD 模块 TEST.*TDD 单测 TEST/u);
+    expect(documentedMethodRow(file, "codegen prepare", "/2 直接 TEST")).toMatch(/owner_chunk_id.*owner_file.*owner_kind.*fsd-test.*tdd-test.*省略.*tdd_root/u);
+    expect(documentedMethodRow(file, "codegen prepare", "原图 TDD")).toMatch(/tdd_root.*原版实际文件属主.*省略.*owner_\*/u);
+    expect(documentedMethodRow(file, "codegen receipt", "--generation-token <token>")).toMatch(/必填字符串.*本次成功 prepare.*data\.generation_token/u);
+    for (const [method, selection] of [["fsd create", /已确认 PRD[^。]*图关系/u],
+      ["fsd decompose", /父职责[^。]*模块树[^。]*已确认 PRD/u],
+      ["tdd create", /已确认 FSD[^。]*模块 TEST/u]] as const) {
+      const row = documentedMethodRow(file, method, "普通 analyze 的上游来源");
+      expect(row, method).toMatch(/data\.evolution\.upstream_changes 必有/u);
+      expect(row, method).toMatch(selection);
+      expect(row, method).toMatch(/无相关[^。]*\[\]/u);
+      if (method !== "fsd create") expect(row).toContain("[fsd create](#fsd-create)");
+      const rows = documentedMethodRows(file, method);
+      expect(rows.some(([label]) => label?.includes("--evolution-file")), method).toBe(true);
+      expect(rows.some(([label]) => label?.includes("--context-token")), method).toBe(true);
+    }
+    const fields = [
+      ["batch_id / source_id", [/均为\s+string/u, /batch_id[^。]*(?:确认|变更批次)/u,
+        /confirmed_batches/u, /source_id[^。]*稳定[^。]*ID/u]],
+      ["source_revision / revision", [/均为 string[^。]*前后的来源修订/u]],
+      ["target_ids / reasons", [/均为 string\[\][^。]*。[^。]*当前文件[^。]*责任 ID[^。]*去重[^。]*原因/u]],
+      ["before / after", [/string \| null[^。]*完整源 chunk 正文/u, /before_ref[^。]*after_ref[^。]*TextRef \| null/u, /null[^。]*不存在[^。]*零长度/u]],
+    ] as const;
+    for (const [field, semantics] of fields) {
+      const row = documentedMethodRow(file, "fsd create", field);
+      for (const pattern of semantics) expect(row, field).toMatch(pattern);
+    }
+    const batchExample = fences(document(file)).find((fence) =>
+      fence.language === "powershell" && fence.text.includes(".evolution.upstream_changes") && fence.text.includes(".confirmed_batches"));
+    expect(batchExample, "the executable CLI example consumes the returned batch IDs").toBeDefined();
+    expect(batchExample!.text.match(/\$_\.batch_id\s+-cin\s+\$\w+\.confirmed_batches/gu)).toHaveLength(2);
+    const scope = documentedMethodRow(file, "fsd create", "普通 analyze 的上游来源");
+    expect(scope).toMatch(/多条路径[^。]*去重[^。]*。[^。]*不同确认[^。]*保留/u);
+    expect(scope).toMatch(/历史兼容[^。]*迁移原来源[^。]*允许省略/u);
+    const schedule = documentedMethodRow(file, "version confirm", "最终确认调度");
+    expect(schedule).toMatch(/物理 CPU 核心总数[^。]*限制同时运行/u);
+    expect(schedule).toMatch(/前置[^。]*after[^。]*有效通过/u);
+    expect(schedule).toMatch(/失败或超时[^。]*阻断[^。]*not_run[^。]*其他就绪分支继续/u);
+    expect(documentedMethodRow(file, "version confirm", "逐项结果")).toMatch(/run_id[^。]*layered\.evidence[^。]*计划顺序/u);
+  });
+  it("describes actual CLI-only JSON carriers, review, delete, effect and summary boundaries", () => {
+    const text = document(CLI_DOC);
+    for (const term of ["--evolution-file", "--migration-file", "--review-file", "--review-context", "--plan-file", "--rollback-file", "--include-review-context", "--artifact-action delete", "expected-fingerprint", "stdout", "stderr", "baseline-summary"]) expect(text).toContain(term);
+    const scripts = fences(text).filter((fence) => fence.language === "powershell" && fence.text.includes("function Apply-Spec")); expect(scripts).toHaveLength(1);
+    expect(scripts[0]!.text).not.toMatch(/import.*ait-core|createCoreApi|\.meta[/\\].*Set-Content/);
+    expect(scripts[0]!.text).toContain("$context.context_token"); expect(scripts[0]!.text).toContain("$delivery.generation_token");
+    expect(documentedMethodRow(CLI_DOC, "version revert", "按实际属主回退")).toMatch(/ownerChunkIds.*普通 TDD 根.*FSD TEST.*TDD TEST/u);
+    expect(documentedMethodRow(CLI_DOC, "version revert", "按 TDD 根回退")).toMatch(/tddRootIds.*旧图.*ownerChunkIds.*互斥/u);
+    expect(documentedMethodRow(CLI_DOC, "version revert", "--expected-fingerprint <sha>")).toMatch(/可省略.*真实预览.*SHA-256.*STALE_INPUT/u);
+    expect(documentedMethodRow(CLI_DOC, "version revert", "副作用/错误/重试")).toMatch(/执行需.*--confirm.*目标自身.*缺标签\/代码绑定.*远端不变/u);
+    expect(documentedMethodRow(CLI_DOC, "version backfill-tags", "副作用/错误/重试")).toMatch(/可验证历史锚点.*不造缺失commit.*不任意扫描v\*/u);
+    expect(documentedMethodRow(CLI_DOC, "version merge", "副作用/错误/重试")).toMatch(/有效.*docs_ref.*短标签.*CONFIRMATION_REQUIRED.*CONFIRMATION_STALE/u);
+    expect(documentedMethodRow(CLI_DOC, "push", "副作用/错误/重试")).toMatch(/host先docs后.*短标签.*partial\/unknown\/not-run.*不force/u);
+    expect(documentedMethodRow(CLI_DOC, "baseline-summary", "成功data")).toMatch(/默认直接YAML.*无JSON信封/u);
+    expect(text).toMatch(/认证准备是 stderr 的明确例外[^\n]*stdout 仍只包含最终单行结果信封/u);
+    expect(text).toMatch(/TRANSPORT_RESULT_UNKNOWN[^\n]*只有 ok\/code\/error[^\n]*无 details/u);
+    ordinaryDocumentationDecisions(CLI_DOC);
+    const modify = fences(text).find((fence) => fence.language === "powershell" && fence.text.includes("$prior[0].id"));
+    expect(modify?.text).toMatch(/id=\$prior\[0\]\.id; action='modify'/u);
+    expect(modify?.text).not.toContain("before_hash");
+    expect(text).toMatch(/同轮补验[^\n]*evidence_id[^\n]*started_at[^\n]*finished_at/u);
+    expect(text).toMatch(/首次确认[^\n]*全量开始[^\n]*再次确认[^\n]*全量开始/u);
+    expect(text).toMatch(/无正文或图差异[^\n]*written\.chunks[^\n]*为空/u);
+    expect(text).toMatch(/仅边变更时[^\n]*decisions:\[\][^\n]*specgraph query/u);
+    const examples = fences(text);
+    const analyze = examples.find((fence) => fence.language === "json" && fence.text.includes('"kind":"analyze","userRequest"'));
+    const analyzed: unknown = JSON.parse(analyze?.text ?? "null");
+    expect(analyzed).toEqual({ protocol: "spec-evolution/1", kind: "analyze", userRequest: expect.stringMatching(/^[^:[\]]+。$/u) });
+    const addition = examples.find((fence) => fence.language === "powershell" && /action='add'/.test(fence.text));
+    expect(addition?.text).toMatch(/placement=\s*@\{file=\$scope\.file;\s*after_chunk=\$scope\.root_id/u);
+    expect(addition?.text).toMatch(/nodes\.set/u);
+    expect(text).toMatch(/log_ref[^\n]*null/u);
+    exerciseDocumentedCli(analyze!.text);
+  }, 180_000);
+});
+
+function trackedDocumentationTables(text: string): string[][][] {
+  const tables: string[][][] = [];
+  let rows: string[][] = [];
+  for (const line of [...text.split("\n"), ""]) {
+    if (/^\|.*\|\s*$/u.test(line)) {
+      const cells = line.slice(1, line.lastIndexOf("|")).split(/(?<!\\)\|/u).map((cell) => cell.trim().replaceAll("\\|", "|"));
+      if (!cells.every((cell) => /^:?-+:?$/u.test(cell))) rows.push(cells);
+    } else if (rows.length) { tables.push(rows); rows = []; }
+  }
+  return tables;
+}
+
+function trackedDocumentationField(value: string): string {
+  return value.replaceAll("`", "").replace(/^(?:data\.evolution\.migration\.artifact_sources\[\]\.|MigrationArtifactSource\.)/u, "").trim();
+}
+
+function trackedDocumentationPublicFields(): Map<string, string> {
+  const tree = ast("src/api/types.ts"), declaration = tree.statements.find((node) => ts.isInterfaceDeclaration(node) && node.name.text === "MigrationArtifactSource");
+  if (declaration === undefined || !ts.isInterfaceDeclaration(declaration)) throw new Error("Actual public MigrationArtifactSource declaration is missing");
+  const result = new Map<string, string>();
+  for (const member of declaration.members) {
+    if (!ts.isPropertySignature(member) || member.type === undefined || member.questionToken !== undefined) throw new Error("The public original carrier requires seven explicit fields");
+    result.set(propertyName(member.name), member.type.getText(tree));
+  }
+  expect(result.size).toBe(7);
+  return result;
+}
+
+function trackedDocumentationCarrierDeclaration(file: typeof CLI_DOC): void {
+  const expected = trackedDocumentationPublicFields();
+  const tree = ts.createSourceFile(file, referenceTypes(file), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const declaration = tree.statements.find((node) => (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) && node.name.text === "MigrationArtifactSource");
+  if (declaration === undefined) throw new Error(`${file} must declare the complete original carrier`);
+  const actual = new Map<string, string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertySignature(node)) {
+      if (node.type === undefined || node.questionToken !== undefined) throw new Error(`${file} carrier fields are required and concrete`);
+      const name = propertyName(node.name);
+      expect(actual.has(name), `${file} has one declaration for ${name}`).toBe(false);
+      actual.set(name, node.type.getText(tree).replaceAll("'", '"').replace(/\s+/gu, ""));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(declaration);
+  expect([...actual.entries()].sort()).toEqual([...expected.entries()].map(([name, type]) => [name, type.replaceAll("'", '"').replace(/\s+/gu, "")]).sort());
+}
+
+function trackedDocumentationCarrierTable(text: string): string[][] {
+  const fields = trackedDocumentationPublicFields();
+  const tables = trackedDocumentationTables(text).filter((rows) => {
+    const names = rows.slice(1).map((row) => trackedDocumentationField(row[0] ?? ""));
+    return names.length === fields.size && names.every((name) => fields.has(name)) && new Set(names).size === fields.size;
+  });
+  expect(tables, "one independent complete seven-field public carrier table").toHaveLength(1);
+  const rows = tables[0]!, heading = rows[0]!;
+  const typeColumn = heading.findIndex((cell) => /类型|type/iu.test(cell));
+  expect(typeColumn).toBeGreaterThan(0);
+  expect(heading.some((cell) => /默认|缺省|出现|条件/u.test(cell)) || /全部必有[^\n]*无默认/u.test(text)).toBe(true);
+  expect(heading.some((cell) => /来源|语义|说明/u.test(cell))).toBe(true);
+  const compact = (value: string) => value.replaceAll("`", "").replaceAll("'", '"').replace(/\s+/gu, "");
+  for (const row of rows.slice(1)) {
+    const name = trackedDocumentationField(row[0]!);
+    expect(compact(row[typeColumn] ?? ""), name).toBe(compact(fields.get(name)!));
+    expect(row.filter((_cell, index) => index !== 0 && index !== typeColumn).join(" ").length, name + " default and source contract").toBeGreaterThan(8);
+  }
+  return rows;
+}
+
+function trackedDocumentationSection(text: string): string {
+  const headings = [...text.matchAll(/^(#{2,6})[^\n]*tracked-unowned[^\n]*\n/gmu)];
+  expect(headings, "a focused tracked-unowned consumer section").toHaveLength(1);
+  const heading = headings[0]!, start = heading.index!;
+  const after = text.slice(start + heading[0].length), next = new RegExp("^#{1," + heading[1]!.length + "} ", "mu").exec(after);
+  return heading[0] + (next === null ? after : after.slice(0, next.index));
+}
+
+function trackedDocumentationRules(text: string): void {
+  const prose = text.replaceAll("`", "");
+  const rules = [
+    /(?:0\s*(?:或|\/|、)\s*1|零或一|最多一|一个)[^\n]*(?:path|路径|项)/iu,
+    /(?:路径|path)[^\n]*(?:规范|绝对路径|盘符|反斜杠)/iu,
+    /(?:省略|缺省)[^\n]*undefined[^\n]*\[\][^\n]*(?:无选择|不选择|未选择)/u,
+    /(?:migration|迁移)[^\n]*(?:TDD|tdd)[^\n]*(?:current|当前)[^\n]*(?:origin|普通)/u,
+    /(?:analyze[^\n]*apply|apply[^\n]*analyze|apply[^\n]*相同来源)[^\n]*(?:一致|相同|原样)/u,
+    /(?:旧\s*runtime|旧运行时|旧版)[^\n]*(?:未知|不支持|未支持)[^\n]*(?:停止|拒绝)[^\n]*(?:fallback|回退)/iu,
+    /(?:候选|枚举)[^\n]*(?:不等于|不代表|不自动)[^\n]*(?:纳管|接管)/u,
+    /(?:未选|未选择)[^\n]*(?:保护|expected)[^\n]*(?:pending|必需|欠账)/u,
+    /reuse[^\n]*(?:不产生|没有|不是|无)[^\n]*(?:write\s*Receipt|write\s*receipt|写入回执)[^\n]*(?:测试|验收)|(?:真实复用)[^\n]*(?:不是|不产生)[^\n]*write\s*Receipt[^\n]*(?:测试|验收)/iu,
+    /mode[^\n]*(?:低九位|低\s*9\s*位)/u,
+    /(?:UTF-8|utf8)[^\n]*base64/iu,
+    /(?:完整|lossless|原始|raw)[^\n]*(?:载体|bytes|字节)/iu,
+    /BOM[^\n]*CRLF[^\n]*NUL/u,
+    /原[^\n]*来源[^\n]*(?:缺|坏)[^\n]*(?:错误|拒绝|停止)/u,
+    /跨调用[^\n]*来源[^\n]*(?:改变|变化)[^\n]*(?:MIGRATION_STALE|CONTEXT_TOKEN_STALE)[^\n]*拒绝/u,
+    /(?:normal|普通)[^\n]*(?:后继|后续)[^\n]*版本/iu,
+  ];
+  for (const rule of rules) expect(prose, "complete independently consumable rule " + String(rule)).toMatch(rule);
+}
+
+let trackedDocumentationStarted: number | undefined;
+function trackedDocumentationBudget(work: () => void): void {
+  trackedDocumentationStarted ??= Date.now();
+  const before = fs.readFileSync(path.join(ROOT, CLI_DOC));
+  expect(Date.now() - trackedDocumentationStarted).toBeLessThan(20_000);
+  try { work(); } finally {
+    expect(fs.readFileSync(path.join(ROOT, CLI_DOC)), CLI_DOC + " stays read-only").toEqual(before);
+    expect(Date.now() - trackedDocumentationStarted, "complete short documentation scope budget").toBeLessThanOrEqual(20_000);
+  }
+}
+
+describe("unit_cli_docs | tracked-unowned", () => {
+  it("tracked-unowned defines the same strict JSON carrier, defaults and source boundary without another route or flag", () => trackedDocumentationBudget(() => {
+    const text = document(CLI_DOC), section = trackedDocumentationSection(text);
+    trackedDocumentationRules(text); trackedDocumentationCarrierTable(text); trackedDocumentationCarrierDeclaration(CLI_DOC);
+    const tree = ast("src/cli/dispatcher.ts"), declaration = tree.statements.filter(ts.isVariableStatement).flatMap((statement) => [...statement.declarationList.declarations]).find((node) => node.name.getText(tree) === "COMMANDS");
+    if (declaration?.initializer === undefined || !ts.isObjectLiteralExpression(declaration.initializer)) throw new Error("Actual command registry is absent");
+    expect(declaration.initializer.properties.length + 1).toBe(39);
+    const createFlags = tree.statements.filter(ts.isVariableStatement).flatMap((statement) => [...statement.declarationList.declarations]).find((node) => node.name.getText(tree) === "CREATE_FLAGS");
+    if (createFlags?.initializer === undefined || !ts.isObjectLiteralExpression(createFlags.initializer)) throw new Error("Actual create flags are absent");
+    const names = createFlags.initializer.properties.map((node) => { if (!ts.isPropertyAssignment(node)) throw new Error("Unclosed actual flag"); return propertyName(node.name); });
+    expect(names).toContain("evolution-file"); expect(names).toContain("context-token");
+    expect(names).not.toContain("include-artifact-paths"); expect(names).not.toContain("artifact-source");
+    expect(section).toMatch(/(?:不新增|没有新|无新)[^\n]*(?:flag|参数|路由)/iu);
+    expect(text).toMatch(/--evolution-file[^\n]*(?:JSON|json)/u);
+    const carriers = trackedDocumentationTables(text).flat().filter((row) => /^Evolution (?:analyze|apply)$/u.test(row[0] ?? ""));
+    expect(carriers).toHaveLength(2);
+    for (const row of carriers) expect(row.join(" ")).toContain("includeArtifactPaths?");
+  }), 5_000);
+
+  it("tracked-unowned keeps the short CLI proposal tied to the analyzed carrier and same original selector and token", () => trackedDocumentationBudget(() => {
+    const section = trackedDocumentationSection(document(CLI_DOC));
+    const examples = fences(section).filter((fence) => fence.language === "powershell" && fence.text.includes("includeArtifactPaths"));
+    expect(examples).toHaveLength(1);
+    const example = examples[0]!.text;
+    expect(example).not.toMatch(/createCoreApi|import.*ait-core|\.meta[/\\]|--include-artifact-paths|--artifact-source/u);
+    expect(example).toMatch(/kind\s*=\s*['"]analyze['"]/u);
+    expect(example).toMatch(/kind\s*=\s*['"]apply['"]/u);
+    const selections = [...example.matchAll(/(?<![\w$])includeArtifactPaths\s*=\s*([^;\r\n}]+)/gu)].map((match) => match[1]!.trim());
+    expect(selections).toHaveLength(2); expect(selections[1]).toBe(selections[0]); expect(selections[0]).toMatch(/^\$[\w]+$/u);
+    expect(example).toMatch(/\.evolution\.migration\.artifact_sources/u);
+    expect(section).toMatch(/background/u);
+    expect(example).toMatch(/--context-token[^\n]*\.context_token/u);
+    expect(example.match(/--evolution-file/gu)?.length).toBeGreaterThanOrEqual(2);
+    expect(example).toMatch(/ConvertTo-Json[^\n]*-Depth/u);
+    const proposal = /\$proposal\s*=\s*&\s*\$Propose\s+(\$[\w]+)\s+(\$[\w]+)\s+(\$[\w]+)/u.exec(example);
+    expect(proposal, "proposal consumes the complete actual analysis, source and original bytes").not.toBeNull();
+    expect(proposal![1]).toBe(/(\$[\w]+)\.context_token/u.exec(example)?.[1]);
+    expect(proposal![2]).toBe(/(\$[\w]+)\.encoding/u.exec(example)?.[1]);
+    expect(proposal![3]).toBe(/HashData\((\$[\w]+)\)/u.exec(example)?.[1]);
+    expect(example).toMatch(/(?:\.decisions|decisions\s*=)[\s\S]*(?:\.graph|graph\s*=)/u);
+    expect(example).not.toMatch(/ait version create|ait version merge|ait version confirm/u);
+    expect(section).toMatch(/(?:旧TDD|old_tdd_root)[^\n]*null[^\n]*(?:不|原文件|source)/u);
+  }), 5_000);
+});

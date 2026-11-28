@@ -1,6 +1,6 @@
 # CLI 命令参考
 
-本文描述 `ait-core` 0.4.3 中与 v0.48 规格对应的 CLI 接口，运行环境为 Node.js 22 及以上，项目和版本的 Git 操作需要系统 Git。CLI 通过公共业务接口执行规格、版本、图查询、交付与回执操作。`ait --version` 返回项目文档版本。用 `ait version status --capabilities` 查询已安装包的实际 `package_version` 和能力。Node 集成入口见 [Node API 参考](node-api.md)。
+本文描述 `ait-core` 0.4.3 中与 v0.49 规格对应的 CLI 接口，运行环境为 Node.js 22 及以上，项目和版本的 Git 操作需要系统 Git。CLI 通过公共业务接口执行规格、版本、图查询、交付与回执操作。`ait --version` 返回项目文档版本。用 `ait version status --capabilities` 查询已安装包的实际 `package_version` 和能力。Node 集成入口见 [Node API 参考](node-api.md)。
 
 ## 安装与运行目录
 
@@ -458,34 +458,15 @@ ait fsd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | `before` / `after` | 内联讨论中为 `string \| null`，提供该次修订的完整源 chunk 正文。引用分支改用 `before_ref` 和 `after_ref`，类型为 `TextRef \| null`。`null` 表示该侧对象不存在，零长度引用还原为空字符串。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 仅活动版本，且 PRD 已确认。继承 PRD 原始诉求，禁止另传 userRequest。analyze 只读，提供相关 PRD 前后态、根规划、当前目标完整正文及依赖接口与必要类型。apply 只提交实际增改或空差异。未确认时报 `PRD_NOT_CONFIRMED`。源缺失或损坏按实际诊断返回。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 活动版本须已确认 PRD。analyze 只读，继承该版原始诉求。`/2` 的顶层 FSD 获得整份现行 PRD，递归模块获得本版有效 PRD 变化、实际父职责、目标原文、必要公开接口及类型。apply 只提交实际增改或空差异。未确认时报 `PRD_NOT_CONFIRMED`。缺失或损坏按实际来源报告；`--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 |
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
 
 #### 读取同次讨论的内联正文与引用正文
 
-以下 PowerShell 7 示例复用 [完整调用模板](#完整-powershell-调用模板) 的 `Invoke-Ait` 和 `Write-JsonUtf8`。`$Version` 是当前活动版本。`$FsdRoot` 和 `$FsdFile` 取该版本 `--inspect` 的普通根 FSD 待办，或取 `specgraph export` 确认的现行根。`$DraftRoot` 是受管目录之外已有的草稿目录。两次请求之间保持规格现状。
+以下 PowerShell 7 示例复用 [完整调用模板](#完整-powershell-调用模板) 的 `Invoke-Ait`、`Write-JsonUtf8` 和 `Read-AitTextRef`。`$Version` 是当前活动版本。`$FsdRoot` 和 `$FsdFile` 取该版本 `--inspect` 的普通根 FSD 待办，或取 `specgraph export` 确认的现行根。`$DraftRoot` 是受管目录之外已有的草稿目录。两次请求之间保持规格现状。
 
 ```powershell
-function Read-AitTextRef([string[]]$Texts, $Ref) {
-    foreach ($name in @("text_index", "start_byte", "end_byte")) {
-        if ($Ref.$name -isnot [long] -and $Ref.$name -isnot [int]) { throw "引用字段须为整数" }
-        if ($Ref.$name -lt 0 -or $Ref.$name -gt 9007199254740991) { throw "引用字段超出安全范围" }
-    }
-    if ($Ref.text_index -ge $Texts.Length) { throw "正文索引越界" }
-    $utf8 = [Text.UTF8Encoding]::new($false, $true)
-    $bytes = $utf8.GetBytes($Texts[[int]$Ref.text_index])
-    if ($Ref.start_byte -gt $Ref.end_byte -or $Ref.end_byte -gt $bytes.Length) { throw "正文范围越界" }
-    $start = [int]$Ref.start_byte
-    $end = [int]$Ref.end_byte
-    foreach ($offset in @($start, $end)) {
-        if ($offset -lt $bytes.Length -and ($bytes[$offset] -band 0xc0) -eq 0x80) {
-            throw "引用端点不在 UTF-8 字符边界"
-        }
-    }
-    return $utf8.GetString($bytes, $start, $end - $start)
-}
-
 $policy = Invoke-Ait @('version', 'status', '--capabilities')
 if ($policy.capabilities.context_references -ne 1) { throw '当前实现未报告引用能力' }
 $base = @('fsd', 'create', $FsdRoot, '--file', $FsdFile)
@@ -820,7 +801,7 @@ ait fsd decompose <parentSplit> <childRootId> [--evolution-file <path>] [--conte
 | 参数 | 必填/默认/语义 |
 | --- | --- |
 | `<parentSplit>` | 必填父FSD模块边界chunk。 |
-| `<childRootId>` | 必填新子模块根ID。 |
+| `<childRootId>` | 必填。按同版图选择已有子模块的真实根，或在新增模块时填写本轮新根 ID。 |
 | `--evolution-file <path>` | 新格式必用；UTF-8 JSON EvolutionInput。analyze可带originId；origin apply须同originId及originResolution:{action:"retain"\|"modify"\|"delete"}，analyze/current禁止resolution。无新origin命令行flag。 |
 | `--context-token <token>` | analyze不提供；apply必填，取同意图公开context_token。 |
 | analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
@@ -844,6 +825,8 @@ ait fsd decompose <parentSplit> <childRootId> [--evolution-file <path>] [--conte
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
 
+上层条款已足以判断偏差时，先用同版导出图定位第一处不符合父职责的子模块或 TDD。已有子模块使用真实 `decomposes` 的父职责和子根运行 `fsd decompose` 的 analyze，文件设计使用 `details` 的叶职责与 TDD 根运行 `tdd create` 的 analyze。完整读取父职责、目标原文及必要契约后，在开放的对应设计层用本次令牌提交实际修改。若该层已冻结，先用对应层 `revert` 重开。使用已明确的上层条款作为纠错依据，附加只读来源的作用域保持为只读。
+
 ### `codegen prepare`
 
 ~~~text
@@ -854,13 +837,13 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 | --- | --- |
 | `<ownerChunkId>` | 必填。由同版 `specgraph export --version <v>` 取得文件绑定节点的 `chunk_id`。`/2` 接受普通 TDD 根、FSD 模块 TEST 或 TDD 单测 TEST。可生成的原图工作版本仍传普通或测试 TDD 的真实根 ID。退役传该次已批准的实际旧属主。 |
 | `--version <v>` | 可省略，默认唯一活动版本，无活动时为基线。新格式工作版交付使用真实活动版本，基线令牌不能代替工作版令牌。 |
-| `--artifact-action delete` | 可省略为write；delete仅退役原绑定，不可任意删除。 |
+| `--artifact-action delete` | 省略时登记普通写入。唯一可显式传入的值为 `delete`，用于已批准退役的原文件绑定。 |
 | `--content-mode <inline\|references>` | 可省略，默认 `inline`，交付原完整正文。具备 `context_references:1` 时可选 `references`，交付文件改用 UTF-8 JSON。缺值、空值、未知值或重复该选项均为 `USAGE_ERROR`。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.delivery.prepare` |
-| 成功data | `bundle_path:string` 为仓外绝对路径，`sha256:string` 和 `bytes:number` 对应实际载体，`version:string\|null` 为交付版本（基线为 `null`），`target_file:string` 为项目根下唯一制品，`source_file:string` 为规格正文实际来源，`generation_token:string` 为不透明令牌。删除还返回 `artifact_action:"delete"`、`before_artifact_sha256:string`。 |
+| 成功data | `bundle_path:string` 为仓外绝对路径，`sha256:string` 和 `bytes:number` 对应实际载体，`version:string\|null` 为交付版本（基线为 `null`），`target_file:string` 为项目根下唯一制品，`source_file:string` 为所选版本实际读取的规格正文路径，`generation_token:string` 为不透明令牌。删除还返回 `artifact_action:"delete"`、`before_artifact_sha256:string`。 |
 | /2 普通 TDD 根 | `owner_chunk_id:string`、`owner_file:string`、`owner_kind:"tdd-root"` 与 `tdd_root:string` 均有。两个 ID 都是真实普通根。 |
 | /2 直接 TEST | `owner_chunk_id:string` 为 TEST ID，`owner_file:string` 为所属 FSD 或 TDD 的规格相对路径，`owner_kind:"fsd-test"\|"tdd-test"`。省略 `tdd_root`。 |
 | 原图 TDD | `tdd_root:string` 为原版实际文件属主，省略三项 `owner_*` 字段。退役交付按不可变旧绑定的真实身份返回。 |
@@ -875,11 +858,11 @@ pending-origin的write/delete均拒绝且无generation_token；只有真实旧 T
 
 #### 核验引用交付文件并还原完整正文
 
-复用 [fsd create](#fsd-create) 中的 `Read-AitTextRef` 和 [完整调用模板](#完整-powershell-调用模板) 的 `Invoke-Ait`。在 `/2` 的活动版本 `$Version` 完成 `tdd confirm` 后，以下片段从该版公开图选择一个普通根、模块 TEST 或单测 TEST。每次处理一个独立文件。
+复用 [完整调用模板](#完整-powershell-调用模板) 中的 `Invoke-Ait`、`Read-AitTextRef`、`Read-AitGenerationBundle` 和 `Get-AitTestedFile`。在 `/2` 的活动版本 `$Version` 完成 `tdd confirm` 后，从该版图选出实际文件属主。初建示例依次选 `tdd` 的 `root`、`fsd` 的 `test` 和 `tdd` 的 `test`，分别交付普通文件、模块验收和单测。每次调用只处理自己绑定的文件。
+
+PowerShell 7 示例用 .NET 的 JSON 读取器原样取得正文字符串，保留看起来像日期的内容。复制完整调用模板中的上述函数定义到当前会话后，再运行本节的调用片段。解析器先核对指针的实际文件字节，然后按引用顺序读取来源段、可选的被测制品段、目标制品段。每段正文用自己的字节数和 SHA-256 核验。只有 TDD 单测的普通交付带被测制品，文件路径从同版图的所属 TDD 根取得。
 
 ```powershell
-$policy = Invoke-Ait @('version', 'status', '--capabilities')
-if ($policy.capabilities.context_references -ne 1) { throw '当前实现未报告引用能力' }
 $policy = Invoke-Ait @('version', 'status', '--capabilities')
 if ($policy.capabilities.context_references -ne 1 -or $policy.capabilities.direct_test_artifacts -ne 1) {
     throw '当前安装不支持直接 TEST 或引用交付'
@@ -898,39 +881,27 @@ if ($selected.Count -ne 1) { throw '请选择图中的唯一文件属主' }
 $owner = $selected[0]
 $kind = if ($owner.metadata.role -ceq 'root') { 'tdd-root' } else { "$($owner.type)-test" }
 $delivery = Invoke-Ait @('codegen', 'prepare', $owner.chunk_id, '--version', $Version, '--content-mode', 'references')
-[byte[]]$bytes = [IO.File]::ReadAllBytes($delivery.bundle_path)
-$sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
 if ($delivery.version -cne $Version -or $delivery.owner_chunk_id -cne $owner.chunk_id -or
     $delivery.owner_file -cne $owner.file -or $delivery.target_file -cne $owner.metadata.artifact_binding.target -or
     $delivery.owner_kind -cne $kind -or
     ($kind -ceq 'tdd-root' -and $delivery.tdd_root -cne $owner.chunk_id) -or
-    ($kind -cne 'tdd-root' -and 'tdd_root' -cin $delivery.PSObject.Properties.Name) -or
-    $bytes.Length -ne $delivery.bytes -or $sha256 -cne $delivery.sha256) {
-    throw '交付身份或实际字节不符'
+    ($kind -cne 'tdd-root' -and 'tdd_root' -cin $delivery.PSObject.Properties.Name)) {
+    throw '交付与该版图的属主不符'
 }
-$utf8 = [Text.UTF8Encoding]::new($false, $true)
-$encoded = $utf8.GetString($bytes) | ConvertFrom-Json
-if ($encoded.mode -cne 'generation-content-references' -or $encoded.texts -isnot [array] -or
-    $encoded.content_refs -isnot [array] -or $encoded.content_refs.Count -eq 0 -or
-    @($encoded.texts | Where-Object { $_ -isnot [string] }).Count -ne 0) {
-    throw '交付的正文引用结构不完整'
-}
-$bundle = @($encoded.content_refs | ForEach-Object { Read-AitTextRef $encoded.texts $_ }) -join ''
-$match = [regex]::Match($bundle, '(?m)^<!-- end-source:[0-9a-f]{64} -->\r?\n(?:\r?\n)+## Current target artifact\r?\n\r?\n(?<metadata>\{\r?\n(?:[^\r\n]*\r?\n)*?\})\r?$')
-if (-not $match.Success) { throw '交付缺少目标元数据' }
-$target = $match.Groups['metadata'].Value | ConvertFrom-Json
-if ($target.target_file -cne $delivery.target_file -or $target.state -cnotin @('loaded', 'absent')) {
-    throw '目标不符或不可读'
-}
+$testedFile = Get-AitTestedFile $delivery $ownerGraph.specs $owner
+$bundle = Read-AitGenerationBundle $delivery $testedFile
 Write-Host $bundle
 $null = Read-Host "完整读取正文并完成唯一制品 $($delivery.target_file) 后按 Enter"
 $receipt = Invoke-Ait @('codegen', 'receipt', '--generation-token', $delivery.generation_token)
+if ($receipt.owner_chunk_id -cne $owner.chunk_id -or $receipt.owner_file -cne $owner.file -or
+    $receipt.owner_kind -cne $kind -or $receipt.target_file -cne $delivery.target_file -or
+    $receipt.bundle_sha256 -cne $delivery.sha256) { throw '回执与本次交付不符' }
 $receipt
 $checked = Invoke-Ait @('codegen', 'verify', '--version', $Version)
 $checked.findings | Select-Object owner_chunk_id,owner_file,owner_kind,tdd_root,target_file,code,message
 ```
 
-整版核验还可能列有其它待处理文件。默认 `ait codegen prepare <ownerChunkId>` 与显式 `--content-mode inline` 都交付完整原文。引用模式的 `bytes` 和 `sha256` 核验实际 JSON 文件。完整正文用于生成，登记回执仍使用此次交付的原令牌。已批准退役沿用显式 `--artifact-action delete` 的 prepare 和 receipt 配对。
+整版核验还可能列有其它待处理文件。默认 `ait codegen prepare <ownerChunkId>` 与显式 `--content-mode inline` 都交付完整原文。引用模式的 `bytes` 和 `sha256` 核验实际 JSON 文件。按顺序消费整个引用片段。规格、被测制品或目标现状正文内出现相同标题时，该标题仍属于正文。完整正文用于生成，登记回执仍使用此次交付的原令牌。已批准退役沿用显式 `--artifact-action delete` 的 prepare 和 receipt 配对。
 
 ### `codegen receipt`
 
@@ -970,6 +941,19 @@ ait codegen verify --version <v>
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 只读；检查策略与全部findings，不能只看外层ok或report下passed。历史绑定与current drift分开。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+
+当前工作版仍满足生成门禁时，按核验发现的 `target_file` 选择确需重新写入的文件。先用发现的实际属主准备该文件，按上文核验并读完交付后处理唯一目标，然后用本次新令牌登记回执并再次做整版核验。
+
+```powershell
+$verification = Invoke-Ait @('codegen', 'verify', '--version', $Version)
+$verification.findings | Select-Object target_file,owner_chunk_id,tdd_root,code,message
+$path = Read-Host '输入需补生成的普通写入目标路径'
+$ownerIds = @($verification.findings | Where-Object { $_.target_file -ceq $path } | ForEach-Object {
+    if ($_.owner_chunk_id) { $_.owner_chunk_id } else { $_.tdd_root }
+} | Select-Object -Unique)
+if ($ownerIds.Count -ne 1) { throw '请选择核验结果中有唯一属主的文件' }
+$delivery = Invoke-Ait @('codegen', 'prepare', $ownerIds[0], '--version', $Version)
+```
 
 ### `deps`
 
@@ -1250,7 +1234,7 @@ ait acceptance run
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.acceptance.run()` |
-| 成功data | {ran:boolean,passed:boolean,exitCode:number|null,layered?:AcceptanceStatus}；完整 AcceptanceStatus/TestEvidence 见后文。 |
+| 成功data | `{ran:boolean,passed:boolean,exitCode:number\|null,layered?:AcceptanceStatus}`。完整字段见 [验收结果字段](#验收结果字段)。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 新轮按合法依赖顺序执行完整计划。相同工作版本的同一未完成独立验收轮，产品与测试代码未变时只补跑未通过项及前置解除后可运行的项，保留本轮已经实际通过且仍适用的证据。保存逐 run 结构化结果，新执行的 `log_ref` 为 `null`。命令可能修改文件。缺配置、缺 run、跳过或失败均无法完成新格式验收。 |
@@ -1402,7 +1386,7 @@ ait repos show
 | Evolution apply | {protocol:'spec-evolution/1',kind:'apply',userRequest?,includeChunkIds?,includeArtifactPaths?,decisions,graph,migration?,originId?,originResolution?}；顶层命令传同次讨论的 `context_token`。apply 对象省略 `contentMode`。已有块只提交真实 `modify`，新增块才用 `add`。其余块继承最新已接受正文、身份和关联，可提交 `decisions:[]`。 |
 | 原来源配对 | originId为同版本真实po-身份；仅下层analyze/apply。originResolution={action:"retain"\|"modify"\|"delete"}只在origin apply必填；无缺省动作，普通current/analyze/PRD禁止。 |
 | 原来源结果 | pending_origins项含{id,status:"pending-origin",version,source_revision,slice_id,root_id,file,layer,document_sha256,isolation,chunks,artifact,caused_by}；完整字段/UTF-8 range 见本页后文。origin_edges每项含origin_id/version/source_revision/src/dst/rel，不是另一种边。 |
-| Decision | add:{id,action:'add',reason,content,placement:{file,after_chunk:string|null}}。普通 modify:{id,action:'modify',reason,content,before_hash?,placement?}。提交变化后的完整 chunk。省略 `placement` 时保留原位置。普通修改可省略 `before_hash`，core 以本次令牌绑定的讨论来源核对前态。显式传入时按相同 ID 取 `evolution.required_decisions[].before_hash`。迁移和原来源处置的前态要求见各自命令。 |
+| Decision | add:{id,action:'add',reason,content,placement:{file,after_chunk:string\|null}}。普通 modify:{id,action:'modify',reason,content,before_hash?,placement?}。提交变化后的完整 chunk。省略 `placement` 时保留原位置。普通修改可省略 `before_hash`，core 以本次令牌绑定的讨论来源核对前态。显式传入时按相同 ID 取 `evolution.required_decisions[].before_hash`。迁移和原来源处置的前态要求见各自命令。 |
 | GraphChanges | nodes:{set:[{id,file,layer,containing_chunk,role}],remove:[]}；add/remove:[{src,dst,rel}]；artifacts:{set:[ArtifactBinding],remove:[]}；tests:{set:[TestBinding],remove:[]}；interfaces:{set:[InterfaceBinding],remove:[]}；uses:{set:[DependencyUse],remove:[]}。所有集合显式提供，无差异用 `[]`。`nodes.remove` 必须为空。 |
 | TestBinding | `{test_chunk,kind,subjects,child_tests,unit_targets,test_tdd_roots,runs}`。`/2` 使用 `test_tdd_roots:[]`，run 为 `{id,scenario_chunk}`；旧图填写真实根 ID 的 `test_tdd_roots` 和各 run 的 `test_tdd_root`。两版 `scenario_chunk` 均允许 `null`。 |
 | InterfaceBinding | {boundary_chunk,symbol,definition_chunk,implementation_chunk}；DependencyUse:{consumer_chunk,provider_chunk,symbols,boundary_consumer,boundary_provider}。 |
@@ -1662,6 +1646,104 @@ function Invoke-Ait([string[]]$CliArgs) {
 function Write-JsonUtf8($Value,[string]$File) {
     [IO.File]::WriteAllText([IO.Path]::GetFullPath($File),($Value | ConvertTo-Json -Depth 100),[Text.UTF8Encoding]::new($false))
 }
+function Read-AitTextRef([string[]]$Texts, $Ref) {
+    foreach ($name in @("text_index", "start_byte", "end_byte")) {
+        if ($Ref.$name -isnot [long] -and $Ref.$name -isnot [int]) { throw "引用字段须为整数" }
+        if ($Ref.$name -lt 0 -or $Ref.$name -gt 9007199254740991) { throw "引用字段超出安全范围" }
+    }
+    if ($Ref.text_index -ge $Texts.Length) { throw "正文索引越界" }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $bytes = $utf8.GetBytes($Texts[[int]$Ref.text_index])
+    if ($Ref.start_byte -gt $Ref.end_byte -or $Ref.end_byte -gt $bytes.Length) { throw "正文范围越界" }
+    $start = [int]$Ref.start_byte
+    $end = [int]$Ref.end_byte
+    foreach ($offset in @($start, $end)) {
+        if ($offset -lt $bytes.Length -and ($bytes[$offset] -band 0xc0) -eq 0x80) {
+            throw "引用端点不在 UTF-8 字符边界"
+        }
+    }
+    return $utf8.GetString($bytes, $start, $end - $start)
+}
+function Get-AitSha256([byte[]]$Bytes) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha256.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha256.Dispose() }
+}
+function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '') {
+    [byte[]]$raw = [IO.File]::ReadAllBytes($Delivery.bundle_path)
+    $sha256 = Get-AitSha256 $raw
+    if ($raw.Length -ne $Delivery.bytes -or $sha256 -cne $Delivery.sha256) { throw '交付指针与实际文件字节不符' }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $json = [System.Text.Json.JsonDocument]::Parse($utf8.GetString($raw), [System.Text.Json.JsonDocumentOptions]::new())
+    try {
+        $root = $json.RootElement
+        $textArray = $root.GetProperty('texts')
+        $referenceArray = $root.GetProperty('content_refs')
+        if ($root.GetProperty('mode').GetString() -cne 'generation-content-references' -or
+            $textArray.ValueKind -ne [System.Text.Json.JsonValueKind]::Array -or
+            $referenceArray.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) {
+            throw '交付的正文引用结构不完整'
+        }
+        [string[]]$texts = @(foreach ($text in $textArray.EnumerateArray()) {
+            if ($text.ValueKind -ne [System.Text.Json.JsonValueKind]::String) { throw '正文表只允许字符串' }
+            $text.GetString()
+        })
+        $referenceJson = $referenceArray.GetRawText()
+    } finally { $json.Dispose() }
+    $refs = @(ConvertFrom-Json -InputObject $referenceJson)
+    $parts = @($refs | ForEach-Object { Read-AitTextRef $texts $_ })
+    if ($parts.Count -lt 3 -or $parts[0] -cne "# AIT source bundle`n`n") { throw '缺少交付来源头' }
+    $null = ConvertFrom-Json -InputObject $parts[1]
+    $i = 2
+    while ($i -lt $parts.Count) {
+        $source = [regex]::Match($parts[$i], '\A\n## Source (?<id>[0-9a-f]{64})\n(?<json>\{[^\n]*\})\n\n\z')
+        if (-not $source.Success) { break }
+        $sourceMeta = $source.Groups['json'].Value | ConvertFrom-Json
+        $sourceEnd = "`n`n<!-- end-source:$($source.Groups['id'].Value) -->`n"
+        if ($i + 2 -ge $parts.Count -or $parts[$i+2] -cne $sourceEnd -or
+            $utf8.GetByteCount($parts[$i+1]) -ne $sourceMeta.textBytes -or
+            (Get-AitSha256 ($utf8.GetBytes($parts[$i+1]))) -cne $sourceMeta.textSha256) { throw '来源正文与边界不符' }
+        $i += 3
+    }
+    $kinds = if ($TestedFile) { @('tested', 'target') } else { @('target') }
+    foreach ($kind in $kinds) {
+        if ($i -ge $parts.Count) { throw '交付缺少制品段' }
+        $prefix = "`n`n## Current $kind artifact`n`n"
+        if (-not $parts[$i].StartsWith($prefix, [StringComparison]::Ordinal)) { throw '制品段顺序不符' }
+        $observed = $parts[$i].Substring($prefix.Length) | ConvertFrom-Json
+        $i++
+        $actualPath = if ($kind -ceq 'tested') { $observed.tested_file } else { $observed.target_file }
+        $expectedPath = if ($kind -ceq 'tested') { $TestedFile } else { $Delivery.target_file }
+        if ($actualPath -isnot [string] -or $actualPath -cne $expectedPath -or
+            $observed.state -cnotin @('loaded', 'absent') -or
+            ($observed.bytes -isnot [int] -and $observed.bytes -isnot [long])) {
+            throw '制品路径不符或不可读'
+        }
+        if ($observed.state -ceq 'loaded') {
+            if ($i + 1 -ge $parts.Count -or $parts[$i] -cne "`n### Exact current $kind content`n`n" -or
+                $utf8.GetByteCount($parts[$i+1]) -ne $observed.bytes -or
+                (Get-AitSha256 ($utf8.GetBytes($parts[$i+1]))) -cne $observed.sha256) { throw '制品现状原字节与摘要不符' }
+            $i += 2
+        } elseif ($observed.bytes -ne 0 -or $null -ne $observed.sha256) {
+            throw '不存在的制品包含字节或摘要'
+        }
+    }
+    if ($i -ne $parts.Count) { throw '交付末尾有无法匹配的正文段' }
+    if ($Delivery.artifact_action -ceq 'delete' -and
+        ($observed.state -cne 'loaded' -or $observed.sha256 -cne $Delivery.before_artifact_sha256)) {
+        throw '退役目标与指针记录的前态不符'
+    }
+    return ($parts -join '')
+}
+function Get-AitTestedFile($Delivery, [object[]]$Nodes, $Owner) {
+    if ($Delivery.owner_kind -cne 'tdd-test' -or $Delivery.artifact_action -ceq 'delete') { return '' }
+    $testedRoot = @($Nodes | Where-Object { $_.chunk_id -ceq $Owner.metadata.containingChunk -and
+        $_.type -ceq 'tdd' -and $_.metadata.role -ceq 'root' -and $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
+    if ($testedRoot.Count -ne 1 -or -not $testedRoot[0].metadata.artifact_binding.target) {
+        throw '同版图缺少单测的被测普通文件绑定'
+    }
+    return $testedRoot[0].metadata.artifact_binding.target
+}
 function New-EmptyGraphChanges {
     return @{
         nodes=@{set=@();remove=@()}; add=@(); remove=@()
@@ -1729,6 +1811,7 @@ $capabilityValues=@(
     $policy.capabilities.publication_details,$policy.capabilities.legacy_migration
 )
 if ($null -eq $policy.capabilities -or @($capabilityValues | Where-Object { $_ -ne 1 }).Count) { throw '安装包缺少所需公开能力' }
+if ($policy.capabilities.context_references -ne 1) { throw '交付示例需要正文引用能力' }
 $opened=Invoke-Ait @('version','create',$Version)
 $openingGraph=Invoke-Ait @('specgraph','export','--version',$opened.version,'--include-pending-origins')
 Write-JsonUtf8 $openingGraph (Join-Path $DraftRoot 'opening-graph.json')
@@ -1769,21 +1852,29 @@ Write-JsonUtf8 $generationStatus (Join-Path $DraftRoot 'generation-findings.json
 $null=Read-Host '按 artifact-owners.json 中的真实属主和回执发现填写 delivery-tasks.json 后按 Enter'
 $deliveryTasks=Get-Content (Join-Path $DraftRoot 'delivery-tasks.json') -Raw -Encoding utf8 | ConvertFrom-Json
 foreach ($task in $deliveryTasks) {
-    $prepareArgs=@('codegen','prepare',$task.id,'--version',$Version)
-    if ($task.artifactAction -eq 'delete') { $prepareArgs+=@('--artifact-action','delete') }
+    $prepareArgs=@('codegen','prepare',$task.id,'--version',$Version,'--content-mode','references')
+    $deleting = $task.artifactAction -ceq 'delete'
+    if ($deleting) { $prepareArgs+=@('--artifact-action','delete') }
     $delivery=Invoke-Ait $prepareArgs
     $reportedId=if ($delivery.owner_chunk_id) { $delivery.owner_chunk_id } else { $delivery.tdd_root }
-    if ($reportedId -cne $task.id -or $delivery.version -cne $Version) { throw '交付属主或版本不符' }
-    $bytes=(Get-Item -LiteralPath $delivery.bundle_path).Length
-    $hash=(Get-FileHash -LiteralPath $delivery.bundle_path -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($bytes -ne $delivery.bytes -or $hash -cne $delivery.sha256) { throw '完整交付身份不符' }
-    $bundle=Get-Content -LiteralPath $delivery.bundle_path -Raw -Encoding utf8
-    $match=[regex]::Match($bundle,'(?m)^<!-- end-source:[0-9a-f]{64} -->\r?\n(?:\r?\n)+## Current target artifact\r?\n\r?\n(?<metadata>\{\r?\n(?:[^\r\n]*\r?\n)*?\})\r?$')
-    if (-not $match.Success) { throw '交付缺少目标元数据' }
-    $target=$match.Groups['metadata'].Value | ConvertFrom-Json
-    if ($target.target_file -cne $delivery.target_file -or $target.state -notin @('loaded','absent')) {
-        throw '目标不符、不可读或状态缺失，停止生成'
+    if ($reportedId -cne $task.id -or $delivery.version -cne $Version -or
+        ($delivery.artifact_action -ceq 'delete') -ne $deleting) { throw '交付属主、版本或动作不符' }
+    $testedFile = ''
+    if (-not $deleting) {
+        $selected = @($artifactOwners | Where-Object { $_.chunk_id -ceq $task.id })
+        if ($selected.Count -ne 1 -or $selected[0].metadata.artifact_binding.target -cne $delivery.target_file) {
+            throw '交付目标与同版图的文件绑定不符'
+        }
+        $boundOwner = $selected[0]
+        if ($opened.graph_schema -ceq 'ait-specgraph/2') {
+            $kind = if ($boundOwner.metadata.role -ceq 'root') { 'tdd-root' } else { "$($boundOwner.type)-test" }
+            if ($delivery.owner_file -cne $boundOwner.file -or $delivery.owner_kind -cne $kind) {
+                throw '交付属主规格或类别与同版图不符'
+            }
+        }
+        $testedFile = Get-AitTestedFile $delivery $generationGraph.specs $boundOwner
     }
+    $bundle = Read-AitGenerationBundle $delivery $testedFile
     Write-Host $bundle
     # 完整正文必须进入本次人/模型上下文；只生成/删除 delivery.target_file。
     # 此阶段不运行 npm/Vitest/构建/临时测试；所有 TEST 随后由 AIT acceptance 执行。
@@ -1872,12 +1963,22 @@ Write-JsonUtf8 $proposal $ProposalFile
 Write-JsonUtf8 $proposal $ProposalFile
 ```
 
-**只调整一条边。** 例如在根 FSD 的当前文件讨论中，关系原来缺失且设计确实承接该需求时，添加有效 PRD 需求块到该根 FSD 内已有责任块的 `derives` 边。用 `sources` 及当前关系核对真实端点和范围。仅改边仍需遵守合法归属、追溯和 TEST 绑定的约束。移除合法可移除的边时，`graph.remove` 必须精确匹配原边。未提交的边保留。
+**只调整一条边。** 在现行 FSD 文件的完整讨论中，选择两个已有的同父普通职责。确认使用方确实依赖提供方的非空公开接口，且新增 `depends_on` 不成环。使用方和提供方 ID 取同版图，正文及实际接口取本次讨论。若缺提供方来源，在 analyze 中通过 `includeChunkIds` 加入后重新取得令牌，并在 apply 保持同一选择。已有关系不重复提交。移除可移除的关系时，`graph.remove` 必须精确匹配实际旧边。
 
 ```powershell
-$requirement=Read-Host '输入本次讨论中的真实 PRD 需求 chunk ID'
-$responsibility=Read-Host '输入当前根 FSD 文件中的真实责任 chunk ID'
-$proposal.graph.add=@(@{src=$requirement;dst=$responsibility;rel='derives'})
+$graph = Invoke-Ait @('specgraph', 'export', '--version', $context.version)
+$roles = @($graph.specs | Where-Object { $_.type -ceq 'fsd' -and
+    $_.file -ceq $context.evolution.scope.file -and $_.metadata.role -ceq 'responsibility' })
+$roles | Select-Object chunk_id,title,file
+$consumer = Read-Host '选择实际使用方 chunk ID'
+$provider = Read-Host '选择已阅读其接口的提供方 chunk ID'
+$consumerNode = $roles | Where-Object { $_.chunk_id -ceq $consumer }
+$providerNode = $roles | Where-Object { $_.chunk_id -ceq $provider }
+if ($null -eq $consumerNode -or $null -eq $providerNode -or $consumer -ceq $provider -or
+    $consumerNode.metadata.containingChunk -cne $providerNode.metadata.containingChunk) {
+    throw '请选择两个真实的同父普通职责'
+}
+$proposal.graph.add = @(@{src=$consumer; dst=$provider; rel='depends_on'})
 Write-JsonUtf8 $proposal $ProposalFile
 ```
 
@@ -1920,12 +2021,13 @@ $child=Invoke-Ait @('fsd','decompose',$ParentSplit,$ChildRoot,'--evolution-file'
 $child.evolution.upstream_changes | Select-Object batch_id,source_id,target_ids,reasons
 ```
 
-处置 FSD 待办并按模板完成实际 `fsd confirm`。`/2` 在模块自己的 FSD 设计中确认 TEST 的真实判据、覆盖和文件绑定。通过同版图检查它，确认所有 TDD 设计后，用该 TEST 的 ID 领取模块验收文件并登记实际回执。
+处置 FSD 待办并按模板完成实际 `fsd confirm`。`/2` 在模块自己的 FSD 设计中确认 TEST 的真实判据、覆盖和文件绑定。确认所有 TDD 设计后，按下面的图查询选出该模块的 TEST。将其 `chunk_id` 作为 [引用交付示例](#核验引用交付文件并还原完整正文) 中要选择的属主，执行 `codegen prepare`，核验后生成绑定的模块验收文件，并用该次返回的 `generation_token` 登记回执。
 
 ```powershell
 $moduleGraph=Invoke-Ait @('specgraph','export','--version',$Version)
 $moduleTests=@($moduleGraph.specs | Where-Object { $_.type -ceq 'fsd' -and
-    $_.metadata.role -ceq 'test' -and $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
+    $_.metadata.role -ceq 'test' -and $_.metadata.containingChunk -ceq $child.id -and
+    $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
 $moduleTests | Select-Object chunk_id,file,@{Name="target";Expression={$_.metadata.artifact_binding.target}}
 ```
 
@@ -2023,7 +2125,6 @@ $null=Invoke-Ait @('prd','confirm')
 显式迁移从无活动版本的合格基线开始。已合入的旧 Node `ait-specgraph/1` 也可转换到 `/2`，来源 profile 仍是 `spec-evolution/1`。下面用公开预检指纹构造唯一 migration 文件，然后继续完整 PRD→FSD→TDD 主线；此创建替代正常模板中的 version create，不再创建第二次。首次读取 Python 历史本身不要求此迁移。每层 migration 处置来自该层真实讨论；reuse 经 TDD 确认形成独立证据，regenerate 才走写入 prepare/receipt，旧属主 retire 走批准删除。仅本轮已经处置且需生成/删除的目标加入交付清单，不对已确认 reuse 伪造 write Receipt。
 
 ```powershell
-$policy=Invoke-Ait @('version','status','--capabilities')
 $policy=Invoke-Ait @('version','status','--capabilities')
 if ($null -eq $policy.migration -or -not $policy.migration.eligible -or $policy.capabilities.legacy_migration -ne 1) {
     $policy.migration.blockers | Format-Table code,message

@@ -25,7 +25,10 @@ import {
   type Record as EvidenceRecord,
   type SourceEntry,
 } from "../src/evidence/registry.js";
-import { commitWriteSet } from "../src/foundation/io.js";
+import { commitWriteSet, readBytes } from "../src/foundation/io.js";
+import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import { hashSnapshot, type Specs } from "../src/doc-model/schemas.js";
+import { readTestScope, resolveArtifact } from "../src/specgraph/model.js";
 import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 
@@ -837,7 +840,7 @@ describe("quality_evidence_registry_tests", () => {
     expect(source).toContain(
       'describe("quality_evidence_registry_tests"',
     );
-    expect(source).toContain('describe("unit_evidence_registry"');
+    expect(source).not.toMatch(/\bdescribe\("unit_evidence_registry"/);
     expect(source).toContain(
       'describe("module_evidence_registry_evidence_registry_tests"',
     );
@@ -925,493 +928,6 @@ describe("quality_evidence_registry_tests", () => {
     ).toMatchObject({
       action: "write",
       before: { state: "absent" },
-    });
-  });
-});
-
-describe("unit_evidence_registry", () => {
-  it("keeps complete source identity dimensions distinct and reports loaded, absent, and policy changes as stale", () => {
-    const hashA = sha256("source-a");
-    const hashB = sha256("source-b");
-    const common = {
-      id: "[TDD]-evidence_registry",
-      version: { kind: "version", id: VERSION } as const,
-    };
-    const stored = manifestFromSources([
-      {
-        ...common,
-        kind: "chunk",
-        view: "before",
-        projection: "content",
-        state: "loaded",
-        sha256: hashA,
-      },
-      {
-        ...common,
-        kind: "chunk",
-        view: "current",
-        projection: "content",
-        state: "loaded",
-        sha256: hashB,
-      },
-      {
-        ...common,
-        kind: "chunk",
-        view: "current",
-        projection: "public-interface",
-        state: "loaded",
-        sha256: hashA,
-      },
-      {
-        kind: "artifact",
-        id: "src/evidence/registry.ts",
-        view: "current",
-        projection: "raw",
-        version: { kind: "version", id: VERSION },
-        state: "absent",
-        sha256: null,
-      },
-      {
-        kind: "configuration",
-        id: "governance/evidence",
-        view: "current",
-        projection: "record",
-        version: null,
-        state: "loaded",
-        sha256: hashA,
-      },
-    ]);
-    expect(stored.sources).toHaveLength(5);
-    expect(new Set(stored.sources.map(sourceIdentity)).size).toBe(5);
-
-    const loadedArtifact = stored.sources.map(copySource);
-    const artifact = loadedArtifact.find(
-      (source) => source.kind === "artifact",
-    );
-    if (artifact === undefined) throw new Error("Missing artifact source");
-    artifact.state = "loaded";
-    artifact.sha256 = hashB;
-    const current = manifestFromSources(
-      loadedArtifact,
-      "spec-evolution/2",
-    );
-    const compared = unwrap(compareSources({ stored, current }));
-
-    expect(compared).toEqual({
-      status: "stale",
-      changed: [sourceIdentity(artifact)],
-      policyChanged: true,
-    });
-    expect(
-      unwrap(compareSources({ stored, current: stored })),
-    ).toEqual({
-      status: "fresh",
-      changed: [],
-      policyChanged: false,
-    });
-  });
-
-  it("rejects only a duplicate complete source identity and never folds equal hashes across kind or id", () => {
-    const equalHash = sha256("same-bytes");
-    const distinct = unwrap(
-      bindSources({
-        policyVersion: POLICY_VERSION,
-        sources: [
-          {
-            kind: "artifact",
-            id: "alpha.bin",
-            view: "current",
-            projection: "raw",
-            version: null,
-            state: "loaded",
-            sha256: equalHash,
-          },
-          {
-            kind: "artifact",
-            id: "beta.bin",
-            view: "current",
-            projection: "raw",
-            version: null,
-            state: "loaded",
-            sha256: equalHash,
-          },
-          {
-            kind: "configuration",
-            id: "alpha.bin",
-            view: "current",
-            projection: "record",
-            version: null,
-            state: "loaded",
-            sha256: equalHash,
-          },
-        ],
-      }),
-    );
-    expect(distinct.sources).toHaveLength(3);
-
-    const duplicate = copySource(distinct.sources[0] as SourceEntry);
-    expectFailure(
-      bindSources({
-        policyVersion: POLICY_VERSION,
-        sources: [duplicate, copySource(duplicate)],
-      }),
-      "SOURCE_INVALID",
-    );
-  });
-
-  it.each([
-    ["review", "review/1"],
-    ["generation", "generation/1"],
-    ["acceptance", "acceptance/1"],
-  ] as const)(
-    "validates %s record schema and payload hash but does not interpret payload.passed",
-    async (kind, schema) => {
-      const fixture = makeFixture();
-      const id = kind + "-opaque-passed-0001";
-      const record = makeRecord(fixture, kind, id, {
-        payload: Buffer.from(
-          JSON.stringify({
-            passed: kind === "acceptance" ? false : true,
-            result: "ledger-must-not-interpret",
-          }),
-          "utf8",
-        ),
-      });
-      expect(record.schema).toBe(schema);
-      const after = await appendRecord(fixture, record);
-      expect(after.records).toHaveLength(1);
-      expect(after.activeIds).toEqual([id]);
-      expect(Buffer.from(after.records[0]?.payload ?? [])).toEqual(
-        Buffer.from(record.payload),
-      );
-      expect(
-        JSON.parse(
-          Buffer.from(after.records[0]?.payload ?? []).toString("utf8"),
-        ),
-      ).toHaveProperty("passed");
-
-      const wrongSchema = copyRecord(record, {
-        id: kind + "-wrong-schema-0001",
-        schema: kind === "review" ? "generation/1" : "review/1",
-      });
-      expectFailure(
-        proposeRecord({
-          project: fixture.project,
-          record: wrongSchema,
-          existing: after,
-        }),
-        "USAGE_ERROR",
-      );
-      const wrongHash = copyRecord(record, {
-        id: kind + "-wrong-hash-0001",
-        payloadHash: sha256("not-the-payload"),
-      });
-      expectFailure(
-        proposeRecord({
-          project: fixture.project,
-          record: wrongHash,
-          existing: after,
-        }),
-        "SOURCE_INVALID",
-      );
-    },
-  );
-
-  it("captures complete payload bytes synchronously for an immutable proposal", async () => {
-    const fixture = makeFixture();
-    const snapshot = await readLedger(fixture, "review");
-    const mutable = makeRecord(
-      fixture,
-      "review",
-      "review-capture-0001",
-      { payload: Buffer.from("immutable-proposal-bytes", "utf8") },
-    );
-    const expectedPayload = Buffer.from(mutable.payload);
-    const proposed = unwrap(
-      proposeRecord({
-        project: fixture.project,
-        record: mutable,
-        existing: snapshot,
-      }),
-    );
-    mutable.payload.fill(0x78);
-    const recordWrite = proposed.changes.find(
-      (change) => change.path === recordRelative("review", mutable.id),
-    );
-    if (recordWrite?.action !== "write") {
-      throw new Error("Expected record write");
-    }
-    const encoded = JSON.parse(
-      Buffer.from(recordWrite.bytes).toString("utf8"),
-    ) as DiskRecordEnvelope;
-    expect(
-      Buffer.from(encoded.record.payloadBase64, "base64"),
-    ).toEqual(expectedPayload);
-
-  });
-
-  it("returns an empty idempotent write set for exact record retry and conflicts on manifest or recordedAt changes", async () => {
-    const fixture = makeFixture();
-    const record = makeRecord(
-      fixture,
-      "generation",
-      "generation-idempotent-0001",
-    );
-    const after = await appendRecord(fixture, record);
-    const diskBefore = snapshotFiles(
-      absoluteFromRelative(fixture, ledgerBaseRelative(record.kind)),
-    );
-
-    expect(
-      proposeRecord({
-        project: fixture.project,
-        record: copyRecord(record),
-        existing: after,
-      }),
-    ).toEqual({
-      ok: true,
-      data: {
-        scope: { root: fixture.project.cwd },
-        changes: [],
-      },
-    });
-
-    const changedPolicy = makeManifest(
-      fixture,
-      "spec-evolution/2",
-    );
-    expectFailure(
-      proposeRecord({
-        project: fixture.project,
-        record: copyRecord(record, { manifest: changedPolicy }),
-        existing: after,
-      }),
-      "MUTATION_CONFLICT",
-    );
-    expectFailure(
-      proposeRecord({
-        project: fixture.project,
-        record: copyRecord(record, {
-          recordedAt: "2026-11-06T00:00:01.000Z",
-        }),
-        existing: after,
-      }),
-      "MUTATION_CONFLICT",
-    );
-    expect(
-      snapshotFiles(
-        absoluteFromRelative(fixture, ledgerBaseRelative(record.kind)),
-      ),
-    ).toEqual(diskBefore);
-  });
-
-  it("keeps invalidation order, makes exact event retry empty, preserves new reasons, and never reactivates a retired record", async () => {
-    const fixture = makeFixture();
-    const record = makeRecord(
-      fixture,
-      "acceptance",
-      "acceptance-invalidate-0001",
-    );
-    const active = await appendRecord(fixture, record);
-    const first = unwrap(
-      proposeInvalidation({
-        project: fixture.project,
-        records: active,
-        ids: [record.id],
-        reason: "source-changed-first",
-        invalidationId: "acceptance-event-0001",
-      }),
-    );
-    await executeLedgerWrite(first);
-    const afterFirst = await readLedger(fixture, record.kind);
-    expect(afterFirst.activeIds).toEqual([]);
-    expect(afterFirst.invalidations.map((event) => event.id)).toEqual([
-      "acceptance-event-0001",
-    ]);
-
-    expect(
-      proposeInvalidation({
-        project: fixture.project,
-        records: afterFirst,
-        ids: [record.id],
-        reason: "source-changed-first",
-        invalidationId: "acceptance-event-0001",
-      }),
-    ).toEqual({
-      ok: true,
-      data: {
-        scope: { root: fixture.project.cwd },
-        changes: [],
-      },
-    });
-    expectFailure(
-      proposeInvalidation({
-        project: fixture.project,
-        records: afterFirst,
-        ids: [record.id],
-        reason: "same-id-different-reason",
-        invalidationId: "acceptance-event-0001",
-      }),
-      "MUTATION_CONFLICT",
-    );
-
-    const second = unwrap(
-      proposeInvalidation({
-        project: fixture.project,
-        records: afterFirst,
-        ids: [record.id],
-        reason: "independent-second-reason",
-        invalidationId: "acceptance-event-0002",
-      }),
-    );
-    await executeLedgerWrite(second);
-    const afterSecond = await readLedger(fixture, record.kind);
-    expect(afterSecond.invalidations).toMatchObject([
-      {
-        id: "acceptance-event-0001",
-        reason: "source-changed-first",
-      },
-      {
-        id: "acceptance-event-0002",
-        reason: "independent-second-reason",
-      },
-    ]);
-    expect(afterSecond.activeIds).toEqual([]);
-    expect(
-      proposeRecord({
-        project: fixture.project,
-        record: copyRecord(record),
-        existing: afterSecond,
-      }),
-    ).toEqual({
-      ok: true,
-      data: {
-        scope: { root: fixture.project.cwd },
-        changes: [],
-      },
-    });
-    expect(afterSecond.records.map((candidate) => candidate.id)).toEqual([
-      record.id,
-    ]);
-  });
-
-  it("rejects an unknown invalidation target while ids=[] remains an exact no-op", async () => {
-    const fixture = makeFixture();
-    const snapshot = await readLedger(fixture, "review");
-    expect(
-      proposeInvalidation({
-        project: fixture.project,
-        records: snapshot,
-        ids: [],
-        reason: "empty-is-no-event",
-        invalidationId: "review-event-empty-0001",
-      }),
-    ).toEqual({
-      ok: true,
-      data: {
-        scope: { root: fixture.project.cwd },
-        changes: [],
-      },
-    });
-    expectFailure(
-      proposeInvalidation({
-        project: fixture.project,
-        records: snapshot,
-        ids: ["review-unknown-0001"],
-        reason: "unknown-record",
-        invalidationId: "review-event-unknown-0001",
-      }),
-      "USAGE_ERROR",
-    );
-  });
-
-  it.each([
-    [
-      "activeIds",
-      (snapshot: LedgerSnapshot) => {
-        snapshot.activeIds = [];
-      },
-    ],
-    [
-      "index.before",
-      (snapshot: LedgerSnapshot) => {
-        snapshot.index.before = {
-          state: "loaded",
-          sha256: "0".repeat(64),
-        };
-      },
-    ],
-    [
-      "fingerprint",
-      (snapshot: LedgerSnapshot) => {
-        snapshot.fingerprint = "f".repeat(64);
-      },
-    ],
-  ] as const)(
-    "rejects a caller-tampered explicit snapshot field: %s",
-    async (_field, mutate) => {
-      const fixture = makeFixture();
-      const existing = makeRecord(
-        fixture,
-        "review",
-        "review-snapshot-base-0001",
-      );
-      const snapshot = await appendRecord(fixture, existing);
-      const tampered = structuredClone(snapshot);
-      mutate(tampered);
-      const candidate = makeRecord(
-        fixture,
-        "review",
-        "review-snapshot-next-0001",
-        { recordedAt: "2026-11-06T00:00:04.000Z" },
-      );
-      expectFailure(
-        proposeRecord({
-          project: fixture.project,
-          record: candidate,
-          existing: tampered,
-        }),
-        "SOURCE_INVALID",
-      );
-    },
-  );
-
-  it("handles a bounded manifest with many distinct sources without enumerating routes", () => {
-    const sources: SourceEntry[] = [];
-    for (let index = 0; index < 384; index += 1) {
-      sources.push({
-        kind: index % 2 === 0 ? "artifact" : "configuration",
-        id:
-          (index % 2 === 0 ? "artifacts/" : "configuration/") +
-          String(index).padStart(4, "0"),
-        view: index % 3 === 0 ? "before" : "current",
-        projection: index % 2 === 0 ? "raw" : "record",
-        version:
-          index % 5 === 0
-            ? null
-            : { kind: "version", id: VERSION },
-        state: index % 7 === 0 ? "absent" : "loaded",
-        sha256:
-          index % 7 === 0
-            ? null
-            : sha256("bounded-source-" + String(index)),
-      });
-    }
-    const manifest = unwrap(
-      bindSources({
-        policyVersion: POLICY_VERSION,
-        sources,
-      }),
-    );
-    expect(manifest.sources).toHaveLength(384);
-    expect(manifest.fingerprint).toMatch(/^[0-9a-f]{64}$/);
-    expect(canonicalJson(manifest).length).toBeLessThan(160_000);
-    expect(
-      unwrap(compareSources({ stored: manifest, current: manifest })),
-    ).toEqual({
-      status: "fresh",
-      changed: [],
-      policyChanged: false,
     });
   });
 });
@@ -1752,12 +1268,13 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
   it.each([
     ["non-canonical index bytes", "index-raw", "SOURCE_INVALID"],
     ["unknown index schema", "index-schema", "SOURCE_INVALID"],
-    ["missing index with history", "missing-index", "SOURCE_INVALID"],
+    ["missing index with history", "missing-index", "READ_FAILED"],
+    ["missing indexed record", "missing-record", "SOURCE_INVALID"],
     ["non-canonical record bytes", "record-raw", "SOURCE_INVALID"],
     ["payload bytes/hash mismatch", "payload", "SOURCE_INVALID"],
     ["unknown record schema", "record-schema", "SOURCE_INVALID"],
     ["invalid source manifest", "manifest", "SOURCE_INVALID"],
-    ["unindexed orphan record", "orphan-record", "SOURCE_INVALID"],
+    ["unindexed orphan record", "orphan-record", "READ_FAILED"],
     ["unknown ledger entry", "unknown-entry", "SOURCE_INVALID"],
     ["unreadable index", "unreadable-index", "READ_FAILED"],
   ] as const)(
@@ -1783,6 +1300,8 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
         fs.writeFileSync(indexPath, canonicalLine(index));
       } else if (mode === "missing-index") {
         fs.unlinkSync(indexPath);
+      } else if (mode === "missing-record") {
+        fs.unlinkSync(absoluteFromRelative(fixture, recordRelative(record.kind, record.id)));
       } else if (mode === "record-raw") {
         writeCorruptRecordAndReindex(
           fixture,
@@ -1839,6 +1358,7 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
         );
       }
 
+      const beforeRead = snapshotFiles(fixture.root);
       const result =
         mode === "unreadable-index"
           ? await withUnreadableFile(indexPath, () =>
@@ -1854,11 +1374,12 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
               kind: "review",
             });
       expectFailure(result, expectedCode);
+      expect(snapshotFiles(fixture.root)).toEqual(beforeRead);
     },
   );
 });
 
-describe("e3_evidence_registry", () => {
+describe("module_evidence_registry_evidence_registry_tests | baseline history and finite transitions", () => {
   it("keeps explicit baseline-object storage isolated from version-string history byte-for-byte", async () => {
     const fixture = makeFixture();
     const versionRecord = makeRecord(
@@ -2189,5 +1710,111 @@ describe("e3_evidence_registry", () => {
         ),
       ),
     ).toBe(false);
+  });
+});
+
+
+describe("module_evidence_registry_evidence_registry_tests | direct TEST ownership", () => {
+  it("re-reads independent root, unit, and module source bindings and invalidates only the changed source", async () => {
+    const fixture = makeFixture();
+    const version = { kind: "version", id: VERSION } as const;
+    const product = "[PRD]-ledger_fixture";
+    const module = "[FSD]-ledger_fixture";
+    const moduleTest = module + ":TEST";
+    const primary = "[TDD]-ledger_primary";
+    const secondary = "[TDD]-ledger_secondary";
+    const primaryUnit = primary + ":TEST";
+    const secondaryUnit = secondary + ":TEST";
+    const moduleFile = "fsd/" + module + ".md";
+    const manifestTargets = [
+      { owner: primary, file: "tdd/" + primary + ".md", target: "src/primary.ts" },
+      { owner: primaryUnit, file: "tdd/" + primary + ".md", target: "tests/primary.unit.test.ts" },
+      { owner: secondaryUnit, file: "tdd/" + secondary + ".md", target: "tests/secondary.unit.test.ts" },
+      { owner: moduleTest, file: moduleFile, target: "tests/module.test.ts" },
+    ] as const;
+    const sources = [
+      { file: "prd/" + product + ".md", layer: "prd", root: product, members: [product + ":traceability"] },
+      { file: moduleFile, layer: "fsd", root: module, members: [module + ":primary", module + ":secondary", moduleTest] },
+      { file: manifestTargets[0].file, layer: "tdd", root: primary, members: [primaryUnit] },
+      { file: manifestTargets[2].file, layer: "tdd", root: secondary, members: [secondaryUnit] },
+    ] as const;
+    const documents: Specs.DocumentSnapshot[] = [];
+    const chunks: Specs.Chunk[] = [];
+    for (const { file, layer, root, members } of sources) {
+      const content = [root, ...members].map((id) => "<!-- @id:" + id + " -->\n## " + id + "\nComplete source for " + id + ".\n").join("\n");
+      const parsed = unwrap(parseSpecDocument({ file, version, content }));
+      documents.push(parsed.document);
+      chunks.push(...parsed.chunks.map((chunk): Specs.Chunk => ({
+        ...chunk, file, layer, containingChunk: chunk.id === root ? null : root,
+        role: chunk.id === root ? "root" : chunk.id.endsWith(":TEST") ? "test" : "responsibility",
+      })));
+    }
+    const coverage = (id: string, test: string, kind: "unit" | "module", subjects: string[], unitTargets: string[] = []): Specs.TestCoverage => ({
+      test, kind, subjects, unitTargets, testTdds: [], childTests: [], requiredRuns: [{ id, scenario: null }],
+    });
+    const facts: Omit<Specs.Snapshot, "revision"> = {
+      graphSchema: "ait-specgraph/2", version, project: fixture.project, profile: "spec-evolution/1",
+      documents, chunks, retiring: [], interfaceExports: [], dependencyUses: [],
+      edges: [{ src: product, dst: module, rel: "derives" },
+        { src: module + ":primary", dst: primary, rel: "details" }, { src: module + ":secondary", dst: secondary, rel: "details" }],
+      artifacts: [...manifestTargets.map(({ owner, target }) => ({ owner, target })), { owner: secondary, target: "src/secondary.ts" }],
+      testCoverage: [coverage("unit_primary", primaryUnit, "unit", [primary]), coverage("unit_secondary", secondaryUnit, "unit", [secondary]),
+        coverage("module_traceability", moduleTest, "module", [module + ":primary", module + ":secondary"], [primaryUnit, secondaryUnit])],
+    };
+    const snapshot = { ...facts, revision: unwrap(hashSnapshot(facts)) };
+    const scope = unwrap(readTestScope({ snapshot, target: moduleTest }));
+    expect(scope.targets.find(({ id }) => id === moduleTest)).toMatchObject({
+      targetFile: manifestTargets[3].target, subjectChunks: [module + ":primary", module + ":secondary"], unitTargets: [primaryUnit, secondaryUnit],
+    });
+    const capture = async (owner: string, file: string, target: string) => {
+      const binding = unwrap(resolveArtifact({ snapshot, owner }));
+      expect(binding).toMatchObject({ owner, ownerFile: file, target });
+      const selected = chunks.find(({ id }) => id === owner);
+      if (selected === undefined) throw new Error("Missing bound source " + owner);
+      const state = unwrap(await readBytes({ scope: { root: fixture.root }, path: target }));
+      if (state.state !== "loaded") throw new Error("Missing fixture artifact " + target);
+      const artifact: SourceEntry = { kind: "artifact", id: target, view: "current", projection: "raw", version, state: "loaded", sha256: state.sha256 };
+      const manifest = manifestFromSources([
+        { kind: "chunk", id: owner, view: "current", projection: "content", version, state: "loaded", sha256: selected.source.sha256 },
+        artifact,
+      ]);
+      return { manifest, artifact };
+    };
+    const records = [];
+    for (const [index, { owner, file, target }] of manifestTargets.entries()) {
+      const destination = absoluteFromRelative(fixture, target);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.writeFileSync(destination, "same artifact bytes Ω\r\n", "utf8");
+      const { manifest } = await capture(owner, file, target);
+      const payload = { subject: owner, file, target, version: VERSION, passed: index !== 1 };
+      const kind = index === 0 ? "generation" : "acceptance";
+      const record = makeRecord(fixture, kind, kind + "-direct-owner-" + index, { manifest, payload: Buffer.from(JSON.stringify(payload)) });
+      await appendRecord(fixture, record);
+      records.push({ record, payload });
+    }
+    expect(new Set(records.map(({ record }) => record.manifest.fingerprint)).size).toBe(4);
+    for (const { record, payload } of records) {
+      const stored = (await readLedger(fixture, record.kind)).records.find(({ id }) => id === record.id);
+      expect(stored).toEqual(record);
+      expect(JSON.parse(Buffer.from(stored!.payload).toString("utf8"))).toEqual(payload);
+      const { manifest: current } = await capture(payload.subject, payload.file, payload.target);
+      expect(unwrap(compareSources({ stored: stored!.manifest, current }))).toEqual({ status: "fresh", changed: [], policyChanged: false });
+    }
+    const unit = records[1]!;
+    fs.appendFileSync(absoluteFromRelative(fixture, unit.payload.target), "changed actual test bytes", "utf8");
+    const { manifest: changed, artifact } = await capture(unit.payload.subject, unit.payload.file, unit.payload.target);
+    expect(unwrap(compareSources({ stored: unit.record.manifest, current: changed }))).toEqual({
+      status: "stale", changed: [sourceIdentity(artifact)], policyChanged: false,
+    });
+    const pathOnDisk = absoluteFromRelative(fixture, recordRelative(unit.record.kind, unit.record.id));
+    const original = fs.readFileSync(pathOnDisk);
+    const active = await readLedger(fixture, unit.record.kind);
+    await executeLedgerWrite(unwrap(proposeInvalidation({ project: fixture.project, records: active, ids: [unit.record.id],
+      reason: "The bound unit test changed on disk", invalidationId: "direct-unit-source-changed" })));
+    const final = await readLedger(fixture, unit.record.kind);
+    expect(final.activeIds).toEqual([records[2]!.record.id, records[3]!.record.id].sort());
+    expect(final.records).toEqual(active.records);
+    expect(final.invalidations[0]?.recordIds).toEqual([unit.record.id]);
+    expect(fs.readFileSync(pathOnDisk)).toEqual(original);
   });
 });

@@ -1,51 +1,82 @@
-// [TDD]-init_tests — 合法空基线、既有项目、幂等初始化与本机入口验收。
-// legacy 入口保留原根文档与 derives 行为；当前入口不造假 PRD/FSD。
-// 普通 inspect 只读文件与配置；已有 wrapper 保留、缺失补齐，显式 refresh 才替换。
-// 覆盖实际 wrapper、元数据字节、平台/UTF-8 路径及正常错误，并保留逐层规格流程。
-// 约束：每个用例在 os.tmpdir() 下从零 mkdtemp，用例间零共享；
-// 文件内容断言经规范化读取（换行不敏感）。
+// [FSD]-ait_core-project:TEST — initialization, documentation-first acquisition and ordered publication.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
 import * as fs from "node:fs";
+
 import * as os from "node:os";
+
 import * as path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+
+import { execFileSync, spawnSync, spawn } from "node:child_process";
+
 import { createHash } from "node:crypto";
+
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
 import type { CoreProgressEvent } from "../src/api/types.js";
-import {
-  initProject,
-  refreshWrapper,
-  checkProject,
-  initializeProject,
-  inspectProject,
-  refreshProjectWrapper,
-} from "../src/init/init-manager.js";
-import { writeRepositories } from "../src/init/repository-config.js";
+
+import { initProject, refreshWrapper, checkProject, initializeProject, initProject as initializeLegacyFixture, inspectProject } from "../src/init/init-manager.js";
+
 import { resolveProjectRoot } from "../src/foundation/root.js";
+
 import { loadYaml } from "../src/foundation/yaml.js";
-import {
-  BaselineIndexSchema,
-  SpecGraphSchema,
-  encodeIndexedGraph,
-  type Specs,
-} from "../src/doc-model/schemas.js";
+
+import { BaselineIndexSchema, SpecGraphSchema, encodeIndexedGraph, type Specs } from "../src/doc-model/schemas.js";
+
 import { IndexManager } from "../src/indexing/index-manager.js";
+
 import { SpecGraphStore } from "../src/specgraph/graph-model.js";
-import { NewModelManager } from "../src/new-model/model-manager.js";
-import { VersionManager } from "../src/versioning/version-manager.js";
+
+import { VersionManager, readPublicationRefs, openVersion } from "../src/versioning/version-manager.js";
+
 import { versionMerge } from "../src/versioning/merge-engine.js";
+
 import type * as Protocol from "../src/protocol/types.js";
-import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
-import { openVersion } from "../src/versioning/version-manager.js";
-import { applyLayerDecision, confirmLayer, readPendingLayerImpacts, reviewLayer } from "../src/new-model/model-manager.js";
+
+import { readSpecSnapshot, readMutationSnapshot } from "../src/specgraph/snapshot.js";
+
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
-import * as Git from "../src/git/runner.js";
+
+import { createCoreApi, type ApiResult, type CoreApi, type CoreApiOptions, type Decision, type DecomposeResult, type DocumentResult, type GraphChanges, type InterfaceReviewContext, type NodeInput, type TestBinding } from "../src/index.js";
+
+import { cloneProject } from "../src/init/clone-manager.js";
+
+import { validateRepositoryUrl, writeRepositories as writeLegacyRepositories } from "../src/init/repository-config.js";
+
+import { withGitAuthentication } from "../src/git/credentials.js";
+
+import type { GitCredentialRequest } from "../src/git/types.js";
+
+import { planPublication, publishProject } from "../src/versioning/publish.js";
+
+import { NewModelManager, applyLayerDecision, confirmLayer, readPendingLayerImpacts, reviewLayer } from "../src/new-model/model-manager.js";
+
+const gitObservation = vi.hoisted(() => ({
+  calls: [] as Array<{ cwd: string; args: string[]; remote?: { url: string; operation: "read" | "write" } }>,
+  cloneFailure: null as string | null,
+}));
+
+vi.mock("../src/git/runner.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../src/git/runner.js")>();
+  return {
+    ...original,
+    runGit: async (cwd: string, args: readonly string[], options?: Parameters<typeof original.runGit>[2]) => {
+      gitObservation.calls.push({ cwd, args: [...args], ...(options?.remote === undefined ? {} : { remote: { ...options.remote } }) });
+      if (gitObservation.cloneFailure !== null && args[0] === "clone") {
+        return { status: 128, signal: null, stdout: "", stderr: gitObservation.cloneFailure };
+      }
+      return original.runGit(cwd, args, options);
+    },
+  };
+});
 
 let tmpDirs: string[] = [];
+
 const retainedInitFixtures = new Set<string>();
+
 let initTimedOut = false;
+
 let nativeInitInProgress = false;
 
 function mkTmp(): string {
@@ -58,6 +89,7 @@ beforeEach(() => {
   if (initTimedOut || nativeInitInProgress)
     throw new Error("Prior initialization test timed out; its original fixture and environment remain preserved");
 });
+
 afterEach((context) => {
   const result = context.task.result;
   const timedOut = result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
@@ -80,20 +112,14 @@ afterEach((context) => {
   tmpDirs = [];
 });
 
-/** 规范化读取：CRLF→LF，换行不敏感。 */
 function readNorm(p: string): string {
   return fs.readFileSync(p, "utf-8").replace(/\r\n/g, "\n");
 }
 
-/** 毫秒级同步休眠（供 EBUSY 重试退避）。 */
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/**
- * 在指定目录执行 git 并返回 stdout。
- * Windows 下 spawnSync 偶发 EBUSY（杀软/文件锁瞬时占用），做有限次退避重试。
- */
 function gitAt(cwd: string, args: string[]): string {
   let lastErr: unknown;
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -113,7 +139,6 @@ function gitAt(cwd: string, args: string[]): string {
   throw lastErr;
 }
 
-/** 递归快照 dir 下全部文件（排除 .git）的字节哈希，返回 rel→sha256。 */
 function hashTree(dir: string): Map<string, string> {
   const out = new Map<string, string>();
   const walk = (cur: string): void => {
@@ -134,10 +159,6 @@ function hashTree(dir: string): Map<string, string> {
   walk(dir);
   return out;
 }
-
-// ---------------------------------------------------------------------------
-// :TEST 第 1 条 — 空目录 init 全就位
-// ---------------------------------------------------------------------------
 
 describe("空目录 init", () => {
   it("骨架/空基线/docs git 仓/首文档/derives 边全部就位（:TEST 第 1 条）", () => {
@@ -229,10 +250,6 @@ describe("空目录 init", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// :TEST 第 2 条 — 幂等重跑
-// ---------------------------------------------------------------------------
-
 describe("幂等重跑", () => {
   it("既有文件字节不变，status=existing，skipped 记录已存在项（:TEST 第 2 条）", () => {
     const base = mkTmp();
@@ -265,38 +282,6 @@ describe("幂等重跑", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// :TEST 第 3 条 — gitignore 规则
-// ---------------------------------------------------------------------------
-
-describe("unit_host_gitignore | legacy initialization compatibility", () => {
-  it("宿主 .gitignore 含 project-docs/；docs 仓内忽略 snapshots/.ait/机器字段（:TEST 第 3 条）", () => {
-    const base = mkTmp();
-    // 宿主为 git 仓：触发宿主 .gitignore 追加
-    gitAt(base, ["init"]);
-    const result = initProject(base, { name: "demo" });
-    const root = resolveProjectRoot(base);
-
-    // 宿主隔离：project-docs/ 独立成行写入宿主 .gitignore
-    const hostIgnore = readNorm(path.join(base, ".gitignore"));
-    expect(hostIgnore.split("\n").map((l) => l.trim())).toContain(
-      "project-docs/",
-    );
-    expect(result.files[".gitignore"]).toContain("project-docs/");
-
-    // docs 仓内规则：快照 / .ait / 机器特定配置字段齐备
-    const docsIgnore = readNorm(path.join(root.root, ".gitignore"));
-    const lines = docsIgnore.split("\n").map((l) => l.trim());
-    expect(lines).toContain(".meta/snapshots/");
-    expect(lines).toContain(".ait/");
-    expect(lines).toContain(".meta/config.local.yaml");
-  });
-});
-
-// ---------------------------------------------------------------------------
-// :TEST 第 4 条 — 宿主非 git 仓
-// ---------------------------------------------------------------------------
-
 describe("宿主非 git 仓", () => {
   it("init 正常完成并标注宿主隔离跳过，不报错（:TEST 第 4 条）", () => {
     const base = mkTmp(); // 不做 git init：宿主非 git 仓
@@ -318,10 +303,6 @@ describe("宿主非 git 仓", () => {
     expect(fs.existsSync(path.join(base, ".gitignore"))).toBe(false);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 白板推进冒烟 — init 后无需手工建目录推进 version→prd→merge
-// ---------------------------------------------------------------------------
 
 describe("白板推进", () => {
   it("init 后直接 version create→简单 prd 写入→merge，全程无需手工建目录（冒烟级）", async () => {
@@ -379,14 +360,8 @@ describe("白板推进", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// :TEST 第 6 条 — 项目本地 wrapper
-// ---------------------------------------------------------------------------
-
-/** 仓库根（tests/ 的上一级）：独立解析 bin 目标，不复用被测实现的路径计算。 */
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
-/** 独立解析 ait-core bin 绝对路径（读 package.json 的 bin.ait）。 */
 function expectedBin(): string {
   const pkg = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf-8"),
@@ -398,32 +373,29 @@ function expectedBin(): string {
   return path.resolve(REPO_ROOT, rel as string);
 }
 
-/** project-docs/.ait 下的两种 wrapper 形态路径（实际只有本平台那一个落盘）。 */
 function wrapperPathsOf(base: string): { cmd: string; sh: string } {
   const dir = path.join(base, "project-docs", ".ait");
   return { cmd: path.join(dir, "ait-cli.cmd"), sh: path.join(dir, "ait-cli") };
 }
 
 const IS_WINDOWS = process.platform === "win32";
+
 const CMD_REL = "project-docs/.ait/ait-cli.cmd";
+
 const SH_REL = "project-docs/.ait/ait-cli";
 
-/** 本平台 wrapper 相对路径：Windows 只写 `.cmd`，POSIX 只写无扩展名脚本。 */
 const CURRENT_REL = IS_WINDOWS ? CMD_REL : SH_REL;
-/** 另一平台形态：init 不写、--check 不校验、--refresh-wrapper 不重写。 */
+
 const OTHER_REL = IS_WINDOWS ? SH_REL : CMD_REL;
 
-/** 本平台 wrapper 的绝对路径。 */
 function currentWrapperPath(base: string): string {
   return IS_WINDOWS ? wrapperPathsOf(base).cmd : wrapperPathsOf(base).sh;
 }
 
-/** 另一平台 wrapper 的绝对路径（断言其不存在）。 */
 function otherWrapperPath(base: string): string {
   return IS_WINDOWS ? wrapperPathsOf(base).sh : wrapperPathsOf(base).cmd;
 }
 
-/** stderr 仅允许公共 API 进度事件，不能混入业务结果、日志或异常栈。 */
 function parseWrapperProgress(stderr: string): CoreProgressEvent[] {
   return stderr.split(/\r?\n/).filter((line) => line.trim() !== "").map((line) => {
     const value: unknown = JSON.parse(line);
@@ -447,7 +419,6 @@ function parseWrapperProgress(stderr: string): CoreProgressEvent[] {
   });
 }
 
-/** 实际执行生成入口；Windows 必须经 cmd，POSIX 直接运行可执行 wrapper。 */
 function runWrapper(base: string, args: string[], operation: string | null) {
   const wrapper = currentWrapperPath(base);
   const options = {
@@ -493,7 +464,6 @@ function runWrapper(base: string, args: string[], operation: string | null) {
   };
 }
 
-/** 记录目录与文件元数据，捕获 check 重写同字节内容或改变执行位的行为。 */
 function snapshotTree(base: string) {
   const snapshot = new Map<
     string, { mode: number; mtime: number; hash: string | null }
@@ -515,7 +485,6 @@ function snapshotTree(base: string) {
   return snapshot;
 }
 
-/** 仅用于模板断言，不调用被测实现的引用函数。 */
 function quoteWrapperTarget(target: string): string {
   return IS_WINDOWS
     ? '"' + target.replace(/%/g, "%%") + '"'
@@ -860,16 +829,13 @@ describe("wrapper", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// :TEST 第 5/7 条 — Python 版 ait 真实仓库副本上 init 不改写 .meta
-// ---------------------------------------------------------------------------
-
 const REPO_PROJECT_DOCS = path.join(REPO_ROOT, "project-docs");
 
 function initData<T>(result: Protocol.Result<T>, label: string): T {
   if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
   return result.data;
 }
+
 const EMPTY_GRAPH_ROWS = {
   nodes: [],
   edges: [],
@@ -879,7 +845,6 @@ const EMPTY_GRAPH_ROWS = {
   dependencyUses: [],
 };
 
-/** Use the canonical /1 graph as historical input in an initialized project. */
 function installHistoricalGraph(project: Protocol.ProjectContext): string {
   const graphPath = path.join(project.metaRoot, "specgraph.yaml");
   const graph = initData(encodeIndexedGraph(EMPTY_GRAPH_ROWS), "encode the historical /1 graph");
@@ -922,6 +887,7 @@ async function withNativeInit<T>(work: (input: { base: string; cwd: string; home
     }
   }
 }
+
 describe("quality_init_tests", () => {
   it("owns fresh outside paths and a private Git HOME, rejecting unknown input before file writes", async () => {
     await withNativeInit(async ({ base, cwd, home, project, entrypoint }) => {
@@ -932,296 +898,6 @@ describe("quality_init_tests", () => {
       const rejected = await initializeProject({ cwd, entrypoint, force: true } as Parameters<typeof initializeProject>[0]);
       expect(rejected).toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
       expect(fs.existsSync(project.docsRoot)).toBe(false); expect(snapshotTree(base)).toEqual(before);
-    });
-  });
-});
-
-describe("unit_root_resolve", () => {
-  it("retains exact four paths, absence, malformed skeleton and internal-cwd distinctions without upward search or writes", async () => {
-    await withNativeInit(async ({ cwd, project }) => {
-      expect(() => resolveProjectRoot(cwd)).toThrowError(expect.objectContaining({ code: "NOT_AT_PROJECT_ROOT" }));
-      fs.mkdirSync(project.docsRoot, { recursive: true });
-      expect(() => resolveProjectRoot(cwd)).toThrowError(expect.objectContaining({ code: "PROJECT_DOCS_MALFORMED" }));
-      fs.mkdirSync(project.metaRoot);
-      const child = path.join(cwd, "nested"); fs.mkdirSync(child);
-      const before = snapshotTree(cwd), actual = resolveProjectRoot(cwd);
-      expect(actual).toEqual({ cwd, root: path.join(cwd, "project-docs"), docs: project.docsRoot, meta: project.metaRoot });
-      expect(Object.values(actual).every(path.isAbsolute)).toBe(true); expect(resolveProjectRoot(cwd)).toEqual(actual);
-      for (const inside of [actual.root, actual.docs, actual.meta]) expect(() => resolveProjectRoot(inside))
-        .toThrowError(expect.objectContaining({ code: "CWD_INSIDE_PROJECT_DOCS" }));
-      expect(() => resolveProjectRoot(child)).toThrowError(expect.objectContaining({ code: "NOT_AT_PROJECT_ROOT" }));
-      expect(snapshotTree(cwd)).toEqual(before);
-    });
-  });
-
-  it("reports an actual lstat permission refusal without changing the project", async () => {
-    await withNativeInit(async ({ cwd, project }) => {
-      fs.mkdirSync(project.docsRoot, { recursive: true }); fs.mkdirSync(project.metaRoot);
-      const before = snapshotTree(cwd), mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
-      const original = mutableFs.lstatSync;
-      const spy = vi.spyOn(mutableFs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: unknown) => {
-        if (path.resolve(String(file)) === path.resolve(project.docsRoot)) throw Object.assign(new Error("controlled actual lstat denial"), { code: "EACCES" });
-        return Reflect.apply(original, mutableFs, options === undefined ? [file] : [file, options]);
-      }) as typeof fs.lstatSync);
-      syncBuiltinESMExports();
-      try {
-        expect(() => resolveProjectRoot(cwd)).toThrowError(expect.objectContaining({ code: "READ_FAILED", file: project.docsRoot }));
-      } finally { spy.mockRestore(); syncBuiltinESMExports(); }
-      expect(snapshotTree(cwd)).toEqual(before);
-    });
-  });
-});
-
-describe("unit_init_manager", () => {
-  it("initializes an actual empty profile and repeats without fake PRD/FSD, new commits or byte changes", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      const first = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "new baseline initialization");
-      expect(first).toMatchObject({ context: project, projectModel: "spec-evolution/1", specificationState: "empty" });
-      const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty baseline");
-      expect(loadYaml(path.join(project.metaRoot, "specgraph.yaml"))).toEqual({ schema: "ait-specgraph/2", ...EMPTY_GRAPH_ROWS });
-      expect(baseline).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [] });
-      expect(hashTree(project.docsRoot).size).toBe(0);
-      expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false); expect(fs.existsSync(path.join(cwd, ".gitignore"))).toBe(false);
-      const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim(), before = snapshotTree(cwd);
-      expect(path.resolve(gitAt(docs, ["rev-parse", "--show-toplevel"]).trim())).toBe(path.resolve(docs));
-      const second = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "ordinary initialized project repeat");
-      expect(second.created).toEqual([]); expect(second.context).toEqual(project);
-      expect(second.skipped).toEqual(expect.arrayContaining([
-        "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml",
-        "project-docs/.gitignore", "project-docs/.git", CURRENT_REL,
-      ]));
-      expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head); expect(snapshotTree(cwd)).toEqual(before);
-      expect(initData(await inspectProject({ cwd, entrypoint }), "read actual ready empty project")).toMatchObject({ ready: true, initialized: true,
-        projectModel: "spec-evolution/1", specificationState: "empty" });
-      expect(snapshotTree(cwd)).toEqual(before);
-    });
-  });
-
-  it("inspects uninitialized and ready projects from files and shared repository configuration without Git or writes", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      const blankBefore = snapshotTree(cwd);
-      const blank = initData(await inspectProject({ cwd }), "uninitialized project inspection");
-      expect(blank).toEqual({ cwd, ready: false, initialized: false, context: null,
-        repositories: null, issues: [], projectModel: null, specificationState: "uninitialized" });
-      expect(snapshotTree(cwd)).toEqual(blankBefore);
-
-      initData(await initializeProject({ cwd, entrypoint }), "empty initialization with default name");
-      const repositories = {
-        hostUrl: "https://example.invalid/team/source.git", docsUrl: "https://example.invalid/team/specs.git",
-        hostBranch: "code-main", docsBranch: "spec-main",
-      };
-      initData(await writeRepositories({ project, value: repositories }), "shared repository configuration");
-      const before = snapshotTree(cwd);
-      const git = vi.spyOn(Git, "runGit").mockRejectedValue(new Error("Project inspection must only read files"));
-      const gitSync = vi.spyOn(Git, "runGitSync").mockImplementation(() => { throw new Error("Project inspection must only read files"); });
-      try {
-        for (const input of [{ cwd }, { cwd, entrypoint }]) {
-          const inspected = initData(await inspectProject(input), "file-only ready project inspection");
-          expect(inspected).toEqual({ cwd, ready: true, initialized: true, context: project,
-            repositories, issues: [], projectModel: "spec-evolution/1", specificationState: "empty" });
-          expect(inspected).not.toHaveProperty("host");
-          expect(inspected).not.toHaveProperty("docs");
-        }
-        expect(git).not.toHaveBeenCalled();
-        expect(gitSync).not.toHaveBeenCalled();
-      } finally {
-        git.mockRestore();
-        gitSync.mockRestore();
-      }
-      expect(snapshotTree(cwd)).toEqual(before);
-    });
-  });
-
-  it("retains an existing populated legacy project and its metadata without rebuilding history", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      initProject(cwd, { name: "existing_demo" });
-      const before = snapshotTree(cwd);
-      const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim();
-      const result = initData(await initializeProject({ cwd, name: "different_name", entrypoint }), "existing populated initialization");
-      expect(result).toMatchObject({ context: project, created: [], wrapper: currentWrapperPath(cwd),
-        projectModel: "legacy-v019", specificationState: "populated" });
-      const inspected = initData(await inspectProject({ cwd, entrypoint }), "existing populated project inspection");
-      expect(inspected).toMatchObject({ ready: true, initialized: true, context: project,
-        projectModel: "legacy-v019", specificationState: "populated", issues: [] });
-      expect(snapshotTree(cwd)).toEqual(before);
-      expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head);
-      expect(fs.existsSync(path.join(project.docsRoot, "prd", "[PRD]-different_name.md"))).toBe(false);
-    });
-  });
-
-  it("fills a missing local wrapper during ordinary init while preserving all specifications and metadata", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      initData(await initializeProject({ cwd, entrypoint }), "initialize before missing wrapper");
-      const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
-      fs.rmSync(wrapper);
-      const before = hashTree(cwd);
-      const inspected = initData(await inspectProject({ cwd, entrypoint }), "missing local wrapper inspection");
-      expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "empty",
-        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
-      const result = initData(await initializeProject({ cwd, entrypoint }), "ordinary init fills missing wrapper");
-      expect(result.created).toEqual([CURRENT_REL]);
-      expect(fs.readFileSync(wrapper)).toEqual(original);
-      const after = hashTree(cwd); after.delete(CURRENT_REL);
-      expect(after).toEqual(before);
-      expect(hashTree(project.docsRoot).size).toBe(0);
-      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
-    });
-  });
-
-  it("preserves a valid Node wrapper and historical /1 graph until an explicit refresh replaces only the wrapper", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      initData(await initializeProject({ cwd, entrypoint }), "initialize before loading the historical graph");
-      const graphPath = installHistoricalGraph(project);
-      const initialGraph = fs.readFileSync(graphPath);
-      const baselineRef = { kind: "baseline" } as const;
-      const baseline = initData(await readSpecSnapshot({ project, version: baselineRef }), "read historical /1 baseline");
-      expect(baseline).toMatchObject({ profile: "spec-evolution/1", chunks: [], edges: [] });
-      expect(baseline).not.toHaveProperty("graphSchema");
-      const alternateBin = path.join(cwd, "另一个 包入口.js");
-      fs.copyFileSync(entrypoint.binPath, alternateBin);
-      const alternateEntrypoint = { nodePath: entrypoint.nodePath, binPath: alternateBin };
-      initData(await refreshProjectWrapper({ cwd, entrypoint: alternateEntrypoint }), "explicit alternate Node wrapper");
-      const wrapper = currentWrapperPath(cwd), alternateBytes = fs.readFileSync(wrapper), before = snapshotTree(cwd);
-
-      const repeated = initData(await initializeProject({ cwd, entrypoint }), "ordinary init preserves valid local entrypoint");
-      expect(repeated.created).toEqual([]);
-      expect(repeated.skipped).toContain(CURRENT_REL);
-      expect(fs.readFileSync(wrapper)).toEqual(alternateBytes);
-      expect(snapshotTree(cwd)).toEqual(before);
-      expect(initData(await inspectProject({ cwd }), "inspect stored Node target")).toMatchObject({
-        ready: true, projectModel: "spec-evolution/1", specificationState: "empty",
-      });
-      expect(initData(await inspectProject({ cwd, entrypoint }), "inspect requested Node target")).toMatchObject({ ready: false,
-        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
-      expect(snapshotTree(cwd)).toEqual(before);
-
-      const unchanged = hashTree(cwd); unchanged.delete(CURRENT_REL);
-      const refreshed = initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Node wrapper refresh");
-      expect(refreshed).toMatchObject({ created: [CURRENT_REL], wrapper, projectModel: "spec-evolution/1", specificationState: "empty" });
-      expect(fs.readFileSync(wrapper)).not.toEqual(alternateBytes);
-      const after = hashTree(cwd); after.delete(CURRENT_REL);
-      expect(after).toEqual(unchanged);
-      expect(initData(await inspectProject({ cwd, entrypoint }), "refreshed local entrypoint").ready).toBe(true);
-      expect(fs.readFileSync(graphPath)).toEqual(initialGraph);
-      expect(loadYaml(graphPath)).toEqual({ schema: "ait-specgraph/1", ...EMPTY_GRAPH_ROWS });
-      expect(initData(await readSpecSnapshot({ project, version: baselineRef }), "read /1 baseline after check and refresh")).toEqual(baseline);
-    });
-  });
-
-  it("rejects an old Python wrapper without executing or replacing it, then accepts an explicit refresh", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, entrypoint }) => {
-      initData(await initializeProject({ cwd, entrypoint }), "initialize before old wrapper check");
-      const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
-      const python = IS_WINDOWS ? '@echo off\r\npython "old-ait.py" %*\r\n' : '#!/bin/sh\nexec python "old-ait.py" "$@"\n';
-      fs.writeFileSync(wrapper, python, "utf8");
-      const before = snapshotTree(cwd);
-      expect(initData(await inspectProject({ cwd }), "old Python wrapper inspection")).toMatchObject({ ready: false,
-        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
-      expect(await initializeProject({ cwd, entrypoint })).toMatchObject({ ok: false, code: "PROJECT_NOT_READY",
-        details: { effect: "none", issues: [expect.objectContaining({ file: wrapper })] } });
-      expect(snapshotTree(cwd)).toEqual(before);
-      initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Python-to-Node wrapper replacement");
-      expect(fs.readFileSync(wrapper)).toEqual(original);
-      expect(initData(await inspectProject({ cwd, entrypoint }), "current Node wrapper inspection").ready).toBe(true);
-    });
-  });
-
-  it("reports invalid baseline content and rejects repeated init without changing the damaged sources", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      initData(await initializeProject({ cwd, entrypoint }), "initialize before invalid baseline check");
-      const graph = path.join(project.metaRoot, "specgraph.yaml");
-      fs.writeFileSync(graph, "specs: [broken\n", "utf8");
-      const before = snapshotTree(cwd);
-      const inspected = initData(await inspectProject({ cwd, entrypoint }), "invalid baseline inspection");
-      expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "invalid" });
-      expect(inspected.issues).toEqual(expect.arrayContaining([
-        expect.objectContaining({ severity: "block", file: expect.stringContaining("specgraph.yaml") }),
-      ]));
-      expect(await initializeProject({ cwd, entrypoint })).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
-      expect(snapshotTree(cwd)).toEqual(before);
-    });
-  });
-
-  it("rejects invalid cwd and an unavailable entrypoint before writing a project", async () => {
-    await withNativeInit(async ({ cwd, entrypoint }) => {
-      const before = snapshotTree(cwd);
-      expect(await initializeProject({ cwd: "relative-project", entrypoint })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
-      const missing = path.join(cwd, "missing Node.exe");
-      const rejected = await initializeProject({ cwd, entrypoint: { nodePath: missing, binPath: entrypoint.binPath } });
-      expect(rejected).toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none",
-        issues: [expect.objectContaining({ code: "SOURCE_MISSING", file: missing })] } });
-      expect(snapshotTree(cwd)).toEqual(before);
-    });
-  });
-
-  it("reports the actual documentation Git failure and retains the files already created", async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      const owned = path.join(cwd, "user-note.txt"), bytes = Buffer.from("用户文件\r\n", "utf8");
-      fs.writeFileSync(owned, bytes);
-      const git = vi.spyOn(Git, "runGit").mockResolvedValue({ status: 128, signal: null,
-        stdout: "", stderr: "fatal: cannot initialize documentation repository: Permission denied\n" });
-      try {
-        const failed = await initializeProject({ cwd, entrypoint });
-        const message = "Documentation repository initialization failed: fatal: cannot initialize documentation repository: Permission denied";
-        expect(failed).toEqual({ ok: false, code: "GIT_FAILED", error: message,
-          details: { issues: [{ code: "GIT_FAILED", message, severity: "block", file: path.dirname(project.docsRoot) }],
-            retryable: false, effect: "partial" } });
-        expect(git).toHaveBeenCalledTimes(1);
-        expect(git.mock.calls[0]?.[0]).toBe(path.dirname(project.docsRoot));
-        expect(git.mock.calls[0]?.[1]).toEqual(["init", "--template=", "--initial-branch=main", "."]);
-        expect(fs.readFileSync(owned)).toEqual(bytes);
-        expect(fs.existsSync(path.join(project.metaRoot, "chunks-index.yaml"))).toBe(true);
-        expect(fs.existsSync(path.join(project.metaRoot, "specgraph.yaml"))).toBe(true);
-        expect(fs.existsSync(currentWrapperPath(cwd))).toBe(true);
-        expect(fs.existsSync(path.join(cwd, "project-docs", ".git"))).toBe(false);
-      } finally { git.mockRestore(); }
-    });
-  });
-});
-
-describe("unit_host_gitignore | actual policy and repeated native initialization", () => {
-  it("isolates the docs repository and root tarballs while retaining nested files, source ownership and original bytes", { timeout: 120_000 }, async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      gitAt(cwd, ["init", "--quiet", "--template=", "--initial-branch=main"]);
-      const policyBytes = fs.readFileSync(path.join(REPO_ROOT, ".gitignore"));
-      const hostIgnore = path.join(cwd, ".gitignore");
-      fs.writeFileSync(hostIgnore, policyBytes);
-      const archive = Buffer.from([0x1f, 0x8b, 0x00, 0xff, 0x41, 0x49, 0x54]);
-      const archivePath = path.join(cwd, "existing-package.tgz");
-      fs.writeFileSync(archivePath, archive);
-      const ownedFiles = ["src/main.ts", "tests/main.test.ts", "README.md", "docs/reference.md",
-        "package.json", "tsconfig.json", "vitest.config.ts", "nested/ordinary.txt", "nested/package.tgz"];
-      for (const relative of ownedFiles) {
-        const absolute = path.join(cwd, relative);
-        fs.mkdirSync(path.dirname(absolute), { recursive: true });
-        fs.writeFileSync(absolute, `owned fixture ${relative}\r\n`);
-      }
-      const ownedBefore = new Map(ownedFiles.map((relative) => [relative, fs.readFileSync(path.join(cwd, relative))]));
-      const initialized = initData(await initializeProject({ cwd, name: "host_policy", entrypoint }), "native host ignore initialization");
-      expect(initialized.context).toEqual(project);
-      expect(fs.readFileSync(hostIgnore)).toEqual(policyBytes);
-      expect(fs.readFileSync(archivePath)).toEqual(archive);
-      const beforeRepeat = snapshotTree(cwd);
-      expect(initData(await initializeProject({ cwd, name: "host_policy", entrypoint }), "same host policy initialization repeat").created).toEqual([]);
-      expect(snapshotTree(cwd)).toEqual(beforeRepeat);
-      expect(fs.readFileSync(hostIgnore)).toEqual(policyBytes);
-      expect(fs.readFileSync(archivePath)).toEqual(archive);
-      for (const [relative, bytes] of ownedBefore) expect(fs.readFileSync(path.join(cwd, relative)), relative).toEqual(bytes);
-
-      const docs = path.dirname(project.docsRoot), note = "docs/fixture-note.txt";
-      fs.writeFileSync(path.join(docs, note), "independent documentation repository\r\n");
-      gitAt(docs, ["add", "--", note]);
-      expect(gitAt(docs, ["ls-files", "-z"]).split("\0")).toEqual(expect.arrayContaining([note, ".meta/profile.json"]));
-      const ignoredPaths = ["project-docs/docs/fixture-note.txt", "project-docs/.git/HEAD", "existing-package.tgz"];
-      const checked = spawnSync("git", ["check-ignore", "--no-index", "--", ...ignoredPaths, ...ownedFiles], {
-        cwd, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-      });
-      expect(checked.error).toBeUndefined(); expect(checked.status, checked.stderr).toBe(0);
-      expect(checked.stdout.split(/\r?\n/).filter(Boolean).sort()).toEqual([...ignoredPaths].sort());
-      gitAt(cwd, ["add", "--", ".gitignore", ...ownedFiles]);
-      expect(gitAt(cwd, ["ls-files", "-z"]).split("\0").filter(Boolean).sort()).toEqual([".gitignore", ...ownedFiles].sort());
-      expect(fs.readFileSync(hostIgnore)).toEqual(policyBytes); expect(fs.readFileSync(archivePath)).toEqual(archive);
     });
   });
 });
@@ -1254,7 +930,6 @@ describe("module_init_init_tests", () => {
   });
 });
 
-/** AIT_CORPUS_DIRS（";" 分隔）→ 存在的 project-docs 目录列表；缺省为 ait-core 自身。 */
 function corpusProjectDocs(): { configured: string[]; existing: string[] } {
   const raw = process.env["AIT_CORPUS_DIRS"];
   const configured =
@@ -1279,7 +954,6 @@ function corpusProjectDocs(): { configured: string[]; existing: string[] } {
   };
 }
 
-/** 拷贝 project-docs 到 <base>/project-docs（跳过 .git/.ait，独立验证本地入口补齐）。 */
 function copyProjectDocs(src: string, base: string): string {
   const dst = path.join(base, "project-docs");
   fs.cpSync(src, dst, {
@@ -1371,7 +1045,6 @@ describe("Python 仓库副本", () => {
   }
 });
 
-/** A fixed complete fixture contract, not another product planner. */
 function initializedModuleInterface(): string {
   const rejected = (name: string, message: string, code: string) => JSON.stringify({ settled: "rejected", error: { name, message, code } });
   return [
@@ -1610,4 +1283,1285 @@ describe("module_init_init_tests", () => {
       expect(hashTree(cwd)).toEqual(beforeRepeat); expect(gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim()).toBe(head);
     });
   });
+});
+
+describe("module_clone_clone_tests", () => {
+const TEMP = path.resolve(os.tmpdir());
+
+const originalCwd = process.cwd();
+
+const owned = new Set<string>();
+
+let caseEnvironment: Map<string, string | undefined> | null = null;
+
+let homeSpy: ReturnType<typeof vi.spyOn> | null = null;
+
+let timedOut = false;
+
+function directory(label = "fixture"): string {
+  const root = path.resolve(fs.mkdtempSync(path.join(TEMP, "ait-clone-" + label + "-")));
+  owned.add(root);
+  return root;
+}
+
+beforeEach(() => {
+  if (timedOut) throw new Error("A previous clone case is still in flight; its fixture and environment are retained");
+  gitObservation.calls = []; gitObservation.cloneFailure = null;
+  const home = directory("home");
+  fs.writeFileSync(path.join(home, "gitconfig"),
+    "[user]\n\tname = AIT Clone Test\n\temail = clone@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n");
+  const overrides: NodeJS.ProcessEnv = {
+    HOME: home, USERPROFILE: home, APPDATA: path.join(home, "appdata"), LOCALAPPDATA: path.join(home, "localappdata"),
+    XDG_CONFIG_HOME: path.join(home, "xdg"), GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
+    GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0",
+    GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+  };
+  const cleared = Object.keys(process.env).filter((key) => /^GIT_/i.test(key) && !Object.hasOwn(overrides, key));
+  caseEnvironment = new Map([...Object.keys(overrides), ...cleared].map((key) => [key, process.env[key]]));
+  const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
+  homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(home); syncBuiltinESMExports();
+  Object.assign(process.env, overrides);
+  for (const key of cleared) delete process.env[key];
+});
+
+afterEach((context) => {
+  timedOut = context.task.result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (timedOut) {
+    console.error(JSON.stringify({ cloneFixtureRetained: [...owned], reason: "in-flight timeout" }));
+    return;
+  }
+  process.chdir(originalCwd);
+  homeSpy?.mockRestore(); homeSpy = null; syncBuiltinESMExports();
+  for (const [key, value] of caseEnvironment ?? []) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  caseEnvironment = null; gitObservation.calls = []; gitObservation.cloneFailure = null;
+  if (context.task.result?.state === "fail") {
+    console.error(JSON.stringify({ cloneFixtureRetained: [...owned], test: context.task.name }));
+    owned.clear();
+    return;
+  }
+  for (const root of owned) {
+    const relative = path.relative(TEMP, root);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)
+      || path.dirname(root) !== TEMP || !path.basename(root).startsWith("ait-clone-")) {
+      throw new Error("Unsafe clone fixture cleanup refused: " + root);
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+  owned.clear();
+});
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    env: {
+      ...process.env, GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "AIT Clone Test", GIT_AUTHOR_EMAIL: "clone@example.invalid",
+      GIT_COMMITTER_NAME: "AIT Clone Test", GIT_COMMITTER_EMAIL: "clone@example.invalid",
+    },
+  }).trim();
+}
+
+function api(cwd: string): CoreApi {
+  const before = process.cwd(); process.chdir(cwd);
+  try { return createCoreApi(); } finally { process.chdir(before); }
+}
+
+function unwrap<T extends object>(result: ApiResult<T>): T {
+  expect(result.ok, JSON.stringify(result)).toBe(true);
+  if (!result.ok) throw new Error(result.code + ": " + result.error);
+  return result.data;
+}
+
+function cloneOwnerData<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
+  return result.data;
+}
+
+function cloneContext(cwd: string): Protocol.ProjectContext {
+  return { cwd: path.resolve(cwd), docsRoot: path.resolve(cwd, "project-docs", "docs"), metaRoot: path.resolve(cwd, "project-docs", ".meta") };
+}
+
+async function failedClone(cwd: string, input: Parameters<typeof cloneProject>[1]) {
+  let caught: unknown;
+  try { await cloneProject(cwd, input); } catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(Error);
+  return caught as Error & { code: string; details?: Protocol.Failure["details"] };
+}
+
+function treeHash(root: string): string {
+  const hash = createHash("sha256");
+  const visit = (folder: string): void => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const absolute = path.join(folder, entry.name), relative = path.relative(root, absolute).split(path.sep).join("/");
+      hash.update(relative + "\0" + (entry.isDirectory() ? "d" : "f") + "\0");
+      if (entry.isDirectory()) visit(absolute);
+      else if (entry.isFile()) hash.update(fs.readFileSync(absolute));
+      else hash.update("link").update(fs.readlinkSync(absolute));
+    }
+  };
+  visit(root);
+  return hash.digest("hex");
+}
+
+interface Fixture {
+  root: string; hostRemote: string; docsRemote: string; hostBranch: string; docsBranch: string;
+  hostHead: string; docsHead: string; repositories: string;
+}
+
+async function makeFixture(options: {
+  hostBranch?: string; docsBranch?: string; hostTree?: Record<string, string>; rootLabel?: string;
+  omitBranches?: boolean; profile?: "legacy-v019"; historicalGraph?: boolean;
+} = {}): Promise<Fixture> {
+  const root = directory(options.rootLabel ?? "remotes"), hostBranch = options.hostBranch ?? "trunk-host", docsBranch = options.docsBranch ?? "specs-live";
+  const hostWork = path.join(root, "host work"), docsWork = path.join(root, "docs work");
+  const hostRemote = path.join(root, "host remote.git"), docsRemote = path.join(root, "docs remote.git");
+  fs.mkdirSync(hostWork); git(hostWork, "init", "-b", hostBranch);
+  for (const [relative, content] of Object.entries(options.hostTree ?? { "README.md": "host repository\n", "src/value.txt": "value\n" })) {
+    const target = path.join(hostWork, relative);
+    fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, content);
+  }
+  git(hostWork, "add", "."); git(hostWork, "commit", "-m", "host baseline");
+  git(root, "clone", "--bare", hostWork, hostRemote); git(hostRemote, "symbolic-ref", "HEAD", "refs/heads/" + hostBranch);
+  fs.mkdirSync(docsWork);
+  if (options.profile === "legacy-v019") initializeLegacyFixture(docsWork, { name: "clone-fixture" });
+  else {
+    unwrap(await api(docsWork).project.init({ name: "clone-fixture" }));
+    if (options.historicalGraph) {
+      // Start the historical release from the canonical /1 empty graph.
+      const graph = cloneOwnerData(encodeIndexedGraph({
+        nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+      }), "encode the historical clone graph");
+      fs.writeFileSync(path.join(cloneContext(docsWork).metaRoot, "specgraph.yaml"), graph);
+    }
+  }
+  const repositories = path.join(docsWork, "project-docs", ".meta", "repositories.yaml");
+  const repositoryInput = { hostUrl: hostRemote, docsUrl: docsRemote, ...(options.omitBranches ? {} : { hostBranch, docsBranch }) };
+  if (options.profile === "legacy-v019") writeLegacyRepositories(docsWork, repositoryInput);
+  else unwrap(await api(docsWork).project.setRepositories(repositoryInput));
+  fs.writeFileSync(path.join(docsWork, "project-docs", ".gitattributes"), ".meta/repositories.yaml -text\n");
+  const docs = path.join(docsWork, "project-docs");
+  git(docs, "checkout", "-B", docsBranch); git(docs, "add", "."); git(docs, "commit", "-m", "associate repositories");
+  git(docs, "tag", "docs-v1"); git(root, "clone", "--bare", docs, docsRemote);
+  git(docsRemote, "symbolic-ref", "HEAD", "refs/heads/" + docsBranch);
+  return { root, hostRemote, docsRemote, hostBranch, docsBranch, hostHead: git(hostWork, "rev-parse", "HEAD"),
+    docsHead: git(docs, "rev-parse", "HEAD"), repositories: fs.readFileSync(repositories, "utf8") };
+}
+
+const POPULATED_CLONE_VERSION = "v1.0";
+
+const POPULATED_CLONE_RUNS = ["module_clone_populated", "quality_clone_populated", "unit_clone_populated"];
+
+const CLONE_HTTP_BACKEND_SCRIPT = String.raw`
+const fs=await import('node:fs'),http=await import('node:http'),{spawnSync}=await import('node:child_process'),path=await import('node:path');
+const cfg=JSON.parse(process.argv[1]);
+const server=http.createServer((req,res)=>{
+ const parts=[];req.on('data',chunk=>parts.push(Buffer.from(chunk)));req.on('end',()=>{
+ const url=new URL(req.url,'http://fixture.invalid'),body=Buffer.concat(parts),authorization=req.headers.authorization??'';
+ const authenticated=authorization==='Basic '+Buffer.from(cfg.user+':'+cfg.password).toString('base64');
+ const record={method:req.method,path:url.pathname,authenticated};fs.appendFileSync(cfg.requests,JSON.stringify(record)+'\n');
+ if(!authenticated||req.method==='POST'&&!fs.existsSync(cfg.allow)){
+   res.writeHead(401,{'WWW-Authenticate':'Basic realm="actual-clone-fixture"','Content-Type':'text/plain'});res.end('authentication required');return;
+ }
+ const result=spawnSync('git',['http-backend'],{encoding:null,windowsHide:true,input:body,env:{...process.env,GIT_PROJECT_ROOT:cfg.root,GIT_HTTP_EXPORT_ALL:'1',PATH_INFO:decodeURIComponent(url.pathname),QUERY_STRING:url.search.slice(1),REQUEST_METHOD:req.method,CONTENT_TYPE:req.headers['content-type']??'',CONTENT_LENGTH:String(body.length),REMOTE_USER:cfg.user}});
+ if(result.error||result.status!==0){res.writeHead(500);res.end('fixture backend failure');return;}
+ const output=Buffer.from(result.stdout),boundary=output.indexOf('\r\n\r\n'),fallback=output.indexOf('\n\n'),index=boundary>=0?boundary:fallback,separator=boundary>=0?4:2;
+ if(index<0){res.writeHead(500);res.end('fixture missing headers');return;}
+ const headers={},lines=output.subarray(0,index).toString('utf8').split(/\r?\n/);let status=200;
+ for(const line of lines){const colon=line.indexOf(':');if(colon<0)continue;const key=line.slice(0,colon),value=line.slice(colon+1).trim();if(key.toLowerCase()==='status')status=Number(value.split(' ')[0]);else headers[key]=value;}
+ res.writeHead(status,headers);res.end(output.subarray(index+separator));
+ });
+});server.listen(0,'127.0.0.1',()=>fs.writeFileSync(cfg.ready,JSON.stringify({port:server.address().port})));
+const timer=setInterval(()=>{if(!fs.existsSync(cfg.ready)||fs.existsSync(cfg.stop)){clearInterval(timer);server.close(()=>process.exit(0));}},25);
+`;
+
+async function makePopulatedCloneFixture(): Promise<Fixture> {
+  const fixture = await makeFixture({ historicalGraph: true });
+  const work = path.join(fixture.root, "docs work"), docs = path.join(work, "project-docs"), core = api(work);
+  git(work, "init", "-b", fixture.hostBranch); fs.writeFileSync(path.join(work, ".gitignore"), "/project-docs/\n");
+  fs.writeFileSync(path.join(work, "README.md"), "real populated clone host\n"); git(work, "add", ".gitignore", "README.md"); git(work, "commit", "-m", "real populated host start");
+  const version = POPULATED_CLONE_VERSION, request = "生成可复用文件和真实单元/模块验收，使完整规格可由克隆接手。";
+  const prd = "[PRD]-clone_populated", fsd = "[FSD]-clone_populated", tdd = "[TDD]-clone_populated", tests = "[TDD]-clone_populated_tests";
+  const target = "src/clone-populated.mjs", testTarget = "tests/clone-populated.test.mjs", fence = "```";
+  const file = (id: string) => `${id.startsWith("[PRD]") ? "prd" : id.startsWith("[FSD]") ? "fsd" : "tdd"}/${id}.md`;
+  const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+  const chunk = (id: string, title: string, text: string, exported?: string) => `<!-- @id:${id} -->\n## ${title}\n${text}\n${exported === undefined ? "" : `### 对外接口\n${exported}\n`}`;
+  const node = (id: string, layer: NodeInput["layer"], parent: string | null, role: NodeInput["role"]): NodeInput => ({ id, file: file(id.split(":")[0]!), layer, containing_chunk: parent, role });
+  const coverage = (id: string, run: string): TestBinding => ({ test_chunk: `${id}:TEST`, kind: "unit", subjects: [id], test_tdd_roots: [tests], child_tests: [], unit_targets: [], runs: [{ id: run, test_tdd_root: tests, scenario_chunk: null }] });
+  const moduleCoverage = (units: string[]): TestBinding => ({ test_chunk: `${fsd}:TEST`, kind: "module", subjects: [`${fsd}:engine`], test_tdd_roots: [tests], child_tests: [], unit_targets: units,
+    runs: [{ id: "module_clone_populated", test_tdd_root: tests, scenario_chunk: `${tests}:TEST` }] });
+  async function apply(layer: "prd" | "fsd" | "tdd", id: string, parent: string | undefined, contents: Array<{ id: string; content: string }>, changes: GraphChanges) {
+    const intent = { id, ...(parent === undefined ? {} : { parent }) };
+    const context = unwrap(await (layer === "prd" ? core.prd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }) :
+      core[layer].create({ ...intent, evolution: { protocol: "spec-evolution/1", kind: "analyze" } })));
+    if (context.mode !== "discussion-context" || context.evolution === undefined) throw new Error("Real populated source did not yield full evolution context");
+    const decisions: Decision[] = [];
+    let after: string | null = null;
+    for (const item of contents) { decisions.push({ id: item.id, action: "add", reason: "新增实际需求/模块/制品", content: item.content, placement: { file: file(id), after_chunk: after } }); after = item.id; }
+    const evolution = { protocol: "spec-evolution/1" as const, kind: "apply" as const, decisions, graph: changes };
+    const result = unwrap(await (layer === "prd" ? core.prd.create({ id, contextToken: context.context_token, evolution: { ...evolution, userRequest: request } }) :
+      core[layer].create({ ...intent, contextToken: context.context_token, evolution })));
+    expect(result.mode).toBe("written");
+  }
+  unwrap(await core.version.create({ version }));
+  let changes = graph(); changes.nodes.set = [node(prd, "prd", null, "root"), node(`${prd}:generate`, "prd", prd, "responsibility")];
+  await apply("prd", prd, undefined, [{ id: prd, content: chunk(prd, "克隆产品规划", "保持一份需求、模块和逐文件交付。") },
+    { id: `${prd}:generate`, content: chunk(`${prd}:generate`, "完整实际交付", "**用户故事:** 作为开发者，我希望克隆完整可验证规格，以便继续同一工程。\n#### 验收标准\n1. WHEN 交付有效 THEN 系统 SHALL 保留规格、制品和真实验收。") }], changes); unwrap(await core.prd.confirm());
+  changes = graph(); changes.nodes.set = [node(fsd, "fsd", null, "root"), node(`${fsd}:engine`, "fsd", fsd, "responsibility"), node(`${fsd}:TEST`, "fsd", fsd, "test")];
+  changes.add = [{ src: prd, dst: fsd, rel: "derives" }, { src: `${prd}:generate`, dst: `${fsd}:engine`, rel: "derives" }];
+  await apply("fsd", fsd, prd, [{ id: fsd, content: chunk(fsd, "可克隆模块", "完整模块与独立验收。", "") },
+    { id: `${fsd}:engine`, content: chunk(`${fsd}:engine`, "字符串接口", "name必填字符串，无默认；成功返回精确问候。非字符串抛USAGE_ERROR，closed边界抛PHASE_NOT_OPEN。", "export function greet(name: string): string;") },
+    { id: `${fsd}:TEST`, content: chunk(`${fsd}:TEST`, "模块独立TEST", "独立组合场景按顺序断言有效输入、普通类型错误、阶段边界和再次提交有效输入的结果。", "") }], changes);
+  const review = unwrap(await core.fsd.confirm({ reviewContext: true }));
+  const examples = new Map<string, { input: string | number; result: unknown }>([
+    ["success", { input: "Ada", result: "Hello, Ada!" }],
+    ["invalid_input", { input: 42, result: { code: "USAGE_ERROR" } }],
+    ["state_boundary", { input: "closed", result: { code: "PHASE_NOT_OPEN" } }],
+    ["compatibility", { input: "中文", result: "Hello, 中文!" }],
+  ]);
+  unwrap(await core.fsd.confirm({ review: { protocol: "interface-review/1", mutationId: "clone-populated-review", requestFingerprint: review.request_fingerprint,
+    reviewer: { kind: "model", identity: "clone-populated-consumer" }, items: review.targets.map((target) => {
+      const source = review.sources.find((item) => item.chunk_id === target.target_chunk); if (source === undefined) throw new Error("Missing complete actual interface source");
+      const line = source.content.split("\n").findIndex((text) => text.includes("export function")) + 1; expect(line).toBeGreaterThan(0);
+      const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
+      return { targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint, checks: target.criteria.map((criterion) => ({ criterion, verdict: "supported" as const,
+        rationale: "规格声明了字符串输入、精确结果、输入错误以及阶段边界。", anchors: [anchor] })),
+        scenarios: target.required_scenario_kinds.map((kind, index) => {
+          const example = examples.get(kind);
+          if (example === undefined) throw new Error("The populated clone fixture has no declared example for " + kind);
+          return { id: `${kind}_${index}`, kind, api: "greet", inputJson: JSON.stringify(example.input),
+            expectedResultJson: JSON.stringify(example.result), continuation: "下一次调用按自己的输入产生结果。", basis: [anchor] };
+        }) };
+    }) } }));
+  changes = graph(); changes.nodes.set = [node(tests, "tdd", null, "root"), node(`${tests}:TEST`, "tdd", tests, "test")]; changes.add = [{ src: `${fsd}:TEST`, dst: tests, rel: "details" }];
+  changes.artifacts.set = [{ tdd_root: tests, target_file: testTarget }]; changes.tests.set = [moduleCoverage([]), coverage(tests, "quality_clone_populated")];
+  await apply("tdd", tests, `${fsd}:TEST`, [{ id: tests, content: chunk(tests, "实际测试文件", `${fence}yaml\ntarget_file: ${testTarget}\n${fence}\n使用Node test导入真实greet并逐项断言。`) },
+    { id: `${tests}:TEST`, content: chunk(`${tests}:TEST`, "测试制品质量", "1. 每个受管运行用Node test执行自身场景，禁only/skip/todo。\n2. 独立质量场景验证缺失值与Unicode值。\n3. 独立模块场景验证有效调用、普通错误、阶段错误与下一次有效调用。\n4. 任一断言失败必须非零退出。") }], changes);
+  changes = graph(); changes.nodes.set = [node(tdd, "tdd", null, "root"), node(`${tdd}:TEST`, "tdd", tdd, "test")]; changes.add = [{ src: `${fsd}:engine`, dst: tdd, rel: "details" }];
+  changes.artifacts.set = [{ tdd_root: tdd, target_file: target }]; changes.tests.set = [coverage(tdd, "unit_clone_populated"), moduleCoverage([`${tdd}:TEST`])];
+  await apply("tdd", tdd, `${fsd}:engine`, [{ id: tdd, content: chunk(tdd, "单文件完整实现", `${fence}yaml\ntarget_file: ${target}\n${fence}\n导出greet并严格实现已声明所有边界。`) },
+    { id: `${tdd}:TEST`, content: chunk(`${tdd}:TEST`, "文件单元TEST", "1. 实际调用greet(Ada)断言精确问候。\n2. greet(42)抛USAGE_ERROR。\n3. greet(closed)抛PHASE_NOT_OPEN。") }], changes);
+  await apply("tdd", tests, `${fsd}:TEST`, [], graph()); unwrap(await core.tdd.confirm());
+  for (const id of [tdd, tests]) {
+    const delivery = unwrap(await core.delivery.prepare({ version, tddRootId: id }));
+    const code = id === tdd ? `export function greet(name) {
+  if (typeof name !== "string") throw Object.assign(new Error("name"), { code: "USAGE_ERROR" });
+  if (name === "closed") throw Object.assign(new Error("closed"), { code: "PHASE_NOT_OPEN" });
+  return "Hello, " + name + "!";
+}
+` : `import test from "node:test";
+import assert from "node:assert/strict";
+import { greet } from "../src/clone-populated.mjs";
+
+const scenarios = {
+  unit_clone_populated() {
+    assert.equal(greet("Ada"), "Hello, Ada!");
+    assert.throws(() => greet(42), { code: "USAGE_ERROR" });
+    assert.throws(() => greet("closed"), { code: "PHASE_NOT_OPEN" });
+  },
+  quality_clone_populated() {
+    assert.throws(() => greet(), { code: "USAGE_ERROR" });
+    assert.equal(greet("中文"), "Hello, 中文!");
+  },
+  module_clone_populated() {
+    assert.equal(greet("First"), "Hello, First!");
+    assert.throws(() => greet(null), { code: "USAGE_ERROR" });
+    assert.throws(() => greet("closed"), { code: "PHASE_NOT_OPEN" });
+    assert.equal(greet("Next"), "Hello, Next!");
+  },
+};
+const runId = process.argv[2];
+assert.ok(Object.hasOwn(scenarios, runId), "Unknown populated clone TEST run: " + runId);
+test(runId, scenarios[runId]);
+`;
+    const targetFile = path.resolve(work, delivery.target_file); fs.mkdirSync(path.dirname(targetFile), { recursive: true }); fs.writeFileSync(targetFile, code);
+    expect(unwrap(await core.generation.registerReceipt({ generationToken: delivery.generation_token })).artifact_sha256).toBe(createHash("sha256").update(code).digest("hex"));
+  }
+  expect(unwrap(await core.generation.verifyReceipts({ version })).findings).toEqual([]);
+  const inspected = unwrap(await core.version.inspect({ version }));
+  if (inspected.acceptance === undefined) throw new Error("Actual populated source has no required acceptance plan");
+  const runs = inspected.acceptance.required_runs.map((run) => ({ id: run.id, testChunkId: run.test_chunk,
+    command: `"${process.execPath}" "${testTarget}" ${run.id}`, timeoutMs: 20_000, after: [] as string[] }));
+  expect(runs.map((run) => run.id).sort()).toEqual(POPULATED_CLONE_RUNS);
+  unwrap(await core.acceptance.set({ command: "node --test", plan: { protocol: "spec-evolution/1", version, runs } }));
+  const accepted = unwrap(await core.acceptance.run()); expect(accepted).toMatchObject({ ran: true, passed: true, layered: { complete: true } });
+  expect(unwrap(await core.version.confirm({ version })).passed).toBe(true); unwrap(await core.version.merge({ version }));
+  const baseline = cloneOwnerData(await readMutationSnapshot({ project: cloneContext(work), version: { kind: "baseline" } }), "actual populated baseline");
+  expect(baseline.semantic.profile).toBe("spec-evolution/1"); expect(baseline.semantic.chunks.length).toBeGreaterThan(0);
+  const hostHead = git(work, "rev-parse", "HEAD"), docsHead = git(docs, "rev-parse", "HEAD");
+  // Preserve shared raw remote values: the fresh advertised populated remotes
+  // replace only fixture-owned originals before the destination is cloned.
+  fs.renameSync(fixture.hostRemote, `${fixture.hostRemote}.empty-source`); fs.renameSync(fixture.docsRemote, `${fixture.docsRemote}.empty-source`);
+  git(fixture.root, "clone", "--bare", work, fixture.hostRemote); git(fixture.root, "clone", "--bare", docs, fixture.docsRemote);
+  return { ...fixture, hostHead, docsHead, repositories: fs.readFileSync(path.join(docs, ".meta/repositories.yaml"), "utf8") };
+}
+
+async function cloneHttpBackend(fixture: Fixture) {
+  const control = directory("http-control"), ready = path.join(control, "ready.json"), requests = path.join(control, "requests.jsonl");
+  const allow = path.join(control, "allow-post"), stop = path.join(control, "stop");
+  const username = "clone-test-user", password = "CLONE_PRIVATE_PASSWORD_SENTINEL";
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", CLONE_HTTP_BACKEND_SCRIPT,
+    JSON.stringify({ root: fixture.root, ready, requests, allow, stop, user: username, password })],
+    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } });
+  let stderr = ""; child.stderr.setEncoding("utf8"); child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+  const deadline = Date.now() + 10_000;
+  while (!fs.existsSync(ready) && child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  if (!fs.existsSync(ready)) { child.kill(); throw new Error("Actual HTTP fixture did not start: " + stderr); }
+  const port = (JSON.parse(fs.readFileSync(ready, "utf8")) as { port: number }).port;
+  const transportUrl = "http://127.0.0.1:" + port + "/" + encodeURIComponent(path.basename(fixture.hostRemote));
+  const url = "https://clone-auth.invalid/" + encodeURIComponent(path.basename(fixture.hostRemote));
+  git(os.homedir(), "config", "--file", process.env.GIT_CONFIG_GLOBAL!, "url." + transportUrl + ".insteadOf", url);
+  expect(validateRepositoryUrl(url)).toBe(url);
+  return { url, transportUrl, password, allow, requests, credential: { username, password, storage: "store" as const },
+    async close() {
+      fs.writeFileSync(stop, "stop exact fixture server\n");
+      const deadline = Date.now() + 5_000;
+      while (child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (child.exitCode === null) child.kill();
+    } };
+}
+
+describe("actual non-interactive authentication", () => {
+  it("prepares credentials without a helper, preserves docs on rejection and succeeds on a later explicit call", { timeout: 240_000 }, async () => {
+    const fixture = await makeFixture(), server = await cloneHttpBackend(fixture), cwd = directory("http-auth");
+    const input = { docsUrl: fixture.docsRemote, hostUrl: server.url }, requests: GitCredentialRequest[] = [];
+    try {
+      const failed = await withGitAuthentication({ onCredential: async (request) => { requests.push(request); return server.credential; } },
+        () => failedClone(cwd, input));
+      expect(failed).toMatchObject({ code: "GIT_AUTH_REJECTED", details: { effect: "partial" } });
+      expect(failed.message).toContain(server.url); expect(failed.message).toContain("代码仓拉取失败"); expect(failed.message).toContain(cwd);
+      expect(requests.length).toBeGreaterThan(0); expect(requests[0]?.canStore).toBe(false);
+      const docs = path.join(cwd, "project-docs"), docsHead = git(docs, "rev-parse", "HEAD");
+      expect(docsHead).toBe(fixture.docsHead);
+      const traffic = fs.readFileSync(server.requests, "utf8").trim().split("\n")
+        .map((line) => JSON.parse(line) as { method: string; authenticated: boolean });
+      expect(traffic.some((request) => request.method === "GET" && !request.authenticated)).toBe(true);
+      expect(traffic.some((request) => request.method === "GET" && request.authenticated)).toBe(true);
+      expect(traffic.some((request) => request.method === "POST")).toBe(true);
+      expect(failed.message).not.toContain(server.password); expect(JSON.stringify(failed)).not.toContain(server.password);
+      fs.writeFileSync(server.allow, "allow exact authenticated transport\n");
+      const result = await withGitAuthentication({ onCredential: async (request) => { requests.push(request); return server.credential; } },
+        () => cloneProject(cwd, input));
+      expect(result).toMatchObject({ resumed: true, host: { url: server.url, commit: fixture.hostHead }, docs: { commit: docsHead } });
+      expect(git(cwd, "config", "--local", "--get", "remote.origin.url")).toBe(server.url);
+      expect(git(cwd, "remote", "get-url", "origin")).toBe(server.transportUrl);
+      expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
+      expect(fs.readFileSync(path.join(cwd, ".git", "config"), "utf8")).not.toContain(server.password);
+      expect(JSON.stringify(requests)).not.toContain(server.password);
+    } finally { if (!timedOut) await server.close(); }
+  });
+});
+
+describe("populated full baseline", () => {
+  it("clones a merged populated profile and reads its saved TEST results without console logs", { timeout: 510_000 }, async () => {
+    const fixture = await makePopulatedCloneFixture(), cwd = directory("populated 中文 space"), input = { docsUrl: fixture.docsRemote };
+    const expected = git(fixture.docsRemote, "ls-tree", "-r", "HEAD").split(/\r?\n/u).filter(Boolean);
+    const result = await cloneProject(cwd, input), docs = path.join(cwd, "project-docs");
+    expect(result).toMatchObject({ resumed: false, host: { commit: fixture.hostHead, branch: fixture.hostBranch },
+      docs: { commit: fixture.docsHead, branch: fixture.docsBranch } });
+    const snapshot = cloneOwnerData(await readMutationSnapshot({ project: cloneContext(cwd), version: { kind: "baseline" } }), "cloned populated baseline");
+    expect(snapshot.semantic.profile).toBe("spec-evolution/1"); expect(snapshot.semantic.chunks.length).toBeGreaterThan(0);
+    expect(snapshot.semantic.graphSchema).toBeUndefined();
+    expect(snapshot.semantic.edges).toContainEqual({ src: "[PRD]-clone_populated:generate", dst: "[FSD]-clone_populated:engine", rel: "derives" });
+    expect(git(docs, "ls-tree", "-r", "HEAD").split(/\r?\n/u).filter(Boolean)).toEqual(expected);
+    expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
+    expect(git(cwd, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + fixture.hostBranch);
+    expect(git(docs, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + fixture.docsBranch);
+    const tag = "refs/tags/" + POPULATED_CLONE_VERSION;
+    expect(git(docs, "rev-parse", tag)).toBe(git(fixture.docsRemote, "rev-parse", tag));
+    expect(git(cwd, "status", "--porcelain", "--untracked-files=all")).toBe("");
+    expect(git(docs, "status", "--porcelain", "--untracked-files=all")).toBe("");
+    const wrapper = fs.readFileSync(result.wrapper), before = treeHash(cwd);
+    expect(wrapper.length).toBeGreaterThan(0); expect((await cloneProject(cwd, input)).resumed).toBe(true);
+    expect(treeHash(cwd)).toBe(before); expect(fs.readFileSync(result.wrapper)).toEqual(wrapper);
+
+    const historical = unwrap(await api(cwd).version.inspect({ version: POPULATED_CLONE_VERSION }));
+    expect(historical).toMatchObject({ phase: "merged", bindings: { docs_ref: POPULATED_CLONE_VERSION, code_result: fixture.hostHead },
+      acceptance: { version: POPULATED_CLONE_VERSION, complete: true, uncovered_runs: [] } });
+    expect(historical.acceptance?.evidence.map(({ run_id, status, exit_code }) => ({ run_id, status, exit_code }))
+      .sort((left, right) => left.run_id.localeCompare(right.run_id))).toEqual(
+      POPULATED_CLONE_RUNS.map((run_id) => ({ run_id, status: "passed", exit_code: 0 })));
+    expect(fs.existsSync(path.join(docs, ".meta", "acceptance", POPULATED_CLONE_VERSION, "logs"))).toBe(false);
+    expect(treeHash(cwd)).toBe(before);
+  });
+});
+});
+
+describe("module_project_publication_tests", () => {
+const HOST_PATH = "src/app.txt";
+
+const STAGED_PATH = "unrelated/staged.txt";
+
+const WORKTREE_PATH = "unrelated/worktree.txt";
+
+const temporaryRoots = new Set<string>();
+
+const environmentBefore = new Map<string, string | undefined>();
+
+const retainedPublicationFixtures = new Set<string>();
+
+let publicationTimedOut = false;
+
+function sha256(value: string | Uint8Array): Protocol.Sha256 {
+  return createHash("sha256")
+    .update(typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value))
+    .digest("hex");
+}
+
+function data<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) {
+    throw new Error(`${label}: ${result.code}: ${result.error}`);
+  }
+  return result.data;
+}
+
+function rememberEnvironment(key: string): void {
+  if (!environmentBefore.has(key)) environmentBefore.set(key, process.env[key]);
+}
+
+function setEnvironment(key: string, value: string): void {
+  rememberEnvironment(key);
+  process.env[key] = value;
+}
+
+function clearEnvironment(key: string): void {
+  rememberEnvironment(key);
+  delete process.env[key];
+}
+
+function temporaryRoot(prefix: string): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  temporaryRoots.add(directory);
+  return directory;
+}
+
+function isolateProcess(home: string): void {
+  fs.mkdirSync(home, { recursive: true });
+  const globalConfig = path.join(home, "publication-global.gitconfig");
+  fs.writeFileSync(globalConfig, "", "utf8");
+  setEnvironment("HOME", home);
+  setEnvironment("USERPROFILE", home);
+  setEnvironment("GIT_CONFIG_GLOBAL", globalConfig);
+  setEnvironment("GIT_CONFIG_NOSYSTEM", "1");
+  setEnvironment("XDG_CONFIG_HOME", path.join(home, "xdg"));
+  setEnvironment("GIT_CONFIG_COUNT", "0");
+  clearEnvironment("GIT_CONFIG_PARAMETERS");
+  setEnvironment("GIT_TERMINAL_PROMPT", "0");
+  setEnvironment("GIT_ASKPASS", "");
+  setEnvironment("SSH_ASKPASS", "");
+  for (const key of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+  ]) clearEnvironment(key);
+  expect(path.resolve(os.homedir())).toBe(path.resolve(home));
+}
+
+function gitBuffer(cwd: string, args: readonly string[], input?: string): Buffer {
+  return execFileSync("git", ["--literal-pathspecs", ...args], {
+    cwd,
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+    input,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+}
+
+function git(cwd: string, args: readonly string[], input?: string): string {
+  return gitBuffer(cwd, args, input).toString("utf8").replace(/\r?\n$/u, "");
+}
+
+function configureRepository(cwd: string): void {
+  git(cwd, ["config", "user.name", "publication tests"]);
+  git(cwd, ["config", "user.email", "publication@example.invalid"]);
+  git(cwd, ["config", "commit.gpgsign", "false"]);
+  git(cwd, ["config", "tag.gpgsign", "false"]);
+  git(cwd, ["config", "core.autocrlf", "false"]);
+  git(cwd, ["config", "core.hooksPath", path.join(cwd, ".git", "no-hooks")]);
+}
+
+function initializeRepository(cwd: string): void {
+  fs.mkdirSync(cwd, { recursive: true });
+  git(cwd, ["init", "--quiet", "--initial-branch=main"]);
+  configureRepository(cwd);
+}
+
+function writeFile(cwd: string, relative: string, value: string | Uint8Array): void {
+  const target = path.join(cwd, ...relative.split("/"));
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, value);
+}
+
+function commitAll(cwd: string, message: string): string {
+  git(cwd, ["add", "--all"]);
+  git(cwd, ["commit", "--quiet", "-m", message]);
+  return git(cwd, ["rev-parse", "HEAD"]);
+}
+
+beforeEach(() => {
+  if (publicationTimedOut) throw new Error("Prior publication test timed out; its original fixture and environment remain preserved");
+});
+
+afterEach((context) => {
+  const result = context.task.result;
+  const timedOut = result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (result?.state === "fail" || timedOut) {
+    if (timedOut) publicationTimedOut = true;
+    for (const directory of temporaryRoots) retainedPublicationFixtures.add(directory);
+    console.error(JSON.stringify({ publicationTest: context.task.name, timedOut,
+      errors: result?.errors?.map((error) => error.message) ?? [], retainedPublicationFixtures: [...retainedPublicationFixtures] }));
+  }
+  if (publicationTimedOut) return;
+  for (const [key, value] of environmentBefore) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  environmentBefore.clear();
+  for (const directory of [...temporaryRoots].sort((left, right) => right.length - left.length)) {
+    if (retainedPublicationFixtures.has(directory)) continue;
+    const resolved = path.resolve(directory);
+    const relative = path.relative(path.resolve(os.tmpdir()), resolved);
+    if (
+      !relative || relative.startsWith("..") ||
+      path.isAbsolute(relative) ||
+      path.dirname(resolved) !== path.resolve(os.tmpdir()) ||
+      !(path.basename(resolved).startsWith("ait-publication-") || path.basename(resolved).startsWith("ait-pub-h-"))
+    ) {
+      throw new Error(`refusing to remove non-publication fixture: ${resolved}`);
+    }
+    fs.rmSync(resolved, { recursive: true, force: true });
+    temporaryRoots.delete(directory);
+  }
+});
+
+interface NewPublicationFixture {
+  root: string;
+  home: string;
+  project: Protocol.ProjectContext;
+  hostRemote: string | null;
+  docsRemote: string;
+}
+
+async function withNewPublication<T>(
+  work: (fixture: NewPublicationFixture) => Promise<T>,
+  options: { host?: boolean; hostBranch?: string; docsBranch?: string } = {},
+): Promise<T> {
+  const root = temporaryRoot("ait-publication-new-project-");
+  const home = temporaryRoot("ait-pub-h-");
+  isolateProcess(home);
+  const initialized = publicData(await publicationClient(root).project.init({ name: "publication_fixture" }),
+    "initialize empty publication project");
+  expect(initialized).toMatchObject({ status: "fresh", project_model: "spec-evolution/1", specification_state: "empty" });
+  const docs = path.join(root, "project-docs");
+  const project = { cwd: root, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
+  configureRepository(docs);
+  const hostBranch = options.hostBranch ?? "main";
+  const docsBranch = options.docsBranch ?? "main";
+  if (git(docs, ["symbolic-ref", "--short", "HEAD"]) !== docsBranch) git(docs, ["branch", "-m", docsBranch]);
+  let hostRemote: string | null = null;
+  if (options.host !== false) {
+    initializeRepository(root);
+    if (hostBranch !== "main") git(root, ["branch", "-m", hostBranch]);
+    fs.appendFileSync(path.join(root, ".git", "info", "exclude"), "/project-docs/\n", "utf8");
+    writeFile(root, ".gitignore", "project-docs/\n");
+    writeFile(root, HOST_PATH, "actual host baseline\n");
+    commitAll(root, "host publication baseline");
+    hostRemote = temporaryRoot("ait-publication-new-host-remote-");
+    git(root, ["init", "--bare", "--initial-branch=" + hostBranch, hostRemote]);
+    git(root, ["remote", "add", "origin", hostRemote]);
+    git(root, ["push", "--set-upstream", "origin", hostBranch]);
+  }
+  const docsRemote = temporaryRoot("ait-publication-new-docs-remote-");
+  git(root, ["init", "--bare", "--initial-branch=" + docsBranch, docsRemote]);
+  git(docs, ["remote", "add", "origin", docsRemote]);
+  git(docs, ["push", "--set-upstream", "origin", docsBranch]);
+  return work({ root, home, project, hostRemote, docsRemote });
+}
+
+function preserveUserChanges(directory: string, label: string): () => void {
+  const staged = Buffer.from(label + " staged\n");
+  const worktree = Buffer.from(label + " worktree\n");
+  const untracked = Buffer.from([0x75, 0x73, 0x65, 0x72, 0x00, 0xff]);
+  writeFile(directory, STAGED_PATH, staged);
+  git(directory, ["add", "--", STAGED_PATH]);
+  writeFile(directory, STAGED_PATH, label + " staged worktree\n");
+  writeFile(directory, WORKTREE_PATH, worktree);
+  writeFile(directory, "unrelated/untracked.bin", untracked);
+  const stagedBlob = gitBuffer(directory, ["show", `:${STAGED_PATH}`]);
+  return () => {
+    expect(gitBuffer(directory, ["show", `:${STAGED_PATH}`])).toEqual(stagedBlob);
+    expect(fs.readFileSync(path.join(directory, STAGED_PATH))).toEqual(Buffer.from(label + " staged worktree\n"));
+    expect(fs.readFileSync(path.join(directory, WORKTREE_PATH))).toEqual(worktree);
+    expect(fs.readFileSync(path.join(directory, "unrelated/untracked.bin"))).toEqual(untracked);
+    expect(git(directory, ["diff", "--cached", "--name-only"])).toBe(STAGED_PATH);
+  };
+}
+
+function installPublicationHook(remote: string, events: string, label: "host" | "docs", rejectedRef?: string): string {
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const hooks = path.join(remote, "hooks");
+  const hook = path.join(hooks, "update");
+  fs.mkdirSync(hooks, { recursive: true });
+  fs.writeFileSync(hook, "#!/bin/sh\nprintf '%s:%s\\n' " + quote(label) + ' "$1" >> ' +
+    quote(events.replaceAll("\\", "/")) + "\n" + (rejectedRef === undefined ? "" :
+      'if [ "$1" = ' + quote(rejectedRef) + " ]; then echo 'owned-publication-tag-rejected' >&2; exit 1; fi\n") + "exit 0\n");
+  fs.chmodSync(hook, 0o755);
+  git(remote, ["config", "core.hooksPath", hooks]);
+  return hook;
+}
+
+function initializedModuleInterface(): string {
+  const rejected = (name: string, message: string, code: string) => JSON.stringify({ settled: "rejected", error: { name, message, code } });
+  return [
+    "#### identity(name)",
+    "| 项目 | 本接口契约 |", "| --- | --- |",
+    '| 入口与环境 | Node.js >=22 同步 ES module 命名导出 identity，制品 src/native-init.mjs。测试通过 import { identity } from "../src/native-init.mjs" 调用。无第三方依赖、初始化或释放；真实生成和回执完成后才能消费文件。 |',
+    '| 签名与类型 | export function identity(name: string): string; 唯一必填 JavaScript string 参数，成功同步返回 string；不是 Promise/信封。失败抛 Error 或 TypeError，其 name/message/code 都是 string。没有隐藏依赖类型。 |',
+    '| 输入 | name 必填且无默认；undefined、null、number、boolean、array、object 均因 typeof name !== "string" 拒绝。空串合法，其他字符原样保留，不 trim、不解析URL/路径/凭据。精确字符串 "closed" 和 "unavailable" 是下述输入哨兵。 |',
+    '| 结果 | identity("Ada") 精确返回 "Hello, Ada!"；一般成功等于 "Hello, " + name + "!"，空串返回 "Hello, !"。结果仅证明本次纯函数求值，不证明AIT生成、回执或整体验收完成。 |',
+    '| 非法输入 | 非string先抛 TypeError，message="string required"、code="USAGE_ERROR"，例如identity(42)；非法类型优先于两个字符串哨兵。 |',
+    '| 状态边界 | name==="closed" 时抛 Error，message="closed"、code="PHASE_NOT_OPEN"。仅是夹具输入，不读取或改变AIT阶段。 |',
+    '| 失败结果 | name==="unavailable" 时抛 Error，message="source unavailable"、code="SOURCE_MISSING"。调用方捕获后停止本次求值，不自动重试或换身份；相同输入仍抛同码，失败时返回精确异常。 |',
+    '| 状态顺序 | 先完成真实文件交付及回执，再import和调用；每次调用独立。成功后可作后续独立调用；抛错不会返回成功值，不推进AIT阶段。规格确认与验收仍由AIT实际owners完成。 |',
+    '| 副作用 | 不写文件、Git、图、配置或入参，不启动进程，不访问网络/凭据，不改变共享状态；成功和所有抛错分支均无外部效果，因此无补偿需求。 |',
+    '| 重复与并发 | 同参数同版本结果或错误相同；多个纯函数调用互不影响。没有callback、progress、cancel、timeout或重入写入。AIT同项目写调用仍由宿主串行await，不因纯函数可并发扩大权限。 |',
+    '| 版本与载体 | 本夹具版本v1.0固定上述结果。Node内存同步函数，无CLI/文件返回/自动兼容回退；制品缺失先停止，不能借旧文件伪造完成。 |',
+    '| 完整走查 | 先import真实模块；try identity("Ada")并比较精确字符串，再分别try 42、"closed"、"unavailable"并在catch检查error.name/message/code；失败停止本次调用，后续合法输入是独立求值。下方input JSON与expected JSON是可直接消费的具体场景。 |',
+    "| 场景 | input JSON | expected JSON | 后续 |", "| --- | --- | --- | --- |",
+    '| success | "Ada" | "Hello, Ada!" | 比较精确结果后继续独立调用。 |',
+    "| invalid_input | 42 | " + rejected("TypeError", "string required", "USAGE_ERROR") + " | 捕获并停止本次求值。 |",
+    '| state_boundary | "closed" | ' + rejected("Error", "closed", "PHASE_NOT_OPEN") + " | 停止本次求值，不改变AIT阶段。 |",
+    '| failure_recovery | "unavailable" | ' + rejected("Error", "source unavailable", "SOURCE_MISSING") + " | 捕获错误并停止本次调用。 |",
+    '| compatibility | "Ada" | "Hello, Ada!" | 核对此版本，不改用另一版本。 |',
+  ].join("\n") + "\n";
+}
+
+function initializedModuleReview(context: InterfaceReviewContext, mutationId: string): InterfaceReviewSubmission {
+  const criteria: Record<string, { rows: string[]; required: string[] }> = {
+    "D19.01": { rows: ["入口与环境"], required: ["Node.js >=22", "import { identity }", "无第三方依赖"] },
+    "D19.02": { rows: ["输入"], required: ["必填且无默认", "undefined", "空串合法"] },
+    "D19.03": { rows: ["签名与类型"], required: ["export function identity(name: string): string;", "Error 或 TypeError", "隐藏依赖类型"] },
+    "D19.04": { rows: ["结果"], required: ["Hello, Ada!", "Hello, !", "不证明AIT"] },
+    "D19.05": { rows: ["非法输入", "状态边界", "失败结果"], required: ["USAGE_ERROR", "PHASE_NOT_OPEN", "SOURCE_MISSING"] },
+    "D19.06": { rows: ["状态顺序"], required: ["抛错不会返回成功值", "不推进AIT阶段", "实际owners"] },
+    "D19.07": { rows: ["副作用"], required: ["不写文件", "不启动进程", "无外部效果"] },
+    "D19.08": { rows: ["失败结果"], required: ["不自动重试或换身份", "失败时返回精确异常"] },
+    "D19.09": { rows: ["完整走查"], required: ["先import真实模块", '"Ada"', '"closed"', '"unavailable"', "error.name/message/code"] },
+    "D19.10": { rows: ["重复与并发"], required: ["互不影响", "宿主串行await", "callback"] },
+    "D19.11": { rows: ["版本与载体"], required: ["v1.0", "Node内存同步函数", "无CLI/文件返回/自动兼容回退"] },
+    "D19.12": { rows: ["完整走查", "success", "invalid_input", "state_boundary", "failure_recovery", "compatibility"], required: ["input JSON", "expected JSON"] },
+  };
+  return { protocol: "interface-review/1", mutationId, requestFingerprint: context.request_fingerprint,
+    reviewer: { kind: "model", identity: "independent-init-module-consumer" }, items: context.targets.map((target) => {
+      const source = context.sources.filter((item) => item.chunk_id === target.target_chunk && item.content.includes("export function identity"))
+        .sort((left, right) => left.content.length - right.content.length)[0];
+      if (source === undefined) throw new Error("Actual interface source missing for " + target.target_chunk);
+      expect(createHash("sha256").update(source.content).digest("hex")).toBe(source.hash);
+      const lines = source.content.split(/\r?\n/u), anchor = (label: string) => {
+        const line = lines.findIndex((value) => value.startsWith("| " + label + " |"));
+        if (line < 0) throw new Error("Actual interface row missing: " + label);
+        return { sourceId: source.source_id, startLine: line + 1, endLine: line + 1 };
+      };
+      return { targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+        checks: target.criteria.map((criterion) => {
+          const rule = criteria[criterion]; if (rule === undefined) throw new Error("Unknown required interface criterion: " + criterion);
+          const anchors = rule.rows.map(anchor), actual = anchors.map((item) => lines[item.startLine - 1]!).join("\n");
+          for (const required of rule.required) expect(actual).toContain(required);
+          return { criterion, verdict: "supported", rationale: "逐行核对identity接口的" + rule.rows.join("、") + "具体参数、结果和适用失败；以下锚点为本次实际来源。", anchors };
+        }), scenarios: target.required_scenario_kinds.map((kind, index) => {
+          const input = kind === "invalid_input" ? 42 : kind === "state_boundary" ? "closed" : kind === "failure_recovery" ? "unavailable" : "Ada";
+          const expected = kind === "success" || kind === "compatibility" ? "Hello, Ada!" : { settled: "rejected", error: {
+            name: kind === "invalid_input" ? "TypeError" : "Error", message: kind === "invalid_input" ? "string required" : kind === "state_boundary" ? "closed" : "source unavailable",
+            code: kind === "invalid_input" ? "USAGE_ERROR" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "SOURCE_MISSING" } };
+          return { id: "init_" + kind + "_" + index, kind, api: "identity", inputJson: JSON.stringify(input), expectedResultJson: JSON.stringify(expected),
+            continuation: kind === "success" || kind === "compatibility" ? "比较本版本精确结果后允许下一次独立调用。" : "捕获完整错误并停止本次求值，不改变AIT状态或自动重试。", basis: [anchor(kind)] };
+        }) };
+    }) };
+}
+
+async function buildManagedPublication(fixture: NewPublicationFixture) {
+  const cwd = fixture.root, project = fixture.project;
+  const client = publicationClient(cwd);
+  publicData(await client.project.setRepositories({
+    hostUrl: fixture.hostRemote!, docsUrl: fixture.docsRemote, hostBranch: "main", docsBranch: "main",
+  }), "actual shared publication association");
+  const docsDirectory = path.dirname(project.docsRoot);
+  git(docsDirectory, ["add", "--", ".meta/repositories.yaml"]);
+  git(docsDirectory, ["commit", "--quiet", "-m", "actual publication association before managed version"]);
+  git(cwd, ["rm", "--", HOST_PATH]);
+  git(cwd, ["commit", "--quiet", "-m", "remove fixture infrastructure source before managed version"]);
+  const initialized = data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "actual empty publication source");
+  expect(initialized.semantic.graphSchema).toBe("ait-specgraph/2");
+  expect(initialized.semantic.chunks).toEqual([]);
+  const version = "v1.0", request = "从合法空项目完整讨论产品，递归拆分可复用模块，并逐文件设计实现与各级TEST；初始化不能伪造规格。";
+  const prd = "[PRD]-native_init", root = "[FSD]-native_init", leaf = "[FSD]-native_init-engine";
+  const rootTests = root + ":TEST", leafTests = leaf + ":TEST";
+  const implementation = "[TDD]-native_init_identity", unitTest = implementation + ":TEST";
+  const files: Record<string, string> = { [prd]: "prd/" + prd + ".md", [root]: "fsd/" + root + ".md",
+    [leaf]: "fsd/" + leaf + ".md", [implementation]: "tdd/" + implementation + ".md" };
+  const targets: Record<string, string> = { [rootTests]: "tests/native-init-root.test.mjs", [leafTests]: "tests/native-init-leaf.test.mjs",
+    [implementation]: "src/native-init.mjs", [unitTest]: "tests/native-init-identity.test.mjs" };
+  const owners = [
+    { id: implementation, file: files[implementation]!, kind: "tdd-root" },
+    { id: unitTest, file: files[implementation]!, kind: "tdd-test" },
+    { id: leafTests, file: files[leaf]!, kind: "fsd-test" },
+    { id: rootTests, file: files[root]!, kind: "fsd-test" },
+  ] as const;
+  const declaration = (owner: string) => "~~~yaml\ntarget_file: " + targets[owner] + "\n~~~\n";
+  const moduleCoverage = (module: string, children: string[], units: string[]): TestBinding => {
+    const isRoot = module === root;
+    const test = module + ":TEST";
+    const level = isRoot ? "root" : "leaf";
+    return { test_chunk: test, kind: "module", subjects: [module + (isRoot ? ":engine" : ":identity")],
+      test_tdd_roots: [], child_tests: children, unit_targets: units,
+      runs: [{ id: "quality_native_init_" + level, scenario_chunk: null },
+        { id: "module_native_init_" + level, scenario_chunk: test }] };
+  };
+  const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
+    artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] },
+    interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+  const chunk = (id: string, title: string, body: string, fsd = false) => "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n" + (fsd ? "### 对外接口\n" : "");
+  const node = (id: string, file: string, layer: Protocol.Layer, parent: string | null, role: NodeInput["role"]): NodeInput => ({ id, file, layer, containing_chunk: parent, role });
+  const current = async () => data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "actual initialized module snapshot");
+  async function apply(layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"],
+    contents: Array<{ id: string; content: string }>, delta: GraphChanges) {
+    const id = scope.kind === "decompose" ? scope.childRoot : Object.keys(files).find((key) => files[key] === scope.file)!;
+    const invoke = (step: { kind: "analyze" } | { kind: "apply"; contextToken: string; decisions: Decision[]; graph: GraphChanges }) => {
+      const protocol = "spec-evolution/1" as const;
+      const input = { id, file: scope.file };
+      if (scope.kind === "prd") {
+        return step.kind === "analyze"
+          ? client.prd.create({ ...input, evolution: { protocol, kind: "analyze", userRequest: request } })
+          : client.prd.create({ ...input, contextToken: step.contextToken, evolution: {
+            protocol, kind: "apply", userRequest: request, decisions: step.decisions, graph: step.graph,
+          } });
+      }
+      const value = step.kind === "analyze"
+        ? { evolution: { protocol, kind: "analyze" as const } }
+        : { contextToken: step.contextToken, evolution: { protocol, kind: "apply" as const, decisions: step.decisions, graph: step.graph } };
+      if (scope.kind === "decompose") return client.fsd.decompose({ parentSplit: scope.parent, childRootId: id, file: scope.file, ...value });
+      const documentInput = { ...input, ...(scope.parent === undefined ? {} : { parent: scope.parent }), ...value };
+      return scope.kind === "fsd" ? client.fsd.create(documentInput) : client.tdd.create(documentInput);
+    };
+    const before = await current();
+    const discussion = publicData<DocumentResult | DecomposeResult>(await invoke({ kind: "analyze" }), "public " + layer + " discussion");
+    if (discussion.mode !== "discussion-context" || discussion.evolution === undefined) throw new Error("Complete public discussion missing");
+    expect(discussion.context_token).toEqual(expect.any(String));
+    expect(discussion.context_token).not.toBe("");
+    expect(discussion.version).toBe(version);
+    expect(discussion.evolution.scope).toEqual({ root_id: id, file: scope.file, layer });
+    expect(discussion.evolution.original_request).toBe(request);
+    const document = before.semantic.documents.find((entry) => entry.file === scope.file);
+    const documentIds = document?.chunks.map((entry) => entry.id) ?? [];
+    expect([...documentIds].sort()).toEqual(before.semantic.chunks.filter((entry) => entry.file === scope.file)
+      .map((entry) => entry.id).sort());
+    if (document === undefined) expect(discussion.evolution.required_decisions).toEqual([]);
+    for (const required of discussion.evolution.required_decisions) {
+      expect(document?.chunks.find((entry) => entry.id === required.id)?.sha256).toBe(required.before_hash);
+    }
+    if (scope.kind === "tdd" && document === undefined) {
+      const ids = new Set(discussion.evolution.sources.filter((source) => source.view === "current" && source.state === "active")
+        .flatMap((source) => [source.id, ...source.covered_chunks.map((entry) => entry.id)]));
+      expect([...ids]).toEqual(expect.arrayContaining([leaf + ":identity", leafTests]));
+    }
+    const decisions: Decision[] = [];
+    let after = document?.chunks.at(-1)?.id ?? null;
+    for (const value of contents) {
+      decisions.push({ id: value.id, action: "add", content: value.content, reason: "建立实际缺少的需求、模块或制品设计",
+        placement: { file: scope.file, after_chunk: after } });
+      after = value.id;
+    }
+    const result = publicData<DocumentResult | DecomposeResult>(await invoke({ kind: "apply", contextToken: discussion.context_token,
+      decisions, graph: delta }), "public " + layer + " apply");
+    if (result.mode !== "written" || result.evolution === undefined) throw new Error("Complete public apply result missing");
+    expect(result).toMatchObject(scope.kind === "decompose"
+      ? { file: scope.file, src: scope.parent, dst: id, rel: "decomposes" }
+      : { file: scope.file, layer, id });
+    expect(result.evolution.revision).toMatch(/^[0-9a-f]{64}$/u);
+    expect(result.evolution.decisions.map(({ id, action }) => [id, action]).sort())
+      .toEqual(decisions.map(({ id, action }) => [id, action]).sort());
+  }
+  async function reviewPending(layer: "fsd" | "tdd") {
+    expect(data(await readPendingLayerImpacts({ project, version }), "pending before " + layer + " confirmation")).toEqual([]);
+    expect((await current()).semantic.continuation?.origins ?? []).toEqual([]);
+  }
+  expect(publicData(await client.version.create({ version }), "public version open")).toMatchObject({ version, based_on: null });
+  let delta = graph(); delta.nodes.set = [node(prd, files[prd]!, "prd", null, "root"), node(prd + ":start", files[prd]!, "prd", prd, "responsibility")];
+  await apply("prd", { kind: "prd", file: files[prd]! }, [
+    { id: prd, content: chunk(prd, "初始化后的完整产品规划", "保持唯一PRD并从真实空现状逐层形成模块、文件和测试。") },
+    { id: prd + ":start", content: chunk(prd + ":start", "可验证的模块起点", "**用户故事:** 作为开发者，我希望空项目能持续形成完整模块和文件设计，以便后续生成不丢失需求身份。\n#### 验收标准\n1. WHEN 初始化并完成逐层讨论 THEN 系统 SHALL 保留唯一文件属主、PRD追溯链及独立TEST。") },
+  ], delta);
+  publicData(await client.prd.confirm(), "public PRD confirmation");
+  delta = graph(); delta.nodes.set = [node(root, files[root]!, "fsd", null, "root"), node(root + ":engine", files[root]!, "fsd", root, "responsibility"), node(root + ":TEST", files[root]!, "fsd", root, "test")];
+  delta.add = [{ src: prd, dst: root, rel: "derives" }];
+  delta.artifacts.set = [{ owner_chunk: rootTests, target_file: targets[rootTests]! }];
+  delta.tests.set = [moduleCoverage(root, [], [])];
+  await apply("fsd", { kind: "fsd", file: files[root]!, parent: prd }, [
+    { id: root, content: chunk(root, "产品根模块", "根模块提供稳定边界并递归分解复用子模块，模块验收独立于子模块。", true) },
+    { id: root + ":engine", content: chunk(root + ":engine", "可复用函数边界", "本职责只分解子模块，完整接口由以下契约约束。", true) + initializedModuleInterface() },
+    { id: rootTests, content: chunk(rootTests, "根模块完整验收", declaration(rootTests) + "1. WHEN 后续执行根模块验收 THEN 断言公开函数的成功与三个错误边界。\n2. WHEN 子模块通过 THEN 仍须独立执行本模块的真实root运行，不能复制子结果。", true) },
+  ], delta);
+  delta = graph(); delta.nodes.set = [node(leaf, files[leaf]!, "fsd", null, "root"), node(leaf + ":identity", files[leaf]!, "fsd", leaf, "responsibility"), node(leaf + ":TEST", files[leaf]!, "fsd", leaf, "test")];
+  delta.add = [{ src: root + ":engine", dst: leaf, rel: "decomposes" }];
+  delta.artifacts.set = [{ owner_chunk: leafTests, target_file: targets[leafTests]! }];
+  delta.tests.set = [moduleCoverage(leaf, [], []), moduleCoverage(root, [leafTests], [])];
+  await apply("fsd", { kind: "decompose", file: files[leaf]!, parent: root + ":engine", childRoot: leaf }, [
+    { id: leaf, content: chunk(leaf, "纯函数子模块", "最下级模块拥有唯一实现与本模块独立TEST。", true) },
+    { id: leaf + ":identity", content: chunk(leaf + ":identity", "唯一文件纯函数", "本叶职责只detail到一个文件TDD，输入与错误可直接消费。", true) + initializedModuleInterface() },
+    { id: leafTests, content: chunk(leafTests, "叶模块完整验收", declaration(leafTests) + "1. WHEN 后续执行leaf模块运行 THEN 在真实实现上分别断言成功、非法输入、状态错误和缺失来源。\n2. WHEN 单元测试通过 THEN 仍须独立运行模块验收。", true) },
+  ], delta); await reviewPending("fsd");
+  const context = publicData(await client.fsd.confirm({ reviewContext: true }), "public complete interface review sources");
+  expect(context.targets.map((target) => target.target_chunk).sort()).toEqual([root + ":engine", leaf + ":identity"].sort());
+  const review = initializedModuleReview(context, "native-init-first-interface-review");
+  expect(review.items).toHaveLength(2);
+  expect(review.items.every((item) => item.checks.length === 12 && item.scenarios.length === 5)).toBe(true);
+  publicData(await client.fsd.confirm({ review }), "public recursive FSD confirmation");
+  const file = files[implementation]!;
+  const parent = leaf + ":identity";
+  delta = graph();
+  delta.nodes.set = [node(implementation, file, "tdd", null, "root"), node(unitTest, file, "tdd", implementation, "test")];
+  delta.add = [{ src: parent, dst: implementation, rel: "details" }];
+  delta.artifacts.set = [implementation, unitTest].map((id) => ({ owner_chunk: id, target_file: targets[id]! }));
+  delta.tests.set = [
+    { test_chunk: unitTest, kind: "unit", subjects: [implementation], test_tdd_roots: [], child_tests: [], unit_targets: [],
+      runs: [{ id: "unit_native_init_identity", scenario_chunk: null }] },
+    moduleCoverage(leaf, [], [unitTest]),
+  ];
+  await apply("tdd", { kind: "tdd", file, parent }, [
+    { id: implementation, content: chunk(implementation, "唯一文件完整设计", declaration(implementation) +
+      "仅生成identity，严格实现上层完整参数、返回和三个失败边界。") },
+    { id: unitTest, content: chunk(unitTest, "本文件单元约束", declaration(unitTest) +
+      "1. WHEN 后续执行本文件单测 THEN 真实断言成功输出及USAGE_ERROR/PHASE_NOT_OPEN/SOURCE_MISSING。\n" +
+      "2. WHEN 缺少导出或没有抛错 THEN 测试必须非零失败。\n3. WHEN 实现/来源变化 THEN 原结果不能代替新的实际运行。") },
+  ], delta);
+
+  const designed = (await current()).semantic;
+  expect(designed.edges).toHaveLength(3);
+  expect(designed.edges).toEqual(expect.arrayContaining([
+    { src: prd, dst: root, rel: "derives" }, { src: root + ":engine", dst: leaf, rel: "decomposes" },
+    { src: parent, dst: implementation, rel: "details" },
+  ]));
+  expect(designed.artifacts).toHaveLength(owners.length);
+  expect(designed.artifacts).toEqual(expect.arrayContaining(owners.map(({ id }) => ({ owner: id, target: targets[id] }))));
+  expect(designed.testCoverage).toHaveLength(3);
+  expect(designed.testCoverage).toEqual(expect.arrayContaining([
+    { test: rootTests, kind: "module", subjects: [root + ":engine"], testTdds: [], childTests: [leafTests], unitTargets: [],
+      requiredRuns: expect.arrayContaining([{ id: "module_native_init_root", scenario: rootTests }, { id: "quality_native_init_root", scenario: null }]) },
+    { test: leafTests, kind: "module", subjects: [parent], testTdds: [], childTests: [], unitTargets: [unitTest],
+      requiredRuns: expect.arrayContaining([{ id: "module_native_init_leaf", scenario: leafTests }, { id: "quality_native_init_leaf", scenario: null }]) },
+    { test: unitTest, kind: "unit", subjects: [implementation], testTdds: [], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: "unit_native_init_identity", scenario: null }] },
+  ]));
+
+  // Reconfirm the leaf TEST after its unit coverage gains the actual TDD owner.
+  publicData(await client.fsd.revert(), "reopen FSD for the actual unit TEST coverage");
+  await apply("fsd", { kind: "fsd", file: files[root]!, parent: prd }, [], graph());
+  await apply("fsd", { kind: "decompose", file: files[leaf]!, parent: root + ":engine", childRoot: leaf }, [], graph());
+  const updatedReview = publicData(await client.fsd.confirm({ reviewContext: true }), "updated FSD interface sources");
+  const refreshedReview = initializedModuleReview(updatedReview, "native-init-confirmed-coverage-review");
+  publicData(await client.fsd.confirm({ review: refreshedReview }), "confirm FSD with its actual unit coverage");
+  await apply("tdd", { kind: "tdd", file, parent }, [], graph());
+  await reviewPending("tdd");
+  publicData(await client.tdd.confirm(), "public complete file-TDD confirmation");
+  return { version, prd, rootTests, leafTests, unitTest, owners, targets, client };
+}
+
+function publicData<T extends object>(result: ApiResult<T>, label: string): T {
+  expect(result.ok, label + ": " + JSON.stringify(result)).toBe(true);
+  if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
+  return result.data;
+}
+
+function publicationClient(cwd: string, options?: CoreApiOptions): CoreApi {
+  const previous = process.cwd(); process.chdir(cwd);
+  try { return createCoreApi(options); } finally { process.chdir(previous); }
+}
+
+function managedPublicationArtifact(target: string, managed: Pick<Awaited<ReturnType<typeof buildManagedPublication>>, "targets" | "rootTests" | "unitTest">): string {
+  if (target === "src/native-init.mjs") return 'export function identity(name){if(typeof name!=="string")throw Object.assign(new TypeError("string required"),{code:"USAGE_ERROR"});if(name==="closed")throw Object.assign(Error("closed"),{code:"PHASE_NOT_OPEN"});if(name==="unavailable")throw Object.assign(Error("source unavailable"),{code:"SOURCE_MISSING"});return "Hello, "+name+"!";}\n';
+  const unit = target === managed.targets[managed.unitTest];
+  const level = target === managed.targets[managed.rootTests] ? "root" : "leaf";
+  const quality = "quality_native_init_" + level, module = "module_native_init_" + level;
+  const lines = [
+    'import test from "node:test";import assert from "node:assert/strict";import fs from "node:fs";import * as api from "../src/native-init.mjs";',
+    'function exportsAre(value){assert.deepEqual(Object.keys(value).sort(),["identity"]);}',
+    'function codeIs(call,code){assert.throws(call,{code});}',
+    'function contract(){exportsAre(api);assert.equal(api.identity("Ada"),"Hello, Ada!");assert.equal(api.identity(""),"Hello, !");assert.equal(typeof api.identity("Ada"),"string");codeIs(()=>api.identity(42),"USAGE_ERROR");codeIs(()=>api.identity("closed"),"PHASE_NOT_OPEN");codeIs(()=>api.identity("unavailable"),"SOURCE_MISSING");}',
+    'test(' + JSON.stringify(quality) + ',()=>{exportsAre({identity(){}});assert.throws(()=>exportsAre({}),{code:"ERR_ASSERTION"});assert.throws(()=>exportsAre({identity(){},extra(){}}),{code:"ERR_ASSERTION"});codeIs(()=>{throw Object.assign(Error("known"),{code:"USAGE_ERROR"})},"USAGE_ERROR");assert.throws(()=>codeIs(()=>{},"USAGE_ERROR"),{code:"ERR_ASSERTION"});assert.throws(()=>codeIs(()=>{throw Object.assign(Error("wrong"),{code:"OTHER"})},"USAGE_ERROR"),{code:"ERR_ASSERTION"});});',
+    'test(' + JSON.stringify(module) + ',()=>{const file=new URL("../src/native-init.mjs",import.meta.url),before=fs.readFileSync(file);contract();assert.deepEqual(fs.readFileSync(file),before);});',
+  ];
+  if (unit) return [...lines.slice(0, 4), 'test("unit_native_init_identity",()=>contract());'].join("\n") + "\n";
+  return lines.join("\n") + "\n";
+}
+
+function publicationHistoryCopy(source: { root: string; project: Protocol.ProjectContext }, label: string) {
+  const root = temporaryRoot("ait-publication-bound-" + label + "-"), docs = path.join(root, "project-docs");
+  git(root, ["clone", "--no-hardlinks", "--", source.root, "."]);
+  git(root, ["clone", "--no-hardlinks", "--", path.dirname(source.project.docsRoot), docs]);
+  configureRepository(root); configureRepository(docs);
+  return { root, docs, project: { cwd: root, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") } };
+}
+
+describe("publication outcomes", () => {
+  it("observes the actual divergent host remote, leaves docs not-run, then publishes both without force after a real merge", { timeout: 240_000 }, async () => {
+    await withNewPublication(async (fixture) => {
+      const docs = path.dirname(fixture.project.docsRoot), docsBefore = git(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
+      writeFile(fixture.root, HOST_PATH, "local changed host bytes\n"); const localHost = commitAll(fixture.root, "local host change");
+      writeFile(docs, "release-note.txt", "new real document bytes\n"); const localDocs = commitAll(docs, "local docs change");
+      const plan = data(await planPublication({ project: fixture.project, refs: data(await readPublicationRefs({ project: fixture.project }), "actual original owner refs") }), "fixed local publication plan");
+      const other = temporaryRoot("ait-publication-competing-host-"); git(other, ["clone", fixture.hostRemote!, "."]); configureRepository(other);
+      writeFile(other, "independent.txt", "actual competing commit\n"); const competing = commitAll(other, "remote competing host commit"); git(other, ["push", "origin", "main"]);
+      expect(competing).not.toBe(localHost);
+      const failed = data(await publishProject({ plan, expectedFingerprint: plan.fingerprint }), "actual remote host rejection");
+      expect(failed.complete).toBe(false); expect(failed.codePrerequisite.state).toBe("failed");
+      expect(failed.repositories[0]).toMatchObject({ name: "host", status: "failed", refs: [{ expectedCommit: localHost, observedCommit: null }] });
+      expect(failed.repositories[0]?.refs[0]).toMatchObject({ status: "failed", code: "GIT_FAILED", error: expect.any(String) });
+      expect(failed.repositories[0]!.refs[0]!.error).toMatch(/reject|fetch first|non.fast.forward/i);
+      expect(failed.repositories[1]?.refs.every((ref) => ref.status === "not-run")).toBe(true);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBefore); expect(git(fixture.hostRemote!, ["rev-parse", "refs/heads/main"])).toBe(competing);
+      git(fixture.root, ["fetch", "origin"]); git(fixture.root, ["merge", "--no-edit", "origin/main"]);
+      const next = data(await planPublication({ project: fixture.project, refs: data(await readPublicationRefs({ project: fixture.project }), "same actual docs refs after legal host merge") }), "new actual publication plan");
+      const completed = data(await publishProject({ plan: next, expectedFingerprint: next.fingerprint }), "host then docs publication");
+      expect(completed.complete).toBe(true); expect(completed.codePrerequisite.state).toBe("verified");
+      expect(git(fixture.hostRemote!, ["rev-parse", "refs/heads/main"])).toBe(git(fixture.root, ["rev-parse", "HEAD"]));
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(localDocs);
+      const repeatedPlan = data(await planPublication({ project: fixture.project,
+        refs: data(await readPublicationRefs({ project: fixture.project }), "owner refs for exact repeated publication") }), "current same-head plan");
+      const repeated = data(await publishProject({ plan: repeatedPlan, expectedFingerprint: repeatedPlan.fingerprint }), "same remote ref no-op");
+      expect(repeated.repositories.every((repository) => repository.status === "nothing")).toBe(true);
+    });
+  });
+
+  it("publishes only docs when the actual host is non-Git and there are no registered code bindings", { timeout: 180_000 }, async () => {
+    await withNewPublication(async (fixture) => {
+      const docs = path.dirname(fixture.project.docsRoot); writeFile(docs, "release-note.txt", "actual docs-only change\n"); const expected = commitAll(docs, "docs-only publication");
+      const refs = data(await readPublicationRefs({ project: fixture.project }), "actual no-code binding refs"); expect(refs.bindings).toEqual([]);
+      const plan = data(await planPublication({ project: fixture.project, refs }), "actual docs-only plan");
+      const result = data(await publishProject({ plan, expectedFingerprint: plan.fingerprint }), "actual docs-only publication");
+      expect(result).toMatchObject({ complete: true, codePrerequisite: { state: "not-applicable" }, repositories: [{ name: "host", status: "not-applicable" }, { name: "docs", status: "pushed" }] });
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(expected); expect(fs.existsSync(path.join(fixture.root, ".git"))).toBe(false);
+    }, { host: false });
+  });
+});
+
+describe("custom branches and restored version", () => {
+  it("uses independent custom branches and their actual upstream destinations", { timeout: 180_000 }, async () => {
+    await withNewPublication(async (fixture) => {
+      const docs = path.dirname(fixture.project.docsRoot);
+      writeFile(fixture.root, HOST_PATH, "custom host branch bytes\n");
+      const hostCommit = commitAll(fixture.root, "custom host publication");
+      publicData(await publicationClient(fixture.root).project.setRepositories({
+        hostUrl: fixture.hostRemote!, docsUrl: fixture.docsRemote, hostBranch: "code-main", docsBranch: "docs-main",
+      }), "share the two actual custom branch destinations");
+      writeFile(docs, "release-note.txt", "custom docs branch bytes\n");
+      const docsCommit = commitAll(docs, "custom docs publication");
+      const plan = data(await planPublication({ project: fixture.project,
+        refs: data(await readPublicationRefs({ project: fixture.project }), "custom branch owner refs") }), "custom branch plan");
+      expect(plan.repositories.map((repository) => [repository.localRef, repository.remoteRef, repository.upstream])).toEqual([
+        ["refs/heads/code-main", "refs/heads/code-main", "refs/remotes/origin/code-main"],
+        ["refs/heads/docs-main", "refs/heads/docs-main", "refs/remotes/origin/docs-main"],
+      ]);
+      const result = data(await publishProject({ plan, expectedFingerprint: plan.fingerprint }), "custom branch publication");
+      expect(result).toMatchObject({ complete: true, repositories: [
+        { name: "host", status: "pushed", refs: [{ source: "refs/heads/code-main", destination: "refs/heads/code-main", observedCommit: hostCommit }] },
+        { name: "docs", status: "pushed", refs: [{ source: "refs/heads/docs-main", destination: "refs/heads/docs-main", observedCommit: docsCommit }] },
+      ] });
+      expect(git(fixture.hostRemote!, ["rev-parse", "refs/heads/code-main"])).toBe(hostCommit);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/docs-main"])).toBe(docsCommit);
+
+      const cloneRoot = temporaryRoot("ait-publication-retry-clone-");
+      const client = publicationClient(cloneRoot);
+      const input = { docsUrl: fixture.docsRemote, docsBranch: "docs-main", branch: "code-retry" };
+      const failed = await client.project.clone(input);
+      expect(failed).toMatchObject({ ok: false, code: "CLONE_BRANCH_NOT_FOUND", error: expect.stringContaining("code-retry"),
+        details: { effect: "partial" } });
+      const checkoutDocs = path.join(cloneRoot, "project-docs");
+      expect(git(checkoutDocs, ["rev-parse", "HEAD"])).toBe(docsCommit);
+      expect(fs.existsSync(path.join(cloneRoot, HOST_PATH))).toBe(false);
+      const localNote = Buffer.from("user changes between clone calls\n");
+      writeFile(checkoutDocs, "local-note.txt", localNote);
+      git(fixture.root, ["push", "origin", "HEAD:refs/heads/code-retry"]);
+      const retried = publicData(await client.project.clone(input), "repeat clone after the requested code branch is available");
+      expect(retried).toMatchObject({ resumed: true,
+        host: { url: fixture.hostRemote, branch: "code-retry", commit: hostCommit },
+        docs: { url: fixture.docsRemote, branch: "docs-main", commit: docsCommit },
+      });
+      expect(git(checkoutDocs, ["rev-parse", "HEAD"])).toBe(docsCommit);
+      expect(fs.readFileSync(path.join(checkoutDocs, "local-note.txt"))).toEqual(localNote);
+      expect(fs.readFileSync(path.join(cloneRoot, HOST_PATH), "utf8")).toBe("custom host branch bytes\n");
+    }, { hostBranch: "code-main", docsBranch: "docs-main" });
+  });
+
+  it("publishes real C/D bindings in order, retries the short tag, and restores the version in a fresh clone", { timeout: 1_200_000 }, async () => {
+    await withNewPublication(async (fixture) => {
+      const hostRemote = fixture.hostRemote;
+      if (hostRemote === null) throw new Error("Bound publication requires the host remote");
+      const docs = path.dirname(fixture.project.docsRoot);
+      const managed = await buildManagedPublication(fixture);
+      const client = managed.client;
+      const expectedArtifacts = new Map<string, Buffer>();
+      for (const { id, file, kind } of managed.owners) {
+        const delivery = publicData(await client.delivery.prepare({ ownerChunkId: id, version: managed.version, output: "memory" }),
+          "public one-file delivery");
+        expect(Buffer.byteLength(delivery.content, "utf8")).toBe(delivery.bytes);
+        expect(sha256(delivery.content)).toBe(delivery.sha256);
+        expect(delivery.content).toContain("<!-- @id:" + id + " -->");
+        expect(delivery.content).toContain("<!-- @id:" + managed.prd + " -->");
+        const owner = { owner_chunk_id: id, owner_kind: kind, owner_file: file, target_file: managed.targets[id] };
+        expect(delivery).toMatchObject({ ...owner, version: managed.version, target_state: "absent" });
+        if (kind === "tdd-root") expect(delivery.tdd_root).toBe(id);
+        else expect(delivery).not.toHaveProperty("tdd_root");
+        if (kind === "tdd-test") {
+          const tested = expectedArtifacts.get("src/native-init.mjs");
+          expect(tested).toBeDefined();
+          expect(delivery.content).toContain('"tested_file": "src/native-init.mjs"');
+          expect(delivery.content).toContain(tested!.toString("utf8"));
+        }
+        const bytes = Buffer.from(managedPublicationArtifact(delivery.target_file, managed));
+        writeFile(fixture.root, delivery.target_file, bytes);
+        expectedArtifacts.set(delivery.target_file, bytes);
+        const receipt = publicData(await client.generation.registerReceipt({ generationToken: delivery.generation_token }),
+          "public one-file receipt");
+        expect(receipt).toMatchObject({ ...owner, version: managed.version,
+          bundle_sha256: delivery.sha256, artifact_sha256: sha256(bytes) });
+      }
+      expect(publicData(await client.generation.verifyReceipts({ version: managed.version }), "complete bound receipts"))
+        .toMatchObject({ passed: true, findings: [] });
+      const inspection = publicData(await client.version.inspect({ version: managed.version }), "required publication runs");
+      if (inspection.acceptance === undefined) throw new Error("Bound acceptance contract missing");
+      expect([...inspection.acceptance.required_runs].sort((left, right) => left.id.localeCompare(right.id))).toEqual([
+        { id: "module_native_init_leaf", test_chunk: managed.leafTests, scenario_chunk: managed.leafTests },
+        { id: "module_native_init_root", test_chunk: managed.rootTests, scenario_chunk: managed.rootTests },
+        { id: "quality_native_init_leaf", test_chunk: managed.leafTests, scenario_chunk: null },
+        { id: "quality_native_init_root", test_chunk: managed.rootTests, scenario_chunk: null },
+        { id: "unit_native_init_identity", test_chunk: managed.unitTest, scenario_chunk: null },
+      ]);
+      const runs = inspection.acceptance.required_runs.map((run) => {
+        expect(run).not.toHaveProperty("test_tdd_root");
+        const target = managed.targets[run.test_chunk];
+        if (target === undefined) throw new Error("Run selects an unowned TEST");
+        return { id: run.id, testChunkId: run.test_chunk,
+          command: '"' + process.execPath + '" --test --test-name-pattern="^' + run.id + '$" "' + target + '"',
+          timeoutMs: 20_000, after: run.id === "module_native_init_root" ? ["module_native_init_leaf"] : [] };
+      });
+      publicData(await client.acceptance.set({ command: "node --test", plan: { protocol: "spec-evolution/1", version: managed.version, runs } }), "five independent run plan");
+      const accepted = publicData(await client.acceptance.run(), "five independent publication runs");
+      expect(accepted).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
+      if (accepted.layered === undefined) throw new Error("Actual run evidence missing");
+      const confirmed = publicData(await client.version.confirm({ version: managed.version }), "final bound confirmation");
+      expect(confirmed).toMatchObject({ version: managed.version, passed: true, acceptance: { ran: true, passed: true, exitCode: 0,
+        layered: { complete: true, uncovered_runs: [] } } });
+      const confirmedEvidence = confirmed.acceptance.layered?.evidence;
+      if (confirmedEvidence === undefined) throw new Error("Final confirmation run evidence missing");
+      for (const run of runs) {
+        const expected = { status: "passed", exit_code: 0, signal: null, reason: null, log_ref: null,
+          started_at: expect.any(String), finished_at: expect.any(String), source_fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u) };
+        const evidence = accepted.layered.evidence.filter((entry) => entry.run_id === run.id).at(-1);
+        const current = confirmedEvidence.filter((entry) => entry.run_id === run.id).at(-1);
+        expect(evidence).toMatchObject(expected);
+        expect(current).toMatchObject(expected);
+        expect(current!.evidence_id).not.toBe(evidence!.evidence_id);
+      }
+      const merged = publicData(await client.version.merge({ version: managed.version }), "final bound merge");
+      expect(merged.git).toBe("committed");
+      const codeCommit = git(fixture.root, ["rev-parse", "HEAD"]);
+      const docsCommit = git(docs, ["rev-parse", "HEAD"]);
+      expect(confirmed.code_result).toBe(codeCommit);
+      expect(merged.commit).toBe(docsCommit);
+      expect(git(docs, ["rev-parse", "refs/tags/" + managed.version])).toBe(docsCommit);
+      const refs = data(await readPublicationRefs({ project: fixture.project }), "committed C D and metadata tags");
+      expect(refs.docsTags).toEqual([managed.version]);
+      expect(refs.bindings.length).toBeGreaterThanOrEqual(2);
+      for (const binding of refs.bindings) {
+        expect(binding.codeCommit).toBe(codeCommit);
+        expect(binding.docsCommit).toBe(docsCommit);
+        expect(sha256(gitBuffer(docs, ["show", binding.docsCommit + ":" + binding.metadataPath]))).toBe(binding.metadataSha256);
+      }
+      const semantic = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "merged bound graph").semantic;
+      expect(semantic.graphSchema).toBe("ait-specgraph/2");
+      expect(semantic.chunks).toHaveLength(10);
+      expect(semantic.artifacts).toHaveLength(4);
+
+      const unreachable = publicationHistoryCopy(fixture, "unreachable-code");
+      fs.appendFileSync(path.join(unreachable.root, ".git", "info", "exclude"), "\n/project-docs/\n");
+      git(unreachable.root, ["checkout", "--orphan", "publication-orphan"]);
+      git(unreachable.root, ["rm", "-rf", "--", "."]);
+      writeFile(unreachable.root, "orphan.txt", "unrelated host history\n");
+      git(unreachable.root, ["add", "--", "orphan.txt"]);
+      git(unreachable.root, ["commit", "--quiet", "-m", "unrelated publication branch"]);
+      git(unreachable.root, ["branch", "--set-upstream-to=origin/main", "publication-orphan"]);
+      const unreachRefs = data(await readPublicationRefs({ project: unreachable.project }), "locally available bound C in unrelated branch");
+      const rejected = await planPublication({ project: unreachable.project, refs: unreachRefs });
+      expect(rejected).toMatchObject({ ok: false, code: "PUSH_CODE_BINDING_UNAVAILABLE", details: { effect: "none" } });
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).not.toBe(codeCommit);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+
+      const docsBeforePush = git(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
+      const hostBeforePush = git(hostRemote, ["rev-parse", "refs/heads/main"]);
+      git(unreachable.docs, ["tag", "--delete", managed.version]);
+      const missingTag = await publicationClient(unreachable.root).publish.push();
+      expect(missingTag).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+        error: expect.stringContaining("refs/tags/" + managed.version) });
+      git(unreachable.docs, ["tag", managed.version, docsCommit]);
+      const unavailableGit = path.join(unreachable.root, "unavailable-host-git");
+      fs.renameSync(path.join(unreachable.root, ".git"), unavailableGit);
+      const missingHost = await publicationClient(unreachable.root).publish.push();
+      expect(missingHost).toMatchObject({ ok: false, code: "SOURCE_INVALID", error: expect.stringMatching(/host is unavailable/i) });
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBeforePush);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+
+      // This local fixture endpoint produces a real transport failure without a per-ref response.
+      const missingPushEndpoint = path.join(fixture.home, "unavailable-push.git");
+      git(fixture.root, ["remote", "set-url", "--push", "origin", missingPushEndpoint]);
+      const unknown = publicData(await client.publish.push(), "host transport failure without a ref response");
+      expect(unknown).toMatchObject({ host: { status: "failed" }, docs: { status: "failed" }, publication: {
+        complete: false, codePrerequisite: { state: "failed", observedCommit: null }, repositories: [
+          { name: "host", status: "failed", refs: [{ kind: "branch", status: "unknown", expectedCommit: codeCommit,
+            observedCommit: null, code: "GIT_FAILED", error: expect.stringMatching(/git repository|could not read|does not exist/i) }] },
+          { name: "docs", status: "not-run", refs: [
+            { kind: "branch", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
+            { kind: "tag", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
+          ] },
+        ],
+      } });
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBeforePush);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBeforePush);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+      git(fixture.root, ["config", "--unset-all", "remote.origin.pushurl"]);
+
+      const checkHost = preserveUserChanges(fixture.root, "host publication");
+      const checkDocs = preserveUserChanges(docs, "docs publication");
+      const events = path.join(fixture.home, "published-refs.txt");
+      installPublicationHook(hostRemote, events, "host");
+      const docsHook = installPublicationHook(fixture.docsRemote, events, "docs", "refs/tags/" + managed.version);
+      const partial = publicData(await client.publish.push(), "ordered publication with actual tag rejection");
+      if (partial.publication === undefined) throw new Error("Detailed publication result missing");
+      expect(partial).toMatchObject({ host: { status: "pushed" }, docs: { status: "failed" } });
+      expect(partial.publication).toMatchObject({ complete: false, codePrerequisite: { state: "verified", observedCommit: codeCommit }, repositories: [
+        { name: "host", status: "pushed", refs: [{ status: "pushed", expectedCommit: codeCommit, observedCommit: codeCommit }] },
+        { name: "docs", status: "partial", refs: [
+          { kind: "branch", status: "pushed", expectedCommit: docsCommit, observedCommit: docsCommit },
+          { kind: "tag", status: "failed", code: "GIT_FAILED", expectedCommit: docsCommit, observedCommit: null },
+        ] },
+      ] });
+      expect(partial.publication.repositories[1]!.refs[1]!.error).toMatch(/owned-publication-tag-rejected|hook declined|reject/i);
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(codeCommit);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsCommit);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+      expect(fs.readFileSync(events, "utf8").trim().split(/\r?\n/u)).toEqual([
+        "host:refs/heads/main", "docs:refs/heads/main", "docs:refs/tags/" + managed.version,
+      ]);
+      checkHost();
+      checkDocs();
+      fs.unlinkSync(docsHook);
+      git(fixture.root, ["fetch", "--no-tags", "origin"]);
+      git(docs, ["fetch", "--no-tags", "origin"]);
+      git(docs, ["tag", "v99.0", docsCommit]);
+      const tagRefs = data(await readPublicationRefs({ project: fixture.project }), "registered short tag selection");
+      expect(tagRefs.docsTags).toEqual([managed.version]);
+      const tagPlan = data(await planPublication({ project: fixture.project, refs: tagRefs }), "tag-only plan");
+      expect(tagPlan.repositories.every((repository) => repository.commits.length === 0)).toBe(true);
+      const completed = publicData(await client.publish.push(), "publish the missing short tag");
+      expect(completed.publication).toMatchObject({ complete: true, codePrerequisite: { state: "verified", observedCommit: codeCommit }, repositories: [
+        { name: "host", status: "nothing", refs: [{ status: "nothing" }] },
+        { name: "docs", status: "pushed", refs: [{ kind: "branch", status: "nothing" },
+          { kind: "tag", status: "pushed", expectedCommit: docsCommit, observedCommit: docsCommit }] },
+      ] });
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe(managed.version);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/tags/" + managed.version])).toBe(docsCommit);
+      expect(publicData(await client.publish.push(), "repeat completed publication").publication?.repositories.every((repository) => repository.status === "nothing")).toBe(true);
+      expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(codeCommit);
+      expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsCommit);
+      checkHost();
+      checkDocs();
+
+      const cloneRoot = temporaryRoot("ait-publication-bound-fresh-clone-");
+      const cloneClient = publicationClient(cloneRoot);
+      const cloned = publicData(await cloneClient.project.clone({ docsUrl: fixture.docsRemote }), "docs-first clone of published version");
+      expect(cloned).toMatchObject({ resumed: false,
+        host: { path: cloneRoot, url: hostRemote, branch: "main", commit: codeCommit },
+        docs: { path: path.join(cloneRoot, "project-docs"), url: fixture.docsRemote, branch: "main", commit: docsCommit },
+      });
+      expect(git(path.join(cloneRoot, "project-docs"), ["tag", "--list"])).toBe(managed.version);
+      expect(git(cloneRoot, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
+      expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
+      for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+      expect(fs.statSync(cloned.wrapper).isFile()).toBe(true);
+      expect(data(await inspectProject({ cwd: cloneRoot }), "cloned project inspection"))
+        .toMatchObject({ ready: true, projectModel: "spec-evolution/1", specificationState: "populated" });
+      const cloneProject: Protocol.ProjectContext = { cwd: cloneRoot, docsRoot: path.join(cloneRoot, "project-docs", "docs"), metaRoot: path.join(cloneRoot, "project-docs", ".meta") };
+      const cloneSemantic = data(await readMutationSnapshot({ project: cloneProject, version: { kind: "baseline" } }), "cloned managed baseline").semantic;
+      expect(cloneSemantic.chunks.map((chunk) => [chunk.id, chunk.file, chunk.role, chunk.containingChunk]))
+        .toEqual(semantic.chunks.map((chunk) => [chunk.id, chunk.file, chunk.role, chunk.containingChunk]));
+      expect(cloneSemantic.graphSchema).toBe("ait-specgraph/2");
+      expect(cloneSemantic.edges).toEqual(semantic.edges);
+      expect(cloneSemantic.artifacts).toEqual(semantic.artifacts);
+      expect(cloneSemantic.testCoverage).toEqual(semantic.testCoverage);
+      for (const binding of cloneSemantic.artifacts) {
+        const pending = [binding.owner], seen = new Set<string>();
+        while (pending.length > 0) {
+          const id = pending.pop()!;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const chunk = cloneSemantic.chunks.find((entry) => entry.id === id);
+          expect(chunk).toBeDefined();
+          if (chunk?.containingChunk) pending.push(chunk.containingChunk);
+          for (const edge of cloneSemantic.edges) if (edge.dst === id && ["derives", "decomposes", "details"].includes(edge.rel)) pending.push(edge.src);
+        }
+        expect(seen.has(managed.prd)).toBe(true);
+        expect(cloneSemantic.artifacts.filter((entry) => entry.target === binding.target)).toHaveLength(1);
+      }
+      expect(publicData(await cloneClient.project.clone({ docsUrl: fixture.docsRemote }), "repeat completed clone").resumed).toBe(true);
+      expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(codeCommit);
+      expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "HEAD"])).toBe(docsCommit);
+      for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+
+      const historical = publicData(await cloneClient.version.inspect({ version: managed.version }), "cloned historical TEST evidence");
+      expect(historical.acceptance?.complete).toBe(true);
+      expect(historical.acceptance?.required_runs).toHaveLength(runs.length);
+      expect(historical.acceptance?.required_runs).toEqual(expect.arrayContaining(inspection.acceptance.required_runs));
+      for (const run of runs) {
+        const expected = confirmedEvidence.filter((entry) => entry.run_id === run.id).at(-1);
+        expect(expected).toBeDefined();
+        expect(historical.acceptance?.evidence.filter((entry) => entry.run_id === run.id).at(-1)).toEqual(expected);
+      }
+      const cloneDocs = path.dirname(cloneProject.docsRoot);
+      configureRepository(cloneRoot);
+      configureRepository(cloneDocs);
+      const hostExtra = "extra-host.txt", docsExtra = "extra-docs.txt";
+      writeFile(cloneRoot, hostExtra, "local code repository work after clone\n");
+      const laterHost = commitAll(cloneRoot, "local code change beyond the published binding");
+      writeFile(cloneDocs, docsExtra, "local document repository work after clone\n");
+      const laterDocs = commitAll(cloneDocs, "local docs change beyond the published binding");
+      const preview = publicData(await cloneClient.version.revert({ version: managed.version, preview: true }),
+        "preview the committed dual-repository binding from the cloned history");
+      expect(preview.binding).toEqual({ docs_commit: docsCommit, code_commit: codeCommit, docs_ref: managed.version });
+      expect(preview.repositories).toEqual([
+        { name: "docs", directory: cloneDocs, current_commit: laterDocs, target_commit: docsCommit,
+          changed_paths: ["project-docs/.meta/versions/" + managed.version + ".yaml", "project-docs/" + docsExtra] },
+        { name: "host", directory: cloneRoot, current_commit: laterHost, target_commit: codeCommit, changed_paths: [hostExtra] },
+      ]);
+      expect(preview.issues).toEqual([]);
+      expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(laterHost);
+      expect(git(cloneDocs, ["rev-parse", "HEAD"])).toBe(laterDocs);
+      const restored = publicData(await cloneClient.version.revert({ version: managed.version, confirm: true,
+        expectedFingerprint: preview.fingerprint }), "explicitly restore the cloned dual-repository version");
+      expect(restored).toMatchObject({ mode: "merged", docs_anchor: docsCommit, host_anchor: codeCommit,
+        rollback: { kind: "version", remote_changed: false } });
+      expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(codeCommit);
+      expect(git(cloneDocs, ["rev-parse", "HEAD"])).toBe(docsCommit);
+      expect(fs.existsSync(path.join(cloneRoot, hostExtra))).toBe(false);
+      expect(fs.existsSync(path.join(cloneDocs, docsExtra))).toBe(false);
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(codeCommit);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsCommit);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe(managed.version);
+      for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+    });
+  });
+});
 });

@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
@@ -9,13 +11,6 @@ type DependencyMap = Record<string, string>;
 interface PackageManifest {
   name: string;
   version: string;
-  type?: string;
-  main?: string;
-  types?: string;
-  exports?: Record<string, { types: string; import: string; default: string }>;
-  bin?: Record<string, string>;
-  files?: string[];
-  engines?: { node?: string };
   dependencies?: DependencyMap;
   devDependencies?: DependencyMap;
 }
@@ -26,8 +21,6 @@ interface LockPackage {
   resolved?: string;
   integrity?: string;
   link?: boolean;
-  bin?: Record<string, string>;
-  engines?: { node?: string };
   dependencies?: DependencyMap;
   devDependencies?: DependencyMap;
   optionalDependencies?: DependencyMap;
@@ -174,19 +167,19 @@ describe("quality_dependency_lock_tests", () => {
     }
   });
 
-  it("collects three distinct nonempty suites with runnable quality cases", ({ task }) => {
+  it("collects three distinct nonempty suites with runnable quality cases", async ({ task }) => {
     const file = task.suite?.file;
+    const lockTestFile = "tests/dependency-lock.test.ts";
     if (file === undefined) throw new Error("Dependency-lock suites were not collected in a test file");
-    expect(path.basename(file.filepath)).toBe("dependency-lock.test.ts");
+    expect(path.relative(ROOT, file.filepath).split(path.sep).join("/")).toBe(lockTestFile);
 
-    const expectedGroups = [
+    const localSuites = [
       ["quality_dependency_lock_tests", 2],
       ["unit_package_lock", 6],
-      ["module_delivery_dependency_lock_tests", 1],
     ] as const;
-    expect(file.tasks.map((group) => group.name)).toEqual(expectedGroups.map(([name]) => name));
+    expect(file.tasks.map((group) => group.name)).toEqual(localSuites.map(([name]) => name));
 
-    for (const [name, count] of expectedGroups) {
+    const localGroups = localSuites.map(([name, count]) => {
       const group = file.tasks.find((candidate) => candidate.name === name);
       if (group?.type !== "suite") throw new Error(`Missing collected dependency-lock suite: ${name}`);
       expect(group.tasks, name).toHaveLength(count);
@@ -195,8 +188,41 @@ describe("quality_dependency_lock_tests", () => {
       if (name === "quality_dependency_lock_tests") {
         expect(group.tasks.map((child) => child.mode)).toEqual(["run", "run"]);
       }
+      return { testFile: lockTestFile, suite: name, cases: group.tasks.map((child) => child.name) };
+    });
+
+    const groups = [
+      ...localGroups,
+      {
+        testFile: "tests/distribution.test.ts",
+        suite: "module_delivery_dependency_lock_tests",
+        cases: ["binds the actual package and lock to one ESM, Node and published-entry contract"],
+      },
+    ];
+    const testFiles = [...new Set(groups.map(({ testFile }) => testFile))];
+    const selector = "^(?:" + groups.map(({ suite }) => suite).join("|") + ")\\b";
+    const vitest = path.join(ROOT, "node_modules/vitest/vitest.mjs");
+    // List reports runnable cases without invoking their callbacks.
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [vitest, "list", ...testFiles, "-t", selector, "--maxWorkers=1", "--minWorkers=1", "--json"],
+      { cwd: ROOT, encoding: "utf8", timeout: 30_000, windowsHide: true },
+    );
+    const collected = JSON.parse(stdout) as Array<{ file: string; name: string }>;
+    const identities = collected.map(({ file: testPath, name }) => ({
+      file: path.relative(ROOT, testPath).split(path.sep).join("/"),
+      name,
+    }));
+    expect(identities).toHaveLength(9);
+    expect(new Set(identities.map((identity) => JSON.stringify(identity))).size).toBe(9);
+    for (const { testFile, suite, cases } of groups) {
+      const prefix = suite + " > ";
+      const names = identities
+        .filter(({ file, name }) => file === testFile && name.startsWith(prefix))
+        .map(({ name }) => name);
+      expect(names.sort(), suite).toEqual(cases.map((name) => prefix + name).sort());
     }
-  });
+  }, 35_000);
 });
 
 describe("unit_package_lock", () => {
@@ -303,43 +329,5 @@ describe("unit_package_lock", () => {
     fixtureLock.packages["node_modules/native"] = { ...registry };
     fixtureLock.packages["node_modules/requiredPeer"] = { ...registry };
     expect(validateLock(fixtureManifest, fixtureLock)).toEqual([]);
-  });
-});
-
-describe("module_delivery_dependency_lock_tests", () => {
-  it("binds the actual package and lock to one ESM, Node and published-entry contract", () => {
-    const root = lock.packages[""];
-    expect(manifest.name).toBe("ait-core");
-    expect(manifest.version).toBe("0.4.3");
-    expect(lock.name).toBe(manifest.name);
-    expect(lock.version).toBe(manifest.version);
-    expect(root?.name).toBe(manifest.name);
-    expect(root?.version).toBe(manifest.version);
-    expect(root?.dependencies).toEqual(manifest.dependencies);
-    expect(root?.devDependencies).toEqual(manifest.devDependencies);
-
-    expect(manifest.type).toBe("module");
-    expect(manifest.engines).toEqual({ node: ">=22" });
-    expect(root?.engines).toEqual(manifest.engines);
-    expect(manifest.main).toBe("./dist/src/index.js");
-    expect(manifest.types).toBe("./dist/src/index.d.ts");
-    expect(manifest.exports).toEqual({
-      ".": { types: manifest.types, import: manifest.main, default: manifest.main },
-    });
-    expect(manifest.bin).toEqual({ ait: "./dist/src/bin.js" });
-    expect(root?.bin).toEqual({ ait: "dist/src/bin.js" });
-    expect(root?.bin?.ait).toBe(manifest.bin?.ait?.replace(/^\.\//, ""));
-    expect(manifest.files).toEqual(["dist/src", "README.md", "docs/node-api.md", "docs/cli.md"]);
-
-    for (const entry of [manifest.main, manifest.types, manifest.bin?.ait]) {
-      if (entry === undefined) throw new Error("The published package is missing an entrypoint");
-      const packagePath = entry.replace(/^\.\//, "");
-      expect(path.posix.isAbsolute(packagePath), entry).toBe(false);
-      expect(packagePath.split("/"), entry).not.toContain("..");
-      expect(
-        manifest.files?.some((file) => packagePath === file || packagePath.startsWith(`${file}/`)),
-        `${entry} must be covered by package.json files`,
-      ).toBe(true);
-    }
   });
 });

@@ -1,0 +1,2168 @@
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { resolveSources } from "../src/context/sources.js";
+import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import { hashChangeBatch, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
+import { analyzeImpact as contextAnalyzeImpact, buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences } from "../src/new-model/codegen.js";
+import type * as Protocol from "../src/protocol/types.js";
+import { projectHistoricalSpecChange, proposeSpecChange } from "../src/specgraph/model.js";
+import { validateSpec } from "../src/new-model/validator.js";
+import { queryImpact, traceImpact } from "../src/specgraph/queries.js";
+
+const VERSION: Protocol.VersionRef = { kind: "version", id: "v0.21" };
+
+const ZERO_SHA256 = "0".repeat(64);
+
+const POLICY_SHA256 = "c".repeat(64);
+
+const PRD_FILE = "prd/[PRD]-product.md";
+
+const ROOT_FSD_FILE = "fsd/[FSD]-product.md";
+
+const PRIVATE_FSD_FILE = "fsd/[FSD]-product-provider_private.md";
+
+const CONSUMER_TDD_FILE = "tdd/[TDD]-consumer.md";
+
+const SHARED_TDD_FILE = "tdd/[TDD]-shared.md";
+
+const UNRELATED_TDD_FILE = "tdd/[TDD]-unrelated.md";
+
+const PROVIDER_ENGINE_TDD_FILE = "tdd/[TDD]-provider_engine.md";
+
+const MODULE_TEST_TDD_FILE = "tdd/[TDD]-module_tests.md";
+
+const PRIVATE_TEST_TDD_FILE = "tdd/[TDD]-provider_tests.md";
+
+const PRD_ROOT = "[PRD]-product";
+
+const FSD_ROOT = "[FSD]-product";
+
+const CONSUMER = "[FSD]-product:consumer";
+
+const PROVIDER = "[FSD]-product:provider";
+
+const SHARED = "[FSD]-product:shared";
+
+const UNRELATED = "[FSD]-product:unrelated";
+
+const ROOT_TEST = "[FSD]-product:TEST";
+
+const PRIVATE_ROOT = "[FSD]-product-provider_private";
+
+const PRIVATE_ENGINE = "[FSD]-product-provider_private:engine";
+
+const PRIVATE_ENGINE_SUPPORT = "[FSD]-product-provider_private:engine_support";
+
+const PRIVATE_TEST = "[FSD]-product-provider_private:TEST";
+
+const CONSUMER_TDD = "[TDD]-consumer";
+
+const CONSUMER_ADDED = "[TDD]-consumer:added_rule";
+
+const SHARED_TDD = "[TDD]-shared";
+
+const UNRELATED_TDD = "[TDD]-unrelated";
+
+const PROVIDER_ENGINE_TDD = "[TDD]-provider_engine";
+
+const MODULE_TEST_TDD = "[TDD]-module_tests";
+
+const PRIVATE_TEST_TDD = "[TDD]-provider_tests";
+
+const MIGRATION_PRD = "[PRD]-migration_impact";
+
+const MIGRATION_PROVIDER_REQ = "[PRD]-migration_impact:provider";
+
+const MIGRATION_CONSUMER_REQ = "[PRD]-migration_impact:consumer";
+
+const MIGRATION_FSD = "[FSD]-migration_impact";
+
+const MIGRATION_PROVIDER = "[FSD]-migration_impact:provider";
+
+const MIGRATION_CONSUMER = "[FSD]-migration_impact:consumer";
+
+const REQUIREMENTS = Array.from(
+  { length: 7 },
+  (_, index) => `[PRD]-product:requirement_${index + 1}` as Protocol.ChunkId,
+);
+
+type RichSnapshotOptions = {
+  version?: Protocol.VersionRef;
+  providerVariant?: "old" | "new";
+  includeLegacyDependency?: boolean;
+  rootTestSubjects?: Protocol.ChunkId[];
+  consumerEvolution?: boolean;
+  sharedEngineDesign?: boolean;
+};
+
+interface FixtureChunkDefinition {
+  id: Protocol.ChunkId;
+  layer: Protocol.Layer;
+  containingChunk: Protocol.ChunkId | null;
+  role: "root" | "responsibility" | "test";
+  raw: string;
+}
+
+interface FixtureDocument {
+  document: Specs.DocumentSnapshot;
+  chunks: Specs.Chunk[];
+}
+
+interface RichSnapshotFixture {
+  snapshot: Specs.Snapshot;
+  prdContent: string;
+  providerInterface: string;
+}
+
+function sha256(value: string | Uint8Array): Protocol.Sha256 {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function clone<T>(value: T): T {
+  return structuredClone(value);
+}
+
+function resultDescription(result: Protocol.Failure): string {
+  return `${result.code}: ${result.error}`;
+}
+
+function expectOk<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) throw new Error(`${label}: ${resultDescription(result)}`);
+  return result.data;
+}
+
+function expectFailure<T>(result: Protocol.Result<T>, label: string): Protocol.Failure {
+  if (result.ok) throw new Error(`${label}: expected failure`);
+  return result;
+}
+
+function canonicalVersion(version: Protocol.VersionRef): Protocol.VersionRef {
+  return version.kind === "baseline"
+    ? { kind: "baseline" }
+    : { kind: "version", id: version.id };
+}
+
+function rehashSnapshot(snapshot: Specs.Snapshot): Specs.Snapshot {
+  const { revision: _revision, ...withoutRevision } = snapshot;
+  return {
+    ...snapshot,
+    revision: expectOk(hashSnapshot(withoutRevision), "hash snapshot fixture"),
+  };
+}
+
+function rehashStorage(storage: Specs.StorageSnapshot): Specs.StorageSnapshot {
+  const { fingerprint: _fingerprint, ...withoutFingerprint } = storage;
+  return {
+    ...storage,
+    fingerprint: expectOk(hashStorage(withoutFingerprint), "hash storage fixture"),
+  };
+}
+
+function rehashMutation(snapshot: Specs.MutationSnapshot): Specs.MutationSnapshot {
+  const { revision: _revision, ...withoutRevision } = snapshot;
+  return {
+    ...snapshot,
+    revision: expectOk(hashMutation(withoutRevision), "hash mutation fixture"),
+  };
+}
+
+function chunkRaw(
+  id: Protocol.ChunkId,
+  title: string,
+  body: string,
+  newline = "\n",
+): string {
+  const completeBody = body.endsWith(newline) ? body : `${body}${newline}`;
+  return `<!-- @id:${id} -->${newline}## ${title}${newline}${completeBody}`;
+}
+
+function fixtureDocument(
+  file: Protocol.SpecFile,
+  version: Protocol.VersionRef,
+  header: string,
+  definitions: FixtureChunkDefinition[],
+  trailer = "",
+): FixtureDocument {
+  const content = `${header}${definitions.map((definition) => definition.raw).join("")}${trailer}`;
+  const parsed = expectOk(
+    parseSpecDocument({ file, version, content }),
+    `parse fixture ${file}`,
+  );
+  const byId = new Map(definitions.map((definition) => [definition.id, definition]));
+  const chunks = parsed.chunks.map((chunk): Specs.Chunk => {
+    const definition = byId.get(chunk.id);
+    if (definition === undefined) throw new Error(`fixture metadata missing for ${chunk.id}`);
+    return {
+      ...chunk,
+      file,
+      layer: definition.layer,
+      containingChunk: definition.containingChunk,
+      role: definition.role,
+    };
+  });
+  expect(chunks).toHaveLength(definitions.length);
+  return { document: parsed.document, chunks };
+}
+
+function sortEdges(edges: Specs.Edge[]): Specs.Edge[] {
+  return [...edges].sort((left, right) =>
+    `${left.rel}\0${left.src}\0${left.dst}`.localeCompare(
+      `${right.rel}\0${right.src}\0${right.dst}`,
+      "en",
+    ));
+}
+
+function sortCoverage(records: Specs.TestCoverage[]): Specs.TestCoverage[] {
+  return records
+    .map((record) => ({
+      ...record,
+      subjects: [...record.subjects].sort(),
+      testTdds: [...record.testTdds].sort(),
+      childTests: [...record.childTests].sort(),
+      unitTargets: [...record.unitTargets].sort(),
+      requiredRuns: [...record.requiredRuns]
+        .map((run) => ({ ...run }))
+        .sort((left, right) => left.id.localeCompare(right.id, "en")),
+    }))
+    .sort((left, right) => left.test.localeCompare(right.test, "en"));
+}
+
+function snapshotFromParts(input: {
+  graphSchema?: "ait-specgraph/1" | "ait-specgraph/2";
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  documents: FixtureDocument[];
+  edges: Specs.Edge[];
+  artifacts?: Specs.ArtifactBinding[];
+  testCoverage?: Specs.TestCoverage[];
+  interfaceExports?: Specs.Snapshot["interfaceExports"];
+  dependencyUses?: Specs.Snapshot["dependencyUses"];
+  migration?: Specs.Snapshot["migration"];
+  retiring?: Specs.RetiringSlice[];
+}): Specs.Snapshot {
+  // Snapshots of ait-specgraph/1 represent their historical format by omitting graphSchema.
+  const graphSchema = input.graphSchema ?? "ait-specgraph/1";
+  const withoutRevision: Omit<Specs.Snapshot, "revision"> = {
+    ...(graphSchema === "ait-specgraph/2" ? { graphSchema } : {}),
+    profile: "spec-evolution/1",
+    project: clone(input.project),
+    version: canonicalVersion(input.version),
+    chunks: input.documents.flatMap((document) => document.chunks).sort((a, b) => a.id.localeCompare(b.id, "en")),
+    edges: sortEdges(input.edges),
+    documents: input.documents.map((document) => document.document).sort((a, b) => a.file.localeCompare(b.file, "en")),
+    artifacts: [...(input.artifacts ?? [])].sort((a, b) =>
+      `${a.tdd}\0${a.owner}\0${a.target}`.localeCompare(`${b.tdd}\0${b.owner}\0${b.target}`, "en")),
+    testCoverage: sortCoverage(input.testCoverage ?? []),
+    ...(input.migration === undefined ? {} : { migration: input.migration }),
+    interfaceExports: [...(input.interfaceExports ?? [])].sort((a, b) =>
+      `${a.boundary}\0${a.symbol}`.localeCompare(`${b.boundary}\0${b.symbol}`, "en")),
+    dependencyUses: [...(input.dependencyUses ?? [])].sort((a, b) =>
+      `${a.consumer}\0${a.provider}\0${a.boundaryConsumer}\0${a.boundaryProvider}`.localeCompare(
+        `${b.consumer}\0${b.provider}\0${b.boundaryConsumer}\0${b.boundaryProvider}`,
+        "en",
+      )),
+    retiring: [...(input.retiring ?? [])].sort((a, b) => a.id.localeCompare(b.id, "en")),
+  };
+  return {
+    ...withoutRevision,
+    revision: expectOk(hashSnapshot(withoutRevision), "hash composed snapshot"),
+  };
+}
+
+function defaultProject(root = "D:/context-fixture"): Protocol.ProjectContext {
+  return {
+    cwd: root,
+    docsRoot: `${root}/project-docs/docs`,
+    metaRoot: `${root}/project-docs/.meta`,
+  };
+}
+
+function makeRichSnapshot(
+  project = defaultProject(),
+  options: RichSnapshotOptions = {},
+): RichSnapshotFixture {
+  const version = options.version ?? VERSION;
+  const providerVariant = options.providerVariant ?? "old";
+  const includeLegacyDependency = options.includeLegacyDependency ?? true;
+  const rootTestSubjects = options.rootTestSubjects ?? [CONSUMER, PROVIDER, SHARED, UNRELATED];
+  const consumerEvolution = options.consumerEvolution ?? false;
+  const crlf = "\r\n";
+  const prdHeader = `# 产品规格 📘${crlf}前言保持 CRLF 与尾随空格  ${crlf}${crlf}`;
+  const prdDefinitions: FixtureChunkDefinition[] = [
+    {
+      id: PRD_ROOT,
+      layer: "prd",
+      containingChunk: null,
+      role: "root",
+      raw: chunkRaw(PRD_ROOT, "产品规格", `完整产品边界与质量目标。${crlf}`, crlf),
+    },
+    ...REQUIREMENTS.map((id, index): FixtureChunkDefinition => ({
+      id,
+      layer: "prd",
+      containingChunk: PRD_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(
+        id,
+        `需求 ${index + 1}`,
+        [
+          `**用户故事:** 作为角色${index + 1}，我希望保留完整来源，以便验证上下文。`,
+          ...(index === 0
+            ? [consumerEvolution ? "CURRENT_REQUIREMENT_REVISION" : "VERSION_START_REQUIREMENT"]
+            : []),
+          "#### 验收标准",
+          `1. WHEN 场景 ${index + 1} 发生 THEN 系统 SHALL 保留完整正文。`,
+          index === REQUIREMENTS.length - 1 ? "末尾空白必须保留。  " : "来源不得摘要化。",
+          "",
+        ].join(crlf),
+        crlf,
+      ),
+    })),
+  ];
+  const prd = fixtureDocument(PRD_FILE, version, prdHeader, prdDefinitions, crlf);
+
+  const providerInterface = providerVariant === "old"
+    ? "export interface ProviderInput { value: string }\nexport function publicCall(input: ProviderInput): string;\n"
+    : "export interface ProviderInput { value: string }\nexport function publicCall(input: ProviderInput, mode?: \"safe\"): string;\n";
+  const rootFsd = fixtureDocument(ROOT_FSD_FILE, version, "# 根模块\n\n", [
+    {
+      id: FSD_ROOT,
+      layer: "fsd",
+      containingChunk: null,
+      role: "root",
+      raw: chunkRaw(FSD_ROOT, "根模块", "根模块职责。\n### 对外接口\nexport interface ProductBoundary { readonly version: string }\n"),
+    },
+    {
+      id: CONSUMER,
+      layer: "fsd",
+      containingChunk: FSD_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(
+        CONSUMER,
+        "消费方",
+        `${consumerEvolution ? "CURRENT_CONSUMER_ANCESTOR_REVISION" : "VERSION_START_CONSUMER_ANCESTOR"}\n消费公开能力。\n### 对外接口\nexport function consume(input: string): Promise<string>;\n`,
+      ),
+    },
+    {
+      id: PROVIDER,
+      layer: "fsd",
+      containingChunk: FSD_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(PROVIDER, "提供方", `提供稳定边界。\n### 对外接口\n${providerInterface}`),
+    },
+    {
+      id: SHARED,
+      layer: "fsd",
+      containingChunk: FSD_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(SHARED, "共享模块", "多需求共享。\n### 对外接口\nexport function sharedValue(): string;\n"),
+    },
+    {
+      id: UNRELATED,
+      layer: "fsd",
+      containingChunk: FSD_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(UNRELATED, "旧消费方", "UNRELATED_PRIVATE_BRANCH_MARKER\n### 对外接口\nexport function legacyConsumer(): void;\n"),
+    },
+    {
+      id: ROOT_TEST,
+      layer: "fsd",
+      containingChunk: FSD_ROOT,
+      role: "test",
+      raw: chunkRaw(ROOT_TEST, "TEST", "验证根模块全部七项需求。\n### 对外接口\n"),
+    },
+  ]);
+
+  const privateFsd = fixtureDocument(PRIVATE_FSD_FILE, version, "# 私有子模块\n\n", [
+    {
+      id: PRIVATE_ROOT,
+      layer: "fsd",
+      containingChunk: null,
+      role: "root",
+      raw: chunkRaw(PRIVATE_ROOT, "提供方私有子模块", "私有边界。\n### 对外接口\nexport interface PrivateBoundary { readonly internal: true }\n"),
+    },
+    {
+      id: PRIVATE_ENGINE,
+      layer: "fsd",
+      containingChunk: PRIVATE_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(PRIVATE_ENGINE, "私有引擎", "INTERNAL_SECRET_PROVIDER_ENGINE\n### 对外接口\nexport function privateEngine(): void;\n"),
+    },
+    ...(options.sharedEngineDesign ? [{
+      id: PRIVATE_ENGINE_SUPPORT,
+      layer: "fsd",
+      containingChunk: PRIVATE_ROOT,
+      role: "responsibility",
+      raw: chunkRaw(PRIVATE_ENGINE_SUPPORT, "引擎支持", "同一文件同时实现引擎及其支持职责。\n### 对外接口\n"),
+    } satisfies FixtureChunkDefinition] : []),
+    {
+      id: PRIVATE_TEST,
+      layer: "fsd",
+      containingChunk: PRIVATE_ROOT,
+      role: "test",
+      raw: chunkRaw(PRIVATE_TEST, "TEST", "验证私有子模块。\n### 对外接口\n"),
+    },
+  ]);
+
+  const makeImplementationTdd = (
+    file: Protocol.SpecFile,
+    root: Protocol.ChunkId,
+    title: string,
+    marker: string,
+  ): FixtureDocument => fixtureDocument(file, version, `# ${title}\n\n`, [
+    {
+      id: root,
+      layer: "tdd",
+      containingChunk: null,
+      role: "root",
+      raw: chunkRaw(root, title, `${marker}\n完整文件设计。\n`),
+    },
+    {
+      id: `${root}:internal` as Protocol.ChunkId,
+      layer: "tdd",
+      containingChunk: root,
+      role: "responsibility",
+      raw: chunkRaw(`${root}:internal`, "内部设计", `内部细节 ${marker}。\n`),
+    },
+    {
+      id: `${root}:TEST` as Protocol.ChunkId,
+      layer: "tdd",
+      containingChunk: root,
+      role: "test",
+      raw: chunkRaw(`${root}:TEST`, "TEST", `验证 ${marker}。\n`),
+    },
+  ]);
+  const consumerTdd = consumerEvolution
+    ? fixtureDocument(CONSUMER_TDD_FILE, version, "# 消费方文件设计\n\n", [
+        {
+          id: CONSUMER_TDD,
+          layer: "tdd",
+          containingChunk: null,
+          role: "root",
+          raw: chunkRaw(CONSUMER_TDD, "消费方文件设计", "CONSUMER_IMPLEMENTATION_V2\n完整文件设计。\n"),
+        },
+        {
+          id: `${CONSUMER_TDD}:internal`,
+          layer: "tdd",
+          containingChunk: CONSUMER_TDD,
+          role: "responsibility",
+          raw: chunkRaw(`${CONSUMER_TDD}:internal`, "内部设计", "内部细节 CONSUMER_IMPLEMENTATION_V2。\n"),
+        },
+        {
+          id: CONSUMER_ADDED,
+          layer: "tdd",
+          containingChunk: CONSUMER_TDD,
+          role: "responsibility",
+          raw: chunkRaw(CONSUMER_ADDED, "新增规则", "CURRENT_ADDED_TARGET_CHUNK\n"),
+        },
+        {
+          id: `${CONSUMER_TDD}:TEST`,
+          layer: "tdd",
+          containingChunk: CONSUMER_TDD,
+          role: "test",
+          raw: chunkRaw(`${CONSUMER_TDD}:TEST`, "TEST", "验证 CONSUMER_IMPLEMENTATION_V2。\n"),
+        },
+      ])
+    : makeImplementationTdd(CONSUMER_TDD_FILE, CONSUMER_TDD, "消费方文件设计", "CONSUMER_IMPLEMENTATION");
+  const sharedTdd = makeImplementationTdd(SHARED_TDD_FILE, SHARED_TDD, "共享文件设计", "SHARED_IMPLEMENTATION");
+  const unrelatedTdd = makeImplementationTdd(UNRELATED_TDD_FILE, UNRELATED_TDD, "旧消费方设计", "UNRELATED_IMPLEMENTATION");
+  const providerEngineTdd = makeImplementationTdd(
+    PROVIDER_ENGINE_TDD_FILE,
+    PROVIDER_ENGINE_TDD,
+    "提供方私有引擎设计",
+    "INTERNAL_SECRET_PROVIDER_TDD",
+  );
+  const moduleTestTdd = makeImplementationTdd(
+    MODULE_TEST_TDD_FILE,
+    MODULE_TEST_TDD,
+    "根模块测试设计",
+    "MODULE_TEST_ARTIFACT",
+  );
+  const privateTestTdd = makeImplementationTdd(
+    PRIVATE_TEST_TDD_FILE,
+    PRIVATE_TEST_TDD,
+    "私有模块测试设计",
+    "PRIVATE_MODULE_TEST_ARTIFACT",
+  );
+
+  const edges: Specs.Edge[] = [
+    { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
+    { src: REQUIREMENTS[0]!, dst: CONSUMER, rel: "derives" },
+    { src: REQUIREMENTS[1]!, dst: CONSUMER, rel: "derives" },
+    { src: REQUIREMENTS[2]!, dst: PROVIDER, rel: "derives" },
+    { src: REQUIREMENTS[3]!, dst: PROVIDER, rel: "derives" },
+    { src: REQUIREMENTS[4]!, dst: SHARED, rel: "derives" },
+    { src: REQUIREMENTS[5]!, dst: SHARED, rel: "derives" },
+    { src: REQUIREMENTS[6]!, dst: UNRELATED, rel: "derives" },
+    { src: CONSUMER, dst: PROVIDER, rel: "depends_on" },
+    ...(includeLegacyDependency ? [{ src: UNRELATED, dst: PROVIDER, rel: "depends_on" } as Specs.Edge] : []),
+    { src: PROVIDER, dst: PRIVATE_ROOT, rel: "decomposes" },
+    { src: CONSUMER, dst: CONSUMER_TDD, rel: "details" },
+    { src: SHARED, dst: SHARED_TDD, rel: "details" },
+    { src: UNRELATED, dst: UNRELATED_TDD, rel: "details" },
+    { src: PRIVATE_ENGINE, dst: PROVIDER_ENGINE_TDD, rel: "details" },
+    ...(options.sharedEngineDesign ? [{
+      src: PRIVATE_ENGINE_SUPPORT, dst: PROVIDER_ENGINE_TDD, rel: "details",
+    } satisfies Specs.Edge] : []),
+    { src: ROOT_TEST, dst: MODULE_TEST_TDD, rel: "details" },
+    { src: PRIVATE_TEST, dst: PRIVATE_TEST_TDD, rel: "details" },
+  ];
+  const artifacts: Specs.ArtifactBinding[] = [
+    { tdd: CONSUMER_TDD_FILE, owner: CONSUMER_TDD, target: "src/consumer.ts" },
+    { tdd: SHARED_TDD_FILE, owner: SHARED_TDD, target: "src/shared.ts" },
+    { tdd: UNRELATED_TDD_FILE, owner: UNRELATED_TDD, target: "src/unrelated.ts" },
+    { tdd: PROVIDER_ENGINE_TDD_FILE, owner: PROVIDER_ENGINE_TDD, target: "src/provider/private-engine.ts" },
+    { tdd: MODULE_TEST_TDD_FILE, owner: MODULE_TEST_TDD, target: "tests/product-module.test.ts" },
+    { tdd: PRIVATE_TEST_TDD_FILE, owner: PRIVATE_TEST_TDD, target: "tests/provider-private.test.ts" },
+  ];
+  const testCoverage: Specs.TestCoverage[] = [
+    {
+      test: ROOT_TEST,
+      kind: "module",
+      subjects: [...rootTestSubjects],
+      testTdds: [MODULE_TEST_TDD_FILE],
+      childTests: [PRIVATE_TEST],
+      unitTargets: [
+        `${CONSUMER_TDD}:TEST`,
+        `${SHARED_TDD}:TEST`,
+        `${UNRELATED_TDD}:TEST`,
+        `${PROVIDER_ENGINE_TDD}:TEST`,
+      ],
+      requiredRuns: [{
+        id: "module_context_context_tests",
+        testTdd: MODULE_TEST_TDD_FILE,
+        scenario: ROOT_TEST,
+      }],
+    },
+    {
+      test: PRIVATE_TEST,
+      kind: "module",
+      subjects: options.sharedEngineDesign ? [PRIVATE_ENGINE, PRIVATE_ENGINE_SUPPORT] : [PRIVATE_ENGINE],
+      testTdds: [PRIVATE_TEST_TDD_FILE],
+      childTests: [],
+      unitTargets: [`${PROVIDER_ENGINE_TDD}:TEST`],
+      requiredRuns: [{
+        id: "module_provider_private",
+        testTdd: PRIVATE_TEST_TDD_FILE,
+        scenario: PRIVATE_TEST,
+      }],
+    },
+  ];
+  const interfaceExports: Specs.Snapshot["interfaceExports"] = [{
+    boundary: PROVIDER,
+    symbol: "publicCall",
+    definition: PROVIDER,
+    implementation: PRIVATE_ENGINE,
+    contractSha256: sha256(providerInterface),
+  }];
+  const dependencyUses: Specs.Snapshot["dependencyUses"] = [
+    {
+      consumer: CONSUMER,
+      provider: PROVIDER,
+      symbols: ["publicCall"],
+      boundaryConsumer: CONSUMER,
+      boundaryProvider: PROVIDER,
+    },
+    ...(includeLegacyDependency ? [{
+      consumer: UNRELATED,
+      provider: PROVIDER,
+      symbols: ["publicCall"],
+      boundaryConsumer: UNRELATED,
+      boundaryProvider: PROVIDER,
+    }] : []),
+  ];
+  const documents = [
+    prd,
+    rootFsd,
+    privateFsd,
+    consumerTdd,
+    sharedTdd,
+    unrelatedTdd,
+    providerEngineTdd,
+    moduleTestTdd,
+    privateTestTdd,
+  ];
+  return {
+    snapshot: snapshotFromParts({
+      project,
+      version,
+      documents,
+      edges,
+      artifacts,
+      testCoverage,
+      interfaceExports,
+      dependencyUses,
+    }),
+    prdContent: prd.document.content,
+    providerInterface,
+  };
+}
+
+function chunkSourceRef(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+): Specs.ChunkSourceRef {
+  const chunk = snapshot.chunks.find((candidate) => candidate.id === id);
+  if (chunk === undefined) throw new Error(`missing chunk ${id}`);
+  const document = snapshot.documents.find((candidate) => candidate.file === chunk.file);
+  const range = document?.chunks.find((candidate) => candidate.id === id);
+  if (document === undefined || range === undefined) throw new Error(`missing source range ${id}`);
+  return {
+    file: chunk.file,
+    documentSha256: document.sha256,
+    range: { ...range },
+  };
+}
+
+function emptyGraphDelta(): Specs.GraphDelta {
+  return {
+    nodes: { set: [], remove: [] },
+    add: [],
+    remove: [],
+    artifactBindings: { set: [], removeOwners: [] },
+    testCoverage: { set: [], removeTests: [] },
+    interfaceExports: { set: [], remove: [] },
+    dependencyUses: { set: [], remove: [] },
+  };
+}
+
+function projectArchivedChange(input: Parameters<typeof proposeSpecChange>[0]) {
+  const { before, changes, validation } = input;
+  const previous = before.history?.batches ?? [];
+  // Model an archived batch in memory. The history reader derives the actual
+  // candidate and report from the recorded decision and immutable prestate.
+  const archived: Omit<Specs.ChangeBatch, "id"> = {
+    baseRevision: before.revision,
+    changes,
+    validation,
+    candidateSemanticRevision: before.semantic.revision,
+    reportFingerprint: validation.policy.fingerprint,
+  };
+  const id = "chg-" + expectOk(hashChangeBatch(archived), "bind archived fixture batch");
+  const history: Specs.ChangeHistory = {
+    protocol: "spec-change/1",
+    basedOnRevision: before.history?.basedOnRevision ?? before.revision,
+    batches: [...previous, { ...archived, id }],
+  };
+  return projectHistoricalSpecChange({ before, history, batchIndex: previous.length, changes });
+}
+
+function providerChangeSet(
+  before: Specs.Snapshot,
+  after: Specs.Snapshot,
+): Specs.ChangeSet {
+  const provider = after.chunks.find((chunk) => chunk.id === PROVIDER);
+  if (provider === undefined) throw new Error("provider missing after change");
+  return {
+    decisions: [{
+      id: PROVIDER,
+      action: "modify",
+      before: chunkSourceRef(before, PROVIDER),
+      content: provider.content,
+      reason: "provider contract changed",
+    }],
+    graph: {
+      ...emptyGraphDelta(),
+      remove: [{ src: UNRELATED, dst: PROVIDER, rel: "depends_on" }],
+    },
+  };
+}
+
+function withMigrationGraph(input: {
+  active: Specs.Snapshot;
+  sourceDocuments: FixtureDocument[];
+  sourceEdges: Specs.Edge[];
+  label: string;
+}): Specs.Snapshot {
+  const migrated = clone(input.active);
+  const sourceChunks = input.sourceDocuments
+    .flatMap((document) => document.chunks)
+    .sort((left, right) => left.id.localeCompare(right.id, "en"));
+  const sourceDocuments = input.sourceDocuments
+    .map((document) => document.document)
+    .sort((left, right) => left.file.localeCompare(right.file, "en"));
+  migrated.migration = {
+    protocol: "spec-migration/1",
+    baselineFingerprint: sha256(`migration baseline ${input.label}`),
+    sourceChunks,
+    sourceEdges: sortEdges(input.sourceEdges),
+    sourceDocuments,
+    sourceTestCoverage: [],
+    sourceInterfaceExports: [],
+    sourceDependencyUses: [],
+    artifacts: [],
+    auxiliaryFiles: [],
+    dispositions: {
+      protocol: "spec-migration/1",
+      chunks: [],
+      artifacts: [],
+      auxiliary_files: [],
+    },
+    observation: {
+      revision: sha256(`migration observation ${input.label}`),
+      hostCommit: `host-${input.label}`,
+      docsCommit: `docs-${input.label}`,
+      specRevision: sha256(`migration spec ${input.label}`),
+      configRevision: sha256(`migration config ${input.label}`),
+    },
+    expectedArtifacts: [],
+    authorizedEffects: [],
+    artifactStates: [],
+  };
+  return rehashSnapshot(migrated);
+}
+
+function migrationSourceRef(
+  snapshot: Specs.Snapshot,
+  id: Protocol.ChunkId,
+): Specs.ChunkSourceRef {
+  const migration = snapshot.migration;
+  const chunk = migration?.sourceChunks.find((candidate) => candidate.id === id);
+  const document = migration?.sourceDocuments.find((candidate) => candidate.file === chunk?.file);
+  const range = document?.chunks.find((candidate) => candidate.id === id);
+  if (chunk === undefined || document === undefined || range === undefined) {
+    throw new Error(`migration source missing: ${id}`);
+  }
+  return {
+    file: chunk.file,
+    documentSha256: document.sha256,
+    range: { ...range },
+  };
+}
+
+function migrationImpactDocuments(
+  version: Protocol.VersionRef,
+  options: { sameActiveIds: boolean },
+): { documents: FixtureDocument[]; provider: Protocol.ChunkId; consumer: Protocol.ChunkId } {
+  const provider = options.sameActiveIds ? PROVIDER : MIGRATION_PROVIDER;
+  const consumer = options.sameActiveIds ? CONSUMER : MIGRATION_CONSUMER;
+  const root = options.sameActiveIds ? "[FSD]-migration_same_parent" : MIGRATION_FSD;
+  const file = options.sameActiveIds
+    ? "fsd/[FSD]-migration_same_parent.md"
+    : "fsd/[FSD]-migration_impact.md";
+  const prd = fixtureDocument("prd/[PRD]-migration_impact.md", version, "# migration PRD\n", [
+    {
+      id: MIGRATION_PRD,
+      layer: "prd",
+      containingChunk: null,
+      role: "root",
+      raw: chunkRaw(MIGRATION_PRD, "Migration impact", "immutable migration root\n"),
+    },
+    {
+      id: MIGRATION_PROVIDER_REQ,
+      layer: "prd",
+      containingChunk: MIGRATION_PRD,
+      role: "responsibility",
+      raw: chunkRaw(MIGRATION_PROVIDER_REQ, "Old provider origin", "OLD_PROVIDER_ORIGIN\n"),
+    },
+    {
+      id: MIGRATION_CONSUMER_REQ,
+      layer: "prd",
+      containingChunk: MIGRATION_PRD,
+      role: "responsibility",
+      raw: chunkRaw(MIGRATION_CONSUMER_REQ, "Old consumer origin", "OLD_CONSUMER_ORIGIN\n"),
+    },
+  ]);
+  const fsd = fixtureDocument(file, version, "# migration FSD\n", [
+    {
+      id: root,
+      layer: "fsd",
+      containingChunk: null,
+      role: "root",
+      raw: chunkRaw(root, "Old parent", "OLD_PARENT_BOUNDARY\n### 对外接口\nexport interface OldParent {}\n"),
+    },
+    {
+      id: provider,
+      layer: "fsd",
+      containingChunk: root,
+      role: "responsibility",
+      raw: chunkRaw(provider, "Old provider", "OLD_MIGRATION_PROVIDER_CONTENT\n### 对外接口\nexport function oldProvider(): void;\n"),
+    },
+    {
+      id: consumer,
+      layer: "fsd",
+      containingChunk: root,
+      role: "responsibility",
+      raw: chunkRaw(consumer, "Old downstream", "OLD_MIGRATION_DOWNSTREAM\n### 对外接口\nexport function oldConsumer(): void;\n"),
+    },
+  ]);
+  return { documents: [prd, fsd], provider, consumer };
+}
+
+function makeGraphScaleSnapshot(input: {
+  mode: "diamond" | "chain";
+  count?: number;
+  cycle?: boolean;
+  project?: Protocol.ProjectContext;
+  version?: Protocol.VersionRef;
+}): { snapshot: Specs.Snapshot; start: Protocol.ChunkId; last: Protocol.ChunkId } {
+  const project = input.project ?? defaultProject("D:/scale-fixture");
+  const version = input.version ?? VERSION;
+  const prd = fixtureDocument("prd/[PRD]-scale.md", version, "# scale\n", [{
+    id: "[PRD]-scale",
+    layer: "prd",
+    containingChunk: null,
+    role: "root",
+    raw: chunkRaw("[PRD]-scale", "Scale", "scale root\n"),
+  }]);
+  const count = input.mode === "diamond" ? 47 : (input.count ?? 192);
+  const nodeIds = Array.from(
+    { length: count },
+    (_, index) => `[FSD]-scale:node_${String(index).padStart(3, "0")}` as Protocol.ChunkId,
+  );
+  const fsd = fixtureDocument("fsd/[FSD]-scale.md", version, "# scale fsd\n", [
+    {
+      id: "[FSD]-scale",
+      layer: "fsd",
+      containingChunk: null,
+      role: "root",
+      raw: chunkRaw("[FSD]-scale", "Scale FSD", "scale module\n### 对外接口\n"),
+    },
+    ...nodeIds.map((id): FixtureChunkDefinition => ({
+      id,
+      layer: "fsd",
+      containingChunk: "[FSD]-scale",
+      role: "responsibility",
+      raw: chunkRaw(id, id, `node ${id}\n### 对外接口\nexport function ${id.slice(-8).replace(/[^a-zA-Z0-9_]/g, "_")}(): void;\n`),
+    })),
+  ]);
+  const edges: Specs.Edge[] = [
+    { src: "[PRD]-scale", dst: "[FSD]-scale", rel: "derives" },
+    ...nodeIds.map((id): Specs.Edge => ({ src: "[PRD]-scale", dst: id, rel: "derives" })),
+  ];
+  if (input.mode === "diamond") {
+    let previous = [nodeIds[0]!];
+    for (let layer = 0; layer < 23; layer += 1) {
+      const current = [nodeIds[1 + layer * 2]!, nodeIds[2 + layer * 2]!];
+      for (const consumer of current) {
+        for (const provider of previous) edges.push({ src: consumer, dst: provider, rel: "depends_on" });
+      }
+      previous = current;
+    }
+    if (input.cycle === true) {
+      edges.push({ src: nodeIds[0]!, dst: nodeIds[nodeIds.length - 1]!, rel: "depends_on" });
+    }
+  } else {
+    for (let index = 1; index < nodeIds.length; index += 1) {
+      edges.push({ src: nodeIds[index]!, dst: nodeIds[index - 1]!, rel: "depends_on" });
+    }
+  }
+  return {
+    snapshot: snapshotFromParts({ project, version, documents: [prd, fsd], edges }),
+    start: nodeIds[0]!,
+    last: nodeIds[nodeIds.length - 1]!,
+  };
+}
+
+function reversionSnapshot(
+  snapshot: Specs.Snapshot,
+  version: Protocol.VersionRef,
+): Specs.Snapshot {
+  const next = clone(snapshot);
+  next.version = canonicalVersion(version);
+  next.documents = next.documents.map((document) => ({
+    ...document,
+    version: canonicalVersion(version),
+  }));
+  next.chunks = next.chunks.map((chunk) => ({
+    ...chunk,
+    source: { ...chunk.source, version: canonicalVersion(version) },
+  }));
+  return rehashSnapshot(next);
+}
+
+function layoutFor(
+  version: Protocol.VersionRef,
+  migration = false,
+): Specs.LayoutView {
+  if (version.kind === "baseline") {
+    return {
+      version: { kind: "baseline" },
+      documentsRoot: "project-docs/docs",
+      graphPath: "project-docs/.meta/specgraph.yaml",
+      indexPath: "project-docs/.meta/chunks-index.yaml",
+      historyPath: null,
+      migrationPath: null,
+      retiringPath: "project-docs/.meta/spec-retiring/baseline.json",
+    };
+  }
+  return {
+    version: canonicalVersion(version),
+    documentsRoot: `project-docs/versions/${version.id}`,
+    graphPath: `project-docs/.meta/specgraph-${version.id}.yaml`,
+    indexPath: `project-docs/.meta/chunks-index-${version.id}.yaml`,
+    historyPath: `project-docs/.meta/spec-history/${version.id}.json`,
+    migrationPath: migration ? `project-docs/.meta/spec-migration/${version.id}.json` : null,
+    retiringPath: `project-docs/.meta/spec-retiring/${version.id}.json`,
+  };
+}
+
+function validationFor(
+  snapshot: Specs.Snapshot,
+  stage: Specs.ValidationInput["stage"],
+  pendingAllowed: boolean,
+  required: Protocol.ChunkId[],
+): Specs.ValidationInput {
+  return {
+    stage,
+    required: [...required],
+    pendingAllowed,
+    policy: {
+      profile: snapshot.profile,
+      configuredPolicy: {
+        generationReceipts: "block",
+        targetFileExistence: "block",
+        derivesResidue: "block",
+        artifactScopes: [],
+      },
+      strictCore: true,
+      fingerprint: POLICY_SHA256,
+    },
+  };
+}
+
+function migrationMutation(snapshot: Specs.Snapshot): Specs.MutationSnapshot {
+  const migration = snapshot.migration;
+  if (migration === undefined || snapshot.version.kind !== "version") {
+    throw new Error("migration mutation requires a version snapshot with migration source");
+  }
+  const layout = layoutFor(snapshot.version, true);
+  const profileState: Specs.ProfileState = {
+    persisted: "legacy-v019",
+    view: "spec-evolution/1",
+    sourceFingerprint: sha256("legacy profile source"),
+    transition: {
+      from: "legacy-v019",
+      to: "spec-evolution/1",
+      migrationRevision: migration.baselineFingerprint,
+    },
+  };
+  const emptySemantic = rehashSnapshot({
+    profile: "spec-evolution/1",
+    project: clone(snapshot.project),
+    version: canonicalVersion(snapshot.version),
+    revision: ZERO_SHA256,
+    chunks: [],
+    edges: [],
+    documents: [],
+    artifacts: [],
+    testCoverage: [],
+    interfaceExports: [],
+    dependencyUses: [],
+    retiring: [],
+  });
+  const absent = (
+    path: Protocol.ProjectPath,
+    role: Specs.StorageRole,
+    version: Protocol.VersionRef | null,
+  ): Specs.StorageEntry => ({
+    path,
+    key: { role, version: version === null ? null : canonicalVersion(version), file: null },
+    state: "absent",
+  });
+  const storage = rehashStorage({
+    protocol: "spec-storage/1",
+    project: clone(snapshot.project),
+    layout: { view: layout, profilePath: "project-docs/.meta/profile.json" },
+    completeRoots: [{
+      version: canonicalVersion(snapshot.version),
+      role: "document",
+      root: layout.documentsRoot,
+      filePaths: [],
+    }],
+    entries: [
+      absent(layout.graphPath, "graph", snapshot.version),
+      absent(layout.indexPath, "index", snapshot.version),
+      absent(layout.historyPath!, "history", snapshot.version),
+      absent(layout.migrationPath!, "migration", snapshot.version),
+      absent(layout.retiringPath, "retiring", snapshot.version),
+      absent("project-docs/.meta/profile.json", "profile", null),
+    ].sort((left, right) => left.path.localeCompare(right.path, "en")),
+    fingerprint: ZERO_SHA256,
+  });
+  const policy = validationFor(snapshot, "fsd", true, []).policy;
+  const empty = rehashMutation({
+    semantic: emptySemantic,
+    storage,
+    policy,
+    profileState,
+    history: null,
+    revision: ZERO_SHA256,
+  });
+  const materialized = expectOk(materializeSpecStorage({
+    before: empty,
+    after: snapshot,
+    history: null,
+    profileState,
+  }), "materialize migration mutation");
+  return rehashMutation({
+    semantic: clone(snapshot),
+    storage: materialized.storage,
+    policy,
+    profileState,
+    history: null,
+    revision: ZERO_SHA256,
+  });
+}
+
+function emptyMutation(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionRef,
+): Specs.MutationSnapshot {
+  const profileBytes = new Uint8Array(Buffer.from(
+    '{"basedOnVersion":null,"profile":"spec-evolution/1","schema":"ait-project-profile/1"}\n',
+    "utf8",
+  ));
+  const profileSha = sha256(profileBytes);
+  const layout = layoutFor(version);
+  const emptySemantic = rehashSnapshot({
+    profile: "spec-evolution/1",
+    project: clone(project),
+    version: canonicalVersion(version),
+    revision: ZERO_SHA256,
+    chunks: [],
+    edges: [],
+    documents: [],
+    artifacts: [],
+    testCoverage: [],
+    interfaceExports: [],
+    dependencyUses: [],
+    retiring: [],
+  });
+  const absent = (
+    path: Protocol.ProjectPath,
+    role: Specs.StorageRole,
+  ): Specs.StorageEntry => ({
+    path,
+    key: { role, version: canonicalVersion(version), file: null },
+    state: "absent",
+  });
+  const entries: Specs.StorageEntry[] = [
+    absent(layout.graphPath, "graph"),
+    absent(layout.indexPath, "index"),
+    absent(layout.retiringPath, "retiring"),
+    {
+      path: "project-docs/.meta/profile.json",
+      key: { role: "profile", version: null, file: null },
+      state: "loaded",
+      sha256: profileSha,
+      bytes: profileBytes,
+    },
+  ];
+  if (layout.historyPath !== null) entries.push(absent(layout.historyPath, "history"));
+  const storage = rehashStorage({
+    protocol: "spec-storage/1",
+    project: clone(project),
+    layout: { view: layout, profilePath: "project-docs/.meta/profile.json" },
+    completeRoots: [{
+      version: canonicalVersion(version),
+      role: "document",
+      root: layout.documentsRoot,
+      filePaths: [],
+    }],
+    entries: entries.sort((a, b) => a.path.localeCompare(b.path, "en")),
+    fingerprint: ZERO_SHA256,
+  });
+  return rehashMutation({
+    semantic: emptySemantic,
+    storage,
+    policy: {
+      profile: "spec-evolution/1",
+      configuredPolicy: {
+        generationReceipts: "block",
+        targetFileExistence: "block",
+        derivesResidue: "block",
+        artifactScopes: [],
+      },
+      strictCore: true,
+      fingerprint: POLICY_SHA256,
+    },
+    profileState: {
+      persisted: "spec-evolution/1",
+      view: "spec-evolution/1",
+      sourceFingerprint: profileSha,
+      transition: null,
+    },
+    history: null,
+    revision: ZERO_SHA256,
+  });
+}
+
+describe("unit_graph_queries | bounded origin-aware impact", () => {
+  it("propagates provider changes and a deleted old edge with distinct old/new evidence", () => {
+    const before = makeRichSnapshot(defaultProject(), {
+      providerVariant: "old",
+      includeLegacyDependency: true,
+    }).snapshot;
+    const after = makeRichSnapshot(defaultProject(), {
+      providerVariant: "new",
+      includeLegacyDependency: false,
+    }).snapshot;
+    const changes = providerChangeSet(before, after);
+    const impact = expectOk(queryImpact({ before, after, changes }), "query provider impact");
+    const affected = new Map(impact.affected.map((item) => [item.chunk, item]));
+    expect(affected.has(CONSUMER)).toBe(true);
+    expect(affected.has(UNRELATED)).toBe(true);
+    expect(affected.get(CONSUMER)?.origins).toEqual([REQUIREMENTS[2], REQUIREMENTS[3]]);
+    expect(affected.get(UNRELATED)?.origins).toEqual(
+      expect.arrayContaining([REQUIREMENTS[2], REQUIREMENTS[3], REQUIREMENTS[6]]),
+    );
+    expect(impact.beforeEdges).toContainEqual({ src: UNRELATED, dst: PROVIDER, rel: "depends_on" });
+    expect(impact.afterEdges).not.toContainEqual({ src: UNRELATED, dst: PROVIDER, rel: "depends_on" });
+    expect(impact.affected.flatMap((item) => item.reasons).some((reason) =>
+      reason.includes('"view":"before"') && reason.includes(UNRELATED))).toBe(true);
+    expect(expectOk(contextAnalyzeImpact({ before, after, changes }), "context impact alias"))
+      .toEqual(impact);
+    expect(expectOk(queryImpact({ before, after, changes }), "repeat provider impact"))
+      .toEqual(impact);
+
+    const differentVersion = reversionSnapshot(after, { kind: "version", id: "v0.22" });
+    const stale = expectFailure(queryImpact({ before, after: differentVersion, changes }), "different version impact");
+    expect(stale.code).toBe("STALE_INPUT");
+  });
+
+  it("applies a legal relation-only change and reports its exact old and current impact", () => {
+    const before = continuationMutation();
+    const edge: Specs.Edge = { src: ISOLATION_B, dst: `${FSD_ROOT}:a`, rel: "derives" };
+    const add: Specs.ChangeSet = { decisions: [], graph: { ...emptyGraphDelta(), add: [edge] } };
+    const original = JSON.stringify(before);
+    const byIdentity = (snapshot: Specs.Snapshot): Specs.Snapshot => ({
+      ...snapshot,
+      documents: [...snapshot.documents].sort((a, b) => a.file.localeCompare(b.file, "en")),
+      chunks: [...snapshot.chunks].sort((a, b) => a.id.localeCompare(b.id, "en")),
+      artifacts: [...snapshot.artifacts].sort((a, b) => (a.tdd ?? "").localeCompare(b.tdd ?? "", "en")),
+      testCoverage: sortCoverage(snapshot.testCoverage),
+      edges: sortEdges(snapshot.edges),
+    });
+    const expected = byIdentity(before.semantic);
+    const applied = expectOk(proposeSpecChange({ before, changes: add,
+      validation: validationFor(before.semantic, "fsd", true, [FSD_ROOT]) }), "add a second real PRD origin with no body changes");
+    expect(applied.report.passed, JSON.stringify(applied.report.issues)).toBe(true);
+    const actual = byIdentity(applied.after.semantic);
+    expect(actual.documents).toEqual(expected.documents);
+    expect(actual.chunks).toEqual(expected.chunks);
+    expect(actual.artifacts).toEqual(expected.artifacts);
+    expect(actual.testCoverage).toEqual(expected.testCoverage);
+    expect(applied.after.semantic.continuation).toBeUndefined();
+    expect(applied.after.semantic.retiring).toEqual([]);
+    expect(actual.edges).toEqual(sortEdges([...expected.edges, edge]));
+    expect(applied.history.batches.at(-1)?.changes.decisions).toEqual([]);
+
+    const added = expectOk(queryImpact({ before: before.semantic, after: applied.after.semantic, changes: add }), "impact of the new relation");
+    expect(added.beforeEdges).not.toContainEqual(edge);
+    expect(added.afterEdges).toContainEqual(edge);
+    expect(added.affected.find((item) => item.chunk === CONT_A_ROOT)?.origins).toContain(ISOLATION_B);
+    expect(added.affected.map((item) => item.chunk)).not.toContain("[TDD]-isolated_b");
+
+    const remove: Specs.ChangeSet = { decisions: [], graph: { ...emptyGraphDelta(), remove: [edge] } };
+    const restored = expectOk(proposeSpecChange({ before: applied.after, changes: remove,
+      validation: validationFor(applied.after.semantic, "fsd", true, [FSD_ROOT]) }), "remove the extra origin while preserving the original");
+    expect(restored.report.passed, JSON.stringify(restored.report.issues)).toBe(true);
+    expect(byIdentity(restored.after.semantic)).toEqual(expected);
+    const removed = expectOk(queryImpact({ before: applied.after.semantic, after: restored.after.semantic, changes: remove }), "impact of the removed relation");
+    expect(removed.beforeEdges).toContainEqual(edge);
+    expect(removed.afterEdges).not.toContainEqual(edge);
+    expect(removed.affected.find((item) => item.chunk === CONT_A_ROOT)?.origins).toContain(ISOLATION_B);
+    expect(removed.affected.map((item) => item.chunk)).not.toContain("[TDD]-isolated_b");
+    expect(JSON.stringify(before)).toBe(original);
+  });
+
+  it("rejects direct removal and a candidate that removes the last structural parent of a current file", () => {
+    const before = continuationMutation();
+    const original = JSON.stringify(before);
+    const validation = validationFor(before.semantic, "tdd", false, [CONT_A_ROOT]);
+    const proposals: Specs.ChangeSet[] = [
+      { decisions: [{ id: CONT_A_ROOT, action: "delete", before: chunkSourceRef(before.semantic, CONT_A_ROOT),
+        reason: "attempt to delete an existing identity" }], graph: emptyGraphDelta() },
+      { decisions: [], graph: { ...emptyGraphDelta(), nodes: { set: [], remove: [CONT_A_ROOT] } } },
+      { decisions: [], graph: { ...emptyGraphDelta(), artifactBindings: { set: [], removeOwners: [CONT_A_ROOT] } } },
+      { decisions: [], graph: { ...emptyGraphDelta(), testCoverage: { set: [], removeTests: [CONT_A_UNIT_TEST] } } },
+    ];
+    for (const changes of proposals) {
+      const rejected = expectFailure(proposeSpecChange({ before, validation, changes }), "remove a current identity or binding");
+      expect(rejected.code).toBe("MUTATION_CONFLICT");
+      expect(rejected.details?.effect).toBe("none");
+    }
+    const orphan = expectOk(proposeSpecChange({ before, validation, changes: { decisions: [], graph: {
+      ...emptyGraphDelta(), remove: [{ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" }],
+    } } }), "inspect an invalid candidate with no structural parent");
+    expect(orphan.report.passed).toBe(false);
+    expect(orphan.report.issues).toEqual(expect.arrayContaining([expect.objectContaining({ chunk: CONT_A_ROOT, severity: "block" })]));
+    expect(orphan.writes.changes).toEqual([]);
+    expect(orphan.after.semantic.chunks.find((chunk) => chunk.id === CONT_A_ROOT)).toBeDefined();
+    expect(orphan.after.semantic.continuation).toBeUndefined();
+    expect(orphan.after.semantic.retiring).toEqual([]);
+    expect(JSON.stringify(before)).toBe(original);
+  });
+
+  it("blocks a new same-parent dependency cycle in the candidate graph", () => {
+    const before = continuationMutation(makePrdIsolationSnapshot({ dependency: true }));
+    const consumer = `${FSD_ROOT}:b`;
+    const provider = `${FSD_ROOT}:a`;
+    const changes: Specs.ChangeSet = { decisions: [], graph: {
+      ...emptyGraphDelta(),
+      add: [{ src: consumer, dst: provider, rel: "depends_on" }],
+      interfaceExports: { set: [{ boundary: provider, symbol: "callA", definition: provider, implementation: CONT_A_PARENT }], remove: [] },
+      dependencyUses: { set: [{ consumer: `${FSD_ROOT}-b:impl`, provider, symbols: ["callA"],
+        boundaryConsumer: consumer, boundaryProvider: provider }], remove: [] },
+    } };
+    const original = JSON.stringify(before);
+    const candidate = expectOk(proposeSpecChange({ before, changes,
+      validation: validationFor(before.semantic, "fsd", true, [provider, consumer]) }), "inspect a cycle in the new graph");
+    expect(candidate.report.passed).toBe(false);
+    expect(candidate.report.issues.some((issue) => issue.code === "DEPENDENCY_CYCLE" && issue.severity === "block")).toBe(true);
+    expect(candidate.writes.changes).toEqual([]);
+    expect(JSON.stringify(before)).toBe(original);
+  });
+
+  it("handles a 49-node acyclic diamond without enumerating its exponential paths", () => {
+    const fixture = makeGraphScaleSnapshot({ mode: "diamond" });
+    expect(fixture.snapshot.chunks).toHaveLength(49);
+    const traced = expectOk(traceImpact({
+      before: fixture.snapshot,
+      current: fixture.snapshot,
+      changed: [fixture.start],
+      changedEdges: [],
+    }), "trace 49-node diamond");
+    expect(traced.issues).toEqual([]);
+    expect(traced.affected).toHaveLength(46);
+    expect(traced.affected.some((item) => item.chunk === fixture.last)).toBe(true);
+    const dependencyEdges = fixture.snapshot.edges.filter((edge) => edge.rel === "depends_on");
+    expect(traced.reasons.length).toBeLessThanOrEqual(dependencyEdges.length * 2);
+    expect(Object.keys(traced.reasons[0] ?? {}).sort()).toEqual([
+      "from",
+      "origin",
+      "relation",
+      "to",
+      "view",
+    ]);
+    const serialized = JSON.stringify(traced);
+    expect(serialized).not.toContain('"paths"');
+    expect(serialized).not.toContain('"via"');
+    expect(serialized.length).toBeLessThan(100_000);
+    expect(JSON.parse(serialized)).toEqual(traced);
+  });
+
+  it("walks a deep dependency chain without a fixed module-depth limit", () => {
+    const fixture = makeGraphScaleSnapshot({ mode: "chain", count: 256 });
+    const traced = expectOk(traceImpact({
+      before: fixture.snapshot,
+      current: fixture.snapshot,
+      changed: [fixture.start],
+      changedEdges: [],
+    }), "trace deep graph");
+    expect(traced.issues).toEqual([]);
+    expect(traced.affected).toHaveLength(255);
+    expect(traced.affected.at(-1)?.chunk).toBe(fixture.last);
+  });
+
+  it("diagnoses historical cycles and rejects stale one-view edge claims", () => {
+    const cycle = makeGraphScaleSnapshot({ mode: "diamond", cycle: true });
+    const traced = expectOk(traceImpact({
+      before: cycle.snapshot,
+      current: cycle.snapshot,
+      changed: [cycle.start],
+      changedEdges: [],
+    }), "trace historical cycle");
+    expect(traced.affected).toEqual([]);
+    expect(traced.reasons).toEqual([]);
+    expect(traced.issues.some((issue) => issue.code === "DEPENDENCY_CYCLE")).toBe(true);
+
+    const edge = cycle.snapshot.edges.find((candidate) => candidate.rel === "depends_on");
+    if (edge === undefined) throw new Error("cycle fixture dependency missing");
+    const staleEdge = expectFailure(traceImpact({
+      before: makeGraphScaleSnapshot({ mode: "diamond" }).snapshot,
+      current: makeGraphScaleSnapshot({ mode: "diamond" }).snapshot,
+      changed: [],
+      changedEdges: [{ view: "before", edge }],
+    }), "unchanged edge cannot be a before-only delta");
+    expect(staleEdge.code).toBe("STALE_INPUT");
+  });
+
+  it("traces a source-only migration delete through old edges to its active replacement without ghosts", () => {
+    const active = makeRichSnapshot(defaultProject("D:/migration-delete-impact")).snapshot;
+    const source = migrationImpactDocuments(active.version, { sameActiveIds: false });
+    const sourceEdges: Specs.Edge[] = [
+      { src: MIGRATION_PRD, dst: MIGRATION_FSD, rel: "derives" },
+      { src: MIGRATION_PROVIDER_REQ, dst: source.provider, rel: "derives" },
+      { src: MIGRATION_CONSUMER_REQ, dst: source.consumer, rel: "derives" },
+      { src: source.consumer, dst: source.provider, rel: "depends_on" },
+    ];
+    const semantic = withMigrationGraph({
+      active,
+      sourceDocuments: source.documents,
+      sourceEdges,
+      label: "source-only-delete-impact",
+    });
+    const before = migrationMutation(semantic);
+    const migrationProvider = semantic.migration?.sourceChunks.find((chunk) => chunk.id === source.provider);
+    if (migrationProvider === undefined) throw new Error("migration provider source missing");
+    const changes: Specs.ChangeSet = {
+      decisions: [{
+        id: source.provider,
+        action: "delete",
+        before: migrationSourceRef(semantic, source.provider),
+        reason: "replace the immutable source-only provider with the active provider",
+      }],
+      graph: emptyGraphDelta(),
+      migration: {
+        protocol: "spec-migration/1",
+        chunks: [{
+          source_id: source.provider,
+          before_hash: migrationProvider.source.sha256,
+          action: "replace",
+          target_ids: [PROVIDER],
+          reason: "active provider replaces the legacy source-only provider",
+        }],
+        artifacts: [],
+        auxiliary_files: [],
+      },
+    };
+    const proposal = expectOk(projectArchivedChange({
+      before,
+      changes,
+      validation: validationFor(semantic, "fsd", true, [source.provider]),
+    }), "propose source-only migration delete");
+    expect(proposal.after.semantic.chunks.some((chunk) =>
+      chunk.id === source.provider || chunk.id === source.consumer)).toBe(false);
+    expect(proposal.after.semantic.retiring.some((slice) =>
+      slice.roots.includes(source.provider) &&
+      slice.chunks.some((chunk) => chunk.id === source.consumer))).toBe(true);
+
+    const impact = expectOk(queryImpact({
+      before: before.semantic,
+      after: proposal.after.semantic,
+      changes,
+    }), "query source-only migration delete impact");
+    expect(impact.afterEdges.some((edge) =>
+      edge.src === source.provider || edge.dst === source.provider ||
+      edge.src === source.consumer || edge.dst === source.consumer)).toBe(false);
+    const affected = new Map(impact.affected.map((item) => [item.chunk, item]));
+    expect(affected.has(source.consumer)).toBe(true);
+    expect(affected.get(source.consumer)?.origins).toContain(MIGRATION_PROVIDER_REQ);
+    expect(affected.has(PROVIDER)).toBe(true);
+    expect(affected.get(PROVIDER)?.origins).toEqual(expect.arrayContaining([
+      MIGRATION_PROVIDER_REQ,
+      REQUIREMENTS[2],
+      REQUIREMENTS[3],
+    ]));
+    expect(impact.beforeEdges).toContainEqual({
+      src: source.consumer,
+      dst: source.provider,
+      rel: "depends_on",
+    });
+    expect([...impact.beforeEdges, ...impact.afterEdges]).not.toContainEqual({
+      src: source.provider,
+      dst: PROVIDER,
+      rel: "depends_on",
+    });
+    expect(impact.affected.flatMap((item) => item.reasons).some((reason) =>
+      reason.includes(source.provider) && reason.includes(PROVIDER))).toBe(false);
+  });
+
+  it("separates same-id active and migration graphs by Decision.before without a false union cycle", () => {
+    const activeDraft = makeRichSnapshot(defaultProject("D:/migration-same-id-impact")).snapshot;
+    activeDraft.edges = activeDraft.edges.filter((edge) =>
+      !(edge.src === CONSUMER && edge.dst === PROVIDER && edge.rel === "depends_on"));
+    activeDraft.edges.push({ src: PROVIDER, dst: CONSUMER, rel: "depends_on" });
+    activeDraft.edges = sortEdges(activeDraft.edges);
+    activeDraft.dependencyUses = [];
+    const active = rehashSnapshot(activeDraft);
+    const source = migrationImpactDocuments(active.version, { sameActiveIds: true });
+    const sourceEdges: Specs.Edge[] = [
+      { src: MIGRATION_PRD, dst: "[FSD]-migration_same_parent", rel: "derives" },
+      { src: MIGRATION_PROVIDER_REQ, dst: PROVIDER, rel: "derives" },
+      { src: MIGRATION_CONSUMER_REQ, dst: CONSUMER, rel: "derives" },
+      { src: CONSUMER, dst: PROVIDER, rel: "depends_on" },
+    ];
+    const semantic = withMigrationGraph({
+      active,
+      sourceDocuments: source.documents,
+      sourceEdges,
+      label: "same-id-opposite-edges",
+    });
+    const activeProvider = semantic.chunks.find((chunk) => chunk.id === PROVIDER);
+    const oldProvider = semantic.migration?.sourceChunks.find((chunk) => chunk.id === PROVIDER);
+    if (activeProvider === undefined || oldProvider === undefined) {
+      throw new Error("same-id provider fixture missing");
+    }
+    const activeRef = chunkSourceRef(semantic, PROVIDER);
+    const migrationRef = migrationSourceRef(semantic, PROVIDER);
+    expect(migrationRef.file).not.toBe(activeRef.file);
+    expect(migrationRef.range.sha256).not.toBe(activeRef.range.sha256);
+    expect(oldProvider.containingChunk).not.toBe(activeProvider.containingChunk);
+
+    const before = migrationMutation(semantic);
+    const changes: Specs.ChangeSet = {
+      decisions: [{
+        id: PROVIDER,
+        action: "modify",
+        before: migrationRef,
+        content: activeProvider.content,
+        reason: "the active same-id provider replaces the migration source bytes",
+      }],
+      graph: emptyGraphDelta(),
+      migration: {
+        protocol: "spec-migration/1",
+        chunks: [{
+          source_id: PROVIDER,
+          before_hash: oldProvider.source.sha256,
+          action: "replace",
+          target_ids: [PROVIDER],
+          reason: "same identity is retained only in the active graph",
+        }],
+        artifacts: [],
+        auxiliary_files: [],
+      },
+    };
+    const proposal = expectOk(projectArchivedChange({
+      before,
+      changes,
+      validation: validationFor(semantic, "fsd", true, [PROVIDER]),
+    }), "propose same-id migration modify");
+    expect(proposal.after.semantic.chunks.find((chunk) => chunk.id === PROVIDER)?.content)
+      .toBe(activeProvider.content);
+    expect(proposal.after.semantic.retiring.some((slice) =>
+      slice.chunks.some((chunk) =>
+        chunk.id === PROVIDER && chunk.content.includes("OLD_MIGRATION_PROVIDER_CONTENT"))))
+      .toBe(true);
+
+    const impact = expectOk(queryImpact({
+      before: before.semantic,
+      after: proposal.after.semantic,
+      changes,
+    }), "query same-id migration impact");
+    const affected = new Map(impact.affected.map((item) => [item.chunk, item]));
+    expect(affected.has(CONSUMER)).toBe(true);
+    expect(affected.has(PRIVATE_ROOT)).toBe(true);
+    expect(affected.get(CONSUMER)?.origins).toContain(MIGRATION_PROVIDER_REQ);
+    expect(affected.get(PRIVATE_ROOT)?.origins).toEqual(expect.arrayContaining([
+      REQUIREMENTS[2],
+      REQUIREMENTS[3],
+    ]));
+    expect(affected.has(PROVIDER)).toBe(true);
+    expect(affected.get(PROVIDER)?.origins).toEqual(expect.arrayContaining([
+      MIGRATION_PROVIDER_REQ,
+      REQUIREMENTS[2],
+      REQUIREMENTS[3],
+    ]));
+    expect(impact.beforeEdges).toContainEqual({ src: CONSUMER, dst: PROVIDER, rel: "depends_on" });
+    expect(impact.beforeEdges).toContainEqual({ src: PROVIDER, dst: CONSUMER, rel: "depends_on" });
+    expect(impact.afterEdges).toContainEqual({ src: PROVIDER, dst: CONSUMER, rel: "depends_on" });
+    expect(impact.afterEdges).not.toContainEqual({ src: CONSUMER, dst: PROVIDER, rel: "depends_on" });
+  });
+});
+
+function coverageDeltaFixture(
+  before: Specs.Snapshot,
+  after: Specs.Snapshot,
+  test = ROOT_TEST,
+): { before: Specs.Snapshot; after: Specs.Snapshot; changes: Specs.ChangeSet } {
+  const record = after.testCoverage.find((coverage) => coverage.test === test);
+  if (record === undefined) throw new Error(`coverage delta target is missing: ${test}`);
+  return { before, after, changes: { decisions: [], graph: {
+    ...emptyGraphDelta(), testCoverage: { set: [clone(record)], removeTests: [] },
+  } } };
+}
+
+function coverageAffectedIds(impact: ReturnType<typeof queryImpact>): Protocol.ChunkId[] {
+  return expectOk(impact, "coverage delta impact").affected.map((entry) => entry.chunk).sort();
+}
+
+const MODULE_DESIGN_IDS = [MODULE_TEST_TDD, `${MODULE_TEST_TDD}:internal`, `${MODULE_TEST_TDD}:TEST`].sort();
+
+describe("unit_graph_queries | actual test coverage deltas", () => {
+  it.each(["same value", "canonical member order"] as const)("coverage delta no-op %s has zero impact while an independent body change remains visible", (mode) => {
+    const before = makeRichSnapshot().snapshot;
+    const after = clone(before);
+    if (mode === "canonical member order") {
+      for (const coverage of after.testCoverage) {
+        coverage.subjects.reverse();
+        coverage.testTdds.reverse();
+        coverage.childTests.reverse();
+        coverage.unitTargets.reverse();
+        coverage.requiredRuns.reverse();
+      }
+    }
+    const input = coverageDeltaFixture(before, rehashSnapshot(after));
+    const original = JSON.stringify(input);
+    const impact = expectOk(queryImpact(input), "same coverage set");
+    expect(impact.affected).toEqual([]);
+    expect(expectOk(contextAnalyzeImpact(input), "same coverage Context alias")).toEqual(impact);
+    expect(JSON.stringify(input)).toBe(original);
+
+    const changed = makeRichSnapshot(defaultProject(), { providerVariant: "new" }).snapshot;
+    const independent = providerChangeSet(before, changed);
+    independent.graph.remove = [];
+    independent.graph.testCoverage.set = clone(changed.testCoverage);
+    const bodyImpact = expectOk(queryImpact({ before, after: changed, changes: independent }), "body change plus no-op coverage");
+    expect(bodyImpact.affected.map((entry) => entry.chunk)).toContain(CONSUMER_TDD);
+    expect(bodyImpact.affected.find((entry) => entry.chunk === CONSUMER_TDD)?.origins)
+      .toEqual(expect.arrayContaining([REQUIREMENTS[2], REQUIREMENTS[3]]));
+  });
+
+  it.each(["subjects", "childTests", "unitTargets"] as const)("coverage delta %s additions/removals preserve unchanged members and the actual old/current side", (field) => {
+    const full = makeRichSnapshot().snapshot;
+    const removed = field === "subjects" ? UNRELATED
+      : field === "childTests" ? PRIVATE_TEST : `${UNRELATED_TDD}:TEST`;
+    const narrowed = clone(full);
+    const narrowedRecord = narrowed.testCoverage.find((coverage) => coverage.test === ROOT_TEST)!;
+    narrowedRecord[field] = narrowedRecord[field].filter((id) => id !== removed);
+    const narrow = rehashSnapshot(narrowed);
+    for (const action of ["add", "remove"] as const) {
+      const input = coverageDeltaFixture(action === "add" ? narrow : full, action === "add" ? full : narrow);
+      const original = JSON.stringify(input);
+      const impact = expectOk(queryImpact(input), `${field} ${action}`);
+      const affected = impact.affected.map((entry) => entry.chunk);
+      expect(affected).toEqual(expect.arrayContaining(MODULE_DESIGN_IDS));
+      expect(affected).not.toContain(CONSUMER_TDD);
+      expect(affected).not.toContain(SHARED_TDD);
+      expect(affected).not.toContain(PROVIDER_ENGINE_TDD);
+      if (field === "subjects") {
+        expect(affected).toContain(UNRELATED_TDD);
+        const reasons = impact.affected.find((entry) => entry.chunk === UNRELATED_TDD)!.reasons
+          .map((text) => JSON.parse(text) as { view: string });
+        expect(reasons.length).toBeGreaterThan(0);
+        expect(new Set(reasons.map((reason) => reason.view)))
+          .toEqual(new Set([action === "add" ? "current" : "before"]));
+      } else if (field === "childTests") {
+        expect(affected).toContain(PRIVATE_TEST_TDD);
+        const reasons = impact.affected.find((entry) => entry.chunk === PRIVATE_TEST_TDD)!.reasons
+          .map((text) => JSON.parse(text) as { view: string });
+        expect(new Set(reasons.map((reason) => reason.view)))
+          .toEqual(new Set([action === "add" ? "current" : "before"]));
+      } else {
+        expect(affected).toEqual(MODULE_DESIGN_IDS);
+      }
+      expect(JSON.stringify(input)).toBe(original);
+    }
+  });
+
+  it.each(["kind", "testTdds", "run id", "run testTdd", "run scenario"] as const)("coverage delta changing only %s invalidates the independent module test design without re-seeding stable implementations", (field) => {
+    const before = makeRichSnapshot().snapshot;
+    const candidate = clone(before);
+    const record = candidate.testCoverage.find((coverage) => coverage.test === ROOT_TEST)!;
+    if (field === "kind") record.kind = "unit";
+    else if (field === "testTdds") record.testTdds = [MODULE_TEST_TDD_FILE, PRIVATE_TEST_TDD_FILE].sort();
+    else if (field === "run id") record.requiredRuns[0]!.id += "_changed";
+    else if (field === "run testTdd") record.requiredRuns[0]!.testTdd = PRIVATE_TEST_TDD_FILE;
+    else record.requiredRuns[0]!.scenario = `${MODULE_TEST_TDD}:TEST`;
+    const after = rehashSnapshot(candidate);
+    const input = coverageDeltaFixture(before, after);
+    const original = JSON.stringify(input);
+    const impact = expectOk(queryImpact(input), `coverage ${field} change`);
+    expect(impact.affected.map((entry) => entry.chunk).sort()).toEqual(MODULE_DESIGN_IDS);
+    for (const id of MODULE_DESIGN_IDS) {
+      const reasons = impact.affected.find((entry) => entry.chunk === id)!.reasons
+        .map((text) => JSON.parse(text) as { view: string });
+      expect(new Set(reasons.map((reason) => reason.view))).toEqual(new Set(["before", "current"]));
+    }
+    expect(coverageAffectedIds(queryImpact(coverageDeltaFixture(after, before)))).toEqual(MODULE_DESIGN_IDS);
+    expect(JSON.stringify(input)).toBe(original);
+  });
+
+  it("coverage delta removeTests still follows removed subjects and the TEST owner's old details source", () => {
+    const initial = makeRichSnapshot().snapshot;
+    const onlySubject = clone(initial);
+    const record = onlySubject.testCoverage.find((coverage) => coverage.test === ROOT_TEST)!;
+    record.subjects = [CONSUMER];
+    record.childTests = [];
+    record.unitTargets = [];
+    const before = rehashSnapshot(onlySubject);
+    const candidate = clone(before);
+    candidate.testCoverage = candidate.testCoverage.filter((coverage) => coverage.test !== ROOT_TEST);
+    const after = rehashSnapshot(candidate);
+    const changes: Specs.ChangeSet = { decisions: [], graph: { ...emptyGraphDelta(),
+      testCoverage: { set: [], removeTests: [ROOT_TEST] } } };
+    const original = JSON.stringify({ before, after, changes });
+    const impact = expectOk(queryImpact({ before, after, changes }), "remove actual coverage");
+    expect(impact.affected.map((entry) => entry.chunk).sort()).toEqual([
+      CONSUMER_TDD, `${CONSUMER_TDD}:internal`, `${CONSUMER_TDD}:TEST`, ...MODULE_DESIGN_IDS,
+    ].sort());
+    for (const entry of impact.affected) {
+      expect(entry.reasons.length).toBeGreaterThan(0);
+      expect(new Set(entry.reasons.map((text) => (JSON.parse(text) as { view: string }).view)))
+        .toEqual(new Set(["before"]));
+    }
+    expect(JSON.stringify({ before, after, changes })).toBe(original);
+  });
+
+  it("coverage delta second sibling implementation birth preserves the first implementation and still affects the real module TEST artifact", () => {
+    const after = makeRichSnapshot(defaultProject(), { includeLegacyDependency: false }).snapshot;
+    after.edges = after.edges.filter((edge) => edge.rel !== "depends_on");
+    after.dependencyUses = [];
+    const current = rehashSnapshot(after);
+    const beforeDraft = clone(current);
+    const secondIds = new Set(current.chunks.filter((chunk) => chunk.file === SHARED_TDD_FILE).map((chunk) => chunk.id));
+    beforeDraft.chunks = beforeDraft.chunks.filter((chunk) => !secondIds.has(chunk.id));
+    beforeDraft.documents = beforeDraft.documents.filter((document) => document.file !== SHARED_TDD_FILE);
+    beforeDraft.edges = beforeDraft.edges.filter((edge) => !secondIds.has(edge.src) && !secondIds.has(edge.dst));
+    beforeDraft.artifacts = beforeDraft.artifacts.filter((binding) => binding.tdd !== SHARED_TDD_FILE);
+    beforeDraft.testCoverage = beforeDraft.testCoverage.map((coverage) => ({ ...coverage,
+      unitTargets: coverage.unitTargets.filter((id) => !secondIds.has(id)) }));
+    const before = rehashSnapshot(beforeDraft);
+    const document = current.documents.find((entry) => entry.file === SHARED_TDD_FILE)!;
+    const chunks = document.chunks.map((range) => current.chunks.find((chunk) => chunk.id === range.id)!);
+    const changes: Specs.ChangeSet = { decisions: chunks.map((chunk, index): Specs.Decision => ({
+      id: chunk.id, action: "add", content: chunk.content,
+      placement: { file: document.file, after: index === 0 ? null : chunks[index - 1]!.id },
+      reason: "second sibling implementation is born with its own complete design",
+    })), graph: { ...emptyGraphDelta(),
+      nodes: { set: chunks.map(({ id, file, layer, containingChunk, role }) => ({ id, file, layer, containingChunk, role })), remove: [] },
+      add: [{ src: SHARED, dst: SHARED_TDD, rel: "details" }],
+      artifactBindings: { set: clone(current.artifacts.filter((binding) => binding.tdd === SHARED_TDD_FILE)), removeOwners: [] },
+      testCoverage: { set: clone(current.testCoverage.filter((coverage) => coverage.test === ROOT_TEST)), removeTests: [] },
+    } };
+    const original = JSON.stringify({ before, current, changes });
+    const impact = expectOk(queryImpact({ before, after: current, changes }), "sequential sibling coverage update");
+    const affected = impact.affected.map((entry) => entry.chunk);
+    expect(affected).toEqual(expect.arrayContaining(MODULE_DESIGN_IDS));
+    expect(affected).not.toContain(CONSUMER_TDD);
+    expect(affected).not.toContain(`${CONSUMER_TDD}:internal`);
+    expect(affected).not.toContain(`${CONSUMER_TDD}:TEST`);
+    expect(affected).not.toContain(UNRELATED_TDD);
+    expect(before.documents.find((entry) => entry.file === CONSUMER_TDD_FILE))
+      .toEqual(current.documents.find((entry) => entry.file === CONSUMER_TDD_FILE));
+    expect(JSON.stringify({ before, current, changes })).toBe(original);
+  });
+});
+
+const ISOLATION_A = `${PRD_ROOT}:isolated_a`;
+
+const ISOLATION_B = `${PRD_ROOT}:isolated_b`;
+
+interface JointImpactFixtureOptions {
+  notice?: string;
+  sharedType?: string;
+  privateBody?: string;
+  provider?: "b" | "c";
+  secondaryConsumer?: boolean;
+}
+
+function makePrdIsolationSnapshot(options: {
+  a?: string;
+  b?: string;
+  dependency?: boolean;
+  jointImpact?: JointImpactFixtureOptions;
+} = {}): Specs.Snapshot {
+  const version = VERSION, docs: FixtureDocument[] = [], edges: Specs.Edge[] = [];
+  const artifacts: Specs.ArtifactBinding[] = [], coverage: Specs.TestCoverage[] = [];
+  const definition = (id: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.Chunk["role"], body: string): FixtureChunkDefinition =>
+    ({ id, layer, containingChunk, role, raw: chunkRaw(id, id, body) });
+  docs.push(fixtureDocument(PRD_FILE, version, "# 独立需求 📘\r\n完整讨论前言。  \r\n", [
+    definition(PRD_ROOT, "prd", null, "root", "完整产品边界与共同质量。\r\n"),
+    definition(ISOLATION_A, "prd", PRD_ROOT, "responsibility", `**用户故事:** 作为A使用者，我希望A独立可靠，以便隔离B变化。\n#### 验收标准\n1. A保持 ${options.a ?? "A_ORIGINAL_REQUIREMENT"}。\n`),
+    definition(ISOLATION_B, "prd", PRD_ROOT, "responsibility", `**用户故事:** 作为B使用者，我希望B独立演进，以便保留A依据。\n#### 验收标准\n1. B保持 ${options.b ?? "B_ORIGINAL_REQUIREMENT"}。\n`),
+  ], "\r\n"));
+  const joint = options.jointImpact;
+  const moduleKeys = joint === undefined ? ["a", "b"] : ["a", "b", "c"];
+  const rootSubjects = moduleKeys.map((key) => `${FSD_ROOT}:${key}`);
+  const sharedType = `export interface BInput { readonly value: ${joint?.sharedType ?? "string"} }\n`;
+  const contracts = moduleKeys.map((key) => {
+    const name = key.toUpperCase();
+    const input = key === "b" ? sharedType : `export interface ${name}Input { readonly value: string }\n`;
+    const notice = key === "b" && joint?.notice !== undefined ? `${joint.notice}\n` : "";
+    const otherExport = key === "b" && joint?.secondaryConsumer === true ? "export function readBStatus(): string;\n" : "";
+    return `${notice}${input}export function call${name}(input: ${name}Input): Promise<string>;\n${otherExport}`;
+  });
+  docs.push(fixtureDocument(ROOT_FSD_FILE, version, "# 产品模块\n", [
+    definition(FSD_ROOT, "fsd", null, "root", "组织A/B独立模块。\n### 对外接口\n"),
+    ...rootSubjects.map((id, index) => definition(id, "fsd", FSD_ROOT, "responsibility",
+      `独立${moduleKeys[index]!.toUpperCase()}模块。\n### 对外接口\n${contracts[index]!}`)),
+    definition(ROOT_TEST, "fsd", FSD_ROOT, "test", "组合验证A/B及每个独立模块的成功与拒绝。\n### 对外接口\n"),
+  ]));
+  edges.push({ src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
+    { src: ISOLATION_A, dst: rootSubjects[0]!, rel: "derives" },
+    { src: joint === undefined ? ISOLATION_B : ISOLATION_A, dst: rootSubjects[1]!, rel: "derives" });
+  if (joint !== undefined) edges.push({ src: ISOLATION_B, dst: rootSubjects[2]!, rel: "derives" });
+  const addTdd = (id: string, parent: string, target: string) => {
+    const file = `tdd/${id}.md`, test = `${id}:TEST`;
+    docs.push(fixtureDocument(file, version, `# 完整文件前言 ${id} Ω\r\n`, [
+      definition(id, "tdd", null, "root", `完整目标设计 ${id}。\n`),
+      definition(`${id}:internal`, "tdd", id, "responsibility", `完整内部设计 ${id}，不能裁剪。  \n`),
+      definition(test, "tdd", id, "test", `完整单元验收 ${id}，包含成功和失败。\n`),
+    ], "\r\n"));
+    edges.push({ src: parent, dst: id, rel: "details" });
+    artifacts.push({ tdd: file, owner: id, target });
+    return { id, file, test };
+  };
+  const moduleTests: string[] = [];
+  for (const key of moduleKeys) {
+    const root = `${FSD_ROOT}-${key}`, file = `fsd/${root}.md`, responsibility = `${root}:impl`, test = `${root}:TEST`;
+    moduleTests.push(test);
+    docs.push(fixtureDocument(file, version, `# ${key}子模块\n`, [
+      definition(root, "fsd", null, "root", `独立${key}子模块边界。\n### 对外接口\n${key === "b" && joint !== undefined ? sharedType : ""}`),
+      definition(responsibility, "fsd", root, "responsibility", `${key}_PRIVATE_IMPLEMENTATION_BOUNDARY\n${key === "b" ? joint?.privateBody ?? "" : ""}### 对外接口\nexport function implement${key.toUpperCase()}(): string;\n`),
+      definition(test, "fsd", root, "test", `验证${key}成功、失败及恢复。\n### 对外接口\n`),
+    ]));
+    edges.push({ src: `${FSD_ROOT}:${key}`, dst: root, rel: "decomposes" });
+    const impl = addTdd(`[TDD]-isolated_${key}`, responsibility, `src/isolated-${key}.ts`);
+    const tests = addTdd(`[TDD]-isolated_${key}_tests`, test, `tests/isolated-${key}.test.ts`);
+    coverage.push({ test, kind: "module", subjects: [responsibility], testTdds: [tests.file], childTests: [], unitTargets: [impl.test],
+      requiredRuns: [{ id: `isolated_module_${key}`, testTdd: tests.file, scenario: tests.test }] },
+    { test: impl.test, kind: "unit", subjects: [impl.id], testTdds: [tests.file], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: `isolated_unit_${key}`, testTdd: tests.file, scenario: null }] },
+    { test: tests.test, kind: "unit", subjects: [tests.id], testTdds: [tests.file], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: `isolated_quality_${key}`, testTdd: tests.file, scenario: null }] });
+  }
+  const rootTest = addTdd("[TDD]-isolated_root_tests", ROOT_TEST, "tests/isolated-root.test.ts");
+  coverage.push({ test: ROOT_TEST, kind: "module", subjects: rootSubjects, testTdds: [rootTest.file], childTests: moduleTests, unitTargets: [],
+    requiredRuns: [{ id: "isolated_root", testTdd: rootTest.file, scenario: rootTest.test }] },
+  { test: rootTest.test, kind: "unit", subjects: [rootTest.id], testTdds: [rootTest.file], childTests: [], unitTargets: [],
+    requiredRuns: [{ id: "isolated_root_quality", testTdd: rootTest.file, scenario: null }] });
+  const interfaceExports: Specs.Snapshot["interfaceExports"] = [];
+  const dependencyUses: Specs.Snapshot["dependencyUses"] = [];
+  if (options.dependency || joint !== undefined) {
+    const provider = joint?.provider ?? "b";
+    const providerBoundary = `${FSD_ROOT}:${provider}`;
+    const b = `${FSD_ROOT}:b`;
+    edges.push({ src: rootSubjects[0]!, dst: providerBoundary, rel: "depends_on" });
+    interfaceExports.push({ boundary: b, symbol: "callB", definition: b,
+      implementation: `${FSD_ROOT}-b:impl`, contractSha256: sha256(contracts[1]!) });
+    if (joint !== undefined) {
+      const c = `${FSD_ROOT}:c`;
+      interfaceExports.push(
+        { boundary: b, symbol: "BInput", definition: `${FSD_ROOT}-b`,
+          implementation: `${FSD_ROOT}-b:impl`, contractSha256: sha256(contracts[1]!) },
+        { boundary: c, symbol: "callC", definition: c,
+          implementation: `${FSD_ROOT}-c:impl`, contractSha256: sha256(contracts[2]!) },
+      );
+    }
+    const symbols = provider === "c" ? ["callC"] : joint === undefined ? ["callB"] : ["BInput", "callB"];
+    dependencyUses.push({ consumer: `${FSD_ROOT}-a:impl`, provider: providerBoundary, symbols,
+      boundaryConsumer: rootSubjects[0]!, boundaryProvider: providerBoundary });
+  }
+  if (joint?.secondaryConsumer === true) {
+    const consumer = `${FSD_ROOT}:c`;
+    const provider = `${FSD_ROOT}:b`;
+    edges.push({ src: consumer, dst: provider, rel: "depends_on" });
+    interfaceExports.push({ boundary: provider, symbol: "readBStatus", definition: provider,
+      implementation: `${FSD_ROOT}-b:impl`, contractSha256: sha256(contracts[1]!) });
+    dependencyUses.push({ consumer: `${FSD_ROOT}-c:impl`, provider, symbols: ["readBStatus"],
+      boundaryConsumer: consumer, boundaryProvider: provider });
+  }
+  return snapshotFromParts({ project: defaultProject("D:/single-prd-isolation"), version, documents: docs,
+    edges, artifacts, testCoverage: coverage, interfaceExports, dependencyUses });
+}
+
+const CONT_A_ROOT = "[TDD]-isolated_a";
+
+const CONT_A_PARENT = `${FSD_ROOT}-a:impl`;
+
+const CONT_A_MODULE_TEST = `${FSD_ROOT}-a:TEST`;
+
+const CONT_A_UNIT_TEST = `${CONT_A_ROOT}:TEST`;
+
+const CONT_A_TEST_ROOT = "[TDD]-isolated_a_tests";
+
+const CONT_ROOT_TEST_TDD = "[TDD]-isolated_root_tests";
+
+function continuationMutation(snapshot = makePrdIsolationSnapshot()): Specs.MutationSnapshot {
+  const valid = expectOk(validateSpec({ snapshot, validation: validationFor(snapshot, "final", false, snapshot.chunks.map((chunk) => chunk.id)) }), "strict continuation source fixture");
+  expect(valid.passed, JSON.stringify(valid.issues)).toBe(true);
+  const empty = emptyMutation(snapshot.project, snapshot.version);
+  const storage = expectOk(materializeSpecStorage({ before: empty, after: snapshot, history: null, profileState: empty.profileState }), "materialize ordinary continuation source");
+  return rehashMutation({ ...empty, semantic: clone(snapshot), storage: storage.storage });
+}
+
+function continuationOrigin(snapshot: Specs.Snapshot, root = CONT_A_ROOT) {
+  const origins = snapshot.continuation?.origins.filter((origin) => origin.root === root) ?? [];
+  expect(origins).toHaveLength(1);
+  const origin = origins[0]!;
+  const slice = snapshot.retiring.find((item) => item.id === origin.sourceSliceId)!;
+  const document = slice.documents.find((item) => item.file === origin.file)!;
+  return { origin, slice, document, chunks: slice.chunks.filter((chunk) => chunk.file === origin.file) };
+}
+
+function continuationIsolation(before = continuationMutation(), parent = CONT_A_PARENT, root = CONT_A_ROOT) {
+  const chunk = before.semantic.chunks.find((item) => item.id === parent)!;
+  const changes: Specs.ChangeSet = {
+    decisions: [{ id: parent, action: "modify", before: chunkSourceRef(before.semantic, parent),
+      content: `${chunk.content}本次明确重新讨论下层承接，原文件尚未批准退出。\n`, reason: "reconsider the actual existing lower file" }],
+    graph: { ...emptyGraphDelta(), remove: [{ src: parent, dst: root, rel: "details" }] },
+  };
+  const proposal = expectOk(projectArchivedChange({ before, changes,
+    validation: validationFor(before.semantic, "fsd", true, [parent]) }), "pure owner isolation");
+  expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+  return { before, changes, proposal };
+}
+
+function continuationDecision(before: Specs.MutationSnapshot, action: "retain" | "modify" | "delete", root = CONT_A_ROOT,
+  parent = CONT_A_PARENT) {
+  const source = continuationOrigin(before.semantic, root);
+  const changes: Specs.ChangeSet = {
+    continuation: { originId: source.origin.id, action },
+    decisions: source.chunks.map((chunk): Specs.Decision => {
+      const range = source.document.chunks.find((item) => item.id === chunk.id)!;
+      const exact = { file: source.origin.file, documentSha256: source.origin.documentSha256, range: clone(range) };
+      return action === "modify" && chunk.role === "root"
+        ? { id: chunk.id, action: "modify", before: exact, content: `${chunk.content}当前完整原路径设计已明确修改。\n`, reason: "modify exact original design" }
+        : { id: chunk.id, action: action === "delete" ? "delete" : "keep", before: exact, reason: `explicit complete original file ${action}` };
+    }), graph: emptyGraphDelta(),
+  };
+  if (action !== "delete") {
+    changes.graph.nodes.set = source.chunks.map(({ id, file, layer, containingChunk, role }) => ({ id, file, layer, containingChunk, role }));
+    changes.graph.add.push({ src: parent, dst: root, rel: "details" });
+    changes.graph.artifactBindings.set = clone(source.slice.artifacts.filter((binding) => binding.owner === root));
+    changes.graph.testCoverage.set = clone(source.slice.testCoverage.filter((coverage) => source.chunks.some((chunk) => chunk.id === coverage.test)));
+  }
+  return { source, changes };
+}
+
+function applyContinuation(before: Specs.MutationSnapshot, action: "retain" | "modify" | "delete", root = CONT_A_ROOT,
+  parent = CONT_A_PARENT) {
+  const decision = continuationDecision(before, action, root, parent);
+  const layer = decision.source.origin.layer;
+  const proposal = expectOk(projectArchivedChange({ before, changes: decision.changes,
+    validation: validationFor(before.semantic, layer, true, decision.changes.decisions.map((item) => item.id)) }), "pure complete origin disposition");
+  expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+  return { ...decision, proposal };
+}
+
+function expectFiveFieldReasons(impact: ReturnType<typeof queryImpact>): void {
+  const value = expectOk(impact, "five-field impact");
+  for (const encoded of value.affected.flatMap((item) => item.reasons)) {
+    expect(Object.keys(JSON.parse(encoded)).sort()).toEqual(["from", "origin", "relation", "to", "view"]);
+  }
+  expect(JSON.stringify(value)).not.toContain('"paths"');
+  expect(JSON.stringify(value)).not.toContain('"via"');
+}
+
+function isolateAChildModule() {
+  const before = continuationMutation(), id = `${FSD_ROOT}:a`;
+  const moduleCoverage = clone(before.semantic.testCoverage.find((item) => item.test === ROOT_TEST)!);
+  moduleCoverage.subjects = moduleCoverage.subjects.filter((item) => item !== id);
+  const changes: Specs.ChangeSet = { decisions: [{ id, action: "delete", before: chunkSourceRef(before.semantic, id), reason: "retire obsolete A submodule boundary" }],
+    graph: { ...emptyGraphDelta(), nodes: { set: [], remove: [id] },
+      remove: [{ src: id, dst: `${FSD_ROOT}-a`, rel: "decomposes" }, { src: ISOLATION_A, dst: id, rel: "derives" }],
+      testCoverage: { set: [moduleCoverage], removeTests: [] } } };
+  const proposal = expectOk(projectArchivedChange({ before, changes, validation: validationFor(before.semantic, "fsd", true, [id]) }), "isolate actual A child module");
+  expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+  return { before, changes, proposal };
+}
+
+describe("unit_graph_queries | continuation source scope and actual active deltas", () => {
+  it("fresh isolation is queryable before persistence with distinct semantic/mutation identities and exact TEST/run impacts", () => {
+    const { before, changes, proposal } = continuationIsolation();
+    const source = continuationOrigin(proposal.after.semantic), original = JSON.stringify([before, changes, proposal.after]);
+    expect(before.semantic.revision).not.toBe(source.origin.trigger.baseRevision);
+    expect(source.origin.trigger.baseRevision).toBe(before.revision);
+    const result = queryImpact({ before: before.semantic, after: proposal.after.semantic, changes });
+    const impact = expectOk(result, "query actual automatic isolation");
+    const affected = new Map(impact.affected.map((item) => [item.chunk, item]));
+    for (const id of [CONT_A_ROOT, CONT_A_UNIT_TEST, CONT_A_MODULE_TEST, CONT_A_TEST_ROOT, `${CONT_A_TEST_ROOT}:TEST`, ROOT_TEST, CONT_ROOT_TEST_TDD]) {
+      expect(affected.has(id), `missing independent expected impact ${id}`).toBe(true);
+    }
+    expect(affected.get(CONT_A_ROOT)!.origins).toContain(ISOLATION_A);
+    expect(affected.has("[TDD]-isolated_b")).toBe(false);
+    const originalEdge: Specs.Edge = { src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" };
+    expect(source.slice.edges).toContainEqual(originalEdge);
+    expect(impact.beforeEdges).toContainEqual(originalEdge);
+    expect(impact.afterEdges).not.toContainEqual(originalEdge);
+    expect(impact.before).toBe(before.semantic.revision);
+    expect(impact.after).toBe(proposal.after.semantic.revision);
+    expectFiveFieldReasons(result);
+    expect(expectOk(contextAnalyzeImpact({ before: before.semantic, after: proposal.after.semantic, changes }), "context alias exact scope")).toEqual(impact);
+    expect(JSON.stringify([before, changes, proposal.after])).toBe(original);
+  });
+
+  it.each(["retain", "modify", "delete"] as const)("exact %s uses only the original file source and current delta without fake active source", (action) => {
+    const isolated = continuationIsolation().proposal.after;
+    const { source, changes, proposal } = applyContinuation(isolated, action);
+    const impact = expectOk(queryImpact({ before: isolated.semantic, after: proposal.after.semantic, changes }), "query explicit source disposition");
+    expect(impact.beforeEdges).toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
+    expect(impact.affected.map((item) => item.chunk)).toEqual(expect.arrayContaining([CONT_A_MODULE_TEST, CONT_A_TEST_ROOT, ROOT_TEST]));
+    if (action === "delete") {
+      expect(proposal.after.semantic.chunks.some((item) => item.id === CONT_A_ROOT)).toBe(false);
+      expect(proposal.after.semantic.continuation!.resolutions).toHaveLength(1);
+      expect(impact.afterEdges).not.toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
+    } else {
+      expect(isolated.semantic.edges).not.toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
+      expect(source.slice.edges).toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
+      expect(impact.afterEdges).toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
+      expect(proposal.after.semantic.continuation!.origins).toEqual([]);
+      expect(impact.affected.some((item) => item.chunk === CONT_A_UNIT_TEST)).toBe(true);
+    }
+    expectFiveFieldReasons(successForImpact(impact));
+  });
+
+  it("one original file keeps multiple actual PRD origins without path arrays or duplicate source body", () => {
+    const shared = makePrdIsolationSnapshot();
+    shared.edges.push({ src: ISOLATION_B, dst: `${FSD_ROOT}:a`, rel: "derives" });
+    const isolated = continuationIsolation(continuationMutation(rehashSnapshot(shared)));
+    const source = continuationOrigin(isolated.proposal.after.semantic);
+    const impact = expectOk(queryImpact({ before: isolated.before.semantic, after: isolated.proposal.after.semantic, changes: isolated.changes }), "shared actual PRD origins");
+    expect(impact.affected.find((item) => item.chunk === CONT_A_ROOT)!.origins).toEqual(expect.arrayContaining([ISOLATION_A, ISOLATION_B]));
+    const bundle = expectOk(resolveSources({ current: isolated.proposal.after.semantic, profile: "design-discussion", target: source.origin.file,
+      scope: { kind: "tdd", file: source.origin.file, parent: CONT_A_PARENT, originId: source.origin.id } }), "shared origin source body");
+    const target = bundle.items.filter((item) => item.source.file === source.origin.file && item.projection === "document");
+    expect(target).toHaveLength(1);
+    expect(target[0]!.origins).toEqual(expect.arrayContaining([ISOLATION_A, ISOLATION_B]));
+    expect(target[0]!.text).toBe(source.document.content);
+    expect(JSON.stringify(impact).length).toBeLessThan(100_000);
+    expectFiveFieldReasons(successForImpact(impact));
+  });
+
+  it("a current PRD decision remains active while the same old PRD exists only as shared archive context", () => {
+    const isolated = continuationIsolation().proposal.after;
+    const requirement = isolated.semantic.chunks.find((item) => item.id === ISOLATION_A)!;
+    const changes: Specs.ChangeSet = { decisions: [{ id: requirement.id, action: "modify", before: chunkSourceRef(isolated.semantic, requirement.id),
+      content: `${requirement.content}2. 新一轮真实需求判断。\n`, reason: "modify actual current PRD" }], graph: emptyGraphDelta() };
+    const proposal = expectOk(proposeSpecChange({ before: isolated, changes,
+      validation: validationFor(isolated.semantic, "prd", true, [requirement.id]) }), "current PRD while old sources pending");
+    expect(proposal.report.passed).toBe(true);
+    const impact = expectOk(queryImpact({ before: isolated.semantic, after: proposal.after.semantic, changes }), "active PRD exact source selection");
+    expect(impact.beforeEdges).toHaveLength(isolated.semantic.edges.length);
+    expect(impact.beforeEdges).toEqual(expect.arrayContaining(isolated.semantic.edges));
+    expect(impact.affected.some((item) => item.chunk === `${FSD_ROOT}:a`)).toBe(true);
+    expect(impact.affected.some((item) => item.chunk === "[TDD]-isolated_b")).toBe(false);
+  });
+
+  it("default origin trace uses its owned file and preserves original PRD after parent origin deletion", () => {
+    const isolated = isolateAChildModule();
+    const origins = isolated.proposal.after.semantic.continuation!.origins;
+    expect(origins.map((item) => item.root)).toEqual(expect.arrayContaining([`${FSD_ROOT}-a`, CONT_A_ROOT, CONT_A_TEST_ROOT]));
+    expect(new Set(origins.map((item) => item.sourceSliceId)).size).toBe(1);
+    const closed = applyContinuation(isolated.proposal.after, "delete", `${FSD_ROOT}-a`, `${FSD_ROOT}:a`);
+    const child = continuationOrigin(closed.proposal.after.semantic);
+    expect(closed.proposal.after.semantic.chunks.some((item) => item.id === `${FSD_ROOT}-a`)).toBe(false);
+    const trace = expectOk(traceImpact({ before: closed.proposal.after.semantic, current: closed.proposal.after.semantic,
+      changed: [CONT_A_ROOT], changedEdges: [] }), "trace child exact old domain");
+    expect(trace.issues).toEqual([]);
+    expect(trace.affected.map((item) => item.chunk)).toEqual(expect.arrayContaining([CONT_A_UNIT_TEST, CONT_A_MODULE_TEST, ROOT_TEST]));
+    expect(trace.affected.find((item) => item.chunk === CONT_A_UNIT_TEST)!.origins).toContain(ISOLATION_A);
+    expect(trace.reasons.every((reason) => reason.view === "before")).toBe(true);
+    const deletion = applyContinuation(closed.proposal.after, "delete");
+    expect(expectOk(queryImpact({ before: closed.proposal.after.semantic, after: deletion.proposal.after.semantic,
+      changes: deletion.changes }), "child delete after real parent disposition").beforeEdges).toContainEqual({ src: CONT_A_PARENT, dst: CONT_A_ROOT, rel: "details" });
+    expect(child.slice.chunks.some((chunk) => chunk.id === PRD_ROOT)).toBe(true);
+  });
+
+  it.each(["unknown origin", "wrong range", "wrong source revision", "wrong trigger changes"] as const)("rejects %s with exact source bytes untouched", (damage) => {
+    const isolated = continuationIsolation(), original = JSON.stringify([isolated.before, isolated.changes, isolated.proposal.after]);
+    let before = isolated.before.semantic, after = isolated.proposal.after.semantic, changes = clone(isolated.changes);
+    if (damage === "unknown origin" || damage === "wrong range") {
+      before = isolated.proposal.after.semantic;
+      const selected = applyContinuation(isolated.proposal.after, "delete"); after = selected.proposal.after.semantic; changes = clone(selected.changes);
+      if (damage === "unknown origin") changes.continuation!.originId = `po-${"f".repeat(64)}`;
+      else if (changes.decisions[0]!.action !== "add") changes.decisions[0]!.before.range.startByte += 1;
+    } else {
+      // Rehashing a malformed origin would fail in the strict schema before
+      // reaching the query. Passing raw tampering verifies that same boundary.
+      after = clone(after);
+      const origin = after.continuation!.origins[0]!;
+      if (damage === "wrong source revision") origin.sourceRevision = "e".repeat(64);
+      else origin.trigger.changesSha256 = "e".repeat(64);
+    }
+    const rejected = expectFailure(queryImpact({ before, after, changes }), "damaged query original source");
+    expect(["SOURCE_MISSING", "SOURCE_INVALID", "SPEC_INVALID", "STALE_INPUT"]).toContain(rejected.code);
+    expect(JSON.stringify([isolated.before, isolated.changes, isolated.proposal.after])).toBe(original);
+  });
+
+  it("all-absence no-op keeps an explicit fixed result shape and deterministic fingerprint; history cycles still terminate", () => {
+    const snapshot = makePrdIsolationSnapshot(), changes = emptyGraphDelta();
+    const first = expectOk(queryImpact({ before: snapshot, after: snapshot, changes: { decisions: [], graph: changes } }), "old all-absence no-op");
+    expect(first.affected).toEqual([]);
+    expect(first.beforeEdges).toHaveLength(snapshot.edges.length);
+    expect(first.beforeEdges).toEqual(expect.arrayContaining(snapshot.edges));
+    expect(first.afterEdges).toEqual(first.beforeEdges);
+    expect(first.before).toBe(snapshot.revision);
+    expect(first.after).toBe(snapshot.revision);
+    expect(expectOk(queryImpact({ before: JSON.parse(JSON.stringify(snapshot)), after: snapshot,
+      changes: { decisions: [], graph: emptyGraphDelta() } }), "serialized old branch")).toEqual(first);
+    const isolated = continuationIsolation().proposal.after;
+    const source = continuationOrigin(isolated.semantic), cyclic = clone(isolated.semantic);
+    cyclic.retiring.find((slice) => slice.id === source.slice.id)!.edges.push({ src: CONT_A_PARENT, dst: FSD_ROOT, rel: "decomposes" });
+    const checked = rehashSnapshot(cyclic);
+    const traced = expectOk(traceImpact({ before: checked, current: checked, changed: [CONT_A_ROOT], changedEdges: [] }), "bounded original cycle diagnostic");
+    expect(traced.issues.some((issue) => issue.code === "SPEC_CYCLE")).toBe(true);
+    expect(traced.affected).toEqual([]);
+  });
+
+  it("direct trace refuses two real same-ID owned origins instead of selecting the first, while shared-slice contexts remain deduplicated", () => {
+    const first = continuationIsolation().proposal.after;
+    const secondSnapshot = reversionSnapshot(makePrdIsolationSnapshot(), { kind: "version", id: "v0.22" });
+    const second = continuationIsolation(continuationMutation(secondSnapshot)).proposal.after;
+    const firstSource = continuationOrigin(first.semantic), secondSource = continuationOrigin(second.semantic);
+    expect(firstSource.origin.id).not.toBe(secondSource.origin.id);
+    expect(firstSource.origin.sourceVersion).not.toEqual(secondSource.origin.sourceVersion);
+    // Deliberate malformed cross-version/ambiguous input, assembled from two
+    // genuine owner results. It is never a success fixture or an active graph.
+    const ambiguous = rehashSnapshot({ ...clone(first.semantic),
+      retiring: [...clone(first.semantic.retiring), clone(secondSource.slice)],
+      continuation: { protocol: "spec-continuation/1", origins: [firstSource.origin, secondSource.origin].sort((a, b) => a.id < b.id ? -1 : 1), resolutions: [] } });
+    expect(expectFailure(traceImpact({ before: ambiguous, current: ambiguous, changed: [CONT_A_ROOT], changedEdges: [] }),
+      "ambiguous original owned source").code).toBe("SOURCE_INVALID");
+    const shared = isolateAChildModule().proposal.after.semantic;
+    const trace = expectOk(traceImpact({ before: JSON.parse(JSON.stringify(shared)), current: shared,
+      changed: [CONT_A_ROOT], changedEdges: [] }), "serialized shared immutable source");
+    expect(trace.issues).toEqual([]);
+    expect(new Set(trace.affected.map((item) => item.chunk)).size).toBe(trace.affected.length);
+    expect(JSON.stringify(trace).length).toBeLessThan(100_000);
+  });
+});
+
+function successForImpact(value: Extract<ReturnType<typeof queryImpact>, { ok: true }>["data"]): ReturnType<typeof queryImpact> {
+  return { ok: true, data: value };
+}
+
+const DIRECT_CONTEXT_VERSION: Protocol.VersionRef = { kind: "version", id: "v0.48" };
+
+const DIRECT_MIDDLE = "[FSD]-product-processing";
+
+const DIRECT_LEAF = "[FSD]-product-processing-leaf";
+
+const DIRECT_TOP_PARENT = `${FSD_ROOT}:processing`;
+
+const DIRECT_MIDDLE_PARENT = `${DIRECT_MIDDLE}:boundary`;
+
+const DIRECT_WORK = `${DIRECT_LEAF}:work`;
+
+const DIRECT_PROVIDER = `${DIRECT_LEAF}:provider`;
+
+const DIRECT_MODULE_TEST = `${DIRECT_LEAF}:TEST`;
+
+const DIRECT_UNIT_TEST = `${CONSUMER_TDD}:TEST`;
+
+const DIRECT_PROVIDER_DECLARATION = "export function provideValue(): string;\n";
+
+const DIRECT_REQUIREMENT = `${PRD_ROOT}:processing`;
+
+const DIRECT_UNCHANGED = `${PRD_ROOT}:unchanged`;
+
+const DIRECT_ADDED = `${PRD_ROOT}:added`;
+
+function directContextFixture() {
+  const version = DIRECT_CONTEXT_VERSION;
+  const project = defaultProject();
+  const suppliedChunk = (id: string, layer: Protocol.Layer, containingChunk: string | null,
+    role: Specs.Chunk["role"], text: string): FixtureChunkDefinition =>
+    ({ id, layer, containingChunk, role, raw: chunkRaw(id, id, text) });
+  const prd = (changed: boolean) => fixtureDocument(PRD_FILE, version, "# Product requirements Ω\r\n", [
+    suppliedChunk(PRD_ROOT, "prd", null, "root", "Unchanged product root body.\n"),
+    suppliedChunk(DIRECT_REQUIREMENT, "prd", PRD_ROOT, "responsibility",
+      changed ? "Modified processing requirement.\n" : "Original processing requirement.\n"),
+    suppliedChunk(DIRECT_UNCHANGED, "prd", PRD_ROOT, "responsibility", "Unchanged sibling requirement.\n"),
+    ...(changed ? [suppliedChunk(DIRECT_ADDED, "prd", PRD_ROOT, "responsibility", "New requirement in this version.\n")] : []),
+  ]);
+  const moduleFile = (root: string, rootBody: string, responsibilities: readonly (readonly [string, string])[]) =>
+    fixtureDocument(`fsd/${root}.md`, version, "# Module design\n", [
+      suppliedChunk(root, "fsd", null, "root", rootBody),
+      ...responsibilities.map(([id, body]) => suppliedChunk(id, "fsd", root, "responsibility", body)),
+      suppliedChunk(`${root}:TEST`, "fsd", root, "test", `Exercise independent acceptance of ${root}.\n`),
+    ]);
+  const top = moduleFile(FSD_ROOT, "Top FSD navigation root body.\n", [
+    [DIRECT_TOP_PARENT, "Top concrete processing responsibility.\n### 对外接口\n"],
+  ]);
+  const middle = moduleFile(DIRECT_MIDDLE, "Middle FSD navigation root body.\n", [
+    [DIRECT_MIDDLE_PARENT, "Middle concrete boundary responsibility.\n### 对外接口\n"],
+  ]);
+  const leaf = moduleFile(DIRECT_LEAF, "Leaf FSD tested root body.\n", [
+    [DIRECT_WORK, "Leaf concrete implementation responsibility.\n### 对外接口\nexport function consumeValue(): string;\n"],
+    [DIRECT_PROVIDER, `Leaf provider responsibility.\n### 对外接口\n${DIRECT_PROVIDER_DECLARATION}`],
+  ]);
+  const implementation = fixtureDocument(CONSUMER_TDD_FILE, version, "# File design 完整\r\n", [
+    suppliedChunk(CONSUMER_TDD, "tdd", null, "root", "File implementation design root body.\n"),
+    suppliedChunk(`${CONSUMER_TDD}:internal`, "tdd", CONSUMER_TDD, "responsibility", "Consume the declared provider.\n"),
+    suppliedChunk(DIRECT_UNIT_TEST, "tdd", CONSUMER_TDD, "test", "Verify that the consumer returns the provider value.\n"),
+  ]);
+  const providerRoot = "[TDD]-direct_provider";
+  const providerTest = `${providerRoot}:TEST`;
+  const provider = fixtureDocument(`tdd/${providerRoot}.md`, version, "# Provider design\n", [
+    suppliedChunk(providerRoot, "tdd", null, "root", "Unselected provider file design.\n"),
+    suppliedChunk(providerTest, "tdd", providerRoot, "test", "Unselected provider unit criteria.\n"),
+  ]);
+  const testedPath = "src/direct-consumer.ts";
+  const unitPath = "tests/direct-consumer.test.ts";
+  const modulePath = "tests/direct-leaf.test.ts";
+  const uses: Specs.Edge = { src: DIRECT_WORK, dst: DIRECT_PROVIDER, rel: "depends_on" };
+  const details: Specs.Edge = { src: DIRECT_WORK, dst: CONSUMER_TDD, rel: "details" };
+  const edges: Specs.Edge[] = [
+    { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
+    { src: DIRECT_TOP_PARENT, dst: DIRECT_MIDDLE, rel: "decomposes" },
+    { src: DIRECT_MIDDLE_PARENT, dst: DIRECT_LEAF, rel: "decomposes" },
+    details,
+    { src: DIRECT_PROVIDER, dst: providerRoot, rel: "details" },
+    uses,
+  ];
+  const moduleCoverage = (test: string, subjects: string[], childTests: string[], unitTargets: string[] = []): Specs.TestCoverage =>
+    ({ test, kind: "module", subjects, childTests, unitTargets, testTdds: [], requiredRuns: [{ id: `${test}_run`, scenario: test }] });
+  const unitCoverage = (test: string, subject: string): Specs.TestCoverage =>
+    ({ test, kind: "unit", subjects: [subject], childTests: [], unitTargets: [], testTdds: [], requiredRuns: [{ id: `${test}_run`, scenario: null }] });
+  const makeSnapshot = (requirements: FixtureDocument) => snapshotFromParts({
+    graphSchema: "ait-specgraph/2", project, version, edges,
+    documents: [requirements, top, middle, leaf, implementation, provider],
+    artifacts: [
+      { owner: ROOT_TEST, target: "tests/direct-product.test.ts" },
+      { owner: `${DIRECT_MIDDLE}:TEST`, target: "tests/direct-processing.test.ts" },
+      { owner: DIRECT_MODULE_TEST, target: modulePath },
+      { owner: CONSUMER_TDD, target: testedPath },
+      { owner: DIRECT_UNIT_TEST, target: unitPath },
+      { owner: providerRoot, target: "src/direct-provider.ts" },
+      { owner: providerTest, target: "tests/direct-provider.test.ts" },
+    ],
+    testCoverage: [
+      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [`${DIRECT_MIDDLE}:TEST`]),
+      moduleCoverage(`${DIRECT_MIDDLE}:TEST`, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
+      moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER], [], [DIRECT_UNIT_TEST, providerTest]),
+      unitCoverage(DIRECT_UNIT_TEST, CONSUMER_TDD),
+      unitCoverage(providerTest, providerRoot),
+    ],
+    interfaceExports: [{ boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
+      symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) }],
+    dependencyUses: [{ consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
+      boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] }],
+  });
+  const previousPrd = prd(false);
+  const currentPrd = prd(true);
+  const prdChanges = [
+    { chunk: DIRECT_REQUIREMENT, before: previousPrd.chunks.find(({ id }) => id === DIRECT_REQUIREMENT)!,
+      after: currentPrd.chunks.find(({ id }) => id === DIRECT_REQUIREMENT)!, confirmationId: "prd-confirmed", batchId: "prd-changed" },
+    { chunk: DIRECT_ADDED, before: null, after: currentPrd.chunks.find(({ id }) => id === DIRECT_ADDED)!,
+      confirmationId: "prd-confirmed", batchId: "prd-added" },
+  ];
+  return { before: makeSnapshot(previousPrd), current: makeSnapshot(currentPrd), prdChanges, currentPrd, previousPrd,
+    top, middle, leaf, implementation, provider, testedPath, unitPath, modulePath, details, uses };
+}
+
+type ContextItem = Extract<ReturnType<typeof buildGenerationContext>, { ok: true }>["data"]["items"][number];
+
+function expectDirectPrdChanges(items: ContextItem[], fixture: ReturnType<typeof directContextFixture>): void {
+  const selected = items.filter((item) => item.source.file === PRD_FILE);
+  expect(selected).toHaveLength(3);
+  for (const [view, chunk] of [["before", fixture.prdChanges[0]!.before!], ["current", fixture.prdChanges[0]!.after],
+    ["current", fixture.prdChanges[1]!.after]] as const) {
+    expect(selected).toContainEqual(expect.objectContaining({ view, source: chunk.source, content: chunk.content,
+      projection: "full", coveredChunks: [], roles: expect.arrayContaining(["requirement"]) }));
+  }
+}
+
+function expectNoDirectNavigationBody(items: ContextItem[], navigation: readonly string[]): void {
+  for (const id of navigation) {
+    expect(items.some((item) => item.source.chunk === id || item.coveredChunks.some((source) => source.chunk === id)), id)
+      .toBe(false);
+  }
+}
+
+describe("unit_graph_queries | direct TEST graph edges", () => {
+  it("keeps TEST propagation and reverse dependency effects separate from navigation ownership", () => {
+    const { current: snapshot, details, uses } = directContextFixture();
+    const trace = (changed: string) => expectOk(traceImpact({
+      before: snapshot, current: snapshot, changed: [changed], changedEdges: [],
+    }), `trace direct graph change for ${changed}`);
+    const work = trace(DIRECT_WORK);
+    expect(work.issues).toEqual([]);
+    expect(work.affected.map(({ chunk }) => chunk).sort()).toEqual([
+      CONSUMER_TDD, DIRECT_UNIT_TEST, DIRECT_MODULE_TEST, `${DIRECT_MIDDLE}:TEST`, ROOT_TEST,
+    ].sort());
+    expect(work.reasons).toEqual([
+      ...["before", "current"].map((view) => ({
+        origin: PRD_ROOT, from: details.src, to: details.dst, view, relation: details.rel,
+      })),
+    ]);
+    const provider = trace(DIRECT_PROVIDER);
+    expect(provider.affected).toContainEqual({ chunk: DIRECT_WORK, origins: [PRD_ROOT], views: ["before", "current"] });
+    expect(provider.reasons).toContainEqual({ origin: PRD_ROOT, from: uses.dst, to: uses.src, view: "current", relation: uses.rel });
+    expect(provider.affected.map(({ chunk }) => chunk)).not.toContain(DIRECT_LEAF);
+    expect(provider.affected.map(({ chunk }) => chunk)).not.toContain(DIRECT_MIDDLE_PARENT);
+  });
+});

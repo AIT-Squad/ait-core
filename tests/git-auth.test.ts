@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
 import {
   appendFileSync,
@@ -28,7 +28,7 @@ import {
   resolveRemoteContext,
   withGitAuthentication,
 } from "../src/git/credentials.js";
-import { executeGit } from "../src/git/runner.js";
+import { executeGit, runGit, runGitSync } from "../src/git/runner.js";
 import type { GitCredentialRequest, GitResult } from "../src/git/types.js";
 
 const secrets = {
@@ -1189,4 +1189,472 @@ describe("unit_git_credentials | CLI compatibility", { timeout: 30_000 }, () => 
     expect(result.stdout + result.stderr).not.toContain(secrets.alice);
     expect(storeText()).toBe("");
   });
+});
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createSyncFn } from "synckit";
+import type { GitRequest } from "../src/git/types.js";
+
+describe("unit_git_runner", () => {
+  const TEMPORARY_PREFIX = "ait-git-runner-";
+
+  const temporaryDirectories: string[] = [];
+
+  const isolatedEnvironmentKeys = [
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_TEMPLATE_DIR",
+  ] as const;
+
+  let previousEnvironment = new Map<string, string | undefined>();
+
+  let isolatedGitRoot = "";
+
+  function makeTemporaryDirectory(): string {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), TEMPORARY_PREFIX));
+    temporaryDirectories.push(directory);
+    return directory;
+  }
+
+  function isOwnedTemporaryDirectory(directory: string): boolean {
+    const base = path.resolve(os.tmpdir());
+    const resolved = path.resolve(directory);
+    const relative = path.relative(base, resolved);
+    return (
+      relative.length > 0 &&
+      !relative.startsWith("..") &&
+      !path.isAbsolute(relative) &&
+      !relative.includes(path.sep) &&
+      path.basename(resolved).startsWith(TEMPORARY_PREFIX)
+    );
+  }
+
+  function nativeGitResult(
+    cwd: string,
+    args: string[],
+    input?: string,
+    environment: NodeJS.ProcessEnv = {},
+  ) {
+    return spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      input,
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...environment,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_ASKPASS: "",
+        SSH_ASKPASS: "",
+      },
+    });
+  }
+
+  function nativeGit(cwd: string, args: string[], input?: string): string {
+    const result = nativeGitResult(cwd, args, input);
+    if (result.error !== undefined || result.status !== 0) {
+      throw result.error ?? new Error(result.stderr || "git exited " + String(result.status ?? "?"));
+    }
+    return result.stdout;
+  }
+
+  function makeRepository(): string {
+    const repository = makeTemporaryDirectory();
+    nativeGit(repository, ["init", "--quiet"]);
+    nativeGit(repository, ["config", "user.name", "AIT Test"]);
+    nativeGit(repository, ["config", "user.email", "ait@example.invalid"]);
+    fs.writeFileSync(path.join(repository, "alpha.txt"), "alpha\n", "utf8");
+    nativeGit(repository, ["add", "alpha.txt"]);
+    nativeGit(repository, ["commit", "--quiet", "-m", "fixture"]);
+    return repository;
+  }
+
+  function compiledRunnerUrl(): string {
+    return new URL(
+      import.meta.url.endsWith(".ts")
+        ? "../dist/src/git/runner.js"
+        : "../src/git/runner.js",
+      import.meta.url,
+    ).href;
+  }
+
+  beforeEach(() => {
+    previousEnvironment = new Map(
+      isolatedEnvironmentKeys.map((key) => [key, process.env[key]]),
+    );
+    isolatedGitRoot = makeTemporaryDirectory();
+    const home = path.join(isolatedGitRoot, "home");
+    const xdg = path.join(isolatedGitRoot, "xdg");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(xdg, { recursive: true });
+    const globalConfig = path.join(home, "global.gitconfig");
+    const systemConfig = path.join(isolatedGitRoot, "system.gitconfig");
+    fs.writeFileSync(globalConfig, "", "utf8");
+    fs.writeFileSync(systemConfig, "", "utf8");
+  
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.XDG_CONFIG_HOME = xdg;
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    process.env.GIT_CONFIG_SYSTEM = systemConfig;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    process.env.GIT_TERMINAL_PROMPT = "0";
+    process.env.GIT_ASKPASS = "";
+    process.env.SSH_ASKPASS = "";
+    delete process.env.GIT_TEMPLATE_DIR;
+  });
+
+  afterEach(() => {
+    for (const [key, value] of previousEnvironment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    previousEnvironment.clear();
+    isolatedGitRoot = "";
+  
+    for (const directory of temporaryDirectories.splice(0)) {
+      if (!isOwnedTemporaryDirectory(directory)) {
+        throw new Error("Refusing to clean an unowned test directory: " + directory);
+      }
+      fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it("runs local commands without remote authentication context", async () => {
+      const repository = makeRepository();
+      const result = await runGit(repository, ["rev-parse", "--is-inside-work-tree"]);
+  
+      expect(result.status).toBe(0);
+      expect(result.stdout.trim()).toBe("true");
+      expect(result.error).toBeUndefined();
+    });
+
+  it("returns an execution fact for actual unknown Git arguments instead of treating nonzero as call failure", async () => {
+      const repository = makeRepository();
+      const result = await executeGit({
+        cwd: repository,
+        command: {
+          args: ["ait-command-that-does-not-exist"],
+          purpose: "local",
+        },
+      });
+  
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.data.exitCode).not.toBe(0);
+      expect(result.data.signal).toBeNull();
+      expect(result.data.failureKind).toBe("unknown");
+      expect(result.data.stderr).toMatch(/not a git command|unknown/i);
+    });
+
+  it("preserves raw output and quiet nonzero exits through source and compiled runner entry points", () => {
+      const repository = makeRepository();
+      const listing = ["ls-files", "-z"];
+      const log = ["log", "-1", "--format=%B%x00"];
+      const absent = ["show-ref", "--verify", "--quiet", "refs/heads/missing"];
+      const results = [listing, log, absent].map((args) => runGitSync(repository, args));
+  
+      expect(results).toEqual([
+        { status: 0, signal: null, stdout: "alpha.txt\0", stderr: "" },
+        { status: 0, signal: null, stdout: "fixture\n\0\n", stderr: "" },
+        { status: 1, signal: null, stdout: "", stderr: "" },
+      ]);
+  
+      const script = [
+        "const { runGitSync } = await import(process.argv[1]);",
+        "const [cwd, commands] = process.argv.slice(2);",
+        "const results = JSON.parse(commands).map(args => runGitSync(cwd, args));",
+        "process.stdout.write(JSON.stringify(results));",
+      ].join("\n");
+      const child = spawnSync(process.execPath, [
+        "--input-type=module", "--eval", script, compiledRunnerUrl(), repository,
+        JSON.stringify([listing, log, absent]),
+      ], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+      expect(child.error).toBeUndefined();
+      expect(child.status, child.stderr).toBe(0);
+      expect(JSON.parse(child.stdout)).toEqual(results);
+    });
+});
+
+describe("unit_git_worker", () => {
+  const TEMPORARY_PREFIX = "ait-git-runner-";
+
+  const temporaryDirectories: string[] = [];
+
+  const isolatedEnvironmentKeys = [
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_TEMPLATE_DIR",
+  ] as const;
+
+  let previousEnvironment = new Map<string, string | undefined>();
+
+  let isolatedGitRoot = "";
+
+  let windowsTimeoutAliasPidFile: string | undefined;
+
+  function makeTemporaryDirectory(): string {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), TEMPORARY_PREFIX));
+    temporaryDirectories.push(directory);
+    return directory;
+  }
+
+  function isOwnedTemporaryDirectory(directory: string): boolean {
+    const base = path.resolve(os.tmpdir());
+    const resolved = path.resolve(directory);
+    const relative = path.relative(base, resolved);
+    return (
+      relative.length > 0 &&
+      !relative.startsWith("..") &&
+      !path.isAbsolute(relative) &&
+      !relative.includes(path.sep) &&
+      path.basename(resolved).startsWith(TEMPORARY_PREFIX)
+    );
+  }
+
+  function nativeGitResult(
+    cwd: string,
+    args: string[],
+    input?: string,
+    environment: NodeJS.ProcessEnv = {},
+  ) {
+    return spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      input,
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...environment,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_ASKPASS: "",
+        SSH_ASKPASS: "",
+      },
+    });
+  }
+
+  function nativeGit(cwd: string, args: string[], input?: string): string {
+    const result = nativeGitResult(cwd, args, input);
+    if (result.error !== undefined || result.status !== 0) {
+      throw result.error ?? new Error(result.stderr || "git exited " + String(result.status ?? "?"));
+    }
+    return result.stdout;
+  }
+
+  function makeRepository(): string {
+    const repository = makeTemporaryDirectory();
+    nativeGit(repository, ["init", "--quiet"]);
+    nativeGit(repository, ["config", "user.name", "AIT Test"]);
+    nativeGit(repository, ["config", "user.email", "ait@example.invalid"]);
+    fs.writeFileSync(path.join(repository, "alpha.txt"), "alpha\n", "utf8");
+    nativeGit(repository, ["add", "alpha.txt"]);
+    nativeGit(repository, ["commit", "--quiet", "-m", "fixture"]);
+    return repository;
+  }
+
+  function writeGitAlias(repository: string, alias: string, script: string): void {
+    const scriptName = "ait-" + alias + ".mjs";
+    fs.writeFileSync(path.join(repository, scriptName), script, "utf8");
+    nativeGit(repository, ["config", "alias." + alias, "!node ./" + scriptName]);
+  }
+
+  async function waitForWindowsTimeoutAliasExit(pidFile: string): Promise<void> {
+    const deadline = performance.now() + 5_000;
+    let pid: number | undefined;
+    while (performance.now() < deadline) {
+      if (pid === undefined) {
+        try {
+          const record = fs.readFileSync(pidFile, "utf8");
+          if (record.endsWith("\n")) pid = Number(record);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) {
+          throw new Error("Invalid timeout alias PID in " + pidFile);
+        }
+      }
+      if (pid !== undefined) {
+        try {
+          process.kill(pid, 0);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+          throw error;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(pid === undefined
+      ? "Timed out waiting for the Windows timeout alias to write its PID to " + pidFile
+      : "Timed out waiting for Windows timeout alias process " + pid + " to exit (" + pidFile + ")");
+  }
+
+  beforeEach(() => {
+    previousEnvironment = new Map(
+      isolatedEnvironmentKeys.map((key) => [key, process.env[key]]),
+    );
+    isolatedGitRoot = makeTemporaryDirectory();
+    const home = path.join(isolatedGitRoot, "home");
+    const xdg = path.join(isolatedGitRoot, "xdg");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(xdg, { recursive: true });
+    const globalConfig = path.join(home, "global.gitconfig");
+    const systemConfig = path.join(isolatedGitRoot, "system.gitconfig");
+    fs.writeFileSync(globalConfig, "", "utf8");
+    fs.writeFileSync(systemConfig, "", "utf8");
+  
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.XDG_CONFIG_HOME = xdg;
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    process.env.GIT_CONFIG_SYSTEM = systemConfig;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    process.env.GIT_TERMINAL_PROMPT = "0";
+    process.env.GIT_ASKPASS = "";
+    process.env.SSH_ASKPASS = "";
+    delete process.env.GIT_TEMPLATE_DIR;
+  });
+
+  afterEach(async () => {
+    for (const [key, value] of previousEnvironment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    previousEnvironment.clear();
+    isolatedGitRoot = "";
+  
+    const pidFile = windowsTimeoutAliasPidFile;
+    windowsTimeoutAliasPidFile = undefined;
+    const directories = temporaryDirectories.splice(0);
+    const windowsAliasDirectory = pidFile === undefined ? undefined : path.dirname(pidFile);
+    if (pidFile !== undefined) await waitForWindowsTimeoutAliasExit(pidFile);
+    for (const directory of directories) {
+      if (!isOwnedTemporaryDirectory(directory)) {
+        throw new Error("Refusing to clean an unowned test directory: " + directory);
+      }
+      if (directory === windowsAliasDirectory) {
+        // Windows can briefly keep handles open after the alias process has exited.
+        await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } else {
+        fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    }
+  });
+
+  function repositoryWitness(repository: string) {
+    return {
+      head: nativeGit(repository, ["rev-parse", "HEAD"]),
+      index: fs.readFileSync(path.join(repository, ".git", "index")),
+      alpha: fs.readFileSync(path.join(repository, "alpha.txt")),
+    };
+  }
+
+  function workerBridge(): (request: GitRequest) => GitResult {
+    const worker = new URL(
+      import.meta.url.endsWith(".ts") ? "../dist/src/git/worker.js" : "../src/git/worker.js",
+      import.meta.url,
+    );
+    return createSyncFn<(request: GitRequest) => Promise<GitResult>>(worker, {
+      execArgv: [],
+      globalShims: [],
+    });
+  }
+
+  it("keeps real quiet nonzero and stderr-producing Git exits authoritative with exact raw output", async () => {
+      const repository = makeRepository();
+      const before = repositoryWitness(repository);
+      for (const args of [
+        ["show-ref", "--verify", "--quiet", "refs/heads/missing"],
+        ["rev-parse", "--verify", "missing-actual-ref"],
+      ]) {
+        const expected = nativeGitResult(repository, args);
+        expect(expected.status).not.toBe(0);
+  
+        const actual = await runGit(repository, args);
+  
+        expect(actual).toEqual({
+          status: expected.status,
+          signal: null,
+          stdout: expected.stdout,
+          stderr: expected.stderr,
+        });
+      }
+      expect(repositoryWitness(repository)).toEqual(before);
+    });
+
+  it("preserves actual exit 32 and NUL output through the ordinary runner", async () => {
+      const repository = makeRepository();
+      writeGitAlias(
+        repository,
+        "exit-thirty-two",
+        "process.stdout.write('actual\\0output\\n');process.exit(32);\n",
+      );
+  
+      const result = await runGit(repository, ["exit-thirty-two"]);
+  
+      expect(result).toEqual({
+        status: 32,
+        signal: null,
+        stdout: "actual\0output\n",
+        stderr: "",
+      });
+      expect(runGitSync(repository, ["status", "--porcelain"]).status).toBe(0);
+    });
+
+  it("fetches from an actual local remote using the original business argv and preserves selected commit", async () => {
+      const remote = makeRepository();
+      const repository = makeRepository();
+      const expected = nativeGit(remote, ["rev-parse", "HEAD"]).trim();
+      nativeGit(repository, ["remote", "add", "origin", remote]);
+      const before = repositoryWitness(repository);
+      const args = ["fetch", "--no-recurse-submodules", "origin", "refs/heads/*:refs/remotes/origin/*", "--tags"];
+  
+      const result = await runGit(repository, args, {
+        remote: { url: remote, operation: "read" },
+      });
+  
+      expect(result.status, result.stderr || result.error?.message).toBe(0);
+      expect(result.signal).toBeNull();
+      expect(result.error).toBeUndefined();
+      expect(nativeGit(repository, ["rev-parse", "FETCH_HEAD"]).trim()).toBe(expected);
+      expect(repositoryWitness(repository)).toEqual(before);
+    });
+
+  it("returns actual ordinary Git DTOs through the real synchronous bridge", () => {
+      const repository = makeRepository();
+      const request: GitRequest = {
+        cwd: repository,
+        args: ["ls-files", "-z"],
+        options: { env: { ...process.env } },
+      };
+      expect(structuredClone(request)).toEqual(request);
+  
+      const result = workerBridge()(request);
+  
+      expect(result).toEqual({
+        status: 0,
+        signal: null,
+        stdout: "alpha.txt\0",
+        stderr: "",
+      });
+    });
 });

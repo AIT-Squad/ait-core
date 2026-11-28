@@ -1,4 +1,4 @@
-// [TDD]-indexing_tests — indexing/spec snapshot/graph store 的独立验收。
+// [FSD]-ait_core-specgraph-store:TEST — indexing/spec snapshot/graph store 的独立验收。
 // 既有 describe 保留 legacy-v019 IndexManager 保护目标；文件末尾的稳定命名分组
 // 独立验证 spec-evolution/1 reader、纯模型、有限文件写入和模块组合场景。
 // 约束：每个用例在 os.tmpdir() 下自建 project-docs 骨架（docs/{prd,fsd,tdd} + .meta/versions），
@@ -12,7 +12,6 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { serialize, deserialize } from "node:v8";
 import { parse as parseYaml } from "yaml";
 
 import { resolveProjectRoot } from "../src/foundation/root.js";
@@ -20,16 +19,7 @@ import { commitWriteSet, toPosixRel } from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
 import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
-import {
-  VersionMetaSchema,
-  SpecsMutationSnapshotSchema,
-  encodeIndexedGraph,
-  hashMutation,
-  hashSnapshot,
-  hashStorage,
-  materializeSpecStorage,
-  type Specs,
-} from "../src/doc-model/schemas.js";
+import { VersionMetaSchema, encodeIndexedGraph, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   IndexManager,
@@ -1459,17 +1449,6 @@ function e1VersionMetaBytes(): Uint8Array {
   return new Uint8Array(Buffer.from(dumpModel(model), "utf8"));
 }
 
-function e1LoadedBytes(
-  snapshot: Specs.MutationSnapshot,
-  projectPath: Protocol.ProjectPath,
-): Uint8Array {
-  const entry = snapshot.storage.entries.find((candidate) => candidate.path === projectPath);
-  if (entry === undefined || entry.state !== "loaded") {
-    throw new Error(`loaded storage entry missing: ${projectPath}`);
-  }
-  return new Uint8Array(entry.bytes);
-}
-
 function e1StorageBytes(
   snapshot: Specs.MutationSnapshot,
 ): Map<Protocol.ProjectPath, Uint8Array> {
@@ -1632,54 +1611,6 @@ async function e1CreateIntegratedFixture(): Promise<E1IntegratedFixture> {
   };
 }
 
-interface E1LegacyFixture extends E1ProjectFixture {
-  prdPath: string;
-  fsdPath: string;
-  indexPath: string;
-  graphPath: string;
-}
-
-function e1LegacyFixture(): E1LegacyFixture {
-  const fixture = e1ProjectFixture();
-  const prdDir = path.join(fixture.project.docsRoot, "prd");
-  const fsdDir = path.join(fixture.project.docsRoot, "fsd");
-  const tddDir = path.join(fixture.project.docsRoot, "tdd");
-  fs.mkdirSync(prdDir, { recursive: true });
-  fs.mkdirSync(fsdDir, { recursive: true });
-  fs.mkdirSync(tddDir, { recursive: true });
-  const prdPath = path.join(prdDir, "legacy.md");
-  const fsdPath = path.join(fsdDir, "legacy.md");
-  fs.writeFileSync(
-    prdPath,
-    [
-      "# Legacy PRD header",
-      "",
-      "<!-- @id:[PRD]-legacy -->",
-      "## Legacy requirement",
-      "legacy requirement body",
-      "",
-    ].join("\n"),
-    "utf8",
-  );
-  fs.writeFileSync(
-    fsdPath,
-    [
-      "<!-- @id:[FSD]-legacy -->",
-      "## Legacy module",
-      "legacy module body",
-      "",
-    ].join("\n"),
-    "utf8",
-  );
-  return {
-    ...fixture,
-    prdPath,
-    fsdPath,
-    indexPath: path.join(fixture.project.metaRoot, "chunks-index.yaml"),
-    graphPath: path.join(fixture.project.metaRoot, "specgraph.yaml"),
-  };
-}
-
 function e1FileDigest(file: string): string {
   return e1Sha256(new Uint8Array(fs.readFileSync(file)));
 }
@@ -1767,511 +1698,6 @@ describe("quality_indexing_tests | 独立新 profile fixture 与有限写集", (
       dst: "[TDD]-widget",
       rel: "details",
     });
-  });
-});
-
-describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
-  it("rejects an unknown rebuild input field before writing the index", async () => {
-    const fixture = e1LegacyFixture();
-    const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
-    const input = { project: fixture.project, unexpected: true };
-    await expect(rebuildStoredBaseline(input)).resolves.toMatchObject({
-      ok: false,
-      code: "USAGE_ERROR",
-      details: { effect: "none" },
-    });
-    expect([fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file))).toEqual(sourceBytes);
-    expect(fs.existsSync(fixture.indexPath)).toBe(false);
-  });
-
-  it("keeps ordinary rebuild results and repeated index bytes compatible", async () => {
-    const fixture = e1LegacyFixture(), project = Object.freeze({ ...fixture.project });
-    const input = Object.freeze({ project }), original = JSON.stringify(input);
-    const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
-    const first = e1Data(await rebuildStoredBaseline(input), "ordinary real rebuild");
-    expect(first.index.chunks.map((chunk) => chunk.id)).toEqual(["[FSD]-legacy", "[PRD]-legacy"]);
-    const indexBytes = fs.readFileSync(fixture.indexPath), mtime = fs.statSync(fixture.indexPath).mtimeMs;
-    expect(parseYaml(indexBytes.toString("utf8"))).toEqual(first.index);
-    expect(await rebuildStoredBaseline({ project: { ...project } })).toEqual({ ok: true, data: first });
-    expect(fs.readFileSync(fixture.indexPath)).toEqual(indexBytes);
-    expect(fs.statSync(fixture.indexPath).mtimeMs).toBe(mtime);
-    expect([fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file))).toEqual(sourceBytes);
-    expect(fs.existsSync(fixture.graphPath)).toBe(false);
-    expect(JSON.stringify(input)).toBe(original);
-  });
-
-  it("实际非 no-op 重建只改派生索引，保留图字节；重复调用幂等，坏正文零写入", async () => {
-    const fixture = e1LegacyFixture();
-    const first = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "first legacy rebuild");
-    expect(first.index.chunks.map((chunk) => chunk.id)).toEqual([
-      "[FSD]-legacy",
-      "[PRD]-legacy",
-    ]);
-    expect(fs.existsSync(fixture.indexPath)).toBe(true);
-
-    e1Data(await syncSpecgraph({ project: fixture.project }), "seed legacy graph");
-    const graphBefore = fs.readFileSync(fixture.graphPath);
-    const indexBeforeChange = fs.readFileSync(fixture.indexPath);
-    fs.writeFileSync(
-      fixture.prdPath,
-      fs.readFileSync(fixture.prdPath, "utf8").replace(
-        "<!-- @id:[PRD]-legacy -->",
-        "<!-- @id:[PRD]-legacy -->\n<!-- @summary: explicit legacy summary -->",
-      ),
-      "utf8",
-    );
-
-    const changed = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "changed legacy rebuild");
-    expect(changed.index.chunks.find((chunk) => chunk.id === "[PRD]-legacy")?.summary)
-      .toBe("explicit legacy summary");
-    expect(fs.readFileSync(fixture.indexPath).equals(indexBeforeChange)).toBe(false);
-    expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
-
-    const stableIndex = fs.readFileSync(fixture.indexPath);
-    const repeated = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "idempotent rebuild");
-    expect(repeated.index.chunks).toEqual(changed.index.chunks);
-    expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
-    expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
-
-    fs.appendFileSync(
-      fixture.prdPath,
-      "\n<!-- @id:[PRD]-legacy -->\n## Duplicate\ninvalid duplicate source\n",
-      "utf8",
-    );
-    const rejected = await rebuildStoredBaseline({ project: fixture.project });
-    expect(rejected.ok).toBe(false);
-    if (!rejected.ok) expect(rejected.code).toBe("SPEC_INVALID");
-    expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
-    expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
-  });
-
-  it("reports a real index write failure and preserves the source files", async () => {
-    const fixture = e1LegacyFixture();
-    const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
-    const rename = e1MutableFs.promises.rename;
-    const failure = vi.spyOn(e1MutableFs.promises, "rename").mockImplementation(async (source, target) => {
-      if (path.resolve(String(target)) === path.resolve(fixture.indexPath)) {
-        throw Object.assign(new Error("EACCES: indexing test write denied"), { code: "EACCES" });
-      }
-      return Reflect.apply(rename, e1MutableFs.promises, [source, target]);
-    });
-    let result: Awaited<ReturnType<typeof rebuildStoredBaseline>>;
-    try {
-      result = await rebuildStoredBaseline({ project: fixture.project });
-    } finally {
-      failure.mockRestore();
-    }
-    expect(result).toMatchObject({
-      ok: false,
-      code: "WRITE_FAILED",
-      error: expect.stringContaining("EACCES: indexing test write denied"),
-      details: {
-        effect: "none",
-        retryable: false,
-        issues: [expect.objectContaining({
-          code: "WRITE_FAILED",
-          file: "project-docs/.meta/chunks-index.yaml",
-        })],
-      },
-    });
-    if (!result.ok) expect(result.details).not.toHaveProperty("recoveryId");
-    expect([fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file))).toEqual(sourceBytes);
-    expect(fs.existsSync(fixture.indexPath)).toBe(false);
-    expect(fs.existsSync(fixture.graphPath)).toBe(false);
-    expect(fs.readdirSync(fixture.project.metaRoot).sort()).toEqual(["versions"]);
-  });
-});
-
-describe("unit_graph_model | 空状态、权威边与真实 graph store", () => {
-  it("emptySpecState 产生有限 create-only 写集并实际包含 profile.json", () => {
-    const fixture = e1ProjectFixture();
-    const first = e1Data(emptySpecState({ project: fixture.project }), "first empty state");
-    const second = e1Data(emptySpecState({ project: fixture.project }), "second empty state");
-    expect(first.snapshot).toEqual(second.snapshot);
-    expect(first.snapshot.graphSchema).toBe("ait-specgraph/2");
-    expect(first.writes.scope.root).toBe(fixture.project.cwd);
-    expect(first.writes.changes.map((change) => change.path).sort()).toEqual([
-      "project-docs/.meta/chunks-index.yaml",
-      E1_PROFILE_PATH,
-      "project-docs/.meta/spec-retiring/baseline.json",
-      "project-docs/.meta/specgraph.yaml",
-    ].sort());
-    expect(first.writes.changes.every((change) =>
-      change.before.state === "absent" && change.action === "write")).toBe(true);
-    const profile = first.writes.changes.find((change) => change.path === E1_PROFILE_PATH);
-    expect(profile?.action).toBe("write");
-    if (profile?.action !== "write") throw new Error("profile write missing");
-    expect(JSON.parse(Buffer.from(profile.bytes).toString("utf8"))).toEqual({
-      basedOnVersion: null,
-      profile: "spec-evolution/1",
-      schema: "ait-project-profile/1",
-    });
-  });
-
-  it("legacy sync 执行实际非 no-op 写入、保留显式边并幂等；ghost 权威端点拒绝且原字节不变", async () => {
-    const fixture = e1LegacyFixture();
-    e1Data(await rebuildStoredBaseline({ project: fixture.project }), "legacy index for graph sync");
-    const absent = e1Data(await readStoredGraph({ project: fixture.project }), "read absent graph");
-    expect(absent.graph).toEqual({ version: 1, updated: null, specs: [], edges: [] });
-
-    const first = e1Data(await syncSpecgraph({ project: fixture.project }), "first graph sync");
-    expect(first.graph.specs.map((spec) => spec.chunk_id).sort()).toEqual([
-      "[FSD]-legacy",
-      "[PRD]-legacy",
-    ]);
-    expect(fs.existsSync(fixture.graphPath)).toBe(true);
-
-    const graph = parseYaml(fs.readFileSync(fixture.graphPath, "utf8")) as {
-      version: number;
-      updated: string | null;
-      specs: Array<{
-        uri: string;
-        title: string;
-        type: string;
-        version: string;
-        chunk_id: string;
-        file: string;
-        metadata: Record<string, unknown>;
-      }>;
-      edges: Array<{
-        src: string;
-        dst: string;
-        rel: string;
-        weight: number;
-        metadata: Record<string, unknown>;
-      }>;
-    };
-    const prd = graph.specs.find((spec) => spec.chunk_id === "[PRD]-legacy");
-    const fsdNode = graph.specs.find((spec) => spec.chunk_id === "[FSD]-legacy");
-    if (prd === undefined || fsdNode === undefined) throw new Error("legacy sync omitted endpoints");
-    graph.edges.push({
-      src: prd.uri,
-      dst: fsdNode.uri,
-      rel: "derives",
-      weight: 1,
-      metadata: { source: "manual", reason: "authoritative fixture edge" },
-    });
-    fs.writeFileSync(fixture.graphPath, dumpModel(graph), "utf8");
-
-    const index = parseYaml(fs.readFileSync(fixture.indexPath, "utf8")) as {
-      chunks: Array<{ id: string; heading: string }>;
-    };
-    const fsdIndex = index.chunks.find((chunk) => chunk.id === "[FSD]-legacy");
-    if (fsdIndex === undefined) throw new Error("legacy index missing FSD");
-    fsdIndex.heading = "Legacy module updated from authoritative index";
-    fs.writeFileSync(fixture.indexPath, dumpModel(index), "utf8");
-    const beforeNonNoop = fs.readFileSync(fixture.graphPath);
-
-    const updated = e1Data(await syncSpecgraph({ project: fixture.project }), "non-noop graph sync");
-    expect(fs.readFileSync(fixture.graphPath).equals(beforeNonNoop)).toBe(false);
-    expect(updated.graph.edges).toContainEqual(expect.objectContaining({
-      rel: "derives",
-      metadata: expect.objectContaining({ source: "manual" }),
-    }));
-    expect(updated.graph.specs.find((spec) => spec.chunk_id === "[FSD]-legacy")?.title)
-      .toBe("Legacy module updated from authoritative index");
-
-    const stable = fs.readFileSync(fixture.graphPath);
-    e1Data(await syncSpecgraph({ project: fixture.project }), "idempotent graph sync");
-    expect(fs.readFileSync(fixture.graphPath).equals(stable)).toBe(true);
-
-    const ghostGraph = parseYaml(fs.readFileSync(fixture.graphPath, "utf8")) as typeof graph;
-    const ghostUri = "spec:fsd:baseline:[FSD]-ghost";
-    ghostGraph.specs.push({
-      uri: ghostUri,
-      title: "Ghost",
-      type: "fsd",
-      version: "baseline",
-      chunk_id: "[FSD]-ghost",
-      file: "fsd/ghost",
-      metadata: { source: "manual" },
-    });
-    ghostGraph.edges.push({
-      src: prd.uri,
-      dst: ghostUri,
-      rel: "derives",
-      weight: 1,
-      metadata: { source: "manual" },
-    });
-    fs.writeFileSync(fixture.graphPath, dumpModel(ghostGraph), "utf8");
-    const ghostBytes = fs.readFileSync(fixture.graphPath);
-    const rejected = await syncSpecgraph({ project: fixture.project });
-    expect(rejected.ok).toBe(false);
-    if (!rejected.ok) expect(rejected.code).toBe("SOURCE_INVALID");
-    expect(fs.readFileSync(fixture.graphPath).equals(ghostBytes)).toBe(true);
-  });
-});
-
-describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-closed 查询", () => {
-  it("reserves only the canonical current state display across stable reads while retaining every other source and frozen old capture", { timeout: 60_000 }, async () => {
-    const fixture = await e1CreateIntegratedFixture(), version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
-    const root = `project-docs/versions/${E1_VERSION}`, displayPath = `${root}/state.md`, display = e1ProjectFile(fixture.project, displayPath);
-    const expected = fixture.workingAfter, history = e1LoadedBytes(expected, expected.storage.layout.view.historyPath!);
-    const metadata = e1ProjectFile(fixture.project, `project-docs/.meta/versions/${E1_VERSION}.yaml`), metadataBytes = fs.readFileSync(metadata);
-    const assertCurrent = async () => {
-      const actual = e1Data(await readMutationSnapshot({ project: fixture.project, version, expectedMutationRevision: expected.revision }), "read current display-independent source");
-      expect(actual).toEqual(expected);
-      expect(actual.semantic.documents.some((document) => document.file === "state.md")).toBe(false);
-      expect(actual.storage.entries.some((entry) => entry.path === displayPath)).toBe(false);
-      expect(actual.storage.completeRoots.flatMap((item) => item.filePaths)).not.toContain(displayPath);
-      expect(e1Data(await readSpecSnapshot({ project: fixture.project, version }), "display-independent semantic")).toEqual(expected.semantic);
-      expect(e1LoadedBytes(actual, expected.storage.layout.view.historyPath!)).toEqual(history);
-      expect(fs.readFileSync(metadata)).toEqual(metadataBytes);
-    };
-    await assertCurrent();
-    for (const bytes of [Buffer.from("# current display\n<!-- @id:[PRD]-display_must_not_parse -->\n"), Buffer.from([0xff, 0x00, 0x81])]) {
-      fs.writeFileSync(display, bytes); await assertCurrent(); expect(fs.readFileSync(display)).toEqual(bytes);
-    }
-    fs.unlinkSync(display); await assertCurrent();
-    for (const relative of ["state.json", "prd/state.md", "notes-new.txt", ".ait-display.stage", ".ait-display.restore"] as const) {
-      const file = e1ProjectFile(fixture.project, `${root}/${relative}`), bytes = Buffer.from(`foreign full source ${relative}\0雪`);
-      fs.writeFileSync(file, bytes);
-      const actual = e1Data(await readMutationSnapshot({ project: fixture.project, version }), `read full source ${relative}`);
-      expect(actual.revision).not.toBe(expected.revision);
-      expect(actual.storage.completeRoots.flatMap((item) => item.filePaths)).toContain(`${root}/${relative}`);
-      expect(e1LoadedBytes(actual, `${root}/${relative}`)).toEqual(new Uint8Array(bytes));
-      expect(await readMutationSnapshot({ project: fixture.project, version, expectedMutationRevision: expected.revision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
-      expect(fs.readFileSync(file)).toEqual(bytes); fs.unlinkSync(file); await assertCurrent();
-    }
-    // Explicit old-contract frozen capture: root state.md was an auxiliary
-    // member. Build only pure immutable data; do not rewrite a live lifecycle.
-    const frozenBytes = new Uint8Array(Buffer.from("old frozen display bytes\r\n\0雪"));
-    const { fingerprint: _currentStorageFingerprint, ...currentStorage } = e1Clone(expected.storage);
-    const oldStorage = e1RehashStorage({ ...currentStorage,
-      completeRoots: expected.storage.completeRoots.map((item) => ({ ...e1Clone(item), filePaths: [...item.filePaths, displayPath].sort() })),
-      entries: [...e1Clone(expected.storage.entries), { path: displayPath, key: { role: "auxiliary", version, file: "state.md" },
-        state: "loaded", sha256: e1Sha256(frozenBytes), bytes: frozenBytes } satisfies Specs.StorageEntry].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
-    });
-    const { revision: _currentMutationRevision, ...currentMutation } = e1Clone(expected);
-    const frozen = SpecsMutationSnapshotSchema.parse(e1RehashMutation({ ...currentMutation, storage: oldStorage }));
-    const encoded = serialize(frozen), encodedHash = e1Sha256(encoded);
-    const decoded = SpecsMutationSnapshotSchema.parse(deserialize(encoded));
-    expect(decoded).toEqual(frozen); expect(e1LoadedBytes(decoded, displayPath)).toEqual(frozenBytes);
-    const { fingerprint: _storageFingerprint, ...storedContent } = decoded.storage;
-    const { revision: _mutationRevision, ...mutationContent } = decoded;
-    expect(e1Data(hashStorage(storedContent), "old storage original hash")).toBe(oldStorage.fingerprint);
-    expect(e1Data(hashMutation(mutationContent), "old mutation original hash")).toBe(frozen.revision);
-    expect(frozen.revision).not.toBe(expected.revision);
-    fs.writeFileSync(display, Buffer.from(frozenBytes));
-    expect(await readMutationSnapshot({ project: fixture.project, version, expectedMutationRevision: frozen.revision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
-    expect(e1Sha256(encoded)).toBe(encodedHash); expect(SpecsMutationSnapshotSchema.parse(deserialize(encoded))).toEqual(frozen);
-    expect(fs.readFileSync(metadata)).toEqual(metadataBytes); expect(e1LoadedBytes(expected, expected.storage.layout.view.historyPath!)).toEqual(history);
-    fs.unlinkSync(display);
-    // Baseline and legacy views keep the original auxiliary rule.
-    const baselineDisplayPath = "project-docs/docs/state.md", baselineDisplay = e1ProjectFile(fixture.project, baselineDisplayPath);
-    fs.writeFileSync(baselineDisplay, Buffer.from(frozenBytes));
-    const baseline = e1Data(await readMutationSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "baseline state remains full source");
-    expect(baseline.revision).not.toBe(fixture.baseline.revision); expect(e1LoadedBytes(baseline, baselineDisplayPath)).toEqual(frozenBytes);
-    fs.unlinkSync(baselineDisplay);
-    const legacy = e1LegacyFixture(), legacyVersion = path.join(legacy.base, "project-docs", "versions", E1_VERSION);
-    fs.mkdirSync(legacyVersion, { recursive: true });
-    fs.writeFileSync(path.join(legacy.project.metaRoot, "versions", `${E1_VERSION}.yaml`), e1VersionMetaBytes());
-    fs.writeFileSync(path.join(legacyVersion, "state.md"), Buffer.from(frozenBytes));
-    const legacySnapshot = e1Data(await readMutationSnapshot({ project: legacy.project, version }), "legacy current display remains auxiliary");
-    expect(legacySnapshot.semantic.profile).toBe("legacy-v019"); expect(e1LoadedBytes(legacySnapshot, displayPath)).toEqual(frozenBytes);
-  });
-
-  it("rejects display directories, links, unsafe ancestors and Windows aliases while preserving foreign paths", { timeout: 60_000 }, async () => {
-    const fixture = await e1CreateIntegratedFixture(), version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
-    const root = path.join(fixture.base, "project-docs", "versions", E1_VERSION), display = path.join(root, "state.md");
-    const outside = mkTmp(), bytes = Buffer.from("foreign display target\0雪"); fs.writeFileSync(path.join(outside, "foreign.bin"), bytes);
-    const originalTree = e1TreeDigests(fixture.base), outsideTree = e1TreeDigests(outside);
-    fs.mkdirSync(display);
-    expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    expect(fs.lstatSync(display).isDirectory()).toBe(true); expect(fs.readdirSync(display)).toEqual([]); fs.rmdirSync(display);
-    fs.symlinkSync(outside, display, process.platform === "win32" ? "junction" : "dir");
-    expect(await readSpecSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    expect(fs.lstatSync(display).isSymbolicLink()).toBe(true); expect(e1TreeDigests(outside)).toEqual(outsideTree); fs.unlinkSync(display);
-    const moved = path.join(outside, "original-version-root"); fs.renameSync(root, moved);
-    fs.symlinkSync(moved, root, process.platform === "win32" ? "junction" : "dir");
-    expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    expect(fs.lstatSync(root).isSymbolicLink()).toBe(true); fs.unlinkSync(root); fs.renameSync(moved, root);
-    expect(e1TreeDigests(fixture.base)).toEqual(originalTree);
-    if (process.platform === "win32") {
-      const alias = path.join(root, "STATE.md"); fs.writeFileSync(alias, bytes);
-      expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-      expect(fs.readFileSync(alias)).toEqual(bytes); fs.renameSync(alias, path.join(root, "display-case-temporary"));
-      fs.renameSync(path.join(root, "display-case-temporary"), display);
-      expect(e1Data(await readMutationSnapshot({ project: fixture.project, version }), "canonical Windows display").revision).toBe(fixture.workingAfter.revision);
-      fs.unlinkSync(display);
-    } else {
-      const fifo = spawnSync("mkfifo", [display], { encoding: "utf8" }); expect(fifo.status, fifo.stderr).toBe(0);
-      expect(await readMutationSnapshot({ project: fixture.project, version })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-      expect(fs.lstatSync(display).isFIFO()).toBe(true); fs.unlinkSync(display);
-    }
-    expect(e1TreeDigests(fixture.base)).toEqual(originalTree); expect(e1TreeDigests(outside)).toEqual(outsideTree);
-  });
-
-  it("保留 whole bytes 与辅助文件，proposal/materializer 不静默过滤；坏源、缺源不回退", async () => {
-    const fixture = await e1CreateIntegratedFixture();
-    const version: Protocol.VersionRef = { kind: "version", id: E1_VERSION };
-    const versionRoot = `project-docs/versions/${E1_VERSION}`;
-    const versionRootFact = fixture.workingAfter.storage.completeRoots.find((root) =>
-      root.root === versionRoot && root.version.kind === "version" && root.version.id === E1_VERSION);
-    expect(versionRootFact?.filePaths).toContain(E1_VERSION_NOTE_PATH);
-    expect(versionRootFact?.filePaths).toContain(E1_VERSION_UNCHUNKED_PATH);
-    const noteEntry = fixture.workingAfter.storage.entries.find((entry) =>
-      entry.path === E1_VERSION_NOTE_PATH);
-    expect(noteEntry).toMatchObject({
-      path: E1_VERSION_NOTE_PATH,
-      key: {
-        role: "auxiliary",
-        version: { kind: "version", id: E1_VERSION },
-        file: "notes.txt",
-      },
-      state: "loaded",
-      sha256: e1Sha256(E1_VERSION_NOTE_BYTES),
-    });
-    if (noteEntry?.state !== "loaded") throw new Error("working auxiliary note not loaded");
-    expect(noteEntry.bytes).toEqual(E1_VERSION_NOTE_BYTES);
-    expect(fs.readFileSync(e1ProjectFile(fixture.project, E1_VERSION_NOTE_PATH)))
-      .toEqual(Buffer.from(E1_VERSION_NOTE_BYTES));
-    expect(fixture.proposal.writes.changes.some((change) => change.path === E1_VERSION_NOTE_PATH))
-      .toBe(false);
-    expect(fixture.proposal.writes.changes.some((change) =>
-      change.path === E1_VERSION_UNCHUNKED_PATH)).toBe(false);
-    const proposalNote = fixture.proposal.after.storage.entries.find((entry) =>
-      entry.path === E1_VERSION_NOTE_PATH);
-    expect(proposalNote?.state).toBe("loaded");
-    if (proposalNote?.state === "loaded") expect(proposalNote.bytes).toEqual(E1_VERSION_NOTE_BYTES);
-    const unchunkedEntry = fixture.workingAfter.storage.entries.find((entry) =>
-      entry.path === E1_VERSION_UNCHUNKED_PATH);
-    expect(unchunkedEntry).toMatchObject({
-      key: {
-        role: "auxiliary",
-        version: { kind: "version", id: E1_VERSION },
-        file: "tdd/notes.md",
-      },
-      state: "loaded",
-      sha256: e1Sha256(E1_VERSION_UNCHUNKED_BYTES),
-    });
-    if (unchunkedEntry?.state !== "loaded") throw new Error("unchunked Markdown auxiliary missing");
-    expect(unchunkedEntry.bytes).toEqual(E1_VERSION_UNCHUNKED_BYTES);
-    expect(fixture.semanticAfter.documents.some((document) => document.file === "tdd/notes.md"))
-      .toBe(false);
-    expect(fixture.semanticAfter.chunks.some((chunk) => chunk.file === "tdd/notes.md"))
-      .toBe(false);
-
-    const baselineNote = fixture.baseline.storage.entries.find((entry) =>
-      entry.path === E1_BASELINE_NOTE_PATH);
-    expect(baselineNote).toMatchObject({
-      key: { role: "auxiliary", version: { kind: "baseline" }, file: "notes.txt" },
-      state: "loaded",
-    });
-    const prd = fixture.semanticAfter.documents.find((document) =>
-      document.file === "prd/[PRD]-widget.md");
-    const prdDiskPath = e1ProjectFile(
-      fixture.project,
-      `${versionRoot}/prd/[PRD]-widget.md`,
-    );
-    expect(prd?.content).toBe(fs.readFileSync(prdDiskPath, "utf8"));
-    expect(prd?.content).toContain("# 产品文件头  \r\n");
-    expect(prd?.content.endsWith("\r\n")).toBe(true);
-    expect(prd?.sha256).toBe(e1FileDigest(prdDiskPath));
-    const prdChunk = fixture.semanticAfter.chunks.find((chunk) => chunk.id === "[PRD]-widget");
-    expect(prdChunk?.content.startsWith("<!-- @id:[PRD]-widget -->\r\n")).toBe(true);
-    expect(prdChunk?.summary).toBe("Widget 的显式摘要");
-
-    expect(fixture.workingAfter.history).not.toBeNull();
-    expect(fixture.workingAfter.history?.batches).toHaveLength(1);
-    expect(fixture.workingAfter.policy.configuredPolicy).toMatchObject({
-      generationReceipts: "block",
-      targetFileExistence: "block",
-      derivesResidue: "block",
-    });
-    expect(fixture.workingAfter.policy.fingerprint).toBe(fixture.workingBefore.policy.fingerprint);
-    const historyPath = fixture.workingAfter.storage.layout.view.historyPath;
-    if (historyPath === null) throw new Error("working history path missing");
-    const historyEntry = fixture.workingAfter.storage.entries.find((entry) => entry.path === historyPath);
-    if (historyEntry?.state !== "loaded") throw new Error("working history bytes missing");
-    const historyEnvelope = JSON.parse(Buffer.from(historyEntry.bytes).toString("utf8")) as {
-      schema: string;
-      history: Specs.ChangeHistory;
-    };
-    expect(historyEnvelope.schema).toBe("ait-spec-history/1");
-    expect(historyEnvelope.history).toEqual(fixture.workingAfter.history);
-
-    const noOp = e1Data(materializeSpecStorage({
-      before: fixture.workingAfter,
-      after: fixture.workingAfter.semantic,
-      history: fixture.workingAfter.history,
-      profileState: fixture.workingAfter.profileState,
-    }), "materialize reloaded working state");
-    expect(noOp.writes.changes).toEqual([]);
-    expect(noOp.storage.fingerprint).toBe(fixture.workingAfter.storage.fingerprint);
-    const noOpNote = noOp.storage.entries.find((entry) => entry.path === E1_VERSION_NOTE_PATH);
-    expect(noOpNote?.state).toBe("loaded");
-    if (noOpNote?.state === "loaded") expect(noOpNote.bytes).toEqual(E1_VERSION_NOTE_BYTES);
-    const noOpUnchunked = noOp.storage.entries.find((entry) =>
-      entry.path === E1_VERSION_UNCHUNKED_PATH);
-    expect(noOpUnchunked?.state).toBe("loaded");
-    if (noOpUnchunked?.state === "loaded") {
-      expect(noOpUnchunked.bytes).toEqual(E1_VERSION_UNCHUNKED_BYTES);
-    }
-
-    const validMiss = e1Data(await querySpecRelations({
-      project: fixture.project,
-      target: "[PRD]-does_not_exist",
-      version: E1_VERSION,
-    }), "valid unknown relation query");
-    expect(validMiss).toMatchObject({ found: false, edges: [] });
-
-    const historyDiskPath = e1ProjectFile(fixture.project, historyPath);
-    const historyBytes = fs.readFileSync(historyDiskPath);
-    fs.writeFileSync(historyDiskPath, "{not valid history", "utf8");
-    const badHistory = await readSpecSnapshot({ project: fixture.project, version });
-    expect(badHistory.ok).toBe(false);
-    if (!badHistory.ok) expect(badHistory.code).toBe("SOURCE_INVALID");
-    fs.writeFileSync(historyDiskPath, historyBytes);
-
-    const configPath = e1ProjectFile(fixture.project, "project-docs/.meta/config.yaml");
-    const configBytes = fs.readFileSync(configPath);
-    fs.writeFileSync(configPath, "bad: [unclosed\n", "utf8");
-    const badConfigQuery = await querySpecRelations({
-      project: fixture.project,
-      target: "[FSD]-widget:engine",
-      version: E1_VERSION,
-    });
-    expect(badConfigQuery.ok).toBe(false);
-    if (!badConfigQuery.ok) expect(badConfigQuery.code).toBe("CONFIG_UNREADABLE");
-    fs.writeFileSync(configPath, configBytes);
-
-    const workingTddPath = e1ProjectFile(
-      fixture.project,
-      `${versionRoot}/tdd/[TDD]-widget.md`,
-    );
-    const workingTddBytes = fs.readFileSync(workingTddPath);
-    fs.rmSync(workingTddPath);
-    const missingWorking = await readSpecSnapshot({ project: fixture.project, version });
-    expect(missingWorking.ok).toBe(false);
-    if (!missingWorking.ok) expect(missingWorking.code).toBe("SOURCE_MISSING");
-    const baselineStillPresent = e1Data(await readSpecSnapshot({
-      project: fixture.project,
-      version: { kind: "baseline" },
-    }), "baseline remains independently readable");
-    expect(baselineStillPresent.chunks.some((chunk) => chunk.id === "[TDD]-widget")).toBe(true);
-    const missingQuery = await querySpecRelations({
-      project: fixture.project,
-      target: "[TDD]-widget",
-      version: E1_VERSION,
-    });
-    expect(missingQuery.ok).toBe(false);
-    fs.writeFileSync(workingTddPath, workingTddBytes);
-
-    fs.appendFileSync(
-      workingTddPath,
-      "\n<!-- @id:[TDD]-widget -->\n## Duplicate source\n",
-      "utf8",
-    );
-    const malformed = await readSpecSnapshot({ project: fixture.project, version });
-    expect(malformed.ok).toBe(false);
-    if (!malformed.ok) expect(malformed.code).toBe("SPEC_INVALID");
-    const malformedQuery = await querySpecRelations({
-      project: fixture.project,
-      target: "[TDD]-widget",
-      version: E1_VERSION,
-    });
-    expect(malformedQuery.ok).toBe(false);
   });
 });
 
@@ -2396,6 +1822,36 @@ async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: ()
     rename.mockRestore();
   }
 }
+
+describe("unit_keyword_search | same reloaded store snapshot", () => {
+  it("reads exact hit locations from a reloaded version and keeps the shared store read-only", async () => {
+    const { project, semanticAfter } = await e1CreateIntegratedFixture();
+    const before = e1TreeDigests(project.cwd);
+    const snapshot = e1Data(await readSpecSnapshot({ project, version: semanticAfter.version }), "read current stored search inputs");
+    const source = e1Data(readChunk({ snapshot, chunk: "[TDD]-widget", projection: "full" }), "read stored TDD bytes");
+    const hitText = "实现已由当前 proposal 更新，并保留文件头和 sibling 原字节。";
+    expect(source.content).toContain(hitText);
+    expect(e1Data(searchSpecContent({ snapshot, query: "proposal\\s+更新", regexp: true, layers: ["tdd"] }), "search current text").hits)
+      .toEqual([{ source: source.source, line: 5, text: hitText }]);
+    expect(e1Data(searchSpecContent({ snapshot, query: "proposal", layers: ["prd"] }), "search outside the source layer").hits).toEqual([]);
+    expect(searchSpecContent({ snapshot, query: "[", regexp: true }).ok).toBe(false);
+    expect(e1TreeDigests(project.cwd)).toEqual(before);
+  });
+});
+
+describe("unit_baseline_summary | same reloaded store snapshot", () => {
+  it("keeps baseline summary attached to the selected revision and its stored source", async () => {
+    const { project, baseline, semanticAfter } = await e1CreateIntegratedFixture();
+    const before = e1TreeDigests(project.cwd);
+    const snapshot = e1Data(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read baseline summary source");
+    const summary = e1Data(summarizeSpecs({ snapshot, layers: ["prd"] }), "summarize the real baseline PRD");
+    expect(snapshot.revision).toBe(baseline.semantic.revision);
+    expect(snapshot.revision).not.toBe(semanticAfter.revision);
+    expect(summary).toEqual({ revision: snapshot.revision, counts: { prd: 1, fsd: 0, tdd: 0 },
+      items: [{ id: "[PRD]-widget", title: "Widget product", summary: "Widget 的显式摘要" }] });
+    expect(e1TreeDigests(project.cwd)).toEqual(before);
+  });
+});
 
 describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、重载与维护", () => {
   it("keeps direct TEST ownership and actual edges across the baseline, confirmed delta and original graph", { timeout: 60_000 }, async () => {

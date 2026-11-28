@@ -1,4 +1,4 @@
-// [TDD]-evidence_integration_tests: real cross-domain evidence, exact invalidation and immutable history.
+// [FSD]-ait_core-evidence:TEST — real cross-domain evidence, exact invalidation and immutable history.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -1257,8 +1257,10 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(after.check.passed).toBe(false); expect(after.check.issues.some((entry) => entry.file === IMPL_ARTIFACT)).toBe(true);
       expect((await review(fixture)).evaluated.status.state).toBe("valid");
       const beforeRead = tree(path.join(fixture.project.cwd, "project-docs"));
-      const saved = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "read saved facts without a new source scan");
-      expect(saved.evidence.find((entry) => entry.id === primaryId)?.status).toBe("passed");
+      const currentRecords = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "read current acceptance after the artifact change");
+      expect(currentRecords.evidence.find((entry) => entry.id === primaryId)?.status).toBe("stale");
+      const primaryExecution = first.evidence.find((entry) => entry.id === primaryId)!;
+      expect(physicalExecution(currentRecords.ledger, primaryExecution, plan).payload.evidence.status).toBe("passed");
       const facts = data(await Acceptance.readCurrentAcceptanceFacts({ project: fixture.project, version: VERSION }), "current per-run byte validity");
       const records = facts.records;
       expect(records.check.passed).toBe(false); expect(records.evidence.find((entry) => entry.id === primaryId)?.status).toBe("stale");

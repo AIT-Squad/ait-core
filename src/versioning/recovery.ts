@@ -31,8 +31,7 @@ import { applyFileSets } from "../transactions/mutations.js";
 import { runGitSync } from "../git/runner.js";
 import { verifyConfirmedTdd } from "./generation.js";
 import {
-  effectiveVersionBatches, layerFileDesignFingerprint, listLayerSourcePaths, readLayerOrigin, readLayerSource,
-  readLayerWorkingState, readVersionChangeSource, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
+  listLayerSourcePaths, readLayerOrigin, readVersionHistory, readVersionSnapshot, versionMetadataLayout,
   type VersionState,
 } from "./version-manager.js";
 
@@ -558,69 +557,11 @@ function findArtifactOriginal(
   return success(entry);
 }
 
-async function verifyConfirmedModuleTest(
-  mutation: Specs.MutationSnapshot, meta: VersionMetaState, file: Protocol.SpecFile, owner: Protocol.ChunkId,
-): Protocol.AsyncResult<null> {
-  const { semantic, history } = mutation;
-  const { project, version } = semantic;
-  if (version.kind !== "version") return failure("SOURCE_INVALID", "Module TEST requires a working version", { file });
-  const working = await readLayerWorkingState({ project, version: version.id });
-  if (!working.ok) return working;
-  if (working.data === null || meta.meta.lifecycle?.protocol !== "spec-lifecycle/2" ||
-      working.data.state.base.revision !== meta.meta.lifecycle.baseRevision)
-    return failure("SOURCE_INVALID", "Module TEST has no matching version source", { file });
-  const { state } = working.data;
-  const committed = effectiveVersionBatches({ meta: meta.meta, history });
-  if (!committed.ok) return committed;
-  const pending = state.pending.some((issue) => issue.code === "IMPACT_PENDING" &&
-    (issue.file === file || issue.chunk === owner));
-  const committedIds = new Set(committed.data.map((batch) => batch.id));
-  const closed = new Set([...committedIds, ...meta.meta.lifecycle.invalidatedBatchIds]);
-  const ids = new Set(semantic.chunks.filter((chunk) => chunk.file === file).map((chunk) => chunk.id));
-  const unconfirmed = history?.batches.some(({ id, changes: { decisions, graph } }) => !closed.has(id) && (
-    decisions.some((decision) => decision.action !== "keep" && (ids.has(decision.id) ||
-      decision.action !== "add" && decision.before.file === file ||
-      (decision.action === "add" || decision.action === "modify") && decision.placement?.file === file)) ||
-    graph.nodes.set.some((node) => node.file === file) || graph.nodes.remove.some((node) => ids.has(node)) ||
-    graph.artifactBindings.set.some((binding) => ids.has(binding.owner)) ||
-    graph.artifactBindings.removeOwners.some((owner) => ids.has(owner)) ||
-    graph.testCoverage.set.some((coverage) => ids.has(coverage.test)) ||
-    graph.testCoverage.removeTests.some((test) => ids.has(test))));
-  const registered = state.acceptedFiles.find((entry) => entry.layer === "fsd" && entry.file === file);
-  const accepted = registered?.batchId === null && registered.retainedEpoch !== state.epochs.fsd ? undefined : registered;
-  if (pending || unconfirmed || accepted?.batchId != null && !committedIds.has(accepted.batchId))
-    return failure("PHASE_NOT_OPEN", "Module TEST design is not fully confirmed", { file });
-  const source = await readLayerSource({ project, version: version.id, source: accepted?.source ?? state.base }, mutation);
-  if (!source.ok) return source;
-  const design = layerFileDesignFingerprint(source.data, file);
-  if (accepted !== undefined && design !== accepted.designFingerprint)
-    return failure("SOURCE_INVALID", "Accepted module TEST source differs from its design fingerprint", { file });
-  if (layerFileDesignFingerprint(semantic, file) === design) return success(null);
-
-  // TDD confirmation may attach unit coverage without changing the confirmed FSD design.
-  const withoutCoverage = { ...semantic, testCoverage: semantic.testCoverage.filter((coverage) => coverage.test !== owner) };
-  const confirmedCoverage = source.data.testCoverage.find((coverage) => coverage.test === owner);
-  if (confirmedCoverage !== undefined) withoutCoverage.testCoverage.push(confirmedCoverage);
-  if (layerFileDesignFingerprint(withoutCoverage, file) === design) {
-    const coverageBatch = [...(history?.batches ?? [])].reverse().find((batch) =>
-      batch.changes.graph.testCoverage.set.some((row) => row.test === owner) || batch.changes.graph.testCoverage.removeTests.includes(owner));
-    if (coverageBatch?.validation.stage === "tdd" && committedIds.has(coverageBatch.id)) {
-      const confirmedSource = await readVersionChangeSource({ project, version: version.id, current: semantic, history,
-        revision: coverageBatch.candidateSemanticRevision, projection: "graph", files: [file] });
-      if (!confirmedSource.ok) return confirmedSource;
-      const currentCoverage = semantic.testCoverage.find((coverage) => coverage.test === owner);
-      if (currentCoverage !== undefined && canonical(currentCoverage) ===
-          canonical(confirmedSource.data.testCoverage.find((coverage) => coverage.test === owner))) return success(null);
-    }
-  }
-  return failure("PHASE_NOT_OPEN", "Module TEST differs from its confirmed source", { file });
-}
-
 async function selectArtifactOriginals(input: {
-  mutation: Specs.MutationSnapshot; state: VersionState; meta: VersionMetaState;
+  mutation: Specs.MutationSnapshot; state: VersionState;
   target: ArtifactRevertTarget; originals: ArtifactOriginals;
 }): Protocol.AsyncResult<OriginalEntry[]> {
-  const { mutation, state, meta, target, originals } = input;
+  const { mutation, state, target, originals } = input;
   const snapshot = mutation.semantic;
   const selected: OriginalEntry[] = [];
   if (snapshot.graphSchema !== "ait-specgraph/2") {
@@ -690,10 +631,9 @@ async function selectArtifactOriginals(input: {
     if (!binding.ok) return binding;
     if (retiringTarget !== undefined && binding.data.target !== retiringTarget)
       return failure("SOURCE_INVALID", "Retiring artifact binding differs from its original path", { file: retiringTarget, chunk: owner });
-    const { ownerFile: file, ownerKind } = binding.data;
+    const file = binding.data.ownerFile;
     if (current !== undefined && !confirmedFiles.has(file)) {
-      const confirmed = ownerKind === "fsd-test" ? await verifyConfirmedModuleTest(mutation, meta, file, owner)
-        : await verifyConfirmedRestoreTdd(mutation, state, file);
+      const confirmed = await verifyConfirmedRestoreTdd(mutation, state, file);
       if (!confirmed.ok) return confirmed;
       confirmedFiles.add(file);
     }
@@ -713,7 +653,7 @@ async function selectArtifactRevert(input: {
   const snapshot = await readMutationSnapshot({ project: input.project, version: { kind: "version", id: input.target.version } }); if (!snapshot.ok) return snapshot;
   const meta = await readVersionMeta(input.project, input.target.version); if (!meta.ok) return meta;
   const originals = await readVersionArtifacts({ project: input.project, version: input.target.version }); if (!originals.ok) return originals;
-  const selected = await selectArtifactOriginals({ mutation: snapshot.data, state: state.data, meta: meta.data,
+  const selected = await selectArtifactOriginals({ mutation: snapshot.data, state: state.data,
     target: input.target, originals: originals.data });
   if (!selected.ok) return selected;
   const targets = uniqueSorted(selected.data.map((entry) => entry.target));

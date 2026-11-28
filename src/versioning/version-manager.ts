@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TextDecoder } from "node:util";
+import { isDeepStrictEqual, TextDecoder } from "node:util";
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import type { ProjectRoot } from "../foundation/root.js";
@@ -260,7 +260,12 @@ export interface LayerWorkingState {
   acceptedFiles: LayerAcceptedFile[];
   confirmations?: LayerConfirmationRecord[] | undefined;
 }
-export interface LayerWorkingCapture { state: LayerWorkingState; before: Uint8Array; }
+const layerPendingProjection: unique symbol = Symbol("layerPendingProjection");
+export interface LayerWorkingCapture {
+  state: LayerWorkingState;
+  before: Uint8Array;
+  readonly [layerPendingProjection]?: Protocol.Sha256;
+}
 
 
 export interface VersionProgressProposal { sourceRevision: Protocol.Sha256; versionRevision: Protocol.Sha256;
@@ -1587,6 +1592,184 @@ Protocol.Result<LayerLifecycleState> {
     ? success(parsed.data) : failure("SOURCE_INVALID", "layer lifecycle base belongs to another version", { file });
 }
 
+function isGenericPendingImpact(issue: Protocol.Issue): issue is Protocol.Issue & { chunk: Protocol.ChunkId; file: Protocol.SpecFile } {
+  return issue.code === "IMPACT_PENDING" && issue.severity === "warning" && issue.field === "impact" &&
+    issue.line === undefined && issue.chunk !== undefined && issue.file !== undefined &&
+    issue.message === `Affected specification ${issue.chunk} requires an explicit downstream decision.`;
+}
+
+function matchesSavedNode(value: unknown, node: Specs.NodeFact): boolean {
+  return value !== null && typeof value === "object" &&
+    Object.entries(node).every(([key, field]) => (value as Record<string, unknown>)[key] === field);
+}
+
+/** Prove the ordinary TDD addition and its one permissible change to confirmed coverage. */
+async function provesDownwardTddAddition(project: Protocol.ProjectContext, state: LayerWorkingState, batch: Specs.ChangeBatch,
+  beforeRevision: Specs.SemanticRevision, nodes: Map<Protocol.ChunkId, Specs.NodeFact>, coverage: Map<Protocol.ChunkId, Specs.TestCoverage>,
+  confirmed: ReadonlySet<Protocol.ChunkId>): Promise<boolean> {
+  const sourcePath = `project-docs/.meta/changes/${batch.id}.yaml`;
+  const accepted = state.acceptedFiles.find(entry => entry.layer === "tdd" && entry.source.path === sourcePath &&
+    (entry.batchId === batch.id || entry.batchId === null && entry.source.selection?.sourceRevision === batch.candidateSemanticRevision));
+  if (accepted === undefined || !ordinaryLayerSourceBatch(batch) || batch.validation.stage !== "tdd") return false;
+  const { file, source } = accepted;
+  const { decisions, graph, continuation } = batch.changes;
+  const born = new Map(graph.nodes.set.map(node => [node.id, node]));
+  const edge = graph.add[0], root = edge === undefined ? undefined : born.get(edge.dst);
+  if (continuation !== undefined || born.size !== graph.nodes.set.length || decisions.length !== born.size ||
+      decisions.some(decision => decision.action !== "add" || decision.placement.file !== file || !born.has(decision.id)) ||
+      [...born.values()].some(node => node.layer !== "tdd" || node.file !== file || !matchesSavedNode(nodes.get(node.id), node)) ||
+      graph.add.length !== 1 || edge?.rel !== "details" || root?.role !== "root" || root.containingChunk !== null ||
+      !confirmed.has(edge.src) || nodes.get(edge.src)?.role !== "responsibility" ||
+      graph.nodes.remove.length + graph.remove.length + graph.artifactBindings.removeOwners.length + graph.testCoverage.removeTests.length +
+        graph.interfaceExports.set.length + graph.interfaceExports.remove.length + graph.dependencyUses.set.length + graph.dependencyUses.remove.length !== 0 ||
+      graph.artifactBindings.set.some(binding => !born.has(binding.owner))) return false;
+  const actual = await readSourceChange(project, state.version, batch.id);
+  if (!actual.ok) return false;
+  const { before, after, record, bytes } = actual.data;
+  const selection = after.selection;
+  if (record.target !== file || source.sha256 !== sha256Bytes(bytes) ||
+      selection === undefined || selection === null || !Array.isArray(selection.files) || !selection.files.includes(file) ||
+      (source.selection === undefined && source.revision !== selection.revision) ||
+      record.base_hash !== batch.baseRevision || before.beforeRevision !== beforeRevision ||
+      after.afterRevision !== batch.candidateSemanticRevision) return false;
+
+  const edgeKey = canonicalJson([edge.rel, edge.src, edge.dst]);
+  const expectedRows = {
+    documents: [file], chunks: [...born.keys()], edges: [edgeKey],
+    artifacts: graph.artifactBindings.set.map(binding => binding.owner), testCoverage: graph.testCoverage.set.map(row => row.test),
+  };
+  const groups = Object.entries(expectedRows).filter(([, keys]) => keys.length > 0);
+  for (const { rows } of [before, after]) {
+    if (!exactJson(rows, groups.map(([group]) => group)) || groups.some(([group, keys]) => !exactJson(rows[group], keys))) return false;
+  }
+  const document = after.rows.documents?.[file];
+  if (before.rows.documents?.[file] !== null || !exactJson(document, ["file", "content"]) ||
+      document.file !== file || typeof document.content !== "string" || before.rows.edges?.[edgeKey] !== null ||
+      canonicalJson(after.rows.edges?.[edgeKey]) !== canonicalJson(edge) ||
+      [...born.values()].some(node => before.rows.chunks?.[node.id] !== null || !matchesSavedNode(after.rows.chunks?.[node.id], node)) ||
+      graph.artifactBindings.set.some(binding => before.rows.artifacts?.[binding.owner] !== null ||
+        canonicalJson(after.rows.artifacts?.[binding.owner]) !== canonicalJson(binding))) return false;
+
+  for (const id of born.keys()) nodes.delete(id);
+  const existing = new Set(nodes.keys());
+  for (const row of graph.testCoverage.set) {
+    const prior = before.rows.testCoverage?.[row.test];
+    const stored = SpecsTestCoverageSchema.safeParse(after.rows.testCoverage?.[row.test]);
+    if (!stored.success || !sameCoverageRecord(row, coverage.get(row.test)) || !sameCoverageRecord(row, stored.data)) return false;
+    if (born.has(row.test) && prior === null) {
+      coverage.delete(row.test);
+      continue;
+    }
+    const saved = SpecsTestCoverageSchema.safeParse(prior);
+    if (!saved.success || saved.data.test !== row.test || sameCoverageRecord(saved.data, row) ||
+        !lockedCoverageBirthAllowed({ batch, coverage: row, previous: saved.data, graphSchema: "ait-specgraph/2",
+          locked: confirmed, existing, currentNodes: nodes, newNodes: born })) return false;
+    coverage.set(row.test, saved.data);
+  }
+  return true;
+}
+
+/** Remove the old reverse-impact diagnostic only when its confirmed FSD target and TDD suffix are proved. */
+async function projectLegacyFsdPending(project: Protocol.ProjectContext, state: LayerWorkingState,
+  history: Specs.ChangeHistory | null): Promise<LayerWorkingState> {
+  if (state.base.configurationRevision === undefined || history === null) return state;
+  const candidates = state.pending.filter(isGenericPendingImpact).filter(issue => issue.file.startsWith("fsd/"));
+  const confirmation = [...(state.confirmations ?? [])].reverse().find(record => record.layer === "fsd");
+  if (candidates.length === 0 || confirmation === undefined || confirmation.invalidated || confirmation.changes.length === 0 ||
+      confirmation.afterIndex >= state.historyLength) return state;
+  const active = await readActiveVersionIdentity({ project });
+  if (!active.ok || active.data.version !== state.version) return state;
+  const metadata = await readVersionMetaState(project, state.version);
+  if (!metadata.ok) return state;
+  const { meta } = metadata.data, lifecycle = meta.lifecycle;
+  if (isMerged(meta) || meta.projection !== "indexed/1" || phaseRank(meta.phase as Protocol.Phase) < phaseRank("fsd-confirm") ||
+      lifecycle?.protocol !== "spec-lifecycle/2" || lifecycle.baseRevision !== state.base.revision ||
+      !validateLifecycleAgainstHistory(lifecycle, history).ok) return state;
+  const committed = new Set(lifecycle.committedBatchIds), invalidated = new Set(lifecycle.invalidatedBatchIds);
+  const effective = (id: string) => committed.has(id) && !invalidated.has(id);
+  if (confirmation.changes.some(change => !effective(change.id))) return state;
+
+  const batches = history.batches;
+  const refs = new Map(confirmation.changes.map(change => [change.id, change.sha256]));
+  const members = new Map<Protocol.ChunkId, { node: Specs.NodeFact; batch: Specs.ChangeBatch; sha256: string }>();
+  for (const batch of batches.slice(confirmation.beforeIndex, confirmation.afterIndex)) {
+    const sha256 = refs.get(batch.id);
+    if (sha256 === undefined) continue;
+    for (const id of batch.changes.graph.nodes.remove) members.delete(id);
+    for (const node of batch.changes.graph.nodes.set) if (node.layer === "fsd") members.set(node.id, { node, batch, sha256 });
+  }
+  if (!candidates.some(issue => members.get(issue.chunk)?.node.file === issue.file)) return state;
+  const observed = await readMutationSnapshot({ project, version: { kind: "version", id: state.version }, scope: { ids: [], files: [] },
+    expectedMutationRevision: lifecycle.mutationRevision });
+  if (!observed.ok) return state;
+  const { graph, business } = observed.data, migration = business.migration;
+  const currentBatches = observed.data.history?.batches;
+  if (graph.graphSchema !== "ait-specgraph/2" || migration?.sourceProfile !== "spec-evolution/1" ||
+      migration.sourceGraphSchema !== "ait-specgraph/1" || migration.targetGraphSchema !== "ait-specgraph/2" ||
+      currentBatches === undefined || currentBatches.length !== batches.length ||
+      batches.some((batch, index) => currentBatches[index]?.id !== batch.id)) return state;
+  const current = new Map(graph.nodes.map(node => [node.id, node]));
+  const nodes = new Map(current), coverage = new Map(graph.testCoverage.map(row => [row.test, row]));
+  const confirmed = new Set([...members].filter(([id, { node }]) => matchesSavedNode(current.get(id), node)).map(([id]) => id));
+  let proven = false;
+  for (let index = batches.length - 1; index >= confirmation.afterIndex; index--) {
+    const batch = batches[index]!;
+    if (!changesLayerDesign(batch)) continue;
+    if (invalidated.has(batch.id) || !(await provesDownwardTddAddition(project, state, batch, batches[index - 1]!.candidateSemanticRevision,
+      nodes, coverage, confirmed))) return state;
+    proven = true;
+  }
+  if (!proven) return state;
+
+  const dispositions = new Map(migration.dispositions.chunks.map(entry => [entry.source_id, entry]));
+  const originals = new Map(migration.sourceChunks.map(chunk => [chunk.id, chunk]));
+  const unresolvedFiles = new Set(migration.sourceChunks.filter(chunk => chunk.layer === "fsd" &&
+    dispositions.get(chunk.id)?.before_hash !== chunk.source.sha256).map(chunk => chunk.file));
+  const origins = business.continuation?.origins ?? [];
+  const continuationSlices = new Set(origins.map(origin => origin.sourceSliceId));
+  const retiring = business.retiring.filter(slice => {
+    // The original bytes of a completed migration replacement are retained as a slice.
+    if (slice.sourceRevision !== migration.observation.specRevision || continuationSlices.has(slice.id) ||
+        slice.obligations.length > 0 || slice.roots.length === 0) return true;
+    const saved = new Map(slice.chunks.map(chunk => [chunk.id, chunk]));
+    return !slice.roots.every(id => {
+      const original = originals.get(id), root = saved.get(id), disposition = dispositions.get(id);
+      return original !== undefined && root !== undefined && root.file === original.file &&
+        canonicalJson(root.source) === canonicalJson(original.source) &&
+        disposition?.action === "replace" && disposition.before_hash === original.source.sha256 &&
+        disposition.target_ids.length > 0 && disposition.target_ids.every(target => current.has(target));
+    });
+  }).flatMap(slice => slice.chunks);
+  const relatedFiles = new Set([...origins.map(origin => origin.file), ...retiring.map(chunk => chunk.file)]);
+  const retiringIds = new Set(retiring.map(chunk => chunk.id));
+  const selected = new Map<string, typeof candidates>();
+  for (const issue of candidates) {
+    const member = members.get(issue.chunk), original = originals.get(issue.chunk), disposition = dispositions.get(issue.chunk);
+    if (!confirmed.has(issue.chunk) || member === undefined || member.node.file !== issue.file ||
+        original === undefined || original.file !== issue.file || original.layer !== "fsd" ||
+        unresolvedFiles.has(issue.file) || relatedFiles.has(issue.file) || retiringIds.has(issue.chunk) ||
+        !disposition?.target_ids.includes(issue.chunk)) continue;
+    const issues = selected.get(member.batch.id) ?? [];
+    issues.push(issue);
+    selected.set(member.batch.id, issues);
+  }
+  const obsolete = new Set<Protocol.Issue>();
+  for (const [id, issues] of selected) {
+    const actual = await readSourceChange(project, state.version, id);
+    const { batch, sha256 } = members.get(issues[0]!.chunk)!;
+    if (!actual.ok || sha256Bytes(actual.data.bytes) !== sha256 || actual.data.record.base_hash !== batch.baseRevision ||
+        actual.data.after.afterRevision !== batch.candidateSemanticRevision) continue;
+    for (const issue of issues) {
+      if (matchesSavedNode(actual.data.after.rows.chunks?.[issue.chunk], members.get(issue.chunk)!.node)) obsolete.add(issue);
+    }
+  }
+  return obsolete.size === 0 ? state : { ...state, pending: state.pending.filter(issue => !obsolete.has(issue)) };
+}
+
+function layerPendingProjectionIdentity(project: Protocol.ProjectContext, before: Uint8Array, state: LayerWorkingState): Protocol.Sha256 {
+  return lifecycleDomainHash("ait-layer-pending-projection/1", { project, before: sha256Bytes(before), state });
+}
+
 type LayerStateRecord = { kind: "inline"; state: LayerLifecycleState; before: Uint8Array } |
   { kind: "current"; capture: LayerWorkingCapture; history: Specs.ChangeHistory | null };
 async function readLayerStateRecord(project: Protocol.ProjectContext, version: string, history?: Specs.ChangeHistory | null):
@@ -1604,8 +1787,13 @@ Protocol.AsyncResult<LayerStateRecord> {
   const currentHistory = history === undefined ? await readLayerCurrentHistory(project, version) : success(history);
   if (!currentHistory.ok) return currentHistory;
   const valid = checkLayerWorkingHistory(state.data, currentHistory.data); if (!valid.ok) return valid;
-  return success<LayerStateRecord>({ kind: "current", history: currentHistory.data,
-    capture: { state: state.data, before: new Uint8Array(read.data.bytes) } });
+  const projected = await projectLegacyFsdPending(project, state.data, currentHistory.data);
+  const before = new Uint8Array(read.data.bytes);
+  const capture: LayerWorkingCapture = { state: projected, before };
+  if (projected !== state.data) {
+    Object.defineProperty(capture, layerPendingProjection, { value: layerPendingProjectionIdentity(project, before, projected) });
+  }
+  return success<LayerStateRecord>({ kind: "current", history: currentHistory.data, capture });
 }
 
 export async function readLayerWorkingState(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
@@ -1630,7 +1818,11 @@ Protocol.Result<Foundation.WriteSet> {
     const next = checkedLayerWorkingState(input.state, version.data); if (!next.ok) return next;
     const decoded = decodeRecord({ format: "json", bytes: input.capture.before }); if (!decoded.ok) return decoded;
     const saved = checkedLayerWorkingState(decoded.data.value, version.data); if (!saved.ok) return saved;
-    if (canonicalJson(saved.data) !== canonicalJson(current.data) || next.data.instanceId !== current.data.instanceId ||
+    const sameCapture = canonicalJson(saved.data) === canonicalJson(current.data) ||
+      (input.capture[layerPendingProjection] !== undefined &&
+        input.capture[layerPendingProjection] === layerPendingProjectionIdentity(project.data, input.capture.before, current.data) &&
+        canonicalJson({ ...current.data, pending: saved.data.pending }) === canonicalJson(saved.data));
+    if (!sameCapture || next.data.instanceId !== current.data.instanceId ||
         canonicalJson(next.data.base) !== canonicalJson(current.data.base) || next.data.historyLength < current.data.historyLength ||
         (next.data.historyLength === current.data.historyLength && (next.data.historyHead !== current.data.historyHead || next.data.semanticRevision !== current.data.semanticRevision)) ||
         (current.data.originalRequest !== null && canonicalJson(current.data.originalRequest) !== canonicalJson(next.data.originalRequest)) ||
@@ -4168,6 +4360,22 @@ function emptyProgressGraph(): Specs.ChangeSet["graph"] {
   };
 }
 
+/** Compare validated design values with canonical JSON equality. */
+function sameCanonicalJsonValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || left === undefined) return right === null || right === undefined;
+  if (right === null || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length &&
+      left.every((value, index) => sameCanonicalJsonValue(value, right[index]));
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const keys = Object.keys(leftRecord);
+  return keys.length === Object.keys(rightRecord).length &&
+    keys.every((key) => Object.hasOwn(rightRecord, key) && sameCanonicalJsonValue(leftRecord[key], rightRecord[key]));
+}
+
 /** TDD confirmation may settle byte-identical reuse without changing design. */
 function validateReuseProgress(input: PrepareVersionProgressInput): Protocol.Result<null> {
   const confirming = input.commit === "pending" && input.layer === "tdd" && input.nextPhase === "tdd-confirm";
@@ -4183,7 +4391,10 @@ function validateReuseProgress(input: PrepareVersionProgressInput): Protocol.Res
     const { revision: _observation, ...bindings } = observation;
     return { ...body, migration: { ...source, observation: bindings } };
   };
-  if (canonicalJson(design(before.semantic)) !== canonicalJson(design(working.semantic)))
+  const beforeDesign = design(before.semantic);
+  const workingDesign = design(working.semantic);
+  // Compare source bodies directly, preserving canonical equality for null, undefined and signed zero.
+  if (!isDeepStrictEqual(beforeDesign, workingDesign) && !sameCanonicalJsonValue(beforeDesign, workingDesign))
     return failure("MUTATION_CONFLICT", "reuse bookkeeping changed specification, graph, ownership, TEST design or source bindings");
   const effect = next.authorizedEffects.at(-1);
   if (next.authorizedEffects.length !== old.authorizedEffects.length + 1 || effect === undefined ||
@@ -4538,7 +4749,7 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
       return failure("MUTATION_CONFLICT", "version progress snapshot belongs to another project or version");
     const continuity = validateWorkingContinuation(before.data, working.data); if (!continuity.ok) return continuity;
     if (input.commit !== "none" && working.data.revision !== before.data.revision) {
-      const reuse = validateReuseProgress(full); if (!reuse.ok) return reuse;
+      const reuse = validateReuseProgress({ ...full, before: before.data, working: working.data }); if (!reuse.ok) return reuse;
     }
     const metadata = await readVersionMetaState(project.data, version.data); if (!metadata.ok) return metadata;
     const meta = metadata.data.meta, lifecycle = meta.lifecycle;

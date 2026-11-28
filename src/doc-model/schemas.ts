@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { TextDecoder, types as utilTypes } from "node:util";
+import { isDeepStrictEqual, TextDecoder, types as utilTypes } from "node:util";
 
 import { z } from "zod";
 
@@ -1376,6 +1376,8 @@ export interface IndexedView extends IndexedRevisions {
   profileState: Specs.ProfileState;
   policy: Specs.ValidationPolicy;
   business: IndexedBusiness;
+  /** Original document identities referenced by the captured migration envelope. */
+  migrationSourceReferences?: MigrationSourceReference[] | undefined;
 }
 
 export interface IndexedProposal {
@@ -4599,6 +4601,11 @@ const indexedDeltaBaseRaw = strictObj({ index: indexedIndexRaw, graph: indexedGr
 const indexedBusinessRaw = specsSnapshotObjectRaw.pick({ retiring: true, continuation: true, migration: true });
 const indexedPhysicalRaw = strictObj({ path: specsNonEmptyString, before: specsBeforeRaw });
 const indexedOriginRaw = strictObj({ file: specsNonEmptyString, path: specsNonEmptyString });
+const migrationSourceReferenceRaw = strictObj({
+  file: specsNonEmptyString.refine(isCanonicalSpecFile),
+  version: specsVersionRefRaw,
+  sha256: specsSha256,
+});
 const indexedViewRaw = strictObj({
   deltaBase: indexedDeltaBaseRaw.optional(),
   project: specsProjectContextRaw,
@@ -4614,6 +4621,7 @@ const indexedViewRaw = strictObj({
   profileState: specsProfileStateRaw,
   policy: specsValidationPolicyRaw,
   business: indexedBusinessRaw,
+  migrationSourceReferences: z.array(migrationSourceReferenceRaw).optional(),
   revision: specsSha256.optional(),
   mutationRevision: specsSha256.optional(),
   storageFingerprint: specsSha256.optional(),
@@ -4642,6 +4650,19 @@ const specsMigrationFileRaw = z
     state: specsSnapshotMigrationRaw,
   })
   .strict();
+
+type MigrationStorageState = NonNullable<Specs.Snapshot["migration"]>;
+export type MigrationSourceReference = Pick<Specs.DocumentSnapshot, "file" | "version" | "sha256">;
+
+const migrationChunkReferenceRaw = specsChunkRaw.omit({ content: true });
+const compactMigrationFileRaw = strictObj({
+  schema: z.literal("spec-migration/1"),
+  sourceEncoding: z.literal("document-references/1"),
+  state: z.object({
+    sourceDocuments: z.array(z.union([specsDocumentSnapshotRaw, migrationSourceReferenceRaw])),
+    sourceChunks: z.array(z.union([specsChunkRaw, migrationChunkReferenceRaw])),
+  }).passthrough().refine((state) => state.sourceDocuments.some((document) => !("content" in document))),
+});
 
 const specsRetiringFileLegacyRaw = z
   .object({
@@ -5582,28 +5603,31 @@ export function materializeIndexedSpecStorage(input: {
     return specsFailure("MUTATION_CONFLICT", "A loaded indexed history cannot be removed by materialization", "after.history");
   }
 
-  const retiringChanged = !sameCanonicalData(
-    { retiring: before.data.business.retiring, continuation: before.data.business.continuation ?? null },
-    { retiring: candidate.business.retiring, continuation: candidate.business.continuation ?? null },
+  const retiring = materializeIndexedRetiringRecord(
+    before.data.business,
+    candidate.business,
+    physical.get(layout.retiringPath)?.state === "loaded",
   );
-  if (retiringChanged || physical.get(layout.retiringPath)?.state === "absent") {
-    const retiring = encodeRetiringRecord({
-      schema: "ait-spec-retiring/1",
-      slices: candidate.business.retiring,
-      ...(candidate.business.continuation === undefined ? {} : { continuation: candidate.business.continuation }),
-    });
-    if (!retiring.ok) return retiring;
+  if (!retiring.ok) return retiring;
+  if (retiring.data !== null) {
     const retiringWrite = write(layout.retiringPath, retiring.data);
     if (!retiringWrite.ok) return retiringWrite;
   }
 
-  if (layout.migrationPath !== null && candidate.business.migration !== undefined &&
-      (!sameCanonicalData(before.data.business.migration ?? null, candidate.business.migration) ||
-       physical.get(layout.migrationPath)?.state === "absent")) {
-    const migration = encodeIndexedMigration(candidate.business.migration);
-    if (!migration.ok) return migration;
-    const migrationWrite = write(layout.migrationPath, migration.data);
-    if (!migrationWrite.ok) return migrationWrite;
+  let migrationSourceReferences: MigrationSourceReference[] | undefined;
+  if (layout.migrationPath !== null && candidate.business.migration !== undefined) {
+    const path = layout.migrationPath;
+    const prior = physical.get(path);
+    migrationSourceReferences = before.data.migrationSourceReferences;
+    if (!isDeepStrictEqual(before.data.business.migration, candidate.business.migration) || prior?.state === "absent") {
+      const originals = indexedMigrationOriginals(before.data, path, prior);
+      if (!originals.ok) return originals;
+      const migration = encodeMigrationEnvelope(candidate.business.migration, originals.data);
+      if (!migration.ok) return migration;
+      const migrationWrite = write(path, migration.data.bytes);
+      if (!migrationWrite.ok) return migrationWrite;
+      migrationSourceReferences = migration.data.references;
+    }
   }
 
   const origins: IndexedOrigin[] = [];
@@ -5613,10 +5637,11 @@ export function materializeIndexedSpecStorage(input: {
     origins.push({ file: document.file, path });
   }
   const entries = new Set(candidate.index.chunks.map(({ id }) => id));
-  const { deltaBase: _candidateBase, ...nextCandidate } = candidate;
+  const { deltaBase: _candidateBase, migrationSourceReferences: _candidateReferences, ...nextCandidate } = candidate;
   const next: IndexedViewInput = {
     ...nextCandidate,
     ...(deltaBase === undefined ? {} : { deltaBase }),
+    ...(migrationSourceReferences?.length ? { migrationSourceReferences } : {}),
     scope: { ids: candidate.scope.ids.filter((id) => entries.has(id)), files: candidate.scope.files },
     origins,
     physical: [...physical].map(([path, before]) => ({ path, before })),
@@ -5637,11 +5662,192 @@ function sameCanonicalData(left: unknown, right: unknown): boolean {
   return a.ok && b.ok && a.data === b.data;
 }
 
-function encodeIndexedMigration(migration: NonNullable<Specs.Snapshot["migration"]>): Protocol.Result<Uint8Array> {
-  const normalized = canonicalSnapshotMigration(migration);
-  return normalized.ok
-    ? encodeCanonicalFile({ schema: "spec-migration/1", state: normalized.data })
-    : normalized;
+function migrationReferenceKey(ref: MigrationSourceReference): string {
+  return identityKey([versionIdentity(ref.version), ref.file, ref.sha256]);
+}
+
+/** Read the physical references before the storage reader resolves their original documents. */
+export function readMigrationSourceReferences(value: unknown): Protocol.Result<MigrationSourceReference[]> {
+  const compact = compactMigrationFileRaw.safeParse(value);
+  if (compact.success) {
+    return specsSuccess(compact.data.state.sourceDocuments.filter((document) => !("content" in document)));
+  }
+  return specsMigrationFileRaw.safeParse(value).success
+    ? specsSuccess([])
+    : specsFailure("SOURCE_INVALID", "Invalid migration storage envelope", "migration");
+}
+
+/** Expand only from documents captured from the original source, never from current text. */
+export function decodeMigrationStorage(
+  value: unknown,
+  originals: readonly Specs.DocumentSnapshot[] = [],
+): Protocol.Result<MigrationStorageState> {
+  const compact = compactMigrationFileRaw.safeParse(value);
+  if (!compact.success) {
+    const inline = specsMigrationFileRaw.safeParse(value);
+    return inline.success ? specsSuccess(inline.data.state)
+      : specsFailure("SOURCE_INVALID", "Invalid migration storage envelope", "migration");
+  }
+  const { sourceDocuments, sourceChunks, ...fields } = compact.data.state;
+  const origins = new Map(originals.map((document) => [migrationReferenceKey(document), document]));
+  const availableFiles = new Set(originals.map((document) => document.file));
+  const references = new Map<Protocol.SpecFile, { bytes: Buffer; ranges: Map<string, Specs.ChunkRange> }>();
+  const documents: Specs.DocumentSnapshot[] = [];
+  for (const entry of sourceDocuments) {
+    if ("content" in entry) {
+      documents.push(entry);
+      continue;
+    }
+    const document = origins.get(migrationReferenceKey(entry));
+    if (document === undefined) {
+      return availableFiles.has(entry.file)
+        ? indexedSourceFailure("SOURCE_INVALID", "Migration reference differs from its captured original identity", { file: entry.file })
+        : indexedSourceFailure("SOURCE_MISSING", "Migration reference has no captured original document", { file: entry.file });
+    }
+    const bytes = Buffer.from(document.content, "utf8");
+    if (rawSha256(bytes) !== entry.sha256 || references.has(entry.file)) {
+      return indexedSourceFailure("SOURCE_INVALID", "Migration reference differs from its original document", { file: entry.file });
+    }
+    documents.push(document);
+    references.set(entry.file, { bytes, ranges: new Map(document.chunks.map((range) => [range.id, range])) });
+  }
+  const chunks: Specs.Chunk[] = [];
+  for (const entry of sourceChunks) {
+    const original = references.get(entry.file);
+    if ("content" in entry) {
+      if (original !== undefined) return indexedSourceFailure("SOURCE_INVALID", "Referenced migration chunk contains inline content", { file: entry.file, chunk: entry.id });
+      chunks.push(entry);
+      continue;
+    }
+    const range = original?.ranges.get(entry.id);
+    if (original === undefined || range === undefined || range.startByte < 0 || range.endByte <= range.startByte ||
+        range.endByte > original.bytes.length || range.sha256 !== entry.source.sha256) {
+      return indexedSourceFailure("SOURCE_INVALID", "Referenced migration chunk must match its original byte range", { file: entry.file, chunk: entry.id });
+    }
+    const content = decodeUtf8(original.bytes.subarray(range.startByte, range.endByte), "migration.sourceChunks");
+    if (!content.ok) return content;
+    chunks.push({ ...entry, content: content.data });
+  }
+  const restored = specsSnapshotMigrationRaw.safeParse({ ...fields, sourceDocuments: documents, sourceChunks: chunks });
+  if (!restored.success) return specsFailure("SOURCE_INVALID", "Invalid expanded migration state", "migration.state");
+  const valid = validateDocumentSet(restored.data.sourceDocuments, restored.data.sourceChunks, "migration.source");
+  return valid.ok ? specsSuccess(restored.data) : valid;
+}
+
+/** Store proven originals by reference. An unproven source remains self-contained. */
+export function encodeMigrationStorage(
+  migration: MigrationStorageState,
+  originals: readonly Specs.DocumentSnapshot[] = [],
+): Protocol.Result<Uint8Array> {
+  const encoded = encodeMigrationEnvelope(migration, originals);
+  return encoded.ok ? specsSuccess(encoded.data.bytes) : encoded;
+}
+
+function encodeMigrationEnvelope(
+  migration: MigrationStorageState,
+  originals: readonly Specs.DocumentSnapshot[],
+): Protocol.Result<{ bytes: Uint8Array; references: MigrationSourceReference[] }> {
+  const parsed = parseSpecs(specsSchema<MigrationStorageState>(specsSnapshotMigrationRaw), migration, "migration");
+  if (!parsed.ok) return parsed;
+  const normalized = canonicalSnapshotMigration(parsed.data);
+  if (!normalized.ok) return normalized;
+  const originByKey = new Map(originals.map((document) => [migrationReferenceKey(document), document]));
+  const referenced = new Set<Protocol.SpecFile>();
+  const references: MigrationSourceReference[] = [];
+  const documents = (normalized.data.sourceDocuments as Specs.DocumentSnapshot[]).map((document) => {
+    const { file, version, sha256 } = document;
+    if (!isCanonicalSpecFile(file) || !isDeepStrictEqual(document, originByKey.get(migrationReferenceKey(document)))) return document;
+    const reference = { file, version, sha256 };
+    referenced.add(file);
+    references.push(reference);
+    return reference;
+  });
+  if (references.length === 0) {
+    const bytes = encodeCanonicalFile({ schema: "spec-migration/1", state: normalized.data });
+    return bytes.ok ? specsSuccess({ bytes: bytes.data, references }) : bytes;
+  }
+  const chunks = (normalized.data.sourceChunks as Specs.Chunk[]).map((chunk) => {
+    if (!referenced.has(chunk.file)) return chunk;
+    const { content: _content, ...reference } = chunk;
+    return reference;
+  });
+  const bytes = encodeCanonicalFile({ schema: "spec-migration/1", sourceEncoding: "document-references/1",
+    state: { ...normalized.data, sourceDocuments: documents, sourceChunks: chunks } });
+  return bytes.ok ? specsSuccess({ bytes: bytes.data, references }) : bytes;
+}
+
+function indexedMigrationOriginals(
+  before: IndexedViewInput,
+  file: Protocol.ProjectPath,
+  physical: Foundation.Before | undefined,
+): Protocol.Result<Specs.DocumentSnapshot[]> {
+  const references = before.migrationSourceReferences;
+  if (references === undefined || references.length === 0) return specsSuccess([]);
+  const migration = before.business.migration;
+  if (migration === undefined || physical?.state !== "loaded") {
+    return indexedSourceFailure("SOURCE_MISSING", "Migration references have no captured storage bytes", { file });
+  }
+  const keys = new Set(references.map(migrationReferenceKey));
+  const originals = migration.sourceDocuments.filter((document) => keys.has(migrationReferenceKey(document)));
+  if (keys.size !== references.length || originals.length !== keys.size) {
+    return indexedSourceFailure("SOURCE_INVALID", "Migration references differ from the captured originals", { file });
+  }
+  const encoded = encodeMigrationStorage(migration, originals);
+  if (!encoded.ok) return encoded;
+  return rawSha256(encoded.data) === physical.sha256 ? specsSuccess(originals)
+    : indexedSourceFailure("SOURCE_INVALID", "Migration references do not match the captured storage digest", { file });
+}
+
+/** Plan migration bookkeeping over a captured indexed state without rebuilding project storage. */
+export function materializeIndexedMigrationStorage(input: {
+  before: IndexedView;
+  migration: MigrationStorageState;
+  originals?: readonly Specs.DocumentSnapshot[];
+}): Protocol.Result<{ after: IndexedView; writes: Foundation.WriteSet }> {
+  const { before, migration } = input;
+  const priorMigration = before.business.migration;
+  if (before.version.kind !== "version" || priorMigration === undefined) {
+    return specsFailure("MUTATION_CONFLICT", "Migration bookkeeping requires a captured working migration", "before.business.migration");
+  }
+  const immutableSources = (state: MigrationStorageState) => {
+    const { dispositions, artifactStates: _states, expectedArtifacts: _expected, authorizedEffects: _effects, ...origins } = state;
+    return { ...origins, dispositions: { ...dispositions, artifacts: [] } };
+  };
+  if (!isDeepStrictEqual(immutableSources(priorMigration), immutableSources(migration))) {
+    return specsFailure("MUTATION_CONFLICT", "Migration bookkeeping changed immutable sources or non-artifact dispositions", "migration");
+  }
+  const layout = expectedLayout(before.version, true);
+  const path = layout.migrationPath!;
+  const prior = before.physical.find((entry) => entry.path === path)?.before;
+  if (prior?.state !== "loaded") return indexedSourceFailure("SOURCE_MISSING", "Migration has no captured storage bytes", { file: path });
+  const originals = input.originals === undefined ? indexedMigrationOriginals(before, path, prior) : specsSuccess(input.originals);
+  if (!originals.ok) return originals;
+  const encoded = encodeMigrationEnvelope(migration, originals.data);
+  if (!encoded.ok) return encoded;
+  const { bytes, references } = encoded.data;
+  const sha256 = rawSha256(bytes);
+  const business = { ...before.business, migration };
+  const priorBinding = indexedMigrationBinding(priorMigration);
+  if (!priorBinding.ok) return priorBinding;
+  const binding = indexedMigrationBinding(migration);
+  if (!binding.ok) return binding;
+  const revision = isDeepStrictEqual(priorBinding.data, binding.data)
+    ? specsSuccess(before.revision) : hashIndexedSemantic({ ...before, business });
+  if (!revision.ok) return revision;
+  const physical = before.physical.map((entry): IndexedPhysical => entry.path === path
+    ? { path, before: { state: "loaded", sha256 } } : entry);
+  const storage = hashIndexedStorage(physical, layout, "project-docs/.meta/profile.json");
+  if (!storage.ok) return storage;
+  const mutation = hashIndexedMutation({ ...before, revision: revision.data, storageFingerprint: storage.data });
+  if (!mutation.ok) return mutation;
+  const { migrationSourceReferences: _priorReferences, ...captured } = before;
+  return specsSuccess({
+    after: { ...captured, business, physical, revision: revision.data, storageFingerprint: storage.data, mutationRevision: mutation.data,
+      ...(references.length === 0 ? {} : { migrationSourceReferences: references }) },
+    writes: { scope: { root: before.project.cwd }, changes: prior.sha256 === sha256 ? [] : [
+      { action: "write", path, before: prior, bytes },
+    ] },
+  });
 }
 
 function canonicalRetiringEnvelope(
@@ -5730,6 +5936,50 @@ export function encodeRetiringRecord(value: { schema: "ait-spec-retiring/1";
   slices: Specs.RetiringSlice[]; continuation?: Specs.SpecContinuation }): Protocol.Result<Uint8Array> {
   const envelope = canonicalRetiringEnvelope(value, "retiring");
   return envelope.ok ? encodeCanonicalFile(envelope.data) : envelope;
+}
+
+type RetirementBusiness = Pick<IndexedBusiness, "retiring" | "continuation">;
+
+function canonicalRetirementBusiness(value: RetirementBusiness, label: string): Protocol.Result<Record<string, unknown>> {
+  return canonicalRetiringEnvelope({
+    schema: "ait-spec-retiring/1",
+    slices: value.retiring,
+    ...(value.continuation === undefined ? {} : { continuation: value.continuation }),
+  }, label);
+}
+
+function materializeIndexedRetiringRecord(
+  before: RetirementBusiness,
+  after: RetirementBusiness,
+  isLoaded: boolean,
+): Protocol.Result<Uint8Array | null> {
+  // Indexed physical facts identify loaded bytes by their digest.
+  const candidate = canonicalRetirementBusiness(after, "after.retiring");
+  if (!candidate.ok) return candidate;
+  if (isLoaded) {
+    const previous = canonicalRetirementBusiness(before, "before.retiring");
+    if (!previous.ok) return previous;
+    if (isDeepStrictEqual(previous.data, candidate.data)) return specsSuccess(null);
+  }
+  return encodeCanonicalFile(candidate.data);
+}
+
+function materializeRetiringRecord(
+  before: RetirementBusiness,
+  after: RetirementBusiness,
+  prior: Specs.StorageEntry,
+  hasCompactRetirement: boolean,
+): Protocol.Result<Uint8Array | null> {
+  const candidate = canonicalRetirementBusiness(after, "after.retiring");
+  if (!candidate.ok) return candidate;
+  // Inline and shared records also bind the expanded source facts.
+  if (prior.state === "loaded" && !hasCompactRetirement &&
+      isDeepStrictEqual(before.continuation, after.continuation) &&
+      isDeepStrictEqual(before.retiring, after.retiring)) return specsSuccess(null);
+  const bytes = encodeCanonicalFile(candidate.data);
+  if (!bytes.ok) return bytes;
+  return prior.state === "loaded" && hasCompactRetirement && bytesEqual(prior.bytes, bytes.data)
+    ? specsSuccess(null) : bytes;
 }
 
 function isExplicitInitializedEmpty(snapshot: Specs.Snapshot): boolean {
@@ -5946,11 +6196,11 @@ function verifyNewProfileStorageConsistency(
   expected: Specs.LayoutView,
   entryByPath: ReadonlyMap<string, Specs.StorageEntry>,
   enumeratedPaths: ReadonlySet<string>,
-): Protocol.Result<null> {
+): Protocol.Result<{ hasCompactRetirement: boolean; migrationOriginals: Specs.DocumentSnapshot[] }> {
   if (before.semantic.profile !== "spec-evolution/1") {
     // Legacy bytes are interpreted only by the explicit legacy reader/migration
     // source path. They are never presumed to use the new JSON envelopes here.
-    return specsSuccess(null);
+    return specsSuccess({ hasCompactRetirement: false, migrationOriginals: [] });
   }
 
   const allowMissingCore =
@@ -6108,28 +6358,27 @@ function verifyNewProfileStorageConsistency(
     }
     const parsed = decodeRetiringRecord(raw.data, originals, sources);
     if (!parsed.ok) return parsed;
-    const legacy = (raw.data as { schema: string }).schema === "ait-spec-retiring/1";
     const normalized = canonicalRetiringEnvelope(
       parsed.data,
       "before.storage.retiring",
-      legacy,
+      storedRetiringSchema === "ait-spec-retiring/1",
       originalPaths,
       storedRetiringSchema === "ait-spec-retiring/2",
     );
     if (!normalized.ok) return normalized;
-    const expectedEnvelope = legacy ? canonicalRetiringEnvelope({ schema: "ait-spec-retiring/1",
-      slices: before.semantic.retiring,
-      ...(before.semantic.continuation === undefined ? {} : { continuation: before.semantic.continuation }) },
-      "before.semantic.retiring", true) : expectedRetiring;
-    if (!expectedEnvelope.ok) return expectedEnvelope;
-    const compared = compareCanonicalFile(
-      loaded.data,
-      normalized.data,
-      expectedEnvelope.data,
-      "before.storage.retiring",
-    );
-    if (!compared.ok) return compared;
+    if (!isDeepStrictEqual(normalized.data, expectedRetiring.data)) {
+      return specsFailure("SOURCE_INVALID", "before.storage.retiring does not agree with the captured semantic prestate",
+        "before.storage.retiring");
+    }
+    const expectedBytes = encodeCanonicalFile(expectedRetiring.data);
+    if (!expectedBytes.ok) return expectedBytes;
+    if (!bytesEqual(loaded.data.bytes, expectedBytes.data)) {
+      return specsFailure("SOURCE_INVALID", "before.storage.retiring is not encoded with the canonical storage codec",
+        "before.storage.retiring");
+    }
   }
+
+  const hasCompactRetirement = retiringEntry?.state === "loaded" && storedRetiringSchema === "ait-retirement-decisions/1";
 
   if (expected.historyPath !== null) {
     const historyEntry = entryByPath.get(expected.historyPath);
@@ -6182,11 +6431,12 @@ function verifyNewProfileStorageConsistency(
     }
   }
 
+  let migrationOriginals: Specs.DocumentSnapshot[] = [];
   if (expected.migrationPath !== null) {
     const migrationEntry = entryByPath.get(expected.migrationPath);
     if (before.semantic.migration === undefined) {
       if (allowMissingCore && migrationEntry?.state === "absent") {
-        return specsSuccess(null);
+        return specsSuccess({ hasCompactRetirement, migrationOriginals });
       }
       return specsFailure(
         "SOURCE_INVALID",
@@ -6199,45 +6449,36 @@ function verifyNewProfileStorageConsistency(
       "before.storage.migration",
     );
     if (!loaded.ok) return loaded;
-    const parsed = decodeStrictJsonFile(
-      loaded.data,
-      specsSchema<{
-        schema: "spec-migration/1";
-        state: NonNullable<Specs.Snapshot["migration"]>;
-      }>(specsMigrationFileRaw),
-      "before.storage.migration",
-    );
+    const parsed = decodeStrictJsonFile(loaded.data, z.unknown(), "before.storage.migration");
     if (!parsed.ok) return parsed;
-    const expectedProjection = semanticProjectionFromParsed(
-      (({ revision: _revision, ...rest }) => rest)(before.semantic),
-    );
-    if (!expectedProjection.ok) return expectedProjection;
-    const migration = (expectedProjection.data as { migration?: unknown }).migration;
-    if (migration === undefined) {
-      return specsFailure(
-        "SOURCE_INVALID",
-        "migration storage exists without semantic migration state",
-        "before.storage.migration",
-      );
+    const refs = readMigrationSourceReferences(parsed.data);
+    if (!refs.ok) return refs;
+    const referenceKeys = new Set(refs.data.map(migrationReferenceKey));
+    // The snapshot reader has already resolved these documents to their real originals.
+    migrationOriginals = before.semantic.migration.sourceDocuments.filter((document) => referenceKeys.has(migrationReferenceKey(document)));
+    const stored = decodeMigrationStorage(parsed.data, migrationOriginals);
+    if (!stored.ok) return stored;
+    const expectedMigration = canonicalSnapshotMigration(before.semantic.migration);
+    if (!expectedMigration.ok) return expectedMigration;
+    const observedMigration = canonicalSnapshotMigration(stored.data);
+    if (!observedMigration.ok) return observedMigration;
+    if (referenceKeys.size === 0) {
+      const compared = compareCanonicalFile(loaded.data, { schema: "spec-migration/1", state: observedMigration.data },
+        { schema: "spec-migration/1", state: expectedMigration.data }, "before.storage.migration");
+      if (!compared.ok) return compared;
+    } else if (!isDeepStrictEqual(observedMigration.data, expectedMigration.data)) {
+      return specsFailure("SOURCE_INVALID", "before.storage.migration does not agree with the captured semantic prestate", "before.storage.migration");
     }
-    const parsedSnapshotProjection = semanticProjectionFromParsed({
-      ...(({ revision: _revision, ...rest }) => rest)(before.semantic),
-      migration: parsed.data.state,
-    });
-    if (!parsedSnapshotProjection.ok) return parsedSnapshotProjection;
-    const parsedMigration = (
-      parsedSnapshotProjection.data as { migration?: unknown }
-    ).migration;
-    const compared = compareCanonicalFile(
-      loaded.data,
-      { schema: "spec-migration/1", state: parsedMigration },
-      { schema: "spec-migration/1", state: migration },
-      "before.storage.migration",
-    );
-    if (!compared.ok) return compared;
+    if (referenceKeys.size > 0) {
+      const expectedBytes = encodeMigrationStorage(before.semantic.migration, migrationOriginals);
+      if (!expectedBytes.ok) return expectedBytes;
+      if (!bytesEqual(loaded.data.bytes, expectedBytes.data)) {
+        return specsFailure("SOURCE_INVALID", "before.storage.migration is not encoded with the canonical storage codec", "before.storage.migration");
+      }
+    }
   }
 
-  return specsSuccess(null);
+  return specsSuccess({ hasCompactRetirement, migrationOriginals });
 }
 
 type CapturedMutationInput = {
@@ -6880,21 +7121,11 @@ function materializeParsedSpecStorage(
     ? encodeCanonicalFile(index.data)
     : encodePhysicalDelta(projectIndexedIndexDelta(deltaBase.index, index.data), indexEntry);
   if (!indexBytes.ok) return indexBytes;
-  const storedRetiring = entryByPath.get(expected.retiringPath);
-  const unchangedRetiring = JSON.stringify(before.semantic.retiring) === JSON.stringify(after.retiring) &&
-    JSON.stringify(before.semantic.continuation) === JSON.stringify(after.continuation);
-  const retainedSchema = unchangedRetiring && storedRetiring?.state === "loaded"
-    ? (JSON.parse(Buffer.from(storedRetiring.bytes).toString("utf8")) as { schema: string }).schema : null;
-  const retiringProjection = canonicalRetiringEnvelope({
-    schema: "ait-spec-retiring/1",
-    slices: after.retiring,
-    ...(after.continuation === undefined ? {} : { continuation: after.continuation }),
-  }, "after.retiring", retainedSchema === "ait-spec-retiring/1", retiringDocumentPaths(
-    entryByPath.get(expected.retiringPath)?.state === "loaded"
-      ? (entryByPath.get(expected.retiringPath) as Extract<Specs.StorageEntry, { state: "loaded" }>).bytes : undefined),
-    retainedSchema === "ait-spec-retiring/2");
-  if (!retiringProjection.ok) return retiringProjection;
-  const retiringBytes = encodeCanonicalFile(retiringProjection.data);
+  const storedRetiring = entryByPath.get(expected.retiringPath)!;
+  // Finalization uses the same captured semantic state that was verified above.
+  const retiringBytes = storedRetiring.state === "loaded" && before.semantic === after
+    ? specsSuccess(null)
+    : materializeRetiringRecord(before.semantic, after, storedRetiring, physicalPrestate.data.hasCompactRetirement);
   if (!retiringBytes.ok) return retiringBytes;
 
   let historyBytes: Uint8Array | null = null;
@@ -6911,16 +7142,12 @@ function materializeParsedSpecStorage(
 
   let migrationBytes: Uint8Array | null = null;
   if (after.migration !== undefined) {
-    const projection = semanticProjectionFromParsed(
-      (({ revision: _revision, ...rest }) => rest)(after),
-    );
-    if (!projection.ok) return projection;
-    const encodedMigration = encodeCanonicalFile({
-      schema: "spec-migration/1",
-      state: (projection.data as { migration?: unknown }).migration,
-    });
-    if (!encodedMigration.ok) return encodedMigration;
-    migrationBytes = encodedMigration.data;
+    const storedMigration = expected.migrationPath === null ? undefined : entryByPath.get(expected.migrationPath);
+    const encoded = storedMigration?.state === "loaded" && before.semantic === after
+      ? specsSuccess(storedMigration.bytes)
+      : encodeMigrationStorage(after.migration, physicalPrestate.data.migrationOriginals);
+    if (!encoded.ok) return encoded;
+    migrationBytes = encoded.data;
   }
 
   const desired = new Map<string, Specs.StorageEntry>();
@@ -6983,11 +7210,7 @@ function materializeParsedSpecStorage(
   );
   desired.set(
     expected.retiringPath,
-    rawEntry(
-      expected.retiringPath,
-      { role: "retiring", version: after.version, file: null },
-      retiringBytes.data,
-    ),
+    retiringBytes.data === null ? storedRetiring : rawEntry(expected.retiringPath, storedRetiring.key, retiringBytes.data),
   );
   if (expected.historyPath !== null && historyBytes !== null) {
     desired.set(

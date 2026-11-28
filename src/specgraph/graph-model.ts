@@ -35,6 +35,7 @@ import {
   hashStorage,
   materializeSpecStorage,
   type IndexedView,
+  type VersionMeta,
   type SpecGraph,
   type Spec,
   type Edge as GraphEdge,
@@ -1161,14 +1162,14 @@ function caughtFailure<T>(error: unknown, operation: string): Protocol.Result<T>
   return resultFailure("READ_FAILED", `${operation}: ${String((error as Error)?.message ?? error)}`);
 }
 
-async function usesDeltaGraph(
+async function readGraphStorageIdentity(
   project: Protocol.ProjectContext,
   version: Protocol.VersionId,
-): Protocol.AsyncResult<boolean> {
+): Protocol.AsyncResult<Pick<VersionMeta, "projection" | "storage_format"> | null> {
   const file = `project-docs/.meta/versions/${version}.yaml`;
   const state = await observeProjectFile(project, file);
   if (!state.ok) return state;
-  if (state.data.state === "absent") return resultSuccess(false);
+  if (state.data.state === "absent") return resultSuccess(null);
   const identity = decodeYamlState(state.data, file, graphStorageIdentitySchema,
     () => { throw new Error(`version metadata was not captured: ${file}`); }, "SOURCE_INVALID");
   if (!identity.ok) return identity;
@@ -1182,7 +1183,7 @@ async function usesDeltaGraph(
       file, field: "storage_format",
     });
   }
-  return resultSuccess(identity.data.storage_format === "delta/1");
+  return resultSuccess(identity.data);
 }
 
 function indexedStoredGraph(view: IndexedView, file: Protocol.ProjectPath): Protocol.Result<Specs.StoredGraph> {
@@ -1240,11 +1241,9 @@ export async function readStoredGraph(input: {
     const selected: Protocol.VersionRef = version === undefined
       ? { kind: "baseline" }
       : { kind: "version", id: version };
-    if (version !== undefined) {
-      const usesDelta = await usesDeltaGraph(project, version);
-      if (!usesDelta.ok) return usesDelta;
-      if (usesDelta.data) return await readIndexedStoredGraph(project, selected, file);
-    }
+    const storage = version === undefined ? resultSuccess(null) : await readGraphStorageIdentity(project, version);
+    if (!storage.ok) return storage;
+    if (storage.data?.storage_format === "delta/1") return await readIndexedStoredGraph(project, selected, file);
     const state = await observeProjectFile(project, file);
     if (!state.ok) return state;
     if (state.data.state === "absent") {
@@ -1263,7 +1262,8 @@ export async function readStoredGraph(input: {
     const legacy = SpecsStoredGraphSchema.safeParse(value ?? {});
     if (legacy.success) return resultSuccess({ graph: legacy.data });
     const record = plainDataRecord(value);
-    if (record?.schema === DIRECT_TEST_GRAPH_SCHEMA && selected.kind === "baseline") {
+    if (record?.schema === DIRECT_TEST_GRAPH_SCHEMA &&
+        (selected.kind === "baseline" || storage.data?.projection === "indexed/1")) {
       return await readIndexedStoredGraph(project, selected, file);
     }
     if (record?.schema === SEMANTIC_GRAPH_SCHEMA_V1 || record?.schema === DIRECT_TEST_GRAPH_SCHEMA) {

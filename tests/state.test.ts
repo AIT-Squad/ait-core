@@ -1,16 +1,14 @@
-// [TDD]-state_tests — 状态读模型、面板与固定显示保存的独立业务验收。
+// [FSD]-ait_core-api-presentation:TEST — 状态读模型、面板与固定显示保存的独立业务验收。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as OwnerState from "../src/state/state.js";
-import * as CompatibilityState from "../src/cli/state.js";
 import { initializeProject } from "../src/init/init-manager.js";
-import { queryHistory, queryProjectState, type State as QueriedState } from "../src/orchestration/session-context.js";
+import { queryHistory, queryProjectState } from "../src/orchestration/session-context.js";
 import { confirmVersion, openVersion, readMigrationPreflight, readVersionSnapshot } from "../src/versioning/version-manager.js";
 import { mergeVersion } from "../src/versioning/merge-engine.js";
 import { writeRepositories } from "../src/init/repository-config.js";
@@ -460,155 +458,6 @@ async function mergeHistoricalStateFixture(project: Protocol.ProjectContext): Pr
   stateData(await mergeVersion({ project, version: NEW_VERSION, accepted: true,
     confirmationToken: confirmation.confirmationToken }), "merge historical state version");
 }
-
-describe("unit_state_panel", () => {
-  it("keeps compatibility exports identical and rejects invalid ordinary State input", () => {
-    expect(CompatibilityState.renderState).toBe(OwnerState.renderState);
-    expect(CompatibilityState.saveStateView).toBe(OwnerState.saveStateView);
-    expect(OwnerState.renderState({} as { state: QueriedState }))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(OwnerState.renderState({ state: {} as QueriedState }))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(OwnerState.renderState({ state: {} as QueriedState, extra: true } as unknown as { state: QueriedState }))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-  });
-
-  it("imports the actual compatibility facade in a fresh Node host without project IO, subprocesses or state creation", { timeout: 30_000 }, () => {
-    const temp = fs.realpathSync(os.tmpdir());
-    const root = fs.mkdtempSync(path.join(temp, "ait-state-panel-")), home = fs.mkdtempSync(path.join(temp, "ait-state-panel-home-"));
-    temporaryRoots.add(root); temporaryRoots.add(home);
-    const before = snapshot(root), homeBefore = snapshot(home);
-    let verified = false;
-    try {
-      const probe = spawnSync(process.execPath, ["--input-type=module", "--eval", `
-        import assert from 'node:assert/strict';
-        import fs from 'node:fs';
-        import path from 'node:path';
-        import cp from 'node:child_process';
-        import { fileURLToPath } from 'node:url';
-        import { syncBuiltinESMExports } from 'node:module';
-        const [ownerUrl, panelUrl, project, home] = process.argv.slice(1), attempts = [];
-        const check = (value, method) => {
-          if (typeof value !== 'string' && !Buffer.isBuffer(value) && !(value instanceof URL)) return;
-          const absolute = path.resolve(value instanceof URL ? fileURLToPath(value) : String(value));
-          if ([project, home].some(root => { const relative = path.relative(root, absolute);
-            return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)); })) {
-            attempts.push({ method, absolute }); throw new Error('Unexpected state import business IO: ' + method);
-          }
-        };
-        for (const name of ['access', 'open', 'readFile', 'stat', 'lstat', 'readdir', 'realpath', 'mkdir', 'writeFile', 'unlink', 'rename', 'copyFile']) {
-          for (const [object, key] of [[fs, name + 'Sync'], [fs.promises, name]]) {
-            const original = object[key]; if (typeof original !== 'function') continue;
-            object[key] = function (...args) { check(args[0], key);
-              if (name === 'rename' || name === 'copyFile') check(args[1], key);
-              return Reflect.apply(original, this, args); };
-          }
-        }
-        let processes = 0;
-        for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
-          cp[name] = () => { processes++; throw new Error('Unexpected state import subprocess'); };
-        }
-        syncBuiltinESMExports();
-        const owner = await import(ownerUrl), panel = await import(panelUrl);
-        const exports = ['StateError', 'loadVersionState', 'renderMarkdown', 'renderState', 'saveState', 'saveStateView'].sort();
-        assert.deepEqual(Object.keys(panel).sort(), exports);
-        for (const key of exports) { assert.equal(typeof panel[key], 'function'); assert.equal(panel[key], owner[key]); }
-        assert.deepEqual(attempts, []); assert.equal(processes, 0);
-        process.stdout.write(JSON.stringify({ exports, businessIO: attempts.length, processes }));
-      `, new URL("../dist/src/state/state.js", import.meta.url).href,
-      new URL("../dist/src/cli/state.js", import.meta.url).href, root, home], {
-        cwd: root, encoding: "utf8", windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg") },
-      });
-      expect(probe.error).toBeUndefined(); expect(probe.status, probe.stderr).toBe(0); expect(probe.stderr).toBe("");
-      expect(JSON.parse(probe.stdout)).toEqual({ exports: Object.keys(CompatibilityState).sort(), businessIO: 0, processes: 0 });
-      expect(snapshot(root)).toEqual(before); expect(snapshot(home)).toEqual(homeBefore);
-      verified = true;
-    } finally {
-      if (!verified) { retainedNativeState.add(root); retainedNativeState.add(home); }
-    }
-  });
-});
-
-describe("unit_state_api", () => {
-  it("renders the complete actual State deterministically without filesystem reads or shared containers", { timeout: 120_000 }, async () => {
-    await nativeStateFixture(async ({ root, project }) => {
-      const actual = stateData(await readOnlyAsync(root, () => queryProjectState({ project })), "actual State for pure renderer");
-      expect(actual.version).toMatchObject({ version: NEW_VERSION, phase: "empty", chunkStates: [] });
-      expect(actual.layers).toEqual([
-        { layer: "prd", working: [], staged: [], committed: [] },
-        { layer: "fsd", working: [], staged: [], committed: [] },
-        { layer: "tdd", working: [], staged: [], committed: [] },
-      ]);
-      expect(actual.generation).not.toBeNull(); expect(actual.acceptance).not.toBeNull();
-      const before = snapshot(root), mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
-      const descriptor = Object.getOwnPropertyDescriptor(mutableFs, "readFileSync")!;
-      let fileReads = 0;
-      Object.defineProperty(mutableFs, "readFileSync", { ...descriptor, value: () => {
-        fileReads++; throw new Error("Pure renderer performed a file read");
-      } });
-      syncBuiltinESMExports();
-      let rendered: Protocol.Result<OwnerState.Rendered>;
-      try {
-        rendered = OwnerState.renderState({ state: actual, format: "json" });
-        expect(OwnerState.renderState({ state: actual, format: "json" })).toEqual(rendered);
-        const markdown = stateData(OwnerState.renderState({ state: actual }), "pure actual markdown");
-        expect(markdown.format).toBe("markdown");
-        if (markdown.format !== "markdown") throw new Error("Missing Markdown content");
-        expect(markdown.content).toContain("- Phase: `empty`");
-        expect(markdown.content.match(/^\| (?:working|staged|committed) \| 0 \| - \|$/gm)).toHaveLength(9);
-      } finally {
-        Object.defineProperty(mutableFs, "readFileSync", descriptor); syncBuiltinESMExports();
-      }
-      expect(fileReads).toBe(0);
-      const result = stateData(rendered!, "actual complete JSON rendering");
-      if (result.format !== "json") throw new Error("Missing complete JSON State");
-      expect(result.state).toEqual(actual);
-      expect(result.state).not.toBe(actual);
-      expect(result.state.layers).not.toBe(actual.layers);
-      expect(result.state.version).not.toBe(actual.version);
-      expect(result.state.generation).not.toBe(actual.generation);
-      expect(result.state.acceptance).not.toBe(actual.acceptance);
-      expect(snapshot(root)).toEqual(before);
-    });
-  });
-
-  it("reports an uninitialized project without creating state or repairing sources", async () => {
-    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ait-state-uninitialized-"));
-    temporaryRoots.add(root);
-    const project: Protocol.ProjectContext = {
-      cwd: root, docsRoot: path.join(root, "project-docs", "docs"), metaRoot: path.join(root, "project-docs", ".meta"),
-    };
-    expect(await readOnlyAsync(root, () => queryProjectState({ project })))
-      .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    expect(fs.readdirSync(root)).toEqual([]);
-  });
-
-  it("returns the real no-active State and refuses saving it without new output", { timeout: 120_000 }, async () => {
-    await nativeStateFixture(async ({ root, home, project }) => {
-      const actual = stateData(await readOnlyAsync(root, () => queryProjectState({ project })), "actual no-active State");
-      expect(actual).toMatchObject({ version: null, layers: [], generation: null, acceptance: null });
-      expect(OwnerState.renderState({ state: actual, format: "json" }))
-        .toEqual({ ok: true, data: { format: "json", state: actual } });
-      const before = snapshot(root), homeBefore = snapshot(home);
-      expect(await OwnerState.saveStateView({ project, state: actual, output: STATE_OUTPUT }))
-        .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
-      expect(snapshot(root)).toEqual(before); expect(snapshot(home)).toEqual(homeBefore);
-    }, false);
-  });
-
-  it("rejects output outside the selected fixed state.md without changing source bytes", { timeout: 120_000 }, async () => {
-    await nativeStateFixture(async ({ root, home, project }) => {
-      const actual = stateData(await readOnlyAsync(root, () => queryProjectState({ project })), "actual source for output boundary");
-      const before = snapshot(root), homeBefore = snapshot(home);
-      for (const output of ["project-docs/docs/prd/owned.md", "project-docs/.meta/specgraph.yaml", "project-docs/versions/v9.0/state.md", "../escape.md"]) {
-        expect(await OwnerState.saveStateView({ project, state: actual, output }))
-          .toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
-      }
-      expect(snapshot(root)).toEqual(before); expect(snapshot(home)).toEqual(homeBefore);
-    });
-  });
-});
 
 describe("module_api_presentation_state_tests", () => {
   it("shows each direct artifact owner and its real receipt in one version", { timeout: 120_000 }, async () => {

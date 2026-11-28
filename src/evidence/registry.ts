@@ -5,6 +5,9 @@ import { TextDecoder } from "node:util";
 
 import type * as Foundation from "../foundation/types.js";
 import type * as Protocol from "../protocol/types.js";
+import { sourceProjection, validateManifest } from "./source-manifest.js";
+
+export { bindSources, compareSources } from "./source-manifest.js";
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const LEDGER_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
@@ -277,301 +280,6 @@ function copyBytes(
   } catch {
     return failure(code, `${field} could not be copied`, { field });
   }
-}
-
-function copyVersionRef(value: Protocol.VersionRef): Protocol.VersionRef {
-  return value.kind === "baseline"
-    ? { kind: "baseline" }
-    : { kind: "version", id: value.id };
-}
-
-function validateVersionRef(
-  value: unknown,
-  field: string,
-): Protocol.Result<Protocol.VersionRef | null> {
-  if (value === null) return success(null);
-  const object = snapshotObject(value);
-  if (object === null || typeof object.kind !== "string") {
-    return failure("SOURCE_INVALID", `${field} is not a valid VersionRef`, {
-      field,
-    });
-  }
-  if (object.kind === "baseline" && hasExactKeys(object, ["kind"])) {
-    return success({ kind: "baseline" });
-  }
-  if (
-    object.kind === "version" &&
-    hasExactKeys(object, ["kind", "id"]) &&
-    typeof object.id === "string" &&
-    object.id.trim().length > 0
-  ) {
-    return success({ kind: "version", id: object.id });
-  }
-  return failure("SOURCE_INVALID", `${field} is not a valid VersionRef`, {
-    field,
-  });
-}
-
-function versionSortKey(value: Protocol.VersionRef | null): string {
-  if (value === null) return "0:null";
-  if (value.kind === "baseline") return "1:baseline";
-  return `2:version:${value.id}`;
-}
-
-function versionJson(
-  value: Protocol.VersionRef | null,
-): Foundation.JsonValue {
-  if (value === null) return null;
-  return value.kind === "baseline"
-    ? { kind: "baseline" }
-    : { kind: "version", id: value.id };
-}
-
-function sourceProjection(value: SourceEntry): Foundation.JsonValue {
-  return {
-    kind: value.kind,
-    id: value.id,
-    view: value.view,
-    projection: value.projection,
-    version: versionJson(value.version),
-    state: value.state,
-    sha256: value.sha256,
-  };
-}
-
-function sourceIdentity(value: SourceEntry): string {
-  return canonicalJson([
-    value.kind,
-    value.id,
-    value.view,
-    value.projection,
-    versionJson(value.version),
-  ]);
-}
-
-function compareSourcesCanonical(left: SourceEntry, right: SourceEntry): number {
-  return (
-    compareText(left.kind, right.kind) ||
-    compareText(left.id, right.id) ||
-    compareText(left.view, right.view) ||
-    compareText(left.projection, right.projection) ||
-    compareText(versionSortKey(left.version), versionSortKey(right.version))
-  );
-}
-
-function sameVersion(
-  left: Protocol.VersionRef | null,
-  right: Protocol.VersionRef | null,
-): boolean {
-  return (
-    left === null
-      ? right === null
-      : right !== null &&
-        left.kind === right.kind &&
-        (left.kind === "baseline" ||
-          (right.kind === "version" && left.id === right.id))
-  );
-}
-
-function sameSource(left: SourceEntry, right: SourceEntry): boolean {
-  return (
-    left.kind === right.kind &&
-    left.id === right.id &&
-    left.view === right.view &&
-    left.projection === right.projection &&
-    sameVersion(left.version, right.version) &&
-    left.state === right.state &&
-    left.sha256 === right.sha256
-  );
-}
-
-function projectionMatchesKind(value: SourceEntry): boolean {
-  if (value.kind === "chunk") {
-    return (
-      value.projection === "content" ||
-      value.projection === "public-interface" ||
-      value.projection === "document"
-    );
-  }
-  if (value.kind === "artifact") return value.projection === "raw";
-  return value.projection === "record";
-}
-
-function validateSourceEntry(
-  value: unknown,
-  field: string,
-): Protocol.Result<SourceEntry> {
-  const object = snapshotObject(value);
-  if (
-    object === null ||
-    !hasExactKeys(object, [
-      "kind",
-      "view",
-      "projection",
-      "version",
-      "id",
-      "state",
-      "sha256",
-    ])
-  ) {
-    return failure("SOURCE_INVALID", `${field} has an invalid shape`, { field });
-  }
-  if (!isOneOf(object.kind, SOURCE_KINDS)) {
-    return failure("SOURCE_INVALID", `${field}.kind is unknown`, {
-      field: `${field}.kind`,
-    });
-  }
-  if (!isOneOf(object.view, SOURCE_VIEWS)) {
-    return failure("SOURCE_INVALID", `${field}.view is unknown`, {
-      field: `${field}.view`,
-    });
-  }
-  if (!isOneOf(object.projection, SOURCE_PROJECTIONS)) {
-    return failure("SOURCE_INVALID", `${field}.projection is unknown`, {
-      field: `${field}.projection`,
-    });
-  }
-  if (typeof object.id !== "string" || object.id.trim().length === 0) {
-    return failure("SOURCE_INVALID", `${field}.id must be non-empty`, {
-      field: `${field}.id`,
-    });
-  }
-  const version = validateVersionRef(object.version, `${field}.version`);
-  if (!version.ok) return version;
-  if (object.state !== "loaded" && object.state !== "absent") {
-    return failure("SOURCE_INVALID", `${field}.state is invalid`, {
-      field: `${field}.state`,
-    });
-  }
-  if (
-    (object.state === "loaded" &&
-      (typeof object.sha256 !== "string" ||
-        !SHA256_PATTERN.test(object.sha256))) ||
-    (object.state === "absent" && object.sha256 !== null)
-  ) {
-    return failure(
-      "SOURCE_INVALID",
-      `${field}.sha256 does not match its source state`,
-      { field: `${field}.sha256` },
-    );
-  }
-
-  const source: SourceEntry = {
-    kind: object.kind,
-    view: object.view,
-    projection: object.projection,
-    version: version.data === null ? null : copyVersionRef(version.data),
-    id: object.id,
-    state: object.state,
-    sha256: object.sha256 as Protocol.Sha256 | null,
-  };
-  if (!projectionMatchesKind(source)) {
-    return failure(
-      "SOURCE_INVALID",
-      `${field}.projection is not valid for ${source.kind} sources`,
-      { field: `${field}.projection` },
-    );
-  }
-  return success(source);
-}
-
-function normalizeSources(
-  value: unknown,
-  field: string,
-  requireCanonicalOrder = false,
-): Protocol.Result<SourceEntry[]> {
-  const supplied = snapshotArray(value);
-  if (supplied === null) {
-    return failure("SOURCE_INVALID", `${field} must be an array`, { field });
-  }
-  const sources: SourceEntry[] = [];
-  const identities = new Set<string>();
-  for (let index = 0; index < supplied.length; index += 1) {
-    const source = validateSourceEntry(supplied[index], `${field}[${index}]`);
-    if (!source.ok) return source;
-    const identity = sourceIdentity(source.data);
-    if (identities.has(identity)) {
-      return failure(
-        "SOURCE_INVALID",
-        `${field}[${index}] duplicates the full source identity ${identity}`,
-        { field: `${field}[${index}]` },
-      );
-    }
-    identities.add(identity);
-    sources.push(source.data);
-  }
-  const canonical = [...sources].sort(compareSourcesCanonical);
-  if (
-    requireCanonicalOrder &&
-    canonical.some((source, index) => !sameSource(source, sources[index]!))
-  ) {
-    return failure(
-      "SOURCE_INVALID",
-      `${field} is not in canonical full-identity order`,
-      { field },
-    );
-  }
-  return success(canonical);
-}
-
-function manifestFingerprint(
-  policyVersion: string,
-  sources: readonly SourceEntry[],
-): Protocol.Sha256 {
-  return sha256(
-    canonicalJson({
-      policyVersion,
-      sources: sources.map(sourceProjection),
-    }),
-  );
-}
-
-function validateManifest(
-  value: unknown,
-  field: string,
-): Protocol.Result<Manifest> {
-  const object = snapshotObject(value);
-  if (
-    object === null ||
-    !hasExactKeys(object, ["policyVersion", "sources", "fingerprint"])
-  ) {
-    return failure("SOURCE_INVALID", `${field} has an invalid shape`, { field });
-  }
-  if (
-    typeof object.policyVersion !== "string" ||
-    object.policyVersion.trim().length === 0
-  ) {
-    return failure("SOURCE_INVALID", `${field}.policyVersion must be non-empty`, {
-      field: `${field}.policyVersion`,
-    });
-  }
-  if (
-    typeof object.fingerprint !== "string" ||
-    !SHA256_PATTERN.test(object.fingerprint)
-  ) {
-    return failure("SOURCE_INVALID", `${field}.fingerprint is invalid`, {
-      field: `${field}.fingerprint`,
-    });
-  }
-  const normalized = normalizeSources(
-    object.sources,
-    `${field}.sources`,
-    true,
-  );
-  if (!normalized.ok) return normalized;
-  const expected = manifestFingerprint(object.policyVersion, normalized.data);
-  if (object.fingerprint !== expected) {
-    return failure(
-      "SOURCE_INVALID",
-      `${field}.fingerprint does not match its policy and sources`,
-      { field: `${field}.fingerprint` },
-    );
-  }
-  return success({
-    policyVersion: object.policyVersion,
-    sources: normalized.data,
-    fingerprint: expected,
-  });
 }
 
 function isLedgerId(value: unknown): value is string {
@@ -1747,6 +1455,11 @@ async function inspectLedgerLayout(
     indexRelative,
   );
   if (!indexState.ok) return indexState;
+  if (baseNames.data.includes("index.json") !== (indexState.data !== null)) {
+    return failure("STALE_INPUT", `Evidence index changed during read: ${indexRelative}`, {
+      file: indexRelative,
+    });
+  }
   if (
     indexState.data !== null &&
     (indexState.data.isSymbolicLink() || !indexState.data.isFile())
@@ -1780,11 +1493,12 @@ async function inspectLedgerLayout(
       }
       const childState = await lstatOptional(path.join(absolute, child), childRelative);
       if (!childState.ok) return childState;
-      if (
-        childState.data === null ||
-        childState.data.isSymbolicLink() ||
-        !childState.data.isFile()
-      ) {
+      if (childState.data === null) {
+        return failure("STALE_INPUT", `Ledger entry disappeared during read: ${childRelative}`, {
+          file: childRelative,
+        });
+      }
+      if (childState.data.isSymbolicLink() || !childState.data.isFile()) {
         return failure("SOURCE_INVALID", `Ledger entry is not a real file: ${childRelative}`, {
           file: childRelative,
         });
@@ -1842,87 +1556,6 @@ async function readRegularFile(
       file: relative,
     });
   }
-}
-
-function equalNames(actual: readonly string[], expected: readonly string[]): boolean {
-  return (
-    actual.length === expected.length &&
-    actual.every((name, index) => name === expected[index])
-  );
-}
-
-export function bindSources(input: {
-  policyVersion: string;
-  sources: SourceEntry[];
-}): Protocol.Result<Manifest> {
-  const object = snapshotObject(input);
-  if (
-    object === null ||
-    !hasExactKeys(object, ["policyVersion", "sources"])
-  ) {
-    return failure(
-      "USAGE_ERROR",
-      "bindSources requires policyVersion and sources only",
-      { field: "input" },
-    );
-  }
-  if (
-    typeof object.policyVersion !== "string" ||
-    object.policyVersion.trim().length === 0
-  ) {
-    return failure("USAGE_ERROR", "policyVersion must be non-empty", {
-      field: "input.policyVersion",
-    });
-  }
-  const sources = normalizeSources(object.sources, "input.sources");
-  if (!sources.ok) return sources;
-  return success({
-    policyVersion: object.policyVersion,
-    sources: sources.data,
-    fingerprint: manifestFingerprint(object.policyVersion, sources.data),
-  });
-}
-
-export function compareSources(input: {
-  stored: Manifest;
-  current: Manifest;
-}): Protocol.Result<Freshness> {
-  const object = snapshotObject(input);
-  if (object === null || !hasExactKeys(object, ["stored", "current"])) {
-    return failure(
-      "USAGE_ERROR",
-      "compareSources requires stored and current manifests only",
-      { field: "input" },
-    );
-  }
-  const stored = validateManifest(object.stored, "input.stored");
-  if (!stored.ok) return stored;
-  const current = validateManifest(object.current, "input.current");
-  if (!current.ok) return current;
-
-  const storedByKey = new Map(
-    stored.data.sources.map((source) => [sourceIdentity(source), source] as const),
-  );
-  const currentByKey = new Map(
-    current.data.sources.map((source) => [sourceIdentity(source), source] as const),
-  );
-  const changed = new Set<string>();
-  for (const [key, source] of storedByKey) {
-    const candidate = currentByKey.get(key);
-    if (candidate === undefined || !sameSource(source, candidate)) changed.add(key);
-  }
-  for (const [key, source] of currentByKey) {
-    const candidate = storedByKey.get(key);
-    if (candidate === undefined || !sameSource(source, candidate)) changed.add(key);
-  }
-  const policyChanged = stored.data.policyVersion !== current.data.policyVersion;
-  const changedKeys = [...changed].sort(compareText);
-  return success({
-    status:
-      !policyChanged && changedKeys.length === 0 ? "fresh" : "stale",
-    changed: changedKeys,
-    policyChanged,
-  });
 }
 
 function emptyWriteSet(project: Protocol.ProjectContext): Foundation.WriteSet {
@@ -1985,7 +1618,7 @@ export async function readRecords<
       initialLayout.data.invalidationNames.length !== 0
     ) {
       return failure(
-        "SOURCE_INVALID",
+        "READ_FAILED",
         "Evidence history files exist without their canonical index",
         { file: indexPath },
       );
@@ -2015,7 +1648,7 @@ export async function readRecords<
   );
   if (!indexFile.ok) return indexFile;
   if (indexFile.data === null) {
-    return failure("SOURCE_MISSING", `Evidence index is missing: ${indexPath}`, {
+    return failure("STALE_INPUT", `Evidence index disappeared during read: ${indexPath}`, {
       file: indexPath,
     });
   }
@@ -2030,24 +1663,29 @@ export async function readRecords<
     });
   }
 
-  const expectedRecordNames = decodedIndex.data.records
-    .map((entry) => `${sha256(entry.id)}.json`)
-    .sort(compareText);
-  const expectedInvalidationNames = decodedIndex.data.invalidations
-    .map((entry) => `${sha256(entry.id)}.json`)
-    .sort(compareText);
+  const expectedRecordNames = new Set(
+    decodedIndex.data.records.map((entry) => `${sha256(entry.id)}.json`),
+  );
+  const expectedInvalidationNames = new Set(
+    decodedIndex.data.invalidations.map((entry) => `${sha256(entry.id)}.json`),
+  );
   if (
-    !equalNames(initialLayout.data.recordNames, expectedRecordNames) ||
-    !equalNames(
-      initialLayout.data.invalidationNames,
-      expectedInvalidationNames,
-    )
+    initialLayout.data.recordNames.some((name) => !expectedRecordNames.has(name)) ||
+    initialLayout.data.invalidationNames.some((name) => !expectedInvalidationNames.has(name))
   ) {
     return failure(
-      "SOURCE_INVALID",
-      "Evidence directories do not exactly match the indexed record and event files",
+      "READ_FAILED",
+      "Evidence directories contain history files without index entries",
       { file: ledgerBase(captured.version, captured.kind) },
     );
+  }
+  if (
+    initialLayout.data.recordNames.length !== expectedRecordNames.size ||
+    initialLayout.data.invalidationNames.length !== expectedInvalidationNames.size
+  ) {
+    return failure("SOURCE_INVALID", "Evidence index references missing history files", {
+      file: indexPath,
+    });
   }
 
   const records: Record<V>[] = [];
@@ -2061,7 +1699,7 @@ export async function readRecords<
     const file = await readRegularFile(captured.project, projectReal.data, relative);
     if (!file.ok) return file;
     if (file.data === null) {
-      return failure("SOURCE_INVALID", `Indexed record is missing: ${relative}`, {
+      return failure("STALE_INPUT", `Indexed record disappeared during read: ${relative}`, {
         file: relative,
       });
     }
@@ -2099,7 +1737,7 @@ export async function readRecords<
     const file = await readRegularFile(captured.project, projectReal.data, relative);
     if (!file.ok) return file;
     if (file.data === null) {
-      return failure("SOURCE_INVALID", `Indexed invalidation is missing: ${relative}`, {
+      return failure("STALE_INPUT", `Indexed invalidation disappeared during read: ${relative}`, {
         file: relative,
       });
     }

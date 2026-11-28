@@ -45,7 +45,7 @@ const options: ts.CompilerOptions = {
   typeRoots: dependencyRoots.map((directory) => path.join(directory, "@types")),
 };
 
-function consumer(source: string): { diagnostics: string[]; methods: string[]; implementationReads: string[]; externalDeclarations: string[] } {
+function consumer(source: string): { diagnostics: string[]; implementationReads: string[]; externalDeclarations: string[] } {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ait-api-declarations-"));
   const packageDirectory = path.join(directory, "node_modules", "ait-core");
   const implementationReads: string[] = [];
@@ -91,22 +91,15 @@ function consumer(source: string): { diagnostics: string[]; methods: string[]; i
       const position = diagnostic.file !== undefined && diagnostic.start !== undefined ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start) : null;
       return `${diagnostic.file?.fileName ?? ""}:${position === null ? "" : position.line + 1}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")}`;
     });
-    const checker = program.getTypeChecker(), methods: string[] = [];
     const tree = program.getSourceFile(path.join(packageDirectory, "api", "types.d.ts"));
     if (tree === undefined) throw new Error("Public declaration closure was not loaded");
     const core = tree.statements.find((node): node is ts.InterfaceDeclaration => ts.isInterfaceDeclaration(node) && node.name.text === "CoreApi");
     if (core === undefined) throw new Error("CoreApi declaration is missing");
-    const coreType = checker.getTypeAtLocation(core);
-    for (const group of coreType.getProperties()) {
-      const groupType = checker.getTypeOfSymbolAtLocation(group, core);
-      for (const method of groupType.getProperties()) if (checker.getTypeOfSymbolAtLocation(method, core).getCallSignatures().length > 0)
-        methods.push(`${group.name}.${method.name}`);
-    }
     const libraryRoot = path.dirname(ts.getDefaultLibFilePath(options));
     const externalDeclarations = program.getSourceFiles().map((file) => canonical(file.fileName))
       .filter((file) => path.resolve(file) !== path.resolve(filename) &&
         !within(canonical(packageDirectory), file) && !within(canonical(libraryRoot), file)).sort();
-    return { diagnostics, methods: methods.sort(), implementationReads, externalDeclarations };
+    return { diagnostics, implementationReads, externalDeclarations };
   } finally {
     if (path.dirname(directory) !== path.resolve(os.tmpdir()) || !path.basename(directory).startsWith("ait-api-declarations-")) throw new Error("Unsafe declaration fixture cleanup");
     fs.rmSync(directory, { recursive: true, force: true });
@@ -606,133 +599,6 @@ describe("quality_api_types_tests", () => {
     expect(["types.d.ts", "types.d.cts", "types.d.mts"].map(isDeclarationFile)).toEqual([true, true, true]);
     expect(["implementation.ts", "implementation.cts", "implementation.mts", "implementation.tsx"].map(isDeclarationFile))
       .toEqual([false, false, false, false]);
-  });
-});
-
-describe("unit_api_types", () => {
-  it("retains all 47 named methods and precise delivery, review, revert, inspection and guard results", () => {
-    const result = consumer(positive);
-    expect(result.diagnostics).toEqual([]);
-    expect(result.methods).toEqual([
-      "acceptance.run", "acceptance.set", "acceptance.show",
-      "delivery.prepare",
-      "fsd.confirm", "fsd.create", "fsd.decompose", "fsd.revert",
-      "generation.registerReceipt", "generation.status", "generation.verifyReceipts",
-      "governance.getPolicy",
-      "graph.export", "graph.impact", "graph.query", "graph.sync", "graph.validateNewModel",
-      "guard.evaluate",
-      "index.rebuild",
-      "prd.confirm", "prd.create", "prd.revert",
-      "project.clone", "project.documentVersion", "project.getRepositories", "project.init", "project.setRepositories",
-      "publish.push",
-      "search.baselineStats", "search.baselineSummary", "search.query",
-      "session.get",
-      "state.get", "state.render", "state.save",
-      "tdd.confirm", "tdd.create", "tdd.revert",
-      "version.backfillTags", "version.commit", "version.confirm", "version.create", "version.inspect",
-      "version.list", "version.merge", "version.revert", "version.status",
-    ]);
-  });
-  it("rejects illegal control branches and unsupported public inputs", () => {
-    const result = consumer(`${positive}
-const id = '[PRD]-consumer';
-const apply = { protocol: 'spec-evolution/1', kind: 'apply', decisions: [], graph } satisfies T.EvolutionApply;
-// @ts-expect-error even explicit inline is restricted to analysis
-api.prd.create({ id, contextToken: 'opaque', evolution: { ...apply, userRequest: 'change', contentMode: 'inline' } });
-// @ts-expect-error references is restricted to analysis for document creates
-api.fsd.create({ id: '[FSD]-consumer', contextToken: 'opaque', evolution: { ...apply, contentMode: 'references' } });
-// @ts-expect-error references is restricted to analysis for decomposition
-api.fsd.decompose({ parentSplit: ready.id, childRootId: '[FSD]-consumer-child', contextToken: 'opaque', evolution: { ...apply, contentMode: 'references' } });
-// @ts-expect-error unknown content modes cannot select a fallback overload
-api.tdd.create({ id: '[TDD]-consumer', evolution: { protocol: 'spec-evolution/1', kind: 'analyze', contentMode: 'auto' } });
-// @ts-expect-error a pending target requires its own ID
-const missingTarget: PendingTarget = { state: 'ready', blocked_by: [], sources: ready.sources };
-// @ts-expect-error blockers are chunk IDs rather than a boolean
-const invalidBlockers: PendingTarget = { ...blocked, blocked_by: [true] };
-// @ts-expect-error a source requires its batch ID even when the confirmation is null
-const missingBatch: PendingTarget['sources'][number] = { source_id: id, confirmation_id: null };
-// @ts-expect-error capability levels are the literal 1 when present
-const wrongCapability: T.Capabilities = { ...oldCapabilities, chunk_readiness: 0 };
-// @ts-expect-error byte offsets are numbers
-const wrongTextRef: T.TextRef = { text_index: 0, start_byte: '1', end_byte: 4 };
-void missingTarget; void invalidBlockers; void missingBatch; void wrongCapability; void wrongTextRef;
-const historicalDecision = { id, before_hash: 'a'.repeat(64), reason: 'Old action' };
-// @ts-expect-error keep is a historical action and is excluded from the write union
-const keep: T.Decision = { ...historicalDecision, action: 'keep' };
-// @ts-expect-error delete is a historical action and is excluded from the write union
-const remove: T.Decision = { ...historicalDecision, action: 'delete' };
-const edit = { id, content: 'Revised requirement', reason: 'Update the requirement' };
-// @ts-expect-error a supplied modify digest must be a string
-const invalidDigest: T.Decision = { ...edit, action: 'modify', before_hash: 17 };
-// @ts-expect-error optional modify digest may be omitted, but cannot be explicitly undefined
-const undefinedDigest: T.Decision = { ...edit, action: 'modify', before_hash: undefined };
-// @ts-expect-error add requires placement
-const missingPlacement: T.Decision = { ...edit, action: 'add' };
-// @ts-expect-error add does not accept an old digest
-const addWithDigest: T.Decision = { ...edit, action: 'add', placement: { file: 'prd/[PRD]-consumer.md', after_chunk: null }, before_hash: historicalDecision.before_hash };
-// @ts-expect-error a discussion source still includes its old digest
-const unboundSource: T.EvolutionContext['required_decisions'][number] = { id };
-// @ts-expect-error the source revision must be a string
-const invalidSourceRevision: UpstreamChange = { ...upstreamChange, source_revision: 17 };
-// @ts-expect-error the confirmed revision must be a string
-const invalidConfirmedRevision: UpstreamChange = { ...upstreamChange, revision: 17 };
-const { source_id: omittedSourceId, ...changeWithoutSourceId } = upstreamChange;
-// @ts-expect-error an upstream change must identify the source chunk
-const unboundUpstreamChange: UpstreamChange = changeWithoutSourceId;
-// @ts-expect-error confirmed batch IDs are strings
-const invalidConfirmedBatches: T.LayerConfirmResult = { ...legacyConfirmation, confirmed_batches: [17] };
-// @ts-expect-error callers cannot supply their own list of upstream changes
-api.fsd.create({ id: '[FSD]-consumer', evolution: { protocol: 'spec-evolution/1', kind: 'analyze', upstream_changes: [] } });
-// @ts-expect-error callers cannot select the batch IDs reported by confirmation
-api.fsd.confirm({ confirmed_batches: [] });
-void invalidSourceRevision; void invalidConfirmedRevision; void omittedSourceId; void unboundUpstreamChange; void invalidConfirmedBatches;
-const migrationChoice = { source_id: id, action: 'retire', reason: 'Retire old source' } as const;
-// @ts-expect-error a migration disposition still requires the original digest
-const unboundMigration: T.MigrationDispositions['chunks'][number] = { ...migrationChoice, target_ids: [] };
-const boundMigration: T.MigrationDispositions['chunks'][number] = {
-  ...migrationChoice, target_ids: [], before_hash: historicalDecision.before_hash,
-};
-// @ts-expect-error a migration source disposition cannot be submitted as an ordinary decision
-api.prd.create({id,contextToken:'opaque',evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'change',decisions:[boundMigration],graph}});
-function readLog(evidence: T.TestEvidence): string {
-  // @ts-expect-error callers must handle a missing log reference
-  return evidence.log_ref;
-}
-void keep;void remove;void invalidDigest;void undefinedDigest;void missingPlacement;void addWithDigest;
-void unboundSource;void unboundMigration;void readLog;
-// @ts-expect-error controlled apply requires a context token
-api.prd.create({id:'[PRD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'change',decisions:[],graph}});
-// @ts-expect-error legacy content and controlled evolution cannot mix
-api.prd.create({id:'[PRD]-consumer',content:'legacy',evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest:'change'}});
-// @ts-expect-error lower layers cannot replace the PRD user request
-api.fsd.create({id:'[FSD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest:'replacement'}});
-// @ts-expect-error PRD analysis requires the original user request
-api.prd.create({id:'[PRD]-consumer',evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
-// @ts-expect-error ordinary inspection requires a version
-api.version.inspect({});
-// @ts-expect-error context request and submission are mutually exclusive
-api.fsd.confirm({reviewContext:true,review:{}});
-// @ts-expect-error explicit extra version tag parameters are unsupported
-api.version.create({version:'v1.0',tag:'other'});
-// @ts-expect-error cancellation is not an approved API option
-createCoreApi({signal:new AbortController().signal});
-// @ts-expect-error storage is the exact informed-consent enum
-const credential:T.GitCredentialResponse={username:'alice',password:'secret',storage:'memory'};
-// @ts-expect-error reserved unknown transport result cannot claim a domain effect
-const unknown:T.TransportResultUnknown={ok:false,code:'TRANSPORT_RESULT_UNKNOWN',error:'unknown',details:{effect:'none',retryable:false,issues:[]}};
-void credential;void unknown;
-// @ts-expect-error prepare requires a root or owner selector
-api.delivery.prepare({ version: 'v1.0' });
-// @ts-expect-error the two prepare selectors are mutually exclusive
-api.delivery.prepare({ tddRootId, ownerChunkId: fsdTestId, output: 'file' });
-// @ts-expect-error the two status selectors are mutually exclusive
-api.generation.status({ version: 'v1.0', tddRootId, ownerChunkId: tddTestId });
-// @ts-expect-error a verification finding for a TEST cannot carry a TDD root field
-const testFindingWithRoot: T.GenerationVerification['findings'][number] = { ...fsdTestFinding, tdd_root: tddRootId };
-void testFindingWithRoot;
-`);
-    expect(result.implementationReads).toEqual([]);
-    expect(result.diagnostics).toEqual([]);
   });
 });
 

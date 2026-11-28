@@ -52,7 +52,7 @@ function localInput(args: unknown[], allowed: readonly string[], optional = fals
 
 const writeOperations = new Set<Operation>([
   "project.clone", "project.setRepositories",
-  "version.create", "version.commit", "version.confirm", "version.merge", "version.revert", "version.backfillTags",
+  "version.create", "version.commit", "version.confirm", "version.merge", "version.backfillTags",
   "prd.confirm", "prd.revert", "fsd.confirm", "fsd.revert", "tdd.confirm", "tdd.revert",
   "delivery.prepare", "graph.sync", "state.save", "index.rebuild",
   "acceptance.set", "acceptance.run", "generation.registerReceipt",
@@ -62,6 +62,7 @@ const writeOperations = new Set<Operation>([
 function isWrite(operation: Operation, input: unknown): boolean {
   if (operation === "project.init") return !isRecord(input) || input.check !== true;
   if (operation === "publish.push") return !isRecord(input) || input.dryRun !== true;
+  if (operation === "version.revert") return !isRecord(input) || input.preview !== true;
   if (operation === "fsd.confirm" && isRecord(input) && input.reviewContext === true) return false;
   if (operation === "prd.create" || operation === "fsd.create"
     || operation === "tdd.create" || operation === "fsd.decompose") {
@@ -266,7 +267,7 @@ function runWorker(
       resolveStopped();
       return { result, stopped };
     }
-    let pending: ApiResult<object> | undefined;
+    let pendingSuccess: Extract<ApiResult<object>, { ok: true }> | undefined;
     let settled = false;
     let threadStopped = false;
     let terminationRequested = false;
@@ -280,6 +281,7 @@ function runWorker(
     const finish = (value: ApiResult<object>): void => {
       if (settled) return;
       settled = true;
+      pendingSuccess = undefined;
       clearCredentialRequests();
       resolveResult(value);
     };
@@ -297,7 +299,7 @@ function runWorker(
       if (threadStopped || terminationRequested) return;
       terminationRequested = true;
       try {
-        void worker.terminate().then(finishStopped, () => {
+        void worker.terminate().then(onExit, () => {
           // A rejection proves neither thread exit nor a domain failure.
           // The exit listener and write gate remain until actual termination.
         });
@@ -305,20 +307,18 @@ function runWorker(
         // Keep the actual exit observer and the same-cwd write gate.
       }
     };
-    const complete = (value: ApiResult<object>): void => {
-      if (pending !== undefined || settled) return;
-      pending = value;
+    const fail = (value: Failure): void => {
       finish(value);
       stop();
     };
-    const onError = (): void => complete(transportUnknown("Worker 传输失败，领域结果未知"));
+    const onError = (): void => fail(transportUnknown("Worker 传输失败，领域结果未知"));
     const onExit = (code: number): void => {
-      finish(pending ?? transportUnknown(`Worker 在返回有效领域结果前退出（exitCode=${code}），领域结果未知`));
+      finish(pendingSuccess ?? transportUnknown(`Worker 在返回有效领域结果前退出（exitCode=${code}），领域结果未知`));
       finishStopped();
     };
     const respondToCredential = (requestId: string, request: GitCredentialRequest): void => {
       if (credentialHandler === undefined || credentialRequests.has(requestId)) {
-        complete(transportUnknown("Worker 返回了无效认证请求，领域结果未知"));
+        fail(transportUnknown("Worker 返回了无效认证请求，领域结果未知"));
         return;
       }
       credentialRequests.add(requestId);
@@ -329,14 +329,14 @@ function runWorker(
         const timer = credentialTimers.get(requestId);
         if (timer !== undefined) clearTimeout(timer);
         credentialTimers.delete(requestId);
-        if (settled || pending !== undefined) return;
+        if (settled || pendingSuccess !== undefined) return;
         try {
           worker.postMessage({
             kind: "credential-response", requestId, response,
             ...(error === undefined ? {} : { error }),
           });
         } catch {
-          complete(transportUnknown("无法传输认证响应，领域结果未知"));
+          fail(transportUnknown("无法传输认证响应，领域结果未知"));
         }
       };
       credentialTimers.set(requestId, setTimeout(() => {
@@ -361,7 +361,11 @@ function runWorker(
       });
     };
     const onMessage = (message: unknown): void => {
-      if (pending !== undefined || settled) return;
+      if (settled) return;
+      if (pendingSuccess !== undefined) {
+        fail(transportUnknown("Worker 返回终态后又发送消息，领域结果未知"));
+        return;
+      }
       if (isRecord(message) && exactKeys(message, ["kind", "event"]) && message.kind === "progress"
         && isProgress(message.event, operation, operationId)) {
         notify(listener, message.event);
@@ -370,9 +374,16 @@ function runWorker(
         && isCredentialRequest(message.request)) {
         respondToCredential(message.requestId, message.request);
       } else if (isRecord(message) && exactKeys(message, ["kind", "result"]) && message.kind === "result" && isResult(message.result)) {
-        complete(message.result);
+        if (!message.result.ok) {
+          fail(message.result);
+          return;
+        }
+        // A valid success is provisional until all worker messages have arrived.
+        pendingSuccess = message.result;
+        clearCredentialRequests();
+        stop();
       } else {
-        complete(transportUnknown("Worker 返回了无效消息，领域结果未知"));
+        fail(transportUnknown("Worker 返回了无效消息，领域结果未知"));
       }
     };
     worker.on("message", onMessage);

@@ -646,6 +646,88 @@ describe("unit_atomic_io", () => {
 });
 
 describe("module_foundation_foundation_tests", () => {
+  it("checks real link containment at entry without following an out-of-scope target", async () => {
+    const root = mkTmp();
+    const outside = mkTmp();
+    const inside = path.join(root, "inside");
+    const insideBytes = Buffer.from("inside\r\n\0", "utf8");
+    const outsideBytes = Buffer.from("outside\r\n\0", "utf8");
+    fs.mkdirSync(inside);
+    fs.writeFileSync(path.join(inside, "payload.bin"), insideBytes);
+    fs.writeFileSync(path.join(outside, "payload.bin"), outsideBytes);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(inside, path.join(root, "inside-link"), linkType);
+    fs.symlinkSync(outside, path.join(root, "outside-link"), linkType);
+
+    const loaded = await readBytes({ scope: { root }, path: "inside-link/payload.bin" });
+    expect(loaded).toMatchObject({ ok: true, data: { state: "loaded", sha256: rawSha256(insideBytes) } });
+    if (!loaded.ok || loaded.data.state !== "loaded") throw new Error("Expected the in-scope bytes");
+    expect(Buffer.from(loaded.data.bytes)).toEqual(insideBytes);
+    expect(await readBytes({ scope: { root }, path: "outside-link/payload.bin" }))
+      .toMatchObject({ ok: false, code: "INVALID_PATH" });
+    expect(() => ensureWithin(root, "outside-link/payload.bin")).toThrow(PathOutsideProjectError);
+    expect(await commitWriteSet({
+      writeSet: {
+        scope: { root },
+        changes: [{
+          path: "outside-link/payload.bin",
+          before: beforeFor(outsideBytes),
+          action: "write",
+          bytes: Buffer.from("must not replace the outside file"),
+        }],
+      },
+    })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
+    expect(fs.readFileSync(path.join(outside, "payload.bin"))).toEqual(outsideBytes);
+  });
+
+  it("reports a selected rename failure and restores only this call's changed files", async () => {
+    const firstBefore = Buffer.from("first-before\r\n\0雪", "utf8");
+    const deletedBefore = Buffer.from([0, 255, 65]);
+    const lastBefore = Buffer.from("last-before");
+    const fixture = makeWriteSetFixture([
+      { path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: Buffer.from("first-after"), mode: 0o640 },
+      { path: "b-delete.bin", before: deletedBefore, action: "delete" },
+      { path: "c-new-empty.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
+      { path: "d-fail.bin", before: lastBefore, action: "write", bytes: Buffer.from("last-after") },
+    ]);
+    const unrelated = Buffer.from("unselected bytes\r\n\0", "utf8");
+    fs.writeFileSync(fixture.target("unselected.bin"), unrelated);
+    const originalMode = fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777;
+    const originalRename = mutableFs.promises.rename;
+    let injected = false;
+    const replacement = async (source: fs.PathLike, destination: fs.PathLike): Promise<void> => {
+      if (!injected && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
+        injected = true;
+        throw injectedIoError("EIO", "rename-selected-target");
+      }
+      await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
+    };
+    const result = await withPatchedPromiseFs("rename", replacement,
+      () => commitWriteSet({ writeSet: fixture.writeSet }));
+    expect(injected).toBe(true);
+    expect(mutableFs.promises.rename).toBe(originalRename);
+    expect(result).toMatchObject({
+      ok: false,
+      code: "WRITE_FAILED",
+      details: {
+        effect: "rolled-back",
+        issues: expect.arrayContaining([expect.objectContaining({
+          code: "WRITE_FAILED", file: "d-fail.bin", message: expect.stringContaining("EIO"),
+        })]),
+      },
+    });
+    expect(fs.readFileSync(fixture.target("a-rewrite.bin"))).toEqual(firstBefore);
+    expect(fs.readFileSync(fixture.target("b-delete.bin"))).toEqual(deletedBefore);
+    expect(fs.existsSync(fixture.target("c-new-empty.bin"))).toBe(false);
+    expect(fs.readFileSync(fixture.target("d-fail.bin"))).toEqual(lastBefore);
+    expect(fs.readFileSync(fixture.target("unselected.bin"))).toEqual(unrelated);
+    expect(fs.readdirSync(fixture.root).sort())
+      .toEqual(["a-rewrite.bin", "b-delete.bin", "d-fail.bin", "unselected.bin"]);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777).toBe(originalMode);
+    }
+  });
+
   it("composes root, configuration, finite bytes, schema and hashes without executing Git", async () => {
     const syncGit = vi.spyOn(gitRunner, "runGitSync");
     const asyncGit = vi.spyOn(gitRunner, "runGit");
@@ -682,6 +764,14 @@ describe("module_foundation_foundation_tests", () => {
       expect(await commitWriteSet({ writeSet })).toMatchObject({
         ok: true, data: { changed: ["docs/binary.bin", "docs/empty.bin", "docs/generated.yaml"] },
       });
+      expect(normalizePath({ scope: writeSet.scope, path: path.join(project.root + "-other", "payload.bin") }))
+        .toMatchObject({ ok: false, code: "INVALID_PATH" });
+      expect(await readBytes({ scope: writeSet.scope, path: "../outside.bin" }))
+        .toMatchObject({ ok: false, code: "INVALID_PATH" });
+      const empty = await readBytes({ scope: writeSet.scope, path: "docs/empty.bin" });
+      expect(empty).toMatchObject({ ok: true, data: { state: "loaded", sha256: rawSha256(new Uint8Array()) } });
+      if (!empty.ok || empty.data.state !== "loaded") throw new Error("Expected an existing empty file");
+      expect(empty.data.bytes.byteLength).toBe(0);
       const schema = z.object({ name: z.string(), count: z.number() }).strict();
       expect(loadModel(ensureWithin(project.root, "docs/generated.yaml"), schema)).toEqual(model);
       const loaded = await readBytes({ scope: writeSet.scope, path: "docs/generated.yaml" });

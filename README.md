@@ -8,7 +8,7 @@ ait-core 是以 TypeScript 实现的规格演进与制品治理核心。项目�
                        → version confirm（受管 TEST 与最终确认）→ version merge → 新基线
 ```
 
-本文适用于 npm 包 **ait-core 0.4.3** 的 `spec-evolution/1` 工作流，示例采用 **v0.48** 规格对应的公开接口。core 提供 ESM 库和统一的 `ait` CLI。CLI 适配同一公共 Node API。ait-pi、ait-skill 等宿主负责模型调用、内容生成与工具拦截。
+本文适用于 npm 包 **ait-core 0.4.3** 的 `spec-evolution/1` 工作流，示例采用 **v0.49** 规格对应的公开接口。core 提供 ESM 库和统一的 `ait` CLI。CLI 适配同一公共 Node API。ait-pi、ait-skill 等宿主负责模型调用、内容生成与工具拦截。
 
 - [Node API 参考](docs/node-api.md) 提供完整类型、方法、结果字段及宿主集成示例。
 - [CLI 参考](docs/cli.md) 提供命令、参数、文件交付及纯 CLI 的 PowerShell 调用模板。
@@ -161,7 +161,7 @@ PRD 确认后，`fsd create` 分析或调整根模块，`fsd decompose <parentSp
 
 ### 第二轮迭代：从正式基线定位现有模块
 
-首轮合入后，从项目根开始下一轮。先读正式基线，再开新版本并导出它的完整有效图。此时新轮尚无规格差异，导出仍包含从父基线继承的节点与边。`project-docs/versions/<version>/` 只保存该轮改动及记录，未改的规格从基线继承。以下两种入口任选一种，使用尚未占用的版本号。
+首轮合入后，从项目根开始下一轮。`core.graph.export()` 或 `ait specgraph export` 默认读取正式基线。开版后，把返回的 `version` 显式传给图导出。AIT 按该工作版本绑定的父基线及本轮差异还原完整有效图，新轮尚无差异时也能读到继承的节点、边和制品归属。两个导出调用都只读。`project-docs/versions/<version>/` 保存本轮实际改动及记录，未改的规格沿用父基线。以下示例以 `ait-specgraph/2` 的已合入项目为起点，使用尚未占用的版本号。
 
 **Node ESM。** 将以下内容保存为 `next-round.mjs`，从项目根运行 `node next-round.mjs v0.2 "用户原话"`。
 
@@ -186,6 +186,12 @@ for (const edge of graph.edges.filter(edge => edge.rel === "derives" && byUri.ge
   const module = byUri.get(edge.dst);
   if (!module) throw new Error("继承边缺少目标节点");
   console.log({ root: module.chunk_id, file: module.file, parent: prd.chunk_id });
+}
+for (const edge of graph.edges.filter(edge => edge.rel === "decomposes")) {
+  const parent = byUri.get(edge.src);
+  const child = byUri.get(edge.dst);
+  if (!parent || !child) throw new Error("继承的模块关系缺少端点");
+  console.log({ parentSplit: parent.chunk_id, childRootId: child.chunk_id, file: child.file });
 }
 const discussion = take(await core.prd.create({ id: prd.chunk_id,
   evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest } }));
@@ -214,6 +220,12 @@ $byUri = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::
 foreach ($node in $graph.specs) { $byUri.Add($node.uri, $node) }
 $graph.edges | Where-Object { $_.rel -ceq 'derives' -and $byUri[$_.src].chunk_id -ceq $prd[0].chunk_id } |
     ForEach-Object { $byUri[$_.dst] } | Select-Object chunk_id, file
+$graph.edges | Where-Object { $_.rel -ceq 'decomposes' } | ForEach-Object {
+    $parent = $byUri[$_.src]
+    $child = $byUri[$_.dst]
+    if ($null -eq $parent -or $null -eq $child) { throw '继承的模块关系缺少端点' }
+    [pscustomobject]@{ parentSplit = $parent.chunk_id; childRootId = $child.chunk_id; file = $child.file }
+}
 $draft = Join-Path $PWD.Path 'next-prd-analyze.json'
 @{protocol='spec-evolution/1'; kind='analyze'; userRequest=$UserRequest} |
     ConvertTo-Json | Set-Content -LiteralPath $draft -Encoding utf8NoBOM
@@ -222,9 +234,9 @@ if ($discussion.mode -cne 'discussion-context' -or $null -eq $discussion.evoluti
 $discussion | ConvertTo-Json -Depth 100
 ```
 
-默认讨论返回完整内联正文。宿主把 `background` 和 `evolution.sources` 中的整份现行 PRD 连同用户原话交给模型。用本次的 `context_token` 提交实际 `add`、`modify` 或空差异，未涉及的块和关系继续继承。PRD 确认后，按该版本公开待办选择要讨论的模块。导出图的 `edges[].src` 和 `dst` 对应节点 `specs[].uri`，调用下层命令时使用节点的 `chunk_id` 和 `file`。
+默认讨论返回完整内联正文。宿主把 `background` 和 `evolution.sources` 中的整份现行 PRD 连同用户原话交给模型。用本次的 `context_token` 提交实际 `add`、`modify` 或空差异，未涉及的块和关系继续继承。PRD 确认后，从 `core.version.inspect({version})` 或 `ait version status <version> --inspect` 读取本轮待办并选择实际目标。导出图中 `edges[].src` 和 `dst` 对应 `specs[].uri`，`derives` 找到顶层 FSD，`decomposes` 给出子模块的 `parentSplit` 和 `childRootId`。讨论时使用实际节点的 `chunk_id` 和规格 `file`。
 
-逐目标就绪、旧来源扩展和可选引用正文的用法见 [Node API 参考](docs/node-api.md)和 [CLI 参考](docs/cli.md)。
+需要查看所选版本的未决原来源时，使用 `core.graph.export({version, includePendingOrigins:true})` 或 `ait specgraph export --version <version> --include-pending-origins`。`pending_origins` 和 `origin_edges` 保留原来源身份，现行模块定位继续使用 `specs` 和 `edges`。逐目标就绪和可选引用正文的调用见 [Node API 参考](docs/node-api.md)和 [CLI 参考](docs/cli.md)。
 
 ### 交付、生成与回执
 

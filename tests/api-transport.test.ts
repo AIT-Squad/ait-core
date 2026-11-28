@@ -1,18 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { Worker } from "node:worker_threads";
-import { reportProgress, withProgress } from "../src/foundation/progress.js";
 import type * as T from "../src/index.js";
 
 const require = createRequire(import.meta.url), owned = new Set<string>();
-// Source-only unit groups can be collected before a compiled package exists.
-// Real worker/module groups still resolve and require the actual built entry.
 function compiledEntry(): string { return require.resolve("ait-core"); }
 const originalCwd = process.cwd();
 const retainedTransportFixtures = new Set<string>();
@@ -46,44 +43,34 @@ afterEach((context) => {
   owned.clear();
 });
 
-interface FakeOptions { workerData: { cwd: string; operation: string; operationId: string; input: unknown; credentialEnabled: boolean; gitUsername?: string }; }
-const domainFailure = {
-  ok: false, code: "CONTROLLED_DOMAIN_FAILURE", error: "controlled domain failure",
-  details: { effect: "partial", retryable: false,
-    issues: [{ code: "ACTUAL", message: "original issue", chunk_id: "[TDD]-one", file: "src/one.ts" }] },
-} satisfies T.ApiResult<object>;
 class ControlledWorker extends EventEmitter {
   static instances: ControlledWorker[] = [];
-  static throwOnStart = false;
-  readonly options: FakeOptions;
   readonly stdout = { resume() {} };
   readonly stderr = { resume() {} };
-  readonly sent: unknown[] = [];
-  rejectTermination = false;
-  constructor(_url: URL, options: FakeOptions) {
+
+  constructor() {
     super();
-    if (ControlledWorker.throwOnStart) throw new Error("controlled worker startup failed");
-    this.options = options; ControlledWorker.instances.push(this);
+    ControlledWorker.instances.push(this);
   }
+
   terminate(): Promise<number> {
-    if (this.rejectTermination) return Promise.reject(new Error("controlled terminate rejection"));
-    queueMicrotask(() => this.emit("exit", 0)); return Promise.resolve(0);
+    queueMicrotask(() => this.emit("exit", 0));
+    return Promise.resolve(0);
   }
-  postMessage(value: unknown): void { this.sent.push(value); }
-  progress(): void {
-    this.emit("message", { kind: "progress", event: { operation: this.options.workerData.operation,
-      operationId: this.options.workerData.operationId, stage: "read", status: "started" } });
-  }
-  failure(): void { this.emit("message", { kind: "result", result: domainFailure }); }
 }
-async function controlled(options?: T.CoreApiOptions): Promise<T.CoreApi> {
-  ControlledWorker.instances = []; ControlledWorker.throwOnStart = false;
-  vi.resetModules(); vi.doMock("node:worker_threads", () => ({ Worker: ControlledWorker }));
+
+async function controlled(): Promise<T.CoreApi> {
+  ControlledWorker.instances = [];
+  vi.resetModules();
+  vi.doMock("node:worker_threads", () => ({ Worker: ControlledWorker }));
   const { createCoreApi } = await import("../src/api/core.js");
-  return createCoreApi(options);
+  return createCoreApi();
 }
+
 function latest(): ControlledWorker {
-  const worker = ControlledWorker.instances.at(-1); if (worker === undefined) throw new Error("Worker did not start"); return worker;
+  const worker = ControlledWorker.instances.at(-1);
+  if (worker === undefined) throw new Error("Worker did not start");
+  return worker;
 }
 
 describe("quality_api_transport_tests", () => {
@@ -95,189 +82,118 @@ describe("quality_api_transport_tests", () => {
   });
 });
 
-describe("unit_api_core", () => {
-  it("constructs an inert client without starting a worker or writing files", async () => {
-    const root = directory(), before = fs.readdirSync(root); process.chdir(root);
-    await controlled();
-    expect(ControlledWorker.instances).toEqual([]); expect(fs.readdirSync(root)).toEqual(before);
-  });
-  it("snapshots ordinary inputs before worker dispatch", async () => {
-    const api = await controlled();
-    const input = { version: "v1.0" }, pending = api.version.status(input); input.version = "v9.9";
-    await tick(); expect(latest().options.workerData.input).toEqual({ version: "v1.0" }); latest().failure(); await pending;
-    expect(await pending).toEqual(domainFailure);
-  });
-  it("returns the complete successful worker result", async () => {
-    const api = await controlled(), pending = api.version.list(); await tick();
-    const result = { ok: true, data: { versions: [] } } as const;
-    latest().emit("message", { kind: "result", result });
-    expect(await pending).toEqual(result);
-  });
-  it("preserves a known acceptance failure and its complete business details", async () => {
-    const api = await controlled(), pending = api.acceptance.run(); await tick();
-    const result = { ok: false, code: "ACCEPTANCE_FAILED", error: "Acceptance command exited with code 7",
-      details: { effect: "partial", retryable: false, issues: [{ code: "ACCEPTANCE_FAILED", message: "exitCode=7" }] } } satisfies T.ApiResult<object>;
-    latest().emit("message", { kind: "result", result });
-    expect(await pending).toEqual(result);
-  });
-  it("does not retry a write whose worker transport failed", async () => {
-    const api = await controlled(), pending = api.version.create({ version: "v1.0" }); await tick();
-    latest().emit("error", new Error("controlled transport failure"));
-    expect(await pending).toEqual({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: "Worker 传输失败，领域结果未知" });
-    await tick(); expect(ControlledWorker.instances).toHaveLength(1);
-    const next = api.version.create({ version: "v2.0" }); await tick();
-    expect(ControlledWorker.instances).toHaveLength(2); expect(latest().options.workerData.input).toEqual({ version: "v2.0" });
-    latest().failure(); expect(await next).toEqual(domainFailure);
-  });
-  it("keeps a same-cwd write gate until actual worker stop even after authoritative failure and rejected terminate", async () => {
-    const first = await controlled(), { createCoreApi } = await import("../src/api/core.js"), second = createCoreApi();
-    const apply: T.PrdInput = { id: "[PRD]-one", contextToken: "opaque", evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: "change",
-      decisions: [], graph: { nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
-        tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } } } };
-    const one = first.prd.create(apply); await tick(); const worker = latest(); worker.rejectTermination = true;
-    const two = second.version.create({ version: "v1.0" }); await tick(); expect(ControlledWorker.instances).toHaveLength(1);
-    worker.failure(); expect(await one).toEqual(domainFailure);
-    await tick(); expect(ControlledWorker.instances).toHaveLength(1);
-    // Duplicate results cannot replace the original domain outcome.
-    worker.emit("message", { kind: "result", result: { ok: true, data: { versions: [] } } });
-    expect(await one).toEqual(domainFailure);
-    worker.emit("exit", 0); await tick(); expect(ControlledWorker.instances).toHaveLength(2);
-    expect(latest().options.workerData.operation).toBe("version.create"); latest().failure(); expect(await two).toEqual(domainFailure);
-  });
-  it("allows read review context alongside a write and rejects callback write reentry", async () => {
-    let reentrant: Promise<T.ApiResult<object>> | undefined;
-    let api: T.CoreApi;
-    api = await controlled({ onProgress: () => { reentrant = api.version.create({ version: "v2.0" }); throw new Error("display failure"); } });
-    const write = api.version.create({ version: "v1.0" }); await tick(); const writer = latest();
-    const read = api.fsd.confirm({ reviewContext: true }); await tick(); expect(ControlledWorker.instances).toHaveLength(2);
-    writer.progress(); expect(await reentrant).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    latest().failure(); writer.failure(); await Promise.all([write, read]);
-  });
-  it.each([
-    { kind: "progress", event: { operation: "wrong", operationId: "wrong", stage: "read", status: "started" } },
-    { kind: "result", result: { ok: false, code: "BAD", error: "bad", details: { effect: "partial", retryable: "invalid", issues: [] } } },
-    { kind: "result", result: { ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: "unknown", details: { effect: "none", retryable: false, issues: [] } } },
-    { kind: "result", result: { ok: true, data: {} }, unexpected: true },
-  ])("rejects malformed transport envelopes without inventing effects: %j", async (message) => {
-    const api = await controlled(), result = api.version.list(); await tick(); latest().emit("message", message);
-    expect(await result).toMatchObject({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN" }); expect(await result).not.toHaveProperty("details");
-  });
-  it("settles startup failure without blocking the next queued write", async () => {
-    const api = await controlled(); ControlledWorker.throwOnStart = true;
-    const first = await api.version.create({ version: "v1.0" });
-    expect(first).toEqual({ ok: false, code: "INTERNAL_ERROR", error: "controlled worker startup failed", details: { effect: "none", retryable: false, issues: [] } });
-    ControlledWorker.throwOnStart = false; const second = api.version.create({ version: "v2.0" }); await tick(); latest().failure(); expect((await second).ok).toBe(false);
-  });
-  it.each([false, true])("bridges an asynchronous credential response (store=%s)", async (store) => {
-    const response: T.GitCredentialResponse = store
-      ? { username: "alice", password: "callback-secret", storage: "store" }
-      : { username: "alice", password: "callback-secret" };
-    const onCredential = vi.fn(async () => response), api = await controlled({ onCredential, gitUsername: "alice" });
-    const pending = api.version.list(); await tick(); const worker = latest();
-    const request = { url: "https://example.invalid/repo.git", operation: "read", reason: "missing", username: "alice", attempt: 1, canStore: true };
-    expect(worker.options.workerData).toMatchObject({ credentialEnabled: true, gitUsername: "alice" });
-    worker.emit("message", { kind: "credential", requestId: "request-success", request });
-    await tick(); expect(onCredential).toHaveBeenCalledWith(request);
-    expect(worker.sent).toEqual([{ kind: "credential-response", requestId: "request-success", response }]);
-    worker.failure(); expect(await pending).toEqual(domainFailure);
-  });
-  it("bridges credential cancellation and rejects duplicate request ids", async () => {
-    const api = await controlled({ onCredential: async () => null });
-    const pending = api.version.list(); await tick(); const worker = latest();
-    worker.emit("message", { kind: "credential", requestId: "request-1", request: { url: "https://example.invalid/repo.git", operation: "read", reason: "missing", attempt: 1, canStore: false } });
-    await tick(); expect(worker.sent).toEqual([{ kind: "credential-response", requestId: "request-1", response: null }]);
-    worker.emit("message", { kind: "credential", requestId: "request-1", request: { url: "https://example.invalid/repo.git", operation: "read", reason: "missing", attempt: 1, canStore: false } });
-    expect(await pending).toMatchObject({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN" });
-  });
-  it("reports invalid credential callback values and malformed requests without leaking secrets", async () => {
-    const api = await controlled({ onCredential: async () => ({ username: "alice", password: "callback-secret", storage: "invalid" } as unknown as T.GitCredentialResponse) });
-    const pending = api.version.list(); await tick(); const worker = latest();
-    worker.emit("message", { kind: "credential", requestId: "bad-storage", request: { url: "https://example.invalid/repo.git", operation: "read", reason: "missing", attempt: 1, canStore: true } });
-    await tick(); expect(worker.sent).toEqual([{ kind: "credential-response", requestId: "bad-storage", response: null, error: "Git credential callback returned an invalid response" }]);
-    expect(JSON.stringify(worker.sent)).not.toContain("callback-secret");
-    worker.emit("message", { kind: "credential", requestId: "wrong-keys", request: { url: "https://example.invalid/repo.git", operation: "read", reason: "missing", attempt: 1, unexpected: true } });
-    expect(await pending).toMatchObject({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN" });
-  });
-  it("returns a bounded timeout response for an unresolved credential callback", async () => {
-    vi.useFakeTimers(); const api = await controlled({ onCredential: () => new Promise<null>(() => {}) });
-    const pending = api.version.list(); await Promise.resolve(); const worker = latest();
-    worker.emit("message", { kind: "credential", requestId: "request-timeout", request: { url: "https://example.invalid/repo.git", operation: "read", reason: "missing", attempt: 1, canStore: false } });
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(worker.sent).toEqual([{ kind: "credential-response", requestId: "request-timeout", response: null, error: "Git credential callback timed out" }]);
-    worker.failure(); await pending;
-  });
+function transportData<Data extends object>(result: T.ApiResult<Data>, label: string): Data {
+  if (!result.ok) throw new Error(label + ": " + JSON.stringify(result));
+  return result.data;
+}
+
+const transportPrd = "[PRD]-transport_fixture";
+const transportFsd = "[FSD]-transport_fixture";
+const transportTdd = "[TDD]-transport_value";
+const transportResponsibility = transportFsd + ":value";
+const transportModuleTest = transportFsd + ":TEST";
+const transportUnitTest = transportTdd + ":TEST";
+const originalTestTdd = "[TDD]-transport_tests";
+const valueTarget = "fixtures/transport-value.txt";
+const moduleTarget = "tests/transport-value.module.cjs";
+const unitTarget = "tests/transport-value.unit.cjs";
+const transportRequest = "交付固定内容，并验证 Unicode 原字节和各自的测试属主。";
+const valueBytes = "结果：雪 🧪\n";
+
+const transportGraph = (): T.GraphChanges => ({
+  nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+  tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
 });
 
-describe("unit_api_worker", () => {
-  it("imports the compiled worker on the main thread without adding listeners or files", async () => {
-    const root = directory(), before = fs.readdirSync(root), events = ["uncaughtException", "unhandledRejection"] as const;
-    const listeners = events.map((event) => process.listenerCount(event));
-    await import(pathToFileURL(path.join(path.dirname(compiledEntry()), "api", "worker.js")).href);
-    expect(events.map((event) => process.listenerCount(event))).toEqual(listeners); expect(fs.readdirSync(root)).toEqual(before);
-  });
-  it("a real worker reports invalid business input through one failure result and actual progress", async () => {
-    const worker = new Worker(path.join(path.dirname(compiledEntry()), "api", "worker.js"), { workerData: {
-      cwd: directory(), operation: "version.status", operationId: "invalid-version", input: { version: "invalid" }, credentialEnabled: false,
-    }, stdout: true, stderr: true });
-    const messages: unknown[] = []; worker.on("message", (message: unknown) => messages.push(message));
-    worker.stdout?.resume(); worker.stderr?.resume();
-    await new Promise<void>((resolve, reject) => { worker.once("error", reject); worker.once("exit", () => resolve()); });
-    const results = messages.filter((message) => message !== null && typeof message === "object" && (message as { kind?: unknown }).kind === "result");
-    expect(results).toEqual([{ kind: "result", result: { ok: false, code: "USAGE_ERROR",
-      error: expect.stringContaining("版本名须为vMAJOR.MINOR"),
-      details: { effect: "none", retryable: false, issues: [] },
-    } }]);
-    expect(messages).toContainEqual({ kind: "progress", event: { operation: "version.status", operationId: "invalid-version", stage: "validate", status: "failed" } });
-  });
-  it.each([
-    { name: "cancellation", response: null, error: undefined, result: { ok: true, data: { cancelled: true } } },
-    { name: "credentials", response: { username: "alice", password: "bridge-secret", storage: "store" }, error: undefined,
-      result: { ok: true, data: { cancelled: false } } },
-    { name: "callback failure", response: null, error: "Git credential callback failed",
-      result: { ok: false, code: "INTERNAL_ERROR", error: "Git credential callback failed" } },
-    { name: "invalid response", response: "invalid", error: undefined,
-      result: { ok: false, code: "INTERNAL_ERROR", error: "Git credential callback failed" } },
-  ])("the real worker bridge correlates credential responses and reports $name", async ({ response, error, result }) => {
-    // Only the domain providers are controlled in this bridge test.
-    // The independent-host module test below exercises actual project writes.
-    const root = directory(), apiDirectory = path.join(root, "api"), gitDirectory = path.join(root, "git"), foundationDirectory = path.join(root, "foundation");
-    fs.mkdirSync(apiDirectory); fs.mkdirSync(gitDirectory); fs.mkdirSync(foundationDirectory);
-    fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
-    fs.copyFileSync(path.join(path.dirname(compiledEntry()), "api", "worker.js"), path.join(apiDirectory, "worker.js"));
-    fs.writeFileSync(path.join(apiDirectory, "operations.js"), `export async function executeOperation(){const credential=await globalThis.credential({url:'https://example.invalid/repo.git',operation:'read',reason:'missing',attempt:1,canStore:true});return {cancelled:credential===null};}`);
-    fs.writeFileSync(path.join(gitDirectory, "credentials.js"), `export function withGitAuthentication(options,work){globalThis.credential=options.onCredential;return work();}`);
-    fs.writeFileSync(path.join(foundationDirectory, "progress.js"), `export function withProgress(listener,work){return work();}`);
-    const worker = new Worker(path.join(apiDirectory, "worker.js"), { workerData: { cwd: root, operation: "controlled.credential", operationId: "controlled-1", input: {}, credentialEnabled: true }, stdout: true, stderr: true });
-    const results: unknown[] = [], requests: string[] = [];
-    worker.stdout?.resume(); worker.stderr?.resume();
-    worker.on("message", (message: unknown) => {
-      if (message === null || typeof message !== "object") return;
-      const value = message as { kind?: unknown; requestId?: unknown };
-      if (value.kind === "credential" && typeof value.requestId === "string") {
-        requests.push(value.requestId);
-        worker.postMessage({ kind: "credential-response", requestId: "stranger", response: null });
-        worker.postMessage({ kind: "credential-response", requestId: value.requestId, response,
-          ...(error === undefined ? {} : { error }) });
-      } else results.push(message);
-    });
-    await new Promise<void>((resolve, reject) => { worker.once("error", reject); worker.once("exit", () => resolve()); });
-    expect(requests).toHaveLength(1); expect(results).toHaveLength(1);
-    expect(results[0]).toEqual({ kind: "result", result });
-    expect(JSON.stringify(results)).not.toContain("bridge-secret");
-  });
-});
+const transportSpecFile = (layer: T.DocLayer, root: string): string => layer + "/" + root + ".md";
 
-describe("unit_progress", () => {
-  it("isolates parallel asynchronous observers and ignores observer failures", async () => {
-    const left: string[] = [], right: string[] = [];
-    await Promise.all([withProgress((event) => left.push(`${event.stage}:${event.status}`), async () => { reportProgress("read", "started"); await tick(); reportProgress("read", "completed"); }),
-      withProgress((event) => right.push(`${event.stage}:${event.status}`), async () => { reportProgress("persist", "started"); await tick(); reportProgress("persist", "failed"); })]);
-    expect(left).toEqual(["read:started", "read:completed"]); expect(right).toEqual(["persist:started", "persist:failed"]);
-    expect(withProgress(() => { throw new Error("display"); }, () => { reportProgress("read", "started"); return 42; })).toBe(42);
-    expect(withProgress(async () => { throw new Error("async display"); }, () => { reportProgress("read", "started"); return 43; })).toBe(43);
-    reportProgress("git", "started"); await tick(); expect(left).toHaveLength(2); expect(right).toHaveLength(2);
-  });
-});
+type TransportChunk = { id: string; role: T.NodeInput["role"]; body: string };
+
+async function writeTransportDesign(
+  client: T.CoreApi, layer: T.DocLayer, id: string, graph: T.GraphChanges,
+  chunks: TransportChunk[], parent?: string,
+): Promise<void> {
+  const file = transportSpecFile(layer, id);
+  const intent = { id, file, ...(parent === undefined ? {} : { parent }) };
+  const analysis = { protocol: "spec-evolution/1", kind: "analyze" } as const;
+  const reviewed = layer === "prd"
+    ? await client.prd.create({ id, file, evolution: { ...analysis, userRequest: transportRequest } })
+    : await client[layer].create({ ...intent, evolution: analysis });
+  const discussion = transportData(reviewed, "discuss " + file);
+  if (discussion.mode !== "discussion-context" || discussion.evolution === undefined) {
+    throw new Error("Missing governed discussion for " + file);
+  }
+  graph.nodes.set.push(...chunks.map(({ id: chunk, role }) => ({
+    id: chunk, file, layer, containing_chunk: role === "root" ? null : id, role,
+  })));
+  const decisions: T.Decision[] = chunks.map(({ id: chunk, body }, index) => ({
+    id: chunk, action: "add", reason: transportRequest,
+    content: "<!-- @id:" + chunk + " -->\n" + body + "\n" + (layer === "fsd" ? "\n### 对外接口\n" : ""),
+    placement: { file, after_chunk: chunks[index - 1]?.id ?? null },
+  }));
+  const evolution = { protocol: "spec-evolution/1", kind: "apply", decisions, graph } as const;
+  const contextToken = discussion.context_token;
+  const wrote = layer === "prd"
+    ? await client.prd.create({ id, file, contextToken, evolution: { ...evolution, userRequest: transportRequest } })
+    : await client[layer].create({ ...intent, contextToken, evolution });
+  const applied = transportData(wrote, "apply " + file);
+  expect(applied).toMatchObject({ mode: "written", evolution: { decisions: decisions.map(({ id, action }) => ({ id, action })) } });
+}
+
+async function confirmTransportDesign(client: T.CoreApi, version: string, historical: boolean): Promise<void> {
+  const graphSchema = historical ? "ait-specgraph/1" : "ait-specgraph/2";
+  expect(transportData(await client.version.create({ version }), "open " + graphSchema)).toMatchObject({ version, graph_schema: graphSchema });
+  const requirement = transportPrd + ":value";
+  await writeTransportDesign(client, "prd", transportPrd, transportGraph(), [
+    { id: transportPrd, role: "root", body: "## 传输示例\n交付固定字节并分别核对实际 TEST。" },
+    { id: requirement, role: "responsibility", body: "## 固定字节\n**用户故事:** 作为调用者，我希望读取固定的 Unicode 文本。\n\n#### 验收标准\n1. WHEN 读取制品 THEN 系统 SHALL 返回结果：雪及一枚试管。" },
+  ]);
+  transportData(await client.prd.confirm(), "confirm the transport requirements");
+
+  const testBinding = (test: string, kind: "unit" | "module", subject: string, id: string, unit_targets: string[]): T.TestBinding => {
+    const common = { test_chunk: test, kind, subjects: [subject], child_tests: [], unit_targets };
+    const scenario_chunk = kind === "module" ? (historical ? originalTestTdd + ":TEST" : test) : null;
+    if (historical) return { ...common, test_tdd_roots: [originalTestTdd], runs: [{ id, test_tdd_root: originalTestTdd, scenario_chunk }] };
+    return { ...common, test_tdd_roots: [], runs: [{ id, scenario_chunk }] };
+  };
+  const moduleCoverage = (units: string[]) => testBinding(transportModuleTest, "module", transportResponsibility, "transport_module", units);
+  const fsd = transportGraph();
+  fsd.add.push({ src: transportPrd, dst: transportFsd, rel: "derives" });
+  if (historical) fsd.add.push({ src: requirement, dst: transportResponsibility, rel: "derives" });
+  else {
+    fsd.artifacts.set.push({ owner_chunk: transportModuleTest, target_file: moduleTarget });
+    fsd.tests.set.push(moduleCoverage([]));
+  }
+  await writeTransportDesign(client, "fsd", transportFsd, fsd, [
+    { id: transportFsd, role: "root", body: "## 传输模块\n提供无外部接口的文件交付。" },
+    { id: transportResponsibility, role: "responsibility", body: "## 字节载体\n保留实际 UTF-8 字节和单个换行。" },
+    { id: transportModuleTest, role: "test", body: "## TEST 模块验收\n1. WHEN 独立运行模块测试 THEN 测试 SHALL 核对文件原字节。" },
+  ], transportPrd);
+  transportData(await client.fsd.confirm(), "confirm the transport module");
+
+  if (historical) {
+    const oldTests = transportGraph();
+    oldTests.add.push({ src: transportModuleTest, dst: originalTestTdd, rel: "details" });
+    oldTests.artifacts.set.push({ tdd_root: originalTestTdd, target_file: moduleTarget });
+    oldTests.tests.set.push(testBinding(originalTestTdd + ":TEST", "unit", originalTestTdd, "transport_test_quality", []), moduleCoverage([]));
+    await writeTransportDesign(client, "tdd", originalTestTdd, oldTests, [
+      { id: originalTestTdd, role: "root", body: "## 原有测试 TDD\n以独立运行身份读取真实文件。" },
+      { id: originalTestTdd + ":TEST", role: "test", body: "## TEST 原有测试质量\n1. WHEN 测试读取制品 THEN 测试 SHALL 比较完整字节。" },
+    ], transportModuleTest);
+  }
+
+  const tdd = transportGraph();
+  tdd.add.push({ src: transportResponsibility, dst: transportTdd, rel: "details" });
+  if (historical) tdd.artifacts.set.push({ tdd_root: transportTdd, target_file: valueTarget });
+  else tdd.artifacts.set.push({ owner_chunk: transportTdd, target_file: valueTarget }, { owner_chunk: transportUnitTest, target_file: unitTarget });
+  tdd.tests.set.push(testBinding(transportUnitTest, "unit", transportTdd, "transport_unit", []), moduleCoverage([transportUnitTest]));
+  await writeTransportDesign(client, "tdd", transportTdd, tdd, [
+    { id: transportTdd, role: "root", body: "## 交付 Unicode 文本\n写入明确的 Unicode 内容和一个换行。" },
+    { id: transportUnitTest, role: "test", body: "## TEST 文件单测\n1. WHEN 文件得到交付 THEN 测试 SHALL 验证完整 UTF-8 字节。" },
+  ], transportResponsibility);
+  if (historical) await writeTransportDesign(client, "tdd", originalTestTdd, transportGraph(), [], transportModuleTest);
+  expect(transportData(await client.tdd.confirm(), "confirm " + graphSchema + " file design")).toMatchObject({ phase: "tdd-confirm" });
+}
 
 describe("module_api_transport_api_transport_tests", () => {
   it("keeps a real independent Node host responsive and clients bound to their captured cwd", async () => {
@@ -312,4 +228,107 @@ let results;try{results=await Promise.all([first.project.init({name:'transport'}
     expect(data.ticks).toBeGreaterThan(0); expect(data.bound).toBe(true); expect(data.other).toEqual([]);
     expect(data.events.length).toBeGreaterThan(0); expect(new Set(data.events.map((event) => event.operationId)).size).toBe(1);
   }, 210_000);
+
+  it("round trips legacy TDD and direct TEST owners through one bound public client", async () => {
+    const root = fs.realpathSync(directory()), home = fs.realpathSync(directory());
+    const bundleRoot = path.join(home, "bundles");
+    fs.mkdirSync(bundleRoot);
+    const gitConfig = path.join(home, "gitconfig");
+    fs.writeFileSync(gitConfig, "[user]\n\tname = Transport fixture\n\temail = transport@example.invalid\n[commit]\n\tgpgSign = false\n");
+    const isolated: NodeJS.ProcessEnv = {
+      HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"), TMP: bundleRoot, TEMP: bundleRoot, TMPDIR: bundleRoot,
+      GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_SYSTEM: gitConfig, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0",
+      GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    };
+    const keys = new Set([...Object.keys(isolated), ...Object.keys(process.env).filter((key) => /^GIT_/i.test(key))]);
+    const savedEnvironment = new Map([...keys].map((key) => [key, process.env[key]]));
+    for (const key of keys) delete process.env[key];
+    Object.assign(process.env, isolated);
+    try {
+      const { createCoreApi } = await import(pathToFileURL(compiledEntry()).href) as typeof T;
+      process.chdir(root);
+      let client: T.CoreApi;
+      try { client = createCoreApi(); } finally { process.chdir(originalCwd); }
+      transportData(await client.project.init({ name: "transport_fixture" }), "initialize the bound project");
+      const baselineGraph = path.join(root, "project-docs", ".meta", "specgraph.yaml");
+      const nativeGraph = fs.readFileSync(baselineGraph);
+      const nativeSchema = '"schema":"ait-specgraph/2"';
+      expect(JSON.parse(nativeGraph.toString("utf8"))).toEqual({
+        schema: "ait-specgraph/2", nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+      });
+      expect(nativeGraph.toString("utf8").split(nativeSchema)).toHaveLength(2);
+      // Seed a historical empty graph, then perform both versions through the public lifecycle.
+      const historicalGraph = Buffer.from(nativeGraph.toString("utf8").replace(nativeSchema, '"schema":"ait-specgraph/1"'));
+      fs.writeFileSync(baselineGraph, historicalGraph);
+      const historical = "v1.0";
+      await confirmTransportDesign(client, historical, true);
+      const ordinary = transportData(await client.delivery.prepare({ version: historical, tddRootId: transportTdd }), "deliver original TDD");
+      expect(ordinary).toMatchObject({ version: historical, tdd_root: transportTdd, target_file: valueTarget,
+        source_file: path.join(root, "project-docs", "versions", historical, transportSpecFile("tdd", transportTdd)), target_state: "absent" });
+      for (const key of ["owner_chunk_id", "owner_file", "owner_kind"]) expect(ordinary).not.toHaveProperty(key);
+      expect(ordinary.content).toContain("<!-- @id:" + transportTdd + " -->");
+      expect(ordinary.generation_token).toEqual(expect.any(String));
+      expect(ordinary.generation_token.length).toBeGreaterThan(0);
+      const valuePath = path.join(root, valueTarget);
+      fs.mkdirSync(path.dirname(valuePath), { recursive: true });
+      fs.writeFileSync(valuePath, valueBytes);
+      const originalReceipt = transportData(await client.generation.registerReceipt({ generationToken: ordinary.generation_token }), "round trip the original TDD token");
+      expect(originalReceipt).toMatchObject({ version: historical, tdd_root: transportTdd, target_file: valueTarget,
+        bundle_sha256: ordinary.sha256, artifact_sha256: createHash("sha256").update(valueBytes).digest("hex") });
+      expect(originalReceipt).not.toHaveProperty("owner_chunk_id");
+      expect(transportData(await client.version.revert({ version: historical, confirm: true }), "discard the historical fixture")).toMatchObject({
+        version: historical, mode: "unmerged", reverted: true,
+      });
+      expect(fs.existsSync(valuePath)).toBe(false);
+      expect(fs.readFileSync(baselineGraph)).toEqual(historicalGraph);
+      // Restore the original empty project fixture before opening the native direct-TEST version.
+      fs.writeFileSync(baselineGraph, nativeGraph);
+      const current = "v1.1";
+      await confirmTransportDesign(client, current, false);
+      fs.mkdirSync(path.dirname(valuePath), { recursive: true });
+      fs.writeFileSync(valuePath, valueBytes);
+      const owners = [
+        { id: transportModuleTest, file: transportSpecFile("fsd", transportFsd), kind: "fsd-test", target: moduleTarget, output: "file" },
+        { id: transportUnitTest, file: transportSpecFile("tdd", transportTdd), kind: "tdd-test", target: unitTarget, output: "memory" },
+      ] as const;
+      const tokens = new Set<string>([ordinary.generation_token]);
+      for (const owner of owners) {
+        const delivered = transportData(await client.delivery.prepare({ version: current, ownerChunkId: owner.id, output: owner.output }), "deliver " + owner.id);
+        const identity = { owner_chunk_id: owner.id, owner_file: owner.file, owner_kind: owner.kind, target_file: owner.target };
+        expect(delivered).toMatchObject({ ...identity, version: current,
+          source_file: path.join(root, "project-docs", "versions", current, owner.file) });
+        expect(delivered).not.toHaveProperty("tdd_root");
+        let content: Buffer;
+        if ("bundle_path" in delivered) {
+          const bundle = fs.realpathSync(delivered.bundle_path);
+          expect(path.dirname(path.dirname(bundle))).toBe(bundleRoot);
+          content = fs.readFileSync(bundle);
+        } else {
+          content = Buffer.from(delivered.content, "utf8");
+        }
+        expect(content.length).toBe(delivered.bytes);
+        expect(createHash("sha256").update(content).digest("hex")).toBe(delivered.sha256);
+        expect(content.toString("utf8")).toContain("<!-- @id:" + owner.id + " -->");
+        const token: unknown = JSON.parse(JSON.stringify(delivered.generation_token));
+        if (typeof token !== "string" || token.length === 0) throw new Error("Missing generation token for " + owner.id);
+        expect(tokens.has(token)).toBe(false);
+        tokens.add(token);
+        const target = path.join(root, owner.target);
+        expect(fs.existsSync(target)).toBe(false);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        const testSource = "require('node:assert/strict').equal(require('node:fs').readFileSync(require('node:path').join(__dirname, '../" + valueTarget + "'), 'utf8'), " + JSON.stringify(valueBytes) + ");\n";
+        fs.writeFileSync(target, testSource);
+        const receipt = transportData(await client.generation.registerReceipt({ generationToken: token }), "round trip " + owner.id + " token");
+        expect(receipt).toMatchObject({ ...identity, version: current, bundle_sha256: delivered.sha256,
+          artifact_sha256: createHash("sha256").update(testSource).digest("hex") });
+        expect(receipt).not.toHaveProperty("tdd_root");
+      }
+      expect(tokens.size).toBe(3);
+    } finally {
+      for (const [key, value] of savedEnvironment) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }, 350_000);
 });

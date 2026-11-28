@@ -1,4 +1,4 @@
-// [TDD]-clone_tests — real docs-first clone, repository metadata, explicit
+// [TDD]-clone_manager:TEST — real docs-first clone, repository metadata, explicit
 // retries, non-interactive authentication and preserved user content.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,15 +12,12 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 
 import { createCoreApi } from "../src/index.js";
 import type { ApiResult, CoreApi } from "../src/index.js";
-import type { GraphChanges, NodeInput, Decision, TestBinding } from "../src/api/types.js";
-import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 import { cloneProject } from "../src/init/clone-manager.js";
 import { initProject as initializeLegacyFixture } from "../src/init/init-manager.js";
-import { validateRepositoryUrl, writeRepositories as writeLegacyRepositories } from "../src/init/repository-config.js";
+import { writeRepositories as writeLegacyRepositories } from "../src/init/repository-config.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import { withGitAuthentication } from "../src/git/credentials.js";
-import type { GitCredentialRequest } from "../src/git/types.js";
 
 const gitObservation = vi.hoisted(() => ({
   calls: [] as Array<{ cwd: string; args: string[]; remote?: { url: string; operation: "read" | "write" } }>,
@@ -195,7 +192,7 @@ interface Fixture {
 
 async function makeFixture(options: {
   hostBranch?: string; docsBranch?: string; hostTree?: Record<string, string>; rootLabel?: string;
-  omitBranches?: boolean; profile?: "legacy-v019"; historicalGraph?: boolean;
+  omitBranches?: boolean; profile?: "legacy-v019";
 } = {}): Promise<Fixture> {
   const root = directory(options.rootLabel ?? "remotes"), hostBranch = options.hostBranch ?? "trunk-host", docsBranch = options.docsBranch ?? "specs-live";
   const hostWork = path.join(root, "host work"), docsWork = path.join(root, "docs work");
@@ -211,13 +208,6 @@ async function makeFixture(options: {
   if (options.profile === "legacy-v019") initializeLegacyFixture(docsWork, { name: "clone-fixture" });
   else {
     unwrap(await api(docsWork).project.init({ name: "clone-fixture" }));
-    if (options.historicalGraph) {
-      // Start the historical release from the canonical /1 empty graph.
-      const graph = cloneOwnerData(encodeIndexedGraph({
-        nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
-      }), "encode the historical clone graph");
-      fs.writeFileSync(path.join(cloneContext(docsWork).metaRoot, "specgraph.yaml"), graph);
-    }
   }
   const repositories = path.join(docsWork, "project-docs", ".meta", "repositories.yaml");
   const repositoryInput = { hostUrl: hostRemote, docsUrl: docsRemote, ...(options.omitBranches ? {} : { hostBranch, docsBranch }) };
@@ -240,20 +230,6 @@ describe("quality_clone_tests", () => {
     rejection(await api(cwd).project.clone({ docsUrl, force: true } as Parameters<CoreApi["project"]["clone"]>[0]), "USAGE_ERROR", "none");
     expect(await failedClone(cwd, { docsUrl, force: true } as Parameters<typeof cloneProject>[1])).toMatchObject({ code: "USAGE_ERROR" });
     expect(gitObservation.calls).toEqual([]); expect(treeHash(cwd)).toBe(before);
-  });
-});
-
-describe("unit_repository_config", () => {
-  it("preserves supported URL spellings and rejects malformed or secret-bearing values", () => {
-    const local = path.join(TEMP, "space 中文", "repo.git");
-    for (const url of ["https://github.com/AIT-Squad/ait-core.git", "https://[::1]/repo.git", "ssh://git@example.invalid/team/repo.git",
-      "git@example.invalid:team/repo.git", pathToFileURL(local).href, local]) expect(validateRepositoryUrl(url)).toBe(url);
-    for (const url of ["ext::unknown-command", "../relative.git", "https:example.invalid/repo.git", "https:/example.invalid/repo.git",
-      "https:\\example.invalid\\repo.git", "https://example.invalid/repo name.git", "[repo](https://example.invalid/repo.git)",
-      "<https://example.invalid/repo.git>", "https://user:FIXTURE_SECRET@example.invalid/docs.git", "https://example.invalid/docs.git?token=secret"]) {
-      expect(() => validateRepositoryUrl(url)).toThrowError(expect.objectContaining({ code: "REPOSITORIES_INVALID" }));
-    }
-    expect(gitObservation.calls).toEqual([]);
   });
 });
 
@@ -590,242 +566,3 @@ describe("docs-first clone", { timeout: 120_000 }, () => {
     expect(repeated.status, repeated.stderr).toBe(0); expect(JSON.parse(repeated.stdout).data.resumed).toBe(true); expect(treeHash(cwd)).toBe(before);
   });
 });
-
-const POPULATED_CLONE_VERSION = "v1.0";
-const POPULATED_CLONE_RUNS = ["module_clone_populated", "quality_clone_populated", "unit_clone_populated"];
-
-const CLONE_HTTP_BACKEND_SCRIPT = String.raw`
-const fs=await import('node:fs'),http=await import('node:http'),{spawnSync}=await import('node:child_process'),path=await import('node:path');
-const cfg=JSON.parse(process.argv[1]);
-const server=http.createServer((req,res)=>{
- const parts=[];req.on('data',chunk=>parts.push(Buffer.from(chunk)));req.on('end',()=>{
- const url=new URL(req.url,'http://fixture.invalid'),body=Buffer.concat(parts),authorization=req.headers.authorization??'';
- const authenticated=authorization==='Basic '+Buffer.from(cfg.user+':'+cfg.password).toString('base64');
- const record={method:req.method,path:url.pathname,authenticated};fs.appendFileSync(cfg.requests,JSON.stringify(record)+'\n');
- if(!authenticated||req.method==='POST'&&!fs.existsSync(cfg.allow)){
-   res.writeHead(401,{'WWW-Authenticate':'Basic realm="actual-clone-fixture"','Content-Type':'text/plain'});res.end('authentication required');return;
- }
- const result=spawnSync('git',['http-backend'],{encoding:null,windowsHide:true,input:body,env:{...process.env,GIT_PROJECT_ROOT:cfg.root,GIT_HTTP_EXPORT_ALL:'1',PATH_INFO:decodeURIComponent(url.pathname),QUERY_STRING:url.search.slice(1),REQUEST_METHOD:req.method,CONTENT_TYPE:req.headers['content-type']??'',CONTENT_LENGTH:String(body.length),REMOTE_USER:cfg.user}});
- if(result.error||result.status!==0){res.writeHead(500);res.end('fixture backend failure');return;}
- const output=Buffer.from(result.stdout),boundary=output.indexOf('\r\n\r\n'),fallback=output.indexOf('\n\n'),index=boundary>=0?boundary:fallback,separator=boundary>=0?4:2;
- if(index<0){res.writeHead(500);res.end('fixture missing headers');return;}
- const headers={},lines=output.subarray(0,index).toString('utf8').split(/\r?\n/);let status=200;
- for(const line of lines){const colon=line.indexOf(':');if(colon<0)continue;const key=line.slice(0,colon),value=line.slice(colon+1).trim();if(key.toLowerCase()==='status')status=Number(value.split(' ')[0]);else headers[key]=value;}
- res.writeHead(status,headers);res.end(output.subarray(index+separator));
- });
-});server.listen(0,'127.0.0.1',()=>fs.writeFileSync(cfg.ready,JSON.stringify({port:server.address().port})));
-const timer=setInterval(()=>{if(!fs.existsSync(cfg.ready)||fs.existsSync(cfg.stop)){clearInterval(timer);server.close(()=>process.exit(0));}},25);
-`;
-
-/** Publish the /1 fixture through the public lifecycle with real receipts and TEST results. */
-async function makePopulatedCloneFixture(): Promise<Fixture> {
-  const fixture = await makeFixture({ historicalGraph: true });
-  const work = path.join(fixture.root, "docs work"), docs = path.join(work, "project-docs"), core = api(work);
-  git(work, "init", "-b", fixture.hostBranch); fs.writeFileSync(path.join(work, ".gitignore"), "/project-docs/\n");
-  fs.writeFileSync(path.join(work, "README.md"), "real populated clone host\n"); git(work, "add", ".gitignore", "README.md"); git(work, "commit", "-m", "real populated host start");
-  const version = POPULATED_CLONE_VERSION, request = "生成可复用文件和真实单元/模块验收，使完整规格可由克隆接手。";
-  const prd = "[PRD]-clone_populated", fsd = "[FSD]-clone_populated", tdd = "[TDD]-clone_populated", tests = "[TDD]-clone_populated_tests";
-  const target = "src/clone-populated.mjs", testTarget = "tests/clone-populated.test.mjs", fence = "```";
-  const file = (id: string) => `${id.startsWith("[PRD]") ? "prd" : id.startsWith("[FSD]") ? "fsd" : "tdd"}/${id}.md`;
-  const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
-  const chunk = (id: string, title: string, text: string, exported?: string) => `<!-- @id:${id} -->\n## ${title}\n${text}\n${exported === undefined ? "" : `### 对外接口\n${exported}\n`}`;
-  const node = (id: string, layer: NodeInput["layer"], parent: string | null, role: NodeInput["role"]): NodeInput => ({ id, file: file(id.split(":")[0]!), layer, containing_chunk: parent, role });
-  const coverage = (id: string, run: string): TestBinding => ({ test_chunk: `${id}:TEST`, kind: "unit", subjects: [id], test_tdd_roots: [tests], child_tests: [], unit_targets: [], runs: [{ id: run, test_tdd_root: tests, scenario_chunk: null }] });
-  const moduleCoverage = (units: string[]): TestBinding => ({ test_chunk: `${fsd}:TEST`, kind: "module", subjects: [`${fsd}:engine`], test_tdd_roots: [tests], child_tests: [], unit_targets: units,
-    runs: [{ id: "module_clone_populated", test_tdd_root: tests, scenario_chunk: `${tests}:TEST` }] });
-  async function apply(layer: "prd" | "fsd" | "tdd", id: string, parent: string | undefined, contents: Array<{ id: string; content: string }>, changes: GraphChanges) {
-    const intent = { id, ...(parent === undefined ? {} : { parent }) };
-    const context = unwrap(await (layer === "prd" ? core.prd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }) :
-      core[layer].create({ ...intent, evolution: { protocol: "spec-evolution/1", kind: "analyze" } })));
-    if (context.mode !== "discussion-context" || context.evolution === undefined) throw new Error("Real populated source did not yield full evolution context");
-    const decisions: Decision[] = [];
-    let after: string | null = null;
-    for (const item of contents) { decisions.push({ id: item.id, action: "add", reason: "新增实际需求/模块/制品", content: item.content, placement: { file: file(id), after_chunk: after } }); after = item.id; }
-    const evolution = { protocol: "spec-evolution/1" as const, kind: "apply" as const, decisions, graph: changes };
-    const result = unwrap(await (layer === "prd" ? core.prd.create({ id, contextToken: context.context_token, evolution: { ...evolution, userRequest: request } }) :
-      core[layer].create({ ...intent, contextToken: context.context_token, evolution })));
-    expect(result.mode).toBe("written");
-  }
-  unwrap(await core.version.create({ version }));
-  let changes = graph(); changes.nodes.set = [node(prd, "prd", null, "root"), node(`${prd}:generate`, "prd", prd, "responsibility")];
-  await apply("prd", prd, undefined, [{ id: prd, content: chunk(prd, "克隆产品规划", "保持一份需求、模块和逐文件交付。") },
-    { id: `${prd}:generate`, content: chunk(`${prd}:generate`, "完整实际交付", "**用户故事:** 作为开发者，我希望克隆完整可验证规格，以便继续同一工程。\n#### 验收标准\n1. WHEN 交付有效 THEN 系统 SHALL 保留规格、制品和真实验收。") }], changes); unwrap(await core.prd.confirm());
-  changes = graph(); changes.nodes.set = [node(fsd, "fsd", null, "root"), node(`${fsd}:engine`, "fsd", fsd, "responsibility"), node(`${fsd}:TEST`, "fsd", fsd, "test")];
-  changes.add = [{ src: prd, dst: fsd, rel: "derives" }, { src: `${prd}:generate`, dst: `${fsd}:engine`, rel: "derives" }];
-  await apply("fsd", fsd, prd, [{ id: fsd, content: chunk(fsd, "可克隆模块", "完整模块与独立验收。", "") },
-    { id: `${fsd}:engine`, content: chunk(`${fsd}:engine`, "字符串接口", "name必填字符串，无默认；成功返回精确问候。非字符串抛USAGE_ERROR，closed边界抛PHASE_NOT_OPEN。", "export function greet(name: string): string;") },
-    { id: `${fsd}:TEST`, content: chunk(`${fsd}:TEST`, "模块独立TEST", "独立组合场景按顺序断言有效输入、普通类型错误、阶段边界和再次提交有效输入的结果。", "") }], changes);
-  const review = unwrap(await core.fsd.confirm({ reviewContext: true }));
-  const examples = new Map<string, { input: string | number; result: unknown }>([
-    ["success", { input: "Ada", result: "Hello, Ada!" }],
-    ["invalid_input", { input: 42, result: { code: "USAGE_ERROR" } }],
-    ["state_boundary", { input: "closed", result: { code: "PHASE_NOT_OPEN" } }],
-    ["compatibility", { input: "中文", result: "Hello, 中文!" }],
-  ]);
-  unwrap(await core.fsd.confirm({ review: { protocol: "interface-review/1", mutationId: "clone-populated-review", requestFingerprint: review.request_fingerprint,
-    reviewer: { kind: "model", identity: "clone-populated-consumer" }, items: review.targets.map((target) => {
-      const source = review.sources.find((item) => item.chunk_id === target.target_chunk); if (source === undefined) throw new Error("Missing complete actual interface source");
-      const line = source.content.split("\n").findIndex((text) => text.includes("export function")) + 1; expect(line).toBeGreaterThan(0);
-      const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
-      return { targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint, checks: target.criteria.map((criterion) => ({ criterion, verdict: "supported" as const,
-        rationale: "规格声明了字符串输入、精确结果、输入错误以及阶段边界。", anchors: [anchor] })),
-        scenarios: target.required_scenario_kinds.map((kind, index) => {
-          const example = examples.get(kind);
-          if (example === undefined) throw new Error("The populated clone fixture has no declared example for " + kind);
-          return { id: `${kind}_${index}`, kind, api: "greet", inputJson: JSON.stringify(example.input),
-            expectedResultJson: JSON.stringify(example.result), continuation: "下一次调用按自己的输入产生结果。", basis: [anchor] };
-        }) };
-    }) } }));
-  changes = graph(); changes.nodes.set = [node(tests, "tdd", null, "root"), node(`${tests}:TEST`, "tdd", tests, "test")]; changes.add = [{ src: `${fsd}:TEST`, dst: tests, rel: "details" }];
-  changes.artifacts.set = [{ tdd_root: tests, target_file: testTarget }]; changes.tests.set = [moduleCoverage([]), coverage(tests, "quality_clone_populated")];
-  await apply("tdd", tests, `${fsd}:TEST`, [{ id: tests, content: chunk(tests, "实际测试文件", `${fence}yaml\ntarget_file: ${testTarget}\n${fence}\n使用Node test导入真实greet并逐项断言。`) },
-    { id: `${tests}:TEST`, content: chunk(`${tests}:TEST`, "测试制品质量", "1. 每个受管运行用Node test执行自身场景，禁only/skip/todo。\n2. 独立质量场景验证缺失值与Unicode值。\n3. 独立模块场景验证有效调用、普通错误、阶段错误与下一次有效调用。\n4. 任一断言失败必须非零退出。") }], changes);
-  changes = graph(); changes.nodes.set = [node(tdd, "tdd", null, "root"), node(`${tdd}:TEST`, "tdd", tdd, "test")]; changes.add = [{ src: `${fsd}:engine`, dst: tdd, rel: "details" }];
-  changes.artifacts.set = [{ tdd_root: tdd, target_file: target }]; changes.tests.set = [coverage(tdd, "unit_clone_populated"), moduleCoverage([`${tdd}:TEST`])];
-  await apply("tdd", tdd, `${fsd}:engine`, [{ id: tdd, content: chunk(tdd, "单文件完整实现", `${fence}yaml\ntarget_file: ${target}\n${fence}\n导出greet并严格实现已声明所有边界。`) },
-    { id: `${tdd}:TEST`, content: chunk(`${tdd}:TEST`, "文件单元TEST", "1. 实际调用greet(Ada)断言精确问候。\n2. greet(42)抛USAGE_ERROR。\n3. greet(closed)抛PHASE_NOT_OPEN。") }], changes);
-  await apply("tdd", tests, `${fsd}:TEST`, [], graph()); unwrap(await core.tdd.confirm());
-  for (const id of [tdd, tests]) {
-    const delivery = unwrap(await core.delivery.prepare({ version, tddRootId: id }));
-    const code = id === tdd ? `export function greet(name) {
-  if (typeof name !== "string") throw Object.assign(new Error("name"), { code: "USAGE_ERROR" });
-  if (name === "closed") throw Object.assign(new Error("closed"), { code: "PHASE_NOT_OPEN" });
-  return "Hello, " + name + "!";
-}
-` : `import test from "node:test";
-import assert from "node:assert/strict";
-import { greet } from "../src/clone-populated.mjs";
-
-const scenarios = {
-  unit_clone_populated() {
-    assert.equal(greet("Ada"), "Hello, Ada!");
-    assert.throws(() => greet(42), { code: "USAGE_ERROR" });
-    assert.throws(() => greet("closed"), { code: "PHASE_NOT_OPEN" });
-  },
-  quality_clone_populated() {
-    assert.throws(() => greet(), { code: "USAGE_ERROR" });
-    assert.equal(greet("中文"), "Hello, 中文!");
-  },
-  module_clone_populated() {
-    assert.equal(greet("First"), "Hello, First!");
-    assert.throws(() => greet(null), { code: "USAGE_ERROR" });
-    assert.throws(() => greet("closed"), { code: "PHASE_NOT_OPEN" });
-    assert.equal(greet("Next"), "Hello, Next!");
-  },
-};
-const runId = process.argv[2];
-assert.ok(Object.hasOwn(scenarios, runId), "Unknown populated clone TEST run: " + runId);
-test(runId, scenarios[runId]);
-`;
-    const targetFile = path.resolve(work, delivery.target_file); fs.mkdirSync(path.dirname(targetFile), { recursive: true }); fs.writeFileSync(targetFile, code);
-    expect(unwrap(await core.generation.registerReceipt({ generationToken: delivery.generation_token })).artifact_sha256).toBe(createHash("sha256").update(code).digest("hex"));
-  }
-  expect(unwrap(await core.generation.verifyReceipts({ version })).findings).toEqual([]);
-  const inspected = unwrap(await core.version.inspect({ version }));
-  if (inspected.acceptance === undefined) throw new Error("Actual populated source has no required acceptance plan");
-  const runs = inspected.acceptance.required_runs.map((run) => ({ id: run.id, testChunkId: run.test_chunk,
-    command: `"${process.execPath}" "${testTarget}" ${run.id}`, timeoutMs: 20_000, after: [] as string[] }));
-  expect(runs.map((run) => run.id).sort()).toEqual(POPULATED_CLONE_RUNS);
-  unwrap(await core.acceptance.set({ command: "node --test", plan: { protocol: "spec-evolution/1", version, runs } }));
-  const accepted = unwrap(await core.acceptance.run()); expect(accepted).toMatchObject({ ran: true, passed: true, layered: { complete: true } });
-  expect(unwrap(await core.version.confirm({ version })).passed).toBe(true); unwrap(await core.version.merge({ version }));
-  const baseline = cloneOwnerData(await readMutationSnapshot({ project: cloneContext(work), version: { kind: "baseline" } }), "actual populated baseline");
-  expect(baseline.semantic.profile).toBe("spec-evolution/1"); expect(baseline.semantic.chunks.length).toBeGreaterThan(0);
-  const hostHead = git(work, "rev-parse", "HEAD"), docsHead = git(docs, "rev-parse", "HEAD");
-  // Preserve shared raw remote values: the fresh advertised populated remotes
-  // replace only fixture-owned originals before the destination is cloned.
-  fs.renameSync(fixture.hostRemote, `${fixture.hostRemote}.empty-source`); fs.renameSync(fixture.docsRemote, `${fixture.docsRemote}.empty-source`);
-  git(fixture.root, "clone", "--bare", work, fixture.hostRemote); git(fixture.root, "clone", "--bare", docs, fixture.docsRemote);
-  return { ...fixture, hostHead, docsHead, repositories: fs.readFileSync(path.join(docs, ".meta/repositories.yaml"), "utf8") };
-}
-
-async function cloneHttpBackend(fixture: Fixture) {
-  const control = directory("http-control"), ready = path.join(control, "ready.json"), requests = path.join(control, "requests.jsonl");
-  const allow = path.join(control, "allow-post"), stop = path.join(control, "stop");
-  const username = "clone-test-user", password = "CLONE_PRIVATE_PASSWORD_SENTINEL";
-  const child = spawn(process.execPath, ["--input-type=module", "--eval", CLONE_HTTP_BACKEND_SCRIPT,
-    JSON.stringify({ root: fixture.root, ready, requests, allow, stop, user: username, password })],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } });
-  let stderr = ""; child.stderr.setEncoding("utf8"); child.stderr.on("data", (chunk: string) => { stderr += chunk; });
-  const deadline = Date.now() + 10_000;
-  while (!fs.existsSync(ready) && child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-  if (!fs.existsSync(ready)) { child.kill(); throw new Error("Actual HTTP fixture did not start: " + stderr); }
-  const port = (JSON.parse(fs.readFileSync(ready, "utf8")) as { port: number }).port;
-  const transportUrl = "http://127.0.0.1:" + port + "/" + encodeURIComponent(path.basename(fixture.hostRemote));
-  const url = "https://clone-auth.invalid/" + encodeURIComponent(path.basename(fixture.hostRemote));
-  git(os.homedir(), "config", "--file", process.env.GIT_CONFIG_GLOBAL!, "url." + transportUrl + ".insteadOf", url);
-  expect(validateRepositoryUrl(url)).toBe(url);
-  return { url, transportUrl, password, allow, requests, credential: { username, password, storage: "store" as const },
-    async close() {
-      fs.writeFileSync(stop, "stop exact fixture server\n");
-      const deadline = Date.now() + 5_000;
-      while (child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-      if (child.exitCode === null) child.kill();
-    } };
-}
-
-describe("module_clone_clone_tests | actual non-interactive authentication", () => {
-  it("prepares credentials without a helper, preserves docs on rejection and succeeds on a later explicit call", { timeout: 240_000 }, async () => {
-    const fixture = await makeFixture(), server = await cloneHttpBackend(fixture), cwd = directory("http-auth");
-    const input = { docsUrl: fixture.docsRemote, hostUrl: server.url }, requests: GitCredentialRequest[] = [];
-    try {
-      const failed = await withGitAuthentication({ onCredential: async (request) => { requests.push(request); return server.credential; } },
-        () => failedClone(cwd, input));
-      expect(failed).toMatchObject({ code: "GIT_AUTH_REJECTED", details: { effect: "partial" } });
-      expect(failed.message).toContain(server.url); expect(failed.message).toContain("代码仓拉取失败"); expect(failed.message).toContain(cwd);
-      expect(requests.length).toBeGreaterThan(0); expect(requests[0]?.canStore).toBe(false);
-      const docs = path.join(cwd, "project-docs"), docsHead = git(docs, "rev-parse", "HEAD");
-      expect(docsHead).toBe(fixture.docsHead);
-      const traffic = fs.readFileSync(server.requests, "utf8").trim().split("\n")
-        .map((line) => JSON.parse(line) as { method: string; authenticated: boolean });
-      expect(traffic.some((request) => request.method === "GET" && !request.authenticated)).toBe(true);
-      expect(traffic.some((request) => request.method === "GET" && request.authenticated)).toBe(true);
-      expect(traffic.some((request) => request.method === "POST")).toBe(true);
-      expect(failed.message).not.toContain(server.password); expect(JSON.stringify(failed)).not.toContain(server.password);
-      fs.writeFileSync(server.allow, "allow exact authenticated transport\n");
-      const result = await withGitAuthentication({ onCredential: async (request) => { requests.push(request); return server.credential; } },
-        () => cloneProject(cwd, input));
-      expect(result).toMatchObject({ resumed: true, host: { url: server.url, commit: fixture.hostHead }, docs: { commit: docsHead } });
-      expect(git(cwd, "config", "--local", "--get", "remote.origin.url")).toBe(server.url);
-      expect(git(cwd, "remote", "get-url", "origin")).toBe(server.transportUrl);
-      expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
-      expect(fs.readFileSync(path.join(cwd, ".git", "config"), "utf8")).not.toContain(server.password);
-      expect(JSON.stringify(requests)).not.toContain(server.password);
-    } finally { if (!timedOut) await server.close(); }
-  });
-});
-
-describe("module_clone_clone_tests | populated full baseline", () => {
-  it("clones a merged populated profile and reads its saved TEST results without console logs", { timeout: 510_000 }, async () => {
-    const fixture = await makePopulatedCloneFixture(), cwd = directory("populated 中文 space"), input = { docsUrl: fixture.docsRemote };
-    const expected = git(fixture.docsRemote, "ls-tree", "-r", "HEAD").split(/\r?\n/u).filter(Boolean);
-    const result = await cloneProject(cwd, input), docs = path.join(cwd, "project-docs");
-    expect(result).toMatchObject({ resumed: false, host: { commit: fixture.hostHead, branch: fixture.hostBranch },
-      docs: { commit: fixture.docsHead, branch: fixture.docsBranch } });
-    const snapshot = cloneOwnerData(await readMutationSnapshot({ project: cloneContext(cwd), version: { kind: "baseline" } }), "cloned populated baseline");
-    expect(snapshot.semantic.profile).toBe("spec-evolution/1"); expect(snapshot.semantic.chunks.length).toBeGreaterThan(0);
-    expect(snapshot.semantic.graphSchema).toBeUndefined();
-    expect(snapshot.semantic.edges).toContainEqual({ src: "[PRD]-clone_populated:generate", dst: "[FSD]-clone_populated:engine", rel: "derives" });
-    expect(git(docs, "ls-tree", "-r", "HEAD").split(/\r?\n/u).filter(Boolean)).toEqual(expected);
-    expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
-    expect(git(cwd, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + fixture.hostBranch);
-    expect(git(docs, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + fixture.docsBranch);
-    const tag = "refs/tags/" + POPULATED_CLONE_VERSION;
-    expect(git(docs, "rev-parse", tag)).toBe(git(fixture.docsRemote, "rev-parse", tag));
-    expect(git(cwd, "status", "--porcelain", "--untracked-files=all")).toBe("");
-    expect(git(docs, "status", "--porcelain", "--untracked-files=all")).toBe("");
-    const wrapper = fs.readFileSync(result.wrapper), before = treeHash(cwd);
-    expect(wrapper.length).toBeGreaterThan(0); expect((await cloneProject(cwd, input)).resumed).toBe(true);
-    expect(treeHash(cwd)).toBe(before); expect(fs.readFileSync(result.wrapper)).toEqual(wrapper);
-
-    const historical = unwrap(await api(cwd).version.inspect({ version: POPULATED_CLONE_VERSION }));
-    expect(historical).toMatchObject({ phase: "merged", bindings: { docs_ref: POPULATED_CLONE_VERSION, code_result: fixture.hostHead },
-      acceptance: { version: POPULATED_CLONE_VERSION, complete: true, uncovered_runs: [] } });
-    expect(historical.acceptance?.evidence.map(({ run_id, status, exit_code }) => ({ run_id, status, exit_code }))
-      .sort((left, right) => left.run_id.localeCompare(right.run_id))).toEqual(
-      POPULATED_CLONE_RUNS.map((run_id) => ({ run_id, status: "passed", exit_code: 0 })));
-    expect(fs.existsSync(path.join(docs, ".meta", "acceptance", POPULATED_CLONE_VERSION, "logs"))).toBe(false);
-    expect(treeHash(cwd)).toBe(before);
-  });
-});
-

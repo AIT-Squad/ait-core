@@ -1400,7 +1400,10 @@ function walkUpstream(
     incoming: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]>;
     graphSchema?: Specs.Snapshot["graphSchema"] },
   seeds: Map<Protocol.ChunkId, Set<SourceRole>>,
+  historicalDiscussion = false,
 ): Protocol.Result<Closure> {
+  const direct = isDirectGraph(index);
+  // Historical discussion follows the original edges and uses containment to locate roots.
   const selected = new Map<Protocol.ChunkId, Set<SourceRole>>();
   const navigation = new Set<Protocol.ChunkId>();
   const links = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
@@ -1424,7 +1427,7 @@ function walkUpstream(
     expanded.add(id);
     if (chunk.containingChunk !== null) {
       const container = index.chunks.get(chunk.containingChunk);
-      if (container === undefined || container.file !== chunk.file || (isDirectGraph(index) &&
+      if (container === undefined || container.file !== chunk.file || (direct &&
         (container.layer !== chunk.layer || container.role !== "root" || container.containingChunk !== null))) {
         return failure("SOURCE_INVALID", `${index.view} chunk ${id} has an invalid containing chunk.`, {
           file: chunk.file,
@@ -1432,7 +1435,7 @@ function walkUpstream(
           field: `${index.view}.chunks.containingChunk`,
         });
       }
-      if (isDirectGraph(index) && container.layer !== "prd" && !seeds.has(container.id)) {
+      if ((direct || historicalDiscussion) && container.layer !== "prd" && !seeds.has(container.id)) {
         navigation.add(container.id);
       }
       addRole(selected, container.id, "ancestor");
@@ -1440,12 +1443,12 @@ function walkUpstream(
       queue.push(container.id);
     }
     const structural = (index.incoming.get(id) ?? []).filter((edge) => STRUCTURAL_RELATIONS.has(edge.rel));
-    if (isDirectGraph(index) && chunk.layer === "prd" && structural.length !== 0) {
+    if (direct && chunk.layer === "prd" && structural.length !== 0) {
       return failure("SOURCE_INVALID", `${index.view} PRD chunk ${id} cannot have a structural parent.`, {
         file: chunk.file, chunk: id, field: `${index.view}.edges`,
       });
     }
-    if (isDirectGraph(index) && chunk.layer !== "prd") {
+    if (direct && chunk.layer !== "prd") {
       const relationship = structural[0];
       if (chunk.role === "root" && structural.length !== 1) {
         return failure(structural.length === 0 ? "SOURCE_MISSING" : "TARGET_NOT_UNIQUE", `${index.view} root ${id} needs one structural parent.`, {
@@ -1675,12 +1678,12 @@ function expandDependencies(input: {
           // public-interface projection or a fulfilled typed/symbol contract.
           const upstream = walkUpstream(input.index, new Map([
             [provider.id, new Set<SourceRole>(["dependency"])],
-          ]));
+          ]), input.index === input.state.migrationDiscussion && input.prdProjection === "changes");
           if (!upstream.ok) return upstream;
           for (const originalEdge of upstream.data.edges) input.collector.addEdge(input.index.view, originalEdge);
           for (const [id, roles] of upstream.data.selected) {
             const chunk = input.index.chunks.get(id)!;
-            if (chunk.layer === "prd" && input.prdProjection === "changes") continue;
+            if (upstream.data.navigation.has(id) || (chunk.layer === "prd" && input.prdProjection === "changes")) continue;
             const origins = new Set([origin, ...upstream.data.origins.get(id)!]);
             const sourceRoles = new Set(roles);
             if (chunk.layer === "prd") sourceRoles.add("requirement");
@@ -1724,8 +1727,10 @@ function collectClosure(input: {
   restrictUses?: boolean;
 }): Protocol.Result<Closure> {
   const nodes = input.index.navigation?.nodes ?? input.index.chunks;
-  const closure = walkUpstream({ view: input.index.view, chunks: nodes, incoming: input.index.incoming,
-    graphSchema: input.index.snapshot.graphSchema }, input.seeds);
+  const graph = { view: input.index.view, chunks: nodes, incoming: input.index.incoming,
+    graphSchema: input.index.snapshot.graphSchema };
+  const historicalDiscussion = input.index === input.state.migrationDiscussion && input.prdProjection === "changes";
+  const closure = walkUpstream(graph, input.seeds, historicalDiscussion);
   if (!closure.ok) return closure;
   for (const edge of closure.data.edges) input.collector.addEdge(input.index.view, edge);
   for (const [id, roles] of closure.data.selected) {
@@ -2627,6 +2632,55 @@ function parseSourceViews(current: unknown, before: unknown): Protocol.Result<So
   return success({ current: currentSnapshot.data, before: beforeSnapshot.data });
 }
 
+function addMigrationTestSources(input: {
+  index: SnapshotIndex;
+  seeds: Map<Protocol.ChunkId, Set<SourceRole>>;
+  fullDocuments: Set<Protocol.SpecFile>;
+  state: SelectionState;
+}): Protocol.Result<null> {
+  const { index, seeds, fullDocuments, state } = input;
+  const explicitIds = new Set(seeds.keys());
+  const explicitTdds = new Set<Protocol.SpecFile>();
+  for (const id of explicitIds) {
+    const chunk = index.chunks.get(id)!;
+    if (chunk.layer === "tdd") explicitTdds.add(chunk.file);
+  }
+  for (const coverage of index.coverage.values()) {
+    // Legacy test TDDs use a separate file, and their coverage identifies the tested design.
+    if (!explicitIds.has(coverage.test) && !coverage.testTdds.some((file) => explicitTdds.has(file))) continue;
+    const test = index.chunks.get(coverage.test);
+    if (test?.role !== "test" || test.layer !== (coverage.kind === "module" ? "fsd" : "tdd")) {
+      return failure("SOURCE_INVALID", `Historical coverage ${coverage.test} has no real TEST owner.`, {
+        chunk: coverage.test, field: `${index.view}.testCoverage`,
+      });
+    }
+    const root = rootOfFile(index, test.file);
+    if (!root.ok) return root;
+    state.evidence.add(canonical({ view: index.view, testCoverage: coverage }));
+    addSeed(seeds, test.id, "test");
+    addSeed(seeds, root.data.id, "test");
+    for (const id of [...coverage.subjects, ...coverage.childTests, ...coverage.unitTargets]) {
+      if (!index.chunks.has(id)) {
+        return failure("SOURCE_MISSING", `Historical TEST ${test.id} has missing coverage source ${id}.`, {
+          chunk: id, field: `${index.view}.testCoverage`,
+        });
+      }
+      addSeed(seeds, id, "test");
+    }
+    const testedTdds = new Set<Protocol.SpecFile>(coverage.kind === "unit" ? [test.file] : []);
+    for (const id of [...coverage.subjects, ...coverage.unitTargets]) {
+      const subject = index.chunks.get(id)!;
+      if (subject.layer === "tdd") testedTdds.add(subject.file);
+    }
+    for (const file of testedTdds) {
+      const design = addFileSeeds(index, file, seeds, "test");
+      if (!design.ok) return design;
+      fullDocuments.add(file);
+    }
+  }
+  return success(null);
+}
+
 function collectIncludeChunks(input: {
   index: SnapshotIndex;
   migration: SnapshotIndex | null;
@@ -2638,20 +2692,21 @@ function collectIncludeChunks(input: {
   if (input.includeChunks.length === 0) return success(null);
   const activeSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
   const migrationSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
+  const lowerMigrationDiscussion = input.migration !== null && input.migration === input.state.migrationDiscussion &&
+    input.prdProjection === "changes";
   for (const id of input.includeChunks) {
     const selected = input.index.chunks.get(id);
     const active = selected !== undefined;
-    const historical = input.migration?.chunks.has(id) === true;
-    if (selected?.layer === "prd" && input.prdProjection === "changes") {
+    const historical = input.migration?.chunks.get(id);
+    if ((selected?.layer === "prd" && input.prdProjection === "changes") ||
+        (lowerMigrationDiscussion && historical?.layer === "prd")) {
       return failure("USAGE_ERROR", "Lower-layer inputs receive PRD text through confirmed changes.", { chunk: id, field: "input.includeChunks" });
     }
     if (active) addSeed(activeSeeds, id, "ancestor");
     // One stable ID can identify both the new design and its immutable
     // migration source. Resolve each graph independently, preserving both hashes.
-    if (historical) {
-      addSeed(migrationSeeds, id, "ancestor");
-    }
-    if (!active && !historical) {
+    if (historical !== undefined) addSeed(migrationSeeds, id, "ancestor");
+    if (!active && historical === undefined) {
       return failure("SOURCE_MISSING", `Included chunk ${id} is missing from current and migration snapshots.`, {
         chunk: id,
         field: "input.includeChunks",
@@ -2669,14 +2724,19 @@ function collectIncludeChunks(input: {
     });
     if (!active.ok) return active;
   }
-  if (migrationSeeds.size !== 0) {
+  if (input.migration !== null && migrationSeeds.size !== 0) {
+    const fullDocuments = new Set<Protocol.SpecFile>();
+    if (lowerMigrationDiscussion) {
+      const tests = addMigrationTestSources({ index: input.migration, seeds: migrationSeeds, fullDocuments, state: input.state });
+      if (!tests.ok) return tests;
+    }
     const migration = collectClosure({
-      index: input.migration!,
+      index: input.migration,
       collector: input.collector,
       state: input.state,
       seeds: migrationSeeds,
-      fullDocuments: new Set(),
-      prdProjection: input.prdProjection === "changes" ? "content" : input.prdProjection,
+      fullDocuments,
+      prdProjection: input.prdProjection === "changes" && !lowerMigrationDiscussion ? "content" : input.prdProjection,
     });
     if (!migration.ok) return migration;
   }
@@ -2732,8 +2792,62 @@ function parsePrdChanges(value: unknown, version: Protocol.VersionRef): Protocol
   return success(changes);
 }
 
-function collectPrdChanges(changes: readonly PrdChange[], collector: SourceCollector, state: SelectionState): void {
-  for (const { chunk, before, after, confirmationId, batchId } of changes) {
+type SelectedPrdChange = PrdChange & {
+  // Keep the confirmed input and its migration source together for re-verification, including omitted carries.
+  migrationBefore?: Specs.Chunk;
+};
+
+function selectPrdChanges(
+  changes: readonly PrdChange[],
+  snapshot: Specs.Snapshot,
+  migrationIndex?: SnapshotIndex | null,
+): Protocol.Result<readonly SelectedPrdChange[]> {
+  const migration = snapshot.migration;
+  if (!isDirectGraph(snapshot) || snapshot.version.kind !== "version" || migration?.targetGraphSchema !== "ait-specgraph/2"
+    || !changes.some(({ before }) => before === null)) return success(changes);
+
+  const bySource = new Map(migration.dispositions.chunks.map((disposition) => [disposition.source_id, disposition] as const));
+  const selected: SelectedPrdChange[] = [];
+  for (const change of changes) {
+    const disposition = bySource.get(change.chunk);
+    // A later confirmation has its own immediate before body.
+    if (change.before !== null || disposition === undefined
+      || (disposition.action !== "retain" && disposition.action !== "replace")
+      || !disposition.target_ids.includes(change.chunk)) {
+      selected.push(change);
+      continue;
+    }
+    if (migrationIndex === undefined) {
+      const indexed = migrationSourceIndex(snapshot);
+      if (!indexed.ok) return indexed;
+      migrationIndex = indexed.data;
+    }
+    const original = migrationIndex?.chunks.get(change.chunk);
+    if (migrationIndex === null || original === undefined) {
+      return failure("SOURCE_MISSING", `Migration PRD change ${change.chunk} has no original chunk.`, {
+        chunk: change.chunk, field: "input.current.migration.sourceChunks",
+      });
+    }
+    if (original.layer !== "prd" || !isCanonicalSpecFile(original.file) || specLayer(original.file) !== "prd") {
+      return failure("SOURCE_INVALID", `Migration source ${original.id} is not a PRD chunk.`, { file: original.file, chunk: original.id });
+    }
+    if (original.source.sha256 !== disposition.before_hash) {
+      return failure("STALE_INPUT", `Migration source ${original.id} does not match its accepted before_hash.`, {
+        file: original.file, chunk: original.id, field: "input.current.migration.dispositions.chunks.before_hash",
+      });
+    }
+    const document = loadDocument(migrationIndex, original.file);
+    if (!document.ok) return document;
+    selected.push({ ...change, migrationBefore: original });
+  }
+  return success(selected);
+}
+
+function collectPrdChanges(changes: readonly SelectedPrdChange[], collector: SourceCollector, state: SelectionState): void {
+  for (const change of changes) {
+    const { chunk, after, confirmationId, batchId, migrationBefore } = change;
+    const before = change.before ?? migrationBefore ?? null;
+    if (migrationBefore?.content === after.content) continue;
     state.evidence.add(canonical({ prdChange: { chunk, confirmationId, batchId, before: before?.source ?? null, after: after.source } }));
     if (before !== null) collector.addPrdChange("before", before);
     collector.addPrdChange("current", after);
@@ -2820,7 +2934,9 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput)
   try {
     const changes = parsePrdChanges(input.prdChanges, input.current.version);
     if (!changes.ok) return changes;
-    if ((input.prdChanges === undefined ? null : canonical(changes.data)) !== selected.prdChanges) {
+    const resolved = input.artifactAction === "write" ? selectPrdChanges(changes.data, input.current) : changes;
+    if (!resolved.ok) return resolved;
+    if ((input.prdChanges === undefined ? null : canonical(resolved.data)) !== selected.prdChanges) {
       return failure("STALE_INPUT", "Selected generation sources belong to different confirmed PRD changes.", { field: "input.prdChanges" });
     }
     const before = input.before === undefined ? null : generationSnapshotIdentity(input.before);
@@ -3217,8 +3333,12 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
     prdProjection,
   });
   if (!included.ok) return included;
+  let selectedChanges: readonly SelectedPrdChange[] = changes.data;
   if (direct && origin === null && artifactAction === "write" && (profile === "generation" || profile === "design-discussion")) {
-    collectPrdChanges(changes.data, collector, state);
+    const selected = selectPrdChanges(changes.data, currentSnapshot, migration.data);
+    if (!selected.ok) return selected;
+    selectedChanges = selected.data;
+    collectPrdChanges(selectedChanges, collector, state);
   }
   const complete = collector.finish();
   if (originalMaterial !== null) {
@@ -3257,7 +3377,7 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
   if (indexes === undefined && profile === "generation" && scope === null && includes.data.length === 0) {
     bindGenerationSelection(bundle, { current: currentSnapshot, target,
       ...(owner === undefined ? {} : { owner }),
-      ...(record.data.prdChanges === undefined ? {} : { prdChanges: changes.data }),
+      ...(record.data.prdChanges === undefined ? {} : { prdChanges: selectedChanges }),
       ...(beforeSnapshot === null ? {} : { before: beforeSnapshot }) }, artifactAction);
   }
   return success(bundle);

@@ -1,0 +1,659 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { createCoreApi, dispatch } from "../src/index.js";
+import { executeOperation } from "../src/api/operations.js";
+import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
+import type * as T from "../src/index.js";
+
+const owned = new Set<string>(), version = "v1.0", prd = "[PRD]-consumer", file = "prd/[PRD]-consumer.md";
+const request = "Maintain and evolve one coherent product requirement";
+const failureRequest = "Explain what happens when the requested output is unavailable.\nKeep the existing behavior for a successful request.";
+const retainedDispatchFixtures = new Set<string>();
+let dispatchTestTimedOut = false;
+beforeEach(() => {
+  if (dispatchTestTimedOut) throw new Error("Prior dispatch timeout preserved an in-flight original fixture; no later test may replace it");
+});
+function directory(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ait-api-dispatch-")); owned.add(root); return root;
+}
+afterEach((context) => {
+  const timedOut = context.task.result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (timedOut || context.task.result?.state === "fail") {
+    if (timedOut) dispatchTestTimedOut = true;
+    const diagnostic = directory();
+    for (const root of owned) retainedDispatchFixtures.add(root);
+    fs.writeFileSync(path.join(diagnostic, "retained-test-result.json"), JSON.stringify({
+      test: context.task.name, timedOut, roots: [...owned],
+      errors: context.task.result?.errors?.map((error) => error.message) ?? [], retained: true,
+    }, null, 2) + "\n");
+    console.error(JSON.stringify({ dispatchTest: context.task.name, timedOut, diagnostic, retainedRoots: [...owned] }));
+  }
+  if (dispatchTestTimedOut) return;
+  for (const root of owned) {
+    if (retainedDispatchFixtures.has(root)) continue;
+    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !["ait-api-dispatch-", "ait-adh-"].some((prefix) => path.basename(root).startsWith(prefix))) throw new Error("Unsafe dispatch fixture cleanup");
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+  owned.clear();
+});
+function bytes(root: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const visit = (directory: string): void => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) throw new Error("Unexpected link in dispatch fixture");
+      const absolute = path.join(directory, entry.name);
+      if (entry.isDirectory()) visit(absolute);
+      else if (entry.isFile()) result[path.relative(root, absolute).replaceAll("\\", "/")] = createHash("sha256").update(fs.readFileSync(absolute)).digest("hex");
+    }
+  };
+  visit(root); return result;
+}
+const emptyGraph = (): T.GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+  tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+function seedHistoricalGraph(root: string): void {
+  // Omitting graphSchema encodes the canonical historical /1 envelope.
+  const graph = encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] });
+  if (!graph.ok) throw new Error("Could not encode the historical dispatch graph: " + graph.error);
+  fs.writeFileSync(path.join(root, "project-docs", ".meta", "specgraph.yaml"), graph.data);
+}
+
+async function initialized(): Promise<string> {
+  const root = directory();
+  const result = await executeOperation(root, "project.init", { name: "consumer" });
+  expect(result).toMatchObject({ project_model: "spec-evolution/1", specification_state: "empty" });
+  return root;
+}
+async function active(): Promise<string> {
+  const root = await initialized();
+  await executeOperation(root, "version.create", { version }); return root;
+}
+
+async function firstPrd(root: string, userRequest = request): Promise<void> {
+  const api = publicClient(root);
+  const context = publicDiscussion(publicData(await api.prd.create({ id: prd,
+    evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest },
+  }), "first PRD discussion"));
+  const graph = emptyGraph();
+  graph.nodes.set = [{ id: prd, file, layer: "prd", containing_chunk: null, role: "root" },
+    { id: prd + ":manage", file, layer: "prd", containing_chunk: prd, role: "responsibility" }];
+  const decisions: T.Decision[] = [
+    { id: prd, action: "add", reason: "Establish product scope", placement: { file, after_chunk: null },
+      content: "<!-- @id:" + prd + " -->\n## Product requirements\nManage coherent, traceable project requirements.\n" },
+    { id: prd + ":manage", action: "add", reason: "State the user-visible requirement", placement: { file, after_chunk: prd },
+      content: "<!-- @id:" + prd + ":manage -->\n### Requirement management\n**用户故事:** 作为开发者，我希望维护完整需求，以便持续演进。\n\n#### 验收标准\n1. WHEN 用户提出修改 THEN 系统 SHALL 保留既有需求身份并提供变更分析。\n" },
+  ];
+  const written = publicWritten(publicData(await api.prd.create({ id: prd, contextToken: context.context_token,
+    evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest, decisions, graph },
+  }), "first PRD apply"));
+  expect(written.evolution.decisions).toEqual([{ id: prd, action: "add" }, { id: prd + ":manage", action: "add" }]);
+}
+
+/** Each client is bound through the actual public constructor, with no domain result mock. */
+function publicClient(root: string): T.CoreApi {
+  const previous = process.cwd(); process.chdir(root);
+  try { return createCoreApi(); } finally { process.chdir(previous); }
+}
+function publicData<Value extends object>(result: T.ApiResult<Value>, label: string): Value {
+  if (!result.ok) throw new Error(label + ": " + JSON.stringify(result));
+  return result.data;
+}
+function publicDiscussion(result: T.DocumentResult, label?: string): T.EvolutionDiscussionResult {
+  if (result.mode !== "discussion-context" || result.evolution === undefined) {
+    throw new Error(label === undefined ? "Expected the complete public evolution discussion" : `${label}: expected the complete public evolution discussion`);
+  }
+  return result as T.EvolutionDiscussionResult;
+}
+function completePrd(discussion: T.EvolutionDiscussionResult, prdFile: string, expected: string, ids: string[]) {
+  const documents = discussion.evolution.sources.filter((source) =>
+    source.view === "current" && source.file === prdFile && source.projection === "document");
+  expect(documents).toHaveLength(1);
+  const document = documents[0]!;
+  const hash = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+  expect(document.content).toBe(expected);
+  expect(document.hash).toBe(hash(expected));
+  const starts = ids.map((id) => expected.indexOf(`<!-- @id:${id} -->`));
+  const chunks = new Map(ids.map((id, index) => {
+    const start = starts[index]!, end = starts[index + 1] ?? expected.length;
+    expect(start, `Missing or out-of-order fixture chunk ${id}`).toBeGreaterThanOrEqual(0);
+    expect(end, `Empty or out-of-order fixture chunk ${id}`).toBeGreaterThan(start);
+    return [id, expected.slice(start, end)] as const;
+  }));
+  expect(document.covered_chunks.map(({ id, file, hash }) => ({ id, file, hash }))).toEqual(
+    expect.arrayContaining([...chunks].map(([id, content]) => ({ id, file: prdFile, hash: hash(content) }))),
+  );
+  expect(document.covered_chunks).toHaveLength(ids.length);
+  expect(discussion.evolution.required_decisions).toEqual(
+    expect.arrayContaining([...chunks].map(([id, content]) => ({ id, before_hash: hash(content) }))),
+  );
+  expect(discussion.evolution.required_decisions).toHaveLength(ids.length);
+  return chunks;
+}
+
+function exportedRelations(graph: Pick<T.GraphExportResult, "specs" | "edges">) {
+  const ids = new Map(graph.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
+  expect(ids.size).toBe(graph.specs.length);
+  return graph.edges.map(({ src, dst, rel }) => {
+    const source = ids.get(src), target = ids.get(dst);
+    if (source === undefined || target === undefined) throw new Error("Exported edge has an unknown URI endpoint");
+    return { src: source, dst: target, rel };
+  });
+}
+
+function publicWritten(result: T.DocumentResult): T.EvolutionWrittenResult {
+  if (result.mode !== "written" || result.evolution === undefined) throw new Error("Expected the complete public written evolution result");
+  return result as T.EvolutionWrittenResult;
+}
+
+function repositoryFixture(): { root: string; home: string; environment: NodeJS.ProcessEnv } {
+  const base = directory();
+  const root = path.join(base, "project");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ait-adh-"));
+  owned.add(home);
+  fs.mkdirSync(root);
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
+    GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0",
+    GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_AUTHOR_NAME: "dispatch_state", GIT_AUTHOR_EMAIL: "dispatch@example.invalid",
+    GIT_COMMITTER_NAME: "dispatch_state", GIT_COMMITTER_EMAIL: "dispatch@example.invalid" };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR"]) delete env[key];
+  fs.writeFileSync(path.join(base, "fixture-resources.json"), JSON.stringify({ root, home }, null, 2) + "\n");
+  return { root, home, environment: env };
+}
+
+async function withDispatchRepositories(
+  exercise: (sandbox: {
+    fixture: ReturnType<typeof repositoryFixture>;
+    project: { cwd: string; docsRoot: string; metaRoot: string };
+    client: T.CoreApi;
+    git: (directory: string, args: string[]) => string;
+  }) => Promise<void>,
+): Promise<void> {
+  const { spawnSync } = await import("node:child_process");
+  const fixture = repositoryFixture(), project = {
+    cwd: fixture.root, docsRoot: path.join(fixture.root, "project-docs/docs"), metaRoot: path.join(fixture.root, "project-docs/.meta"),
+  };
+  const environmentKeys = [...new Set([...Object.keys(process.env), ...Object.keys(fixture.environment), "TMP", "TEMP", "TMPDIR"])];
+  const previousEnvironment = new Map(environmentKeys.map((key) => [key, process.env[key]]));
+  for (const key of environmentKeys) { const value = fixture.environment[key]; if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
+  const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(fixture.home); syncBuiltinESMExports();
+  const client = publicClient(fixture.root);
+  const git = (directory: string, args: string[]): string => {
+    const result = spawnSync("git", ["--no-optional-locks", ...args], { cwd: directory, env: process.env, windowsHide: true, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0); return result.stdout.trim();
+  };
+  try {
+    // Establish this fresh fixture's own identity before either repository or
+    // version source exists. Author environment alone is not Git user config.
+    const gitConfig = path.join(fixture.home, "gitconfig");
+    expect(fixture.environment.GIT_CONFIG_GLOBAL).toBe(gitConfig);
+    expect(fixture.environment.GIT_CONFIG_SYSTEM).toBe(gitConfig);
+    for (const [key, value] of [["user.name", "dispatch_scope"], ["user.email", "scope@example.invalid"],
+      ["commit.gpgsign", "false"], ["tag.gpgsign", "false"]]) git(fixture.root, ["config", "--file", gitConfig, key!, value!]);
+    git(fixture.root, ["init", "-b", "main"]); git(fixture.root, ["config", "user.name", "dispatch_scope"]);
+    git(fixture.root, ["config", "user.email", "scope@example.invalid"]); git(fixture.root, ["commit", "--allow-empty", "-m", "scope fixture baseline"]);
+    publicData(await client.project.init({ name: "dispatch_scope" }), "initialize isolated dispatch project");
+    seedHistoricalGraph(fixture.root);
+    expect(publicData(await client.version.create({ version }), "open isolated dispatch version").graph_schema).toBe("ait-specgraph/1");
+    for (const repository of [fixture.root, path.dirname(project.docsRoot)]) {
+      expect(path.resolve(git(repository, ["rev-parse", "--show-toplevel"]))).toBe(path.resolve(repository));
+      expect(path.resolve(git(repository, ["rev-parse", "--absolute-git-dir"]))).toBe(path.join(repository, ".git"));
+      expect(git(repository, ["config", "--get", "user.name"])).toBe("dispatch_scope");
+      expect(git(repository, ["config", "--get", "user.email"])).toBe("scope@example.invalid");
+      expect(git(repository, ["config", "--get", "commit.gpgsign"])).toBe("false");
+      expect(git(repository, ["config", "--get", "tag.gpgsign"])).toBe("false");
+      expect(git(repository, ["remote"])).toBe("");
+      expect(git(repository, ["tag", "--list", version])).toBe("");
+      expect(git(repository, ["diff", "--cached", "--name-only"])).toBe("");
+    }
+    await exercise({ fixture, project, client, git });
+  } finally {
+    homeSpy.mockRestore(); syncBuiltinESMExports();
+    for (const [key, value] of previousEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+}
+
+// Preserve the original real iteration: three design layers, two artifacts,
+// three independent TEST processes, final confirmation and merge.
+async function verifyRealNormalLifecycle(): Promise<void> {
+  await withDispatchRepositories(async ({ fixture, project, client, git }) => {
+    const h = (value: Uint8Array | string): string => createHash("sha256").update(value).digest("hex");
+    const call = async (operation: string, input?: object): Promise<Record<string, unknown>> => {
+      const [group, name] = operation.split(".") as [keyof T.CoreApi, string];
+      const members = client[group] as unknown as Record<string, (value?: object) => Promise<T.ApiResult<Record<string, unknown>>>>;
+      return publicData(await members[name]!(input), operation);
+    };
+    const p = "[PRD]-scope", f = "[FSD]-scope", value = "[TDD]-scope_value", tests = "[TDD]-scope_tests";
+    const files: Record<string, string> = { [p]: "prd/" + p + ".md", [f]: "fsd/" + f + ".md", [value]: "tdd/" + value + ".md", [tests]: "tdd/" + tests + ".md" };
+    const spec = (id: string, title: string, body: string, fsd = false): string => `<!-- @id:${id} -->\n## ${title}\n${body}\n${fsd ? "### 对外接口\n" : ""}`;
+    const reason = "Review this real one-module file contract and preserve complete traceability";
+    const write = async (layer: "prd" | "fsd" | "tdd", id: string, parent: string | undefined,
+      wanted: Array<{ id: string; content: string; role: "root" | "responsibility" | "test" }>, delta: T.GraphChanges): Promise<void> => {
+      const identity = { id, file: files[id]!, ...(parent === undefined ? {} : { parent }) };
+      const context = await call(layer + ".create", { ...identity, evolution: { protocol: "spec-evolution/1", kind: "analyze", ...(layer === "prd" ? { userRequest: "Deliver one exact file value with independent unit, module and test-quality acceptance" } : {}) } }) as unknown as T.EvolutionDiscussionResult;
+      expect(context.mode).toBe("discussion-context"); expect(context.evolution.pending_origins ?? []).toEqual([]);
+      const currentDocument = context.evolution.sources.find((source) =>
+        source.view === "current" && source.file === identity.file && source.projection === "document");
+      const existingIds = new Set(currentDocument?.covered_chunks.map(({ id }) => id));
+      const decisions: T.Decision[] = [];
+      let after: string | null = null;
+      for (const chunk of wanted) {
+        if (!existingIds.has(chunk.id)) {
+          decisions.push({ id: chunk.id, action: "add", content: chunk.content, reason, placement: { file: files[id]!, after_chunk: after } });
+          delta.nodes.set.push({ id: chunk.id, file: files[id]!, layer, containing_chunk: chunk.role === "root" ? null : id, role: chunk.role });
+        }
+        after = chunk.id;
+      }
+      await call(layer + ".create", { ...identity, contextToken: context.context_token, evolution: { protocol: "spec-evolution/1", kind: "apply", decisions, graph: delta,
+        ...(layer === "prd" ? { userRequest: context.evolution.original_request } : {}) } });
+    };
+    await write("prd", p, undefined, [
+      { id: p, role: "root", content: spec(p, "Exact file product", "Produce one deterministic value file and verify its complete module behavior.") },
+      { id: p + ":value", role: "responsibility", content: spec(p + ":value", "Exact value", "**用户故事:** 作为调用者，我希望获得固定内容的制品文件，以便独立核验完整交付。\n#### 验收标准\n1. WHEN 读取生成文件 THEN 系统 SHALL 返回精确 answer=42 加换行。\n2. WHEN 验证模块 THEN 系统 SHALL 独立执行单元、模块和测试质量判据。") },
+      { id: p + ":review", role: "responsibility", content: spec(p + ":review", "Independent review", "**用户故事:** 作为审阅者，我希望核验交付，以便独立确认文件的实际内容。\n#### 验收标准\n1. WHEN 核验制品 THEN 系统 SHALL 提供可比较的文件内容。") },
+    ], emptyGraph()); await call("prd.confirm");
+    const fd = emptyGraph(); fd.add.push({ src: p, dst: f, rel: "derives" }, { src: p + ":value", dst: f + ":value", rel: "derives" },
+      { src: p + ":review", dst: f + ":value", rel: "derives" });
+    await write("fsd", f, p, [
+      { id: f, role: "root", content: spec(f, "Value module", "Own one deterministic text artifact. No runtime function, service or external API is exported.", true) },
+      { id: f + ":value", role: "responsibility", content: spec(f + ":value", "Value file", "Produce fixtures/value.txt with the exact UTF-8 bytes answer=42 followed by LF. No executable API or dependency is exported.", true) },
+      { id: f + ":TEST", role: "test", content: spec(f + ":TEST", "Whole value module acceptance", "### 验收标准\n1. WHEN module_scope runs in its own filtered Node test process THEN assert the real artifact is exactly the ten UTF-8 bytes answer=42 followed by LF.\n2. WHEN the module reads the artifact THEN assert its raw bytes remain unchanged and no hidden output is accepted.\n3. The module process must actually pass independently; the unit_value result does not replace module_scope.", true) },
+    ], fd);
+    const review = await call("fsd.confirm", { reviewContext: true }) as unknown as T.InterfaceReviewContext;
+    expect(review.targets).toEqual([]);
+    const beforeInspection = bytes(fixture.root);
+    const plainInspection = publicData(await client.version.inspect({ version }), "inspect the explicit version");
+    expect(plainInspection).toMatchObject({ version, phase: "fsd-creating" });
+    expect(plainInspection).not.toHaveProperty("review_context");
+    expect(publicData(await client.version.inspect({ version, includeReviewContext: true }), "inspect with interface review context"))
+      .toMatchObject({ version, phase: "fsd-creating", review_context: { targets: [] } });
+    expect(bytes(fixture.root)).toEqual(beforeInspection);
+    const confirmedFsd = await call("fsd.confirm");
+    expect(confirmedFsd).toMatchObject({ phase: "fsd-confirm", interface_review: { state: "valid", required_targets: [], valid_targets: [] } });
+    const tddChunks = (id: string, body: string, criteria: string): Array<{ id: string; role: "root" | "test"; content: string }> => [
+      { id, role: "root", content: spec(id, "Unique artifact contract", body) }, { id: id + ":TEST", role: "test", content: spec(id + ":TEST", "Independent file unit criteria", criteria) },
+    ];
+    const td = emptyGraph(); td.add.push({ src: f + ":TEST", dst: tests, rel: "details" }); td.artifacts.set.push({ tdd_root: tests, target_file: "tests/scope_value.test.mjs" });
+    td.tests.set.push({ test_chunk: tests + ":TEST", kind: "unit", test_tdd_roots: [tests], subjects: [tests], child_tests: [], unit_targets: [], runs: [{ id: "quality_scope", test_tdd_root: tests, scenario_chunk: null }] },
+      { test_chunk: f + ":TEST", kind: "module", test_tdd_roots: [tests], subjects: [f + ":value"], child_tests: [], unit_targets: [], runs: [{ id: "module_scope", test_tdd_root: tests, scenario_chunk: tests + ":TEST" }] });
+    await write("tdd", tests, f + ":TEST", tddChunks(tests,
+      "Generate one Node test artifact at tests/scope_value.test.mjs. Import node:test, node:assert/strict and node:fs. Independently named unit_value and module_scope read ../fixtures/value.txt and require exact answer=42 plus LF. module_scope checks raw bytes remain unchanged after reading. quality_scope independently verifies the assertion accepts the correct value and rejects a different value; all three names are anchored process filters.",
+      "### 验收标准\n1. WHEN quality_scope executes THEN assert the actual comparison helper accepts answer=42 plus LF.\n2. WHEN the same helper receives answer=41 plus LF THEN assert it throws rather than reporting success.\n3. quality_scope must actually pass in its own filtered Node test process independently from unit_value and module_scope."), td);
+    const vd = emptyGraph(); vd.add.push({ src: f + ":value", dst: value, rel: "details" }); vd.artifacts.set.push({ tdd_root: value, target_file: "fixtures/value.txt" });
+    vd.tests.set.push({ test_chunk: value + ":TEST", kind: "unit", test_tdd_roots: [tests], subjects: [value], child_tests: [], unit_targets: [], runs: [{ id: "unit_value", test_tdd_root: tests, scenario_chunk: null }] },
+      { test_chunk: f + ":TEST", kind: "module", test_tdd_roots: [tests], subjects: [f + ":value"], child_tests: [], unit_targets: [value + ":TEST"], runs: [{ id: "module_scope", test_tdd_root: tests, scenario_chunk: tests + ":TEST" }] });
+    const valueChunks = tddChunks(value, "The only output is fixtures/value.txt with exactly ten UTF-8 ASCII bytes answer=42 followed by one LF. No code, API, BOM, extra text or other file is produced.", "### 验收标准\n1. WHEN unit_value reads the actual unique artifact THEN assert its exact bytes equal answer=42 plus LF and its length is ten.\n2. WHEN the artifact is empty, changed or absent THEN the real read or exact comparison must fail.\n3. unit_value must actually pass in its own filtered Node test process; module and quality outcomes cannot substitute for it.");
+    await write("tdd", value, f + ":value", valueChunks, vd);
+    const beforePendingReads = bytes(fixture.root);
+    const graph = publicData(await client.graph.export({ version }), "export the current TEST coverage and design owners");
+    expect(exportedRelations(graph)).toEqual(expect.arrayContaining([
+      { src: f + ":TEST", dst: tests, rel: "details" }, { src: f + ":value", dst: value, rel: "details" },
+    ]));
+    expect(graph.specs.find(({ chunk_id }) => chunk_id === f + ":TEST")?.metadata.test_coverage).toMatchObject({
+      kind: "module", subjects: [f + ":value"], testTdds: [files[tests]], unitTargets: [value + ":TEST"],
+    });
+    const testBinding = { tdd: files[tests], owner: tests, target: "tests/scope_value.test.mjs" };
+    expect(graph.specs.find(({ chunk_id }) => chunk_id === tests)?.metadata.artifact_binding).toEqual(testBinding);
+    const closure = publicData(await client.version.inspect({ version }), "inspect covered TDD sources");
+    expect(closure.evolution).toBeDefined();
+    const pending = closure.evolution!.pending.filter(({ layer }) => layer === "tdd");
+    expect(pending.length).toBeGreaterThan(0);
+    const sourceBatch = pending[0]?.targets?.[0]?.sources[0]?.batch_id;
+    expect(sourceBatch).toMatch(/^chg-[a-f0-9]{64}$/);
+    const expectedSources = valueChunks.map(({ id }) => ({ source_id: id, batch_id: sourceBatch, confirmation_id: null }));
+    for (const item of pending) {
+      expect(item).toMatchObject({ root_id: tests, file: files[tests], causes: [tests],
+        targets: [{ id: tests, state: "ready", blocked_by: [] }] });
+      expect(item.targets![0]!.sources).toHaveLength(expectedSources.length);
+      expect(item.targets![0]!.sources).toEqual(expect.arrayContaining(expectedSources));
+    }
+    const testIntent = { id: tests, parent: f + ":TEST", file: files[tests]! };
+    const testDiscussion = publicDiscussion(publicData(await client.tdd.create({ ...testIntent,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+    }), "discuss the covered TDD changes for the test design"));
+    const changes = testDiscussion.evolution.upstream_changes;
+    expect(changes?.map(({ source_id }) => source_id).sort()).toEqual(valueChunks.map(({ id }) => id).sort());
+    for (const { id, content } of valueChunks) {
+      expect(changes?.find(({ source_id }) => source_id === id)).toMatchObject({
+        batch_id: sourceBatch, before: null, after: expect.stringContaining(content.slice(content.indexOf("\n") + 1).trimEnd()),
+        target_ids: [tests],
+      });
+    }
+    expect(bytes(fixture.root)).toEqual(beforePendingReads);
+    const removeTestOwner = emptyGraph();
+    removeTestOwner.artifacts.remove.push(tests);
+    const ownerError = `Current artifact ${testBinding.target} must retain its TDD owner.`;
+    expect(await client.tdd.create({ ...testIntent, contextToken: testDiscussion.context_token,
+      evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: removeTestOwner },
+    })).toMatchObject({ ok: false, code: "MUTATION_CONFLICT", error: ownerError, details: { effect: "none",
+      issues: [{ code: "MUTATION_CONFLICT", message: ownerError, chunk_id: tests, file: testIntent.file }],
+    } });
+    const afterOwnerRejection = publicData(await client.graph.export({ version }), "verify the rejected removal preserved the test artifact binding");
+    expect(afterOwnerRejection.specs.find(({ chunk_id }) => chunk_id === tests)?.metadata.artifact_binding).toEqual(testBinding);
+    expect(bytes(fixture.root)).toEqual(beforePendingReads);
+    const consumed = publicWritten(publicData(await client.tdd.create({ ...testIntent, contextToken: testDiscussion.context_token,
+      evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: emptyGraph() },
+    }), "accept the covered sources for the existing test design"));
+    expect(consumed.chunks).toEqual([]);
+    const reviewed = publicData(await client.version.inspect({ version }), "inspect the test design after source acceptance");
+    expect(reviewed.evolution?.pending.filter(({ layer }) => layer === "tdd")).toEqual([]);
+    const tddIntent = { id: value, parent: f + ":value", file: files[value]! };
+    const tddDiscussion = publicDiscussion(publicData(await client.tdd.create({ ...tddIntent,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+    }), "discuss the implementation TDD with no pending sources"));
+    const beforeRemoval = bytes(fixture.root), removeOwner = emptyGraph();
+    removeOwner.artifacts.remove.push(value);
+    const scopeError = `Target ${value} was not selected for this discussion`;
+    expect(await client.tdd.create({ ...tddIntent, contextToken: tddDiscussion.context_token,
+      evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: removeOwner },
+    })).toMatchObject({ ok: false, code: "SPEC_INVALID", error: scopeError, details: { effect: "none",
+      issues: [{ code: "SPEC_INVALID", message: scopeError, chunk_id: value, file: tddIntent.file }],
+    } });
+    expect(bytes(fixture.root)).toEqual(beforeRemoval);
+    await call("tdd.confirm");
+    const query = await call("graph.query", { version, target: f + ":value" }) as unknown as T.DepsResult;
+    expect(query).toMatchObject({ found: true, target: f + ":value", direction: "both" });
+    expect(query.edges).toEqual(expect.arrayContaining([
+      expect.objectContaining({ src: p + ":value", dst: f + ":value", rel: "derives" }),
+      expect.objectContaining({ src: f + ":value", dst: value, rel: "details" }),
+    ]));
+    expect(await call("graph.query", { version, target: f + ":value", rels: [] })).toMatchObject({ found: true, edges: [] });
+    const inbound = await call("graph.query", { version, target: f + ":value", direction: "in", rels: ["derives"] }) as unknown as T.DepsResult;
+    expect(inbound).toMatchObject({ direction: "in", edges: expect.arrayContaining([
+      expect.objectContaining({ src: p + ":value", dst: f + ":value", rel: "derives" }),
+      expect.objectContaining({ src: p + ":review", dst: f + ":value", rel: "derives" }),
+    ]) });
+    expect(inbound.edges).toHaveLength(2);
+    expect(await call("graph.query", { version, target: f + ":value", direction: "out", rels: ["details"], includePendingOrigins: true })).toMatchObject({ direction: "out", edges: [expect.objectContaining({ dst: value, rel: "details" })], pending_origins: [], origin_edges: [] });
+    const failureMarker = path.join(fixture.home, "fail-module-scope");
+    const outputs: Record<string, string> = { [value]: "answer=42\n", [tests]: [
+      "import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';",
+      "const target=new URL('../fixtures/value.txt',import.meta.url),expected='answer=42\\n';",
+      "const check=x=>assert.equal(x,expected);",
+      "test('unit_value',()=>check(fs.readFileSync(target,'utf8')));",
+      "test('module_scope',()=>{const before=fs.readFileSync(target);check(before.toString('utf8'));assert.deepEqual(fs.readFileSync(target),before);assert.equal(before.length,10);assert.equal(fs.existsSync(" + JSON.stringify(failureMarker) + "),false,'intentional module failure');});",
+      "test('quality_scope',()=>{check(expected);assert.throws(()=>check('answer=41\\n'));});",
+    ].join("\n") + "\n" };
+    for (const id of [value, tests]) {
+      const delivery = await call("delivery.prepare", { version, tddRootId: id }) as unknown as T.MemoryDelivery;
+      expect(delivery.tdd_root).toBe(id); expect(delivery.content).toContain(p); expect(delivery.content).toContain(id);
+      expect(delivery.bytes).toBe(Buffer.byteLength(delivery.content)); expect(delivery.sha256).toBe(h(delivery.content));
+      const target = path.join(fixture.root, delivery.target_file); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, outputs[id]!);
+      const receipt = await call("generation.registerReceipt", { generationToken: delivery.generation_token });
+      expect(receipt).toMatchObject({ tdd_root: id, version, target_file: delivery.target_file,
+        bundle_sha256: delivery.sha256, artifact_sha256: h(fs.readFileSync(target)), generated_at: expect.any(String) });
+      if (id === value) {
+        const beforeRepeat = bytes(fixture.root);
+        const previousDirectory = process.cwd();
+        process.chdir(fixture.root);
+        try {
+          const repeated = await dispatch(["codegen", "receipt", "--generation-token", delivery.generation_token]);
+          expect(publicData(repeated, "CLI resubmission of the registered Node receipt")).toEqual(receipt);
+        } finally {
+          process.chdir(previousDirectory);
+        }
+        expect(bytes(fixture.root)).toEqual(beforeRepeat);
+      }
+    }
+    const planRuns = [
+      { id: "unit_value", testChunkId: value + ":TEST" }, { id: "module_scope", testChunkId: f + ":TEST" }, { id: "quality_scope", testChunkId: tests + ":TEST" },
+    ].map((run, index) => ({ ...run, command: `"${process.execPath}" --test --test-name-pattern="^${run.id}$" "tests/scope_value.test.mjs"`, ...(index === 0 ? {} : { timeoutMs: 20_000, after: [] }) }));
+    await call("acceptance.set", { command: "node --test", plan: { protocol: "spec-evolution/1", version, runs: planRuns } });
+    const accepted = await call("acceptance.run") as unknown as T.AcceptanceResult;
+    expect(accepted).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
+    for (const run of planRuns) expect(accepted.layered!.evidence.filter((item) => item.run_id === run.id)).toHaveLength(1);
+
+
+    const configured = await call("acceptance.show") as unknown as T.AcceptanceConfigResult;
+    expect(configured.layered?.plan?.runs.map((run) => run.id)).toEqual(planRuns.map((run) => run.id));
+    expect(configured.layered?.plan?.runs[0]).toMatchObject({ command: planRuns[0]!.command, after: [], timeoutMs: 600000 });
+    const assertPassedRuns = (result: T.AcceptanceResult): T.TestEvidence[] => {
+      expect(result).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [], uncovered_targets: [] } });
+      const expectedRuns = planRuns.map((run) => run.id).sort();
+      const evidence = result.layered!.evidence;
+      expect(evidence.map((item) => item.run_id).sort()).toEqual(expectedRuns);
+      for (const item of evidence) {
+        expect(item).toMatchObject({ status: "passed", exit_code: 0, signal: null, reason: null,
+          source_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), started_at: expect.any(String), finished_at: expect.any(String), log_ref: null });
+        expect(item).not.toHaveProperty("attempt");
+      }
+      return evidence;
+    };
+    const standaloneEvidence = assertPassedRuns(accepted);
+    const previous = publicData(await client.version.confirm({ version }), "public first final confirmation");
+    const previousEvidence = assertPassedRuns(previous.acceptance);
+    const standaloneIds = new Set(standaloneEvidence.map((item) => item.evidence_id));
+    for (const item of previousEvidence) expect(standaloneIds.has(item.evidence_id)).toBe(false);
+
+    // The test process observes this fixture input outside the project. The
+    // configured plan, specifications and governed test artifact stay identical.
+    fs.writeFileSync(failureMarker, "fail module once\n", "utf8");
+    try {
+      expect(await client.version.confirm({ version })).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
+      const failed = publicData(await client.version.inspect({ version }), "failed re-confirmation inspection");
+      expect(failed.confirmation.state).toBe("missing");
+      expect(failed.acceptance).toMatchObject({ complete: false, evidence: expect.arrayContaining([
+        expect.objectContaining({ run_id: "module_scope", status: "failed", exit_code: 1, signal: null, log_ref: null }),
+      ]) });
+      expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+    } finally {
+      fs.rmSync(failureMarker, { force: true });
+    }
+    const confirmed = publicData(await client.version.confirm({ version }), "public confirmation retry");
+    expect(confirmed).toMatchObject({ passed: true, code_result: expect.any(String) });
+    const confirmationEvidence = assertPassedRuns(confirmed.acceptance);
+    const earlierIds = new Set([...standaloneEvidence, ...previousEvidence].map((item) => item.evidence_id));
+    for (const item of confirmationEvidence) expect(earlierIds.has(item.evidence_id)).toBe(false);
+    const inspection = publicData(await client.version.inspect({ version }), "confirmed version inspection");
+    expect(inspection.confirmation.state).toBe("valid");
+    expect(inspection.evolution).toMatchObject({ protocol: "spec-evolution/1", original_request: "Deliver one exact file value with independent unit, module and test-quality acceptance", pending: [] });
+    expect(inspection.acceptance?.evidence).toEqual(expect.arrayContaining(confirmationEvidence));
+    const merged = await call("version.merge", { version });
+    expect(merged).toMatchObject({ git: "committed", tag_created: true });
+    expect(git(path.dirname(project.docsRoot), ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(git(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]));
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(confirmed.code_result);
+    expect(fs.readFileSync(path.join(fixture.root, "fixtures/value.txt"), "utf8")).toBe("answer=42\n");
+    const beforeHistoricalRead = bytes(fixture.root);
+    const historical = publicData(await client.version.inspect({ version }), "merged version historical inspection");
+    expect(historical.phase).toBe("merged");
+    expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(confirmationEvidence));
+    expect(bytes(fixture.root)).toEqual(beforeHistoricalRead);
+  });
+}
+
+const validationMethods = [
+  "project.documentVersion", "project.init", "project.clone", "project.getRepositories", "project.setRepositories",
+  "version.create", "version.commit", "version.status", "version.confirm", "version.merge", "version.revert", "version.backfillTags", "version.list", "version.inspect",
+  "prd.create", "prd.confirm", "prd.revert", "fsd.create", "fsd.confirm", "fsd.revert", "fsd.decompose", "tdd.create", "tdd.confirm", "tdd.revert",
+  "delivery.prepare", "graph.query", "graph.impact", "graph.sync", "graph.export", "graph.validateNewModel", "search.query", "search.baselineSummary", "search.baselineStats",
+  "state.get", "state.render", "state.save", "index.rebuild", "acceptance.set", "acceptance.show", "acceptance.run", "publish.push", "session.get",
+  "generation.registerReceipt", "generation.verifyReceipts", "generation.status", "governance.getPolicy", "guard.evaluate",
+] as const;
+
+describe("unit_api_operations", () => {
+  it.each(validationMethods)("rejects unknown fields before project probing for %s", async (method) => {
+    const root = directory(), before = bytes(root);
+    await expect(executeOperation(root, method, { unapproved_field: true })).rejects.toMatchObject({ code: "USAGE_ERROR" });
+    expect(bytes(root)).toEqual(before);
+  });
+
+  it.each([
+    ["prd.create", { id: prd, content: "legacy", evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }],
+    ["prd.create", { id: prd, evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, mutationId: "mutation-123", decisions: [], graph: emptyGraph() } }],
+    ["fsd.create", { id: "[FSD]-consumer", evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: "replacement" } }],
+    ["version.inspect", { version: null }],
+    ["version.confirm", { version, mutationId: "removed" }],
+    ["version.merge", { version, recovery: "resume" }],
+    ["state.save", { version, checkpoint: "removed" }],
+    ["prd.revert", { mutationId: "removed" }],
+    ["acceptance.set", { command: "node --test", plan: { protocol: "spec-evolution/1", version, mutationId: "removed", runs: [{ id: "unit", testChunkId: "[TDD]-consumer:TEST" }] } }],
+    ["version.inspect", { version, recoveryId: "mu-original", includeReviewContext: true }],
+    ["version.revert", { version, rollback: { kind: "version", tddRootIds: ["[TDD]-consumer"] } }],
+    ["fsd.confirm", { reviewContext: true, review: {} }],
+    ["fsd.create", { id: "[FSD]-consumer", contextToken: "discussion-token", evolution: { protocol: "spec-evolution/1", kind: "apply", originId: "po-" + "1".repeat(64), decisions: [], graph: emptyGraph() } }],
+    ["version.create", { version, migration: { protocol: "spec-migration/1", baselineFingerprint: null } }],
+    ["generation.registerReceipt", { generationToken: "opaque", artifactAction: "invalid" }],
+    ["prd.create", { id: prd, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request, contentMode: "auto" } }],
+    ["prd.create", { id: prd, contextToken: "discussion-token", evolution: {
+      protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions: [], graph: emptyGraph(), contentMode: "references",
+    } }],
+    ["delivery.prepare", { tddRootId: "[TDD]-consumer", contentMode: null }],
+    ["delivery.prepare", { version, tddRootId: "[TDD]-consumer", ownerChunkId: "[TDD]-consumer:TEST" }],
+    ["generation.status", { version, tddRootId: "[TDD]-consumer", ownerChunkId: "[TDD]-consumer:TEST" }],
+    ["version.revert", { version, rollback: { kind: "artifacts", tddRootIds: ["[TDD]-consumer"], ownerChunkIds: ["[TDD]-consumer:TEST"] } }],
+    ["graph.export", { version, includePendingOrigins: "true" }],
+  ] as const)("rejects invalid union branches without writes: %s", async (operation, input) => {
+    const root = directory(), before = bytes(root);
+    await expect(executeOperation(root, operation, input)).rejects.toMatchObject({ code: "USAGE_ERROR" });
+    expect(bytes(root)).toEqual(before);
+  });
+
+  it.each([
+    ["project.clone", {}], ["version.create", {}], ["version.status", { version: null }],
+    ["prd.create", {}], ["fsd.decompose", { parentSplit: "[FSD]-consumer:part" }],
+    ["delivery.prepare", {}], ["graph.query", {}], ["graph.impact", {}],
+    ["search.query", {}], ["acceptance.set", {}], ["generation.registerReceipt", {}],
+    ["generation.verifyReceipts", {}], ["generation.status", {}], ["guard.evaluate", { toolName: "read" }],
+  ] as const)("requires the declared fields before project access: %s", async (operation, input) => {
+    const root = directory(), before = bytes(root);
+    await expect(executeOperation(root, operation, input)).rejects.toMatchObject({ code: "USAGE_ERROR" });
+    expect(bytes(root)).toEqual(before);
+  });
+
+  it("prevents old content/skipContext from bypassing controlled evolution on new projects", async () => {
+    const root = await active(), before = bytes(root);
+    await expect(executeOperation(root, "prd.create", { id: prd, content: "legacy", skipContext: true })).rejects.toMatchObject({ code: "EVOLUTION_REQUIRED" });
+    expect(bytes(root)).toEqual(before);
+  }, 120_000);
+  it("applies sparse PRD decisions through Node and CLI and rejects stale or deleting requests atomically", async () => {
+    const root = directory(), api = publicClient(root), requirement = prd + ":manage";
+    publicData(await api.project.init({ name: "consumer" }), "sparse PRD project init");
+    publicData(await api.version.create({ version }), "sparse PRD version create");
+    await firstPrd(root, failureRequest);
+    const analysis = { protocol: "spec-evolution/1", kind: "analyze", userRequest: failureRequest } as const;
+    const discuss = async () => publicDiscussion(publicData(await api.prd.create({ id: prd, evolution: analysis }), "sparse PRD discussion"));
+    const evolution = (decisions: T.Decision[], graph = emptyGraph()) => ({
+      protocol: "spec-evolution/1" as const, kind: "apply" as const, userRequest: failureRequest, decisions, graph,
+    });
+    const proposalFile = path.join(directory(), "evolution.json");
+    const submitCli = async (proposal: T.EvolutionInput, token?: string) => {
+      fs.writeFileSync(proposalFile, JSON.stringify(proposal), "utf8");
+      const previous = process.cwd();
+      process.chdir(root);
+      try {
+        return await dispatch(["prd", "create", prd, "--evolution-file", proposalFile,
+          ...(token === undefined ? [] : ["--context-token", token])]);
+      } finally {
+        process.chdir(previous);
+      }
+    };
+    const originalText = fs.readFileSync(path.join(root, "project-docs", "versions", version, file), "utf8");
+    const before = bytes(root), first = await discuss();
+    const initialChunks = completePrd(first, file, originalText, [prd, requirement]);
+    const cli = publicDiscussion(publicData(await submitCli(analysis), "CLI sparse PRD discussion") as unknown as T.DocumentResult);
+    expect(cli.evolution).toEqual(first.evolution);
+    expect(cli.evolution.original_request).toBe(failureRequest);
+    expect(cli.evolution.scope).toEqual({ root_id: prd, file, layer: "prd" });
+    expect(bytes(root)).toEqual(before);
+
+    const selected = [...initialChunks].find(([, content]) => content.includes("### Requirement management"));
+    expect(selected?.[0]).toBe(requirement);
+    if (selected === undefined) throw new Error("The complete PRD is missing the requirement selected for the failure case");
+    const failureCase = "2. WHEN 无法提供请求结果 THEN 系统 SHALL 说明失败原因。\n";
+    const editedText = selected[1] + failureCase;
+    const decision: T.Decision = { id: selected[0], action: "modify", content: editedText, reason: "Add the failure case to the existing requirement" };
+    const badHash = "0".repeat(64);
+    const stale = { ok: false, code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } };
+    expect(await api.prd.create({ id: prd, contextToken: "invalid-normal-discussion-token", evolution: evolution([decision]) }))
+      .toMatchObject({ ok: false, code: "CONTEXT_TOKEN_INVALID", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(before);
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([{ ...decision, before_hash: badHash }]) })).toMatchObject(stale);
+    expect(bytes(root)).toEqual(before);
+    const invalidSpec = { ok: false, code: "SPEC_INVALID", details: { effect: "none" } };
+    const missing = prd + ":missing";
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([{ ...decision, id: missing }]) }))
+      .toMatchObject(invalidSpec);
+    expect(bytes(root)).toEqual(before);
+    expect(await api.prd.create({ id: "[PRD]-different", evolution: analysis })).toMatchObject(invalidSpec);
+    expect(bytes(root)).toEqual(before);
+    for (const action of ["keep", "delete"] as const) {
+      const invalid = { ...evolution([]), decisions: [
+        { id: requirement, action, before_hash: createHash("sha256").update(selected[1]).digest("hex"), reason: "Historical decision supplied as a current write" },
+      ] };
+      const rejected = { ok: false, code: "USAGE_ERROR", details: { effect: "none" } };
+      expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: invalid } as unknown as T.PrdInput)).toMatchObject(rejected);
+      expect(bytes(root)).toEqual(before);
+      expect(await submitCli(invalid as unknown as T.EvolutionInput, cli.context_token)).toMatchObject(rejected);
+      expect(bytes(root)).toEqual(before);
+    }
+    const implicitRemoval = emptyGraph();
+    implicitRemoval.nodes.remove.push(requirement);
+    const mixedProposal = evolution([decision], implicitRemoval);
+    const rejected = { ok: false, code: "USAGE_ERROR", details: { effect: "none" } };
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: mixedProposal })).toMatchObject(rejected);
+    expect(bytes(root)).toEqual(before);
+    expect(await submitCli(mixedProposal, cli.context_token)).toMatchObject(rejected);
+    expect(bytes(root)).toEqual(before);
+    const undecided = emptyGraph(), newId = prd + ":undecided";
+    undecided.nodes.set.push({ id: newId, file, layer: "prd", containing_chunk: prd, role: "responsibility" });
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([], undecided) }))
+      .toMatchObject({ ok: false, code: "SPEC_INVALID", details: { effect: "none", issues: [expect.objectContaining({ chunk_id: newId })] } });
+    expect(bytes(root)).toEqual(before);
+
+    const changed = publicWritten(publicData(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([decision]) }), "Node sparse PRD apply"));
+    const written = { mode: "written", file, chunks: [requirement], evolution: { decisions: [{ id: requirement, action: "modify" }], staged_deletions: [] } };
+    expect(changed).toMatchObject(written);
+    const second = await discuss();
+    const secondText = originalText.replace(selected[1], editedText);
+    completePrd(second, file, secondText, [prd, requirement]);
+    expect(second.context_token).not.toBe(first.context_token);
+    const finalText = editedText.replace("说明失败原因", "说明失败原因并保留可重试信息");
+    const nextDecision: T.Decision = { ...decision, content: finalText, before_hash: createHash("sha256").update(editedText).digest("hex") };
+    const currentBytes = bytes(root);
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([nextDecision]) })).toMatchObject(stale);
+    expect(bytes(root)).toEqual(currentBytes);
+    expect(await submitCli(evolution([{ ...nextDecision, before_hash: badHash }]), second.context_token)).toMatchObject(stale);
+    expect(bytes(root)).toEqual(currentBytes);
+    expect(await submitCli(evolution([nextDecision]), second.context_token)).toMatchObject({ ok: true, data: written });
+
+    const after = await discuss();
+    const modifiedText = originalText.replace(selected[1], finalText);
+    completePrd(after, file, modifiedText, [prd, requirement]);
+    expect(after.evolution).toMatchObject({ relations: first.evolution.relations, bindings: first.evolution.bindings });
+    const afterBytes = bytes(root);
+    expect(await api.prd.create({ id: prd, contextToken: after.context_token, evolution: evolution([{ ...decision, content: finalText }]) }))
+      .toMatchObject({ ok: false, code: "SPEC_INVALID", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(afterBytes);
+    const unchanged = { mode: "written", file, chunks: [], evolution: { decisions: [], staged_deletions: [], pending: after.evolution.pending } };
+    expect(await api.prd.create({ id: prd, contextToken: after.context_token, evolution: evolution([]) })).toMatchObject({ ok: true, data: unchanged });
+    expect(await submitCli(evolution([]), (await discuss()).context_token)).toMatchObject({ ok: true, data: unchanged });
+    const final = await discuss();
+    completePrd(final, file, modifiedText, [prd, requirement]);
+    expect(final.evolution).toMatchObject({ relations: after.evolution.relations, bindings: after.evolution.bindings, pending: after.evolution.pending });
+
+    const newRequirement = prd + ":audit";
+    const newText = `<!-- @id:${newRequirement} -->\n### Unavailable output audit\n` +
+      "**用户故事:** 作为审计人员，我希望查看已记录的失败事件，以便核实发生了什么。\n\n" +
+      "#### 验收标准\n1. WHEN 检查失败记录 THEN 系统 SHALL 显示故障时间和原因。\n";
+    const newGraph = emptyGraph();
+    newGraph.nodes.set.push({ id: newRequirement, layer: "prd", file, containing_chunk: prd, role: "responsibility" });
+    const add = { id: newRequirement, action: "add" as const, reason: "Give audit users an independent requirement",
+      content: newText, placement: { file, after_chunk: requirement } };
+    expect(await submitCli(evolution([add], newGraph), final.context_token)).toMatchObject({ ok: true, data: { mode: "written", file,
+      chunks: [newRequirement], evolution: { decisions: [{ id: newRequirement, action: "add" }], staged_deletions: [] } } });
+    completePrd(await discuss(), file, modifiedText + newText, [prd, requirement, newRequirement]);
+  }, 180_000);
+  it("keeps init check read-only and reports an existing active version before migration", async () => {
+    const root = await active(), before = bytes(root);
+    await executeOperation(root, "project.init", { check: true });
+    expect(bytes(root)).toEqual(before);
+    await expect(executeOperation(root, "version.create", { version: "v2.0", migration: { protocol: "spec-migration/1", baselineFingerprint: "0".repeat(64) } })).rejects.toMatchObject({ code: "ACTIVE_VERSION_EXISTS" });
+    expect(bytes(root)).toEqual(before);
+  }, 120_000);
+  it("completes the real public design generation acceptance confirmation and merge flow", async () => {
+    await verifyRealNormalLifecycle();
+  }, 600_000);
+});

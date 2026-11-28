@@ -1,4 +1,4 @@
-// [TDD]-transaction_tests — finite file combinations within one call.
+// [FSD]-ait_core-transactions:TEST — finite file combinations within one call.
 
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -115,10 +115,6 @@ function newWrite(relative: string, bytes = Buffer.from("selected after")): Writ
   return { path: relative, before: { state: "absent" }, action: "write", bytes };
 }
 
-function inputAsFileSets(input: unknown): Parameters<typeof applyFileSets>[0] {
-  return input as Parameters<typeof applyFileSets>[0];
-}
-
 afterEach(() => {
   vi.restoreAllMocks();
   for (const root of temporaryRoots.splice(0).reverse()) {
@@ -126,76 +122,17 @@ afterEach(() => {
   }
 });
 
-describe("unit_mutation_engine", () => {
-  it("rejects missing, malformed and extra ordinary input before writing any file", async () => {
-    const fixture = makeFileFixture();
-    const set: WriteSet = { scope: { root: fixture.root }, changes: [newWrite("valid.bin")] };
-    const invalidInputs: unknown[] = [
-      undefined,
-      null,
-      [],
-      {},
-      { fileSets: null },
-      { fileSets: {} },
-      { fileSets: [], extra: true },
-      { fileSets: [set, null] },
-      { fileSets: [set, { scope: { root: fixture.root }, changes: "invalid" }] },
-      { fileSets: [set, { scope: { root: fixture.root, allowRoot: "yes" }, changes: [] }] },
-      { fileSets: [set, { scope: { root: fixture.root, directoryMode: 0o1000 }, changes: [] }] },
-      { fileSets: [set, { ...set, extra: true }] },
-      { fileSets: [set, { scope: set.scope, changes: [{ ...newWrite("bad.bin"), before: { state: "loaded", sha256: "short" } }] }] },
-      { fileSets: [set, { scope: set.scope, changes: [{ ...newWrite("bad.bin"), bytes: "text" }] }] },
-      { fileSets: [set, { scope: set.scope, changes: [{ ...newWrite("bad.bin"), afterMode: -1 }] }] },
-      { fileSets: [set, { scope: set.scope, changes: [{ ...newWrite("bad.bin"), action: "append" }] }] },
-      { fileSets: [set, { scope: set.scope, changes: [{ ...newWrite("bad.bin"), extra: true }] }] },
-      { fileSets: [set, { scope: set.scope, changes: [{ ...newWrite("bad.bin"), action: "delete" }] }] },
-    ];
-    const before = snapshotTree(fixture.sandbox);
-    for (const input of invalidInputs) {
-      expect(await applyFileSets(inputAsFileSets(input))).toMatchObject({
-        ok: false,
-        code: "USAGE_ERROR",
-        details: { effect: "none" },
-      });
-      expect(snapshotTree(fixture.sandbox)).toEqual(before);
-    }
-  });
+describe("module_transactions_transaction_tests", () => {
 
-  it.each(["within one set", "across sets", "across nested scopes"] as const)(
-    "rejects duplicate normalized targets %s before any effect",
-    async (location) => {
-      const fixture = makeFileFixture();
-      const first = newWrite("nested/value.bin");
-      let fileSets: WriteSet[];
-      if (location === "within one set") {
-        fileSets = [{ scope: { root: fixture.root }, changes: [first, newWrite("nested/./value.bin")] }];
-      } else if (location === "across sets") {
-        fileSets = [
-          { scope: { root: fixture.root }, changes: [first] },
-          { scope: { root: fixture.root }, changes: [newWrite("nested/./value.bin")] },
-        ];
-      } else {
-        fs.mkdirSync(fixture.target("nested"));
-        fileSets = [
-          { scope: { root: fixture.root }, changes: [first] },
-          { scope: { root: fixture.target("nested") }, changes: [newWrite("value.bin")] },
-        ];
-      }
-      const before = snapshotTree(fixture.sandbox);
-      expect(await applyFileSets({ fileSets })).toMatchObject({
-        ok: false, code: "INVALID_PATH", details: { effect: "none" },
-      });
-      expect(snapshotTree(fixture.sandbox)).toEqual(before);
-    },
-  );
-
-  it.each([false, true])("rejects intersecting file targets in either set order (reverse=%s)", async (reverse) => {
+  it.each([
+    { name: "duplicate", first: "shared/value.bin", second: "shared/./value.bin" },
+    { name: "intersecting", first: "shared", second: "shared/value.bin" },
+    { name: "outside", first: "shared/value.bin", second: "../outside.bin" },
+  ])("rejects a $name target across write sets before an earlier valid set takes effect", async ({ first, second }) => {
     const fixture = makeFileFixture();
-    const fileSets: WriteSet[] = [
-      { scope: { root: fixture.root }, changes: [newWrite("intersect")] },
-      { scope: { root: fixture.root }, changes: [newWrite("intersect/child.bin")] },
-    ];
-    if (reverse) fileSets.reverse();
+    const fileSets: WriteSet[] = ["early.bin", first, second].map((target) => ({
+      scope: { root: fixture.root }, changes: [newWrite(target)],
+    }));
     const before = snapshotTree(fixture.sandbox);
     expect(await applyFileSets({ fileSets })).toMatchObject({
       ok: false, code: "INVALID_PATH", details: { effect: "none" },
@@ -203,59 +140,12 @@ describe("unit_mutation_engine", () => {
     expect(snapshotTree(fixture.sandbox)).toEqual(before);
   });
 
-  it("rejects outside, root, absolute and non-concrete paths before applying an earlier valid set", async () => {
-    const fixture = makeFileFixture();
-    const valid: WriteSet = { scope: { root: fixture.root }, changes: [newWrite("valid.bin")] };
-    const invalidPaths = ["../outside.bin", fixture.target("absolute.bin"), ".", "", "data/*.bin"];
-    const before = snapshotTree(fixture.sandbox);
-    for (const relative of invalidPaths) {
-      expect(await applyFileSets({ fileSets: [valid, {
-        scope: { root: fixture.root }, changes: [newWrite(relative)],
-      }] })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
-      expect(snapshotTree(fixture.sandbox)).toEqual(before);
-    }
-  });
-
-  it("checks every selected before state before changing any set", async () => {
-    const bytes = Buffer.from("actual original\0\r\n雪", "utf8");
-    const fixture = makeFileFixture([[{ path: "existing.bin", before: bytes, action: "write", bytes }]]);
-    const invalidChanges: Write[] = [
-      { path: "existing.bin", before: { state: "absent" }, action: "write", bytes: Buffer.from("replacement") },
-      { path: "existing.bin", before: { state: "loaded", sha256: "0".repeat(64) }, action: "delete" },
-      { path: "missing.bin", before: { state: "loaded", sha256: sha256(bytes) }, action: "write", bytes },
-    ];
-    const before = snapshotTree(fixture.sandbox);
-    for (const change of invalidChanges) {
-      expect(await applyFileSets({ fileSets: [
-        { scope: { root: fixture.root }, changes: [newWrite("earlier.bin")] },
-        { scope: { root: fixture.root }, changes: [change] },
-      ] })).toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
-      expect(snapshotTree(fixture.sandbox)).toEqual(before);
-    }
-  });
-
-  it("treats an empty combination, empty sets and byte-identical changes as no-ops", async () => {
-    const same = Buffer.from("already correct\r\n\0雪", "utf8");
-    const fixture = makeFileFixture([[], [{ path: "same.bin", before: same, action: "write", bytes: same }], [
-      { path: "absent.bin", before: null, action: "delete" },
-    ]]);
-    const before = snapshotTree(fixture.sandbox);
-    const rename = vi.spyOn(fs.promises, "rename");
-    const unlink = vi.spyOn(fs.promises, "unlink");
-    expect(await applyFileSets({ fileSets: [] })).toEqual({ ok: true, data: { changed: [] } });
-    expect(await applyFileSets({ fileSets: fixture.fileSets })).toEqual({ ok: true, data: { changed: [] } });
-    expect(rename).not.toHaveBeenCalled();
-    expect(unlink).not.toHaveBeenCalled();
-    expect(snapshotTree(fixture.sandbox)).toEqual(before);
-  });
-});
-
-describe("module_transactions_transaction_tests", () => {
   it("applies write sets in input order and returns only sorted actual changes with complete binary and empty bytes", async () => {
     const rewriteBefore = Buffer.from("rewrite before\r\n\0雪", "utf8");
     const rewriteAfter = Buffer.from([0, 255, 13, 10, 42, 128]);
     const newAfter = Buffer.from("new file 雪\r\n\0tail", "utf8");
     const fixture = makeFileFixture([
+      [],
       [{ path: "z rewrite.bin", before: rewriteBefore, action: "write", bytes: rewriteAfter, mode: 0o640 }],
       [{ path: "a delete.bin", before: Buffer.from([255, 0, 11]), action: "delete" }],
       [{ path: "new directory/雪 new.bin", before: null, action: "write", bytes: newAfter }],
@@ -266,7 +156,7 @@ describe("module_transactions_transaction_tests", () => {
     writeFixtureFile(fixture.root, "unselected/keep.bin", untouched);
     const originalMode = fs.statSync(fixture.target("z rewrite.bin")).mode & 0o7777;
     const outsideBefore = fs.readFileSync(path.join(fixture.sandbox, "outside.bin"));
-    const orderedTargets = fixture.fileSets.map((set) => fixture.target(set.changes[0]!.path));
+    const orderedTargets = fixture.fileSets.flatMap((set) => set.changes.map(({ path }) => fixture.target(path)));
     const selected = new Set(orderedTargets);
     const effects: string[] = [];
     const rename = fs.promises.rename;

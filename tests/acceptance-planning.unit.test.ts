@@ -1,0 +1,689 @@
+// [TDD]-acceptance_planning:TEST — normalized configured commands and graph-derived run plans.
+
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { spawnSync } from "node:child_process";
+
+import { createHash, randomUUID } from "node:crypto";
+
+import fs from "node:fs";
+
+import os from "node:os";
+
+import path from "node:path";
+
+import { createRequire, syncBuiltinESMExports } from "node:module";
+
+import { fileURLToPath } from "node:url";
+
+import * as Acceptance from "../src/evidence/acceptance.js";
+
+import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
+
+import type * as Protocol from "../src/protocol/types.js";
+
+import { encodeIndexedGraph, type Specs } from "../src/doc-model/schemas.js";
+
+import { initializeProject } from "../src/init/init-manager.js";
+
+import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
+
+import { applyLayerDecision, confirmLayer, reviewLayer, type Discussion } from "../src/new-model/model-manager.js";
+
+import { openVersion } from "../src/versioning/version-manager.js";
+
+import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
+
+import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
+
+const processorTopology = vi.hoisted(() => ({ cores: undefined as number | undefined }));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const { promisify } = await import("node:util");
+  const execFile = actual.execFile.bind(undefined);
+  const realQuery = promisify(actual.execFile);
+  Object.defineProperty(execFile, promisify.custom, { value: (file: string, args: string[], options: object) => {
+    const cores = processorTopology.cores;
+    if (cores !== undefined && (args?.at(-1)?.includes("Win32_Processor") || args?.at(-1) === "hw.physicalcpu")) {
+      const stdout = args.at(-1) === "hw.physicalcpu" ? String(cores) : Array(cores).fill("1").join("\r\n");
+      return Promise.resolve({ stdout, stderr: "" });
+    }
+    return Reflect.apply(realQuery, undefined, [file, args, options]);
+  } });
+  return { ...actual, execFile };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const root = "/sys/devices/system/cpu";
+  return { ...actual,
+    readdir: (...args: unknown[]) => {
+      const [file] = args;
+      const cores = processorTopology.cores;
+      if (cores !== undefined && file === root) {
+        return Promise.resolve(Array.from({ length: cores * 2 }, (_, cpu) => "cpu" + cpu));
+      }
+      return Reflect.apply(actual.readdir, undefined, args);
+    },
+    readFile: (...args: unknown[]) => {
+      const [file] = args;
+      const cores = processorTopology.cores;
+      if (cores !== undefined && typeof file === "string") {
+        if (file === root + "/online") return Promise.resolve("0-" + (cores * 2 - 1));
+        const match = /^\/sys\/devices\/system\/cpu\/cpu(\d+)\/topology\/thread_siblings_list$/.exec(file);
+        if (match !== null) {
+          const firstSibling = Number(match[1]) % cores;
+          return Promise.resolve(firstSibling + "," + (firstSibling + cores));
+        }
+      }
+      return Reflect.apply(actual.readFile, undefined, args);
+    },
+  };
+});
+
+const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+const VERSION = "v1.0";
+
+const REQUEST = "建立具有独立单元、叶模块、父模块和根双场景的真实分层验收，并保留真实退出结果与普通证据。";
+
+const IMPL_FILE = "tdd/[TDD]-acceptance_fixture_engine.md";
+
+const IMPL_ROOT = "[TDD]-acceptance_fixture_engine";
+
+const IMPL_TEST = `${IMPL_ROOT}:TEST`;
+
+const IMPL_ARTIFACT = "src/engine.cjs";
+
+const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
+
+let sequence = 0;
+
+let fixtureInProgress = false;
+
+let fixtureTimedOut = false;
+
+interface SandboxObservation {
+  base: string; home: string; cwd: string; completed: boolean; settled: boolean; retained: boolean;
+}
+
+let currentSandboxes: SandboxObservation[] = [];
+
+function recordSandboxEvidence(sandbox: SandboxObservation, stage: string, detail: Record<string, unknown> = {}): void {
+  try {
+    fs.appendFileSync(path.join(sandbox.base, "fixture-evidence.jsonl"), JSON.stringify({
+      at: new Date().toISOString(), stage, ...sandbox, ...detail,
+    }) + "\n");
+  } catch (error) {
+    console.error(JSON.stringify({ acceptanceFixture: sandbox.base, home: sandbox.home, retained: true,
+      evidenceWriteError: error instanceof Error ? error.message : String(error) }));
+  }
+}
+
+beforeEach(() => {
+  if (fixtureTimedOut || fixtureInProgress) throw new Error("Prior acceptance fixture is still retained after timeout; its original environment cannot be replaced");
+  currentSandboxes = [];
+});
+
+afterEach((context) => {
+  const result = context.task.result;
+  const timedOut = result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (result?.state !== "fail" && !timedOut) return;
+  // Vitest races the callback against its timeout without cancelling it. Mark
+  // the actual runner result before late callback completion can clean up.
+  if (timedOut) fixtureTimedOut = true;
+  for (const sandbox of currentSandboxes) {
+    if (!fs.existsSync(sandbox.base)) continue;
+    sandbox.retained = true;
+    recordSandboxEvidence(sandbox, timedOut ? "vitest-timeout-retained" : "vitest-failure-retained", {
+      test: context.task.name, errors: result?.errors?.map((error) => error.message) ?? [],
+    });
+    console.error(JSON.stringify({ acceptanceFixture: sandbox.base, home: sandbox.home, cwd: sandbox.cwd,
+      retained: true, timedOut, evidence: path.join(sandbox.base, "fixture-evidence.jsonl") }));
+  }
+});
+
+function digest(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
+
+function id(prefix: string): string { return `${prefix}-${++sequence}-${randomUUID()}`; }
+
+function data<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) throw new Error(`${label}: ${result.code}: ${result.error}\n${JSON.stringify(result.details)}`);
+  return result.data;
+}
+
+function failure<T>(result: Protocol.Result<T>, code?: Protocol.ErrorCode): Protocol.Failure {
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error("Expected a rejected operation");
+  if (code !== undefined) expect(result.code).toBe(code);
+  expect(result.details?.issues.length).toBeGreaterThan(0);
+  return result;
+}
+
+function git(cwd: string, args: string[], environment: NodeJS.ProcessEnv = process.env): string {
+  const result = spawnSync("git", args, { cwd, env: { ...environment, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", windowsHide: true });
+  if (result.error || result.status !== 0) throw new Error(`Fixture git ${args.join(" ")}: ${result.stderr || result.error}`);
+  return result.stdout.trim();
+}
+
+function originalState(): { head: string; index: string | null; files: [string, string][] } {
+  const files = git(ORIGINAL_ROOT, ["ls-files", "-co", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort();
+  const index = path.resolve(ORIGINAL_ROOT, git(ORIGINAL_ROOT, ["rev-parse", "--git-path", "index"]));
+  return { head: git(ORIGINAL_ROOT, ["rev-parse", "HEAD"]), index: fs.existsSync(index) ? digest(fs.readFileSync(index)) : null,
+    files: files.map((relative) => {
+      const absolute = path.join(ORIGINAL_ROOT, relative);
+      if (!fs.existsSync(absolute)) return [relative, "absent"];
+      const stat = fs.lstatSync(absolute);
+      return [relative, stat.isSymbolicLink() ? `link:${fs.readlinkSync(absolute)}` : stat.isFile() ? digest(fs.readFileSync(absolute)) : "directory"];
+    }) };
+}
+
+const ORIGINAL_BEFORE = originalState();
+
+afterAll(() => { expect(originalState()).toEqual(ORIGINAL_BEFORE); });
+
+interface Module {
+  root: string; file: string; responsibility: string; test: string;
+  testRoot: string; testFile: string; artifact: string; quality: string; runs: string[];
+}
+
+interface Sandbox { base: string; home: string; project: Protocol.ProjectContext; }
+
+interface Fixture extends Sandbox { modules: Module[]; baseline: Specs.MutationSnapshot; }
+
+interface Event { runId: string; pid: number; nonce: string; cwd: string; marker: string | null; startedAt?: number; testFile?: string; }
+
+type Behavior = { mode?: "normal" | "controlled" | "exit" | "wait" | "signal" | "tap_skip" | "tap_empty" | "text_skipped" | "json";
+  exitCode?: number; waitMs?: number; timeoutMs?: number; report?: unknown; reportPadding?: number; reporter?: "joined" | "split";
+  stdout?: string; stderr?: string; stdoutCount?: number; stderrCount?: number; env?: Record<string, string>; };
+
+function outsideOriginalRoot(target: string): boolean {
+  const relative = path.relative(ORIGINAL_ROOT, path.resolve(target));
+  return path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`);
+}
+
+function removeOwned(base: string): void {
+  const resolved = path.resolve(base);
+  const tempRoot = path.resolve(os.tmpdir());
+  expect(path.dirname(resolved).toLowerCase()).toBe(tempRoot.toLowerCase());
+  expect(path.basename(resolved)).toMatch(/^ait-acceptance-test-/);
+  expect(outsideOriginalRoot(resolved)).toBe(true);
+  fs.rmSync(resolved, { recursive: true, force: true });
+}
+
+async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>,
+  allocate: () => string = () => fs.mkdtempSync(path.join(os.tmpdir(), "ait-acceptance-test-"))): Promise<T> {
+  if (fixtureInProgress || fixtureTimedOut) throw new Error("A previous timed-out fixture is still active; its environment must be preserved");
+  const base = allocate();
+  fixtureInProgress = true;
+  const home = path.join(base, "home"); const cwd = path.join(base, "project 空格 space");
+  fs.mkdirSync(home); fs.mkdirSync(cwd);
+  const docsRoot = path.join(cwd, "project-docs", "docs"), metaRoot = path.join(cwd, "project-docs", ".meta");
+  const project = { cwd, docsRoot, metaRoot };
+  const observation: SandboxObservation = { base, home, cwd, completed: false, settled: false, retained: false };
+  currentSandboxes.push(observation);
+  const overrides: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
+    GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    GIT_AUTHOR_NAME: "acceptance-fixture", GIT_AUTHOR_EMAIL: "acceptance@localhost", GIT_COMMITTER_NAME: "acceptance-fixture", GIT_COMMITTER_EMAIL: "acceptance@localhost" };
+  const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"];
+  const previous = new Map([...Object.keys(overrides), ...cleared].map((key) => [key, process.env[key]]));
+  const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(home); syncBuiltinESMExports();
+  Object.assign(process.env, overrides); for (const key of cleared) delete process.env[key];
+  let complete = false;
+  try { const result = await work({ base, home, project }); complete = true; observation.completed = true; return result; }
+  catch (error) {
+    observation.retained = true;
+    const message = error instanceof Error ? error.message : String(error);
+    recordSandboxEvidence(observation, "callback-failed-retained", { error: message });
+    console.error(JSON.stringify({ acceptanceFixture: base, home, cwd, retained: true, error: message })); throw error;
+  }
+  finally {
+    observation.settled = true;
+    if (fixtureTimedOut) {
+      observation.retained = true;
+      recordSandboxEvidence(observation, "callback-settled-after-timeout", { retained: true });
+    } else {
+      homeSpy.mockRestore(); syncBuiltinESMExports();
+      for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      try { if (complete && !observation.retained) removeOwned(base); }
+      finally { fixtureInProgress = false; }
+    }
+  }
+}
+
+function graph(): Specs.GraphDelta { return { nodes: { set: [], remove: [] }, add: [], remove: [], artifactBindings: { set: [], removeOwners: [] },
+  testCoverage: { set: [], removeTests: [] }, interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } }; }
+
+function node(chunk: string, file: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.NodeFact["role"]): Specs.NodeFact {
+  return { id: chunk, file, layer, containingChunk, role };
+}
+
+function add(chunk: string, file: string, content: string, after: string | null): Specs.Decision {
+  return { id: chunk, action: "add", content, placement: { file, after }, reason: "明确建立当前文件的实际职责、测试或场景。" };
+}
+
+function fsdChunk(chunk: string, title: string, api = ""): string {
+  return `<!-- @id:${chunk} -->\n## ${title}\n本模块按真实输入验证组合结果、拒绝和正常错误处理。\n### 对外接口\n${api}\n`;
+}
+
+function tddChunk(chunk: string, target: string, title: string): string {
+  return `<!-- @id:${chunk} -->\n## ${title}\n\`\`\`yaml\ntarget_file: ${target}\n\`\`\`\n实际验证文件内容、独立进程、失败退出与来源变化，不复制其他模块结果。\n`;
+}
+
+async function apply(fixture: Fixture, layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"],
+  change: Specs.ChangeSet | ((input: Discussion["input"]) => Specs.ChangeSet),
+  includedSources: Specs.Chunk[] = [], request: string = REQUEST): Promise<Discussion["input"]> {
+  const selection = includedSources.length === 0 ? {} : { includeChunks: includedSources.map((chunk) => chunk.id) };
+  const discussion = data(await reviewLayer({ project: fixture.project, layer, request, scope, ...selection }), `${layer} discuss`);
+  for (const source of includedSources) {
+    const item = discussion.input.items.find((entry) => entry.view === "current" && entry.state === "active" &&
+      (entry.projection === "full" && entry.source.chunk === source.id || entry.projection === "document" && entry.coveredChunks.some((covered) => covered.chunk === source.id)));
+    expect(item, `Complete current discussion source ${source.id}`).toBeDefined();
+    if (item === undefined) throw new Error(`Missing actual current discussion source ${source.id}`);
+    if (item.projection === "document") {
+      expect(item.coveredChunks).toContainEqual(source.source); expect(item.content).toContain(source.content);
+    } else { expect(item.source).toEqual(source.source); expect(item.content).toBe(source.content); }
+  }
+  const changes = typeof change === "function" ? change(discussion.input) : change;
+  data(await applyLayerDecision({ project: fixture.project, layer, request, contextToken: discussion.contextToken,
+    changes, ...selection }), `${layer} apply`);
+  return discussion.input;
+}
+
+type FixtureGraph = "ait-specgraph/1" | "ait-specgraph/2";
+
+async function initialize(sandbox: Sandbox, format: FixtureGraph = "ait-specgraph/2"): Promise<Specs.MutationSnapshot> {
+  const initialized = data(await initializeProject({ cwd: sandbox.project.cwd,
+    entrypoint: { nodePath: process.execPath, binPath: path.join(ORIGINAL_ROOT, "dist", "src", "bin.js") } }), "initialize actual project owner");
+  expect(initialized.projectModel).toBe("spec-evolution/1");
+  if (format === "ait-specgraph/1") {
+    // Seed the empty historical envelope before committing the sandbox baseline.
+    const graphBytes = data(encodeIndexedGraph({
+      nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+    }), "encode the canonical historical acceptance graph");
+    fs.writeFileSync(path.join(sandbox.project.metaRoot, "specgraph.yaml"), graphBytes);
+  }
+  fs.writeFileSync(path.join(sandbox.project.cwd, ".gitignore"), "project-docs/\n");
+  for (const root of [sandbox.project.cwd, path.join(sandbox.project.cwd, "project-docs")]) {
+    if (!fs.existsSync(path.join(root, ".git"))) { git(root, ["init"]); git(root, ["symbolic-ref", "HEAD", "refs/heads/main"]); }
+    git(root, ["add", "-A"]);
+    if (git(root, ["status", "--porcelain"]).length > 0) git(root, ["commit", "-m", "isolated acceptance baseline"]);
+    expect(path.resolve(git(root, ["rev-parse", "--show-toplevel"])).toLowerCase()).toBe(path.resolve(root).toLowerCase());
+  }
+  const baseline = data(await readMutationSnapshot({ project: sandbox.project, version: { kind: "baseline" } }), "read actual initialized baseline");
+  expect(baseline.semantic.graphSchema ?? "ait-specgraph/1").toBe(format);
+  return baseline;
+}
+
+function moduleDefinitions(depth: 1 | 3, rootRuns: string[]): Module[] {
+  const names = depth === 1 ? ["root"] : ["root", "parent", "leaf"];
+  return names.map((name, index) => {
+    const root = `[FSD]-acceptance_fixture${index === 0 ? "" : index === 1 ? "-parent" : "-parent-leaf"}`;
+    const responsibility = `${root}:${index === names.length - 1 ? "engine" : index === 0 ? "parent" : "leaf"}`;
+    const testRoot = `[TDD]-acceptance_fixture_${name}_test`;
+    return { root, file: `fsd/${root}.md`, responsibility, test: `${root}:TEST`, testRoot, testFile: `tdd/${testRoot}.md`,
+      artifact: `tests/${name}.test.cjs`, quality: `quality_${name}`, runs: index === 0 ? rootRuns : [`module_${name}`] };
+  });
+}
+
+function reviewSubmission(context: ReturnType<typeof buildInterfaceReviewContext> extends Protocol.Result<infer T> ? T : never): InterfaceReviewSubmission {
+  return { protocol: "interface-review/1", mutationId: id("acceptance-review"), requestFingerprint: context.request_fingerprint,
+    reviewer: { kind: "model", identity: "acceptance-fixture-interface-review" }, items: context.targets.map((target) => {
+      const source = context.sources.find((entry) => entry.chunk_id === target.target_chunk);
+      if (source === undefined) throw new Error(`Missing actual interface source ${target.target_chunk}`);
+      const line = source.content.split("\n").findIndex((entry) => entry.includes("export function"));
+      const api = /export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];
+      if (line < 0 || api === undefined) throw new Error("Fixture contract does not expose a callable function");
+      const anchor = { sourceId: source.source_id, startLine: line + 1, endLine: line + 1 };
+      return { targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+        checks: target.criteria.map((criterion) => ({ criterion, verdict: "supported" as const, rationale: `${criterion} 由本次实际接口的输入、结果、拒绝和顺序支持。`, anchors: [anchor] })),
+        scenarios: target.required_scenario_kinds.map((kind, index) => ({ id: `${kind}_${index}`, kind, api,
+          inputJson: JSON.stringify(kind === "invalid_input" ? 42 : kind === "state_boundary" ? "state-boundary" : kind === "failure_recovery" ? "io-failure" : "input"),
+          expectedResultJson: JSON.stringify(kind === "success" || kind === "compatibility" ? "ok" : { settled: "rejected", error: { code: kind === "failure_recovery" ? "READ_FAILED" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "USAGE_ERROR" } }),
+          continuation: kind === "success" || kind === "compatibility" ? "读取字符串结果并继续核对当前版本。" : "按稳定错误码停止当前调用；修正输入后重新发起普通调用。", basis: [anchor] })) };
+    }) };
+}
+
+const IMPLEMENTATION = String.raw`module.exports.sum = (a, b) => { if (typeof a !== 'number' || typeof b !== 'number') throw new TypeError('numbers required'); return a + b; };
+for (const name of ['layer0', 'layer1', 'layer2']) module.exports[name] = async (input) => {
+  if (typeof input !== 'string') throw Object.assign(new TypeError('string required'), { code: 'USAGE_ERROR' });
+  if (input === 'state-boundary') throw Object.assign(new Error('phase is closed'), { code: 'PHASE_NOT_OPEN' });
+  if (input === 'io-failure') throw Object.assign(new Error('fixture input cannot be read'), { code: 'READ_FAILED' });
+  return 'ok';
+};
+`;
+
+const TEST_PROGRAM = String.raw`const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { sum, layer0, layer1, layer2 } = require('../src/engine.cjs');
+if (typeof globalThis.test === 'function') {
+  globalThis.test('root_dogfood actual sum through the installed Vitest runner', () => {
+    assert.equal(sum(2, 3), 5);
+    fs.appendFileSync(path.join(process.cwd(), 'run-events.jsonl'), JSON.stringify({ runId: 'root_dogfood', pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: process.env.AIT_TEST_MARKER || null }) + '\n');
+    fs.appendFileSync(path.join(process.cwd(), 'vitest-cases.jsonl'), JSON.stringify('sum') + '\n');
+  });
+  globalThis.test('root_dogfood actual rejected input through the installed Vitest runner', () => {
+    assert.throws(() => sum('2', 3), TypeError);
+    fs.appendFileSync(path.join(process.cwd(), 'vitest-cases.jsonl'), JSON.stringify('rejected-input') + '\n');
+  });
+} else {
+const runId = process.argv[2];
+const behavior = JSON.parse(process.argv[3] || '{}');
+if (process.argv.includes('--historical-control') && runId === 'root_dogfood') behavior.mode = 'controlled';
+if (process.argv.includes('--continuity-control')) behavior.mode = 'controlled';
+if (process.argv.includes('--schedule-probe')) behavior.waitMs = 2_800;
+const scheduleArg = process.argv.find((arg) => arg.startsWith('--schedule-delay='));
+if (scheduleArg) behavior.delayMs = Number(scheduleArg.slice('--schedule-delay='.length));
+if (process.argv[4] === '--assert-literal-argv') assert.deepEqual(process.argv.slice(5), ['two words', 'a&b']);
+(async () => {
+assert.equal(sum(2, 3), 5);
+const api = runId.includes('leaf') ? layer2 : runId.includes('parent') ? layer1 : layer0;
+assert.equal(await api('input'), 'ok');
+await assert.rejects(api(42), { code: 'USAGE_ERROR' });
+await assert.rejects(api('state-boundary'), { code: 'PHASE_NOT_OPEN' });
+await assert.rejects(api('io-failure'), { code: 'READ_FAILED' });
+if (runId === 'unit_engine' && path.basename(__filename) === 'leaf.test.cjs') {
+  assert.equal(await layer2('input'), 'ok');
+  await assert.rejects(layer2(42), { code: 'USAGE_ERROR' });
+}
+if (runId === 'root_system_contract') assert.throws(() => sum('2', 3), TypeError);
+else if (runId === 'root_dogfood') assert.deepEqual([sum(1, 2), sum(3, 4)], [3, 7]);
+else if (runId === 'module_parent') assert.equal(sum(sum(1, 2), 4), 7);
+else if (runId === 'module_leaf') assert.equal(sum(-3, 3), 0);
+const event = { runId, pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: process.env.AIT_TEST_MARKER || null };
+if (process.argv.includes('--schedule-probe')) event.startedAt = Date.now();
+fs.appendFileSync(path.join(process.cwd(), 'run-events.jsonl'), JSON.stringify(event) + '\n');
+if (process.argv.includes('--schedule-probe')) {
+  process.once('exit', () => {
+    const finished = { runId, nonce: event.nonce, finishedAt: Date.now() };
+    fs.appendFileSync(path.join(process.cwd(), 'run-finishes.jsonl'), JSON.stringify(finished) + '\n');
+  });
+  if (behavior.delayMs) await new Promise((resolve) => setTimeout(resolve, behavior.delayMs));
+}
+const stdout = behavior.stdout || 'stdout α 中文\n'.repeat(behavior.stdoutCount || 0);
+const stderr = behavior.stderr || 'stderr β 单独\n'.repeat(behavior.stderrCount || 0);
+if (stdout) process.stdout.write(stdout);
+if (stderr) process.stderr.write(stderr);
+if (behavior.mode === 'signal') process.kill(process.pid, 'SIGTERM');
+else if (behavior.mode === 'wait') setTimeout(() => { fs.writeFileSync(path.join(process.cwd(), 'completed-' + runId), 'actual child finished'); process.stdout.write('wait-completed\n'); }, behavior.waitMs || 2000);
+else if (behavior.mode === 'exit') { process.stderr.write('requested failure\n'); process.exitCode = behavior.exitCode || 9; }
+else if (behavior.mode === 'controlled' && fs.existsSync(path.join(process.cwd(), 'fail-' + runId))) {
+  if (behavior.waitMs) await new Promise((resolve) => setTimeout(resolve, behavior.waitMs));
+  process.stderr.write('controlled failure\n'); process.exitCode = 7;
+}
+else if (behavior.mode === 'tap_skip') process.stdout.write('TAP version 13\nok 1 - actual assertion # SKIP fixture skip\n1..1\n');
+else if (behavior.mode === 'tap_empty') process.stdout.write('TAP version 13\n1..0\n');
+else if (behavior.mode === 'text_skipped') process.stdout.write('Documentation mentions skipped and failed; the actual assertions above passed.\n');
+else if (behavior.mode === 'json') process.stdout.write(JSON.stringify(behavior.reportPadding ? { ...behavior.report, padding: 'x'.repeat(behavior.reportPadding) } : behavior.report));
+else process.stdout.write('scenario=' + runId + ' assertions=passed\n');
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+}
+`;
+
+function directModuleCoverage(module: Module, childTests: string[] = [], unitTargets: string[] = []): Specs.TestCoverage {
+  return { test: module.test, kind: "module", subjects: [module.responsibility], testTdds: [], childTests, unitTargets,
+    requiredRuns: module.runs.map((id) => ({ id, scenario: module.responsibility })) };
+}
+
+async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph): Promise<Fixture> {
+  const baseline = await initialize(sandbox, format);
+  const modules = moduleDefinitions(depth, rootRuns);
+  if (format === "ait-specgraph/2") modules.at(-1)!.runs.push("module_leaf_contract");
+  const fixture = { ...sandbox, baseline, modules };
+  expect(data(await openVersion({ project: fixture.project, version: VERSION }), "open actual version").phase).toBe("empty");
+  const prdRoot = "[PRD]-acceptance_fixture", requirement = `${prdRoot}:layered_runs`, prdFile = `prd/${prdRoot}.md`;
+  const prdGraph = graph(); prdGraph.nodes.set.push(node(prdRoot, prdFile, "prd", null, "root"), node(requirement, prdFile, "prd", prdRoot, "responsibility"));
+  await apply(fixture, "prd", { kind: "prd", file: prdFile }, { graph: prdGraph, decisions: [
+    add(prdRoot, prdFile, `<!-- @id:${prdRoot} -->\n## 分层验收产品边界\n维护每层独立运行、当前来源和真实失败结果。\n`, null),
+    add(requirement, prdFile, `<!-- @id:${requirement} -->\n## 分层验收需求\n**用户故事:** 作为维护者，我希望每个必需run独立完成，以便父层不借用子层成功。\n#### 验收标准\n1. WHEN 验收实际运行 THEN 系统 SHALL 核对每个run、结构化退出状态和当前来源。\n`, prdRoot),
+  ] });
+  expect(data(await confirmLayer({ project: fixture.project, layer: "prd" }), "confirm actual PRD").phase).toBe("prd-confirm");
+  for (let index = 0; index < modules.length; index += 1) {
+    const current = modules[index]!, parent = modules[index - 1]; const change = graph();
+    change.nodes.set.push(node(current.root, current.file, "fsd", null, "root"), node(current.responsibility, current.file, "fsd", current.root, "responsibility"), node(current.test, current.file, "fsd", current.root, "test"));
+    if (parent === undefined) {
+      change.add.push({ src: prdRoot, dst: current.root, rel: "derives" });
+      if (format === "ait-specgraph/1") change.add.push({ src: requirement, dst: current.responsibility, rel: "derives" });
+    } else {
+      change.add.push({ src: parent.responsibility, dst: current.root, rel: "decomposes" });
+    }
+    if (format === "ait-specgraph/2") {
+      change.artifactBindings.set.push({ owner: current.test, target: current.artifact });
+      change.testCoverage.set.push(directModuleCoverage(current));
+      if (parent !== undefined) change.testCoverage.set.push(directModuleCoverage(parent, [current.test]));
+    }
+    const api = `export function layer${index}(input: string): Promise<string>;`;
+    await apply(fixture, "fsd", parent === undefined ? { kind: "fsd", file: current.file, parent: prdRoot } : { kind: "decompose", file: current.file, parent: parent.responsibility, childRoot: current.root }, {
+      graph: change, decisions: [add(current.root, current.file, fsdChunk(current.root, "实际模块根"), null),
+        add(current.responsibility, current.file, fsdChunk(current.responsibility, "实际组合职责", api), current.root),
+        add(current.test, current.file, fsdChunk(current.test, "TEST 独立模块场景"), current.responsibility)] });
+  }
+  const fsd = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: VERSION } }), "actual FSD source");
+  const reviews = data(await readInterfaceReviewRecords({ project: fixture.project, version: VERSION }), "actual review ledger");
+  const context = data(buildInterfaceReviewContext({ snapshot: fsd.semantic, existing: reviews.records }), "actual review context");
+  expect(data(await confirmLayer({ project: fixture.project, layer: "fsd", review: reviewSubmission(context) }), "confirm actual FSD").phase).toBe("fsd-confirm");
+  return fixture;
+}
+
+async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
+  rootRuns = ["root_dogfood", "root_system_contract"]): Promise<Fixture> {
+  const fixture = await openFixtureDesign(sandbox, depth, rootRuns, "ait-specgraph/1");
+  const { modules } = fixture;
+  for (let index = 0; index < modules.length; index += 1) {
+    const current = modules[index]!, child = modules[index + 1]; const change = graph();
+    const scenarios = current.runs.map((run) => `${current.testRoot}:${run}`); const qualityTest = `${current.testRoot}:TEST`;
+    change.nodes.set.push(node(current.testRoot, current.testFile, "tdd", null, "root"), ...scenarios.map((chunk) => node(chunk, current.testFile, "tdd", current.testRoot, "responsibility")), node(qualityTest, current.testFile, "tdd", current.testRoot, "test"));
+    change.add.push({ src: current.test, dst: current.testRoot, rel: "details" });
+    change.artifactBindings.set.push({ tdd: current.testFile, owner: current.testRoot, target: current.artifact });
+    change.testCoverage.set.push({ test: qualityTest, kind: "unit", subjects: [current.testRoot], testTdds: [current.testFile], childTests: [], unitTargets: [], requiredRuns: [{ id: current.quality, testTdd: current.testFile, scenario: null }] },
+      { test: current.test, kind: "module", subjects: [current.responsibility], testTdds: [current.testFile], childTests: child === undefined ? [] : [child.test], unitTargets: [],
+        requiredRuns: current.runs.map((run) => ({ id: run, testTdd: current.testFile, scenario: qualityTest })) });
+    const chunks = [current.testRoot, ...scenarios, qualityTest];
+    await apply(fixture, "tdd", { kind: "tdd", file: current.testFile, parent: current.test }, { graph: change,
+      decisions: chunks.map((chunk, chunkIndex) => add(chunk, current.testFile, tddChunk(chunk, current.artifact, chunk.endsWith(":TEST") ? "TEST 真实测试制品质量" : "独立模块运行场景"), chunks[chunkIndex - 1] ?? null)) });
+  }
+  const leaf = modules[modules.length - 1]!; const implementationGraph = graph();
+  implementationGraph.nodes.set.push(node(IMPL_ROOT, IMPL_FILE, "tdd", null, "root"), node(IMPL_TEST, IMPL_FILE, "tdd", IMPL_ROOT, "test"));
+  implementationGraph.add.push({ src: leaf.responsibility, dst: IMPL_ROOT, rel: "details" });
+  implementationGraph.artifactBindings.set.push({ tdd: IMPL_FILE, owner: IMPL_ROOT, target: IMPL_ARTIFACT });
+  implementationGraph.testCoverage.set.push({ test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [leaf.testFile], childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_engine", testTdd: leaf.testFile, scenario: null }] },
+    { test: leaf.test, kind: "module", subjects: [leaf.responsibility], testTdds: [leaf.testFile], childTests: [], unitTargets: [IMPL_TEST], requiredRuns: leaf.runs.map((run) => ({ id: run, testTdd: leaf.testFile, scenario: `${leaf.testRoot}:TEST` })) });
+  await apply(fixture, "tdd", { kind: "tdd", file: IMPL_FILE, parent: leaf.responsibility }, { graph: implementationGraph, decisions: [
+    add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "完整实现文件设计"), null), add(IMPL_TEST, IMPL_FILE, tddChunk(IMPL_TEST, IMPL_ARTIFACT, "TEST 文件单元标准"), IMPL_ROOT)] });
+  // All following decisions consume the same untouched test bodies.
+  const testDesign = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: VERSION } }), "current test designs");
+  // A prior birth cannot discharge the later influence from coverage changes.
+  for (const current of modules) {
+    await apply(fixture, "tdd", { kind: "tdd", file: current.testFile, parent: current.test }, { graph: graph(), decisions: [] },
+      testDesign.semantic.chunks.filter((chunk) => chunk.file === current.testFile));
+  }
+  expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm actual TDD").phase).toBe("tdd-confirm");
+  for (const [file, target, content] of [[IMPL_FILE, IMPL_ARTIFACT, IMPLEMENTATION], ...modules.map((current) => [current.testFile, current.artifact, TEST_PROGRAM])]) {
+    const prepared = data(await prepareGeneration({ project: fixture.project, tdd: file! }), "actual generation delivery");
+    if (prepared.mode !== "prepare") throw new Error("Generation returned a receipt before writing an artifact");
+    const artifact = path.join(fixture.project.cwd, target!); fs.mkdirSync(path.dirname(artifact), { recursive: true }); fs.writeFileSync(artifact, content!);
+    const receipt = data(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token, changedFiles: [target!] }), "actual generated result");
+    expect(receipt.mode).toBe("result");
+  }
+  expect(data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: VERSION } }), "actual generation records").check.passed).toBe(true);
+  return fixture;
+}
+
+function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, depth: 1 | 3) {
+  const parent = os.tmpdir();
+  let base: string | undefined;
+  let origin: { directory: string; fixture: Fixture; seed: Seed } | undefined;
+
+  afterAll(() => {
+    if (origin !== undefined) removeOwned(origin.directory);
+  });
+
+  return async <T>(work: (fixture: Fixture, seed: Seed) => Promise<T>): Promise<T> => withSandbox(async (sandbox) => {
+    if (origin === undefined) {
+      const fixture = await makeFixture(sandbox, depth);
+      const seed = await prepare(fixture);
+      const directory = fs.mkdtempSync(path.join(parent, "ait-acceptance-test-template-"));
+      // Retain both Git repositories and every original source byte in an unused copy.
+      origin = { directory, fixture, seed };
+      try {
+        fs.cpSync(sandbox.base, directory, { recursive: true, verbatimSymlinks: true });
+      } catch (error) {
+        removeOwned(directory);
+        origin = undefined;
+        throw error;
+      }
+    } else {
+      // Restore to the original absolute path. Project identity and command cwd are path-bound.
+      fs.cpSync(origin.directory, sandbox.base, { recursive: true, verbatimSymlinks: true });
+      expect(sandbox.project).toEqual(origin.fixture.project);
+    }
+    return work(structuredClone(origin.fixture), structuredClone(origin.seed));
+  }, () => {
+    // Successful cases remove this directory. A failed case keeps its original
+    // location and bytes for diagnostics, so the next case makes a new fixture.
+    if (base === undefined || fs.existsSync(base)) {
+      if (origin !== undefined) removeOwned(origin.directory);
+      origin = undefined;
+      base = fs.mkdtempSync(path.join(parent, "ait-acceptance-test-"));
+    } else {
+      fs.mkdirSync(base);
+    }
+    return base;
+  });
+}
+
+const rootFixture = fixtureTemplate(async () => undefined, 1);
+
+const layeredFixture = fixtureTemplate(async () => undefined, 3);
+
+async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1): Promise<T> {
+  return (depth === 1 ? rootFixture : layeredFixture)(work);
+}
+
+function readTrace<T>(file: string): T[] {
+  return fs.readFileSync(file, "utf8").trimEnd().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as T);
+}
+
+function events(fixture: Pick<Fixture, "project">): Event[] {
+  const file = path.join(fixture.project.cwd, "run-events.jsonl");
+  return fs.existsSync(file) ? readTrace<Event>(file) : [];
+}
+
+async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> = {}, version = VERSION) {
+  const shown = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "read graph run identities");
+  const snapshot = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }), "read exact planning snapshot");
+  const configuredRuns: Acceptance.TestRun[] = shown.scope.targets.flatMap((target) => target.requiredRuns.map((run) => {
+    const artifact = snapshot.semantic.artifacts.find((entry) => entry.tdd === run.testTdd);
+    if (artifact === undefined) throw new Error(`Required run ${run.id} has no actual test artifact`);
+    const behavior = behaviors[run.id] ?? {};
+    return { id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario, after: [], command: {
+      executable: process.execPath, args: [path.join(fixture.project.cwd, artifact.target), run.id, JSON.stringify(behavior),
+        ...(behavior.reporter === "joined" ? ["--reporter=json"] : behavior.reporter === "split" ? ["--reporter", "json"] : [])],
+      cwd: fixture.project.cwd, timeoutMs: behavior.timeoutMs ?? (behavior.mode === "wait" ? 150 : 10_000),
+      ...(behavior.env === undefined ? {} : { env: behavior.env }),
+    } };
+  }));
+  return { version, snapshot: snapshot.semantic, affected: [] as string[],
+    generation: data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: version } }), "real generation inputs"),
+    existing: data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version }), "real existing acceptance records").evidence,
+    configuredRuns, sources: data(await Acceptance.readAcceptanceSources({ project: fixture.project, version, configuredRuns }), "real execution sources") };
+}
+
+async function configure(fixture: Fixture, behaviors: Record<string, Behavior> = {}, label = "fixture acceptance", version = VERSION): Promise<Acceptance.Plan> {
+  const input = await planInput(fixture, behaviors, version); const plan = data(Acceptance.planAcceptance(input), "pure real-input plan");
+  const saved = data(await Acceptance.configureAcceptance({ project: fixture.project, command: label, plan }), "save canonical real plan");
+  expect(saved.check.passed, JSON.stringify(saved.check.issues)).toBe(true);
+  if (saved.plan === null) throw new Error("Configuration did not save its run plan");
+  return saved.plan;
+}
+
+async function configurePublic(fixture: Fixture, historicalControl = false, version = VERSION, controlAll = false,
+  commandSuffixes: Record<string, string> = {}): Promise<{ plan: Acceptance.Plan; publicPlan: Acceptance.NormalizedPublicAcceptancePlan }> {
+  const input = await planInput(fixture, {}, version);
+  const shell = process.platform === "win32" ? path.resolve(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe") : "/bin/sh";
+  const runs = input.configuredRuns.map((run) => ({ id: run.id, testChunkId: run.target,
+    command: `"${process.execPath}" "${run.command.args[0]}" "${run.id}" "{}"` + (historicalControl ? ' "--historical-control"' : "") + (controlAll ? ' "--continuity-control"' : "") + (commandSuffixes[run.id] ?? ""),
+    after: [] as string[], timeoutMs: 600_000 }));
+  input.configuredRuns = input.configuredRuns.map((run) => {
+    const request = runs.find((entry) => entry.id === run.id)!;
+    return { ...run, after: request.after, command: { executable: shell,
+      args: process.platform === "win32" ? ["/d", "/s", "/c", request.command] : ["-c", request.command], cwd: fixture.project.cwd, timeoutMs: request.timeoutMs } };
+  });
+  input.sources = data(await Acceptance.readAcceptanceSources({ project: fixture.project, version, configuredRuns: input.configuredRuns }), "public shell sources");
+  const plan = data(Acceptance.planAcceptance(input), "public exact shell plan");
+  const publicPlan: Acceptance.NormalizedPublicAcceptancePlan = { protocol: "spec-evolution/1", version, runs };
+  const saved = data(await Acceptance.configureAcceptance({ project: fixture.project, command: "actual public per-run shell plan", plan, publicPlan }), "persist exact public plan");
+  if (saved.plan === null) throw new Error("Public plan was not persisted");
+  return { plan: saved.plan, publicPlan };
+}
+
+function tree(root: string): [string, string][] {
+  const result: [string, string][] = [];
+  function visit(directory: string): void {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === ".git") continue;
+      const absolute = path.join(directory, entry.name), relative = path.relative(root, absolute).replace(/\\/g, "/");
+      if (entry.isDirectory()) visit(absolute); else result.push([relative, digest(fs.readFileSync(absolute))]);
+    }
+  }
+  visit(root); return result;
+}
+
+describe("unit_acceptance_planning | unit_acceptance_engine", () => {
+
+  it("keeps exact normalized public commands and distinguishes a plan without public text", { timeout: 180_000 }, async () => {
+    await withFixture(async (fixture) => {
+      await configure(fixture);
+      const savedPath = path.join(fixture.project.metaRoot, "acceptance", VERSION, "plan.local.json");
+      const legacyBytes = fs.readFileSync(savedPath);
+      expect(JSON.parse(legacyBytes.toString("utf8"))).not.toHaveProperty("publicPlan");
+      expect(data(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION }), "direct plan has no invented public text").publicPlan).toBeNull();
+      expect(fs.readFileSync(savedPath)).toEqual(legacyBytes);
+      const { plan, publicPlan } = await configurePublic(fixture);
+      const savedBytes = fs.readFileSync(savedPath), before = tree(fixture.base);
+      const view = data(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION }), "read exact public current view");
+      expect(view).toMatchObject({ version: VERSION, mode: "current", publicPlan });
+      expect(view.plan?.fingerprint).toBe(plan.fingerprint);
+      expect(view.scope.targets.flatMap((target) => target.requiredRuns.map((run) => run.id)).sort()).toEqual(plan.runs.map((run) => run.id).sort());
+      expect(view.publicPlan?.runs.every((run) => run.after.length === 0 && run.timeoutMs === 600_000)).toBe(true);
+      expect(plan.after.some((entry) => entry.prerequisites.length > 0)).toBe(true);
+      const malformed = [
+        { ...publicPlan, version: "v9.0" },
+        { ...publicPlan, runs: publicPlan.runs.slice(1) }, { ...publicPlan, runs: [...publicPlan.runs, publicPlan.runs[0]!] },
+        ...["command", "target", "timeout", "after", "unknown"].map((kind) => ({ ...publicPlan,
+          runs: publicPlan.runs.map((run, index) => index !== 0 ? run : kind === "command" ? { ...run, command: run.command + " different" }
+            : kind === "target" ? { ...run, testChunkId: "[TDD]-foreign:TEST" } : kind === "timeout" ? { ...run, timeoutMs: run.timeoutMs + 1 }
+              : kind === "after" ? { ...run, after: ["root_system_contract"] } : { ...run, unknown: true }) })),
+      ];
+      for (const request of malformed) failure(await Acceptance.configureAcceptance({ project: fixture.project,
+        command: "actual public per-run shell plan", plan, publicPlan: request as Acceptance.NormalizedPublicAcceptancePlan }));
+      expect(fs.readFileSync(savedPath)).toEqual(savedBytes);
+      failure(await Acceptance.readAcceptanceView({ project: fixture.project, version: "v9.0" }));
+      failure(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION, mode: "historical" }));
+      expect(tree(fixture.base)).toEqual(before);
+      expect(events(fixture)).toEqual([]);
+    });
+  });
+
+  it("plans from real sources without IO and rejects missing, duplicate, foreign and cyclic runs", { timeout: 120_000 }, async () => {
+    await withFixture(async (fixture) => {
+      const input = await planInput(fixture); const before = tree(fixture.project.cwd);
+      const planned = data(Acceptance.planAcceptance(input), "valid pure plan");
+      expect(planned.runs).toHaveLength(4); expect(planned.issues).toEqual([]); expect(planned.sources.artifacts).toHaveLength(2);
+      for (const source of planned.sources.artifacts) expect(source.sha256).toBe(digest(fs.readFileSync(path.join(fixture.project.cwd, source.path))));
+      const first = input.configuredRuns[0]!;
+      const invalid: Acceptance.TestRun[][] = [input.configuredRuns.slice(1), [...input.configuredRuns, first],
+        [{ ...first, id: "not-from-the-graph" }, ...input.configuredRuns.slice(1)],
+        input.configuredRuns.map((run) => run.id === "root_dogfood" ? { ...run, testTdd: "tdd/[TDD]-ghost.md" } : run),
+        input.configuredRuns.map((run) => run.id === "root_dogfood" ? { ...run, after: ["root_system_contract"] } : run.id === "root_system_contract" ? { ...run, after: ["root_dogfood"] } : run)];
+      for (const configuredRuns of invalid) failure(Acceptance.planAcceptance({ ...input, configuredRuns }), "ACCEPTANCE_PLAN_INVALID");
+      const pending = data(Acceptance.planAcceptance({ ...input, configuredRuns: [], sources: input.sources }), "explicitly pending empty configuration");
+      expect(data(Acceptance.verifyAcceptance({ plan: pending, evidence: [], currentFingerprint: pending.fingerprint }), "pending check").passed).toBe(false);
+      failure(Acceptance.planAcceptance({ ...input, generation: null as unknown as typeof input.generation }), "SOURCE_INVALID");
+      expect(tree(fixture.project.cwd)).toEqual(before);
+    });
+  });
+});

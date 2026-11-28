@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.48 规格对应的公开 Node 接口，包含按所选版本图格式使用的直接 TEST 制品。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.49 规格对应的公开 Node 接口，包含按所选版本读取有效图和使用直接 TEST 制品。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -164,7 +164,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | 场景 | 输入与判断 |
 | --- | --- |
 | 能力握手 | 调用 core.governance.getPolicy()；检查 capabilities 中 spec_evolution、structured_graph、layered_acceptance、scoped_revert、failure_details、interface_review、publication_details、legacy_migration 均为 1，package_version 是实际包版本。选择正文引用前检查 `context_references === 1`，按目标就绪状态安排受理前检查 `chunk_readiness === 1`。两项能力分别判断，缺省时继续按已支持的旧结果形状消费。 |
-| 图格式 | 使用 `version.create` 返回的 `graph_schema` 或 `core.version.status({version})` 查询版本格式。新建项目的空基线使用 `ait-specgraph/2`。已有项目普通开版沿用实际基线格式。旧 Node 图 `ait-specgraph/1` 由显式迁移工作版本转换，合入后成为正式基线。两个图格式的演进请求仍使用 `protocol:"spec-evolution/1"`。 |
+| 图格式 | 使用 `version.create` 返回的 `graph_schema` 或 `core.version.status({version})` 查询版本格式，并用同一 `version` 导出有效图。新建项目的空基线使用 `ait-specgraph/2`。已有项目普通开版沿用实际基线格式。旧 Node 图 `ait-specgraph/1` 由显式迁移工作版本转换，合入后成为正式基线。两个图格式的演进请求仍使用 `protocol:"spec-evolution/1"`。 |
 | 新建版本 | version.create({version}) 只建立版本；prd.create 的 analyze 开始完整 PRD 需求分析。init 只建立空规格状态，没有 PRD/FSD 样板、虚构关系或预建版本。 |
 | 旧项目迁移 | init/check/读取保持 legacy-v019。只有 migration.eligible=true、无活动版本、baseline_fingerprint 未漂移时，version.create 的 migration 才进入显式受控迁移；合入前不把候选 profile 写成已迁移基线。 |
 | PRD analyze | id 加 evolution:{protocol:'spec-evolution/1',kind:'analyze',userRequest}；返回本项目唯一现行 PRD 的完整正文、本轮用户原话、已有块 ID、图与 `context_token`。`userRequest` 必填，分析和提交使用同一原文。 |
@@ -1513,7 +1513,7 @@ export async function prepareReferencedBundle(
 
 #### 生成同一 TDD 的普通文件、单测及其模块验收文件
 
-`version` 取已完成 `tdd.confirm()` 的活动版本。`tddRootId` 取该版本普通 TDD 的根 ID，例如本轮 `tdd.create` 的 `written.id`。以下函数复用前文的 `readResult`。`generate` 是宿主的真实生成过程，须完整读取、核验交付，并仅修改该次 `target_file`。同一 TDD 的普通文件先生成，之后准备单测，使单测交付包含其当前实现。
+`version` 取已完成 `tdd.confirm()` 的活动版本。`tddRootId` 取该版本普通 TDD 的根 ID，例如本轮 `tdd.create` 的 `written.id`。示例通过根的入向 `details` 边定位叶职责，从叶职责的 `containingChunk` 取得所属 FSD 根，再按 `containingChunk` 找到两个 TEST。每个 TEST 的 `test_coverage` 给出被测对象和验收前置，它的 `artifact_binding` 给出该 TEST 自己的文件。以下函数复用前文的 `readResult`。`generate` 是宿主的真实生成过程，须完整读取、核验交付，并仅修改该次 `target_file`。同一 TDD 的普通文件先生成，之后准备单测，使单测交付包含其当前实现。
 
 ```ts
 import { Buffer } from "node:buffer";
@@ -1576,6 +1576,12 @@ export async function generateFileAndTests(
   if (confirmedRoot !== root.chunk_id) throw new Error("回执根与交付不匹配");
 
   for (const [test, ownerKind, target] of [[unit, "tdd-test", unitPath], [moduleTest, "fsd-test", modulePath]] as const) {
+    const coverage = test.metadata.test_coverage;
+    if (typeof coverage !== "object" || coverage === null ||
+        !("test" in coverage) || coverage.test !== test.chunk_id ||
+        !("kind" in coverage) || coverage.kind !== (ownerKind === "tdd-test" ? "unit" : "module")) {
+      throw new Error("缺少该 TEST 在所选图中的覆盖记录");
+    }
     const delivery = readResult(await core.delivery.prepare({ version, ownerChunkId: test.chunk_id }));
     checkDelivery(delivery, version, target);
     if (delivery.owner_kind !== ownerKind || delivery.owner_chunk_id !== test.chunk_id ||
@@ -1788,8 +1794,8 @@ export async function regenerateCandidate(
 | --- | --- |
 | 调用签名 | `core.graph.query(input: GraphQueryInput): R<DepsResult>` |
 | 调用与缺省语义 | `target: string`；`direction?: "in" \| "out" \| "both" = "both"`；`rels?: EdgeRel[]`，缺省不过滤；`version?: string`，默认活动版本、无活动版本时基线 |
-| 返回语义 | 当前基线叠加所选版本的直接邻边，默认活动版本/基线、双向、不过滤关系 |
-| 属主和覆盖 | 查询边只返回按方向及关系筛选的真实业务邻边。`ait-specgraph/2` 的 TEST 可以 `found:true` 且 `edges:[]`。通过同版 `graph.export({version}).data.specs[].metadata` 读取所属根、文件绑定与测试覆盖。 |
+| 返回语义 | 返回所选版本有效图中的直接邻边。增量版本以自身绑定的父基线与本版实际差异还原。省略 `version` 时查询活动版本，无活动版本时查询正式基线。 |
+| 属主和覆盖 | 查询边只返回按方向及关系筛选的真实业务邻边。`ait-specgraph/2` 的 TEST 可以 `found:true` 且 `edges:[]`。通过同版 `graph.export({version}).data.specs[].metadata` 读取 `containingChunk`、`artifact_binding` 和 `test_coverage`。 |
 | 错误、前置条件与副作用 | 只读；非法方向/关系 `USAGE_ERROR`，显式版本不存在 `VERSION_NOT_FOUND`，默认选择冲突 `ACTIVE_VERSION_CONFLICT` |
 | Node 用法 | `await core.graph.query({target:"[FSD]-product",direction:"both",includePendingOrigins:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait specgraph query <target> [--direction <in\|out\|both>] [--derives] [--decomposes] [--details] [--depends-on] [--version <v>] [--include-pending-origins]；ait deps <target> [--direction <in\|out\|both>]` |
@@ -1840,7 +1846,7 @@ export async function regenerateCandidate(
 | --- | --- |
 | 调用签名 | `core.graph.sync(): R<SpecGraph>` |
 | 调用与缺省语义 | 无额外缺省规则；输入按下表及该方法语义。 |
-| 返回语义 | 同步基线和未合入版本的存储图，返回基线图 |
+| 返回语义 | 同步基线和未合入版本的存储图，返回基线图。按实际版本格式维护图的派生表示。`ait-specgraph/2` 的属主和覆盖资料按节点身份保留。 |
 | 错误、前置条件与副作用 | 写图；可能报告 `GRAPH_UNREADABLE`、索引或内容错误；不应作为只读刷新 |
 | Node 用法 | `await core.graph.sync()`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait specgraph sync` |
@@ -1858,8 +1864,8 @@ export async function regenerateCandidate(
 | --- | --- |
 | 调用签名 | `core.graph.export(input?: GraphExportInput & { includePendingOrigins?: false }): R<SpecGraph>`<br>`core.graph.export(input: GraphExportInput): R<GraphExportResult>` |
 | 调用与缺省语义 | 省略 `version` 或使用 `"baseline"` 时读取正式基线。传 `vMAJOR.MINOR` 读取该版本的完整有效图。增量版由 AIT 基于该版本绑定的父基线和本版增量还原，空增量仍包含继承节点与边。旧完整格式按原版本读取。 |
-| 返回语义 | `SpecGraph` 包含所选有效节点和边，边的 `src`、`dst` 是对应节点的 `uri`。`graph.query` 按同版关系返回 chunk ID。显式 `includePendingOrigins:true` 返回 `GraphExportResult`，增加独立的原来源和原边。 |
-| 错误、前置条件与副作用 | 只读，不更新图或切换工作树。合法空基线返回空节点与边。损坏存储图返回 `GRAPH_UNREADABLE`，其他坏来源按 `SOURCE_INVALID`、`SOURCE_MISSING` 或 `READ_FAILED` 等实际错误定位。旧格式缺失存储图时可返回空图。使用 `version.status({version})` 的 `graph_schema` 读取所选版本的图格式。 |
+| 返回语义 | `SpecGraph` 包含有效节点和边。普通导出读取受管图记录，无需加载各规格的 Markdown 正文。边的 `src`、`dst` 是对应节点的 `uri`。`graph.query` 按同版关系返回 chunk ID。显式 `includePendingOrigins:true` 返回 `GraphExportResult`，增加独立的原来源和原边。 |
+| 错误、前置条件与副作用 | 只读，不更新图或切换工作树。合法空基线返回空节点与边。损坏存储图返回 `GRAPH_UNREADABLE`，所选版本已声明的父来源或本版差异缺失时返回具体的来源错误，其他读取失败按原错误定位，例如 `SOURCE_INVALID`、`SOURCE_MISSING` 或 `READ_FAILED`。旧格式缺失存储图时可返回空图。使用 `version.status({version})` 的 `graph_schema` 读取所选版本的图格式。 |
 | Node 用法 | `await core.graph.export({version:"v0.2",includePendingOrigins:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait specgraph export [--version <v>] [--include-pending-origins]` |
 
@@ -1873,8 +1879,8 @@ export async function regenerateCandidate(
 | data.version | `number` | 所有成功结果 | 存储图格式的数字版本，不是项目迭代版本。 |
 | data.updated | `string \| null` | 所有成功结果 | 索引/图最后记录更新时间，可能为 null；不是版本确认依据。 |
 | data.specs | `{ type: string; file: string; version: string; uri: string; title: string; chunk_id: string; metadata: Record<string, unknown>; }[]` | 所有成功结果 | 所选版本的有效节点，包含从绑定基线继承的成员。 |
-| data.specs[].metadata.role / containingChunk | `string` / `string \| null` | spec-evolution/1 节点 | 同一节点的 type 和 role 区分普通 TDD 根与 FSD 或 TDD 的 TEST。根的 containingChunk 为 null，其余为所属根 ID。节点所属规格由 file 取得。 |
-| data.specs[].metadata.artifact_binding | `{owner:string;target:string;tdd?:string}` | 该节点是文件属主时 | owner 等于这个节点的 chunk_id，target 是相对项目根的真实文件路径。原图含 tdd 规格路径。新图直接 TEST 由节点的 file 定位所属规格。CLI 用同一 specgraph export --version 读取，再将实际 chunk_id 传给 codegen prepare。 |
+| data.specs[].metadata.role / containingChunk | `string` / `string \| null` | spec-evolution/1 节点 | 同一节点的 type 和 role 区分普通 TDD 根与 FSD 或 TDD 的 TEST。根的 containingChunk 为 null，其余为所属根 ID。节点所属规格由 `file` 取得。`specs[].version` 表示节点来源，显式导出时的查询版本仍取 `version.create` 或 `version.status` 的 `data.version`。 |
+| data.specs[].metadata.artifact_binding | `{owner:string;target:string;tdd?:string}` | 该节点是文件属主时 | owner 等于这个节点的 chunk_id，target 是相对项目根的真实文件路径。原图含 `tdd` 规格路径。新图直接 TEST 由节点的 `file` 定位所属规格。`artifact_binding.target` 是由图确定的唯一制品路径，可传交付 API 的是该节点的 `chunk_id`。CLI 用同一 `specgraph export --version` 读取，再将实际 `chunk_id` 传给 `codegen prepare`。 |
 | data.specs[].metadata.test_coverage | `{test:string;kind:"module"\|"unit";subjects:string[];testTdds:string[];childTests:string[];unitTargets:string[];requiredRuns:{id:string;testTdd?:string;scenario:string\|null}[]}` | 有覆盖登记的 TEST | 新图 `testTdds` 为 `[]`，run 省略 `testTdd`。以 test 指明 TEST，subjects、childTests、unitTargets 与 requiredRuns 分别表示被测对象、子模块前置、文件单测前置及运行场景。文件属主使用同节点的 artifact_binding 查询。覆盖信息单独留在 metadata。 |
 | data.edges | `{ metadata: Record<string, unknown>; src: string; dst: string; rel: string; weight: number; }[]` | 所有成功结果 | 有效图关系，包含本版增删结果与仍有效的继承边。端点为 `specs[].uri`。 |
 | data.pending_origins | `PendingOriginView[]` | includePendingOrigins=true必有 | 同一选定版本未决原文件；缺省baseline不自动改成活动版本。 |

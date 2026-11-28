@@ -1,7 +1,5 @@
-// [TDD]-config_store v0.21
-// Layered project configuration. The candidate API reads exact bytes and proposes a
-// bounded local write without performing it; the legacy synchronous helpers remain
-// available for the v0.19-compatible callers.
+// [TDD]-config_store v0.49
+// Layered configuration reads and legacy synchronous accessors.
 
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -11,13 +9,10 @@ import { z } from "zod";
 import type * as Protocol from "../protocol/types.js";
 import type * as Configuration from "./config-types.js";
 import { readBytes } from "./io.js";
-import type { FileState, JsonValue, WriteSet } from "./types.js";
-import {
-  decodeRecord,
-  encodeRecord,
-  loadModel,
-  saveModel,
-} from "./yaml.js";
+import type { FileState, JsonValue } from "./types.js";
+import { decodeRecord, loadModel, saveModel } from "./yaml.js";
+
+export { proposeLocalConfiguration } from "./config-change.js";
 
 // v0.1 legacy declarations are retained because existing internal consumers import
 // them from this module. The spec-evolution/1 contracts live in config-types.ts.
@@ -55,11 +50,8 @@ const CONFIG_FILE = "config.yaml";
 const LOCAL_CONFIG_FILE = "config.local.yaml";
 const SHARED_PROJECT_FILE = "project-docs/.meta/config.yaml";
 const LOCAL_PROJECT_FILE = "project-docs/.meta/config.local.yaml";
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const ACCEPTANCE_KEYS = ["acceptance_command", "acceptanceCommand"] as const;
 const MACHINE_KEYS = ["skillDir", "cliPath", "wrapperPath"] as const;
-const LOCAL_PATCH_KEYS = [...ACCEPTANCE_KEYS, ...MACHINE_KEYS] as const;
-const LOCAL_PATCH_KEY_SET = new Set<string>(LOCAL_PATCH_KEYS);
 
 // Legacy schema: top-level object required, unknown keys retained.
 const LOOSE_OBJECT_SCHEMA = z.object({}).passthrough();
@@ -103,12 +95,6 @@ function configFailure(
 ): Protocol.Failure {
   return failure("CONFIG_UNREADABLE", `${file}: ${message}`, {
     file,
-    ...(field === undefined ? {} : { field }),
-  });
-}
-
-function patchFailure(message: string, field?: string): Protocol.Failure {
-  return failure("CONFIG_PATCH_INVALID", message, {
     ...(field === undefined ? {} : { field }),
   });
 }
@@ -165,11 +151,7 @@ function canonicalProject(value: unknown): Protocol.Result<Protocol.ProjectConte
       field: "project.metaRoot",
     });
   }
-  return success(Object.freeze({ cwd, docsRoot, metaRoot }));
-}
-
-function readonlyRecord(value: Record<string, JsonValue>): Readonly<Record<string, JsonValue>> {
-  return Object.freeze(value);
+  return success({ cwd, docsRoot, metaRoot });
 }
 
 function compare(left: string, right: string): number {
@@ -277,13 +259,13 @@ function artifactScopes(
       `${baseField}.exempt_test_splits`,
     );
     if (!exemptTestSplits.ok) return exemptTestSplits;
-    scopes.push(Object.freeze({
+    scopes.push({
       prefix: prefix.replace(/\/+$/, ""),
       parentSuffix,
       enforcement: enforcement.data,
-      exemptPaths: Object.freeze([...new Set(exemptPaths)].sort(compare)) as string[],
-      exemptTestSplits: Object.freeze(exemptTestSplits.data) as string[],
-    }));
+      exemptPaths: [...new Set(exemptPaths)].sort(compare),
+      exemptTestSplits: exemptTestSplits.data,
+    });
   }
   const unique = [...new Map(scopes.map((scope) => [JSON.stringify(scope), scope])).values()];
   unique.sort((left, right) => compare(left.prefix, right.prefix) || compare(JSON.stringify(left), JSON.stringify(right)));
@@ -331,34 +313,29 @@ function configuredPolicy(
   if (!derivesResidue.ok) return derivesResidue;
   const scopes = artifactScopes(values.artifact_scopes, file);
   if (!scopes.ok) return scopes;
-  return success(Object.freeze({
+  return success({
     generationReceipts: (receiptEnforcement ?? "report") as "report" | "block",
     targetFileExistence: targetFileExistence.data,
     derivesResidue: derivesResidue.data,
-    artifactScopes: Object.freeze(scopes.data) as Configuration.ArtifactScope[],
-  }));
+    artifactScopes: scopes.data,
+  });
 }
 
 function acceptanceCommand(
   values: Readonly<Record<string, JsonValue>>,
   file: string,
-  code: "CONFIG_UNREADABLE" | "CONFIG_PATCH_INVALID" = "CONFIG_UNREADABLE",
 ): Protocol.Result<string | null> {
   let command: string | null = null;
   for (const key of ACCEPTANCE_KEYS) {
     if (!Object.hasOwn(values, key)) continue;
     const value = values[key];
     if (value !== null && typeof value !== "string") {
-      return code === "CONFIG_PATCH_INVALID"
-        ? patchFailure(`${key} must be a string or null`, key)
-        : configFailure(file, `${key} must be a string or null`, key);
+      return configFailure(file, `${key} must be a string or null`, key);
     }
     const candidate = typeof value === "string" ? value.trim() : "";
     if (candidate.length === 0) continue;
     if (command !== null && command !== candidate) {
-      return code === "CONFIG_PATCH_INVALID"
-        ? patchFailure("acceptance_command and acceptanceCommand conflict")
-        : configFailure(file, "acceptance_command and acceptanceCommand conflict");
+      return configFailure(file, "acceptance_command and acceptanceCommand conflict");
     }
     command = candidate;
   }
@@ -394,7 +371,7 @@ function decodeLayerValues(
   const values = record as Record<string, JsonValue>;
   const valid = validateLayerValues(values, file);
   if (!valid.ok) return valid;
-  return success(readonlyRecord(values));
+  return success(values);
 }
 
 function layerFingerprint(
@@ -420,7 +397,7 @@ function assembleSnapshot(
   if (!sharedCommand.ok) return sharedCommand;
   const localCommand = acceptanceCommand(local.values, local.file);
   if (!localCommand.ok) return localCommand;
-  const effective = readonlyRecord({ ...shared.values, ...local.values });
+  const effective = { ...shared.values, ...local.values };
   const policy = configuredPolicy(effective, LOCAL_PROJECT_FILE);
   if (!policy.ok) return policy;
   const command = localCommand.data ?? sharedCommand.data;
@@ -429,7 +406,7 @@ function assembleSnapshot(
     : sharedCommand.data !== null
       ? "shared"
       : null;
-  return success(Object.freeze({
+  return success({
     project,
     profile,
     shared,
@@ -440,7 +417,7 @@ function assembleSnapshot(
     configuredPolicy: policy.data,
     strictCore: profile === "spec-evolution/1",
     fingerprint: layerFingerprint(profile, shared, local),
-  }));
+  });
 }
 
 function sameFileState(left: FileState, right: FileState): boolean {
@@ -471,22 +448,12 @@ function layerFromState(
   state: FileState,
 ): Protocol.Result<Configuration.Layer> {
   if (state.state === "absent") {
-    return success(Object.freeze({
-      file,
-      state: "absent" as const,
-      sha256: null,
-      values: readonlyRecord({}),
-    }));
+    return success({ file, state: "absent", sha256: null, values: {} });
   }
   if (state.state === "unreadable") return configFailure(file, state.issue.message);
   const values = decodeLayerValues(state.bytes, file);
   if (!values.ok) return values;
-  return success(Object.freeze({
-    file,
-    state: "loaded" as const,
-    sha256: state.sha256,
-    values: values.data,
-  }));
+  return success({ file, state: "loaded", sha256: state.sha256, values: values.data });
 }
 
 /** Read both configuration layers without writing, migrating, or invoking Git. */
@@ -540,263 +507,6 @@ export async function readConfiguration(input: {
     });
   }
   return assembleSnapshot(project.data, profile, shared.data, local.data);
-}
-
-function canonicalLayer(
-  value: unknown,
-  expectedFile: string,
-): Protocol.Result<Configuration.Layer> {
-  const record = dataRecord(value);
-  if (
-    record === null ||
-    !hasExactKeys(record, ["file", "state", "sha256", "values"]) ||
-    record.file !== expectedFile ||
-    (record.state !== "absent" && record.state !== "loaded")
-  ) {
-    return patchFailure(`snapshot layer is invalid for ${expectedFile}`, "snapshot");
-  }
-  if (
-    (record.state === "absent" && record.sha256 !== null) ||
-    (record.state === "loaded" &&
-      (typeof record.sha256 !== "string" || !SHA256_PATTERN.test(record.sha256)))
-  ) {
-    return patchFailure(`snapshot layer state/hash mismatch for ${expectedFile}`, "snapshot");
-  }
-  const encoded = encodeRecord({ format: "json", value: record.values as JsonValue });
-  if (!encoded.ok) return patchFailure(`snapshot values are invalid for ${expectedFile}`, "snapshot");
-  const decoded = decodeRecord({ format: "json", bytes: encoded.data.bytes });
-  if (!decoded.ok) return patchFailure(`snapshot values are invalid for ${expectedFile}`, "snapshot");
-  const valuesRecord = dataRecord(decoded.data.value);
-  if (valuesRecord === null) {
-    return patchFailure(`snapshot values must be an object for ${expectedFile}`, "snapshot");
-  }
-  if (record.state === "absent" && Object.keys(valuesRecord).length !== 0) {
-    return patchFailure(`absent snapshot layer must have empty values for ${expectedFile}`, "snapshot");
-  }
-  const values = readonlyRecord(valuesRecord as Record<string, JsonValue>);
-  const valid = validateLayerValues(values, expectedFile);
-  if (!valid.ok) return valid;
-  return success(Object.freeze({
-    file: expectedFile,
-    state: record.state,
-    sha256: record.sha256 as Protocol.Sha256 | null,
-    values,
-  }));
-}
-
-function canonicalSnapshot(value: unknown): Protocol.Result<Configuration.Snapshot> {
-  const record = dataRecord(value);
-  const fields = [
-    "project",
-    "profile",
-    "shared",
-    "local",
-    "effective",
-    "acceptanceCommand",
-    "acceptanceSource",
-    "configuredPolicy",
-    "strictCore",
-    "fingerprint",
-  ];
-  if (record === null || !hasExactKeys(record, fields)) {
-    return patchFailure("snapshot has an invalid shape", "snapshot");
-  }
-  const project = canonicalProject(record.project);
-  if (!project.ok) return patchFailure(project.error, "snapshot.project");
-  if (record.profile !== "legacy-v019" && record.profile !== "spec-evolution/1") {
-    return patchFailure("snapshot.profile is invalid", "snapshot.profile");
-  }
-  if (typeof record.fingerprint !== "string" || !SHA256_PATTERN.test(record.fingerprint)) {
-    return patchFailure("snapshot.fingerprint must be a SHA-256 value", "snapshot.fingerprint");
-  }
-  const shared = canonicalLayer(record.shared, SHARED_PROJECT_FILE);
-  if (!shared.ok) return shared;
-  const local = canonicalLayer(record.local, LOCAL_PROJECT_FILE);
-  if (!local.ok) return local;
-  const assembled = assembleSnapshot(project.data, record.profile, shared.data, local.data);
-  if (!assembled.ok) return assembled;
-  if (assembled.data.fingerprint !== record.fingerprint) {
-    return failure("STALE_INPUT", "snapshot fingerprint does not match its source layers", {
-      field: "snapshot.fingerprint",
-      retryable: true,
-    });
-  }
-  const suppliedDerived = encodeRecord({ format: "json", value: {
-    effective: record.effective,
-    acceptanceCommand: record.acceptanceCommand,
-    acceptanceSource: record.acceptanceSource,
-    configuredPolicy: record.configuredPolicy,
-    strictCore: record.strictCore,
-  } as unknown as JsonValue });
-  if (!suppliedDerived.ok) {
-    return patchFailure("snapshot derived values are not finite JSON data", "snapshot");
-  }
-  const actualDerived = encodeRecord({ format: "json", value: {
-    effective: assembled.data.effective,
-    acceptanceCommand: assembled.data.acceptanceCommand,
-    acceptanceSource: assembled.data.acceptanceSource,
-    configuredPolicy: assembled.data.configuredPolicy,
-    strictCore: assembled.data.strictCore,
-  } as unknown as JsonValue });
-  if (!actualDerived.ok) {
-    return patchFailure("snapshot derived values are invalid", "snapshot");
-  }
-  if (!Buffer.from(suppliedDerived.data.bytes).equals(Buffer.from(actualDerived.data.bytes))) {
-    return patchFailure("snapshot derived values do not match its source layers", "snapshot");
-  }
-  return assembled;
-}
-
-function canonicalPatch(value: unknown): Protocol.Result<Record<string, JsonValue>> {
-  const record = dataRecord(value);
-  if (record === null) return patchFailure("patch must be a plain object", "patch");
-  for (const key of Object.keys(record)) {
-    if (!LOCAL_PATCH_KEY_SET.has(key)) {
-      return patchFailure(`unknown local configuration key: ${key}`, `patch.${key}`);
-    }
-    const item = record[key];
-    if (item === undefined) continue;
-    if (key === "acceptance_command" || key === "acceptanceCommand") {
-      if (item !== null && typeof item !== "string") {
-        return patchFailure(`${key} must be a string, null, or undefined`, `patch.${key}`);
-      }
-    } else if (typeof item !== "string") {
-      return patchFailure(`${key} must be a string or undefined`, `patch.${key}`);
-    }
-  }
-  return success(Object.fromEntries(
-    Object.entries(record).filter(([, item]) => item !== undefined),
-  ) as Record<string, JsonValue>);
-}
-
-function changedLocalKeys(
-  before: Readonly<Record<string, JsonValue>>,
-  after: Readonly<Record<string, JsonValue>>,
-): string[] {
-  return LOCAL_PATCH_KEYS.filter((key) => {
-    const beforeHas = Object.hasOwn(before, key);
-    const afterHas = Object.hasOwn(after, key);
-    return beforeHas !== afterHas || (beforeHas && !Object.is(before[key], after[key]));
-  }).sort(compare);
-}
-
-function applyLocalPatch(
-  current: Readonly<Record<string, JsonValue>>,
-  patch: Record<string, JsonValue>,
-): Protocol.Result<Record<string, JsonValue>> {
-  const next: Record<string, JsonValue> = { ...current };
-  for (const key of MACHINE_KEYS) {
-    if (Object.hasOwn(patch, key)) next[key] = patch[key]!;
-  }
-  const hasSnake = Object.hasOwn(patch, "acceptance_command");
-  const hasCamel = Object.hasOwn(patch, "acceptanceCommand");
-  if (hasSnake || hasCamel) {
-    const command = acceptanceCommand(patch, LOCAL_PROJECT_FILE, "CONFIG_PATCH_INVALID");
-    if (!command.ok) return command;
-    delete next.acceptance_command;
-    delete next.acceptanceCommand;
-    if (hasSnake && hasCamel) {
-      next.acceptance_command = command.data ?? patch.acceptance_command!;
-    } else if (hasSnake) {
-      next.acceptance_command = patch.acceptance_command!;
-    } else {
-      next.acceptanceCommand = patch.acceptanceCommand!;
-    }
-  }
-  return success(next);
-}
-
-/** Build a before-bound local configuration write set without performing IO. */
-export function proposeLocalConfiguration(input: {
-  snapshot: Configuration.Snapshot;
-  patch: Configuration.LocalPatch;
-  expectedFingerprint: Protocol.Sha256;
-}): Protocol.Result<Configuration.Proposal> {
-  const record = dataRecord(input);
-  if (
-    record === null ||
-    !hasExactKeys(record, ["snapshot", "patch", "expectedFingerprint"])
-  ) {
-    return patchFailure(
-      "proposeLocalConfiguration requires snapshot, patch, and expectedFingerprint only",
-      "input",
-    );
-  }
-  if (
-    typeof record.expectedFingerprint !== "string" ||
-    !SHA256_PATTERN.test(record.expectedFingerprint)
-  ) {
-    return patchFailure("expectedFingerprint must be a SHA-256 value", "expectedFingerprint");
-  }
-  const snapshot = canonicalSnapshot(record.snapshot);
-  if (!snapshot.ok) return snapshot;
-  if (record.expectedFingerprint !== snapshot.data.fingerprint) {
-    return failure("STALE_INPUT", "expectedFingerprint does not match snapshot", {
-      field: "expectedFingerprint",
-      retryable: true,
-    });
-  }
-  const patch = canonicalPatch(record.patch);
-  if (!patch.ok) return patch;
-  const updated = applyLocalPatch(snapshot.data.local.values, patch.data);
-  if (!updated.ok) return updated;
-  let changedKeys = changedLocalKeys(snapshot.data.local.values, updated.data);
-  if (changedKeys.some((key) => ACCEPTANCE_KEYS.includes(key as typeof ACCEPTANCE_KEYS[number]))) {
-    changedKeys = [...new Set([
-      ...changedKeys,
-      ...ACCEPTANCE_KEYS.filter((key) => Object.hasOwn(patch.data, key)),
-    ])].sort(compare);
-  }
-  const emptyWrites: WriteSet = {
-    scope: { root: snapshot.data.project.cwd },
-    changes: [],
-  };
-  if (changedKeys.length === 0) {
-    return success(Object.freeze({
-      beforeFingerprint: snapshot.data.fingerprint,
-      after: snapshot.data,
-      writes: emptyWrites,
-      changedKeys: Object.freeze([]) as unknown as string[],
-    }));
-  }
-  const encoded = encodeRecord({ format: "yaml", value: updated.data });
-  if (!encoded.ok) {
-    return configFailure(LOCAL_PROJECT_FILE, "candidate local configuration is not encodable");
-  }
-  const decoded = decodeLayerValues(encoded.data.bytes, LOCAL_PROJECT_FILE);
-  if (!decoded.ok) return decoded;
-  const sha256 = createHash("sha256").update(encoded.data.bytes).digest("hex");
-  const local = Object.freeze({
-    file: LOCAL_PROJECT_FILE,
-    state: "loaded" as const,
-    sha256,
-    values: decoded.data,
-  });
-  const after = assembleSnapshot(
-    snapshot.data.project,
-    snapshot.data.profile,
-    snapshot.data.shared,
-    local,
-  );
-  if (!after.ok) return after;
-  const before = snapshot.data.local.state === "loaded"
-    ? { state: "loaded" as const, sha256: snapshot.data.local.sha256! }
-    : { state: "absent" as const };
-  const writes: WriteSet = {
-    scope: { root: snapshot.data.project.cwd },
-    changes: [{
-      path: LOCAL_PROJECT_FILE,
-      before,
-      action: "write",
-      bytes: encoded.data.bytes,
-    }],
-  };
-  return success(Object.freeze({
-    beforeFingerprint: snapshot.data.fingerprint,
-    after: after.data,
-    writes,
-    changedKeys: Object.freeze(changedKeys) as string[],
-  }));
 }
 
 // Legacy existence -> parse -> validate pipeline. Missing files remain legal empty

@@ -1837,25 +1837,15 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
       return { ...metadata, content, target_state } satisfies Public.MemoryDelivery;
     }
     const value = parsed as Public.GenerationReceiptInput;
-    const binding = take(await Generation.resolveGenerationToken({ project, generationToken: value.generationToken }));
-    const current = await snapshot(binding.version.kind === "version" ? binding.version.id : "baseline");
-    const { identity } = publicGenerationSource(current, binding);
     execution.effectsPossible = true;
-    const completed = await owner.completeGeneration({ project, generationToken: value.generationToken,
-      changedFiles: [binding.target], ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) });
-    let receipt: Generation.Receipt;
-    if (current.profile === "spec-evolution/1" && !completed.ok && completed.code === "GENERATION_INVALID" &&
-        completed.details?.effect === "none" && completed.error === "Delivery already has a receipt; prepare again for a new generation") {
-      // This rejection follows the completion owner's token, phase, action and source checks.
-      execution.effectsPossible = false;
-      receipt = await readRepeatedGenerationReceipt(project, current, binding, completed);
-    } else {
-      const result = take(completed);
-      if (result.mode !== "result") return rejected("SOURCE_INVALID", "Generation owner returned the wrong branch");
-      receipt = result.receipt;
-    }
+    const { receipt, artifact, graphSchema, contextSha256, repeated } = take(
+      await owner.registerGenerationReceiptForDelivery({ project, generationToken: value.generationToken,
+        ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) }),
+    );
+    execution.effectsPossible = !repeated;
+    const identity = publicReceiptOwnerIdentity(artifact, graphSchema);
     const common = { ...identity, version: receipt.version.kind === "version" ? receipt.version.id : null,
-      target_file: receipt.target, bundle_sha256: binding.contextSha256 };
+      target_file: receipt.target, bundle_sha256: contextSha256 };
     return receipt.artifactAction === "delete" ? { ...common, artifact_action: "delete", artifact_state: "absent", before_artifact_sha256: receipt.beforeArtifactSha256, deleted_at: receipt.createdAt }
       : { ...common, artifact_sha256: receipt.artifactSha256, generated_at: receipt.createdAt };
   }
@@ -1947,18 +1937,14 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   return null;
 }
 
-/** Return only a still-valid receipt from the token's exact ledger slot. */
-async function readRepeatedGenerationReceipt(project: Protocol.ProjectContext, snapshot: Specs.Snapshot,
-  binding: Generation.TokenBinding, duplicate: Protocol.Failure): Promise<Generation.Receipt> {
-  const records = take(await Generation.readGenerationRecords({ project, version: binding.version,
-    tdd: binding.ownerFile ?? binding.tdd, ...(binding.owner === undefined ? {} : { owner: binding.owner }),
-    target: binding.target, mode: "current", observed: { snapshot } }));
-  if (!records.check.passed) {
-    return take<Generation.Receipt>({ ...duplicate, details: { effect: "none", retryable: false, issues: records.check.issues } });
-  }
-  const receipt = records.receipts.find((entry) => entry.deliveryId === binding.deliveryId &&
-    entry.artifactAction === binding.artifactAction && records.ledger.activeIds.includes(entry.id));
-  return receipt ?? take<Generation.Receipt>(duplicate);
+/** Project the coordinator's already-validated artifact owner into the public graph shape. */
+function publicReceiptOwnerIdentity(artifact: Specs.ArtifactResolution,
+  graphSchema: Specs.Snapshot["graphSchema"]): Public.ArtifactOwnerIdentity {
+  if (graphSchema !== "ait-specgraph/2") return { tdd_root: artifact.owner };
+  const common = { owner_chunk_id: artifact.owner, owner_file: artifact.ownerFile! };
+  const kind = artifact.ownerKind!;
+  return kind === "tdd-root" ? { ...common, tdd_root: artifact.owner, owner_kind: kind }
+    : { ...common, owner_kind: kind };
 }
 
 /** Resolve the delivery's recorded owner and its actual source document in the selected graph. */

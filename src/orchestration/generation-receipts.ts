@@ -10,9 +10,7 @@ import {
   VersionMetaSchema,
   SpecsSnapshotSchema,
   SpecsSelectedRetirementSourceSchema,
-  ArtifactOriginalsSchema,
   ChangeRecordSchema,
-  type ArtifactOriginals,
   hashSnapshot,
   type GenerationArtifactState,
   type GenerationDeliveryInput,
@@ -29,8 +27,8 @@ import {
 import { ChunkParseError, createChunkReader, parseText, type ChunkReader } from "../doc-model/chunk-parser.js";
 import {
   createSourceResolver,
-  resolveRetiringSourceProfile,
   resolveSources,
+  type Bundle as GenerationSources,
   type ResolveInput,
   type SourceResolver,
 } from "../context/sources.js";
@@ -78,6 +76,32 @@ import {
   type LayerConfirmedGraph,
 } from "../versioning/version-manager.js";
 import { applyFileSets } from "../transactions/mutations.js";
+import {
+  inspectArtifactFact,
+  inspectRawArtifactFact,
+  readMigrationCatalog,
+  readSelectedMigrationArtifactSource,
+  type MigrationSourceReads,
+  type RawArtifactFact,
+} from "./generation-artifact.js";
+import {
+  originalRef,
+  planOriginals,
+  readOriginals,
+  resolveRetiringBeforeSnapshot,
+  type ArtifactOriginalIndex,
+} from "./generation-restore.js";
+
+export { inspectArtifact, readMigrationArtifactSource } from "./generation-artifact.js";
+export type { ArtifactState, MigrationArtifactSource, RawArtifactFact } from "./generation-artifact.js";
+export {
+  planArtifactRestore,
+  planVersionArtifacts,
+  proposeGenerationInvalidation,
+  readVersionArtifacts,
+  resolveRetiringBeforeSnapshot,
+} from "./generation-restore.js";
+export type { Invalidations, PreparedArtifactRestore, PreparedVersionArtifacts } from "./generation-restore.js";
 
 export type GenerationErrorCode =
   | "GENERATION_TOKEN_INVALID"
@@ -715,7 +739,6 @@ export function invalidateGeneration(root: ProjectRoot, version: string): void {
 
 
 // Ordinary generation evidence and this round's selected artifact originals.
-export type ArtifactState = ArtifactText;
 interface GenerationOwnerFields {
   tdd?: Protocol.SpecFile;
   owner?: Protocol.ChunkId;
@@ -723,7 +746,7 @@ interface GenerationOwnerFields {
 }
 const GENERATION_RECORD_PROTOCOL = "generation/1" as const;
 
-function recordSpecFile(value: { tdd?: Protocol.SpecFile | undefined; ownerFile?: Protocol.SpecFile | undefined }): Protocol.SpecFile {
+export function recordSpecFile(value: { tdd?: Protocol.SpecFile | undefined; ownerFile?: Protocol.SpecFile | undefined }): Protocol.SpecFile {
   return (value.ownerFile ?? value.tdd)!;
 }
 
@@ -787,7 +810,6 @@ export interface Records {
   deliveries: DeliveryRecord[]; receipts: Receipt[]; reuses: ArtifactReuseRecord[];
   check: Protocol.CheckReport; ledger: Evidence.LedgerSnapshot<Evidence.EvidenceVersion>;
 }
-export interface Invalidations { ids: string[]; reason: string; writes: Foundation.WriteSet }
 export interface GenerationTokenPayload {
   schema: "ait-generation-token/2"; projectKey: Protocol.Sha256;
   version: Protocol.VersionRef; deliveryId: string;
@@ -841,25 +863,6 @@ export interface PreparedArtifactReuses {
   targets?: ArtifactConfirmationTarget[];
   writes: Foundation.WriteSet;
 }
-export interface PreparedVersionArtifacts {
-  project: Protocol.ProjectContext; version: Protocol.VersionId;
-  originals: ArtifactOriginals; writes: Foundation.WriteSet;
-}
-export interface PreparedArtifactRestore {
-  project: Protocol.ProjectContext; version: Protocol.VersionRef; writes: Foundation.WriteSet;
-  affectedTdds: Protocol.SpecFile[]; invalidations: Invalidations; invalidateDeliveryIds: string[];
-}
-export type RawArtifactFact =
-  | { state: "absent"; target: Protocol.ProjectPath }
-  | { state: "loaded"; target: Protocol.ProjectPath; bytes: Uint8Array; sha256: Protocol.Sha256; mode: number };
-type ArtifactFact = Extract<RawArtifactFact,{state:"absent"}>
-  | (Extract<RawArtifactFact,{state:"loaded"}> & { content: string });
-export interface MigrationArtifactSource {
-  path: Protocol.ProjectPath; hostCommit: string; baselineFingerprint: Protocol.Sha256;
-  originFingerprint: Protocol.Sha256;
-  original: { state: "loaded"; bytes: Uint8Array; sha256: Protocol.Sha256; mode: number };
-  current: RawArtifactFact; originalBytesMatch: boolean;
-}
 const GENERATION_RULE_VERSION = "spec-evolution/1" as const;
 const GENERATION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const GENERATION_VERSION_PATTERN = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
@@ -867,13 +870,19 @@ const GENERATION_SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const GENERATION_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 const TOKEN_V2_PATTERN = /^gen-v2\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})$/;
 type GenerationSourceContext = Pick<GenerationContext, "items" | "owner" | "ownerFile" | "target" | "retirementSource" | "testedArtifact">
-  & { tdd: Protocol.SpecFile };
+  & { tdd: Protocol.SpecFile; confirmedPrdChanges?: readonly PrdChange[] };
 
 function deliverySourceContext(context: GenerationContext): GenerationSourceContext {
-  return { ...context, tdd: recordSpecFile(context) };
+  const { items, owner, ownerFile, target, retirementSource, testedArtifact } = context;
+  return { items, target, tdd: recordSpecFile(context),
+    ...(owner === undefined ? {} : { owner }),
+    ...(ownerFile === undefined ? {} : { ownerFile }),
+    ...(retirementSource === undefined ? {} : { retirementSource }),
+    ...(testedArtifact === undefined ? {} : { testedArtifact }),
+  };
 }
 
-function selectedRetirementSource(snapshot: Specs.Snapshot, tdd: string, target?: string, validatedSnapshot?: true): Protocol.Result<Specs.SelectedRetirementSource | undefined> {
+export function selectedRetirementSource(snapshot: Specs.Snapshot, tdd: string, target?: string, validatedSnapshot?: true): Protocol.Result<Specs.SelectedRetirementSource | undefined> {
   let value = snapshot;
   if (validatedSnapshot !== true) {
     const parsed = SpecsSnapshotSchema.safeParse(snapshot);
@@ -1139,44 +1148,6 @@ async function loadedBytes(project: Protocol.ProjectContext, file: string): Prot
     {file,...(state.data.state === "unreadable" ? {issues:[state.data.issue]} : {})});
   return resultSuccess(state.data.bytes);
 }
-async function inspectRawArtifactFact(project: Protocol.ProjectContext, targetValue: string): Protocol.AsyncResult<RawArtifactFact> {
-  const target = normalizeProjectPath(project,targetValue,"target");
-  if (!target.ok) return target;
-  const state = await readBytes({scope:{root:project.cwd},path:target.data});
-  if (!state.ok) return state;
-  if (state.data.state === "absent") return resultSuccess({state:"absent",target:target.data});
-  if (state.data.state === "unreadable") return resultFailure("READ_FAILED",state.data.issue.message,{file:target.data,issues:[state.data.issue]});
-  try {
-    const stat = await fs.promises.lstat(path.resolve(project.cwd,...target.data.split("/")));
-    if (!stat.isFile() || stat.isSymbolicLink()) return resultFailure("SOURCE_INVALID","Artifact must be a regular file",{file:target.data});
-    return resultSuccess({state:"loaded",target:target.data,bytes:new Uint8Array(state.data.bytes),
-      sha256:state.data.sha256,mode:stat.mode & 0o777});
-  } catch (error) { return resultFailure("READ_FAILED","Unable to read artifact mode: " + String(error),{file:target.data}); }
-}
-async function inspectArtifactFact(project: Protocol.ProjectContext,target:string): Protocol.AsyncResult<ArtifactFact> {
-  const raw = await inspectRawArtifactFact(project,target);
-  if (!raw.ok) return raw;
-  if (raw.data.state === "absent") return resultSuccess(raw.data);
-  try { return resultSuccess({...raw.data,content:new TextDecoder("utf-8",{fatal:true}).decode(raw.data.bytes)}); }
-  catch { return resultFailure("SOURCE_INVALID","Artifact is not UTF-8: " + target,{file:target}); }
-}
-export async function inspectArtifact(input:{project:Protocol.ProjectContext;target:Protocol.ProjectPath}):Protocol.AsyncResult<ArtifactState> {
-  const object=plainRecord(input);
-  if(object===null || !exactKeys(object,["project","target"])) return resultFailure("USAGE_ERROR","inspectArtifact requires project and target");
-  const target=normalizeProjectPath(input.project,input.target,"target"); if(!target.ok) return target;
-  const state=await readBytes({scope:{root:input.project.cwd},path:target.data}); if(!state.ok)return state;
-  if(state.data.state==="absent")return resultSuccess({state:"absent",target:target.data});
-  if(state.data.state==="unreadable")return resultSuccess({state:"unreadable",target:target.data,issue:state.data.issue});
-  try {
-    const stat=await fs.promises.lstat(path.resolve(input.project.cwd,...target.data.split("/")));
-    if(!stat.isFile() || stat.isSymbolicLink())throw new Error("Artifact must be a regular file");
-    return resultSuccess({state:"loaded",target:target.data,bytes:new Uint8Array(state.data.bytes),
-      mode:stat.mode & 0o777,content:new TextDecoder("utf-8",{fatal:true}).decode(state.data.bytes),sha256:state.data.sha256});
-  } catch(error) {return resultSuccess({state:"unreadable",target:target.data,issue:generationIssue("SOURCE_INVALID","Artifact is not readable UTF-8: " + String(error),{file:target.data})});}
-}
-function factBefore(fact:RawArtifactFact):Foundation.Before {
-  return fact.state==="absent"?{state:"absent"}:{state:"loaded",sha256:fact.sha256};
-}
 function combineWrites(project:Protocol.ProjectContext,sets:Foundation.WriteSet[]):Protocol.Result<Foundation.WriteSet> {
   const changes=new Map<string,Foundation.Write>();
   for(const set of sets) {
@@ -1411,6 +1382,11 @@ function generationClosureProjection(input: {
   });
 }
 
+interface GenerationManifestReads {
+  configuration?: Configuration.Snapshot;
+  round?: { instanceId: string; tddEpoch: number };
+}
+
 async function generationManifest(input: {
   snapshot: Specs.Snapshot;
   context: GenerationSourceContext;
@@ -1421,25 +1397,27 @@ async function generationManifest(input: {
   legacyDesign?: boolean;
   effectiveDesign?: true;
   artifactFor?: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
+  analysis?: GenerationAnalysisReads;
+  observedReads?: GenerationManifestReads;
 }): Protocol.AsyncResult<Evidence.Manifest> {
   const effective = input.legacyDesign !== true &&
     (input.effectiveDesign === true || generationUsesEffectiveSources(input.snapshot, input.context));
-  const configuration = input.policy === undefined && input.configuration === undefined ? await readConfiguration({
-    project: input.snapshot.project,
-    profile: input.snapshot.profile,
-  }) : null;
-  if (configuration !== null && !configuration.ok) return configuration;
+  let configuration = input.configuration ?? input.observedReads?.configuration;
+  if (input.policy === undefined && configuration === undefined) {
+    const read = await readConfiguration({ project: input.snapshot.project, profile: input.snapshot.profile });
+    if (!read.ok) return read;
+    configuration = read.data;
+    if (input.observedReads !== undefined) input.observedReads.configuration = configuration;
+  }
   const closure = generationClosureProjection({ ...input, ...(effective ? { effective: true as const } : {}) });
   if (!closure.ok) return closure;
   const sources = new Map<string, Evidence.SourceEntry>();
+  const sourceKey = (entry: Evidence.SourceEntry) => canonical([
+    entry.kind, entry.id, entry.view, entry.projection,
+    entry.version === null ? null : versionProjection(entry.version),
+  ]);
   const add = (entry: Evidence.SourceEntry): Protocol.Result<null> => {
-    const key = canonical([
-      entry.kind,
-      entry.id,
-      entry.view,
-      entry.projection,
-      entry.version === null ? null : versionProjection(entry.version),
-    ]);
+    const key = sourceKey(entry);
     const existing = sources.get(key);
     if (existing !== undefined &&
         (existing.state !== entry.state || existing.sha256 !== entry.sha256)) {
@@ -1449,8 +1427,11 @@ async function generationManifest(input: {
     return resultSuccess(null);
   };
   const items = effective ? effectiveGenerationItems(input.snapshot, input.context) : input.context.items;
+  const migrationPrd = input.snapshot.graphSchema === "ait-specgraph/2" &&
+    input.snapshot.migration?.targetGraphSchema === "ait-specgraph/2" && input.snapshot.version.kind === "version";
+  const prdInputs = new Map<string, { entry: Evidence.SourceEntry; items: GenerationContext["items"] }>();
   for (const item of items) {
-    const primary = add({
+    const entry: Evidence.SourceEntry = {
       kind: "chunk",
       id: item.source.chunk,
       view: item.view,
@@ -1458,8 +1439,18 @@ async function generationManifest(input: {
       version: copyProtocolVersion(item.source.version),
       state: "loaded",
       sha256: item.source.sha256,
-    });
-    if (!primary.ok) return primary;
+    };
+    if (migrationPrd && item.projection === "full" && item.coveredChunks.length === 0 &&
+        item.source.file.startsWith("prd/") && item.roles.includes("requirement") &&
+        sameProtocolVersion(item.source.version, input.snapshot.version)) {
+      const key = sourceKey(entry);
+      const group = prdInputs.get(key);
+      if (group === undefined) prdInputs.set(key, { entry, items: [item] });
+      else group.items.push(item);
+    } else {
+      const primary = add(entry);
+      if (!primary.ok) return primary;
+    }
     for (const covered of item.coveredChunks) {
       const coveredResult = add({
         kind: "chunk",
@@ -1472,6 +1463,41 @@ async function generationManifest(input: {
       });
       if (!coveredResult.ok) return coveredResult;
     }
+  }
+  let confirmed = input.context.confirmedPrdChanges;
+  for (const [key, group] of prdInputs) {
+    const { entry, items: bodies } = group;
+    if (bodies.every(item => item.source.sha256 === entry.sha256)) {
+      const first = bodies[0]!;
+      if (bodies.some(item => item.source.file !== first.source.file || item.content !== first.content))
+        return resultFailure("SOURCE_INVALID", `Generation source identity conflicts: ${entry.id}`);
+      const single = add(entry);
+      if (!single.ok) return single;
+      continue;
+    }
+    if (sources.has(key)) return resultFailure("SOURCE_INVALID", `Generation source identity conflicts: ${entry.id}`);
+    if (confirmed === undefined) {
+      const read = await generationPrdChanges(input.snapshot, input.analysis);
+      if (!read.ok) return read;
+      confirmed = read.data ?? [];
+    }
+    // The registry has one entry per chunk/view/version. Bind the colliding bodies as a record
+    // of the actual confirmation and batch identities under the original chunk and view.
+    const records = new Set<string>();
+    for (const item of bodies) {
+      const matches = confirmed.filter(change => {
+        const body = item.view === "before" ? change.before : change.after;
+        return body !== null && change.chunk === item.source.chunk && body.content === item.content &&
+          canonical(body.source) === canonical(item.source);
+      });
+      if (matches.length === 0 || digest(item.content) !== item.source.sha256)
+        return resultFailure("SOURCE_INVALID", `Generation source identity conflicts: ${entry.id}`);
+      for (const { confirmationId, batchId } of matches) {
+        records.add(canonical({ confirmationId, batchId, source: item.source }));
+      }
+    }
+    const grouped = add({ ...entry, kind: "graph", projection: "record", sha256: digest(canonical([...records].sort(compare))) });
+    if (!grouped.ok) return grouped;
   }
   const testedTarget = testedArtifactTarget(input.snapshot, input.context);
   if (!testedTarget.ok) return testedTarget;
@@ -1517,15 +1543,16 @@ async function generationManifest(input: {
     projection: "record",
     version: null,
     state: "loaded",
-    sha256: input.policy?.sha256 ?? generationPolicyFingerprint(input.configuration ?? configuration!.data, input.context.target),
+    sha256: input.policy?.sha256 ?? generationPolicyFingerprint(configuration!, input.context.target),
   });
   if (!policy.ok) return policy;
   if (input.snapshot.version.kind === "version") {
-    let round=input.round;
-    if(round===undefined){
-      const lifecycle = await readLayerRound({project:input.snapshot.project,version:input.snapshot.version.id});
+    let round = input.round ?? input.observedReads?.round;
+    if (round === undefined) {
+      const lifecycle = await readLayerRound({ project: input.snapshot.project, version: input.snapshot.version.id });
       if (!lifecycle.ok) return lifecycle;
-      round=lifecycle.data;
+      round = lifecycle.data;
+      if (input.observedReads !== undefined) input.observedReads.round = round;
     }
     const bound=add({kind:"graph",id:"generation-instance",view:"current",projection:"record",
       version:copyProtocolVersion(input.snapshot.version),state:"loaded",
@@ -1569,6 +1596,7 @@ async function generationSourceContext(
   resolver?: SourceResolver,
   owner?: Protocol.ChunkId,
   analysis?: GenerationAnalysisReads,
+  observed?: ReceiptSourceObservation,
 ): Protocol.AsyncResult<GenerationSourceContext> {
   const bindings = snapshot.artifacts.filter((binding) => binding.target === target &&
     (owner === undefined ? bindingOwnerFields(snapshot, binding).tdd === tdd :
@@ -1582,6 +1610,10 @@ async function generationSourceContext(
     ...(owner === undefined ? {} : { owner }), ...(prdChanges.data === undefined ? {} : { prdChanges: prdChanges.data }) };
   const sources = resolver === undefined ? resolveSources({ current: snapshot, ...request }) : resolver.resolve(request);
   if (!sources.ok) return sources;
+  if (observed !== undefined) {
+    observed.selectedSources = sources.data;
+    if (prdChanges.data !== undefined) observed.prdChanges = prdChanges.data;
+  }
   return resultSuccess({
     items: sources.data.items.map((item) => ({
       source: {
@@ -1604,6 +1636,7 @@ async function generationSourceContext(
     tdd,
     target,
     ...(owner === undefined ? {} : { owner, ownerFile: tdd }),
+    ...(prdChanges.data === undefined ? {} : { confirmedPrdChanges: prdChanges.data }),
   });
 }
 
@@ -1825,7 +1858,7 @@ async function artifactReuseCandidates(
   return resultSuccess(candidates);
 }
 
-function retiringBindingFile(slice: Specs.RetiringSlice, binding: Specs.ArtifactBinding): Protocol.SpecFile | undefined {
+export function retiringBindingFile(slice: Specs.RetiringSlice, binding: Specs.ArtifactBinding): Protocol.SpecFile | undefined {
   return binding.tdd ?? slice.chunks.find(chunk => chunk.id === binding.owner)?.file;
 }
 
@@ -2335,14 +2368,14 @@ async function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selecte
 
 /** Validate the actual reference before checking whether a prior retained decision still applies. */
 async function readOrdinaryAcceptedGenerationSource(snapshot: Specs.Snapshot, selected: LayerAcceptedFile,
-  tddEpoch: number, reads: GenerationAnalysisReads): Protocol.AsyncResult<Specs.Snapshot | null> {
+  epoch: number, reads: GenerationAnalysisReads): Protocol.AsyncResult<Specs.Snapshot | null> {
   if (snapshot.version.kind !== "version") return resultFailure("USAGE_ERROR", "Accepted analysis requires a working version");
-  if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > tddEpoch)) {
-    return resultFailure("SOURCE_INVALID", "Retained analysis has an invalid TDD epoch", { file: selected.file });
+  if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > epoch)) {
+    return resultFailure("SOURCE_INVALID", `Retained analysis has an invalid ${selected.layer.toUpperCase()} epoch`, { file: selected.file });
   }
   const current = await currentAnalysisSnapshot(snapshot, reads);
   if (!current.ok) return current;
-  const priorEpoch = selected.batchId === null && selected.retainedEpoch !== tddEpoch;
+  const priorEpoch = selected.batchId === null && selected.retainedEpoch !== epoch;
   const reference = selected.source;
   const key = canonical(reference);
   reads.accepted ??= new Map();
@@ -2352,9 +2385,10 @@ async function readOrdinaryAcceptedGenerationSource(snapshot: Specs.Snapshot, se
       current.data, priorEpoch ? "historical" : "current")
     : resultSuccess(cached);
   if (!source.ok) return source;
-  if (priorEpoch) {
+  // Direct FSD TEST retention is checked against its effective FSD confirmation by the target planner.
+  if (priorEpoch && selected.layer === "tdd") {
     if (snapshot.migration !== undefined || snapshot.profile !== GENERATION_RULE_VERSION ||
-        !hasOrdinaryTddWritesSinceAcceptance(selected, tddEpoch, current.data.history)) return resultSuccess(null);
+        !hasOrdinaryTddWritesSinceAcceptance(selected, epoch, current.data.history)) return resultSuccess(null);
     const matches = await retainedGenerationDesignMatches(snapshot, selected, source.data, reads);
     if (!matches.ok) return matches;
     if (!matches.data) return resultSuccess(null);
@@ -3041,7 +3075,7 @@ function payloadProjection(value:GenerationEvidencePayload):Foundation.JsonValue
 }
 function encodeGenerationPayload(value:GenerationEvidencePayload):Uint8Array{return canonicalBytes(payloadProjection(value));}
 /** Historical execution fields remain in their original bytes and are never consulted. */
-function decodeGenerationPayload(record:Evidence.Record<Evidence.EvidenceVersion>):Protocol.Result<GenerationEvidencePayload|null> {
+export function decodeGenerationPayload(record:Evidence.Record<Evidence.EvidenceVersion>):Protocol.Result<GenerationEvidencePayload|null> {
   let value:unknown;
   try{value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(record.payload));}
   catch{return resultFailure("SOURCE_INVALID","Generation payload is not UTF-8 JSON: " + record.id);}
@@ -3631,7 +3665,17 @@ export async function readGenerationRecords(input:{
     return resultFailure("USAGE_ERROR","observed requires only snapshot");
   const version=parseVersionRef(input.version,"version");if(!version.ok)return version;
   const decoded=await readDecodedGenerationLedger({project:input.project,version:version.data});if(!decoded.ok)return decoded;
-  const selected = decoded.data.entries.filter(entry => {
+  return readSelectedGenerationRecords(input, version.data, decoded.data);
+}
+
+interface GenerationRecordSelection {
+  tdd?: Protocol.SpecFile | undefined;
+  owner?: Protocol.ChunkId;
+  target?: Protocol.ProjectPath;
+}
+
+function projectGenerationRecords(decoded: DecodedGenerationLedger, input: GenerationRecordSelection) {
+  const selected = decoded.entries.filter(entry => {
     const result = generationResult(entry.payload);
     return (input.tdd === undefined || recordSpecFile(result) === input.tdd) &&
       (input.owner === undefined || result.owner === input.owner) &&
@@ -3643,7 +3687,7 @@ export async function readGenerationRecords(input:{
     else if(entry.payload.type==="receipt")receipts.push({...entry.payload.receipt,active:entry.active} as Receipt);
     else reuses.push({...entry.payload.reuse,active:entry.active});
   }
-  const deliveryById=new Map(decoded.data.entries.filter(entry=>entry.payload.type==="delivery").map(entry=>[entry.record.id,entry]));
+  const deliveryById=new Map(decoded.entries.filter(entry=>entry.payload.type==="delivery").map(entry=>[entry.record.id,entry]));
   for(const entry of selected){
     if(entry.payload.type!=="receipt")continue;
     const receipt=entry.payload.receipt,parent=deliveryById.get(receipt.deliveryId);
@@ -3664,13 +3708,28 @@ export async function readGenerationRecords(input:{
       receipts.filter(entry=>entry.active && entry.deliveryId===delivery.id).length>1)
       issues.push(generationIssue("SOURCE_INVALID","Multiple active generation records for target",{file:delivery.target}));
   }
+  return { selected, deliveries, receipts, reuses, issues, deliveryById };
+}
+
+async function readSelectedGenerationRecords(
+  input: GenerationRecordSelection & {
+    project: Protocol.ProjectContext;
+    mode?: "current" | "historical";
+    observed?: { snapshot: Specs.Snapshot };
+  },
+  version: Protocol.VersionRef,
+  decoded: DecodedGenerationLedger,
+  receiptObservation?: ReceiptObservationData,
+): Protocol.AsyncResult<Records> {
+  const { selected, deliveries, receipts, reuses, issues, deliveryById } = projectGenerationRecords(decoded, input);
   if((input.mode ?? "current")==="current"){
     let snapshot:Protocol.Result<Specs.Snapshot>;
-    if(input.observed===undefined)snapshot=await snapshotForRecords(input.project,version.data);
+    if (receiptObservation !== undefined) snapshot = resultSuccess(receiptObservation.mutation.semantic);
+    else if(input.observed===undefined)snapshot=await snapshotForRecords(input.project,version);
     else{
       const parsed=SpecsSnapshotSchema.safeParse(input.observed.snapshot);
       if(!parsed.success)return resultFailure("SOURCE_INVALID","Observed generation snapshot is invalid");
-      if(!sameProjectContext(input.project,parsed.data.project) || !sameProtocolVersion(version.data,parsed.data.version))
+      if(!sameProjectContext(input.project,parsed.data.project) || !sameProtocolVersion(version,parsed.data.version))
         return resultFailure("STALE_INPUT","Observed generation snapshot belongs to another project or version");
       const {revision:storedRevision,...body}=parsed.data;
       const revision=hashSnapshot(body);if(!revision.ok)return revision;
@@ -3679,19 +3738,35 @@ export async function readGenerationRecords(input:{
     }
     if(!snapshot.ok)return snapshot;
     const resolver=createSourceResolver({current:snapshot.data});if(!resolver.ok)return resolver;
-    const configuration=await readConfiguration({project:input.project,profile:snapshot.data.profile});if(!configuration.ok)return configuration;
-    const round=version.data.kind==="version"?await readLayerRound({project:input.project,version:version.data.id}):null;
+    const manifestReads = receiptObservation?.manifestReads;
+    const configuration = manifestReads?.configuration === undefined
+      ? await readConfiguration({ project: input.project, profile: snapshot.data.profile })
+      : resultSuccess(manifestReads.configuration);
+    if (!configuration.ok) return configuration;
+    const round = manifestReads?.round !== undefined ? resultSuccess(manifestReads.round)
+      : version.kind === "version" ? await readLayerRound({ project: input.project, version: version.id }) : null;
     if(round!==null&&!round.ok)return round;
-    const sourceReads:MigrationSourceReads|undefined=snapshot.data.migration!==undefined && version.data.kind==="version" && round?.ok
-      ? {project:input.project,version:version.data.id,instanceId:round.data.instanceId,migration:snapshot.data.migration}:undefined;
+    const sourceReads:MigrationSourceReads|undefined=snapshot.data.migration!==undefined && version.kind==="version" && round?.ok
+      ? {project:input.project,version:version.id,instanceId:round.data.instanceId,migration:snapshot.data.migration}:undefined;
     const facts=new Map<string,RawArtifactFact>();
     const factFor=async(target:string):Protocol.AsyncResult<RawArtifactFact>=>{
       const known=facts.get(target);if(known!==undefined)return resultSuccess(known);
-      const fact=await inspectRawArtifactFact(input.project,target);if(fact.ok)facts.set(target,fact.data);return fact;
+      const fact = await (receiptObservation === undefined ? inspectRawArtifactFact(input.project, target) : receiptObservation.artifactFor(target));
+      if (fact.ok) facts.set(target, fact.data);
+      return fact;
     };
-    const analysis: AcceptedReuseReads = { accepted: new Map() };
+    const analysis: AcceptedReuseReads = { ...receiptObservation?.analysis, accepted: new Map() };
     const reads={resolver:resolver.data,configuration:configuration.data,validatedSnapshot:true as const,artifactFor:factFor,analysis};
     const qualified = new Set<string>(), manifests = new Map<string, Protocol.Result<Evidence.Manifest>>();
+    if (receiptObservation !== undefined) {
+      const { entry, manifest } = receiptObservation;
+      manifests.set(entry.id, resultSuccess(manifest));
+      for (const observedEntry of selected) {
+        if (observedEntry.active && observedEntry.payload.type === "receipt" && observedEntry.payload.receipt.deliveryId === entry.id) {
+          manifests.set(observedEntry.record.id, resultSuccess(manifest));
+        }
+      }
+    }
     let originals: ArtifactOriginalIndex | undefined, openingConfigurationRevision: string | undefined;
     if (snapshot.data.migration !== undefined && round?.ok) {
       for (const entry of selected) {
@@ -3703,7 +3778,7 @@ export async function readGenerationRecords(input:{
           !snapshot.data.migration.artifacts.some((origin) => origin.path === result.target);
         if (!migrated && !newlyWritten) continue;
         const parent = entry.payload.type === "receipt" ? deliveryById.get(entry.payload.receipt.deliveryId) : undefined;
-        if (!migrated && (!onlyTddReopenInvalidations(decoded.data, entry) || decoded.data.entries.some((other) => {
+        if (!migrated && (!onlyTddReopenInvalidations(decoded, entry) || decoded.entries.some((other) => {
           if (other === entry || other === parent) return false;
           const value = other.payload.type === "delivery" ? other.payload.delivery :
             other.payload.type === "receipt" ? other.payload.receipt : other.payload.reuse;
@@ -3716,7 +3791,7 @@ export async function readGenerationRecords(input:{
           current = context.ok ? await generationManifest({ snapshot: snapshot.data, context: context.data, round: round.data,
             configuration: reads.configuration, validatedSnapshot: reads.validatedSnapshot }) : context;
         } else if (parent?.payload.type === "delivery") {
-          current = await currentManifestForDelivery({ snapshot: snapshot.data, delivery: parent.payload.delivery,
+          current = manifests.get(entry.record.id) ?? await currentManifestForDelivery({ snapshot: snapshot.data, delivery: parent.payload.delivery,
             stored: entry.record.manifest, round: round.data, ...reads });
         } else current = resultFailure("SOURCE_INVALID", "Completed migration receipt has no delivery");
         manifests.set(entry.record.id, current);
@@ -3725,7 +3800,7 @@ export async function readGenerationRecords(input:{
           if (!strict.ok) return strict;
           if (entry.active && strict.data.status === "fresh") continue;
           if (originals === undefined) {
-            const read = await readOriginals(input.project, version.data.kind === "version" ? version.data.id : "baseline", round.data.instanceId);
+            const read = await readOriginals(input.project, version.kind === "version" ? version.id : "baseline", round.data.instanceId);
             if (!read.ok) return read;
             originals = read.data.originals;
             const configuration = await migrationOpeningConfiguration(snapshot.data, round.data);
@@ -3734,11 +3809,11 @@ export async function readGenerationRecords(input:{
           }
           const fact = await factFor(result.target); if (!fact.ok) return fact;
           const eligible = migrated
-            ? await qualifyReopenedMigrationCompletion({ snapshot: snapshot.data, decoded: decoded.data,
+            ? await qualifyReopenedMigrationCompletion({ snapshot: snapshot.data, decoded: decoded,
               entry, current: current.data, round: round.data, fact: fact.data, originals,
               ...(sourceReads === undefined ? {} : { sourceReads }),
               ...(openingConfigurationRevision === undefined ? {} : { openingConfigurationRevision }) })
-            : qualifyReopenedMigrationNewCompletion({ snapshot: snapshot.data, decoded: decoded.data,
+            : qualifyReopenedMigrationNewCompletion({ snapshot: snapshot.data, decoded: decoded,
               entry, current: current.data, round: round.data, fact: fact.data, originals });
           if (!eligible.ok) return eligible;
           if (eligible.data) {
@@ -3775,7 +3850,7 @@ export async function readGenerationRecords(input:{
           ...reads,...(round?.ok?{round:round.data}:{})});
         const fact=await factFor(target);if(!fact.ok)return fact;
         if (receipt.artifactAction === "write" && current.ok && fact.data.state === "loaded" && hasArtifactMode(entry.record.manifest))
-          current = withArtifactMode(current.data, version.data, fact.data.mode);
+          current = withArtifactMode(current.data, version, fact.data.mode);
         if(receipt.artifactAction==="write"?fact.data.state!=="loaded" || fact.data.sha256!==receipt.artifactSha256:fact.data.state!=="absent")
           issues.push(generationIssue("GENERATION_ARTIFACT_CHANGED","Actual artifact differs from its receipt",{file:target}));
       } else {
@@ -3795,7 +3870,7 @@ export async function readGenerationRecords(input:{
         }
         const fact=await factFor(target);if(!fact.ok)return fact;
         if (current.ok && fact.data.state === "loaded" && hasArtifactMode(entry.record.manifest))
-          current = withArtifactMode(current.data, version.data, fact.data.mode);
+          current = withArtifactMode(current.data, version, fact.data.mode);
         if(fact.data.state!=="loaded" || fact.data.sha256!==reuse.artifactSha256 || reuse.beforeSha256!==reuse.artifactSha256)
           issues.push(generationIssue("GENERATION_ARTIFACT_CHANGED","Actual artifact differs from explicit reuse",{file:target}));
         if(reuses.filter(other=>other.active && other.target===target).length!==1 ||
@@ -3813,9 +3888,9 @@ export async function readGenerationRecords(input:{
             dispositionArtifactOwner(dispositions[0]!)!==bindings[0]!.owner || dispositions[0]!.before_sha256!==reuse.beforeSha256 ||
             reuse.baselineFingerprint!==migration.baselineFingerprint) {
             issues.push(generationIssue("MIGRATION_STALE","Reuse source or decision changed",{file:tdd}));
-          } else if(origins[0]!.owner===null && version.data.kind==="version" && !qualified.has(entry.record.id)) {
+          } else if(origins[0]!.owner===null && version.kind==="version" && !qualified.has(entry.record.id)) {
             const source=await readSelectedMigrationArtifactSource({
-              project:input.project,version:version.data.id,path:reuse.sourcePath,
+              project:input.project,version:version.id,path:reuse.sourcePath,
             },fact.data,sourceReads);
             if(!source.ok)issues.push(generationIssue("MIGRATION_STALE",source.error,{file:tdd}));
             else if(!source.data.originalBytesMatch ||
@@ -3846,14 +3921,14 @@ export async function readGenerationRecords(input:{
           issues.push(generationIssue("GENERATION_SPEC_CHANGED","Generation sources changed: " + fresh.data.changed.join(", "),{file:tdd}));
       }
     }
-    if (snapshot.data.migration === undefined && version.data.kind === "version") {
-      const versionId = version.data.id;
+    if (snapshot.data.migration === undefined && version.kind === "version") {
+      const versionId = version.id;
       const inherited = reuses.filter(reuse => reuse.active && reuse.source !== undefined && reuse.source.version !== versionId);
       if (inherited.length > 0) {
         const identity = await readVersionIdentity({ project: input.project, version: versionId });
         if (!identity.ok) return identity;
         if (!identity.data.merged) {
-          const candidates = await normalBaselineReuseCandidates(snapshot.data, { ...reads, decoded: decoded.data,
+          const candidates = await normalBaselineReuseCandidates(snapshot.data, { ...reads, decoded: decoded,
             identity: identity.data, manifests, targets: new Set(inherited.map(reuse => reuse.target)) });
           if (!candidates.ok) return candidates;
           for (const reuse of inherited) {
@@ -3864,10 +3939,10 @@ export async function readGenerationRecords(input:{
         }
       }
     }
-    const roundReuses=reuses.filter(reuse=>reuse.active && version.data.kind==="version" && reuse.source?.version===version.data.id);
-    if(roundReuses.length>0 && version.data.kind==="version"){
-      const lifecycle=await readLayerLifecycleState({project:input.project,version:version.data.id});if(!lifecycle.ok)return lifecycle;
-      const candidates=await currentRoundReuseCandidates(snapshot.data,decoded.data,lifecycle.data.state,
+    const roundReuses=reuses.filter(reuse=>reuse.active && version.kind==="version" && reuse.source?.version===version.id);
+    if(roundReuses.length>0 && version.kind==="version"){
+      const lifecycle=await readLayerLifecycleState({project:input.project,version:version.id});if(!lifecycle.ok)return lifecycle;
+      const candidates=await currentRoundReuseCandidates(snapshot.data,decoded,lifecycle.data.state,
         lifecycle.data.state.base.semantic.revision,facts,new Set(roundReuses.map(reuse=>reuse.target)),reads);
       if(!candidates.ok)return candidates;
       for(const reuse of roundReuses){
@@ -3877,39 +3952,131 @@ export async function readGenerationRecords(input:{
       }
     }
   }
+  return finishGenerationRecords(decoded, { deliveries, receipts, reuses, issues });
+}
+
+function finishGenerationRecords(decoded: DecodedGenerationLedger,
+  { deliveries, receipts, reuses, issues }: Pick<ReturnType<typeof projectGenerationRecords>, "deliveries" | "receipts" | "reuses" | "issues">,
+): Protocol.Result<Records> {
   if (issues.length > 0) {
-    const physical = new Set(decoded.data.ledger.activeIds);
+    const physical = new Set(decoded.ledger.activeIds);
     for (const result of [...deliveries, ...receipts, ...reuses]) {
       if (!physical.has(result.id)) result.active = false;
     }
   }
   deliveries.sort((a,b)=>compare(a.id,b.id));receipts.sort((a,b)=>compare(a.id,b.id));reuses.sort((a,b)=>compare(a.id,b.id));
   issues.sort((a,b)=>compare(a.file??"",b.file??"")||compare(a.code,b.code)||compare(a.message,b.message));
-  return resultSuccess({deliveries,receipts,reuses,check:{passed:issues.length===0,issues,fingerprint:checkFingerprint(issues)},ledger:decoded.data.ledger});
+  return resultSuccess({deliveries,receipts,reuses,check:{passed:issues.length===0,issues,fingerprint:checkFingerprint(issues)},ledger:decoded.ledger});
 }
-export async function resolveGenerationToken(input:{project:Protocol.ProjectContext;generationToken:string}):Protocol.AsyncResult<TokenBinding>{
-  const object=plainRecord(input);if(object===null || !exactKeys(object,["project","generationToken"]))return resultFailure("USAGE_ERROR","resolveGenerationToken input is invalid");
-  if(!validGenerationProject(input.project))return resultFailure("USAGE_ERROR","project must contain three absolute paths");
-  const token=parseTokenV2(input.generationToken);if(!token.ok)return token;
-  if(token.data.projectKey!==projectKey(input.project))return resultFailure("GENERATION_INVALID","Token belongs to another project");
-  if(token.data.version.kind==="version"){
-    const meta=await versionIdentity(input.project,token.data.version.id);if(!meta.ok)return meta;
-    if(meta.data.phase==="merged" || meta.data.merged_at!==null)return resultFailure("STALE_INPUT","Merged generation tokens are read-only");
+
+interface ReceiptSourceObservation {
+  before?: Specs.Snapshot;
+  selectedSources?: GenerationSources;
+  prdChanges?: PrdChange[];
+}
+
+interface ReceiptObservationData extends ReceiptSourceObservation {
+  project: Protocol.ProjectContext;
+  generationToken: string;
+  binding: TokenBinding;
+  mutation: Specs.MutationSnapshot;
+  decoded: DecodedGenerationLedger;
+  entry: DecodedGenerationLedger["entries"][number]["record"];
+  payload: Extract<GenerationEvidencePayload, { type: "delivery" }>;
+  manifest: Evidence.Manifest;
+  manifestReads: GenerationManifestReads;
+  analysis: GenerationAnalysisReads;
+  artifactFor: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
+}
+
+const receiptObservationAccess = Symbol("generation receipt observation");
+
+class ReceiptObservation {
+  #data: ReceiptObservationData;
+
+  constructor(key: typeof receiptObservationAccess, data: ReceiptObservationData) {
+    if (key !== receiptObservationAccess) throw new TypeError("Invalid receipt observation access");
+    this.#data = data;
   }
-  const decoded=await readDecodedGenerationLedger({project:input.project,version:token.data.version});if(!decoded.ok)return decoded;
-  const matches=decoded.data.entries.filter(entry=>entry.active && entry.payload.type==="delivery" && entry.record.id===token.data.deliveryId);
-  if(matches.length!==1 || matches[0]!.payload.type!=="delivery")return resultFailure("STALE_INPUT","Token delivery is inactive or missing");
-  const entry=matches[0]!,payload=entry.payload;
-  if(payload.type!=="delivery")return resultFailure("SOURCE_INVALID","Token does not name a delivery");
-  if(payload.tokenDigest!==digest(input.generationToken))return resultFailure("GENERATION_INVALID","Token digest differs from delivery");
-  const delivery=payload.delivery;
-  const snapshot=await snapshotForRecords(input.project,delivery.version);if(!snapshot.ok)return snapshot;
-  const current=await currentManifestForDelivery({snapshot:snapshot.data,delivery,stored:entry.record.manifest});if(!current.ok)return current;
-  const freshness=Evidence.compareSources({stored:entry.record.manifest,current:current.data});if(!freshness.ok)return freshness;
-  if(freshness.data.status!=="fresh")return resultFailure("STALE_INPUT","Token source or working round changed");
-  return resultSuccess({version:delivery.version,deliveryId:delivery.id,...generationOwnerProjection(delivery),target:delivery.target,
-    artifactAction:delivery.artifactAction,sourceRevision:delivery.sourceRevision,contextSha256:delivery.contextSha256,
-    ledgerFingerprint:decoded.data.ledger.fingerprint,...(delivery.retirementSource===undefined?{}:{retirementSource:delivery.retirementSource})});
+
+  get binding(): Readonly<TokenBinding> { return this.#data.binding; }
+  get mutation(): Specs.MutationSnapshot { return this.#data.mutation; }
+  get snapshot(): Specs.Snapshot { return this.#data.mutation.semantic; }
+  get before(): Specs.Snapshot | undefined { return this.#data.before; }
+  get selectedSources(): GenerationSources | undefined { return this.#data.selectedSources; }
+  get prdChanges(): readonly PrdChange[] | undefined { return this.#data.prdChanges; }
+  get working(): GenerationAnalysisReads["working"] { return this.#data.analysis.working; }
+
+  static read(key: typeof receiptObservationAccess, value: unknown): ReceiptObservationData | undefined {
+    return key === receiptObservationAccess && value instanceof ReceiptObservation && #data in value ? value.#data : undefined;
+  }
+}
+
+export type GenerationReceiptObservation = ReceiptObservation;
+
+export async function observeGenerationReceipt(input: {
+  project: Protocol.ProjectContext;
+  generationToken: string;
+}): Protocol.AsyncResult<GenerationReceiptObservation> {
+  return readReceiptObservation(input, "observeGenerationReceipt");
+}
+
+export async function resolveGenerationToken(input: {
+  project: Protocol.ProjectContext;
+  generationToken: string;
+}): Protocol.AsyncResult<TokenBinding> {
+  const observed = await readReceiptObservation(input, "resolveGenerationToken");
+  return observed.ok ? resultSuccess(observed.data.binding) : observed;
+}
+
+async function readReceiptObservation(input: {
+  project: Protocol.ProjectContext;
+  generationToken: string;
+}, operation: string): Protocol.AsyncResult<GenerationReceiptObservation> {
+  const object = plainRecord(input);
+  if (object === null || !exactKeys(object, ["project", "generationToken"]))
+    return resultFailure("USAGE_ERROR", operation + " input is invalid");
+  if (!validGenerationProject(input.project)) return resultFailure("USAGE_ERROR", "project must contain three absolute paths");
+  const token = parseTokenV2(input.generationToken);
+  if (!token.ok) return token;
+  if (token.data.projectKey !== projectKey(input.project)) return resultFailure("GENERATION_INVALID", "Token belongs to another project");
+  if (token.data.version.kind === "version") {
+    const meta = await versionIdentity(input.project, token.data.version.id);
+    if (!meta.ok) return meta;
+    if (meta.data.phase === "merged" || meta.data.merged_at !== null) return resultFailure("STALE_INPUT", "Merged generation tokens are read-only");
+  }
+  const decoded = await readDecodedGenerationLedger({ project: input.project, version: token.data.version });
+  if (!decoded.ok) return decoded;
+  const matches = decoded.data.entries.filter(entry => entry.active && entry.payload.type === "delivery" && entry.record.id === token.data.deliveryId);
+  if (matches.length !== 1 || matches[0]!.payload.type !== "delivery") return resultFailure("STALE_INPUT", "Token delivery is inactive or missing");
+  const { record: entry, payload } = matches[0]!;
+  if (payload.type !== "delivery") return resultFailure("SOURCE_INVALID", "Token does not name a delivery");
+  if (payload.tokenDigest !== digest(input.generationToken)) return resultFailure("GENERATION_INVALID", "Token digest differs from delivery");
+  const { delivery } = payload;
+  const mutation = await readMutationSnapshot({ project: input.project, version: delivery.version });
+  if (!mutation.ok) return mutation;
+  const facts = new Map<Protocol.ProjectPath, Protocol.AsyncResult<RawArtifactFact>>();
+  const artifactFor = (target: Protocol.ProjectPath): Protocol.AsyncResult<RawArtifactFact> => {
+    const existing = facts.get(target);
+    if (existing !== undefined) return existing;
+    const fact = inspectRawArtifactFact(input.project, target);
+    facts.set(target, fact);
+    return fact;
+  };
+  const analysis: GenerationAnalysisReads = { current: mutation.data };
+  const manifestReads: GenerationManifestReads = {};
+  const observedSources: ReceiptSourceObservation = {};
+  const current = await currentManifestForDelivery({ snapshot: mutation.data.semantic, delivery, stored: entry.manifest,
+    artifactFor, analysis, observedReads: manifestReads, observedSources });
+  if (!current.ok) return current;
+  const freshness = Evidence.compareSources({ stored: entry.manifest, current: current.data });
+  if (!freshness.ok) return freshness;
+  if (freshness.data.status !== "fresh") return resultFailure("STALE_INPUT", "Token source or working round changed");
+  const binding: TokenBinding = { version: delivery.version, deliveryId: delivery.id, ...generationOwnerProjection(delivery), target: delivery.target,
+    artifactAction: delivery.artifactAction, sourceRevision: delivery.sourceRevision, contextSha256: delivery.contextSha256,
+    ledgerFingerprint: decoded.data.ledger.fingerprint, ...(delivery.retirementSource === undefined ? {} : { retirementSource: delivery.retirementSource }) };
+  return resultSuccess(new ReceiptObservation(receiptObservationAccess, { project: input.project, generationToken: input.generationToken, binding,
+    mutation: mutation.data, ...observedSources, decoded: decoded.data, entry, payload, manifest: current.data, manifestReads, analysis, artifactFor }));
 }
 
 function projectProjection(value: Protocol.ProjectContext): Foundation.JsonValue {
@@ -4178,8 +4345,8 @@ async function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: S
   return resultSuccess({ changed, items, coverage });
 }
 
-/** A TDD birth can extend a confirmed module's unit prerequisites without changing its FSD design. */
-async function readAppendedModuleCoverage(input: {
+/** Confirm retained module design and reconcile only real TDD births that extend its unit prerequisites. */
+async function readConfirmedModuleCoverage(input: {
   snapshot: Specs.Snapshot;
   accepted: Specs.Snapshot;
   selection: LayerAcceptedFile;
@@ -4194,14 +4361,15 @@ async function readAppendedModuleCoverage(input: {
   const [current] = testGenerationCoverage(snapshot, file, owner);
   if (prior?.kind !== "module" || current?.kind !== "module" ||
       canonical({ ...current, unitTargets: prior.unitTargets }) !== canonical(prior) ||
-      current.unitTargets.length <= prior.unitTargets.length ||
       prior.unitTargets.some(unit => !current.unitTargets.includes(unit))) return resultSuccess(null);
   const originalDesign = { ...snapshot, testCoverage: snapshot.testCoverage.map(row => row.test === owner ? prior : row) };
   if (layerFileDesignFingerprint(originalDesign, file) !== selection.designFingerprint) return resultSuccess(null);
 
   const working = reads.working?.ok ? reads.working.data?.state : undefined;
-  const confirmation = [...(working?.confirmations ?? [])].reverse().find(record => record.layer === "fsd" && !record.invalidated);
-  if (confirmation === undefined) return resultSuccess(null);
+  const confirmation = [...(working?.confirmations ?? [])].reverse()
+    .find(record => record.layer === "fsd" && !record.invalidated);
+  if (working === undefined || confirmation === undefined) return resultSuccess(null);
+  const earlyRetention = selection.batchId === null && selection.retainedEpoch !== working.epochs.fsd;
   const project = snapshot.project, version = snapshot.version.id;
   const observed = await currentAnalysisSnapshot(snapshot, reads);
   if (!observed.ok) return observed;
@@ -4211,29 +4379,70 @@ async function readAppendedModuleCoverage(input: {
     return resultSuccess(null);
   }
   const history = observed.data.history;
+  const batches = history?.batches ?? [];
   const meta = await versionIdentity(project, version);
   if (!meta.ok) return meta;
   const lifecycle = meta.data.lifecycle;
-  if (lifecycle?.protocol !== "spec-lifecycle/2" || lifecycle.baseRevision !== working?.base.revision) return resultSuccess(null);
+  if (lifecycle?.protocol !== "spec-lifecycle/2" || lifecycle.baseRevision !== working.base.revision) return resultSuccess(null);
   const committed = effectiveVersionBatches({ meta: meta.data, history });
   if (!committed.ok) return committed;
   const acceptedIds = new Set(committed.data.map(batch => batch.id));
-  const confirmedFsdBatches = (history?.batches ?? []).slice(0, confirmation.afterIndex);
   if (selection.batchId !== null && (!acceptedIds.has(selection.batchId) ||
-      !confirmedFsdBatches.some(batch => batch.id === selection.batchId && batch.validation.stage === "fsd"))) {
+      !batches.slice(0, confirmation.afterIndex).some(batch => batch.id === selection.batchId && batch.validation.stage === "fsd"))) {
     return resultSuccess(null);
   }
 
   const readGraphAt = (revision: Specs.SemanticRevision) => readVersionChangeSource({ project, version,
     revision, current: snapshot, history, projection: "graph", files: [file] });
-  const confirmed = await readGraphAt(confirmation.afterRevision);
-  if (!confirmed.ok) return confirmed;
-  if (canonical(confirmed.data.testCoverage.filter(row => row.test === owner)) !== canonical([prior])) return resultSuccess(null);
+  const coverageFor = (graph: { testCoverage: Specs.TestCoverage[] }) => graph.testCoverage.filter(row => row.test === owner);
+  let start = confirmation.afterIndex;
+  let confirmedCoverage: Specs.TestCoverage[];
+  let confirmedGraph: { chunks: Pick<Specs.Chunk, "id">[]; edges: Specs.Edge[] };
+  if (earlyRetention) {
+    const reference = selection.source.selection;
+    if (reference?.graphSchema !== "ait-specgraph/2") return resultSuccess(null);
+    const anchorId = path.posix.basename(selection.source.path, ".yaml");
+    const anchor = batches.findIndex(batch => batch.id === anchorId && batch.candidateSemanticRevision === reference.sourceRevision);
+    if (anchor < 0 || anchor + 1 >= confirmation.afterIndex) return resultSuccess(null);
+    start = anchor + 1;
+    const confirmedIds = new Set(confirmations.data.flatMap(record => record.batchIds));
+    if (!batches.slice(start, confirmation.afterIndex).some(batch => batch.validation.stage === "fsd" &&
+      acceptedIds.has(batch.id) && confirmedIds.has(batch.id))) return resultSuccess(null);
+    const confirmed = await readVersionChangeSource({ project, version, revision: confirmation.afterRevision,
+      current: snapshot, history, files: [file] });
+    if (!confirmed.ok) return confirmed;
+    confirmedGraph = confirmed.data;
+    confirmedCoverage = coverageFor(confirmed.data);
+    const module = confirmedCoverage[0];
+    if (confirmed.data.documents.length !== 1 || confirmedCoverage.length !== 1 || module?.kind !== "module") return resultSuccess(null);
+    const design = { ...snapshot, ...confirmed.data,
+      chunks: confirmed.data.chunks.sort((left, right) => compare(left.id, right.id)),
+      testCoverage: confirmed.data.testCoverage.map(row => row.test === owner ? { ...module, unitTargets: prior.unitTargets } : row) };
+    if (layerFileDesignFingerprint(design, file) !== selection.designFingerprint) return resultSuccess(null);
+  } else {
+    const confirmed = await readGraphAt(confirmation.afterRevision);
+    if (!confirmed.ok) return confirmed;
+    confirmedGraph = confirmed.data;
+    confirmedCoverage = coverageFor(confirmed.data);
+    if (canonical(confirmedCoverage) !== canonical([prior])) return resultSuccess(null);
+  }
 
   const invalidated = new Set(lifecycle.invalidatedBatchIds);
+  const ids = new Set(confirmedGraph.chunks.map(chunk => chunk.id));
+  const additions = new Set<string>();
   let latest = prior;
-  for (const batch of (history?.batches ?? []).slice(confirmation.afterIndex)) {
-    const graph = batch.changes.graph;
+  for (let index = start; index < batches.length; index++) {
+    // An empty FSD reconfirmation retains the same exclusive afterIndex and revision.
+    if (earlyRetention && index === confirmation.afterIndex && canonical(confirmedCoverage) !== canonical([latest])) return resultSuccess(null);
+    const batch = batches[index]!;
+    const { decisions, graph } = batch.changes;
+    if (earlyRetention && (decisions.some(decision => decision.action !== "keep" && (ids.has(decision.id) ||
+      decision.action !== "add" && decision.before.file === file ||
+      (decision.action === "add" || decision.action === "modify") && decision.placement?.file === file)) ||
+      graph.nodes.set.some(node => node.file === file || ids.has(node.id)) || graph.nodes.remove.some(id => ids.has(id)) ||
+      graph.artifactBindings.set.some(binding => ids.has(binding.owner)) || graph.artifactBindings.removeOwners.some(id => ids.has(id)))) {
+      return resultSuccess(null);
+    }
     const rows = graph.testCoverage.set.filter(row => row.test === owner);
     if (rows.length === 0 && !graph.testCoverage.removeTests.includes(owner)) continue;
     const next = rows[0];
@@ -4243,31 +4452,37 @@ async function readAppendedModuleCoverage(input: {
         canonical({ ...next, unitTargets: latest.unitTargets }) !== canonical(latest) ||
         latest.unitTargets.some(unit => !next.unitTargets.includes(unit))) return resultSuccess(null);
     const added = next.unitTargets.filter(unit => !latest.unitTargets.includes(unit));
-    if (added.length === 0 || new Set(next.unitTargets).size !== next.unitTargets.length ||
-        added.some(unit => !current.unitTargets.includes(unit) || !isModuleUnitTestBirth(snapshot, prior, batch, unit))) {
-      return resultSuccess(null);
-    }
+    if (added.length !== 1 || new Set(next.unitTargets).size !== next.unitTargets.length) return resultSuccess(null);
+    const unit = added[0]!;
+    const edge = moduleUnitTestBirth(snapshot, prior, batch, unit);
+    if (!current.unitTargets.includes(unit) || edge === undefined) return resultSuccess(null);
+    if (index >= confirmation.afterIndex) additions.add(canonical(edge));
     const recorded = await readGraphAt(batch.candidateSemanticRevision);
     if (!recorded.ok) return recorded;
-    if (canonical(recorded.data.testCoverage.filter(row => row.test === owner)) !== canonical([next])) return resultSuccess(null);
+    if (canonical(coverageFor(recorded.data)) !== canonical([next])) return resultSuccess(null);
     latest = next;
   }
-  return resultSuccess(canonical(latest) === canonical(current) ? current : null);
+  if (earlyRetention && confirmation.afterIndex === batches.length &&
+      canonical(confirmedCoverage) !== canonical([latest])) return resultSuccess(null);
+  const fileEdges = (edges: Specs.Edge[]) => edges.filter(edge => ids.has(edge.src) || ids.has(edge.dst)).map(canonical).sort(compare);
+  const currentEdges = fileEdges(snapshot.edges).filter(edge => !additions.has(edge));
+  return resultSuccess(canonical(latest) === canonical(current) &&
+    canonical(currentEdges) === canonical(fileEdges(confirmedGraph.edges)) ? current : null);
 }
 
-function isModuleUnitTestBirth(snapshot: Specs.Snapshot, module: Specs.TestCoverage, batch: Specs.ChangeBatch,
-  id: Protocol.ChunkId): boolean {
+function moduleUnitTestBirth(snapshot: Specs.Snapshot, module: Specs.TestCoverage, batch: Specs.ChangeBatch,
+  id: Protocol.ChunkId): Specs.Edge | undefined {
   const { graph, decisions } = batch.changes;
   const unit = graph.nodes.set.find(node => node.id === id && node.layer === "tdd" && node.role === "test");
   const root = graph.nodes.set.find(node => node.id === unit?.containingChunk && node.layer === "tdd" &&
     node.role === "root" && node.containingChunk === null && node.file === unit?.file);
   if (unit === undefined || root === undefined ||
       [unit, root].some(node => !decisions.some(decision => decision.action === "add" &&
-        decision.id === node.id && decision.placement.file === node.file))) return false;
+        decision.id === node.id && decision.placement.file === node.file))) return undefined;
   const details = snapshot.edges.filter(edge => edge.rel === "details" && edge.dst === root.id);
   const detail = details[0];
   if (details.length !== 1 || detail === undefined || !module.subjects.includes(detail.src) ||
-      !graph.add.some(edge => edge.rel === detail.rel && edge.src === detail.src && edge.dst === detail.dst)) return false;
+      !graph.add.some(edge => edge.rel === detail.rel && edge.src === detail.src && edge.dst === detail.dst)) return undefined;
   const source = snapshot.chunks.find(chunk => chunk.id === detail.src);
   const moduleOwner = snapshot.chunks.find(chunk => chunk.id === module.test);
   const currentUnit = snapshot.chunks.find(chunk => chunk.id === id);
@@ -4280,7 +4495,7 @@ function isModuleUnitTestBirth(snapshot: Specs.Snapshot, module: Specs.TestCover
     bindings.length === 1 && normalBinding(snapshot, bindings[0]!) &&
     graph.artifactBindings.set.some(binding => binding.owner === id && binding.target === bindings[0]!.target) &&
     coverage.length === 1 && coverage[0]?.kind === "unit" && canonical(coverage[0].subjects) === canonical([root.id]) &&
-    graph.testCoverage.set.some(row => row.test === id && row.kind === "unit" && canonical(row.subjects) === canonical([root.id]));
+    graph.testCoverage.set.some(row => row.test === id && row.kind === "unit" && canonical(row.subjects) === canonical([root.id])) ? detail : undefined;
 }
 
 /** Confirmation may defer genuine new or revised designs to generation. */
@@ -4366,11 +4581,15 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
       const acceptedSource = read.data;
       if (acceptedSource !== null && normalBinding(acceptedSource, binding) &&
           layerFileDesignFingerprint(acceptedSource, tdd) === selection.designFingerprint) {
-        const coverageAppend = directModule && selection.designFingerprint !== currentDesign
-          ? await readAppendedModuleCoverage({ snapshot, accepted: acceptedSource, selection, binding, reads: reads.analysis })
+        const confirmModule = directModule && (selection.designFingerprint !== currentDesign ||
+          selection.batchId === null && selection.retainedEpoch !== working.epochs.fsd);
+        const invalidatedModuleAnalysis = directModule && selection.confirmationIds?.some(id =>
+          working.confirmations?.some(record => record.id === id && record.invalidated));
+        const coverageAppend = confirmModule && !invalidatedModuleAnalysis
+          ? await readConfirmedModuleCoverage({ snapshot, accepted: acceptedSource, selection, binding, reads: reads.analysis })
           : resultSuccess(null);
         if (!coverageAppend.ok) return coverageAppend;
-        if (selection.designFingerprint !== currentDesign && coverageAppend.data === null) {
+        if (invalidatedModuleAnalysis || confirmModule && coverageAppend.data === null) {
           missingTestSource = { chunk: owner, field: "testCoverage" };
         } else if (testChanges.data.changed) {
           const acceptedCoverage = coverageAppend.data === null ? testGenerationCoverage(acceptedSource, tdd, owner) : [coverageAppend.data];
@@ -4675,7 +4894,7 @@ function contextMatchesSnapshot(
 
 function contextArtifactMatchesFact(
   artifact: ArtifactText,
-  fact: ArtifactFact,
+  fact: Exclude<ArtifactText, { state: "unreadable" }>,
 ): boolean {
   if (artifact.target !== fact.target || artifact.state !== fact.state) return false;
   return artifact.state === "absent"
@@ -4701,7 +4920,7 @@ function registrationFingerprint(prepared:Omit<PreparedDeliveryRegistration,"fin
     ledger:prepared.ledger,evidencePayloadHash:prepared.evidenceRecord.payloadHash,
     manifest:prepared.evidenceRecord.manifest.fingerprint,writes:writeSetProjection(prepared.writes)}));
 }
-function generationRecordOwner(snapshot: Specs.Snapshot, record: GenerationOwnerFields & { target: string }): Protocol.Result<string> {
+export function generationRecordOwner(snapshot: Specs.Snapshot, record: GenerationOwnerFields & { target: string }): Protocol.Result<string> {
   if (record.owner === undefined) return artifactOwner(snapshot, recordSpecFile(record), record.target);
   const binding = snapshot.artifacts.find(item => item.owner === record.owner && item.target === record.target);
   if (binding !== undefined && normalBinding(snapshot, binding) && recordMatchesBinding(snapshot, record, binding)) return resultSuccess(binding.owner);
@@ -4830,97 +5049,6 @@ export async function revalidateDeliveryRegistration(input:{
 }
 
 /** Select one complete, immutable retiring source snapshot for artifact deletion. */
-export function resolveRetiringBeforeSnapshot(input: {
-  snapshot: Specs.Snapshot;
-  tdd: Protocol.SpecFile;
-  target?: Protocol.ProjectPath;
-}): Protocol.Result<Specs.Snapshot> {
-  const object = plainRecord(input);
-  if (object === null || !Object.hasOwn(object, "snapshot") ||
-      !Object.hasOwn(object, "tdd") ||
-      Object.keys(object).some((key) => !["snapshot", "tdd", "target"].includes(key)) ||
-      typeof object.tdd !== "string" || !(object.tdd.startsWith("tdd/") || object.tdd.startsWith("fsd/")) ||
-      !object.tdd.endsWith(".md") || path.posix.basename(object.tdd) === ".md" ||
-      object.tdd.includes("\0") || object.tdd.includes(":") ||
-      object.tdd.includes("\\") || path.posix.isAbsolute(object.tdd) ||
-      object.tdd.split("/").some((segment) =>
-        segment.length === 0 || segment === "." || segment === "..")) {
-    return resultFailure("USAGE_ERROR", "resolveRetiringBeforeSnapshot input is invalid", {
-      field: "input",
-    });
-  }
-  const snapshot = object.snapshot as Specs.Snapshot;
-  const target = object.target === undefined
-    ? null
-    : normalizeProjectPath(snapshot.project, object.target, "input.target");
-  if (target !== null && !target.ok) return target;
-  if (target !== null && target.data !== object.target) {
-    return resultFailure("INVALID_PATH", "input.target must be canonical", {
-      field: "input.target",
-    });
-  }
-  // Ancestor slices retain complete downstream context, including artifact
-  // bindings. Only the matching old-file obligation selects a retiring owner.
-  // Keep every match so duplicate real obligations remain an explicit conflict.
-  const selected = selectedRetirementSource(snapshot, object.tdd as string, target?.ok ? target.data : undefined);
-  if (!selected.ok) return selected;
-  const matches = selected.data === undefined ? snapshot.retiring.flatMap((slice) =>
-    slice.artifacts
-      .filter((binding) => retiringBindingFile(slice,binding) === object.tdd &&
-        (target === null || binding.target === target.data))
-      .flatMap((binding) => slice.obligations
-        .filter((obligation) => obligation.owner === binding.owner &&
-          obligation.target === binding.target)
-        .map(() => slice))) : snapshot.retiring.filter((slice) => slice.id === selected.data!.sourceSliceId);
-  if (matches.length !== 1) {
-    const identity = target === null
-      ? object.tdd
-      : `${object.tdd}/${target.data}`;
-    return resultFailure(
-      matches.length === 0 ? "SOURCE_MISSING" : "SOURCE_INVALID",
-      `Retiring source is not unique for ${identity}`,
-      { file: object.tdd },
-    );
-  }
-  const slice = matches[0]!;
-  const bindings = slice.artifacts.filter(binding => retiringBindingFile(slice,binding) === object.tdd &&
-    (target === null || binding.target === target.data));
-  if (bindings.length !== 1 ||
-      (target !== null && bindings[0]!.target !== target.data)) {
-    return resultFailure(
-      "SOURCE_INVALID",
-      `Retiring artifact binding is not unique for ${object.tdd}`,
-      { file: object.tdd },
-    );
-  }
-  const historicalVersion = slice.documents[0]?.version;
-  if (historicalVersion === undefined || slice.documents.some((document) =>
-    !sameProtocolVersion(document.version, historicalVersion)) || slice.chunks.some((chunk) =>
-    !sameProtocolVersion(chunk.source.version, historicalVersion))) {
-    return resultFailure("SOURCE_INVALID", "Retiring source has inconsistent historical versions", {
-      file: object.tdd,
-    });
-  }
-  const sourceProfile = resolveRetiringSourceProfile({ snapshot, slice });
-  if (!sourceProfile.ok) return sourceProfile;
-  const historical: Omit<Specs.Snapshot, "revision"> = {
-    profile: sourceProfile.data,
-    project: snapshot.project,
-    ...(bindings[0]!.tdd === undefined ? { graphSchema: "ait-specgraph/2" as const } : {}),
-    version: copyProtocolVersion(historicalVersion),
-    chunks: slice.chunks,
-    edges: slice.edges,
-    documents: slice.documents,
-    artifacts: slice.artifacts,
-    testCoverage: slice.testCoverage,
-    interfaceExports: slice.interfaceExports,
-    dependencyUses: slice.dependencyUses,
-    retiring: [],
-  };
-  const revision = hashSnapshot(historical);
-  return revision.ok ? resultSuccess({ ...historical, revision: revision.data }) : revision;
-}
-
 async function currentManifestForDelivery(input: {
   snapshot: Specs.Snapshot;
   delivery: Omit<DeliveryRecord, "active">;
@@ -4933,6 +5061,8 @@ async function currentManifestForDelivery(input: {
   validatedSnapshot?: true;
   artifactFor?: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
   analysis?: GenerationAnalysisReads;
+  observedReads?: GenerationManifestReads;
+  observedSources?: ReceiptSourceObservation;
 }): Protocol.AsyncResult<Evidence.Manifest> {
   const specFile = recordSpecFile(input.delivery);
   let context: Protocol.Result<GenerationSourceContext>;
@@ -4945,7 +5075,7 @@ async function currentManifestForDelivery(input: {
       try { new TextDecoder("utf-8", { fatal: true }).decode(fact.data.bytes); }
       catch { return resultFailure("SOURCE_INVALID", "Artifact is not UTF-8: " + input.delivery.target, { file: input.delivery.target }); }
     }
-    context = await generationSourceContext(input.snapshot, specFile, input.delivery.target, input.resolver, input.delivery.owner, input.analysis);
+    context = await generationSourceContext(input.snapshot, specFile, input.delivery.target, input.resolver, input.delivery.owner, input.analysis, input.observedSources);
   } else {
     const before = resolveRetiringBeforeSnapshot({
       snapshot: input.snapshot,
@@ -4953,6 +5083,7 @@ async function currentManifestForDelivery(input: {
       target: input.delivery.target,
     });
     if (!before.ok) return before;
+    if (input.observedSources !== undefined) input.observedSources.before = before.data;
     if (input.before !== undefined &&
         canonical(input.before) !== canonical(before.data)) {
       return resultFailure(
@@ -4972,6 +5103,7 @@ async function currentManifestForDelivery(input: {
     if (sources.ok && !sameRetirementSource(sources.data.retirementSource, input.delivery.retirementSource)) {
       return resultFailure("STALE_INPUT", "Delivery retirement source differs from the exact current selected resolution", { file: specFile });
     }
+    if (sources.ok && input.observedSources !== undefined) input.observedSources.selectedSources = sources.data;
     context = sources.ok
       ? resultSuccess({
           items: sources.data.items.map((item) => ({
@@ -5009,6 +5141,8 @@ async function currentManifestForDelivery(input: {
     ...(input.configuration === undefined ? {} : { configuration: input.configuration }),
     ...(input.validatedSnapshot === undefined ? {} : { validatedSnapshot: input.validatedSnapshot }),
     ...(input.artifactFor === undefined ? {} : { artifactFor: input.artifactFor }),
+    ...(input.analysis === undefined ? {} : { analysis: input.analysis }),
+    ...(input.observedReads === undefined ? {} : { observedReads: input.observedReads }),
   });
   if (!current.ok) return current;
   // Preserve the stored policy identity; a policy protocol change is stale,
@@ -5030,56 +5164,133 @@ function sameTokenBinding(left: TokenBinding, right: TokenBinding): boolean {
     left.ledgerFingerprint === right.ledgerFingerprint && sameRetirementSource(left.retirementSource, right.retirementSource);
 }
 
-export async function planGenerationResult(input:{
-  project:Protocol.ProjectContext;snapshot:Specs.Snapshot;before?:Specs.Snapshot;generationToken:string;
-  tokenBinding:TokenBinding;changedFiles:Protocol.ProjectPath[];artifactAction?:"write"|"delete";recordedAt?:Protocol.Timestamp;
-}):Protocol.AsyncResult<PreparedGenerationResult>{
-  const object=plainRecord(input);
-  if(object===null || ["project","snapshot","generationToken","tokenBinding","changedFiles"].some(key=>!Object.hasOwn(object,key)) ||
-    Object.keys(object).some(key=>!["project","snapshot","before","generationToken","tokenBinding","changedFiles","artifactAction","recordedAt"].includes(key)) ||
-    object.artifactAction!==undefined && object.artifactAction!=="write" && object.artifactAction!=="delete" ||
-    object.recordedAt!==undefined && !isGenerationTimestamp(object.recordedAt))
-    return resultFailure("USAGE_ERROR","planGenerationResult input is invalid");
-  if(!sameProjectContext(input.project,input.snapshot.project))return resultFailure("STALE_INPUT","Snapshot belongs to another project");
-  const changed=sortedUniqueStrings(input.changedFiles,"changedFiles",false);if(!changed.ok)return changed;
-  const action=input.artifactAction??"write",recordedAt=input.recordedAt??new Date().toISOString();
-  const binding=await resolveGenerationToken({project:input.project,generationToken:input.generationToken});if(!binding.ok)return binding;
-  if(!sameTokenBinding(binding.data,input.tokenBinding) || !sameProtocolVersion(input.snapshot.version,binding.data.version) ||
-    action!==binding.data.artifactAction)return resultFailure("STALE_INPUT","Result does not match its active token");
-  if(changed.data.length!==1 || changed.data[0]!==binding.data.target)
-    return resultFailure("GENERATION_INVALID","A generation result may declare only its target",{field:"changedFiles"});
-  const decoded=await readDecodedGenerationLedger({project:input.project,version:binding.data.version});if(!decoded.ok)return decoded;
-  const entry=decoded.data.entries.find(entry=>entry.active && entry.record.id===binding.data.deliveryId);
-  if(entry?.payload.type!=="delivery")return resultFailure("STALE_INPUT","Delivery is missing");
-  const delivery=entry.payload.delivery;
-  const manifest=await currentManifestForDelivery({snapshot:input.snapshot,delivery,stored:entry.record.manifest,...(input.before===undefined?{}:{before:input.before})});
-  if(!manifest.ok)return manifest;
-  const fresh=Evidence.compareSources({stored:entry.record.manifest,current:manifest.data});if(!fresh.ok)return fresh;
-  if(fresh.data.status!=="fresh")return resultFailure("STALE_INPUT","Delivery design changed after prepare");
-  const fact=await inspectRawArtifactFact(input.project,delivery.target);if(!fact.ok)return fact;
-  const actual=fact.data.state==="loaded"?fact.data.sha256:null;
-  if(action==="delete" && actual===delivery.beforeArtifactSha256)
-    return resultFailure("GENERATION_INVALID","The delivery target did not actually change",{file:delivery.target});
-  if(action==="write"?fact.data.state!=="loaded":fact.data.state!=="absent" || delivery.beforeArtifactSha256===null)
-    return resultFailure("GENERATION_INVALID","Actual target does not match " + action,{file:delivery.target});
-  const existing=decoded.data.entries.filter(entry=>entry.active && entry.payload.type==="receipt" && entry.payload.receipt.deliveryId===delivery.id);
-  if(existing.length>0)return resultFailure("GENERATION_INVALID","Delivery already has a receipt; prepare again for a new generation");
-  const id=stableId("grc",{deliveryId:delivery.id,action,targetSha256:actual});
-  const common={id,deliveryId:delivery.id,version:copyProtocolVersion(delivery.version),...generationOwnerProjection(delivery),target:delivery.target,createdAt:recordedAt,active:true};
-  const receipt:Receipt=action==="write"?{...common,artifactAction:"write",artifactSha256:actual!}:
-    {...common,artifactAction:"delete",artifactState:"absent",beforeArtifactSha256:delivery.beforeArtifactSha256!,
-      ...(delivery.retirementSource===undefined?{}:{retirementSource:delivery.retirementSource})};
-  const {active:_active,...stored}=receipt;
-  const payload=encodeGenerationPayload({protocol:entry.payload.protocol,type:"receipt",receipt:stored,changedFiles:changed.data});
-  const receiptManifest = input.snapshot.migration === undefined && action === "write" && fact.data.state === "loaded"
-    ? withArtifactMode(manifest.data, delivery.version, fact.data.mode) : manifest;
-  if (!receiptManifest.ok) return receiptManifest;
-  const evidenceRecord:Evidence.Record<Evidence.EvidenceVersion>={id,kind:"generation",schema:"generation/1",version:evidenceVersion(delivery.version),
-    recordedAt,payload,payloadHash:sha256Bytes(payload),manifest:receiptManifest.data};
-  const writes=Evidence.proposeRecord({project:input.project,record:evidenceRecord,existing:decoded.data.ledger});if(!writes.ok)return writes;
-  return resultSuccess({project:input.project,version:delivery.version,sourceRevision:input.snapshot.revision,generationToken:input.generationToken,
-    tokenBinding:binding.data,changedFiles:changed.data,artifactAction:action,deliveryId:delivery.id,receipt,evidenceRecord,writes:writes.data});
+interface GenerationResultFields {
+  before?: Specs.Snapshot;
+  changedFiles: Protocol.ProjectPath[];
+  artifactAction?: "write" | "delete";
+  recordedAt?: Protocol.Timestamp;
 }
+
+type ObservedGenerationResult =
+  | { mode: "prepared"; prepared: PreparedGenerationResult }
+  | { mode: "repeated"; receipt: Receipt };
+
+function observedRecordSelection(binding: TokenBinding): GenerationRecordSelection {
+  return { tdd: recordSpecFile(binding), target: binding.target,
+    ...(binding.owner === undefined ? {} : { owner: binding.owner }) };
+}
+
+export function readObservedGenerationRecords(input: { observation: GenerationReceiptObservation }): Protocol.Result<Records> {
+  const observed = ReceiptObservation.read(receiptObservationAccess, input.observation);
+  if (observed === undefined) return resultFailure("USAGE_ERROR", "A generation receipt observation is required");
+  const selected = projectGenerationRecords(observed.decoded, observedRecordSelection(observed.binding));
+  return finishGenerationRecords(observed.decoded, selected);
+}
+
+export async function planObservedGenerationResult(input: GenerationResultFields & {
+  observation: GenerationReceiptObservation;
+  allowRepeat?: boolean;
+}): Protocol.AsyncResult<ObservedGenerationResult> {
+  const observed = ReceiptObservation.read(receiptObservationAccess, input.observation);
+  if (observed === undefined || input.artifactAction !== undefined && input.artifactAction !== "write" && input.artifactAction !== "delete" ||
+      input.recordedAt !== undefined && !isGenerationTimestamp(input.recordedAt))
+    return resultFailure("USAGE_ERROR", "planObservedGenerationResult input is invalid");
+  const changed = sortedUniqueStrings(input.changedFiles, "changedFiles", false);
+  if (!changed.ok) return changed;
+  const action = input.artifactAction ?? "write";
+  const { binding, before, manifest, mutation } = observed;
+  if (action !== binding.artifactAction) return resultFailure("STALE_INPUT", "Result does not match its active token");
+  if (changed.data.length !== 1 || changed.data[0] !== binding.target)
+    return resultFailure("GENERATION_INVALID", "A generation result may declare only its target", { field: "changedFiles" });
+  if (action === "delete" && input.before !== undefined && canonical(input.before) !== canonical(before))
+    return resultFailure("STALE_INPUT", "Delete before snapshot does not match the unique retiring source",
+      { file: recordSpecFile(binding), retryable: true });
+  return planVerifiedGenerationResult(observed, mutation.semantic, manifest, changed.data,
+    input.recordedAt ?? new Date().toISOString(), input.allowRepeat !== false && mutation.semantic.profile === "spec-evolution/1");
+}
+
+export async function planGenerationResult(input: GenerationResultFields & {
+  project: Protocol.ProjectContext;
+  snapshot: Specs.Snapshot;
+  generationToken: string;
+  tokenBinding: TokenBinding;
+}): Protocol.AsyncResult<PreparedGenerationResult> {
+  const object = plainRecord(input);
+  if (object === null || ["project", "snapshot", "generationToken", "tokenBinding", "changedFiles"].some(key => !Object.hasOwn(object, key)) ||
+      Object.keys(object).some(key => !["project", "snapshot", "before", "generationToken", "tokenBinding", "changedFiles", "artifactAction", "recordedAt"].includes(key)) ||
+      object.artifactAction !== undefined && object.artifactAction !== "write" && object.artifactAction !== "delete" ||
+      object.recordedAt !== undefined && !isGenerationTimestamp(object.recordedAt))
+    return resultFailure("USAGE_ERROR", "planGenerationResult input is invalid");
+  if (!sameProjectContext(input.project, input.snapshot.project)) return resultFailure("STALE_INPUT", "Snapshot belongs to another project");
+  const changed = sortedUniqueStrings(input.changedFiles, "changedFiles", false);
+  if (!changed.ok) return changed;
+  const action = input.artifactAction ?? "write", recordedAt = input.recordedAt ?? new Date().toISOString();
+  const observation = await readReceiptObservation({ project: input.project, generationToken: input.generationToken }, "resolveGenerationToken");
+  if (!observation.ok) return observation;
+  const observed = ReceiptObservation.read(receiptObservationAccess, observation.data)!;
+  const { binding, entry, payload, artifactFor } = observed;
+  if (!sameTokenBinding(binding, input.tokenBinding) || !sameProtocolVersion(input.snapshot.version, binding.version) || action !== binding.artifactAction)
+    return resultFailure("STALE_INPUT", "Result does not match its active token");
+  if (changed.data.length !== 1 || changed.data[0] !== binding.target)
+    return resultFailure("GENERATION_INVALID", "A generation result may declare only its target", { field: "changedFiles" });
+  // Standalone planning also verifies the caller's snapshot against the live delivery.
+  const manifest = await currentManifestForDelivery({ snapshot: input.snapshot, delivery: payload.delivery, stored: entry.manifest, artifactFor,
+    ...(input.snapshot.revision === observed.mutation.semantic.revision ? { analysis: observed.analysis } : {}),
+    ...(input.before === undefined ? {} : { before: input.before }) });
+  if (!manifest.ok) return manifest;
+  const fresh = Evidence.compareSources({ stored: entry.manifest, current: manifest.data });
+  if (!fresh.ok) return fresh;
+  if (fresh.data.status !== "fresh") return resultFailure("STALE_INPUT", "Delivery design changed after prepare");
+  const plan = await planVerifiedGenerationResult(observed, input.snapshot, manifest.data, changed.data, recordedAt, false);
+  if (!plan.ok) return plan;
+  return plan.data.mode === "prepared" ? resultSuccess(plan.data.prepared)
+    : resultFailure("GENERATION_INVALID", "Delivery already has a receipt; prepare again for a new generation");
+}
+
+async function planVerifiedGenerationResult(observed: ReceiptObservationData, snapshot: Specs.Snapshot,
+  manifest: Evidence.Manifest, changedFiles: Protocol.ProjectPath[], recordedAt: Protocol.Timestamp,
+  allowRepeat: boolean): Protocol.AsyncResult<ObservedGenerationResult> {
+  const { project, generationToken, binding, decoded, payload } = observed;
+  const { delivery } = payload;
+  const action = delivery.artifactAction;
+  const fact = await observed.artifactFor(delivery.target);
+  if (!fact.ok) return fact;
+  const actual = fact.data.state === "loaded" ? fact.data.sha256 : null;
+  if (action === "delete" && actual === delivery.beforeArtifactSha256)
+    return resultFailure("GENERATION_INVALID", "The delivery target did not actually change", { file: delivery.target });
+  if (action === "write" ? fact.data.state !== "loaded" : fact.data.state !== "absent" || delivery.beforeArtifactSha256 === null)
+    return resultFailure("GENERATION_INVALID", "Actual target does not match " + action, { file: delivery.target });
+  const duplicate = decoded.entries.some(entry => entry.active && entry.payload.type === "receipt" && entry.payload.receipt.deliveryId === delivery.id);
+  if (duplicate) {
+    const failure = resultFailure("GENERATION_INVALID", "Delivery already has a receipt; prepare again for a new generation");
+    if (!allowRepeat) return failure;
+    const records = await readSelectedGenerationRecords({ project, ...observedRecordSelection(binding) }, binding.version, decoded, observed);
+    if (!records.ok) return records;
+    if (!records.data.check.passed)
+      return resultFailure("GENERATION_INVALID", failure.error, { retryable: false, issues: records.data.check.issues });
+    const receipt = records.data.receipts.find(entry => entry.deliveryId === binding.deliveryId &&
+      entry.artifactAction === binding.artifactAction && records.data.ledger.activeIds.includes(entry.id));
+    return receipt === undefined ? failure : resultSuccess({ mode: "repeated", receipt });
+  }
+  const id = stableId("grc", { deliveryId: delivery.id, action, targetSha256: actual });
+  const common = { id, deliveryId: delivery.id, version: copyProtocolVersion(delivery.version), ...generationOwnerProjection(delivery),
+    target: delivery.target, createdAt: recordedAt, active: true };
+  const receipt: Receipt = action === "write" ? { ...common, artifactAction: "write", artifactSha256: actual! }
+    : { ...common, artifactAction: "delete", artifactState: "absent", beforeArtifactSha256: delivery.beforeArtifactSha256!,
+      ...(delivery.retirementSource === undefined ? {} : { retirementSource: delivery.retirementSource }) };
+  const { active: _active, ...stored } = receipt;
+  const bytes = encodeGenerationPayload({ protocol: payload.protocol, type: "receipt", receipt: stored, changedFiles });
+  const receiptManifest = snapshot.migration === undefined && action === "write" && fact.data.state === "loaded"
+    ? withArtifactMode(manifest, delivery.version, fact.data.mode) : resultSuccess(manifest);
+  if (!receiptManifest.ok) return receiptManifest;
+  const evidenceRecord: Evidence.Record<Evidence.EvidenceVersion> = { id, kind: "generation", schema: "generation/1",
+    version: evidenceVersion(delivery.version), recordedAt, payload: bytes, payloadHash: sha256Bytes(bytes), manifest: receiptManifest.data };
+  const writes = Evidence.proposeRecord({ project, record: evidenceRecord, existing: decoded.ledger });
+  if (!writes.ok) return writes;
+  return resultSuccess({ mode: "prepared", prepared: { project, version: delivery.version, sourceRevision: snapshot.revision,
+    generationToken, tokenBinding: binding, changedFiles, artifactAction: action, deliveryId: delivery.id, receipt, evidenceRecord, writes: writes.data } });
+}
+
 export async function recordGenerationResult(input:{prepared:PreparedGenerationResult}):Protocol.AsyncResult<Receipt>{
   const object=plainRecord(input);
   if(object===null || !exactKeys(object,["prepared"]) || plainRecord(input.prepared)===null)
@@ -5089,94 +5300,34 @@ export async function recordGenerationResult(input:{prepared:PreparedGenerationR
   if(decoded.data?.type!=="receipt" || sha256Bytes(prepared.evidenceRecord.payload)!==prepared.evidenceRecord.payloadHash ||
     canonical(receiptProjection(decoded.data.receipt,false))!==canonical(receiptProjection(prepared.receipt,false)))
     return resultFailure("SOURCE_INVALID","Prepared receipt differs from its evidence");
-  const binding=await resolveGenerationToken({project:prepared.project,generationToken:prepared.generationToken});
-  if(!binding.ok)return binding;
-  if(!sameTokenBinding(binding.data,prepared.tokenBinding) || prepared.receipt.deliveryId!==binding.data.deliveryId ||
-    !sameGenerationOwner(prepared.receipt,binding.data) || prepared.receipt.target!==binding.data.target ||
-    prepared.receipt.artifactAction!==binding.data.artifactAction || !sameProtocolVersion(prepared.receipt.version,binding.data.version))
+  const observation = await readReceiptObservation({ project: prepared.project, generationToken: prepared.generationToken }, "resolveGenerationToken");
+  if (!observation.ok) return observation;
+  const observed = ReceiptObservation.read(receiptObservationAccess, observation.data)!;
+  const { binding, payload, entry, artifactFor } = observed;
+  if(!sameTokenBinding(binding,prepared.tokenBinding) || prepared.receipt.deliveryId!==binding.deliveryId ||
+    !sameGenerationOwner(prepared.receipt,binding) || prepared.receipt.target!==binding.target ||
+    prepared.receipt.artifactAction!==binding.artifactAction || !sameProtocolVersion(prepared.receipt.version,binding.version))
     return resultFailure("STALE_INPUT","Prepared receipt does not match its active delivery");
-  const fact=await inspectRawArtifactFact(prepared.project,prepared.receipt.target);if(!fact.ok)return fact;
+  const fact=await artifactFor(prepared.receipt.target);if(!fact.ok)return fact;
   if(prepared.receipt.artifactAction==="write"
     ? fact.data.state!=="loaded" || fact.data.sha256!==prepared.receipt.artifactSha256
     : fact.data.state!=="absent")return resultFailure("STALE_INPUT","Prepared receipt no longer describes the actual target");
-  const records=await readDecodedGenerationLedger({project:prepared.project,version:prepared.version});if(!records.ok)return records;
-  const parent=records.data.entries.find(entry=>entry.active && entry.record.id===prepared.receipt.deliveryId);
-  if(parent?.payload.type!=="delivery" || parent.payload.protocol!==decoded.data.protocol ||
-    !sameGenerationOwner(parent.payload.delivery,prepared.receipt) ||
-    !(prepared.receipt.artifactAction === "write" ? matchesReceiptDelivery(prepared.evidenceRecord.manifest, parent.record.manifest)
-      : canonical(parent.record.manifest)===canonical(prepared.evidenceRecord.manifest)) ||
+  if(!sameProtocolVersion(prepared.version,binding.version) || payload.protocol!==decoded.data.protocol ||
+    !sameGenerationOwner(payload.delivery,prepared.receipt) ||
+    !(prepared.receipt.artifactAction === "write" ? matchesReceiptDelivery(prepared.evidenceRecord.manifest, entry.manifest)
+      : canonical(entry.manifest)===canonical(prepared.evidenceRecord.manifest)) ||
     (fact.data.state === "loaded" && !matchesArtifactMode(prepared.evidenceRecord.manifest, prepared.version, fact.data.mode)) ||
     prepared.receipt.id!==stableId("grc",{deliveryId:prepared.receipt.deliveryId,action:prepared.receipt.artifactAction,
       targetSha256:prepared.receipt.artifactAction==="write"?prepared.receipt.artifactSha256:null}) ||
     canonical(decoded.data.changedFiles)!==canonical([prepared.receipt.target]) ||
-    prepared.receipt.artifactAction==="delete" && parent.payload.delivery.beforeArtifactSha256!==prepared.receipt.beforeArtifactSha256)
+    prepared.receipt.artifactAction==="delete" && payload.delivery.beforeArtifactSha256!==prepared.receipt.beforeArtifactSha256)
     return resultFailure("SOURCE_INVALID","Prepared receipt does not match its delivery");
-  const writes=Evidence.proposeRecord({project:prepared.project,record:prepared.evidenceRecord,existing:records.data.ledger});
+  const writes=Evidence.proposeRecord({project:prepared.project,record:prepared.evidenceRecord,existing:observed.decoded.ledger});
   if(!writes.ok)return writes;
   if(canonical(writeSetProjection(writes.data))!==canonical(writeSetProjection(prepared.writes)))
     return resultFailure("STALE_INPUT","Prepared receipt writes differ from the current ordinary record proposal");
   const written=await applyFileSets({fileSets:[writes.data]});if(!written.ok)return written;
   return resultSuccess(prepared.receipt);
-}
-
-export function proposeGenerationInvalidation(input: {
-  records: Records;
-  affectedTdds: Protocol.SpecFile[];
-  reason: string;
-}): Protocol.Result<Invalidations> {
-  const object = plainRecord(input);
-  if (object === null || !exactKeys(object, ["records", "affectedTdds", "reason"]) ||
-      typeof object.reason !== "string" || object.reason.trim().length === 0) {
-    return resultFailure("USAGE_ERROR", "proposeGenerationInvalidation input is invalid");
-  }
-  const tdds = sortedUniqueStrings(object.affectedTdds, "input.affectedTdds", true);
-  if (!tdds.ok) return tdds;
-  if (tdds.data.length === 0) {
-    const records = object.records as Records;
-    return resultSuccess({ids:[],reason:object.reason,writes:{scope:{root:records.ledger.project.cwd},changes:[]}});
-  }
-  return planGenerationInvalidation(object.records as Records, object.reason, record => tdds.data.includes(recordSpecFile(record)));
-}
-
-function planGenerationInvalidation(records: Records, reason: string,
-  matches: (record: GenerationOwnerFields & { target: string }) => boolean): Protocol.Result<Invalidations> {
-  const active = new Set(records.ledger.activeIds);
-  const selected: string[] = [];
-  for (const record of records.ledger.records) {
-    if (!active.has(record.id)) continue;
-    const payload = decodeGenerationPayload(record);
-    if (!payload.ok) return payload;
-    if (payload.data === null) continue;
-    const result = generationResult(payload.data);
-    if (matches(result)) selected.push(record.id);
-  }
-  selected.sort(compare);
-  if (selected.length === 0) {
-    return resultSuccess({
-      ids: [],
-      reason,
-      writes: { scope: { root: records.ledger.project.cwd }, changes: [] },
-    });
-  }
-  const eventId = stableId("ginv", {
-    before: records.ledger.fingerprint,
-    ids: selected,
-    reason,
-  });
-  const writes = Evidence.proposeTransition({
-    project: records.ledger.project,
-    existing: records.ledger,
-    append: [],
-    invalidations: [{
-      id: eventId,
-      version: records.ledger.version,
-      kind: "generation",
-      recordIds: selected,
-      reason,
-    }],
-  });
-  if (!writes.ok) return writes;
-  return resultSuccess({ ids: selected, reason, writes: writes.data });
 }
 
 export async function verifyGeneration(input: {
@@ -5293,179 +5444,6 @@ export async function verifyGeneration(input: {
   });
 }
 
-type ArtifactOriginalIndex=Omit<ArtifactOriginals,"version"> & {version:string};
-type OriginalEntry=ArtifactOriginals["entries"][number];
-function generationDirectory(project:Protocol.ProjectContext,version:string):Protocol.Result<string>{
-  if(!validGenerationProject(project))return resultFailure("USAGE_ERROR","project must contain three absolute paths");
-  const relative=path.relative(project.cwd,path.join(project.metaRoot,"generation",version)).replace(/\\/g,"/");
-  const value=normalizePath({scope:{root:project.cwd},path:relative});
-  return value.ok?resultSuccess(value.data.relative):value;
-}
-function originalRef(project:Protocol.ProjectContext,version:string,entry:OriginalEntry):Protocol.Result<string>{
-  const root=generationDirectory(project,version);
-  return root.ok?resultSuccess(root.data+"/"+(entry.state==="loaded"?entry.bytesFile:"originals.json")):root;
-}
-async function readOriginals(project:Protocol.ProjectContext,version:string,roundInstanceId?:string):Protocol.AsyncResult<{
-  originals:ArtifactOriginalIndex;before:Foundation.Before;
-}>{
-  const root=generationDirectory(project,version);if(!root.ok)return root;
-  const lifecycle=version==="baseline" || roundInstanceId!==undefined?null:await readLayerLifecycleState({project,version});
-  if(lifecycle!==null && !lifecycle.ok)return lifecycle;
-  const instanceId=roundInstanceId??(lifecycle?.ok?lifecycle.data.state.instanceId:"baseline:"+projectKey(project));
-  const state=await readBytes({scope:{root:project.cwd},path:root.data+"/originals.json"});if(!state.ok)return state;
-  if(state.data.state==="unreadable")return resultFailure("READ_FAILED",state.data.issue.message,{issues:[state.data.issue]});
-  if(state.data.state==="absent")return resultSuccess({
-    originals:{schema:"ait-artifact-originals/1",version,instanceId,entries:[]},before:{state:"absent"},
-  });
-  try{
-    const value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(state.data.bytes));
-    const parsed=ArtifactOriginalsSchema.safeParse(version==="baseline"?{...value,version:"v0.0"}:value);
-    if(!parsed.success || value.version!==version || parsed.data.instanceId!==instanceId)
-      return resultFailure("SOURCE_INVALID","Artifact originals belong to another round or have invalid data");
-    return resultSuccess({originals:{...parsed.data,version},before:{state:"loaded",sha256:state.data.sha256}});
-  }catch{return resultFailure("SOURCE_INVALID","Artifact originals are not UTF-8 JSON");}
-}
-async function planOriginals(
-  project:Protocol.ProjectContext,version:string,targets:(GenerationOwnerFields & {target:string;owner:string})[],
-  known:Map<string,RawArtifactFact>=new Map(),
-):Protocol.AsyncResult<{originals:ArtifactOriginalIndex;writes:Foundation.WriteSet}>{
-  const read=await readOriginals(project,version);if(!read.ok)return read;
-  const originals={...read.data.originals,entries:[...read.data.originals.entries]},changes:Foundation.Write[]=[];
-  const root=generationDirectory(project,version);if(!root.ok)return root;
-  for(const target of [...targets].sort((a,b)=>compare(a.target,b.target))){
-    const normalized=normalizeProjectPath(project,target.target,"target");if(!normalized.ok)return normalized;
-    if(normalized.data!==target.target || !normalSpecFile(recordSpecFile(target)) || typeof target.owner!=="string" || target.owner.length===0)
-      return resultFailure("USAGE_ERROR","Artifact original requires its canonical target and TDD owner");
-    const old=originals.entries.find(entry=>entry.target===target.target);
-    if(old!==undefined){
-      if(old.owner!==target.owner || recordSpecFile(old)!==recordSpecFile(target))return resultFailure("TARGET_NOT_UNIQUE","Artifact original has another selected owner",{file:target.target});
-      if(old.state==="loaded"){
-        const bytes=await loadedBytes(project,root.data+"/"+old.bytesFile);if(!bytes.ok)return bytes;
-        if(sha256Bytes(bytes.data)!==old.sha256)return resultFailure("SOURCE_INVALID","Selected original bytes differ",{file:target.target});
-      }
-      continue;
-    }
-    const fact=known.has(target.target)?resultSuccess(known.get(target.target)!):await inspectRawArtifactFact(project,target.target);
-    if(!fact.ok)return fact;
-    if(fact.data.state==="absent")originals.entries.push({...target,state:"absent"});
-    else{
-      const bytesFile="originals/"+digest(target.target)+".bin";
-      originals.entries.push({...target,state:"loaded",sha256:fact.data.sha256,mode:fact.data.mode,bytesFile});
-      changes.push({path:root.data+"/"+bytesFile,before:{state:"absent"},action:"write",bytes:new Uint8Array(fact.data.bytes),afterMode:0o600});
-    }
-  }
-  if(originals.entries.length!==read.data.originals.entries.length){
-    originals.entries.sort((a,b)=>compare(a.target,b.target));
-    changes.push({path:root.data+"/originals.json",before:read.data.before,action:"write",
-      bytes:canonicalBytes(originals as unknown as Foundation.JsonValue),afterMode:0o600});
-  }
-  return resultSuccess({originals,writes:{scope:{root:project.cwd},changes:changes.sort((a,b)=>compare(a.path,b.path))}});
-}
-export async function readVersionArtifacts(input:{
-  project:Protocol.ProjectContext;version:Protocol.VersionId;
-}):Protocol.AsyncResult<ArtifactOriginals>{
-  const object=plainRecord(input);
-  if(object===null || !exactKeys(object,["project","version"]) || !isGenerationVersion(input.version))
-    return resultFailure("USAGE_ERROR","readVersionArtifacts requires project and version");
-  const result=await readOriginals(input.project,input.version);
-  return result.ok?resultSuccess(result.data.originals as ArtifactOriginals):result;
-}
-export async function planVersionArtifacts(input:{
-  snapshot:Specs.Snapshot;version:Protocol.VersionId;targets:(GenerationOwnerFields & {target:string;owner:string})[];
-}):Protocol.AsyncResult<PreparedVersionArtifacts>{
-  const object=plainRecord(input);
-  if(object===null || !exactKeys(object,["snapshot","version","targets"]) || !isGenerationVersion(input.version) ||
-    !Array.isArray(input.targets) || Object.keys(input.targets).length!==input.targets.length)
-    return resultFailure("USAGE_ERROR","planVersionArtifacts requires snapshot, version and explicit targets");
-  if(input.snapshot.version.kind!=="version" || input.snapshot.version.id!==input.version)
-    return resultFailure("STALE_INPUT","Artifact originals require the current version");
-  for(const entry of input.targets){
-    const record=plainRecord(entry);
-    if(record===null || !exactKeys(record,["target","owner",...storedOwnerKeys(record).filter(key=>key!=="owner")]) ||
-      !normalSpecFile(recordSpecFile(entry)))return resultFailure("USAGE_ERROR","Artifact original target is invalid");
-    const owner=entry.ownerFile===undefined ? artifactOwner(input.snapshot,recordSpecFile(entry),entry.target)
-      : generationRecordOwner(input.snapshot,entry);if(!owner.ok)return owner;
-    if(owner.data!==entry.owner)return resultFailure("TARGET_NOT_UNIQUE","Artifact original owner differs from snapshot");
-  }
-  const result=await planOriginals(input.snapshot.project,input.version,input.targets);if(!result.ok)return result;
-  return resultSuccess({project:input.snapshot.project,version:input.version,
-    originals:result.data.originals as ArtifactOriginals,writes:result.data.writes});
-}
-export async function planArtifactRestore(input:{
-  project:Protocol.ProjectContext;version:Protocol.VersionRef;targets:Protocol.ProjectPath[];
-}):Protocol.AsyncResult<PreparedArtifactRestore>{
-  const object=plainRecord(input);
-  if(object===null || !exactKeys(object,["project","version","targets"]))return resultFailure("USAGE_ERROR","planArtifactRestore requires explicit targets");
-  const version=parseVersionRef(input.version,"version");if(!version.ok)return version;
-  if(version.data.kind!=="version")return resultFailure("USAGE_ERROR","Artifact revert requires a working version");
-  const meta=await versionIdentity(input.project,version.data.id);if(!meta.ok)return meta;
-  if(meta.data.phase==="merged" || meta.data.merged_at!==null)return resultFailure("REVERT_PRECHECK_FAILED","Merged version restoration belongs to the version repository operation");
-  const targets=sortedUniqueStrings(input.targets,"targets",true);if(!targets.ok)return targets;
-  const original=await readVersionArtifacts({project:input.project,version:version.data.id});if(!original.ok)return original;
-  const changes:Foundation.Write[]=[],affected=new Set<string>();
-  for(const target of targets.data){
-    const entry=original.data.entries.find(entry=>entry.target===target);
-    if(entry===undefined)return resultFailure("SOURCE_MISSING","Selected target has no original in this working round",{file:target});
-    const fact=await inspectRawArtifactFact(input.project,target);if(!fact.ok)return fact;
-    affected.add(recordSpecFile(entry));
-    if(entry.state==="absent")changes.push({path:target,before:factBefore(fact.data),action:"delete"});
-    else{
-      const ref=originalRef(input.project,version.data.id,entry);if(!ref.ok)return ref;
-      const bytes=await loadedBytes(input.project,ref.data);if(!bytes.ok)return bytes;
-      if(sha256Bytes(bytes.data)!==entry.sha256)return resultFailure("SOURCE_INVALID","Selected original bytes differ",{file:target});
-      changes.push({path:target,before:factBefore(fact.data),action:"write",bytes:bytes.data,afterMode:entry.mode});
-    }
-  }
-  const records=await readGenerationRecords({project:input.project,version:version.data,mode:"historical"});if(!records.ok)return records;
-  for(const entry of records.data.deliveries)if(targets.data.includes(entry.target))affected.add(recordSpecFile(entry));
-  for(const entry of records.data.reuses)if(targets.data.includes(entry.target))affected.add(recordSpecFile(entry));
-  const affectedTdds=[...affected].sort(compare);
-  const invalidations=planGenerationInvalidation(records.data,"artifact-revert",entry=>targets.data.includes(entry.target));if(!invalidations.ok)return invalidations;
-  return resultSuccess({project:input.project,version:version.data,writes:{scope:{root:input.project.cwd},changes},
-    affectedTdds,invalidations:invalidations.data,
-    invalidateDeliveryIds:records.data.deliveries.filter(entry=>entry.active && targets.data.includes(entry.target)).map(entry=>entry.id).sort(compare)});
-}
-interface MigrationSourceCatalog {
-  hostCommit:string;
-  entries:{path:string;sha256:string;mode:number;byteLength:number}[];
-}
-interface MigrationSourceReads {
-  project:Protocol.ProjectContext;
-  version:Protocol.VersionId;
-  instanceId:string;
-  migration:NonNullable<Specs.Snapshot["migration"]>;
-  catalog?:Protocol.Result<MigrationSourceCatalog>;
-}
-async function readMigrationCatalog(reads:MigrationSourceReads):Protocol.AsyncResult<MigrationSourceCatalog>{
-  if(reads.catalog!==undefined)return reads.catalog;
-  const root=generationDirectory(reads.project,reads.version);if(!root.ok)return root;
-  const bytes=await loadedBytes(reads.project,root.data+"/migration-sources.json");if(!bytes.ok)return bytes;
-  let value:Record<string,unknown>|null;
-  try{value=plainRecord(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes.data)));}
-  catch{return resultFailure("SOURCE_INVALID","Migration source directory is not UTF-8 JSON");}
-  if(value===null || !exactKeys(value,["schema","version","instanceId","hostCommit","entries","fingerprint"]) ||
-    value.schema!=="ait-migration-artifact-sources/2" || value.version!==reads.version ||
-    value.instanceId!==reads.instanceId || typeof value.hostCommit!=="string" ||
-    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.hostCommit) || !Array.isArray(value.entries) || !isGenerationSha(value.fingerprint))
-    return resultFailure("SOURCE_INVALID","Migration source directory identity differs");
-  const entries:{path:string;sha256:string;mode:number;byteLength:number}[]=[];
-  for(const raw of value.entries){
-    const entry=plainRecord(raw);
-    if(entry===null || !exactKeys(entry,["path","sha256","mode","byteLength"]) || !normalCanonicalPath(entry.path) ||
-      !isGenerationSha(entry.sha256) || !Number.isSafeInteger(entry.mode) || Number(entry.mode)<0 || Number(entry.mode)>0o777 ||
-      !Number.isSafeInteger(entry.byteLength) || Number(entry.byteLength)<0 ||
-      entries.length>0 && compare(entries[entries.length-1]!.path,entry.path)>=0)
-      return resultFailure("SOURCE_INVALID","Migration source directory entry is invalid");
-    entries.push(entry as unknown as typeof entries[number]);
-  }
-  const fingerprint=digest(Buffer.concat([Buffer.from("ait-migration-source-directory/2\0","utf8"),
-    Buffer.from(canonical({hostCommit:value.hostCommit,entries}),"utf8")]));
-  if(fingerprint!==value.fingerprint || reads.migration.observation.hostCommit!==value.hostCommit)
-    return resultFailure("SOURCE_INVALID","Migration source directory fingerprint or host baseline differs");
-  reads.catalog=resultSuccess({hostCommit:value.hostCommit,entries});
-  return reads.catalog;
-}
-
 /** Existing saved originals remain authoritative; unchanged reuses use their immutable baseline catalog. */
 async function migrationReuseOriginal(input:{
   snapshot:Specs.Snapshot;round:{instanceId:string;tddEpoch:number};originals:ArtifactOriginalIndex;
@@ -5491,47 +5469,4 @@ async function migrationReuseOriginal(input:{
   const matches=catalog.data.entries.filter(entry=>entry.path===input.target),candidate=matches[0];
   return resultSuccess(matches.length===1 && candidate!==undefined && candidate.sha256===origin.sha256 &&
     candidate.mode===fact.mode && candidate.byteLength===fact.bytes.byteLength?{sha256:candidate.sha256,mode:candidate.mode}:null);
-}
-
-async function readSelectedMigrationArtifactSource(input:{
-  project:Protocol.ProjectContext;version:Protocol.VersionId;path:Protocol.ProjectPath;
-},currentFact?:RawArtifactFact,observed?:MigrationSourceReads):Protocol.AsyncResult<MigrationArtifactSource>{
-  const object=plainRecord(input);
-  if(object===null || !exactKeys(object,["project","version","path"]) || !isGenerationVersion(input.version))
-    return resultFailure("USAGE_ERROR","readMigrationArtifactSource requires project, version and path");
-  const selected=normalizeProjectPath(input.project,input.path,"path");if(!selected.ok)return selected;
-  if(selected.data!==input.path || selected.data==="project-docs" || selected.data.startsWith("project-docs/") ||
-    selected.data.split("/").some(part=>part===".git" || part===".ait"))return resultFailure("INVALID_PATH","Migration source must be a canonical host artifact");
-  let reads=observed;
-  if(reads===undefined){
-    const lifecycle=await readLayerLifecycleState({project:input.project,version:input.version});if(!lifecycle.ok)return lifecycle;
-    const migration=lifecycle.data.state.base.semantic.migration;
-    if(migration===undefined)return resultFailure("SOURCE_MISSING","Version has no explicit migration source");
-    reads={project:input.project,version:input.version,instanceId:lifecycle.data.state.instanceId,migration};
-  }
-  if(!sameProjectContext(reads.project,input.project) || reads.version!==input.version)
-    return resultFailure("SOURCE_INVALID","Selected migration source has another project or version");
-  const migration=reads.migration;
-  const sources=migration.artifacts.filter(entry=>entry.path===selected.data);
-  if(sources.length!==1 || sources[0]!.owner!==null)return resultFailure("SOURCE_INVALID","Selected artifact is not a unique unowned migration source");
-  const catalog=await readMigrationCatalog(reads);if(!catalog.ok)return catalog;
-  const candidates=catalog.data.entries.filter(entry=>entry.path===selected.data),candidate=candidates[0];
-  if(candidates.length!==1 || candidate===undefined || candidate.sha256!==sources[0]!.sha256)
-    return resultFailure("SOURCE_MISSING","Selected artifact is missing from the version baseline directory");
-  const current=currentFact===undefined?await inspectRawArtifactFact(input.project,selected.data):resultSuccess(currentFact);
-  if(!current.ok)return current;
-  if(current.data.state!=="loaded")return resultFailure("SOURCE_MISSING","Selected migration source is absent",{file:selected.data});
-  const originFingerprint=digest(canonical({protocol:"ait-migration-artifact-source/2",version:input.version,
-    baselineFingerprint:migration.baselineFingerprint,hostCommit:catalog.data.hostCommit,path:selected.data,
-    sha256:current.data.sha256,mode:current.data.mode,byteLength:current.data.bytes.byteLength}));
-  return resultSuccess({path:selected.data,hostCommit:catalog.data.hostCommit,baselineFingerprint:migration.baselineFingerprint,originFingerprint,
-    original:{state:"loaded",bytes:new Uint8Array(current.data.bytes),sha256:current.data.sha256,mode:current.data.mode},
-    current:current.data,originalBytesMatch:current.data.sha256===candidate.sha256 && current.data.mode===candidate.mode &&
-      current.data.bytes.byteLength===candidate.byteLength});
-}
-
-export async function readMigrationArtifactSource(input:{
-  project:Protocol.ProjectContext;version:Protocol.VersionId;path:Protocol.ProjectPath;
-}):Protocol.AsyncResult<MigrationArtifactSource>{
-  return readSelectedMigrationArtifactSource(input);
 }

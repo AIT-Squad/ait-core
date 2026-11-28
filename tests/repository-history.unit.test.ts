@@ -1,0 +1,509 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
+import { encodeIndexedGraph, encodeIndexedIndex, encodeRetiringRecord, type Graph, type Index } from "../src/doc-model/schemas.js";
+import * as Project from "../src/init/repository-history.js";
+import type * as Protocol from "../src/protocol/types.js";
+import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
+
+const HOST_PATH = "src/app.txt";
+const STAGED_PATH = "unrelated/staged.txt";
+const WORKTREE_PATH = "unrelated/worktree.txt";
+const DOCS_SPEC_PATH = "docs/spec.md";
+const HISTORICAL_VERSION = "v0.21";
+const METADATA_PATH = ".meta/versions/" + HISTORICAL_VERSION + ".yaml";
+const PROJECT_DOCS_SPEC_PATH = `project-docs/${DOCS_SPEC_PATH}`;
+const PROJECT_METADATA_PATH = `project-docs/${METADATA_PATH}`;
+
+interface PublicationFixture {
+  root: string;
+  docsRepository: string;
+  project: Protocol.ProjectContext;
+  hostA: string;
+  docsA: string;
+}
+
+const temporaryRoots = new Set<string>();
+const environmentBefore = new Map<string, string | undefined>();
+const retainedFixtures = new Set<string>();
+let historyTimedOut = false;
+
+
+function data<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) {
+    throw new Error(`${label}: ${result.code}: ${result.error}`);
+  }
+  return result.data;
+}
+
+function rememberEnvironment(key: string): void {
+  if (!environmentBefore.has(key)) environmentBefore.set(key, process.env[key]);
+}
+
+function setEnvironment(key: string, value: string): void {
+  rememberEnvironment(key);
+  process.env[key] = value;
+}
+
+function clearEnvironment(key: string): void {
+  rememberEnvironment(key);
+  delete process.env[key];
+}
+
+function temporaryRoot(prefix: string): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  temporaryRoots.add(directory);
+  return directory;
+}
+
+function isolateProcess(home: string): void {
+  fs.mkdirSync(home, { recursive: true });
+  const globalConfig = path.join(home, "publication-global.gitconfig");
+  fs.writeFileSync(globalConfig, "", "utf8");
+  setEnvironment("HOME", home);
+  setEnvironment("USERPROFILE", home);
+  setEnvironment("GIT_CONFIG_GLOBAL", globalConfig);
+  setEnvironment("GIT_CONFIG_NOSYSTEM", "1");
+  setEnvironment("XDG_CONFIG_HOME", path.join(home, "xdg"));
+  setEnvironment("GIT_CONFIG_COUNT", "0");
+  clearEnvironment("GIT_CONFIG_PARAMETERS");
+  setEnvironment("GIT_TERMINAL_PROMPT", "0");
+  setEnvironment("GIT_ASKPASS", "");
+  setEnvironment("SSH_ASKPASS", "");
+  for (const key of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+  ]) clearEnvironment(key);
+  expect(path.resolve(os.homedir())).toBe(path.resolve(home));
+}
+
+function gitBuffer(cwd: string, args: readonly string[], input?: string): Buffer {
+  return execFileSync("git", ["--literal-pathspecs", ...args], {
+    cwd,
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+    input,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+}
+
+function git(cwd: string, args: readonly string[], input?: string): string {
+  return gitBuffer(cwd, args, input).toString("utf8").replace(/\r?\n$/u, "");
+}
+
+function configureRepository(cwd: string): void {
+  git(cwd, ["config", "user.name", "publication tests"]);
+  git(cwd, ["config", "user.email", "publication@example.invalid"]);
+  git(cwd, ["config", "commit.gpgsign", "false"]);
+  git(cwd, ["config", "tag.gpgsign", "false"]);
+  git(cwd, ["config", "core.autocrlf", "false"]);
+  git(cwd, ["config", "core.hooksPath", path.join(cwd, ".git", "no-hooks")]);
+}
+
+function initializeRepository(cwd: string): void {
+  fs.mkdirSync(cwd, { recursive: true });
+  git(cwd, ["init", "--quiet", "--initial-branch=main"]);
+  configureRepository(cwd);
+}
+
+function writeFile(cwd: string, relative: string, value: string | Uint8Array): void {
+  const target = path.join(cwd, ...relative.split("/"));
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, value);
+}
+
+function commitAll(cwd: string, message: string): string {
+  git(cwd, ["add", "--all"]);
+  git(cwd, ["commit", "--quiet", "-m", message]);
+  return git(cwd, ["rev-parse", "HEAD"]);
+}
+
+function versionMetadata(
+  version: string,
+  codeCommit: string | null,
+  docsRef = version,
+): string {
+  return [
+    `version: ${version}`,
+    "created_at: 2026-11-12T00:00:00Z",
+    "phase: merged",
+    `code_result: ${codeCommit === null ? "null" : codeCommit}`,
+    "revert_anchor:",
+    `  docs_ref: ${docsRef}`,
+    `  code_result: ${codeCommit === null ? "null" : codeCommit}`,
+    "",
+  ].join("\n");
+}
+
+// Fixed original storage for the historical reader exercised by the restore test.
+
+function writeHistoricalPublicationGraph(docsRepository: string): void {
+  const prd = "[PRD]-historical_publication", fsd = "[FSD]-historical_publication", tdd = "[TDD]-historical_publication_tests";
+  const requirement = prd + ":release", responsibility = fsd + ":release", moduleTest = fsd + ":TEST";
+  const testFile = "tdd/" + tdd + ".md";
+  const documents = {
+    ["prd/" + prd + ".md"]: [
+      { id: prd, body: "## Historical requirements\nPreserve a release with its original repository binding.\n" },
+      { id: requirement, body: "## Release history\nRead the original merged release.\n" },
+    ],
+    ["fsd/" + fsd + ".md"]: [
+      { id: fsd, body: "## Historical publication module\nPreserve the original requirement links.\n" },
+      { id: responsibility, body: "## Release responsibility\nRead the committed specification.\n" },
+      { id: moduleTest, body: "## Historical module TEST\nUse the separately detailed test design.\n" },
+    ],
+    [testFile]: [
+      { id: tdd, body: "## Historical test design\n~~~yaml\ntarget_file: tests/historical-publication.test.mjs\n~~~\n" },
+      { id: tdd + ":TEST", body: "## Historical test criteria\nRead the original bytes.\n" },
+    ],
+  } as const;
+  const nodes = Object.entries(documents).flatMap(([file, members]) => members.map(({ id }, index): Graph["nodes"][number] => ({
+    id, file, layer: file === testFile ? "tdd" : file.startsWith("prd/") ? "prd" : "fsd",
+    containingChunk: index === 0 ? null : members[0]!.id,
+    role: index === 0 ? "root" : id.endsWith(":TEST") ? "test" : "responsibility",
+  })));
+  const graph: Graph = { nodes, edges: [
+    { src: prd, dst: fsd, rel: "derives" }, { src: requirement, dst: responsibility, rel: "derives" },
+    { src: moduleTest, dst: tdd, rel: "details" },
+  ], artifacts: [{ owner: tdd, tdd: testFile, target: "tests/historical-publication.test.mjs" }], testCoverage: [
+    { test: moduleTest, kind: "module", subjects: [responsibility], testTdds: [testFile], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: "historical_publication", testTdd: testFile, scenario: tdd + ":TEST" }] },
+    { test: tdd + ":TEST", kind: "unit", subjects: [tdd], testTdds: [testFile], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: "historical_publication_quality", testTdd: testFile, scenario: null }] },
+  ], interfaceExports: [], dependencyUses: [] };
+  const version = { kind: "version", id: HISTORICAL_VERSION } as const;
+  const index: Index = { documents: [], chunks: [] };
+  for (const [file, members] of Object.entries(documents)) {
+    const content = members.map(({ id, body }) => "<!-- @id:" + id + " -->\n" + body).join("\n");
+    const parsed = data(parseSpecDocument({ file, version, content }), "parse the original historical specification");
+    index.documents.push({ file, sha256: parsed.document.sha256 });
+    for (const range of parsed.document.chunks) {
+      const { id, title, summary, startLine } = parsed.chunks.find((chunk) => chunk.id === range.id)!;
+      index.chunks.push({ id, file, title, summary, startLine, range });
+    }
+    writeFile(docsRepository, "docs/" + file, content);
+    writeFile(docsRepository, "versions/" + HISTORICAL_VERSION + "/" + file, content);
+  }
+  const graphBytes = data(encodeIndexedGraph(graph), "encode the original /1 graph");
+  const indexBytes = data(encodeIndexedIndex(index), "encode the original full-text index");
+  const retiringBytes = data(encodeRetiringRecord({ schema: "ait-spec-retiring/1", slices: [] }), "encode the historical empty retirements");
+  writeFile(docsRepository, ".meta/profile.json", '{"basedOnVersion":null,"profile":"spec-evolution/1","schema":"ait-project-profile/1"}\n');
+  writeFile(docsRepository, ".meta/specgraph.yaml", graphBytes);
+  writeFile(docsRepository, ".meta/specgraph-" + HISTORICAL_VERSION + ".yaml", graphBytes);
+  writeFile(docsRepository, ".meta/chunks-index.yaml", indexBytes);
+  writeFile(docsRepository, ".meta/chunks-index-" + HISTORICAL_VERSION + ".yaml", indexBytes);
+  writeFile(docsRepository, ".meta/spec-retiring/baseline.json", retiringBytes);
+  writeFile(docsRepository, ".meta/spec-retiring/" + HISTORICAL_VERSION + ".json", retiringBytes);
+}
+
+function createFixture(options: { restoreAnchor?: boolean; withHostBinding?: false } = {}): PublicationFixture {
+  const root = temporaryRoot("ait-repository-history-project-");
+  const home = temporaryRoot("ait-repository-history-home-");
+  isolateProcess(home);
+  initializeRepository(root);
+  fs.appendFileSync(path.join(root, ".git", "info", "exclude"), "/project-docs/\n", "utf8");
+  writeFile(root, HOST_PATH, "host-a\n");
+  writeFile(root, STAGED_PATH, "staged-a\n");
+  writeFile(root, WORKTREE_PATH, "worktree-a\n");
+  const hostA = commitAll(root, "host a");
+
+  const docsRepository = path.join(root, "project-docs");
+  initializeRepository(docsRepository);
+  writeFile(docsRepository, DOCS_SPEC_PATH, "docs-a\n");
+  writeFile(docsRepository, STAGED_PATH, "docs-staged-a\n");
+  writeFile(docsRepository, WORKTREE_PATH, "docs-worktree-a\n");
+  if (options.restoreAnchor === true) {
+    writeHistoricalPublicationGraph(docsRepository);
+    writeFile(docsRepository, METADATA_PATH, versionMetadata(HISTORICAL_VERSION, options.withHostBinding === false ? null : hostA));
+  } else {
+    fs.mkdirSync(path.join(docsRepository, ".meta"), { recursive: true });
+  }
+  const docsA = commitAll(docsRepository, "docs a");
+  if (options.restoreAnchor === true) git(docsRepository, ["tag", HISTORICAL_VERSION, docsA]);
+
+  return {
+    root,
+    docsRepository,
+    project: {
+      cwd: root,
+      docsRoot: path.join(docsRepository, "docs"),
+      metaRoot: path.join(docsRepository, ".meta"),
+    },
+    hostA,
+    docsA,
+  };
+}
+
+function advanceToC(fixture: PublicationFixture): { hostC: string; docsC: string } {
+  writeFile(fixture.root, HOST_PATH, "host-b\n");
+  commitAll(fixture.root, "host b");
+  writeFile(fixture.docsRepository, DOCS_SPEC_PATH, "docs-b\n");
+  commitAll(fixture.docsRepository, "docs b");
+  writeFile(fixture.root, HOST_PATH, "host-c\n");
+  const hostC = commitAll(fixture.root, "host c");
+  writeFile(fixture.docsRepository, DOCS_SPEC_PATH, "docs-c\n");
+  const docsC = commitAll(fixture.docsRepository, "docs c");
+  return { hostC, docsC };
+}
+
+beforeEach(() => {
+  if (historyTimedOut) throw new Error("Prior repository history test timed out; its original fixture and environment remain preserved");
+});
+afterEach((context) => {
+  const result = context.task.result;
+  const timedOut = result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (result?.state === "fail" || timedOut) {
+    if (timedOut) historyTimedOut = true;
+    for (const directory of temporaryRoots) retainedFixtures.add(directory);
+    console.error(JSON.stringify({ repositoryHistoryTest: context.task.name, timedOut,
+      errors: result?.errors?.map((error) => error.message) ?? [], retainedFixtures: [...retainedFixtures] }));
+  }
+  if (historyTimedOut) return;
+  for (const [key, value] of environmentBefore) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  environmentBefore.clear();
+  for (const directory of [...temporaryRoots].sort((left, right) => right.length - left.length)) {
+    if (retainedFixtures.has(directory)) continue;
+    const resolved = path.resolve(directory);
+    const relative = path.relative(path.resolve(os.tmpdir()), resolved);
+    if (
+      !relative || relative.startsWith("..") ||
+      path.isAbsolute(relative) ||
+      path.dirname(resolved) !== path.resolve(os.tmpdir()) ||
+      !path.basename(resolved).startsWith("ait-repository-history-")
+    ) {
+      throw new Error(`refusing to remove non-repository-history fixture: ${resolved}`);
+    }
+    fs.rmSync(resolved, { recursive: true, force: true });
+    temporaryRoots.delete(directory);
+  }
+});
+
+function restoreInput(fixture: PublicationFixture): Project.RestoreRepositoriesInput {
+  return {
+    project: fixture.project,
+    target: { version: HISTORICAL_VERSION, docsCommit: fixture.docsA, hostCommit: fixture.hostA, docsAnchor: HISTORICAL_VERSION },
+    scope: "both",
+    paths: [HOST_PATH, PROJECT_DOCS_SPEC_PATH, PROJECT_METADATA_PATH],
+  };
+}
+
+function preserveUserChanges(directory: string, label: string): () => void {
+  const staged = Buffer.from(label + " staged\n");
+  const worktree = Buffer.from(label + " worktree\n");
+  const untracked = Buffer.from([0x75, 0x73, 0x65, 0x72, 0x00, 0xff]);
+  writeFile(directory, STAGED_PATH, staged);
+  git(directory, ["add", "--", STAGED_PATH]);
+  writeFile(directory, STAGED_PATH, label + " staged worktree\n");
+  writeFile(directory, WORKTREE_PATH, worktree);
+  writeFile(directory, "unrelated/untracked.bin", untracked);
+  const stagedBlob = gitBuffer(directory, ["show", `:${STAGED_PATH}`]);
+  return () => {
+    expect(gitBuffer(directory, ["show", `:${STAGED_PATH}`])).toEqual(stagedBlob);
+    expect(fs.readFileSync(path.join(directory, STAGED_PATH))).toEqual(Buffer.from(label + " staged worktree\n"));
+    expect(fs.readFileSync(path.join(directory, WORKTREE_PATH))).toEqual(worktree);
+    expect(fs.readFileSync(path.join(directory, "unrelated/untracked.bin"))).toEqual(untracked);
+    expect(git(directory, ["diff", "--cached", "--name-only"])).toBe(STAGED_PATH);
+  };
+}
+
+
+describe("unit_repository_history", () => {
+  it("commits only selected host files, preserves user work and staging, and returns an actual clean no-op", { timeout: 180_000 }, async () => {
+    const fixture = createFixture();
+    const managed = Buffer.from("host-b-雪\n");
+    writeFile(fixture.root, HOST_PATH, managed);
+    const checkUserChanges = preserveUserChanges(fixture.root, "host");
+    const headBefore = git(fixture.root, ["rev-parse", "HEAD"]);
+    const rejected = await Project.bindArtifactCommit({
+      project: fixture.project, paths: [PROJECT_DOCS_SPEC_PATH], message: "reject document artifact scope",
+    });
+    expect(rejected).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(headBefore);
+    const committed = data(await Project.bindArtifactCommit({
+      project: fixture.project, paths: [HOST_PATH], message: "bind finite artifact",
+    }), "bind artifact commit");
+    expect(committed).toMatchObject({ created: true, files: [HOST_PATH] });
+    expect(committed.commit).toBe(git(fixture.root, ["rev-parse", "HEAD"]));
+    expect(git(fixture.root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])).toBe(HOST_PATH);
+    expect(gitBuffer(fixture.root, ["show", `HEAD:${HOST_PATH}`])).toEqual(managed);
+    checkUserChanges();
+    const clean = data(await Project.bindArtifactCommit({
+      project: fixture.project, paths: [HOST_PATH], message: "clean finite artifact",
+    }), "bind unchanged artifact");
+    expect(clean).toEqual({ commit: committed.commit, files: [], created: false });
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(committed.commit);
+    checkUserChanges();
+  });
+
+  it("commits D with the metadata short tag and preserves unrelated document work and staging", { timeout: 180_000 }, async () => {
+    const fixture = createFixture();
+    git(fixture.docsRepository, ["tag", "v9.9", fixture.docsA]);
+    const metadata = Buffer.from(versionMetadata("v0.21", fixture.hostA));
+    writeFile(fixture.docsRepository, METADATA_PATH, metadata);
+    writeFile(fixture.docsRepository, DOCS_SPEC_PATH, "docs-v0.21\n");
+    const checkUserChanges = preserveUserChanges(fixture.docsRepository, "docs");
+    const input: Project.CommitSpecificationCheckpointInput = {
+      project: fixture.project,
+      docsPaths: [METADATA_PATH, DOCS_SPEC_PATH],
+      binding: { hostCommit: fixture.hostA },
+      message: "commit specification v0.21",
+      version: "v0.21",
+      metadataPath: METADATA_PATH,
+    };
+    const invalidInput = { ...input, tagName: "v9.9" };
+    expect(await Project.commitSpecificationCheckpoint(invalidInput)).toMatchObject({
+      ok: false, code: "USAGE_ERROR", details: { effect: "none" },
+    });
+    expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(fixture.docsA);
+    checkUserChanges();
+    git(fixture.docsRepository, ["tag", HISTORICAL_VERSION, fixture.docsA]);
+    expect(await Project.commitSpecificationCheckpoint(input)).toMatchObject({
+      ok: false, code: "REVERT_PRECHECK_FAILED", details: { effect: "none" },
+    });
+    expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(fixture.docsA);
+    checkUserChanges();
+    git(fixture.docsRepository, ["tag", "-d", HISTORICAL_VERSION]);
+
+    const binding = data(await Project.commitSpecificationCheckpoint(input), "commit finite specification scope");
+    expect(binding).toEqual({ version: "v0.21", docsCommit: git(fixture.docsRepository, ["rev-parse", "HEAD"]),
+      hostCommit: fixture.hostA, docsAnchor: "v0.21" });
+    expect(git(fixture.docsRepository, ["rev-parse", "refs/tags/v0.21^{commit}"])).toBe(binding.docsCommit);
+    expect(git(fixture.docsRepository, ["rev-parse", "refs/tags/v9.9^{commit}"])).toBe(fixture.docsA);
+    expect(gitBuffer(fixture.docsRepository, ["show", `${binding.docsCommit}:${METADATA_PATH}`])).toEqual(metadata);
+    expect(git(fixture.docsRepository, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).split("\n").sort())
+      .toEqual([METADATA_PATH, DOCS_SPEC_PATH].sort());
+    checkUserChanges();
+  });
+
+  it("explicitly restores D and C while retaining readable version metadata and unrelated user state", { timeout: 180_000 }, async () => {
+    const fixture = createFixture({ restoreAnchor: true });
+    advanceToC(fixture);
+    const checkHost = preserveUserChanges(fixture.root, "host restore");
+    const checkDocs = preserveUserChanges(fixture.docsRepository, "docs restore");
+    const input = restoreInput(fixture);
+    const result = data(await Project.restoreRepositories(input), "restore both repositories");
+    expect(result).toEqual({ restored: ["docs", "host"], binding: input.target, files: [...input.paths].sort() });
+    expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(fixture.docsA);
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(fixture.hostA);
+    expect(fs.readFileSync(path.join(fixture.root, HOST_PATH), "utf8")).toBe("host-a\n");
+    expect(fs.readFileSync(path.join(fixture.docsRepository, DOCS_SPEC_PATH), "utf8")).toBe("docs-a\n");
+    expect(fs.readFileSync(path.join(fixture.docsRepository, METADATA_PATH), "utf8")).toBe(versionMetadata("v0.21", fixture.hostA));
+    expect(git(fixture.docsRepository, ["rev-parse", "refs/tags/" + HISTORICAL_VERSION + "^{commit}"])).toBe(fixture.docsA);
+    const historical = data(await readSpecSnapshot({ project: fixture.project, version: { kind: "version", id: HISTORICAL_VERSION } }),
+      "read the restored original /1 version");
+    expect(historical.graphSchema).toBeUndefined();
+    expect(historical.edges).toEqual(expect.arrayContaining([
+      { src: "[PRD]-historical_publication:release", dst: "[FSD]-historical_publication:release", rel: "derives" },
+      { src: "[FSD]-historical_publication:TEST", dst: "[TDD]-historical_publication_tests", rel: "details" },
+    ]));
+    const originalTestFile = "tdd/[TDD]-historical_publication_tests.md";
+    expect(historical.artifacts).toEqual([{ owner: "[TDD]-historical_publication_tests", tdd: originalTestFile,
+      target: "tests/historical-publication.test.mjs" }]);
+    expect(historical.testCoverage.find(({ kind }) => kind === "module")).toMatchObject({
+      test: "[FSD]-historical_publication:TEST", testTdds: [originalTestFile],
+      requiredRuns: [{ id: "historical_publication", testTdd: originalTestFile, scenario: "[TDD]-historical_publication_tests:TEST" }],
+    });
+    expect(historical.documents).toHaveLength(3);
+    for (const record of [".meta/profile.json", ".meta/specgraph-" + HISTORICAL_VERSION + ".yaml",
+      ".meta/chunks-index-" + HISTORICAL_VERSION + ".yaml"]) {
+      expect(fs.readFileSync(path.join(fixture.docsRepository, record)))
+        .toEqual(gitBuffer(fixture.docsRepository, ["show", fixture.docsA + ":" + record]));
+    }
+    for (const { content, file } of historical.documents) {
+      const original = gitBuffer(fixture.docsRepository, ["show", fixture.docsA + ":versions/" + HISTORICAL_VERSION + "/" + file]);
+      expect(Buffer.from(content, "utf8")).toEqual(original);
+    }
+    checkHost();
+    checkDocs();
+  });
+
+  it("reports the real second-repository failure and rolls the local two-repository switch back", { timeout: 180_000 }, async () => {
+    const fixture = createFixture({ restoreAnchor: true });
+    const current = advanceToC(fixture);
+    const checkHost = preserveUserChanges(fixture.root, "host failed restore");
+    const checkDocs = preserveUserChanges(fixture.docsRepository, "docs failed restore");
+    const gitDirectory = git(fixture.root, ["rev-parse", "--absolute-git-dir"]);
+    const lock = path.join(gitDirectory, "refs", "heads", "main.lock");
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, "foreign ref lock", "utf8");
+    const result = await Project.restoreRepositories(restoreInput(fixture));
+    expect(result).toMatchObject({ ok: false, code: "GIT_FAILED", details: { effect: "rolled-back" } });
+    if (result.ok) throw new Error("Locked host ref unexpectedly restored");
+    expect(result.error).toMatch(/lock|update-ref/i);
+    expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(current.docsC);
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(current.hostC);
+    expect(fs.readFileSync(path.join(fixture.docsRepository, DOCS_SPEC_PATH), "utf8")).toBe("docs-c\n");
+    expect(fs.readFileSync(path.join(fixture.root, HOST_PATH), "utf8")).toBe("host-c\n");
+    expect(fs.readFileSync(lock, "utf8")).toBe("foreign ref lock");
+    checkHost();
+    checkDocs();
+  });
+
+  it("reports an unbound host and explicitly restores older docs-only history", { timeout: 180_000 }, async () => {
+    const root = temporaryRoot("ait-repository-history-no-host-");
+    const home = temporaryRoot("ait-repository-history-home-");
+    isolateProcess(home);
+    const project = { cwd: root, docsRoot: path.join(root, "project-docs", "docs"),
+      metaRoot: path.join(root, "project-docs", ".meta") };
+    fs.mkdirSync(project.docsRoot, { recursive: true });
+    writeFile(root, HOST_PATH, "untracked without Git\n");
+    expect(await Project.bindArtifactCommit({ project, paths: [HOST_PATH], message: "no host" })).toEqual({
+      ok: true, data: { commit: null, files: [], created: false },
+    });
+    expect(fs.readFileSync(path.join(root, HOST_PATH), "utf8")).toBe("untracked without Git\n");
+
+    const fixture = createFixture({ restoreAnchor: true, withHostBinding: false });
+    const current = advanceToC(fixture);
+    const original = restoreInput(fixture);
+    const input: Project.RestoreRepositoriesInput = { ...original, scope: "docs",
+      target: { ...original.target, hostCommit: null }, paths: [PROJECT_DOCS_SPEC_PATH, PROJECT_METADATA_PATH] };
+    expect(data(await Project.restoreRepositories(input), "restore docs-only historical version")).toEqual({
+      restored: ["docs"], binding: input.target, files: [...input.paths].sort(),
+    });
+    expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(fixture.docsA);
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(current.hostC);
+    expect(fs.readFileSync(path.join(fixture.root, HOST_PATH), "utf8")).toBe("host-c\n");
+  });
+
+  it("rejects bad bindings, missing tags and missing required hosts before switching either repository", { timeout: 180_000 }, async () => {
+    const fixture = createFixture({ restoreAnchor: true });
+    const current = advanceToC(fixture);
+    const input = restoreInput(fixture);
+    expect(await Project.restoreRepositories({ ...input,
+      target: { ...input.target, hostCommit: current.hostC } })).toMatchObject({
+      ok: false, code: "SOURCE_INVALID", details: { effect: "none" },
+    });
+
+    git(fixture.docsRepository, ["tag", "-d", HISTORICAL_VERSION]);
+    expect(await Project.restoreRepositories(input)).toMatchObject({
+      ok: false, code: "GIT_FAILED", details: { effect: "none" },
+    });
+    expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(current.docsC);
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(current.hostC);
+    git(fixture.docsRepository, ["tag", HISTORICAL_VERSION, fixture.docsA]);
+
+    const gitDirectory = path.join(fixture.root, ".git");
+    const hiddenGitDirectory = path.join(fixture.root, ".fixture-git");
+    fs.renameSync(gitDirectory, hiddenGitDirectory);
+    try {
+      expect(await Project.restoreRepositories(input)).toMatchObject({
+        ok: false, code: "REVERT_PRECHECK_FAILED", details: { effect: "none" },
+      });
+      expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(current.docsC);
+      expect(fs.readFileSync(path.join(fixture.root, HOST_PATH), "utf8")).toBe("host-c\n");
+    } finally {
+      fs.renameSync(hiddenGitDirectory, gitDirectory);
+    }
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(current.hostC);
+  });
+});

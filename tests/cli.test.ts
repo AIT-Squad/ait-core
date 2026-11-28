@@ -19,8 +19,8 @@
 // dispatch/runCli 返回后调用者继续运行；安装与包根导入由 dogfood/system tests 覆盖。
 // v0.11：共享治理诊断、有效版本选择、confirm/merge 定位一致和 init 未就绪透传。
 
-import { afterEach, describe, expect, it } from "vitest";
-import { execFileSync, spawn, type ChildProcessByStdio } from "node:child_process";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { execFileSync, spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -29,8 +29,12 @@ import { performance } from "node:perf_hooks";
 import type { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse as parseYaml } from "yaml";
+import { confirm, input, password } from "@inquirer/prompts";
 
 import { dispatch } from "../src/cli/dispatcher.js";
+import { requestGitCredential } from "../src/cli/authentication.js";
+import { executeGit } from "../src/git/runner.js";
+import type { GitCredentialRequest } from "../src/git/types.js";
 import { createCoreApi } from "../src/index.js";
 import type { ApiResult, CliDispatchResult, CoreApi, CoreProgressEvent, CoreResult, Decision, DeliveryPointer, Direction, EdgeRel, GraphChanges, RollbackScope, SpecGraph } from "../src/index.js";
 import { CoreResultSchema, VersionIndexSchema, type VersionIndex } from "../src/doc-model/schemas.js";
@@ -2379,48 +2383,6 @@ describe("quality_cli_tests", () => {
 	});
 });
 
-describe("unit_cli_dispatcher", () => {
-	it.each([
-		["version", "status"],
-		["version", "status", "v1.0", "--capabilities"],
-		["version", "status", "--capabilities", "--capabilities"],
-		["version", "status", "v1.0", "--include-review-context"],
-		["prd", "create", "[PRD]-demo", "--evolution-file", "input.json", "--content", "legacy"],
-		["fsd", "confirm", "--review-context", "--review-file", "review.json"],
-		["codegen", "prepare", "[TDD]-demo", "--artifact-action", "invalid"],
-		["version", "revert", "v1.0", "--rollback-kind", "invalid"],
-		["acceptance", "set", "node test", "--unknown-option"],
-	])("rejects conflicting or malformed extended CLI argv without effects: %j", async (...argv) => {
-		const root = mkTmp(), before = digestTree(root), previous = process.cwd();
-		process.chdir(root);
-		try { expect(await dispatch(argv)).toMatchObject({ ok: false, code: "USAGE_ERROR" }); }
-		finally { process.chdir(previous); }
-		expect(digestTree(root)).toEqual(before);
-	});
-	it("reads JSON carriers as fatal UTF8 and rejects malformed documents before API work", async () => {
-		const root = mkTmp(), carriers = mkTmp(), malformed = path.join(carriers, "输入.json"), previous = process.cwd();
-		fs.writeFileSync(malformed, Buffer.from([0xff, 0xfe]));
-		const before = digestTree(root); process.chdir(root);
-		try {
-			for (const argv of [["prd", "create", "[PRD]-demo", "--evolution-file", malformed], ["fsd", "confirm", "--review-file", malformed],
-				["acceptance", "set", "node test", "--plan-file", malformed], ["version", "create", "v1.0", "--migration-file", malformed]]) {
-				expect(await dispatch(argv)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-			}
-		} finally { process.chdir(previous); }
-		expect(digestTree(root)).toEqual(before);
-	});
-});
-
-describe("unit_cli_bin", () => {
-	it("returns exactly one error JSON and exit1 for missing or unsupported commands", async () => {
-		const root = mkTmp();
-		for (const argv of [[], ["unsupported-command"], ["version", "status", "--capabilities", "--capabilities"]]) {
-			const actual = await runBin(root, argv);
-			expect(actual.status).toBe(1); expect(parseSingleJson(actual.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		}
-	});
-});
-
 let cliModuleStartedAt: number | undefined;
 
 describe("module_api_cli_cli_tests", () => {
@@ -3633,4 +3595,357 @@ describe("module_api_cli_cli_tests", () => {
 			expect(process.cwd()).toBe(cwdBefore); expect(process.env).toEqual(environmentBefore);
 		}
 	}, CLI_MODULE_TIMEOUT_MS);
+});
+
+vi.mock("@inquirer/prompts", () => ({
+  confirm: vi.fn(),
+  input: vi.fn(),
+  password: vi.fn(),
+}));
+
+const confirmMock = confirm as unknown as ReturnType<typeof vi.fn>;
+const inputMock = input as unknown as ReturnType<typeof vi.fn>;
+const passwordMock = password as unknown as ReturnType<typeof vi.fn>;
+
+const stdinTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+const stderrTtyDescriptor = Object.getOwnPropertyDescriptor(process.stderr, "isTTY");
+let stdoutWrite: MockInstance;
+
+function setTty(stdin: boolean, stderr: boolean): void {
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: stdin });
+  Object.defineProperty(process.stderr, "isTTY", { configurable: true, value: stderr });
+}
+
+function restoreDescriptor(
+  stream: object,
+  descriptor: PropertyDescriptor | undefined,
+): void {
+  if (descriptor === undefined) {
+    Reflect.deleteProperty(stream, "isTTY");
+  } else {
+    Object.defineProperty(stream, "isTTY", descriptor);
+  }
+}
+
+function cancellation(name: "AbortPromptError" | "CancelPromptError" | "ExitPromptError"): Error {
+  return Object.assign(new Error("cancelled"), { name });
+}
+
+const MODULE_TEMP_PREFIX = "ait-cli-auth-module-";
+const MODULE_REMOTE = "https://cli-auth.example.invalid/team/repository.git";
+const MODULE_USERNAME = "cli-auth-fixture-user";
+const MODULE_SECRET = "cli-auth-fixture-password-do-not-use";
+const MODULE_REPLACEMENT = "cli-auth-fixture-replacement-do-not-use";
+
+interface CredentialModuleFixture {
+  root: string;
+  repository: string;
+  config: string;
+  store: string;
+  childLog: string;
+}
+
+interface CredentialChildObservation {
+  mode: string;
+  terminalPrompt: string | null;
+  askpass: string | null;
+  sshAskpass: string | null;
+  interactive: string;
+  stdinTty: boolean;
+}
+
+function moduleGit(
+  fixture: CredentialModuleFixture,
+  args: string[],
+  input?: string,
+) {
+  return spawnSync("git", args, {
+    cwd: fixture.repository,
+    env: { ...process.env },
+    encoding: "utf8",
+    input,
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    windowsHide: true,
+    timeout: 5_000,
+  });
+}
+
+function moduleGitOutput(
+  fixture: CredentialModuleFixture,
+  args: string[],
+  input?: string,
+): string {
+  const result = moduleGit(fixture, args, input);
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout;
+}
+
+async function withCredentialModuleFixture(
+  work: (fixture: CredentialModuleFixture) => Promise<void>,
+): Promise<void> {
+  const temporaryParent = fs.realpathSync(os.tmpdir());
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(temporaryParent, MODULE_TEMP_PREFIX)));
+  const allocatedName = path.relative(temporaryParent, root);
+  const ownsRoot = (): boolean => (
+    allocatedName.length > 0 &&
+    !allocatedName.startsWith("..") &&
+    !path.isAbsolute(allocatedName) &&
+    !allocatedName.includes(path.sep) &&
+    path.basename(root).startsWith(MODULE_TEMP_PREFIX) &&
+    path.resolve(temporaryParent, allocatedName) === root &&
+    !fs.lstatSync(root).isSymbolicLink() &&
+    fs.realpathSync(root) === root
+  );
+  const environmentKeys = new Set([
+    ...Object.keys(process.env).filter((key) => /^GIT_/iu.test(key)),
+    "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_ALLOW_PROTOCOL",
+    "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "SSH_ASKPASS",
+  ]);
+  const previousEnvironment = new Map(
+    [...environmentKeys].map((key) => [key, process.env[key]]),
+  );
+  const fixture: CredentialModuleFixture = {
+    root,
+    repository: path.join(root, "repository"),
+    config: path.join(root, "gitconfig"),
+    store: path.join(root, ".git-credentials"),
+    childLog: path.join(root, "child-observations.jsonl"),
+  };
+
+  try {
+    if (!ownsRoot()) throw new Error("Credential fixture is outside its allocated temporary directory");
+    fs.mkdirSync(fixture.repository);
+    fs.mkdirSync(path.join(root, "xdg"));
+    fs.writeFileSync(fixture.config, "", "utf8");
+    const systemConfig = path.join(root, "system.gitconfig");
+    fs.writeFileSync(systemConfig, "", "utf8");
+    for (const key of environmentKeys) delete process.env[key];
+    Object.assign(process.env, {
+      HOME: root,
+      USERPROFILE: root,
+      XDG_CONFIG_HOME: path.join(root, "xdg"),
+      GIT_CONFIG_GLOBAL: fixture.config,
+      GIT_CONFIG_SYSTEM: systemConfig,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_ALLOW_PROTOCOL: "file",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_ASKPASS: "",
+      SSH_ASKPASS: "",
+    });
+
+    moduleGitOutput(fixture, ["init", "--quiet", "--template="]);
+    // This local business child uses Git's real helper without remote transport.
+    // Its intentional rejection stderr is captured for the redaction assertion.
+    fs.writeFileSync(path.join(fixture.repository, "ait-cli-auth-fixture.cjs"), [
+      "const { spawnSync } = require('node:child_process');",
+      "const { appendFileSync } = require('node:fs');",
+      "const mode = process.argv[2];",
+      "const options = { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: { ...process.env } };",
+      "const interactive = spawnSync('git', ['config', '--get', 'credential.interactive'], options);",
+      "appendFileSync(" + JSON.stringify(fixture.childLog) + ", JSON.stringify({ mode, terminalPrompt: process.env.GIT_TERMINAL_PROMPT ?? null, askpass: process.env.GIT_ASKPASS ?? null, sshAskpass: process.env.SSH_ASKPASS ?? null, interactive: interactive.stdout.trim(), stdinTty: process.stdin.isTTY === true }) + '\\n');",
+      "const filled = spawnSync('git', ['credential', 'fill'], { ...options, input: " + JSON.stringify(`url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\n\n`) + " });",
+      "const values = new Map(filled.stdout.split(/\\r?\\n/).map(line => { const i = line.indexOf('='); return [line.slice(0, i), line.slice(i + 1)]; }));",
+      "if (filled.error || filled.status !== 0 || !values.get('password')) { process.stderr.write('authentication failed\\n'); process.exit(1); }",
+      "if (mode === 'reject') { process.stderr.write('authentication failed: ' + values.get('password') + '\\n'); process.exit(1); }",
+      "process.stdout.write('local credential fixture accepted\\n');",
+    ].join("\n"), "utf8");
+    moduleGitOutput(fixture, ["config", "alias.cli-auth-fixture", "!node ./ait-cli-auth-fixture.cjs"]);
+    await work(fixture);
+  } finally {
+    for (const [key, value] of previousEnvironment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    if (!ownsRoot()) throw new Error("Refusing to remove an unverified credential fixture directory");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function runCredentialModuleOperation(
+  fixture: CredentialModuleFixture,
+  requests: GitCredentialRequest[],
+  mode: "accept" | "reject" = "accept",
+): ReturnType<typeof executeGit> {
+  return executeGit({
+    cwd: fixture.repository,
+    command: {
+      args: ["cli-auth-fixture", mode],
+      purpose: "write",
+      remote: MODULE_REMOTE,
+      timeoutMs: 5_000,
+    },
+    onCredential(request) {
+      requests.push({ ...request });
+      return requestGitCredential(request);
+    },
+  });
+}
+
+function moduleChildObservations(fixture: CredentialModuleFixture): CredentialChildObservation[] {
+  if (!fs.existsSync(fixture.childLog)) return [];
+  return fs.readFileSync(fixture.childLog, "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line) as CredentialChildObservation);
+}
+
+function expectNoninteractiveChildren(fixture: CredentialModuleFixture, modes: string[]): void {
+  expect(moduleChildObservations(fixture)).toEqual(modes.map((mode) => ({
+    mode,
+    terminalPrompt: "0",
+    askpass: "",
+    sshAskpass: "",
+    interactive: "false",
+    stdinTty: false,
+  })));
+}
+
+describe("module_api_cli_cli_authentication_tests", () => {
+  beforeEach(() => {
+    confirmMock.mockReset();
+    inputMock.mockReset();
+    passwordMock.mockReset();
+    setTty(true, true);
+    stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  });
+
+  afterEach(() => {
+    try {
+      expect(stdoutWrite).not.toHaveBeenCalled();
+    } finally {
+      stdoutWrite.mockRestore();
+      restoreDescriptor(process.stdin, stdinTtyDescriptor);
+      restoreDescriptor(process.stderr, stderrTtyDescriptor);
+    }
+  });
+
+  it("prepares scoped standard storage only after CLI consent, then reuses it without another prompt", async () => {
+    await withCredentialModuleFixture(async (fixture) => {
+      const requests: GitCredentialRequest[] = [];
+      const order: string[] = [];
+      confirmMock.mockImplementation(async (config, context) => {
+        order.push("consent");
+        expect(config).toMatchObject({ default: false });
+        expect(config.message).toContain(MODULE_REMOTE);
+        expect(config.message).toMatch(/unencrypted.*~\/\.git-credentials.*only this repository/i);
+        expect(context).toEqual({ input: process.stdin, output: process.stderr });
+        expect(inputMock).not.toHaveBeenCalled();
+        expect(passwordMock).not.toHaveBeenCalled();
+        expect(fs.readFileSync(fixture.config, "utf8")).toBe("");
+        expect(fs.existsSync(fixture.store)).toBe(false);
+        return true;
+      });
+      inputMock.mockImplementation(async () => {
+        order.push("username");
+        expect(fs.readFileSync(fixture.config, "utf8")).toBe("");
+        expect(fs.existsSync(fixture.store)).toBe(false);
+        return MODULE_USERNAME;
+      });
+      passwordMock.mockImplementation(async (config, context) => {
+        order.push("password");
+        expect(config).toMatchObject({ mask: true });
+        expect(context).toEqual({ input: process.stdin, output: process.stderr });
+        return MODULE_SECRET;
+      });
+
+      const prepared = await runCredentialModuleOperation(fixture, requests);
+
+      expect(prepared).toEqual({ ok: true, data: {
+        exitCode: 0, signal: null, stdout: "local credential fixture accepted\n", stderr: "", failureKind: "none",
+      } });
+      expect(requests).toEqual([{
+        url: MODULE_REMOTE, operation: "write", reason: "missing", attempt: 1, canStore: false,
+      }]);
+      expect(order).toEqual(["consent", "username", "password"]);
+      expect(moduleGitOutput(fixture, ["config", "--global", "--get-urlmatch", "credential.helper", MODULE_REMOTE]).trim()).toBe("store");
+      expect(moduleGitOutput(fixture, ["config", "--global", "--get-urlmatch", "credential.useHttpPath", MODULE_REMOTE]).trim()).toBe("true");
+      expect(moduleGit(fixture, ["config", "--global", "--get", "credential.helper"]).status).toBe(1);
+      expect(moduleGit(fixture, ["config", "--global", "--get-urlmatch", "credential.helper", "https://cli-auth.example.invalid/other.git"]).status).toBe(1);
+      const filled = moduleGitOutput(fixture, ["credential", "fill"], `url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\n\n`);
+      expect(filled).toContain(`username=${MODULE_USERNAME}\n`);
+      expect(filled).toContain(`password=${MODULE_SECRET}\n`);
+      const configured = fs.readFileSync(fixture.config);
+      const stored = fs.readFileSync(fixture.store);
+      expect(configured.toString()).not.toContain(MODULE_SECRET);
+      confirmMock.mockClear();
+      inputMock.mockClear();
+      passwordMock.mockClear();
+
+      const reused = await runCredentialModuleOperation(fixture, requests);
+
+      expect(reused).toEqual(prepared);
+      expect(requests).toHaveLength(1);
+      expect(confirmMock).not.toHaveBeenCalled();
+      expect(inputMock).not.toHaveBeenCalled();
+      expect(passwordMock).not.toHaveBeenCalled();
+      expect(fs.readFileSync(fixture.config)).toEqual(configured);
+      expect(fs.readFileSync(fixture.store)).toEqual(stored);
+      expectNoninteractiveChildren(fixture, ["accept", "accept"]);
+      expect(JSON.stringify({ prepared, reused, requests, children: moduleChildObservations(fixture) })).not.toContain(MODULE_SECRET);
+      expect(stdoutWrite).not.toHaveBeenCalled();
+    });
+  }, 30_000);
+
+  it.each([
+    ["decline", "GIT_AUTH_CANCELLED", "Git remote authentication was cancelled"],
+    ["cancel", "GIT_AUTH_CANCELLED", "Git remote authentication was cancelled"],
+    ["non-TTY", "GIT_AUTH_REQUIRED", "Git credential callback failed"],
+  ] as const)("keeps helper, secret store, and business child untouched after %s", async (mode, code, error) => {
+    await withCredentialModuleFixture(async (fixture) => {
+      const requests: GitCredentialRequest[] = [];
+      const before = fs.readFileSync(fixture.config);
+      if (mode === "decline") confirmMock.mockResolvedValue(false);
+      if (mode === "cancel") confirmMock.mockRejectedValue(cancellation("AbortPromptError"));
+      if (mode === "non-TTY") setTty(false, true);
+
+      const result = await runCredentialModuleOperation(fixture, requests);
+
+      expect(result).toEqual({ ok: false, code, error });
+      expect(requests).toEqual([{
+        url: MODULE_REMOTE, operation: "write", reason: "missing", attempt: 1, canStore: false,
+      }]);
+      expect(confirmMock).toHaveBeenCalledTimes(mode === "non-TTY" ? 0 : 1);
+      expect(inputMock).not.toHaveBeenCalled();
+      expect(passwordMock).not.toHaveBeenCalled();
+      expect(fs.readFileSync(fixture.config)).toEqual(before);
+      expect(fs.existsSync(fixture.store)).toBe(false);
+      expect(fs.existsSync(path.join(fixture.root, "xdg", "git", "credentials"))).toBe(false);
+      expectNoninteractiveChildren(fixture, []);
+      expect(JSON.stringify({ result, requests })).not.toContain(MODULE_SECRET);
+      expect(stdoutWrite).not.toHaveBeenCalled();
+    });
+  }, 30_000);
+
+  it("reports actual child authentication rejection after one CLI update and redacts fixture secrets", async () => {
+    await withCredentialModuleFixture(async (fixture) => {
+      moduleGitOutput(fixture, ["config", "--global", `credential.${MODULE_REMOTE}.helper`, "store"]);
+      moduleGitOutput(fixture, ["config", "--global", `credential.${MODULE_REMOTE}.useHttpPath`, "true"]);
+      moduleGitOutput(fixture, ["credential", "approve"], `url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\npassword=${MODULE_SECRET}\n\n`);
+      const configured = fs.readFileSync(fixture.config);
+      const requests: GitCredentialRequest[] = [];
+      inputMock.mockResolvedValue(MODULE_USERNAME);
+      passwordMock.mockResolvedValue(MODULE_REPLACEMENT);
+
+      const result = await runCredentialModuleOperation(fixture, requests, "reject");
+
+      expect(result).toEqual({ ok: false, code: "GIT_AUTH_REJECTED", error: "Git rejected the selected credential" });
+      expect(requests).toEqual([{
+        url: MODULE_REMOTE, operation: "write", reason: "rejected", username: MODULE_USERNAME, attempt: 1, canStore: true,
+      }]);
+      expect(confirmMock).not.toHaveBeenCalled();
+      expect(inputMock).toHaveBeenCalledOnce();
+      expect(inputMock.mock.calls[0]![0]).toMatchObject({ default: MODULE_USERNAME, prefill: "editable" });
+      expect(passwordMock).toHaveBeenCalledOnce();
+      expect(passwordMock.mock.calls[0]![0]).toMatchObject({ mask: true });
+      expect(fs.readFileSync(fixture.config)).toEqual(configured);
+      const filled = moduleGitOutput(fixture, ["credential", "fill"], `url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\n\n`);
+      expect(filled).toContain(`password=${MODULE_REPLACEMENT}\n`);
+      expect(filled).not.toContain(MODULE_SECRET);
+      expectNoninteractiveChildren(fixture, ["reject", "reject"]);
+      const observable = JSON.stringify({ result, requests, children: moduleChildObservations(fixture) });
+      expect(observable).not.toContain(MODULE_SECRET);
+      expect(observable).not.toContain(MODULE_REPLACEMENT);
+      expect(stdoutWrite).not.toHaveBeenCalled();
+    });
+  }, 30_000);
 });

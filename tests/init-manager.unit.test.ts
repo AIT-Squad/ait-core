@@ -1,0 +1,430 @@
+// [TDD]-init_manager:TEST — project initialization, inspection and wrapper refresh.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+
+import { initializeProject, initProject, inspectProject, refreshProjectWrapper } from "../src/init/init-manager.js";
+import { writeRepositories } from "../src/init/repository-config.js";
+import { loadYaml } from "../src/foundation/yaml.js";
+import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
+import type * as Protocol from "../src/protocol/types.js";
+import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
+import * as Git from "../src/git/runner.js";
+
+let tmpDirs: string[] = [];
+const retainedInitFixtures = new Set<string>();
+let initTimedOut = false;
+let nativeInitInProgress = false;
+
+function mkTmp(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-init-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+beforeEach(() => {
+  if (initTimedOut || nativeInitInProgress)
+    throw new Error("Prior initialization test timed out; its original fixture and environment remain preserved");
+});
+afterEach((context) => {
+  const result = context.task.result;
+  const timedOut = result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+  if (result?.state === "fail" || timedOut) {
+    if (timedOut) initTimedOut = true;
+    for (const dir of tmpDirs) retainedInitFixtures.add(dir);
+    console.error(JSON.stringify({ initTest: context.task.name, timedOut,
+      errors: result?.errors?.map((error) => error.message) ?? [], retainedInitFixtures: [...retainedInitFixtures] }));
+  }
+  if (initTimedOut) return;
+  for (const dir of tmpDirs) {
+    if (retainedInitFixtures.has(dir)) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      // 清理失败仅告警不 fail（Windows 文件锁容忍）。
+      console.warn(`afterEach 清理失败（忽略）: ${dir}`, err);
+    }
+  }
+  tmpDirs = [];
+});
+
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * 在指定目录执行 git 并返回 stdout。
+ * Windows 下 spawnSync 偶发 EBUSY（杀软/文件锁瞬时占用），做有限次退避重试。
+ */
+function gitAt(cwd: string, args: string[]): string {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      // stdin 必须 ignore：本环境下 stdin=pipe 的 spawn 会被拒（EBUSY）
+      return execFileSync("git", args, {
+        cwd,
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      lastErr = err;
+      if ((err as NodeJS.ErrnoException).code !== "EBUSY") throw err;
+      sleepSync(100 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+/** 递归快照 dir 下全部文件（排除 .git）的字节哈希，返回 rel→sha256。 */
+function hashTree(dir: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (cur: string): void => {
+    for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
+      const abs = path.join(cur, e.name);
+      if (e.isDirectory()) {
+        if (e.name === ".git") continue;
+        walk(abs);
+      } else if (e.isFile()) {
+        const rel = path.relative(dir, abs).split(path.sep).join("/");
+        out.set(
+          rel,
+          createHash("sha256").update(fs.readFileSync(abs)).digest("hex"),
+        );
+      }
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+/** 仓库根（tests/ 的上一级）：独立解析 bin 目标，不复用被测实现的路径计算。 */
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+
+/** 独立解析 ait-core bin 绝对路径（读 package.json 的 bin.ait）。 */
+function expectedBin(): string {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf-8"),
+  ) as { bin?: string | Record<string, string> };
+  const bin = pkg.bin;
+  const rel =
+    typeof bin === "string" ? bin : (bin?.["ait"] as string | undefined);
+  expect(rel, "package.json 缺少 bin.ait").toBeTruthy();
+  return path.resolve(REPO_ROOT, rel as string);
+}
+
+/** project-docs/.ait 下的两种 wrapper 形态路径（实际只有本平台那一个落盘）。 */
+function wrapperPathsOf(base: string): { cmd: string; sh: string } {
+  const dir = path.join(base, "project-docs", ".ait");
+  return { cmd: path.join(dir, "ait-cli.cmd"), sh: path.join(dir, "ait-cli") };
+}
+
+const IS_WINDOWS = process.platform === "win32";
+const CMD_REL = "project-docs/.ait/ait-cli.cmd";
+const SH_REL = "project-docs/.ait/ait-cli";
+
+/** 本平台 wrapper 相对路径：Windows 只写 `.cmd`，POSIX 只写无扩展名脚本。 */
+const CURRENT_REL = IS_WINDOWS ? CMD_REL : SH_REL;
+/** 另一平台形态：init 不写、--check 不校验、--refresh-wrapper 不重写。 */
+const OTHER_REL = IS_WINDOWS ? SH_REL : CMD_REL;
+
+/** 本平台 wrapper 的绝对路径。 */
+function currentWrapperPath(base: string): string {
+  return IS_WINDOWS ? wrapperPathsOf(base).cmd : wrapperPathsOf(base).sh;
+}
+
+/** 另一平台 wrapper 的绝对路径（断言其不存在）。 */
+function otherWrapperPath(base: string): string {
+  return IS_WINDOWS ? wrapperPathsOf(base).sh : wrapperPathsOf(base).cmd;
+}
+
+/** 记录目录与文件元数据，捕获 check 重写同字节内容或改变执行位的行为。 */
+function snapshotTree(base: string) {
+  const snapshot = new Map<
+    string, { mode: number; mtime: number; hash: string | null }
+  >();
+  const walk = (current: string): void => {
+    const stat = fs.lstatSync(current);
+    snapshot.set(path.relative(base, current), {
+      mode: stat.mode,
+      mtime: stat.mtimeMs,
+      hash: stat.isFile()
+        ? createHash("sha256").update(fs.readFileSync(current)).digest("hex")
+        : null,
+    });
+    if (stat.isDirectory()) {
+      for (const name of fs.readdirSync(current)) walk(path.join(current, name));
+    }
+  };
+  walk(base);
+  return snapshot;
+}
+
+
+function initData<T>(result: Protocol.Result<T>, label: string): T {
+  if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
+  return result.data;
+}
+const EMPTY_GRAPH_ROWS = {
+  nodes: [],
+  edges: [],
+  artifacts: [],
+  testCoverage: [],
+  interfaceExports: [],
+  dependencyUses: [],
+};
+
+/** Use the canonical /1 graph as historical input in an initialized project. */
+function installHistoricalGraph(project: Protocol.ProjectContext): string {
+  const graphPath = path.join(project.metaRoot, "specgraph.yaml");
+  const graph = initData(encodeIndexedGraph(EMPTY_GRAPH_ROWS), "encode the historical /1 graph");
+  fs.writeFileSync(graphPath, graph);
+  return graphPath;
+}
+
+async function withNativeInit<T>(work: (input: { base: string; cwd: string; home: string; project: Protocol.ProjectContext;
+  entrypoint: { nodePath: string; binPath: string } }) => Promise<T>): Promise<T> {
+  if (initTimedOut || nativeInitInProgress)
+    throw new Error("Prior initialization fixture is still active; its original environment cannot be replaced");
+  const base = mkTmp(), home = path.join(base, "private-home"), cwd = path.join(base, "项目 空格 initialized");
+  fs.mkdirSync(home); fs.mkdirSync(cwd);
+  const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
+  const changes: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
+    GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    GIT_AUTHOR_NAME: "isolated-init", GIT_AUTHOR_EMAIL: "init@example.invalid", GIT_COMMITTER_NAME: "isolated-init", GIT_COMMITTER_EMAIL: "init@example.invalid" };
+  const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"];
+  const previous = new Map([...Object.keys(changes), ...cleared].map((key) => [key, process.env[key]]));
+  const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
+  const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(home); syncBuiltinESMExports();
+  Object.assign(process.env, changes); for (const key of cleared) delete process.env[key];
+  nativeInitInProgress = true;
+  try { return await work({ base, cwd, home, project, entrypoint: { nodePath: process.execPath, binPath: expectedBin() } }); }
+  catch (error) {
+    for (const dir of tmpDirs) retainedInitFixtures.add(dir);
+    console.error(JSON.stringify({ initFixture: base, home, cwd, retainedInitFixtures: [...retainedInitFixtures],
+      error: error instanceof Error ? error.message : String(error) })); throw error;
+  }
+  finally {
+    if (initTimedOut) {
+      for (const dir of tmpDirs) retainedInitFixtures.add(dir);
+      console.error(JSON.stringify({ initFixtureSettledAfterTimeout: true, base, home, cwd,
+        retainedInitFixtures: [...retainedInitFixtures] }));
+    } else {
+      homeSpy.mockRestore(); syncBuiltinESMExports();
+      for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      nativeInitInProgress = false;
+    }
+  }
+}
+
+describe("unit_init_manager", () => {
+  it("initializes an actual empty profile and repeats without fake PRD/FSD, new commits or byte changes", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      const first = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "new baseline initialization");
+      expect(first).toMatchObject({ context: project, projectModel: "spec-evolution/1", specificationState: "empty" });
+      const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty baseline");
+      expect(loadYaml(path.join(project.metaRoot, "specgraph.yaml"))).toEqual({ schema: "ait-specgraph/2", ...EMPTY_GRAPH_ROWS });
+      expect(baseline).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [] });
+      expect(hashTree(project.docsRoot).size).toBe(0);
+      expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false); expect(fs.existsSync(path.join(cwd, ".gitignore"))).toBe(false);
+      const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim(), before = snapshotTree(cwd);
+      expect(path.resolve(gitAt(docs, ["rev-parse", "--show-toplevel"]).trim())).toBe(path.resolve(docs));
+      const second = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "ordinary initialized project repeat");
+      expect(second.created).toEqual([]); expect(second.context).toEqual(project);
+      expect(second.skipped).toEqual(expect.arrayContaining([
+        "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml",
+        "project-docs/.gitignore", "project-docs/.git", CURRENT_REL,
+      ]));
+      expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head); expect(snapshotTree(cwd)).toEqual(before);
+      expect(initData(await inspectProject({ cwd, entrypoint }), "read actual ready empty project")).toMatchObject({ ready: true, initialized: true,
+        projectModel: "spec-evolution/1", specificationState: "empty" });
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("inspects uninitialized and ready projects from files and shared repository configuration without Git or writes", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      const blankBefore = snapshotTree(cwd);
+      const blank = initData(await inspectProject({ cwd }), "uninitialized project inspection");
+      expect(blank).toEqual({ cwd, ready: false, initialized: false, context: null,
+        repositories: null, issues: [], projectModel: null, specificationState: "uninitialized" });
+      expect(snapshotTree(cwd)).toEqual(blankBefore);
+
+      initData(await initializeProject({ cwd, entrypoint }), "empty initialization with default name");
+      const repositories = {
+        hostUrl: "https://example.invalid/team/source.git", docsUrl: "https://example.invalid/team/specs.git",
+        hostBranch: "code-main", docsBranch: "spec-main",
+      };
+      initData(await writeRepositories({ project, value: repositories }), "shared repository configuration");
+      const before = snapshotTree(cwd);
+      const git = vi.spyOn(Git, "runGit").mockRejectedValue(new Error("Project inspection must only read files"));
+      const gitSync = vi.spyOn(Git, "runGitSync").mockImplementation(() => { throw new Error("Project inspection must only read files"); });
+      try {
+        for (const input of [{ cwd }, { cwd, entrypoint }]) {
+          const inspected = initData(await inspectProject(input), "file-only ready project inspection");
+          expect(inspected).toEqual({ cwd, ready: true, initialized: true, context: project,
+            repositories, issues: [], projectModel: "spec-evolution/1", specificationState: "empty" });
+          expect(inspected).not.toHaveProperty("host");
+          expect(inspected).not.toHaveProperty("docs");
+        }
+        expect(git).not.toHaveBeenCalled();
+        expect(gitSync).not.toHaveBeenCalled();
+      } finally {
+        git.mockRestore();
+        gitSync.mockRestore();
+      }
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("retains an existing populated legacy project and its metadata without rebuilding history", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initProject(cwd, { name: "existing_demo" });
+      const before = snapshotTree(cwd);
+      const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim();
+      const result = initData(await initializeProject({ cwd, name: "different_name", entrypoint }), "existing populated initialization");
+      expect(result).toMatchObject({ context: project, created: [], wrapper: currentWrapperPath(cwd),
+        projectModel: "legacy-v019", specificationState: "populated" });
+      const inspected = initData(await inspectProject({ cwd, entrypoint }), "existing populated project inspection");
+      expect(inspected).toMatchObject({ ready: true, initialized: true, context: project,
+        projectModel: "legacy-v019", specificationState: "populated", issues: [] });
+      expect(snapshotTree(cwd)).toEqual(before);
+      expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head);
+      expect(fs.existsSync(path.join(project.docsRoot, "prd", "[PRD]-different_name.md"))).toBe(false);
+    });
+  });
+
+  it("fills a missing local wrapper during ordinary init while preserving all specifications and metadata", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before missing wrapper");
+      const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
+      fs.rmSync(wrapper);
+      const before = hashTree(cwd);
+      const inspected = initData(await inspectProject({ cwd, entrypoint }), "missing local wrapper inspection");
+      expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "empty",
+        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      const result = initData(await initializeProject({ cwd, entrypoint }), "ordinary init fills missing wrapper");
+      expect(result.created).toEqual([CURRENT_REL]);
+      expect(fs.readFileSync(wrapper)).toEqual(original);
+      const after = hashTree(cwd); after.delete(CURRENT_REL);
+      expect(after).toEqual(before);
+      expect(hashTree(project.docsRoot).size).toBe(0);
+      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
+    });
+  });
+
+  it("preserves a valid Node wrapper and historical /1 graph until an explicit refresh replaces only the wrapper", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before loading the historical graph");
+      const graphPath = installHistoricalGraph(project);
+      const initialGraph = fs.readFileSync(graphPath);
+      const baselineRef = { kind: "baseline" } as const;
+      const baseline = initData(await readSpecSnapshot({ project, version: baselineRef }), "read historical /1 baseline");
+      expect(baseline).toMatchObject({ profile: "spec-evolution/1", chunks: [], edges: [] });
+      expect(baseline).not.toHaveProperty("graphSchema");
+      const alternateBin = path.join(cwd, "另一个 包入口.js");
+      fs.copyFileSync(entrypoint.binPath, alternateBin);
+      const alternateEntrypoint = { nodePath: entrypoint.nodePath, binPath: alternateBin };
+      initData(await refreshProjectWrapper({ cwd, entrypoint: alternateEntrypoint }), "explicit alternate Node wrapper");
+      const wrapper = currentWrapperPath(cwd), alternateBytes = fs.readFileSync(wrapper), before = snapshotTree(cwd);
+
+      const repeated = initData(await initializeProject({ cwd, entrypoint }), "ordinary init preserves valid local entrypoint");
+      expect(repeated.created).toEqual([]);
+      expect(repeated.skipped).toContain(CURRENT_REL);
+      expect(fs.readFileSync(wrapper)).toEqual(alternateBytes);
+      expect(snapshotTree(cwd)).toEqual(before);
+      expect(initData(await inspectProject({ cwd }), "inspect stored Node target")).toMatchObject({
+        ready: true, projectModel: "spec-evolution/1", specificationState: "empty",
+      });
+      expect(initData(await inspectProject({ cwd, entrypoint }), "inspect requested Node target")).toMatchObject({ ready: false,
+        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      expect(snapshotTree(cwd)).toEqual(before);
+
+      const unchanged = hashTree(cwd); unchanged.delete(CURRENT_REL);
+      const refreshed = initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Node wrapper refresh");
+      expect(refreshed).toMatchObject({ created: [CURRENT_REL], wrapper, projectModel: "spec-evolution/1", specificationState: "empty" });
+      expect(fs.readFileSync(wrapper)).not.toEqual(alternateBytes);
+      const after = hashTree(cwd); after.delete(CURRENT_REL);
+      expect(after).toEqual(unchanged);
+      expect(initData(await inspectProject({ cwd, entrypoint }), "refreshed local entrypoint").ready).toBe(true);
+      expect(fs.readFileSync(graphPath)).toEqual(initialGraph);
+      expect(loadYaml(graphPath)).toEqual({ schema: "ait-specgraph/1", ...EMPTY_GRAPH_ROWS });
+      expect(initData(await readSpecSnapshot({ project, version: baselineRef }), "read /1 baseline after check and refresh")).toEqual(baseline);
+    });
+  });
+
+  it("rejects an old Python wrapper without executing or replacing it, then accepts an explicit refresh", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before old wrapper check");
+      const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
+      const python = IS_WINDOWS ? '@echo off\r\npython "old-ait.py" %*\r\n' : '#!/bin/sh\nexec python "old-ait.py" "$@"\n';
+      fs.writeFileSync(wrapper, python, "utf8");
+      const before = snapshotTree(cwd);
+      expect(initData(await inspectProject({ cwd }), "old Python wrapper inspection")).toMatchObject({ ready: false,
+        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      expect(await initializeProject({ cwd, entrypoint })).toMatchObject({ ok: false, code: "PROJECT_NOT_READY",
+        details: { effect: "none", issues: [expect.objectContaining({ file: wrapper })] } });
+      expect(snapshotTree(cwd)).toEqual(before);
+      initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Python-to-Node wrapper replacement");
+      expect(fs.readFileSync(wrapper)).toEqual(original);
+      expect(initData(await inspectProject({ cwd, entrypoint }), "current Node wrapper inspection").ready).toBe(true);
+    });
+  });
+
+  it("reports invalid baseline content and rejects repeated init without changing the damaged sources", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before invalid baseline check");
+      const graph = path.join(project.metaRoot, "specgraph.yaml");
+      fs.writeFileSync(graph, "specs: [broken\n", "utf8");
+      const before = snapshotTree(cwd);
+      const inspected = initData(await inspectProject({ cwd, entrypoint }), "invalid baseline inspection");
+      expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "invalid" });
+      expect(inspected.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ severity: "block", file: expect.stringContaining("specgraph.yaml") }),
+      ]));
+      expect(await initializeProject({ cwd, entrypoint })).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("rejects invalid cwd and an unavailable entrypoint before writing a project", async () => {
+    await withNativeInit(async ({ cwd, entrypoint }) => {
+      const before = snapshotTree(cwd);
+      expect(await initializeProject({ cwd: "relative-project", entrypoint })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
+      const missing = path.join(cwd, "missing Node.exe");
+      const rejected = await initializeProject({ cwd, entrypoint: { nodePath: missing, binPath: entrypoint.binPath } });
+      expect(rejected).toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none",
+        issues: [expect.objectContaining({ code: "SOURCE_MISSING", file: missing })] } });
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("reports the actual documentation Git failure and retains the files already created", async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      const owned = path.join(cwd, "user-note.txt"), bytes = Buffer.from("用户文件\r\n", "utf8");
+      fs.writeFileSync(owned, bytes);
+      const git = vi.spyOn(Git, "runGit").mockResolvedValue({ status: 128, signal: null,
+        stdout: "", stderr: "fatal: cannot initialize documentation repository: Permission denied\n" });
+      try {
+        const failed = await initializeProject({ cwd, entrypoint });
+        const message = "Documentation repository initialization failed: fatal: cannot initialize documentation repository: Permission denied";
+        expect(failed).toEqual({ ok: false, code: "GIT_FAILED", error: message,
+          details: { issues: [{ code: "GIT_FAILED", message, severity: "block", file: path.dirname(project.docsRoot) }],
+            retryable: false, effect: "partial" } });
+        expect(git).toHaveBeenCalledTimes(1);
+        expect(git.mock.calls[0]?.[0]).toBe(path.dirname(project.docsRoot));
+        expect(git.mock.calls[0]?.[1]).toEqual(["init", "--template=", "--initial-branch=main", "."]);
+        expect(fs.readFileSync(owned)).toEqual(bytes);
+        expect(fs.existsSync(path.join(project.metaRoot, "chunks-index.yaml"))).toBe(true);
+        expect(fs.existsSync(path.join(project.metaRoot, "specgraph.yaml"))).toBe(true);
+        expect(fs.existsSync(currentWrapperPath(cwd))).toBe(true);
+        expect(fs.existsSync(path.join(cwd, "project-docs", ".git"))).toBe(false);
+      } finally { git.mockRestore(); }
+    });
+  });
+});

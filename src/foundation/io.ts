@@ -5,17 +5,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import type * as Protocol from "../protocol/types.js";
+import { isContainedAbsolute, normalizeAbsolute, normalizePath, pathIdentity } from "./paths.js";
 import type {
   Before,
   CommitResult,
   FileState,
   JsonValue,
-  NormalizedPath,
   PathScope,
   WriteSet,
 } from "./types.js";
 
-type PathPlatform = "win32" | "posix";
+export { normalizePath };
+
 type Effect = "none" | "rolled-back" | "partial";
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -77,105 +78,6 @@ function modeMatches(actual: number, expected: number): boolean {
   return process.platform === "win32"
     ? (actual & fs.constants.S_IWUSR) === (expected & fs.constants.S_IWUSR)
     : (actual & 0o7777) === expected;
-}
-
-function currentPlatform(): PathPlatform {
-  return process.platform === "win32" ? "win32" : "posix";
-}
-
-function pathApi(platform: PathPlatform): typeof path.win32 | typeof path.posix {
-  return platform === "win32" ? path.win32 : path.posix;
-}
-
-function pathIdentity(absolute: string, platform = currentPlatform()): string {
-  return platform === "win32" ? absolute.toLowerCase() : absolute;
-}
-
-function normalizeAbsolute(
-  value: unknown,
-  field: string,
-  platform = currentPlatform(),
-): Protocol.Result<{ absolute: string; identity: string }> {
-  if (typeof value !== "string" || value.length === 0 || value.includes("\0")) {
-    return failure("INVALID_PATH", `${field} must be a non-empty absolute path`, { field });
-  }
-  const api = pathApi(platform);
-  if (!api.isAbsolute(value)) {
-    return failure("INVALID_PATH", `${field} must be absolute: ${value}`, { field });
-  }
-  if (platform === "win32") {
-    const driveAbsolute = /^[A-Za-z]:[\\/]/.test(value);
-    const uncAbsolute = /^[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/.test(value);
-    const devicePath = /^[\\/]{2}\.([\\/]|$)/.test(value);
-    if ((!driveAbsolute && !uncAbsolute) || devicePath) {
-      return failure("INVALID_PATH", `${field} must include a drive or UNC share`, { field });
-    }
-  }
-  const absolute = api.normalize(value);
-  return success({ absolute, identity: pathIdentity(absolute, platform) });
-}
-
-function relativeEscapes(relative: string, platform = currentPlatform()): boolean {
-  const api = pathApi(platform);
-  return api.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${api.sep}`);
-}
-
-function isContainedAbsolute(
-  root: string,
-  target: string,
-  allowRoot: boolean,
-  platform = currentPlatform(),
-): boolean {
-  const relative = pathApi(platform).relative(root, target);
-  return relative === "" ? allowRoot : !relativeEscapes(relative, platform);
-}
-
-/** Pure lexical normalization relative to an explicit root. */
-export function normalizePath(input: {
-  scope: PathScope;
-  path: string;
-  platform?: PathPlatform;
-}): Protocol.Result<NormalizedPath> {
-  if (!isRecord(input) || !hasOnlyKeys(input, ["scope", "path", "platform"])) {
-    return failure("INVALID_PATH", "normalizePath requires scope and path", { field: "input" });
-  }
-  const platform = input.platform ?? currentPlatform();
-  if (platform !== "win32" && platform !== "posix") {
-    return failure("INVALID_PATH", `Unsupported path platform: ${String(platform)}`, { field: "platform" });
-  }
-  if (!isRecord(input.scope) || !hasOnlyKeys(input.scope, ["root", "allowRoot", "directoryMode"])) {
-    return failure("INVALID_PATH", "scope must contain an absolute root", { field: "scope" });
-  }
-  if (input.scope.allowRoot !== undefined && typeof input.scope.allowRoot !== "boolean") {
-    return failure("INVALID_PATH", "scope.allowRoot must be boolean", { field: "scope.allowRoot" });
-  }
-  if (input.scope.directoryMode !== undefined && !isPermissionMode(input.scope.directoryMode)) {
-    return failure("INVALID_PATH", "scope.directoryMode must be an integer from 0 to 0o777", {
-      field: "scope.directoryMode",
-    });
-  }
-  const root = normalizeAbsolute(input.scope.root, "scope.root", platform);
-  if (!root.ok) return root;
-  if (typeof input.path !== "string" || input.path.includes("\0")) {
-    return failure("INVALID_PATH", "path must be a relative path without NUL", { field: "path" });
-  }
-  const api = pathApi(platform);
-  if (api.isAbsolute(input.path) || (platform === "win32" && /^[A-Za-z]:/.test(input.path))) {
-    return failure("INVALID_PATH", `path must be relative to scope.root: ${input.path}`, { field: "path" });
-  }
-  const absolute = api.resolve(root.data.absolute, input.path);
-  const relative = api.relative(root.data.absolute, absolute);
-  if (relativeEscapes(relative, platform)) {
-    return failure("INVALID_PATH", `path escapes scope.root: ${input.path}`, { field: "path" });
-  }
-  if (relative === "" && input.scope.allowRoot !== true) {
-    return failure("INVALID_PATH", "path may not identify scope.root", { field: "path" });
-  }
-  return success({
-    absolute,
-    relative: platform === "win32" ? relative.replace(/\\/g, "/") : relative,
-    identity: pathIdentity(absolute, platform),
-  });
 }
 
 export class PathOutsideProjectError extends Error {
