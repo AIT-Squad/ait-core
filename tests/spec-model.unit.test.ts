@@ -41,6 +41,7 @@ import type * as Protocol from "../src/protocol/types.js";
 import {
   checkMigrationArtifactClosure,
   projectHistoricalSpecChange,
+  proposeConfirmedPromotion,
   proposePromotion,
   proposeSpecChange,
   proposeSpecRestore,
@@ -3163,6 +3164,218 @@ describe("unit_spec_model | tracked-unowned pure selection and closure", () => {
     expect(promoted.after.semantic.artifacts.some((binding) => binding.target === "config/unselected.json")).toBe(false);
     expect(before).toEqual(originalBefore);
   });
+});
+
+const MODEL_FSD = "fsd/[FSD]-product-model.md";
+
+function conversionModuleSnapshot(source: Specs.Snapshot): Specs.Snapshot {
+  const files = new Set(["prd/[PRD]-product.md", MODEL_FSD, MODEL_TDD, OLD_MODEL_TEST_TDD]);
+  const chunks = source.chunks.filter(({ file }) => files.has(file));
+  const ids = new Set(chunks.map(({ id }) => id));
+  return rehashSnapshot({
+    ...source,
+    chunks,
+    documents: source.documents.filter(({ file }) => files.has(file)),
+    edges: [
+      { src: "[PRD]-product", dst: "[FSD]-product-model", rel: "derives" },
+      ...source.edges.filter(({ src, dst }) => ids.has(src) && ids.has(dst)),
+    ],
+    artifacts: source.artifacts.filter(({ owner }) => ids.has(owner)),
+    testCoverage: source.testCoverage.filter(({ test }) => ids.has(test)),
+    dependencyUses: [],
+  });
+}
+
+function captureConversionView(
+  snapshot: Specs.Snapshot,
+  profile: Pick<docModelSchemas.IndexedView, "policy" | "profileState">,
+  history: Specs.ChangeHistory | null,
+  deltaBase?: docModelSchemas.IndexedDeltaBase,
+  migration?: NonNullable<Specs.Snapshot["migration"]>,
+): docModelSchemas.IndexedView {
+  const { index, graph } = expectOk(docModelSchemas.projectIndexedDeltaBase(snapshot), "project conversion index and graph");
+  const layout = layoutFor(snapshot.version, migration !== undefined);
+  const documents = snapshot.documents.filter(({ file }) => file !== "prd/[PRD]-product.md");
+  const origins = documents.map(({ file }) => ({ file, path: `${layout.documentsRoot}/${file}` }));
+  const loaded = (path: Protocol.ProjectPath, sha256: string): docModelSchemas.IndexedPhysical =>
+    ({ path, before: { state: "loaded", sha256 } });
+  const graphBytes = expectOk(deltaBase === undefined ? docModelSchemas.encodeIndexedGraph(graph)
+    : docModelSchemas.encodeIndexedGraphDelta(deltaBase.graph, graph), "encode captured graph");
+  const indexBytes = expectOk(deltaBase === undefined ? docModelSchemas.encodeIndexedIndex(index, "indexed/1")
+    : docModelSchemas.encodeIndexedIndexDelta(deltaBase.index, index), "encode captured index");
+  const physical: docModelSchemas.IndexedPhysical[] = [
+    loaded(layout.graphPath, rawSha256(graphBytes)),
+    loaded(layout.indexPath, rawSha256(indexBytes)),
+    loaded("project-docs/.meta/profile.json", profile.profileState.sourceFingerprint),
+    loaded(layout.retiringPath, rawSha256(expectOk(docModelSchemas.encodeRetiringRecord({
+      schema: "ait-spec-retiring/1", slices: snapshot.retiring,
+    }), "encode captured retirement record"))),
+    ...documents.map(({ sha256 }, i) => loaded(origins[i]!.path, sha256)),
+  ];
+  if (layout.historyPath !== null) {
+    physical.push(history === null ? { path: layout.historyPath, before: { state: "absent" } }
+      : loaded(layout.historyPath, rawSha256(expectOk(docModelSchemas.encodeIndexedHistory(history), "encode accepted history"))));
+  }
+  if (migration !== undefined) {
+    physical.push(loaded(layout.migrationPath!, rawSha256(expectOk(docModelSchemas.encodeMigrationStorage(migration), "encode migration"))));
+  }
+  const input: docModelSchemas.IndexedViewInput = {
+    ...profile, index, graph, deltaBase, project: snapshot.project, version: snapshot.version,
+    projection: "indexed/1", physical, documents, origins, scope: { ids: [], files: documents.map(({ file }) => file) },
+    history, business: { retiring: [], ...(migration === undefined ? {} : { migration }) },
+  };
+  return { ...input, ...expectOk(docModelSchemas.hashIndexedRevisions(input), "bind captured conversion sources") };
+}
+
+function partialConversionFixture(caseName: "replace" | "retire" | "wrong hash" | "missing target" | "edit neighbor" | "reorder neighbors" = "replace") {
+  const seed = makeCompleteSnapshot(undefined, { kind: "baseline" });
+  const old = conversionModuleSnapshot(seed);
+  const direct = conversionModuleSnapshot(makeDirectGraphSnapshot(makeCompleteSnapshot(seed.project, INDEXED_WORK)));
+  const oldParts = fileInputs(old, MODEL_TDD);
+  const nextParts = fileInputs(direct, MODEL_TDD);
+  const removed = at(oldParts, 1, "legacy helper");
+  const neighbor = (name: string, title: string, text: string): FixtureChunkInput => ({
+    ...removed, id: `${MODEL_ROOT}:${name}`, title,
+    raw: [`<!-- @id:${MODEL_ROOT}:${name} -->`, `## ${title}`, text, ""].join("\r\n"),
+  });
+  const left = neighbor("stable_left", "Stable left", "保留左侧原始内容。");
+  const right = neighbor("stable_right", "Stable right", "保留右侧原始内容。");
+  const successor = neighbor("new_helper", "New helper", "承接旧设计并明确新职责。");
+  const legacy = rebuildFile(old, MODEL_TDD, [at(oldParts, 0, "old root"), left, removed, right, at(oldParts, 2, "old unit TEST")]);
+  const [root, helper, test] = [at(nextParts, 0, "direct root"), at(nextParts, 1, "old helper in direct graph"), at(nextParts, 2, "direct unit TEST")];
+  const intermediate = rebuildFile(direct, MODEL_TDD, [root, left, successor, helper, right, test]);
+  const afterParts = caseName === "reorder neighbors" ? [root, right, left, successor, test]
+    : [root, left, successor, caseName === "edit neighbor" ? { ...right, raw: right.raw + "本次未受理的内容。\r\n" } : right, test];
+  const candidate = rebuildFile(direct, MODEL_TDD, afterParts);
+
+  const opened = captureInheritedDelta(legacy, []);
+  const profile = { policy: opened.policy, profileState: opened.profileState };
+  const baseline = captureConversionView(legacy, profile, null);
+  const deltaBase = { index: baseline.index, graph: baseline.graph };
+  const oldTestFile = legacy.chunks.filter(({ file }) => file === OLD_MODEL_TEST_TDD);
+  const oldTestBinding = at(legacy.artifacts.filter(({ tdd }) => tdd === OLD_MODEL_TEST_TDD), 0, "old module TEST binding");
+  const inventory = legacy.artifacts.map(({ owner, target }) => ({ path: target, owner, sha256: rawSha256(`source bytes for ${target}\n`) }));
+  const artifactDispositions: NonNullable<Specs.ChangeSet["migration"]>["artifacts"] = inventory.map(({ path, owner, sha256 }) => ({
+    source_path: path, before_sha256: sha256, action: "reuse", reason: "reuse the original artifact at its direct owner",
+    target_owner_chunk: owner === oldTestBinding.owner ? MODEL_MODULE_TEST : owner,
+  }));
+  const legacyDispositions: NonNullable<Specs.ChangeSet["migration"]> = {
+    protocol: "spec-migration/1", artifacts: artifactDispositions, auxiliary_files: [],
+    chunks: legacy.chunks.filter(({ id }) => id !== removed.id).map(({ id, file, source }) => {
+      const target = file === OLD_MODEL_TEST_TDD ? MODEL_MODULE_TEST : id;
+      const sameContent = intermediate.chunks.find((chunk) => chunk.id === id)?.source.sha256 === source.sha256;
+      return { source_id: id, before_hash: source.sha256, target_ids: [target],
+        action: sameContent ? "retain" : "replace", reason: "carry the original design into its direct graph target" };
+    }),
+  };
+  const migration: NonNullable<Specs.Snapshot["migration"]> = {
+    protocol: "spec-migration/1", sourceProfile: legacy.profile, sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2",
+    baselineFingerprint: baseline.revision, sourceDocuments: legacy.documents, sourceChunks: legacy.chunks,
+    sourceEdges: legacy.edges, sourceTestCoverage: legacy.testCoverage, sourceInterfaceExports: legacy.interfaceExports,
+    sourceDependencyUses: legacy.dependencyUses, artifacts: inventory, auxiliaryFiles: [], dispositions: legacyDispositions,
+    observation: { revision: opened.mutationRevision, hostCommit: "fixture-host", docsCommit: "fixture-docs",
+      specRevision: baseline.revision, configRevision: profile.policy.fingerprint },
+    expectedArtifacts: inventory.map(({ path, sha256 }) => ({ path, sha256 })), authorizedEffects: [],
+    artifactStates: artifactDispositions.map(({ source_path, before_sha256, target_owner_chunk }) => ({
+      sourcePath: source_path, beforeSha256: before_sha256, currentSha256: before_sha256, targetOwnerChunk: target_owner_chunk ?? null,
+      action: "reuse", status: "verified", evidenceId: null,
+    })),
+  };
+  const graph = emptyGraphDelta();
+  graph.nodes.set = [{ id: successor.id, file: MODEL_TDD, layer: successor.layer, role: successor.role, containingChunk: MODEL_ROOT }];
+  graph.nodes.remove = oldTestFile.map(({ id }) => id);
+  graph.remove = legacy.edges.filter(({ src }) => src === MODEL_MODULE_TEST);
+  graph.artifactBindings = { set: direct.artifacts, removeOwners: [oldTestBinding.owner] };
+  graph.testCoverage = { set: direct.testCoverage, removeTests: legacy.testCoverage.filter(({ test: id }) =>
+    oldTestFile.some((chunk) => chunk.id === id)).map(({ test: id }) => id) };
+  const ordinaryDecisions: Specs.Decision[] = direct.chunks.filter(({ id }) => [MODEL_ROOT, MODEL_TEST, MODEL_MODULE_TEST].includes(id))
+    .map(({ id, content }) => ({ id, content, action: "modify", before: sourceRef(legacy, id), reason: "declare the direct artifact binding" }));
+  ordinaryDecisions.push({ id: successor.id, action: "add", content: successor.raw, placement: { file: MODEL_TDD, after: left.id },
+    reason: "accept the successor design" });
+
+  const validation = indexedValidation(opened);
+  const acceptedBatch = (baseRevision: string, view: docModelSchemas.IndexedView, changes: Specs.ChangeSet): Specs.ChangeBatch => {
+    const candidateSemanticRevision = view.revision;
+    const reportFingerprint = expectOk(docModelSchemas.hashReport({ candidateRevision: candidateSemanticRevision, validation, issues: [] }),
+      "bind saved validation report");
+    const body = { baseRevision, changes, validation, candidateSemanticRevision, reportFingerprint };
+    return { ...body, id: `chg-${expectOk(hashChangeBatch(body), "hash accepted conversion batch")}` };
+  };
+  const first = acceptedBatch(opened.mutationRevision, captureConversionView(intermediate, profile, null, deltaBase, migration),
+    { decisions: ordinaryDecisions, graph, migration: legacyDispositions });
+  const history: Specs.ChangeHistory = { protocol: "spec-change/1", basedOnRevision: opened.mutationRevision, batches: [first] };
+  const preceding = captureConversionView(intermediate, profile, history, deltaBase, migration);
+  const partialDisposition: NonNullable<Specs.ChangeSet["migration"]> = {
+    protocol: "spec-migration/1", artifacts: [], auxiliary_files: [],
+    chunks: [{ source_id: removed.id, before_hash: caseName === "wrong hash" ? ZERO_SHA256 : sourceRef(legacy, removed.id).range.sha256,
+      action: caseName === "retire" ? "retire" : "replace",
+      target_ids: caseName === "retire" ? [] : [caseName === "missing target" ? `${MODEL_ROOT}:ghost` : successor.id],
+      reason: "dispose of the legacy helper while keeping the document" }],
+  };
+  const finalMigration = { ...migration, dispositions: { ...legacyDispositions, chunks: [...legacyDispositions.chunks, ...partialDisposition.chunks] } };
+  const finalGraph = emptyGraphDelta();
+  finalGraph.nodes.remove.push(removed.id);
+  const last = acceptedBatch(preceding.mutationRevision, captureConversionView(candidate, profile, history, deltaBase, finalMigration),
+    { decisions: [], graph: finalGraph, migration: partialDisposition });
+  const working = captureConversionView(candidate, profile, { ...history, batches: [first, last] }, deltaBase, finalMigration);
+  const confirmed: Specs.Confirmation = {
+    semanticRevision: working.revision, storageFingerprint: working.storageFingerprint, policyFingerprint: working.policy.fingerprint,
+    historyFingerprint: working.historyFingerprint, reportFingerprint: last.reportFingerprint,
+    evidenceFingerprint: expectOk(hashEvidence({ protocol: "spec-evidence/1", semanticRevision: working.revision,
+      policyFingerprint: working.policy.fingerprint, checks: [] }), "bind confirmation evidence"),
+  };
+  return { baseline, working, confirmed, changes: [first, last], removed, left, right, successor, afterParts };
+}
+
+describe("unit_spec_model | indexed confirmed graph conversion", () => {
+  it.each(["replace", "retire"] as const)("promotes an accepted %s out of a file that stays live", (action) => {
+    const { baseline, working, confirmed, changes, removed, left, right, successor, afterParts } = partialConversionFixture(action);
+    const input = { baseline, working, confirmed, changes };
+    const before = cloneFixture(input);
+    const proposal = expectOk(proposeConfirmedPromotion(input), "promote confirmed partial conversion");
+    const layout = layoutFor(baseline.version);
+    const documentPath = `${layout.documentsRoot}/${MODEL_TDD}`;
+    const removedFilePath = `${layout.documentsRoot}/${OLD_MODEL_TEST_TDD}`;
+    const content = afterParts.map(({ raw }) => raw).join("");
+    const document = proposal.after.documents.find(({ file }) => file === MODEL_TDD)!;
+    const oldDocument = baseline.documents.find(({ file }) => file === MODEL_TDD)!;
+    expect(proposal.report).toMatchObject({ passed: true, fingerprint: confirmed.reportFingerprint });
+    expect(proposal.writes.changes.map(({ path }) => path)).toEqual([
+      layout.graphPath, layout.indexPath, `${layout.documentsRoot}/${MODEL_FSD}`, documentPath, removedFilePath,
+    ].sort());
+    expect(proposal.writes.changes).toContainEqual({ path: documentPath, action: "write",
+      before: { state: "loaded", sha256: oldDocument.sha256 }, bytes: new Uint8Array(Buffer.from(content, "utf8")) });
+    expect(proposal.writes.changes).toContainEqual({ path: removedFilePath, action: "delete",
+      before: { state: "loaded", sha256: baseline.documents.find(({ file }) => file === OLD_MODEL_TEST_TDD)!.sha256 } });
+    expect(document.chunks.map(({ id }) => id)).toEqual([MODEL_ROOT, left.id, successor.id, right.id, MODEL_TEST]);
+    expect(proposal.after.index).toEqual(working.index);
+    expect(proposal.after.graph).toEqual(working.graph);
+    expect(proposal.after.index.chunks.map(({ id }) => id)).not.toContain(removed.id);
+    for (const retained of [left, right]) {
+      const range = document.chunks.find(({ id }) => id === retained.id)!;
+      expect(Buffer.from(document.content, "utf8").subarray(range.startByte, range.endByte)).toEqual(Buffer.from(retained.raw, "utf8"));
+      expect(range.sha256).toBe(oldDocument.chunks.find(({ id }) => id === retained.id)?.sha256);
+      expect(proposal.after.index.chunks.find(({ id }) => id === retained.id)?.range).toEqual(range);
+    }
+    expect(expectOk(proposeConfirmedPromotion(input), "repeat the same promotion")).toEqual(proposal);
+    expect(input).toEqual(before);
+  });
+
+  it.each(["missing batch", "wrong hash", "missing target", "edit neighbor", "reorder neighbors", "batch order"] as const)(
+    "rejects %s before producing a write set", (caseName) => {
+      const { baseline, working, confirmed, changes } = partialConversionFixture(
+        caseName === "missing batch" || caseName === "batch order" ? "replace" : caseName,
+      );
+      const input = { baseline, working, confirmed,
+        changes: caseName === "missing batch" ? changes.slice(0, 1) : caseName === "batch order" ? [...changes].reverse() : changes };
+      const before = cloneFixture(input);
+      const location = caseName === "batch order" ? { field: "changes[1]" } : { file: MODEL_TDD };
+      expect(expectFailure(proposeConfirmedPromotion(input), caseName)).toMatchObject({
+        code: "CONFIRMATION_STALE", details: { effect: "none", issues: [expect.objectContaining(location)] },
+      });
+      expect(input).toEqual(before);
+    },
+  );
 });
 
 describe("direct graph proposal", () => {

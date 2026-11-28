@@ -1348,18 +1348,23 @@ function migrationStateTarget(state: MigrationArtifactState): Protocol.ChunkId |
   return state.targetOwnerChunk ?? state.targetTddRoot ?? null;
 }
 
-function isLegacyTestDesign(migration: Migration, source: Specs.Chunk): boolean {
+function isLegacyTestDesign(migration: Migration, source: Specs.Chunk, originalGraph?: Graph): boolean {
   if (source.layer !== "tdd") return false;
-  return migration.sourceTestCoverage.some((coverage) => coverage.testTdds.includes(source.file)) &&
-    migration.sourceEdges.some((edge) => edge.rel === "details" && migration.sourceChunks.some((chunk) =>
-      chunk.id === edge.src && chunk.layer === "fsd" && chunk.role === "test") &&
-      migration.sourceChunks.some((chunk) => chunk.id === edge.dst && chunk.file === source.file));
+  const coverage = originalGraph?.testCoverage ?? migration.sourceTestCoverage;
+  const edges = originalGraph?.edges ?? migration.sourceEdges;
+  const nodes = originalGraph?.nodes ?? migration.sourceChunks;
+  return coverage.some((row) => row.testTdds.includes(source.file)) &&
+    edges.some((edge) => edge.rel === "details" && nodes.some((node) =>
+      node.id === edge.src && node.layer === "fsd" && node.role === "test") &&
+      nodes.some((node) => node.id === edge.dst && node.file === source.file));
 }
 
-function migrationTargetLayerMatches(migration: Migration, source: Specs.Chunk, target: Specs.NodeFact): boolean {
+function migrationTargetLayerMatches(
+  migration: Migration, source: Specs.Chunk, target: Specs.NodeFact, originalGraph?: Graph,
+): boolean {
   if (target.layer === source.layer) return true;
   return migration.sourceGraphSchema === "ait-specgraph/1" && migration.targetGraphSchema === "ait-specgraph/2" &&
-    target.layer === "fsd" && target.role === "test" && isLegacyTestDesign(migration, source);
+    target.layer === "fsd" && target.role === "test" && isLegacyTestDesign(migration, source, originalGraph);
 }
 type MigrationNode = Specs.NodeFact & Partial<Pick<Specs.Chunk, "content" | "source">>;
 type MigrationStorageFact = Pick<Specs.StorageEntry, "path" | "key"> & Foundation.Before;
@@ -4827,14 +4832,24 @@ export function proposePromotion(input: {
   return materializePromotion(baseline.data, working.data, proof.data);
 }
 
+function hasCompleteDocumentRanges(document: Specs.DocumentSnapshot, byteLength: number): boolean {
+  let endByte = document.headerEndByte;
+  for (const range of document.chunks) {
+    if (range.startByte !== endByte) return false;
+    endByte = range.endByte;
+  }
+  return endByte === byteLength;
+}
+
 function promotedIndexedDocument(input: {
   version: Protocol.VersionRef;
   file: Protocol.SpecFile;
   original: Specs.DocumentSnapshot | undefined;
   current: Specs.DocumentSnapshot;
   decisions: ReadonlyMap<Protocol.ChunkId, Specs.Decision>;
+  conversionRemovals: ReadonlySet<Protocol.ChunkId> | undefined;
 }): Protocol.Result<Specs.DocumentSnapshot> {
-  const { file, original, current, decisions } = input;
+  const { file, original, current, decisions, conversionRemovals } = input;
   const prior = new Map(original?.chunks.map((range) => [range.id, range]));
   const oldBytes = original === undefined ? undefined : Buffer.from(original.content, "utf8");
   const workBytes = Buffer.from(current.content, "utf8");
@@ -4843,9 +4858,14 @@ function promotedIndexedDocument(input: {
     return failure("CONFIRMATION_STALE", `Confirmed file ${file} changed its original header outside the accepted chunk decisions.`, { file });
   }
   if (original !== undefined) {
-    const orderOfUnchanged = (document: Specs.DocumentSnapshot) => document.chunks
-      .filter((range) => !decisions.has(range.id)).map((range) => range.id);
-    if (!deepEqual(orderOfUnchanged(original), orderOfUnchanged(current))) {
+    if (conversionRemovals !== undefined && (!hasCompleteDocumentRanges(original, oldBytes!.length) ||
+        !hasCompleteDocumentRanges(current, workBytes.length))) {
+      return failure("SOURCE_INVALID", "Converted document ranges do not cover the selected bytes.", { file });
+    }
+    const originalOrder = original.chunks
+      .filter(({ id }) => !decisions.has(id) && !conversionRemovals?.has(id)).map(({ id }) => id);
+    const currentOrder = current.chunks.filter(({ id }) => !decisions.has(id)).map(({ id }) => id);
+    if (!deepEqual(originalOrder, currentOrder)) {
       return failure("CONFIRMATION_STALE", "The confirmed file reorders unchanged chunks outside effective decisions.", { file });
     }
   }
@@ -4868,7 +4888,7 @@ function promotedIndexedDocument(input: {
     chunks.push({ ...range });
   }
   for (const id of prior.keys()) {
-    if (!finalIds.has(id) && decisions.get(id)?.action !== "delete") {
+    if (!finalIds.has(id) && !conversionRemovals?.has(id) && decisions.get(id)?.action !== "delete") {
       return failure("CONFIRMATION_STALE", `The effective batches do not remove missing baseline chunk ${id}.`, { file, chunk: id });
     }
   }
@@ -4883,8 +4903,8 @@ function indexedConversionSourceRemovals(
   before: IndexedFacts,
   after: IndexedFacts,
   changes: readonly Specs.ChangeBatch[],
-): Set<Protocol.SpecFile> {
-  const removed = new Set<Protocol.SpecFile>();
+): Map<Protocol.SpecFile, ReadonlySet<Protocol.ChunkId>> {
+  const removed = new Map<Protocol.SpecFile, ReadonlySet<Protocol.ChunkId>>();
   const migration = working.business.migration;
   if (baseline.graph.graphSchema !== undefined || migration?.sourceGraphSchema !== "ait-specgraph/1" ||
       migration.targetGraphSchema !== "ait-specgraph/2" || working.graph.graphSchema !== "ait-specgraph/2") return removed;
@@ -4897,29 +4917,47 @@ function indexedConversionSourceRemovals(
   const sourceChunks = new Map(migration.sourceChunks.map((chunk) => [chunk.id, chunk]));
   const counts = new Map<Protocol.SpecFile, number>();
   for (const { file } of baseline.index.chunks) counts.set(file, (counts.get(file) ?? 0) + 1);
+  const ownedFiles = new Set(working.index.chunks.map(({ file }) => file));
 
   for (const document of migration.sourceDocuments) {
     const { file, chunks } = document;
-    if (after.digests.has(file) || before.digests.get(file)?.sha256 !== document.sha256 ||
-        chunks.length === 0 || chunks.length !== counts.get(file)) continue;
-    const disposed = chunks.every((range) => {
-      const source = sourceChunks.get(range.id);
-      const indexed = before.chunks.get(range.id);
-      const node = before.nodes.get(range.id);
-      const disposition = accepted.get(range.id);
-      if (source?.file !== file || source.source.sha256 !== range.sha256 || indexed?.file !== file ||
-          !deepEqual(indexed.range, range) || !deepEqual(node, nodeFact(source)) ||
-          disposition === undefined || disposition.before_hash !== range.sha256 ||
-          !deepEqual(disposition, persisted.get(range.id))) return false;
-      if (disposition.action === "retire") return disposition.target_ids.length === 0 && !after.nodes.has(range.id);
-      return disposition.action === "replace" && disposition.target_ids.length > 0 &&
-        (!after.nodes.has(range.id) || disposition.target_ids.includes(range.id)) &&
-        disposition.target_ids.every((id) => {
-          const target = after.nodes.get(id);
-          return target !== undefined && migrationTargetLayerMatches(migration, source, target);
-        });
-    });
-    if (disposed) removed.add(file);
+    const current = after.digests.get(file);
+    if (before.digests.get(file)?.sha256 !== document.sha256 || current?.sha256 === document.sha256 ||
+        (current !== undefined && !ownedFiles.has(file)) || chunks.length === 0 || chunks.length !== counts.get(file)) continue;
+    const original = before.documents.get(file);
+    if (original !== undefined && (original.content !== document.content || original.headerEndByte !== document.headerEndByte ||
+        !deepEqual(original.chunks, chunks))) continue;
+    const bytes = Buffer.from(document.content, "utf8");
+    const disposed = new Set<Protocol.ChunkId>();
+    for (const range of chunks) {
+      const { id } = range;
+      const active = after.nodes.get(id);
+      if (active?.file === file) continue;
+      const source = sourceChunks.get(id);
+      const indexed = before.chunks.get(id);
+      const disposition = accepted.get(id);
+      if (source?.file !== file || source.source.file !== file || source.source.chunk !== id ||
+          !sameVersion(source.source.version, document.version) || source.source.sha256 !== range.sha256 ||
+          indexed?.file !== file || !deepEqual(indexed.range, range) || !deepEqual(before.nodes.get(id), nodeFact(source)) ||
+          disposition === undefined || disposition.before_hash !== range.sha256 || !deepEqual(disposition, persisted.get(id))) continue;
+      const chunk = bytes.subarray(range.startByte, range.endByte);
+      const hash = fingerprint({ bytes: chunk, mode: "raw" });
+      if (chunk.length !== range.endByte - range.startByte || !hash.ok || hash.data.sha256 !== range.sha256 ||
+          !chunk.equals(Buffer.from(source.content, "utf8"))) continue;
+      if (disposition.action === "retire") {
+        if (disposition.target_ids.length === 0 && active === undefined) disposed.add(id);
+      } else if (disposition.action === "replace" && disposition.target_ids.length > 0 &&
+          (active === undefined || disposition.target_ids.includes(id)) && disposition.target_ids.every((targetId) => {
+            const target = after.nodes.get(targetId);
+            return target !== undefined && migrationTargetLayerMatches(migration, source, target, baseline.graph);
+          })) {
+        disposed.add(id);
+      }
+    }
+    if (disposed.size === 0 || (current === undefined && disposed.size !== chunks.length)) continue;
+
+    const digest = fingerprint({ bytes, mode: "raw" });
+    if (digest.ok && digest.data.sha256 === document.sha256) removed.set(file, disposed);
   }
   return removed;
 }
@@ -5038,7 +5076,8 @@ function proposeIndexedConfirmedPromotion(input: {
       }
       continue;
     }
-    const promoted = promotedIndexedDocument({ version: baseline.version, file, original, current, decisions });
+    const promoted = promotedIndexedDocument({ version: baseline.version, file, original, current, decisions,
+      conversionRemovals: conversionRemovals.get(file) });
     if (!promoted.ok) return promoted;
     documents.push(promoted.data);
   }
