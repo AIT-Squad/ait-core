@@ -34,6 +34,8 @@ import {
 import {
   SpecsDecisionSchema,
   VersionMetaSchema,
+  type IndexedView,
+  type SelectedGenerationView,
   type Specs,
 } from "../doc-model/schemas.js";
 import { ensureWithin, normalizePath, toPosixRel } from "../foundation/io.js";
@@ -42,6 +44,7 @@ import { loadModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import type * as Protocol from "../protocol/types.js";
 import { resolveArtifact } from "../specgraph/model.js";
+import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
 import {
   combinedView,
   extractTargetFile as extractViewTargetFile,
@@ -376,7 +379,9 @@ function documentSource(
   };
 }
 
-function historicalSourceKeys(snapshot: Specs.Snapshot): Set<string> {
+type HistoricalSources = Pick<Specs.Snapshot, "migration" | "retiring">;
+
+function historicalSourceKeys(snapshot: HistoricalSources): Set<string> {
   const keys = new Set<string>();
   const add = (
     chunks: readonly Specs.Chunk[],
@@ -460,7 +465,7 @@ const ITEM_ROLE_ORDER: readonly ItemRole[] = [
   "test",
 ];
 
-function contextItems(bundle: SourcesBundle, current: Specs.Snapshot): Item[] {
+function contextItems(bundle: SourcesBundle, current: HistoricalSources): Item[] {
   const historical = historicalSourceKeys(current);
   return bundle.items.map((item) => {
     const roles = new Set<ItemRole>();
@@ -1119,11 +1124,12 @@ export function buildDiscussionInput(
 }
 
 function validateArtifactText(
-  artifact: ArtifactText,
+  artifact: ArtifactText | undefined,
   target: Protocol.ProjectPath,
   project: Protocol.ProjectContext,
+  mismatchCode: "SOURCE_INVALID" | "TARGET_NOT_UNIQUE" = "TARGET_NOT_UNIQUE",
 ): Protocol.Result<null> {
-  if (artifact === null || typeof artifact !== "object" || Array.isArray(artifact) ||
+  if (artifact === undefined || artifact === null || typeof artifact !== "object" || Array.isArray(artifact) ||
       typeof artifact.target !== "string" || artifact.target.length === 0) {
     return failure("SOURCE_INVALID", "artifact must be one valid loaded, absent, or unreadable state");
   }
@@ -1134,7 +1140,7 @@ function validateArtifactText(
   }
   if (artifact.target !== target) {
     return failure(
-      "TARGET_NOT_UNIQUE",
+      mismatchCode,
       `Artifact target ${artifact.target} does not match resolved target ${target}`,
     );
   }
@@ -1170,38 +1176,69 @@ function validateArtifactText(
     : failure("SOURCE_INVALID", "artifact state must be loaded, absent, or unreadable");
 }
 
-interface GenerationContextInput {
+interface GenerationArtifactInput {
+  artifact: ArtifactText;
+  testedArtifact?: ArtifactText;
+  artifactAction?: "write" | "delete";
+}
+
+interface SnapshotGenerationContextInput extends GenerationArtifactInput {
   snapshot: Specs.Snapshot;
   tdd?: Protocol.SpecFile;
   owner?: Protocol.ChunkId;
   prdChanges?: SourcesRequest["prdChanges"];
-  artifact: ArtifactText;
-  testedArtifact?: ArtifactText;
-  artifactAction?: "write" | "delete";
   before?: Specs.Snapshot;
   selectedSources?: SourcesBundle;
 }
 
-type GenerationTarget = Pick<GenerationContext, "target" | "tdd" | "owner" | "ownerFile" | "testedArtifact">;
+interface SelectedGenerationContextInput extends GenerationArtifactInput {
+  selected: SelectedGenerationView;
+  selectedSources: SourcesBundle;
+  owner: Protocol.ChunkId;
+  prdChanges: NonNullable<SourcesRequest["prdChanges"]>;
+  beforeSelected?: SelectedGenerationView;
+}
 
-function selectGenerationSources(input: GenerationContextInput): Protocol.Result<{
+type GenerationContextInput = SnapshotGenerationContextInput | SelectedGenerationContextInput;
+type GenerationAction = NonNullable<GenerationArtifactInput["artifactAction"]>;
+type GenerationTarget = Pick<GenerationContext, "target" | "tdd" | "owner" | "ownerFile" | "testedArtifact">;
+type GenerationBinding = Pick<Specs.ArtifactResolution, "target" | "tdd" | "owner" | "ownerFile" | "ownerKind">;
+type SelectedGenerationBinding = GenerationBinding & {
+  ownerFile: Protocol.SpecFile;
+  ownerKind: NonNullable<GenerationBinding["ownerKind"]>;
+};
+type GenerationVersion = Pick<Specs.Snapshot, "version" | "revision"> & HistoricalSources;
+
+interface GenerationSelection {
   sources: SourcesBundle;
   target: GenerationTarget;
-}> {
-  if (input === null || typeof input !== "object" || Array.isArray(input) ||
-      Object.keys(input).some((field) => ![
-        "snapshot", "tdd", "owner", "prdChanges", "artifact", "testedArtifact",
-        "artifactAction", "before", "selectedSources",
-      ].includes(field))) {
+  current: GenerationVersion;
+}
+
+function selectGenerationSources(input: GenerationContextInput): Protocol.Result<GenerationSelection> {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
     return failure("USAGE_ERROR", "Generation requires a complete context input with declared fields");
   }
-  if ((input.tdd === undefined) === (input.owner === undefined)) {
+  const usesSelection = "selected" in input;
+  const fields = usesSelection ? ["selected", "beforeSelected"] : ["snapshot", "tdd", "before"];
+  fields.push("owner", "prdChanges", "artifact", "testedArtifact", "artifactAction", "selectedSources");
+  if (Object.keys(input).some((field) => !fields.includes(field))) {
+    return failure("USAGE_ERROR", "Generation requires a complete context input with declared fields");
+  }
+  if (!usesSelection && (input.tdd === undefined) === (input.owner === undefined)) {
     return failure("USAGE_ERROR", "Exactly one of tdd or owner is required");
   }
   const action = input.artifactAction === undefined ? "write" : input.artifactAction;
   if (action !== "write" && action !== "delete") {
     return failure("USAGE_ERROR", "artifactAction must be write or delete");
   }
+  return usesSelection ? selectFromReadView(input, action) : selectFromSnapshot(input, action);
+}
+
+function selectFromSnapshot(
+  input: SnapshotGenerationContextInput,
+  action: GenerationAction,
+): Protocol.Result<GenerationSelection> {
   if (action === "delete" && input.before === undefined) {
     return failure("SOURCE_MISSING", "Deleting an artifact requires its before snapshot");
   }
@@ -1234,48 +1271,157 @@ function selectGenerationSources(input: GenerationContextInput): Protocol.Result
   if (input.before !== undefined && !sameProject(input.before.project, input.snapshot.project)) {
     return failure("STALE_INPUT", "before and current snapshots belong to different projects");
   }
-  // Sources has already bound a delete's complete historical view to its
-  // unique retiring artifact obligation; writes still require one VersionRef.
   if (input.before !== undefined && action !== "delete"
     && !sameVersionRef(input.before.version, input.snapshot.version)) {
     return failure("STALE_INPUT", "before and current snapshots belong to different VersionRefs");
   }
   const binding = ownerBinding ?? resolveArtifact({ snapshot: bindingSnapshot, tdd: specFile });
   if (!binding.ok) return binding;
-  const { target, tdd } = binding.data;
-  const validArtifact = validateArtifactText(input.artifact, target, input.snapshot.project);
+  const target = assembleGenerationTarget(input, action, binding.data, bindingSnapshot);
+  return target.ok ? success({ sources, target: target.data, current: input.snapshot }) : target;
+}
+
+function selectedArtifactBinding(view: IndexedView, owner: Protocol.ChunkId): Protocol.Result<SelectedGenerationBinding> {
+  const { graph, project } = view;
+  const node = graph.nodes.find((candidate) => candidate?.id === owner);
+  if (node === undefined) {
+    return failure("SOURCE_INVALID", `Artifact owner ${owner} is not in the selected generation graph`);
+  }
+  const ownerFile = node.file;
+  if (graph.graphSchema === "ait-specgraph/2") {
+    const facts = directArtifactFacts({
+      project, graphSchema: graph.graphSchema, chunks: graph.nodes, edges: graph.edges, artifacts: graph.artifacts,
+    }, node);
+    if (!facts.ok) return facts;
+    const { binding, kind: ownerKind } = facts.data;
+    return success({ owner, ownerFile, ownerKind, target: binding.target, ...(ownerKind === "tdd-root" ? { tdd: ownerFile } : {}) });
+  }
+  if (node.layer !== "tdd" || node.role !== "root" || node.containingChunk !== null) {
+    return failure("SOURCE_INVALID", `Legacy artifact owner ${owner} must be a TDD root`);
+  }
+  const bindings = graph.artifacts.filter((binding) => binding.owner === owner);
+  const [binding] = bindings;
+  if (bindings.length !== 1 || binding === undefined || binding.tdd !== ownerFile) {
+    return failure("SOURCE_INVALID", `Selected TDD owner ${owner} has no unique matching file binding`);
+  }
+  return success({ owner, ownerFile, ownerKind: "tdd-root", target: binding.target, tdd: ownerFile });
+}
+
+function selectedRetirementBinding(
+  view: IndexedView,
+  owner: Protocol.ChunkId,
+  origin: Specs.SelectedRetirementSource | undefined,
+): Protocol.Result<SelectedGenerationBinding> {
+  if (origin === null) {
+    return failure("SOURCE_INVALID", `Artifact owner ${owner} has invalid retirement evidence`);
+  }
+  const slices = view.business.retiring.filter((slice) => origin === undefined
+    ? slice.obligations.some((obligation) => obligation.owner === owner)
+    : slice.id === origin.sourceSliceId);
+  const [slice] = slices;
+  if (slice === undefined || slices.length !== 1) {
+    return failure(slice === undefined && origin === undefined ? "SOURCE_MISSING" : "SOURCE_INVALID",
+      `Artifact owner ${owner} has no unique approved retiring source`);
+  }
+  const node = slice.chunks.find((candidate) => candidate.id === owner);
+  const ownerKind = node === undefined ? undefined : artifactOwnerKind(node);
+  const bindings = slice.artifacts.filter((candidate) => candidate.owner === owner);
+  const [binding] = bindings;
+  if (node === undefined || ownerKind === undefined || bindings.length !== 1 || binding === undefined ||
+      (origin !== undefined && (origin.tddRoot !== owner || origin.target !== binding.target))) {
+    return failure("SOURCE_INVALID", `Artifact owner ${owner} does not match its retiring source`);
+  }
+  return success({ owner, ownerFile: node.file, ownerKind, target: binding.target,
+    ...(ownerKind === "tdd-root" ? { tdd: node.file } : {}) });
+}
+
+function selectFromReadView(
+  input: SelectedGenerationContextInput,
+  action: GenerationAction,
+): Protocol.Result<GenerationSelection> {
+  const { selected, beforeSelected, selectedSources: sources, owner, prdChanges } = input;
+  if (typeof owner !== "string" || owner.length === 0 || !Array.isArray(prdChanges) || sources == null) {
+    return failure("USAGE_ERROR", "Selected generation requires an owner, PRD changes, and the resolved source bundle");
+  }
+  const current = selected?.view;
+  const before = beforeSelected?.view;
+  const bindingView = action === "delete" ? before ?? current : current;
+  if (current == null || bindingView == null || !Array.isArray(bindingView.graph?.nodes) ||
+      !Array.isArray(bindingView.graph?.artifacts) || !Array.isArray(bindingView.graph?.edges) ||
+      !Array.isArray(current.business?.retiring)) {
+    return failure("SOURCE_INVALID", "Generation requires a valid selected read view");
+  }
+  const binding = action === "delete" && before === undefined
+    ? selectedRetirementBinding(current, owner, sources.retirementSource)
+    : selectedArtifactBinding(bindingView, owner);
+  if (!binding.ok) return binding;
+  const verified = verifySelectedGenerationSources({
+    selected,
+    ...(beforeSelected === undefined ? {} : { beforeSelected }),
+    bundle: sources,
+    target: binding.data.ownerFile,
+    owner,
+    prdChanges,
+    artifactAction: action,
+  });
+  if (!verified.ok) return verified;
+  if (before !== undefined && (!sameProject(before.project, current.project) ||
+    (action === "write" && !sameVersionRef(before.version, current.version)))) {
+    return failure("STALE_INPUT", "The selected before and current views do not belong to the same generation request");
+  }
+  if (action === "write" && sources.retirementSource !== undefined) {
+    return failure("SOURCE_INVALID", "Write generation context cannot carry a retirement source");
+  }
+  const target = assembleGenerationTarget(input, action, binding.data, bindingView);
+  if (!target.ok) return target;
+  return success({ sources, target: target.data, current: {
+    version: current.version,
+    revision: current.revision,
+    ...current.business,
+  } });
+}
+
+function assembleGenerationTarget(
+  input: GenerationArtifactInput,
+  action: GenerationAction,
+  binding: GenerationBinding,
+  view: Specs.Snapshot | IndexedView,
+): Protocol.Result<GenerationTarget> {
+  const { artifact, testedArtifact } = input;
+  const { target, tdd, owner, ownerFile, ownerKind } = binding;
+  const indexed = "graph" in view;
+  const mismatchCode = indexed ? "SOURCE_INVALID" : "TARGET_NOT_UNIQUE";
+  const validArtifact = validateArtifactText(artifact, target, view.project, mismatchCode);
   if (!validArtifact.ok) return validArtifact;
-  if (action === "delete" && input.artifact.state === "absent") {
+  if (action === "delete" && artifact.state === "absent") {
     return failure("SOURCE_MISSING", `Artifact target ${target} is already absent`);
   }
-
-  const testedArtifact = input.testedArtifact;
-  if (action === "write" && ownerBinding?.data.ownerKind === "tdd-test") {
-    const owner = ownerBinding.data.owner;
+  if (action === "write" && ownerKind === "tdd-test") {
     if (testedArtifact === undefined) {
       return failure("SOURCE_MISSING", `TEST ${owner} requires the current tested artifact`);
     }
-    const root = bindingSnapshot.chunks.find((chunk) => chunk.id === owner)?.containingChunk;
+    const nodes = indexed ? view.graph.nodes : view.chunks;
+    const root = nodes.find((node) => node.id === owner)?.containingChunk;
     if (root === undefined || root === null) {
       return failure("SOURCE_MISSING", `TEST ${owner} has no containing TDD root`);
     }
-    const tested = resolveArtifact({ snapshot: bindingSnapshot, owner: root });
+    const tested = indexed ? selectedArtifactBinding(view, root) : resolveArtifact({ snapshot: view, owner: root });
     if (!tested.ok) return tested;
-    if (tested.data.ownerKind !== "tdd-root" || tested.data.ownerFile !== specFile) {
-      return failure("SPEC_INVALID", `TEST ${owner} must belong to the root of ${specFile}`);
+    if (tested.data.ownerKind !== "tdd-root" || tested.data.ownerFile !== ownerFile) {
+      return failure("SPEC_INVALID", `TEST ${owner} must belong to the root of ${ownerFile}`);
     }
-    const validTested = validateArtifactText(testedArtifact, tested.data.target, input.snapshot.project);
+    const validTested = validateArtifactText(testedArtifact, tested.data.target, view.project, mismatchCode);
     if (!validTested.ok) return validTested;
   } else if (testedArtifact !== undefined) {
     return failure("USAGE_ERROR", "testedArtifact is only valid when writing a TDD TEST artifact");
   }
 
-  return success({ sources, target: {
+  return success({
     target,
     ...(tdd === undefined ? {} : { tdd }),
-    ...(ownerBinding === undefined ? {} : { owner: ownerBinding.data.owner, ownerFile: specFile }),
+    ...(ownerFile === undefined ? {} : { owner, ownerFile }),
     ...(testedArtifact === undefined ? {} : { testedArtifact }),
-  } });
+  });
 }
 
 /** Preserve the separate artifact observations and raw text in both carriers. */
@@ -1305,10 +1451,12 @@ function* artifactContentParts(artifact: ArtifactText, testedArtifact?: Artifact
  * Assemble one complete in-memory generation context. No file IO, delivery token,
  * lifecycle transition, or model invocation occurs here.
  */
+export function buildGenerationContext(input: SelectedGenerationContextInput): Protocol.Result<GenerationContext>;
+export function buildGenerationContext(input: SnapshotGenerationContextInput): Protocol.Result<GenerationContext>;
 export function buildGenerationContext(input: GenerationContextInput): Protocol.Result<GenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target } = selected.data;
+  const { sources, target, current } = selected.data;
   const materialized = materializeSources({ bundle: sources });
   if (!materialized.ok) return materialized;
   const actualBytes = Buffer.byteLength(materialized.data.content, "utf8");
@@ -1321,10 +1469,10 @@ export function buildGenerationContext(input: GenerationContextInput): Protocol.
   }
   const content = [materialized.data.content, ...artifactContentParts(input.artifact, target.testedArtifact)].join("");
   return success({
-    version: input.snapshot.version,
-    revision: input.snapshot.revision,
+    version: current.version,
+    revision: current.revision,
     ...target,
-    items: contextItems(sources, input.snapshot),
+    items: contextItems(sources, current),
     artifact: input.artifact,
     content,
     bytes: Buffer.byteLength(content, "utf8"),
@@ -1364,10 +1512,12 @@ export function encodeGenerationContentReferences(content: GenerationContentRefe
 }
 
 /** Assemble the complete generation text as ranges into unique UTF-8 texts. */
+export function buildGenerationContentReferences(input: SelectedGenerationContextInput): Protocol.Result<ReferencedGenerationContext>;
+export function buildGenerationContentReferences(input: SnapshotGenerationContextInput): Protocol.Result<ReferencedGenerationContext>;
 export function buildGenerationContentReferences(input: GenerationContextInput): Protocol.Result<ReferencedGenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target } = selected.data;
+  const { sources, target, current } = selected.data;
   const texts: string[] = [];
   const contentRefs: TextRef[] = [];
   const byText = new Map<string, TextRef>();
@@ -1388,10 +1538,10 @@ export function buildGenerationContentReferences(input: GenerationContextInput):
   const content: GenerationContentReferences = { mode: "generation-content-references", texts, content_refs: contentRefs };
   const encoded = encodeGenerationContentReferences(content);
   return success({
-    version: input.snapshot.version,
-    revision: input.snapshot.revision,
+    version: current.version,
+    revision: current.revision,
     ...target,
-    items: contextItems(sources, input.snapshot),
+    items: contextItems(sources, current),
     artifact: input.artifact,
     content,
     bytes: encoded.length,

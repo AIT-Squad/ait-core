@@ -4,13 +4,15 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import type { WriteSet } from "../foundation/types.js";
+import { resolveSources } from "../context/sources.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import { ConfigUnreadableError, loadConfig } from "../foundation/config.js";
 import { ensureWithin, readBytes } from "../foundation/io.js";
 import { decodeRecord, loadModel } from "../foundation/yaml.js";
 import { runGitSync } from "../git/runner.js";
 import {
-  hashHistory, hashReport, VersionMetaSchema, type Graph, type Index, type IndexedView, type Scope, type Specs, type VersionMeta,
+  hashHistory, hashReport, VersionMetaSchema, type GenerationReadSelection, type Graph, type Index, type IndexedView,
+  type Scope, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
 import {
   ChunkParseError, isLegalChunkId, parseFile, type Chunk, type ParsedFile,
@@ -19,7 +21,8 @@ import type * as Protocol from "../protocol/types.js";
 import type { LayerAcceptedSource, LayerWorkingCapture, LayerWorkingState } from "../versioning/version-manager.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import { combinedView } from "../specgraph/graph-model.js";
-import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
+import { directArtifactFacts } from "../specgraph/model-queries.js";
+import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import {
   buildInterfaceReviewContext,
   evaluateInterfaceReview,
@@ -642,7 +645,7 @@ function layerImpactIssues(input: {
 /** Verify the exact accepted identities without recomputing discussion or graph impact. */
 function acceptedLayerImpactIssues(input: {
   snapshot: Pick<Graph, "graphSchema" | "nodes" | "edges">;
-  files?: ReadonlySet<Protocol.SpecFile>;
+  targets?: ReadonlySet<Protocol.ChunkId>;
   index: Pick<Index, "chunks">;
   state: LayerWorkingState;
   stage: Protocol.Layer;
@@ -709,10 +712,11 @@ function acceptedLayerImpactIssues(input: {
   const malformed = (file: Protocol.SpecFile, target: Protocol.ChunkId, message: string, code: Protocol.ErrorCode = "SOURCE_INVALID") =>
     governanceFailure<Protocol.Issue[]>(code, message, [{ code, message, severity: "block", file, chunk: target, field: "confirmationSources" }]);
   for (const file of state.acceptedFiles) {
-    if (file.layer !== stage || input.files !== undefined && !input.files.has(file.file)) continue;
+    if (file.layer !== stage) continue;
     for (const evidence of file.confirmationSources ?? []) {
       const { target, source, confirmationId, parentBatchId } = evidence;
-      if (target === undefined) continue; // Older receipts never identified a writable target.
+      // Older receipts never identified a writable target.
+      if (target === undefined || input.targets !== undefined && !input.targets.has(target)) continue;
       const node = current.get(target);
       if (node?.file !== file.file || node.layer !== stage) {
         return malformed(file.file, target, "Accepted source target does not belong to its recorded design file");
@@ -1054,11 +1058,11 @@ function sameLayerSnapshot(snapshot: Specs.Snapshot, request: LayerGovernanceInp
 }
 
 /** Reuse the complete capture held by a confirmation or generation caller. */
-function scopeCapturedLayer(
+async function scopeCapturedLayer(
   current: Specs.MutationSnapshot,
   batches: readonly Specs.ChangeBatch[],
   required: readonly Protocol.ChunkId[],
-): Protocol.Result<IndexedView> {
+): Protocol.AsyncResult<IndexedView> {
   const snapshot = current.semantic;
   const ranges = new Map(snapshot.documents.flatMap((document) => document.chunks.map((range) => [range.id, range] as const)));
   const chunks: Index["chunks"] = [];
@@ -1084,14 +1088,53 @@ function scopeCapturedLayer(
   if (!history.ok) return history;
   const physical: IndexedView["physical"] = [];
   const origins: IndexedView["origins"] = [];
-  const documentHashes = new Map(documents.map(({ file, sha256 }) => [file, sha256]));
+  const documentSources = new Map<Protocol.SpecFile, Extract<Specs.StorageEntry, { state: "loaded" }>[]>();
   for (const entry of current.storage.entries) {
-    if (entry.key.role === "document" && (entry.key.file === null || !wanted.has(entry.key.file))) continue;
+    const { role, file } = entry.key;
+    if (role === "document" && (file === null || !wanted.has(file))) continue;
     const before = entry.state === "loaded" ? { state: "loaded" as const, sha256: entry.sha256 } : { state: "absent" as const };
     physical.push({ path: entry.path, before });
-    if (entry.state === "loaded" && entry.key.role === "document" && entry.key.file !== null &&
-        documentHashes.get(entry.key.file) === entry.sha256) {
-      origins.push({ file: entry.key.file, path: entry.path });
+    if (role !== "document" || file === null || entry.state !== "loaded") continue;
+    const sources = documentSources.get(file) ?? [];
+    sources.push(entry);
+    documentSources.set(file, sources);
+  }
+  const ambiguousInherited = new Map<Protocol.SpecFile, Protocol.ProjectPath[]>();
+  for (const { file, sha256 } of documents) {
+    const sources = documentSources.get(file) ?? [];
+    const ownPath = `${current.storage.layout.view.documentsRoot}/${file}`;
+    const own = sources.find((entry) => entry.path === ownPath);
+    if (own !== undefined) {
+      if (own.sha256 !== sha256) {
+        const message = `Selected document bytes do not match the index: ${ownPath}`;
+        return governanceFailure("SOURCE_INVALID", message, [{ code: "SOURCE_INVALID", message, severity: "block", file }]);
+      }
+      origins.push({ file, path: ownPath });
+      continue;
+    }
+    const matching = sources.filter((entry) => entry.sha256 === sha256).map((entry) => entry.path);
+    const [inherited] = matching;
+    if (inherited === undefined) {
+      const message = "Inherited specification has no matching original version file";
+      return governanceFailure("SOURCE_MISSING", message, [{ code: "SOURCE_MISSING", message, severity: "block", file }]);
+    }
+    if (matching.length === 1) origins.push({ file, path: inherited });
+    else ambiguousInherited.set(file, matching);
+  }
+  if (ambiguousInherited.size > 0) {
+    // An immutable migration original can have the same bytes as the inherited source.
+    // Use the indexed reader's lineage rules to recover the selected path in that case.
+    const selected = await readMutationSnapshot({ project: snapshot.project, version: snapshot.version,
+      scope: { ids: [], files: [...ambiguousInherited.keys()] }, expectedMutationRevision: current.revision });
+    if (!selected.ok) return selected;
+    const selectedPaths = new Map(selected.data.origins.map(({ file, path }) => [file, path]));
+    for (const [file, matching] of ambiguousInherited) {
+      const origin = selectedPaths.get(file);
+      if (origin === undefined || !matching.includes(origin)) {
+        const message = "Selected inherited document origin does not match the captured source";
+        return governanceFailure("SOURCE_INVALID", message, [{ code: "SOURCE_INVALID", message, severity: "block", file }]);
+      }
+      origins.push({ file, path: origin });
     }
   }
   return { ok: true, data: {
@@ -1142,6 +1185,124 @@ function requireLayerProfile(view: Pick<IndexedView, "profileState" | "policy">)
       field: "snapshot.profile",
     }],
   );
+}
+
+function generationLayerSelection(view: IndexedView, required: readonly Protocol.ChunkId[]):
+  Protocol.Result<GenerationReadSelection> {
+  const facts = { ...view.graph, project: view.project, chunks: view.graph.nodes };
+  const nodes = new Map(view.graph.nodes.map((node) => [node.id, node] as const));
+  const files = new Set<Protocol.SpecFile>();
+  const chunks = new Set<Protocol.ChunkId>();
+  for (const owner of required) {
+    const node = nodes.get(owner);
+    if (node === undefined) {
+      const message = `Generation owner ${owner} is missing from the current graph.`;
+      return governanceFailure("SOURCE_MISSING", message, [{ code: "SOURCE_MISSING", message, severity: "block", chunk: owner }]);
+    }
+    const artifact = directArtifactFacts(facts, node);
+    if (!artifact.ok) return artifact;
+    const selected = resolveSources({ mode: "generation-selection", view, owner, target: node.file, prdChanges: [] });
+    if (!selected.ok) return selected;
+    for (const file of selected.data.files) files.add(file);
+    for (const chunk of selected.data.chunks) chunks.add(chunk);
+  }
+  return { ok: true, data: {
+    files: [...files].sort(compare),
+    chunks: [...chunks].sort(compare),
+  } };
+}
+
+async function evaluateIndexedGenerationLayer(input: {
+  request: LayerGovernanceInput;
+  head: IndexedView;
+  state: LayerWorkingState;
+  accepted: readonly Specs.ChangeBatch[];
+  committed: readonly Specs.ChangeBatch[];
+  invalidated: ReadonlySet<string>;
+  phase: VersionMeta["phase"];
+}): Protocol.AsyncResult<LayerGovernanceReport> {
+  const { request, head, state } = input;
+  const { project, version, required } = request;
+  const active = await readActiveVersionIdentity({ project });
+  if (!active.ok) return active;
+  if (active.data.version !== version) {
+    const message = "Generation must target the unique active version.";
+    return governanceFailure("PHASE_NOT_OPEN", message, [{ code: "PHASE_NOT_OPEN", message, severity: "block", field: "version" }]);
+  }
+  if (input.phase !== "tdd-confirm" && input.phase !== "version-confirmed") {
+    const message = "Generation requires an effective TDD confirmation.";
+    return governanceFailure("TDD_NOT_CONFIRMED", message,
+      [{ code: "TDD_NOT_CONFIRMED", message, severity: "block", field: "version.phase" }]);
+  }
+  const selection = generationLayerSelection(head, required);
+  if (!selection.ok) return selection;
+  const files = new Set(selection.data.files);
+  const ids = new Set([...required, ...selection.data.chunks]);
+  const nodes = head.graph.nodes.filter(({ id, file }) => ids.has(id) || files.has(file));
+  const targets = new Map(nodes.map(({ id, file }) => [id, file] as const));
+  const layers = new Set<Protocol.Layer>(["tdd", "fsd", ...nodes.map(({ layer }) => layer)]);
+  const indexed = new Map(head.index.chunks.map(({ id, range }) => [id, range.sha256] as const));
+  const artifacts = new Map(head.graph.artifacts.map(({ owner, target }) => [owner, target] as const));
+  const { readLayerConfirmations, readVersionChangeSource } = await import("../versioning/version-manager.js");
+  const issues: Protocol.Issue[] = [];
+  for (const layer of layers) {
+    const members = nodes.filter((node) => node.layer === layer);
+    const latest = state.confirmations?.filter((record) => record.layer === layer && !record.invalidated).at(-1);
+    const confirmed = await readLayerConfirmations({ project, version, layer, projection: "identities" }, head);
+    if (!confirmed.ok) return confirmed;
+    if (latest === undefined || !confirmed.data.some(({ id, afterRevision }) => id === latest.id && afterRevision === latest.afterRevision)) {
+      const message = `Generation requires an effective ${layer.toUpperCase()} confirmation.`;
+      return governanceFailure("TDD_NOT_CONFIRMED", message,
+        [{ code: "TDD_NOT_CONFIRMED", message, severity: "block", field: "confirmationSources" }]);
+    }
+    if (members.length > 0 && latest.afterRevision !== head.revision) {
+      const original = await readVersionChangeSource({ project, version, current: head, revision: latest.afterRevision,
+        projection: "graph", files: [...new Set(members.map(({ file }) => file))] });
+      if (!original.ok) return original;
+      const byId = new Map(original.data.chunks.map((chunk) => [chunk.id, chunk] as const));
+      const sourceArtifacts = new Map(original.data.artifacts.map(({ owner, target }) => [owner, target] as const));
+      for (const node of members) {
+        const source = byId.get(node.id);
+        if (source?.file === node.file && source.layer === node.layer && source.role === node.role &&
+            source.containingChunk === node.containingChunk && source.source.sha256 === indexed.get(node.id) &&
+            sourceArtifacts.get(node.id) === artifacts.get(node.id)) continue;
+        issues.push({ code: "TDD_NOT_CONFIRMED", message: `Generation source ${node.id} differs from its effective confirmation.`,
+          severity: "block", chunk: node.id, file: node.file });
+      }
+    }
+    if (head.business.migration !== undefined) continue;
+    const inherited = acceptedLayerImpactIssues({ snapshot: head.graph, index: head.index, state, stage: layer,
+      accepted: input.accepted, committed: input.committed, invalidated: input.invalidated, phase: input.phase,
+      targets: new Set(members.map(({ id }) => id)) });
+    if (!inherited.ok) return inherited;
+    issues.push(...inherited.data.map((issue) => ({ ...issue, code: "TDD_NOT_CONFIRMED" })));
+  }
+  issues.push(...state.pending.filter(({ code, chunk, file }) => code === "IMPACT_PENDING" &&
+    chunk !== undefined && file === targets.get(chunk) && targets.has(chunk))
+    .map((issue) => ({ ...issue, code: "TDD_NOT_CONFIRMED", severity: "block" as const })));
+  if (issues.length !== 0) {
+    return layerReport(head.revision, { stage: "tdd", required, pendingAllowed: false, policy: head.policy }, issues);
+  }
+  const loaded = await readMutationSnapshot({ project, version: head.version, selection: selection.data,
+    expectedMutationRevision: head.mutationRevision });
+  if (!loaded.ok) return loaded;
+  return evaluateSelectedGenerationGovernance({ view: loaded.data.view, required });
+}
+
+/** Report graph and artifact findings after the caller has checked the selected version and confirmations. */
+export async function evaluateSelectedGenerationGovernance(input: {
+  view: IndexedView;
+  required: Protocol.ChunkId[];
+}): Protocol.AsyncResult<Protocol.CheckReport> {
+  const { view, required } = input;
+  const validation: Specs.ValidationInput = { stage: "tdd", required, pendingAllowed: false, policy: view.policy };
+  const structural = validateSpec({ view, validation });
+  if (!structural.ok) return structural;
+  // Reuse the interface review carried by the effective FSD confirmation.
+  const facts = { graphSchema: view.graph.graphSchema, chunks: view.graph.nodes, artifacts: view.graph.artifacts };
+  const targets = [...new Set(layerArtifactTargets(facts, "tdd", required))];
+  const observations = await Promise.all(targets.map((target) => observeTarget(view.project, target)));
+  return layerReport(view.revision, validation, [...structural.data.issues, ...observations.flat()]);
 }
 
 async function completeLayerReport(input: {
@@ -1255,16 +1416,20 @@ export async function evaluateLayerGovernance(
   const invalidated = new Set(lifecycle.invalidatedBatchIds);
   const graphSchema = "semantic" in head.data ? head.data.semantic.graphSchema : head.data.graph.graphSchema;
   const direct = graphSchema === "ait-specgraph/2";
-  const selectedArtifacts = direct && generating ? request.required : undefined;
-  const layerBatches = selectedArtifacts === undefined
-    ? (phase === `${request.stage}-creating` ? accepted : committed.data)
-      .filter((batch) => batch.validation.stage === request.stage && !invalidated.has(batch.id))
-    : [];
-  // Confirmation rechecks accepted changes. Generation rechecks its selected design and direct sources.
-  const sourceTargets = direct && selectedArtifacts === undefined ? [] : request.required;
+  if (direct && request.stage === "tdd" && !request.pendingAllowed && request.required.length > 0 && phase !== "tdd-creating") {
+    const observation: Protocol.Result<IndexedView> = "semantic" in head.data
+      ? await scopeCapturedLayer(head.data, [], [])
+      : { ok: true, data: head.data };
+    if (!observation.ok) return observation;
+    return evaluateIndexedGenerationLayer({ request, head: observation.data, state: working.data.state,
+      accepted, committed: committed.data, invalidated, phase });
+  }
+  const layerBatches = (phase === `${request.stage}-creating` ? accepted : committed.data)
+    .filter((batch) => batch.validation.stage === request.stage && !invalidated.has(batch.id));
+  const sourceTargets = direct ? [] : request.required;
   let current: Protocol.Result<IndexedView>;
   if ("semantic" in head.data) {
-    current = scopeCapturedLayer(head.data, layerBatches, sourceTargets);
+    current = await scopeCapturedLayer(head.data, layerBatches, sourceTargets);
   } else {
     const scope = layerValidationScope(head.data, layerBatches, sourceTargets);
     current = scope.ids.length === 0 && scope.files.length === 0 ? { ok: true, data: head.data }
@@ -1288,28 +1453,13 @@ export async function evaluateLayerGovernance(
   const impactPending = pending.filter(({ code }) => code === "IMPACT_PENDING");
   const sourceIssues: Protocol.Issue[] = [];
   if (facts.migration === undefined) {
-    const stages = new Map<Protocol.Layer, Set<Protocol.SpecFile> | undefined>();
-    if (selectedArtifacts === undefined) {
-      stages.set(request.stage, undefined);
-    } else {
-      const selected = new Set(selectedArtifacts);
-      for (const { id, file, layer } of graph.nodes) {
-        if (!selected.has(id)) continue;
-        const files = stages.get(layer) ?? new Set<Protocol.SpecFile>();
-        files.add(file);
-        stages.set(layer, files);
-      }
-    }
-    for (const [stage, files] of stages) {
-      const inherited = acceptedLayerImpactIssues({ snapshot: graph, index: current.data.index, state: working.data.state,
-        stage, accepted, committed: committed.data, invalidated, phase, ...(files === undefined ? {} : { files }) });
-      if (!inherited.ok) return inherited;
-      sourceIssues.push(...inherited.data);
-    }
+    const inherited = acceptedLayerImpactIssues({ snapshot: graph, index: current.data.index, state: working.data.state,
+      stage: request.stage, accepted, committed: committed.data, invalidated, phase });
+    if (!inherited.ok) return inherited;
+    sourceIssues.push(...inherited.data);
   }
   return completeLayerReport({ request, revision: current.data.revision, validation, structural: structural.data, facts,
     pending: [...impactPending, ...sourceIssues], reviewView: current.data,
-    ...(selectedArtifacts === undefined ? {} : { selectedArtifacts }),
     ...(captured === undefined ? {} : { fullReviewSnapshot: captured.current.semantic }),
     ...(captured?.recordedAt === undefined ? {} : { recordedAt: captured.recordedAt }) });
 }

@@ -1112,6 +1112,19 @@ const e48TddScope = { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP } as co
 const e48PrdScope = { kind: "prd", file: e3PRD_FILE } as const;
 
 const e48ParentClause = "The engine must return 5 when sum receives 2 and 3.";
+const e48ModuleSignature = "export function sum(a: number, b: number): number;";
+const e48ModuleCriterion = "WHEN a caller invokes sum(2, 3) through the module interface THEN the module SHALL return 5.";
+
+const e48ModuleProgram = String.raw`'use strict';
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { sum } = require(path.join(process.cwd(), process.argv[2]));
+const runId = process.argv[3];
+assert.ok(runId === 'module_generation' || runId === 'quality_generation_test');
+assert.equal(sum(2, 3), 5);
+assert.throws(() => sum('2', 3), TypeError);
+if (runId === 'module_generation') assert.deepEqual([sum(1, 2), sum(-3, 3)], [3, 0]);
+`;
 
 const e48ChildClause = (result: number) => `This file implements sum(2, 3) as ${result}.`;
 
@@ -1127,12 +1140,15 @@ function e48FsdBirth(): Specs.ChangeSet {
   changes.graph.testCoverage.set = [e48ModuleCoverage([])];
   for (const decision of changes.decisions) {
     if (decision.action !== "add") continue;
+    if (decision.id === e3FSD_ROOT) {
+      decision.content = decision.content.replace("export function generationRoot(input: string): Promise<string>;", e48ModuleSignature);
+    }
     if (decision.id === e3FSD_RESP) {
       decision.content = decision.content.replace("### 对外接口", `${e48ParentClause}\n\n### 对外接口`);
     }
     if (decision.id === e3FSD_TEST) {
       decision.content = decision.content.replace("### 对外接口",
-        `\`\`\`yaml\ntarget_file: ${e4TEST_ARTIFACT}\n\`\`\`\n\n### 对外接口`);
+        `2. ${e48ModuleCriterion}\n\n\`\`\`yaml\ntarget_file: ${e4TEST_ARTIFACT}\n\`\`\`\n\n### 对外接口`);
     }
   }
   return changes;
@@ -1180,6 +1196,9 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
     const { delivery } = result;
     expect(delivery.record).toMatchObject({ ...identity, version: { kind: "version", id: version }, artifactAction: "write" });
     expect(delivery.content).toContain(`<!-- @id:${identity.owner} -->`);
+    if (identity.owner !== e3FSD_TEST) {
+      expect(delivery.content).toContain(e48ChildClause(5));
+    }
     if (identity.owner === e3IMPL_TEST) {
       expect(delivery.content).toContain(`<!-- @id:${e3IMPL_ROOT} -->`);
       expect(delivery.content).toContain("## Current tested artifact");
@@ -1189,13 +1208,17 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
     }
     if (identity.owner === e3FSD_TEST) {
       expect(delivery.content).toContain(`<!-- @id:${e3FSD_ROOT} -->`);
-      expect(delivery.content).toContain(e48ParentClause);
+      expect(delivery.content).toContain(e48ModuleSignature);
+      expect(delivery.content).toContain(e48ModuleCriterion);
+      expect(delivery.content).not.toContain(e48ParentClause);
+      expect(delivery.content).not.toContain(e48ChildClause(5));
+      expect(delivery.content).not.toContain("## Current tested artifact");
     }
     if (identity.owner !== e3IMPL_ROOT) expect(delivery.record.tdd).toBeUndefined();
-    const runs = identity.owner === e3IMPL_TEST ? ["unit_generation_impl"] : ["module_generation", "quality_generation_test"];
-    const program = identity.owner === e3IMPL_ROOT ? e4Implementation + "// /2 managed implementation\n" :
-      e4TestProgram.replace("const runId = process.argv[3];",
-        `const runId = process.argv[3];\nassert.ok(${JSON.stringify(runs)}.includes(runId), 'run belongs to this TEST');`);
+    const unitProgram = e4TestProgram.replace("const runId = process.argv[3];",
+      "const runId = process.argv[3];\nassert.equal(runId, 'unit_generation_impl');");
+    const program = identity.owner === e3IMPL_ROOT ? e4Implementation + "// /2 managed implementation\n"
+      : identity.owner === e3FSD_TEST ? e48ModuleProgram : unitProgram;
     const receipt = await e4WriteReceipt(project, delivery, program);
     expect(receipt).toMatchObject({ ...identity, deliveryId: delivery.record.id, artifactAction: "write", active: true });
     completed.push({ ...identity, receipt, token: delivery.token, bytes: Buffer.from(program) });

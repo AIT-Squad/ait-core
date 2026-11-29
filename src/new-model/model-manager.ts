@@ -5658,6 +5658,13 @@ async function readTestDesignChanges(input: {
 function testDiscussionChunks(graph: DiscussionGraph, scope: DownstreamScope, selected: DownstreamSelection): Protocol.ChunkId[] {
   if (graph.graphSchema === "ait-specgraph/2") {
     const tests = new Set(graph.chunks.filter(({ file, role }) => file === scope.file && role === "test").map(({ id }) => id));
+    if (scope.kind !== "tdd" && tests.size > 0) {
+      const root = graph.chunks.find(chunk => chunk.file === scope.file && chunk.role === "root");
+      const boundary = scope.kind === "decompose" ? scope.parent : root?.id;
+      const definitions = graph.interfaceExports.filter(entry => entry.boundary === boundary).map(entry => entry.definition);
+      return sortedUniqueStrings([...(boundary === undefined ? [] : [boundary]), ...definitions,
+        ...selected.testSources.map(({ source }) => source)]);
+    }
     const parent = scope.kind !== "fsd" && !graph.chunks.some(({ file }) => file === scope.file)
       ? graph.chunks.find(({ id }) => id === scope.parent) : undefined;
     const parentTest = parent === undefined ? undefined : graph.chunks.find(({ file, layer, role }) =>
@@ -5758,24 +5765,36 @@ function selectModuleTestDecision(scope: DownstreamScope, current: DiscussionGra
 
 function directCorrectionTargets(input: {
   graph: DiscussionGraph; scope: DownstreamScope; state: LayerWorkingState; selected: DownstreamSelection;
-  confirmed: readonly ConfirmedDiscussionBatch[];
+  pending: DiscussionSourceBinding["pending"];
 }): { confirmation: Protocol.Sha256; parent: { id: Protocol.ChunkId; file: Protocol.SpecFile; sha256: Protocol.Sha256 };
   structural: { src: Protocol.ChunkId; dst: Protocol.ChunkId; rel: Protocol.Relation }; targets: Protocol.ChunkId[] } | undefined {
-  const { graph, scope, state, selected, confirmed } = input;
+  const { graph, scope, state, selected, pending } = input;
   if (graph.graphSchema !== "ait-specgraph/2" || scope.kind === "fsd") return undefined;
   const incomingLayer = scope.kind === "tdd" ? "fsd" : "prd";
   const confirmation = state.confirmations?.filter(({ layer, invalidated }) => layer === incomingLayer && !invalidated).at(-1);
   const parent = graph.chunks.find(({ id }) => id === scope.parent);
   const root = graph.chunks.find(({ file, role, containingChunk }) => file === scope.file && role === "root" && containingChunk === null);
-  if (confirmation === undefined || confirmed.some(({ impact }) => impact.sources.some(({ confirmation_id }) => confirmation_id === confirmation.id)) ||
-      parent?.layer !== "fsd" || parent.role !== "responsibility" || root === undefined ||
-      state.pending.some(({ code, chunk }) => code === "IMPACT_PENDING" && chunk === parent.id)) return undefined;
+  if (confirmation === undefined || parent?.layer !== "fsd" || parent.role !== "responsibility" || root === undefined ||
+      selected.targetStates.some(target => target.sources.some(fact => fact.confirmation_id === confirmation.id))) return undefined;
   const structural = graph.edges.filter(({ rel, dst }) => rel !== "depends_on" && dst === root.id);
   if (structural.length !== 1 || structural[0]!.src !== parent.id ||
       structural[0]!.rel !== (scope.kind === "decompose" ? "decomposes" : "details") ||
       scope.kind === "decompose" && scope.childRoot !== root.id) return undefined;
   const waiting = new Set([...selected.blocked.map(({ target }) => target), ...state.pending.flatMap(({ code, chunk }) =>
     code === "IMPACT_PENDING" && chunk !== undefined ? [chunk] : [])]);
+  if (waiting.has(parent.id)) return undefined;
+  if (scope.kind === "decompose") {
+    // A pending root or responsibility on the owning path still requires analysis before a child correction.
+    for (const { chunk } of pending) waiting.add(chunk);
+    const nodes = new Map(graph.chunks.map(node => [node.id, node] as const));
+    const owners = new Map(graph.edges.filter(({ rel }) => rel === "decomposes").map(({ src, dst }) => [dst, src] as const));
+    let ancestor: typeof parent | undefined = parent;
+    while (ancestor?.layer === "fsd") {
+      if (waiting.has(ancestor.id)) return undefined;
+      const ownerId: Protocol.ChunkId | undefined = ancestor.containingChunk ?? owners.get(ancestor.id);
+      ancestor = ownerId === undefined ? undefined : nodes.get(ownerId);
+    }
+  }
   const targets = sortedUniqueStrings(graph.chunks.filter(({ file, id }) => file === root.file && !waiting.has(id)).map(({ id }) => id));
   return { confirmation: confirmation.id, parent: { id: parent.id, file: parent.file, sha256: parent.source.sha256 },
     structural: structural[0]!, targets };
@@ -5821,7 +5840,7 @@ export async function prepareDownstreamDiscussion(input: {
   const testChunks = testDiscussionChunks(current, scope, selected);
   const artifact = await readDiscussionTestArtifact(project, selected.testArtifact);
   if (!artifact.ok) return artifact;
-  const correction = directCorrectionTargets({ graph: current, scope, state, selected, confirmed });
+  const correction = directCorrectionTargets({ graph: current, scope, state, selected, pending });
   const ready = correction === undefined ? selected.ready : sortedUniqueStrings([...selected.ready, ...correction.targets]);
   const available = downstreamContractFingerprint(current, state, scope, { ...selected, ready }, testChunks);
   const binding = { available: correction === undefined ? available : domainFingerprint("layer-discussion-correction/1", {

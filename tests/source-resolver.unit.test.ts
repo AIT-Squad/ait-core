@@ -7,7 +7,11 @@ import { materializeSources, createSourceResolver, resolveSources } from "../src
 import * as discussionSources from "../src/context/sources.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import * as chunkReaders from "../src/doc-model/chunk-parser.js";
-import { hashChangeBatch, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
+import {
+  encodeIndexedGraph, encodeIndexedIndex, hashChangeBatch, hashIndexedRevisions, hashMutation, hashSnapshot, hashStorage,
+  encodeMigrationStorage, materializeSpecStorage, projectIndexedDeltaBase, readMigrationSourceReferences,
+  type GenerationReadSelection, type IndexedViewInput, type SelectedGenerationView, type Specs,
+} from "../src/doc-model/schemas.js";
 import { buildDiscussionInput, buildGenerationContext } from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { resolveRetiringBeforeSnapshot } from "../src/orchestration/generation-receipts.js";
@@ -1553,8 +1557,7 @@ describe("unit_source_resolver | same invocation reuse", () => {
     const before = withSharedType(makeRichSnapshot(defaultProject(), { providerVariant: "old" }));
     const current = withSharedType(makeRichSnapshot(defaultProject(), { providerVariant: "new", consumerEvolution: true }));
     const original = JSON.stringify([before, current]);
-    type Request = Omit<Parameters<typeof resolveSources>[0], "current" | "before">;
-    const requests: Request[] = [
+    const requests: Omit<discussionSources.ResolveInput, "current" | "before">[] = [
       { profile: "design-discussion", target: CONSUMER_TDD_FILE,
         scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: CONSUMER } },
       { profile: "generation", target: SHARED_TDD_FILE },
@@ -2539,7 +2542,7 @@ function makePrdIsolationSnapshot(options: {
     edges, artifacts, testCoverage: coverage, interfaceExports, dependencyUses });
 }
 
-type SelectedSourceBundle = Extract<ReturnType<typeof resolveSources>, { ok: true }>["data"];
+type SelectedSourceBundle = discussionSources.Bundle;
 
 function expectPrdChunkSources(bundle: SelectedSourceBundle, snapshot: Specs.Snapshot, view: "before" | "current", ids: string[], file = PRD_FILE): void {
   const selected = bundle.items.filter((item) => item.view === view && item.source.file === file);
@@ -3129,13 +3132,19 @@ describe("unit_source_resolver | v032_legacy_delete", () => {
   );
 });
 
-const DIRECT_CONTEXT_VERSION: Protocol.VersionRef = { kind: "version", id: "v0.48" };
+const DIRECT_CONTEXT_VERSION: Protocol.VersionRef = { kind: "version", id: "v0.50" };
 
 const DIRECT_MIDDLE = "[FSD]-product-processing";
 
 const DIRECT_LEAF = "[FSD]-product-processing-leaf";
 
 const DIRECT_TOP_PARENT = `${FSD_ROOT}:processing`;
+
+const DIRECT_PUBLIC_TYPES = `${FSD_ROOT}:public_types`;
+
+const DIRECT_PEER = `${FSD_ROOT}:peer`;
+
+const DIRECT_PARENT_TEST = `${DIRECT_MIDDLE}:TEST`;
 
 const DIRECT_MIDDLE_PARENT = `${DIRECT_MIDDLE}:boundary`;
 
@@ -3149,13 +3158,25 @@ const DIRECT_UNIT_TEST = `${CONSUMER_TDD}:TEST`;
 
 const DIRECT_PROVIDER_DECLARATION = "export function provideValue(): string;\n";
 
+const DIRECT_PUBLIC_DECLARATION = "export function processValue(): ProcessingResult;\n";
+
+const DIRECT_TYPE_DECLARATION = "export type ProcessingResult = { value: string };\n";
+
+const DIRECT_PEER_DECLARATION = "export function readPeer(): string;\n";
+
+const DIRECT_LEAF_DECLARATION = "export function processLeaf(): string;\n";
+
+const PRIVATE_CHILD_TEST_BODY = "Private child TEST scenario details.\n";
+
+const PRIVATE_LEAF_IMPLEMENTATION = "Private leaf implementation detail.";
+
 const DIRECT_REQUIREMENT = `${PRD_ROOT}:processing`;
 
 const DIRECT_UNCHANGED = `${PRD_ROOT}:unchanged`;
 
 const DIRECT_ADDED = `${PRD_ROOT}:added`;
 
-function directContextFixture() {
+function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY) {
   const version = DIRECT_CONTEXT_VERSION;
   const project = defaultProject();
   const suppliedChunk = (id: string, layer: Protocol.Layer, containingChunk: string | null,
@@ -3168,22 +3189,25 @@ function directContextFixture() {
     suppliedChunk(DIRECT_UNCHANGED, "prd", PRD_ROOT, "responsibility", "Unchanged sibling requirement.\n"),
     ...(changed ? [suppliedChunk(DIRECT_ADDED, "prd", PRD_ROOT, "responsibility", "New requirement in this version.\n")] : []),
   ]);
-  const moduleFile = (root: string, rootBody: string, responsibilities: readonly (readonly [string, string])[]) =>
+  const moduleFile = (root: string, rootBody: string, responsibilities: readonly (readonly [string, string])[],
+    testBody = `Exercise independent acceptance of ${root}.\n`) =>
     fixtureDocument(`fsd/${root}.md`, version, "# Module design\n", [
       suppliedChunk(root, "fsd", null, "root", rootBody),
       ...responsibilities.map(([id, body]) => suppliedChunk(id, "fsd", root, "responsibility", body)),
-      suppliedChunk(`${root}:TEST`, "fsd", root, "test", `Exercise independent acceptance of ${root}.\n`),
+      suppliedChunk(`${root}:TEST`, "fsd", root, "test", testBody),
     ]);
   const top = moduleFile(FSD_ROOT, "Top FSD navigation root body.\n", [
-    [DIRECT_TOP_PARENT, "Top concrete processing responsibility.\n### 对外接口\n"],
+    [DIRECT_TOP_PARENT, `Top concrete processing responsibility.\n### 对外接口\n${DIRECT_PUBLIC_DECLARATION}`],
+    [DIRECT_PUBLIC_TYPES, `Internal notes for the shared type.\n### 对外接口\n${DIRECT_TYPE_DECLARATION}`],
+    [DIRECT_PEER, `Sibling provider implementation details.\n### 对外接口\n${DIRECT_PEER_DECLARATION}`],
   ]);
-  const middle = moduleFile(DIRECT_MIDDLE, "Middle FSD navigation root body.\n", [
-    [DIRECT_MIDDLE_PARENT, "Middle concrete boundary responsibility.\n### 对外接口\n"],
+  const middle = moduleFile(DIRECT_MIDDLE, "Middle FSD tested root body.\n", [
+    [DIRECT_MIDDLE_PARENT, `Middle concrete boundary responsibility.\n### 对外接口\n${DIRECT_LEAF_DECLARATION}`],
   ]);
   const leaf = moduleFile(DIRECT_LEAF, "Leaf FSD tested root body.\n", [
-    [DIRECT_WORK, "Leaf concrete implementation responsibility.\n### 对外接口\nexport function consumeValue(): string;\n"],
+    [DIRECT_WORK, `${PRIVATE_LEAF_IMPLEMENTATION}\n### 对外接口\nexport function consumeValue(): string;\n`],
     [DIRECT_PROVIDER, `Leaf provider responsibility.\n### 对外接口\n${DIRECT_PROVIDER_DECLARATION}`],
-  ]);
+  ], childTestBody);
   const implementation = fixtureDocument(CONSUMER_TDD_FILE, version, "# File design 完整\r\n", [
     suppliedChunk(CONSUMER_TDD, "tdd", null, "root", "File implementation design root body.\n"),
     suppliedChunk(`${CONSUMER_TDD}:internal`, "tdd", CONSUMER_TDD, "responsibility", "Consume the declared provider.\n"),
@@ -3204,6 +3228,7 @@ function directContextFixture() {
     { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
     { src: DIRECT_TOP_PARENT, dst: DIRECT_MIDDLE, rel: "decomposes" },
     { src: DIRECT_MIDDLE_PARENT, dst: DIRECT_LEAF, rel: "decomposes" },
+    { src: DIRECT_TOP_PARENT, dst: DIRECT_PEER, rel: "depends_on" },
     details,
     { src: DIRECT_PROVIDER, dst: providerRoot, rel: "details" },
     uses,
@@ -3217,7 +3242,7 @@ function directContextFixture() {
     documents: [requirements, top, middle, leaf, implementation, provider],
     artifacts: [
       { owner: ROOT_TEST, target: "tests/direct-product.test.ts" },
-      { owner: `${DIRECT_MIDDLE}:TEST`, target: "tests/direct-processing.test.ts" },
+      { owner: DIRECT_PARENT_TEST, target: "tests/direct-processing.test.ts" },
       { owner: DIRECT_MODULE_TEST, target: modulePath },
       { owner: CONSUMER_TDD, target: testedPath },
       { owner: DIRECT_UNIT_TEST, target: unitPath },
@@ -3225,16 +3250,28 @@ function directContextFixture() {
       { owner: providerTest, target: "tests/direct-provider.test.ts" },
     ],
     testCoverage: [
-      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [`${DIRECT_MIDDLE}:TEST`]),
-      moduleCoverage(`${DIRECT_MIDDLE}:TEST`, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
+      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT, DIRECT_PUBLIC_TYPES, DIRECT_PEER], [DIRECT_PARENT_TEST]),
+      moduleCoverage(DIRECT_PARENT_TEST, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
       moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER], [], [DIRECT_UNIT_TEST, providerTest]),
       unitCoverage(DIRECT_UNIT_TEST, CONSUMER_TDD),
       unitCoverage(providerTest, providerRoot),
     ],
-    interfaceExports: [{ boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
-      symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) }],
-    dependencyUses: [{ consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
-      boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] }],
+    interfaceExports: [
+      { boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
+        symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) },
+      { boundary: DIRECT_PEER, definition: DIRECT_PEER, implementation: DIRECT_PEER,
+        symbol: "readPeer", contractSha256: sha256(DIRECT_PEER_DECLARATION) },
+      { boundary: DIRECT_TOP_PARENT, definition: DIRECT_PUBLIC_TYPES, implementation: DIRECT_PUBLIC_TYPES,
+        symbol: "ProcessingResult", contractSha256: sha256(DIRECT_PUBLIC_DECLARATION) },
+      { boundary: DIRECT_TOP_PARENT, definition: DIRECT_WORK, implementation: DIRECT_WORK,
+        symbol: "processValue", contractSha256: sha256(DIRECT_PUBLIC_DECLARATION) },
+    ],
+    dependencyUses: [
+      { consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
+        boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] },
+      { consumer: DIRECT_MIDDLE_PARENT, provider: DIRECT_PEER, boundaryConsumer: DIRECT_TOP_PARENT,
+        boundaryProvider: DIRECT_PEER, symbols: ["readPeer"] },
+    ],
   });
   const previousPrd = prd(false);
   const currentPrd = prd(true);
@@ -3246,6 +3283,41 @@ function directContextFixture() {
   ];
   return { before: makeSnapshot(previousPrd), current: makeSnapshot(currentPrd), prdChanges, currentPrd, previousPrd,
     top, middle, leaf, implementation, provider, testedPath, unitPath, modulePath, details, uses };
+}
+
+function captureDirectSources(snapshot: Specs.Snapshot,
+  selection: GenerationReadSelection = { files: [], chunks: [] }): SelectedGenerationView {
+  const { index, graph } = expectOk(projectIndexedDeltaBase(snapshot), "project the direct graph and its exact index");
+  const empty = emptyMutation(snapshot.project, snapshot.version);
+  const layout = empty.storage.layout.view;
+  const documents = selection.files.map((file) => snapshot.documents.find((document) => document.file === file)!);
+  const origins = documents.map(({ file }) => ({ file, path: `${layout.documentsRoot}/${file}` }));
+  const sections = selection.chunks.map((id) => {
+    const row = index.chunks.find((chunk) => chunk.id === id)!;
+    const chunk = snapshot.chunks.find((entry) => entry.id === id)!;
+    return { source: chunk.source, content: chunk.content, range: row.range,
+      originVersion: snapshot.version, originPath: `${layout.documentsRoot}/${row.file}` };
+  });
+  const graphBytes = expectOk(encodeIndexedGraph(graph), "encode the direct graph");
+  const indexBytes = expectOk(encodeIndexedIndex(index), "encode the direct index");
+  const physical: IndexedViewInput["physical"] = [
+    ...empty.storage.entries.filter(({ path }) => path !== layout.graphPath && path !== layout.indexPath)
+      .map((entry) => ({ path: entry.path, before: entry.state === "loaded"
+        ? { state: "loaded" as const, sha256: entry.sha256 } : { state: "absent" as const } })),
+    { path: layout.graphPath, before: { state: "loaded", sha256: sha256(graphBytes) } },
+    { path: layout.indexPath, before: { state: "loaded", sha256: sha256(indexBytes) } },
+    ...documents.map(({ file, sha256 }) => ({ path: `${layout.documentsRoot}/${file}`, before: { state: "loaded" as const, sha256 } })),
+    ...[...new Set(sections.map(({ source }) => source.file))].map((file) => ({
+      path: `${layout.documentsRoot}/${file}`,
+      before: { state: "loaded" as const, sha256: snapshot.documents.find((document) => document.file === file)!.sha256 },
+    })),
+  ];
+  const view: IndexedViewInput = {
+    projection: "indexed/1", project: snapshot.project, version: snapshot.version, index, graph,
+    documents, origins, scope: { files: [...selection.files], ids: [] }, physical, history: empty.history,
+    policy: empty.policy, profileState: empty.profileState, business: { retiring: snapshot.retiring },
+  };
+  return { view: { ...view, ...expectOk(hashIndexedRevisions(view), "bind indexed generation revisions") }, sections };
 }
 
 describe("unit_source_resolver | direct TEST owner sources", () => {
@@ -3272,8 +3344,11 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
         source: fixture.leaf.chunks[0]!.source, roles: expect.arrayContaining(["test"]) })]);
       const selectedChunks = chunkSelections.flatMap((selected) => selected());
       expect(selectedChunks.filter((id) => id === DIRECT_LEAF)).toEqual([DIRECT_LEAF]);
-      expect(selectedChunks).toEqual(expect.arrayContaining([DIRECT_TOP_PARENT, DIRECT_MIDDLE_PARENT]));
-      expect(selectedChunks.filter((id) => id === FSD_ROOT || id === DIRECT_MIDDLE)).toEqual([]);
+      expect(selectedChunks).toContain(DIRECT_MODULE_TEST);
+      expect(selectedChunks.filter((id) => [FSD_ROOT, DIRECT_MIDDLE, DIRECT_TOP_PARENT].includes(id))).toEqual([]);
+      expect(parser.mock.calls.some(([input]) => input.file === fixture.top.document.file)).toBe(false);
+      expect(module.items).toContainEqual(expect.objectContaining({ projection: "public-interface",
+        source: expect.objectContaining({ chunk: DIRECT_MIDDLE_PARENT }), text: DIRECT_LEAF_DECLARATION }));
       parser.mockClear();
       chunkSelections.length = 0;
       const unit = expectOk(resolveSources({ ...generationInput, target: CONSUMER_TDD_FILE, owner: DIRECT_UNIT_TEST }),
@@ -3286,8 +3361,220 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
         .toEqual([]);
       expect(unit.items.some((item) => item.source.file === fixture.provider.document.file)).toBe(false);
       expect(unit.items.filter((item) => item.source.file === PRD_FILE)).toEqual([]);
+      expect(chunkSelections.flatMap((selected) => selected()))
+        .toEqual(expect.arrayContaining([DIRECT_WORK, DIRECT_MIDDLE_PARENT, DIRECT_TOP_PARENT]));
+      expect(unit.items).toContainEqual(expect.objectContaining({ projection: "public-interface",
+        source: expect.objectContaining({ chunk: DIRECT_PROVIDER }), text: DIRECT_PROVIDER_DECLARATION }));
     } finally {
       parser.mockRestore();
     }
+  });
+
+  it("selects real sections from the graph and PRD identities before loading generation bodies", () => {
+    const fixture = directContextFixture();
+    const { view } = captureDirectSources(fixture.current);
+    expect(view.documents).toEqual([]);
+    // The graph projection leaves the Markdown body empty while retaining the confirmed source identity.
+    const withoutBody = (chunk: Specs.Chunk): Specs.Chunk => ({ ...chunk, content: "" });
+    const prdIdentities = fixture.prdChanges.map(({ before, after, ...change }) => ({
+      ...change, before: before === null ? null : withoutBody(before), after: withoutBody(after),
+    }));
+    const request = { profile: "generation" as const, target: CONSUMER_TDD_FILE, owner: CONSUMER_TDD, prdChanges: fixture.prdChanges };
+    const selectionInput = { mode: "generation-selection" as const, view, target: request.target,
+      owner: request.owner, prdChanges: prdIdentities };
+    const parser = vi.spyOn(chunkReaders, "parseSpecDocument");
+    let selection: GenerationReadSelection;
+    try {
+      selection = expectOk(resolveSources(selectionInput), "select from metadata and confirmed PRD identities");
+      expect(selection.files).toEqual([CONSUMER_TDD_FILE]);
+      expect(selection.chunks).toEqual([
+        DIRECT_WORK, DIRECT_PROVIDER, DIRECT_MIDDLE_PARENT, DIRECT_PEER, DIRECT_TOP_PARENT, DIRECT_ADDED, DIRECT_REQUIREMENT,
+      ].sort());
+      expect(expectOk(resolveSources({ ...selectionInput, owner: DIRECT_UNIT_TEST }), "select unit TEST sources")).toEqual(selection);
+      const wrongOwner = expectFailure(resolveSources({ ...selectionInput, owner: DIRECT_MODULE_TEST }),
+        "reject another file's real owner during selection");
+      expect(wrongOwner.code).toBe("SOURCE_INVALID");
+      expect(wrongOwner.details?.issues[0]).toMatchObject({ file: CONSUMER_TDD_FILE, chunk: DIRECT_MODULE_TEST });
+      expect(parser).not.toHaveBeenCalled();
+    } finally {
+      parser.mockRestore();
+    }
+
+    const selected = captureDirectSources(fixture.current, selection);
+    const resolver = expectOk(createSourceResolver({ selected }), "bind the selected source bytes");
+    const bundle = expectOk(resolver.resolve(request), "resolve ordinary TDD from selected sources");
+    expectFullSelectedTdd(bundle, fixture.current, CONSUMER_TDD_FILE);
+    expectPrdChunkSources(bundle, fixture.before, "before", [DIRECT_REQUIREMENT]);
+    expectPrdChunkSources(bundle, fixture.current, "current", [DIRECT_REQUIREMENT, DIRECT_ADDED]);
+    expect(bundle.edges).toEqual(expect.arrayContaining([
+      { view: "current", edge: fixture.details }, { view: "current", edge: fixture.uses },
+    ]));
+    expect(bundle.items).toContainEqual(expect.objectContaining({ projection: "public-interface",
+      source: expect.objectContaining({ chunk: DIRECT_PROVIDER }), text: DIRECT_PROVIDER_DECLARATION }));
+    const unit = expectOk(resolver.resolve({ ...request, owner: DIRECT_UNIT_TEST }), "resolve unit TEST from selected sources");
+    expectFullSelectedTdd(unit, fixture.current, CONSUMER_TDD_FILE);
+    expect(unit.items.find((item) => item.source.file === CONSUMER_TDD_FILE)?.roles).toEqual(expect.arrayContaining(["target", "test"]));
+    expectPrdChunkSources(unit, fixture.current, "current", [DIRECT_REQUIREMENT, DIRECT_ADDED]);
+
+    const missing = { ...selected, sections: selected.sections.filter(({ source }) => source.chunk !== DIRECT_ADDED) };
+    const incomplete = expectOk(createSourceResolver({ selected: missing }), "capture an incomplete delivery");
+    const absent = expectFailure(incomplete.resolve(request), "reject a selected PRD chunk without real Markdown");
+    expect(absent.code).toBe("SOURCE_MISSING");
+    expect(absent.details?.issues[0]).toMatchObject({ file: PRD_FILE, field: "current.documents" });
+
+    const withoutTdd = captureDirectSources(fixture.current, { ...selection, files: [] });
+    const noDocument = expectOk(createSourceResolver({ selected: withoutTdd }), "capture the graph without its selected TDD");
+    for (const owner of [CONSUMER_TDD, DIRECT_UNIT_TEST]) {
+      const absentTdd = expectFailure(noDocument.resolve({ ...request, owner }), "reject a TDD owner without its complete document");
+      expect(absentTdd.code).toBe("SOURCE_MISSING");
+      expect(absentTdd.details?.issues[0]).toMatchObject({ file: CONSUMER_TDD_FILE, field: "current.documents" });
+    }
+
+    const verification = { bundle, selected, target: request.target, owner: request.owner,
+      prdChanges: request.prdChanges, artifactAction: "write" as const };
+    expectOk(discussionSources.verifySelectedGenerationSources(verification), "verify the same selected revision and owner");
+    const revisedFixture = directContextFixture("Updated private child TEST.\n");
+    const revised = captureDirectSources(revisedFixture.current, selection);
+    expect(revised.view.revision).not.toBe(selected.view.revision);
+    expect(revised.sections).toEqual(selected.sections);
+    const stale = expectFailure(discussionSources.verifySelectedGenerationSources({ ...verification, selected: revised }),
+      "reject a valid newer revision with the same selected bytes");
+    expect(stale.code).toBe("STALE_INPUT");
+    expect(stale.details?.issues[0]).toMatchObject({ field: "input.bundle" });
+    expect(stale.error).toContain("revision");
+    const mismatched = expectFailure(discussionSources.verifySelectedGenerationSources({ ...verification, owner: DIRECT_UNIT_TEST }),
+      "reject a different valid owner in the same file");
+    expect(mismatched.code).toBe("SOURCE_INVALID");
+    expect(mismatched.details?.issues[0]).toMatchObject({ field: "input.bundle" });
+    expect(mismatched.error).toContain("owner");
+  });
+
+  it("selects only changed original PRD ranges from a compact migration", () => {
+    const fixture = directContextFixture();
+    const prior = fixture.previousPrd;
+    const originalPrd = fixtureDocument(PRD_FILE, BASELINE,
+      Buffer.from(prior.document.content, "utf8").subarray(0, prior.document.headerEndByte).toString("utf8"),
+      prior.chunks.map(({ id, layer, containingChunk, role, content }) => ({ id, layer, containingChunk, role, raw: content })));
+    const migration = withMigrationGraph({ active: fixture.current, sourceDocuments: [originalPrd], sourceEdges: [],
+      label: "compact-prd" }).migration!;
+    migration.sourceGraphSchema = "ait-specgraph/1";
+    migration.targetGraphSchema = "ait-specgraph/2";
+    migration.dispositions.chunks = originalPrd.chunks.map(({ id, source }) => ({
+      source_id: id, before_hash: source.sha256, action: id === DIRECT_REQUIREMENT ? "replace" : "retain", target_ids: [id],
+      reason: id === DIRECT_REQUIREMENT ? "The processing requirement changes" : "The original PRD chunk remains unchanged",
+    }));
+    const migrationBytes = expectOk(encodeMigrationStorage(migration, [originalPrd.document]), "encode the compact migration source");
+    const references = expectOk(readMigrationSourceReferences(JSON.parse(Buffer.from(migrationBytes).toString("utf8"))),
+      "read the original PRD reference without its text");
+    expect(references).toEqual([{ file: PRD_FILE, version: BASELINE, sha256: originalPrd.document.sha256 }]);
+    const originalIdentities = originalPrd.chunks.map(({ content: _content, ...identity }) => identity);
+    const migrationPath = layoutFor(fixture.current.version, true).migrationPath!;
+    const capture = (selection: GenerationReadSelection = { files: [], chunks: [] }, state = migration): SelectedGenerationView => {
+      const { view, sections } = captureDirectSources(fixture.current, selection);
+      const bytes = state === migration ? migrationBytes : expectOk(encodeMigrationStorage(state, [originalPrd.document]),
+        "encode the alternate compact migration source");
+      const indexed: IndexedViewInput = { ...view,
+        business: { ...view.business, migration: { ...state, sourceDocuments: [], sourceChunks: [] } },
+        physical: [...view.physical, { path: migrationPath, before: { state: "loaded", sha256: sha256(bytes) } }],
+        migrationSourceReferences: references, migrationPrdSources: originalIdentities,
+      };
+      return { sections, view: { ...indexed, ...expectOk(hashIndexedRevisions(indexed), "bind the compact PRD source identities") } };
+    };
+    const changes = fixture.currentPrd.chunks.map((after) => ({ chunk: after.id, before: null, after,
+      confirmationId: "migration-prd-confirmed", batchId: "migration-prd-birth" }));
+    const carries = changes.filter(({ chunk }) => chunk === PRD_ROOT || chunk === DIRECT_UNCHANGED);
+    const request = { profile: "generation" as const, target: CONSUMER_TDD_FILE, owner: CONSUMER_TDD };
+    const select = (prdChanges: typeof changes, view = capture().view) => resolveSources({ mode: "generation-selection", view,
+      target: request.target, owner: request.owner, prdChanges: prdChanges.map((change) => ({
+        ...change, after: { ...change.after, content: "" },
+      })) });
+    const resolve = (selected: SelectedGenerationView, prdChanges: typeof changes) =>
+      expectOk(createSourceResolver({ selected }), "bind selected migration sources").resolve({ ...request, prdChanges });
+
+    const carrySelection = expectOk(select(carries), "select unchanged migration identities without historical PRD text");
+    expect(carrySelection).toEqual(expectOk(select([]), "select with no PRD changes"));
+    const carried = expectOk(resolve(capture(carrySelection), carries), "resolve unchanged carries without historical PRD text");
+    expect(carried.items.filter(({ source }) => source.file === PRD_FILE)).toEqual([]);
+
+    const stale = { ...migration, dispositions: { ...migration.dispositions,
+      chunks: migration.dispositions.chunks.map((disposition) => disposition.source_id === DIRECT_UNCHANGED
+        ? { ...disposition, before_hash: ZERO_SHA256 } : disposition) } };
+    const staleView = capture(undefined, stale).view;
+    expect(expectFailure(select(carries, staleView), "reject a carry whose approved digest differs from the original index"))
+      .toMatchObject({ code: "STALE_INPUT", details: {
+        issues: [expect.objectContaining({ file: PRD_FILE, chunk: DIRECT_UNCHANGED,
+          field: "input.current.migration.dispositions.chunks.before_hash" })],
+      } });
+
+    const changeSelection = expectOk(select(changes), "select the changed original PRD ranges");
+    expect(changeSelection).toEqual({ files: carrySelection.files,
+      chunks: [...carrySelection.chunks, DIRECT_REQUIREMENT, DIRECT_ADDED].sort(), migrationPrdChunks: [DIRECT_REQUIREMENT] });
+    const selected = capture(changeSelection);
+    const missing = expectFailure(resolve(selected, changes), "reject requested historical PRD text that was not captured");
+    expect(missing).toMatchObject({ code: "SOURCE_MISSING", details: { issues: [expect.objectContaining({
+      file: PRD_FILE, chunk: DIRECT_REQUIREMENT, field: "input.current.migrationPrdSections",
+    })] } });
+
+    const original = originalPrd.chunks.find(({ id }) => id === DIRECT_REQUIREMENT)!;
+    const originVersion = { kind: "version", id: "v0.49" } as const;
+    const section = { source: original.source, content: original.content, originVersion,
+      originPath: `${layoutFor(originVersion).documentsRoot}/${PRD_FILE}`,
+      range: originalPrd.document.chunks.find(({ id }) => id === DIRECT_REQUIREMENT)!,
+    };
+    const captured = { ...selected, migrationPrdSections: [section] };
+    const bundle = expectOk(resolve(captured, changes), "deliver the actual changed original PRD range");
+    expectPrdChunkSources(bundle, { ...fixture.before, chunks: originalPrd.chunks }, "before", [DIRECT_REQUIREMENT]);
+    expectPrdChunkSources(bundle, fixture.current, "current", [DIRECT_REQUIREMENT, DIRECT_ADDED]);
+    expectOk(discussionSources.verifySelectedGenerationSources({
+      bundle, selected: captured, target: request.target, owner: request.owner, prdChanges: changes, artifactAction: "write",
+    }), "verify the same exact original range");
+    const corrupted = { ...selected, migrationPrdSections: [{ ...section, content: section.content.replace("Original", "Modified") }] };
+    const invalid = expectFailure(createSourceResolver({ selected: corrupted }), "reject the original range with changed bytes");
+    expect(invalid).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+      file: PRD_FILE, chunk: DIRECT_REQUIREMENT, field: "current.migrationPrdSections",
+    })] } });
+  });
+
+  it("resolves parent acceptance from its own root, TEST and public contract without child TEST material", () => {
+    const fixture = directContextFixture();
+    const newPrivateTest = "Changed private child TEST scenario details.\n";
+    const changed = directContextFixture(newPrivateTest);
+    const request = { profile: "generation" as const, target: fixture.middle.document.file, owner: DIRECT_PARENT_TEST, prdChanges: [] };
+    const select = (snapshot: Specs.Snapshot) => expectOk(resolveSources({ mode: "generation-selection",
+      view: captureDirectSources(snapshot).view, target: request.target, owner: request.owner, prdChanges: request.prdChanges }),
+    "select only the parent module's generation sources");
+    const selection = select(fixture.current);
+    expect(selection).toEqual({ files: [], chunks: [DIRECT_MIDDLE, DIRECT_PARENT_TEST, DIRECT_TOP_PARENT, DIRECT_PUBLIC_TYPES].sort() });
+    expect(select(changed.current)).toEqual(selection);
+
+    const resolve = (snapshot: Specs.Snapshot) => {
+      const resolver = expectOk(createSourceResolver({ selected: captureDirectSources(snapshot, selection) }),
+        "bind only the parent module's selected source bytes");
+      return expectOk(resolver.resolve(request), "resolve parent acceptance sources");
+    };
+    const original = resolve(fixture.current);
+    const updated = resolve(changed.current);
+    const byChunk = new Map(original.items.map((item) => [item.source.chunk, item]));
+    expect([...byChunk.keys()].sort()).toEqual(selection.chunks);
+    expect(original.items).toHaveLength(selection.chunks.length);
+    for (const id of [DIRECT_MIDDLE, DIRECT_PARENT_TEST]) {
+      const chunk = fixture.middle.chunks.find((entry) => entry.id === id)!;
+      expect(byChunk.get(id)).toMatchObject({ view: "current", projection: "content", source: chunk.source, text: chunk.content });
+    }
+    expect(byChunk.get(DIRECT_PARENT_TEST)?.roles).toEqual(expect.arrayContaining(["target", "test"]));
+    expect(byChunk.get(DIRECT_TOP_PARENT)).toMatchObject({ projection: "public-interface", text: DIRECT_PUBLIC_DECLARATION });
+    expect(byChunk.get(DIRECT_PUBLIC_TYPES)).toMatchObject({ projection: "public-interface", text: DIRECT_TYPE_DECLARATION,
+      roles: expect.arrayContaining(["type"]) });
+    expect(original.edges.some(({ edge }) => [DIRECT_LEAF, DIRECT_MODULE_TEST, DIRECT_PEER].includes(edge.src) ||
+      [DIRECT_LEAF, DIRECT_MODULE_TEST, DIRECT_PEER].includes(edge.dst))).toBe(false);
+    const childBefore = fixture.leaf.chunks.find(({ id }) => id === DIRECT_MODULE_TEST)!;
+    const childAfter = changed.leaf.chunks.find(({ id }) => id === DIRECT_MODULE_TEST)!;
+    expect(childBefore.source.sha256).not.toBe(childAfter.source.sha256);
+    expect(updated.items).toEqual(original.items);
+    expect(updated.edges).toEqual(original.edges);
+    const texts = updated.items.map(({ text }) => text).join("\n");
+    expect(texts).not.toContain(PRIVATE_CHILD_TEST_BODY);
+    expect(texts).not.toContain(newPrivateTest);
+    expect(texts).not.toContain(PRIVATE_LEAF_IMPLEMENTATION);
   });
 });

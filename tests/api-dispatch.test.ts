@@ -64,6 +64,38 @@ function seedHistoricalGraph(root: string): void {
   fs.writeFileSync(path.join(root, "project-docs", ".meta", "specgraph.yaml"), graph.data);
 }
 
+async function expectNoSpecBodyReads(root: string, check: () => Promise<void>): Promise<void> {
+  const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+  const reads: string[] = [];
+  const observe = (request: unknown): void => {
+    if (typeof request !== "string") return;
+    const relative = path.relative(root, request).split(path.sep).join("/");
+    if (/^project-docs\/(docs|versions)\/.+\.md$/i.test(relative)) reads.push(relative);
+  };
+  const readFileSync = mutableFs.readFileSync;
+  const readFile = mutableFs.promises.readFile;
+  const open = mutableFs.promises.open;
+  const syncRead = vi.spyOn(mutableFs, "readFileSync").mockImplementation((...args) => {
+    observe(args[0]); return readFileSync(...args);
+  });
+  const asyncRead = vi.spyOn(mutableFs.promises, "readFile").mockImplementation((...args) => {
+    observe(args[0]); return readFile(...args);
+  });
+  const opened = vi.spyOn(mutableFs.promises, "open").mockImplementation((...args) => {
+    observe(args[0]); return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await check();
+    expect(reads).toEqual([]);
+  } finally {
+    opened.mockRestore();
+    asyncRead.mockRestore();
+    syncRead.mockRestore();
+    syncBuiltinESMExports();
+  }
+}
+
 async function dispatchFrom(root: string, args: string[]): ReturnType<typeof dispatch> {
   const previous = process.cwd();
   process.chdir(root);
@@ -227,7 +259,7 @@ if(mode==='setup'){take(await api.project.init({name:'dispatch_state'}));take(aw
 if(mode==='fresh'){
  const before=facts(),inspection=take(await api.version.inspect({version})),source=inspection.evolution.revision;
  const markdown=take(await api.state.save({version}));assert.equal(markdown.format,'markdown');assert.equal(markdown.saved_to,output);assert.equal(fs.readFileSync(output,'utf8'),markdown.content);assert.match(markdown.content,/^# AIT State/);
- const json=take(await api.state.save({version,format:'json'}));assert.equal(json.version,version);assert.equal(json.saved_to,output);assert.equal(json.format,undefined);const saved=JSON.parse(fs.readFileSync(output,'utf8'));assert.equal(saved.version.version,version);assert.equal(saved.version.revision,source);assert.equal(saved.version.phase,'empty');
+ const json=take(await api.state.save({version,format:'json'}));assert.equal(json.version,version);assert.equal(json.phase,'empty');assert.equal(json.saved_to,output);assert.equal(json.format,undefined);assert.equal(fs.readFileSync(output,'utf8'),markdown.content);
  const after=facts();delete after[path.relative(root,output).split(path.sep).join('/')];assert.deepEqual(after,before);
  const beforeReads=facts();const state=take(await api.state.get()),rendered=take(await api.state.render()),session=take(await api.session.get()),current=take(await api.version.inspect({version})),status=take(await api.version.status({version}));assert.equal(state.version,version);assert.equal(rendered.content,markdown.content);assert.equal(session.active_version,version);assert.equal(status.version,version);assert.equal(current.evolution.revision,source);assert.deepEqual(facts(),beforeReads);
  result={saved:true,version,sourceRevision:source,onlyDisplayChanged:true,continuousQueries:5,inspectionPresent:true};
@@ -766,6 +798,20 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const analysis = { protocol, kind: "analyze" as const };
       const emptyDecision = { protocol, kind: "apply" as const, decisions: [], graph: emptyGraph() };
       const noWrite = { ok: false, details: { effect: "none" } };
+      const expectPrepareRejection = async (selectedVersion: string, code: string) => {
+        const before = bytes(root);
+        for (const ownerChunkId of [tdd, unitTest, moduleTest]) {
+          const input = { version: selectedVersion, ownerChunkId };
+          const apiResult = await client.delivery.prepare(input);
+          expect(apiResult).toMatchObject({ ...noWrite, code });
+          expect(await cli(["codegen", "prepare", ownerChunkId, "--version", selectedVersion])).toEqual(apiResult);
+          // The public transports use workers. Probe their shared operation in this process to observe real I/O.
+          await expectNoSpecBodyReads(root, async () => {
+            await expect(executeOperation(root, "delivery.prepare", input)).rejects.toMatchObject({ code, details: { effect: "none" } });
+          });
+        }
+        expect(bytes(root)).toEqual(before);
+      };
       const hash = (input: Buffer | string) => createHash("sha256").update(input).digest("hex");
       const chunk = (id: string, title: string, text: string, design = false) =>
         "<!-- @id:" + id + " -->\n## " + title + "\n" + text + "\n" + (design ? "### 对外接口\n" : "");
@@ -828,9 +874,7 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       });
       expect(bytes(root)).toEqual(beforeConflict);
       publicWritten(publicData(await client.tdd.create(fileApply), "write the implementation and its direct unit TEST"));
-      const beforeEarlyPrepare = bytes(root);
-      expect(await client.delivery.prepare({ version, ownerChunkId: unitTest })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
-      expect(bytes(root)).toEqual(beforeEarlyPrepare);
+      await expectPrepareRejection(version, "TDD_NOT_CONFIRMED");
       publicData(await client.tdd.confirm(), "confirm the direct file design");
 
       const readOnly = bytes(root);
@@ -955,12 +999,24 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       expect(fs.existsSync(path.join(root, ordinaryPath))).toBe(false);
       for (const owner of owners.slice(1)) expect(fs.readFileSync(path.join(root, owner.target), "utf8")).toBe(owner.output);
       await generate(owners[0]);
-      publicData(await client.version.confirm({ version }), "confirm the restored artifacts and the actual acceptance runs");
+      const confirmed = publicData(await client.version.confirm({ version }), "confirm the restored artifacts and the actual acceptance runs");
+      expect(confirmed).toMatchObject({ version, passed: true, acceptance: { ran: true, passed: true, layered: { complete: true } } });
+      const evidence = confirmed.acceptance.layered!.evidence;
+      expect(evidence).toHaveLength(runs.length);
+      for (const { id, testChunkId } of runs) {
+        expect(evidence.filter(({ run_id }) => run_id === id)).toEqual([
+          expect.objectContaining({ test_chunk: testChunkId, status: "passed", exit_code: 0 }),
+        ]);
+      }
+      const standaloneEvidence = new Set(acceptance.layered!.evidence.map(({ evidence_id }) => evidence_id));
+      expect(evidence.every(({ evidence_id }) => !standaloneEvidence.has(evidence_id))).toBe(true);
       publicData(await client.version.merge({ version }), "merge the direct graph before the second round");
+      await expectPrepareRejection(version, "NO_ACTIVE_VERSION");
 
       const nextVersion = "v1.1";
       const mergedGraph = publicData(await client.graph.export(), "read the merged direct baseline");
       expect(publicData(await client.version.create({ version: nextVersion }), "open the inherited direct graph")).toMatchObject({ based_on: version, graph_schema: "ait-specgraph/2" });
+      await expectPrepareRejection(version, "PHASE_NOT_OPEN");
       expect(exportedRelations(publicData(await client.graph.export({ version: nextVersion }), "read every inherited edge")))
         .toEqual(exportedRelations(mergedGraph));
       const prdContext = publicDiscussion(publicData(await client.prd.create({ id: prd, evolution: { ...analysis, userRequest: failureRequest } }), "analyze without changing PRD"));
@@ -1267,7 +1323,8 @@ async function verifyRealNormalLifecycle(
       return evidence;
     };
     const standaloneEvidence = assertPassedRuns(accepted);
-    const previous = publicData(await client.version.confirm({ version }), "public first final confirmation");
+    const previous = publicData(await dispatchFrom(fixture.root, ["version", "confirm", version]),
+      "public CLI first final confirmation") as unknown as T.VersionConfirmResult;
     const previousEvidence = assertPassedRuns(previous.acceptance);
     const standaloneIds = new Set(standaloneEvidence.map((item) => item.evidence_id));
     for (const item of previousEvidence) expect(standaloneIds.has(item.evidence_id)).toBe(false);

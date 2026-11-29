@@ -612,12 +612,36 @@ interface InsertedChunk {
   order: number;
 }
 
+/** Find same-path headers whose immutable source contributes to a selected target. */
+function migrationDocumentHeaders(
+  migration: Specs.Snapshot["migration"],
+  dispositions: Specs.ChangeSet["migration"],
+  targetFiles: ReadonlyMap<Protocol.ChunkId, Protocol.SpecFile>,
+): Map<Protocol.SpecFile, Buffer> {
+  const headers = new Map<Protocol.SpecFile, Buffer>();
+  if (migration === undefined || dispositions === undefined || targetFiles.size === 0) return headers;
+  const bySource = new Map(dispositions.chunks.filter(({ action }) => action !== "retire")
+    .map((disposition) => [disposition.source_id, disposition]));
+  if (bySource.size === 0) return headers;
+  for (const document of migration.sourceDocuments) {
+    if (document.headerEndByte === 0) continue;
+    const sameFile = document.chunks.some((range) => {
+      const disposition = bySource.get(range.id);
+      return disposition?.before_hash === range.sha256 &&
+        disposition.target_ids.some((id) => targetFiles.get(id) === document.file);
+    });
+    if (sameFile) headers.set(document.file, Buffer.from(document.content, "utf8").subarray(0, document.headerEndByte));
+  }
+  return headers;
+}
+
 function composeDocuments(
   before: Specs.MutationSnapshot,
   changes: Specs.ChangeSet,
   decisions: readonly DecisionMatch[],
   archivedFiles: ReadonlySet<Protocol.SpecFile> = new Set(),
   restoreHeaders: ReadonlyMap<Protocol.SpecFile, Specs.DocumentSnapshot | undefined> = new Map(),
+  preserveMigrationHeaders = true,
 ): Protocol.Result<ComposedDocuments> {
   const nodeSetResult = uniqueMap(changes.graph.nodes.set, (fact) => fact.id, "changes.graph.nodes.set");
   if (!nodeSetResult.ok) return nodeSetResult;
@@ -775,8 +799,12 @@ function composeDocuments(
       : new Uint8Array(Buffer.from(document.content, "utf8").subarray(0, document.headerEndByte)));
     if (!baseByFile.has(file)) baseByFile.set(file, []);
   }
+  const migrationHeaders = preserveMigrationHeaders
+    ? migrationDocumentHeaders(before.semantic.migration, changes.migration,
+      new Map(inserted.filter(({ file }) => !headers.has(file)).map(({ id, file }) => [id, file])))
+    : undefined;
   for (const item of inserted) {
-    if (!headers.has(item.file)) headers.set(item.file, new Uint8Array());
+    if (!headers.has(item.file)) headers.set(item.file, migrationHeaders?.get(item.file) ?? new Uint8Array());
     if (!baseByFile.has(item.file)) baseByFile.set(item.file, []);
   }
 
@@ -3222,6 +3250,7 @@ function applySemanticChanges(
   purpose: "current" | "history" | "restore",
   retirementReason?: string,
   restoreHeaders: ReadonlyMap<Protocol.SpecFile, Specs.DocumentSnapshot | undefined> = new Map(),
+  preserveMigrationHeaders = purpose !== "restore",
 ): Protocol.Result<SemanticChangeResult> {
   const restoring = purpose === "restore";
   const currentProposal = purpose === "current";
@@ -3230,7 +3259,7 @@ function applySemanticChanges(
   const decisions = classifyDecisions(before, changes, validation, purpose, origin.data);
   if (!decisions.ok) return decisions;
   const composed = composeDocuments(continuationCompositionBefore(before, origin.data), changes, decisions.data,
-    origin.data === undefined ? new Set() : new Set([origin.data.origin.file]), restoreHeaders);
+    origin.data === undefined ? new Set() : new Set([origin.data.origin.file]), restoreHeaders, preserveMigrationHeaders);
   if (!composed.ok) return composed;
   const chunks = materializeChunks(composed.data);
   if (!chunks.ok) return chunks;
@@ -3789,13 +3818,14 @@ function assembleIndexedDocument(input: {
   file: Protocol.SpecFile;
   version: Protocol.VersionRef;
   original: Specs.DocumentSnapshot | undefined;
+  migrationHeader: Buffer | undefined;
   decisions: readonly ContentDecision[];
 }): Protocol.Result<Specs.ParsedSpecDocument> {
-  const { file, version, original, decisions } = input;
+  const { file, version, original, migrationHeader, decisions } = input;
   const oldBytes = Buffer.from(original?.content ?? "", "utf8");
   const oldRanges = new Map(original?.chunks.map((range) => [range.id, range]));
   const pending = new Map(decisions.map((decision) => [decision.id, decision]));
-  const segments = [oldBytes.subarray(0, original?.headerEndByte ?? 0)];
+  const segments = [original === undefined ? migrationHeader ?? oldBytes : oldBytes.subarray(0, original.headerEndByte)];
   const expectedIds: Protocol.ChunkId[] = [];
   const placementChildren = new Map<Protocol.ChunkId | null, Protocol.ChunkId[]>();
   for (const decision of decisions) {
@@ -4063,8 +4093,17 @@ function buildIndexedCandidate(input: {
   if (!continuity.ok) return continuity;
   const replacements: Specs.ParsedSpecDocument[] = [];
   const placements = new Map<Protocol.ChunkId, Specs.Placement>();
+  const migrationTargets = new Map<Protocol.ChunkId, Protocol.SpecFile>();
+  if (changes.migration !== undefined) {
+    for (const [file, decisions] of edits.data.edits) {
+      if (facts.digests.has(file)) continue;
+      for (const decision of decisions) migrationTargets.set(decision.id, file);
+    }
+  }
+  const migrationHeaders = migrationDocumentHeaders(before.business.migration, changes.migration, migrationTargets);
   for (const [file, decisions] of edits.data.edits) {
-    const parsed = assembleIndexedDocument({ file, version: before.version, original: facts.documents.get(file), decisions });
+    const parsed = assembleIndexedDocument({ file, version: before.version, original: facts.documents.get(file),
+      migrationHeader: migrationHeaders.get(file), decisions });
     if (!parsed.ok) return parsed;
     replacements.push(parsed.data);
     const selected = new Set(decisions.map((decision) => decision.id));
@@ -4373,7 +4412,12 @@ export function projectHistoricalSpecChange(input: {
     });
   }
   const validation = { ...batch.validation, policy: before.data.policy };
-  const candidate = applySemanticChanges(before.data, changes.data, validation, "history");
+  let candidate = applySemanticChanges(before.data, changes.data, validation, "history");
+  if (changes.data.migration !== undefined && (!candidate.ok || candidate.data.snapshot.revision !== batch.candidateSemanticRevision)) {
+    // Earlier migration batches assembled a new file without the source header.
+    const legacy = applySemanticChanges(before.data, changes.data, validation, "history", undefined, undefined, false);
+    if (legacy.ok && legacy.data.snapshot.revision === batch.candidateSemanticRevision) candidate = legacy;
+  }
   if (!candidate.ok) return candidate;
   const projection = completeProposal({ before: before.data, changes: changes.data, validation, candidate: candidate.data });
   return projection.ok ? success({ after: projection.data.after, report: projection.data.report }) : projection;

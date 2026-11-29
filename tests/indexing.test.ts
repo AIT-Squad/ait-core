@@ -11,7 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { parse as parseYaml } from "yaml";
 
 import { resolveProjectRoot } from "../src/foundation/root.js";
@@ -1234,6 +1234,8 @@ function e1DirectSnapshot(project: Protocol.ProjectContext, version: Protocol.Ve
       const lines = [`<!-- @id:${id} -->`, `## ${id}`, ""];
       if (role === "test") {
         lines.push("### 验收标准", "", ...acceptance.map((criterion, index) => `${index + 1}. ${criterion}`), "");
+      } else if (role === "root" && layer === "fsd") {
+        lines.push(`规格正文 ${id} 保留原始边界。`, "");
       } else {
         lines.push(id === DIRECT_REPORT ? "Call execute, format its value, and pass through EMPTY_INPUT."
           : "Describe the widget behavior.", "");
@@ -1246,7 +1248,10 @@ function e1DirectSnapshot(project: Protocol.ProjectContext, version: Protocol.Ve
       }
       return lines.join("\n");
     }).join("\n");
-    return e1Document(`${layer}/${root}.md`, version, content, facts);
+    const originalContent = layer === "fsd"
+      ? `# ${root} 原文件头\n\n${content}\n<!-- 原文件尾 -->\n`.replaceAll("\n", "\r\n")
+      : content;
+    return e1Document(`${layer}/${root}.md`, version, originalContent, facts);
   });
   const { revision: _originalRevision, ...body } = original;
   const semantic: Omit<Specs.Snapshot, "revision"> = {
@@ -1823,6 +1828,88 @@ async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: ()
   }
 }
 
+type E1SpecAccess = {
+  file: string;
+  kind: "open" | "whole";
+} | {
+  file: string;
+  kind: "range";
+  startByte: number;
+  endByte: number;
+};
+
+async function e1ObserveSpecBytes(
+  project: Protocol.ProjectContext,
+  run: (takeAccesses: () => E1SpecAccess[]) => Promise<void>,
+): Promise<void> {
+  const accesses: E1SpecAccess[] = [];
+  const handleSpies: Array<{ mockRestore(): void }> = [];
+  const remember = (request: unknown, kind: "open" | "whole") => {
+    if (typeof request !== "string" || !request.endsWith(".md")) return undefined;
+    const file = toPosixRel(project.cwd, request);
+    accesses.push({ file, kind });
+    return file;
+  };
+  const asyncReadFile = e1MutableFs.promises.readFile;
+  const syncReadFile = e1MutableFs.readFileSync;
+  const openFile = e1MutableFs.promises.open;
+  const asyncRead = vi.spyOn(e1MutableFs.promises, "readFile").mockImplementation((...args) => {
+    remember(args[0], "whole");
+    return asyncReadFile(...args);
+  });
+  const syncRead = vi.spyOn(e1MutableFs, "readFileSync").mockImplementation((...args) => {
+    remember(args[0], "whole");
+    return syncReadFile(...args);
+  });
+  const open = vi.spyOn(e1MutableFs.promises, "open").mockImplementation(async (...args) => {
+    const file = remember(args[0], "open");
+    const handle = await openFile(...args);
+    if (file === undefined) return handle;
+
+    const read = handle.read.bind(handle);
+    const readFile = handle.readFile.bind(handle);
+    let position = 0;
+    handleSpies.push(vi.spyOn(handle, "read").mockImplementation(async (...readArgs) => {
+      const [bufferOrOptions, offsetOrOptions, , explicitPosition] = readArgs as readonly unknown[];
+      const options = ArrayBuffer.isView(bufferOrOptions) ? offsetOrOptions : bufferOrOptions;
+      const fromOptions = typeof options === "object" && options !== null && "position" in options
+        ? options.position : undefined;
+      const requestedPosition = explicitPosition ?? fromOptions;
+      const startByte = requestedPosition == null ? position : Number(requestedPosition);
+      const result = await Reflect.apply(read, handle, readArgs) as Awaited<ReturnType<typeof read>>;
+      const endByte = startByte + result.bytesRead;
+      accesses.push({ file, kind: "range", startByte, endByte });
+      if (requestedPosition == null) position = endByte;
+      return result;
+    }));
+    handleSpies.push(vi.spyOn(handle, "readFile").mockImplementation((...readArgs) => {
+      accesses.push({ file, kind: "whole" });
+      return readFile(...readArgs);
+    }));
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    await run(() => accesses.splice(0));
+  } finally {
+    for (const spy of handleSpies) spy.mockRestore();
+    open.mockRestore();
+    syncRead.mockRestore();
+    asyncRead.mockRestore();
+    syncBuiltinESMExports();
+  }
+}
+
+function e1ExpectWholeSpecRead(accesses: E1SpecAccess[], file: string, bytes: Buffer): void {
+  expect(accesses.every((access) => access.file === file)).toBe(true);
+  expect(accesses.filter((access) => access.kind === "open").length).toBeLessThanOrEqual(1);
+  const bodyReads = accesses.filter((access) => access.kind !== "open");
+  expect(bodyReads).toHaveLength(1);
+  expect(bodyReads[0]).toEqual(bodyReads[0]?.kind === "whole"
+    ? { file, kind: "whole" }
+    : { file, kind: "range", startByte: 0, endByte: bytes.length });
+}
+
 describe("unit_keyword_search | same reloaded store snapshot", () => {
   it("reads exact hit locations from a reloaded version and keeps the shared store read-only", async () => {
     const { project, semanticAfter } = await e1CreateIntegratedFixture();
@@ -1969,6 +2056,124 @@ describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、
       expect(view.documents.map(({ file }) => file)).toEqual([engineFile]);
       expect(view.documents[0]?.chunks.map(({ id }) => id)).toEqual([engine, `${engine}:execute`, `${engine}:report`, moduleTest]);
       expect(view.documents[0]?.content).toBe(fs.readFileSync(e1ProjectFile(project, `project-docs/docs/${engineFile}`), "utf8"));
+      const topFile = `fsd/${top}.md`;
+      const topTest = `${top}:TEST`;
+      const topBoundary = `${top}:engine`;
+      const baselineTopPath = `${e1Layout(baseline).documentsRoot}/${topFile}`;
+      const parentTopPath = `${e1Layout(parent).documentsRoot}/${topFile}`;
+      const historicalTestPath = `${e1Layout(historical).documentsRoot}/${oldTddFile}`;
+      const workingPrdPath = `${layout.documentsRoot}/${prdFile}`;
+      const workingPrd = e1ProjectFile(project, workingPrdPath);
+      const topBytes = fs.readFileSync(e1ProjectFile(project, parentTopPath));
+      const historicalTestBytes = fs.readFileSync(e1ProjectFile(project, historicalTestPath));
+      const workingBytes = fs.readFileSync(workingPrd);
+      expect(fs.existsSync(e1ProjectFile(project, `${layout.documentsRoot}/${topFile}`))).toBe(false);
+      expect(fs.existsSync(e1ProjectFile(project, `${e1Layout(baseline).documentsRoot}/${oldTddFile}`))).toBe(false);
+      const rootStartByte = topBytes.indexOf(`<!-- @id:${top} -->`);
+      const startByte = topBytes.indexOf(`<!-- @id:${topBoundary} -->`);
+      const endByte = topBytes.indexOf(`<!-- @id:${topTest} -->`);
+      expect(rootStartByte).toBeGreaterThan(0);
+      expect(startByte).toBeGreaterThan(rootStartByte);
+      expect(endByte).toBeGreaterThan(startByte);
+      const boundaryContent = topBytes.subarray(startByte, endByte).toString("utf8");
+      expect(boundaryContent).toContain(`${DIRECT_INTERFACES[topBoundary]}\r\n`);
+
+      await e1ObserveSpecBytes(project, async (takeAccesses) => {
+        const current = e1Data(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+          "read the version index and graph before selecting evidence");
+        expect(current.documents).toEqual([]);
+        expect(takeAccesses()).toEqual([]);
+        expect(current.graph.testCoverage.find(({ test }) => test === topTest)).toMatchObject({
+          childTests: [moduleTest], requiredRuns: [{ id: "module_widget", scenario: null }],
+        });
+        expect(current.graph.testCoverage.find(({ test }) => test === moduleTest)).toMatchObject({
+          requiredRuns: [{ id: "module_engine", scenario: null }],
+        });
+        const readSelection = (files: Protocol.SpecFile[], chunks: Protocol.ChunkId[]) => readMutationSnapshot({
+          project, version, expectedMutationRevision: current.mutationRevision, selection: { files, chunks },
+        });
+        const section = e1Data(await readSelection([], [topBoundary, topBoundary]), "read the named boundary only");
+        const sectionAccesses = takeAccesses();
+        const sectionPath = sectionAccesses.find(({ kind }) => kind === "open")?.file;
+        expect([baselineTopPath, parentTopPath]).toContain(sectionPath);
+        expect(sectionAccesses).toEqual([
+          { file: sectionPath, kind: "open" }, { file: sectionPath, kind: "range", startByte, endByte },
+        ]);
+        expect(section.view).toMatchObject({ version, mutationRevision: current.mutationRevision, documents: [] });
+        expect(section.sections).toEqual([{
+          source: { file: topFile, chunk: topBoundary, version, sha256: e1Sha256(boundaryContent) },
+          originVersion: sectionPath === parentTopPath ? parent : baseline,
+          originPath: sectionPath,
+          range: { id: topBoundary, startByte, endByte, sha256: e1Sha256(boundaryContent) },
+          content: boundaryContent,
+        }]);
+
+        const whole = e1Data(await readSelection([topFile, topFile], [topBoundary, topTest]), "read the complete original once");
+        e1ExpectWholeSpecRead(takeAccesses(), section.sections[0]!.originPath, topBytes);
+        expect(whole.sections).toEqual([]);
+        expect(whole.view.documents.map(({ file, content, chunks }) => ({ file, content, ids: chunks.map(({ id }) => id) })))
+          .toEqual([{ file: topFile, content: topBytes.toString("utf8"), ids: [top, topBoundary, topTest] }]);
+
+        const acceptance = e1Data(await readSelection([], [top, topTest, topBoundary]), "read only the parent's acceptance evidence");
+        const acceptanceAccesses = takeAccesses();
+        expect(acceptanceAccesses.every(({ file }) => file === sectionPath)).toBe(true);
+        const acceptanceReads = acceptanceAccesses.filter(({ kind }) => kind !== "open");
+        expect(acceptanceReads).toHaveLength(3);
+        expect(acceptanceReads).toEqual(expect.arrayContaining([
+          { file: sectionPath, kind: "range", startByte: rootStartByte, endByte: startByte },
+          { file: sectionPath, kind: "range", startByte, endByte },
+          { file: sectionPath, kind: "range", startByte: endByte, endByte: topBytes.length },
+        ]));
+        expect(acceptance.view.documents).toEqual([]);
+        expect(acceptance.sections).toHaveLength(3);
+        expect(acceptance.sections).toEqual(expect.arrayContaining([
+          expect.objectContaining({ source: expect.objectContaining({ chunk: top }), content: expect.stringContaining(`规格正文 ${top}`) }),
+          expect.objectContaining({ source: expect.objectContaining({ chunk: topTest }), content: expect.stringContaining("SHALL return { ok: true, report:") }),
+          expect.objectContaining({ source: expect.objectContaining({ chunk: topBoundary }), content: boundaryContent }),
+        ]));
+
+        const originalTest = e1Data(await readMutationSnapshot({ project, version: historical,
+          selection: { files: [oldTddFile], chunks: [`${oldTdd}:TEST`] } }), "read the explicitly selected /1 archive original");
+        e1ExpectWholeSpecRead(takeAccesses(), historicalTestPath, historicalTestBytes);
+        expect(originalTest.sections).toEqual([]);
+        expect(originalTest.view.documents).toEqual([expect.objectContaining({
+          file: oldTddFile, version: historical, content: historicalTestBytes.toString("utf8"),
+          chunks: [expect.objectContaining({ id: oldTdd }), expect.objectContaining({ id: `${oldTdd}:TEST` })],
+        })]);
+
+        const archivedModule = e1Data(await readMutationSnapshot({ project, version: parent,
+          selection: { files: [topFile], chunks: [] } }), "read the converted /2 module's archived original");
+        e1ExpectWholeSpecRead(takeAccesses(), parentTopPath, topBytes);
+        expect(archivedModule.view.version).toEqual(parent);
+        expect(archivedModule.view.documents.map(({ file, content }) => ({ file, content })))
+          .toEqual([{ file: topFile, content: topBytes.toString("utf8") }]);
+
+        const edited = e1Data(await readSelection([], [prd]), "read the accepted working origin");
+        const editedRow = current.index.chunks.find(({ id }) => id === prd)!;
+        expect(takeAccesses()).toEqual([
+          { file: workingPrdPath, kind: "open" },
+          { file: workingPrdPath, kind: "range", startByte: editedRow.range.startByte, endByte: editedRow.range.endByte },
+        ]);
+        expect(edited.sections).toEqual([{
+          source: { file: prdFile, chunk: prd, version, sha256: e1Sha256(content) },
+          originVersion: version, originPath: workingPrdPath, range: editedRow.range, content,
+        }]);
+        try {
+          for (const fault of ["invalid", "missing"] as const) {
+            if (fault === "invalid") fs.writeFileSync(workingPrd, workingBytes.toString("utf8").replace(title, "!".repeat(title.length)));
+            else fs.unlinkSync(workingPrd);
+            expect(await readSelection([], [prd])).toMatchObject({
+              ok: false, code: fault === "invalid" ? "SOURCE_INVALID" : "SOURCE_MISSING",
+              details: { issues: expect.arrayContaining([expect.objectContaining({ file: prdFile, chunk: prd })]) },
+            });
+            const faultAccesses = takeAccesses();
+            expect(faultAccesses.every(({ file }) => file === workingPrdPath)).toBe(true);
+            if (fault === "invalid") expect(faultAccesses.map(({ kind }) => kind)).toContain("range");
+          }
+        } finally {
+          fs.writeFileSync(workingPrd, workingBytes);
+        }
+      });
       expect(e1Data(await readStoredGraph({ project, version: historical.id }), "reread the original /1 export").graph)
         .toEqual(archiveGraph);
       expect(e1TreeDigests(workspace)).toEqual(before);

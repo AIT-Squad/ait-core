@@ -909,6 +909,7 @@ type MigrationAuthorizedEffect = NonNullable<Specs.Snapshot["migration"]>["autho
 interface IncompleteMigrationFixtureOptions {
   artifactState?: Partial<LegacyMigrationArtifactState>;
   authorizedEffects?: MigrationAuthorizedEffect[];
+  sourceFiles?: ReturnType<typeof makeDocumentFixture>[];
 }
 
 function makeIncompleteMigrationWorking(
@@ -917,14 +918,14 @@ function makeIncompleteMigrationWorking(
 ): Specs.MutationSnapshot {
   const version: Protocol.VersionRef = { kind: "version", id: "v0.6" };
   const active = makeCompleteSnapshot(project, version);
-  const legacy = makeDocumentFixture("tdd/[TDD]-legacy_source.md", version, [{
+  const legacy = options.sourceFiles ?? [makeDocumentFixture("tdd/[TDD]-legacy_source.md", version, [{
     id: "[TDD]-legacy_source",
     layer: "tdd",
     role: "root",
     containingChunk: null,
     title: "Legacy source",
     raw: "<!-- @id:[TDD]-legacy_source -->\n## Legacy source\nold design\n",
-  }]);
+  }])];
   const baselineFingerprint = "a".repeat(64);
   const auxiliaryBytes = new Uint8Array(Buffer.from("legacy auxiliary\n", "utf8"));
   const artifactState: LegacyMigrationArtifactState = {
@@ -942,9 +943,9 @@ function makeIncompleteMigrationWorking(
     migration: {
       protocol: "spec-migration/1",
       baselineFingerprint,
-      sourceChunks: legacy.chunks,
+      sourceChunks: legacy.flatMap(({ chunks }) => chunks),
       sourceEdges: [],
-      sourceDocuments: [legacy.document],
+      sourceDocuments: legacy.map(({ document }) => document),
       sourceTestCoverage: [],
       sourceInterfaceExports: [],
       sourceDependencyUses: [],
@@ -1077,6 +1078,89 @@ function makeIncompleteMigrationWorking(
     history,
     revision: ZERO_SHA256,
   });
+}
+
+function explicitMigrationWriteFixture() {
+  const logicalVersion: Protocol.VersionRef = { kind: "version", id: "v0.5" };
+  const originVersion: Protocol.VersionRef = { kind: "version", id: "v0.4" };
+  const sourceFile = (name: string, body: string) => {
+    const id = `[TDD]-legacy_${name}`;
+    const title = `Legacy ${name}`;
+    return makeDocumentFixture(`tdd/${id}.md`, logicalVersion, [{
+      id, title, layer: "tdd", role: "root", containingChunk: null,
+      raw: `<!-- @id:${id} -->\r\n## ${title}\r\n${body}\r\n`,
+    }]);
+  };
+  const retainedBody = "Archived migration design A \u03a9.";
+  const retained = sourceFile("source", retainedBody);
+  const moved = sourceFile("moved", "Archived migration design B.");
+  const edited = sourceFile("edited", "Archived migration design C.");
+  const sourceFiles = [retained, moved, edited];
+  const fixture = makeIncompleteMigrationWorking(makeCompleteSnapshot().project, { sourceFiles });
+  const { semantic, history, policy, profileState } = fixture;
+  const layout = fixture.storage.layout.view;
+  const migration = semantic.migration!;
+  const migrationPath = layout.migrationPath!;
+  const originals = sourceFiles.map(({ document }) => document);
+  const references = originals.map(({ file, version, sha256 }) => ({ file, version, sha256 }));
+  const migrationSourceOrigins = references.map((ref) => ({
+    ...ref, originVersion, originPath: `${layoutFor(originVersion).documentsRoot}/${ref.file}`,
+  }));
+  const ancestorEntries = migrationSourceOrigins.map(({ originPath, file, sha256 }, index) => ({
+    path: originPath, key: { role: "document" as const, version: originVersion, file },
+    state: "loaded" as const, sha256, bytes: new Uint8Array(Buffer.from(originals[index]!.content)),
+  }));
+  const currentMoved = `tdd/migrated/${moved.document.file.slice("tdd/".length)}`;
+  const acceptedFiles = sourceFiles.map(({ document, chunks }, index) => {
+    const file = index === 1 ? currentMoved : document.file;
+    return makeDocumentFixture(file, semantic.version, chunks.map((chunk) => ({
+      ...chunk, raw: index === 2 ? `${chunk.content}Accepted body change.\r\n` : chunk.content,
+    })));
+  });
+  const accepted = rehashSnapshot({
+    ...semantic,
+    documents: [...semantic.documents, ...acceptedFiles.map(({ document }) => document)],
+    chunks: [...semantic.chunks, ...acceptedFiles.flatMap(({ chunks }) => chunks)],
+    edges: [...semantic.edges, ...acceptedFiles.map(({ chunks }): Specs.Edge => ({
+      src: "[FSD]-product-model:worker", dst: chunks[0]!.id, rel: "details",
+    }))],
+    artifacts: [...semantic.artifacts, {
+      tdd: retained.document.file, owner: retained.chunks[0]!.id, target: "src/migrated-legacy.ts",
+    }],
+    migration: { ...migration, dispositions: { ...migration.dispositions,
+      chunks: sourceFiles.flatMap(({ chunks }, index) => chunks.map(({ id, source }) => ({
+        source_id: id, before_hash: source.sha256, action: index === 0 ? "retain" as const : "replace" as const,
+        target_ids: [id], reason: "Accept the original chunk in the migration view",
+      }))),
+    } },
+  });
+  const targets = acceptedFiles.map(({ document }) => ({
+    path: `${layout.documentsRoot}/${document.file}`,
+    key: { role: "document" as const, version: semantic.version, file: document.file }, state: "absent" as const,
+  }));
+  const migrationBytes = expectOk(docModelSchemas.encodeMigrationStorage(migration, originals), "capture the compact source references");
+  const storage = rehashStorage({ ...fixture.storage, entries: [
+    ...fixture.storage.entries.map((entry) => entry.path !== migrationPath ? entry : {
+      ...entry, state: "loaded" as const, sha256: rawSha256(migrationBytes), bytes: migrationBytes,
+    }), ...ancestorEntries, ...targets,
+  ] });
+  const fullBefore = rehashMutation({ ...fixture, storage });
+  const beforeFacts = expectOk(docModelSchemas.projectIndexedDeltaBase(semantic), "capture opening graph and index");
+  const afterFacts = expectOk(docModelSchemas.projectIndexedDeltaBase(accepted), "capture accepted graph and index");
+  const physical = storage.entries.map((entry): docModelSchemas.IndexedPhysical => ({ path: entry.path,
+    before: entry.state === "loaded" ? { state: "loaded", sha256: entry.sha256 } : { state: "absent" },
+  }));
+  const indexedInput: docModelSchemas.IndexedViewInput = {
+    ...beforeFacts, projection: "indexed/1", version: semantic.version, project: semantic.project,
+    policy, profileState, history, physical, documents: [], origins: [],
+    scope: { ids: [], files: acceptedFiles.map(({ document }) => document.file) },
+    business: { retiring: semantic.retiring, migration }, migrationSourceReferences: references, migrationSourceOrigins,
+  };
+  const indexedBefore = { ...indexedInput, ...expectOk(docModelSchemas.hashIndexedRevisions(indexedInput), "bind indexed migration sources") };
+  const indexedAfter = { ...indexedBefore, ...afterFacts, documents: acceptedFiles.map(({ document }) => document),
+    business: { ...indexedBefore.business, migration: accepted.migration! } };
+  return { fullBefore, accepted, indexedBefore, indexedAfter, references, originals, retainedBody,
+    ancestorEntries, targets, layout, logicalVersion, originVersion, migrationPath };
 }
 
 function safeDiskPath(root: string, projectPath: Protocol.ProjectPath): string {
@@ -2374,6 +2458,82 @@ describe("unit_schemas | E4 phase metadata", () => {
 });
 
 describe("unit_schemas | indexed retirement decisions", () => {
+  it("binds settled retirement references to the same revisions as complete retirement slices", () => {
+    const { model, active, slices, continuation } = sharedRetirementFixture();
+    const retiring = slices.map((slice) => ({ ...slice, obligations: [] }));
+    const retirementBindings = retiring.map(({ id, sourceRevision, roots, documents, reason }): docModelSchemas.IndexedRetirementBinding => ({
+      id, sourceRevision, roots, reason, obligations: [], documents: documents.map(({ file, version, sha256 }) => ({ file, version, sha256 })),
+    }));
+    const semantic = rehashSnapshot({ ...active, retiring, projection: "indexed/1" });
+    const bytes = expectOk(docModelSchemas.encodeRetiringRecord({ schema: "ait-spec-retiring/1", slices: retiring }),
+      "encode the settled retirement record");
+    const storage = rehashStorage({ ...model.after.storage, projection: "indexed/1", entries: model.after.storage.entries.map((entry) =>
+      entry.key.role === "retiring" ? { ...entry, state: "loaded", sha256: rawSha256(bytes), bytes } : entry) });
+    const full = rehashMutation({ ...model.after, semantic, storage });
+    const revisions: docModelSchemas.IndexedRevisions = {
+      revision: semantic.revision, storageFingerprint: storage.fingerprint,
+      historyFingerprint: expectOk(hashHistory(full.history), "hash full history"), mutationRevision: full.revision,
+    };
+    const complete: docModelSchemas.IndexedView = {
+      ...expectOk(docModelSchemas.projectIndexedDeltaBase(semantic), "project complete indexed facts"), ...revisions,
+      project: semantic.project, version: semantic.version, projection: "indexed/1", history: full.history,
+      policy: full.policy, profileState: full.profileState, documents: [], origins: [], scope: { ids: [], files: [] },
+      physical: storage.entries.map((entry) => ({ path: entry.path,
+        before: entry.state === "loaded" ? { state: "loaded", sha256: entry.sha256 } : { state: "absent" } })),
+      business: { retiring },
+    };
+    const scoped = { ...complete, business: { retiring: [], retirementBindings: [...retirementBindings].reverse() } };
+    const [first, second] = retirementBindings;
+    if (first === undefined || second === undefined || first.documents[0] === undefined) {
+      throw new Error("Expected two retirement slices and a verified historical document");
+    }
+    const document = first.documents[0];
+    const mixed = { ...complete, business: { retiring: [retiring[0]!], retirementBindings: [second] } };
+    const scopedWithMembers = { ...scoped, business: {
+      retiring: [], retirementBindings: retiring.map(({ chunks }, index) => ({
+        ...retirementBindings[index]!, chunkIds: chunks.map(({ id }) => id),
+      })).reverse(),
+    } };
+    for (const view of [complete, scoped, scopedWithMembers, mixed]) {
+      expect(expectOk(docModelSchemas.hashIndexedRevisions(view), "hash the captured retirement projection")).toEqual(revisions);
+    }
+    expect(expectOk(hashSnapshot(scoped), "hash the scoped semantic snapshot")).toBe(semantic.revision);
+
+    const label = "indexedView.business.retiring";
+    const membersField = "business.retirementBindings.0.chunkIds";
+    for (const [name, business, code, location] of [
+      ["duplicate reference", { retiring: [], retirementBindings: [first, first] }, "SOURCE_INVALID", { field: label }],
+      ["overlapping slice", { retiring, retirementBindings: [first] }, "SOURCE_INVALID", { field: label }],
+      ["duplicate original", { retiring: [], retirementBindings: [{ ...first, documents: [document, document] }] },
+        "SOURCE_INVALID", { field: label + ".documents" }],
+      ["conflicting original", { retiring: [retiring[0]!], retirementBindings: [{ ...second, documents: [{ ...document, sha256: ZERO_SHA256 }] }] },
+        "SOURCE_INVALID", { file: document.file }],
+      ["continuation", { ...scoped.business, continuation }, "SOURCE_INVALID", { field: label }],
+      ["malformed member ID", { retiring: [], retirementBindings: [{ ...first, chunkIds: ["invalid", ...first.roots] }] },
+        "USAGE_ERROR", { field: membersField + ".0" }],
+      ["duplicate member ID", { retiring: [], retirementBindings: [{ ...first, chunkIds: [...first.roots, ...first.roots] }] },
+        "USAGE_ERROR", { field: membersField }],
+      ["missing root member", { retiring: [], retirementBindings: [{ ...first, chunkIds: [] }] },
+        "USAGE_ERROR", { field: membersField }],
+      ["delivery obligation", { retiring: [], retirementBindings: [{ ...first,
+        obligations: [{ owner: MODEL_ROOT, target: MODEL_SOURCE, evidenceId: null }] }] },
+        "USAGE_ERROR", { field: "business.retirementBindings.0.obligations" }],
+      ["nested document body", { retiring: [], retirementBindings: [{ ...first, documents: retiring[0]!.documents }] },
+        "USAGE_ERROR", { field: "business.retirementBindings.0.documents.0" }],
+      ["noncanonical original path", { retiring: [], retirementBindings: [{ ...first,
+        documents: [{ ...document, file: document.file.replace("/", "/../") }] }] },
+        "USAGE_ERROR", { field: "business.retirementBindings.0.documents.0.file" }],
+    ] as const) {
+      expect(expectFailure(docModelSchemas.hashIndexedRevisions({ ...complete,
+        business: business as unknown as docModelSchemas.IndexedBusiness }), name))
+        .toMatchObject({ code, details: { effect: "none", issues: [expect.objectContaining(location)] } });
+    }
+    for (const [before, after] of [[scoped, complete], [complete, scoped]] as const) {
+      expect(expectFailure(docModelSchemas.materializeIndexedSpecStorage({ before, after }), "reference-only materialization"))
+        .toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({ field: "retiring" })] } });
+    }
+  });
+
   it("preserves loaded records and only writes compact decisions for missing or changed retirement state", () => {
     const { model, active, slices, continuation, changedContinuation, legacy, compact, legacyBytes } = sharedRetirementFixture();
     const inherited = captureInheritedDelta(rehashSnapshot({ ...active, retiring: [] }), []);
@@ -2604,6 +2764,106 @@ describe("unit_schemas | direct graph migration targets", () => {
     } }).success).toBe(false);
     expect(opening.migration?.dispositions.artifacts).toEqual([]);
     expect(opening.migration?.artifactStates.every(({ targetOwnerChunk }) => targetOwnerChunk === null)).toBe(true);
+  });
+});
+
+describe("unit_schemas | explicit migration document storage", () => {
+  it("keeps the exact adopted file at its ancestor and writes only moved or edited bodies", () => {
+    const fixture = explicitMigrationWriteFixture();
+    const { fullBefore, accepted, indexedBefore, indexedAfter, originals, references, retainedBody,
+      ancestorEntries, targets, layout, logicalVersion, originVersion, migrationPath } = fixture;
+    const [retained, moved, edited] = indexedAfter.documents;
+    const [retainedTarget, movedTarget, editedTarget] = targets;
+    const retainedAncestor = ancestorEntries[0]!;
+    const full = expectOk(materializeSpecStorage({ before: fullBefore, after: accepted,
+      history: fullBefore.history, profileState: fullBefore.profileState }), "materialize the complete migration view");
+    const indexed = expectOk(docModelSchemas.materializeIndexedSpecStorage({ before: indexedBefore, after: indexedAfter }),
+      "materialize the indexed migration view");
+
+    expect(retained!.version).toEqual(layout.version);
+    expect(references[0]!.version).toEqual(logicalVersion);
+    expect(retainedAncestor.key.version).toEqual(originVersion);
+    expect(moved!.file).not.toBe(originals[1]!.file);
+    expect(moved!.content).toBe(originals[1]!.content);
+    expect(moved!.sha256).toBe(originals[1]!.sha256);
+    expect(edited!.file).toBe(originals[2]!.file);
+    expect(edited!.sha256).not.toBe(originals[2]!.sha256);
+    expect(retained!.content).toBe(originals[0]!.content);
+    expect(retained!.sha256).toBe(originals[0]!.sha256);
+    expect(full.storage.entries.find(({ path }) => path === retainedAncestor.path)).toEqual(retainedAncestor);
+    expect(full.storage.completeRoots[0]!.filePaths).not.toContain(retainedTarget!.path);
+    expect(indexed.after.origins).toEqual([
+      { file: retained!.file, path: retainedAncestor.path },
+      { file: moved!.file, path: movedTarget!.path },
+      { file: edited!.file, path: editedTarget!.path },
+    ]);
+    expect(indexed.after.physical.find(({ path }) => path === retainedTarget!.path)?.before).toEqual({ state: "absent" });
+
+    const expectedPaths = [layout.graphPath, layout.indexPath, migrationPath, movedTarget!.path, editedTarget!.path].sort();
+    for (const { changes } of [full.writes, indexed.writes]) {
+      expect(changes.map(({ path }) => path).sort()).toEqual(expectedPaths);
+      for (const [target, document] of [[movedTarget!, moved!], [editedTarget!, edited!]] as const) {
+        expect(changes.find(({ path }) => path === target.path)).toEqual({
+          path: target.path, before: { state: "absent" }, action: "write",
+          bytes: new Uint8Array(Buffer.from(document.content)),
+        });
+      }
+      const graph = changes.find(({ path }) => path === layout.graphPath);
+      const index = changes.find(({ path }) => path === layout.indexPath);
+      const migration = changes.find(({ path }) => path === migrationPath);
+      if (graph?.action !== "write" || index?.action !== "write" || migration?.action !== "write") {
+        throw new Error("Expected graph, index and migration writes");
+      }
+      const owner = retained!.chunks[0]!.id;
+      expect(JSON.parse(Buffer.from(graph.bytes).toString("utf8"))).toMatchObject({
+        edges: expect.arrayContaining([{ src: "[FSD]-product-model:worker", dst: owner, rel: "details" }]),
+        artifacts: expect.arrayContaining([{ tdd: retained!.file, owner, target: "src/migrated-legacy.ts" }]),
+      });
+      expect(JSON.parse(Buffer.from(index.bytes).toString("utf8"))).toMatchObject({
+        documents: expect.arrayContaining(indexedAfter.documents.map(({ file, sha256 }) => ({ file, sha256 }))),
+      });
+      const migrationText = Buffer.from(migration.bytes).toString("utf8");
+      expect(migrationText).not.toContain(retainedBody);
+      const envelope: unknown = JSON.parse(migrationText);
+      expect(expectOk(docModelSchemas.readMigrationSourceReferences(envelope), "read retained logical references"))
+        .toEqual([...references].sort((left, right) => left.file.localeCompare(right.file)));
+      const restored = expectOk(docModelSchemas.decodeMigrationStorage(envelope, originals), "read accepted migration storage");
+      expect(restored.sourceDocuments.find(({ file }) => file === retained!.file)).toEqual(originals[0]);
+      expect(restored.dispositions.chunks).toContainEqual({
+        source_id: owner, before_hash: retained!.chunks[0]!.sha256, action: "retain", target_ids: [owner],
+        reason: "Accept the original chunk in the migration view",
+      });
+    }
+  });
+
+  it.each(["missing", "damaged"] as const)("does not adopt a %s captured original", (failure) => {
+    const { fullBefore, accepted, indexedBefore, indexedAfter, targets, ancestorEntries, layout, migrationPath } =
+      explicitMigrationWriteFixture();
+    const ancestor = ancestorEntries[0]!;
+    const document = indexedAfter.documents[0]!;
+    const damagedBytes = new Uint8Array(Buffer.from("Actual ancestor bytes differ from the accepted source.\r\n"));
+    const damagedSha = rawSha256(damagedBytes);
+    const entries = fullBefore.storage.entries.flatMap((entry) => entry.path !== ancestor.path ? [entry] :
+      failure === "missing" ? [] : [{ ...ancestor, bytes: damagedBytes, sha256: damagedSha }]);
+    const before = rehashMutation({ ...fullBefore, storage: rehashStorage({ ...fullBefore.storage, entries }) });
+    const full = expectOk(materializeSpecStorage({ before, after: accepted, history: before.history,
+      profileState: before.profileState }), "use the accepted text without an exact physical original");
+    expect(full.writes.changes.map(({ path }) => path).sort())
+      .toEqual([layout.graphPath, layout.indexPath, migrationPath, ...targets.map(({ path }) => path)].sort());
+    expect(full.writes.changes.find(({ path }) => path === targets[0]!.path)).toEqual({
+      path: targets[0]!.path, before: { state: "absent" }, action: "write",
+      bytes: new Uint8Array(Buffer.from(document.content)),
+    });
+    expect(full.storage.entries.find(({ path }) => path === ancestor.path)).toBeUndefined();
+
+    const physical = indexedBefore.physical.map((row): docModelSchemas.IndexedPhysical => row.path !== ancestor.path ? row : {
+      path: row.path, before: failure === "missing" ? { state: "absent" } : { state: "loaded", sha256: damagedSha },
+    });
+    const indexed = expectFailure(docModelSchemas.materializeIndexedSpecStorage({
+      before: { ...indexedBefore, physical }, after: indexedAfter,
+    }), "reject a broken indexed original binding");
+    expect(indexed).toMatchObject({ code: failure === "missing" ? "SOURCE_MISSING" : "SOURCE_INVALID",
+      details: { effect: "none", issues: [expect.objectContaining({ file: ancestor.path })] } });
   });
 });
 
@@ -3297,6 +3557,59 @@ describe("unit_schemas | indexed storage and decision contracts", () => {
     expect(expectOk(docModelSchemas.materializeIndexedMigrationStorage({ before: proposal.after, migration: next }), "repeat bookkeeping")
       .writes.changes).toEqual([]);
     expect(before).toEqual(original);
+  });
+
+  it("validates referenced migration PRD identities without changing indexed revisions or migration bytes", () => {
+    const legacy = makeCompleteSnapshot();
+    const prd = legacy.documents.find(({ file }) => file.startsWith("prd/"));
+    if (prd === undefined) throw new Error("Expected an original PRD document");
+    const source = legacy.chunks.find(({ file, role }) => file === prd.file && role === "root");
+    if (source === undefined) throw new Error("Expected the original PRD root");
+    const { content: _content, ...identity } = source;
+    const { file, version, sha256 } = prd;
+    const migration: NonNullable<Specs.Snapshot["migration"]> = {
+      ...makeIncompleteMigrationWorking(legacy.project).semantic.migration!,
+      sourceProfile: "spec-evolution/1", sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2",
+      sourceDocuments: [prd], sourceChunks: [source], sourceEdges: [],
+      sourceTestCoverage: [], sourceInterfaceExports: [], sourceDependencyUses: [],
+      artifacts: [], expectedArtifacts: [], artifactStates: [],
+    };
+    const inherited = captureInheritedDelta(makeDirectGraphSnapshot(legacy), []);
+    const path = layoutFor(INDEXED_WORK, true).migrationPath!;
+    const originalBytes = expectOk(docModelSchemas.encodeMigrationStorage(migration, [prd]), "encode the historical PRD reference");
+    const captured: docModelSchemas.IndexedViewInput = {
+      ...inherited, business: { ...inherited.business, migration }, migrationSourceReferences: [{ file, version, sha256 }],
+      physical: [...inherited.physical, { path, before: { state: "loaded", sha256: rawSha256(originalBytes) } }],
+    };
+    const revisions = expectOk(docModelSchemas.hashIndexedRevisions(captured), "calculate the complete revision tuple");
+    const before = { ...captured, ...revisions };
+    const selected = { ...before, migrationPrdSources: [identity] };
+    expect(expectOk(docModelSchemas.hashIndexedRevisions(selected), "validate the selected historical identity")).toEqual(revisions);
+    for (const identities of [
+      [identity, identity],
+      [{ ...identity, source: { ...identity.source, version: INDEXED_WORK } }],
+      [{ ...identity, source: { ...identity.source, file: "prd/[PRD]-other.md" } }],
+    ]) {
+      expect(expectFailure(docModelSchemas.hashIndexedRevisions({ ...before, migrationPrdSources: identities }),
+        "reject an invalid historical PRD binding")).toMatchObject({ code: "SOURCE_INVALID",
+        details: { effect: "none", issues: [expect.objectContaining({ file, chunk: identity.id })] } });
+    }
+
+    const effect: MigrationAuthorizedEffect = {
+      mutationId: "schema-fixture-prd-reference", kind: "receipt", before: "1".repeat(64), after: "2".repeat(64), paths: [MODEL_SOURCE],
+    };
+    const next = { ...migration, authorizedEffects: [...migration.authorizedEffects, effect] };
+    const ordinary = expectOk(docModelSchemas.materializeIndexedMigrationStorage({ before, migration: next }), "write migration bookkeeping");
+    const observed = expectOk(docModelSchemas.materializeIndexedMigrationStorage({ before: selected, migration: next }),
+      "write the same bookkeeping with a selected PRD identity");
+    expect(observed.writes).toEqual(ordinary.writes);
+    const [write] = observed.writes.changes;
+    if (write?.action !== "write") throw new Error("Expected the changed migration bookkeeping to be written");
+    const encoded: unknown = JSON.parse(Buffer.from(write.bytes).toString("utf8"));
+    expect(encoded).not.toHaveProperty("migrationPrdSources");
+    expect(encoded).not.toHaveProperty("state.migrationPrdSources");
+    expect(expectOk(docModelSchemas.readMigrationSourceReferences(encoded), "read the stored original reference")).toEqual([{ file, version, sha256 }]);
+    expect(expectOk(docModelSchemas.decodeMigrationStorage(encoded, [prd]), "read migration storage with original bytes")).toEqual(next);
   });
 
   it("keeps graph-backed ownership in legacy and direct TEST receipts and checks the semantic gate", () => {

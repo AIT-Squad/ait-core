@@ -307,7 +307,10 @@ async function readIndexedDiscussionPrior(input: {
     const previous = await readLayerSource(referenceInput);
     return previous.ok ? lifecycleSuccess(result(previous.data)) : previous;
   }
-  const identity = hashSnapshot({ ...metadata.data, version: selected.version, business: { retiring: [] } });
+  // The parent read verifies these migration bindings for its own version.
+  const { migrationSourceReferences: _migrationReferences, migrationSourceOrigins: _migrationOrigins,
+    migrationPrdSources: _migrationPrdSources, ...parentView } = metadata.data;
+  const identity = hashSnapshot({ ...parentView, version: selected.version, business: { retiring: [] } });
   if (!identity.ok) return identity;
   if (identity.data !== reference.sha256) return lifecycleFailure("SOURCE_INVALID", "Recorded opening differs from the actual parent specification", { file: reference.path });
   const priorGraph = indexedLayerFacts(metadata.data);

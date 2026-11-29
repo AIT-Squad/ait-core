@@ -1327,6 +1327,14 @@ export interface Scope {
   files: Protocol.SpecFile[];
 }
 
+/** Complete files and individual chunk ranges requested for generation. */
+export interface GenerationReadSelection {
+  files: Protocol.SpecFile[];
+  chunks: Protocol.ChunkId[];
+  /** Historical PRD ranges needed for the before side of actual migration changes. */
+  migrationPrdChunks?: Protocol.ChunkId[];
+}
+
 export interface Index {
   documents: { file: Protocol.SpecFile; sha256: Protocol.Sha256 }[];
   chunks: {
@@ -1350,7 +1358,17 @@ export interface Graph {
   dependencyUses: Specs.Snapshot["dependencyUses"];
 }
 
-export type IndexedBusiness = Pick<Specs.Snapshot, "retiring" | "continuation" | "migration">;
+/** Verified source identities for a settled retirement with no delivery obligations. */
+export type IndexedRetirementBinding = Pick<Specs.RetiringSlice, "id" | "sourceRevision" | "roots" | "reason"> & {
+  obligations: [];
+  documents: MigrationSourceReference[];
+  /** Members of the selected historical documents, verified against the source index. */
+  chunkIds?: Protocol.ChunkId[] | undefined;
+};
+
+export type IndexedBusiness = Pick<Specs.Snapshot, "retiring" | "continuation" | "migration"> & {
+  retirementBindings?: IndexedRetirementBinding[] | undefined;
+};
 export type IndexedPhysical = { path: Protocol.ProjectPath; before: Foundation.Before };
 export type IndexedOrigin = { file: Protocol.SpecFile; path: Protocol.ProjectPath };
 
@@ -1378,6 +1396,24 @@ export interface IndexedView extends IndexedRevisions {
   business: IndexedBusiness;
   /** Original document identities referenced by the captured migration envelope. */
   migrationSourceReferences?: MigrationSourceReference[] | undefined;
+  /** Logical migration sources bound to their physically captured original locations. */
+  migrationSourceOrigins?: MigrationSourceOrigin[] | undefined;
+  /** Referenced PRD chunk identities bound to the original merged index by the generation reader. */
+  migrationPrdSources?: MigrationPrdSource[] | undefined;
+}
+
+type GenerationSection = {
+  source: Protocol.Source;
+  originVersion: Protocol.VersionRef;
+  originPath: Protocol.ProjectPath;
+  range: Specs.ChunkRange;
+  content: string;
+};
+
+export interface SelectedGenerationView {
+  view: IndexedView;
+  sections: GenerationSection[];
+  migrationPrdSections?: GenerationSection[];
 }
 
 export interface IndexedProposal {
@@ -3051,10 +3087,10 @@ function canonicalChunks(
   );
 }
 
-function canonicalDocuments(
-  documents: readonly Specs.DocumentSnapshot[],
+function canonicalDocuments<T extends MigrationSourceReference>(
+  documents: readonly T[],
   label: string,
-): Protocol.Result<Specs.DocumentSnapshot[]> {
+): Protocol.Result<T[]> {
   return sortUniqueBy(
     documents,
     (document) => document.file,
@@ -4598,14 +4634,37 @@ const specsIndexFileRaw = indexedIndexRaw.extend({
 
 const indexedDeltaBaseRaw = strictObj({ index: indexedIndexRaw, graph: indexedGraphRaw });
 
-const indexedBusinessRaw = specsSnapshotObjectRaw.pick({ retiring: true, continuation: true, migration: true });
-const indexedPhysicalRaw = strictObj({ path: specsNonEmptyString, before: specsBeforeRaw });
-const indexedOriginRaw = strictObj({ file: specsNonEmptyString, path: specsNonEmptyString });
 const migrationSourceReferenceRaw = strictObj({
   file: specsNonEmptyString.refine(isCanonicalSpecFile),
   version: specsVersionRefRaw,
   sha256: specsSha256,
 });
+const indexedRetirementBindingRaw = specsRetiringSliceRaw.pick({
+  id: true, sourceRevision: true, roots: true, reason: true,
+}).extend({
+  obligations: z.tuple([]),
+  documents: z.array(migrationSourceReferenceRaw),
+  // Keep the chunk parser's ID grammar without a runtime dependency on the parser.
+  chunkIds: z.array(z.string().regex(/^\[(PRD|FSD|TDD)\]-[a-z0-9_]+(-[a-z0-9_]+)*(:[A-Za-z0-9_]+)?$/)).optional(),
+}).superRefine(({ chunkIds, roots }, context) => {
+  if (chunkIds === undefined) return;
+  const members = new Set(chunkIds);
+  if (members.size !== chunkIds.length) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["chunkIds"], message: "Duplicate retirement chunk identity" });
+  }
+  if (roots.some((root) => !members.has(root))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["chunkIds"], message: "Retirement chunk identities must include every root" });
+  }
+});
+const indexedBusinessRaw = specsSnapshotObjectRaw.pick({ retiring: true, continuation: true, migration: true })
+  .extend({ retirementBindings: z.array(indexedRetirementBindingRaw).optional() });
+const indexedPhysicalRaw = strictObj({ path: specsNonEmptyString, before: specsBeforeRaw });
+const indexedOriginRaw = strictObj({ file: specsNonEmptyString, path: specsNonEmptyString });
+const migrationSourceOriginRaw = migrationSourceReferenceRaw.extend({
+  originPath: specsNonEmptyString,
+  originVersion: specsVersionRefRaw,
+});
+const migrationChunkReferenceRaw = specsChunkRaw.omit({ content: true });
 const indexedViewRaw = strictObj({
   deltaBase: indexedDeltaBaseRaw.optional(),
   project: specsProjectContextRaw,
@@ -4622,6 +4681,8 @@ const indexedViewRaw = strictObj({
   policy: specsValidationPolicyRaw,
   business: indexedBusinessRaw,
   migrationSourceReferences: z.array(migrationSourceReferenceRaw).optional(),
+  migrationSourceOrigins: z.array(migrationSourceOriginRaw).optional(),
+  migrationPrdSources: z.array(migrationChunkReferenceRaw).optional(),
   revision: specsSha256.optional(),
   mutationRevision: specsSha256.optional(),
   storageFingerprint: specsSha256.optional(),
@@ -4653,8 +4714,13 @@ const specsMigrationFileRaw = z
 
 type MigrationStorageState = NonNullable<Specs.Snapshot["migration"]>;
 export type MigrationSourceReference = Pick<Specs.DocumentSnapshot, "file" | "version" | "sha256">;
+export type MigrationSourceOrigin = MigrationSourceReference & {
+  originPath: Protocol.ProjectPath;
+  originVersion: Protocol.VersionRef;
+};
 
-const migrationChunkReferenceRaw = specsChunkRaw.omit({ content: true });
+export type MigrationPrdSource = Omit<Specs.Chunk, "content">;
+
 const compactMigrationFileRaw = strictObj({
   schema: z.literal("spec-migration/1"),
   sourceEncoding: z.literal("document-references/1"),
@@ -5296,6 +5362,36 @@ function validateIndexedSources(view: IndexedViewInput, checkPhysical: boolean):
     }
     physical.set(path, before);
   }
+  if (view.migrationSourceOrigins !== undefined) {
+    const sources = new Set(view.business.migration?.sourceDocuments.map(migrationReferenceKey));
+    const boundFiles = new Set<Protocol.SpecFile>();
+    for (const origin of view.migrationSourceOrigins) {
+      const { file, originPath, originVersion, sha256 } = origin;
+      if (boundFiles.has(file) || !sources.has(migrationReferenceKey(origin)) || sameVersion(view.version, originVersion) ||
+          originPath !== documentStoragePath(originVersion, file)) {
+        return indexedSourceFailure("SOURCE_INVALID", "Invalid or duplicate migration original location", { file });
+      }
+      const captured = physical.get(originPath);
+      if (checkPhysical && (captured?.state !== "loaded" || captured.sha256 !== sha256)) {
+        return indexedSourceFailure(captured?.state === "loaded" ? "SOURCE_INVALID" : "SOURCE_MISSING",
+          "Migration original does not match its captured bytes", { file: originPath });
+      }
+      boundFiles.add(file);
+    }
+  }
+  if (view.migrationPrdSources !== undefined) {
+    const documents = new Map(view.migrationSourceReferences?.map((reference) => [reference.file, reference]));
+    const ids = new Set<Protocol.ChunkId>();
+    for (const { id, file, layer, source } of view.migrationPrdSources) {
+      const document = documents.get(file);
+      if (view.version.kind !== "version" || view.business.migration?.targetGraphSchema !== "ait-specgraph/2" ||
+          document === undefined || !file.startsWith("prd/") || layer !== "prd" || source.file !== file || source.chunk !== id ||
+          !sameVersion(source.version, document.version) || ids.has(id)) {
+        return indexedSourceFailure("SOURCE_INVALID", "Invalid or duplicate referenced migration PRD chunk", { file, chunk: id });
+      }
+      ids.add(id);
+    }
+  }
   const origins = new Map<Protocol.SpecFile, Protocol.ProjectPath>();
   for (const { file, path } of view.origins) {
     if (origins.has(file) || (checkPhysical && !files.has(file)) || !isCanonicalProjectPath(path) ||
@@ -5399,13 +5495,29 @@ function hashIndexedSemantic(input: Pick<IndexedView, "projection" | "version" |
 /** Scoped reads use the verified original identities without rehashing historical text. */
 function indexedRetirementBinding(business: IndexedBusiness): Protocol.Result<Record<string, unknown>> {
   const label = "indexedView.business.retiring";
-  const slices = sortUniqueBy(business.retiring, (slice) => slice.id,
+  const bindings = business.retirementBindings ?? [];
+  if (bindings.length > 0 && business.continuation !== undefined) {
+    return specsFailure("SOURCE_INVALID", "Retirement with continuation requires the complete source slices", label);
+  }
+  const slices = sortUniqueBy([...business.retiring, ...bindings], (slice) => slice.id,
     (left, right) => compareText(left.id, right.id), label);
   if (!slices.ok) return slices;
   const projected: Record<string, unknown>[] = [];
+  const sources = bindings.length === 0 ? undefined : new Map<string, string>();
   for (const { id, sourceRevision, roots, documents, reason, obligations } of slices.data) {
     const files = canonicalDocuments(documents, label + ".documents");
     if (!files.ok) return files;
+    if (sources !== undefined) {
+      for (const document of files.data) {
+        const key = identityKey([sourceRevision, document.file]);
+        const identity = migrationReferenceKey(document);
+        const previous = sources.get(key);
+        if (previous !== undefined && previous !== identity) {
+          return indexedSourceFailure("SOURCE_INVALID", "Conflicting document identities for the same retirement source revision", { file: document.file });
+        }
+        sources.set(key, identity);
+      }
+    }
     const identities = sortUniqueStrings(roots, label + ".roots");
     if (!identities.ok) return identities;
     const targets = sortUniqueBy(obligations, (item) => identityKey([item.owner, item.target]),
@@ -5515,6 +5627,9 @@ export function materializeIndexedSpecStorage(input: {
   if (!before.ok) return before;
   const after = parseIndexedView(input.after);
   if (!after.ok) return after;
+  if (before.data.business.retirementBindings?.length || after.data.business.retirementBindings?.length) {
+    return specsFailure("MUTATION_CONFLICT", "Indexed spec materialization requires complete retirement source slices", "retiring");
+  }
   if (!sameProject(before.data.project, after.data.project) || !sameVersion(before.data.version, after.data.version) ||
       before.data.projection !== after.data.projection) {
     return specsFailure("MUTATION_CONFLICT", "Indexed before and after must identify the same project and version", "after.version");
@@ -5546,6 +5661,8 @@ export function materializeIndexedSpecStorage(input: {
   const loaded = new Map(candidate.documents.map((document) => [document.file, document]));
   const previousDocuments = new Map(before.data.index.documents.map(({ file, sha256 }) => [file, sha256]));
   const originByFile = new Map(before.data.origins.map(({ file, path }) => [file, path]));
+  const migrationOriginals = reusableMigrationDocuments(candidate.version, before.data.business.migration, candidate.business.migration);
+  const migrationOrigins = new Map(before.data.migrationSourceOrigins?.map((origin) => [origin.file, origin]));
   for (const { file, sha256 } of candidate.index.documents) {
     const previous = previousDocuments.get(file);
     previousDocuments.delete(file);
@@ -5558,6 +5675,13 @@ export function materializeIndexedSpecStorage(input: {
       return indexedSourceFailure("SOURCE_INVALID", "Changed document bytes do not match the candidate index", { file });
     }
     const path = documentStoragePath(candidate.version, file);
+    const original = migrationOriginals.get(file);
+    const origin = migrationOrigins.get(file);
+    if (original !== undefined && origin !== undefined && migrationReferenceKey(origin) === migrationReferenceKey(original) &&
+        matchesOriginalDocument(document, original) && physical.get(path)?.state === "absent") {
+      originByFile.set(file, origin.originPath);
+      continue;
+    }
     const written = write(path, bytes, sha256);
     if (!written.ok) return written;
     originByFile.set(file, path);
@@ -5637,11 +5761,13 @@ export function materializeIndexedSpecStorage(input: {
     origins.push({ file: document.file, path });
   }
   const entries = new Set(candidate.index.chunks.map(({ id }) => id));
-  const { deltaBase: _candidateBase, migrationSourceReferences: _candidateReferences, ...nextCandidate } = candidate;
+  const { deltaBase: _candidateBase, migrationSourceReferences: _candidateReferences,
+    migrationSourceOrigins: _candidateOrigins, migrationPrdSources: _candidateMigrationPrdSources, ...nextCandidate } = candidate;
   const next: IndexedViewInput = {
     ...nextCandidate,
     ...(deltaBase === undefined ? {} : { deltaBase }),
     ...(migrationSourceReferences?.length ? { migrationSourceReferences } : {}),
+    ...(migrationOrigins.size === 0 ? {} : { migrationSourceOrigins: [...migrationOrigins.values()] }),
     scope: { ids: candidate.scope.ids.filter((id) => entries.has(id)), files: candidate.scope.files },
     origins,
     physical: [...physical].map(([path, before]) => ({ path, before })),
@@ -6075,6 +6201,32 @@ function inheritedDocument(
     documentStoragePath(entry.key.version, document.file) === entry.path && entry.sha256 === document.sha256);
 }
 
+/** Reuse the bound origin when the accepted dispositions keep every original ID in the exact file. */
+function reusableMigrationDocuments(
+  version: Protocol.VersionRef,
+  before: MigrationStorageState | undefined,
+  after: MigrationStorageState | undefined,
+): Map<Protocol.SpecFile, Specs.DocumentSnapshot> {
+  const documents = new Map<Protocol.SpecFile, Specs.DocumentSnapshot>();
+  if (version.kind !== "version" || before === undefined || after === undefined ||
+      before.baselineFingerprint !== after.baselineFingerprint) return documents;
+  const dispositions = new Map(after.dispositions.chunks.map((disposition) => [disposition.source_id, disposition]));
+  for (const document of before.sourceDocuments) {
+    if (document.chunks.length === 0) continue;
+    if (document.chunks.every((range) => {
+      const disposition = dispositions.get(range.id);
+      return disposition !== undefined && disposition.action !== "retire" &&
+        disposition.before_hash === range.sha256 && disposition.target_ids.includes(range.id);
+    })) documents.set(document.file, document);
+  }
+  return documents;
+}
+
+function matchesOriginalDocument(document: Specs.DocumentSnapshot, original: Specs.DocumentSnapshot): boolean {
+  return document.file === original.file && document.sha256 === original.sha256 && document.content === original.content &&
+    document.headerEndByte === original.headerEndByte && isDeepStrictEqual(document.chunks, original.chunks);
+}
+
 function projectPathIdentity(value: Protocol.ProjectPath): string {
   return process.platform === "win32" ? value.toLowerCase() : value;
 }
@@ -6206,7 +6358,7 @@ function verifyNewProfileStorageConsistency(
   const allowMissingCore =
     before.history === null && isExplicitInitializedEmpty(before.semantic);
   const expectedDocumentPaths = sortUniqueStrings(
-    before.semantic.documents.filter(document => entryByPath.has(documentStoragePath(before.semantic.version, document.file)) ||
+    before.semantic.documents.filter(document => entryByPath.get(documentStoragePath(before.semantic.version, document.file))?.state === "loaded" ||
       inheritedDocument(entryByPath.values(), before.semantic.version, document) === undefined)
       .map(document => documentStoragePath(before.semantic.version, document.file)),
     "before.semantic.documents",
@@ -6231,7 +6383,7 @@ function verifyNewProfileStorageConsistency(
   }
   for (const document of before.semantic.documents) {
     const ownPath = documentStoragePath(before.semantic.version, document.file);
-    const pathValue = entryByPath.has(ownPath) ? ownPath :
+    const pathValue = entryByPath.get(ownPath)?.state === "loaded" ? ownPath :
       inheritedDocument(entryByPath.values(), before.semantic.version, document)?.path ?? ownPath;
     const loaded = requireLoadedEntry(
       entryByPath.get(pathValue),
@@ -7151,9 +7303,16 @@ function materializeParsedSpecStorage(
   }
 
   const desired = new Map<string, Specs.StorageEntry>();
+  const previousFiles = new Set(before.semantic.documents.map(({ file }) => file));
+  const migrationOriginals = reusableMigrationDocuments(after.version, before.semantic.migration, after.migration);
   for (const document of after.documents) {
     const path = documentStoragePath(after.version, document.file);
-    const inherited = entryByPath.has(path) ? undefined : inheritedDocument(entryByPath.values(), after.version, document);
+    const beforeEntry = entryByPath.get(path);
+    const original = migrationOriginals.get(document.file);
+    const canInherit = after.migration === undefined || previousFiles.has(document.file) ||
+      (original !== undefined && matchesOriginalDocument(document, original));
+    const inherited = beforeEntry?.state === "loaded" || !canInherit
+      ? undefined : inheritedDocument(entryByPath.values(), after.version, document);
     if (inherited !== undefined) {
       if (!bytesEqual(inherited.bytes, Buffer.from(document.content, "utf8")))
         return specsFailure("SOURCE_INVALID", "inherited document content differs from its original bytes", "after.documents");
@@ -7178,14 +7337,13 @@ function materializeParsedSpecStorage(
         "after.documents",
       );
     }
-    if (!enumeratedPaths.has(path) && entryByPath.has(path)) {
+    if (!enumeratedPaths.has(path) && beforeEntry?.state === "loaded") {
       return specsFailure(
         "SOURCE_INVALID",
         `new document path ${path} is outside the complete root proof`,
         "before.storage.completeRoots",
       );
     }
-    const beforeEntry = entryByPath.get(path);
     const key: Specs.StorageKey = {
       role: "document",
       version: after.version,

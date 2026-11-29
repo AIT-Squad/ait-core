@@ -1,11 +1,19 @@
 import { createHash } from "node:crypto";
+import { TextDecoder } from "node:util";
 import { describe, expect, it, vi } from "vitest";
-import { materializeSources, resolveSources, selectDiscussionTargets } from "../src/context/sources.js";
+import { createSourceResolver, materializeSources, resolveSources, selectDiscussionTargets } from "../src/context/sources.js";
 import * as discussionSources from "../src/context/sources.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import * as chunkReaders from "../src/doc-model/chunk-parser.js";
-import { hashChangeBatch, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
-import { buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences, prepareDiscussionInput, type ArtifactSource } from "../src/new-model/codegen.js";
+import {
+  encodeIndexedGraph, encodeIndexedIndex, hashChangeBatch, hashIndexedRevisions, hashMutation, hashSnapshot, hashStorage,
+  materializeSpecStorage, projectIndexedDeltaBase, type GenerationReadSelection, type IndexedViewInput,
+  type SelectedGenerationView, type Specs,
+} from "../src/doc-model/schemas.js";
+import {
+  buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences, prepareDiscussionInput,
+  type ArtifactSource, type GenerationContext, type ReferencedGenerationContext,
+} from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { resolveRetiringBeforeSnapshot } from "../src/orchestration/generation-receipts.js";
 import { projectHistoricalSpecChange, proposeSpecChange } from "../src/specgraph/model.js";
@@ -2327,7 +2335,7 @@ describe("unit_codegen_prepare | v028_single_discussion_source_reuse", () => {
   });
 });
 
-const DIRECT_CONTEXT_VERSION: Protocol.VersionRef = { kind: "version", id: "v0.48" };
+const DIRECT_CONTEXT_VERSION: Protocol.VersionRef = { kind: "version", id: "v0.50" };
 
 const DIRECT_MIDDLE = "[FSD]-product-processing";
 
@@ -2336,6 +2344,12 @@ const DIRECT_LEAF = "[FSD]-product-processing-leaf";
 const DIRECT_TOP_PARENT = `${FSD_ROOT}:processing`;
 
 const DIRECT_MIDDLE_PARENT = `${DIRECT_MIDDLE}:boundary`;
+
+const DIRECT_PUBLIC_TYPES = `${DIRECT_MIDDLE}:types`;
+
+const DIRECT_MODULE_CONTRACT = "export function processLeaf(): ProcessingResult;\n";
+
+const DIRECT_TYPE_DECLARATION = "export type ProcessingResult = { value: string };\n";
 
 const DIRECT_WORK = `${DIRECT_LEAF}:work`;
 
@@ -2353,8 +2367,10 @@ const DIRECT_UNCHANGED = `${PRD_ROOT}:unchanged`;
 
 const DIRECT_ADDED = `${PRD_ROOT}:added`;
 
-function directContextFixture() {
-  const version = DIRECT_CONTEXT_VERSION;
+function directContextFixture({ version = DIRECT_CONTEXT_VERSION, providerTestBody = "Unselected provider unit criteria.\n" }: {
+  version?: Protocol.VersionRef;
+  providerTestBody?: string;
+} = {}) {
   const project = defaultProject();
   const suppliedChunk = (id: string, layer: Protocol.Layer, containingChunk: string | null,
     role: Specs.Chunk["role"], text: string): FixtureChunkDefinition =>
@@ -2376,7 +2392,8 @@ function directContextFixture() {
     [DIRECT_TOP_PARENT, "Top concrete processing responsibility.\n### 对外接口\n"],
   ]);
   const middle = moduleFile(DIRECT_MIDDLE, "Middle FSD navigation root body.\n", [
-    [DIRECT_MIDDLE_PARENT, "Middle concrete boundary responsibility.\n### 对外接口\n"],
+    [DIRECT_MIDDLE_PARENT, `Middle concrete boundary responsibility.\n### 对外接口\n${DIRECT_MODULE_CONTRACT}`],
+    [DIRECT_PUBLIC_TYPES, `Private notes about the shared type.\n### 对外接口\n${DIRECT_TYPE_DECLARATION}`],
   ]);
   const leaf = moduleFile(DIRECT_LEAF, "Leaf FSD tested root body.\n", [
     [DIRECT_WORK, "Leaf concrete implementation responsibility.\n### 对外接口\nexport function consumeValue(): string;\n"],
@@ -2391,7 +2408,7 @@ function directContextFixture() {
   const providerTest = `${providerRoot}:TEST`;
   const provider = fixtureDocument(`tdd/${providerRoot}.md`, version, "# Provider design\n", [
     suppliedChunk(providerRoot, "tdd", null, "root", "Unselected provider file design.\n"),
-    suppliedChunk(providerTest, "tdd", providerRoot, "test", "Unselected provider unit criteria.\n"),
+    suppliedChunk(providerTest, "tdd", providerRoot, "test", providerTestBody),
   ]);
   const testedPath = "src/direct-consumer.ts";
   const unitPath = "tests/direct-consumer.test.ts";
@@ -2424,13 +2441,17 @@ function directContextFixture() {
     ],
     testCoverage: [
       moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [`${DIRECT_MIDDLE}:TEST`]),
-      moduleCoverage(`${DIRECT_MIDDLE}:TEST`, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
+      moduleCoverage(`${DIRECT_MIDDLE}:TEST`, [DIRECT_MIDDLE_PARENT, DIRECT_PUBLIC_TYPES], [DIRECT_MODULE_TEST]),
       moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER], [], [DIRECT_UNIT_TEST, providerTest]),
       unitCoverage(DIRECT_UNIT_TEST, CONSUMER_TDD),
       unitCoverage(providerTest, providerRoot),
     ],
-    interfaceExports: [{ boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
-      symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) }],
+    interfaceExports: [
+      { boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
+        symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) },
+      { boundary: DIRECT_MIDDLE_PARENT, definition: DIRECT_PUBLIC_TYPES, implementation: DIRECT_PUBLIC_TYPES,
+        symbol: "ProcessingResult", contractSha256: sha256(DIRECT_MODULE_CONTRACT) },
+    ],
     dependencyUses: [{ consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
       boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] }],
   });
@@ -2446,7 +2467,78 @@ function directContextFixture() {
     top, middle, leaf, implementation, provider, testedPath, unitPath, modulePath, details, uses };
 }
 
-type ContextItem = Extract<ReturnType<typeof buildGenerationContext>, { ok: true }>["data"]["items"][number];
+function captureDirectGenerationView(snapshot: Specs.Snapshot,
+  selection: GenerationReadSelection = { files: [], chunks: [] }): SelectedGenerationView {
+  const { index, graph } = expectOk(projectIndexedDeltaBase(snapshot), "index the direct TEST fixture");
+  const empty = emptyMutation(snapshot.project, snapshot.version);
+  const layout = empty.storage.layout.view;
+  const pathFor = (file: Protocol.SpecFile) => `${layout.documentsRoot}/${file}`;
+  const documents = selection.files.map((file) => snapshot.documents.find((document) => document.file === file)!);
+  const origins = documents.map(({ file }) => ({ file, path: pathFor(file) }));
+  const sections = selection.chunks.map((id) => {
+    const { range, file } = index.chunks.find((chunk) => chunk.id === id)!;
+    const { source, content } = snapshot.chunks.find((chunk) => chunk.id === id)!;
+    return { source, content, range, originVersion: snapshot.version, originPath: pathFor(file) };
+  });
+  const graphBytes = expectOk(encodeIndexedGraph(graph), "encode the direct TEST graph");
+  const indexBytes = expectOk(encodeIndexedIndex(index), "encode the direct TEST index");
+  const readFiles = new Set([...selection.files, ...sections.map(({ source }) => source.file)]);
+  const physical: IndexedViewInput["physical"] = [
+    ...empty.storage.entries.filter(({ path }) => path !== layout.graphPath && path !== layout.indexPath)
+      .map((entry) => ({ path: entry.path, before: entry.state === "loaded"
+        ? { state: "loaded" as const, sha256: entry.sha256 } : { state: "absent" as const } })),
+    { path: layout.graphPath, before: { state: "loaded", sha256: sha256(graphBytes) } },
+    { path: layout.indexPath, before: { state: "loaded", sha256: sha256(indexBytes) } },
+    ...[...readFiles].map((file) => ({ path: pathFor(file), before: { state: "loaded" as const,
+      sha256: snapshot.documents.find((document) => document.file === file)!.sha256 } })),
+  ];
+  const view: IndexedViewInput = {
+    projection: "indexed/1", project: snapshot.project, version: snapshot.version, index, graph,
+    documents, origins, scope: { files: [...selection.files], ids: [] }, physical, history: empty.history,
+    policy: empty.policy, profileState: empty.profileState, business: { retiring: snapshot.retiring },
+  };
+  return { view: { ...view, ...expectOk(hashIndexedRevisions(view), "hash the selected generation view") }, sections };
+}
+
+function selectDirectGeneration(snapshot: Specs.Snapshot, target: Protocol.SpecFile, owner: Protocol.ChunkId,
+  prdChanges: NonNullable<discussionSources.ResolveInput["prdChanges"]>) {
+  const { view } = captureDirectGenerationView(snapshot);
+  const selection = expectOk(resolveSources({ mode: "generation-selection", view, target, owner, prdChanges }),
+    `select generation sources for ${owner}`);
+  const selected = captureDirectGenerationView(snapshot, selection);
+  const resolver = expectOk(createSourceResolver({ selected }), `read the selection for ${owner}`);
+  const selectedSources = expectOk(resolver.resolve({ profile: "generation", target, owner, prdChanges }),
+    `resolve the selected bundle for ${owner}`);
+  return { selected, selectedSources, owner, prdChanges };
+}
+
+type ContextItem = GenerationContext["items"][number];
+
+function expectDirectReferenceCarrier(inline: GenerationContext, referenced: ReferencedGenerationContext): void {
+  const { content: text, bytes, sha256: digest, ...expectedMetadata } = inline;
+  const { content, bytes: referenceBytes, sha256: referenceDigest, ...referenceMetadata } = referenced;
+  expect(referenceMetadata).toEqual(expectedMetadata);
+  expect(inline.complete).toBe(true);
+  const inlineBytes = Buffer.from(text, "utf8");
+  expect(bytes).toBe(inlineBytes.length);
+  expect(digest).toBe(sha256(inlineBytes));
+  expect(content.mode).toBe("generation-content-references");
+  const encoded = Buffer.from(JSON.stringify(content), "utf8");
+  expect(referenceBytes).toBe(encoded.length);
+  expect(referenceDigest).toBe(sha256(encoded));
+  const { texts, content_refs } = content;
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const reconstructed = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) => {
+    const source = Buffer.from(texts[text_index]!, "utf8");
+    expect(start_byte).toBeGreaterThanOrEqual(0);
+    expect(end_byte).toBeGreaterThanOrEqual(start_byte);
+    expect(end_byte).toBeLessThanOrEqual(source.length);
+    const range = source.subarray(start_byte, end_byte);
+    expect(() => decoder.decode(range)).not.toThrow();
+    return range;
+  }));
+  expect(reconstructed).toEqual(inlineBytes);
+}
 
 function expectDirectPrdChanges(items: ContextItem[], fixture: ReturnType<typeof directContextFixture>): void {
   const selected = items.filter((item) => item.source.file === PRD_FILE);
@@ -2508,19 +2600,57 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
     const tests = "// 当前测试\r\nexpect(read()).toBe('原断言');";
     const testedArtifact = { state: "loaded" as const, target: fixture.testedPath, content: source, sha256: sha256(source) };
     const existingTest = { state: "loaded" as const, target: fixture.unitPath, content: tests, sha256: sha256(tests) };
-    const unitInput = { snapshot, prdChanges, owner: DIRECT_UNIT_TEST, testedArtifact };
-    const implementations = expectOk(buildGenerationContext({ snapshot, prdChanges, owner: CONSUMER_TDD, artifact: testedArtifact }),
-      "ordinary TDD root generation");
-    const module = expectOk(buildGenerationContext({ snapshot, prdChanges, owner: DIRECT_MODULE_TEST,
-      artifact: { state: "absent", target: fixture.modulePath } }), "module TEST generation");
-    expect(implementations).toMatchObject({ owner: CONSUMER_TDD, ownerFile: CONSUMER_TDD_FILE, target: fixture.testedPath });
+    const implementationInput = selectDirectGeneration(snapshot, CONSUMER_TDD_FILE, CONSUMER_TDD, prdChanges);
+    const moduleInput = selectDirectGeneration(snapshot, fixture.leaf.document.file, DIRECT_MODULE_TEST, prdChanges);
+    const unitSelection = selectDirectGeneration(snapshot, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, prdChanges);
+    const unitInput = { ...unitSelection, testedArtifact };
+    const implementationRequest = { ...implementationInput, artifact: testedArtifact };
+    const moduleRequest = { ...moduleInput, artifact: { state: "absent" as const, target: fixture.modulePath } };
+    const implementations = expectOk(buildGenerationContext(implementationRequest), "ordinary TDD root generation from selected sources");
+    const module = expectOk(buildGenerationContext(moduleRequest), "module TEST generation from selected sources");
+    expectDirectReferenceCarrier(implementations,
+      expectOk(buildGenerationContentReferences(implementationRequest), "ordinary TDD references from the same selection"));
+    expectDirectReferenceCarrier(module,
+      expectOk(buildGenerationContentReferences(moduleRequest), "module TEST references with its shared type"));
+    expect(implementations).toMatchObject({ owner: CONSUMER_TDD, ownerFile: CONSUMER_TDD_FILE, tdd: CONSUMER_TDD_FILE,
+      target: fixture.testedPath, artifact: testedArtifact });
+    expect(implementations.testedArtifact).toBeUndefined();
+    expect(implementations.items).toContainEqual(expect.objectContaining({ projection: "document",
+      content: fixture.implementation.document.content, coveredChunks: fixture.implementation.chunks.map(({ source }) => source) }));
     expect(module).toMatchObject({ owner: DIRECT_MODULE_TEST, ownerFile: fixture.leaf.document.file, target: fixture.modulePath,
       artifact: { state: "absent", target: fixture.modulePath } });
+    expect(module.tdd).toBeUndefined();
     expect(module.testedArtifact).toBeUndefined();
+    expect(module.items.filter((item) => item.source.file === fixture.leaf.document.file)
+      .map((item) => item.source.chunk).sort()).toEqual([DIRECT_LEAF, DIRECT_MODULE_TEST].sort());
     expect(module.items.some((item) => item.source.file === CONSUMER_TDD_FILE)).toBe(false);
-    expect(module.items.filter((item) => item.source.file === fixture.leaf.document.file && item.projection === "full")
-      .map((item) => item.source).sort((a, b) => a.chunk.localeCompare(b.chunk))).toEqual(
-      fixture.leaf.chunks.map((chunk) => chunk.source).sort((a, b) => a.chunk.localeCompare(b.chunk)));
+    expect(module.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: fixture.middle.chunks.find(({ id }) => id === DIRECT_MIDDLE_PARENT)!.source,
+        projection: "public-interface", content: DIRECT_MODULE_CONTRACT, roles: expect.arrayContaining(["test"]) }),
+      expect.objectContaining({ source: fixture.middle.chunks.find(({ id }) => id === DIRECT_PUBLIC_TYPES)!.source,
+        projection: "public-interface", content: DIRECT_TYPE_DECLARATION, roles: expect.arrayContaining(["dependency", "test"]) }),
+    ]));
+    expect(module.content).not.toContain("Private notes about the shared type.");
+    expect(module.content).not.toContain("Leaf provider responsibility.");
+    expect(module.content).not.toContain("Leaf concrete implementation responsibility.");
+    expectDirectPrdChanges(module.items, fixture);
+    for (const [input, documents, navigation] of [
+      [implementationInput, [CONSUMER_TDD_FILE], [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]],
+      [moduleInput, [], [FSD_ROOT, DIRECT_MIDDLE]],
+      [unitInput, [CONSUMER_TDD_FILE], [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]],
+    ] as const) {
+      expect(input.selected.view.documents.map(({ file }) => file)).toEqual(documents);
+      const navigationRoots = new Set<string>(navigation);
+      expect(input.selected.sections.filter(({ source }) => navigationRoots.has(source.chunk))).toEqual([]);
+    }
+    expect(moduleInput.selected.sections.filter(({ source }) => source.chunk === DIRECT_LEAF)).toHaveLength(1);
+    const compatible = expectOk(buildGenerationContext({ snapshot, prdChanges, tdd: CONSUMER_TDD_FILE, artifact: testedArtifact }),
+      "the compatibility selector still binds the ordinary root artifact");
+    expect(compatible).toMatchObject({ tdd: CONSUMER_TDD_FILE, target: fixture.testedPath, artifact: testedArtifact });
+    expect(compatible).not.toHaveProperty("owner");
+    expect(compatible).not.toHaveProperty("ownerFile");
+    expect(expectFailure(buildGenerationContext({ snapshot, prdChanges, tdd: CONSUMER_TDD_FILE, artifact: existingTest }),
+      "the compatibility selector cannot pick the TEST artifact in the same document").code).toBe("TARGET_NOT_UNIQUE");
     expectNoDirectNavigationBody(module.items, [FSD_ROOT, DIRECT_MIDDLE]);
     expectNoDirectNavigationBody(implementations.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
     for (const root of [fixture.top.chunks[0]!, fixture.middle.chunks[0]!]) {
@@ -2536,7 +2666,7 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
     expect(discussion.relations).toEqual(expect.arrayContaining([fixture.details, fixture.uses]));
     expectNoDirectNavigationBody(discussion.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
     const provider = fixture.leaf.chunks.find((chunk) => chunk.id === DIRECT_PROVIDER)!;
-    for (const context of [implementations, module, discussion]) {
+    for (const context of [implementations, discussion]) {
       expectDirectPrdChanges(context.items, fixture);
       expect(context.items).toContainEqual(expect.objectContaining({ view: "current", projection: "public-interface",
         source: provider.source, content: DIRECT_PROVIDER_DECLARATION }));
@@ -2546,6 +2676,9 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
       const unit = expectOk(buildGenerationContext(input), `unit TEST generation for ${artifact.state} target`);
       expect(unit).toMatchObject({ owner: DIRECT_UNIT_TEST, ownerFile: CONSUMER_TDD_FILE, target: fixture.unitPath,
         artifact, testedArtifact });
+      expect(unit.tdd).toBeUndefined();
+      expect(unit.items).toContainEqual(expect.objectContaining({ source: fixture.leaf.chunks.find(({ id }) => id === DIRECT_WORK)!.source,
+        roles: expect.arrayContaining(["ancestor"]) }));
       expectNoDirectNavigationBody(unit.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
       expect(unit.items.filter((item) => item.source.file === CONSUMER_TDD_FILE)).toEqual([
         expect.objectContaining({ projection: "document", content: fixture.implementation.document.content,
@@ -2558,21 +2691,28 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
       }
       expect(unit.content.includes(tests)).toBe(artifact.state === "loaded");
       expect(unit.content.split("File implementation design root body.")).toHaveLength(2);
-      expect(unit.sha256).toBe(sha256(unit.content));
-      expect(unit.bytes).toBe(Buffer.byteLength(unit.content, "utf8"));
       const referenced = expectOk(buildGenerationContentReferences(input), "unit TEST generation with content references");
-      const { texts, content_refs } = referenced.content;
-      const reconstructed = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) =>
-        Buffer.from(texts[text_index]!, "utf8").subarray(start_byte, end_byte)));
-      expect(reconstructed).toEqual(Buffer.from(unit.content, "utf8"));
+      expectDirectReferenceCarrier(unit, referenced);
     }
-    expect(expectFailure(buildGenerationContext({ snapshot, prdChanges, owner: DIRECT_UNIT_TEST, artifact: existingTest }),
+    expect(expectFailure(buildGenerationContext({ ...unitSelection, artifact: existingTest }),
       "unit TEST requires its own tested artifact observation").code).toBe("SOURCE_MISSING");
     expect(expectFailure(buildGenerationContext({ ...unitInput, artifact: existingTest, testedArtifact: existingTest }),
-      "the test path cannot stand in for the implementation").code).toBe("TARGET_NOT_UNIQUE");
+      "the test path cannot stand in for the implementation").code).toBe("SOURCE_INVALID");
+    expect(expectFailure(buildGenerationContext({ ...unitInput, artifact: testedArtifact }),
+      "the tested implementation cannot become the TEST write target").code).toBe("SOURCE_INVALID");
     expect(expectFailure(buildGenerationContext({ ...unitInput, artifact: existingTest,
       testedArtifact: { ...testedArtifact, content: source.slice(0, -1) } }),
       "the complete tested implementation must match the recorded hash").code).toBe("STALE_INPUT");
+    const notYetWritten = { state: "absent", target: fixture.testedPath } as const;
+    const firstImplementation = expectOk(buildGenerationContext({ ...unitInput, artifact: existingTest, testedArtifact: notYetWritten }),
+      "unit TEST preserves the observed absence of its implementation");
+    expect(firstImplementation).toMatchObject({ target: fixture.unitPath, artifact: existingTest, testedArtifact: notYetWritten });
+    const readIssue: Protocol.Issue = { code: "READ_FAILED", severity: "block", message: "Fixture implementation could not be decoded." };
+    const unreadable = expectFailure(buildGenerationContext({ ...unitInput, artifact: existingTest,
+      testedArtifact: { state: "unreadable", target: fixture.testedPath, issue: readIssue } }),
+    "unit TEST propagates a read failure for its implementation");
+    expect(unreadable.code).toBe("READ_FAILED");
+    expect(unreadable.details?.issues).toContainEqual(readIssue);
     const wrongRoot = clone(snapshot);
     wrongRoot.chunks.find((chunk) => chunk.id === DIRECT_UNIT_TEST)!.containingChunk = `${CONSUMER_TDD}:internal`;
     const artifactIndex = snapshot.artifacts.findIndex((binding) => binding.owner === DIRECT_UNIT_TEST);
@@ -2583,39 +2723,68 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
     expect(invalidHash.error).toContain(reason);
     expect(invalidHash.details?.issues[0]?.field).toBe(`artifacts.${artifactIndex}.owner`);
 
-    const invalidContext = expectFailure(buildGenerationContext({ ...unitInput, snapshot: wrongRoot, artifact: existingTest }),
+    const invalidContext = expectFailure(buildGenerationContext({ snapshot: wrongRoot, prdChanges, owner: DIRECT_UNIT_TEST,
+      artifact: existingTest, testedArtifact }),
       "generation rejects the malformed TEST owner in the supplied snapshot");
     expect(invalidContext.code).toBe("SOURCE_INVALID");
     expect(invalidContext.error).toContain(reason);
     expect(invalidContext.details?.issues[0]?.field).toBe(`input.snapshot.artifacts.${artifactIndex}.owner`);
   });
 
+  it("rejects selected sources from a different owner, material capture, revision, or version", () => {
+    const fixture = directContextFixture();
+    const { current, testedPath, unitPath } = fixture;
+    const root = selectDirectGeneration(current, CONSUMER_TDD_FILE, CONSUMER_TDD, []);
+    const module = selectDirectGeneration(current, fixture.leaf.document.file, DIRECT_MODULE_TEST, []);
+    const unit = selectDirectGeneration(current, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, []);
+    const input = { ...unit, artifact: { state: "absent" as const, target: unitPath },
+      testedArtifact: { state: "absent" as const, target: testedPath } };
+    for (const selectedSources of [root.selectedSources, module.selectedSources]) {
+      const mismatch = expectFailure(buildGenerationContext({ ...input, selectedSources }), "reject another real owner's bundle");
+      expect(mismatch.code).toBe("SOURCE_INVALID");
+      expect(mismatch.error).toContain("different target, owner, or action");
+      expect(mismatch.details?.issues[0]?.field).toBe("input.bundle");
+    }
+    const shortened = { ...unit.selected, sections: unit.selected.sections.filter(({ source }) => source.chunk !== DIRECT_WORK) };
+    expect(shortened.sections).toHaveLength(unit.selected.sections.length - 1);
+    const mismatch = expectFailure(buildGenerationContext({ ...input, selected: shortened }), "reject a bundle from a different material capture");
+    expect(mismatch.code).toBe("SOURCE_INVALID");
+    expect(mismatch.error).toContain("file and section origins");
+    expect(mismatch.details?.issues[0]?.field).toBe("input.bundle");
+
+    const revised = directContextFixture({ providerTestBody: "Revised private provider unit criteria.\n" });
+    const laterVersion = directContextFixture({ version: { kind: "version", id: "v0.51" } });
+    for (const candidate of [revised, laterVersion]) {
+      const { selected } = selectDirectGeneration(candidate.current, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, []);
+      expect(selected.view.revision).not.toBe(unit.selected.view.revision);
+      expect(selected.sections.map(({ content }) => content)).toEqual(unit.selected.sections.map(({ content }) => content));
+      const stale = expectFailure(buildGenerationContext({ ...input, selected }), "reject a prior bundle despite equal selected text");
+      expect(stale.code).toBe("STALE_INPUT");
+      expect(stale.error).toContain("different snapshot revision");
+      expect(stale.details?.issues[0]?.field).toBe("input.bundle");
+    }
+  });
+
   it("reassembles exact UTF-8 bytes for shared and empty artifact texts", () => {
     const { current: snapshot, prdChanges, testedPath, unitPath } = directContextFixture();
+    const selectedInput = selectDirectGeneration(snapshot, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, prdChanges);
     for (const content of ["重复正文 Ω💡\r\n末尾没有换行", ""]) {
       const sha = sha256(content);
       const input = {
-        snapshot,
-        prdChanges,
-        owner: DIRECT_UNIT_TEST,
+        ...selectedInput,
         testedArtifact: { state: "loaded" as const, target: testedPath, content, sha256: sha },
         artifact: { state: "loaded" as const, target: unitPath, content, sha256: sha },
       };
       const inline = expectOk(buildGenerationContext(input), "build complete generation text");
       const referenced = expectOk(buildGenerationContentReferences(input), "build complete generation references");
-      const { mode, texts, content_refs } = referenced.content;
-      expect(mode).toBe("generation-content-references");
+      expectDirectReferenceCarrier(inline, referenced);
+      const { texts, content_refs } = referenced.content;
       expect(texts.filter((text) => text === content)).toHaveLength(1);
       const textIndex = texts.indexOf(content);
       expect(content_refs.filter((ref) => ref.text_index === textIndex)).toEqual([
         { text_index: textIndex, start_byte: 0, end_byte: Buffer.byteLength(content, "utf8") },
         { text_index: textIndex, start_byte: 0, end_byte: Buffer.byteLength(content, "utf8") },
       ]);
-      const encoded = Buffer.from(JSON.stringify(referenced.content), "utf8");
-      expect(referenced.bytes).toBe(encoded.length);
-      expect(referenced.sha256).toBe(sha256(encoded));
-      expect(Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) =>
-        Buffer.from(texts[text_index]!, "utf8").subarray(start_byte, end_byte)))).toEqual(Buffer.from(inline.content, "utf8"));
       expect(inline.testedArtifact).toEqual(input.testedArtifact);
       expect(inline.artifact).toEqual(input.artifact);
     }

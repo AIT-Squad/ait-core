@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { createCoreApi } from "../src/index.js";
+import { readPublicGenerationStatus } from "../src/api/read-models.js";
 import { executeOperation } from "../src/api/operations.js";
+import type { Specs } from "../src/doc-model/schemas.js";
+import * as Generation from "../src/orchestration/generation-receipts.js";
+import * as Snapshot from "../src/specgraph/snapshot.js";
+import * as Versioning from "../src/versioning/version-manager.js";
 import type * as T from "../src/index.js";
 
 const owned = new Set<string>(), version = "v1.0", prd = "[PRD]-consumer", file = "prd/[PRD]-consumer.md";
@@ -160,6 +165,77 @@ describe("unit_api_reads", () => {
     const corruptSummarySource = bytes(root);
     expect(await api.session.get()).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
     expect(bytes(root)).toEqual(corruptSummarySource);
+  }, 120_000);
+  it("reports current file drift separately from an immutable historical receipt", async () => {
+    const root = await active();
+    const docsRoot = path.join(root, "project-docs", "docs");
+    const project = { cwd: root, docsRoot, metaRoot: path.join(root, "project-docs", ".meta") };
+    const ref = { kind: "version", id: version } as const;
+    const snapshotResult = await Snapshot.readMutationSnapshot({ project, version: ref });
+    if (!snapshotResult.ok) throw new Error(snapshotResult.error);
+    const current = snapshotResult.data;
+    const versionResult = await Versioning.readVersionSnapshot({ project, version });
+    if (!versionResult.ok) throw new Error(versionResult.error);
+    const versionState = versionResult.data;
+    const tdd = "[TDD]-artifact", owner = tdd + ":TEST", ownerFile = "tdd/" + tdd + ".md";
+    const target = "tests/artifact.unit.mjs", absolute = path.join(root, target);
+    const original = "// bytes bound to the historical receipt\n", changed = original + "// current edit 雪\n";
+    const digest = (content: string): string => createHash("sha256").update(content).digest("hex");
+    const receiptHash = digest(original);
+    const historical: Specs.Snapshot = { ...current.semantic, graphSchema: "ait-specgraph/2",
+      artifacts: [{ owner, target }],
+      chunks: [...current.semantic.chunks,
+        { id: tdd, file: ownerFile, layer: "tdd", role: "root", containingChunk: null, title: "Artifact", content: "## Artifact\n",
+          summary: null, startLine: 1, source: { file: ownerFile, chunk: tdd, version: ref, sha256: digest("## Artifact\n") } },
+        { id: owner, file: ownerFile, layer: "tdd", role: "test", containingChunk: tdd, title: "TEST", content: "## TEST\n",
+          summary: null, startLine: 2, source: { file: ownerFile, chunk: owner, version: ref, sha256: digest("## TEST\n") } }],
+    };
+    const identity = { owner, ownerFile, target, version: ref, artifactAction: "write", active: true,
+      createdAt: versionState.createdAt } as const;
+    const records: Generation.Records = {
+      deliveries: [{ ...identity, id: "fixture-delivery", sourceRevision: historical.revision, contextSha256: historical.revision,
+        beforeArtifactSha256: null, beforeRestoreRef: "fixture-before" }],
+      receipts: [{ ...identity, id: "fixture-receipt", deliveryId: "fixture-delivery", artifactSha256: receiptHash }],
+      reuses: [], check: { passed: true, issues: [], fingerprint: historical.revision },
+      ledger: { project, version, kind: "generation", records: [], invalidations: [], activeIds: [],
+        index: { path: "project-docs/.meta/evidence/generation/index.json", before: { state: "absent" } },
+        fingerprint: historical.revision },
+    };
+    fs.mkdirSync(path.dirname(absolute), { recursive: true });
+    fs.writeFileSync(absolute, original, "utf8");
+
+    // Supply the validated historical facts at the unit boundary and read the working file from disk.
+    const versionRead = vi.spyOn(Versioning, "readVersionSnapshot").mockResolvedValue({ ok: true,
+      data: { ...versionState, phase: "merged", mergedAt: versionState.createdAt } });
+    const finalRead = vi.spyOn(Versioning, "readFinalAcceptanceSources").mockResolvedValue({ ok: true, data: {
+      version, instanceId: "fixture-instance", snapshot: { ...current, semantic: historical },
+      acceptance: { ran: false, passed: true, exitCode: null, evidence: [], changedFiles: [], issues: [] },
+    } });
+    const generationRead = vi.spyOn(Generation, "readGenerationRecords").mockResolvedValue({ ok: true, data: records });
+    try {
+      const cases = [
+        { write: () => {}, artifactState: "loaded", artifactHash: receiptHash, finding: null },
+        { write: () => fs.writeFileSync(absolute, changed, "utf8"), artifactState: "loaded", artifactHash: digest(changed),
+          finding: "GENERATION_ARTIFACT_CHANGED" },
+        { write: () => fs.unlinkSync(absolute), artifactState: "absent", artifactHash: null, finding: "GENERATION_ARTIFACT_MISSING" },
+        { write: () => fs.mkdirSync(absolute), artifactState: "unreadable", artifactHash: null, finding: "GENERATION_ARTIFACT_UNREADABLE" },
+      ];
+      for (const { write, artifactState, artifactHash, finding } of cases) {
+        write();
+        const before = bytes(root);
+        const status = await readPublicGenerationStatus(project, { version, ownerChunkId: owner });
+        expect(status).toMatchObject({ version, items: [{ owner_chunk_id: owner, owner_file: ownerFile, owner_kind: "tdd-test",
+          target_file: target, delivery_present: true, receipt_present: true, artifact_state: artifactState,
+          artifact_sha256: artifactHash, receipt_artifact_sha256: receiptHash }] });
+        expect(status.items[0]!.findings.map(({ code }) => code)).toEqual(finding === null ? [] : [finding]);
+        expect(generationRead).toHaveBeenLastCalledWith({ project, version: ref, mode: "historical", target });
+        expect(bytes(root)).toEqual(before);
+      }
+    } finally {
+      generationRead.mockRestore();
+      finalRead.mockRestore();
+      versionRead.mockRestore();
+    }
   }, 120_000);
   it("exposes capability promises and real package metadata without claiming a migration", async () => {
     const root = await initialized(), before = bytes(root), result = await executeOperation(root, "governance.getPolicy", undefined);

@@ -1,6 +1,6 @@
 /** [TDD]-atomic_io:TEST — real file state and finite write set behavior. */
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -159,6 +159,150 @@ describe("unit_atomic_io", () => {
       });
     expect(await readBytes({ scope: { root }, path: "../outside.bin" }))
       .toMatchObject({ ok: false, code: "INVALID_PATH" });
+
+    const range = { startByte: 0, endByte: 2 };
+    expect(await readBytes({ scope: { root }, path: "missing.bin", range }))
+      .toEqual({ ok: true, data: { state: "absent" } });
+    expect(await readBytes({ scope: { root }, path: "directory-not-file", range }))
+      .toMatchObject({
+        ok: true,
+        data: { state: "unreadable", issue: { code: "READ_FAILED", file: "directory-not-file" } },
+      });
+    expect(await readBytes({ scope: { root }, path: "../outside.bin", range }))
+      .toMatchObject({ ok: false, code: "INVALID_PATH" });
+  });
+
+  it("reads and hashes only the requested raw bytes, including an empty range at EOF", async () => {
+    const root = mkTmp();
+    const file = "sections.md";
+    const target = path.join(root, file);
+    const prefix = Buffer.from("## Root\r\nBefore 前", "utf8");
+    const selected = Buffer.from("\r\n## Selected\r\n雪🙂\0\r\n", "utf8");
+    const suffix = Buffer.from("后\r\n## Neighbor\r\n", "utf8");
+    const contents = Buffer.concat([prefix, selected, suffix]);
+    fs.writeFileSync(target, contents);
+
+    // Both boundaries are inside UTF-8 characters.
+    const range = { startByte: prefix.length - 1, endByte: prefix.length + selected.length + 1 };
+    const expected = contents.subarray(range.startByte, range.endByte);
+    const reads: { position: number; length: number; bytesRead: number }[] = [];
+    const handleReadFiles: string[] = [];
+    const originalOpen = mutableFs.promises.open;
+    const wholeFileRead = vi.spyOn(mutableFs.promises, "readFile");
+    const open = vi.spyOn(mutableFs.promises, "open").mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args);
+      if (path.resolve(String(args[0])) !== target) return handle;
+      const originalRead = handle.read.bind(handle) as typeof handle.read;
+      handle.read = (async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+        const result = await originalRead(buffer, offset, length, position);
+        reads.push({ position, length, bytesRead: result.bytesRead });
+        return result;
+      }) as typeof handle.read;
+      const originalReadFile = handle.readFile;
+      handle.readFile = ((...readArgs: unknown[]) => {
+        handleReadFiles.push(target);
+        return Reflect.apply(originalReadFile, handle, readArgs);
+      }) as typeof handle.readFile;
+      return handle;
+    });
+
+    try {
+      expect(await readBytes({ scope: { root }, path: file, range })).toEqual({
+        ok: true,
+        data: { state: "loaded", bytes: new Uint8Array(expected), sha256: rawSha256(expected) },
+      });
+      let nextByte = range.startByte;
+      for (const { position, length, bytesRead } of reads) {
+        expect(position).toBe(nextByte);
+        expect(position + length).toBeLessThanOrEqual(range.endByte);
+        expect(bytesRead).toBeGreaterThan(0);
+        nextByte += bytesRead;
+      }
+      expect(nextByte).toBe(range.endByte);
+
+      const callsForSelectedBytes = reads.length;
+      const eof = contents.length;
+      const empty = new Uint8Array(0);
+      expect(await readBytes({ scope: { root }, path: file, range: { startByte: eof, endByte: eof } }))
+        .toEqual({ ok: true, data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) } });
+      expect(reads).toHaveLength(callsForSelectedBytes);
+      expect(wholeFileRead).not.toHaveBeenCalled();
+      expect(handleReadFiles).toEqual([]);
+    } finally {
+      open.mockRestore();
+      wholeFileRead.mockRestore();
+    }
+  });
+
+  it("rejects malformed ranges and identifies a file when its selected range exceeds EOF", async () => {
+    const root = mkTmp();
+    const file = "bounded.bin";
+    const contents = Buffer.from("A雪Z", "utf8");
+    fs.writeFileSync(path.join(root, file), contents);
+
+    const unsafe = Number.MAX_SAFE_INTEGER + 1;
+    const malformed = [
+      { startByte: -1, endByte: 0 },
+      { startByte: 2, endByte: 1 },
+      { startByte: 0.5, endByte: 2 },
+      { startByte: 0, endByte: 1.5 },
+      { startByte: unsafe, endByte: unsafe },
+      { startByte: 0, endByte: unsafe },
+      { startByte: 0, endByte: Infinity },
+      { startByte: "0", endByte: 1 },
+      { startByte: 0 },
+      { startByte: 0, endByte: 1, extra: true },
+      null,
+    ];
+    type ByteRange = NonNullable<Parameters<typeof readBytes>[0]["range"]>;
+    for (const range of malformed) {
+      expect(await readBytes({ scope: { root }, path: file, range: range as ByteRange }))
+        .toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    }
+
+    const beyondEof = contents.length + 1;
+    for (const startByte of [1, beyondEof]) {
+      expect(await readBytes({ scope: { root }, path: file, range: { startByte, endByte: beyondEof } }))
+        .toMatchObject({
+          ok: true,
+          data: { state: "unreadable", issue: { code: "READ_FAILED", file, severity: "block" } },
+        });
+    }
+  });
+
+  it("reports a short positional read when the file shrinks after its size is checked", async () => {
+    const root = mkTmp();
+    const file = "short.bin";
+    const target = path.join(root, file);
+    const contents = Buffer.from("A雪Z", "utf8");
+    fs.writeFileSync(target, contents);
+
+    const originalOpen = mutableFs.promises.open;
+    const open = vi.spyOn(mutableFs.promises, "open").mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args);
+      if (path.resolve(String(args[0])) !== target) return handle;
+      const originalStat = handle.stat;
+      handle.stat = (async (...statArgs: unknown[]) => {
+        const stat = await Reflect.apply(originalStat, handle, statArgs);
+        fs.truncateSync(target, 2);
+        return stat;
+      }) as typeof handle.stat;
+      return handle;
+    });
+
+    try {
+      expect(await readBytes({
+        scope: { root },
+        path: file,
+        range: { startByte: 1, endByte: contents.length },
+      })).toMatchObject({
+        ok: true,
+        data: { state: "unreadable", issue: { code: "READ_FAILED", file, severity: "block" } },
+      });
+      expect(fs.statSync(target).size).toBe(2);
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it("checks real link containment at entry without following an out-of-scope target", async () => {
@@ -179,6 +323,15 @@ describe("unit_atomic_io", () => {
     if (!loaded.ok || loaded.data.state !== "loaded") throw new Error("Expected the in-scope bytes");
     expect(Buffer.from(loaded.data.bytes)).toEqual(insideBytes);
     expect(await readBytes({ scope: { root }, path: "outside-link/payload.bin" }))
+      .toMatchObject({ ok: false, code: "INVALID_PATH" });
+
+    const range = { startByte: 1, endByte: 4 };
+    const selected = insideBytes.subarray(range.startByte, range.endByte);
+    expect(await readBytes({ scope: { root }, path: "inside-link/payload.bin", range })).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: new Uint8Array(selected), sha256: rawSha256(selected) },
+    });
+    expect(await readBytes({ scope: { root }, path: "outside-link/payload.bin", range }))
       .toMatchObject({ ok: false, code: "INVALID_PATH" });
     expect(() => ensureWithin(root, "outside-link/payload.bin")).toThrow(PathOutsideProjectError);
     expect(await commitWriteSet({

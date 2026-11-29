@@ -206,6 +206,46 @@ function checkDocumentedRoutes(file: typeof CLI_DOC): void {
   }
 }
 
+function checkDocumentedGeneration(file: typeof CLI_DOC): void {
+  const contracts = [
+    ["codegen prepare", "--version <v>", /可省略.*默认项目唯一活动版本.*显式.*同一个活动版本/u],
+    ["codegen prepare", "成功data", /bundle_path:string.*仓外绝对路径.*sha256:string.*bytes:number.*version:string.*target_file:string.*source_file:string.*generation_token:string/u],
+    ["codegen prepare", "交付准入", /普通写入.*已批准退役.*唯一活动版本.*TDD 层已有效确认.*继承设计/u],
+    ["codegen prepare", "版本和阶段错误",
+      /无活动版本.*NO_ACTIVE_VERSION.*多个活动版本.*ACTIVE_VERSION_CONFLICT/u,
+      /基线.*已合入版本.*PHASE_NOT_OPEN.*不存在.*VERSION_NOT_FOUND.*TDD_NOT_CONFIRMED/u,
+      /读取生成正文前.*交付文件和记录均未写入.*无令牌/u],
+    ["codegen prepare", "/2 普通 TDD 根", /owner_chunk_id:string.*owner_file:string.*owner_kind:"tdd-root".*tdd_root:string/u],
+    ["codegen prepare", "交付正文与写入范围",
+      /模块验收取得所属 FSD 根.*自己的 TEST 判据.*模块公开能力的调用契约.*必要类型.*验收文件现状/u,
+      /子模块 TEST 和文件单测按 ID 参与调度.*正文不作为本模块的生成依据/u],
+    ["codegen receipt", "--generation-token <token>", /必填字符串.*原样.*本次成功 (?:codegen )?prepare.*data\.generation_token/u],
+    ["codegen receipt", "--artifact-action delete", /省略.*普通写入.*退役.*delete.*当次交付/u],
+    ["codegen receipt", "登记准入", /普通写入和退役.*唯一活动版本.*TDD 层已有效确认.*先核对活动版本和阶段.*再核对令牌/u],
+    ["codegen receipt", "版本和阶段错误",
+      /无活动版本.*NO_ACTIVE_VERSION.*多个活动版本.*ACTIVE_VERSION_CONFLICT.*TDD_NOT_CONFIRMED.*核验制品前.*回执未登记/u,
+      /基线.*已合入版本.*已被替换的交付令牌.*拒绝/u],
+    ["codegen receipt", "成功data",
+      /普通回执.*version:string.*target_file:string.*bundle_sha256:string.*artifact_sha256:string.*generated_at:string/u,
+      /删除回执.*artifact_action:"delete".*artifact_state:"absent".*before_artifact_sha256:string.*deleted_at:string/u],
+    ["codegen receipt", "结果属主", /owner_chunk_id.*owner_file.*owner_kind.*普通根.*tdd_root.*两类 TEST 省略.*旧绑定.*真实 tdd_root/u],
+    ["codegen receipt", "副作用/错误/重试", /实际文件字节计算 SHA-256.*删除回执核实该路径不存在.*相同有效令牌与相同目标结果可重复登记/u],
+    ["codegen verify", "定位失败文件", /target_file.*code.*message.*owner_chunk_id.*tdd_root.*codegen prepare.*历史发现.*原文件绑定/u],
+    ["codegen verify", "副作用/错误/重试", /只读.*历史绑定与current drift分开/u],
+    ["acceptance show", "成功data", /required_runs\[\].*test_chunk.*同版图查唯一测试文件.*省略 test_tdd_root.*旧图.*真实测试 TDD 根/u],
+  ] as const;
+  for (const [command, label, ...rules] of contracts) {
+    const row = documentedMethodRow(file, command, label);
+    for (const rule of rules) expect(row, `${command} · ${label}`).toMatch(rule);
+  }
+
+  const text = document(file);
+  expect(text).toMatch(/已合入版本可用实际版本 ID[^\n]*specgraph export --version <v>[^\n]*version status <v>[^\n]*codegen verify --version <v>/u);
+  expect(text).toMatch(/历史测试制品的原属主仍是该版的测试 TDD 根/u);
+  expect(text).toMatch(/叶模块、父模块和根模块[^\n]*黑盒验收[^\n]*公开调用[^\n]*各自实际执行的结果/u);
+  expect(text).toMatch(/child_tests[^\n]*unit_targets[^\n]*执行前置[^\n]*subjects[^\n]*要验证的能力/u);
+}
+
 function flagNames(object: ts.ObjectLiteralExpression): string[] {
   return object.properties.filter(ts.isPropertyAssignment).map((flag) => propertyName(flag.name));
 }
@@ -352,6 +392,8 @@ function exerciseDocumentedCli(analyzeExample: string): void {
     runs: [{ id: "module_report", scenario_chunk: module }],
   });
   const graphExport = (...args: string[]) => invoke<SpecGraph>("specgraph", "export", ...args);
+  const preparation = (owner: string, ...options: string[]) => ["codegen", "prepare", owner, ...options];
+  const registration = (token: string) => ["codegen", "receipt", "--generation-token", token];
   try {
     fs.mkdirSync(cwd);
     fs.mkdirSync(home);
@@ -430,6 +472,7 @@ function exerciseDocumentedCli(analyzeExample: string): void {
       add(tdd, tddFile, null, "UTF-8 report implementation", "Write 报告：雪🌏 with one LF."),
       add(unit, tddFile, tdd, "Report unit TEST", "1. WHEN generated THEN check its complete bytes."),
     ], tddGraph);
+    reject(preparation(tdd), "TDD_NOT_CONFIRMED");
     invoke("tdd", "confirm");
 
     const exported = graphExport("--version", version);
@@ -447,19 +490,29 @@ function exerciseDocumentedCli(analyzeExample: string): void {
     const gatedBody = testBody + 'if (process.argv.includes("--retry") && !fs.existsSync(' + JSON.stringify(retryGate) + ')) process.exitCode = 7;\n';
     const bodies = new Map([[implementation, report], [unitFile, gatedBody], [moduleFile, testBody]]);
     type Delivery = { bundle_path: string; bytes: number; sha256: string; generation_token: string; target_file: string;
-      owner_chunk_id: string; owner_kind: string; owner_file: string; tdd_root?: string };
+      owner_chunk_id: string; owner_kind: string; owner_file: string; tdd_root?: string; version: string; source_file: string };
     const verification = () => invoke<GenerationVerification>("codegen", "verify", "--version", version);
-    expect(verification().findings).toEqual(expect.arrayContaining([expect.objectContaining({ target_file: unitFile, owner_chunk_id: unit })]));
+    const unitFinding = verification().findings.find(({ target_file }) => target_file === unitFile);
+    expect(unitFinding).toMatchObject({ owner_chunk_id: unit, owner_file: tddFile, owner_kind: "tdd-test",
+      code: expect.any(String), message: expect.any(String) });
+    expect(unitFinding).not.toHaveProperty("tdd_root");
     const orderedOwners = [...owners].sort((left, right) => Number(right.chunk_id === tdd) - Number(left.chunk_id === tdd));
+    let implementationToken: string | undefined;
     for (const node of orderedOwners) {
       const binding = node.metadata.artifact_binding as { target: string };
-      const prepare = ["codegen", "prepare", node.chunk_id, "--version", version];
-      const mode = node.chunk_id === tdd ? [] : ["--content-mode", "references"];
-      const delivery = invoke<Delivery>(...prepare, ...mode);
-      expect(delivery).toMatchObject({ owner_chunk_id: node.chunk_id, owner_file: node.file, target_file: binding.target,
-        owner_kind: node.chunk_id === tdd ? "tdd-root" : node.type + "-test" });
-      if (node.chunk_id === tdd) expect(delivery.tdd_root).toBe(tdd);
+      const ordinary = node.chunk_id === tdd;
+      const mode = ordinary ? [] : ["--version", version, "--content-mode", "references"];
+      const delivery = invoke<Delivery>(...preparation(node.chunk_id, ...mode));
+      const owner = { owner_chunk_id: node.chunk_id, owner_file: node.file,
+        owner_kind: ordinary ? "tdd-root" : node.type + "-test" };
+      expect(delivery).toMatchObject({ ...owner, version, target_file: binding.target,
+        generation_token: expect.stringMatching(/\S/u) });
+      if (ordinary) expect(delivery.tdd_root).toBe(tdd);
       else expect(delivery).not.toHaveProperty("tdd_root");
+      expect(path.isAbsolute(delivery.bundle_path)).toBe(true);
+      const bundleFromProject = path.relative(cwd, delivery.bundle_path);
+      expect(path.isAbsolute(bundleFromProject) || bundleFromProject.split(path.sep)[0] === "..").toBe(true);
+      expect(path.normalize(delivery.source_file).endsWith(path.sep + path.normalize(node.file))).toBe(true);
       const bytes = fs.readFileSync(delivery.bundle_path);
       expect(bytes.length).toBe(delivery.bytes);
       expect(createHash("sha256").update(bytes).digest("hex")).toBe(delivery.sha256);
@@ -501,13 +554,17 @@ function exerciseDocumentedCli(analyzeExample: string): void {
       const artifact = path.join(cwd, delivery.target_file);
       fs.mkdirSync(path.dirname(artifact), { recursive: true });
       fs.writeFileSync(artifact, body);
-      expect(invoke("codegen", "receipt", "--generation-token", delivery.generation_token)).toMatchObject({
-        owner_chunk_id: node.chunk_id, target_file: delivery.target_file, bundle_sha256: delivery.sha256,
-      });
+      const receipt = invoke(...registration(delivery.generation_token));
+      expect(receipt).toMatchObject({ ...owner, version, target_file: delivery.target_file, bundle_sha256: delivery.sha256,
+        artifact_sha256: createHash("sha256").update(body, "utf8").digest("hex"), generated_at: expect.any(String) });
+      if (ordinary) expect(receipt).toHaveProperty("tdd_root", tdd);
+      else expect(receipt).not.toHaveProperty("tdd_root");
+      if (ordinary) implementationToken = delivery.generation_token;
     }
-    expect(verification()).toMatchObject({ passed: true, findings: [] });
+    const verified = verification();
+    expect(verified).toMatchObject({ passed: true, findings: [] });
 
-    const required = invoke<{ layered: { required_runs: { id: string; test_chunk: string }[] } }>("acceptance", "show");
+    const required = invoke<{ layered: { required_runs: { id: string; test_chunk: string; test_tdd_root?: string }[] } }>("acceptance", "show");
     const unitRunIds = ["unit_report", "unit_retry"];
     const requiredRunIds = [...unitRunIds, "module_report"].sort();
     expect(required.layered.required_runs.map(({ id }) => id).sort()).toEqual(requiredRunIds);
@@ -515,6 +572,7 @@ function exerciseDocumentedCli(analyzeExample: string): void {
       ...unitRunIds.map((id) => expect.objectContaining({ id, test_chunk: unit })),
       expect.objectContaining({ id: "module_report", test_chunk: module }),
     ]));
+    for (const run of required.layered.required_runs) expect(run).not.toHaveProperty("test_tdd_root");
     const plan = { protocol, version, runs: required.layered.required_runs.map(({ id, test_chunk }) => ({
       id, testChunkId: test_chunk,
       command: id === "unit_retry" ? "node " + unitFile + " --retry" : id === "module_report" ? "node --test " + moduleFile : undefined,
@@ -557,10 +615,24 @@ function exerciseDocumentedCli(analyzeExample: string): void {
     invoke("version", "merge", version);
     const history = invoke<{ acceptance: { evidence: unknown[] } }>("version", "status", version, "--inspect");
     expect(history.acceptance.evidence).toEqual(confirmed.layered?.evidence);
+    const historicalGraph = graphExport("--version", version);
+    const historicalReceipts = verification();
+    expect(historicalReceipts).toMatchObject({ passed: true, findings: [] });
+    if (implementationToken === undefined) throw new Error("The implementation delivery did not return its token");
+    reject(preparation(tdd), "NO_ACTIVE_VERSION");
+    reject(registration(implementationToken), "NO_ACTIVE_VERSION");
 
     const baseline = graphExport();
     const opened = invoke<{ version: string }>("version", "create", "v0.2");
+    reject(preparation(tdd, "--version", "baseline"), "PHASE_NOT_OPEN");
+    reject(preparation(tdd, "--version", version), "PHASE_NOT_OPEN");
+    reject(preparation(tdd, "--version", "v0.99"), "VERSION_NOT_FOUND");
+    reject(registration(implementationToken), "TDD_NOT_CONFIRMED");
     const inherited = graphExport("--version", opened.version);
+    expect(graphExport()).toEqual(baseline);
+    expect(graphExport("--version", "baseline")).toEqual(baseline);
+    expect(graphExport("--version", version)).toEqual(historicalGraph);
+    expect(verification()).toEqual(historicalReceipts);
     expect(inherited.specs.map(({ chunk_id }) => chunk_id).sort()).toEqual(baseline.specs.map(({ chunk_id }) => chunk_id).sort());
     expect(inherited.edges.map(({ rel }) => rel).sort()).toEqual(baseline.edges.map(({ rel }) => rel).sort());
     const next = discussion(prdArgs, prdAnalyze);
@@ -611,6 +683,7 @@ describe("unit_cli_docs", () => {
     const file = CLI_DOC;
     checkDocumentedRoutes(file);
     checkDocumentedLayerConfirmations(file);
+    checkDocumentedGeneration(file);
     for (const command of ["prd create", "fsd create", "fsd decompose", "tdd create"]) {
       const mode = documentedMethodRow(file, command, "analyze JSON 的 contentMode");
       expect(mode).toMatch(/默认.*inline.*references/u);
@@ -633,7 +706,6 @@ describe("unit_cli_docs", () => {
     expect(documentedMethodRow(file, "codegen prepare", "<ownerChunkId>")).toMatch(/specgraph export.*普通 TDD 根.*FSD 模块 TEST.*TDD 单测 TEST/u);
     expect(documentedMethodRow(file, "codegen prepare", "/2 直接 TEST")).toMatch(/owner_chunk_id.*owner_file.*owner_kind.*fsd-test.*tdd-test.*省略.*tdd_root/u);
     expect(documentedMethodRow(file, "codegen prepare", "原图 TDD")).toMatch(/tdd_root.*原版实际文件属主.*省略.*owner_\*/u);
-    expect(documentedMethodRow(file, "codegen receipt", "--generation-token <token>")).toMatch(/必填字符串.*本次成功 prepare.*data\.generation_token/u);
     for (const [method, selection] of [["fsd create", /已确认 PRD[^。]*图关系/u],
       ["fsd decompose", /父职责[^。]*模块树[^。]*已确认 PRD/u],
       ["tdd create", /已确认 FSD[^。]*模块 TEST/u]] as const) {
@@ -675,7 +747,31 @@ describe("unit_cli_docs", () => {
     for (const term of ["--evolution-file", "--migration-file", "--review-file", "--review-context", "--plan-file", "--rollback-file", "--include-review-context", "--artifact-action delete", "expected-fingerprint", "stdout", "stderr", "baseline-summary"]) expect(text).toContain(term);
     const scripts = fences(text).filter((fence) => fence.language === "powershell" && fence.text.includes("function Apply-Spec")); expect(scripts).toHaveLength(1);
     expect(scripts[0]!.text).not.toMatch(/import.*ait-core|createCoreApi|\.meta[/\\].*Set-Content/);
-    expect(scripts[0]!.text).toContain("$context.context_token"); expect(scripts[0]!.text).toContain("$delivery.generation_token");
+    const workflow = scripts[0]!.text;
+    expect(workflow).toContain("$context.context_token");
+    const steps = [
+      "$opened=Invoke-Ait @('version','create',$Version)",
+      "$openingGraph=Invoke-Ait @('specgraph','export','--version',$opened.version",
+      "$tddConfirmed=Invoke-Ait @('tdd','confirm')",
+      "$generationGraph=Invoke-Ait @('specgraph','export','--version',$Version)",
+      "$_.metadata.artifact_binding.owner -ceq $_.chunk_id",
+      "$prepareArgs=@('codegen','prepare',$task.id",
+      "$bundle = Read-AitGenerationBundle $delivery $testedFile",
+      "$receiptArgs=@('codegen','receipt','--generation-token',$delivery.generation_token)",
+      "$null=Invoke-Ait $receiptArgs",
+      "$verified=Invoke-Ait @('codegen','verify','--version',$Version)",
+      "$requirements=Invoke-Ait @('acceptance','show')",
+      "@('acceptance','set'",
+      "$tested=Invoke-Ait @('acceptance','run')",
+      "$confirmed=Confirm-Current $Version",
+      "$merged=Invoke-Ait @('version','merge',$Version)",
+    ];
+    let previous = -1;
+    for (const step of steps) {
+      const current = workflow.indexOf(step, previous + 1);
+      expect(current, step).toBeGreaterThan(previous);
+      previous = current;
+    }
     expect(documentedMethodRow(CLI_DOC, "version revert", "按实际属主回退")).toMatch(/ownerChunkIds.*普通 TDD 根.*FSD TEST.*TDD TEST/u);
     expect(documentedMethodRow(CLI_DOC, "version revert", "按 TDD 根回退")).toMatch(/tddRootIds.*旧图.*ownerChunkIds.*互斥/u);
     expect(documentedMethodRow(CLI_DOC, "version revert", "--expected-fingerprint <sha>")).toMatch(/可省略.*真实预览.*SHA-256.*STALE_INPUT/u);

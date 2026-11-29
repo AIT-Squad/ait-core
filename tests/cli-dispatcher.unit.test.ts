@@ -9,10 +9,11 @@ import { dispatch, runCli } from "../src/cli/dispatcher.js";
 import { createCoreApi } from "../src/index.js";
 import type { ApiResult, CoreApi, CoreResult, Decision, DeliveryPointer, GraphChanges, RollbackScope, SpecGraph, TextRef } from "../src/index.js";
 
-let tmpDirs: string[] = [];
+const fixtureRoot = fs.realpathSync(os.tmpdir());
+const tmpDirs: string[] = [];
 
 function mkTmp(): string {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-cli-"));
+	const dir = fs.mkdtempSync(path.join(fixtureRoot, "ait-cli-"));
 	tmpDirs.push(dir);
 	return dir;
 }
@@ -20,14 +21,17 @@ function mkTmp(): string {
 afterEach(() => {
 	for (const dir of tmpDirs) {
 		try {
-			if (path.dirname(path.resolve(dir)) !== path.resolve(os.tmpdir()) || !/^(ait-cli-|ait-codegen-)/.test(path.basename(dir))) throw new Error(`Unsafe CLI fixture cleanup: ${dir}`);
-			fs.rmSync(dir, { recursive: true, force: true });
+			const resolved = fs.realpathSync(dir);
+			if (resolved !== dir || path.dirname(resolved) !== fixtureRoot || !path.basename(resolved).startsWith("ait-cli-")) {
+				throw new Error(`Unsafe CLI fixture cleanup: ${dir}`);
+			}
+			fs.rmSync(resolved, { recursive: true, force: true });
 		} catch (err) {
 			// 清理失败仅告警不 fail（Windows 文件锁容忍）。
 			console.warn(`afterEach 清理失败（忽略）: ${dir}`, err);
 		}
 	}
-	tmpDirs = [];
+	tmpDirs.length = 0;
 });
 
 function inProject<T>(cwd: string, work: () => T): T {
@@ -197,6 +201,13 @@ function makeBaselineSkeleton(tddBody?: string): string {
 	return dir;
 }
 
+function writeLegacyVersionIndex(project: string, version: string, status: "committed" | "merged"): void {
+	fs.writeFileSync(path.join(project, "project-docs", ".meta", `chunks-index-${version}.yaml`), JSON.stringify({
+		version_name: version, status,
+		chunks: [{ id: "[TDD]-demo", file: "tdd/[TDD]-demo", heading: "demo TDD", level: 2, action: "modify", state: "committed" }],
+	}));
+}
+
 function cliBasicEnvironment(home: string): NodeJS.ProcessEnv {
 	const env = { ...process.env };
 	for (const key of Object.keys(env)) if (/^GIT_/i.test(key)) delete env[key];
@@ -302,38 +313,115 @@ describe("unit_cli_dispatcher", () => {
 		expect(digestTree(project)).toEqual(before);
 	});
 
-	it("uses the original TDD selector with a legacy graph and rejects invalid content modes", async () => {
+	it("rejects generation without an active legacy version and rejects invalid content modes", async () => {
 		const project = makeBaselineSkeleton();
 		const id = "[TDD]-demo";
-		const root = fs.realpathSync(os.tmpdir());
-		const result = apiData(await dispatchIn(project, ["codegen", "prepare", id, "--content-mode=references"]));
-		expect(result).toMatchObject({ version: null, tdd_root: id, target_file: "src/demo.ts", generation_token: expect.any(String) });
-		expect(result).not.toHaveProperty("owner_chunk_id");
-		const file = fs.realpathSync(String(result.bundle_path));
-		const directory = path.dirname(file);
-		expect(path.dirname(directory)).toBe(root);
-		expect(path.basename(directory)).toMatch(/^ait-codegen-/);
-		tmpDirs.push(directory);
-		const bytes = fs.readFileSync(file);
-		expect(bytes.length).toBe(result.bytes);
-		expect(createHash("sha256").update(bytes).digest("hex")).toBe(result.sha256);
-		const sourceFile = path.join(project, "project-docs", "docs", "tdd", id + ".md");
-		expect(fs.realpathSync(String(result.source_file))).toBe(fs.realpathSync(sourceFile));
-		const markdown = bytes.toString("utf8");
-		expect(markdown.startsWith(`# Codegen Task — ${id}\n\n`)).toBe(true);
-		expect(markdown).toContain(`target_file: "src/demo.ts"\nversion: null\ntdd_root: ${JSON.stringify(id)}\n`);
-		const implementation = markdown.split("## 1. 实现规格\n")[1]?.split("\n## 2. 直接开发依据\n")[0];
-		expect(implementation).toContain(fs.readFileSync(sourceFile, "utf8"));
-		const target = markdown.split("## 7. 目标文件现状\n")[1];
-		expect(target).toContain('id: "src/demo.ts"\n');
-		expect(target).toContain(`source_file: ${JSON.stringify(path.join(fs.realpathSync(project), "src", "demo.ts"))}\n`);
-		expect(target).toContain("target_state: absent\n");
 		const before = digestTree(project);
+		const rejected = await dispatchIn(project, ["codegen", "prepare", id, "--content-mode=references"]);
+		expect(rejected).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
+		expect(rejected).toEqual(await apiIn(project, (core) => core.delivery.prepare({
+			ownerChunkId: id, output: "file", contentMode: "references",
+		})));
 		for (const flags of [["--content-mode", "unknown"], ["--content-mode"], ["--content-mode", "inline", "--content-mode=references"]]) {
 			expect(await dispatchIn(project, ["codegen", "prepare", id, ...flags])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
 		}
 		expect(digestTree(project)).toEqual(before);
 	});
+
+	it("uses the original TDD selector for the active legacy version and keeps merged generation read-only", async () => {
+		const project = makeBaselineSkeleton();
+		const bundleRoot = fs.realpathSync(mkTmp());
+		const id = "[TDD]-demo";
+		const prepare = ["codegen", "prepare", id, "--content-mode=references"];
+		const source = path.join("versions", VERSION, "tdd", id + ".md");
+		const sourceFile = path.join(project, "project-docs", source);
+		writeVersionMeta(project, VERSION, { phase: "tdd-confirm" });
+		writeLegacyVersionIndex(project, VERSION, "committed");
+		writeDoc(project, path.join("..", source), tddDoc("以活动版本的规格生成演示制品。"));
+
+		for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, bundleRoot);
+		try {
+			const beforeSelection = digestTree(project);
+			const owner = await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId: id, output: "file" }));
+			expect(owner).toMatchObject({ ok: false, code: "USAGE_ERROR", error: "ownerChunkId requires a Node specification graph",
+				details: { effect: "none" } });
+			expect(digestTree(project)).toEqual(beforeSelection);
+			expect(fs.readdirSync(bundleRoot)).toEqual([]);
+
+			const direct = apiData(await apiIn(project, (core) => core.delivery.prepare({ tddRootId: id, version: VERSION })));
+			const result = apiData(await dispatchIn(project, prepare));
+			expect(result).toMatchObject({ version: VERSION, tdd_root: id, target_file: "src/demo.ts",
+				bytes: direct.bytes, sha256: direct.sha256, generation_token: expect.any(String) });
+			expect(result).not.toHaveProperty("owner_chunk_id");
+			const file = fs.realpathSync(String(result.bundle_path));
+			expect(path.dirname(path.dirname(file))).toBe(bundleRoot);
+			expect(path.basename(path.dirname(file))).toMatch(/^ait-codegen-/);
+			const bytes = fs.readFileSync(file);
+			expect(bytes.length).toBe(result.bytes);
+			expect(createHash("sha256").update(bytes).digest("hex")).toBe(result.sha256);
+			expect(fs.realpathSync(String(result.source_file))).toBe(fs.realpathSync(sourceFile));
+			const markdown = bytes.toString("utf8");
+			expect(markdown).toBe(direct.content);
+			expect(markdown.startsWith(`# Codegen Task — ${id}\n\n`)).toBe(true);
+			expect(markdown).toContain(`target_file: "src/demo.ts"\nversion: ${JSON.stringify(VERSION)}\ntdd_root: ${JSON.stringify(id)}\n`);
+			const implementation = markdown.split("## 1. 实现规格\n")[1]?.split("\n## 2. 直接开发依据\n")[0];
+			expect(implementation).toContain(fs.readFileSync(sourceFile, "utf8"));
+			const target = markdown.split("## 7. 目标文件现状\n")[1];
+			expect(target).toContain('id: "src/demo.ts"\n');
+			expect(target).toContain(`source_file: ${JSON.stringify(path.join(fs.realpathSync(project), "src", "demo.ts"))}\n`);
+			expect(target).toContain("target_state: absent\n");
+
+			const generationToken = String(result.generation_token);
+			const receipt = ["codegen", "receipt", "--generation-token", generationToken];
+			const metaPath = path.join(project, "project-docs", ".meta", "versions", VERSION + ".yaml");
+			const meta = parseYaml(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+			expect(meta.generation).toMatchObject({ deliveries: [{ token_digest: createHash("sha256").update(generationToken).digest("hex"), receipt: null }] });
+			writeVersionMeta(project, VERSION, { ...meta, phase: "merged", merged_at: "2026-01-02T00:00:00+00:00" });
+			writeLegacyVersionIndex(project, VERSION, "merged");
+
+			const expectPrepareRejection = async (code: string, version?: string): Promise<void> => {
+				const options = version === undefined ? {} : { version };
+				const argv = version === undefined ? prepare : [...prepare, "--version", version];
+				const actual = await dispatchIn(project, argv);
+				expect(actual).toMatchObject({ ok: false, code, details: { effect: "none" } });
+				expect(actual).toEqual(await apiIn(project, (core) => core.delivery.prepare({
+					ownerChunkId: id, output: "file", contentMode: "references", ...options,
+				})));
+			};
+			const expectReceiptRejection = async (code: string): Promise<void> => {
+				const actual = await dispatchIn(project, receipt);
+				expect(actual).toMatchObject({ ok: false, code, details: { effect: "none" } });
+				expect(actual).toEqual(await apiIn(project, (core) => core.generation.registerReceipt({ generationToken })));
+			};
+			const bundles = digestTree(bundleRoot);
+			const merged = digestTree(project);
+			await expectPrepareRejection("NO_ACTIVE_VERSION", VERSION);
+			await expectReceiptRejection("NO_ACTIVE_VERSION");
+			expect(digestTree(project)).toEqual(merged);
+
+			const current = "v0.5";
+			writeVersionMeta(project, current, { phase: "fsd-confirm" });
+			writeLegacyVersionIndex(project, current, "committed");
+			writeDoc(project, path.join("..", "versions", current, "tdd", id + ".md"), tddDoc());
+			const unconfirmed = digestTree(project);
+			await expectPrepareRejection("PHASE_NOT_OPEN", "baseline");
+			await expectPrepareRejection("PHASE_NOT_OPEN", VERSION);
+			await expectPrepareRejection("TDD_NOT_CONFIRMED");
+			await expectReceiptRejection("TDD_NOT_CONFIRMED");
+			expect(digestTree(project)).toEqual(unconfirmed);
+
+			writeVersionMeta(project, current, { phase: "tdd-confirm" });
+			const confirmed = digestTree(project);
+			await expectReceiptRejection("GENERATION_TOKEN_STALE");
+			const history = await dispatchIn(project, ["version", "status", VERSION]);
+			expect(history).toMatchObject({ ok: true, data: { version: VERSION, phase: "merged", committed: [id] } });
+			expect(history).toEqual(await apiIn(project, (core) => core.version.status({ version: VERSION })));
+			expect(digestTree(project)).toEqual(confirmed);
+			expect(digestTree(bundleRoot)).toEqual(bundles);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	}, 90_000);
 
 	it("resolves all three real owners and passes a CLI generation token unchanged to Node", async () => {
 		const project = fs.realpathSync(mkTmp());
@@ -464,8 +552,8 @@ describe("unit_cli_dispatcher", () => {
 				let pointer: DeliveryPointer;
 				try {
 					process.chdir(project);
-					const args = ["codegen", "prepare", owner.id, "--version", version];
-					if (references) args.push("--content-mode=references");
+					const args = ["codegen", "prepare", owner.id];
+					if (references) args.push("--content-mode=references", "--version", version);
 					expect(await runCli(args)).toBe(0);
 					expect(stdout).toHaveBeenCalledOnce();
 					const result = JSON.parse(String(stdout.mock.calls[0]?.[0])) as ApiResult<DeliveryPointer>;
@@ -515,10 +603,14 @@ describe("unit_cli_dispatcher", () => {
 			expect(verify).toMatchObject({ passed: true, findings: [] });
 			const beforeReject = digestTree(project);
 			const bundlesBeforeReject = digestTree(bundleRoot);
-			for (const [ownerChunkId, code] of [[responsibility, "SPEC_INVALID"], ["[TDD]-absent", "MISSING_ENDPOINT"]] as const) {
-				const rejected = await dispatchIn(project, ["codegen", "prepare", ownerChunkId, "--version", version]);
+			for (const [ownerChunkId, selected, code] of [
+				[tddRoot, "baseline", "PHASE_NOT_OPEN"],
+				[responsibility, version, "SPEC_INVALID"],
+				["[TDD]-absent", version, "MISSING_ENDPOINT"],
+			] as const) {
+				const rejected = await dispatchIn(project, ["codegen", "prepare", ownerChunkId, "--version", selected]);
 				expect(rejected).toMatchObject({ ok: false, code });
-				expect(rejected).toEqual(await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId: ownerChunkId, version, output: "file" })));
+				expect(rejected).toEqual(await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId, version: selected, output: "file" })));
 			}
 			const rollback: RollbackScope = { kind: "artifacts", ownerChunkIds: [unitTest] };
 			const previewArgv = ["version", "revert", version, "--preview", "--rollback-file"];

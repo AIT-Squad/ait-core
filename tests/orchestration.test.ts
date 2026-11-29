@@ -1180,14 +1180,18 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
         contextToken: discussion.contextToken, changes: empty() }), `accept ${owner} without changing its TDD`);
       expect(accepted.changed).toEqual([]);
     };
-    const expectRejectedDelivery = async (tdd: string, file: string, chunk?: string) => {
+    const expectRejectedDelivery = async (tdd: string, phase: "fsd-confirm" | "fsd-creating") => {
+      const before = e3Image(workspace);
+      const bundles = boundary.createdBundles.length;
       for (const options of [{}, { contentMode: "references" as const }]) {
         expect(await prepareGeneration({ project, tdd, ...options })).toMatchObject({
-          ok: false, code: "TDD_NOT_CONFIRMED", details: { effect: "none", issues: expect.arrayContaining([
-            expect.objectContaining({ file, ...(chunk === undefined ? {} : { chunk }), severity: "block" }),
-          ]) },
+          ok: false, code: "TDD_NOT_CONFIRMED", details: { effect: "none", issues: [
+            { code: "TDD_NOT_CONFIRMED", severity: "block", message: expect.stringContaining(phase) },
+          ] },
         });
       }
+      expect(e3Image(workspace)).toEqual(before);
+      expect(boundary.createdBundles).toHaveLength(bundles);
     };
     const requirementChunk = base.semantic.chunks.find(chunk => chunk.id === requirement)!;
     const newCriterion = "2. WHEN 输入 -3 THEN 系统 SHALL 返回 -6。";
@@ -1241,7 +1245,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
         code: "GENERATION_INVALID", file: companionFile, chunk: companion.id, message: expect.stringContaining(companionResponsibility),
       }) }),
     ]));
-    await expectRejectedDelivery(companionFile, companionFile);
+    await expectRejectedDelivery(companionFile, "fsd-confirm");
     expect(await confirmLayer({ project, layer: "tdd" })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN", details: { effect: "none" } });
     const review = await discuss("tdd", companionScope);
     requireReady(review, companion.id, companionFile);
@@ -1348,7 +1352,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
     const refreshedPrdConfirmation = await acceptRequirement(newCriterion, currentCriteria);
     await acceptExampleContract(newCriterion, currentCriteria, refreshedPrdConfirmation);
     const pendingFsd = e3Image(workspace);
-    await expectRejectedDelivery(companionFile, scopes.fsd.file, companionResponsibility);
+    await expectRejectedDelivery(companionFile, "fsd-creating");
     expect(e3Image(workspace)).toEqual(pendingFsd);
 
     await confirmDesign("fsd");
@@ -1358,9 +1362,9 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
     const beforeReanalysis = e3Image(workspace);
     expect((await reusePlan(pendingTdd.semantic, "prior-analysis-cannot-reuse")).records.map(entry => entry.target))
       .not.toContain(tests.target);
-    await expectRejectedDelivery(companionFile, companionFile);
+    await expectRejectedDelivery(companionFile, "fsd-confirm");
     const oldReceipt = { project, generationToken: priorDelivery.token, changedFiles: [tests.target] };
-    expect(await completeGeneration(oldReceipt)).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(await completeGeneration(oldReceipt)).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED", details: { effect: "none" } });
     expect(await applyLayerDecision({ project, layer: "tdd", request, changes: empty(),
       includeChunks: testSources, contextToken: testReview.contextToken }))
       .toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE" });
@@ -1536,6 +1540,15 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     await apply("fsd", fsdScope, empty());
     await confirm("fsd");
     await apply("tdd", tddScope, empty());
+    const client = await inProject({ cwd, root: docs, docs: project.docsRoot, meta: project.metaRoot }, async () => createCoreApi());
+    const beforeConfirmation = e3Image(workspace);
+    const bundlesBeforeConfirmation = boundary.createdBundles.length;
+    for (const { owner } of artifacts) {
+      expect(await client.delivery.prepare({ ownerChunkId: owner, output: "file" }))
+        .toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
+    }
+    expect(e3Image(workspace)).toEqual(beforeConfirmation);
+    expect(boundary.createdBundles).toHaveLength(bundlesBeforeConfirmation);
     await confirm("tdd");
     const snapshot = e3Data(await readMutationSnapshot({ project, version }), "read confirmed direct owners").semantic;
     expect(snapshot.graphSchema).toBe("ait-specgraph/2");
@@ -1550,12 +1563,30 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       originalModes.set(target, fs.statSync(file).mode & 0o777);
     }
 
-    const client = await inProject({ cwd, root: docs, docs: project.docsRoot, meta: project.metaRoot }, async () => createCoreApi());
     const readRecords = async (mode: "current" | "historical" = "current") =>
       e3Data(await readGenerationRecords({ project, version, mode }), `read ${mode} generation records`);
-    const unknown = await client.delivery.prepare({ ownerChunkId: `${root}:unknown` });
-    expect(unknown).toMatchObject({ ok: false, code: "MISSING_ENDPOINT" });
-    expect((await readRecords("historical")).deliveries).toEqual([]);
+    const beforeRejectedOwners = e3Image(workspace);
+    const bundlesBeforeRejectedOwners = boundary.createdBundles.length;
+    expect(await client.delivery.prepare({ ownerChunkId: `${root}:unknown`, output: "file" }))
+      .toMatchObject({ ok: false, code: "MISSING_ENDPOINT" });
+    expect(await client.delivery.prepare({ ownerChunkId: moduleTest.owner, version: "baseline", output: "file" }))
+      .toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+    expect(e3Image(workspace)).toEqual(beforeRejectedOwners);
+    expect(boundary.createdBundles).toHaveLength(bundlesBeforeRejectedOwners);
+    const moduleTarget = path.join(cwd, moduleTest.target);
+    fs.writeFileSync(moduleTarget, Buffer.from([0xff]));
+    const beforeUnreadable = e3Image(workspace);
+    for (const output of ["memory", "file"] as const) {
+      const rejected = await client.delivery.prepare({ ownerChunkId: moduleTest.owner, output });
+      expect(rejected).toMatchObject({ ok: false, code: "READ_FAILED" });
+      expect(rejected).not.toHaveProperty("data");
+    }
+    expect(e3Image(workspace)).toEqual(beforeUnreadable);
+    expect(boundary.createdBundles).toHaveLength(bundlesBeforeRejectedOwners);
+    fs.writeFileSync(moduleTarget, moduleTest.before, "utf8");
+    const initialRecords = await readRecords("historical");
+    expect(initialRecords.deliveries).toEqual([]);
+    expect(initialRecords.receipts).toEqual([]);
     expect(e3Data(await readVersionArtifacts({ project, version: version.id }), "no unselected originals").entries).toEqual([]);
     const compatibility = await client.delivery.prepare({ tddRootId: root });
     if (!compatibility.ok) throw new Error(compatibility.error);
@@ -1611,10 +1642,12 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       expect(bound).toMatchObject({ version, owner, ownerFile, target, contextSha256: sha256(bytes) });
       const beforeRejected = e3Image(workspace);
       expect(await client.generation.registerReceipt({ generationToken: first.data.generation_token }))
-        .toMatchObject({ ok: false, code: "STALE_INPUT" });
+        .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
       const other = owner === root ? unit.target : implementation.target;
-      expect(await completeGeneration({ project, generationToken: second.data.generation_token, changedFiles: [other] }))
-        .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+      for (const changedFiles of [[other], [target, other]]) {
+        expect(await completeGeneration({ project, generationToken: second.data.generation_token, changedFiles }))
+          .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+      }
       expect(e3Image(workspace)).toEqual(beforeRejected);
       fs.writeFileSync(path.join(cwd, target), result, "utf8");
       const receipt = await client.generation.registerReceipt({ generationToken: second.data.generation_token });
@@ -1635,8 +1668,21 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       expect(fs.readFileSync(path.join(project.metaRoot, "generation", version.id, entry.bytesFile))).toEqual(Buffer.from(before, "utf8"));
       expect(fs.readFileSync(path.join(cwd, target))).toEqual(Buffer.from(result, "utf8"));
     }
+    const beforeVerification = e3Image(workspace);
     const verified = await client.generation.verifyReceipts({ version: version.id });
     expect(verified).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
+    const status = await client.generation.status({ version: version.id });
+    if (!status.ok) throw new Error(status.error);
+    expect(status.data.items).toHaveLength(artifacts.length);
+    for (const { owner, ownerFile, ownerKind, target, result } of artifacts) {
+      const hash = sha256(result);
+      expect(status.data.items.find(({ owner_chunk_id }) => owner_chunk_id === owner)).toMatchObject({
+        owner_chunk_id: owner, owner_file: ownerFile, owner_kind: ownerKind, target_file: target,
+        delivery_present: true, receipt_present: true, artifact_state: "loaded",
+        artifact_sha256: hash, receipt_artifact_sha256: hash, findings: [],
+      });
+    }
+    expect(e3Image(workspace)).toEqual(beforeVerification);
     const complete = await readRecords();
     expect(complete.check).toMatchObject({ passed: true, issues: [] });
     expect(complete.receipts.map(({ id }) => id).sort()).toEqual([...receiptIds.values()].sort());
@@ -1717,7 +1763,7 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     expect(regenerated.data.content).toContain(unit.before);
     expect(regenerated.data.content).toContain(nextBytes);
     expect(await client.generation.registerReceipt({ generationToken: refreshed.data.generation_token }))
-      .toMatchObject({ ok: false, code: "STALE_INPUT" });
+      .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
     fs.writeFileSync(path.join(cwd, unit.target), unit.result, "utf8");
     expect(await client.generation.registerReceipt({ generationToken: regenerated.data.generation_token }))
       .toMatchObject({ ok: true, data: { owner_chunk_id: unit.owner, target_file: unit.target, artifact_sha256: sha256(unit.result) } });
@@ -1726,10 +1772,10 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
 });
 
 describe("module_generation_orchestration_tests | explicit retirement and originals", () => {
-  it("delivers the complete old TDD and relation source and records deletion only after actual absence", async () => {
+  it("keeps historical retirement sources readable and rejects generation without an active version", async () => {
     const workspace = await e3InitializeBaseline([ordinarySpec]);
     const original = Buffer.from("export const retired = 'original 雪';  \r\n");
-    const target = e3Artifact(workspace, ordinarySpec, original);
+    e3Artifact(workspace, ordinarySpec, original);
     const before = workspace.baseline.semantic;
     const current = await e3PersistSemantic(workspace, workspace.baseline,
       e3RetireTdd(before, ordinarySpec));
@@ -1739,33 +1785,18 @@ describe("module_generation_orchestration_tests | explicit retirement and origin
     expect(old.documents).toEqual(before.documents);
     expect(old.edges).toEqual(before.edges);
     expect(current.semantic.chunks.some((chunk) => chunk.id === ordinarySpec.id)).toBe(false);
-    const prepared = await e3PlanDelivery(current.semantic, ordinarySpec, "memory", "delete", old);
-    const deletion = await e3Deliver(prepared);
-    if (deletion.output !== "memory") throw new Error("Expected old-source memory carrier");
-    expect(deletion.content).toContain(before.documents.find((document) => document.file === ordinarySpec.file)!.content);
-    expect(deletion.content).toContain(original.toString("utf8"));
-    expect(deletion.record).toMatchObject({ tdd: ordinarySpec.file, target: ordinarySpec.target,
-      artifactAction: "delete", beforeArtifactSha256: sha256(original) });
-    const tokenBinding = e3Data(await resolveGenerationToken({
-      project: workspace.project, generationToken: deletion.token,
-    }), "deletion token");
-    expect(await planGenerationResult({ project: workspace.project, snapshot: current.semantic,
-      before: old, generationToken: deletion.token, tokenBinding,
-      changedFiles: [ordinarySpec.target], artifactAction: "delete" }))
-      .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
-    fs.unlinkSync(target);
-    const receipt = e3Data(await recordGenerationResult({
-      prepared: await e3PlanReceipt(workspace, current.semantic, deletion.token, ordinarySpec, "delete", old),
-    }), "real deleted receipt");
-    expect(receipt).toMatchObject({ artifactAction: "delete", artifactState: "absent",
-      beforeArtifactSha256: sha256(original), active: true });
-    expect(receipt).not.toHaveProperty("artifactSha256");
-    expect(fs.readFileSync(path.resolve(workspace.root, ...prepared.registration.restore.ref.split("/")))).toEqual(original);
+    const unchanged = e3Image(workspace);
+    expect(await prepareGeneration({ project: workspace.project, version: "baseline",
+      tdd: ordinarySpec.file, artifactAction: "delete", output: "file" }))
+      .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
     const records = e3Data(await readGenerationRecords({
       project: workspace.project, version: { kind: "baseline" }, mode: "historical",
     }), "retirement history");
-    expect(records.receipts).toEqual([receipt]);
+    expect(records.deliveries).toEqual([]);
+    expect(records.receipts).toEqual([]);
     expect(records.reuses).toEqual([]);
+    expect(boundary.createdBundles).toEqual([]);
+    expect(e3Image(workspace)).toEqual(unchanged);
   });
 
   it("saves selected binary and absent originals once and supports finite restore and active discard", async () => {
@@ -2452,17 +2483,18 @@ describe("context delivery", () => {
     ]);
   });
 
-  it.each(["absent", "unreadable"] as const)("returns structured memory target state %s without consulting the temporary directory", async (state) => {
+  it.each(["absent", "empty"] as const)("returns the structured memory state of an %s target without consulting the temporary directory", async (target) => {
     const { root } = await fixture();
-    if (state === "unreadable") fs.mkdirSync(path.join(root.cwd, TARGET), { recursive: true });
+    const state = target === "absent" ? "absent" : "loaded";
+    if (target === "empty") artifact(root, "");
     boundary.forbidBundleIO = true;
     const delivery = prepareDelivery(root, { tddRoot: TDD, output: "memory" });
     expect(delivery.target_state).toBe(state);
     expect(delivery.content).toContain(`target_state: ${state}`);
-    expect(delivery.content).not.toContain(`target_state: ${state === "absent" ? "unreadable" : "absent"}`);
     expect(delivery).not.toHaveProperty("bundle_path");
     expectNoOrchestration(delivery);
-    expect(metadata(root).generation?.deliveries[0]?.before_artifact).toEqual({ state, sha256: null });
+    expect(metadata(root).generation?.deliveries[0]?.before_artifact)
+      .toEqual({ state, sha256: target === "absent" ? null : sha256("") });
     expect(boundary.createdBundles).toEqual([]);
   });
 
@@ -2562,20 +2594,29 @@ describe("context delivery", () => {
     expect(fs.readFileSync(pointer.bundle_path, "utf8")).toContain(raw);
   });
 
-  it.each(["absent", "unreadable"] as const)("keeps target state %s distinct and marks empty roles explicitly", async (state) => {
+  it("reports an absent file target and marks empty roles explicitly", async () => {
     const { root } = await fixture();
-    if (state === "unreadable") fs.mkdirSync(path.join(root.cwd, TARGET), { recursive: true });
     const pointer = deliver(root);
     const text = fs.readFileSync(pointer.bundle_path, "utf8");
-    expect(text).toContain(`target_state: ${state}`);
+    expect(text).toContain("target_state: absent");
     expect(text).toMatch(/## 5\. 相关实现参考\s+（无）/);
-    expect(metadata(root).generation?.deliveries[0]?.before_artifact).toEqual({ state, sha256: null });
-    if (state === "unreadable") {
-      expect(text).not.toContain("target_state: absent");
-      expect(text).toContain("目标文件存在但读取失败");
-    }
+    expect(metadata(root).generation?.deliveries[0]?.before_artifact).toEqual({ state: "absent", sha256: null });
     expectNoOrchestration(pointer);
     expect(text).not.toMatch(/不得以空内容覆盖|暂停覆盖|下一步/);
+  });
+
+  it.each(["memory", "file"] as const)("rejects an unreadable target before %s delivery", async (output) => {
+    const { root } = await fixture();
+    fs.mkdirSync(path.join(root.cwd, TARGET), { recursive: true });
+    rejectWithoutWrites(root, () => prepareDelivery(root, { tddRoot: TDD, output }), "READ_FAILED");
+    expect(boundary.createdBundles).toEqual([]);
+    const core = await inProject(root, async () => createCoreApi());
+    const before = treeSnapshot(root);
+    const result = await core.delivery.prepare({ tddRootId: TDD, output });
+    expect(result).toMatchObject({ ok: false, code: "READ_FAILED" });
+    expect(result).not.toHaveProperty("data");
+    expect(treeSnapshot(root)).toEqual(before);
+    expect(boundary.createdBundles).toEqual([]);
   });
 
   it("rejects unconfirmed active TDD through both APIs without issuing a token", async () => {
@@ -2644,17 +2685,39 @@ describe("context delivery", () => {
     expect(metadata(root).generation?.deliveries[0]?.token_digest).toBe(sha256(pointer.generation_token));
   });
 
-  it("defaults to baseline only after there is no active version", async () => {
+  it("defaults generation and receipt registration to the confirmed active version", async () => {
     const { root } = await fixture();
-    await mergeFixture(root);
-    const pointer = deliver(root);
-    expect(pointer).toMatchObject({ version: null, source_file: path.join(root.docs, "tdd", `${TDD}.md`) });
-    expect(fs.existsSync(path.join(root.meta, "generation-baseline.yaml"))).toBe(true);
-    artifact(root);
-    expect(registerGenerationReceipt(root, { generation_token: pointer.generation_token }).version).toBeNull();
-    new VersionManager(root).versionCreate("v0.11");
-    rejectWithoutWrites(root, () => registerGenerationReceipt(root, { generation_token: pointer.generation_token }), "GENERATION_TOKEN_STALE");
+    const core = await inProject(root, async () => createCoreApi());
+    const prepared = await core.delivery.prepare({ tddRootId: TDD });
+    if (!prepared.ok) throw new Error(prepared.error);
+    expect(prepared.data).toMatchObject({ version: VERSION, tdd_root: TDD, target_file: TARGET,
+      source_file: path.join(root.root, "versions", VERSION, "tdd", `${TDD}.md`) });
+    const actual = artifact(root);
+    expect(await core.generation.registerReceipt({ generationToken: prepared.data.generation_token }))
+      .toMatchObject({ ok: true, data: { version: VERSION, tdd_root: TDD, target_file: TARGET,
+        artifact_sha256: sha256(actual) } });
+    expect(fs.existsSync(path.join(root.meta, "generation-baseline.yaml"))).toBe(false);
   });
+
+  it("keeps merged receipt verification read-only and rejects generation writes without an active version", async () => {
+    const { root, pointer, artifactBytes } = await mergedReceiptFixture();
+    const core = await inProject(root, async () => createCoreApi());
+    const before = treeSnapshot(root);
+    const bundlesBefore = boundary.createdBundles.length;
+    for (const options of [{}, { version: "baseline" }, { version: VERSION }]) {
+      expect(await core.delivery.prepare({ tddRootId: TDD, output: "file", ...options }))
+        .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+    }
+    expect(await core.generation.registerReceipt({ generationToken: pointer.generation_token }))
+      .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+    expect(await core.generation.verifyReceipts({ version: VERSION }))
+      .toMatchObject({ ok: true, data: { passed: true, findings: [] } });
+    expect(await core.generation.status({ version: VERSION, tddRootId: TDD }))
+      .toMatchObject({ ok: true, data: { items: [{ tdd_root: TDD, target_file: TARGET,
+        receipt_present: true, receipt_artifact_sha256: sha256(artifactBytes) }] } });
+    expect(boundary.createdBundles).toHaveLength(bundlesBefore);
+    expect(treeSnapshot(root)).toEqual(before);
+  }, 30_000);
 });
 
 describe("generation receipts", () => {
@@ -3517,8 +3580,18 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     await submit("prd", scopes.prd, birth("prd", fixture.prdFile, original.filter(({ layer }) => layer === "prd")));
     await submit("prd", scopes.prd, { ...fixture.empty(), migration: dispositions("prd") });
     await fixture.confirmDesign("prd");
-    const fsd = birth("fsd", scopes.fsd.file, original.filter(({ layer }) => layer === "fsd"));
-    fsd.graph.add = migration.sourceEdges.filter(({ rel, src }) => rel === "derives" && src === scopes.fsd.parent);
+    const fsdRoot = original.find(({ file, role }) => file === scopes.fsd.file && role === "root")!;
+    const internalClause = original.find(({ id }) => id === scopes.impl.parent)!.content;
+    const moduleContract = "export function doubleValue(value: number): number;";
+    const moduleCriterion = "2. WHEN 调用公开接口 doubleValue(21) THEN 模块 SHALL 返回 42。";
+    const fsd = birth("fsd", scopes.fsd.file, original.filter(({ file }) => file === scopes.fsd.file));
+    fsd.graph.add = [{ src: scopes.fsd.parent, dst: fsdRoot.id, rel: "derives" }];
+    for (const decision of fsd.decisions) {
+      if (decision.action !== "add") continue;
+      if (decision.id === fsdRoot.id) decision.content = decision.content.trimEnd() + "\n" + moduleContract + "\n";
+      if (decision.id === moduleTest) decision.content = decision.content.replace("### 对外接口",
+        moduleCriterion + "\n\n```yaml\ntarget_file: " + JSON.stringify(tests.target) + "\n```\n\n### 对外接口");
+    }
     fsd.graph.artifactBindings.set = [{ owner: moduleTest, target: tests.target }];
     const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [scopes.impl.parent],
       childTests: [], unitTargets: [], testTdds: [], requiredRuns: [{ id: "conversion_module", scenario: null }] };
@@ -3527,8 +3600,39 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     const topPrd = rootDiscussion.input.items.find(({ view, source, projection }) =>
       view === "current" && source.file === fixture.prdFile && projection === "document");
     expect(topPrd?.content).toBe((await snapshot(version)).semantic.documents.find(({ file }) => file === fixture.prdFile)?.content);
-    await fixture.confirmDesign("fsd");
+    const confirmConvertedFsd = async () => {
+      const { semantic } = await snapshot(version);
+      const { records } = e3Data(await readInterfaceReviewRecords({ project, version, snapshot: semantic }), "current converted interface reviews");
+      const context = e3Data(buildInterfaceReviewContext({ snapshot: semantic, existing: records }), "review the converted module boundary");
+      const review: InterfaceReviewSubmission = {
+        protocol: "interface-review/1", mutationId: `conversion-review-${semantic.revision}`,
+        requestFingerprint: context.request_fingerprint,
+        reviewer: { kind: "model", identity: "converted-generation-module-fixture" },
+        items: context.targets.map((target) => {
+          const source = context.sources.find(({ chunk_id, content }) => chunk_id === target.target_chunk && content.includes(moduleContract));
+          if (source === undefined) throw new Error(`Missing converted interface for ${target.target_chunk}`);
+          const line = source.content.split("\n").findIndex((entry) => entry.includes(moduleContract)) + 1;
+          const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
+          return {
+            targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+            checks: target.criteria.map((criterion) => ({ criterion, verdict: "supported" as const,
+              rationale: "The public doubleValue signature accepts a number and returns the doubled number.", anchors: [anchor] })),
+            scenarios: target.required_scenario_kinds.map((kind) => ({ id: kind, kind, api: "doubleValue",
+              inputJson: kind === "invalid_input" ? JSON.stringify("invalid") : "21",
+              expectedResultJson: kind === "invalid_input" ? JSON.stringify({ error: "TypeError" }) : "42",
+              continuation: "Consume the public result or report the invalid input to the caller.", basis: [anchor] })),
+          };
+        }),
+      };
+      expect(e3Data(await confirmLayer({ project, layer: "fsd", review }), "confirm the converted module interface").phase).toBe("fsd-confirm");
+    };
+    await confirmConvertedFsd();
     const tdd = birth("tdd", implFile, original.filter(({ file }) => file === implFile));
+    for (const decision of tdd.decisions) {
+      if (decision.action === "add" && decision.id === implTest) {
+        decision.content = decision.content.trimEnd() + "\n\n```yaml\ntarget_file: " + JSON.stringify(unitTarget) + "\n```\n";
+      }
+    }
     tdd.graph.add = [{ src: scopes.impl.parent, dst: implementation.id, rel: "details" }];
     tdd.graph.artifactBindings.set = [{ owner: implementation.id, target: implementation.target }, { owner: implTest, target: unitTarget }];
     tdd.graph.testCoverage.set = [{ ...moduleCoverage, unitTargets: [implTest] },
@@ -3541,11 +3645,22 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     await submit("tdd", scopes.impl, { ...tdd, migration: tddDispositions });
     e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen to confirm the real direct unit coverage");
     await submit("fsd", scopes.fsd, fixture.empty());
-    await fixture.confirmDesign("fsd");
+    await confirmConvertedFsd();
     await submit("tdd", scopes.impl, fixture.empty());
     await fixture.confirmDesign("tdd");
     const converted = (await snapshot(version)).semantic;
     expect(converted.graphSchema).toBe("ait-specgraph/2");
+    expect(converted.edges).toHaveLength(2);
+    expect(converted.edges).toEqual(expect.arrayContaining([
+      { src: scopes.fsd.parent, dst: fsdRoot.id, rel: "derives" },
+      { src: scopes.impl.parent, dst: implementation.id, rel: "details" },
+    ]));
+    expect(converted.artifacts).toHaveLength(3);
+    expect(converted.artifacts).toEqual(expect.arrayContaining([
+      { owner: implementation.id, target: implementation.target }, { owner: moduleTest, target: tests.target },
+      { owner: implTest, target: unitTarget },
+    ]));
+    expect(converted.testCoverage.find(({ test }) => test === moduleTest)).toEqual({ ...moduleCoverage, unitTargets: [implTest] });
     for (const old of original.filter(({ layer }) => layer === "prd")) {
       expect(converted.chunks.find(({ id }) => id === old.id)?.content).toBe(old.content);
     }
@@ -3553,12 +3668,64 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     if (prepared.mode !== "prepare" || prepared.delivery.output !== "memory") throw new Error("Expected the complete converted delivery");
     expect(prepared.delivery.content).toContain(converted.documents.find(({ file }) => file === implFile)!.content);
     expect(prepared.delivery.content).not.toMatch(/"file":"prd\//);
-    const revised = program + "// regenerated for the direct graph\r\n";
+    const revised = program + "module.exports.doubleValue = value => {\r\n"
+      + "  if (typeof value !== 'number') throw new TypeError('Expected a number');\r\n"
+      + "  return module.exports(value);\r\n};\r\n";
     e3Artifact(workspace, { ...implementation, file: implFile }, Buffer.from(revised));
     const result = e3Data(await completeGeneration({ project, generationToken: prepared.delivery.token, changedFiles: [implementation.target] }), "record true converted artifact bytes");
     expect(result).toMatchObject({ mode: "result", receipt: { owner: implementation.id, ownerFile: implFile,
       target: implementation.target, artifactSha256: sha256(revised), active: true } });
+    const convertedModule = e3Data(await prepareGeneration({ project, version, owner: moduleTest }), "prepare the independent converted module TEST");
+    if (convertedModule.mode !== "prepare" || convertedModule.delivery.output !== "memory") throw new Error("Expected the converted module TEST delivery");
+    expect(convertedModule.delivery.record).toMatchObject({ owner: moduleTest, ownerFile: scopes.fsd.file, target: tests.target });
+    expect(convertedModule.delivery.content).toContain(moduleContract);
+    expect(convertedModule.delivery.content).toContain(moduleCriterion);
+    expect(convertedModule.delivery.content).not.toContain(internalClause);
+    expect(convertedModule.delivery.content).not.toContain(converted.documents.find(({ file }) => file === implFile)!.content);
+    expect(convertedModule.delivery.content).not.toMatch(/"file":"prd\//);
+    const convertedUnit = e3Data(await prepareGeneration({ project, version, owner: implTest }), "prepare the converted file unit TEST");
+    if (convertedUnit.mode !== "prepare" || convertedUnit.delivery.output !== "memory") throw new Error("Expected the converted unit TEST delivery");
+    expect(convertedUnit.delivery.record).toMatchObject({ owner: implTest, ownerFile: implFile, target: unitTarget });
+    expect(convertedUnit.delivery.content).toContain(revised);
+    expect(convertedUnit.delivery.content).not.toMatch(/"file":"prd\//);
+
+    const assertModule = "const assert = require('node:assert/strict');\n"
+      + "const { doubleValue } = require('../src/conversion-value.cjs');\n"
+      + "assert.equal(doubleValue(21), 42);\n"
+      + "assert.throws(() => doubleValue('invalid'), TypeError);\n";
+    const assertUnit = "const assert = require('node:assert/strict');\n"
+      + "const value = require('../src/conversion-value.cjs');\n"
+      + "assert.equal(value(21), 42);\n";
+    for (const [delivery, target, content] of [
+      [convertedModule.delivery, tests.target, assertModule],
+      [convertedUnit.delivery, unitTarget, assertUnit],
+    ] as const) {
+      fs.writeFileSync(path.join(cwd, target), content, "utf8");
+      const result = e3Data(await completeGeneration({ project, generationToken: delivery.token, changedFiles: [target] }),
+        "record the converted TEST by its actual file owner");
+      expect(result).toMatchObject({ mode: "result", receipt: { owner: delivery.record.owner,
+        target, artifactSha256: sha256(content), active: true } });
+    }
+    const convertedPlan = e3Data(await configureAcceptance({ project, command: "Run the two converted TEST files", publicPlan: {
+      protocol: "spec-evolution/1", version, runs: [
+        { id: "conversion_unit", testChunkId: implTest, command: `"${process.execPath}" "${path.join(cwd, unitTarget)}"`, after: [], timeoutMs: 20_000 },
+        { id: "conversion_module", testChunkId: moduleTest, command: `"${process.execPath}" "${path.join(cwd, tests.target)}"`, after: [], timeoutMs: 20_000 },
+      ],
+    } }), "configure independent converted TEST runs");
+    expect(convertedPlan.plan?.after).toEqual([
+      { run: "conversion_unit", prerequisites: [] },
+      { run: "conversion_module", prerequisites: ["conversion_unit"] },
+    ]);
+    const confirmed = e3Data(await confirmVersion({ project, version, accepted: true }), "run the two independent converted TEST files");
+    expect(confirmed.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0, issues: [], evidence: [
+      expect.objectContaining({ runId: "conversion_unit", target: implTest, status: "passed", startedAt: expect.any(String) }),
+      expect.objectContaining({ runId: "conversion_module", target: moduleTest, status: "passed", startedAt: expect.any(String) }),
+    ] });
+    const [unitEvidence, moduleEvidence] = confirmed.acceptance.evidence;
+    expect(Date.parse(moduleEvidence!.startedAt!)).toBeGreaterThanOrEqual(Date.parse(unitEvidence!.finishedAt!));
+    const beforeHistoricalRead = e3Image(workspace);
     const historical = e3Data(await readGenerationRecords({ project, version: { kind: "version", id: initialVersion }, mode: "historical" }), "read the immutable original graph receipt");
     expect(historical.receipts).toContainEqual(expect.objectContaining({ tdd: implFile, artifactSha256: sha256(program) }));
+    expect(e3Image(workspace)).toEqual(beforeHistoricalRead);
   }, 180_000);
 });

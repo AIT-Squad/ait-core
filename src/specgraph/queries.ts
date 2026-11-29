@@ -504,18 +504,15 @@ function buildSnapshotIndex<Chunk extends Specs.NodeFact>(
       addMapValue(testsByOwner, test.containingChunk, test.id);
     }
     for (const subject of coverage.subjects) {
-      if (chunks.has(subject)) {
+      const covered = chunks.get(subject);
+      if (covered !== undefined && (!direct || test.layer !== "fsd" || covered.file === test.file)) {
         addCoverage(subject, coverage.test);
       }
     }
-    for (const child of coverage.childTests) {
-      if (chunks.has(child)) {
-        addCoverage(child, coverage.test);
-      }
-    }
-    for (const unit of coverage.unitTargets) {
-      if (chunks.has(unit)) {
-        addCoverage(unit, coverage.test);
+    // Direct module TESTs wait for these runs at execution, independently of design impact.
+    if (!direct) {
+      for (const prerequisite of [...coverage.childTests, ...coverage.unitTargets]) {
+        if (chunks.has(prerequisite)) addCoverage(prerequisite, coverage.test);
       }
     }
     if (legacyWholeFile) {

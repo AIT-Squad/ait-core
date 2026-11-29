@@ -885,14 +885,18 @@ describe("写入、confirm/revert 的成功信封", () => {
 
 
 describe("codegen 文件交付", () => {
-	for (const mode of ["baseline", "活动版本默认", "显式版本"] as const) {
+	it("baseline：无活动版本时既有旧图制品不能生成", async () => {
+		const dir = makeBaselineSkeleton();
+		const result = await readOnlyBoth(dir, ["codegen", "prepare", "[TDD]-demo"], 1);
+		expect(result).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
+	});
+
+	for (const mode of ["活动版本默认", "显式版本"] as const) {
 		it(mode + "：两入口只返回小指针，各自交付的全文、字节数与 SHA256 可核验", async () => {
 			const marker = "CODEGEN_完整规格正文_不得出现在stdout。".repeat(400);
 			const dir = makeBaselineSkeleton(marker);
-			if (mode !== "baseline") {
-				writeVersionMeta(dir, VERSION, { phase: "tdd-confirm" });
-				writeVersionIndex(dir, VERSION, []);
-			}
+			writeVersionMeta(dir, VERSION, { phase: "tdd-confirm" });
+			writeVersionIndex(dir, VERSION, []);
 			const target = path.join(dir, "src/demo.ts");
 			fs.mkdirSync(path.dirname(target), { recursive: true });
 			fs.writeFileSync(target, 'export const existingArtifact = "target-source-sentinel";\n');
@@ -908,7 +912,7 @@ describe("codegen 文件交付", () => {
 					"source_file", "target_file", "tdd_root", "version",
 				]);
 				expect(data).toMatchObject({
-					version: mode === "baseline" ? null : VERSION,
+					version: VERSION,
 					target_file: "src/demo.ts", tdd_root: "[TDD]-demo",
 					source_file: path.join(dir, "project-docs/docs/tdd/[TDD]-demo.md"),
 					generation_token: expect.any(String),
@@ -945,6 +949,8 @@ describe("codegen 文件交付", () => {
 
 	it("Node API 缺省内存交付不创建 bundle 文件，字节 hash 与元数据一致", async () => {
 		const dir = makeBaselineSkeleton("MEMORY_DELIVERY_COMPLETE_SPEC");
+		writeVersionMeta(dir, VERSION, { phase: "tdd-confirm" });
+		writeVersionIndex(dir, VERSION, []);
 		const temporaryRoot = mkTmp();
 		const variables = ["TMP", "TEMP", "TMPDIR"];
 		const previous = variables.map((key) => process.env[key]);
@@ -2938,6 +2944,7 @@ for(const argv of [
   assert.equal(rejected.ok,false);assert.equal(rejected.code,'USAGE_ERROR');
   assert.deepEqual(tree(process.cwd()),preparedProject);assert.deepEqual(tree(configuration.bundleRoot),preparedTemp);
 }
+let previousGenerationToken;
 for(const id of uniqueRoots){
   const input={tddRootId:id,version};
   let delivery=await run('delivery.prepare',input),content=checkedFileDelivery(delivery,id),text=content;
@@ -2962,6 +2969,7 @@ for(const id of uniqueRoots){
   assert.match(text,/问候/);
   await host.generate({...delivery,content},text);
   const receipt=await run('generation.registerReceipt',{generationToken:delivery.generation_token});
+  if(id===greet)previousGenerationToken=delivery.generation_token;
   assert.equal(receipt.tdd_root,id);assert.equal(receipt.target_file,targets[id]);assert.equal(receipt.artifact_sha256,createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex'));
 }
 const verified=await run('generation.verifyReceipts',{version});assert.equal(verified.passed,true);assert.deepEqual(verified.findings,[]);
@@ -3069,8 +3077,24 @@ assert.deepEqual([...historical.acceptance.evidence].sort((a,b)=>a.run_id.locale
 assert.deepEqual(tree(process.cwd()),historyBefore);
 const aHeads=heads(),aGraph=await run('graph.export',{version:'baseline'}),aDocs=tree(path.resolve('project-docs','docs')),aSources=tree(path.resolve('src')),aTests=tree(path.resolve('tests'));
 const workingVersion='v0.2';
+assert.equal(typeof previousGenerationToken,'string');
+const previousReceipt={generationToken:previousGenerationToken};
+async function rejectGeneration(method,input,code,nodeCall){
+  const projectBefore=tree(process.cwd()),bundlesBefore=tree(configuration.bundleRoot);
+  const bundleDirectoriesBefore=fs.readdirSync(configuration.bundleRoot).sort();
+  const rejected=await call(method,input);
+  assert.equal(rejected.ok,false);assert.equal(rejected.code,code);
+  assert.equal(rejected.details.effect,'none');
+  assert.deepEqual(rejected,await nodeCall(input));
+  assert.deepEqual(tree(process.cwd()),projectBefore);
+  assert.deepEqual(tree(configuration.bundleRoot),bundlesBefore);
+  assert.deepEqual(fs.readdirSync(configuration.bundleRoot).sort(),bundleDirectoriesBefore);
+}
+await rejectGeneration('generation.registerReceipt',previousReceipt,'NO_ACTIVE_VERSION',input=>nodeCore.generation.registerReceipt(input));
 assert.equal((await run('version.create',{version:workingVersion})).graph_schema,'ait-specgraph/1');
 assert.equal((await run('version.status',{version:workingVersion})).graph_schema,'ait-specgraph/1');
+await rejectGeneration('delivery.prepare',{tddRootId:greet,version},'PHASE_NOT_OPEN',input=>nodeCore.delivery.prepare({...input,output:'file'}));
+await rejectGeneration('generation.registerReceipt',previousReceipt,'TDD_NOT_CONFIRMED',input=>nodeCore.generation.registerReceipt(input));
 const inheritedReadBefore=tree(process.cwd());
 const inherited=await run('graph.export',{version:workingVersion});
 requireGraphUris(inherited,workingVersion);requireGraphUris(aGraph,'baseline');
@@ -3312,6 +3336,7 @@ describe("module_api_cli_cli_tests", () => {
 			expect(result.status, cliBasicExitDiagnostic(operation, result)).toBe(exit);
 			const parsed = parseSingleJson(result.stdout);
 			expect(parsed.ok).toBe(exit === 0);
+			if (argv[0] === "codegen") parseProgress(result.stderr);
 			return parsed;
 		};
 		const run = async (argv: string[]): Promise<SuccessData> => successData(await cli(argv));
@@ -3321,6 +3346,18 @@ describe("module_api_cli_cli_tests", () => {
 		const prdFile = "prd/" + prdRoot + ".md", fsdFile = "fsd/" + fsdRoot + ".md", tddFile = "tdd/" + tddRoot + ".md";
 		const target = "src/direct_greeting.mjs", unitTarget = "tests/direct_unit.test.mjs", moduleTarget = "tests/direct_module.test.mjs";
 		const request = "建立可独立验收的问候功能\n保留原输入及非 ASCII 字节 雪 🧪";
+		const rejectPrepare = async (code: string, selectedVersion?: string): Promise<void> => {
+			const before = digestTree(project);
+			const selection = selectedVersion === undefined ? [] : ["--version", selectedVersion];
+			const result = await cli(["codegen", "prepare", tddRoot, ...selection], 1);
+			expect(result).toMatchObject({ ok: false, code, details: { effect: "none" } });
+			const versionOption = selectedVersion === undefined ? {} : { version: selectedVersion };
+			expect(result).toEqual(await apiIn(project, (core) => core.delivery.prepare({
+				ownerChunkId: tddRoot, ...versionOption, output: "file",
+			})));
+			expect(digestTree(project)).toEqual(before);
+			expect(fs.readdirSync(bundleRoot)).toEqual([]);
+		};
 		const spec = (id: string, title: string, body: string): string =>
 			["<!-- @id:" + id + " -->", "## " + title, "", body, ""].join("\n");
 		const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
@@ -3341,6 +3378,7 @@ describe("module_api_cli_cli_tests", () => {
 
 		expect(await run(["init", "--name", "direct_cli"])).toMatchObject({ project_model: protocol, specification_state: "empty" });
 		expect(await run(["version", "status", "--capabilities"])).toMatchObject({ capabilities: { direct_test_artifacts: 1 } });
+		await rejectPrepare("NO_ACTIVE_VERSION");
 		expect(await run(["version", "create", version])).toMatchObject({ version, graph_schema: "ait-specgraph/2" });
 		const prdGraph = graph();
 		const requirement = prdRoot + ":greeting";
@@ -3386,7 +3424,9 @@ describe("module_api_cli_cli_tests", () => {
 			artifact_binding: { owner: moduleTest, target: moduleTarget },
 			test_coverage: { test: moduleTest, subjects: [responsibility], unitTargets: [unitTest] },
 		} });
+		await rejectPrepare("TDD_NOT_CONFIRMED", version);
 		expect(await run(["tdd", "confirm"])).toMatchObject({ phase: "tdd-confirm" });
+		await rejectPrepare("PHASE_NOT_OPEN", "baseline");
 
 		const beforeQueries = digestTree(project);
 		const status = await run(["version", "status", version]);
@@ -3418,7 +3458,8 @@ describe("module_api_cli_cli_tests", () => {
 			if (found === undefined) throw new Error("Graph export did not contain " + owner.id);
 			const identity = { owner_chunk_id: found.chunk_id, owner_file: owner.file, owner_kind: owner.kind, target_file: owner.targetFile };
 			const memory = apiData(await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId: found.chunk_id, version })));
-			const pointer = await run(["codegen", "prepare", found.chunk_id, "--version", version]) as unknown as DeliveryPointer;
+			const selection = owner.kind === "tdd-root" ? [] : ["--version", version];
+			const pointer = await run(["codegen", "prepare", found.chunk_id, ...selection]) as unknown as DeliveryPointer;
 			expect(pointer).toMatchObject({ ...identity, version, source_file: path.join(project, "project-docs", "versions", version, owner.file),
 				bytes: memory.bytes, sha256: memory.sha256, generation_token: expect.any(String) });
 			expect(memory).toMatchObject(identity);
@@ -3458,7 +3499,7 @@ describe("module_api_cli_cli_tests", () => {
 				expect(second).toMatchObject({ ...identity, version, generation_token: expect.any(String) });
 				expect(second.generation_token).not.toBe(pointer.generation_token);
 				const beforeStale = digestTree(project);
-				expect(await cli(receiptArgv, 1)).toMatchObject({ ok: false, code: "STALE_INPUT" });
+				expect(await cli(receiptArgv, 1)).toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
 				expect(digestTree(project)).toEqual(beforeStale);
 				const sameBytes = fs.readFileSync(artifact);
 				expect(sameBytes).toEqual(Buffer.from(owner.program, "utf8"));

@@ -52,6 +52,62 @@ function bytes(root: string): Record<string, string> {
   };
   visit(root); return result;
 }
+async function observeGeneration<Result>(root: string, call: () => Promise<Result>) {
+  const nativeFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+  const syncRead = vi.spyOn(nativeFs, "readFileSync");
+  const asyncRead = vi.spyOn(nativeFs.promises, "readFile");
+  const syncOpen = vi.spyOn(nativeFs, "openSync");
+  const asyncOpen = vi.spyOn(nativeFs.promises, "open");
+  const asyncMkdir = vi.spyOn(nativeFs.promises, "mkdir");
+  const tempDirectory = vi.spyOn(nativeFs, "mkdtempSync");
+  syncBuiltinESMExports();
+  try {
+    const result = await call();
+    const opened = [...syncOpen.mock.calls, ...asyncOpen.mock.calls];
+    const relative = (file: string) => path.relative(root, file).replaceAll("\\", "/");
+    const specPath = (file: unknown) => {
+      if (typeof file !== "string") return [];
+      const source = relative(file);
+      return /^project-docs\/(?:(?:docs|versions\/[^/]+)\/(?:prd|fsd|tdd)|\.meta\/spec-lifecycle\/[^/]+\/documents)\/[^/]+\.md$/.test(source)
+        ? [source] : [];
+    };
+    const wholeSpecReads = [...syncRead.mock.calls, ...asyncRead.mock.calls].flatMap(([file]) => specPath(file));
+    const specReads = [...wholeSpecReads, ...opened.flatMap(([file, flags]) => flags === "r" ? specPath(file) : [])];
+    const writePaths = opened.flatMap(([file, flags]) => {
+      if (typeof file !== "string" || flags !== "wx") return [];
+      return /^project-docs\//.test(relative(file)) || /\/ait-codegen-[^/]+\//.test(file.replaceAll("\\", "/")) ? [relative(file)] : [];
+    });
+    const bundleDirectories = [...tempDirectory.mock.calls, ...asyncMkdir.mock.calls]
+      .flatMap(([directory]) => typeof directory === "string" && path.basename(directory).startsWith("ait-codegen-") ? [directory] : []);
+    return { result, specReads, wholeSpecReads, writePaths, bundleDirectories };
+  } finally {
+    tempDirectory.mockRestore();
+    asyncMkdir.mockRestore();
+    asyncOpen.mockRestore();
+    syncOpen.mockRestore();
+    asyncRead.mockRestore();
+    syncRead.mockRestore();
+    syncBuiltinESMExports();
+  }
+}
+
+// Node and CLI dispatch through a separate worker. Trace the same domain
+// operation in this thread so these spies observe its actual filesystem calls.
+async function rejectGeneration(root: string, code: string, operation: "delivery.prepare" | "generation.registerReceipt",
+  input: T.DeliveryPrepareInput | T.GenerationReceiptInput, call: () => Promise<T.ApiResult<object>>): Promise<void> {
+  const before = bytes(root);
+  const result = await call();
+  expect(result).toMatchObject({ ok: false, code });
+  expect(result).not.toHaveProperty("data");
+
+  const observed = await observeGeneration(root, () =>
+    expect(executeOperation(root, operation, input)).rejects.toMatchObject({ code }));
+  expect(observed.specReads).toEqual([]);
+  expect(observed.writePaths).toEqual([]);
+  expect(observed.bundleDirectories).toEqual([]);
+  expect(bytes(root)).toEqual(before);
+}
+
 const emptyGraph = (): T.GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
   tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
 function seedHistoricalGraph(root: string): void {
@@ -369,6 +425,7 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     expect(inbound.edges).toHaveLength(2);
     expect(await call("graph.query", { version, target: f + ":value", direction: "out", rels: ["details"], includePendingOrigins: true })).toMatchObject({ direction: "out", edges: [expect.objectContaining({ dst: value, rel: "details" })], pending_origins: [], origin_edges: [] });
     const failureMarker = path.join(fixture.home, "fail-module-scope");
+    let legacyToken: string | undefined;
     const outputs: Record<string, string> = { [value]: "answer=42\n", [tests]: [
       "import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';",
       "const target=new URL('../fixtures/value.txt',import.meta.url),expected='answer=42\\n';",
@@ -380,12 +437,15 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     for (const id of [value, tests]) {
       const delivery = await call("delivery.prepare", { version, tddRootId: id }) as unknown as T.MemoryDelivery;
       expect(delivery.tdd_root).toBe(id); expect(delivery.content).toContain(p); expect(delivery.content).toContain(id);
+      expect(delivery).not.toHaveProperty("owner_chunk_id");
+      expect(delivery).not.toHaveProperty("owner_kind");
       expect(delivery.bytes).toBe(Buffer.byteLength(delivery.content)); expect(delivery.sha256).toBe(h(delivery.content));
       const target = path.join(fixture.root, delivery.target_file); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, outputs[id]!);
       const receipt = await call("generation.registerReceipt", { generationToken: delivery.generation_token });
       expect(receipt).toMatchObject({ tdd_root: id, version, target_file: delivery.target_file,
         bundle_sha256: delivery.sha256, artifact_sha256: h(fs.readFileSync(target)), generated_at: expect.any(String) });
       if (id === value) {
+        legacyToken = delivery.generation_token;
         const beforeRepeat = bytes(fixture.root);
         const previousDirectory = process.cwd();
         process.chdir(fixture.root);
@@ -401,6 +461,14 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     const planRuns = [
       { id: "unit_value", testChunkId: value + ":TEST" }, { id: "module_scope", testChunkId: f + ":TEST" }, { id: "quality_scope", testChunkId: tests + ":TEST" },
     ].map((run, index) => ({ ...run, command: `"${process.execPath}" --test --test-name-pattern="^${run.id}$" "tests/scope_value.test.mjs"`, ...(index === 0 ? {} : { timeoutMs: 20_000, after: [] }) }));
+    const beforePrematureMerge = bytes(fixture.root);
+    expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+    expect(bytes(fixture.root)).toEqual(beforePrematureMerge);
+    const receipts = publicData(await client.generation.status({ version }), "read the two generated historical-format artifacts");
+    expect(receipts.items).toHaveLength(2);
+    expect(receipts.items.map(({ tdd_root }) => tdd_root).sort()).toEqual([value, tests].sort());
+    for (const item of receipts.items) expect(item).toMatchObject({ receipt_present: true, artifact_state: "loaded" });
+    const policy = publicData(await client.governance.getPolicy(), "read the effective receipt policy");
     await call("acceptance.set", { command: "node --test", plan: { protocol: "spec-evolution/1", version, runs: planRuns } });
     const accepted = await call("acceptance.run") as unknown as T.AcceptanceResult;
     expect(accepted).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
@@ -443,14 +511,26 @@ async function verifyRealNormalLifecycle(): Promise<void> {
       fs.rmSync(failureMarker, { force: true });
     }
     const confirmed = publicData(await client.version.confirm({ version }), "public confirmation retry");
-    expect(confirmed).toMatchObject({ passed: true, code_result: expect.any(String) });
+    expect(confirmed).toMatchObject({ version, passed: true, code_result: expect.any(String),
+      planned_operations: receipts.items.length,
+      generation_receipts: { enforcement: policy.generation_receipts.enforcement, passed: true, findings: [] } });
     const confirmationEvidence = assertPassedRuns(confirmed.acceptance);
     const earlierIds = new Set([...standaloneEvidence, ...previousEvidence].map((item) => item.evidence_id));
     for (const item of confirmationEvidence) expect(earlierIds.has(item.evidence_id)).toBe(false);
     const inspection = publicData(await client.version.inspect({ version }), "confirmed version inspection");
-    expect(inspection.confirmation.state).toBe("valid");
+    expect(inspection.confirmation).toMatchObject({ state: "valid", planned_operations: confirmed.planned_operations,
+      plan_fingerprint: confirmed.plan_fingerprint });
     expect(inspection.evolution).toMatchObject({ protocol: "spec-evolution/1", original_request: "Deliver one exact file value with independent unit, module and test-quality acceptance", pending: [] });
     expect(inspection.acceptance?.evidence).toEqual(expect.arrayContaining(confirmationEvidence));
+    const confirmedTarget = path.join(fixture.root, "fixtures/value.txt");
+    fs.writeFileSync(confirmedTarget, "answer=stale\n");
+    try {
+      const beforeStaleMerge = bytes(fixture.root);
+      expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_STALE" });
+      expect(bytes(fixture.root)).toEqual(beforeStaleMerge);
+    } finally {
+      fs.writeFileSync(confirmedTarget, outputs[value]!);
+    }
     const merged = await call("version.merge", { version });
     expect(merged).toMatchObject({ git: "committed", tag_created: true });
     expect(git(path.dirname(project.docsRoot), ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(git(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]));
@@ -460,7 +540,51 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     const historical = publicData(await client.version.inspect({ version }), "merged version historical inspection");
     expect(historical.phase).toBe("merged");
     expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(confirmationEvidence));
+    const historicalGraph = publicData(await client.graph.export({ version }), "read the merged historical graph");
+    const baselineGraph = publicData(await client.graph.export(), "read the current baseline graph");
+    expect(historicalGraph.specs.length).toBeGreaterThan(0);
+    expect(exportedRelations(historicalGraph)).toEqual(exportedRelations(baselineGraph));
     expect(bytes(fixture.root)).toEqual(beforeHistoricalRead);
+    if (legacyToken === undefined) throw new Error("Missing the real previous-version generation token");
+    const previousToken = legacyToken;
+    const previousReceipt = { generationToken: previousToken };
+    await rejectGeneration(fixture.root, "NO_ACTIVE_VERSION", "generation.registerReceipt", previousReceipt,
+      () => client.generation.registerReceipt(previousReceipt));
+
+    const next = "v1.1";
+    expect(publicData(await client.version.create({ version: next }), "open from the merged baseline")).toMatchObject({ based_on: version });
+    const beforeInheritedRead = bytes(fixture.root);
+    expect(publicData(await client.graph.export(), "read the baseline with an empty active delta")).toEqual(baselineGraph);
+    const inheritedGraph = publicData(await client.graph.export({ version: next }), "read the inherited working graph");
+    expect(exportedRelations(inheritedGraph)).toEqual(exportedRelations(baselineGraph));
+    expect(publicData(await client.graph.export({ version: next, includePendingOrigins: true }), "read inherited origins"))
+      .toEqual({ ...inheritedGraph, pending_origins: [], origin_edges: [] });
+    expect(bytes(fixture.root)).toEqual(beforeInheritedRead);
+    await write("prd", p, undefined, [], emptyGraph());
+    await call("prd.confirm");
+    await write("fsd", f, p, [], emptyGraph());
+    await call("fsd.confirm");
+    await write("tdd", value, f + ":value", [], emptyGraph());
+    await write("tdd", tests, f + ":TEST", [], emptyGraph());
+    expect(await call("tdd.confirm")).toMatchObject({ version: next, phase: "tdd-confirm" });
+    const wrongVersion = { version, tddRootId: value };
+    await rejectGeneration(fixture.root, "PHASE_NOT_OPEN", "delivery.prepare", wrongVersion,
+      () => client.delivery.prepare(wrongVersion));
+    await rejectGeneration(fixture.root, "GENERATION_TOKEN_STALE", "generation.registerReceipt", previousReceipt,
+      () => client.generation.registerReceipt(previousReceipt));
+    const parentDirectory = path.join(fixture.root, "project-docs", "versions");
+    const inheritedSources = [path.join(project.docsRoot, files[value]!), path.join(parentDirectory, version, files[value]!)];
+    expect(fs.existsSync(path.join(parentDirectory, next, files[value]!))).toBe(false);
+    const inherited = publicData(await client.delivery.prepare({ version: next, tddRootId: value }), "deliver the approved inherited artifact");
+    expect(inherited).toMatchObject({ version: next, tdd_root: value, target_file: "fixtures/value.txt", target_state: "loaded" });
+    expect(inheritedSources).toContain(inherited.source_file);
+    expect(inherited.content).toContain(fs.readFileSync(inherited.source_file, "utf8"));
+    expect(inherited.content).toContain(fs.readFileSync(confirmedTarget, "utf8"));
+    expect(inherited.content).toContain("<!-- @id:" + value + " -->");
+    const inheritedReceipt = publicData(await client.generation.registerReceipt({ generationToken: inherited.generation_token }),
+      "register the inherited artifact in the new active version");
+    expect(inheritedReceipt).toMatchObject({ version: next, tdd_root: value, target_file: inherited.target_file, bundle_sha256: inherited.sha256,
+      artifact_sha256: h(outputs[value]!) });
   });
 }
 
@@ -645,6 +769,14 @@ describe("unit_api_operations", () => {
     expect(await submitCli(evolution([add], newGraph), final.context_token)).toMatchObject({ ok: true, data: { mode: "written", file,
       chunks: [newRequirement], evolution: { decisions: [{ id: newRequirement, action: "add" }], staged_deletions: [] } } });
     completePrd(await discuss(), file, modifiedText + newText, [prd, requirement, newRequirement]);
+
+    const state = publicData(await api.state.get({ version }), "read the updated PRD state as JSON");
+    expect(state.prd_chunks).toContain(newRequirement);
+    const markdown = publicData(await api.state.render({ version }), "render the updated PRD state as Markdown");
+    const savedPath = path.join(root, "project-docs", "versions", version, "state.md");
+    const saved = publicData(await api.state.save({ version, format: "json" }), "save the state and return its JSON panel");
+    expect(saved).toEqual({ ...state, saved_to: savedPath });
+    expect(fs.readFileSync(savedPath, "utf8")).toBe(markdown.content);
   }, 180_000);
   it("keeps init check read-only and reports an existing active version before migration", async () => {
     const root = await active(), before = bytes(root);
@@ -653,6 +785,157 @@ describe("unit_api_operations", () => {
     await expect(executeOperation(root, "version.create", { version: "v2.0", migration: { protocol: "spec-migration/1", baselineFingerprint: "0".repeat(64) } })).rejects.toMatchObject({ code: "ACTIVE_VERSION_EXISTS" });
     expect(bytes(root)).toEqual(before);
   }, 120_000);
+  it("gates public generation and dispatches each direct artifact owner from its approved source", async () => {
+    const root = await initialized(), client = publicClient(root);
+    const fsd = "[FSD]-consumer", responsibility = fsd + ":value", moduleTest = fsd + ":TEST";
+    const tdd = "[TDD]-consumer_value", unitTest = tdd + ":TEST";
+    const fsdFile = "fsd/" + fsd + ".md", tddFile = "tdd/" + tdd + ".md";
+    const valueTarget = "fixtures/consumer_value.txt", unitTarget = "tests/consumer_value.unit.mjs", moduleTarget = "tests/consumer_value.module.mjs";
+    const value = "answer=雪\n";
+    const rejectPrepare = (code: string, input: T.DeliveryPrepareInput) =>
+      rejectGeneration(root, code, "delivery.prepare", input, () => client.delivery.prepare(input));
+    const unissuedReceipt = { generationToken: "not-issued" };
+    const rejectReceipt = (code: string) => rejectGeneration(root, code, "generation.registerReceipt", unissuedReceipt,
+      () => client.generation.registerReceipt(unissuedReceipt));
+    const unitSelection = { version, ownerChunkId: unitTest };
+    await rejectPrepare("NO_ACTIVE_VERSION", unitSelection);
+    await rejectReceipt("NO_ACTIVE_VERSION");
+    expect(publicData(await client.governance.getPolicy(), "verified graph and references capabilities").capabilities)
+      .toMatchObject({ direct_test_artifacts: 1, context_references: 1 });
+    publicData(await client.version.create({ version }), "open a native direct-TEST version");
+    await firstPrd(root);
+    publicData(await client.prd.confirm(), "confirm the product requirement");
+
+    const write = async (layer: "fsd" | "tdd", id: string, parent: string, destination: string, graph: T.GraphChanges,
+      chunks: Array<{ id: string; role: T.NodeInput["role"]; title: string; text: string }>): Promise<void> => {
+      const intent = { id, parent, file: destination };
+      const analysis = publicDiscussion(publicData(await client[layer].create({ ...intent,
+        evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+      }), "analyze " + id));
+      const decisions = chunks.map((chunk, index): T.Decision => {
+        graph.nodes.set.push({ id: chunk.id, file: destination, layer, containing_chunk: chunk.role === "root" ? null : id, role: chunk.role });
+        const content = "<!-- @id:" + chunk.id + " -->\n## " + chunk.title + "\n" + chunk.text + "\n" + (layer === "fsd" ? "### 对外接口\n" : "");
+        return { id: chunk.id, action: "add", reason: "Bind each deliverable to its confirmed specification", content,
+          placement: { file: destination, after_chunk: chunks[index - 1]?.id ?? null } };
+      });
+      publicWritten(publicData(await client[layer].create({ ...intent, contextToken: analysis.context_token,
+        evolution: { protocol: "spec-evolution/1", kind: "apply", decisions, graph },
+      }), "write " + id));
+    };
+    const moduleCoverage: T.TestBinding = { test_chunk: moduleTest, kind: "module", subjects: [responsibility],
+      test_tdd_roots: [], child_tests: [], unit_targets: [], runs: [{ id: "direct_module", scenario_chunk: null }] };
+    const moduleGraph = emptyGraph();
+    moduleGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
+    moduleGraph.artifacts.set.push({ owner_chunk: moduleTest, target_file: moduleTarget });
+    moduleGraph.tests.set.push(moduleCoverage);
+    await write("fsd", fsd, prd, fsdFile, moduleGraph, [
+      { id: fsd, role: "root", title: "File module", text: "Produce a deterministic Unicode file and verify it independently." },
+      { id: responsibility, role: "responsibility", title: "Exact bytes", text: "Write answer=雪 followed by one LF. No callable interface is exported." },
+      { id: moduleTest, role: "test", title: "TEST module", text: "1. WHEN the module test runs THEN read the delivered file and compare the full UTF-8 bytes." },
+    ]);
+    publicData(await client.fsd.confirm(), "confirm the file module and its TEST");
+    const fileGraph = emptyGraph();
+    fileGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
+    fileGraph.artifacts.set.push({ owner_chunk: tdd, target_file: valueTarget }, { owner_chunk: unitTest, target_file: unitTarget });
+    fileGraph.tests.set.push({ test_chunk: unitTest, kind: "unit", subjects: [tdd], test_tdd_roots: [], child_tests: [], unit_targets: [],
+      runs: [{ id: "direct_unit", scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [unitTest] });
+    await write("tdd", tdd, responsibility, tddFile, fileGraph, [
+      { id: tdd, role: "root", title: "Unicode file", text: "Write answer=雪 and exactly one LF in UTF-8." },
+      { id: unitTest, role: "test", title: "TEST file bytes", text: "1. WHEN the file is present THEN its bytes SHALL equal answer=雪 and one LF." },
+    ]);
+    await rejectPrepare("TDD_NOT_CONFIRMED", unitSelection);
+    await rejectReceipt("TDD_NOT_CONFIRMED");
+    publicData(await client.tdd.confirm(), "confirm the implementation and its TEST");
+    const baselineSelection = { ...unitSelection, version: "baseline" };
+    await rejectPrepare("PHASE_NOT_OPEN", baselineSelection);
+    await rejectGeneration(root, "PHASE_NOT_OPEN", "delivery.prepare", { ...baselineSelection, output: "file" }, async () => {
+      const previousDirectory = process.cwd();
+      process.chdir(root);
+      try {
+        return await dispatch(["codegen", "prepare", unitTest, "--version", "baseline"]);
+      } finally {
+        process.chdir(previousDirectory);
+      }
+    });
+    await rejectPrepare("USAGE_ERROR", { version, tddRootId: unitTest });
+    await rejectPrepare("SPEC_INVALID", { version, ownerChunkId: responsibility });
+    await rejectPrepare("MISSING_ENDPOINT", { version, ownerChunkId: tdd + ":absent" });
+
+    const owners = [
+      { id: tdd, file: tddFile, kind: "tdd-root", target: valueTarget, content: value },
+      { id: unitTest, file: tddFile, kind: "tdd-test", target: unitTarget, content: "// Independent file TEST\n" },
+      { id: moduleTest, file: fsdFile, kind: "fsd-test", target: moduleTarget, content: "// Independent module TEST\n" },
+    ] as const;
+    const physicalSpec = (file: string) => "project-docs/versions/" + version + "/" + file;
+    const allowedSpecs = new Set([file, fsdFile, tddFile].map(physicalSpec));
+    expect(publicData(await client.generation.status({ version }), "initial generation status").items).toHaveLength(owners.length);
+    for (const owner of owners) {
+      const identity = { owner_chunk_id: owner.id, owner_file: owner.file, owner_kind: owner.kind, target_file: owner.target };
+      const selection = owner.kind === "tdd-root" ? { version, tddRootId: owner.id } : { version, ownerChunkId: owner.id };
+      const observed = await observeGeneration(root, () => executeOperation(root, "delivery.prepare", selection));
+      const inline = observed.result as T.MemoryDelivery;
+      expect(observed.writePaths).toContainEqual(expect.stringMatching(/^project-docs\/\.meta\/evidence\/[^/]+\/generation\/records\//));
+      expect(observed.specReads).toContain(physicalSpec(owner.file));
+      expect(observed.specReads.every((source) => allowedSpecs.has(source))).toBe(true);
+      expect(observed.wholeSpecReads).not.toContain(physicalSpec(fsdFile));
+      if (owner.kind === "fsd-test") expect(observed.specReads).not.toContain(physicalSpec(tddFile));
+      const expected = { ...identity, version, target_state: "absent", source_file: path.join(root, physicalSpec(owner.file)) };
+      expect(inline).toMatchObject(expected);
+      expect(inline.content).toContain("<!-- @id:" + owner.id + " -->");
+      let delivery = inline;
+      if (owner.kind === "tdd-root") {
+        const referenced = publicData(await client.delivery.prepare({ version, tddRootId: owner.id, contentMode: "references" }), "prepare UTF-8 references");
+        const token: T.TddRootGenerationToken = referenced.generation_token;
+        expect(token).toEqual(expect.any(String));
+        delivery = referenced;
+        expect(delivery).toMatchObject(expected);
+        expect(delivery.tdd_root).toBe(owner.id);
+        const carrier = JSON.parse(delivery.content) as { mode: string; texts: string[]; content_refs: T.TextRef[] };
+        expect(carrier.mode).toBe("generation-content-references");
+        const restored = Buffer.concat(carrier.content_refs.map(({ text_index, start_byte, end_byte }) => {
+          const text = carrier.texts[text_index];
+          if (text === undefined) throw new Error("Generation reference points outside the text table");
+          const buffer = Buffer.from(text, "utf8");
+          expect(start_byte).toBeGreaterThanOrEqual(0);
+          expect(end_byte).toBeGreaterThanOrEqual(start_byte);
+          expect(end_byte).toBeLessThanOrEqual(buffer.length);
+          return buffer.subarray(start_byte, end_byte);
+        }));
+        expect(restored).toEqual(Buffer.from(inline.content, "utf8"));
+      } else {
+        expect(delivery).not.toHaveProperty("tdd_root");
+      }
+      expect(delivery.bytes).toBe(Buffer.byteLength(delivery.content, "utf8"));
+      expect(delivery.sha256).toBe(createHash("sha256").update(delivery.content).digest("hex"));
+      const absolute = path.join(root, owner.target);
+      if (owner.kind === "tdd-test") {
+        const beforeMissingOutput = bytes(root);
+        expect(await client.generation.registerReceipt({ generationToken: delivery.generation_token }))
+          .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+        expect(bytes(root)).toEqual(beforeMissingOutput);
+      }
+      fs.mkdirSync(path.dirname(absolute), { recursive: true });
+      fs.writeFileSync(absolute, owner.content);
+      const token: unknown = JSON.parse(JSON.stringify(delivery.generation_token));
+      if (typeof token !== "string") throw new Error("The serialized generation token is not a string");
+      const receipt = publicData(await client.generation.registerReceipt({ generationToken: token }), "register " + owner.id + " from its JSON token");
+      expect(receipt).toMatchObject({ ...identity, version, bundle_sha256: delivery.sha256,
+        artifact_sha256: createHash("sha256").update(owner.content).digest("hex") });
+      if (owner.kind === "tdd-root") expect(receipt).toHaveProperty("tdd_root", owner.id);
+      else expect(receipt).not.toHaveProperty("tdd_root");
+    }
+    const beforeStatus = bytes(root);
+    const status = publicData(await client.generation.status({ version }), "all direct generation statuses");
+    expect(status.items).toHaveLength(owners.length);
+    for (const owner of owners) {
+      const selected = publicData(await client.generation.status({ version, ownerChunkId: owner.id }), "generation status for " + owner.id);
+      expect(selected.items).toEqual([expect.objectContaining({ owner_chunk_id: owner.id, owner_file: owner.file,
+        owner_kind: owner.kind, target_file: owner.target, receipt_present: true, artifact_state: "loaded" })]);
+      expect(status.items).toContainEqual(selected.items[0]);
+    }
+    expect(bytes(root)).toEqual(beforeStatus);
+  }, 300_000);
+
   it("completes the real public design generation acceptance confirmation and merge flow", async () => {
     await verifyRealNormalLifecycle();
   }, 600_000);

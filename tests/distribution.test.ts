@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { parse } from "yaml";
 import { createCoreApi } from "../src/index.js";
-import type { ApiResult, CoreApi, DocumentResult, GraphChanges, TestBinding } from "../src/index.js";
+import type { ApiResult, CoreApi } from "../src/index.js";
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { projectContext } from "../src/api/read-models.js";
 import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
@@ -365,12 +365,15 @@ fs.writeFileSync(graphFile, graph.data);
       }).outputText;
       fs.writeFileSync(discussionModule, transpile(snippetsForDiscussion));
       const documentScript = path.join(consumer, "documented-consumer.mjs");
-      fs.writeFileSync(documentScript, transpile(example) + "\nconst fixture = " + JSON.stringify({ version, fsd }) + "\n" + String.raw`
+      fs.writeFileSync(documentScript, transpile(example) + "\nconst fixture = " + JSON.stringify({ version, fsd, bin }) + "\n" + String.raw`
 import assert from "node:assert/strict";
 import { readFsdDiscussion } from "./documented-discussion.mjs";
 import { generateArtifact } from "./documented-generation.mjs";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 const unwrap = result => {
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -378,10 +381,36 @@ const unwrap = result => {
 };
 const session = result;
 const policy = unwrap(await core.governance.getPolicy());
-const { version, fsd } = fixture;
+const { version, fsd, bin } = fixture;
 const graphSchema = process.argv[2];
 assert.ok(graphSchema === "ait-specgraph/1" || graphSchema === "ait-specgraph/2");
 const direct = graphSchema === "ait-specgraph/2";
+async function assertGenerationRejected(code, request, args, invoke) {
+  const before = fs.readdirSync(os.tmpdir()).sort();
+  const node = await invoke(request);
+  assert.equal(node.ok, false, JSON.stringify(node));
+  assert.equal(node.code, code);
+  assert.ok(!Object.hasOwn(node, "data"));
+  assert.deepEqual(fs.readdirSync(os.tmpdir()).sort(), before);
+  const cli = spawnSync(process.execPath, [bin, "codegen", ...args], {
+    encoding: "utf8", windowsHide: true, timeout: 45_000,
+  });
+  assert.ifError(cli.error);
+  assert.equal(cli.status, 1, cli.stdout + cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), node);
+  assert.deepEqual(fs.readdirSync(os.tmpdir()).sort(), before);
+}
+const assertPrepareRejected = (code, ownerChunkId, version) => assertGenerationRejected(code,
+  { ownerChunkId, output: "file", ...(version === undefined ? {} : { version }) },
+  ["prepare", ownerChunkId, ...(version === undefined ? [] : ["--version", version])],
+  (input) => core.delivery.prepare(input));
+const assertReceiptRejected = (code, generationToken) => assertGenerationRejected(code,
+  { generationToken }, ["receipt", "--generation-token", generationToken],
+  (input) => core.generation.registerReceipt(input));
+if (direct) {
+  await assertPrepareRejected("NO_ACTIVE_VERSION", fsd + ":TEST");
+  await assertReceiptRejected("NO_ACTIVE_VERSION", "unissued-token");
+}
 const prd = "[PRD]-distribution", requirement = prd + ":workflow", file = "prd/" + prd + ".md";
 const userRequest = "使用已安装的包读取独立发行流程。";
 const opened = unwrap(await core.version.create({ version }));
@@ -418,6 +447,7 @@ assert.deepEqual(references.sources, inline.sources);
 assert.deepEqual(references.changes, inline.changes);
 const fsdFile = "fsd/" + fsd + ".md", responsibility = fsd + ":workflow", test = fsd + ":TEST";
 const modulePath = "tests/distribution.module.mjs";
+const moduleContract = "export function distributionValue(): string; Returns 雪 🧪. Passing any argument throws TypeError.";
 const moduleCoverage = (unitTargets) => ({ test_chunk: test, kind: "module", subjects: [responsibility],
   child_tests: [], unit_targets: unitTargets, test_tdd_roots: [], runs: [{ id: "distribution_module", scenario_chunk: test }] });
 const fsdChunks = [
@@ -425,7 +455,7 @@ const fsdChunks = [
   { id: responsibility, role: "responsibility", parent: fsd, after: fsd, title: "读取规格", text: "读取同一版本的公开图。" },
   { id: test, role: "test", parent: fsd, after: responsibility, title: "模块 TEST", text: [
     direct
-      ? "1. 从公开图找到模块验收代码并取得被测模块和职责的完整内容。"
+      ? "1. WHEN 调用方从已安装包找到模块验收属主 THEN 交付 SHALL 包含该模块公开的 distributionValue 契约，验收独立核对公开值为雪 🧪。"
       : "1. 安装后的 Node 包根导出选定工作版本时，断言节点集合包含本轮两个 PRD 块、FSD 根、职责和本 TEST，并按 URI 核对两条 derives；缺省导出的基线节点仍为空。",
     "2. 安装后的 CLI 使用同一版本及原来源选项导出时，断言完整 JSON 结果与 Node 的同版图一致。",
     "3. 用已安装包的文档样例分别读取缺省讨论和显式引用讨论，断言 UTF-8 字节引用还原后的背景、来源及变更与内联结果一致。",
@@ -444,7 +474,8 @@ const proposed = unwrap(await core.fsd.create({ id: fsd, parent: prd, evolution:
 const fsdWritten = unwrap(await core.fsd.create({ id: fsd, parent: prd, contextToken: proposed.context_token,
   evolution: { ...analysis, kind: "apply", graph: fsdGraph, decisions: fsdChunks.map(({ id, after, title, text }) => ({
     id, action: "add", reason: "Establish the selected graph's fixture relations", placement: { file: fsdFile, after_chunk: after },
-    content: "<!-- @id:" + id + " -->\n## " + title + "\n" + text + "\n### 对外接口\n",
+    content: "<!-- @id:" + id + " -->\n## " + title + "\n" + text + "\n### 对外接口\n" +
+      (direct && id === fsd ? moduleContract + "\n" : ""),
   })) },
 }));
 assert.equal(fsdWritten.mode, "written");
@@ -454,10 +485,29 @@ const expectedNodes = [prd, requirement, fsd, responsibility, test];
 const expectedEdges = [...fsdGraph.add];
 const tdd = "[TDD]-distribution_file", unitTest = tdd + ":TEST", tddFile = "tdd/" + tdd + ".md";
 const implementationPath = "src/distribution-value.mjs", unitPath = "tests/distribution.unit.mjs";
-const implementation = 'export const distributionValue = "雪 🧪";\n';
+const implementation = 'export function distributionValue() { if (arguments.length !== 0) throw new TypeError("No arguments expected"); return "雪 🧪"; }\n';
 const design = "保留被测文件的完整 Unicode 源代码。";
 if (direct) {
-  unwrap(await core.fsd.confirm());
+  const review = unwrap(await core.fsd.confirm({ reviewContext: true }));
+  assert.deepEqual(review.targets.map(({ target_chunk }) => target_chunk), [fsd]);
+  const source = review.sources.find(({ chunk_id, content }) => chunk_id === fsd && content.includes(moduleContract));
+  assert.ok(source, "The review must deliver the actual public module contract");
+  const line = source.content.split("\n").findIndex(value => value.includes(moduleContract)) + 1;
+  const anchors = [{ sourceId: source.source_id, startLine: line, endLine: line }];
+  unwrap(await core.fsd.confirm({ review: {
+    protocol: review.protocol, requestFingerprint: review.request_fingerprint, mutationId: "distribution-module-contract",
+    reviewer: { kind: "model", identity: "installed-module-consumer" },
+    items: review.targets.map(target => ({
+      targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+      checks: target.criteria.map(criterion => ({ criterion, anchors, verdict: "supported",
+        rationale: "distributionValue has no parameters, returns the exact Unicode string and throws TypeError if given any argument." })),
+      scenarios: target.required_scenario_kinds.map(kind => ({ id: "distribution-" + kind, kind, basis: anchors,
+        api: "distributionValue", inputJson: JSON.stringify(kind === "invalid_input" ? [1] : []),
+        expectedResultJson: JSON.stringify(kind === "invalid_input" ? { error: "TypeError" } : "雪 🧪"),
+        continuation: kind === "invalid_input" ? "Call distributionValue again with no arguments." : "Compare the public string exactly.",
+      })),
+    })),
+  } }));
   const tddIntent = { id: tdd, parent: responsibility, file: tddFile };
   const tddDiscussion = unwrap(await core.tdd.create({ ...tddIntent, evolution: analysis }));
   const detail = { src: responsibility, dst: tdd, rel: "details" };
@@ -484,6 +534,12 @@ if (direct) {
     ] },
   }));
   assert.equal(writtenTdd.mode, "written");
+  await assertPrepareRejected("PHASE_NOT_OPEN", test, "baseline");
+  await assertPrepareRejected("VERSION_NOT_FOUND", test, "v9.9");
+  for (const owner of [tdd, unitTest, test]) {
+    await assertPrepareRejected("TDD_NOT_CONFIRMED", owner);
+  }
+  await assertReceiptRejected("TDD_NOT_CONFIRMED", tddDiscussion.context_token);
   unwrap(await core.tdd.confirm());
   expectedNodes.push(tdd, unitTest);
   expectedEdges.push(detail);
@@ -515,11 +571,15 @@ if (direct) {
   });
   assert.equal(receipt.tdd_root, tdd);
   assert.equal(receipt.artifact_sha256, digest(implementation));
+  const installedModule = await import(pathToFileURL(path.resolve(implementationPath)).href);
+  assert.equal(installedModule.distributionValue(), "雪 🧪");
+  assert.throws(() => installedModule.distributionValue(1), TypeError);
   const wanted = [
     { id: test, containing: fsd, ownerFile: fsdFile, kind: "fsd-test", target: modulePath, subjects: [responsibility], basis: [
-      fsdChunks[0].text, fsdChunks[1].text, fsdChunks[2].text.split("\n")[0],
-    ] },
-    { id: unitTest, containing: tdd, ownerFile: tddFile, kind: "tdd-test", target: unitPath, subjects: [tdd], basis: [design, implementation] },
+      fsdChunks[0].text, moduleContract, fsdChunks[2].text.split("\n")[0],
+    ], excluded: [fsdChunks[1].text, design, implementation, "## Current tested artifact"] },
+    { id: unitTest, containing: tdd, ownerFile: tddFile, kind: "tdd-test", target: unitPath, subjects: [tdd],
+      basis: [fsdChunks[1].text, design, implementation], excluded: [fsdChunks[0].text] },
   ];
   for (const owner of wanted) {
     const node = graph.specs.find(({ metadata }) => metadata.artifact_binding?.target === owner.target);
@@ -539,11 +599,12 @@ if (direct) {
     assert.equal(Buffer.byteLength(delivery.content, "utf8"), delivery.bytes);
     assert.equal(digest(delivery.content), delivery.sha256);
     for (const basis of owner.basis) assert.ok(delivery.content.includes(basis), basis);
+    for (const excluded of owner.excluded) assert.ok(!delivery.content.includes(excluded), excluded);
     if (owner.kind === "tdd-test") {
       const tested = { tested_file: implementationPath, state: "loaded", sha256: digest(implementation), bytes: Buffer.byteLength(implementation, "utf8") };
       assert.ok(delivery.content.includes("## Current tested artifact\n\n" + JSON.stringify(tested, null, 2)));
       assert.ok(delivery.content.includes("### Exact current tested content\n\n" + implementation));
-    } else assert.ok(!delivery.content.includes("## Current tested artifact"));
+    }
     deliveries.push({ ...owner, bytes: delivery.bytes, sha256: delivery.sha256 });
   }
   rejected = await core.delivery.prepare({ version, ownerChunkId: nodes.get(responsibility).chunk_id });
@@ -585,7 +646,7 @@ console.log("DISTRIBUTION_DOC=" + JSON.stringify({ session, policy, graph, statu
 
       const { consumed: direct, cliGraph } = await readDocumentedProject(directProject, "ait-specgraph/2");
       expect(direct.deliveries.map((item: { kind: string }) => item.kind)).toEqual(["fsd-test", "tdd-test"]);
-      for (const owner of direct.deliveries as { id: string; ownerFile: string; kind: string; target: string; bytes: number; sha256: string; basis: string[] }[]) {
+      for (const owner of direct.deliveries as { id: string; ownerFile: string; kind: string; target: string; bytes: number; sha256: string; basis: string[]; excluded: string[] }[]) {
         const matches = (cliGraph.specs as { chunk_id: string; metadata: { artifact_binding?: { target: string } } }[])
           .filter(({ metadata }) => metadata.artifact_binding?.target === owner.target);
         expect(matches).toHaveLength(1);
@@ -621,6 +682,7 @@ console.log("DISTRIBUTION_DOC=" + JSON.stringify({ session, policy, graph, statu
         expect(hash(inline)).toBe(owner.sha256);
         const content = utf8.decode(inline);
         for (const basis of owner.basis) expect(content).toContain(basis);
+        for (const excluded of owner.excluded) expect(content).not.toContain(excluded);
       }
       const rejected = await runInstalled("Installed CLI rejects a responsibility as a file owner", directProject,
         [bin, "codegen", "prepare", fsd + ":workflow", "--version", version]);
@@ -2172,10 +2234,8 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
   }, 960_000);
 
   it("executes the documented direct TEST generation and repair paths with real Node and CLI owners", async () => {
-    const { cwd, core } = await initialized();
-    const version = "v0.48", protocol = "spec-evolution/1" as const;
-    const analyze = { protocol, kind: "analyze" as const };
-    const apply = { protocol, kind: "apply" as const };
+    const { cwd } = await initialized();
+    const version = "v0.48";
     const prd = "[PRD]-documentation", fsd = "[FSD]-documentation", responsibility = fsd + ":report";
     const root = "[TDD]-documentation_report", unit = root + ":TEST", module = fsd + ":TEST";
     const prdFile = `prd/${prd}.md`, fsdFile = `fsd/${fsd}.md`, tddFile = `tdd/${root}.md`;
@@ -2183,72 +2243,8 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
     const userRequest = "生成并独立验证报告：雪🌏";
     const report = "报告：雪🌏\n";
     const design = "Write the complete report as UTF-8 with one LF.";
+    const moduleBody = "Publish the documented report.";
     const moduleCriterion = "Check the module's public report bytes from an independent process.";
-    const graph = (): GraphChanges => ({
-      nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
-      tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
-    });
-    const add = (id: string, file: string, after_chunk: string | null, title: string, body: string) => ({
-      id, action: "add" as const, reason: userRequest, placement: { file, after_chunk },
-      content: `<!-- @id:${id} -->\n## ${title}\n${body}\n`,
-    });
-    const discussionToken = (value: DocumentResult): string => {
-      if (value.mode !== "discussion-context") throw new Error("Expected a real discussion token");
-      return value.context_token;
-    };
-    expect(unwrap(await core.version.create({ version })).graph_schema).toBe("ait-specgraph/2");
-    const prdGraph = graph();
-    prdGraph.nodes.set.push(
-      { id: prd, file: prdFile, layer: "prd", role: "root", containing_chunk: null },
-      { id: prd + ":report", file: prdFile, layer: "prd", role: "responsibility", containing_chunk: prd },
-    );
-    const prdToken = discussionToken(unwrap(await core.prd.create({ id: prd, evolution: { ...analyze, userRequest } })));
-    unwrap(await core.prd.create({ id: prd, contextToken: prdToken, evolution: { ...apply, userRequest, graph: prdGraph, decisions: [
-      add(prd, prdFile, null, "Report scope", userRequest),
-      add(prd + ":report", prdFile, prd, "Read the published report",
-        "**用户故事:** 作为读者，我希望查看完整报告。\n\n### 验收标准\n1. WHEN 读取报告 THEN 系统 SHALL 返回完整 UTF-8 内容。"),
-    ] } }));
-    unwrap(await core.prd.confirm());
-
-    const fsdIntent = { id: fsd, file: fsdFile, parent: prd };
-    const fsdGraph = graph();
-    fsdGraph.nodes.set.push(
-      { id: fsd, file: fsdFile, layer: "fsd", role: "root", containing_chunk: null },
-      { id: responsibility, file: fsdFile, layer: "fsd", role: "responsibility", containing_chunk: fsd },
-      { id: module, file: fsdFile, layer: "fsd", role: "test", containing_chunk: fsd },
-    );
-    fsdGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
-    fsdGraph.artifacts.set.push({ owner_chunk: module, target_file: moduleFile });
-    const moduleCoverage = (unit_targets: string[]): TestBinding => ({
-      test_chunk: module, kind: "module", test_tdd_roots: [], subjects: [responsibility], child_tests: [], unit_targets,
-      runs: [{ id: "module_report", scenario_chunk: module }],
-    });
-    fsdGraph.tests.set.push(moduleCoverage([]));
-    const fsdToken = discussionToken(unwrap(await core.fsd.create({ ...fsdIntent, evolution: analyze })));
-    unwrap(await core.fsd.create({ ...fsdIntent, contextToken: fsdToken, evolution: { ...apply, graph: fsdGraph, decisions: [
-      add(fsd, fsdFile, null, "Report module", "Publish the documented report.\n\n### 对外接口\n"),
-      add(responsibility, fsdFile, fsd, "Report file", design + "\n\n### 对外接口\n"),
-      add(module, fsdFile, responsibility, "Module report TEST", `1. WHEN the report is published THEN ${moduleCriterion}\n\n### 对外接口\n`),
-    ] } }));
-    unwrap(await core.fsd.confirm());
-
-    const tddIntent = { id: root, file: tddFile, parent: responsibility };
-    const tddGraph = graph();
-    tddGraph.nodes.set.push(
-      { id: root, file: tddFile, layer: "tdd", role: "root", containing_chunk: null },
-      { id: unit, file: tddFile, layer: "tdd", role: "test", containing_chunk: root },
-    );
-    tddGraph.add.push({ src: responsibility, dst: root, rel: "details" });
-    tddGraph.artifacts.set.push({ owner_chunk: root, target_file: implementation }, { owner_chunk: unit, target_file: unitFile });
-    tddGraph.tests.set.push({ test_chunk: unit, kind: "unit", test_tdd_roots: [], subjects: [root], child_tests: [], unit_targets: [],
-      runs: [{ id: "unit_report", scenario_chunk: null }] }, moduleCoverage([unit]));
-    const tddToken = discussionToken(unwrap(await core.tdd.create({ ...tddIntent, evolution: analyze })));
-    unwrap(await core.tdd.create({ ...tddIntent, contextToken: tddToken, evolution: { ...apply, graph: tddGraph, decisions: [
-      add(root, tddFile, null, "UTF-8 report implementation", design),
-      add(unit, tddFile, root, "Report unit TEST", "1. WHEN the file is generated THEN check its complete bytes."),
-    ] } }));
-    unwrap(await core.tdd.confirm());
-
     const nodeExample = withDocumentedImports(
       exampleContaining("export async function applyPrdRevision("),
       exampleContaining("export async function generateFileAndTests("),
@@ -2257,21 +2253,44 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
     const cliExamples = fences(document(DOCS[1])).filter((fence) => fence.language === "powershell" && fence.text.includes("$ownerGraph"));
     expect(cliExamples).toHaveLength(1);
     const cliExample = cliExamples[0]!;
-    expect(cliExample.text).toMatch(/'specgraph', 'export', '--version', \$Version/u);
-    expect(cliExample.text).toMatch(/'codegen', 'prepare', \$owner\.chunk_id, '--version', \$Version, '--content-mode', 'references'/u);
-    expect(cliExample.text).toMatch(/'codegen', 'receipt', '--generation-token', \$delivery\.generation_token/u);
-    expect(cliExample.text).toMatch(/'codegen', 'verify', '--version', \$Version/u);
+    expect(cliExample.text).toMatch(/^\$Version = \$tddConfirmed\.version$/mu);
+    const documentedCalls = [...cliExample.text.matchAll(/Invoke-Ait\s+@\(([^\r\n]*)\)/gu)].map(([, argumentsText]) =>
+      argumentsText!.split(/\s*,\s*/u).map((argument) => argument.trim().replace(/^'([^']*)'$/u, "$1")));
+    const invocation = (...command: string[]): string[] => {
+      const matches = documentedCalls.filter((argv) => command.every((part, index) => argv[index] === part));
+      expect(matches).toHaveLength(1);
+      return matches[0]!;
+    };
+    const graphArgs = invocation("specgraph", "export");
+    const prepareArgs = invocation("codegen", "prepare");
+    const receiptArgs = invocation("codegen", "receipt");
+    const verifyArgs = invocation("codegen", "verify");
+    expect(graphArgs).toEqual(["specgraph", "export", "--version", "$Version"]);
+    expect(prepareArgs.slice(0, 3)).toEqual(["codegen", "prepare", "$owner.chunk_id"]);
+    const prepareOptions = prepareArgs.slice(3);
+    expect(prepareOptions.length % 2).toBe(0);
+    const optionPairs = prepareOptions.filter((_item, index) => index % 2 === 0)
+      .map((option, index) => [option, prepareOptions[index * 2 + 1]!] as const);
+    const options = new Map(optionPairs);
+    const expectedOptions = new Map([["--content-mode", "references"]]);
+    if (options.has("--version")) expectedOptions.set("--version", "$Version");
+    expect(options.size).toBe(optionPairs.length);
+    expect(options).toEqual(expectedOptions);
+    expect(receiptArgs).toEqual(["codegen", "receipt", "--generation-token", "$delivery.generation_token"]);
+    expect(verifyArgs).toEqual(["codegen", "verify", "--version", "$Version"]);
     const carriers = path.join(path.dirname(cwd), "delivery-carriers");
     fs.mkdirSync(carriers);
-    const fixture = { version, prdToken, root, unit, module, fsd, responsibility, tddFile, fsdFile,
-      implementation, unitFile, moduleFile, report, design, moduleCriterion, bin: BIN, carriers };
+    const fixture = { version, prd, root, unit, module, fsd, responsibility, prdFile, tddFile, fsdFile,
+      implementation, unitFile, moduleFile, userRequest, report, design, moduleBody, moduleCriterion, bin: BIN, carriers,
+      graphArgs, prepareArgs, receiptArgs, verifyArgs };
     const observed = await executeExample(cwd, nodeExample, `const fixture = ${JSON.stringify(fixture)};\n` + String.raw`
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createCoreApi } from 'ait-core';
-const {version,prdToken,root,unit,module,fsd,responsibility,tddFile,fsdFile,implementation,unitFile,moduleFile,report,design,moduleCriterion,bin,carriers}=fixture;
+const {version,prd,root,unit,module,fsd,responsibility,prdFile,tddFile,fsdFile,implementation,unitFile,moduleFile,
+  userRequest,report,design,moduleBody,moduleCriterion,bin,carriers,graphArgs,prepareArgs,receiptArgs,verifyArgs}=fixture;
 const core=createCoreApi();
 function cli(args,status=0){
   const result=spawnSync(process.execPath,[bin,...args],{encoding:'utf8',windowsHide:true,timeout:45000,
@@ -2280,13 +2299,124 @@ function cli(args,status=0){
   assert.equal(result.status,status,result.stdout+result.stderr);
   return JSON.parse(result.stdout);
 }
-const graph=readResult(await core.graph.export({version}));
-assert.deepEqual(readResult(cli(['specgraph','export','--version',version])),graph);
+function documented(args, values={}){
+  const aliases={...values,'$Version':version};
+  return args.map(arg=>Object.hasOwn(aliases,arg)?aliases[arg]:arg);
+}
+let prdToken;
+async function prepareDesign(client, selectedVersion){
+  assert.equal(client,core);
+  assert.equal(selectedVersion,version);
+  const protocol='spec-evolution/1';
+  const analyze={protocol,kind:'analyze'}, apply={protocol,kind:'apply'};
+  const graph = () => ({
+    nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+    tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
+  });
+  const add = (id, file, after_chunk, title, body) => ({
+    id, action: "add", reason: userRequest, placement: { file, after_chunk },
+    content: "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n",
+  });
+  const discussionToken = (value) => {
+    if (value.mode !== "discussion-context") throw new Error("Expected a real discussion token");
+    return value.context_token;
+  };
+  const prdGraph = graph();
+  prdGraph.nodes.set.push(
+    { id: prd, file: prdFile, layer: "prd", role: "root", containing_chunk: null },
+    { id: prd + ":report", file: prdFile, layer: "prd", role: "responsibility", containing_chunk: prd },
+  );
+  prdToken = discussionToken(readResult(await core.prd.create({ id: prd, evolution: { ...analyze, userRequest } })));
+  readResult(await core.prd.create({ id: prd, contextToken: prdToken, evolution: { ...apply, userRequest, graph: prdGraph, decisions: [
+    add(prd, prdFile, null, "Report scope", userRequest),
+    add(prd + ":report", prdFile, prd, "Read the published report",
+      "**用户故事:** 作为读者，我希望查看完整报告。\n\n### 验收标准\n1. WHEN 读取报告 THEN 系统 SHALL 返回完整 UTF-8 内容。"),
+  ] } }));
+  readResult(await core.prd.confirm());
+
+  const fsdIntent = { id: fsd, file: fsdFile, parent: prd };
+  const fsdGraph = graph();
+  fsdGraph.nodes.set.push(
+    { id: fsd, file: fsdFile, layer: "fsd", role: "root", containing_chunk: null },
+    { id: responsibility, file: fsdFile, layer: "fsd", role: "responsibility", containing_chunk: fsd },
+    { id: module, file: fsdFile, layer: "fsd", role: "test", containing_chunk: fsd },
+  );
+  fsdGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
+  fsdGraph.artifacts.set.push({ owner_chunk: module, target_file: moduleFile });
+  const moduleCoverage = (unit_targets) => ({
+    test_chunk: module, kind: "module", test_tdd_roots: [], subjects: [responsibility], child_tests: [], unit_targets,
+    runs: [{ id: "module_report", scenario_chunk: module }],
+  });
+  fsdGraph.tests.set.push(moduleCoverage([]));
+  const fsdToken = discussionToken(readResult(await core.fsd.create({ ...fsdIntent, evolution: analyze })));
+  readResult(await core.fsd.create({ ...fsdIntent, contextToken: fsdToken, evolution: { ...apply, graph: fsdGraph, decisions: [
+    add(fsd, fsdFile, null, "Report module", moduleBody + "\n\n### 对外接口\n"),
+    add(responsibility, fsdFile, fsd, "Report file", design + "\n\n### 对外接口\n"),
+    add(module, fsdFile, responsibility, "Module report TEST", "1. WHEN the report is published THEN " + moduleCriterion + "\n\n### 对外接口\n"),
+  ] } }));
+  readResult(await core.fsd.confirm());
+
+  const tddIntent = { id: root, file: tddFile, parent: responsibility };
+  const tddGraph = graph();
+  tddGraph.nodes.set.push(
+    { id: root, file: tddFile, layer: "tdd", role: "root", containing_chunk: null },
+    { id: unit, file: tddFile, layer: "tdd", role: "test", containing_chunk: root },
+  );
+  tddGraph.add.push({ src: responsibility, dst: root, rel: "details" });
+  tddGraph.artifacts.set.push({ owner_chunk: root, target_file: implementation }, { owner_chunk: unit, target_file: unitFile });
+  tddGraph.tests.set.push({ test_chunk: unit, kind: "unit", test_tdd_roots: [], subjects: [root], child_tests: [], unit_targets: [],
+    runs: [{ id: "unit_report", scenario_chunk: null }] }, moduleCoverage([unit]));
+  const tddToken = discussionToken(readResult(await core.tdd.create({ ...tddIntent, evolution: analyze })));
+  readResult(await core.tdd.create({ ...tddIntent, contextToken: tddToken, evolution: { ...apply, graph: tddGraph, decisions: [
+    add(root, tddFile, null, "UTF-8 report implementation", design),
+    add(unit, tddFile, root, "Report unit TEST", "1. WHEN the file is generated THEN check its complete bytes."),
+  ] } }));
+  return root;
+}
+function checkOwner(value,owner){
+  assert.deepEqual([value.owner_chunk_id,value.owner_file,value.owner_kind,value.target_file,value.version],
+    [owner.id,owner.file,owner.kind,owner.target,version],owner.id);
+  if(owner.kind==='tdd-root')assert.equal(value.tdd_root,owner.id);
+  else assert.ok(!Object.hasOwn(value,'tdd_root'),owner.id);
+}
+const checksum=text=>createHash('sha256').update(text).digest('hex');
+const testedMetadata={tested_file:implementation,state:'loaded',sha256:checksum(report),bytes:Buffer.byteLength(report)};
+function checkTested(body){
+  const tested=body.split('\n\n## Current tested artifact\n\n');
+  assert.equal(tested.length,2);
+  const [observation,original]=tested[1].split('\n\n### Exact current tested content\n\n');
+  assert.deepEqual(JSON.parse(observation),testedMetadata);
+  assert.ok(original.startsWith(report+'\n\n## Current target artifact\n\n'));
+  assert.ok(tested[0].includes(design));
+}
+const testProgram='import test from "node:test";\nimport assert from "node:assert/strict";\nimport fs from "node:fs";\ntest("report",()=>assert.equal(fs.readFileSync(new URL("../src/report.txt",import.meta.url),"utf8"),'+JSON.stringify(report)+'));\n';
+function write(target,text){fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text,'utf8');}
+const memory=new Map();
 const owners=[
   {id:root,file:tddFile,kind:'tdd-root',target:implementation,containing:null},
   {id:unit,file:tddFile,kind:'tdd-test',target:unitFile,containing:root},
   {id:module,file:fsdFile,kind:'fsd-test',target:moduleFile,containing:fsd},
 ];
+const verified=await generateFileAndTests(core,version,prepareDesign,async delivery=>{
+  const owner=owners.find(item=>item.target===delivery.target_file);
+  checkOwner(delivery,owner);
+  assert.equal(delivery.target_state,'absent');
+  assert.ok(!Object.hasOwn(delivery,'bundle_path'));
+  assert.ok(delivery.content.startsWith('# AIT source bundle'));
+  if(owner.kind==='tdd-test')checkTested(delivery.content);
+  if(owner.kind==='fsd-test'){
+    assert.ok(delivery.content.includes(moduleBody));
+    assert.ok(delivery.content.includes(moduleCriterion));
+    assert.ok(!delivery.content.includes(design));
+    assert.ok(!delivery.content.includes('## Current tested artifact'));
+  }
+  assert.equal(typeof delivery.generation_token,'string');
+  assert.notEqual(delivery.generation_token,prdToken);
+  write(owner.target,owner.kind==='tdd-root'?report:testProgram);
+  memory.set(owner.id,delivery);
+});
+const graph=readResult(await core.graph.export({version}));
+assert.deepEqual(readResult(cli(documented(graphArgs))),graph);
 for(const owner of owners){
   const nodes=graph.specs.filter(node=>node.metadata.artifact_binding?.target===owner.target);
   assert.equal(nodes.length,1,owner.target);
@@ -2308,61 +2438,15 @@ assert.equal(rejected.code,'USAGE_ERROR');
 assert.equal((await core.delivery.prepare({version,tddRootId:root,ownerChunkId:unit})).code,'USAGE_ERROR');
 assert.equal((await core.delivery.prepare({version,ownerChunkId:responsibility})).code,'SPEC_INVALID');
 assert.equal(cli(['codegen','prepare',responsibility,'--version',version],1).code,'SPEC_INVALID');
-const missing=root+':missing';
+const missing='[TDD]-documentation_missing';
 assert.equal((await core.delivery.prepare({version,tddRootId:missing})).code,'TDD_NOT_FOUND');
 assert.equal((await core.delivery.prepare({version,ownerChunkId:missing})).code,'MISSING_ENDPOINT');
 assert.equal(cli(['codegen','prepare',missing,'--version',version],1).code,'MISSING_ENDPOINT');
 assert.equal(cli(['codegen','prepare',unit,'--content-mode','bad','--version',version],1).code,'USAGE_ERROR');
-assert.equal((await core.generation.registerReceipt({generationToken:prdToken})).code,'GENERATION_INVALID');
-assert.equal(cli(['codegen','receipt','--generation-token',prdToken],1).code,'GENERATION_INVALID');
-function checkOwner(value,owner){
-  assert.deepEqual([value.owner_chunk_id,value.owner_file,value.owner_kind,value.target_file,value.version],
-    [owner.id,owner.file,owner.kind,owner.target,version],owner.id);
-  if(owner.kind==='tdd-root')assert.equal(value.tdd_root,owner.id);
-  else assert.ok(!Object.hasOwn(value,'tdd_root'),owner.id);
-}
-const checksum=text=>createHash('sha256').update(text).digest('hex');
-const pendingFiles=owners.filter(owner=>owner.kind!=='tdd-test').map(owner=>{
-  const pointer=readResult(cli(['codegen','prepare',owner.id,'--version',version]));
-  checkOwner(pointer,owner);
-  assert.equal(path.dirname(path.dirname(pointer.bundle_path)),fs.realpathSync(carriers));
-  const bytes=fs.readFileSync(pointer.bundle_path);
-  assert.equal(bytes.byteLength,pointer.bytes);
-  assert.equal(checksum(bytes),pointer.sha256);
-  assert.ok(bytes.toString('utf8').startsWith('# AIT source bundle'));
-  return pointer;
-});
-const testedMetadata={tested_file:implementation,state:'loaded',sha256:checksum(report),bytes:Buffer.byteLength(report)};
-function checkTested(body){
-  const tested=body.split('\n\n## Current tested artifact\n\n');
-  assert.equal(tested.length,2);
-  const [observation,original]=tested[1].split('\n\n### Exact current tested content\n\n');
-  assert.deepEqual(JSON.parse(observation),testedMetadata);
-  assert.ok(original.startsWith(report+'\n\n## Current target artifact\n\n'));
-  assert.ok(tested[0].includes(design));
-}
-const testProgram='import test from "node:test";\nimport assert from "node:assert/strict";\nimport fs from "node:fs";\ntest("report",()=>assert.equal(fs.readFileSync(new URL("../src/report.txt",import.meta.url),"utf8"),'+JSON.stringify(report)+'));\n';
-function write(target,text){fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text,'utf8');}
-const memory=new Map();
-const verified=await generateFileAndTests(core,version,root,async delivery=>{
-  const owner=owners.find(item=>item.target===delivery.target_file);
-  checkOwner(delivery,owner);
-  assert.equal(delivery.target_state,'absent');
-  assert.ok(!Object.hasOwn(delivery,'bundle_path'));
-  assert.ok(delivery.content.startsWith('# AIT source bundle'));
-  if(owner.kind==='tdd-test')checkTested(delivery.content);
-  if(owner.kind==='fsd-test')assert.ok(delivery.content.includes(moduleCriterion));
-  assert.equal(typeof delivery.generation_token,'string');
-  assert.notEqual(delivery.generation_token,prdToken);
-  write(owner.target,owner.kind==='tdd-root'?report:testProgram);
-  memory.set(owner.id,delivery);
-});
+assert.equal((await core.generation.registerReceipt({generationToken:prdToken})).code,'GENERATION_TOKEN_INVALID');
+assert.equal(cli(['codegen','receipt','--generation-token',prdToken],1).code,'GENERATION_TOKEN_INVALID');
 assert.deepEqual([...memory.keys()],[root,unit,module]);
 assert.equal(new Set([...memory.values()].map(value=>value.generation_token)).size,3);
-for(const pointer of pendingFiles){
-  assert.notEqual(memory.get(pointer.owner_chunk_id).generation_token,pointer.generation_token);
-  assert.equal(cli(['codegen','receipt','--generation-token',pointer.generation_token],1).code,'STALE_INPUT');
-}
 assert.equal(verified.passed,true);
 assert.deepEqual(verified.findings,[]);
 for(const owner of owners){
@@ -2375,9 +2459,28 @@ for(const owner of owners){
   assert.deepEqual(status.items[0].findings,[]);
 }
 
+// A replacement delivery expires the earlier token for both ordinary and module files.
+for(const owner of [owners[0],owners[2]]){
+  const node=graph.specs.find(entry=>entry.metadata.artifact_binding?.target===owner.target);
+  assert.equal(node?.chunk_id,owner.id);
+  const replacement=readResult(cli(documented(prepareArgs,{'$owner.chunk_id':node.chunk_id})));
+  checkOwner(replacement,owner);
+  const earlier=memory.get(owner.id).generation_token;
+  assert.notEqual(replacement.generation_token,earlier);
+  assert.equal(cli(documented(receiptArgs,{'$delivery.generation_token':earlier}),1).code,'GENERATION_TOKEN_STALE');
+  const receipt=readResult(cli(documented(receiptArgs,{'$delivery.generation_token':replacement.generation_token})));
+  const expected=owner.kind==='tdd-root'?report:testProgram;
+  checkOwner(receipt,owner);
+  assert.equal(receipt.bundle_sha256,replacement.sha256);
+  assert.equal(receipt.artifact_sha256,checksum(expected));
+  assert.equal(fs.readFileSync(owner.target,'utf8'),expected);
+}
+
 // Read the same reference carrier through the Node and CLI routes before repairing its receipt.
 const referenced=readResult(await core.delivery.prepare({version,ownerChunkId:unit,contentMode:'references'}));
-const pointer=readResult(cli(['codegen','prepare',unit,'--version',version,'--content-mode','references']));
+const unitOwner=graph.specs.find(node=>node.chunk_id===unit&&node.metadata.artifact_binding?.owner===unit);
+assert.ok(unitOwner);
+const pointer=readResult(cli(documented(prepareArgs,{'$owner.chunk_id':unitOwner.chunk_id})));
 checkOwner(pointer,owners[1]);
 assert.ok(!Object.hasOwn(pointer,'target_state')&&!Object.hasOwn(pointer,'content'));
 assert.equal(path.dirname(path.dirname(pointer.bundle_path)),fs.realpathSync(carriers));
@@ -2391,18 +2494,18 @@ const decoder=new TextDecoder('utf-8',{fatal:true});
 const body=encoded.content_refs.map(ref=>decoder.decode(Buffer.from(encoded.texts[ref.text_index]).subarray(ref.start_byte,ref.end_byte))).join('');
 checkTested(body);
 assert.ok(body.endsWith(testProgram));
-assert.equal((await core.generation.registerReceipt({generationToken:referenced.generation_token})).code,'STALE_INPUT');
+assert.equal((await core.generation.registerReceipt({generationToken:referenced.generation_token})).code,'GENERATION_TOKEN_STALE');
 assert.notEqual(pointer.generation_token,referenced.generation_token);
 assert.equal((await core.generation.registerReceipt({generationToken:pointer.generation_token,artifactAction:'delete'})).code,'GENERATION_INVALID');
 assert.equal(cli(['codegen','receipt','--generation-token',pointer.generation_token,'--artifact-action','delete'],1).code,'GENERATION_INVALID');
 write(unitFile,testProgram+'// CLI generation\n');
-const receipt=readResult(cli(['codegen','receipt','--generation-token',pointer.generation_token]));
+const receipt=readResult(cli(documented(receiptArgs,{'$delivery.generation_token':pointer.generation_token})));
 checkOwner(receipt,owners[1]);
 assert.equal(receipt.bundle_sha256,pointer.sha256);
 assert.equal(receipt.artifact_sha256,checksum(testProgram+'// CLI generation\n'));
 
 write(moduleFile,testProgram+'// stale module output\n');
-const stale=readResult(cli(['codegen','verify','--version',version]));
+const stale=readResult(cli(documented(verifyArgs)));
 assert.deepEqual(stale,readResult(await core.generation.verifyReceipts({version})));
 assert.equal(stale.enforcement,'report');
 assert.equal(stale.passed,true);
@@ -2421,7 +2524,7 @@ const repaired=await regenerateCandidate(core,version,repair.candidates[0],async
 checkOwner(repaired,owners[2]);
 assert.equal(repaired.artifact_sha256,checksum(testProgram+'// repaired module output\n'));
 assert.equal(fs.readFileSync(implementation,'utf8'),report);
-const final=readResult(cli(['codegen','verify','--version',version]));
+const final=readResult(cli(documented(verifyArgs)));
 assert.equal(final.passed,true);
 assert.deepEqual(final.findings,[]);
 console.log('DOC_RESULT='+JSON.stringify(owners.map(({id,kind,target})=>({id,kind,target}))));`, 240_000);

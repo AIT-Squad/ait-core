@@ -5066,6 +5066,77 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
     expect(before).toEqual(original);
   });
 
+  it("keeps a same-path migration at its bound origin until its document bytes change", () => {
+    const parent = makeCompleteSnapshot();
+    const empty = rehashSnapshot({ ...parent, graphSchema: "ait-specgraph/2", chunks: [], documents: [], edges: [],
+      artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] });
+    const initial = captureInheritedDelta(empty, []);
+    const file = INDEXED_PRD_FILE;
+    const id = INDEXED_PRD_ROOT;
+    const raw = "<!-- @id:[PRD]-product -->\r\n## Product\r\n保留原需求与路径 Ω。\r\n";
+    const header = "# Existing specification\r\n\r\n";
+    const source = makeDocumentFixture(file, parent.version, [
+      { id, title: "Product", layer: "prd", role: "root", containingChunk: null, raw },
+    ], header);
+    const originalChunk = at(source.chunks, 0, "original root");
+    const { version, sha256 } = source.document;
+    const reference = { file, version, sha256 };
+    const originPath = `${layoutFor(version).documentsRoot}/${file}`;
+    const layout = layoutFor(initial.version, true);
+    const target = `${layout.documentsRoot}/${file}`;
+    const migrationPath = layout.migrationPath!;
+    const migration: NonNullable<Specs.Snapshot["migration"]> = {
+      protocol: "spec-migration/1", sourceProfile: "spec-evolution/1", sourceGraphSchema: "ait-specgraph/1",
+      targetGraphSchema: "ait-specgraph/2", baselineFingerprint: sha256, sourceChunks: source.chunks,
+      sourceEdges: [], sourceDocuments: [source.document], sourceTestCoverage: [], sourceInterfaceExports: [], sourceDependencyUses: [],
+      artifacts: [], auxiliaryFiles: [], expectedArtifacts: [], authorizedEffects: [], artifactStates: [],
+      dispositions: { protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [] },
+      observation: { revision: sha256, hostCommit: "host", docsCommit: "docs",
+        specRevision: sha256, configRevision: initial.policy.fingerprint },
+    };
+    const captured = expectOk(docModelSchemas.encodeMigrationStorage(migration, [source.document]), "encode the bound migration source");
+    const input: docModelSchemas.IndexedViewInput = { ...initial, business: { retiring: [], migration },
+      scope: { ids: [], files: [file] }, migrationSourceReferences: [reference],
+      migrationSourceOrigins: [{ ...reference, originVersion: version, originPath }],
+      physical: [...initial.physical,
+        { path: originPath, before: { state: "loaded", sha256 } },
+        { path: target, before: { state: "absent" } },
+        { path: migrationPath, before: { state: "loaded", sha256: rawSha256(captured) } },
+      ],
+    };
+    const before = { ...input, ...expectOk(docModelSchemas.hashIndexedRevisions(input), "bind the original migration bytes") };
+    const original = cloneFixture(before);
+    const graph = emptyGraphDelta();
+    graph.nodes.set.push({ id, file, layer: "prd", role: "root", containingChunk: null });
+    const retain = { source_id: id, before_hash: originalChunk.source.sha256, action: "retain" as const, target_ids: [id], reason: "Retain the exact source." };
+    const validation: Specs.ValidationInput = { ...indexedValidation(before), stage: "prd", pendingAllowed: true, required: [id] };
+    const carried = expectOk(proposeSpecChange({ before, validation, changes: {
+      graph, decisions: [{ id, action: "add", reason: retain.reason, content: raw, placement: { file, after: null } }],
+      migration: { ...migration.dispositions, chunks: [retain] },
+    } }), "carry the exact original document");
+    expect(carried.report.passed).toBe(true);
+    expect(carried.after.origins).toEqual([{ file, path: originPath }]);
+    expect(carried.after.documents).toEqual([{ ...source.document, version: before.version }]);
+    expect(carried.writes.changes.map(({ path }) => path)).toEqual([layout.graphPath, layout.historyPath!, layout.indexPath, migrationPath].sort());
+    expect(carried.batch?.changes.migration?.chunks).toEqual([retain]);
+
+    const updated = raw + "本版实际调整原需求。\r\n";
+    const replacement = { ...retain, action: "replace" as const, reason: "Record the changed requirement." };
+    const edited = expectOk(proposeSpecChange({ before: carried.after, validation, changes: {
+      graph: emptyGraphDelta(), decisions: [{ id, action: "modify", reason: replacement.reason, content: updated,
+        before: { file, documentSha256: sha256, range: at(source.document.chunks, 0, "original range") } }],
+      migration: { ...migration.dispositions, chunks: [replacement] },
+    } }), "write only the document with changed bytes");
+    expect(edited.report.passed).toBe(true);
+    expect(edited.after.origins).toEqual([{ file, path: target }]);
+    expect(edited.writes.changes.filter(({ path }) => path.endsWith(".md"))).toEqual([
+      { path: target, action: "write", before: { state: "absent" }, bytes: new Uint8Array(Buffer.from(header + updated)) },
+    ]);
+    expect(edited.after.physical).toContainEqual({ path: originPath, before: { state: "loaded", sha256 } });
+    expect(edited.batch?.changes.migration?.chunks).toEqual([replacement]);
+    expect(before).toEqual(original);
+  });
+
   it("renders a missing target_file from the unique graph binding and rejects a conflicting authored declaration", () => {
     const source = makeCompleteSnapshot(), file = "tdd/[TDD]-model.md", id = "[TDD]-model";
     const before = captureInheritedDelta(source, [file]), original = cloneFixture(before);
@@ -5419,6 +5490,50 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
       }],
     });
     expect(snapshot).toEqual(original);
+  });
+
+  it("preserves the parent TEST design and its own run when only a child TEST changes", () => {
+    const before = makeMaterializedMutation(makeDirectGraphSnapshot());
+    const original = cloneFixture(before);
+    const snapshot = before.semantic;
+    const parentTest = "[FSD]-product:TEST";
+    const parentFile = "fsd/[FSD]-product.md";
+    const childFile = "fsd/[FSD]-product-model.md";
+    const boundary = "[FSD]-product:model";
+    const parentBody = expectOk(readChunk({ snapshot, chunk: parentTest, projection: "full" }), "read parent TEST");
+    const childBody = expectOk(readChunk({ snapshot, chunk: MODEL_MODULE_TEST, projection: "full" }), "read child TEST");
+    const contract = expectOk(readChunk({ snapshot, chunk: boundary, projection: "public-interface" }), "read the module boundary");
+    const updatedChild = childBody.content.replace("### 对外接口\n",
+      "新增子模块测试判据：拒绝缺少模型标识的输入。\n### 对外接口\n");
+    const changes = modifyChunkChange(snapshot, MODEL_MODULE_TEST, updatedChild);
+    const proposal = expectOk(proposeSpecChange({ before, changes, validation: validationFor(snapshot, "fsd") }), "change only the child TEST");
+    const current = proposal.after.semantic;
+    expect(proposal.report).toMatchObject({ passed: true, issues: [] });
+    expect(proposal.touched).toEqual([MODEL_MODULE_TEST]);
+    expect(proposal.writes.changes.filter(({ path }) => path.startsWith(`${before.storage.layout.view.documentsRoot}/`)))
+      .toMatchObject([{ path: `${before.storage.layout.view.documentsRoot}/${childFile}`, action: "write", before: { state: "loaded" } }]);
+    expect(expectOk(readChunk({ snapshot: current, chunk: MODEL_MODULE_TEST, projection: "full" }), "read the updated child TEST").content)
+      .toBe(updatedChild);
+    expect(expectOk(readChunk({ snapshot: current, chunk: parentTest, projection: "full" }), "read the same parent TEST")).toEqual(parentBody);
+    expect(expectOk(readChunk({ snapshot: current, chunk: boundary, projection: "public-interface" }), "read the same module boundary")).toEqual(contract);
+    expect(expectOk(queryRelations({ snapshot: current, target: boundary, direction: "out", rels: ["decomposes"] }), "follow the direct submodule"))
+      .toEqual({ found: true, edges: [{ src: boundary, dst: "[FSD]-product-model", rel: "decomposes" }] });
+
+    for (const view of [snapshot, current]) {
+      expect(expectOk(readTestScope({ snapshot: view, target: parentFile }), "read only the parent run and its prerequisites")).toEqual({
+        revision: view.revision, pending: [], targets: [{
+          id: parentTest, targetFile: "tests/product.test.ts", ownerFile: parentFile, kind: "module",
+          subjectChunks: [boundary, "[FSD]-product:storage"], testTdds: [],
+          childTests: [MODEL_MODULE_TEST, "[FSD]-product-storage:TEST"], unitTargets: [],
+          requiredRuns: [{ id: "module_product", scenario: parentTest }],
+        }],
+      });
+      expect(expectOk(resolveArtifact({ snapshot: view, owner: parentTest }), "resolve the parent TEST's unique artifact")).toEqual({
+        owner: parentTest, target: "tests/product.test.ts", ownerFile: parentFile,
+        ownerKind: "fsd-test", fsd: parentFile, revision: view.revision,
+      });
+    }
+    expect(before).toEqual(original);
   });
 
   it("projects two independent targets into one TDD and rejects a conflicting declared test target", () => {

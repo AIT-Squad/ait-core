@@ -60,19 +60,6 @@ function mergeFailure(code: Protocol.ErrorCode, error: string, options: {
   } };
 }
 
-function staleMergeConfirmation(reason: Protocol.Failure): Protocol.Failure {
-  const invalidated: Protocol.ErrorCode[] = [
-    "SPEC_INVALID", "TARGET_NOT_UNIQUE", "DEPENDENCY_INVALID", "IMPACT_UNRESOLVED",
-    "INTERFACE_MISSING", "INTERFACE_REVIEW_REQUIRED", "INTERFACE_REVIEW_INVALID",
-    "INTERFACE_REVIEW_STALE", "INTERFACE_REVIEW_BLOCKED", "GENERATION_INVALID",
-    "ACCEPTANCE_FAILED", "ACCEPTANCE_PLAN_REQUIRED", "ACCEPTANCE_PLAN_STALE",
-    "MIGRATION_INCOMPLETE", "TDD_NOT_CONFIRMED",
-  ];
-  return invalidated.includes(reason.code) ? mergeFailure("CONFIRMATION_STALE",
-    "Final confirmation is no longer valid: " + reason.error,
-    reason.details?.issues === undefined ? {} : { issues: reason.details.issues }) : reason;
-}
-
 function exactMergeRecord(value: unknown, keys: readonly string[]): boolean {
   if (value === null || typeof value !== "object" || Array.isArray(value) ||
       Object.prototype.toString.call(value) !== "[object Object]") return false;
@@ -218,12 +205,14 @@ async function restoreMergeFiles(project: Protocol.ProjectContext, saved: MergeF
 
 /** Select normal version sources and evidence, never unrelated directory contents. */
 async function collectMergeSourcePaths(input: {
-  project: Protocol.ProjectContext; version: string; instanceId: string;
+  project: Protocol.ProjectContext;
+  confirmation: FinalConfirmationRecord["request"];
   workingPaths: Protocol.ProjectPath[];
   changes: Foundation.Write[];
   delta: boolean;
   archiveMigrationCatalog: boolean;
 }): Protocol.AsyncResult<string[]> {
+  const { version, instanceId } = input.confirmation;
   const paths = new Set<string>();
   const add = (relative: string): Protocol.Result<null> => {
     const normalized = normalizePath({ scope: { root: input.project.cwd }, path: relative });
@@ -238,16 +227,16 @@ async function collectMergeSourcePaths(input: {
     const selected = add(relative); if (!selected.ok) return selected;
   }
   for (const change of input.changes) { const selected = add(change.path); if (!selected.ok) return selected; }
-  const confirmation = add("project-docs/.meta/spec-confirmations/" + input.version + ".json");
+  const confirmation = add("project-docs/.meta/spec-confirmations/" + version + ".json");
   if (!confirmation.ok) return confirmation;
-  const layerSources = await listLayerSourcePaths({ project: input.project, version: input.version });
+  const layerSources = await listLayerSourcePaths({ project: input.project, version });
   if (!layerSources.ok) return layerSources;
   for (const relative of layerSources.data) { const selected = add(relative); if (!selected.ok) return selected; }
   // Preserve structured records by version and ledger identity.
   for (const kind of ["review", "generation", "acceptance"] as const) {
-    const ledger = await Registry.readRecords({ project: input.project, version: input.version, kind });
+    const ledger = await Registry.readRecords({ project: input.project, version, kind });
     if (!ledger.ok) return ledger;
-    const indexPath = "project-docs/.meta/evidence/" + input.version + "/" + kind + "/index.json";
+    const indexPath = "project-docs/.meta/evidence/" + version + "/" + kind + "/index.json";
     if (ledger.data.index.path !== indexPath) return mergeFailure("SOURCE_INVALID", "evidence index belongs to another owner");
     if (ledger.data.index.before.state === "absent") continue;
     const index = add(indexPath); if (!index.ok) return index;
@@ -261,9 +250,9 @@ async function collectMergeSourcePaths(input: {
   // The confirmed instance identifies the originals index in a sparse version.
   // The full reader retains the historical opening and migration catalog checks.
   const originals = input.delta && !input.archiveMigrationCatalog ? null :
-    await readVersionArtifacts({ project: input.project, version: input.version });
+    await readVersionArtifacts({ project: input.project, version });
   if (originals !== null && !originals.ok) return originals;
-  const originalsRoot = "project-docs/.meta/generation/" + input.version;
+  const originalsRoot = "project-docs/.meta/generation/" + version;
   const originalsIndexPath = originalsRoot + "/originals.json";
   const originalsIndex = await readBytes({ scope: { root: input.project.cwd }, path: originalsIndexPath });
   if (!originalsIndex.ok) return originalsIndex;
@@ -273,7 +262,7 @@ async function collectMergeSourcePaths(input: {
     if (originals === null) {
       const decoded = decodeRecord({ format: "json", bytes: originalsIndex.data.bytes });
       const parsed = decoded.ok ? ArtifactOriginalsSchema.safeParse(decoded.data.value) : null;
-      if (parsed === null || !parsed.success || parsed.data.version !== input.version || parsed.data.instanceId !== input.instanceId) {
+      if (parsed === null || !parsed.success || parsed.data.version !== version || parsed.data.instanceId !== instanceId) {
         const message = "Artifact originals index has invalid data or belongs to another round";
         return mergeFailure("SOURCE_INVALID", message, { issues: [{ code: "SOURCE_INVALID", message,
           severity: "block", file: originalsIndexPath }] });
@@ -447,7 +436,9 @@ async function readIndexedPromotion(project: Protocol.ProjectContext, meta: Spec
     if (!parentAsBaseline.ok) return parentAsBaseline;
     if (parentAsBaseline.data !== baseline.data.revision) return stalePromotion();
   }
-  const batches = effectiveVersionBatches({ meta: { ...meta, recovery_journal: null }, history: working.data.history });
+  const batchMetadata = VersionMetaSchema.safeParse(meta);
+  if (!batchMetadata.success) return mergeFailure("SOURCE_INVALID", "merge metadata is not a current spec-evolution version");
+  const batches = effectiveVersionBatches({ meta: batchMetadata.data, history: working.data.history });
   if (!batches.ok) return batches;
   const scopes = promotionScopes(baseline.data, working.data, batches.data);
   const selectedBaseline = scopes.baseline.files.length === 0 ? baseline :
@@ -489,21 +480,29 @@ export async function mergeVersion(input: {
       return mergeFailure("PHASE_NOT_OPEN", "merged version history is read-only");
     }
     if (metadata.data.meta.phase !== "version-confirmed") return mergeFailure("CONFIRMATION_REQUIRED", "version has not been finally confirmed");
-    const confirmed = await readFinalConfirmation({ project, version });
-    if (!confirmed.ok) return staleMergeConfirmation(confirmed);
-    if (confirmed.data === null) return mergeFailure("CONFIRMATION_REQUIRED", "merge has no actual final confirmation");
-    if (confirmed.data.result.confirmationToken !== confirmationToken) return mergeFailure("CONFIRMATION_STALE", "confirmation token does not match the saved current result");
+    const stored = await readFinalConfirmation({ project, version });
+    if (!stored.ok) return stored;
+    const confirmation = stored.data;
+    if (confirmation === null) return mergeFailure("CONFIRMATION_REQUIRED", "merge has no actual final confirmation");
+    const { result } = confirmation;
+    if (result.confirmationToken !== confirmationToken) {
+      return mergeFailure("CONFIRMATION_STALE", "confirmation token does not match the saved current result");
+    }
+    const { docsAnchor, docsCommit, hostCommit } = result.binding;
+    if (docsAnchor !== version || docsCommit !== null) {
+      return mergeFailure("CONFIRMATION_STALE", "confirmed documentation binding does not match the pending merge");
+    }
     const proposal = metadata.data.meta.projection === "indexed/1"
-      ? await readIndexedPromotion(project, metadata.data.meta, confirmed.data)
-      : await readFullPromotion(project, version, confirmed.data);
+      ? await readIndexedPromotion(project, metadata.data.meta, confirmation)
+      : await readFullPromotion(project, version, confirmation);
     if (!proposal.ok) return proposal;
-    const code = verifyMergeCodeBinding(project, confirmed.data.result.binding.hostCommit);
+    const code = verifyMergeCodeBinding(project, hostCommit);
     if (!code.ok) return code;
     const nextMeta = SpecEvolutionVersionMetaSchema.safeParse({
       ...metadata.data.meta, phase: "merged", merged_at: new Date().toISOString(),
-      snapshot: null, docs_commit: null, confirmed_plan: null,
-      code_result: confirmed.data.result.binding.hostCommit,
-      revert_anchor: { docs_ref: version, code_result: confirmed.data.result.binding.hostCommit },
+      snapshot: null, docs_commit: docsCommit, confirmed_plan: null,
+      code_result: hostCommit,
+      revert_anchor: { docs_ref: docsAnchor, code_result: hostCommit },
     });
     if (!nextMeta.success) return mergeFailure("SOURCE_INVALID", "merged metadata does not match its current write schema");
     const changes: Foundation.Write[] = [...proposal.data.writes.changes, {
@@ -515,7 +514,7 @@ export async function mergeVersion(input: {
       return mergeFailure("MUTATION_CONFLICT", "merge participants duplicate paths or use another project");
     }
     const sources = await collectMergeSourcePaths({
-      project, version, instanceId: confirmed.data.request.instanceId, workingPaths: proposal.data.workingPaths, changes,
+      project, confirmation: confirmation.request, workingPaths: proposal.data.workingPaths, changes,
       delta: metadata.data.meta.storage_format === "delta/1", archiveMigrationCatalog: proposal.data.archiveMigrationCatalog,
     });
     if (!sources.ok) return sources;
@@ -527,7 +526,7 @@ export async function mergeVersion(input: {
     written = true;
     const binding = await RepositoryHistory.commitSpecificationCheckpoint({
       project, docsPaths: sources.data.map((entry) => entry.slice("project-docs/".length)),
-      binding: { hostCommit: confirmed.data.result.binding.hostCommit },
+      binding: { hostCommit },
       message: metadata.data.meta.title ?? "AIT " + version + " merge",
       version, metadataPath: metadata.data.docsPath,
     });

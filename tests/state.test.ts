@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as OwnerState from "../src/state/state.js";
+import { createCoreApi } from "../src/index.js";
 import { initializeProject } from "../src/init/init-manager.js";
 import { queryHistory, queryProjectState } from "../src/orchestration/session-context.js";
 import { confirmVersion, openVersion, readMigrationPreflight, readVersionSnapshot } from "../src/versioning/version-manager.js";
@@ -484,6 +485,23 @@ describe("module_api_presentation_state_tests", () => {
       const markdown = stateData(renderState({ state }), "direct artifact Markdown");
       if (json.format !== "json" || markdown.format !== "markdown") throw new Error("Unexpected state display format");
       expect(json.state.version).toMatchObject({ version: NEW_VERSION, phase: "tdd-confirm" });
+      expect(json.state).toEqual(state);
+      const session = stateData(await queryProjectState({ project, projection: "session" }), "session phase and layer counts");
+      expect(session).toMatchObject({ version: NEW_VERSION, phase: "tdd-confirm" });
+      expect(markdown.content.split("\n").slice(2, 5)).toEqual(["## 当前执行阶段", "", "- Phase: `tdd-confirm`"]);
+      const layerSections = markdown.content.split(/^### /m).slice(1, 4);
+      const rows = ["working", "staged", "committed"] as const;
+      for (const [index, layer] of json.state.layers.entries()) {
+        const counts = Object.fromEntries(rows.map((kind) => [kind, layer[kind].length]));
+        expect(session.counts[layer.layer]).toEqual(counts);
+        expect(layerSections[index]?.split("\n").slice(0, 7)).toEqual([
+          layer.layer.toUpperCase(), "", "| State | Count | Chunk IDs |", "|---|---:|---|",
+          ...rows.map((kind) => `| ${kind} | ${counts[kind]} | ${layer[kind].map((id) => "`" + id + "`").join(", ") || "-"} |`),
+        ]);
+      }
+      const guidance = /\b(?:next_action|next_call|required_next_call|agent_running|agent_status)\b/i;
+      expect(JSON.stringify(json.state)).not.toMatch(guidance);
+      expect(markdown.content).not.toMatch(guidance);
       expect(json.state.generation?.deliveries).toHaveLength(3);
       expect(json.state.generation?.receipts).toHaveLength(3);
       expect(json.state.generation?.check).toMatchObject({ passed: true, issues: [] });
@@ -520,6 +538,13 @@ describe("module_api_presentation_state_tests", () => {
       }
       moduleReceipt.ownerFile = STATE_TDD_FILE;
       expect(renderState({ state: missingOwnerFile, format: "json" })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+
+      const savedTree = snapshot(root);
+      expect(await OwnerState.saveStateView({ project, state, output: STATE_MODULE_TARGET }))
+        .toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
+      expect(snapshot(root)).toEqual(savedTree);
+      expect(await OwnerState.saveStateView({ project, state, output: STATE_OUTPUT })).toEqual({ ok: true, data: saved });
+      expectOnlyDisplayChanged(root, before, markdown.content);
     });
   });
 
@@ -618,6 +643,25 @@ switch (process.argv[2]) {
       expect(await OwnerState.saveStateView({ project, state: actual, format: "markdown", output: STATE_OUTPUT }))
         .toEqual({ ok: true, data: saved });
       expect(snapshot(root)).toEqual(savedTree); expect(snapshot(home)).toEqual(homeBefore);
+
+      const previousCwd = process.cwd();
+      let core: ReturnType<typeof createCoreApi>;
+      process.chdir(root);
+      try { core = createCoreApi(); } finally { process.chdir(previousCwd); }
+      const panel = await readOnlyAsync(root, () => core.state.get());
+      expect(panel).toMatchObject({ ok: true, data: {
+        version: NEW_VERSION, phase: "empty", counts: { working: 0, staged: 0, committed: 0, prd: 0, fsd: 0, tdd: 0 },
+      } });
+      if (!panel.ok) throw new Error(`Unable to load the public state panel: ${panel.code}: ${panel.error}`);
+      expect(await readOnlyAsync(root, () => core.state.render()))
+        .toEqual({ ok: true, data: { version: NEW_VERSION, format: "markdown", content: rendered.content } });
+
+      fs.writeFileSync(saved.path, "# Stale display\n", "utf8");
+      expect(await core.state.save({ format: "json" }))
+        .toEqual({ ok: true, data: { ...panel.data, saved_to: saved.path } });
+      expect(fs.readFileSync(saved.path, "utf8")).toBe(rendered.content);
+      expect(snapshot(root)).toEqual(savedTree);
+      expect(snapshot(home)).toEqual(homeBefore);
     });
   });
 });

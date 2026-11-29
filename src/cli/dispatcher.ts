@@ -504,13 +504,24 @@ const COMMANDS: Record<string, CommandSpec> = {
       if (contentMode === "inline" || contentMode === "references") options.contentMode = contentMode;
 
       const result = await core.delivery.prepare({ ...options, ownerChunkId });
-      // The public API rejects the selector before any effects on legacy-v019.
-      // Both Node graph formats resolve the requested owner in the primary call.
-      if (!result.ok && result.code === "USAGE_ERROR" && result.details?.effect === "none" &&
-          result.error === "ownerChunkId requires a Node specification graph") {
-        return core.delivery.prepare({ ...options, tddRootId: ownerChunkId });
+      if (result.ok || result.code !== "USAGE_ERROR" || result.details?.effect !== "none" ||
+          result.error !== "ownerChunkId requires a Node specification graph") {
+        return result;
       }
-      return result;
+
+      // The original graph needs the TDD selector and an explicit version for delivery.
+      let version = options.version;
+      if (version === undefined) {
+        const history = await core.version.list();
+        if (!history.ok) return history;
+        const active = history.data.versions.find((entry) => !entry.merged);
+        if (active === undefined) {
+          return { ok: false, code: "NO_ACTIVE_VERSION", error: "There is no active version",
+            details: { effect: "none", retryable: false, issues: [] } };
+        }
+        version = active.version;
+      }
+      return core.delivery.prepare({ ...options, version, tddRootId: ownerChunkId });
     },
   },
   "codegen receipt": {

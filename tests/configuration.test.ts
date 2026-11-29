@@ -475,6 +475,60 @@ describe("module_configuration_configuration_tests", () => {
     );
   });
 
+  it("resolves both command spellings per layer before applying local precedence and fallback", async () => {
+    const fixture = makeFixture();
+    const input = { project: fixture.project, profile: "spec-evolution/1" } as const;
+    const aliases = ["acceptance_command", "acceptanceCommand"];
+    for (const sharedAlias of aliases) {
+      for (const localAlias of aliases) {
+        writeBytes(fixture.sharedPath, `${sharedAlias}: '  shared-run  '\n`);
+        writeBytes(fixture.localPath, `${localAlias}: '  local-run  '\n`);
+        const before = treeSnapshot(fixture.root);
+        expect(dataOf(await readConfiguration(input))).toMatchObject({
+          acceptanceCommand: "local-run",
+          acceptanceSource: "local",
+        });
+        expect(treeSnapshot(fixture.root)).toEqual(before);
+      }
+    }
+
+    writeBytes(fixture.sharedPath, "acceptance_command: '  shared-run  '\nacceptanceCommand: shared-run\n");
+    for (const emptyCommand of ["null", "'   '"]) {
+      writeBytes(fixture.localPath, `acceptanceCommand: ${emptyCommand}\n`);
+      const before = treeSnapshot(fixture.root);
+      const snapshot = dataOf(await readConfiguration(input));
+      expect(snapshot.acceptanceCommand).toBe("shared-run");
+      expect(snapshot.acceptanceSource).toBe("shared");
+      expect(treeSnapshot(fixture.root)).toEqual(before);
+    }
+  });
+
+  it("reports the damaged layer and rereads the original configuration after its bytes are restored", async () => {
+    const fixture = makeFixture();
+    const input = { project: fixture.project, profile: "spec-evolution/1" } as const;
+    const sharedBytes = Buffer.from("# shared comment\r\nacceptance_command: shared-run\r\n", "utf8");
+    const localBytes = Buffer.from("acceptanceCommand: local-run\nwrapperPath: C:/ait/wrapper.cmd\n", "utf8");
+    writeBytes(fixture.sharedPath, sharedBytes);
+    writeBytes(fixture.localPath, localBytes);
+    const original = treeSnapshot(fixture.root);
+    const snapshot = dataOf(await readConfiguration(input));
+
+    for (const [target, relative, damage, restoredBytes] of [
+      [fixture.sharedPath, SHARED_RELATIVE, "acceptance_command: one\nacceptanceCommand: two\n", sharedBytes],
+      [fixture.localPath, LOCAL_RELATIVE, "broken: [unterminated\n", localBytes],
+    ] as const) {
+      writeBytes(target, damage);
+      const damaged = treeSnapshot(fixture.root);
+      const failure = failureOf(await readConfiguration(input), "CONFIG_UNREADABLE");
+      expect(failure.details).toMatchObject({ effect: "none", issues: [{ file: relative }] });
+      expect(treeSnapshot(fixture.root)).toEqual(damaged);
+
+      writeBytes(target, restoredBytes);
+      expect(dataOf(await readConfiguration(input))).toEqual(snapshot);
+      expect(treeSnapshot(fixture.root)).toEqual(original);
+    }
+  });
+
   it("rejects an independently changed shared source before local writes", async () => {
     const fixture = makeFixture();
     const sharedBefore = Buffer.from("acceptance_command: shared-run\nteamValue: before\n", "utf8");

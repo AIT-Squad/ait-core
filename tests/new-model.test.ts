@@ -5271,6 +5271,11 @@ const V048_CHILD_DEVIATION = "重试失败只保留本次尝试，丢弃第一�
 const V048_ROOT_TEST_FILE = "tests/e2-root-module.test.ts";
 const V048_LEAF_TEST_FILE = "tests/e2-leaf-module.test.ts";
 const V048_UNIT_TEST_FILE = "tests/e2-engine.test.ts";
+const V050_AUDIT_REQUIREMENT = `${E2_PRD_ROOT}:audit`;
+const V050_AUDIT_PARENT = `${E2_FSD_ROOT}:audit`;
+const V050_AUDIT_ROOT = "[FSD]-e2-audit";
+const V050_AUDIT_FILE = `fsd/${V050_AUDIT_ROOT}.md`;
+const V050_AUDIT_SCOPE = { childRootId: V050_AUDIT_ROOT, file: V050_AUDIT_FILE, parentSplit: V050_AUDIT_PARENT };
 
 type V048Create = "prd.create" | "fsd.create" | "fsd.decompose" | "tdd.create";
 
@@ -5306,20 +5311,24 @@ function v048Modify(discussion: EvolutionDiscussionResult, id: string, content: 
   return { id, action: "modify", before_hash: source.before_hash, content, reason: "承接实际讨论来源并修订现有设计" };
 }
 
-async function v048CreateFsdFixture(): Promise<E2Fixture> {
+function v048BirthDecisions(changes: Specs.ChangeSet): Decision[] {
+  return changes.decisions.map((entry): Decision => {
+    if (entry.action !== "add") throw new Error("A new graph birth requires explicit additions");
+    return { ...entry, placement: { file: entry.placement.file, after_chunk: entry.placement.after } };
+  });
+}
+
+async function v048CreateFsdFixture(auditModule = false): Promise<E2Fixture> {
   const fixture = await e2OpenFixture({ graph: "ait-specgraph/2" });
   const prd = e2PrdChanges();
-  const sibling = `${E2_PRD_ROOT}:audit`;
-  prd.graph.nodes.set.push(e2Node(sibling, E2_PRD_FILE, "prd", E2_PRD_ROOT, "responsibility"));
-  prd.decisions.push(e2AddDecision(sibling, E2_PRD_FILE,
-    e2PrdRequirementContent("独立的审计边界").replaceAll(E2_PRD_REQUIREMENT, sibling), E2_PRD_REQUIREMENT, "建立独立的现有需求"));
+  prd.graph.nodes.set.push(e2Node(V050_AUDIT_REQUIREMENT, E2_PRD_FILE, "prd", E2_PRD_ROOT, "responsibility"));
+  prd.decisions.push(e2AddDecision(V050_AUDIT_REQUIREMENT, E2_PRD_FILE,
+    e2PrdRequirementContent("独立的审计边界").replaceAll(E2_PRD_REQUIREMENT, V050_AUDIT_REQUIREMENT),
+    E2_PRD_REQUIREMENT, "建立独立的现有需求"));
   const applyBirth = async (command: V048Create, scope: { file: string }, changes: Specs.ChangeSet,
     graph: GraphChanges) => {
     graph.nodes.set = changes.graph.nodes.set.map(({ containingChunk, ...node }) => ({ ...node, containing_chunk: containingChunk }));
-    const decisions = changes.decisions.map((entry): Decision => {
-      if (entry.action !== "add") throw new Error("A new graph birth requires explicit additions");
-      return { ...entry, placement: { file: entry.placement.file, after_chunk: entry.placement.after } };
-    });
+    const decisions = v048BirthDecisions(changes);
     const discussion = await v048Analyze(fixture, command, scope);
     expect(await v048Apply(fixture, command, scope, discussion, decisions, graph)).toMatchObject({
       mode: "written", file: scope.file, evolution: { decisions: decisions.map(({ id, action }) => ({ id, action })) },
@@ -5333,6 +5342,12 @@ async function v048CreateFsdFixture(): Promise<E2Fixture> {
   const rootResponsibility = root.decisions.find(({ id }) => id === E2_FSD_RESPONSIBILITY);
   if (rootResponsibility?.action !== "add") throw new Error("Missing real parent clause");
   rootResponsibility.content = e2FsdChunk(E2_FSD_RESPONSIBILITY, "批次协调", V048_PARENT_CLAUSE);
+  if (auditModule) {
+    root.graph.nodes.set.push(e2Node(V050_AUDIT_PARENT, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"));
+    root.decisions.push(e2AddDecision(V050_AUDIT_PARENT, E2_FSD_FILE,
+      e2FsdChunk(V050_AUDIT_PARENT, "审计职责", "记录每个批次的审计事件。"), E2_FSD_TEST, "建立独立审计模块的父职责"));
+    rootTest.subjects.push(V050_AUDIT_PARENT);
+  }
 
   const rootGraph = v048Graph();
   rootGraph.add = [{ src: E2_PRD_ROOT, dst: E2_FSD_ROOT, rel: "derives" }];
@@ -5350,9 +5365,210 @@ async function v048CreateFsdFixture(): Promise<E2Fixture> {
   childGraph.tests.set = [v048TestBinding(E2_CHILD_TEST, "module", E2_CHILD_RESPONSIBILITY, "v048_leaf_module"),
     { ...rootTest, child_tests: [E2_CHILD_TEST] }];
   await applyBirth("fsd.decompose", V048_CHILD_SCOPE, child, childGraph);
+  if (auditModule) {
+    const auditResponsibility = `${V050_AUDIT_ROOT}:engine`;
+    const auditTest = `${V050_AUDIT_ROOT}:TEST`;
+    const graph = e2EmptyGraphDelta();
+    graph.nodes.set = [e2Node(V050_AUDIT_ROOT, V050_AUDIT_FILE, "fsd", null, "root"),
+      e2Node(auditResponsibility, V050_AUDIT_FILE, "fsd", V050_AUDIT_ROOT, "responsibility"),
+      e2Node(auditTest, V050_AUDIT_FILE, "fsd", V050_AUDIT_ROOT, "test")];
+    const decisions = [
+      e2AddDecision(V050_AUDIT_ROOT, V050_AUDIT_FILE, e2FsdChunk(V050_AUDIT_ROOT, "审计模块", "细化独立审计职责。"),
+        null, "分解真实审计职责"),
+      e2AddDecision(auditResponsibility, V050_AUDIT_FILE, e2FsdChunk(auditResponsibility, "记录审计", "每批次记录一个审计事件。"),
+        V050_AUDIT_ROOT, "建立独立审计设计"),
+      e2AddDecision(auditTest, V050_AUDIT_FILE, e2FsdChunk(auditTest, "审计验收", "验证批次的审计记录。"),
+        auditResponsibility, "建立审计模块验收"),
+    ];
+    const auditGraph = v048Graph();
+    auditGraph.add = [{ src: V050_AUDIT_PARENT, dst: V050_AUDIT_ROOT, rel: "decomposes" }];
+    auditGraph.artifacts.set = [{ owner_chunk: auditTest, target_file: "tests/e2-audit-module.test.ts" }];
+    auditGraph.tests.set = [v048TestBinding(auditTest, "module", auditResponsibility, "v050_audit_module"),
+      { ...rootTest, child_tests: [E2_CHILD_TEST, auditTest] }];
+    await applyBirth("fsd.decompose", V050_AUDIT_SCOPE, { graph, decisions }, auditGraph);
+  }
   expect(await executeOperation(fixture.project.cwd, "fsd.confirm", {})).toMatchObject({ phase: "fsd-confirm" });
   return fixture;
 }
+
+describe("unit_model_manager | module TEST discussion and child correction", () => {
+  it("retains module acceptance sources and prerequisites after a child TEST-only edit", { timeout: 90_000 }, async () => {
+    const fixture = await v048CreateFsdFixture();
+    const { cwd } = fixture.project;
+    const tdd = e2TddChanges();
+    const graph = v048Graph();
+    graph.nodes.set = tdd.graph.nodes.set.map(({ containingChunk, ...node }) => ({ ...node, containing_chunk: containingChunk }));
+    graph.add = tdd.graph.add;
+    graph.artifacts.set = [{ owner_chunk: E2_TDD_ROOT, target_file: E2_ARTIFACT },
+      { owner_chunk: E2_TDD_TEST, target_file: V048_UNIT_TEST_FILE }];
+    graph.tests.set = [v048TestBinding(E2_TDD_TEST, "unit", E2_TDD_ROOT, "v050_engine_unit"),
+      { ...v048TestBinding(E2_CHILD_TEST, "module", E2_CHILD_RESPONSIBILITY, "v048_leaf_module"), unit_targets: [E2_TDD_TEST] }];
+    const birth = await v048Analyze(fixture, "tdd.create", V048_TDD_SCOPE);
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, birth, v048BirthDecisions(tdd), graph))
+      .toMatchObject({ mode: "written", file: E2_TDD_FILE, chunks: expect.arrayContaining([E2_TDD_ROOT, E2_TDD_TEST]) });
+
+    const rootScript = "export const moduleAcceptance = '组合验收';\r\n";
+    const childScript = "export const childAcceptance = '子模块验收';\r\n";
+    const unitScript = "export const engineUnit = '文件单元验收';\r\n";
+    fs.mkdirSync(path.join(cwd, "tests"));
+    for (const [file, content] of [[V048_ROOT_TEST_FILE, rootScript], [V048_LEAF_TEST_FILE, childScript], [V048_UNIT_TEST_FILE, unitScript]] as const) {
+      fs.writeFileSync(path.join(cwd, file), content, "utf8");
+    }
+    const unit = await v048Analyze(fixture, "tdd.create", V048_TDD_SCOPE);
+    const before = (await v028Current(fixture)).semantic;
+    const documentSource = (file: Protocol.SpecFile, id: Protocol.ChunkId) => expect.objectContaining({
+      file, view: "current", projection: "document", content: before.documents.find((document) => document.file === file)!.content,
+      covered_chunks: expect.arrayContaining([expect.objectContaining({ id })]),
+    });
+    expect(unit.evolution.sources).toContainEqual(documentSource(E2_TDD_FILE, E2_TDD_ROOT));
+    expect(unit.evolution.sources).toContainEqual(expect.objectContaining({ id: E2_CHILD_RESPONSIBILITY, file: E2_CHILD_FSD_FILE,
+      view: "current", content: e2FsdChunk(E2_CHILD_RESPONSIBILITY, "回执保留", V048_CHILD_DEVIATION) }));
+    expect(unit.background).toContain(`${V048_UNIT_TEST_FILE}\n\n${unitScript}`);
+
+    expect(await executeOperation(cwd, "fsd.revert", {})).toMatchObject({ phase: "fsd-creating" });
+    const parent = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    const child = await v048Analyze(fixture, "fsd.decompose", V048_CHILD_SCOPE);
+    expect(parent.evolution.sources).toContainEqual(documentSource(E2_FSD_FILE, E2_FSD_TEST));
+    expect(parent.background).toContain(`${V048_ROOT_TEST_FILE}\n\n${rootScript}`);
+    expect(child.evolution.sources).toContainEqual(documentSource(E2_CHILD_FSD_FILE, E2_CHILD_TEST));
+    expect(child.background).toContain(`${V048_LEAF_TEST_FILE}\n\n${childScript}`);
+    expect(child.evolution.sources.some(({ id, covered_chunks }) =>
+      id === E2_TDD_TEST || covered_chunks.some(({ id: covered }) => covered === E2_TDD_TEST))).toBe(false);
+    expect(child.background).not.toContain(unitScript);
+    expect(parent.evolution.bindings.tests).toContainEqual(expect.objectContaining({ test_chunk: E2_FSD_TEST, child_tests: [E2_CHILD_TEST] }));
+    expect(child.evolution.bindings.tests).toContainEqual(expect.objectContaining({ test_chunk: E2_CHILD_TEST, unit_targets: [E2_TDD_TEST] }));
+
+    const oldChildTest = before.chunks.find(({ id }) => id === E2_CHILD_TEST)!;
+    const testEdit = "子模块独立检查三次失败后清理临时内存。";
+    const edited = oldChildTest.content + `\n${testEdit}\n`;
+    expect(await v048Apply(fixture, "fsd.decompose", V048_CHILD_SCOPE, child, [v048Modify(child, oldChildTest.id, edited)]))
+      .toMatchObject({ mode: "written", file: E2_CHILD_FSD_FILE, evolution: { decisions: [{ id: E2_CHILD_TEST, action: "modify" }] } });
+    const after = (await v028Current(fixture)).semantic;
+    expect(after.chunks.find(({ id }) => id === E2_CHILD_TEST)?.content).toBe(edited);
+    expect(after.testCoverage).toEqual(before.testCoverage);
+
+    const parentAfter = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    expect(parentAfter.evolution.sources).toEqual(parent.evolution.sources);
+    expect(parentAfter.background).toBe(parent.background);
+    expect(parentAfter.evolution.sources.some(({ id, covered_chunks }) =>
+      id === E2_CHILD_TEST || covered_chunks.some(({ id: covered }) => covered === E2_CHILD_TEST))).toBe(false);
+    for (const childOnly of [childScript, unitScript, testEdit]) expect(parentAfter.background).not.toContain(childOnly);
+    expect(parentAfter.evolution.pending.filter(({ file }) => file === E2_FSD_FILE)).toEqual([]);
+    expect((await c21Impacts(fixture)).filter(({ file }) => file === E2_FSD_FILE)).toEqual([]);
+  });
+
+  it("corrects an existing child from its confirmed parent while a sibling module has a real pending change", { timeout: 90_000 }, async () => {
+    const fixture = await v048CreateFsdFixture(true);
+    const { cwd } = fixture.project;
+    const opening = await v028Current(fixture);
+    const before = opening.semantic;
+    const openingPrd = opening.history!.batches.find(({ validation }) => validation.stage === "prd")!;
+    const initialConfirmation = e2ReadLedger(fixture).confirmations!.find(({ layer }) => layer === "prd")!;
+    const originalAudit = before.chunks.find(({ id }) => id === V050_AUDIT_REQUIREMENT)!;
+    const parent = before.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
+    const auditParent = before.chunks.find(({ id }) => id === V050_AUDIT_PARENT)!;
+    const original = before.chunks.find(({ id }) => id === E2_CHILD_RESPONSIBILITY)!;
+    expect(original.content).toContain(V048_CHILD_DEVIATION);
+    const corrected = original.content.replace(V048_CHILD_DEVIATION, V048_PARENT_CLAUSE);
+
+    await executeOperation(cwd, "prd.revert", {});
+    const openPrd = treeSnapshot(fixture.root);
+    await expect(v048Analyze(fixture, "fsd.decompose", V048_CHILD_SCOPE)).rejects.toMatchObject({ code: "PHASE_NOT_OPEN" });
+    expect(treeSnapshot(fixture.root)).toEqual(openPrd);
+    const prd = await v048Analyze(fixture, "prd.create", V048_PRD_SCOPE);
+    const changedRequirement = e2PrdRequirementContent("审计必须记录原始批次标识").replaceAll(E2_PRD_REQUIREMENT, V050_AUDIT_REQUIREMENT);
+    expect(await v048Apply(fixture, "prd.create", V048_PRD_SCOPE, prd, [v048Modify(prd, V050_AUDIT_REQUIREMENT, changedRequirement)]))
+      .toMatchObject({ file: E2_PRD_FILE, chunks: [V050_AUDIT_REQUIREMENT] });
+    const auditPrdBatch = (await v028Current(fixture)).history!.batches.at(-1)!;
+    const confirmed = await executeOperation(cwd, "prd.confirm", {}) as LayerConfirmResult;
+    expect(confirmed).toMatchObject({ phase: "prd-confirm", confirmed_batches: expect.arrayContaining([auditPrdBatch.id]) });
+    const auditConfirmation = e2ReadLedger(fixture).confirmations!.filter(({ layer }) => layer === "prd").at(-1)!;
+    expect(auditConfirmation.id).not.toBe(initialConfirmation.id);
+    expect(auditConfirmation.changes.map(({ id }) => id)).toEqual([auditPrdBatch.id]);
+    const top = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    const prdChanges = top.evolution.upstream_changes!;
+    const initialPrdChunks = before.chunks.filter(({ layer }) => layer === "prd");
+    expect(prdChanges).toHaveLength(initialPrdChunks.length + 1);
+    const openingChanges = prdChanges.filter(({ batch_id }) => batch_id === openingPrd.id);
+    expect(openingChanges).toHaveLength(initialPrdChunks.length);
+    expect(openingChanges).toEqual(expect.arrayContaining(initialPrdChunks.map(({ id, content }) => expect.objectContaining({
+      source_id: id, before: null, after: content, source_revision: initialConfirmation.beforeRevision,
+      revision: initialConfirmation.afterRevision, target_ids: [],
+    }))));
+    expect(prdChanges.filter(({ batch_id }) => batch_id === auditPrdBatch.id)).toEqual([
+      expect.objectContaining({ source_id: V050_AUDIT_REQUIREMENT, before: originalAudit.content, after: changedRequirement,
+        source_revision: auditConfirmation.beforeRevision, revision: auditConfirmation.afterRevision, target_ids: [E2_FSD_ROOT] }),
+    ]);
+    const topTargets = top.evolution.pending.filter(({ file }) => file === E2_FSD_FILE).flatMap(({ targets }) => targets ?? []);
+    expect(topTargets).toEqual([{
+      id: E2_FSD_ROOT, state: "ready", blocked_by: [], sources: [
+        { source_id: V050_AUDIT_REQUIREMENT, batch_id: auditPrdBatch.id, confirmation_id: auditConfirmation.id },
+      ],
+    }]);
+    const auditParentAfter = e2FsdChunk(auditParent.id, "审计职责", "记录每个批次的审计事件及原始批次标识。");
+    expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, top, [v048Modify(top, auditParent.id, auditParentAfter)]))
+      .toMatchObject({ file: E2_FSD_FILE, chunks: [auditParent.id] });
+    const auditFsdBatch = (await v028Current(fixture)).history!.batches.at(-1)!;
+
+    const audit = await v048Analyze(fixture, "fsd.decompose", V050_AUDIT_SCOPE);
+    expect(audit.evolution.pending).toContainEqual(expect.objectContaining({ file: V050_AUDIT_FILE,
+      causes: expect.arrayContaining([V050_AUDIT_ROOT]) }));
+    expect(audit.evolution.upstream_changes!.filter(({ batch_id }) => batch_id === auditPrdBatch.id)).toEqual([
+      expect.objectContaining({ source_id: V050_AUDIT_REQUIREMENT, before: originalAudit.content, after: changedRequirement,
+        source_revision: auditConfirmation.beforeRevision, revision: auditConfirmation.afterRevision, target_ids: [V050_AUDIT_ROOT] }),
+    ]);
+    expect(audit.evolution.upstream_changes!.filter(({ batch_id }) => batch_id === auditFsdBatch.id)).toEqual([
+      expect.objectContaining({ source_id: auditParent.id, before: auditParent.content,
+        after: auditParentAfter, target_ids: [V050_AUDIT_ROOT] }),
+    ]);
+    const settledParent = (await v028Current(fixture)).semantic;
+    const image = treeSnapshot(fixture.root);
+    await expect(v048Analyze(fixture, "fsd.decompose", { ...V048_CHILD_SCOPE, parentSplit: V050_AUDIT_PARENT }))
+      .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+    expect(treeSnapshot(fixture.root)).toEqual(image);
+
+    const child = await v048Analyze(fixture, "fsd.decompose", V048_CHILD_SCOPE);
+    expect(child.evolution.upstream_changes).toEqual([]);
+    expect(child.evolution.relations).toContainEqual({ src: parent.id, dst: E2_CHILD_FSD_ROOT, rel: "decomposes" });
+    expect(child.evolution.sources).toContainEqual(expect.objectContaining({ id: parent.id, file: parent.file,
+      view: "current", hash: parent.source.sha256, content: parent.content }));
+    expect(child.evolution.pending.some(({ file, causes }) => file === E2_CHILD_FSD_FILE || causes.includes(parent.id))).toBe(false);
+    expect(child.evolution.required_decisions, "the unaffected confirmed parent permits correction of its own child")
+      .toContainEqual({ id: original.id, before_hash: original.source.sha256 });
+    expect(await v048Apply(fixture, "fsd.decompose", V048_CHILD_SCOPE, child, [v048Modify(child, original.id, corrected)]))
+      .toMatchObject({ mode: "written", file: E2_CHILD_FSD_FILE, src: parent.id, dst: E2_CHILD_FSD_ROOT, rel: "decomposes",
+        evolution: { decisions: [{ id: original.id, action: "modify" }] } });
+    const after = (await v028Current(fixture)).semantic;
+    expect(after.chunks.find(({ id }) => id === original.id)?.content).toBe(corrected);
+    expect(after.documents.filter(({ file }) => file !== E2_CHILD_FSD_FILE))
+      .toEqual(settledParent.documents.filter(({ file }) => file !== E2_CHILD_FSD_FILE));
+    expect(after.edges).toEqual(settledParent.edges);
+    expect(after.testCoverage).toEqual(settledParent.testCoverage);
+    expect((await v048Analyze(fixture, "fsd.decompose", V050_AUDIT_SCOPE)).evolution.pending)
+      .toContainEqual(expect.objectContaining({ file: V050_AUDIT_FILE, causes: expect.arrayContaining([V050_AUDIT_ROOT]) }));
+
+    await executeOperation(cwd, "prd.revert", {});
+    const prdForParent = await v048Analyze(fixture, "prd.create", V048_PRD_SCOPE);
+    const changedWorkflow = e2PrdRequirementContent("重试结束后在第一份回执附上重试结果");
+    expect(await v048Apply(fixture, "prd.create", V048_PRD_SCOPE, prdForParent, [v048Modify(prdForParent, E2_PRD_REQUIREMENT, changedWorkflow)]))
+      .toMatchObject({ file: E2_PRD_FILE, chunks: [E2_PRD_REQUIREMENT] });
+    expect(await executeOperation(cwd, "prd.confirm", {})).toMatchObject({ phase: "prd-confirm" });
+    const pendingParent = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    expect(pendingParent.evolution.upstream_changes).toContainEqual(expect.objectContaining({
+      source_id: E2_PRD_REQUIREMENT, after: changedWorkflow, target_ids: [E2_FSD_ROOT],
+    }));
+    expect(pendingParent.evolution.required_decisions).toContainEqual({ id: parent.id, before_hash: parent.source.sha256 });
+    const stillPending = await v048Analyze(fixture, "fsd.decompose", V048_CHILD_SCOPE);
+    expect(stillPending.evolution.required_decisions.some(({ id }) => id === original.id)).toBe(false);
+    const acceptedChild = after.chunks.find(({ id }) => id === original.id)!;
+    const pendingImage = treeSnapshot(fixture.root);
+    await expect(v048Apply(fixture, "fsd.decompose", V048_CHILD_SCOPE, stillPending, [{
+      id: original.id, action: "modify", before_hash: acceptedChild.source.sha256,
+      content: corrected + "\n在第一份回执附上重试结果。\n", reason: "父模块尚未处置新需求时申请子设计修订",
+    }])).rejects.toMatchObject({ code: "SPEC_INVALID", details: { effect: "none" } });
+    expect(treeSnapshot(fixture.root)).toEqual(pendingImage);
+  });
+});
 
 describe("module_versioning_new_model_tests", () => {
   it("creates a direct TEST graph and uses the full PRD for a confirmed change below its unchanged root", { timeout: 90_000 }, async () => {

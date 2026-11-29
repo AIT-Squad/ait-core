@@ -5,7 +5,7 @@ import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import { hashChangeBatch, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
 import { analyzeImpact as contextAnalyzeImpact, buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences } from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
-import { projectHistoricalSpecChange, proposeSpecChange } from "../src/specgraph/model.js";
+import { projectHistoricalSpecChange, proposeSpecChange, readTestScope } from "../src/specgraph/model.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import { queryImpact, traceImpact } from "../src/specgraph/queries.js";
 
@@ -2015,6 +2015,8 @@ const DIRECT_TOP_PARENT = `${FSD_ROOT}:processing`;
 
 const DIRECT_MIDDLE_PARENT = `${DIRECT_MIDDLE}:boundary`;
 
+const DIRECT_PARENT_TEST = `${DIRECT_MIDDLE}:TEST`;
+
 const DIRECT_WORK = `${DIRECT_LEAF}:work`;
 
 const DIRECT_PROVIDER = `${DIRECT_LEAF}:provider`;
@@ -2022,6 +2024,8 @@ const DIRECT_PROVIDER = `${DIRECT_LEAF}:provider`;
 const DIRECT_MODULE_TEST = `${DIRECT_LEAF}:TEST`;
 
 const DIRECT_UNIT_TEST = `${CONSUMER_TDD}:TEST`;
+
+const DIRECT_PRIVATE = `${CONSUMER_TDD}:internal`;
 
 const DIRECT_PROVIDER_DECLARATION = "export function provideValue(): string;\n";
 
@@ -2031,12 +2035,12 @@ const DIRECT_UNCHANGED = `${PRD_ROOT}:unchanged`;
 
 const DIRECT_ADDED = `${PRD_ROOT}:added`;
 
-function directContextFixture() {
+function directContextFixture(change?: { chunk: Protocol.ChunkId; body: string }) {
   const version = DIRECT_CONTEXT_VERSION;
   const project = defaultProject();
   const suppliedChunk = (id: string, layer: Protocol.Layer, containingChunk: string | null,
     role: Specs.Chunk["role"], text: string): FixtureChunkDefinition =>
-    ({ id, layer, containingChunk, role, raw: chunkRaw(id, id, text) });
+    ({ id, layer, containingChunk, role, raw: chunkRaw(id, id, change?.chunk === id ? change.body : text) });
   const prd = (changed: boolean) => fixtureDocument(PRD_FILE, version, "# Product requirements Ω\r\n", [
     suppliedChunk(PRD_ROOT, "prd", null, "root", "Unchanged product root body.\n"),
     suppliedChunk(DIRECT_REQUIREMENT, "prd", PRD_ROOT, "responsibility",
@@ -2062,7 +2066,7 @@ function directContextFixture() {
   ]);
   const implementation = fixtureDocument(CONSUMER_TDD_FILE, version, "# File design 完整\r\n", [
     suppliedChunk(CONSUMER_TDD, "tdd", null, "root", "File implementation design root body.\n"),
-    suppliedChunk(`${CONSUMER_TDD}:internal`, "tdd", CONSUMER_TDD, "responsibility", "Consume the declared provider.\n"),
+    suppliedChunk(DIRECT_PRIVATE, "tdd", CONSUMER_TDD, "responsibility", "Consume the declared provider.\n"),
     suppliedChunk(DIRECT_UNIT_TEST, "tdd", CONSUMER_TDD, "test", "Verify that the consumer returns the provider value.\n"),
   ]);
   const providerRoot = "[TDD]-direct_provider";
@@ -2093,7 +2097,7 @@ function directContextFixture() {
     documents: [requirements, top, middle, leaf, implementation, provider],
     artifacts: [
       { owner: ROOT_TEST, target: "tests/direct-product.test.ts" },
-      { owner: `${DIRECT_MIDDLE}:TEST`, target: "tests/direct-processing.test.ts" },
+      { owner: DIRECT_PARENT_TEST, target: "tests/direct-processing.test.ts" },
       { owner: DIRECT_MODULE_TEST, target: modulePath },
       { owner: CONSUMER_TDD, target: testedPath },
       { owner: DIRECT_UNIT_TEST, target: unitPath },
@@ -2101,8 +2105,8 @@ function directContextFixture() {
       { owner: providerTest, target: "tests/direct-provider.test.ts" },
     ],
     testCoverage: [
-      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [`${DIRECT_MIDDLE}:TEST`]),
-      moduleCoverage(`${DIRECT_MIDDLE}:TEST`, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
+      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [DIRECT_PARENT_TEST]),
+      moduleCoverage(DIRECT_PARENT_TEST, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
       moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER], [], [DIRECT_UNIT_TEST, providerTest]),
       unitCoverage(DIRECT_UNIT_TEST, CONSUMER_TDD),
       unitCoverage(providerTest, providerRoot),
@@ -2152,7 +2156,7 @@ describe("unit_graph_queries | direct TEST graph edges", () => {
     const work = trace(DIRECT_WORK);
     expect(work.issues).toEqual([]);
     expect(work.affected.map(({ chunk }) => chunk).sort()).toEqual([
-      CONSUMER_TDD, DIRECT_UNIT_TEST, DIRECT_MODULE_TEST, `${DIRECT_MIDDLE}:TEST`, ROOT_TEST,
+      CONSUMER_TDD, DIRECT_UNIT_TEST, DIRECT_MODULE_TEST,
     ].sort());
     expect(work.reasons).toEqual([
       ...["before", "current"].map((view) => ({
@@ -2164,5 +2168,82 @@ describe("unit_graph_queries | direct TEST graph edges", () => {
     expect(provider.reasons).toContainEqual({ origin: PRD_ROOT, from: uses.dst, to: uses.src, view: "current", relation: uses.rel });
     expect(provider.affected.map(({ chunk }) => chunk)).not.toContain(DIRECT_LEAF);
     expect(provider.affected.map(({ chunk }) => chunk)).not.toContain(DIRECT_MIDDLE_PARENT);
+  });
+
+  it("keeps local child TEST, unit TEST and private responsibility edits out of parent acceptance design", () => {
+    const { current: before } = directContextFixture();
+    const impactOf = (chunk: Protocol.ChunkId, body: string) => {
+      const { current: after } = directContextFixture({ chunk, body });
+      expect(after.revision).not.toBe(before.revision);
+      const content = after.chunks.find(({ id }) => id === chunk)!.content;
+      return expectOk(queryImpact({
+        before,
+        after,
+        changes: {
+          decisions: [{ id: chunk, action: "modify", before: chunkSourceRef(before, chunk), content, reason: body.trim() }],
+          graph: emptyGraphDelta(),
+        },
+      }), `query design impact of ${chunk}`).affected;
+    };
+
+    expect(impactOf(DIRECT_MODULE_TEST, "Assert an additional internal step in the leaf acceptance.\n")).toEqual([]);
+    expect(impactOf(DIRECT_UNIT_TEST, "Assert the consumer passes through the exact provider value.\n")).toEqual([]);
+    expect(impactOf(DIRECT_PRIVATE, "Normalize the intermediate value before invoking the provider.\n")
+      .map(({ chunk }) => chunk)).toEqual([DIRECT_UNIT_TEST]);
+
+    const parentImpact = impactOf(DIRECT_MIDDLE_PARENT,
+      "Return the processed value with its status.\n### 对外接口\nexport function processValue(): { value: string; status: string };\n");
+    const parentAcceptance = parentImpact.find(({ chunk }) => chunk === DIRECT_PARENT_TEST);
+    expect(parentAcceptance?.origins).toEqual([PRD_ROOT]);
+    expect(parentAcceptance?.reasons.map((reason) => JSON.parse(reason))).toEqual([
+      { origin: PRD_ROOT, from: DIRECT_MIDDLE_PARENT, to: DIRECT_PARENT_TEST, view: "before", kind: "test-coverage" },
+      { origin: PRD_ROOT, from: DIRECT_MIDDLE_PARENT, to: DIRECT_PARENT_TEST, view: "current", kind: "test-coverage" },
+    ]);
+    expect(parentImpact.map(({ chunk }) => chunk)).not.toContain(ROOT_TEST);
+  });
+
+  it("returns the original child and unit execution prerequisites through the TEST scope query", () => {
+    const { current: snapshot } = directContextFixture({
+      chunk: DIRECT_MODULE_TEST,
+      body: "Assert an additional internal step in the leaf acceptance.\n",
+    });
+    const parent = expectOk(readTestScope({ snapshot, target: DIRECT_MIDDLE_PARENT }), "read the parent TEST scope");
+    expect(parent).toEqual({
+      revision: snapshot.revision,
+      targets: [{
+        id: DIRECT_PARENT_TEST,
+        ownerFile: `fsd/${DIRECT_MIDDLE}.md`,
+        targetFile: "tests/direct-processing.test.ts",
+        kind: "module",
+        subjectChunks: [DIRECT_MIDDLE_PARENT],
+        testTdds: [],
+        childTests: [DIRECT_MODULE_TEST],
+        unitTargets: [],
+        requiredRuns: [{ id: `${DIRECT_PARENT_TEST}_run`, scenario: DIRECT_PARENT_TEST }],
+      }],
+      pending: [],
+    });
+    const child = expectOk(readTestScope({ snapshot, target: DIRECT_MODULE_TEST }), "read the child TEST scope");
+    expect(child.pending).toEqual([]);
+    expect(child.targets).toMatchObject([{
+      id: DIRECT_MODULE_TEST,
+      ownerFile: `fsd/${DIRECT_LEAF}.md`,
+      targetFile: "tests/direct-leaf.test.ts",
+      childTests: [],
+      unitTargets: [DIRECT_UNIT_TEST, "[TDD]-direct_provider:TEST"],
+    }]);
+  });
+
+  it("preserves legacy child TEST propagation and its evidence on both graph views", () => {
+    const { snapshot } = makeRichSnapshot();
+    const impact = expectOk(traceImpact({ before: snapshot, current: snapshot, changed: [PRIVATE_TEST], changedEdges: [] }),
+      "trace a legacy child TEST change");
+    expect(impact.issues).toEqual([]);
+    expect(impact.affected).toContainEqual(expect.objectContaining({ chunk: ROOT_TEST, views: ["before", "current"] }));
+    for (const view of ["before", "current"]) {
+      expect(impact.reasons).toContainEqual(expect.objectContaining({
+        from: PRIVATE_TEST, to: ROOT_TEST, view, relation: "details",
+      }));
+    }
   });
 });

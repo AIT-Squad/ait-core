@@ -4,7 +4,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { DeliveryPointer, MemoryDelivery } from "../api/types.js";
-import type { Bundle as GenerationSources, ResolveInput as SourceRequest } from "../context/sources.js";
+import {
+  createSourceResolver,
+  type Bundle as GenerationSources,
+  type ResolveInput as SourceRequest,
+} from "../context/sources.js";
 import { reportProgress, type ProgressStage } from "../foundation/progress.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import type * as Foundation from "../foundation/types.js";
@@ -21,9 +25,9 @@ import {
   type ReferencedGenerationContext,
 } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
-import { SpecsSnapshotSchema, type Specs } from "../doc-model/schemas.js";
+import { SpecsSnapshotSchema, type SelectedGenerationView, type Specs } from "../doc-model/schemas.js";
 import { resolveArtifact } from "../specgraph/model.js";
-import { readSpecSnapshot } from "../specgraph/snapshot.js";
+import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import { readVersionHeader } from "../versioning/version-manager.js";
 import {
@@ -159,6 +163,13 @@ interface NewPlanInput extends DeliveryPlanOptions {
   prdChanges?: SourceRequest["prdChanges"];
 }
 
+interface SelectedPlanInput extends DeliveryPlanOptions {
+  context: GenerationContext;
+  selected: SelectedGenerationView;
+  selectedSources?: GenerationSources;
+  prdChanges: NonNullable<SourceRequest["prdChanges"]>;
+}
+
 interface ArtifactDeliveryPlanInput extends DeliveryPlanOptions {
   snapshot: Specs.Snapshot;
   tdd?: Protocol.SpecFile;
@@ -216,24 +227,41 @@ function exactKeys(
     Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
 }
 
-function canonical(value: unknown): string {
-  if (value === null) return "null";
+function canonical(value: unknown, active = new WeakSet<object>()): string {
+  if (value === null || value === undefined) return "null";
   if (value instanceof Uint8Array) {
     return canonical({ bytesBase64: Buffer.from(value).toString("base64") });
   }
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
   if (typeof value === "object") {
-    const object = value as Record<string, unknown>;
-    return "{" + Object.keys(object)
-      .filter((key) => object[key] !== undefined)
-      .sort()
-      .map((key) => JSON.stringify(key) + ":" + canonical(object[key]))
-      .join(",") + "}";
+    if (active.has(value)) throw new TypeError("Circular delivery data");
+    active.add(value);
+    try {
+      if (Array.isArray(value)) {
+        const items: string[] = [];
+        for (let index = 0; index < value.length; index += 1) {
+          if (!Object.hasOwn(value, index)) throw new TypeError("Incomplete delivery array");
+          items.push(canonical(value[index], active));
+        }
+        return "[" + items.join(",") + "]";
+      }
+      const object = plainRecord(value);
+      if (object === null) throw new TypeError("Invalid delivery data object");
+      return "{" + Object.keys(object)
+        .filter((key) => object[key] !== undefined)
+        .sort()
+        .map((key) => JSON.stringify(key) + ":" + canonical(object[key], active))
+        .join(",") + "}";
+    } finally {
+      active.delete(value);
+    }
   }
   if (typeof value === "number" && !Number.isFinite(value)) {
     throw new TypeError("Non-finite canonical number");
   }
-  return JSON.stringify(value) ?? "null";
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
+    throw new TypeError("Invalid delivery data value");
+  }
+  return JSON.stringify(value);
 }
 
 function sha256(value: string | Uint8Array): Protocol.Sha256 {
@@ -258,15 +286,8 @@ function pathIdentity(value: string): string {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-/** Validate the complete business input against its selected current sources. */
-function checkedContext(input: {
-  context: GenerationContext;
-  snapshot: Specs.Snapshot;
-  artifactAction: "write" | "delete";
-  contentMode?: "inline" | "references" | undefined;
-  prdChanges?: SourceRequest["prdChanges"];
-}): Protocol.Result<GenerationContext> {
-  const context = plainRecord(input.context);
+function validateGenerationContext(value: GenerationContext): Protocol.Result<null> {
+  const context = plainRecord(value);
   const required = [
     "version", "revision", "target", "items", "artifact", "content", "bytes", "sha256", "complete",
   ];
@@ -314,15 +335,20 @@ function checkedContext(input: {
       issues: [issue],
     });
   }
+  return success(null);
+}
+
+function checkedSnapshotContext(input: NewPlanInput, snapshot: Specs.Snapshot,
+  artifactAction: "write" | "delete"): Protocol.Result<GenerationContext> {
   const { tdd, owner, ownerFile, target, testedArtifact } = input.context;
   const specFile = ownerFile ?? tdd;
-  const before = retirementBefore(input.snapshot, input.artifactAction, specFile, target);
+  const before = retirementBefore(snapshot, artifactAction, specFile, target);
   if (!before.ok) return before;
   const source = {
-    snapshot: input.snapshot,
+    snapshot,
     ...(owner === undefined ? { tdd: tdd! } : { owner }),
     artifact: input.context.artifact,
-    artifactAction: input.artifactAction,
+    artifactAction,
     ...(before.data === undefined ? {} : { before: before.data }),
     ...(testedArtifact === undefined ? {} : { testedArtifact }),
     ...(input.prdChanges === undefined ? {} : { prdChanges: input.prdChanges }),
@@ -333,6 +359,45 @@ function checkedContext(input: {
     return failure("STALE_INPUT", "GenerationContext differs from its complete current sources or target", {
       ...(specFile === undefined ? {} : { file: specFile }),
     });
+  }
+  if (input.contentMode !== "references") return built;
+  const referenced = buildGenerationContentReferences(source);
+  return referenced.ok ? success(referenceRegistrationContext(referenced.data)) : referenced;
+}
+
+function checkedSelectedContext(input: SelectedPlanInput,
+  artifactAction: "write" | "delete"): Protocol.Result<GenerationContext> {
+  const { context, selected, prdChanges } = input;
+  const view = plainRecord(selected?.view);
+  if (view === null || !versionRef(view.version) || typeof view.revision !== "string" ||
+      !Array.isArray(selected.sections)) {
+    return failure("SOURCE_INVALID", "Delivery requires a valid selected generation view");
+  }
+  if (!sameVersion(view.version, context.version) || view.revision !== context.revision) {
+    return failure("STALE_INPUT", "Generation context belongs to a different selected revision");
+  }
+  const { owner, ownerFile, artifact, testedArtifact } = context;
+  if (owner === undefined || ownerFile === undefined) {
+    return failure("SOURCE_INVALID", "Selected delivery requires its exact artifact owner");
+  }
+  let selectedSources = input.selectedSources;
+  if (selectedSources === undefined) {
+    if (artifactAction === "write" && !selected.view.graph?.nodes?.some((node) => node.id === owner && node.file === ownerFile)) {
+      return failure("SOURCE_INVALID", "The context owner is not in the selected specification file", { file: ownerFile });
+    }
+    // The context-only overload resolves strictly from the supplied selection.
+    const resolver = createSourceResolver({ selected });
+    if (!resolver.ok) return resolver;
+    const resolved = resolver.data.resolve({ profile: "generation", target: ownerFile, owner, prdChanges, artifactAction });
+    if (!resolved.ok) return resolved;
+    selectedSources = resolved.data;
+  }
+  const source = { selected, selectedSources, owner, prdChanges, artifact, artifactAction,
+    ...(testedArtifact === undefined ? {} : { testedArtifact }) };
+  const built = buildGenerationContext(source);
+  if (!built.ok) return built;
+  if (canonical(built.data) !== canonical(context)) {
+    return failure("SOURCE_INVALID", "GenerationContext differs from the selected owner, sources, or target", { file: ownerFile });
   }
   if (input.contentMode !== "references") return built;
   const referenced = buildGenerationContentReferences(source);
@@ -434,11 +499,14 @@ function validDeliveryOptions(input: Record<string, unknown>): boolean {
     (input.artifactAction === undefined || input.artifactAction === "write" || input.artifactAction === "delete");
 }
 
-async function planPreparedContext(context: GenerationContext, snapshot: Specs.Snapshot,
+async function planPreparedContext(context: GenerationContext, source: { snapshot: Specs.Snapshot } | { selected: SelectedGenerationView },
   options: DeliveryPlanOptions): Protocol.AsyncResult<PreparedDelivery> {
-  const registration = await planDeliveryRegistration({ context, snapshot, artifactAction: options.artifactAction ?? "write" });
+  const artifactAction = options.artifactAction ?? "write";
+  const registration = "selected" in source
+    ? await planDeliveryRegistration({ context, selected: source.selected, artifactAction })
+    : await planDeliveryRegistration({ context, snapshot: source.snapshot, artifactAction });
   if (!registration.ok) return registration;
-  const carrier = await planCarrier({ project: snapshot.project, context, registration: registration.data, output: options.output ?? "memory" });
+  const carrier = await planCarrier({ project: registration.data.project, context, registration: registration.data, output: options.output ?? "memory" });
   if (!carrier.ok) return carrier;
   const prepared: Omit<PreparedDelivery, "fingerprint"> = {
     schema: "ait-prepared-delivery/2",
@@ -486,23 +554,38 @@ export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput)
     };
     if (input.contentMode !== "references") {
       const context = buildGenerationContext(source);
-      return context.ok ? await planPreparedContext(context.data, snapshot.data, input) : context;
+      return context.ok ? await planPreparedContext(context.data, { snapshot: snapshot.data }, input) : context;
     }
     const referenced = buildGenerationContentReferences(source);
     if (!referenced.ok) return referenced;
-    return await planPreparedContext(referenceRegistrationContext(referenced.data), snapshot.data, input);
+    return await planPreparedContext(referenceRegistrationContext(referenced.data), { snapshot: snapshot.data }, input);
   } catch (error) {
     return failure("SOURCE_INVALID", "Unable to prepare delivery: " + String(error));
   }
 }
 
-export function planDelivery(input: NewPlanInput & { contentMode?: "inline" | undefined }): Protocol.AsyncResult<InlinePreparedDelivery>;
-export function planDelivery(input: NewPlanInput): Protocol.AsyncResult<PreparedDelivery>;
-export async function planDelivery(input: NewPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode?: "inline" | undefined }): Protocol.AsyncResult<InlinePreparedDelivery>;
+export function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery>;
+export async function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
-    if (object === null || !exactKeys(object, ["context", "snapshot"], ["output", "artifactAction", "contentMode", "prdChanges"]) ||
-        !validDeliveryOptions(object)) {
+    if (object === null || !validDeliveryOptions(object)) {
+      return failure("USAGE_ERROR", "planDelivery input is invalid", { field: "input" });
+    }
+    const options = ["output", "artifactAction", "contentMode"];
+    const artifactAction = input.artifactAction ?? "write";
+    if ("selected" in input) {
+      if (!exactKeys(object, ["context", "selected", "prdChanges"], [...options, "selectedSources"]) ||
+          !Array.isArray(object.prdChanges)) {
+        return failure("USAGE_ERROR", "planDelivery requires the selected view and its PRD changes", { field: "input" });
+      }
+      const valid = validateGenerationContext(input.context);
+      if (!valid.ok) return valid;
+      const context = checkedSelectedContext(input, artifactAction);
+      if (!context.ok) return context;
+      return await planPreparedContext(context.data, { selected: input.selected }, input);
+    }
+    if (!exactKeys(object, ["context", "snapshot"], [...options, "prdChanges"])) {
       return failure("USAGE_ERROR", "planDelivery input is invalid", { field: "input" });
     }
     const snapshot = SpecsSnapshotSchema.safeParse(object.snapshot);
@@ -511,11 +594,11 @@ export async function planDelivery(input: NewPlanInput): Protocol.AsyncResult<Pr
         field: "input.snapshot",
       });
     }
-    const artifactAction = input.artifactAction ?? "write";
-    const context = checkedContext({ context: input.context, snapshot: snapshot.data, artifactAction,
-      contentMode: input.contentMode, prdChanges: input.prdChanges });
+    const valid = validateGenerationContext(input.context);
+    if (!valid.ok) return valid;
+    const context = checkedSnapshotContext(input, snapshot.data, artifactAction);
     if (!context.ok) return context;
-    return await planPreparedContext(context.data, snapshot.data, input);
+    return await planPreparedContext(context.data, { snapshot: snapshot.data }, input);
   } catch (error) {
     return failure("SOURCE_INVALID", "Unable to prepare delivery: " + String(error));
   }
@@ -534,6 +617,12 @@ function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
     });
   }
   const prepared = value as PreparedDelivery;
+  const validContext = validateGenerationContext(prepared.context);
+  if (!validContext.ok) return validContext;
+  const bytes = Buffer.from(prepared.context.content, "utf8");
+  if (bytes.length !== prepared.context.bytes || sha256(bytes) !== prepared.context.sha256) {
+    return failure("SOURCE_INVALID", "PreparedDelivery does not bind its exact UTF-8 content");
+  }
   const registration = prepared.registration;
   if (!exactKeys(registration as unknown as Record<string, unknown>, [
       "project", "version", "sourceRevision", "fingerprint", "record", "token",
@@ -654,6 +743,58 @@ async function writePreparedDelivery(prepared: PreparedDelivery): Protocol.Async
   }
 }
 
+/** Revalidate a direct owner's current source ranges without reading navigation-only bodies. */
+async function revalidatePreparedDelivery(prepared: PreparedDelivery): Protocol.AsyncResult<null> {
+  const { context, registration } = prepared;
+  const { project, version } = registration;
+  const input = { prepared: registration, context, artifactAction: registration.record.artifactAction };
+  if (context.owner !== undefined && version.kind === "version") {
+    const head = await readMutationSnapshot({ project, version, selection: { files: [], chunks: [] } });
+    if (head.ok && head.data.view.graph.graphSchema === "ait-specgraph/2") {
+      const { view } = head.data;
+      if (view.revision !== context.revision) {
+        return failure("STALE_INPUT", "Generation sources changed since preparation");
+      }
+      const currentItems = context.items.filter((item) => item.view === "current");
+      const indexFiles = new Set(view.index.documents.map(({ file }) => file));
+      const indexChunks = new Map(view.index.chunks.map(({ id, file }) => [id, file]));
+      const files = new Set(currentItems
+        .filter(({ projection, source }) => projection === "document" && indexFiles.has(source.file))
+        .map(({ source }) => source.file));
+      const chunks = new Set<Protocol.ChunkId>();
+      for (const item of currentItems) {
+        for (const source of [item.source, ...item.coveredChunks]) {
+          if (!files.has(source.file) && indexChunks.get(source.chunk) === source.file) chunks.add(source.chunk);
+        }
+      }
+      const migrationPrdChunks = new Set<Protocol.ChunkId>();
+      if (input.artifactAction === "write" && view.migrationPrdSources !== undefined) {
+        const originals = new Map(view.migrationPrdSources.map(({ id, source }) => [id, source]));
+        for (const item of context.items) {
+          if (item.view !== "before" || !item.roles.includes("requirement")) continue;
+          for (const source of [item.source, ...item.coveredChunks]) {
+            const original = originals.get(source.chunk);
+            if (original !== undefined && original.file === source.file && original.sha256 === source.sha256 &&
+                sameVersion(original.version, source.version)) {
+              migrationPrdChunks.add(source.chunk);
+            }
+          }
+        }
+      }
+      const selected = files.size === 0 && chunks.size === 0 && migrationPrdChunks.size === 0 ? head : await readMutationSnapshot({
+        project, version, expectedMutationRevision: view.mutationRevision,
+        selection: { files: [...files], chunks: [...chunks],
+          ...(migrationPrdChunks.size === 0 ? {} : { migrationPrdChunks: [...migrationPrdChunks] }) },
+      });
+      return selected.ok ? revalidateDeliveryRegistration({ ...input, selected: selected.data }) : selected;
+    }
+    if (!head.ok && head.code !== "MIGRATION_REQUIRED" &&
+        head.error !== "This working version uses the original full-text revision projection") return head;
+  }
+  const snapshot = await readSpecSnapshot({ project, version, expectedSemanticRevision: context.revision });
+  return snapshot.ok ? revalidateDeliveryRegistration({ ...input, snapshot: snapshot.data }) : snapshot;
+}
+
 async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncResult<ContextDelivery> {
   const object = plainRecord(input);
   if (object === null || !exactKeys(object, ["prepared"])) {
@@ -676,18 +817,7 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
         return failure("IMPACT_UNRESOLVED", "TDD must be confirmed in an unmerged version before delivery");
       }
     }
-    const snapshot = await readSpecSnapshot({
-      project: registration.project,
-      version: registration.version,
-      expectedSemanticRevision: prepared.context.revision,
-    });
-    if (!snapshot.ok) return snapshot;
-    const valid = await revalidateDeliveryRegistration({
-      prepared: registration,
-      context: prepared.context,
-      snapshot: snapshot.data,
-      artifactAction: registration.record.artifactAction,
-    });
+    const valid = await revalidatePreparedDelivery(prepared);
     if (!valid.ok) return valid;
     if (prepared.contentMode === "references" && prepared.carrier.output === "memory") {
       const content = JSON.parse(prepared.context.content) as GenerationContentReferences;
@@ -736,6 +866,9 @@ function legacyPrepareDelivery(
   // 版本与来源门禁先于任何交付目录、文件或令牌写入。
   const { bundle, content, bytes, metadata } = deliveryStage("assemble", () => legacyDeliveryPreflight(() => {
     const bundle = codegenPrepare(root, opts.version ?? null, opts.tddRoot);
+    if (bundle.targetState === "unreadable") {
+      throw new DeliveryError("READ_FAILED", `无法读取目标文件 ${bundle.targetFile}`);
+    }
     const content = renderBundle(root, bundle);
     const bytes = Buffer.from(content, "utf8");
     return {

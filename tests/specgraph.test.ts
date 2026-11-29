@@ -18,6 +18,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parse as parseYaml } from "yaml";
 
+import { createSourceResolver, resolveSources } from "../src/context/sources.js";
+
 import { commitWriteSet } from "../src/foundation/io.js";
 import * as capturedIo from "../src/foundation/io.js";
 import { resolveProjectRoot, type ProjectRoot } from "../src/foundation/root.js";
@@ -36,8 +38,10 @@ import {
   hashSnapshot,
   hashStorage,
   materializeSpecStorage,
+  type GenerationReadSelection,
   type IndexedProposal,
   type IndexedView,
+  type SelectedGenerationView,
   type Spec,
   type SpecGraph,
   type Specs,
@@ -4777,6 +4781,204 @@ describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
       expect(scope.pending).toEqual([]);
       expect(scope.targets).toEqual([expect.objectContaining({ id: test, kind, targetFile, subjectChunks: subjects })]);
     }
+    expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+  });
+
+  it("keeps recursive run prerequisites separate from parent TEST design impact", async () => {
+    const { definitions, changes } = directParentDesign();
+    const publicContract = "export interface ParentSpecGraph { read(): string }";
+    const revisedContract = "export interface ParentSpecGraph { read(): string; revision(): string }";
+    const root = changes.decisions.find(({ id }) => id === DIRECT_PARENT_ROOT);
+    if (root?.action !== "add") throw new Error("Missing parent module design");
+    root.content += publicContract + "\n";
+
+    const childTest = "[FSD]-parent-engine:TEST";
+    const { project, version, before } = await directParentProject([...new Set(definitions.map(({ file }) => file))]);
+    const readSnapshot = async () => parentData(await readSpecSnapshot({ project, version }), "read the saved TEST design");
+    const readOwner = async (file: Protocol.SpecFile, id: Protocol.ChunkId) => parentData(await readMutationSnapshot({
+      project, version, scope: { ids: [id], files: [file] },
+    }), "capture the actual design to be edited");
+    const scopeOf = (snapshot: Specs.Snapshot, target: Protocol.ChunkId) => {
+      const scope = parentData(readTestScope({ snapshot, target }), `read run prerequisites for ${target}`);
+      expect(scope.pending).toEqual([]);
+      expect(scope.targets).toHaveLength(1);
+      return scope.targets[0]!;
+    };
+    const parentSources = (current: Specs.Snapshot) => parentData(resolveSources({
+      current, profile: "generation", target: INDEXED_PARENT_MODULE, owner: DIRECT_PARENT_TEST, prdChanges: [],
+    }), "resolve the parent TEST's selectable source material");
+
+    await saveDirectParent(before, changes);
+    const original = await readSnapshot();
+    const parentScope = scopeOf(original, DIRECT_PARENT_TEST);
+    const childScope = scopeOf(original, childTest);
+    expect(parentScope).toMatchObject({
+      id: DIRECT_PARENT_TEST, targetFile: "tests/parent-module.test.ts", childTests: [childTest], unitTargets: [],
+      requiredRuns: [{ id: "module_specgraph_specgraph_tests", scenario: DIRECT_PARENT_TEST }],
+    });
+    expect(childScope).toMatchObject({
+      id: childTest, targetFile: "tests/parent-child.test.ts", childTests: [],
+      unitTargets: [DIRECT_ENGINE_TEST, "[TDD]-parent_provider:TEST"],
+      requiredRuns: [{ id: "module_parent_child", scenario: childTest }],
+    });
+    expect(childScope.unitTargets.flatMap((id) => scopeOf(original, id).requiredRuns)).toEqual([
+      { id: "unit_parent_engine", scenario: null }, { id: "unit_parent_provider", scenario: null },
+    ]);
+    const originalSources = parentSources(original);
+    expect(originalSources.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: expect.objectContaining({ chunk: DIRECT_PARENT_TEST }), roles: expect.arrayContaining(["target"]) }),
+      expect.objectContaining({ source: expect.objectContaining({ chunk: DIRECT_PARENT_ROOT }), text: expect.stringContaining(publicContract) }),
+    ]));
+    const originalSourceIds = originalSources.items.flatMap(({ source, coveredChunks }) => [source, ...coveredChunks]);
+    expect(originalSourceIds.some(({ chunk, file }) => chunk === childTest || file === INDEXED_PARENT_CHILD)).toBe(false);
+
+    const childChanges = parentEmptyChanges();
+    const revisedChildCriterion = "子模块验收增加本地读取失败时的诊断检查。";
+    childChanges.decisions.push(parentModify(original, childTest,
+      "完整职责与验收正文；文件属主和关联只在图中声明。", revisedChildCriterion));
+    await saveDirectParent(await readOwner(INDEXED_PARENT_CHILD, childTest), childChanges);
+    const childEdited = await readSnapshot();
+    const afterChildWrite = parentTreeSnapshot(project.cwd);
+    expect(childEdited.chunks.find(({ id }) => id === childTest)?.content).toContain(revisedChildCriterion);
+    expect(childEdited.edges).toEqual(original.edges);
+    expect(childEdited.artifacts).toEqual(original.artifacts);
+    expect(scopeOf(childEdited, DIRECT_PARENT_TEST)).toEqual(parentScope);
+    expect(scopeOf(childEdited, childTest)).toEqual(childScope);
+    expect(scopeOf(childEdited, DIRECT_ENGINE_TEST)).toEqual(scopeOf(original, DIRECT_ENGINE_TEST));
+    expect(scopeOf(childEdited, "[TDD]-parent_provider:TEST")).toEqual(scopeOf(original, "[TDD]-parent_provider:TEST"));
+    const childImpact = parentData(analyzeImpact({ before: original, after: childEdited, changes: childChanges }), "query child TEST design impact");
+    expect(childImpact.affected).toEqual([]);
+    const afterChildSources = parentSources(childEdited);
+    expect(afterChildSources.items).toEqual(originalSources.items);
+    expect(afterChildSources.edges).toEqual(originalSources.edges);
+    const childSources = parentData(resolveSources({ current: childEdited, profile: "generation",
+      target: INDEXED_PARENT_CHILD, owner: childTest, prdChanges: [] }), "resolve the child TEST's own changed material");
+    expect(childSources.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: expect.objectContaining({ chunk: childTest }), text: expect.stringContaining(revisedChildCriterion) }),
+      expect.objectContaining({ source: expect.objectContaining({ chunk: INDEXED_PARENT_CHILD_EDGE.src }), projection: "public-interface",
+        text: expect.stringContaining("export interface ParentEngine { read(): string }") }),
+    ]));
+    expect(parentTreeSnapshot(project.cwd)).toEqual(afterChildWrite);
+
+    const parentChanges = parentEmptyChanges();
+    parentChanges.decisions.push(parentModify(childEdited, DIRECT_PARENT_ROOT, publicContract, revisedContract));
+    await saveDirectParent(await readOwner(INDEXED_PARENT_MODULE, DIRECT_PARENT_ROOT), parentChanges);
+    const parentEdited = await readSnapshot();
+    const afterParentWrite = parentTreeSnapshot(project.cwd);
+    const publicImpact = parentData(analyzeImpact({ before: childEdited, after: parentEdited, changes: parentChanges }), "query parent public contract impact");
+    const affectedParentTest = publicImpact.affected.find(({ chunk }) => chunk === DIRECT_PARENT_TEST);
+    expect(affectedParentTest?.origins).toEqual(["[PRD]-parent"]);
+    expect(affectedParentTest?.reasons.map((reason) => JSON.parse(reason))).toContainEqual(expect.objectContaining({
+      view: "current", from: DIRECT_PARENT_ROOT, to: DIRECT_PARENT_TEST, kind: "test-owner",
+    }));
+    expect(parentData(resolveArtifact({ snapshot: parentEdited, owner: DIRECT_PARENT_TEST }), "resolve affected parent TEST file"))
+      .toMatchObject({ owner: DIRECT_PARENT_TEST, ownerFile: INDEXED_PARENT_MODULE, target: parentScope.targetFile });
+    expect(parentSources(parentEdited).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: expect.objectContaining({ chunk: DIRECT_PARENT_ROOT }), text: expect.stringContaining(revisedContract) }),
+    ]));
+    expect(parentData(await querySpecRelations({ project, version: version.id, target: INDEXED_PARENT_CHILD_EDGE.dst,
+      direction: "in", rels: ["decomposes"] }), "query the child module's actual structural owner"))
+      .toMatchObject({ found: true, edges: [expect.objectContaining(INDEXED_PARENT_CHILD_EDGE)] });
+    expect(parentTreeSnapshot(project.cwd)).toEqual(afterParentWrite);
+  });
+
+  it("reads the tested design in full and only the selected byte ranges of ancestor specifications", async () => {
+    const { definitions, changes } = directParentDesign();
+    const { project, version, before } = await directParentProject([...new Set(definitions.map(({ file }) => file))]);
+    await saveDirectParent(before, changes);
+    const saved = parentTreeSnapshot(project.cwd);
+    const request = { target: INDEXED_PARENT_IMPLEMENTATION_TDD, owner: DIRECT_ENGINE_TEST, prdChanges: [] };
+    const versionPath = (file: Protocol.SpecFile) => `project-docs/versions/${version.id}/${file}`;
+    const isSpecPath = (file: string) => /^project-docs\/(?:docs|versions\/[^/]+)\/(?:prd|fsd|tdd)\/.+\.md$/.test(file);
+    const relativeSpec = (file: unknown) => typeof file === "string"
+      ? path.relative(project.cwd, file).replaceAll("\\", "/") : "";
+    const openFile = fs.promises.open.bind(fs.promises);
+    const openedSpecs: { file: string; read: ReturnType<typeof instrumentRead> }[] = [];
+    function instrumentRead(handle: Awaited<ReturnType<typeof fs.promises.open>>) {
+      return vi.spyOn(handle, "read");
+    }
+    const opened = vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+      const handle = await openFile(...args);
+      const file = relativeSpec(args[0]);
+      if (isSpecPath(file)) openedSpecs.push({ file, read: instrumentRead(handle) });
+      return handle;
+    });
+    const wholeReads = vi.spyOn(fs.promises, "readFile");
+    let view: IndexedView;
+    let selection: GenerationReadSelection;
+    let selected: SelectedGenerationView;
+    let fullSpecs: string[];
+    let actualRanges: { file: string; startByte: number; endByte: number }[];
+    try {
+      view = parentData(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }), "read selection graph and index");
+      selection = parentData(resolveSources({ mode: "generation-selection", view, ...request }), "select the unit TEST's actual sources");
+      selected = parentData(await readMutationSnapshot({ project, version, selection }), "read the selected documents and byte ranges");
+      fullSpecs = wholeReads.mock.calls.map(([file]) => relativeSpec(file)).filter(isSpecPath);
+      actualRanges = await Promise.all(openedSpecs.map(async ({ file, read }) => {
+        expect(read.mock.calls.length).toBeGreaterThan(0);
+        const positions = read.mock.calls.map((args: readonly unknown[]) => {
+          const position = args[3];
+          if (typeof position !== "number") throw new Error(`Expected a positional read of ${file}`);
+          return position;
+        });
+        const startByte = positions[0]!;
+        let endByte = startByte;
+        for (const [index, result] of read.mock.results.entries()) {
+          if (result.type !== "return") throw new Error(`Range read failed for ${file}`);
+          expect(positions[index]).toBe(endByte);
+          endByte += (await result.value).bytesRead;
+        }
+        return { file, startByte, endByte };
+      }));
+    } finally {
+      for (const { read } of openedSpecs) read.mockRestore();
+      wholeReads.mockRestore();
+      opened.mockRestore();
+    }
+    expect(selection.files).toEqual([INDEXED_PARENT_IMPLEMENTATION_TDD]);
+    expect([...selection.chunks].sort()).toEqual([
+      INDEXED_PARENT_CHILD_EDGE.src, INDEXED_PARENT_DEPENDENCY.src, INDEXED_PARENT_DEPENDENCY.dst,
+    ].sort());
+    expect(selection.chunks).not.toContain(DIRECT_PARENT_ROOT);
+    expect(selection.chunks).not.toContain(INDEXED_PARENT_CHILD_EDGE.dst);
+    expect(fullSpecs).toEqual([versionPath(INDEXED_PARENT_IMPLEMENTATION_TDD)]);
+    const expectedRanges = selection.chunks.map((id) => {
+      const indexed = view.index.chunks.find((chunk) => chunk.id === id);
+      if (indexed === undefined) throw new Error(`Missing real index range for ${id}`);
+      const { startByte, endByte } = indexed.range;
+      return { file: versionPath(indexed.file), startByte, endByte };
+    });
+    expect(actualRanges).toHaveLength(expectedRanges.length);
+    expect(actualRanges).toEqual(expect.arrayContaining(expectedRanges));
+    const parentRootRange = view.index.chunks.find(({ id }) => id === DIRECT_PARENT_ROOT)!.range;
+    const parentReads = actualRanges.filter(({ file }) => file === versionPath(INDEXED_PARENT_MODULE));
+    expect(parentReads).toHaveLength(1);
+    expect(parentReads[0]!.startByte).toBeGreaterThanOrEqual(parentRootRange.endByte);
+    expect(selected.sections.map(({ source }) => source.chunk).sort()).toEqual([...selection.chunks].sort());
+    for (const section of selected.sections) {
+      const actual = fs.readFileSync(parentProjectFile(project, section.originPath));
+      const bytes = actual.subarray(section.range.startByte, section.range.endByte);
+      expect(section.originVersion).toEqual(version);
+      expect(section.originPath).toBe(versionPath(section.source.file));
+      expect(Buffer.from(section.content, "utf8")).toEqual(bytes);
+      expect(section.source.sha256).toBe(parentSha256(bytes));
+    }
+    const resolver = parentData(createSourceResolver({ selected }), "assemble sources from the captured bytes");
+    const bundle = parentData(resolver.resolve({ profile: "generation", ...request }), "assemble complete unit TEST material");
+    expect(bundle.edges).toEqual(expect.arrayContaining([
+      { view: "current", edge: INDEXED_PARENT_CHILD_EDGE },
+      { view: "current", edge: { src: INDEXED_PARENT_DEPENDENCY.src, dst: DIRECT_ENGINE_ROOT, rel: "details" } },
+      { view: "current", edge: INDEXED_PARENT_DEPENDENCY },
+    ]));
+    const document = bundle.items.find(({ projection, source }) => projection === "document" && source.file === request.target);
+    expect(document?.text).toBe(fs.readFileSync(parentProjectFile(project, versionPath(request.target)), "utf8"));
+    expect(document?.coveredChunks.map(({ chunk }) => chunk).sort()).toEqual([
+      DIRECT_ENGINE_ROOT, DIRECT_ENGINE_DESIGN, DIRECT_ENGINE_TEST,
+    ].sort());
+    expect(bundle.items.find(({ source }) => source.chunk === INDEXED_PARENT_CHILD_EDGE.src)?.text)
+      .toContain("export interface ParentEngine { read(): string }");
+    expect(bundle.items.flatMap(({ source, coveredChunks }) => [source, ...coveredChunks]).map(({ chunk }) => chunk))
+      .not.toContain(DIRECT_PARENT_ROOT);
     expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
   });
 

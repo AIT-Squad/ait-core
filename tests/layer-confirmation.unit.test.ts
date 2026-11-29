@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { NewModelManager, applyLayerDecision, reviewLayer, type Applied, type ApplyLayerDecisionInput, type Discussion, type SpecScope } from "../src/new-model/model-manager.js";
 import { readChunk } from "../src/doc-model/chunk-parser.js";
 import { VersionManager, readMigrationPreflight, type LayerWorkingState } from "../src/versioning/version-manager.js";
-import { versionMerge } from "../src/versioning/merge-engine.js";
+import { mergeVersion, versionMerge } from "../src/versioning/merge-engine.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewContext, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -21,6 +21,12 @@ import type * as Protocol from "../src/protocol/types.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import { openVersion, readLayerConfirmations, readLayerSource, readLayerWorkingState, readVersionSnapshot } from "../src/versioning/version-manager.js";
+import * as Acceptance from "../src/evidence/acceptance.js";
+import { writeLocalConfig } from "../src/foundation/config.js";
+import * as RepositoryHistory from "../src/init/repository-history.js";
+import { confirmVersion } from "../src/new-model/layer-confirmation.js";
+import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
+import * as VersionRecords from "../src/versioning/version-manager.js";
 
 const E2_VERSION = "v1.0";
 const E2_PRD_FILE = "prd/[PRD]-e2.md";
@@ -52,7 +58,7 @@ afterEach(() => {
   for (const cwd of temporaryProjects.splice(0)) fs.rmSync(cwd, { recursive: true, force: true });
 });
 
-async function openFixture(): Promise<E2Fixture> {
+async function openFixture(withRepositories = false): Promise<E2Fixture> {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ait-layer-confirmation-"));
   temporaryProjects.push(cwd);
   const root = path.join(cwd, "project-docs");
@@ -63,6 +69,15 @@ async function openFixture(): Promise<E2Fixture> {
   const project = { cwd, docsRoot, metaRoot };
   const initial = e2Data(emptySpecState({ project }), "empty direct-test graph");
   e2Data(await commitWriteSet({ writeSet: initial.writes }), "write empty graph");
+  if (withRepositories) {
+    fs.writeFileSync(path.join(root, ".gitignore"), "config.local.yaml\n.meta/acceptance/**/plan.local.json\n");
+    e2InitRepository(root);
+    e2CommitAll(root, "empty direct TEST baseline");
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "project-docs/\n.e2-confirmation-*\n");
+    e2InitRepository(cwd);
+    e2CommitAll(cwd, "unmodified host baseline");
+    writeLocalConfig(metaRoot, { generation_receipts: { enforcement: "block" } });
+  }
   expect(e2Data(await openVersion({ project, version: E2_VERSION, title: "E2 layer lifecycle fixture" }), "open version").phase).toBe("empty");
   return { root: { cwd, root, docs: docsRoot, meta: metaRoot }, project, version: E2_VERSION, request: E2_REQUEST };
 }
@@ -315,6 +330,8 @@ const V048_CHILD_DEVIATION = "重试失败只保留本次尝试，丢弃第一�
 const V048_ROOT_TEST_FILE = "tests/e2-root-module.test.ts";
 const V048_LEAF_TEST_FILE = "tests/e2-leaf-module.test.ts";
 const V048_UNIT_TEST_FILE = "tests/e2-engine.test.ts";
+const E2_ROOT_PUBLIC_INTERFACE = "export function orchestrate(input: string): string;";
+const E2_LEAF_PUBLIC_INTERFACE = "export function runLayer(input: string): string;";
 
 type V048Create = "prd.create" | "fsd.create" | "fsd.decompose" | "tdd.create";
 
@@ -360,14 +377,24 @@ async function applyPrd(fixture: E2Fixture) {
   await applyBirth(fixture, "prd.create", V048_PRD_SCOPE, e2PrdChanges(), v048Graph());
 }
 
-async function openFsd(fixture: E2Fixture) {
+async function openFsd(fixture: E2Fixture, confirmationContracts = false) {
   await applyPrd(fixture);
   e2Data(await confirmLayer({ project: fixture.project, layer: "prd" }), "confirm PRD");
   const rootTest = v048TestBinding(E2_FSD_TEST, "module", E2_FSD_RESPONSIBILITY, "v048_root_module");
   const root = e2RootFsdChanges();
   const rootResponsibility = root.decisions.find(({ id }) => id === E2_FSD_RESPONSIBILITY);
   if (rootResponsibility?.action !== "add") throw new Error("Missing real parent clause");
-  rootResponsibility.content = e2FsdChunk(E2_FSD_RESPONSIBILITY, "批次协调", V048_PARENT_CLAUSE);
+  rootResponsibility.content = e2FsdChunk(E2_FSD_RESPONSIBILITY, "批次协调",
+    confirmationContracts ? "子模块验证字符串请求并返回接受决定。" : V048_PARENT_CLAUSE,
+    confirmationContracts ? E2_LEAF_PUBLIC_INTERFACE : "");
+  if (confirmationContracts) {
+    const module = root.decisions.find(({ id }) => id === E2_FSD_ROOT);
+    const test = root.decisions.find(({ id }) => id === E2_FSD_TEST);
+    if (module?.action !== "add" || test?.action !== "add") throw new Error("Missing root acceptance design");
+    module.content = e2FsdChunk(E2_FSD_ROOT, "E2 根模块", "从公开入口协调请求并返回接受决定。", E2_ROOT_PUBLIC_INTERFACE);
+    test.content = e2FsdChunk(E2_FSD_TEST, "TEST 根模块验收",
+      "1. WHEN 调用方提交 request THEN orchestrate SHALL 返回 accepted。\n2. WHEN 输入 42 THEN orchestrate SHALL 拒绝该请求并报告 USAGE_ERROR。");
+  }
   const rootGraph = v048Graph();
   rootGraph.add = [{ src: E2_PRD_ROOT, dst: E2_FSD_ROOT, rel: "derives" }];
   rootGraph.artifacts.set = [{ owner_chunk: E2_FSD_TEST, target_file: V048_ROOT_TEST_FILE }];
@@ -377,7 +404,15 @@ async function openFsd(fixture: E2Fixture) {
   const child = e2ChildFsdChanges();
   const childResponsibility = child.decisions.find(({ id }) => id === E2_CHILD_RESPONSIBILITY);
   if (childResponsibility?.action !== "add") throw new Error("Missing initial child design");
-  childResponsibility.content = e2FsdChunk(E2_CHILD_RESPONSIBILITY, "回执保留", V048_CHILD_DEVIATION);
+  childResponsibility.content = e2FsdChunk(E2_CHILD_RESPONSIBILITY, "回执保留", confirmationContracts
+    ? "runLayer 接受字符串请求。输入 request 时返回 accepted，输入不是字符串时报 USAGE_ERROR。"
+    : V048_CHILD_DEVIATION);
+  if (confirmationContracts) {
+    const test = child.decisions.find(({ id }) => id === E2_CHILD_TEST);
+    if (test?.action !== "add") throw new Error("Missing leaf acceptance design");
+    test.content = e2FsdChunk(E2_CHILD_TEST, "TEST 子模块验收",
+      "1. WHEN 模块调用方提交 request 和 second THEN runLayer SHALL 分别返回 accepted 和 accepted:second。");
+  }
   const childGraph = v048Graph();
   childGraph.add = child.graph.add;
   childGraph.artifacts.set = [{ owner_chunk: E2_CHILD_TEST, target_file: V048_LEAF_TEST_FILE }];
@@ -386,7 +421,8 @@ async function openFsd(fixture: E2Fixture) {
   await applyBirth(fixture, "fsd.decompose", V048_CHILD_SCOPE, child, childGraph);
 }
 
-async function openTdd(fixture: E2Fixture, bindImplementation = true) {
+async function openTdd(fixture: E2Fixture, options: { bindImplementation?: boolean; confirmationContracts?: boolean } = {}) {
+  const { bindImplementation = true, confirmationContracts = false } = options;
   const discussion = await v048Analyze(fixture, "tdd.create", V048_TDD_SCOPE);
   const graph = v048Graph();
   graph.nodes.set = [
@@ -400,9 +436,13 @@ async function openTdd(fixture: E2Fixture, bindImplementation = true) {
     { ...v048TestBinding(E2_CHILD_TEST, "module", E2_CHILD_RESPONSIBILITY, "v048_leaf_module"), unit_targets: [E2_TDD_TEST] }];
   const decisions: Decision[] = [
     { id: E2_TDD_ROOT, action: "add", placement: { file: E2_TDD_FILE, after_chunk: null },
-      content: e2TddChunk(E2_TDD_ROOT, "文件级实现设计", "保存每次尝试的状态及其实际回执。"), reason: "细化唯一叶职责" },
+      content: e2TddChunk(E2_TDD_ROOT, "文件级实现设计", confirmationContracts
+        ? "实现 runLayer 的输入校验和接受决定，并提供 orchestrate 入口委托 runLayer。"
+        : "保存每次尝试的状态及其实际回执。"), reason: "细化唯一叶职责" },
     { id: E2_TDD_TEST, action: "add", placement: { file: E2_TDD_FILE, after_chunk: E2_TDD_ROOT },
-      content: e2TddChunk(E2_TDD_TEST, "TEST 单元验收", "分别检查成功、重试和失败退出时的回执。"), reason: "建立独立的文件单元判据" },
+      content: e2TddChunk(E2_TDD_TEST, "TEST 单元验收", confirmationContracts
+        ? "1. WHEN 调用 runLayer(null) THEN 单测 SHALL 核对 USAGE_ERROR。"
+        : "分别检查成功、重试和失败退出时的回执。"), reason: "建立独立的文件单元判据" },
   ];
   return v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, discussion, decisions, graph);
 }
@@ -919,7 +959,7 @@ function e4BirthReview(context: InterfaceReviewContext): InterfaceReviewSubmissi
       return {
         targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
         checks: E2_CRITERIA.map((criterion) => ({ criterion, verdict: "supported" as const,
-          rationale: "实际接口明确字符串输入、异步字符串结果、拒绝及顺序恢复边界。", anchors: [anchor] })),
+          rationale: "依据该声明核对字符串输入、字符串结果和调用失败边界。", anchors: [anchor] })),
         scenarios: target.required_scenario_kinds.map((kind, index) => ({
           id: `${kind}_${index}`, kind, api,
           inputJson: JSON.stringify(kind === "invalid_input" ? 42 : "request"),
@@ -1003,6 +1043,108 @@ async function v048MigratedBirth(fixture: E2Fixture, plan: E4BirthPlan, includeA
 afterEach(() => {
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
+
+const E2_CONFIRMATION_RUNS = [
+  { id: "v048_engine_unit", owner: E2_TDD_TEST, file: V048_UNIT_TEST_FILE, check: [
+    'assert.throws(() => runLayer(null), { code: "USAGE_ERROR" });',
+  ], api: "runLayer" },
+  { id: "v048_leaf_module", owner: E2_CHILD_TEST, file: V048_LEAF_TEST_FILE, check: [
+    'assert.deepEqual(["request", "second"].map(runLayer), ["accepted", "accepted:second"]);',
+  ], api: "runLayer" },
+  { id: "v048_root_module", owner: E2_FSD_TEST, file: V048_ROOT_TEST_FILE, check: [
+    'assert.equal(orchestrate("request"), "accepted");',
+    'assert.throws(() => orchestrate(42), { code: "USAGE_ERROR" });',
+  ], api: "orchestrate" },
+] as const;
+const E2_RUN_TRACE = ".e2-confirmation-runs";
+const E2_FAIL_ROOT = ".e2-confirmation-fail-root";
+
+async function generateConfirmationArtifact(fixture: E2Fixture, owner: string, target: string, content: string) {
+  const input = fixtureInput(fixture);
+  const prepared = e2Data(await prepareGeneration({ ...input, owner, contentMode: "inline" }), `prepare ${owner}`);
+  expect(prepared.mode).toBe("prepare");
+  if (prepared.mode !== "prepare") throw new Error(`Missing generation delivery for ${owner}`);
+  expect(prepared.delivery.record.target).toBe(target);
+  if (owner === E2_FSD_TEST) {
+    if (prepared.delivery.output !== "memory") throw new Error("Expected the root module acceptance bundle in memory");
+    expect(prepared.delivery.content).toContain(E2_ROOT_PUBLIC_INTERFACE);
+    expect(prepared.delivery.content).not.toContain(E2_LEAF_PUBLIC_INTERFACE);
+    expect(prepared.delivery.content).not.toContain("TEST 子模块验收");
+  }
+  const file = path.join(fixture.project.cwd, target);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+  const completed = e2Data(await completeGeneration({ project: input.project, generationToken: prepared.delivery.token,
+    changedFiles: [target] }), `record ${owner}`);
+  expect(completed).toMatchObject({ mode: "result", receipt: { artifactSha256: e2Sha256(content) } });
+}
+
+async function prepareConfirmationArtifacts(fixture: E2Fixture) {
+  const { project } = fixture;
+  await openFsd(fixture, true);
+  // Creating the child attached its prerequisite to the parent's own TEST coverage.
+  // Capture the completed parent design while its layer is still open.
+  const parent = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+  expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, parent, [])).toMatchObject({
+    mode: "written", file: E2_FSD_FILE,
+  });
+  const accepted = (await working(fixture)).acceptedFiles.find(({ file }) => file === E2_FSD_FILE);
+  if (accepted === undefined) throw new Error("Missing the accepted root module design");
+  const source = e2Data(await readLayerSource({ ...fixtureInput(fixture), source: accepted.source }), "read accepted root TEST source");
+  expect(source.testCoverage.find(({ test }) => test === E2_FSD_TEST)).toMatchObject({ childTests: [E2_CHILD_TEST] });
+  const { context } = await e2ReviewContext(fixture);
+  e2Data(await confirmLayer({ project, layer: "fsd", review: e4BirthReview(context) }), "confirm FSD for final confirmation");
+  await openTdd(fixture, { confirmationContracts: true });
+  e2Data(await confirmLayer({ project, layer: "tdd" }), "confirm TDD for final confirmation");
+  await generateConfirmationArtifact(fixture, E2_TDD_ROOT, E2_ARTIFACT, [
+    "function runLayer(input) {",
+    '  if (typeof input !== "string") throw Object.assign(new TypeError("Expected a request"), { code: "USAGE_ERROR" });',
+    '  return input === "request" ? "accepted" : "accepted:" + input;',
+    "}",
+    "function orchestrate(input) { return runLayer(input); }",
+    "module.exports = { runLayer, orchestrate };",
+    "",
+  ].join("\n"));
+  for (const { id, owner, file, api, check } of E2_CONFIRMATION_RUNS) {
+    const failureControl = owner === E2_FSD_TEST
+      ? [`assert.equal(fs.existsSync(${JSON.stringify(E2_FAIL_ROOT)}), false);`]
+      : [];
+    await generateConfirmationArtifact(fixture, owner, file, [
+      'const assert = require("node:assert/strict");',
+      'const fs = require("node:fs");',
+      'const { test } = require("node:test");',
+      `const { ${api} } = require(${JSON.stringify("../" + E2_ARTIFACT)});`,
+      `test(${JSON.stringify(id)}, () => {`,
+      `  fs.appendFileSync(${JSON.stringify(E2_RUN_TRACE)}, ${JSON.stringify(id + "\n")});`,
+      ...[...check, ...failureControl].map(line => "  " + line),
+      "});",
+      "",
+    ].join("\n"));
+  }
+}
+
+function readConfirmationRuns(fixture: E2Fixture): string[] {
+  const file = path.join(fixture.project.cwd, E2_RUN_TRACE);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : [];
+}
+
+async function configureConfirmationRuns(fixture: E2Fixture) {
+  const publicPlan: Acceptance.NormalizedPublicAcceptancePlan = {
+    protocol: "spec-evolution/1",
+    version: fixture.version,
+    runs: E2_CONFIRMATION_RUNS.map(({ id, owner, file }) => ({ id, testChunkId: owner, after: [], timeoutMs: 30_000,
+      command: `"${process.execPath}" --test --test-reporter=tap "${file}"` })),
+  };
+  const configured = e2Data(await Acceptance.configureAcceptance({ project: fixture.project,
+    command: "node --test", publicPlan }), "configure complete confirmation TEST plan");
+  expect(configured.check).toMatchObject({ passed: true, issues: [] });
+  expect(configured.plan?.after).toEqual([
+    { run: "v048_engine_unit", prerequisites: [] },
+    { run: "v048_leaf_module", prerequisites: ["v048_engine_unit"] },
+    { run: "v048_root_module", prerequisites: ["v048_leaf_module"] },
+  ]);
+  return publicPlan;
+}
 
 describe("unit_layer_confirmation", () => {
   it("keeps the effective FSD confirmation and first independent TEST design after explicit graph migration", { timeout: 600_000 }, async () => {
@@ -1156,7 +1298,7 @@ describe("unit_layer_confirmation", () => {
     await openFsd(fixture);
     e2Data(await confirmLayer({ project: fixture.project, layer: "fsd" }), "confirm FSD before TDD design");
     const before = await observe(fixture);
-    const outcome = await openTdd(fixture, false).then(
+    const outcome = await openTdd(fixture, { bindImplementation: false }).then(
       () => ({ applied: true as const }),
       (error: unknown) => ({ applied: false as const, error }),
     );
@@ -1217,5 +1359,151 @@ describe("unit_layer_confirmation", () => {
     expect((await working(fixture)).epochs.fsd).toBe(fsdEpoch);
     expect(e2Data(await readRecords({ ...input, kind: "review" }), "read retained review")).toEqual(review);
     expect(e2Data(await readVersionSnapshot(input), "read current TDD phase").phase).toBe("tdd-creating");
+  });
+
+  it("rejects final confirmation before the active version has an effective TDD confirmation", async () => {
+    const fixture = await openFixture();
+    const accepted = { ...fixtureInput(fixture), accepted: true as const };
+    const before = await observe(fixture);
+    const execute = vi.spyOn(Acceptance, "executeAcceptance");
+    const bind = vi.spyOn(RepositoryHistory, "bindArtifactCommit");
+    const save = vi.spyOn(VersionRecords, "saveFinalConfirmation");
+    try {
+      const refused = { ...accepted, accepted: false } as unknown as Parameters<typeof confirmVersion>[0];
+      expect(e2Failure(await confirmVersion(refused), "USAGE_ERROR").details?.effect).toBe("none");
+      expect(e2Failure(await confirmVersion({ ...accepted, version: "v1.1" }), "PHASE_NOT_OPEN").details?.effect).toBe("none");
+      expect(e2Failure(await confirmVersion(accepted), "PHASE_NOT_OPEN").details?.effect).toBe("none");
+      expect(await observe(fixture)).toEqual(before);
+      expect(execute).not.toHaveBeenCalled();
+      expect(bind).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      execute.mockRestore();
+      bind.mockRestore();
+      save.mockRestore();
+    }
+  });
+
+  it("coordinates each managed TEST round, artifact binding, final record and merge", { timeout: 240_000 }, async () => {
+    const fixture = await openFixture(true);
+    const input = fixtureInput(fixture);
+    const accepted = { ...input, accepted: true as const };
+    await prepareConfirmationArtifacts(fixture);
+    const hostStart = e2Git(input.project.cwd, ["rev-parse", "HEAD"]);
+    const docsStart = e2Git(fixture.root.root, ["rev-parse", "HEAD"]);
+    const artifactPaths = [E2_ARTIFACT, ...E2_CONFIRMATION_RUNS.map(({ file }) => file)].sort();
+    const requiredRuns = E2_CONFIRMATION_RUNS.map(({ id }) => id);
+    const prepared = vi.spyOn(VersionRecords, "prepareFinalConfirmation");
+    const execute = vi.spyOn(Acceptance, "executeAcceptance");
+    const evaluate = vi.spyOn(VersionRecords, "evaluateFinalInvocation");
+    const bind = vi.spyOn(RepositoryHistory, "bindArtifactCommit");
+    const save = vi.spyOn(VersionRecords, "saveFinalConfirmation");
+    const readOutcome = async (index: number) => {
+      const actual: Protocol.Result<Acceptance.Outcome> = await execute.mock.results[index]!.value;
+      return e2Data(actual, "managed TEST outcome");
+    };
+    const readPhase = async () => e2Data(await readVersionSnapshot(input), "read final confirmation phase");
+    const readRecord = async () => e2Data(await VersionRecords.readFinalConfirmation(input), "read effective final record");
+    try {
+      expect(e2Failure(await confirmVersion(accepted), "ACCEPTANCE_PLAN_REQUIRED").details?.effect).toBe("none");
+      expect(execute).not.toHaveBeenCalled();
+      const publicPlan = await configureConfirmationRuns(fixture);
+      const failureFlag = path.join(input.project.cwd, E2_FAIL_ROOT);
+      fs.writeFileSync(failureFlag, "fail root TEST\n");
+      const rejected = e2Failure(await confirmVersion({ ...accepted, includeObservation: true }), "ACCEPTANCE_FAILED");
+      const failedRound = await readOutcome(0);
+      expect(rejected.details).toMatchObject({ effect: "partial", issues: failedRound.issues });
+      expect(rejected).not.toHaveProperty("data");
+      expect(failedRound.evidence.find(({ runId }) => runId === "v048_root_module")).toMatchObject({ status: "failed", exitCode: 1 });
+      expect(readConfirmationRuns(fixture)).toEqual(requiredRuns);
+      expect(await readPhase()).toMatchObject({ phase: "tdd-confirm", confirmationToken: null });
+      expect(await readRecord()).toBeNull();
+      expect(e2Git(input.project.cwd, ["rev-parse", "HEAD"])).toBe(hostStart);
+      expect(evaluate).not.toHaveBeenCalled();
+      expect(bind).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+
+      fs.unlinkSync(failureFlag);
+      const writeIssue = { code: "WRITE_FAILED", message: "final record storage unavailable", severity: "block" as const };
+      save.mockResolvedValueOnce({ ok: false, code: "WRITE_FAILED", error: writeIssue.message,
+        details: { effect: "rolled-back", retryable: true, issues: [writeIssue] } });
+      const saveFailure = e2Failure(await confirmVersion({ ...accepted, includeObservation: true }), "WRITE_FAILED");
+      const retriedRound = await readOutcome(1);
+      const retained = failedRound.evidence.filter(({ status }) => status === "passed");
+      expect(retained).toHaveLength(2);
+      expect(retriedRound.evidence).toEqual(expect.arrayContaining(retained));
+      expect(readConfirmationRuns(fixture)).toEqual([...requiredRuns, "v048_root_module"]);
+      const boundHead = e2Git(input.project.cwd, ["rev-parse", "HEAD"]);
+      expect(boundHead).not.toBe(hostStart);
+      expect(e2Git(input.project.cwd, ["diff-tree", "--no-commit-id", "--name-only", "-r", boundHead]).split("\n").sort())
+        .toEqual(artifactPaths);
+      expect(saveFailure.error).toBe(writeIssue.message);
+      expect(saveFailure.details).toEqual({ effect: "partial", retryable: true, issues: [writeIssue,
+        expect.objectContaining({ code: "ARTIFACT_COMMIT_CREATED", severity: "warning", message: expect.stringContaining(boundHead) })] });
+      expect(saveFailure).not.toHaveProperty("data");
+      expect(await readPhase()).toMatchObject({ phase: "tdd-confirm", confirmationToken: null, binding: { hostCommit: null } });
+      expect(await readRecord()).toBeNull();
+      expect(e2Git(fixture.root.root, ["rev-parse", "HEAD"])).toBe(docsStart);
+
+      const plain = e2Data(await confirmVersion(accepted), "confirm with ordinary result");
+      expect(plain).not.toHaveProperty("observed");
+      expect(plain).toMatchObject({ confirmed: true, version: input.version, binding: { hostCommit: boundHead, docsCommit: null },
+        acceptance: { ran: true, passed: true, exitCode: 0 } });
+      expect(plain.acceptance).toEqual(await readOutcome(2));
+      expect(await readRecord()).toMatchObject({ schema: "ait-final-confirmation/2", state: "confirmed",
+        request: { artifactPaths, version: input.version }, result: plain });
+      expect(await readPhase()).toMatchObject({ phase: "version-confirmed", confirmationToken: plain.confirmationToken, binding: plain.binding });
+      expect(readConfirmationRuns(fixture)).toEqual([...requiredRuns, "v048_root_module", ...requiredRuns]);
+
+      const observed = e2Data(await confirmVersion({ ...accepted, includeObservation: true }), "confirm with invocation observation");
+      const actual = await readOutcome(3);
+      const preparation: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[4]!.value;
+      const gate = e2Data(preparation, "read design facts used by the same invocation");
+      expect(gate.revoked).toBe(true);
+      expect(observed.acceptance).toEqual(actual);
+      expect(observed.observed).toEqual({ artifactCount: artifactPaths.length, snapshot: gate.facts.snapshot.semantic,
+        generationEnforcement: "block", acceptance: { version: input.version, mode: "current", command: "node --test",
+          plan: gate.facts.plan, publicPlan, scope: gate.facts.acceptanceFacts.configuration.scope, evidence: actual.evidence,
+          check: { passed: true, issues: actual.issues, fingerprint: gate.facts.plan.fingerprint } } });
+      expect(actual.evidence.map(({ runId }) => runId).sort()).toEqual([...requiredRuns].sort());
+      expect(actual.evidence.every(({ id, status, exitCode }) => status === "passed" && exitCode === 0 &&
+        plain.acceptance.evidence.every((previous) => previous.id !== id))).toBe(true);
+      const { observed: _observation, ...official } = observed;
+      const recorded = await readRecord();
+      expect(recorded?.request).toMatchObject({ artifactPaths, source: { acceptancePlanFingerprint: gate.facts.plan.fingerprint } });
+      expect(recorded?.result).toEqual(official);
+      expect(await readPhase()).toMatchObject({ phase: "version-confirmed", confirmationToken: official.confirmationToken,
+        binding: official.binding });
+      const fullTrace = [...requiredRuns, "v048_root_module", ...requiredRuns, ...requiredRuns];
+      expect(readConfirmationRuns(fixture)).toEqual(fullTrace);
+
+      expect(prepared).toHaveBeenCalledTimes(5);
+      expect(execute).toHaveBeenCalledTimes(4);
+      expect(evaluate).toHaveBeenCalledTimes(3);
+      expect(bind).toHaveBeenCalledTimes(3);
+      expect(save).toHaveBeenCalledTimes(3);
+      for (let index = 0; index < 3; index++) {
+        const order = [prepared.mock.invocationCallOrder[index + 2]!, execute.mock.invocationCallOrder[index + 1]!,
+          evaluate.mock.invocationCallOrder[index]!, bind.mock.invocationCallOrder[index]!, save.mock.invocationCallOrder[index]!];
+        expect(order).toEqual([...order].sort((left, right) => left - right));
+      }
+      expect(execute).toHaveBeenLastCalledWith({ project: input.project, plan: gate.facts.plan, purpose: "version.confirm",
+        facts: gate.facts.acceptanceFacts });
+      expect(e2Git(input.project.cwd, ["rev-parse", "HEAD"])).toBe(boundHead);
+      expect(e2Git(fixture.root.root, ["rev-parse", "HEAD"])).toBe(docsStart);
+
+      const merged = e2Data(await mergeVersion({ ...accepted, confirmationToken: official.confirmationToken }), "merge effective confirmation");
+      expect(merged.binding).toMatchObject({ hostCommit: boundHead, docsAnchor: input.version,
+        docsCommit: e2Git(fixture.root.root, ["rev-parse", "HEAD"]) });
+      expect(await readPhase()).toMatchObject({ phase: "merged" });
+      expect(execute).toHaveBeenCalledTimes(4);
+      expect(readConfirmationRuns(fixture)).toEqual(fullTrace);
+    } finally {
+      prepared.mockRestore();
+      execute.mockRestore();
+      evaluate.mockRestore();
+      bind.mockRestore();
+      save.mockRestore();
+    }
   });
 });

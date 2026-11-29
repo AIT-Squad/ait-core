@@ -23,9 +23,12 @@ import {
   VersionMetaSchema,
   SpecsMutationSnapshotSchema,
   encodeIndexedGraph,
+  encodeMigrationStorage,
+  encodeRetiringRecord,
   hashMutation,
   hashSnapshot,
   hashStorage,
+  materializeIndexedMigrationStorage,
   materializeSpecStorage,
   type Specs,
 } from "../src/doc-model/schemas.js";
@@ -38,7 +41,8 @@ import {
 } from "../src/specgraph/snapshot.js";
 import { proposeSpecChange } from "../src/specgraph/model.js";
 import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
-import { openVersion } from "../src/versioning/version-manager.js";
+import { writeRepositories } from "../src/init/repository-config.js";
+import { openVersion, readMigrationPreflight } from "../src/versioning/version-manager.js";
 import { readActiveVersionIdentity, readVersionIdentity } from "../src/specgraph/snapshot.js";
 import { execFileSync } from "node:child_process";
 import { Hash } from "node:crypto";
@@ -1177,21 +1181,303 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
     });
     expect(malformedQuery.ok).toBe(false);
   });
+
+  it("reads only selected generation sections and uses their original version paths", { timeout: 60_000 }, async () => {
+    await withE1InheritedIndex(async ({ project, version, parent }) => {
+      const file = "fsd/[FSD]-widget.md";
+      const root = "[FSD]-widget";
+      const chunk = `${root}:engine`;
+      const workingLayout = e1Layout(version);
+      const originPath = `${e1Layout(parent).documentsRoot}/${file}`;
+      const original = fs.readFileSync(e1ProjectFile(project, originPath));
+      const startByte = original.indexOf(`<!-- @id:${chunk} -->`);
+      const endByte = original.indexOf(`<!-- @id:${root}:TEST -->`);
+      expect(startByte).toBeGreaterThan(0);
+      expect(endByte).toBeGreaterThan(startByte);
+      const section = original.subarray(startByte, endByte);
+      const range = { id: chunk, startByte, endByte, sha256: e1Sha256(section) };
+
+      const graphOnly = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        scope: { ids: [], files: [] } }));
+      expect(graphOnly.markdown).toEqual([]);
+      expect(graphOnly.rangeMarkdown).toEqual([]);
+      const graph = e1Data(graphOnly.value, "read the generation index without loading its navigation roots");
+      expect(graph.physical).toEqual(expect.arrayContaining([workingLayout.graphPath, workingLayout.indexPath]
+        .map((path) => ({ path, before: { state: "absent" } }))));
+      expect(graph.index.chunks.find(({ id }) => id === root)).toMatchObject({ file });
+      expect(graph.index.chunks.find(({ id }) => id === chunk)?.range).toEqual(range);
+      const navigation = await e1ObserveIndexedRead(project, () => querySpecRelations({ project, version: version.id, target: root }));
+      expect(navigation.markdown).toEqual([]);
+      expect(navigation.rangeMarkdown).toEqual([]);
+      expect(e1Data(navigation.value, "navigate the containing FSD by graph ID")).toMatchObject({ found: true });
+      const expectedMutationRevision = graph.mutationRevision;
+
+      const partial = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        expectedMutationRevision, selection: { files: [], chunks: [chunk, chunk] } }));
+      expect(partial.markdown).toEqual([]);
+      expect(partial.rangeMarkdown).toEqual([originPath]);
+      const selected = e1Data(partial.value, "read just the requested FSD responsibility");
+      expect(selected.view).toMatchObject({ version, documents: [], origins: [], index: graph.index, graph: graph.graph,
+        revision: graph.revision, mutationRevision: expectedMutationRevision });
+      expect(selected.sections).toEqual([{
+        source: { file, chunk, version, sha256: range.sha256 },
+        originVersion: parent, originPath, range, content: section.toString("utf8"),
+      }]);
+
+      const full = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        expectedMutationRevision, selection: { files: [file, file], chunks: [chunk, root] } }));
+      expect(full.markdown).toEqual([originPath]);
+      expect(full.rangeMarkdown).toEqual([]);
+      const selectedFile = e1Data(full.value, "read the exact whole FSD once for overlapping selections");
+      expect(selectedFile.sections).toEqual([]);
+      expect(selectedFile.view.origins).toEqual([{ file, path: originPath }]);
+      expect(selectedFile.view.documents).toEqual([expect.objectContaining({
+        file, version, content: original.toString("utf8"), sha256: e1Sha256(original),
+      })]);
+      const complete = e1Data(await readMutationSnapshot({ project, version }), "fully verify the same working version");
+      expect(selectedFile.view.revision).toBe(complete.semantic.revision);
+      expect(selectedFile.view.mutationRevision).toBe(complete.revision);
+
+      const prdFile = "prd/[PRD]-widget.md";
+      const prdId = "[PRD]-widget";
+      const prd = complete.semantic.chunks.find(({ id }) => id === prdId)!;
+      const prdDocument = complete.semantic.documents.find(({ file }) => file === prdFile)!;
+      const prdRange = prdDocument.chunks.find(({ id }) => id === prdId)!;
+      const request = "更新需求正文并保留来源绑定";
+      const discussion = e1Data(await reviewLayer({ project, layer: "prd", request, scope: { kind: "prd", file: prdFile } }),
+        "discuss a working document rewrite");
+      const revised = prd.content.replace("Widget product", "Widget product 原件");
+      e1Data(await applyLayerDecision({ project, layer: "prd", request, contextToken: discussion.contextToken,
+        changes: { decisions: [{ id: prdId, action: "modify", reason: request, content: revised,
+          before: { file: prdFile, documentSha256: prdDocument.sha256, range: prdRange } }], graph: e1EmptyGraphDelta() },
+      }), "accept a working document rewrite");
+
+      const workingSelection = { project, version, selection: { files: [], chunks: [prdId] } };
+      const stale = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ ...workingSelection, expectedMutationRevision }));
+      expect(stale.value).toMatchObject({ ok: false, code: "STALE_INPUT",
+        details: { issues: [expect.objectContaining({ field: "expectedMutationRevision" })] } });
+      expect(stale.markdown).toEqual([]);
+      expect(stale.rangeMarkdown).toEqual([]);
+
+      const working = e1Data(await readMutationSnapshot(workingSelection), "read the newly bound working bytes");
+      expect(working.view.physical).toContainEqual({ path: workingLayout.graphPath, before: { state: "absent" } });
+      const workingPath = `${workingLayout.documentsRoot}/${prdFile}`;
+      const diskPath = e1ProjectFile(project, workingPath);
+      expect(working.sections).toEqual([expect.objectContaining({
+        source: { file: prdFile, chunk: prdId, version, sha256: e1Sha256(revised) },
+        originVersion: version, originPath: workingPath, content: revised,
+      })]);
+      const workingBytes = fs.readFileSync(diskPath);
+      const { startByte: workingStart, endByte: workingEnd } = working.sections[0]!.range;
+      const corrupt = Buffer.from(workingBytes);
+      corrupt[workingStart] = 0xff;
+      const boundSelection = { ...workingSelection, expectedMutationRevision: working.view.mutationRevision };
+      const location = { details: { issues: [expect.objectContaining({ file: prdFile, chunk: prdId })] } };
+      for (const damaged of [corrupt, workingBytes.subarray(0, workingEnd - 1)]) {
+        fs.writeFileSync(diskPath, damaged);
+        const invalid = await e1ObserveIndexedRead(project, () => readMutationSnapshot(boundSelection));
+        expect(invalid.value).toMatchObject({ ok: false, code: "SOURCE_INVALID", ...location });
+        expect(invalid.markdown).toEqual([]);
+        expect(invalid.rangeMarkdown).toEqual([workingPath]);
+      }
+      fs.unlinkSync(diskPath);
+      const missing = await e1ObserveIndexedRead(project, () => readMutationSnapshot(boundSelection));
+      expect(missing.value).toMatchObject({ ok: false, code: "SOURCE_MISSING", ...location });
+      expect(missing.markdown).toEqual([]);
+      expect(missing.rangeMarkdown).toEqual([]);
+    });
+  });
+
+  it("keeps explicit conversion originals bound to the merged archive while navigating the target graph", { timeout: 60_000 }, async () => {
+    await withE1InheritedIndex(async ({ project, version, parent }) => {
+      const baseline = { kind: "baseline" } as const;
+      const file = "fsd/[FSD]-widget.md";
+      const originPath = `${e1Layout(parent).documentsRoot}/${file}`;
+      const bytes = fs.readFileSync(e1ProjectFile(project, originPath));
+      const sha256 = e1Sha256(bytes);
+      const navigation = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        selection: { files: [], chunks: [] } }));
+      expect(navigation.markdown).toEqual([]);
+      expect(navigation.rangeMarkdown).toEqual([]);
+      const current = e1Data(navigation.value, "navigate the explicit conversion without opening source Markdown");
+      expect(current.sections).toEqual([]);
+      expect(current.view).toMatchObject({ version, documents: [], graph: { graphSchema: "ait-specgraph/2", nodes: [] },
+        business: { migration: { sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2" } } });
+
+      const archived = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        scope: { ids: [], files: [] } }));
+      expect(archived.markdown).toContain(originPath);
+      expect(archived.markdown).not.toContain(`${e1Layout(baseline).documentsRoot}/${file}`);
+      expect(archived.markdown).not.toContain(`${e1Layout(version).documentsRoot}/${file}`);
+      const resolved = e1Data(archived.value, "resolve original files from the merged conversion source");
+      expect(resolved).toMatchObject({ version, documents: [], revision: current.view.revision,
+        mutationRevision: current.view.mutationRevision });
+      expect(resolved.migrationSourceOrigins).toContainEqual({ file, version: baseline, sha256, originPath, originVersion: parent });
+      expect(resolved.business.migration?.sourceDocuments).toContainEqual(expect.objectContaining({
+        file, version: baseline, sha256, content: bytes.toString("utf8"),
+      }));
+      expect(resolved.physical).toContainEqual({ path: originPath, before: { state: "loaded", sha256 } });
+
+      const migration = resolved.business.migration!;
+      const prdFile = "prd/[PRD]-widget.md";
+      const prdId = "[PRD]-widget";
+      const originalPrd = migration.sourceDocuments.find(({ file }) => file === prdFile)!;
+      const { content: originalChunk, ...chunkIdentity } = migration.sourceChunks.find(({ id }) => id === prdId)!;
+      const range = originalPrd.chunks.find(({ id }) => id === prdId)!;
+      const originalPath = e1Layout(parent).documentsRoot + "/" + prdFile;
+      const diskPath = e1ProjectFile(project, originalPath);
+      const originalBytes = fs.readFileSync(diskPath);
+      expect(originalBytes.subarray(range.startByte, range.endByte).toString("utf8")).toBe(originalChunk);
+      expect(range.startByte).toBeGreaterThan(0);
+
+      const compact = e1Data(materializeIndexedMigrationStorage({ before: resolved, migration,
+        originals: migration.sourceDocuments }), "store the verified migration originals by reference");
+      expect(compact.after.migrationSourceReferences).toContainEqual({ file: prdFile, version: baseline, sha256: originalPrd.sha256 });
+      if (compact.writes.changes.length > 0) {
+        await e1CommitWriteSets({ project, writeSets: [compact.writes], label: "store the compact migration fixture" });
+      }
+      // The read probe also covers this compact envelope before the version has any current documents.
+      fs.mkdirSync(e1ProjectFile(project, e1Layout(version).documentsRoot), { recursive: true });
+      const read = (migrationPrdChunks: string[]) => e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        expectedMutationRevision: compact.after.mutationRevision, selection: { files: [], chunks: [], migrationPrdChunks } }));
+      const head = await read([]);
+      expect(head.markdown).toEqual([]);
+      expect(head.rangeMarkdown).toEqual([]);
+      const identities = e1Data(head.value, "read index-bound migration identities without Markdown");
+      expect(identities.view).toMatchObject({ version, documents: [], origins: [] });
+      expect(chunkIdentity.source.version).toEqual(baseline);
+      expect(identities.view.migrationPrdSources).toEqual([chunkIdentity]);
+      expect(identities.view.business.migration?.sourceChunks.some(({ id }) => id === prdId)).toBe(false);
+      expect(identities.migrationPrdSections ?? []).toEqual([]);
+
+      const selected = await read([prdId, prdId]);
+      expect(selected.markdown).toEqual([]);
+      expect(selected.rangeMarkdown).toEqual([originalPath]);
+      const loaded = e1Data(selected.value, "read the original PRD range once");
+      expect(loaded.view).toEqual(identities.view);
+      expect(loaded.sections).toEqual([]);
+      expect(loaded.migrationPrdSections).toEqual([{ source: chunkIdentity.source, originVersion: parent,
+        originPath: originalPath, range, content: originalChunk }]);
+
+      const location = { details: { issues: [expect.objectContaining({ file: prdFile, chunk: prdId })] } };
+      const altered = Buffer.from(originalBytes);
+      altered[range.startByte] = 0xff;
+      try {
+        fs.writeFileSync(diskPath, altered);
+        const corrupt = await read([prdId]);
+        expect(corrupt.value).toMatchObject({ ok: false, code: "SOURCE_INVALID", ...location });
+        expect(corrupt.markdown).toEqual([]);
+        expect(corrupt.rangeMarkdown).toEqual([originalPath]);
+        fs.unlinkSync(diskPath);
+        const missing = await read([prdId]);
+        expect(missing.value).toMatchObject({ ok: false, code: "SOURCE_MISSING", ...location });
+        expect(missing.markdown).toEqual([]);
+        expect(missing.rangeMarkdown).toEqual([]);
+      } finally {
+        fs.writeFileSync(diskPath, originalBytes);
+      }
+
+      const retiredRoot = migration.sourceChunks.find(({ id }) => id === "[FSD]-widget")!;
+      const sourceRevision = migration.observation.specRevision;
+      const reason = "旧模块设计已退役";
+      const retirement: Specs.RetiringSlice = {
+        id: `ret-${e1Sha256(`${sourceRevision}\u0000${retiredRoot.id}`)}`,
+        sourceRevision,
+        roots: [retiredRoot.id],
+        reason: `${retiredRoot.id}: ${reason}`,
+        obligations: [],
+        documents: migration.sourceDocuments,
+        chunks: migration.sourceChunks,
+        edges: migration.sourceEdges,
+        artifacts: migration.artifacts.flatMap(({ owner, path: target }) => {
+          const chunk = migration.sourceChunks.find(({ id }) => id === owner);
+          return chunk === undefined ? [] : [{ owner: chunk.id, target, tdd: chunk.file }];
+        }),
+        testCoverage: migration.sourceTestCoverage,
+        interfaceExports: migration.sourceInterfaceExports,
+        dependencyUses: migration.sourceDependencyUses,
+      };
+      const layout = layoutFor(version, true);
+      const retirementPath = e1ProjectFile(project, layout.retiringPath);
+      const retiredMigration = { ...migration, dispositions: { ...migration.dispositions, chunks: [{
+        source_id: retiredRoot.id, before_hash: retiredRoot.source.sha256, action: "retire" as const, target_ids: [], reason,
+      }] } };
+      fs.writeFileSync(e1ProjectFile(project, layout.migrationPath!), e1Data(
+        encodeMigrationStorage(retiredMigration, migration.sourceDocuments), "encode the settled migration disposition"));
+      const writeRetirement = (slice: Specs.RetiringSlice) => fs.writeFileSync(retirementPath, e1Data(
+        encodeRetiringRecord({ schema: "ait-spec-retiring/1", slices: [slice] }), "encode compact retirement decisions"));
+      writeRetirement(retirement);
+
+      const readGeneration = () => e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        selection: { files: [], chunks: [] } }));
+      const readComplete = () => e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version }));
+      const complete = await readComplete();
+      const full = e1Data(complete.value, "restore the retirement slice for a complete read");
+      expect(complete.markdown).toContain(originPath);
+      expect(full.semantic.documents).toEqual([]);
+      expect(full.semantic.retiring).toEqual([retirement]);
+      const restoredSlice = full.semantic.retiring[0]!;
+      const retiredFiles = new Set(restoredSlice.documents.map(({ file }) => file));
+      const chunkIds = restoredSlice.chunks.filter(({ file }) => retiredFiles.has(file)).map(({ id }) => id).sort();
+      expect(chunkIds).toContain("[FSD]-widget:engine");
+
+      const retiredDiskPath = e1ProjectFile(project, originPath);
+      fs.unlinkSync(retiredDiskPath);
+      try {
+        const generation = await readGeneration();
+        expect(generation.markdown).toEqual([]);
+        expect(generation.rangeMarkdown).toEqual([]);
+        const { view } = e1Data(generation.value, "read generation with an unselected retired document missing");
+        expect(view.business.retiring).toEqual([]);
+        expect(view.business.retirementBindings?.map(({ id, sourceRevision, roots, chunkIds }) =>
+          ({ id, sourceRevision, roots, chunkIds }))).toEqual([{ id: retirement.id, sourceRevision, roots: retirement.roots, chunkIds }]);
+        expect(view.revision).toBe(full.semantic.revision);
+        expect(view.storageFingerprint).toBe(full.storage.fingerprint);
+        expect(view.historyFingerprint).toBe(e1Data(hashHistory(full.history), "hash the complete history"));
+        expect(view.mutationRevision).toBe(full.revision);
+        expect((await readComplete()).value).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+          details: { issues: [expect.objectContaining({ file, field: "migration.sourceDocuments" })] } });
+      } finally {
+        fs.writeFileSync(retiredDiskPath, bytes);
+      }
+
+      writeRetirement({ ...retirement, id: `ret-${"0".repeat(64)}` });
+      try {
+        expect((await readGeneration()).value).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+          details: { issues: [expect.objectContaining({ file: layout.retiringPath })] } });
+      } finally {
+        writeRetirement(retirement);
+      }
+
+      const parentGraphPath = e1Layout(parent).graphPath;
+      const parentGraphDisk = e1ProjectFile(project, parentGraphPath);
+      const parentGraphBytes = fs.readFileSync(parentGraphDisk);
+      fs.unlinkSync(parentGraphDisk);
+      try {
+        expect((await readGeneration()).value).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+          details: { issues: [expect.objectContaining({ file: parentGraphPath })] } });
+      } finally {
+        fs.writeFileSync(parentGraphDisk, parentGraphBytes);
+      }
+    }, "graph-conversion");
+  });
 });
 
 async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
   parent: { kind: "version"; id: string };
   version: { kind: "version"; id: string };
   historical: { kind: "version"; id: string };
-}) => Promise<void>, schema: "ait-specgraph/1" | "ait-specgraph/2" = "ait-specgraph/1"): Promise<void> {
+}) => Promise<void>, mode: "ait-specgraph/1" | "ait-specgraph/2" | "graph-conversion" = "ait-specgraph/1"): Promise<void> {
   const fixture = e1ProjectFixture();
   const { project } = fixture;
   const baseline = { kind: "baseline" } as const;
-  const direct = schema === "ait-specgraph/2";
+  const direct = mode === "ait-specgraph/2";
+  const conversion = mode === "graph-conversion";
+  const bindHost = direct || conversion;
   const historical = { kind: "version", id: "v0.20" } as const;
   const parent = { kind: "version", id: "v0.22" } as const;
-  // Keep the original non-monotonic case. The /2 case advances from its two tagged imports.
-  const version = { kind: "version", id: direct ? "v0.23" : E1_VERSION } as const;
+  // Keep the original non-monotonic case. The /2 and conversion cases advance from their tagged parent.
+  const version = { kind: "version", id: bindHost ? "v0.23" : E1_VERSION } as const;
   const projection = "indexed/1";
   const source = (selected: Protocol.VersionRef, directFormat: boolean) => directFormat
     ? e1DirectSnapshot(project, selected) : e1Snapshot(project, selected, projection);
@@ -1234,7 +1520,17 @@ async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
       return gitIn(cwd, "rev-parse", "HEAD");
     };
     configure(docsCwd);
-    if (direct) configure(project.cwd);
+    if (bindHost) configure(project.cwd);
+    if (conversion) {
+      fs.writeFileSync(path.join(project.cwd, ".gitignore"), "project-docs/\ngit-home/\n");
+      for (const { target } of parentSnapshot.artifacts) {
+        const file = e1ProjectFile(project, target);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, "export {};\n");
+      }
+      writeRepositories(project.cwd, { hostUrl: project.cwd, docsUrl: docsCwd });
+      gitIn(project.cwd, "add", "--", ".gitignore", ...parentSnapshot.artifacts.map(({ target }) => target));
+    }
 
     const importArchive = async (snapshot: Specs.Snapshot, mergedAt: string, basedOn: string | null,
       codeBase: string | null): Promise<string | null> => {
@@ -1247,7 +1543,7 @@ async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
       const archive = e1EmptyWorkingPrestate(initial, snapshot.version, snapshot.graphSchema);
       const stored = e1Data(materializeSpecStorage({ before: archive, after: snapshot,
         history: null, profileState: archive.profileState }), `prepare the complete archive ${id}`);
-      const codeResult = direct ? commit(project.cwd, `host fixture for ${id}`, "--allow-empty") : null;
+      const codeResult = bindHost ? commit(project.cwd, `host fixture for ${id}`, "--allow-empty") : null;
       const tag = `ait/${id}`;
       const meta = VersionMetaSchema.parse({ version: id, projection, created_at: mergedAt, merged_at: mergedAt,
         phase: "merged", dependencies: { based_on: basedOn }, code_base: codeBase, code_result: codeResult,
@@ -1268,8 +1564,19 @@ async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
     const historicalCode = direct
       ? await importArchive(source(historical, false), "2026-11-06T00:00:00Z", null, null) : null;
     const parentCode = await importArchive(parentSnapshot, "2026-11-07T00:00:00Z", direct ? historical.id : null, historicalCode);
-    expect(e1Data(await openVersion({ project, version: version.id }), "open an ordinary indexed child"))
-      .toMatchObject({ phase: "empty", basedOn: parent.id, binding: { codeBase: parentCode } });
+    if (conversion) {
+      const preflight = e1Data(await readMigrationPreflight({ project }), "read the committed graph conversion source");
+      expect(preflight).toMatchObject({ sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2",
+        hostCommit: parentCode });
+      const opened = e1Data(await openVersion({ project, version: version.id,
+        migration: { protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint },
+      }), "open explicit graph conversion");
+      expect(opened).toMatchObject({ phase: "empty", basedOn: parent.id, binding: { codeBase: parentCode },
+        migration: { baselineFingerprint: preflight.baselineFingerprint } });
+    } else {
+      expect(e1Data(await openVersion({ project, version: version.id }), "open an ordinary indexed child"))
+        .toMatchObject({ phase: "empty", basedOn: parent.id, binding: { codeBase: parentCode } });
+    }
     await run({ ...fixture, parent, version, historical: direct ? historical : parent });
   } finally {
     for (const { key, original } of previous) {
@@ -1282,20 +1589,22 @@ async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
 async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: () => Promise<T>) {
   const asyncRead = vi.spyOn(e1MutableFs.promises, "readFile");
   const syncRead = vi.spyOn(e1MutableFs, "readFileSync");
+  const open = vi.spyOn(e1MutableFs.promises, "open");
   const write = vi.spyOn(e1MutableFs.promises, "writeFile");
   const rename = vi.spyOn(e1MutableFs.promises, "rename");
+  const markdownPaths = ([file]: [unknown, ...unknown[]]) =>
+    typeof file === "string" && file.endsWith(".md") ? [toPosixRel(project.cwd, file)] : [];
   try {
     const value = await run();
-    const markdown = [...asyncRead.mock.calls, ...syncRead.mock.calls].flatMap(([file]) => {
-      if (typeof file !== "string" || !file.endsWith(".md")) return [];
-      return [toPosixRel(project.cwd, file)];
-    });
+    const markdown = [...asyncRead.mock.calls, ...syncRead.mock.calls].flatMap(markdownPaths);
+    const rangeMarkdown = open.mock.calls.flatMap(markdownPaths);
     expect(write).not.toHaveBeenCalled();
     expect(rename).not.toHaveBeenCalled();
-    return { value, markdown: [...new Set(markdown)].sort() };
+    return { value, markdown: markdown.sort(), rangeMarkdown };
   } finally {
     asyncRead.mockRestore();
     syncRead.mockRestore();
+    open.mockRestore();
     write.mockRestore();
     rename.mockRestore();
   }

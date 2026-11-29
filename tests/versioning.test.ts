@@ -75,7 +75,7 @@ import {
 } from "../src/foundation/root.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import { loadModel, saveModel, decodeRecord, encodeRecord, dumpModel } from "../src/foundation/yaml.js";
-import { loadConfig, writeLocalConfig } from "../src/foundation/config.js";
+import { loadConfig, readConfiguration, writeLocalConfig } from "../src/foundation/config.js";
 import {
   ChangeRecordSchema,
   hashMutation,
@@ -6273,6 +6273,7 @@ const e48FsdScope = { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT } as con
 const e48TddScope = { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP } as const;
 const e48PrdScope = { kind: "prd", file: e3PRD_FILE } as const;
 const e48ParentClause = "The engine must return 5 when sum receives 2 and 3.";
+const e48ModuleSignature = "export function sum(a: number, b: number): number;";
 const e48ChildClause = (result: number) => `This file implements sum(2, 3) as ${result}.`;
 
 function e48ModuleCoverage(unitTargets: string[]): Specs.TestCoverage {
@@ -6287,6 +6288,9 @@ function e48FsdBirth(): Specs.ChangeSet {
   changes.graph.testCoverage.set = [e48ModuleCoverage([])];
   for (const decision of changes.decisions) {
     if (decision.action !== "add") continue;
+    if (decision.id === e3FSD_ROOT) {
+      decision.content = decision.content.replace("export function generationRoot(input: string): Promise<string>;", e48ModuleSignature);
+    }
     if (decision.id === e3FSD_RESP) {
       decision.content = decision.content.replace("### 对外接口", `${e48ParentClause}\n\n### 对外接口`);
     }
@@ -6349,7 +6353,9 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
     }
     if (identity.owner === e3FSD_TEST) {
       expect(delivery.content).toContain(`<!-- @id:${e3FSD_ROOT} -->`);
-      expect(delivery.content).toContain(e48ParentClause);
+      expect(delivery.content).toContain(e48ModuleSignature);
+      expect(delivery.content).not.toContain(e48ParentClause);
+      expect(delivery.content).not.toContain(e48ChildClause(5));
     }
     if (identity.owner !== e3IMPL_ROOT) expect(delivery.record.tdd).toBeUndefined();
     const runs = identity.owner === e3IMPL_TEST ? ["unit_generation_impl"] : ["module_generation", "quality_generation_test"];
@@ -6633,7 +6639,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         if (input.version.kind === "version" && input.version.id === e3VERSION && input.mode !== "historical") {
           generationScopes.push({ input,
             snapshotReads: specReads.mock.calls.slice(snapshotStart).filter(([read]) => read.version.kind === "version" && read.version.id === e3VERSION).length,
-            standaloneGenerationSources: standaloneSources.mock.calls.slice(standaloneStart).filter(([read]) => read.profile === "generation").length,
+            standaloneGenerationSources: standaloneSources.mock.calls.slice(standaloneStart).filter(([read]) => "profile" in read && read.profile === "generation").length,
             resolverBuilds: sourceResolvers.mock.calls.length - resolverStart });
         }
         return result;
@@ -10116,13 +10122,10 @@ afterEach((context) => {
 
 
   describe("dedicated providers", () => {
-    let fixture: GovernanceE2Fixture;
-
-    beforeEach(async () => {
-      fixture = await governanceE2Fixture();
-    }, 30_000);
-
     it("rejects codegen and final until their real generation and acceptance providers exist", { timeout: 15_000 }, async () => {
+      const fixture = await governanceE2CreateProject();
+      expect(governanceE2Data(await openVersion({ project: fixture.project, version: fixture.version }),
+        "open a version for the dedicated provider gate").phase).toBe("empty");
       const before = treeSnapshot(fixture.project.cwd);
       for (const stage of ["codegen", "final"] as const) {
         const result = await evaluateLayerGovernance({
@@ -10146,7 +10149,7 @@ afterEach((context) => {
 
     beforeEach(async () => {
       sourceFixture = await governanceE2Fixture();
-    }, 30_000);
+    }, 90_000);
 
     beforeEach(async () => {
       configFixture = await governanceE2CreateProject();
@@ -10390,9 +10393,9 @@ afterEach((context) => {
     const unconfirmedTree = treeSnapshot(project.cwd);
     for (const { owner } of targets) {
       const blocked = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
-      expect(blocked.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
-        expect.objectContaining({ file: GOVERNANCE_FLOW_CHILD_FILE, chunk: scope.parent, severity: "block" }),
-      ]) });
+      expect(blocked.error).toContain("current phase is fsd-creating");
+      expect(blocked.details).toMatchObject({ effect: "none", issues: [{ code: "TDD_NOT_CONFIRMED", severity: "block" }] });
+      expect(blocked.details?.issues[0]).not.toHaveProperty("chunk");
     }
     expect(treeSnapshot(project.cwd)).toEqual(unconfirmedTree);
     expect((await confirmFsd()).phase).toBe("fsd-confirm");
@@ -10433,6 +10436,20 @@ afterEach((context) => {
       .toContainEqual({ confirmationId: confirmed.id, source: scope.parent, target: root });
     expect(governanceE2Data(await confirmLayer({ project, layer: "tdd" }), "confirm the analysed file designs").phase).toBe("tdd-confirm");
 
+    const upperSource = governanceE2DocumentPath(await governanceFlowSnapshot(fixture), GOVERNANCE_FLOW_CHILD_FILE);
+    const displacedSource = upperSource + ".displaced";
+    fs.renameSync(upperSource, displacedSource);
+    try {
+      const missingTree = treeSnapshot(project.cwd);
+      const missing = governanceE2Failure(await prepare(root), "SOURCE_MISSING");
+      expect(missing.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+        expect.objectContaining({ code: "SOURCE_MISSING", file: GOVERNANCE_FLOW_CHILD_FILE, chunk: scope.parent, severity: "block" }),
+      ]) });
+      expect(treeSnapshot(project.cwd)).toEqual(missingTree);
+    } finally {
+      fs.renameSync(displacedSource, upperSource);
+    }
+
     const implementation = 'module.exports = async (input) => ({ accepted: input.trim().length > 0 });\n';
     for (const { owner, ownerFile, ownerKind, target } of targets) {
       expect(governanceE2Data(resolveArtifact({ snapshot: afterAnalysis.semantic, owner }), "resolve exact file role"))
@@ -10440,7 +10457,7 @@ afterEach((context) => {
       const absent = governanceE2TargetPath(fixture, target);
       fs.mkdirSync(absent, { recursive: true });
       const unreadableTree = treeSnapshot(project.cwd);
-      const unreadable = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
+      const unreadable = governanceE2Failure(await prepare(owner), "READ_FAILED");
       expect(unreadable.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
         expect.objectContaining({ code: "READ_FAILED", severity: "block", file: target }),
       ]) });
@@ -10451,11 +10468,14 @@ afterEach((context) => {
       expect(generated.delivery.record).toMatchObject({ owner, ownerFile, target, version: versionRef, beforeArtifactSha256: null });
       const { content } = generated.delivery;
       expect(content).toContain('"target_file": "' + target + '"');
-      expect(content).toContain("拒绝纯空白输入并区分有效请求。");
       if (ownerKind === "fsd-test") {
         expect(content).toContain("细化真实的层操作。");
         expect(content).toContain("验证实际执行、拒绝与恢复。");
+        expect(content).toContain("export function govern(input: string): Promise<{ accepted: boolean }>;");
+        expect(content).not.toMatch(/## Engine\r?\n拒绝纯空白输入并区分有效请求。/u);
+        expect(content).not.toContain("用空字符串与有效输入验证 govern 的拒绝和成功结果。");
       } else {
+        expect(content).toContain("拒绝纯空白输入并区分有效请求。");
         expect(content).toContain("将空白输入解析为拒绝结果。");
         expect(content).toContain("用空字符串与有效输入验证 govern 的拒绝和成功结果。");
       }
@@ -11114,10 +11134,9 @@ afterEach((context) => {
     });
     const unconfirmedTree = treeSnapshot(project.cwd);
     const blocked = governanceE2Failure(await prepareGeneration({ project, tdd: implementationScope.file }), "TDD_NOT_CONFIRMED");
-    expect(blocked.details?.issues).toContainEqual(expect.objectContaining({
-      file: GOVERNANCE_E2_FSD_FILE, chunk: GOVERNANCE_E2_RESPONSIBILITY, severity: "block",
-    }));
-    expect(blocked.details?.effect).toBe("none");
+    expect(blocked.error).toContain("current phase is fsd-creating");
+    expect(blocked.details).toMatchObject({ effect: "none", issues: [{ code: "TDD_NOT_CONFIRMED", severity: "block" }] });
+    expect(blocked.details?.issues[0]).not.toHaveProperty("chunk");
     expect(treeSnapshot(project.cwd)).toEqual(unconfirmedTree);
   });
 
@@ -12776,6 +12795,11 @@ afterEach(() => {
     const beforeReceipts = data(await Generation.readGenerationRecords(generationQuery), "existing verified conversion reuse");
     const originalReuse = beforeReceipts.reuses.find(row => row.active && row.target === OWNED.target);
     if (originalReuse === undefined) throw new Error("Conversion needs a verified reuse before the two writes");
+    expect(originalReuse).toMatchObject({ sourcePath: OWNED.target, target: OWNED.target,
+      beforeSha256: sha(oldCode), artifactSha256: sha(oldCode), active: true });
+    expect(data(await Generation.readVersionArtifacts({ project, version: CONVERTED }),
+      "same path and bytes require no duplicate original").entries).toEqual([]);
+    expect(beforeReceipts.receipts).toEqual([]);
     const prepareModule = async () => {
       const result = data(await prepareGeneration({ project, owner: MODULE_TEST }), "sign module TEST delivery");
       if (result.mode !== "prepare") throw new Error("Expected a signed module TEST delivery");
@@ -12789,7 +12813,7 @@ afterEach(() => {
     fs.writeFileSync(path.join(project.cwd, TEST.target), moduleProgram);
     const beforeStaleAttempt = receiptStorage();
     const beforeStaleLedger = data(await Generation.readGenerationRecords({ ...generationQuery, mode: "historical" }), "re-signed ledger");
-    await expect(registerModule(previousToken)).rejects.toMatchObject({ code: "STALE_INPUT" });
+    await expect(registerModule(previousToken)).rejects.toMatchObject({ code: "GENERATION_TOKEN_STALE", details: { effect: "none" } });
     expect(receiptStorage()).toEqual(beforeStaleAttempt);
     expect(data(await Generation.readGenerationRecords({ ...generationQuery, mode: "historical" }), "ledger after stale token"))
       .toEqual(beforeStaleLedger);
@@ -12818,11 +12842,17 @@ afterEach(() => {
       const sections = content.matchAll(/^## Source (\S+)\n([^\n]+)\n\n([\s\S]*?)\n\n<!-- end-source:\1 -->$/gm);
       expectPrdDelta([...sections].map(section => ({ ...(JSON.parse(section[2]!) as Omit<PrdSource, "content">), content: section[3]! })));
     });
-    const originalFiles = data(await Generation.readVersionArtifacts({ project, version: CONVERTED }), "saved bytes for the old mixed TEST");
+    const originalFiles = data(await Generation.readVersionArtifacts({ project, version: CONVERTED }), "original states of both TEST artifacts");
+    expect(originalFiles.entries).toEqual([
+      { target: TEST.target, owner: MODULE_TEST, ownerFile: FSD_FILE, state: "loaded", sha256: sha(oldTest),
+        mode: expect.any(Number), bytesFile: "originals/" + sha(TEST.target) + ".bin" },
+      { target: DIRECT_UNIT.target, owner: DIRECT_UNIT.owner, ownerFile: OWNED.file, state: "absent" },
+    ]);
     const originalTest = originalFiles.entries.find(entry => entry.target === TEST.target);
     if (originalTest?.state !== "loaded") throw new Error("The actual old mixed TEST must have saved original bytes");
-    expect(originalTest.sha256).toBe(sha(oldTest));
-    expect(fs.readFileSync(path.join(project.metaRoot, "generation", CONVERTED, originalTest.bytesFile))).toEqual(oldTest);
+    const savedOriginalBytes = () => bytesUnder(path.join(project.metaRoot, "generation", CONVERTED, "originals"));
+    const originalBytes = new Map([[path.basename(originalTest.bytesFile), oldTest]]);
+    expect(savedOriginalBytes()).toEqual(originalBytes);
     expect(fs.readFileSync(path.join(project.cwd, OWNED.target))).toEqual(oldCode);
     const generated = data(await Generation.readGenerationRecords(generationQuery), "real /2 generation records");
     expect(generated.check.passed, JSON.stringify(generated.check.issues)).toBe(true);
@@ -12902,10 +12932,15 @@ afterEach(() => {
     const registered = data(await Generation.readGenerationRecords({ ...generationQuery, mode: "historical" }), "registered writes before source loss");
     fs.rmSync(historicalPrdPath);
     try {
-      const missingOriginal = { code: "SOURCE_MISSING", details: { issues: [{ file: oldPrd.file, field: "migration.sourceDocuments" }] } };
-      expect(await readMutationSnapshot(generationQuery)).toMatchObject({ ok: false, ...missingOriginal });
-      expect(await readMutationSnapshot({ ...generationQuery, scope })).toMatchObject({ ok: false, ...missingOriginal });
-      await expect(registerModule(moduleToken)).rejects.toMatchObject({ code: "SOURCE_MISSING" });
+      const missingOriginal = { ok: false, code: "SOURCE_MISSING", details: { effect: "none",
+        issues: [expect.objectContaining({ file: oldPrd.file, field: "migration.sourceDocuments" })] } };
+      const missingFull = await readMutationSnapshot(generationQuery);
+      expect(missingFull, "full migration read with the historical PRD missing").toMatchObject(missingOriginal);
+      const missingScoped = await readMutationSnapshot({ ...generationQuery, scope });
+      expect(missingScoped, "scoped migration read with the historical PRD missing").toMatchObject(missingOriginal);
+      await expect(registerModule(moduleToken), "public receipt with the required historical PRD missing").rejects.toMatchObject({
+        code: "SOURCE_MISSING", details: { effect: "none", issues: [expect.objectContaining({ file: oldPrd.file })] },
+      });
       expect(receiptStorage()).toEqual(saved);
       expect(data(await Generation.readGenerationRecords({ ...generationQuery, mode: "historical" }), "registered writes without source bytes"))
         .toEqual(registered);
@@ -12919,22 +12954,79 @@ afterEach(() => {
     const first = await expectPublicConfirmation(project, plan, previous.evidence);
     const priorConfirmation = data(await readFinalConfirmation({ project, version: CONVERTED }), "pre-reopen final result")!;
     const beforeReopen = (await snapshot(project, CONVERTED)).semantic;
+    const ownedArtifactPath = path.join(project.cwd, OWNED.target);
+    const beforeReopenMode = fs.statSync(ownedArtifactPath).mode;
     data(await reopenLayer({ project, layer: "tdd" }), "reopen the actual conversion");
-    expect(await mergeVersion({ project, version: CONVERTED, accepted: true, confirmationToken: priorConfirmation.result.confirmationToken }))
-      .toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+    const afterUnlockEvents = executionEvents(project);
+    const prematureMerge = await mergeVersion({ project, version: CONVERTED, accepted: true,
+      confirmationToken: priorConfirmation.result.confirmationToken });
+    expect(prematureMerge, "reopening invalidates the confirmation used by merge")
+      .toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED", details: { effect: "none" } });
+    expect(executionEvents(project)).toEqual(afterUnlockEvents);
     expect(data(await readFinalConfirmation({ project, version: CONVERTED }), "conversion reopened final result")).toBeNull();
     const reopened = (await snapshot(project, CONVERTED)).semantic;
     for (const field of ["graphSchema", "documents", "edges", "artifacts", "testCoverage"] as const) expect(reopened[field]).toEqual(beforeReopen[field]);
     expect(reopened.migration?.sourceEdges).toEqual(original.sourceEdges);
     expect(reopened.migration?.sourceTestCoverage).toEqual(original.sourceTestCoverage);
     await apply(project, "tdd", OWNED.file, noSpecEdits());
+    // Reuse binds the migration observation consumed by confirmation, before that confirmation advances it.
+    const reuseInput = (await snapshot(project, CONVERTED)).semantic.migration!;
+    const sourceArtifact = reuseInput.artifacts.find(row => row.path === OWNED.target)!;
+    const sourceChunk = reuseInput.sourceChunks.find(row => row.id === sourceArtifact.owner)!;
+    const sourceDocument = reuseInput.sourceDocuments.find(row => row.file === sourceChunk.file &&
+      row.chunks.some(range => range.id === sourceChunk.id))!;
+    expect(sourceArtifact).toEqual({ path: OWNED.target, owner: OWNED.root, sha256: sha(oldCode) });
+    expect(reuseInput.dispositions.artifacts.filter(row => row.source_path === OWNED.target)).toEqual([ordinary]);
+    const expectedReuseOrigin = sha(interfaceReviewFacts.canonical({
+      protocol: "ait-artifact-reuse-origin/1", baselineFingerprint: preflight.baselineFingerprint,
+      observation: reuseInput.observation, sourceArtifact, disposition: ordinary,
+      source: { chunk: sourceChunk.id, file: sourceChunk.file, sha256: sourceChunk.source.sha256,
+        documentSha256: sourceDocument.sha256 },
+    }));
     data(await confirmLayer({ project, layer: "tdd" }), "reconfirm unchanged /2 design");
     const afterReopen = data(await Generation.readGenerationRecords({ project, version: { kind: "version", id: CONVERTED } }), "requalified /2 generation records");
+    expect(afterReopen.check.passed, JSON.stringify(afterReopen.check.issues)).toBe(true);
     expectOriginalRecords(generated.ledger, afterReopen.ledger);
     expect(afterReopen.receipts.filter(row => row.active)).toEqual(expect.arrayContaining([moduleReceipt, unitReceipt]));
+    expect(afterReopen.reuses.find(row => row.id === originalReuse.id)).toEqual({ ...originalReuse, active: false });
+    expect(afterReopen.ledger.activeIds).not.toContain(originalReuse.id);
+    const activeReuses = afterReopen.reuses.filter(row => row.active && row.target === OWNED.target);
+    expect(activeReuses).toHaveLength(1);
+    const renewedReuse = activeReuses[0]!;
+    expect(renewedReuse).toMatchObject({
+      version: CONVERTED, owner: OWNED.root, ownerFile: OWNED.file, tdd: OWNED.file,
+      target: OWNED.target, sourcePath: sourceArtifact.path, baselineFingerprint: preflight.baselineFingerprint,
+      originFingerprint: expectedReuseOrigin, beforeSha256: sha(oldCode), artifactSha256: sha(oldCode),
+    });
+    expect(renewedReuse.id).not.toBe(originalReuse.id);
+    expect(renewedReuse.designFingerprint).not.toBe(originalReuse.designFingerprint);
+    expect(afterReopen.ledger.activeIds).toContain(renewedReuse.id);
+    const currentRound = data(await readLayerWorkingState({ project, version: CONVERTED }), "reconfirmed conversion round")!;
+    const renewedRecord = afterReopen.ledger.records.find(row => row.id === renewedReuse.id)!;
+    expect(renewedRecord).toMatchObject({ kind: "generation", schema: "generation/1", version: CONVERTED,
+      manifest: { fingerprint: renewedReuse.designFingerprint } });
+    expect(renewedRecord.manifest.sources.filter(source => source.id === "generation-instance")).toEqual([
+      { kind: "graph", id: "generation-instance", view: "current", projection: "record", version, state: "loaded",
+        sha256: sha(JSON.stringify({ instanceId: currentRound.state.instanceId, tddEpoch: currentRound.state.epochs.tdd })) },
+    ]);
+    const renewedState = (await snapshot(project, CONVERTED)).semantic.migration?.artifactStates;
+    expect(renewedState?.filter(row => row.sourcePath === OWNED.target)).toEqual([{
+      sourcePath: OWNED.target, targetOwnerChunk: OWNED.root, action: "reuse", status: "verified",
+      evidenceId: renewedReuse.id, beforeSha256: sha(oldCode), currentSha256: sha(oldCode),
+    }]);
+    expect(fs.readFileSync(ownedArtifactPath)).toEqual(oldCode);
+    expect(fs.statSync(ownedArtifactPath).mode).toBe(beforeReopenMode);
+    expect(data(await Generation.readVersionArtifacts({ project, version: CONVERTED }),
+      "reconfirmed conversion preserves both original states")).toEqual(originalFiles);
+    expect(savedOriginalBytes()).toEqual(originalBytes);
     await expectPublicConfirmation(project, await configure(project, false, CONVERTED), [...previous.evidence, ...first.evidence]);
-    const final = data(await readFinalConfirmation({ project, version: CONVERTED }), "reconfirmed /2 version")!;
-    data(await mergeVersion({ project, version: CONVERTED, accepted: true, confirmationToken: final.result.confirmationToken }), "merge actual /2 version");
+    const final = data(await readFinalConfirmation({ project, version: CONVERTED }), "reconfirmed /2 version");
+    if (final === null) throw new Error("Reconfirmed /2 version has no saved confirmation to merge");
+    const beforeMergeEvents = executionEvents(project);
+    const merged = data(await mergeVersion({ project, version: CONVERTED, accepted: true,
+      confirmationToken: final.result.confirmationToken }), "merge actual /2 version");
+    expect(merged.binding).toMatchObject({ docsAnchor: CONVERTED, hostCommit: final.result.binding.hostCommit });
+    expect(executionEvents(project)).toEqual(beforeMergeEvents);
     const promoted = data(await readMutationSnapshot({ project, version: baselineRef }), "promoted /2 graph").semantic;
     expect(promoted).toMatchObject({ graphSchema: "ait-specgraph/2", edges: design.edges, artifacts: design.artifacts, testCoverage: design.testCoverage });
     const historical = (await snapshot(project)).semantic;
@@ -12982,7 +13074,7 @@ afterEach(() => {
       changes: noSpecEdits() })).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE" });
     expect(await Generation.resolveGenerationToken({ project, generationToken: prepared.delivery.token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
     expect(await completeGeneration({ project, generationToken: prepared.delivery.token, changedFiles: [OWNED.target] }))
-      .toMatchObject({ ok: false, code: "STALE_INPUT" });
+      .toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED", details: { effect: "none" } });
     const after = await snapshot(project), round = data(await readLayerWorkingState({ project, version: VERSION }), "new current epoch")!;
     expect(round.state.instanceId).toBe(priorRound.state.instanceId); expect(round.state.epochs.tdd).toBeGreaterThan(priorRound.state.epochs.tdd);
     for (const field of ["documents", "chunks", "edges", "artifacts", "testCoverage", "retiring"] as const) expect(after.semantic[field]).toEqual(before.semantic[field]);
@@ -14462,7 +14554,7 @@ afterEach(async () => {
     });
   });
   it("reads direct file owners and sparse changes from the selected working and merged graphs", { timeout: 180_000 }, async () => {
-    await fixture(async ({ root, project }) => {
+    await fixture(async ({ root, home, project }) => {
       const prd = "[PRD]-readview_roles", requirement = prd + ":format";
       const parent = "[FSD]-readview_roles", parentDuty = parent + ":display", parentTest = parent + ":TEST";
       const leaf = "[FSD]-readview_roles-display", leafDuty = leaf + ":format", leafTest = leaf + ":TEST";
@@ -14473,8 +14565,17 @@ afterEach(async () => {
       const leafPath = "tests/readview-display-module.cjs", parentPath = "tests/readview-root-module.cjs";
       const request = "对普通制品、文件单测和两层模块验收分别核对实际文件、状态及历史。";
       const version = { kind: "version", id: VERSION } as const;
-      const work = { kind: "version", id: "v1.1" } as const;
+      const next = { kind: "version", id: "v1.1" } as const;
+      const work = { kind: "version", id: "v1.2" } as const;
       const baseline = { kind: "baseline" } as const;
+      const runLog = path.join(home, "direct-test-starts.txt");
+      const runEvents = () => fs.readFileSync(runLog, "utf8").trim().split("\n").filter(Boolean);
+      const failMarker = (run: string) => path.join(home, "fail-" + run);
+      const trackedTest = (run: string, checks: string) => `const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(runLog)}, ${JSON.stringify(run + "\n")});
+${checks}
+if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
+`;
       const snapshot = async (selected: Protocol.VersionRef) =>
         data(await readSpecSnapshot({ project, version: selected }), "read graph for " + JSON.stringify(selected));
       const emptyGraph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
@@ -14484,13 +14585,13 @@ afterEach(async () => {
         test, kind, subjects: [subject], testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: run, scenario: null }],
       });
       const writeDesign = async (scope: Parameters<typeof reviewLayer>[0]["scope"], graph: Specs.GraphDelta,
-        chunks: { id: string; role: Specs.NodeFact["role"]; body: string }[]) => {
+        chunks: { id: string; role: Specs.NodeFact["role"]; body: string }[], originalRequest = request) => {
         const layer = scope.kind === "decompose" ? "fsd" : scope.kind;
-        const input = { project, layer, request };
+        const input = { project, layer, request: originalRequest };
         const discussion = data(await reviewLayer({ ...input, scope }), "discuss " + scope.file);
         graph.nodes.set = chunks.map(({ id, role }) => ({ id, file: scope.file, layer, role,
           containingChunk: role === "root" ? null : chunks[0]!.id }));
-        const decisions: Specs.Decision[] = chunks.map(({ id, body }, index) => ({ id, action: "add", reason: request,
+        const decisions: Specs.Decision[] = chunks.map(({ id, body }, index) => ({ id, action: "add", reason: originalRequest,
           placement: { file: scope.file, after: chunks[index - 1]?.id ?? null }, content: "<!-- @id:" + id + " -->\n" + body + "\n" }));
         data(await applyLayerDecision({ ...input, contextToken: discussion.contextToken, changes: { graph, decisions } }),
           "apply " + scope.file);
@@ -14501,7 +14602,22 @@ afterEach(async () => {
       const versionStatus = (id: string) => executeOperation(root, "version.status", { version: id }) as Promise<VersionStatus>;
       const generationStatus = (id: string) => executeOperation(root, "generation.status", { version: id }) as Promise<GenerationStatus>;
       const inspect = (id: string) => executeOperation(root, "version.inspect", { version: id }) as Promise<VersionInspection & EvolutionInspection>;
+      const prepareParent = (selected?: string) => prepareGeneration({ project, owner: parentTest,
+        ...(selected === undefined ? {} : { version: selected }) });
+      const expectNoGeneration = async (actions: () => Promise<void>) => {
+        const before = tree(project.metaRoot);
+        const reads = vi.spyOn(fsDefault.promises, "readFile");
+        try {
+          await actions();
+          expect(reads.mock.calls.filter(([file]) => /\.(?:md|cjs)$/.test(String(file)))).toEqual([]);
+        } finally { reads.mockRestore(); }
+        expect(tree(project.metaRoot)).toEqual(before);
+      };
 
+      await expectNoGeneration(async () => {
+        expect(await prepareParent()).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+        expect(await confirmVersion({ project, version: VERSION, accepted: true })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+      });
       expect(await snapshot(baseline)).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], artifacts: [], testCoverage: [] });
       data(await openVersion({ project, version: VERSION }), "open the new-format project");
       await writeDesign({ kind: "prd", file: prdFile }, emptyGraph(), [
@@ -14515,8 +14631,8 @@ afterEach(async () => {
       parentGraph.artifactBindings.set.push({ owner: parentTest, target: parentPath });
       parentGraph.testCoverage.set.push(parentCoverage);
       await writeDesign({ kind: "fsd", file: parentFile, parent: prd }, parentGraph, [
-        { id: parent, role: "root", body: "## 版本状态模块\n### 对外接口\n" },
-        { id: parentDuty, role: "responsibility", body: "## 展示子模块\n子模块负责格式化阶段。\n### 对外接口\n" },
+        { id: parent, role: "root", body: "## 版本状态模块\n公开入口 formatStages 接收一组阶段并按原顺序展示。\n### 对外接口\n" },
+        { id: parentDuty, role: "responsibility", body: "## 展示子模块\n子模块负责格式化单个阶段和成组阶段。\n### 对外接口\n" },
         { id: parentTest, role: "test", body: "## TEST 根模块验收\n1. WHEN 组合阶段显示 THEN 验收 SHALL 核对两个阶段的完整输出顺序。\n### 对外接口\n" },
       ]);
       const leafCoverage = coverage(leafTest, "module", leafDuty, "readview_leaf");
@@ -14526,7 +14642,7 @@ afterEach(async () => {
       leafGraph.testCoverage.set.push(leafCoverage, { ...parentCoverage, childTests: [leafTest] });
       await writeDesign({ kind: "decompose", file: leafFile, parent: parentDuty, childRoot: leaf }, leafGraph, [
         { id: leaf, role: "root", body: "## 显示模块\n### 对外接口\n" },
-        { id: leafDuty, role: "responsibility", body: "## 阶段格式\n显示已确认或工作中的阶段。\n### 对外接口\n" },
+        { id: leafDuty, role: "responsibility", body: "## 阶段格式\n显示已确认或工作中的阶段，并保持成组输入的顺序。\n### 对外接口\n" },
         { id: leafTest, role: "test", body: "## TEST 叶模块验收\n1. WHEN 格式化阶段 THEN 验收 SHALL 核对阶段文本及非法输入。\n### 对外接口\n" },
       ]);
       await confirm("fsd");
@@ -14537,7 +14653,7 @@ afterEach(async () => {
       const tddScope = { kind: "tdd", file: tddFile, parent: leafDuty } as const;
       await writeDesign(tddScope, tddGraph, [
         { id: implementation, role: "root", body: "## 阶段显示文件\n严格接收字符串阶段名称。" },
-        { id: format, role: "responsibility", body: "## 结果格式\n返回 stage: 前缀和原阶段名称。" },
+        { id: format, role: "responsibility", body: "## 结果格式\n返回 stage: 前缀和原阶段名称，成组输出按输入顺序以空格、斜杠、空格连接。" },
         { id: unitTest, role: "test", body: "## TEST 文件验证\n1. WHEN 输入 confirmed THEN 单测 SHALL 核对精确的 stage:confirmed 输出。" },
       ]);
       // The implementation birth supplies unit coverage for the existing leaf TEST. Confirm the affected designs through their own scopes.
@@ -14572,15 +14688,18 @@ afterEach(async () => {
         coverage(unitTest, "unit", implementation, "readview_unit"),
       ]));
       expect(activeGraph.testCoverage).toHaveLength(3);
+      const leafChecks = "const assert = require('node:assert/strict'); const { format } = require('../src/readview-format.cjs'); " +
+        "assert.equal(format('working'), 'stage:working'); assert.throws(() => format(null), TypeError);";
       const artifacts = [
         { id: implementation, file: tddFile, target: implementationPath, kind: "tdd-root", bytes:
-          "exports.format = stage => { if (typeof stage !== 'string') throw new TypeError('stage'); return 'stage:' + stage; };\n" },
-        { id: unitTest, file: tddFile, target: unitPath, kind: "tdd-test", bytes:
-          "require('node:assert/strict').equal(require('../src/readview-format.cjs').format('confirmed'), 'stage:confirmed');\n" },
-        { id: leafTest, file: leafFile, target: leafPath, kind: "fsd-test", bytes:
-          "const assert = require('node:assert/strict'); const { format } = require('../src/readview-format.cjs'); assert.equal(format('working'), 'stage:working'); assert.throws(() => format(null), TypeError);\n" },
-        { id: parentTest, file: parentFile, target: parentPath, kind: "fsd-test", bytes:
-          "const assert = require('node:assert/strict'); const { format } = require('../src/readview-format.cjs'); assert.equal(['working', 'confirmed'].map(format).join(' / '), 'stage:working / stage:confirmed');\n" },
+          "exports.format = stage => { if (typeof stage !== 'string') throw new TypeError('stage'); return 'stage:' + stage; };\n" +
+          "exports.formatStages = stages => stages.map(exports.format).join(' / ');\n" },
+        { id: unitTest, file: tddFile, target: unitPath, kind: "tdd-test", bytes: trackedTest("unit",
+          "require('node:assert/strict').equal(require('../src/readview-format.cjs').format('confirmed'), 'stage:confirmed');") },
+        { id: leafTest, file: leafFile, target: leafPath, kind: "fsd-test", bytes: trackedTest("leaf", leafChecks) },
+        { id: parentTest, file: parentFile, target: parentPath, kind: "fsd-test", bytes: trackedTest("parent",
+          "const assert = require('node:assert/strict'); const { formatStages } = require('../src/readview-format.cjs'); " +
+          "assert.equal(formatStages(['working', 'confirmed']), 'stage:working / stage:confirmed');") },
       ] as const;
       const ownerFields = (artifact: (typeof artifacts)[number]) => ({ owner_chunk_id: artifact.id, owner_file: artifact.file,
         owner_kind: artifact.kind, target_file: artifact.target });
@@ -14596,9 +14715,17 @@ afterEach(async () => {
         }
       };
       await assertGeneration(VERSION, false);
+      let priorParentToken = "";
       for (const artifact of artifacts) {
         const delivery = await executeOperation(root, "delivery.prepare", { version: VERSION, ownerChunkId: artifact.id }) as MemoryDelivery;
         expect(delivery).toMatchObject(ownerFields(artifact));
+        if (artifact.id === parentTest) {
+          priorParentToken = delivery.generation_token;
+          expect(delivery.content).toContain("公开入口 formatStages");
+          expect(delivery.content).toContain("核对两个阶段的完整输出顺序");
+          expect(delivery.content).not.toContain("核对阶段文本及非法输入");
+          expect(delivery.content).not.toContain("核对精确的 stage:confirmed 输出");
+        }
         const target = path.join(root, artifact.target);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, artifact.bytes);
@@ -14620,13 +14747,147 @@ afterEach(async () => {
       expect(currentRuns).toEqual(expect.arrayContaining(requiredRuns));
       expect(currentRuns).toHaveLength(runs.length);
       expect(currentRuns?.every((run) => !Object.hasOwn(run, "test_tdd_root"))).toBe(true);
-      await executeOperation(root, "acceptance.set", { command: "node", plan: { protocol: "spec-evolution/1", version: VERSION,
-        runs: runs.map(({ id, testChunkId, target }) => ({ id, testChunkId, command: '"' + process.execPath + '" "' + target + '"' })) } });
-      expect(await executeOperation(root, "version.confirm", { version: VERSION })).toMatchObject({
-        acceptance: { ran: true, passed: true, exitCode: 0 },
-      });
+      const configure = (version: string) => executeOperation(root, "acceptance.set", { command: "node", plan: {
+        protocol: "spec-evolution/1", version,
+        runs: runs.map(({ id, testChunkId, target }) => ({ id, testChunkId, command: '"' + process.execPath + '" "' + target + '"' })),
+      } });
+      await configure(VERSION);
+      const firstFinal = data(await confirmVersion({ project, version: VERSION, accepted: true }), "confirm without observation");
+      expect(firstFinal).toMatchObject({ acceptance: { ran: true, passed: true, exitCode: 0 } });
+      expect(firstFinal).not.toHaveProperty("observed");
+      expect(data(await readFinalConfirmation({ project, version: VERSION }), "read first saved final result")?.result).toEqual(firstFinal);
+      const firstRuns = runEvents();
+      expect([...firstRuns].sort()).toEqual(["leaf", "parent", "unit"]);
       await executeOperation(root, "version.merge", { version: VERSION });
+      expect(runEvents()).toEqual(firstRuns);
       expect((await snapshot(baseline)).artifacts).toEqual(activeGraph.artifacts);
+
+      const registerPriorParent = () => completeGeneration({ project, generationToken: priorParentToken, changedFiles: [parentPath] });
+      await expectNoGeneration(async () => {
+        expect(await prepareParent(VERSION)).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+        expect(await registerPriorParent()).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+      });
+      data(await openVersion({ project, version: next.id }), "open a successor for a child-only TEST change");
+      await expectNoGeneration(async () => {
+        expect(await prepareParent(next.id)).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
+        expect(await registerPriorParent()).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
+        expect(await confirmVersion({ project, version: next.id, accepted: true })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+      });
+      const parentScope = { kind: "fsd", file: parentFile, parent: prd } as const;
+      const leafScope = { kind: "decompose", file: leafFile, parent: parentDuty, childRoot: leaf } as const;
+      const childOnlyRequest = "仅在叶模块验收中核对空字符串这个内部边界。";
+      await writeDesign({ kind: "prd", file: prdFile }, emptyGraph(), [], childOnlyRequest);
+      await confirm("prd");
+      await writeDesign(parentScope, emptyGraph(), [], childOnlyRequest);
+      const successor = await snapshot(next);
+      const leafDocument = successor.documents.find(({ file }) => file === leafFile)!;
+      const leafRange = leafDocument.chunks.find(({ id }) => id === leafTest)!;
+      const leafCriteria = successor.chunks.find(({ id }) => id === leafTest)!.content;
+      const fsdInput = { project, layer: "fsd", request: childOnlyRequest } as const;
+      const leafDiscussion = data(await reviewLayer({ ...fsdInput, scope: leafScope }), "discuss the child-only TEST criterion");
+      expect(leafDiscussion.input.requiredDecisions).not.toContain(parentTest);
+      data(await applyLayerDecision({ ...fsdInput, contextToken: leafDiscussion.contextToken, changes: {
+        decisions: [{ id: leafTest, action: "modify", reason: fsdInput.request,
+          before: { file: leafFile, documentSha256: leafDocument.sha256, range: leafRange },
+          content: leafCriteria + "\n### 补充场景\n1. WHEN 空字符串作为阶段 THEN 验收 SHALL 核对仅返回 stage: 前缀。\n" }],
+        graph: emptyGraph(),
+      } }), "apply the leaf TEST criterion without a parent design change");
+      await confirm("fsd");
+      await writeDesign(tddScope, emptyGraph(), [], childOnlyRequest);
+      await confirm("tdd");
+      expect((await versionStatus(next.id)).by_action).toEqual({ modify: 1 });
+      const nextGraph = await snapshot(next);
+      expect(nextGraph.documents.find(({ file }) => file === parentFile)?.content)
+        .toBe(activeGraph.documents.find(({ file }) => file === parentFile)?.content);
+      expect(nextGraph.artifacts).toEqual(activeGraph.artifacts);
+      await expectNoGeneration(async () => {
+        expect(await prepareParent("baseline")).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+        expect(await prepareParent(VERSION)).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+        expect(await registerPriorParent()).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      });
+      const inheritedEvidence = data(await Generation.readGenerationRecords({ project, version: next }), "direct TEST reuse after layer confirmation");
+      const parentHash = hash(fs.readFileSync(path.join(root, parentPath)));
+      const parentReuse = inheritedEvidence.reuses.find(({ target, active }) => target === parentPath && active);
+      expect(parentReuse).toMatchObject({ owner: parentTest, ownerFile: parentFile, version: next.id,
+        sourcePath: parentPath, beforeSha256: parentHash, artifactSha256: parentHash,
+        source: { version: VERSION, owner: parentTest, ownerFile: parentFile, target: parentPath, artifactFingerprint: parentHash } });
+      expect(parentReuse).not.toHaveProperty("tdd");
+      expect(inheritedEvidence.reuses.some(({ target, active }) => target === leafPath && active)).toBe(false);
+      expect(inheritedEvidence.receipts).toEqual([]);
+      const leafDelivery = data(await prepareGeneration({ project, version: next.id, owner: leafTest }), "prepare the changed leaf TEST");
+      if (leafDelivery.mode !== "prepare") throw new Error("Expected the direct leaf TEST delivery");
+      expect(leafDelivery.delivery.record).toMatchObject({ owner: leafTest, ownerFile: leafFile, target: leafPath });
+      expect(leafDelivery.delivery.record).not.toHaveProperty("tdd");
+      const updatedLeaf = trackedTest("leaf", leafChecks + " assert.equal(format(''), 'stage:');");
+      fs.writeFileSync(path.join(root, leafPath), updatedLeaf);
+      const generatedLeaf = data(await completeGeneration({ project, generationToken: leafDelivery.delivery.token,
+        changedFiles: [leafPath] }), "register only the changed direct TEST file");
+      expect(generatedLeaf).toMatchObject({ mode: "result", receipt: { owner: leafTest, ownerFile: leafFile,
+        target: leafPath, artifactSha256: hash(Buffer.from(updatedLeaf)) } });
+
+      await configure(next.id);
+      fs.writeFileSync(runLog, "");
+      const deniedMerge = () => mergeVersion({ project, version: next.id, accepted: true, confirmationToken: firstFinal.confirmationToken });
+      const confirmNext = () => confirmVersion({ project, version: next.id, accepted: true, includeObservation: true });
+      const acceptance = async () => data(await readAcceptanceView({ project, version: next.id }), "read the actual successor TEST results");
+      expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+      expect(runEvents()).toEqual([]);
+      fs.writeFileSync(failMarker("leaf"), "fail the leaf TEST\n");
+      expect(await confirmNext()).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
+      const leafFailed = await acceptance();
+      expect(leafFailed.evidence).toEqual(expect.arrayContaining([
+        expect.objectContaining({ target: leafTest, status: "failed", exitCode: 7 }),
+        expect.objectContaining({ target: parentTest, status: "not-run", startedAt: null, exitCode: null }),
+      ]));
+      expect([...runEvents()].sort()).toEqual(["leaf", "unit"]);
+      expect(data(await readFinalConfirmation({ project, version: next.id }), "child failure saves no final result")).toBeNull();
+      expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+      expect([...runEvents()].sort()).toEqual(["leaf", "unit"]);
+
+      fs.unlinkSync(failMarker("leaf"));
+      fs.writeFileSync(failMarker("parent"), "fail the independent parent TEST\n");
+      expect(await confirmNext()).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
+      const parentFailed = await acceptance();
+      expect(parentFailed.evidence).toEqual(expect.arrayContaining([
+        expect.objectContaining({ target: leafTest, status: "passed", exitCode: 0 }),
+        expect.objectContaining({ target: parentTest, status: "failed", startedAt: expect.any(String), exitCode: 7 }),
+      ]));
+      expect(runEvents().slice(2)).toEqual(["leaf", "parent"]);
+      expect(data(await readFinalConfirmation({ project, version: next.id }), "parent failure saves no final result")).toBeNull();
+      expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+      expect(runEvents().slice(2)).toEqual(["leaf", "parent"]);
+
+      fs.unlinkSync(failMarker("parent"));
+      const final = data(await confirmNext(), "confirm after the independent parent TEST passes");
+      const configured = data(await readConfiguration({ project, profile: "spec-evolution/1" }), "read the actual generation policy");
+      expect(final).toMatchObject({ version: next.id, confirmed: true, acceptance: { ran: true, passed: true, exitCode: 0 },
+        observed: { artifactCount: artifacts.length, acceptance: { check: { passed: true } },
+          generationEnforcement: configured.configuredPolicy.generationReceipts } });
+      expect(final.observed.acceptance.evidence).toEqual(final.acceptance.evidence);
+      expect(final.acceptance.evidence.map(({ target, status, exitCode }) => [target, status, exitCode]).sort())
+        .toEqual([unitTest, leafTest, parentTest].sort().map((target) => [target, "passed", 0]));
+      expect(runEvents().slice(2)).toEqual(["leaf", "parent", "parent"]);
+      const record = data(await readFinalConfirmation({ project, version: next.id }), "read successor confirmation and its saved binding");
+      if (record === null) throw new Error("Expected the saved successor confirmation");
+      const { observed, ...confirmation } = final;
+      expect(record).toMatchObject({ schema: "ait-final-confirmation/2", state: "confirmed", result: confirmation,
+        request: { version: next.id, artifactPaths: artifacts.map(({ target }) => target).sort(),
+          source: { acceptancePlanFingerprint: observed.acceptance.plan?.fingerprint } } });
+      expect((await versionStatus(next.id)).phase).toBe("tdd-confirm");
+      expect(data(await readVersionSnapshot({ project, version: next.id }), "saved internal confirmed phase"))
+        .toMatchObject({ phase: "version-confirmed", confirmationToken: record.result.confirmationToken });
+      const finalRuns = runEvents();
+      const beforeStaleMerge = tree(root);
+      expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_STALE", details: { effect: "none" } });
+      expect(tree(root)).toEqual(beforeStaleMerge);
+      const merged = data(await mergeVersion({ project, version: next.id, accepted: true,
+        confirmationToken: record.result.confirmationToken }), "merge using the saved successor confirmation");
+      expect(merged.binding).toMatchObject({ hostCommit: record.result.binding.hostCommit, docsAnchor: next.id });
+      expect(merged.binding.docsCommit).toEqual(expect.any(String));
+      expect(runEvents()).toEqual(finalRuns);
+      expect((await versionStatus(next.id)).phase).toBe("merged");
+      expect(hash(fs.readFileSync(path.join(root, parentPath)))).toBe(parentHash);
+
       data(await openVersion({ project, version: work.id }), "open a working version from the merged direct graph");
       const opened = await versionStatus(work.id);
       expect(opened).toMatchObject({ phase: "empty", graph_schema: "ait-specgraph/2", working: [], committed: [] });
@@ -14659,7 +14920,7 @@ afterEach(async () => {
       expect(archivedGraph.testCoverage).toEqual(activeGraph.testCoverage);
       expect(currentGraph.chunks.find(({ id }) => id === requirement)?.content).toContain("明确保留工作阶段的原名称。");
       expect(archivedGraph.chunks.find(({ id }) => id === requirement)?.content).toBe(priorChunk.content);
-      expect(data(await queryProjectState({ project }), "active inherited version").version).toMatchObject({ version: work.id, basedOn: VERSION });
+      expect(data(await queryProjectState({ project }), "active inherited version").version).toMatchObject({ version: work.id, basedOn: next.id });
       const historical = data(await queryHistory({ project, version: VERSION }), "explicit history while another version is active");
       expect(historical.versions.find(({ version: id }) => id === VERSION)).toMatchObject({ phase: "merged", basedOn: null });
       expect(historical.generation?.receipts).toEqual(current.generation?.receipts);

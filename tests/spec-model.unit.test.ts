@@ -643,11 +643,12 @@ function rebuildFile(
   oldFile: Protocol.SpecFile,
   inputs: readonly FixtureChunkInput[],
   newFile = oldFile,
+  header = "",
 ): Specs.Snapshot {
   const next = cloneFixture(snapshot);
   next.documents = next.documents.filter((document) => document.file !== oldFile);
   next.chunks = next.chunks.filter((chunk) => chunk.file !== oldFile);
-  const rebuilt = makeDocumentFixture(newFile, next.version, inputs);
+  const rebuilt = makeDocumentFixture(newFile, next.version, inputs, header);
   next.documents.push(rebuilt.document);
   next.chunks.push(...rebuilt.chunks);
   return rehashSnapshot(next);
@@ -3376,6 +3377,214 @@ describe("unit_spec_model | indexed confirmed graph conversion", () => {
       expect(input).toEqual(before);
     },
   );
+});
+
+describe("unit_spec_model | explicit migration document writes", () => {
+  it.each(["retain", "replace"] as const)("preserves source bytes when migration decisions %s a section", (action) => {
+    const seed = makeCompleteSnapshot(undefined, { kind: "baseline" });
+    const direct = makeDirectGraphSnapshot(makeCompleteSnapshot(seed.project, INDEXED_WORK));
+    const header = "# 模型迁移原始文件头\r\n<!-- 保留原始字节 -->\r\n\r\n";
+    const originalParts = fileInputs(direct, MODEL_TDD).map((part) => ({ ...part, raw: part.raw.replaceAll("\n", "\r\n") }));
+    const legacy = rebuildFile(seed, MODEL_TDD, originalParts, MODEL_TDD, header);
+    const modelParts = originalParts.map((part) => action === "replace" && part.role === "responsibility"
+      ? { ...part, raw: part.raw + "仅更新这个内部设计区段。\r\n" } : part);
+    const oldStorageRoot = "[TDD]-storage";
+    const renamedRoot = "[TDD]-storage_adapter";
+    const oldStorageFile = `tdd/${oldStorageRoot}.md`;
+    const renamedFile = `tdd/${renamedRoot}.md`;
+    const rename = (value: string) => value.replace(oldStorageRoot, renamedRoot);
+    const renamedParts = fileInputs(direct, oldStorageFile).map((part) => ({ ...part, id: rename(part.id),
+      containingChunk: part.containingChunk === null ? null : rename(part.containingChunk), raw: rename(part.raw) }));
+    const productFile = "fsd/[FSD]-product.md";
+    const productTest = "[FSD]-product:TEST";
+    const productTestTarget = "tests/product-module.test.ts";
+    const replaceProductTarget = (part: FixtureChunkInput): FixtureChunkInput => part.id === productTest
+      ? { ...part, raw: part.raw.replace("tests/product.test.ts", productTestTarget) } : part;
+    const model = makeDocumentFixture(MODEL_TDD, direct.version, modelParts, header);
+    const storage = makeDocumentFixture(renamedFile, direct.version, renamedParts);
+    const product = makeDocumentFixture(productFile, direct.version, fileInputs(direct, productFile).map(replaceProductTarget));
+    const replacedFiles = new Set([MODEL_TDD, oldStorageFile, productFile]);
+    // Change the renamed TDD's document, graph endpoints, and artifact owners together.
+    const target = rehashSnapshot({
+      ...direct,
+      documents: [...direct.documents.filter(({ file }) => !replacedFiles.has(file)), model.document, storage.document, product.document],
+      chunks: [...direct.chunks.filter(({ file }) => !replacedFiles.has(file)), ...model.chunks, ...storage.chunks, ...product.chunks],
+      edges: direct.edges.map(({ src, dst, rel }) => ({ src: rename(src), dst: rename(dst), rel })),
+      artifacts: direct.artifacts.map(({ owner, target: path }) => ({
+        owner: rename(owner), target: owner === productTest ? productTestTarget : path,
+      })),
+      testCoverage: direct.testCoverage.map((coverage) => ({
+        ...coverage, test: rename(coverage.test), subjects: coverage.subjects.map(rename), unitTargets: coverage.unitTargets.map(rename),
+      })),
+    });
+    const oldTestDesigns = new Map<string, string>([
+      ["[TDD]-product_module_tests", productTest],
+      ["[TDD]-model_module_tests", MODEL_MODULE_TEST],
+      ["[TDD]-storage_module_tests", "[FSD]-product-storage:TEST"],
+    ]);
+    const successor = (id: string) => oldTestDesigns.get(id.split(":")[0]!) ?? rename(id);
+
+    const { policy, profileState } = makeMaterializedMutation(legacy);
+    const profile = { policy, profileState };
+    const baseline = captureConversionView(legacy, profile, null);
+    const sourceArtifacts = legacy.artifacts.map(({ target: path, owner }) => ({ path, owner, sha256: rawSha256(`original bytes for ${path}\n`) }));
+    const migration: NonNullable<Specs.Snapshot["migration"]> = {
+      protocol: "spec-migration/1", sourceProfile: legacy.profile, sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2",
+      baselineFingerprint: baseline.revision, sourceDocuments: legacy.documents, sourceChunks: legacy.chunks,
+      sourceEdges: legacy.edges, sourceTestCoverage: legacy.testCoverage, sourceInterfaceExports: legacy.interfaceExports,
+      sourceDependencyUses: legacy.dependencyUses, artifacts: sourceArtifacts, auxiliaryFiles: [],
+      dispositions: { protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [] },
+      observation: { revision: baseline.mutationRevision, hostCommit: "fixture-host", docsCommit: "fixture-docs",
+        specRevision: baseline.revision, configRevision: policy.fingerprint },
+      expectedArtifacts: sourceArtifacts.map(({ path, sha256 }) => ({ path, sha256 })), authorizedEffects: [],
+      artifactStates: sourceArtifacts.map(({ path, sha256 }) => ({ sourcePath: path, beforeSha256: sha256,
+        currentSha256: sha256, targetOwnerChunk: null, action: "regenerate", status: "pending", evidenceId: null })),
+    };
+    const empty = rehashSnapshot({ ...target, documents: [], chunks: [], edges: [], artifacts: [], testCoverage: [], dependencyUses: [] });
+    const layout = layoutFor(INDEXED_WORK, true);
+    const originVersion = { kind: "version", id: "v0.1" } as const;
+    const originalRoot = layoutFor(originVersion).documentsRoot;
+    const originalPath = (file: Protocol.SpecFile) => `${originalRoot}/${file}`;
+    const baselinePath = (file: Protocol.SpecFile) => `${layoutFor(legacy.version).documentsRoot}/${file}`;
+    const workPath = (file: Protocol.SpecFile) => `${layout.documentsRoot}/${file}`;
+    const opening = captureConversionView(empty, profile, null, undefined, migration);
+    const absent = (path: Protocol.ProjectPath): docModelSchemas.IndexedPhysical => ({ path, before: { state: "absent" } });
+    const originals = legacy.documents;
+    const openingBytes = expectOk(docModelSchemas.encodeMigrationStorage(migration, originals), "encode source-bound opening");
+    const refs = expectOk(docModelSchemas.readMigrationSourceReferences(JSON.parse(Buffer.from(openingBytes).toString("utf8"))),
+      "read opening's immutable references");
+    const opened: docModelSchemas.IndexedViewInput = {
+      ...opening,
+      scope: { ids: [], files: target.documents.map(({ file }) => file) },
+      physical: [
+        ...opening.physical.map((entry) => entry.path === layout.migrationPath
+          ? { path: entry.path, before: { state: "loaded" as const, sha256: rawSha256(openingBytes) } } : entry),
+        ...target.documents.map(({ file }) => absent(workPath(file))),
+        ...originals.map(({ file, sha256 }) => ({ path: originalPath(file), before: { state: "loaded" as const, sha256 } })),
+      ],
+      migrationSourceReferences: refs,
+      migrationSourceOrigins: refs.map((ref) => ({ ...ref, originPath: originalPath(ref.file), originVersion })),
+    };
+    let working = { ...opened, ...expectOk(docModelSchemas.hashIndexedRevisions(opened), "bind opening originals") };
+    const batches: Specs.ChangeBatch[] = [];
+    let savedMigration: unknown;
+    for (const layer of ["prd", "fsd", "tdd"] as const) {
+      const graph = emptyGraphDelta();
+      const documents = target.documents.filter(({ file }) => file.startsWith(`${layer}/`));
+      const ids = new Set(target.chunks.filter((chunk) => chunk.layer === layer).map(({ id }) => id));
+      graph.add = target.edges.filter(({ dst }) => ids.has(dst));
+      graph.artifactBindings.set = target.artifacts.filter(({ owner }) => ids.has(owner));
+      if (layer === "fsd") graph.dependencyUses.set = target.dependencyUses;
+      if (layer === "tdd") graph.testCoverage.set = target.testCoverage;
+      const decisions: Specs.Decision[] = [];
+      for (const { file } of documents) {
+        let after: Protocol.ChunkId | null = null;
+        for (const { id, role, raw, containingChunk } of fileInputs(target, file)) {
+          graph.nodes.set.push({ id, file, layer, role, containingChunk });
+          decisions.push({ id, action: "add", content: raw, placement: { file, after }, reason: "accept the migrated chunk" });
+          after = id;
+        }
+      }
+      const dispositions: NonNullable<Specs.ChangeSet["migration"]> = {
+        protocol: "spec-migration/1", auxiliary_files: [],
+        chunks: legacy.chunks.filter((chunk) => chunk.layer === layer).map(({ id, content, source }) => {
+          const targetId = successor(id);
+          const carried = id === targetId && target.chunks.some((chunk) => chunk.id === targetId && chunk.content === content);
+          return { source_id: id, before_hash: source.sha256, action: carried ? "retain" : "replace",
+            target_ids: [targetId], reason: "bind the original chunk to its accepted target" };
+        }),
+        artifacts: layer === "tdd" ? sourceArtifacts.map(({ path, owner, sha256 }) => ({
+          source_path: path, before_sha256: sha256, action: "reuse", target_owner_chunk: successor(owner), reason: "reuse the original artifact",
+        })) : [],
+      };
+      const prior = cloneFixture(working);
+      const proposal = expectOk(proposeSpecChange({ before: working, changes: { decisions, graph, migration: dispositions },
+        validation: { ...indexedValidation(working), stage: layer, pendingAllowed: layer !== "tdd" } }), `accept ${layer} migration`);
+      expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+      expect(proposal.batch).not.toBeNull();
+      batches.push(proposal.batch!);
+      const expectedFiles = layer === "prd" ? [] : layer === "fsd" ? documents.map(({ file }) => file)
+        : action === "retain" ? [renamedFile] : [MODEL_TDD, renamedFile];
+      const writes = proposal.writes.changes;
+      expect(writes.filter(({ path }) => path.startsWith(`${layout.documentsRoot}/`))).toEqual(expectedFiles.sort().map((file) => ({
+        path: workPath(file), action: "write", before: { state: "absent" },
+        bytes: new Uint8Array(Buffer.from(target.documents.find((document) => document.file === file)!.content, "utf8")),
+      })));
+      const record = writes.find(({ path }) => path === layout.migrationPath);
+      if (record?.action !== "write") throw new Error(`Missing accepted ${layer} migration record`);
+      savedMigration = JSON.parse(Buffer.from(record.bytes).toString("utf8"));
+      expect(working).toEqual(prior);
+      working = proposal.after;
+    }
+    const effective = working.documents.find(({ file }) => file === MODEL_TDD)!;
+    const original = originals.find(({ file }) => file === MODEL_TDD)!;
+    const modelContent = header + modelParts.map(({ raw }) => raw).join("");
+    expect(effective).toMatchObject({ content: modelContent, headerEndByte: Buffer.byteLength(header, "utf8"), sha256: rawSha256(modelContent) });
+    expect(effective.chunks.map(({ id }) => id)).toEqual(original.chunks.map(({ id }) => id));
+    for (const part of modelParts.filter(({ role }) => role !== "responsibility")) {
+      const range = effective.chunks.find(({ id }) => id === part.id)!;
+      expect(range.sha256).toBe(original.chunks.find(({ id }) => id === part.id)?.sha256);
+      expect(Buffer.from(effective.content).subarray(range.startByte, range.endByte)).toEqual(Buffer.from(part.raw));
+    }
+    expect(working.origins).toContainEqual({ file: MODEL_TDD, path: action === "retain" ? originalPath(MODEL_TDD) : workPath(MODEL_TDD) });
+    expect(working.origins).toContainEqual({ file: renamedFile, path: workPath(renamedFile) });
+    expect(working.graph.nodes.find(({ id }) => id === renamedRoot)?.file).toBe(renamedFile);
+    expect(working.graph.nodes.some(({ id }) => id === oldStorageRoot)).toBe(false);
+    expect(working.graph.artifacts).toEqual(expect.arrayContaining([
+      { owner: renamedRoot, target: "src/storage.ts" },
+      { owner: `${renamedRoot}:TEST`, target: "tests/storage-unit.test.ts" },
+    ]));
+    expect(working.graph.artifacts.some(({ owner }) => owner === oldStorageRoot || owner === `${oldStorageRoot}:TEST`)).toBe(false);
+    expect(working.graph.edges.filter(({ rel, src }) => rel === "details" && src === "[FSD]-product-storage:repository"))
+      .toEqual([{ src: "[FSD]-product-storage:repository", dst: renamedRoot, rel: "details" }]);
+
+    const graph = emptyGraphDelta();
+    const coverage = target.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!;
+    graph.testCoverage.set = [{ ...coverage, requiredRuns: [...coverage.requiredRuns, { id: "module_model_additional", scenario: MODEL_MODULE_TEST }] }];
+    const graphOnly = expectOk(proposeSpecChange({ before: working, changes: { decisions: [], graph },
+      validation: indexedValidation(working) }), "accept a test coverage change without rewriting Markdown");
+    expect(graphOnly.report).toMatchObject({ passed: true, issues: [] });
+    expect(graphOnly.writes.changes.map(({ path }) => path)).toEqual([layout.graphPath, layout.historyPath!].sort());
+    expect(graphOnly.after.index).toEqual(working.index);
+    expect(graphOnly.after.origins).toEqual(working.origins);
+    expect(graphOnly.batch?.changes).toEqual({ decisions: [], graph });
+    expect(graphOnly.after.history?.batches.slice(0, -1)).toEqual(batches);
+
+    const withTarget: docModelSchemas.IndexedViewInput = { ...baseline,
+      physical: [...baseline.physical, absent(baselinePath(renamedFile))], scope: { ids: [], files: [...baseline.scope.files, renamedFile] } };
+    const last = graphOnly.after;
+    const confirmed: Specs.Confirmation = { semanticRevision: last.revision, storageFingerprint: last.storageFingerprint,
+      policyFingerprint: policy.fingerprint, historyFingerprint: last.historyFingerprint, reportFingerprint: graphOnly.report.fingerprint,
+      evidenceFingerprint: expectOk(hashEvidence({ protocol: "spec-evidence/1", semanticRevision: last.revision,
+        policyFingerprint: policy.fingerprint, checks: [] }), "bind confirmation evidence") };
+    const promotion = expectOk(proposeConfirmedPromotion({
+      baseline: { ...withTarget, ...expectOk(docModelSchemas.hashIndexedRevisions(withTarget), "bind the absent baseline rename target") },
+      working: last, confirmed, changes: [...batches, graphOnly.batch!],
+    }), "promote the exact accepted migration batches");
+    expect(promotion.report.passed).toBe(true);
+    expect(promotion.after.index).toEqual(last.index);
+    expect(promotion.after.graph).toEqual(last.graph);
+    const changedBaselineFiles = [productFile, MODEL_FSD, "fsd/[FSD]-product-storage.md", renamedFile,
+      oldStorageFile, ...legacy.documents.filter(({ file }) => file.endsWith("_module_tests.md")).map(({ file }) => file)];
+    if (action === "replace") changedBaselineFiles.push(MODEL_TDD);
+    expect(promotion.writes.changes.map(({ path }) => path).filter((path) => path.startsWith(`${layoutFor(legacy.version).documentsRoot}/`)))
+      .toEqual(changedBaselineFiles.map(baselinePath).sort());
+    expect(promotion.writes.changes.find(({ path }) => path === baselinePath(MODEL_TDD)))
+      .toEqual(action === "retain" ? undefined : { path: baselinePath(MODEL_TDD), action: "write",
+        before: { state: "loaded", sha256: original.sha256 }, bytes: new Uint8Array(Buffer.from(modelContent, "utf8")) });
+    expect(promotion.writes.changes.find(({ path }) => path === baselinePath(oldStorageFile))).toMatchObject({ action: "delete" });
+    expect(promotion.writes.changes.find(({ path }) => path === baselinePath(renamedFile))).toMatchObject({ action: "write",
+      bytes: new Uint8Array(Buffer.from(renamedParts.map(({ raw }) => raw).join(""), "utf8")) });
+    const originalReferences = expectOk(docModelSchemas.readMigrationSourceReferences(savedMigration), "read stored historical references");
+    expect(originalReferences).toContainEqual({ file: MODEL_TDD, version: legacy.version, sha256: original.sha256 });
+    const historical = expectOk(docModelSchemas.decodeMigrationStorage(savedMigration, originals), "read the stored original migration source");
+    expect(historical.sourceDocuments.find(({ file }) => file === MODEL_TDD)).toEqual(original);
+    expect(historical.sourceDocuments.find(({ file }) => file === oldStorageFile)).toEqual(originals.find(({ file }) => file === oldStorageFile));
+    expect(historical.sourceEdges).toEqual(expect.arrayContaining(legacy.edges));
+    expect(expectFailure(docModelSchemas.decodeMigrationStorage(savedMigration, originals.filter(({ file }) => file !== MODEL_TDD)),
+      "refuse a missing original even after promotion")).toMatchObject({ code: "SOURCE_MISSING",
+      details: { issues: [expect.objectContaining({ file: MODEL_TDD })] } });
+  });
 });
 
 describe("direct graph proposal", () => {

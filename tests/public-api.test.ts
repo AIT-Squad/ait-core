@@ -1877,7 +1877,7 @@ process.stdout.write(JSON.stringify({profile:'spec-evolution/1',merged:true,arti
     expect(actual).toEqual({ profile: "spec-evolution/1", merged: true, artifacts: 2, requiredRuns: 3 });
   }, 510_000);
 
-  it("generates and previews independent files for the three /2 owners through the public package and CLI", async () => {
+  it("enforces active-version gates and independently executes the three /2 owner kinds through the public package and CLI", async () => {
     const cwd = directory();
     const carriers = directory();
     const graph = trackedApiGraph();
@@ -1886,10 +1886,10 @@ const { createCoreApi, dispatch } = await import(entry);
 const { spawnSync } = await import('node:child_process');
 const { fileURLToPath } = await import('node:url');
 const bin = fileURLToPath(new URL('./bin.js', entry));
-function cli(args) {
+function cli(args, expectedStatus = 0) {
   const result = spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', windowsHide: true, timeout: 20_000 });
   assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, expectedStatus, result.stderr + result.stdout);
   const lines = result.stdout.trimEnd().split(/\r?\n/u);
   assert.equal(lines.length, 1, result.stdout);
   return JSON.parse(lines[0]);
@@ -1900,18 +1900,25 @@ const refused = (result, code) => {
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.code, code, JSON.stringify(result));
   assert.ok(result.error);
+  assert.equal(Object.hasOwn(result, 'data'), false);
 };
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const version = 'v1.0';
 const prd = '[PRD]-owned_files', fsd = '[FSD]-owned_files', tdd = '[TDD]-owned_files';
-const requirement = prd + ':generation', implementation = fsd + ':implementation';
-const moduleTest = fsd + ':TEST', unitTest = tdd + ':TEST';
+const childName = 'implementation';
+const requirement = prd + ':generation', implementation = fsd + ':' + childName, child = fsd + '-' + childName;
+const leaf = child + ':greeting';
+const moduleTest = fsd + ':TEST', childTest = child + ':TEST', unitTest = tdd + ':TEST';
 const spec = (layer, id) => layer + '/' + id + '.md';
-const fsdFile = spec('fsd', fsd), tddFile = spec('tdd', tdd);
+const fsdFile = spec('fsd', fsd), childFile = spec('fsd', child), tddFile = spec('tdd', tdd);
 const specPath = file => path.join('project-docs', 'versions', version, file);
 const target = 'src/owned_files.mjs';
 const moduleTarget = 'tests/owned_files.module.test.mjs';
+const childTarget = 'tests/owned_files.child.test.mjs';
 const unitTarget = 'tests/owned_files.unit.test.mjs';
+const moduleContract = 'export function moduleGreeting(): string;';
+const childContract = 'export function childGreeting(): string;';
+const internalClause = '生成包含雪字的固定问候。';
 const snapshot = () => {
   const rows = [];
   const visit = folder => {
@@ -1926,23 +1933,48 @@ const snapshot = () => {
 };
 const moduleCoverage = { test_chunk: moduleTest, kind: 'module', subjects: [implementation],
   child_tests: [], unit_targets: [], test_tdd_roots: [], runs: [{ id: 'owned_module', scenario_chunk: null }] };
+const childCoverage = { test_chunk: childTest, kind: 'module', subjects: [leaf],
+  child_tests: [], unit_targets: [], test_tdd_roots: [], runs: [{ id: 'owned_child', scenario_chunk: null }] };
 const unitCoverage = { test_chunk: unitTest, kind: 'unit', subjects: [tdd],
   child_tests: [], unit_targets: [], test_tdd_roots: [], runs: [{ id: 'owned_unit', scenario_chunk: null }] };
 const binding = (owner_chunk, target_file) => ({ owner_chunk, target_file });
+const selectOwner = id => id === tdd ? { tddRootId: id } : { ownerChunkId: id };
+async function assertPreparationGate(code, requestedVersion) {
+  const before = snapshot(), carrierEntries = fs.readdirSync(carrierRoot).sort();
+  for (const id of [tdd, moduleTest, unitTest]) {
+    const specification = requestedVersion === undefined ? {} : { version: requestedVersion };
+    const argv = requestedVersion === undefined ? [] : ['--version', requestedVersion];
+    const result = await core.delivery.prepare({ ...selectOwner(id), ...specification });
+    refused(result, code);
+    assert.deepEqual(cli(['codegen', 'prepare', id, ...argv], 1), result);
+  }
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(fs.readdirSync(carrierRoot).sort(), carrierEntries);
+}
+async function assertReceiptGate(generationToken, code) {
+  const before = snapshot(), carrierEntries = fs.readdirSync(carrierRoot).sort();
+  const result = await core.generation.registerReceipt({ generationToken });
+  refused(result, code);
+  assert.deepEqual(cli(['codegen', 'receipt', '--generation-token', generationToken], 1), result);
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(fs.readdirSync(carrierRoot).sort(), carrierEntries);
+}
 async function apply(layer, id, parent, chunks, edges, artifacts = [], tests = []) {
   const file = spec(layer, id);
-  const intent = parent === null ? { id } : { id, parent };
+  const decomposing = id === child;
+  const create = decomposing ? core.fsd.decompose : core[layer].create;
+  const intent = decomposing ? { parentSplit: parent, childRootId: id } : parent === null ? { id } : { id, parent };
   const base = { protocol: 'spec-evolution/1', ...(layer === 'prd' ? { userRequest: '管理普通文件、模块验收和文件单测的独立交付。' } : {}) };
-  const context = value(await core[layer].create({ ...intent, evolution: { ...base, kind: 'analyze' } }));
+  const context = value(await create({ ...intent, evolution: { ...base, kind: 'analyze' } }));
   assert.equal(context.mode, 'discussion-context');
   const graph = structuredClone(emptyGraph);
   graph.nodes.set = chunks.map(([chunk, role]) => ({ id: chunk, file, layer, role, containing_chunk: chunk === id ? null : id }));
   graph.add = edges;
   graph.artifacts.set = artifacts;
   graph.tests.set = tests;
-  const decisions = chunks.map(([chunk, , title, body], index) => ({ id: chunk, action: 'add',
+  const decisions = chunks.map(([chunk, , title, body, contract], index) => ({ id: chunk, action: 'add',
     reason: '建立该规格文件的实际责任与独立测试判据。', placement: { file, after_chunk: index === 0 ? null : chunks[index - 1][0] },
-    content: '<!-- @id:' + chunk + ' -->\n## ' + title + '\n' + body + '\n' + (layer === 'fsd' ? '### 对外接口\n\n' : ''),
+    content: '<!-- @id:' + chunk + ' -->\n## ' + title + '\n' + body + '\n' + (layer === 'fsd' ? '\n### 对外接口\n' + (contract ?? '') + '\n' : ''),
   }));
   const args = { ...intent, contextToken: context.context_token, evolution: { ...base, kind: 'apply', graph, decisions } };
   if (layer === 'tdd') {
@@ -1958,9 +1990,14 @@ async function apply(layer, id, parent, chunks, edges, artifacts = [], tests = [
     });
     assert.deepEqual(snapshot(), before);
   }
-  const written = value(await core[layer].create(args));
+  const written = value(await create(args));
   assert.equal(written.mode, 'written');
   assert.deepEqual(written.evolution.decisions, decisions.map(({ id, action }) => ({ id, action })));
+  if (decomposing) {
+    assert.equal(written.file, file);
+    assert.deepEqual({ src: written.src, dst: written.dst, rel: written.rel }, edges[0]);
+    return;
+  }
   assert.deepEqual(written.edges, edges);
 
   // The result includes graph changes as well as accepted Markdown decisions.
@@ -1974,7 +2011,12 @@ async function apply(layer, id, parent, chunks, edges, artifacts = [], tests = [
 }
 value(await core.project.init({ name: 'owned_files' }));
 assert.equal(value(await core.governance.getPolicy()).capabilities.direct_test_artifacts, 1);
+for (const key of ['TMP', 'TEMP', 'TMPDIR']) process.env[key] = carrierRoot;
+assert.equal(value(await core.session.get()).active_version, null);
+await assertPreparationGate('NO_ACTIVE_VERSION');
+await assertReceiptGate('not-issued', 'NO_ACTIVE_VERSION');
 assert.equal(value(await core.version.create({ version })).graph_schema, 'ait-specgraph/2');
+assert.equal(value(await core.session.get()).active_version, version);
 await apply('prd', prd, null, [
   [prd, 'root', '独立制品交付', '交付一份实现和两份独立测试。'],
   [requirement, 'responsibility', '核验三类交付', '**用户故事:** 作为开发者，我希望分别核验实现和测试，以便确定每份文件的属主。\n#### 验收标准\n1. WHEN 登记实际制品 THEN 系统 SHALL 返回所选文件的唯一属主。'],
@@ -1983,40 +2025,112 @@ assert.equal(value(await core.prd.confirm()).phase, 'prd-confirm');
 const prdPath = specPath(spec('prd', prd));
 const confirmedPrd = fs.readFileSync(prdPath);
 await apply('fsd', fsd, prd, [
-  [fsd, 'root', '问候模块', '提供 Unicode 问候。'],
-  [implementation, 'responsibility', '问候实现', '生成包含雪字的固定问候。'],
+  [fsd, 'root', '问候模块', 'moduleGreeting 无参数，返回 Unicode 问候。传入参数时抛出 TypeError。', moduleContract],
+  [implementation, 'responsibility', '问候协作', 'childGreeting 无参数，返回 Unicode 问候。传入参数时抛出 TypeError。', childContract],
   [moduleTest, 'test', '模块验收', [
     '#### 验收标准',
-    '1. GIVEN 文件单测已通过且模块测试导入实际实现 WHEN 执行模块验收 THEN 实现 SHALL 导出包含 Unicode 字符 雪 的 greeting。',
-    '2. WHEN greeting 不包含字符 雪 THEN 模块验收 SHALL 以失败退出。',
+    '1. GIVEN 子模块验收已通过 WHEN 独立执行本模块验收 THEN moduleGreeting SHALL 返回包含 Unicode 字符 雪的问候。',
+    '2. WHEN 调用 moduleGreeting 时传入参数 THEN 接口 SHALL 抛出 TypeError。',
   ].join('\n')],
 ], [{ src: prd, dst: fsd, rel: 'derives' }], [binding(moduleTest, moduleTarget)], [moduleCoverage]);
+await apply('fsd', child, implementation, [
+  [child, 'root', '问候子模块', '提供可独立验收的 Unicode 问候。'],
+  [leaf, 'responsibility', '问候实现', internalClause],
+  [childTest, 'test', '子模块验收', [
+    '#### 验收标准',
+    '1. GIVEN 文件单测已通过 WHEN 子模块独立验收 THEN childGreeting SHALL 返回由空白分隔的两个非空项。',
+    '2. WHEN 调用 childGreeting 时传入参数 THEN 接口 SHALL 抛出 TypeError。',
+  ].join('\n')],
+], [{ src: implementation, dst: child, rel: 'decomposes' }], [binding(childTest, childTarget)], [
+  childCoverage, { ...moduleCoverage, child_tests: [childTest] },
+]);
+// Acknowledge the parent's updated execution prerequisite in the same FSD layer.
+const fsdIntent = { id: fsd, parent: prd };
+const fsdContext = value(await core.fsd.create({ ...fsdIntent, evolution: { protocol: 'spec-evolution/1', kind: 'analyze' } }));
+value(await core.fsd.create({ ...fsdIntent, contextToken: fsdContext.context_token,
+  evolution: { protocol: 'spec-evolution/1', kind: 'apply', graph: emptyGraph, decisions: [] } }));
 assert.deepEqual(fs.readFileSync(prdPath), confirmedPrd);
-assert.equal(value(await core.fsd.confirm()).phase, 'fsd-confirm');
+const review = value(await core.fsd.confirm({ reviewContext: true }));
+assert.deepEqual(review.targets.map(item => item.target_chunk).sort(), [fsd, implementation].sort());
+const reviewItems = review.targets.map(item => {
+  const api = item.target_chunk === fsd ? 'moduleGreeting' : 'childGreeting';
+  const signature = 'export function ' + api + '(';
+  const source = review.sources.find(entry => entry.chunk_id === item.target_chunk && entry.content.includes(signature));
+  assert.ok(source, item.target_chunk);
+  const line = source.content.split('\n').findIndex(text => text.includes(signature)) + 1;
+  assert.ok(line > 0, item.target_chunk);
+  const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
+  return { targetChunk: item.target_chunk, sourceFingerprint: item.source_fingerprint,
+    checks: item.criteria.map(criterion => ({ criterion, verdict: 'supported',
+      rationale: api + ' 明确无参数、返回字符串，输入多余参数时抛出 TypeError。', anchors: [anchor] })),
+    scenarios: item.required_scenario_kinds.map(kind => {
+      const rejected = kind === 'invalid_input';
+      return { id: kind, kind, api, inputJson: JSON.stringify(rejected ? [1] : []),
+        expectedResultJson: JSON.stringify(rejected ? { error: 'TypeError' } : '雪 🧪'),
+        continuation: rejected ? '移除参数后重试。' : '直接使用返回的问候字符串。', basis: [anchor] };
+    }),
+  };
+});
+assert.equal(value(await core.fsd.confirm({ review: { protocol: 'interface-review/1', mutationId: 'owned-files-fsd-review',
+  requestFingerprint: review.request_fingerprint, reviewer: { kind: 'model', identity: 'public-module-consumer' },
+  items: reviewItems } })).phase, 'fsd-confirm');
 const confirmedFsd = fs.readFileSync(specPath(fsdFile));
-await apply('tdd', tdd, implementation, [
-  [tdd, 'root', '问候文件', '导出常量 greeting，值为 雪 🧪。'],
+await apply('tdd', tdd, leaf, [
+  [tdd, 'root', '问候文件', '导出常量 greeting 和两个公开函数 moduleGreeting、childGreeting。两个函数无参数，返回 雪 🧪；传入参数时抛出 TypeError。'],
   [unitTest, 'test', '文件单测', [
     '#### 验收标准',
     '1. GIVEN 已生成的普通制品可导入 WHEN 运行独立文件单测 THEN greeting SHALL 精确等于 "雪 🧪"。',
     '2. WHEN greeting 不等于 "雪 🧪" THEN 文件单测 SHALL 以失败退出。',
   ].join('\n')],
-], [{ src: implementation, dst: tdd, rel: 'details' }], [binding(tdd, target), binding(unitTest, unitTarget)],
-  [unitCoverage, { ...moduleCoverage, unit_targets: [unitTest] }]);
+], [{ src: leaf, dst: tdd, rel: 'details' }], [binding(tdd, target), binding(unitTest, unitTarget)],
+  [unitCoverage, { ...childCoverage, unit_targets: [unitTest] }]);
 assert.deepEqual(fs.readFileSync(specPath(fsdFile)), confirmedFsd);
 assert.deepEqual(fs.readFileSync(prdPath), confirmedPrd);
+assert.equal(value(await core.version.status({ version })).phase, 'tdd-creating');
+await assertPreparationGate('TDD_NOT_CONFIRMED', version);
+await assertReceiptGate('not-issued', 'TDD_NOT_CONFIRMED');
 assert.equal(value(await core.tdd.confirm()).phase, 'tdd-confirm');
 const versionStatus = value(await core.version.status({ version }));
 assert.equal(versionStatus.phase, 'tdd-confirm');
 assert.equal(versionStatus.graph_schema, 'ait-specgraph/2');
 assert.deepEqual(value(await dispatch(['version', 'status', version])), versionStatus);
+await assertPreparationGate('VERSION_NOT_FOUND', 'v99.0');
+await assertPreparationGate('PHASE_NOT_OPEN', 'baseline');
 
+const runTrace = path.join(carrierRoot, 'acceptance-runs.txt');
+const failureControl = path.join(carrierRoot, 'fail-run.txt');
+const observedRuns = () => fs.existsSync(runTrace) ? fs.readFileSync(runTrace, 'utf8').trimEnd().split('\n') : [];
+const script = (id, api, assertion) => [
+  'import test from "node:test";',
+  'import assert from "node:assert/strict";',
+  'import fs from "node:fs";',
+  'import { ' + api + ' } from "../src/owned_files.mjs";',
+  'test(' + JSON.stringify(id) + ', () => {',
+  '  fs.appendFileSync(' + JSON.stringify(runTrace) + ', ' + JSON.stringify(id + '\n') + ');',
+  '  ' + assertion,
+  '  const control = ' + JSON.stringify(failureControl) + ';',
+  '  if (fs.existsSync(control)) assert.notEqual(fs.readFileSync(control, "utf8"), ' + JSON.stringify(id) + ');',
+  '});',
+].join('\n') + '\n';
+const moduleRun = 'owned_module', childRun = 'owned_child', unitRun = 'owned_unit';
+const implementationCode = [
+  'export const greeting = "雪 🧪";',
+  'export function childGreeting(...args) {',
+  '  if (args.length) throw new TypeError("childGreeting takes no arguments");',
+  '  return greeting;',
+  '}',
+  'export function moduleGreeting(...args) {',
+  '  if (args.length) throw new TypeError("moduleGreeting takes no arguments");',
+  '  return childGreeting();',
+  '}',
+].join('\n') + '\n';
 const cases = [
-  [tdd, tddFile, 'tdd-root', target, 'export const greeting = "雪 🧪";\n'],
-  [moduleTest, fsdFile, 'fsd-test', moduleTarget,
-    'import assert from "node:assert/strict";\nimport { greeting } from "../src/owned_files.mjs";\nassert.match(greeting, /雪/u);\n'],
-  [unitTest, tddFile, 'tdd-test', unitTarget,
-    'import assert from "node:assert/strict";\nimport { greeting } from "../src/owned_files.mjs";\nassert.equal(greeting, "雪 🧪");\n'],
+  [tdd, tddFile, 'tdd-root', target, implementationCode],
+  [moduleTest, fsdFile, 'fsd-test', moduleTarget, script(moduleRun, 'moduleGreeting',
+    'assert.match(moduleGreeting(), /雪/u); assert.throws(() => moduleGreeting(1), TypeError);')],
+  [unitTest, tddFile, 'tdd-test', unitTarget, script(unitRun, 'greeting', 'assert.equal(greeting, "雪 🧪");')],
+  [childTest, childFile, 'fsd-test', childTarget, script(childRun, 'childGreeting',
+    'assert.equal(childGreeting().trim().split(/\\s+/u).length, 2); assert.throws(() => childGreeting(1), TypeError);')],
 ];
 function assertOwner(result, [id, file, kind, artifact]) {
   assert.deepEqual([result.owner_chunk_id, result.owner_file, result.owner_kind, result.target_file], [id, file, kind, artifact]);
@@ -2028,15 +2142,27 @@ const mixed = { version, tddRootId: tdd, ownerChunkId: unitTest };
 refused(await core.delivery.prepare(mixed), 'USAGE_ERROR');
 refused(await core.delivery.prepare({ version }), 'USAGE_ERROR');
 refused(await core.delivery.prepare({ version, tddRootId: unitTest }), 'USAGE_ERROR');
-refused(await core.delivery.prepare({ version, ownerChunkId: fsd }), 'SPEC_INVALID');
+const invalidModuleOwner = await core.delivery.prepare({ version, ownerChunkId: fsd });
+refused(invalidModuleOwner, 'SPEC_INVALID');
+assert.deepEqual(cli(['codegen', 'prepare', fsd, '--version', version], 1), invalidModuleOwner);
 refused(await core.generation.status(mixed), 'USAGE_ERROR');
 refused(await core.version.revert({ version, preview: true,
   rollback: { kind: 'artifacts', tddRootIds: [tdd], ownerChunkIds: [unitTest] } }), 'USAGE_ERROR');
 assert.deepEqual(snapshot(), unchanged);
 const exported = value(await core.graph.export({ version }));
+const chunkByUri = new Map(exported.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
+assert.equal(chunkByUri.size, exported.specs.length);
+const exportedRelations = exported.edges.map(({ src, dst, rel }) => {
+  assert.ok(chunkByUri.has(src), src);
+  assert.ok(chunkByUri.has(dst), dst);
+  return [chunkByUri.get(src), chunkByUri.get(dst), rel];
+});
+assert.deepEqual(exportedRelations.sort(), [
+  [prd, fsd, 'derives'], [implementation, child, 'decomposes'], [leaf, tdd, 'details'],
+].sort());
 for (const [id, file, kind, artifact] of cases) {
   const spec = exported.specs.find(({ chunk_id }) => chunk_id === id);
-  const parent = kind === 'fsd-test' ? fsd : kind === 'tdd-test' ? tdd : null;
+  const parent = kind === 'tdd-root' ? null : id.slice(0, -':TEST'.length);
   assert.equal(spec.file, file);
   assert.equal(spec.type, kind === 'fsd-test' ? 'fsd' : 'tdd');
   assert.equal(spec.metadata.role, parent === null ? 'root' : 'test');
@@ -2046,12 +2172,16 @@ for (const [id, file, kind, artifact] of cases) {
 const initial = value(await core.generation.status({ version }));
 assert.deepEqual(initial.items.map(item => item.owner_chunk_id).sort(), cases.map(([id]) => id).sort());
 assert.deepEqual(snapshot(), unchanged);
-for (const key of ['TMP', 'TEMP', 'TMPDIR']) process.env[key] = carrierRoot;
+const tokens = new Map();
 for (const row of cases) {
   const [id, file, kind, artifact, body] = row;
   const selected = initial.items.find(item => item.owner_chunk_id === id);
   assertOwner(selected, row);
-  const memory = value(await core.delivery.prepare({ version, ownerChunkId: selected.owner_chunk_id }));
+  const firstMemory = value(await core.delivery.prepare({ ownerChunkId: selected.owner_chunk_id }));
+  const pointer = value(cli(['codegen', 'prepare', id, '--version', version]));
+  const memory = kind === 'tdd-root' ? value(await core.delivery.prepare({ tddRootId: id })) : firstMemory;
+  assertOwner(firstMemory, row);
+  assert.equal(firstMemory.content, memory.content);
   assertOwner(memory, row);
   assert.equal(memory.version, version);
   assert.equal(memory.source_file, path.resolve('project-docs', 'versions', version, file));
@@ -2060,9 +2190,22 @@ for (const row of cases) {
   assert.equal(memory.bytes, Buffer.byteLength(memory.content));
   assert.equal(memory.sha256, hash(memory.content));
   assert.ok(memory.content.includes('<!-- @id:' + id + ' -->'));
+  assert.ok(memory.content.includes('target_file: ' + JSON.stringify(artifact)));
   if (kind === 'tdd-test') assert.ok(memory.content.includes(cases[0][4]));
+  if (id === moduleTest) {
+    for (const fragment of ['<!-- @id:' + fsd + ' -->', '独立执行本模块验收', moduleContract]) {
+      assert.ok(memory.content.includes(fragment), fragment);
+    }
+    for (const internal of ['<!-- @id:' + implementation + ' -->', '<!-- @id:' + childTest + ' -->', childContract, internalClause]) {
+      assert.equal(memory.content.includes(internal), false, internal);
+    }
+  } else if (id === childTest) {
+    assert.ok(memory.content.includes('<!-- @id:' + child + ' -->'));
+    assert.ok(memory.content.includes(childContract));
+    assert.equal(memory.content.includes(internalClause), false);
+    assert.equal(memory.content.includes(moduleContract), false);
+  }
 
-  const pointer = value(cli(['codegen', 'prepare', id, '--version', version]));
   assertOwner(pointer, row);
   for (const key of ['version', 'source_file', 'bytes', 'sha256']) assert.equal(pointer[key], memory[key]);
   assert.equal(Object.hasOwn(pointer, 'content'), false);
@@ -2073,19 +2216,23 @@ for (const row of cases) {
 
   fs.mkdirSync(path.dirname(artifact), { recursive: true });
   fs.writeFileSync(artifact, body);
-  const generationToken = JSON.parse(JSON.stringify(pointer.generation_token));
+  // The ordinary root's last delivery is from the original Node overload.
+  const generationToken = (kind === 'tdd-root' ? memory : pointer).generation_token;
   assert.equal(typeof generationToken, 'string');
   const receipt = value(await core.generation.registerReceipt({ generationToken }));
+  tokens.set(id, generationToken);
   assertOwner(receipt, row);
   assert.equal(receipt.version, version);
   assert.equal(receipt.bundle_sha256, pointer.sha256);
   assert.equal(receipt.artifact_sha256, hash(body));
   assert.ok(Number.isFinite(Date.parse(receipt.generated_at)));
   const beforeRepeat = snapshot();
-  assert.deepEqual(value(await core.generation.registerReceipt({ generationToken })), receipt);
+  const returnedToken = JSON.parse(JSON.stringify(generationToken));
+  assert.deepEqual(value(await core.generation.registerReceipt({ generationToken: returnedToken })), receipt);
   assert.deepEqual(value(cli(['codegen', 'receipt', '--generation-token', generationToken])), receipt);
   assert.deepEqual(snapshot(), beforeRepeat);
   const status = value(await core.generation.status({ version, ownerChunkId: id }));
+  assert.equal(status.version, version);
   assert.equal(status.items.length, 1);
   assertOwner(status.items[0], row);
   assert.deepEqual(status.items[0].findings, []);
@@ -2118,7 +2265,8 @@ for (const [id, , , artifact] of cases) {
   assert.equal(rejected.details?.effect, 'none');
   assert.deepEqual(snapshot(), beforePreview);
 }
-for (const [, , , artifact] of cases.slice(1)) fs.appendFileSync(artifact, '\n// changed after receipt\n');
+const staleCases = cases.filter(([id]) => id === moduleTest || id === unitTest);
+for (const [, , , artifact] of staleCases) fs.appendFileSync(artifact, '\n// changed after receipt\n');
 const beforeVerification = snapshot();
 const stale = value(await core.generation.verifyReceipts({ version }));
 assert.equal(stale.enforcement, good.enforcement);
@@ -2133,10 +2281,107 @@ for (const finding of stale.findings) {
 }
 assert.deepEqual(value(cli(['codegen', 'verify', '--version', version])), stale);
 assert.deepEqual(snapshot(), beforeVerification);
-process.stdout.write(JSON.stringify({ generatedFiles: cases.length, changedFiles: changedOwners.size }));
-`, 150_000);
-    expect(result).toEqual({ generatedFiles: 3, changedFiles: 2 });
-  }, 170_000);
+for (const [, , , artifact, body] of staleCases) fs.writeFileSync(artifact, body);
+assert.deepEqual(value(await core.generation.verifyReceipts({ version })), good);
+
+const required = value(await core.version.inspect({ version })).acceptance.required_runs;
+const runs = [
+  [moduleRun, moduleTest, moduleTarget], [childRun, childTest, childTarget], [unitRun, unitTest, unitTarget],
+];
+assert.deepEqual(required.map(run => [run.id, run.test_chunk]).sort(), runs.map(([id, test]) => [id, test]).sort());
+for (const run of required) assert.equal(Object.hasOwn(run, 'test_tdd_root'), false);
+value(await core.acceptance.set({ command: 'node --test', plan: {
+  protocol: 'spec-evolution/1', version,
+  runs: runs.map(([id, testChunkId, file]) => ({ id, testChunkId, command: '"' + process.execPath + '" --test "' + file + '"', timeoutMs: 20_000 })),
+} }));
+const evidenceByRun = outcome => {
+  assert.equal(outcome.ran, true);
+  assert.equal(outcome.layered.version, version);
+  assert.equal(outcome.layered.complete, outcome.passed);
+  const evidence = new Map(outcome.layered.evidence.map(item => [item.run_id, item]));
+  assert.deepEqual([...evidence.keys()].sort(), runs.map(([id]) => id).sort());
+  for (const [id, test] of runs) assert.equal(evidence.get(id).test_chunk, test);
+  return evidence;
+};
+function assertExecuted(evidence, status, exitCode) {
+  assert.equal(evidence.status, status);
+  assert.equal(evidence.exit_code, exitCode);
+  assert.ok(evidence.started_at && evidence.finished_at);
+}
+fs.writeFileSync(failureControl, childRun);
+const childFailure = value(await core.acceptance.run());
+assert.equal(childFailure.passed, false);
+assert.deepEqual(observedRuns(), [unitRun, childRun]);
+const childEvidence = evidenceByRun(childFailure);
+assertExecuted(childEvidence.get(unitRun), 'passed', 0);
+assertExecuted(childEvidence.get(childRun), 'failed', 1);
+const blocked = childEvidence.get(moduleRun);
+assert.equal(blocked.status, 'not_run');
+assert.deepEqual([blocked.started_at, blocked.finished_at, blocked.exit_code], [null, null, null]);
+assert.ok(blocked.reason);
+const blockedInspection = value(await core.version.inspect({ version }));
+assert.equal(blockedInspection.acceptance.complete, false);
+assert.ok(blockedInspection.acceptance.evidence.some(item => item.evidence_id === blocked.evidence_id && item.status === 'not_run'));
+
+fs.writeFileSync(failureControl, moduleRun);
+let runCount = observedRuns().length;
+const moduleFailure = value(cli(['acceptance', 'run']));
+assert.equal(moduleFailure.passed, false);
+assert.deepEqual(observedRuns().slice(runCount), [childRun, moduleRun]);
+const parentEvidence = evidenceByRun(moduleFailure);
+assert.deepEqual(parentEvidence.get(unitRun), childEvidence.get(unitRun));
+assertExecuted(parentEvidence.get(childRun), 'passed', 0);
+const failed = parentEvidence.get(moduleRun);
+assertExecuted(failed, 'failed', 1);
+assert.notEqual(failed.evidence_id, blocked.evidence_id);
+const inspectedFailure = value(cli(['version', 'status', version, '--inspect']));
+assert.deepEqual(inspectedFailure, value(await core.version.inspect({ version })));
+assert.ok(inspectedFailure.acceptance.evidence.some(item => item.evidence_id === failed.evidence_id && item.status === 'failed'));
+
+fs.unlinkSync(failureControl);
+runCount = observedRuns().length;
+const confirmed = value(await core.version.confirm({ version }));
+assert.equal(confirmed.version, version);
+assert.equal(confirmed.passed, true);
+assert.deepEqual(observedRuns().slice(runCount), [unitRun, childRun, moduleRun]);
+for (const item of evidenceByRun(confirmed.acceptance).values()) assertExecuted(item, 'passed', 0);
+runCount = observedRuns().length;
+assert.equal(value(await core.version.merge({ version })).version, version);
+assert.equal(value(await core.session.get()).active_version, null);
+assert.deepEqual(observedRuns().slice(runCount), []);
+
+const beforeHistory = snapshot();
+const historical = value(await core.version.status({ version }));
+assert.equal(historical.phase, 'merged');
+assert.equal(historical.graph_schema, 'ait-specgraph/2');
+assert.deepEqual(value(cli(['version', 'status', version])), historical);
+const query = value(await core.graph.query({ target: leaf, version, direction: 'out', rels: ['details'] }));
+assert.equal(query.found, true);
+assert.ok(query.edges.some(({ src, dst, rel }) => src === leaf && dst === tdd && rel === 'details'));
+assert.deepEqual(value(cli(['specgraph', 'query', leaf, '--version', version, '--direction', 'out', '--details'])), query);
+const historicalGeneration = value(await core.generation.status({ version }));
+for (const row of cases) {
+  const [id, , , , body] = row;
+  const status = historicalGeneration.items.find(item => item.owner_chunk_id === id);
+  assertOwner(status, row);
+  assert.equal(status.receipt_artifact_sha256, hash(body));
+  assert.equal(status.artifact_sha256, hash(body));
+  assert.deepEqual(status.findings, []);
+}
+assert.deepEqual(value(cli(['codegen', 'verify', '--version', version])), good);
+assert.deepEqual(snapshot(), beforeHistory);
+await assertPreparationGate('NO_ACTIVE_VERSION');
+for (const token of tokens.values()) await assertReceiptGate(token, 'NO_ACTIVE_VERSION');
+
+const next = 'v1.1';
+assert.equal(value(await core.version.create({ version: next })).version, next);
+assert.equal(value(await core.session.get()).active_version, next);
+await assertPreparationGate('PHASE_NOT_OPEN', version);
+for (const token of tokens.values()) await assertReceiptGate(token, 'TDD_NOT_CONFIRMED');
+process.stdout.write(JSON.stringify({ generatedFiles: cases.length, changedFiles: changedOwners.size, independentRuns: runs.length, merged: true }));
+`, 240_000);
+    expect(result).toEqual({ generatedFiles: 4, changedFiles: 2, independentRuns: 3, merged: true });
+  }, 260_000);
 });
 
 // Explicit historical negative input, not a manufactured successful lifecycle.

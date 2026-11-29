@@ -21,6 +21,7 @@ import * as Acceptance from "../evidence/acceptance.js";
 import * as Generation from "../orchestration/generation-receipts.js";
 import { readSpecSnapshot, readMutationSnapshot, readSpecRoutingFact } from "../specgraph/snapshot.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
+import { artifactOwnerKind } from "../specgraph/model-queries.js";
 import type { ProjectInitResult } from "../init/init-manager.js";
 
 class UsageError extends Error {
@@ -251,12 +252,31 @@ function merged(meta: VersionMeta): boolean {
 }
 
 /** A missing active version is normal; ambiguity and corrupt metadata are not. */
-function activeVersion(root: ProjectRoot): string | undefined {
-  const active = new IndexManager(root).listVersions().filter((version) => !merged(readVersion(root, version)));
+function activeVersionRecord(root: ProjectRoot): { id: string; meta: VersionMeta } | undefined {
+  const active = new IndexManager(root).listVersions().map((id) => ({ id, meta: readVersion(root, id) }))
+    .filter(({ meta }) => !merged(meta));
   if (active.length > 1) {
-    throw Object.assign(new Error(`存在多个活动版本：${active.join(", ")}`), { code: "ACTIVE_VERSION_CONFLICT" });
+    return rejected("ACTIVE_VERSION_CONFLICT", "存在多个活动版本：" + active.map(({ id }) => id).join(", "));
   }
   return active[0];
+}
+
+function activeVersion(root: ProjectRoot): string | undefined {
+  return activeVersionRecord(root)?.id;
+}
+
+function legacyGenerationVersion(root: ProjectRoot, requested?: string): string {
+  const current = activeVersionRecord(root);
+  if (current === undefined) return rejected("NO_ACTIVE_VERSION", "There is no active version");
+  const { id: version, meta: { phase } } = current;
+  if (requested !== undefined && requested !== version) {
+    if (requested !== "baseline") readVersion(root, requested);
+    return rejected("PHASE_NOT_OPEN", "Generation must target the unique active version");
+  }
+  if (phase !== "tdd-confirm" && phase !== "version-confirmed") {
+    return rejected("TDD_NOT_CONFIRMED", "The active version has no effective TDD confirmation");
+  }
+  return version;
 }
 
 function documentVersion(root: ProjectRoot): void {
@@ -452,11 +472,10 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
     case "delivery.prepare": {
       const value = parseInput(prepareInput, input);
       const root = project();
-      const version = value.version ?? activeVersion(root);
+      const version = legacyGenerationVersion(root, value.version);
       const { prepareDelivery } = await import("../orchestration/context-delivery.js");
       effect(); return prepareDelivery(root, {
-        tddRoot: value.tddRootId,
-        ...(version === undefined ? {} : { version }),
+        tddRoot: value.tddRootId, version,
         ...(value.output === undefined ? {} : { output: value.output }),
         ...(value.contentMode === undefined ? {} : { contentMode: value.contentMode }),
       });
@@ -606,6 +625,7 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
     case "generation.registerReceipt": {
       const value = parseInput(receiptInput, input);
       const root = project();
+      legacyGenerationVersion(root);
       const { registerGenerationReceipt } = await import("../orchestration/generation-receipts.js");
       effect(); return registerGenerationReceipt(root, { generation_token: value.generationToken });
     }
@@ -1294,6 +1314,12 @@ async function usesSpecEvolution(root: ProjectRoot, project: Protocol.ProjectCon
   const baseline = take(await readSpecRoutingFact({ project, version: { kind: "baseline" } }));
   if (baseline.persistedProfile === "spec-evolution/1") return true;
   if (operation === "version.create" && (parsed as Public.VersionCreateInput).migration !== undefined) return true;
+  if (operation === "delivery.prepare" || operation === "generation.registerReceipt") {
+    const active = activeVersion(root);
+    if (active === undefined) return false;
+    const fact = take(await readSpecRoutingFact({ project, version: { kind: "version", id: active } }));
+    return fact.migration !== null;
+  }
   const requested = "version" in parsed && typeof parsed.version === "string" ? parsed.version : undefined;
   // These original owners read the baseline directly, without parsing unrelated
   // active metadata. Keep both their source scope and their error precedence.
@@ -1379,6 +1405,7 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
   }
   if (!controlled) {
     if ((operation === "delivery.prepare" || operation === "generation.status") && "ownerChunkId" in parsed) {
+      if (operation === "delivery.prepare") legacyGenerationVersion(root, (parsed as Public.DeliveryPrepareInput).version);
       return rejected("USAGE_ERROR", "ownerChunkId requires a Node specification graph");
     }
     if (operation === "tdd.create" && (parsed as z.output<typeof evolvedDocument>).evolution?.includeArtifactPaths?.length) {
@@ -1387,7 +1414,8 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     return null;
   }
   if (operation === "version.confirm" || operation === "version.merge" || operation === "version.revert" ||
-      operation === "delivery.prepare" || operation === "generation.registerReceipt" || operation === "generation.verifyReceipts" ||
+      /^(prd|fsd|tdd)\.confirm$/.test(operation) || operation === "delivery.prepare" ||
+      operation === "generation.registerReceipt" || operation === "generation.verifyReceipts" ||
       operation === "graph.export" || operation === "state.get" || operation === "state.render" || operation === "state.save") {
     return runControlledDomainOperation(project, null, operation, parsed, execution);
   }
@@ -1703,7 +1731,11 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   if (operation === "version.merge") {
     const value = parsed as Public.VersionMutationInput;
     const record = take(await Lifecycle.readFinalConfirmation({ project, version: value.version }));
-    if (record === null) return rejected("CONFIRMATION_REQUIRED", "Final confirmation is not valid");
+    if (record === null) {
+      const selected = take(await Lifecycle.readVersionHeader({ project, version: value.version }));
+      if (selected.merged) return rejected("PHASE_NOT_OPEN", "Merged version history is read-only");
+      return rejected("CONFIRMATION_REQUIRED", "Final confirmation is missing");
+    }
     const configuration = take(await readConfiguration({ project, profile: "spec-evolution/1" }));
     const generation: Public.GenerationVerification = {
       enforcement: configuration.configuredPolicy.generationReceipts, passed: true, findings: [],
@@ -1769,23 +1801,25 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
       rollback: { kind: scope.kind, restored_files: result.files, invalidated_tdds: [...invalidatedTdds].sort(),
         invalidated_tests: [...invalidatedTests].sort(), remote_changed: result.remoteChanged } };
   }
-  if (/^(prd|fsd|tdd)\.(confirm|revert)$/.test(operation)) {
+  if (/^(prd|fsd|tdd)\.confirm$/.test(operation)) {
     const layer: DocLayer = operation.startsWith("prd.") ? "prd" : operation.startsWith("fsd.") ? "fsd" : "tdd";
-    const chosen = requiredVersion();
-    if (operation === "fsd.confirm" && (parsed as z.output<typeof fsdConfirmInput>).reviewContext === true) {
-      const state = take(await Lifecycle.readVersionSnapshot({ project, version: chosen.id, includeReviewContext: true }));
+    const value = parsed as z.output<typeof fsdConfirmInput>;
+    if (layer === "fsd" && value.reviewContext === true) {
+      const state = take(await Lifecycle.readVersionSnapshot({ project, includeReviewContext: true }));
       if (state.interfaceReviewContext === undefined) return rejected("SOURCE_MISSING", "Owner has no complete interface-review context");
       return state.interfaceReviewContext;
     }
     execution.effectsPossible = true;
-    if (operation.endsWith(".confirm")) {
-      const value = parsed as z.output<typeof fsdConfirmInput>;
-      const result = take(await Layers.confirmLayer({ project, layer,
-        ...(layer !== "fsd" || value.review === undefined ? {} : { review: value.review as Public.InterfaceReviewSubmission }) }));
-      return { version: result.version, confirmed: result.confirmedChunks, phase: Reads.publicVersionPhase(result.phase),
-        confirmed_batches: result.confirmedBatchIds,
-        ...(result.interfaceReview === undefined ? {} : { interface_review: result.interfaceReview }) } satisfies Public.LayerConfirmResult;
-    }
+    const result = take(await Layers.confirmLayer({ project, layer,
+      ...(layer !== "fsd" || value.review === undefined ? {} : { review: value.review as Public.InterfaceReviewSubmission }) }));
+    return { version: result.version, confirmed: result.confirmedChunks, phase: Reads.publicVersionPhase(result.phase),
+      confirmed_batches: result.confirmedBatchIds,
+      ...(result.interfaceReview === undefined ? {} : { interface_review: result.interfaceReview }) } satisfies Public.LayerConfirmResult;
+  }
+  if (/^(prd|fsd|tdd)\.revert$/.test(operation)) {
+    const layer: DocLayer = operation.startsWith("prd.") ? "prd" : operation.startsWith("fsd.") ? "fsd" : "tdd";
+    const chosen = requiredVersion();
+    execution.effectsPossible = true;
     const result = take(await Layers.reopenLayer({ project, layer }));
     const current = result.invalidatedTdds === undefined || result.invalidatedTests === undefined ? await snapshot(chosen.id) : null;
     const chunks = current === null ? [] : [...current.chunks, ...current.retiring.flatMap((slice) => slice.chunks)];
@@ -1799,35 +1833,33 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     const owner = await import("../versioning/generation.js");
     if (operation === "delivery.prepare") {
       const value = parsed as Public.DeliveryPrepareInput;
-      const current = await snapshot(value.version);
-      const deleting = value.artifactAction === "delete";
-      const chunks = deleting ? current.retiring.flatMap((slice) => slice.chunks) : current.chunks;
-      const requestedOwner = value.tddRootId === undefined ? value.ownerChunkId : value.tddRootId;
-      const chunk = chunks.find((entry) => entry.id === requestedOwner);
-      if (!deleting && chunk === undefined && stagedDeletionRoots(current).includes(requestedOwner)) {
-        return rejected("ARTIFACT_ACTION_REQUIRED", `Retiring artifact requires the delete action: ${requestedOwner}`);
+      const requestedOwner = value.tddRootId ?? value.ownerChunkId;
+      if (value.tddRootId !== undefined && isLegalChunkId(value.tddRootId) &&
+          (!value.tddRootId.startsWith("[TDD]-") || value.tddRootId.includes(":"))) {
+        throw new UsageError("tddRootId须选择真实TDD根");
       }
-      let selection: { tdd: string } | { owner: string };
-      if (value.tddRootId !== undefined) {
-        if (chunk === undefined) return rejected("TDD_NOT_FOUND", `TDD root is absent: ${value.tddRootId}`);
-        if (chunk.layer !== "tdd" || chunk.role !== "root") throw new UsageError("tddRootId须选择真实TDD根");
-        selection = deleting ? { owner: chunk.id } : { tdd: chunk.file };
-      } else {
-        if (chunk === undefined) return rejected("MISSING_ENDPOINT", `Specification chunk is absent: ${value.ownerChunkId}`);
-        selection = { owner: value.ownerChunkId };
-      }
-      const physicalSource = deleting ? null : await indexedGenerationSourceFile(current, chunk.file);
-      execution.effectsPossible = true;
-      const result = take(await owner.prepareGeneration({ project, ...selection,
-        version: current.version.kind === "version" ? current.version.id : "baseline", output: value.output ?? "memory",
+      const prepared = await owner.prepareGeneration({ project, owner: requestedOwner,
+        ...(value.version === undefined ? {} : { version: value.version }), output: value.output ?? "memory",
         ...(value.contentMode === undefined ? {} : { contentMode: value.contentMode }),
-        ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) }));
+        ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) });
+      if (!prepared.ok && prepared.code === "SOURCE_MISSING") {
+        const selectorIssue = prepared.details?.issues.find((issue) => issue.chunk === requestedOwner);
+        if (selectorIssue?.field === "snapshot.artifacts") return rejected("TARGET_FILE_MISSING", prepared.error);
+        if (selectorIssue !== undefined && selectorIssue.file === undefined) {
+          if (value.artifactAction !== "delete" && await hasStagedGenerationDeletion(project, value.version, requestedOwner)) {
+            return rejected("ARTIFACT_ACTION_REQUIRED", "Retiring artifact requires the delete action: " + requestedOwner);
+          }
+          if (value.tddRootId !== undefined) return rejected("TDD_NOT_FOUND", prepared.error);
+          return rejected("MISSING_ENDPOINT", prepared.error);
+        }
+      }
+      const result = take(prepared);
+      execution.effectsPossible = true;
       if (result.mode !== "prepare") return rejected("SOURCE_INVALID", "Generation owner returned the wrong branch");
       const delivery = result.delivery, ref = delivery.record.version;
-      const { identity, document } = publicGenerationSource(current, delivery.record);
-      const sourceFile = physicalSource ?? (document.version.kind === "baseline" ? path.join(project.docsRoot, document.file)
-        : path.join(path.dirname(project.docsRoot), "versions", document.version.id, document.file));
-      const metadata = { ...identity, sha256: delivery.sha256, bytes: delivery.bytes, version: ref.kind === "version" ? ref.id : null,
+      if (ref.kind !== "version") return rejected("SOURCE_INVALID", "Generation delivery did not identify its active version");
+      const { identity, sourceFile } = await publicGenerationSource(project, delivery.record, ref, requestedOwner);
+      const metadata = { ...identity, sha256: delivery.sha256, bytes: delivery.bytes, version: ref.id,
         target_file: delivery.record.target, source_file: sourceFile, generation_token: delivery.token,
         ...(delivery.record.artifactAction === "delete" ? { artifact_action: "delete", before_artifact_sha256: delivery.record.beforeArtifactSha256 } : {}) };
       if (delivery.output === "file") return { ...metadata, bundle_path: delivery.path };
@@ -1838,10 +1870,10 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     }
     const value = parsed as Public.GenerationReceiptInput;
     execution.effectsPossible = true;
-    const { receipt, artifact, graphSchema, contextSha256, repeated } = take(
-      await owner.registerGenerationReceiptForDelivery({ project, generationToken: value.generationToken,
-        ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) }),
-    );
+    const registered = await owner.registerGenerationReceiptForDelivery({ project, generationToken: value.generationToken,
+      ...(value.artifactAction === undefined ? {} : { artifactAction: value.artifactAction }) });
+    if (!registered.ok) throw publicReceiptError(registered);
+    const { receipt, artifact, graphSchema, contextSha256, repeated } = registered.data;
     execution.effectsPossible = !repeated;
     const identity = publicReceiptOwnerIdentity(artifact, graphSchema);
     const common = { ...identity, version: receipt.version.kind === "version" ? receipt.version.id : null,
@@ -1937,49 +1969,71 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   return null;
 }
 
+function publicReceiptError(failure: Protocol.Failure): Error {
+  const { error, details } = failure;
+  let code: string = failure.code;
+  if (code === "GENERATION_INVALID" && /^(generationToken |Token (?:belongs|digest))/.test(error)) code = "GENERATION_TOKEN_INVALID";
+  if (code === "STALE_INPUT" && /^(Token delivery |Generation token |Generation requires the unique active version)/.test(error)) {
+    code = "GENERATION_TOKEN_STALE";
+  }
+  return Object.assign(new Error(error), { code, ...(details === undefined ? {} : { details: code === failure.code ? details : {
+    ...details, issues: details.issues.map((issue) => issue.code === failure.code ? { ...issue, code } : issue),
+  } }) });
+}
+
 /** Project the coordinator's already-validated artifact owner into the public graph shape. */
-function publicReceiptOwnerIdentity(artifact: Specs.ArtifactResolution,
+function publicReceiptOwnerIdentity(artifact: Pick<Specs.ArtifactResolution, "owner" | "ownerFile" | "ownerKind">,
   graphSchema: Specs.Snapshot["graphSchema"]): Public.ArtifactOwnerIdentity {
   if (graphSchema !== "ait-specgraph/2") return { tdd_root: artifact.owner };
-  const common = { owner_chunk_id: artifact.owner, owner_file: artifact.ownerFile! };
-  const kind = artifact.ownerKind!;
+  const { ownerKind: kind, ownerFile } = artifact;
+  if (kind === undefined || ownerFile === undefined) {
+    return rejected("SOURCE_INVALID", "Direct generation record has no valid owner role or source file");
+  }
+  const common = { owner_chunk_id: artifact.owner, owner_file: ownerFile };
   return kind === "tdd-root" ? { ...common, tdd_root: artifact.owner, owner_kind: kind }
     : { ...common, owner_kind: kind };
 }
 
-/** Resolve the delivery's recorded owner and its actual source document in the selected graph. */
-function publicGenerationSource(current: Specs.Snapshot,
-  record: Pick<Generation.DeliveryRecord, "tdd" | "owner" | "ownerFile" | "target" | "artifactAction">):
-  { identity: Public.ArtifactOwnerIdentity; document: Specs.DocumentSnapshot } {
-  const file = record.ownerFile ?? record.tdd ?? rejected("SOURCE_MISSING", "Generation source file identity is absent");
-  const source = record.artifactAction === "delete"
-    ? take(Generation.resolveRetiringBeforeSnapshot({ snapshot: current, tdd: file, target: record.target })) : current;
-  const binding = source.artifacts.find((entry) => entry.target === record.target);
-  const owner = source.chunks.find((chunk) => chunk.id === binding?.owner && chunk.file === file);
-  const document = source.documents.find((entry) => entry.file === file);
-  if (owner === undefined || document === undefined || (record.owner !== undefined && record.owner !== owner.id)) {
-    return rejected("SOURCE_MISSING", "Generation source document or artifact owner is absent");
-  }
-  const root = owner.layer === "tdd" && owner.role === "root";
-  if (source.graphSchema !== "ait-specgraph/2") {
-    if (!root) return rejected("SOURCE_INVALID", "Legacy generation owner is not a TDD root");
-    return { identity: { tdd_root: owner.id }, document };
-  }
-  const common = { owner_chunk_id: owner.id, owner_file: owner.file };
-  if (root) return { identity: { ...common, tdd_root: owner.id, owner_kind: "tdd-root" }, document };
-  if (owner.role === "test" && (owner.layer === "fsd" || owner.layer === "tdd")) {
-    return { identity: { ...common, owner_kind: owner.layer === "fsd" ? "fsd-test" : "tdd-test" }, document };
-  }
-  return rejected("SOURCE_INVALID", "Generation record identifies an invalid artifact owner role");
+async function hasStagedGenerationDeletion(project: Protocol.ProjectContext, requested: string | undefined,
+  owner: string): Promise<boolean> {
+  const id = requested ?? take(await Lifecycle.readVersionHeader({ project })).version;
+  const selected = await readMutationSnapshot({ project, version: { kind: "version", id }, scope: { ids: [], files: [] } });
+  if (selected.ok) return stagedDeletionRoots(selected.data.business).includes(owner);
+  if (selected.error !== "This working version uses the original full-text revision projection") return false;
+  return stagedDeletionRoots(take(await readSpecSnapshot({ project, version: { kind: "version", id } }))).includes(owner);
 }
 
-async function indexedGenerationSourceFile(snapshot: Specs.Snapshot, file: Specs.DocumentSnapshot["file"]): Promise<string | null> {
-  if (snapshot.projection !== "indexed/1" || snapshot.version.kind !== "version") return null;
-  const { project, version } = snapshot;
-  const selected = take(await readMutationSnapshot({ project, version, scope: { ids: [], files: [file] } }));
-  const origin = selected.origins.find((entry) => entry.file === file);
-  if (origin === undefined) return rejected("SOURCE_MISSING", "Generation source document has no physical origin");
-  return path.join(project.cwd, origin.path);
+/** Project the registered owner and resolve its physical specification source. */
+async function publicGenerationSource(project: Protocol.ProjectContext, record: Generation.DeliveryRecord,
+  version: Extract<Protocol.VersionRef, { kind: "version" }>, requestedOwner: string):
+Promise<{ identity: Public.ArtifactOwnerIdentity; sourceFile: string }> {
+  const file = record.ownerFile ?? record.tdd ?? rejected("SOURCE_MISSING", "Generation source file identity is absent");
+  const sourcePath = (source: Protocol.VersionRef) => source.kind === "baseline" ? path.join(project.docsRoot, file)
+    : path.join(path.dirname(project.docsRoot), "versions", source.id, file);
+  if (record.owner !== undefined && record.owner !== requestedOwner) {
+    return rejected("SOURCE_INVALID", "Generation record identifies a different artifact owner");
+  }
+  if (record.artifactAction === "write") {
+    const observed = await readMutationSnapshot({ project, version, selection: { files: [], chunks: [requestedOwner] } });
+    if (observed.ok) {
+      const { view: { graph }, sections } = observed.data;
+      const owner = graph.nodes.find((node) => node.id === requestedOwner && node.file === file);
+      const section = sections.find(({ source }) => source.chunk === requestedOwner && source.file === file);
+      if (owner === undefined || section === undefined) return rejected("SOURCE_MISSING", "Generation source document or owner is absent");
+      const identity = publicReceiptOwnerIdentity({ owner: requestedOwner, ownerFile: file, ownerKind: artifactOwnerKind(owner) }, graph.graphSchema);
+      return { identity, sourceFile: path.join(project.cwd, section.originPath) };
+    }
+    if (observed.code !== "MIGRATION_REQUIRED" &&
+        observed.error !== "This working version uses the original full-text revision projection") take(observed);
+  }
+  const current = take(await readSpecSnapshot({ project, version }));
+  const source = record.artifactAction === "delete"
+    ? take(Generation.resolveRetiringBeforeSnapshot({ snapshot: current, tdd: file, target: record.target })) : current;
+  const owner = source.chunks.find((chunk) => chunk.id === requestedOwner && chunk.file === file);
+  const document = source.documents.find((entry) => entry.file === file);
+  if (owner === undefined || document === undefined) return rejected("SOURCE_MISSING", "Generation source document or owner is absent");
+  const identity = publicReceiptOwnerIdentity({ owner: requestedOwner, ownerFile: file, ownerKind: artifactOwnerKind(owner) }, source.graphSchema);
+  return { identity, sourceFile: sourcePath(document.version) };
 }
 
 async function verifyPublicGeneration(project: Protocol.ProjectContext, version: string): Promise<Public.GenerationVerification> {
@@ -2065,7 +2119,7 @@ async function publicStateOperation(project: Protocol.ProjectContext, operation:
     : { ...publicStatePanel(state.version), ...origins };
   if (operation !== "state.save") return result;
   execution.effectsPossible = true;
-  const saved = take(await owner.saveStateView({ project, state, format,
+  const saved = take(await owner.saveStateView({ project, state, format: "markdown",
     output: "project-docs/versions/" + state.version.version + "/state.md" }));
   return { ...result, saved_to: saved.path };
 }

@@ -14,14 +14,16 @@ import { executeOperation } from "../src/api/operations.js";
 import type { Decision, EvolutionDiscussionResult, GraphChanges, LayerConfirmResult } from "../src/api/types.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import * as atomicIo from "../src/foundation/io.js";
-import { encodeIndexedGraph, hashChangeBatch, type Specs } from "../src/doc-model/schemas.js";
+import { encodeIndexedGraph, hashChangeBatch, type IndexedView, type Specs } from "../src/doc-model/schemas.js";
 import { emptySpecState, type Edge } from "../src/specgraph/graph-model.js";
 import {
   applyLayerDecision,
   confirmLayer,
+  readLayerDiscussionContext,
   readPendingLayerImpacts,
   reopenLayer,
   reviewLayer,
+  reviewLayerInContext,
   type Applied,
   type ApplyLayerDecisionInput,
   type Discussion,
@@ -30,6 +32,7 @@ import {
 import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
+import * as snapshotReads from "../src/specgraph/snapshot.js";
 import * as specProposals from "../src/specgraph/model.js";
 import * as discussionSources from "../src/context/sources.js";
 import { openVersion, readLayerWorkingState, type LayerWorkingState } from "../src/versioning/version-manager.js";
@@ -682,6 +685,72 @@ function e25ExpectDiscussionSource(discussion: Discussion, view: "before" | "cur
     : item.projection === "full" && item.content === chunk.content), `${view} source bytes for ${id}`).toBe(true);
 }
 
+async function e2CheckInheritedChildOpening(fixture: E2Fixture, current: Specs.Snapshot): Promise<void> {
+  const { project, request } = fixture;
+  const context = e2Data(await readLayerDiscussionContext({ project, layer: "fsd" }), "read indexed discussion context");
+  if (!("kind" in context)) throw new Error("The inherited child must use indexed discussion");
+  const { state } = context.working;
+  const parentVersion = { kind: "version", id: "v0.9" } as const;
+  const originalVersion = { kind: "baseline" } as const;
+  const document = current.documents.find(({ file }) => file === E2_PRD_FILE);
+  const requirement = current.chunks.find(({ id }) => id === E2_PRD_REQUIREMENT);
+  if (document === undefined || requirement === undefined) throw new Error("Missing original PRD for the parent capture");
+  const { content: _content, ...prdBinding } = requirement;
+  const originPath = "project-docs/docs/" + document.file;
+  const original = { file: document.file, sha256: document.sha256, version: originalVersion };
+  const parentView: IndexedView = {
+    ...context.selected,
+    version: parentVersion,
+    migrationSourceReferences: [original],
+    migrationSourceOrigins: [{ ...original, originPath, originVersion: originalVersion }],
+    migrationPrdSources: [{ ...prdBinding, source: { ...prdBinding.source, version: originalVersion } }],
+  };
+  const opening = { ...state.base, sha256: context.selected.revision, revision: context.selected.mutationRevision };
+  const successor = {
+    ...context,
+    header: { ...context.header, basedOn: parentVersion.id },
+    working: { ...context.working, state: { ...state, base: opening,
+      acceptedFiles: state.acceptedFiles.filter(({ file }) => file !== E2_CHILD_FSD_FILE) } },
+  };
+  const command = { project, layer: "fsd" as const, request, scope: C21_CHILD_SCOPE };
+  // Reuse the fixture's graph and body bytes; simulate only the historical parent's source read.
+  const reads: { readMutationSnapshot(input: Parameters<typeof readMutationSnapshot>[0] & { scope?: IndexedView["scope"] }):
+    Protocol.AsyncResult<Specs.MutationSnapshot | IndexedView> } = snapshotReads;
+  const read = reads.readMutationSnapshot;
+  const invalidParent: Protocol.Failure = {
+    ok: false, code: "SOURCE_INVALID", error: "Migration original does not match its captured bytes",
+    details: { effect: "none", retryable: false, issues: [
+      { code: "SOURCE_INVALID", message: "Migration original does not match its captured bytes", severity: "block", file: originPath },
+    ] },
+  };
+  let parentFailure: Protocol.Failure | undefined;
+  const capture = vi.spyOn(reads, "readMutationSnapshot").mockImplementation(async (input) => {
+    if (input.version.kind !== "version" || input.version.id !== parentVersion.id) return read(input);
+    if (parentFailure !== undefined) return parentFailure;
+    if (input.scope?.files.length === 0) return { ok: true, data: parentView };
+    return read({ ...input, version: context.selected.version });
+  });
+  try {
+    const inherited = e2Data(await reviewLayerInContext(command, successor), "review the first inherited child on the opening revision");
+    e25ExpectDiscussionSource(inherited, "before", current, E2_CHILD_RESPONSIBILITY);
+    e25ExpectDiscussionSource(inherited, "current", current, E2_FSD_RESPONSIBILITY);
+    expect(inherited.input.requiredDecisions).toContain(E2_CHILD_RESPONSIBILITY);
+    expect(inherited.input.requiredDecisions).not.toContain(E2_FSD_RESPONSIBILITY);
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({ version: parentVersion,
+      expectedMutationRevision: parentView.mutationRevision,
+      scope: expect.objectContaining({ files: expect.arrayContaining([E2_CHILD_FSD_FILE]) }) }));
+
+    const mismatched = { ...successor, working: { ...successor.working, state: { ...successor.working.state,
+      base: { ...opening, sha256: state.base.sha256 } } } };
+    const stale = e2Failure(await reviewLayerInContext(command, mismatched), "SOURCE_INVALID");
+    expect(stale.error).toBe("Recorded opening differs from the actual parent specification");
+    expect(stale.details?.issues).toContainEqual(expect.objectContaining({ file: opening.path }));
+
+    parentFailure = invalidParent;
+    expect(await reviewLayerInContext(command, successor)).toEqual(invalidParent);
+  } finally { capture.mockRestore(); }
+}
+
 async function v028Current(fixture: E2Fixture): Promise<Specs.MutationSnapshot> {
   return e2Data(await readMutationSnapshot({ project: fixture.project,
     version: { kind: "version", id: fixture.version } }), "v028 complete current facts");
@@ -936,6 +1005,7 @@ describe("unit_layer_discussion", () => {
     expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, top, [])).toMatchObject({ file: E2_FSD_FILE, chunks: [] });
     const before = (await v028Current(fixture)).semantic;
     const image = treeSnapshot(fixture.root);
+    await e2CheckInheritedChildOpening(fixture, before);
     await expect(v048Analyze(fixture, "fsd.decompose", { ...V048_CHILD_SCOPE, parentSplit: E2_FSD_TEST }))
       .rejects.toMatchObject({ code: "DEPENDENCY_INVALID", details: { effect: "none" } });
     const child = await v048Analyze(fixture, "fsd.decompose", V048_CHILD_SCOPE);

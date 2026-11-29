@@ -227,21 +227,53 @@ async function readablePathExists(root: string, target: string): Promise<boolean
   return exists;
 }
 
+async function readByteRange(absolute: string, startByte: number, endByte: number): Promise<Uint8Array> {
+  const handle = await fs.promises.open(absolute, "r");
+  try {
+    const { size } = await handle.stat();
+    if (endByte > size) {
+      throw new Error(`Range end ${endByte} exceeds file size ${size}`);
+    }
+    const bytes = new Uint8Array(endByte - startByte);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, startByte + offset);
+      if (bytesRead === 0) {
+        throw new Error(`Short read for range [${startByte}, ${endByte}): read ${offset} of ${bytes.length} bytes`);
+      }
+      offset += bytesRead;
+    }
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function readBytes(input: {
   scope: PathScope;
   path: Protocol.ProjectPath;
+  range?: { startByte: number; endByte: number };
 }): Protocol.AsyncResult<FileState> {
-  if (!hasExactKeys(input, ["scope", "path"])) {
+  if (!hasExactKeys(input, ["scope", "path"]) && !hasExactKeys(input, ["scope", "path", "range"])) {
     return failure("USAGE_ERROR", "readBytes requires scope and path", { field: "input" });
+  }
+  const { range } = input;
+  if (range !== undefined && (!hasExactKeys(range, ["startByte", "endByte"]) ||
+    !Number.isSafeInteger(range.startByte) || !Number.isSafeInteger(range.endByte) ||
+    range.startByte < 0 || range.endByte < range.startByte)) {
+    return failure("USAGE_ERROR", "readBytes.range requires ordered nonnegative safe integer byte offsets", { field: "range" });
   }
   const normalized = normalizePath({ scope: input.scope, path: input.path });
   if (!normalized.ok) return normalized;
+  const { absolute } = normalized.data;
   try {
-    if (!await readablePathExists(path.normalize(input.scope.root), normalized.data.absolute)) {
+    if (!await readablePathExists(path.normalize(input.scope.root), absolute)) {
       return success({ state: "absent" });
     }
-    const bytes = await fs.promises.readFile(normalized.data.absolute);
-    return success({ state: "loaded", bytes: new Uint8Array(bytes), sha256: hashBytes(bytes) });
+    const bytes = range === undefined
+      ? new Uint8Array(await fs.promises.readFile(absolute))
+      : await readByteRange(absolute, range.startByte, range.endByte);
+    return success({ state: "loaded", bytes, sha256: hashBytes(bytes) });
   } catch (error) {
     if (error instanceof PathOutsideProjectError) {
       return failure("INVALID_PATH", error.message, { file: normalized.data.relative });

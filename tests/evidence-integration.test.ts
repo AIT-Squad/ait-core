@@ -21,10 +21,10 @@ import type { GenerationContentReferences } from "../src/new-model/codegen.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { confirmVersion, openVersion, readVersionSnapshot } from "../src/versioning/version-manager.js";
 import { mergeVersion } from "../src/versioning/merge-engine.js";
-import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
+import { completeGeneration, prepareGeneration, registerGenerationReceiptForDelivery } from "../src/versioning/generation.js";
 import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 import { planDeliveryFromArtifact, prepareDelivery } from "../src/orchestration/context-delivery.js";
-import { inspectArtifact, readGenerationRecords, verifyGeneration } from "../src/orchestration/generation-receipts.js";
+import { inspectArtifact, readGenerationRecords, resolveGenerationToken, verifyGeneration } from "../src/orchestration/generation-receipts.js";
 
 const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = "v1.0";
@@ -162,18 +162,10 @@ async function initialize(sandbox: Sandbox, historicalGraph = false): Promise<Sp
     binPath: path.join(ORIGINAL_ROOT, "dist", "src", "bin.js") } }), "actual evidence fixture initialization owner");
   expect(initialized.projectModel).toBe("spec-evolution/1");
   if (historicalGraph) {
-    // The compatibility fixture starts from the real profile and index, with an empty /1 graph.
-    const baseline = data(await readMutationSnapshot({ project: sandbox.project, version: { kind: "baseline" } }),
-      "read the fresh project before selecting the historical graph");
-    expect(baseline.semantic.graphSchema).toBe("ait-specgraph/2");
-    const graphEntry = baseline.storage.entries.find(({ key }) => key.role === "graph");
-    if (graphEntry?.state !== "loaded") throw new Error("The initialized baseline graph must exist");
+    // Seed the historical graph before committing the sandbox baseline.
     const bytes = data(encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [],
       interfaceExports: [], dependencyUses: [] }), "encode the canonical empty /1 graph");
-    const written = data(await Foundation.commitWriteSet({ writeSet: { scope: { root: sandbox.project.cwd }, changes: [{
-      path: graphEntry.path, before: { state: "loaded", sha256: graphEntry.sha256 }, action: "write", bytes,
-    }] } }), "write the historical graph in the isolated fixture");
-    expect(written.changed).toEqual([graphEntry.path]);
+    fs.writeFileSync(path.join(sandbox.project.metaRoot, "specgraph.yaml"), bytes);
   }
   fs.writeFileSync(path.join(sandbox.project.cwd, ".gitignore"), "project-docs/\n/run-events.jsonl\n/fail-root_dogfood\n");
   fs.mkdirSync(path.join(sandbox.project.cwd, ".empty-test-report"));
@@ -753,11 +745,14 @@ describe("module_evidence_evidence_integration_tests | source equality is not bu
 });
 
 describe("module_evidence_evidence_integration_tests", () => {
-  it("binds the implementation, unit TEST and module TEST to separate real deliveries and run evidence", { timeout: 180_000 }, async () => {
+  it("binds independent TEST files and runs, reuses the parent through a private child edit and regenerates it for a changed public contract", { timeout: 240_000 }, async () => {
     await withSandbox(async (sandbox) => {
       const { project } = sandbox;
       const version = { kind: "version", id: VERSION } as const;
       expect((await initialize(sandbox)).semantic.graphSchema).toBe("ait-specgraph/2");
+      const initializedFiles = tree(project.cwd);
+      failure(await prepareGeneration({ project, owner: IMPL_TEST, output: "file" }), "NO_ACTIVE_VERSION");
+      expect(tree(project.cwd)).toEqual(initializedFiles);
       expect(data(await openVersion({ project, version: VERSION }), "open the direct TEST version").phase).toBe("empty");
 
       const requirement = `${PRD_ROOT}:direct_evidence`;
@@ -785,7 +780,12 @@ describe("module_evidence_evidence_integration_tests", () => {
       const moduleRun = "direct_module";
       const unitRun = "direct_unit";
       const contract = "export function layer0(input: string): Promise<string>;";
+      const parentContract = "export function layer2(input: string): Promise<string>;";
+      const revisedParentContract = "export function layer1(input: string): Promise<string>;";
+      const parentCriterion = "独立调用公开入口 layer2，验证返回状态与关闭时的错误。";
+      const revisedParentCriterion = "独立调用公开入口 layer1，验证返回状态与关闭时的错误。";
       const moduleCriterion = "通过公开入口核对组合运算及关闭状态拒绝。";
+      const revisedModuleCriterion = "另外通过同一公开入口验证负数求和。";
       const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [responsibility],
         testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: moduleRun, scenario: null }] };
       const fsdScope = { kind: "decompose", file: moduleFile, parent: parentResponsibility, childRoot: module } as const;
@@ -798,9 +798,10 @@ describe("module_evidence_evidence_integration_tests", () => {
         unitTargets: [], requiredRuns: [{ id: parentRun, scenario: null }] };
       top.testCoverage.set = [parentCoverage];
       await apply(sandbox, "fsd", parentScope, { graph: top, decisions: [
-        add(parent, parentFile, fsdChunk(parent, "产品组合验收边界"), null),
-        add(parentResponsibility, parentFile, fsdChunk(parentResponsibility, "运算子模块"), parent),
-        add(parentTest, parentFile, fsdChunk(parentTest, "TEST 端到端组合验收"), parentResponsibility),
+        add(parent, parentFile, fsdChunk(parent, "产品组合验收边界", parentContract), null),
+        add(parentResponsibility, parentFile, fsdChunk(parentResponsibility, "运算子模块", contract), parent),
+        add(parentTest, parentFile, fsdChunk(parentTest, "TEST 端到端组合验收").replace("### 对外接口",
+          `${parentCriterion}\n### 对外接口`), parentResponsibility),
       ] });
       const fsd = graph();
       fsd.nodes.set = [node(module, moduleFile, "fsd", null, "root"), node(responsibility, moduleFile, "fsd", module, "responsibility"),
@@ -810,12 +811,12 @@ describe("module_evidence_evidence_integration_tests", () => {
       fsd.testCoverage.set = [moduleCoverage, { ...parentCoverage, childTests: [moduleTest] }];
       await apply(sandbox, "fsd", fsdScope, { graph: fsd, decisions: [
         add(module, moduleFile, fsdChunk(module, "运算模块真实边界"), null),
-        add(responsibility, moduleFile, fsdChunk(responsibility, "提供运算状态接口", contract), module),
+        add(responsibility, moduleFile, fsdChunk(responsibility, "实现运算状态接口"), module),
         add(moduleTest, moduleFile, fsdChunk(moduleTest, "TEST 模块验收").replace("### 对外接口", `${moduleCriterion}\n### 对外接口`), responsibility),
       ] });
 
       const pendingReview = await review(sandbox);
-      expect(pendingReview.context.targets.map(({ target_chunk }) => target_chunk)).toEqual([responsibility]);
+      expect(pendingReview.context.targets.map(({ target_chunk }) => target_chunk).sort()).toEqual([parent, parentResponsibility].sort());
       expect(data(await confirmLayer({ project, layer: "fsd", review: reviewSubmission(pendingReview.context) }),
         "confirm the module's real reviewed interface").phase).toBe("fsd-confirm");
 
@@ -839,6 +840,9 @@ describe("module_evidence_evidence_integration_tests", () => {
       const refreshedReview = await review(sandbox);
       expect(data(await confirmLayer({ project, layer: "fsd", review: reviewSubmission(refreshedReview.context) }),
         "reconfirm the actual module coverage").phase).toBe("fsd-confirm");
+      const beforeTddConfirmation = tree(project.cwd);
+      failure(await prepareGeneration({ project, version: VERSION, owner: parentTest, output: "file" }), "TDD_NOT_CONFIRMED");
+      expect(tree(project.cwd)).toEqual(beforeTddConfirmation);
       await apply(sandbox, "tdd", tddScope, { graph: graph(), decisions: [] });
       expect(data(await confirmLayer({ project, layer: "tdd" }), "confirm direct TEST design").phase).toBe("tdd-confirm");
       expect((await review(sandbox)).evaluated.status.state).toBe("valid");
@@ -863,17 +867,20 @@ describe("module_evidence_evidence_integration_tests", () => {
       }
 
       const implementationBytes = `${IMPLEMENTATION}// 被测字节 雪 🧪  \r\n`;
-      const program = (name: string, assertions: string) => [
+      const program = (name: string, assertions: string, marker: string | null = null, allowFailure = false) => [
         "const assert = require('node:assert/strict');",
         "const { test } = require('node:test');",
-        "const { appendFileSync } = require('node:fs');",
+        "const { appendFileSync, existsSync } = require('node:fs');",
         "const { randomUUID } = require('node:crypto');",
-        "const { sum, layer0 } = require('../src/engine.cjs');",
+        "const { sum, layer0, layer1, layer2 } = require('../src/engine.cjs');",
         `test(${JSON.stringify(name)}, async () => {`,
         assertions,
-        `  appendFileSync('run-events.jsonl', JSON.stringify({ runId: ${JSON.stringify(name)}, pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: null }) + '\\n');`,
+        `  appendFileSync('run-events.jsonl', JSON.stringify({ runId: ${JSON.stringify(name)}, pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: ${JSON.stringify(marker)} }) + '\\n');`,
+        ...(allowFailure ? ["  assert.equal(existsSync('fail-root_dogfood'), false, 'controlled child failure');"] : []),
         "});\n",
       ].join("\n");
+      const parentProgram = (entry: "layer1" | "layer2") => program(parentRun,
+        `  assert.equal(await ${entry}('parent'), 'ok');\n  await assert.rejects(${entry}('state-boundary'), { code: 'PHASE_NOT_OPEN' });`, entry);
       const owners = [
         { owner: IMPL_ROOT, ownerFile: IMPL_FILE, ownerKind: "tdd-root", target: IMPL_ARTIFACT, bytes: implementationBytes },
         { owner: moduleTest, ownerFile: moduleFile, ownerKind: "fsd-test", target: moduleTarget,
@@ -881,11 +888,12 @@ describe("module_evidence_evidence_integration_tests", () => {
         { owner: IMPL_TEST, ownerFile: IMPL_FILE, ownerKind: "tdd-test", target: unitTarget,
           bytes: program(unitRun, "  assert.equal(sum(2, 3), 5);\n  assert.throws(() => sum('2', 3), TypeError);") },
         { owner: parentTest, ownerFile: parentFile, ownerKind: "fsd-test", target: parentTarget,
-          bytes: program(parentRun, "  const status = await layer0('parent');\n  assert.deepEqual([status, sum(sum(8, -3), 0)], ['ok', 5]);") },
+          bytes: parentProgram("layer2") },
       ] as const;
       const tddText = snapshot.documents.find(({ file }) => file === IMPL_FILE)!.content;
       const deliveryIds = new Set<string>();
       const receiptIds = new Map<string, string>();
+      let initialParentToken = "";
       for (const { owner, ownerFile, ownerKind, target, bytes } of owners) {
         const identity = { owner, ownerFile, target };
         expect(data(resolveArtifact({ snapshot, owner }), `resolve ${owner}`)).toMatchObject({ ...identity, ownerKind });
@@ -927,6 +935,10 @@ describe("module_evidence_evidence_integration_tests", () => {
           failure(await completeGeneration({ project, generationToken: inline.delivery.token, changedFiles: [target] }), "STALE_INPUT");
           failure(await completeGeneration({ project, generationToken: refs.delivery.token, changedFiles: [IMPL_ARTIFACT] }), "GENERATION_INVALID");
           delivery = refs.delivery;
+        } else {
+          expect(inline.delivery.content).toContain(parentContract);
+          expect(inline.delivery.content).not.toContain(moduleCriterion);
+          initialParentToken = inline.delivery.token;
         }
         const output = path.join(project.cwd, target);
         fs.mkdirSync(path.dirname(output), { recursive: true });
@@ -935,6 +947,11 @@ describe("module_evidence_evidence_integration_tests", () => {
         expect(completed).toMatchObject({ mode: "result", receipt: { ...identity, version, deliveryId: delivery.record.id,
           artifactAction: "write", artifactSha256: digest(bytes), active: true } });
         if (completed.mode !== "result") throw new Error(`Missing receipt for ${owner}`);
+        if (owner === parentTest) {
+          const repeat = data(await registerGenerationReceiptForDelivery({ project, generationToken: delivery.token }),
+            "register the same parent bytes against the same real token");
+          expect(repeat.receipt).toEqual(completed.receipt);
+        }
         deliveryIds.add(delivery.record.id);
         receiptIds.set(owner, completed.receipt.id);
       }
@@ -1036,6 +1053,195 @@ describe("module_evidence_evidence_integration_tests", () => {
       }
       expectHistory(originalHistory);
       expect(events(sandbox)).toEqual(executions);
+
+      const parentPath = path.join(project.cwd, parentTarget);
+      const parentBytes = owners.find(({ owner }) => owner === parentTest)!.bytes;
+      fs.writeFileSync(parentPath, parentBytes);
+      expect(data(await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: final.confirmationToken }),
+        "merge the original real TEST results").merged).toBe(true);
+      const mergedFiles = tree(project.cwd);
+      const mergedParent = data(await readGenerationRecords({ project, version, owner: parentTest, mode: "historical" }),
+        "read the original parent TEST receipt after merge");
+      expect(mergedParent.receipts).toEqual([expect.objectContaining({ id: receiptIds.get(parentTest), target: parentTarget })]);
+      failure(await prepareGeneration({ project, version: VERSION, owner: parentTest, output: "file" }), "NO_ACTIVE_VERSION");
+      failure(await resolveGenerationToken({ project, generationToken: initialParentToken }), "STALE_INPUT");
+      expect(tree(project.cwd)).toEqual(mergedFiles);
+
+      async function applySuccessor(
+        versionId: Protocol.VersionId,
+        layer: Protocol.Layer,
+        scope: Parameters<typeof reviewLayer>[0]["scope"],
+        edit?: { id: string; previous: string; replacement: string },
+      ): Promise<void> {
+        const discussion = data(await reviewLayer({ project, layer, request: REQUEST, scope }), `discuss ${scope.file}`);
+        const decisions: Specs.Decision[] = [];
+        if (edit !== undefined) {
+          const design = data(await readMutationSnapshot({ project, version: { kind: "version", id: versionId } }),
+            `read current source for ${scope.file}`).semantic;
+          const document = design.documents.find(({ file }) => file === scope.file);
+          const range = document?.chunks.find(({ id }) => id === edit.id);
+          const current = design.chunks.find(({ id }) => id === edit.id);
+          if (document === undefined || range === undefined || current === undefined || !current.content.includes(edit.previous)) {
+            throw new Error(`Missing prior fixture text for ${edit.id}`);
+          }
+          decisions.push({ id: edit.id, action: "modify", before: { file: document.file, documentSha256: document.sha256, range },
+            content: current.content.replace(edit.previous, edit.replacement), reason: "Analyze the actual revised source." });
+        }
+        data(await applyLayerDecision({ project, layer, request: REQUEST, contextToken: discussion.contextToken,
+          changes: { graph: graph(), decisions } }), `apply ${scope.file}`);
+      }
+
+      async function configureSuccessor(versionId: Protocol.VersionId): Promise<Acceptance.Plan> {
+        const selectedVersion = { kind: "version", id: versionId } as const;
+        const generation = data(await readGenerationRecords({ project, version: selectedVersion }), "verify real successor generation");
+        expect(generation.check).toMatchObject({ passed: true, issues: [] });
+        const design = data(await readMutationSnapshot({ project, version: selectedVersion }), "read confirmed successor coverage").semantic;
+        const sources = data(await Acceptance.readAcceptanceSources({ project, version: versionId, configuredRuns }), "read successor TEST bytes");
+        const plan = data(Acceptance.planAcceptance({ version: versionId, snapshot: design, generation, configuredRuns, sources,
+          existing: [], affected: [] }), "plan the successor's independent TESTs");
+        const configured = data(await Acceptance.configureAcceptance({ project, command: "direct TEST acceptance", plan }), "configure successor TESTs");
+        if (!configured.check.passed || configured.plan === null) throw new Error(JSON.stringify(configured.check.issues));
+        expect(configured.plan.after).toEqual(saved.plan!.after);
+        return configured.plan;
+      }
+
+      async function writeSuccessorTest(versionId: Protocol.VersionId, owner: string, ownerFile: string, target: string,
+        design: { required: string[]; excluded?: string[] }, bytes: string): Promise<string> {
+        const version = { kind: "version", id: versionId } as const;
+        const prepared = data(await prepareGeneration({ project, version: versionId, owner }), `prepare current ${owner}`);
+        if (prepared.mode !== "prepare" || prepared.delivery.output !== "memory" || typeof prepared.delivery.content !== "string") {
+          throw new Error(`Expected a new complete memory delivery for ${owner}`);
+        }
+        const observed = data(await inspectArtifact({ project, target }), `observe the original ${target}`);
+        if (observed.state !== "loaded") throw new Error(`Expected a loaded original ${target}`);
+        expect(prepared.delivery.record).toMatchObject({ owner, ownerFile, target, version, beforeArtifactSha256: observed.sha256 });
+        expect(prepared.delivery.content).toContain(observed.content);
+        for (const clause of design.required) expect(prepared.delivery.content).toContain(clause);
+        for (const clause of design.excluded ?? []) expect(prepared.delivery.content).not.toContain(clause);
+        expect(data(await resolveGenerationToken({ project, generationToken: prepared.delivery.token }), "verify the real successor delivery token"))
+          .toMatchObject({ owner, ownerFile, target, version, deliveryId: prepared.delivery.record.id });
+        fs.writeFileSync(path.join(project.cwd, target), bytes);
+        const result = data(await completeGeneration({ project, generationToken: prepared.delivery.token, changedFiles: [target] }),
+          `record new bytes for ${owner}`);
+        if (result.mode !== "result") throw new Error(`Missing current receipt for ${owner}`);
+        const records = data(await readGenerationRecords({ project, version, owner }), "observe the current owner's matching receipt");
+        expect(records.check).toMatchObject({ passed: true, issues: [] });
+        expect(records.receipts).toContainEqual(expect.objectContaining({ id: result.receipt.id, owner, ownerFile, target,
+          active: true, deliveryId: prepared.delivery.record.id, artifactSha256: digest(bytes) }));
+        expect(data(await inspectArtifact({ project, target }), "inspect the current test artifact")).toMatchObject({ state: "loaded", sha256: digest(bytes) });
+        return result.receipt.id;
+      }
+
+      const nextVersion = { kind: "version", id: NEXT_VERSION } as const;
+      const prdScope = { kind: "prd", file: PRD_FILE } as const;
+      data(await openVersion({ project, version: NEXT_VERSION }), "open successor for a change confined to the child TEST");
+      await applySuccessor(NEXT_VERSION, "prd", prdScope);
+      data(await confirmLayer({ project, layer: "prd" }), "confirm unchanged PRD");
+      await applySuccessor(NEXT_VERSION, "fsd", parentScope);
+      await applySuccessor(NEXT_VERSION, "fsd", fsdScope, { id: moduleTest, previous: moduleCriterion,
+        replacement: moduleCriterion + "\n" + revisedModuleCriterion });
+      const childReview = await review(sandbox, NEXT_VERSION);
+      data(await confirmLayer({ project, layer: "fsd", review: reviewSubmission(childReview.context) }), "confirm the real child TEST edit");
+      await applySuccessor(NEXT_VERSION, "tdd", tddScope);
+      data(await confirmLayer({ project, layer: "tdd" }), "confirm successor implementation and unit design");
+
+      const reusedParent = data(await readGenerationRecords({ project, version: nextVersion, owner: parentTest }), "check real parent TEST reuse");
+      expect(reusedParent.check).toMatchObject({ passed: true, issues: [] });
+      expect(reusedParent.deliveries).toEqual([]);
+      expect(reusedParent.receipts).toEqual([]);
+      const originalParentManifest = mergedParent.ledger.records.find(({ id }) => id === receiptIds.get(parentTest))!.manifest;
+      expect(reusedParent.reuses).toEqual([expect.objectContaining({ owner: parentTest, ownerFile: parentFile, target: parentTarget,
+        active: true, artifactSha256: digest(parentBytes), source: expect.objectContaining({ version: VERSION, owner: parentTest,
+          ownerFile: parentFile, target: parentTarget, artifactFingerprint: digest(parentBytes), designFingerprint: originalParentManifest.fingerprint }) })]);
+      expect(fs.readFileSync(parentPath, "utf8")).toBe(parentBytes);
+      expect(events(sandbox)).toEqual(executions);
+      const childBytes = program(moduleRun, "  assert.equal(sum(-4, -3), -7);\n  assert.equal(await layer0('input'), 'ok');\n  await assert.rejects(layer0('state-boundary'), { code: 'PHASE_NOT_OPEN' });",
+        "child negative sums", true);
+      await writeSuccessorTest(NEXT_VERSION, moduleTest, moduleFile, moduleTarget,
+        { required: [moduleCriterion, revisedModuleCriterion] }, childBytes);
+      const childPlan = await configureSuccessor(NEXT_VERSION);
+      const unrun = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "no successor execution supplied by parent reuse");
+      expect(unrun.evidence).toEqual([]);
+      expect(unrun.check.passed).toBe(false);
+      const childRequest = { project, version: NEXT_VERSION, accepted: true } as const;
+      const control = path.join(project.cwd, "fail-root_dogfood");
+      fs.writeFileSync(control, "block the child process for this attempt\n");
+      const failedChildRound = data(await Acceptance.executeAcceptance({ project, plan: childPlan, purpose: "version.confirm" }),
+        "execute a real failed child attempt through the evidence module");
+      expect(failedChildRound).toMatchObject({ ran: true, passed: false, exitCode: 1 });
+      const firstChildAttempt = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "read the real blocked parent result");
+      expect(firstChildAttempt.check.passed).toBe(false);
+      expect(firstChildAttempt.evidence).toEqual(expect.arrayContaining(failedChildRound.evidence));
+      const firstChildResult = firstChildAttempt.evidence.find(({ runId }) => runId === moduleRun)!;
+      const blockedParent = firstChildAttempt.evidence.find(({ runId }) => runId === parentRun)!;
+      expect(firstChildResult).toMatchObject({ target: moduleTest, status: "failed", exitCode: 1 });
+      expect(blockedParent).toMatchObject({ target: parentTest, status: "not-run", startedAt: null, finishedAt: null, exitCode: null,
+        reason: "A required prerequisite did not pass" });
+      expect(events(sandbox).slice(executions.length).map(({ runId }) => runId)).toEqual([unitRun, moduleRun]);
+      fs.unlinkSync(control);
+      const childFinal = data(await confirmVersion(childRequest), "finish the successor round after the real child passes");
+      assertActualSuccess(childFinal.acceptance, childPlan);
+      const childExecutions = events(sandbox);
+      expect(childExecutions.slice(executions.length).map(({ runId, marker }) => [runId, marker]))
+        .toEqual([[unitRun, null], [moduleRun, "child negative sums"], [moduleRun, "child negative sums"], [parentRun, "layer2"]]);
+      const passedParent = childFinal.acceptance.evidence.find(({ runId }) => runId === parentRun)!;
+      expect(passedParent.id).not.toBe(blockedParent.id);
+      expect(passedParent.id).not.toBe(parentEvidence.id);
+      expect(childFinal.acceptance.evidence.find(({ runId }) => runId === unitRun))
+        .toEqual(firstChildAttempt.evidence.find(({ runId }) => runId === unitRun));
+      const completedChildRound = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "read genuine retried parent TEST evidence");
+      expect(physicalExecution(completedChildRound.ledger, passedParent, childPlan).round)
+        .toEqual(physicalExecution(completedChildRound.ledger, blockedParent, childPlan).round);
+      expect(data(await mergeVersion({ ...childRequest, confirmationToken: childFinal.confirmationToken }), "merge independently run successor TESTs").merged).toBe(true);
+
+      const contractVersion = "v1.2";
+      data(await openVersion({ project, version: contractVersion }), "open the public contract change");
+      await applySuccessor(contractVersion, "prd", prdScope, { id: PRD_ROOT, previous: "验证实际文件及其独立测试依据。",
+        replacement: "公开组合入口从 layer2 切换为 layer1。仍须独立验证文件和模块。" });
+      data(await confirmLayer({ project, layer: "prd" }), "confirm the changed public entry requirement");
+      await applySuccessor(contractVersion, "fsd", parentScope, { id: parent, previous: parentContract, replacement: revisedParentContract });
+      await applySuccessor(contractVersion, "fsd", parentScope, { id: parentTest, previous: parentCriterion, replacement: revisedParentCriterion });
+      await applySuccessor(contractVersion, "fsd", fsdScope);
+      const publicReview = await review(sandbox, contractVersion);
+      data(await confirmLayer({ project, layer: "fsd", review: reviewSubmission(publicReview.context) }), "confirm the changed parent public interface");
+      await applySuccessor(contractVersion, "tdd", tddScope);
+      data(await confirmLayer({ project, layer: "tdd" }), "confirm current test design before new parent generation");
+
+      const changedVersion = { kind: "version", id: contractVersion } as const;
+      const parentBeforeGeneration = data(await readGenerationRecords({ project, version: changedVersion, owner: parentTest }),
+        "check whether the previous parent TEST remains valid after the public contract changes");
+      expect(parentBeforeGeneration.reuses.filter(({ active }) => active)).toEqual([]);
+      const revisedParentBytes = parentProgram("layer1");
+      const newParentReceipt = await writeSuccessorTest(contractVersion, parentTest, parentFile, parentTarget, {
+        required: [revisedParentContract, revisedParentCriterion],
+        excluded: [parentContract, revisedModuleCriterion, implementationBytes],
+      }, revisedParentBytes);
+      expect(newParentReceipt).not.toBe(receiptIds.get(parentTest));
+      const refreshedParent = data(await readGenerationRecords({ project, version: changedVersion, owner: parentTest }),
+        "read the current parent TEST design and public contract binding");
+      const parentManifest = refreshedParent.ledger.records.find(({ id }) => id === newParentReceipt)?.manifest;
+      for (const id of [parent, parentTest]) expect(parentManifest?.sources).toContainEqual(expect.objectContaining({
+        kind: "chunk", id, view: "current", projection: "content", version: changedVersion, state: "loaded",
+      }));
+      expect(parentManifest?.sources.some(({ id }) => id === moduleTest)).toBe(false);
+      expect(fs.readFileSync(path.join(project.cwd, moduleTarget), "utf8")).toBe(childBytes);
+      expect(fs.readFileSync(parentPath, "utf8")).toBe(revisedParentBytes);
+      const contractPlan = await configureSuccessor(contractVersion);
+      const contractFinal = data(await confirmVersion({ project, version: contractVersion, accepted: true }), "run the current public parent contract");
+      assertNewRuns(sandbox, childExecutions, contractPlan, contractFinal.acceptance, [...final.acceptance.evidence, ...childFinal.acceptance.evidence]);
+      expect(events(sandbox).at(-1)).toMatchObject({ runId: parentRun, marker: "layer1" });
+      const contractResults = data(await Acceptance.readAcceptanceRecords({ project, version: contractVersion }), "read the current public contract execution");
+      const contractResult = contractFinal.acceptance.evidence.find(({ runId }) => runId === parentRun)!;
+      expect(contractResults.check).toMatchObject({ passed: true, issues: [] });
+      expect(contractResult.sourceFingerprint).not.toBe(passedParent.sourceFingerprint);
+      const contractExecution = physicalExecution(contractResults.ledger, contractResult, contractPlan);
+      expect(contractExecution.round.purpose).toBe("version.confirm");
+      expect(contractResults.ledger.records.find(({ id }) => id === contractResult.id)?.manifest.sources).toContainEqual(expect.objectContaining({
+        kind: "artifact", id: parentTarget, state: "loaded", sha256: digest(revisedParentBytes),
+      }));
+      expectHistory(originalHistory);
+      expect(data(await readGenerationRecords({ project, version, owner: parentTest, mode: "historical" }), "read the unchanged historical parent receipt"))
+        .toEqual(mergedParent);
     });
   });
   it("keeps genuine artifact and review reuse separate from two independent full confirmations", { timeout: 180_000 }, async () => {

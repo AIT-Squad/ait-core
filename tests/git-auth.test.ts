@@ -1109,6 +1109,22 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       await git(docs, ["checkout", "-B", "main"]); await git(docs, ["add", "."]); await git(docs, ["commit", "-m", "publish fixture"]);
       await git(fixture.root, ["clone", "--bare", docs, join(fixture.root, "repos", "docs.git")]);
       recordFullAuthStage("module:actual-docs-remote-ready");
+      const docsUrl = `${fixture.baseUrl}/docs.git`;
+      const configBeforeCancel = readFileSync(isolated.config);
+      const cancel = vi.fn(() => null);
+      const cancelled = await executeGit({
+        cwd: docs,
+        command: { args: ["ls-remote", docsUrl, "HEAD"], purpose: "read", remote: docsUrl },
+        onCredential: cancel,
+      });
+      recordFullAuthStage("module:credential-cancellation-settled", { response: cancelled });
+      expect(cancelled).toMatchObject({ ok: false, code: "GIT_AUTH_CANCELLED" });
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledWith({
+        url: docsUrl, operation: "read", reason: "missing", attempt: 1, canStore: false,
+      });
+      expect(readFileSync(isolated.config).equals(configBeforeCancel)).toBe(true);
+      expect(existsSync(isolated.store)).toBe(false);
       process.chdir(cwd);
       const requested: string[] = [];
       const api = createCoreApi({ onProgress: (event) => recordFullAuthStage("clone-publish-owner:" + event.stage + ":" + event.status), onCredential: async (request) => {
@@ -1176,6 +1192,37 @@ describe("module_git_git_auth_tests | independent Git authentication acceptance"
       }
     }
   }, 600_000);
+
+  it("returns tag and commit facts and distinguishes rejected credentials from denied access", async () => {
+    const gitEnv = env();
+    const cwd = await createWorkingRepository("git-module-facts", gitEnv);
+    const expectedCommit = (await git(cwd, ["rev-parse", "HEAD"], gitEnv)).trim();
+    const tag = "git-module-fixture";
+    const tagRef = `refs/tags/${tag}`;
+    const rejected = remote("alpha.git").url;
+    const denied = remote("denied.git").url;
+    await approve(rejected, "alice", secrets.replacement);
+    await approve(denied, "alice", secrets.alice);
+    const deniedStoreEntry = () => storeText().split(/\r?\n/u).find((entry) => entry.endsWith("/denied.git"));
+    const storedDeniedCredential = deniedStoreEntry();
+
+    const facts = await readCoreGitFacts("executeGit", {
+      tagCreated: { cwd, command: { args: ["tag", tag], purpose: "local" } },
+      tag: { cwd, command: { args: ["show-ref", "--verify", tagRef], purpose: "local" } },
+      commit: { cwd, command: { args: ["rev-parse", "--verify", "HEAD^{commit}"], purpose: "local" } },
+      rejected: { cwd, command: { args: ["ls-remote", rejected, "HEAD"], purpose: "read", remote: rejected } },
+      denied: { cwd, command: { args: ["ls-remote", denied, "HEAD"], purpose: "read", remote: denied } },
+    }, gitEnv);
+
+    expect(facts.tagCreated).toMatchObject({ ok: true, data: { exitCode: 0, failureKind: "none" } });
+    expect(facts.tag).toMatchObject({ ok: true, data: { exitCode: 0, stdout: `${expectedCommit} ${tagRef}\n` } });
+    expect(facts.commit).toMatchObject({ ok: true, data: { exitCode: 0, stdout: `${expectedCommit}\n` } });
+    expect(facts.rejected).toMatchObject({ ok: false, code: "GIT_AUTH_REJECTED" });
+    expect(facts.denied).toMatchObject({ ok: false, code: "GIT_REMOTE_ACCESS_DENIED" });
+    expect(storedDeniedCredential !== undefined && deniedStoreEntry() === storedDeniedCredential).toBe(true);
+    const serialized = JSON.stringify(facts);
+    expect([secrets.alice, secrets.replacement].some((secret) => serialized.includes(secret))).toBe(false);
+  });
 });
 
 describe("unit_git_credentials | CLI compatibility", { timeout: 30_000 }, () => {

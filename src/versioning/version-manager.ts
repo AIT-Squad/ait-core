@@ -244,7 +244,17 @@ interface LayerConfirmationSourceSelection {
   sourceIds: Protocol.ChunkId[];
 }
 
-type LayerSourceObservation = Specs.MutationSnapshot | IndexedView;
+/** An already validated semantic snapshot with its ordinary version history, read without configuration. */
+export interface LayerSemanticObservation {
+  semantic: Specs.Snapshot;
+  history: Specs.ChangeHistory | null;
+}
+
+type LayerSourceObservation = Specs.MutationSnapshot | IndexedView | LayerSemanticObservation;
+
+function isLayerSemanticObservation(observed: LayerSourceObservation | undefined): observed is LayerSemanticObservation {
+  return observed !== undefined && "semantic" in observed && !("revision" in observed);
+}
 
 export interface LayerWorkingState {
   schema: "ait-layer-current/1";
@@ -1796,6 +1806,36 @@ Protocol.AsyncResult<LayerStateRecord> {
   return success<LayerStateRecord>({ kind: "current", history: currentHistory.data, capture });
 }
 
+function checkLayerSemanticObservation(project: Protocol.ProjectContext, version: Protocol.VersionId,
+  snapshot: Specs.Snapshot, state: LayerWorkingState, lifecycle?: Lifecycle): Protocol.Result<null> {
+  if (!sameProjectContext(snapshot.project, project) || !sameVersionRef(snapshot.version, { kind: "version", id: version }) ||
+      snapshot.revision !== state.semanticRevision) {
+    return failure("STALE_INPUT", "Layer confirmation observation differs from the current version");
+  }
+  if (lifecycle !== undefined && lifecycle.protocol === "spec-lifecycle/2" && state.base.revision !== lifecycle.baseRevision) {
+    return failure("SOURCE_INVALID", "Observed layer source differs from its version base", { file: lifecyclePath(version) });
+  }
+  return success(null);
+}
+
+/** Bind an already validated read-only design to its real version history. */
+export async function readLayerSemanticObservation(input: { project: Protocol.ProjectContext; version: Protocol.VersionId;
+  snapshot: Specs.Snapshot }): Protocol.AsyncResult<LayerSemanticObservation> {
+  try {
+    if (!exactJson(input, ["project", "version", "snapshot"]) || typeof input.snapshot?.revision !== "string" ||
+        !SHA256_PATTERN.test(input.snapshot.revision)) {
+      return failure("USAGE_ERROR", "Layer observation requires a project, version and semantic snapshot");
+    }
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    const state = await readLayerStateRecord(project.data, version.data); if (!state.ok) return state;
+    if (state.data.kind !== "current")
+      return failure("SOURCE_MISSING", "Version has no ordinary layer history", { file: lifecyclePath(version.data) });
+    const checked = checkLayerSemanticObservation(project.data, version.data, input.snapshot, state.data.capture.state);
+    return checked.ok ? success({ semantic: input.snapshot, history: state.data.history }) : checked;
+  } catch (error) { return caughtFailure(error, "cannot read layer semantic observation"); }
+}
+
 export async function readLayerWorkingState(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
 Protocol.AsyncResult<LayerWorkingCapture | null> {
   try {
@@ -2321,7 +2361,7 @@ Protocol.AsyncResult<Specs.DocumentSnapshot[]> {
 }
 
 async function readChangedLayerSource(project: Protocol.ProjectContext, version: string, source: LayerSourceRef,
-  observed?: LayerSourceObservation, knownChange?: { before: SourceChange; after: SourceChange; bytes: Uint8Array; record: ChangeRecord }):
+  observed?: LayerSourceObservation, knownChange?: SavedLayerChange, designFile?: Protocol.SpecFile):
 Protocol.AsyncResult<Specs.Snapshot> {
   const id = path.posix.basename(source.path, ".yaml");
   const selected = knownChange === undefined ? await readSourceChange(project, version, id) : success(knownChange);
@@ -2345,8 +2385,14 @@ Protocol.AsyncResult<Specs.Snapshot> {
     return failure("SOURCE_INVALID", "Retained source does not bind its ordinary change revision", { file: source.path });
   }
   const files = new Set(selection.files);
-  const documents = indexed === undefined ? success(semantic.documents.filter(({ file }) => files.has(file)))
-    : await readIndexedSourceDocuments(indexed, files);
+  if (designFile !== undefined && (indexed?.graph.graphSchema !== "ait-specgraph/2" ||
+      selection.graphSchema !== "ait-specgraph/2" || !files.has(designFile) ||
+      (compact === undefined ? selected.data.record.target !== designFile : compact.file !== designFile))) {
+    return failure("SOURCE_INVALID", "Accepted source does not select the requested TDD design", { file: designFile });
+  }
+  const documentFiles = designFile === undefined ? files : new Set([designFile]);
+  const documents = indexed === undefined ? success(semantic.documents.filter(({ file }) => documentFiles.has(file)))
+    : await readIndexedSourceDocuments(indexed, documentFiles);
   if (!documents.ok) return documents;
   const rows = "semantic" in current.data ? sourceRows({ ...current.data.semantic, documents: documents.data })
     : indexedSourceRows(current.data, files, documents.data);
@@ -2366,7 +2412,7 @@ Protocol.AsyncResult<Specs.Snapshot> {
     for (const [group, values] of Object.entries(change.data.before.rows)) {
       if (!Object.hasOwn(rows, group) || values === null || typeof values !== "object") return failure("SOURCE_INVALID", "Unknown change group", { file: source.path });
       for (const [key, value] of Object.entries(values)) {
-        if (group === "documents" && !files.has(key)) continue;
+        if (group === "documents" && !documentFiles.has(key)) continue;
         if (value === null) delete rows[group]![key]; else rows[group]![key] = value;
       }
     }
@@ -2376,6 +2422,29 @@ Protocol.AsyncResult<Specs.Snapshot> {
     return values[key];
   });
   try {
+    if (designFile !== undefined) {
+      const versionRef = { kind: "version" as const, id: version };
+      const design = materializeSourceRows(rows, versionRef, documentFiles);
+      if (!design.ok) return design;
+      if (design.data.documents.length !== 1 || !design.data.chunks.some(chunk => chunk.role === "root")) {
+        return failure("SOURCE_MISSING", "Accepted source has lost the target TDD document or root", { file: designFile });
+      }
+      const selectedIds = new Set(confirmationGraph(rows, files).chunks.map(({ id }) => id));
+      const designIds = new Set(design.data.chunks.map(({ id }) => id));
+      const projection: Omit<Specs.Snapshot, "revision"> = {
+        project, version: versionRef,
+        profile: "semantic" in current.data ? current.data.semantic.profile : current.data.policy.profile,
+        graphSchema: "ait-specgraph/2", documents: design.data.documents, chunks: design.data.chunks,
+        // Keep the accepted parent identity without reading the parent file.
+        edges: design.data.edges.filter(({ rel, src, dst }) => rel === "details" && selectedIds.has(src) && designIds.has(dst)),
+        artifacts: design.data.artifacts.filter(({ owner }) => designIds.has(owner)),
+        testCoverage: pick(selection.testChunks.filter(id => designIds.has(id)), rows.testCoverage!) as Specs.TestCoverage[],
+        interfaceExports: [], dependencyUses: [], retiring: [],
+      };
+      // The registered selection identifies the source. This file projection has its own revision.
+      const revision = hashSnapshot(projection);
+      return revision.ok ? checkedLayerSourceSnapshot({ ...projection, revision: revision.data }, project, version) : revision;
+    }
     const documents = (pick(selection.files, rows.documents!) as { file: string; content: string }[]).map(document => {
       const parsed = parseSpecDocument({ ...document, version: { kind: "version", id: version } });
       if (!parsed.ok) throw new Error(parsed.error); return parsed.data.document;
@@ -2643,6 +2712,65 @@ function rewindLayerConfirmationRows(rows: LayerChangeRows, change: SavedLayerCh
   }
 }
 
+interface SelectedConfirmationRows {
+  graph: LayerConfirmationGraph;
+  documents: ChangeRows;
+}
+
+/** Read the current ranges only where a real changed-document row has no historical body. */
+async function materializeConfirmationSelection(input: {
+  project: Protocol.ProjectContext; version: Protocol.VersionRef; current: Specs.Snapshot | IndexedView;
+  before: SelectedConfirmationRows; after: SelectedConfirmationRows;
+}): Protocol.AsyncResult<{ before: RetirementSource; after: RetirementSource }> {
+  const { project, version, current, before, after } = input;
+  const needed = new Set<Protocol.ChunkId>();
+  for (const side of [before, after]) for (const { id, file } of side.graph.chunks) {
+    if (!Object.hasOwn(side.documents, file)) needed.add(id);
+  }
+  const bodies = new Map<Protocol.ChunkId, Specs.ChunkText>();
+  if (needed.size > 0) {
+    if ("index" in current) {
+      const selected = await readMutationSnapshot({ project, version, selection: { files: [], chunks: [...needed] },
+        expectedMutationRevision: current.mutationRevision });
+      if (!selected.ok) return selected;
+      for (const { source, content } of selected.data.sections) bodies.set(source.chunk, { source, content });
+    } else {
+      for (const chunk of current.chunks) if (needed.has(chunk.id)) bodies.set(chunk.id, chunk);
+    }
+  }
+  const historical = new Map<object, Map<Protocol.ChunkId, Specs.ParsedSpecChunk>>();
+  const materialize = ({ graph, documents }: SelectedConfirmationRows): Protocol.Result<RetirementSource> => {
+    const chunks: Specs.Chunk[] = [];
+    for (const chunk of graph.chunks) {
+      const { file, id } = chunk;
+      let body = bodies.get(id);
+      if (Object.hasOwn(documents, file)) {
+        const row = documents[file] as { file?: unknown; content?: unknown } | null;
+        if (row === null || typeof row !== "object" || row.file !== file || typeof row.content !== "string") {
+          return failure("SOURCE_INVALID", "Confirmed change has an invalid document source", { file, chunk: id });
+        }
+        let parsed = historical.get(row);
+        if (parsed === undefined) {
+          const document = parseSpecDocument({ file, version, content: row.content });
+          if (!document.ok) return document;
+          parsed = new Map(document.data.chunks.map((item) => [item.id, item]));
+          historical.set(row, parsed);
+        }
+        body = parsed.get(id);
+      }
+      if (body === undefined) return failure("SOURCE_MISSING", "Confirmed change has no source for the selected chunk", { file, chunk: id });
+      if (body.source.file !== file || body.source.sha256 !== chunk.source.sha256 || sha256Hex(body.content) !== chunk.source.sha256) {
+        return failure("SOURCE_INVALID", "Confirmed change differs from the selected chunk bytes", { file, chunk: id });
+      }
+      chunks.push({ ...chunk, content: body.content });
+    }
+    return success({ ...graph, chunks, documents: [] });
+  };
+  const old = materialize(before); if (!old.ok) return old;
+  const next = materialize(after); if (!next.ok) return next;
+  return success({ before: old.data, after: next.data });
+}
+
 const confirmationSourceSelectionSchema = z.array(z.object({
   confirmationId: z.string().regex(SHA256_PATTERN),
   sourceIds: z.array(z.string().min(1)).min(1),
@@ -2696,15 +2824,22 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
     const metadata = await readVersionMetaState(project.data, version.data); if (!metadata.ok) return metadata;
     if (phaseRank(metadata.data.meta.phase as Protocol.Phase) < phaseRank(phaseForLayer(input.layer, true))) return unavailable();
     const versionRef = { kind: "version" as const, id: version.data };
-    const observation = observed === undefined ? undefined : "semantic" in observed ? observed.semantic : observed;
-    const mutationRevision = observed === undefined ? undefined : "semantic" in observed ? observed.revision : observed.mutationRevision;
-    if (observation !== undefined && (!sameProjectContext(observation.project, project.data) ||
-        !sameVersionRef(observation.version, versionRef) || mutationRevision !== metadata.data.meta.lifecycle?.mutationRevision)) {
-      return failure("STALE_INPUT", "Layer confirmation observation differs from the current version");
+    const semanticOnly = isLayerSemanticObservation(observed) ? observed : undefined;
+    if (observed !== undefined && "revision" in observed) {
+      const observation = "index" in observed ? observed : observed.semantic;
+      const mutationRevision = "index" in observed ? observed.mutationRevision : observed.revision;
+      if (!sameProjectContext(observation.project, project.data) || !sameVersionRef(observation.version, versionRef) ||
+          mutationRevision !== metadata.data.meta.lifecycle?.mutationRevision) {
+        return failure("STALE_INPUT", "Layer confirmation observation differs from the current version");
+      }
     }
     const state = await readLayerStateRecord(project.data, version.data, observed?.history); if (!state.ok) return state;
     if (state.data.kind !== "current") return unavailable();
     const working = state.data.capture.state;
+    if (semanticOnly !== undefined) {
+      const checked = checkLayerSemanticObservation(project.data, version.data, semanticOnly.semantic, working, metadata.data.meta.lifecycle);
+      if (!checked.ok) return checked;
+    }
     const allRecords = (working.confirmations ?? []).filter(record => record.layer === input.layer && !record.invalidated);
     const records = input.sources === undefined ? allRecords : allRecords.filter(({ id }) => wanted.has(id));
     if ((input.sources !== undefined && records.length !== wanted.size) || records.length === 0) return unavailable();
@@ -2798,6 +2933,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
     const graphs: LayerConfirmedGraph[] = [];
     const sources: LayerConfirmedSource[] = [];
     const graphOnly = input.projection === "graph";
+    const selectedBodies = input.sources !== undefined;
     const omitDocuments = new Set<Protocol.SpecFile>();
     for (const { record, identity, files, sourceIds } of selected) {
       const ids = new Set(sourceIds);
@@ -2814,7 +2950,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
         continue;
       }
       if (current === null) return failure("SOURCE_MISSING", "Layer confirmation has no current source index", { field: "sources" });
-      const documents = graphOnly ? success<Specs.DocumentSnapshot[]>([])
+      const documents = graphOnly || selectedBodies ? success<Specs.DocumentSnapshot[]>([])
         : "index" in current ? await readIndexedSourceDocuments(current, files) : success(current.documents);
       if (!documents.ok) return documents;
       const rows = selectedConfirmationRows(current, files, ids, documents.data);
@@ -2822,9 +2958,11 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
         .filter(position => position >= record.beforeIndex).sort((left, right) => right - left);
       let afterGraph: LayerConfirmationGraph | undefined;
       let afterSource: RetirementSource | undefined;
+      let afterSelection: SelectedConfirmationRows | undefined;
       for (const position of positions) {
-        if (position < record.afterIndex && afterGraph === undefined && afterSource === undefined) {
+        if (position < record.afterIndex && afterGraph === undefined && afterSource === undefined && afterSelection === undefined) {
           if (graphOnly) afterGraph = confirmationGraph(rows);
+          else if (selectedBodies) afterSelection = { graph: confirmationGraph(rows), documents: { ...rows.documents } };
           else {
             const view = materializeSourceRows(rows, versionRef, files); if (!view.ok) return view;
             afterSource = view.data;
@@ -2836,6 +2974,12 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
       if (graphOnly) {
         const before = confirmationGraph(rows);
         graphs.push({ ...identity, before, after: afterGraph ?? before });
+      } else if (selectedBodies) {
+        const before = { graph: confirmationGraph(rows), documents: rows.documents };
+        const materialized = await materializeConfirmationSelection({ project: project.data, version: versionRef, current, before,
+          after: afterSelection ?? before });
+        if (!materialized.ok) return materialized;
+        sources.push({ ...identity, ...materialized.data });
       } else {
         const before = materializeSourceRows(rows, versionRef, files); if (!before.ok) return before;
         sources.push({ ...identity, before: before.data, after: afterSource ?? before.data });
@@ -2940,26 +3084,45 @@ Protocol.AsyncResult<{ snapshot: Specs.Snapshot; paths: string[] }> {
   return success({ snapshot: snapshot.data, paths: [...paths].sort(compareStr) });
 }
 
-export async function readLayerSource(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; source: LayerSourceRef },
+export async function readLayerSource(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; source: LayerSourceRef;
+  designFile?: Protocol.SpecFile },
   observed?: LayerSourceObservation, use: "historical" | "current" = "historical"):
 Protocol.AsyncResult<Specs.Snapshot> {
   try {
-    if (!exactJson(input, ["project", "version", "source"])) return failure("USAGE_ERROR", "layer source read requires project, version and source");
+    if (!exactJson(input, ["project", "version", "source", ...(input?.designFile === undefined ? [] : ["designFile"])]))
+      return failure("USAGE_ERROR", "layer source read requires project, version and source");
     const project = validateProjectContext(input.project); if (!project.ok) return project;
     const version = validateVersionId(input.version); if (!version.ok) return version;
     const source = checkedLayerSourceRef(input.source, version.data,
       input.source?.path === metaProjectPath(version.data) || input.source?.path === layerBasePath(version.data) ? "base" : "accepted");
     if (!source.ok) return source;
-    if (source.data.selection !== undefined) {
+    const designFile = input.designFile;
+    if (designFile !== undefined && (!selectedSpecFile.safeParse(designFile).success || !designFile.startsWith("tdd/") ||
+        observed === undefined || !("index" in observed) || !source.data.path.startsWith("project-docs/.meta/changes/"))) {
+      return failure("USAGE_ERROR", "A file design selection requires an indexed TDD and its ordinary change source", { field: "designFile" });
+    }
+    const selectedFile = designFile ?? source.data.selection?.file;
+    const semanticOnly = isLayerSemanticObservation(observed) ? observed : undefined;
+    if (selectedFile !== undefined || semanticOnly !== undefined) {
       const state = await readLayerStateRecord(project.data, version.data, observed?.history);
       if (!state.ok) return state;
       const working = state.data.kind === "current" ? state.data.capture.state : null;
-      const registered = working?.acceptedFiles.find(entry => entry.batchId === null && entry.file === source.data.selection!.file &&
-        canonicalJson(entry.source) === canonicalJson(source.data));
-      if (registered === undefined)
-        return failure("SOURCE_INVALID", "Retained source does not belong to the recorded accepted file", { file: source.data.selection.file });
-      if (use === "current" && registered.retainedEpoch !== working?.epochs[registered.layer])
-        return failure("STALE_INPUT", "Retained source belongs to a prior layer epoch", { file: registered.file });
+      if (semanticOnly !== undefined) {
+        if (working === null) return failure("SOURCE_MISSING", "Version has no ordinary layer history", { file: lifecyclePath(version.data) });
+        const checked = checkLayerSemanticObservation(project.data, version.data, semanticOnly.semantic, working);
+        if (!checked.ok) return checked;
+      }
+      if (selectedFile !== undefined) {
+        const registered = working?.acceptedFiles.find(entry => entry.file === selectedFile &&
+          (source.data.selection === undefined ? entry.batchId !== null : entry.batchId === null) &&
+          canonicalJson(entry.source) === canonicalJson(source.data));
+        if (registered === undefined)
+          return failure("SOURCE_INVALID", source.data.selection === undefined
+            ? "Accepted source does not belong to the recorded accepted file"
+            : "Retained source does not belong to the recorded accepted file", { file: selectedFile });
+        if (registered.batchId === null && use === "current" && registered.retainedEpoch !== working?.epochs[registered.layer])
+          return failure("STALE_INPUT", "Retained source belongs to a prior layer epoch", { file: registered.file });
+      }
     }
     if (source.data.path === metaProjectPath(version.data)) {
       const state = await readLayerWorkingState({ project: project.data, version: version.data }); if (!state.ok) return state;
@@ -2971,7 +3134,8 @@ Protocol.AsyncResult<Specs.Snapshot> {
       const base = await readFixedLayerBase(project.data, version.data, input.source);
       return base.ok ? success(base.data.snapshot.semantic) : base;
     }
-    if (source.data.path.startsWith("project-docs/.meta/changes/")) return readChangedLayerSource(project.data, version.data, source.data, observed);
+    if (source.data.path.startsWith("project-docs/.meta/changes/"))
+      return readChangedLayerSource(project.data, version.data, source.data, observed, undefined, designFile);
     const read = await readStoredLayerSource(project.data, version.data, input.source);
     return read.ok ? success(read.data.snapshot) : read;
   } catch (error) { return caughtFailure(error, "cannot read accepted layer source"); }
@@ -6255,13 +6419,21 @@ Protocol.AsyncResult<{ version: string; hostCommit: string | null } | null> {
 export async function openVersion(input:{project:Protocol.ProjectContext;version:Protocol.VersionId;title?:string;
   migration?:{protocol:"spec-migration/1";baselineFingerprint:Protocol.Sha256}}):Protocol.AsyncResult<VersionState>{
   try{
-    if(input===null||typeof input!=="object"||Array.isArray(input)||Object.keys(input).some((key)=>!["project","version","title","migration"].includes(key))||
-      !("project"in input)||!("version"in input))return failure("USAGE_ERROR","openVersion has unknown or missing fields");
-    const project=validateProjectContext(input.project);if(!project.ok)return project;
-    const version=validateVersionId(input.version);if(!version.ok)return version;
-    if(input.title!==undefined&&(typeof input.title!=="string"||input.title.includes("\0")))return failure("USAGE_ERROR","title is invalid");
-    if(input.migration!==undefined&&(!exactJson(input.migration,["protocol","baselineFingerprint"])||input.migration.protocol!=="spec-migration/1"||!SHA256_PATTERN.test(input.migration.baselineFingerprint)))
-      return failure("USAGE_ERROR","migration request is invalid");
+    if (input === null || typeof input !== "object" || Array.isArray(input) ||
+        Object.keys(input).some(key => !["project", "version", "title", "migration"].includes(key)) ||
+        !Object.hasOwn(input, "project") || !Object.hasOwn(input, "version")) {
+      return failure("USAGE_ERROR", "openVersion has unknown or missing fields");
+    }
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    if (input.title !== undefined && (typeof input.title !== "string" || input.title.includes("\0"))) {
+      return failure("USAGE_ERROR", "title is invalid");
+    }
+    if (input.migration !== undefined && (!exactJson(input.migration, ["protocol", "baselineFingerprint"]) ||
+        input.migration.protocol !== "spec-migration/1" || typeof input.migration.baselineFingerprint !== "string" ||
+        !SHA256_PATTERN.test(input.migration.baselineFingerprint))) {
+      return failure("USAGE_ERROR", "migration request is invalid");
+    }
     const versions=await listVersionMetaIds(project.data);if(!versions.ok)return versions;
     if(versions.data.includes(version.data))return failure("MUTATION_CONFLICT","version already exists");
     const active=await readActiveVersionIdentity({project:project.data});
@@ -6428,7 +6600,7 @@ function finalSourceError(error:unknown,label:string):Protocol.Failure{if(error 
 const finalRecordSchema=z.object({schema:z.literal(FINAL_SCHEMA),state:z.literal("confirmed"),request:z.object({
   version:z.string().regex(VERSION_ID_PATTERN),instanceId:z.string().min(1),recordedAt:z.string().datetime(),source:finalSourceSchema,artifactPaths:z.array(finalPathSchema)
 }).strict(),result:finalResultSchema,confirmation:SpecsConfirmationSchema}).strict();
-function finalToken(request:FinalConfirmationRecord["request"],fingerprint:string):string{
+export function finalConfirmationToken(request:FinalConfirmationRecord["request"],fingerprint:string):string{
   return "confirm-se1."+finalDigest("token",{version:request.version,instanceId:request.instanceId,fingerprint});
 }
 /** Decode old completed business results without consulting their execution records. */
@@ -6461,7 +6633,7 @@ async function readFinalRecord(project:Protocol.ProjectContext,version:string):P
   }
   const record=parsed.data;
   if(record.request.version!==version||record.result.version!==version||record.result.fingerprint!==record.request.source.materialFingerprint||
-      record.result.confirmationToken!==finalToken(record.request,record.result.fingerprint)||record.result.binding.docsAnchor!==version||
+      record.result.confirmationToken!==finalConfirmationToken(record.request,record.result.fingerprint)||record.result.binding.docsAnchor!==version||
       !record.result.acceptance.passed||record.result.acceptance.exitCode!==(record.result.acceptance.ran?0:null)||record.result.acceptance.evidence.length===0||
       new Set(record.request.artifactPaths).size!==record.request.artifactPaths.length||
       record.request.artifactPaths.some((entry,index)=>index>0&&compareStr(record.request.artifactPaths[index-1]!,entry)>=0))
@@ -7189,8 +7361,14 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
     const round=await readLayerRoundFacts(project.data,version.data);if(!round.ok)return round;
     if(record.schema!==FINAL_SCHEMA||record.request.instanceId!==round.data.instanceId||
         metadata.data.meta.lifecycle?.mutationRevision!==record.request.source.mutationRevision||
-        metadata.data.meta.code_result!==record.result.binding.hostCommit||metadata.data.meta.revert_anchor?.docs_ref!==version.data)
+        metadata.data.meta.code_result!==record.result.binding.hostCommit||metadata.data.meta.revert_anchor?.docs_ref!==version.data||
+        metadata.data.meta.revert_anchor?.code_result!==record.result.binding.hostCommit)
       return failure("CONFIRMATION_STALE","confirmation does not belong to the current version state");
+    const configuration = await readConfiguration({ project: project.data, profile: "spec-evolution/1" });
+    if (!configuration.ok) return configuration;
+    if (configuration.data.fingerprint !== record.request.source.policyFingerprint) {
+      return failure("CONFIRMATION_STALE", "The configuration for the confirmed version changed");
+    }
     const stored = await Registry.readRecords({ project: project.data, version: version.data, kind: "acceptance" });
     if (!stored.ok) return stored;
     const ledger = stored.data;
@@ -7282,7 +7460,101 @@ async function projectFinalVersionState(project:Protocol.ProjectContext,meta:Ver
     return success({...state,confirmationToken:null,pending:[...state.pending,{code:"CONFIRMATION_STALE",severity:"block",message:"Version content changed; confirm the current result again."}]});
   return success({...state,confirmationToken:record.result.confirmationToken,binding:{...record.result.binding,codeBase:meta.code_base}});
 }
-type ConfirmVersionInput = { project: Protocol.ProjectContext; version: Protocol.VersionId; accepted: true };
+export type ConfirmVersionInput = { project: Protocol.ProjectContext; version: Protocol.VersionId; accepted: true };
+
+type PreparedFinalFacts = FinalFacts & { plan: Acceptance.Plan; acceptanceFacts: Acceptance.CurrentAcceptanceFacts };
+
+/** Read the gate and, on an explicit recheck, clear the old confirmed phase before TEST can run. */
+export async function prepareFinalConfirmation(input: ConfirmVersionInput & { includeObservation?: true }):
+Protocol.AsyncResult<{ project: Protocol.ProjectContext; version: Protocol.VersionId; facts: PreparedFinalFacts; revoked: boolean }> {
+  try {
+    const fields = input?.includeObservation === true ? ["project", "version", "accepted", "includeObservation"] : ["project", "version", "accepted"];
+    if (!plainBusinessData(input) || !exactJson(input, fields) || input.accepted !== true) {
+      return failure("USAGE_ERROR", "confirmVersion requires accepted=true and only its declared fields");
+    }
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    const initial = await collectFinalFacts({ project: project.data, version: version.data, configured: true });
+    if (!initial.ok) return initial;
+    const { plan, acceptanceFacts } = initial.data;
+    if (plan === null || acceptanceFacts === null) {
+      return failure("ACCEPTANCE_PLAN_REQUIRED", "Configured TEST acceptance plan is missing");
+    }
+    const previous = await readFinalRecord(project.data, version.data); if (!previous.ok) return previous;
+    const metadata = initial.data.meta;
+    const revoked = metadata.meta.phase === "version-confirmed";
+    if (revoked) {
+      const reopened = phaseCompatibility({ ...metadata.meta, confirmed_plan: null, code_result: null, revert_anchor: null }, "tdd-confirm");
+      const reset = await applyFileSets({ fileSets: [metaWrite(project.data, metadata, reopened)] });
+      if (!reset.ok) return reset;
+    }
+    return success({ project: project.data, version: version.data, facts: { ...initial.data, plan, acceptanceFacts }, revoked });
+  } catch (error) { return finalSourceError(error, "prepareFinalConfirmation failed"); }
+}
+
+/** Bind the invocation's actual results to the design facts that passed the gate. */
+export async function evaluateFinalInvocation(input: {
+  project: Protocol.ProjectContext; version: Protocol.VersionId; facts: PreparedFinalFacts; outcome: Acceptance.Outcome;
+}): Protocol.AsyncResult<{ source: FinalConfirmationSource; fingerprint: Protocol.Sha256; confirmation: Specs.Confirmation }> {
+  try {
+    const records = await Registry.readRecords({ project: input.project, version: input.version, kind: "acceptance" });
+    if (!records.ok) return records;
+    const invocation = withInvocationAcceptance(input.facts, input.outcome, records.data);
+    if (!invocation.ok) return invocation;
+    const evaluated = evaluationFromFacts(invocation.data);
+    return evaluated.ok ? success({ source: invocation.data.source, fingerprint: evaluated.data.fingerprint,
+      confirmation: evaluated.data.confirmation }) : evaluated;
+  } catch (error) { return finalSourceError(error, "evaluateFinalInvocation failed"); }
+}
+
+/** Save the successful confirmation and its version binding as one finite write set. */
+export async function saveFinalConfirmation(input: { project: Protocol.ProjectContext; record: FinalConfirmationRecord }):
+Protocol.AsyncResult<null> {
+  try {
+    if (!plainBusinessData(input) || !exactJson(input, ["project", "record"])) {
+      return failure("USAGE_ERROR", "saveFinalConfirmation requires project and record");
+    }
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const parsed = finalRecordSchema.safeParse(input.record);
+    if (!parsed.success) return failure("USAGE_ERROR", "saveFinalConfirmation requires a current completed confirmation record");
+    const record = parsed.data;
+    const { request, result } = record;
+    const version = request.version;
+    const hostCommit = result.binding.hostCommit;
+    const { acceptance } = result;
+    if (result.version !== version || result.binding.docsCommit !== null || result.binding.docsAnchor !== version ||
+        hostCommit !== null && !GIT_COMMIT_PATTERN.test(hostCommit) || result.fingerprint !== request.source.materialFingerprint ||
+        result.confirmationToken !== finalConfirmationToken(request, result.fingerprint) ||
+        record.confirmation.policyFingerprint !== request.source.policyFingerprint ||
+        record.confirmation.historyFingerprint !== request.source.historyFingerprint ||
+        !acceptance.passed || acceptance.exitCode !== (acceptance.ran ? 0 : null) || acceptance.evidence.length === 0 ||
+        acceptance.issues.some(issue => issue.severity === "block") ||
+        new Set(acceptance.evidence.map(item => item.id)).size !== acceptance.evidence.length ||
+        new Set(acceptance.evidence.map(item => item.runId)).size !== acceptance.evidence.length ||
+        request.artifactPaths.some((entry, index) => index > 0 && compareStr(request.artifactPaths[index - 1]!, entry) >= 0)) {
+      return failure("USAGE_ERROR", "saveFinalConfirmation has inconsistent confirmation fields");
+    }
+    const active = await readActiveVersionIdentity({ project: project.data });
+    if (!active.ok && active.code !== "NO_ACTIVE_VERSION") return active;
+    if (!active.ok || active.data.version !== version) {
+      return failure("PHASE_NOT_OPEN", "final confirmation requires this version to be the unique active version");
+    }
+    const metadata = await readVersionMetaState(project.data, version); if (!metadata.ok) return metadata;
+    const lifecycle = metadata.data.meta.lifecycle;
+    if (lifecycle === undefined) return failure("MIGRATION_REQUIRED", "final confirmation requires a spec-evolution lifecycle");
+    if (metadata.data.meta.phase !== "tdd-confirm") return failure("PHASE_NOT_OPEN", "final confirmation requires TDD confirmation");
+    const round = await readLayerRoundFacts(project.data, version); if (!round.ok) return round;
+    if (round.data.instanceId !== request.instanceId || lifecycle.mutationRevision !== request.source.mutationRevision) {
+      return failure("CONFIRMATION_STALE", "confirmation does not belong to the current version state");
+    }
+    const previous = await readFinalRecord(project.data, version); if (!previous.ok) return previous;
+    const meta = phaseCompatibility({ ...metadata.data.meta, docs_commit: null, code_result: hostCommit,
+      confirmed_plan: null, revert_anchor: { docs_ref: version, code_result: hostCommit } }, "version-confirmed");
+    const written = await applyFileSets({ fileSets: [metaWrite(project.data, metadata.data, meta), { scope: { root: project.data.cwd },
+      changes: [writeForBytes(finalPath(version), previous.data.before, encodeCanonicalJson(record))] }] });
+    return written.ok ? success(null) : written;
+  } catch (error) { return finalSourceError(error, "saveFinalConfirmation failed"); }
+}
 
 export function confirmVersion(input: ConfirmVersionInput & { includeObservation: true }):
 Protocol.AsyncResult<ConfirmedVersionResult>;
@@ -7290,78 +7562,9 @@ export function confirmVersion(input: ConfirmVersionInput & { includeObservation
 Protocol.AsyncResult<FinalConfirmation>;
 export async function confirmVersion(input: ConfirmVersionInput & { includeObservation?: true }):
 Protocol.AsyncResult<FinalConfirmation | ConfirmedVersionResult> {
-  let createdCommit: string | null = null;
-  let revoked = false;
-  let executed = false;
-  const failed = (result: Protocol.Failure): Protocol.Failure => {
-    if (!revoked && !executed && createdCommit === null) return result;
-    const issues = [...(result.details?.issues ?? [])];
-    if (createdCommit !== null) issues.push({ code: "ARTIFACT_COMMIT_CREATED", severity: "warning",
-      message: "Artifact commit " + createdCommit + " was created before confirmation failed." });
-    return failure(result.code, result.error, { effect: "partial", retryable: result.details?.retryable ?? false, issues });
-  };
-  try {
-    const includeObservation = input?.includeObservation === true;
-    const fields = includeObservation ? ["project", "version", "accepted", "includeObservation"] : ["project", "version", "accepted"];
-    if (!plainBusinessData(input) || !exactJson(input, fields) || input.accepted !== true)
-      return failure("USAGE_ERROR", "confirmVersion requires accepted=true and only its declared fields");
-    const project = validateProjectContext(input.project); if (!project.ok) return project;
-    const version = validateVersionId(input.version); if (!version.ok) return version;
-    const initial = await collectFinalFacts({ project: project.data, version: version.data, configured: true });
-    if (!initial.ok) return initial;
-    const facts = initial.data;
-    if (facts.plan === null || facts.acceptanceFacts === null)
-      return failure("ACCEPTANCE_PLAN_REQUIRED", "Configured TEST acceptance plan is missing");
-    const previous = await readFinalRecord(project.data, version.data); if (!previous.ok) return previous;
-    let metadata = facts.meta;
-    if (metadata.meta.phase === "version-confirmed") {
-      const reopened = phaseCompatibility({ ...metadata.meta, confirmed_plan: null, code_result: null, revert_anchor: null }, "tdd-confirm");
-      const writes = metaWrite(project.data, metadata, reopened);
-      const reset = await applyFileSets({ fileSets: [writes] }); if (!reset.ok) return reset;
-      revoked = true;
-      const write = writes.changes[0]!;
-      if (write.action !== "write") return failed(failure("INTERNAL_ERROR", "Confirmation revocation did not write version metadata"));
-      metadata = { ...metadata, meta: reopened, bytes: write.bytes, sha256: sha256Bytes(write.bytes) };
-    }
-    const actual = await Acceptance.executeAcceptance({ project: project.data, plan: facts.plan, purpose: "version.confirm",
-      facts: facts.acceptanceFacts });
-    if (!actual.ok) return failed(actual);
-    executed = actual.data.ran;
-    if (!actual.data.passed) return failed(failure("ACCEPTANCE_FAILED", "Required TEST runs did not pass", {
-      issues: actual.data.issues, effect: actual.data.changedFiles.length > 0 ? "partial" : "none",
-    }));
-    const records = await Registry.readRecords({ project: project.data, version: version.data, kind: "acceptance" });
-    if (!records.ok) return failed(records);
-    const invocation = withInvocationAcceptance(facts, actual.data, records.data); if (!invocation.ok) return failed(invocation);
-    const evaluation = evaluationFromFacts(invocation.data); if (!evaluation.ok) return failed(evaluation);
-    const bound = await RepositoryHistory.bindArtifactCommit({ project: project.data, paths: facts.artifactPaths,
-      message: "ait: confirm " + version.data + " artifacts" });
-    if (!bound.ok) return failed(bound);
-    if (bound.data.created) createdCommit = bound.data.commit;
-    const request: FinalConfirmationRecord["request"] = { version: version.data, instanceId: facts.instanceId,
-      recordedAt: new Date().toISOString(), source: invocation.data.source, artifactPaths: facts.artifactPaths };
-    const result: FinalConfirmation = { version: version.data, confirmed: true,
-      confirmationToken: finalToken(request, evaluation.data.fingerprint), fingerprint: evaluation.data.fingerprint,
-      binding: { docsCommit: null, hostCommit: bound.data.commit, docsAnchor: version.data }, acceptance: actual.data };
-    const record: FinalConfirmationRecord = { schema: FINAL_SCHEMA, state: "confirmed", request, result,
-      confirmation: evaluation.data.confirmation };
-    const meta = phaseCompatibility({ ...metadata.meta, docs_commit: null, code_result: bound.data.commit,
-      confirmed_plan: null, revert_anchor: { docs_ref: version.data, code_result: bound.data.commit } }, "version-confirmed");
-    const written = await applyFileSets({ fileSets: [metaWrite(project.data, metadata, meta), { scope: { root: project.data.cwd },
-      changes: [writeForBytes(finalPath(version.data), previous.data.before, encodeCanonicalJson(record))] }] });
-    if (!written.ok) return failed(written);
-    if (!includeObservation) return success(result);
-    const acceptance: Acceptance.AcceptanceView = {
-      version: version.data, command: facts.acceptanceFacts.configuration.command, plan: facts.plan,
-      publicPlan: facts.acceptanceFacts.publicPlan,
-      scope: facts.acceptanceFacts.configuration.scope,
-      evidence: actual.data.evidence, check: { passed: true, issues: actual.data.issues, fingerprint: facts.plan.fingerprint }, mode: "current",
-    };
-    return success({ ...result, observed: { artifactCount: facts.artifactPaths.length, snapshot: facts.snapshot.semantic, acceptance,
-      generationEnforcement: facts.snapshot.policy.configuredPolicy.generationReceipts } });
-  } catch (error) {
-    return failed(finalSourceError(error, "confirmVersion failed"));
-  }
+  const { confirmVersion: coordinate } = await import("../new-model/layer-confirmation.js");
+  return input?.includeObservation === true ? coordinate(input as ConfirmVersionInput & { includeObservation: true })
+    : coordinate(input as ConfirmVersionInput);
 }
 
 export class VersionManager {

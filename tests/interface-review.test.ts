@@ -1361,6 +1361,34 @@ describe("module_review_interface_review_tests", () => {
   });
 
 
+  it("scopes review targets without weakening their public contract evidence", () => {
+    const snapshot = makeSharedTypeReviewSnapshot();
+    const full = buildContext(snapshot);
+    const selected = expectOk(buildInterfaceReviewContext({
+      snapshot, existing: [], targetChunks: [CHILD_CONSUMER],
+    }), "build a selected child interface review");
+    expect(selected).toMatchObject({ protocol: "interface-review/1", version: VERSION_ID, rule_version: "D19/1" });
+    expect(selected.targets.map(({ target_chunk }) => target_chunk)).toEqual([CHILD_CONSUMER]);
+    expect(selected.targets).toEqual(full.targets.filter(({ target_chunk }) => target_chunk === CHILD_CONSUMER));
+    expect(selected.targets[0]!.criteria).toEqual(CRITERIA);
+    expect(selected.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk_id: CHILD_CONSUMER, file: CHILD_CONSUMER_FILE, content: expect.stringContaining("childCall") }),
+      expect.objectContaining({ chunk_id: SHARED_TYPE, file: SHARED_TYPES_FILE, content: expect.stringContaining("metadata: { labels: string[]; retry: false | { maximum: number } };") }),
+    ]));
+    expect(new Set(selected.sources.map(({ source_id }) => source_id)).size).toBe(selected.sources.length);
+
+    const skipped = expectOk(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks: [] }), "select no review targets");
+    expect(skipped).toMatchObject({ targets: [], sources: [] });
+    const empty = expectOk(buildInterfaceReviewContext({
+      snapshot, existing: [], targetChunks: [EMPTY_INTERFACE],
+    }), "select a legal empty interface");
+    expect(empty.targets).toEqual([]);
+
+    for (const targetChunks of [[CHILD_CONSUMER, CHILD_CONSUMER], [PRD_ROOT], ["[FSD]-unknown_module"]]) {
+      expectFailure(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks }), "USAGE_ERROR");
+    }
+  });
+
   it("requires located review evidence before confirming and re-reads the actual accepted version and targets", async () => {
     await withReviewLifecycle(async ({ project }) => {
       const snapshot = await reviewSemantic(project);

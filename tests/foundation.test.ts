@@ -646,6 +646,106 @@ describe("unit_atomic_io", () => {
 });
 
 describe("module_foundation_foundation_tests", () => {
+  it("reads and fingerprints only the selected UTF-8 and CRLF bytes", async () => {
+    const root = mkTmp();
+    const file = "雪.bin";
+    const input = { scope: { root }, path: `./${file}` };
+    const prefix = Buffer.from("before 前\r\n", "utf8");
+    const selected = Buffer.from("雪🙂\r\n\0", "utf8");
+    const suffix = Buffer.from("after 后\r\n", "utf8");
+    const whole = Buffer.concat([prefix, selected, suffix]);
+    fs.writeFileSync(path.join(root, file), whole);
+    expect(await readBytes(input)).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: new Uint8Array(whole), sha256: rawSha256(whole) },
+    });
+
+    const range = { startByte: prefix.byteLength, endByte: prefix.byteLength + selected.byteLength };
+    const reads: { position: number; length: number; bytesRead: number }[] = [];
+    let wholeHandleReads = 0;
+    const originalOpen = mutableFs.promises.open;
+    const readFile = vi.spyOn(mutableFs.promises, "readFile");
+    const open = vi.spyOn(mutableFs.promises, "open").mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args);
+      const originalRead = handle.read.bind(handle) as typeof handle.read;
+      handle.read = (async (bytes: Uint8Array, offset: number, length: number, position: number) => {
+        const result = await originalRead(bytes, offset, length, position);
+        reads.push({ position, length, bytesRead: result.bytesRead });
+        return result;
+      }) as typeof handle.read;
+      const originalReadFile = handle.readFile;
+      handle.readFile = ((...readArgs: unknown[]) => {
+        wholeHandleReads++;
+        return Reflect.apply(originalReadFile, handle, readArgs);
+      }) as typeof handle.readFile;
+      return handle;
+    });
+
+    try {
+      expect(await readBytes({ ...input, range })).toEqual({
+        ok: true,
+        data: { state: "loaded", bytes: new Uint8Array(selected), sha256: rawSha256(selected) },
+      });
+      let nextByte = range.startByte;
+      for (const { position, length, bytesRead } of reads) {
+        expect(position).toBe(nextByte);
+        expect(position + length).toBeLessThanOrEqual(range.endByte);
+        expect(bytesRead).toBeGreaterThan(0);
+        nextByte += bytesRead;
+      }
+      expect(nextByte).toBe(range.endByte);
+
+      const readCount = reads.length;
+      const eof = whole.byteLength;
+      const empty = new Uint8Array();
+      expect(await readBytes({ ...input, range: { startByte: eof, endByte: eof } })).toEqual({
+        ok: true,
+        data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) },
+      });
+      expect(reads).toHaveLength(readCount);
+      expect(readFile).not.toHaveBeenCalled();
+      expect(wholeHandleReads).toBe(0);
+    } finally {
+      open.mockRestore();
+      readFile.mockRestore();
+    }
+  });
+
+  it("distinguishes invalid byte ranges, missing and unreadable paths, and existing empty files", async () => {
+    const root = mkTmp();
+    const scope = { root };
+    const file = "bounded.bin";
+    const contents = Buffer.from("A雪\r\nZ", "utf8");
+    fs.writeFileSync(path.join(root, file), contents);
+    fs.writeFileSync(path.join(root, "empty.bin"), new Uint8Array());
+    fs.mkdirSync(path.join(root, "directory"));
+
+    for (const range of [{ startByte: -1, endByte: 0 }, { startByte: 2, endByte: 1 }]) {
+      expect(await readBytes({ scope, path: file, range }))
+        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { issues: [{ field: "range" }] } });
+    }
+    const beyondEof = contents.byteLength + 1;
+    for (const startByte of [0, beyondEof]) {
+      expect(await readBytes({ scope, path: file, range: { startByte, endByte: beyondEof } }))
+        .toMatchObject({
+          ok: true, data: { state: "unreadable", issue: { code: "READ_FAILED", file, severity: "block" } },
+        });
+    }
+    const range = { startByte: 0, endByte: 0 };
+    expect(await readBytes({ scope, path: "missing.bin", range }))
+      .toEqual({ ok: true, data: { state: "absent" } });
+    expect(await readBytes({ scope, path: "directory", range }))
+      .toMatchObject({
+        ok: true,
+        data: { state: "unreadable", issue: { code: "READ_FAILED", file: "directory", severity: "block" } },
+      });
+    const empty = new Uint8Array();
+    expect(await readBytes({ scope, path: "empty.bin", range })).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) },
+    });
+  });
+
   it("checks real link containment at entry without following an out-of-scope target", async () => {
     const root = mkTmp();
     const outside = mkTmp();
@@ -682,10 +782,11 @@ describe("module_foundation_foundation_tests", () => {
 
   it("reports a selected rename failure and restores only this call's changed files", async () => {
     const firstBefore = Buffer.from("first-before\r\n\0雪", "utf8");
+    const firstAfter = Buffer.from("first-after\r\n雪", "utf8");
     const deletedBefore = Buffer.from([0, 255, 65]);
     const lastBefore = Buffer.from("last-before");
     const fixture = makeWriteSetFixture([
-      { path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: Buffer.from("first-after"), mode: 0o640 },
+      { path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: firstAfter, mode: 0o640 },
       { path: "b-delete.bin", before: deletedBefore, action: "delete" },
       { path: "c-new-empty.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
       { path: "d-fail.bin", before: lastBefore, action: "write", bytes: Buffer.from("last-after") },
@@ -693,18 +794,27 @@ describe("module_foundation_foundation_tests", () => {
     const unrelated = Buffer.from("unselected bytes\r\n\0", "utf8");
     fs.writeFileSync(fixture.target("unselected.bin"), unrelated);
     const originalMode = fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777;
+    const observedFile = { scope: fixture.writeSet.scope, path: "./a-rewrite.bin" };
+    const original = await readBytes(observedFile);
+    expect(original).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: new Uint8Array(firstBefore), sha256: rawSha256(firstBefore) },
+    });
     const originalRename = mutableFs.promises.rename;
-    let injected = false;
+    let atFailure: Awaited<ReturnType<typeof readBytes>> | undefined;
     const replacement = async (source: fs.PathLike, destination: fs.PathLike): Promise<void> => {
-      if (!injected && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
-        injected = true;
+      if (atFailure === undefined && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
+        atFailure = await readBytes(observedFile);
         throw injectedIoError("EIO", "rename-selected-target");
       }
       await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
     };
     const result = await withPatchedPromiseFs("rename", replacement,
       () => commitWriteSet({ writeSet: fixture.writeSet }));
-    expect(injected).toBe(true);
+    expect(atFailure).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: new Uint8Array(firstAfter), sha256: rawSha256(firstAfter) },
+    });
     expect(mutableFs.promises.rename).toBe(originalRename);
     expect(result).toMatchObject({
       ok: false,
@@ -716,7 +826,7 @@ describe("module_foundation_foundation_tests", () => {
         })]),
       },
     });
-    expect(fs.readFileSync(fixture.target("a-rewrite.bin"))).toEqual(firstBefore);
+    expect(await readBytes(observedFile)).toEqual(original);
     expect(fs.readFileSync(fixture.target("b-delete.bin"))).toEqual(deletedBefore);
     expect(fs.existsSync(fixture.target("c-new-empty.bin"))).toBe(false);
     expect(fs.readFileSync(fixture.target("d-fail.bin"))).toEqual(lastBefore);

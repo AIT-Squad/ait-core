@@ -1176,6 +1176,7 @@ const DIRECT_TOP_PARENT = `${FSD_ROOT}:processing`;
 const DIRECT_MIDDLE_PARENT = `${DIRECT_MIDDLE}:boundary`;
 const DIRECT_WORK = `${DIRECT_LEAF}:work`;
 const DIRECT_PROVIDER = `${DIRECT_LEAF}:provider`;
+const DIRECT_PARENT_TEST = `${DIRECT_MIDDLE}:TEST`;
 const DIRECT_MODULE_TEST = `${DIRECT_LEAF}:TEST`;
 const DIRECT_UNIT_TEST = `${CONSUMER_TDD}:TEST`;
 const DIRECT_PROVIDER_DECLARATION = "export function provideValue(): string;\n";
@@ -1184,7 +1185,7 @@ const DIRECT_UNCHANGED = `${PRD_ROOT}:unchanged`;
 const DIRECT_ADDED = `${PRD_ROOT}:added`;
 
 // Immutable inputs for the pure context entry points, with real document ranges and direct TEST bindings.
-function directContextFixture() {
+function directContextFixture(options: { childCriteria?: string; parentResult?: "ready" | "complete" } = {}) {
   const version = DIRECT_CONTEXT_VERSION;
   const project = defaultProject();
   const suppliedChunk = (id: string, layer: Protocol.Layer, containingChunk: string | null,
@@ -1201,13 +1202,24 @@ function directContextFixture() {
     fixtureDocument(`fsd/${root}.md`, version, "# Module design\n", [
       suppliedChunk(root, "fsd", null, "root", rootBody),
       ...responsibilities.map(([id, body]) => suppliedChunk(id, "fsd", root, "responsibility", body)),
-      suppliedChunk(`${root}:TEST`, "fsd", root, "test", `Exercise independent acceptance of ${root}.\n`),
+      suppliedChunk(`${root}:TEST`, "fsd", root, "test",
+        (root === DIRECT_LEAF ? options.childCriteria : undefined) ?? `Exercise independent acceptance of ${root}.\n`),
     ]);
+  const parentContract = [
+    'export interface ProcessingRequest { readonly id: string }',
+    `export function processRequest(request: ProcessingRequest): "${options.parentResult ?? "ready"}";`,
+    "",
+  ].join("\n");
+  const childContract = [
+    "export interface LeafValue { readonly text: string }",
+    "export function readLeafValue(): LeafValue;",
+    "",
+  ].join("\n");
   const top = moduleFile(FSD_ROOT, "Top FSD navigation root body.\n", [
-    [DIRECT_TOP_PARENT, "Top concrete processing responsibility.\n### 对外接口\n"],
+    [DIRECT_TOP_PARENT, `Top concrete processing responsibility.\n### 对外接口\n${parentContract}`],
   ]);
   const middle = moduleFile(DIRECT_MIDDLE, "Middle FSD navigation root body.\n", [
-    [DIRECT_MIDDLE_PARENT, "Middle concrete boundary responsibility.\n### 对外接口\n"],
+    [DIRECT_MIDDLE_PARENT, `Middle concrete boundary responsibility.\n### 对外接口\n${childContract}`],
   ]);
   const leaf = moduleFile(DIRECT_LEAF, "Leaf FSD tested root body.\n", [
     [DIRECT_WORK, "Leaf concrete implementation responsibility.\n### 对外接口\nexport function consumeValue(): string;\n"],
@@ -1227,6 +1239,7 @@ function directContextFixture() {
   const testedPath = "src/direct-consumer.ts";
   const unitPath = "tests/direct-consumer.test.ts";
   const modulePath = "tests/direct-leaf.test.ts";
+  const parentPath = "tests/direct-processing.test.ts";
   const uses: Specs.Edge = { src: DIRECT_WORK, dst: DIRECT_PROVIDER, rel: "depends_on" };
   const details: Specs.Edge = { src: DIRECT_WORK, dst: CONSUMER_TDD, rel: "details" };
   const edges: Specs.Edge[] = [
@@ -1246,7 +1259,7 @@ function directContextFixture() {
     documents: [requirements, top, middle, leaf, implementation, provider],
     artifacts: [
       { owner: ROOT_TEST, target: "tests/direct-product.test.ts" },
-      { owner: `${DIRECT_MIDDLE}:TEST`, target: "tests/direct-processing.test.ts" },
+      { owner: DIRECT_PARENT_TEST, target: parentPath },
       { owner: DIRECT_MODULE_TEST, target: modulePath },
       { owner: CONSUMER_TDD, target: testedPath },
       { owner: DIRECT_UNIT_TEST, target: unitPath },
@@ -1254,14 +1267,24 @@ function directContextFixture() {
       { owner: providerTest, target: "tests/direct-provider.test.ts" },
     ],
     testCoverage: [
-      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [`${DIRECT_MIDDLE}:TEST`]),
-      moduleCoverage(`${DIRECT_MIDDLE}:TEST`, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
+      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [DIRECT_PARENT_TEST]),
+      moduleCoverage(DIRECT_PARENT_TEST, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
       moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER], [], [DIRECT_UNIT_TEST, providerTest]),
       unitCoverage(DIRECT_UNIT_TEST, CONSUMER_TDD),
       unitCoverage(providerTest, providerRoot),
     ],
-    interfaceExports: [{ boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
-      symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) }],
+    interfaceExports: [
+      { boundary: DIRECT_TOP_PARENT, definition: DIRECT_TOP_PARENT, implementation: DIRECT_MIDDLE_PARENT,
+        symbol: "processRequest", contractSha256: sha256(parentContract) },
+      { boundary: DIRECT_TOP_PARENT, definition: DIRECT_TOP_PARENT, implementation: DIRECT_MIDDLE_PARENT,
+        symbol: "ProcessingRequest", contractSha256: sha256(parentContract) },
+      { boundary: DIRECT_MIDDLE_PARENT, definition: DIRECT_MIDDLE_PARENT, implementation: DIRECT_WORK,
+        symbol: "readLeafValue", contractSha256: sha256(childContract) },
+      { boundary: DIRECT_MIDDLE_PARENT, definition: DIRECT_MIDDLE_PARENT, implementation: DIRECT_WORK,
+        symbol: "LeafValue", contractSha256: sha256(childContract) },
+      { boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
+        symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) },
+    ],
     dependencyUses: [{ consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
       boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] }],
   });
@@ -1274,7 +1297,7 @@ function directContextFixture() {
       confirmationId: "prd-confirmed", batchId: "prd-added" },
   ];
   return { before: makeSnapshot(previousPrd), current: makeSnapshot(currentPrd), prdChanges, currentPrd, previousPrd,
-    top, middle, leaf, implementation, provider, testedPath, unitPath, modulePath, details, uses };
+    top, middle, leaf, implementation, provider, testedPath, unitPath, modulePath, parentPath, parentContract, childContract, details, uses };
 }
 
 type ContextItem = Extract<ReturnType<typeof buildGenerationContext>, { ok: true }>["data"]["items"][number];
@@ -1314,10 +1337,26 @@ describe("module_context_context_tests | direct TEST graph generation and discus
       artifact: { state: "absent", target: fixture.modulePath } });
     expect(module.testedArtifact).toBeUndefined();
     expect(module.items.some((item) => item.source.file === CONSUMER_TDD_FILE)).toBe(false);
-    expect(module.items.filter((item) => item.source.file === fixture.leaf.document.file && item.projection === "full")
-      .map((item) => item.source).sort((a, b) => a.chunk.localeCompare(b.chunk))).toEqual(
-      fixture.leaf.chunks.map((chunk) => chunk.source).sort((a, b) => a.chunk.localeCompare(b.chunk)));
-    expectNoDirectNavigationBody(module.items, [FSD_ROOT, DIRECT_MIDDLE]);
+    const moduleRoot = fixture.leaf.chunks.find(({ id }) => id === DIRECT_LEAF)!;
+    const moduleCriteria = fixture.leaf.chunks.find(({ id }) => id === DIRECT_MODULE_TEST)!;
+    expect(module.items.filter(({ source }) => source.file === fixture.leaf.document.file)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ projection: "full", source: moduleRoot.source, content: moduleRoot.content,
+        roles: expect.arrayContaining(["test"]) }),
+      expect.objectContaining({ projection: "full", source: moduleCriteria.source, content: moduleCriteria.content,
+        roles: expect.arrayContaining(["target", "test"]) }),
+    ]));
+    expect(module.items.filter(({ source }) => source.file === fixture.leaf.document.file)).toHaveLength(2);
+    expect(module.items).toContainEqual(expect.objectContaining({
+      view: "current", projection: "public-interface", source: fixture.middle.chunks.find(({ id }) => id === DIRECT_MIDDLE_PARENT)!.source,
+      content: fixture.childContract,
+    }));
+    expectNoDirectNavigationBody(module.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_TOP_PARENT, DIRECT_WORK, DIRECT_PROVIDER]);
+    expect(module.content).not.toContain(fixture.parentContract);
+    expect(module.content).not.toContain(DIRECT_PROVIDER_DECLARATION);
+    expect(implementations.items).toContainEqual(expect.objectContaining({
+      projection: "document", content: fixture.implementation.document.content,
+      coveredChunks: fixture.implementation.chunks.map(({ source }) => source),
+    }));
     expectNoDirectNavigationBody(implementations.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
     for (const root of [fixture.top.chunks[0]!, fixture.middle.chunks[0]!]) {
       expect(module.content).not.toContain(root.content);
@@ -1332,7 +1371,8 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     expect(discussion.relations).toEqual(expect.arrayContaining([fixture.details, fixture.uses]));
     expectNoDirectNavigationBody(discussion.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
     const provider = fixture.leaf.chunks.find((chunk) => chunk.id === DIRECT_PROVIDER)!;
-    for (const context of [implementations, module, discussion]) {
+    expectDirectPrdChanges(module.items, fixture);
+    for (const context of [implementations, discussion]) {
       expectDirectPrdChanges(context.items, fixture);
       expect(context.items).toContainEqual(expect.objectContaining({ view: "current", projection: "public-interface",
         source: provider.source, content: DIRECT_PROVIDER_DECLARATION }));
@@ -1384,6 +1424,93 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     expect(invalidContext.code).toBe("SOURCE_INVALID");
     expect(invalidContext.error).toContain(reason);
     expect(invalidContext.details?.issues[0]?.field).toBe(`input.snapshot.artifacts.${artifactIndex}.owner`);
+  });
+
+  it("delivers each module's caller contract and existing TEST artifact through its own binding", () => {
+    const fixture = directContextFixture();
+    const parentTestCode = 'expect(processRequest({ id: "one" })).toBe("ready");\r\n';
+    const childTestCode = 'expect(readLeafValue()).toEqual({ text: "leaf" });\r\n';
+    const parentArtifact = { state: "loaded" as const, target: fixture.parentPath, content: parentTestCode, sha256: sha256(parentTestCode) };
+    const childArtifact = { state: "loaded" as const, target: fixture.modulePath, content: childTestCode, sha256: sha256(childTestCode) };
+    const input = { snapshot: fixture.current, prdChanges: fixture.prdChanges };
+    const parent = expectOk(buildGenerationContext({ ...input, owner: DIRECT_PARENT_TEST, artifact: parentArtifact }),
+      "read existing parent acceptance");
+    const child = expectOk(buildGenerationContext({ ...input, owner: DIRECT_MODULE_TEST, artifact: childArtifact }),
+      "read existing child acceptance");
+
+    expect(parent).toMatchObject({ owner: DIRECT_PARENT_TEST, ownerFile: fixture.middle.document.file, artifact: parentArtifact });
+    expect(child).toMatchObject({ owner: DIRECT_MODULE_TEST, ownerFile: fixture.leaf.document.file, artifact: childArtifact });
+    const parentRoot = fixture.middle.chunks.find(({ id }) => id === DIRECT_MIDDLE)!;
+    const parentCriteria = fixture.middle.chunks.find(({ id }) => id === DIRECT_PARENT_TEST)!;
+    const parentBoundary = fixture.top.chunks.find(({ id }) => id === DIRECT_TOP_PARENT)!;
+    expect(parent.items.filter(({ source }) => source.file !== PRD_FILE)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ projection: "full", source: parentRoot.source, content: parentRoot.content }),
+      expect.objectContaining({ projection: "full", source: parentCriteria.source, content: parentCriteria.content }),
+      expect.objectContaining({ projection: "public-interface", source: parentBoundary.source, content: fixture.parentContract }),
+    ]));
+    expect(parent.items.filter(({ source }) => source.file !== PRD_FILE)).toHaveLength(3);
+    expect(parent.content.split(parentRoot.content)).toHaveLength(2);
+    expect(parent.content).toContain(parentTestCode);
+    expect(parent.content).not.toContain(childTestCode);
+    expect(parent.content).not.toContain(fixture.childContract);
+    expect(parent.content).not.toContain("Top concrete processing responsibility.");
+    expect(child.content).toContain(childTestCode);
+    expect(child.content).not.toContain(parentTestCode);
+    expect(child.content).toContain(fixture.childContract);
+    expect(child.content).not.toContain(fixture.parentContract);
+    expect(child.content).not.toContain("Middle concrete boundary responsibility.");
+    for (const context of [parent, child]) {
+      expect(context.testedArtifact).toBeUndefined();
+      expect(context.sha256).toBe(sha256(context.content));
+      expect(context.bytes).toBe(Buffer.byteLength(context.content, "utf8"));
+    }
+  });
+
+  it("preserves parent design for a child TEST edit and delivers both versions of a changed parent contract", () => {
+    const fixture = directContextFixture();
+    const childEdited = directContextFixture({ childCriteria: "New child acceptance criteria for malformed leaf values.\n" });
+    const parentEdited = directContextFixture({ parentResult: "complete" });
+    const before = fixture.current;
+    const scope = { kind: "fsd" as const, file: fixture.middle.document.file, parent: DIRECT_TOP_PARENT };
+    const content = 'expect(processRequest({ id: "one" })).toBe("ready");\n';
+    const testArtifact = { state: "loaded" as const, target: fixture.parentPath, content, sha256: sha256(content) };
+    const discussionFor = (current: Specs.Snapshot) => expectOk(buildDiscussionInput({
+      before, current, scope, request: "Review the existing parent acceptance against its caller contract.", prdChanges: [], testArtifact,
+    }), "read the parent TEST discussion");
+    const generationFor = (snapshot: Specs.Snapshot) => expectOk(buildGenerationContext({
+      before, snapshot, owner: DIRECT_PARENT_TEST, prdChanges: [], artifact: testArtifact,
+    }), "read the parent TEST generation input");
+    const impactOf = (after: Specs.Snapshot, id: string, reason: string) => expectOk(queryImpact({
+      before, after, changes: { decisions: [{ id, action: "modify", before: chunkSourceRef(before, id),
+        content: after.chunks.find((chunk) => chunk.id === id)!.content, reason }], graph: emptyGraphDelta() },
+    }), reason);
+
+    const childImpact = impactOf(childEdited.current, DIRECT_MODULE_TEST, "Change only the child's private TEST criteria.");
+    expect(childImpact.affected.map(({ chunk }) => chunk)).not.toContain(DIRECT_PARENT_TEST);
+    const initialDiscussion = discussionFor(before);
+    const childDiscussion = discussionFor(childEdited.current);
+    expect(childDiscussion.requiredDecisions).toEqual(initialDiscussion.requiredDecisions);
+    expect(childDiscussion.items).toEqual(initialDiscussion.items);
+    expect(childDiscussion.bindings.tests).toContainEqual(expect.objectContaining({
+      test: DIRECT_PARENT_TEST, childTests: [DIRECT_MODULE_TEST],
+    }));
+    expect(generationFor(childEdited.current).items).toEqual(generationFor(before).items);
+
+    const contractImpact = impactOf(parentEdited.current, DIRECT_TOP_PARENT, "Change the parent module's published result.");
+    expect(contractImpact.affected).toContainEqual(expect.objectContaining({ chunk: DIRECT_PARENT_TEST }));
+    const contractDiscussion = discussionFor(parentEdited.current);
+    const contractDelivery = generationFor(parentEdited.current);
+    for (const [view, design] of [["before", fixture], ["current", parentEdited]] as const) {
+      const boundary = design.top.chunks.find(({ id }) => id === DIRECT_TOP_PARENT)!;
+      expect(contractDiscussion.items).toContainEqual(expect.objectContaining({
+        view, source: boundary.source, content: expect.stringContaining(design.parentContract),
+      }));
+      expect(contractDelivery.items).toContainEqual(expect.objectContaining({
+        view, source: boundary.source, projection: "public-interface", content: design.parentContract,
+      }));
+    }
+    expect(contractDiscussion.testArtifact).toEqual(testArtifact);
+    expect(contractDelivery.artifact).toEqual(testArtifact);
   });
 });
 

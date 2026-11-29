@@ -623,8 +623,8 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
       findings.push({ code: "GENERATION_ARTIFACT_CHANGED", message: currentLabel + "The current artifact differs from its recorded result" });
     }
     items.push({ ...identity, target_file: binding.target, delivery_present: delivery !== undefined,
-      receipt_present: receipt !== undefined, artifact_state: mode === "historical" ? "loaded" : artifact.state,
-      artifact_sha256: mode === "historical" ? recordedHash : artifact.state === "loaded" ? artifact.sha256 : null,
+      receipt_present: receipt !== undefined, artifact_state: artifact.state,
+      artifact_sha256: artifact.state === "loaded" ? artifact.sha256 : null,
       receipt_artifact_sha256: receipt?.artifactSha256 ?? null, findings });
   }
   const retirements: NonNullable<GenerationStatus["retirements"]> = [];

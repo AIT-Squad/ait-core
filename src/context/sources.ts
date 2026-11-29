@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import {
+  hashIndexedRevisions,
   hashSnapshot,
   SpecsSnapshotSchema,
   SpecsChunkSchema,
@@ -9,7 +10,7 @@ import {
   SpecsContinuationOriginSchema,
   SpecsSelectedRetirementSourceSchema,
 } from "../doc-model/schemas.js";
-import type { Specs } from "../doc-model/schemas.js";
+import type { GenerationReadSelection, IndexedView, SelectedGenerationView, Specs } from "../doc-model/schemas.js";
 import {
   createChunkReader,
   parseSpecDocument,
@@ -18,6 +19,7 @@ import {
 import type { Scope } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
 import { resolveArtifact } from "../specgraph/model.js";
+import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
 import {
   queryConfirmedImpact,
   type ConfirmedImpactBatch,
@@ -32,10 +34,14 @@ export type Profile =
   | "generation"
   | "interface-review";
 
-interface PrdChange {
+type PrdChunkIdentity = Pick<Specs.Chunk, "id" | "file" | "layer" | "source">;
+type MigrationPrdSource = Omit<Specs.Chunk, "content">;
+type MigrationPrdMaterial = ReadonlyMap<Protocol.ChunkId, MigrationPrdSource | Specs.Chunk>;
+
+interface PrdChange<Chunk extends PrdChunkIdentity = Specs.Chunk> {
   chunk: Protocol.ChunkId;
-  before: Specs.Chunk | null;
-  after: Specs.Chunk;
+  before: Chunk | null;
+  after: Chunk;
   confirmationId: string;
   batchId: string;
 }
@@ -61,6 +67,15 @@ export interface ResolveInput {
 /** Package-internal reuse during one synchronous context assembly. */
 export interface SourceResolver {
   resolve(input: SourcesRequest): Protocol.Result<Bundle>;
+}
+
+export interface GenerationReadInput {
+  mode: "generation-selection";
+  view: IndexedView;
+  owner: Protocol.ChunkId;
+  target: Protocol.SpecFile;
+  prdChanges: NonNullable<ResolveInput["prdChanges"]>;
+  artifactAction?: "write" | "delete";
 }
 
 /** File-level selection is retained by the layer coordinator for discussion and apply. */
@@ -138,6 +153,14 @@ type MutableItem = Omit<Item, "origins" | "roles"> & {
 };
 
 interface SnapshotIndex {
+  originalModuleEvidence?: true;
+  indexed?: {
+    files: ReadonlyMap<Protocol.SpecFile, Protocol.Sha256>;
+    ranges: ReadonlyMap<Protocol.ChunkId, Specs.ChunkRange>;
+    sections: ReadonlyMap<Protocol.ChunkId, string>;
+    migrationPrd?: MigrationPrdMaterial;
+    material?: string;
+  };
   view: SourceView;
   snapshot: Specs.Snapshot;
   chunks: Map<Protocol.ChunkId, Specs.Chunk>;
@@ -896,6 +919,115 @@ function buildIndex(view: SourceView, snapshot: Specs.Snapshot): Protocol.Result
   });
 }
 
+function indexedSourceView(view: SourceView, input: IndexedView,
+  sections: readonly SelectedGenerationView["sections"][number][] | undefined,
+  migrationPrdSections: readonly SelectedGenerationView["sections"][number][] = [],
+): Protocol.Result<SnapshotIndex> {
+  const checked = ownRecord(input, ["project", "version", "index", "graph", "documents", "scope", "projection", "physical",
+    "origins", "history", "profileState", "policy", "business", "revision", "mutationRevision", "storageFingerprint",
+    "historyFingerprint"], ["deltaBase", "migrationSourceReferences", "migrationSourceOrigins", "migrationPrdSources"], `${view}.view`);
+  if (!checked.ok) return checked;
+  // A metadata selection may also receive an indexed view with bodies attached.
+  const captured = sections === undefined ? { ...input, documents: [], scope: { ids: [], files: [] }, origins: [] } : input;
+  const revisions = hashIndexedRevisions(captured);
+  if (!revisions.ok) {
+    if (revisions.details?.issues.some(issue => issue.message.includes("artifact owner and normalized target must each be unique"))) {
+      return failure("TARGET_NOT_UNIQUE", "Indexed artifact ownership or target is not unique.", { field: `${view}.graph.artifacts` });
+    }
+    return revisions;
+  }
+  if (revisions.data.revision !== input.revision || revisions.data.mutationRevision !== input.mutationRevision ||
+      revisions.data.storageFingerprint !== input.storageFingerprint || revisions.data.historyFingerprint !== input.historyFingerprint) {
+    return failure("SOURCE_INVALID", "Indexed generation view does not match its captured revisions.", { field: `${view}.view.revision` });
+  }
+  const rows = new Map(input.index.chunks.map(row => [row.id, row]));
+  const files = new Map(input.index.documents.map(row => [row.file, row.sha256]));
+  const ranges = new Map(input.index.chunks.map(row => [row.id, row.range]));
+  const documents = new Set(captured.documents.map(document => document.file));
+  const text = new Map<Protocol.ChunkId, string>();
+  const sectionOrigins = new Map<Protocol.ChunkId, { version: Protocol.VersionRef; path: Protocol.ProjectPath }>();
+  for (const section of sections ?? []) {
+    const fields = ownRecord(section, ["source", "originVersion", "originPath", "range", "content"], [], `${view}.sections`);
+    if (!fields.ok) return fields;
+    const source = parseSource(section.source, `${view}.sections.source`);
+    if (!source.ok) return source;
+    const origin = parseVersion(section.originVersion, `${view}.sections.originVersion`);
+    if (!origin.ok) return origin;
+    const { file, chunk } = source.data;
+    const row = rows.get(chunk);
+    const path = origin.data.kind === "baseline" ? `project-docs/docs/${file}` : `project-docs/versions/${origin.data.id}/${file}`;
+    if (row === undefined || row.file !== file || documents.has(file) || text.has(chunk) || section.originPath !== path ||
+        (origin.data.kind === "version" && !/^v\d+\.\d+$/.test(origin.data.id)) ||
+        (input.version.kind === "baseline" && origin.data.kind !== "baseline") ||
+        !sameVersion(source.data.version, input.version) || source.data.sha256 !== row.range.sha256 ||
+        !section.range || !sameRanges([section.range], [row.range]) || typeof section.content !== "string" ||
+        hasUnpairedSurrogate(section.content) || Buffer.byteLength(section.content, "utf8") !== row.range.endByte - row.range.startByte ||
+        sha256(section.content) !== row.range.sha256) {
+      return failure("SOURCE_INVALID", "Selected source section does not match its indexed identity, origin, or bytes.", { file, chunk });
+    }
+    text.set(chunk, section.content);
+    sectionOrigins.set(chunk, { version: origin.data, path: section.originPath });
+  }
+  const chunks: Specs.Chunk[] = [];
+  for (const node of input.graph.nodes) {
+    const row = rows.get(node.id)!;
+    chunks.push({ ...node, title: row.title, summary: row.summary, startLine: row.startLine,
+      source: { file: node.file, chunk: node.id, version: input.version, sha256: row.range.sha256 },
+      content: text.get(node.id) ?? "" });
+  }
+  const snapshot: Specs.Snapshot = {
+    ...input.business, project: input.project, profile: input.profileState.view,
+    version: input.version, revision: input.revision, projection: input.projection,
+    ...(input.graph.graphSchema === undefined ? {} : { graphSchema: input.graph.graphSchema }),
+    chunks, edges: input.graph.edges, documents: captured.documents, artifacts: input.graph.artifacts,
+    testCoverage: input.graph.testCoverage, interfaceExports: input.graph.interfaceExports, dependencyUses: input.graph.dependencyUses,
+  };
+  const index = buildIndex(view, snapshot);
+  if (!index.ok) return index;
+  const migrationPrd = new Map<Protocol.ChunkId, MigrationPrdSource | Specs.Chunk>();
+  for (const original of input.migrationPrdSources ?? []) {
+    if (original.layer !== "prd" || !isCanonicalSpecFile(original.file) || specLayer(original.file) !== "prd" ||
+        original.source.file !== original.file || original.source.chunk !== original.id ||
+        !SHA256_RE.test(original.source.sha256) || migrationPrd.has(original.id)) {
+      return failure("SOURCE_INVALID", "Migration PRD source has an invalid or duplicate identity.",
+        { file: original.file, chunk: original.id });
+    }
+    migrationPrd.set(original.id, original);
+  }
+  const migrationOrigins = new Map<Protocol.ChunkId, { version: Protocol.VersionRef; path: Protocol.ProjectPath; range: Specs.ChunkRange }>();
+  for (const section of migrationPrdSections) {
+    const field = `${view}.migrationPrdSections`;
+    const fields = ownRecord(section, ["source", "originVersion", "originPath", "range", "content"], [], field);
+    if (!fields.ok) return fields;
+    const source = parseSource(section.source, field + ".source");
+    if (!source.ok) return source;
+    const origin = parseVersion(section.originVersion, field + ".originVersion");
+    if (!origin.ok) return origin;
+    const { chunk, file } = source.data;
+    const original = migrationPrd.get(chunk);
+    const range = section.range;
+    if (original === undefined || !sameSource(source.data, original.source) || migrationOrigins.has(chunk) ||
+        origin.data.kind !== "version" || !/^v\d+\.\d+$/.test(origin.data.id) ||
+        section.originPath !== `project-docs/versions/${origin.data.id}/${file}` ||
+        !range || range.id !== chunk || range.sha256 !== source.data.sha256 ||
+        !Number.isSafeInteger(range.startByte) || range.startByte < 0 || !Number.isSafeInteger(range.endByte) ||
+        typeof section.content !== "string" || hasUnpairedSurrogate(section.content) ||
+        Buffer.byteLength(section.content, "utf8") !== range.endByte - range.startByte ||
+        sha256(section.content) !== source.data.sha256) {
+      return failure("SOURCE_INVALID", "Selected migration PRD section does not match its original identity, range, or bytes.",
+        { file, chunk, field });
+    }
+    migrationPrd.set(chunk, { ...original, content: section.content });
+    migrationOrigins.set(chunk, { version: origin.data, path: section.originPath, range });
+  }
+  const material = sections === undefined ? undefined : canonical({
+    documents: [...captured.origins].sort((left, right) => compareText(left.file, right.file)),
+    sections: [...sectionOrigins].sort(([left], [right]) => compareText(left, right)),
+    ...(migrationOrigins.size === 0 ? {} : { migrationPrdSections: [...migrationOrigins].sort(([left], [right]) => compareText(left, right)) }),
+  });
+  return success({ ...index.data, indexed: { files, ranges, sections: text, migrationPrd, ...(material === undefined ? {} : { material }) } });
+}
+
 function indexEdges(
   view: SourceView,
   edges: readonly Specs.Edge[],
@@ -975,12 +1107,15 @@ function withDiscussionNavigation(index: SnapshotIndex, value: unknown): Protoco
   return success({ ...index, incoming: linked.data.incoming, outgoing: linked.data.outgoing, navigation: { nodes, nodesByFile } });
 }
 
-function migrationSourceIndex(snapshot: Specs.Snapshot): Protocol.Result<SnapshotIndex | null> {
+function migrationSourceIndex(snapshot: Specs.Snapshot, prdOnly = false): Protocol.Result<SnapshotIndex | null> {
   const migration = snapshot.migration;
-  if (migration === undefined || migration.sourceChunks.length === 0) return success(null);
+  if (migration === undefined) return success(null);
+  const chunks = prdOnly ? migration.sourceChunks.filter(({ layer }) => layer === "prd") : migration.sourceChunks;
+  if (chunks.length === 0) return success(null);
+  const documents = prdOnly ? migration.sourceDocuments.filter(({ file }) => specLayer(file) === "prd") : migration.sourceDocuments;
   const versions: Protocol.VersionRef[] = [];
-  for (const chunk of migration.sourceChunks) versions.push(chunk.source.version);
-  for (const document of migration.sourceDocuments) versions.push(document.version);
+  for (const chunk of chunks) versions.push(chunk.source.version);
+  for (const document of documents) versions.push(document.version);
   const version = versions[0] ?? snapshot.version;
   if (versions.some((candidate) => !sameVersion(candidate, version))) {
     return failure("SOURCE_INVALID", "Migration source view mixes multiple VersionRefs.", {
@@ -992,13 +1127,13 @@ function migrationSourceIndex(snapshot: Specs.Snapshot): Protocol.Result<Snapsho
     project: snapshot.project,
     version,
     revision: migration.baselineFingerprint,
-    chunks: migration.sourceChunks,
-    edges: migration.sourceEdges,
-    documents: migration.sourceDocuments,
+    chunks,
+    edges: prdOnly ? [] : migration.sourceEdges,
+    documents,
     artifacts: [],
-    testCoverage: migration.sourceTestCoverage,
-    interfaceExports: migration.sourceInterfaceExports,
-    dependencyUses: migration.sourceDependencyUses,
+    testCoverage: prdOnly ? [] : migration.sourceTestCoverage,
+    interfaceExports: prdOnly ? [] : migration.sourceInterfaceExports,
+    dependencyUses: prdOnly ? [] : migration.sourceDependencyUses,
     retiring: [],
   };
   return buildIndex("before", sourceSnapshot);
@@ -1055,7 +1190,7 @@ function loadDocument(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.R
   }
   for (const projected of parsed.data.chunks) {
     const chunk = index.chunks.get(projected.id);
-    if (chunk === undefined || chunk.file !== file || chunk.content !== projected.content
+    if (chunk === undefined || chunk.file !== file || (index.indexed === undefined && chunk.content !== projected.content)
       || chunk.title !== projected.title
       // Legacy readers preserve a graph/index summary when the original body
       // has none. An explicit body summary and all new-profile data stay exact.
@@ -1078,7 +1213,7 @@ function loadDocument(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.R
 
 function indexedFileChunks(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Result<Specs.Chunk[]> {
   const chunks = index.chunksByFile.get(file) ?? [];
-  const hasDocument = index.documents.has(file);
+  const hasDocument = index.indexed?.files.has(file) ?? index.documents.has(file);
   if (chunks.length === 0 && !hasDocument) {
     return index.navigation?.nodesByFile.has(file) === true
       ? failure("SOURCE_MISSING", `${index.view} source document ${file} is missing.`, { file, field: `${index.view}.documents` })
@@ -1126,6 +1261,12 @@ function fullChunk(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.Result<
       field: `${index.view}.chunks`,
     });
   }
+  const section = index.indexed?.sections.get(id);
+  if (section !== undefined) {
+    const parsed = parseSelectedSection(index, chunk, section);
+    if (!parsed.ok) return parsed;
+    return success({ source: chunk.source, content: section });
+  }
   const document = loadDocument(index, chunk.file);
   if (!document.ok) return document;
   const parsed = document.data.chunks.find((candidate) => candidate.id === id);
@@ -1138,6 +1279,42 @@ function fullChunk(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.Result<
   return success({ source: parsed.source, content: parsed.content });
 }
 
+function parseSelectedSection(index: SnapshotIndex, chunk: Specs.Chunk, content: string): Protocol.Result<Specs.ParsedSpecDocument> {
+  const parsed = parseSpecDocument({ file: chunk.file, version: chunk.source.version, content });
+  if (!parsed.ok) {
+    if (parsed.details === undefined) return parsed;
+    return { ...parsed, details: { ...parsed.details, issues: parsed.details.issues.map(issue => ({
+      ...issue, ...(issue.line === undefined ? {} : { line: issue.line + chunk.startLine - 1 }),
+    })) } };
+  }
+  const [found] = parsed.data.chunks;
+  if (found === undefined || parsed.data.chunks.length !== 1 || found.content !== content ||
+      !sameSource(found.source, chunk.source) || found.title !== chunk.title ||
+      (found.summary !== chunk.summary && !(index.snapshot.profile === "legacy-v019" && found.summary === null))) {
+    return failure("SOURCE_INVALID", "Selected section does not match its indexed Markdown chunk.", { file: chunk.file, chunk: chunk.id });
+  }
+  return parsed;
+}
+
+function selectedInterface(index: SnapshotIndex, chunk: Specs.Chunk): Protocol.Result<Specs.InterfaceText> {
+  // Reuse the Markdown projection reader with this one original chunk. Its
+  // logical source and exact text survive; offsets are local to the material.
+  let content = index.indexed?.sections.get(chunk.id);
+  if (content === undefined) {
+    const loaded = fullChunk(index, chunk.id);
+    if (!loaded.ok) return loaded;
+    content = loaded.data.content;
+  }
+  const section = parseSelectedSection(index, chunk, content);
+  if (!section.ok) return section;
+  const reader = createChunkReader({ snapshot: {
+    project: index.snapshot.project, version: index.snapshot.version, profile: index.snapshot.profile,
+    revision: index.snapshot.revision, chunks: [{ ...chunk, content, startLine: 1 }], documents: [section.data.document],
+    edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [],
+  } });
+  return reader.ok ? reader.data.read(chunk.id, "public-interface") : reader;
+}
+
 function publicInterface(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.Result<Specs.InterfaceText> {
   const cached = index.interfaces.get(id);
   if (cached !== undefined) return cached;
@@ -1148,6 +1325,11 @@ function publicInterface(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.R
     });
     index.interfaces.set(id, missing);
     return missing;
+  }
+  if (index.indexed !== undefined) {
+    const projected = selectedInterface(index, chunk);
+    index.interfaces.set(id, projected);
+    return projected;
   }
   const loaded = loadDocument(index, chunk.file);
   if (!loaded.ok) {
@@ -1198,6 +1380,15 @@ function itemKey(
 }
 
 class SourceCollector {
+  constructor(readonly selection?: { files: Set<Protocol.SpecFile>; chunks: Map<Protocol.ChunkId, Protocol.SpecFile> }) {}
+
+  selectChunk(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.Result<null> {
+    const chunk = index.chunks.get(id);
+    if (chunk === undefined) return failure("SOURCE_MISSING", `${index.view} chunk ${id} is missing.`, { chunk: id });
+    if (index.view === "current") this.selection?.chunks.set(id, chunk.file);
+    return success(null);
+  }
+
   readonly items = new Map<string, MutableItem>();
   readonly documents = new Map<string, MutableItem>();
   readonly edges = new Map<string, { view: SourceView; edge: Specs.Edge }>();
@@ -1245,6 +1436,12 @@ class SourceCollector {
     origins: Iterable<string>,
     roles: Iterable<SourceRole>,
   ): Protocol.Result<null> {
+    if (this.selection !== undefined) {
+      const root = rootOfFile(index, file);
+      if (!root.ok) return root;
+      if (index.view === "current") this.selection.files.add(file);
+      return success(null);
+    }
     const document = loadDocument(index, file);
     if (!document.ok) return document;
     const root = rootOfFile(index, file);
@@ -1304,6 +1501,7 @@ class SourceCollector {
     if (chunk === undefined) {
       return failure("SOURCE_MISSING", `${index.view} chunk ${id} is missing.`, { chunk: id });
     }
+    if (this.selection !== undefined) return this.selectChunk(index, id);
     const captured = index.documents.get(chunk.file);
     const document = captured === undefined ? undefined : this.documents.get(
       `${index.view}\u0000${chunk.file}\u0000${sourceVersionKey(captured.version)}\u0000${captured.sha256}`,
@@ -1501,6 +1699,23 @@ function walkUpstream(
   return success({ selected, navigation, origins, edges: [...traversed.values()] });
 }
 
+/** An exported symbol stays on the caller's boundary even when its definition lives below the tested module. */
+function isInternalModuleDefinition(index: SnapshotIndex, definition: Protocol.ChunkId, moduleRoot: Protocol.ChunkId): boolean {
+  const nodes = index.navigation?.nodes ?? index.chunks;
+  const members = index.navigation?.nodesByFile ?? index.chunksByFile;
+  let file = nodes.get(definition)?.file;
+  const seen = new Set<Protocol.ChunkId>();
+  while (file !== undefined) {
+    const root = members.get(file)?.find(node => node.role === "root" && node.containingChunk === null);
+    if (root === undefined || seen.has(root.id)) return false;
+    if (root.id === moduleRoot) return true;
+    seen.add(root.id);
+    const parent = (index.incoming.get(root.id) ?? []).find(edge => edge.rel === "decomposes" || edge.rel === "details");
+    file = parent === undefined ? undefined : nodes.get(parent.src)?.file;
+  }
+  return false;
+}
+
 function interfaceWithTypes(input: {
   index: SnapshotIndex;
   collector: SourceCollector;
@@ -1510,32 +1725,39 @@ function interfaceWithTypes(input: {
   roles: SourceRole[];
   symbols?: ReadonlySet<string>;
   requireNonEmpty: boolean;
+  publicModule?: Protocol.ChunkId;
+  boundaryInFull?: boolean;
 }): Protocol.Result<boolean> {
-  const projected = publicInterface(input.index, input.boundary);
-  if (!projected.ok) return projected;
-  if (projected.data.state === "missing") {
-    return failure("INTERFACE_MISSING", `Interface boundary ${input.boundary} has no real public-interface section.`, {
-      file: projected.data.source.file,
-      chunk: input.boundary,
-    });
-  }
-  if (projected.data.state === "empty") {
-    if (input.requireNonEmpty) {
-      return failure("INTERFACE_MISSING", `Interface boundary ${input.boundary} is empty but is required by a consumer.`, {
-        file: projected.data.source.file,
-        chunk: input.boundary,
+  let projected: Extract<Specs.InterfaceText, { state: "present" }> | undefined;
+  if (input.collector.selection !== undefined) {
+    const selected = input.collector.selectChunk(input.index, input.boundary);
+    if (!selected.ok) return selected;
+  } else {
+    const result = publicInterface(input.index, input.boundary);
+    if (!result.ok) return result;
+    if (result.data.state === "missing") {
+      return failure("INTERFACE_MISSING", `Interface boundary ${input.boundary} has no real public-interface section.`, {
+        file: result.data.source.file, chunk: input.boundary,
       });
     }
-    input.collector.addInterface(input.index, projected.data, input.origins, input.roles);
-    return success(false);
+    if (result.data.state === "empty") {
+      if (input.requireNonEmpty) {
+        return failure("INTERFACE_MISSING", `Interface boundary ${input.boundary} is empty but is required by a consumer.`, {
+          file: result.data.source.file, chunk: input.boundary,
+        });
+      }
+      if (!input.boundaryInFull) input.collector.addInterface(input.index, result.data, input.origins, input.roles);
+      return success(false);
+    }
+    projected = result.data;
+    if (!input.boundaryInFull) input.collector.addInterface(input.index, projected, input.origins, input.roles);
   }
-  input.collector.addInterface(input.index, projected.data, input.origins, input.roles);
   const exports = input.index.snapshot.interfaceExports
     .filter((record) => record.boundary === input.boundary
       && (input.symbols === undefined || input.symbols.has(record.symbol)))
     .sort((left, right) => compareText(left.symbol, right.symbol));
   const seenSymbols = new Set<string>();
-  const contractHash = sha256(Buffer.from(projected.data.content, "utf8"));
+  const contractHash = projected === undefined ? undefined : sha256(projected.content);
   for (const record of exports) {
     if (seenSymbols.has(record.symbol)) {
       return failure("SOURCE_INVALID", `Interface export ${input.boundary}:${record.symbol} is duplicated.`, {
@@ -1544,21 +1766,28 @@ function interfaceWithTypes(input: {
       });
     }
     seenSymbols.add(record.symbol);
-    if (record.contractSha256 !== contractHash) {
+    if (contractHash !== undefined && record.contractSha256 !== contractHash) {
       return failure("SOURCE_INVALID", `Interface export ${input.boundary}:${record.symbol} has a stale contract hash.`, {
         chunk: input.boundary,
         field: `${input.index.view}.interfaceExports.contractSha256`,
       });
     }
-    if (!projected.data.content.includes(record.symbol)) {
+    if (projected !== undefined && !projected.content.includes(record.symbol)) {
       return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from ${input.boundary}'s public interface.`, {
         chunk: input.boundary,
         field: `${input.index.view}.interfaceExports.symbol`,
       });
     }
     input.state.evidence.add(canonical({ view: input.index.view, interfaceExport: record }));
+    if (input.publicModule !== undefined && record.definition !== input.boundary &&
+        isInternalModuleDefinition(input.index, record.definition, input.publicModule)) {
+      // The confirmed public section declares this symbol. Its private implementing or defining body is not a test input.
+      continue;
+    }
     if (record.definition === input.boundary) {
-      input.collector.addInterface(input.index, projected.data, input.origins, [...input.roles, "type"]);
+      if (projected !== undefined && !input.boundaryInFull) {
+        input.collector.addInterface(input.index, projected, input.origins, [...input.roles, "type"]);
+      }
     } else {
       const definition = input.index.chunks.get(record.definition);
       if (definition === undefined) {
@@ -1567,18 +1796,26 @@ function interfaceWithTypes(input: {
           field: `${input.index.view}.interfaceExports.definition`,
         });
       }
-      const added = input.collector.addContent(
-        input.index,
-        definition.id,
-        input.origins,
-        ["type"],
-      );
-      if (!added.ok) return added;
+      if (input.collector.selection !== undefined) {
+        const selected = input.collector.selectChunk(input.index, definition.id);
+        if (!selected.ok) return selected;
+      } else if (input.publicModule !== undefined) {
+        const source = publicInterface(input.index, definition.id);
+        if (!source.ok) return source;
+        if (source.data.state !== "present") {
+          return failure("INTERFACE_MISSING", "Exported type has no public definition: " + record.symbol,
+            { file: definition.file, chunk: definition.id });
+        }
+        input.collector.addInterface(input.index, source.data, input.origins, ["type", "test"]);
+      } else {
+        const added = input.collector.addContent(input.index, definition.id, input.origins, ["type"]);
+        if (!added.ok) return added;
+      }
     }
   }
-  if (input.symbols !== undefined) {
+  if (projected !== undefined && input.symbols !== undefined) {
     for (const symbol of input.symbols) {
-      if (!projected.data.content.includes(symbol) && !seenSymbols.has(symbol)) {
+      if (!projected.content.includes(symbol) && !seenSymbols.has(symbol)) {
         return failure("DEPENDENCY_INVALID", `Dependency symbol ${symbol} is not exposed by ${input.boundary}.`, {
           chunk: input.boundary,
           field: `${input.index.view}.dependencyUses.symbols`,
@@ -1669,7 +1906,8 @@ function expandDependencies(input: {
         input.state.evidence.add(canonical({ view: input.index.view, dependencyUse: use }));
         for (const symbol of use.symbols) symbols.add(symbol);
       }
-      if (input.index === input.state.migrationDiscussion || input.index === input.state.legacyRetirement) {
+      if (input.collector.selection === undefined &&
+          (input.index === input.state.migrationDiscussion || input.index === input.state.legacyRetirement)) {
         const historical = publicInterface(input.index, provider.id);
         if (!historical.ok) return historical;
         if (historical.data.state === "missing" && symbols.size === 0 &&
@@ -1761,7 +1999,7 @@ function collectClosure(input: {
   for (const boundary of input.childBoundaries ?? []) {
     const origins = closure.data.origins.get(boundary);
     if (origins === undefined) continue;
-    if (isDirectGraph(input.index.snapshot)) {
+    if (input.collector.selection === undefined && isDirectGraph(input.index.snapshot)) {
       const section = publicInterface(input.index, boundary);
       if (!section.ok) return section;
       if (section.data.state === "missing" && !input.index.snapshot.interfaceExports.some((entry) => entry.boundary === boundary)) continue;
@@ -1887,9 +2125,48 @@ function generationTestSeeds(input: {
   return success(null);
 }
 
+function indexedGenerationBinding(index: SnapshotIndex, target: Protocol.SpecFile,
+  owner: Protocol.ChunkId | undefined): Protocol.Result<Specs.ArtifactBinding> {
+  const selected = generationOwner(index, target, owner);
+  return selected.ok ? indexedArtifactBinding(index, selected.data) : selected;
+}
+
+function indexedArtifactBinding(index: SnapshotIndex, owner: Specs.Chunk): Protocol.Result<Specs.ArtifactBinding> {
+  if (isDirectGraph(index.snapshot)) {
+    if (artifactOwnerKind(owner) === undefined) {
+      return failure("SOURCE_INVALID", "Generation owner must be an ordinary TDD root or its actual TEST owner.",
+        { file: owner.file, chunk: owner.id });
+    }
+    const facts = directArtifactFacts(index.snapshot, owner);
+    return facts.ok ? success(facts.data.binding) : facts;
+  }
+  const bindings = index.snapshot.artifacts.filter(binding => binding.owner === owner.id || binding.tdd === owner.file);
+  const location = { file: owner.file, chunk: owner.id, field: `${index.view}.artifacts` };
+  if (bindings.length === 0) return failure("SOURCE_MISSING", "Generation owner has no artifact binding.", location);
+  const [binding] = bindings;
+  if (bindings.length !== 1 || binding === undefined || binding.owner !== owner.id || binding.tdd !== owner.file ||
+      index.snapshot.artifacts.some(other => other !== binding && normalizeTargetFile(other.target) === normalizeTargetFile(binding.target))) {
+    return failure("TARGET_NOT_UNIQUE", "Generation requires a unique root-owned artifact binding and target.", location);
+  }
+  if (owner.layer !== "tdd" || owner.role !== "root" || owner.containingChunk !== null) {
+    return failure("SOURCE_INVALID", "Original graph generation owner must be a TDD root.", location);
+  }
+  return success(binding);
+}
+
 function generationOwner(index: SnapshotIndex, target: Protocol.SpecFile, owner?: Protocol.ChunkId): Protocol.Result<Specs.Chunk> {
   if (owner === undefined && specLayer(target) !== "tdd") {
     return failure("USAGE_ERROR", "An FSD generation target requires its TEST owner.", { file: target, field: "input.owner" });
+  }
+  if (index.indexed !== undefined) {
+    const selected = owner === undefined ? rootOfFile(index, target) : success(index.chunks.get(owner));
+    if (!selected.ok) return selected;
+    if (selected.data === undefined) {
+      return failure("SOURCE_MISSING", "Generation owner is absent from the source index.", { file: target, ...(owner === undefined ? {} : { chunk: owner }) });
+    }
+    if (selected.data.file !== target) return failure("SOURCE_INVALID", "Generation owner does not belong to target.", { file: target, chunk: selected.data.id });
+    const binding = indexedArtifactBinding(index, selected.data);
+    return binding.ok ? success(selected.data) : binding;
   }
   const resolved = resolveArtifact(owner === undefined
     ? { snapshot: index.snapshot, tdd: target }
@@ -1900,6 +2177,36 @@ function generationOwner(index: SnapshotIndex, target: Protocol.SpecFile, owner?
     return failure("USAGE_ERROR", "Generation owner does not belong to target.", { file: target, chunk: selected.id, field: "input.owner" });
   }
   return success(selected);
+}
+
+/** Material available to an external caller of the tested module. */
+function moduleAcceptanceSources(index: SnapshotIndex, owner: Specs.Chunk, root: Specs.Chunk,
+  collector: SourceCollector, state: SelectionState, prdProjection: "content" | "changes"): Protocol.Result<Closure> {
+  const seeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
+  addSeed(seeds, root.id, "test");
+  addSeed(seeds, owner.id, "target");
+  addSeed(seeds, owner.id, "test");
+  const graph = { view: index.view, chunks: index.navigation?.nodes ?? index.chunks, incoming: index.incoming, graphSchema: index.snapshot.graphSchema };
+  const ancestry = walkUpstream(graph, seeds);
+  if (!ancestry.ok) return ancestry;
+  const origins = ancestry.data.origins.get(owner.id) ?? new Set([owner.id]);
+  for (const edge of ancestry.data.edges) collector.addEdge(index.view, edge);
+  for (const [id, roles] of seeds) {
+    const added = collector.addContent(index, id, origins, roles);
+    if (!added.ok) return added;
+  }
+  if (prdProjection === "content") {
+    for (const id of ancestry.data.selected.keys()) {
+      if (graph.chunks.get(id)?.layer !== "prd") continue;
+      const added = collector.addContent(index, id, origins, ["requirement"]);
+      if (!added.ok) return added;
+    }
+  }
+  const boundary = (index.incoming.get(root.id) ?? []).find(edge => edge.rel === "decomposes")?.src ?? root.id;
+  const contract = interfaceWithTypes({ index, collector, state, boundary, origins,
+    roles: ["test"], requireNonEmpty: false, publicModule: root.id, boundaryInFull: boundary === root.id });
+  if (!contract.ok) return contract;
+  return ancestry;
 }
 
 function collectDirectGeneration(input: {
@@ -1931,6 +2238,10 @@ function collectDirectGeneration(input: {
     const coverage = index.coverage.get(owner.id);
     if (coverage === undefined || coverage.requiredRuns.length === 0) {
       return failure("SOURCE_MISSING", `TEST ${owner.id} has no complete test coverage.`, { file: target, chunk: owner.id });
+    }
+    if (owner.layer === "fsd" && !index.originalModuleEvidence) {
+      if (coverage.kind !== "module") return failure("SOURCE_INVALID", "Module TEST requires module coverage", { file: target, chunk: owner.id });
+      return moduleAcceptanceSources(index, owner, root.data, collector, state, input.prdProjection);
     }
     state.evidence.add(canonical({ view: index.view, testCoverage: coverage }));
     if (owner.layer === "tdd") {
@@ -2471,22 +2782,19 @@ export function resolveRetiringSourceProfile(input: {
   return success(migration.sourceProfile ?? "legacy-v019");
 }
 
-function validateRetiringTarget(input: {
-  before: SnapshotIndex;
-  current: SnapshotIndex;
-  target: Protocol.SpecFile;
-  owner?: Protocol.ChunkId | undefined;
-}): Protocol.Result<{ binding: Specs.ArtifactBinding; retirementSource?: Specs.SelectedRetirementSource }> {
-  const direct = isDirectGraph(input.before.snapshot);
-  const beforeOwner = direct || input.owner !== undefined
-    ? generationOwner(input.before, input.target, input.owner) : rootOfFile(input.before, input.target);
-  if (!beforeOwner.ok) return beforeOwner;
-  const ownsTarget = (binding: Specs.ArtifactBinding): boolean => direct
-    ? binding.owner === beforeOwner.data.id : binding.tdd === input.target;
-  const selected = (input.current.snapshot.continuation?.resolutions ?? []).flatMap((resolution) => {
-    const origin = input.current.snapshot.continuation!.origins.find((candidate) => candidate.id === resolution.originId)!;
-    if (origin.file !== input.target || origin.root !== beforeOwner.data.id) return [];
-    const slice = input.current.snapshot.retiring.find((candidate) => candidate.id === origin.sourceSliceId)!;
+interface ApprovedRetiringSource {
+  slice: Specs.RetiringSlice;
+  binding: Specs.ArtifactBinding;
+  retirementSource?: Specs.SelectedRetirementSource;
+}
+
+function approvedRetiringSource(snapshot: Specs.Snapshot, target: Protocol.SpecFile, owner: Protocol.ChunkId,
+  ownsTarget: (binding: Specs.ArtifactBinding) => boolean, ambiguity: "SOURCE_INVALID" | "TARGET_NOT_UNIQUE"): Protocol.Result<ApprovedRetiringSource> {
+  const selected = (snapshot.continuation?.resolutions ?? []).flatMap((resolution) => {
+    const origin = snapshot.continuation!.origins.find((candidate) => candidate.id === resolution.originId);
+    if (origin === undefined || origin.file !== target || origin.root !== owner) return [];
+    const slice = snapshot.retiring.find((candidate) => candidate.id === origin.sourceSliceId);
+    if (slice === undefined) return [];
     const binding = slice.artifacts.find((candidate) => candidate.owner === origin.root && ownsTarget(candidate));
     if (binding === undefined) return [];
     const retirementSource: Specs.SelectedRetirementSource = {
@@ -2496,26 +2804,76 @@ function validateRetiringTarget(input: {
     };
     return [{ slice, binding, retirementSource }];
   });
-  const legacy = input.current.snapshot.retiring.flatMap((slice) =>
+  const legacy = snapshot.retiring.flatMap((slice) =>
     slice.artifacts.filter(ownsTarget)
       .flatMap((binding) => slice.obligations.filter((obligation) =>
         obligation.owner === binding.owner && obligation.target === binding.target)
         .map(() => ({ slice, binding }))));
-  const matches: { slice: Specs.RetiringSlice; binding: Specs.ArtifactBinding; retirementSource?: Specs.SelectedRetirementSource }[] = [...selected, ...legacy];
+  const matches: ApprovedRetiringSource[] = [...selected, ...legacy];
   if (matches.length !== 1) {
     return failure(
-      matches.length === 0 ? "SOURCE_MISSING" : "SOURCE_INVALID",
-      `Delete target ${input.target} has no unique approved retiring source.`,
+      matches.length === 0 ? "SOURCE_MISSING" : ambiguity,
+      `Delete target ${target} has no unique approved retiring source.`,
       {
-        file: input.target,
-        chunk: beforeOwner.data.id,
+        file: target,
+        chunk: owner,
         field: "current.retiring",
       },
     );
   }
-  const { slice, binding, retirementSource } = matches[0]!;
+  return success(matches[0]!);
+}
+
+function retiringGenerationBefore(current: SnapshotIndex, target: Protocol.SpecFile, owner: Protocol.ChunkId,
+  selectionOnly: boolean): Protocol.Result<SnapshotIndex> {
+  const matched = approvedRetiringSource(current.snapshot, target, owner,
+    binding => binding.owner === owner && (binding.tdd === undefined || binding.tdd === target), "TARGET_NOT_UNIQUE");
+  if (!matched.ok) return matched;
+  const { slice, binding } = matched.data;
+  const historicalOwner = slice.chunks.find(chunk => chunk.id === owner && chunk.file === target);
+  if (historicalOwner === undefined) {
+    return failure("SOURCE_INVALID", "Approved retirement does not contain its actual historical owner.", { file: target, chunk: owner });
+  }
+  const migration = current.snapshot.migration;
+  const profile = selectionOnly
+    ? success(migration !== undefined && slice.sourceRevision === migration.observation.specRevision
+      ? migration.sourceProfile ?? "legacy-v019" : current.snapshot.profile)
+    : resolveRetiringSourceProfile({ snapshot: current.snapshot, slice });
+  if (!profile.ok) return profile;
+  const historical: Omit<Specs.Snapshot, "revision"> = {
+    project: current.snapshot.project, profile: profile.data, version: historicalOwner.source.version,
+    ...(binding.tdd === undefined ? { graphSchema: "ait-specgraph/2" as const } : {}),
+    chunks: slice.chunks, documents: slice.documents, edges: slice.edges, artifacts: slice.artifacts,
+    testCoverage: slice.testCoverage, interfaceExports: slice.interfaceExports, dependencyUses: slice.dependencyUses, retiring: [],
+  };
+  const revision = selectionOnly ? success(slice.sourceRevision) : hashSnapshot(historical);
+  if (!revision.ok) return revision;
+  const indexed = buildIndex("before", { ...historical, revision: revision.data });
+  if (!indexed.ok || !selectionOnly) return indexed;
+  return success({ ...indexed.data, indexed: {
+    files: new Map(slice.documents.map(document => [document.file, document.sha256])), ranges: new Map(), sections: new Map(),
+  } });
+}
+
+function validateRetiringTarget(input: {
+  before: SnapshotIndex;
+  current: SnapshotIndex;
+  target: Protocol.SpecFile;
+  owner?: Protocol.ChunkId | undefined;
+  selectionOnly?: boolean;
+}): Protocol.Result<{ binding: Specs.ArtifactBinding; retirementSource?: Specs.SelectedRetirementSource }> {
+  const direct = isDirectGraph(input.before.snapshot);
+  const beforeOwner = direct || input.owner !== undefined
+    ? generationOwner(input.before, input.target, input.owner) : rootOfFile(input.before, input.target);
+  if (!beforeOwner.ok) return beforeOwner;
+  const ownsTarget = (binding: Specs.ArtifactBinding): boolean => direct
+    ? binding.owner === beforeOwner.data.id : binding.tdd === input.target;
+  const matched = approvedRetiringSource(input.current.snapshot, input.target, beforeOwner.data.id, ownsTarget,
+    input.current.indexed === undefined ? "SOURCE_INVALID" : "TARGET_NOT_UNIQUE");
+  if (!matched.ok) return matched;
+  const { slice, binding, retirementSource } = matched.data;
   const result = { binding, ...(retirementSource === undefined ? {} : { retirementSource }) };
-  if (retirementSource !== undefined) {
+  if (retirementSource !== undefined && !input.selectionOnly) {
     const exactSource = originSource(input.current.snapshot, retirementSource.originId);
     if (!exactSource.ok) return exactSource;
   }
@@ -2538,6 +2896,7 @@ function validateRetiringTarget(input: {
       field: "current.retiring",
     });
   }
+  if (input.selectionOnly) return success(result);
   const sourceProfile = resolveRetiringSourceProfile({ snapshot: input.current.snapshot, slice });
   if (!sourceProfile.ok) return sourceProfile;
   if (sourceProfile.data !== input.before.snapshot.profile) {
@@ -2546,6 +2905,19 @@ function validateRetiringTarget(input: {
       chunk: beforeOwner.data.id,
       field: "input.before.profile",
     });
+  }
+  if (input.before.indexed !== undefined) {
+    const source = input.before.indexed;
+    const verified = slice.documents.every(document => source.files.get(document.file) === document.sha256) &&
+      slice.chunks.every(chunk => {
+        const candidate = input.before.chunks.get(chunk.id);
+        return candidate?.role === chunk.role && candidate.containingChunk === chunk.containingChunk && sameSource(candidate.source, chunk.source);
+      }) && slice.edges.every(edge => input.before.outgoing.get(edge.src)?.some(candidate => edgeIdentity(candidate) === edgeIdentity(edge))) &&
+      slice.interfaceExports.every(record => input.before.snapshot.interfaceExports.some(candidate => canonical(candidate) === canonical(record))) &&
+      slice.dependencyUses.every(record => input.before.snapshot.dependencyUses.some(candidate => canonical(candidate) === canonical(record))) &&
+      slice.testCoverage.every(record => canonical(input.before.coverage.get(record.test) ?? null) === canonical(record));
+    return verified ? success(result) : failure("SOURCE_INVALID", "Selected before view does not match the approved retirement source.",
+      { file: input.target, chunk: beforeOwner.data.id });
   }
   const historical: Omit<Specs.Snapshot, "revision"> = {
     profile: sourceProfile.data,
@@ -2756,11 +3128,34 @@ function uniquePrdFile(index: SnapshotIndex): Protocol.Result<Protocol.SpecFile 
   return success(files.size === 0 ? null : [...files][0]!);
 }
 
+function parsePrdChunkIdentity(value: unknown): PrdChunkIdentity | null {
+  const row = ownRecord(value, ["id", "file", "layer", "title", "summary", "startLine", "containingChunk", "role", "source"],
+    ["content"], "PRD change source");
+  if (!row.ok) return null;
+  const { id, file, layer, containingChunk, role, source } = row.data;
+  const node = SpecsNodeFactSchema.safeParse({ id, file, layer, containingChunk, role });
+  const identity = parseSource(source, "PRD change source");
+  return node.success && identity.ok
+    ? { id: node.data.id, file: node.data.file, layer: node.data.layer, source: identity.data }
+    : null;
+}
+
+function parsePrdChunkBody(value: unknown): Specs.Chunk | null {
+  const parsed = SpecsChunkSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
 function parsePrdChanges(value: unknown, version: Protocol.VersionRef): Protocol.Result<PrdChange[]> {
+  return parsePrdChangeInputs(value, version, parsePrdChunkBody, source =>
+    !hasUnpairedSurrogate(source.content) && source.source.sha256 === sha256(source.content));
+}
+
+function parsePrdChangeInputs<Chunk extends PrdChunkIdentity>(value: unknown, version: Protocol.VersionRef,
+  parseChunk: (value: unknown) => Chunk | null, bytesMatch?: (source: Chunk) => boolean): Protocol.Result<PrdChange<Chunk>[]> {
   if (value === undefined) return success([]);
   const array = denseArray(value, "input.prdChanges");
   if (!array.ok) return array;
-  const changes: PrdChange[] = [];
+  const changes: PrdChange<Chunk>[] = [];
   const seen = new Set<string>();
   for (const [position, entry] of array.data.entries()) {
     const field = `input.prdChanges[${position}]`;
@@ -2771,43 +3166,53 @@ function parsePrdChanges(value: unknown, version: Protocol.VersionRef): Protocol
         typeof batchId !== "string" || batchId.trim().length === 0) {
       return failure("USAGE_ERROR", "PRD changes require a chunk, confirmation, and accepted batch.", { field });
     }
-    const after = SpecsChunkSchema.safeParse(record.data.after);
-    const before = record.data.before === null ? null : SpecsChunkSchema.safeParse(record.data.before);
-    if (!after.success || before?.success === false) {
+    const after = parseChunk(record.data.after);
+    const before = record.data.before === null ? null : parseChunk(record.data.before);
+    if (after === null || (record.data.before !== null && before === null)) {
       return failure("SOURCE_INVALID", `PRD change ${chunk} lacks a complete source chunk.`, { field, chunk });
     }
-    const validSource = (source: Specs.Chunk): boolean => source.layer === "prd" && source.id === chunk &&
+    const validSource = (source: Chunk): boolean => source.layer === "prd" && source.id === chunk &&
       isCanonicalSpecFile(source.file) && specLayer(source.file) === "prd" && source.source.file === source.file &&
-      source.source.chunk === chunk && sameVersion(source.source.version, version) &&
-      !hasUnpairedSurrogate(source.content) && source.source.sha256 === sha256(source.content);
-    if (!validSource(after.data) || (before !== null && (!validSource(before.data) ||
-        before.data.source.sha256 === after.data.source.sha256))) {
+      source.source.chunk === chunk && sameVersion(source.source.version, version) && SHA256_RE.test(source.source.sha256) &&
+      (bytesMatch === undefined || bytesMatch(source));
+    if (!validSource(after) || (before !== null && (!validSource(before) || before.source.sha256 === after.source.sha256))) {
       return failure("SOURCE_INVALID", `PRD change ${chunk} does not match its version, identity, or original bytes.`, { field, chunk });
     }
     const key = canonical([confirmationId, batchId, chunk]);
     if (seen.has(key)) return failure("USAGE_ERROR", `PRD change ${chunk} repeats the same confirmation and batch.`, { field, chunk });
     seen.add(key);
-    changes.push({ chunk, confirmationId, batchId, before: before?.data ?? null, after: after.data });
+    changes.push({ chunk, confirmationId, batchId, before, after });
   }
   return success(changes);
 }
 
-type SelectedPrdChange = PrdChange & {
+type SelectedPrdChange<Chunk extends PrdChunkIdentity = Specs.Chunk> = PrdChange<Chunk> & {
   // Keep the confirmed input and its migration source together for re-verification, including omitted carries.
-  migrationBefore?: Specs.Chunk;
+  migrationBefore?: MigrationPrdSource | Specs.Chunk;
 };
 
-function selectPrdChanges(
-  changes: readonly PrdChange[],
+function hasPrdChunkContent(chunk: MigrationPrdSource | Specs.Chunk): chunk is Specs.Chunk {
+  return "content" in chunk && typeof chunk.content === "string";
+}
+
+function missingMigrationPrdSection(original: MigrationPrdSource): Protocol.Result<never> {
+  return failure("SOURCE_MISSING", `Migration PRD change ${original.id} has no selected original section.`,
+    { file: original.file, chunk: original.id, field: "input.current.migrationPrdSections" });
+}
+
+function selectPrdChanges<Chunk extends PrdChunkIdentity>(
+  changes: readonly PrdChange<Chunk>[],
   snapshot: Specs.Snapshot,
-  migrationIndex?: SnapshotIndex | null,
-): Protocol.Result<readonly SelectedPrdChange[]> {
+  migrationPrd?: MigrationPrdMaterial,
+  validateContent = true,
+): Protocol.Result<readonly SelectedPrdChange<Chunk>[]> {
   const migration = snapshot.migration;
   if (!isDirectGraph(snapshot) || snapshot.version.kind !== "version" || migration?.targetGraphSchema !== "ait-specgraph/2"
     || !changes.some(({ before }) => before === null)) return success(changes);
 
   const bySource = new Map(migration.dispositions.chunks.map((disposition) => [disposition.source_id, disposition] as const));
-  const selected: SelectedPrdChange[] = [];
+  const selected: SelectedPrdChange<Chunk>[] = [];
+  let migrationIndex: SnapshotIndex | null | undefined;
   for (const change of changes) {
     const disposition = bySource.get(change.chunk);
     // A later confirmation has its own immediate before body.
@@ -2817,13 +3222,14 @@ function selectPrdChanges(
       selected.push(change);
       continue;
     }
-    if (migrationIndex === undefined) {
-      const indexed = migrationSourceIndex(snapshot);
+    const referenced = migrationPrd?.get(change.chunk);
+    if (referenced === undefined && migrationIndex === undefined) {
+      const indexed = migrationSourceIndex(snapshot, true);
       if (!indexed.ok) return indexed;
       migrationIndex = indexed.data;
     }
-    const original = migrationIndex?.chunks.get(change.chunk);
-    if (migrationIndex === null || original === undefined) {
+    const original = referenced ?? migrationIndex?.chunks.get(change.chunk);
+    if (original === undefined) {
       return failure("SOURCE_MISSING", `Migration PRD change ${change.chunk} has no original chunk.`, {
         chunk: change.chunk, field: "input.current.migration.sourceChunks",
       });
@@ -2836,22 +3242,55 @@ function selectPrdChanges(
         file: original.file, chunk: original.id, field: "input.current.migration.dispositions.chunks.before_hash",
       });
     }
-    const document = loadDocument(migrationIndex, original.file);
-    if (!document.ok) return document;
+    if (validateContent && original.source.sha256 !== change.after.source.sha256 && !hasPrdChunkContent(original)) {
+      return missingMigrationPrdSection(original);
+    }
+    if (validateContent && referenced === undefined && migrationIndex != null) {
+      const document = loadDocument(migrationIndex, original.file);
+      if (!document.ok) return document;
+    }
     selected.push({ ...change, migrationBefore: original });
   }
   return success(selected);
 }
 
-function collectPrdChanges(changes: readonly SelectedPrdChange[], collector: SourceCollector, state: SelectionState): void {
+function collectPrdReadSelection(changes: readonly SelectedPrdChange<PrdChunkIdentity>[],
+  current: SnapshotIndex, collector: SourceCollector): Protocol.Result<null> {
+  for (const { chunk, after, migrationBefore } of changes) {
+    if (migrationBefore?.source.sha256 === after.source.sha256) continue;
+    const indexed = current.chunks.get(chunk);
+    if (indexed === undefined) continue;
+    if (indexed.layer !== "prd") {
+      return failure("SOURCE_INVALID", "Confirmed PRD change does not belong to a PRD node in the current graph.",
+        { file: indexed.file, chunk });
+    }
+    // Earlier confirmations retain their own hashes. Only the current matching
+    // range can be read from the index; the owning confirmation supplies history.
+    if (current.indexed?.ranges.get(chunk)?.sha256 !== after.source.sha256 || !sameSource(indexed.source, after.source)) continue;
+    const read = collector.selectChunk(current, chunk);
+    if (!read.ok) return read;
+  }
+  return success(null);
+}
+
+function collectPrdChanges(changes: readonly SelectedPrdChange[], collector: SourceCollector, state: SelectionState,
+  current: SnapshotIndex): Protocol.Result<null> {
   for (const change of changes) {
     const { chunk, after, confirmationId, batchId, migrationBefore } = change;
+    if (migrationBefore?.source.sha256 === after.source.sha256) continue;
     const before = change.before ?? migrationBefore ?? null;
-    if (migrationBefore?.content === after.content) continue;
+    if (before !== null && !hasPrdChunkContent(before)) return missingMigrationPrdSection(before);
+    const indexed = current.indexed?.ranges.get(chunk);
+    const indexedChunk = current.chunks.get(chunk);
+    if (indexed?.sha256 === after.source.sha256 && indexedChunk?.file === after.file) {
+      const source = fullChunk(current, chunk);
+      if (!source.ok) return source;
+    }
     state.evidence.add(canonical({ prdChange: { chunk, confirmationId, batchId, before: before?.source ?? null, after: after.source } }));
     if (before !== null) collector.addPrdChange("before", before);
     collector.addPrdChange("current", after);
   }
+  return success(null);
 }
 
 interface BundleFingerprintInput {
@@ -2879,6 +3318,8 @@ type GenerationSelectionInput = Pick<ResolveInput, "current" | "before" | "targe
   bundle: Bundle;
 };
 
+type SelectedGenerationVerification = Omit<GenerationSelectionInput, "current" | "before"> & SelectedSourceInput;
+
 // The captured facts travel with the trusted selection inside the current operation.
 const generationSelection = Symbol("generationSelection");
 interface GenerationSelection {
@@ -2887,6 +3328,7 @@ interface GenerationSelection {
   target: Protocol.SpecFile;
   owner: Protocol.ChunkId | null;
   prdChanges: string | null;
+  material?: string;
   action: "write" | "delete";
   fingerprint: Protocol.Sha256;
   metadata: string;
@@ -2912,7 +3354,55 @@ function generationSelectionMetadata(bundle: Bundle): string {
 }
 
 /** Verify the complete selection already made for this generation request. */
-export function verifySelectedGenerationSources(input: GenerationSelectionInput): Protocol.Result<null> {
+export function verifySelectedGenerationSources(input: GenerationSelectionInput): Protocol.Result<null>;
+export function verifySelectedGenerationSources(input: SelectedGenerationVerification): Protocol.Result<null>;
+export function verifySelectedGenerationSources(input: GenerationSelectionInput | SelectedGenerationVerification): Protocol.Result<null> {
+  if (input === null || typeof input !== "object" || !("selected" in input)) {
+    return verifyBoundGenerationSources(input as GenerationSelectionInput);
+  }
+  const record = ownRecord(input, ["selected", "bundle", "target", "owner", "prdChanges", "artifactAction"], ["beforeSelected"]);
+  if (!record.ok) return record;
+  if (typeof input.owner !== "string" || input.owner.length === 0 || !Array.isArray(input.prdChanges) ||
+      typeof input.target !== "string" || !isCanonicalSpecFile(input.target)) {
+    return failure("USAGE_ERROR", "Selected generation verification requires a target, owner, and PRD changes.", { field: "input" });
+  }
+  if (input.artifactAction !== "write" && input.artifactAction !== "delete") {
+    return failure("USAGE_ERROR", "artifactAction must be write or delete.", { field: "input.artifactAction" });
+  }
+  const binding = verifyGenerationRequestBinding(input, "SOURCE_INVALID");
+  if (!binding.ok) return binding;
+  const current = selectedGenerationIndex("current", input.selected);
+  if (!current.ok) return current;
+  const before = input.beforeSelected === undefined
+    ? input.artifactAction === "delete" ? retiringGenerationBefore(current.data, input.target, input.owner, false) : success(null)
+    : selectedGenerationIndex("before", input.beforeSelected);
+  if (!before.ok) return before;
+  const { bundle, target, owner, prdChanges, artifactAction } = input;
+  return verifyBoundGenerationSources({ bundle, target, owner, prdChanges, artifactAction, current: current.data.snapshot,
+    ...(before.data === null ? {} : { before: before.data.snapshot }) }, generationMaterialIdentity(current.data, before.data),
+    binding.data, current.data.indexed?.migrationPrd);
+}
+
+function generationMaterialIdentity(current: SnapshotIndex, before: SnapshotIndex | null): string | undefined {
+  if (current.indexed === undefined) return undefined;
+  return canonical([current.indexed.material ?? null, before?.indexed?.material ?? null]);
+}
+
+function verifyGenerationRequestBinding(input: Pick<GenerationSelectionInput, "bundle" | "target" | "owner" | "artifactAction">,
+  mismatch: "SOURCE_INVALID" | "STALE_INPUT"): Protocol.Result<GenerationSelection> {
+  const bundle = input.bundle as SelectedGenerationBundle | null | undefined;
+  const selected = bundle?.[generationSelection];
+  if (selected === undefined) {
+    return failure("SOURCE_INVALID", "Generation sources have no original selection for this request.", { field: "input.bundle" });
+  }
+  if (input.target !== selected.target || (input.owner ?? null) !== selected.owner || input.artifactAction !== selected.action) {
+    return failure(mismatch, "Selected generation sources belong to a different target, owner, or action.", { field: "input.bundle" });
+  }
+  return success(selected);
+}
+
+function verifyBoundGenerationSources(input: GenerationSelectionInput, material?: string,
+  verifiedBinding?: GenerationSelection, migrationPrd?: MigrationPrdMaterial): Protocol.Result<null> {
   const fields = ownRecord(input, ["bundle", "current", "target", "artifactAction"], ["before", "owner", "prdChanges"]);
   if (!fields.ok) return fields;
   if (input.artifactAction !== "write" && input.artifactAction !== "delete") {
@@ -2921,20 +3411,16 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput)
   if (input.artifactAction === "delete" && input.before === undefined) {
     return failure("SOURCE_MISSING", "Generation delete requires its original before selection.", { field: "input.before" });
   }
-  const bundle = input.bundle as SelectedGenerationBundle | null | undefined;
-  const selected = bundle?.[generationSelection];
-  if (bundle == null || selected === undefined) {
-    return failure("SOURCE_INVALID", "Generation sources have no original selection for this request.", { field: "input.bundle" });
-  }
-  if (input.target !== selected.target || (input.owner ?? null) !== selected.owner || input.artifactAction !== selected.action) {
-    return failure("STALE_INPUT", "Selected generation sources belong to a different target, owner, or action.", { field: "input.bundle" });
-  }
+  const binding = verifiedBinding === undefined ? verifyGenerationRequestBinding(input, "STALE_INPUT") : success(verifiedBinding);
+  if (!binding.ok) return binding;
+  const { bundle } = input;
+  const { data: selected } = binding;
   const bundleFields = ownRecord(bundle, ["items", "edges", "fingerprint"], ["retirementSource"], "input.bundle");
   if (!bundleFields.ok) return bundleFields;
   try {
     const changes = parsePrdChanges(input.prdChanges, input.current.version);
     if (!changes.ok) return changes;
-    const resolved = input.artifactAction === "write" ? selectPrdChanges(changes.data, input.current) : changes;
+    const resolved = input.artifactAction === "write" ? selectPrdChanges(changes.data, input.current, migrationPrd) : changes;
     if (!resolved.ok) return resolved;
     if ((input.prdChanges === undefined ? null : canonical(resolved.data)) !== selected.prdChanges) {
       return failure("STALE_INPUT", "Selected generation sources belong to different confirmed PRD changes.", { field: "input.prdChanges" });
@@ -2942,6 +3428,9 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput)
     const before = input.before === undefined ? null : generationSnapshotIdentity(input.before);
     if (generationSnapshotIdentity(input.current) !== selected.current || before !== selected.before) {
       return failure("STALE_INPUT", "Selected generation sources belong to a different snapshot revision.", { field: "input.bundle" });
+    }
+    if (material !== selected.material) {
+      return failure("SOURCE_INVALID", "Generation sources do not match the selected file and section origins.", { field: "input.bundle" });
     }
     if (bundle.fingerprint === selected.fingerprint && bundle.items.length === selected.texts.length
       && generationSelectionMetadata(bundle) === selected.metadata
@@ -2955,13 +3444,14 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput)
 }
 
 function bindGenerationSelection(bundle: Bundle, input: Omit<GenerationSelectionInput, "bundle" | "artifactAction">,
-  action: "write" | "delete"): void {
+  action: "write" | "delete", material?: string): void {
   const selected: GenerationSelection = {
     current: generationSnapshotIdentity(input.current),
     before: input.before === undefined ? null : generationSnapshotIdentity(input.before),
     target: input.target,
     owner: input.owner ?? null,
     prdChanges: input.prdChanges === undefined ? null : canonical(input.prdChanges),
+    ...(material === undefined ? {} : { material }),
     action,
     fingerprint: bundle.fingerprint,
     metadata: generationSelectionMetadata(bundle),
@@ -2970,16 +3460,70 @@ function bindGenerationSelection(bundle: Bundle, input: Omit<GenerationSelection
   Object.defineProperty(bundle, generationSelection, { value: selected });
 }
 
-export function createSourceResolver(input: {
-  current: Specs.Snapshot;
-  before?: Specs.Snapshot;
-}): Protocol.Result<SourceResolver> {
+type SelectedSourceInput = { selected: SelectedGenerationView; beforeSelected?: SelectedGenerationView };
+
+function selectedGenerationIndex(view: SourceView, input: SelectedGenerationView): Protocol.Result<SnapshotIndex> {
+  const fields = ownRecord(input, ["view", "sections"], ["migrationPrdSections"], `${view}.selected`);
+  if (!fields.ok) return fields;
+  const sections = denseArray(input.sections, `${view}.sections`);
+  if (!sections.ok) return sections;
+  const migrationPrd = denseArray(input.migrationPrdSections ?? [], `${view}.migrationPrdSections`);
+  if (!migrationPrd.ok) return migrationPrd;
+  let captured: SelectedGenerationView;
+  try {
+    captured = structuredClone(input);
+  } catch {
+    return failure("SOURCE_INVALID", "Selected generation sources must have ordinary transferable values.", { field: `${view}.selected` });
+  }
+  return indexedSourceView(view, captured.view, captured.sections, captured.migrationPrdSections);
+}
+
+export function createSourceResolver(input: { current: Specs.Snapshot; before?: Specs.Snapshot }): Protocol.Result<SourceResolver>;
+export function createSourceResolver(input: SelectedSourceInput): Protocol.Result<SourceResolver>;
+export function createSourceResolver(input: { current: Specs.Snapshot; before?: Specs.Snapshot } | SelectedSourceInput): Protocol.Result<SourceResolver> {
+  if (input === null || typeof input !== "object" || !Object.hasOwn(input, "selected")) {
+    return sourceResolverForViews(input as { current: Specs.Snapshot; before?: Specs.Snapshot }, false);
+  }
+  const record = ownRecord(input, ["selected"], ["beforeSelected"]);
+  if (!record.ok) return record;
+  const { selected, beforeSelected } = input as SelectedSourceInput;
+  const current = selectedGenerationIndex("current", selected);
+  if (!current.ok) return current;
+  const before = beforeSelected === undefined ? success(null) : selectedGenerationIndex("before", beforeSelected);
+  if (!before.ok) return before;
+  if (before.data !== null && !sameProject(current.data.snapshot, before.data.snapshot)) {
+    return failure("SOURCE_INVALID", "Selected before and current sources belong to different projects.", { field: "input.beforeSelected.view.project" });
+  }
+  return success({ resolve(request: SourcesRequest) {
+    const options = ownRecord(request, ["profile", "target", "owner", "prdChanges"], ["artifactAction"]);
+    if (!options.ok) return options;
+    if (request.profile !== "generation" || typeof request.owner !== "string" || request.owner.length === 0 ||
+        typeof request.target !== "string" || !isCanonicalSpecFile(request.target) || !Array.isArray(request.prdChanges)) {
+      return failure("USAGE_ERROR", "Selected source resolution requires generation and its exact owner.", { field: "input.owner" });
+    }
+    const original = request.artifactAction === "delete" && before.data === null
+      ? retiringGenerationBefore(current.data, request.target, request.owner, false) : before;
+    if (!original.ok) return original;
+    const resolved = resolveSourcesWithIndexes({ ...request, current: current.data.snapshot },
+      { current: current.data, before: original.data, migration: null });
+    return resolved.ok ? resolved : structuredClone(resolved);
+  } });
+}
+
+/** Reconstruct the original inputs solely to validate a recorded module TEST receipt. */
+export function historicalModuleEvidenceResolver(snapshot: Specs.Snapshot): Protocol.Result<SourceResolver> {
+  return sourceResolverForViews({ current: snapshot }, true);
+}
+
+function sourceResolverForViews(input: { current: Specs.Snapshot; before?: Specs.Snapshot },
+  originalModuleEvidence: boolean): Protocol.Result<SourceResolver> {
   const record = ownRecord(input, ["current"], ["before"]);
   if (!record.ok) return record;
   const views = parseSourceViews(record.data.current, record.data.before);
   if (!views.ok) return views;
   const current = buildIndex("current", views.data.current);
   if (!current.ok) return current;
+  if (originalModuleEvidence) current.data.originalModuleEvidence = true;
   const migration = migrationSourceIndex(views.data.current);
   if (!migration.ok) return migration;
   const before = views.data.before === null
@@ -3001,11 +3545,55 @@ export function createSourceResolver(input: {
   });
 }
 
-export function resolveSources(input: ResolveInput): Protocol.Result<Bundle> {
-  return resolveSourcesWithIndexes(input);
+export function resolveSources(input: ResolveInput): Protocol.Result<Bundle>;
+export function resolveSources(input: GenerationReadInput): Protocol.Result<GenerationReadSelection>;
+export function resolveSources(input: ResolveInput | GenerationReadInput): Protocol.Result<Bundle | GenerationReadSelection> {
+  return input !== null && typeof input === "object" && Object.hasOwn(input, "mode")
+    ? resolveGenerationReadSelection(input as GenerationReadInput)
+    : resolveSourcesWithIndexes(input as ResolveInput);
 }
 
-function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes?: SourceIndexes): Protocol.Result<Bundle> {
+function resolveGenerationReadSelection(input: GenerationReadInput): Protocol.Result<GenerationReadSelection> {
+  const record = ownRecord(input, ["mode", "view", "owner", "target", "prdChanges"], ["artifactAction"]);
+  if (!record.ok) return record;
+  if (input.mode !== "generation-selection" || typeof input.owner !== "string" || input.owner.length === 0 ||
+      typeof input.target !== "string" || !isCanonicalSpecFile(input.target) || !Array.isArray(input.prdChanges) ||
+      (input.artifactAction !== undefined && input.artifactAction !== "write" && input.artifactAction !== "delete")) {
+    return failure("USAGE_ERROR", "Generation selection requires a valid mode, owner, target, PRD changes, and action.", { field: "input" });
+  }
+  const current = indexedSourceView("current", input.view, undefined);
+  if (!current.ok) return current;
+  const before = input.artifactAction === "delete" ? retiringGenerationBefore(current.data, input.target, input.owner, true) : success(null);
+  if (!before.ok) return before;
+  const prdChanges = parsePrdChangeInputs(input.prdChanges, current.data.snapshot.version, parsePrdChunkIdentity);
+  if (!prdChanges.ok) return prdChanges;
+  const selection = { files: new Set<Protocol.SpecFile>(), chunks: new Map<Protocol.ChunkId, Protocol.SpecFile>() };
+  const collector = new SourceCollector(selection);
+  const resolved = resolveSourcesWithIndexes({ profile: "generation", current: current.data.snapshot,
+    target: input.target, owner: input.owner, prdChanges: [],
+    ...(input.artifactAction === undefined ? {} : { artifactAction: input.artifactAction }) },
+  { current: current.data, before: before.data, migration: null }, collector);
+  if (!resolved.ok) return resolved;
+  const migrationPrd = current.data.indexed?.migrationPrd;
+  const migrationPrdChunks = new Set<Protocol.ChunkId>();
+  if (input.artifactAction !== "delete" && isDirectGraph(current.data.snapshot)) {
+    const selectedChanges = selectPrdChanges(prdChanges.data, current.data.snapshot, migrationPrd, false);
+    if (!selectedChanges.ok) return selectedChanges;
+    const selected = collectPrdReadSelection(selectedChanges.data, current.data, collector);
+    if (!selected.ok) return selected;
+    for (const { chunk, after, migrationBefore } of selectedChanges.data) {
+      if (migrationBefore !== undefined && migrationPrd?.has(chunk) && migrationBefore.source.sha256 !== after.source.sha256) {
+        migrationPrdChunks.add(chunk);
+      }
+    }
+  }
+  return success({ files: sortedUnique(selection.files), chunks: sortedUnique(
+    [...selection.chunks].filter(([, file]) => !selection.files.has(file)).map(([id]) => id)),
+    ...(migrationPrdChunks.size === 0 ? {} : { migrationPrdChunks: sortedUnique(migrationPrdChunks) }) });
+}
+
+function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes?: SourceIndexes,
+  collector = new SourceCollector()): Protocol.Result<Bundle> {
   const record = ownRecord(
     input,
     ["current", "profile", "target"],
@@ -3111,7 +3699,6 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
     if (!checked.ok) return checked;
     scope = checked.data;
   }
-  const collector = new SourceCollector();
   const state: SelectionState = { evidence: new Set(),
     migrationDiscussion: profile === "prd-discussion" || profile === "design-discussion" ? migration.data : null,
     legacyRetirement: null };
@@ -3221,7 +3808,8 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
           field: "input.before",
         });
       }
-      const retiring = validateRetiringTarget({ before: before.data, current: current.data, target, owner });
+      const retiring = validateRetiringTarget({ before: before.data, current: current.data, target, owner,
+        selectionOnly: collector.selection !== undefined });
       if (!retiring.ok) return retiring;
       retirementSource = retiring.data.retirementSource;
       if (current.data.snapshot.artifacts.some((binding) => normalizeTargetFile(binding.target) === normalizeTargetFile(retiring.data.binding.target))) {
@@ -3232,9 +3820,9 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
       }
       if (currentTarget.data.length !== 0 && (owner === undefined ||
         current.data.snapshot.artifacts.some((binding) => binding.owner === owner))) {
-        const active = resolveArtifact(owner === undefined
-          ? { snapshot: current.data.snapshot, tdd: target }
-          : { snapshot: current.data.snapshot, owner });
+        const active = current.data.indexed === undefined
+          ? resolveArtifact(owner === undefined ? { snapshot: current.data.snapshot, tdd: target } : { snapshot: current.data.snapshot, owner })
+          : indexedGenerationBinding(current.data, target, owner);
         if (!active.ok) return active;
         if (active.data.owner !== retiring.data.binding.owner || active.data.target === retiring.data.binding.target) {
           return failure("SOURCE_INVALID", `Active TDD ${target} does not have a distinct successor artifact binding.`, {
@@ -3334,11 +3922,13 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
   });
   if (!included.ok) return included;
   let selectedChanges: readonly SelectedPrdChange[] = changes.data;
-  if (direct && origin === null && artifactAction === "write" && (profile === "generation" || profile === "design-discussion")) {
-    const selected = selectPrdChanges(changes.data, currentSnapshot, migration.data);
+  if (collector.selection === undefined && direct && origin === null && artifactAction === "write" &&
+      (profile === "generation" || profile === "design-discussion")) {
+    const selected = selectPrdChanges(changes.data, currentSnapshot, current.data.indexed?.migrationPrd);
     if (!selected.ok) return selected;
     selectedChanges = selected.data;
-    collectPrdChanges(selectedChanges, collector, state);
+    const captured = collectPrdChanges(selectedChanges, collector, state, current.data);
+    if (!captured.ok) return captured;
   }
   const complete = collector.finish();
   if (originalMaterial !== null) {
@@ -3374,11 +3964,12 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
     ...optional,
   };
   const bundle: Bundle = { ...complete, fingerprint: fingerprintBundle(fingerprintInput), ...optional };
-  if (indexes === undefined && profile === "generation" && scope === null && includes.data.length === 0) {
+  if (collector.selection === undefined && (indexes === undefined || current.data.indexed !== undefined) &&
+      profile === "generation" && scope === null && includes.data.length === 0) {
     bindGenerationSelection(bundle, { current: currentSnapshot, target,
       ...(owner === undefined ? {} : { owner }),
       ...(record.data.prdChanges === undefined ? {} : { prdChanges: selectedChanges }),
-      ...(beforeSnapshot === null ? {} : { before: beforeSnapshot }) }, artifactAction);
+      ...(beforeSnapshot === null ? {} : { before: beforeSnapshot }) }, artifactAction, generationMaterialIdentity(current.data, before.data));
   }
   return success(bundle);
 }
