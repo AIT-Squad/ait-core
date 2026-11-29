@@ -1546,6 +1546,7 @@ function checkLayerWorkingHistory(state: LayerWorkingState, history: Specs.Chang
     }
   }
   const acceptedSources = acceptedConfirmationSources(state);
+  let hasEarlierFsdConfirmation = false;
   for (const confirmation of state.confirmations ?? []) {
     const references = acceptedSources.get(confirmation.id);
     const members = new Set<Protocol.ChunkId>();
@@ -1553,15 +1554,19 @@ function checkLayerWorkingHistory(state: LayerWorkingState, history: Specs.Chang
         confirmation.beforeRevision !== confirmation.afterRevision)) {
       return failure("SOURCE_INVALID", "Empty layer confirmation cannot change its historical boundary", { file, field: "confirmations" });
     }
-    let previous = confirmation.beforeIndex - 1;
+    const canCarryChanges = confirmation.layer === "fsd" && hasEarlierFsdConfirmation;
+    let previous = canCarryChanges ? -1 : confirmation.beforeIndex - 1;
     for (const change of confirmation.changes) {
       const index = ids.get(change.id);
       if (index === undefined) return failure("SOURCE_MISSING", "Confirmed change is missing from this version's ordinary history", { file, field: change.id });
-      if (index <= previous || index >= confirmation.afterIndex || !ordinaryLayerSourceBatch(batches[index]!) ||
-          batches[index]!.validation.stage !== confirmation.layer) {
+      const batch = batches[index]!;
+      if (index <= previous || index >= confirmation.afterIndex || !ordinaryLayerSourceBatch(batch) ||
+          batch.validation.stage !== confirmation.layer || index < confirmation.beforeIndex && !changesLayerDesign(batch)) {
         return failure("SOURCE_INVALID", "Confirmed changes do not belong to their recorded layer boundary", { file, field: change.id });
       }
-      if (references !== undefined) for (const member of batchTouchedIds(batches[index]!)) members.add(member);
+      if (references !== undefined && index >= confirmation.beforeIndex) {
+        for (const member of batchTouchedIds(batches[index]!)) members.add(member);
+      }
       previous = index;
     }
     const missing = references?.find(({ source }) => !members.has(source));
@@ -1570,10 +1575,14 @@ function checkLayerWorkingHistory(state: LayerWorkingState, history: Specs.Chang
         file: missing.file, chunk: missing.source, field: "confirmationSources",
       });
     }
-    if (confirmation.changes.length > 0 && (previous + 1 !== confirmation.afterIndex ||
-        batches[previous]!.candidateSemanticRevision !== confirmation.afterRevision)) {
-      return failure("SOURCE_INVALID", "Layer confirmation after-state differs from its final accepted change", { file, field: confirmation.id });
+    if (confirmation.changes.length > 0) {
+      const carriedOnly = previous < confirmation.beforeIndex;
+      if (carriedOnly ? confirmation.beforeIndex !== confirmation.afterIndex || confirmation.beforeRevision !== confirmation.afterRevision
+        : previous + 1 !== confirmation.afterIndex || batches[previous]!.candidateSemanticRevision !== confirmation.afterRevision) {
+        return failure("SOURCE_INVALID", "Layer confirmation after-state differs from its final accepted change", { file, field: confirmation.id });
+      }
     }
+    if (confirmation.layer === "fsd") hasEarlierFsdConfirmation = true;
   }
   for (const accepted of state.acceptedFiles) {
     const retained = accepted.batchId === null && accepted.source.selection !== undefined;
@@ -2845,7 +2854,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
     if ((input.sources !== undefined && records.length !== wanted.size) || records.length === 0) return unavailable();
     const acceptedSources = acceptedConfirmationSources(working);
     const batches = state.data.history?.batches ?? [];
-    const byId = new Map(batches.map(batch => [batch.id, batch]));
+    const byId = new Map(batches.map((batch, index) => [batch.id, { batch, index }]));
     const saved = new Map<string, SavedLayerChange>();
     const load = async (batch: Specs.ChangeBatch, expected?: string): Protocol.AsyncResult<SavedLayerChange> => {
       const cached = saved.get(batch.id);
@@ -2865,8 +2874,10 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
       const rows = { before: emptyLayerChangeRows(), after: emptyLayerChangeRows() };
       const selectedBatches: Specs.ChangeBatch[] = [];
       for (const change of record.changes) {
-        const batch = byId.get(change.id)!;
+        const { batch, index } = byId.get(change.id)!;
         const read = await load(batch, change.sha256); if (!read.ok) return read;
+        // Carried FSD batches authenticate the effective layer without adding a new historical change.
+        if (index < record.beforeIndex) continue;
         const combined = accumulateLayerChange(rows, read.data); if (!combined.ok) return combined;
         selectedBatches.push(batch);
       }
@@ -2892,7 +2903,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
         if (member !== undefined && member !== null) files.add(member.file);
       }
       selected.push({ record, files, sourceIds, identity: { id, layer, beforeRevision, afterRevision, changedChunks,
-        batchIds: record.changes.map(change => change.id) } });
+        batchIds: selectedBatches.map(batch => batch.id) } });
     }
     if (input.projection === "identities") return success(selected.map(({ identity }) => identity));
     const affected = new Set(selected.flatMap(({ sourceIds }) => sourceIds));
@@ -4407,34 +4418,134 @@ export function layerFileDesignFingerprint(snapshot: Specs.Snapshot, file: Proto
 }
 
 function retainedLayerFiles(state: LayerWorkingState, snapshot: Specs.Snapshot, layer: Protocol.Layer,
-  newlyAccepted: ReadonlySet<string> = new Set(), includeOldSelections = false): LayerAcceptedFile[] {
+  newlyAccepted: ReadonlySet<string> = new Set(), includeOldSelections = false, checkFsdTargets = false): LayerAcceptedFile[] {
   if (state.originalRequest === null) return [];
   const liveFiles = new Set(snapshot.chunks.filter(chunk => chunk.layer === layer).map(chunk => chunk.file));
   const documents = new Set(snapshot.documents.map(document => document.file));
   const invalidated = new Set((state.confirmations ?? []).filter(record => record.invalidated).map(record => record.id));
   return state.acceptedFiles.filter(entry => entry.layer === layer &&
-    !entry.confirmationIds?.some(id => invalidated.has(id)) &&
+    (checkFsdTargets || !entry.confirmationIds?.some(id => invalidated.has(id))) &&
     (entry.retainedEpoch === state.epochs[layer] || entry.batchId !== null && newlyAccepted.has(entry.batchId) ||
       includeOldSelections && entry.batchId === null) &&
     liveFiles.has(entry.file) && documents.has(entry.file) &&
     (layer === "fsd" && includeOldSelections || entry.designFingerprint === layerFileDesignFingerprint(snapshot, entry.file)));
 }
 
+function sameFsdParentSources(entry: LayerAcceptedFile, source: Specs.Snapshot, current: Specs.Snapshot): boolean {
+  if (source.graphSchema !== current.graphSchema) return false;
+  const targets = new Set(current.chunks.filter(({ file }) => file === entry.file).map(({ id }) => id));
+  const parentEdges = ({ edges }: Specs.Snapshot) => edges.filter(({ src, dst, rel }) =>
+    (rel === "decomposes" || rel === "derives") && targets.has(dst) && !targets.has(src));
+  const parents = parentEdges(current);
+  if (parents.length === 0 || canonicalJson(parents) !== canonicalJson(parentEdges(source))) return false;
+  const parentIds = new Set(parents.map(({ src }) => src));
+  const roots = new Set(parents.filter(({ rel }) => rel === "derives").map(({ src }) => src));
+  const requirements = new Set(current.chunks.filter(({ id, layer }) => layer === "prd" && roots.has(id)).map(({ file }) => file));
+  for (const { id, file } of current.chunks) if (requirements.has(file)) parentIds.add(id);
+  const saved = new Map(source.chunks.filter(({ id }) => parentIds.has(id)).map(chunk => [chunk.id, chunk]));
+  const observed = current.chunks.filter(({ id }) => parentIds.has(id));
+  if (observed.length !== parentIds.size || !observed.every(({ id, file, source }) => {
+    const prior = saved.get(id);
+    return prior?.file === file && prior.source.sha256 === source.sha256;
+  })) return false;
+  const consumes = (id: Protocol.ChunkId) => targets.has(id) || parentIds.has(id);
+  const dependencies = (snapshot: Specs.Snapshot) => ({
+    edges: snapshot.edges.filter(({ rel, src }) => rel === "depends_on" && consumes(src)),
+    uses: snapshot.dependencyUses.filter(({ consumer }) => consumes(consumer)),
+  });
+  const accepted = dependencies(source), active = dependencies(current);
+  if (canonicalJson(accepted) !== canonicalJson(active)) return false;
+  const symbols = new Set(accepted.uses.flatMap(({ boundaryProvider, symbols }) =>
+    symbols.map(symbol => canonicalJson([boundaryProvider, symbol]))));
+  const provided = (snapshot: Specs.Snapshot) => snapshot.interfaceExports.filter(({ boundary, symbol }) =>
+    symbols.has(canonicalJson([boundary, symbol])));
+  return canonicalJson(provided(source)) === canonicalJson(provided(current));
+}
+
+/** null covers the whole file; otherwise only these exact targets have current proof. */
+function fsdAcceptedTargets(input: { state: LayerWorkingState; entry: LayerAcceptedFile; source: Specs.Snapshot;
+  current: Specs.Snapshot; batches: readonly Specs.ChangeBatch[]; effective: ReadonlySet<string> }): ReadonlySet<Protocol.ChunkId> | null {
+  const { state, entry, source, current, batches, effective } = input;
+  const bindings = entry.confirmationSources;
+  if (bindings === undefined || bindings.some(({ target }) => target === undefined))
+    return containsLayerSource(current, source) ? null : new Set();
+  const freshRetention = entry.batchId === null && entry.retainedEpoch === state.epochs.fsd && entry.source.selection?.file === entry.file;
+  const unchangedParents = freshRetention || sameFsdParentSources(entry, source, current);
+  if (bindings.length === 0) return unchangedParents ? null : new Set();
+
+  const byId = new Map(batches.map((batch, position) => [batch.id, { batch, position }]));
+  const confirmations = new Map((state.confirmations ?? []).map((record, position) => [record.id, { record, position }]));
+  const nodes = new Map(current.chunks.map(chunk => [chunk.id, chunk]));
+  const accepted = new Map(state.acceptedFiles.map(record => [record.file, record]));
+  const root = current.chunks.find(({ file, role }) => file === entry.file && role === "root");
+  const parentId = current.edges.find(({ rel, dst }) => rel === "decomposes" && dst === root?.id)?.src;
+  const parent = parentId === undefined ? undefined : nodes.get(parentId);
+  const parentFile = parent === undefined ? undefined : accepted.get(parent.file);
+  const savedChunks = new Map(source.chunks.map(chunk => [chunk.id, chunk]));
+  const stillObserved = (chunk: Specs.Chunk | undefined): boolean => {
+    if (chunk === undefined) return false;
+    const saved = savedChunks.get(chunk.id);
+    return saved?.file === chunk.file && saved.source.sha256 === chunk.source.sha256;
+  };
+  const owns = (batch: Specs.ChangeBatch, id: Protocol.ChunkId): boolean =>
+    batch.changes.decisions.some(decision => decision.id === id && decision.action !== "keep") ||
+    layerGraphChanges(batch.changes.graph).some(change => change.owner === id) ||
+    batch.validation.stage === "prd" && [...batch.changes.graph.add, ...batch.changes.graph.remove].some(edge => edge.rel === "derives" && edge.src === id);
+
+  // A target may have accepted a new confirmation for the same requirement and parent.
+  const latest = new Map<string, { target: Protocol.ChunkId; confirmation: number; parent: number; valid: boolean }>();
+  for (const fact of bindings) {
+    const { confirmationId, source: upstream, target, parentBatchId } = fact;
+    if (target === undefined) continue;
+    const design = nodes.get(target);
+    const confirmed = confirmations.get(confirmationId);
+    if (design?.file !== entry.file || design.layer !== "fsd" || confirmed?.record.layer !== "prd") return new Set();
+    let prdBatch: Specs.ChangeBatch | undefined;
+    for (let index = confirmed.record.changes.length - 1; index >= 0; index--) {
+      const change = confirmed.record.changes[index]!;
+      const batch = byId.get(change.id)?.batch;
+      if (batch !== undefined && owns(batch, upstream)) {
+        prdBatch = batch;
+        break;
+      }
+    }
+    const parentBatch = parentBatchId === undefined ? undefined : byId.get(parentBatchId);
+    const validParent = parentBatchId === undefined || (parent?.layer === "fsd" && parent.role === "responsibility" &&
+      (freshRetention || stillObserved(parent)) && parentBatch?.batch.validation.stage === "fsd" && owns(parentBatch.batch, parent.id) &&
+      parentFile !== undefined && parentFile.confirmationSources?.some(origin => origin.confirmationId === confirmationId &&
+        origin.source === upstream && origin.target === parent.id) === true && (effective.has(parentBatchId) ||
+        parentFile.batchId === null && parentFile.retainedEpoch === state.epochs.fsd && parentFile.source.selection?.file === parentFile.file));
+    const key = canonicalJson([target, upstream]);
+    const order = { target, confirmation: confirmed.position, parent: parentBatch?.position ?? -1,
+      valid: !confirmed.record.invalidated && prdBatch !== undefined && effective.has(prdBatch.id) && validParent &&
+        (freshRetention || stillObserved(nodes.get(upstream))) };
+    const prior = latest.get(key);
+    if (prior === undefined || order.confirmation > prior.confirmation ||
+        order.confirmation === prior.confirmation && order.parent > prior.parent) latest.set(key, order);
+  }
+  const invalid = new Set([...latest.values()].filter(({ valid }) => !valid).map(({ target }) => target));
+  if (unchangedParents && invalid.size === 0) return null;
+  const targets = unchangedParents
+    ? current.chunks.filter(({ file }) => file === entry.file).map(({ id }) => id)
+    : [...latest.values()].map(({ target }) => target);
+  return new Set(targets.filter(target => !invalid.has(target)));
+}
+
 /** Compare a reopened FSD with its originally accepted coverage. TDD births
  * may have legitimately completed that coverage after the FSD was accepted. */
 async function compareReopenedFsdSource(input: { project: Protocol.ProjectContext; version: Protocol.VersionId;
-  entry: LayerAcceptedFile; source: Specs.Snapshot; current: Specs.Snapshot; batches: readonly Specs.ChangeBatch[] }):
-Protocol.AsyncResult<boolean> {
+  state: LayerWorkingState; entry: LayerAcceptedFile; source: Specs.Snapshot; current: Specs.Snapshot;
+  batches: readonly Specs.ChangeBatch[]; effective: ReadonlySet<string> }): Protocol.AsyncResult<ReadonlySet<Protocol.ChunkId> | null> {
   const { project, version, entry, source, current, batches } = input;
-  if (entry.designFingerprint === layerFileDesignFingerprint(current, entry.file) && containsLayerSource(current, source)) {
-    return success(true);
-  }
+  const matches = (candidate: Specs.Snapshot): boolean =>
+    entry.designFingerprint === layerFileDesignFingerprint(candidate, entry.file);
+  if (matches(current)) return success(fsdAcceptedTargets(input));
   const acceptedCoverage = new Map(source.testCoverage.map(row => [row.test, row]));
   const comparableCoverage = new Map(current.testCoverage.map(row => [row.test, row]));
   const affected = new Set(current.chunks.filter(chunk => chunk.layer === "fsd" && chunk.role === "test" &&
     (chunk.file === entry.file || acceptedCoverage.has(chunk.id)) &&
     !sameCoverageRecord(comparableCoverage.get(chunk.id), acceptedCoverage.get(chunk.id))).map(chunk => chunk.id));
-  if (affected.size === 0) return success(false);
+  if (affected.size === 0) return success(new Set());
 
   const anchor = path.posix.basename(entry.source.path, ".yaml");
   const position = batches.findIndex(batch => batch.id === anchor);
@@ -4443,7 +4554,7 @@ Protocol.AsyncResult<boolean> {
     const batch = batches[index]!;
     const edits = batch.changes.graph.testCoverage.set.filter(row => affected.has(row.test));
     if (batch.changes.graph.testCoverage.removeTests.some(test => affected.has(test)) ||
-        edits.length > 0 && !stageMatchesLayer(batch, "tdd")) return success(false);
+        edits.length > 0 && !stageMatchesLayer(batch, "tdd")) return success(new Set());
     if (edits.length === 0) continue;
     const change = await readSourceChange(project, version, batch.id); if (!change.ok) return change;
     if (change.data.record.base_hash !== batch.baseRevision || change.data.after.afterRevision !== batch.candidateSemanticRevision) {
@@ -4467,16 +4578,16 @@ Protocol.AsyncResult<boolean> {
           !lockedCoverageBirthAllowed({ batch, coverage: next.data, previous: prior,
             graphSchema: current.graphSchema, locked: affected, existing, currentNodes, newNodes }) ||
           ![...newNodes.values()].some(node => node.role === "root" && node.file === change.data.record.target)) {
-        return success(false);
+        return success(new Set());
       }
       if (prior === undefined) comparableCoverage.delete(test);
       else comparableCoverage.set(test, prior);
       if (sameCoverageRecord(prior, acceptedCoverage.get(test))) affected.delete(test);
     }
   }
-  if (affected.size > 0) return success(false);
+  if (affected.size > 0) return success(new Set());
   const compared = { ...current, testCoverage: [...comparableCoverage.values()].sort((left, right) => compareStr(left.test, right.test)) };
-  return success(entry.designFingerprint === layerFileDesignFingerprint(compared, entry.file) && containsLayerSource(compared, source));
+  return success(matches(compared) ? fsdAcceptedTargets({ ...input, current: compared }) : new Set());
 }
 
 function pendingForLayer(state: LayerWorkingState, snapshot: Specs.Snapshot, layer: Protocol.Layer): Protocol.Issue[] {
@@ -4686,6 +4797,16 @@ function retainedLayerBatches(history: readonly Specs.ChangeBatch[], layer: Prot
 
 type LayerGraphChange = { group: typeof sourceGroups[number]; key: string; owner: Protocol.ChunkId };
 
+function sameLayerGraphRow(group: LayerGraphChange["group"], left: unknown, right: unknown): boolean {
+  // Chunk metadata also carries byte and line offsets, which are not graph facts.
+  const node = (value: unknown) => {
+    if (value == null || typeof value !== "object") return value;
+    const { id, file, layer, role, containingChunk } = value as Partial<Specs.NodeFact>;
+    return [id, file, layer, role, containingChunk].map(field => field ?? null);
+  };
+  return group === "chunks" ? canonicalJson(node(left)) === canonicalJson(node(right)) : canonicalJson(left) === canonicalJson(right);
+}
+
 function layerGraphChanges(graph: Specs.GraphDelta): LayerGraphChange[] {
   const changes: LayerGraphChange[] = [];
   const add = (group: LayerGraphChange["group"], key: string, owner: Protocol.ChunkId) => changes.push({ group, key, owner });
@@ -4709,9 +4830,12 @@ function layerGraphChanges(graph: Specs.GraphDelta): LayerGraphChange[] {
 
 async function reconfirmedIndexedBatches(input: { project: Protocol.ProjectContext; version: Protocol.VersionId;
   snapshot: Specs.Snapshot; layer: Protocol.Layer; batches: readonly Specs.ChangeBatch[];
-  invalidated: ReadonlySet<string>; effective: ReadonlySet<string>; sources: ReadonlyMap<Protocol.SpecFile, Specs.Snapshot> }):
+  invalidated: ReadonlySet<string>; effective: ReadonlySet<string>; sources: ReadonlyMap<Protocol.SpecFile, Specs.Snapshot>;
+  fsdTargets: ReadonlyMap<Protocol.SpecFile, ReadonlySet<Protocol.ChunkId> | null> }):
 Protocol.AsyncResult<Set<string>> {
-  const { project, version, snapshot, layer, batches, invalidated, effective, sources } = input;
+  const { project, version, snapshot, layer, batches, invalidated, effective, sources, fsdTargets } = input;
+  const accepts = (file: Protocol.SpecFile, chunk: Protocol.ChunkId): boolean =>
+    layer !== "fsd" ? sources.has(file) : fsdTargets.get(file) === null || fsdTargets.get(file)?.has(chunk) === true;
   const chunks = new Map(snapshot.chunks.map(chunk => [chunk.id, chunk]));
   const body = new Map<Protocol.ChunkId, { batch: Specs.ChangeBatch; decision: Specs.Decision }>();
   const graph = new Map<string, LayerGraphChange & { batch: Specs.ChangeBatch }>();
@@ -4734,7 +4858,7 @@ Protocol.AsyncResult<Set<string>> {
     new Map(source.chunks.filter(chunk => chunk.file === file).map(chunk => [chunk.id, chunk]))]));
   for (const [id, { batch, decision }] of body) {
     const chunk = chunks.get(id);
-    if (!invalidated.has(batch.id) || !stageMatchesLayer(batch, layer) || chunk === undefined || !sources.has(chunk.file) ||
+    if (!invalidated.has(batch.id) || !stageMatchesLayer(batch, layer) || chunk === undefined ||
         (decision.action !== "add" && decision.action !== "modify") ||
         chunk.content !== decision.content || chunk.file !== (decision.placement?.file ??
           (decision.action === "modify" ? decision.before.file : chunk.file))) continue;
@@ -4743,13 +4867,17 @@ Protocol.AsyncResult<Set<string>> {
     const position = document?.chunks.findIndex(range => range.id === id) ?? -1;
     const after = decision.placement?.after;
     const predecessor = typeof after === "string" ? document?.chunks.findIndex(range => range.id === after) ?? -1 : -1;
-    if (captured?.content === chunk.content && position >= 0 && (typeof after !== "string" || predecessor >= 0 && predecessor < position)) {
+    if (position < 0 || typeof after === "string" && (predecessor < 0 || predecessor >= position)) continue;
+    if (accepts(chunk.file, id) && captured?.content === chunk.content && captured.source.sha256 === chunk.source.sha256)
       candidate(batch).body.add(id);
-    }
+    else if (layer === "fsd") return failure("IMPACT_UNRESOLVED", "FSD change still requires a valid accepted design source", {
+      file: chunk.file, chunk: id, field: "confirmationSources",
+    });
   }
   for (const change of graph.values()) {
     const owner = chunks.get(change.owner);
-    if (owner !== undefined && sources.has(owner.file) && invalidated.has(change.batch.id) && stageMatchesLayer(change.batch, layer)) {
+    if (owner !== undefined && (layer === "fsd" || sources.has(owner.file)) &&
+        invalidated.has(change.batch.id) && stageMatchesLayer(change.batch, layer)) {
       candidate(change.batch).graph.push(change);
     }
   }
@@ -4761,36 +4889,60 @@ Protocol.AsyncResult<Set<string>> {
     if (change.data.record.base_hash !== batch.baseRevision || change.data.after.afterRevision !== batch.candidateSemanticRevision) {
       return failure("SOURCE_INVALID", "Layer change differs from its accepted history", { file: change.data.record.target });
     }
-    const hasCurrentBody = [...currentBody].some(id => {
+    const acceptedBody = [...currentBody].filter(id => {
       const current = chunks.get(id);
       const stored = change.data.after.rows.chunks?.[id] as Partial<Specs.Chunk> | null | undefined;
       return current !== undefined && stored?.file === current.file && stored?.source?.sha256 === current.source.sha256;
     });
-    const hasCurrentGraph = currentGraph.some(({ group, key, owner }) => {
+    if (layer === "fsd" && acceptedBody.length !== currentBody.size) {
+      const id = [...currentBody].find(chunk => !acceptedBody.includes(chunk))!;
+      return failure("SOURCE_INVALID", "Saved FSD change does not match the accepted chunk", { file: chunks.get(id)!.file, chunk: id });
+    }
+    let hasCurrentGraph = false;
+    for (const { group, key, owner } of currentGraph) {
       const prior = change.data.before.rows[group] ?? {}, next = change.data.after.rows[group] ?? {};
       const originalKeys = group === "dependencyUses" ? Object.keys(next).filter(row => {
         const [consumer, provider] = JSON.parse(row) as string[];
         return canonicalJson([consumer, provider]) === key;
       }) : [key];
-      const saved = accepted.get(chunks.get(owner)!.file)?.[group];
-      return originalKeys.some(row => Object.hasOwn(next, row) && Object.hasOwn(prior, row) &&
-        canonicalJson(prior[row]) !== canonicalJson(next[row]) &&
-        canonicalJson(next[row]) === canonicalJson(actual[group]?.[row] ?? null) &&
-        canonicalJson(next[row]) === canonicalJson(saved?.[row] ?? null));
-    });
-    if (hasCurrentBody || hasCurrentGraph) restored.add(batch.id);
+      const ownerFile = chunks.get(owner)!.file;
+      const saved = accepted.get(ownerFile)?.[group];
+      for (const row of originalKeys) {
+        const same = layer === "fsd" ? (left: unknown, right: unknown) => sameLayerGraphRow(group, left, right)
+          : (left: unknown, right: unknown) => canonicalJson(left) === canonicalJson(right);
+        if (!Object.hasOwn(next, row) || !Object.hasOwn(prior, row) || same(prior[row], next[row]) ||
+            !same(next[row], actual[group]?.[row] ?? null)) continue;
+        if (accepts(ownerFile, owner) && same(next[row], saved?.[row] ?? null)) {
+          hasCurrentGraph = true;
+        } else if (layer === "fsd") {
+          return failure("IMPACT_UNRESOLVED", "FSD graph change still requires a valid accepted design source", {
+            file: ownerFile, chunk: owner, field: "confirmationSources",
+          });
+        }
+      }
+    }
+    if (acceptedBody.length > 0 || hasCurrentGraph) restored.add(batch.id);
   }
   // Batches are immutable. A later decision must stay effective when a restored
   // batch also contains earlier decisions for the same chunks.
   for (const batch of [...batches].reverse()) {
     if (!restored.has(batch.id)) continue;
-    const obsoleteBody = batch.changes.decisions.some(decision => {
+    const obsoleteBody = batch.changes.decisions.find(decision => {
       if (decision.action === "keep") return false;
       const latest = body.get(decision.id)?.batch.id;
       return latest === batch.id ? decision.action !== "delete" && !chunks.has(decision.id) :
         latest === undefined || !effective.has(latest) && !restored.has(latest);
     });
-    if (obsoleteBody) restored.delete(batch.id);
+    if (obsoleteBody !== undefined) {
+      if (layer === "fsd") {
+        const file = chunks.get(obsoleteBody.id)?.file ??
+          (obsoleteBody.action === "add" ? obsoleteBody.placement.file : obsoleteBody.before.file);
+        return failure("IMPACT_UNRESOLVED", "FSD change still needs a later effective decision", {
+          file, chunk: obsoleteBody.id, field: "confirmationSources",
+        });
+      }
+      restored.delete(batch.id);
+    }
   }
   return success(restored);
 }
@@ -4859,29 +5011,50 @@ async function prepareIndexedVersionProgress(input: IndexedVersionProgressInput,
 }
 
 async function planLayerConfirmationRecord(project: Protocol.ProjectContext, state: LayerWorkingState,
-  layer: Protocol.Layer, snapshot: Specs.MutationSnapshot, committedIds: readonly string[]): Protocol.AsyncResult<LayerConfirmationRecord> {
+  layer: Protocol.Layer, snapshot: Specs.MutationSnapshot, committedIds: readonly string[],
+  restoredFsdBatches: ReadonlySet<string> | null):
+Protocol.AsyncResult<LayerConfirmationRecord> {
   const records = state.confirmations ?? [];
   const previous = [...records].reverse().find(record => record.layer === layer);
   const batches = snapshot.history?.batches ?? [];
   const committed = new Set(committedIds);
+  const boundary = previous?.afterIndex ?? 0;
+  const earlierChanges = new Map<string, Protocol.Sha256>();
+  const activeChanges = new Set<string>();
+  if (restoredFsdBatches !== null && boundary > 0) {
+    for (const record of records) {
+      if (record.layer !== "fsd") continue;
+      for (const change of record.changes) {
+        if (record.invalidated) earlierChanges.set(change.id, change.sha256);
+        else activeChanges.add(change.id);
+      }
+    }
+  }
   const changes: LayerConfirmationRecord["changes"] = [];
   let beforeIndex = previous?.afterIndex;
   let beforeRevision = previous?.afterRevision;
   let afterIndex = previous?.afterIndex;
   let afterRevision = previous?.afterRevision;
-  for (let index = previous?.afterIndex ?? 0; index < batches.length; index++) {
+  for (let index = restoredFsdBatches === null ? boundary : 0; index < batches.length; index++) {
     const batch = batches[index]!;
+    const priorHash = index < boundary ? earlierChanges.get(batch.id) : undefined;
+    if (index < boundary && (activeChanges.has(batch.id) || priorHash === undefined && !restoredFsdBatches?.has(batch.id))) continue;
     if (!committed.has(batch.id) || !stageMatchesLayer(batch, layer) || !ordinaryLayerSourceBatch(batch) || !changesLayerDesign(batch)) continue;
     const source = await readSourceChange(project, state.version, batch.id); if (!source.ok) return source;
     if (source.data.record.base_hash !== batch.baseRevision || source.data.after.afterRevision !== batch.candidateSemanticRevision) {
       return failure("SOURCE_INVALID", "Layer confirmation change differs from its accepted batch", { file: source.data.record.target });
     }
     if (Object.keys(source.data.after.rows).length === 0) continue;
-    beforeIndex ??= index;
-    beforeRevision ??= source.data.before.beforeRevision;
-    afterIndex = index + 1;
-    afterRevision = source.data.after.afterRevision;
-    changes.push({ id: batch.id, sha256: sha256Bytes(source.data.bytes) });
+    if (index >= boundary) {
+      beforeIndex ??= index;
+      beforeRevision ??= source.data.before.beforeRevision;
+      afterIndex = index + 1;
+      afterRevision = source.data.after.afterRevision;
+    }
+    const sha256 = sha256Bytes(source.data.bytes);
+    if (priorHash !== undefined && sha256 !== priorHash)
+      return failure("SOURCE_INVALID", "Carried FSD change differs from its historical confirmation", { file: source.data.record.target });
+    changes.push({ id: batch.id, sha256 });
   }
   const body = { layer, beforeIndex: beforeIndex ?? state.historyLength, afterIndex: afterIndex ?? state.historyLength,
     beforeRevision: beforeRevision ?? state.semanticRevision, afterRevision: afterRevision ?? state.semanticRevision, changes };
@@ -4925,6 +5098,7 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
     const batches = working.data.history?.batches ?? [], committedSet = new Set(lifecycle.committedBatchIds), invalidatedSet = new Set(lifecycle.invalidatedBatchIds);
     let committedIds = [...committedSet], invalidatedIds = [...invalidatedSet];
     let committed: string[] = [], reopened: string[] = [], changes: string[] = [], invalidatedChanges: string[] = [];
+    let restoredFsdBatches: ReadonlySet<string> | null = meta.projection === "indexed/1" && input.layer === "fsd" ? new Set() : null;
     const confirmingLayer = input.commit === "pending" && input.nextPhase === phaseForLayer(input.layer, true);
     const updatingLayerState = confirmingLayer || input.commit === "reopen";
     let layerCapture: LayerWorkingCapture | null = null;
@@ -4988,39 +5162,47 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
           const pending = pendingForLayer(state, working.data.semantic, input.layer);
           if (pending.length > 0) return failure("IMPACT_UNRESOLVED", "Layer confirmation has unresolved impacts", { issues: pending });
           const candidateBatches = new Set(eligibleIds);
+          if (input.layer === "fsd") for (const id of committedSet) candidateBatches.add(id);
+          let hasReopenedBatches = false;
           for (const batch of batches) {
-            if (stageMatchesLayer(batch, input.layer) && invalidatedSet.has(batch.id)) candidateBatches.add(batch.id);
+            if (stageMatchesLayer(batch, input.layer) && invalidatedSet.has(batch.id)) {
+              candidateBatches.add(batch.id);
+              hasReopenedBatches = true;
+            }
           }
-          const hasReopenedBatches = candidateBatches.size > eligibleIds.size;
           const sources = new Map<Protocol.SpecFile, Specs.Snapshot>();
-          const candidates = retainedLayerFiles(state, working.data.semantic, input.layer, candidateBatches, true);
+          const fsdTargets = new Map<Protocol.SpecFile, ReadonlySet<Protocol.ChunkId> | null>();
+          const verifyFsdReopen = input.layer === "fsd" && hasReopenedBatches;
+          const effective = new Set([...committedSet, ...eligibleIds].filter(id => !invalidatedSet.has(id)));
+          const candidates = retainedLayerFiles(state, working.data.semantic, input.layer, candidateBatches, true, verifyFsdReopen);
           for (const entry of candidates) {
             const carried = entry.batchId === null && entry.retainedEpoch !== state.epochs[input.layer];
             const reconfirmed = entry.batchId !== null && invalidatedSet.has(entry.batchId);
-            const verifyFsdReopen = input.layer === "fsd" && (carried || reconfirmed);
             if (!verifyFsdReopen && entry.designFingerprint !== layerFileDesignFingerprint(working.data.semantic, entry.file)) continue;
-            if (entry.source.selection !== undefined || carried || hasReopenedBatches && entry.batchId !== null) {
+            if (verifyFsdReopen || entry.source.selection !== undefined || carried || hasReopenedBatches && entry.batchId !== null) {
               const source = await readLayerSource({ project: project.data, version: version.data, source: entry.source }, before.data);
               if (!source.ok) return source;
               if (layerFileDesignFingerprint(source.data, entry.file) !== entry.designFingerprint)
                 return failure("SOURCE_INVALID", "Retained source differs from its accepted file design", { file: entry.file });
               if (verifyFsdReopen) {
                 const compared = await compareReopenedFsdSource({ project: project.data, version: version.data,
-                  entry, source: source.data, current: working.data.semantic, batches });
+                  state, entry, source: source.data, current: working.data.semantic, batches, effective });
                 if (!compared.ok) return compared;
-                if (!compared.data) continue;
+                if (compared.data?.size === 0) continue;
+                fsdTargets.set(entry.file, compared.data);
               } else if ((carried && entry.source.selection !== undefined || reconfirmed) &&
                   !containsLayerSource(working.data.semantic, source.data)) continue;
               sources.set(entry.file, source.data);
             }
             retainedFiles.push(entry);
           }
-          if (sources.size > 0 && hasReopenedBatches) {
+          if (hasReopenedBatches && (sources.size > 0 || input.layer === "fsd")) {
             const restored = await reconfirmedIndexedBatches({ project: project.data, version: version.data,
               snapshot: working.data.semantic, layer: input.layer, batches, invalidated: invalidatedSet,
-              effective: new Set([...committedSet, ...eligibleIds]), sources });
+              effective, sources, fsdTargets });
             if (!restored.ok) return restored;
             reconfirmedBatches = restored.data;
+            if (input.layer === "fsd") restoredFsdBatches = restored.data;
           } else reconfirmedBatches = new Set();
         }
         eligible = batches.filter(batch => eligibleIds.has(batch.id) || reconfirmedBatches.has(batch.id) && invalidatedSet.has(batch.id));
@@ -5060,7 +5242,7 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
           semanticRevision: tail?.candidateSemanticRevision ?? state.semanticRevision };
       }
       if (confirmingLayer) {
-        const confirmation = await planLayerConfirmationRecord(project.data, state, input.layer, working.data, committedIds);
+        const confirmation = await planLayerConfirmationRecord(project.data, state, input.layer, working.data, committedIds, restoredFsdBatches);
         if (!confirmation.ok) return confirmation;
         next = { ...next, confirmations: [...(state.confirmations ?? []), confirmation.data] };
       } else {

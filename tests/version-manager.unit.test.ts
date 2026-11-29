@@ -68,6 +68,7 @@ import {
   readLayerSource,
   listLayerSourcePaths,
   prepareVersionProgress,
+  effectiveVersionBatches,
   versionMetadataLayout,
 } from "../src/versioning/version-manager.js";
 import { versionMerge, mergeVersion } from "../src/versioning/merge-engine.js";
@@ -1630,14 +1631,13 @@ function e4SiblingFsdScope(boundary: E4SiblingBoundary): Parameters<typeof revie
     : { kind: "decompose", file: boundary.file, parent: boundary.parent, childRoot: boundary.root };
 }
 
-async function e4SiblingConfirmFsd(fixture: E4Fixture, version: string): Promise<void> {
+async function e4FsdReview(fixture: E4Fixture, version: string): Promise<InterfaceReviewSubmission> {
   const snapshot = e4Data(await readMutationSnapshot({ project: fixture.project,
     version: { kind: "version", id: version } }), "single-root actual FSD review source");
   const reviews = e4Data(await readInterfaceReviewRecords({ project: fixture.project, version }), "single-root actual D19 records");
   const context = e4Data(buildInterfaceReviewContext({ snapshot: snapshot.semantic, existing: reviews.records }),
     "single-root actual D19 context");
-  expect(e4Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: e3ReviewSubmission(context) }),
-    "single-root actual FSD confirmation").phase).toBe("fsd-confirm");
+  return e3ReviewSubmission(context);
 }
 
 function encodeHistoricalInlineLifecycle(state: LayerLifecycleState): Buffer {
@@ -2511,6 +2511,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           afterRevision: batches.at(-1)!.candidateSemanticRevision, changedChunks: expect.arrayContaining([chunk]) });
         expect(records[0]!.beforeRevision).not.toBe(records[0]!.afterRevision);
       }
+      const initialFsd = initial.history!.batches.find(({ validation }) => validation.stage === "fsd")!;
       const initialTdd = (await confirmations("tdd"))[0]!;
       const firstDelivery = await e4Prepare(project);
       e4Data(await reopenLayer({ project, layer: "tdd" }), "reopen the TDD without a new source");
@@ -2546,7 +2547,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       expectSameDigest(retainedChanges, treeDigest(changeDirectory));
       expect((await e4Prepare(project)).token).not.toBe(firstDelivery.token);
 
-      const confirmNewFsdSource = async (note: string) => {
+      const fsdScope = { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT } as const;
+      const confirmNewPrdSource = async (note: string) => {
         const oldDesign = await snapshot();
         expect(e4Data(await reopenLayer({ project, layer: "prd" }), "reopen the original requirement").phase).toBe("prd-creating");
         const document = oldDesign.semantic.documents.find(({ file }) => file === e3PRD_FILE)!;
@@ -2556,8 +2558,12 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           content: readOwner(oldDesign, e3PRD_REQ).content + "\n" + note + "\n",
         }] });
         e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the new requirement source");
-        const fsd = e4Data(await reviewLayer({ project, layer: "fsd", request: e3REQUEST,
-          scope: { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT } }), "read the affected FSD responsibility");
+        return oldDesign;
+      };
+      const confirmNewFsdSource = async (note: string) => {
+        const oldDesign = await confirmNewPrdSource(note);
+        const fsd = e4Data(await reviewLayer({ project, layer: "fsd", request: e3REQUEST, scope: fsdScope }),
+          "read the affected FSD responsibility");
         expect(fsd.input.targetStates).toEqual(expect.arrayContaining([expect.objectContaining({ id: e3FSD_RESP, state: "ready",
           sources: expect.arrayContaining([expect.objectContaining({ source_id: e3PRD_REQ })]) })]));
         const upstream = await modify("fsd", e3FSD_FILE, e3PRD_ROOT, e3FSD_RESP, note);
@@ -2571,14 +2577,15 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           code: "TDD_NOT_CONFIRMED", severity: "block", message: expect.stringContaining("fsd-creating"),
         })] });
         expectManagedUnchanged(fixture.root, unconfirmedFiles);
-        await e4SiblingConfirmFsd(fixture, e3VERSION);
+        expect(e4Data(await confirmLayer({ project, layer: "fsd", review: await e4FsdReview(fixture, e3VERSION) }),
+          "single-root actual FSD confirmation").phase).toBe("fsd-confirm");
         const [confirmed] = await confirmations("fsd");
         expect(confirmed).toMatchObject({ layer: "fsd", batchIds: [upstream.id],
           afterRevision: upstream.candidateSemanticRevision, changedChunks: [e3FSD_RESP] });
         const discussion = e4Data(await reviewLayer({ project, layer: "tdd", request: e3REQUEST, scope: implScope }),
           "read the newly confirmed FSD source for the implementation");
         expect(discussion.input.upstreamChanges.filter(({ source }) => source === e3FSD_RESP)).toEqual([
-          expect.objectContaining({ confirmationId: confirmed!.id, batchIds: [upstream.id],
+          expect.objectContaining({ confirmationId: confirmed!.id, batchId: upstream.id, batchIds: [upstream.id],
             beforeRevision: confirmed!.beforeRevision, afterRevision: confirmed!.afterRevision,
             before: expect.objectContaining({ content: readOwner(oldDesign, e3FSD_RESP).content }),
             after: expect.objectContaining({ content: expect.stringContaining(note) }) }),
@@ -2701,6 +2708,56 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       expect((await e4Prepare(project)).record.target).toBe(e4IMPL_ARTIFACT);
       expect((await e4Prepare(project, e3TEST_FILE)).record.target).toBe(e4TEST_ARTIFACT);
       expectSameDigest(beforeEmptyFiles, treeDigest(versionDirectory));
+
+      const fsdChanges = current.history!.batches.filter(({ validation, changes }) => validation.stage === "fsd" &&
+        changes.decisions.some(({ id, action }) => id === e3FSD_RESP && action === "modify"));
+      expect(fsdChanges).toHaveLength(implementationDetails.length + 1);
+      const latestFsd = fsdChanges.at(-1)!;
+      await confirmNewPrdSource("Reassess the retained FSD body against this newly confirmed requirement.");
+      const unacceptedFsd = await snapshot();
+      expect(readOwner(unacceptedFsd, e3FSD_RESP).content).toBe(readOwner(current, e3FSD_RESP).content);
+      expect(e2ReadMeta(project).lifecycle?.invalidatedBatchIds).toContain(latestFsd.id);
+      // Open FSD through the normal version transition while leaving its sole pending source untouched.
+      const head = e4Data(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }), "indexed FSD progress source");
+      const opened = e4Data(await prepareVersionProgress({ project, version: version.id, before: head, working: head, layer: "fsd",
+        expectedPhase: "prd-confirm", nextPhase: "fsd-creating", commit: "none" }), "open FSD without accepting its pending source");
+      e4Data(await commitWriteSet({ writeSet: opened.writes }), "save the FSD phase transition");
+      const beforeFsdRejection = managedSnapshot(fixture.root);
+      const confirmFsd = async () => confirmLayer({ project, layer: "fsd", review: await e4FsdReview(fixture, e3VERSION) });
+      const refusedFsd = e4Failure(await confirmFsd());
+      expect(["SPEC_INVALID", "IMPACT_UNRESOLVED"]).toContain(refusedFsd.code);
+      expect(refusedFsd.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+        expect.objectContaining({ file: e3FSD_FILE, chunk: e3FSD_RESP, severity: "block" }),
+      ]) });
+      expectManagedUnchanged(fixture.root, beforeFsdRejection);
+      expect(await confirmations("fsd")).toEqual([]);
+
+      const discussion = e4Data(await reviewLayer({ project, layer: "fsd", request: e3REQUEST, scope: fsdScope }),
+        "discuss the current source of the retained responsibility");
+      const currentPrd = (await confirmations("prd")).at(-1)!;
+      expect(discussion.input.targetStates).toEqual(expect.arrayContaining([expect.objectContaining({ id: e3FSD_RESP,
+        sources: expect.arrayContaining([expect.objectContaining({ source_id: e3PRD_REQ, confirmation_id: currentPrd.id })]),
+      })]));
+      e4Data(await applyLayerDecision({ project, layer: "fsd", request: e3REQUEST, contextToken: discussion.contextToken,
+        changes: { decisions: [], graph: e3EmptyGraph() } }), "accept the new source without rewriting the retained FSD body");
+      const settledFsd = await snapshot();
+      expect(settledFsd.semantic).toEqual(unacceptedFsd.semantic);
+      expect(settledFsd.history).toEqual(unacceptedFsd.history);
+      const reconfirmedFsd = e4Data(await confirmFsd(), "reconfirm the retained FSD after accepting its current source");
+      const effectiveFsdIds = [initialFsd.id, latestFsd.id];
+      expect(reconfirmedFsd).toMatchObject({ phase: "fsd-confirm", confirmedBatchIds: effectiveFsdIds });
+
+      const incremental = (await confirmations("fsd")).at(-1)!;
+      expect(incremental).toMatchObject({ layer: "fsd", batchIds: [], changedChunks: [] });
+      expect(incremental.beforeRevision).toBe(incremental.afterRevision);
+      const persisted = e4Data(await readLayerWorkingState({ project, version: version.id }), "saved evidence for the FSD reconfirmation");
+      const activeConfirmation = persisted?.state.confirmations?.filter(({ layer, invalidated }) => layer === "fsd" && !invalidated).at(-1);
+      expect(activeConfirmation?.id).toBe(incremental.id);
+      expect(activeConfirmation?.changes.map(({ id }) => id)).toEqual(effectiveFsdIds);
+
+      const mergeBatches = e4Data(effectiveVersionBatches({ meta: e2ReadMeta(project), history: settledFsd.history }),
+        "select the effective history consumed by merge");
+      expect(mergeBatches.filter(({ validation }) => validation.stage === "fsd")).toEqual([initialFsd, latestFsd]);
     });
   });
 
