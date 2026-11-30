@@ -19,6 +19,8 @@ export interface GitRemote {
 export interface GitOptions {
   env?: NodeJS.ProcessEnv;
   input?: string;
+  /** Absolute path to a caller-created temporary Git index for this invocation. */
+  indexFile?: string;
   sensitive?: boolean;
   config?: string[];
   timeoutMs?: number;

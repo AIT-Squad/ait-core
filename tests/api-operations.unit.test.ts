@@ -108,6 +108,85 @@ async function rejectGeneration(root: string, code: string, operation: "delivery
   expect(bytes(root)).toEqual(before);
 }
 
+type AcceptanceProbeEvent = { kind: "worker-started" } | { kind: "spec-read"; file: string } | { kind: "test-started" };
+
+function publicAcceptanceProbe(root: string, testFiles: readonly string[]) {
+  const diagnostics = directory();
+  const preload = path.join(diagnostics, "acceptance-probe.cjs");
+  const trace = path.join(diagnostics, "acceptance-trace.jsonl");
+  // The public API executes in a fresh worker, so the observations belong to that call.
+  fs.writeFileSync(preload, String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const children = require("node:child_process");
+const { spawn } = children;
+const { syncBuiltinESMExports } = require("node:module");
+const { fileURLToPath } = require("node:url");
+const { workerData } = require("node:worker_threads");
+const docs = path.join(workerData.cwd, "project-docs");
+const trace = ${JSON.stringify(trace)};
+const targets = ${JSON.stringify(testFiles)};
+const record = event => fs.appendFileSync(trace, JSON.stringify(event) + "\n");
+const recordRead = file => {
+  if (file instanceof URL) file = fileURLToPath(file);
+  if (Buffer.isBuffer(file)) file = file.toString();
+  if (typeof file !== "string") return;
+  const relative = path.relative(docs, file).split(path.sep).join("/");
+  if (!relative.startsWith("../") && !path.isAbsolute(relative) &&
+      /^(?:(?:docs|versions\/[^/]+)\/(?:prd|fsd|tdd)|\.meta\/spec-lifecycle\/[^/]+\/documents)\/.+\.md$/i.test(relative)) {
+    record({ kind: "spec-read", file: relative });
+  }
+};
+const observeRead = (owner, method, reads = () => true) => {
+  const original = owner[method];
+  owner[method] = function (file, ...args) {
+    if (reads(args[0])) recordRead(file);
+    return original.call(this, file, ...args);
+  };
+};
+const reads = flags => typeof flags === "number" ? (flags & fs.constants.O_WRONLY) === 0 :
+  flags === undefined || /^[r]|\+/.test(flags);
+observeRead(fs, "readFileSync");
+observeRead(fs, "readFile");
+observeRead(fs.promises, "readFile");
+observeRead(fs, "openSync", reads);
+observeRead(fs.promises, "open", reads);
+children.spawn = function (command, args, ...options) {
+  const child = spawn.call(this, command, args, ...options);
+  const testCommand = Array.isArray(args) && args.some(arg => arg === "--test" || arg.includes(" --test "));
+  if (testCommand && args.some(arg => targets.some(target => arg.includes(target)))) {
+    child.once("spawn", () => record({ kind: "test-started" }));
+  }
+  return child;
+};
+syncBuiltinESMExports();
+record({ kind: "worker-started" });
+`);
+  const threads = createRequire(import.meta.url)("node:worker_threads") as { Worker: typeof import("node:worker_threads").Worker };
+  return async <Result>(operation: "acceptance.set" | "version.confirm", call: () => Promise<Result>) => {
+    const Worker = threads.Worker;
+    fs.writeFileSync(trace, "");
+    threads.Worker = class extends Worker {
+      constructor(filename: string | URL, options?: import("node:worker_threads").WorkerOptions) {
+        const data = options?.workerData;
+        const selected = data?.operation === operation && typeof data.cwd === "string" && path.relative(root, data.cwd) === "";
+        super(filename, selected ? { ...options, execArgv: [...(options?.execArgv ?? []), "--require", preload] } : options);
+      }
+    };
+    syncBuiltinESMExports();
+    try {
+      const result = await call();
+      const events = fs.readFileSync(trace, "utf8").trim().split("\n").filter(Boolean)
+        .map((line) => JSON.parse(line) as AcceptanceProbeEvent);
+      expect(events.filter(({ kind }) => kind === "worker-started")).toHaveLength(1);
+      return { result, events };
+    } finally {
+      threads.Worker = Worker;
+      syncBuiltinESMExports();
+    }
+  };
+}
+
 const emptyGraph = (): T.GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
   tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
 function seedHistoricalGraph(root: string): void {
@@ -226,6 +305,7 @@ async function withDispatchRepositories(
     client: T.CoreApi;
     git: (directory: string, args: string[]) => string;
   }) => Promise<void>,
+  format: "historical" | "direct" = "historical",
 ): Promise<void> {
   const { spawnSync } = await import("node:child_process");
   const fixture = repositoryFixture(), project = {
@@ -252,8 +332,10 @@ async function withDispatchRepositories(
     git(fixture.root, ["init", "-b", "main"]); git(fixture.root, ["config", "user.name", "dispatch_scope"]);
     git(fixture.root, ["config", "user.email", "scope@example.invalid"]); git(fixture.root, ["commit", "--allow-empty", "-m", "scope fixture baseline"]);
     publicData(await client.project.init({ name: "dispatch_scope" }), "initialize isolated dispatch project");
-    seedHistoricalGraph(fixture.root);
-    expect(publicData(await client.version.create({ version }), "open isolated dispatch version").graph_schema).toBe("ait-specgraph/1");
+    if (format === "historical") {
+      seedHistoricalGraph(fixture.root);
+      expect(publicData(await client.version.create({ version }), "open isolated dispatch version").graph_schema).toBe("ait-specgraph/1");
+    }
     for (const repository of [fixture.root, path.dirname(project.docsRoot)]) {
       expect(path.resolve(git(repository, ["rev-parse", "--show-toplevel"]))).toBe(path.resolve(repository));
       expect(path.resolve(git(repository, ["rev-parse", "--absolute-git-dir"]))).toBe(path.join(repository, ".git"));
@@ -785,8 +867,7 @@ describe("unit_api_operations", () => {
     await expect(executeOperation(root, "version.create", { version: "v2.0", migration: { protocol: "spec-migration/1", baselineFingerprint: "0".repeat(64) } })).rejects.toMatchObject({ code: "ACTIVE_VERSION_EXISTS" });
     expect(bytes(root)).toEqual(before);
   }, 120_000);
-  it("gates public generation and dispatches each direct artifact owner from its approved source", async () => {
-    const root = await initialized(), client = publicClient(root);
+  it("gates public generation and dispatches each direct artifact owner from its approved source", () => withDispatchRepositories(async ({ fixture: { root }, client }) => {
     const fsd = "[FSD]-consumer", responsibility = fsd + ":value", moduleTest = fsd + ":TEST";
     const tdd = "[TDD]-consumer_value", unitTest = tdd + ":TEST";
     const fsdFile = "fsd/" + fsd + ".md", tddFile = "tdd/" + tdd + ".md";
@@ -861,10 +942,22 @@ describe("unit_api_operations", () => {
     await rejectPrepare("SPEC_INVALID", { version, ownerChunkId: responsibility });
     await rejectPrepare("MISSING_ENDPOINT", { version, ownerChunkId: tdd + ":absent" });
 
+    const eventsFile = path.join(directory(), "test-executions.log");
+    const recordedRuns = () => fs.existsSync(eventsFile) ? fs.readFileSync(eventsFile, "utf8").trim().split("\n") : [];
+    const testArtifact = (run: string) => [
+      'import assert from "node:assert/strict";',
+      'import fs from "node:fs";',
+      'import test from "node:test";',
+      `test(${JSON.stringify(run)}, () => {`,
+      `  assert.deepEqual(fs.readFileSync(${JSON.stringify(valueTarget)}), Buffer.from(${JSON.stringify(value)}));`,
+      `  fs.appendFileSync(${JSON.stringify(eventsFile)}, ${JSON.stringify(run + "\n")});`,
+      '});',
+      '',
+    ].join("\n");
     const owners = [
       { id: tdd, file: tddFile, kind: "tdd-root", target: valueTarget, content: value },
-      { id: unitTest, file: tddFile, kind: "tdd-test", target: unitTarget, content: "// Independent file TEST\n" },
-      { id: moduleTest, file: fsdFile, kind: "fsd-test", target: moduleTarget, content: "// Independent module TEST\n" },
+      { id: unitTest, file: tddFile, kind: "tdd-test", target: unitTarget, content: testArtifact("direct_unit") },
+      { id: moduleTest, file: fsdFile, kind: "fsd-test", target: moduleTarget, content: testArtifact("direct_module") },
     ] as const;
     const physicalSpec = (file: string) => "project-docs/versions/" + version + "/" + file;
     const allowedSpecs = new Set([file, fsdFile, tddFile].map(physicalSpec));
@@ -934,7 +1027,117 @@ describe("unit_api_operations", () => {
       expect(status.items).toContainEqual(selected.items[0]);
     }
     expect(bytes(root)).toEqual(beforeStatus);
-  }, 300_000);
+
+    const probe = publicAcceptanceProbe(root, [unitTarget, moduleTarget]);
+    const unitRun = "direct_unit", moduleRun = "direct_module";
+    const commandFor = (target: string) => `"${process.execPath}" --test "${target}"`;
+    const command = commandFor(unitTarget);
+    const runs = [
+      { id: unitRun, testChunkId: unitTest },
+      { id: moduleRun, testChunkId: moduleTest, command: commandFor(moduleTarget), timeoutMs: 20_000 },
+    ];
+    const planFor = (selectedVersion: string, moduleTimeoutMs = 20_000): T.AcceptancePlan => ({
+      protocol: "spec-evolution/1", version: selectedVersion,
+      runs: [runs[0]!, { ...runs[1]!, timeoutMs: moduleTimeoutMs }],
+    });
+    const assertScope = (scope: T.AcceptanceStatus) => {
+      expect([...scope.required_targets].sort()).toEqual([moduleTest, unitTest].sort());
+      expect([...scope.required_runs].sort((left, right) => left.id.localeCompare(right.id))).toEqual([
+        { id: moduleRun, test_chunk: moduleTest, scenario_chunk: null },
+        { id: unitRun, test_chunk: unitTest, scenario_chunk: null },
+      ]);
+    };
+    const register = async (selectedVersion: string, moduleTimeoutMs = 20_000): Promise<T.AcceptanceStatus> => {
+      const executions = recordedRuns();
+      const observed = await probe("acceptance.set", () => client.acceptance.set({ command, plan: planFor(selectedVersion, moduleTimeoutMs) }));
+      expect(observed.events).toEqual([{ kind: "worker-started" }]);
+      const immediate = publicData(observed.result, "register acceptance plan for " + selectedVersion);
+      expect(immediate).toEqual(publicData(await client.acceptance.show(), "read the saved plan and current evidence"));
+      expect(immediate.command).toBe(command);
+      const layered = immediate.layered!;
+      assertScope(layered);
+      expect(layered.plan_fingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(layered.plan).toEqual({ protocol: "spec-evolution/1", version: selectedVersion, runs: [
+        { id: unitRun, testChunkId: unitTest, command, after: [], timeoutMs: 600_000 },
+        { id: moduleRun, testChunkId: moduleTest, command: commandFor(moduleTarget), after: [unitRun], timeoutMs: moduleTimeoutMs },
+      ] });
+      expect(recordedRuns()).toEqual(executions);
+      return layered;
+    };
+    const policy = publicData(await client.governance.getPolicy(), "read the current receipt policy");
+    const confirm = async (selectedVersion: string, configured: T.AcceptanceStatus) => {
+      const executions = recordedRuns();
+      const observed = await probe("version.confirm", () => client.version.confirm({ version: selectedVersion }));
+      const confirmed = publicData(observed.result, "confirm real TEST executions for " + selectedVersion);
+      const firstStart = observed.events.findIndex(({ kind }) => kind === "test-started");
+      expect(firstStart).toBeGreaterThan(0);
+      expect(observed.events.slice(0, firstStart)).toEqual([{ kind: "worker-started" }]);
+      expect(observed.events.filter(({ kind }) => kind === "test-started")).toHaveLength(runs.length);
+      expect(recordedRuns()).toEqual([...executions, unitRun, moduleRun]);
+      expect(confirmed).toMatchObject({ version: selectedVersion, passed: true, planned_operations: owners.length,
+        generation_receipts: { enforcement: policy.generation_receipts.enforcement, passed: true, findings: [] },
+        acceptance: { ran: true, passed: true, exitCode: 0,
+          layered: { complete: true, uncovered_runs: [], uncovered_targets: [], plan: configured.plan, plan_fingerprint: configured.plan_fingerprint } },
+      });
+      const layered = confirmed.acceptance.layered!;
+      assertScope(layered);
+      expect(layered.evidence.map(({ run_id, test_chunk }) => ({ run_id, test_chunk }))).toEqual(
+        runs.map(({ id, testChunkId }) => ({ run_id: id, test_chunk: testChunkId })),
+      );
+      for (const evidence of layered.evidence) {
+        expect(evidence).toMatchObject({ status: "passed", exit_code: 0, signal: null, reason: null, log_ref: null,
+          evidence_id: expect.any(String), source_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+          started_at: expect.any(String), finished_at: expect.any(String),
+        });
+      }
+      const inspected = publicData(await client.version.inspect({ version: selectedVersion }), "read the saved final confirmation");
+      expect(inspected.confirmation).toMatchObject({ state: "valid", planned_operations: confirmed.planned_operations,
+        plan_fingerprint: confirmed.plan_fingerprint });
+      expect(inspected.acceptance?.evidence).toEqual(layered.evidence);
+      return layered;
+    };
+
+    const beforeRegistration = bytes(root);
+    expect(await client.version.confirm({ version })).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED", details: { effect: "none" } });
+    expect(await client.acceptance.set({ command })).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED", details: { effect: "none" } });
+    const wrongOwner = { ...runs[0]!, testChunkId: moduleTest };
+    expect(await client.acceptance.set({ command, plan: { ...planFor(version), runs: [wrongOwner, runs[1]!] } }))
+      .toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_INVALID", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(beforeRegistration);
+    expect(recordedRuns()).toEqual([]);
+    const initialPlan = await register(version);
+    expect(initialPlan).toMatchObject({ complete: false, evidence: [], uncovered_runs: expect.arrayContaining([unitRun, moduleRun]) });
+    const initial = await confirm(version, initialPlan);
+    expect(publicData(await client.version.merge({ version }), "merge the direct TEST baseline")).toMatchObject({ tag_created: true });
+
+    const next = "v1.1";
+    expect(publicData(await client.version.create({ version: next }), "open the next direct TEST version"))
+      .toMatchObject({ based_on: version, graph_schema: "ait-specgraph/2" });
+    const nextPrd = publicDiscussion(publicData(await client.prd.create({ id: prd,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request },
+    }), "discuss the inherited PRD"));
+    publicWritten(publicData(await client.prd.create({ id: prd, contextToken: nextPrd.context_token,
+      evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions: [], graph: emptyGraph() },
+    }), "accept the inherited PRD"));
+    publicData(await client.prd.confirm(), "confirm the inherited PRD");
+    await write("fsd", fsd, prd, fsdFile, emptyGraph(), []);
+    publicData(await client.fsd.confirm(), "confirm the inherited module design");
+    await write("tdd", tdd, responsibility, tddFile, emptyGraph(), []);
+    publicData(await client.tdd.confirm(), "confirm the inherited file design");
+    const nextPlan = await register(next);
+    expect(nextPlan.complete).toBe(false);
+    const current = await confirm(next, nextPlan);
+    const previousIds = new Set(initial.evidence.map(({ evidence_id }) => evidence_id));
+    expect(current.evidence.every(({ evidence_id }) => !previousIds.has(evidence_id))).toBe(true);
+    const saved = await register(next);
+    expect(saved.complete).toBe(true);
+    expect(saved.evidence).toEqual(current.evidence);
+    const changed = await register(next, 30_000);
+    expect(changed.plan_fingerprint).not.toBe(saved.plan_fingerprint);
+    expect(changed).toMatchObject({ complete: false, uncovered_runs: expect.arrayContaining([moduleRun]) });
+    const priorModule = current.evidence.find(({ run_id }) => run_id === moduleRun)!;
+    expect(changed.evidence.find(({ evidence_id }) => evidence_id === priorModule.evidence_id)).toMatchObject({ status: "stale" });
+  }, "direct"), 600_000);
 
   it("completes the real public design generation acceptance confirmation and merge flow", async () => {
     await verifyRealNormalLifecycle();

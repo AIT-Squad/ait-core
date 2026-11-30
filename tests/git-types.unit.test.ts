@@ -8,6 +8,7 @@ import type {
   GitCredentialHandler,
   GitCredentialRequest,
   GitCredentialResponse,
+  GitOptions,
   Purpose,
 } from "../src/git/types.js";
 
@@ -55,10 +56,19 @@ describe("unit_git_types", () => {
       };
       // @ts-expect-error Git purpose is local, read, or write
       const invalidPurpose: Purpose = "clone";
+      const optionsWithoutIndex: GitOptions = {};
+      const optionsWithIndex: GitOptions = { indexFile: "/tmp/ait-docs/index" };
+      const invalidIndex: GitOptions = {
+        // @ts-expect-error indexFile must be a string path
+        indexFile: 123,
+      };
       void invalidStorage;
       void invalidPassword;
       void invalidOperation;
       void invalidPurpose;
+      void optionsWithoutIndex;
+      void optionsWithIndex;
+      void invalidIndex;
     }
   });
 });

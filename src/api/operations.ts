@@ -18,6 +18,7 @@ import * as Reads from "./read-models.js";
 import * as Lifecycle from "../versioning/version-manager.js";
 import * as Layers from "../new-model/model-manager.js";
 import * as Acceptance from "../evidence/acceptance.js";
+import { configureAcceptanceWithObservation } from "../evidence/acceptance-planning.js";
 import * as Generation from "../orchestration/generation-receipts.js";
 import { readSpecSnapshot, readMutationSnapshot, readSpecRoutingFact } from "../specgraph/snapshot.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
@@ -1563,6 +1564,13 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     return { ...written, layer, id, chunks: applied.changed,
       edges: after.edges.filter((edge) => edge.src === id || edge.dst === id) } satisfies Public.EvolutionWrittenResult;
   }
+  if (operation === "acceptance.set") {
+    const active = await Lifecycle.readVersionHeader({ project });
+    if (!active.ok && active.code === "NO_ACTIVE_VERSION") {
+      return rejected("NO_ACTIVE_VERSION", "There is no active version");
+    }
+    return publicAcceptanceOperation(project, take(active).version, operation, parsed, execution);
+  }
   const active = await activeState(project, false);
   return runControlledDomainOperation(project, active, operation, parsed, execution);
 }
@@ -1719,12 +1727,14 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     execution.effectsPossible = true;
     const result = take(await Lifecycle.confirmVersion({ project, version: value.version, accepted: true, includeObservation: true }));
     const { artifactCount, snapshot: current, acceptance: view, generationEnforcement } = result.observed;
+    const acceptanceSource = current.graphSchema === "ait-specgraph/2"
+      ? { graphSchema: current.graphSchema } as const : current;
     const generation: Public.GenerationVerification = {
       enforcement: generationEnforcement, passed: true, findings: [],
     };
     return { version: result.version, passed: result.confirmed, plan_fingerprint: result.fingerprint,
       planned_operations: artifactCount, conflict_policy: "strict",
-      acceptance: publicAcceptanceOutcome(result.acceptance, view, current),
+      acceptance: publicAcceptanceOutcome(result.acceptance, view, acceptanceSource),
       generation_receipts: generation, warnings: result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding),
       code_result: result.binding.hostCommit };
   }
@@ -2049,10 +2059,10 @@ async function verifyPublicGeneration(project: Protocol.ProjectContext, version:
 }
 
 function publicAcceptanceOutcome(outcome: Acceptance.Outcome, view: Acceptance.AcceptanceView,
-  snapshot: Specs.Snapshot): Public.AcceptanceResult {
+  source: Specs.Snapshot | { graphSchema: "ait-specgraph/2" }): Public.AcceptanceResult {
   return { ran: outcome.ran, passed: outcome.passed, exitCode: outcome.exitCode,
     layered: Reads.projectAcceptanceStatus({ ...view, evidence: outcome.evidence,
-      check: { ...view.check, passed: outcome.passed, issues: outcome.issues } }, snapshot) };
+      check: { ...view.check, passed: outcome.passed, issues: outcome.issues } }, source) };
 }
 
 async function publicAcceptanceOperation(project: Protocol.ProjectContext, version: string, operation: string,
@@ -2069,12 +2079,19 @@ async function publicAcceptanceOperation(project: Protocol.ProjectContext, versi
         after: run.after ?? [], timeoutMs: run.timeoutMs ?? 600000 })),
     };
     execution.effectsPossible = true;
-    const result = take(await Acceptance.configureAcceptance({ project, command: value.command,
-      ...(publicPlan === null ? {} : { publicPlan }) }));
-    const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
+    const { configuration, observation, savedView } = take(await configureAcceptanceWithObservation({
+      project, command: value.command, ...(publicPlan === null ? {} : { publicPlan }),
+    }));
+    if ("view" in observation) {
+      const { graphSchema } = observation.view.graph;
+      if (graphSchema !== "ait-specgraph/2" || savedView === undefined) {
+        return rejected("SOURCE_INVALID", "The registered acceptance configuration is missing its direct TEST observation");
+      }
+      return { command: configuration.command, layered: Reads.projectAcceptanceStatus(savedView, { graphSchema }) };
+    }
     const saved = take(await Acceptance.readAcceptanceView({ project, version }));
-    const view: Acceptance.AcceptanceView = { ...saved, command: result.command, plan: result.plan, scope: result.scope };
-    return { command: result.command, layered: Reads.projectAcceptanceStatus(view, current) };
+    const view: Acceptance.AcceptanceView = { ...saved, command: configuration.command, plan: configuration.plan, scope: configuration.scope };
+    return { command: configuration.command, layered: Reads.projectAcceptanceStatus(view, observation.snapshot) };
   }
   if (operation === "acceptance.run") {
     const configuration = take(await Acceptance.readAcceptanceConfiguration({ project }));

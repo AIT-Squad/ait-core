@@ -16,7 +16,11 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 
 import { fileURLToPath } from "node:url";
 
+import { executeOperation } from "../src/api/operations.js";
+import type { AcceptanceConfigResult } from "../src/api/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
+import { configurationFromObservation, planFromIndexedObservation, readPlanningConfiguration } from "../src/evidence/acceptance-planning.js";
+import { readIndexedAcceptanceFacts } from "../src/evidence/acceptance-results.js";
 
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 
@@ -26,9 +30,10 @@ import { encodeIndexedGraph, type Specs } from "../src/doc-model/schemas.js";
 
 import { initializeProject } from "../src/init/init-manager.js";
 
+import * as IndexedQueries from "../src/specgraph/model-queries.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 
-import { applyLayerDecision, confirmLayer, reviewLayer, type Discussion } from "../src/new-model/model-manager.js";
+import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer, type Discussion } from "../src/new-model/model-manager.js";
 
 import { openVersion } from "../src/versioning/version-manager.js";
 
@@ -95,6 +100,7 @@ const IMPL_ROOT = "[TDD]-acceptance_fixture_engine";
 const IMPL_TEST = `${IMPL_ROOT}:TEST`;
 
 const IMPL_ARTIFACT = "src/engine.cjs";
+const UNIT_ARTIFACT = "tests/engine.unit.test.cjs";
 
 const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
 
@@ -512,6 +518,54 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
   return fixture;
 }
 
+async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
+  const fixture = await openFixtureDesign(sandbox, 1, ["root_dogfood", "root_system_contract"], "ait-specgraph/2");
+  const root = fixture.modules[0]!;
+  const tddScope = { kind: "tdd", file: IMPL_FILE, parent: root.responsibility } as const;
+  const change = graph();
+  change.nodes.set.push(node(IMPL_ROOT, IMPL_FILE, "tdd", null, "root"), node(IMPL_TEST, IMPL_FILE, "tdd", IMPL_ROOT, "test"));
+  change.add.push({ src: root.responsibility, dst: IMPL_ROOT, rel: "details" });
+  change.artifactBindings.set.push({ owner: IMPL_ROOT, target: IMPL_ARTIFACT }, { owner: IMPL_TEST, target: UNIT_ARTIFACT });
+  change.testCoverage.set.push({ test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
+    requiredRuns: [{ id: "unit_engine", scenario: null }] }, directModuleCoverage(root, [], [IMPL_TEST]));
+  await apply(fixture, "tdd", tddScope, { graph: change, decisions: [
+    add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "普通制品完整设计"), null),
+    add(IMPL_TEST, IMPL_FILE, tddChunk(IMPL_TEST, UNIT_ARTIFACT, "TEST 文件级单元验证"), IMPL_ROOT),
+  ] });
+
+  // The admitted FSD coverage includes the new unit TEST prerequisite.
+  data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen FSD for direct unit coverage");
+  const retained = { graph: graph(), decisions: [] };
+  await apply(fixture, "fsd", { kind: "fsd", file: root.file, parent: "[PRD]-acceptance_fixture" }, retained);
+  const version = { kind: "version", id: VERSION } as const;
+  const current = data(await readMutationSnapshot({ project: fixture.project, version }), "read direct TEST design").semantic;
+  expect(current.graphSchema).toBe("ait-specgraph/2");
+  const records = data(await readInterfaceReviewRecords({ project: fixture.project, version: VERSION }), "read direct interface records");
+  const review = data(buildInterfaceReviewContext({ snapshot: current, existing: records.records }), "read direct review context");
+  expect(data(await confirmLayer({ project: fixture.project, layer: "fsd", review: reviewSubmission(review) }), "confirm direct FSD").phase).toBe("fsd-confirm");
+  await apply(fixture, "tdd", tddScope, retained);
+  expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm direct TDD").phase).toBe("tdd-confirm");
+
+  const artifacts = [
+    { owner: IMPL_ROOT, file: IMPL_FILE, target: IMPL_ARTIFACT, content: IMPLEMENTATION },
+    { owner: IMPL_TEST, file: IMPL_FILE, target: UNIT_ARTIFACT, content: TEST_PROGRAM },
+    { owner: root.test, file: root.file, target: root.artifact, content: TEST_PROGRAM },
+  ];
+  for (const { owner, file, target, content } of artifacts) {
+    const prepared = data(await prepareGeneration({ project: fixture.project, owner }), "prepare " + owner);
+    if (prepared.mode !== "prepare") throw new Error("Missing generation delivery for " + owner);
+    expect(prepared.delivery.record).toMatchObject({ owner, ownerFile: file, target });
+    const output = path.join(fixture.project.cwd, target);
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.writeFileSync(output, content);
+    const saved = data(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token,
+      changedFiles: [target] }), "record " + owner);
+    if (saved.mode !== "result") throw new Error("Missing generation receipt for " + owner);
+    expect(saved.receipt).toMatchObject({ owner, ownerFile: file, target, artifactSha256: digest(content), active: true });
+  }
+  return fixture;
+}
+
 function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, depth: 1 | 3) {
   const parent = os.tmpdir();
   let base: string | undefined;
@@ -632,6 +686,34 @@ function tree(root: string): [string, string][] {
   visit(root); return result;
 }
 
+async function withoutSpecBodyReads<T>(project: Protocol.ProjectContext, invoke: () => Promise<T>): Promise<T> {
+  const docsRepository = path.dirname(project.docsRoot);
+  const asyncReads = vi.spyOn(fs.promises, "readFile");
+  const syncReads = vi.spyOn(fs, "readFileSync");
+  const opens = vi.spyOn(fs.promises, "open");
+  const specificationPath = (file: unknown): string[] => {
+    const filename = typeof file === "string" ? file : file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString() : null;
+    if (filename === null) return [];
+    const relative = path.relative(docsRepository, filename).split(path.sep).join("/");
+    return !relative.startsWith("../") && !path.isAbsolute(relative) && /(?:^|\/)(?:prd|fsd|tdd)\/.*\.md$/i.test(relative) ? [relative] : [];
+  };
+  syncBuiltinESMExports();
+  try {
+    const result = await invoke();
+    expect([...asyncReads.mock.calls, ...syncReads.mock.calls].flatMap(([file]) => specificationPath(file)), "whole specification reads").toEqual([]);
+    const readOpens = opens.mock.calls.filter(([, flags]) => typeof flags === "string"
+      ? /r|\+/.test(flags)
+      : flags === undefined || (flags & fs.constants.O_WRONLY) === 0);
+    expect(readOpens.flatMap(([file]) => specificationPath(file)), "specification opens for range reads").toEqual([]);
+    return result;
+  } finally {
+    opens.mockRestore();
+    syncReads.mockRestore();
+    asyncReads.mockRestore();
+    syncBuiltinESMExports();
+  }
+}
+
 describe("unit_acceptance_planning | unit_acceptance_engine", () => {
 
   it("keeps exact normalized public commands and distinguishes a plan without public text", { timeout: 180_000 }, async () => {
@@ -684,6 +766,97 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
       expect(data(Acceptance.verifyAcceptance({ plan: pending, evidence: [], currentFingerprint: pending.fingerprint }), "pending check").passed).toBe(false);
       failure(Acceptance.planAcceptance({ ...input, generation: null as unknown as typeof input.generation }), "SOURCE_INVALID");
       expect(tree(fixture.project.cwd)).toEqual(before);
+    });
+  });
+
+  it("registers and reads every direct TEST run from one graph scope without opening specification bodies", { timeout: 180_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeDirectFixture(sandbox);
+      const { project } = fixture;
+      const root = fixture.modules[0]!;
+      const version = { kind: "version", id: VERSION } as const;
+      const command = "direct TEST plan configuration";
+      const expected = [
+        { id: "unit_engine", target: IMPL_TEST, targetFile: UNIT_ARTIFACT, scenario: null, prerequisites: [] },
+        { id: "module_leaf_contract", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["unit_engine"] },
+        { id: "root_dogfood", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["unit_engine"] },
+        { id: "root_system_contract", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["root_dogfood", "unit_engine"] },
+      ];
+      const runs: Acceptance.NormalizedPublicAcceptancePlan["runs"] = expected.map((run) => ({ id: run.id, testChunkId: run.target,
+        command: [process.execPath, path.join(project.cwd, run.targetFile), run.id].map((value) => '"' + value + '"').join(" "),
+        after: run.id === "root_system_contract" ? ["root_dogfood"] : [], timeoutMs: 30_000 })).reverse();
+      const publicPlan = { protocol: "spec-evolution/1", version: VERSION, runs } as const;
+      const setPlan = (entries: typeof runs) => executeOperation(project.cwd, "acceptance.set", { command, plan: { ...publicPlan, runs: entries } });
+      const absent = runs.filter(({ id }) => id !== "unit_engine");
+      const unknownPrerequisite = runs.map((run) => run.id === "root_dogfood" ? { ...run, after: ["unknown_run"] } : run);
+      const cycle = runs.map((run) => run.id === "unit_engine" ? { ...run, after: ["root_system_contract"] } : run);
+      for (const invalid of [absent, [...runs, runs[0]!], unknownPrerequisite, cycle]) {
+        await expect(setPlan(invalid)).rejects.toMatchObject({ code: "ACCEPTANCE_PLAN_INVALID" });
+      }
+      expect(fs.existsSync(path.join(project.metaRoot, "acceptance", VERSION, "plan.local.json"))).toBe(false);
+
+      const scopeRead = vi.spyOn(IndexedQueries, "readIndexedTestScope");
+      try {
+        const configured = await withoutSpecBodyReads(project, () => setPlan(runs)) as AcceptanceConfigResult;
+        expect(scopeRead).toHaveBeenCalledTimes(1);
+        expect(configured).toMatchObject({ command, layered: {
+          version: VERSION, complete: false, evidence: [],
+          plan: { ...publicPlan, runs: runs.map((run) => ({ ...run, after: expected.find(({ id }) => id === run.id)!.prerequisites })) },
+        } });
+        expect(configured.layered?.required_runs).toHaveLength(expected.length);
+        expect(configured.layered?.required_runs).toEqual(expect.arrayContaining(expected.map(({ id, target, scenario }) => ({
+          id, test_chunk: target, scenario_chunk: scenario,
+        }))));
+
+        scopeRead.mockClear();
+        const facts = await withoutSpecBodyReads(project, async () => {
+          const { view } = data(await readMutationSnapshot({ project, version, selection: { files: [], chunks: [] } }), "read confirmed TEST metadata");
+          return data(await readIndexedAcceptanceFacts(view), "read the complete first-round run manifest");
+        });
+        expect(scopeRead).toHaveBeenCalledTimes(1);
+        const plan = facts.currentPlan;
+        expect(plan).not.toBeNull();
+        if (plan === null) throw new Error("The configured TEST manifest is absent");
+        expect(plan).toMatchObject({ version: VERSION, issues: [], reusableEvidenceIds: [] });
+        expect(plan.runs.map(({ id, target, targetFile, scenario }) => ({ id, target, targetFile, scenario })))
+          .toEqual(expected.map(({ prerequisites: _prerequisites, ...run }) => run));
+        for (const run of plan.runs) {
+          expect(run).not.toHaveProperty("testTdd");
+          expect(run.command.args.at(-1)).toBe(runs.find(({ id }) => id === run.id)!.command);
+          expect(run.command.timeoutMs).toBe(30_000);
+        }
+        expect(plan.after).toEqual(expected.map(({ id, prerequisites }) => ({ run: id, prerequisites })));
+        expect(facts.runSources.map(({ runId }) => runId)).toEqual(expected.map(({ id }) => id).sort());
+        expect(new Set(plan.runFingerprints.map(({ fingerprint }) => fingerprint)).size).toBe(expected.length);
+        expect(plan.fingerprint).toBe(configured.layered?.plan_fingerprint);
+        expect(facts.publicPlan).toEqual(publicPlan);
+        expect(facts.configuration.check.passed).toBe(true);
+        expect(facts.records.evidence).toEqual([]);
+
+        const configuration = data(await readPlanningConfiguration({ view: facts.view }), "read matching run configuration");
+        const { scope: currentScope } = facts.configuration;
+        expect(plan.sourceRevision).toBe(currentScope.revision);
+        const stalePlan = { ...plan, sourceRevision: digest("previous direct TEST revision") };
+        const stale = configurationFromObservation(configuration, currentScope, {
+          schema: "ait-acceptance-plan/1", version: VERSION, command: configuration.acceptanceCommand, plan: stalePlan,
+        }, plan);
+        expect(stale.check).toMatchObject({ passed: false,
+          issues: [expect.objectContaining({ code: "ACCEPTANCE_PLAN_STALE", severity: "block" })] });
+
+        const unboundView = { ...facts.view, graph: { ...facts.view.graph,
+          artifacts: facts.view.graph.artifacts.filter(({ owner }) => owner !== root.test) } };
+        const scope = data(IndexedQueries.readIndexedTestScope(unboundView), "project an unbound module TEST");
+        expect(scope.pending).toContainEqual({ code: "SPEC_PENDING", severity: "warning", file: root.file, chunk: root.test,
+          message: "TEST has no bound test file yet." });
+        const unbound = scope.targets.find(({ id }) => id === root.test);
+        expect(unbound?.targetFile).toBeUndefined();
+        expect(unbound?.requiredRuns.map(({ id }) => id)).toEqual([...root.runs].sort());
+        failure(await planFromIndexedObservation({ view: unboundView, generation: facts.generation, existing: [], saved: plan,
+          configuration, scope, artifacts: plan.sources.artifacts }), "ACCEPTANCE_PLAN_INVALID");
+      } finally {
+        scopeRead.mockRestore();
+      }
+      expect(events(fixture)).toEqual([]);
     });
   });
 });

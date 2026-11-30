@@ -700,6 +700,7 @@ function parseStoredReviewFact(
     requestFingerprint: object.data.requestFingerprint,
     items, anchors,
   };
+  if (items.length === 0 && (anchors.length !== 0 || fact.requestFingerprint !== emptyReviewFingerprint(fact.version))) return invalid();
   const source = marker ?? stored.manifest.sources[0];
   if (source?.kind !== "graph" || source.view !== "current" || source.projection !== "record" || source.state !== "loaded"
     || source.version?.kind !== "version" || source.version.id !== stored.version || source.sha256 !== fact.sourceRevision) return invalid();
@@ -907,7 +908,9 @@ export async function prepareInterfaceReviewFacts(input: {
     if (!saved.ok) return saved;
     const { status } = saved.data;
     if (status.state !== "valid") return reviewStatusFailure(status);
-    return success({ status, writes: { scope: { root: input.project.cwd }, changes: [] } });
+    if (status.required_targets.length !== 0) {
+      return success({ status, writes: { scope: { root: input.project.cwd }, changes: [] } });
+    }
   }
   const projected = indexedConfirmation
     ? await projectInheritedReviewForConfirmation(input.snapshot, ledger.data, capture)
@@ -929,7 +932,7 @@ export async function prepareInterfaceReviewFacts(input: {
   if (!evaluated.ok) return evaluated;
   const { status, accepted } = evaluated.data;
   if (status.state !== "valid") return reviewStatusFailure(status);
-  if (status.required_targets.length === 0) {
+  if (status.required_targets.length === 0 && input.snapshot.projection !== "indexed/1") {
     return success({ status, writes: { scope: { root: input.project.cwd }, changes: [] } });
   }
 
@@ -1062,6 +1065,17 @@ function latestReviewFact<T extends { stored: EvidenceRecord }>(facts: T[]): T |
     ? entry : latest, undefined);
 }
 
+function emptyReviewFingerprint(version: Protocol.VersionId): Protocol.Sha256 {
+  return computeRequestFingerprint({ version, targets: [], sources: [] });
+}
+
+function emptyReviewFacts(version: Protocol.VersionId): { status: InterfaceReviewStatus; records: [] } {
+  return { status: {
+    protocol: PROTOCOL, state: "valid", request_fingerprint: emptyReviewFingerprint(version),
+    required_targets: [], valid_targets: [], issues: [],
+  }, records: [] };
+}
+
 function invalidReviewFact(
   version: Protocol.VersionId,
   state: "missing" | "stale" | "blocked",
@@ -1121,6 +1135,26 @@ async function readSavedReviewFacts(
   const { project, version } = ledger;
   const revision = reviewSourceRevision(snapshot);
   const latest = latestReviewFact(decoded.facts);
+  if (latest?.fact.items.length === 0 && "index" in snapshot && !forFsdConfirmation) {
+    const { fact, active, reopenedOnly } = latest;
+    if (fact.sourceRevision !== revision || (!active && !reopenedOnly)) {
+      return success(invalidReviewFact(version, "stale", fact));
+    }
+    const { readLayerConfirmations } = await import("../versioning/version-manager.js");
+    const confirmed = await readLayerConfirmations({ project, version, layer: "fsd", projection: "identities" });
+    if (!confirmed.ok) return confirmed;
+    if (confirmed.data.length !== 0) {
+      const { edges, interfaceExports, dependencyUses } = snapshot.graph;
+      if (edges.some(({ rel }) => rel === "depends_on") || interfaceExports.length !== 0 || dependencyUses.length !== 0
+        || decoded.facts.some(({ fact: prior }) => prior.sourceRevision === revision && prior.items.length !== 0)) {
+        return failure("SOURCE_INVALID", "The saved empty review contradicts the current interfaces or original review evidence.");
+      }
+      // An unmatched active submission may predate saved conclusions. Use the normal
+      // target check in that case so an empty payload cannot supersede it.
+      if (!decoded.submissions.some(({ active }) => active)) return success(emptyReviewFacts(version));
+    }
+  }
+  // First FSD confirmation and unconfirmed empty facts still require the real interfaces.
   const previous = latest?.fact.items.length === 0 ? undefined : latest;
   // A PRD/FSD reopen preserves the recorded outcome for the exact same source revision.
   const selected = previous?.active === true || (previous?.reopenedOnly === true && previous.fact.sourceRevision === revision)
@@ -1128,10 +1162,7 @@ async function readSavedReviewFacts(
   if (selected === undefined) {
     const targets = await readRequiredReviewTargets(snapshot);
     if (!targets.ok) return targets;
-    if (targets.data.length === 0) return success({ status: {
-      protocol: PROTOCOL, state: "valid", request_fingerprint: computeRequestFingerprint({ version, targets: [], sources: [] }),
-      required_targets: [], valid_targets: [], issues: [],
-    }, records: [] });
+    if (targets.data.length === 0) return success(emptyReviewFacts(version));
     // A reopened layer with changed sources requires a fresh submission. Other readers still report the stale conclusion.
     if (previous === undefined || (forFsdConfirmation && previous.reopenedOnly)) {
       return success(invalidReviewFact(version, "missing", undefined, targets.data));

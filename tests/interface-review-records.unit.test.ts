@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
 import { hashSnapshot, type Specs } from "../src/doc-model/schemas.js";
 import {
   buildInterfaceReviewContext,
+  canonical,
+  computeRequestFingerprint,
   evaluateInterfaceReview,
+  reviewFingerprint,
   type InterfaceReviewCheck,
   type InterfaceReviewContext,
   type InterfaceReviewCriterion,
@@ -19,10 +24,14 @@ import {
   type ReviewAnchor,
   type ReviewScenario,
 } from "../src/evidence/interface-review.js";
-import { readInterfaceReviewRecords } from "../src/evidence/interface-review-records.js";
+import { prepareInterfaceReviewFacts, readInterfaceReviewFacts, readInterfaceReviewRecords } from "../src/evidence/interface-review-records.js";
 import { bindSources, proposeRecord, readRecords } from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
+import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer, type SpecScope } from "../src/new-model/model-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
+import { emptySpecState } from "../src/specgraph/graph-model.js";
+import { readMutationSnapshot, readVersionIdentity } from "../src/specgraph/snapshot.js";
+import { openVersion } from "../src/versioning/version-manager.js";
 
 const VERSION_ID = "v0.21";
 const VERSION_REF: Protocol.VersionRef = {
@@ -705,6 +714,119 @@ async function persistRecordsForReview(
   return records;
 }
 
+const LIFECYCLE_REQUEST = "确认真实接口审阅的来源与门禁，复用仍有效的零目标结论。";
+const FSD_SCOPE = { kind: "fsd", file: FSD_FILE, parent: PRD_ROOT } as const;
+const EMPTY_REQUEST = computeRequestFingerprint({ version: VERSION_ID, targets: [], sources: [] });
+
+function emptyReviewGraph(): Specs.GraphDelta {
+  return {
+    nodes: { set: [], remove: [] }, add: [], remove: [],
+    artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
+    interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] },
+  };
+}
+
+async function applyReviewDesign(project: Protocol.ProjectContext, layer: Protocol.Layer, scope: SpecScope, changes: Specs.ChangeSet) {
+  const discussion = expectOk(await reviewLayer({ project, layer, scope, request: LIFECYCLE_REQUEST }), "discuss review fixture design");
+  expectOk(await applyLayerDecision({ project, layer, request: LIFECYCLE_REQUEST,
+    contextToken: discussion.contextToken, changes }), "apply review fixture design");
+}
+
+function reviewDesignBirth(snapshot: Specs.Snapshot, file: Protocol.SpecFile, chunks: Protocol.ChunkId[], empty: boolean): Specs.ChangeSet {
+  const graph = emptyReviewGraph();
+  const decisions = chunks.map((id, index): Specs.Decision => {
+    const chunk = snapshot.chunks.find((candidate) => candidate.file === file && candidate.id === id);
+    if (chunk === undefined) throw new Error(`Missing lifecycle design chunk ${id}`);
+    const { layer, role, containingChunk } = chunk;
+    graph.nodes.set.push({ id, file, layer, role, containingChunk });
+    const content = id === MODULE_TEST
+      ? chunkRaw(MODULE_TEST, "TEST", "1. WHEN 模块接收合法输入 THEN 它 SHALL 返回处理结果。\n### 对外接口\n")
+      : empty && id === PROVIDER ? chunk.content.split("### 对外接口")[0] + "### 对外接口\n" : chunk.content;
+    return { id, action: "add", content, placement: { file, after: chunks[index - 1] ?? null },
+      reason: "建立受管的接口审阅夹具。" };
+  });
+  if (file === FSD_FILE) {
+    graph.add.push({ src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" });
+    graph.artifactBindings.set.push({ owner: MODULE_TEST, target: "tests/review-product.acceptance.test.ts" });
+    graph.testCoverage.set.push({ test: MODULE_TEST, kind: "module", subjects: [PROVIDER],
+      testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "review_module", scenario: null }] });
+  }
+  return { decisions, graph };
+}
+
+async function openReviewDesign(empty: boolean): Promise<Protocol.ProjectContext> {
+  const project = makeReviewProject();
+  const baseline = expectOk(emptySpecState({ project }), "create the actual empty baseline");
+  expectOk(await commitWriteSet({ writeSet: baseline.writes }), "save the actual empty baseline");
+  expectOk(await openVersion({ project, version: VERSION_ID }), "open the actual review version");
+  const snapshot = makeReviewSnapshot(project);
+  await applyReviewDesign(project, "prd", { kind: "prd", file: PRD_FILE }, reviewDesignBirth(snapshot, PRD_FILE, [PRD_ROOT, REQUIREMENT], empty));
+  expectOk(await confirmLayer({ project, layer: "prd" }), "confirm the fixture PRD");
+  await applyReviewDesign(project, "fsd", FSD_SCOPE, reviewDesignBirth(snapshot, FSD_FILE, [FSD_ROOT, PROVIDER, MODULE_TEST], empty));
+  return project;
+}
+
+async function indexedReviewSource(project: Protocol.ProjectContext) {
+  const snapshot = expectOk(await readMutationSnapshot({ project, version: VERSION_REF, scope: { ids: [], files: [] } }), "read the actual empty-scope index");
+  expect(snapshot.documents).toEqual([]);
+  return snapshot;
+}
+
+async function readWithSpecificationAccess<T>(project: Protocol.ProjectContext, run: () => Promise<T>) {
+  const asyncRead = vi.spyOn(fs.promises, "readFile");
+  const syncRead = vi.spyOn(fs, "readFileSync");
+  const open = vi.spyOn(fs.promises, "open");
+  const syncOpen = vi.spyOn(fs, "openSync");
+  const docsRepository = path.dirname(project.docsRoot);
+  syncBuiltinESMExports();
+  try {
+    const result = await run();
+    const paths = [...asyncRead.mock.calls, ...syncRead.mock.calls, ...open.mock.calls, ...syncOpen.mock.calls]
+      .flatMap(([file]) => {
+        const filename = typeof file === "string" ? file : file instanceof URL ? fileURLToPath(file)
+          : Buffer.isBuffer(file) ? file.toString() : null;
+        if (filename === null) return [];
+        const relative = path.relative(docsRepository, filename).replace(/\\/g, "/");
+        return !relative.startsWith("../") && !path.isAbsolute(relative) && /(?:^|\/)(?:prd|fsd|tdd)\/.*\.md$/i.test(relative) ? [relative] : [];
+      });
+    return { result, paths };
+  } finally {
+    syncOpen.mockRestore();
+    open.mockRestore();
+    syncRead.mockRestore();
+    asyncRead.mockRestore();
+    syncBuiltinESMExports();
+  }
+}
+
+async function appendEmptyReviewClaim(project: Protocol.ProjectContext, sourceRevision: Protocol.Sha256,
+  recordedAt: Protocol.Timestamp, requestFingerprint = EMPTY_REQUEST) {
+  const fact = { protocol: "interface-review-fact/1", version: VERSION_ID, sourceRevision, requestFingerprint, items: [], anchors: [] };
+  const id = `review-fact-${reviewFingerprint({ fact, recordedAt })}`;
+  const payload = Buffer.from(`${canonical(fact)}\n`, "utf8");
+  const ledger = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read ledger before the manually inserted claim");
+  const manifest = expectOk(bindSources({ policyVersion: "D19/1", sources: [{
+    kind: "graph", view: "current", projection: "record", version: VERSION_REF, id, state: "loaded", sha256: sourceRevision,
+  }] }), "build the claim's matching ledger manifest");
+  const writeSet = expectOk(proposeRecord({ project, existing: ledger, record: {
+    id, version: VERSION_ID, kind: "review", schema: "review/1", recordedAt, payload, payloadHash: sha256(payload), manifest,
+  } }), "propose the manually inserted claim");
+  expectOk(await commitWriteSet({ writeSet }), "save the manually inserted claim");
+}
+
+function preparedReviewSourceRevision(result: Awaited<ReturnType<typeof prepareInterfaceReviewFacts>>) {
+  const prepared = expectOk(result, "prepare the source-bound real nonempty review");
+  for (const change of prepared.writes.changes) {
+    if (change.action !== "write") continue;
+    const envelope = JSON.parse(Buffer.from(change.bytes).toString("utf8")) as {
+      record?: { manifest: { sources: { id: string; sha256: Protocol.Sha256 | null }[] } };
+    };
+    const source = envelope.record?.manifest.sources.find(({ id }) => id.startsWith("interface-review-fact/1:"));
+    if (source?.sha256 != null) return source.sha256;
+  }
+  throw new Error("The real prepared review did not bind the current source revision");
+}
+
 describe("unit_interface_review", () => {
   it("reports a missing status when no current record or submission exists", async () => {
     const project = makeReviewProject();
@@ -797,5 +919,89 @@ describe("unit_interface_review", () => {
         message: expect.stringContaining(check.rationale),
       }),
     ]));
+  });
+
+  it("reuses a confirmed zero-target review without opening specification bodies and detects changed sources", { timeout: 60_000 }, async () => {
+    const project = await openReviewDesign(true);
+    const before = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read the absent initial review");
+    expect(before.records).toEqual([]);
+    const confirmed = expectOk(await confirmLayer({ project, layer: "fsd" }), "confirm the real empty FSD interfaces");
+    expect(confirmed).toMatchObject({ phase: "fsd-confirm", interfaceReview: { state: "valid", required_targets: [], valid_targets: [] } });
+    const ledger = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read the zero-target ledger fact");
+    expect(ledger.records).toHaveLength(1);
+    const saved = ledger.records[0]!;
+    const fact = JSON.parse(Buffer.from(saved.payload).toString("utf8")) as { sourceRevision: Protocol.Sha256 };
+    expect(fact).toMatchObject({ protocol: "interface-review-fact/1", items: [], anchors: [], requestFingerprint: EMPTY_REQUEST });
+    expect(ledger.activeIds).toEqual([saved.id]);
+
+    const snapshot = await indexedReviewSource(project);
+    const observed = await readWithSpecificationAccess(project, () => readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot }));
+    expect(expectOk(observed.result, "read the confirmed zero-target conclusion")).toEqual({ status: {
+      protocol: "interface-review/1", state: "valid", request_fingerprint: EMPTY_REQUEST,
+      required_targets: [], valid_targets: [], issues: [],
+    }, records: [] });
+    expect(observed.paths, "specification reads through the whole review and confirmation lookup").toEqual([]);
+
+    expectOk(await reopenLayer({ project, layer: "fsd" }), "reopen the FSD through its ordinary lifecycle");
+    const reopened = await indexedReviewSource(project);
+    const observedOpen = await readWithSpecificationAccess(project, () => readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: reopened }));
+    expect(expectOk(observedOpen.result, "check the still structurally empty reopened design").status.state).toBe("valid");
+    expect(observedOpen.paths.some((file) => file.endsWith(FSD_FILE))).toBe(true);
+
+    expectOk(await reopenLayer({ project, layer: "prd" }), "reopen the confirmed requirement for editing");
+    const current = expectOk(await readMutationSnapshot({ project, version: VERSION_REF }), "read the PRD edit source").semantic;
+    const document = current.documents.find(({ file }) => file === PRD_FILE)!;
+    const range = document.chunks.find(({ id }) => id === REQUIREMENT)!;
+    const revised = makeReviewSnapshot(project, "old", false, "requirement").chunks.find(({ id }) => id === REQUIREMENT)!;
+    await applyReviewDesign(project, "prd", { kind: "prd", file: PRD_FILE }, { graph: emptyReviewGraph(), decisions: [{
+      id: REQUIREMENT, action: "modify", before: { file: PRD_FILE, documentSha256: document.sha256, range },
+      content: revised.content,
+      reason: "修改并确认上游需求，保留原有的空接口正文。",
+    }] });
+    expect(expectOk(await confirmLayer({ project, layer: "prd" }), "confirm the revised review source").phase).toBe("prd-confirm");
+    const changed = await indexedReviewSource(project);
+    expect(changed.index.documents.find(({ file }) => file === PRD_FILE)?.sha256).not.toBe(document.sha256);
+    expect(changed.index.documents.find(({ file }) => file === FSD_FILE))
+      .toEqual(reopened.index.documents.find(({ file }) => file === FSD_FILE));
+    expect(expectOk(await readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: changed }), "read the changed review source"))
+      .toMatchObject({ status: { state: "stale", issues: [expect.objectContaining({ code: "INTERFACE_REVIEW_STALE" })] }, records: [] });
+
+    await appendEmptyReviewClaim(project, fact.sourceRevision, "2099-01-01T00:00:00.000Z", "0".repeat(64));
+    expect(await readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: changed }))
+      .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+  });
+
+  it("requires real nonempty review evidence even when a manually inserted empty fact matches the current source", { timeout: 60_000 }, async () => {
+    const project = await openReviewDesign(false);
+    const source = await indexedReviewSource(project);
+    expect(expectOk(await readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: source }), "read truly missing review facts"))
+      .toMatchObject({ status: { state: "missing", required_targets: [PROVIDER] }, records: [] });
+
+    const snapshot = expectOk(await readMutationSnapshot({ project, version: VERSION_REF }), "read the complete nonempty FSD").semantic;
+    const context = buildContext(snapshot);
+    expect(context.targets.map(({ target_chunk }) => target_chunk)).toEqual([PROVIDER]);
+    const submission = makeSubmission(context);
+    const revision = preparedReviewSourceRevision(await prepareInterfaceReviewFacts({ project, version: VERSION_ID,
+      snapshot, submission, recordedAt: "2021-01-01T00:00:00.000Z" }));
+    await appendEmptyReviewClaim(project, revision, "2020-01-01T00:00:00.000Z");
+    expect(expectOk(await readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: source }), "check the unconfirmed empty claim"))
+      .toMatchObject({ status: { state: "missing", required_targets: [PROVIDER] }, records: [] });
+    expect(await confirmLayer({ project, layer: "fsd" })).toMatchObject({ ok: false, code: "INTERFACE_REVIEW_REQUIRED" });
+    expect(expectOk(await readVersionIdentity({ project, version: VERSION_ID }), "read phase after rejecting the empty claim").phase).toBe("fsd-creating");
+
+    const blocked = clone(submission);
+    const check = findItem(blocked, PROVIDER).checks[0]!;
+    check.verdict = "blocked";
+    check.rationale = "The publicCall failure branch leaves the caller without a documented recovery action.";
+    expect(await confirmLayer({ project, layer: "fsd", review: blocked })).toMatchObject({ ok: false, code: "INTERFACE_REVIEW_BLOCKED" });
+    expectOk(await confirmLayer({ project, layer: "fsd", review: submission }), "confirm with the real nonempty review");
+    const confirmed = await indexedReviewSource(project);
+    expect(expectOk(await readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: confirmed }), "read the valid real nonempty review"))
+      .toMatchObject({ status: { state: "valid", required_targets: [PROVIDER], valid_targets: [PROVIDER] },
+        records: [expect.objectContaining({ target_chunk: PROVIDER, record_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) })] });
+
+    await appendEmptyReviewClaim(project, revision, "2099-01-01T00:00:00.000Z");
+    expect(await readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: confirmed }))
+      .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
   });
 });

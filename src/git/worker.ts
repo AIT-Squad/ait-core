@@ -88,6 +88,12 @@ function createEnvironment(request: GitRequest): {
     if (key.toUpperCase().startsWith('GIT_') && ![...allowed].some((name) => name.toUpperCase() === key.toUpperCase())) delete environment[key];
   }
 
+  const { indexFile } = request.options;
+  if (indexFile !== undefined) {
+    environment.GIT_INDEX_FILE = indexFile;
+    allowed.add('GIT_INDEX_FILE');
+  }
+
   return { environment, allowed: [...allowed] };
 }
 

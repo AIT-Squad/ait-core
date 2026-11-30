@@ -3,24 +3,24 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 
-import { SpecsSnapshotSchema, hashSnapshot, type Specs } from "../doc-model/schemas.js";
+import { SpecsSnapshotSchema, hashSnapshot, type IndexedView, type Specs } from "../doc-model/schemas.js";
 import { readConfiguration } from "../foundation/config.js";
 import type * as Config from "../foundation/config-types.js";
 import type * as Foundation from "../foundation/types.js";
 import * as Generation from "../orchestration/generation-receipts.js";
 import type * as Protocol from "../protocol/types.js";
-import { readActiveVersionIdentity, readSpecSnapshot } from "../specgraph/snapshot.js";
+import { readActiveVersionIdentity, readSpecSnapshot, readVersionIdentity } from "../specgraph/snapshot.js";
 import { readFinalAcceptanceSources, readVersionHeader } from "../versioning/version-manager.js";
 import {
   HASH, POLICY, REUSE_REASON, VERSION,
   automaticPrerequisites, basePath, bindPlanConfiguration, buildRunManifests, canonical, caught,
   collectSources, commandSchema, configurationFromObservation, configurationSources, evidenceCheck,
   fail, graphSources, hashSchema, historicalCommandPaths, idSchema, inputObject, issue, latestEvidence,
-  matchesGenerationArtifact, materialFingerprints, parse, parsedPlan, planFromObservation, projectCheck,
-  readStoredPlan, runMaterial, runTestSource, same, scopeOf, sha, sorted, sourceIdentity, strictJson,
-  success, tddReopenOnlyIds, textSchema, usesWindowsPaths,
-  type Command, type Configuration, type Evidence, type ExecutionSources, type NormalizedPublicAcceptancePlan,
-  type Plan, type RunGraphSources, type TestRun,
+  matchesGenerationArtifact, materialFingerprints, parse, parsedPlan, planFromIndexedObservation, planFromObservation,
+  planningScope, projectCheck, readPlanningConfiguration, readStoredPlan, runMaterial, runTestSource,
+  same, scopeOf, sha, sorted, sourceIdentity, strictJson, success, tddReopenOnlyIds, textSchema, usesWindowsPaths,
+  type Command, type Configuration, type Evidence, type ExecutionSources, type IndexedRunSource,
+  type NormalizedPublicAcceptancePlan, type Plan, type RunGraphSources, type StoredPlan, type TestRun,
 } from "./acceptance-planning.js";
 import * as Registry from "./registry.js";
 
@@ -33,6 +33,11 @@ export interface CurrentAcceptanceFacts {
   configuration: Configuration; records: Records; currentPlan: Plan | null;
   publicPlan: NormalizedPublicAcceptancePlan | null;
 }
+
+export type IndexedAcceptanceFacts = Omit<CurrentAcceptanceFacts, "snapshot"> & {
+  view: IndexedView;
+  runSources: readonly IndexedRunSource[];
+};
 
 export interface AcceptanceView {
   version: Protocol.VersionId; command: string | null; plan: Plan | null;
@@ -263,22 +268,42 @@ async function decodeRawRecords(project: Protocol.ProjectContext, version: strin
 function referenceObservation(): ReferenceObservation { return { ledgers: new Map(), finals: new Map(), resolved: new Map(),
   materials: new Map(), materialVisiting: new Set(), scopes: new Map() }; }
 
-async function qualifyMigrationReopenEvidence(snapshot: Specs.Snapshot, generation: Generation.Records,
-  raw: RawRecords, current: Plan | null, configuration: Config.Snapshot): Protocol.AsyncResult<Evidence[]> {
-  const baseline = evidenceForPlan(raw, current);
-  if (snapshot.migration === undefined || snapshot.version.kind !== "version" || current === null || !generation.check.passed) return success(baseline);
+type ResultDesign = Specs.Snapshot | IndexedView;
+type WrittenGeneration = Generation.WrittenReceipt | Generation.ArtifactReuseRecord;
+
+function indexedGenerationMatches(owners: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>, binding: Specs.ArtifactBinding,
+  result: WrittenGeneration): boolean {
+  const owner = owners.get(binding.owner);
+  if (owner === undefined || result.target !== binding.target) return false;
+  const tdd = owner.layer === "tdd" && owner.role === "root" ? owner.file : undefined;
+  return result.tdd === tdd && (result.owner === owner.id && result.ownerFile === owner.file ||
+    tdd !== undefined && result.owner === undefined && result.ownerFile === undefined);
+}
+
+function writtenGeneration(records: Generation.Records): WrittenGeneration[] {
+  return [...records.reuses, ...records.receipts.filter((receipt): receipt is Generation.WrittenReceipt => receipt.artifactAction === "write")];
+}
+
+async function qualifyMigrationReopenEvidence(design: ResultDesign, generation: Generation.Records,
+  raw: RawRecords, current: Plan | null, configuration: Config.Snapshot, runSources?: readonly IndexedRunSource[]): Protocol.AsyncResult<Evidence[]> {
+  const baseline = evidenceForPlan(raw, current, runSources);
+  const migration = "graph" in design ? design.business.migration : design.migration;
+  if (migration === undefined || design.version.kind !== "version" || current === null || !generation.check.passed) return success(baseline);
   const reopened = tddReopenOnlyIds(raw.ledger);
   const inactive = new Set(raw.evidence.filter((item) => !raw.ledger.activeIds.includes(item.id) && reopened.has(item.id)).map((item) => item.id));
   if (inactive.size === 0) return success(baseline);
   const { readLayerRound } = await import("../versioning/version-manager.js");
-  const round = await readLayerRound({ project: snapshot.project, version: snapshot.version.id });
+  const round = await readLayerRound({ project: design.project, version: design.version.id });
   if (!round.ok || round.data.tddEpoch === 0) return round.ok ? success(baseline) : round;
   const generationRecords = new Map(generation.ledger.records.map((record) => [record.id, record]));
-  const completed = [...generation.reuses, ...generation.receipts.filter((receipt): receipt is Generation.WrittenReceipt => receipt.artifactAction === "write")];
-  const currentBindings = new Map(snapshot.artifacts.map(binding => [binding.target, binding]));
-  const hasCurrentBinding = (entry: typeof completed[number]): boolean => {
+  const completed = writtenGeneration(generation);
+  const bindings = "graph" in design ? design.graph.artifacts : design.artifacts;
+  const currentBindings = new Map(bindings.map(binding => [binding.target, binding]));
+  const owners = new Map<Protocol.ChunkId, Specs.NodeFact>("graph" in design ? design.graph.nodes.map(node => [node.id, node]) : []);
+  const hasCurrentBinding = (entry: WrittenGeneration): boolean => {
     const binding = currentBindings.get(entry.target);
-    return binding !== undefined && matchesGenerationArtifact(snapshot, binding, entry);
+    if (binding === undefined) return false;
+    return "graph" in design ? indexedGenerationMatches(owners, binding, entry) : matchesGenerationArtifact(design, binding, entry);
   };
   const proofKey = (entry: typeof completed[number]): string => canonical([entry.target, entry.artifactSha256]);
   const currentProofs = new Set<string>();
@@ -312,14 +337,28 @@ async function qualifyMigrationReopenEvidence(snapshot: Specs.Snapshot, generati
   }
   if (lineage.size === 0) return success(baseline);
   const expected = new Map<string, { fingerprint: string | undefined; manifest: Registry.Manifest; effective: boolean }[]>();
-  const { runConfigurationFingerprint, ...fullSources } = current.sources;
-  const previous = bindPlanConfiguration(current, snapshot, fullSources);
-  const prior = bindPlanConfiguration(previous, snapshot, { ...fullSources, configurationFingerprint: runConfigurationFingerprint ?? configurationSources(configuration).runConfigurationFingerprint });
-  for (const candidate of [current, previous, prior]) {
-    const built = buildRunManifests(snapshot, candidate, materialFingerprints(snapshot, candidate));
-    if (!built.ok) return built;
-    const byRun = new Map(candidate.runFingerprints.map((entry) => [entry.runId, entry.fingerprint]));
-    for (const { runId, manifest } of built.data) (expected.get(runId) ?? (expected.set(runId, []), expected.get(runId)!)).push({ fingerprint: byRun.get(runId), manifest, effective: candidate.sources.runConfigurationFingerprint !== undefined });
+  const addExpected = (candidate: Plan, manifests: readonly { runId: string; manifest: Registry.Manifest }[]): void => {
+    const byRun = new Map(candidate.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
+    const effective = candidate.sources.runConfigurationFingerprint !== undefined;
+    for (const { runId, manifest } of manifests) {
+      const entry = { fingerprint: byRun.get(runId), manifest, effective };
+      const matches = expected.get(runId);
+      if (matches === undefined) expected.set(runId, [entry]);
+      else matches.push(entry);
+    }
+  };
+  if ("graph" in design) {
+    addExpected(current, runSources ?? []);
+  } else {
+    const { runConfigurationFingerprint, ...fullSources } = current.sources;
+    const previous = bindPlanConfiguration(current, design, fullSources);
+    const prior = bindPlanConfiguration(previous, design, { ...fullSources,
+      configurationFingerprint: runConfigurationFingerprint ?? configurationSources(configuration).runConfigurationFingerprint });
+    for (const candidate of [current, previous, prior]) {
+      const built = buildRunManifests(design, candidate, materialFingerprints(design, candidate));
+      if (!built.ok) return built;
+      addExpected(candidate, built.data);
+    }
   }
   const records = new Map(raw.ledger.records.map((record) => [record.id, record])), runs = new Map(current.runs.map((run) => [run.id, run])), fingerprints = new Map(current.runFingerprints.map((entry) => [entry.runId, entry.fingerprint]));
   return success(baseline.map((item) => {
@@ -524,9 +563,20 @@ async function readRawRecords(project: Protocol.ProjectContext, version: string,
   return success(raw);
 }
 
-function evidenceForPlan(raw: RawRecords, current: Plan | null): Evidence[] {
-  return raw.evidence.map((item) => item.status === "stale" || current === null || current.runFingerprints.find((entry) => entry.runId === item.runId)?.fingerprint === item.sourceFingerprint
-    ? { ...item } : { ...item, status: "stale", reason: "Current run sources differ from the execution sources" });
+function evidenceForPlan(raw: RawRecords, current: Plan | null, runSources?: readonly IndexedRunSource[]): Evidence[] {
+  if (current === null) return raw.evidence.map(item => ({ ...item }));
+  const fingerprints = new Map(current.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
+  const currentManifests = new Map<string, Registry.Manifest>(runSources?.map(entry => [entry.runId, entry.manifest]));
+  const recordedManifests = new Map<string, Registry.Manifest>(currentManifests.size === 0
+    ? [] : raw.ledger.records.map(record => [record.id, record.manifest]));
+  return raw.evidence.map(item => {
+    if (item.status === "stale") return { ...item };
+    const manifest = currentManifests.get(item.runId);
+    const recorded = recordedManifests.get(item.id);
+    if (fingerprints.get(item.runId) === item.sourceFingerprint &&
+        (manifest === undefined || recorded !== undefined && sameRunManifest(recorded, manifest))) return { ...item };
+    return { ...item, status: "stale", reason: "Current run sources differ from the execution sources" };
+  });
 }
 
 function sameRunManifest(recorded: Registry.Manifest, current: Registry.Manifest): boolean {
@@ -542,7 +592,7 @@ function sameRunManifest(recorded: Registry.Manifest, current: Registry.Manifest
     });
 }
 
-function recordsFromObservation(snapshot: Specs.Snapshot, raw: RawRecords, current: Plan | null, evidence: Evidence[],
+function recordsFromObservation(snapshot: Pick<Specs.Snapshot, "revision">, raw: RawRecords, current: Plan | null, evidence: Evidence[],
   targets?: Protocol.ChunkId[], liveIssues?: Protocol.Issue[]): Protocol.Result<Records> {
   const newest = raw.ledger.records.filter(record => raw.payloads.get(record.id)?.roundId !== undefined)
     .sort(recordOrder).at(-1);
@@ -612,6 +662,117 @@ export async function readCurrentAcceptanceFacts(input: { project: Protocol.Proj
       configuration: configurationFromObservation(configuration.data, scope.data, stored.data.value, current),
       records: records.data, currentPlan: current, publicPlan: stored.data.value?.publicPlan ?? null });
   } catch (error) { return caught(error, "readCurrentAcceptanceFacts"); }
+}
+
+/** Use verified result hashes already observed by Generation for the complete current artifact set. */
+function indexedArtifactSources(view: IndexedView, generation: Generation.Records): ExecutionSources["artifacts"] | undefined {
+  if (!generation.check.passed) return undefined;
+  const owners = new Map(view.graph.nodes.map(node => [node.id, node]));
+  const bindings = new Map(view.graph.artifacts.map(binding => [binding.target, binding]));
+  const hashes = new Map<Protocol.ProjectPath, Set<Protocol.Sha256>>();
+  for (const result of writtenGeneration(generation)) {
+    const binding = bindings.get(result.target);
+    if (!result.active || binding === undefined || !indexedGenerationMatches(owners, binding, result)) continue;
+    const seen = hashes.get(binding.target);
+    if (seen === undefined) hashes.set(binding.target, new Set([result.artifactSha256]));
+    else seen.add(result.artifactSha256);
+  }
+  const artifacts: ExecutionSources["artifacts"] = [];
+  for (const target of bindings.keys()) {
+    const found = hashes.get(target);
+    if (found?.size !== 1) return undefined;
+    artifacts.push({ path: target, sha256: [...found][0]! });
+  }
+  return artifacts;
+}
+
+async function indexedRecordsFromObservation(view: IndexedView, generation: Generation.Records, raw: RawRecords,
+  plan: Plan | null, configuration: Config.Snapshot, runSources: readonly IndexedRunSource[]):
+  Protocol.AsyncResult<{ evidence: Evidence[]; records: Records }> {
+  const qualified = await qualifyMigrationReopenEvidence(view, generation, raw, plan, configuration, runSources);
+  if (!qualified.ok) return qualified;
+  const records = recordsFromObservation(view, raw, plan, qualified.data, undefined, []);
+  return records.ok ? success({ evidence: qualified.data, records: records.data }) : records;
+}
+
+/** Read the facts used to select TEST runs from one confirmed indexed design. */
+export async function readIndexedAcceptanceFacts(view: IndexedView): Protocol.AsyncResult<IndexedAcceptanceFacts> {
+  try {
+    if (view?.version?.kind !== "version" || !VERSION.test(view.version.id) ||
+        view.graph?.graphSchema !== "ait-specgraph/2" || view.projection !== "indexed/1" || view.policy?.profile !== "spec-evolution/1") {
+      return fail("USAGE_ERROR", "Indexed acceptance facts require a working direct TEST view");
+    }
+    const project = projectCheck(view.project); if (!project.ok) return project;
+    const version = view.version.id;
+    const active = await readActiveVersionIdentity({ project: project.data }); if (!active.ok) return active;
+    if (active.data.version !== version) return fail("PHASE_NOT_OPEN", "Current acceptance facts require the active version");
+    const state = await readVersionIdentity({ project: project.data, version }); if (!state.ok) return state;
+    if (state.data.merged || !["tdd-confirm", "version-confirmed"].includes(state.data.phase))
+      return fail("TDD_NOT_CONFIRMED", "Indexed acceptance facts require a confirmed TDD design");
+    const observation = { view };
+    const configuration = await readPlanningConfiguration(observation); if (!configuration.ok) return configuration;
+    const scope = planningScope(observation); if (!scope.ok) return scope;
+    const generation = await Generation.readIndexedAcceptanceGeneration(view); if (!generation.ok) return generation;
+    // A current direct TEST round selects its own executions. Legacy references remain in
+    // the ledger for the explicit historical reader, which can resolve the original version.
+    const raw = await decodeRawRecords(project.data, version); if (!raw.ok) return raw;
+    const stored = await readStoredPlan(project.data, version); if (!stored.ok) return stored;
+    const artifacts = indexedArtifactSources(view, generation.data);
+    const planned = await planFromIndexedObservation({ view, generation: generation.data, existing: raw.data.evidence,
+      saved: stored.data.value?.plan ?? null, configuration: configuration.data, scope: scope.data,
+      ...(artifacts === undefined ? {} : { artifacts }) });
+    if (!planned.ok) return planned;
+    const { currentPlan: plannedCurrent, runSources } = planned.data;
+    const observed = await indexedRecordsFromObservation(view, generation.data, raw.data, plannedCurrent, configuration.data, runSources);
+    if (!observed.ok) return observed;
+    const latest = latestEvidence(observed.data.evidence); if (!latest.ok) return latest;
+    const fingerprints = new Map(plannedCurrent?.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
+    const currentPlan = plannedCurrent === null ? null : { ...plannedCurrent,
+      reusableEvidenceIds: plannedCurrent.runs.flatMap(run => {
+        const item = latest.data.get(run.id);
+        return item?.status === "passed" && item.target === run.target && item.sourceFingerprint === fingerprints.get(run.id)
+          ? [item.id] : [];
+      }) };
+    return success({ version, view, generation: generation.data, currentPlan, runSources, records: observed.data.records,
+      configuration: configurationFromObservation(configuration.data, scope.data, stored.data.value, currentPlan),
+      publicPlan: stored.data.value?.publicPlan ?? null });
+  } catch (error) { return caught(error, "readIndexedAcceptanceFacts"); }
+}
+
+/** Report the saved plan with the ledger facts present immediately after registration. */
+export async function readRegisteredAcceptanceView(input: { view: IndexedView; generation: Generation.Records;
+  configuration: Config.Snapshot; saved: StoredPlan; runSources: readonly IndexedRunSource[];
+  scope?: Specs.TestScope }): Protocol.AsyncResult<AcceptanceView> {
+  try {
+    const { view, generation, configuration, saved, runSources } = input;
+    if (view.version.kind !== "version" || view.graph.graphSchema !== "ait-specgraph/2" || view.projection !== "indexed/1" ||
+        view.version.id !== saved.version || generation.ledger.kind !== "generation" || generation.ledger.version !== saved.version ||
+        !same(generation.ledger.project, view.project) || !same(configuration.project, view.project) ||
+        configuration.fingerprint !== view.policy.fingerprint) {
+      return fail("SOURCE_INVALID", "Registered acceptance facts do not belong to the same version and configuration");
+    }
+    const scope = input.scope === undefined ? planningScope({ view }) : success(input.scope);
+    if (!scope.ok) return scope;
+    const plan = saved.plan;
+    if (scope.data.revision !== view.revision || plan !== null && (plan.version !== saved.version ||
+        plan.sourceRevision !== view.revision || plan.sources.configurationFingerprint !== configuration.fingerprint ||
+        plan.sources.defaultCommand !== configuration.acceptanceCommand)) {
+      return fail("SOURCE_INVALID", "Registered acceptance plan and scope do not match the saved observation");
+    }
+    if (plan !== null && !plan.issues.some(entry => entry.severity === "block")) {
+      const observedRuns = new Set(runSources.map(entry => entry.runId));
+      if (observedRuns.size !== runSources.length || observedRuns.size !== plan.runs.length ||
+          plan.runs.some(run => !observedRuns.has(run.id))) {
+        return fail("SOURCE_INVALID", "Registered acceptance facts are missing their run sources");
+      }
+    }
+    const raw = await decodeRawRecords(view.project, saved.version); if (!raw.ok) return raw;
+    const observed = await indexedRecordsFromObservation(view, generation, raw.data, plan, configuration, runSources);
+    if (!observed.ok) return observed;
+    const { evidence, check } = observed.data.records;
+    return success({ version: saved.version, command: configuration.acceptanceCommand, plan, publicPlan: saved.publicPlan ?? null,
+      scope: scope.data, evidence, check, mode: "current" });
+  } catch (error) { return caught(error, "readRegisteredAcceptanceView"); }
 }
 
 async function readCurrentRecordsForPlan(project: Protocol.ProjectContext, snapshot: Specs.Snapshot, version: Protocol.VersionId,

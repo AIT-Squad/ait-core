@@ -6,6 +6,7 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 import { VersionMetaSchema, type VersionMeta } from "../doc-model/schemas.js";
@@ -277,13 +278,16 @@ function documentRef(anchor: string): string {
 }
 
 function git(cwd: string, args: readonly string[], options: {
-  input?: string; accepted?: readonly number[];
+  input?: string; accepted?: readonly number[]; indexFile?: string;
 } = {}): { status: number; stdout: string } {
+  const config = [`core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`];
+  if (options.indexFile !== undefined) config.push("core.splitIndex=false");
   const result = runGitSync(cwd, ["--literal-pathspecs", ...args], {
     env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
-    config: [`core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`],
+    config,
     timeoutMs: 120_000,
     ...(options.input === undefined ? {} : { input: options.input }),
+    ...(options.indexFile === undefined ? {} : { indexFile: options.indexFile }),
   });
   if (result.error !== undefined || result.signal !== null || result.status === null ||
     !(options.accepted ?? [0]).includes(result.status)) {
@@ -294,7 +298,7 @@ function git(cwd: string, args: readonly string[], options: {
 }
 
 function gitLine(cwd: string, args: readonly string[], options: {
-  input?: string;
+  input?: string; indexFile?: string;
 } = {}): string {
   const line = git(cwd, args, options).stdout.replace(/\r?\n$/u, "");
   if (line.length === 0 || /[\r\n\0]/u.test(line)) reject("GIT_FAILED", `git ${args[0]} returned an invalid value`, { file: cwd });
@@ -477,10 +481,96 @@ async function prepareCommit(repository: Repository, paths: string[], message: s
   const entries = paths.flatMap((relative) => { const leaf = after.get(relative); return leaf === undefined ? [] : [leaf]; });
   if (files.length === 0) return { commit: repository.state.head, paths, files, created: false, entries };
   const tree = writeTree(repository.cwd, [...after.values()]);
-  const commit = objectId(gitLine(repository.cwd,
+  const commit = commitTree(repository, tree, message);
+  return { commit, paths, files, created: true, entries };
+}
+
+function commitTree(repository: Repository, tree: string, message: string): string {
+  return objectId(gitLine(repository.cwd,
     ["commit-tree", tree, ...(repository.state.head === null ? [] : ["-p", repository.state.head]), "-F", "-"],
     { input: message }), "created commit");
-  return { commit, paths, files, created: true, entries };
+}
+
+async function writeDocumentTree(repository: Repository, paths: string[]): Promise<string> {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ait-docs-index-"));
+  const indexFile = path.join(directory, "index");
+  let preparationError: unknown;
+  try {
+    const head = repository.state.head;
+    git(repository.cwd, ["read-tree", head ?? "--empty"], { indexFile });
+    git(repository.cwd, ["add", "-A", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+      indexFile, input: `${paths.join("\0")}\0`,
+    });
+    return objectId(gitLine(repository.cwd, ["write-tree"], { indexFile }), "created tree");
+  } catch (error) {
+    preparationError = error;
+    throw error;
+  } finally {
+    try {
+      await fs.promises.rm(indexFile, { force: true });
+      await fs.promises.rm(`${indexFile}.lock`, { force: true });
+      await fs.promises.rmdir(directory);
+    } catch (cleanupError) {
+      if (preparationError === undefined) {
+        throw new RepositoryError(failure("WRITE_FAILED", messageOf(cleanupError), { file: indexFile, effect: "partial" }));
+      }
+      throw new RepositoryError(failedAfter(preparationError, issuesOf(cleanupError, indexFile), false));
+    }
+  }
+}
+
+async function prepareDocumentCommit(repository: Repository, paths: string[], message: string): Promise<CommitCandidate> {
+  const head = repository.state.head;
+  if (paths.length === 0) return { commit: head, paths, files: [], created: false, entries: [] };
+  checkOutsidePaths(repository, paths);
+  const before = new Map(readTree(repository.cwd, head).map((leaf) => [leaf.path, leaf]));
+  const trackedDirectories = new Set<string>();
+  for (const relative of before.keys()) {
+    let parent = path.posix.dirname(relative);
+    while (parent !== "." && !trackedDirectories.has(parent)) {
+      trackedDirectories.add(parent);
+      parent = path.posix.dirname(parent);
+    }
+  }
+
+  const batch: string[] = [];
+  for (const relative of paths) {
+    if (trackedDirectories.has(relative)) {
+      reject("REVERT_PRECHECK_FAILED", `Selected document path is a tracked directory: ${relative}`, { file: relative });
+    }
+    for (let parent = path.posix.dirname(relative); parent !== "."; parent = path.posix.dirname(parent)) {
+      if (before.has(parent)) reject("INVALID_PATH", `File/directory conflict: ${relative}`, { file: relative });
+    }
+    const previous = before.get(relative);
+    if (previous !== undefined && previous.mode !== "100644" && previous.mode !== "100755") {
+      reject("REVERT_PRECHECK_FAILED", `Selected document is not a regular tracked file: ${relative}`, { file: relative });
+    }
+    const file = await fileBefore(repository.cwd, relative);
+    if (file.state === "loaded" || previous !== undefined) batch.push(relative);
+  }
+  if (batch.length === 0) return { commit: head, paths, files: [], created: false, entries: [] };
+
+  const tree = await writeDocumentTree(repository, batch);
+  const after = new Map(readTree(repository.cwd, tree).map((leaf) => [leaf.path, leaf]));
+  const changed = new Set<string>();
+  for (const [relative, previous] of before) {
+    const next = after.get(relative);
+    if (previous.oid !== next?.oid || previous.mode !== next.mode || previous.type !== next.type) changed.add(relative);
+  }
+  for (const relative of after.keys()) if (!before.has(relative)) changed.add(relative);
+  const selected = new Set(paths);
+  for (const relative of changed) {
+    if (!selected.has(relative)) {
+      reject("REVERT_PRECHECK_FAILED", `Document candidate would change an unselected path: ${relative}`, { file: relative });
+    }
+  }
+  const files = paths.filter((relative) => changed.has(relative));
+  const entries = paths.flatMap((relative) => {
+    const leaf = after.get(relative);
+    return leaf === undefined ? [] : [leaf];
+  });
+  if (files.length === 0) return { commit: head, paths, files, created: false, entries };
+  return { commit: commitTree(repository, tree, message), paths, files, created: true, entries };
 }
 
 function updateRefs(repository: Repository, commit: string | null, tag?: string): void {
@@ -711,7 +801,7 @@ export async function commitSpecificationCheckpoint(input: CommitSpecificationCh
     const tag = git(docsCwd, ["show-ref", "--verify", "--quiet", `refs/tags/${input.version}`], { accepted: [0, 1] });
     if (tag.status === 0) reject("REVERT_PRECHECK_FAILED", `Document tag already exists: ${input.version}`);
     await workingMetadata(docsCwd, metadataPath, input.version, input.binding.hostCommit);
-    const candidate = await prepareCommit(docs, docsPaths, message);
+    const candidate = await prepareDocumentCommit(docs, docsPaths, message);
     if (candidate.commit === null) reject("SOURCE_INVALID", "Document merge did not produce a commit");
     const metadata = committedMetadata(docsCwd, candidate.commit, metadataPath, input.version, input.binding.hostCommit);
     const docsAnchor = metadata.revert_anchor!.docs_ref;

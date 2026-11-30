@@ -2458,18 +2458,14 @@ describe("unit_schemas | E4 phase metadata", () => {
 });
 
 describe("unit_schemas | indexed retirement decisions", () => {
-  it("binds settled retirement references to the same revisions as complete retirement slices", () => {
-    const { model, active, slices, continuation } = sharedRetirementFixture();
-    const retiring = slices.map((slice) => ({ ...slice, obligations: [] }));
-    const retirementBindings = retiring.map(({ id, sourceRevision, roots, documents, reason }): docModelSchemas.IndexedRetirementBinding => ({
-      id, sourceRevision, roots, reason, obligations: [], documents: documents.map(({ file, version, sha256 }) => ({ file, version, sha256 })),
-    }));
+  function captureRetirementProjection(snapshot: Specs.MutationSnapshot, retiring: Specs.RetiringSlice[]) {
+    const { continuation: _continuation, ...active } = snapshot.semantic;
     const semantic = rehashSnapshot({ ...active, retiring, projection: "indexed/1" });
     const bytes = expectOk(docModelSchemas.encodeRetiringRecord({ schema: "ait-spec-retiring/1", slices: retiring }),
       "encode the settled retirement record");
-    const storage = rehashStorage({ ...model.after.storage, projection: "indexed/1", entries: model.after.storage.entries.map((entry) =>
+    const storage = rehashStorage({ ...snapshot.storage, projection: "indexed/1", entries: snapshot.storage.entries.map((entry) =>
       entry.key.role === "retiring" ? { ...entry, state: "loaded", sha256: rawSha256(bytes), bytes } : entry) });
-    const full = rehashMutation({ ...model.after, semantic, storage });
+    const full = rehashMutation({ ...snapshot, semantic, storage });
     const revisions: docModelSchemas.IndexedRevisions = {
       revision: semantic.revision, storageFingerprint: storage.fingerprint,
       historyFingerprint: expectOk(hashHistory(full.history), "hash full history"), mutationRevision: full.revision,
@@ -2482,6 +2478,16 @@ describe("unit_schemas | indexed retirement decisions", () => {
         before: entry.state === "loaded" ? { state: "loaded", sha256: entry.sha256 } : { state: "absent" } })),
       business: { retiring },
     };
+    return { complete, revisions, bytes };
+  }
+
+  it("binds settled retirement references to the same revisions as complete retirement slices", () => {
+    const { model, slices, continuation } = sharedRetirementFixture();
+    const retiring = slices.map((slice) => ({ ...slice, obligations: [] }));
+    const retirementBindings = retiring.map(({ id, sourceRevision, roots, documents, reason }): docModelSchemas.IndexedRetirementBinding => ({
+      id, sourceRevision, roots, reason, obligations: [], documents: documents.map(({ file, version, sha256 }) => ({ file, version, sha256 })),
+    }));
+    const { complete, revisions } = captureRetirementProjection(model.after, retiring);
     const scoped = { ...complete, business: { retiring: [], retirementBindings: [...retirementBindings].reverse() } };
     const [first, second] = retirementBindings;
     if (first === undefined || second === undefined || first.documents[0] === undefined) {
@@ -2497,7 +2503,7 @@ describe("unit_schemas | indexed retirement decisions", () => {
     for (const view of [complete, scoped, scopedWithMembers, mixed]) {
       expect(expectOk(docModelSchemas.hashIndexedRevisions(view), "hash the captured retirement projection")).toEqual(revisions);
     }
-    expect(expectOk(hashSnapshot(scoped), "hash the scoped semantic snapshot")).toBe(semantic.revision);
+    expect(expectOk(hashSnapshot(scoped), "hash the scoped semantic snapshot")).toBe(revisions.revision);
 
     const label = "indexedView.business.retiring";
     const membersField = "business.retirementBindings.0.chunkIds";
@@ -2515,7 +2521,7 @@ describe("unit_schemas | indexed retirement decisions", () => {
         "USAGE_ERROR", { field: membersField }],
       ["missing root member", { retiring: [], retirementBindings: [{ ...first, chunkIds: [] }] },
         "USAGE_ERROR", { field: membersField }],
-      ["delivery obligation", { retiring: [], retirementBindings: [{ ...first,
+      ["delivery obligation without its original source", { retiring: [], retirementBindings: [{ ...first,
         obligations: [{ owner: MODEL_ROOT, target: MODEL_SOURCE, evidenceId: null }] }] },
         "USAGE_ERROR", { field: "business.retirementBindings.0.obligations" }],
       ["nested document body", { retiring: [], retirementBindings: [{ ...first, documents: retiring[0]!.documents }] },
@@ -2531,6 +2537,78 @@ describe("unit_schemas | indexed retirement decisions", () => {
     for (const [before, after] of [[scoped, complete], [complete, scoped]] as const) {
       expect(expectFailure(docModelSchemas.materializeIndexedSpecStorage({ before, after }), "reference-only materialization"))
         .toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({ field: "retiring" })] } });
+    }
+  });
+
+  it("binds deleted artifacts to their original owners in the compact retirement projection", () => {
+    const { storage, slices, continuation, changedContinuation } = sharedRetirementFixture();
+    const archive = slices.find(({ id }) => id === continuation.origins[0]?.sourceSliceId);
+    if (archive === undefined) throw new Error("Expected the original slice shared by the selected retirements");
+    const originals = changedContinuation.resolutions.map(({ retirement: { tddRoot, target } }) => {
+      const artifact = archive.artifacts.find(({ owner, target: originalTarget }) => owner === tddRoot && originalTarget === target);
+      const root = archive.chunks.find(({ id, role }) => id === tddRoot && role === "root");
+      const document = archive.documents.find(({ file }) => file === root?.file);
+      const range = document?.chunks.find(({ id }) => id === tddRoot);
+      if (artifact?.tdd === undefined || root === undefined || artifact.tdd !== root.file || range === undefined) {
+        throw new Error("Expected the indexed source of the original retired owner " + tddRoot);
+      }
+      expect(root.source.sha256).toBe(range.sha256);
+      return { obligation: { owner: artifact.owner, target, evidenceId: null }, source: root.source };
+    });
+    expect(originals.map(({ obligation }) => obligation.target).sort()).toEqual([MODEL_SOURCE, "src/storage.ts"]);
+    const obligations = originals.map(({ obligation }) => obligation);
+    const obligationSources = originals.map(({ source }) => source);
+    const retiring = slices.map((slice) => ({ ...slice, obligations: slice === archive ? obligations : [] }));
+    const { complete, revisions, bytes } = captureRetirementProjection(storage.after, retiring);
+    const { id, sourceRevision, roots, reason } = archive;
+    const documents = archive.documents.map(({ file, version, sha256 }) => ({ file, version, sha256 }));
+    const binding: docModelSchemas.IndexedRetirementBinding = { id, sourceRevision, roots, reason, documents,
+      obligations, obligationSources: [...obligationSources].reverse(), chunkIds: archive.chunks.map(({ id }) => id) };
+    const makeScoped = (retirementBinding: docModelSchemas.IndexedRetirementBinding) => ({ ...complete,
+      business: { retiring: retiring.filter((slice) => slice.id !== archive.id), retirementBindings: [retirementBinding] },
+    });
+    const scoped = makeScoped(binding);
+    expect(expectOk(docModelSchemas.hashIndexedRevisions(complete), "complete settled obligations")).toEqual(revisions);
+    expect(expectOk(docModelSchemas.hashIndexedRevisions(scoped), "compact settled obligations")).toEqual(revisions);
+    expect(expectOk(hashSnapshot(scoped), "scoped semantic identity with obligations")).toBe(revisions.revision);
+    expect(expectOk(hashSnapshot({ ...scoped, business: { ...scoped.business,
+      retirementBindings: [{ ...binding, obligations: [], obligationSources: [] }],
+    } }), "semantic identity with omitted obligations")).not.toBe(revisions.revision);
+    const persisted = JSON.parse(Buffer.from(bytes).toString("utf8")) as { slices: { id: string }[] };
+    expect(persisted.slices.find((slice) => slice.id === id)).toEqual({ id, sourceRevision, roots, reason,
+      files: documents.map(({ file }) => file).sort(),
+      obligations: [...obligations].sort((left, right) => left.owner < right.owner ? -1 : 1),
+    });
+
+    const [first, second] = originals;
+    if (first === undefined || second === undefined) throw new Error("Expected two distinct original owners");
+    const { obligation, source } = first;
+    const sourceField = "business.retirementBindings.0.obligationSources.0";
+    const obligationField = "indexedView.business.retiring.obligations";
+    const location = { file: obligation.target, chunk: obligation.owner };
+    const foreignOwner = "[TDD]-foreign";
+    for (const [name, patch, code, issue] of [
+      ["duplicate obligation", { obligations: [obligation, obligation], obligationSources: [source, source] },
+        "SOURCE_INVALID", { field: obligationField }],
+      ["duplicate original source", { obligationSources: [source, source] }, "SOURCE_INVALID", { field: obligationField }],
+      ["duplicate target", { obligations: [obligation, { ...second.obligation, target: obligation.target }] },
+        "SOURCE_INVALID", { file: obligation.target, chunk: [obligation.owner, second.obligation.owner].sort()[1] }],
+      ["unselected owner", { obligations: [{ ...obligation, owner: foreignOwner }, second.obligation],
+        obligationSources: [{ ...source, chunk: foreignOwner }, second.source] },
+        "SOURCE_INVALID", { file: obligation.target, chunk: foreignOwner }],
+      ["unselected original file", { obligationSources: [{ ...source, file: "tdd/[TDD]-foreign.md" }, second.source] },
+        "SOURCE_INVALID", location],
+      ["wrong original version", { obligationSources: [{ ...source, version: { kind: "version", id: "v9.9" } }, second.source] },
+        "SOURCE_INVALID", location],
+      ["malformed source digest", { obligationSources: [{ ...source, sha256: "invalid" }, second.source] },
+        "USAGE_ERROR", { field: sourceField + ".sha256" }],
+      ["unexpected source body", { obligationSources: [{ ...source, content: "inline text" }, second.source] },
+        "USAGE_ERROR", { field: sourceField }],
+    ] as const) {
+      const invalid = makeScoped({ ...binding, ...patch } as unknown as docModelSchemas.IndexedRetirementBinding);
+      expect(expectFailure(docModelSchemas.hashIndexedRevisions(invalid), name)).toMatchObject({
+        code, details: { effect: "none", issues: [expect.objectContaining(issue)] },
+      });
     }
   });
 

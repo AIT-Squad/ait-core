@@ -22,6 +22,7 @@ const isolatedEnvironmentKeys = [
   "GIT_ASKPASS",
   "SSH_ASKPASS",
   "GIT_TEMPLATE_DIR",
+  "GIT_INDEX_FILE",
 ] as const;
 
 let previousEnvironment = new Map<string, string | undefined>();
@@ -213,6 +214,7 @@ beforeEach(() => {
   process.env.GIT_ASKPASS = "";
   process.env.SSH_ASKPASS = "";
   delete process.env.GIT_TEMPLATE_DIR;
+  delete process.env.GIT_INDEX_FILE;
 });
 
 afterEach(async () => {
@@ -412,6 +414,49 @@ describe("unit_git_worker", () => {
     expect(withInput.stdout.trim()).toBe(expected);
     expect(following.status).toBe(0);
     expect(following.stdout).toBe("");
+  });
+
+  it("uses the temporary index only on calls that explicitly select it", () => {
+    const repository = makeRepository();
+    const indexDirectory = makeTemporaryDirectory();
+    const indexFile = path.join(indexDirectory, "approved-index");
+    const inheritedIndex = path.join(indexDirectory, "inherited-index");
+    const environmentIndex = path.join(indexDirectory, "environment-index");
+    const approvedFiles = ["approved one.txt", "approved 中文.txt"];
+    const outsideFile = "outside.txt";
+    for (const file of approvedFiles) {
+      fs.writeFileSync(path.join(repository, file), file + "\n", "utf8");
+    }
+    fs.writeFileSync(path.join(repository, outsideFile), "staged content\n", "utf8");
+    nativeGit(repository, ["add", "--", outsideFile]);
+    fs.writeFileSync(path.join(repository, outsideFile), "working content\n", "utf8");
+    const normalIndex = path.join(repository, ".git", "index");
+    const indexBefore = fs.readFileSync(normalIndex);
+    const worktreeFiles = ["alpha.txt", ...approvedFiles, outsideFile];
+    const worktreeBefore = worktreeFiles.map((file) => fs.readFileSync(path.join(repository, file)));
+    const normalListing = { status: 0, stdout: "alpha.txt\0outside.txt\0" };
+
+    process.env.GIT_INDEX_FILE = inheritedIndex;
+    expect(runGitSync(repository, ["ls-files", "-z"])).toMatchObject(normalListing);
+
+    const options = { indexFile, env: { GIT_INDEX_FILE: environmentIndex } };
+    const initialized = runGitSync(repository, ["read-tree", "HEAD"], options);
+    expect(initialized.status, initialized.stderr || initialized.error?.message).toBe(0);
+    const staged = runGitSync(repository, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+      ...options,
+      input: approvedFiles.join("\0") + "\0",
+    });
+    expect(staged.status, staged.stderr || staged.error?.message).toBe(0);
+    expect(runGitSync(repository, ["ls-files", "-z"], { indexFile })).toMatchObject({
+      status: 0,
+      stdout: ["alpha.txt", ...approvedFiles].join("\0") + "\0",
+    });
+    expect(fs.existsSync(inheritedIndex)).toBe(false);
+    expect(fs.existsSync(environmentIndex)).toBe(false);
+
+    expect(runGitSync(repository, ["ls-files", "-z"])).toMatchObject(normalListing);
+    expect(fs.readFileSync(normalIndex)).toEqual(indexBefore);
+    expect(worktreeFiles.map((file) => fs.readFileSync(path.join(repository, file)))).toEqual(worktreeBefore);
   });
 
   it("preserves quiet nonzero exit status with empty diagnostics", () => {

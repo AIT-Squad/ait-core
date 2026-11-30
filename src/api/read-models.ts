@@ -388,11 +388,15 @@ function pendingScopes(snapshot: Specs.Snapshot, lifecycle: { pending: Protocol.
   return [...unique.values()];
 }
 
-export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapshot: Specs.Snapshot): AcceptanceStatus {
-  const direct = snapshot.graphSchema === "ait-specgraph/2";
+/** Direct TEST graphs only need their verified format and the observed acceptance view. */
+export function projectAcceptanceStatus(
+  view: Acceptance.AcceptanceView,
+  source: Specs.Snapshot | { graphSchema: "ait-specgraph/2" },
+): AcceptanceStatus {
+  const legacySnapshot = source.graphSchema === "ait-specgraph/2" ? null : source;
   const required = view.scope.targets.flatMap((target) => target.requiredRuns.map((run) => ({
     id: run.id, test_chunk: target.id, scenario_chunk: run.scenario,
-    ...(direct ? {} : { test_tdd_root: testTddRoot(snapshot, run.testTdd) }),
+    ...(legacySnapshot === null ? {} : { test_tdd_root: testTddRoot(legacySnapshot, run.testTdd) }),
   })));
   const historical = view.mode === "historical";
   const uncovered = required.filter((run) => {
@@ -407,7 +411,7 @@ export function projectAcceptanceStatus(view: Acceptance.AcceptanceView, snapsho
     return latest === undefined || latest.status !== "passed" || expected === undefined || latest.sourceFingerprint !== expected;
   }).map((run) => run.id);
   const { publicPlan } = view;
-  const plan = direct && publicPlan !== null && view.plan !== null
+  const plan = legacySnapshot === null && publicPlan !== null && view.plan !== null
     ? { ...publicPlan, runs: publicPlan.runs.map((run) => ({ ...run,
       after: [...(view.plan!.after.find((entry) => entry.run === run.id)?.prerequisites ?? run.after)] })) }
     : publicPlan;

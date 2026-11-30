@@ -674,6 +674,65 @@ async function configureSchedule(fixture: Fixture, settings: Record<string, { af
   return configured.plan!;
 }
 
+async function withoutSpecBodyReads<T>(fixture: Fixture, operation: string, invoke: () => Promise<T>,
+  untilTestStarts?: { runs: AcceptancePlan["runs"]; expectedFirst: readonly string[] }): Promise<T> {
+  const docsRepository = path.dirname(fixture.project.docsRoot);
+  const readFile = vi.spyOn(fs.promises, "readFile");
+  const readFileSync = vi.spyOn(fs, "readFileSync");
+  const open = vi.spyOn(fs.promises, "open");
+  let firstStart: { runId: string; readFileCalls: number; readFileSyncCalls: number; openCalls: number } | undefined;
+  const observeTestStart = () => {
+    if (untilTestStarts === undefined) return;
+    const childProcesses = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+    const realSpawn = childProcesses.spawn;
+    return vi.spyOn(childProcesses, "spawn").mockImplementation((executable, args, options) => {
+      const child = realSpawn(executable, args, options);
+      const shellCommand = Array.isArray(args) ? args.at(-1) : undefined;
+      // cmd.exe receives outer quotes when the configured shell command is dispatched.
+      const run = untilTestStarts.runs.find(({ command }) => command !== undefined &&
+        (shellCommand === command || process.platform === "win32" && shellCommand === '"' + command + '"'));
+      if (options?.cwd === fixture.project.cwd && run !== undefined) {
+        child.once("spawn", () => {
+          firstStart ??= { runId: run.id, readFileCalls: readFile.mock.calls.length,
+            readFileSyncCalls: readFileSync.mock.calls.length, openCalls: open.mock.calls.length };
+        });
+      }
+      return child;
+    });
+  };
+  const spawn = observeTestStart();
+  syncBuiltinESMExports();
+  try {
+    const result = await invoke();
+    if (untilTestStarts !== undefined) {
+      expect(untilTestStarts.expectedFirst, operation + " must start an expected approved TEST process").toContain(firstStart?.runId);
+    }
+    // Include ranged reads and stop observing confirmation once its first TEST has started.
+    const readOpens = open.mock.calls.slice(0, firstStart?.openCalls).filter(([, flags]) => typeof flags === "string"
+      ? /r|\+/.test(flags)
+      : flags === undefined || (flags & fs.constants.O_WRONLY) === 0);
+    const reads = [
+      ...readFile.mock.calls.slice(0, firstStart?.readFileCalls),
+      ...readFileSync.mock.calls.slice(0, firstStart?.readFileSyncCalls),
+      ...readOpens,
+    ].flatMap(([file]) => {
+      const name = typeof file === "string" ? file : file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString() : null;
+      if (name === null) return [];
+      const relative = path.relative(docsRepository, name).split(path.sep).join("/");
+      return !relative.startsWith("../") && !path.isAbsolute(relative) && /(?:^|\/)(?:prd|fsd|tdd)\/.*\.md$/i.test(relative)
+        ? [relative] : [];
+    });
+    expect(reads, operation + " should read no current or historical specification bodies").toEqual([]);
+    return result;
+  } finally {
+    spawn?.mockRestore();
+    open.mockRestore();
+    readFileSync.mockRestore();
+    readFile.mockRestore();
+    syncBuiltinESMExports();
+  }
+}
+
 function publicConfirm(fixture: Fixture): Promise<VersionConfirmResult> {
   return executeOperation(fixture.project.cwd, "version.confirm", { version: VERSION }) as Promise<VersionConfirmResult>;
 }
@@ -1146,7 +1205,7 @@ describe("module_acceptance_acceptance_tests", () => {
         id, test_chunk: target, scenario_chunk: scenario,
       }))));
       for (const run of publicShow.layered.required_runs) expect(run).not.toHaveProperty("test_tdd_root");
-      failure(await confirmVersion({ project: fixture.project, version: VERSION, accepted: true }), "ACCEPTANCE_PLAN_REQUIRED");
+      await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_PLAN_REQUIRED" });
 
       const configuredRuns: AcceptancePlan["runs"] = expected.map(({ id, target, targetFile }) => ({
         id, testChunkId: target, command: [process.execPath, path.join(fixture.project.cwd, targetFile), id]
@@ -1155,12 +1214,17 @@ describe("module_acceptance_acceptance_tests", () => {
       const savePlan = (runs: AcceptancePlan["runs"]) => executeOperation(fixture.project.cwd, "acceptance.set", {
         command: "explicit direct TEST commands", plan: { protocol: "spec-evolution/1", version: VERSION, runs },
       });
-      for (const invalid of [configuredRuns.slice(1), [...configuredRuns, configuredRuns[0]!],
+      await expect(savePlan(configuredRuns.slice(1))).rejects.toMatchObject({ code: "ACCEPTANCE_PLAN_INVALID" });
+      for (const invalid of [[...configuredRuns, configuredRuns[0]!],
+        configuredRuns.map((run) => run.id === "unit_engine" ? { ...run, testChunkId: leaf.test } : run),
         configuredRuns.map((run) => run.id === "unit_engine" ? { ...run, after: ["module_parent"] } : run)]) {
         await expect(savePlan(invalid)).rejects.toMatchObject({ code: "ACCEPTANCE_PLAN_INVALID" });
       }
+      const registration = await withoutSpecBodyReads(fixture, "acceptance.set", () => savePlan(configuredRuns));
+      expect(registration).toMatchObject({ layered: { plan: {
+        version: VERSION, runs: configuredRuns.map((run, index) => ({ ...run, after: expected[index]!.prerequisites })),
+      }, evidence: [] } });
       expect(events(fixture)).toEqual([]);
-      await savePlan(configuredRuns);
       const configured = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "direct TEST file plan");
       expect(configured.check).toMatchObject({ passed: true, issues: [] });
       if (configured.plan === null) throw new Error("Direct TEST plan was not saved");
@@ -1176,7 +1240,8 @@ describe("module_acceptance_acceptance_tests", () => {
       try {
         const absent = failure(await Acceptance.readAcceptanceSources({ project: fixture.project, version: VERSION, configuredRuns: plan.runs }), "SOURCE_MISSING");
         expect(absent.error).toContain(leaf.artifact);
-        failure(await confirmVersion({ project: fixture.project, version: VERSION, accepted: true }));
+        await expect(savePlan(configuredRuns)).rejects.toMatchObject({ code: "SOURCE_MISSING" });
+        await expect(publicConfirm(fixture)).rejects.toThrow();
         expect(events(fixture)).toEqual([]);
       } finally {
         fs.writeFileSync(leafFile, leafBytes);
@@ -1195,9 +1260,11 @@ describe("module_acceptance_acceptance_tests", () => {
       const fail = path.join(fixture.project.cwd, "fail-module_leaf");
       fs.writeFileSync(skip, "temporarily skip the bound unit\n");
       fs.writeFileSync(fail, "temporarily fail the bound leaf scene\n");
-      await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: { issues: expect.arrayContaining([
-        expect.objectContaining({ code: "ACCEPTANCE_SKIPPED" }),
-      ]) } });
+      await withoutSpecBodyReads(fixture, "first version.confirm", async () => {
+        await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: { issues: expect.arrayContaining([
+          expect.objectContaining({ code: "ACCEPTANCE_SKIPPED" }),
+        ]) } });
+      }, { runs: configuredRuns, expectedFirst: ["unit_engine", "unit_normalizer"] });
       assertRunEvents(fixture, plan, beforeConfirmation, ["unit_engine", "unit_normalizer"], "parallel");
       const skipped = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "direct skip and blocked successors");
       expect(skipped.check.passed).toBe(false);
@@ -1215,9 +1282,11 @@ describe("module_acceptance_acceptance_tests", () => {
 
       fs.unlinkSync(skip);
       const beforeLeaf = events(fixture);
-      await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: { issues: expect.arrayContaining([
-        expect.objectContaining({ code: "ACCEPTANCE_FAILED", message: expect.stringContaining("23") }),
-      ]) } });
+      await withoutSpecBodyReads(fixture, "version.confirm retry with failing leaf", async () => {
+        await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: { issues: expect.arrayContaining([
+          expect.objectContaining({ code: "ACCEPTANCE_FAILED", message: expect.stringContaining("23") }),
+        ]) } });
+      }, { runs: configuredRuns, expectedFirst: ["unit_normalizer"] });
       assertRunEvents(fixture, plan, beforeLeaf, ["unit_normalizer", "module_leaf", "module_leaf_contract"], "parallel");
       const failed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "direct leaf failure and blocked parent");
       const priorIds = new Set(skipped.evidence.map(({ id }) => id));
@@ -1240,7 +1309,9 @@ describe("module_acceptance_acceptance_tests", () => {
       fs.unlinkSync(fail);
       const beforeParent = events(fixture);
       const retained = [...skippedEvidence, ...retryEvidence].filter(({ status }) => status === "passed");
-      const confirmed = await assertPublicConfirmation(fixture, plan, await publicConfirm(fixture), retained);
+      const result = await withoutSpecBodyReads(fixture, "version.confirm retry after repair", () => publicConfirm(fixture),
+        { runs: configuredRuns, expectedFirst: ["module_leaf"] });
+      const confirmed = await assertPublicConfirmation(fixture, plan, result, retained);
       assertRunEvents(fixture, plan, beforeParent, ["module_leaf", "module_parent", "root_dogfood", "root_system_contract"], "parallel");
       for (const event of events(fixture)) {
         expect(event.cwd).toBe(fixture.project.cwd);

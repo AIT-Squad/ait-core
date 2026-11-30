@@ -1,6 +1,7 @@
-import type { Specs } from "../doc-model/schemas.js";
+import type { IndexedView, Specs, VersionMeta } from "../doc-model/schemas.js";
 import * as Acceptance from "../evidence/acceptance.js";
 import type { InterfaceReviewStatus, InterfaceReviewSubmission } from "../evidence/interface-review.js";
+import { readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { bindArtifactCommit } from "../init/repository-history.js";
 import {
@@ -10,10 +11,13 @@ import {
 import type * as Protocol from "../protocol/types.js";
 import { checkMigrationArtifactClosure } from "../specgraph/model.js";
 import {
+  effectiveVersionBatches,
   evaluateFinalInvocation,
   finalConfirmationToken,
   prepareFinalConfirmation,
   prepareVersionProgress,
+  readLayerConfirmations,
+  readVersionChangeSource,
   saveFinalConfirmation,
   type ConfirmedVersionResult,
   type ConfirmVersionInput,
@@ -155,6 +159,88 @@ export async function confirmLayer(
   });
 }
 
+/** Confirmed design and retained change sources are checked against the caller's actual index. */
+export async function checkIndexedFinalLayerConfirmations(
+  view: IndexedView,
+  state: LayerWorkingState,
+  meta: VersionMeta,
+): Protocol.AsyncResult<null> {
+  const { project, version, graph, index, history } = view;
+  if (version.kind !== "version" || version.id !== state.version || version.id !== meta.version ||
+      meta.lifecycle?.mutationRevision !== view.mutationRevision) {
+    return finalLayerFailure("STALE_INPUT", "Layer confirmation observation differs from the current version", { field: "version" });
+  }
+  const committed = effectiveVersionBatches({ meta, history });
+  if (!committed.ok) return committed;
+  const effectiveLayers = new Set(committed.data.map(({ validation }) => validation.stage));
+  const confirmations = state.confirmations ?? [];
+  const latestByLayer = new Map(confirmations.map((record) => [record.layer, record]));
+  const invalidated = new Set(confirmations.filter(({ invalidated }) => invalidated).map(({ id }) => id));
+  const documents = new Set(index.documents.map(({ file }) => file));
+  const hashes = new Map(index.chunks.map(({ id, range }) => [id, range.sha256]));
+  const artifacts = new Map(graph.artifacts.map(({ owner, target }) => [owner, target]));
+
+  for (const layer of ["prd", "fsd", "tdd"] as const) {
+    const latest = latestByLayer.get(layer);
+    if (latest?.invalidated) {
+      return finalLayerFailure("CONFIRMATION_REQUIRED", "A layer's most recent confirmation was invalidated", { field: layer });
+    }
+    if (latest === undefined) {
+      return finalLayerFailure("CONFIRMATION_REQUIRED", "A layer has no effective confirmed design", { field: layer });
+    }
+    const recorded = await readLayerConfirmations({ project, version: version.id, layer, projection: "identities" }, view);
+    if (!recorded.ok) return recorded;
+    if (!recorded.data.some(({ id, afterRevision }) => id === latest.id && afterRevision === latest.afterRevision)) {
+      return finalLayerFailure("CONFIRMATION_REQUIRED", "A layer has no effective confirmed design", { field: layer });
+    }
+
+    const nodes = graph.nodes.filter((node) => node.layer === layer);
+    const files = new Set(nodes.map(({ file }) => file));
+    const retained = state.acceptedFiles.filter((entry) => entry.layer === layer && entry.retainedEpoch === state.epochs[layer] &&
+      files.has(entry.file) && documents.has(entry.file) && !entry.confirmationIds?.some((id) => invalidated.has(id)));
+    if (!effectiveLayers.has(layer) && (state.originalRequest === null || retained.length === 0)) {
+      return finalLayerFailure("CONFIRMATION_REQUIRED", "A layer has no effective confirmed design", { field: layer });
+    }
+    for (const { source } of retained) {
+      if (source.selection === undefined) continue;
+      const raw = await readBytes({ scope: { root: project.cwd }, path: source.path });
+      if (!raw.ok) return raw;
+      if (raw.data.state === "absent") {
+        return finalLayerFailure("SOURCE_MISSING", "Actual specification change record is missing", { file: source.path });
+      }
+      if (raw.data.state === "unreadable") {
+        return finalLayerFailure("READ_FAILED", raw.data.issue.message, { file: source.path });
+      }
+      if (raw.data.sha256 !== source.sha256) {
+        return finalLayerFailure("SOURCE_INVALID", "Accepted decision reference differs from its actual change record", { file: source.path });
+      }
+    }
+    if (nodes.length === 0 || latest.afterRevision === view.revision) continue;
+
+    const original = await readVersionChangeSource({ project, version: version.id, current: view,
+      revision: latest.afterRevision, projection: "graph", files: [...files] });
+    if (!original.ok) return original;
+    const sources = new Map(original.data.chunks.map((chunk) => [chunk.id, chunk]));
+    const sourceArtifacts = new Map(original.data.artifacts.map(({ owner, target }) => [owner, target]));
+    for (const node of nodes) {
+      const source = sources.get(node.id);
+      if (source?.file === node.file && source.layer === node.layer && source.role === node.role &&
+          source.containingChunk === node.containingChunk && source.source.sha256 === hashes.get(node.id) &&
+          sourceArtifacts.get(node.id) === artifacts.get(node.id)) continue;
+      return finalLayerFailure("CONFIRMATION_REQUIRED", "A layer has no effective confirmed design", {
+        field: layer, file: node.file, chunk: node.id,
+      });
+    }
+  }
+  return { ok: true, data: null };
+}
+
+function finalLayerFailure(code: Protocol.ErrorCode, message: string,
+  location: Pick<Protocol.Issue, "field" | "file" | "chunk">): Protocol.Failure {
+  return { ok: false, code, error: message,
+    details: { issues: [{ code, message, severity: "block", ...location }], retryable: false, effect: "none" } };
+}
+
 export function confirmVersion(
   input: ConfirmVersionInput & { includeObservation: true },
 ): Protocol.AsyncResult<ConfirmedVersionResult>;
@@ -197,7 +283,7 @@ export async function confirmVersion(
 
     const evaluated = await evaluateFinalInvocation({ project, version, facts, outcome });
     if (!evaluated.ok) return failed(evaluated);
-    const { source, fingerprint, confirmation } = evaluated.data;
+    const { source, fingerprint, confirmation, snapshot, generationEnforcement } = evaluated.data;
 
     const bound = await bindArtifactCommit({ project, paths: facts.artifactPaths, message: "ait: confirm " + version + " artifacts" });
     if (!bound.ok) return failed(bound);
@@ -226,9 +312,9 @@ export async function confirmVersion(
         ...result,
         observed: {
           artifactCount: facts.artifactPaths.length,
-          snapshot: facts.snapshot.semantic,
+          snapshot,
           acceptance,
-          generationEnforcement: facts.snapshot.policy.configuredPolicy.generationReceipts,
+          generationEnforcement,
         },
       },
     };

@@ -1358,9 +1358,11 @@ export interface Graph {
   dependencyUses: Specs.Snapshot["dependencyUses"];
 }
 
-/** Verified source identities for a settled retirement with no delivery obligations. */
+/** Verified original identities for a settled retirement. */
 export type IndexedRetirementBinding = Pick<Specs.RetiringSlice, "id" | "sourceRevision" | "roots" | "reason"> & {
-  obligations: [];
+  obligations: Specs.RetiringSlice["obligations"];
+  /** Original owner chunk identities verified against the historical index. */
+  obligationSources?: Protocol.Source[] | undefined;
   documents: MigrationSourceReference[];
   /** Members of the selected historical documents, verified against the source index. */
   chunkIds?: Protocol.ChunkId[] | undefined;
@@ -4640,13 +4642,17 @@ const migrationSourceReferenceRaw = strictObj({
   sha256: specsSha256,
 });
 const indexedRetirementBindingRaw = specsRetiringSliceRaw.pick({
-  id: true, sourceRevision: true, roots: true, reason: true,
+  id: true, sourceRevision: true, roots: true, reason: true, obligations: true,
 }).extend({
-  obligations: z.tuple([]),
+  obligationSources: z.array(specsSourceRaw).optional(),
   documents: z.array(migrationSourceReferenceRaw),
   // Keep the chunk parser's ID grammar without a runtime dependency on the parser.
   chunkIds: z.array(z.string().regex(/^\[(PRD|FSD|TDD)\]-[a-z0-9_]+(-[a-z0-9_]+)*(:[A-Za-z0-9_]+)?$/)).optional(),
-}).superRefine(({ chunkIds, roots }, context) => {
+}).superRefine(({ chunkIds, roots, obligations, obligationSources }, context) => {
+  if (obligations.length !== (obligationSources?.length ?? 0)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["obligations"],
+      message: "Each indexed retirement obligation requires one original owner source" });
+  }
   if (chunkIds === undefined) return;
   const members = new Set(chunkIds);
   if (members.size !== chunkIds.length) {
@@ -5504,7 +5510,11 @@ function indexedRetirementBinding(business: IndexedBusiness): Protocol.Result<Re
   if (!slices.ok) return slices;
   const projected: Record<string, unknown>[] = [];
   const sources = bindings.length === 0 ? undefined : new Map<string, string>();
-  for (const { id, sourceRevision, roots, documents, reason, obligations } of slices.data) {
+  const compactTargets = bindings.some(({ obligations }) => obligations.length !== 0)
+    ? new Set(business.retiring.flatMap(({ obligations }) => obligations.map(({ target }) => projectPathIdentity(target))))
+    : undefined;
+  for (const slice of slices.data) {
+    const { id, sourceRevision, roots, documents, reason, obligations } = slice;
     const files = canonicalDocuments(documents, label + ".documents");
     if (!files.ok) return files;
     if (sources !== undefined) {
@@ -5523,6 +5533,26 @@ function indexedRetirementBinding(business: IndexedBusiness): Protocol.Result<Re
     const targets = sortUniqueBy(obligations, (item) => identityKey([item.owner, item.target]),
       (left, right) => compareFields([left.owner, left.target], [right.owner, right.target]), label + ".obligations");
     if (!targets.ok) return targets;
+    if (!("chunks" in slice) && compactTargets !== undefined && targets.data.length !== 0) {
+      const originalOwners = new Set(identities.data);
+      const originalDocuments = new Map(files.data.map((document) => [document.file, document]));
+      const obligationSources = new Map(slice.obligationSources?.map((source) => [source.chunk, source]));
+      if (obligationSources.size !== targets.data.length) {
+        return specsFailure("SOURCE_INVALID", "Indexed retirement requires a unique source for each obligation owner", label + ".obligations");
+      }
+      for (const { owner, target } of targets.data) {
+        const source = obligationSources.get(owner);
+        const document = source === undefined ? undefined : originalDocuments.get(source.file);
+        const targetKey = projectPathIdentity(target);
+        if (!originalOwners.has(owner) || source === undefined || document === undefined ||
+            !source.file.startsWith("tdd/") || !sameVersion(source.version, document.version) ||
+            !isCanonicalProjectPath(target) || compactTargets.has(targetKey)) {
+          return indexedSourceFailure("SOURCE_INVALID", "Indexed retirement obligation does not match a unique original TDD owner and target", { file: target, chunk: owner });
+        }
+        obligationSources.delete(owner);
+        compactTargets.add(targetKey);
+      }
+    }
     projected.push({ id, sourceRevision, roots: identities.data, reason, obligations: targets.data,
       documents: files.data.map(({ file, sha256, version }) => ({ file, sha256, version })) });
   }

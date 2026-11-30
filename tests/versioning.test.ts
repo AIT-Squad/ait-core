@@ -46,7 +46,15 @@ vi.mock("node:child_process", async (importOriginal) => {
       fixStdin(argsOrOptions as Record<string, unknown>),
     );
   }) as typeof original.spawnSync;
-  return { ...original, default: original, spawnSync: spawnSyncPatched };
+  const { createRequire } = await import("node:module");
+  const native: typeof original = createRequire(import.meta.url)("node:child_process");
+  return {
+    ...original,
+    default: original,
+    spawnSync: spawnSyncPatched,
+    // Read the native export at call time so the in-process TEST observer sees mocked imports too.
+    get spawn() { return native.spawn; },
+  };
 });
 
 const ioFail = vi.hoisted(() => ({ failAfter: -1, calls: 0, failBindings: false }));
@@ -14555,6 +14563,7 @@ afterEach(async () => {
   });
   it("reads direct file owners and sparse changes from the selected working and merged graphs", { timeout: 180_000 }, async () => {
     await fixture(async ({ root, home, project }) => {
+      const childProcess: typeof import("node:child_process") = createRequire(import.meta.url)("node:child_process");
       const prd = "[PRD]-readview_roles", requirement = prd + ":format";
       const parent = "[FSD]-readview_roles", parentDuty = parent + ":display", parentTest = parent + ":TEST";
       const leaf = "[FSD]-readview_roles-display", leafDuty = leaf + ":format", leafTest = leaf + ":TEST";
@@ -14747,12 +14756,67 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(currentRuns).toEqual(expect.arrayContaining(requiredRuns));
       expect(currentRuns).toHaveLength(runs.length);
       expect(currentRuns?.every((run) => !Object.hasOwn(run, "test_tdd_root"))).toBe(true);
-      const configure = (version: string) => executeOperation(root, "acceptance.set", { command: "node", plan: {
-        protocol: "spec-evolution/1", version,
-        runs: runs.map(({ id, testChunkId, target }) => ({ id, testChunkId, command: '"' + process.execPath + '" "' + target + '"' })),
-      } });
+      const commands = runs.map(({ id, testChunkId, target }) => ({
+        id, testChunkId, command: '"' + process.execPath + '" "' + target + '"',
+      }));
+      const testRunByCommand = new Map(commands.map(({ command, id }) => [command, id]));
+      const specBodyPath = (file: unknown): string | null => {
+        const name = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString("utf8") : file;
+        if (typeof name !== "string") return null;
+        const relative = path.relative(root, path.resolve(root, name)).split(path.sep).join("/");
+        return /^project-docs\/(?:(?:docs|versions\/v\d+\.\d+)\/(?:prd|fsd|tdd)\/|\.meta\/spec-lifecycle\/v\d+\.\d+\/documents\/).+\.md$/iu.test(relative) ? relative : null;
+      };
+      const observeSelection = async <T>(label: string, action: () => Promise<T>, firstRun?: string): Promise<T> => {
+        const reads = vi.spyOn(fsDefault.promises, "readFile");
+        const opens = vi.spyOn(fsDefault.promises, "open");
+        const syncReads = vi.spyOn(fsDefault, "readFileSync");
+        const syncOpens = vi.spyOn(fsDefault, "openSync");
+        const starts = vi.spyOn(childProcess, "spawn");
+        syncBuiltinESMExports();
+        let result: T;
+        let launches: Array<{ run: string; order: number }>;
+        let specifications: string[];
+        try {
+          result = await action();
+          launches = starts.mock.calls.flatMap(([, args, options], index) => {
+            const argument = Array.isArray(args) ? args.at(-1) : undefined;
+            if (argument === undefined || typeof options?.cwd !== "string" || path.relative(root, options.cwd) !== "") return [];
+            const run = testRunByCommand.get(argument) ?? testRunByCommand.get(argument.slice(1, -1));
+            return run === undefined ? [] : [{ run, order: starts.mock.invocationCallOrder[index]! }];
+          });
+          const before = launches[0]?.order ?? Infinity;
+          specifications = [reads, opens, syncReads, syncOpens].flatMap((spy) => spy.mock.calls.flatMap(([file], index) => {
+            const relative = specBodyPath(file);
+            return relative !== null && spy.mock.invocationCallOrder[index]! < before ? [relative] : [];
+          }));
+        } finally {
+          starts.mockRestore(); syncOpens.mockRestore(); syncReads.mockRestore(); opens.mockRestore(); reads.mockRestore();
+          syncBuiltinESMExports();
+        }
+        expect(specifications, label + " reads before the first TEST launch").toEqual([]);
+        expect(launches[0]?.run, label + " first TEST launch").toBe(firstRun);
+        return result;
+      };
+      const configure = (version: string) => observeSelection("register " + version, async () => {
+        const configured = await executeOperation(root, "acceptance.set", { command: "node", plan: {
+          protocol: "spec-evolution/1", version, runs: commands,
+        } });
+        const after = new Map([
+          ["readview_unit", []], ["readview_leaf", ["readview_unit"]], ["readview_parent", ["readview_leaf"]],
+        ]);
+        expect(configured).toMatchObject({ command: "node", layered: {
+          version, required_runs: expect.arrayContaining(requiredRuns), complete: false, evidence: [],
+          plan: { protocol: "spec-evolution/1", version,
+            runs: commands.map((command) => ({ ...command, after: after.get(command.id), timeoutMs: 600_000 })) },
+        } });
+      });
+      const unresolved = await observeSelection("reject missing TEST plan", () =>
+        confirmVersion({ project, version: VERSION, accepted: true }));
+      expect(unresolved).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED" });
+      expect(fs.existsSync(runLog)).toBe(false);
       await configure(VERSION);
-      const firstFinal = data(await confirmVersion({ project, version: VERSION, accepted: true }), "confirm without observation");
+      const firstFinal = data(await observeSelection("initial final confirmation", () =>
+        confirmVersion({ project, version: VERSION, accepted: true }), "readview_unit"), "confirm without observation");
       expect(firstFinal).toMatchObject({ acceptance: { ran: true, passed: true, exitCode: 0 } });
       expect(firstFinal).not.toHaveProperty("observed");
       expect(data(await readFinalConfirmation({ project, version: VERSION }), "read first saved final result")?.result).toEqual(firstFinal);
@@ -14828,12 +14892,29 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       await configure(next.id);
       fs.writeFileSync(runLog, "");
       const deniedMerge = () => mergeVersion({ project, version: next.id, accepted: true, confirmationToken: firstFinal.confirmationToken });
-      const confirmNext = () => confirmVersion({ project, version: next.id, accepted: true, includeObservation: true });
+      const confirmNext = (label: string, firstRun: string) => observeSelection(label, () =>
+        confirmVersion({ project, version: next.id, accepted: true, includeObservation: true }), firstRun);
       const acceptance = async () => data(await readAcceptanceView({ project, version: next.id }), "read the actual successor TEST results");
       expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
       expect(runEvents()).toEqual([]);
+      const implementationFile = path.join(root, implementationPath);
+      const verifiedImplementation = fs.readFileSync(implementationFile);
+      try {
+        fs.appendFileSync(implementationFile, "// invalidate the confirmed artifact receipt\n");
+        const invalid = await observeSelection("reject stale generation evidence", () =>
+          confirmVersion({ project, version: next.id, accepted: true }));
+        expect(invalid).toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { issues: expect.arrayContaining([
+          expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: implementationPath }),
+        ]) } });
+        expect(runEvents()).toEqual([]);
+      } finally {
+        fs.writeFileSync(implementationFile, verifiedImplementation);
+      }
       fs.writeFileSync(failMarker("leaf"), "fail the leaf TEST\n");
-      expect(await confirmNext()).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
+      await observeSelection("first successor confirmation", async () => {
+        await expect(executeOperation(root, "version.confirm", { version: next.id }))
+          .rejects.toMatchObject({ code: "ACCEPTANCE_FAILED" });
+      }, "readview_unit");
       const leafFailed = await acceptance();
       expect(leafFailed.evidence).toEqual(expect.arrayContaining([
         expect.objectContaining({ target: leafTest, status: "failed", exitCode: 7 }),
@@ -14845,8 +14926,12 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect([...runEvents()].sort()).toEqual(["leaf", "unit"]);
 
       fs.unlinkSync(failMarker("leaf"));
+      const retainedUnit = leafFailed.evidence.find(({ runId, status }) => runId === "readview_unit" && status === "passed");
+      expect(retainedUnit).toMatchObject({ target: unitTest, id: expect.any(String), startedAt: expect.any(String),
+        finishedAt: expect.any(String), exitCode: 0 });
       fs.writeFileSync(failMarker("parent"), "fail the independent parent TEST\n");
-      expect(await confirmNext()).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
+      expect(await confirmNext("same round after leaf failure", "readview_leaf"))
+        .toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
       const parentFailed = await acceptance();
       expect(parentFailed.evidence).toEqual(expect.arrayContaining([
         expect.objectContaining({ target: leafTest, status: "passed", exitCode: 0 }),
@@ -14858,7 +14943,13 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(runEvents().slice(2)).toEqual(["leaf", "parent"]);
 
       fs.unlinkSync(failMarker("parent"));
-      const final = data(await confirmNext(), "confirm after the independent parent TEST passes");
+      const retainedLeaf = parentFailed.evidence.find(({ runId, status }) => runId === "readview_leaf" && status === "passed");
+      expect(retainedLeaf).toMatchObject({ target: leafTest, id: expect.any(String), startedAt: expect.any(String),
+        finishedAt: expect.any(String), exitCode: 0 });
+      const final = data(await confirmNext("same round after parent failure", "readview_parent"),
+        "confirm after the independent parent TEST passes");
+      expect(final.acceptance.evidence.find(({ runId }) => runId === "readview_unit")).toEqual(retainedUnit);
+      expect(final.acceptance.evidence.find(({ runId }) => runId === "readview_leaf")).toEqual(retainedLeaf);
       const configured = data(await readConfiguration({ project, profile: "spec-evolution/1" }), "read the actual generation policy");
       expect(final).toMatchObject({ version: next.id, confirmed: true, acceptance: { ran: true, passed: true, exitCode: 0 },
         observed: { artifactCount: artifacts.length, acceptance: { check: { passed: true } },
@@ -14924,6 +15015,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       const historical = data(await queryHistory({ project, version: VERSION }), "explicit history while another version is active");
       expect(historical.versions.find(({ version: id }) => id === VERSION)).toMatchObject({ phase: "merged", basedOn: null });
       expect(historical.generation?.receipts).toEqual(current.generation?.receipts);
+      expect(historical.acceptance?.evidence).toEqual(firstFinal.acceptance.evidence);
       expect((await inspect(VERSION)).acceptance).toMatchObject({ complete: true, required_runs: expect.arrayContaining(requiredRuns),
         evidence: expect.arrayContaining(runs.map(({ id, testChunkId }) => expect.objectContaining({
           run_id: id, test_chunk: testChunkId, status: "passed", exit_code: 0,

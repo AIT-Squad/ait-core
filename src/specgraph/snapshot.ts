@@ -170,6 +170,7 @@ export type { GenerationReadSelection, SelectedGenerationView } from "../doc-mod
 interface GenerationReadRequest {
   selection: GenerationReadSelection;
   expected: Specs.MutationRevision | undefined;
+  finalConfirmation?: true;
 }
 
 type SnapshotRead = Specs.Snapshot | Specs.MutationSnapshot | IndexedView | SelectedGenerationView;
@@ -2943,6 +2944,8 @@ async function bindSettledMigrationDecisions(
   parent: Protocol.VersionId,
   references: readonly MigrationSourceReference[],
   referenceChunks: readonly MigrationPrdSource[],
+  allowSettledObligations: boolean,
+  allowPendingObligations: boolean,
   value: PlainRecord,
   file: Protocol.ProjectPath,
 ): Protocol.AsyncResult<IndexedRetirementBinding[] | null> {
@@ -2954,7 +2957,8 @@ async function bindSettledMigrationDecisions(
   const rows: PlainRecord[] = [];
   for (const slice of slices) {
     const row = plainRecord(slice);
-    if (row === null || row.sourceRevision !== revision || !Array.isArray(row.obligations) || row.obligations.length !== 0) {
+    if (row === null || row.sourceRevision !== revision || !Array.isArray(row.obligations) ||
+        (!allowSettledObligations && row.obligations.length !== 0)) {
       return success(null);
     }
     rows.push(row);
@@ -2994,8 +2998,20 @@ async function bindSettledMigrationDecisions(
       documents.push(reference);
       selectedDocuments.set(selected, reference);
     }
+    const obligations: Specs.RetiringSlice["obligations"] = [];
+    for (const entry of row.obligations as unknown[]) {
+      const obligation = plainRecord(entry);
+      if (obligation === null || !hasExactKeys(obligation, ["owner", "target", "evidenceId"]) ||
+          typeof obligation.owner !== "string" || !isLegalChunkId(obligation.owner) ||
+          typeof obligation.target !== "string" || !isCanonicalProjectPath(obligation.target) ||
+          !(obligation.evidenceId === null || (typeof obligation.evidenceId === "string" && obligation.evidenceId.length > 0))) {
+        return failure("SOURCE_INVALID", "Invalid retirement obligation identity", { file });
+      }
+      const { owner, target, evidenceId } = obligation;
+      obligations.push({ owner, target, evidenceId });
+    }
     ids.add(id);
-    bindings.push({ id, sourceRevision: revision, roots, reason, obligations: [], documents });
+    bindings.push({ id, sourceRevision: revision, roots, reason, obligations, documents });
   }
 
   const original = await readMergedRetirementSource(capture, parent);
@@ -3003,8 +3019,11 @@ async function bindSettledMigrationDecisions(
   // Historical full-text projections cannot prove the baseline revision from metadata.
   if (original.data === null) return success(null);
   if (original.data.graph.graphSchema !== undefined) return failure("SOURCE_INVALID", "Retirement migration does not match its original graph format", { file });
-  const retiringTargets = new Set(migration.dispositions.artifacts.filter(({ action }) => action === "retire").map(({ source_path }) => source_path));
-  if (original.data.graph.artifacts.some(({ owner, target }) => selectedRoots.has(owner) && retiringTargets.has(target))) return success(null);
+  const retirementDispositions = new Map(migration.dispositions.artifacts.filter(({ action }) => action === "retire")
+    .map((entry) => [entry.source_path, entry]));
+  const hasObligations = bindings.some(({ obligations }) => obligations.length !== 0);
+  if (!hasObligations && original.data.graph.artifacts.some(({ owner, target }) =>
+    selectedRoots.has(owner) && retirementDispositions.has(target))) return success(null);
   const exitingRoots = new Set(migration.dispositions.chunks.filter(({ action }) => action !== "retain").map(({ source_id }) => source_id));
   const indexedDocuments = new Map(original.data.index.documents.map(({ file, sha256 }) => [file, sha256]));
   const indexedChunks = new Map<Protocol.ChunkId, Index["chunks"][number]>();
@@ -3067,8 +3086,68 @@ async function bindSettledMigrationDecisions(
     profileState: current.profileState, policy: current.policy, business: { retiring: [] },
   });
   if (!baseline.ok) return baseline;
-  return baseline.data === revision ? success(bindings)
-    : failure("SOURCE_INVALID", "Retirement source revision differs from the original merged index and graph", { file });
+  if (baseline.data !== revision) {
+    return failure("SOURCE_INVALID", "Retirement source revision differs from the original merged index and graph", { file });
+  }
+
+  if (!hasObligations) return success(bindings);
+  const originalArtifacts = new Map(original.data.graph.artifacts.map((entry) => [entry.owner, entry]));
+  const artifacts = new Map(migration.artifacts.map((entry) => [entry.path, entry]));
+  const states = new Map(migration.artifactStates.map((entry) => [entry.sourcePath, entry]));
+  const expectedArtifacts = new Map(migration.expectedArtifacts.map(({ path, sha256 }) => [path, sha256]));
+  const identifyTarget = (target: Protocol.ProjectPath) => pathIdentity(absoluteProjectPath(capture.project, target));
+  const activeTargets = new Set(current.graph.artifacts.map(({ target }) => identifyTarget(target)));
+  const originalTargets = new Map<string, number>();
+  for (const { target } of original.data.graph.artifacts) {
+    const identity = identifyTarget(target);
+    originalTargets.set(identity, (originalTargets.get(identity) ?? 0) + 1);
+  }
+  const retiredTargets = new Set<string>();
+  for (const binding of bindings) {
+    const required = new Map(binding.roots.flatMap((root) => {
+      const artifact = originalArtifacts.get(root);
+      return artifact === undefined || !retirementDispositions.has(artifact.target) ? [] : [[root, artifact] as const];
+    }));
+    const sources: Protocol.Source[] = [];
+    for (const { owner, target, evidenceId } of binding.obligations) {
+      const state = states.get(target);
+      if (state === undefined) return success(null);
+      const pending = allowPendingObligations && state.status === "pending" && state.evidenceId === null && evidenceId === null;
+      if (!pending && (state.status !== "verified" || state.evidenceId === null || state.currentSha256 !== null ||
+          expectedArtifacts.get(target) !== null)) return success(null);
+      const old = required.get(owner);
+      const node = nodes.get(owner);
+      const row = indexedChunks.get(owner);
+      const document = row === undefined ? undefined : selectedDocuments.get(row.file);
+      const artifact = artifacts.get(target);
+      const disposition = retirementDispositions.get(target);
+      const identity = identifyTarget(target);
+      if (old?.target !== target || row === undefined || document === undefined || old.tdd !== row.file ||
+          node?.layer !== "tdd" || node.role !== "root" || node.containingChunk !== null ||
+          artifact?.owner !== owner || disposition?.target_owner_chunk !== null || disposition.before_sha256 !== artifact.sha256 ||
+          originalTargets.get(identity) !== 1 || activeTargets.has(identity) || retiredTargets.has(identity)) {
+        return failure("SOURCE_INVALID", "Retirement obligation does not match its approved original TDD and artifact", { file: target, chunk: owner });
+      }
+      if (state.action !== "retire" || state.targetOwnerChunk !== null || state.beforeSha256 !== artifact.sha256 ||
+          (evidenceId !== null && evidenceId !== state.evidenceId)) {
+        return failure("SOURCE_INVALID", "Retirement completion differs from its approved artifact and receipt identity", { file: target, chunk: owner });
+      }
+      const observed = await observeFile(capture, target);
+      if (!observed.ok) return observed;
+      if (pending) {
+        // A chosen deletion may still be in the worktree or already absent while its receipt is pending.
+        if (state.currentSha256 !== artifact.sha256 || expectedArtifacts.get(target) !== artifact.sha256 ||
+            (observed.data.state === "loaded" && observed.data.sha256 !== artifact.sha256)) return success(null);
+      } else if (observed.data.state !== "absent") return success(null);
+      // Final confirmation checks pending obligations and verifies completed receipt identities.
+      sources.push({ file: row.file, chunk: owner, version: document.version, sha256: row.range.sha256 });
+      required.delete(owner);
+      retiredTargets.add(identity);
+    }
+    if (required.size !== 0) return success(null);
+    if (sources.length !== 0) binding.obligationSources = sources;
+  }
+  return success(bindings);
 }
 
 async function readIndexedView(
@@ -3108,10 +3187,13 @@ async function readIndexedView(
   storage.set(layout.retiringPath, physicalBefore(core.retiring));
   storage.set(PROFILE_PATH, physicalBefore(input.profileFile));
   for (const entry of input.legacySourceEntries) storage.set(entry.path, physicalBefore(entry));
-  const migrationSourceOrigins = input.migrationOriginals.map(({ document, originPath, originVersion, state }) => {
-    storage.set(originPath, physicalBefore(state));
-    return { file: document.file, version: document.version, sha256: state.sha256, originPath, originVersion };
-  });
+  const captureMigrationOrigins = (originals: readonly CapturedMigrationOriginal[]) => originals.map(
+    ({ document, originPath, originVersion, state }) => {
+      storage.set(originPath, physicalBefore(state));
+      return { file: document.file, version: document.version, sha256: state.sha256, originPath, originVersion };
+    },
+  );
+  const migrationSourceOrigins = captureMigrationOrigins(input.migrationOriginals);
 
   if (layout.historyPath !== null) {
     const captured = delta === undefined
@@ -3168,6 +3250,10 @@ async function readIndexedView(
     ...(input.migrationPrdBindings === undefined ? {} : { migrationPrdSources: input.migrationPrdBindings.map(({ source }) => source) }),
   };
   const { migrationSourceReferences, migrationReferenceChunks } = input;
+  const generationSelection = input.generation?.selection;
+  const metadataOnly = input.graphOnly || (generationSelection !== undefined &&
+    generationSelection.files.length === 0 && generationSelection.chunks.length === 0 &&
+    (generationSelection.migrationPrdChunks?.length ?? 0) === 0);
   const retiring = await parseRetiringEnvelope(core.retiring, layout.retiringPath, capture, {
     version: input.version,
     basedOn,
@@ -3176,18 +3262,27 @@ async function readIndexedView(
     ...(input.generation === undefined && !input.graphOnly ? {} : {
       ...(basedOn === null || migrationSourceReferences === undefined || migrationReferenceChunks === undefined ? {} : {
         bindSettledDecisions: (value: PlainRecord) => bindSettledMigrationDecisions(
-          capture, original, basedOn, migrationSourceReferences, migrationReferenceChunks, value, layout.retiringPath),
+          capture, original, basedOn, migrationSourceReferences, migrationReferenceChunks, metadataOnly,
+          input.generation?.finalConfirmation === true, value, layout.retiringPath),
       }),
       async readMigrationSource(files: ReadonlySet<Protocol.SpecFile>) {
         if (input.version.kind !== "version" || layout.migrationPath === null || input.migrationFile === null) {
           return failure<MigrationStorageState>("SOURCE_MISSING", "Retirement source has no migration metadata", { file: layout.retiringPath });
         }
-        const original = await parseMigrationEnvelope(capture, input.version, input.migrationFile,
+        const parsed = await parseMigrationEnvelope(capture, input.version, input.migrationFile,
           layout.migrationPath, input.versionIdentity ?? undefined, files);
-        if (!original.ok) return original;
-        return original.data === null
-          ? failure<MigrationStorageState>("SOURCE_MISSING", "Retirement migration source is missing", { file: layout.migrationPath })
-          : success(original.data.migration);
+        if (!parsed.ok) return parsed;
+        if (parsed.data === null) {
+          return failure<MigrationStorageState>("SOURCE_MISSING", "Retirement migration source is missing", { file: layout.migrationPath });
+        }
+        // The delete context verifies the restored slice against the same captured migration sources.
+        business.migration = parsed.data.migration;
+        const origins = captureMigrationOrigins(parsed.data.originals ?? []);
+        if (origins.length > 0) {
+          original.migrationSourceOrigins = origins;
+          original.physical = [...storage].map(([path, before]) => ({ path, before })).sort((a, b) => compareText(a.path, b.path));
+        }
+        return success(parsed.data.migration);
       },
     }),
     async readChangeSource(revision, files) {
@@ -4397,10 +4492,11 @@ function readApiInput(
   expected: Protocol.Sha256 | undefined;
   scope?: Scope;
   selection?: GenerationReadSelection;
+  finalConfirmation?: true;
 }> {
   const record = plainRecord(input);
   const allowed = ["project", "version", expectedField];
-  if (expectedField === "expectedMutationRevision") allowed.push("scope", "selection");
+  if (expectedField === "expectedMutationRevision") allowed.push("scope", "selection", "finalConfirmation");
   if (
     record === null || !Object.hasOwn(record, "project") || !Object.hasOwn(record, "version") ||
     Object.keys(record).some((key) => !allowed.includes(key))
@@ -4420,6 +4516,10 @@ function readApiInput(
     });
   }
   const base = { project: project.data, version: version.data, expected: expected as string | undefined };
+  const finalConfirmation = Object.hasOwn(record, "finalConfirmation");
+  if (finalConfirmation && (record.finalConfirmation !== true || version.data.kind !== "version" || !Object.hasOwn(record, "selection"))) {
+    return failure("USAGE_ERROR", "finalConfirmation requires a working version and an empty selection", { field: "finalConfirmation" });
+  }
   if (Object.hasOwn(record, "selection")) {
     if (Object.hasOwn(record, "scope")) {
       return failure("USAGE_ERROR", "scope and selection are mutually exclusive", { field: "input" });
@@ -4431,7 +4531,10 @@ function readApiInput(
     if (migrationPrdChunks === null || migrationPrdChunks.some((id) => typeof id !== "string" || !isLegalChunkId(id))) {
       return failure("USAGE_ERROR", "selection.migrationPrdChunks must contain valid chunk IDs", { field: "selection.migrationPrdChunks" });
     }
-    return success({ ...base, selection: {
+    if (finalConfirmation && (selection.data.files.length !== 0 || selection.data.ids.length !== 0 || migrationPrdChunks.length !== 0)) {
+      return failure("USAGE_ERROR", "finalConfirmation requires a working version and an empty selection", { field: "finalConfirmation" });
+    }
+    return success({ ...base, ...(finalConfirmation ? { finalConfirmation: true as const } : {}), selection: {
       files: selection.data.files,
       chunks: selection.data.ids,
       ...(migrationPrdChunks.length === 0 ? {} : { migrationPrdChunks: [...new Set(migrationPrdChunks as string[])].sort(compareText) }),
@@ -4591,18 +4694,19 @@ interface ReadMutationSnapshotInput {
   expectedMutationRevision?: Specs.MutationRevision;
 }
 
-export function readMutationSnapshot(input: ReadMutationSnapshotInput & { selection: GenerationReadSelection }): Protocol.AsyncResult<SelectedGenerationView>;
+export function readMutationSnapshot(input: ReadMutationSnapshotInput & { selection: GenerationReadSelection; finalConfirmation?: true }): Protocol.AsyncResult<SelectedGenerationView>;
 export function readMutationSnapshot(input: ReadMutationSnapshotInput & { scope: Scope }): Protocol.AsyncResult<IndexedView>;
 export function readMutationSnapshot(input: ReadMutationSnapshotInput): Protocol.AsyncResult<Specs.MutationSnapshot>;
 export async function readMutationSnapshot(
-  input: ReadMutationSnapshotInput & { scope?: Scope; selection?: GenerationReadSelection },
+  input: ReadMutationSnapshotInput & { scope?: Scope; selection?: GenerationReadSelection; finalConfirmation?: true },
 ): Protocol.AsyncResult<Specs.MutationSnapshot | IndexedView | SelectedGenerationView> {
   try {
     const parsed = readApiInput(input, "expectedMutationRevision");
     if (!parsed.ok) return parsed;
-    const { project, version, expected, selection, scope } = parsed.data;
+    const { project, version, expected, selection, scope, finalConfirmation } = parsed.data;
     if (selection !== undefined) {
-      const selected = await readSnapshot(project, version, true, { ids: [], files: [] }, false, { selection, expected });
+      const selected = await readSnapshot(project, version, true, { ids: [], files: [] }, false,
+        { selection, expected, ...(finalConfirmation === undefined ? {} : { finalConfirmation }) });
       if (!selected.ok) return selected;
       return "sections" in selected.data
         ? success(selected.data)

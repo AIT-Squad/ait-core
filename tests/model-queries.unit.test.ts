@@ -7,11 +7,18 @@ import {
   it,
 } from "vitest";
 import type { Chunk } from "../src/doc-model/chunk-parser.js";
-import { hashSnapshot } from "../src/doc-model/schemas.js";
-import type { Specs } from "../src/doc-model/schemas.js";
+import {
+  encodeIndexedGraph,
+  encodeIndexedIndex,
+  hashIndexedRevisions,
+  hashSnapshot,
+  projectIndexedDeltaBase,
+} from "../src/doc-model/schemas.js";
+import type { IndexedView, IndexedViewInput, Specs } from "../src/doc-model/schemas.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   queryRelations,
+  readIndexedTestScope,
   readTestScope,
   resolveArtifact,
 } from "../src/specgraph/model-queries.js";
@@ -576,6 +583,22 @@ describe("unit_spec_model | 查询、制品与 TEST 范围", () => {
       found: false,
       edges: [],
     });
+
+    const storage = "[FSD]-product:storage";
+    const incoming = { src: target, dst: storage, rel: "depends_on" };
+    const outgoing = { src: storage, dst: "[FSD]-product-storage", rel: "decomposes" };
+    const rels: Protocol.Relation[] = ["depends_on", "decomposes"];
+    expect(expectOk(queryRelations({ snapshot, target: storage, direction: "in", rels }), "query incoming").edges)
+      .toEqual([incoming]);
+    expect(expectOk(queryRelations({ snapshot, target: storage, direction: "out", rels }), "query outgoing").edges)
+      .toEqual([outgoing]);
+    expect(expectOk(queryRelations({ snapshot, target: storage, direction: "both", rels }), "query both directions").edges)
+      .toEqual([outgoing, incoming]);
+    expect(queryRelations({ snapshot, target: storage, direction: "forward" as "in" })).toMatchObject({
+      ok: false,
+      code: "USAGE_ERROR",
+      details: { issues: [expect.objectContaining({ field: "input.direction" })] },
+    });
   });
 
   it("resolveArtifact 使用精确 TDD SpecFile、真实根 owner 与聚合 FSD", () => {
@@ -791,5 +814,164 @@ describe("querying direct TEST ownership", () => {
     const conflict = { ...cloneFixture(snapshot), artifacts: [...snapshot.artifacts,
       { owner: MODEL_TEST, target: MODEL_SOURCE }], };
     expect(resolveArtifact({ snapshot: conflict, owner: MODEL_ROOT })).toMatchObject({ ok: false, code: "TARGET_NOT_UNIQUE" });
+  });
+});
+
+function makeIndexedTestScopeView(snapshot: Specs.Snapshot): IndexedView {
+  const { index, graph } = expectOk(projectIndexedDeltaBase(snapshot), "project fixture index and graph");
+  const { project, version, profile } = snapshot;
+  if (version.kind !== "version") throw new Error("Expected a work version in the TEST scope fixture");
+  const indexBytes = expectOk(encodeIndexedIndex(index), "encode fixture index");
+  const graphBytes = expectOk(encodeIndexedGraph(graph), "encode fixture graph");
+  const input: IndexedViewInput = {
+    project,
+    version,
+    index,
+    graph,
+    documents: [],
+    scope: { files: [], ids: [] },
+    projection: "indexed/1",
+    physical: [
+      {
+        path: "project-docs/.meta/chunks-index-" + version.id + ".yaml",
+        before: { state: "loaded", sha256: rawSha256(indexBytes) },
+      },
+      {
+        path: "project-docs/.meta/specgraph-" + version.id + ".yaml",
+        before: { state: "loaded", sha256: rawSha256(graphBytes) },
+      },
+      { path: "project-docs/.meta/spec-history/" + version.id + ".json", before: { state: "absent" } },
+      { path: "project-docs/.meta/spec-retiring/" + version.id + ".json", before: { state: "absent" } },
+      { path: "project-docs/.meta/profile.json", before: { state: "absent" } },
+    ],
+    origins: [],
+    history: null,
+    profileState: { persisted: profile, view: profile, sourceFingerprint: ZERO_SHA256, transition: null },
+    policy: {
+      profile,
+      strictCore: true,
+      fingerprint: ZERO_SHA256,
+      configuredPolicy: {
+        generationReceipts: "block",
+        targetFileExistence: "block",
+        derivesResidue: "block",
+        artifactScopes: [],
+      },
+    },
+    business: { retiring: snapshot.retiring },
+  };
+  return { ...input, ...expectOk(hashIndexedRevisions(input), "verify fixture metadata and its revision") };
+}
+
+function readFullSnapshotTestScope(snapshot: Specs.Snapshot): Specs.TestScope {
+  const files = snapshot.documents.map(({ file }) => file).filter((file) => !file.startsWith("prd/")).sort();
+  const scopes = files.map((target) => expectOk(readTestScope({ snapshot, target }), target));
+  return {
+    revision: snapshot.revision,
+    targets: scopes.flatMap(({ targets }) => targets).sort((left, right) => left.id.localeCompare(right.id)),
+    pending: scopes.flatMap(({ pending }) => pending),
+  };
+}
+
+describe("unit_spec_model | 整版索引 TEST 范围", () => {
+  it("从无正文的索引视图取得与同版完整快照一致的修订、目标、运行项和前置", () => {
+    const direct = makeDirectGraphSnapshot();
+    const modelCoverage = direct.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!;
+    const extraRun = { id: "module_model_failure", scenario: "[FSD]-product-model:worker" };
+    modelCoverage.requiredRuns.unshift(extraRun);
+    const snapshot = rehashSnapshot({ ...direct, projection: "indexed/1" });
+    const view = makeIndexedTestScopeView(snapshot);
+    const before = cloneFixture(view);
+    const scope = expectOk(readIndexedTestScope(view), "read whole TEST scope from metadata");
+
+    expect(view.documents).toEqual([]);
+    expect(view.index.documents).toHaveLength(snapshot.documents.length);
+    expect(scope).toEqual(readFullSnapshotTestScope(snapshot));
+    expect(scope.pending).toEqual([]);
+    expect(scope.targets.map(({ id, targetFile }) => ({ id, targetFile }))).toEqual([
+      { id: "[FSD]-product:TEST", targetFile: "tests/product.test.ts" },
+      { id: MODEL_MODULE_TEST, targetFile: "tests/model.test.ts" },
+      { id: "[FSD]-product-storage:TEST", targetFile: "tests/storage.test.ts" },
+      { id: MODEL_TEST, targetFile: MODEL_UNIT_FILE },
+      { id: "[TDD]-storage:TEST", targetFile: "tests/storage-unit.test.ts" },
+    ].sort((left, right) => left.id.localeCompare(right.id)));
+    expect(scope.targets.find(({ id }) => id === "[FSD]-product:TEST")).toMatchObject({
+      kind: "module",
+      childTests: [MODEL_MODULE_TEST, "[FSD]-product-storage:TEST"],
+      unitTargets: [],
+      requiredRuns: [{ id: "module_product", scenario: "[FSD]-product:TEST" }],
+    });
+    expect(scope.targets.find(({ id }) => id === MODEL_MODULE_TEST)).toMatchObject({
+      kind: "module",
+      childTests: [],
+      unitTargets: [MODEL_TEST],
+      requiredRuns: [{ id: "module_model", scenario: MODEL_MODULE_TEST }, extraRun],
+    });
+    expect(scope.targets.find(({ id }) => id === MODEL_TEST)).toMatchObject({
+      kind: "unit",
+      ownerFile: MODEL_TDD,
+      subjectChunks: [MODEL_ROOT],
+      childTests: [],
+      unitTargets: [],
+      requiredRuns: [{ id: "unit_model", scenario: null }],
+    });
+    expect(view).toEqual(before);
+  });
+
+  it("缺覆盖和缺测试文件各自保留 SPEC_PENDING 与归属定位", () => {
+    const direct = makeDirectGraphSnapshot();
+    const snapshot = rehashSnapshot({
+      ...direct,
+      projection: "indexed/1",
+      artifacts: direct.artifacts.filter(({ owner }) => owner !== MODEL_TEST),
+      testCoverage: direct.testCoverage.filter(({ test }) => test !== MODEL_MODULE_TEST),
+    });
+    const scope = expectOk(readIndexedTestScope(makeIndexedTestScopeView(snapshot)), "read pending TEST scope");
+
+    expect(scope).toEqual(readFullSnapshotTestScope(snapshot));
+    expect(scope.pending).toEqual([
+      expect.objectContaining({ code: "SPEC_PENDING", severity: "warning", file: "fsd/[FSD]-product-model.md", chunk: MODEL_MODULE_TEST }),
+      expect.objectContaining({ code: "SPEC_PENDING", severity: "warning", file: MODEL_TDD, chunk: MODEL_TEST }),
+    ]);
+    expect(scope.targets.find(({ id }) => id === MODEL_MODULE_TEST)).toBeUndefined();
+    const unbound = scope.targets.find(({ id }) => id === MODEL_TEST);
+    expect(unbound).toMatchObject({ id: MODEL_TEST });
+    expect(unbound).not.toHaveProperty("targetFile");
+  });
+
+  it.each([
+    { reason: "同一属主绑定两个文件", target: "tests/another-unit.test.ts" },
+    { reason: "两个属主绑定同一文件", target: MODEL_SOURCE },
+  ])("拒绝$reason", ({ target }) => {
+    const view = makeIndexedTestScopeView(makeDirectGraphSnapshot());
+    view.graph.artifacts.push({ owner: MODEL_TEST, target });
+    expect(readIndexedTestScope(view)).toMatchObject({
+      ok: false,
+      code: "TARGET_NOT_UNIQUE",
+      details: { issues: [expect.objectContaining({ chunk: MODEL_TEST, file: MODEL_TDD, field: "changes.graph.artifactBindings" })] },
+    });
+  });
+
+  it("拒绝指向不存在场景的显式运行项", () => {
+    const view = makeIndexedTestScopeView(makeDirectGraphSnapshot());
+    const coverage = view.graph.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!;
+    const missing = "[FSD]-product-model:missing";
+    coverage.requiredRuns.push({ id: "module_missing", scenario: missing });
+    expect(readIndexedTestScope(view)).toMatchObject({
+      ok: false,
+      code: "SPEC_INVALID",
+      details: { issues: [expect.objectContaining({ chunk: missing, field: "snapshot.testCoverage" })] },
+    });
+  });
+
+  it("拒绝方向反转的 details 边并定位到错误端点", () => {
+    const view = makeIndexedTestScopeView(makeDirectGraphSnapshot());
+    const details = view.graph.edges.find(({ rel, dst }) => rel === "details" && dst === MODEL_ROOT)!;
+    view.graph.edges = view.graph.edges.map((edge) => edge === details ? { ...edge, src: edge.dst, dst: edge.src } : edge);
+    expect(readIndexedTestScope(view)).toMatchObject({
+      ok: false,
+      code: "SPEC_INVALID",
+      details: { issues: [expect.objectContaining({ file: "fsd/[FSD]-product-model.md", chunk: details.src, field: "changes.graph" })] },
+    });
   });
 });

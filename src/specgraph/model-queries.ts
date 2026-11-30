@@ -1,5 +1,5 @@
 import { SpecsSnapshotSchema, hashSnapshot } from "../doc-model/schemas.js";
-import type { Specs } from "../doc-model/schemas.js";
+import type { IndexedView, Specs } from "../doc-model/schemas.js";
 import { normalizePath } from "../foundation/paths.js";
 import { normalizeTargetFile } from "../new-model/validator.js";
 import type * as Protocol from "../protocol/types.js";
@@ -322,8 +322,13 @@ export function artifactOwnerKind(node: Specs.NodeFact): ArtifactOwnerKind | und
   return undefined;
 }
 
-export function validateDirectGraph(graph: ArtifactGraph): Protocol.Result<null> {
-  if (graph.graphSchema !== "ait-specgraph/2") return success(null);
+function indexDirectGraph(graph: ArtifactGraph): Protocol.Result<{
+  nodes: Map<Protocol.ChunkId, Specs.NodeFact>;
+  incoming: Map<Protocol.ChunkId, Specs.Edge>;
+  roots: Map<Protocol.SpecFile, Specs.NodeFact>;
+  tests: Map<Protocol.SpecFile, Specs.NodeFact>;
+  bindings: Map<Protocol.ChunkId, Specs.ArtifactBinding>;
+}> {
   const nodes = new Map(graph.chunks.map((node) => [node.id, node]));
   const incoming = new Map<Protocol.ChunkId, Specs.Edge>();
   const modes = new Map<Protocol.SpecFile, "decomposes" | "details">();
@@ -367,6 +372,7 @@ export function validateDirectGraph(graph: ArtifactGraph): Protocol.Result<null>
     modes.set(source.file, edge.rel);
   }
   const roots = new Map<Protocol.SpecFile, Specs.NodeFact>();
+  const tests = new Map<Protocol.SpecFile, Specs.NodeFact>();
   for (const node of nodes.values()) {
     if (node.role === "root") {
       if (node.containingChunk !== null || roots.has(node.file)) {
@@ -382,9 +388,10 @@ export function validateDirectGraph(graph: ArtifactGraph): Protocol.Result<null>
         file: node.file, chunk: node.id, field: "changes.graph.nodes",
       });
     }
+    if (node.role === "test") tests.set(node.file, node);
   }
   const paths = new Set<string>();
-  const owners = new Set<Protocol.ChunkId>();
+  const bindings = new Map<Protocol.ChunkId, Specs.ArtifactBinding>();
   for (const binding of graph.artifacts) {
     const node = nodes.get(binding.owner);
     const location = { ...(node === undefined ? {} : { file: node.file }), chunk: binding.owner, field: "changes.graph.artifactBindings" };
@@ -395,13 +402,19 @@ export function validateDirectGraph(graph: ArtifactGraph): Protocol.Result<null>
     if (!path.ok || path.data.relative !== binding.target) {
       return failure("INVALID_PATH", `Artifact target ${binding.target} is not canonical.`, location);
     }
-    if (paths.has(path.data.identity) || owners.has(binding.owner)) {
+    if (paths.has(path.data.identity) || bindings.has(binding.owner)) {
       return failure("TARGET_NOT_UNIQUE", `Artifact owner and target must be unique for ${binding.target}.`, location);
     }
     paths.add(path.data.identity);
-    owners.add(binding.owner);
+    bindings.set(binding.owner, binding);
   }
-  return success(null);
+  return success({ nodes, incoming, roots, tests, bindings });
+}
+
+export function validateDirectGraph(graph: ArtifactGraph): Protocol.Result<null> {
+  if (graph.graphSchema !== "ait-specgraph/2") return success(null);
+  const indexed = indexDirectGraph(graph);
+  return indexed.ok ? success(null) : indexed;
 }
 
 function directArtifactBinding(snapshot: ArtifactGraph, owner: Specs.NodeFact): Protocol.Result<Specs.ArtifactBinding> {
@@ -708,9 +721,26 @@ export function readTestScope(input: {
     });
   }
 
-  const chunks = chunkById(snapshot.data);
+  const direct = snapshot.data.graphSchema === "ait-specgraph/2";
+  const coverage = indexTestCoverage(chunkById(snapshot.data), snapshot.data.testCoverage, direct);
+  if (!coverage.ok) return coverage;
+  const scoped = readFileTestScope(ownerFile, tests[0], coverage.data, {
+    activeFiles: new Set(snapshot.data.chunks.map((chunk) => chunk.file)),
+    ...(direct ? { resolveBinding: (test: Specs.NodeFact) => {
+      const facts = directArtifactFacts(snapshot.data, test);
+      return facts.ok ? success(facts.data.binding) : facts;
+    } } : {}),
+  });
+  return scoped.ok ? success({ revision: snapshot.data.revision, ...scoped.data }) : scoped;
+}
+
+function indexTestCoverage(
+  chunks: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>,
+  rows: readonly Specs.TestCoverage[],
+  direct: boolean,
+): Protocol.Result<Map<Protocol.ChunkId, Specs.TestCoverage>> {
   const coverageByTest = new Map<string, Specs.TestCoverage>();
-  for (const coverage of snapshot.data.testCoverage) {
+  for (const coverage of rows) {
     if (coverageByTest.has(coverage.test)) {
       return failure("SPEC_INVALID", `TEST coverage ${coverage.test} is duplicated.`, {
         chunk: coverage.test,
@@ -724,7 +754,7 @@ export function readTestScope(input: {
         field: "snapshot.testCoverage",
       });
     }
-    const scenarios = snapshot.data.graphSchema === "ait-specgraph/2"
+    const scenarios = direct
       ? coverage.requiredRuns.flatMap((run) => run.scenario === null ? [] : [run.scenario]) : [];
     for (const id of [...coverageIds(coverage), ...scenarios]) {
       if (!chunks.has(id)) {
@@ -736,28 +766,36 @@ export function readTestScope(input: {
     }
     coverageByTest.set(coverage.test, coverage);
   }
+  return success(coverageByTest);
+}
 
-  if (tests.length === 0) {
+function readFileTestScope(
+  ownerFile: Protocol.SpecFile,
+  test: Specs.NodeFact | undefined,
+  coverageByTest: ReadonlyMap<Protocol.ChunkId, Specs.TestCoverage>,
+  options: {
+    activeFiles: ReadonlySet<Protocol.SpecFile>;
+    resolveBinding?: (test: Specs.NodeFact) => Protocol.Result<Specs.ArtifactBinding>;
+  },
+): Protocol.Result<Omit<Specs.TestScope, "revision">> {
+  if (test === undefined) {
     return success({
-      revision: snapshot.data.revision,
       targets: [],
       pending: [pendingIssue(`SpecFile ${ownerFile} has not yet defined its real TEST chunk.`, ownerFile)],
     });
   }
-  const test = tests[0]!;
   const coverage = coverageByTest.get(test.id);
   if (coverage === undefined) {
     return success({
-      revision: snapshot.data.revision,
       targets: [],
       pending: [pendingIssue(`TEST ${test.id} has not yet been assigned its graph coverage.`, ownerFile, test.id)],
     });
   }
 
   const pending: Protocol.Issue[] = [];
-  const direct = snapshot.data.graphSchema === "ait-specgraph/2";
+  const { activeFiles, resolveBinding } = options;
   let targetFile: Protocol.ProjectPath | undefined;
-  if (direct) {
+  if (resolveBinding !== undefined) {
     const kind = artifactOwnerKind(test);
     if (kind !== (coverage.kind === "module" ? "fsd-test" : "tdd-test") ||
         coverage.testTdds.length !== 0 || coverage.requiredRuns.some((run) => run.testTdd !== undefined)) {
@@ -770,14 +808,13 @@ export function readTestScope(input: {
         file: ownerFile, chunk: test.id, field: "snapshot.testCoverage.requiredRuns",
       });
     }
-    const binding = directArtifactFacts(snapshot.data, test);
-    if (binding.ok) targetFile = binding.data.binding.target;
+    const binding = resolveBinding(test);
+    if (binding.ok) targetFile = binding.data.target;
     else if (binding.code === "SOURCE_MISSING" && binding.details?.issues[0]?.field === "snapshot.artifacts") {
       pending.push(pendingIssue("TEST has no bound test file yet.", ownerFile, test.id));
     } else return binding;
   }
-  const activeFiles = new Set(snapshot.data.chunks.map((chunk) => chunk.file));
-  if (!direct && coverage.testTdds.length === 0) {
+  if (resolveBinding === undefined && coverage.testTdds.length === 0) {
     pending.push(pendingIssue(`TEST ${test.id} has not yet been refined to an independent test TDD.`, ownerFile, test.id));
   }
   if (coverage.requiredRuns.length === 0) {
@@ -789,7 +826,7 @@ export function readTestScope(input: {
     }
   }
   for (const run of coverage.requiredRuns) {
-    if (!direct && (run.testTdd === undefined || !coverage.testTdds.includes(run.testTdd))) {
+    if (resolveBinding === undefined && (run.testTdd === undefined || !coverage.testTdds.includes(run.testTdd))) {
       return failure("SPEC_INVALID", `Required run ${run.id} references a test TDD outside its coverage.`, {
         file: ownerFile,
         chunk: test.id,
@@ -798,7 +835,6 @@ export function readTestScope(input: {
     }
   }
   return success({
-    revision: snapshot.data.revision,
     targets: [{
       id: test.id,
       ...(targetFile === undefined ? {} : { targetFile }),
@@ -812,4 +848,53 @@ export function readTestScope(input: {
     }],
     pending,
   });
+}
+
+/** Project the entire confirmed direct graph without opening specification documents. */
+export function readIndexedTestScope(view: IndexedView): Protocol.Result<Specs.TestScope> {
+  if (view.graph.graphSchema !== "ait-specgraph/2") {
+    return failure("USAGE_ERROR", "Indexed TEST scope requires an ait-specgraph/2 view.", {
+      field: "indexedView.graph.graphSchema",
+    });
+  }
+  const indexed = indexDirectGraph({
+    project: view.project,
+    graphSchema: view.graph.graphSchema,
+    chunks: view.graph.nodes,
+    edges: view.graph.edges,
+    artifacts: view.graph.artifacts,
+  });
+  if (!indexed.ok) return indexed;
+  const { nodes, incoming, roots, tests, bindings } = indexed.data;
+  const coverage = indexTestCoverage(nodes, view.graph.testCoverage, true);
+  if (!coverage.ok) return coverage;
+
+  const activeFiles = new Set(view.index.chunks.map((chunk) => chunk.file));
+  const options = {
+    activeFiles,
+    resolveBinding(test: Specs.NodeFact): Protocol.Result<Specs.ArtifactBinding> {
+      const fields = { file: test.file, chunk: test.id };
+      const binding = bindings.get(test.id);
+      if (binding === undefined) {
+        return failure("SOURCE_MISSING", "Artifact owner has no file binding.", { ...fields, field: "snapshot.artifacts" });
+      }
+      // Direct graph validation already verified the direction and uniqueness of every recorded edge.
+      if (test.layer === "tdd" && (test.containingChunk === null || !incoming.has(test.containingChunk))) {
+        return failure("SOURCE_MISSING", "TDD root has no details source.", fields);
+      }
+      return success(binding);
+    },
+  };
+  const targets: Specs.TestTarget[] = [];
+  const pending: Protocol.Issue[] = [];
+  for (const file of [...activeFiles].sort(compareText)) {
+    const root = roots.get(file);
+    if (root === undefined || root.layer === "prd") continue;
+    const scoped = readFileTestScope(file, tests.get(file), coverage.data, options);
+    if (!scoped.ok) return scoped;
+    targets.push(...scoped.data.targets);
+    pending.push(...scoped.data.pending);
+  }
+  targets.sort((left, right) => left.id.localeCompare(right.id));
+  return success({ revision: view.revision, targets, pending });
 }

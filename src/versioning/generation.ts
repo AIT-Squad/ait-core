@@ -1924,8 +1924,12 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     const source = await readPrepareSource({ project: project.data, selection, version, artifactAction, active: active.data });
     if (!source.ok) return source;
     const { artifact, mutation, before } = source.data;
+    // An approved legacy retirement resolves the owner file through its original TDD binding.
+    const legacyRetirement = artifactAction === "delete" && mutation.semantic.graphSchema === "ait-specgraph/2" &&
+      before !== undefined && before.graphSchema !== "ait-specgraph/2";
+    const sourceOwnerFile = artifact.ownerFile ?? (legacyRetirement ? artifact.tdd : undefined);
     if (!sameVersion(mutation.semantic.version, version) || artifact.target !== binding.target || artifact.tdd !== tdd ||
-        (owner !== undefined && (artifact.owner !== owner || artifact.ownerFile !== ownerFile)) ||
+        (owner !== undefined && (artifact.owner !== owner || sourceOwnerFile !== ownerFile)) ||
         !sameRetirementSource(source.data.retirementSource, binding.retirementSource)) {
       return failure("STALE_INPUT", "generationToken scope no longer matches the lifecycle source");
     }

@@ -86,7 +86,8 @@ function isolateProcess(home: string): void {
 }
 
 function gitBuffer(cwd: string, args: readonly string[], input?: string): Buffer {
-  return execFileSync("git", ["--literal-pathspecs", ...args], {
+  const command = args[0] === "check-ignore" ? args : ["--literal-pathspecs", ...args];
+  return execFileSync("git", command, {
     cwd,
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
     input,
@@ -317,6 +318,32 @@ function preserveUserChanges(directory: string, label: string): () => void {
 }
 
 
+async function commitObservedDocumentTree(input: Project.CommitSpecificationCheckpointInput): Promise<Project.Binding> {
+  const trace = path.join(temporaryRoot("ait-repository-history-trace-"), "git-events.jsonl");
+  const previous = process.env.GIT_TRACE2_EVENT;
+  setEnvironment("GIT_TRACE2_EVENT", trace.replaceAll("\\", "/"));
+  const result = await Project.commitSpecificationCheckpoint(input).finally(() => {
+    if (previous === undefined) clearEnvironment("GIT_TRACE2_EVENT");
+    else setEnvironment("GIT_TRACE2_EVENT", previous);
+  });
+  const binding = data(result, "commit the approved document batch");
+
+  const events = fs.readFileSync(trace, "utf8").trimEnd().split(/\r?\n/u).map((line) => JSON.parse(line) as {
+    event: string;
+    sid: string;
+    name?: string;
+    argv?: string[];
+  });
+  const commands = events.filter(({ event }) => event === "cmd_name");
+  const adds = commands.filter(({ name }) => name === "add");
+  expect(adds).toHaveLength(1);
+  expect(events.find(({ event, sid }) => event === "start" && sid === adds[0]!.sid)?.argv)
+    .toEqual(expect.arrayContaining(["add", "-A", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"]));
+  expect(commands.filter(({ name }) => name === "write-tree")).toHaveLength(1);
+  expect(commands.filter(({ name }) => name === "hash-object" || name === "mktree")).toEqual([]);
+  return binding;
+}
+
 describe("unit_repository_history", () => {
   it("commits only selected host files, preserves user work and staging, and returns an actual clean no-op", { timeout: 180_000 }, async () => {
     const fixture = createFixture();
@@ -382,6 +409,164 @@ describe("unit_repository_history", () => {
     expect(gitBuffer(fixture.docsRepository, ["show", `${binding.docsCommit}:${METADATA_PATH}`])).toEqual(metadata);
     expect(git(fixture.docsRepository, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).split("\n").sort())
       .toEqual([METADATA_PATH, DOCS_SPEC_PATH].sort());
+    checkUserChanges();
+  });
+
+  it.each([2, 48])("builds one document tree for approved changes across %i directories", { timeout: 180_000 }, async (directoryCount) => {
+    const fixture = createFixture();
+    const { docsRepository: docs, hostA, project, root } = fixture;
+    const modified = "docs/batch/edited note.eol";
+    const deleted = "docs/batch/retired.txt";
+    const ignored = "docs/batch/approved.ignore";
+    const absent = "docs/batch/never-created.txt";
+    const added = Array.from({ length: directoryCount }, (_, index) => `docs/batch/folder ${index}/雪 [new note].txt`);
+    writeFile(docs, ".gitattributes", "*.eol text eol=lf\n");
+    writeFile(docs, ".gitignore", `/${ignored}\n`);
+    writeFile(docs, modified, "original\n");
+    writeFile(docs, deleted, "retired\n");
+    const honorsFileMode = git(docs, ["config", "--bool", "core.filemode"]) === "true";
+    if (honorsFileMode) fs.chmodSync(path.join(docs, modified), 0o644);
+    const parent = commitAll(docs, "document batch fixture baseline");
+
+    const metadata = Buffer.from(versionMetadata(HISTORICAL_VERSION, hostA));
+    const modifiedWorktree = Buffer.from("filtered change\r\n");
+    writeFile(docs, METADATA_PATH, metadata);
+    writeFile(docs, modified, modifiedWorktree);
+    if (honorsFileMode) fs.chmodSync(path.join(docs, modified), 0o755);
+    fs.unlinkSync(path.join(docs, deleted));
+    writeFile(docs, ignored, "approved ignored content\n");
+    expect(git(docs, ["check-ignore", "--", ignored])).toBe(ignored);
+    for (const relative of added) writeFile(docs, relative, `${relative}\n`);
+    const checkUserChanges = preserveUserChanges(docs, "docs batch");
+    const outsideIndex = gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH]);
+
+    const binding = await commitObservedDocumentTree({
+      project, docsPaths: [METADATA_PATH, modified, deleted, ignored, absent, ...added],
+      binding: { hostCommit: hostA }, message: "commit approved document batch", version: HISTORICAL_VERSION,
+      metadataPath: METADATA_PATH,
+    });
+    const { docsCommit } = binding;
+    expect(binding).toEqual({ version: HISTORICAL_VERSION, docsCommit: git(docs, ["rev-parse", "HEAD"]),
+      hostCommit: hostA, docsAnchor: HISTORICAL_VERSION });
+    expect(git(docs, ["rev-parse", `${docsCommit}^1`])).toBe(parent);
+    expect(git(docs, ["rev-parse", `refs/tags/${HISTORICAL_VERSION}^{commit}`])).toBe(docsCommit);
+    expect(git(root, ["rev-parse", "HEAD"])).toBe(hostA);
+
+    const changed = git(docs, ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", docsCommit])
+      .split("\0").slice(0, -1);
+    const expectedChanges = new Map<string, string>([
+      [METADATA_PATH, "A"], [modified, "M"], [deleted, "D"], [ignored, "A"],
+      ...added.map((relative): [string, string] => [relative, "A"]),
+    ]);
+    expect(changed).toHaveLength(expectedChanges.size * 2);
+    const changes = new Map<string, string>();
+    for (let index = 0; index < changed.length; index += 2) changes.set(changed[index + 1]!, changed[index]!);
+    expect(changes).toEqual(expectedChanges);
+    expect(gitBuffer(docs, ["show", `${docsCommit}:${METADATA_PATH}`])).toEqual(metadata);
+    expect(gitBuffer(docs, ["show", `${docsCommit}:${modified}`])).toEqual(Buffer.from("filtered change\n"));
+    expect(gitBuffer(docs, ["show", `:${modified}`])).toEqual(Buffer.from("filtered change\n"));
+    expect(fs.readFileSync(path.join(docs, modified))).toEqual(modifiedWorktree);
+    expect(git(docs, ["ls-tree", docsCommit, "--", modified])).toMatch(honorsFileMode ? /^100755 blob /u : /^100644 blob /u);
+    expect(gitBuffer(docs, ["show", `:${ignored}`])).toEqual(Buffer.from("approved ignored content\n"));
+    for (const relative of [added[0]!, added.at(-1)!]) {
+      expect(gitBuffer(docs, ["show", `${docsCommit}:${relative}`])).toEqual(Buffer.from(`${relative}\n`));
+    }
+    expect(git(docs, ["ls-files", "--", deleted, absent])).toBe("");
+    expect(gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH])).toEqual(outsideIndex);
+    expect(gitBuffer(docs, ["show", `${docsCommit}:${STAGED_PATH}`])).toEqual(Buffer.from("docs-staged-a\n"));
+    checkUserChanges();
+  });
+
+  it("rejects an empty approval and tags the existing commit when approved documents are unchanged", { timeout: 180_000 }, async () => {
+    const { docsRepository: docs, hostA, project } = createFixture();
+    const metadata = Buffer.from(versionMetadata(HISTORICAL_VERSION, hostA));
+    writeFile(docs, METADATA_PATH, metadata);
+    const head = commitAll(docs, "already committed version metadata");
+    const checkUserChanges = preserveUserChanges(docs, "docs no change");
+    const indexPath = path.join(docs, ".git", "index");
+    const originalIndex = fs.readFileSync(indexPath);
+    const input: Project.CommitSpecificationCheckpointInput = {
+      project, docsPaths: [], binding: { hostCommit: hostA }, message: "unchanged document tree",
+      version: HISTORICAL_VERSION, metadataPath: METADATA_PATH,
+    };
+    expect(await Project.commitSpecificationCheckpoint(input)).toMatchObject({
+      ok: false, code: "INVALID_PATH", details: { effect: "none" },
+    });
+    expect(git(docs, ["rev-parse", "HEAD"])).toBe(head);
+    expect(git(docs, ["tag", "--list", HISTORICAL_VERSION])).toBe("");
+    expect(fs.readFileSync(indexPath)).toEqual(originalIndex);
+    checkUserChanges();
+
+    const binding = data(await Project.commitSpecificationCheckpoint({
+      ...input, docsPaths: [METADATA_PATH, DOCS_SPEC_PATH],
+    }), "bind the unchanged document tree");
+    expect(binding).toEqual({ version: HISTORICAL_VERSION, docsCommit: head, hostCommit: hostA,
+      docsAnchor: HISTORICAL_VERSION });
+    expect(git(docs, ["rev-parse", "HEAD"])).toBe(head);
+    expect(git(docs, ["rev-parse", `refs/tags/${HISTORICAL_VERSION}^{commit}`])).toBe(head);
+    expect(gitBuffer(docs, ["show", `:${METADATA_PATH}`])).toEqual(metadata);
+    checkUserChanges();
+  });
+
+  it("rejects a candidate whose clean-filtered metadata differs from the approved binding", { timeout: 180_000 }, async () => {
+    const { docsRepository: docs, docsA, hostA, project } = createFixture();
+    const metadata = versionMetadata(HISTORICAL_VERSION, hostA);
+    writeFile(docs, METADATA_PATH, metadata);
+    writeFile(docs, ".git/info/attributes", `${METADATA_PATH} filter=change-version-metadata\n`);
+    const node = process.execPath.replaceAll("\\", "/").replaceAll("'", "'\\''");
+    git(docs, ["config", "filter.change-version-metadata.required", "true"]);
+    const checkUserChanges = preserveUserChanges(docs, "docs invalid candidate");
+    const indexPath = path.join(docs, ".git", "index");
+    const originalIndex = fs.readFileSync(indexPath);
+    const alteredCandidates = [
+      versionMetadata(HISTORICAL_VERSION, "f".repeat(hostA.length)),
+      versionMetadata(HISTORICAL_VERSION, hostA, "v9.9"),
+    ];
+
+    for (const candidate of alteredCandidates) {
+      const encoded = Buffer.from(candidate).toString("base64");
+      const filter = `require('node:fs').readFileSync(0);process.stdout.write(Buffer.from('${encoded}', 'base64'))`;
+      git(docs, ["config", "filter.change-version-metadata.clean", `'${node}' -e "${filter}"`]);
+      expect(await Project.commitSpecificationCheckpoint({
+        project, docsPaths: [METADATA_PATH], binding: { hostCommit: hostA }, message: "reject altered candidate",
+        version: HISTORICAL_VERSION, metadataPath: METADATA_PATH,
+      })).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: {
+        effect: "none", issues: [expect.objectContaining({ file: METADATA_PATH })],
+      } });
+      expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsA);
+      expect(git(docs, ["tag", "--list", HISTORICAL_VERSION, "v9.9"])).toBe("");
+      expect(fs.readFileSync(indexPath)).toEqual(originalIndex);
+      expect(fs.readFileSync(path.join(docs, METADATA_PATH), "utf8")).toBe(metadata);
+      checkUserChanges();
+    }
+  });
+
+  it("rolls back the document index when the branch and tag transaction fails", { timeout: 180_000 }, async () => {
+    const { docsRepository: docs, docsA, hostA, project } = createFixture();
+    const metadata = versionMetadata(HISTORICAL_VERSION, hostA);
+    writeFile(docs, METADATA_PATH, metadata);
+    writeFile(docs, DOCS_SPEC_PATH, "approved docs change\n");
+    const checkUserChanges = preserveUserChanges(docs, "docs locked tag");
+    const gitDirectory = git(docs, ["rev-parse", "--absolute-git-dir"]);
+    const indexPath = path.join(gitDirectory, "index");
+    const originalIndex = fs.readFileSync(indexPath);
+    const lock = path.join(gitDirectory, "refs", "tags", `${HISTORICAL_VERSION}.lock`);
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, "foreign tag lock", "utf8");
+
+    const result = await Project.commitSpecificationCheckpoint({
+      project, docsPaths: [METADATA_PATH, DOCS_SPEC_PATH], binding: { hostCommit: hostA }, message: "reject locked tag",
+      version: HISTORICAL_VERSION, metadataPath: METADATA_PATH,
+    });
+    expect(result).toMatchObject({ ok: false, code: "GIT_FAILED", details: { effect: "rolled-back" } });
+    if (result.ok) throw new Error("Locked document tag unexpectedly created");
+    expect(result.error).toMatch(/lock|update-ref/i);
+    expect(git(docs, ["rev-parse", "refs/heads/main"])).toBe(docsA);
+    expect(git(docs, ["tag", "--list", HISTORICAL_VERSION])).toBe("");
+    expect(fs.readFileSync(lock, "utf8")).toBe("foreign tag lock");
+    expect(fs.readFileSync(indexPath)).toEqual(originalIndex);
+    expect(fs.readFileSync(path.join(docs, METADATA_PATH), "utf8")).toBe(metadata);
+    expect(fs.readFileSync(path.join(docs, DOCS_SPEC_PATH), "utf8")).toBe("approved docs change\n");
     checkUserChanges();
   });
 
@@ -483,6 +668,13 @@ describe("unit_repository_history", () => {
       target: { ...input.target, hostCommit: current.hostC } })).toMatchObject({
       ok: false, code: "SOURCE_INVALID", details: { effect: "none" },
     });
+
+    expect(await Project.restoreRepositories({ ...input,
+      target: { ...input.target, docsCommit: "0".repeat(fixture.docsA.length) } })).toMatchObject({
+      ok: false, code: "GIT_FAILED", details: { effect: "none" },
+    });
+    expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(current.docsC);
+    expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(current.hostC);
 
     git(fixture.docsRepository, ["tag", "-d", HISTORICAL_VERSION]);
     expect(await Project.restoreRepositories(input)).toMatchObject({

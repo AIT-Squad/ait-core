@@ -49,6 +49,7 @@ import { Hash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { resolveSelectedRetiringBeforeSnapshot } from "../src/orchestration/generation-receipts.js";
 import * as chunkParser from "../src/doc-model/chunk-parser.js";
 import type { Chunk } from "../src/doc-model/chunk-parser.js";
 import * as docModelSchemas from "../src/doc-model/schemas.js";
@@ -1402,14 +1403,18 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
       const retiredMigration = { ...migration, dispositions: { ...migration.dispositions, chunks: [{
         source_id: retiredRoot.id, before_hash: retiredRoot.source.sha256, action: "retire" as const, target_ids: [], reason,
       }] } };
-      fs.writeFileSync(e1ProjectFile(project, layout.migrationPath!), e1Data(
-        encodeMigrationStorage(retiredMigration, migration.sourceDocuments), "encode the settled migration disposition"));
+      const writeMigration = (state: NonNullable<Specs.Snapshot["migration"]>) =>
+        fs.writeFileSync(e1ProjectFile(project, layout.migrationPath!), e1Data(
+          encodeMigrationStorage(state, migration.sourceDocuments), "encode the migration dispositions and artifact states"));
+      writeMigration(retiredMigration);
       const writeRetirement = (slice: Specs.RetiringSlice) => fs.writeFileSync(retirementPath, e1Data(
         encodeRetiringRecord({ schema: "ait-spec-retiring/1", slices: [slice] }), "encode compact retirement decisions"));
       writeRetirement(retirement);
 
       const readGeneration = () => e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
         selection: { files: [], chunks: [] } }));
+      const readFinalConfirmation = () => e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        selection: { files: [], chunks: [] }, finalConfirmation: true }));
       const readComplete = () => e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version }));
       const complete = await readComplete();
       const full = e1Data(complete.value, "restore the retirement slice for a complete read");
@@ -1429,8 +1434,10 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
         expect(generation.rangeMarkdown).toEqual([]);
         const { view } = e1Data(generation.value, "read generation with an unselected retired document missing");
         expect(view.business.retiring).toEqual([]);
-        expect(view.business.retirementBindings?.map(({ id, sourceRevision, roots, chunkIds }) =>
-          ({ id, sourceRevision, roots, chunkIds }))).toEqual([{ id: retirement.id, sourceRevision, roots: retirement.roots, chunkIds }]);
+        expect(view.business.retirementBindings?.map(({ id, sourceRevision, roots, chunkIds, obligations, obligationSources }) =>
+          ({ id, sourceRevision, roots, chunkIds, obligations, obligationSources }))).toEqual([{
+          id: retirement.id, sourceRevision, roots: retirement.roots, chunkIds, obligations: [], obligationSources: undefined,
+        }]);
         expect(view.revision).toBe(full.semantic.revision);
         expect(view.storageFingerprint).toBe(full.storage.fingerprint);
         expect(view.historyFingerprint).toBe(e1Data(hashHistory(full.history), "hash the complete history"));
@@ -1458,6 +1465,167 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
           details: { issues: [expect.objectContaining({ file: parentGraphPath })] } });
       } finally {
         fs.writeFileSync(parentGraphDisk, parentGraphBytes);
+      }
+
+      const owner = "[TDD]-widget";
+      const target = "src/widget.ts";
+      const oldTdd = migration.sourceChunks.find(({ id }) => id === owner)!;
+      const oldDocument = migration.sourceDocuments.find(({ file }) => file === oldTdd.file)!;
+      const oldTddPath = `${e1Layout(parent).documentsRoot}/${oldTdd.file}`;
+      const artifactPath = e1ProjectFile(project, target);
+      const beforeSha256 = e1Sha256(fs.readFileSync(artifactPath));
+      const evidenceId = "grc-widget-delete";
+      const obligation = { owner, target, evidenceId: null };
+      const artifactRetirement: Specs.RetiringSlice = {
+        ...retirement,
+        id: `ret-${e1Sha256(`${sourceRevision}\u0000${owner}`)}`,
+        roots: [owner],
+        reason: "旧制品已退役",
+        obligations: [obligation],
+      };
+      writeRetirement(artifactRetirement);
+      const retiringArtifact: NonNullable<Specs.Snapshot["migration"]> = {
+        ...retiredMigration,
+        dispositions: {
+          ...retiredMigration.dispositions,
+          chunks: [{ source_id: owner, before_hash: oldTdd.source.sha256, action: "retire", target_ids: [], reason }],
+          artifacts: [{ source_path: target, before_sha256: beforeSha256, action: "retire", target_owner_chunk: null, reason }],
+        },
+        artifactStates: migration.artifactStates.map((state) => state.sourcePath === target
+          ? { ...state, action: "retire", status: "pending", currentSha256: beforeSha256, evidenceId: null } : state),
+      };
+      const recordDeletion = (receipt: string | null): NonNullable<Specs.Snapshot["migration"]> => ({
+        ...retiringArtifact,
+        artifactStates: retiringArtifact.artifactStates.map((state) => state.sourcePath === target
+          ? { ...state, status: "verified", currentSha256: null, evidenceId: receipt } : state),
+        expectedArtifacts: retiringArtifact.expectedArtifacts.map((artifact) => artifact.path === target
+          ? { ...artifact, sha256: null } : artifact),
+      });
+      const expectOriginalRetirementSources = (view: docModelSchemas.IndexedView) => {
+        expect(view.business.migration?.sourceChunks).toContainEqual(oldTdd);
+        expect(view.business.migration?.sourceDocuments).toContainEqual(oldDocument);
+        expect(view.migrationSourceOrigins).toContainEqual({ file: oldTdd.file, version: oldDocument.version,
+          sha256: oldDocument.sha256, originPath: oldTddPath, originVersion: parent });
+        expect(view.physical).toContainEqual({ path: oldTddPath, before: { state: "loaded", sha256: oldDocument.sha256 } });
+        const restored = e1Data(resolveSelectedRetiringBeforeSnapshot({
+          snapshot: { ...view.graph, ...view.business, project, version, profile: view.profileState.view,
+            revision: view.revision, projection: view.projection },
+          tdd: oldTdd.file,
+          target,
+        }), "resolve the original delete design against the restored migration sources");
+        expect(restored.profile).toBe("spec-evolution/1");
+        expect(restored.chunks).toContainEqual(oldTdd);
+        expect(restored.documents).toContainEqual(oldDocument);
+      };
+      const expectOriginalRetirement = async (label: string) => {
+        const observed = await readGeneration();
+        expect(observed.markdown).toContain(oldTddPath);
+        const { view } = e1Data(observed.value, label);
+        expect(view.business.retirementBindings).toBeUndefined();
+        expect(view.business.retiring).toEqual([expect.objectContaining({
+          id: artifactRetirement.id,
+          obligations: [obligation],
+          chunks: expect.arrayContaining([oldTdd]),
+          artifacts: expect.arrayContaining([{ owner, target, tdd: oldTdd.file }]),
+        })]);
+        expectOriginalRetirementSources(view);
+        return view;
+      };
+      writeMigration(retiringArtifact);
+      const pendingGeneration = await expectOriginalRetirement("materialize the pending retirement for delete generation");
+      const expectPendingFinalBinding = async () => {
+        const observed = await readFinalConfirmation();
+        expect(observed.markdown).toEqual([]);
+        expect(observed.rangeMarkdown).toEqual([]);
+        const { view } = e1Data(observed.value, "read the pending approved retirement for final confirmation");
+        expect(view.mutationRevision).toBe(pendingGeneration.mutationRevision);
+        expect(view.business.retiring).toEqual([]);
+        expect(view.business.migration?.sourceChunks.some(({ id }) => id === owner)).toBe(false);
+        expect(view.business.migration?.artifactStates).toContainEqual(expect.objectContaining({
+          sourcePath: target, action: "retire", status: "pending", evidenceId: null,
+        }));
+        expect(view.business.retirementBindings).toEqual([expect.objectContaining({
+          id: artifactRetirement.id, sourceRevision, roots: [owner], obligations: [obligation],
+          obligationSources: [oldTdd.source],
+          documents: expect.arrayContaining([{ file: oldTdd.file, version: baseline, sha256: oldDocument.sha256 }]),
+        })]);
+      };
+      await expectPendingFinalBinding();
+      const driftedBytes = Buffer.from("unexpected retirement target content\n");
+      const originalArtifact = fs.readFileSync(artifactPath);
+      fs.writeFileSync(artifactPath, driftedBytes);
+      try {
+        const changedTarget = await readFinalConfirmation();
+        expect(changedTarget.markdown).toContain(oldTddPath);
+        const { view } = e1Data(changedTarget.value, "retain full retirement sources when the pending artifact bytes differ");
+        expect(view.business.retirementBindings).toBeUndefined();
+        expectOriginalRetirementSources(view);
+      } finally {
+        fs.writeFileSync(artifactPath, originalArtifact);
+      }
+      writeMigration(recordDeletion(evidenceId));
+      await expectOriginalRetirement("materialize the retirement while the target still exists");
+      fs.unlinkSync(artifactPath);
+      writeMigration(retiringArtifact);
+      await expectPendingFinalBinding();
+      fs.unlinkSync(parentGraphDisk);
+      try {
+        const missing = await readFinalConfirmation();
+        expect(missing.markdown).toEqual([]);
+        expect(missing.rangeMarkdown).toEqual([]);
+        expect(missing.value).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+          details: { issues: [expect.objectContaining({ file: parentGraphPath })] } });
+      } finally {
+        fs.writeFileSync(parentGraphDisk, parentGraphBytes);
+      }
+      writeMigration(recordDeletion(null));
+      await expectOriginalRetirement("materialize the absent retirement without a recorded receipt");
+
+      writeMigration(recordDeletion(evidenceId));
+      const settledFull = e1Data((await readComplete()).value, "restore the completed historical retirement");
+      const oldTddDisk = e1ProjectFile(project, oldTddPath);
+      const oldTddBytes = fs.readFileSync(oldTddDisk);
+      expect(e1Sha256(oldTddBytes)).toBe(oldDocument.sha256);
+      fs.unlinkSync(oldTddDisk);
+      const settled = await readGeneration().finally(() => fs.writeFileSync(oldTddDisk, oldTddBytes));
+      expect(settled.markdown).toEqual([]);
+      expect(settled.rangeMarkdown).toEqual([]);
+      const { view: settledView } = e1Data(settled.value, "bind the completed retirement from index and graph metadata");
+      expect(settledView.business.retiring).toEqual([]);
+      expect(settledView.graph.artifacts).toEqual([]);
+      expect(settledView.business.migration?.artifactStates).toContainEqual(expect.objectContaining({
+        sourcePath: target, action: "retire", status: "verified", currentSha256: null, evidenceId,
+      }));
+      expect(settledView.business.retirementBindings).toEqual([expect.objectContaining({
+        id: artifactRetirement.id,
+        sourceRevision,
+        roots: [owner],
+        obligations: [obligation],
+        obligationSources: [oldTdd.source],
+        documents: expect.arrayContaining([{ file: oldTdd.file, version: baseline, sha256: oldDocument.sha256 }]),
+        chunkIds,
+      })]);
+      expect(settledView.revision).toBe(settledFull.semantic.revision);
+      expect(settledView.mutationRevision).toBe(settledFull.revision);
+
+      const generationWithBody = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+        selection: { files: [], chunks: [], migrationPrdChunks: [prdId] } }));
+      expect(generationWithBody.markdown).toContain(oldTddPath);
+      const design = e1Data(generationWithBody.value, "read the original design for generation when requested");
+      expect(design.migrationPrdSections).toEqual([{ source: chunkIdentity.source, originVersion: parent,
+        originPath: originalPath, range, content: originalChunk }]);
+      expect(design.view.business.retirementBindings).toBeUndefined();
+      expect(design.view.business.retiring).toEqual(settledFull.semantic.retiring);
+      expect(design.view.mutationRevision).toBe(settledView.mutationRevision);
+      expectOriginalRetirementSources(design.view);
+
+      writeRetirement({ ...artifactRetirement, obligations: [{ ...obligation, evidenceId: "grc-different-delete" }] });
+      for (const readRetirement of [readGeneration, readFinalConfirmation]) {
+        const mismatched = await readRetirement();
+        expect(mismatched.markdown).toEqual([]);
+        expect(mismatched.rangeMarkdown).toEqual([]);
+        expect(mismatched.value).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+          details: { issues: [expect.objectContaining({ file: target, chunk: owner })] } });
       }
     }, "graph-conversion");
   });

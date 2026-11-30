@@ -2926,6 +2926,7 @@ const unchangedRequirementMarker = 'PRD_UNCHANGED_BOUNDARY_ERRORS_雪';
 const childEditMarker = 'LEAF_TEST_ONLY_REVISION_雪';
 const greetingSignature = 'export function greet(name: string): string';
 const gateChecks = [], sourceReadChecks = [], dependencyChecks = [];
+const acceptanceSelections = [], documentMerges = [];
 const rootTarget = 'tests/root_module.test.mjs', moduleTarget = 'tests/leaf_module.test.mjs';
 const codeTarget = 'src/greeting.mjs', unitTarget = 'tests/greeting.unit.test.mjs';
 const expectedEdges = [
@@ -2997,7 +2998,10 @@ async function observeSpecReads(action) {
     assert.deepEqual(started, dispatched, 'Every observed Worker starts with the specification read probe');
     const reads = events.filter(event => event.kind === 'read');
     assert.ok(reads.every(({pid, threadId}) => threadId === 0 || started.includes(pid + ':' + threadId)));
-    return {result, reads, workers: started.length};
+    const firstTestIndex = events.findIndex(event => event.kind === 'test-started');
+    const firstTest = firstTestIndex === -1 ? null : events[firstTestIndex];
+    const readsBeforeFirstTest = firstTest === null ? reads : events.slice(0, firstTestIndex).filter(event => event.kind === 'read');
+    return {result, reads, workers: started.length, firstTest, readsBeforeFirstTest};
   } finally {
     delete process.env.AIT_SYSTEM_SPEC_READS;
   }
@@ -3462,6 +3466,10 @@ function outputFor(identity, version, direct) {
     '    const mark = stage => fs.appendFileSync(process.env.AIT_DIRECT_SYSTEM_TRACE,',
     '      JSON.stringify({id, stage, invocation, testSha256: sha(new URL(import.meta.url)),',
     '        artifactSha256: sha(new URL("../src/greeting.mjs", import.meta.url))}) + ' + JSON.stringify('\n') + ');',
+    ...(direct ? [
+      '    const specTrace = process.env.AIT_SYSTEM_SPEC_READS;',
+      '    if (specTrace) fs.appendFileSync(specTrace, JSON.stringify({kind:"test-started",id,at:Date.now()}) + String.fromCharCode(10));',
+    ] : []),
     '    mark("start");',
     '    const expected = process.env.AIT_DIRECT_FAIL_RUN === id ? "other expected greeting" : ' + JSON.stringify(expectedGreeting()) + ';',
     '    assert.equal(greet("Ada"), expected);',
@@ -3658,6 +3666,73 @@ async function checkIndependentModules(version) {
   }
   return [...standaloneEvidence.values()];
 }
+async function observeConfirmation(version, graphSchema, entry, stage, launch) {
+  const requestedAt = Date.now();
+  const observation = await observeSpecReads(launch);
+  assert.ok(observation.workers > 0, version + ' ' + stage + ' observes the installed worker');
+  const {firstTest, readsBeforeFirstTest} = observation;
+  assert.ok(firstTest, version + ' ' + stage + ' starts a real TEST');
+  assert.deepEqual(readsBeforeFirstTest, [], version + ' ' + stage + ' reads no specification body before TEST starts');
+  return {result: observation.result, firstTest, record: {version, graphSchema, entry, stage,
+    reads: readsBeforeFirstTest.length, startupWaitMs: firstTest.at - requestedAt}};
+}
+function recordConfirmation(measurement, events, evidence) {
+  const activeRuns = events.filter(event => event.stage === 'start').map(event => event.id);
+  assert.ok(activeRuns.includes(measurement.firstTest.id));
+  const terminalTimes = activeRuns.map(id => Date.parse(evidence.find(row => row.run_id === id).finished_at));
+  assert.ok(terminalTimes.every(Number.isFinite));
+  const testExecutionMs = Math.max(...terminalTimes) - measurement.firstTest.at;
+  assert.ok(measurement.record.startupWaitMs >= 0 && testExecutionMs >= 0);
+  acceptanceSelections.push({...measurement.record, started: activeRuns.sort(), testExecutionMs,
+    results: Object.fromEntries(evidence.map(row => [row.run_id, row.status]))});
+}
+async function observeDocumentMerge(version, graphSchema, entry, launch) {
+  const previous = heads().docs;
+  const outside = 'outside-approved-document-merge.note';
+  const outsideFile = path.join(docsRoot, outside);
+  const staged = 'unrelated staged content';
+  const dirty = 'unrelated worktree content';
+  fs.writeFileSync(outsideFile, staged, {flag: 'wx'});
+  gitFacts(docsRoot, ['add', '--', outside]);
+  const indexEntry = gitFacts(docsRoot, ['ls-files', '--stage', '--', outside]);
+  assert.notEqual(indexEntry, '');
+  fs.writeFileSync(outsideFile, dirty);
+  const gitTrace = specTrace + '.git';
+  fs.writeFileSync(gitTrace, '');
+  const previousTrace = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = gitTrace.replaceAll('\\', '/');
+  let merged, docsMergeMs;
+  try {
+    const start = performance.now();
+    merged = await launch();
+    docsMergeMs = performance.now() - start;
+  } finally {
+    if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previousTrace;
+  }
+  const commands = fs.readFileSync(gitTrace, 'utf8').trim().split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line))
+    .filter(event => event.event === 'cmd_name').map(event => event.name);
+  assert.ok(commands.length > 0, 'Observe Git processes from the actual document merge');
+  const individualTreeCommands = commands.filter(name => name === 'hash-object' || name === 'mktree');
+  assert.deepEqual(individualTreeCommands, [], 'Document merge starts no per-file object or per-directory tree commands');
+  const committedPaths = gitFacts(docsRoot, ['diff-tree', '--no-commit-id', '--no-renames', '--name-only', '-r', '-z', previous, merged.commit])
+    .split('\0').filter(Boolean);
+  const approved = [fileOf(prd), fileOf(root), fileOf(leaf), fileOf(greet)].map(file => 'docs/' + file).sort();
+  assert.deepEqual(committedPaths.filter(file => file.startsWith('docs/')).sort(), approved);
+  assert.ok(committedPaths.includes('.meta/versions/' + version + '.yaml'));
+  assert.ok(committedPaths.includes('.meta/spec-confirmations/' + version + '.json'));
+  assert.ok(!committedPaths.includes(outside));
+  assert.equal(gitFacts(docsRoot, ['ls-files', '--stage', '--', outside]), indexEntry);
+  assert.equal(gitFacts(docsRoot, ['show', ':' + outside]), staged);
+  assert.equal(fs.readFileSync(outsideFile, 'utf8'), dirty);
+  const tagCommit = gitFacts(docsRoot, ['rev-parse', 'refs/tags/' + version + '^{commit}']);
+  assert.equal(tagCommit, merged.commit);
+  documentMerges.push({version, graphSchema, entry, approved, tagCommit, docsMergeMs,
+    gitCommands: commands.length, individualTreeCommands: individualTreeCommands.length});
+  gitFacts(docsRoot, ['update-index', '--force-remove', '--', outside]);
+  fs.unlinkSync(outsideFile);
+  return merged;
+}
 async function finish(version, direct, useCli = false) {
   const expected = [
     {id: 'unit_greeting', test: unitCase, file: direct ? unitTarget : moduleTarget, oldOwner: leafTest},
@@ -3675,8 +3750,30 @@ async function finish(version, direct, useCli = false) {
   assert.deepEqual(sorted(required), sorted(expectedRequired));
   const runs = expected.map(({id, test, file}) => ({id, testChunkId: test,
     command: '"' + process.execPath + '" --test --test-name-pattern="^' + id + '$" "' + file + '"'}));
-  await ok('acceptance.set', {command: 'node --test', plan: {protocol: planKey, version, runs}});
-  const exerciseGates = direct && mode === 'fresh' && version === 'v0.9';
+  const plan = {protocol: planKey, version, runs};
+  const configuration = {command: 'node --test', plan};
+  const measured = direct && mode === 'fresh' && (version === 'v0.9' || version === 'v0.2');
+  const entry = useCli ? 'cli' : 'node';
+  let graphSchema;
+  if (measured) {
+    const status = useCli ? unwrap(installedCli(['version', 'status', version])) : await ok('version.status', {version});
+    graphSchema = status.graph_schema;
+    assert.equal(graphSchema, 'ait-specgraph/2');
+    const start = trace().length;
+    const planFile = traceFile + '.plan.json';
+    if (useCli) save(planFile, JSON.stringify(plan));
+    const registration = await observeSpecReads(() => useCli
+      ? unwrap(installedCli(['acceptance', 'set', configuration.command, '--plan-file', planFile]))
+      : ok('acceptance.set', configuration));
+    assert.ok(registration.workers > 0, 'Observe the installed worker that registers the plan');
+    assert.equal(registration.firstTest, null);
+    assert.deepEqual(registration.reads, [], version + ' plan registration reads no specification body');
+    assert.equal(trace().length, start, 'Plan registration does not start TEST');
+    acceptanceSelections.push({version, graphSchema, entry, stage: 'registration', reads: registration.reads.length, started: []});
+  } else {
+    await ok('acceptance.set', configuration);
+  }
+  const exerciseGates = measured && version === 'v0.9';
   let standaloneEvidence = [];
   if (exerciseGates) {
     const beforeMerge = [observedFiles(), heads(), trace()];
@@ -3687,10 +3784,44 @@ async function finish(version, direct, useCli = false) {
     assert.deepEqual([observedFiles(), heads(), trace()], beforeMerge);
     standaloneEvidence = await checkIndependentModules(version);
   }
+  const confirm = () => useCli ? installedCli(['version', 'confirm', version]) : call('version.confirm', {version});
+  let retainedUnit;
+  if (exerciseGates) {
+    const before = trace().length;
+    process.env.AIT_DIRECT_FAIL_RUN = 'module_leaf';
+    let firstAttempt;
+    try {
+      firstAttempt = await observeConfirmation(version, graphSchema, entry, 'first-confirm', confirm);
+    } finally {
+      delete process.env.AIT_DIRECT_FAIL_RUN;
+    }
+    fail(firstAttempt.result, 'ACCEPTANCE_FAILED');
+    const inspected = await ok('version.inspect', {version});
+    assert.notEqual(inspected.confirmation.state, 'valid');
+    assert.equal(inspected.acceptance.complete, false);
+    const standaloneIds = new Set(standaloneEvidence.map(item => item.evidence_id));
+    const evidence = inspected.acceptance.evidence.filter(item => !standaloneIds.has(item.evidence_id));
+    const byRun = new Map(evidence.map(item => [item.run_id, item]));
+    assert.equal(evidence.length, 3);
+    assert.deepEqual([...byRun.keys()].sort(), ['module_leaf', 'module_root', 'unit_greeting']);
+    const unit = byRun.get('unit_greeting'), leaf = byRun.get('module_leaf'), parent = byRun.get('module_root');
+    assert.deepEqual([unit.status, unit.exit_code, leaf.status, leaf.exit_code, parent.status, parent.exit_code],
+      ['passed', 0, 'failed', 1, 'not_run', null]);
+    assert.match(parent.reason, /prerequisite/i);
+    assert.deepEqual([parent.started_at, parent.finished_at], [null, null]);
+    const events = trace().slice(before);
+    assert.deepEqual(events.map(({id, stage}) => [id, stage]), [
+      ['unit_greeting', 'start'], ['unit_greeting', 'finish'], ['module_leaf', 'start'],
+    ]);
+    recordConfirmation(firstAttempt, events, evidence);
+    retainedUnit = {evidence: unit, events: events.filter(event => event.id === 'unit_greeting')};
+  }
   const before = trace().length, beforeConfirm = heads();
   const hostTargets = [...new Set([codeTarget, ...expected.map(({file}) => file)])];
   const hasHostChanges = gitFacts(process.cwd(), ['status', '--porcelain=v1', '--untracked-files=all', '--', ...hostTargets]) !== '';
-  const confirmed = useCli ? unwrap(installedCli(['version', 'confirm', version])) : await ok('version.confirm', {version});
+  const measurement = measured ? await observeConfirmation(version, graphSchema, entry,
+    retainedUnit === undefined ? 'first-confirm' : 'retry-confirm', confirm) : null;
+  const confirmed = unwrap(measurement === null ? await confirm() : measurement.result);
   const {acceptance} = confirmed;
   const afterConfirm = heads();
   assert.equal(confirmed.code_result, afterConfirm.host);
@@ -3726,7 +3857,15 @@ async function finish(version, direct, useCli = false) {
     }
     assert.equal((await ok('version.inspect', {version})).confirmation.state, 'valid');
   }
-  const events = trace().slice(before), starts = events.filter(event => event.stage === 'start');
+  const attemptEvents = trace().slice(before);
+  if (retainedUnit !== undefined) {
+    assert.deepEqual(attemptEvents.filter(event => event.stage === 'start').map(event => event.id).sort(), ['module_leaf', 'module_root']);
+    assert.deepEqual(acceptance.layered.evidence.find(row => row.run_id === 'unit_greeting'), retainedUnit.evidence,
+      'The same round retains the original successful unit execution and its start and end times');
+  }
+  if (measurement !== null) recordConfirmation(measurement, attemptEvents, acceptance.layered.evidence);
+  const events = [...(retainedUnit?.events ?? []), ...attemptEvents];
+  const starts = events.filter(event => event.stage === 'start');
   assert.equal(starts.length, expected.length);
   assert.equal(new Set(starts.map(event => event.invocation)).size, expected.length);
   for (const {id, test, file} of expected) {
@@ -3747,7 +3886,8 @@ async function finish(version, direct, useCli = false) {
       events.findIndex(item => item.id === afterId && item.stage === 'start'));
   }
   const beforeMerge = trace().length;
-  const merged = useCli ? unwrap(installedCli(['version', 'merge', version])) : await ok('version.merge', {version});
+  const merge = () => useCli ? unwrap(installedCli(['version', 'merge', version])) : ok('version.merge', {version});
+  const merged = measured ? await observeDocumentMerge(version, graphSchema, entry, merge) : await merge();
   assert.equal(merged.git, 'committed');
   assert.equal(merged.tag_created, true);
   assert.equal(trace().length, beforeMerge);
@@ -3996,7 +4136,7 @@ async function reviseChildTest() {
 }
 const childRevision = fresh ? await reviseChildTest() : undefined;
 console.log(JSON.stringify({ok: true, data: {mode, reports: [firstReport, secondReport], receipts: [firstReceipts, secondReceipts],
-  gateChecks, sourceReadChecks, dependencyChecks, parentScope, childRevision}}));
+  gateChecks, sourceReadChecks, dependencyChecks, acceptanceSelections, documentMerges, parentScope, childRevision}}));
 `;
 function installedSystemScript(controller: string): string {
   const graph = inputData(encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [],
@@ -4063,6 +4203,28 @@ describe("module_root_system_contract_tests", () => {
       expect(report.data.receipts.map((entries: Data[]) => entries.length)).toEqual([mode === "fresh" ? 4 : 3, 4]);
       expect(report.data.sourceReadChecks).toHaveLength(mode === "fresh" ? 18 : 8);
       if (mode === "fresh") {
+        const observations = report.data.acceptanceSelections as Data[];
+        expect(observations.map(({version, graphSchema, entry, stage, reads, started}) => [version, graphSchema, entry, stage, reads, started])).toEqual([
+          ["v0.9", "ait-specgraph/2", "node", "registration", 0, []],
+          ["v0.9", "ait-specgraph/2", "node", "first-confirm", 0, ["module_leaf", "unit_greeting"]],
+          ["v0.9", "ait-specgraph/2", "node", "retry-confirm", 0, ["module_leaf", "module_root"]],
+          ["v0.2", "ait-specgraph/2", "cli", "registration", 0, []],
+          ["v0.2", "ait-specgraph/2", "cli", "first-confirm", 0, ["module_leaf", "module_root", "unit_greeting"]],
+        ]);
+        expect(observations[1]!.results).toEqual({module_leaf: "failed", module_root: "not_run", unit_greeting: "passed"});
+        for (const item of observations.filter(({stage}) => stage !== "registration")) {
+          expect(item.startupWaitMs).toBeGreaterThanOrEqual(0);
+          expect(item.testExecutionMs).toBeGreaterThanOrEqual(0);
+        }
+        const merges = report.data.documentMerges as Data[];
+        expect(merges.map(({version, graphSchema, entry, individualTreeCommands}) => [version, graphSchema, entry, individualTreeCommands])).toEqual([
+          ["v0.9", "ait-specgraph/2", "node", 0], ["v0.2", "ait-specgraph/2", "cli", 0],
+        ]);
+        for (const item of merges) {
+          expect(item.tagCommit).toMatch(/^[0-9a-f]{40,64}$/);
+          expect(item.docsMergeMs).toBeGreaterThanOrEqual(0);
+          expect(item.gitCommands).toBeGreaterThan(0);
+        }
         expect(report.data.gateChecks).toHaveLength(20);
         expect(report.data.childRevision).toEqual({ version: "v0.3", reusedParent: "[FSD]-product:TEST",
           regeneratedChild: "[FSD]-product-engine:TEST", runs });
@@ -4070,6 +4232,9 @@ describe("module_root_system_contract_tests", () => {
           { failure: "module_leaf", leaf: "failed", parent: "not_run", parentStarted: 0, parentExitCode: null },
           { failure: "module_root", leaf: "passed", parent: "failed", parentStarted: 1, parentExitCode: 1 },
         ]);
+      } else {
+        expect(report.data.acceptanceSelections).toEqual([]);
+        expect(report.data.documentMerges).toEqual([]);
       }
       expect((await gitEvidence(cwd, "direct TEST host")).status).toBe("");
       expect((await gitEvidence(projectDocs(cwd), "direct TEST documents")).status).toBe("");

@@ -6,16 +6,18 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 
+import type { IndexedView } from "../doc-model/schemas.js";
 import { commitWriteSet } from "../foundation/io.js";
 import type * as Protocol from "../protocol/types.js";
+import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { readVersionHeader } from "../versioning/version-manager.js";
 import {
   DEFAULT_TIMEOUT, buildRunManifests, bytes, fail, inputObject, issue, materialFingerprints,
-  parsedPlan, projectCheck, safeData, same, sha, strictJson, success,
+  parsedPlan, projectCheck, readAcceptanceMetadata, safeData, same, sha, strictJson, success,
   type Evidence, type Plan, type TestRun,
 } from "./acceptance-planning.js";
 import {
-  manifestWithRound, readCurrentAcceptanceFacts, selectRound, verifyAcceptance,
+  manifestWithRound, readCurrentAcceptanceFacts, readIndexedAcceptanceFacts, selectRound, verifyAcceptance,
   type AcceptancePurpose, type CurrentAcceptanceFacts, type LedgerPayload,
 } from "./acceptance-results.js";
 import * as Registry from "./registry.js";
@@ -319,8 +321,34 @@ function makeOutcome(plan: Plan, evidence: Evidence[], executed: Evidence[], iss
   return { ran: actual.length > 0, passed, exitCode: nonzero?.exitCode ?? actual.at(-1)?.exitCode ?? null,
     evidence: ordered, changedFiles: [], issues: allIssues };
 }
+type RunSource = {
+  runId: string;
+  materialFingerprint: Protocol.Sha256;
+  manifest: Registry.Manifest;
+};
+
+type IndexedExecutionFacts = Omit<CurrentAcceptanceFacts, "snapshot"> & {
+  view: IndexedView;
+  runSources: readonly RunSource[];
+};
+
+type AcceptanceExecutionFacts = CurrentAcceptanceFacts | IndexedExecutionFacts;
+
+async function readExecutionFacts(project: Protocol.ProjectContext, version: Protocol.VersionId):
+  Protocol.AsyncResult<AcceptanceExecutionFacts> {
+  const metadata = await readAcceptanceMetadata(project, version); if (!metadata.ok) return metadata;
+  if (metadata.data.meta.projection === "indexed/1") {
+    const selected = await readMutationSnapshot({ project, version: { kind: "version", id: version },
+      selection: { files: [], chunks: [] } });
+    if (!selected.ok) return selected;
+    const { view } = selected.data;
+    if (view.graph.graphSchema === "ait-specgraph/2") return readIndexedAcceptanceFacts(view);
+  }
+  return readCurrentAcceptanceFacts({ project, version });
+}
+
 export async function executeAcceptance(input: { project: Protocol.ProjectContext; plan: Plan; purpose: AcceptancePurpose;
-  onProgress?: Protocol.ProgressHandler; facts?: CurrentAcceptanceFacts }): Protocol.AsyncResult<Outcome> {
+  onProgress?: Protocol.ProgressHandler; facts?: AcceptanceExecutionFacts }): Protocol.AsyncResult<Outcome> {
   let started = false;
   let progressId: string | undefined;
   try {
@@ -331,24 +359,42 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     const supplied = parsedPlan(input.plan); if (!supplied.ok) return supplied;
     const state = await readVersionHeader({ project: project.data, version: supplied.data.version }); if (!state.ok) return state;
     if (!["tdd-confirm", "version-confirmed"].includes(state.data.phase)) return fail("TDD_NOT_CONFIRMED", "Acceptance requires a confirmed TDD design");
-    const facts = input.facts === undefined
-      ? await readCurrentAcceptanceFacts({ project: project.data, version: supplied.data.version })
+    const facts: Protocol.Result<AcceptanceExecutionFacts> = input.facts === undefined
+      ? await readExecutionFacts(project.data, supplied.data.version)
       : success(input.facts);
     if (!facts.ok) return facts;
-    if (facts.data.version !== supplied.data.version || !same(facts.data.snapshot.project, project.data) ||
-        facts.data.records.ledger.version !== supplied.data.version || !same(facts.data.records.ledger.project, project.data))
+    const observed = facts.data;
+    const observedProject = "view" in observed ? observed.view.project : observed.snapshot.project;
+    if (observed.version !== supplied.data.version || !same(observedProject, project.data) ||
+        observed.records.ledger.version !== supplied.data.version || !same(observed.records.ledger.project, project.data))
       return fail("SOURCE_INVALID", "Acceptance facts belong to another invocation project or version");
-    const plan = facts.data.currentPlan;
-    if (plan === null || plan.fingerprint !== supplied.data.fingerprint || facts.data.configuration.plan?.fingerprint !== plan.fingerprint)
+    const plan = observed.currentPlan;
+    if (plan === null || plan.fingerprint !== supplied.data.fingerprint || observed.configuration.plan?.fingerprint !== plan.fingerprint)
       return fail("ACCEPTANCE_PLAN_STALE", "Acceptance plan is not the saved current plan");
-    if (!facts.data.configuration.check.passed || plan.issues.some((entry) => entry.severity === "block"))
-      return fail("ACCEPTANCE_PLAN_INVALID", "Acceptance plan has unresolved inputs", facts.data.configuration.check.issues);
-    const materials = materialFingerprints(facts.data.snapshot, plan);
-    const manifests = buildRunManifests(facts.data.snapshot, plan, materials); if (!manifests.ok) return manifests;
-    const manifestByRun = new Map(manifests.data.map(entry => [entry.runId, entry.manifest]));
+    if (!observed.configuration.check.passed || plan.issues.some((entry) => entry.severity === "block"))
+      return fail("ACCEPTANCE_PLAN_INVALID", "Acceptance plan has unresolved inputs", observed.configuration.check.issues);
+    let runSources: readonly RunSource[];
+    if ("view" in observed) {
+      if (!Array.isArray(observed.runSources))
+        return fail("SOURCE_INVALID", "Indexed acceptance facts are missing their run sources");
+      runSources = observed.runSources;
+    } else {
+      const { snapshot } = observed;
+      if (snapshot.graphSchema === "ait-specgraph/2")
+        return fail("SOURCE_INVALID", "Direct TEST execution requires indexed acceptance facts");
+      const materials = materialFingerprints(snapshot, plan);
+      const manifests = buildRunManifests(snapshot, plan, materials);
+      if (!manifests.ok) return manifests;
+      runSources = manifests.data.map(({ runId, manifest }) => ({ runId, manifest, materialFingerprint: materials.get(runId)! }));
+    }
+    const sourcesByRun = new Map(runSources.map(source => [source.runId, source]));
+    if (sourcesByRun.size !== runSources.length || sourcesByRun.size !== plan.runs.length ||
+        plan.runs.some(run => !sourcesByRun.has(run.id)))
+      return fail("SOURCE_INVALID", "Acceptance run sources do not cover the current plan");
+    const manifestByRun = new Map(runSources.map(({ runId, manifest }) => [runId, manifest]));
     const fingerprints = new Map(plan.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
     const prerequisitesByRun = new Map(plan.after.map(entry => [entry.run, entry.prerequisites]));
-    const round = selectRound(plan, input.purpose, facts.data.records, manifestByRun); if (!round.ok) return round;
+    const round = selectRound(plan, input.purpose, observed.records, manifestByRun); if (!round.ok) return round;
     const roundManifestByRun = new Map<string, Registry.Manifest>();
     for (const [runId, manifest] of manifestByRun) {
       const bound = manifestWithRound(manifest, plan.version, round.data.identity); if (!bound.ok) return bound;
@@ -362,9 +408,9 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     const onStarted = (): void => { started = true; };
     let results: ProcessResult[];
     if (input.purpose === "version.confirm") {
-      results = await scheduleConfirmation(plan, evidenceByRun, facts.data.records.evidence, cores.data, onStarted);
+      results = await scheduleConfirmation(plan, evidenceByRun, observed.records.evidence, cores.data, onStarted);
     } else {
-      const previous = [...facts.data.records.evidence];
+      const previous = [...observed.records.evidence];
       results = [];
       for (const run of plan.runs) {
         if (evidenceByRun.has(run.id)) continue;
@@ -385,13 +431,13 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     const records = executed.map((item): Registry.Record<Protocol.VersionId> => {
       const run = runsById.get(item.runId)!;
       const payload: LedgerPayload = { schema: "ait-acceptance-result/1", evidence: item,
-        command: run.command, materialFingerprint: materials.get(run.id)! };
+        command: run.command, materialFingerprint: sourcesByRun.get(run.id)!.materialFingerprint };
       const payloadBytes = bytes(payload);
       return { id: item.id, kind: "acceptance", schema: "acceptance/1", version: plan.version,
         recordedAt: item.finishedAt ?? new Date().toISOString(), payload: payloadBytes, payloadHash: sha(payloadBytes),
         manifest: roundManifestByRun.get(run.id)! };
     }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    const writes = Registry.proposeTransition({ project: project.data, existing: facts.data.records.ledger,
+    const writes = Registry.proposeTransition({ project: project.data, existing: observed.records.ledger,
       append: records, invalidations: [] });
     if (!writes.ok) {
       progress(input.onProgress, progressId, input.purpose, "failed");

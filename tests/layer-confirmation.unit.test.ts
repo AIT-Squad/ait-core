@@ -1,5 +1,7 @@
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
 import { NewModelManager, applyLayerDecision, reviewLayer, type Applied, type ApplyLayerDecisionInput, type Discussion, type SpecScope } from "../src/new-model/model-manager.js";
 import { readChunk } from "../src/doc-model/chunk-parser.js";
 import { VersionManager, readMigrationPreflight, type LayerWorkingState } from "../src/versioning/version-manager.js";
@@ -7,7 +9,7 @@ import { mergeVersion, versionMerge } from "../src/versioning/merge-engine.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewContext, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { executeOperation } from "../src/api/operations.js";
@@ -1057,7 +1059,7 @@ const E2_CONFIRMATION_RUNS = [
   ], api: "orchestrate" },
 ] as const;
 const E2_RUN_TRACE = ".e2-confirmation-runs";
-const E2_FAIL_ROOT = ".e2-confirmation-fail-root";
+const E2_FAIL_LEAF = ".e2-confirmation-fail-leaf";
 
 async function generateConfirmationArtifact(fixture: E2Fixture, owner: string, target: string, content: string) {
   const input = fixtureInput(fixture);
@@ -1106,8 +1108,8 @@ async function prepareConfirmationArtifacts(fixture: E2Fixture) {
     "",
   ].join("\n"));
   for (const { id, owner, file, api, check } of E2_CONFIRMATION_RUNS) {
-    const failureControl = owner === E2_FSD_TEST
-      ? [`assert.equal(fs.existsSync(${JSON.stringify(E2_FAIL_ROOT)}), false);`]
+    const failureControl = owner === E2_CHILD_TEST
+      ? [`assert.equal(fs.existsSync(${JSON.stringify(E2_FAIL_LEAF)}), false);`]
       : [];
     await generateConfirmationArtifact(fixture, owner, file, [
       'const assert = require("node:assert/strict");',
@@ -1126,6 +1128,44 @@ async function prepareConfirmationArtifacts(fixture: E2Fixture) {
 function readConfirmationRuns(fixture: E2Fixture): string[] {
   const file = path.join(fixture.project.cwd, E2_RUN_TRACE);
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : [];
+}
+
+async function confirmWithoutSpecReadsBeforeTest<T>(project: Protocol.ProjectContext, invoke: () => Promise<T>): Promise<T> {
+  const readFile = vi.spyOn(fs.promises, "readFile");
+  const readFileSync = vi.spyOn(fs, "readFileSync");
+  const open = vi.spyOn(fs.promises, "open");
+  const spawn = vi.spyOn(childProcess, "spawn");
+  syncBuiltinESMExports();
+  try {
+    const result = await invoke();
+    const firstTest = spawn.mock.calls.findIndex(([, args]) =>
+      Array.isArray(args) && args.some((arg) => arg.includes("--test-reporter=tap")));
+    expect(firstTest, "the managed TEST command must actually launch").toBeGreaterThanOrEqual(0);
+    const firstTestOrder = spawn.mock.invocationCallOrder[firstTest]!;
+    const reads = [
+      ...readFile.mock.calls.map(([file], index) => ({ file, order: readFile.mock.invocationCallOrder[index]! })),
+      ...readFileSync.mock.calls.map(([file], index) => ({ file, order: readFileSync.mock.invocationCallOrder[index]! })),
+      ...open.mock.calls.map(([file], index) => ({ file, order: open.mock.invocationCallOrder[index]! })),
+    ];
+    const docsRepository = path.dirname(project.docsRoot);
+    const specReads = reads.flatMap(({ file, order }) => {
+      if (order >= firstTestOrder) return [];
+      const name = typeof file === "string" ? file
+        : file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString() : null;
+      if (name === null) return [];
+      const relative = path.relative(docsRepository, name).split(path.sep).join("/");
+      return !relative.startsWith("../") && !path.isAbsolute(relative) && /(?:^|\/)(?:prd|fsd|tdd)\/.*\.md$/i.test(relative)
+        ? [relative] : [];
+    });
+    expect(specReads, "specification bodies read before the first TEST starts").toEqual([]);
+    return result;
+  } finally {
+    spawn.mockRestore();
+    open.mockRestore();
+    readFileSync.mockRestore();
+    readFile.mockRestore();
+    syncBuiltinESMExports();
+  }
 }
 
 async function configureConfirmationRuns(fixture: E2Fixture) {
@@ -1393,6 +1433,8 @@ describe("unit_layer_confirmation", () => {
     const docsStart = e2Git(fixture.root.root, ["rev-parse", "HEAD"]);
     const artifactPaths = [E2_ARTIFACT, ...E2_CONFIRMATION_RUNS.map(({ file }) => file)].sort();
     const requiredRuns = E2_CONFIRMATION_RUNS.map(({ id }) => id);
+    const [unitRun, leafRun, rootRun] = E2_CONFIRMATION_RUNS;
+    const retriedTrace = [unitRun.id, leafRun.id, leafRun.id, rootRun.id];
     const prepared = vi.spyOn(VersionRecords, "prepareFinalConfirmation");
     const execute = vi.spyOn(Acceptance, "executeAcceptance");
     const evaluate = vi.spyOn(VersionRecords, "evaluateFinalInvocation");
@@ -1408,14 +1450,22 @@ describe("unit_layer_confirmation", () => {
       expect(e2Failure(await confirmVersion(accepted), "ACCEPTANCE_PLAN_REQUIRED").details?.effect).toBe("none");
       expect(execute).not.toHaveBeenCalled();
       const publicPlan = await configureConfirmationRuns(fixture);
-      const failureFlag = path.join(input.project.cwd, E2_FAIL_ROOT);
-      fs.writeFileSync(failureFlag, "fail root TEST\n");
-      const rejected = e2Failure(await confirmVersion({ ...accepted, includeObservation: true }), "ACCEPTANCE_FAILED");
+      const failureFlag = path.join(input.project.cwd, E2_FAIL_LEAF);
+      fs.writeFileSync(failureFlag, "fail leaf TEST\n");
+      const rejected = e2Failure(await confirmWithoutSpecReadsBeforeTest(input.project,
+        () => confirmVersion({ ...accepted, includeObservation: true })), "ACCEPTANCE_FAILED");
       const failedRound = await readOutcome(0);
       expect(rejected.details).toMatchObject({ effect: "partial", issues: failedRound.issues });
       expect(rejected).not.toHaveProperty("data");
-      expect(failedRound.evidence.find(({ runId }) => runId === "v048_root_module")).toMatchObject({ status: "failed", exitCode: 1 });
-      expect(readConfirmationRuns(fixture)).toEqual(requiredRuns);
+      expect(failedRound).toMatchObject({ ran: true, passed: false, exitCode: 1, evidence: [
+        { runId: unitRun.id, target: unitRun.owner, status: "passed", exitCode: 0,
+          startedAt: expect.any(String), finishedAt: expect.any(String) },
+        { runId: leafRun.id, target: leafRun.owner, status: "failed", exitCode: 1,
+          startedAt: expect.any(String), finishedAt: expect.any(String) },
+        { runId: rootRun.id, target: rootRun.owner, status: "not-run", exitCode: null,
+          startedAt: null, finishedAt: null, reason: expect.stringContaining("prerequisite") },
+      ] });
+      expect(readConfirmationRuns(fixture)).toEqual([unitRun.id, leafRun.id]);
       expect(await readPhase()).toMatchObject({ phase: "tdd-confirm", confirmationToken: null });
       expect(await readRecord()).toBeNull();
       expect(e2Git(input.project.cwd, ["rev-parse", "HEAD"])).toBe(hostStart);
@@ -1427,12 +1477,18 @@ describe("unit_layer_confirmation", () => {
       const writeIssue = { code: "WRITE_FAILED", message: "final record storage unavailable", severity: "block" as const };
       save.mockResolvedValueOnce({ ok: false, code: "WRITE_FAILED", error: writeIssue.message,
         details: { effect: "rolled-back", retryable: true, issues: [writeIssue] } });
-      const saveFailure = e2Failure(await confirmVersion({ ...accepted, includeObservation: true }), "WRITE_FAILED");
+      const saveFailure = e2Failure(await confirmWithoutSpecReadsBeforeTest(input.project,
+        () => confirmVersion({ ...accepted, includeObservation: true })), "WRITE_FAILED");
       const retriedRound = await readOutcome(1);
-      const retained = failedRound.evidence.filter(({ status }) => status === "passed");
-      expect(retained).toHaveLength(2);
-      expect(retriedRound.evidence).toEqual(expect.arrayContaining(retained));
-      expect(readConfirmationRuns(fixture)).toEqual([...requiredRuns, "v048_root_module"]);
+      expect(retriedRound).toMatchObject({ ran: true, passed: true, exitCode: 0, issues: [] });
+      expect(retriedRound.evidence.map(({ runId }) => runId)).toEqual(requiredRuns);
+      expect(retriedRound.evidence[0]).toEqual(failedRound.evidence[0]);
+      for (const index of [1, 2]) {
+        expect(retriedRound.evidence[index]).toMatchObject({ status: "passed", exitCode: 0,
+          startedAt: expect.any(String), finishedAt: expect.any(String) });
+        expect(retriedRound.evidence[index]!.id).not.toBe(failedRound.evidence[index]!.id);
+      }
+      expect(readConfirmationRuns(fixture)).toEqual(retriedTrace);
       const boundHead = e2Git(input.project.cwd, ["rev-parse", "HEAD"]);
       expect(boundHead).not.toBe(hostStart);
       expect(e2Git(input.project.cwd, ["diff-tree", "--no-commit-id", "--name-only", "-r", boundHead]).split("\n").sort())
@@ -1453,16 +1509,26 @@ describe("unit_layer_confirmation", () => {
       expect(await readRecord()).toMatchObject({ schema: "ait-final-confirmation/2", state: "confirmed",
         request: { artifactPaths, version: input.version }, result: plain });
       expect(await readPhase()).toMatchObject({ phase: "version-confirmed", confirmationToken: plain.confirmationToken, binding: plain.binding });
-      expect(readConfirmationRuns(fixture)).toEqual([...requiredRuns, "v048_root_module", ...requiredRuns]);
+      expect(readConfirmationRuns(fixture)).toEqual([...retriedTrace, ...requiredRuns]);
 
       const observed = e2Data(await confirmVersion({ ...accepted, includeObservation: true }), "confirm with invocation observation");
       const actual = await readOutcome(3);
       const preparation: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[4]!.value;
       const gate = e2Data(preparation, "read design facts used by the same invocation");
       expect(gate.revoked).toBe(true);
+      expect(gate.facts).toMatchObject({ view: { graph: { graphSchema: "ait-specgraph/2" }, documents: [] } });
+      const evaluation: Awaited<ReturnType<typeof VersionRecords.evaluateFinalInvocation>> = await evaluate.mock.results[2]!.value;
+      const evaluated = e2Data(evaluation, "read evaluated facts for the successful invocation");
+      expect(evaluated.generationEnforcement).toBe("block");
+      expect(evaluated.snapshot).toMatchObject({ graphSchema: "ait-specgraph/2", version: { kind: "version", id: input.version } });
+      expect(evaluated.snapshot.artifacts).toEqual(expect.arrayContaining([
+        { owner: E2_TDD_ROOT, target: E2_ARTIFACT },
+        ...E2_CONFIRMATION_RUNS.map(({ owner, file }) => ({ owner, target: file })),
+      ]));
       expect(observed.acceptance).toEqual(actual);
-      expect(observed.observed).toEqual({ artifactCount: artifactPaths.length, snapshot: gate.facts.snapshot.semantic,
-        generationEnforcement: "block", acceptance: { version: input.version, mode: "current", command: "node --test",
+      expect(observed.observed).toEqual({ artifactCount: artifactPaths.length, snapshot: evaluated.snapshot,
+        generationEnforcement: evaluated.generationEnforcement,
+        acceptance: { version: input.version, mode: "current", command: "node --test",
           plan: gate.facts.plan, publicPlan, scope: gate.facts.acceptanceFacts.configuration.scope, evidence: actual.evidence,
           check: { passed: true, issues: actual.issues, fingerprint: gate.facts.plan.fingerprint } } });
       expect(actual.evidence.map(({ runId }) => runId).sort()).toEqual([...requiredRuns].sort());
@@ -1471,10 +1537,12 @@ describe("unit_layer_confirmation", () => {
       const { observed: _observation, ...official } = observed;
       const recorded = await readRecord();
       expect(recorded?.request).toMatchObject({ artifactPaths, source: { acceptancePlanFingerprint: gate.facts.plan.fingerprint } });
+      expect(recorded?.request.source).toEqual(evaluated.source);
+      expect(recorded?.confirmation).toEqual(evaluated.confirmation);
       expect(recorded?.result).toEqual(official);
       expect(await readPhase()).toMatchObject({ phase: "version-confirmed", confirmationToken: official.confirmationToken,
         binding: official.binding });
-      const fullTrace = [...requiredRuns, "v048_root_module", ...requiredRuns, ...requiredRuns];
+      const fullTrace = [...retriedTrace, ...requiredRuns, ...requiredRuns];
       expect(readConfirmationRuns(fixture)).toEqual(fullTrace);
 
       expect(prepared).toHaveBeenCalledTimes(5);

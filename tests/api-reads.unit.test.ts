@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { createCoreApi } from "../src/index.js";
-import { readPublicGenerationStatus } from "../src/api/read-models.js";
+import { projectAcceptanceStatus, readPublicGenerationStatus } from "../src/api/read-models.js";
 import { executeOperation } from "../src/api/operations.js";
 import type { Specs } from "../src/doc-model/schemas.js";
+import { readAcceptanceView, type AcceptanceView, type Evidence, type NormalizedPublicAcceptancePlan } from "../src/evidence/acceptance.js";
+import { configureAcceptanceWithObservation } from "../src/evidence/acceptance-planning.js";
 import * as Generation from "../src/orchestration/generation-receipts.js";
 import * as Snapshot from "../src/specgraph/snapshot.js";
 import * as Versioning from "../src/versioning/version-manager.js";
@@ -166,6 +168,159 @@ describe("unit_api_reads", () => {
     expect(await api.session.get()).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
     expect(bytes(root)).toEqual(corruptSummarySource);
   }, 120_000);
+  it("projects a saved direct TEST plan from its graph identity and observed acceptance view", async () => {
+    const root = await active(), api = publicClient(root);
+    await firstPrd(root);
+    publicData(await api.prd.confirm(), "confirm requirements for the acceptance projection");
+
+    const fsd = "[FSD]-consumer", responsibility = fsd + ":file", moduleTest = fsd + ":TEST";
+    const tdd = "[TDD]-consumer_file", unitTest = tdd + ":TEST";
+    const moduleTarget = "tests/consumer.module.mjs", unitTarget = "tests/consumer.unit.mjs", sourceTarget = "src/consumer.mjs";
+    const moduleBytes = "module_bytes", moduleState = "module_state", unitFile = "unit_file";
+    const writeDesign = async (layer: "fsd" | "tdd", id: string, parent: string, graph: T.GraphChanges,
+      chunks: { id: string; role: T.NodeInput["role"]; content: string }[]): Promise<void> => {
+      const destination = layer + "/" + id + ".md";
+      const intent = { id, parent, file: destination };
+      const analysis = publicDiscussion(publicData(await api[layer].create({ ...intent,
+        evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+      }), "analyze " + id));
+      const decisions = chunks.map((chunk, index): T.Decision => {
+        graph.nodes.set.push({ id: chunk.id, file: destination, layer,
+          containing_chunk: chunk.role === "root" ? null : id, role: chunk.role });
+        return { id: chunk.id, action: "add", reason: "Define the acceptance projection fixture",
+          content: "<!-- @id:" + chunk.id + " -->\n" + chunk.content + (layer === "fsd" ? "### 对外接口\n" : ""),
+          placement: { file: destination, after_chunk: chunks[index - 1]?.id ?? null } };
+      });
+      publicWritten(publicData(await api[layer].create({ ...intent, contextToken: analysis.context_token,
+        evolution: { protocol: "spec-evolution/1", kind: "apply", decisions, graph },
+      }), "apply " + id));
+    };
+    const moduleCoverage: T.TestBinding = { test_chunk: moduleTest, kind: "module", subjects: [responsibility],
+      test_tdd_roots: [], child_tests: [], unit_targets: [], runs: [
+        { id: moduleBytes, scenario_chunk: responsibility }, { id: moduleState, scenario_chunk: moduleTest },
+      ] };
+    const moduleGraph = emptyGraph();
+    moduleGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
+    moduleGraph.artifacts.set.push({ owner_chunk: moduleTest, target_file: moduleTarget });
+    moduleGraph.tests.set.push(moduleCoverage);
+    await writeDesign("fsd", fsd, prd, moduleGraph, [
+      { id: fsd, role: "root", content: "## Consumer module\nProduce and verify the consumer file.\n" },
+      { id: responsibility, role: "responsibility", content: "## File content\nProduce deterministic consumer bytes.\n" },
+      { id: moduleTest, role: "test", content: "## TEST module\n1. Verify the file bytes.\n2. Verify its public observation.\n" },
+    ]);
+    publicData(await api.fsd.confirm(), "confirm the module and its TEST");
+    const fileGraph = emptyGraph();
+    fileGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
+    fileGraph.artifacts.set.push({ owner_chunk: tdd, target_file: sourceTarget }, { owner_chunk: unitTest, target_file: unitTarget });
+    fileGraph.tests.set.push({ test_chunk: unitTest, kind: "unit", subjects: [tdd], test_tdd_roots: [], child_tests: [],
+      unit_targets: [], runs: [{ id: unitFile, scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [unitTest] });
+    await writeDesign("tdd", tdd, responsibility, fileGraph, [
+      { id: tdd, role: "root", content: "## Consumer file\nReturn the fixed consumer value.\n" },
+      { id: unitTest, role: "test", content: "## TEST file\n1. Verify the exact fixed value.\n" },
+    ]);
+    publicData(await api.tdd.confirm(), "confirm the direct file and unit TEST bindings");
+    for (const target of [sourceTarget, unitTarget, moduleTarget]) {
+      const targetPath = path.join(root, target);
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, "// " + target + "\n", "utf8");
+    }
+
+    const project = { cwd: root, docsRoot: path.join(root, "project-docs", "docs"), metaRoot: path.join(root, "project-docs", ".meta") };
+    const command = "node --version", timeoutMs = 600000;
+    const publicPlan = { protocol: "spec-evolution/1", version, runs: [
+      { id: unitFile, testChunkId: unitTest, command, after: [], timeoutMs },
+      { id: moduleBytes, testChunkId: moduleTest, command, after: [], timeoutMs },
+      { id: moduleState, testChunkId: moduleTest, command, after: [moduleBytes], timeoutMs },
+    ] } satisfies NormalizedPublicAcceptancePlan;
+    const registered = await configureAcceptanceWithObservation({ project, command, publicPlan });
+    if (!registered.ok) throw new Error(registered.code + ": " + registered.error);
+    const { observation, savedView } = registered.data;
+    if (!("view" in observation) || savedView === undefined || savedView.plan === null) {
+      throw new Error("Expected the registered acceptance plan and its indexed observation");
+    }
+    const { graphSchema } = observation.view.graph;
+    if (graphSchema !== "ait-specgraph/2") throw new Error("Expected the graph's direct TEST format");
+    expect(observation.view.documents).toEqual([]);
+    expect(savedView.scope.targets.map(({ id, targetFile }) => ({ id, targetFile }))).toEqual([
+      { id: moduleTest, targetFile: moduleTarget }, { id: unitTest, targetFile: unitTarget },
+    ]);
+
+    const before = bytes(root);
+    const snapshot = await Snapshot.readSpecSnapshot({ project, version: { kind: "version", id: version } });
+    if (!snapshot.ok) throw new Error(snapshot.code + ": " + snapshot.error);
+    expect(snapshot.data.graphSchema).toBe(graphSchema);
+    const fullView = await readAcceptanceView({ project, version });
+    if (!fullView.ok) throw new Error(fullView.code + ": " + fullView.error);
+    const status = projectAcceptanceStatus(savedView, { graphSchema });
+    expect(status).toStrictEqual(projectAcceptanceStatus(fullView.data, snapshot.data));
+    const requiredRuns = [
+      { id: moduleBytes, test_chunk: moduleTest, scenario_chunk: responsibility },
+      { id: moduleState, test_chunk: moduleTest, scenario_chunk: moduleTest },
+      { id: unitFile, test_chunk: unitTest, scenario_chunk: null },
+    ];
+    expect(status).toStrictEqual({ protocol: "spec-evolution/1", version, plan_fingerprint: savedView.plan.fingerprint,
+      required_targets: [moduleTest, unitTest], required_runs: requiredRuns,
+      uncovered_targets: [moduleTest, unitTest], uncovered_runs: [moduleBytes, moduleState, unitFile],
+      plan: { ...publicPlan, runs: [publicPlan.runs[0], { ...publicPlan.runs[1], after: [unitFile] },
+        { ...publicPlan.runs[2], after: [moduleBytes, unitFile] }] }, evidence: [], complete: false,
+    });
+
+    // Model two observed outcomes at the unit boundary without executing the configured commands.
+    const plan = savedView.plan;
+    const runFingerprint = (id: string): string => {
+      const fingerprint = plan.runFingerprints.find(run => run.runId === id)?.fingerprint;
+      if (fingerprint === undefined) throw new Error("The registered plan lacks a fingerprint for " + id);
+      return fingerprint;
+    };
+    const passed: Evidence = { id: "unit-file-passed", planId: plan.id, runId: unitFile, target: unitTest,
+      status: "passed", sourceFingerprint: runFingerprint(unitFile), startedAt: "2026-01-01T00:00:00.000Z",
+      finishedAt: "2026-01-01T00:00:01.000Z", exitCode: 0, signal: null, reason: null, logRef: null };
+    const notRun: Evidence = { id: "module-state-not-run", planId: plan.id, runId: moduleState,
+      target: moduleTest, status: "not-run", sourceFingerprint: runFingerprint(moduleState), startedAt: null, finishedAt: null,
+      exitCode: null, signal: null, reason: "Prerequisite did not pass", logRef: null };
+    const evidence = [passed, notRun];
+    const observedStatus = projectAcceptanceStatus({ ...savedView, evidence }, { graphSchema });
+    expect(observedStatus).toStrictEqual(projectAcceptanceStatus({ ...fullView.data, evidence }, snapshot.data));
+    expect(observedStatus).toStrictEqual({ ...status, uncovered_targets: [moduleTest], uncovered_runs: [moduleBytes, moduleState],
+      evidence: [
+        { evidence_id: passed.id, plan_id: plan.id, run_id: unitFile, test_chunk: unitTest, status: "passed",
+          source_fingerprint: passed.sourceFingerprint, started_at: passed.startedAt, finished_at: passed.finishedAt,
+          exit_code: 0, signal: null, reason: null, log_ref: null },
+        { evidence_id: notRun.id, plan_id: plan.id, run_id: moduleState, test_chunk: moduleTest, status: "not_run",
+          source_fingerprint: notRun.sourceFingerprint, started_at: null, finished_at: null,
+          exit_code: null, signal: null, reason: notRun.reason, log_ref: null },
+      ],
+    });
+    expect(bytes(root)).toEqual(before);
+  }, 120_000);
+
+  it("uses the historical test TDD root for a legacy graph and diagnoses a missing mapping", () => {
+    const root = directory();
+    const project = { cwd: root, docsRoot: path.join(root, "project-docs", "docs"), metaRoot: path.join(root, "project-docs", ".meta") };
+    const owner = "[FSD]-consumer:TEST", testTddRoot = "[TDD]-consumer_check", testTdd = "tdd/" + testTddRoot + ".md";
+    const content = "<!-- @id:" + testTddRoot + " -->\n## Historical test TDD\n";
+    const revision = createHash("sha256").update(content).digest("hex");
+    const ref = { kind: "version", id: version } as const;
+    const snapshot: Specs.Snapshot = { profile: "spec-evolution/1", project, version: ref, revision, chunks: [
+      { id: testTddRoot, file: testTdd, layer: "tdd", role: "root", containingChunk: null, title: "Historical test TDD",
+        content, summary: null, startLine: 1, source: { file: testTdd, chunk: testTddRoot, version: ref, sha256: revision } },
+    ], documents: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [] };
+    const run = { id: "legacy_file", testTdd, scenario: testTddRoot + ":check" };
+    const view: AcceptanceView = { version, command: null, plan: null, publicPlan: null, mode: "historical", evidence: [],
+      check: { passed: false, issues: [], fingerprint: revision },
+      scope: { revision, pending: [], targets: [{ id: owner, ownerFile: "fsd/[FSD]-consumer.md", kind: "module",
+        subjectChunks: [], testTdds: [testTdd], childTests: [], unitTargets: [], requiredRuns: [run] }] },
+    };
+    expect(projectAcceptanceStatus(view, snapshot)).toStrictEqual({ protocol: "spec-evolution/1", version,
+      plan_fingerprint: null, required_targets: [owner], uncovered_targets: [owner],
+      required_runs: [{ id: run.id, test_chunk: owner, test_tdd_root: testTddRoot, scenario_chunk: run.scenario }],
+      uncovered_runs: [run.id], plan: null, evidence: [], complete: false,
+    });
+    expect(() => projectAcceptanceStatus(view, { ...snapshot, chunks: [] })).toThrow(
+      expect.objectContaining({ code: "SOURCE_INVALID", message: "Test TDD file has no unique root: " + testTdd }),
+    );
+  });
+
   it("reports current file drift separately from an immutable historical receipt", async () => {
     const root = await active();
     const docsRoot = path.join(root, "project-docs", "docs");
