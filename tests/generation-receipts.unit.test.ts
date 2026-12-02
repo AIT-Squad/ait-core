@@ -1340,7 +1340,8 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
 });
 
 describe("unit_generation_receipts | direct module TEST reuse", () => {
-  it("keeps the original only for the exact module owner and current reviewed sources", { timeout: 180_000 }, async () => {
+  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "tdd-reopen") => {
+    const verifyLeafInterface = scenario === "leaf-interface";
     const workspace = await initializeManagedGeneration("direct");
     const { project } = workspace;
     const prd = "[PRD]-receipt_reuse", parent = "[FSD]-receipt_reuse", leaf = "[FSD]-receipt_reuse-display";
@@ -1480,7 +1481,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     if (publicSection.state !== "present") throw new Error("Expected a non-empty public interface");
     expect(publicSection.content).toContain("export function format(value: string): string;");
     const leafReceipt = original.receipts.find(({ owner }) => owner === leafTest);
-    if (leafReceipt === undefined) throw new Error("Expected the leaf module's actual write receipt");
+    if (leafReceipt?.artifactAction !== "write") throw new Error("Expected the leaf module's actual write receipt");
     expect(original.ledger.records.find(({ id }) => id === leafReceipt.id)?.manifest.sources).toContainEqual({
       kind: "chunk", id: parentDuty, view: "current", projection: "public-interface", version: E3_WORKING,
       state: "loaded", sha256: sha256(publicSection.content),
@@ -1553,6 +1554,108 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     expect(mergedRecords.receipts).toContainEqual(parentReceipt);
     await applyGenerationDesign(project, "prd", prdScope, emptyGenerationChanges());
     await confirmGenerationLayer(project, "prd");
+    if (scenario === "tdd-reopen") {
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+      await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "fsd");
+      const retainTddDesigns = async () => {
+        await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
+        await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
+      };
+      const readModuleHistory = async () => e3Data(await readGenerationRecords({
+        project, version: next, owner: parentTest, target: parentTarget, mode: "historical",
+      }), "read the successor module TEST history");
+      const readRound = async () => {
+        const working = e3Data(await readLayerWorkingState({ project, version: next.id }), "read the successor round");
+        if (working === null) throw new Error("Expected an active successor round");
+        return working.state;
+      };
+      await retainTddDesigns();
+      await confirmGenerationLayer(project, "tdd");
+      const initial = e3Data((await readIndexed(next)).result, "verify the original baseline reuses");
+      expect(initial.check).toMatchObject({ passed: true, issues: [] });
+      const prior = initial.reuses.find(({ owner, active }) => owner === parentTest && active);
+      const priorEvidence = initial.ledger.records.find(({ id }) => id === prior?.id);
+      if (prior === undefined || priorEvidence === undefined) throw new Error("Expected the verified baseline module reuse");
+      expect(prior).toMatchObject({ owner: parentTest, ownerFile: parentFile, target: parentTarget, artifactSha256: sha256(parentBytes),
+        source: { version: E3_VERSION, owner: parentTest, ownerFile: parentFile, target: parentTarget, artifactFingerprint: sha256(parentBytes) } });
+      expect(e3Data(await readVersionArtifacts({ project, version: next.id }), "read originals after baseline reuse").entries).toEqual([]);
+
+      const prepared = e3Data(await prepareGeneration({ project, version: next.id, owner: implementation, output: "memory" }),
+        "prepare an ordinary write before reopening TDD");
+      if (prepared.mode !== "prepare") throw new Error("Expected an ordinary write delivery");
+      const { token } = prepared.delivery;
+      e3Data(await resolveGenerationToken({ project, generationToken: token }), "resolve the current ordinary write token");
+      const beforeReopen = await readRound();
+      const designBeforeReopen = await readDesign(next);
+      expect(e3Data(await reopenLayer({ project, layer: "tdd" }), "reopen only TDD").phase).toBe("tdd-creating");
+      await retainTddDesigns();
+      expect(await readRound()).toMatchObject({ instanceId: beforeReopen.instanceId,
+        epochs: { ...beforeReopen.epochs, tdd: beforeReopen.epochs.tdd + 1 } });
+      expect((await readDesign(next)).revision).toBe(designBeforeReopen.revision);
+      const beforeRenewal = await readModuleHistory();
+      expect(beforeRenewal.reuses).toEqual([prior]);
+
+      const modulePath = path.join(workspace.root, parentTarget);
+      const originalBytes = fs.readFileSync(modulePath);
+      try {
+        fs.appendFileSync(modulePath, "// changed module TEST bytes\r\n");
+        const withDrift = e3Image(workspace);
+        expect(await confirmLayer({ project, layer: "tdd" })).toMatchObject({ ok: false, code: "IMPACT_UNRESOLVED",
+          details: { issues: expect.arrayContaining([expect.objectContaining({ code: "GENERATION_INVALID", file: parentFile, chunk: parentTest })]) } });
+        expect(await readModuleHistory()).toEqual(beforeRenewal);
+        expect(e3Image(workspace)).toEqual(withDrift);
+      } finally {
+        fs.writeFileSync(modulePath, originalBytes);
+      }
+
+      await confirmGenerationLayer(project, "tdd");
+      const renewedRecords = e3Data((await readIndexed(next)).result, "verify the renewed module reuse from the index");
+      expect(renewedRecords.check).toMatchObject({ passed: true, issues: [] });
+      const renewed = renewedRecords.reuses.find(({ owner, active }) => owner === parentTest && active);
+      const renewedEvidence = renewedRecords.ledger.records.find(({ id }) => id === renewed?.id);
+      if (renewed === undefined || renewedEvidence === undefined) throw new Error("Expected the renewed module TEST evidence");
+      expect(renewed.id).not.toBe(prior.id);
+      expect(renewed.designFingerprint).not.toBe(prior.designFingerprint);
+      expect(renewed).toMatchObject({ owner: prior.owner, ownerFile: prior.ownerFile, target: prior.target,
+        beforeSha256: prior.beforeSha256, artifactSha256: prior.artifactSha256, source: prior.source });
+      const previousSources = priorEvidence.manifest.sources.filter(({ id }) => id !== "generation-instance");
+      expect(renewedEvidence.manifest.policyVersion).toBe(priorEvidence.manifest.policyVersion);
+      expect(renewedEvidence.manifest.sources.filter(({ id }) => id !== "generation-instance")).toEqual(previousSources);
+      expect(renewedEvidence.manifest.sources.find(({ id }) => id === "generation-instance")?.sha256)
+        .not.toBe(priorEvidence.manifest.sources.find(({ id }) => id === "generation-instance")?.sha256);
+      const renewedHistory = await readModuleHistory();
+      expect(renewedHistory.reuses).toHaveLength(2);
+      expect(renewedHistory.reuses).toContainEqual({ ...prior, active: false });
+      expect(renewedHistory.reuses).toContainEqual(renewed);
+      expect(renewedHistory.ledger.records.find(({ id }) => id === prior.id)).toEqual(priorEvidence);
+      expect(renewedHistory.deliveries).toEqual([]);
+      expect(renewedHistory.receipts).toEqual([]);
+      expect(fs.readFileSync(modulePath)).toEqual(originalBytes);
+      expect(await resolveGenerationToken({ project, generationToken: token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+
+      const beforeRepeat = e3Image(workspace);
+      const repeated = e3Data(await planArtifactReuses({ snapshot: await readDesign(next),
+        mutationId: "receipt-repeat-after-tdd-reopen", recordedAt: "2026-11-29T12:00:00.000Z" }), "replan the verified same-round reuses");
+      expect(repeated.records).toContainEqual(renewed);
+      expect(repeated.writes.changes).toEqual([]);
+      expect(await readModuleHistory()).toEqual(renewedHistory);
+      expect(e3Image(workspace)).toEqual(beforeRepeat);
+      expect(e3Data(await Acceptance.readAcceptanceRecords({ project, version: next.id }), "read TEST results before final confirmation").evidence)
+        .toEqual([]);
+      const config = e3Data(await Acceptance.configureAcceptance({ project, command: "node",
+        publicPlan: { protocol: "spec-evolution/1", version: next.id, runs: configuredRuns } }), "configure all successor TEST runs");
+      expect(config.check.passed).toBe(true);
+      const finished = e3Data(await confirmVersion({ project, version: next.id, accepted: true }), "run every TEST in the reopened iteration");
+      expect(finished.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      expect(finished.acceptance.evidence).toHaveLength(configuredRuns.length);
+      for (const { id, testChunkId } of configuredRuns) {
+        expect(finished.acceptance.evidence).toContainEqual(expect.objectContaining({ runId: id, target: testChunkId,
+          status: "passed", startedAt: expect.any(String), exitCode: 0 }));
+      }
+      return;
+    }
+
     const schedule = emptyGenerationChanges();
     schedule.graph.testCoverage.set = [{ ...leafCoverage, unitTargets: leafUnitTargets,
       requiredRuns: [{ id: "receipt_leaf_rescheduled", scenario: null }] }];
@@ -1641,29 +1744,6 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     });
     expect(e3Image(workspace)).toEqual(drift);
 
-    fs.writeFileSync(parentPath, parentBytes);
-    await confirmRequirementChange("系统 SHALL 返回完整值。", "系统 SHALL 返回完整值，包含空输入的结果，并保持输入顺序。");
-    // Review the selected module again while preserving its public interface and implementation.
-    await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
-    const beforeCriterionEdit = await readDesign(next);
-    const previousTest = beforeCriterionEdit.chunks.find(({ id }) => id === parentTest)!;
-    const testDocument = beforeCriterionEdit.documents.find(({ file }) => file === parentFile)!;
-    const criterion = emptyGenerationChanges();
-    criterion.decisions.push({ id: parentTest, action: "modify", before: {
-      file: parentFile, documentSha256: testDocument.sha256, range: testDocument.chunks.find(({ id }) => id === parentTest)!,
-    }, content: previousTest.content.replace("核对值与顺序", "核对值、顺序及空输入的结果"), reason: generationRequest });
-    await applyGenerationDesign(project, "fsd", parentScope, criterion);
-    await confirmGenerationLayer(project, "fsd");
-    const changedCriterion = await readDesign(next);
-    expect(changedCriterion.chunks.find(({ id }) => id === parentTest)?.content).toContain("核对值、顺序及空输入的结果");
-    expect(sha256(fs.readFileSync(parentPath))).toBe(sha256(parentBytes));
-    const afterCriterionEdit = e3Data(await reuse(changedCriterion, "receipt-parent-criterion-edit"), "reject reuse after an actual criterion edit");
-    expect(afterCriterionEdit.records.some(({ owner }) => owner === parentTest)).toBe(false);
-    const indexedCriterion = e3Data((await readIndexed(next)).result, "reject the old indexed evidence after a managed TEST edit");
-    expect(indexedCriterion.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
-      expect.objectContaining({ code: "GENERATION_INVALID", file: parentTarget, chunk: parentTest }),
-    ]) });
-
     const reviseDesign = async (layer: "fsd" | "tdd", scope: typeof parentScope | typeof leafScope | typeof widthScope,
       revisions: readonly { id: string; before: string; after: string }[]) => {
       const snapshot = await readDesign(next);
@@ -1676,8 +1756,91 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
           file: scope.file, documentSha256: document.sha256, range: document.chunks.find(range => range.id === id)!,
         }, content: source.content.replace(before, after), reason: generationRequest });
       }
-      await applyGenerationDesign(project, layer, scope, changes);
+      const discussion = e3Data(await reviewLayer({ project, layer, request: generationRequest, scope }), "review " + scope.file);
+      if (verifyLeafInterface && scope.kind === "fsd") expect(discussion.input.requiredDecisions).toContain(parentDuty);
+      e3Data(await applyLayerDecision({ project, layer, request: generationRequest, changes,
+        contextToken: discussion.contextToken }), "accept " + scope.file);
     };
+
+    fs.writeFileSync(parentPath, parentBytes);
+    await confirmRequirementChange("系统 SHALL 返回完整值。", "系统 SHALL 返回完整值，包含空输入的结果，并保持输入顺序。");
+    if (verifyLeafInterface) {
+      await reviseDesign("fsd", parentScope, [{ id: parentDuty, before: "子模块提供显示值。",
+        after: "子模块提供显示值和输入宽度，空字符串仍生成阶段前缀。" }]);
+    } else {
+      // Review the selected module again while preserving its public interface and implementation.
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+    }
+    const beforeCriterionEdit = await readDesign(next);
+    const previousTest = beforeCriterionEdit.chunks.find(({ id }) => id === parentTest)!;
+    const testDocument = beforeCriterionEdit.documents.find(({ file }) => file === parentFile)!;
+    const criterion = emptyGenerationChanges();
+    criterion.decisions.push({ id: parentTest, action: "modify", before: {
+      file: parentFile, documentSha256: testDocument.sha256, range: testDocument.chunks.find(({ id }) => id === parentTest)!,
+    }, content: previousTest.content.replace("核对值与顺序", "核对值、顺序及空输入的结果"), reason: generationRequest });
+    await applyGenerationDesign(project, "fsd", parentScope, criterion);
+    if (verifyLeafInterface) await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
+    await confirmGenerationLayer(project, "fsd");
+    const changedCriterion = await readDesign(next);
+    expect(changedCriterion.chunks.find(({ id }) => id === parentTest)?.content).toContain("核对值、顺序及空输入的结果");
+    expect(sha256(fs.readFileSync(parentPath))).toBe(sha256(parentBytes));
+    const afterCriterionEdit = e3Data(await reuse(changedCriterion, "receipt-parent-criterion-edit"), "reject reuse after an actual criterion edit");
+    expect(afterCriterionEdit.records.some(({ owner }) => owner === parentTest)).toBe(false);
+    const indexedCriterion = e3Data((await readIndexed(next)).result, "reject the old indexed evidence after a managed TEST edit");
+    expect(indexedCriterion.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+      expect.objectContaining({ code: "GENERATION_INVALID", file: parentTarget, chunk: parentTest }),
+    ]) });
+
+    if (verifyLeafInterface) {
+      expect(changedCriterion.migration).toBeUndefined();
+      expect(changedCriterion.interfaceExports.some(({ boundary }) => boundary === parentDuty)).toBe(false);
+      const retainedSection = e3Data(ChunkParsing.readChunk({ snapshot: changedCriterion, chunk: parentDuty, projection: "public-interface" }),
+        "read the unchanged interface after the admitted prose edit");
+      expect(retainedSection).toMatchObject({ state: "present", content: publicSection.content });
+      expect(retainedSection.source.sha256).not.toBe(publicSection.source.sha256);
+      const readLeafResult = async () => {
+        const capture = e3Data(await readMutationSnapshot({ project, version: next, selection: { files: [], chunks: [] } }),
+          "capture current indexed generation sources");
+        return e3Data(await readIndexedAcceptanceGeneration(capture.view), "verify the indexed leaf module reuse");
+      };
+      const leafIssues = (records: Awaited<ReturnType<typeof readLeafResult>>) => records.check.issues.filter(({ file, chunk }) =>
+        file === leafFile || file === leafTarget || chunk === leafTest);
+      const persistAndVerifyLeafReuse = async (plan: typeof afterCriterionEdit) => {
+        const leafReuse = plan.records.find(({ owner }) => owner === leafTest);
+        if (leafReuse === undefined) throw new Error("Expected a reuse of the leaf module TEST");
+        expect(leafReuse).toMatchObject({ owner: leafTest, ownerFile: leafFile, target: leafTarget, artifactSha256: leafReceipt.artifactSha256,
+          source: { owner: leafTest, ownerFile: leafFile, target: leafTarget, artifactFingerprint: leafReceipt.artifactSha256 } });
+        expect(plan.evidenceRecords.find(({ id }) => id === leafReuse.id)?.manifest.sources).toContainEqual({
+          kind: "chunk", id: parentDuty, view: "current", projection: "public-interface", version: next,
+          state: "loaded", sha256: sha256(publicSection.content),
+        });
+        await e3Apply([plan.writes], "persist the real leaf module reuse");
+        const beforeRead = e3Image(workspace);
+        const retainedReuse = await readLeafResult();
+        expect(retainedReuse.reuses).toContainEqual(leafReuse);
+        expect(leafIssues(retainedReuse)).toEqual([]);
+        expect(e3Image(workspace)).toEqual(beforeRead);
+        return leafReuse;
+      };
+      const proseReuse = await persistAndVerifyLeafReuse(afterCriterionEdit);
+
+      await confirmRequirementChange("包含空输入的结果，并保持输入顺序。",
+        "包含空输入的结果，并保持输入顺序；空字符串的宽度为零。");
+      const beforeInterfaceEdit = await readDesign(next);
+      const currentPlan = e3Data(await reuse(beforeInterfaceEdit, "receipt-before-parent-signature"), "plan a leaf reuse in the reopened round");
+      const leafReuse = await persistAndVerifyLeafReuse(currentPlan);
+      expect(leafReuse.id).not.toBe(proseReuse.id);
+      await reviseDesign("fsd", parentScope, [{ id: parentDuty, before: "format(value: string)", after: "format(value: string | number)" }]);
+      const beforeChangedRead = e3Image(workspace);
+      const staleReuse = await readLeafResult();
+      expect(leafIssues(staleReuse)).toContainEqual(expect.objectContaining({ code: "GENERATION_SPEC_CHANGED",
+        file: leafFile, chunk: leafTest, message: expect.stringContaining(parentDuty) }));
+      expect(leafIssues(staleReuse)).toContainEqual(expect.objectContaining({ code: "GENERATION_INVALID", file: leafTarget, chunk: leafTest }));
+      expect(sha256(fs.readFileSync(path.join(workspace.root, leafTarget)))).toBe(leafReuse.artifactSha256);
+      expect(e3Image(workspace)).toEqual(beforeChangedRead);
+      return;
+    }
+
     await confirmRequirementChange("包含空输入的结果，并保持输入顺序。",
       "包含空输入的结果，并保持输入顺序；空字符串的宽度为零。");
     await reviseDesign("fsd", parentScope, [{ id: parentDuty, before: "子模块提供显示值。",
@@ -1750,7 +1913,14 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       ranges.mockRestore();
       whole.mockRestore();
     }
-  });
+  };
+
+  it("keeps the original only for the exact module owner and current reviewed sources", { timeout: 180_000 },
+    () => checkDirectModuleReuse("reviewed-sources"));
+  it("retains a leaf module TEST after parent prose changes and rejects a changed public signature", { timeout: 180_000 },
+    () => checkDirectModuleReuse("leaf-interface"));
+  it("renews a verified baseline module TEST after reopening only TDD and still runs all TESTs", { timeout: 180_000 },
+    () => checkDirectModuleReuse("tdd-reopen"));
 });
 
 describe("unit_generation_receipts | ordinary reuse", () => {

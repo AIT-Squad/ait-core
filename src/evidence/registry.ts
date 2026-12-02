@@ -17,6 +17,10 @@ const UTC_TIMESTAMP_PATTERN =
 const RECORD_ENVELOPE_SCHEMA = "ait-evidence-record/1" as const;
 const INVALIDATION_ENVELOPE_SCHEMA = "ait-evidence-invalidation/1" as const;
 const INDEX_SCHEMA = "ait-evidence-index/1" as const;
+const ACCEPTANCE_INDEX_SCHEMA = "ait-evidence-index/2" as const;
+const ACCEPTANCE_PURPOSES = ["acceptance.run", "version.confirm"] as const;
+const ROUND_SOURCE_PREFIX = "acceptance-round:";
+const ROUND_SOURCE_PATTERN = /^acceptance-round:(acceptance\.run|version\.confirm):([A-Za-z0-9_-]{8,128})$/;
 
 const SOURCE_KINDS = [
   "chunk",
@@ -108,6 +112,16 @@ export interface LedgerSnapshot<
   fingerprint: Protocol.Sha256;
 }
 
+export type AcceptanceRoundPurpose = (typeof ACCEPTANCE_PURPOSES)[number];
+
+/** The ordinary fields describe the records selected for the requested purpose. */
+export interface AcceptanceRoundSnapshot extends LedgerSnapshot {
+  roundWindow?: {
+    indexBytes: Uint8Array;
+    purpose?: AcceptanceRoundPurpose;
+  };
+}
+
 type DataObject = { [key: string]: unknown };
 type RecordKind = (typeof RECORD_KINDS)[number];
 
@@ -135,6 +149,7 @@ interface ValidatedLedger<
   snapshot: LedgerSnapshot<V>;
   records: EncodedRecord<V>[];
   invalidations: EncodedInvalidation<V>[];
+  index: LedgerIndex<V>;
   indexBytes: Uint8Array;
 }
 
@@ -143,14 +158,44 @@ interface IndexReference {
   sha256: Protocol.Sha256;
 }
 
+interface AcceptanceRoundReference {
+  roundId: string;
+  purpose: AcceptanceRoundPurpose;
+  codeFingerprint: Protocol.Sha256;
+  recordedAt: Protocol.Timestamp;
+}
+
+interface RecordReference extends IndexReference {
+  round?: AcceptanceRoundReference;
+}
+
+interface InvalidationReference extends IndexReference {
+  recordIds?: string[];
+}
+
 interface LedgerIndex<
   V extends EvidenceVersion = EvidenceVersion,
 > {
   version: V;
   kind: RecordKind;
-  records: IndexReference[];
-  invalidations: IndexReference[];
+  records: RecordReference[];
+  invalidations: InvalidationReference[];
   activeIds: string[];
+  acceptanceRounds?: true;
+}
+
+interface LedgerScope<V extends EvidenceVersion = EvidenceVersion> {
+  project: Protocol.ProjectContext;
+  version: V;
+  kind: RecordKind;
+}
+
+interface IndexCapture<V extends EvidenceVersion> {
+  scope: LedgerScope<V>;
+  projectReal: Protocol.AbsolutePath;
+  baseExists: boolean;
+  indexPath: Protocol.ProjectPath;
+  loaded: { index: LedgerIndex<V>; file: FileCapture } | null;
 }
 
 interface FileCapture {
@@ -742,25 +787,82 @@ function encodeInvalidation(
   });
 }
 
+function acceptanceRoundReference(record: Record<EvidenceVersion>): Protocol.Result<AcceptanceRoundReference | undefined> {
+  const sources = record.manifest.sources.filter(source => source.kind === "command" && source.id.startsWith(ROUND_SOURCE_PREFIX));
+  // Older executions sometimes record the identity in the payload rather than the manifest.
+  let payload: DataObject | null = null;
+  try { payload = snapshotObject(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(record.payload))); }
+  catch { /* Payload semantics are checked by the acceptance reader. */ }
+  if (payload?.schema === "acceptance-reference/1" || payload?.schema === "ait-acceptance-result/1" &&
+      (Object.hasOwn(payload, "logSha256") || Object.hasOwn(payload, "legacyAttempt") ||
+        payload.evidence !== null && typeof payload.evidence === "object" && Object.hasOwn(payload.evidence, "attempt"))) {
+    return success(undefined);
+  }
+  const invalid = () => failure("SOURCE_INVALID", `Acceptance record ${record.id} has an invalid round binding`);
+  let bound: AcceptanceRoundReference | undefined;
+  if (sources.length !== 0) {
+    const source = sources[0]!;
+    const match = ROUND_SOURCE_PATTERN.exec(source.id);
+    if (sources.length !== 1 || match === null || !isOneOf(match[1], ACCEPTANCE_PURPOSES) || !isLedgerId(match[2]) ||
+        source.state !== "loaded" || source.sha256 === null || source.view !== "current" || source.projection !== "record" ||
+        source.version?.kind !== "version" || source.version.id !== record.version) return invalid();
+    bound = { purpose: match[1], roundId: match[2], codeFingerprint: source.sha256, recordedAt: record.recordedAt };
+  }
+  if (payload?.schema === "ait-acceptance-result/1" &&
+      (payload.roundId !== undefined || payload.purpose !== undefined || payload.codeFingerprint !== undefined)) {
+    const declared = validateRoundReference({ roundId: payload.roundId, purpose: payload.purpose,
+      codeFingerprint: payload.codeFingerprint, recordedAt: record.recordedAt }, record.id);
+    if (!declared.ok || bound !== undefined && !sameRoundReference(bound, declared.data)) return invalid();
+    return declared;
+  }
+  return success(bound);
+}
+
+function sameRoundReference(left: AcceptanceRoundReference | undefined, right: AcceptanceRoundReference | undefined): boolean {
+  return left === undefined || right === undefined ? left === right :
+    left.roundId === right.roundId && left.purpose === right.purpose &&
+    left.codeFingerprint === right.codeFingerprint && left.recordedAt === right.recordedAt;
+}
+
 function indexProjection(value: LedgerIndex): Foundation.JsonValue {
   return {
-    schema: INDEX_SCHEMA,
+    schema: value.acceptanceRounds ? ACCEPTANCE_INDEX_SCHEMA : INDEX_SCHEMA,
     version: evidenceVersionProjection(value.version),
     kind: value.kind,
-    records: value.records.map((entry) => ({
-      id: entry.id,
-      sha256: entry.sha256,
-    })),
-    invalidations: value.invalidations.map((entry) => ({
-      id: entry.id,
-      sha256: entry.sha256,
-    })),
+    records: value.records.map(entry => ({ id: entry.id, sha256: entry.sha256,
+      ...(entry.round === undefined ? {} : { round: { ...entry.round } }) })),
+    invalidations: value.invalidations.map(entry => ({ id: entry.id, sha256: entry.sha256,
+      ...(entry.recordIds === undefined ? {} : { recordIds: [...entry.recordIds] }) })),
     activeIds: [...value.activeIds],
   };
 }
 
 function encodeIndex(value: LedgerIndex): Uint8Array {
   return canonicalBytes(indexProjection(value));
+}
+
+function acceptanceReferences<V extends EvidenceVersion>(records: EncodedRecord<V>[]): Protocol.Result<RecordReference[]> {
+  const references: RecordReference[] = [];
+  for (const entry of records) {
+    const round = acceptanceRoundReference(entry.record);
+    if (!round.ok) return round;
+    references.push({ id: entry.record.id, sha256: entry.sha256, ...(round.data === undefined ? {} : { round: round.data }) });
+  }
+  return success(references);
+}
+
+function withAcceptanceRounds<V extends EvidenceVersion>(index: LedgerIndex<V>, records: EncodedRecord<V>[],
+  invalidations: EncodedInvalidation<V>[]): Protocol.Result<LedgerIndex<V>> {
+  const references = acceptanceReferences(records);
+  if (!references.ok) return references;
+  const result: LedgerIndex<V> = {
+    ...index,
+    records: references.data,
+    invalidations: invalidations.map(entry => ({ id: entry.event.id, sha256: entry.sha256, recordIds: entry.event.recordIds })),
+    acceptanceRounds: true,
+  };
+  const rounds = validateIndexedRounds(result, ledgerIndexPath(index.version, index.kind));
+  return rounds.ok ? success(result) : rounds;
 }
 
 function snapshotFingerprint<V extends EvidenceVersion>(
@@ -977,7 +1079,7 @@ function validateLedgerSnapshot(
   }
   const before = validateBefore(indexObject.before, `${field}.index.before`);
   if (!before.ok) return before;
-  const indexBytes = encodeIndex({
+  let index: LedgerIndex = {
     version: copyEvidenceVersion(version.data),
     kind: object.kind,
     records: encodedRecords.map((entry) => ({
@@ -989,7 +1091,15 @@ function validateLedgerSnapshot(
       sha256: entry.sha256,
     })),
     activeIds: activeIds.data,
-  });
+  };
+  let indexBytes = encodeIndex(index);
+  if (before.data.state === "loaded" && before.data.sha256 !== sha256Bytes(indexBytes) &&
+      index.kind === "acceptance" && typeof index.version === "string") {
+    const upgraded = withAcceptanceRounds(index, encodedRecords, encodedInvalidations);
+    if (!upgraded.ok) return upgraded;
+    index = upgraded.data;
+    indexBytes = encodeIndex(index);
+  }
   if (
     (before.data.state === "absent" &&
       (encodedRecords.length !== 0 ||
@@ -1039,6 +1149,7 @@ function validateLedgerSnapshot(
     snapshot: { ...snapshotWithoutFingerprint, fingerprint },
     records: encodedRecords,
     invalidations: encodedInvalidations,
+    index,
     indexBytes,
   });
 }
@@ -1161,11 +1272,12 @@ function decodeInvalidationEnvelope(
 function validateIndexReference(
   value: unknown,
   field: string,
+  additionalKeys: readonly string[] = [],
 ): Protocol.Result<IndexReference> {
   const object = snapshotObject(value);
   if (
     object === null ||
-    !hasExactKeys(object, ["id", "sha256"]) ||
+    !hasExactKeys(object, ["id", "sha256", ...additionalKeys]) ||
     !isLedgerId(object.id) ||
     typeof object.sha256 !== "string" ||
     !SHA256_PATTERN.test(object.sha256)
@@ -1175,6 +1287,41 @@ function validateIndexReference(
     });
   }
   return success({ id: object.id, sha256: object.sha256 });
+}
+
+function validateRoundReference(value: unknown, field: string): Protocol.Result<AcceptanceRoundReference> {
+  const object = snapshotObject(value);
+  if (object === null || !hasExactKeys(object, ["roundId", "purpose", "codeFingerprint", "recordedAt"]) ||
+      !isLedgerId(object.roundId) || !isOneOf(object.purpose, ACCEPTANCE_PURPOSES) ||
+      typeof object.codeFingerprint !== "string" || !SHA256_PATTERN.test(object.codeFingerprint) || !isUtcTimestamp(object.recordedAt)) {
+    return failure("SOURCE_INVALID", `${field} is not a valid acceptance round reference`, { field });
+  }
+  return success({ roundId: object.roundId, purpose: object.purpose, codeFingerprint: object.codeFingerprint, recordedAt: object.recordedAt });
+}
+
+function validateIndexedRounds(index: LedgerIndex, file: Protocol.ProjectPath): Protocol.Result<null> {
+  const ids = new Set(index.records.map(entry => entry.id));
+  const invalidated = new Set<string>();
+  for (const event of index.invalidations) {
+    for (const id of event.recordIds ?? []) {
+      if (!ids.has(id)) return failure("SOURCE_INVALID", `Indexed invalidation references unknown record ${id}`, { file });
+      invalidated.add(id);
+    }
+  }
+  const expectedActive = index.records.filter(entry => !invalidated.has(entry.id)).map(entry => entry.id);
+  if (expectedActive.length !== index.activeIds.length || expectedActive.some((id, i) => id !== index.activeIds[i])) {
+    return failure("SOURCE_INVALID", "Evidence index active IDs do not match its invalidation references", { file });
+  }
+  const rounds = new Map<string, AcceptanceRoundReference>();
+  for (const { round } of index.records) {
+    if (round === undefined) continue;
+    const prior = rounds.get(round.roundId);
+    if (prior !== undefined && (prior.purpose !== round.purpose || prior.codeFingerprint !== round.codeFingerprint)) {
+      return failure("SOURCE_INVALID", `Indexed acceptance round ${round.roundId} has conflicting sources`, { file });
+    }
+    rounds.set(round.roundId, round);
+  }
+  return success(null);
 }
 
 function decodeIndex(
@@ -1194,7 +1341,7 @@ function decodeIndex(
       "invalidations",
       "activeIds",
     ]) ||
-    object.schema !== INDEX_SCHEMA ||
+    (object.schema !== INDEX_SCHEMA && object.schema !== ACCEPTANCE_INDEX_SCHEMA) ||
     !isOneOf(object.kind, RECORD_KINDS)
   ) {
     return failure("SOURCE_INVALID", `Evidence index envelope is invalid: ${file}`, {
@@ -1207,6 +1354,10 @@ function decodeIndex(
     "SOURCE_INVALID",
   );
   if (!version.ok) return version;
+  const acceptanceRounds = object.schema === ACCEPTANCE_INDEX_SCHEMA;
+  if (acceptanceRounds && (object.kind !== "acceptance" || typeof version.data !== "string")) {
+    return failure("SOURCE_INVALID", `Round index belongs to a different ledger: ${file}`, { file });
+  }
   const recordValues = snapshotArray(object.records);
   const invalidationValues = snapshotArray(object.invalidations);
   if (recordValues === null || invalidationValues === null) {
@@ -1214,12 +1365,12 @@ function decodeIndex(
       file,
     });
   }
-  const records: IndexReference[] = [];
+  const records: RecordReference[] = [];
   for (let index = 0; index < recordValues.length; index += 1) {
-    const reference = validateIndexReference(
-      recordValues[index],
-      `${file}.records[${index}]`,
-    );
+    const field = `${file}.records[${index}]`;
+    const item = snapshotObject(recordValues[index]);
+    const hasRound = acceptanceRounds && item !== null && Object.hasOwn(item, "round");
+    const reference = validateIndexReference(item, field, hasRound ? ["round"] : []);
     if (!reference.ok) return reference;
     if (
       index > 0 &&
@@ -1229,15 +1380,20 @@ function decodeIndex(
         file,
       });
     }
-    records.push(reference.data);
+    if (hasRound) {
+      const round = validateRoundReference(item?.round, `${field}.round`);
+      if (!round.ok) return round;
+      records.push({ ...reference.data, round: round.data });
+    } else {
+      records.push(reference.data);
+    }
   }
-  const invalidations: IndexReference[] = [];
+  const invalidations: InvalidationReference[] = [];
   const eventIds = new Set<string>();
   for (let index = 0; index < invalidationValues.length; index += 1) {
-    const reference = validateIndexReference(
-      invalidationValues[index],
-      `${file}.invalidations[${index}]`,
-    );
+    const field = `${file}.invalidations[${index}]`;
+    const item = snapshotObject(invalidationValues[index]);
+    const reference = validateIndexReference(item, field, acceptanceRounds ? ["recordIds"] : []);
     if (!reference.ok) return reference;
     if (eventIds.has(reference.data.id)) {
       return failure("SOURCE_INVALID", `Index repeats invalidation ID: ${file}`, {
@@ -1245,7 +1401,15 @@ function decodeIndex(
       });
     }
     eventIds.add(reference.data.id);
-    invalidations.push(reference.data);
+    if (acceptanceRounds) {
+      const recordIds = captureIds(item?.recordIds, `${field}.recordIds`, {
+        code: "SOURCE_INVALID", allowEmpty: false, requireSorted: true,
+      });
+      if (!recordIds.ok) return recordIds;
+      invalidations.push({ ...reference.data, recordIds: recordIds.data });
+    } else {
+      invalidations.push(reference.data);
+    }
   }
   const activeIds = captureIds(object.activeIds, `${file}.activeIds`, {
     code: "SOURCE_INVALID",
@@ -1259,7 +1423,17 @@ function decodeIndex(
     records,
     invalidations,
     activeIds: activeIds.data,
+    ...(acceptanceRounds ? { acceptanceRounds: true } : {}),
   };
+  if (acceptanceRounds) {
+    const checked = validateIndexedRounds(index, file);
+    if (!checked.ok) return checked;
+  } else {
+    const ids = new Set(records.map(entry => entry.id));
+    if (activeIds.data.some(id => !ids.has(id))) {
+      return failure("SOURCE_INVALID", `Evidence index references an unknown active ID: ${file}`, { file });
+    }
+  }
   if (!bytesEqual(bytes, encodeIndex(index))) {
     return failure("SOURCE_INVALID", `Evidence index bytes are not canonical: ${file}`, {
       file,
@@ -1411,34 +1585,31 @@ async function listDirectoryNames(
   }
 }
 
+async function inspectLedgerBase(
+  project: Protocol.ProjectContext,
+  rootReal: Protocol.AbsolutePath,
+  version: EvidenceVersion,
+  kind: RecordKind,
+): Protocol.AsyncResult<boolean> {
+  for (const relative of [
+    "project-docs/.meta/evidence",
+    `project-docs/.meta/evidence/${evidenceVersionScopeKey(version)}`,
+    ledgerBase(version, kind),
+  ]) {
+    const state = await optionalLedgerDirectory(path.join(project.cwd, ...relative.split("/")), relative, rootReal);
+    if (!state.ok) return state;
+    if (state.data === "absent") return success(false);
+  }
+  return success(true);
+}
+
 async function inspectLedgerLayout(
   project: Protocol.ProjectContext,
   rootReal: Protocol.AbsolutePath,
   version: EvidenceVersion,
   kind: RecordKind,
 ): Protocol.AsyncResult<LedgerLayout> {
-  const scopeKey = evidenceVersionScopeKey(version);
   const baseRelative = ledgerBase(version, kind);
-  const chain = [
-    "project-docs/.meta/evidence",
-    `project-docs/.meta/evidence/${scopeKey}`,
-    baseRelative,
-  ];
-  for (const relative of chain) {
-    const state = await optionalLedgerDirectory(
-      path.join(project.cwd, ...relative.split("/")),
-      relative,
-      rootReal,
-    );
-    if (!state.ok) return state;
-    if (state.data === "absent") {
-      return success({
-        indexExists: false,
-        recordNames: [],
-        invalidationNames: [],
-      });
-    }
-  }
   const baseAbsolute = path.join(project.cwd, ...baseRelative.split("/"));
   const baseNames = await listDirectoryNames(baseAbsolute, baseRelative);
   if (!baseNames.ok) return baseNames;
@@ -1562,116 +1733,157 @@ function emptyWriteSet(project: Protocol.ProjectContext): Foundation.WriteSet {
   return { scope: { root: project.cwd }, changes: [] };
 }
 
-/**
- * Read one complete append-only ledger without repairing or creating storage.
- * Validate the requested project, scope, index, and referenced content once.
- */
-export async function readRecords<
-  V extends EvidenceVersion = Protocol.VersionId,
->(input: {
+function validateLedgerScope<V extends EvidenceVersion>(input: unknown): Protocol.Result<LedgerScope<V>> {
+  const object = snapshotObject(input);
+  if (object === null || !hasExactKeys(object, ["project", "version", "kind"])) {
+    return failure("USAGE_ERROR", "Evidence ledger requires project, version, and kind", { field: "input" });
+  }
+  const project = validateProject(object.project, "input.project");
+  if (!project.ok) return project;
+  const version = validateEvidenceVersion(object.version, "input.version", "USAGE_ERROR");
+  if (!version.ok) return version;
+  if (!isOneOf(object.kind, RECORD_KINDS)) {
+    return failure("USAGE_ERROR", "input.kind is not an evidence record kind", { field: "input.kind" });
+  }
+  return success({ project: project.data, version: copyEvidenceVersion(version.data) as V, kind: object.kind });
+}
+
+async function readLedgerIndex<V extends EvidenceVersion>(scope: LedgerScope<V>): Protocol.AsyncResult<IndexCapture<V>> {
+  const projectReal = await inspectProject(scope.project);
+  if (!projectReal.ok) return projectReal;
+  const base = await inspectLedgerBase(scope.project, projectReal.data, scope.version, scope.kind);
+  if (!base.ok) return base;
+  const indexPath = ledgerIndexPath(scope.version, scope.kind);
+  const location = { scope, projectReal: projectReal.data, baseExists: base.data, indexPath };
+  if (!base.data) return success({ ...location, loaded: null });
+  const file = await readRegularFile(scope.project, projectReal.data, indexPath);
+  if (!file.ok) return file;
+  if (file.data === null) return success({ ...location, loaded: null });
+  const decoded = decodeIndex(file.data.bytes, indexPath);
+  if (!decoded.ok) return decoded;
+  if (!sameEvidenceVersion(decoded.data.version, scope.version) || decoded.data.kind !== scope.kind) {
+    return failure("SOURCE_INVALID", "Evidence index belongs to another ledger", { file: indexPath });
+  }
+  return success({ ...location, loaded: { index: { ...decoded.data, version: scope.version }, file: file.data } });
+}
+
+/** List the owning index and every immutable file it references. */
+export async function listRecordPaths(input: {
+  project: Protocol.ProjectContext;
+  version: EvidenceVersion;
+  kind: RecordKind;
+}): Protocol.AsyncResult<Protocol.ProjectPath[]> {
+  const scope = validateLedgerScope(input);
+  if (!scope.ok) return scope;
+  const captured = await readLedgerIndex(scope.data);
+  if (!captured.ok) return captured;
+  const { indexPath, loaded } = captured.data;
+  if (loaded === null) return success([]);
+  const { version, kind, records, invalidations } = loaded.index;
+  return success([
+    indexPath,
+    ...records.map(entry => recordFilePath(version, kind, entry.id)),
+    ...invalidations.map(entry => invalidationFilePath(version, kind, entry.id)),
+  ]);
+}
+
+/** Read one complete append-only ledger without repairing or creating storage. */
+export async function readRecords<V extends EvidenceVersion = Protocol.VersionId>(input: {
   project: Protocol.ProjectContext;
   version: V;
   kind: Record<V>["kind"];
 }): Protocol.AsyncResult<LedgerSnapshot<V>> {
-  const object = snapshotObject(input);
-  if (
-    object === null ||
-    !hasExactKeys(object, ["project", "version", "kind"])
-  ) {
-    return failure("USAGE_ERROR", "readRecords requires project, version, and kind", {
-      field: "input",
-    });
-  }
-  const project = validateProject(object.project, "input.project");
-  if (!project.ok) return project;
-  const version = validateEvidenceVersion(
-    object.version,
-    "input.version",
-    "USAGE_ERROR",
-  );
-  if (!version.ok) return version;
-  if (!isOneOf(object.kind, RECORD_KINDS)) {
-    return failure("USAGE_ERROR", "input.kind is not an evidence record kind", {
-      field: "input.kind",
-    });
-  }
-  const captured = {
-    project: project.data,
-    version: copyEvidenceVersion(version.data) as V,
-    kind: object.kind,
-  };
+  const scope = validateLedgerScope<V>(input);
+  if (!scope.ok) return scope;
+  const captured = await readLedgerIndex(scope.data);
+  return captured.ok ? readCompleteLedger(captured.data) : captured;
+}
 
-  const projectReal = await inspectProject(captured.project);
-  if (!projectReal.ok) return projectReal;
-  const initialLayout = await inspectLedgerLayout(
-    captured.project,
-    projectReal.data,
-    captured.version,
-    captured.kind,
-  );
-  if (!initialLayout.ok) return initialLayout;
-  const indexPath = ledgerIndexPath(captured.version, captured.kind);
-
-  if (!initialLayout.data.indexExists) {
-    if (
-      initialLayout.data.recordNames.length !== 0 ||
-      initialLayout.data.invalidationNames.length !== 0
-    ) {
-      return failure(
-        "READ_FAILED",
-        "Evidence history files exist without their canonical index",
-        { file: indexPath },
-      );
+async function readLedgerEntries<V extends EvidenceVersion>(capture: IndexCapture<V>, records: RecordReference[],
+  invalidations: InvalidationReference[], checkDirectories: boolean): Protocol.AsyncResult<{
+    records: Record<V>[];
+    invalidations: Invalidation<V>[];
+  }> {
+  const { scope, projectReal } = capture;
+  if (checkDirectories) {
+    for (const [directory, count] of [["records", records.length], ["invalidations", invalidations.length]] as const) {
+      if (count === 0) continue;
+      const relative = `${ledgerBase(scope.version, scope.kind)}/${directory}`;
+      const state = await optionalLedgerDirectory(path.join(scope.project.cwd, ...relative.split("/")), relative, projectReal);
+      if (!state.ok) return state;
+      if (state.data === "absent") return failure("SOURCE_INVALID", `Indexed evidence directory is missing: ${relative}`, { file: relative });
     }
-    const snapshotWithoutFingerprint: Omit<
-      LedgerSnapshot<V>,
-      "fingerprint"
-    > = {
-      project: captured.project,
-      version: captured.version,
-      kind: captured.kind,
-      records: [],
-      invalidations: [],
-      activeIds: [],
-      index: { path: indexPath, before: { state: "absent" } },
+  }
+  const capturedRecords: Record<V>[] = [];
+  for (const reference of records) {
+    const relative = recordFilePath(scope.version, scope.kind, reference.id);
+    const file = await readRegularFile(scope.project, projectReal, relative);
+    if (!file.ok) return file;
+    if (file.data === null || file.data.sha256 !== reference.sha256) {
+      return failure(file.data === null && !checkDirectories ? "STALE_INPUT" : "SOURCE_INVALID", `Indexed record is missing or has an invalid hash: ${relative}`, { file: relative });
+    }
+    const record = decodeRecordEnvelope(file.data.bytes, relative);
+    if (!record.ok) return record;
+    if (record.data.id !== reference.id || !sameEvidenceVersion(record.data.version, scope.version) || record.data.kind !== scope.kind) {
+      return failure("SOURCE_INVALID", `Indexed record identity is invalid: ${relative}`, { file: relative });
+    }
+    if (checkDirectories) {
+      const round = acceptanceRoundReference(record.data);
+      if (!round.ok) return round;
+      if (!sameRoundReference(round.data, reference.round)) {
+        return failure("SOURCE_INVALID", `Indexed record round binding is invalid: ${relative}`, { file: relative });
+      }
+    }
+    capturedRecords.push(record.data as Record<V>);
+  }
+  const capturedInvalidations: Invalidation<V>[] = [];
+  for (const reference of invalidations) {
+    const relative = invalidationFilePath(scope.version, scope.kind, reference.id);
+    const file = await readRegularFile(scope.project, projectReal, relative);
+    if (!file.ok) return file;
+    if (file.data === null || file.data.sha256 !== reference.sha256) {
+      return failure(file.data === null && !checkDirectories ? "STALE_INPUT" : "SOURCE_INVALID", `Indexed invalidation is missing or has an invalid hash: ${relative}`, { file: relative });
+    }
+    const event = decodeInvalidationEnvelope(file.data.bytes, relative);
+    if (!event.ok) return event;
+    if (event.data.id !== reference.id || !sameEvidenceVersion(event.data.version, scope.version) || event.data.kind !== scope.kind ||
+        reference.recordIds !== undefined && (event.data.recordIds.length !== reference.recordIds.length ||
+          event.data.recordIds.some((id, i) => id !== reference.recordIds![i]))) {
+      return failure("SOURCE_INVALID", `Indexed invalidation identity is invalid: ${relative}`, { file: relative });
+    }
+    capturedInvalidations.push(event.data as Invalidation<V>);
+  }
+  return success({ records: capturedRecords, invalidations: capturedInvalidations });
+}
+
+async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCapture<V>): Protocol.AsyncResult<LedgerSnapshot<V>> {
+  const { scope: captured, indexPath, loaded, projectReal, baseExists } = capture;
+  const layout = baseExists
+    ? await inspectLedgerLayout(captured.project, projectReal, captured.version, captured.kind)
+    : success<LedgerLayout>({ indexExists: false, recordNames: [], invalidationNames: [] });
+  if (!layout.ok) return layout;
+  if (layout.data.indexExists !== (loaded !== null)) {
+    return failure("STALE_INPUT", `Evidence index changed during read: ${indexPath}`, { file: indexPath });
+  }
+  if (loaded === null) {
+    if (layout.data.recordNames.length !== 0 || layout.data.invalidationNames.length !== 0) {
+      return failure("READ_FAILED", "Evidence history files exist without their canonical index", { file: indexPath });
+    }
+    const empty: Omit<LedgerSnapshot<V>, "fingerprint"> = {
+      ...captured, records: [], invalidations: [], activeIds: [], index: { path: indexPath, before: { state: "absent" } },
     };
-    return success({
-      ...snapshotWithoutFingerprint,
-      fingerprint: snapshotFingerprint(snapshotWithoutFingerprint),
-    });
+    return success({ ...empty, fingerprint: snapshotFingerprint(empty) });
   }
-
-  const indexFile = await readRegularFile(
-    captured.project,
-    projectReal.data,
-    indexPath,
-  );
-  if (!indexFile.ok) return indexFile;
-  if (indexFile.data === null) {
-    return failure("STALE_INPUT", `Evidence index disappeared during read: ${indexPath}`, {
-      file: indexPath,
-    });
-  }
-  const decodedIndex = decodeIndex(indexFile.data.bytes, indexPath);
-  if (!decodedIndex.ok) return decodedIndex;
-  if (
-    !sameEvidenceVersion(decodedIndex.data.version, captured.version) ||
-    decodedIndex.data.kind !== captured.kind
-  ) {
-    return failure("SOURCE_INVALID", "Evidence index belongs to another ledger", {
-      file: indexPath,
-    });
-  }
-
+  const { index, file } = loaded;
   const expectedRecordNames = new Set(
-    decodedIndex.data.records.map((entry) => `${sha256(entry.id)}.json`),
+    index.records.map((entry) => `${sha256(entry.id)}.json`),
   );
   const expectedInvalidationNames = new Set(
-    decodedIndex.data.invalidations.map((entry) => `${sha256(entry.id)}.json`),
+    index.invalidations.map((entry) => `${sha256(entry.id)}.json`),
   );
   if (
-    initialLayout.data.recordNames.some((name) => !expectedRecordNames.has(name)) ||
-    initialLayout.data.invalidationNames.some((name) => !expectedInvalidationNames.has(name))
+    layout.data.recordNames.some((name) => !expectedRecordNames.has(name)) ||
+    layout.data.invalidationNames.some((name) => !expectedInvalidationNames.has(name))
   ) {
     return failure(
       "READ_FAILED",
@@ -1680,89 +1892,17 @@ export async function readRecords<
     );
   }
   if (
-    initialLayout.data.recordNames.length !== expectedRecordNames.size ||
-    initialLayout.data.invalidationNames.length !== expectedInvalidationNames.size
+    layout.data.recordNames.length !== expectedRecordNames.size ||
+    layout.data.invalidationNames.length !== expectedInvalidationNames.size
   ) {
     return failure("SOURCE_INVALID", "Evidence index references missing history files", {
       file: indexPath,
     });
   }
 
-  const records: Record<V>[] = [];
-  for (let index = 0; index < decodedIndex.data.records.length; index += 1) {
-    const reference = decodedIndex.data.records[index]!;
-    const relative = recordFilePath(
-      captured.version,
-      captured.kind,
-      reference.id,
-    );
-    const file = await readRegularFile(captured.project, projectReal.data, relative);
-    if (!file.ok) return file;
-    if (file.data === null) {
-      return failure("STALE_INPUT", `Indexed record disappeared during read: ${relative}`, {
-        file: relative,
-      });
-    }
-    if (file.data.sha256 !== reference.sha256) {
-      return failure("SOURCE_INVALID", `Indexed record hash is invalid: ${relative}`, {
-        file: relative,
-      });
-    }
-    const record = decodeRecordEnvelope(file.data.bytes, relative);
-    if (!record.ok) return record;
-    if (
-      record.data.id !== reference.id ||
-      !sameEvidenceVersion(record.data.version, captured.version) ||
-      record.data.kind !== captured.kind
-    ) {
-      return failure("SOURCE_INVALID", `Indexed record identity is invalid: ${relative}`, {
-        file: relative,
-      });
-    }
-    records.push(record.data as Record<V>);
-  }
-
-  const invalidations: Invalidation<V>[] = [];
-  for (
-    let index = 0;
-    index < decodedIndex.data.invalidations.length;
-    index += 1
-  ) {
-    const reference = decodedIndex.data.invalidations[index]!;
-    const relative = invalidationFilePath(
-      captured.version,
-      captured.kind,
-      reference.id,
-    );
-    const file = await readRegularFile(captured.project, projectReal.data, relative);
-    if (!file.ok) return file;
-    if (file.data === null) {
-      return failure("STALE_INPUT", `Indexed invalidation disappeared during read: ${relative}`, {
-        file: relative,
-      });
-    }
-    if (file.data.sha256 !== reference.sha256) {
-      return failure(
-        "SOURCE_INVALID",
-        `Indexed invalidation hash is invalid: ${relative}`,
-        { file: relative },
-      );
-    }
-    const event = decodeInvalidationEnvelope(file.data.bytes, relative);
-    if (!event.ok) return event;
-    if (
-      event.data.id !== reference.id ||
-      !sameEvidenceVersion(event.data.version, captured.version) ||
-      event.data.kind !== captured.kind
-    ) {
-      return failure(
-        "SOURCE_INVALID",
-        `Indexed invalidation identity is invalid: ${relative}`,
-        { file: relative },
-      );
-    }
-    invalidations.push(event.data as Invalidation<V>);
-  }
+  const history = await readLedgerEntries(capture, index.records, index.invalidations, false);
+  if (!history.ok) return history;
+  const { records, invalidations } = history.data;
 
   const snapshotWithoutFingerprint: Omit<
     LedgerSnapshot<V>,
@@ -1773,10 +1913,10 @@ export async function readRecords<
     kind: captured.kind,
     records,
     invalidations,
-    activeIds: decodedIndex.data.activeIds,
+    activeIds: index.activeIds,
     index: {
       path: indexPath,
-      before: { state: "loaded", sha256: indexFile.data.sha256 },
+      before: { state: "loaded", sha256: file.sha256 },
     },
   };
   const candidate: LedgerSnapshot<V> = {
@@ -1789,13 +1929,173 @@ export async function readRecords<
     kind: captured.kind,
   });
   if (!validated.ok) return validated;
-  if (!bytesEqual(indexFile.data.bytes, validated.data.indexBytes)) {
+  if (!bytesEqual(file.bytes, validated.data.indexBytes)) {
     return failure("SOURCE_INVALID", "Evidence index does not match its referenced files", {
       file: indexPath,
     });
   }
 
   return success(validated.data.snapshot as LedgerSnapshot<V>);
+}
+
+function selectedRoundEntries(index: LedgerIndex, purpose: AcceptanceRoundPurpose | undefined): {
+  records: RecordReference[];
+  invalidations: InvalidationReference[];
+  activeIds: string[];
+} {
+  const latest = new Map<AcceptanceRoundPurpose, { id: string; round: AcceptanceRoundReference }>();
+  for (const { id, round } of index.records) {
+    if (round === undefined || purpose !== undefined && purpose !== round.purpose) continue;
+    const prior = latest.get(round.purpose);
+    if (prior === undefined || (round.recordedAt.localeCompare(prior.round.recordedAt) || id.localeCompare(prior.id)) > 0) {
+      latest.set(round.purpose, { id, round });
+    }
+  }
+  const records = index.records.filter(({ round }) => round !== undefined && latest.get(round.purpose)?.round.roundId === round.roundId);
+  const ids = new Set(records.map(entry => entry.id));
+  return { records, activeIds: index.activeIds.filter(id => ids.has(id)),
+    invalidations: index.invalidations.filter(event => event.recordIds?.some(id => ids.has(id))) };
+}
+
+function roundSnapshotFingerprint(snapshot: Omit<LedgerSnapshot, "fingerprint">, purpose: AcceptanceRoundPurpose | undefined): string {
+  return sha256(canonicalJson([snapshotFingerprint(snapshot), purpose ?? null]));
+}
+
+/** Load the latest round per selected purpose. Older ledgers have no round lookup. */
+export async function readAcceptanceRound(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionId;
+  purpose?: AcceptanceRoundPurpose;
+}): Protocol.AsyncResult<AcceptanceRoundSnapshot> {
+  const object = snapshotObject(input);
+  if (object === null || !isVersionId(object.version) ||
+      !hasExactKeys(object, Object.hasOwn(object, "purpose") ? ["project", "version", "purpose"] : ["project", "version"]) ||
+      object.purpose !== undefined && !isOneOf(object.purpose, ACCEPTANCE_PURPOSES)) {
+    return failure("USAGE_ERROR", "readAcceptanceRound requires project, version, and an optional acceptance purpose", { field: "input" });
+  }
+  const project = validateProject(object.project, "input.project");
+  if (!project.ok) return project;
+  const captured = await readLedgerIndex({ project: project.data, version: object.version, kind: "acceptance" });
+  if (!captured.ok) return captured;
+  const { loaded, indexPath, scope } = captured.data;
+  if (loaded === null || !loaded.index.acceptanceRounds) return readCompleteLedger(captured.data);
+  const purpose = object.purpose;
+  const selected = selectedRoundEntries(loaded.index, purpose);
+  const history = await readLedgerEntries(captured.data, selected.records, selected.invalidations, true);
+  if (!history.ok) return history;
+  const snapshot: Omit<LedgerSnapshot, "fingerprint"> = {
+    ...scope,
+    ...history.data,
+    activeIds: selected.activeIds,
+    index: { path: indexPath, before: { state: "loaded", sha256: loaded.file.sha256 } },
+  };
+  return success({ ...snapshot, fingerprint: roundSnapshotFingerprint(snapshot, purpose),
+    roundWindow: { indexBytes: loaded.file.bytes, ...(purpose === undefined ? {} : { purpose }) } });
+}
+
+function proposeAppendedRecords(appendValues: unknown[], existing: LedgerIndex,
+  capturedRecords: EncodedRecord[] = []): Protocol.Result<EncodedRecord[]> {
+  const existingRecordsById = new Map(
+    existing.records.map(entry => [entry.id, entry] as const),
+  );
+  const captured = new Map(capturedRecords.map(entry => [entry.record.id, entry.bytes] as const));
+  const recordPaths = new Set(existing.records.map(entry => recordFilePath(existing.version, existing.kind, entry.id)));
+  const newRecords: EncodedRecord[] = [];
+  let previousRecordId: string | undefined;
+  for (let index = 0; index < appendValues.length; index += 1) {
+    const record = validateRecord(
+      appendValues[index],
+      `input.append[${index}]`,
+      "USAGE_ERROR",
+    );
+    if (!record.ok) return record;
+    if (
+      !sameEvidenceVersion(
+        record.data.version,
+        existing.version,
+      ) ||
+      record.data.kind !== existing.kind
+    ) {
+      return failure(
+        "USAGE_ERROR",
+        `input.append[${index}] belongs to a different evidence ledger`,
+        { field: `input.append[${index}]` },
+      );
+    }
+    if (
+      previousRecordId !== undefined &&
+      compareText(previousRecordId, record.data.id) >= 0
+    ) {
+      return failure(
+        "USAGE_ERROR",
+        "input.append must be uniquely sorted by record ID",
+        { field: "input.append" },
+      );
+    }
+    previousRecordId = record.data.id;
+    const bytes = encodeRecord(record.data);
+    const hash = sha256Bytes(bytes);
+    const duplicate = existingRecordsById.get(record.data.id);
+    if (duplicate !== undefined) {
+      const previouslyRead = captured.get(record.data.id);
+      if (previouslyRead === undefined ? duplicate.sha256 !== hash : !bytesEqual(previouslyRead, bytes)) {
+        return failure(
+          "MUTATION_CONFLICT",
+          `Evidence record ID ${record.data.id} already has different immutable content`,
+          { field: `input.append[${index}].id` },
+        );
+      }
+      continue;
+    }
+    const target = recordFilePath(
+      record.data.version,
+      record.data.kind,
+      record.data.id,
+    );
+    if (recordPaths.has(target)) {
+      return failure("MUTATION_CONFLICT", "Evidence record path identity collided", {
+        file: target,
+      });
+    }
+    recordPaths.add(target);
+    newRecords.push({
+      record: record.data,
+      bytes,
+      sha256: hash,
+      path: target,
+    });
+  }
+
+  return success(newRecords);
+}
+
+function proposeIndexUpdate(index: LedgerIndex, newRecords: EncodedRecord[], newInvalidations: EncodedInvalidation[],
+  existingRecords: EncodedRecord[] = [], existingInvalidations: EncodedInvalidation[] = []): Protocol.Result<Uint8Array> {
+  const activeIds = new Set(index.activeIds);
+  for (const { record } of newRecords) activeIds.add(record.id);
+  for (const { event } of newInvalidations) {
+    for (const id of event.recordIds) activeIds.delete(id);
+  }
+  const next: LedgerIndex = { ...index, activeIds: [...activeIds].sort(compareText) };
+  const acceptance = index.kind === "acceptance" && typeof index.version === "string";
+  const additions = acceptance ? acceptanceReferences(newRecords) :
+    success<RecordReference[]>(newRecords.map(entry => ({ id: entry.record.id, sha256: entry.sha256 })));
+  if (!additions.ok) return additions;
+  next.records = [...index.records, ...additions.data].sort((left, right) => compareText(left.id, right.id));
+  next.invalidations = [...index.invalidations, ...newInvalidations.map(entry => ({
+    id: entry.event.id, sha256: entry.sha256, ...(index.acceptanceRounds ? { recordIds: entry.event.recordIds } : {}),
+  }))];
+  if (!index.acceptanceRounds && additions.data.some(entry => entry.round !== undefined)) {
+    // The full legacy observation supplies every old reference on the first round write.
+    const records = [...existingRecords, ...newRecords].sort((left, right) => compareText(left.record.id, right.record.id));
+    const upgraded = withAcceptanceRounds(next, records, [...existingInvalidations, ...newInvalidations]);
+    return upgraded.ok ? success(encodeIndex(upgraded.data)) : upgraded;
+  }
+  if (index.acceptanceRounds) {
+    const valid = validateIndexedRounds(next, ledgerIndexPath(index.version, index.kind));
+    if (!valid.ok) return valid;
+  }
+  return success(encodeIndex(next));
 }
 
 /**
@@ -1846,75 +2146,11 @@ export function proposeTransition<V extends EvidenceVersion>(input: {
     );
   }
 
-  const existingRecordsById = new Map(
-    existing.data.records.map((entry) => [entry.record.id, entry] as const),
-  );
-  const recordPaths = new Set(existing.data.records.map((entry) => entry.path));
-  const newRecords: EncodedRecord[] = [];
-  let previousRecordId: string | undefined;
-  for (let index = 0; index < appendValues.length; index += 1) {
-    const record = validateRecord(
-      appendValues[index],
-      `input.append[${index}]`,
-      "USAGE_ERROR",
-    );
-    if (!record.ok) return record;
-    if (
-      !sameEvidenceVersion(
-        record.data.version,
-        existing.data.snapshot.version,
-      ) ||
-      record.data.kind !== existing.data.snapshot.kind
-    ) {
-      return failure(
-        "USAGE_ERROR",
-        `input.append[${index}] belongs to a different evidence ledger`,
-        { field: `input.append[${index}]` },
-      );
-    }
-    if (
-      previousRecordId !== undefined &&
-      compareText(previousRecordId, record.data.id) >= 0
-    ) {
-      return failure(
-        "USAGE_ERROR",
-        "input.append must be uniquely sorted by record ID",
-        { field: "input.append" },
-      );
-    }
-    previousRecordId = record.data.id;
-    const bytes = encodeRecord(record.data);
-    const duplicate = existingRecordsById.get(record.data.id);
-    if (duplicate !== undefined) {
-      if (!bytesEqual(duplicate.bytes, bytes)) {
-        return failure(
-          "MUTATION_CONFLICT",
-          `Evidence record ID ${record.data.id} already has different immutable content`,
-          { field: `input.append[${index}].id` },
-        );
-      }
-      continue;
-    }
-    const target = recordFilePath(
-      record.data.version,
-      record.data.kind,
-      record.data.id,
-    );
-    if (recordPaths.has(target)) {
-      return failure("MUTATION_CONFLICT", "Evidence record path identity collided", {
-        file: target,
-      });
-    }
-    recordPaths.add(target);
-    newRecords.push({
-      record: record.data,
-      bytes,
-      sha256: sha256Bytes(bytes),
-      path: target,
-    });
-  }
+  const appended = proposeAppendedRecords(appendValues, existing.data.index, existing.data.records);
+  if (!appended.ok) return appended;
+  const newRecords = appended.data;
 
-  const knownRecordIds = new Set(existingRecordsById.keys());
+  const knownRecordIds = new Set(existing.data.index.records.map(entry => entry.id));
   for (const entry of newRecords) knownRecordIds.add(entry.record.id);
   const existingInvalidationsById = new Map(
     existing.data.invalidations.map((entry) => [entry.event.id, entry] as const),
@@ -2001,32 +2237,8 @@ export function proposeTransition<V extends EvidenceVersion>(input: {
     return success(emptyWriteSet(project.data));
   }
 
-  const nextRecords = [...existing.data.records, ...newRecords].sort(
-    (left, right) => compareText(left.record.id, right.record.id),
-  );
-  const nextInvalidations = [
-    ...existing.data.invalidations,
-    ...newInvalidations,
-  ];
-  const activeIds = new Set(existing.data.snapshot.activeIds);
-  for (const entry of newRecords) activeIds.add(entry.record.id);
-  for (const entry of newInvalidations) {
-    for (const recordId of entry.event.recordIds) activeIds.delete(recordId);
-  }
-  const nextActiveIds = [...activeIds].sort(compareText);
-  const nextIndex = encodeIndex({
-    version: copyEvidenceVersion(existing.data.snapshot.version),
-    kind: existing.data.snapshot.kind,
-    records: nextRecords.map((entry) => ({
-      id: entry.record.id,
-      sha256: entry.sha256,
-    })),
-    invalidations: nextInvalidations.map((entry) => ({
-      id: entry.event.id,
-      sha256: entry.sha256,
-    })),
-    activeIds: nextActiveIds,
-  });
+  const nextIndex = proposeIndexUpdate(existing.data.index, newRecords, newInvalidations, existing.data.records, existing.data.invalidations);
+  if (!nextIndex.ok) return nextIndex;
   const changes: Foundation.Write[] = [
     ...newRecords.map(
       (entry): Foundation.Write => ({
@@ -2048,9 +2260,129 @@ export function proposeTransition<V extends EvidenceVersion>(input: {
       path: existing.data.snapshot.index.path,
       before: copyBefore(existing.data.snapshot.index.before),
       action: "write",
-      bytes: nextIndex,
+      bytes: nextIndex.data,
     },
   ];
+  return success({ scope: { root: project.data.cwd }, changes });
+}
+
+function validateAcceptanceWindow(existing: unknown, project: Protocol.ProjectContext): Protocol.Result<{
+  index: LedgerIndex;
+  before: Foundation.Before;
+  path: Protocol.ProjectPath;
+  records: EncodedRecord[];
+}> {
+  const field = "input.existing";
+  const object = snapshotObject(existing);
+  const window = snapshotObject(object?.roundWindow);
+  if (object === null || window === null || !hasExactKeys(object, [
+        "project", "version", "kind", "records", "invalidations", "activeIds", "index", "fingerprint", "roundWindow",
+      ]) || !hasExactKeys(window, Object.hasOwn(window, "purpose") ? ["indexBytes", "purpose"] : ["indexBytes"]) ||
+      !isVersionId(object.version) || object.kind !== "acceptance" ||
+      window.purpose !== undefined && !isOneOf(window.purpose, ACCEPTANCE_PURPOSES)) {
+    return failure("SOURCE_INVALID", "Invalid acceptance round snapshot", { field });
+  }
+  const owner = validateProject(object.project, `${field}.project`, "SOURCE_INVALID");
+  if (!owner.ok) return owner;
+  if (!sameProject(owner.data, project)) return failure("SOURCE_INVALID", "Acceptance window belongs to another project", { field });
+  const relative = ledgerIndexPath(object.version, object.kind);
+  const identity = snapshotObject(object.index);
+  if (identity === null || !hasExactKeys(identity, ["path", "before"]) || identity.path !== relative) {
+    return failure("SOURCE_INVALID", "Acceptance window does not bind the fixed index path", { field });
+  }
+  const before = validateBefore(identity.before, `${field}.index.before`);
+  if (!before.ok) return before;
+  const bytes = copyBytes(window.indexBytes, `${field}.roundWindow.indexBytes`, "SOURCE_INVALID");
+  if (!bytes.ok) return bytes;
+  if (before.data.state !== "loaded" || before.data.sha256 !== sha256Bytes(bytes.data)) {
+    return failure("SOURCE_INVALID", "Acceptance window index does not match the captured file hash", { field });
+  }
+  const decoded = decodeIndex(bytes.data, relative);
+  if (!decoded.ok) return decoded;
+  const index = decoded.data;
+  if (!index.acceptanceRounds || index.kind !== object.kind || index.version !== object.version) {
+    return failure("SOURCE_INVALID", "Acceptance window index does not match its ledger", { field });
+  }
+  const selected = selectedRoundEntries(index, window.purpose);
+  const records = snapshotArray(object.records);
+  const events = snapshotArray(object.invalidations);
+  const active = captureIds(object.activeIds, `${field}.activeIds`, { code: "SOURCE_INVALID", allowEmpty: true, requireSorted: true });
+  if (!active.ok) return active;
+  if (records === null || records.length !== selected.records.length || events === null || events.length !== selected.invalidations.length ||
+      active.data.length !== selected.activeIds.length || active.data.some((id, i) => id !== selected.activeIds[i])) {
+    return failure("SOURCE_INVALID", "Acceptance window does not match its indexed selection", { field });
+  }
+  const validatedRecords: EncodedRecord[] = [];
+  for (const [i, reference] of selected.records.entries()) {
+    const record = validateRecord(records[i], `${field}.records[${i}]`, "SOURCE_INVALID");
+    if (!record.ok) return record;
+    const encoded = encodeRecord(record.data);
+    if (record.data.id !== reference.id || record.data.version !== object.version || record.data.kind !== object.kind || sha256Bytes(encoded) !== reference.sha256) {
+      return failure("SOURCE_INVALID", `Acceptance window record ${reference.id} differs from its index`, { field });
+    }
+    const round = acceptanceRoundReference(record.data);
+    if (!round.ok) return round;
+    if (!sameRoundReference(round.data, reference.round)) {
+      return failure("SOURCE_INVALID", `Acceptance window record ${reference.id} has an invalid round binding`, { field });
+    }
+    validatedRecords.push({ record: record.data, bytes: encoded, sha256: reference.sha256, path: recordFilePath(object.version, object.kind, reference.id) });
+  }
+  const invalidations: Invalidation[] = [];
+  for (const [i, reference] of selected.invalidations.entries()) {
+    const event = validateInvalidation(events[i], `${field}.invalidations[${i}]`, "SOURCE_INVALID");
+    if (!event.ok) return event;
+    const eventIds = reference.recordIds!;
+    if (event.data.id !== reference.id || event.data.kind !== object.kind || event.data.version !== object.version ||
+        sha256Bytes(encodeInvalidation(event.data)) !== reference.sha256 || event.data.recordIds.length !== eventIds.length ||
+        event.data.recordIds.some((id, j) => id !== eventIds[j])) {
+      return failure("SOURCE_INVALID", `Acceptance window invalidation ${reference.id} differs from its index`, { field });
+    }
+    invalidations.push(event.data as Invalidation);
+  }
+  const snapshot: Omit<LedgerSnapshot, "fingerprint"> = {
+    project: owner.data, version: object.version, kind: object.kind,
+    records: validatedRecords.map(entry => entry.record as Record), invalidations, activeIds: active.data,
+    index: { path: relative, before: before.data },
+  };
+  if (object.fingerprint !== roundSnapshotFingerprint(snapshot, window.purpose)) {
+    return failure("SOURCE_INVALID", "Acceptance window fingerprint does not match its indexed records", { field });
+  }
+  return success({ index, before: before.data, path: relative, records: validatedRecords });
+}
+
+/** Propose new evidence files and one index update while preserving all previous references. */
+export function proposeAcceptanceRound(input: {
+  project: Protocol.ProjectContext;
+  existing: AcceptanceRoundSnapshot;
+  append: Record[];
+}): Protocol.Result<Foundation.WriteSet> {
+  const object = snapshotObject(input);
+  if (object === null || !hasExactKeys(object, ["project", "existing", "append"])) {
+    return failure("USAGE_ERROR", "proposeAcceptanceRound requires project, existing, and append", { field: "input" });
+  }
+  const project = validateProject(object.project, "input.project");
+  if (!project.ok) return project;
+  const existing = snapshotObject(object.existing);
+  if (existing?.kind !== "acceptance" || !isVersionId(existing.version)) {
+    return failure("SOURCE_INVALID", "Acceptance round append requires a version acceptance ledger", { field: "input.existing" });
+  }
+  if (!Object.hasOwn(existing, "roundWindow")) {
+    return proposeTransition({ project: project.data, existing: existing as unknown as LedgerSnapshot,
+      append: object.append as Record[], invalidations: [] });
+  }
+  const window = validateAcceptanceWindow(existing, project.data);
+  if (!window.ok) return window;
+  const append = snapshotArray(object.append);
+  if (append === null) return failure("USAGE_ERROR", "input.append must be a dense record array", { field: "input.append" });
+  const appended = proposeAppendedRecords(append, window.data.index, window.data.records);
+  if (!appended.ok) return appended;
+  if (appended.data.length === 0) return success(emptyWriteSet(project.data));
+  const nextIndex = proposeIndexUpdate(window.data.index, appended.data, []);
+  if (!nextIndex.ok) return nextIndex;
+  const changes: Foundation.Write[] = appended.data.map(entry => ({
+    path: entry.path, before: { state: "absent" }, action: "write", bytes: entry.bytes,
+  }));
+  changes.push({ path: window.data.path, before: window.data.before, action: "write", bytes: nextIndex.data });
   return success({ scope: { root: project.data.cwd }, changes });
 }
 

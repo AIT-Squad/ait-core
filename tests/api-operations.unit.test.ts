@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire, syncBuiltinESMExports } from "node:module";
+import { parse as parseYaml } from "yaml";
 import { createCoreApi, dispatch } from "../src/index.js";
 import { executeOperation } from "../src/api/operations.js";
-import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
+import { encodeIndexedGraph, VersionMetaSchema } from "../src/doc-model/schemas.js";
 import type * as T from "../src/index.js";
 
 const owned = new Set<string>(), version = "v1.0", prd = "[PRD]-consumer", file = "prd/[PRD]-consumer.md";
@@ -108,12 +109,13 @@ async function rejectGeneration(root: string, code: string, operation: "delivery
   expect(bytes(root)).toEqual(before);
 }
 
-type AcceptanceProbeEvent = { kind: "worker-started" } | { kind: "spec-read"; file: string } | { kind: "test-started" };
+type WorkerProbeEvent = { kind: "worker-started" } | { kind: "spec-read"; file: string } |
+  { kind: "test-started" } | { kind: "confirmation-read" };
 
-function publicAcceptanceProbe(root: string, testFiles: readonly string[]) {
+function publicWorkerProbe(root: string, testFiles: readonly string[]) {
   const diagnostics = directory();
-  const preload = path.join(diagnostics, "acceptance-probe.cjs");
-  const trace = path.join(diagnostics, "acceptance-trace.jsonl");
+  const preload = path.join(diagnostics, "public-worker-probe.cjs");
+  const trace = path.join(diagnostics, "public-worker-trace.jsonl");
   // The public API executes in a fresh worker, so the observations belong to that call.
   fs.writeFileSync(preload, String.raw`
 const fs = require("node:fs");
@@ -124,6 +126,9 @@ const { syncBuiltinESMExports } = require("node:module");
 const { fileURLToPath } = require("node:url");
 const { workerData } = require("node:worker_threads");
 const docs = path.join(workerData.cwd, "project-docs");
+const confirmation = workerData.operation === "version.merge"
+  ? path.join(docs, ".meta", "spec-confirmations", workerData.input.version + ".json")
+  : null;
 const trace = ${JSON.stringify(trace)};
 const targets = ${JSON.stringify(testFiles)};
 const record = event => fs.appendFileSync(trace, JSON.stringify(event) + "\n");
@@ -131,6 +136,7 @@ const recordRead = file => {
   if (file instanceof URL) file = fileURLToPath(file);
   if (Buffer.isBuffer(file)) file = file.toString();
   if (typeof file !== "string") return;
+  if (confirmation !== null && path.relative(confirmation, file) === "") record({ kind: "confirmation-read" });
   const relative = path.relative(docs, file).split(path.sep).join("/");
   if (!relative.startsWith("../") && !path.isAbsolute(relative) &&
       /^(?:(?:docs|versions\/[^/]+)\/(?:prd|fsd|tdd)|\.meta\/spec-lifecycle\/[^/]+\/documents)\/.+\.md$/i.test(relative)) {
@@ -163,7 +169,7 @@ syncBuiltinESMExports();
 record({ kind: "worker-started" });
 `);
   const threads = createRequire(import.meta.url)("node:worker_threads") as { Worker: typeof import("node:worker_threads").Worker };
-  return async <Result>(operation: "acceptance.set" | "version.confirm", call: () => Promise<Result>) => {
+  return async <Result>(operation: "acceptance.set" | "version.confirm" | "version.merge", call: () => Promise<Result>) => {
     const Worker = threads.Worker;
     fs.writeFileSync(trace, "");
     threads.Worker = class extends Worker {
@@ -177,7 +183,7 @@ record({ kind: "worker-started" });
     try {
       const result = await call();
       const events = fs.readFileSync(trace, "utf8").trim().split("\n").filter(Boolean)
-        .map((line) => JSON.parse(line) as AcceptanceProbeEvent);
+        .map((line) => JSON.parse(line) as WorkerProbeEvent);
       expect(events.filter(({ kind }) => kind === "worker-started")).toHaveLength(1);
       return { result, events };
     } finally {
@@ -544,7 +550,9 @@ async function verifyRealNormalLifecycle(): Promise<void> {
       { id: "unit_value", testChunkId: value + ":TEST" }, { id: "module_scope", testChunkId: f + ":TEST" }, { id: "quality_scope", testChunkId: tests + ":TEST" },
     ].map((run, index) => ({ ...run, command: `"${process.execPath}" --test --test-name-pattern="^${run.id}$" "tests/scope_value.test.mjs"`, ...(index === 0 ? {} : { timeoutMs: 20_000, after: [] }) }));
     const beforePrematureMerge = bytes(fixture.root);
-    expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+    expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED", details: { effect: "none" } });
+    expect(await client.version.merge({ version, confirmationToken: "unexpected-input" } as T.VersionMutationInput))
+      .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
     expect(bytes(fixture.root)).toEqual(beforePrematureMerge);
     const receipts = publicData(await client.generation.status({ version }), "read the two generated historical-format artifacts");
     expect(receipts.items).toHaveLength(2);
@@ -608,14 +616,27 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     fs.writeFileSync(confirmedTarget, "answer=stale\n");
     try {
       const beforeStaleMerge = bytes(fixture.root);
-      expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_STALE" });
+      expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_STALE", details: { effect: "none" } });
       expect(bytes(fixture.root)).toEqual(beforeStaleMerge);
     } finally {
       fs.writeFileSync(confirmedTarget, outputs[value]!);
     }
-    const merged = await call("version.merge", { version });
-    expect(merged).toMatchObject({ git: "committed", tag_created: true });
-    expect(git(path.dirname(project.docsRoot), ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(git(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]));
+    const observedMerge = await publicWorkerProbe(fixture.root, ["tests/scope_value.test.mjs"])(
+      "version.merge", () => client.version.merge({ version }));
+    const merged = publicData(observedMerge.result, "merge through the public version operation");
+    expect(observedMerge.events.filter(({ kind }) => kind === "confirmation-read")).toHaveLength(1);
+    expect(observedMerge.events.filter(({ kind }) => kind === "test-started")).toEqual([]);
+    const docsRepo = path.dirname(project.docsRoot);
+    const docsCommit = git(docsRepo, ["rev-parse", "HEAD"]);
+    const tagCommit = git(docsRepo, ["rev-parse", "refs/tags/" + version + "^{commit}"]);
+    expect(tagCommit).toBe(docsCommit);
+    const mergedMeta = VersionMetaSchema.parse(parseYaml(git(docsRepo, ["show", docsCommit + ":.meta/versions/" + version + ".yaml"])));
+    expect(mergedMeta).toMatchObject({ version, phase: "merged", code_result: confirmed.code_result,
+      revert_anchor: { docs_ref: version, code_result: confirmed.code_result },
+      lifecycle: { mutationRevision: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+    expect(merged).toMatchObject({ version, commit: docsCommit, git: "committed", tag_created: true,
+      plan_fingerprint: mergedMeta.lifecycle?.mutationRevision, generation_receipts: confirmed.generation_receipts,
+      warnings: confirmed.warnings });
     expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(confirmed.code_result);
     expect(fs.readFileSync(path.join(fixture.root, "fixtures/value.txt"), "utf8")).toBe("answer=42\n");
     const beforeHistoricalRead = bytes(fixture.root);
@@ -625,6 +646,7 @@ async function verifyRealNormalLifecycle(): Promise<void> {
     const historicalGraph = publicData(await client.graph.export({ version }), "read the merged historical graph");
     const baselineGraph = publicData(await client.graph.export(), "read the current baseline graph");
     expect(historicalGraph.specs.length).toBeGreaterThan(0);
+    expect([...merged.merged_chunks].sort()).toEqual(historicalGraph.specs.map(({ chunk_id }) => chunk_id).sort());
     expect(exportedRelations(historicalGraph)).toEqual(exportedRelations(baselineGraph));
     expect(bytes(fixture.root)).toEqual(beforeHistoricalRead);
     if (legacyToken === undefined) throw new Error("Missing the real previous-version generation token");
@@ -1028,7 +1050,7 @@ describe("unit_api_operations", () => {
     }
     expect(bytes(root)).toEqual(beforeStatus);
 
-    const probe = publicAcceptanceProbe(root, [unitTarget, moduleTarget]);
+    const probe = publicWorkerProbe(root, [unitTarget, moduleTarget]);
     const unitRun = "direct_unit", moduleRun = "direct_module";
     const commandFor = (target: string) => `"${process.execPath}" --test "${target}"`;
     const command = commandFor(unitTarget);
@@ -1108,7 +1130,23 @@ describe("unit_api_operations", () => {
     const initialPlan = await register(version);
     expect(initialPlan).toMatchObject({ complete: false, evidence: [], uncovered_runs: expect.arrayContaining([unitRun, moduleRun]) });
     const initial = await confirm(version, initialPlan);
-    expect(publicData(await client.version.merge({ version }), "merge the direct TEST baseline")).toMatchObject({ tag_created: true });
+    const executionsAtMerge = recordedRuns();
+    const observedMerge = await probe("version.merge", () => client.version.merge({ version }));
+    expect(publicData(observedMerge.result, "merge the direct TEST baseline")).toMatchObject({ version, tag_created: true });
+    expect(observedMerge.events.filter(({ kind }) => kind === "confirmation-read")).toHaveLength(1);
+    expect(observedMerge.events.filter(({ kind }) => kind === "test-started")).toEqual([]);
+    expect(recordedRuns()).toEqual(executionsAtMerge);
+    const afterMerge = bytes(root);
+    const previousDirectory = process.cwd();
+    process.chdir(root);
+    try {
+      expect(await dispatch(["version", "merge", version])).toMatchObject({
+        ok: false, code: "PHASE_NOT_OPEN", details: { effect: "none" },
+      });
+    } finally {
+      process.chdir(previousDirectory);
+    }
+    expect(bytes(root)).toEqual(afterMerge);
 
     const next = "v1.1";
     expect(publicData(await client.version.create({ version: next }), "open the next direct TEST version"))

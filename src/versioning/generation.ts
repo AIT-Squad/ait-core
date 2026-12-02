@@ -24,6 +24,9 @@ import {
   type VersionLifecycleProjection,
   type VersionMeta,
 } from "../doc-model/schemas.js";
+import type { AcceptanceRoundBinding } from "../evidence/acceptance.js";
+import { HASH, evidenceCheck, graphSources, runTestSource, sha, sorted, strictJson } from "../evidence/acceptance-planning.js";
+import { roundIdentityForRecord, type LedgerPayload } from "../evidence/acceptance-results.js";
 import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
 import { fingerprint } from "../foundation/hash.js";
@@ -1765,12 +1768,128 @@ Protocol.AsyncResult<{ writes: Foundation.WriteSet; revision: Specs.MutationRevi
   ] }, revision: next.data.mutationRevision });
 }
 
+function recordedRunGraph(snapshot: Specs.Snapshot, payload: LedgerPayload): {
+  fingerprint: Protocol.Sha256;
+  artifacts: Specs.ArtifactBinding[];
+} | null {
+  const { target: id, runId } = payload.evidence;
+  const owner = snapshot.chunks.find((chunk) => chunk.id === id && chunk.role === "test");
+  const coverage = snapshot.testCoverage.find((row) => row.test === id);
+  const run = coverage?.requiredRuns.find((row) => row.id === runId);
+  if (owner === undefined || coverage === undefined || run === undefined ||
+      payload.command === undefined || payload.prerequisites === undefined) return null;
+  const targetFile = snapshot.graphSchema === "ait-specgraph/2"
+    ? snapshot.artifacts.find((binding) => binding.owner === id)?.target : undefined;
+  const target: Specs.TestTarget = {
+    id, kind: coverage.kind, ownerFile: owner.file,
+    ...(targetFile === undefined ? {} : { targetFile }),
+    subjectChunks: sorted(coverage.subjects), testTdds: sorted(coverage.testTdds),
+    childTests: sorted(coverage.childTests), unitTargets: sorted(coverage.unitTargets),
+    requiredRuns: [...coverage.requiredRuns].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+  };
+  const closure = graphSources(snapshot, target, {
+    id: runId, target: id, ...runTestSource(target, run), scenario: run.scenario, command: payload.command, after: [],
+  });
+  const chunks = closure.chunks.map(({ id, file, role, layer }) => ({ id, file, role, layer }));
+  return { artifacts: closure.artifacts, fingerprint: sha(canonical({ target, ...closure, chunks,
+    prerequisites: payload.prerequisites.map(({ runId }) => runId) })) };
+}
+
+async function migrationAcceptanceIds(source: GenerationSource, ledger: Evidence.LedgerSnapshot<Protocol.VersionId>,
+  target: Protocol.ProjectPath, sha256: Protocol.Sha256): Protocol.AsyncResult<string[]> {
+  const active = new Set(ledger.activeIds);
+  const records = new Map(ledger.records.map((record) => [record.id, record]));
+  const ids = new Set<string>();
+  const dependents = new Map<string, string[]>();
+  const runs = new Map<string, LedgerPayload>();
+  const byRound = new Map<string, string[]>();
+  const invalid = (id: string) => failure<never>("SOURCE_INVALID", `TEST record ${id} has an inconsistent round or run binding`);
+  for (const record of ledger.records) {
+    // Expanded historical manifests retain the actual per-run artifact hashes.
+    if (active.has(record.id) && record.manifest.sources.some((entry) =>
+      entry.kind === "artifact" && entry.id === target && entry.sha256 !== sha256)) ids.add(record.id);
+    if (!record.manifest.sources.some((entry) => entry.kind === "graph" && entry.id.startsWith("acceptance-closure:"))) continue;
+    let payload: LedgerPayload;
+    try { payload = strictJson(record.payload) as LedgerPayload; }
+    catch { return invalid(record.id); }
+    if (payload?.schema !== "ait-acceptance-result/1" ||
+        payload.roundBinding === undefined && payload.prerequisites === undefined) continue;
+    const item = evidenceCheck(payload.evidence);
+    const reference = plainRecord(payload.roundBinding);
+    const identity = roundIdentityForRecord(record);
+    if (!item.ok || item.data.id !== record.id || !identity.ok || identity.data === null || reference === null ||
+        !Array.isArray(payload.prerequisites) || identity.data.roundId !== reference.recordId ||
+        records.get(identity.data.roundId)?.payloadHash !== reference.payloadHash ||
+        !record.manifest.sources.some((entry) => entry.kind === "command" && entry.id === "acceptance-run:" + item.data.runId &&
+          entry.sha256 === item.data.sourceFingerprint)) return invalid(record.id);
+    runs.set(record.id, payload);
+    const members = byRound.get(identity.data.roundId);
+    if (members === undefined) byRound.set(identity.data.roundId, [record.id]);
+    else members.push(record.id);
+  }
+
+  const current = source.mutation.semantic;
+  for (const [roundId, members] of byRound) {
+    const shared = records.get(roundId)!;
+    const identity = roundIdentityForRecord(shared);
+    let round: AcceptanceRoundBinding;
+    try { round = strictJson(shared.payload) as AcceptanceRoundBinding; }
+    catch { return invalid(shared.id); }
+    if (round?.schema !== "ait-acceptance-round/1" || round.roundId !== roundId || !identity.ok || identity.data === null ||
+        identity.data.roundId !== roundId || round.purpose !== identity.data.purpose ||
+        round.codeFingerprint !== identity.data.codeFingerprint || !HASH.test(round.sourceRevision) || !Array.isArray(round.artifacts) ||
+        !shared.manifest.sources.some((entry) => entry.kind === "configuration" && entry.id === "acceptance-round-binding" &&
+          entry.sha256 === shared.payloadHash)) return invalid(shared.id);
+    const artifacts = round.artifacts.filter((entry) => entry?.path === target);
+    const artifact = artifacts[0];
+    if (artifacts.length > 1 || artifact !== undefined && !HASH.test(artifact.sha256)) return invalid(shared.id);
+    let historical: Specs.Snapshot | undefined;
+    for (const id of members) {
+      const record = records.get(id)!;
+      const payload = runs.get(id)!;
+      const executedRound = roundIdentityForRecord(record);
+      if (!executedRound.ok || executedRound.data?.purpose !== round.purpose ||
+          executedRound.data?.codeFingerprint !== round.codeFingerprint) return invalid(id);
+      for (const reference of payload.prerequisites ?? []) {
+        const prior = runs.get(reference?.recordId);
+        if (prior === undefined || reference.recordId === id || prior.evidence.runId !== reference.runId ||
+            prior.roundBinding?.recordId !== roundId || records.get(reference.recordId)?.payloadHash !== reference.payloadHash)
+          return invalid(id);
+        const next = dependents.get(reference.recordId);
+        if (next === undefined) dependents.set(reference.recordId, [id]);
+        else next.push(id);
+      }
+      if (!active.has(id) || !active.has(roundId) || artifact === undefined || artifact.sha256 === sha256) continue;
+      const graphHash = record.manifest.sources.find((entry) =>
+        entry.kind === "graph" && entry.id === "acceptance-closure:" + payload.evidence.runId)?.sha256;
+      let graph = recordedRunGraph(current, payload);
+      if (graph?.fingerprint !== graphHash) {
+        if (historical === undefined) {
+          const observed = await readVersionChangeSource({ project: source.project, version: ledger.version,
+            current: source.selected?.view ?? current, history: source.mutation.history,
+            revision: round.sourceRevision, projection: "graph" });
+          if (!observed.ok) return observed;
+          historical = { ...current, ...observed.data, revision: round.sourceRevision, documents: [],
+            chunks: observed.data.chunks.map((chunk) => ({ ...chunk, content: "" })) };
+        }
+        graph = recordedRunGraph(historical, payload);
+      }
+      if (graph === null || graph.fingerprint !== graphHash) return invalid(id);
+      if (graph.artifacts.some((binding) => binding.target === target)) ids.add(id);
+    }
+  }
+  // The stored links identify the exact prerequisite executions for each run.
+  for (const id of ids) for (const dependent of dependents.get(id) ?? []) ids.add(dependent);
+  return success([...ids].filter((id) => active.has(id)).sort());
+}
+
 /** Update ordinary migration results without adding specification change batches. */
 async function migrationReceiptWrites(input: {
   source: GenerationSource;
   binding: TokenBinding;
   prepared: PreparedGenerationResult;
   replacement: MigrationReuseReplacement | null;
+  observation: GenerationReceiptObservation;
 }): Protocol.AsyncResult<Foundation.WriteSet | null> {
   const migration = input.source.mutation.semantic.migration;
   if (migration === undefined) return success(null);
@@ -1826,18 +1945,31 @@ async function migrationReceiptWrites(input: {
   if (!materialized.ok) return materialized;
   const versionWrite = versionMetadataWrite(input.source.project, metadata, materialized.data.revision);
   let acceptanceWrites: Foundation.WriteSet | null = null;
-  if (input.replacement !== null) {
+  const previousSha256 = migration.expectedArtifacts.find((entry) => entry.path === input.binding.target)?.sha256;
+  const changed = matched.some((entry) => entry.source_path === input.binding.target) && actualSha256 !== null &&
+    previousSha256 != null && previousSha256 !== actualSha256;
+  let replacedReuse = input.replacement?.reuse;
+  if (changed && replacedReuse === undefined) {
+    // A same-byte completion can replace reuse before a later receipt changes the artifact bytes.
+    const generation = readObservedGenerationRecords({ observation: input.observation });
+    if (!generation.ok) return generation;
+    if (!generation.data.check.passed) return failure("SOURCE_INVALID", "generation records are inconsistent", {
+      file: input.binding.target, issues: generation.data.check.issues,
+    });
+    replacedReuse = generation.data.reuses.find((entry) => !entry.active && entry.sourcePath === input.binding.target &&
+      generation.data.ledger.invalidations.some((event) =>
+        event.reason === "generation-redelivery" && event.recordIds.includes(entry.id)));
+  }
+  if (changed && replacedReuse !== undefined) {
     const records = await Evidence.readRecords({
       project: input.source.project, version: input.binding.version.id, kind: "acceptance",
     });
     if (!records.ok) return records;
-    const activeIds = new Set(records.data.activeIds);
-    const ids = records.data.records.filter((record) => activeIds.has(record.id) &&
-      record.manifest.sources.some((entry) => entry.kind === "artifact" && entry.id === input.binding.target))
-      .map((record) => record.id).sort();
+    const ids = await migrationAcceptanceIds(input.source, records.data, input.binding.target, actualSha256);
+    if (!ids.ok) return ids;
     const invalidated = Evidence.proposeInvalidation({
-      project: input.source.project, records: records.data, ids,
-      reason: `write delivery ${input.binding.deliveryId} replaced reuse ${input.replacement.reuse.id} with receipt ${input.prepared.receipt.id}`,
+      project: input.source.project, records: records.data, ids: ids.data,
+      reason: `write receipt ${input.prepared.receipt.id} changed the bytes of ${input.binding.target}, previously reused by ${replacedReuse.id}`,
       invalidationId: `generation-${input.prepared.receipt.id}`,
     });
     if (!invalidated.ok) return invalidated;
@@ -1976,7 +2108,8 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     if (allowed.data !== null && canonical(prepared.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
       return failure("STALE_INPUT", "generation receipt no longer matches its verified reuse design", { file: binding.target });
     }
-    const bookkeeping = await migrationReceiptWrites({ source: source.data, binding, prepared, replacement: allowed.data });
+    const bookkeeping = await migrationReceiptWrites({ source: source.data, binding, prepared,
+      replacement: allowed.data, observation });
     if (!bookkeeping.ok) return bookkeeping;
     const fileSets = bookkeeping.data === null ? [prepared.writes] : [prepared.writes, bookkeeping.data];
     const written = await applyFileSets({ fileSets });

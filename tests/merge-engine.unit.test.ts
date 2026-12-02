@@ -74,6 +74,7 @@ import * as path from "node:path";
 
 import { fileURLToPath } from "node:url";
 
+import type { VersionMergeResult } from "../src/api/types.js";
 import { type ProjectRoot } from "../src/foundation/root.js";
 
 import { commitWriteSet } from "../src/foundation/io.js";
@@ -935,6 +936,50 @@ async function e4Confirm(fixture: E4Fixture, _label = "confirm", version = e3VER
   return e4Data(await confirmVersion({ project: fixture.project, version, accepted: true }), "final confirm");
 }
 
+async function e4ObserveMerge<T>(project: Protocol.ProjectContext, version: string, invoke: () => Promise<T>) {
+  const VersionManager = await import("../src/versioning/version-manager.js");
+  const Snapshot = await import("../src/specgraph/snapshot.js");
+  const Registry = await import("../src/evidence/registry.js");
+  const Files = await import("../src/foundation/io.js");
+  const unrelatedRecordReads: string[] = [];
+  let validatingConfirmation = false;
+  const readConfirmation = VersionManager.readFinalConfirmation;
+  const confirmation = vi.spyOn(VersionManager, "readFinalConfirmation").mockImplementation(async (input) => {
+    validatingConfirmation = true;
+    try { return await readConfirmation(input); }
+    finally { validatingConfirmation = false; }
+  });
+  const readFile = fs.promises.readFile;
+  const recordReads = vi.spyOn(fs.promises, "readFile").mockImplementation((...args: Parameters<typeof readFile>) => {
+    const [file] = args;
+    if (!validatingConfirmation && typeof file === "string") {
+      const relative = path.relative(project.cwd, file).replace(/\\/g, "/");
+      if (/^project-docs\/\.meta\/evidence\/[^/]+\/(?:review|generation|acceptance)\/(?:records|invalidations)\//u.test(relative)) {
+        unrelatedRecordReads.push(relative);
+      }
+    }
+    return Reflect.apply(readFile, fs.promises, args);
+  });
+  const captures = vi.spyOn(Snapshot, "openIndexedMutationSnapshot");
+  const indexedPaths = vi.spyOn(Registry, "listRecordPaths");
+  const rawReads = vi.spyOn(Files, "readBytes");
+  try {
+    const value = await invoke();
+    expect(confirmation).toHaveBeenCalledTimes(1);
+    expect(confirmation).toHaveBeenCalledWith({ project, version });
+    expect(captures.mock.calls.map(([input]) => input.version)).toEqual([{ kind: "baseline" }, { kind: "version", id: version }]);
+    expect(indexedPaths.mock.calls.map(([input]) => input)).toEqual(
+      ["review", "generation", "acceptance"].map((kind) => ({ project, version, kind })));
+    const reads = rawReads.mock.calls.map(([input]) => input.path.replace(/\\/g, "/"));
+    const documents = reads.filter((file) => /^project-docs\/(?:docs|versions\/[^/]+)\/(?:prd|fsd|tdd)\/.*\.md$/u.test(file));
+    expect(reads.filter((file) => file === `project-docs/.meta/spec-confirmations/${version}.json`)).toHaveLength(1);
+    expect(unrelatedRecordReads).toEqual([]);
+    return { value, documents };
+  } finally {
+    rawReads.mockRestore(); indexedPaths.mockRestore(); captures.mockRestore(); recordReads.mockRestore(); confirmation.mockRestore();
+  }
+}
+
 async function e4ExpectFreshBaselineRound(project: Protocol.ProjectContext, version: string,
   expected: Specs.MutationSnapshot): Promise<void> {
   const current = e4Data(await readMutationSnapshot({ project, version: { kind: "version", id: version } }), "fresh complete round");
@@ -1053,7 +1098,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       try {
         confirmed = await e4Confirm(fixture);
         expect(acceptanceFacts).toHaveBeenCalledTimes(1);
-        const observed = acceptanceFacts.mock.calls[0]![0].observed;
+        const [{ observed }, purpose] = acceptanceFacts.mock.calls[0]!;
+        expect(purpose).toBe("version.confirm");
         expect(observed?.snapshot.version).toEqual({ kind: "version", id: e3VERSION });
         const currentSnapshots = await Promise.all(mutationReads.mock.calls.flatMap(([input], index) =>
           input.version.kind === "version" && input.version.id === e3VERSION ? [mutationReads.mock.results[index]!.value] : []));
@@ -1065,7 +1111,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         const facts = e4Data<E4Acceptance.CurrentAcceptanceFacts>(await acceptanceFacts.mock.results[0]!.value, "same invocation actual acceptance facts");
         expect(facts.generation.receipts.filter((entry) => entry.active)).toHaveLength(2);
         expect(facts.currentPlan?.sources.artifacts.map((entry) => entry.path).sort()).toEqual([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].sort());
-        expect(facts.records.evidence).toEqual(records.evidence);
+        expect(facts.records.evidence).toEqual([]);
       } finally {
         generationReads.mockRestore(); acceptanceFacts.mockRestore(); sourceResolvers.mockRestore();
         standaloneSources.mockRestore(); mutationReads.mockRestore(); specReads.mockRestore();
@@ -1083,6 +1129,9 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       expect([...evaluated.acceptance.evidence].sort(byRun)).toEqual([...confirmed.acceptance.evidence].sort(byRun));
       const executed = e4Data(await E4Acceptance.readAcceptanceRecords({ project: fixture.project, version: e3VERSION }),
         "saved actual final TEST evidence");
+      const independentIds = new Set(records.evidence.map(({ id }) => id));
+      expect(executed.evidence.filter(({ id }) => independentIds.has(id)).sort(byRun))
+        .toEqual([...records.evidence].sort(byRun));
       const executionChecks = evaluated.evidence.checks.filter((check) => check.kind === "acceptance");
       expect(executionChecks).toHaveLength(plan.runs.length);
       for (const execution of confirmed.acceptance.evidence) {
@@ -1098,6 +1147,12 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       const mergeInput = { ...lookup, accepted: true, confirmationToken: confirmed.confirmationToken } as const;
       const tagRef = "refs/tags/" + e3VERSION;
       if (hostGit) {
+        const beforeWrongToken = e4RepositoryState(fixture.root);
+        const wrongToken = e4Failure(await mergeVersion({ ...mergeInput,
+          confirmationToken: confirmed.confirmationToken + "-wrong" }), "CONFIRMATION_STALE");
+        expect(wrongToken.details?.effect).toBe("none");
+        e4ExpectRepositoryState(fixture.root, beforeWrongToken);
+        expect(gitTry(fixture.root.root, ["show-ref", "--verify", tagRef])).toBeNull();
         const finalFile = path.join(fixture.project.metaRoot, "spec-confirmations", e3VERSION + ".json");
         const finalBytes = fs.readFileSync(finalFile);
         fs.rmSync(finalFile);
@@ -1462,11 +1517,23 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           confirmationToken: confirmed.confirmationToken }), "CONFIRMATION_STALE");
         e4ExpectRepositoryState(root, beforeStale);
         expect(gitTry(root.root, ["show-ref", "--verify", "refs/tags/" + next])).toBeNull();
-        const merged = e4Data(await mergeVersion({ project, version: next, accepted: true,
-          confirmationToken: reconfirmed.confirmationToken }), "merge consumes the latest full TEST on inherited bytes");
-        expect(merged.binding).toMatchObject({ hostCommit: parent.binding.hostCommit, docsAnchor: next });
-        expect(merged.binding.docsCommit).not.toBe(parent.binding.docsCommit);
-        expect(git(root.root, ["rev-parse", "refs/tags/" + next])).toBe(merged.binding.docsCommit);
+        const evidenceDirectory = path.join(project.metaRoot, "evidence", next);
+        const evidenceDigests = treeDigest(evidenceDirectory);
+        const oldExecutionPath = path.join("acceptance", "records", e3Sha256(confirmed.acceptance.evidence[0]!.id) + ".json");
+        expect(evidenceDigests.has(oldExecutionPath)).toBe(true);
+        const Api = await import("../src/api/operations.js");
+        const { value: merged, documents } = await e4ObserveMerge(project, next, async () =>
+          await Api.executeOperation(project.cwd, "version.merge", { version: next }) as VersionMergeResult);
+        expect(documents).toEqual([]);
+        expect(merged).toMatchObject({ version: next, merged_chunks: [], git: "committed", tag_created: true });
+        const commit = merged.commit!;
+        expect(commit).not.toBe(parent.binding.docsCommit);
+        expect(git(root.root, ["rev-parse", "refs/tags/" + next])).toBe(commit);
+        expect(e2ReadMeta(project, next).revert_anchor).toEqual({ docs_ref: next, code_result: parent.binding.hostCommit });
+        for (const [file, expectedHash] of evidenceDigests) {
+          const docsPath = `.meta/evidence/${next}/${file.replace(/\\/g, "/")}`;
+          expect(e3Sha256(e3GitBytes(root.root, ["show", commit + ":" + docsPath]))).toBe(expectedHash);
+        }
         expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
         for (const [target, bytes] of originalArtifacts) expect(fs.readFileSync(path.join(project.cwd, target))).toEqual(bytes);
       });
@@ -1580,15 +1647,19 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         e4ExpectProcesses(fixture, beforeRetry, plan, ["unit_generation_impl", "module_generation"]);
         expect(retried.confirmationToken).not.toBe(confirmed.confirmationToken);
         const saved = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "retry execution ledger");
-        const roundOf = (id: string) => {
+        const savedRecord = (id: string) => {
           const record = saved.ledger.records.find((entry) => entry.id === id);
           if (record === undefined) throw new Error("Missing saved TEST record " + id);
-          expect(record.version).toBe(second);
-          const payload: unknown = JSON.parse(Buffer.from(record.payload).toString("utf8"));
-          expect(payload).toEqual({
-            schema: "ait-acceptance-result/1", evidence: expect.objectContaining({ id }),
-            command: expect.any(Object), materialFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
-          });
+          expect(record).toMatchObject({ version: second, kind: "acceptance", schema: "acceptance/1" });
+          expect(record.payloadHash).toBe(e3Sha256(record.payload));
+          return record;
+        };
+        const roundOf = (item: E4Acceptance.Evidence, attempt: readonly E4Acceptance.Evidence[]) => {
+          const record = savedRecord(item.id);
+          const run = plan.runs.find((entry) => entry.id === item.runId);
+          const after = plan.after.find((entry) => entry.run === item.runId);
+          if (run === undefined || after === undefined) throw new Error("Missing required TEST plan entry " + item.runId);
+          if (item.finishedAt !== null) expect(record.recordedAt).toBe(item.finishedAt);
           const sources = record.manifest.sources.filter((source) => source.id.startsWith("acceptance-round:"));
           expect(sources).toHaveLength(1);
           const source = sources[0]!;
@@ -1598,16 +1669,49 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           });
           const identity = /^acceptance-round:(acceptance\.run|version\.confirm):([^:]+)$/.exec(source.id);
           if (identity === null) throw new Error("Invalid TEST round source " + source.id);
-          return { roundId: identity[2], purpose: identity[1], codeFingerprint: source.sha256 };
+          const round = { roundId: identity[2]!, purpose: identity[1]!, codeFingerprint: source.sha256 };
+          const binding = savedRecord(round.roundId);
+          const sharedPayload: unknown = JSON.parse(Buffer.from(binding.payload).toString("utf8"));
+          expect(sharedPayload).toEqual({
+            schema: "ait-acceptance-round/1", ...round, planId: plan.id, planFingerprint: plan.fingerprint,
+            sourceRevision: plan.sourceRevision, configurationFingerprint: plan.sources.configurationFingerprint,
+            artifacts: plan.sources.artifacts,
+          });
+          expect(binding.manifest.sources).toContainEqual({
+            kind: "configuration", id: "acceptance-round-binding", view: "current", projection: "record",
+            state: "loaded", version: { kind: "version", id: second }, sha256: binding.payloadHash,
+          });
+          const material = record.manifest.sources.find(({ id }) => id === "acceptance-material:" + run.id);
+          expect(material).toMatchObject({ kind: "command", state: "loaded", sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+          const prerequisites = after.prerequisites.map((runId) => {
+            const prerequisite = attempt.find((entry) => entry.runId === runId);
+            if (prerequisite === undefined) throw new Error("Missing direct TEST prerequisite " + runId);
+            const original = savedRecord(prerequisite.id);
+            return { runId, recordId: original.id, payloadHash: original.payloadHash };
+          });
+          const payload: unknown = JSON.parse(Buffer.from(record.payload).toString("utf8"));
+          expect(payload).toEqual({
+            schema: "ait-acceptance-result/1", evidence: item, command: run.command, materialFingerprint: material!.sha256,
+            roundBinding: { recordId: binding.id, payloadHash: binding.payloadHash }, prerequisites,
+          });
+          return round;
         };
-        const round = roundOf(retained.id);
+        const round = roundOf(retained, failedAttempt);
         expect(round).toEqual({ roundId: expect.any(String), purpose: "version.confirm", codeFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
-        for (const entry of [...failedAttempt, ...retried.acceptance.evidence]) expect(roundOf(entry.id)).toEqual(round);
-        expect(roundOf(confirmed.acceptance.evidence[0]!.id).roundId).not.toBe(round.roundId);
-        expect(roundOf(independent.evidence[0]!.id).purpose).toBe("acceptance.run");
-        expect(roundOf(independent.evidence[0]!.id).roundId).not.toBe(round.roundId);
+        for (const attempt of [failedAttempt, retried.acceptance.evidence]) {
+          for (const item of attempt) expect(roundOf(item, attempt)).toEqual(round);
+        }
+        const previousRound = roundOf(confirmed.acceptance.evidence[0]!, confirmed.acceptance.evidence);
+        expect(previousRound.roundId).not.toBe(round.roundId);
+        const independentRound = roundOf(independent.evidence[0]!, independent.evidence);
+        expect(independentRound.purpose).toBe("acceptance.run");
+        expect(independentRound.roundId).not.toBe(round.roundId);
         expect(e4Data(await readFinalConfirmation({ project, version: second }), "saved effective retry confirmation")?.result).toEqual(retried);
-        const secondBinding = (await merge(retried)).binding;
+        const { value: secondMerge, documents: promotionReads } = await e4ObserveMerge(project, second, () => merge(retried));
+        expect([...new Set(promotionReads)].sort()).toEqual([
+          `project-docs/docs/${e3PRD_FILE}`, `project-docs/versions/${second}/${e3PRD_FILE}`,
+        ]);
+        const secondBinding = secondMerge.binding;
         expect(secondBinding.hostCommit).not.toBe(firstBinding.hostCommit);
         expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(secondBinding.hostCommit);
         expect(git(root.root, ["rev-parse", "refs/tags/" + second])).toBe(secondBinding.docsCommit);

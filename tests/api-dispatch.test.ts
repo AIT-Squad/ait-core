@@ -16,12 +16,13 @@ const owned = new Set<string>(), version = "v1.0", prd = "[PRD]-consumer", file 
 const request = "Maintain and evolve one coherent product requirement";
 const failureRequest = "Explain what happens when the requested output is unavailable.\nKeep the existing behavior for a successful request.";
 const retainedDispatchFixtures = new Set<string>();
+const dispatchTempRoot = path.resolve(os.tmpdir());
 let dispatchTestTimedOut = false;
 beforeEach(() => {
   if (dispatchTestTimedOut) throw new Error("Prior dispatch timeout preserved an in-flight original fixture; no later test may replace it");
 });
 function directory(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ait-api-dispatch-")); owned.add(root); return root;
+  const root = fs.mkdtempSync(path.join(dispatchTempRoot, "ait-api-dispatch-")); owned.add(root); return root;
 }
 afterEach((context) => {
   const timedOut = context.task.result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
@@ -38,7 +39,7 @@ afterEach((context) => {
   if (dispatchTestTimedOut) return;
   for (const root of owned) {
     if (retainedDispatchFixtures.has(root)) continue;
-    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !["ait-api-dispatch-", "ait-adh-"].some((prefix) => path.basename(root).startsWith(prefix))) throw new Error("Unsafe dispatch fixture cleanup");
+    if (path.dirname(root) !== dispatchTempRoot || !["ait-api-dispatch-", "ait-adh-"].some((prefix) => path.basename(root).startsWith(prefix))) throw new Error("Unsafe dispatch fixture cleanup");
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
   owned.clear();
@@ -64,59 +65,72 @@ function seedHistoricalGraph(root: string): void {
   fs.writeFileSync(path.join(root, "project-docs", ".meta", "specgraph.yaml"), graph.data);
 }
 
-async function expectNoSpecBodyReads<Result>(root: string, check: () => Promise<Result>,
-  untilTestSpawn?: { commands: readonly string[]; firstCommand?: string }): Promise<Result> {
-  const require = createRequire(import.meta.url);
-  const mutableFs = require("node:fs") as typeof fs;
-  const reads: string[] = [];
-  let firstTestCommand: string | undefined;
-  const observe = (request: unknown): void => {
-    if (firstTestCommand !== undefined || typeof request !== "string") return;
-    const relative = path.relative(root, request).split(path.sep).join("/");
-    if (/^project-docs\/(docs|versions)\/.+\.md$/i.test(relative)) reads.push(relative);
+type PublicWorkerProbe = { untilTestSpawn?: { commands: readonly string[]; firstCommand?: string }; confirmationReads?: number };
+
+async function observePublicWorker<Result>(root: string, operation: string, check: () => Promise<Result>,
+  probe: PublicWorkerProbe = {}): Promise<Result> {
+  const control = directory(), preload = path.join(control, "dispatch-probe.cjs"), trace = path.join(control, "observed.jsonl");
+  const confirmation = probe.confirmationReads === undefined ? null
+    : path.join(root, "project-docs", ".meta", "spec-confirmations", version + ".json");
+  const commands = probe.untilTestSpawn?.commands ?? [];
+  fs.writeFileSync(preload, [
+    'const fs = require("node:fs"), path = require("node:path");',
+    'const {fileURLToPath} = require("node:url");',
+    'const processes = require("node:child_process");',
+    'const {syncBuiltinESMExports} = require("node:module");',
+    'const observation = ' + JSON.stringify({ root, trace, confirmation, commands }) + ';',
+    'const record = (kind, file) => fs.appendFileSync(observation.trace, JSON.stringify({kind, file}) + "\\n");',
+    'let started = false;',
+    'function observe(method, file) {',
+    '  if(file instanceof URL) file = fileURLToPath(file);',
+    '  if(typeof file !== "string") return;',
+    '  if(observation.confirmation && method !== "open" && path.relative(observation.confirmation, file) === "") record("confirmation-read", file);',
+    '  const relative = path.relative(observation.root, file).split(path.sep).join("/");',
+    '  if(!started && /^project-docs\\/(docs|versions)\\/.+\\.md$/i.test(relative)) record("specification-read", relative);',
+    '}',
+    'for(const [owner, method] of [[fs,"readFile"],[fs,"readFileSync"],[fs,"open"],[fs,"openSync"],[fs.promises,"readFile"],[fs.promises,"open"]]) {',
+    '  const original = owner[method];',
+    '  owner[method] = function(file,...args) {observe(method === "openSync" ? "open" : method,file);return original.call(this,file,...args);};',
+    '}',
+    'const spawn = processes.spawn;',
+    'processes.spawn = function(executable, args, options) {',
+    '  const child = spawn.call(this, executable, args, options);',
+    '  const shellCommand = Array.isArray(args) ? args.at(-1) : undefined;',
+    '  const command = observation.commands.find(value => shellCommand === value || shellCommand === String.fromCharCode(34) + value + String.fromCharCode(34));',
+    '  if(command !== undefined && options?.cwd === observation.root) child.once("spawn", () => {started = true; record("test-start", command);});',
+    '  return child;',
+    '};',
+    'syncBuiltinESMExports();',
+    'record("worker-started");',
+  ].join("\n"), "utf8");
+  const threads = createRequire(import.meta.url)("node:worker_threads") as { Worker: typeof import("node:worker_threads").Worker };
+  const Worker = threads.Worker;
+  threads.Worker = class extends Worker {
+    constructor(filename: string | URL, options?: import("node:worker_threads").WorkerOptions) {
+      const data = options?.workerData;
+      const selected = data?.operation === operation && typeof data.cwd === "string" && path.relative(root, data.cwd) === "";
+      super(filename, selected ? { ...options, execArgv: [...(options?.execArgv ?? []), "--require", preload] } : options);
+    }
   };
-  const readFileSync = mutableFs.readFileSync;
-  const readFile = mutableFs.promises.readFile;
-  const open = mutableFs.promises.open;
-  const syncRead = vi.spyOn(mutableFs, "readFileSync").mockImplementation((...args) => {
-    observe(args[0]); return readFileSync(...args);
-  });
-  const asyncRead = vi.spyOn(mutableFs.promises, "readFile").mockImplementation((...args) => {
-    observe(args[0]); return readFile(...args);
-  });
-  const opened = vi.spyOn(mutableFs.promises, "open").mockImplementation((...args) => {
-    observe(args[0]); return open(...args);
-  });
-  const observeTestSpawn = () => {
-    if (untilTestSpawn === undefined) return;
-    const childProcesses = require("node:child_process") as typeof import("node:child_process");
-    const spawnChild = childProcesses.spawn;
-    return vi.spyOn(childProcesses, "spawn").mockImplementation((executable, args, options) => {
-      const child = spawnChild(executable, args, options);
-      const shellCommand = Array.isArray(args) ? args.at(-1) : undefined;
-      // cmd.exe receives an extra pair of outer quotes around the configured shell command.
-      const command = untilTestSpawn.commands.find((value) => shellCommand === value || shellCommand === '"' + value + '"');
-      if (options?.cwd === root && command !== undefined) {
-        child.once("spawn", () => { firstTestCommand ??= command; });
-      }
-      return child;
-    });
-  };
-  const spawned = observeTestSpawn();
   syncBuiltinESMExports();
   try {
     const result = await check();
-    if (untilTestSpawn !== undefined) {
-      expect(firstTestCommand, "A configured TEST process must actually start").toBeDefined();
-      if (untilTestSpawn.firstCommand !== undefined) expect(firstTestCommand).toBe(untilTestSpawn.firstCommand);
+    const events = fs.readFileSync(trace, "utf8").trimEnd().split("\n")
+      .map((line) => JSON.parse(line) as { kind: string; file?: string });
+    expect(events.filter(({ kind }) => kind === "worker-started")).toHaveLength(1);
+    if (probe.confirmationReads === undefined) {
+      expect(events.filter(({ kind }) => kind === "specification-read")).toEqual([]);
+    } else {
+      expect(events.filter(({ kind }) => kind === "confirmation-read")).toHaveLength(probe.confirmationReads);
     }
-    expect(reads).toEqual([]);
+    if (probe.untilTestSpawn !== undefined) {
+      const started = events.find(({ kind }) => kind === "test-start");
+      expect(started, "A configured TEST process must actually start").toBeDefined();
+      if (probe.untilTestSpawn.firstCommand !== undefined) expect(started?.file).toBe(probe.untilTestSpawn.firstCommand);
+    }
     return result;
   } finally {
-    spawned?.mockRestore();
-    opened.mockRestore();
-    asyncRead.mockRestore();
-    syncRead.mockRestore();
+    threads.Worker = Worker;
     syncBuiltinESMExports();
   }
 }
@@ -711,6 +725,7 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
 
   it("starts a second public iteration from the complete merged PRD and preserves neighboring requirements and edges", async () => {
     await verifyRealNormalLifecycle(async (root, client, prdRoot, requirement, sibling) => {
+      const evolutionFile = path.join(directory(), "prd-evolution.json");
       const nextVersion = "v1.1", targetFile = `prd/${prdRoot}.md`;
       const baselinePath = path.join(root, "project-docs", "docs", targetFile);
       const baseline = fs.readFileSync(baselinePath, "utf8");
@@ -742,6 +757,11 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const analyze = async () => publicDiscussion(publicData(await client.prd.create({ id: prdRoot,
         evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: failureRequest },
       }), "analyze the whole merged PRD"));
+      const cliPrd = (evolution: unknown, contextToken?: string) => {
+        fs.writeFileSync(evolutionFile, JSON.stringify(evolution), "utf8");
+        return dispatchFrom(root, ["prd", "create", prdRoot, "--evolution-file", evolutionFile,
+          ...(contextToken === undefined ? [] : ["--context-token", contextToken])]);
+      };
       const siblingEdges = async () => {
         const graph = publicData(await client.graph.query({ version: nextVersion, target: sibling, direction: "out", rels: ["derives"] }), "query the neighboring PRD requirement");
         expect(graph).toMatchObject({ found: true, target: sibling, direction: "out" });
@@ -765,14 +785,31 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const firstChange = selected[1] + "3. WHEN 生成文件失败 THEN 系统 SHALL 报告故障原因。\n";
       const edit = (content: string): T.Decision => ({ id: selected[0], action: "modify", content, reason: "Complete the failure behavior on the original ID" });
       expect(await apply(first, [edit(firstChange)])).toMatchObject({ chunks: [requirement], evolution: { decisions: [{ id: requirement, action: "modify" }] } });
-      const second = await analyze();
+      const second = publicDiscussion(publicData(await cliPrd({ protocol: "spec-evolution/1", kind: "analyze", userRequest: failureRequest }),
+        "discuss the complete merged PRD via CLI") as unknown as T.EvolutionDiscussionResult);
+      expect(second.evolution.original_request).toBe(failureRequest);
       completePrd(second, targetFile, baseline.replace(selected[1], firstChange), ids);
       const lastChange = firstChange.replace("报告故障原因", "报告故障原因并明确是否可以重试");
-      expect(await apply(second, [edit(lastChange)])).toMatchObject({ chunks: [requirement], evolution: { decisions: [{ id: requirement, action: "modify" }] } });
+      const decision = { protocol: "spec-evolution/1", kind: "apply", userRequest: failureRequest, decisions: [edit(lastChange)], graph: emptyGraph() } as const;
+      const invalid = { ...decision, decisions: [...decision.decisions, { id: sibling, action: "delete", reason: "Try to delete an unrelated requirement" }] };
+      const beforeInvalid = bytes(root);
+      const nodeRejection = await client.prd.create({ id: prdRoot, contextToken: second.context_token,
+        evolution: invalid as unknown as Extract<T.PrdInput, { contextToken: string }>["evolution"] });
+      expect(nodeRejection).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      expect(await cliPrd(invalid, second.context_token)).toEqual(nodeRejection);
+      expect(bytes(root)).toEqual(beforeInvalid);
+      expect(await cliPrd(decision, second.context_token)).toMatchObject({ ok: true, data: { chunks: [requirement],
+        evolution: { decisions: [{ id: requirement, action: "modify" }], staged_deletions: [] } } });
       const expected = baseline.replace(selected[1], lastChange);
       const current = await analyze();
       completePrd(current, targetFile, expected, ids);
-      expect(await apply(current, [])).toMatchObject({ chunks: [], evolution: { decisions: [], staged_deletions: [], pending: current.evolution.pending } });
+      const nodeEmpty = await apply(current, []);
+      expect(nodeEmpty).toMatchObject({ chunks: [], evolution: { decisions: [], staged_deletions: [], pending: current.evolution.pending } });
+      const afterEmpty = bytes(root);
+      const cliEmpty = await cliPrd({ protocol: "spec-evolution/1", kind: "apply", userRequest: failureRequest, decisions: [], graph: emptyGraph() },
+        (await analyze()).context_token);
+      expect(cliEmpty).toEqual({ ok: true, data: nodeEmpty });
+      expect(bytes(root)).toEqual(afterEmpty);
       const final = await analyze();
       completePrd(final, targetFile, expected, ids);
       expect(final.evolution).toMatchObject({ relations: first.evolution.relations, bindings: first.evolution.bindings });
@@ -808,7 +845,7 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
   }, 300_000);
 
   it("dispatches direct TEST owners, independent runs and scoped rollback, then corrects an inherited file after empty upstream decisions", async () => {
-    await withDispatchRepositories("ait-specgraph/2", async ({ fixture, client }) => {
+    await withDispatchRepositories("ait-specgraph/2", async ({ fixture, client, project, git }) => {
       const { root, home } = fixture;
       const cli = (args: string[]) => dispatchFrom(root, args);
       const fsd = "[FSD]-consumer", responsibility = fsd + ":value", moduleTest = fsd + ":TEST";
@@ -828,13 +865,10 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
         const before = bytes(root);
         for (const ownerChunkId of [tdd, unitTest, moduleTest]) {
           const input = { version: selectedVersion, ownerChunkId };
-          const apiResult = await client.delivery.prepare(input);
+          const apiResult = await observePublicWorker(root, "delivery.prepare", () => client.delivery.prepare(input));
           expect(apiResult).toMatchObject({ ...noWrite, code });
-          expect(await cli(["codegen", "prepare", ownerChunkId, "--version", selectedVersion])).toEqual(apiResult);
-          // The public transports use workers. Probe their shared operation in this process to observe real I/O.
-          await expectNoSpecBodyReads(root, async () => {
-            await expect(executeOperation(root, "delivery.prepare", input)).rejects.toMatchObject({ code, details: { effect: "none" } });
-          });
+          expect(await observePublicWorker(root, "delivery.prepare", () =>
+            cli(["codegen", "prepare", ownerChunkId, "--version", selectedVersion]))).toEqual(apiResult);
         }
         expect(bytes(root)).toEqual(before);
       };
@@ -1013,12 +1047,10 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const missingRun = { ...plan, runs: runs.filter(({ id }) => id !== "direct_unit_retry") };
       expect(await client.acceptance.set({ command, plan: missingRun })).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_INVALID" });
       expect(bytes(root)).toEqual(beforePlan);
-      // The public transports run in a worker. Observe the same dispatch operation
-      // in this process so the filesystem spies can see its actual reads.
-      const observedRegistration = await expectNoSpecBodyReads(root, () => executeOperation(root, "acceptance.set", { command, plan }));
-      const registered = publicData(await cli(["acceptance", "set", command, "--plan-file", planFile]),
-        "configure the direct TEST runs through CLI") as unknown as T.AcceptanceConfigResult;
-      expect(registered).toEqual(observedRegistration);
+      const observedRegistration = await observePublicWorker(root, "acceptance.set", () => client.acceptance.set({ command, plan }));
+      const registered = publicData(await observePublicWorker(root, "acceptance.set", () =>
+        cli(["acceptance", "set", command, "--plan-file", planFile])), "configure the direct TEST runs through CLI") as unknown as T.AcceptanceConfigResult;
+      expect(registered).toEqual(publicData(observedRegistration, "configure the direct TEST runs through Node"));
       expect(registered).toMatchObject({ command, layered: { version, plan: expectedPlan,
         plan_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), evidence: [], complete: false,
       } });
@@ -1075,9 +1107,8 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       let failedAcceptance: T.AcceptanceStatus | undefined;
       fs.writeFileSync(unitFailureMarker, "fail this unit run once\n", "utf8");
       try {
-        await expectNoSpecBodyReads(root, async () => {
-          await expect(executeOperation(root, "version.confirm", { version })).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED" });
-        }, { commands: testCommands });
+        expect(await observePublicWorker(root, "version.confirm", () => cli(["version", "confirm", version]),
+          { untilTestSpawn: { commands: testCommands } })).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
         const failed = publicData(await client.version.inspect({ version }), "read the failed first confirmation round");
         expect(failed.confirmation.state).toBe("missing");
         failedAcceptance = failed.acceptance;
@@ -1092,9 +1123,19 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
         fs.rmSync(unitFailureMarker, { force: true });
       }
       if (failedAcceptance === undefined) throw new Error("The first confirmation attempt returned no run evidence");
+      const beforeUnconfirmedMerge = bytes(root);
+      const missingConfirmation = await client.version.merge({ version });
+      expect(missingConfirmation).toMatchObject({ ...noWrite, code: "CONFIRMATION_REQUIRED" });
+      expect(await cli(["version", "merge", version])).toEqual(missingConfirmation);
+      const callerSuppliedConfirmation = { version, accepted: true, confirmationToken: "caller-supplied" };
+      expect(await client.version.merge(callerSuppliedConfirmation)).toMatchObject({ ...noWrite, code: "USAGE_ERROR" });
+      expect(await cli(["version", "merge", version, "--confirmation-token", "caller-supplied"]))
+        .toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      expect(bytes(root)).toEqual(beforeUnconfirmedMerge);
+
       // Successful confirmation can read specifications after running TESTs when recording the final proposal.
-      const confirmed = await expectNoSpecBodyReads(root, () => executeOperation(root, "version.confirm", { version }),
-        { commands: testCommands, firstCommand: testCommand("direct_unit_retry", unitPath) }) as T.VersionConfirmResult;
+      const confirmed = publicData(await observePublicWorker(root, "version.confirm", () => client.version.confirm({ version }),
+        { untilTestSpawn: { commands: testCommands, firstCommand: testCommand("direct_unit_retry", unitPath) } }), "retry the public confirmation");
       expect(confirmed).toMatchObject({ version, passed: true, planned_operations: owners.length, code_result: expect.any(String),
         generation_receipts: { enforcement: expect.stringMatching(/^(report|block)$/), passed: true, findings: [] },
         acceptance: { ran: true, passed: true, exitCode: 0, layered: { complete: true, plan: expectedPlan } },
@@ -1129,7 +1170,8 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       }
       const standaloneEvidence = new Set(acceptance.layered!.evidence.map(({ evidence_id }) => evidence_id));
       expect(evidence.every(({ evidence_id }) => !standaloneEvidence.has(evidence_id))).toBe(true);
-      const rechecked = publicData(await client.version.confirm({ version }), "start a fresh public confirmation after success");
+      const rechecked = publicData(await observePublicWorker(root, "version.confirm", () => cli(["version", "confirm", version]),
+        { untilTestSpawn: { commands: testCommands } }), "start a fresh public confirmation through CLI") as unknown as T.VersionConfirmResult;
       expect(rechecked).toMatchObject({ version, passed: true,
         acceptance: { ran: true, passed: true, exitCode: 0, layered: { complete: true, plan: expectedPlan } },
       });
@@ -1137,7 +1179,45 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const freshEvidence = rechecked.acceptance.layered!.evidence;
       expect(freshEvidence.map(({ run_id }) => run_id).sort()).toEqual(runs.map(({ id }) => id).sort());
       expect(freshEvidence.every(({ evidence_id, status }) => status === "passed" && !retryIds.has(evidence_id))).toBe(true);
-      publicData(await client.version.merge({ version }), "merge the direct graph before the second round");
+      const artifact = path.join(root, ordinaryPath);
+      fs.writeFileSync(artifact, "changed after confirmation\n", "utf8");
+      try {
+        const beforeStaleMerge = bytes(root);
+        expect(await client.version.merge({ version })).toMatchObject({ ...noWrite, code: "CONFIRMATION_STALE" });
+        expect(bytes(root)).toEqual(beforeStaleMerge);
+      } finally {
+        fs.writeFileSync(artifact, ordinaryContent, "utf8");
+      }
+
+      const docs = path.dirname(project.docsRoot);
+      const unrelated = "local-notes.txt";
+      const unrelatedPath = path.join(docs, unrelated);
+      const stagedNotes = "staged outside the merge scope";
+      const workingNotes = "working changes outside the merge scope";
+      fs.writeFileSync(unrelatedPath, stagedNotes, "utf8");
+      git(docs, ["add", "--", unrelated]);
+      fs.writeFileSync(unrelatedPath, workingNotes, "utf8");
+      const previousDocsCommit = git(docs, ["rev-parse", "HEAD"]);
+      const merged = publicData(await observePublicWorker(root, "version.merge", () => client.version.merge({ version }), { confirmationReads: 1 }),
+        "merge the direct graph from its recorded final confirmation");
+      const docsCommit = git(docs, ["rev-parse", "HEAD"]);
+      expect(merged).toMatchObject({ version, git: "committed", tag_created: true, commit: docsCommit,
+        merged_chunks: expect.arrayContaining([prd, fsd, tdd]), plan_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+        generation_receipts: { passed: true, findings: [] }, warnings: expect.any(Array),
+      });
+      expect(git(docs, ["rev-parse", "HEAD^"])).toBe(previousDocsCommit);
+      expect(git(docs, ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(docsCommit);
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(rechecked.code_result);
+      expect(git(docs, ["ls-tree", "HEAD", "--", unrelated])).toBe("");
+      expect(git(docs, ["show", ":" + unrelated])).toBe(stagedNotes);
+      expect(fs.readFileSync(unrelatedPath, "utf8")).toBe(workingNotes);
+      const mergedView = publicData(await client.version.inspect({ version }), "inspect the committed confirmation and code binding");
+      expect(mergedView).toMatchObject({ phase: "merged", bindings: { docs_ref: version, docs_commit: null, code_result: rechecked.code_result },
+        acceptance: { evidence: expect.arrayContaining(freshEvidence) },
+      });
+      const history = publicData(await client.version.list(), "read actual merged history without TEST logs");
+      expect(history.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version, phase: "merged", merged: true })]));
+      expect(mergedView.acceptance?.evidence.every(({ log_ref }) => log_ref === null)).toBe(true);
       await expectPrepareRejection(version, "NO_ACTIVE_VERSION");
 
       const nextVersion = "v1.1";

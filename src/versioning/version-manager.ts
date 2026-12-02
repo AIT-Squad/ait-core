@@ -34,8 +34,9 @@ import { generationFingerprint, readGenerationRecords, readInheritedRetirements,
   type Records as GenerationRecords } from "../orchestration/generation-receipts.js";
 import { buildInterfaceReviewContext, evaluateInterfaceReview, readInterfaceReviewFacts, readInterfaceReviewRecords,
   type InterfaceReviewContext, type InterfaceReviewStatus } from "../evidence/interface-review.js";
+import { readStoredPlan } from "../evidence/acceptance-planning.js";
 import * as Acceptance from "../evidence/acceptance.js";
-import { readIndexedAcceptanceFacts, type IndexedAcceptanceFacts } from "../evidence/acceptance-results.js";
+import { readIndexedAcceptanceFacts, type IndexedAcceptanceFacts, type RoundIdentity } from "../evidence/acceptance-results.js";
 import * as Registry from "../evidence/registry.js";
 import * as RepositoryHistory from "../init/repository-history.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
@@ -103,8 +104,10 @@ export interface BackfillRevertTagsResult {
 export interface VersionBinding { docsCommit: string | null; hostCommit: string | null; docsAnchor: string | null; }
 export interface FinalConfirmation { version: Protocol.VersionId; confirmed: true; confirmationToken: string;
   fingerprint: Protocol.Sha256; binding: VersionBinding; acceptance: Acceptance.Outcome; }
+type FinalConfirmationObservation = Specs.Snapshot |
+  (Pick<Specs.Snapshot, "version" | "artifacts"> & { graphSchema: "ait-specgraph/2" });
 export interface ConfirmedVersionResult extends FinalConfirmation {
-  observed: { artifactCount: number; snapshot: Specs.Snapshot; acceptance: Acceptance.AcceptanceView;
+  observed: { artifactCount: number; snapshot: FinalConfirmationObservation; acceptance: Acceptance.AcceptanceView;
     generationEnforcement: Specs.ValidationPolicy["configuredPolicy"]["generationReceipts"] };
 }
 export interface FinalConfirmationSource { materialFingerprint: Protocol.Sha256; mutationRevision: Specs.MutationRevision;
@@ -6770,6 +6773,15 @@ const finalAcceptanceReferenceSchema = z.object({
   original: finalAcceptancePointerSchema, runId: z.string().min(1), target: z.string().min(1),
   sourceFingerprint: finalHashSchema, materialFingerprint: finalHashSchema, logSha256: finalHashSchema,
 }).strict();
+const finalRoundBindingSchema = z.object({
+  schema: z.literal("ait-acceptance-round/1"), roundId: finalIdSchema, purpose: z.literal("version.confirm"),
+  codeFingerprint: finalHashSchema, planId: z.string().min(1), planFingerprint: finalHashSchema,
+  sourceRevision: finalHashSchema, configurationFingerprint: finalHashSchema,
+  artifacts: z.array(z.object({ path: finalPathSchema, sha256: finalHashSchema }).strict()),
+}).strict();
+const finalRoundPointerSchema = z.object({ recordId: finalIdSchema, payloadHash: finalHashSchema }).strict();
+const finalDirectSourcesSchema = z.object({ roundBinding: finalRoundPointerSchema,
+  prerequisites: z.array(finalRoundPointerSchema.extend({ runId: z.string().min(1) })) }).strict();
 const finalOutcomeSchema = z.object({
   ran: z.boolean(), passed: z.boolean(), exitCode: z.number().int().nullable(),
   evidence: z.array(finalAcceptanceEvidenceSchema), changedFiles: z.array(finalPathSchema),
@@ -7310,6 +7322,7 @@ async function collectFinalFacts(input: {
   project: Protocol.ProjectContext; version: string;
   configured: boolean;
   includeBaseline?: true;
+  acceptancePurpose?: "version.confirm";
 }, observedMeta?: Awaited<ReturnType<typeof readFinalVersionGate>> & { ok: true }): Protocol.AsyncResult<FinalFacts> {
   const meta = observedMeta ?? await readFinalVersionGate(input.project, input.version);
   if (!meta.ok) return meta;
@@ -7406,7 +7419,7 @@ async function collectFinalFacts(input: {
   let currentAcceptance: Acceptance.CurrentAcceptanceFacts | null = null;
   if (input.configured) {
     const current = await Acceptance.readCurrentAcceptanceFacts({ project: input.project, version: input.version,
-      observed: { snapshot: snapshot.data.semantic } });
+      observed: { snapshot: snapshot.data.semantic } }, input.acceptancePurpose);
     if (!current.ok) return current;
     const actual = current.data.snapshot, expected = snapshot.data.semantic;
     if (current.data.version !== input.version || !sameProjectContext(actual.project, expected.project) ||
@@ -7576,6 +7589,75 @@ function hasHistoricalAcceptanceCarrier(payload: Record<string, unknown>, eviden
     stored !== null && typeof stored === "object" && Object.hasOwn(stored, "attempt");
 }
 
+interface FinalRoundExecution {
+  item: Acceptance.Evidence;
+  record: Registry.Record<Protocol.VersionId>;
+  payload: Record<string, unknown>;
+}
+
+function finalRunSource(record: Registry.Record<Protocol.VersionId>, kind: Registry.SourceEntry["kind"], id: string):
+Protocol.Sha256 | null {
+  const source = record.manifest.sources.find(entry => entry.kind === kind && entry.id === id &&
+    entry.view === "current" && entry.projection === "record" && entry.state === "loaded" &&
+    entry.version?.kind === "version" && entry.version.id === record.version);
+  return source?.sha256 ?? null;
+}
+
+/** Match the compact binding and direct prerequisite references to the actual selected results. */
+function checkFinalDirectRound(plan: Acceptance.Plan, ledger: Registry.LedgerSnapshot<Protocol.VersionId>,
+  round: RoundIdentity,
+  executions: ReadonlyMap<string, FinalRoundExecution>): Protocol.Result<null> {
+  const bindingRecord = ledger.records.find(record => record.id === round.roundId);
+  if (bindingRecord === undefined || !ledger.activeIds.includes(bindingRecord.id) || bindingRecord.version !== plan.version ||
+      bindingRecord.kind !== "acceptance" || bindingRecord.schema !== "acceptance/1")
+    return failure("SOURCE_INVALID", "Final TEST round has no active shared binding");
+  const manifest = checkedGenerationManifest(bindingRecord);
+  if (!manifest.ok) return manifest;
+  const parsed = finalRoundBindingSchema.safeParse(acceptancePayload(bindingRecord));
+  const binding = parsed.success ? parsed.data : null;
+  const boundRound = Acceptance.roundIdentityForRecord(bindingRecord);
+  if (!boundRound.ok) return boundRound;
+  const artifacts = [...plan.sources.artifacts].sort((a, b) => a.path.localeCompare(b.path));
+  if (binding === null || binding.roundId !== round.roundId || binding.codeFingerprint !== round.codeFingerprint ||
+      canonicalJson(boundRound.data) !== canonicalJson(round) || binding.planId !== "ap-" + binding.planFingerprint ||
+      round.codeFingerprint !== sha256Hex(canonicalJson(artifacts)) || canonicalJson(binding.artifacts) !== canonicalJson(artifacts) ||
+      bindingRecord.manifest.policyVersion !== "spec-evolution/1" || bindingRecord.manifest.sources.length !== 2 ||
+      finalRunSource(bindingRecord, "configuration", "acceptance-round-binding") !== bindingRecord.payloadHash ||
+      binding.planId === plan.id && (binding.sourceRevision !== plan.sourceRevision ||
+        binding.configurationFingerprint !== plan.sources.configurationFingerprint))
+    return failure("SOURCE_INVALID", "Final TEST round binding differs from the confirmed plan or artifacts");
+
+  const prerequisites = new Map(plan.after.map(entry => [entry.run, entry.prerequisites]));
+  const runs = new Map(plan.runs.map(run => [run.id, run]));
+  const fingerprints = new Map(plan.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
+  for (const { item, record, payload } of executions.values()) {
+    const direct = finalDirectSourcesSchema.safeParse({ roundBinding: payload.roundBinding, prerequisites: payload.prerequisites });
+    const run = runs.get(item.runId);
+    const required = prerequisites.get(item.runId);
+    const configuration = finalRunSource(record, "configuration", "acceptance-configuration");
+    if (!direct.success || run === undefined || required === undefined || item.target !== run.target ||
+        item.sourceFingerprint !== fingerprints.get(item.runId) || item.startedAt === null ||
+        record.recordedAt !== item.finishedAt || bindingRecord.recordedAt > item.startedAt ||
+        canonicalJson(payload.command) !== canonicalJson(run.command) ||
+        typeof payload.materialFingerprint !== "string" || !SHA256_PATTERN.test(payload.materialFingerprint) ||
+        finalRunSource(record, "command", "acceptance-run:" + item.runId) !== item.sourceFingerprint ||
+        finalRunSource(record, "command", "acceptance-command:" + item.runId) !== sha256Hex(canonicalJson(run.command)) ||
+        finalRunSource(record, "command", "acceptance-material:" + item.runId) !== payload.materialFingerprint ||
+        configuration === null || item.planId === plan.id && configuration !== plan.sources.configurationFingerprint ||
+        item.planId === binding.planId && configuration !== binding.configurationFingerprint ||
+        direct.data.roundBinding.recordId !== bindingRecord.id || direct.data.roundBinding.payloadHash !== bindingRecord.payloadHash ||
+        canonicalJson(direct.data.prerequisites.map(entry => entry.runId).sort(compareStr)) !== canonicalJson([...required].sort(compareStr)))
+      return failure("SOURCE_INVALID", "Final TEST result differs from its plan or direct sources", { chunk: item.target });
+    for (const reference of direct.data.prerequisites) {
+      const prior = executions.get(reference.runId);
+      if (prior === undefined || prior.record.id !== reference.recordId || prior.record.payloadHash !== reference.payloadHash ||
+          prior.item.status !== "passed" || prior.item.finishedAt === null || prior.item.finishedAt > item.startedAt)
+        return failure("SOURCE_INVALID", "Final TEST prerequisite differs from its actual passing result", { chunk: item.target });
+    }
+  }
+  return success(null);
+}
+
 function withInvocationAcceptance(facts: PreparedFinalFacts, outcome: Acceptance.Outcome,
   ledger: Registry.LedgerSnapshot<Protocol.VersionId>): Protocol.Result<PreparedFinalFacts> {
   const parsed = finalOutcomeSchema.safeParse(outcome);
@@ -7590,9 +7672,12 @@ function withInvocationAcceptance(facts: PreparedFinalFacts, outcome: Acceptance
   const runs = new Map(plan.runs.map(run => [run.id, run]));
   const fingerprints = new Map(plan.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
   const previouslyRecorded = new Map(facts.acceptanceRecords.ledger.records.map(record => [record.id, record]));
-  let observedRound: string | undefined;
+  const directSources = "view" in facts
+    ? new Map(facts.acceptanceFacts.runSources.map(source => [source.runId, source])) : null;
+  let observedRound: RoundIdentity | null = null;
   let ran = false;
   const active = new Set(ledger.activeIds);
+  const executions = new Map<string, FinalRoundExecution>();
   const records: Acceptance.Records = { ledger, evidence: outcome.evidence, check: facts.acceptanceRecords.check };
   for (const item of outcome.evidence) {
     const run = runs.get(item.runId);
@@ -7600,8 +7685,7 @@ function withInvocationAcceptance(facts: PreparedFinalFacts, outcome: Acceptance
     if (run === undefined || item.target !== run.target || previous === undefined && item.planId !== plan.id ||
         item.sourceFingerprint !== fingerprints.get(item.runId) || item.status !== "passed" ||
         item.startedAt === null || item.finishedAt === null || item.startedAt > item.finishedAt ||
-        item.exitCode !== 0 || item.signal !== null || item.reason !== null || item.logRef !== null ||
-        !active.has(item.id)) {
+        item.exitCode !== 0 || item.signal !== null || item.reason !== null || item.logRef !== null || !active.has(item.id)) {
       return failure("ACCEPTANCE_FAILED", "A required TEST has no current successful execution in this confirmation", { chunk: item.target });
     }
     const stored = checkedFinalAcceptanceRecord(records, facts.meta.meta.version, item);
@@ -7610,32 +7694,31 @@ function withInvocationAcceptance(facts: PreparedFinalFacts, outcome: Acceptance
     const payload = acceptancePayload(result);
     const round = Acceptance.roundIdentityForRecord(result, payload);
     if (!round.ok) return round;
-    const identity = canonicalJson(round.data);
-    if (round.data?.purpose !== "version.confirm" || observedRound !== undefined && identity !== observedRound ||
+    if (round.data?.purpose !== "version.confirm" || observedRound !== null && canonicalJson(round.data) !== canonicalJson(observedRound) ||
         previous !== undefined && !sameFinalStoredRecord(previous, result)) {
       return failure("ACCEPTANCE_FAILED", "A required TEST did not pass in this version confirmation round", { chunk: item.target });
     }
-    observedRound = identity;
+    observedRound = round.data;
     if (previous === undefined) ran = true;
-    const sourceMatches = (kind: Registry.SourceEntry["kind"], id: string, sha256: unknown): boolean =>
-      result.manifest.sources.some(source => source.kind === kind && source.id === id &&
-        source.view === "current" && source.projection === "record" && source.state === "loaded" &&
-        source.version?.kind === "version" && source.version.id === plan.version && source.sha256 === sha256);
-    if (stored.data.reference !== null ||
-        result.recordedAt !== item.finishedAt || canonicalJson(payload.command) !== canonicalJson(run.command) ||
-        typeof payload.materialFingerprint !== "string" || !SHA256_PATTERN.test(payload.materialFingerprint) ||
-        !sourceMatches("command", "acceptance-run:" + item.runId, item.sourceFingerprint) ||
-        !sourceMatches("command", "acceptance-command:" + item.runId, sha256Hex(canonicalJson(run.command))) ||
-        !sourceMatches("command", "acceptance-material:" + item.runId, payload.materialFingerprint) ||
-        (previous === undefined
-          ? !sourceMatches("configuration", "acceptance-configuration", plan.sources.configurationFingerprint)
-          : !result.manifest.sources.some(source => source.kind === "configuration" && source.id === "acceptance-configuration" &&
-            source.view === "current" && source.projection === "record" && source.state === "loaded" &&
-            source.version?.kind === "version" && source.version.id === plan.version && source.sha256 !== null))) {
+    const expected = directSources?.get(item.runId);
+    const roundSourceId = "acceptance-round:version.confirm:" + observedRound.roundId;
+    const isRunConfiguration = (source: Registry.SourceEntry): boolean =>
+      source.kind === "configuration" && source.id === "acceptance-configuration";
+    if (stored.data.reference !== null || directSources !== null && (expected === undefined ||
+        payload.materialFingerprint !== expected.materialFingerprint || result.manifest.policyVersion !== expected.manifest.policyVersion ||
+        canonicalJson(result.manifest.sources.filter(source => !isRunConfiguration(source) &&
+          !(source.kind === "command" && source.id === roundSourceId))) !==
+        canonicalJson(expected.manifest.sources.filter(source => !isRunConfiguration(source)))))
       return failure("SOURCE_INVALID", "This TEST result differs from its saved execution and plan sources", { chunk: item.target });
-    }
+    executions.set(item.runId, { item, record: result, payload });
   }
-  if (ran !== outcome.ran) return failure("SOURCE_INVALID", "Acceptance execution summary differs from the recorded results");
+  if (observedRound === null || ran !== outcome.ran)
+    return failure("SOURCE_INVALID", "Acceptance execution summary differs from the recorded results");
+  const direct = checkFinalDirectRound(plan, ledger, observedRound, executions);
+  if (!direct.ok) return direct;
+  const latest = finalAcceptanceIsLatest(ledger, observedRound, outcome.evidence);
+  if (!latest.ok) return latest;
+  if (!latest.data) return failure("ACCEPTANCE_FAILED", "A newer TEST result supersedes this confirmation outcome");
   const source = invocationFinalSource(facts, facts.source.baselineRevision, finalAcceptanceRecordsFingerprint(outcome.evidence, records));
   return success({ ...facts, acceptanceRecords: records, outcome, source });
 }
@@ -7651,6 +7734,27 @@ function invocationFinalSource(facts: PreparedFinalFacts, baselineRevision: Spec
   const materialFingerprint = finalDigest("material", { version: facts.meta.meta.version,
     instanceId: facts.instanceId, semantic, history, ...sourceFields });
   return { ...sourceFields, mutationRevision, historyFingerprint, materialFingerprint };
+}
+
+function finalAcceptanceIsLatest(ledger: Registry.LedgerSnapshot<Protocol.VersionId>, round: RoundIdentity | null,
+  evidence: readonly Acceptance.Evidence[]): Protocol.Result<boolean> {
+  const identity = round === null ? null : canonicalJson(round);
+  const latest = new Map<string, string>();
+  let latestRound: string | undefined;
+  const ordered = [...ledger.records].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id));
+  for (const record of ordered) {
+    const payload = acceptancePayload(record);
+    if (payload.schema !== "ait-acceptance-result/1") continue;
+    const row = finalStoredAcceptanceEvidenceSchema.safeParse(payload.evidence);
+    if (!row.success) return failure("SOURCE_INVALID", "An acceptance result has invalid run identity");
+    const sourceRound = Acceptance.roundIdentityForRecord(record, payload);
+    if (!sourceRound.ok) return sourceRound;
+    if (identity === null) latest.set(row.data.runId, record.id);
+    if (sourceRound.data?.purpose !== "version.confirm") continue;
+    latestRound = canonicalJson(sourceRound.data);
+    if (latestRound === identity) latest.set(row.data.runId, record.id);
+  }
+  return success((identity === null || latestRound === identity) && evidence.every(item => latest.get(item.runId) === item.id));
 }
 
 export async function readFinalConfirmation(input:{project:Protocol.ProjectContext;version:Protocol.VersionId}):Protocol.AsyncResult<FinalConfirmationRecord|null>{
@@ -7671,7 +7775,7 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
     if (configuration.data.fingerprint !== record.request.source.policyFingerprint) {
       return failure("CONFIRMATION_STALE", "The configuration for the confirmed version changed");
     }
-    const stored = await Registry.readRecords({ project: project.data, version: version.data, kind: "acceptance" });
+    const stored = await Registry.readAcceptanceRound({ project: project.data, version: version.data, purpose: "version.confirm" });
     if (!stored.ok) return stored;
     const ledger = stored.data;
     const acceptance = record.result.acceptance;
@@ -7684,7 +7788,9 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
       return failure("CONFIRMATION_STALE", "The saved confirmation does not contain one execution per required TEST");
     }
     const active = new Set(ledger.activeIds);
-    let identity: string | null | undefined;
+    let confirmedRound: RoundIdentity | null | undefined;
+    let compact = false;
+    const executions = new Map<string, FinalRoundExecution>();
     for (const item of acceptance.evidence) {
       if (item.status !== "passed" || item.startedAt === null || item.finishedAt === null || item.startedAt > item.finishedAt ||
           item.exitCode !== 0 || item.signal !== null || item.reason !== null || !active.has(item.id)) {
@@ -7700,31 +7806,34 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
         ? metadata.data.meta.projection === "indexed/1" || !hasHistoricalAcceptanceCarrier(payload, item)
         : sourceRound.data.purpose !== "version.confirm" || item.logRef !== null)
         return failure("CONFIRMATION_STALE", "A confirmed TEST does not belong to the confirmation round");
-      const sourceIdentity = sourceRound.data === null ? null : canonicalJson(sourceRound.data);
-      if (identity !== undefined && identity !== sourceIdentity)
+      if (confirmedRound !== undefined && canonicalJson(confirmedRound) !== canonicalJson(sourceRound.data))
         return failure("CONFIRMATION_STALE", "The saved TEST results span different confirmation rounds");
-      identity = sourceIdentity;
+      confirmedRound = sourceRound.data;
+      compact ||= Object.hasOwn(payload, "roundBinding") || Object.hasOwn(payload, "prerequisites");
+      executions.set(item.runId, { item, record: bound.data.original, payload });
     }
     if (finalAcceptanceRecordsFingerprint(acceptance.evidence, records) !== record.request.source.acceptanceRecordsFingerprint)
       return failure("CONFIRMATION_STALE", "Confirmed TEST records changed");
-    const latest = new Map<string, string>();
-    let latestRound: string | undefined;
-    const ordered = [...ledger.records].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id));
-    for (const storedRecord of ordered) {
-      const payload = acceptancePayload(storedRecord);
-      if (payload.schema !== "ait-acceptance-result/1") continue;
-      const row = finalStoredAcceptanceEvidenceSchema.safeParse(payload.evidence);
-      if (!row.success) return failure("SOURCE_INVALID", "An acceptance result has invalid run identity");
-      const sourceRound = Acceptance.roundIdentityForRecord(storedRecord, payload);
-      if (!sourceRound.ok) return sourceRound;
-      if (identity === null) latest.set(row.data.runId, storedRecord.id);
-      if (sourceRound.data?.purpose !== "version.confirm") continue;
-      latestRound = canonicalJson(sourceRound.data);
-      if (latestRound === identity) latest.set(row.data.runId, storedRecord.id);
+    const latest = finalAcceptanceIsLatest(ledger, confirmedRound ?? null, acceptance.evidence);
+    if (!latest.ok) return latest;
+    if (!latest.data) return failure("CONFIRMATION_STALE", "A recorded TEST result changed after confirmation");
+    let plan: Acceptance.Plan | null = null;
+    if (compact) {
+      const registered = await readStoredPlan(project.data, version.data);
+      if (!registered.ok) return registered;
+      plan = registered.data.value?.plan ?? null;
+      if (plan === null || confirmedRound == null || plan.fingerprint !== record.request.source.acceptancePlanFingerprint ||
+          plan.sources.configurationFingerprint !== configuration.data.fingerprint || plan.runs.length !== executions.size ||
+          plan.issues.some(issue => issue.severity === "block"))
+        return failure("CONFIRMATION_STALE", "The registered plan for the confirmed TEST round changed");
+      // Direct TEST registration binds the current graph revision. Legacy registration can
+      // retain an earlier revision with the same plan fingerprint after a TDD reopen.
+      // The saved confirmation carries the semantic revision used for this execution.
+      const directPlan = plan.targets.some(({ requiredRuns }) => requiredRuns.some(({ testTdd }) => testTdd === undefined));
+      const executedPlan = directPlan ? plan : { ...plan, sourceRevision: record.confirmation.semanticRevision };
+      const direct = checkFinalDirectRound(executedPlan, ledger, confirmedRound, executions);
+      if (!direct.ok) return direct;
     }
-    if (identity != null && latestRound !== identity ||
-        acceptance.evidence.some(item => latest.get(item.runId) !== item.id))
-      return failure("CONFIRMATION_STALE", "A recorded TEST result changed after confirmation");
     const artifacts: { path: Protocol.ProjectPath; sha256: string | null }[] = [];
     for (const file of record.request.artifactPaths) {
       const raw = await readBytes({ scope: { root: project.data.cwd }, path: file });
@@ -7732,7 +7841,9 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
       if (raw.data.state === "unreadable") return failure("READ_FAILED", raw.data.issue.message, { file, issues: [raw.data.issue] });
       artifacts.push({ path: file, sha256: raw.data.state === "absent" ? null : raw.data.sha256 });
     }
-    if (finalDigest("artifacts", artifacts) !== record.request.source.artifactFingerprint)
+    const artifactHashes = new Map(artifacts.map(({ path, sha256 }) => [path, sha256]));
+    if (finalDigest("artifacts", artifacts) !== record.request.source.artifactFingerprint ||
+        plan?.sources.artifacts.some(({ path, sha256 }) => artifactHashes.get(path) !== sha256))
       return failure("CONFIRMATION_STALE", "Confirmed artifact bytes changed");
     return success(record);
   }catch(error){return caughtFailure(error,"readFinalConfirmation failed");}
@@ -7785,7 +7896,7 @@ Protocol.AsyncResult<PreparedFinalFacts> {
     if (observed.data.view.graph.graphSchema === "ait-specgraph/2")
       return collectIndexedFinalFacts(observed.data.view, metadata.data);
   }
-  const complete = await collectFinalFacts({ project, version, configured: true }, metadata);
+  const complete = await collectFinalFacts({ project, version, configured: true, acceptancePurpose: "version.confirm" }, metadata);
   if (!complete.ok) return complete;
   const { plan, acceptanceFacts } = complete.data;
   return plan === null || acceptanceFacts === null
@@ -7958,7 +8069,7 @@ Protocol.AsyncResult<IndexedFinalFacts> {
   if (!report.data.passed) return failure("SPEC_INVALID", "final specification does not pass", { issues: report.data.issues });
   const review = await finalReviewChecks(project, version, view);
   if (!review.ok) return review;
-  const observed = await readIndexedAcceptanceFacts(view);
+  const observed = await readIndexedAcceptanceFacts(view, "version.confirm");
   if (!observed.ok) return observed;
   const acceptanceFacts = observed.data;
   const { configuration, generation, records, currentPlan: plan } = acceptanceFacts;
@@ -8021,41 +8132,44 @@ Protocol.AsyncResult<{ project: Protocol.ProjectContext; version: Protocol.Versi
 /** Bind the invocation's actual results to the design facts that passed the gate. */
 export async function evaluateFinalInvocation(input: {
   project: Protocol.ProjectContext; version: Protocol.VersionId; facts: PreparedFinalFacts; outcome: Acceptance.Outcome;
+  ledger: Registry.AcceptanceRoundSnapshot;
 }): Protocol.AsyncResult<{ source: FinalConfirmationSource; fingerprint: Protocol.Sha256; confirmation: Specs.Confirmation;
-  snapshot: Specs.Snapshot; generationEnforcement: ConfirmedVersionResult["observed"]["generationEnforcement"] }> {
+  snapshot: FinalConfirmationObservation; generationEnforcement: ConfirmedVersionResult["observed"]["generationEnforcement"] }> {
   try {
-    const records = await Registry.readRecords({ project: input.project, version: input.version, kind: "acceptance" });
-    if (!records.ok) return records;
-    const invocation = withInvocationAcceptance(input.facts, input.outcome, records.data);
+    const { ledger } = input;
+    if (!sameProjectContext(ledger.project, input.project) || ledger.version !== input.version || ledger.kind !== "acceptance" ||
+        ledger.roundWindow !== undefined && ledger.roundWindow.purpose !== "version.confirm")
+      return failure("SOURCE_INVALID", "Committed TEST round belongs to another project, version or purpose");
+    const invocation = withInvocationAcceptance(input.facts, input.outcome, ledger);
     if (!invocation.ok) return invocation;
     const facts = invocation.data;
     const evaluated = confirmFinalEvidence(facts);
     if (!evaluated.ok) return evaluated;
     let source = facts.source;
-    const captured = "view" in facts
-      ? await readMutationSnapshot({ project: input.project, version: { kind: "version", id: input.version },
-          expectedMutationRevision: facts.view.mutationRevision })
-      : success(facts.snapshot);
-    if (!captured.ok) return captured;
-    if ("view" in facts && facts.view.business.migration !== undefined) {
+    const observedSnapshot: FinalConfirmationObservation = "view" in facts
+      ? { graphSchema: "ait-specgraph/2", version: facts.view.version, artifacts: facts.view.graph.artifacts }
+      : facts.snapshot.semantic;
+    const policy = "view" in facts ? facts.view.policy : facts.snapshot.policy;
+    if ("view" in facts && facts.readCompleteMigrationBaseline && facts.view.business.migration !== undefined) {
+      const captured = await readMutationSnapshot({ project: input.project, version: facts.view.version,
+        expectedMutationRevision: facts.view.mutationRevision });
+      if (!captured.ok) return captured;
       const migration = migrationPending(captured.data.semantic);
       if (!migration.ok) return migration;
       if (migration.data.sourceIds.length + migration.data.artifacts.length + migration.data.auxiliary.length > 0)
         return failure("MIGRATION_INCOMPLETE", "final confirmation has unresolved migration obligations");
-      if (facts.readCompleteMigrationBaseline) {
-        const baseline = await readMutationSnapshot({ project: input.project, version: { kind: "baseline" } });
-        if (!baseline.ok) return baseline;
-        if (baseline.data.semantic.revision !== facts.view.business.migration.observation.specRevision) {
-          return failure("MIGRATION_STALE", "migration baseline specification changed");
-        }
-        // The opening mutation includes the then-current configuration. The
-        // final confirmation binds the baseline as used by the current plan.
-        source = invocationFinalSource(facts, baseline.data.revision, facts.source.acceptanceRecordsFingerprint);
+      const baseline = await readMutationSnapshot({ project: input.project, version: { kind: "baseline" } });
+      if (!baseline.ok) return baseline;
+      if (baseline.data.semantic.revision !== facts.view.business.migration.observation.specRevision) {
+        return failure("MIGRATION_STALE", "migration baseline specification changed");
       }
+      // The opening mutation includes the then-current configuration. The
+      // final confirmation binds the baseline as used by the current plan.
+      source = invocationFinalSource(facts, baseline.data.revision, facts.source.acceptanceRecordsFingerprint);
     }
     return success({ source, fingerprint: source.materialFingerprint,
-      confirmation: evaluated.data.confirmation, snapshot: captured.data.semantic,
-      generationEnforcement: captured.data.policy.configuredPolicy.generationReceipts });
+      confirmation: evaluated.data.confirmation, snapshot: observedSnapshot,
+      generationEnforcement: policy.configuredPolicy.generationReceipts });
   } catch (error) { return finalSourceError(error, "evaluateFinalInvocation failed"); }
 }
 

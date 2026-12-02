@@ -345,13 +345,16 @@ function graphPrerequisites(snapshot: AcceptanceGraph, targets: Specs.TestTarget
 function sourceIdentity(source: Registry.SourceEntry): string {
   return canonical([source.kind, source.id, source.view, source.projection, source.version]);
 }
-function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan, materials: ReadonlyMap<string, string>): Protocol.Result<RunManifest[]> {
+// Earlier persisted records carry expanded manifests. Reconstruct them only when interpreting those records.
+function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan, materials: ReadonlyMap<string, string>,
+  format: "historical" | "direct" = "historical"): Protocol.Result<RunManifest[]> {
   const graph = graphFromSnapshot(snapshot);
-  return runManifests(plan, materials, (target, run) => runGraphSources(graph, target, run));
+  return runManifests(plan, materials, (target, run) => runGraphSources(graph, target, run), format);
 }
 
 function runManifests(plan: Plan, materials: ReadonlyMap<string, string>,
-  resolveClosure: (target: Specs.TestTarget, run: TestRun) => RunGraphSources): Protocol.Result<RunManifest[]> {
+  resolveClosure: (target: Specs.TestTarget, run: TestRun) => RunGraphSources,
+  format: "historical" | "direct"): Protocol.Result<RunManifest[]> {
   const manifests = new Map<string, Registry.Manifest>();
   const targets = new Map(plan.targets.map(target => [target.id, target]));
   const prerequisites = new Map(plan.after.map(({ run, prerequisites }) => [run, prerequisites]));
@@ -372,30 +375,39 @@ function runManifests(plan: Plan, materials: ReadonlyMap<string, string>,
     });
     const after = prerequisites.get(run.id)!;
     for (const prerequisite of after) {
-      const inherited = manifests.get(prerequisite);
-      if (inherited === undefined) return fail("SOURCE_INVALID", `Run ${run.id} has an unavailable prerequisite manifest`);
-      for (const source of inherited.sources) { const added = add(source); if (!added.ok) return added; }
+      const parent = manifests.get(prerequisite);
+      if (parent === undefined) return fail("SOURCE_INVALID", `Run ${run.id} has an unavailable prerequisite manifest`);
+      if (format === "historical") {
+        for (const source of parent.sources) { const added = add(source); if (!added.ok) return added; }
+      }
     }
-    for (const chunk of closure.chunks) {
-      const added = add({ kind: "chunk", id: chunk.id, view: "current", projection: "content", version: chunk.source.version,
-        state: "loaded", sha256: chunk.source.sha256 }); if (!added.ok) return added;
+    if (format === "historical") {
+      for (const chunk of closure.chunks) {
+        const added = add({ kind: "chunk", id: chunk.id, view: "current", projection: "content", version: chunk.source.version,
+          state: "loaded", sha256: chunk.source.sha256 }); if (!added.ok) return added;
+      }
     }
     for (const binding of closure.artifacts) {
       const artifact = artifacts.get(binding.target);
       if (artifact === undefined) return fail("SOURCE_INVALID", `Run ${run.id} lacks its actual artifact source ${binding.target}`);
-      const added = add({ kind: "artifact", id: artifact.path, view: "current", projection: "raw", version: { kind: "version", id: plan.version },
-        state: "loaded", sha256: artifact.sha256 }); if (!added.ok) return added;
+      if (format === "historical") {
+        const added = add({ kind: "artifact", id: artifact.path, view: "current", projection: "raw", version: { kind: "version", id: plan.version },
+          state: "loaded", sha256: artifact.sha256 }); if (!added.ok) return added;
+      }
     }
     const fingerprint = fingerprints.get(run.id)!;
     const graph = { target, chunks: closure.chunks.map((chunk) => ({ id: chunk.id, file: chunk.file, role: chunk.role, layer: chunk.layer })),
       edges: closure.edges, artifacts: closure.artifacts, exports: closure.exports, uses: closure.uses,
       prerequisites: after };
-    for (const source of [scoped("command", `acceptance-run:${run.id}`, fingerprint),
+    // The material hash binds the run's sources, configuration and direct prerequisites.
+    const identities = [scoped("command", `acceptance-run:${run.id}`, fingerprint),
       scoped("command", `acceptance-command:${run.id}`, sha(canonical(run.command))),
       scoped("graph", `acceptance-closure:${run.id}`, sha(canonical(graph))),
+      scoped("command", `acceptance-material:${run.id}`, materials.get(run.id)!)];
+    if (format === "historical") identities.push(
       scoped("configuration", "acceptance-configuration", plan.sources.configurationFingerprint),
-      scoped("command", `acceptance-material:${run.id}`, materials.get(run.id)!),
-      scoped("policy", "acceptance-policy", sha(POLICY))]) {
+      scoped("policy", "acceptance-policy", sha(POLICY)));
+    for (const source of identities) {
       const added = add(source); if (!added.ok) return added;
     }
     const manifest = Registry.bindSources({ policyVersion: POLICY, sources: [...sources.values()] }); if (!manifest.ok) return manifest;
@@ -899,7 +911,7 @@ export async function planFromIndexedObservation(input: { view: IndexedView; gen
 }
 
 function runSourcesForPlan(plan: Plan, inputs: PlanRunInputs): Protocol.Result<IndexedRunSource[]> {
-  const manifests = runManifests(plan, inputs.materials, (_target, run) => inputs.closures.get(run.id)!);
+  const manifests = runManifests(plan, inputs.materials, (_target, run) => inputs.closures.get(run.id)!, "direct");
   return manifests.ok ? success(manifests.data.map(entry => ({ ...entry, materialFingerprint: inputs.materials.get(entry.runId)! }))) : manifests;
 }
 

@@ -1,5 +1,6 @@
 import type { IndexedView, Specs, VersionMeta } from "../doc-model/schemas.js";
 import * as Acceptance from "../evidence/acceptance.js";
+import { readAcceptanceRound } from "../evidence/registry.js";
 import type { InterfaceReviewStatus, InterfaceReviewSubmission } from "../evidence/interface-review.js";
 import { readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
@@ -281,7 +282,9 @@ export async function confirmVersion(
         details: { issues: outcome.issues, retryable: false, effect: outcome.changedFiles.length > 0 ? "partial" : "none" } });
     }
 
-    const evaluated = await evaluateFinalInvocation({ project, version, facts, outcome });
+    const records = await readAcceptanceRound({ project, version, purpose: "version.confirm" });
+    if (!records.ok) return failed(records);
+    const evaluated = await evaluateFinalInvocation({ project, version, facts, outcome, ledger: records.data });
     if (!evaluated.ok) return failed(evaluated);
     const { source, fingerprint, confirmation, snapshot, generationEnforcement } = evaluated.data;
 

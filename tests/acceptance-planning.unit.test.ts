@@ -519,7 +519,7 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
 }
 
 async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
-  const fixture = await openFixtureDesign(sandbox, 1, ["root_dogfood", "root_system_contract"], "ait-specgraph/2");
+  const fixture = await openFixtureDesign(sandbox, 1, ["root_dogfood", "root_system_contract", "root_release"], "ait-specgraph/2");
   const root = fixture.modules[0]!;
   const tddScope = { kind: "tdd", file: IMPL_FILE, parent: root.responsibility } as const;
   const change = graph();
@@ -779,12 +779,18 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
       const expected = [
         { id: "unit_engine", target: IMPL_TEST, targetFile: UNIT_ARTIFACT, scenario: null, prerequisites: [] },
         { id: "module_leaf_contract", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["unit_engine"] },
-        { id: "root_dogfood", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["unit_engine"] },
-        { id: "root_system_contract", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["root_dogfood", "unit_engine"] },
+        { id: "root_dogfood", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["module_leaf_contract", "unit_engine"] },
+        { id: "root_system_contract", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["module_leaf_contract", "unit_engine"] },
+        { id: "root_release", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["root_dogfood", "root_system_contract", "unit_engine"] },
       ];
+      const explicitAfter = new Map([
+        ["root_dogfood", ["module_leaf_contract"]],
+        ["root_system_contract", ["module_leaf_contract"]],
+        ["root_release", ["root_dogfood", "root_system_contract"]],
+      ]);
       const runs: Acceptance.NormalizedPublicAcceptancePlan["runs"] = expected.map((run) => ({ id: run.id, testChunkId: run.target,
         command: [process.execPath, path.join(project.cwd, run.targetFile), run.id].map((value) => '"' + value + '"').join(" "),
-        after: run.id === "root_system_contract" ? ["root_dogfood"] : [], timeoutMs: 30_000 })).reverse();
+        after: explicitAfter.get(run.id) ?? [], timeoutMs: 30_000 })).reverse();
       const publicPlan = { protocol: "spec-evolution/1", version: VERSION, runs } as const;
       const setPlan = (entries: typeof runs) => executeOperation(project.cwd, "acceptance.set", { command, plan: { ...publicPlan, runs: entries } });
       const absent = runs.filter(({ id }) => id !== "unit_engine");
@@ -836,6 +842,43 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
         const configuration = data(await readPlanningConfiguration({ view: facts.view }), "read matching run configuration");
         const { scope: currentScope } = facts.configuration;
         expect(plan.sourceRevision).toBe(currentScope.revision);
+
+        // Both branches share module_leaf_contract. Every source manifest stays local to its own run.
+        for (const { runId, manifest, materialFingerprint } of facts.runSources) {
+          expect(manifest.sources.filter(({ kind }) => kind === "chunk" || kind === "artifact")).toEqual([]);
+          expect(manifest.sources.map(({ id }) => id).filter((id) => /^acceptance-(run|command|closure|material):/.test(id)).sort())
+            .toEqual([`acceptance-closure:${runId}`, `acceptance-command:${runId}`, `acceptance-material:${runId}`, `acceptance-run:${runId}`]);
+          expect(manifest.sources).toContainEqual(expect.objectContaining({ id: `acceptance-material:${runId}`, sha256: materialFingerprint }));
+        }
+
+        const rebuild = (saved: Acceptance.Plan) => withoutSpecBodyReads(project, async () => {
+          const result = data(await planFromIndexedObservation({ view: facts.view, generation: facts.generation,
+            existing: [], saved, configuration, scope: currentScope }), "rebuild the same accepted TEST graph");
+          if (result.currentPlan === null) throw new Error("The rebuilt TEST plan is absent");
+          return { plan: result.currentPlan, runSources: result.runSources };
+        });
+        const changedRuns = (original: ReadonlyMap<string, string>, current: ReadonlyMap<string, string>) =>
+          [...original.keys()].filter((id) => original.get(id) !== current.get(id)).sort();
+        const fingerprints = (candidate: Acceptance.Plan) => new Map(candidate.runFingerprints.map(({ runId, fingerprint }) => [runId, fingerprint]));
+        const materials = (sources: typeof facts.runSources) => new Map(sources.map(({ runId, materialFingerprint }) => [runId, materialFingerprint]));
+        const originalFingerprints = fingerprints(plan);
+        const originalMaterials = materials(facts.runSources);
+
+        const commandChanged = await rebuild({ ...plan, runs: plan.runs.map((run) => run.id === "root_dogfood"
+          ? { ...run, command: { ...run.command, args: run.command.args.map((arg, index) =>
+            index === run.command.args.length - 1 ? arg + " --fingerprint-probe" : arg) } } : run) });
+        expect(commandChanged.plan.issues).toEqual([]);
+        expect(commandChanged.plan.after).toEqual(plan.after);
+        expect(changedRuns(originalFingerprints, fingerprints(commandChanged.plan))).toEqual(["root_dogfood", "root_release"]);
+        expect(changedRuns(originalMaterials, materials(commandChanged.runSources))).toEqual(["root_dogfood", "root_release"]);
+
+        const prerequisiteChanged = await rebuild({ ...plan, runs: plan.runs.map((run) => run.id === "root_release"
+          ? { ...run, after: run.after.filter((id) => id !== "root_dogfood") } : run) });
+        expect(prerequisiteChanged.plan.issues).toEqual([]);
+        expect(prerequisiteChanged.plan.after).toEqual(plan.after.map((entry) => entry.run === "root_release"
+          ? { ...entry, prerequisites: ["root_system_contract", "unit_engine"] } : entry));
+        expect(changedRuns(originalFingerprints, fingerprints(prerequisiteChanged.plan))).toEqual(["root_release"]);
+        expect(changedRuns(originalMaterials, materials(prerequisiteChanged.runSources))).toEqual(["root_release"]);
         const stalePlan = { ...plan, sourceRevision: digest("previous direct TEST revision") };
         const stale = configurationFromObservation(configuration, currentScope, {
           schema: "ait-acceptance-plan/1", version: VERSION, command: configuration.acceptanceCommand, plan: stalePlan,
@@ -853,6 +896,15 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
         expect(unbound?.requiredRuns.map(({ id }) => id)).toEqual([...root.runs].sort());
         failure(await planFromIndexedObservation({ view: unboundView, generation: facts.generation, existing: [], saved: plan,
           configuration, scope, artifacts: plan.sources.artifacts }), "ACCEPTANCE_PLAN_INVALID");
+
+        const changedArtifact = path.join(project.cwd, root.artifact);
+        fs.appendFileSync(changedArtifact, "\n// Changed test source for the fingerprint assertion.\n");
+        const artifactChanged = await rebuild(plan);
+        expect(artifactChanged.plan.sources.artifacts).toContainEqual({ path: root.artifact, sha256: digest(fs.readFileSync(changedArtifact)) });
+        expect(changedRuns(originalFingerprints, fingerprints(artifactChanged.plan)))
+          .toEqual(["module_leaf_contract", "root_dogfood", "root_release", "root_system_contract"]);
+        expect(artifactChanged.plan.issues).toContainEqual(expect.objectContaining({ code: "GENERATION_INVALID", severity: "block" }));
+        expect(artifactChanged.runSources).toEqual([]);
       } finally {
         scopeRead.mockRestore();
       }

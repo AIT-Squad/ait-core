@@ -28,7 +28,7 @@ import { IndexManager } from "../src/indexing/index-manager.js";
 
 import { SpecGraphStore } from "../src/specgraph/graph-model.js";
 
-import { VersionManager, readPublicationRefs, openVersion } from "../src/versioning/version-manager.js";
+import { VersionManager, readMigrationPreflight, readPublicationRefs, openVersion } from "../src/versioning/version-manager.js";
 
 import { versionMerge } from "../src/versioning/merge-engine.js";
 
@@ -923,11 +923,62 @@ describe("module_init_init_tests", () => {
       });
       expect(fs.readFileSync(graphPath)).toEqual(baselineGraph);
       const before = hashTree(cwd), head = gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim();
-      const context = initData(await reviewLayer({ project, layer: "prd", request: "完整讨论新产品需求，不能用初始化样板替代规格。",
+      const request = "完整讨论新产品需求，不能用初始化样板替代规格。";
+      const context = initData(await reviewLayer({ project, layer: "prd", request,
         scope: { kind: "prd", file: "prd/[PRD]-workflow_demo.md" } }), "real full PRD discussion");
       expect(typeof context.contextToken).toBe("string"); expect(context.contextToken.length).toBeGreaterThan(0); expect(hashTree(cwd)).toEqual(before);
       expect(initData(await initializeProject({ cwd, name: "workflow_demo", entrypoint }), "valid initialized project after legal version development").created).toEqual([]);
       expect(hashTree(cwd)).toEqual(before); expect(gitAt(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim()).toBe(head);
+
+      const prd = "[PRD]-workflow_demo", requirement = prd + ":start";
+      const fsd = "[FSD]-workflow_demo", responsibility = fsd + ":project", test = fsd + ":TEST";
+      const prdFile = "prd/" + prd + ".md", fsdFile = "fsd/" + fsd + ".md";
+      const moduleTarget = "tests/workflow-demo.test.mjs";
+      const documentChunk = (id: string, title: string, body: string) =>
+        "<!-- @id:" + id + " -->\n## " + title + "\n" + body + "\n";
+      async function writeFirstDocument(
+        layer: "prd" | "fsd", scope: Parameters<typeof reviewLayer>[0]["scope"],
+        contextToken: string, document: { id: string; content: string; role: Specs.NodeFact["role"] }[],
+      ) {
+        const graph: Specs.GraphDelta = {
+          nodes: { set: document.map(({ id, role }) => ({ id, role, layer, file: scope.file,
+            containingChunk: role === "root" ? null : document[0]!.id })), remove: [] },
+          add: layer === "prd" ? [] : [{ src: prd, dst: fsd, rel: "derives" }], remove: [],
+          artifactBindings: { set: layer === "prd" ? [] : [{ owner: test, target: moduleTarget }], removeOwners: [] },
+          testCoverage: { set: layer === "prd" ? [] : [{ test, kind: "module", subjects: [responsibility],
+            testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "module_workflow_demo", scenario: test }] }], removeTests: [] },
+          interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] },
+        };
+        const decisions: Specs.Decision[] = document.map(({ id, content }, index) => ({
+          id, action: "add", content, reason: "初次创建已讨论的规格块",
+          placement: { file: scope.file, after: index === 0 ? null : document[index - 1]!.id },
+        }));
+        const written = initData(await applyLayerDecision({ project, layer, request, contextToken,
+          changes: { decisions, graph } }), "write the first " + layer.toUpperCase());
+        expect(written.mode).toBe("applied");
+      }
+      const prdScope = { kind: "prd", file: prdFile } as const;
+      await writeFirstDocument("prd", prdScope, context.contextToken, [
+        { id: prd, role: "root", content: documentChunk(prd, "项目需求", "从唯一需求根形成首个模块。") },
+        { id: requirement, role: "responsibility", content: documentChunk(requirement, "项目入口",
+          "**用户故事:** 作为开发者，我希望初始化后能首次建立规格。\n### 验收标准\n1. 初次建立唯一需求和模块根。") },
+      ]);
+      initData(await confirmLayer({ project, layer: "prd" }), "confirm the first PRD");
+      const fsdScope = { kind: "fsd", file: fsdFile, parent: prd } as const;
+      const fsdReview = initData(await reviewLayer({ project, layer: "fsd", request, scope: fsdScope }), "discuss the first FSD");
+      await writeFirstDocument("fsd", fsdScope, fsdReview.contextToken, [
+        { id: fsd, role: "root", content: documentChunk(fsd, "根模块", "提供项目入口。\n### 对外接口") },
+        { id: responsibility, role: "responsibility", content: documentChunk(responsibility, "项目入口职责",
+          "承接首个需求，实现独立项目的初始化。\n### 对外接口") },
+        { id: test, role: "test", content: documentChunk(test, "模块验收", "~~~yaml\ntarget_file: " + moduleTarget +
+          "\n~~~\n1. 实际初次建立项目规格，检查唯一根边。\n### 对外接口") },
+      ]);
+      const designed = initData(await readSpecSnapshot({ project, version: { kind: "version", id: version } }), "read the first PRD and FSD graph");
+      expect(designed.graphSchema).toBe("ait-specgraph/2");
+      expect(designed.chunks.filter(({ role }) => role === "root").map(({ id, file }) => [id, file]).sort())
+        .toEqual([[fsd, fsdFile], [prd, prdFile]]);
+      expect(designed.edges).toEqual([{ src: prd, dst: fsd, rel: "derives" }]);
+      expect(fs.readFileSync(graphPath)).toEqual(baselineGraph);
     });
   });
 });
@@ -956,94 +1007,102 @@ function corpusProjectDocs(): { configured: string[]; existing: string[] } {
   };
 }
 
-function copyProjectDocs(src: string, base: string): string {
+function retainedCorpusTrees(src: string): string[] {
+  return ["docs", ".meta", "versions"].filter((relative) => fs.existsSync(path.join(src, relative)));
+}
+
+function copyProjectDocs(src: string, base: string, retained: string[]): string {
   const dst = path.join(base, "project-docs");
-  fs.cpSync(src, dst, {
-    recursive: true,
-    filter: (p) =>
-      !p.split(path.sep).some((part) => part === ".git" || part === ".ait"),
-  });
+  fs.mkdirSync(dst);
+  for (const relative of [".gitignore", ...retained]) {
+    const input = path.join(src, relative);
+    if (fs.existsSync(input)) fs.cpSync(input, path.join(dst, relative), { recursive: true });
+  }
   return dst;
 }
 
-describe("Python 仓库副本", () => {
-  const corpus = corpusProjectDocs();
+describe("module_init_init_tests", () => {
+  it("installs an entrypoint in a small populated project and keeps the complete fixture unchanged on repeat", async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initProject(cwd, { name: "handover" });
+      const wrapper = currentWrapperPath(cwd);
+      fs.unlinkSync(wrapper);
+      const before = hashTree(cwd);
+      const installed = initData(await initializeProject({ cwd, entrypoint }), "initialize the existing populated fixture");
+      expect(installed).toMatchObject({ specificationState: "populated", created: [CURRENT_REL] });
+      const invocation = quoteWrapperTarget(process.execPath) + " " + quoteWrapperTarget(expectedBin());
+      expect(readNorm(wrapper)).toContain(invocation);
+      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
+      const after = hashTree(cwd);
+      after.delete(CURRENT_REL);
+      expect(after).toEqual(before);
+      const ready = initData(await inspectProject({ cwd, entrypoint }), "inspect the populated fixture");
+      expect(ready).toMatchObject({ ready: true, specificationState: "populated", context: project });
+      const installedTree = hashTree(cwd);
+      expect(initData(await initializeProject({ cwd, entrypoint }), "repeat initialization").created).toEqual([]);
+      expect(hashTree(cwd)).toEqual(installedTree);
+    });
+  });
+});
+
+const corpus = corpusProjectDocs();
+
+describe("module_init_init_tests | 真实语料的只读结构", () => {
   if (corpus.existing.length === 0) {
     console.warn(
-      `Python 仓库副本用例 skip：AIT_CORPUS_DIRS 未指向任何含 docs/ 与 .meta/ 的 ` +
-        `project-docs 目录；配置值 = ${JSON.stringify(corpus.configured)}`,
+      `语料用例 skip：AIT_CORPUS_DIRS 未指向任何含 docs/ 与 .meta/ 的 project-docs 目录；` +
+        `配置值 = ${JSON.stringify(corpus.configured)}`,
     );
-    it.skip("缺少 Python project-docs 语料，已打印配置原因", () => {});
+    it.skip("缺少 project-docs 语料，已打印配置原因", () => {});
   }
 
   for (const src of corpus.existing) {
-    it(
-      `init 返回 existing，.meta 全部文件字节不变（${src}）`,
-      { timeout: 120_000 },
-      () => {
-        const base = mkTmp();
-        // 裸拷贝（不含 .git）：docs 仓缺失时由 init 自行补齐，.meta 必须原样
-        copyProjectDocs(src, base);
-        const metaDir = path.join(base, "project-docs", ".meta");
-        const docsDir = path.join(base, "project-docs", "docs");
-        expect(fs.existsSync(metaDir)).toBe(true);
+    it(`直接读取基线正文、索引和图（${src}）`, { timeout: 120_000 }, async () => {
+      const root = path.resolve(src);
+      const project = { cwd: path.dirname(root), docsRoot: path.join(root, "docs"), metaRoot: path.join(root, ".meta") };
+      const baselineFiles = ["chunks-index.yaml", "specgraph.yaml"].map((name) => path.join(project.metaRoot, name));
+      const baselineBytes = baselineFiles.map((file) => fs.readFileSync(file));
+      const snapshot = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read the actual corpus baseline");
+      expect(snapshot.chunks.length).toBeGreaterThan(0);
+      expect(snapshot.documents.length).toBeGreaterThan(0);
+      expect(snapshot.edges.length).toBeGreaterThan(0);
+      expect(baselineFiles.map((file) => fs.readFileSync(file))).toEqual(baselineBytes);
+    });
+  }
+});
 
-        // 语料自身的根名：init 传同名才不会另建根文档（否则会补写新根，属预期行为）
-        const prdRoots = fs
-          .readdirSync(path.join(docsDir, "prd"))
-          .filter((f) => /^\[PRD\]-[^:]+\.md$/.test(f));
+// Keep the complete copy in the history takeover scenario, outside the routine init filter.
+describe("真实语料的只读结构与历史接手", () => {
+  if (corpus.existing.length === 0) {
+    it.skip("缺少完整接手的 project-docs 语料，已打印配置原因", () => {});
+  }
+  for (const src of corpus.existing) {
+    it(`接手完整的真实正文、元数据和历史文件并逐项保留原字节（${src}）`, { timeout: 120_000 }, async () => {
+      await withNativeInit(async ({ cwd }) => {
+        const retained = retainedCorpusTrees(src);
+        const before = new Map(retained.map((relative) => [relative, hashTree(path.join(src, relative))]));
+        expect(before.get("docs")?.size).toBeGreaterThan(0);
+        expect(before.get(".meta")?.size).toBeGreaterThan(0);
+        const copy = copyProjectDocs(src, cwd, retained);
+        const prdRoots = fs.readdirSync(path.join(copy, "docs", "prd"))
+          .filter((file) => /^\[PRD\]-[^:]+\.md$/.test(file));
         expect(prdRoots.length).toBeGreaterThan(0);
-        const name = String(prdRoots[0])
-          .replace(/^\[PRD\]-/, "")
-          .replace(/\.md$/, "");
+        const name = prdRoots[0]!.replace(/^\[PRD\]-/, "").replace(/\.md$/, "");
 
-        const before = hashTree(metaDir);
-        const docsBefore = hashTree(docsDir);
-        expect(before.size).toBeGreaterThan(0);
-
-        const result = initProject(base, { name });
-
-        // 已初始化：status=existing；既有产物零改写，只在 wrapper 缺失时补齐
+        const result = initProject(cwd, { name });
         expect(result.status).toBe("existing");
-        const nonWrapper = result.createdFiles.filter(
-          (f) => !f.startsWith("project-docs/.ait/"),
-        );
-        expect(nonWrapper).toEqual([]);
-        for (const rel of Object.keys(result.files)) {
-          expect(rel, `既有文件被改写：${rel}`).toMatch(
-            /^project-docs\/\.ait\//,
-          );
+        expect(result.createdFiles).toEqual([CURRENT_REL]);
+        expect(Object.keys(result.files)).toEqual([CURRENT_REL]);
+        for (const [relative, expected] of before) {
+          expect(hashTree(path.join(copy, relative)), relative).toEqual(expected);
         }
-
-        // .meta 全部文件字节不变（基线索引、关系图、历史版本目录一并比对）
-        const after = hashTree(metaDir);
-        expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
-        for (const [rel, hash] of before) {
-          expect(after.get(rel), `.meta 字节已变：${rel}`).toBe(hash);
-        }
-        // docs 全部文件字节不变
-        expect(hashTree(docsDir)).toEqual(docsBefore);
-
-        // wrapper 按需补齐（拷贝时排除了 .ait/）：只写本平台形态，转发目标仍指向 ait-core bin
-        const current = currentWrapperPath(base);
-        expect(fs.existsSync(current)).toBe(true);
-        expect(fs.existsSync(otherWrapperPath(base))).toBe(false);
-        expect(result.createdFiles).toContain(CURRENT_REL);
-        expect(result.createdFiles).not.toContain(OTHER_REL);
-        const currentText = readNorm(current);
-        expect(currentText).toContain(quoteWrapperTarget(process.execPath));
-        expect(currentText).toContain(quoteWrapperTarget(expectedBin()));
-        if (IS_WINDOWS) {
-          expect(currentText.split("\n")[0]).toBe("@echo off");
-          expect(currentText).toContain("%*");
-        } else {
-          expect(currentText.split("\n")[0]).toBe("#!/bin/sh");
-          expect(currentText).toContain(
-            `exec ${quoteWrapperTarget(process.execPath)} ${quoteWrapperTarget(expectedBin())} "$@"`,
-          );
-        }
-      },
-    );
+        const current = currentWrapperPath(cwd);
+        expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
+        const entry = readNorm(current);
+        const nodeAndBin = quoteWrapperTarget(process.execPath) + " " + quoteWrapperTarget(expectedBin());
+        expect(entry).toContain(IS_WINDOWS ? nodeAndBin + " %*" : "exec " + nodeAndBin + ' "$@"');
+      });
+    });
   }
 });
 
@@ -1686,6 +1745,61 @@ describe("populated full baseline", () => {
       POPULATED_CLONE_RUNS.map((run_id) => ({ run_id, status: "passed", exit_code: 0 })));
     expect(fs.existsSync(path.join(docs, ".meta", "acceptance", POPULATED_CLONE_VERSION, "logs"))).toBe(false);
     expect(treeHash(cwd)).toBe(before);
+
+    const source = api(path.join(fixture.root, "docs work"));
+    const client = api(cwd);
+    const project = cloneContext(cwd);
+    const historicalInput = { version: POPULATED_CLONE_VERSION };
+    const sourceGraph = unwrap(await source.graph.export(historicalInput));
+    const sourceEndpoints = sourceGraph.edges.map(({ src, dst, rel }) => ({ src, dst, rel }));
+    expect(sourceEndpoints.length).toBeGreaterThan(0);
+    const sourceGeneration = unwrap(await source.generation.status(historicalInput));
+    expect(sourceGeneration.items).toHaveLength(2);
+    for (const item of sourceGeneration.items) {
+      expect(item).toMatchObject({ artifact_state: "loaded", receipt_present: true,
+        artifact_sha256: expect.stringMatching(/^[0-9a-f]{64}$/u), findings: [] });
+      expect(item.artifact_sha256).toBe(item.receipt_artifact_sha256);
+    }
+    const verifyOriginalHistory = async () => {
+      const graph = unwrap(await client.graph.export(historicalInput));
+      expect(graph.edges.map(({ src, dst, rel }) => ({ src, dst, rel }))).toEqual(sourceEndpoints);
+      expect(unwrap(await client.generation.status(historicalInput))).toEqual(sourceGeneration);
+    };
+    await verifyOriginalHistory();
+
+    const graphPath = path.join(project.metaRoot, "specgraph.yaml");
+    const storedGraph = fs.readFileSync(graphPath);
+    const beforeRefresh = hashTree(cwd);
+    fs.writeFileSync(result.wrapper, "outdated project entrypoint\n");
+    const refreshed = unwrap(await client.project.init({ refreshWrapper: true }));
+    if (!("createdFiles" in refreshed)) throw new Error("Wrapper refresh returned a project check result");
+    expect(refreshed.createdFiles).toEqual([CURRENT_REL]);
+    expect(fs.readFileSync(result.wrapper)).toEqual(wrapper);
+    expect(fs.readFileSync(graphPath)).toEqual(storedGraph);
+    expect(hashTree(cwd)).toEqual(beforeRefresh);
+    await verifyOriginalHistory();
+
+    const ordinary = "v1.1";
+    expect(unwrap(await client.version.create({ version: ordinary }))).toMatchObject({ based_on: POPULATED_CLONE_VERSION });
+    const ordinarySnapshot = cloneOwnerData(await readSpecSnapshot({ project, version: { kind: "version", id: ordinary } }), "ordinary working version in the clone");
+    expect(ordinarySnapshot.graphSchema).toBeUndefined();
+    expect(ordinarySnapshot.edges).toEqual(snapshot.semantic.edges);
+    expect(ordinarySnapshot.artifacts).toEqual(snapshot.semantic.artifacts);
+    unwrap(await client.version.revert({ version: ordinary, confirm: true }));
+
+    const preflight = cloneOwnerData(await readMigrationPreflight({ project }), "preflight the cloned historical graph");
+    expect(preflight).toMatchObject({ sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2", eligible: true });
+    const conversion = "v1.2";
+    const opened = cloneOwnerData(await openVersion({ project, version: conversion, migration: {
+      protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint,
+    } }), "explicitly open a graph conversion in the clone");
+    expect(opened).toMatchObject({ basedOn: POPULATED_CLONE_VERSION, phase: "empty",
+      migration: { baselineFingerprint: preflight.baselineFingerprint } });
+    const converted = cloneOwnerData(await readSpecSnapshot({ project, version: { kind: "version", id: conversion } }), "explicit conversion graph");
+    expect(converted).toMatchObject({ graphSchema: "ait-specgraph/2",
+      migration: { sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2" } });
+    expect(fs.readFileSync(graphPath)).toEqual(storedGraph);
+    await verifyOriginalHistory();
   });
 });
 });
@@ -2254,6 +2368,12 @@ function publicationHistoryCopy(source: { root: string; project: Protocol.Projec
   return { root, docs, project: { cwd: root, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") } };
 }
 
+function writeOutsideDocumentPaths(docs: string): void {
+  for (let index = 0; index < 256; index++) {
+    writeFile(docs, `unrelated/batch ${index % 16}/document ${index}.txt`, `unrelated content ${index}\n`);
+  }
+}
+
 describe("approved document commit scope", () => {
   it.each([2, 48])("commits approved additions in %i directories alongside modifications and deletions", { timeout: 120_000 }, async (directoryCount) => {
     await withNewPublication(async ({ project, root }) => {
@@ -2286,6 +2406,7 @@ describe("approved document commit scope", () => {
       const outsideWorktree = Buffer.from("uncommitted user content\n");
       writeFile(docs, STAGED_PATH, outsideWorktree);
       writeFile(docs, WORKTREE_PATH, outsideWorktree);
+      if (directoryCount > 2) writeOutsideDocumentPaths(docs);
       const before = hashTree(docs);
 
       const approved = [metadataPath, modified, deleted, ...added];
@@ -2318,6 +2439,37 @@ describe("approved document commit scope", () => {
       expect(gitBuffer(docs, ["show", docsCommit + ":" + STAGED_PATH])).toEqual(Buffer.from("committed user content\n"));
       expect(hashTree(docs)).toEqual(before);
       if (!IS_WINDOWS) expect(fs.statSync(path.join(docs, modified)).mode & 0o111).toBe(0o111);
+    });
+  });
+
+  it("rejects a selected path below an out-of-scope file among many unrelated paths", { timeout: 120_000 }, async () => {
+    await withNewPublication(async ({ project, root }) => {
+      const docs = path.dirname(project.docsRoot);
+      const version = "v1.0", metadataPath = ".meta/versions/" + version + ".yaml";
+      const hostCommit = git(root, ["rev-parse", "HEAD"]);
+      const docsHead = git(docs, ["rev-parse", "HEAD"]);
+      writeFile(docs, metadataPath, [
+        "version: " + version, "created_at: 2026-11-30T00:00:00Z", "phase: merged", "docs_commit: null",
+        "code_result: " + hostCommit, "revert_anchor:", "  docs_ref: " + version, "  code_result: " + hostCommit, "",
+      ].join("\n"));
+      writeOutsideDocumentPaths(docs);
+      writeFile(docs, STAGED_PATH, "outside staged content\n");
+      git(docs, ["add", "--", STAGED_PATH]);
+      const blockingFile = "docs/batch/unselected file";
+      const approved = blockingFile + "/approved.txt";
+      writeFile(docs, blockingFile, "user owns this path\n");
+      const index = gitBuffer(docs, ["ls-files", "--stage", "-z"]);
+      const worktree = hashTree(docs);
+
+      const rejected = await commitSpecificationCheckpoint({ project, docsPaths: [metadataPath, approved],
+        binding: { hostCommit }, message: "reject overlapping approved path", version, metadataPath });
+      expect(rejected).toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED",
+        error: "Selected path conflicts with an unselected user path: " + approved, details: { effect: "none" } });
+      expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsHead);
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
+      expect(git(docs, ["tag", "--list", version])).toBe("");
+      expect(gitBuffer(docs, ["ls-files", "--stage", "-z"])).toEqual(index);
+      expect(hashTree(docs)).toEqual(worktree);
     });
   });
 });

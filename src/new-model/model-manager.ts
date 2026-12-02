@@ -80,6 +80,20 @@ import {
 import { queryImpact, type ConfirmedImpactBatch, type ConfirmedImpactTarget, type Impact } from "../specgraph/queries.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import {
+  canonical as acceptanceCanonical,
+  commandSchema,
+  evidenceCheck,
+  graphSources,
+  hashSchema,
+  idSchema,
+  parse as parseAcceptanceValue,
+  runTestSource,
+  textSchema,
+  type Command as AcceptanceCommand,
+  type Evidence as AcceptanceEvidence,
+} from "../evidence/acceptance-planning.js";
+import { roundIdentityForRecord } from "../evidence/acceptance-results.js";
+import {
   bindSources,
   proposeInvalidation,
   proposeRecord,
@@ -2942,6 +2956,174 @@ function recordAffected(input: {
     (source.kind === "graph" && input.graphChanged));
 }
 
+function acceptanceRecordSource(record: EvidenceRecord, kind: EvidenceRecord["manifest"]["sources"][number]["kind"],
+  id: string): Protocol.Sha256 | null {
+  const source = record.manifest.sources.find((entry) => entry.kind === kind && entry.id === id &&
+    entry.view === "current" && entry.projection === "record" && entry.state === "loaded" &&
+    entry.version?.kind === "version" && entry.version.id === record.version);
+  return source?.sha256 ?? null;
+}
+
+function reopenedAcceptanceRunSource(snapshot: Specs.Snapshot, evidence: AcceptanceEvidence, command: AcceptanceCommand,
+  prerequisites: string[]) {
+  const owner = snapshot.chunks.find(({ id, role }) => id === evidence.target && role === "test");
+  const coverage = snapshot.testCoverage.find(({ test }) => test === evidence.target);
+  const run = coverage?.requiredRuns.find(({ id }) => id === evidence.runId);
+  if (owner === undefined || coverage === undefined || run === undefined) return null;
+  const targetFile = snapshot.graphSchema === "ait-specgraph/2"
+    ? snapshot.artifacts.find(({ owner: id }) => id === owner.id)?.target : undefined;
+  const target: Specs.TestTarget = { id: owner.id, ownerFile: owner.file, kind: coverage.kind,
+    ...(targetFile === undefined ? {} : { targetFile }), subjectChunks: sortedUniqueStrings(coverage.subjects),
+    testTdds: sortedUniqueStrings(coverage.testTdds), childTests: sortedUniqueStrings(coverage.childTests),
+    unitTargets: sortedUniqueStrings(coverage.unitTargets),
+    requiredRuns: [...coverage.requiredRuns].sort((left, right) => compareLifecycleText(left.id, right.id)) };
+  const closure = graphSources(snapshot, target, { id: run.id, target: target.id,
+    ...runTestSource(target, run), scenario: run.scenario, command, after: [] });
+  const chunks = closure.chunks.map(({ id, file, role, layer }) => ({ id, file, role, layer }));
+  return { closure, fingerprint: sha256Bytes(acceptanceCanonical({ target, ...closure, chunks, prerequisites })) };
+}
+
+async function selectReopenedAcceptance(ledger: EvidenceLedgerSnapshot, current: Specs.MutationSnapshot,
+  ids: ReadonlySet<Protocol.ChunkId>, hashes: ReadonlySet<Protocol.Sha256>): Protocol.AsyncResult<string[]> {
+  const acceptancePrerequisite = z.object({ recordId: idSchema, payloadHash: hashSchema, runId: textSchema }).strict();
+  const acceptanceRunLinks = z.object({
+    roundBinding: acceptancePrerequisite.omit({ runId: true }),
+    prerequisites: z.array(acceptancePrerequisite),
+  }).strict();
+  const acceptanceReopenRound = z.object({
+    schema: z.literal("ait-acceptance-round/1"), roundId: idSchema,
+    purpose: z.enum(["acceptance.run", "version.confirm"]), codeFingerprint: hashSchema,
+    planId: textSchema, planFingerprint: hashSchema, sourceRevision: hashSchema, configurationFingerprint: hashSchema,
+    artifacts: z.array(z.object({ path: textSchema, sha256: hashSchema }).strict()),
+  }).strict();
+
+  const active = new Set(ledger.activeIds);
+  const selected = new Set<string>();
+  const records = new Map(ledger.records.map((record) => [record.id, record] as const));
+  const runs = new Map<string, z.infer<typeof acceptanceRunLinks> & { evidence: AcceptanceEvidence; command: AcceptanceCommand }>();
+  const byRound = new Map<string, string[]>();
+  const dependents = new Map<string, string[]>();
+  const invalid = (id: string): Protocol.Result<never> => lifecycleFailure("SOURCE_INVALID",
+    "Acceptance record " + id + " has inconsistent TEST or round sources");
+  const selectExpanded = (record: EvidenceRecord): void => {
+    if (active.has(record.id) && recordAffected({ record, ids, hashes, graphChanged: false })) selected.add(record.id);
+  };
+  for (const record of records.values()) {
+    if (acceptanceRecordSource(record, "configuration", "acceptance-round-binding") !== null) continue;
+    if (!record.manifest.sources.some(({ kind, id }) => kind === "graph" && id.startsWith("acceptance-closure:"))) {
+      selectExpanded(record);
+      continue;
+    }
+    const decoded = parseStrictJsonBytes(record.payload, "acceptance-record:" + record.id);
+    if (!decoded.ok) return decoded;
+    const value = decoded.data;
+    if (value === null || Array.isArray(value) || typeof value !== "object" || value.schema !== "ait-acceptance-result/1" ||
+        !Object.hasOwn(value, "roundBinding") && !Object.hasOwn(value, "prerequisites")) {
+      selectExpanded(record);
+      continue;
+    }
+    const evidence = evidenceCheck(value.evidence);
+    const command = parseAcceptanceValue<AcceptanceCommand>(commandSchema, value.command, "recorded acceptance command");
+    const links = acceptanceRunLinks.safeParse({ roundBinding: value.roundBinding, prerequisites: value.prerequisites });
+    if (!evidence.ok || !command.ok || !links.success || record.schema !== "acceptance/1" ||
+        evidence.data.id !== record.id || evidence.data.status === "stale" ||
+        typeof value.materialFingerprint !== "string" ||
+        acceptanceRecordSource(record, "command", "acceptance-material:" + evidence.data.runId) !== value.materialFingerprint ||
+        acceptanceRecordSource(record, "command", "acceptance-run:" + evidence.data.runId) !== evidence.data.sourceFingerprint ||
+        acceptanceRecordSource(record, "command", "acceptance-command:" + evidence.data.runId) !==
+          sha256Bytes(acceptanceCanonical(command.data))) return invalid(record.id);
+    runs.set(record.id, { ...links.data, evidence: evidence.data, command: command.data });
+    const members = byRound.get(links.data.roundBinding.recordId) ?? [];
+    members.push(record.id);
+    byRound.set(links.data.roundBinding.recordId, members);
+  }
+
+  for (const [roundId, members] of byRound) {
+    if (!members.some((id) => active.has(id))) continue;
+    const shared = records.get(roundId);
+    if (shared === undefined) return invalid(roundId);
+    const decoded = parseStrictJsonBytes(shared.payload, "acceptance-record:" + roundId);
+    if (!decoded.ok) return decoded;
+    const parsed = acceptanceReopenRound.safeParse(decoded.data);
+    const identity = roundIdentityForRecord(shared);
+    if (!parsed.success || !identity.ok || identity.data === null || shared.schema !== "acceptance/1" ||
+        identity.data.roundId !== roundId || parsed.data.roundId !== roundId || parsed.data.purpose !== identity.data.purpose ||
+        parsed.data.codeFingerprint !== identity.data.codeFingerprint || parsed.data.planId !== "ap-" + parsed.data.planFingerprint ||
+        acceptanceRecordSource(shared, "configuration", "acceptance-round-binding") !== shared.payloadHash) return invalid(roundId);
+    const round = parsed.data;
+    const orderedArtifacts = [...round.artifacts].sort((left, right) => left.path.localeCompare(right.path));
+    const artifactPaths = new Set(round.artifacts.map(({ path }) => path));
+    if (artifactPaths.size !== round.artifacts.length || sha256Bytes(acceptanceCanonical(orderedArtifacts)) !== round.codeFingerprint) {
+      return invalid(roundId);
+    }
+    let historical: Specs.Snapshot | undefined;
+    const prerequisiteCounts = new Map<string, number>();
+    for (const id of members) {
+      const record = records.get(id)!;
+      const run = runs.get(id)!;
+      const identity = roundIdentityForRecord(record);
+      const { evidence, command, prerequisites } = run;
+      if (!identity.ok || identity.data === null || identity.data.roundId !== roundId || identity.data.purpose !== round.purpose ||
+          identity.data.codeFingerprint !== round.codeFingerprint || run.roundBinding.payloadHash !== shared.payloadHash ||
+          shared.recordedAt > (evidence.startedAt ?? record.recordedAt) ||
+          evidence.planId === round.planId && acceptanceRecordSource(record, "configuration", "acceptance-configuration") !== round.configurationFingerprint) {
+        return invalid(id);
+      }
+      const prerequisiteRunIds = new Set<string>();
+      for (const ref of prerequisites) {
+        const prior = runs.get(ref.recordId);
+        if (prior === undefined || prior.evidence.runId !== ref.runId || ref.runId === evidence.runId || prerequisiteRunIds.has(ref.runId) ||
+            prior.roundBinding.recordId !== roundId || prior.roundBinding.payloadHash !== shared.payloadHash ||
+            records.get(ref.recordId)?.payloadHash !== ref.payloadHash ||
+            evidence.startedAt !== null && (prior.evidence.status !== "passed" || prior.evidence.finishedAt === null ||
+              prior.evidence.finishedAt > evidence.startedAt)) return invalid(id);
+        prerequisiteRunIds.add(ref.runId);
+        const children = dependents.get(ref.recordId) ?? [];
+        children.push(id);
+        dependents.set(ref.recordId, children);
+      }
+      prerequisiteCounts.set(id, prerequisites.length);
+      if (!active.has(id)) continue;
+      const graphHash = acceptanceRecordSource(record, "graph", "acceptance-closure:" + evidence.runId);
+      const prerequisiteIds = prerequisites.map(({ runId }) => runId);
+      let source = reopenedAcceptanceRunSource(current.semantic, evidence, command, prerequisiteIds);
+      if (graphHash !== null && source?.fingerprint !== graphHash && current.semantic.revision !== round.sourceRevision) {
+        if (historical === undefined) {
+          const graph = await readVersionChangeSource({ project: ledger.project, version: ledger.version,
+            current: current.semantic, history: current.history, revision: round.sourceRevision, projection: "graph" });
+          if (!graph.ok) return graph;
+          historical = { ...current.semantic, ...graph.data, revision: round.sourceRevision, documents: [],
+            chunks: graph.data.chunks.map((chunk) => ({ ...chunk, content: "" })) };
+        }
+        source = reopenedAcceptanceRunSource(historical, evidence, command, prerequisiteIds);
+      }
+      if (source === null || source.fingerprint !== graphHash || source.closure.artifacts.some(({ target }) => !artifactPaths.has(target))) {
+        return invalid(id);
+      }
+      // Chunk identity is part of the recorded closure. Equal text on another branch is independent.
+      if (source.closure.chunks.some(({ id }) => ids.has(id))) selected.add(id);
+    }
+
+    // Follow the actual execution links, including retries, rather than the current plan's run IDs.
+    const ready = members.filter((id) => prerequisiteCounts.get(id) === 0);
+    const affected = new Set(members.filter((id) => selected.has(id)));
+    for (let index = 0; index < ready.length; index += 1) {
+      const id = ready[index]!;
+      if (affected.has(id) && active.has(id)) selected.add(id);
+      for (const child of dependents.get(id) ?? []) {
+        if (affected.has(id)) affected.add(child);
+        const count = prerequisiteCounts.get(child)! - 1;
+        prerequisiteCounts.set(child, count);
+        if (count === 0) ready.push(child);
+      }
+    }
+    if (ready.length !== members.length) return invalid(roundId);
+    // A surviving run still needs its original shared binding.
+    if (active.has(roundId) && members.every((id) => !active.has(id) || selected.has(id))) selected.add(roundId);
+  }
+  return lifecycleSuccess([...selected].sort(compareLifecycleText));
+}
+
 function graphChanged(changes: Specs.ChangeSet): boolean {
   return changes.graph.nodes.set.length !== 0 || changes.graph.nodes.remove.length !== 0 ||
     changes.graph.add.length !== 0 || changes.graph.remove.length !== 0 ||
@@ -3288,6 +3470,7 @@ export async function proposeEvidenceInvalidations(input: {
 async function planEvidenceInvalidations(
   input: Parameters<typeof proposeEvidenceInvalidations>[0],
   selectRecord?: (record: EvidenceRecord) => boolean,
+  reopened?: Specs.MutationSnapshot,
 ): Protocol.AsyncResult<EvidenceInvalidationPlan> {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
     return lifecycleFailure("USAGE_ERROR", "Evidence invalidation input must be a plain object", {
@@ -3316,11 +3499,13 @@ async function planEvidenceInvalidations(
       );
     }
   }
-  return planLayerEvidenceWrites(input, ids, kinds, affectedSourceHashes(input.snapshots, ids), selectRecord, (ledger) =>
+  const hashes = affectedSourceHashes(input.snapshots, ids);
+  return planLayerEvidenceWrites(input, ids, kinds, hashes, selectRecord, (ledger) =>
     selectReviewInvalidations({ project: input.project, version: input.version,
       snapshot: input.snapshots[input.snapshots.length - 1]!,
       ...(input.snapshots.length < 2 ? {} : { before: input.snapshots[0]! }),
-      ledger, affectedIds: ids, forceScopeIds: forceReviewIds }));
+      ledger, affectedIds: ids, forceScopeIds: forceReviewIds }),
+    reopened === undefined ? undefined : (ledger) => selectReopenedAcceptance(ledger, reopened, ids, hashes));
 }
 
 async function planLayerEvidenceWrites(input: Pick<Parameters<typeof proposeEvidenceInvalidations>[0],
@@ -3328,6 +3513,7 @@ async function planLayerEvidenceWrites(input: Pick<Parameters<typeof proposeEvid
   ids: ReadonlySet<Protocol.ChunkId>, kinds: ReadonlySet<EvidenceRecord["kind"]>, hashes: ReadonlySet<Protocol.Sha256>,
   selectRecord: ((record: EvidenceRecord) => boolean) | undefined,
   selectReview: (ledger: EvidenceLedgerSnapshot) => Protocol.AsyncResult<string[]>,
+  selectAcceptance?: (ledger: EvidenceLedgerSnapshot) => Protocol.AsyncResult<string[]>,
 ): Protocol.AsyncResult<EvidenceInvalidationPlan> {
   const writes: Foundation.WriteSet[] = [];
   const recordIds: string[] = [];
@@ -3337,7 +3523,9 @@ async function planLayerEvidenceWrites(input: Pick<Parameters<typeof proposeEvid
     const ledger = await readRecords({ project: input.project, version: input.version, kind });
     if (!ledger.ok) return ledger;
     const active = new Set(ledger.data.activeIds);
-    const selected = kind === "review" ? await selectReview(ledger.data) : lifecycleSuccess(ledger.data.records
+    const selected = kind === "review" ? await selectReview(ledger.data)
+      : kind === "acceptance" && selectAcceptance !== undefined ? await selectAcceptance(ledger.data)
+      : lifecycleSuccess(ledger.data.records
           .filter((record) => (active.has(record.id) || selectRecord !== undefined) && (selectRecord?.(record) ?? recordAffected({
             record,
             ids,
@@ -4086,10 +4274,12 @@ function indexedCycleNodes(edges: readonly Specs.Edge[]): string[] {
   return [...incoming.keys()].sort(compareLifecycleText);
 }
 
-function indexedImpactCycles(graph: IndexedImpactGraph, scope: string, field: string): Protocol.Issue[] {
+function indexedImpactCycles(graph: IndexedImpactGraph, scope: string, field: string,
+  historicalMigration = false): Protocol.Issue[] {
   const issues: Protocol.Issue[] = [];
   const structure = indexedCycleNodes(graph.structure);
-  const dependencies = indexedCycleNodes(graph.dependencies);
+  // Immutable migration dependencies are traced by the finite impact queue.
+  const dependencies = historicalMigration ? [] : indexedCycleNodes(graph.dependencies);
   if (structure.length > 0) issues.push({ code: "SPEC_CYCLE", severity: "block", field,
     message: scope + " structural graph contains a cycle: " + structure.join(", ") + "." });
   if (dependencies.length > 0) issues.push({ code: "DEPENDENCY_CYCLE", severity: "block", field,
@@ -4224,7 +4414,7 @@ function indexedLayerImpact(before: LayerApplyFacts, after: LayerApplyFacts, cha
       testCoverage: original.sourceTestCoverage, interfaceExports: original.sourceInterfaceExports, dependencyUses: original.sourceDependencyUses }, false, tddWrite));
   }
   const issues = [...graphs].flatMap(([scope, graph]) => {
-    if (scope === "migration") return indexedImpactCycles(graph, "before-migration", "before.migration.sourceEdges");
+    if (scope === "migration") return indexedImpactCycles(graph, "before-migration", "before.migration.sourceEdges", true);
     return indexedImpactCycles(graph, scope + "-active", scope + ".edges");
   });
   const archived = new Map(before.retiring.map((slice) => [slice.id, slice] as const));
@@ -7173,9 +7363,9 @@ export async function reopenLayer(input: ReopenLayerInput): Protocol.AsyncResult
     layer: parsed.data.layer, epoch: capture.data.epochs[parsed.data.layer], revision: current.data.revision });
   const preserveMigrationResults = parsed.data.layer === "tdd" && current.data.semantic.migration !== undefined;
   const evidence = preserveMigrationResults ? lifecycleSuccess<EvidenceInvalidationPlan>({ writes: [], recordIds: [], deliveryIds: [] })
-    : await proposeEvidenceInvalidations({ project: parsed.data.project, version, mutationId: changeId,
-    ids: invalidated, snapshots: [current.data.semantic], graphChanged: false,
-    forceReviewIds: invalidated, reason: "Layer " + parsed.data.layer + " was reopened." });
+    : await planEvidenceInvalidations({ project: parsed.data.project, version, mutationId: changeId,
+        ids: invalidated, snapshots: [current.data.semantic], graphChanged: false,
+        forceReviewIds: invalidated, reason: "Layer " + parsed.data.layer + " was reopened." }, undefined, current.data);
   if (!evidence.ok) return evidence;
   const reset = preserveMigrationResults ? lifecycleSuccess<ReuseConfirmationPlan>({ after: current.data,
     writes: { scope: { root: parsed.data.project.cwd }, changes: [] } })

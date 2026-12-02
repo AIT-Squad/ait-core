@@ -3,13 +3,20 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   bindSources,
+  compareSources,
+  listRecordPaths,
+  proposeAcceptanceRound,
   proposeInvalidation,
   proposeRecord,
+  proposeTransition,
+  readAcceptanceRound,
   readRecords,
+  type AcceptanceRoundPurpose,
+  type Invalidation,
   type LedgerSnapshot,
   type Manifest,
   type Record as EvidenceRecord,
@@ -223,7 +230,80 @@ function snapshotFiles(root: string): Array<{
   return files;
 }
 
+interface AcceptanceRound {
+  id: string;
+  purpose: AcceptanceRoundPurpose;
+  recordedAt: Protocol.Timestamp;
+}
+
+function makeRoundRecord(
+  fixture: Fixture,
+  id: string,
+  round: AcceptanceRound,
+  prerequisite?: EvidenceRecord,
+): EvidenceRecord {
+  const codeFingerprint = sha256(round.id);
+  const payload = Buffer.from(JSON.stringify({
+    schema: "ait-acceptance-result/1",
+    evidence: { id, runId: id, status: "passed" },
+    prerequisites: prerequisite === undefined ? [] : [{
+      runId: prerequisite.id,
+      recordId: prerequisite.id,
+      payloadHash: prerequisite.payloadHash,
+    }],
+  }));
+  const record = makeRecord(fixture, "acceptance", id, { payload, recordedAt: round.recordedAt });
+  const manifest = unwrap(bindSources({
+    policyVersion: record.manifest.policyVersion,
+    sources: [...record.manifest.sources, {
+      kind: "command",
+      id: `acceptance-round:${round.purpose}:${round.id}`,
+      view: "current",
+      projection: "record",
+      version: { kind: "version", id: VERSION },
+      state: "loaded",
+      sha256: codeFingerprint,
+    }],
+  }));
+  return { ...record, manifest };
+}
+
+function acceptanceInvalidation(id: string, recordId: string): Invalidation {
+  return { id, version: VERSION, kind: "acceptance", recordIds: [recordId], reason: "superseded" };
+}
+
+function invalidationRelative(event: Invalidation): string {
+  return `${ledgerBaseRelative(event.kind)}/invalidations/${sha256(event.id)}.json`;
+}
+
 describe("unit_evidence_registry", () => {
+  it("keeps source kinds and identities distinct and detects existence and policy changes", () => {
+    const fixture = makeFixture();
+    const artifact = makeManifest(fixture).sources[0]!;
+    const command = { ...artifact, kind: "command", projection: "record" } as const;
+    const peerPath = "inputs/peer.bin";
+    const absent = { ...artifact, id: peerPath, state: "absent", sha256: null } as const;
+    const stored = unwrap(bindSources({ policyVersion: POLICY_VERSION, sources: [command, absent, artifact] }));
+
+    const peerAbsolutePath = absoluteFromRelative(fixture, peerPath);
+    fs.copyFileSync(fixture.sourcePath, peerAbsolutePath);
+    const peer = { ...artifact, id: peerPath, sha256: sha256(fs.readFileSync(peerAbsolutePath)) };
+    const loaded = unwrap(bindSources({ policyVersion: POLICY_VERSION, sources: [command, peer, artifact] }));
+    expect(loaded.sources).toEqual([artifact, peer, command]);
+    expect(unwrap(compareSources({ stored, current: loaded }))).toEqual({
+      status: "stale",
+      changed: [JSON.stringify(["artifact", peerPath, "current", "raw", { id: VERSION, kind: "version" }])],
+      policyChanged: false,
+    });
+
+    const newPolicy = unwrap(bindSources({ policyVersion: "spec-evolution/2", sources: loaded.sources }));
+    expect(unwrap(compareSources({ stored: loaded, current: newPolicy }))).toEqual({
+      status: "stale",
+      changed: [],
+      policyChanged: true,
+    });
+  });
+
   it.each([
     ["review", "review/1"],
     ["generation", "generation/1"],
@@ -539,4 +619,153 @@ describe("unit_evidence_registry", () => {
       "USAGE_ERROR",
     );
   });
+
+  it("reads only the selected acceptance round and appends without rewriting shared or historical evidence", async () => {
+    const fixture = makeFixture();
+    const { project } = fixture;
+    const kind = "acceptance";
+    const scope = { project, version: VERSION };
+    const run: AcceptanceRound = {
+      id: "run-round-current",
+      purpose: "acceptance.run",
+      recordedAt: "2026-11-06T00:00:02.000Z",
+    };
+    const oldRun = makeRoundRecord(fixture, "run-old-result", {
+      ...run, id: "run-round-old", recordedAt: "2026-11-06T00:00:00.000Z",
+    });
+    const confirm: AcceptanceRound = {
+      id: "confirm-round-current",
+      purpose: "version.confirm",
+      recordedAt: "2026-11-06T00:00:03.000Z",
+    };
+    const oldConfirm = makeRoundRecord(fixture, "confirm-old-result", {
+      ...confirm, id: "confirm-round-old", recordedAt: "2026-11-06T00:00:01.000Z",
+    });
+    const currentConfirm = makeRoundRecord(fixture, "confirm-current-result", confirm);
+    const prerequisite = makeRoundRecord(fixture, "run-current-prerequisite", run);
+    const left = makeRoundRecord(fixture, "run-current-left", run, prerequisite);
+    const right = makeRoundRecord(fixture, "run-current-right", run, prerequisite);
+    const retired = makeRoundRecord(fixture, "run-current-retired", run);
+    const records = [currentConfirm, oldConfirm, left, prerequisite, retired, oldRun];
+    const currentEvent = acceptanceInvalidation("event-current-retired", retired.id);
+    const historicalEvent = acceptanceInvalidation("event-old-retired", oldRun.id);
+    const invalidations = [currentEvent, historicalEvent];
+    const initial = await readLedger(fixture, kind);
+    await executeLedgerWrite(unwrap(proposeTransition({ project, existing: initial, append: records, invalidations })));
+
+    const readFile = vi.spyOn(fs.promises, "readFile");
+    const opened = () => readFile.mock.calls.map(([file]) =>
+      path.relative(project.cwd, String(file)).split(path.sep).join("/")
+    ).sort();
+    const recordPath = (record: EvidenceRecord) => recordRelative(kind, record.id);
+    const indexPath = initial.index.path;
+    try {
+      expect(unwrap(await listRecordPaths({ ...scope, kind }))).toEqual([
+        indexPath,
+        ...records.map(recordPath),
+        ...invalidations.map(invalidationRelative),
+      ]);
+      expect(opened()).toEqual([indexPath]);
+      readFile.mockClear();
+
+      const confirmWindow = unwrap(await readAcceptanceRound({ ...scope, purpose: "version.confirm" }));
+      expect(confirmWindow.records).toEqual([currentConfirm]);
+      expect(confirmWindow.activeIds).toEqual([currentConfirm.id]);
+      expect(opened()).toEqual([indexPath, recordPath(currentConfirm)].sort());
+      readFile.mockClear();
+
+      const window = unwrap(await readAcceptanceRound({ ...scope, purpose: "acceptance.run" }));
+      expect(window.records).toEqual([left, prerequisite, retired]);
+      expect(window.activeIds).toEqual([left.id, prerequisite.id]);
+      expect(window.invalidations).toEqual([currentEvent]);
+      expect(opened()).toEqual([
+        indexPath, recordPath(left), recordPath(prerequisite), recordPath(retired), invalidationRelative(currentEvent),
+      ].sort());
+      readFile.mockClear();
+
+      const append = [copyRecord(prerequisite), right, copyRecord(oldRun)];
+      const writes = unwrap(proposeAcceptanceRound({ project, existing: window, append }));
+      expect(writes.changes.map((change) => change.path).sort()).toEqual([indexPath, recordPath(right)].sort());
+      const differentPayload = Buffer.from("different immutable payload");
+      expectFailure(proposeAcceptanceRound({
+        project,
+        existing: window,
+        append: [copyRecord(oldRun, { payload: differentPayload, payloadHash: sha256(differentPayload) })],
+      }), "MUTATION_CONFLICT");
+      await executeLedgerWrite(writes);
+      const bodies = new Set([...records.map(recordPath), ...invalidations.map(invalidationRelative)]);
+      expect(opened().filter((file) => bodies.has(file))).toEqual([]);
+
+      const after = unwrap(await readAcceptanceRound({ ...scope, purpose: "acceptance.run" }));
+      expect(after.records).toEqual([left, prerequisite, retired, right]);
+      expect(after.activeIds).toEqual([left.id, prerequisite.id, right.id]);
+      expect(after.invalidations).toEqual([currentEvent]);
+      expect(unwrap(proposeAcceptanceRound({ project, existing: after, append })).changes).toEqual([]);
+    } finally {
+      readFile.mockRestore();
+    }
+
+    const history = await readLedger(fixture, kind);
+    expect(history.records).toEqual([currentConfirm, oldConfirm, left, prerequisite, retired, right, oldRun]);
+    expect(history.invalidations).toEqual(invalidations);
+    expect(history.activeIds).toEqual([currentConfirm.id, oldConfirm.id, left.id, prerequisite.id, right.id]);
+  });
+
+  it("reports a corrupt selected record at its ledger path", async () => {
+    const fixture = makeFixture();
+    const record = makeRoundRecord(fixture, "run-current-result", {
+      id: "run-round-current", purpose: "acceptance.run", recordedAt: "2026-11-06T00:00:00.000Z",
+    });
+    await appendRecord(fixture, record);
+    const relative = recordRelative("acceptance", record.id);
+    fs.writeFileSync(absoluteFromRelative(fixture, relative), "corrupt record body");
+    const result = await readAcceptanceRound({ project: fixture.project, version: VERSION, purpose: "acceptance.run" });
+    expectFailure(result, "SOURCE_INVALID");
+    expect(result).toMatchObject({ details: { issues: [{ code: "SOURCE_INVALID", file: relative }] } });
+  });
+
+  it("reads a legacy acceptance index without migration and preserves its records on the first round append", async () => {
+    const fixture = makeFixture();
+    const { project } = fixture;
+    const scope = { project, version: VERSION, purpose: "acceptance.run" } as const;
+    const kind = "acceptance";
+    const legacy = makeRecord(fixture, kind, "legacy-result");
+    const event = acceptanceInvalidation("legacy-invalidation", legacy.id);
+    const empty = await readLedger(fixture, kind);
+    await executeLedgerWrite(unwrap(proposeTransition({
+      project, existing: empty, append: [legacy], invalidations: [event],
+    })));
+    const root = absoluteFromRelative(fixture, ledgerBaseRelative(kind));
+    const before = snapshotFiles(root);
+    expect(JSON.parse(fs.readFileSync(absoluteFromRelative(fixture, empty.index.path), "utf8"))).toHaveProperty(
+      "schema", "ait-evidence-index/1",
+    );
+
+    const existing = unwrap(await readAcceptanceRound(scope));
+    expect(existing).toEqual(await readLedger(fixture, kind));
+    expect(existing.records).toEqual([legacy]);
+    expect(existing.invalidations).toEqual([event]);
+    expect(existing.activeIds).toEqual([]);
+    expect(snapshotFiles(root)).toEqual(before);
+
+    const current = makeRoundRecord(fixture, "run-current-result", {
+      id: "run-round-current", purpose: "acceptance.run", recordedAt: "2026-11-06T00:00:01.000Z",
+    });
+    const writes = unwrap(proposeAcceptanceRound({ project, existing, append: [current] }));
+    expect(writes.changes.map((change) => change.path).sort()).toEqual([
+      existing.index.path, recordRelative(kind, current.id),
+    ].sort());
+    await executeLedgerWrite(writes);
+    const previousBodies = before.filter((file) => file.path !== "index.json");
+    expect(snapshotFiles(root)).toEqual(expect.arrayContaining(previousBodies));
+    const window = unwrap(await readAcceptanceRound(scope));
+    expect(window.records).toEqual([current]);
+    expect(window.activeIds).toEqual([current.id]);
+    expect(window.invalidations).toEqual([]);
+    const history = await readLedger(fixture, kind);
+    expect(history.records).toEqual([legacy, current]);
+    expect(history.invalidations).toEqual([event]);
+    expect(history.activeIds).toEqual([current.id]);
+  });
+
 });

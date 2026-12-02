@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import { serialize, deserialize } from "node:v8";
 import { parse as parseYaml } from "yaml";
 import { commitWriteSet, toPosixRel } from "../src/foundation/io.js";
+import * as fileIo from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
 import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
@@ -35,6 +36,7 @@ import {
 import type * as Protocol from "../src/protocol/types.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
 import {
+  openIndexedMutationSnapshot,
   querySpecRelations,
   readMutationSnapshot,
   readSpecSnapshot,
@@ -1217,6 +1219,9 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
         expectedMutationRevision, selection: { files: [], chunks: [chunk, chunk] } }));
       expect(partial.markdown).toEqual([]);
       expect(partial.rangeMarkdown).toEqual([originPath]);
+      expect(partial.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([
+        { path: originPath, range: { startByte, endByte } },
+      ]);
       const selected = e1Data(partial.value, "read just the requested FSD responsibility");
       expect(selected.view).toMatchObject({ version, documents: [], origins: [], index: graph.index, graph: graph.graph,
         revision: graph.revision, mutationRevision: expectedMutationRevision });
@@ -1229,6 +1234,9 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
         expectedMutationRevision, selection: { files: [file, file], chunks: [chunk, root] } }));
       expect(full.markdown).toEqual([originPath]);
       expect(full.rangeMarkdown).toEqual([]);
+      expect(full.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([
+        { path: originPath, range: undefined },
+      ]);
       const selectedFile = e1Data(full.value, "read the exact whole FSD once for overlapping selections");
       expect(selectedFile.sections).toEqual([]);
       expect(selectedFile.view.origins).toEqual([{ file, path: originPath }]);
@@ -1272,9 +1280,14 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
       const { startByte: workingStart, endByte: workingEnd } = working.sections[0]!.range;
       const corrupt = Buffer.from(workingBytes);
       corrupt[workingStart] = 0xff;
+      const changedByte = workingBytes.indexOf("Widget product 原件", workingStart);
+      expect(changedByte).toBeGreaterThanOrEqual(workingStart);
+      expect(changedByte).toBeLessThan(workingEnd);
+      const digestMismatch = Buffer.from(workingBytes);
+      digestMismatch[changedByte] = "w".charCodeAt(0);
       const boundSelection = { ...workingSelection, expectedMutationRevision: working.view.mutationRevision };
       const location = { details: { issues: [expect.objectContaining({ file: prdFile, chunk: prdId })] } };
-      for (const damaged of [corrupt, workingBytes.subarray(0, workingEnd - 1)]) {
+      for (const damaged of [digestMismatch, corrupt, workingBytes.subarray(0, workingEnd - 1)]) {
         fs.writeFileSync(diskPath, damaged);
         const invalid = await e1ObserveIndexedRead(project, () => readMutationSnapshot(boundSelection));
         expect(invalid.value).toMatchObject({ ok: false, code: "SOURCE_INVALID", ...location });
@@ -1755,6 +1768,7 @@ async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
 }
 
 async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: () => Promise<T>) {
+  const readBytes = vi.spyOn(fileIo, "readBytes");
   const asyncRead = vi.spyOn(e1MutableFs.promises, "readFile");
   const syncRead = vi.spyOn(e1MutableFs, "readFileSync");
   const open = vi.spyOn(e1MutableFs.promises, "open");
@@ -1768,8 +1782,10 @@ async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: ()
     const rangeMarkdown = open.mock.calls.flatMap(markdownPaths);
     expect(write).not.toHaveBeenCalled();
     expect(rename).not.toHaveBeenCalled();
-    return { value, markdown: markdown.sort(), rangeMarkdown };
+    const requests = readBytes.mock.calls.map(([{ path, range }]) => ({ path, range }));
+    return { value, markdown: markdown.sort(), rangeMarkdown, requests };
   } finally {
+    readBytes.mockRestore();
     asyncRead.mockRestore();
     syncRead.mockRestore();
     open.mockRestore();
@@ -1788,14 +1804,29 @@ describe("indexed snapshot source and logical version identity", () => {
       const childPath = `${layout.documentsRoot}/${file}`;
       const workspace = path.dirname(project.docsRoot);
       const before = e1TreeDigests(workspace);
-      const graphOnly = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
-        scope: { ids: [], files: [] } }));
+      const graphOnly = await e1ObserveIndexedRead(project, () => openIndexedMutationSnapshot({ project, version }));
+      const opened = e1Data(graphOnly.value, "open the effective graph and index without Markdown");
+      const graph = opened.view;
+      expect(graph).toMatchObject({ version, documents: [], origins: [], scope: { ids: [], files: [] } });
       expect(graphOnly.markdown).toEqual([]);
-      const graph = e1Data(graphOnly.value, "read effective graph and index without Markdown");
-      const observed = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
-        scope: { ids: [id], files: [file] } }));
+      expect(graphOnly.rangeMarkdown).toEqual([]);
+      expect(graphOnly.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([]);
+      expect(graphOnly.requests.filter(({ path }) => path === E1_PROFILE_PATH)).toHaveLength(1);
+
+      const selectedScope = { ids: [id], files: [file] };
+      const observed = await e1ObserveIndexedRead(project, async () => {
+        const selected = e1Data(await opened.readScope({ ids: [id, id], files: [file, file] }), "select the inherited file");
+        const repeated = e1Data(await opened.readScope(selectedScope), "select the same source in the same view");
+        expect(repeated).toEqual(selected);
+        return selected;
+      });
       expect(observed.markdown).toEqual([sourcePath]);
-      const partial = e1Data(observed.value, "read the inherited file");
+      expect(observed.rangeMarkdown).toEqual([]);
+      expect(observed.requests.filter(({ path }) => path.startsWith("project-docs/.meta/"))).toEqual([]);
+      const partial = observed.value;
+      expect(partial).toMatchObject({ version, scope: selectedScope, index: graph.index, graph: graph.graph,
+        history: graph.history, mutationRevision: graph.mutationRevision, storageFingerprint: graph.storageFingerprint });
+      expect(opened.view.documents).toEqual([]);
       const whole = e1Data(await readMutationSnapshot({ project, version }), "verify the full effective capture");
       expect(partial.documents.map(({ file }) => file)).toEqual([file]);
       expect(partial.documents[0]?.content).toBe(fs.readFileSync(e1ProjectFile(project, sourcePath), "utf8"));
@@ -1815,7 +1846,10 @@ describe("indexed snapshot source and logical version identity", () => {
       e1Data(await applyLayerDecision({ project, layer: "prd", request, contextToken: discussion.contextToken,
         changes: { decisions: [{ id, action: "modify", reason: request, before: { file, documentSha256: old.sha256, range: row.range },
           content: raw.replace("Widget product", "Widget product 中文") }], graph: e1EmptyGraphDelta() } }), "accept the new physical file");
-      const changed = e1Data(await readMutationSnapshot({ project, version, scope: { ids: [id], files: [] } }), "read the same target in the child");
+      const reopened = e1Data(await openIndexedMutationSnapshot({ project, version }), "open the independently changed version");
+      expect(reopened.view.mutationRevision).not.toBe(graph.mutationRevision);
+      const changed = e1Data(await reopened.readScope({ ids: [id], files: [] }), "read the same target in the child");
+      expect(changed.mutationRevision).toBe(reopened.view.mutationRevision);
       expect(changed.origins).toContainEqual({ file, path: childPath });
       expect(changed.physical).toContainEqual({ path: childPath,
         before: { state: "loaded", sha256: e1FileDigest(e1ProjectFile(project, childPath)) } });
@@ -1823,6 +1857,28 @@ describe("indexed snapshot source and logical version identity", () => {
       expect(partial.documents[0]?.content).toBe(old.content);
       expect(await readMutationSnapshot({ project, version, scope: { ids: [id], files: [] },
         expectedMutationRevision: partial.mutationRevision })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      const stale = await e1ObserveIndexedRead(project, () => openIndexedMutationSnapshot({ project, version,
+        expectedMutationRevision: graph.mutationRevision }));
+      expect(stale.value).toMatchObject({ ok: false, code: "STALE_INPUT",
+        details: { issues: [expect.objectContaining({ field: "expectedMutationRevision" })] } });
+      expect(stale.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([]);
+
+      const childDiskPath = e1ProjectFile(project, childPath);
+      const childBytes = fs.readFileSync(childDiskPath);
+      fs.unlinkSync(childDiskPath);
+      try {
+        const missingScope = await e1ObserveIndexedRead(project, async () => {
+          const captured = e1Data(await openIndexedMutationSnapshot({ project, version }), "open metadata with a missing source");
+          return captured.readScope({ ids: [id], files: [] });
+        });
+        expect(missingScope.value).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+          details: { issues: [expect.objectContaining({ file, chunk: id })] } });
+        expect(missingScope.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([
+          { path: childPath, range: undefined },
+        ]);
+      } finally {
+        fs.writeFileSync(childDiskPath, childBytes);
+      }
       fs.unlinkSync(e1ProjectFile(project, layout.indexPath));
       const missing = await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } });
       expect(missing).toMatchObject({ ok: false, code: "SOURCE_MISSING",

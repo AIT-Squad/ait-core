@@ -27,7 +27,7 @@ import {
   type VersionMeta,
   type Specs,
 } from "../doc-model/schemas.js";
-import { ChunkParseError, createChunkReader, parseText, type ChunkReader } from "../doc-model/chunk-parser.js";
+import { ChunkParseError, createChunkReader, parseSpecDocument, parseText, type ChunkReader } from "../doc-model/chunk-parser.js";
 import {
   createSourceResolver,
   historicalModuleEvidenceResolver,
@@ -2942,6 +2942,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   if (!historical.ok) return historical;
   const source = historical.data.snapshot.semantic, base = lifecycle.data.state.base.semantic;
   const historicalAnalysis: GenerationAnalysisReads = { current: historical.data.snapshot };
+  const inheritedAnalysis = openingGenerationReads(source);
   const baseAnalysis = ordinary.openingAnalysis ??= openingGenerationReads(base);
   const baseResolver = createSourceResolver({ current: base });
   if (!baseResolver.ok) return baseResolver;
@@ -3021,11 +3022,17 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       if (!recorded.ok) return recorded;
       if (designProjection(recorded.data) !== designProjection(original.record.manifest)) continue;
     }
-    // First authenticate the original receipt as recorded, then compare only the design an external
-    // caller of this module uses. The prior version's PRD delta is delivery context, not module design.
+    // A migration write was authenticated with its actual PRD changes and before graph above.
+    // Resolve the promoted design with the same empty PRD changes as the successor's opening design.
+    const migrationWrite = !directModule && source.migration?.targetGraphSchema === "ait-specgraph/2" &&
+      payload.type === "receipt" && payload.receipt.artifactAction === "write";
+    const inheritedContext = migrationWrite
+      ? await generationSourceContext(source, specFile, binding.target, sourceResolver.data, generationResult(payload).owner, inheritedAnalysis)
+      : historicalContext;
+    if (!inheritedContext.ok) return inheritedContext;
     const moduleDesign = directModule ? { moduleDesignOnly: true as const } : {};
-    const inheritedDesign = !directModule && usesEffectiveGenerationManifest(historicalEvidence.data) ? historicalEvidence
-      : await generationManifest({ snapshot: source, context: historicalContext.data, round,
+    const inheritedDesign = !migrationWrite && !directModule && usesEffectiveGenerationManifest(historicalEvidence.data) ? historicalEvidence
+      : await generationManifest({ snapshot: source, context: inheritedContext.data, round,
         policy: originalPolicy, validatedSnapshot: true, effectiveDesign: true, ...moduleDesign });
     if (!inheritedDesign.ok) return inheritedDesign;
     const baseDesign = await generationManifest({ snapshot: base, context: baseContext.data, round,
@@ -3662,13 +3669,12 @@ function isEarlierGenerationEpoch(source: Evidence.SourceEntry, round: IndexedGe
 }
 
 /** Only a real earlier epoch of this same instance may differ in a completed result. */
-function reopenedMigrationSourcesMatch(input: {
-  snapshot: Pick<Specs.Snapshot, "migration" | "version">; round: { instanceId: string; tddEpoch: number };
+function generationSourcesMatchAfterTddReopen(input: {
+  version: Protocol.VersionRef; round: { instanceId: string; tddEpoch: number };
   stored: Evidence.Manifest; current: Evidence.Manifest;
 }): Protocol.Result<boolean> {
-  if (input.snapshot.migration === undefined || input.snapshot.version.kind !== "version") return resultSuccess(false);
-  const version = input.snapshot.version;
-  const stored = generationInstanceSource(input.stored, version), current = generationInstanceSource(input.current, version);
+  const stored = generationInstanceSource(input.stored, input.version);
+  const current = generationInstanceSource(input.current, input.version);
   if (stored === undefined || current === undefined || current.sha256 !== digest(canonical(input.round)) ||
       !isEarlierGenerationEpoch(stored, input.round)) return resultSuccess(false);
   const rebound = Evidence.bindSources({ policyVersion: input.stored.policyVersion,
@@ -3676,6 +3682,14 @@ function reopenedMigrationSourcesMatch(input: {
   if (!rebound.ok) return rebound;
   const fresh = Evidence.compareSources({ stored: rebound.data, current: input.current });
   return fresh.ok ? resultSuccess(fresh.data.status === "fresh") : fresh;
+}
+
+function reopenedMigrationSourcesMatch(input: {
+  snapshot: Pick<Specs.Snapshot, "migration" | "version">; round: { instanceId: string; tddEpoch: number };
+  stored: Evidence.Manifest; current: Evidence.Manifest;
+}): Protocol.Result<boolean> {
+  if (input.snapshot.migration === undefined || input.snapshot.version.kind !== "version") return resultSuccess(false);
+  return generationSourcesMatchAfterTddReopen({ ...input, version: input.snapshot.version });
 }
 
 function onlyTddReopenInvalidations(decoded: DecodedGenerationLedger, entry: DecodedGenerationLedger["entries"][number]): boolean {
@@ -4807,6 +4821,30 @@ async function readIndexedRetiredSources(input: IndexedGenerationSources,
   return resultSuccess({ chunks, documents: slice.documents, interfaceExports: closure.interfaceExports });
 }
 
+async function readIndexedModulePublicInterface(view: IndexedView, node: IndexedGenerationChunk): Protocol.AsyncResult<Specs.InterfaceText> {
+  const { project, version, mutationRevision, revision } = view;
+  const selected = await readMutationSnapshot({ project, version, expectedMutationRevision: mutationRevision,
+    selection: { files: [], chunks: [node.id] } });
+  if (!selected.ok) return selected;
+  const [section] = selected.data.sections;
+  const location = { file: node.file, chunk: node.id };
+  if (section === undefined || selected.data.sections.length !== 1 ||
+      !sameConsumedTestSource(section.source, node.source) || !sameProtocolVersion(section.source.version, node.source.version)) {
+    return resultFailure("SOURCE_INVALID", "Selected public interface does not match its indexed chunk", location);
+  }
+  const parsed = parseSpecDocument({ file: node.file, version, content: section.content });
+  if (!parsed.ok) return parsed;
+  const [chunk] = parsed.data.chunks;
+  if (chunk === undefined || parsed.data.chunks.length !== 1 || !sameConsumedTestSource(chunk.source, node.source)) {
+    return resultFailure("SOURCE_INVALID", "Parsed public interface does not match its indexed chunk", location);
+  }
+  const reader = createChunkReader({ snapshot: {
+    project, version, profile: view.profileState.view, revision, chunks: [{ ...node, ...chunk }],
+    documents: [parsed.data.document], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [], retiring: [],
+  } });
+  return reader.ok ? reader.data.read(node.id, "public-interface") : reader;
+}
+
 async function checkIndexedChunkSource(input: IndexedGenerationSources, source: Evidence.SourceEntry, module: boolean,
   retired: IndexedRetiredSources | undefined,
   moduleInterfaceGraph: (file: Protocol.SpecFile, source: Evidence.SourceEntry) => Protocol.AsyncResult<{
@@ -4836,13 +4874,18 @@ async function checkIndexedChunkSource(input: IndexedGenerationSources, source: 
     .filter(item => item.boundary === source.id);
   if (exports.length > 0) return resultSuccess(exports.every(item => item.contractSha256 === source.sha256));
   if (source.view !== "current") return resultSuccess(false);
-  // Without export hashes, only the unchanged raw chunk can authenticate a prior projection.
+  // Preserve the existing proof for evidence bound to an unchanged raw chunk.
   const original = await moduleInterfaceGraph(usable.file, source);
   if (!original.ok) return original;
   const prior = original.data?.chunks.find(chunk => chunk.id === usable.id && chunk.file === usable.file);
-  return resultSuccess(prior !== undefined && prior.layer === usable.layer && prior.role === usable.role &&
-    prior.containingChunk === usable.containingChunk && prior.source.chunk === usable.id && prior.source.file === usable.file &&
-    prior.source.sha256 === usable.source.sha256);
+  if (prior !== undefined && prior.layer === usable.layer && prior.role === usable.role &&
+      prior.containingChunk === usable.containingChunk && prior.source.chunk === usable.id && prior.source.file === usable.file &&
+      prior.source.sha256 === usable.source.sha256) return resultSuccess(true);
+  if (retired !== undefined || input.snapshot.migration !== undefined) return resultSuccess(false);
+  // Ordinary module evidence records the interface body, even when the graph has no exports for it.
+  const projected = await readIndexedModulePublicInterface(input.view, usable);
+  if (!projected.ok) return projected;
+  return resultSuccess(projected.data.state !== "missing" && digest(projected.data.content) === source.sha256);
 }
 
 function indexedGenerationClosureIds(input: IndexedGenerationSources, record: GenerationOwnerFields & { target: string },
@@ -6307,7 +6350,22 @@ export async function planArtifactReuses(input: {
         selections.push({ candidate, record, evidenceRecord: existing.record as Evidence.Record<Protocol.VersionId> });
         continue;
       }
-      if (kind === "migration" && round?.ok) {
+      if (kind === "normal-baseline" && existing.active && ordinary.opening?.ok &&
+          isModuleAcceptance(snapshot, recordSpecFile(record)) && record.owner === candidate.tddRoot &&
+          snapshot.chunks.some(chunk => chunk.id === record.owner && chunk.file === record.ownerFile &&
+            chunk.layer === "fsd" && chunk.role === "test") &&
+          record.source !== undefined && record.source.version !== version &&
+          record.designFingerprint === existing.record.manifest.fingerprint &&
+          hasArtifactMode(existing.record.manifest) &&
+          reuseMatchesCandidate({ ...record, designFingerprint: candidate.manifest.fingerprint }, candidate) &&
+          onlyTddReopenInvalidations(decoded.data, existing)) {
+        // The ordinary candidate already verifies the predecessor, current bytes and mode.
+        const { instanceId, epochs } = ordinary.opening.data.state;
+        const sources = generationSourcesMatchAfterTddReopen({ version: snapshot.version,
+          round: { instanceId, tddEpoch: epochs.tdd }, stored: existing.record.manifest, current: candidate.manifest });
+        if (!sources.ok) return sources;
+        renew = sources.data;
+      } else if (kind === "migration" && round?.ok) {
         if (originals === undefined) {
           const read = await readOriginals(snapshot.project, version, round.data.instanceId);
           if (!read.ok) return read;

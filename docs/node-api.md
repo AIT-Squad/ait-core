@@ -887,14 +887,14 @@ export async function applyPrdRevision(
 本例复用 `core.prd.create` 示例的 `readResult` 和 `emptyGraphChanges`。宿主据本次完整讨论选择一条合法关系。`ait-specgraph/2` 的 `derives` 只能连接 PRD 根与顶层 FSD 根，已存在时保持原边。若要在该格式演示纯图增量，可选择同一父 FSD 的两个普通职责之间缺少的合法 `depends_on`，并登记所用接口符号。如需引入本次讨论之外的既有依赖，先通过 `graph.query` 或 `search.baselineSummary` 取得真实提供方 ID，再用 `includeChunkIds` 重新 analyze，并在 apply 传入同一集合。
 
 ~~~ts
-import type { CoreApi, EdgeInput, EvolutionContext, GraphChanges } from "ait-core";
+import type { CoreApi, EdgeInput, EvolutionContext, EvolutionWrittenResult, GraphChanges } from "ait-core";
 
 export async function addReviewedFsdEdge(
   core: CoreApi,
   id: string,
   chooseEdge: (context: EvolutionContext) => EdgeInput,
   uses: GraphChanges["uses"]["set"] = [],
-) {
+): Promise<EvolutionWrittenResult> {
   const context = readResult(await core.fsd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze" } }));
   if (context.mode !== "discussion-context" || !context.evolution) throw new Error("缺少完整 FSD 讨论");
   const graph = emptyGraphChanges();

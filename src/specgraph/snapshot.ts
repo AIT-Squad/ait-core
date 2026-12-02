@@ -144,6 +144,7 @@ interface NewViewSource {
   includeMutation: boolean;
   scope?: Scope;
   generation?: GenerationReadRequest;
+  deferScope?: true;
 }
 
 interface ProfileEnvelope {
@@ -173,7 +174,12 @@ interface GenerationReadRequest {
   finalConfirmation?: true;
 }
 
-type SnapshotRead = Specs.Snapshot | Specs.MutationSnapshot | IndexedView | SelectedGenerationView;
+interface IndexedSnapshotRead {
+  view: IndexedView;
+  readScope(scope: Scope): Protocol.AsyncResult<IndexedView>;
+}
+
+type SnapshotRead = Specs.Snapshot | Specs.MutationSnapshot | IndexedView | SelectedGenerationView | IndexedSnapshotRead;
 
 const PROFILE_PATH = "project-docs/.meta/profile.json";
 const DIRECT_GRAPH_SCHEMA = "ait-specgraph/2";
@@ -2557,6 +2563,9 @@ async function readIndexedDocuments(
   documentOwners?: ReadonlyMap<Protocol.SpecFile, Protocol.VersionId>,
   preferBoundOrigin = false,
 ): Protocol.AsyncResult<IndexedSelection> {
+  if (scope.ids.length === 0 && scope.files.length === 0) {
+    return success({ documents: [], origins: new Map(), physical: [] });
+  }
   const indexedDocuments = new Map(index.documents.map((document) => [document.file, document.sha256]));
   const indexedChunks = new Map(index.chunks.map((chunk) => [chunk.id, chunk]));
   const selected = new Map<Protocol.SpecFile, Protocol.ChunkId | undefined>();
@@ -3150,6 +3159,18 @@ async function bindSettledMigrationDecisions(
   return success(bindings);
 }
 
+function selectIndexedViewDocuments(view: IndexedView, scope: Scope, selected: IndexedSelection): IndexedView {
+  const storage = new Map(view.physical.map(({ path, before }) => [path, before]));
+  for (const { path, before } of selected.physical) storage.set(path, before);
+  return {
+    ...view,
+    scope,
+    documents: selected.documents.map(({ parsed }) => parsed.document),
+    origins: selected.documents.map(({ file, projectPath }) => ({ file, path: projectPath })),
+    physical: [...storage].map(([path, before]) => ({ path, before })).sort((a, b) => compareText(a.path, b.path)),
+  };
+}
+
 async function readIndexedView(
   capture: Capture,
   input: NewViewSource,
@@ -3159,7 +3180,7 @@ async function readIndexedView(
   graph: GraphEnvelope,
   core: { graph: StableFileState; index: StableFileState; retiring: StableFileState },
   delta: CapturedDeltaCore | undefined,
-): Protocol.AsyncResult<IndexedView | SelectedGenerationView> {
+): Protocol.AsyncResult<IndexedView | SelectedGenerationView | IndexedSnapshotRead> {
   if (delta === undefined) {
     if (core.graph.state === "absent" && index.chunks.length > 0) {
       return failure("SOURCE_MISSING", "Required specification graph source is missing", { file: layout.graphPath });
@@ -3350,6 +3371,22 @@ async function readIndexedView(
     }
   }
   const view: IndexedView = { ...original, ...revisions.data };
+  if (input.deferScope === true) return success({
+    view,
+    async readScope(requested: Scope) {
+      try {
+        const normalized = readScope(requested, "scope");
+        if (!normalized.ok) return normalized;
+        const selectedScope = normalized.data;
+        if (selectedScope.ids.length === 0 && selectedScope.files.length === 0) return success(view);
+        const selected = await readIndexedDocuments(capture, layout, basedOn, index, selectedScope, false, delta?.documentOwners);
+        // The index binds selected source bytes. The already checked revisions describe the same metadata in either scope.
+        return selected.ok ? success(selectIndexedViewDocuments(view, selectedScope, selected.data)) : selected;
+      } catch (error) {
+        return fromThrown(error, "INTERNAL_ERROR", "Unable to read the selected indexed snapshot scope");
+      }
+    },
+  });
   if (input.generation === undefined) return success(view);
   const { selection: request, expected } = input.generation;
   if (expected !== undefined && expected !== view.mutationRevision) {
@@ -3369,15 +3406,8 @@ async function readIndexedView(
   if (!sections.ok) return sections;
   const migrationPrdSections = await readMigrationPrdSections(capture, input.migrationPrdBindings ?? [], request.migrationPrdChunks ?? []);
   if (!migrationPrdSections.ok) return migrationPrdSections;
-  for (const { path, before } of selected.data.physical) storage.set(path, before);
   return success({
-    view: {
-      ...view,
-      scope: documentScope,
-      documents: selected.data.documents.map(({ parsed }) => parsed.document),
-      origins: selected.data.documents.map(({ file, projectPath }) => ({ file, path: projectPath })),
-      physical: [...storage].map(([path, before]) => ({ path, before })).sort((a, b) => compareText(a.path, b.path)),
-    },
+    view: selectIndexedViewDocuments(view, documentScope, selected.data),
     sections: sections.data,
     ...(migrationPrdSections.data.length === 0 ? {} : { migrationPrdSections: migrationPrdSections.data }),
   });
@@ -4282,6 +4312,7 @@ async function readSnapshot(
   scope?: Scope,
   graphOnly = false,
   generation?: GenerationReadRequest,
+  deferScope?: true,
 ): Protocol.AsyncResult<SnapshotRead> {
   const skeleton = await requireProjectSkeleton(project);
   if (!skeleton.ok) return skeleton;
@@ -4450,6 +4481,7 @@ async function readSnapshot(
       ...(migrationPrdBindings === undefined ? {} : { migrationPrdBindings }),
       ...(scope === undefined ? {} : { scope }),
       ...(generation === undefined ? {} : { generation }),
+      ...(deferScope === undefined ? {} : { deferScope }),
     });
   } else {
     if (scope !== undefined) return failure("MIGRATION_REQUIRED", "Indexed reads require spec-evolution storage", { file: PROFILE_PATH });
@@ -4694,6 +4726,30 @@ interface ReadMutationSnapshotInput {
   expectedMutationRevision?: Specs.MutationRevision;
 }
 
+/** Capture an indexed view once, then select its required documents within the same operation. */
+export async function openIndexedMutationSnapshot(input: ReadMutationSnapshotInput): Protocol.AsyncResult<IndexedSnapshotRead> {
+  try {
+    const parsed = readApiInput(input, "expectedMutationRevision");
+    if (!parsed.ok) return parsed;
+    const { project, version, expected, scope, selection } = parsed.data;
+    if (scope !== undefined || selection !== undefined) {
+      return failure("USAGE_ERROR", "The initial indexed capture takes only project, version and an optional expectedMutationRevision", { field: "input" });
+    }
+    const captured = await readSnapshot(project, version, true, { ids: [], files: [] }, false, undefined, true);
+    if (!captured.ok) return captured;
+    if (!("readScope" in captured.data)) return failure("INTERNAL_ERROR", "Indexed capture returned an incompatible snapshot");
+    if (expected !== undefined && expected !== captured.data.view.mutationRevision) {
+      return failure("STALE_INPUT", "expectedMutationRevision does not match the captured mutation snapshot", {
+        field: "expectedMutationRevision",
+        retryable: true,
+      });
+    }
+    return success(captured.data);
+  } catch (error) {
+    return fromThrown(error, "INTERNAL_ERROR", "openIndexedMutationSnapshot failed");
+  }
+}
+
 export function readMutationSnapshot(input: ReadMutationSnapshotInput & { selection: GenerationReadSelection; finalConfirmation?: true }): Protocol.AsyncResult<SelectedGenerationView>;
 export function readMutationSnapshot(input: ReadMutationSnapshotInput & { scope: Scope }): Protocol.AsyncResult<IndexedView>;
 export function readMutationSnapshot(input: ReadMutationSnapshotInput): Protocol.AsyncResult<Specs.MutationSnapshot>;
@@ -4923,7 +4979,7 @@ export async function querySpecRelations(
       )) : [];
       return success({ found, edges: sortEdges(edges), revision });
     }
-    if ("semantic" in snapshot.data || "sections" in snapshot.data) {
+    if ("semantic" in snapshot.data || "sections" in snapshot.data || "readScope" in snapshot.data) {
       return failure("INTERNAL_ERROR", "Relation query returned a non-semantic snapshot");
     }
     const queried = queryRelations({

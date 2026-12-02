@@ -2033,20 +2033,45 @@ console.log('v034 independent assertions completed run=' + runId);
       expect(firstRun.evidence).toHaveLength(3);
       const firstResults = await acceptance();
       expect(firstResults.check.passed, JSON.stringify(firstResults.check.issues)).toBe(true);
+      expect(firstResults.evidence.map(({ runId }) => runId).sort()).toEqual(runIds);
+      const artifacts = [
+        { path: target, sha256: e3Sha256(fs.readFileSync(absolute)) },
+        { path: e3TEST_ARTIFACT, sha256: e3Sha256(testBytes) },
+      ];
+      const roundIds = new Set<string>();
       for (const result of firstResults.evidence) {
         expect(result).toMatchObject({ status: "passed", exitCode: 0, signal: null, logRef: null });
         expect(result.startedAt).not.toBeNull(); expect(result.finishedAt).not.toBeNull();
         const stored = firstResults.ledger.records.find((entry) => entry.id === result.id);
         if (stored === undefined) throw new Error("v034 actual execution is absent from its ledger");
+        expect(stored.payloadHash).toBe(e3Sha256(stored.payload));
         const payload = JSON.parse(Buffer.from(stored.payload).toString("utf8")) as {
-          evidence: E4Acceptance.Evidence; command: E4Acceptance.Command; logSha256?: string;
+          schema: string; evidence: E4Acceptance.Evidence; command: E4Acceptance.Command; logSha256?: string;
+          materialFingerprint: string; roundBinding: { recordId: string; payloadHash: string };
         };
+        expect(payload.schema).toBe("ait-acceptance-result/1");
         expect(payload.evidence).toEqual(result);
         expect(payload.command).toEqual(firstPlan.runs.find((run) => run.id === result.runId)!.command);
         expect(payload.logSha256).toBeUndefined();
-        const sourcePaths = stored.manifest.sources.filter((source) => source.kind === "artifact").map((source) => source.id).sort();
-        expect(sourcePaths).toEqual(result.runId === "quality_generation_test" ? [e3TEST_ARTIFACT] : [target, e3TEST_ARTIFACT].sort());
+        const fingerprint = firstPlan.runFingerprints.find((run) => run.runId === result.runId)!.fingerprint;
+        expect(result.sourceFingerprint).toBe(fingerprint);
+        expect(stored.manifest.sources).toEqual(expect.arrayContaining([
+          expect.objectContaining({ kind: "command", id: "acceptance-run:" + result.runId, sha256: fingerprint }),
+          expect.objectContaining({ kind: "command", id: "acceptance-material:" + result.runId, sha256: payload.materialFingerprint }),
+        ]));
+        const round = firstResults.ledger.records.find(({ id }) => id === payload.roundBinding.recordId);
+        if (round === undefined) throw new Error("v034 execution has no shared round in its ledger");
+        roundIds.add(round.id);
+        expect(payload.roundBinding.payloadHash).toBe(round.payloadHash);
+        expect(round.payloadHash).toBe(e3Sha256(round.payload));
+        expect(JSON.parse(Buffer.from(round.payload).toString("utf8"))).toEqual({
+          schema: "ait-acceptance-round/1", roundId: round.id, purpose: "acceptance.run",
+          planId: firstPlan.id, planFingerprint: firstPlan.fingerprint, sourceRevision: firstPlan.sourceRevision,
+          configurationFingerprint: firstPlan.sources.configurationFingerprint,
+          codeFingerprint: e3Sha256(JSON.stringify(artifacts)), artifacts,
+        });
       }
+      expect(roundIds.size).toBe(1);
       const firstEvents = events();
       expect(firstEvents.map((entry) => entry.runId).sort()).toEqual(runIds);
       expect(new Set(firstEvents.map((entry) => entry.nonce)).size).toBe(3);

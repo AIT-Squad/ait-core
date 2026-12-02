@@ -161,8 +161,8 @@ function exact(value: unknown, keys: readonly string[]): value is Record<string,
     Object.keys(value).every((key) => keys.includes(key));
 }
 
-function identity(value: string): string {
-  const normalized = path.normalize(path.resolve(value));
+function identity(...segments: string[]): string {
+  const normalized = path.resolve(...segments);
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
@@ -174,10 +174,6 @@ function within(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative !== "" && !path.isAbsolute(relative) && relative !== ".." &&
     !relative.startsWith(`..${path.sep}`);
-}
-
-function overlapping(left: string, right: string): boolean {
-  return samePath(left, right) || within(left, right) || within(right, left);
 }
 
 function canonicalProject(value: unknown): Protocol.ProjectContext {
@@ -343,7 +339,8 @@ async function repository(name: RepositoryName, cwd: string): Promise<Repository
     indexPath, index: await readIndex(indexPath) };
 }
 
-async function fileBefore(cwd: string, relative: string): Promise<FileBefore> {
+async function inspectRepositoryFile(cwd: string, relative: string,
+  options: { checkReadable?: boolean } = {}): Promise<{ absolute: string; mode: number } | null> {
   let absolute: string;
   try { absolute = ensureWithin(cwd, relative); }
   catch (error) { reject("INVALID_PATH", messageOf(error), { file: relative }); }
@@ -352,11 +349,25 @@ async function fileBefore(cwd: string, relative: string): Promise<FileBefore> {
     if (!stat.isFile() || stat.isSymbolicLink()) {
       reject("REVERT_PRECHECK_FAILED", `Repository path is not a regular file: ${relative}`, { file: relative });
     }
-    return { state: "loaded", bytes: new Uint8Array(await fs.promises.readFile(absolute)), mode: stat.mode & 0o777 };
+    if (options.checkReadable) {
+      // Check read permission without opening the file before Git stages the batch.
+      await fs.promises.access(absolute, fs.constants.R_OK);
+    }
+    return { absolute, mode: stat.mode & 0o777 };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return { state: "absent" };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     if (error instanceof RepositoryError) throw error;
+    reject("READ_FAILED", `Unable to read repository file: ${messageOf(error)}`, { file: relative });
+  }
+}
+
+async function fileBefore(cwd: string, relative: string): Promise<FileBefore> {
+  const file = await inspectRepositoryFile(cwd, relative);
+  if (file === null) return { state: "absent" };
+  try {
+    return { state: "loaded", bytes: new Uint8Array(await fs.promises.readFile(file.absolute)), mode: file.mode };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
     reject("READ_FAILED", `Unable to read repository file: ${messageOf(error)}`, { file: relative });
   }
 }
@@ -434,12 +445,40 @@ function writeTree(cwd: string, leaves: TreeLeaf[]): string {
   return writeNode(root);
 }
 
+function* pathAncestors(value: string): Iterable<string> {
+  for (let parent = path.dirname(value); parent !== value; parent = path.dirname(value)) {
+    yield parent;
+    value = parent;
+  }
+}
+
 function checkOutsidePaths(repository: Repository, paths: string[]): void {
-  const selected = new Set(paths.map((relative) => identity(path.resolve(repository.cwd, relative))));
-  const outside = [...repository.state.staged, ...repository.state.modified, ...repository.state.untracked]
-    .filter((relative) => !selected.has(identity(path.resolve(repository.cwd, relative))));
-  for (const relative of paths) {
-    if (outside.some((other) => overlapping(path.resolve(repository.cwd, relative), path.resolve(repository.cwd, other)))) {
+  if (paths.length === 0) return;
+  const selected = new Map(paths.map((relative) => [identity(repository.cwd, relative), relative]));
+  const { staged, modified, untracked } = repository.state;
+  const outside = new Set<string>();
+  const outsideAncestors = new Set<string>();
+  for (const relative of new Set([...staged, ...modified, ...untracked])) {
+    const normalized = identity(repository.cwd, relative);
+    if (selected.has(normalized) || outside.has(normalized)) continue;
+    outside.add(normalized);
+    for (const parent of pathAncestors(normalized)) {
+      if (outsideAncestors.has(parent)) break;
+      outsideAncestors.add(parent);
+    }
+  }
+
+  if (outside.size === 0) return;
+  for (const [normalized, relative] of selected) {
+    let conflict = outsideAncestors.has(normalized);
+    if (!conflict) {
+      for (const parent of pathAncestors(normalized)) {
+        if (!outside.has(parent)) continue;
+        conflict = true;
+        break;
+      }
+    }
+    if (conflict) {
       reject("REVERT_PRECHECK_FAILED", `Selected path conflicts with an unselected user path: ${relative}`, { file: relative });
     }
   }
@@ -545,8 +584,8 @@ async function prepareDocumentCommit(repository: Repository, paths: string[], me
     if (previous !== undefined && previous.mode !== "100644" && previous.mode !== "100755") {
       reject("REVERT_PRECHECK_FAILED", `Selected document is not a regular tracked file: ${relative}`, { file: relative });
     }
-    const file = await fileBefore(repository.cwd, relative);
-    if (file.state === "loaded" || previous !== undefined) batch.push(relative);
+    const file = await inspectRepositoryFile(repository.cwd, relative, { checkReadable: true });
+    if (file !== null || previous !== undefined) batch.push(relative);
   }
   if (batch.length === 0) return { commit: head, paths, files: [], created: false, entries: [] };
 
@@ -849,8 +888,8 @@ async function prepareRestore(repository: Repository, commit: string, paths: str
   const changed = repository.state.head === null
     ? nulPaths(git(repository.cwd, ["ls-tree", "-r", "--name-only", "-z", commit]).stdout)
     : nulPaths(git(repository.cwd, ["diff", "--name-only", "--no-renames", "-z", repository.state.head, commit]).stdout);
-  const selected = new Set(paths.map((relative) => identity(path.resolve(repository.cwd, relative))));
-  if (changed.some((relative) => !selected.has(identity(path.resolve(repository.cwd, relative))))) {
+  const selected = new Set(paths.map((relative) => identity(repository.cwd, relative)));
+  if (changed.some((relative) => !selected.has(identity(repository.cwd, relative)))) {
     reject("REVERT_PRECHECK_FAILED", "Restore paths do not cover the tracked changes to the selected commit", { file: repository.cwd });
   }
   checkOutsidePaths(repository, paths);

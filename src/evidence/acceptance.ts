@@ -14,11 +14,11 @@ import { readVersionHeader } from "../versioning/version-manager.js";
 import {
   DEFAULT_TIMEOUT, buildRunManifests, bytes, fail, inputObject, issue, materialFingerprints,
   parsedPlan, projectCheck, readAcceptanceMetadata, safeData, same, sha, strictJson, success,
-  type Evidence, type Plan, type TestRun,
+  type Evidence, type ExecutionSources, type Plan, type TestRun,
 } from "./acceptance-planning.js";
 import {
   manifestWithRound, readCurrentAcceptanceFacts, readIndexedAcceptanceFacts, selectRound, verifyAcceptance,
-  type AcceptancePurpose, type CurrentAcceptanceFacts, type LedgerPayload,
+  type AcceptancePurpose, type CurrentAcceptanceFacts, type LedgerPayload, type RoundIdentity,
 } from "./acceptance-results.js";
 import * as Registry from "./registry.js";
 
@@ -334,7 +334,63 @@ type IndexedExecutionFacts = Omit<CurrentAcceptanceFacts, "snapshot"> & {
 
 type AcceptanceExecutionFacts = CurrentAcceptanceFacts | IndexedExecutionFacts;
 
-async function readExecutionFacts(project: Protocol.ProjectContext, version: Protocol.VersionId):
+export interface AcceptanceRecordReference {
+  recordId: string;
+  payloadHash: Protocol.Sha256;
+}
+
+export interface AcceptancePrerequisiteReference extends AcceptanceRecordReference {
+  runId: string;
+}
+
+export interface AcceptanceRoundBinding extends RoundIdentity {
+  schema: "ait-acceptance-round/1";
+  planId: string;
+  planFingerprint: Protocol.Sha256;
+  sourceRevision: Protocol.Sha256;
+  configurationFingerprint: Protocol.Sha256;
+  artifacts: ExecutionSources["artifacts"];
+}
+
+function prepareRoundBinding(plan: Plan, identity: RoundIdentity, existing: Registry.Record[]):
+  Protocol.Result<{ reference: AcceptanceRecordReference; append: Registry.Record | null }> {
+  const prior = existing.find(record => record.id === identity.roundId);
+  if (prior !== undefined) {
+    let saved: Partial<AcceptanceRoundBinding> | null;
+    try { saved = strictJson(prior.payload) as Partial<AcceptanceRoundBinding> | null; }
+    catch { return fail("SOURCE_INVALID", "Acceptance round has an unreadable shared binding"); }
+    if (saved?.schema !== "ait-acceptance-round/1" || saved.roundId !== identity.roundId ||
+        saved.purpose !== identity.purpose || saved.codeFingerprint !== identity.codeFingerprint)
+      return fail("SOURCE_INVALID", "Acceptance round has an inconsistent shared binding");
+    return success({ reference: { recordId: prior.id, payloadHash: prior.payloadHash }, append: null });
+  }
+  // A retry keeps this original observation even when an individual command's timeout is changed.
+  const binding: AcceptanceRoundBinding = { schema: "ait-acceptance-round/1", ...identity,
+    planId: plan.id, planFingerprint: plan.fingerprint, sourceRevision: plan.sourceRevision,
+    configurationFingerprint: plan.sources.configurationFingerprint, artifacts: plan.sources.artifacts };
+  const payload = bytes(binding);
+  const payloadHash = sha(payload);
+  const sources = Registry.bindSources({ policyVersion: "spec-evolution/1", sources: [{ kind: "configuration",
+    id: "acceptance-round-binding", view: "current", projection: "record", version: { kind: "version", id: plan.version },
+    state: "loaded", sha256: payloadHash }] });
+  if (!sources.ok) return sources;
+  const manifest = manifestWithRound(sources.data, plan.version, identity);
+  if (!manifest.ok) return manifest;
+  const append: Registry.Record = { id: identity.roundId, kind: "acceptance", schema: "acceptance/1", version: plan.version,
+    recordedAt: new Date().toISOString(), payload, payloadHash, manifest: manifest.data };
+  return success({ reference: { recordId: append.id, payloadHash }, append });
+}
+
+function bindRunRecord(plan: Plan, manifest: Registry.Manifest, identity: RoundIdentity): Protocol.Result<Registry.Manifest> {
+  // Keep the configuration fingerprint for the actual invocation, including retries with changed timeouts.
+  const configuration: Registry.SourceEntry = { kind: "configuration", id: "acceptance-configuration", view: "current",
+    projection: "record", version: { kind: "version", id: plan.version }, state: "loaded", sha256: plan.sources.configurationFingerprint };
+  const sources = Registry.bindSources({ policyVersion: manifest.policyVersion,
+    sources: [...manifest.sources.filter(source => source.kind !== configuration.kind || source.id !== configuration.id), configuration] });
+  return sources.ok ? manifestWithRound(sources.data, plan.version, identity) : sources;
+}
+
+async function readExecutionFacts(project: Protocol.ProjectContext, version: Protocol.VersionId, purpose: AcceptancePurpose):
   Protocol.AsyncResult<AcceptanceExecutionFacts> {
   const metadata = await readAcceptanceMetadata(project, version); if (!metadata.ok) return metadata;
   if (metadata.data.meta.projection === "indexed/1") {
@@ -342,9 +398,9 @@ async function readExecutionFacts(project: Protocol.ProjectContext, version: Pro
       selection: { files: [], chunks: [] } });
     if (!selected.ok) return selected;
     const { view } = selected.data;
-    if (view.graph.graphSchema === "ait-specgraph/2") return readIndexedAcceptanceFacts(view);
+    if (view.graph.graphSchema === "ait-specgraph/2") return readIndexedAcceptanceFacts(view, purpose);
   }
-  return readCurrentAcceptanceFacts({ project, version });
+  return readCurrentAcceptanceFacts({ project, version }, purpose);
 }
 
 export async function executeAcceptance(input: { project: Protocol.ProjectContext; plan: Plan; purpose: AcceptancePurpose;
@@ -360,7 +416,7 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     const state = await readVersionHeader({ project: project.data, version: supplied.data.version }); if (!state.ok) return state;
     if (!["tdd-confirm", "version-confirmed"].includes(state.data.phase)) return fail("TDD_NOT_CONFIRMED", "Acceptance requires a confirmed TDD design");
     const facts: Protocol.Result<AcceptanceExecutionFacts> = input.facts === undefined
-      ? await readExecutionFacts(project.data, supplied.data.version)
+      ? await readExecutionFacts(project.data, supplied.data.version, input.purpose)
       : success(input.facts);
     if (!facts.ok) return facts;
     const observed = facts.data;
@@ -383,7 +439,7 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       if (snapshot.graphSchema === "ait-specgraph/2")
         return fail("SOURCE_INVALID", "Direct TEST execution requires indexed acceptance facts");
       const materials = materialFingerprints(snapshot, plan);
-      const manifests = buildRunManifests(snapshot, plan, materials);
+      const manifests = buildRunManifests(snapshot, plan, materials, "direct");
       if (!manifests.ok) return manifests;
       runSources = manifests.data.map(({ runId, manifest }) => ({ runId, manifest, materialFingerprint: materials.get(runId)! }));
     }
@@ -395,12 +451,16 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     const fingerprints = new Map(plan.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
     const prerequisitesByRun = new Map(plan.after.map(entry => [entry.run, entry.prerequisites]));
     const round = selectRound(plan, input.purpose, observed.records, manifestByRun); if (!round.ok) return round;
-    const roundManifestByRun = new Map<string, Registry.Manifest>();
-    for (const [runId, manifest] of manifestByRun) {
-      const bound = manifestWithRound(manifest, plan.version, round.data.identity); if (!bound.ok) return bound;
-      roundManifestByRun.set(runId, bound.data);
-    }
+    const ledger = observed.records.ledger;
+    const binding = prepareRoundBinding(plan, round.data.identity, ledger.records); if (!binding.ok) return binding;
     const evidenceByRun = round.data.retained;
+    const runManifests = new Map<string, Registry.Manifest>();
+    for (const [runId, manifest] of manifestByRun) {
+      if (evidenceByRun.has(runId)) continue;
+      const bound = bindRunRecord(plan, manifest, round.data.identity);
+      if (!bound.ok) return bound;
+      runManifests.set(runId, bound.data);
+    }
     const cores = input.purpose === "version.confirm" ? await physicalCoreCount() : success(1);
     if (!cores.ok) return cores;
     progressId = "acceptance-" + randomUUID();
@@ -428,17 +488,30 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     const issues = results.flatMap((result) => result.issues);
     const outcome = makeOutcome(plan, [...evidenceByRun.values()], executed, issues);
     const runsById = new Map(plan.runs.map(run => [run.id, run]));
-    const records = executed.map((item): Registry.Record<Protocol.VersionId> => {
+    const payloadHashes = new Map(ledger.records.map(record => [record.id, record.payloadHash]));
+    const records: Registry.Record[] = executed.length === 0 || binding.data.append === null ? [] : [binding.data.append];
+    for (const item of executed) {
       const run = runsById.get(item.runId)!;
-      const payload: LedgerPayload = { schema: "ait-acceptance-result/1", evidence: item,
-        command: run.command, materialFingerprint: sourcesByRun.get(run.id)!.materialFingerprint };
+      const source = sourcesByRun.get(run.id)!;
+      const prerequisites: AcceptancePrerequisiteReference[] = [];
+      for (const runId of prerequisitesByRun.get(run.id)!) {
+        const prerequisite = evidenceByRun.get(runId);
+        const payloadHash = prerequisite === undefined ? undefined : payloadHashes.get(prerequisite.id);
+        if (prerequisite === undefined || payloadHash === undefined)
+          throw new Error(`Acceptance result ${run.id} could not resolve prerequisite ${runId}`);
+        prerequisites.push({ runId, recordId: prerequisite.id, payloadHash });
+      }
+      const payload: LedgerPayload & { roundBinding: AcceptanceRecordReference; prerequisites: AcceptancePrerequisiteReference[] } = {
+        schema: "ait-acceptance-result/1", evidence: item, command: run.command, materialFingerprint: source.materialFingerprint,
+        roundBinding: binding.data.reference, prerequisites };
       const payloadBytes = bytes(payload);
-      return { id: item.id, kind: "acceptance", schema: "acceptance/1", version: plan.version,
-        recordedAt: item.finishedAt ?? new Date().toISOString(), payload: payloadBytes, payloadHash: sha(payloadBytes),
-        manifest: roundManifestByRun.get(run.id)! };
-    }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    const writes = Registry.proposeTransition({ project: project.data, existing: observed.records.ledger,
-      append: records, invalidations: [] });
+      const payloadHash = sha(payloadBytes);
+      records.push({ id: item.id, kind: "acceptance", schema: "acceptance/1", version: plan.version,
+        recordedAt: item.finishedAt ?? new Date().toISOString(), payload: payloadBytes, payloadHash, manifest: runManifests.get(run.id)! });
+      payloadHashes.set(item.id, payloadHash);
+    }
+    records.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const writes = Registry.proposeAcceptanceRound({ project: project.data, existing: ledger, append: records });
     if (!writes.ok) {
       progress(input.onProgress, progressId, input.purpose, "failed");
       return fail(writes.code, writes.error, [...outcome.issues, ...(writes.details?.issues ?? [])], started ? "partial" : "none");

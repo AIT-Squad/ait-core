@@ -3,7 +3,7 @@
 // 独立验证 spec-evolution/1 reader、纯模型、有限文件写入和模块组合场景。
 // 约束：每个用例在 os.tmpdir() 下自建 project-docs 骨架（docs/{prd,fsd,tdd} + .meta/versions），
 // 用例间零共享状态；路径断言经 toPosixRel 归一。
-// 真实语料用例只读原目录——先整体拷贝到临时目录再操作；语料不存在时 skip 并打印原因。
+// 真实语料的历史索引直接从原目录读取。显式重建使用独立的基线与历史保护副本。
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
@@ -18,8 +18,8 @@ import { resolveProjectRoot } from "../src/foundation/root.js";
 import { commitWriteSet, toPosixRel } from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
-import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
-import { VersionMetaSchema, encodeIndexedGraph, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
+import { parseSpecDocument, parseText, readChunk } from "../src/doc-model/chunk-parser.js";
+import { VersionMetaSchema, decodeIndexedIndexDelta, encodeIndexedGraph, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Index, type Specs } from "../src/doc-model/schemas.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   IndexManager,
@@ -687,39 +687,62 @@ describe("错误边界", () => {
 // ---------------------------------------------------------------------------
 
 const REPO_PROJECT_DOCS = path.resolve(import.meta.dirname, "..", "project-docs");
+const CORPUS_BASELINE_INDEX = ".meta/chunks-index.yaml";
+const CORPUS_LAYERS = ["prd", "fsd", "tdd"] as const;
 
-/** AIT_CORPUS_DIRS（";" 分隔）→ 存在的 project-docs 目录列表；缺省为 ait-core 自身。 */
-function corpusProjectDocs(): { configured: string[]; existing: string[] } {
-  const raw = process.env["AIT_CORPUS_DIRS"];
-  const configured =
-    raw !== undefined && raw.trim() !== ""
-      ? raw
-          .split(";")
-          .map((item) => item.trim())
-          .filter((item) => item !== "")
-      : [REPO_PROJECT_DOCS];
-  // 容忍两种给法：project-docs 目录本身，或它的 .meta 目录
-  return {
-    configured,
-    existing: configured
-      .map((item) =>
-        path.basename(item) === ".meta" ? path.dirname(item) : item,
-      )
-      .filter(
-        (dir) =>
-          fs.existsSync(path.join(dir, "docs")) &&
-          fs.existsSync(path.join(dir, ".meta")),
-      ),
-  };
+function configuredCorpusProjectDocs(): string[] {
+  const entries = (process.env["AIT_CORPUS_DIRS"] ?? "").split(";").map((item) => item.trim()).filter(Boolean);
+  return [...new Set((entries.length === 0 ? [REPO_PROJECT_DOCS] : entries).map((item) => {
+    const absolute = path.resolve(item);
+    return path.basename(absolute) === ".meta" ? path.dirname(absolute) : absolute;
+  }))];
 }
 
-/** 整体拷贝 project-docs 到临时目录（跳过 .git，避免无谓的体积与文件锁）。 */
-function copyProjectDocs(src: string, base: string): string {
-  const dst = path.join(base, "project-docs");
-  fs.cpSync(src, dst, {
-    recursive: true,
-    filter: (p) => !p.split(path.sep).includes(".git"),
+function corpusFileList(directory: string, prefix: string): string[] {
+  return fs.readdirSync(directory, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(".yaml"))
+    .map(({ name }) => name);
+}
+
+function corpusVersions(src: string, index: IndexManager): string[] {
+  const meta = path.join(src, ".meta");
+  const versions = corpusFileList(path.join(meta, "versions"), "v").map((name) => name.slice(0, -5));
+  const indexes = corpusFileList(meta, "chunks-index-v").map((name) => name.slice("chunks-index-".length, -5));
+  expect(versions.length, src).toBeGreaterThan(0);
+  expect(indexes.sort(), src).toEqual([...versions].sort());
+  for (const version of versions) expect(version, src).toMatch(/^v\d+\.\d+$/);
+  const numbers = (version: string) => {
+    const [major, minor] = version.slice(1).split(".").map(Number);
+    return [major!, minor!] as const;
+  };
+  versions.sort((left, right) => {
+    const [leftMajor, leftMinor] = numbers(left);
+    const [rightMajor, rightMinor] = numbers(right);
+    return leftMajor - rightMajor || leftMinor - rightMinor;
   });
+  expect(index.listVersions(), src).toEqual(versions);
+  return versions;
+}
+
+/** Keep the baseline sources and the exact history covered by the immutability assertions. */
+function copyRebuildCorpus(
+  src: string,
+  base: string,
+  documents: ReadonlyMap<string, string>,
+  history: ReadonlyMap<string, string>,
+): string {
+  const dst = path.join(base, "project-docs");
+  const files = [CORPUS_BASELINE_INDEX, ...history.keys()];
+  for (const file of documents.keys()) files.push("docs/" + file);
+  for (const file of ["specgraph.yaml", "profile.json", "spec-retiring/baseline.json", "config.yaml", "config.local.yaml"]) {
+    const relative = ".meta/" + file;
+    if (fs.existsSync(path.join(src, relative))) files.push(relative);
+  }
+  for (const file of files) {
+    const target = path.join(dst, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(src, file), target);
+  }
   return dst;
 }
 
@@ -728,141 +751,242 @@ function listMd(dir: string): string[] {
   const out: string[] = [];
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...listMd(p));
-    else if (entry.isFile() && entry.name.endsWith(".md")) out.push(p);
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listMd(file));
+    else if (entry.isFile() && entry.name.endsWith(".md")) out.push(file);
   }
   return out;
 }
 
-/** 版本索引文件的字节指纹（重建后应逐文件不变）。 */
-function versionIndexDigests(metaRoot: string): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const name of fs.readdirSync(metaRoot)) {
-    if (!name.startsWith("chunks-index-v") || !name.endsWith(".yaml")) continue;
-    const bytes = fs.readFileSync(path.join(metaRoot, name));
-    out.set(name, createHash("sha256").update(bytes).digest("hex"));
-  }
-  return out;
-}
-
-/** 文件中 chunks 列表长度（与 loadVersionIndex 结果的 chunk 数核对）。 */
-function rawChunkCount(p: string): number {
-  const model = parseYaml(fs.readFileSync(p, "utf8")) as { chunks?: unknown[] };
-  return Array.isArray(model.chunks) ? model.chunks.length : 0;
-}
-
-/** 独占一行的 `<!-- @id:... -->` 定界行数（代码围栏内不计），即 chunk-parser 的识别口径。 */
+/** 独占一行的 @id 定界行数，代码围栏与正文内联提及不计。 */
 function countIdDirectives(text: string): number {
-  const WHOLE_LINE_ID = /^\s*<!--\s*@id:[^\s>]+?\s*-->\s*$/;
-  const FENCE = /^\s*```/;
+  const wholeLineId = /^\s*<!--\s*@id:[^\s>]+?\s*-->\s*$/;
+  const fence = /^\s*\x60\x60\x60/;
   let inFence = false;
   let count = 0;
   for (const line of text.split(/\r?\n/)) {
-    if (FENCE.test(line)) {
-      // 围栏定界行本身按围栏内处理
+    if (fence.test(line)) {
       inFence = !inFence;
       continue;
     }
-    if (!inFence && WHOLE_LINE_ID.test(line)) count += 1;
+    if (!inFence && wholeLineId.test(line)) count += 1;
   }
   return count;
 }
 
-describe("真实语料", () => {
-  const corpus = corpusProjectDocs();
-  const skipped = corpus.existing.length === 0;
-  if (skipped) {
-    console.warn(
-      `真实语料用例 skip：AIT_CORPUS_DIRS 未指向任何含 docs/ 与 .meta/ 的 project-docs 目录；` +
-        `配置值 = ${JSON.stringify(corpus.configured)}`,
-    );
-  } else {
-    console.info(
-      `真实语料用例启用：${corpus.existing.map((d) => path.basename(path.dirname(d)) + "/" + path.basename(d)).join(", ")}`,
-    );
+function corpusSource(src: string) {
+  const cwd = path.dirname(src);
+  const docsRoot = path.join(src, "docs");
+  const metaRoot = path.join(src, ".meta");
+  const project = { cwd, docsRoot, metaRoot };
+  return { project, reader: new IndexManager({ cwd, root: src, docs: docsRoot, meta: metaRoot }) };
+}
+
+function indexedCorpusVersion(src: string, version: string, stored: unknown) {
+  const metaRoot = path.join(src, ".meta");
+  const meta = parseYaml(fs.readFileSync(path.join(metaRoot, "versions", version + ".yaml"), "utf8")) as {
+    projection?: string;
+    dependencies?: { based_on?: string | null };
+    lifecycle?: { committedBatchIds: string[]; invalidatedBatchIds: string[] };
+  };
+  expect(meta.lifecycle, version).toBeDefined();
+  const historyFile = path.join(metaRoot, "spec-history", version + ".json");
+  const history = fs.existsSync(historyFile)
+    ? (JSON.parse(fs.readFileSync(historyFile, "utf8")) as { history: Specs.ChangeHistory }).history.batches
+    : [];
+  const historyIds = new Set(history.map(({ id }) => id));
+  for (const id of [...(meta.lifecycle?.committedBatchIds ?? []), ...(meta.lifecycle?.invalidatedBatchIds ?? [])]) {
+    expect(historyIds.has(id), version + " " + id).toBe(true);
   }
+  const actions = history.flatMap(({ changes }) => changes.decisions.filter(({ action }) => action !== "keep")
+    .map(({ id, action }) => ({ id, action })));
+  return { stored, basedOn: meta.dependencies?.based_on ?? null, indexed: meta.projection === "indexed/1", actions };
+}
 
-  for (const src of corpus.existing) {
-    it(`加载 ${src} 的基线与全部版本索引，重建后查询结果逐字段不变`, () => {
-      const base = mkTmp();
-      const root = copyProjectDocs(src, base);
-      const docsRoot = path.join(root, "docs");
-      const metaRoot = path.join(root, ".meta");
-      const im = new IndexManager(resolveProjectRoot(base));
+function corpusEffectiveIndex(
+  versions: ReadonlyMap<string, ReturnType<typeof indexedCorpusVersion>>,
+  selected: string,
+): Index {
+  const row = versions.get(selected);
+  if (row === undefined) throw new Error("Missing corpus index: " + selected);
+  const raw = row.stored as Index;
+  if (Array.isArray(raw.documents) && Array.isArray(raw.chunks)) return { documents: raw.documents, chunks: raw.chunks };
+  const parent = row.basedOn === null ? { documents: [], chunks: [] } : corpusEffectiveIndex(versions, row.basedOn);
+  return e1Data(decodeIndexedIndexDelta(row.stored, parent), "read the original index delta " + selected);
+}
 
-      // 1) 基线加载成功，chunk 数与文档中的 @id 定界一致。
-      //    计数口径与 chunk-parser 相同：独占一行的 `<!-- @id:... -->` 注释，
-      //    代码围栏内不计、正文内联提及（如 `` `<!-- @id:xxx -->` ``）不计。
-      const baseline = im.loadBaseline();
-      let parsedChunkCount = 0;
-      for (const layer of ["prd", "fsd", "tdd"]) {
-        for (const file of listMd(path.join(docsRoot, layer))) {
-          parsedChunkCount += countIdDirectives(fs.readFileSync(file, "utf8"));
+function baselineCorpusFiles(src: string): string[] {
+  return CORPUS_LAYERS.flatMap((layer) => listMd(path.join(src, "docs", layer)));
+}
+
+const baselineFields = ({ id, file, heading, level, summary }: Pick<Specs.BaselineRecord, "id" | "file" | "heading" | "level" | "summary">) =>
+  ({ id, file, heading, level, summary });
+
+const CORPUS_OMITTED_TREES = [".ait", "node_modules", ".meta/evidence", ".meta/generation"];
+
+describe("module_specgraph_store_indexing_tests | 真实语料", () => {
+  for (const src of configuredCorpusProjectDocs()) {
+    it("reads every version index from the original corpus: " + src, { timeout: 60_000 }, async () => {
+      const { project, reader } = corpusSource(src);
+      const versions = corpusVersions(src, reader);
+      const rawBase = fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX), "utf8");
+      const indexedVersions = new Map<string, ReturnType<typeof indexedCorpusVersion>>();
+      if (rawBase.startsWith("{")) {
+        const { documents, chunks } = JSON.parse(rawBase) as Index;
+        const version = { kind: "baseline" } as const;
+        const file = documents.find((row) => row.file.startsWith("prd/"))?.file;
+        if (file === undefined) throw new Error("The corpus baseline has no indexed PRD: " + src);
+        const original = fs.readFileSync(path.join(project.docsRoot, file));
+        await e1ObserveSpecBytes(project, async (takeAccesses) => {
+          const index = e1Data(await readEffectiveIndex({ project, version }), "read the original indexed baseline");
+          expect(index.index).toEqual({ documents, chunks });
+          expect(takeAccesses()).toEqual([]);
+          const scoped = e1Data(await readMutationSnapshot({ project, version, scope: { files: [file], ids: [] } }),
+            "load the selected original PRD");
+          expect(scoped.revision).toBe(index.revision);
+          expect(scoped.documents.map(({ file, content }) => [file, content])).toEqual([[file, original.toString("utf8")]]);
+          e1ExpectWholeSpecRead(takeAccesses(), "project-docs/docs/" + file, original);
+        });
+      } else {
+        const baseline = reader.loadBaseline();
+        expect(baseline.chunks.length).toBeGreaterThan(0);
+        expect(reader.queryBaseline(baseline.chunks[0]!.id)).toEqual(baseline.chunks[0]);
+        expect(reader.queryBaseline("[PRD]-missing-indexing-corpus-chunk")).toBeNull();
+      }
+
+      const history = e1LegacyHistoryDigests(src);
+      for (const id of versions) {
+        const file = path.join(project.metaRoot, "chunks-index-" + id + ".yaml");
+        const bytes = fs.readFileSync(file, "utf8");
+        const loaded = reader.loadVersionIndex(id);
+        if (!bytes.startsWith("{")) {
+          const original = parseYaml(bytes) as { chunks: unknown[] };
+          expect(Array.isArray(original.chunks), file).toBe(true);
+          expect(loaded.chunks, file).toHaveLength(original.chunks.length);
+          continue;
+        }
+        const stored = JSON.parse(bytes) as { schema: unknown };
+        expect(stored.schema, file).toBe("ait-spec-index/1");
+        const indexed = indexedCorpusVersion(src, id, stored);
+        indexedVersions.set(id, indexed);
+        expect(loaded.chunks.map(({ id: chunk, action }) => ({ id: chunk, action })), file).toEqual(indexed.actions);
+      }
+
+      if (indexedVersions.size > 0) {
+        const indexedIds = [...indexedVersions].filter(([, record]) => record.indexed).map(([id]) => id);
+        expect(indexedIds.length, src).toBeGreaterThan(0);
+        for (const id of new Set([indexedIds[0]!, indexedIds.at(-1)!])) {
+          const read = await e1ObserveIndexedRead(project, () => readEffectiveIndex({ project, version: { kind: "version", id } }));
+          expect(read.markdown, id).toEqual([]);
+          expect(e1Data(read.value, "read the bound index for " + id).index).toEqual(corpusEffectiveIndex(indexedVersions, id));
         }
       }
-      expect(baseline.chunks.length).toBe(parsedChunkCount);
-      expect(baseline.chunks.length).toBeGreaterThan(0);
+      expect(fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX), "utf8")).toBe(rawBase);
+      expect(e1LegacyHistoryDigests(src)).toEqual(history);
+    });
 
-      // 2) 每个版本索引加载成功，chunk 数等于文件中 chunks 列表长度
-      const versions = im.listVersions();
-      for (const v of versions) {
-        const loaded = im.loadVersionIndex(v);
-        expect(loaded.chunks.length).toBe(
-          rawChunkCount(path.join(metaRoot, `chunks-index-${v}.yaml`)),
-        );
+    it("rebuilds the complete baseline in a bounded corpus copy: " + src, { timeout: 60_000 }, async () => {
+      const { reader } = corpusSource(src);
+      const rawBase = fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX));
+      const text = rawBase.toString("utf8");
+      const indexed = text.startsWith("{");
+      const originalDocs = e1TreeDigests(path.join(src, "docs"));
+      const files = baselineCorpusFiles(src);
+      expect(files.length, src).toBeGreaterThan(0);
+      const history = e1LegacyHistoryDigests(src);
+      for (const id of corpusVersions(src, reader)) {
+        expect(history.has(".meta/versions/" + id + ".yaml"), id).toBe(true);
+        expect(history.has(".meta/chunks-index-" + id + ".yaml"), id).toBe(true);
       }
-      // 版本号数值序（真实语料含 v2.9/v2.10 这类跨越位数的版本）
-      const pairs = versions.map((v) => v.slice(1).split(".").map(Number));
-      for (let i = 1; i < pairs.length; i++) {
-        const prev = pairs[i - 1] as number[];
-        const cur = pairs[i] as number[];
-        expect((prev[0] as number) * 1e6 + (prev[1] as number)).toBeLessThanOrEqual(
-          (cur[0] as number) * 1e6 + (cur[1] as number),
-        );
+      const originalIndex = indexed ? (JSON.parse(text) as Index) : undefined;
+      const legacy = indexed ? undefined : reader.loadBaseline();
+      const expectedLevels = new Map<string, number>();
+      let count = 0;
+      for (const file of files) {
+        const content = fs.readFileSync(file, "utf8");
+        count += countIdDirectives(content);
+        if (originalIndex !== undefined) {
+          const relative = toPosixRel(path.join(src, "docs"), file);
+          for (const chunk of parseText(content, relative).chunks) {
+            expectedLevels.set(chunk.id, chunk.level || 1);
+          }
+        }
       }
+      const before = (originalIndex === undefined ? legacy!.chunks.map(baselineFields) : originalIndex.chunks.map((row) => ({
+        id: row.id, file: row.file.slice(0, -3), heading: row.title, level: expectedLevels.get(row.id), summary: row.summary,
+      }))).sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+      expect(before, src).toHaveLength(count);
+      expect(before.length, src).toBeGreaterThan(0);
+      for (const row of before) expect(originalDocs.has(row.file + ".md"), row.file).toBe(true);
+      for (const row of originalIndex?.documents ?? []) expect(originalDocs.get(row.file), row.file).toBe(row.sha256);
 
-      // 3) 记录重建前每个 id 的条目
-      const before = baseline.chunks.map((r) => ({
-        id: r.id,
-        file: r.file,
-        heading: r.heading,
-        level: r.level,
-        summary: r.summary,
-      }));
-      const versionDigestsBefore = versionIndexDigests(metaRoot);
-      // legacy-v019 历史正文、版本元数据、版本索引与版本图必须保持原字节。
-      const legacyHistoryBefore = e1LegacyHistoryDigests(root);
-
-      // 4) 重建基线
-      const rebuilt = im.rebuildBaseline();
-      expect(rebuilt.chunks.length).toBe(before.length);
-
-      // 5) 重建后逐 id 逐字段相等（真实语料绝大多数 chunk 无 @summary，
-      //    摘要只可能来自沿用——派生首行会在此处立刻暴露）
-      for (const entry of before) {
-        const after = im.queryBaseline(entry.id);
-        expect(after).not.toBeNull();
-        expect({
-          id: after?.id,
-          file: after?.file,
-          heading: after?.heading,
-          level: after?.level,
-          summary: after?.summary,
-        }).toEqual(entry);
+      const root = copyRebuildCorpus(src, mkTmp(), originalDocs, history);
+      const copy = corpusSource(root);
+      expect(e1LegacyHistoryDigests(root)).toEqual(history);
+      expect(e1TreeDigests(copy.project.docsRoot)).toEqual(originalDocs);
+      expect(fs.readFileSync(path.join(root, CORPUS_BASELINE_INDEX))).toEqual(rawBase);
+      for (const excluded of CORPUS_OMITTED_TREES) expect(fs.existsSync(path.join(root, excluded)), excluded).toBe(false);
+      const rebuilt = indexed
+        ? e1Data(await rebuildStoredBaseline({ project: copy.project }), "rebuild the indexed corpus baseline").index
+        : copy.reader.rebuildBaseline();
+      expect(rebuilt.chunks.map(baselineFields)).toEqual(before);
+      if (indexed) {
+        expect(fs.readFileSync(path.join(root, CORPUS_BASELINE_INDEX))).toEqual(rawBase);
+      } else {
+        expect(copy.reader.loadBaseline().chunks.map(baselineFields)).toEqual(before);
+        expect(copy.reader.queryBaseline(before[0]!.id)).toEqual(rebuilt.chunks[0]);
+        expect(copy.reader.queryBaseline("[PRD]-missing-indexing-corpus-chunk")).toBeNull();
       }
-
-      // 6) 全部 chunks-index-v*.yaml 字节未变（历史版本只读）
-      expect(versionIndexDigests(metaRoot)).toEqual(versionDigestsBefore);
-      expect(e1LegacyHistoryDigests(root)).toEqual(legacyHistoryBefore);
+      expect(e1LegacyHistoryDigests(root)).toEqual(history);
+      expect(e1TreeDigests(copy.project.docsRoot)).toEqual(originalDocs);
+      expect(fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX))).toEqual(rawBase);
+      expect(e1LegacyHistoryDigests(src)).toEqual(history);
     });
   }
+
+  it("retains the complete rebuild inputs with large unrelated trees present", () => {
+    const { im, docsRoot, metaRoot } = setup(mkTmp());
+    writeDocs(docsRoot);
+    im.rebuildBaseline();
+    im.saveVersionIndex(makeVersionIndex());
+    fs.writeFileSync(path.join(metaRoot, "versions", "v9.9.yaml"), "version: v9.9\n");
+    fs.writeFileSync(path.join(metaRoot, "specgraph-v9.9.yaml"), "version: 1\nspecs: []\nedges: []\n");
+    const src = path.dirname(docsRoot);
+    const archived = path.join(src, "versions", "v9.9", "prd");
+    fs.mkdirSync(archived, { recursive: true });
+    fs.writeFileSync(path.join(archived, "alpha.md"), ALPHA_MD.replaceAll("\n", "\r\n"));
+    for (const excluded of CORPUS_OMITTED_TREES) {
+      const directory = path.join(src, excluded, "nested");
+      fs.mkdirSync(directory, { recursive: true });
+      for (let i = 0; i < 64; i += 1) fs.writeFileSync(path.join(directory, i + ".txt"), "x".repeat(4096));
+      expect(fs.readdirSync(directory)).toHaveLength(64);
+    }
+    const history = e1LegacyHistoryDigests(src);
+    expect(history.size).toBe(4);
+    const documents = e1TreeDigests(docsRoot);
+    const bounded = copyRebuildCorpus(src, mkTmp(), documents, history);
+    expect(e1TreeDigests(bounded)).toEqual(new Map([
+      ...[...documents].map(([file, digest]) => ["docs/" + file, digest] as const),
+      [CORPUS_BASELINE_INDEX, e1FileDigest(path.join(src, CORPUS_BASELINE_INDEX))],
+      ...history,
+    ]));
+    for (const excluded of CORPUS_OMITTED_TREES) expect(fs.existsSync(path.join(bounded, excluded)), excluded).toBe(false);
+
+    const indexFile = path.join(src, ".meta/chunks-index-v9.9.yaml");
+    const indexBytes = fs.readFileSync(indexFile);
+    fs.unlinkSync(indexFile);
+    expect(() => corpusVersions(src, im)).toThrow();
+    expect(() => copyRebuildCorpus(src, mkTmp(), documents, history)).toThrow("chunks-index-v9.9.yaml");
+    fs.writeFileSync(indexFile, indexBytes);
+    fs.unlinkSync(path.join(src, "docs", "prd", "alpha.md"));
+    expect(() => copyRebuildCorpus(src, mkTmp(), documents, history)).toThrow("alpha.md");
+  });
 });
 
 // ---------------------------------------------------------------------------
 // spec-evolution/1：真实 reader + index maintenance + graph store + finite writes
 //
-// 上方 describe 均为 legacy-v019 兼容回归；下方分组只使用新 profile 的
+// 下方分组使用新 profile 的
 // 显式图事实、纯 proposal 和有限文件写入。新成功基线不读取 Markdown 中的
 // target_file/关系声明，也不直接改写受管元数据。
 // ---------------------------------------------------------------------------
@@ -1644,16 +1768,11 @@ function e1LegacyHistoryDigests(projectDocsRoot: string): Map<string, string> {
     }
   };
   addTree("versions", path.join(projectDocsRoot, "versions"));
-  addTree("version-meta", path.join(projectDocsRoot, ".meta", "versions"));
+  addTree(".meta/versions", path.join(projectDocsRoot, ".meta", "versions"));
   const metaRoot = path.join(projectDocsRoot, ".meta");
-  if (fs.existsSync(metaRoot)) {
-    for (const name of fs.readdirSync(metaRoot)) {
-      if (
-        (name.startsWith("chunks-index-v") || name.startsWith("specgraph-v")) &&
-        name.endsWith(".yaml")
-      ) {
-        result.set(`meta/${name}`, e1FileDigest(path.join(metaRoot, name)));
-      }
+  for (const prefix of ["chunks-index-v", "specgraph-v"]) {
+    for (const name of corpusFileList(metaRoot, prefix)) {
+      result.set(`.meta/${name}`, e1FileDigest(path.join(metaRoot, name)));
     }
   }
   return result;

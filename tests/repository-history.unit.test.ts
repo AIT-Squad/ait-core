@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import { encodeIndexedGraph, encodeIndexedIndex, encodeRetiringRecord, type Graph, type Index } from "../src/doc-model/schemas.js";
+import * as GitRunner from "../src/git/runner.js";
 import * as Project from "../src/init/repository-history.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
@@ -609,6 +611,182 @@ describe("unit_repository_history", () => {
       expect(Buffer.from(content, "utf8")).toEqual(original);
     }
     checkHost();
+    checkDocs();
+  });
+
+  it("checks many independent paths without comparing every selected and unselected pair", { timeout: 180_000 }, async () => {
+    const { project, root } = createFixture();
+    const selected = Array.from({ length: 48 }, (_, index) => "src/collision-path-" + index);
+    const outside = selected.flatMap((relative) => [relative + "-outside.txt", relative + "-directory/note.txt"]);
+    for (const relative of outside) writeFile(root, relative, relative);
+    writeFile(root, HOST_PATH, "approved host change\n");
+
+    const mutablePath = createRequire(import.meta.url)("node:path") as typeof path;
+    const resolves = vi.spyOn(mutablePath, "resolve");
+    const comparisons = vi.spyOn(mutablePath, "relative");
+    syncBuiltinESMExports();
+    try {
+      const result = data(await Project.bindArtifactCommit({
+        project, paths: [HOST_PATH, ...selected], message: "commit without crossing a path boundary",
+      }), "commit with many unrelated paths");
+      expect(result).toMatchObject({ created: true, files: [HOST_PATH] });
+      const pathOperations = [...resolves.mock.calls, ...comparisons.mock.calls]
+        .filter((args) => args.some((argument) => argument.includes("collision-path-"))).length;
+      expect(pathOperations).toBeGreaterThanOrEqual(selected.length + outside.length);
+      expect(pathOperations).toBeLessThan(12 * (selected.length + outside.length));
+    } finally {
+      comparisons.mockRestore();
+      resolves.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(git(root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])).toBe(HOST_PATH);
+    for (const relative of outside) expect(fs.readFileSync(path.join(root, relative), "utf8")).toBe(relative);
+  });
+
+  it("rejects unselected ancestor and descendant paths using platform path identity", { timeout: 180_000 }, async () => {
+    const { project, root, hostA } = createFixture();
+    const outsideDirectory = process.platform === "win32" ? "User-Scope" : "user-scope";
+    const conflicts = [
+      { selected: "user-scope/parent/child.txt", outside: outsideDirectory + "/parent" },
+      { selected: "user-scope/descendants", outside: outsideDirectory + "/descendants/child.txt" },
+    ];
+    for (const { outside } of conflicts) writeFile(root, outside, outside);
+    const index = path.join(root, ".git", "index");
+    const originalIndex = fs.readFileSync(index);
+
+    for (const { selected, outside } of conflicts) {
+      expect(await Project.bindArtifactCommit({ project, paths: [selected], message: "reject an overlapping path" }))
+        .toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED", details: {
+          effect: "none", issues: [expect.objectContaining({ file: selected })],
+        } });
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(hostA);
+      expect(fs.readFileSync(index)).toEqual(originalIndex);
+      expect(fs.readFileSync(path.join(root, outside), "utf8")).toBe(outside);
+    }
+  });
+
+  it("restores a wide literal path set and stops before mutation when a later tree batch fails", { timeout: 180_000 }, async () => {
+    const fixture = createFixture({ restoreAnchor: true });
+    const { root, docsRepository: docs, hostA } = fixture;
+    const tracked = Array.from({ length: 88 }, (_, index) => ({
+      relative: "docs/wide/" + String(index).padStart(3, "0") + " " + "雪".repeat(32) + " [notes].bin",
+      bytes: Buffer.from([index, 0, 255]),
+    }));
+    for (const { relative, bytes } of tracked) writeFile(docs, relative, bytes);
+    const docsTarget = commitAll(docs, "target with many literal document paths");
+    git(docs, ["tag", "-f", HISTORICAL_VERSION, docsTarget]);
+
+    const deleted = tracked[0]!.relative;
+    const modified = tracked.at(-1)!.relative;
+    const laterOnly = "docs/wide/current only [notes].bin";
+    fs.unlinkSync(path.join(docs, deleted));
+    writeFile(docs, modified, "later bytes\n");
+    writeFile(docs, laterOnly, "later file\n");
+    const { hostC, docsC } = advanceToC(fixture);
+    const checkDocs = preserveUserChanges(docs, "wide restore");
+
+    const conflict = "unrelated/merge conflict.bin";
+    const conflictBytes = Buffer.from([1, 0, 255]);
+    writeFile(root, conflict, conflictBytes);
+    const stageOids = git(root, ["rev-parse", hostA + ":" + HOST_PATH, hostC + ":" + HOST_PATH,
+      hostA + ":" + STAGED_PATH]).split("\n");
+    const stageRows = stageOids.map((oid, index) => "100644 " + oid + " " + (index + 1) + "\t" + conflict + "\0").join("");
+    git(root, ["update-index", "-z", "--index-info"], stageRows);
+    const conflictEntries = gitBuffer(root, ["ls-files", "--stage", "-z", "--", conflict]);
+    expect(conflictEntries).toEqual(Buffer.from(stageRows));
+    const indexes = [path.join(root, ".git", "index"), path.join(docs, ".git", "index")];
+    const beforeIndexes = indexes.map((index) => fs.readFileSync(index));
+
+    const original = restoreInput(fixture);
+    const input: Project.RestoreRepositoriesInput = { ...original,
+      target: { ...original.target, docsCommit: docsTarget },
+      paths: [...tracked.map(({ relative }) => "project-docs/" + relative).reverse(),
+        "project-docs/" + laterOnly, ...original.paths],
+    };
+    const documentPaths = [DOCS_SPEC_PATH, METADATA_PATH, laterOnly, ...tracked.map(({ relative }) => relative)].sort();
+    const scopedDocumentTree = (cwd: string, args: readonly string[]): boolean =>
+      cwd === docs && args[1] === "ls-tree" && args.includes("--");
+    const runGitSync = GitRunner.runGitSync;
+    const diagnostic = "fixture could not read the second selected tree batch";
+    let failSecondBatch = true;
+    let attemptedBatches = 0;
+    let firstTreeEntry: string | undefined;
+    const gitCalls = vi.spyOn(GitRunner, "runGitSync").mockImplementation((cwd, args, options) => {
+      if (!scopedDocumentTree(cwd, args)) return runGitSync(cwd, args, options);
+      attemptedBatches++;
+      if (failSecondBatch && attemptedBatches === 2) {
+        return { status: 128, signal: null, stdout: "", stderr: diagnostic };
+      }
+      const result = runGitSync(cwd, args, options);
+      if (failSecondBatch || result.status !== 0) return result;
+      if (attemptedBatches === 1) firstTreeEntry = result.stdout.split("\0", 1)[0];
+      if (attemptedBatches === 2 && firstTreeEntry) {
+        return { ...result, stdout: firstTreeEntry + "\0" + result.stdout };
+      }
+      return result;
+    });
+    try {
+      expect(await Project.restoreRepositories(input)).toMatchObject({
+        ok: false, code: "GIT_FAILED", error: "git ls-tree failed: " + diagnostic, details: { effect: "none" },
+      });
+      expect(attemptedBatches).toBe(2);
+      expect(gitCalls.mock.calls.filter(([, args]) =>
+        args[1] === "update-index" || args[1] === "checkout-index" || args[1] === "update-ref")).toEqual([]);
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(hostC);
+      expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsC);
+      expect(indexes.map((index) => fs.readFileSync(index))).toEqual(beforeIndexes);
+      expect(fs.existsSync(path.join(docs, deleted))).toBe(false);
+      expect(fs.readFileSync(path.join(docs, modified), "utf8")).toBe("later bytes\n");
+      expect(fs.readFileSync(path.join(docs, laterOnly), "utf8")).toBe("later file\n");
+      checkDocs();
+
+      failSecondBatch = false;
+      attemptedBatches = 0;
+      gitCalls.mockClear();
+      expect(data(await Project.restoreRepositories(input), "restore all approved paths")).toEqual({
+        restored: ["docs", "host"], binding: input.target, files: [...input.paths].sort(),
+      });
+      const batches = gitCalls.mock.calls.filter(([cwd, args]) => scopedDocumentTree(cwd, args)).map(([, args]) => {
+        expect(args).toEqual(expect.arrayContaining(["--literal-pathspecs", "-z", docsTarget]));
+        return args.slice(args.indexOf("--") + 1);
+      });
+      expect(batches.length).toBeGreaterThan(2);
+      expect(batches.flat()).toEqual(documentPaths);
+      for (const batch of batches) {
+        const cost = batch.reduce((sum, relative) => sum + 2 * Math.max(Buffer.byteLength(relative), relative.length) + 3, 0);
+        expect(cost).toBeLessThanOrEqual(8_000);
+      }
+      expect(firstTreeEntry).toBeTruthy();
+      const presentPaths = documentPaths.filter((relative) => relative !== laterOnly);
+      const checkout = gitCalls.mock.calls.find(([cwd, args]) => cwd === docs && args[1] === "checkout-index");
+      expect(checkout?.[1]).toEqual(["--literal-pathspecs", "checkout-index", "--force", "-z", "--stdin"]);
+      expect(checkout?.[2]?.input?.split("\0")).toEqual([...presentPaths, ""]);
+      const update = gitCalls.mock.calls.find(([cwd, args]) => cwd === docs && args[1] === "update-index");
+      expect(update?.[1]).toEqual(["--literal-pathspecs", "update-index", "-z", "--index-info"]);
+      const indexRows = update?.[2]?.input?.split("\0") ?? [];
+      expect(indexRows.slice(0, documentPaths.length).map((row) => row.split("\t")[1])).toEqual(documentPaths);
+      expect(indexRows.slice(documentPaths.length, -1).map((row) => row.split("\t")[1])).toEqual(presentPaths);
+      expect(indexRows.at(-1)).toBe("");
+
+      gitCalls.mockClear();
+      expect(data(await Project.restoreRepositories({ ...input, scope: "host", paths: [] }), "restore an empty host scope"))
+        .toEqual({ restored: ["host"], binding: input.target, files: [] });
+      expect(gitCalls.mock.calls.filter(([, args]) =>
+        (args[1] === "ls-tree" || args[1] === "ls-files") && args.includes("--") ||
+        args[1] === "update-index" || args[1] === "checkout-index" || args[1] === "update-ref")).toEqual([]);
+    } finally {
+      gitCalls.mockRestore();
+    }
+    expect(git(root, ["rev-parse", "HEAD"])).toBe(hostA);
+    expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsTarget);
+    expect(git(docs, ["rev-parse", "refs/tags/" + HISTORICAL_VERSION + "^{commit}"])).toBe(docsTarget);
+    expect(fs.readFileSync(path.join(root, HOST_PATH), "utf8")).toBe("host-a\n");
+    expect(fs.readFileSync(path.join(docs, DOCS_SPEC_PATH), "utf8")).toBe("docs-a\n");
+    expect(fs.readFileSync(path.join(docs, METADATA_PATH), "utf8")).toBe(versionMetadata(HISTORICAL_VERSION, hostA));
+    for (const { relative, bytes } of tracked) expect(fs.readFileSync(path.join(docs, relative))).toEqual(bytes);
+    expect(fs.existsSync(path.join(docs, laterOnly))).toBe(false);
+    expect(gitBuffer(root, ["ls-files", "--stage", "-z", "--", conflict])).toEqual(conflictEntries);
+    expect(fs.readFileSync(path.join(root, conflict))).toEqual(conflictBytes);
     checkDocs();
   });
 

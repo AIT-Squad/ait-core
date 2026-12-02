@@ -3354,7 +3354,7 @@ function e2LegacyPrdContent(): string {
   ].join("\n");
 }
 
-function e2LegacyFsdContent(): string {
+function e2LegacyFsdContent(dependencyCycle: boolean): string {
   return [
     `<!-- @id:${E2_LEGACY_FSD_ROOT} -->`,
     "## Legacy E2 功能根",
@@ -3364,6 +3364,7 @@ function e2LegacyFsdContent(): string {
     "## 第一旧模块",
     "```yaml",
     `derives: [\"${E2_LEGACY_REQ_A}\"]`,
+    ...(dependencyCycle ? ["depends_on: [second_module]"] : []),
     "```",
     "第一项旧模块职责。",
     "",
@@ -3371,6 +3372,7 @@ function e2LegacyFsdContent(): string {
     "## 第二旧模块",
     "```yaml",
     `derives: [\"${E2_LEGACY_REQ_B}\"]`,
+    ...(dependencyCycle ? ["depends_on: [first_module]"] : []),
     "```",
     "第二项旧模块职责。",
   ].join("\n");
@@ -3379,6 +3381,7 @@ function e2LegacyFsdContent(): string {
 async function e2LegacyMigrationFixture(input: {
   artifacts?: ReadonlyArray<{ root: string; parent: string; target: string; content: string }>;
   unowned?: Readonly<Record<string, string>>;
+  dependencyCycle?: boolean;
 } = {}): Promise<E2MigrationFixture> {
   const base = mkTmp();
   const projectDocs = path.join(base, "project-docs");
@@ -3425,7 +3428,7 @@ async function e2LegacyMigrationFixture(input: {
   });
   manager.confirmLayer("prd");
   await manager.createDocument("fsd", E2_LEGACY_FSD_ROOT, {
-    content: e2LegacyFsdContent(),
+    content: e2LegacyFsdContent(input.dependencyCycle ?? false),
     parent: E2_LEGACY_PRD_ROOT,
     skipContext: true,
   });
@@ -4945,10 +4948,16 @@ describe("unit_model_manager", () => {
   });
 
   it("migrates immutable legacy PRD/FSD sources through complete dispositions, rejects the missing FSD source, and updates one source cumulatively", { timeout: 120_000 }, async () => {
-    const fixture = await e2LegacyMigrationFixture();
+    const fixture = await e2LegacyMigrationFixture({ dependencyCycle: true });
+    const legacyCycle: Specs.Edge[] = [
+      { src: E2_LEGACY_FSD_A, dst: E2_LEGACY_FSD_B, rel: "depends_on" },
+      { src: E2_LEGACY_FSD_B, dst: E2_LEGACY_FSD_A, rel: "depends_on" },
+    ];
+    expect(fixture.legacyBaseline.semantic.edges).toEqual(expect.arrayContaining(legacyCycle));
     const opened = fixture.openedMigration;
     const migration = opened.semantic.migration;
     if (migration === undefined) throw new Error("真实 migration open 未提供旧 source");
+    expect(migration.sourceEdges).toEqual(expect.arrayContaining(legacyCycle));
     const legacyHashEvidence = e2MigrationHashEvidence(
       fixture.legacyBaseline.semantic.chunks,
       fixture.legacyBaseline.semantic.documents,
@@ -5054,6 +5063,30 @@ describe("unit_model_manager", () => {
     unselected.migration!.chunks.push({ source_id: E2_LEGACY_FSD_B, before_hash: unselectedSource.source.sha256,
       action: "replace", target_ids: [E2_MIGRATION_SECONDARY], reason: "尝试处置没有选择的原设计" });
     const unchangedFsd = treeSnapshot(fixture.root);
+    const cyclic = structuredClone(initialChanges);
+    const secondary = cyclic.decisions.find(({ id }) => id === E2_MIGRATION_SECONDARY);
+    if (secondary?.action !== "add") throw new Error("The secondary responsibility must be a new FSD chunk");
+    secondary.content = e2FsdChunk(E2_MIGRATION_SECONDARY, "secondary 责任", "提供独立输入查询。",
+      "export function querySecondary(input: string): Promise<string>;");
+    const dependencies = [
+      { consumer: E2_FSD_RESPONSIBILITY, provider: E2_MIGRATION_SECONDARY, symbol: "querySecondary" },
+      { consumer: E2_MIGRATION_SECONDARY, provider: E2_FSD_RESPONSIBILITY, symbol: "orchestrate" },
+    ];
+    for (const { consumer, provider, symbol } of dependencies) {
+      cyclic.graph.add.push({ src: consumer, dst: provider, rel: "depends_on" });
+      cyclic.graph.interfaceExports.set.push({ boundary: provider, definition: provider, implementation: provider, symbol });
+      cyclic.graph.dependencyUses.set.push({ consumer, provider, boundaryConsumer: consumer, boundaryProvider: provider, symbols: [symbol] });
+    }
+    const rejectedCycle = e2Failure(await applyLayerDecision({ project: fixture.project, layer: "fsd",
+      request: fixture.request, contextToken: fsdDiscussion.contextToken, changes: cyclic,
+      includeChunks: initialFsdSources,
+    }), "SPEC_INVALID");
+    const cycleIssue = rejectedCycle.details?.issues.find(({ code }) => code === "DEPENDENCY_CYCLE");
+    expect(rejectedCycle.details?.effect).toBe("none");
+    expect(cycleIssue?.severity).toBe("block");
+    expect(cycleIssue?.message).toContain(E2_FSD_RESPONSIBILITY);
+    expect(cycleIssue?.message).toContain(E2_MIGRATION_SECONDARY);
+    expect(treeSnapshot(fixture.root)).toEqual(unchangedFsd);
     const unselectedResult = e2Failure(await applyLayerDecision({ project: fixture.project, layer: "fsd",
       request: fixture.request, contextToken: fsdDiscussion.contextToken,
       changes: unselected, includeChunks: initialFsdSources }), "SOURCE_MISSING");
@@ -5115,6 +5148,7 @@ describe("unit_model_manager", () => {
       project: fixture.project,
       version: { kind: "version", id: fixture.version },
     }), "read completed FSD migration");
+    expect(completedFsd.semantic.migration?.sourceEdges).toEqual(migration.sourceEdges);
     expect(completedFsd.semantic.chunks.some((chunk) =>
       completeFsdSources.includes(chunk.id))).toBe(false);
     expect(completedFsd.semantic.edges.every((edge) =>
@@ -5211,6 +5245,9 @@ describe("unit_model_manager", () => {
     expect(treeSnapshot(fixture.root)).toEqual(beforeIncompleteTdd);
     expect(fs.readFileSync(path.join(fixture.project.cwd, E2_MIGRATION_ARTIFACT))).toEqual(E2_MIGRATION_ARTIFACT_BYTES);
     expect(pendingLegacyFsds.map((issue) => issue.chunk)).toEqual(expect.arrayContaining([E2_LEGACY_FSD_A, E2_LEGACY_FSD_B]));
+    for (const id of [E2_LEGACY_FSD_A, E2_LEGACY_FSD_B]) {
+      expect(pendingLegacyFsds.filter((issue) => issue.chunk === id)).toHaveLength(1);
+    }
     expect(afterInitialDisposition.map((issue) => issue.chunk)).toContain(E2_LEGACY_FSD_B);
   });
 

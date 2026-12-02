@@ -16,6 +16,7 @@ import { executeOperation } from "../src/api/operations.js";
 import type { Decision, EvolutionDiscussionResult, GraphChanges } from "../src/api/types.js";
 import type { Specs } from "../src/doc-model/schemas.js";
 import { readRecords } from "../src/evidence/registry.js";
+import * as EvidenceRegistry from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import { confirmLayer } from "../src/new-model/model-manager.js";
@@ -1438,6 +1439,8 @@ describe("unit_layer_confirmation", () => {
     const prepared = vi.spyOn(VersionRecords, "prepareFinalConfirmation");
     const execute = vi.spyOn(Acceptance, "executeAcceptance");
     const evaluate = vi.spyOn(VersionRecords, "evaluateFinalInvocation");
+    const readRound = vi.spyOn(EvidenceRegistry, "readAcceptanceRound");
+    const readLedger = vi.spyOn(EvidenceRegistry, "readRecords");
     const bind = vi.spyOn(RepositoryHistory, "bindArtifactCommit");
     const save = vi.spyOn(VersionRecords, "saveFinalConfirmation");
     const readOutcome = async (index: number) => {
@@ -1501,6 +1504,28 @@ describe("unit_layer_confirmation", () => {
       expect(await readRecord()).toBeNull();
       expect(e2Git(fixture.root.root, ["rev-parse", "HEAD"])).toBe(docsStart);
 
+      const acceptedEvidence = retriedRound.evidence[0]!;
+      const paths = e2Data(await EvidenceRegistry.listRecordPaths({ ...input, kind: "acceptance" }), "read real evidence paths");
+      const evidenceFile = paths.find((file) => path.basename(file) === e2Sha256(acceptedEvidence.id) + ".json");
+      if (evidenceFile === undefined) throw new Error("The retained TEST result has no stored record");
+      const absoluteEvidencePath = path.join(input.project.cwd, evidenceFile);
+      const intactEvidence = fs.readFileSync(absoluteEvidencePath);
+      try {
+        fs.writeFileSync(absoluteEvidencePath, "{}");
+        const damaged = e2Failure(await confirmVersion(accepted), "SOURCE_INVALID");
+        expect(damaged.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+          expect.objectContaining({ code: "SOURCE_INVALID", file: evidenceFile }),
+        ]) });
+        expect(execute).toHaveBeenCalledTimes(2);
+        expect(evaluate).toHaveBeenCalledTimes(1);
+        expect(bind).toHaveBeenCalledTimes(1);
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(readConfirmationRuns(fixture)).toEqual(retriedTrace);
+        expect(e2Git(input.project.cwd, ["rev-parse", "HEAD"])).toBe(boundHead);
+      } finally {
+        fs.writeFileSync(absoluteEvidencePath, intactEvidence);
+      }
+
       const plain = e2Data(await confirmVersion(accepted), "confirm with ordinary result");
       expect(plain).not.toHaveProperty("observed");
       expect(plain).toMatchObject({ confirmed: true, version: input.version, binding: { hostCommit: boundHead, docsCommit: null },
@@ -1511,9 +1536,23 @@ describe("unit_layer_confirmation", () => {
       expect(await readPhase()).toMatchObject({ phase: "version-confirmed", confirmationToken: plain.confirmationToken, binding: plain.binding });
       expect(readConfirmationRuns(fixture)).toEqual([...retriedTrace, ...requiredRuns]);
 
-      const observed = e2Data(await confirmVersion({ ...accepted, includeObservation: true }), "confirm with invocation observation");
+      const historicalRecords = paths.filter((file) => path.posix.basename(path.posix.dirname(file)) === "records")
+        .map((file) => fs.realpathSync(path.join(input.project.cwd, file)));
+      expect(historicalRecords.length).toBeGreaterThan(0);
+      const observed = await (async () => {
+        const readFile = vi.spyOn(fs.promises, "readFile");
+        try {
+          const result = await confirmVersion({ ...accepted, includeObservation: true });
+          const historicalReads = readFile.mock.calls.filter(([file]) => typeof file === "string" &&
+            historicalRecords.some((old) => path.relative(old, file) === ""));
+          expect(historicalReads).toEqual([]);
+          return e2Data(result, "confirm with invocation observation");
+        } finally {
+          readFile.mockRestore();
+        }
+      })();
       const actual = await readOutcome(3);
-      const preparation: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[4]!.value;
+      const preparation: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[5]!.value;
       const gate = e2Data(preparation, "read design facts used by the same invocation");
       expect(gate.revoked).toBe(true);
       expect(gate.facts).toMatchObject({ view: { graph: { graphSchema: "ait-specgraph/2" }, documents: [] } });
@@ -1545,15 +1584,50 @@ describe("unit_layer_confirmation", () => {
       const fullTrace = [...retriedTrace, ...requiredRuns, ...requiredRuns];
       expect(readConfirmationRuns(fixture)).toEqual(fullTrace);
 
-      expect(prepared).toHaveBeenCalledTimes(5);
+      expect(prepared).toHaveBeenCalledTimes(6);
       expect(execute).toHaveBeenCalledTimes(4);
       expect(evaluate).toHaveBeenCalledTimes(3);
       expect(bind).toHaveBeenCalledTimes(3);
       expect(save).toHaveBeenCalledTimes(3);
-      for (let index = 0; index < 3; index++) {
-        const order = [prepared.mock.invocationCallOrder[index + 2]!, execute.mock.invocationCallOrder[index + 1]!,
-          evaluate.mock.invocationCallOrder[index]!, bind.mock.invocationCallOrder[index]!, save.mock.invocationCallOrder[index]!];
+      for (const [index, preparationIndex] of [2, 4, 5].entries()) {
+        const preparationOrder = prepared.mock.invocationCallOrder[preparationIndex]!;
+        const executeOrder = execute.mock.invocationCallOrder[index + 1]!;
+        const evaluateOrder = evaluate.mock.invocationCallOrder[index]!;
+        const bindOrder = bind.mock.invocationCallOrder[index]!;
+        const roundReads = readRound.mock.invocationCallOrder.flatMap((order, callIndex) =>
+          order > executeOrder && order < evaluateOrder ? [callIndex] : []);
+        expect(roundReads).toHaveLength(1);
+        const readIndex = roundReads[0]!;
+        expect(readRound.mock.calls[readIndex]).toEqual([{ ...input, purpose: "version.confirm" }]);
+        const ledgerResult: Awaited<ReturnType<typeof EvidenceRegistry.readAcceptanceRound>> = await readRound.mock.results[readIndex]!.value;
+        const ledger = e2Data(ledgerResult, "read the committed TEST round supplied to final evaluation");
+        const gateResult: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[preparationIndex]!.value;
+        const executionFacts = e2Data(gateResult, "read the original preparation facts").facts;
+        const evaluationInput = evaluate.mock.calls[index]![0];
+        expect(evaluationInput.facts).toBe(executionFacts);
+        expect(evaluationInput.outcome).toBe(await readOutcome(index + 1));
+        expect(evaluationInput.ledger).toBe(ledger);
+        expect(ledger).toMatchObject({ version: input.version, kind: "acceptance",
+          roundWindow: { purpose: "version.confirm" } });
+        const physicalRecords = new Map(ledger.records.map((record) => [record.id, record]));
+        if (index > 0) {
+          for (const earlier of (await readOutcome(index)).evidence) {
+            expect(physicalRecords.has(earlier.id)).toBe(false);
+          }
+        }
+        for (const evidence of evaluationInput.outcome.evidence) {
+          const record = physicalRecords.get(evidence.id);
+          if (record === undefined) throw new Error(`Execution ${evidence.id} was omitted from the committed TEST round`);
+          expect(ledger.activeIds).toContain(evidence.id);
+          expect(e2Sha256(record.payload)).toBe(record.payloadHash);
+          expect(JSON.parse(Buffer.from(record.payload).toString("utf8"))).toMatchObject({ evidence });
+        }
+        const order = [preparationOrder, executeOrder, readRound.mock.invocationCallOrder[readIndex]!,
+          evaluateOrder, bindOrder, save.mock.invocationCallOrder[index]!];
         expect(order).toEqual([...order].sort((left, right) => left - right));
+        expect(readLedger.mock.calls.filter(([request], callIndex) => request.kind === "acceptance" &&
+          readLedger.mock.invocationCallOrder[callIndex]! > executeOrder &&
+          readLedger.mock.invocationCallOrder[callIndex]! < bindOrder)).toEqual([]);
       }
       expect(execute).toHaveBeenLastCalledWith({ project: input.project, plan: gate.facts.plan, purpose: "version.confirm",
         facts: gate.facts.acceptanceFacts });
@@ -1570,6 +1644,8 @@ describe("unit_layer_confirmation", () => {
       prepared.mockRestore();
       execute.mockRestore();
       evaluate.mockRestore();
+      readRound.mockRestore();
+      readLedger.mockRestore();
       bind.mockRestore();
       save.mockRestore();
     }

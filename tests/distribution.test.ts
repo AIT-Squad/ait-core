@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { parse } from "yaml";
-import { createCoreApi } from "../src/index.js";
+import { createCoreApi as createSourceCoreApi } from "../src/index.js";
 import type { ApiResult, CoreApi } from "../src/index.js";
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { projectContext } from "../src/api/read-models.js";
@@ -11,14 +11,14 @@ import { normalizeTargetFile } from "../src/new-model/validator.js";
 import { bindSources, readRecords } from "../src/evidence/registry.js";
 import type { Manifest } from "../src/evidence/registry.js";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), owned = new Set<string>();
@@ -737,7 +737,7 @@ interface PackageLock {
 }
 
 function readJson<T>(file: string): T {
-  return JSON.parse(fs.readFileSync(path.join(ROOT, file), "utf8")) as T;
+  return JSON.parse(fs.readFileSync(path.resolve(ROOT, file), "utf8")) as T;
 }
 
 const manifest = readJson<PackageManifest>("package.json");
@@ -782,8 +782,97 @@ describe("module_delivery_dependency_lock_tests", () => {
   });
 });
 
-describe("independently governed public documentation", () => {
-const BIN = path.join(ROOT, "dist/src/bin.js");
+interface RoundPackage {
+  roundId: string;
+  version: string;
+  buildFingerprint: string;
+  tarball: string;
+  packageRoot: string;
+  pack: { filename: string; version: string; integrity: string; files: { path: string }[] };
+}
+
+function builtArtifacts(directory: string, relative = ""): string[] {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const name = path.posix.join(relative, entry.name);
+    if (entry.isDirectory()) return builtArtifacts(path.join(directory, entry.name), name);
+    if (!entry.isFile() || !name.endsWith(".ts") || name.endsWith(".d.ts")) return [];
+    return [".js", ".d.ts"].map((extension) => "dist/src/" + name.slice(0, -3) + extension);
+  });
+}
+
+function roundPackage(): RoundPackage | undefined {
+  const requestedRound = process.env.AIT_ACCEPTANCE_ROUND_ID;
+  const requestedDirectory = process.env.AIT_ACCEPTANCE_PACKAGE_DIR;
+  const explicit = requestedRound !== undefined || requestedDirectory !== undefined;
+  if (explicit && (!requestedRound || !requestedDirectory || !path.isAbsolute(requestedDirectory))) {
+    throw new Error("The acceptance package requires a round ID and an absolute package directory");
+  }
+  const directory = requestedDirectory ?? path.join(ROOT, "dist", ".ait-acceptance-package");
+  const ready = path.join(directory, "package.json");
+  if (!explicit && !fs.existsSync(ready)) return undefined;
+
+  const record = readJson<RoundPackage>(ready);
+  expect(record.roundId).toBeTypeOf("string");
+  expect(record.roundId).not.toBe("");
+  if (requestedRound !== undefined) expect(record.roundId).toBe(requestedRound);
+  expect(record.version).toBe(manifest.version);
+  expect(record.pack.version).toBe(record.version);
+  expect(record.pack.filename).toBe(manifest.name + "-" + manifest.version + ".tgz");
+  for (const file of [record.tarball, record.packageRoot]) {
+    expect(path.isAbsolute(file), file).toBe(true);
+    const relative = path.relative(directory, file);
+    expect(relative !== "" && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative), file).toBe(true);
+  }
+  expect(path.basename(record.tarball)).toBe(record.pack.filename);
+  expect(fs.lstatSync(record.tarball).isFile()).toBe(true);
+  expect(fs.lstatSync(record.packageRoot).isDirectory()).toBe(true);
+  const tarball = fs.readFileSync(record.tarball);
+  expect(record.pack.integrity).toBe("sha512-" + createHash("sha512").update(tarball).digest("base64"));
+
+  const packaged = new Set(record.pack.files.map((file) => file.path));
+  const installedFingerprint = createHash("sha256"), buildFingerprint = createHash("sha256");
+  for (const artifact of builtArtifacts(path.join(ROOT, "src")).sort()) {
+    expect(packaged.has(artifact), artifact).toBe(true);
+    for (const [root, digest] of [[record.packageRoot, installedFingerprint], [ROOT, buildFingerprint]] as const) {
+      const bytes = fs.readFileSync(path.join(root, artifact));
+      digest.update(JSON.stringify([artifact, bytes.length])).update(bytes);
+    }
+  }
+  expect(installedFingerprint.digest("hex")).toBe(record.buildFingerprint);
+  expect(buildFingerprint.digest("hex")).toBe(record.buildFingerprint);
+  for (const artifact of ["package.json", "README.md", "docs/node-api.md", "docs/cli.md"]) {
+    expect(packaged.has(artifact), artifact).toBe(true);
+    const file = path.join(record.packageRoot, artifact);
+    expect(hash(fs.readFileSync(file)), artifact).toBe(hash(fs.readFileSync(path.join(ROOT, artifact))));
+    expect(fs.statSync(file).mode & 0o222, file).toBe(0);
+  }
+  for (const file of [record.tarball, path.join(record.packageRoot, "dist/src/index.js"), path.join(record.packageRoot, "dist/src/bin.js")]) {
+    expect(fs.statSync(file).mode & 0o222, file).toBe(0);
+  }
+  return record;
+}
+
+function registerDocumentationSuites(): void {
+let installed = ROOT;
+let BIN = path.join(ROOT, "dist/src/bin.js");
+let createCoreApi = createSourceCoreApi;
+
+async function prepareDocumentationPackage(): Promise<void> {
+  const release = roundPackage();
+  if (release === undefined) {
+    console.info(JSON.stringify({ documentationPackage: { version: manifest.version, packageRoot: ROOT, mode: "standalone-build" } }));
+    return;
+  }
+  installed = fs.realpathSync(release.packageRoot);
+  const entry = fs.realpathSync(path.join(installed, manifest.main!));
+  BIN = fs.realpathSync(path.join(installed, manifest.bin!.ait!));
+  const api = await import(/* @vite-ignore */ pathToFileURL(entry).href) as Pick<typeof import("../src/index.js"), "createCoreApi" | "dispatch">;
+  expect(Object.keys(api).sort()).toEqual(expectedRuntime);
+  createCoreApi = api.createCoreApi;
+  console.info(JSON.stringify({ documentationPackage: { roundId: release.roundId, version: release.version,
+    buildFingerprint: release.buildFingerprint, packageRoot: installed, nodeEntry: entry, cliEntry: BIN,
+    tarball: release.tarball, integrity: release.pack.integrity, node: process.version } }));
+}
 
 const DOCS = ["docs/node-api.md", "docs/cli.md"] as const;
 
@@ -794,8 +883,6 @@ let documentationTestTimedOut = false;
 function assertDocumentationFixtureActive(): void {
   if (documentationTestTimedOut) throw new Error("Prior documentation timeout retained its original child and environment; later actions cannot replace them");
 }
-
-beforeEach(() => { assertDocumentationFixtureActive(); });
 
 const initialCwd = process.cwd();
 
@@ -808,7 +895,7 @@ const hash = (value: string | Buffer): string => createHash("sha256").update(val
 const source = (file: string): string => fs.readFileSync(path.join(ROOT, file), "utf8");
 
 function document(file: typeof DOCS[number]): string {
-  const bytes = fs.readFileSync(path.join(ROOT, file));
+  const bytes = fs.readFileSync(path.join(installed, file));
   expect(bytes.length, `${file} must contain the reference document`).toBeGreaterThan(0);
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n/g, "\n");
 }
@@ -894,20 +981,27 @@ function client(cwd: string): CoreApi {
   try { return createCoreApi(); } finally { process.chdir(previous); }
 }
 
-function fixtureDirectory(): string {
+function documentationConsumer(): string {
   assertDocumentationFixtureActive();
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "ait-documentation-含空格-")), cwd = path.join(base, "project");
+  temporary.add(path.resolve(base));
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(path.join(cwd, "node_modules"));
+  const packageLink = path.join(cwd, "node_modules/ait-core");
+  fs.symlinkSync(installed, packageLink, process.platform === "win32" ? "junction" : "dir");
+  expect(fs.realpathSync(packageLink)).toBe(fs.realpathSync(installed));
+  return cwd;
+}
+
+function fixtureDirectory(): string {
+  const cwd = documentationConsumer();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ait-dh-"));
-  temporary.add(path.resolve(base)); temporary.add(path.resolve(home)); fs.mkdirSync(cwd);
+  temporary.add(path.resolve(home));
   fs.writeFileSync(path.join(home, "gitconfig"), "[user]\n\tname = Documentation Test\n\temail = docs@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n", "utf8");
   for (const key of isolatedEnvironmentKeys) delete process.env[key];
   Object.assign(process.env, { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
     GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
     GIT_AUTHOR_NAME: "Documentation Test", GIT_AUTHOR_EMAIL: "docs@example.invalid", GIT_COMMITTER_NAME: "Documentation Test", GIT_COMMITTER_EMAIL: "docs@example.invalid" });
-  fs.mkdirSync(path.join(cwd, "node_modules"));
-  // Installed-package coverage belongs to dogfood.test.ts; this fixture still
-  // resolves the documented bare import through the package's actual exports.
-  fs.symlinkSync(ROOT, path.join(cwd, "node_modules/ait-core"), process.platform === "win32" ? "junction" : "dir");
   fs.mkdirSync(path.join(cwd, "scratch"));
   fs.writeFileSync(path.join(cwd, ".gitignore"), "project-docs/\nnode_modules/\nscratch/\n");
   execFileSync("git", ["init", "--initial-branch=main", "--template="], { cwd, windowsHide: true, stdio: "pipe" });
@@ -917,33 +1011,37 @@ function fixtureDirectory(): string {
   return cwd;
 }
 
-afterEach((context) => {
-  const timedOut = context.task.result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
-  if (timedOut || context.task.result?.state === "fail") {
-    const diagnostic = fs.mkdtempSync(path.join(os.tmpdir(), "ait-documentation-retained-"));
-    fs.writeFileSync(path.join(diagnostic, "retained-test-result.json"), JSON.stringify({
-      test: context.task.name, timedOut, roots: [...temporary], retained: true,
-      errors: context.task.result?.errors?.map((error) => error.message) ?? [],
-    }, null, 2) + "\n");
-    console.error(JSON.stringify({ documentationTest: context.task.name, timedOut, diagnostic, retainedRoots: [...temporary] }));
-    if (timedOut) documentationTestTimedOut = true;
-  }
-  // Keep the original HOME/cwd until the isolated test process ends; a timeout
-  // is not the child-process close event or a settled original callback.
-  if (documentationTestTimedOut) return;
-  process.chdir(initialCwd);
-  for (const [key, value] of initialEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-  for (const cwd of temporary) {
-    const relative = path.relative(path.resolve(os.tmpdir()), cwd);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)
-      || path.dirname(relative) !== "." || !/^(?:ait-documentation-|ait-dh-)/.test(path.basename(cwd))) {
-      throw new Error(`Refusing unsafe fixture cleanup: ${cwd}`);
+function registerDocumentationFixtureHooks(): void {
+  beforeAll(prepareDocumentationPackage);
+  beforeEach(() => { assertDocumentationFixtureActive(); });
+  afterEach((context) => {
+    const timedOut = context.task.result?.errors?.some((error) => /timed out|timeout of/i.test(error.message)) ?? false;
+    if (timedOut || context.task.result?.state === "fail") {
+      const diagnostic = fs.mkdtempSync(path.join(os.tmpdir(), "ait-documentation-retained-"));
+      fs.writeFileSync(path.join(diagnostic, "retained-test-result.json"), JSON.stringify({
+        test: context.task.name, timedOut, roots: [...temporary], retained: true,
+        errors: context.task.result?.errors?.map((error) => error.message) ?? [],
+      }, null, 2) + "\n");
+      console.error(JSON.stringify({ documentationTest: context.task.name, timedOut, diagnostic, retainedRoots: [...temporary] }));
+      if (timedOut) documentationTestTimedOut = true;
     }
-    if (context.task.result?.state === "fail") console.error(JSON.stringify({ documentationFixture: cwd, retained: true }));
-    else fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-  temporary.clear();
-});
+    // Keep the original HOME/cwd until the isolated test process ends; a timeout
+    // is not the child-process close event or a settled original callback.
+    if (documentationTestTimedOut) return;
+    process.chdir(initialCwd);
+    for (const [key, value] of initialEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    for (const cwd of temporary) {
+      const relative = path.relative(path.resolve(os.tmpdir()), cwd);
+      if (!relative || relative.startsWith("..") || path.isAbsolute(relative)
+        || path.dirname(relative) !== "." || !/^(?:ait-documentation-|ait-dh-)/.test(path.basename(cwd))) {
+        throw new Error(`Refusing unsafe fixture cleanup: ${cwd}`);
+      }
+      if (context.task.result?.state === "fail") console.error(JSON.stringify({ documentationFixture: cwd, retained: true }));
+      else fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    temporary.clear();
+  });
+}
 
 interface ProcessResult { status: number | null; stdout: string; stderr: string }
 
@@ -1021,6 +1119,8 @@ async function initialized(historical = false): Promise<{ cwd: string; core: Cor
   const cwd = fixtureDirectory();
   const core = client(cwd);
   unwrap(await core.project.init({ name: "demo" }));
+  const wrapper = path.join(cwd, "project-docs/.ait", process.platform === "win32" ? "ait-cli.cmd" : "ait-cli");
+  expect(fs.readFileSync(wrapper, "utf8")).toContain(BIN);
   if (historical) seedHistoricalGraph(cwd);
   return { cwd, core };
 }
@@ -1055,7 +1155,7 @@ function replaceHistoricalPayload(cwd: string, relativeIndex: string, id: string
   const envelope = JSON.parse(fs.readFileSync(recordFile, "utf8")) as {
     record: { id: string; payloadBase64: string; payloadHash: string; manifest: Manifest };
   };
-  const index = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { records: { id: string; sha256: string }[] };
+  const index = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { records: { id: string; sha256: string; round?: object }[] };
   const entries = index.records.filter((entry) => entry.id === id);
   expect(envelope.record.id).toBe(id);
   expect(entries).toHaveLength(1);
@@ -1070,6 +1170,7 @@ function replaceHistoricalPayload(cwd: string, relativeIndex: string, id: string
     if (!binding.ok) throw new Error(binding.code + ": " + binding.error);
     manifest.fingerprint = binding.data.fingerprint;
     manifest.sources = sources;
+    delete entries[0]!.round;
   }
   // Keep the canonical key order of the stored envelope and index when rebinding their bytes.
   const envelopeBytes = Buffer.from(JSON.stringify(envelope) + "\n");
@@ -1870,6 +1971,9 @@ function apiMethods(): Map<string, string[]> {
   return expected;
 }
 
+describe("independently governed public documentation", () => {
+  registerDocumentationFixtureHooks();
+
   it("keeps each UTF-8 reference owned by exactly one effective TDD with an FSD details parent", async () => {
     for (const file of DOCS) expect(document(file)).toMatch(/^# .+参考/m);
     const before = metadataBytes(ROOT), project = projectContext(resolveProjectRoot(ROOT));
@@ -1954,8 +2058,20 @@ function apiMethods(): Map<string, string[]> {
     ].map((fragments) => fragments.map(exampleContaining));
     const shared = new Set(groups.flat());
     const standalone = [...examples.filter((example) => !shared.has(example)), ...groups.map((group) => withDocumentedImports(...group))];
-    const config = ts.readConfigFile(path.join(ROOT, "tsconfig.json"), ts.sys.readFile), options = ts.parseJsonConfigFileContent(config.config, ts.sys, ROOT).options;
-    const virtual = new Map(standalone.map((example, index) => [path.join(ROOT, "tests", `documentation-example-${index}.mts`), example]));
+    const cwd = documentationConsumer();
+    // NodeNext finds the installed package through the consumer's node_modules and exports.
+    fs.symlinkSync(path.join(ROOT, "node_modules/@types"), path.join(cwd, "node_modules/@types"), process.platform === "win32" ? "junction" : "dir");
+    const config = ts.readConfigFile(path.join(ROOT, "tsconfig.json"), ts.sys.readFile);
+    expect(config.error).toBeUndefined();
+    const { options, errors } = ts.convertCompilerOptionsFromJson(config.config.compilerOptions, cwd);
+    expect(errors).toEqual([]);
+    const files: string[] = [];
+    const writeExample = (name: string, contents: string): void => {
+      const file = path.join(cwd, name);
+      fs.writeFileSync(file, contents, "utf8");
+      files.push(file);
+    };
+    for (const [index, example] of standalone.entries()) writeExample(`documentation-example-${index}.mts`, example);
     const rootTokenOverloads = `
 async function checkRootToken(core: CoreApi) {
   const delivery = await core.delivery.prepare({ tddRootId: "actual-root" });
@@ -1975,14 +2091,15 @@ async function checkRootToken(core: CoreApi) {
 `;
     for (const [index, file] of DOCS.entries()) {
       const types = referenceTypes(file);
-      virtual.set(path.join(ROOT, "tests", `documentation-reference-${index}.mts`), index === 0 ? types + rootTokenOverloads : types);
+      writeExample(`documentation-reference-${index}.mts`, index === 0 ? types + rootTokenOverloads : types);
     }
-    virtual.set(path.join(ROOT, "tests", "documentation-public-root-token.mts"), 'import type { CoreApi } from "ait-core";\n' + rootTokenOverloads);
-    const host = ts.createCompilerHost(options), read = host.readFile.bind(host), exists = host.fileExists.bind(host);
-    host.readFile = (file) => virtual.get(path.normalize(file)) ?? read(file); host.fileExists = (file) => virtual.has(path.normalize(file)) || exists(file);
-    host.getSourceFile = (file, version) => { const text = host.readFile(file); return text === undefined ? undefined : ts.createSourceFile(file, text, version, true); };
-    const program = ts.createProgram([...virtual.keys()], { ...options, noEmit: true }, host), diagnostics = ts.getPreEmitDiagnostics(program);
-    expect(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCanonicalFileName: (file) => file, getCurrentDirectory: () => ROOT, getNewLine: () => "\n" })).toBe("");
+    writeExample("documentation-public-root-token.mts", 'import type { CoreApi } from "ait-core";\n' + rootTokenOverloads);
+    const compilerOptions = { ...options, noEmit: true };
+    const host = ts.createCompilerHost(compilerOptions);
+    host.getCurrentDirectory = () => cwd;
+    const program = ts.createProgram(files, compilerOptions, host);
+    const diagnostics = ts.getPreEmitDiagnostics(program);
+    expect(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCanonicalFileName: (file) => file, getCurrentDirectory: () => cwd, getNewLine: () => "\n" })).toBe("");
   }, 30_000);
 
   it("runs the documented package import and graph/summary examples in an isolated project", async () => {
@@ -2010,6 +2127,66 @@ console.log('DOC_RESULT='+JSON.stringify({neighbors,summary:unwrap(await api.sea
     }
     expect(unwrap(await core.search.baselineSummary()).items).toEqual([]); expect(metadataBytes(cwd)).toEqual(before);
   }, 300_000);
+
+  it("executes every documented baseline-summary form and preserves JSON/YAML projections, nulls and baseline-only scope", async () => {
+    const { cwd, core } = await initialized(true);
+    expect(unwrap(await core.version.create({ version: "v0.13" })).graph_schema).toBe("ait-specgraph/1");
+    const request = "活动版本需求不会被基线摘要提前接受", id = "[PRD]-summary";
+    const context = unwrap(await core.prd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }));
+    if (context.mode !== "discussion-context") throw new Error("Expected actual analysis");
+    unwrap(await core.prd.create({ id, contextToken: context.context_token, evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request,
+      decisions: [{ id, action: "add", reason: "建立活动规格", content: `<!-- @id:${id} -->\n## 仅活动版本\n完整根范围。\n`, placement: { file: `prd/${id}.md`, after_chunk: null } }],
+      graph: { nodes: { set: [{ id, file: `prd/${id}.md`, layer: "prd", containing_chunk: null, role: "root" }], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } } } }));
+    const before = metadataBytes(cwd);
+    for (const args of [[], ["--scope", "prd"], ["--scope", "all"], ["--format", "json"], ["--scope", "prd", "--format", "json"], ["--scope", "all", "--format", "yaml"]]) {
+      const actual = await run(cwd, [BIN, "baseline-summary", ...args]); expect(actual.status).toBe(0);
+      const expected = unwrap(await core.search.baselineSummary(args.includes("prd") ? { scope: "prd" } : undefined)).items;
+      expect(expected).toEqual([]);
+      if (args.includes("json")) expect(parseEnvelope(actual)).toEqual({ ok: true, data: expected }); else { expect(parse(actual.stdout)).toEqual(expected); progress(actual); }
+    }
+    expect(metadataBytes(cwd)).toEqual(before);
+    // Deliberate corruption is a negative source fixture, not successful setup.
+    fs.writeFileSync(path.join(cwd, "project-docs/.meta/chunks-index.yaml"), "chunks: [\n");
+    const actual = await run(cwd, [BIN, "baseline-summary"]); expect(actual.status).toBe(1); expect(parseEnvelope(actual)).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+  }, 180_000);
+
+  it("checks documented defaults, rejected cancellation/legacy inputs and outer-success semantics against running interfaces", async () => {
+    const { cwd, core } = await initialized(), before = metadataBytes(cwd), gitBefore = repositoryBytes(cwd);
+    const policy = unwrap(await core.governance.getPolicy());
+    expect(policy.capabilities).toMatchObject({ chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1 });
+    const cliPolicy = await run(cwd, [BIN, "version", "status", "--capabilities"]);
+    expect(cliPolicy.status).toBe(0);
+    expect(parseEnvelope(cliPolicy)).toEqual({ ok: true, data: policy });
+    expect(unwrap(await core.graph.query({ target: "[PRD]-absent" })).direction).toBe("both");
+    expect(unwrap(await core.graph.query({ target: "[PRD]-absent", rels: [] })).edges).toEqual([]);
+    expect(unwrap(await core.search.baselineSummary()).scope).toBe("all");
+    expect(await core.search.query({ query: "demo" })).toEqual(await core.search.query({ query: "demo", scope: "baseline", regexp: false }));
+    expect(await core.acceptance.run()).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+    expect(await core.state.get()).toMatchObject({ ok: false, code: "NO_VERSION" });
+    const historicalInput = { version: "v0.1", recoveryId: "historical-record" };
+    expect(await Reflect.apply(core.version.inspect, core.version, [historicalInput])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    for (const input of [{ target: "x", direction: "from" }, { target: "x", signal: null }, { target: "x", cancel: true }]) expect(await Reflect.apply(core.graph.query, core.graph, [input])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    for (const input of [{ signal: null }, { cancel: true }]) expect(() => Reflect.apply(createCoreApi, undefined, [input])).toThrow(/未知参数/);
+    for (const args of [["deps", "x", "--direction", "from"], ["state", "--cancel"], ["version", "status", "--capabilities", "--inspect"], ["version", "status", "v0.1", "--inspect", "--recovery-id", "historical-record"]]) {
+      const actual = await run(cwd, [BIN, ...args]); expect(actual.status).toBe(1); expect(parseEnvelope(actual)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    }
+    const guard = core.guard.evaluate({ toolName: "write", input: { path: "project-docs/docs/prd/demo.md" } }); expect(guard).not.toBeInstanceOf(Promise); expect(unwrap(guard).decision).toBe("block");
+    expect(metadataBytes(cwd)).toEqual(before);
+    expect(repositoryBytes(cwd)).toEqual(gitBefore);
+  }, 180_000);
+
+  it("requires a configured acceptance plan after an active version exists", async () => {
+    const { cwd, core } = await initialized();
+    unwrap(await core.version.create({ version: "v0.1" }));
+    const before = metadataBytes(cwd), gitBefore = repositoryBytes(cwd);
+    expect(await core.acceptance.run()).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED" });
+    expect(metadataBytes(cwd)).toEqual(before);
+    expect(repositoryBytes(cwd)).toEqual(gitBefore);
+  }, 120_000);
+});
+
+describe("module_delivery_docs_lifecycle", () => {
+  registerDocumentationFixtureHooks();
 
   it("executes the complete Node example and its sparse Node and CLI requests with actual confirmation evidence", async () => {
     const { cwd } = await initialized(true);
@@ -2137,17 +2314,38 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
     expect(fs.existsSync(logRef)).toBe(false);
     expect(acceptance.evidence.map((item) => item.evidence_id).sort()).toEqual([...actual.firstConfirmation.evidenceIds].sort());
     const roundSourceIds = new Set<string>();
+    const roundBindingIds = new Set<string>();
+    const finalExecutions = new Map(acceptance.evidence.map((item) => [item.run_id, item.evidence_id]));
+    const originalRecords = new Map(ledger.records.map((record) => [record.id, record]));
     // Convert the full final round together so the legacy archive retains every execution ID.
     const archivedPayloads = new Map(acceptance.evidence.map((item) => {
-      const original = ledger.records.find((record) => record.id === item.evidence_id);
+      const original = originalRecords.get(item.evidence_id);
       if (original === undefined) throw new Error("Missing acceptance execution " + item.evidence_id);
       const carrier = JSON.parse(Buffer.from(original.payload).toString("utf8")) as {
         schema: string;
         evidence: { id: string; runId: string; logRef: string | null };
         command: object;
         materialFingerprint: string;
+        roundBinding: { recordId: string; payloadHash: string };
+        prerequisites: { runId: string; recordId: string; payloadHash: string }[];
       };
-      expect(Object.keys(carrier).sort()).toEqual(["command", "evidence", "materialFingerprint", "schema"]);
+      expect(Object.keys(carrier).sort()).toEqual(["command", "evidence", "materialFingerprint", "prerequisites", "roundBinding", "schema"]);
+      const binding = originalRecords.get(carrier.roundBinding.recordId);
+      if (binding === undefined) throw new Error("Missing shared acceptance round " + carrier.roundBinding.recordId);
+      expect(carrier.roundBinding.payloadHash).toBe(binding.payloadHash);
+      expect(JSON.parse(Buffer.from(binding.payload).toString("utf8"))).toMatchObject({
+        schema: "ait-acceptance-round/1", roundId: binding.id, purpose: "version.confirm", codeFingerprint: actual.firstConfirmation.codeFingerprint,
+      });
+      roundBindingIds.add(binding.id);
+      const prerequisites = new Set<string>();
+      for (const reference of carrier.prerequisites) {
+        expect(prerequisites.has(reference.runId)).toBe(false);
+        prerequisites.add(reference.runId);
+        expect(reference.recordId).toBe(finalExecutions.get(reference.runId));
+        expect(reference.payloadHash).toBe(originalRecords.get(reference.recordId)?.payloadHash);
+      }
+      if (item.run_id === "module_root") expect(prerequisites.has("module_leaf")).toBe(true);
+      if (item.run_id === "module_leaf") expect(prerequisites.has("unit_greeting")).toBe(true);
       expect(carrier.schema).toBe("ait-acceptance-result/1");
       expect(carrier.evidence).toMatchObject({ id: item.evidence_id, runId: item.run_id, logRef: null });
       expect(carrier.evidence).not.toHaveProperty("attempt");
@@ -2175,6 +2373,7 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
       return [item.evidence_id, { current: carrier.evidence, payload }] as const;
     }));
     expect(roundSourceIds.size).toBe(1);
+    expect(roundBindingIds.size).toBe(1);
     const legacyUnit = archivedPayloads.get(id)!;
 
     const confirmationFile = path.join(project.metaRoot, "spec-confirmations", version + ".json");
@@ -2535,59 +2734,7 @@ console.log('DOC_RESULT='+JSON.stringify(owners.map(({id,kind,target})=>({id,kin
     ]);
   }, 300_000);
 
-  it("executes every documented baseline-summary form and preserves JSON/YAML projections, nulls and baseline-only scope", async () => {
-    const { cwd, core } = await initialized(true);
-    expect(unwrap(await core.version.create({ version: "v0.13" })).graph_schema).toBe("ait-specgraph/1");
-    const request = "活动版本需求不会被基线摘要提前接受", id = "[PRD]-summary";
-    const context = unwrap(await core.prd.create({ id, evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }));
-    if (context.mode !== "discussion-context") throw new Error("Expected actual analysis");
-    unwrap(await core.prd.create({ id, contextToken: context.context_token, evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request,
-      decisions: [{ id, action: "add", reason: "建立活动规格", content: `<!-- @id:${id} -->\n## 仅活动版本\n完整根范围。\n`, placement: { file: `prd/${id}.md`, after_chunk: null } }],
-      graph: { nodes: { set: [{ id, file: `prd/${id}.md`, layer: "prd", containing_chunk: null, role: "root" }], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } } } }));
-    const before = metadataBytes(cwd);
-    for (const args of [[], ["--scope", "prd"], ["--scope", "all"], ["--format", "json"], ["--scope", "prd", "--format", "json"], ["--scope", "all", "--format", "yaml"]]) {
-      const actual = await run(cwd, [BIN, "baseline-summary", ...args]); expect(actual.status).toBe(0);
-      const expected = unwrap(await core.search.baselineSummary(args.includes("prd") ? { scope: "prd" } : undefined)).items;
-      expect(expected).toEqual([]);
-      if (args.includes("json")) expect(parseEnvelope(actual)).toEqual({ ok: true, data: expected }); else { expect(parse(actual.stdout)).toEqual(expected); progress(actual); }
-    }
-    expect(metadataBytes(cwd)).toEqual(before);
-    // Deliberate corruption is a negative source fixture, not successful setup.
-    fs.writeFileSync(path.join(cwd, "project-docs/.meta/chunks-index.yaml"), "chunks: [\n");
-    const actual = await run(cwd, [BIN, "baseline-summary"]); expect(actual.status).toBe(1); expect(parseEnvelope(actual)).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-  }, 180_000);
-
-  it("checks documented defaults, rejected cancellation/legacy inputs and outer-success semantics against running interfaces", async () => {
-    const { cwd, core } = await initialized(), before = metadataBytes(cwd), gitBefore = repositoryBytes(cwd);
-    const policy = unwrap(await core.governance.getPolicy());
-    expect(policy.capabilities).toMatchObject({ chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1 });
-    const cliPolicy = await run(cwd, [BIN, "version", "status", "--capabilities"]);
-    expect(cliPolicy.status).toBe(0);
-    expect(parseEnvelope(cliPolicy)).toEqual({ ok: true, data: policy });
-    expect(unwrap(await core.graph.query({ target: "[PRD]-absent" })).direction).toBe("both");
-    expect(unwrap(await core.graph.query({ target: "[PRD]-absent", rels: [] })).edges).toEqual([]);
-    expect(unwrap(await core.search.baselineSummary()).scope).toBe("all");
-    expect(await core.search.query({ query: "demo" })).toEqual(await core.search.query({ query: "demo", scope: "baseline", regexp: false }));
-    expect(await core.acceptance.run()).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
-    expect(await core.state.get()).toMatchObject({ ok: false, code: "NO_VERSION" });
-    const historicalInput = { version: "v0.1", recoveryId: "historical-record" };
-    expect(await Reflect.apply(core.version.inspect, core.version, [historicalInput])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    for (const input of [{ target: "x", direction: "from" }, { target: "x", signal: null }, { target: "x", cancel: true }]) expect(await Reflect.apply(core.graph.query, core.graph, [input])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    for (const input of [{ signal: null }, { cancel: true }]) expect(() => Reflect.apply(createCoreApi, undefined, [input])).toThrow(/未知参数/);
-    for (const args of [["deps", "x", "--direction", "from"], ["state", "--cancel"], ["version", "status", "--capabilities", "--inspect"], ["version", "status", "v0.1", "--inspect", "--recovery-id", "historical-record"]]) {
-      const actual = await run(cwd, [BIN, ...args]); expect(actual.status).toBe(1); expect(parseEnvelope(actual)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    }
-    const guard = core.guard.evaluate({ toolName: "write", input: { path: "project-docs/docs/prd/demo.md" } }); expect(guard).not.toBeInstanceOf(Promise); expect(unwrap(guard).decision).toBe("block");
-    expect(metadataBytes(cwd)).toEqual(before);
-    expect(repositoryBytes(cwd)).toEqual(gitBefore);
-  }, 180_000);
-
-  it("requires a configured acceptance plan after an active version exists", async () => {
-    const { cwd, core } = await initialized();
-    unwrap(await core.version.create({ version: "v0.1" }));
-    const before = metadataBytes(cwd), gitBefore = repositoryBytes(cwd);
-    expect(await core.acceptance.run()).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED" });
-    expect(metadataBytes(cwd)).toEqual(before);
-    expect(repositoryBytes(cwd)).toEqual(gitBefore);
-  }, 120_000);
 });
+}
+
+registerDocumentationSuites();

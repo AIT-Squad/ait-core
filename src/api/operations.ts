@@ -9,7 +9,6 @@ import { ensureWithin, normalizePath } from "../foundation/io.js";
 import { reportProgress } from "../foundation/progress.js";
 import { ProjectRootError, resolveProjectRoot, type ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
-import { readConfiguration } from "../foundation/config.js";
 import { IndexManager, isLegacyIndexRebuildPreflightFailure } from "../indexing/index-manager.js";
 import type { CreateOpts, DocLayer } from "../new-model/model-manager.js";
 import type * as Protocol from "../protocol/types.js";
@@ -1740,24 +1739,16 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   }
   if (operation === "version.merge") {
     const value = parsed as Public.VersionMutationInput;
-    const record = take(await Lifecycle.readFinalConfirmation({ project, version: value.version }));
-    if (record === null) {
-      const selected = take(await Lifecycle.readVersionHeader({ project, version: value.version }));
-      if (selected.merged) return rejected("PHASE_NOT_OPEN", "Merged version history is read-only");
-      return rejected("CONFIRMATION_REQUIRED", "Final confirmation is missing");
-    }
-    const configuration = take(await readConfiguration({ project, profile: "spec-evolution/1" }));
-    const generation: Public.GenerationVerification = {
-      enforcement: configuration.configuredPolicy.generationReceipts, passed: true, findings: [],
-    };
     const owner = await import("../versioning/merge-engine.js");
     execution.effectsPossible = true;
-    const result = take(await owner.mergeVersion({ project, version: value.version, accepted: true,
-      confirmationToken: record.result.confirmationToken }));
+    const result = take(await owner.mergeVersionWithConfirmation({ project, version: value.version, accepted: true }));
+    const generation: Public.GenerationVerification = {
+      enforcement: result.generationEnforcement, passed: true, findings: [],
+    };
     return { version: result.version, merged_chunks: result.mergedChunks, commit: result.binding.docsCommit,
       git: result.binding.docsCommit === null ? "unavailable" : "committed", tag_created: result.binding.docsAnchor !== null,
       plan_fingerprint: result.revision, generation_receipts: generation,
-      warnings: record.result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding) };
+      warnings: result.confirmation.result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding) };
   }
   if (operation === "version.revert") {
     const value = parsed as Public.VersionRevertInput, scope = value.rollback ?? { kind: "version" as const };

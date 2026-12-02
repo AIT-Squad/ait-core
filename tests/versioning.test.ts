@@ -3715,6 +3715,33 @@ async function e2WithFixtureHome<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+async function observeVersionReads<T>(root: string, action: () => Promise<T>) {
+  const reads = vi.spyOn(fsDefault.promises, "readFile");
+  const opens = vi.spyOn(fsDefault.promises, "open");
+  const syncReads = vi.spyOn(fsDefault, "readFileSync");
+  const syncOpens = vi.spyOn(fsDefault, "openSync");
+  syncBuiltinESMExports();
+  try {
+    const result = await action();
+    const paths = [reads, opens, syncReads, syncOpens].flatMap((spy) => spy.mock.calls.flatMap(([file]) => {
+      const absolute = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString("utf8") : file;
+      return typeof absolute === "string" ? [path.relative(root, path.resolve(root, absolute)).split(path.sep).join("/")] : [];
+    }));
+    return { result, paths };
+  } finally {
+    syncOpens.mockRestore(); syncReads.mockRestore(); opens.mockRestore(); reads.mockRestore();
+    syncBuiltinESMExports();
+  }
+}
+
+function versionSpecBodyReads(paths: readonly string[]): string[] {
+  return paths.filter((file) => /^project-docs\/(?:(?:docs|versions\/v\d+\.\d+)\/(?:prd|fsd|tdd)\/|\.meta\/spec-lifecycle\/v\d+\.\d+\/documents\/).+\.md$/iu.test(file));
+}
+
+function acceptanceRecordPath(version: string, id: string): string {
+  return "project-docs/.meta/evidence/" + version + "/acceptance/records/" + e2Sha256(id) + ".json";
+}
+
 function versioningEntrypoint(): Parameters<typeof initializeProject>[0]["entrypoint"] {
   const manifest = JSON.parse(fs.readFileSync(path.join(e4OriginalRoot, "package.json"), "utf8")) as { bin: { ait: string } };
   return { nodePath: process.execPath, binPath: path.resolve(e4OriginalRoot, manifest.bin.ait) };
@@ -5620,12 +5647,36 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
       e4ExpectFullPass(plan, confirmed.acceptance, independent.evidence);
       e4ExpectProcesses(fixture, events, plan);
       const beforeMerge = e4ReadEvents(fixture);
-      const result = e4Data(await mergeVersion({ project: fixture.project, version: second, accepted: true,
-        confirmationToken: confirmed.confirmationToken }), "actual changed second merge");
+      const beforeDocs = treeDigest(fixture.root.docs);
+      const editedSpecs = [e4SiblingPrdFile, beta.file, betaImplementation.file, beta.testFile];
+      const permittedReads = new Set(editedSpecs.flatMap((file) => ["project-docs/docs/" + file,
+        "project-docs/versions/" + second + "/" + file]));
+      const { result: publicMerge, paths } = await observeVersionReads(fixture.base,
+        () => executeOperation(fixture.base, "version.merge", { version: second }));
+      expect(paths.filter((file) => file === "project-docs/.meta/spec-confirmations/" + second + ".json")).toHaveLength(1);
+      const earlierRuns = independent.evidence.map(({ id }) => acceptanceRecordPath(second, id));
+      expect(paths.filter((file) => earlierRuns.includes(file))).toEqual([]);
+      expect(paths).toEqual(expect.arrayContaining(confirmed.acceptance.evidence.map(({ id }) => acceptanceRecordPath(second, id))));
+      const opened = versionSpecBodyReads(paths);
+      expect(opened.filter((file) => !permittedReads.has(file))).toEqual([]);
+      expect(opened).toEqual(expect.arrayContaining(editedSpecs.map((file) => "project-docs/versions/" + second + "/" + file)));
+      const afterDocs = treeDigest(fixture.root.docs);
+      expect([...afterDocs.keys()].sort()).toEqual([...beforeDocs.keys()].sort());
+      expect([...afterDocs].filter(([file, sum]) => beforeDocs.get(file) !== sum)
+        .map(([file]) => file.split(path.sep).join("/")).sort()).toEqual(editedSpecs.sort());
+      expect(publicMerge).toMatchObject({ version: second, git: "committed", tag_created: true, commit: expect.any(String),
+        merged_chunks: expect.arrayContaining([e4SiblingPrdRoot + ":beta", beta.responsibilities[0], betaImplementation.root, beta.testRoot]) });
+      const docsCommit = (publicMerge as { commit: string }).commit;
+      const stored = e4Data(decodeRecord({ format: "yaml", bytes: e3GitBytes(fixture.root.root,
+        ["show", docsCommit + ":.meta/versions/" + second + ".yaml"]) }), "metadata inside the changed merge commit");
+      const committedMetadata = VersionMetaSchema.parse(stored.value);
+      expect(committedMetadata).toMatchObject({ phase: "merged", docs_commit: null,
+        code_result: confirmed.binding.hostCommit, revert_anchor: { docs_ref: second, code_result: confirmed.binding.hostCommit } });
+      const secondCodeCommit = committedMetadata.code_result;
       expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
-      expect(result.merged).toBe(true);
-      expect(result.binding.hostCommit).not.toBe(merged.binding.hostCommit);
-      expect(git(fixture.root.root, ["rev-parse", "refs/tags/" + second])).toBe(result.binding.docsCommit);
+      expect(secondCodeCommit).not.toBe(merged.binding.hostCommit);
+      expect(git(fixture.base, ["rev-parse", "HEAD"])).toBe(secondCodeCommit);
+      expect(git(fixture.root.root, ["rev-parse", "refs/tags/" + second])).toBe(docsCommit);
       expect(fs.readFileSync(rootPath)).toEqual(rootOriginal.bytes);
       expect(fs.statSync(rootPath).mode & 0o7777).toBe(rootOriginal.mode);
       expect(fs.readFileSync(betaPath, "utf8")).toBe(revisedImplementation);
@@ -5639,7 +5690,7 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
       const mergedHistory = treeDigest(path.join(fixture.project.metaRoot, "spec-history"));
       const third = "v1.2";
       expect(e4Data(await openVersion({ project: fixture.project, version: third }), "third normal open"))
-        .toMatchObject({ basedOn: second, phase: "empty", binding: { codeBase: result.binding.hostCommit } });
+        .toMatchObject({ basedOn: second, phase: "empty", binding: { codeBase: secondCodeCommit } });
       await e4ExpectFreshBaselineRound(fixture.project, third, promoted);
       const thirdSource = e4Data(await readLayerLifecycleState({ project: fixture.project, version: third }), "latest baseline before next analysis");
       expect(thirdSource.state.base.semantic.chunks.find((entry) => entry.id === beta.implementation!.root)?.content).toBe(betaDesign?.content);
@@ -7002,8 +7053,15 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         const beforeMerge = e4ReadEvents(fixture);
         e4Failure(await mergeVersion({ project, version: next, accepted: true,
           confirmationToken: confirmed.confirmationToken }), "CONFIRMATION_STALE");
-        const merged = e4Data(await mergeVersion({ project, version: next, accepted: true,
-          confirmationToken: reconfirmed.confirmationToken }), "merge consumes the latest full TEST on inherited bytes");
+        const { result, paths } = await observeVersionReads(root.cwd, () => mergeVersion({ project, version: next, accepted: true,
+          confirmationToken: reconfirmed.confirmationToken }));
+        const merged = e4Data(result, "merge consumes the latest full TEST on inherited bytes");
+        expect(versionSpecBodyReads(paths)).toEqual([]);
+        expect(paths.filter((file) => file === "project-docs/.meta/spec-confirmations/" + next + ".json")).toHaveLength(1);
+        const oldRecords = confirmed.acceptance.evidence.map(({ id }) => acceptanceRecordPath(next, id));
+        expect(paths.filter((file) => oldRecords.includes(file))).toEqual([]);
+        expect(paths).toEqual(expect.arrayContaining(reconfirmed.acceptance.evidence.map(({ id }) => acceptanceRecordPath(next, id))));
+        expect(merged.mergedChunks).toEqual([]);
         expect(merged.binding).toMatchObject({ hostCommit: parent.binding.hostCommit, docsAnchor: next });
         expect(merged.binding.docsCommit).not.toBe(parent.binding.docsCommit);
         expect(git(root.root, ["rev-parse", "refs/tags/" + next])).toBe(merged.binding.docsCommit);
@@ -7116,6 +7174,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           expect(payload).toEqual({
             schema: "ait-acceptance-result/1", evidence: expect.objectContaining({ id }),
             command: expect.any(Object), materialFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+            roundBinding: { recordId: expect.any(String), payloadHash: expect.stringMatching(/^[a-f0-9]{64}$/) },
+            prerequisites: expect.any(Array),
           });
           const sources = record.manifest.sources.filter((source) => source.id.startsWith("acceptance-round:"));
           expect(sources).toHaveLength(1);
@@ -8377,8 +8437,11 @@ console.log('v034 independent assertions completed run=' + runId);
         expect(payload.evidence).toEqual(result);
         expect(payload.command).toEqual(firstPlan.runs.find((run) => run.id === result.runId)!.command);
         expect(payload.logSha256).toBeUndefined();
-        const sourcePaths = stored.manifest.sources.filter((source) => source.kind === "artifact").map((source) => source.id).sort();
-        expect(sourcePaths).toEqual(result.runId === "quality_generation_test" ? [e3TEST_ARTIFACT] : [target, e3TEST_ARTIFACT].sort());
+        expect(stored.manifest.sources).toEqual(expect.arrayContaining([
+          expect.objectContaining({ kind: "graph", id: "acceptance-closure:" + result.runId }),
+          expect.objectContaining({ kind: "command", id: "acceptance-material:" + result.runId }),
+        ]));
+        expect(stored.manifest.sources.filter((source) => source.kind === "artifact")).toEqual([]);
       }
       const firstEvents = events();
       expect(firstEvents.map((entry) => entry.runId).sort()).toEqual(runIds);
@@ -12298,6 +12361,8 @@ function executionEvents(project: Protocol.ProjectContext): RunEvent[] {
 
 function readPayload(record: Registry.Record<Registry.EvidenceVersion>): {
   schema: string; evidence: Acceptance.Evidence; command: Acceptance.Command; materialFingerprint: string; logSha256?: string;
+  roundBinding?: { recordId: string; payloadHash: string };
+  prerequisites?: { runId: string; recordId: string; payloadHash: string }[];
 } {
   return JSON.parse(Buffer.from(record.payload).toString("utf8"));
 }
@@ -12324,7 +12389,9 @@ async function expectRealExecution(project: Protocol.ProjectContext, plan: Accep
     expect(record.payloadHash).toBe(sha(record.payload));
     const payload = readPayload(record);
     expect(payload).toEqual({ schema: "ait-acceptance-result/1", evidence, command,
-      materialFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      materialFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+      roundBinding: { recordId: expect.any(String), payloadHash: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      prerequisites: expect.any(Array) });
   }
 }
 
@@ -12356,11 +12423,15 @@ async function appendArchivedExecution(project: Protocol.ProjectContext, executi
   const evidence = { ...execution, id: "archived-" + randomUUID(), logRef };
   // Only the historical storage form changes. Keep the real command, source
   // manifest, timestamps and exit result, with the old console file unavailable.
-  const payload = Buffer.from(JSON.stringify({ ...readPayload(original), evidence,
+  const { schema, command, materialFingerprint } = readPayload(original);
+  const payload = Buffer.from(JSON.stringify({ schema, evidence, command, materialFingerprint,
     logSha256: sha("Archived console output is unavailable in this fixture.\n") }), "utf8");
+  const manifest = data(Registry.bindSources({ policyVersion: original.manifest.policyVersion,
+    sources: original.manifest.sources.filter(({ id }) => !id.startsWith("acceptance-round:")),
+  }), "bind the original run sources for a legacy execution");
   expect(fs.existsSync(logRef)).toBe(false);
   const writes = data(Registry.proposeTransition({ project, existing,
-    append: [{ ...original, id: evidence.id, payload, payloadHash: sha(payload) }], invalidations: [] }), "historical log record");
+    append: [{ ...original, id: evidence.id, payload, payloadHash: sha(payload), manifest }], invalidations: [] }), "historical log record");
   data(await commitWriteSet({ writeSet: writes }), "archive an actual result with unavailable console output");
   return evidence;
 }
@@ -13422,7 +13493,8 @@ afterEach(() => {
       .toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
     const afterFailure = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "recent failed confirmation records");
     const priorIds = new Set([...first.evidence, ...passed.evidence].map(item => item.id));
-    const failed = afterFailure.records.filter(item => !priorIds.has(item.id)).map(record => readPayload(record).evidence);
+    const failed = afterFailure.records.filter(item => !priorIds.has(item.id)).map(readPayload)
+      .filter(({ schema }) => schema === "ait-acceptance-result/1").map(({ evidence }) => evidence);
     expect(failed.map(item => item.runId).sort()).toEqual(plan.runs.map(item => item.id).sort());
     expect(failed.find(item => item.runId === TEST.run)).toMatchObject({ status: "failed", exitCode: 1,
       startedAt: expect.any(String), finishedAt: expect.any(String), signal: null, logRef: null });
@@ -14072,12 +14144,13 @@ function fixtureCodeFingerprint(){
   }));
   return createHash('sha256').update(canonicalFact(artifacts)).digest('hex');
 }
+function isExecution(record){return JSON.parse(Buffer.from(record.payload).toString('utf8')).schema==='ait-acceptance-result/1';}
 function storedExecution(record,version,codeFingerprint){
   assert.ok(record,'Expected the original execution in the acceptance ledger');
   assert.equal(record.kind,'acceptance');assert.equal(record.schema,'acceptance/1');assert.equal(record.version,version);
   const bytes=Buffer.from(record.payload),payload=JSON.parse(bytes.toString('utf8'));
   assert.equal(record.payloadHash,createHash('sha256').update(bytes).digest('hex'),record.id);
-  assert.deepEqual(Object.keys(payload).sort(),['command','evidence','materialFingerprint','schema'],record.id);
+  assert.deepEqual(Object.keys(payload).sort(),['command','evidence','materialFingerprint','prerequisites','roundBinding','schema'],record.id);
   assert.equal(payload.schema,'ait-acceptance-result/1');
   assert.equal(payload.evidence.id,record.id);assert.equal(payload.evidence.logRef,null);
   assert.match(payload.materialFingerprint,/^[a-f0-9]{64}$/);
@@ -14162,7 +14235,7 @@ async function finish(version,first){
       failedExecution=storedExecution(ledger.find(record=>record.id===failed.id),version,codeFingerprint);
       assert.equal(failedExecution.purpose,'version.confirm');assert.deepEqual(failedExecution.payload.evidence,failed);
       assert.notEqual(failedExecution.roundId,initialRound);
-      const failedExecutions=ledger.map(record=>storedExecution(record,version,codeFingerprint))
+      const failedExecutions=ledger.filter(isExecution).map(record=>storedExecution(record,version,codeFingerprint))
         .filter(item=>item.source.id===failedExecution.source.id).map(item=>item.payload.evidence);
       failedEvidence=new Map(failedExecutions.map(item=>[item.runId,item]));
       assert.deepEqual([...failedEvidence.keys()].sort(),expectedRuns);
@@ -14179,7 +14252,7 @@ async function finish(version,first){
     const ledger=unwrap(await queryProjectState({project,version})).acceptance.ledger.records;
     finalRound=assertSuccessfulRound(ledger,final,version,codeFingerprint,'version.confirm');
     assert.equal(finalRound,failedExecution.roundId);
-    const actual=ledger.map(record=>storedExecution(record,version,codeFingerprint))
+    const actual=ledger.filter(isExecution).map(record=>storedExecution(record,version,codeFingerprint))
       .filter(item=>item.source.id===failedExecution.source.id).map(item=>item.payload.evidence);
     assert.deepEqual(actual.filter(item=>item.id!==failedEvidence.get(item.runId).id).map(item=>item.runId).sort(),rerun);
     for(const item of final.filter(item=>!rerun.includes(item.run_id))){
@@ -14244,7 +14317,8 @@ async function relocatedHistory(updated,unchanged){
     assert.equal(execution.purpose,'version.confirm');
     return execution;
   }
-  const originalPayload=physical(updated.acceptance,versionB,original.id).payload;
+  const legacyPayload=({schema,evidence,command,materialFingerprint})=>({schema,evidence,command,materialFingerprint});
+  const originalPayload=legacyPayload(physical(updated.acceptance,versionB,original.id).payload);
   const laterPayload=physical(unchanged.acceptance,versionC,later.id).payload;
   assert.equal(originalPayload.materialFingerprint,laterPayload.materialFingerprint);
   const logRef=path.join(project.metaRoot,'acceptance',versionB,'logs','module_root.log');
@@ -14264,7 +14338,8 @@ async function relocatedHistory(updated,unchanged){
     const payloadBytes=Buffer.from(canonicalFact(payload)+'\n'),payloadHash=digest(payloadBytes);
     envelope.record.payloadBase64=payloadBytes.toString('base64');envelope.record.payloadHash=payloadHash;
     const envelopeBytes=Buffer.from(canonicalFact(envelope)+'\n');
-    index.records.find(item=>item.id===id).sha256=digest(envelopeBytes);
+    const indexEntry=index.records.find(item=>item.id===id);
+    indexEntry.sha256=digest(envelopeBytes);delete indexEntry.round;
     fs.writeFileSync(recordFile,envelopeBytes);fs.writeFileSync(indexFile,canonicalFact(index)+'\n');
     const confirmationFile=path.join(copy.metaRoot,'spec-confirmations',version+'.json');
     const confirmation=JSON.parse(fs.readFileSync(confirmationFile,'utf8'));
@@ -14280,7 +14355,7 @@ async function relocatedHistory(updated,unchanged){
   // Keep each actual run and its timestamps, hash and version binding from the copied fixture.
   for(const [version,history,selected] of [[versionB,updated,original],[versionC,unchanged,later]]){
     for(const item of history.acceptance.evidence.filter(item=>item.id!==selected.id)){
-      replaceArchive(history.acceptance,version,item.id,physical(history.acceptance,version,item.id).payload,item);
+      replaceArchive(history.acceptance,version,item.id,legacyPayload(physical(history.acceptance,version,item.id).payload),item);
     }
   }
   const saved=replaceArchive(updated.acceptance,versionB,original.id,{...originalPayload,evidence:{...legacy,attempt:1},logSha256},legacy);
@@ -14288,6 +14363,24 @@ async function relocatedHistory(updated,unchanged){
   const inherited={...legacy,sourceFingerprint:later.sourceFingerprint,reason:'Reused from merged baseline '+versionB+' ('+later.id+')'};
   replaceArchive(unchanged.acceptance,versionC,later.id,{schema:'acceptance-reference/1',source:pointer,original:pointer,
     runId:later.runId,target:later.target,sourceFingerprint:later.sourceFingerprint,materialFingerprint:originalPayload.materialFingerprint,logSha256},inherited);
+  for(const version of [versionB,versionC]){
+    const indexFile=path.join(copy.metaRoot,'evidence',version,'acceptance','index.json');
+    const index=JSON.parse(fs.readFileSync(indexFile,'utf8'));
+    const kept=[];
+    for(const entry of index.records){
+      if(entry.round===undefined){kept.push(entry);continue;}
+      fs.unlinkSync(path.join(path.dirname(indexFile),'records',digest(entry.id)+'.json'));
+    }
+    const keptIds=new Set(kept.map(({id})=>id));
+    index.schema='ait-evidence-index/1';index.records=kept;index.activeIds=index.activeIds.filter(id=>keptIds.has(id));
+    const keptEvents=[];
+    for(const entry of index.invalidations){
+      if(entry.recordIds.every(id=>keptIds.has(id))){const {recordIds:_,...oldEntry}=entry;keptEvents.push(oldEntry);}
+      else fs.unlinkSync(path.join(path.dirname(indexFile),'invalidations',digest(entry.id)+'.json'));
+    }
+    index.invalidations=keptEvents;
+    fs.writeFileSync(indexFile,canonicalFact(index)+'\n');
+  }
   const archived=tree(cwd);
   const source=unwrap(await queryHistory({project:copy,version:versionB}));
   const reference=unwrap(await queryHistory({project:copy,version:versionC}));
@@ -14774,27 +14867,26 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         const starts = vi.spyOn(childProcess, "spawn");
         syncBuiltinESMExports();
         let result: T;
-        let launches: Array<{ run: string; order: number }>;
+        let launches: string[];
         let specifications: string[];
         try {
           result = await action();
-          launches = starts.mock.calls.flatMap(([, args, options], index) => {
+          launches = starts.mock.calls.flatMap(([, args, options]) => {
             const argument = Array.isArray(args) ? args.at(-1) : undefined;
             if (argument === undefined || typeof options?.cwd !== "string" || path.relative(root, options.cwd) !== "") return [];
             const run = testRunByCommand.get(argument) ?? testRunByCommand.get(argument.slice(1, -1));
-            return run === undefined ? [] : [{ run, order: starts.mock.invocationCallOrder[index]! }];
+            return run === undefined ? [] : [run];
           });
-          const before = launches[0]?.order ?? Infinity;
-          specifications = [reads, opens, syncReads, syncOpens].flatMap((spy) => spy.mock.calls.flatMap(([file], index) => {
+          specifications = [reads, opens, syncReads, syncOpens].flatMap((spy) => spy.mock.calls.flatMap(([file]) => {
             const relative = specBodyPath(file);
-            return relative !== null && spy.mock.invocationCallOrder[index]! < before ? [relative] : [];
+            return relative === null ? [] : [relative];
           }));
         } finally {
           starts.mockRestore(); syncOpens.mockRestore(); syncReads.mockRestore(); opens.mockRestore(); reads.mockRestore();
           syncBuiltinESMExports();
         }
-        expect(specifications, label + " reads before the first TEST launch").toEqual([]);
-        expect(launches[0]?.run, label + " first TEST launch").toBe(firstRun);
+        expect(specifications, label + " specification body reads").toEqual([]);
+        expect(launches[0], label + " first TEST launch").toBe(firstRun);
         return result;
       };
       const configure = (version: string) => observeSelection("register " + version, async () => {
@@ -14891,11 +14983,27 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
 
       await configure(next.id);
       fs.writeFileSync(runLog, "");
+      const independent = await executeOperation(root, "acceptance.run", {}) as VersionConfirmResult["acceptance"];
+      expect(independent).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
+      expect(runEvents()).toEqual(["unit", "leaf", "parent"]);
+      const independentIds = new Set(independent.layered!.evidence.map(({ evidence_id }) => evidence_id));
+      expect(independentIds.size).toBe(runs.length);
+      const independentPaths = [...independentIds].map((id) => acceptanceRecordPath(next.id, id));
+      fs.writeFileSync(runLog, "");
+      const publicMerge = (input: object = { version: next.id }) => executeOperation(root, "version.merge", input);
       const deniedMerge = () => mergeVersion({ project, version: next.id, accepted: true, confirmationToken: firstFinal.confirmationToken });
       const confirmNext = (label: string, firstRun: string) => observeSelection(label, () =>
         confirmVersion({ project, version: next.id, accepted: true, includeObservation: true }), firstRun);
-      const acceptance = async () => data(await readAcceptanceView({ project, version: next.id }), "read the actual successor TEST results");
+      const confirmationAttempt = async (label: string, previousIds: ReadonlySet<string> = new Set()) => {
+        const round = data(await Registry.readAcceptanceRound({ project, version: next.id, purpose: "version.confirm" }), label);
+        const records = new Map(round.records.map((row) => [row.id, row]));
+        const view = data(await readAcceptanceView({ project, version: next.id }), "read the actual successor TEST results");
+        const evidence = view.evidence.filter(({ id }) => records.has(id) && !previousIds.has(id));
+        expect(evidence.every(({ id }) => !independentIds.has(id))).toBe(true);
+        return { evidence, records };
+      };
       expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
+      await expect(publicMerge()).rejects.toMatchObject({ code: "CONFIRMATION_REQUIRED" });
       expect(runEvents()).toEqual([]);
       const implementationFile = path.join(root, implementationPath);
       const verifiedImplementation = fs.readFileSync(implementationFile);
@@ -14915,7 +15023,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         await expect(executeOperation(root, "version.confirm", { version: next.id }))
           .rejects.toMatchObject({ code: "ACCEPTANCE_FAILED" });
       }, "readview_unit");
-      const leafFailed = await acceptance();
+      const leafFailed = await confirmationAttempt("read the first confirmation attempt");
+      expect(leafFailed.evidence.map(({ runId }) => runId).sort()).toEqual(runs.map(({ id }) => id).sort());
       expect(leafFailed.evidence).toEqual(expect.arrayContaining([
         expect.objectContaining({ target: leafTest, status: "failed", exitCode: 7 }),
         expect.objectContaining({ target: parentTest, status: "not-run", startedAt: null, exitCode: null }),
@@ -14932,7 +15041,10 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       fs.writeFileSync(failMarker("parent"), "fail the independent parent TEST\n");
       expect(await confirmNext("same round after leaf failure", "readview_leaf"))
         .toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
-      const parentFailed = await acceptance();
+      const firstAttemptIds = new Set(leafFailed.evidence.map(({ id }) => id));
+      const parentFailed = await confirmationAttempt("read only results added on the first retry", firstAttemptIds);
+      expect(parentFailed.evidence.map(({ runId }) => runId).sort()).toEqual(["readview_leaf", "readview_parent"]);
+      expect(parentFailed.records.get(retainedUnit!.id)).toEqual(leafFailed.records.get(retainedUnit!.id));
       expect(parentFailed.evidence).toEqual(expect.arrayContaining([
         expect.objectContaining({ target: leafTest, status: "passed", exitCode: 0 }),
         expect.objectContaining({ target: parentTest, status: "failed", startedAt: expect.any(String), exitCode: 7 }),
@@ -14946,14 +15058,68 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       const retainedLeaf = parentFailed.evidence.find(({ runId, status }) => runId === "readview_leaf" && status === "passed");
       expect(retainedLeaf).toMatchObject({ target: leafTest, id: expect.any(String), startedAt: expect.any(String),
         finishedAt: expect.any(String), exitCode: 0 });
-      const final = data(await confirmNext("same round after parent failure", "readview_parent"),
-        "confirm after the independent parent TEST passes");
+      const { result: successfulRetry, paths: retryReads } = await observeVersionReads(root,
+        () => confirmVersion({ project, version: next.id, accepted: true, includeObservation: true }));
+      const final = data(successfulRetry, "confirm after the independent parent TEST passes");
+      expect(versionSpecBodyReads(retryReads)).toEqual([]);
+      expect(retryReads.filter((file) => independentPaths.includes(file))).toEqual([]);
+      expect(retryReads).toEqual(expect.arrayContaining(final.acceptance.evidence.map(({ id }) => acceptanceRecordPath(next.id, id))));
+      const ledger = data(await Registry.readRecords({ project, version: next.id, kind: "acceptance" }), "actual successor TEST ledger");
+      const byId = new Map(ledger.records.map((row) => [row.id, row]));
+      const independentBindings = new Set([...independentIds].map((id) => {
+        const run = byId.get(id)!;
+        const payload = JSON.parse(Buffer.from(run.payload).toString("utf8")) as { roundBinding: { recordId: string; payloadHash: string } };
+        const binding = byId.get(payload.roundBinding.recordId)!;
+        expect(binding.payloadHash).toBe(payload.roundBinding.payloadHash);
+        expect(JSON.parse(Buffer.from(binding.payload).toString("utf8"))).toMatchObject({
+          schema: "ait-acceptance-round/1", purpose: "acceptance.run", roundId: binding.id,
+        });
+        return binding.id;
+      }));
+      expect(independentBindings.size).toBe(1);
+      const resultByRun = new Map(final.acceptance.evidence.map((row) => [row.runId, row]));
+      const directPrerequisite = new Map([["readview_leaf", "readview_unit"], ["readview_parent", "readview_leaf"]]);
+      const roundBindings = new Set<string>();
+      for (const evidence of final.acceptance.evidence) {
+        const run = byId.get(evidence.id)!;
+        const payload = JSON.parse(Buffer.from(run.payload).toString("utf8")) as {
+          evidence: Acceptance.Evidence; roundBinding: { recordId: string; payloadHash: string };
+          prerequisites: { runId: string; recordId: string; payloadHash: string }[];
+        };
+        expect(payload.evidence).toEqual(evidence);
+        const binding = byId.get(payload.roundBinding.recordId)!;
+        expect(binding.payloadHash).toBe(payload.roundBinding.payloadHash);
+        expect(JSON.parse(Buffer.from(binding.payload).toString("utf8"))).toMatchObject({
+          schema: "ait-acceptance-round/1", purpose: "version.confirm", roundId: binding.id,
+          artifacts: expect.arrayContaining(artifacts.map(({ target }) => ({ path: target,
+            sha256: hash(fs.readFileSync(path.join(root, target))) }))),
+        });
+        roundBindings.add(binding.id);
+        const dependency = directPrerequisite.get(evidence.runId);
+        const predecessor = dependency === undefined ? undefined : resultByRun.get(dependency)!;
+        expect(payload.prerequisites).toEqual(predecessor === undefined ? [] : [{ runId: predecessor.runId,
+          recordId: predecessor.id, payloadHash: byId.get(predecessor.id)!.payloadHash }]);
+        expect(run.manifest.sources.some(({ kind, id }) => kind === "artifact" || kind === "chunk" ||
+          id.startsWith("acceptance-run:") && id !== "acceptance-run:" + evidence.runId)).toBe(false);
+      }
+      expect([...roundBindings]).toHaveLength(1);
+      expect([...roundBindings].some((id) => independentBindings.has(id))).toBe(false);
+      const earlierConfirmationIds = new Set([...firstAttemptIds, ...parentFailed.evidence.map(({ id }) => id)]);
+      expect(final.acceptance.evidence.filter(({ id }) => !earlierConfirmationIds.has(id)).map(({ runId }) => runId))
+        .toEqual(["readview_parent"]);
+      expect(byId.get(retainedUnit!.id)).toEqual(leafFailed.records.get(retainedUnit!.id));
+      expect(byId.get(retainedLeaf!.id)).toEqual(parentFailed.records.get(retainedLeaf!.id));
+      expect(ledger.records.map((row) => JSON.parse(Buffer.from(row.payload).toString("utf8")))
+        .filter(({ schema, purpose }) => schema === "ait-acceptance-round/1" && purpose === "version.confirm")).toHaveLength(1);
       expect(final.acceptance.evidence.find(({ runId }) => runId === "readview_unit")).toEqual(retainedUnit);
       expect(final.acceptance.evidence.find(({ runId }) => runId === "readview_leaf")).toEqual(retainedLeaf);
       const configured = data(await readConfiguration({ project, profile: "spec-evolution/1" }), "read the actual generation policy");
       expect(final).toMatchObject({ version: next.id, confirmed: true, acceptance: { ran: true, passed: true, exitCode: 0 },
         observed: { artifactCount: artifacts.length, acceptance: { check: { passed: true } },
+          snapshot: { graphSchema: "ait-specgraph/2", version: next, artifacts: nextGraph.artifacts },
           generationEnforcement: configured.configuredPolicy.generationReceipts } });
+      expect(final.observed.snapshot).not.toHaveProperty("documents");
+      expect(final.observed.snapshot).not.toHaveProperty("chunks");
       expect(final.observed.acceptance.evidence).toEqual(final.acceptance.evidence);
       expect(final.acceptance.evidence.map(({ target, status, exitCode }) => [target, status, exitCode]).sort())
         .toEqual([unitTest, leafTest, parentTest].sort().map((target) => [target, "passed", 0]));
@@ -14969,7 +15135,21 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         .toMatchObject({ phase: "version-confirmed", confirmationToken: record.result.confirmationToken });
       const finalRuns = runEvents();
       const beforeStaleMerge = tree(root);
+      await expect(publicMerge({ version: next.id, confirmationToken: firstFinal.confirmationToken }))
+        .rejects.toMatchObject({ code: "USAGE_ERROR" });
       expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_STALE", details: { effect: "none" } });
+      const validParent = fs.readFileSync(path.join(root, parentPath));
+      try {
+        fs.appendFileSync(path.join(root, parentPath), "// change the final confirmation's actual artifact binding\n");
+        const beforeRefusal = tree(root);
+        await expect(publicMerge()).rejects.toMatchObject({ code: "CONFIRMATION_STALE" });
+        expect(await mergeVersion({ project, version: next.id, accepted: true,
+          confirmationToken: record.result.confirmationToken })).toMatchObject({ ok: false, code: "CONFIRMATION_STALE" });
+        expect(tree(root)).toEqual(beforeRefusal);
+        expect(runEvents()).toEqual(finalRuns);
+      } finally {
+        fs.writeFileSync(path.join(root, parentPath), validParent);
+      }
       expect(tree(root)).toEqual(beforeStaleMerge);
       const merged = data(await mergeVersion({ project, version: next.id, accepted: true,
         confirmationToken: record.result.confirmationToken }), "merge using the saved successor confirmation");
