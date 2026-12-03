@@ -127,6 +127,16 @@ export async function confirmLayer(
     review = prepared.data;
   }
 
+  const prepareProgress = (snapshot: Specs.MutationSnapshot) => prepareVersionProgress({
+    project, version, before: current, working: snapshot, layer, expectedPhase: phase,
+    nextPhase: operations.phaseForConfirm(layer), commit: "pending",
+  });
+  // Reopened TDD changes need current per-chunk acceptance before artifact reuse is planned.
+  const reopenedTdd = layer === "tdd" && current.semantic.projection === "indexed/1" &&
+    current.semantic.migration === undefined && working.state.confirmations?.some((record) => record.layer === "tdd");
+  const reopenedProgress = reopenedTdd ? await prepareProgress(current) : undefined;
+  if (reopenedProgress?.ok === false) return reopenedProgress;
+
   let after = current;
   const reuseWrites: Foundation.WriteSet[] = [];
   if (layer === "tdd") {
@@ -144,10 +154,7 @@ export async function confirmLayer(
     reuseWrites.push(state.data.writes, reuse.data.writes);
   }
 
-  const progress = await prepareVersionProgress({
-    project, version, before: current, working: after, layer, expectedPhase: phase,
-    nextPhase: operations.phaseForConfirm(layer), commit: "pending",
-  });
+  const progress = reopenedProgress ?? await prepareProgress(after);
   if (!progress.ok) return progress;
   return operations.commitLayerWrites([...reuseWrites, review.writes, progress.data.writes], {
     version,

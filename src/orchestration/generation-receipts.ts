@@ -1741,6 +1741,7 @@ interface ArtifactReuseCandidate {
   kind: "migration" | "normal-baseline";
   tddRoot: Protocol.ChunkId;
   manifest: Evidence.Manifest;
+  artifactMode?: number;
   state: Pick<MigrationArtifactState, "status" | "evidenceId">;
   values: Omit<ArtifactReuseRecord, "id" | "createdAt" | "active">;
 }
@@ -2175,14 +2176,16 @@ async function currentRoundReuseCandidates(
   }
   const result:ArtifactReuseCandidate[]=[];
   const analysis = reads?.analysis ?? { accepted: new Map() };
+  const confirmedRound = { instanceId: round.instanceId, tddEpoch: round.epochs.tdd };
   for(const binding of [...snapshot.artifacts].sort((a,b)=>compare(a.target,b.target))){
     if(targets!==undefined && !targets.has(binding.target))continue;
     if(!normalBinding(snapshot,binding))continue;
     const ownerFields = bindingOwnerFields(snapshot, binding), specFile = recordSpecFile(ownerFields);
     const active=decoded.entries.filter(entry=>entry.active && entry.payload.type==="reuse" && entry.payload.reuse.target===binding.target);
     if(active.length>1)return resultFailure("SOURCE_INVALID","Multiple current reuse records",{file:binding.target});
-    const activeEntry=active[0];
-    const retained=activeEntry?.payload.type==="reuse" ? activeEntry.payload.reuse : undefined;
+    const directModule = isModuleAcceptance(snapshot, specFile);
+    const retainedEntry = active[0] ?? (directModule ? priorModuleReuse(decoded, binding, snapshot, confirmedRound) : undefined);
+    const retained = retainedEntry?.payload.type === "reuse" ? retainedEntry.payload.reuse : undefined;
     if(retained!==undefined && retained.source?.version!==version)continue;
     const sources=historical.filter(entry=>(entry.payload.type==="reuse"
       ? recordMatchesBinding(snapshot,entry.payload.reuse,binding)
@@ -2195,8 +2198,8 @@ async function currentRoundReuseCandidates(
     const context=await generationSourceContext(snapshot,specFile,binding.target,reads?.resolver,ownerFields.owner,analysis);if(!context.ok)return context;
     if(snapshot.graphSchema!=="ait-specgraph/2" && context.data.items.some(item=>item.view!=="current"))continue;
     const design=await generationManifest({snapshot,context:context.data,
-      legacyDesign: activeEntry !== undefined && !usesEffectiveGenerationManifest(activeEntry.record.manifest),
-      round:{instanceId:round.instanceId,tddEpoch:round.epochs.tdd},
+      legacyDesign: retainedEntry !== undefined && !usesEffectiveGenerationManifest(retainedEntry.record.manifest),
+      round: confirmedRound,
       ...(reads?.configuration===undefined?{}:{configuration:reads.configuration}),
       ...(reads?.validatedSnapshot===undefined?{}:{validatedSnapshot:reads.validatedSnapshot})});if(!design.ok)return design;
     const approved = specFile.startsWith("tdd/") ? await ordinaryGenerationAnalysis(snapshot, specFile, analysis)
@@ -2205,7 +2208,7 @@ async function currentRoundReuseCandidates(
     if (approved.data.sources.length > 0 && (approved.data.selected === undefined ||
       approved.data.selected.designFingerprint !== layerFileDesignFingerprint(snapshot, specFile))) continue;
     const manifest = specFile.startsWith("tdd/")
-      ? await bindCurrentGenerationAnalysis(snapshot, specFile, design.data, analysis, activeEntry?.record.manifest) : design;
+      ? await bindCurrentGenerationAnalysis(snapshot, specFile, design.data, analysis, retainedEntry?.record.manifest) : design;
     if (!manifest.ok) return manifest;
     const known=observed.get(binding.target);
     const fact=known===undefined?await inspectRawArtifactFact(snapshot.project,binding.target):resultSuccess(known);if(!fact.ok)return fact;
@@ -2221,7 +2224,7 @@ async function currentRoundReuseCandidates(
     const matches=sources.filter(entry=>designProjection(entry.record.manifest)===designProjection(
       usesEffectiveGenerationManifest(entry.record.manifest) ? manifest.data : legacyDesign.data) &&
       matchesArtifactMode(entry.record.manifest, snapshot.version, artifactMode) &&
-      !entry.record.manifest.sources.some(source=>source.id===GENERATION_ACCEPTED_ANALYSIS) &&
+      ((directModule && retained !== undefined) || !entry.record.manifest.sources.some(source => source.id === GENERATION_ACCEPTED_ANALYSIS)) &&
       canonical(entry.record.manifest.sources.filter(source => source.id === GENERATION_CONFIRMATIONS)) ===
         canonical(manifest.data.sources.filter(source => source.id === GENERATION_CONFIRMATIONS)) &&
       (entry.payload.type==="reuse" ? entry.payload.reuse.artifactSha256 :
@@ -2248,10 +2251,10 @@ async function currentRoundReuseCandidates(
       return resultFailure("SOURCE_INVALID","Current-round reuse has no ordinary reuse source",{file:specFile});
     const source:ArtifactReuseSource={version,...generationOwnerProjection(generationResult(original.payload)),target:binding.target,
       designFingerprint:original.record.manifest.fingerprint,artifactFingerprint:artifactHash};
-    const reuseManifest = activeEntry === undefined || hasArtifactMode(activeEntry.record.manifest)
-      ? withArtifactMode(manifest.data, snapshot.version, fact.data.mode) : manifest;
+    const reuseManifest = retainedEntry === undefined || hasArtifactMode(retainedEntry.record.manifest)
+      ? withArtifactMode(manifest.data, snapshot.version, artifactMode) : manifest;
     if (!reuseManifest.ok) return reuseManifest;
-    result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,
+    result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,artifactMode,
       state:{status:retained===undefined?"pending":"verified",evidenceId:retained?.id ?? null},
       values:{version,...ownerFields,target:binding.target,sourcePath:binding.target,baselineFingerprint,
         originFingerprint:digest(canonical(source)),beforeSha256:artifactHash,artifactSha256:artifactHash,
@@ -2895,6 +2898,7 @@ function openingGenerationReads(opening: Specs.Snapshot): GenerationAnalysisRead
 
 interface OrdinaryReuseReads {
   opening?: Awaited<ReturnType<typeof readLayerLifecycleState>>;
+  basedOn?: Protocol.VersionId | null;
   analysis: AcceptedReuseReads;
   decoded?: DecodedGenerationLedger;
   openingResolver?: SourceResolver;
@@ -2925,6 +2929,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     : resultSuccess(decoded);
   if(!currentRecords.ok)return currentRecords;
   const basedOn = metadata.data.basedOn;
+  ordinary.basedOn = basedOn;
   if (basedOn === null && (observed !== undefined || lifecycle.data.state.epochs.tdd === 0)) return resultSuccess([]);
   const currentResolver = observed === undefined ? createSourceResolver({ current: snapshot }) : resultSuccess(observed.resolver);
   if (!currentResolver.ok) return currentResolver;
@@ -2978,8 +2983,10 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     if(snapshot.graphSchema!=="ait-specgraph/2" && context.data.items.some(item=>item.view!=="current"))continue;
     const active=currentRecords.data.entries.filter(entry=>entry.active && entry.payload.type==="reuse" && entry.payload.reuse.target===binding.target);
     if(active.length>1)return resultFailure("SOURCE_INVALID","Multiple current reuse records",{file:binding.target});
-    const currentManifest = active[0] === undefined ? undefined : observed?.manifests.get(active[0].record.id);
-    const legacy = active[0] !== undefined && !usesEffectiveGenerationManifest(active[0].record.manifest);
+    const retained = active[0] ?? (observed === undefined && isModuleAcceptance(snapshot, specFile)
+      ? priorModuleReuse(currentRecords.data, binding, snapshot, round) : undefined);
+    const currentManifest = retained === undefined ? undefined : observed?.manifests.get(retained.record.id);
+    const legacy = retained !== undefined && !usesEffectiveGenerationManifest(retained.record.manifest);
     const manifest=currentManifest ?? await generationManifest({snapshot,context:context.data,round,
       configuration:configuration.data,validatedSnapshot:true,legacyDesign:legacy});
     if(!manifest.ok)return manifest;
@@ -3180,19 +3187,19 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       !matchesArtifactMode(original.record.manifest, source.version, fact.data.mode))continue;
     const sourceIdentity:ArtifactReuseSource={version:basedOn,...generationOwnerProjection(generationResult(payload)),target:binding.target,
       designFingerprint:original.record.manifest.fingerprint,artifactFingerprint:artifactHash};
-    const analysisRequired = active[0] === undefined || active[0].record.manifest.sources.some(entry => entry.id === GENERATION_ACCEPTED_ANALYSIS);
+    const analysisRequired = retained === undefined || retained.record.manifest.sources.some(entry => entry.id === GENERATION_ACCEPTED_ANALYSIS);
     const confirmationBound = manifest.data.sources.some(source => source.id === GENERATION_CONFIRMATIONS)
       ? manifest : bindGenerationConfirmations(manifest.data, snapshot.version, confirmed.data.sources);
     if (!confirmationBound.ok) return confirmationBound;
     const sources = [...confirmationBound.data.sources];
-    if (active[0] === undefined || hasArtifactMode(active[0].record.manifest))
+    if (retained === undefined || hasArtifactMode(retained.record.manifest))
       sources.push(artifactModeSource(snapshot.version, fact.data.mode));
     if (acceptedAnalysis !== undefined && analysisRequired)
       sources.push(acceptedAnalysisSource(snapshot.version, acceptedAnalysis));
     const reuseManifest = Evidence.bindSources({ policyVersion: manifest.data.policyVersion, sources });
     if (!reuseManifest.ok) return reuseManifest;
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,
-      state:{status:active.length===1?"verified":"pending",evidenceId:active[0]?.record.id ?? null},
+      state:{status:retained === undefined ? "pending" : "verified",evidenceId:retained?.record.id ?? null},
       values:{version:snapshot.version.id,...ownerFields,target:binding.target,sourcePath:binding.target,
         baselineFingerprint:base.revision,originFingerprint:digest(canonical(sourceIdentity)),beforeSha256:artifactHash,
         artifactSha256:artifactHash,designFingerprint:reuseManifest.data.fingerprint,source:sourceIdentity}});
@@ -3696,6 +3703,22 @@ function onlyTddReopenInvalidations(decoded: DecodedGenerationLedger, entry: Dec
   const events = decoded.ledger.invalidations.filter((event) => event.recordIds.includes(entry.record.id));
   return events.every((event) => event.reason === "Layer tdd was reopened.") &&
     (entry.active ? events.length === 0 : events.length > 0);
+}
+
+/** Select a module reuse invalidated by TDD reopen only when no newer result took its place. */
+function priorModuleReuse(decoded: DecodedGenerationLedger, binding: Specs.ArtifactBinding,
+  snapshot: Specs.Snapshot, round: { instanceId: string; tddEpoch: number }): IndexedGenerationEntry | undefined {
+  const identity = { ...bindingOwnerFields(snapshot, binding), target: binding.target };
+  const entries = decoded.entries.filter(entry => sameGenerationSlot(generationResult(entry.payload), identity));
+  if (entries.some(entry => entry.active)) return undefined;
+  const completions = entries.filter(entry => entry.payload.type !== "delivery")
+    .sort((left, right) => compare(right.record.recordedAt, left.record.recordedAt));
+  const [previous, other] = completions;
+  if (previous?.payload.type !== "reuse" || previous.record.recordedAt === other?.record.recordedAt ||
+      previous.payload.reuse.source === undefined || !recordMatchesBinding(snapshot, previous.payload.reuse, binding) ||
+      !onlyTddReopenInvalidations(decoded, previous)) return undefined;
+  const instance = generationInstanceSource(previous.record.manifest, snapshot.version);
+  return instance !== undefined && isEarlierGenerationEpoch(instance, round) ? previous : undefined;
 }
 
 /** A new migration target has its real absent original and write result, not a legacy artifact state. */
@@ -4505,9 +4528,9 @@ export async function readIndexedAcceptanceGeneration(view: IndexedView): Protoc
       if (usesAnalysis && stored.manifest.sources.some(entry =>
           canonical(entry) === canonical(acceptedAnalysisSource(version, selection)))) analysisSource = check.data;
     }
-    let reuseOrigin: IndexedOrdinaryReuseOrigin | undefined;
+    let reuseOrigin: OrdinaryReuseOrigin | undefined;
     if (payload.type === "reuse" && fact.data.state === "loaded" && snapshot.migration === undefined) {
-      const checked = await readIndexedOrdinaryReuseOrigin(decoded.data, payload.reuse, stored.manifest, fact.data.mode, {
+      const checked = await readOrdinaryReuseOrigin(decoded.data, payload.reuse, stored.manifest, fact.data.mode, {
         version, round, baseline: state.base.sha256, basedOn, sourceLedger,
       });
       if (!checked.ok) return checked;
@@ -5042,20 +5065,19 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
 }
 
 
-type IndexedOrdinaryReuseOrigin = {
+type OrdinaryReuseOrigin = {
   version: Protocol.VersionId;
   manifest: Evidence.Manifest;
   delivery?: Omit<DeliveryRecord, "active">;
-  predecessor?: IndexedOrdinaryReuseOrigin;
+  predecessor?: OrdinaryReuseOrigin;
 };
 
-async function readIndexedOrdinaryReuseOrigin(decoded: DecodedGenerationLedger, reuse: ArtifactReuseRecord | Omit<ArtifactReuseRecord, "active">,
+async function readOrdinaryReuseOrigin(decoded: DecodedGenerationLedger, reuse: ArtifactReuseRecord | Omit<ArtifactReuseRecord, "active">,
   manifest: Evidence.Manifest, mode: number, input: {
     version: Extract<Protocol.VersionRef, { kind: "version" }>; round: { instanceId: string; tddEpoch: number };
     baseline: string; basedOn: Protocol.VersionId | null;
     sourceLedger: (id: Protocol.VersionId) => Protocol.AsyncResult<DecodedGenerationLedger>;
-  }, needsInterfaceOrigin = manifest.sources.some(entry => entry.kind === "chunk" && entry.projection === "public-interface") &&
-    recordSpecFile(reuse).startsWith("fsd/"), seen = new Set<string>()): Protocol.AsyncResult<IndexedOrdinaryReuseOrigin | null> {
+  }, traceModuleOrigin = recordSpecFile(reuse).startsWith("fsd/"), seen = new Set<string>()): Protocol.AsyncResult<OrdinaryReuseOrigin | null> {
   const source = reuse.source;
   if (source === undefined || reuse.baselineFingerprint !== input.baseline || seen.has(reuse.id)) return resultSuccess(null);
   seen.add(reuse.id);
@@ -5083,19 +5105,29 @@ async function readIndexedOrdinaryReuseOrigin(decoded: DecodedGenerationLedger, 
   if (original.payload.type === "receipt") {
     const parent = records.deliveryById.get(original.payload.receipt.deliveryId);
     if (parent?.payload.type !== "delivery" || parent.active !== original.active) return resultSuccess(null);
+    if (sameRound && traceModuleOrigin && (!matchesIndexedDeliveryIdentity(parent, decoded.ledger.project) ||
+        original.payload.receipt.createdAt !== original.record.recordedAt ||
+        Date.parse(original.payload.receipt.createdAt) < Date.parse(parent.payload.delivery.createdAt))) return resultSuccess(null);
     delivery = parent.payload.delivery;
   }
   if (sameRound) {
-    const instance = original.record.manifest.sources.find(item => item.id === "generation-instance");
-    if (instance?.kind !== "graph" || instance.view !== "current" || instance.projection !== "record" ||
-        instance.version === null || !sameProtocolVersion(instance.version, input.version) || instance.state !== "loaded") return resultSuccess(null);
-    let priorEpoch = false;
-    for (let tddEpoch = 0; tddEpoch < input.round.tddEpoch && !priorEpoch; tddEpoch += 1)
-      priorEpoch = instance.sha256 === digest(canonical({ instanceId: input.round.instanceId, tddEpoch }));
-    if (!priorEpoch || designProjection(original.record.manifest) !== designProjection(manifest)) return resultSuccess(null);
+    const instance = generationInstanceSource(original.record.manifest, input.version);
+    if (instance === undefined || !isEarlierGenerationEpoch(instance, input.round) ||
+        designProjection(original.record.manifest) !== designProjection(manifest)) return resultSuccess(null);
+    if (traceModuleOrigin) {
+      const accepted = generationInstanceSource(manifest, input.version);
+      if (accepted === undefined || (original.payload.type === "reuse" && original.payload.reuse.createdAt !== original.record.recordedAt))
+        return resultSuccess(null);
+      let acceptedEpoch = input.round.tddEpoch;
+      while (acceptedEpoch >= 0 &&
+          accepted.sha256 !== digest(canonical({ instanceId: input.round.instanceId, tddEpoch: acceptedEpoch }))) {
+        acceptedEpoch -= 1;
+      }
+      if (!isEarlierGenerationEpoch(instance, { ...input.round, tddEpoch: acceptedEpoch })) return resultSuccess(null);
+    }
   }
-  if (sameRound && needsInterfaceOrigin && original.payload.type === "reuse") {
-    const parent = await readIndexedOrdinaryReuseOrigin(decoded, original.payload.reuse, original.record.manifest, mode, input, true, seen);
+  if (sameRound && traceModuleOrigin && original.payload.type === "reuse") {
+    const parent = await readOrdinaryReuseOrigin(decoded, original.payload.reuse, original.record.manifest, mode, input, true, seen);
     if (!parent.ok || parent.data === null) return parent;
     if (parent.data.version === input.version.id && parent.data.delivery !== undefined)
       return resultSuccess({ version: source.version, manifest: original.record.manifest, delivery: parent.data.delivery });
@@ -6350,21 +6382,30 @@ export async function planArtifactReuses(input: {
         selections.push({ candidate, record, evidenceRecord: existing.record as Evidence.Record<Protocol.VersionId> });
         continue;
       }
-      if (kind === "normal-baseline" && existing.active && ordinary.opening?.ok &&
+      if (kind === "normal-baseline" && ordinary.opening?.ok &&
           isModuleAcceptance(snapshot, recordSpecFile(record)) && record.owner === candidate.tddRoot &&
           snapshot.chunks.some(chunk => chunk.id === record.owner && chunk.file === record.ownerFile &&
             chunk.layer === "fsd" && chunk.role === "test") &&
-          record.source !== undefined && record.source.version !== version &&
+          record.source !== undefined && record.createdAt === existing.record.recordedAt &&
           record.designFingerprint === existing.record.manifest.fingerprint &&
           hasArtifactMode(existing.record.manifest) &&
           reuseMatchesCandidate({ ...record, designFingerprint: candidate.manifest.fingerprint }, candidate) &&
           onlyTddReopenInvalidations(decoded.data, existing)) {
-        // The ordinary candidate already verifies the predecessor, current bytes and mode.
-        const { instanceId, epochs } = ordinary.opening.data.state;
+        const { instanceId, epochs, base } = ordinary.opening.data.state;
+        const confirmedRound = { instanceId, tddEpoch: epochs.tdd };
         const sources = generationSourcesMatchAfterTddReopen({ version: snapshot.version,
-          round: { instanceId, tddEpoch: epochs.tdd }, stored: existing.record.manifest, current: candidate.manifest });
+          round: confirmedRound, stored: existing.record.manifest, current: candidate.manifest });
         if (!sources.ok) return sources;
         renew = sources.data;
+        if (renew && record.source.version === version) {
+          if (candidate.artifactMode === undefined) return resultFailure("SOURCE_INVALID", "Module reuse has no observed artifact mode", { file: record.target });
+          const origin = await readOrdinaryReuseOrigin(decoded.data, record, existing.record.manifest, candidate.artifactMode, {
+            version: snapshot.version, round: confirmedRound, baseline: base.semantic.revision, basedOn: ordinary.basedOn ?? null,
+            sourceLedger: id => readDecodedGenerationLedger({ project: snapshot.project, version: { kind: "version", id } }),
+          });
+          if (!origin.ok) return origin;
+          renew = origin.data !== null;
+        }
       } else if (kind === "migration" && round?.ok) {
         if (originals === undefined) {
           const read = await readOriginals(snapshot.project, version, round.data.instanceId);

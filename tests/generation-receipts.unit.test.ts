@@ -1340,7 +1340,7 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
 });
 
 describe("unit_generation_receipts | direct module TEST reuse", () => {
-  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "tdd-reopen") => {
+  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "tdd-reopen" | "same-version-tdd-reopen") => {
     const verifyLeafInterface = scenario === "leaf-interface";
     const workspace = await initializeManagedGeneration("direct");
     const { project } = workspace;
@@ -1441,7 +1441,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
     await confirmGenerationLayer(project, "tdd");
 
-    let parentToken = "";
+    let parentToken = "", leafToken = "";
     for (const { owner, ownerFile, target, bytes } of artifacts) {
       const result = e3Data(await prepareGeneration({ project, version: E3_VERSION, owner,
         output: "memory", contentMode: "references" }), "deliver " + owner);
@@ -1457,6 +1457,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       if (completed.mode !== "result") throw new Error("Expected a real direct receipt");
       expect(completed.receipt).toMatchObject({ owner, ownerFile, target, artifactAction: "write", artifactSha256: sha256(bytes) });
       if (owner === parentTest) parentToken = delivery.token;
+      if (owner === leafTest) leafToken = delivery.token;
     }
     const readDesign = async (version: Protocol.VersionRef) =>
       e3Data(await readMutationSnapshot({ project, version }), "read the actual generation sources").semantic;
@@ -1474,6 +1475,107 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       expect(selected.sections).toEqual([]);
       return readIndexedAcceptanceGeneration(selected.view);
     });
+    if (scenario === "same-version-tdd-reopen") {
+      expect(e3Data(await readVersionHeader({ project }), "read the active version with no merged parent"))
+        .toMatchObject({ version: E3_VERSION, basedOn: null, merged: false, phase: "tdd-confirm" });
+      const receipt = original.receipts.find(({ owner }) => owner === leafTest);
+      const receiptEvidence = original.ledger.records.find(({ id }) => id === receipt?.id);
+      if (receipt?.artifactAction !== "write" || receiptEvidence === undefined) throw new Error("Expected the leaf's original write");
+      expect(receipt).toMatchObject({ version: E3_WORKING, owner: leafTest, ownerFile: leafFile, target: leafTarget, active: true });
+      expect(e3Data(await resolveGenerationToken({ project, generationToken: leafToken }), "resolve the leaf write before reopening")
+        .deliveryId).toBe(receipt.deliveryId);
+      const selection = { project, version: E3_WORKING, owner: leafTest, target: leafTarget };
+      const history = async () => e3Data(await readGenerationRecords({ ...selection, mode: "historical" }), "read leaf TEST history");
+      const readRound = async () => {
+        const working = e3Data(await readLayerWorkingState({ project, version: E3_VERSION }), "read the current instance and epochs");
+        if (working === null) throw new Error("Expected the original active version");
+        return working.state;
+      };
+      const retainTddDesigns = async () => {
+        await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
+        await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
+      };
+
+      // Reopen the owning layer once to put the real write into history and establish the first reuse.
+      const originalRound = await readRound();
+      expect(e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the module's original FSD round").phase).toBe("fsd-creating");
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+      await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "fsd");
+      await retainTddDesigns();
+      await confirmGenerationLayer(project, "tdd");
+      const priorRound = await readRound();
+      expect(priorRound.instanceId).toBe(originalRound.instanceId);
+      expect(priorRound.epochs.tdd).toBeGreaterThan(originalRound.epochs.tdd);
+      const priorRecords = e3Data(await readGenerationRecords(selection), "verify the explicit same-version reuse");
+      expect(priorRecords.check).toMatchObject({ passed: true, issues: [] });
+      const prior = priorRecords.reuses.find(({ active }) => active);
+      const priorEvidence = priorRecords.ledger.records.find(({ id }) => id === prior?.id);
+      if (prior === undefined || priorEvidence === undefined) throw new Error("Expected a reuse of this version's real write");
+      expect(prior.source).toEqual({ version: E3_VERSION, owner: leafTest, ownerFile: leafFile, target: leafTarget,
+        designFingerprint: receiptEvidence.manifest.fingerprint, artifactFingerprint: receipt.artifactSha256 });
+      expect(priorRecords.receipts).toEqual([{ ...receipt, active: false }]);
+      expect(priorRecords.ledger.records.find(({ id }) => id === receipt.id)).toEqual(receiptEvidence);
+
+      const priorDesign = await readDesign(E3_WORKING);
+      expect(e3Data(await reopenLayer({ project, layer: "tdd" }), "reopen only TDD in the same version").phase).toBe("tdd-creating");
+      await retainTddDesigns();
+      expect(await readRound()).toMatchObject({ instanceId: priorRound.instanceId,
+        epochs: { ...priorRound.epochs, tdd: priorRound.epochs.tdd + 1 } });
+      const reopenedDesign = await readDesign(E3_WORKING);
+      expect(reopenedDesign.revision).toBe(priorDesign.revision);
+      const beforeRenewal = await history();
+      const targetPath = path.join(workspace.root, leafTarget);
+      const bytes = fs.readFileSync(targetPath);
+      expect(sha256(bytes)).toBe(receipt.artifactSha256);
+      try {
+        fs.appendFileSync(targetPath, "// changed bytes before same-version renewal\r\n");
+        const drifted = e3Image(workspace);
+        const refused = e3Data(await planArtifactReuses({ snapshot: reopenedDesign,
+          mutationId: "receipt-same-version-drift", recordedAt: "2026-11-29T12:00:00.000Z" }), "plan with actual module byte drift");
+        expect(refused.records.some(({ target }) => target === leafTarget)).toBe(false);
+        expect(await history()).toEqual(beforeRenewal);
+        expect(e3Image(workspace)).toEqual(drifted);
+      } finally {
+        fs.writeFileSync(targetPath, bytes);
+      }
+
+      await confirmGenerationLayer(project, "tdd");
+      const renewedRecords = e3Data(await readGenerationRecords(selection), "verify reuse registered in the new TDD round");
+      expect(renewedRecords.check).toMatchObject({ passed: true, issues: [] });
+      const renewed = renewedRecords.reuses.find(({ active }) => active);
+      const renewedEvidence = renewedRecords.ledger.records.find(({ id }) => id === renewed?.id);
+      if (renewed === undefined || renewedEvidence === undefined) throw new Error("Expected the renewed same-version module reuse");
+      expect(renewed.id).not.toBe(prior.id);
+      expect(renewed).toEqual({ ...prior, id: renewed.id, createdAt: renewed.createdAt, designFingerprint: renewedEvidence.manifest.fingerprint });
+      const instance = "generation-instance";
+      expect(renewedEvidence.manifest.policyVersion).toBe(priorEvidence.manifest.policyVersion);
+      expect(renewedEvidence.manifest.sources.filter(({ id }) => id !== instance))
+        .toEqual(priorEvidence.manifest.sources.filter(({ id }) => id !== instance));
+      expect(renewedEvidence.manifest.sources.find(({ id }) => id === instance))
+        .toMatchObject({ version: E3_WORKING, sha256: expect.any(String) });
+      expect(renewedEvidence.manifest.sources.find(({ id }) => id === instance)?.sha256)
+        .not.toBe(priorEvidence.manifest.sources.find(({ id }) => id === instance)?.sha256);
+      expect(renewedRecords.reuses).toHaveLength(2);
+      expect(renewedRecords.reuses).toContainEqual({ ...prior, active: false });
+      expect(renewedRecords.receipts).toEqual(priorRecords.receipts);
+      expect(renewedRecords.deliveries).toEqual(priorRecords.deliveries);
+      for (const record of [receiptEvidence, priorEvidence]) {
+        expect(renewedRecords.ledger.records.find(({ id }) => id === record.id)).toEqual(record);
+      }
+      expect(fs.readFileSync(targetPath)).toEqual(bytes);
+      expect(await resolveGenerationToken({ project, generationToken: leafToken })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      const beforeRead = e3Image(workspace);
+      const view = e3Data(await readMutationSnapshot({ project, version: E3_WORKING,
+        selection: { chunks: [], files: [] } }), "load the current TEST index").view;
+      const indexed = e3Data(await readIndexedAcceptanceGeneration(view), "verify the indexed same-version module reuse");
+      expect(indexed.reuses).toContainEqual(renewed);
+      expect(indexed.check.issues.filter(({ file, chunk }) => file === leafTarget || file === leafFile || chunk === leafTest)).toEqual([]);
+      expect(e3Data(await Acceptance.readAcceptanceRecords({ project, version: E3_VERSION }), "read TEST execution evidence").evidence).toEqual([]);
+      expect(e3Image(workspace)).toEqual(beforeRead);
+      return;
+    }
+
     const designAtDelivery = await readDesign(E3_WORKING);
     expect(designAtDelivery.interfaceExports.some(({ boundary }) => boundary === parentDuty)).toBe(false);
     const publicSection = e3Data(ChunkParsing.readChunk({ snapshot: designAtDelivery, chunk: parentDuty, projection: "public-interface" }),
@@ -1921,6 +2023,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     () => checkDirectModuleReuse("leaf-interface"));
   it("renews a verified baseline module TEST after reopening only TDD and still runs all TESTs", { timeout: 180_000 },
     () => checkDirectModuleReuse("tdd-reopen"));
+  it("renews a direct module TEST whose original write comes from this active version", { timeout: 180_000 },
+    () => checkDirectModuleReuse("same-version-tdd-reopen"));
 });
 
 describe("unit_generation_receipts | ordinary reuse", () => {

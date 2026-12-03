@@ -19,7 +19,7 @@ import { readRecords } from "../src/evidence/registry.js";
 import * as EvidenceRegistry from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
-import { confirmLayer } from "../src/new-model/model-manager.js";
+import { confirmLayer, readLayerCommandContext } from "../src/new-model/model-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
@@ -27,7 +27,9 @@ import { openVersion, readLayerConfirmations, readLayerSource, readLayerWorkingS
 import * as Acceptance from "../src/evidence/acceptance.js";
 import { writeLocalConfig } from "../src/foundation/config.js";
 import * as RepositoryHistory from "../src/init/repository-history.js";
-import { confirmVersion } from "../src/new-model/layer-confirmation.js";
+import * as Governance from "../src/new-model/governance.js";
+import { confirmLayer as confirmLayerWithOperations, confirmVersion, type LayerConfirmationOperations } from "../src/new-model/layer-confirmation.js";
+import * as GenerationReceipts from "../src/orchestration/generation-receipts.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 import * as VersionRecords from "../src/versioning/version-manager.js";
 
@@ -1400,6 +1402,76 @@ describe("unit_layer_confirmation", () => {
     expect((await working(fixture)).epochs.fsd).toBe(fsdEpoch);
     expect(e2Data(await readRecords({ ...input, kind: "review" }), "read retained review")).toEqual(review);
     expect(e2Data(await readVersionSnapshot(input), "read current TDD phase").phase).toBe("tdd-creating");
+  });
+
+  it("prepares and uses one progress proposal before planning artifact reuse for reopened indexed TDD", async () => {
+    const fixture = await openFixture();
+    const { project, version } = fixture;
+    const context = e2Data(await readLayerCommandContext({ project }), "read the indexed fixture");
+    const { current, working } = context;
+    if (working === null) throw new Error("Missing indexed working state");
+    expect(current.semantic).toMatchObject({ projection: "indexed/1" });
+    const fingerprint = current.semantic.revision;
+    const reopened = {
+      ...context,
+      header: { ...context.header, phase: "tdd-creating" as const, revision: current.revision },
+      working: { ...working, state: { ...working.state,
+        epochs: { ...working.state.epochs, tdd: working.state.epochs.tdd + 1 },
+        originalRequest: { text: fixture.request, fingerprint: e2Sha256(fixture.request) },
+        confirmations: [{ id: fingerprint, layer: "tdd" as const, beforeRevision: fingerprint,
+          afterRevision: fingerprint, beforeIndex: 0, afterIndex: 0, changes: [], invalidated: true as const }],
+      } },
+    };
+    const emptyWrites = { scope: { root: project.cwd }, changes: [] };
+    const proposal: VersionRecords.VersionProgressProposal = { sourceRevision: current.revision,
+      versionRevision: current.revision, version, layer: "tdd", commit: "pending", phase: "tdd-confirm",
+      committed: [E2_TDD_ROOT], reopened: [], changes: ["confirmed-tdd-batch"], invalidatedChanges: [],
+      writes: { scope: { root: project.cwd }, changes: [] } };
+    const commit = vi.fn();
+    const operations: LayerConfirmationOperations = {
+      parseConfirmInput: () => ({ ok: true, data: { project, layer: "tdd", review: undefined } }),
+      readLayerCommandContext: async () => ({ ok: true, data: reopened }),
+      phaseForCreating: () => "tdd-creating",
+      phaseForConfirm: () => "tdd-confirm",
+      requireNewProfile: () => ({ ok: true, data: null }),
+      lifecyclePath: () => working.state.base.path,
+      lifecycleFailure: (code, error) => ({ ok: false, code, error }),
+      checkAcceptedArtifactAnalysis: async () => ({ ok: true, data: null }),
+      validationRequired: () => [],
+      governanceReportFailure: (_report, error) => ({ ok: false, code: "SPEC_INVALID", error }),
+      prepareInterfaceReview: async () => ({ ok: true, data: { status: undefined, writes: emptyWrites } }),
+      semanticChangeId: () => fingerprint,
+      planReuseConfirmationState: () => ({ ok: true, data: { after: current, writes: emptyWrites } }),
+      commitLayerWrites: async (writes, result) => {
+        commit(writes);
+        return { ok: true, data: result };
+      },
+    };
+    const governance = vi.spyOn(Governance, "evaluateLayerGovernance").mockResolvedValue({
+      ok: true, data: { passed: true, issues: [], fingerprint },
+    });
+    const progress = vi.spyOn(VersionRecords, "prepareVersionProgress").mockResolvedValue({ ok: true, data: proposal });
+    const reuse = vi.spyOn(GenerationReceipts, "planArtifactReuses").mockResolvedValue({ ok: true, data: {
+      kind: "normal-baseline", project, version, sourceRevision: fingerprint, mutationId: fingerprint,
+      requestFingerprint: fingerprint, ledgerBeforeFingerprint: fingerprint, records: [], evidenceRecords: [], writes: emptyWrites,
+    } });
+    try {
+      const result = e2Data(await confirmLayerWithOperations({ project, layer: "tdd" }, operations), "reconfirm indexed TDD");
+      expect(result).toMatchObject({ phase: proposal.phase, confirmedChunks: proposal.committed, confirmedBatchIds: proposal.changes });
+      expect(governance).toHaveBeenCalledTimes(1);
+      expect(progress).toHaveBeenCalledTimes(1);
+      expect(progress).toHaveBeenCalledWith({ project, version, before: current, working: current,
+        layer: "tdd", expectedPhase: "tdd-creating", nextPhase: "tdd-confirm", commit: "pending" });
+      expect(reuse).toHaveBeenCalledTimes(1);
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(commit.mock.calls[0]![0]).toContain(proposal.writes);
+      const order = [governance, progress, reuse, commit].map((spy) => spy.mock.invocationCallOrder[0]!);
+      expect(order).toEqual([...order].sort((left, right) => left - right));
+    } finally {
+      governance.mockRestore();
+      progress.mockRestore();
+      reuse.mockRestore();
+    }
   });
 
   it("rejects final confirmation before the active version has an effective TDD confirmation", async () => {
