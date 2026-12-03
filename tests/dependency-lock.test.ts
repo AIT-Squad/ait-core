@@ -182,6 +182,62 @@ function buildFingerprint(directory: string, artifacts: string[]): string {
   return hash.digest("hex");
 }
 
+function verifyRoundPackage(
+  record: RoundPackage,
+  directory: string,
+  roundId: string,
+  fingerprint: string,
+  artifacts: string[],
+): void {
+  expect(record).toMatchObject({ roundId, version: manifest.version, buildFingerprint: fingerprint });
+  expect(record.pack).toMatchObject({ filename: `${manifest.name}-${manifest.version}.tgz`, version: manifest.version });
+  const fixture = fs.realpathSync(directory);
+  for (const artifact of [record.tarball, record.packageRoot]) {
+    expect(path.isAbsolute(artifact), artifact).toBe(true);
+    const relative = path.relative(fixture, fs.realpathSync(artifact));
+    expect(relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative), artifact).toBe(true);
+  }
+  expect(path.basename(record.tarball)).toBe(record.pack.filename);
+  expect(path.basename(record.packageRoot)).toBe(manifest.name);
+  expect(fs.lstatSync(record.packageRoot).isDirectory()).toBe(true);
+
+  const importEntry = "dist/src/index.js";
+  const typesEntry = "dist/src/index.d.ts";
+  const binEntry = "dist/src/bin.js";
+  const runtimeFiles = [importEntry, typesEntry, binEntry, "dist/src/api/worker.js"];
+  const referenceFiles = ["package.json", "README.md", "docs/node-api.md", "docs/cli.md"];
+  expect(artifacts).toEqual(expect.arrayContaining(runtimeFiles));
+
+  const packedFiles = new Set(record.pack.files.map((file) => file.path));
+  for (const artifact of [...artifacts, ...referenceFiles]) {
+    expect(packedFiles.has(artifact), artifact).toBe(true);
+  }
+  const installedFiles = [...runtimeFiles, ...referenceFiles].map((artifact) => path.join(record.packageRoot, artifact));
+  for (const file of [record.tarball, ...installedFiles]) {
+    const stat = fs.lstatSync(file);
+    expect(stat.isFile() && stat.size > 0, file).toBe(true);
+    expect(stat.mode & 0o222, file).toBe(0);
+  }
+  const integrity = createHash("sha512").update(fs.readFileSync(record.tarball)).digest("base64");
+  expect(record.pack.integrity).toBe(`sha512-${integrity}`);
+  expect(buildFingerprint(record.packageRoot, artifacts)).toBe(fingerprint);
+
+  for (const artifact of referenceFiles) {
+    const bytes = fs.readFileSync(path.join(record.packageRoot, artifact));
+    expect(bytes.equals(fs.readFileSync(path.join(ROOT, artifact))), artifact).toBe(true);
+  }
+  const installed = JSON.parse(fs.readFileSync(path.join(record.packageRoot, "package.json"), "utf8"));
+  expect(installed).toMatchObject({
+    name: manifest.name,
+    version: manifest.version,
+    dependencies: manifest.dependencies,
+    main: `./${importEntry}`,
+    types: `./${typesEntry}`,
+    exports: { ".": { types: `./${typesEntry}`, import: `./${importEntry}` } },
+    bin: { ait: `./${binEntry}` },
+  });
+}
+
 function setPackageWritable(file: string, writable: boolean): void {
   const stat = fs.lstatSync(file);
   if (stat.isSymbolicLink()) return;
@@ -220,12 +276,11 @@ async function publishRoundPackage(): Promise<void> {
   const roundId = requestedRound ?? `round-${randomUUID()}`;
 
   const artifacts = buildArtifacts().sort();
-  expect(artifacts).toContain("dist/src/api/worker.js");
   const fingerprint = buildFingerprint(ROOT, artifacts);
   const readyFile = path.join(directory, "package.json");
   if (explicit && fs.existsSync(readyFile)) {
     const existing = JSON.parse(fs.readFileSync(readyFile, "utf8")) as RoundPackage;
-    expect(existing).toMatchObject({ roundId, version: manifest.version, buildFingerprint: fingerprint });
+    verifyRoundPackage(existing, directory, roundId, fingerprint, artifacts);
     return;
   }
 
@@ -268,22 +323,17 @@ async function publishRoundPackage(): Promise<void> {
     expect(pack.version).toBe(manifest.version);
     expect(pack.filename).toBe(`${manifest.name}-${manifest.version}.tgz`);
     const tarball = path.join(contents, pack.filename);
-    const integrity = createHash("sha512").update(fs.readFileSync(tarball)).digest("base64");
-    expect(pack.integrity).toBe(`sha512-${integrity}`);
     await runNpm(process.execPath, [npm, "install", tarball, "--no-audit", "--no-fund"], {
       cwd: installation, env, encoding: "utf8", windowsHide: true,
     });
 
     const modules = path.join(installation, "node_modules");
     const packageRoot = path.join(modules, manifest.name);
-    expect(fs.lstatSync(packageRoot).isDirectory()).toBe(true);
-    const installed = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")) as PackageManifest;
-    expect(installed).toMatchObject({ name: manifest.name, version: manifest.version, dependencies: manifest.dependencies });
-    expect(buildFingerprint(packageRoot, artifacts)).toBe(fingerprint);
     setPackageWritable(modules, false);
     setPackageWritable(tarball, false);
 
     const record: RoundPackage = { roundId, version: manifest.version, buildFingerprint: fingerprint, tarball, packageRoot, pack };
+    verifyRoundPackage(record, directory, roundId, fingerprint, artifacts);
     const ready = path.join(contents, "package.json");
     // Keep the default marker replaceable on Windows. The tarball and installed files are read-only.
     fs.writeFileSync(ready, JSON.stringify(record) + "\n", { mode: explicit ? 0o444 : 0o644 });

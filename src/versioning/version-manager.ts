@@ -304,10 +304,6 @@ interface MigrationIdentity {
   targetGraphSchema: "ait-specgraph/2";
   baselineFingerprint: Protocol.Sha256;
 }
-export interface MigrationInspection extends MigrationIdentity {
-  eligible: boolean;
-  blockers: { code: string; message: string }[];
-}
 export interface MigrationPreflight extends MigrationIdentity {
   eligible: true;
   baselineRevision: Specs.MutationRevision;
@@ -5734,17 +5730,23 @@ async function migrationCandidates(project:Protocol.ProjectContext,hostCommit:st
   entries.sort((a,b)=>compareStr(a.path,b.path));
   return success({hostCommit,entries,fingerprint:lifecycleDomainHash("ait-migration-source-directory/2",{hostCommit,entries})});
 }
-async function collectMigrationPreflight(project:Protocol.ProjectContext,options:{checkActivity?:boolean;blockers?:MigrationInspection["blockers"]}={}):Protocol.AsyncResult<MigrationPreflightDetail>{
+async function collectMigrationPreflight(
+  project: Protocol.ProjectContext,
+  options: { checkActivity?: boolean } = {},
+): Protocol.AsyncResult<MigrationPreflightDetail> {
   let hasMergedVersion: boolean | undefined;
-  if(options.checkActivity!==false){
-    const states=await listVersionMetaStates(project);if(!states.ok)return states;
+  if (options.checkActivity !== false) {
+    const states = await listVersionMetaStates(project);
+    if (!states.ok) return states;
     hasMergedVersion = states.data.some(({ meta }) => isMerged(meta));
-    const active=activeVersionsFromMeta(states.data.map((state)=>({version:state.meta.version,meta:state.meta})));
-    if(active.length>0){const code=active.length===1?"ACTIVE_VERSION_EXISTS":"ACTIVE_VERSION_CONFLICT";
-      const message="migration requires no active version: "+active.join(", ");
-      if(options.blockers===undefined)return failure(code,message);options.blockers.push({code,message});}
-    if(states.data.length>0&&!hasMergedVersion){const message="migration requires a merged baseline";
-      if(options.blockers===undefined)return failure("PROJECT_NOT_READY",message);options.blockers.push({code:"PROJECT_NOT_READY",message});}
+    const active = activeVersionsFromMeta(states.data.map(({ meta }) => ({ version: meta.version, meta })));
+    if (active.length > 0) {
+      const code = active.length === 1 ? "ACTIVE_VERSION_EXISTS" : "ACTIVE_VERSION_CONFLICT";
+      return failure(code, "migration requires no active version: " + active.join(", "));
+    }
+    if (states.data.length > 0 && !hasMergedVersion) {
+      return failure("PROJECT_NOT_READY", "migration requires a merged baseline");
+    }
   }
   const baseline=await readMutationSnapshot({project,version:{kind:"baseline"}});if(!baseline.ok)return baseline;
   const { profile: sourceProfile, graphSchema } = baseline.data.semantic;
@@ -5759,8 +5761,9 @@ async function collectMigrationPreflight(project:Protocol.ProjectContext,options
   for(const [name,cwd]of[["host",project.cwd],["docs",path.dirname(project.docsRoot)]]as const){
     const status=runGitSync(cwd,["status","--porcelain=v1","--untracked-files=all"]);
     if(status.error!==undefined||status.status!==0)return failure("GIT_FAILED","cannot read "+name+" migration worktree");
-    if(status.stdout!==""){const message="migration requires a clean "+name+" repository";
-      if(options.blockers===undefined)return failure("PROJECT_NOT_READY",message);options.blockers.push({code:"PROJECT_NOT_READY",message});}
+    if (status.stdout !== "") {
+      return failure("PROJECT_NOT_READY", "migration requires a clean " + name + " repository");
+    }
   }
   const candidates=await migrationCandidates(project,host.data.head);if(!candidates.ok)return candidates;
   const artifacts=new Map(sources.data.artifacts.map((entry)=>[pathIdentity(projectPathToAbsolute(project,entry.path)),entry]));
@@ -5782,15 +5785,6 @@ export async function readMigrationPreflight(input:{project:Protocol.ProjectCont
     const project=validateProjectContext(input.project);if(!project.ok)return project;
     const result=await collectMigrationPreflight(project.data);return result.ok?success(result.data.result):result;
   }catch(error){return caughtFailure(error,"readMigrationPreflight failed");}
-}
-export async function inspectMigrationPreflight(input:{project:Protocol.ProjectContext}):Protocol.AsyncResult<MigrationInspection>{
-  try{if(!exactJson(input,["project"]))return failure("USAGE_ERROR","migration inspection requires only project");
-    const project=validateProjectContext(input.project);if(!project.ok)return project;
-    const blockers:MigrationInspection["blockers"]=[];const result=await collectMigrationPreflight(project.data,{blockers});if(!result.ok)return result;
-    const { protocol, sourceProfile, sourceGraphSchema, targetProfile, targetGraphSchema, baselineFingerprint } = result.data.result;
-    return success({ protocol, sourceProfile, ...(sourceGraphSchema === undefined ? {} : { sourceGraphSchema }),
-      targetProfile, targetGraphSchema, baselineFingerprint, eligible: blockers.length === 0, blockers });
-  }catch(error){return caughtFailure(error,"inspectMigrationPreflight failed");}
 }
 async function historicalVersionBinding(project:Protocol.ProjectContext,meta:VersionMeta):Protocol.AsyncResult<VersionBinding>{
   const docsCwd=path.dirname(project.docsRoot),ref=meta.revert_anchor?.docs_ref;

@@ -33,8 +33,7 @@ import {
 import type * as Protocol from "../src/protocol/types.js";
 import {
   IndexManager,
-  readEffectiveIndex,
-  rebuildBaseline as rebuildStoredBaseline,
+  rebuildBaseline,
   type VersionChunkEntry,
   type VersionIndex,
 } from "../src/indexing/index-manager.js";
@@ -754,7 +753,7 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
     const fixture = e1LegacyFixture();
     const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
     const input = { project: fixture.project, unexpected: true };
-    await expect(rebuildStoredBaseline(input)).resolves.toMatchObject({
+    await expect(rebuildBaseline(input)).resolves.toMatchObject({
       ok: false,
       code: "USAGE_ERROR",
       details: { effect: "none" },
@@ -767,11 +766,11 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
     const fixture = e1LegacyFixture(), project = Object.freeze({ ...fixture.project });
     const input = Object.freeze({ project }), original = JSON.stringify(input);
     const sourceBytes = [fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file));
-    const first = e1Data(await rebuildStoredBaseline(input), "ordinary real rebuild");
+    const first = e1Data(await rebuildBaseline(input), "ordinary real rebuild");
     expect(first.index.chunks.map((chunk) => chunk.id)).toEqual(["[FSD]-legacy", "[PRD]-legacy"]);
     const indexBytes = fs.readFileSync(fixture.indexPath), mtime = fs.statSync(fixture.indexPath).mtimeMs;
     expect(parseYaml(indexBytes.toString("utf8"))).toEqual(first.index);
-    expect(await rebuildStoredBaseline({ project: { ...project } })).toEqual({ ok: true, data: first });
+    expect(await rebuildBaseline({ project: { ...project } })).toEqual({ ok: true, data: first });
     expect(fs.readFileSync(fixture.indexPath)).toEqual(indexBytes);
     expect(fs.statSync(fixture.indexPath).mtimeMs).toBe(mtime);
     expect([fixture.prdPath, fixture.fsdPath].map((file) => fs.readFileSync(file))).toEqual(sourceBytes);
@@ -781,7 +780,7 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
 
   it("实际非 no-op 重建只改派生索引，保留图字节；重复调用幂等，坏正文零写入", async () => {
     const fixture = e1LegacyFixture();
-    const first = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "first legacy rebuild");
+    const first = e1Data(await rebuildBaseline({ project: fixture.project }), "first legacy rebuild");
     expect(first.index.chunks.map((chunk) => chunk.id)).toEqual([
       "[FSD]-legacy",
       "[PRD]-legacy",
@@ -800,14 +799,14 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
       "utf8",
     );
 
-    const changed = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "changed legacy rebuild");
+    const changed = e1Data(await rebuildBaseline({ project: fixture.project }), "changed legacy rebuild");
     expect(changed.index.chunks.find((chunk) => chunk.id === "[PRD]-legacy")?.summary)
       .toBe("explicit legacy summary");
     expect(fs.readFileSync(fixture.indexPath).equals(indexBeforeChange)).toBe(false);
     expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
 
     const stableIndex = fs.readFileSync(fixture.indexPath);
-    const repeated = e1Data(await rebuildStoredBaseline({ project: fixture.project }), "idempotent rebuild");
+    const repeated = e1Data(await rebuildBaseline({ project: fixture.project }), "idempotent rebuild");
     expect(repeated.index.chunks).toEqual(changed.index.chunks);
     expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
     expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
@@ -817,7 +816,7 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
       "\n<!-- @id:[PRD]-legacy -->\n## Duplicate\ninvalid duplicate source\n",
       "utf8",
     );
-    const rejected = await rebuildStoredBaseline({ project: fixture.project });
+    const rejected = await rebuildBaseline({ project: fixture.project });
     expect(rejected.ok).toBe(false);
     if (!rejected.ok) expect(rejected.code).toBe("SPEC_INVALID");
     expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
@@ -834,9 +833,9 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
       }
       return Reflect.apply(rename, e1MutableFs.promises, [source, target]);
     });
-    let result: Awaited<ReturnType<typeof rebuildStoredBaseline>>;
+    let result: Awaited<ReturnType<typeof rebuildBaseline>>;
     try {
-      result = await rebuildStoredBaseline({ project: fixture.project });
+      result = await rebuildBaseline({ project: fixture.project });
     } finally {
       failure.mockRestore();
     }
@@ -996,8 +995,14 @@ describe("effective index and historical changes", () => {
       const parentBytes = fs.readFileSync(parentPath);
       const before = e1TreeDigests(root);
       const capture = await e1ObserveIndexedRead(project, async () => ({
-        parent: e1Data(await readEffectiveIndex({ project, version: parent }), "read the complete parent index"),
-        current: e1Data(await readEffectiveIndex({ project, version }), "read the empty index delta"),
+        parent: e1Data(
+          await readMutationSnapshot({ project, version: parent, scope: { files: [], ids: [] } }),
+          "read the complete parent index",
+        ),
+        current: e1Data(
+          await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
+          "read the empty index delta",
+        ),
         changes: index.loadVersionIndex(version.id),
       }));
       expect(capture.markdown).toEqual([]);
@@ -1009,6 +1014,7 @@ describe("effective index and historical changes", () => {
       expect(e1TreeDigests(root)).toEqual(before);
 
       const mutation = e1Data(await readMutationSnapshot({ project, version, scope: { ids: [id], files: [] } }), "read the changed file");
+      expect(capture.value.current.revision).toBe(mutation.revision);
       const document = mutation.documents[0]!;
       const row = mutation.index.chunks.find((entry) => entry.id === id)!;
       const original = Buffer.from(document.content, "utf8").subarray(row.range.startByte, row.range.endByte).toString("utf8");
@@ -1062,10 +1068,14 @@ describe("effective index and historical changes", () => {
       expect(stored.revision).toBe(changed.revision);
       const after = e1TreeDigests(root);
       const modified = await e1ObserveIndexedRead(project, async () => ({
-        current: e1Data(await readEffectiveIndex({ project, version }), "read the modified index"),
+        current: e1Data(
+          await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
+          "read the modified index",
+        ),
         changes: index.loadVersionIndex(version.id),
       }));
       expect(modified.markdown).toEqual([]);
+      expect(modified.value.current.revision).toBe(stored.revision);
       expect(modified.value.current.index.chunks.map((entry) => entry.id)).toEqual(capture.value.parent.index.chunks.map((entry) => entry.id));
       expect(modified.value.current.index.chunks.find((entry) => entry.id === id)).toMatchObject({ title, file });
       expect(modified.value.changes.chunks.map(({ id, action }) => [id, action])).toEqual([[id, "modify"]]);

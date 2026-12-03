@@ -2,8 +2,6 @@
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { spawnSync } from "node:child_process";
-
 import { createHash, randomUUID } from "node:crypto";
 
 import fs from "node:fs";
@@ -43,6 +41,10 @@ import { openVersion } from "../src/versioning/version-manager.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
+
+import {
+  createLifecycleWorkspace, directModuleCoverage, git, graph, managedRunnerCommand, node, readTrace, writeFile,
+} from "./fixtures/lifecycle.js";
 
 const processorTopology = vi.hoisted(() => ({ cores: undefined as number | undefined }));
 
@@ -161,12 +163,6 @@ function data<T>(result: Protocol.Result<T>, label: string): T {
   return result.data;
 }
 
-function git(cwd: string, args: string[], environment: NodeJS.ProcessEnv = process.env): string {
-  const result = spawnSync("git", args, { cwd, env: { ...environment, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", windowsHide: true });
-  if (result.error || result.status !== 0) throw new Error(`Fixture git ${args.join(" ")}: ${result.stderr || result.error}`);
-  return result.stdout.trim();
-}
-
 function originalState(): { head: string; index: string | null; files: [string, string][] } {
   const files = git(ORIGINAL_ROOT, ["ls-files", "-co", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort();
   const index = path.resolve(ORIGINAL_ROOT, git(ORIGINAL_ROOT, ["rev-parse", "--git-path", "index"]));
@@ -214,24 +210,22 @@ function removeOwned(base: string): void {
   fs.rmSync(resolved, { recursive: true, force: true });
 }
 
-async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>,
-  allocate: () => string = () => fs.mkdtempSync(path.join(os.tmpdir(), "ait-acceptance-test-"))): Promise<T> {
+async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
   if (fixtureInProgress || fixtureTimedOut) throw new Error("A previous timed-out fixture is still active; its environment must be preserved");
-  const base = allocate();
+  const { base, home, project, env } = createLifecycleWorkspace({ initializeGit: false });
   fixtureInProgress = true;
-  const home = path.join(base, "home"); const cwd = path.join(base, "project 空格 space");
-  fs.mkdirSync(home); fs.mkdirSync(cwd);
-  const docsRoot = path.join(cwd, "project-docs", "docs"), metaRoot = path.join(cwd, "project-docs", ".meta");
-  const project = { cwd, docsRoot, metaRoot };
+  const { cwd } = project;
   const observation: SandboxObservation = { base, home, cwd, completed: false, settled: false, retained: false };
   currentSandboxes.push(observation);
-  const overrides: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
-    GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-    GIT_AUTHOR_NAME: "acceptance-fixture", GIT_AUTHOR_EMAIL: "acceptance@localhost", GIT_COMMITTER_NAME: "acceptance-fixture", GIT_COMMITTER_EMAIL: "acceptance@localhost" };
-  const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"];
-  const previous = new Map([...Object.keys(overrides), ...cleared].map((key) => [key, process.env[key]]));
   const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(home); syncBuiltinESMExports();
-  Object.assign(process.env, overrides); for (const key of cleared) delete process.env[key];
+  const previous = new Map<string, string | undefined>();
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(env)])) {
+    const value = env[key];
+    if (process.env[key] === value) continue;
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   let complete = false;
   try { const result = await work({ base, home, project }); complete = true; observation.completed = true; return result; }
   catch (error) {
@@ -252,13 +246,6 @@ async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>,
       finally { fixtureInProgress = false; }
     }
   }
-}
-
-function graph(): Specs.GraphDelta { return { nodes: { set: [], remove: [] }, add: [], remove: [], artifactBindings: { set: [], removeOwners: [] },
-  testCoverage: { set: [], removeTests: [] }, interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } }; }
-
-function node(chunk: string, file: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.NodeFact["role"]): Specs.NodeFact {
-  return { id: chunk, file, layer, containingChunk, role };
 }
 
 function add(chunk: string, file: string, content: string, after: string | null): Specs.Decision {
@@ -306,7 +293,7 @@ async function initialize(sandbox: Sandbox, format: FixtureGraph = "ait-specgrap
     }), "encode the canonical historical acceptance graph");
     fs.writeFileSync(path.join(sandbox.project.metaRoot, "specgraph.yaml"), graphBytes);
   }
-  fs.writeFileSync(path.join(sandbox.project.cwd, ".gitignore"), "project-docs/\n");
+  writeFile(sandbox.project.cwd, ".gitignore", "project-docs/\n");
   for (const root of [sandbox.project.cwd, path.join(sandbox.project.cwd, "project-docs")]) {
     if (!fs.existsSync(path.join(root, ".git"))) { git(root, ["init"]); git(root, ["symbolic-ref", "HEAD", "refs/heads/main"]); }
     git(root, ["add", "-A"]);
@@ -425,11 +412,6 @@ else process.stdout.write('scenario=' + runId + ' assertions=passed\n');
 }
 `;
 
-function directModuleCoverage(module: Module, childTests: string[] = [], unitTargets: string[] = []): Specs.TestCoverage {
-  return { test: module.test, kind: "module", subjects: [module.responsibility], testTdds: [], childTests, unitTargets,
-    requiredRuns: module.runs.map((id) => ({ id, scenario: module.responsibility })) };
-}
-
 async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph): Promise<Fixture> {
   const baseline = await initialize(sandbox, format);
   const modules = moduleDefinitions(depth, rootRuns);
@@ -505,7 +487,7 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
   for (const [file, target, content] of [[IMPL_FILE, IMPL_ARTIFACT, IMPLEMENTATION], ...modules.map((current) => [current.testFile, current.artifact, TEST_PROGRAM])]) {
     const prepared = data(await prepareGeneration({ project: fixture.project, tdd: file! }), "actual generation delivery");
     if (prepared.mode !== "prepare") throw new Error("Generation returned a receipt before writing an artifact");
-    const artifact = path.join(fixture.project.cwd, target!); fs.mkdirSync(path.dirname(artifact), { recursive: true }); fs.writeFileSync(artifact, content!);
+    writeFile(fixture.project.cwd, target!, content!);
     const receipt = data(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token, changedFiles: [target!] }), "actual generated result");
     expect(receipt.mode).toBe("result");
   }
@@ -553,19 +535,13 @@ async function makeDirectFixture(sandbox: Sandbox, moduleRuns: string[]): Promis
     const prepared = data(await prepareGeneration({ project: fixture.project, owner }), "prepare direct owner " + owner);
     if (prepared.mode !== "prepare") throw new Error("Missing generation delivery for " + owner);
     expect(prepared.delivery.record).toMatchObject({ owner, ownerFile: file, target });
-    const output = path.join(fixture.project.cwd, target);
-    fs.mkdirSync(path.dirname(output), { recursive: true });
-    fs.writeFileSync(output, content);
+    writeFile(fixture.project.cwd, target, content);
     const saved = data(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token,
       changedFiles: [target] }), "record direct owner " + owner);
     if (saved.mode !== "result") throw new Error("Missing generation receipt for " + owner);
     expect(saved.receipt).toMatchObject({ owner, ownerFile: file, target, artifactSha256: digest(content), active: true });
   }
   return fixture;
-}
-
-function readTrace<T>(file: string): T[] {
-  return fs.readFileSync(file, "utf8").trimEnd().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as T);
 }
 
 function events(fixture: Pick<Fixture, "project">): Event[] {
@@ -579,13 +555,8 @@ async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> =
   const configuredRuns: Acceptance.TestRun[] = shown.scope.targets.flatMap((target) => target.requiredRuns.map((run) => {
     const artifact = snapshot.semantic.artifacts.find((entry) => entry.tdd === run.testTdd);
     if (artifact === undefined) throw new Error(`Required run ${run.id} has no actual test artifact`);
-    const behavior = behaviors[run.id] ?? {};
-    return { id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario, after: [], command: {
-      executable: process.execPath, args: [path.join(fixture.project.cwd, artifact.target), run.id, JSON.stringify(behavior),
-        ...(behavior.reporter === "joined" ? ["--reporter=json"] : behavior.reporter === "split" ? ["--reporter", "json"] : [])],
-      cwd: fixture.project.cwd, timeoutMs: behavior.timeoutMs ?? (behavior.mode === "wait" ? 150 : 10_000),
-      ...(behavior.env === undefined ? {} : { env: behavior.env }),
-    } };
+    return { id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario, after: [],
+      command: managedRunnerCommand(fixture.project.cwd, artifact.target, run.id, behaviors[run.id]) };
   }));
   return { version, snapshot: snapshot.semantic, affected: [] as string[],
     generation: data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: version } }), "real generation inputs"),

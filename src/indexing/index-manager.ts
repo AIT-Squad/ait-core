@@ -587,16 +587,6 @@ export async function rebuildBaseline(input: {
   }
 }
 
-/** Effective index of the selected current-format version, captured without opening its Markdown. */
-export async function readEffectiveIndex(input: {
-  project: Protocol.ProjectContext;
-  version: Protocol.VersionRef;
-  expectedMutationRevision?: Specs.MutationRevision;
-}): Protocol.AsyncResult<{ index: Index; revision: Specs.SemanticRevision }> {
-  const selected = await readMutationSnapshot({ ...input, scope: { files: [], ids: [] } });
-  return selected.ok ? resultSuccess({ index: selected.data.index, revision: selected.data.revision }) : selected;
-}
-
 function readCurrentActionHistory(file: string, meta: VersionMeta): Specs.ChangeHistory | null {
   const lifecycle = meta.lifecycle!;
   const referenced = new Set([...lifecycle.committedBatchIds, ...lifecycle.invalidatedBatchIds]);

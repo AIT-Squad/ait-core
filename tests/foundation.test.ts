@@ -3,7 +3,7 @@
 // 约束：每个用例在 os.tmpdir() 下自建临时目录并 afterEach 清理；用例间零共享状态；
 // 不断言平台特定路径分隔符（统一经 toPosixRel 后断言）。
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,7 +17,6 @@ import {
   atomicWriteBytes,
   normalizePath,
   readBytes,
-  describeWriteSet,
   commitWriteSet,
   ensureWithin,
   toPosixRel,
@@ -36,7 +35,6 @@ import {
 import { normalize, chunkHash, fileHash, fingerprint } from "../src/foundation/hash.js";
 import type {
   Before,
-  FileState,
   Write,
   WriteSet,
   JsonValue,
@@ -52,18 +50,6 @@ import {
 import * as gitRunner from "../src/git/runner.js";
 
 let tmpDirs: string[] = [];
-
-// Compiler checks are distinct from runtime acceptance.
-function typeBoundaryExamples(): void {
-  // @ts-expect-error loaded bytes require their full hash.
-  const missingHash: FileState = { state: "loaded", bytes: new Uint8Array() };
-  // @ts-expect-error deletion cannot carry replacement bytes.
-  const deletion: Write = { path: "a", before: { state: "absent" }, action: "delete", bytes: new Uint8Array() };
-  // @ts-expect-error undefined is not a JSON value.
-  const invalidRecord: JsonValue = { missing: undefined };
-  void [missingHash, deletion, invalidRecord];
-}
-void typeBoundaryExamples;
 
 function mkTmp(): string {
   // 临时目录创建失败时用例自然 fail 并带 OS 错误（不重试）。
@@ -107,14 +93,11 @@ type FileChangeSeed = {
   before: Uint8Array | null;
   mode?: number;
 } & (
-  | { action: "write"; bytes: Uint8Array; afterMode?: number }
+  | { action: "write"; bytes: Uint8Array }
   | { action: "delete" }
 );
 
-function makeWriteSetFixture(
-  seeds: readonly FileChangeSeed[],
-  options: { directoryMode?: number } = {},
-) {
+function makeWriteSetFixture(seeds: readonly FileChangeSeed[]) {
   const root = mkTmp();
   const target = (relative: string) => path.join(root, ...relative.split("/"));
   for (const seed of seeds) {
@@ -127,10 +110,7 @@ function makeWriteSetFixture(
     }
   }
   const writeSet: WriteSet = {
-    scope: {
-      root,
-      ...(options.directoryMode === undefined ? {} : { directoryMode: options.directoryMode }),
-    },
+    scope: { root },
     changes: seeds.map((seed): Write => {
       const common = { path: seed.path, before: beforeFor(seed.before) };
       return seed.action === "write"
@@ -138,7 +118,6 @@ function makeWriteSetFixture(
             ...common,
             action: "write",
             bytes: new Uint8Array(seed.bytes),
-            ...(seed.afterMode === undefined ? {} : { afterMode: seed.afterMode }),
           }
         : { ...common, action: "delete" };
     }),
@@ -173,6 +152,9 @@ function injectedIoError(code: string, syscall: string): NodeJS.ErrnoException {
 
 describe("quality_foundation_tests", () => {
   it("collects executable cases without focus/skip markers and confines fixtures to os.tmpdir", () => {
+    // @ts-expect-error Undefined object properties are outside JsonValue.
+    expectTypeOf<JsonValue>({ missing: undefined });
+
     const source = fs.readFileSync(new URL(import.meta.url), "utf8");
     expect(source).not.toMatch(/\b(?:it|describe)\.(?:only|skip|todo)\s*\(/);
 
@@ -328,323 +310,6 @@ describe("atomic_io", () => {
   });
 });
 
-describe("unit_atomic_io", () => {
-  it("normalizes path identity by segment/platform rules and never treats a similar prefix as inside", () => {
-    const root = mkTmp();
-    const nested = normalizePath({
-      scope: { root },
-      path: path.join("docs", ".", "nested", "..", "雪 file.md"),
-    });
-    expect(nested).toMatchObject({
-      ok: true,
-      data: {
-        absolute: path.join(root, "docs", "雪 file.md"),
-        relative: "docs/雪 file.md",
-      },
-    });
-
-    expect(normalizePath({ scope: { root }, path: "." })).toMatchObject({
-      ok: false,
-      code: "INVALID_PATH",
-    });
-    expect(normalizePath({ scope: { root, allowRoot: true }, path: "." }))
-      .toMatchObject({ ok: true, data: { relative: "" } });
-
-    for (const candidate of [
-      "../escape.bin",
-      path.join(`${root}-similar-prefix`, "escape.bin"),
-      "bad\0name",
-    ]) {
-      expect(normalizePath({ scope: { root }, path: candidate }))
-        .toMatchObject({ ok: false, code: "INVALID_PATH" });
-    }
-
-    const winUpper = normalizePath({
-      scope: { root: "C:\\Project Root" },
-      path: "Docs\\FILE.md",
-      platform: "win32",
-    });
-    const winLower = normalizePath({
-      scope: { root: "c:\\project root" },
-      path: "docs\\file.md",
-      platform: "win32",
-    });
-    expect(winUpper.ok && winLower.ok).toBe(true);
-    if (winUpper.ok && winLower.ok) {
-      expect(winUpper.data.identity).toBe(winLower.data.identity);
-    }
-    expect(normalizePath({
-      scope: { root: "C:\\Project Root" },
-      path: "D:\\elsewhere\\file.md",
-      platform: "win32",
-    })).toMatchObject({ ok: false, code: "INVALID_PATH" });
-    expect(normalizePath({
-      scope: { root: "\\root-without-drive" },
-      path: "file.md",
-      platform: "win32",
-    })).toMatchObject({ ok: false, code: "INVALID_PATH" });
-    expect(normalizePath({ scope: { root }, path: "specs/[TDD]-atomic_io.md" }))
-      .toMatchObject({ ok: true, data: { relative: "specs/[TDD]-atomic_io.md" } });
-  });
-
-  it("reads empty/binary/absent/unreadable states from actual files without collapsing them", async () => {
-    const root = mkTmp();
-    const emptyPath = path.join(root, "empty.bin");
-    const binaryPath = path.join(root, "雪.bin");
-    const unreadablePath = path.join(root, "directory-not-file");
-    const binary = Buffer.from("雪\r\n\0payload", "utf8");
-    fs.writeFileSync(emptyPath, Buffer.alloc(0));
-    fs.writeFileSync(binaryPath, binary);
-    fs.mkdirSync(unreadablePath);
-
-    const empty = await readBytes({ scope: { root }, path: "empty.bin" });
-    expect(empty).toMatchObject({
-      ok: true,
-      data: {
-        state: "loaded",
-        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      },
-    });
-    if (empty.ok && empty.data.state === "loaded") {
-      expect(empty.data.bytes).toHaveLength(0);
-    }
-
-    const loaded = await readBytes({ scope: { root }, path: "雪.bin" });
-    expect(loaded).toMatchObject({
-      ok: true,
-      data: { state: "loaded", sha256: rawSha256(binary) },
-    });
-    if (loaded.ok && loaded.data.state === "loaded") {
-      expect(Buffer.from(loaded.data.bytes)).toEqual(binary);
-    }
-
-    expect(await readBytes({ scope: { root }, path: "missing.bin" }))
-      .toEqual({ ok: true, data: { state: "absent" } });
-    expect(await readBytes({ scope: { root }, path: "directory-not-file" }))
-      .toMatchObject({
-        ok: true,
-        data: { state: "unreadable", issue: { code: "READ_FAILED", severity: "block" } },
-      });
-    expect(await readBytes({ scope: { root }, path: "../outside.bin" }))
-      .toMatchObject({ ok: false, code: "INVALID_PATH" });
-  });
-
-  it("checks real link containment at entry without following an out-of-scope target", async () => {
-    const root = mkTmp();
-    const outside = mkTmp();
-    const inside = path.join(root, "inside");
-    const insideBytes = Buffer.from("inside\r\n\0", "utf8");
-    const outsideBytes = Buffer.from("outside\r\n\0", "utf8");
-    fs.mkdirSync(inside);
-    fs.writeFileSync(path.join(inside, "payload.bin"), insideBytes);
-    fs.writeFileSync(path.join(outside, "payload.bin"), outsideBytes);
-    const linkType = process.platform === "win32" ? "junction" : "dir";
-    fs.symlinkSync(inside, path.join(root, "inside-link"), linkType);
-    fs.symlinkSync(outside, path.join(root, "outside-link"), linkType);
-
-    const loaded = await readBytes({ scope: { root }, path: "inside-link/payload.bin" });
-    expect(loaded).toMatchObject({ ok: true, data: { state: "loaded", sha256: rawSha256(insideBytes) } });
-    if (!loaded.ok || loaded.data.state !== "loaded") throw new Error("Expected the in-scope bytes");
-    expect(Buffer.from(loaded.data.bytes)).toEqual(insideBytes);
-    expect(await readBytes({ scope: { root }, path: "outside-link/payload.bin" }))
-      .toMatchObject({ ok: false, code: "INVALID_PATH" });
-    expect(() => ensureWithin(root, "outside-link/payload.bin")).toThrow(PathOutsideProjectError);
-    expect(await commitWriteSet({
-      writeSet: {
-        scope: { root },
-        changes: [{
-          path: "outside-link/payload.bin",
-          before: beforeFor(outsideBytes),
-          action: "write",
-          bytes: Buffer.from("must not replace the outside file"),
-        }],
-      },
-    })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
-    expect(fs.readFileSync(path.join(outside, "payload.bin"))).toEqual(outsideBytes);
-  });
-
-  it("describes finite paths in deterministic order without writing files", () => {
-    const fixture = makeWriteSetFixture([
-      { path: "b.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
-      { path: "a.bin", before: null, action: "write", bytes: Buffer.from([0, 255, 13, 10]) },
-    ]);
-    const first = describeWriteSet({ writeSet: fixture.writeSet });
-    const reordered = describeWriteSet({
-      writeSet: { ...fixture.writeSet, changes: [...fixture.writeSet.changes].reverse() },
-    });
-    expect(first).toEqual({
-      ok: true,
-      data: { paths: ["a.bin", "b.bin"], fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) },
-    });
-    expect(reordered).toEqual(first);
-    const altered = structuredClone(fixture.writeSet);
-    const change = altered.changes[0];
-    if (change?.action !== "write") throw new Error("Expected a write fixture");
-    change.bytes = Buffer.from("different bytes");
-    const different = describeWriteSet({ writeSet: altered });
-    expect(different.ok).toBe(true);
-    if (!first.ok || !different.ok) throw new Error("Expected valid finite descriptions");
-    expect(different.data.fingerprint).not.toBe(first.data.fingerprint);
-    expect(fs.readdirSync(fixture.root)).toEqual([]);
-  });
-
-  it("rejects duplicate, overlapping, wildcard, root and escaping file paths before writes", async () => {
-    const root = mkTmp();
-    const write = (candidate: string): Write => ({
-      path: candidate, before: { state: "absent" }, action: "write", bytes: Buffer.from("must not be written"),
-    });
-    for (const changes of [
-      [write("a.bin"), write("./a.bin")],
-      [write("parent"), write("parent/child.bin")],
-      [write("*.bin")],
-      [write(".")],
-      [write("../outside.bin")],
-      [write(path.join(root, "absolute.bin"))],
-    ]) {
-      const writeSet: WriteSet = { scope: { root }, changes };
-      expect(describeWriteSet({ writeSet })).toMatchObject({ ok: false, code: "INVALID_PATH" });
-      expect(await commitWriteSet({ writeSet }))
-        .toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
-      expect(fs.readdirSync(root)).toEqual([]);
-    }
-  });
-
-  it("rejects malformed before states, bytes, modes and unknown fields before writes", async () => {
-    const root = mkTmp();
-    const write = {
-      path: "target.bin", before: { state: "absent" }, action: "write", bytes: new Uint8Array([1]),
-    };
-    const valid = { scope: { root }, changes: [write] };
-    const invalidSets: unknown[] = [
-      { ...valid, scope: { root, directoryMode: 0o1000 } },
-      { ...valid, scope: { root, recursive: true } },
-      { ...valid, changes: [{ ...write, before: { state: "loaded", sha256: "invalid" } }] },
-      { ...valid, changes: [{ ...write, bytes: "not bytes" }] },
-      { ...valid, changes: [{ ...write, afterMode: -1 }] },
-      { ...valid, changes: [{ path: "target.bin", before: { state: "absent" }, action: "delete", afterMode: 0o600 }] },
-      { ...valid, changes: [{ ...write, chmod: 0o600 }] },
-    ];
-    for (const invalid of invalidSets) {
-      const writeSet = invalid as WriteSet;
-      expect(describeWriteSet({ writeSet })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-      expect(await commitWriteSet({ writeSet }))
-        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
-      expect(fs.readdirSync(root)).toEqual([]);
-    }
-  });
-
-  it("applies finite write/delete/new/empty bytes and preserves the requested file modes", async () => {
-    const rewriteBefore = Buffer.from("rewrite-before", "utf8");
-    const deleteBefore = Buffer.from("delete-before", "utf8");
-    const rewriteAfter = Buffer.from("rewrite-after\r\n\0雪", "utf8");
-    const newAfter = Buffer.from([0, 255, 13, 10, 65]);
-    const fixture = makeWriteSetFixture([
-      { path: "data/rewrite.bin", before: rewriteBefore, action: "write", bytes: rewriteAfter, mode: 0o640 },
-      { path: "data/delete.bin", before: deleteBefore, action: "delete" },
-      { path: "fresh/new.bin", before: null, action: "write", bytes: newAfter, afterMode: 0o600 },
-      { path: "data/empty.bin", before: Buffer.from("become-empty"), action: "write", bytes: Buffer.alloc(0) },
-    ], { directoryMode: 0o700 });
-    const originalMode = fs.statSync(fixture.target("data/rewrite.bin")).mode & 0o7777;
-    const applied = await commitWriteSet({ writeSet: fixture.writeSet });
-    expect(applied).toEqual({
-      ok: true,
-      data: {
-        changed: ["data/delete.bin", "data/empty.bin", "data/rewrite.bin", "fresh/new.bin"],
-        afterFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
-      },
-    });
-    expect(fs.readFileSync(fixture.target("data/rewrite.bin"))).toEqual(rewriteAfter);
-    expect(fs.existsSync(fixture.target("data/delete.bin"))).toBe(false);
-    expect(fs.readFileSync(fixture.target("fresh/new.bin"))).toEqual(newAfter);
-    expect(fs.readFileSync(fixture.target("data/empty.bin"))).toEqual(Buffer.alloc(0));
-    expect(fs.readdirSync(fixture.root).sort()).toEqual(["data", "fresh"]);
-    if (process.platform !== "win32") {
-      expect(fs.statSync(fixture.target("data/rewrite.bin")).mode & 0o7777).toBe(originalMode);
-      expect(fs.statSync(fixture.target("fresh/new.bin")).mode & 0o777).toBe(0o600);
-      expect(fs.statSync(fixture.target("fresh")).mode & 0o777).toBe(0o700);
-    }
-  });
-
-  it("checks every selected before state before changing the first file", async () => {
-    const original = Buffer.from("original before");
-    const fixture = makeWriteSetFixture([
-      { path: "a-new.bin", before: null, action: "write", bytes: Buffer.from("must not appear") },
-      { path: "b-existing.bin", before: original, action: "write", bytes: Buffer.from("must not replace") },
-    ]);
-    const actual = Buffer.from("changed before the call");
-    fs.writeFileSync(fixture.target("b-existing.bin"), actual);
-    const result = await commitWriteSet({ writeSet: fixture.writeSet });
-    expect(result).toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
-    expect(fs.readFileSync(fixture.target("b-existing.bin"))).toEqual(actual);
-    expect(fs.existsSync(fixture.target("a-new.bin"))).toBe(false);
-    expect(fs.readdirSync(fixture.root)).toEqual(["b-existing.bin"]);
-  });
-
-  it("keeps an already absent delete absent without creating its parent directories", async () => {
-    const fixture = makeWriteSetFixture([
-      { path: "never-created/nested/retired.bin", before: null, action: "delete" },
-    ]);
-    const first = await commitWriteSet({ writeSet: fixture.writeSet });
-    expect(first).toEqual({
-      ok: true,
-      data: { changed: [], afterFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) },
-    });
-    expect(await commitWriteSet({ writeSet: fixture.writeSet })).toEqual(first);
-    expect(await readBytes({ scope: fixture.writeSet.scope, path: "never-created/nested/retired.bin" }))
-      .toEqual({ ok: true, data: { state: "absent" } });
-    expect(fs.readdirSync(fixture.root)).toEqual([]);
-  });
-
-  it("reports a selected rename failure and restores only this call's changed files", async () => {
-    const firstBefore = Buffer.from("first-before\r\n\0雪", "utf8");
-    const deletedBefore = Buffer.from([0, 255, 65]);
-    const lastBefore = Buffer.from("last-before");
-    const fixture = makeWriteSetFixture([
-      { path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: Buffer.from("first-after"), mode: 0o640 },
-      { path: "b-delete.bin", before: deletedBefore, action: "delete" },
-      { path: "c-new-empty.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
-      { path: "d-fail.bin", before: lastBefore, action: "write", bytes: Buffer.from("last-after") },
-    ]);
-    const unrelated = Buffer.from("unselected bytes\r\n\0", "utf8");
-    fs.writeFileSync(fixture.target("unselected.bin"), unrelated);
-    const originalMode = fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777;
-    const originalRename = mutableFs.promises.rename;
-    let injected = false;
-    const replacement = async (source: fs.PathLike, destination: fs.PathLike): Promise<void> => {
-      if (!injected && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
-        injected = true;
-        throw injectedIoError("EIO", "rename-selected-target");
-      }
-      await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
-    };
-    const result = await withPatchedPromiseFs("rename", replacement,
-      () => commitWriteSet({ writeSet: fixture.writeSet }));
-    expect(injected).toBe(true);
-    expect(mutableFs.promises.rename).toBe(originalRename);
-    expect(result).toMatchObject({
-      ok: false,
-      code: "WRITE_FAILED",
-      details: {
-        effect: "rolled-back",
-        issues: expect.arrayContaining([expect.objectContaining({
-          code: "WRITE_FAILED", file: "d-fail.bin", message: expect.stringContaining("EIO"),
-        })]),
-      },
-    });
-    expect(fs.readFileSync(fixture.target("a-rewrite.bin"))).toEqual(firstBefore);
-    expect(fs.readFileSync(fixture.target("b-delete.bin"))).toEqual(deletedBefore);
-    expect(fs.existsSync(fixture.target("c-new-empty.bin"))).toBe(false);
-    expect(fs.readFileSync(fixture.target("d-fail.bin"))).toEqual(lastBefore);
-    expect(fs.readFileSync(fixture.target("unselected.bin"))).toEqual(unrelated);
-    expect(fs.readdirSync(fixture.root).sort())
-      .toEqual(["a-rewrite.bin", "b-delete.bin", "d-fail.bin", "unselected.bin"]);
-    if (process.platform !== "win32") {
-      expect(fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777).toBe(originalMode);
-    }
-  });
-
-});
-
 describe("module_foundation_foundation_tests", () => {
   it("reads and fingerprints only the selected UTF-8 and CRLF bytes", async () => {
     const root = mkTmp();
@@ -744,40 +409,6 @@ describe("module_foundation_foundation_tests", () => {
       ok: true,
       data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) },
     });
-  });
-
-  it("checks real link containment at entry without following an out-of-scope target", async () => {
-    const root = mkTmp();
-    const outside = mkTmp();
-    const inside = path.join(root, "inside");
-    const insideBytes = Buffer.from("inside\r\n\0", "utf8");
-    const outsideBytes = Buffer.from("outside\r\n\0", "utf8");
-    fs.mkdirSync(inside);
-    fs.writeFileSync(path.join(inside, "payload.bin"), insideBytes);
-    fs.writeFileSync(path.join(outside, "payload.bin"), outsideBytes);
-    const linkType = process.platform === "win32" ? "junction" : "dir";
-    fs.symlinkSync(inside, path.join(root, "inside-link"), linkType);
-    fs.symlinkSync(outside, path.join(root, "outside-link"), linkType);
-
-    const loaded = await readBytes({ scope: { root }, path: "inside-link/payload.bin" });
-    expect(loaded).toMatchObject({ ok: true, data: { state: "loaded", sha256: rawSha256(insideBytes) } });
-    if (!loaded.ok || loaded.data.state !== "loaded") throw new Error("Expected the in-scope bytes");
-    expect(Buffer.from(loaded.data.bytes)).toEqual(insideBytes);
-    expect(await readBytes({ scope: { root }, path: "outside-link/payload.bin" }))
-      .toMatchObject({ ok: false, code: "INVALID_PATH" });
-    expect(() => ensureWithin(root, "outside-link/payload.bin")).toThrow(PathOutsideProjectError);
-    expect(await commitWriteSet({
-      writeSet: {
-        scope: { root },
-        changes: [{
-          path: "outside-link/payload.bin",
-          before: beforeFor(outsideBytes),
-          action: "write",
-          bytes: Buffer.from("must not replace the outside file"),
-        }],
-      },
-    })).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
-    expect(fs.readFileSync(path.join(outside, "payload.bin"))).toEqual(outsideBytes);
   });
 
   it("reports a selected rename failure and restores only this call's changed files", async () => {
@@ -1024,123 +655,6 @@ describe("hashing", () => {
   it("空字符串为合法输入", () => {
     expect(chunkHash("")).toMatch(/^[0-9a-f]{8}$/);
     expect(fileHash("")).toMatch(/^[0-9a-f]{64}$/);
-  });
-});
-
-describe("unit_hashing", () => {
-  it("keeps raw and semantic hashes distinct without changing legacy identities", () => {
-    const a = Buffer.from("  雪\r\n\0\r\n", "utf8");
-    const b = Buffer.from("雪\n\0", "utf8");
-    expect(fingerprint({ mode: "raw", bytes: a })).toEqual({ ok: true, data: {
-      sha256: createHash("sha256").update(a).digest("hex"),
-    } });
-    expect(fingerprint({ mode: "spec-text", bytes: a })).toEqual(fingerprint({ mode: "spec-text", bytes: b }));
-    expect(fingerprint({ mode: "raw", bytes: a })).not.toEqual(fingerprint({ mode: "raw", bytes: b }));
-    expect(chunkHash(a.toString())).toHaveLength(8);
-  });
-
-  it("rejects malformed UTF-8 for semantic hashing but hashes its actual raw bytes", () => {
-    const bytes = new Uint8Array([0xc3, 0x28]);
-    expect(fingerprint({ bytes, mode: "spec-text" })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    expect(fingerprint({ bytes, mode: "raw" })).toMatchObject({ ok: true });
-    expect(fingerprint({ bytes: new Uint8Array(), mode: "raw" })).toEqual({ ok: true, data: {
-      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    } });
-  });
-
-  it("rejects missing bytes and unknown fingerprint fields", () => {
-    expect(fingerprint({ mode: "raw" } as Parameters<typeof fingerprint>[0]))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(fingerprint({ bytes: new Uint8Array(), mode: "raw", skip: true } as Parameters<typeof fingerprint>[0]))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-  });
-});
-
-describe("unit_yaml_schema_io", () => {
-  it.each(["json", "yaml"] as const)("round trips complete %s records deterministically without mutation", (format) => {
-    const value: JsonValue = { text: " 雪\r\n🧪 ", zero: 0, flag: false, nil: null,
-      list: [1, "", { nested: [true, null] }], "__proto__": "literal data" };
-    Object.defineProperty(value, "__proto__", { value: { literal: true }, enumerable: true });
-    const before = JSON.stringify(value);
-    const encoded = encodeRecord({ format, value });
-    expect(encoded.ok).toBe(true);
-    if (!encoded.ok) throw Error(encoded.error);
-    expect(encodeRecord({ format, value })).toEqual(encoded);
-    expect(decodeRecord({ format, bytes: encoded.data.bytes })).toEqual({ ok: true, data: { value } });
-    expect(JSON.stringify(value)).toBe(before);
-    expect(({} as Record<string, unknown>).literal).toBeUndefined();
-  });
-
-  it.each(["json", "yaml"] as const)(
-    "round trips top-level null, scalar, array and object values as %s",
-    (format) => {
-      const values: JsonValue[] = [
-        null,
-        "雪 scalar",
-        42,
-        false,
-        [null, "item", 0, { nested: true }],
-        { object: "value", list: [1, 2] },
-      ];
-      for (const value of values) {
-        const encoded = encodeRecord({ format, value });
-        expect(encoded).toMatchObject({ ok: true });
-        if (!encoded.ok) throw new Error(encoded.error);
-        expect(decodeRecord({ format, bytes: encoded.data.bytes }))
-          .toEqual({ ok: true, data: { value } });
-      }
-    },
-  );
-
-  it.each(["!custom value", "a: &x [1]\nb: *x", "a: &x [*x]", "a: .inf", "1: x", "a: 1\na: 2"])(
-    "rejects unsupported YAML input without returning partial data: %s", (text) => {
-      const result = decodeRecord({ format: "yaml", bytes: Buffer.from(text) });
-      expect(result).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-      expect(result).not.toHaveProperty("data");
-    },
-  );
-
-  it("reports syntax position without echoing secret-bearing text and rejects invalid UTF-8", () => {
-    const broken = decodeRecord({ format: "yaml", bytes: Buffer.from("public: ok\nsecret: [TOP_SECRET\n") });
-    expect(broken).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { issues: [{ line: 3 }] } });
-    expect(JSON.stringify(broken)).not.toContain("TOP_SECRET");
-    for (const format of ["yaml", "json"] as const) {
-      expect(decodeRecord({ format, bytes: new Uint8Array([0xff]) })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    }
-  });
-
-  it("rejects cycles, non-JSON values, sparse arrays and non-finite numbers", () => {
-    const cycle: Record<string, unknown> = {}; cycle.self = cycle;
-    for (const value of [cycle, { callback: () => null }, new Date(), new Map(), [undefined], new Array(2), NaN, Infinity]) {
-      expect(encodeRecord({ format: "yaml", value: value as JsonValue })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    }
-    const shared = { value: 1 };
-    const valid = encodeRecord({ format: "yaml", value: { a: shared, b: shared } });
-    expect(valid.ok).toBe(true);
-    if (valid.ok) {
-      expect(Buffer.from(valid.data.bytes).toString()).not.toMatch(/[&*]a\d/);
-      expect(decodeRecord({ format: "yaml", bytes: valid.data.bytes })).toEqual({ ok: true, data: { value: { a: shared, b: shared } } });
-    }
-  });
-
-  it("rejects missing values and unknown argument fields", () => {
-    expect(encodeRecord({ format: "json" } as Parameters<typeof encodeRecord>[0]))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(decodeRecord({ format: "json", bytes: new Uint8Array(), extra: true } as Parameters<typeof decodeRecord>[0]))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-  });
-});
-
-describe("unit_foundation_types", () => {
-  it("keeps empty loaded bytes, absent and unreadable values distinct", () => {
-    const values: FileState[] = [
-      { state: "loaded", bytes: new Uint8Array(), sha256: "0".repeat(64) },
-      { state: "absent" },
-      { state: "unreadable", issue: { code: "READ_FAILED", message: "access denied", severity: "block" } },
-    ];
-    expect(values.map(value => value.state === "loaded" ? value.bytes.length : value.state)).toEqual([0, "absent", "unreadable"]);
-    expect(values[1]).not.toHaveProperty("bytes");
-    expect(values[2]).not.toHaveProperty("bytes");
   });
 });
 

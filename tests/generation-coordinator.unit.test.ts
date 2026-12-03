@@ -29,6 +29,17 @@ import { prepareDelivery, type DeliveryPointer } from "../src/orchestration/cont
 import { registerGenerationReceipt } from "../src/orchestration/generation-receipts.js";
 import { readGenerationRecords, readVersionArtifacts, resolveGenerationToken, type Delivery } from "../src/orchestration/generation-receipts.js";
 
+import {
+  createLifecycleWorkspace,
+  emptyGraph as e3EmptyGraph,
+  git,
+  initializeRepository as initRepo,
+  isolatedGitEnvironment,
+  node as e3Node,
+  writeFile,
+  type LifecycleWorkspace,
+} from "./fixtures/lifecycle.js";
+
 vi.mock("node:child_process", async (importOriginal) => {
   const original =
     await importOriginal<typeof import("node:child_process")>();
@@ -104,14 +115,13 @@ vi.mock("../src/foundation/io.js", async (importOriginal) => {
 
 const V = "v0.4";
 
-let tmpDirs: string[] = [];
+const tmpDirs: string[] = [];
+const fixtureWorkspaces: LifecycleWorkspace[] = [];
 
-const ownedFixtureRoots = new Set<string>();
-
-function mkTmp(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-versioning-"));
-  tmpDirs.push(dir); ownedFixtureRoots.add(path.resolve(dir));
-  return dir;
+function makeGenerationWorkspace(): LifecycleWorkspace {
+  const workspace = createLifecycleWorkspace({ prefix: "ait-generation-coordinator-", initializeGit: false });
+  fixtureWorkspaces.push(workspace);
+  return workspace;
 }
 
 function isOutsideDirectory(directory: string, target: string): boolean {
@@ -121,24 +131,15 @@ function isOutsideDirectory(directory: string, target: string): boolean {
 
 afterEach(() => {
   ioFail.failAfter = -1; ioFail.calls = 0; ioFail.failBindings = false;
-  for (const dir of tmpDirs) {
+  for (const workspace of fixtureWorkspaces.splice(0)) {
+    try { workspace.cleanup(); }
+    catch (error) { console.warn("临时项目清理失败：" + workspace.base, error); }
+  }
+  for (const dir of tmpDirs.splice(0)) {
     try { fs.rmSync(dir, { recursive: true, force: true }); }
     catch (error) { console.warn("临时项目清理失败：" + dir, error); }
   }
-  tmpDirs = []; ownedFixtureRoots.clear();
 });
-
-function git(cwd: string, args: string[]): string {
-  const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
-  if (res.error !== undefined || res.status !== 0) {
-    const detail =
-      typeof res.stderr === "string" && res.stderr.trim() !== ""
-        ? res.stderr.trim()
-        : String(res.error ?? `exit=${res.status ?? "?"}`);
-    throw new Error(`git ${args.join(" ")} 失败（cwd=${cwd}）：${detail}`);
-  }
-  return typeof res.stdout === "string" ? res.stdout.trim() : "";
-}
 
 function gitTry(cwd: string, args: string[]): string | null {
   const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
@@ -146,13 +147,6 @@ function gitTry(cwd: string, args: string[]): string | null {
     return null;
   }
   return typeof res.stdout === "string" ? res.stdout.trim() : "";
-}
-
-function initRepo(dir: string): void {
-  git(dir, ["init"]);
-  git(dir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
-  git(dir, ["config", "user.name", "ait"]);
-  git(dir, ["config", "user.email", "ait@localhost"]);
 }
 
 function gitCommitAll(dir: string, message: string): void {
@@ -165,10 +159,9 @@ interface Env {
   root: ProjectRoot;
 }
 
-function makeEnv(opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
+function makeEnv(base: string, opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
   const docsGit = opts?.docsGit !== false;
   const hostGit = opts?.hostGit !== false;
-  const base = mkTmp();
   const pd = path.join(base, "project-docs");
   const docs = path.join(pd, "docs");
   const meta = path.join(pd, ".meta");
@@ -446,10 +439,8 @@ function deliverGeneration(root: ProjectRoot): DeliveryPointer {
 }
 
 function writeDemoArtifact(root: ProjectRoot, content = "export const value = 1;\n"): string {
-  const target = path.join(root.cwd, "src", "demo.ts");
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, content);
-  return target;
+  writeFile(root.cwd, "src/demo.ts", content);
+  return path.join(root.cwd, "src", "demo.ts");
 }
 
 function registerReceipt(root: ProjectRoot, delivery: DeliveryPointer): void {
@@ -529,36 +520,12 @@ function e2Sha256(value: string | Uint8Array): Protocol.Sha256 {
     .digest("hex");
 }
 
-async function e2WithFixtureHome<T>(work: () => Promise<T>): Promise<T> {
-  const original = e2MutableOs.homedir;
-  const isolatedHome = mkTmp();
-  Object.defineProperty(e2MutableOs, "homedir", {
-    configurable: true,
-    enumerable: true,
-    writable: true,
-    value: () => isolatedHome,
-  });
-  syncBuiltinESMExports();
-  try {
-    return await work();
-  } finally {
-    Object.defineProperty(e2MutableOs, "homedir", {
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: original,
-    });
-    syncBuiltinESMExports();
-  }
-}
-
 function versioningEntrypoint(): Parameters<typeof initializeProject>[0]["entrypoint"] {
   const manifest = JSON.parse(fs.readFileSync(path.join(e4OriginalRoot, "package.json"), "utf8")) as { bin: { ait: string } };
   return { nodePath: process.execPath, binPath: path.resolve(e4OriginalRoot, manifest.bin.ait) };
 }
 
-async function e2InitializeHistoricalGraphOne(): Promise<E2ProjectFixture> {
-  const base = mkTmp();
+async function e2InitializeHistoricalGraphOne(base: string): Promise<E2ProjectFixture> {
   const initialized = e2Data(await initializeProject({ cwd: base, entrypoint: versioningEntrypoint() }), "initialize the real project fixture");
   expect(initialized.specificationState).toBe("empty");
   const project = initialized.context;
@@ -650,11 +617,11 @@ function e2ReadMeta(project: Protocol.ProjectContext, version = E2_VERSION): Ver
   );
 }
 
-async function e2LegacyMigrationFixture(options?: { artifact?: boolean; indexOnlySummary?: string }): Promise<{
+async function e2LegacyMigrationFixture(base: string, options?: { artifact?: boolean; indexOnlySummary?: string }): Promise<{
   root: ProjectRoot;
   project: Protocol.ProjectContext;
 }> {
-  const { root } = makeEnv();
+  const { root } = makeEnv(base);
   writeRepositories(root.cwd, {
     hostUrl: root.cwd,
     docsUrl: root.root,
@@ -747,28 +714,6 @@ function e3Sha256(value: string | Uint8Array): string {
 function e3MutationId(prefix: string): string {
   e3Sequence += 1;
   return `${prefix}-${String(e3Sequence).padStart(6, "0")}`;
-}
-
-function e3EmptyGraph(): Specs.GraphDelta {
-  return {
-    nodes: { set: [], remove: [] },
-    add: [],
-    remove: [],
-    artifactBindings: { set: [], removeOwners: [] },
-    testCoverage: { set: [], removeTests: [] },
-    interfaceExports: { set: [], remove: [] },
-    dependencyUses: { set: [], remove: [] },
-  };
-}
-
-function e3Node(
-  id: string,
-  file: string,
-  layer: Protocol.Layer,
-  containingChunk: string | null,
-  role: Specs.NodeFact["role"],
-): Specs.NodeFact {
-  return { id, file, layer, containingChunk, role };
 }
 
 function e3Add(
@@ -1012,25 +957,38 @@ function e3ReviewSubmission(
   };
 }
 
-async function e3WithEnvironment<T>(work: () => Promise<T>): Promise<T> {
-  return e2WithFixtureHome(async () => {
-    const home = e2MutableOs.homedir();
-    const updates: NodeJS.ProcessEnv = {
-      HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-      GIT_AUTHOR_NAME: "ait-test", GIT_AUTHOR_EMAIL: "test@localhost",
-      GIT_COMMITTER_NAME: "ait-test", GIT_COMMITTER_EMAIL: "test@localhost",
-    };
-    const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "AIT_CORPUS_DIRS"];
-    const prior = new Map([...Object.keys(updates), ...cleared].map((key) => [key, process.env[key]]));
-    Object.assign(process.env, updates); for (const key of cleared) delete process.env[key];
-    try { return await work(); }
-    finally { for (const [key, value] of prior) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    } }
-  });
+function useGenerationEnvironment(workspace: LifecycleWorkspace): () => void {
+  const env = isolatedGitEnvironment(workspace.home, { name: "ait-test", email: "test@localhost" });
+  delete env.AIT_CORPUS_DIRS;
+  const previous = new Map<string, string | undefined>();
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(env)])) {
+    const value = env[key];
+    if (process.env[key] === value) continue;
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const originalHome = e2MutableOs.homedir;
+  Object.defineProperty(e2MutableOs, "homedir", { value: () => workspace.home });
+  syncBuiltinESMExports();
+  return () => {
+    Object.defineProperty(e2MutableOs, "homedir", { value: originalHome });
+    syncBuiltinESMExports();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+async function withGenerationWorkspace<T>(work: (base: string) => Promise<T>): Promise<T> {
+  const workspace = makeGenerationWorkspace();
+  const restoreEnvironment = useGenerationEnvironment(workspace);
+  try {
+    return await work(workspace.project.cwd);
+  } finally {
+    restoreEnvironment();
+  }
 }
 
 interface E3Fixture {
@@ -1169,8 +1127,8 @@ function e3MigrationChanges(input: {
   return { ...input.changes, migration: { protocol: "spec-migration/1", chunks, artifacts, auxiliary_files: [] } };
 }
 
-async function e3MigrationAtTdd() {
-  const { root, project } = await e2LegacyMigrationFixture({ artifact: true });
+async function e3MigrationAtTdd(base: string) {
+  const { root, project } = await e2LegacyMigrationFixture(base, { artifact: true });
   const original = fs.readFileSync(path.join(root.cwd, "src/demo.ts"));
   const preflight = e3Data(await readMigrationPreflight({ project }), "E3 migration preflight");
   await e3OpenHistoricalMigration(project, preflight.baselineFingerprint);
@@ -1185,8 +1143,8 @@ async function e3MigrationAtTdd() {
   return { root, project, original, preflight, snapshot };
 }
 
-async function e3MigrationArtifactDesign(action: "reuse" | "regenerate", extraContent = "") {
-  const fixture = await e3MigrationAtTdd();
+async function e3MigrationArtifactDesign(base: string, action: "reuse" | "regenerate", extraContent = "") {
+  const fixture = await e3MigrationAtTdd(base);
   const { project, snapshot } = fixture;
   await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, changes: e3TestTddBirth() });
   // The real replacement target is born before disposition of the historical source.
@@ -1218,8 +1176,8 @@ async function e3MigrationArtifactDesign(action: "reuse" | "regenerate", extraCo
 
 describe("unit_generation_coordinator | E3 replacement identity", () => {
   it("births the different-ID target before discussing source replacement and real zero-Receipt reuse", { timeout: 240_000 }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3MigrationArtifactDesign("reuse");
+    await withGenerationWorkspace(async (base) => {
+      const fixture = await e3MigrationArtifactDesign(base, "reuse");
       expect(fixture.source.id).not.toBe(e3IMPL_ROOT);
       const records = e3Data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: e3VERSION } }), "E3 different identity reuse records");
       expect(records.reuses).toEqual([expect.objectContaining({ tdd: e3IMPL_FILE, target: "src/demo.ts", active: true, artifactSha256: e3Sha256(fixture.original) })]);
@@ -1241,8 +1199,8 @@ describe("unit_generation_coordinator | E3 replacement identity", () => {
 
 describe("unit_generation_coordinator | E3 retiring old artifact", () => {
   it("coordinator delete consumes the complete retired old TDD source, verifies real absence and never invents an active old owner", { timeout: 240_000 }, async () => {
-    await e3WithEnvironment(async () => {
-      const { root, project } = await e2LegacyMigrationFixture({ artifact: true });
+    await withGenerationWorkspace(async (base) => {
+      const { root, project } = await e2LegacyMigrationFixture(base, { artifact: true });
       const original = fs.readFileSync(path.join(root.cwd, "src/demo.ts"));
       const preflight = e3Data(await readMigrationPreflight({ project }), "E3 retirement preflight");
       await e3OpenHistoricalMigration(project, preflight.baselineFingerprint);
@@ -1374,16 +1332,13 @@ function e4ExpectContinuousHistory(project: Protocol.ProjectContext, snapshot: S
   }
 }
 
-async function e4WithEnvironment<T>(work: () => Promise<T>): Promise<T> { return e3WithEnvironment(work); }
-
-async function e4OpenFixture(hostGit = true): Promise<E4Fixture> {
-  const fixture = await e2InitializeHistoricalGraphOne();
+async function e4OpenFixture(base: string, hostGit = true): Promise<E4Fixture> {
+  const fixture = await e2InitializeHistoricalGraphOne(base);
   expect(isOutsideDirectory(e4OriginalRoot, fixture.base)).toBe(true);
   const root: ProjectRoot = { cwd: fixture.base, root: path.join(fixture.base, "project-docs"),
     docs: fixture.project.docsRoot, meta: fixture.project.metaRoot };
-  fs.mkdirSync(path.join(fixture.base, "src"), { recursive: true });
   const startBytes = Buffer.from("module.exports = { value: 'version-start' };\r\n");
-  fs.writeFileSync(path.join(fixture.base, e4IMPL_ARTIFACT), startBytes);
+  writeFile(fixture.base, e4IMPL_ARTIFACT, startBytes);
   fs.appendFileSync(path.join(root.root, ".gitignore"),
     ".meta/acceptance/**/plan.local.json\n.meta/acceptance/**/executions/\n");
   gitCommitAll(root.root, "E4 historical /1 empty baseline");
@@ -1457,8 +1412,7 @@ async function e4Prepare(project: Protocol.ProjectContext, tdd = e3IMPL_FILE) {
 
 async function e4WriteReceipt(project: Protocol.ProjectContext, delivery: Pick<Delivery, "record" | "token">,
   content: string, beforeReceipt?: () => Promise<void>) {
-  const target = path.join(project.cwd, delivery.record.target);
-  fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, content);
+  writeFile(project.cwd, delivery.record.target, content);
   await beforeReceipt?.();
   const result = e4Data(await completeGeneration({ project, generationToken: delivery.token,
     changedFiles: [delivery.record.target] }), "real generated bytes receipt");
@@ -1681,35 +1635,6 @@ async function e4ExpectFreshBaselineRound(project: Protocol.ProjectContext, vers
   expect(fs.existsSync(path.join(project.metaRoot, "spec-lifecycle", version + ".base.json"))).toBe(false);
 }
 
-function e4PreparedEnvironment() {
-  let close: (() => void) | undefined;
-  beforeEach(() => {
-    const home = mkTmp(); const originalHome = e2MutableOs.homedir;
-    const keys = ["HOME", "USERPROFILE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
-      "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-      "GIT_TERMINAL_PROMPT", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "SSH_ASKPASS",
-      "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "AIT_CORPUS_DIRS"];
-    const prior = new Map(keys.map((key) => [key, process.env[key]]));
-    Object.defineProperty(e2MutableOs, "homedir", { configurable: true, writable: true, value: () => home });
-    syncBuiltinESMExports();
-    Object.assign(process.env, { HOME: home, USERPROFILE: home, GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
-      GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-      GIT_AUTHOR_NAME: "ait-test", GIT_AUTHOR_EMAIL: "test@localhost",
-      GIT_COMMITTER_NAME: "ait-test", GIT_COMMITTER_EMAIL: "test@localhost" });
-    for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "AIT_CORPUS_DIRS"]) delete process.env[key];
-    close = () => {
-      Object.defineProperty(e2MutableOs, "homedir", { configurable: true, writable: true, value: originalHome });
-      syncBuiltinESMExports(); for (const [key, value] of prior) {
-        if (value === undefined) delete process.env[key]; else process.env[key] = value;
-      }
-    };
-  });
-  afterEach(() => { close?.(); close = undefined; });
-  return async function stage<T>(_label: string, work: () => Promise<T>): Promise<T> { return work(); };
-}
-
 async function e4SiblingConfirmFsd(fixture: E4Fixture, version: string): Promise<void> {
   const snapshot = e4Data(await readMutationSnapshot({ project: fixture.project,
     version: { kind: "version", id: version } }), "single-root actual FSD review source");
@@ -1721,62 +1646,66 @@ async function e4SiblingConfirmFsd(fixture: E4Fixture, version: string): Promise
 }
 
 describe("unit_generation_coordinator | E4 unchanged first completion", () => {
-  const stage = e4PreparedEnvironment();
+  let restoreEnvironment: (() => void) | undefined;
   let fixture: E4Fixture;
   let delivery: Awaited<ReturnType<typeof e4Prepare>>;
-  beforeEach(() => stage("unchanged first completion real open and confirmed complete design", async () => {
-    fixture = await e4OpenFixture();
+  beforeEach(async () => {
+    const workspace = makeGenerationWorkspace();
+    restoreEnvironment = useGenerationEnvironment(workspace);
+    fixture = await e4OpenFixture(workspace.project.cwd);
     await e4Design(fixture);
-  }), 300_000);
-  beforeEach(() => stage("unchanged first completion actual new delivery without artifact writes", async () => {
+  }, 300_000);
+  afterEach(() => {
+    restoreEnvironment?.();
+    restoreEnvironment = undefined;
+  });
+  beforeEach(async () => {
     delivery = await e4Prepare(fixture.project);
     expect(delivery.record.target).toBe(e4IMPL_ARTIFACT);
     expect(fs.readFileSync(path.join(fixture.base, e4IMPL_ARTIFACT))).toEqual(fixture.startBytes);
-  }), 300_000);
+  }, 300_000);
   it("records and verifies the first write receipt for the loaded target's original bytes",
     { timeout: 180_000 }, async () => {
-      await stage("unchanged first completion records the actual write and verifies its receipt", async () => {
-        const { project } = fixture;
-        const version = { kind: "version", id: e3VERSION } as const;
-        const target = path.join(fixture.base, e4IMPL_ARTIFACT);
-        const bytes = fs.readFileSync(target), mode = fs.statSync(target).mode & 0o7777;
-        const sha256 = e3Sha256(bytes);
-        expect(bytes).toEqual(fixture.startBytes);
-        expect(delivery.record.beforeArtifactSha256).toBe(sha256);
-        const originals = e4Data(await readVersionArtifacts({ project, version: version.id }),
-          "unchanged first completion saved original");
-        const [original] = originals.entries;
-        expect(originals.entries).toEqual([expect.objectContaining({ target: e4IMPL_ARTIFACT,
-          owner: e3IMPL_ROOT, tdd: e3IMPL_FILE, state: "loaded", sha256, mode })]);
-        if (original?.state !== "loaded") throw new Error("The write preparation must save the loaded original");
-        const originalFile = path.join(project.metaRoot, "generation", version.id, original.bytesFile);
-        expect(fs.readFileSync(originalFile)).toEqual(bytes);
-        const recordsBefore = e4Data(await readGenerationRecords({ project, version }),
-          "unchanged first completion actual before records");
-        expect(recordsBefore.receipts).toEqual([]);
-        expect(recordsBefore.deliveries.filter((entry) => entry.active && entry.target === e4IMPL_ARTIFACT))
-          .toEqual([delivery.record]);
+      const { project } = fixture;
+      const version = { kind: "version", id: e3VERSION } as const;
+      const target = path.join(fixture.base, e4IMPL_ARTIFACT);
+      const bytes = fs.readFileSync(target), mode = fs.statSync(target).mode & 0o7777;
+      const sha256 = e3Sha256(bytes);
+      expect(bytes).toEqual(fixture.startBytes);
+      expect(delivery.record.beforeArtifactSha256).toBe(sha256);
+      const originals = e4Data(await readVersionArtifacts({ project, version: version.id }),
+        "unchanged first completion saved original");
+      const [original] = originals.entries;
+      expect(originals.entries).toEqual([expect.objectContaining({ target: e4IMPL_ARTIFACT,
+        owner: e3IMPL_ROOT, tdd: e3IMPL_FILE, state: "loaded", sha256, mode })]);
+      if (original?.state !== "loaded") throw new Error("The write preparation must save the loaded original");
+      const originalFile = path.join(project.metaRoot, "generation", version.id, original.bytesFile);
+      expect(fs.readFileSync(originalFile)).toEqual(bytes);
+      const recordsBefore = e4Data(await readGenerationRecords({ project, version }),
+        "unchanged first completion actual before records");
+      expect(recordsBefore.receipts).toEqual([]);
+      expect(recordsBefore.deliveries.filter((entry) => entry.active && entry.target === e4IMPL_ARTIFACT))
+        .toEqual([delivery.record]);
 
-        fs.writeFileSync(target, bytes);
-        const completed = e4Data(await completeGeneration({ project, generationToken: delivery.token,
-          changedFiles: [e4IMPL_ARTIFACT] }), "unchanged first completion actual write result");
-        if (completed.mode !== "result") throw new Error("The first write must return a receipt");
-        const { receipt } = completed;
-        expect(receipt).toMatchObject({ deliveryId: delivery.record.id, version, tdd: e3IMPL_FILE,
-          target: e4IMPL_ARTIFACT, artifactAction: "write", artifactSha256: sha256, active: true });
-        expect(fs.readFileSync(target)).toEqual(bytes);
-        expect(fs.statSync(target).mode & 0o7777).toBe(mode);
+      fs.writeFileSync(target, bytes);
+      const completed = e4Data(await completeGeneration({ project, generationToken: delivery.token,
+        changedFiles: [e4IMPL_ARTIFACT] }), "unchanged first completion actual write result");
+      if (completed.mode !== "result") throw new Error("The first write must return a receipt");
+      const { receipt } = completed;
+      expect(receipt).toMatchObject({ deliveryId: delivery.record.id, version, tdd: e3IMPL_FILE,
+        target: e4IMPL_ARTIFACT, artifactAction: "write", artifactSha256: sha256, active: true });
+      expect(fs.readFileSync(target)).toEqual(bytes);
+      expect(fs.statSync(target).mode & 0o7777).toBe(mode);
 
-        const recordsAfter = e4Data(await readGenerationRecords({ project, version }),
-          "unchanged first completion verified records");
-        expect(recordsAfter.check).toMatchObject({ passed: true, issues: [] });
-        expect(recordsAfter.receipts).toEqual([receipt]);
-        expect(recordsAfter.deliveries).toEqual(recordsBefore.deliveries);
-        expect(recordsAfter.ledger.activeIds).toContain(receipt.id);
-        expect(e4Data(await readVersionArtifacts({ project, version: version.id }),
-          "unchanged first completion retains its saved original")).toEqual(originals);
-        expect(fs.readFileSync(originalFile)).toEqual(bytes);
-      });
+      const recordsAfter = e4Data(await readGenerationRecords({ project, version }),
+        "unchanged first completion verified records");
+      expect(recordsAfter.check).toMatchObject({ passed: true, issues: [] });
+      expect(recordsAfter.receipts).toEqual([receipt]);
+      expect(recordsAfter.deliveries).toEqual(recordsBefore.deliveries);
+      expect(recordsAfter.ledger.activeIds).toContain(receipt.id);
+      expect(e4Data(await readVersionArtifacts({ project, version: version.id }),
+        "unchanged first completion retains its saved original")).toEqual(originals);
+      expect(fs.readFileSync(originalFile)).toEqual(bytes);
     });
 });
 
@@ -1945,8 +1874,8 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
 
 describe("unit_generation_coordinator | unit_version_manager | v034_reuse_regeneration", () => {
   it("regenerates one verified reused artifact under its confirmed design and reruns every required real TEST process", { timeout: 300_000 }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3MigrationArtifactDesign("reuse");
+    await withGenerationWorkspace(async (base) => {
+      const fixture = await e3MigrationArtifactDesign(base, "reuse");
       const { project, root, original } = fixture;
       const target = "src/demo.ts", absolute = path.join(project.cwd, target);
       const version = { kind: "version" as const, id: e3VERSION };
@@ -2276,10 +2205,10 @@ console.log('v034 independent assertions completed run=' + runId);
 
 describe("unit_generation_coordinator | unit_version_manager | module_versioning_versioning_tests | v036_inherited_retirement", () => {
   it("keeps A's real migration deletion through the B and C baselines, rejects damaged historical evidence and refuses a new ordinary retirement", { timeout: 600_000 }, async () => {
-    await e3WithEnvironment(async () => {
+    await withGenerationWorkspace(async (base) => {
       const Generation = await import("../src/orchestration/generation-receipts.js");
       const Api = await import("../src/api/operations.js");
-      const migration = await e3MigrationAtTdd();
+      const migration = await e3MigrationAtTdd(base);
       const { root, project, original, snapshot } = migration;
       const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "v036 actual legacy baseline");
       const fixture: E4Fixture = { root, project, base: root.cwd, baseline, startBytes: original };
@@ -2502,9 +2431,9 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
 
 describe("unit_generation_coordinator | unit_version_manager | module_versioning_versioning_tests | v037_reviewed_artifact_reuse", () => {
   it("binds reviewed unchanged artifacts to the changed current requirement without copying historical TEST results", { timeout: 600_000 }, async () => {
-    await e3WithEnvironment(async () => {
+    await withGenerationWorkspace(async (base) => {
       const Generation = await import("../src/orchestration/generation-receipts.js");
-      const fixture = await e4OpenFixture();
+      const fixture = await e4OpenFixture(base);
       const { project, root } = fixture;
       const second = "v1.1";
       const version = { kind: "version" as const, id: second };
@@ -2917,8 +2846,7 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
 
 describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
   it("prepares and records three direct owners independently and rejects unreadable tested bytes", { timeout: 120_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const base = mkTmp();
+    await withGenerationWorkspace(async (base) => {
       const { context: project } = e4Data(await initializeProject({ cwd: base, name: "direct_generation",
         entrypoint: versioningEntrypoint() }), "initialize a direct TEST project");
       const version = { kind: "version", id: e3VERSION } as const;
@@ -3054,10 +2982,12 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       await expectGenerationGate(project, "GENERATION_INVALID", () => registerGenerationReceiptForDelivery({
         project, generationToken: implementation.token, artifactAction: "delete",
       }));
-      const { context: otherProject } = e4Data(await initializeProject({ cwd: mkTmp(), name: "other_generation",
-        entrypoint: versioningEntrypoint() }), "initialize the other project");
-      await expectGenerationGate(otherProject, "GENERATION_INVALID",
-        () => resolveGenerationToken({ project: otherProject, generationToken: implementation.token }));
+      await withGenerationWorkspace(async (otherBase) => {
+        const { context: otherProject } = e4Data(await initializeProject({ cwd: otherBase, name: "other_generation",
+          entrypoint: versioningEntrypoint() }), "initialize the other project");
+        await expectGenerationGate(otherProject, "GENERATION_INVALID",
+          () => resolveGenerationToken({ project: otherProject, generationToken: implementation.token }));
+      });
       for (const layer of ["tdd", "fsd", "prd"] as const) {
         e4Data(await reopenLayer({ project, layer }), "reopen the confirmed " + layer);
         await expectGenerationGate(project, "TDD_NOT_CONFIRMED",

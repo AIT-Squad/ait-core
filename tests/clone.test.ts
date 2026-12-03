@@ -9,12 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire, syncBuiltinESMExports } from "node:module";
+import { stringify } from "yaml";
 
 import { createCoreApi } from "../src/index.js";
 import type { ApiResult, CoreApi } from "../src/index.js";
 import { cloneProject } from "../src/init/clone-manager.js";
-import { initProject as initializeLegacyFixture } from "../src/init/init-manager.js";
-import { writeRepositories as writeLegacyRepositories } from "../src/init/repository-config.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 import { withGitAuthentication } from "../src/git/credentials.js";
@@ -185,6 +184,29 @@ function runBin(cwd: string, args: string[], extraEnv: Record<string, string | u
   });
 }
 
+function seedLegacyBaseline(cwd: string): void {
+  const { docsRoot, metaRoot } = cloneContext(cwd);
+  for (const folder of [path.join(docsRoot, "prd"), path.join(docsRoot, "fsd"), path.join(docsRoot, "tdd"), path.join(metaRoot, "versions")]) {
+    fs.mkdirSync(folder, { recursive: true });
+  }
+  const prd = "[PRD]-clone_fixture", fsd = "[FSD]-clone_fixture";
+  const roots = [
+    { type: "fsd", id: fsd, title: "clone_fixture 功能分解根", body: "（根骨架：功能分解待补。）" },
+    { type: "prd", id: prd, title: "clone_fixture 产品 PRD", body: "（根骨架：产品需求待补。）" },
+  ];
+  const specs = roots.map(({ type, id, title, body }) => {
+    const file = `${type}/${id}`;
+    fs.writeFileSync(path.join(docsRoot, `${file}.md`), `<!-- @id:${id} -->\n## ${title}\n\n${body}\n`);
+    return { uri: `spec:${type}:baseline:${id}`, title, type, version: "baseline", chunk_id: id, file, metadata: { source: "baseline" } };
+  });
+  const chunks = specs.map(({ chunk_id: id, title: heading, file }) => ({ id, heading, file, level: 2, summary: null, metadata: {} }));
+  const edges = [{ src: `spec:prd:baseline:${prd}`, dst: `spec:fsd:baseline:${fsd}`, rel: "derives",
+    weight: 1, metadata: { source: "new-model-cli" } }];
+  const updated = "2026-01-01T00:00:00.000Z";
+  fs.writeFileSync(path.join(metaRoot, "chunks-index.yaml"), stringify({ version: 1, scope: "global", updated, chunks }));
+  fs.writeFileSync(path.join(metaRoot, "specgraph.yaml"), stringify({ version: 1, updated, specs, edges }));
+}
+
 interface Fixture {
   root: string; hostRemote: string; docsRemote: string; hostBranch: string; docsBranch: string;
   hostHead: string; docsHead: string; repositories: string;
@@ -205,14 +227,17 @@ async function makeFixture(options: {
   git(hostWork, "add", "."); git(hostWork, "commit", "-m", "host baseline");
   git(root, "clone", "--bare", hostWork, hostRemote); git(hostRemote, "symbolic-ref", "HEAD", "refs/heads/" + hostBranch);
   fs.mkdirSync(docsWork);
-  if (options.profile === "legacy-v019") initializeLegacyFixture(docsWork, { name: "clone-fixture" });
-  else {
-    unwrap(await api(docsWork).project.init({ name: "clone-fixture" }));
+  if (options.profile === "legacy-v019") seedLegacyBaseline(docsWork);
+  const core = api(docsWork);
+  const initialized = unwrap(await core.project.init({ name: "clone-fixture" }));
+  if (options.profile === "legacy-v019") {
+    expect(initialized).toMatchObject({
+      status: "existing", project_model: "legacy-v019", specification_state: "populated", chunks: 2, specs: 2,
+    });
   }
   const repositories = path.join(docsWork, "project-docs", ".meta", "repositories.yaml");
   const repositoryInput = { hostUrl: hostRemote, docsUrl: docsRemote, ...(options.omitBranches ? {} : { hostBranch, docsBranch }) };
-  if (options.profile === "legacy-v019") writeLegacyRepositories(docsWork, repositoryInput);
-  else unwrap(await api(docsWork).project.setRepositories(repositoryInput));
+  unwrap(await core.project.setRepositories(repositoryInput));
   fs.writeFileSync(path.join(docsWork, "project-docs", ".gitattributes"), ".meta/repositories.yaml -text\n");
   const docs = path.join(docsWork, "project-docs");
   git(docs, "checkout", "-B", docsBranch); git(docs, "add", "."); git(docs, "commit", "-m", "associate repositories");

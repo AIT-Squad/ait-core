@@ -1,109 +1,21 @@
 import { describe, expect, it } from "vitest";
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
 import ts from "typescript";
 import type { ReferencedContext, ReferencedDiscussion, TextRef } from "ait-core";
+import {
+  isDeclarationFile,
+  isWithinDirectory,
+  resolveAitDeclarationEntry,
+  withTypeScriptConsumer,
+} from "./fixtures/typescript-consumer.js";
 
-const require = createRequire(import.meta.url);
-const packageEntry = require.resolve("ait-core");
-const declarations = path.dirname(packageEntry);
-const isDeclarationFile = (file: string): boolean => /\.d\.[cm]?ts$/i.test(file);
+const declarationEntry = resolveAitDeclarationEntry(import.meta.url);
 
-function installedPackageRoot(entry: string): string {
-  for (let directory = path.dirname(entry); ; directory = path.dirname(directory)) {
-    const manifest = path.join(directory, "package.json");
-    if (fs.existsSync(manifest) && JSON.parse(fs.readFileSync(manifest, "utf8")).name === "ait-core") return directory;
-    if (path.dirname(directory) === directory) throw new Error("The resolved ait-core entry has no owning package");
-  }
-}
-
-function within(directory: string, file: string): boolean {
-  const relative = path.relative(directory, file);
-  return relative === "" || relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-}
-
-const packageRoot = installedPackageRoot(packageEntry);
-// npm may install dependencies inside this package or beside it in its owning
-// node_modules. No ancestor/user-global node_modules is an implicit fallback.
-const dependencyRoots = [path.join(packageRoot, "node_modules"),
-  ...(path.basename(path.dirname(packageRoot)) === "node_modules" ? [path.dirname(packageRoot)] : [])]
-  .filter((directory) => fs.existsSync(directory) && fs.statSync(directory).isDirectory())
-  .map((directory) => fs.realpathSync(directory));
-if (dependencyRoots.length === 0) throw new Error("The tested installation has no explicit dependency root");
-const options: ts.CompilerOptions = {
-  target: ts.ScriptTarget.ES2022,
-  module: ts.ModuleKind.NodeNext,
-  moduleResolution: ts.ModuleResolutionKind.NodeNext,
-  strict: true,
-  exactOptionalPropertyTypes: true,
-  noUncheckedIndexedAccess: true,
-  noEmit: true,
-  skipLibCheck: false,
-  types: ["node"],
-  typeRoots: dependencyRoots.map((directory) => path.join(directory, "@types")),
-};
-
-function consumer(source: string): { diagnostics: string[]; implementationReads: string[]; externalDeclarations: string[] } {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ait-api-declarations-"));
-  const packageDirectory = path.join(directory, "node_modules", "ait-core");
-  const implementationReads: string[] = [];
-  try {
-    fs.mkdirSync(packageDirectory, { recursive: true });
-    const copyDeclarations = (from: string, into: string): void => {
-      fs.mkdirSync(into, { recursive: true });
-      for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-        if (entry.isSymbolicLink()) throw new Error(`Linked declaration input: ${entry.name}`);
-        if (entry.isDirectory()) copyDeclarations(path.join(from, entry.name), path.join(into, entry.name));
-        else if (entry.isFile() && isDeclarationFile(entry.name)) fs.copyFileSync(path.join(from, entry.name), path.join(into, entry.name));
-      }
-    };
-    copyDeclarations(declarations, packageDirectory);
-    fs.writeFileSync(path.join(packageDirectory, "package.json"), JSON.stringify({ name: "ait-core", type: "module", exports: { ".": { types: "./index.d.ts" } } }));
-    const filename = path.join(directory, "consumer.mts");
-    fs.writeFileSync(filename, source);
-    const host = ts.createCompilerHost(options), read = host.readFile.bind(host);
-    const exists = host.fileExists.bind(host), directoryExists = host.directoryExists?.bind(host);
-    const allowedRoots = [fs.realpathSync(directory), ...dependencyRoots,
-      fs.realpathSync(path.dirname(ts.getDefaultLibFilePath(options)))];
-    const canonical = (file: string): string => fs.existsSync(file) ? fs.realpathSync(file) : path.resolve(file);
-    const allowed = (file: string): boolean => allowedRoots.some((root) => within(root, canonical(file)));
-    host.fileExists = (file) => allowed(file) && exists(file);
-    host.directoryExists = (file) => directoryExists?.(file) === true && allowedRoots.some((root) =>
-      within(root, canonical(file)) || within(canonical(file), root));
-    host.readFile = (file) => {
-      if (/\.[cm]?tsx?$/i.test(file) && !isDeclarationFile(file) && path.resolve(file) !== path.resolve(filename)) {
-        implementationReads.push(file);
-        return undefined;
-      }
-      return allowed(file) ? read(file) : undefined;
-    };
-    host.resolveModuleNames = (names, containingFile) => names.map((name) => {
-      if (name.startsWith(".") || name === "ait-core") return ts.resolveModuleName(name, containingFile, options, host).resolvedModule;
-      const installedDependency = dependencyRoots.some((root) => within(root, canonical(containingFile)));
-      const anchor = installedDependency ? containingFile : path.join(packageRoot, "declaration-consumer.mts");
-      const resolved = ts.resolveModuleName(name, anchor, options, host).resolvedModule;
-      return resolved !== undefined && dependencyRoots.some((root) => within(root, canonical(resolved.resolvedFileName))) ? resolved : undefined;
-    });
-    const program = ts.createProgram([filename], options, host);
-    const diagnostics = ts.getPreEmitDiagnostics(program).map((diagnostic) => {
-      const position = diagnostic.file !== undefined && diagnostic.start !== undefined ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start) : null;
-      return `${diagnostic.file?.fileName ?? ""}:${position === null ? "" : position.line + 1}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")}`;
-    });
-    const tree = program.getSourceFile(path.join(packageDirectory, "api", "types.d.ts"));
-    if (tree === undefined) throw new Error("Public declaration closure was not loaded");
-    const core = tree.statements.find((node): node is ts.InterfaceDeclaration => ts.isInterfaceDeclaration(node) && node.name.text === "CoreApi");
-    if (core === undefined) throw new Error("CoreApi declaration is missing");
-    const libraryRoot = path.dirname(ts.getDefaultLibFilePath(options));
-    const externalDeclarations = program.getSourceFiles().map((file) => canonical(file.fileName))
-      .filter((file) => path.resolve(file) !== path.resolve(filename) &&
-        !within(canonical(packageDirectory), file) && !within(canonical(libraryRoot), file)).sort();
-    return { diagnostics, implementationReads, externalDeclarations };
-  } finally {
-    if (path.dirname(directory) !== path.resolve(os.tmpdir()) || !path.basename(directory).startsWith("ait-api-declarations-")) throw new Error("Unsafe declaration fixture cleanup");
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+function expectCoreApiDeclaration(program: ts.Program, packageDirectory: string): void {
+  const tree = program.getSourceFile(path.join(packageDirectory, "api", "types.d.ts"));
+  if (tree === undefined) throw new Error("Public declaration closure was not loaded");
+  const core = tree.statements.find((node) => ts.isInterfaceDeclaration(node) && node.name.text === "CoreApi");
+  if (core === undefined) throw new Error("CoreApi declaration is missing");
 }
 
 const positive = `
@@ -588,12 +500,14 @@ void currentContext; void currentCapabilities; void readCapabilities;
 
 describe("quality_api_types_tests", () => {
   it("uses an actual declaration closure without importing implementation sources", () => {
-    const result = consumer(positive);
-    expect(result.implementationReads).toEqual([]);
-    expect(result.diagnostics).toEqual([]);
-    expect(result.externalDeclarations.length).toBeGreaterThan(0);
-    expect(result.externalDeclarations.every((file) => isDeclarationFile(file) &&
-      dependencyRoots.some((root) => within(root, file)))).toBe(true);
+    withTypeScriptConsumer(declarationEntry, positive, (result) => {
+      expectCoreApiDeclaration(result.program, result.packageDirectory);
+      expect(result.implementationReads).toEqual([]);
+      expect(result.diagnostics).toEqual([]);
+      expect(result.externalDeclarations.length).toBeGreaterThan(0);
+      expect(result.externalDeclarations.every((file) => isDeclarationFile(file) &&
+        result.dependencyRoots.some((root) => isWithinDirectory(root, file)))).toBe(true);
+    });
   });
   it("recognizes all three declaration suffixes without allowing implementation TypeScript", () => {
     expect(["types.d.ts", "types.d.cts", "types.d.mts"].map(isDeclarationFile)).toEqual([true, true, true]);
@@ -645,7 +559,7 @@ describe("module_api_contracts_api_types_tests", () => {
   });
 
   it("reports incorrect preview and execution result use as separate compile errors", () => {
-    const result = consumer(`${positive}
+    const source = `${positive}
 async function misuse():Promise<void>{const result=await api.version.revert({version:'v1.0',preview:true});if(result.ok){
 // @ts-expect-error preview does not have the executed rollback projection
 const executed:T.VersionRevertResult=result.data;void executed;}}
@@ -658,8 +572,11 @@ async function misuseExecution(): Promise<void> {
   }
 }
 void misuse;void misuseExecution;
-`);
-    expect(result.diagnostics).toEqual([]);
-    expect(result.implementationReads).toEqual([]);
+`;
+    withTypeScriptConsumer(declarationEntry, source, (result) => {
+      expectCoreApiDeclaration(result.program, result.packageDirectory);
+      expect(result.diagnostics).toEqual([]);
+      expect(result.implementationReads).toEqual([]);
+    });
   });
 });

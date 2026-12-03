@@ -1,6 +1,5 @@
 // [FSD]-ait_core-evidence:TEST — real cross-domain evidence, exact invalidation and immutable history.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -25,6 +24,10 @@ import { completeGeneration, prepareGeneration, registerGenerationReceiptForDeli
 import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 import { planDeliveryFromArtifact, prepareDelivery } from "../src/orchestration/context-delivery.js";
 import { inspectArtifact, readGenerationRecords, resolveGenerationToken, verifyGeneration } from "../src/orchestration/generation-receipts.js";
+
+import {
+  createLifecycleWorkspace, git, graph, managedRunnerCommand, node, readTrace, writeFile, type LifecycleWorkspace,
+} from "./fixtures/lifecycle.js";
 
 const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = "v1.0";
@@ -79,11 +82,6 @@ function failure<T>(result: Protocol.Result<T>, code?: Protocol.ErrorCode): Prot
   expect(result.details?.issues.length).toBeGreaterThan(0);
   return result;
 }
-function git(cwd: string, args: string[], environment: NodeJS.ProcessEnv = process.env): string {
-  const result = spawnSync("git", args, { cwd, env: { ...environment, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", windowsHide: true });
-  if (result.error || result.status !== 0) throw new Error(`Fixture git ${args.join(" ")}: ${result.stderr || result.error}`);
-  return result.stdout.trim();
-}
 interface Module {
   root: string; file: string; responsibility: string; test: string;
   testRoot: string; testFile: string; artifact: string; quality: string; runs: string[];
@@ -93,31 +91,33 @@ interface Fixture extends Sandbox { modules: Module[]; baseline: Specs.MutationS
 interface Event { runId: string; pid: number; nonce: string; cwd: string; marker: string | null; }
 type Behavior = { mode?: "normal" | "controlled" | "exit"; exitCode?: number; timeoutMs?: number };
 
-function removeOwned(base: string): void {
-  const resolved = path.resolve(base);
+function cleanupWorkspace(workspace: LifecycleWorkspace): void {
+  const resolved = path.resolve(workspace.base);
   const tempRoot = path.resolve(os.tmpdir());
   expect(path.dirname(resolved).toLowerCase()).toBe(tempRoot.toLowerCase());
   expect(path.basename(resolved)).toMatch(/^ait-evidence-integration-test-/);
   const relative = path.relative(ORIGINAL_ROOT, resolved);
   expect(path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)).toBe(true);
-  fs.rmSync(resolved, { recursive: true, force: true });
+  workspace.cleanup();
 }
 async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
   if (fixtureInProgress || evidenceTestTimedOut) throw new Error("A previous timed-out fixture is still active; its environment must be preserved");
+  const workspace = createLifecycleWorkspace({ prefix: "ait-evidence-integration-test-", initializeGit: false });
+  const { base, home, project, env } = workspace;
+  const { cwd } = project;
   fixtureInProgress = true;
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ait-evidence-integration-test-"));
-  const home = path.join(base, "home"); const cwd = path.join(base, "project 空格 space");
-  fs.mkdirSync(home); fs.mkdirSync(cwd);
-  const docsRoot = path.join(cwd, "project-docs", "docs"), metaRoot = path.join(cwd, "project-docs", ".meta");
-  const project = { cwd, docsRoot, metaRoot };
   currentEvidenceSandboxes.push({ base, home, cwd });
-  const overrides: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
-    GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-    GIT_AUTHOR_NAME: "evidence-fixture", GIT_AUTHOR_EMAIL: "acceptance@localhost", GIT_COMMITTER_NAME: "evidence-fixture", GIT_COMMITTER_EMAIL: "acceptance@localhost" };
-  const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"];
-  const previous = new Map([...Object.keys(overrides), ...cleared].map((key) => [key, process.env[key]]));
+  env.GIT_AUTHOR_NAME = "evidence-fixture";
+  env.GIT_COMMITTER_NAME = "evidence-fixture";
   const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(home); syncBuiltinESMExports();
-  Object.assign(process.env, overrides); for (const key of cleared) delete process.env[key];
+  const previous = new Map<string, string | undefined>();
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(env)])) {
+    const value = env[key];
+    if (process.env[key] === value) continue;
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   let complete = false;
   try { const result = await work({ base, home, project }); complete = true; return result; }
   catch (error) {
@@ -133,15 +133,10 @@ async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T
       try {
         homeSpy.mockRestore(); syncBuiltinESMExports();
         for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-        if (complete && !retainedEvidenceFixtures.has(base)) removeOwned(base);
+        if (complete && !retainedEvidenceFixtures.has(base)) cleanupWorkspace(workspace);
       } finally { fixtureInProgress = false; }
     }
   }
-}
-function graph(): Specs.GraphDelta { return { nodes: { set: [], remove: [] }, add: [], remove: [], artifactBindings: { set: [], removeOwners: [] },
-  testCoverage: { set: [], removeTests: [] }, interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } }; }
-function node(chunk: string, file: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.NodeFact["role"]): Specs.NodeFact {
-  return { id: chunk, file, layer, containingChunk, role };
 }
 function add(chunk: string, file: string, content: string, after: string | null): Specs.Decision {
   return { id: chunk, action: "add", content, placement: { file, after }, reason: "明确建立当前文件的实际职责、测试或场景。" };
@@ -348,8 +343,7 @@ async function recordReferencedImplementation(fixture: Fixture, artifactContent:
   failure(await completeGeneration({ project, generationToken: reference.token, changedFiles: [target, SECONDARY_ARTIFACT] }), "GENERATION_INVALID");
   expect(tree(project.cwd)).toEqual(beforeRejectedResults);
   const artifact = path.join(project.cwd, target);
-  fs.mkdirSync(path.dirname(artifact), { recursive: true });
-  fs.writeFileSync(artifact, artifactContent);
+  writeFile(project.cwd, target, artifactContent);
   const receipt = data(await completeGeneration({ project, generationToken: reference.token, changedFiles: [target] }),
     "register the actual unique implementation against its reference carrier");
   expect(receipt).toMatchObject({ mode: "result", receipt: {
@@ -453,7 +447,7 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3, withReferenceRece
     }
     const prepared = data(await prepareGeneration({ project: fixture.project, tdd: file! }), "actual generation delivery");
     if (prepared.mode !== "prepare") throw new Error("Generation returned a receipt before writing an artifact");
-    const artifact = path.join(fixture.project.cwd, target!); fs.mkdirSync(path.dirname(artifact), { recursive: true }); fs.writeFileSync(artifact, content!);
+    writeFile(fixture.project.cwd, target!, content!);
     const receipt = data(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token, changedFiles: [target!] }), "actual generated result");
     expect(receipt.mode).toBe("result");
   }
@@ -465,7 +459,7 @@ async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 |
 }
 function events(fixture: Sandbox): Event[] {
   const file = path.join(fixture.project.cwd, "run-events.jsonl");
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Event) : [];
+  return fs.existsSync(file) ? readTrace<Event>(file) : [];
 }
 async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> = {}, version = VERSION) {
   const shown = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "read graph run identities");
@@ -479,10 +473,8 @@ async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> =
     const artifact = data(resolveArtifact({ snapshot: snapshot.semantic, tdd: testTdd }), `resolve the graph-bound artifact for ${run.id}`);
     const behavior = behaviors[run.id] ?? {};
     const after = run.id === "root_system_contract" ? ["root_dogfood"] : [];
-    return { id: run.id, target: target.id, testTdd, scenario: run.scenario, after, command: {
-      executable: process.execPath, args: [path.join(fixture.project.cwd, artifact.target), run.id, JSON.stringify(behavior)],
-      cwd: fixture.project.cwd, timeoutMs: behavior.timeoutMs ?? 10_000,
-    } };
+    return { id: run.id, target: target.id, testTdd, scenario: run.scenario, after,
+      command: managedRunnerCommand(fixture.project.cwd, artifact.target, run.id, behavior) };
   }));
   return { version, snapshot: snapshot.semantic, affected: [] as string[],
     generation: data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: version } }), "real generation inputs"),
@@ -1011,9 +1003,7 @@ describe("module_evidence_evidence_integration_tests", () => {
           expect(inline.delivery.content).not.toContain(moduleCriterion);
           initialParentToken = inline.delivery.token;
         }
-        const output = path.join(project.cwd, target);
-        fs.mkdirSync(path.dirname(output), { recursive: true });
-        fs.writeFileSync(output, bytes);
+        writeFile(project.cwd, target, bytes);
         const completed = data(await completeGeneration({ project, generationToken: delivery.token, changedFiles: [target] }), `receipt for ${owner}`);
         expect(completed).toMatchObject({ mode: "result", receipt: { ...identity, version, deliveryId: delivery.record.id,
           artifactAction: "write", artifactSha256: digest(bytes), active: true } });
@@ -1192,7 +1182,7 @@ describe("module_evidence_evidence_integration_tests", () => {
         for (const clause of design.excluded ?? []) expect(prepared.delivery.content).not.toContain(clause);
         expect(data(await resolveGenerationToken({ project, generationToken: prepared.delivery.token }), "verify the real successor delivery token"))
           .toMatchObject({ owner, ownerFile, target, version, deliveryId: prepared.delivery.record.id });
-        fs.writeFileSync(path.join(project.cwd, target), bytes);
+        writeFile(project.cwd, target, bytes);
         const result = data(await completeGeneration({ project, generationToken: prepared.delivery.token, changedFiles: [target] }),
           `record new bytes for ${owner}`);
         if (result.mode !== "result") throw new Error(`Missing current receipt for ${owner}`);

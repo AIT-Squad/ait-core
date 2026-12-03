@@ -3,17 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
-import { initializeProject, initProject, inspectProject, refreshProjectWrapper } from "../src/init/init-manager.js";
+import { initializeProject, inspectProject, refreshProjectWrapper, type Entrypoint } from "../src/init/init-manager.js";
 import { writeRepositories } from "../src/init/repository-config.js";
-import { loadYaml } from "../src/foundation/yaml.js";
+import { dumpModel, loadYaml } from "../src/foundation/yaml.js";
 import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import * as Git from "../src/git/runner.js";
+import { isolatedGitEnvironment, writeFile } from "./fixtures/lifecycle.js";
 
 let tmpDirs: string[] = [];
 const retainedInitFixtures = new Set<string>();
@@ -187,17 +188,23 @@ function installHistoricalGraph(project: Protocol.ProjectContext): string {
 }
 
 async function withNativeInit<T>(work: (input: { base: string; cwd: string; home: string; project: Protocol.ProjectContext;
-  entrypoint: { nodePath: string; binPath: string } }) => Promise<T>): Promise<T> {
+  entrypoint: Entrypoint }) => Promise<T>): Promise<T> {
   if (initTimedOut || nativeInitInProgress)
     throw new Error("Prior initialization fixture is still active; its original environment cannot be replaced");
   const base = mkTmp(), home = path.join(base, "private-home"), cwd = path.join(base, "项目 空格 initialized");
   fs.mkdirSync(home); fs.mkdirSync(cwd);
   const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
-  const changes: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
-    GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-    GIT_AUTHOR_NAME: "isolated-init", GIT_AUTHOR_EMAIL: "init@example.invalid", GIT_COMMITTER_NAME: "isolated-init", GIT_COMMITTER_EMAIL: "init@example.invalid" };
-  const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"];
+  const env = isolatedGitEnvironment(home, { name: "isolated-init", email: "init@example.invalid" });
+  const changes: NodeJS.ProcessEnv = {
+    HOME: env.HOME, USERPROFILE: env.USERPROFILE, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME,
+    APPDATA: path.join(home, "appdata"), LOCALAPPDATA: path.join(home, "localappdata"),
+    GIT_CONFIG_GLOBAL: env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: env.GIT_CONFIG_NOSYSTEM,
+    GIT_CONFIG_COUNT: env.GIT_CONFIG_COUNT, GIT_OPTIONAL_LOCKS: env.GIT_OPTIONAL_LOCKS,
+    GIT_TERMINAL_PROMPT: env.GIT_TERMINAL_PROMPT, GIT_ASKPASS: env.GIT_ASKPASS, SSH_ASKPASS: env.SSH_ASKPASS,
+    GIT_AUTHOR_NAME: env.GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL: env.GIT_AUTHOR_EMAIL,
+    GIT_COMMITTER_NAME: env.GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL: env.GIT_COMMITTER_EMAIL,
+  };
+  const cleared = Object.keys(process.env).filter((key) => /^GIT_/iu.test(key) && !Object.hasOwn(changes, key));
   const previous = new Map([...Object.keys(changes), ...cleared].map((key) => [key, process.env[key]]));
   const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
   const homeSpy = vi.spyOn(mutableOs, "homedir").mockReturnValue(home); syncBuiltinESMExports();
@@ -284,17 +291,61 @@ describe("unit_init_manager", () => {
 
   it("retains an existing populated legacy project and its metadata without rebuilding history", { timeout: 120_000 }, async () => {
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      initProject(cwd, { name: "existing_demo" });
+      const docs = path.dirname(project.docsRoot);
+      const prd = "[PRD]-existing_demo", fsd = "[FSD]-existing_demo";
+      const prdUri = `spec:prd:baseline:${prd}`, fsdUri = `spec:fsd:baseline:${fsd}`;
+      const roots = [
+        { id: fsd, uri: fsdUri, layer: "fsd", title: "示例功能设计", body: "从既有配置读取问候语。" },
+        { id: prd, uri: prdUri, layer: "prd", title: "示例产品需求", body: "保留用户保存的问候语。" },
+      ];
+      const specs = roots.map(({ id, uri, layer, title, body }) => {
+        const file = `${layer}/${id}`;
+        writeFile(docs, `docs/${file}.md`, `<!-- @id:${id} -->\n## ${title}\n\n${body}\n`);
+        return { uri, title, type: layer, version: "baseline", chunk_id: id, file, metadata: { source: "baseline" } };
+      });
+      const updated = "2026-01-01T00:00:00.000Z";
+      const chunks = specs.map(({ chunk_id: id, title: heading, file }) => ({
+        id, heading, file, level: 2, summary: null, metadata: {},
+      }));
+      writeFile(docs, ".meta/chunks-index.yaml", dumpModel({ version: 1, scope: "global", updated, chunks }));
+      writeFile(docs, ".meta/specgraph.yaml", dumpModel({ version: 1, updated, specs,
+        edges: [{ src: prdUri, dst: fsdUri, rel: "derives", weight: 1, metadata: {} }],
+      }));
+      writeFile(docs, ".gitignore", ".ait/\n");
+      fs.mkdirSync(path.join(project.docsRoot, "tdd"));
+      fs.mkdirSync(path.join(project.metaRoot, "versions"));
+
+      const branch = "existing-specs";
+      gitAt(docs, ["init", "--template=", `--initial-branch=${branch}`, "."]);
+      gitAt(docs, ["-c", "core.autocrlf=false", "add", "--all"]);
+      gitAt(docs, ["commit", "--no-gpg-sign", "--no-verify", "-m", "existing_demo baseline"]);
+      const head = gitAt(docs, ["rev-parse", "HEAD"]).trim();
+      const beforeRefresh = hashTree(cwd);
+      const wrapper = currentWrapperPath(cwd);
+      const refreshed = initData(await refreshProjectWrapper({ cwd, entrypoint }), "install the legacy project's local entrypoint");
+      expect(refreshed).toMatchObject({ context: project, created: [CURRENT_REL], wrapper,
+        projectModel: "legacy-v019", specificationState: "populated" });
+      const afterRefresh = hashTree(cwd);
+      afterRefresh.delete(CURRENT_REL);
+      expect(afterRefresh).toEqual(beforeRefresh);
+
       const before = snapshotTree(cwd);
-      const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim();
       const result = initData(await initializeProject({ cwd, name: "different_name", entrypoint }), "existing populated initialization");
-      expect(result).toMatchObject({ context: project, created: [], wrapper: currentWrapperPath(cwd),
+      expect(result).toMatchObject({ context: project, created: [], wrapper,
         projectModel: "legacy-v019", specificationState: "populated" });
       const inspected = initData(await inspectProject({ cwd, entrypoint }), "existing populated project inspection");
       expect(inspected).toMatchObject({ ready: true, initialized: true, context: project,
         projectModel: "legacy-v019", specificationState: "populated", issues: [] });
+      const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read the kept legacy documents");
+      expect(baseline).toMatchObject({ profile: "legacy-v019", edges: [{ src: prd, dst: fsd, rel: "derives" }] });
+      expect(baseline.documents.map(({ file }) => file).sort()).toEqual(roots.map(({ layer, id }) => `${layer}/${id}.md`));
+      expect(baseline.chunks).toHaveLength(roots.length);
+      for (const { id, title, body } of roots) {
+        expect(baseline.chunks.find((chunk) => chunk.id === id)).toMatchObject({ title, content: expect.stringContaining(body) });
+      }
       expect(snapshotTree(cwd)).toEqual(before);
       expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head);
+      expect(fs.readFileSync(path.join(docs, ".git", "HEAD"), "utf8").trim()).toBe(`ref: refs/heads/${branch}`);
       expect(fs.existsSync(path.join(project.docsRoot, "prd", "[PRD]-different_name.md"))).toBe(false);
     });
   });

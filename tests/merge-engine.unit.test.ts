@@ -116,15 +116,20 @@ import { initializeProject } from "../src/init/init-manager.js";
 
 import { readGenerationRecords, readVersionArtifacts, type Delivery } from "../src/orchestration/generation-receipts.js";
 
-let tmpDirs: string[] = [];
+import {
+  commitAll as gitCommitAll,
+  createLifecycleWorkspace,
+  emptyGraph as e3EmptyGraph,
+  git,
+  gitBuffer as e3GitBytes,
+  initializeRepository as initRepo,
+  isolatedGitEnvironment,
+  node as e3Node,
+  writeFile,
+  type LifecycleWorkspace,
+} from "./fixtures/lifecycle.js";
 
-const ownedFixtureRoots = new Set<string>();
-
-function mkTmp(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-versioning-"));
-  tmpDirs.push(dir); ownedFixtureRoots.add(path.resolve(dir));
-  return dir;
-}
+const fixtureWorkspaces: LifecycleWorkspace[] = [];
 
 function isOutsideDirectory(directory: string, target: string): boolean {
   const relative = path.relative(directory, target);
@@ -133,24 +138,11 @@ function isOutsideDirectory(directory: string, target: string): boolean {
 
 afterEach(() => {
   ioFail.failAfter = -1; ioFail.calls = 0; ioFail.failBindings = false;
-  for (const dir of tmpDirs) {
-    try { fs.rmSync(dir, { recursive: true, force: true }); }
-    catch (error) { console.warn("临时项目清理失败：" + dir, error); }
+  for (const workspace of fixtureWorkspaces.splice(0)) {
+    try { workspace.cleanup(); }
+    catch (error) { console.warn("临时项目清理失败：" + workspace.base, error); }
   }
-  tmpDirs = []; ownedFixtureRoots.clear();
 });
-
-function git(cwd: string, args: string[]): string {
-  const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
-  if (res.error !== undefined || res.status !== 0) {
-    const detail =
-      typeof res.stderr === "string" && res.stderr.trim() !== ""
-        ? res.stderr.trim()
-        : String(res.error ?? `exit=${res.status ?? "?"}`);
-    throw new Error(`git ${args.join(" ")} 失败（cwd=${cwd}）：${detail}`);
-  }
-  return typeof res.stdout === "string" ? res.stdout.trim() : "";
-}
 
 function gitTry(cwd: string, args: string[]): string | null {
   const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
@@ -158,18 +150,6 @@ function gitTry(cwd: string, args: string[]): string | null {
     return null;
   }
   return typeof res.stdout === "string" ? res.stdout.trim() : "";
-}
-
-function initRepo(dir: string): void {
-  git(dir, ["init"]);
-  git(dir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
-  git(dir, ["config", "user.name", "ait"]);
-  git(dir, ["config", "user.email", "ait@localhost"]);
-}
-
-function gitCommitAll(dir: string, message: string): void {
-  git(dir, ["add", "-A"]);
-  git(dir, ["commit", "-m", message]);
 }
 
 function treeDigest(dir: string, omitAtRoot: readonly string[] = []): Map<string, string> {
@@ -238,36 +218,12 @@ function e2Sha256(value: string | Uint8Array): Protocol.Sha256 {
     .digest("hex");
 }
 
-async function e2WithFixtureHome<T>(work: () => Promise<T>): Promise<T> {
-  const original = e2MutableOs.homedir;
-  const isolatedHome = mkTmp();
-  Object.defineProperty(e2MutableOs, "homedir", {
-    configurable: true,
-    enumerable: true,
-    writable: true,
-    value: () => isolatedHome,
-  });
-  syncBuiltinESMExports();
-  try {
-    return await work();
-  } finally {
-    Object.defineProperty(e2MutableOs, "homedir", {
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: original,
-    });
-    syncBuiltinESMExports();
-  }
-}
-
 function versioningEntrypoint(): Parameters<typeof initializeProject>[0]["entrypoint"] {
   const manifest = JSON.parse(fs.readFileSync(path.join(e4OriginalRoot, "package.json"), "utf8")) as { bin: { ait: string } };
   return { nodePath: process.execPath, binPath: path.resolve(e4OriginalRoot, manifest.bin.ait) };
 }
 
-async function e2InitializeHistoricalGraphOne(): Promise<E2ProjectFixture> {
-  const base = mkTmp();
+async function e2InitializeHistoricalGraphOne(base: string): Promise<E2ProjectFixture> {
   const initialized = e2Data(await initializeProject({ cwd: base, entrypoint: versioningEntrypoint() }), "initialize the real project fixture");
   expect(initialized.specificationState).toBe("empty");
   const project = initialized.context;
@@ -347,28 +303,6 @@ function e3Sha256(value: string | Uint8Array): string {
 function e3MutationId(prefix: string): string {
   e3Sequence += 1;
   return `${prefix}-${String(e3Sequence).padStart(6, "0")}`;
-}
-
-function e3EmptyGraph(): Specs.GraphDelta {
-  return {
-    nodes: { set: [], remove: [] },
-    add: [],
-    remove: [],
-    artifactBindings: { set: [], removeOwners: [] },
-    testCoverage: { set: [], removeTests: [] },
-    interfaceExports: { set: [], remove: [] },
-    dependencyUses: { set: [], remove: [] },
-  };
-}
-
-function e3Node(
-  id: string,
-  file: string,
-  layer: Protocol.Layer,
-  containingChunk: string | null,
-  role: Specs.NodeFact["role"],
-): Specs.NodeFact {
-  return { id, file, layer, containingChunk, role };
 }
 
 function e3Add(
@@ -574,35 +508,36 @@ function e3ReviewSubmission(
   };
 }
 
-async function e3WithEnvironment<T>(work: () => Promise<T>): Promise<T> {
-  return e2WithFixtureHome(async () => {
-    const home = e2MutableOs.homedir();
-    const updates: NodeJS.ProcessEnv = {
-      HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-      GIT_AUTHOR_NAME: "ait-test", GIT_AUTHOR_EMAIL: "test@localhost",
-      GIT_COMMITTER_NAME: "ait-test", GIT_COMMITTER_EMAIL: "test@localhost",
-    };
-    const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "AIT_CORPUS_DIRS"];
-    const prior = new Map([...Object.keys(updates), ...cleared].map((key) => [key, process.env[key]]));
-    Object.assign(process.env, updates); for (const key of cleared) delete process.env[key];
-    try { return await work(); }
-    finally { for (const [key, value] of prior) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    } }
-  });
+async function e4WithEnvironment<T>(work: (base: string) => Promise<T>): Promise<T> {
+  const workspace = createLifecycleWorkspace({ prefix: "ait-versioning-", initializeGit: false });
+  fixtureWorkspaces.push(workspace);
+  const env = isolatedGitEnvironment(workspace.home, { name: "ait-test", email: "test@localhost" });
+  delete env.AIT_CORPUS_DIRS;
+  const previous = new Map<string, string | undefined>();
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(env)])) {
+    const value = env[key];
+    if (process.env[key] === value) continue;
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const originalHome = e2MutableOs.homedir;
+  Object.defineProperty(e2MutableOs, "homedir", { value: () => workspace.home });
+  syncBuiltinESMExports();
+  try {
+    return await work(workspace.project.cwd);
+  } finally {
+    Object.defineProperty(e2MutableOs, "homedir", { value: originalHome });
+    syncBuiltinESMExports();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
 interface E3Fixture {
   base: string; project: Protocol.ProjectContext; baseline: Specs.MutationSnapshot; startBytes: Buffer;
-}
-
-function e3GitBytes(cwd: string, args: string[]): Buffer {
-  const result = spawnSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  if (result.error !== undefined || result.status !== 0) throw new Error(`E3 git bytes failed ${args.join(" ")}: ${String(result.stderr)}`);
-  return Buffer.from(result.stdout);
 }
 
 const e4OriginalRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -672,16 +607,13 @@ function e4ExpectContinuousHistory(project: Protocol.ProjectContext, snapshot: S
   }
 }
 
-async function e4WithEnvironment<T>(work: () => Promise<T>): Promise<T> { return e3WithEnvironment(work); }
-
-async function e4OpenFixture(hostGit = true): Promise<E4Fixture> {
-  const fixture = await e2InitializeHistoricalGraphOne();
+async function e4OpenFixture(base: string, hostGit = true): Promise<E4Fixture> {
+  const fixture = await e2InitializeHistoricalGraphOne(base);
   expect(isOutsideDirectory(e4OriginalRoot, fixture.base)).toBe(true);
   const root: ProjectRoot = { cwd: fixture.base, root: path.join(fixture.base, "project-docs"),
     docs: fixture.project.docsRoot, meta: fixture.project.metaRoot };
-  fs.mkdirSync(path.join(fixture.base, "src"), { recursive: true });
   const startBytes = Buffer.from("module.exports = { value: 'version-start' };\r\n");
-  fs.writeFileSync(path.join(fixture.base, e4IMPL_ARTIFACT), startBytes);
+  writeFile(fixture.base, e4IMPL_ARTIFACT, startBytes);
   fs.appendFileSync(path.join(root.root, ".gitignore"),
     ".meta/acceptance/**/plan.local.json\n.meta/acceptance/**/executions/\n");
   gitCommitAll(root.root, "E4 historical /1 empty baseline");
@@ -754,8 +686,7 @@ async function e4Prepare(project: Protocol.ProjectContext, tdd = e3IMPL_FILE) {
 }
 
 async function e4WriteReceipt(project: Protocol.ProjectContext, delivery: Pick<Delivery, "record" | "token">, content: string) {
-  const target = path.join(project.cwd, delivery.record.target);
-  fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, content);
+  writeFile(project.cwd, delivery.record.target, content);
   const result = e4Data(await completeGeneration({ project, generationToken: delivery.token,
     changedFiles: [delivery.record.target] }), "real generated bytes receipt");
   if (result.mode !== "result") throw new Error("E4 receipt returned a delivery");
@@ -870,8 +801,8 @@ function e4ExpectProcesses(fixture: E4Fixture, earlier: E4ProcessEvent[], plan: 
   expect(new Set(events.map((entry) => entry.nonce)).size).toBe(events.length);
 }
 
-async function e4Ready(hostGit = true): Promise<{ fixture: E4Fixture; plan: E4Acceptance.Plan }> {
-  const fixture = await e4OpenFixture(hostGit);
+async function e4Ready(base: string, hostGit = true): Promise<{ fixture: E4Fixture; plan: E4Acceptance.Plan }> {
+  const fixture = await e4OpenFixture(base, hostGit);
   await e4Design(fixture); await e4Generate(fixture);
   const plan = await e4Configure(fixture); const outcome = await e4Run(fixture, plan);
   expect(outcome.passed, JSON.stringify(outcome.issues)).toBe(true);
@@ -1050,8 +981,8 @@ async function e4SiblingConfirmFsd(fixture: E4Fixture, version: string): Promise
 describe("unit_version_manager | actual TEST and final binding", () => {
 
   it.each([true, false])("confirms hostGit=%s after independent TEST runs and merges a single D using its saved vx.x tag", { timeout: 300_000 }, async (hostGit) => {
-    await e4WithEnvironment(async () => {
-      const { fixture, plan } = await e4Ready(hostGit);
+    await e4WithEnvironment(async (base) => {
+      const { fixture, plan } = await e4Ready(base, hostGit);
       const processEvents = e4ReadEvents(fixture);
       const records = e4Data(await E4Acceptance.readAcceptanceRecords({ project: fixture.project, version: e3VERSION }), "actual evidence");
       expect(records.evidence).toHaveLength(plan.runs.length);
@@ -1232,8 +1163,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it("confirms a reopened TDD from its accepted empty analysis and a new batch, then blocks a genuinely unconfirmed upstream change", { timeout: 240_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project } = fixture;
+    await e4WithEnvironment(async (base) => {
+      const fixture = await e4OpenFixture(base), { project } = fixture;
       const version = { kind: "version", id: e3VERSION } as const;
       const snapshot = async () => e4Data(await readMutationSnapshot({ project, version }), "actual current specification");
       const modify = async (layer: "tdd" | "fsd", file: string, parent: string, id: string, note: string) => {
@@ -1466,8 +1397,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
 
   describe("source_continuity", () => {
     it("merges a zero-difference successor after a full fresh TEST round on unchanged inherited artifacts", { timeout: 420_000 }, async () => {
-      await e4WithEnvironment(async () => {
-        const fixture = await e4OpenFixture(), { project, root } = fixture;
+      await e4WithEnvironment(async (base) => {
+        const fixture = await e4OpenFixture(base), { project, root } = fixture;
         await e4Design(fixture);
         await e4Generate(fixture);
         const originalArtifacts = new Map([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].map((target) =>
@@ -1540,8 +1471,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
     });
 
     it("uses the actual nonmonotonic parent, completes a failed TEST round on retry, and opens from the restored dual-repository baseline", { timeout: 600_000 }, async () => {
-      await e4WithEnvironment(async () => {
-        const fixture = await e4OpenFixture(), { project, root } = fixture;
+      await e4WithEnvironment(async (base) => {
+        const fixture = await e4OpenFixture(base), { project, root } = fixture;
         const second = "v0.9", followup = "v2.1", restoredRound = "v2.2";
         const snapshot = async (version: Protocol.VersionRef) =>
           e4Data(await readMutationSnapshot({ project, version }), "current fixture specifications");
@@ -1753,8 +1684,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       });
     });
     it("reads saved legacy execution and reuse records when the original machine log is absent", { timeout: 300_000 }, async () => {
-      await e4WithEnvironment(async () => {
-        const fixture = await e4OpenFixture(), { project } = fixture;
+      await e4WithEnvironment(async (base) => {
+        const fixture = await e4OpenFixture(base), { project } = fixture;
         await e4Design(fixture);
         await e4Generate(fixture);
         const plan = await e4Configure(fixture);
@@ -1863,8 +1794,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it("preserves unrelated staged and working content while committing only approved artifacts and specifications", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture();
+    await e4WithEnvironment(async (base) => {
+      const fixture = await e4OpenFixture(base);
       const user = path.join(fixture.base, "user.txt"); fs.writeFileSync(user, "original\n");
       git(fixture.base, ["add", "--", "user.txt"]); git(fixture.base, ["commit", "-m", "user original"]);
       await e4Design(fixture); await e4Generate(fixture);
@@ -1907,8 +1838,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it("new failed parent evidence supersedes prior success and explicit TDD reopen requires confirmation again", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(); await e4Design(fixture); await e4Generate(fixture);
+    await e4WithEnvironment(async (base) => {
+      const fixture = await e4OpenFixture(base); await e4Design(fixture); await e4Generate(fixture);
       const plan = await e4Configure(fixture, { module_generation: "controlled" });
       expect((await e4Run(fixture, plan)).passed).toBe(true);
       fs.writeFileSync(path.join(fixture.base, "fail-module_generation"), "new actual failure\n");

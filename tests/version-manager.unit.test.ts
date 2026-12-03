@@ -84,6 +84,19 @@ import * as E3Project from "../src/init/repository-history.js";
 import { prepareDelivery, type DeliveryPointer } from "../src/orchestration/context-delivery.js";
 import { registerGenerationReceipt } from "../src/orchestration/generation-receipts.js";
 import { readGenerationRecords, readVersionArtifacts, type Delivery } from "../src/orchestration/generation-receipts.js";
+import {
+  commitAll as gitCommitAll,
+  createLifecycleWorkspace,
+  emptyGraph as e3EmptyGraph,
+  git,
+  gitBuffer as e3GitBytes,
+  initializeRepository as initRepo,
+  isolatedGitEnvironment,
+  node as e3Node,
+  writeFile,
+  writeOrdinaryProjectSeed,
+  type LifecycleWorkspace,
+} from "./fixtures/lifecycle.js";
 
 const acceptanceProcess = vi.hoisted(() => ({
   started: undefined as ((command: string, cwd: string | URL | undefined) => void) | undefined,
@@ -160,15 +173,7 @@ const V = "v0.4";
 
 const T = 30_000;
 
-let tmpDirs: string[] = [];
-
-const ownedFixtureRoots = new Set<string>();
-
-function mkTmp(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-versioning-"));
-  tmpDirs.push(dir); ownedFixtureRoots.add(path.resolve(dir));
-  return dir;
-}
+const fixtureWorkspaces: LifecycleWorkspace[] = [];
 
 function isOutsideDirectory(directory: string, target: string): boolean {
   const relative = path.relative(directory, target);
@@ -177,24 +182,11 @@ function isOutsideDirectory(directory: string, target: string): boolean {
 
 afterEach(() => {
   ioFail.failAfter = -1; ioFail.calls = 0; ioFail.failBindings = false;
-  for (const dir of tmpDirs) {
-    try { fs.rmSync(dir, { recursive: true, force: true }); }
-    catch (error) { console.warn("临时项目清理失败：" + dir, error); }
+  for (const workspace of fixtureWorkspaces.splice(0)) {
+    try { workspace.cleanup(); }
+    catch (error) { console.warn("临时项目清理失败：" + workspace.base, error); }
   }
-  tmpDirs = []; ownedFixtureRoots.clear();
 });
-
-function git(cwd: string, args: string[]): string {
-  const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
-  if (res.error !== undefined || res.status !== 0) {
-    const detail =
-      typeof res.stderr === "string" && res.stderr.trim() !== ""
-        ? res.stderr.trim()
-        : String(res.error ?? `exit=${res.status ?? "?"}`);
-    throw new Error(`git ${args.join(" ")} 失败（cwd=${cwd}）：${detail}`);
-  }
-  return typeof res.stdout === "string" ? res.stdout.trim() : "";
-}
 
 function gitTry(cwd: string, args: string[]): string | null {
   const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
@@ -204,27 +196,12 @@ function gitTry(cwd: string, args: string[]): string | null {
   return typeof res.stdout === "string" ? res.stdout.trim() : "";
 }
 
-function initRepo(dir: string): void {
-  git(dir, ["init"]);
-  git(dir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
-  git(dir, ["config", "user.name", "ait"]);
-  git(dir, ["config", "user.email", "ait@localhost"]);
-}
-
-function gitCommitAll(dir: string, message: string): void {
-  git(dir, ["add", "-A"]);
-  git(dir, ["commit", "-m", message]);
-}
-
 interface Env {
   base: string;
   root: ProjectRoot;
 }
 
-function makeEnv(opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
-  const docsGit = opts?.docsGit !== false;
-  const hostGit = opts?.hostGit !== false;
-  const base = mkTmp();
+function makeEnv(base: string): Env {
   const pd = path.join(base, "project-docs");
   const docs = path.join(pd, "docs");
   const meta = path.join(pd, ".meta");
@@ -238,19 +215,12 @@ function makeEnv(opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
   ]) {
     fs.mkdirSync(d, { recursive: true });
   }
-  if (docsGit) {
-    fs.writeFileSync(
-      path.join(pd, ".gitignore"),
-      ".meta/snapshots/\n.ait/\nconfig.local.yaml\n",
-    );
-    initRepo(pd);
-    gitCommitAll(pd, "initial baseline");
-  }
-  if (hostGit) {
-    fs.writeFileSync(path.join(base, ".gitignore"), "project-docs/\n");
-    initRepo(base);
-    gitCommitAll(base, "initial host");
-  }
+  fs.writeFileSync(path.join(pd, ".gitignore"), ".meta/snapshots/\n.ait/\nconfig.local.yaml\n");
+  initRepo(pd);
+  gitCommitAll(pd, "initial baseline");
+  fs.writeFileSync(path.join(base, ".gitignore"), "project-docs/\n");
+  initRepo(base);
+  gitCommitAll(base, "initial host");
   return { base, root: { cwd: base, root: pd, docs, meta } };
 }
 
@@ -481,8 +451,18 @@ async function buildGenerationVersion(root: ProjectRoot): Promise<VersionManager
 }
 
 function deliverGeneration(root: ProjectRoot): DeliveryPointer {
-  const pointer = prepareDelivery(root, { tddRoot: "[TDD]-demo", version: V, output: "file" });
-  tmpDirs.push(path.dirname(pointer.bundle_path));
+  const workspace = fixtureWorkspaces.find(({ project }) => project.cwd === root.cwd);
+  if (workspace === undefined) throw new Error("The legacy delivery requires an owned test workspace");
+  // Keep the file delivery outside the checkout and under its workspace's cleanup.
+  const temporaryRoot = vi.spyOn(e2MutableOs, "tmpdir").mockReturnValue(workspace.base);
+  syncBuiltinESMExports();
+  let pointer: DeliveryPointer;
+  try {
+    pointer = prepareDelivery(root, { tddRoot: "[TDD]-demo", version: V, output: "file" });
+  } finally {
+    temporaryRoot.mockRestore();
+    syncBuiltinESMExports();
+  }
   const bytes = fs.readFileSync(pointer.bundle_path);
   expect(bytes.length).toBe(pointer.bytes);
   expect(createHash("sha256").update(bytes).digest("hex")).toBe(pointer.sha256);
@@ -543,36 +523,12 @@ function e2Sha256(value: string | Uint8Array): Protocol.Sha256 {
     .digest("hex");
 }
 
-async function e2WithFixtureHome<T>(work: () => Promise<T>): Promise<T> {
-  const original = e2MutableOs.homedir;
-  const isolatedHome = mkTmp();
-  Object.defineProperty(e2MutableOs, "homedir", {
-    configurable: true,
-    enumerable: true,
-    writable: true,
-    value: () => isolatedHome,
-  });
-  syncBuiltinESMExports();
-  try {
-    return await work();
-  } finally {
-    Object.defineProperty(e2MutableOs, "homedir", {
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: original,
-    });
-    syncBuiltinESMExports();
-  }
-}
-
 function versioningEntrypoint(): Parameters<typeof initializeProject>[0]["entrypoint"] {
   const manifest = JSON.parse(fs.readFileSync(path.join(e4OriginalRoot, "package.json"), "utf8")) as { bin: { ait: string } };
   return { nodePath: process.execPath, binPath: path.resolve(e4OriginalRoot, manifest.bin.ait) };
 }
 
-async function e2InitializeHistoricalGraphOne(): Promise<E2ProjectFixture> {
-  const base = mkTmp();
+async function e2InitializeHistoricalGraphOne(base: string): Promise<E2ProjectFixture> {
   const initialized = e2Data(await initializeProject({ cwd: base, entrypoint: versioningEntrypoint() }), "initialize the real project fixture");
   expect(initialized.specificationState).toBe("empty");
   const project = initialized.context;
@@ -607,11 +563,11 @@ function e2ReadMeta(project: Protocol.ProjectContext, version = E2_VERSION): Ver
   );
 }
 
-async function e2LegacyMigrationFixture(options?: { artifact?: boolean; indexOnlySummary?: string }): Promise<{
+async function e2LegacyMigrationFixture(base: string, options?: { artifact?: boolean; indexOnlySummary?: string }): Promise<{
   root: ProjectRoot;
   project: Protocol.ProjectContext;
 }> {
-  const { root } = makeEnv();
+  const { root } = makeEnv(base);
   writeRepositories(root.cwd, {
     hostUrl: root.cwd,
     docsUrl: root.root,
@@ -704,28 +660,6 @@ function e3Sha256(value: string | Uint8Array): string {
 function e3MutationId(prefix: string): string {
   e3Sequence += 1;
   return `${prefix}-${String(e3Sequence).padStart(6, "0")}`;
-}
-
-function e3EmptyGraph(): Specs.GraphDelta {
-  return {
-    nodes: { set: [], remove: [] },
-    add: [],
-    remove: [],
-    artifactBindings: { set: [], removeOwners: [] },
-    testCoverage: { set: [], removeTests: [] },
-    interfaceExports: { set: [], remove: [] },
-    dependencyUses: { set: [], remove: [] },
-  };
-}
-
-function e3Node(
-  id: string,
-  file: string,
-  layer: Protocol.Layer,
-  containingChunk: string | null,
-  role: Specs.NodeFact["role"],
-): Specs.NodeFact {
-  return { id, file, layer, containingChunk, role };
 }
 
 function e3Add(
@@ -969,43 +903,49 @@ function e3ReviewSubmission(
   };
 }
 
-async function e3WithEnvironment<T>(work: () => Promise<T>): Promise<T> {
-  return e2WithFixtureHome(async () => {
-    const home = e2MutableOs.homedir();
-    const updates: NodeJS.ProcessEnv = {
-      HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-      GIT_AUTHOR_NAME: "ait-test", GIT_AUTHOR_EMAIL: "test@localhost",
-      GIT_COMMITTER_NAME: "ait-test", GIT_COMMITTER_EMAIL: "test@localhost",
-    };
-    const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "AIT_CORPUS_DIRS"];
-    const prior = new Map([...Object.keys(updates), ...cleared].map((key) => [key, process.env[key]]));
-    Object.assign(process.env, updates); for (const key of cleared) delete process.env[key];
-    try { return await work(); }
-    finally { for (const [key, value] of prior) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    } }
-  });
+async function withVersionWorkspace<T>(work: (base: string) => Promise<T>): Promise<T> {
+  const workspace = createLifecycleWorkspace({ prefix: "ait-versioning-", initializeGit: false });
+  fixtureWorkspaces.push(workspace);
+  const env = isolatedGitEnvironment(workspace.home, { name: "ait-test", email: "test@localhost" });
+  delete env.AIT_CORPUS_DIRS;
+  const previous = new Map<string, string | undefined>();
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(env)])) {
+    const value = env[key];
+    if (process.env[key] === value) continue;
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const originalHome = e2MutableOs.homedir;
+  Object.defineProperty(e2MutableOs, "homedir", { value: () => workspace.home });
+  syncBuiltinESMExports();
+  try {
+    return await work(workspace.project.cwd);
+  } finally {
+    Object.defineProperty(e2MutableOs, "homedir", { value: originalHome });
+    syncBuiltinESMExports();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
 interface E3Fixture {
   base: string; project: Protocol.ProjectContext; baseline: Specs.MutationSnapshot; startBytes: Buffer;
 }
 
-async function e3OpenFixture(options: { git?: boolean } = {}): Promise<E3Fixture> {
-  const fixture = await e2InitializeHistoricalGraphOne();
+async function e3OpenFixture(base: string, options: { git?: boolean } = {}): Promise<E3Fixture> {
+  const fixture = await e2InitializeHistoricalGraphOne(base);
   const startBytes = Buffer.from("export const value = 'version-start';\r\n// 原字节  \r\n", "utf8");
-  fs.mkdirSync(path.join(fixture.base, "src"), { recursive: true });
-  fs.writeFileSync(path.join(fixture.base, e3IMPL_ARTIFACT), startBytes);
+  writeFile(base, e3IMPL_ARTIFACT, startBytes);
   if (options.git !== false) {
     fs.writeFileSync(path.join(fixture.base, ".gitignore"), "project-docs/\n");
     initRepo(fixture.base); gitCommitAll(fixture.base, "original host");
     gitCommitAll(path.dirname(fixture.project.docsRoot), "historical /1 empty baseline");
   } else {
     const docsGit = path.join(path.dirname(fixture.project.docsRoot), ".git");
-    fs.renameSync(docsGit, path.join(mkTmp(), "initialized-docs.git"));
+    fs.renameSync(docsGit, path.join(path.dirname(base), "initialized-docs.git"));
   }
   expect(e3Data(await openVersion({ project: fixture.project, version: e3VERSION }), "open").phase).toBe("empty");
   return { ...fixture, startBytes };
@@ -1117,8 +1057,8 @@ function e3MigrationChanges(input: {
   return { ...input.changes, migration: { protocol: "spec-migration/1", chunks, artifacts, auxiliary_files: [] } };
 }
 
-async function e3MigrationAtTdd() {
-  const { root, project } = await e2LegacyMigrationFixture({ artifact: true });
+async function e3MigrationAtTdd(base: string) {
+  const { root, project } = await e2LegacyMigrationFixture(base, { artifact: true });
   const original = fs.readFileSync(path.join(root.cwd, "src/demo.ts"));
   const preflight = e3Data(await readMigrationPreflight({ project }), "E3 migration preflight");
   await e3OpenHistoricalMigration(project, preflight.baselineFingerprint);
@@ -1133,9 +1073,9 @@ async function e3MigrationAtTdd() {
   return { root, project, original, preflight, snapshot };
 }
 
-async function e3MigrationArtifactDesign(action: "reuse" | "regenerate", extraContent = "",
+async function e3MigrationArtifactDesign(base: string, action: "reuse" | "regenerate", extraContent = "",
   observeConfirmation?: (original: string, confirm: () => ReturnType<typeof confirmLayer>) => ReturnType<typeof confirmLayer>) {
-  const fixture = await e3MigrationAtTdd();
+  const fixture = await e3MigrationAtTdd(base);
   const { project, snapshot } = fixture;
   await e3ReviewApply({ project, layer: "tdd", scope: { kind: "tdd", file: e3TEST_FILE, parent: e3FSD_TEST }, changes: e3TestTddBirth() });
   // The real replacement target is born before disposition of the historical source.
@@ -1183,12 +1123,6 @@ function e3ReadMergedBinding(root: ProjectRoot, version: string): E3Project.Bind
   expect(VersionMetaSchema.parse(inside.value)).toMatchObject({ phase: "merged", docs_commit: null,
     code_result: hostCommit, revert_anchor: { docs_ref: version, code_result: hostCommit } });
   return { version, docsCommit, hostCommit, docsAnchor: version };
-}
-
-function e3GitBytes(cwd: string, args: string[]): Buffer {
-  const result = spawnSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  if (result.error !== undefined || result.status !== 0) throw new Error(`E3 git bytes failed ${args.join(" ")}: ${String(result.stderr)}`);
-  return Buffer.from(result.stdout);
 }
 
 const e4OriginalRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1258,16 +1192,13 @@ function e4ExpectContinuousHistory(project: Protocol.ProjectContext, snapshot: S
   }
 }
 
-async function e4WithEnvironment<T>(work: () => Promise<T>): Promise<T> { return e3WithEnvironment(work); }
-
-async function e4OpenFixture(hostGit = true): Promise<E4Fixture> {
-  const fixture = await e2InitializeHistoricalGraphOne();
+async function e4OpenFixture(base: string, hostGit = true): Promise<E4Fixture> {
+  const fixture = await e2InitializeHistoricalGraphOne(base);
   expect(isOutsideDirectory(e4OriginalRoot, fixture.base)).toBe(true);
   const root: ProjectRoot = { cwd: fixture.base, root: path.join(fixture.base, "project-docs"),
     docs: fixture.project.docsRoot, meta: fixture.project.metaRoot };
-  fs.mkdirSync(path.join(fixture.base, "src"), { recursive: true });
   const startBytes = Buffer.from("module.exports = { value: 'version-start' };\r\n");
-  fs.writeFileSync(path.join(fixture.base, e4IMPL_ARTIFACT), startBytes);
+  writeFile(base, e4IMPL_ARTIFACT, startBytes);
   fs.appendFileSync(path.join(root.root, ".gitignore"),
     ".meta/acceptance/**/plan.local.json\n.meta/acceptance/**/executions/\n");
   gitCommitAll(root.root, "E4 historical /1 empty baseline");
@@ -1671,7 +1602,7 @@ function encodeHistoricalInlineLifecycle(state: LayerLifecycleState): Buffer {
 
 describe("unit_version_manager | v030_storage_reuse", () => {
   it("confirms complete migration reuse with larger ordinary design/history bytes and rejects unequal or falsely fingerprinted storage", { timeout: 240_000 }, async () => {
-    await e3WithEnvironment(async () => {
+    await withVersionWorkspace(async (base) => {
       const extraContent = "v030 ordinary content Ω：完整保留本轮文件设计及历史原字节。\n".repeat(1024);
       async function observeSeparateBodies<T>(legacyBody: string, work: () => Promise<T>): Promise<T> {
         expect(legacyBody.length).toBeGreaterThan(0);
@@ -1692,7 +1623,7 @@ describe("unit_version_manager | v030_storage_reuse", () => {
           observed.mockRestore();
         }
       }
-      const fixture = await e3MigrationArtifactDesign("reuse", extraContent, observeSeparateBodies);
+      const fixture = await e3MigrationArtifactDesign(base, "reuse", extraContent, observeSeparateBodies);
       const { project, beforeConfirmation: before } = fixture;
       const working = await fixture.snapshot();
       const artifact = path.join(project.cwd, "src/demo.ts");
@@ -1855,8 +1786,8 @@ describe("unit_version_manager | v030_storage_reuse", () => {
 
 describe("unit_version_manager | current lifecycle and ordinary state", () => {
   it("binds two PRD confirmations to individual FSD targets and releases a consumer only after its provider is accepted", { timeout: 180_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(false);
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base, false);
       const { project, root } = fixture;
       const version = { kind: "version", id: e3VERSION } as const;
       const boundaries = e4SiblingBoundaries();
@@ -1999,8 +1930,7 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("binds a /2 target-file projection to its own recorded TDD change", { timeout: 120_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const base = mkTmp();
+    await withVersionWorkspace(async (base) => {
       const { context: project } = e4Data(await initializeProject({ cwd: base, name: "version_source_projection",
         entrypoint: versioningEntrypoint() }), "initialize for a direct TEST graph");
       const version = { kind: "version", id: e3VERSION } as const;
@@ -2042,8 +1972,8 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("selects the real active version and rejects open conflicts without decoding a merged plan payload, while fully validating selected metadata", { timeout: 180_000 }, async () => {
-    await e3WithEnvironment(async () => {
-      const { root } = makeEnv();
+    await withVersionWorkspace(async (base) => {
+      const { root } = makeEnv(base);
       const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
       writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
       gitCommitAll(root.root, "version identity fixture repositories");
@@ -2123,9 +2053,9 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("preserves a legacy index-only PRD summary through migration, accepted sources and the next discussion while rejecting real summary conflicts", { timeout: 120_000 }, async () => {
-    await e3WithEnvironment(async () => {
+    await withVersionWorkspace(async (base) => {
       const originalId = "[PRD]-demo", capturedSummary = "原索引摘要 Ω：完整承接旧产品边界";
-      const { root, project } = await e2LegacyMigrationFixture({ indexOnlySummary: capturedSummary });
+      const { root, project } = await e2LegacyMigrationFixture(base, { indexOnlySummary: capturedSummary });
       const indexFile = path.join(root.meta, "chunks-index.yaml");
       const indexBytes = fs.readFileSync(indexFile);
       const producingCommit = e3ReadMergedBinding(root, V).docsCommit;
@@ -2209,8 +2139,8 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("opens one empty round, preserves the complete request, commits real changes and rejects stale discussion tokens", { timeout: T }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false });
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e3OpenFixture(base, { git: false });
       const { project } = fixture;
       const baseFile = path.join(project.metaRoot, "spec-lifecycle", e3VERSION + ".base.json");
       expect(fs.existsSync(baseFile)).toBe(false);
@@ -2295,8 +2225,8 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("rejects obsolete actions and node removal atomically while preserving their historical wire form", { timeout: T }, async () => {
-    await e3WithEnvironment(async () => {
-      const { project, base } = await e3OpenFixture({ git: false });
+    await withVersionWorkspace(async (base) => {
+      const { project } = await e3OpenFixture(base, { git: false });
       const scope = { kind: "prd" as const, file: e3PRD_FILE };
       await e3ReviewApply({ project, layer: "prd", scope, changes: e3PrdChanges() });
       const readCurrent = async () => e3Data(await readMutationSnapshot({ project,
@@ -2348,8 +2278,8 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("distinguishes missing target, corrupt metadata and conflicting active versions without silently changing state", { timeout: T }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false }), project = fixture.project;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e3OpenFixture(base, { git: false }), project = fixture.project;
       expect(await readVersionSnapshot({ project, version: "v9.9" })).toMatchObject({ ok: false, code: "VERSION_NOT_FOUND" });
       const metadata = path.join(project.metaRoot, "versions", e3VERSION + ".yaml"), bytes = fs.readFileSync(metadata);
       fs.writeFileSync(metadata, "version: [\n");
@@ -2364,8 +2294,8 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("reads an explicit old inline lifecycle fixture without rewriting its bytes or requiring a new fixed-base file", { timeout: T }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false }), project = fixture.project;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e3OpenFixture(base, { git: false }), project = fixture.project;
       const origin = e3Data(await readLayerLifecycleState({ project, version: e3VERSION }), "actual empty prestate for historical fixture").state;
       const original = { ...origin, base: e3Data(await readMutationSnapshot({ project, version: { kind: "version", id: e3VERSION } }), "historical full inline fixture") };
       // Historical wire data is a test input, not a production write capability.
@@ -2387,8 +2317,8 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("v039_inline_read_only rejects apply, confirm and reopen without replacing historical bytes", { timeout: T }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false }), project = fixture.project;
+    await withVersionWorkspace(async (projectBase) => {
+      const fixture = await e3OpenFixture(projectBase, { git: false }), project = fixture.project;
       const base = e3Data(await readMutationSnapshot({ project, version: { kind: "version", id: e3VERSION } }), "original version input");
       const file = path.join(project.metaRoot, "spec-lifecycle", e3VERSION + ".json");
       for (const operation of ["apply", "confirm", "reopen"] as const) {
@@ -2425,8 +2355,8 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
   });
 
   it("rejects missing or corrupt current, fixed base and accepted source documents without restoring or replaying them", { timeout: T }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false }), project = fixture.project;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e3OpenFixture(base, { git: false }), project = fixture.project;
       await e3ReviewApply({ project, layer: "prd", scope: { kind: "prd", file: e3PRD_FILE }, changes: e3PrdChanges() });
       const capture = e3Data(await readLayerWorkingState({ project, version: e3VERSION }), "real accepted state before negative source cases");
       if (capture === null) throw new Error("Negative source case requires actual current storage");
@@ -2623,8 +2553,7 @@ function e4ExpectDirectExecutions(plan: E4Acceptance.Plan, records: readonly Evi
 
 describe("unit_version_manager | actual TEST and final binding", () => {
   it("uses the /2 index for final gates, the first run and the same-round retry", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const base = mkTmp();
+    await withVersionWorkspace(async (base) => {
       const { context: project } = e4Data(await initializeProject({ cwd: base, name: "indexed_final_confirmation",
         entrypoint: versioningEntrypoint() }), "initialize the direct TEST project");
       const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
@@ -2846,8 +2775,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
 
 
   it("confirms a reopened TDD from its accepted empty analysis and a new batch, then blocks a genuinely unconfirmed upstream change", { timeout: 240_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project } = fixture;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base), { project } = fixture;
       const version = { kind: "version", id: e3VERSION } as const;
       const snapshot = async () => e4Data(await readMutationSnapshot({ project, version }), "actual current specification");
       const modify = async (layer: "tdd" | "fsd", file: string, parent: string, id: string, note: string) => {
@@ -3136,8 +3065,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it("rejects every missing reopened TDD source and promotes the last accepted body for each chunk", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project, root } = fixture;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base), { project, root } = fixture;
       await e4Design(fixture);
       await e4Generate(fixture);
       await e4Configure(fixture);
@@ -3294,8 +3223,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it("preserves unrelated staged and working content while committing only approved artifacts and specifications", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture();
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base);
       const user = path.join(fixture.base, "user.txt"); fs.writeFileSync(user, "original\n");
       git(fixture.base, ["add", "--", "user.txt"]); git(fixture.base, ["commit", "-m", "user original"]);
       await e4Design(fixture); await e4Generate(fixture);
@@ -3319,8 +3248,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it("missing receipt, missing configuration and refused user acceptance cannot become a final confirmation", { timeout: 240_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(); await e4Design(fixture);
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base); await e4Design(fixture);
       const request = { project: fixture.project, version: e3VERSION, accepted: true as const };
       const before = e4RepositoryState(fixture.root), missing = e4Failure(await confirmVersion(request));
       expect(["GENERATION_INVALID", "ACCEPTANCE_PLAN_REQUIRED"]).toContain(missing.code);
@@ -3333,8 +3262,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it.each(["skip", "failure", "timeout", "signal"] as const)("records actual %s and blocks final confirmation", { timeout: 240_000 }, async (kind) => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(); await e4Design(fixture); await e4Generate(fixture);
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base); await e4Design(fixture); await e4Generate(fixture);
       const plan = await e4Configure(fixture, { module_generation: kind === "failure" ? "controlled" : kind });
       if (kind === "failure") fs.writeFileSync(path.join(fixture.base, "fail-module_generation"), "fail\n");
       const head = git(fixture.base, ["rev-parse", "HEAD"]), outcome = await e4Run(fixture, plan);
@@ -3358,8 +3287,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
   });
 
   it("new failed parent evidence supersedes prior success and explicit TDD reopen requires confirmation again", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(); await e4Design(fixture); await e4Generate(fixture);
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base); await e4Design(fixture); await e4Generate(fixture);
       const plan = await e4Configure(fixture, { module_generation: "controlled" });
       const { project, root } = fixture;
       const selection = { project, version: e3VERSION };
@@ -3465,8 +3394,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
 
 describe("unit_version_manager_continuity", () => {
   it("merges a zero-difference successor after a full fresh TEST round on unchanged inherited artifacts", { timeout: 600_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project, root } = fixture;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base), { project, root } = fixture;
       writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
       gitCommitAll(root.root, "record repositories for the merged source chain");
       await e4Design(fixture);
@@ -3741,8 +3670,8 @@ describe("unit_version_manager_continuity", () => {
   });
 
   it("uses the actual nonmonotonic parent, completes a failed TEST round on retry, and opens from the restored dual-repository baseline", { timeout: 600_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project, root } = fixture;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base), { project, root } = fixture;
       const second = "v0.9", followup = "v2.1", restoredRound = "v2.2";
       const snapshot = async (version: Protocol.VersionRef) =>
         e4Data(await readMutationSnapshot({ project, version }), "current fixture specifications");
@@ -3899,112 +3828,40 @@ describe("unit_version_manager_continuity", () => {
       expect((await e4Prepare(project)).record.target).toBe(e4IMPL_ARTIFACT);
     });
   });
-  it("reads saved legacy execution and reuse records when the original machine log is absent", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project } = fixture;
-      await e4Design(fixture);
-      await e4Generate(fixture);
-      const plan = await e4Configure(fixture);
-      const first = await e4Confirm(fixture);
-      e4ExpectFullPass(plan, first.acceptance);
-      e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
-        confirmationToken: first.confirmationToken }), "historical fixture source merge");
-      const second = "v1.1";
-      e4Data(await openVersion({ project, version: second }), "historical fixture reference owner");
-      const registry = await import("../src/evidence/registry.js");
-      const ledger = async (version: string) => e4Data(await registry.readRecords({ project, version,
-        kind: "acceptance" }), "read exact acceptance ledger for the historical fixture");
-      const append = async (record: import("../src/evidence/registry.js").Record<string>) => {
-        const writes = e4Data(registry.proposeRecord({ project, record, existing: await ledger(record.version) }), "materialize historical fixture record");
-        e4Data(await commitWriteSet({ writeSet: writes }), "write historical compatibility input");
-      };
-      // Convert the whole saved confirmation after the genuine source version has merged.
-      const archived = await ledger(e3VERSION);
-      const finalFile = path.join(project.metaRoot, "spec-confirmations", e3VERSION + ".json");
-      const saved = JSON.parse(fs.readFileSync(finalFile, "utf8")) as import("../src/versioning/version-manager.js").FinalConfirmationRecord;
-      const oldLog = path.join(fixture.base, "other-machine", "project-docs", ".meta", "acceptance", e3VERSION, "logs", "module.log");
-      const logSha256 = e3Sha256("legacy console output, unavailable here");
-      const legacyExecutions = saved.result.acceptance.evidence.map((entry) => {
-        const physical = archived.records.find((record) => record.id === entry.id)!;
-        const execution = JSON.parse(Buffer.from(physical.payload).toString("utf8")) as {
-          schema: string; evidence: E4Acceptance.Evidence; command: E4Acceptance.Command; materialFingerprint: string;
-        };
-        expect(execution.evidence).toEqual(entry);
-        const moduleRun = entry.runId === "module_generation";
-        const evidence = { ...entry, logRef: moduleRun ? oldLog : null };
-        const { schema, command, materialFingerprint } = execution;
-        const payload = Buffer.from(JSON.stringify({ schema, evidence, command, materialFingerprint,
-          logSha256: moduleRun ? logSha256 : null }));
-        const manifest = e4Data(registry.bindSources({ policyVersion: physical.manifest.policyVersion,
-          sources: physical.manifest.sources.filter((source) => !source.id.startsWith("acceptance-round:")),
-        }), "bind the original sources of a legacy execution");
-        return { evidence, materialFingerprint, record: { ...physical, payload, payloadHash: e3Sha256(payload), manifest } };
-      });
-      const legacyEvidence = legacyExecutions.map((entry) => entry.evidence);
-      const ledgerDirectory = path.dirname(path.join(project.cwd, archived.index.path));
-      expect(ledgerDirectory).toBe(path.join(project.metaRoot, "evidence", e3VERSION, "acceptance"));
-      fs.renameSync(ledgerDirectory, path.join(fixture.base, "current-acceptance-ledger"));
-      const legacyRecords = legacyExecutions.map((entry) => entry.record).sort((left, right) =>
-        left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
-      const writes = e4Data(registry.proposeTransition({ project, existing: await ledger(e3VERSION),
-        append: legacyRecords, invalidations: [] }), "materialize the complete legacy ledger");
-      e4Data(await commitWriteSet({ writeSet: writes }), "save the legacy execution records");
-      const { instanceId, ...request } = saved.request;
-      fs.writeFileSync(finalFile, JSON.stringify({ ...saved, schema: "ait-final-confirmation/1",
-        request: { ...request, creationMutationId: instanceId }, result: { ...saved.result,
-          acceptance: { ...saved.result.acceptance, evidence: legacyEvidence } } }));
-      const { evidence: legacyResult, record: original, materialFingerprint } = legacyExecutions
-        .find((entry) => entry.evidence.runId === "module_generation")!;
-      const pointer = { version: e3VERSION, recordId: original.id, payloadHash: original.payloadHash };
-      const referencePayload = { schema: "acceptance-reference/1", source: pointer, original: pointer,
-        runId: legacyResult.runId, target: legacyResult.target, sourceFingerprint: legacyResult.sourceFingerprint,
-        materialFingerprint, logSha256 };
-      const referenceBytes = Buffer.from(JSON.stringify(referencePayload));
-      const reference = { ...original, version: second, id: "legacy-reused-module", payload: referenceBytes,
-        payloadHash: e3Sha256(referenceBytes) };
-      await append(reference);
-
-      const before = e4RepositoryState(fixture.root), beforeEvents = e4ReadEvents(fixture);
-      expect(fs.existsSync(oldLog)).toBe(false);
-      const view = e4Data(await E4Acceptance.readAcceptanceView({ project, version: e3VERSION,
-        mode: "historical" }), "old structured execution without its console file");
-      expect(view.check.passed).toBe(true);
-      expect(view.evidence).toEqual(legacyEvidence);
-      const current = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "old saved reuse lookup");
-      expect(current.inherited).toHaveLength(1);
-      const savedReuse = current.inherited![0]!;
-      expect(savedReuse.original).toMatchObject({ id: original.id, version: e3VERSION, payloadHash: original.payloadHash });
-      expect(Buffer.from(savedReuse.original.payload)).toEqual(original.payload);
-      expect(savedReuse.reference).toMatchObject({ id: reference.id, version: second, payloadHash: reference.payloadHash });
-      expect(Buffer.from(savedReuse.reference.payload)).toEqual(referenceBytes);
-      expect(savedReuse.evidence).toEqual({ ...legacyResult,
-        reason: "Reused from merged baseline " + e3VERSION + " (" + reference.id + ")" });
-      expect(e4ReadEvents(fixture)).toEqual(beforeEvents);
-      e4ExpectRepositoryState(fixture.root, before);
-      expect(fs.existsSync(oldLog)).toBe(false);
-
-      // Bad structured records remain errors even though logs are optional at query time.
-      const originalFile = path.join(project.cwd, path.dirname((await ledger(e3VERSION)).index.path), "records", e3Sha256(original.id) + ".json");
-      const referenceFile = path.join(project.cwd, path.dirname(current.ledger.index.path), "records", e3Sha256(reference.id) + ".json");
-      for (const file of [originalFile, referenceFile]) {
-        const bytes = fs.readFileSync(file);
-        try {
-          fs.appendFileSync(file, "\ninvalid historical data\n");
-          const damaged = e4RepositoryState(fixture.root);
-          e4Failure(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "SOURCE_INVALID");
-          e4ExpectRepositoryState(fixture.root, damaged);
-        } finally { fs.writeFileSync(file, bytes); }
-      }
-      e4ExpectRepositoryState(fixture.root, before);
-      const circularId = "legacy-circular-module";
-      const circularPayload = Buffer.from(JSON.stringify({ ...referencePayload,
-        source: { version: second, recordId: circularId, payloadHash: reference.payloadHash } }));
-      await append({ ...reference, id: circularId, payload: circularPayload, payloadHash: e3Sha256(circularPayload),
-        recordedAt: new Date(Date.parse(reference.recordedAt) + 1).toISOString() });
-      const circularFixture = e4RepositoryState(fixture.root);
-      e4Failure(await E4Acceptance.readAcceptanceRecords({ project, version: second }), "SOURCE_INVALID");
-      e4ExpectRepositoryState(fixture.root, circularFixture);
-      expect(e4ReadEvents(fixture)).toEqual(beforeEvents);
+  it("reads historical version state and its review context from the shared ordinary project", async () => {
+    await withVersionWorkspace(async (base) => {
+      writeOrdinaryProjectSeed(base);
+      const project = { cwd: base, docsRoot: path.join(base, "project-docs", "docs"),
+        metaRoot: path.join(base, "project-docs", ".meta") };
+      const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
+      const version = "v0.1";
+      writeFile(base, ".gitignore", "project-docs/\n");
+      initRepo(base);
+      const hostCommit = gitCommitAll(base, "ordinary project host baseline");
+      initRepo(root.root);
+      const metadataFile = metaPathOf(root, version);
+      const metadata = readMeta(root, version);
+      saveModel(metadataFile, { ...metadata, code_result: hostCommit,
+        revert_anchor: { docs_ref: version, code_result: hostCommit } });
+      gitCommitAll(root.root, "ordinary project document baseline");
+      git(root.root, ["tag", version]);
+      const before = managedSnapshot(root);
+      const history = e4Data(await readVersionHistory({ project }), "merged version history");
+      expect(history.versions).toEqual([expect.objectContaining({ version, title: "Greeting program", basedOn: null,
+        phase: "merged", revision: metadata.lifecycle?.mutationRevision,
+        binding: { docsCommit: null, hostCommit, docsAnchor: version, codeBase: null }, pending: [],
+        confirmationToken: null, interfaceReview: null, chunkStates: [] })]);
+      expect(e4Data(await readVersionSnapshot({ project, version }), "named historical state")).toEqual(history.versions[0]);
+      const { interfaceReview, interfaceReviewContext, ...full } = e4Data(
+        await readVersionSnapshot({ project, version, includeReviewContext: true }), "historical state with review context");
+      expect({ ...full, interfaceReview: null }).toEqual(history.versions[0]);
+      expect(interfaceReviewContext).toMatchObject({ protocol: "interface-review/1", version,
+        request_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      expect(interfaceReview).toMatchObject({ protocol: "interface-review/1",
+        request_fingerprint: interfaceReviewContext?.request_fingerprint });
+      expect(e4Data(await readVersionSnapshot({ project, projection: "session" }), "current session after merge"))
+        .toMatchObject({ version: null, phase: null, baselineEmpty: false, pendingOrigins: [] });
+      expectManagedUnchanged(root, before);
     });
   });
 });

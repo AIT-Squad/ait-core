@@ -10,7 +10,6 @@ import { parse, stringify } from "yaml";
 import * as publicApi from "../src/index.js";
 import type * as T from "../src/index.js";
 import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
-import { initProject as initializeLegacyFixture } from "../src/init/init-manager.js";
 
 // Every business call in this file enters through the public package surface.
 // Raw fixture edits below are deliberate corruptions/historical data, never a
@@ -133,14 +132,37 @@ async function unchanged(cwd: string, work: () => Promise<void>): Promise<void> 
   expect(gitState(cwd)).toEqual(git);
 }
 
+// The historical seed contains the original v1 index, graph and root documents.
+function seedLegacyProject(cwd: string): void {
+  const docs = path.join(cwd, "project-docs");
+  for (const relative of ["docs/prd", "docs/fsd", "docs/tdd", ".meta/versions"]) {
+    fs.mkdirSync(path.join(docs, relative), { recursive: true });
+  }
+  const roots = [
+    { type: "fsd", id: "[FSD]-seed", title: "seed 功能分解根", body: "（根骨架：功能分解待补。）" },
+    { type: "prd", id: "[PRD]-seed", title: "seed 产品 PRD", body: "（根骨架：产品需求待补。）" },
+  ];
+  const specs = roots.map(({ type, id, title, body }) => {
+    const file = `${type}/${id}`;
+    fs.writeFileSync(path.join(docs, "docs", `${file}.md`), `<!-- @id:${id} -->\n## ${title}\n\n${body}\n`);
+    return { uri: `spec:${type}:baseline:${id}`, title, type, version: "baseline", chunk_id: id, file, metadata: { source: "baseline" } };
+  });
+  const chunks = specs.map(({ chunk_id: id, title: heading, file }) => ({ id, heading, file, level: 2, summary: null, metadata: {} }));
+  const edges = [{ src: "spec:prd:baseline:[PRD]-seed", dst: "spec:fsd:baseline:[FSD]-seed", rel: "derives",
+    weight: 1, metadata: { source: "new-model-cli" } }];
+  const updated = "2026-01-01T00:00:00.000Z";
+  fs.writeFileSync(path.join(docs, ".meta/chunks-index.yaml"), stringify({ version: 1, scope: "global", updated, chunks }));
+  fs.writeFileSync(path.join(docs, ".meta/specgraph.yaml"), stringify({ version: 1, updated, specs, edges }));
+}
+
 interface Fixture { cwd: string; core: T.CoreApi }
 async function fixture(options?: T.CoreApiOptions): Promise<Fixture> {
   const cwd = directory();
-  // Explicit historical compatibility fixture: the retained legacy owner
-  // creates the genuine old baseline. Current public methods then exercise
-  // legacy behavior; this never passes for a new-profile lifecycle.
-  initializeLegacyFixture(cwd, { name: "seed" });
+  seedLegacyProject(cwd);
   const core = client(cwd, options);
+  expect(ok(await core.project.init({ name: "seed" }))).toMatchObject({
+    status: "existing", project_model: "legacy-v019", specification_state: "populated", chunks: 2, specs: 2,
+  });
   return { cwd, core };
 }
 
@@ -540,15 +562,40 @@ describe("legacy compatibility and stable public contracts", () => {
   }, 60_000);
 
   it("completes a legacy-compatible Node-only workflow with full memory delivery, real generation, receipts and readable history", async () => {
-    const { cwd } = await fixture();
+    const cwd = directory();
+    seedLegacyProject(cwd);
     const result = await node(cwd, `
       const { createCoreApi } = await import(entry);
       const core = createCoreApi();
-      const value = (result) => { assert.equal(result.ok, true, JSON.stringify(result)); return result.data; };
+      const noAdvice = (item) => {
+        if (!item || typeof item !== "object") return;
+        for (const [key, value] of Object.entries(item)) {
+          assert.ok(!["next_action", "next_call", "required_next_call", "NextAction"].includes(key));
+          noAdvice(value);
+        }
+      };
+      const value = (result) => {
+        noAdvice(result);
+        assert.equal(result.ok, true, JSON.stringify(result));
+        return result.data;
+      };
       const text = ${JSON.stringify({ prd: prdContent, fsd: fsdContent, tdd: tddContent })};
       const ids = ${JSON.stringify({ prd: PRD, fsd: FSD, tdd: TDD })};
       const version = ${JSON.stringify(VERSION)};
-      value(await core.project.init({ name: "seed" }));
+      const baselineFiles = ["chunks-index.yaml", "specgraph.yaml"].map(file => path.join("project-docs", ".meta", file));
+      const baseline = baselineFiles.map(file => fs.readFileSync(file));
+      const before = value(await core.project.init({ check: true }));
+      assert.equal(before.ok, false);
+      assert.equal(before.project_model, "legacy-v019");
+      const initialized = value(await core.project.init({ name: "seed" }));
+      assert.equal(initialized.status, "existing");
+      assert.equal(initialized.project_model, "legacy-v019");
+      assert.equal(initialized.specification_state, "populated");
+      assert.deepEqual(baselineFiles.map(file => fs.readFileSync(file)), baseline);
+      assert.deepEqual(value(await core.project.init({ check: true })), {
+        ok: true, missing: [], project_model: "legacy-v019", specification_state: "populated",
+      });
+      assert.deepEqual(value(await core.search.baselineSummary()).items.map(item => item.id), ["[FSD]-seed", "[PRD]-seed"]);
       value(await core.version.create({ version }));
       for (const layer of ["prd", "fsd", "tdd"]) {
         const intent = { id: ids[layer], ...(layer === "fsd" ? { parent: ids.prd } : layer === "tdd" ? { parent: ids.fsd + ":entry" } : {}) };
@@ -598,13 +645,6 @@ describe("legacy compatibility and stable public contracts", () => {
       assert.equal(value(await core.state.get({ version })).merged, true);
       assert.ok(value(await core.search.baselineSummary({ scope: "tdd" })).items.some(item => item.id === ids.tdd));
       assert.ok(value(await core.search.query({ query: "完整规格结束标记" })).count > 0);
-      const walk = (item) => {
-        if (!item || typeof item !== "object") return;
-        for (const [key, value] of Object.entries(item)) {
-          assert.ok(!["next_action", "next_call", "required_next_call"].includes(key)); walk(value);
-        }
-      };
-      walk({ delivery, receipt, confirmed, inspection, history });
       process.stdout.write(JSON.stringify({ merged: history[0].merged, target: delivery.target_file, mode: "memory" }));
     `);
     expect(result).toEqual({ merged: true, target: TARGET, mode: "memory" });

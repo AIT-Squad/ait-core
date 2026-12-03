@@ -52,8 +52,6 @@ import {
 } from "../specgraph/graph-model.js";
 import { normalizeTargetFile } from "./validator.js";
 
-/** Context impact is the graph-queries implementation, not a second traversal. */
-export { queryImpact as analyzeImpact } from "../specgraph/queries.js";
 
 // ---------------------------------------------------------------------------
 // 导出类型

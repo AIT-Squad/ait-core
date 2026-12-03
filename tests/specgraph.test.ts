@@ -48,7 +48,7 @@ import {
 } from "../src/doc-model/schemas.js";
 import * as capturedCodec from "../src/doc-model/schemas.js";
 import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
-import { validateSpec } from "../src/new-model/validator.js";
+import { validateInvariants, validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
   IndexManager,
@@ -69,7 +69,6 @@ import type { Direction } from "../src/api/types.js";
 import {
   queryDeps,
   analyzeImpact,
-  detectCycle,
 } from "../src/specgraph/queries.js";
 import {
   projectHistoricalSpecChange,
@@ -858,7 +857,6 @@ describe("combinedView", () => {
     expect(view.edgesFrom("[PRD]-alpha")).toEqual([]);
     expect(view.edgesTo("[TDD]-gamma")).toEqual([]);
     expect(view.edgesFrom("[TDD]-ghost")).toEqual([]);
-    expect(detectCycle(view)).toEqual([]);
     expect(analyzeImpact(view, "[PRD]-alpha").impacted).toEqual([]);
   });
 
@@ -1630,7 +1628,7 @@ describe("queries", () => {
     expect(res.impacted).not.toContain("[FSD]-omega");
   });
 
-  it("成环图经 detectCycle 报出环节点组", () => {
+  it("历史结构环报告涉及的节点，影响查询仍能完成", () => {
     const root = makeRoot();
     writeDocs(root, ISOLATED_TDD_PAIR);
     reindexBaseline(root);
@@ -1639,24 +1637,17 @@ describe("queries", () => {
     // 手工构环：m → n → m（树关系 decomposes）
     store.addEdge("vc", "[TDD]-m", "[TDD]-n", "decomposes", "manual");
     store.addEdge("vc", "[TDD]-n", "[TDD]-m", "decomposes", "manual");
+    const saved = parentTreeSnapshot(root.root);
 
     const view = combinedView(root, "vc");
-    expect(detectCycle(view)).toEqual([["[TDD]-m", "[TDD]-n"]]);
-    // analyzeImpact 在环上经 visited 终止
-    const res = analyzeImpact(view, "[TDD]-m");
-    expect(res.found).toBe(true);
-    expect(res.impacted).toEqual(["[TDD]-n"]);
+    const cycle = validateInvariants(view).find(({ code }) => code === "SPEC_CYCLE");
+    expect(cycle?.message).toContain("[TDD]-m");
+    expect(cycle?.message).toContain("[TDD]-n");
+    expect(analyzeImpact(view, "[TDD]-m")).toEqual({ found: true, impacted: ["[TDD]-n"], count: 1 });
+    expect(parentTreeSnapshot(root.root)).toEqual(saved);
   });
 
-  it("无环图 detectCycle 返回空", () => {
-    const root = makeRoot();
-    writeDocs(root, ALPHA_TREE);
-    reindexBaseline(root);
-    new SpecGraphStore(root).sync();
-    expect(detectCycle(combinedView(root))).toEqual([]);
-  });
-
-  it("depends_on 环不触发 detectCycle，analyzeImpact 经 visited 终止", () => {
+  it("历史 depends_on 环仍可完成依赖影响查询", () => {
     const root = makeRoot();
     writeDocs(root, ISOLATED_TDD_PAIR);
     reindexBaseline(root);
@@ -1664,14 +1655,12 @@ describe("queries", () => {
     store.sync();
     store.addEdge("vd", "[TDD]-m", "[TDD]-n", "depends_on", "manual");
     store.addEdge("vd", "[TDD]-n", "[TDD]-m", "depends_on", "manual");
+    const saved = parentTreeSnapshot(root.root);
 
     const view = combinedView(root, "vd");
-    // depends_on 不参与判环（设计如此）
-    expect(detectCycle(view)).toEqual([]);
-    const res = analyzeImpact(view, "[TDD]-m");
-    expect(res.found).toBe(true);
-    expect(res.impacted).toEqual(["[TDD]-n"]);
-    expect(res.count).toBe(1);
+    expect(validateInvariants(view).map(({ code }) => code)).not.toContain("SPEC_CYCLE");
+    expect(analyzeImpact(view, "[TDD]-m")).toEqual({ found: true, impacted: ["[TDD]-n"], count: 1 });
+    expect(parentTreeSnapshot(root.root)).toEqual(saved);
   });
 });
 
@@ -1702,7 +1691,6 @@ describe("边界", () => {
       impacted: [],
       count: 0,
     });
-    expect(detectCycle(view)).toEqual([]);
 
     // 空图合法：sync 写出的也是空图
     const synced = store.sync();

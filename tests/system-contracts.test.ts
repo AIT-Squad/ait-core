@@ -14,6 +14,7 @@ import { encodeIndexedGraph, hashSnapshot, SpecsValidationPolicySchema, type Spe
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import { issueGenerationToken } from "../src/orchestration/generation-receipts.js";
+import { writeOrdinaryProjectSeed } from "./fixtures/lifecycle.js";
 
 type Data = Record<string, any>;
 type Entry = "dispatch" | "bin" | "wrapper";
@@ -50,6 +51,7 @@ const sourceDependencies: Map<string, Snapshot> = new Map();
 const acceptanceProjects = new Set<string>();
 const originalAcceptance = new Map<string, string | null>();
 let suitePromise: Promise<void> | undefined;
+let legacyFixturePromise: Promise<void> | undefined;
 let hadFailure = false;
 let retainContinuationSuite = false;
 const environmentKeys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "npm_config_cache"];
@@ -187,6 +189,11 @@ function baseline(cwd: string): Snapshot {
     [".meta/chunks-index.yaml", ".meta/specgraph.yaml"].includes(file)));
 }
 function caseDir(): string { return fs.mkdtempSync(path.join(suiteDir, "case-")); }
+function ordinaryProject(): string {
+  const cwd = caseDir();
+  writeOrdinaryProjectSeed(cwd);
+  return cwd;
+}
 function owned(file: string): string {
   const resolved = path.resolve(file);
   const relative = path.relative(fs.realpathSync(suiteDir), resolved);
@@ -1154,17 +1161,24 @@ async function initializeSuite(): Promise<void> {
   expect(fs.existsSync(path.join(consumer, "node_modules", ".bin", process.platform === "win32" ? "ait.cmd" : "ait"))).toBe(true);
   apiRunner = path.join(consumer, "public-api.mjs");
   write(apiRunner, API_RUNNER);
+  console.info(`[system-contracts] installed ait-core ${manifest.version} from ${tarball}; round=${prepared.roundId}; build=${prepared.buildFingerprint}; sha256=${hash(fs.readFileSync(tarball))}`);
+}
+async function ensureSuite(): Promise<void> { suitePromise ??= initializeSuite(); return suitePromise; }
+
+async function initializeLegacyFixture(): Promise<void> {
   fixture = path.join(suiteDir, "python-shape-source");
   pythonFixture(fixture);
   const fixtureDocs = [...managed(fixture).keys()].sort();
   await seedGit(projectDocs(fixture), fixtureDocs, fixtureDocs, false);
   await git(projectDocs(fixture), ["tag", "ait/v1.0"]);
   await seedGit(fixture, ["legacy.cjs"], ["legacy.cjs"], true);
-  console.info(`[system-contracts] installed ait-core ${manifest.version} from ${tarball}; round=${prepared.roundId}; build=${prepared.buildFingerprint}; sha256=${hash(fs.readFileSync(tarball))}`);
-  console.info(`[system-contracts] public API/bin, cross-domain gates and built-in Python-shaped fixture enabled`);
-
+  console.info("[system-contracts] built-in Python-shaped fixture enabled");
 }
-async function ensureSuite(): Promise<void> { suitePromise ??= initializeSuite(); return suitePromise; }
+async function ensureLegacySuite(): Promise<void> {
+  await ensureSuite();
+  legacyFixturePromise ??= initializeLegacyFixture();
+  return legacyFixturePromise;
+}
 
 afterAll(() => {
   for (const [key, value] of originalEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
@@ -1178,7 +1192,7 @@ afterAll(() => {
   }
 });
 describe("legacy installed public contracts", () => {
-  beforeAll(ensureSuite, TIMEOUT);
+  beforeAll(ensureLegacySuite, TIMEOUT);
   it("prepares only missing fixture docs Git before real installed wrapper refresh and preserves all historical bytes", async () => {
     const sourceBefore = managed(fixture), cwd = cloneFixture(), docs = projectDocs(cwd), admin = path.join(docs, ".git");
     expect(fs.lstatSync(admin, { throwIfNoEntry: false })).toBeUndefined();
@@ -1222,14 +1236,9 @@ describe("legacy installed public contracts", () => {
     expect(checked.status, checked.stdout + checked.stderr).toBe(0);
   }, TIMEOUT);
 
-  it("matches deterministic bin/dispatch semantics and returns stable API error envelopes", async () => {
+  it("returns stable legacy receipt error envelopes before writing", async () => {
     const cwd = cloneFixture();
     const before = managed(cwd);
-    for (const argv of [["--version"], ["version", "status", "v1.0"], ["specgraph", "query", "[PRD]-legacy"], ["specgraph", "validate-new-model"]]) {
-      expect(await command(cwd, argv, "bin")).toEqual(await command(cwd, argv));
-    }
-    expect(await coreOk(cwd, "session.get")).toMatchObject({ project_root: cwd, active_version: null, phase: null, baseline_empty: false });
-    for (const entry of ["dispatch", "bin"] as const) await rejectWithoutWrites(cwd, ["unknown-command"], "USAGE_ERROR", entry);
     expect(await coreCall(cwd, "generation.registerReceipt", { generationToken: "invalid" })).toMatchObject({ ok: false, code: "GENERATION_TOKEN_INVALID" });
     expect(await coreCall(cwd, "generation.registerReceipt", { generationToken: `gen-v1.00000000-0000-0000-0000-000000000000.${"0".repeat(64)}` })).toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
     expectSame(before, managed(cwd));
@@ -1410,7 +1419,7 @@ describe("legacy installed public contracts", () => {
 });
 
 describe("legacy cross-domain write and version gates", () => {
-  beforeAll(ensureSuite, TIMEOUT);
+  beforeAll(ensureLegacySuite, TIMEOUT);
   it.each(["dispatch", "bin"] as const)("%s rejects malformed FSD declarations and unknown endpoints before writing", async (entry) => {
     const feature = await startFeature(cloneFixture());
     const id = `${feature.fsd}:system_contract`;
@@ -1874,7 +1883,7 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
 }
 
 describe("legacy Python-project takeover", () => {
-  beforeAll(ensureSuite, TIMEOUT);
+  beforeAll(ensureLegacySuite, TIMEOUT);
   it("copies both original nonignored working trees without staging new files or copying ignored dependencies", async () => {
     const source = caseDir(), sourceDocs = projectDocs(source);
     pythonFixture(source);
@@ -4295,6 +4304,26 @@ describe("module_root_installed_ownership", () => {
 
 describe("module_root_system_contract_tests", () => {
   beforeAll(ensureSuite, TIMEOUT);
+  it("matches installed bin and dispatch reads on the ordinary greeting project", async () => {
+    const cwd = ordinaryProject();
+    const before = snapshot(cwd);
+    const queries = [
+      { argv: ["--version"], data: { version: "v0.1" } },
+      { argv: ["version", "status", "v0.1"], data: { version: "v0.1", phase: "merged" } },
+      { argv: ["specgraph", "query", "[PRD]-greeting"], data: { found: true, target: "[PRD]-greeting", direction: "both",
+        edges: [{ src: "[PRD]-greeting", dst: "[FSD]-greeting", rel: "derives" }] } },
+      { argv: ["specgraph", "validate-new-model"], data: { version: "baseline", passed: true, violations: [] } },
+    ];
+    for (const { argv, data } of queries) {
+      const installed = await command(cwd, argv, "bin");
+      expect(installed).toMatchObject({ ok: true, data });
+      expect(await command(cwd, argv)).toEqual(installed);
+    }
+    expect(await coreOk(cwd, "session.get")).toMatchObject({ project_root: cwd, active_version: null, phase: null, baseline_empty: false });
+    for (const entry of ["dispatch", "bin"] as const) await rejectWithoutWrites(cwd, ["unknown-command"], "USAGE_ERROR", entry);
+    expectSame(before, snapshot(cwd));
+  }, TIMEOUT);
+
   it("runs every installed TEST on initial, iterative and repeated confirmations, including failure, recovery and history", async () => {
     const before = currentSourceBytes(), sourceGit = await currentSourceGit(), cwd = caseDir();
     write(path.join(cwd, ".gitignore"), "project-docs/\n");
@@ -5977,7 +6006,7 @@ describe("module_root_real_corpus_migration", () => {
 });
 
 
-// The daily core run and the explicit Python migration each select their own reviewed corpus.
+// These selectors are for reviewed corpus runs. Routine root acceptance uses the small installed projects.
 for (const [selector, id] of [["module_root_python_takeover", "python-ait"], ["module_root_core_takeover", "ait-core"]] as const) {
   describe(selector, () => {
     it("takes over the complete reviewed dual-repository history with actual generation, confirmation and restore", async () => {

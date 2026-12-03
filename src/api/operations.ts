@@ -342,38 +342,6 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
     case "project.documentVersion":
       parseInput(noInput, input, true);
       return { version: latestDocumentVersion(cwd) };
-    case "project.init": {
-      const value = parseInput(initInput, input, true);
-      const { initProject, checkProject, refreshWrapper } = await import("../init/init-manager.js");
-      if (value.check === true) return checkProject(cwd);
-      if (value.refreshWrapper === true) return refreshWrapper(cwd);
-      return initProject(cwd, { name: value.name ?? "" });
-    }
-    case "project.clone": {
-      const value = parseInput(cloneInput, input);
-      const { cloneProject } = await import("../init/clone-manager.js");
-      return cloneProject(cwd, {
-        docsUrl: value.docsUrl,
-        ...(value.hostUrl === undefined ? {} : { hostUrl: value.hostUrl }),
-        ...(value.branch === undefined ? {} : { branch: value.branch }),
-        ...(value.docsBranch === undefined ? {} : { docsBranch: value.docsBranch }),
-      });
-    }
-    case "project.getRepositories": {
-      parseInput(noInput, input, true);
-      const { readRepositories } = await import("../init/repository-config.js");
-      return readRepositories(cwd);
-    }
-    case "project.setRepositories": {
-      const value = parseInput(setRepositoriesInput, input);
-      const { writeRepositories } = await import("../init/repository-config.js");
-      effect(); return writeRepositories(cwd, {
-        hostUrl: value.hostUrl,
-        docsUrl: value.docsUrl,
-        ...(value.hostBranch === undefined ? {} : { hostBranch: value.hostBranch }),
-        ...(value.docsBranch === undefined ? {} : { docsBranch: value.docsBranch }),
-      });
-    }
     case "version.create":
     case "version.commit":
     case "version.status":
@@ -427,12 +395,6 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
       const root = project();
       const { listVersions } = await import("./read-models.js");
       return listVersions(root);
-    }
-    case "version.inspect": {
-      const { version } = parseInput(versionInput, input);
-      const root = project();
-      const { inspectVersion } = await import("./read-models.js");
-      return inspectVersion(root, version);
     }
     case "prd.create":
     case "fsd.create":
@@ -643,12 +605,6 @@ async function runOperation(cwd: string, operation: string, input: unknown, exec
         version: value.version,
         ...(value.tddRootId === undefined ? {} : { tddRootId: value.tddRootId }),
       });
-    }
-    case "governance.getPolicy": {
-      parseInput(noInput, input, true);
-      const root = project();
-      const { getPolicy } = await import("./read-models.js");
-      return getPolicy(root);
     }
     case "guard.evaluate": {
       const value = parseInput(guardInput, input);
@@ -2170,9 +2126,5 @@ export async function executeOperation(cwd: string, operation: string, input: un
     throw Object.assign(failure, { code, details: { effect: execution.effectsPossible ? "partial" : "none", retryable: false,
       issues: execution.effectsPossible ? [{ code, message: failure.message, severity: "block" }] : [] } });
   }
-  // Advice belonged to the old transport contract, never to persisted user
-  // metadata. Only remove former result fields; preserve nested domain facts.
-  return Object.fromEntries(Object.entries(data).filter(([key]) =>
-    key !== "next_action" && key !== "next_call" && key !== "required_next_call",
-  ));
+  return data;
 }

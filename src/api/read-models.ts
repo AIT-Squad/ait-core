@@ -21,7 +21,6 @@ import type { ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
 import { IndexManager } from "../indexing/index-manager.js";
 import { CodegenError } from "../new-model/codegen.js";
-import { getEffectiveGovernancePolicy } from "../new-model/governance.js";
 import { inspectGenerationReceipts } from "../orchestration/generation-receipts.js";
 import {
   VersionManagerError,
@@ -45,7 +44,6 @@ import type {
   EvolutionVersionStatus,
   PendingScope,
   InspectVersionInput,
-  Profile,
   Capabilities,
   PendingOriginView,
   PendingOriginEdge,
@@ -255,10 +253,6 @@ export function generationStatus(root: ProjectRoot, input: { version: string; td
   };
 }
 
-export function getPolicy(root: ProjectRoot): EffectiveGovernancePolicy {
-  return getEffectiveGovernancePolicy(root);
-}
-
 /** Domain failures retain their original structured evidence for the worker. */
 function requireResult<T>(result: Protocol.Result<T>): T {
   if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code,
@@ -277,11 +271,6 @@ export function publicVersionPhase(phase: Protocol.Phase): VersionSummary["phase
 
 export function projectContext(root: ProjectRoot): Protocol.ProjectContext {
   return { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
-}
-
-/** Only the snapshot owner selects/validates a project's durable profile. */
-export async function readPublicProfile(project: Protocol.ProjectContext, version: Protocol.VersionRef = { kind: "baseline" }): Promise<"legacy-v019" | Profile> {
-  return requireResult(await readSpecSnapshot({ project, version })).profile;
 }
 
 export async function readPublicVersionHistory(project: Protocol.ProjectContext): Promise<{ versions: VersionSummary[] }> {

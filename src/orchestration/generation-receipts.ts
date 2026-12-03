@@ -713,10 +713,6 @@ export function inspectGenerationReceipts(
   return { verification, candidates, deliveries };
 }
 
-export function generationVerificationCandidates(root: ProjectRoot, version: string): GenerationVerificationCandidate[] {
-  return inspectGenerationReceipts(root, version).candidates;
-}
-
 export function verifyGenerationReceipts(root: ProjectRoot, version: string): GenerationVerification {
   return inspectGenerationReceipts(root, version).verification;
 }
@@ -738,12 +734,6 @@ export function generationFingerprint(root: ProjectRoot, version: string): strin
       finding,
     })),
   }));
-}
-
-export function invalidateGeneration(root: ProjectRoot, version: string): void {
-  const context = loadVersion(root, version);
-  if (context.merged) throw new GenerationError("GENERATION_TOKEN_STALE", "已合入版本的生成记录只读");
-  if (context.meta.generation !== null) saveModel(context.file, { ...context.meta, generation: null });
 }
 
 

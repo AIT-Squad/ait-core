@@ -3243,6 +3243,70 @@ function cliBasicEnvironment(home: string): NodeJS.ProcessEnv {
 		npm_config_userconfig: path.join(home, "npmrc"), npm_config_globalconfig: path.join(home, "npm-globalrc") };
 }
 
+interface InstalledCliRoundPackage {
+	roundId: string;
+	version: string;
+	buildFingerprint: string;
+	tarball: string;
+	packageRoot: string;
+	pack: { filename: string; version: string; integrity: string; files: { path: string }[] };
+}
+
+function cliBuildArtifacts(directory: string, relative = ""): string[] {
+	return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+		const name = path.posix.join(relative, entry.name);
+		if (entry.isDirectory()) return cliBuildArtifacts(path.join(directory, entry.name), name);
+		if (!entry.isFile() || !name.endsWith(".ts") || name.endsWith(".d.ts")) return [];
+		return [".js", ".d.ts"].map((extension) => "dist/src/" + name.slice(0, -3) + extension);
+	});
+}
+
+function installedCliRoundPackage(): InstalledCliRoundPackage {
+	const roundId = process.env.AIT_ACCEPTANCE_ROUND_ID;
+	const directory = process.env.AIT_ACCEPTANCE_PACKAGE_DIR;
+	if ((roundId !== undefined || directory !== undefined) && (!roundId || !directory || !path.isAbsolute(directory))) {
+		throw new Error("Provide both AIT_ACCEPTANCE_ROUND_ID and an absolute AIT_ACCEPTANCE_PACKAGE_DIR");
+	}
+	const repo = path.resolve(HERE, "..");
+	const readyFile = path.join(directory ?? path.join(repo, "dist", ".ait-acceptance-package"), "package.json");
+	if (!fs.existsSync(readyFile)) {
+		throw new Error(`Build-backed quality-dependency_lock_tests must publish the acceptance package first: ${readyFile}`);
+	}
+	const prepared = JSON.parse(fs.readFileSync(readyFile, "utf8")) as InstalledCliRoundPackage;
+	const manifest = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8")) as { name: string; version: string };
+	expect(prepared.roundId).toMatch(/\S/u);
+	if (roundId !== undefined) expect(prepared.roundId).toBe(roundId);
+	expect(prepared.version).toBe(manifest.version);
+	expect(prepared.pack.version).toBe(manifest.version);
+	expect(prepared.pack.filename).toBe(`${manifest.name}-${manifest.version}.tgz`);
+	const fixture = fs.realpathSync(path.dirname(readyFile));
+	for (const artifact of [prepared.tarball, prepared.packageRoot]) {
+		expect(path.isAbsolute(artifact), artifact).toBe(true);
+		const relative = path.relative(fixture, fs.realpathSync(artifact));
+		expect(relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative), artifact).toBe(true);
+	}
+	expect(path.basename(prepared.tarball)).toBe(prepared.pack.filename);
+	expect(path.basename(prepared.packageRoot)).toBe(manifest.name);
+	expect(fs.lstatSync(prepared.tarball).isFile()).toBe(true);
+	expect(fs.lstatSync(prepared.packageRoot).isDirectory()).toBe(true);
+	const tarball = fs.readFileSync(prepared.tarball);
+	expect(tarball.length).toBeGreaterThan(0);
+	expect(prepared.pack.integrity).toBe(`sha512-${createHash("sha512").update(tarball).digest("base64")}`);
+
+	const packaged = new Set(prepared.pack.files.map((file) => file.path));
+	const artifacts = cliBuildArtifacts(path.join(repo, "src")).sort();
+	for (const [root, label] of [[repo, "current build"], [prepared.packageRoot, "installed package"]] as const) {
+		const fingerprint = createHash("sha256");
+		for (const artifact of artifacts) {
+			expect(packaged.has(artifact), artifact).toBe(true);
+			const bytes = fs.readFileSync(path.join(root, artifact));
+			fingerprint.update(JSON.stringify([artifact, bytes.length])).update(bytes);
+		}
+		expect(fingerprint.digest("hex"), label).toBe(prepared.buildFingerprint);
+	}
+	return prepared;
+}
+
 const CLI_MODULE_TIMEOUT_MS = 600_000;
 const CLI_MODULE_CLEANUP_RESERVE_MS = 10_000;
 
@@ -3555,26 +3619,16 @@ describe("module_api_cli_cli_tests", () => {
 		const startedAt = cliModuleStartedAt ??= performance.now();
 		const deadline = startedAt + CLI_MODULE_TIMEOUT_MS - CLI_MODULE_CLEANUP_RESERVE_MS;
 		ensureCompiledInputs();
-		const source = path.resolve(HERE, ".."), home = mkTmp(), consumer = mkTmp(), tarballs = mkTmp(), project = mkTmp(), control = mkTmp(), bundleRoot = mkTmp();
+		const { pack, packageRoot, tarball } = installedCliRoundPackage();
+		const home = mkTmp(), consumer = mkTmp(), project = mkTmp(), control = mkTmp(), bundleRoot = mkTmp();
 		fs.writeFileSync(path.join(home, "gitconfig"), "[user]\n\tname = CLI consumer\n\temail = cli@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n", "utf8");
 		fs.writeFileSync(path.join(home, "npmrc"), "", "utf8"); fs.writeFileSync(path.join(home, "npm-globalrc"), "", "utf8");
 		const env = { ...cliBasicEnvironment(home), TMPDIR: bundleRoot, TMP: bundleRoot, TEMP: bundleRoot };
 		const cwdBefore = process.cwd(), environmentBefore = { ...process.env };
 		try {
-			const npmCli = process.env.npm_execpath ?? path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-			expect(fs.statSync(npmCli).isFile()).toBe(true); expect(npmCli).toMatch(/\.[cm]?js$/i);
-			const packed = await runCliBasicProcess("npm pack", NODE_EXE, [npmCli, "pack", "--json", "--ignore-scripts", "--pack-destination", tarballs], source, env, deadline);
-			expect(packed.status, cliBasicExitDiagnostic("npm pack", packed)).toBe(0);
-			const packs = JSON.parse(packed.stdout) as { filename: string; version: string; files: { path: string }[] }[];
-			expect(packs).toHaveLength(1);
-			const pack = packs[0]!, tarball = path.resolve(tarballs, pack.filename);
-			expect(path.dirname(tarball)).toBe(tarballs); expect(fs.statSync(tarball).size).toBeGreaterThan(0);
 			expect(pack.files.map((file) => file.path)).toEqual(expect.arrayContaining(["package.json", "dist/src/bin.js", "dist/src/api/worker.js"]));
-			fs.writeFileSync(path.join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }) + "\n");
-			const installed = await runCliBasicProcess("npm install", NODE_EXE, [npmCli, "install", tarball, "--global=false", "--no-audit", "--no-fund", "--ignore-scripts"], consumer, env, deadline);
-			expect(installed.status, cliBasicExitDiagnostic("npm install", installed)).toBe(0);
-			const packageRoot = path.join(consumer, "node_modules", "ait-core"), packageStat = fs.lstatSync(packageRoot);
-			expect(packageStat.isDirectory()).toBe(true); expect(packageStat.isSymbolicLink()).toBe(false);
+			// The controller resolves the public package entry from its private writable directory.
+			fs.symlinkSync(path.dirname(packageRoot), path.join(consumer, "node_modules"), process.platform === "win32" ? "junction" : "dir");
 			const manifestPath = path.join(packageRoot, "package.json"), manifestBytes = fs.readFileSync(manifestPath);
 			const manifest = JSON.parse(manifestBytes.toString("utf8")) as { name: string; version: string; bin: { ait: string } };
 			expect(manifest.name).toBe("ait-core"); expect(manifest.version).toBe(pack.version);
@@ -3582,6 +3636,7 @@ describe("module_api_cli_cli_tests", () => {
 			expect(bin.startsWith(packageRoot + path.sep)).toBe(true); expect(fs.lstatSync(bin).isSymbolicLink()).toBe(false);
 			expect(fs.readFileSync(bin)).toEqual(fs.readFileSync(BIN_PATH));
 			const binBytes = fs.readFileSync(bin), workerPath = path.join(packageRoot, "dist", "src", "api", "worker.js"), workerBytes = fs.readFileSync(workerPath);
+			for (const file of [tarball, manifestPath, bin, workerPath]) expect(fs.statSync(file).mode & 0o222, file).toBe(0);
 			fs.writeFileSync(path.join(project, ".gitignore"), "project-docs/\n");
 			for (const [operation, args] of [
 				["git init", ["init", "--initial-branch=main", "--template="]],

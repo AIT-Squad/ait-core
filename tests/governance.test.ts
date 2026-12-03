@@ -8,7 +8,9 @@ import os from "node:os";
 
 import { createHash } from "node:crypto";
 
-import childProcess, { execFileSync } from "node:child_process";
+import childProcess from "node:child_process";
+
+import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -34,7 +36,7 @@ import { loadModel } from "../src/foundation/yaml.js";
 
 import { IndexManager } from "../src/indexing/index-manager.js";
 
-import { initProject } from "../src/init/init-manager.js";
+import { initializeProject } from "../src/init/init-manager.js";
 
 import { checkArtifactScopeWrite, evaluateGovernance, evaluateLayerGovernance, governancePolicyFingerprint, type GovernanceFinding } from "../src/new-model/governance.js";
 
@@ -64,9 +66,13 @@ import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer, type Applie
 
 import { confirmVersion } from "../src/versioning/version-manager.js";
 
-const PRD = "[PRD]-governance-fixture";
+import { commitAll, emptyGraph, git, initializeRepository, isolatedGitEnvironment, node } from "./fixtures/lifecycle.js";
 
-const FSD = "[FSD]-governance-fixture";
+const LEGACY_PROJECT_NAME = "governance-fixture";
+
+const PRD = `[PRD]-${LEGACY_PROJECT_NAME}`;
+
+const FSD = `[FSD]-${LEGACY_PROJECT_NAME}`;
 
 const REQUIREMENT = `${PRD}:behavior`;
 
@@ -86,12 +92,6 @@ const TEST_TDD = "[TDD]-acceptance";
 
 const temporaryRoots = new Set<string>();
 
-const inheritedGitPaths = [
-  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
-  "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
-];
-
 type Policy = Record<string, unknown>;
 
 type Snapshot = Record<string, string>;
@@ -106,12 +106,10 @@ interface Fixture {
   version: string;
 }
 
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", args, {
-    cwd, encoding: "utf8", windowsHide: true,
-    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+function temporaryRoot(prefix: string): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  temporaryRoots.add(directory);
+  return directory;
 }
 
 function treeSnapshot(directory: string): Snapshot {
@@ -201,22 +199,49 @@ async function create(
   expect(written.mode).toBe("written");
 }
 
-function emptyFixture(): Fixture {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ait-governance-"));
-  temporaryRoots.add(cwd);
-  git(cwd, "init", "--quiet");
-  // The historical Python-shaped initializer supplies the legacy CLI graph.
-  initProject(cwd, { name: "governance-fixture" });
+function seedLegacyGovernanceProject(cwd: string): void {
+  const projectDocs = path.join(cwd, "project-docs");
+  for (const relative of ["docs/prd", "docs/fsd", "docs/tdd", ".meta/versions"]) {
+    fs.mkdirSync(path.join(projectDocs, relative), { recursive: true });
+  }
+  const roots = [
+    { type: "fsd", id: FSD, title: `${LEGACY_PROJECT_NAME} 功能分解根`, body: "（根骨架：功能分解待补。）" },
+    { type: "prd", id: PRD, title: `${LEGACY_PROJECT_NAME} 产品 PRD`, body: "（根骨架：产品需求待补。）" },
+  ];
+  const specs = roots.map(({ type, id, title, body }) => {
+    const file = `${type}/${id}`;
+    fs.writeFileSync(path.join(projectDocs, "docs", `${file}.md`), `<!-- @id:${id} -->\n## ${title}\n\n${body}\n`);
+    return { uri: `spec:${type}:baseline:${id}`, title, type, version: "baseline", chunk_id: id, file, metadata: { source: "baseline" } };
+  });
+  const chunks = specs.map(({ chunk_id: id, title: heading, file }) => ({ id, heading, file, level: 2, summary: null, metadata: {} }));
+  const edges = [{ src: `spec:prd:baseline:${PRD}`, dst: `spec:fsd:baseline:${FSD}`, rel: "derives",
+    weight: 1, metadata: { source: "new-model-cli" } }];
+  const updated = "2026-01-01T00:00:00.000Z";
+  fs.writeFileSync(path.join(projectDocs, ".meta", "chunks-index.yaml"), stringifyYaml({ version: 1, scope: "global", updated, chunks }));
+  fs.writeFileSync(path.join(projectDocs, ".meta", "specgraph.yaml"), stringifyYaml({ version: 1, updated, specs, edges }));
+}
+
+async function legacyFixture(): Promise<Fixture> {
+  const cwd = temporaryRoot("ait-governance-");
+  initializeRepository(cwd);
+  seedLegacyGovernanceProject(cwd);
+  const initialized = await initializeProject({
+    cwd,
+    name: LEGACY_PROJECT_NAME,
+    entrypoint: {
+      nodePath: process.execPath,
+      binPath: fileURLToPath(new URL("../dist/src/bin.js", import.meta.url)),
+    },
+  });
+  if (!initialized.ok) throw new Error(`initialize legacy governance fixture: ${initialized.code}: ${initialized.error}`);
+  expect(initialized.data).toMatchObject({ projectModel: "legacy-v019", specificationState: "populated" });
   const root = resolveProjectRoot(cwd);
-  git(cwd, "add", "-A");
-  git(cwd, "commit", "--quiet", "-m", "fixture host baseline");
-  git(root.root, "add", "-A");
-  git(root.root, "commit", "--quiet", "-m", "fixture specification baseline");
+  commitAll(cwd, "fixture host baseline");
   return { cwd, root, model: new NewModelManager(root), versions: new VersionManager(root), version: "v1.0" };
 }
 
 async function fixture(options: { config?: Policy; targets?: Target[]; artifacts?: boolean; fsdContent?: string } = {}): Promise<Fixture> {
-  const f = emptyFixture();
+  const f = await legacyFixture();
   policy(f, options.config ?? {});
   f.versions.versionCreate(f.version);
   await create(f, "prd", PRD, prd(), { action: "modify" });
@@ -228,7 +253,7 @@ async function fixture(options: { config?: Policy; targets?: Target[]; artifacts
     await create(f, "tdd", target.id, tdd(target.id, target.file), { parent: target.parent });
     if (options.artifacts !== false) {
       writeFile(f, target.file);
-      git(f.cwd, "add", "--", target.file);
+      git(f.cwd, ["add", "--", target.file]);
     }
   }
   if (targets.length > 0) f.model.confirmLayer("tdd");
@@ -272,7 +297,7 @@ function expectLocation(error: Error, findings: GovernanceFinding[]): void {
 }
 
 beforeEach(() => {
-  const home = governanceE2TemporaryRoot("ait-governance-home-");
+  const home = temporaryRoot("ait-governance-home-");
   const globalConfig = path.join(home, "gitconfig");
   const template = path.join(home, "git-template");
   const hooks = path.join(home, "no-hooks");
@@ -292,16 +317,16 @@ beforeEach(() => {
     `  hooksPath = "${hooksPath}"`,
     "",
   ].join("\n"));
-  const environment = {
-    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
-    GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_SYSTEM: globalConfig,
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
-    GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_TEMPLATE_DIR: template,
-    GIT_AUTHOR_NAME: "governance tests", GIT_AUTHOR_EMAIL: "governance@example.invalid",
-    GIT_COMMITTER_NAME: "governance tests", GIT_COMMITTER_EMAIL: "governance@example.invalid",
+  const environment: NodeJS.ProcessEnv = {
+    ...isolatedGitEnvironment(home, { name: "governance tests", email: "governance@example.invalid" }),
+    GIT_CONFIG_SYSTEM: globalConfig,
+    GIT_TEMPLATE_DIR: template,
   };
-  for (const [key, value] of Object.entries(environment)) vi.stubEnv(key, value);
-  for (const key of inheritedGitPaths) vi.stubEnv(key, undefined);
+  delete environment.GIT_AUTHOR_DATE;
+  delete environment.GIT_COMMITTER_DATE;
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(environment)])) {
+    if (process.env[key] !== environment[key]) vi.stubEnv(key, environment[key]);
+  }
 });
 
 afterEach((context) => {
@@ -423,7 +448,7 @@ describe("artifact_scopes use real tracked files and exact exemptions", () => {
     });
     const tracked = ["tests/orphan.ts", "tests/exempt.ts", "tests/exempt.ts.backup", "tests-other/adjacent.ts", "tests/retired.ts"];
     for (const file of [...tracked, "tests/cache/untracked.ts"]) writeFile(f, file);
-    git(f.cwd, "add", "--", ...tracked);
+    git(f.cwd, ["add", "--", ...tracked]);
     fs.unlinkSync(path.join(f.cwd, "tests", "retired.ts"));
     const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
     expect(report.warnings).toEqual([]);
@@ -478,7 +503,7 @@ describe("artifact_scopes use real tracked files and exact exemptions", () => {
   it("fails on tracked-artifact IO errors instead of treating the scope as empty", async () => {
     const f = await fixture({ config: { artifact_scopes: { "tests/": { parent_suffix: ":TEST", exempt_test_splits: [TEST] } } } });
     writeFile(f, "tests/unowned.ts");
-    git(f.cwd, "add", "--", "tests/unowned.ts");
+    git(f.cwd, ["add", "--", "tests/unowned.ts"]);
     const target = path.join(f.cwd, "tests", "unowned.ts");
     const original = fs.statSync;
     vi.spyOn(fs, "statSync").mockImplementation(((filename, ...args) => {
@@ -599,7 +624,7 @@ describe("derives_residue scans effective functional split bodies", () => {
 
 describe("governance policy compatibility and deterministic read-only results", () => {
   it("keeps missing and null defaults compatible and generation_receipts report independent", async () => {
-    const f = emptyFixture();
+    const f = await legacyFixture();
     const initial = await unchanged(f, () => governancePolicyFingerprint(f.root));
     expect(initial).toMatch(/^[a-f0-9]{64}$/);
     policy(f, { artifact_scopes: null, target_file_existence: null, derives_residue: null });
@@ -638,7 +663,7 @@ describe("governance policy compatibility and deterministic read-only results", 
     ["residue report strength", { derives_residue: { enforcement: "report" } }],
   ];
   it.each(badPolicies)("rejects %s as CONFIG_UNREADABLE without writing", async (_name, config) => {
-    const f = emptyFixture();
+    const f = await legacyFixture();
     policy(f, config);
     await failsUnchanged(f, () => evaluateGovernance(f.root), "CONFIG_UNREADABLE");
     await failsUnchanged(f, () => governancePolicyFingerprint(f.root), "CONFIG_UNREADABLE");
@@ -646,7 +671,7 @@ describe("governance policy compatibility and deterministic read-only results", 
   });
 
   it("rejects malformed YAML and invalid local policy overrides", async () => {
-    const f = emptyFixture();
+    const f = await legacyFixture();
     fs.writeFileSync(path.join(f.root.meta, "config.yaml"), "artifact_scopes: [unterminated\n");
     await failsUnchanged(f, () => evaluateGovernance(f.root), "CONFIG_UNREADABLE");
     policy(f, { target_file_existence: { enforcement: "warn" } });
@@ -666,7 +691,7 @@ describe("governance policy compatibility and deterministic read-only results", 
   });
 
   it("normalizes policy order, path spelling, null defaults, and exemption sets deterministically", async () => {
-    const f = emptyFixture();
+    const f = await legacyFixture();
     policy(f, { artifact_scopes: {
       "./tests/nested/../": { parent_suffix: ":TEST", enforcement: null, exempt_paths: ["tests/b.ts", "tests/./a.ts", "tests/a.ts"], exempt_test_splits: [TEST, CHECK, TEST] },
       checks: { parent_suffix: ":CHECK", enforcement: "block", exempt_paths: null, exempt_test_splits: null },
@@ -689,7 +714,7 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
       fsdContent: fsd(`声称 ${ALTERNATE}。`),
     });
     writeFile(f, "tests/unowned.ts");
-    git(f.cwd, "add", "--", "tests/unowned.ts");
+    git(f.cwd, ["add", "--", "tests/unowned.ts"]);
     return f;
   }
 
@@ -725,7 +750,7 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
       artifact_scopes: { "tests/": { parent_suffix: ":TEST", enforcement: "block" } },
     }, fsdContent: fsd(`声称 ${ALTERNATE}。`) });
     writeFile(f, "tests/unowned.ts");
-    git(f.cwd, "add", "--", "tests/unowned.ts");
+    git(f.cwd, ["add", "--", "tests/unowned.ts"]);
     const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
     const result = await unchanged(f, () => diagnostic(f));
     expect(result).toMatchObject({ ok: true, data: {
@@ -743,11 +768,11 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
     }, fsdContent: fsd(`声称 ${ALTERNATE}。`) });
     writeFile(f, "tests/unowned.ts");
     writeFile(f, ".acceptance-marker.cjs", 'require("node:fs").writeFileSync("acceptance-ran", "unexpected");\n');
-    git(f.cwd, "add", "--", "tests/unowned.ts");
+    git(f.cwd, ["add", "--", "tests/unowned.ts"]);
     const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
-    const head = git(f.cwd, "rev-parse", "HEAD");
+    const head = git(f.cwd, ["rev-parse", "HEAD"]);
     expectLocation(await failsUnchanged(f, () => f.versions.versionConfirm(f.version), "INVARIANT_VIOLATION"), report.violations);
-    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(head);
+    expect(git(f.cwd, ["rev-parse", "HEAD"])).toBe(head);
     expect(meta(f).confirmed_plan).toBeNull();
     expect(fs.existsSync(path.join(f.cwd, "acceptance-ran"))).toBe(false);
   });
@@ -761,7 +786,7 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
     if (change === "missing artifact") fs.unlinkSync(path.join(f.cwd, "src", "main.ts"));
     else {
       writeFile(f, "tests/late.ts");
-      git(f.cwd, "add", "--", "tests/late.ts");
+      git(f.cwd, ["add", "--", "tests/late.ts"]);
     }
     const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
     expect(report.violations.map((item) => item.code)).toEqual([change === "missing artifact" ? "TDD_TARGET_FILE_MISSING" : "UNCOVERED_ARTIFACT"]);
@@ -860,12 +885,6 @@ function governanceE2Failure<T>(result: Protocol.Result<T>, code: Protocol.Error
   return result;
 }
 
-function governanceE2TemporaryRoot(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  temporaryRoots.add(directory);
-  return directory;
-}
-
 async function governanceE2CommitWrites(input: {
   writeSets: Foundation.WriteSet[];
   label: string;
@@ -877,7 +896,7 @@ async function governanceE2CommitWrites(input: {
 }
 
 function seedHistoricalGovernanceGraph(project: Protocol.ProjectContext): void {
-  // Seed the empty Node /1 envelope before opening or committing any version.
+  // The managed compatibility scenarios open a prior Node /1 graph before developing any version.
   const graph = governanceE2Data(encodeIndexedGraph({
     nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
   }), "encode the canonical historical governance graph");
@@ -1163,7 +1182,7 @@ async function governanceE2InstallBaseline(
 }
 
 async function governanceE2CreateProject(historical = true): Promise<GovernanceE2Fixture> {
-  const cwd = governanceE2TemporaryRoot("ait-governance-e2-");
+  const cwd = temporaryRoot("ait-governance-e2-");
   const projectDocs = path.join(cwd, "project-docs");
   const docsRoot = path.join(projectDocs, "docs");
   const metaRoot = path.join(projectDocs, ".meta");
@@ -1200,10 +1219,10 @@ async function governanceE2CreateProject(historical = true): Promise<GovernanceE
 
 async function governanceE2ApplyDesign(fixture: GovernanceE2Fixture, design: Specs.Snapshot,
   layer: Protocol.Layer, scope: SpecScope): Promise<void> {
-  const graph = governanceFlowGraph();
+  const graph = emptyGraph();
   const nodes = design.chunks.filter((entry) => entry.file === scope.file);
   const ids = new Set(nodes.map(({ id }) => id));
-  graph.nodes.set = nodes.map(({ id, containingChunk, role }) => ({ id, file: scope.file, layer, containingChunk, role }));
+  graph.nodes.set = nodes.map(({ id, containingChunk, role }) => node(id, scope.file, layer, containingChunk, role));
   graph.add = design.edges.filter((edge) => ids.has(edge.dst));
   graph.artifactBindings.set = design.artifacts.filter((binding) => binding.tdd === scope.file);
   if (layer === "tdd") {
@@ -1285,7 +1304,7 @@ async function governanceE2Fixture(): Promise<GovernanceE2Fixture> {
     confirmationToken: confirmed.confirmationToken,
   }), "merge the producing version and create its document tag");
   expect(merged.binding).toMatchObject({ version: parent.version, docsAnchor: parent.version, hostCommit: confirmed.binding.hostCommit });
-  expect(git(path.dirname(project.docsRoot), "rev-parse", parent.version)).toBe(merged.binding.docsCommit);
+  expect(git(path.dirname(project.docsRoot), ["rev-parse", parent.version])).toBe(merged.binding.docsCommit);
   const opened = governanceE2Data(await openVersion({ project, version: fixture.version, title: "governance E2 fixture" }),
     "open governance E2 version from the actual merged parent");
   expect(opened).toMatchObject({ phase: "empty", basedOn: parent.version, binding: { codeBase: confirmed.binding.hostCommit } });
@@ -1411,14 +1430,13 @@ async function governanceDirectFixture() {
   };
   const designNodes = (layer: Protocol.Layer, file: Protocol.SpecFile, root: Protocol.ChunkId,
     members: ReadonlyArray<readonly [Protocol.ChunkId, Specs.NodeFact["role"]]>): Specs.NodeFact[] =>
-    [{ id: root, file, layer, role: "root", containingChunk: null },
-      ...members.map(([id, role]) => ({ id, file, layer, role, containingChunk: root }))];
+    [node(root, file, layer, null, "root"), ...members.map(([id, role]) => node(id, file, layer, root, role))];
 
   governanceE2Data(await openVersion({ project, version }), "open direct governance version");
   await governanceE2ApplyDesign(fixture, design, "prd", { kind: "prd", file: GOVERNANCE_E2_PRD_FILE });
   governanceE2Data(await confirmLayer({ project, layer: "prd" }), "confirm direct governance PRD");
 
-  const graph = governanceFlowGraph();
+  const graph = emptyGraph();
   graph.nodes.set = designNodes("fsd", GOVERNANCE_E2_FSD_FILE, GOVERNANCE_E2_FSD,
     [[GOVERNANCE_E2_RESPONSIBILITY, "responsibility"], [otherResponsibility, "responsibility"], [GOVERNANCE_E2_MODULE_TEST, "test"]]);
   graph.add = [{ src: GOVERNANCE_E2_PRD, dst: GOVERNANCE_E2_FSD, rel: "derives" }];
@@ -1438,7 +1456,7 @@ async function governanceDirectFixture() {
   const addTdd = async (root: Protocol.ChunkId, parent: Protocol.ChunkId, target: string, testTarget: string) => {
     const test = `${root}:TEST`;
     const file = `tdd/${root}.md`;
-    const graph = governanceFlowGraph();
+    const graph = emptyGraph();
     graph.nodes.set = designNodes("tdd", file, root, [[test, "test"]]);
     graph.add = [{ src: parent, dst: root, rel: "details" }];
     graph.artifactBindings.set = [{ owner: root, target }, { owner: test, target: testTarget }];
@@ -1544,7 +1562,7 @@ describe("quality_governance_tests", () => {
 
 describe("unit_governance", () => {
   it("rejects malformed ordinary layer-gate inputs without reading project state", async () => {
-    const cwd = governanceE2TemporaryRoot("ait-governance-input-");
+    const cwd = temporaryRoot("ait-governance-input-");
     const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
     fs.mkdirSync(project.docsRoot, { recursive: true });
     fs.mkdirSync(project.metaRoot, { recursive: true });
@@ -2005,7 +2023,7 @@ describe("unit_governance", () => {
     expect(treeSnapshot(fixture.project.cwd)).toEqual(directoryTree);
     fs.rmdirSync(target);
 
-    const external = governanceE2TemporaryRoot("ait-governance-external-");
+    const external = temporaryRoot("ait-governance-external-");
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.symlinkSync(external, target, process.platform === "win32" ? "junction" : "dir");
     const escaped = governanceE2Data(await governanceE2Gate(fixture, "tdd"), "run escaping-symlink governance");
@@ -2100,16 +2118,6 @@ describe("unit_governance", () => {
 
 const GOVERNANCE_FLOW_REQUEST = "逐层处置真实影响，完整保留来源、明确决定和失败时的原始字节。";
 
-function governanceFlowGraph(): Specs.GraphDelta {
-  return {
-    nodes: { set: [], remove: [] }, add: [], remove: [],
-    artifactBindings: { set: [], removeOwners: [] },
-    testCoverage: { set: [], removeTests: [] },
-    interfaceExports: { set: [], remove: [] },
-    dependencyUses: { set: [], remove: [] },
-  };
-}
-
 function governanceFlowAdd(
   id: string, file: string, content: string, after: string | null,
 ): Specs.Decision {
@@ -2125,9 +2133,8 @@ async function governanceFlowSnapshot(fixture: GovernanceE2Fixture): Promise<Spe
 function governanceFlowInitializeRepositories(project: Protocol.ProjectContext): void {
   fs.writeFileSync(path.join(project.cwd, ".gitignore"), "project-docs/\n");
   for (const repository of [project.cwd, path.dirname(project.docsRoot)]) {
-    git(repository, "init", "--quiet", "--initial-branch=main");
-    git(repository, "add", "-A");
-    git(repository, "commit", "--quiet", "-m", "empty governance fixture baseline");
+    initializeRepository(repository);
+    commitAll(repository, "empty governance fixture baseline");
   }
 }
 
@@ -2176,7 +2183,7 @@ async function governanceFlowEdit(input: {
   const applyInput: ApplyLayerDecisionInput = {
     project: input.fixture.project, layer: input.layer, request: GOVERNANCE_FLOW_REQUEST,
     contextToken: discussion.contextToken,
-    changes: { decisions, graph: governanceFlowGraph() },
+    changes: { decisions, graph: emptyGraph() },
   };
   return { discussion, applied: governanceE2Data(await applyLayerDecision(applyInput), "apply existing real layer file"), input: applyInput };
 }

@@ -3,7 +3,7 @@
 // 独立验证 spec-evolution/1 reader、纯模型、有限文件写入和模块组合场景。
 // 约束：每个用例在 os.tmpdir() 下自建 project-docs 骨架（docs/{prd,fsd,tdd} + .meta/versions），
 // 用例间零共享状态；路径断言经 toPosixRel 归一。
-// 真实语料的历史索引直接从原目录读取。显式重建使用独立的基线与历史保护副本。
+// 常规语料由固定种子展开，显式历史语料直接从原目录读取。重建使用独立的基线与历史保护副本。
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
@@ -25,7 +25,6 @@ import {
   IndexManager,
   IndexError,
   VersionIndexError,
-  readEffectiveIndex,
   rebuildBaseline as rebuildStoredBaseline,
   type VersionChunkEntry,
   type VersionIndex,
@@ -46,6 +45,7 @@ import { validateSpec } from "../src/new-model/validator.js";
 import { openVersion } from "../src/versioning/version-manager.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
+import { writeOrdinaryProjectSeed } from "./fixtures/lifecycle.js";
 
 let tmpDirs: string[] = [];
 
@@ -686,13 +686,18 @@ describe("错误边界", () => {
 // 真实语料（:TEST 第 5 条）——AIT-project 的 project-docs 副本与 ait-core 自身
 // ---------------------------------------------------------------------------
 
-const REPO_PROJECT_DOCS = path.resolve(import.meta.dirname, "..", "project-docs");
 const CORPUS_BASELINE_INDEX = ".meta/chunks-index.yaml";
 const CORPUS_LAYERS = ["prd", "fsd", "tdd"] as const;
 
+function ordinaryCorpusProjectDocs(): string {
+  const base = mkTmp();
+  writeOrdinaryProjectSeed(base);
+  return path.join(base, "project-docs");
+}
+
 function configuredCorpusProjectDocs(): string[] {
   const entries = (process.env["AIT_CORPUS_DIRS"] ?? "").split(";").map((item) => item.trim()).filter(Boolean);
-  return [...new Set((entries.length === 0 ? [REPO_PROJECT_DOCS] : entries).map((item) => {
+  return [...new Set(entries.map((item) => {
     const absolute = path.resolve(item);
     return path.basename(absolute) === ".meta" ? path.dirname(absolute) : absolute;
   }))];
@@ -824,9 +829,14 @@ const baselineFields = ({ id, file, heading, level, summary }: Pick<Specs.Baseli
 
 const CORPUS_OMITTED_TREES = [".ait", "node_modules", ".meta/evidence", ".meta/generation"];
 
-describe("module_specgraph_store_indexing_tests | 真实语料", () => {
-  for (const src of configuredCorpusProjectDocs()) {
-    it("reads every version index from the original corpus: " + src, { timeout: 60_000 }, async () => {
+describe("module_specgraph_store_indexing_tests | 固定项目与显式历史语料", () => {
+  const corpora = [
+    { label: "ordinary project seed", source: ordinaryCorpusProjectDocs },
+    ...configuredCorpusProjectDocs().map((src) => ({ label: src, source: () => src })),
+  ];
+  for (const { label, source } of corpora) {
+    it("reads every version index from the original corpus: " + label, { timeout: 60_000 }, async () => {
+      const src = source();
       const { project, reader } = corpusSource(src);
       const versions = corpusVersions(src, reader);
       const rawBase = fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX), "utf8");
@@ -838,7 +848,8 @@ describe("module_specgraph_store_indexing_tests | 真实语料", () => {
         if (file === undefined) throw new Error("The corpus baseline has no indexed PRD: " + src);
         const original = fs.readFileSync(path.join(project.docsRoot, file));
         await e1ObserveSpecBytes(project, async (takeAccesses) => {
-          const index = e1Data(await readEffectiveIndex({ project, version }), "read the original indexed baseline");
+          const index = e1Data(await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
+            "read the original indexed baseline");
           expect(index.index).toEqual({ documents, chunks });
           expect(takeAccesses()).toEqual([]);
           const scoped = e1Data(await readMutationSnapshot({ project, version, scope: { files: [file], ids: [] } }),
@@ -876,7 +887,9 @@ describe("module_specgraph_store_indexing_tests | 真实语料", () => {
         const indexedIds = [...indexedVersions].filter(([, record]) => record.indexed).map(([id]) => id);
         expect(indexedIds.length, src).toBeGreaterThan(0);
         for (const id of new Set([indexedIds[0]!, indexedIds.at(-1)!])) {
-          const read = await e1ObserveIndexedRead(project, () => readEffectiveIndex({ project, version: { kind: "version", id } }));
+          const read = await e1ObserveIndexedRead(project, () => readMutationSnapshot({
+            project, version: { kind: "version", id }, scope: { files: [], ids: [] },
+          }));
           expect(read.markdown, id).toEqual([]);
           expect(e1Data(read.value, "read the bound index for " + id).index).toEqual(corpusEffectiveIndex(indexedVersions, id));
         }
@@ -885,7 +898,8 @@ describe("module_specgraph_store_indexing_tests | 真实语料", () => {
       expect(e1LegacyHistoryDigests(src)).toEqual(history);
     });
 
-    it("rebuilds the complete baseline in a bounded corpus copy: " + src, { timeout: 60_000 }, async () => {
+    it("rebuilds the complete baseline in a bounded corpus copy: " + label, { timeout: 60_000 }, async () => {
+      const src = source();
       const { reader } = corpusSource(src);
       const rawBase = fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX));
       const text = rawBase.toString("utf8");
@@ -2122,7 +2136,8 @@ describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、
       const reads = await e1ObserveIndexedRead(project, async () => ({
         baseline: e1Data(await readStoredGraph({ project }), "read /2 baseline graph").graph,
         working: e1Data(await readStoredGraph({ project, version: version.id }), "read confirmed /2 graph").graph,
-        index: e1Data(await readEffectiveIndex({ project, version }), "read the confirmed /2 index"),
+        index: e1Data(await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
+          "read the confirmed /2 index"),
         test: e1Data(await querySpecRelations({ project, version: version.id, target: moduleTest }),
           "query the TEST node independently of its coverage"),
       }));
@@ -2312,7 +2327,8 @@ describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、
       const extraDerive: Specs.Edge = { src: id, dst: "[FSD]-widget:engine", rel: "derives" };
       const index = new IndexManager(resolveProjectRoot(base));
       const workspace = path.dirname(project.docsRoot);
-      const readIndex = (selectedVersion = version) => readEffectiveIndex({ project, version: selectedVersion });
+      const readIndex = (selectedVersion = version) => readMutationSnapshot({ project, version: selectedVersion,
+        scope: { files: [], ids: [] } });
       const readGraph = (id: string) => readStoredGraph({ project, version: id });
       const readDocument = (selectedVersion = version) => readMutationSnapshot({ project, version: selectedVersion,
         scope: { ids: [id], files: [] } });
@@ -2384,7 +2400,8 @@ describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、
       }));
       expect(changed.markdown).toEqual([]);
       const originalGraph = e1Data(await readGraph(parent.id), "export the complete historical graph").graph;
-      expect(changed.value.original).toEqual(initial.value.original);
+      expect(changed.value.original.index).toEqual(initial.value.original.index);
+      expect(changed.value.original.revision).toBe(initial.value.original.revision);
       expect(changed.value.current.revision).not.toBe(initial.value.current.revision);
       expect(changed.value.current.index.chunks.filter((row) => row.id !== id))
         .toEqual(initial.value.current.index.chunks.filter((row) => row.id !== id));
@@ -2429,7 +2446,9 @@ describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、
           expect(observed.markdown).toEqual([]);
           expect(observed.value).toMatchObject({ ok: false, code: fault === "missing" ? "SOURCE_MISSING" : badCode,
             details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file: sourceFile })]) } });
-          expect(e1Data(await readIndex(parent), "the original bound index remains readable")).toEqual(initial.value.original);
+          const original = e1Data(await readIndex(parent), "the original bound index remains readable");
+          expect(original.index).toEqual(initial.value.original.index);
+          expect(original.revision).toBe(initial.value.original.revision);
           expect(e1TreeDigests(workspace)).toEqual(damaged);
         }
         fs.writeFileSync(absolute, bytes);

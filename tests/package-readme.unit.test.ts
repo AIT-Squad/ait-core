@@ -12,7 +12,15 @@ function source(file: string): string {
 describe("unit_package_readme", () => {
   it("keeps existing README local links, source/tarball entry instructions and authentication boundaries readable", () => {
     const readme = source("README.md");
-    for (const match of readme.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) if (!/^(?:https?:|#)/.test(match[1]!)) expect(fs.existsSync(path.resolve(ROOT, match[1]!.split("#")[0]!)), match[1]).toBe(true);
+    const localFiles: string[] = [];
+    for (const match of readme.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
+      const link = match[1]!;
+      if (/^(?:https?:|#)/.test(link)) continue;
+      const file = link.split("#")[0]!;
+      localFiles.push(file);
+      expect(fs.existsSync(path.resolve(ROOT, file)), link).toBe(true);
+    }
+    expect(localFiles).toEqual(expect.arrayContaining(["docs/node-api.md", "docs/cli.md"]));
     expect(readme).toMatch(/npm|tarball/); expect(readme).toMatch(/clone/); expect(readme).toMatch(/credential|凭据/);
     expect(readme).not.toMatch(/password:\s*['"][^'"]+['"]/);
     expect(readme).toMatch(/完整 PRD/u);
@@ -40,7 +48,9 @@ describe("unit_package_readme", () => {
     expect(readme).toContain(manifest.name + " " + manifest.version);
     expect(readme).toContain("Node.js " + manifest.engines.node);
     expect(readme).toMatch(/npm ci\r?\nnpm run typecheck\r?\nnpm run build\r?\nnpm test\r?\nnpm pack/u);
-    expect(readme).toContain("npm install \"/absolute/path/to/" + manifest.name + "-" + manifest.version + ".tgz\"");
+    const tarball = `${manifest.name}-${manifest.version}.tgz`;
+    expect(readme).toContain(`npm install "/absolute/path/to/${tarball}"`);
+    expect(source("docs/cli.md")).toContain(tarball);
     expect(readme).toMatch(/AIT 项目版本 [^\n]*ait --version/u);
     expect(readme).toMatch(/项目 Git 标签与代码提交[^\n]*docs_ref[^\n]*code_result/u);
     expect(readme).toMatch(/Python AIT 历史项目[^\n]*legacy-v019/u);

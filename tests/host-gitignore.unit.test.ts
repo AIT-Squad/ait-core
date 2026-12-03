@@ -7,9 +7,9 @@ import * as fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { stringify } from "yaml";
 
-import { resolveProjectRoot } from "../src/foundation/root.js";
-import { initializeProject, initProject } from "../src/init/init-manager.js";
+import { initializeProject } from "../src/init/init-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
 
 let tmpDirs: string[] = [];
@@ -163,27 +163,102 @@ async function withNativeInit(work: (input: {
   }
 }
 
+function seedLegacyBaseline(project: Protocol.ProjectContext): void {
+  for (const directory of ["prd", "fsd", "tdd"].map((layer) => path.join(project.docsRoot, layer))) {
+    fs.mkdirSync(directory, { recursive: true });
+  }
+  fs.mkdirSync(path.join(project.metaRoot, "versions"), { recursive: true });
+  const roots = [
+    { type: "fsd", id: "[FSD]-demo", title: "demo 功能分解根", body: "（根骨架：功能分解待补。）" },
+    { type: "prd", id: "[PRD]-demo", title: "demo 产品 PRD", body: "（根骨架：产品需求待补。）" },
+  ];
+  const specs = roots.map(({ type, id, title, body }) => {
+    const file = `${type}/${id}`;
+    fs.writeFileSync(path.join(project.docsRoot, `${file}.md`), `<!-- @id:${id} -->\n## ${title}\n\n${body}\n`);
+    return { uri: `spec:${type}:baseline:${id}`, title, type, version: "baseline", chunk_id: id, file, metadata: { source: "baseline" } };
+  });
+  const chunks = specs.map(({ chunk_id: id, title: heading, file }) => ({ id, heading, file, level: 2, summary: null, metadata: {} }));
+  const edges = [{ src: "spec:prd:baseline:[PRD]-demo", dst: "spec:fsd:baseline:[FSD]-demo", rel: "derives",
+    weight: 1, metadata: { source: "new-model-cli" } }];
+  const updated = "2026-01-01T00:00:00.000Z";
+  fs.writeFileSync(path.join(project.metaRoot, "chunks-index.yaml"), stringify({ version: 1, scope: "global", updated, chunks }));
+  fs.writeFileSync(path.join(project.metaRoot, "specgraph.yaml"), stringify({ version: 1, updated, specs, edges }));
+}
+
+const docsIgnoreRules = [".meta/snapshots/", ".ait/", ".meta/config.local.yaml"];
+const docsIgnoredFiles = [".meta/snapshots/example.md", ".ait/example.json", ".meta/config.local.yaml"];
+
 describe("unit_host_gitignore | legacy initialization compatibility", () => {
-  it("宿主 .gitignore 含 project-docs/；docs 仓内忽略 snapshots/.ait/机器字段（:TEST 第 3 条）", () => {
-    const base = mkTmp();
-    // 宿主为 git 仓：触发宿主 .gitignore 追加
-    gitAt(base, ["init"]);
-    const result = initProject(base, { name: "demo" });
-    const root = resolveProjectRoot(base);
+  it("宿主 .gitignore 含 project-docs/；docs 仓内忽略 snapshots/.ait/机器字段（:TEST 第 3 条）", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      gitAt(cwd, ["init", "--quiet", "--template=", "--initial-branch=main"]);
+      const result = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "initialize a new Git host");
+      expect(result.context).toEqual(project);
+      expect(result.created).toEqual(expect.arrayContaining([".gitignore", "project-docs/.gitignore"]));
+      expect(readNorm(path.join(cwd, ".gitignore")).split("\n")).toContain("project-docs/");
 
-    // 宿主隔离：project-docs/ 独立成行写入宿主 .gitignore
-    const hostIgnore = readNorm(path.join(base, ".gitignore"));
-    expect(hostIgnore.split("\n").map((l) => l.trim())).toContain(
-      "project-docs/",
-    );
-    expect(result.files[".gitignore"]).toContain("project-docs/");
+      const docs = path.dirname(project.docsRoot);
+      expect(readNorm(path.join(docs, ".gitignore")).split("\n")).toEqual(expect.arrayContaining(docsIgnoreRules));
+      expect(gitAt(docs, ["check-ignore", "--", ...docsIgnoredFiles]).trim().split(/\r?\n/)).toEqual(docsIgnoredFiles);
+    });
+  });
 
-    // docs 仓内规则：快照 / .ait / 机器特定配置字段齐备
-    const docsIgnore = readNorm(path.join(root.root, ".gitignore"));
-    const lines = docsIgnore.split("\n").map((l) => l.trim());
-    expect(lines).toContain(".meta/snapshots/");
-    expect(lines).toContain(".ait/");
-    expect(lines).toContain(".meta/config.local.yaml");
+  it("preserves the historical documentation repository and appends the host rule without changing tracked packages", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      gitAt(cwd, ["init", "--quiet", "--template=", "--initial-branch=main"]);
+      const hostIgnore = path.join(cwd, ".gitignore");
+      const hostRules = Buffer.from("/*.tgz\r\nlocal-notes.txt");
+      fs.writeFileSync(hostIgnore, hostRules);
+      const trackedArchive = "tracked-package.tgz";
+      const untrackedArchive = "untracked-package.tgz";
+      const archive = Buffer.from([0x1f, 0x8b, 0x00, 0xff]);
+      for (const relative of [trackedArchive, untrackedArchive]) fs.writeFileSync(path.join(cwd, relative), archive);
+      gitAt(cwd, ["add", "--", ".gitignore"]);
+      gitAt(cwd, ["add", "--force", "--", trackedArchive]);
+      const trackedBefore = gitAt(cwd, ["ls-files", "-z"]);
+      expect(trackedBefore.split("\0").filter(Boolean)).toEqual([".gitignore", trackedArchive]);
+
+      seedLegacyBaseline(project);
+      const docs = path.dirname(project.docsRoot);
+      const docsIgnore = path.join(docs, ".gitignore");
+      const docsRules = Buffer.from([...docsIgnoreRules, "local-docs.txt", ""].join("\r\n"));
+      fs.writeFileSync(docsIgnore, docsRules);
+      gitAt(docs, ["init", "--quiet", "--template=", "--initial-branch=main"]);
+      gitAt(docs, ["add", "--all"]);
+      gitAt(docs, ["commit", "--quiet", "-m", "Historical documentation baseline"]);
+      const docsBefore = snapshotTree(docs);
+
+      const wrapperName = process.platform === "win32" ? "ait-cli.cmd" : "ait-cli";
+      const wrapper = path.join(docs, ".ait", wrapperName);
+      const result = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "initialize an existing historical project");
+      expect(result).toMatchObject({ context: project, projectModel: "legacy-v019", specificationState: "populated", wrapper });
+      expect([...result.created].sort()).toEqual([".gitignore", `project-docs/.ait/${wrapperName}`]);
+      expect(result.skipped).toContain("project-docs/.gitignore");
+      expect(fs.readFileSync(hostIgnore)).toEqual(Buffer.concat([hostRules, Buffer.from("\nproject-docs/\n")]));
+      expect(fs.readFileSync(docsIgnore)).toEqual(docsRules);
+      const docsAfter = snapshotTree(docs);
+      expect(fs.lstatSync(path.dirname(wrapper)).isDirectory()).toBe(true);
+      const wrapperStat = fs.lstatSync(wrapper);
+      expect(wrapperStat.isFile()).toBe(true);
+      expect(wrapperStat.size).toBeGreaterThan(0);
+      docsAfter.delete(".ait");
+      docsAfter.delete(path.join(".ait", wrapperName));
+      // Creating .ait may change the documentation repository root directory mtime.
+      expect(docsAfter.get("")).toEqual({ ...docsBefore.get(""), mtime: expect.any(Number) });
+      docsAfter.delete("");
+      docsBefore.delete("");
+      expect(docsAfter).toEqual(docsBefore);
+      expect(gitAt(docs, ["check-ignore", "--", ...docsIgnoredFiles, "local-docs.txt"]).trim().split(/\r?\n/))
+        .toEqual([...docsIgnoredFiles, "local-docs.txt"]);
+      const hostIgnored = ["project-docs/docs/prd/", untrackedArchive, "local-notes.txt"];
+      expect(gitAt(cwd, ["check-ignore", "--", ...hostIgnored, trackedArchive]).trim().split(/\r?\n/)).toEqual(hostIgnored);
+      expect(gitAt(cwd, ["ls-files", "-z"])).toBe(trackedBefore);
+      for (const relative of [trackedArchive, untrackedArchive]) expect(fs.readFileSync(path.join(cwd, relative))).toEqual(archive);
+
+      const beforeRepeat = snapshotTree(cwd);
+      expect(initData(await initializeProject({ cwd, name: "demo", entrypoint }), "repeat the historical initialization").created).toEqual([]);
+      expect(snapshotTree(cwd)).toEqual(beforeRepeat);
+    });
   });
 });
 

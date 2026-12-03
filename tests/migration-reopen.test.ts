@@ -108,15 +108,19 @@ import * as E3Project from "../src/init/repository-history.js";
 
 import { readGenerationRecords, readVersionArtifacts, resolveGenerationToken, type Delivery } from "../src/orchestration/generation-receipts.js";
 
-let tmpDirs: string[] = [];
+import {
+  createLifecycleWorkspace,
+  emptyGraph as e3EmptyGraph,
+  git,
+  gitBuffer as e3GitBytes,
+  initializeRepository as initRepo,
+  isolatedGitEnvironment,
+  node as e3Node,
+  writeFile,
+  type LifecycleWorkspace,
+} from "./fixtures/lifecycle.js";
 
-const ownedFixtureRoots = new Set<string>();
-
-function mkTmp(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ait-versioning-"));
-  tmpDirs.push(dir); ownedFixtureRoots.add(path.resolve(dir));
-  return dir;
-}
+const fixtureWorkspaces: LifecycleWorkspace[] = [];
 
 function isOutsideDirectory(directory: string, target: string): boolean {
   const relative = path.relative(directory, target);
@@ -125,24 +129,11 @@ function isOutsideDirectory(directory: string, target: string): boolean {
 
 afterEach(() => {
   ioFail.failAfter = -1; ioFail.calls = 0; ioFail.failBindings = false;
-  for (const dir of tmpDirs) {
-    try { fs.rmSync(dir, { recursive: true, force: true }); }
-    catch (error) { console.warn("临时项目清理失败：" + dir, error); }
+  for (const workspace of fixtureWorkspaces.splice(0)) {
+    try { workspace.cleanup(); }
+    catch (error) { console.warn("临时项目清理失败：" + workspace.base, error); }
   }
-  tmpDirs = []; ownedFixtureRoots.clear();
 });
-
-function git(cwd: string, args: string[]): string {
-  const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
-  if (res.error !== undefined || res.status !== 0) {
-    const detail =
-      typeof res.stderr === "string" && res.stderr.trim() !== ""
-        ? res.stderr.trim()
-        : String(res.error ?? `exit=${res.status ?? "?"}`);
-    throw new Error(`git ${args.join(" ")} 失败（cwd=${cwd}）：${detail}`);
-  }
-  return typeof res.stdout === "string" ? res.stdout.trim() : "";
-}
 
 function gitTry(cwd: string, args: string[]): string | null {
   const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
@@ -152,16 +143,9 @@ function gitTry(cwd: string, args: string[]): string | null {
   return typeof res.stdout === "string" ? res.stdout.trim() : "";
 }
 
-function initRepo(dir: string): void {
-  git(dir, ["init"]);
-  git(dir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
-  git(dir, ["config", "user.name", "ait"]);
-  git(dir, ["config", "user.email", "ait@localhost"]);
-}
-
-function gitCommitAll(dir: string, message: string): void {
-  git(dir, ["add", "-A"]);
-  git(dir, ["commit", "-m", message]);
+function gitCommitAll(cwd: string, message: string): void {
+  git(cwd, ["add", "-A"]);
+  git(cwd, ["commit", "-m", message]);
 }
 
 interface Env {
@@ -169,10 +153,9 @@ interface Env {
   root: ProjectRoot;
 }
 
-function makeEnv(opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
+function makeEnv(base: string, opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
   const docsGit = opts?.docsGit !== false;
   const hostGit = opts?.hostGit !== false;
-  const base = mkTmp();
   const pd = path.join(base, "project-docs");
   const docs = path.join(pd, "docs");
   const meta = path.join(pd, ".meta");
@@ -187,15 +170,12 @@ function makeEnv(opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
     fs.mkdirSync(d, { recursive: true });
   }
   if (docsGit) {
-    fs.writeFileSync(
-      path.join(pd, ".gitignore"),
-      ".meta/snapshots/\n.ait/\nconfig.local.yaml\n",
-    );
+    writeFile(pd, ".gitignore", ".meta/snapshots/\n.ait/\nconfig.local.yaml\n");
     initRepo(pd);
     gitCommitAll(pd, "initial baseline");
   }
   if (hostGit) {
-    fs.writeFileSync(path.join(base, ".gitignore"), "project-docs/\n");
+    writeFile(base, ".gitignore", "project-docs/\n");
     initRepo(base);
     gitCommitAll(base, "initial host");
   }
@@ -308,36 +288,12 @@ function e2Sha256(value: string | Uint8Array): Protocol.Sha256 {
     .digest("hex");
 }
 
-async function e2WithFixtureHome<T>(work: () => Promise<T>): Promise<T> {
-  const original = e2MutableOs.homedir;
-  const isolatedHome = mkTmp();
-  Object.defineProperty(e2MutableOs, "homedir", {
-    configurable: true,
-    enumerable: true,
-    writable: true,
-    value: () => isolatedHome,
-  });
-  syncBuiltinESMExports();
-  try {
-    return await work();
-  } finally {
-    Object.defineProperty(e2MutableOs, "homedir", {
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: original,
-    });
-    syncBuiltinESMExports();
-  }
-}
-
 function versioningEntrypoint(): Parameters<typeof initializeProject>[0]["entrypoint"] {
   const manifest = JSON.parse(fs.readFileSync(path.join(e4OriginalRoot, "package.json"), "utf8")) as { bin: { ait: string } };
   return { nodePath: process.execPath, binPath: path.resolve(e4OriginalRoot, manifest.bin.ait) };
 }
 
-async function e2InitializeHistoricalGraphOne(): Promise<E2ProjectFixture> {
-  const base = mkTmp();
+async function e2InitializeHistoricalGraphOne(base: string): Promise<E2ProjectFixture> {
   const initialized = e2Data(await initializeProject({ cwd: base, entrypoint: versioningEntrypoint() }), "initialize the real project fixture");
   expect(initialized.specificationState).toBe("empty");
   const project = initialized.context;
@@ -426,28 +382,6 @@ function e3Sha256(value: string | Uint8Array): string {
 function e3MutationId(prefix: string): string {
   e3Sequence += 1;
   return `${prefix}-${String(e3Sequence).padStart(6, "0")}`;
-}
-
-function e3EmptyGraph(): Specs.GraphDelta {
-  return {
-    nodes: { set: [], remove: [] },
-    add: [],
-    remove: [],
-    artifactBindings: { set: [], removeOwners: [] },
-    testCoverage: { set: [], removeTests: [] },
-    interfaceExports: { set: [], remove: [] },
-    dependencyUses: { set: [], remove: [] },
-  };
-}
-
-function e3Node(
-  id: string,
-  file: string,
-  layer: Protocol.Layer,
-  containingChunk: string | null,
-  role: Specs.NodeFact["role"],
-): Specs.NodeFact {
-  return { id, file, layer, containingChunk, role };
 }
 
 function e3Add(
@@ -691,43 +625,49 @@ function e3ReviewSubmission(
   };
 }
 
-async function e3WithEnvironment<T>(work: () => Promise<T>): Promise<T> {
-  return e2WithFixtureHome(async () => {
-    const home = e2MutableOs.homedir();
-    const updates: NodeJS.ProcessEnv = {
-      HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_COUNT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
-      GIT_AUTHOR_NAME: "ait-test", GIT_AUTHOR_EMAIL: "test@localhost",
-      GIT_COMMITTER_NAME: "ait-test", GIT_COMMITTER_EMAIL: "test@localhost",
-    };
-    const cleared = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "AIT_CORPUS_DIRS"];
-    const prior = new Map([...Object.keys(updates), ...cleared].map((key) => [key, process.env[key]]));
-    Object.assign(process.env, updates); for (const key of cleared) delete process.env[key];
-    try { return await work(); }
-    finally { for (const [key, value] of prior) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    } }
-  });
+async function withVersionWorkspace<T>(work: (base: string) => Promise<T>): Promise<T> {
+  const workspace = createLifecycleWorkspace({ prefix: "ait-versioning-", initializeGit: false });
+  fixtureWorkspaces.push(workspace);
+  const env = isolatedGitEnvironment(workspace.home, { name: "ait-test", email: "test@localhost" });
+  delete env.AIT_CORPUS_DIRS;
+  const previous = new Map<string, string | undefined>();
+  for (const key of new Set([...Object.keys(process.env), ...Object.keys(env)])) {
+    const value = env[key];
+    if (process.env[key] === value) continue;
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const originalHome = e2MutableOs.homedir;
+  Object.defineProperty(e2MutableOs, "homedir", { value: () => workspace.home });
+  syncBuiltinESMExports();
+  try {
+    return await work(workspace.project.cwd);
+  } finally {
+    Object.defineProperty(e2MutableOs, "homedir", { value: originalHome });
+    syncBuiltinESMExports();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
 interface E3Fixture {
   base: string; project: Protocol.ProjectContext; baseline: Specs.MutationSnapshot; startBytes: Buffer;
 }
 
-async function e3OpenFixture(options: { git?: boolean } = {}): Promise<E3Fixture> {
-  const fixture = await e2InitializeHistoricalGraphOne();
+async function e3OpenFixture(base: string, options: { git?: boolean } = {}): Promise<E3Fixture> {
+  const fixture = await e2InitializeHistoricalGraphOne(base);
   const startBytes = Buffer.from("export const value = 'version-start';\r\n// 原字节  \r\n", "utf8");
-  fs.mkdirSync(path.join(fixture.base, "src"), { recursive: true });
-  fs.writeFileSync(path.join(fixture.base, e3IMPL_ARTIFACT), startBytes);
+  writeFile(base, e3IMPL_ARTIFACT, startBytes);
   if (options.git !== false) {
-    fs.writeFileSync(path.join(fixture.base, ".gitignore"), "project-docs/\n");
+    writeFile(base, ".gitignore", "project-docs/\n");
     initRepo(fixture.base); gitCommitAll(fixture.base, "original host");
     gitCommitAll(path.dirname(fixture.project.docsRoot), "historical /1 empty baseline");
   } else {
     const docsGit = path.join(path.dirname(fixture.project.docsRoot), ".git");
-    fs.renameSync(docsGit, path.join(mkTmp(), "initialized-docs.git"));
+    fs.renameSync(docsGit, path.join(path.dirname(base), "initialized-docs.git"));
   }
   expect(e3Data(await openVersion({ project: fixture.project, version: e3VERSION }), "open").phase).toBe("empty");
   return { ...fixture, startBytes };
@@ -789,9 +729,7 @@ async function e3Prepare(project: Protocol.ProjectContext, tdd = e3IMPL_FILE, ou
 }
 
 async function e3WriteAndComplete(project: Protocol.ProjectContext, delivery: Awaited<ReturnType<typeof e3Prepare>>, text: string) {
-  const absolute = path.join(project.cwd, delivery.record.target);
-  fs.mkdirSync(path.dirname(absolute), { recursive: true });
-  fs.writeFileSync(absolute, text, "utf8");
+  writeFile(project.cwd, delivery.record.target, text);
   const result = e3Data(await completeGeneration({
     project, generationToken: delivery.token, changedFiles: [delivery.record.target],
   }), "E3 complete generation");
@@ -812,8 +750,8 @@ function e3ReadMergedBinding(root: ProjectRoot, version: string): E3Project.Bind
   return { version, docsCommit, hostCommit, docsAnchor: version };
 }
 
-async function e3LegacyMergedHistory() {
-  const { root } = makeEnv();
+async function e3LegacyMergedHistory(base: string) {
+  const { root } = makeEnv(base);
   const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
   writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
   gitCommitAll(root.root, "E3 repository identities");
@@ -829,21 +767,14 @@ async function e3LegacyMergedHistory() {
       await model.createDocument("prd", "[PRD]-demo", { content: `${PRD_DOC}\n\n历史版本 ${version}\n`, action: "modify", skipContext: true });
       model.confirmLayer("prd");
     }
-    fs.mkdirSync(path.join(root.cwd, "src"), { recursive: true });
-    fs.writeFileSync(path.join(root.cwd, "src", "historical.ts"), `export const version = '${version}';\n`);
-    if (index === 1) fs.writeFileSync(path.join(root.cwd, "src", "later.ts"), "export const later = true;\n");
+    writeFile(root.cwd, "src/historical.ts", `export const version = '${version}';\n`);
+    if (index === 1) writeFile(root.cwd, "src/later.ts", "export const later = true;\n");
     if (index === 2) fs.rmSync(path.join(root.cwd, "src", "later.ts"));
     await vm.versionConfirm(version);
     await versionMerge(root, version);
     bindings.set(version, e3ReadMergedBinding(root, version));
   }
   return { root, project, bindings };
-}
-
-function e3GitBytes(cwd: string, args: string[]): Buffer {
-  const result = spawnSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  if (result.error !== undefined || result.status !== 0) throw new Error(`E3 git bytes failed ${args.join(" ")}: ${String(result.stderr)}`);
-  return Buffer.from(result.stdout);
 }
 
 function e3TrackedTree(cwd: string, commit: string): Map<string, Buffer> {
@@ -917,21 +848,18 @@ function e4ExpectContinuousHistory(project: Protocol.ProjectContext, snapshot: S
   }
 }
 
-async function e4WithEnvironment<T>(work: () => Promise<T>): Promise<T> { return e3WithEnvironment(work); }
-
-async function e4OpenFixture(hostGit = true): Promise<E4Fixture> {
-  const fixture = await e2InitializeHistoricalGraphOne();
+async function e4OpenFixture(base: string, hostGit = true): Promise<E4Fixture> {
+  const fixture = await e2InitializeHistoricalGraphOne(base);
   expect(isOutsideDirectory(e4OriginalRoot, fixture.base)).toBe(true);
   const root: ProjectRoot = { cwd: fixture.base, root: path.join(fixture.base, "project-docs"),
     docs: fixture.project.docsRoot, meta: fixture.project.metaRoot };
-  fs.mkdirSync(path.join(fixture.base, "src"), { recursive: true });
   const startBytes = Buffer.from("module.exports = { value: 'version-start' };\r\n");
-  fs.writeFileSync(path.join(fixture.base, e4IMPL_ARTIFACT), startBytes);
+  writeFile(base, e4IMPL_ARTIFACT, startBytes);
   fs.appendFileSync(path.join(root.root, ".gitignore"),
     ".meta/acceptance/**/plan.local.json\n.meta/acceptance/**/executions/\n");
   gitCommitAll(root.root, "E4 historical /1 empty baseline");
   if (hostGit) {
-    fs.writeFileSync(path.join(fixture.base, ".gitignore"), "project-docs/\ne4-process-events.jsonl\nfail-*\n");
+    writeFile(base, ".gitignore", "project-docs/\ne4-process-events.jsonl\nfail-*\n");
     initRepo(fixture.base); gitCommitAll(fixture.base, "E4 version-start host bytes");
   }
   e4Data(await openVersion({ project: fixture.project, version: e3VERSION, title: "E4 actual lifecycle" }), "open");
@@ -999,8 +927,7 @@ async function e4Prepare(project: Protocol.ProjectContext, tdd = e3IMPL_FILE) {
 }
 
 async function e4WriteReceipt(project: Protocol.ProjectContext, delivery: Pick<Delivery, "record" | "token">, content: string) {
-  const target = path.join(project.cwd, delivery.record.target);
-  fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, content);
+  writeFile(project.cwd, delivery.record.target, content);
   const result = e4Data(await completeGeneration({ project, generationToken: delivery.token,
     changedFiles: [delivery.record.target] }), "real generated bytes receipt");
   if (result.mode !== "result") throw new Error("E4 receipt returned a delivery");
@@ -1232,8 +1159,8 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
 
 describe("unit_version_recovery | explicit artifacts discard and layer reopen", () => {
   it("restores only selected original artifact bytes, deletes a selected new file and keeps the confirmed design", { timeout: 180_000 }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false });
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e3OpenFixture(base, { git: false });
       await e3ConfirmDesign(fixture);
       const implementation = await e3Prepare(fixture.project);
       const originals = e3Data(await readVersionArtifacts({ project: fixture.project, version: e3VERSION }), "selected originals");
@@ -1278,8 +1205,7 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
   });
 
   it("initializes /2, corrects a child design under an unchanged confirmed clause, and restores each artifact owner separately", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const base = mkTmp();
+    await withVersionWorkspace(async (base) => {
       const { context: project, specificationState } = e4Data(await initializeProject({ cwd: base, name: "direct_artifacts",
         entrypoint: versioningEntrypoint() }), "initialize a fresh project");
       expect(specificationState).toBe("empty");
@@ -1376,8 +1302,8 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
   });
 
   it("discards the working round and permits a new same-number round whose old discussion and generation tokens stay invalid", { timeout: 180_000 }, async () => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false }), project = fixture.project;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e3OpenFixture(base, { git: false }), project = fixture.project;
       const baseline = e2LoadedStorage(fixture.baseline), oldRequest = await e3ConfirmDesign(fixture);
       const delivery = await e3Prepare(project);
       await e3WriteAndComplete(project, delivery, "export const discardMe = true;\n");
@@ -1420,8 +1346,8 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
   });
 
   it.each(["prd", "fsd", "tdd"] as const)("reopens %s from generated TDD confirmation while preserving bodies and invalidating downstream evidence", { timeout: 180_000 }, async (layer) => {
-    await e3WithEnvironment(async () => {
-      const fixture = await e3OpenFixture({ git: false }); await e3ConfirmDesign(fixture);
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e3OpenFixture(base, { git: false }); await e3ConfirmDesign(fixture);
       const delivery = await e3Prepare(fixture.project);
       await e3WriteAndComplete(fixture.project, delivery, "export const value = 'reopen';\n");
       const bodies = treeDigest(path.join(fixture.base, "project-docs", "versions", e3VERSION));
@@ -1449,8 +1375,8 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
 
 describe("unit_version_recovery | actual merged A B C target", () => {
   it("large_pathspec_revert previews and restores real merged A across two repositories", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { root, project } = fixture;
+    await withVersionWorkspace(async (base) => {
+      const fixture = await e4OpenFixture(base), { root, project } = fixture;
       const shared = "large pathspec 目录/shared section " + "segment-".repeat(5);
       const originalPaths = Array.from({ length: 256 }, (_, index) =>
         `${shared}/original ${String(index).padStart(4, "0")} 原态 ${"long-name-".repeat(5)}.bin`);
@@ -1549,8 +1475,8 @@ describe("unit_version_recovery | actual merged A B C target", () => {
   });
 
   it("previews D_A/C_A and restores A itself after B and C, preserving unrelated files", { timeout: 240_000 }, async () => {
-    await e3WithEnvironment(async () => {
-      const { root, project, bindings } = await e3LegacyMergedHistory(), target = bindings.get("v0.1")!;
+    await withVersionWorkspace(async (base) => {
+      const { root, project, bindings } = await e3LegacyMergedHistory(base), target = bindings.get("v0.1")!;
       const docs = e3TrackedTree(root.root, target.docsCommit), host = e3TrackedTree(root.cwd, target.hostCommit!);
       fs.writeFileSync(path.join(root.cwd, "user-untracked.bin"), Buffer.from([0, 255, 8]));
       fs.writeFileSync(path.join(root.root, "user-untracked.txt"), "keep docs\n");

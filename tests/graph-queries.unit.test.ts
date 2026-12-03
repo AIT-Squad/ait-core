@@ -3,11 +3,11 @@ import { describe, expect, it } from "vitest";
 import { resolveSources } from "../src/context/sources.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import { hashChangeBatch, hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
-import { analyzeImpact as contextAnalyzeImpact, buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences } from "../src/new-model/codegen.js";
+import { buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences } from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { projectHistoricalSpecChange, proposeSpecChange, readTestScope } from "../src/specgraph/model.js";
 import { validateSpec } from "../src/new-model/validator.js";
-import { queryImpact, traceImpact } from "../src/specgraph/queries.js";
+import { analyzeImpact, queryImpact, traceImpact } from "../src/specgraph/queries.js";
 
 const VERSION: Protocol.VersionRef = { kind: "version", id: "v0.21" };
 
@@ -1110,7 +1110,7 @@ describe("unit_graph_queries | bounded origin-aware impact", () => {
     expect(impact.afterEdges).not.toContainEqual({ src: UNRELATED, dst: PROVIDER, rel: "depends_on" });
     expect(impact.affected.flatMap((item) => item.reasons).some((reason) =>
       reason.includes('"view":"before"') && reason.includes(UNRELATED))).toBe(true);
-    expect(expectOk(contextAnalyzeImpact({ before, after, changes }), "context impact alias"))
+    expect(expectOk(analyzeImpact({ before, after, changes }), "analyze provider impact"))
       .toEqual(impact);
     expect(expectOk(queryImpact({ before, after, changes }), "repeat provider impact"))
       .toEqual(impact);
@@ -1487,7 +1487,7 @@ describe("unit_graph_queries | actual test coverage deltas", () => {
     const original = JSON.stringify(input);
     const impact = expectOk(queryImpact(input), "same coverage set");
     expect(impact.affected).toEqual([]);
-    expect(expectOk(contextAnalyzeImpact(input), "same coverage Context alias")).toEqual(impact);
+    expect(expectOk(analyzeImpact(input), "analyze the same coverage set")).toEqual(impact);
     expect(JSON.stringify(input)).toBe(original);
 
     const changed = makeRichSnapshot(defaultProject(), { providerVariant: "new" }).snapshot;
@@ -1861,7 +1861,7 @@ describe("unit_graph_queries | continuation source scope and actual active delta
     expect(impact.before).toBe(before.semantic.revision);
     expect(impact.after).toBe(proposal.after.semantic.revision);
     expectFiveFieldReasons(result);
-    expect(expectOk(contextAnalyzeImpact({ before: before.semantic, after: proposal.after.semantic, changes }), "context alias exact scope")).toEqual(impact);
+    expect(expectOk(analyzeImpact({ before: before.semantic, after: proposal.after.semantic, changes }), "analyze actual automatic isolation")).toEqual(impact);
     expect(JSON.stringify([before, changes, proposal.after])).toBe(original);
   });
 
