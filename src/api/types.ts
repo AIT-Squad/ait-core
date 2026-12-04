@@ -216,7 +216,7 @@ export interface LegacyDocumentInput {
   file?: string;
 }
 
-type ControlledInput<T, Request> =
+type ControlledInput<T, Request, Apply extends EvolutionApply = OrdinaryEvolutionApply> =
   | (T & { evolution?: never })
   | (Omit<T, "content" | "action" | "overrides" | "skipContext" | "contextToken"> & {
       content?: never;
@@ -225,10 +225,12 @@ type ControlledInput<T, Request> =
       skipContext?: never;
     } & (
       | { evolution: EvolutionAnalyze & Request; contextToken?: never }
-      | { evolution: EvolutionApply & Request; contextToken: string }
+      | { evolution: Apply & Request; contextToken: string }
     ));
 
 export type DocumentInput = ControlledInput<LegacyDocumentInput, { userRequest?: never }>;
+
+type TddInput = ControlledInput<LegacyDocumentInput, { userRequest?: never }, EvolutionApply>;
 
 export type PrdInput = ControlledInput<Omit<LegacyDocumentInput, "parent">, {
   userRequest: string;
@@ -679,9 +681,10 @@ export interface EvolutionAnalyze {
   decisions?: never;
   graph?: never;
   migration?: never;
+  testInputCorrection?: never;
 }
 
-export type EvolutionApply = {
+type EvolutionApplyFields = {
   protocol: Profile;
   kind: "apply";
   contentMode?: never;
@@ -689,13 +692,35 @@ export type EvolutionApply = {
   includeChunkIds?: string[];
   /** Must match the original analyze selection and context token. */
   includeArtifactPaths?: string[];
+};
+
+type OrdinaryEvolutionApply = EvolutionApplyFields & {
   decisions: Decision[];
   graph: GraphChanges;
   migration?: MigrationDispositions;
+  testInputCorrection?: never;
 } & (
   | { originId?: never; originResolution?: never }
   | { originId: string; originResolution: OriginResolutionInput }
 );
+
+type EmptyGraphChanges = {
+  [Section in keyof GraphChanges]: GraphChanges[Section] extends unknown[]
+    ? []
+    : { [Edit in keyof GraphChanges[Section]]: [] };
+};
+
+type TestInputCorrectionApply = EvolutionApplyFields & {
+  /** These three strings must be nonempty. Only tdd.create accepts this branch. */
+  testInputCorrection: { inputFile: string; testFile: string; reason: string };
+  decisions: [];
+  graph: EmptyGraphChanges;
+  migration?: never;
+  originId?: never;
+  originResolution?: never;
+};
+
+export type EvolutionApply = OrdinaryEvolutionApply | TestInputCorrectionApply;
 
 export interface OriginResolutionInput {
   action: "retain" | "modify" | "delete";
@@ -1195,8 +1220,12 @@ export interface FsdApi {
 export interface TddApi {
   create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>;
   create(input: DocumentInput): R<DocumentResult>;
+  create(input: TddInput): R<DocumentResult>;
   create(
     input: DocumentInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
+  ): R<DocumentResult | ReferencedDiscussion>;
+  create(
+    input: TddInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
   ): R<DocumentResult | ReferencedDiscussion>;
   confirm(): R<LayerConfirmResult>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;

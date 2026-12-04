@@ -622,7 +622,8 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 
 | 结果与执行 | 规约 |
 | --- | --- |
-| `--evolution-file <path>` | 既有UTF-8 JSON载体；current迁移TDD可选includeArtifactPaths密集0/1路径，analyze/apply一致。空/省略兼容，非空分支、完整原carrier及短调用段见下表；不增加flag。 |
+| `--evolution-file <path>` | 现有 UTF-8 JSON 载体。普通 `/2` 活动版可在 apply 中单独提交 `testInputCorrection`。当前迁移 TDD 可选 `includeArtifactPaths`，分析和提交须一致。两个分支的规约与例子见下文。 |
+| apply JSON 的 `testInputCorrection` | 仅当前命令的普通 `/2` 活动版允许。值为 `{inputFile:string,testFile:string,reason:string}`，三项均非空。`inputFile` 是普通根绑定的原件，`testFile` 是同文件 TEST 绑定的外层单测。两个不同路径均相对于项目根并使用正斜杠。`decisions` 及 `graph` 中全部数组为 `[]`。沿用同一根、文件、父级及本次 `--context-token`。迁移、历史处置及非空 `includeArtifactPaths` 与纠正互斥。 |
 | Node映射 | `core.tdd.create` |
 | 成功data | 省略 `contentMode` 或选择 `"inline"` 的 analyze 返回 `{mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}`。apply 返回 `{mode:"written",layer,id,file,chunks,edges,phase,audit?,evolution}`。旧调用的 `evolution` 可省略。 |
 | references 成功结果 | `mode:"discussion-context-references"`，保留 `version`、`layer`、`id`、`parent` 和 `context_token`。完整背景由 `texts` 与有序 `background_refs` 还原，`evolution.sources[].content_ref` 和上游可空的 `before_ref`、`after_ref` 使用同一 UTF-8 字节表。还原方法见 [fsd create](#fsd-create)。 |
@@ -635,6 +636,65 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | 副作用/错误/重试 | 仅活动版本，且 FSD 已确认。继承 PRD 原始诉求，禁止另传 userRequest。analyze 只读，apply 只提交实际增改或空差异。未确认时报 `FSD_NOT_CONFIRMED`。来源或目标绑定缺坏按实际诊断拒绝。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
+
+#### 纠正误登记的测试输入
+
+适用于作为样例输入保留、此前误登记为产品制品的文件。前提是本项目唯一活动版本采用 `ait-specgraph/2`，本轮 PRD 和 FSD 已有效确认，阶段为 `fsd-confirm` 或 `tdd-creating`。选用现行普通 TDD 根及同一份 TDD 的 TEST。父职责必须仍有其他实际实现，且这份 TDD 的有效引用只包含允许解除的归属、覆盖和直接单测前置。
+
+先分析现行设计，再提交独立纠正决定。成功的 `data.mode` 为 `written`，`data.evolution.decisions` 为 `[]`，`data.evolution.staged_deletions` 只列外层 TEST 属主 ID。这一步退出当前图中的整份 TDD、两个制品绑定及对应单元覆盖，仅从父模块移除这一项直接单测前置，保留父模块正文和独立运行项。两个宿主文件在 apply 时均保留原路径和字节。
+
+缺少令牌、混入普通变更或使用其他命令时返回 `USAGE_ERROR`。令牌无效、来源过期、属主或路径不符、文件缺失或不可读、存在不能解除的外部引用时，在写入前拒绝。读取外层 `code` 及 `details.issues`，用 `details.effect="none"` 核对零写入。来源过期后使用当次状态重新分析。
+
+以下两个 PowerShell 7 片段在同一会话中执行，复用[完整调用模板](#完整-powershell-调用模板)中的 `Invoke-Ait`、`Write-JsonUtf8`、`New-EmptyGraphChanges`、`Get-AitSha256` 和 `Read-AitGenerationBundle`，以及后者使用的 `Read-AitTextRef`。`$Version` 取当前轮 `fsd confirm` 成功返回的 `data.version`。`$DraftRoot` 为受管目录之外已创建的草稿目录。在项目根运行。
+
+~~~powershell
+$status = Invoke-Ait @('version', 'status', $Version)
+if ($status.graph_schema -cne 'ait-specgraph/2' -or $status.phase -cnotin @('fsd-confirm', 'tdd-creating')) {
+    throw '需要已确认 FSD 的普通 /2 工作版本'
+}
+$graph = Invoke-Ait @('specgraph', 'export', '--version', $Version)
+$roots = @($graph.specs | Where-Object { $_.type -ceq 'tdd' -and $_.metadata.role -ceq 'root' -and
+    $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
+$roots | Select-Object chunk_id,file,@{Name='inputFile';Expression={$_.metadata.artifact_binding.target}}
+$id = Read-Host '输入误登记设计的现行 TDD 根 ID'
+$selected = @($roots | Where-Object { $_.chunk_id -ceq $id })
+if ($selected.Count -ne 1) { throw '请选择唯一的现行 TDD 根' }
+$root = $selected[0]
+$tests = @($graph.specs | Where-Object { $_.type -ceq 'tdd' -and $_.file -ceq $root.file -and
+    $_.metadata.role -ceq 'test' -and $_.metadata.containingChunk -ceq $root.chunk_id -and
+    $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
+if ($tests.Count -ne 1) { throw '缺少同一份 TDD 的唯一 TEST' }
+$test = $tests[0]
+$inputFile = $root.metadata.artifact_binding.target
+$testFile = $test.metadata.artifact_binding.target
+if (-not $inputFile -or -not $testFile -or $inputFile -ceq $testFile) { throw '两条制品路径须各自唯一' }
+
+$tddArgs = @('tdd', 'create', $root.chunk_id, '--file', $root.file)
+$analyzeFile = Join-Path $DraftRoot 'test-input-analyze.json'
+Write-JsonUtf8 @{protocol='spec-evolution/1'; kind='analyze'} $analyzeFile
+$discussion = Invoke-Ait ($tddArgs + @('--evolution-file', $analyzeFile))
+if ($discussion.mode -cne 'discussion-context' -or $discussion.version -cne $Version -or
+    $discussion.evolution.scope.root_id -cne $root.chunk_id -or $discussion.evolution.scope.file -cne $root.file) {
+    throw '讨论与所选版本及规格文件不符'
+}
+Write-JsonUtf8 $discussion (Join-Path $DraftRoot 'test-input-context.json')
+Write-Host "保留 $inputFile，退役 $testFile"
+$reason = Read-Host '完整阅读本次讨论并核对两条绑定后，输入明确批准的纠正原因'
+if ([string]::IsNullOrWhiteSpace($reason)) { throw '缺少纠正理由' }
+$inputBeforeSha = Get-AitSha256 ([IO.File]::ReadAllBytes((Join-Path (Get-Location).Path $inputFile)))
+$applyFile = Join-Path $DraftRoot 'test-input-apply.json'
+Write-JsonUtf8 @{
+    protocol='spec-evolution/1'; kind='apply'; decisions=@(); graph=(New-EmptyGraphChanges)
+    testInputCorrection=@{inputFile=$inputFile; testFile=$testFile; reason=$reason}
+} $applyFile
+$written = Invoke-Ait ($tddArgs + @('--evolution-file', $applyFile, '--context-token', $discussion.context_token))
+$staged = @($written.evolution.staged_deletions)
+if ($written.mode -cne 'written' -or $staged.Count -ne 1 -or $staged[0] -cne $test.chunk_id) {
+    throw '受理结果缺少预期的外层 TEST 退役义务'
+}
+~~~
+
+完成本轮其余 TDD 待办后，继续执行[外层 TEST 的删除交付与回执](#外层-test-的删除交付与回执)。新的验收计划从本版 `acceptance show` 的 `data.layered.required_runs` 取得。已退出的 TEST 不再运行，父模块的独立运行项仍须实际通过。已合入旧版的图和验收记录按旧版 ID 查询。
 
 #### tracked-unowned：原文件先讨论，再建立 TDD
 
@@ -837,7 +897,7 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 | --- | --- |
 | `<ownerChunkId>` | 必填。由同版 `specgraph export --version <v>` 取得文件绑定节点的 `chunk_id`。`/2` 接受普通 TDD 根、FSD 模块 TEST 或 TDD 单测 TEST。可生成的原图工作版本仍传普通或测试 TDD 的真实根 ID。退役传该次已批准的实际旧属主。 |
 | `--version <v>` | 可省略，默认项目唯一活动版本。显式提供时须为同一个活动版本。 |
-| `--artifact-action delete` | 省略时准备普通写入交付。唯一可显式传入的值为 `delete`，用于已批准退役的原文件绑定。 |
+| `--artifact-action delete` | 省略时准备普通写入交付。唯一可显式传入的值为 `delete`，用于已批准退役的原文件绑定。测试输入纠正使用 `tdd create` 成功返回的 `data.evolution.staged_deletions` 中的外层 TEST ID。保留的输入文件只参加原件字节核对。 |
 | `--content-mode <inline\|references>` | 可省略，默认 `inline`，交付原完整正文。具备 `context_references:1` 时可选 `references`，交付文件改用 UTF-8 JSON。缺值、空值、未知值或重复该选项均为 `USAGE_ERROR`。 |
 
 | 结果与执行 | 规约 |
@@ -855,7 +915,7 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 输出固定为文件。命令组装并登记交付。宿主核对指针的实际 `bytes`、`sha256` 后完整读取载体，引用模式先还原正文，再核对 `Current target artifact` 中的 `target_file` 和 `state`。`loaded` 包含原文，`absent` 允许新建，`unreadable` 停止生成。非法输入为 `USAGE_ERROR`。不存在的 `/2` 属主为 `MISSING_ENDPOINT`，旧根未命中为 `TDD_NOT_FOUND`。非法属主角色、缺绑定、目标设计失效分别检查 `SPEC_INVALID`、`TARGET_FILE_MISSING`、`TDD_NOT_CONFIRMED`。同一目标再次成功交付后，旧令牌失效。 |
 
-pending-origin的write/delete均拒绝且无generation_token；只有真实旧 TDD 经显式原来源处置或迁移退役、形成唯一已批准的旧制品绑定并完成 TDD 确认后，才可显式准备删除交付。bundle完整包含旧TDD/TEST、原PRD与祖先和路径依赖公共接口。退役所需原来源缺失时报 `SOURCE_MISSING`；不能用当前裸 hash 伪填，必须有真实原设计、绑定与字节依据。
+待处置的 `pending-origin` 在决定获批前无法取得写入或删除令牌。批准的旧来源处置、迁移退役和测试输入归属纠正，都以本版有效 TDD 确认为删除交付前提。删除包包含真实旧设计、必要上游和依赖契约、批准决定及唯一目标现状。所需原来源缺失时报 `SOURCE_MISSING`。
 
 #### 核验引用交付文件并还原完整正文
 
@@ -921,12 +981,49 @@ ait codegen receipt --generation-token <token> [--artifact-action delete]
 | --- | --- |
 | Node映射 | `core.generation.registerReceipt` |
 | 成功data | 普通回执为 `{version:string,target_file:string,bundle_sha256:string,artifact_sha256:string,generated_at:string}` 加真实属主。删除回执为 `{version:string,target_file:string,bundle_sha256:string,artifact_action:"delete",artifact_state:"absent",before_artifact_sha256:string,deleted_at:string}` 加原属主。 |
-| 结果属主 | `/2` 返回 `owner_chunk_id`、`owner_file`、`owner_kind`。普通根还返回 `tdd_root`，两类 TEST 省略；旧绑定返回该版真实 `tdd_root`。 |
+| 结果属主 | `/2` 返回 `owner_chunk_id`、`owner_file`、`owner_kind`。普通根还返回 `tdd_root`，两类 TEST 省略。纠正分支的删除回执使用外层 `tdd-test` 的原身份。旧图返回该版真实 `tdd_root`。 |
 | 登记准入 | 普通写入和退役均要求唯一活动版本，且该版本的 TDD 层已有效确认。AIT 先核对活动版本和阶段，再核对令牌属于该版本的有效交付。 |
 | 版本和阶段错误 | 有效输入下，无活动版本返回 `NO_ACTIVE_VERSION`，多个活动版本返回 `ACTIVE_VERSION_CONFLICT`，活动版本的 TDD 层未有效确认返回 `TDD_NOT_CONFIRMED`。这些错误在读取生成正文或核验制品前返回，回执未登记。基线、已合入版本或已被替换的交付令牌按现有令牌错误拒绝。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 普通回执以实际文件字节计算 SHA-256，删除回执核实该路径不存在。相同有效令牌与相同目标结果可重复登记。令牌无效、范围不匹配或动作不符时查看 `GENERATION_INVALID` 或旧格式的 `GENERATION_TOKEN_INVALID`。交付失效可返回 `STALE_INPUT` 或旧格式的 `GENERATION_TOKEN_STALE`。来源和制品问题保留实际诊断，例如 `GENERATION_SPEC_CHANGED`、`GENERATION_ARTIFACT_MISSING`、`GENERATION_ARTIFACT_UNREADABLE` 或 `GENERATION_ARTIFACT_CHANGED`。仍符合生成条件时，按具体诊断处理，再使用当前版本的交付登记。 |
+
+#### 外层 TEST 的删除交付与回执
+
+延续 [tdd create 的纠正示例](#纠正误登记的测试输入)，先完成本版其他 TDD 待办。以下调用用受理结果中的外层 TEST ID 准备删除，并核对实际文件和回执。示例选择引用交付，需具备 `context_references:1`。
+
+~~~powershell
+$policy = Invoke-Ait @('version', 'status', '--capabilities')
+if ($policy.capabilities.context_references -ne 1) { throw '当前安装未报告引用交付能力' }
+$confirmedTdd = Invoke-Ait @('tdd', 'confirm')
+if ($confirmedTdd.version -cne $Version -or $confirmedTdd.phase -cne 'tdd-confirm') {
+    throw 'TDD 确认与本次活动版不符'
+}
+$delivery = Invoke-Ait @('codegen', 'prepare', $staged[0], '--version', $Version,
+    '--artifact-action', 'delete', '--content-mode', 'references')
+if ($delivery.version -cne $Version -or $delivery.owner_kind -cne 'tdd-test' -or
+    $delivery.owner_chunk_id -cne $test.chunk_id -or $delivery.owner_file -cne $discussion.evolution.scope.file -or
+    $delivery.artifact_action -cne 'delete' -or $delivery.target_file -cne $testFile -or
+    $delivery.target_file -ceq $inputFile) { throw '删除交付的版本、属主、动作或目标不符' }
+$bundle = Read-AitGenerationBundle $delivery
+Write-Host $bundle
+$approvedTarget = Read-Host '完整阅读交付后，输入其中唯一的删除路径以执行该文件删除'
+if ($approvedTarget -cne $delivery.target_file) { throw '删除路径与交付不符' }
+Remove-Item -LiteralPath $delivery.target_file -ErrorAction Stop
+$receipt = Invoke-Ait @('codegen', 'receipt', '--generation-token', $delivery.generation_token,
+    '--artifact-action', 'delete')
+if ($receipt.version -cne $Version -or $receipt.owner_chunk_id -cne $test.chunk_id -or
+    $receipt.owner_file -cne $delivery.owner_file -or $receipt.owner_kind -cne 'tdd-test' -or
+    $receipt.target_file -cne $testFile -or $receipt.artifact_state -cne 'absent' -or
+    $receipt.bundle_sha256 -cne $delivery.sha256 -or
+    $receipt.before_artifact_sha256 -cne $delivery.before_artifact_sha256) { throw '删除回执与本次交付不符' }
+if ((Get-AitSha256 ([IO.File]::ReadAllBytes((Join-Path (Get-Location).Path $inputFile)))) -cne $inputBeforeSha) {
+    throw '保留输入的原字节已改变'
+}
+$receipt
+~~~
+
+登记后用 `ait codegen verify --version <v>` 检查整版回执。为新的 `required_runs` 登记计划，再执行 `version confirm`。最终确认核对保留输入的实际原字节、外层 TEST 的有效删除回执及本轮所有必需运行。已合入的历史版本仍可查当时的绑定和验收结果。
 
 ### `codegen verify`
 
@@ -1391,6 +1488,7 @@ ait repos show
 | --- | --- |
 | Evolution analyze | {protocol:'spec-evolution/1',kind:'analyze',contentMode?,userRequest?,includeChunkIds?,includeArtifactPaths?,originId?}。`contentMode` 可取 `inline` 或 `references`，默认 `inline`。PRD 的 `userRequest` 为必填原始自由文本，无需提供待修改的条目 ID。FSD/TDD/decompose 继承原诉求，输入中禁止 `userRequest`。analyze 只读，禁止 graph、decisions、migration 及 `--context-token`。 |
 | Evolution apply | {protocol:'spec-evolution/1',kind:'apply',userRequest?,includeChunkIds?,includeArtifactPaths?,decisions,graph,migration?,originId?,originResolution?}；顶层命令传同次讨论的 `context_token`。apply 对象省略 `contentMode`。已有块只提交真实 `modify`，新增块才用 `add`。其余块继承最新已接受正文、身份和关联，可提交 `decisions:[]`。 |
+| 测试输入纠正 apply | 普通 `/2` 活动版仅 `tdd create` 受理。apply JSON 包含 `testInputCorrection:{inputFile,testFile,reason}`、`decisions:[]` 及所有数组为空的 `graph`，随同一讨论的 `--context-token` 提交。省略 `userRequest`、`migration`、`originId`、`originResolution` 和 `contentMode`。`includeArtifactPaths` 省略或为 `[]`。 |
 | 原来源配对 | originId为同版本真实po-身份；仅下层analyze/apply。originResolution={action:"retain"\|"modify"\|"delete"}只在origin apply必填；无缺省动作，普通current/analyze/PRD禁止。 |
 | 原来源结果 | pending_origins项含{id,status:"pending-origin",version,source_revision,slice_id,root_id,file,layer,document_sha256,isolation,chunks,artifact,caused_by}；完整字段/UTF-8 range 见本页后文。origin_edges每项含origin_id/version/source_revision/src/dst/rel，不是另一种边。 |
 | Decision | add:{id,action:'add',reason,content,placement:{file,after_chunk:string\|null}}。普通 modify:{id,action:'modify',reason,content,before_hash?,placement?}。提交变化后的完整 chunk。省略 `placement` 时保留原位置。普通修改可省略 `before_hash`，core 以本次令牌绑定的讨论来源核对前态。显式传入时按相同 ID 取 `evolution.required_decisions[].before_hash`。迁移和原来源处置的前态要求见各自命令。 |
@@ -1506,6 +1604,15 @@ type GraphChanges = {
   tests:{set:TestBinding[];remove:string[]};
   interfaces:{set:InterfaceBinding[];remove:{boundary_chunk:string;symbol:string}[]};
   uses:{set:DependencyUse[];remove:{consumer_chunk:string;provider_chunk:string;symbol:string}[]}
+};
+type TestInputCorrectionApply = {
+  protocol:'spec-evolution/1';kind:'apply';
+  testInputCorrection:{inputFile:string;testFile:string;reason:string};
+  includeChunkIds?:string[];includeArtifactPaths?:[];
+  decisions:[];
+  graph:{nodes:{set:[];remove:[]};add:[];remove:[];
+    artifacts:{set:[];remove:[]};tests:{set:[];remove:[]};
+    interfaces:{set:[];remove:[]};uses:{set:[];remove:[]}}
 };
 type EvolutionApplied = {
   protocol:'spec-evolution/1';revision:string;
@@ -1915,7 +2022,7 @@ $merged
 
 `delivery-tasks.json` 是调用方清单，每项的 `id` 是真实文件属主。从同版图的 `artifact_binding.owner` 选择普通根、模块验收或单测，结合核验发现判断需生成的文件。普通写入省略 `artifactAction`，仅已批准的旧绑定显式使用 `"delete"`。列出本轮实际需要生成的实现与测试制品；经现行依据核验可复用的制品使用复用记录。无需生成或删除时清单为 `[]`，最终仍核验全部回执及 TEST。
 
-删除制品的额外步骤：在已批准退役绑定后执行codegen prepare <旧TDD根> --artifact-action delete，完整核验交付，宿主只删除该target_file，然后codegen receipt --generation-token <本次实际token> --artifact-action delete。删除后确认旧路径不存在；core不会替宿主删除未知文件。
+删除制品时，在本版 TDD 确认后执行 `codegen prepare <批准的旧属主 ID> --artifact-action delete`。旧图填写其原 TDD 根，测试输入纠正填写受理结果中的外层 TEST ID。完整核验并阅读交付，只删除 `target_file`，随后用本次实际令牌执行 `codegen receipt --generation-token <token> --artifact-action delete`。
 
 主动回退先用 `ait version revert <version> --preview [--rollback-file <同 scope.json>]` 核对范围，保存真实 fingerprint；执行同一 version/scope 时加 `--confirm`，可选传 `--expected-fingerprint <实际 fingerprint>`。失败核对公开状态及真实 details，不自动再次执行。完整示例见后文。
 

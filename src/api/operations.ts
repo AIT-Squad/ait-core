@@ -4,8 +4,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { isLegalChunkId } from "../doc-model/chunk-parser.js";
-import { VersionMetaSchema, type VersionMeta, type Specs } from "../doc-model/schemas.js";
-import { ensureWithin, normalizePath } from "../foundation/io.js";
+import { VersionMetaSchema, type IndexedView, type VersionMeta, type Specs } from "../doc-model/schemas.js";
+import { ensureWithin, normalizePath, readBytes } from "../foundation/io.js";
 import { reportProgress } from "../foundation/progress.js";
 import { ProjectRootError, resolveProjectRoot, type ProjectRoot } from "../foundation/root.js";
 import { loadModel } from "../foundation/yaml.js";
@@ -21,7 +21,7 @@ import { configureAcceptanceWithObservation } from "../evidence/acceptance-plann
 import * as Generation from "../orchestration/generation-receipts.js";
 import { readSpecSnapshot, readMutationSnapshot, readSpecRoutingFact } from "../specgraph/snapshot.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
-import { artifactOwnerKind } from "../specgraph/model-queries.js";
+import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
 import type { ProjectInitResult } from "../init/init-manager.js";
 
 class UsageError extends Error {
@@ -155,9 +155,14 @@ const originResolution = z.object({ action: z.enum(["retain", "modify", "delete"
 const artifactProjectPath = nonemptyString.refine((value) => !value.includes("\0") && !value.includes("\\") &&
   !value.startsWith("/") && !/^[a-z]:/i.test(value) &&
   value.split("/").every((part) => part !== "" && part !== "." && part !== ".."), "制品路径须为规范项目相对路径");
+const testInputCorrection = z.object({
+  inputFile: artifactProjectPath,
+  testFile: artifactProjectPath,
+  reason: nonemptyString,
+}).strict();
 const evolution = z.discriminatedUnion("kind", [
   z.object({ protocol: z.literal("spec-evolution/1"), kind: z.literal("analyze"), contentMode: contentMode.optional(), userRequest: nonemptyString.optional(), includeChunkIds: z.array(nonemptyString).optional(), includeArtifactPaths: z.array(artifactProjectPath).max(1).optional(), originId: originId.optional() }).strict(),
-  z.object({ protocol: z.literal("spec-evolution/1"), kind: z.literal("apply"), userRequest: nonemptyString.optional(), includeChunkIds: z.array(nonemptyString).optional(), includeArtifactPaths: z.array(artifactProjectPath).max(1).optional(), decisions: z.array(decision), graph: graphChanges, migration: migrationDispositions.optional(), originId: originId.optional(), originResolution: originResolution.optional() }).strict(),
+  z.object({ protocol: z.literal("spec-evolution/1"), kind: z.literal("apply"), userRequest: nonemptyString.optional(), includeChunkIds: z.array(nonemptyString).optional(), includeArtifactPaths: z.array(artifactProjectPath).max(1).optional(), decisions: z.array(decision), graph: graphChanges, testInputCorrection: testInputCorrection.optional(), migration: migrationDispositions.optional(), originId: originId.optional(), originResolution: originResolution.optional() }).strict(),
 ]).superRefine((value, context) => {
   if (Object.hasOwn(value, "originId") && value.originId === undefined) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ["originId"], message: "originId must be present or omitted, not undefined" });
@@ -168,6 +173,20 @@ const evolution = z.discriminatedUnion("kind", [
   }
 });
 type ParsedEvolutionApply = Extract<z.output<typeof evolution>, { kind: "apply" }>;
+
+function validateCorrectionInput(operation: string, input: ParsedEvolutionApply): void {
+  if (input.testInputCorrection === undefined) return;
+  if (operation !== "tdd.create" || input.migration !== undefined || input.originId !== undefined ||
+      input.originResolution !== undefined || (input.includeArtifactPaths?.length ?? 0) > 0) {
+    throw new UsageError("testInputCorrection仅允许当前普通TDD提交");
+  }
+  const { graph } = input;
+  if ([input.decisions, graph.add, graph.remove, graph.nodes.set, graph.nodes.remove, graph.artifacts.set,
+    graph.artifacts.remove, graph.tests.set, graph.tests.remove, graph.interfaces.set, graph.interfaces.remove,
+    graph.uses.set, graph.uses.remove].some((items) => items.length > 0)) {
+    throw new UsageError("testInputCorrection须单独提交，decisions及graph的全部数组须为空");
+  }
+}
 const evolvedDocument = documentInput.extend({ evolution: evolution.optional() });
 const evolvedPrd = prdInput.extend({ evolution: evolution.optional() });
 const evolvedDecompose = decomposeInput.extend({ evolution: evolution.optional() });
@@ -748,6 +767,43 @@ function originalDecisionSource(snapshot: Pick<Specs.Snapshot, "continuation" | 
     return rejected("SOURCE_INVALID", "Origin chunks do not match the complete original document");
   }
   return { origin, slice, document, chunks };
+}
+
+async function bindTestInputCorrection(snapshot: Layers.LayerApplyFacts, file: Protocol.SpecFile, id: Protocol.ChunkId,
+  correction: NonNullable<ParsedEvolutionApply["testInputCorrection"]>): Promise<NonNullable<Specs.ChangeSet["testInputCorrection"]>> {
+  const location = { file, chunk: id, field: "testInputCorrection" };
+  if (snapshot.graphSchema !== "ait-specgraph/2" || snapshot.version.kind !== "version" || snapshot.migration !== undefined) {
+    return take(Layers.lifecycleFailure<never>("MUTATION_CONFLICT", "Test input correction requires an active ordinary direct-TEST version", location));
+  }
+  const members = snapshot.chunks.filter((chunk) => chunk.file === file);
+  const roots = members.filter((chunk) => artifactOwnerKind(chunk) === "tdd-root");
+  const tests = members.filter((chunk) => chunk.role === "test");
+  const [root] = roots, [test] = tests;
+  if (roots.length !== 1 || root?.id !== id || tests.length !== 1 || test === undefined || test.layer !== "tdd" || test.containingChunk !== root.id) {
+    return take(Layers.lifecycleFailure<never>("SPEC_INVALID", "Correction requires the current TDD root and its unique TEST", location));
+  }
+  const normalBinding = take(directArtifactFacts(snapshot, root)).binding;
+  const testBinding = take(directArtifactFacts(snapshot, test)).binding;
+  if (normalBinding.target !== correction.inputFile || testBinding.target !== correction.testFile) {
+    return take(Layers.lifecycleFailure<never>("MUTATION_CONFLICT", "Correction paths must match the current TDD root and TEST bindings", location));
+  }
+  const scope = { root: snapshot.project.cwd };
+  const readSha = async (binding: Specs.ArtifactBinding): Promise<Protocol.Sha256> => {
+    const observed = take(await readBytes({ scope, path: binding.target }));
+    if (observed.state === "absent") {
+      return take(Layers.lifecycleFailure<never>("SOURCE_MISSING", "Correction source file is missing: " + binding.target,
+        { ...location, file: binding.target, chunk: binding.owner }));
+    }
+    if (observed.state === "unreadable") {
+      return take(Layers.lifecycleFailure<never>("READ_FAILED", observed.issue.message,
+        { issues: [{ ...observed.issue, chunk: binding.owner }] }));
+    }
+    return observed.sha256;
+  };
+  const inputSha256 = await readSha(normalBinding);
+  const testSha256 = await readSha(testBinding);
+  return { owner: root.id, inputFile: normalBinding.target, inputSha256,
+    testOwner: test.id, testFile: testBinding.target, testSha256, reason: correction.reason };
 }
 
 function toChanges(snapshot: Layers.LayerApplyFacts, file: string, input: ParsedEvolutionApply,
@@ -1364,8 +1420,12 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       if (operation === "delivery.prepare") legacyGenerationVersion(root, (parsed as Public.DeliveryPrepareInput).version);
       return rejected("USAGE_ERROR", "ownerChunkId requires a Node specification graph");
     }
-    if (operation === "tdd.create" && (parsed as z.output<typeof evolvedDocument>).evolution?.includeArtifactPaths?.length) {
-      throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
+    if (operation === "tdd.create") {
+      const evolution = (parsed as z.output<typeof evolvedDocument>).evolution;
+      if (evolution?.kind === "apply" && evolution.testInputCorrection !== undefined) {
+        return rejected("MUTATION_CONFLICT", "Test input correction requires an active ordinary direct-TEST version");
+      }
+      if (evolution?.includeArtifactPaths?.length) throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
     }
     return null;
   }
@@ -1491,6 +1551,9 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       }
     }
     const changes = toChanges(snapshot, file, evolving, original);
+    if (evolving.testInputCorrection !== undefined) {
+      changes.testInputCorrection = await bindTestInputCorrection(snapshot, file, id, evolving.testInputCorrection);
+    }
     execution.effectsPossible = true;
     const result = await Layers.applyLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes, ...options }, context);
     // Only the ordinary apply owner reports a blocked target in this specification file.
@@ -1508,7 +1571,9 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
         .map((decision) => ({ id: decision.id, action: decision.action })),
       pending: projectPending(after, context.working === null ? applied.pending
         : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING"), changes),
-      staged_deletions: stagedDeletionRoots(after).filter((root) => !beforeDeletions.has(root)),
+      staged_deletions: changes.testInputCorrection === undefined
+        ? stagedDeletionRoots(after).filter((owner) => !beforeDeletions.has(owner))
+        : [changes.testInputCorrection.testOwner],
       ...migrationSnapshotProjection(context),
       ...("kind" in context ? indexedPendingOrigins(after) : optionalPendingOrigins(context.current.semantic)),
     };
@@ -1544,6 +1609,7 @@ function controlledInput(operation: string, input: unknown): object {
         if (["content", "action", "overrides", "skipContext"].some((key) => Object.hasOwn(value, key))) throw new UsageError("evolution不能与旧正文或绕过参数混用");
         if (value.evolution.kind === "apply" && value.contextToken === undefined || value.evolution.kind === "analyze" && Object.hasOwn(value, "contextToken"))
           throw new UsageError("evolution分支与contextToken不匹配");
+        if (value.evolution.kind === "apply") validateCorrectionInput(operation, value.evolution);
         if (operation === "prd.create" ? value.evolution.userRequest === undefined : Object.hasOwn(value.evolution, "userRequest"))
           throw new UsageError("userRequest仅PRD分析与提交必填，后层禁止另传");
         if (operation === "prd.create" && (Object.hasOwn(value.evolution, "originId") || Object.hasOwn(value.evolution, "originResolution")))
@@ -1951,11 +2017,46 @@ function publicReceiptOwnerIdentity(artifact: Pick<Specs.ArtifactResolution, "ow
     : { ...common, owner_kind: kind };
 }
 
+/** Find the ordinary change carrying the confirmed TEST's pre-correction document. */
+async function confirmedTestInputCorrection(view: IndexedView, owner: Protocol.ChunkId) {
+  const { project, version, history } = view;
+  if (version.kind !== "version" || view.graph.graphSchema !== "ait-specgraph/2" ||
+      !history?.batches.some(({ changes }) => changes.testInputCorrection?.testOwner === owner)) return undefined;
+  const meta = readVersion({ cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot,
+    meta: project.metaRoot }, version.id);
+  if (merged(meta) || meta.lifecycle?.mutationRevision !== view.mutationRevision) {
+    return rejected("STALE_INPUT", "The TEST correction differs from the active version");
+  }
+  const batches = take(Lifecycle.effectiveVersionBatches({ meta, history }));
+  const matches = batches.filter(({ changes }) => changes.testInputCorrection?.testOwner === owner);
+  if (matches.length === 0) return undefined;
+  if (matches.length !== 1) return rejected("TARGET_NOT_UNIQUE", "The TEST has multiple effective input corrections");
+  const batch = matches[0]!;
+  const correction = batch.changes.testInputCorrection!;
+  const root = batch.changes.decisions.find(({ id }) => id === correction.owner);
+  if (batch.validation.stage !== "tdd" || root?.action !== "delete") {
+    return rejected("SOURCE_INVALID", "The approved correction has no original TDD document");
+  }
+  const working = take(await Lifecycle.readLayerWorkingState({ project, version: version.id }, view));
+  const identities = take(await Lifecycle.readLayerConfirmations({ project, version: version.id, layer: "tdd", projection: "identities" }, view));
+  const verified = new Set(identities.map(({ id }) => id));
+  const confirmations = working?.state.confirmations?.filter(({ id, changes }) =>
+    verified.has(id) && changes.some((change) => change.id === batch.id)) ?? [];
+  const index = history.batches.findIndex(({ id }) => id === batch.id);
+  const confirmed = confirmations.find(({ beforeIndex }) => beforeIndex === index) ?? confirmations[0];
+  if (confirmed === undefined) return undefined;
+  const revision = confirmed.beforeIndex === index ? confirmed.beforeRevision
+    : history.batches[index - 1]?.candidateSemanticRevision;
+  if (revision === undefined) return rejected("SOURCE_MISSING", "The confirmed correction has no original specification revision");
+  return { batch, correction, root, revision };
+}
+
 async function hasStagedGenerationDeletion(project: Protocol.ProjectContext, requested: string | undefined,
   owner: string): Promise<boolean> {
   const id = requested ?? take(await Lifecycle.readVersionHeader({ project })).version;
   const selected = await readMutationSnapshot({ project, version: { kind: "version", id }, scope: { ids: [], files: [] } });
-  if (selected.ok) return stagedDeletionRoots(selected.data.business).includes(owner);
+  if (selected.ok) return stagedDeletionRoots(selected.data.business).includes(owner) ||
+    await confirmedTestInputCorrection(selected.data, owner) !== undefined;
   if (selected.error !== "This working version uses the original full-text revision projection") return false;
   return stagedDeletionRoots(take(await readSpecSnapshot({ project, version: { kind: "version", id } }))).includes(owner);
 }
@@ -1982,6 +2083,32 @@ Promise<{ identity: Public.ArtifactOwnerIdentity; sourceFile: string }> {
     }
     if (observed.code !== "MIGRATION_REQUIRED" &&
         observed.error !== "This working version uses the original full-text revision projection") take(observed);
+  } else if (record.owner !== undefined && record.tdd === undefined && file.startsWith("tdd/")) {
+    const indexed = await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } });
+    if (indexed.ok) {
+      const view = indexed.data;
+      const approved = await confirmedTestInputCorrection(view, requestedOwner);
+      if (approved !== undefined) {
+        const { batch, correction, root, revision } = approved;
+        if (view.revision !== record.sourceRevision || root.before.file !== file || correction.testFile !== record.target ||
+            correction.testSha256 !== record.beforeArtifactSha256) {
+          return rejected("SOURCE_INVALID", "Delivery does not match the approved original TEST");
+        }
+        const original = take(await Lifecycle.readVersionChangeSource({ project, version: version.id, current: view,
+          revision, files: [file] }));
+        const document = original.documents.find((entry) => entry.file === file);
+        const owner = original.chunks.find((chunk) => chunk.id === requestedOwner && chunk.file === file);
+        if (document?.sha256 !== root.before.documentSha256 || owner === undefined ||
+            owner.containingChunk !== correction.owner || artifactOwnerKind(owner) !== "tdd-test" ||
+            !original.artifacts.some((binding) => binding.owner === owner.id && binding.tdd === undefined && binding.target === record.target)) {
+          return rejected("SOURCE_INVALID", "The original change differs from the registered TEST and its document");
+        }
+        // The ordinary change record contains the pre-correction Markdown after it exits the working tree.
+        const sourceFile = ensureWithin(project.metaRoot, path.join("changes", batch.id + ".yaml"));
+        return { identity: publicReceiptOwnerIdentity({ owner: owner.id, ownerFile: file, ownerKind: "tdd-test" }, view.graph.graphSchema), sourceFile };
+      }
+    } else if (indexed.code !== "MIGRATION_REQUIRED" &&
+        indexed.error !== "This working version uses the original full-text revision projection") take(indexed);
   }
   const current = take(await readSpecSnapshot({ project, version }));
   const source = record.artifactAction === "delete"

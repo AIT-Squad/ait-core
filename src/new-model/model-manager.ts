@@ -1147,6 +1147,14 @@ function parseApplyInput(value: unknown): Protocol.Result<{
     });
   }
   const originId = scopeOriginId(token.data.scope);
+  if (changes.data.testInputCorrection !== undefined &&
+      (layer.data !== "tdd" || token.data.scope.kind !== "tdd" || originId !== undefined ||
+        includeArtifactPaths.data.length > 0 || changes.data.migration !== undefined || changes.data.continuation !== undefined ||
+        changes.data.decisions.length > 0 || graphChanged(changes.data))) {
+    return lifecycleFailure("MUTATION_CONFLICT", "A test input correction must be the only decision for a current TDD discussion", {
+      file: token.data.scope.file, field: "changes.testInputCorrection",
+    });
+  }
   if (originId === undefined ? changes.data.continuation !== undefined
     : changes.data.continuation?.originId !== originId || token.data.origin?.originId !== originId) {
     return lifecycleFailure("USAGE_ERROR", "Origin scope and the single continuation decision must match", { field: "input.changes.continuation" });
@@ -3135,7 +3143,7 @@ function graphChanged(changes: Specs.ChangeSet): boolean {
 }
 
 /** Select current business sources, without treating an explicit keep as a change. */
-function exactLayerEvidenceChanges(before: LayerApplyFacts, after: LayerApplyFacts): {
+function exactLayerEvidenceChanges(before: LayerApplyFacts, after: LayerApplyFacts, changes: Specs.ChangeSet): {
   ids: Protocol.ChunkId[];
   graphChanged: boolean;
   affects: (record: EvidenceRecord) => boolean;
@@ -3143,7 +3151,9 @@ function exactLayerEvidenceChanges(before: LayerApplyFacts, after: LayerApplyFac
   const old = new Map(before.chunks.map((chunk) => [chunk.id, chunk]));
   const current = new Map(after.chunks.map((chunk) => [chunk.id, chunk]));
   const changed = new Set<Protocol.ChunkId>(), graphIds = new Set<Protocol.ChunkId>();
-  const graphFacts: ((ids: ReadonlySet<Protocol.ChunkId>) => boolean)[] = [];
+  const graphFacts: ((ids: ReadonlySet<Protocol.ChunkId>, kind: EvidenceRecord["kind"]) => boolean)[] = [];
+  const preservedModuleTests = new Set(changes.testInputCorrection === undefined ? []
+    : changes.graph.testCoverage.set.map(({ test }) => test));
   const targets = new Set<Protocol.ProjectPath>(), files = new Set<Protocol.SpecFile>();
   const value = (chunk: LayerApplyFacts["chunks"][number] | undefined) => chunk === undefined ? null : {
     ...nodeFact(chunk), title: chunk.title, summary: chunk.summary, sha256: chunk.source.sha256,
@@ -3168,7 +3178,8 @@ function exactLayerEvidenceChanges(before: LayerApplyFacts, after: LayerApplyFac
     graphFacts.push((ids) => ids.has(binding.owner));
   });
   delta(before.testCoverage, after.testCoverage, (coverage) => {
-    graphIds.add(coverage.test); graphFacts.push((ids) => ids.has(coverage.test));
+    graphIds.add(coverage.test);
+    graphFacts.push((ids, kind) => ids.has(coverage.test) && (kind !== "generation" || !preservedModuleTests.has(coverage.test)));
   });
   delta(before.interfaceExports, after.interfaceExports, (entry) => {
     graphIds.add(entry.boundary); graphIds.add(entry.definition); graphIds.add(entry.implementation);
@@ -3201,7 +3212,7 @@ function exactLayerEvidenceChanges(before: LayerApplyFacts, after: LayerApplyFac
     const referenced = new Set(record.manifest.sources.filter((source) => source.kind === "chunk" && source.view === "current" &&
       [old.get(source.id), current.get(source.id)].some((chunk) => chunk !== undefined &&
         semanticEqual(source.version, chunk.source.version) && source.sha256 === chunk.source.sha256)).map((source) => source.id));
-    if ([...changed].some((id) => referenced.has(id)) || graphFacts.some((fact) => fact(referenced))) return true;
+    if ([...changed].some((id) => referenced.has(id)) || graphFacts.some((fact) => fact(referenced, record.kind))) return true;
     return record.manifest.sources.some((source) => {
       if (source.view !== "current") return false;
       if (!semanticEqual(source.version, before.version) && !semanticEqual(source.version, after.version)) return false;
@@ -5014,7 +5025,12 @@ function advanceCurrentPending(input: {
     }
   }
   const settled = (issue: Protocol.Issue): boolean => {
-    if (issue.chunk === undefined || issue.file === undefined) return false;
+    if (issue.chunk === undefined) return false;
+    if (input.changes.testInputCorrection !== undefined && discussed.has(issue.chunk) &&
+        activeChunks.get(issue.chunk)?.file === input.scope.file) {
+      return issue.file === undefined || issue.file === input.scope.file;
+    }
+    if (issue.file === undefined) return false;
     const decision = decided.get(issue.chunk);
     const active = activeChunks.get(issue.chunk)?.file === issue.file;
     const original = originalsByChunk.get(issue.file + "\0" + issue.chunk);
@@ -6065,6 +6081,68 @@ export async function prepareDownstreamDiscussion(input: {
     ...(artifact.data === undefined ? {} : { testArtifact: artifact.data }) });
 }
 
+async function checkTestInputCorrection(input: {
+  changes: Specs.ChangeSet;
+  current: LayerApplyFacts;
+  scope: SpecScope;
+  state: LayerWorkingState;
+  discussed: ReadonlySet<Protocol.ChunkId>;
+  downstream: PreparedDownstreamDiscussion | null;
+}): Protocol.AsyncResult<ReadonlySet<Protocol.ChunkId> | undefined> {
+  const { changes, current, scope, state, discussed, downstream } = input;
+  const correction = changes.testInputCorrection;
+  if (correction === undefined) return lifecycleSuccess(undefined);
+  const location = { file: scope.file, chunk: correction.owner, field: "changes.testInputCorrection" };
+  if (current.graphSchema !== "ait-specgraph/2" || !isOrdinaryScope(current, scope) || scope.kind !== "tdd" || downstream === null) {
+    return lifecycleFailure("MUTATION_CONFLICT", "A test input correction requires a current direct-TEST TDD discussion", location);
+  }
+  const members = current.chunks.filter((chunk) => chunk.file === scope.file);
+  const roots = members.filter(({ layer, role, containingChunk }) => layer === "tdd" && role === "root" && containingChunk === null);
+  const tests = members.filter(({ role }) => role === "test");
+  const root = roots[0], test = tests[0];
+  if (roots.length !== 1 || root?.id !== correction.owner || tests.length !== 1 || test?.id !== correction.testOwner ||
+      test.layer !== "tdd" || test.containingChunk !== root.id || members.some(({ id }) => !discussed.has(id))) {
+    return lifecycleFailure("MUTATION_CONFLICT", "A test input correction must select the complete discussed TDD and its own TEST", location);
+  }
+  const parent = current.chunks.find(({ id }) => id === scope.parent);
+  const details = current.edges.filter(({ dst, rel }) => dst === root.id && rel === "details");
+  const confirmations = new Map((state.confirmations ?? []).map((record) => [record.layer, record]));
+  const prd = confirmations.get("prd"), fsd = confirmations.get("fsd");
+  if (parent?.layer !== "fsd" || parent.role !== "responsibility" || details.length !== 1 || details[0]!.src !== parent.id ||
+      prd === undefined || prd.invalidated || fsd === undefined || fsd.invalidated ||
+      state.pending.some(({ code, chunk }) => code === "IMPACT_PENDING" && chunk === parent.id)) {
+    return lifecycleFailure("IMPACT_UNRESOLVED", "A test input correction requires its actual confirmed FSD responsibility", {
+      ...location, chunk: scope.parent,
+    });
+  }
+  const inputBindings = current.artifacts.filter(({ owner }) => owner === root.id);
+  const testBindings = current.artifacts.filter(({ owner }) => owner === test.id);
+  if (inputBindings.length !== 1 || inputBindings[0]!.target !== correction.inputFile ||
+      testBindings.length !== 1 || testBindings[0]!.target !== correction.testFile) {
+    return lifecycleFailure("MUTATION_CONFLICT", "Correction paths must match the two actual current artifact bindings", location);
+  }
+  const testArtifact = downstream.testArtifact;
+  if (testArtifact === undefined || testArtifact.state === "absent") {
+    return lifecycleFailure("SOURCE_MISSING", "The discussed outer test file is missing", { ...location, file: correction.testFile, chunk: test.id });
+  }
+  if (testArtifact.state === "unreadable") {
+    return lifecycleFailure("READ_FAILED", "The discussed outer test file is unreadable", {
+      issues: [testArtifact.issue], file: correction.testFile, chunk: test.id,
+    });
+  }
+  if (testArtifact.target !== correction.testFile || testArtifact.sha256 !== correction.testSha256) {
+    return lifecycleFailure("STALE_INPUT", "The outer test file does not match its observed bytes", { ...location, file: correction.testFile, chunk: test.id });
+  }
+  const preserved = await readBytes({ scope: { root: current.project.cwd }, path: correction.inputFile });
+  if (!preserved.ok) return preserved;
+  if (preserved.data.state === "absent") return lifecycleFailure("SOURCE_MISSING", "The retained test input is missing", { ...location, file: correction.inputFile });
+  if (preserved.data.state === "unreadable") return lifecycleFailure("READ_FAILED", "The retained test input is unreadable", { issues: [preserved.data.issue] });
+  if (preserved.data.sha256 !== correction.inputSha256) {
+    return lifecycleFailure("STALE_INPUT", "The retained test input does not match its observed bytes", { ...location, file: correction.inputFile });
+  }
+  return lifecycleSuccess(new Set(members.map(({ id }) => id)));
+}
+
 async function verifyIndexedDownstreamDiscussion(input: {
   view: IndexedView; facts: LayerApplyFacts; state: LayerWorkingState; token: ContextTokenPayload;
 }): Protocol.AsyncResult<PreparedDownstreamDiscussion | null> {
@@ -6946,9 +7024,14 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   const moduleTest = downstream.data?.moduleTest;
   const coveredModuleTest = moduleTest !== undefined && sources.data.targetChunks?.includes(moduleTest.id) ? moduleTest : undefined;
   const directTest = downstream.data?.directTest;
-  const selectedDecision = selectedOrdinaryDecision(token.downstream, scope, beforeFacts, changes, coveredModuleTest,
-    directTest !== undefined && sources.data.targetChunks?.includes(directTest) ? directTest : undefined,
-    downstream.data?.directFile);
+  const correction = await checkTestInputCorrection({ changes, current: beforeFacts, scope, state, downstream: downstream.data,
+    discussed: new Set(sources.data.current.find((source) => source.file === scope.file)?.chunks) });
+  if (!correction.ok) return correction;
+  const selectedDecision = correction.data === undefined
+    ? selectedOrdinaryDecision(token.downstream, scope, beforeFacts, changes, coveredModuleTest,
+        directTest !== undefined && sources.data.targetChunks?.includes(directTest) ? directTest : undefined,
+        downstream.data?.directFile)
+    : lifecycleSuccess({ settled: correction.data, accepted: [] });
   if (!selectedDecision.ok) return selectedDecision;
   const migrationDispositions = discussedMigrationDispositions({ snapshot: beforeFacts, layer, includeChunks: input.includeChunks,
     changes, indexedDiscussion: { scope, originalFiles: sources.data.originalFiles } });
@@ -7010,7 +7093,7 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
       }
     }
     const exact = ordinary || layer === "tdd" && beforeFacts.migration !== undefined
-      ? exactLayerEvidenceChanges(beforeFacts, afterFacts) : undefined;
+      ? exactLayerEvidenceChanges(beforeFacts, afterFacts, actual) : undefined;
     const evidence = await planIndexedLayerEvidence({ project, version, before, after, beforeFacts, afterFacts,
       mutationId: semanticChangeId("spec-change", { version, instanceId: state.instanceId, layer,
         epoch: state.epochs[layer], before: before.revision, after: after.revision }),
@@ -7164,11 +7247,17 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
   const scope = input.token.scope;
   const directScope = validateDirectDiscussionScope(current.data.semantic, scope);
   if (!directScope.ok) return directScope;
-  const selectedDecision = selectedOrdinaryDecision(input.token.downstream, scope, current.data.semantic, input.changes,
-    downstream.data?.moduleTest, downstream.data?.directTest, downstream.data?.directFile);
-  if (!selectedDecision.ok) return selectedDecision;
   const decisionBundle = prepared.data.withDecisions(input.changes.decisions);
   if (!decisionBundle.ok) return decisionBundle;
+  const correction = await checkTestInputCorrection({ changes: input.changes, current: current.data.semantic,
+    scope, state: working.state, downstream: downstream.data,
+    discussed: discussedTargetChunks(decisionBundle.data, current.data.semantic.documents.find((entry) => entry.file === scope.file)) });
+  if (!correction.ok) return correction;
+  const selectedDecision = correction.data === undefined
+    ? selectedOrdinaryDecision(input.token.downstream, scope, current.data.semantic, input.changes,
+        downstream.data?.moduleTest, downstream.data?.directTest, downstream.data?.directFile)
+    : lifecycleSuccess({ settled: correction.data, accepted: [] });
+  if (!selectedDecision.ok) return selectedDecision;
   const migrationDispositions = discussedMigrationDispositions({ snapshot: current.data.semantic,
     layer: input.layer, discussion: decisionBundle.data, includeChunks: input.includeChunks,
     changes: input.changes });
@@ -7183,7 +7272,7 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
       input.changes.continuation === undefined || input.changes.continuation.action === "delete")) return scoped;
   const validation = validationInput(current.data, input.layer, required);
   const noDelta = input.changes.decisions.length === 0 && !graphChanged(input.changes) &&
-    input.changes.continuation === undefined && input.changes.migration === undefined;
+    input.changes.continuation === undefined && input.changes.migration === undefined && input.changes.testInputCorrection === undefined;
   let batch: Specs.ChangeBatch | null;
   let proposal: Pick<Specs.Proposal, "after" | "report" | "writes" | "touched">;
   if (noDelta) {
@@ -7201,7 +7290,8 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
     if (batch === null) return lifecycleFailure("SOURCE_INVALID", "Accepted changes have no matching ordinary batch");
   }
   const actualChanges = batch === null ? emptyChangeSet()
-    : writesDirectMigrationTdd(current.data.semantic, proposal.after.semantic, scope) ? batch.changes : input.changes;
+    : correction.data !== undefined || writesDirectMigrationTdd(current.data.semantic, proposal.after.semantic, scope)
+      ? batch.changes : input.changes;
   const birthSources = batch === null ? lifecycleSuccess([]) : downstream.data?.acceptedBirth(proposal.after.semantic, batch.changes) ?? lifecycleSuccess([]);
   if (!birthSources.ok) return birthSources;
   const artifactDecision = checkSelectedArtifactDecision({ snapshot: proposal.after.semantic,
@@ -7224,7 +7314,7 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
   const changeId = batch === null ? null : semanticChangeId("spec-change", { version, instanceId: capture.data.instanceId,
     layer: input.layer, before: current.data.revision, batchId: batch.id });
   const actualSources = batch !== null && (ordinary || input.layer === "tdd" && current.data.semantic.migration !== undefined)
-    ? exactLayerEvidenceChanges(current.data.semantic, proposal.after.semantic) : null;
+    ? exactLayerEvidenceChanges(current.data.semantic, proposal.after.semantic, actualChanges) : null;
   const evidence = changeId === null ? lifecycleSuccess<EvidenceInvalidationPlan>({ writes: [], recordIds: [], deliveryIds: [] })
     : await planEvidenceInvalidations({
         project: input.project, version, mutationId: changeId,

@@ -2346,9 +2346,12 @@ function verifyDeclaredDelta(
 ): Protocol.Result<null> {
   for (const batch of history?.batches ?? []) {
     if (core.index.state === "absent") {
-      const decision = batch.changes.decisions.find(({ action }) => action === "add" || action === "modify");
-      if (decision !== undefined) return failure("SOURCE_MISSING", "Recorded specification index delta is missing", {
-        file: layout.indexPath, chunk: decision.id,
+      const { decisions, testInputCorrection } = batch.changes;
+      // Ordinary historical deletes can be source-only. A correction exits the effective TDD index.
+      const changedChunk = testInputCorrection?.owner ??
+        decisions.find(({ action }) => action === "add" || action === "modify")?.id;
+      if (changedChunk !== undefined) return failure("SOURCE_MISSING", "Recorded specification index delta is missing", {
+        file: layout.indexPath, chunk: changedChunk,
       });
     }
     if (core.graph.state === "absent") {

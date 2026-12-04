@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.49 规格对应的公开 Node 接口，包含按所选版本读取有效图和使用直接 TEST 制品。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.57 规格对应的公开 Node 接口，包括按所选版本读取有效图、使用直接 TEST 制品及纠正误登记的测试输入。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -1147,7 +1147,7 @@ export async function acceptProviderThenConsumer(
 
 | 项目 | 规约 |
 | --- | --- |
-| 调用签名 | `core.tdd.create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>`<br>`core.tdd.create(input: DocumentInput): R<DocumentResult>`<br>`core.tdd.create(input: DocumentInput \| WithAnalysisMode<DocumentInput, "inline" \| "references">): R<DocumentResult \| ReferencedDiscussion>` |
+| 调用签名 | `core.tdd.create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>`<br>`core.tdd.create(input: DocumentInput): R<DocumentResult>`<br>`core.tdd.create(input: TddInput): R<DocumentResult>`<br>`core.tdd.create(input: DocumentInput \| WithAnalysisMode<DocumentInput, "inline" \| "references">): R<DocumentResult \| ReferencedDiscussion>`<br>`core.tdd.create(input: TddInput \| WithAnalysisMode<DocumentInput, "inline" \| "references">): R<DocumentResult \| ReferencedDiscussion>`。`TddInput` 是该方法签名中的类型，显式纠正请求可直接传给该方法。 |
 | 调用与缺省语义 | `evolution.kind="analyze"` 的 `contentMode` 默认 `"inline"`。传模式变量时按成功结果的 `data.mode` 缩窄。既有 apply 和旧调用继续使用原参数。 |
 | 返回语义 | `analyze` 只读。省略模式或显式 `"inline"` 返回 `discussion-context`，`"references"` 返回 `discussion-context-references`。在 /2 提供已确认的 FSD 叶职责、有效需求变化、当前 TDD 及其 TEST 的来源。旧图仍支持原来的测试 TDD 来源。 `apply` 返回 `written`。旧调用按是否提供 `content` 区分讨论与写入。 |
 | 错误、前置条件与副作用 | 需 FSD 已确认；校验唯一目标文件及父级。常见 `FSD_NOT_CONFIRMED`、`TDD_TARGET_FILE_REQUIRED`、`DUPLICATE_TARGET_FILE`、`TDD_MULTI_PARENT`。非法正文模式或 apply 携带 `contentMode` 返回 `USAGE_ERROR`。普通 apply 提交仍等待提供方的目标时，写入前返回 `SPEC_INVALID`，`details.effect` 为 `none`。 |
@@ -1159,6 +1159,7 @@ export async function acceptProviderThenConsumer(
 | --- | --- | --- | --- |
 | input.parent | `string \| undefined` | 新建普通 /2 TDD 的分析必填 | 传已确认的叶 FSD 具体功能 chunk ID。已有设计且图中只有一个入向 `details` 时可省略，由 AIT 从该边取得父级。提交使用同一文件、根 ID、讨论令牌及父级选择。旧接口正文写入时，传入父锚点会创建 `details`。 |
 | evolution | EvolutionInput | 扩展可选字段 | 保留 id/parent/file；target_file 不写进正文，提交 graph.artifacts.set。core 填充正文展示。 |
+| evolution.testInputCorrection | `{inputFile:string;testFile:string;reason:string}` | 仅普通 /2 活动版的 `tdd.create` apply 可选，无默认 | 使用同一现行 TDD 根的分析令牌。`inputFile` 是根绑定的原件，`testFile` 是同文件 TEST 绑定的外层单测，`reason` 说明两者的实际用途和纠正理由。两个路径须为不同的规范项目相对路径。提交时 `decisions:[]`，`graph` 的所有数组为空。迁移、历史来源处置和非空 `includeArtifactPaths` 与此决定互斥。 |
 | /2 普通制品结构边 | `EdgeInput`，放在 `evolution.graph.add` | 新建普通 TDD 时必填 | 同批提交 `{src:parent,dst:id,rel:"details"}`，从叶 FSD 的一个具体功能 chunk 连到新 TDD 根。已有合法边直接沿用。模块 TEST 和单元 TEST 使用各自的 `graph.artifacts` 与 `graph.tests` 绑定。 |
 | evolution.contentMode | `"inline" \| "references"` | 仅 analyze 可选，默认 `"inline"` | 省略和显式 `"inline"` 都返回原讨论正文。`"references"` 返回引用讨论，需要 `capabilities.context_references === 1`。apply 中出现该字段或传非法值、`null`，返回 `USAGE_ERROR`。 |
 | evolution.includeArtifactPaths | `string[] \| undefined` | 可省略；密集 0/1 项 | 省略、undefined、[]均无选择；非空仅 migration 当前 TDD 且无origin/continuation。analyze先取完整原文件来源，apply必须同一路径、原token及本scope唯一binding和明确处置；完整规约及短调用段见下表。 |
@@ -1170,6 +1171,71 @@ export async function acceptProviderThenConsumer(
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
 | fsd-confirm 或 tdd-creating | tdd-creating | 唯一目标/TEST/映射失败零有效写入 |
+
+#### 纠正误登记的测试输入
+
+适用于仅供项目测试读取或执行、此前误作为产品制品登记的样例输入。使用普通 `ait-specgraph/2` 活动版本，完成 PRD 和 FSD 确认后，在 `fsd-confirm` 或 `tdd-creating` 选择现有普通 TDD。先用该根 `id` 调用当前 `analyze`。已有唯一 `details` 父边时可以省略 `parent`。把完整讨论和两份真实绑定交给宿主核对，然后将 `context_token` 原样作为同一作用域 apply 的 `contextToken`。如讨论中显式传了父级、文件或 `includeChunkIds`，提交沿用同一选择。
+
+| 结果或拒绝 | 可核验事实 |
+| --- | --- |
+| 受理为 `written` | `evolution.decisions` 为 `[]`，`evolution.staged_deletions` 只列外层 TEST 属主 ID。当前图退出整份误登记的 TDD、两条制品绑定和独立单元覆盖。父模块只移除这一项直接单测前置，保留正文及自己的运行项。两份宿主文件在这一步均保留原路径和字节。 |
+| 输入或令牌不合规 | 混合变更、其他方法或缺令牌返回 `USAGE_ERROR`。格式错误的令牌报 `CONTEXT_TOKEN_INVALID`，已变化的讨论来源或不同作用域按实际错误拒绝。上层未确认或活动阶段不符时先处理相应阶段错误。 |
+| 属主、字节或引用不符 | 图中父职责、现行根、同文 TEST 及其路径必须吻合。实际字节摘要由 AIT 读取。缺失或不可读返回 `SOURCE_MISSING` 或 `READ_FAILED`，冲突、残留外部引用或使叶职责失去实现时整批拒绝。写入前的拒绝可从 `details.effect:"none"` 核对。 |
+
+`id` 可从同版 `core.graph.export({version})` 中选择，节点须为普通 TDD 根。`approve` 由宿主阅读完整讨论后返回用户批准的非空理由。两个宿主路径取自该次讨论返回的真实绑定。
+
+```ts
+import type { CoreApi, EvolutionApply, EvolutionDiscussionResult, EvolutionWrittenResult } from "ait-core";
+
+export async function correctTestInput(
+  core: CoreApi,
+  id: string,
+  approve: (discussion: EvolutionDiscussionResult, paths: { inputFile: string; testFile: string }) => Promise<string>,
+): Promise<{ version: string; inputFile: string; testFile: string; written: EvolutionWrittenResult }> {
+  const analysis = await core.tdd.create({
+    id,
+    evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+  });
+  if (!analysis.ok) throw Object.assign(new Error(analysis.error), { code: analysis.code, details: analysis.details });
+  const discussed = analysis.data;
+  if (discussed.mode !== "discussion-context" || discussed.evolution === undefined) {
+    throw new Error("缺少当前 TDD 的完整讨论");
+  }
+  const { scope, bindings } = discussed.evolution;
+  const unit = bindings.tests.find(test => test.kind === "unit" && test.subjects.includes(scope.root_id));
+  const inputFile = bindings.artifacts.find(binding => binding.owner_chunk === scope.root_id)?.target_file;
+  const testFile = bindings.artifacts.find(binding => binding.owner_chunk === unit?.test_chunk)?.target_file;
+  if (scope.root_id !== id || unit === undefined || inputFile === undefined || testFile === undefined || inputFile === testFile) {
+    throw new Error("缺少当前 TDD 根及其单测的文件绑定");
+  }
+  const paths = { inputFile, testFile };
+  const evolution = {
+    protocol: "spec-evolution/1",
+    kind: "apply",
+    decisions: [],
+    graph: {
+      nodes: { set: [], remove: [] },
+      add: [],
+      remove: [],
+      artifacts: { set: [], remove: [] },
+      tests: { set: [], remove: [] },
+      interfaces: { set: [], remove: [] },
+      uses: { set: [], remove: [] },
+    },
+    testInputCorrection: { ...paths, reason: await approve({ ...discussed, evolution: discussed.evolution }, paths) },
+  } satisfies EvolutionApply;
+  const applied = await core.tdd.create({ id, file: scope.file, contextToken: discussed.context_token, evolution });
+  if (!applied.ok) throw Object.assign(new Error(applied.error), { code: applied.code, details: applied.details });
+  const written = applied.data;
+  if (written.mode !== "written" || written.evolution === undefined ||
+      written.evolution.staged_deletions.length !== 1 || written.evolution.staged_deletions[0] !== unit.test_chunk) {
+    throw new Error("纠正结果缺少该外层 TEST 的退役义务");
+  }
+  return { version: discussed.version, ...paths, written: { ...written, evolution: written.evolution } };
+}
+```
+
+继续完成其他 TDD 待办并调用 `core.tdd.confirm()`。按下方的删除交付示例取得并处理外层 TEST。当前验收计划应退出该 TEST 的运行及其作为父模块单测前置的登记，原来的父模块运行项继续执行。过往版本仍可按其原图、设计及结果查询。
 
 #### tracked-unowned：首次 TDD 设计前取得原文件
 
@@ -1403,9 +1469,10 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | 读取失败 | loaded可生成，absent按新建，unreadable停止并处理读取问题；不能把已登记交付等同允许覆盖不可读文件。 |
 | 测试输入与写入范围 | TEST 从所选图的 `containingChunk` 定位并读取所属根，重合的根正文只交付一次。模块 TEST 取得所属 FSD 根、自身 TEST 判据、本模块的公开能力与调用契约、必要类型和测试文件现状。若公开契约在上一级 FSD 代表本模块的具体功能 chunk 中，只取对应契约。黑盒场景通过模块公开入口施加输入，验证返回值、错误和对外可观察的状态。仅用于执行前置的子模块 TEST 正文、测试代码、执行结果及内部实现均不作为父模块 TEST 的生成依据。单测取得完整所属 TDD、必要接口和 TEST 文件现状，并通过该 TDD 根绑定读取普通文件。正文 `## Current tested artifact` 提供 `tested_file`、`state`、`sha256` 与 `bytes`，`loaded` 时随附完整当前代码，真实 `absent` 时保留路径，读取错误失败。`## Current target artifact` 及内存的 `target_state` 描述这次实际生成的文件。仅用于反查父职责的祖先根只取 ID。宿主只写本次 `target_file`。 |
 
-| 已批准制品退役的兼容分支 | 输入与返回规则 |
+| 已批准制品退役 | 输入与返回规则 |
 | --- | --- |
 | 退役任务来源 | `generation.status.retirements` 列出版本中明确批准的退役义务，保留完整旧设计和旧制品映射。既有退役记录仍按原版本读取。普通 `tdd.create` 的稀疏 `decisions` 不能删除现行 chunk 或创建这种义务。 |
+| 测试输入纠正 | `tdd.create` 受理后，`written.evolution.staged_deletions` 列出外层 TEST ID。成功确认本版 TDD 后，以该 ID 作为 `ownerChunkId` 并传 `artifactAction:"delete"`。交付从该 TEST 的原设计和绑定取得唯一删除目标，核对原始字节。保留的 `inputFile` 只作字节核对。 |
 | 准备删除 | delivery.prepare保留原输入，新增显式artifactAction:"delete"重载，output仍默认memory。返回原载体字段加artifact_action:"delete"和before_artifact_sha256。旧TDD完整正文、上游/依赖及本轮删除依据一并交付；确认退役前态并保留必要原文件字节，不在prepare中删文件。 |
 | 真实删除 | 宿主根据已确认删除决定，只删除交付指定target_file；随后generation.registerReceipt({generationToken,artifactAction:"delete"})。core核验该路径不存在、令牌前态与本轮退役决定一致，返回DeletionReceipt。不把文件不存在算出伪artifact_sha256；普通无artifactAction回执仍保留原GenerationReceipt。 |
 | 返回与重复 | 删除prepare首次必须读到已知旧文件，unreadable或未经本任务已被删除应失败；重发prepare会失效旧token。删除receipt同token同缺失状态幂等；已删除的任务从 status 查询确认，不能再次prepare假装新任务。普通prepare对退役对象报ARTIFACT_ACTION_REQUIRED。 |
@@ -1446,6 +1513,57 @@ export async function deleteApprovedTarget(
   return result(await core.generation.registerReceipt({generationToken:delivery.generation_token,artifactAction:"delete"}));
 }
 ```
+
+#### 删除纠正后的外层 TEST 并登记回执
+
+`confirmed` 取同一版本 `core.tdd.confirm()` 的成功返回。`correction` 取上方 `correctTestInput` 返回的版本、批准路径和写入结果。`remove` 是宿主执行的文件操作，须先核对完整交付并读取旧测试设计，然后只删除返回的 `target_file`。
+
+```ts
+import { createHash } from "node:crypto";
+import type { CoreApi, DeletionMemory, DeletionReceipt, EvolutionWrittenResult, LayerConfirmResult } from "ait-core";
+
+export async function retireCorrectedTest(
+  core: CoreApi,
+  confirmed: LayerConfirmResult,
+  correction: { version: string; inputFile: string; testFile: string; written: EvolutionWrittenResult },
+  remove: (delivery: DeletionMemory) => Promise<void>,
+): Promise<DeletionReceipt> {
+  const { version, inputFile, testFile, written } = correction;
+  const [ownerChunkId] = written.evolution.staged_deletions;
+  if (confirmed.version !== version || confirmed.phase !== "tdd-confirm" ||
+      written.evolution.staged_deletions.length !== 1 || ownerChunkId === undefined) {
+    throw new Error("缺少本版 TDD 确认或唯一退役属主");
+  }
+  const prepared = await core.delivery.prepare({
+    version: confirmed.version,
+    ownerChunkId,
+    artifactAction: "delete",
+  });
+  if (!prepared.ok) throw Object.assign(new Error(prepared.error), { code: prepared.code, details: prepared.details });
+  const delivery = prepared.data;
+  const bytes = Buffer.from(delivery.content, "utf8");
+  if (delivery.version !== confirmed.version || delivery.owner_chunk_id !== ownerChunkId ||
+      delivery.owner_kind !== "tdd-test" || delivery.target_file !== testFile || delivery.target_file === inputFile ||
+      delivery.target_state !== "loaded" || bytes.length !== delivery.bytes ||
+      createHash("sha256").update(bytes).digest("hex") !== delivery.sha256) {
+    throw new Error("外层 TEST 删除交付的属主、目标或字节不符");
+  }
+  await remove(delivery);
+  const registered = await core.generation.registerReceipt({
+    generationToken: delivery.generation_token,
+    artifactAction: "delete",
+  });
+  if (!registered.ok) throw Object.assign(new Error(registered.error), { code: registered.code, details: registered.details });
+  const receipt = registered.data;
+  if (receipt.version !== version || receipt.owner_chunk_id !== ownerChunkId || receipt.target_file !== testFile ||
+      receipt.artifact_state !== "absent" || receipt.before_artifact_sha256 !== delivery.before_artifact_sha256) {
+    throw new Error("外层 TEST 的删除回执与交付不符");
+  }
+  return receipt;
+}
+```
+
+登记后核对 `core.generation.verifyReceipts({version})`，再为当前 `required_runs` 配置并执行版本确认。最终确认同时核对保留文件的原路径和原始字节，以及外层 TEST 的有效删除回执。旧版的同名文件和回执仍按其所属版本读取。
 
 #### 核验实际交付，再还原生成正文
 
@@ -1697,7 +1815,7 @@ export async function generateFileAndTests(
 | --- | --- |
 | input.artifactAction | 可省略；仅 `"delete"` 为显式删除，必须与 prepare 的动作一致，未知动作/字段 USAGE_ERROR。 |
 | write | `GenerationReceipt` 含交付的真实属主分支及 target_file、version、bundle_sha256、artifact_sha256、generated_at。后两项取自实际写入。 |
-| delete | `DeletionReceipt` 含来源版本实际属主分支及 target_file、version、bundle_sha256、before_artifact_sha256、deleted_at。artifact_action 为 delete，artifact_state 为 absent。 |
+| delete | `DeletionReceipt` 含来源版本实际属主分支及 `target_file`、`version`、`bundle_sha256`、`before_artifact_sha256`、`deleted_at`。`artifact_action` 为 `"delete"`，`artifact_state` 为 `"absent"`。测试输入纠正的回执定位外层 `tdd-test`，使用 `owner_chunk_id`、`owner_file`、`owner_kind`，省略 `tdd_root`。 |
 | 副作用/失败 | 只登记实际结果，不替宿主生成或删除；动作不匹配、文件仍在、前态或 token 失效均拒绝。 |
 
 ### `core.generation.verifyReceipts`
@@ -2640,7 +2758,7 @@ export interface LegacyDocumentInput {
   file?: string;
 }
 
-type ControlledInput<T, Request> =
+type ControlledInput<T, Request, Apply extends EvolutionApply = OrdinaryEvolutionApply> =
   | (T & { evolution?: never })
   | (Omit<T, "content" | "action" | "overrides" | "skipContext" | "contextToken"> & {
       content?: never;
@@ -2649,10 +2767,12 @@ type ControlledInput<T, Request> =
       skipContext?: never;
     } & (
       | { evolution: EvolutionAnalyze & Request; contextToken?: never }
-      | { evolution: EvolutionApply & Request; contextToken: string }
+      | { evolution: Apply & Request; contextToken: string }
     ));
 
 export type DocumentInput = ControlledInput<LegacyDocumentInput, { userRequest?: never }>;
+
+type TddInput = ControlledInput<LegacyDocumentInput, { userRequest?: never }, EvolutionApply>;
 
 export type PrdInput = ControlledInput<Omit<LegacyDocumentInput, "parent">, {
   userRequest: string;
@@ -3073,9 +3193,10 @@ export interface EvolutionAnalyze {
   decisions?: never;
   graph?: never;
   migration?: never;
+  testInputCorrection?: never;
 }
 
-export type EvolutionApply = {
+type EvolutionApplyFields = {
   protocol: Profile;
   kind: "apply";
   contentMode?: never;
@@ -3083,13 +3204,35 @@ export type EvolutionApply = {
   includeChunkIds?: string[];
   /** Must match the original analyze selection and context token. */
   includeArtifactPaths?: string[];
+};
+
+type OrdinaryEvolutionApply = EvolutionApplyFields & {
   decisions: Decision[];
   graph: GraphChanges;
   migration?: MigrationDispositions;
+  testInputCorrection?: never;
 } & (
   | { originId?: never; originResolution?: never }
   | { originId: string; originResolution: OriginResolutionInput }
 );
+
+type EmptyGraphChanges = {
+  [Section in keyof GraphChanges]: GraphChanges[Section] extends unknown[]
+    ? []
+    : { [Edit in keyof GraphChanges[Section]]: [] };
+};
+
+type TestInputCorrectionApply = EvolutionApplyFields & {
+  /** Only tdd.create accepts this branch. Each string must be nonempty. */
+  testInputCorrection: { inputFile: string; testFile: string; reason: string };
+  decisions: [];
+  graph: EmptyGraphChanges;
+  migration?: never;
+  originId?: never;
+  originResolution?: never;
+};
+
+export type EvolutionApply = OrdinaryEvolutionApply | TestInputCorrectionApply;
 
 export interface OriginResolutionInput {
   action: "retain" | "modify" | "delete";
@@ -3572,8 +3715,12 @@ export interface FsdApi {
 export interface TddApi {
   create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>;
   create(input: DocumentInput): R<DocumentResult>;
+  create(input: TddInput): R<DocumentResult>;
   create(
     input: DocumentInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
+  ): R<DocumentResult | ReferencedDiscussion>;
+  create(
+    input: TddInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
   ): R<DocumentResult | ReferencedDiscussion>;
   confirm(): R<LayerConfirmResult>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;
@@ -3703,6 +3850,7 @@ export interface CoreApi {
 | 类型/字段 | 完整语义 |
 | --- | --- |
 | EvolutionAnalyze / EvolutionApply | protocol 固定 spec-evolution/1；analyze 不传 contextToken/decisions/graph，apply 顶层 contextToken 必填。PRD 两次都传同一完整 userRequest，其他层禁止。includeChunkIds 默认[]，只扩展依据，analyze/apply保持同一集合。 |
+| EvolutionApply.testInputCorrection | 仅 `tdd.create` 的普通 /2 活动版 apply 受理。两个文件路径分别取该设计的根和单测 TEST 绑定。与实际增改、图差异、迁移和历史处置互斥。`EvolutionApplied.decisions` 为空，`staged_deletions` 给出待删除的外层 TEST ID。 |
 | Decision / EvolutionApplied | 输入 `Decision` 只提交实际 `add` 和 `modify`，每项有真实 ID 和非空 `reason`。`add` 给完整正文及 `placement`，`modify` 沿用原 ID、给更新后的完整正文，可选 `placement`。`before_hash` 可省略，提供时须等于本次 `required_decisions` 中对应的摘要。输出 `EvolutionApplied.decisions` 只返回实际正文增改的 `id` 和 `action`，纯图提交时为 `[]`。 |
 | Placement / NodeInput | file 为含层前缀及 .md 的规范规格文件；after_chunk=null 表示头部后首位，否则同文件保留/新增锚点。节点明确 layer/containing_chunk/role，不从名称猜；不能越当前文件写正文。 |
 | GraphChanges | nodes、artifacts、tests、interfaces、uses 各 `set`、`remove` 及边 `add`、`remove` 均给数组。空数组表示该类无差异。普通写入 `nodes.remove` 为空，旧节点保有合法归属。/2 的 `artifacts.set` 以 `owner_chunk` 为普通 TDD 根、FSD TEST 或 TDD TEST 各绑定唯一 `target_file`，兼容 `tdd_root` 仅用于普通根。路径由图投影，正文不声明绑定。 |

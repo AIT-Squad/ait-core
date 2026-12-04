@@ -904,6 +904,15 @@ export namespace Specs {
   export interface ChangeSet {
     decisions: Decision[];
     graph: GraphDelta;
+    testInputCorrection?: {
+      owner: Protocol.ChunkId;
+      inputFile: Protocol.ProjectPath;
+      inputSha256: Protocol.Sha256;
+      testOwner: Protocol.ChunkId;
+      testFile: Protocol.ProjectPath;
+      testSha256: Protocol.Sha256;
+      reason: string;
+    };
     continuation?: ContinuationDecisionInput;
     migration?: {
       protocol: "spec-migration/1";
@@ -2075,10 +2084,36 @@ const specsSelectedRetirementSourceRaw = z
     }
   });
 
+const specsTestInputCorrectionRaw = strictObj({
+  owner: specsNonEmptyString,
+  inputFile: specsNonEmptyString.refine(isCanonicalProjectPath),
+  inputSha256: specsSha256,
+  testOwner: specsNonEmptyString,
+  testFile: specsNonEmptyString.refine(isCanonicalProjectPath),
+  testSha256: specsSha256,
+  reason: specsNonEmptyString,
+}).superRefine((correction, context) => {
+  if (correction.owner === correction.testOwner) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["testOwner"],
+      message: "the input and its test must have distinct owners",
+    });
+  }
+  if (projectPathIdentity(correction.inputFile) === projectPathIdentity(correction.testFile)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["testFile"],
+      message: "the input and its test must have distinct project paths",
+    });
+  }
+});
+
 const specsChangeSetRaw = z
   .object({
     decisions: z.array(specsDecisionRaw),
     graph: specsGraphDeltaRaw,
+    testInputCorrection: specsTestInputCorrectionRaw.optional(),
     migration: specsMigrationDispositionRaw.optional(),
     continuation: specsContinuationDecisionInputRaw.optional(),
   })
@@ -3873,8 +3908,11 @@ function canonicalChangeSet(
   const graph = canonicalGraphDelta(changes.graph, `${label}.graph`);
   if (!graph.ok) return graph;
   const continuation = changes.continuation === undefined ? {} : { continuation: changes.continuation };
+  const testInputCorrection = changes.testInputCorrection === undefined
+    ? {}
+    : { testInputCorrection: changes.testInputCorrection };
   if (changes.migration === undefined) {
-    return specsSuccess({ decisions: changes.decisions, graph: graph.data, ...continuation });
+    return specsSuccess({ decisions: changes.decisions, graph: graph.data, ...continuation, ...testInputCorrection });
   }
   const migration = canonicalMigrationDisposition(
     changes.migration,
@@ -3886,6 +3924,7 @@ function canonicalChangeSet(
     graph: graph.data,
     migration: migration.data,
     ...continuation,
+    ...testInputCorrection,
   });
 }
 
@@ -5648,6 +5687,98 @@ function hashParsedIndexedRevisions(view: IndexedViewInput): Protocol.Result<Ind
   return mutation.ok ? specsSuccess({ ...revisions, mutationRevision: mutation.data }) : mutation;
 }
 
+function bindIndexedTestInputCorrection(
+  before: IndexedViewInput,
+  after: IndexedViewInput,
+  removedDocuments: ReadonlyMap<Protocol.SpecFile, Protocol.Sha256>,
+): Protocol.Result<Specs.ChangeBatch> {
+  const field = "after.history.testInputCorrection";
+  const history = after.history;
+  const priorBatches = before.history?.batches ?? [];
+  const batch = history?.batches.at(-1);
+  const correction = batch?.changes.testInputCorrection;
+  if (batch === undefined || correction === undefined || history === null) {
+    return specsFailure("MUTATION_CONFLICT", "Ordinary indexed materialization cannot remove current specification files", "after.index.documents");
+  }
+  if (removedDocuments.size !== 1 || before.graph.graphSchema !== "ait-specgraph/2" ||
+      after.graph.graphSchema !== "ait-specgraph/2" || batch.validation.stage !== "tdd" ||
+      batch.baseRevision !== before.mutationRevision ||
+      history.basedOnRevision !== (before.history?.basedOnRevision ?? before.mutationRevision) ||
+      history.batches.length !== priorBatches.length + 1 ||
+      !isDeepStrictEqual(history.batches.slice(0, -1), priorBatches) ||
+      !isDeepStrictEqual(batch.validation.policy, before.policy) ||
+      !isDeepStrictEqual(after.policy, before.policy) ||
+      !isDeepStrictEqual(after.profileState, before.profileState) ||
+      !isDeepStrictEqual(after.business, before.business) ||
+      batch.changes.migration !== undefined || batch.changes.continuation !== undefined) {
+    return specsFailure("MUTATION_CONFLICT", "Removing a working specification requires exactly one new bound TDD correction batch", field);
+  }
+
+  const { owner, testOwner, inputFile, testFile, reason } = correction;
+  const root = before.graph.nodes.find((node) => node.id === owner);
+  const test = before.graph.nodes.find((node) => node.id === testOwner);
+  if (root === undefined || !removedDocuments.has(root.file) || root.layer !== "tdd" ||
+      root.role !== "root" || root.containingChunk !== null || test?.layer !== "tdd" ||
+      test.role !== "test" || test.file !== root.file || test.containingChunk !== owner || testOwner !== owner + ":TEST" ||
+      before.graph.artifacts.find((binding) => binding.owner === owner)?.target !== inputFile ||
+      before.graph.artifacts.find((binding) => binding.owner === testOwner)?.target !== testFile) {
+    return specsFailure("MUTATION_CONFLICT", "The removed specification must match the original TDD and both artifact bindings", field);
+  }
+  const { file } = root;
+  const document = before.documents.find((selected) => selected.file === file);
+  if (document === undefined) {
+    return indexedSourceFailure("SOURCE_MISSING", "The correction has no captured specification document", { file, chunk: owner });
+  }
+  const decisions = document.chunks.map((range) => ({
+    id: range.id, action: "delete", reason, before: { file, documentSha256: document.sha256, range },
+  }));
+  if (!isDeepStrictEqual(batch.changes.decisions, decisions)) {
+    return indexedSourceFailure("SOURCE_INVALID", "The correction decisions do not bind the captured document and ranges", { file, chunk: owner });
+  }
+
+  const ids = document.chunks.map(({ id }) => id).sort(compareText);
+  const members = new Set(ids);
+  const incident = before.graph.edges.filter((edge) => members.has(edge.src) || members.has(edge.dst));
+  const detail = incident[0];
+  const coverage = before.graph.testCoverage.filter((row) => row.unitTargets.includes(testOwner));
+  const parent = coverage[0];
+  if (incident.length !== 1 || detail?.rel !== "details" || detail.dst !== owner ||
+      coverage.length !== 1 || parent?.kind !== "module" ||
+      parent.unitTargets.filter((id) => id === testOwner).length !== 1) {
+    return specsFailure("MUTATION_CONFLICT", "The correction must have one original detail edge and one module TEST prerequisite", field);
+  }
+  const expected = canonicalGraphDelta({
+    nodes: { set: [], remove: ids }, add: [], remove: incident,
+    artifactBindings: { set: [], removeOwners: [owner, testOwner] },
+    testCoverage: { set: [{ ...parent, unitTargets: parent.unitTargets.filter((id) => id !== testOwner) }], removeTests: [testOwner] },
+    interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] },
+  }, field);
+  if (!expected.ok) return expected;
+  const recorded = canonicalGraphDelta(batch.changes.graph, field);
+  if (!recorded.ok) return recorded;
+  if (!sameCanonicalData(recorded.data, expected.data)) {
+    return specsFailure("MUTATION_CONFLICT", "The correction batch records graph changes outside the selected TDD", field);
+  }
+
+  const index = projectIndexedIndexDelta(before.index, after.index);
+  if (!index.ok) return index;
+  const graph = projectIndexedGraphDelta(before.graph, after.graph);
+  if (!graph.ok) return graph;
+  if (!sameCanonicalData(index.data, {
+    schema: "ait-spec-index/1", documents: { set: [], remove: [file] }, chunks: { set: [], remove: ids },
+  }) || !sameCanonicalData(graph.data, {
+    schema: "ait-specgraph/2",
+    nodes: expected.data.nodes,
+    edges: { set: [], remove: incident.map(graphEdgeKey) },
+    artifacts: { set: [], remove: expected.data.artifactBindings.removeOwners },
+    testCoverage: { set: expected.data.testCoverage.set, remove: [testOwner] },
+    interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] },
+  })) {
+    return specsFailure("MUTATION_CONFLICT", "The candidate index or graph does not match the recorded correction", field);
+  }
+  return specsSuccess(batch);
+}
+
 /** Build the write set from the captured target states and the selected changed documents. */
 export function materializeIndexedSpecStorage(input: {
   before: IndexedView;
@@ -5716,13 +5847,23 @@ export function materializeIndexedSpecStorage(input: {
     if (!written.ok) return written;
     originByFile.set(file, path);
   }
-  if (previousDocuments.size !== 0 && !baseline) {
-    return specsFailure("MUTATION_CONFLICT", "Ordinary indexed materialization cannot remove current specification files", "after.index.documents");
+  const newBatches = candidate.history?.batches.slice(before.data.history?.batches.length ?? 0) ?? [];
+  let correctionBatch: Specs.ChangeBatch | undefined;
+  if (!baseline && (previousDocuments.size !== 0 || newBatches.some(({ changes }) => changes.testInputCorrection !== undefined))) {
+    const boundCorrection = bindIndexedTestInputCorrection(before.data, candidate, previousDocuments);
+    if (!boundCorrection.ok) return boundCorrection;
+    correctionBatch = boundCorrection.data;
   }
   for (const [file, sha256] of previousDocuments) {
     const path = documentStoragePath(candidate.version, file);
     const prior = physical.get(path);
-    if (prior?.state !== "loaded" || prior.sha256 !== sha256) {
+    const origin = originByFile.get(file);
+    originByFile.delete(file);
+    if (correctionBatch !== undefined && prior?.state === "absent") {
+      // Only the current index and graph exit; the inherited original still belongs to its source version.
+      continue;
+    }
+    if (prior?.state !== "loaded" || prior.sha256 !== sha256 || (correctionBatch !== undefined && origin !== path)) {
       return indexedSourceFailure(prior === undefined ? "SOURCE_MISSING" : "SOURCE_INVALID", "Removed document has no matching physical prestate", { file });
     }
     changes.push({ path, before: prior, action: "delete" });
@@ -5806,6 +5947,9 @@ export function materializeIndexedSpecStorage(input: {
   if (!valid.ok) return valid;
   const revisions = hashParsedIndexedRevisions(next);
   if (!revisions.ok) return revisions;
+  if (correctionBatch !== undefined && correctionBatch.candidateSemanticRevision !== revisions.data.revision) {
+    return specsFailure("MUTATION_CONFLICT", "The correction batch does not bind the materialized candidate revision", "after.history.testInputCorrection");
+  }
   return specsSuccess({
     after: { ...next, ...revisions.data },
     writes: { scope: { root: candidate.project.cwd }, changes: changes.sort((a, b) => compareText(a.path, b.path)) },

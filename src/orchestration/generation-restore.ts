@@ -2,14 +2,14 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { resolveRetiringSourceProfile } from "../context/sources.js";
-import { ArtifactOriginalsSchema, hashSnapshot, type ArtifactOriginals, type Specs } from "../doc-model/schemas.js";
+import { ArtifactOriginalsSchema, VersionMetaSchema, hashSnapshot, type ArtifactOriginals, type Specs } from "../doc-model/schemas.js";
 import { proposeInvalidation } from "../evidence/registry.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { decodeRecord } from "../foundation/yaml.js";
 import type * as Protocol from "../protocol/types.js";
-import { readVersionIdentity } from "../specgraph/snapshot.js";
-import { readLayerRound } from "../versioning/version-manager.js";
+import { readMutationSnapshot, readVersionIdentity } from "../specgraph/snapshot.js";
+import { effectiveVersionBatches, readLayerConfirmations, readLayerRound, readLayerWorkingState, versionMetadataLayout } from "../versioning/version-manager.js";
 import { inspectRawArtifactFact, type RawArtifactFact } from "./generation-artifact.js";
 import {
   decodeGenerationPayload,
@@ -358,6 +358,113 @@ export function proposeGenerationInvalidation(input: {
   return planGenerationInvalidation(input.records, input.reason, (record) => affected.has(recordSpecFile(record)));
 }
 
+async function verifyCorrectionRestoreScope(input: {
+  project: Protocol.ProjectContext;
+  version: { kind: "version"; id: Protocol.VersionId };
+  originals: ArtifactOriginalIndex;
+  targets: readonly Protocol.ProjectPath[];
+  records: Records;
+}): Protocol.AsyncResult<ReadonlySet<Protocol.ProjectPath>> {
+  const { project, version, originals, targets, records } = input;
+  const empty = new Set<Protocol.ProjectPath>();
+  const layout = versionMetadataLayout({ version: version.id });
+  if (!layout.ok) return layout;
+  const raw = await readBytes({ scope: { root: project.cwd }, path: layout.data.projectPath });
+  if (!raw.ok) return raw;
+  if (raw.data.state !== "loaded") {
+    return failure(raw.data.state === "absent" ? "SOURCE_MISSING" : "READ_FAILED", "Version metadata is not readable", { file: layout.data.projectPath });
+  }
+  const decoded = decodeRecord({ format: "yaml", bytes: raw.data.bytes });
+  if (!decoded.ok) return decoded;
+  const meta = VersionMetaSchema.safeParse(decoded.data.value);
+  if (!meta.success || meta.data.version !== version.id) {
+    return failure("SOURCE_INVALID", "Artifact restore requires its actual version metadata", { file: layout.data.projectPath });
+  }
+  if (meta.data.projection !== "indexed/1" || meta.data.lifecycle?.protocol !== "spec-lifecycle/2") return success(empty);
+
+  const view = await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } });
+  if (!view.ok) return view;
+  const pathKey = (target: Protocol.ProjectPath) => process.platform === "win32" ? target.toLowerCase() : target;
+  const selectedTargets = new Set(targets.map(pathKey));
+  const related = (view.data.history?.batches ?? []).filter(({ changes }) => {
+    const correction = changes.testInputCorrection;
+    return correction !== undefined && (selectedTargets.has(pathKey(correction.inputFile)) || selectedTargets.has(pathKey(correction.testFile)));
+  });
+  if (related.length === 0) return success(empty);
+  if (meta.data.merged_at !== null || meta.data.lifecycle.mutationRevision !== view.data.mutationRevision ||
+      !["tdd-confirm", "version-confirmed"].includes(meta.data.phase)) {
+    return failure("STALE_INPUT", "The TEST correction is outside its current confirmed version");
+  }
+  const effective = effectiveVersionBatches({ meta: meta.data, history: view.data.history });
+  if (!effective.ok) return effective;
+  const confirmed = await readLayerConfirmations({ project, version: version.id, layer: "tdd", projection: "identities" }, view.data);
+  if (!confirmed.ok) return confirmed;
+  const working = await readLayerWorkingState({ project, version: version.id }, view.data);
+  if (!working.ok) return working;
+  const state = working.data?.state;
+  if (state?.instanceId !== originals.instanceId) return failure("STALE_INPUT", "The TEST correction belongs to another working round");
+  const roundSha256 = digest(canonicalJson({ instanceId: state.instanceId, tddEpoch: state.epochs.tdd }));
+  const confirmedIds = new Set(confirmed.data.map(({ id }) => id));
+  const confirmedBatches = new Set((state.confirmations ?? []).filter(({ id }) => confirmedIds.has(id))
+    .flatMap(({ changes }) => changes.map(({ id }) => id)));
+  const effectiveIds = new Set(effective.data.map(({ id }) => id));
+  const originalsByPath = new Map(originals.entries.map(entry => [entry.target, entry]));
+  const ledger = new Map(records.ledger.records.map(record => [record.id, record]));
+  const paths = new Set<Protocol.ProjectPath>();
+  for (const batch of related) {
+    const correction = batch.changes.testInputCorrection!;
+    const { inputFile, testFile, testOwner, testSha256 } = correction;
+    if (selectedTargets.has(pathKey(inputFile))) {
+      return failure("REVERT_PRECHECK_FAILED", "The retained test input cannot be restored as a correction artifact", { file: inputFile });
+    }
+    const root = batch.changes.decisions.find(({ id }) => id === correction.owner);
+    const file = root?.action === "delete" ? root.before.file : undefined;
+    const original = originalsByPath.get(testFile);
+    const withdrawn = new Set(batch.changes.graph.nodes.remove);
+    const originalTargets = new Set([inputFile, testFile].map(pathKey));
+    if (!effectiveIds.has(batch.id) || !confirmedBatches.has(batch.id) || paths.has(testFile) ||
+        file === undefined || original?.state !== "loaded" || original.owner !== testOwner ||
+        original.tdd !== undefined || original.ownerFile !== file || original.sha256 !== testSha256 ||
+        view.data.graph.nodes.some(node => node.file === file || withdrawn.has(node.id)) ||
+        view.data.graph.artifacts.some(binding => binding.owner === testOwner || binding.owner === correction.owner ||
+          originalTargets.has(pathKey(binding.target)))) {
+      return failure("STALE_INPUT", "The selected original differs from the current confirmed TEST correction", { file: testFile });
+    }
+    const ref = originalRef(project, version.id, original);
+    if (!ref.ok) return ref;
+    const deliveries = records.deliveries.filter(delivery => delivery.active && delivery.artifactAction === "delete" &&
+      sameVersion(delivery.version, version) && delivery.tdd === undefined && delivery.owner === testOwner &&
+      delivery.ownerFile === file && delivery.target === testFile && delivery.beforeArtifactSha256 === testSha256 &&
+      delivery.beforeRestoreRef === ref.data);
+    const [delivery] = deliveries;
+    const source = delivery === undefined ? undefined : ledger.get(delivery.id);
+    if (deliveries.length !== 1 || source === undefined ||
+        !source.manifest.sources.some(item => item.kind === "graph" && item.id === "generation-test-input-correction" &&
+          item.view === "current" && item.projection === "record" && item.state === "loaded" &&
+          item.version !== null && sameVersion(item.version, version)) ||
+        !source.manifest.sources.some(item => item.kind === "artifact" && item.id === inputFile &&
+          item.view === "current" && item.projection === "raw" && item.state === "loaded" &&
+          item.version !== null && sameVersion(item.version, version) && item.sha256 === correction.inputSha256) ||
+        !source.manifest.sources.some(item => item.kind === "graph" && item.id === "generation-instance" &&
+          item.view === "current" && item.projection === "record" && item.state === "loaded" &&
+          item.version !== null && sameVersion(item.version, version) && item.sha256 === roundSha256)) {
+      return failure("REVERT_PRECHECK_FAILED", "The outer TEST has no valid deletion delivery in this round", { file: testFile });
+    }
+    const payload = decodeGenerationPayload(source);
+    if (!payload.ok) return payload;
+    if (payload.data?.type !== "delivery" || payload.data.restoreSha256 !== testSha256) {
+      return failure("SOURCE_INVALID", "The TEST deletion delivery identifies different original bytes", { file: testFile });
+    }
+    const preserved = await inspectRawArtifactFact(project, inputFile);
+    if (!preserved.ok) return preserved;
+    if (preserved.data.state !== "loaded" || preserved.data.sha256 !== correction.inputSha256) {
+      return failure("STALE_INPUT", "The retained test input differs from the confirmed original", { file: inputFile });
+    }
+    paths.add(testFile);
+  }
+  return success(paths);
+}
+
 export async function planArtifactRestore(input: {
   project: Protocol.ProjectContext;
   version: Protocol.VersionRef;
@@ -387,6 +494,10 @@ export async function planArtifactRestore(input: {
   const directory = generationDirectory(project, version.id);
   if (!directory.ok) return directory;
   const savedByTarget = new Map(originals.data.entries.map((entry) => [entry.target, entry]));
+  const records = await readGenerationRecords({ project, version, mode: "historical" });
+  if (!records.ok) return records;
+  const corrections = await verifyCorrectionRestoreScope({ project, version, originals: originals.data, targets: targets.data, records: records.data });
+  if (!corrections.ok) return corrections;
   const selected = new Map<string, OriginalEntry>();
   const changes: Foundation.Write[] = [];
   const affected = new Set<Protocol.SpecFile>();
@@ -395,6 +506,10 @@ export async function planArtifactRestore(input: {
     if (entry === undefined) return failure("SOURCE_MISSING", "Selected target has no original in this working round", { file: target });
     const current = await inspectRawArtifactFact(project, target);
     if (!current.ok) return current;
+    if (corrections.data.has(target) && current.data.state === "loaded" &&
+        (entry.state !== "loaded" || current.data.sha256 !== entry.sha256 || current.data.mode !== entry.mode)) {
+      return failure("STALE_INPUT", "The outer TEST differs from both its deletion and its saved original", { file: target });
+    }
     const before: Foundation.Before = current.data.state === "absent" ? { state: "absent" } : { state: "loaded", sha256: current.data.sha256 };
     if (entry.state === "absent") {
       changes.push({ path: target, before, action: "delete" });
@@ -406,8 +521,6 @@ export async function planArtifactRestore(input: {
     selected.set(target, entry);
     affected.add(recordSpecFile(entry));
   }
-  const records = await readGenerationRecords({ project, version, mode: "historical" });
-  if (!records.ok) return records;
   const matches = (record: GenerationSlot): boolean => {
     const original = selected.get(record.target);
     return original !== undefined && recordSpecFile(record) === recordSpecFile(original) &&
@@ -422,6 +535,43 @@ export async function planArtifactRestore(input: {
 
 function sameVersion(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {
   return left.kind === "baseline" ? right.kind === "baseline" : right.kind === "version" && left.id === right.id;
+}
+
+function verifyRetiringTestBinding(
+  snapshot: Specs.Snapshot,
+  file: Protocol.SpecFile,
+  slice: Specs.RetiringSlice,
+  binding: Specs.ArtifactBinding,
+  explicitTarget: Protocol.ProjectPath | undefined,
+): Protocol.Result<null> {
+  const test = slice.chunks.find(chunk => chunk.id === binding.owner);
+  if (binding.tdd !== undefined || test?.layer !== "tdd" || test.role !== "test") return success(null);
+
+  const root = slice.chunks.find(chunk => chunk.id === test.containingChunk);
+  const retained = slice.artifacts.filter(candidate => candidate.owner === root?.id);
+  const original = retained[0];
+  const [obligation] = slice.obligations;
+  if (snapshot.graphSchema !== "ait-specgraph/2" || snapshot.version.kind !== "version" ||
+      explicitTarget !== binding.target || test.file !== file || root?.file !== file || root.layer !== "tdd" ||
+      root.role !== "root" || root.containingChunk !== null || test.id !== root.id + ":TEST" ||
+      !sameVersion(test.source.version, snapshot.version) ||
+      retained.length !== 1 || original === undefined || original.tdd !== undefined ||
+      slice.artifacts.filter(candidate => retiringBindingFile(slice, candidate) === file).length !== 2 ||
+      slice.obligations.length !== 1 || obligation?.owner !== binding.owner || obligation.target !== binding.target ||
+      snapshot.chunks.some(chunk => chunk.id === root.id || chunk.id === test.id)) {
+    return failure("SOURCE_INVALID", "The retiring TEST must have one explicit obligation and its original retained input binding", { file });
+  }
+  const restored = canonicalTarget(snapshot.project, binding.target);
+  if (!restored.ok) return restored;
+  const preserved = canonicalTarget(snapshot.project, original.target);
+  if (!preserved.ok) return preserved;
+  if (restored.data.identity === preserved.data.identity || snapshot.artifacts.some(candidate =>
+      candidate.owner === root.id || candidate.owner === test.id ||
+      (process.platform === "win32" ? candidate.target.toLowerCase() === original.target.toLowerCase()
+        : candidate.target === original.target))) {
+    return failure("SOURCE_INVALID", "The retiring TEST and retained input must have distinct original bindings", { file });
+  }
+  return success(null);
 }
 
 export function resolveRetiringBeforeSnapshot(input: {
@@ -460,6 +610,8 @@ export function resolveRetiringBeforeSnapshot(input: {
       `Retiring source is not unique for ${target ?? tdd}`, { file: tdd });
   }
   const { slice, binding } = match;
+  const testBinding = verifyRetiringTestBinding(snapshot, tdd, slice, binding, target);
+  if (!testBinding.ok) return testBinding;
   const bindingPath = canonicalTarget(snapshot.project, binding.target);
   if (!bindingPath.ok) return bindingPath;
   for (const candidate of snapshot.artifacts) {

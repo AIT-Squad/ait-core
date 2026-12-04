@@ -3897,8 +3897,9 @@ function assembleIndexedDocument(input: {
   return parsed;
 }
 
-function replaceIndexedDocuments(view: IndexedView, replacements: readonly Specs.ParsedSpecDocument[]): IndexedView {
-  const files = new Set(replacements.map(({ document }) => document.file));
+function replaceIndexedDocuments(view: IndexedView, replacements: readonly Specs.ParsedSpecDocument[],
+  removed: readonly Protocol.SpecFile[] = []): IndexedView {
+  const files = new Set([...removed, ...replacements.map(({ document }) => document.file)]);
   const documents = view.documents.filter((document) => !files.has(document.file));
   const documentIndex = view.index.documents.filter((document) => !files.has(document.file));
   const chunks = view.index.chunks.filter((chunk) => !files.has(chunk.file));
@@ -3934,6 +3935,173 @@ function indexedContinuity(
   return orphan === undefined ? success(null) : failure("SPEC_INVALID", `Current chunk ${orphan.id} has lost its last structural source.`, {
     file: orphan.file, chunk: orphan.id, field: "changes.graph",
   });
+}
+
+interface TestInputCorrectionPlan {
+  file: Protocol.SpecFile;
+  ids: ReadonlySet<Protocol.ChunkId>;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+  graph: Graph;
+  touched: Protocol.ChunkId[];
+}
+
+function planTestInputCorrection(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionRef;
+  graph: Graph;
+  document: Specs.DocumentSnapshot | undefined;
+  changes: Specs.ChangeSet;
+  validation: Specs.ValidationInput;
+  recorded?: true;
+}): Protocol.Result<TestInputCorrectionPlan> {
+  const { project, version, graph, document, changes, validation } = input;
+  const correction = changes.testInputCorrection!;
+  const { owner, inputFile, testOwner, testFile, reason } = correction;
+  const field = "changes.testInputCorrection";
+  const conflict = (message: string, chunk = owner, file = document?.file) =>
+    failure<never>("MUTATION_CONFLICT", message, { chunk, ...(file === undefined ? {} : { file }), field });
+  if (version.kind !== "version" || graph.graphSchema !== "ait-specgraph/2" || validation.stage !== "tdd" ||
+      changes.migration !== undefined || changes.continuation !== undefined) {
+    return conflict("A test input correction requires a working direct-TEST TDD proposal.");
+  }
+  const requested = changes.graph;
+  if (input.recorded !== true && [
+    changes.decisions, requested.nodes.set, requested.nodes.remove, requested.add, requested.remove,
+    requested.artifactBindings.set, requested.artifactBindings.removeOwners, requested.testCoverage.set,
+    requested.testCoverage.removeTests, requested.interfaceExports.set, requested.interfaceExports.remove,
+    requested.dependencyUses.set, requested.dependencyUses.remove,
+  ].some((items) => items.length !== 0)) {
+    return conflict("A test input correction cannot be combined with independent specification or graph changes.");
+  }
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const root = nodes.get(owner);
+  const test = nodes.get(testOwner);
+  if (root === undefined || artifactOwnerKind(root) !== "tdd-root" || test === undefined ||
+      artifactOwnerKind(test) !== "tdd-test" || test.file !== root.file ||
+      test.containingChunk !== root.id || test.id !== `${root.id}:TEST`) {
+    return conflict("The correction must select an ordinary TDD root and the TEST of that same document.");
+  }
+  const sourceGraph = { ...graph, project, chunks: graph.nodes };
+  const inputBinding = directArtifactFacts(sourceGraph, root);
+  if (!inputBinding.ok) return inputBinding;
+  const testBinding = directArtifactFacts(sourceGraph, test);
+  if (!testBinding.ok) return testBinding;
+  if (inputBinding.data.binding.target !== inputFile || testBinding.data.binding.target !== testFile) {
+    return conflict("The correction files must match both exact current artifact bindings.");
+  }
+  if (document === undefined || document.file !== root.file) {
+    return failure("SOURCE_MISSING", "The complete selected TDD source is required for the correction.", { file: root.file, chunk: owner, field });
+  }
+  const { file } = document;
+  const parsed = parseSpecDocument({ file, version: document.version, content: document.content });
+  if (!parsed.ok) return parsed;
+  const ids = new Set(document.chunks.map(({ id }) => id));
+  const members = graph.nodes.filter((node) => node.file === file);
+  if (!deepEqual(parsed.data.document, document) || !ids.has(owner) || !ids.has(testOwner) ||
+      members.length !== ids.size || members.some((node) => !ids.has(node.id) || node.layer !== "tdd" ||
+        (node.id !== owner && node.containingChunk !== owner))) {
+    return failure("SOURCE_INVALID", "The selected TDD document does not match its complete graph membership and raw ranges.", { file, chunk: owner, field });
+  }
+  for (const chunk of parsed.data.chunks) {
+    const expected = chunk.id === owner ? inputFile : chunk.id === testOwner ? testFile : undefined;
+    const declared = targetDeclaration(chunk.content, file, chunk.id);
+    if (!declared.ok) return declared;
+    if (declared.data === null) continue;
+    const normalized = normalizePath({ scope: { root: project.cwd }, path: declared.data });
+    if (!normalized.ok || normalized.data.relative !== expected) {
+      return conflict("The original TDD target declaration disagrees with its binding.", chunk.id, file);
+    }
+  }
+  const incident = graph.edges.filter((edge) => ids.has(edge.src) || ids.has(edge.dst));
+  const details = incident[0];
+  const parent = details === undefined ? undefined : nodes.get(details.src);
+  if (incident.length !== 1 || details?.rel !== "details" || details.dst !== owner || parent?.role !== "responsibility" || parent.layer !== "fsd") {
+    return conflict("The selected TDD may be connected only by its one leaf responsibility details edge.");
+  }
+  if (!graph.edges.some((edge) => {
+    const target = nodes.get(edge.dst);
+    return edge.rel === "details" && edge.src === parent.id && target !== undefined && !ids.has(target.id) &&
+      artifactOwnerKind(target) === "tdd-root" && graph.artifacts.some((binding) => binding.owner === target.id);
+  })) {
+    return conflict("The leaf responsibility must retain another ordinary implementation.", parent.id, parent.file);
+  }
+  if (graph.nodes.some((node) => !ids.has(node.id) && node.containingChunk !== null && ids.has(node.containingChunk)) ||
+      graph.artifacts.some((binding) => binding.tdd === file || (ids.has(binding.owner) && binding.owner !== owner && binding.owner !== testOwner)) ||
+      graph.interfaceExports.some((row) => exportIds(row).some((id) => ids.has(id))) ||
+      graph.dependencyUses.some((row) => useIds(row).some((id) => ids.has(id)))) {
+    return conflict("The selected TDD still has a file member, artifact, interface, or dependency reference.");
+  }
+  const moduleOwner = graph.nodes.find((node) => node.file === parent.file && node.id === `${parent.containingChunk}:TEST`);
+  const parentRows = graph.testCoverage.filter((row) => row.test === moduleOwner?.id);
+  const parentCoverage = parentRows[0];
+  const unitRows = graph.testCoverage.filter((row) => row.test === testOwner);
+  const unit = unitRows[0];
+  if (moduleOwner === undefined || artifactOwnerKind(moduleOwner) !== "fsd-test" || parentRows.length !== 1 ||
+      parentCoverage?.kind !== "module" || parentCoverage.unitTargets.filter((id) => id === testOwner).length !== 1 ||
+      unitRows.length !== 1 || unit?.kind !== "unit" || !deepEqual(unit.subjects, [owner]) ||
+      unit.testTdds.length !== 0 || unit.childTests.length !== 0 || unit.unitTargets.length !== 0 ||
+      unit.requiredRuns.length === 0 || unit.requiredRuns.some((run) => run.testTdd !== undefined || run.scenario !== null)) {
+    return conflict("The selected TDD must have its own unit coverage and exactly one direct parent module prerequisite.");
+  }
+  for (const row of graph.testCoverage) {
+    if (row === unit) continue;
+    if (ids.has(row.test) || row.subjects.some((id) => ids.has(id)) || row.childTests.some((id) => ids.has(id)) ||
+        row.unitTargets.some((id) => ids.has(id) && (row !== parentCoverage || id !== testOwner)) ||
+        row.testTdds.includes(file) || row.requiredRuns.some((run) => run.testTdd === file ||
+          (run.scenario !== null && ids.has(run.scenario)))) {
+      return conflict(`Current TEST ${row.test} still references the selected TDD.`, row.test);
+    }
+  }
+  const delta: Specs.GraphDelta = {
+    nodes: { set: [], remove: sortedUnique([...ids]) }, add: [], remove: [details],
+    artifactBindings: { set: [], removeOwners: sortedUnique([owner, testOwner]) },
+    testCoverage: { set: [{ ...parentCoverage, unitTargets: parentCoverage.unitTargets.filter((id) => id !== testOwner) }],
+      removeTests: [testOwner] },
+    interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] },
+  };
+  const decisions: Specs.Decision[] = document.chunks.map((range) => ({
+    id: range.id, action: "delete", reason, before: { file, documentSha256: document.sha256, range },
+  }));
+  if (input.recorded === true && (!deepEqual(continuationGraph(requested), continuationGraph(delta)) ||
+      !deepEqual(changes.decisions, decisions))) {
+    return failure("SOURCE_INVALID", "The recorded test input correction does not match its derived document and graph changes.", { file, chunk: owner, field });
+  }
+  const touched = new Set(ids);
+  const edges = applyEdges(graph.edges, delta, touched);
+  if (!edges.ok) return edges;
+  const artifacts = applyArtifacts(graph.artifacts, delta, touched);
+  if (!artifacts.ok) return artifacts;
+  const coverage = applyCoverage(graph.testCoverage, delta, touched);
+  if (!coverage.ok) return coverage;
+  const survivors = { ...graph, nodes: graph.nodes.filter((node) => !ids.has(node.id)),
+    artifacts: graph.artifacts.filter((binding) => binding.owner !== owner && binding.owner !== testOwner),
+    testCoverage: graph.testCoverage.filter((row) => row !== unit) };
+  const next = { ...survivors, edges: edges.data, artifacts: artifacts.data, testCoverage: coverage.data };
+  const structure = validateDirectGraph({ ...next, project, chunks: next.nodes });
+  if (!structure.ok) return structure;
+  const continuity = indexedContinuity(survivors, next, new Map());
+  if (!continuity.ok) return continuity;
+  return success({ file, ids, changes: { ...changes, decisions, graph: delta }, graph: next,
+    validation: { ...validation, required: validation.required.filter((id) => !ids.has(id)) },
+    touched: sortedUnique([...ids, parent.id, parentCoverage.test]) });
+}
+
+function fullTestInputCorrectionSnapshot(before: Specs.Snapshot, plan: TestInputCorrectionPlan): Protocol.Result<SemanticChangeResult> {
+  const { revision: _revision, ...original } = before;
+  const { edges, artifacts, testCoverage } = plan.graph;
+  const current = { ...original, chunks: before.chunks.filter((chunk) => !plan.ids.has(chunk.id)),
+    documents: before.documents.filter((document) => document.file !== plan.file), edges, artifacts, testCoverage };
+  const revision = hashSnapshot(current);
+  return revision.ok ? success({ snapshot: { ...current, revision: revision.data }, touched: plan.touched }) : revision;
+}
+
+function planFullTestInputCorrection(before: Specs.Snapshot, changes: Specs.ChangeSet, validation: Specs.ValidationInput,
+  recorded?: true): Protocol.Result<TestInputCorrectionPlan> {
+  const root = before.chunks.find((chunk) => chunk.id === changes.testInputCorrection!.owner);
+  return planTestInputCorrection({ project: before.project, version: before.version,
+    graph: { ...before, nodes: before.chunks }, document: before.documents.find((document) => document.file === root?.file),
+    changes, validation, ...(recorded === true ? { recorded } : {}) });
 }
 
 function applyIndexedBusiness(
@@ -4212,12 +4380,30 @@ function proposeIndexedSpecChange(input: {
   }
   const duplicateRequired = duplicate(validation.required);
   if (duplicateRequired !== null) return failure("USAGE_ERROR", `Required chunk ${duplicateRequired} is repeated.`, { chunk: duplicateRequired, field: "validation.required" });
-  const candidate = buildIndexedCandidate({ before, changes, validation, facts });
+  let candidate: ReturnType<typeof buildIndexedCandidate>;
+  let effectiveValidation = validation;
+  if (changes.testInputCorrection !== undefined) {
+    const file = facts.nodes.get(changes.testInputCorrection.owner)?.file;
+    const plan = planTestInputCorrection({ project: before.project, version: before.version, graph: before.graph,
+      document: file === undefined ? undefined : facts.documents.get(file), changes, validation });
+    if (!plan.ok) return plan;
+    const removed = plan.data;
+    const after = replaceIndexedDocuments({ ...before, graph: removed.graph }, [], [removed.file]);
+    const business = applyIndexedBusiness(before, after, removed.changes, removed.validation, new Set(removed.touched));
+    if (!business.ok) return business;
+    effectiveValidation = removed.validation;
+    candidate = success({ after: { ...after, business: business.data,
+      origins: after.origins.filter((origin) => origin.file !== removed.file),
+      scope: { ids: after.scope.ids.filter((id) => !removed.ids.has(id)), files: after.scope.files.filter((file) => file !== removed.file) },
+    }, changes: removed.changes, touched: removed.touched, issues: [], artifactRebindings: new Map() });
+  } else {
+    candidate = buildIndexedCandidate({ before, changes, validation, facts });
+  }
   if (!candidate.ok) return candidate;
   const revision = hashSnapshot(candidate.data.after);
   if (!revision.ok) return revision;
   const after = { ...candidate.data.after, revision: revision.data };
-  const validated = validateSpec({ view: after, validation });
+  const validated = validateSpec({ view: after, validation: effectiveValidation });
   if (!validated.ok) return validated;
   const interfaceFailure = candidate.data.interfaceFailure;
   // Check the whole candidate even when an interface source was unavailable.
@@ -4233,7 +4419,7 @@ function proposeIndexedSpecChange(input: {
   const candidateIssues = [...candidate.data.issues, ...(interfaceFailure?.details?.issues ?? [])];
   if (candidateIssues.length > 0) {
     const issues = [...report.issues, ...candidateIssues.sort((left, right) => compareText(left.chunk ?? "", right.chunk ?? ""))];
-    const fingerprint = hashReport({ candidateRevision: revision.data, validation, issues });
+    const fingerprint = hashReport({ candidateRevision: revision.data, validation: effectiveValidation, issues });
     if (!fingerprint.ok) return fingerprint;
     report = { passed: false, issues, fingerprint: fingerprint.data };
   }
@@ -4246,7 +4432,7 @@ function proposeIndexedSpecChange(input: {
     return success({ ...proposal, after: before, touched: [], writes: { scope: { root: before.project.cwd }, changes: [] }, batch: null });
   }
   const record: Omit<Specs.ChangeBatch, "id"> = {
-    baseRevision: before.mutationRevision, changes: actual, validation,
+    baseRevision: before.mutationRevision, changes: actual, validation: effectiveValidation,
     candidateSemanticRevision: revision.data, reportFingerprint: report.fingerprint,
   };
   const batchDigest = hashChangeBatch(record);
@@ -4313,6 +4499,14 @@ export function proposeSpecChange(input: {
     return failure("MIGRATION_REQUIRED", "Pure spec proposals require a strict spec-evolution/1 view.", {
       field: "before.semantic.profile",
     });
+  }
+  if (changes.data.testInputCorrection !== undefined) {
+    const plan = planFullTestInputCorrection(before.data.semantic, changes.data, validation.data);
+    if (!plan.ok) return plan;
+    const candidate = fullTestInputCorrectionSnapshot(before.data.semantic, plan.data);
+    if (!candidate.ok) return candidate;
+    return completeProposal({ before: before.data, changes: plan.data.changes, validation: plan.data.validation,
+      candidate: candidate.data, current: true });
   }
   const removed = changes.data.graph.nodes.remove[0];
   if (removed !== undefined) {
@@ -4412,6 +4606,14 @@ export function projectHistoricalSpecChange(input: {
     });
   }
   const validation = { ...batch.validation, policy: before.data.policy };
+  if (changes.data.testInputCorrection !== undefined) {
+    const plan = planFullTestInputCorrection(before.data.semantic, changes.data, validation, true);
+    if (!plan.ok) return plan;
+    const candidate = fullTestInputCorrectionSnapshot(before.data.semantic, plan.data);
+    if (!candidate.ok) return candidate;
+    const projection = completeProposal({ before: before.data, changes: plan.data.changes, validation: plan.data.validation, candidate: candidate.data });
+    return projection.ok ? success({ after: projection.data.after, report: projection.data.report }) : projection;
+  }
   let candidate = applySemanticChanges(before.data, changes.data, validation, "history");
   if (changes.data.migration !== undefined && (!candidate.ok || candidate.data.snapshot.revision !== batch.candidateSemanticRevision)) {
     // Earlier migration batches assembled a new file without the source header.
@@ -5006,6 +5208,43 @@ function indexedConversionSourceRemovals(
   return removed;
 }
 
+function verifyPromotedTestInputCorrections(input: {
+  project: Protocol.ProjectContext;
+  graph: Graph;
+  documents: readonly { file: Protocol.SpecFile }[];
+  changes: readonly Specs.ChangeBatch[];
+}): Protocol.Result<null> {
+  const { project, graph, documents, changes } = input;
+  const currentFiles = new Set(documents.map(({ file }) => file));
+  const currentNodes = new Set(graph.nodes.map(({ id }) => id));
+  const scope = { root: project.cwd };
+  for (const batch of changes) {
+    const { testInputCorrection: correction, decisions, graph: delta } = batch.changes;
+    if (correction === undefined) continue;
+    const source = decisions.find((decision) => decision.id === correction.owner);
+    if (graph.graphSchema !== "ait-specgraph/2" || batch.validation.stage !== "tdd" || source?.action !== "delete") {
+      return failure("CONFIRMATION_STALE", "A confirmed correction has no source-bound TDD removal.", { chunk: correction.owner, field: "changes" });
+    }
+    const { file, documentSha256 } = source.before;
+    const removed = new Set(delta.nodes.remove);
+    const paths = [correction.inputFile, correction.testFile].map((path) => normalizePath({ scope, path }));
+    const identities = new Set(paths.flatMap((path) => path.ok ? [path.data.identity] : []));
+    if (removed.size !== decisions.length || !removed.has(correction.owner) || !removed.has(correction.testOwner) ||
+        decisions.some((decision) => decision.action !== "delete" || !removed.has(decision.id) ||
+          decision.before.file !== file || decision.before.documentSha256 !== documentSha256 || decision.before.range.id !== decision.id) ||
+        currentFiles.has(file) || [...removed].some((id) => currentNodes.has(id)) || identities.size !== 2 ||
+        graph.artifacts.some(({ target }) => {
+          const normalized = normalizePath({ scope, path: target });
+          return normalized.ok && identities.has(normalized.data.identity);
+        })) {
+      return failure("CONFIRMATION_STALE", "The confirmed correction must still account for the entire exited design and both withdrawn bindings.", {
+        file, chunk: correction.owner, field: "changes",
+      });
+    }
+  }
+  return success(null);
+}
+
 function proposeIndexedConfirmedPromotion(input: {
   baseline: IndexedView;
   working: IndexedView;
@@ -5034,7 +5273,14 @@ function proposeIndexedConfirmedPromotion(input: {
         !deepEqual(baseline.policy, working.policy)) {
       return failure("CONFIRMATION_STALE", "Promotion without effective batches requires the original business, profile, and policy facts.", { field: "working" });
     }
-    const workingAsBaseline = hashSnapshot({ ...baseline, index: working.index, graph: working.graph });
+    const workingAsBaseline = hashSnapshot({
+      ...baseline,
+      index: working.index,
+      graph: working.graph,
+      documents: [],
+      scope: { ids: [], files: [] },
+      origins: [],
+    });
     if (!workingAsBaseline.ok) return workingAsBaseline;
     if (workingAsBaseline.data !== baseline.revision) {
       return failure("CONFIRMATION_STALE", "Promotion without effective batches cannot change the baseline graph or index.", { field: "changes" });
@@ -5067,6 +5313,9 @@ function proposeIndexedConfirmedPromotion(input: {
     last = registered.index;
     for (const decision of batch.changes.decisions) decisions.set(decision.id, decision);
   }
+  const corrections = verifyPromotedTestInputCorrections({ project: working.project, graph: working.graph,
+    documents: working.index.documents, changes });
+  if (!corrections.ok) return corrections;
   const graphTouched = changedGraphIds(baseline.graph, working.graph);
   const changedPlacements = new Map<Protocol.ChunkId, Specs.Placement>();
   for (const batch of changes) for (const decision of batch.changes.decisions) {
@@ -5831,6 +6080,9 @@ export function proposeSpecRestore(input: {
     "USAGE_ERROR",
   );
   if (!plan.ok) return plan;
+  if (plan.data.changes.testInputCorrection !== undefined) {
+    return failure("REVERT_PRECHECK_FAILED", "A test input correction belongs to a current TDD proposal.", { field: "plan.changes.testInputCorrection" });
+  }
   const validation = parseSchema(
     SpecsValidationInputSchema,
     record.data.validation,

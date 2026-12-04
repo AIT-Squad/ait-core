@@ -618,6 +618,12 @@ async function selectArtifactOriginals(input: {
         return failure("SOURCE_MISSING", "Artifact owner has no source in this round", { chunk: owner });
       if (originalsForOwner.length !== 1)
         return failure("TARGET_NOT_UNIQUE", "Retiring artifact owner must identify one original", { chunk: owner });
+      if (snapshot.projection === "indexed/1" && mutation.history?.batches.some(({ changes: { testInputCorrection } }) =>
+        testInputCorrection?.testOwner === owner && testInputCorrection.testFile === prior.target)) {
+        // planArtifactRestore validates the effective correction, deletion delivery, and saved original.
+        selected.push(prior);
+        continue;
+      }
       const tdd = prior.ownerFile ?? prior.tdd;
       if (tdd === undefined) return failure("SOURCE_INVALID", "Retiring artifact original has no source file", { chunk: owner });
       const retiring = resolveRetiringBeforeSnapshot({ snapshot, tdd, target: prior.target });

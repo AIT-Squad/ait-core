@@ -54,6 +54,7 @@ import {
   commitVersion,
   openVersion,
   readMigrationPreflight,
+  readVersionChangeSource,
   readVersionHistory,
   readVersionSnapshot,
   confirmVersion,
@@ -2837,6 +2838,172 @@ describe("unit_version_manager | actual TEST and final binding", () => {
     });
   });
 
+
+  it("retires the outer TEST of a misregistered input and preserves the parent's actual runs", { timeout: 300_000 }, async () => {
+    await withVersionWorkspace(async (base) => {
+      const { executeOperation } = await import("../src/api/operations.js");
+      const { context: project } = e4Data(await initializeProject({ cwd: base, name: "confirmed_test_input_correction",
+        entrypoint: versioningEntrypoint() }), "initialize the correction project");
+      const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
+      writeFile(base, ".gitignore", "project-docs/\ne4-process-events.jsonl\n");
+      initRepo(base);
+      gitCommitAll(base, "host before the first generation");
+      fs.appendFileSync(path.join(root.root, ".gitignore"), ".meta/acceptance/**/plan.local.json\n");
+      writeRepositories(base, { hostUrl: base, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+      gitCommitAll(root.root, "configure the correction fixture repositories");
+      const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "empty /2 baseline");
+      const fixture: E4Fixture = { base, project, root, baseline, startBytes: Buffer.alloc(0) };
+      const original = { kind: "version", id: e3VERSION } as const;
+      const corrected = { kind: "version", id: "v1.1" } as const;
+      const inputOwner = "[TDD]-generation_input_fixture";
+      const testOwner = inputOwner + ":TEST";
+      const oldTdd = "tdd/" + inputOwner + ".md";
+      const inputFile = "tests/fixtures/e4_correction_input.cjs";
+      const testFile = "tests/e4_correction_input.unit.test.cjs";
+      const realUnitFile = "tests/e4_engine.unit.test.cjs";
+      const removedRun = "unit_fixture_input";
+      const inputBytes = Buffer.from(e4Implementation.replaceAll("\n", "\r\n") + "// retained fixture input Ω  \r\n");
+      const inputSha256 = e3Sha256(inputBytes);
+      const testSha256 = e3Sha256(e4TestProgram);
+      const indexed = async (version: Protocol.VersionRef) => e4Data(await readMutationSnapshot({ project,
+        version, scope: { files: [], ids: [] } }), "read the effective /2 graph");
+
+      e4Data(await openVersion({ project, version: original.id }), "open the original version");
+      await e4ReviewApply(project, "prd", { kind: "prd", file: e3PRD_FILE }, e3PrdChanges());
+      e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the original requirements");
+      await e4DirectTestDesign(project, original, e4IMPL_ARTIFACT, realUnitFile);
+      const parentCoverage = (await indexed(original)).graph.testCoverage.find(({ test }) => test === e3FSD_TEST);
+      if (parentCoverage?.kind !== "module") throw new Error("The fixture needs the real parent TEST coverage");
+      const graph = e3EmptyGraph();
+      graph.nodes.set.push(e3Node(inputOwner, oldTdd, "tdd", null, "root"), e3Node(testOwner, oldTdd, "tdd", inputOwner, "test"));
+      graph.add.push({ src: e3FSD_RESP, dst: inputOwner, rel: "details" });
+      graph.artifactBindings.set.push({ owner: inputOwner, target: inputFile }, { owner: testOwner, target: testFile });
+      graph.testCoverage.set.push({ test: testOwner, kind: "unit", subjects: [inputOwner], testTdds: [], childTests: [],
+        unitTargets: [], requiredRuns: [{ id: removedRun, scenario: null }] },
+      { ...parentCoverage, unitTargets: [...parentCoverage.unitTargets, testOwner] });
+      await e4ReviewApply(project, "tdd", { kind: "tdd", file: oldTdd, parent: e3FSD_RESP }, { graph, decisions: [
+        e3Add(inputOwner, oldTdd, e3TddChunk(inputOwner, "Fixture input declared as a deliverable", inputFile),
+          null, "Record the initial registration of the fixture input"),
+        e3Add(testOwner, oldTdd, e3TddChunk(testOwner, "Outer check of the fixture input", testFile, true),
+          inputOwner, "Record the outer unit run added by the initial registration"),
+      ] });
+      e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm the original design and both unit prerequisites");
+      for (const [owner, content] of [[e3IMPL_ROOT, e4Implementation], [e3IMPL_TEST, e4TestProgram],
+        [e3FSD_TEST, e4TestProgram], [inputOwner, inputBytes.toString("utf8")], [testOwner, e4TestProgram]] as const) {
+        const result = e4Data(await prepareGeneration({ project, owner }), "prepare the original artifact " + owner);
+        if (result.mode !== "prepare") throw new Error("Expected an original generation delivery for " + owner);
+        await e4WriteReceipt(project, result.delivery, content);
+      }
+      const runs = [
+        { id: "unit_generation_impl", testChunkId: e3IMPL_TEST, file: realUnitFile, input: e4IMPL_ARTIFACT },
+        { id: removedRun, testChunkId: testOwner, file: testFile, input: inputFile },
+        { id: "module_generation", testChunkId: e3FSD_TEST, file: e4TEST_ARTIFACT, input: e4IMPL_ARTIFACT },
+        { id: "quality_generation_test", testChunkId: e3FSD_TEST, file: e4TEST_ARTIFACT, input: e4IMPL_ARTIFACT },
+      ].map(({ file, input, ...run }) => ({ ...run, command: '"' + process.execPath + '" "' + file + '" "' + input + '" ' + run.id }));
+      const configure = async (version: string, selectedRuns: typeof runs) => {
+        await executeOperation(base, "acceptance.set", { command: "node",
+          plan: { protocol: "spec-evolution/1", version, runs: selectedRuns } });
+        const { plan } = e4Data(await E4Acceptance.readAcceptanceConfiguration({ project }), "read the registered TEST plan");
+        if (plan === null) throw new Error("The registered TEST plan is missing");
+        return plan;
+      };
+      const originalPlan = await configure(original.id, runs);
+      expect(originalPlan.after.find(({ run }) => run === "module_generation")?.prerequisites)
+        .toEqual(expect.arrayContaining([removedRun, "unit_generation_impl"]));
+      const originalFinal = await e4Confirm(fixture);
+      e4ExpectFullPass(originalPlan, originalFinal.acceptance);
+      await executeOperation(base, "version.merge", { version: original.id });
+      expect(e4Data(await openVersion({ project, version: corrected.id }), "open from the actual merged design").basedOn).toBe(original.id);
+      await e4ReviewUnchangedLayer(fixture, corrected.id, "prd");
+      await e4ReviewUnchangedLayer(fixture, corrected.id, "fsd");
+      await e4ReviewApply(project, "tdd", { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP },
+        { decisions: [], graph: e3EmptyGraph() });
+
+      const before = await indexed(corrected);
+      const selection = { project, version: corrected.id };
+      const fsdConfirmations = () => readLayerConfirmations({ ...selection, layer: "fsd", projection: "identities" });
+      const confirmedFsd = e4Data(await fsdConfirmations(), "original confirmed FSD in the successor");
+      const scope = { id: inputOwner, file: oldTdd, parent: e3FSD_RESP };
+      const protocol = "spec-evolution/1";
+      const discussion = await executeOperation(base, "tdd.create", { ...scope, evolution: { protocol, kind: "analyze" } });
+      if (!("context_token" in discussion) || typeof discussion.context_token !== "string") throw new Error("Expected a correction discussion token");
+      expect(await executeOperation(base, "tdd.create", { ...scope, contextToken: discussion.context_token,
+        evolution: { protocol, kind: "apply", decisions: [], graph: {
+          nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] },
+          interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
+        }, testInputCorrection: { inputFile, testFile, reason: "Keep the fixture data and retire only its mistakenly registered outer TEST" } },
+      })).toMatchObject({ mode: "written", evolution: { staged_deletions: [testOwner] } });
+      e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm the correction and retained implementation");
+      const after = await indexed(corrected);
+      expect(e4Data(await fsdConfirmations(), "FSD confirmation after the correction")).toEqual(confirmedFsd);
+      expect(after.graph.testCoverage.find(({ test }) => test === e3FSD_TEST)).toEqual(parentCoverage);
+      expect(after.index.documents.some(({ file }) => file === oldTdd)).toBe(false);
+      const batch = after.history?.batches.find(({ changes }) => changes.testInputCorrection?.testOwner === testOwner);
+      expect(batch?.changes.testInputCorrection).toMatchObject({ owner: inputOwner, inputFile, inputSha256, testOwner, testFile, testSha256 });
+      const oldSource = e4Data(await readVersionChangeSource({ ...selection, current: after, revision: before.revision, files: [oldTdd] }),
+        "query the original design and bindings from the accepted change");
+      expect(oldSource.artifacts.filter(({ owner }) => owner === inputOwner || owner === testOwner)).toEqual(expect.arrayContaining([
+        { owner: inputOwner, target: inputFile }, { owner: testOwner, target: testFile },
+      ]));
+      expect(oldSource.documents.map(({ file, sha256 }) => ({ file, sha256 }))).toEqual(before.index.documents.filter(({ file }) => file === oldTdd));
+
+      const delivery = await executeOperation(base, "delivery.prepare", { ownerChunkId: testOwner, version: corrected.id,
+        artifactAction: "delete", output: "memory" });
+      expect(delivery).toMatchObject({ version: corrected.id, owner_chunk_id: testOwner, owner_file: oldTdd, owner_kind: "tdd-test",
+        target_file: testFile, target_state: "loaded", artifact_action: "delete", before_artifact_sha256: testSha256 });
+      if (!("generation_token" in delivery) || typeof delivery.generation_token !== "string") throw new Error("Expected a deletion delivery token");
+      const retainedPath = path.join(base, inputFile);
+      const retiredPath = path.join(base, testFile);
+      expect(fs.readFileSync(retainedPath)).toEqual(inputBytes);
+      expect(e3Sha256(fs.readFileSync(retiredPath))).toBe(testSha256);
+      fs.rmSync(retiredPath);
+      const beforeGates = e4ReadEvents(fixture);
+      const denied = async () => {
+        await expect(executeOperation(base, "version.confirm", { version: corrected.id }))
+          .rejects.toMatchObject({ code: "GENERATION_INVALID", details: { effect: "none" } });
+        expect(e4ReadEvents(fixture)).toEqual(beforeGates);
+        expect(e4Data(await readFinalConfirmation(selection), "unmet correction gate saves no confirmation")).toBeNull();
+      };
+      await denied();
+      expect(await executeOperation(base, "generation.registerReceipt", { generationToken: delivery.generation_token, artifactAction: "delete" }))
+        .toMatchObject({ version: corrected.id, owner_chunk_id: testOwner, owner_file: oldTdd, target_file: testFile,
+          artifact_action: "delete", artifact_state: "absent", before_artifact_sha256: testSha256 });
+      expect(e4Data(await readVersionArtifacts(selection), "only the deleted TEST stores original artifact bytes").entries)
+        .toEqual([expect.objectContaining({ target: testFile, owner: testOwner, ownerFile: oldTdd, state: "loaded", sha256: testSha256 })]);
+      const correctedRuns = runs.filter(({ id }) => id !== removedRun);
+      const plan = await configure(corrected.id, correctedRuns);
+      expect(plan.runs.map(({ id }) => id).sort()).toEqual(originalPlan.runs.map(({ id }) => id).filter(id => id !== removedRun).sort());
+      expect(plan.runs).toHaveLength(originalPlan.runs.length - 1);
+      expect(plan.after.find(({ run }) => run === "module_generation")?.prerequisites).toEqual(["unit_generation_impl"]);
+      fs.writeFileSync(retainedPath, Buffer.concat([inputBytes, Buffer.from("// drift after the receipt\n")]));
+      try {
+        await denied();
+      } finally {
+        fs.writeFileSync(retainedPath, inputBytes);
+      }
+
+      expect(await executeOperation(base, "version.confirm", { version: corrected.id })).toMatchObject({ version: corrected.id, passed: true,
+        acceptance: { ran: true, passed: true, exitCode: 0 } });
+      const saved = e4Data(await readFinalConfirmation(selection), "confirmed artifacts and actual revised TEST round");
+      expect(saved?.request.artifactPaths).toEqual([e4IMPL_ARTIFACT, realUnitFile, e4TEST_ARTIFACT, inputFile, testFile].sort());
+      if (saved === null) throw new Error("The real correction confirmation must be saved");
+      e4ExpectFullPass(plan, saved.result.acceptance, originalFinal.acceptance.evidence);
+      e4ExpectProcesses(fixture, beforeGates, plan);
+      const beforeMerge = e4ReadEvents(fixture);
+      expect(await executeOperation(base, "version.merge", { version: corrected.id })).toMatchObject({ version: corrected.id, tag_created: true });
+      expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
+      expect(fs.readFileSync(retainedPath)).toEqual(inputBytes);
+      expect(fs.existsSync(retiredPath)).toBe(false);
+      const binding = e3ReadMergedBinding(root, corrected.id);
+      expect(e3GitBytes(base, ["show", binding.hostCommit + ":" + inputFile])).toEqual(inputBytes);
+      const promoted = await indexed({ kind: "baseline" });
+      expect(promoted.graph.artifacts).toEqual(after.graph.artifacts);
+      expect(promoted.graph.artifacts.some(({ target }) => target === inputFile || target === testFile)).toBe(false);
+      const historical = e4Data(await readSpecSnapshot({ project, version: original }), "read the original merged version after correction");
+      expect(historical.artifacts.filter(({ target }) => target === inputFile || target === testFile))
+        .toEqual(oldSource.artifacts.filter(({ target }) => target === inputFile || target === testFile));
+    });
+  });
 
   it("confirms a reopened TDD from its accepted empty analysis and a new batch, then blocks a genuinely unconfirmed upstream change", { timeout: 240_000 }, async () => {
     await withVersionWorkspace(async (base) => {

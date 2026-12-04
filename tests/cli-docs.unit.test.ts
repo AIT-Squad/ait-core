@@ -228,7 +228,7 @@ function checkDocumentedGeneration(file: typeof CLI_DOC): void {
     ["codegen receipt", "成功data",
       /普通回执.*version:string.*target_file:string.*bundle_sha256:string.*artifact_sha256:string.*generated_at:string/u,
       /删除回执.*artifact_action:"delete".*artifact_state:"absent".*before_artifact_sha256:string.*deleted_at:string/u],
-    ["codegen receipt", "结果属主", /owner_chunk_id.*owner_file.*owner_kind.*普通根.*tdd_root.*两类 TEST 省略.*旧绑定.*真实 tdd_root/u],
+    ["codegen receipt", "结果属主", /owner_chunk_id.*owner_file.*owner_kind.*普通根.*tdd_root.*两类 TEST 省略.*旧图返回该版真实 tdd_root/u],
     ["codegen receipt", "副作用/错误/重试", /实际文件字节计算 SHA-256.*删除回执核实该路径不存在.*相同有效令牌与相同目标结果可重复登记/u],
     ["codegen verify", "定位失败文件", /target_file.*code.*message.*owner_chunk_id.*tdd_root.*codegen prepare.*历史发现.*原文件绑定/u],
     ["codegen verify", "副作用/错误/重试", /只读.*历史绑定与current drift分开/u],

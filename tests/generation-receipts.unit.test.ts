@@ -847,6 +847,155 @@ describe("unit_generation_receipts | ordinary evidence and current validity", ()
 });
 
 describe("unit_generation_receipts | observed receipt planning", () => {
+  it("registers a real corrected outer TEST deletion for only its original owner and unchanged input", { timeout: 180_000 }, async () => {
+    const workspace = await initializeManagedGeneration("direct");
+    const { project, root } = workspace;
+    const prdFile = "prd/" + E3_PRD + ".md", fsdFile = "fsd/" + E3_FSD + ".md";
+    const duty = E3_FSD + ":artifact_1", moduleTest = E3_FSD + ":TEST";
+    const moduleFile = "tests/receipt-correction-module.cjs";
+    const implementation = { owner: "[TDD]-receipt_correction_impl", file: "tdd/[TDD]-receipt_correction_impl.md",
+      target: "src/receipt-correction.cjs", test: "[TDD]-receipt_correction_impl:TEST",
+      testFile: "tests/receipt-correction-unit.cjs", run: "receipt_unit" };
+    const input = { owner: "[TDD]-receipt_correction_input", file: "tdd/[TDD]-receipt_correction_input.md",
+      target: "tests/fixtures/receipt-correction-input.cjs", test: "[TDD]-receipt_correction_input:TEST",
+      testFile: "tests/receipt-correction-outer.cjs", run: "receipt_width_unit" };
+    const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [duty],
+      testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "receipt_leaf", scenario: null }] };
+    const fsdScope = { kind: "fsd", file: fsdFile, parent: E3_PRD } as const;
+    const tddScope = (file: Protocol.SpecFile) => ({ kind: "tdd" as const, file, parent: duty });
+    const changeFile = (layer: Protocol.Layer, file: Protocol.SpecFile, entries: Parameters<typeof e3Document>[3]) =>
+      addGenerationFile(e3Document(file, E3_WORKING, layer, entries).chunks, file);
+    const criterion = "1. WHEN 输入为空 THEN 测试 SHALL 核对结果为零。";
+    await applyGenerationDesign(project, "prd", { kind: "prd", file: prdFile }, changeFile("prd", prdFile, [
+      { id: E3_PRD, role: "root", title: "Correction receipts", body: "确认保留输入和需要删除的 TEST。", containingChunk: null },
+      { id: E3_PRD + ":requirement_1", role: "responsibility", title: "Measure input", containingChunk: E3_PRD,
+        body: "**用户故事:** 作为维护者，我希望计算输入宽度。\n\n### 验收标准\n" + criterion },
+    ]));
+    await confirmGenerationLayer(project, "prd");
+    const fsd = changeFile("fsd", fsdFile, [
+      { id: E3_FSD, role: "root", title: "Correction module", containingChunk: null,
+        body: "提供输入宽度。\n\n### 对外接口\nexport function width(value: string): number;" },
+      { id: duty, role: "responsibility", title: "Calculate width", containingChunk: E3_FSD,
+        body: "返回输入长度。\n\n### 对外接口\nexport function width(value: string): number;" },
+      { id: moduleTest, role: "test", title: "TEST module width", containingChunk: E3_FSD,
+        body: criterion + "\n\n### 对外接口\n" },
+    ]);
+    fsd.graph.add = [{ src: E3_PRD, dst: E3_FSD, rel: "derives" }];
+    fsd.graph.artifactBindings.set = [{ owner: moduleTest, target: moduleFile }];
+    fsd.graph.testCoverage.set = [moduleCoverage];
+    await applyGenerationDesign(project, "fsd", fsdScope, fsd);
+    await confirmGenerationLayer(project, "fsd");
+    const unitTargets: Protocol.ChunkId[] = [];
+    for (const spec of [implementation, input]) {
+      const design = changeFile("tdd", spec.file, [
+        { id: spec.owner, role: "root", title: "Width input design", containingChunk: null,
+          body: "```yaml\ntarget_file: " + spec.target + "\n```\n\n提供被测内容。" },
+        { id: spec.test, role: "test", title: "TEST width input", containingChunk: spec.owner,
+          body: "```yaml\ntarget_file: " + spec.testFile + "\n```\n\n" + criterion },
+      ]);
+      unitTargets.push(spec.test);
+      design.graph.add = [{ src: duty, dst: spec.owner, rel: "details" }];
+      design.graph.artifactBindings.set = [{ owner: spec.owner, target: spec.target }, { owner: spec.test, target: spec.testFile }];
+      design.graph.testCoverage.set = [{ test: spec.test, kind: "unit", subjects: [spec.owner], testTdds: [], childTests: [],
+        unitTargets: [], requiredRuns: [{ id: spec.run, scenario: null }] }, { ...moduleCoverage, unitTargets: [...unitTargets] }];
+      await applyGenerationDesign(project, "tdd", tddScope(spec.file), design);
+    }
+    e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen FSD for the two direct unit prerequisites");
+    await applyGenerationDesign(project, "fsd", fsdScope, emptyGenerationChanges());
+    await confirmGenerationLayer(project, "fsd");
+    for (const spec of [implementation, input]) await applyGenerationDesign(project, "tdd", tddScope(spec.file), emptyGenerationChanges());
+    await confirmGenerationLayer(project, "tdd");
+
+    const inputBytes = Buffer.from("module.exports = ''; // retained input 雪\r\n");
+    const outerBytes = Buffer.from("require('node:assert/strict').equal(require('./fixtures/receipt-correction-input.cjs'), '');\r\n");
+    const inputPath = path.join(root, input.target), testPath = path.join(root, input.testFile);
+    fs.mkdirSync(path.dirname(inputPath), { recursive: true });
+    fs.writeFileSync(inputPath, inputBytes);
+    fs.writeFileSync(testPath, outerBytes);
+    e3Data(await reopenLayer({ project, layer: "tdd" }), "reopen the same TDD version for correction");
+    const correction = { owner: input.owner, inputFile: input.target, inputSha256: sha256(inputBytes),
+      testOwner: input.test, testFile: input.testFile, testSha256: sha256(outerBytes), reason: "Keep the fixture input and withdraw its outer TEST." };
+    await applyGenerationDesign(project, "tdd", tddScope(input.file), { ...emptyGenerationChanges(), testInputCorrection: correction });
+    await applyGenerationDesign(project, "tdd", tddScope(implementation.file), emptyGenerationChanges());
+    await confirmGenerationLayer(project, "tdd");
+
+    const history = async () => e3Data(await readGenerationRecords({ project, version: E3_WORKING, target: input.testFile, mode: "historical" }),
+      "read the actual outer TEST history");
+    const prepareDelete = (owner: Protocol.ChunkId) => prepareGeneration({ project, version: E3_VERSION, owner, artifactAction: "delete" });
+    const beforeDelivery = await history();
+    expect(await prepareDelete(input.owner)).toMatchObject({ ok: false, code: "GENERATION_INVALID",
+      details: { issues: [expect.objectContaining({ file: input.file, chunk: input.test })] } });
+    expect(await history()).toEqual(beforeDelivery);
+    const prepared = e3Data(await prepareDelete(input.test), "prepare the corrected TEST deletion");
+    if (prepared.mode !== "prepare") throw new Error("Expected the real outer TEST delete delivery");
+    const { delivery } = prepared;
+    expect(delivery.record).toMatchObject({ owner: input.test, ownerFile: input.file, target: input.testFile, version: E3_WORKING,
+      artifactAction: "delete", beforeArtifactSha256: correction.testSha256 });
+    expect(delivery.record).not.toHaveProperty("tdd");
+    expect(fs.readFileSync(path.join(root, delivery.record.beforeRestoreRef))).toEqual(outerBytes);
+    const originals = e3Data(await readVersionArtifacts({ project, version: E3_VERSION }), "read the protected correction target");
+    expect(originals.entries).toEqual([expect.objectContaining({ target: input.testFile, owner: input.test, ownerFile: input.file,
+      state: "loaded", sha256: correction.testSha256 })]);
+
+    const request = { project, generationToken: delivery.token, changedFiles: [input.testFile], artifactAction: "delete" as const };
+    const published = await history();
+    expect(published.deliveries).toEqual([delivery.record]);
+    expect(published.receipts).toEqual([]);
+    expect(await completeGeneration(request)).toMatchObject({ ok: false, code: "GENERATION_INVALID",
+      details: { issues: [expect.objectContaining({ file: input.testFile })] } });
+    expect(fs.readFileSync(testPath)).toEqual(outerBytes);
+    expect(await history()).toEqual(published);
+
+    fs.unlinkSync(testPath);
+    fs.appendFileSync(inputPath, "// input drift\r\n");
+    try {
+      expect(await completeGeneration(request)).toMatchObject({ ok: false, code: "STALE_INPUT",
+        details: { issues: [expect.objectContaining({ file: input.target })] } });
+      expect(await history()).toEqual(published);
+    } finally {
+      fs.writeFileSync(inputPath, inputBytes);
+    }
+    const result = e3Data(await completeGeneration(request), "record the actual outer TEST absence");
+    if (result.mode !== "result") throw new Error("Expected a real outer TEST deletion receipt");
+    const { receipt } = result;
+    expect(receipt).toMatchObject({ deliveryId: delivery.record.id, owner: input.test, ownerFile: input.file,
+      target: input.testFile, version: E3_WORKING, artifactAction: "delete", artifactState: "absent",
+      beforeArtifactSha256: correction.testSha256, active: true });
+    expect(receipt).not.toHaveProperty("tdd");
+    expect(fs.existsSync(testPath)).toBe(false);
+    expect(fs.readFileSync(inputPath)).toEqual(inputBytes);
+    expect((await history()).receipts).toEqual([receipt]);
+
+    for (const { owner, bytes } of [
+      { owner: implementation.owner, bytes: "exports.width = value => value.length;\r\n" },
+      { owner: implementation.test, bytes: "require('node:assert/strict').equal(require('../src/receipt-correction.cjs').width(''), 0);\r\n" },
+      { owner: moduleTest, bytes: "require('node:assert/strict').equal(typeof require('../src/receipt-correction.cjs').width, 'function');\r\n" },
+    ]) {
+      const write = e3Data(await prepareGeneration({ project, owner }), "prepare the current artifact " + owner);
+      if (write.mode !== "prepare") throw new Error("Expected a current write delivery");
+      const { target } = write.delivery.record;
+      const file = path.join(root, target);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bytes);
+      e3Data(await completeGeneration({ project, generationToken: write.delivery.token, changedFiles: [target] }),
+        "record the current artifact " + owner);
+    }
+    const { view } = e3Data(await readMutationSnapshot({ project, version: E3_WORKING, selection: { files: [], chunks: [] } }),
+      "read the confirmed correction index");
+    const indexed = async () => e3Data(await readIndexedAcceptanceGeneration(view), "read indexed correction evidence");
+    const accepted = await indexed();
+    expect(accepted.check).toMatchObject({ passed: true, issues: [] });
+    expect(accepted.receipts.filter(({ target }) => target === input.testFile)).toEqual([receipt]);
+    fs.appendFileSync(inputPath, "// input drift after receipt\r\n");
+    try {
+      expect((await indexed()).check).toMatchObject({ passed: false,
+        issues: expect.arrayContaining([expect.objectContaining({ file: input.target })]) });
+      expect((await history()).receipts).toEqual([receipt]);
+    } finally {
+      fs.writeFileSync(inputPath, inputBytes);
+    }
+  });
+
   it("shares current receipt facts while planning and returns the original valid receipt on repeat", { timeout: 90_000 }, async () => {
     const workspace = await e3InitializeWorking([ordinarySpec]);
     const delivery = await e3Deliver(await e3PlanDelivery(workspace.current.semantic, ordinarySpec));

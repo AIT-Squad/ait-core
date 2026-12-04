@@ -332,10 +332,22 @@ async function verifyPromotionBaseline(project: Protocol.ProjectContext, baselin
 }
 
 /** Read only files that can be affected by the last effective decision for each ID. */
-function promotionScopes(baseline: IndexedView, working: IndexedView, batches: Specs.ChangeBatch[]):
-  { baseline: Scope; working: Scope } {
+function promotionScopes(baseline: IndexedView, working: IndexedView, batches: Specs.ChangeBatch[],
+  artifactPaths: readonly Protocol.ProjectPath[]): Protocol.Result<{ baseline: Scope; working: Scope }> {
   const decisions = new Map<Protocol.ChunkId, Specs.Decision>();
-  for (const batch of batches) for (const decision of batch.changes.decisions) decisions.set(decision.id, decision);
+  const correctedFiles = new Set<Protocol.SpecFile>();
+  for (const { changes } of batches) {
+    for (const decision of changes.decisions) decisions.set(decision.id, decision);
+    const correction = changes.testInputCorrection;
+    if (correction === undefined) continue;
+    const original = changes.decisions.find(({ id }) => id === correction.owner);
+    if (original?.action !== "delete" || !artifactPaths.includes(correction.inputFile) || !artifactPaths.includes(correction.testFile)) {
+      const message = "The confirmed test input correction does not bind its exited design and both host paths";
+      return mergeFailure("CONFIRMATION_STALE", message, { issues: [{ code: "CONFIRMATION_STALE", message,
+        severity: "block", chunk: correction.owner, file: correction.testFile }] });
+    }
+    correctedFiles.add(original.before.file);
+  }
   const baselineIds: Protocol.ChunkId[] = [], workingIds: Protocol.ChunkId[] = [];
   const files = new Set<Protocol.SpecFile>();
   for (const [view, ids] of [[baseline, baselineIds], [working, workingIds]] as const) {
@@ -351,7 +363,10 @@ function promotionScopes(baseline: IndexedView, working: IndexedView, batches: S
     }
   }
   const paths = [...files];
-  const workingScope = { ids: workingIds, files: paths };
+  const after = new Map(working.index.documents.map(({ file, sha256 }) => [file, sha256]));
+  // A corrected TDD's removal is promoted from its original baseline bytes.
+  // Its absent working source is already represented by the confirmed index.
+  const workingScope = { ids: workingIds, files: paths.filter((file) => !correctedFiles.has(file) || after.has(file)) };
   let baselinePaths = paths;
   const migration = working.business.migration;
   if (baseline.graph.graphSchema === undefined && working.graph.graphSchema === "ait-specgraph/2" &&
@@ -365,23 +380,21 @@ function promotionScopes(baseline: IndexedView, working: IndexedView, batches: S
         else exitingSources.delete(source_id);
       }
     }
-    const currentFiles = new Set(working.index.documents.map(({ file }) => file));
     const selected = new Set(paths);
     for (const { id, file } of baseline.index.chunks) {
-      if (exitingSources.has(id) && !currentFiles.has(file)) selected.add(file);
+      if (exitingSources.has(id) && !after.has(file)) selected.add(file);
     }
     baselinePaths = [...selected];
   }
   if (working.deltaBase === undefined) {
-    return { baseline: { ids: baselineIds, files: baselinePaths }, working: workingScope };
+    return mergeSuccess({ baseline: { ids: baselineIds, files: baselinePaths }, working: workingScope });
   }
 
   const before = new Map(baseline.index.documents.map(({ file, sha256 }) => [file, sha256]));
-  const after = new Map(working.index.documents.map(({ file, sha256 }) => [file, sha256]));
   // Keep the actual version sources in the commit, including a file whose last
   // accepted value matches the parent again. Only differing bytes need promotion.
-  return { baseline: { ids: [], files: baselinePaths.filter((file) => before.get(file) !== after.get(file)) },
-    working: workingScope };
+  return mergeSuccess({ baseline: { ids: [], files: baselinePaths.filter((file) => before.get(file) !== after.get(file)) },
+    working: workingScope });
 }
 
 function indexedWorkingPaths(working: IndexedView, version: Protocol.VersionId): Protocol.ProjectPath[] {
@@ -431,10 +444,11 @@ async function readIndexedPromotion(project: Protocol.ProjectContext, meta: Spec
   if (!batchMetadata.success) return mergeFailure("SOURCE_INVALID", "merge metadata is not a current spec-evolution version");
   const batches = effectiveVersionBatches({ meta: batchMetadata.data, history: working.history });
   if (!batches.ok) return batches;
-  const scopes = promotionScopes(baseline, working, batches.data);
-  const selectedBaseline = await baselineCapture.data.readScope(scopes.baseline);
+  const scopes = promotionScopes(baseline, working, batches.data, confirmed.request.artifactPaths);
+  if (!scopes.ok) return scopes;
+  const selectedBaseline = await baselineCapture.data.readScope(scopes.data.baseline);
   if (!selectedBaseline.ok) return selectedBaseline;
-  const selectedWorking = await workingCapture.data.readScope(scopes.working);
+  const selectedWorking = await workingCapture.data.readScope(scopes.data.working);
   if (!selectedWorking.ok) return selectedWorking;
   const proposal = proposeConfirmedPromotion({ baseline: selectedBaseline.data, working: selectedWorking.data,
     confirmed: confirmed.confirmation, changes: batches.data });

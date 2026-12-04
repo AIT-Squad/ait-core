@@ -2641,7 +2641,10 @@ function migrationCarrier(bytes: Buffer, encoding: "utf8" | "base64" = "utf8"): 
 describe("module_api_api_tests | public migration sources and worker transport", () => {
   it("retains precise source selection and complete public migration carrier types", () => {
     expectTypeOf<T.Decision["action"]>().toEqualTypeOf<"add" | "modify">();
-    expectTypeOf<T.EvolutionApply["decisions"]>().toEqualTypeOf<T.Decision[]>();
+    type CorrectionApply = Extract<T.EvolutionApply, { testInputCorrection: object }>;
+    type OrdinaryApply = Exclude<T.EvolutionApply, CorrectionApply>;
+    expectTypeOf<OrdinaryApply["decisions"]>().toEqualTypeOf<T.Decision[]>();
+    expectTypeOf<CorrectionApply["decisions"]>().toEqualTypeOf<[]>();
     expectTypeOf<T.EvolutionApplied["decisions"][number]["action"]>().toEqualTypeOf<"add" | "modify">();
     expectTypeOf<T.EvolutionAnalyze["includeArtifactPaths"]>().toEqualTypeOf<string[] | undefined>();
     expectTypeOf<T.EvolutionApply["includeArtifactPaths"]>().toEqualTypeOf<string[] | undefined>();

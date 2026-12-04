@@ -823,29 +823,41 @@ describe("unit_api_docs | tracked-unowned", () => {
     trackedDocumentationRules(text);
     expect([...text.matchAll(/^### `core\./gm)]).toHaveLength(47);
     const documented = ts.createSourceFile(NODE_REFERENCE, referenceTypes(NODE_REFERENCE), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-    for (const name of ["EvolutionAnalyze", "EvolutionApply"]) {
-      const tree = ast("src/api/types.ts"), declaration = tree.statements.find((node) =>
-        (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) && node.name.text === name);
-      if (declaration === undefined) throw new Error("Actual public selector type is missing: " + name);
+    const implementation = ast("src/api/types.ts");
+    const selectorType = (tree: ts.SourceFile, name: string): string | undefined => {
+      const declarations = new Map(tree.statements
+        .filter((node) => ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node))
+        .map((node) => [node.name.text, node]));
+      const declaration = declarations.get(name);
+      if (declaration === undefined) throw new Error(tree.fileName + " must declare " + name);
       const fields: ts.PropertySignature[] = [];
-      const findField = (node: ts.Node): void => {
-        if (ts.isPropertySignature(node) && propertyName(node.name) === "includeArtifactPaths") fields.push(node);
-        ts.forEachChild(node, findField);
-      }; findField(declaration);
-      expect(fields, name + " has one actual public selector declaration").toHaveLength(1);
-      expect(fields[0]!.questionToken, name + " selector is optional").toBeDefined();
-      expect(fields[0]!.type?.getText(tree)).toBe("string[]");
-      const documentedDeclaration = documented.statements.find((node) =>
-        (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) && node.name.text === name);
-      if (documentedDeclaration === undefined) throw new Error("The public reference must declare " + name);
-      const documentedFields: ts.PropertySignature[] = [];
-      const findDocumentedField = (node: ts.Node): void => {
-        if (ts.isPropertySignature(node) && propertyName(node.name) === "includeArtifactPaths") documentedFields.push(node);
-        ts.forEachChild(node, findDocumentedField);
-      }; findDocumentedField(documentedDeclaration);
-      expect(documentedFields, name + " independently declares the selector").toHaveLength(1);
-      expect(documentedFields[0]!.questionToken, name + " documents optional selection").toBeDefined();
-      expect(documentedFields[0]!.type?.getText(documented)).toBe(fields[0]!.type?.getText(tree));
+      const seen = new Set<ts.Node>();
+      const collect = (node: ts.Node): void => {
+        if (seen.has(node)) return;
+        seen.add(node);
+        if (ts.isTypeAliasDeclaration(node) || ts.isParenthesizedTypeNode(node)) {
+          collect(node.type);
+        } else if (ts.isUnionTypeNode(node) || ts.isIntersectionTypeNode(node)) {
+          node.types.forEach(collect);
+        } else if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
+          const referenced = declarations.get(node.typeName.text);
+          if (referenced !== undefined) collect(referenced);
+        } else if (ts.isInterfaceDeclaration(node) || ts.isTypeLiteralNode(node)) {
+          for (const field of node.members) {
+            if (ts.isPropertySignature(field) && propertyName(field.name) === "includeArtifactPaths") fields.push(field);
+          }
+        }
+      };
+      collect(declaration);
+      const label = tree.fileName + ": " + name;
+      expect(fields, label + " declares one selector").toHaveLength(1);
+      expect(fields[0]!.questionToken, label + " selector is optional").toBeDefined();
+      return fields[0]!.type?.getText(tree);
+    };
+    for (const name of ["EvolutionAnalyze", "EvolutionApply"]) {
+      const actualType = selectorType(implementation, name);
+      expect(actualType).toBe("string[]");
+      expect(selectorType(documented, name)).toBe(actualType);
     }
     const selectors = trackedDocumentationTables(section).flat().filter((row) => trackedDocumentationField(row[0] ?? "") === "evolution.includeArtifactPaths");
     expect(selectors, "the shared selector table covers analyze and apply semantics").toHaveLength(1);

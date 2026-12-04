@@ -30,7 +30,7 @@ import { IndexManager, IndexError, VersionIndexError, type VersionIndexStats } f
 import { CombinedView, SpecGraphStore, combinedView, extractTargetFile, makeUri, specType, type ViewNode } from "../specgraph/graph-model.js";
 import { scanContentRelations, scanPrdRequirementContract, validateInvariants, validateSpec } from "../new-model/validator.js";
 import { evaluateGovernance, governancePolicyFingerprint, type GovernanceFinding } from "../new-model/governance.js";
-import { generationFingerprint, readGenerationRecords, readInheritedRetirements, verifyGenerationReceipts,
+import { generationFingerprint, readGenerationRecords, readIndexedAcceptanceGeneration, readInheritedRetirements, verifyGenerationReceipts,
   type Records as GenerationRecords } from "../orchestration/generation-receipts.js";
 import { buildInterfaceReviewContext, evaluateInterfaceReview, readInterfaceReviewFacts, readInterfaceReviewRecords,
   type InterfaceReviewContext, type InterfaceReviewStatus } from "../evidence/interface-review.js";
@@ -1489,7 +1489,7 @@ function changesLayerDesign(batch: Specs.ChangeBatch): boolean {
     graph.testCoverage.set.length > 0 || graph.testCoverage.removeTests.length > 0 ||
     graph.interfaceExports.set.length > 0 || graph.interfaceExports.remove.length > 0 ||
     graph.dependencyUses.set.length > 0 || graph.dependencyUses.remove.length > 0 || changes.continuation !== undefined ||
-    (changes.migration?.chunks.length ?? 0) > 0 || (changes.migration?.auxiliary_files.length ?? 0) > 0;
+    changes.testInputCorrection !== undefined || (changes.migration?.chunks.length ?? 0) > 0 || (changes.migration?.auxiliary_files.length ?? 0) > 0;
 }
 
 async function readLayerCurrentHistory(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<Specs.ChangeHistory | null> {
@@ -4026,6 +4026,47 @@ function sameCoverageRecord(
     new Set(right.requiredRuns.map((run) => run.id)).size === right.requiredRuns.length &&
     sameCoverageRuns(left.requiredRuns, right.requiredRuns);
 }
+interface TestInputCorrectionEffect {
+  correction: NonNullable<Specs.ChangeSet["testInputCorrection"]>;
+  file: Protocol.SpecFile;
+  ids: Protocol.ChunkId[];
+  details: Specs.Edge;
+  moduleCoverage: Specs.TestCoverage;
+}
+
+function testInputCorrectionEffect(batch: Specs.ChangeBatch): TestInputCorrectionEffect | undefined {
+  const { testInputCorrection: correction, decisions, graph, migration, continuation } = batch.changes;
+  if (correction === undefined || batch.validation.stage !== "tdd" || !ordinaryLayerSourceBatch(batch) ||
+      migration !== undefined || continuation !== undefined) return undefined;
+  const first = decisions[0];
+  if (first?.action !== "delete") return undefined;
+  const file = first.before.file;
+  const ids = decisions.map(({ id }) => id);
+  const [details] = graph.remove, [moduleCoverage] = graph.testCoverage.set;
+  if (!file.startsWith("tdd/") || decisions.some((decision) => decision.action !== "delete" ||
+      decision.before.file !== file || decision.before.documentSha256 !== first.before.documentSha256 || decision.reason !== correction.reason) ||
+      !ids.includes(correction.owner) || !ids.includes(correction.testOwner) ||
+      details?.rel !== "details" || details.dst !== correction.owner || moduleCoverage?.kind !== "module" ||
+      !sameCoverageMembers(graph.nodes.remove, ids) ||
+      !sameCoverageMembers(graph.artifactBindings.removeOwners, [correction.owner, correction.testOwner])) return undefined;
+  const expected: Specs.GraphDelta = { ...emptyProgressGraph(), nodes: { set: [], remove: graph.nodes.remove }, remove: [details],
+    artifactBindings: { set: [], removeOwners: graph.artifactBindings.removeOwners },
+    testCoverage: { set: [moduleCoverage], removeTests: [correction.testOwner] } };
+  return sameCoverageField(graph, expected) ? { correction, file, ids, details, moduleCoverage } : undefined;
+}
+
+function preservesCorrectionModuleCoverage(
+  effect: TestInputCorrectionEffect,
+  prior: Specs.TestCoverage | undefined,
+  next: Specs.TestCoverage,
+): boolean {
+  const { correction, moduleCoverage } = effect;
+  return prior?.kind === "module" && prior.unitTargets.filter((id) => id === correction.testOwner).length === 1 &&
+    sameCoverageRecord(moduleCoverage, next) && sameCoverageRecord(next, {
+      ...prior, unitTargets: prior.unitTargets.filter((id) => id !== correction.testOwner),
+    });
+}
+
 function lockedCoverageBirthAllowed(input: {
   batch: Specs.ChangeBatch;
   coverage: Specs.TestCoverage;
@@ -4134,11 +4175,21 @@ function lockedWriteConflict(
     batch.changes.graph.nodes.remove.forEach(add);
     batch.changes.graph.artifactBindings.set.forEach((binding) => add(binding.owner));
     batch.changes.graph.artifactBindings.removeOwners.forEach(add);
+    const candidateCorrection = before.graphSchema === "ait-specgraph/2" ? testInputCorrectionEffect(batch) : undefined;
+    const parent = candidateCorrection === undefined ? undefined : currentNodes.get(candidateCorrection.details.src);
+    const moduleTest = candidateCorrection === undefined ? undefined : currentNodes.get(candidateCorrection.moduleCoverage.test);
+    const correction = candidateCorrection !== undefined && parent?.layer === "fsd" && parent.role === "responsibility" &&
+      moduleTest?.layer === "fsd" && moduleTest.role === "test" && moduleTest.file === parent.file &&
+      moduleTest.containingChunk === parent.containingChunk &&
+      candidateCorrection.ids.every((id) => currentNodes.get(id)?.file === candidateCorrection.file) &&
+      preservesCorrectionModuleCoverage(candidateCorrection, coverage.get(moduleTest.id), candidateCorrection.moduleCoverage)
+      ? candidateCorrection : undefined;
     for (const nextCoverage of batch.changes.graph.testCoverage.set) {
       const original = originCoverage.get(batch.id);
       const originRefinement = original !== undefined && sameCoverageField(original, nextCoverage);
-      if (locked.has(nextCoverage.test)) {
-        if (!originRefinement && !lockedCoverageBirthAllowed({
+      const correctionReduction = correction !== undefined && nextCoverage === correction.moduleCoverage;
+      if (locked.has(nextCoverage.test) || correctionReduction) {
+        if (!originRefinement && !correctionReduction && !lockedCoverageBirthAllowed({
           batch,
           coverage: nextCoverage,
           previous: coverage.get(nextCoverage.test),
@@ -4163,7 +4214,7 @@ function lockedWriteConflict(
     batch.changes.graph.dependencyUses.set.forEach((record) => add(record.consumer));
     batch.changes.graph.dependencyUses.remove.forEach((record) => add(record.consumer));
     for (const edge of batch.changes.graph.remove) {
-      if (locked.has(edge.src)) return edge.src;
+      if (locked.has(edge.src) && edge !== correction?.details) return edge.src;
       if (locked.has(edge.dst)) return edge.dst;
     }
     for (const edge of batch.changes.graph.add) {
@@ -4614,11 +4665,15 @@ async function compareReopenedFsdSource(input: { project: Protocol.ProjectContex
         return failure("SOURCE_INVALID", "Accepted TDD coverage has invalid saved before or after values", { chunk: test });
       }
       const prior = old.data ?? undefined;
+      const correction = current.graphSchema === "ait-specgraph/2" ? testInputCorrectionEffect(batch) : undefined;
+      const reduction = correction !== undefined && correction.file === change.data.record.target &&
+        preservesCorrectionModuleCoverage(correction, prior, next.data);
+      const birth = !reduction && lockedCoverageBirthAllowed({ batch, coverage: next.data, previous: prior,
+        graphSchema: current.graphSchema, locked: affected, existing, currentNodes, newNodes }) &&
+        [...newNodes.values()].some(node => node.role === "root" && node.file === change.data.record.target);
       if ((prior !== undefined && prior.test !== test) || !sameCoverageRecord(next.data, edit) ||
           !sameCoverageRecord(next.data, comparableCoverage.get(test)) || sameCoverageRecord(prior, next.data) ||
-          !lockedCoverageBirthAllowed({ batch, coverage: next.data, previous: prior,
-            graphSchema: current.graphSchema, locked: affected, existing, currentNodes, newNodes }) ||
-          ![...newNodes.values()].some(node => node.role === "root" && node.file === change.data.record.target)) {
+          (!reduction && !birth)) {
         return success(new Set());
       }
       if (prior === undefined) comparableCoverage.delete(test);
@@ -4959,6 +5014,41 @@ Protocol.AsyncResult<Set<string>> {
     }
   }
   const restored = new Set<string>();
+  if (verifyTddReopen && snapshot.graphSchema === "ait-specgraph/2") {
+    for (const batch of batches) {
+      if (!invalidated.has(batch.id) || batch.changes.testInputCorrection === undefined) continue;
+      const effect = testInputCorrectionEffect(batch);
+      if (effect === undefined) return failure("SOURCE_INVALID", "Recorded test input correction has invalid scope");
+      if (documents.has(effect.file) || effect.ids.some((id) => chunks.has(id)) ||
+          snapshot.artifacts.some(({ owner }) => effect.ids.includes(owner))) continue;
+      const parent = chunks.get(effect.details.src);
+      const moduleTest = chunks.get(effect.moduleCoverage.test);
+      const moduleCoverage = snapshot.testCoverage.find(({ test }) => test === effect.moduleCoverage.test);
+      if (parent?.layer !== "fsd" || parent.role !== "responsibility" || moduleTest?.role !== "test" ||
+          moduleTest.file !== parent.file || moduleCoverage?.kind !== "module" ||
+          moduleCoverage.unitTargets.includes(effect.correction.testOwner)) {
+        return failure("IMPACT_UNRESOLVED", "Reopened test input correction has no effective parent coverage", {
+          file: effect.file, chunk: effect.correction.owner,
+        });
+      }
+      const saved = await readSourceChange(project, version, batch.id);
+      if (!saved.ok) return saved;
+      const { record, before, after } = saved.data;
+      const { owner, inputFile, testOwner, testFile } = effect.correction;
+      const previous = SpecsTestCoverageSchema.safeParse(before.rows.testCoverage?.[effect.moduleCoverage.test]);
+      const current = SpecsTestCoverageSchema.safeParse(after.rows.testCoverage?.[effect.moduleCoverage.test]);
+      if (record.target !== effect.file || record.base_hash !== batch.baseRevision ||
+          after.afterRevision !== batch.candidateSemanticRevision || after.rows.documents?.[effect.file] !== null ||
+          effect.ids.some((id) => after.rows.chunks?.[id] !== null) ||
+          !sameCoverageField(before.rows.artifacts?.[owner], { owner, target: inputFile }) ||
+          !sameCoverageField(before.rows.artifacts?.[testOwner], { owner: testOwner, target: testFile }) ||
+          after.rows.artifacts?.[owner] !== null || after.rows.artifacts?.[testOwner] !== null ||
+          !previous.success || !current.success || !preservesCorrectionModuleCoverage(effect, previous.data, current.data)) {
+        return failure("SOURCE_INVALID", "The saved test input correction differs from its accepted design", { file: effect.file, chunk: owner });
+      }
+      restored.add(batch.id);
+    }
+  }
   const actual = sourceRows({ ...snapshot, documents: [] });
   const accepted = new Map([...sources].map(([file, source]) => [file, sourceRows({ ...source, documents: [] })]));
   for (const { batch, body: currentBody, required, graph: currentGraph } of candidates.values()) {
@@ -7209,27 +7299,84 @@ type IndexedFinalRetirement = {
   beforeSha256: Protocol.Sha256;
 };
 
+function finalTestInputCorrections(meta: VersionMeta, history: Specs.ChangeHistory | null):
+Protocol.Result<TestInputCorrectionEffect[]> {
+  if (!history?.batches.some(({ changes }) => changes.testInputCorrection !== undefined)) return success([]);
+  const effective = effectiveVersionBatches({ meta, history });
+  if (!effective.ok) return effective;
+  const corrections: TestInputCorrectionEffect[] = [];
+  for (const batch of effective.data) {
+    if (batch.changes.testInputCorrection === undefined) continue;
+    const effect = testInputCorrectionEffect(batch);
+    if (effect === undefined) return failure("SOURCE_INVALID", "Recorded test input correction has invalid scope");
+    corrections.push(effect);
+  }
+  return success(corrections);
+}
+
+function checkFinalTestInputCorrection(input: {
+  effect: TestInputCorrectionEffect;
+  generation: GenerationRecords;
+  design: Pick<Specs.Snapshot, "version" | "migration">;
+  hashes: ReadonlyMap<Protocol.ProjectPath, Protocol.Sha256 | null>;
+}): Protocol.Result<Specs.EvidenceCheck> {
+  const { effect, generation, design, hashes } = input;
+  const { owner, inputFile, inputSha256, testOwner, testFile, testSha256 } = effect.correction;
+  if (hashes.get(inputFile) !== inputSha256) {
+    return failure("GENERATION_INVALID", "Retained test input is missing or differs from its recorded bytes", { file: inputFile, chunk: owner });
+  }
+  const targetsOldTest = (entry: Pick<GenerationRecords["deliveries"][number], "active" | "artifactAction" | "version" | "owner" | "ownerFile" | "target">) =>
+    entry.active && entry.artifactAction === "delete" && sameVersionRef(entry.version, design.version) &&
+    entry.owner === testOwner && entry.ownerFile === effect.file && entry.target === testFile;
+  const deliveries = generation.deliveries.filter((entry) => targetsOldTest(entry) && entry.beforeArtifactSha256 === testSha256);
+  const [delivery] = deliveries;
+  const receipts = generation.receipts.filter((entry) => entry.artifactAction === "delete" && targetsOldTest(entry) &&
+    entry.artifactState === "absent" && entry.beforeArtifactSha256 === testSha256 && entry.deliveryId === delivery?.id);
+  const [receipt] = receipts;
+  if (deliveries.length !== 1 || delivery === undefined || receipts.length !== 1 || receipt === undefined || hashes.get(testFile) !== null) {
+    return failure("GENERATION_INVALID", "The corrected outer TEST has no current source-bound delete receipt", { file: testFile, chunk: testOwner });
+  }
+  const storedDelivery = checkedFinalGenerationRecord(generation, design, "delivery", delivery);
+  if (!storedDelivery.ok) return storedDelivery;
+  const stored = checkedFinalGenerationRecord(generation, design, "receipt", receipt);
+  if (!stored.ok) return stored;
+  if (!sameCoverageField(storedDelivery.data.manifest, stored.data.manifest)) {
+    return failure("SOURCE_INVALID", "The correction delete receipt differs from its actual delivery sources", { file: testFile, chunk: testOwner });
+  }
+  return success(finalCheck({ id: receipt.id, kind: "retirement", subjects: [testOwner], targets: [testFile],
+    runId: null, status: "valid", recordFingerprint: stored.data.payloadHash, sourceFingerprint: stored.data.manifest.fingerprint }));
+}
+
+type FinalArtifactFact = { path: Protocol.ProjectPath; sha256: Protocol.Sha256 | null };
+
+function finalArtifactFingerprint(artifacts: readonly FinalArtifactFact[], corrections: readonly Specs.EvidenceCheck[]): Protocol.Sha256 {
+  return corrections.length === 0 ? finalDigest("artifacts", artifacts) :
+    finalDigest("artifacts", { artifacts, corrections: uniqueFinalChecks([...corrections]) });
+}
+
 async function collectFinalArtifactFacts(input: {
   project: Protocol.ProjectContext;
   design: Pick<Specs.Snapshot, "version" | "migration" | "retiring" | "artifacts"> &
     { chunks: readonly Pick<Specs.NodeFact, "id" | "file">[] };
   selectedRetirements: ReturnType<typeof currentContinuation>["selected"];
+  testInputCorrections: readonly TestInputCorrectionEffect[];
   indexedRetirements?: readonly IndexedFinalRetirement[];
   generation: GenerationRecords;
   review: Specs.EvidenceCheck[];
   plan: Acceptance.Plan | null;
   readInheritedRetirements: () => ReturnType<typeof readInheritedRetirements>;
-}): Protocol.AsyncResult<{ artifactPaths: Protocol.ProjectPath[]; artifacts: { path: string; sha256: string | null }[];
-  checks: Specs.EvidenceCheck[] }> {
+}): Protocol.AsyncResult<{ artifactPaths: Protocol.ProjectPath[]; artifactFingerprint: Protocol.Sha256; checks: Specs.EvidenceCheck[] }> {
   const checks = [...input.review];
+  const correctionChecks: Specs.EvidenceCheck[] = [];
   const indexedRetirements = input.indexedRetirements ?? [];
   const artifactPaths = [...new Set([
     ...input.design.artifacts.map((binding) => binding.target),
     ...input.design.retiring.flatMap((slice) => slice.obligations.map((obligation) => obligation.target)),
     ...indexedRetirements.map(({ binding }) => binding.target),
     ...input.selectedRetirements.map((item) => item.source.target),
+    ...input.testInputCorrections.flatMap(({ correction }) => [correction.inputFile, correction.testFile]),
   ])].sort(compareStr);
-  const artifacts: { path: string; sha256: string | null }[] = [];
+  const artifacts: FinalArtifactFact[] = [];
   const observedArtifacts = new Map(input.plan?.sources.artifacts.map(entry => [entry.path, entry.sha256]) ?? []);
   for (const file of artifactPaths) {
     const observed = observedArtifacts.get(file);
@@ -7241,6 +7388,21 @@ async function collectFinalArtifactFacts(input: {
   }
   const ownerFiles = new Map(input.design.chunks.map(({ id, file }) => [id, file]));
   const artifactHashes = new Map(artifacts.map(({ path, sha256 }) => [path, sha256]));
+  if (input.testInputCorrections.length > 0) {
+    const liveMembers = new Set(input.design.chunks.map(({ id }) => id));
+    const managedPaths = new Set(input.design.artifacts.map(({ target }) => pathIdentity(projectPathToAbsolute(input.project, target))));
+    for (const effect of input.testInputCorrections) {
+      const { owner, inputFile, testFile } = effect.correction;
+      if (effect.ids.some((id) => liveMembers.has(id)) || [inputFile, testFile].some((file) =>
+        managedPaths.has(pathIdentity(projectPathToAbsolute(input.project, file))))) {
+        return failure("SOURCE_INVALID", "An effective test input correction still has a current affected binding", { file: effect.file, chunk: owner });
+      }
+      const checked = checkFinalTestInputCorrection({ effect, generation: input.generation, design: input.design, hashes: artifactHashes });
+      if (!checked.ok) return checked;
+      correctionChecks.push(checked.data);
+    }
+    checks.push(...correctionChecks);
+  }
   for (const binding of input.design.artifacts) {
     const ownerFile = ownerFiles.get(binding.owner);
     const artifactHash = artifactHashes.get(binding.target);
@@ -7337,7 +7499,7 @@ async function collectFinalArtifactFacts(input: {
       targets: [selected.source.target], runId: null, status: "valid",
       recordFingerprint: stored.data.payloadHash, sourceFingerprint: stored.data.manifest.fingerprint }));
   }
-  return success({ artifactPaths, artifacts, checks });
+  return success({ artifactPaths, artifactFingerprint: finalArtifactFingerprint(artifacts, correctionChecks), checks });
 }
 
 async function readFinalVersionGate(project: Protocol.ProjectContext, version: Protocol.VersionId):
@@ -7494,11 +7656,14 @@ async function collectFinalFacts(input: {
   if (!generation.data.check.passed) return failure("GENERATION_INVALID", "final generation evidence is invalid", {
     issues: generation.data.check.issues,
   });
+  const testInputCorrections = finalTestInputCorrections(meta.data.meta, snapshot.data.history);
+  if (!testInputCorrections.ok) return testInputCorrections;
   const artifactFacts = await collectFinalArtifactFacts({ project: input.project, design: snapshot.data.semantic,
-    selectedRetirements, generation: generation.data, review: review.data, plan: currentAcceptance?.currentPlan ?? null,
+    selectedRetirements, testInputCorrections: testInputCorrections.data, generation: generation.data,
+    review: review.data, plan: currentAcceptance?.currentPlan ?? null,
     readInheritedRetirements: () => readInheritedRetirements({ project: input.project, snapshot: snapshot.data.semantic }) });
   if (!artifactFacts.ok) return artifactFacts;
-  const { artifactPaths, artifacts, checks } = artifactFacts.data;
+  const { artifactPaths, artifactFingerprint, checks } = artifactFacts.data;
   const records = currentAcceptance === null
     ? await Acceptance.readAcceptanceRecords({ project: input.project, version: input.version })
     : success(currentAcceptance.records);
@@ -7560,7 +7725,7 @@ async function collectFinalFacts(input: {
     reviewFingerprint: finalDigest("review", checks.filter((entry) => entry.kind === "review")),
     acceptancePlanFingerprint: plan?.fingerprint ?? records.data.check.fingerprint,
     acceptanceRecordsFingerprint: finalAcceptanceRecordsFingerprint(evidence, records.data),
-    artifactFingerprint: finalDigest("artifacts", artifacts),
+    artifactFingerprint,
   };
   const fingerprint = finalDigest("material", {
     version: input.version, instanceId: state.instanceId,
@@ -7899,10 +8064,38 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
       artifacts.push({ path: file, sha256: raw.data.state === "absent" ? null : raw.data.sha256 });
     }
     const artifactHashes = new Map(artifacts.map(({ path, sha256 }) => [path, sha256]));
-    if (finalDigest("artifacts", artifacts) !== record.request.source.artifactFingerprint ||
-        plan?.sources.artifacts.some(({ path, sha256 }) => artifactHashes.get(path) !== sha256))
+    if (plan?.sources.artifacts.some(({ path, sha256 }) => artifactHashes.get(path) !== sha256))
       return failure("CONFIRMATION_STALE", "Confirmed artifact bytes changed");
-    return success(record);
+    const expectedArtifacts = record.request.source.artifactFingerprint;
+    if (finalArtifactFingerprint(artifacts, []) === expectedArtifacts) return success(record);
+    if (metadata.data.meta.projection === "indexed/1") {
+      const history = await readLayerCurrentHistory(project.data, version.data);
+      if (!history.ok) return history;
+      const corrections = finalTestInputCorrections(metadata.data.meta, history.data);
+      if (!corrections.ok) return corrections;
+      if (corrections.data.length > 0) {
+        const view = await readMutationSnapshot({ project: project.data, version: { kind: "version", id: version.data },
+          scope: { files: [], ids: [] } });
+        if (!view.ok) return view;
+        if (view.data.mutationRevision !== record.request.source.mutationRevision ||
+            view.data.historyFingerprint !== record.request.source.historyFingerprint) {
+          return failure("CONFIRMATION_STALE", "Confirmed test input correction history changed");
+        }
+        const generation = await readIndexedAcceptanceGeneration(view.data);
+        if (!generation.ok) return generation;
+        const checks: Specs.EvidenceCheck[] = [];
+        for (const effect of corrections.data) {
+          const checked = checkFinalTestInputCorrection({ effect, generation: generation.data,
+            design: { version: view.data.version }, hashes: artifactHashes });
+          if (!checked.ok) return checked.code === "GENERATION_INVALID"
+            ? failure("CONFIRMATION_STALE", checked.error, { ...(checked.details === undefined ? {} : { issues: checked.details.issues }) })
+            : checked;
+          checks.push(checked.data);
+        }
+        if (finalArtifactFingerprint(artifacts, checks) === expectedArtifacts) return success(record);
+      }
+    }
+    return failure("CONFIRMATION_STALE", "Confirmed artifact bytes or test input correction evidence changed");
   }catch(error){return caughtFailure(error,"readFinalConfirmation failed");}
 }
 export async function readFinalAcceptanceSources(input:{project:Protocol.ProjectContext;version:Protocol.VersionId}):Protocol.AsyncResult<FinalAcceptanceSources>{
@@ -8131,8 +8324,11 @@ Protocol.AsyncResult<IndexedFinalFacts> {
   const acceptanceFacts = observed.data;
   const { configuration, generation, records, currentPlan: plan } = acceptanceFacts;
   if (!generation.check.passed) return failure("GENERATION_INVALID", "final generation evidence is invalid", { issues: generation.check.issues });
+  const testInputCorrections = finalTestInputCorrections(meta.meta, history);
+  if (!testInputCorrections.ok) return testInputCorrections;
   const artifactFacts = await collectFinalArtifactFacts({ project, design: { ...business, ...graph, version: view.version, chunks: graph.nodes },
-    selectedRetirements, indexedRetirements: requiredMigration.data.retirements, generation, review: review.data, plan,
+    selectedRetirements, testInputCorrections: testInputCorrections.data,
+    indexedRetirements: requiredMigration.data.retirements, generation, review: review.data, plan,
     readInheritedRetirements: async () => success(generation.inheritedRetirements ?? []) });
   if (!artifactFacts.ok) return artifactFacts;
   if (configuration.command === null || configuration.plan === null || !configuration.check.passed || plan === null)
@@ -8142,7 +8338,7 @@ Protocol.AsyncResult<IndexedFinalFacts> {
   const owners = checkFinalTestOwners(graph, plan);
   if (!owners.ok) return owners;
 
-  const { artifactPaths, artifacts, checks } = artifactFacts.data;
+  const { artifactPaths, artifactFingerprint, checks } = artifactFacts.data;
   // The invocation replaces these result fields with the actual completed round.
   const outcome: Acceptance.Outcome = { ran: false, passed: false, exitCode: null, evidence: [], changedFiles: [], issues: records.check.issues };
   const sourceFields = {
@@ -8152,7 +8348,7 @@ Protocol.AsyncResult<IndexedFinalFacts> {
     reviewFingerprint: finalDigest("review", checks.filter(entry => entry.kind === "review")),
     acceptancePlanFingerprint: plan.fingerprint,
     acceptanceRecordsFingerprint: finalAcceptanceRecordsFingerprint(outcome.evidence, records),
-    artifactFingerprint: finalDigest("artifacts", artifacts),
+    artifactFingerprint,
   };
   const materialFingerprint = finalDigest("material", { version, instanceId: state.instanceId,
     semantic: { projection: view.projection, revision: view.revision }, history: historyFingerprint, ...sourceFields });

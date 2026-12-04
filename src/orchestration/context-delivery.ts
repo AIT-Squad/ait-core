@@ -7,6 +7,7 @@ import type { DeliveryPointer, MemoryDelivery } from "../api/types.js";
 import {
   createSourceResolver,
   type Bundle as GenerationSources,
+  type CorrectedTestBefore,
   type ResolveInput as SourceRequest,
 } from "../context/sources.js";
 import { reportProgress, type ProgressStage } from "../foundation/progress.js";
@@ -167,6 +168,7 @@ interface SelectedPlanInput extends DeliveryPlanOptions {
   context: GenerationContext;
   selected: SelectedGenerationView;
   selectedSources?: GenerationSources;
+  correctionBefore?: CorrectedTestBefore;
   prdChanges: NonNullable<SourceRequest["prdChanges"]>;
 }
 
@@ -367,7 +369,7 @@ function checkedSnapshotContext(input: NewPlanInput, snapshot: Specs.Snapshot,
 
 function checkedSelectedContext(input: SelectedPlanInput,
   artifactAction: "write" | "delete"): Protocol.Result<GenerationContext> {
-  const { context, selected, prdChanges } = input;
+  const { context, selected, correctionBefore, prdChanges } = input;
   const view = plainRecord(selected?.view);
   if (view === null || !versionRef(view.version) || typeof view.revision !== "string" ||
       !Array.isArray(selected.sections)) {
@@ -380,19 +382,23 @@ function checkedSelectedContext(input: SelectedPlanInput,
   if (owner === undefined || ownerFile === undefined) {
     return failure("SOURCE_INVALID", "Selected delivery requires its exact artifact owner");
   }
+  if (correctionBefore !== undefined && (artifactAction !== "delete" || context.tdd !== undefined)) {
+    return failure("SOURCE_INVALID", "An old correction source requires the exact outer TEST deletion", { file: ownerFile });
+  }
+  const selection = { selected, ...(correctionBefore === undefined ? {} : { correctionBefore }) };
   let selectedSources = input.selectedSources;
   if (selectedSources === undefined) {
     if (artifactAction === "write" && !selected.view.graph?.nodes?.some((node) => node.id === owner && node.file === ownerFile)) {
       return failure("SOURCE_INVALID", "The context owner is not in the selected specification file", { file: ownerFile });
     }
     // The context-only overload resolves strictly from the supplied selection.
-    const resolver = createSourceResolver({ selected });
+    const resolver = createSourceResolver(selection);
     if (!resolver.ok) return resolver;
     const resolved = resolver.data.resolve({ profile: "generation", target: ownerFile, owner, prdChanges, artifactAction });
     if (!resolved.ok) return resolved;
     selectedSources = resolved.data;
   }
-  const source = { selected, selectedSources, owner, prdChanges, artifact, artifactAction,
+  const source = { ...selection, selectedSources, owner, prdChanges, artifact, artifactAction,
     ...(testedArtifact === undefined ? {} : { testedArtifact }) };
   const built = buildGenerationContext(source);
   if (!built.ok) return built;
@@ -575,7 +581,7 @@ export async function planDelivery(input: NewPlanInput | SelectedPlanInput): Pro
     const options = ["output", "artifactAction", "contentMode"];
     const artifactAction = input.artifactAction ?? "write";
     if ("selected" in input) {
-      if (!exactKeys(object, ["context", "selected", "prdChanges"], [...options, "selectedSources"]) ||
+      if (!exactKeys(object, ["context", "selected", "prdChanges"], [...options, "selectedSources", "correctionBefore"]) ||
           !Array.isArray(object.prdChanges)) {
         return failure("USAGE_ERROR", "planDelivery requires the selected view and its PRD changes", { field: "input" });
       }

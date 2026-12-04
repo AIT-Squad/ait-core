@@ -49,6 +49,7 @@ import {
   readTestScope,
   resolveArtifact,
 } from "../src/specgraph/model.js";
+import { readIndexedTestScope } from "../src/specgraph/model-queries.js";
 import { makeCompleteSnapshot } from "./fixtures/model-snapshot.js";
 
 function at<T>(list: readonly T[], index: number, label: string): T {
@@ -3166,6 +3167,175 @@ describe("unit_spec_model | explicit migration document writes", () => {
       "refuse a missing original even after promotion")).toMatchObject({ code: "SOURCE_MISSING",
       details: { issues: [expect.objectContaining({ file: MODEL_TDD })] } });
   });
+});
+
+function indexedTestInputCorrectionFixture() {
+  const snapshot = makeDirectGraphSnapshot(makeCompleteSnapshot(undefined, { kind: "baseline" }));
+  const owner = "[TDD]-fixture_input";
+  const testOwner = owner + ":TEST";
+  const file = "tdd/" + owner + ".md";
+  const inputFile = "tests/fixtures/model-input.json";
+  const testFile = "tests/model-input.unit.test.ts";
+  const removedRun = "unit_fixture_input";
+  const parent = "[FSD]-product-model:worker";
+  const reason = "保留原测试输入，只退出错误登记的完整 TDD 和外层 TEST";
+  const part = (id: string, role: Specs.Chunk["role"], title: string, target?: string): FixtureChunkInput => ({
+    id, title, layer: "tdd", role, containingChunk: role === "root" ? null : owner,
+    raw: ["<!-- @id:" + id + " -->", "## " + title,
+      ...(target === undefined ? [] : ["```yaml", "target_file: " + target, "```"]), "原始设计边界。", ""].join("\r\n"),
+  });
+  const original = makeDocumentFixture(file, snapshot.version, [
+    part(owner, "root", "Fixture input", inputFile),
+    part(owner + ":schema", "responsibility", "Fixture schema"),
+    part(testOwner, "test", "Outer fixture TEST", testFile),
+  ], "<!-- 保留旧文档文件头 -->\r\n");
+  const details: Specs.Edge = { src: parent, dst: owner, rel: "details" };
+  snapshot.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!.unitTargets.push(testOwner);
+  snapshot.documents.push(original.document);
+  snapshot.chunks.push(...original.chunks);
+  snapshot.artifacts.push({ owner, target: inputFile }, { owner: testOwner, target: testFile });
+  snapshot.edges.push(details);
+  snapshot.testCoverage.push({ test: testOwner, kind: "unit", subjects: [owner], testTdds: [], childTests: [],
+    unitTargets: [], requiredRuns: [{ id: removedRun, scenario: null }] });
+  const changes: Specs.ChangeSet = { decisions: [], graph: emptyGraphDelta(), testInputCorrection: {
+    owner, inputFile, inputSha256: rawSha256('{"fixture":"输入"}\r\n'), testOwner, testFile,
+    testSha256: rawSha256("// outer fixture TEST\r\n"), reason,
+  } };
+  return { snapshot: rehashSnapshot(snapshot), changes, owner, testOwner, file, inputFile, testFile, details, parent, removedRun, reason };
+}
+
+describe("unit_spec_model | 同版测试输入纠正", () => {
+  it("仅移出错误登记的整份规格，保留真正实现和父 TEST 的现有运行", () => {
+    const { snapshot, changes, owner, testOwner, file, inputFile, testFile, details, parent, removedRun, reason } =
+      indexedTestInputCorrectionFixture();
+    const before = captureInheritedDelta(snapshot, [file]);
+    const captured = cloneFixture(before);
+    const document = at(before.documents, 0, "完整旧 TDD");
+    const deleted = new Set(document.chunks.map(({ id }) => id));
+    const validation = { ...indexedValidation(before), stage: "tdd" as const,
+      required: [owner, testOwner, MODEL_ROOT, MODEL_MODULE_TEST] };
+    const previousScope = expectOk(readIndexedTestScope(before), "纠正前的 TEST 范围");
+    const proposal = expectOk(proposeSpecChange({ before, changes, validation }), "受理测试输入纠正");
+    const { after, batch, report, writes } = proposal;
+    expect(report.passed, JSON.stringify(report.issues)).toBe(true);
+    if (batch === null) throw new Error("纠正必须有真实待确认批次");
+    const previousCoverage = before.graph.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!;
+    const parentCoverage = { ...previousCoverage, unitTargets: previousCoverage.unitTargets.filter(id => id !== testOwner) };
+    expect(batch.changes).toEqual({
+      testInputCorrection: changes.testInputCorrection,
+      decisions: document.chunks.map((range) => ({ id: range.id, action: "delete", reason,
+        before: { file, documentSha256: document.sha256, range } })),
+      graph: { ...emptyGraphDelta(), nodes: { set: [], remove: [...deleted].sort() }, remove: [details],
+        artifactBindings: { set: [], removeOwners: [owner, testOwner] },
+        testCoverage: { set: [parentCoverage], removeTests: [testOwner] } },
+    });
+    expect(batch.validation.required).toEqual([MODEL_ROOT, MODEL_MODULE_TEST]);
+    expect(after.history?.batches).toEqual([batch]);
+    expect(proposal.touched).toEqual([...deleted, parent, MODEL_MODULE_TEST].sort());
+    expect(after.graph).toEqual({ ...before.graph,
+      nodes: before.graph.nodes.filter(({ id }) => !deleted.has(id)),
+      edges: before.graph.edges.filter(({ dst }) => dst !== owner),
+      artifacts: before.graph.artifacts.filter((binding) => binding.owner !== owner && binding.owner !== testOwner),
+      testCoverage: before.graph.testCoverage.filter(({ test }) => test !== testOwner)
+        .map((coverage) => coverage.test === MODEL_MODULE_TEST ? parentCoverage : coverage),
+    });
+    expect(after.index).toEqual({ documents: before.index.documents.filter((item) => item.file !== file),
+      chunks: before.index.chunks.filter((item) => item.file !== file) });
+    expect(after.documents).toEqual([]);
+    expect(after.origins).toEqual([]);
+    expect(after.scope).toEqual({ ids: [], files: [] });
+    expect(after.business).toEqual(before.business);
+    const layout = layoutFor(before.version);
+    expect(writes.changes.map(({ path }) => path)).toEqual([layout.graphPath, layout.indexPath, layout.historyPath!].sort());
+    const storedJson = (path: string): unknown => {
+      const write = writes.changes.find((item) => item.path === path);
+      if (write?.action !== "write") throw new Error("Missing delta write for " + path);
+      return JSON.parse(Buffer.from(write.bytes).toString("utf8"));
+    };
+    expect(expectOk(docModelSchemas.decodeIndexedIndexDelta(storedJson(layout.indexPath), before.deltaBase!.index), "重读实际索引增量"))
+      .toEqual(after.index);
+    expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(storedJson(layout.graphPath), before.deltaBase!.graph), "重读实际图增量"))
+      .toEqual(after.graph);
+    const scope = expectOk(readIndexedTestScope(after), "纠正后的 TEST 范围");
+    expect(scope.targets.flatMap(({ requiredRuns }) => requiredRuns.map(({ id }) => id)).sort())
+      .toEqual(previousScope.targets.flatMap(({ requiredRuns }) => requiredRuns.map(({ id }) => id)).filter(id => id !== removedRun).sort());
+    expect(scope.targets.find(({ id }) => id === MODEL_MODULE_TEST)).toMatchObject({
+      unitTargets: [MODEL_TEST], requiredRuns: previousCoverage.requiredRuns,
+    });
+
+    const baseline = captureConversionView(snapshot, { policy: before.policy, profileState: before.profileState }, null);
+    const confirmation: Specs.Confirmation = { semanticRevision: after.revision, storageFingerprint: after.storageFingerprint,
+      policyFingerprint: after.policy.fingerprint, historyFingerprint: after.historyFingerprint, reportFingerprint: report.fingerprint,
+      evidenceFingerprint: expectOk(hashEvidence({ protocol: "spec-evidence/1", semanticRevision: after.revision,
+        policyFingerprint: after.policy.fingerprint, checks: [] }), "绑定模型层已确认输入") };
+    const promotion = { baseline, working: after, confirmed: confirmation, changes: [batch] };
+    const result = expectOk(proposeConfirmedPromotion(promotion), "只合入已确认的整份规格退出");
+    const baselineLayout = layoutFor(baseline.version);
+    expect(result.after.graph).toEqual(after.graph);
+    expect(result.after.index).toEqual(after.index);
+    expect(result.after.history).toBeNull();
+    expect(result.writes.changes.map(({ path }) => path)).toEqual([
+      baselineLayout.graphPath, baselineLayout.indexPath, baselineLayout.documentsRoot + "/" + file,
+    ].sort());
+    expect(result.writes.changes).toContainEqual({ action: "delete", path: baselineLayout.documentsRoot + "/" + file,
+      before: { state: "loaded", sha256: document.sha256 } });
+    expect(snapshot.artifacts).toEqual(expect.arrayContaining([{ owner, target: inputFile }, { owner: testOwner, target: testFile }]));
+    expect(snapshot.documents.find((item) => item.file === file)?.content).toBe(document.content);
+    expect(expectFailure(proposeConfirmedPromotion({ ...promotion, changes: [] }), "缺失有效纠正批次").code).toBe("CONFIRMATION_STALE");
+    expect(before).toEqual(captured);
+  });
+
+  it("在候选写入前拒绝错误属主、缺失原文、混合编辑和未经授权的删除", () => {
+    const { snapshot, changes, owner, file, details } = indexedTestInputCorrectionFixture();
+    const before = captureInheritedDelta(snapshot, [file]);
+    const captured = cloneFixture(before);
+    const validation = { ...indexedValidation(before), stage: "tdd" as const };
+    const correction = changes.testInputCorrection!;
+    const unrelated = snapshot.chunks.find(({ id }) => id === MODEL_ROOT)!;
+    const mixed = modifyChunkChange(snapshot, unrelated.id, unrelated.content + "Unrelated edit.\n");
+    const rejected: { label: string; request: Specs.ChangeSet; field: string }[] = [
+      { label: "TEST 属于另一份 TDD", request: { ...changes, testInputCorrection: { ...correction, testOwner: MODEL_TEST } },
+        field: "changes.testInputCorrection" },
+      { label: "路径与原属主不一致", request: { ...changes, testInputCorrection: { ...correction, inputFile: MODEL_SOURCE } },
+        field: "changes.testInputCorrection" },
+      { label: "同批修改另一份规格", request: { ...changes, decisions: mixed.decisions }, field: "changes.testInputCorrection" },
+      { label: "同批手工移除关系", request: { ...changes, graph: { ...emptyGraphDelta(), remove: [details] } },
+        field: "changes.testInputCorrection" },
+      { label: "普通提交移除现行节点", request: { decisions: [], graph: { ...emptyGraphDelta(), nodes: { set: [], remove: [owner] } } },
+        field: "changes.graph.nodes.remove" },
+    ];
+    for (const { label, request, field } of rejected) {
+      expect(expectFailure(proposeSpecChange({ before, changes: request, validation }), label)).toMatchObject({
+        code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({ field, chunk: owner })] },
+      });
+      expect(before).toEqual(captured);
+    }
+    const metadataOnly = captureInheritedDelta(snapshot, []);
+    expect(expectFailure(proposeSpecChange({ before: metadataOnly, changes, validation }), "原文未选入")).toMatchObject({
+      code: "SOURCE_MISSING", details: { effect: "none", issues: [expect.objectContaining({ file, chunk: owner })] },
+    });
+  });
+
+  it.each(["edge", "coverage", "interface", "dependency", "last implementation"] as const)(
+    "拒绝退出仍有 %s 约束的 TDD", (caseName) => {
+      const { snapshot, changes, owner, file, parent } = indexedTestInputCorrectionFixture();
+      if (caseName === "edge") snapshot.edges.push({ src: MODEL_ROOT, dst: owner, rel: "depends_on" });
+      if (caseName === "coverage") snapshot.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!.subjects.push(owner);
+      if (caseName === "interface") snapshot.interfaceExports.push({ boundary: parent, symbol: "FixtureReader", definition: owner,
+        implementation: owner, contractSha256: rawSha256("fixture contract") });
+      if (caseName === "dependency") snapshot.dependencyUses.push({ consumer: MODEL_ROOT, provider: owner,
+        boundaryConsumer: MODEL_ROOT, boundaryProvider: owner, symbols: ["FixtureReader"] });
+      if (caseName === "last implementation") snapshot.edges = snapshot.edges.filter(({ src, dst }) => src !== parent || dst !== MODEL_ROOT);
+      const before = captureInheritedDelta(rehashSnapshot(snapshot), [file]);
+      const captured = cloneFixture(before);
+      const validation = { ...indexedValidation(before), stage: "tdd" as const };
+      expect(expectFailure(proposeSpecChange({ before, changes, validation }), caseName)).toMatchObject({
+        code: "MUTATION_CONFLICT", details: { effect: "none",
+          issues: [expect.objectContaining({ field: "changes.testInputCorrection" })] },
+      });
+      expect(before).toEqual(captured);
+    },
+  );
 });
 
 describe("direct graph proposal", () => {

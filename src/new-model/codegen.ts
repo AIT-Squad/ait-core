@@ -22,6 +22,7 @@ import {
   resolveSources,
   verifySelectedGenerationSources,
   type Bundle as SourcesBundle,
+  type CorrectedTestBefore,
   type Item as SourcesItem,
   type SourcesRequest,
 } from "../context/sources.js";
@@ -463,7 +464,11 @@ const ITEM_ROLE_ORDER: readonly ItemRole[] = [
   "test",
 ];
 
-function contextItems(bundle: SourcesBundle, current: HistoricalSources): Item[] {
+function contextItems(
+  bundle: SourcesBundle,
+  current: HistoricalSources,
+  correctedTdd?: Protocol.SpecFile,
+): Item[] {
   const historical = historicalSourceKeys(current);
   return bundle.items.map((item) => {
     const roles = new Set<ItemRole>();
@@ -479,6 +484,7 @@ function contextItems(bundle: SourcesBundle, current: HistoricalSources): Item[]
       })),
       view: item.view,
       state: item.view === "before" && (
+        item.source.file === correctedTdd ||
         historical.has(sourceKey(item.source)) ||
         item.coveredChunks.some((source) => historical.has(sourceKey(source)))
       ) ? "retiring" : "active",
@@ -1195,6 +1201,7 @@ interface SelectedGenerationContextInput extends GenerationArtifactInput {
   owner: Protocol.ChunkId;
   prdChanges: NonNullable<SourcesRequest["prdChanges"]>;
   beforeSelected?: SelectedGenerationView;
+  correctionBefore?: CorrectedTestBefore;
 }
 
 type GenerationContextInput = SnapshotGenerationContextInput | SelectedGenerationContextInput;
@@ -1211,6 +1218,7 @@ interface GenerationSelection {
   sources: SourcesBundle;
   target: GenerationTarget;
   current: GenerationVersion;
+  correctedTdd?: Protocol.SpecFile;
 }
 
 function selectGenerationSources(input: GenerationContextInput): Protocol.Result<GenerationSelection> {
@@ -1218,7 +1226,7 @@ function selectGenerationSources(input: GenerationContextInput): Protocol.Result
     return failure("USAGE_ERROR", "Generation requires a complete context input with declared fields");
   }
   const usesSelection = "selected" in input;
-  const fields = usesSelection ? ["selected", "beforeSelected"] : ["snapshot", "tdd", "before"];
+  const fields = usesSelection ? ["selected", "beforeSelected", "correctionBefore"] : ["snapshot", "tdd", "before"];
   fields.push("owner", "prdChanges", "artifact", "testedArtifact", "artifactAction", "selectedSources");
   if (Object.keys(input).some((field) => !fields.includes(field))) {
     return failure("USAGE_ERROR", "Generation requires a complete context input with declared fields");
@@ -1333,13 +1341,54 @@ function selectedRetirementBinding(
     ...(ownerKind === "tdd-root" ? { tdd: node.file } : {}) });
 }
 
+/** Identify the approved target; source verification checks the graph and exact old TDD bytes. */
+function selectedCorrectionBinding(
+  current: IndexedView,
+  before: CorrectedTestBefore,
+  owner: Protocol.ChunkId,
+): Protocol.Result<{ binding: SelectedGenerationBinding; testSha256: Protocol.Sha256 }> {
+  const required = ["batchId", "revision", "graph"];
+  const record = artifactSourceRecord(before, [...required, "material"], "correctionBefore");
+  if (!record.ok) return record;
+  if (required.some((field) => !Object.hasOwn(before, field)) ||
+      typeof before.batchId !== "string" || before.batchId.length === 0 || !artifactSourceHash(before.revision)) {
+    return failure("SOURCE_INVALID", "correctionBefore requires its approved batch, old revision, and graph");
+  }
+  const graphFields = ["chunks", "edges", "artifacts", "testCoverage", "interfaceExports", "dependencyUses"];
+  const graph = artifactSourceRecord(before.graph, graphFields, "correctionBefore.graph");
+  if (!graph.ok) return graph;
+  if (graphFields.some((field) => !Object.hasOwn(graph.data, field) || !Array.isArray(graph.data[field]))) {
+    return failure("SOURCE_INVALID", "correctionBefore.graph requires the complete old graph collections");
+  }
+  if (before.material !== undefined) {
+    const material = artifactSourceRecord(before.material, ["documents", "chunks"], "correctionBefore.material");
+    if (!material.ok) return material;
+    if (!["documents", "chunks"].every((field) => Object.hasOwn(material.data, field) && Array.isArray(material.data[field]))) {
+      return failure("SOURCE_INVALID", "correctionBefore.material requires its selected documents and chunks");
+    }
+  }
+  const batch = current.history?.batches?.find(({ id }) => id === before.batchId);
+  const correction = batch?.changes.testInputCorrection;
+  const root = batch?.changes.decisions.find(({ id }) => id === correction?.owner);
+  if (correction === undefined || correction.testOwner !== owner || root?.action !== "delete") {
+    return failure("SOURCE_INVALID", "The approved correction requires its original outer TEST owner and TDD");
+  }
+  return success({
+    binding: { owner, ownerFile: root.before.file, ownerKind: "tdd-test", target: correction.testFile },
+    testSha256: correction.testSha256,
+  });
+}
+
 function selectFromReadView(
   input: SelectedGenerationContextInput,
   action: GenerationAction,
 ): Protocol.Result<GenerationSelection> {
-  const { selected, beforeSelected, selectedSources: sources, owner, prdChanges } = input;
+  const { selected, beforeSelected, correctionBefore, selectedSources: sources, owner, prdChanges } = input;
   if (typeof owner !== "string" || owner.length === 0 || !Array.isArray(prdChanges) || sources == null) {
     return failure("USAGE_ERROR", "Selected generation requires an owner, PRD changes, and the resolved source bundle");
+  }
+  if (correctionBefore !== undefined && (action !== "delete" || beforeSelected !== undefined)) {
+    return failure("USAGE_ERROR", "An old correction source requires a delete request and its own before selection");
   }
   const current = selected?.view;
   const before = beforeSelected?.view;
@@ -1349,13 +1398,17 @@ function selectFromReadView(
       !Array.isArray(current.business?.retiring)) {
     return failure("SOURCE_INVALID", "Generation requires a valid selected read view");
   }
-  const binding = action === "delete" && before === undefined
-    ? selectedRetirementBinding(current, owner, sources.retirementSource)
-    : selectedArtifactBinding(bindingView, owner);
+  const corrected = correctionBefore === undefined ? undefined : selectedCorrectionBinding(current, correctionBefore, owner);
+  if (corrected !== undefined && !corrected.ok) return corrected;
+  const binding = corrected !== undefined ? success(corrected.data.binding)
+    : action === "delete" && before === undefined
+      ? selectedRetirementBinding(current, owner, sources.retirementSource)
+      : selectedArtifactBinding(bindingView, owner);
   if (!binding.ok) return binding;
   const verified = verifySelectedGenerationSources({
     selected,
     ...(beforeSelected === undefined ? {} : { beforeSelected }),
+    ...(correctionBefore === undefined ? {} : { correctionBefore }),
     bundle: sources,
     target: binding.data.ownerFile,
     owner,
@@ -1372,11 +1425,15 @@ function selectFromReadView(
   }
   const target = assembleGenerationTarget(input, action, binding.data, bindingView);
   if (!target.ok) return target;
-  return success({ sources, target: target.data, current: {
-    version: current.version,
-    revision: current.revision,
-    ...current.business,
-  } });
+  if (corrected !== undefined && input.artifact.state === "loaded" && input.artifact.sha256 !== corrected.data.testSha256) {
+    return failure("STALE_INPUT", `The original TEST bytes of ${binding.data.target} differ from the approved correction`);
+  }
+  return success({
+    sources,
+    target: target.data,
+    current: { version: current.version, revision: current.revision, ...current.business },
+    ...(corrected === undefined ? {} : { correctedTdd: corrected.data.binding.ownerFile }),
+  });
 }
 
 function assembleGenerationTarget(
@@ -1454,7 +1511,7 @@ export function buildGenerationContext(input: SnapshotGenerationContextInput): P
 export function buildGenerationContext(input: GenerationContextInput): Protocol.Result<GenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current } = selected.data;
+  const { sources, target, current, correctedTdd } = selected.data;
   const materialized = materializeSources({ bundle: sources });
   if (!materialized.ok) return materialized;
   const actualBytes = Buffer.byteLength(materialized.data.content, "utf8");
@@ -1470,7 +1527,7 @@ export function buildGenerationContext(input: GenerationContextInput): Protocol.
     version: current.version,
     revision: current.revision,
     ...target,
-    items: contextItems(sources, current),
+    items: contextItems(sources, current, correctedTdd),
     artifact: input.artifact,
     content,
     bytes: Buffer.byteLength(content, "utf8"),
@@ -1515,7 +1572,7 @@ export function buildGenerationContentReferences(input: SnapshotGenerationContex
 export function buildGenerationContentReferences(input: GenerationContextInput): Protocol.Result<ReferencedGenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current } = selected.data;
+  const { sources, target, current, correctedTdd } = selected.data;
   const texts: string[] = [];
   const contentRefs: TextRef[] = [];
   const byText = new Map<string, TextRef>();
@@ -1539,7 +1596,7 @@ export function buildGenerationContentReferences(input: GenerationContextInput):
     version: current.version,
     revision: current.revision,
     ...target,
-    items: contextItems(sources, current),
+    items: contextItems(sources, current, correctedTdd),
     artifact: input.artifact,
     content,
     bytes: encoded.length,

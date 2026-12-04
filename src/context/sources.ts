@@ -10,7 +10,7 @@ import {
   SpecsContinuationOriginSchema,
   SpecsSelectedRetirementSourceSchema,
 } from "../doc-model/schemas.js";
-import type { GenerationReadSelection, IndexedView, SelectedGenerationView, Specs } from "../doc-model/schemas.js";
+import type { GenerationReadSelection, IndexedView, RetirementSource, SelectedGenerationView, Specs } from "../doc-model/schemas.js";
 import {
   createChunkReader,
   parseSpecDocument,
@@ -69,6 +69,18 @@ export interface SourceResolver {
   resolve(input: SourcesRequest): Protocol.Result<Bundle>;
 }
 
+type CorrectionSourceGraph = Omit<RetirementSource, "documents" | "chunks"> & {
+  chunks: Omit<Specs.Chunk, "content">[];
+};
+
+/** The actual pre-change rows of an effective same-version TDD correction. */
+export interface CorrectedTestBefore {
+  batchId: string;
+  revision: Specs.SemanticRevision;
+  graph: CorrectionSourceGraph;
+  material?: Pick<RetirementSource, "documents" | "chunks">;
+}
+
 export interface GenerationReadInput {
   mode: "generation-selection";
   view: IndexedView;
@@ -76,6 +88,8 @@ export interface GenerationReadInput {
   target: Protocol.SpecFile;
   prdChanges: NonNullable<ResolveInput["prdChanges"]>;
   artifactAction?: "write" | "delete";
+  /** When present, the returned selection consists of files from this old graph. */
+  correctionBefore?: CorrectedTestBefore;
 }
 
 /** File-level selection is retained by the layer coordinator for discussion and apply. */
@@ -154,6 +168,11 @@ type MutableItem = Omit<Item, "origins" | "roles"> & {
 
 interface SnapshotIndex {
   originalModuleEvidence?: true;
+  correction?: {
+    binding: Specs.ArtifactBinding;
+    batch: Specs.ChangeBatch;
+    files: ReadonlySet<Protocol.SpecFile>;
+  };
   indexed?: {
     files: ReadonlyMap<Protocol.SpecFile, Protocol.Sha256>;
     ranges: ReadonlyMap<Protocol.ChunkId, Specs.ChunkRange>;
@@ -1213,7 +1232,7 @@ function loadDocument(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.R
 
 function indexedFileChunks(index: SnapshotIndex, file: Protocol.SpecFile): Protocol.Result<Specs.Chunk[]> {
   const chunks = index.chunksByFile.get(file) ?? [];
-  const hasDocument = index.indexed?.files.has(file) ?? index.documents.has(file);
+  const hasDocument = index.correction?.files.has(file) ?? index.indexed?.files.has(file) ?? index.documents.has(file);
   if (chunks.length === 0 && !hasDocument) {
     return index.navigation?.nodesByFile.has(file) === true
       ? failure("SOURCE_MISSING", `${index.view} source document ${file} is missing.`, { file, field: `${index.view}.documents` })
@@ -1380,12 +1399,13 @@ function itemKey(
 }
 
 class SourceCollector {
-  constructor(readonly selection?: { files: Set<Protocol.SpecFile>; chunks: Map<Protocol.ChunkId, Protocol.SpecFile> }) {}
+  constructor(readonly selection?: { files: Set<Protocol.SpecFile>; chunks: Map<Protocol.ChunkId, Protocol.SpecFile> },
+    private readonly selectionView: SourceView = "current") {}
 
   selectChunk(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.Result<null> {
     const chunk = index.chunks.get(id);
     if (chunk === undefined) return failure("SOURCE_MISSING", `${index.view} chunk ${id} is missing.`, { chunk: id });
-    if (index.view === "current") this.selection?.chunks.set(id, chunk.file);
+    if (index.view === this.selectionView) this.selection?.chunks.set(id, chunk.file);
     return success(null);
   }
 
@@ -1439,7 +1459,7 @@ class SourceCollector {
     if (this.selection !== undefined) {
       const root = rootOfFile(index, file);
       if (!root.ok) return root;
-      if (index.view === "current") this.selection.files.add(file);
+      if (index.view === this.selectionView) this.selection.files.add(file);
       return success(null);
     }
     const document = loadDocument(index, file);
@@ -2855,6 +2875,96 @@ function retiringGenerationBefore(current: SnapshotIndex, target: Protocol.SpecF
   } });
 }
 
+function correctedTestBeforeIndex(input: {
+  current: SnapshotIndex;
+  history: Specs.ChangeHistory | null;
+  before: CorrectedTestBefore;
+  target: Protocol.SpecFile;
+  owner: Protocol.ChunkId;
+  selectionOnly: boolean;
+}): Protocol.Result<SnapshotIndex> {
+  const { current, history, before, target, owner, selectionOnly } = input;
+  const fields = ownRecord(before, ["batchId", "revision", "graph"], ["material"], "input.correctionBefore");
+  if (!fields.ok) return fields;
+  const location = { file: target, chunk: owner };
+  const batch = history?.batches.find(({ id }) => id === before.batchId);
+  const correction = batch?.changes.testInputCorrection;
+  if (batch === undefined || correction === undefined || correction.testOwner !== owner ||
+      current.snapshot.version.kind !== "version" || !isDirectGraph(current.snapshot) ||
+      batch.validation.stage !== "tdd" || batch.changes.migration !== undefined || batch.changes.continuation !== undefined ||
+      !SHA256_RE.test(before.revision) || before.revision === current.snapshot.revision ||
+      before.revision === batch.candidateSemanticRevision) {
+    return failure("SOURCE_INVALID", "The selected old graph is not for this same-version TEST correction.", location);
+  }
+  const { graph, material } = before;
+  const { chunks: rows, ...relations } = graph;
+  const oldChunks = new Map(rows.filter(({ file }) => file === target).map((row) => [row.id, row]));
+  const test = oldChunks.get(owner);
+  const root = oldChunks.get(correction.owner);
+  const retired = relations.artifacts.filter(({ owner: id }) => id === owner);
+  const retained = relations.artifacts.filter(({ owner: id }) => id === correction.owner);
+  const [binding] = retired;
+  const [inputBinding] = retained;
+  const paths = new Set([normalizeTargetFile(correction.testFile), normalizeTargetFile(correction.inputFile)]);
+  const { decisions } = batch.changes;
+  const deleted = new Set(decisions.map(({ id }) => id));
+  if (test === undefined || artifactOwnerKind(test) !== "tdd-test" || test.containingChunk !== correction.owner ||
+      root === undefined || artifactOwnerKind(root) !== "tdd-root" ||
+      retired.length !== 1 || binding === undefined || binding.tdd !== undefined || binding.target !== correction.testFile ||
+      retained.length !== 1 || inputBinding === undefined || inputBinding.tdd !== undefined || inputBinding.target !== correction.inputFile ||
+      paths.size !== 2 || relations.artifacts.filter(({ target: path }) => paths.has(normalizeTargetFile(path))).length !== 2 ||
+      deleted.size !== decisions.length || deleted.size !== oldChunks.size || decisions.some((decision) => {
+        const chunk = oldChunks.get(decision.id);
+        return decision.action !== "delete" || decision.reason !== correction.reason || chunk === undefined ||
+          decision.before.file !== target || decision.before.range.id !== chunk.id ||
+          decision.before.range.sha256 !== chunk.source.sha256;
+      })) {
+    return failure("SOURCE_INVALID", "The correction does not match the original TEST, containing TDD, and retained input.", location);
+  }
+  if (current.snapshot.chunks.some(({ id, file }) => file === target || oldChunks.has(id)) ||
+      current.snapshot.artifacts.some(({ owner: id, target: path }) => oldChunks.has(id) || paths.has(normalizeTargetFile(path)))) {
+    return failure("STALE_INPUT", "The original TDD or one of its correction bindings is still active.", location);
+  }
+  if (!selectionOnly && material === undefined) {
+    return failure("SOURCE_MISSING", "The original correction source needs the selected Markdown files.", location);
+  }
+  const captured = new Map((material?.chunks ?? []).map(({ content, ...row }) => [row.id, { row, content }]));
+  const files = new Set(rows.map(({ file }) => file));
+  const loadedFiles = new Set(material?.documents.map(({ file }) => file));
+  const chunks: Specs.Chunk[] = [];
+  for (const row of rows) {
+    const value = captured.get(row.id);
+    if (loadedFiles.has(row.file) && (value === undefined || canonical(value.row) !== canonical(row))) {
+      return failure("SOURCE_INVALID", "Selected correction source differs from its old graph.", { file: row.file, chunk: row.id });
+    }
+    chunks.push({ ...row, content: value?.content ?? "" });
+  }
+  const indexed = buildIndex("before", {
+    ...relations, project: current.snapshot.project, version: current.snapshot.version,
+    profile: current.snapshot.profile, graphSchema: "ait-specgraph/2", revision: before.revision,
+    chunks, documents: material?.documents ?? [], retiring: [],
+  });
+  if (!indexed.ok) return indexed;
+  const oldBodies = { files: new Map(indexed.data.snapshot.documents.map(({ file, sha256 }) => [file, sha256])),
+    ranges: new Map(), sections: new Map() };
+  const old: SnapshotIndex = { ...indexed.data, correction: { binding, batch, files }, indexed: oldBodies };
+  if (material === undefined) return success(old);
+  const original = loadDocument(old, target);
+  if (!original.ok) return original;
+  const document = original.data.document;
+  const ranges = new Map(document.chunks.map((range) => [range.id, range]));
+  if (ranges.size !== decisions.length || decisions.some((decision) => {
+    const range = ranges.get(decision.id);
+    return decision.action !== "delete" || range === undefined || decision.before.documentSha256 !== document.sha256 ||
+      !sameRanges([decision.before.range], [range]);
+  })) {
+    return failure("SOURCE_INVALID", "The correction decisions do not identify the complete original TDD bytes.", location);
+  }
+  const identity = sha256(canonical({ batch: batch.id, graph, documents: material.documents.map(({ file, content }) =>
+    ({ file, sha256: sha256(content) })).sort((left, right) => compareText(left.file, right.file)) }));
+  return success({ ...old, indexed: { ...oldBodies, material: identity } });
+}
+
 function validateRetiringTarget(input: {
   before: SnapshotIndex;
   current: SnapshotIndex;
@@ -3360,7 +3470,8 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput 
   if (input === null || typeof input !== "object" || !("selected" in input)) {
     return verifyBoundGenerationSources(input as GenerationSelectionInput);
   }
-  const record = ownRecord(input, ["selected", "bundle", "target", "owner", "prdChanges", "artifactAction"], ["beforeSelected"]);
+  const record = ownRecord(input, ["selected", "bundle", "target", "owner", "prdChanges", "artifactAction"],
+    ["beforeSelected", "correctionBefore"]);
   if (!record.ok) return record;
   if (typeof input.owner !== "string" || input.owner.length === 0 || !Array.isArray(input.prdChanges) ||
       typeof input.target !== "string" || !isCanonicalSpecFile(input.target)) {
@@ -3373,9 +3484,13 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput 
   if (!binding.ok) return binding;
   const current = selectedGenerationIndex("current", input.selected);
   if (!current.ok) return current;
-  const before = input.beforeSelected === undefined
-    ? input.artifactAction === "delete" ? retiringGenerationBefore(current.data, input.target, input.owner, false) : success(null)
-    : selectedGenerationIndex("before", input.beforeSelected);
+  if (input.correctionBefore !== undefined && (input.artifactAction !== "delete" || input.beforeSelected !== undefined)) {
+    return failure("USAGE_ERROR", "An old correction source requires a delete request and its own before selection.");
+  }
+  const before = input.correctionBefore !== undefined ? correctedTestBeforeIndex({ current: current.data,
+    history: input.selected.view.history, before: input.correctionBefore, target: input.target, owner: input.owner, selectionOnly: false })
+    : input.beforeSelected !== undefined ? selectedGenerationIndex("before", input.beforeSelected)
+    : input.artifactAction === "delete" ? retiringGenerationBefore(current.data, input.target, input.owner, false) : success(null);
   if (!before.ok) return before;
   const { bundle, target, owner, prdChanges, artifactAction } = input;
   return verifyBoundGenerationSources({ bundle, target, owner, prdChanges, artifactAction, current: current.data.snapshot,
@@ -3460,7 +3575,11 @@ function bindGenerationSelection(bundle: Bundle, input: Omit<GenerationSelection
   Object.defineProperty(bundle, generationSelection, { value: selected });
 }
 
-type SelectedSourceInput = { selected: SelectedGenerationView; beforeSelected?: SelectedGenerationView };
+type SelectedSourceInput = {
+  selected: SelectedGenerationView;
+  beforeSelected?: SelectedGenerationView;
+  correctionBefore?: CorrectedTestBefore;
+};
 
 function selectedGenerationIndex(view: SourceView, input: SelectedGenerationView): Protocol.Result<SnapshotIndex> {
   const fields = ownRecord(input, ["view", "sections"], ["migrationPrdSections"], `${view}.selected`);
@@ -3484,9 +3603,12 @@ export function createSourceResolver(input: { current: Specs.Snapshot; before?: 
   if (input === null || typeof input !== "object" || !Object.hasOwn(input, "selected")) {
     return sourceResolverForViews(input as { current: Specs.Snapshot; before?: Specs.Snapshot }, false);
   }
-  const record = ownRecord(input, ["selected"], ["beforeSelected"]);
+  const record = ownRecord(input, ["selected"], ["beforeSelected", "correctionBefore"]);
   if (!record.ok) return record;
-  const { selected, beforeSelected } = input as SelectedSourceInput;
+  const { selected, beforeSelected, correctionBefore } = input as SelectedSourceInput;
+  if (beforeSelected !== undefined && correctionBefore !== undefined) {
+    return failure("USAGE_ERROR", "Select one original source for generation.");
+  }
   const current = selectedGenerationIndex("current", selected);
   if (!current.ok) return current;
   const before = beforeSelected === undefined ? success(null) : selectedGenerationIndex("before", beforeSelected);
@@ -3501,8 +3623,13 @@ export function createSourceResolver(input: { current: Specs.Snapshot; before?: 
         typeof request.target !== "string" || !isCanonicalSpecFile(request.target) || !Array.isArray(request.prdChanges)) {
       return failure("USAGE_ERROR", "Selected source resolution requires generation and its exact owner.", { field: "input.owner" });
     }
-    const original = request.artifactAction === "delete" && before.data === null
-      ? retiringGenerationBefore(current.data, request.target, request.owner, false) : before;
+    if (correctionBefore !== undefined && request.artifactAction !== "delete") {
+      return failure("USAGE_ERROR", "An old correction source requires a delete request.");
+    }
+    const original = correctionBefore !== undefined ? correctedTestBeforeIndex({ current: current.data,
+      history: selected.view.history, before: correctionBefore, target: request.target, owner: request.owner, selectionOnly: false })
+      : request.artifactAction === "delete" && before.data === null
+        ? retiringGenerationBefore(current.data, request.target, request.owner, false) : before;
     if (!original.ok) return original;
     const resolved = resolveSourcesWithIndexes({ ...request, current: current.data.snapshot },
       { current: current.data, before: original.data, migration: null });
@@ -3554,7 +3681,7 @@ export function resolveSources(input: ResolveInput | GenerationReadInput): Proto
 }
 
 function resolveGenerationReadSelection(input: GenerationReadInput): Protocol.Result<GenerationReadSelection> {
-  const record = ownRecord(input, ["mode", "view", "owner", "target", "prdChanges"], ["artifactAction"]);
+  const record = ownRecord(input, ["mode", "view", "owner", "target", "prdChanges"], ["artifactAction", "correctionBefore"]);
   if (!record.ok) return record;
   if (input.mode !== "generation-selection" || typeof input.owner !== "string" || input.owner.length === 0 ||
       typeof input.target !== "string" || !isCanonicalSpecFile(input.target) || !Array.isArray(input.prdChanges) ||
@@ -3563,17 +3690,26 @@ function resolveGenerationReadSelection(input: GenerationReadInput): Protocol.Re
   }
   const current = indexedSourceView("current", input.view, undefined);
   if (!current.ok) return current;
-  const before = input.artifactAction === "delete" ? retiringGenerationBefore(current.data, input.target, input.owner, true) : success(null);
+  const correctionBefore = input.correctionBefore;
+  if (correctionBefore !== undefined && input.artifactAction !== "delete") {
+    return failure("USAGE_ERROR", "An old correction source requires a delete request.");
+  }
+  const before = correctionBefore !== undefined ? correctedTestBeforeIndex({ current: current.data,
+    history: input.view.history, before: correctionBefore, target: input.target, owner: input.owner, selectionOnly: true })
+    : input.artifactAction === "delete" ? retiringGenerationBefore(current.data, input.target, input.owner, true) : success(null);
   if (!before.ok) return before;
   const prdChanges = parsePrdChangeInputs(input.prdChanges, current.data.snapshot.version, parsePrdChunkIdentity);
   if (!prdChanges.ok) return prdChanges;
   const selection = { files: new Set<Protocol.SpecFile>(), chunks: new Map<Protocol.ChunkId, Protocol.SpecFile>() };
-  const collector = new SourceCollector(selection);
+  const collector = new SourceCollector(selection, correctionBefore === undefined ? "current" : "before");
   const resolved = resolveSourcesWithIndexes({ profile: "generation", current: current.data.snapshot,
     target: input.target, owner: input.owner, prdChanges: [],
     ...(input.artifactAction === undefined ? {} : { artifactAction: input.artifactAction }) },
   { current: current.data, before: before.data, migration: null }, collector);
   if (!resolved.ok) return resolved;
+  if (correctionBefore !== undefined) {
+    return success({ files: sortedUnique([...selection.files, ...selection.chunks.values()]), chunks: [] });
+  }
   const migrationPrd = current.data.indexed?.migrationPrd;
   const migrationPrdChunks = new Set<Protocol.ChunkId>();
   if (input.artifactAction !== "delete" && isDirectGraph(current.data.snapshot)) {
@@ -3808,8 +3944,10 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
           field: "input.before",
         });
       }
-      const retiring = validateRetiringTarget({ before: before.data, current: current.data, target, owner,
-        selectionOnly: collector.selection !== undefined });
+      const correction = before.data.correction;
+      const retiring = correction === undefined
+        ? validateRetiringTarget({ before: before.data, current: current.data, target, owner, selectionOnly: collector.selection !== undefined })
+        : success({ binding: correction.binding, retirementSource: undefined });
       if (!retiring.ok) return retiring;
       retirementSource = retiring.data.retirementSource;
       if (current.data.snapshot.artifacts.some((binding) => normalizeTargetFile(binding.target) === normalizeTargetFile(retiring.data.binding.target))) {
@@ -3834,6 +3972,8 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
       if (retirementSource !== undefined) state.evidence.add(canonical({ kind: "graph", view: "before", projection: "record",
         version: retirementSource.sourceVersion, id: `continuation:${retirementSource.originId}`, state: "loaded",
         sha256: sha256(canonical(retirementSource)) }));
+      if (correction !== undefined) state.evidence.add(canonical({ view: "before", batch: correction.batch.id,
+        testInputCorrection: correction.batch.changes.testInputCorrection }));
       if (before.data.snapshot.profile === "legacy-v019") state.legacyRetirement = before.data;
       const old = collectExistingTarget({
         index: before.data,
@@ -3845,22 +3985,24 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
         prdProjection: "content",
       });
       if (!old.ok) return old;
-      const survivingSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
-      for (const id of old.data.selected.keys()) {
-        if (old.data.navigation.has(id)) continue;
-        const chunk = current.data.chunks.get(id);
-        if (chunk !== undefined && chunk.file !== target) addSeed(survivingSeeds, id, "ancestor");
-      }
-      if (survivingSeeds.size !== 0) {
-        const surviving = collectClosure({
-          index: current.data,
-          collector,
-          state,
-          seeds: survivingSeeds,
-          fullDocuments: new Set(),
-          prdProjection,
-        });
-        if (!surviving.ok) return surviving;
+      if (correction === undefined) {
+        const survivingSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
+        for (const id of old.data.selected.keys()) {
+          if (old.data.navigation.has(id)) continue;
+          const chunk = current.data.chunks.get(id);
+          if (chunk !== undefined && chunk.file !== target) addSeed(survivingSeeds, id, "ancestor");
+        }
+        if (survivingSeeds.size !== 0) {
+          const surviving = collectClosure({
+            index: current.data,
+            collector,
+            state,
+            seeds: survivingSeeds,
+            fullDocuments: new Set(),
+            prdProjection,
+          });
+          if (!surviving.ok) return surviving;
+        }
       }
     } else {
       if (currentTarget.data.length === 0) {

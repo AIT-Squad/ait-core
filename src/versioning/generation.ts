@@ -30,7 +30,9 @@ import { roundIdentityForRecord, type LedgerPayload } from "../evidence/acceptan
 import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
 import { fingerprint } from "../foundation/hash.js";
-import { createSourceResolver, resolveSources, type Bundle as GenerationSources, type ResolveInput } from "../context/sources.js";
+import {
+  createSourceResolver, resolveSources, type Bundle as GenerationSources, type CorrectedTestBefore, type ResolveInput,
+} from "../context/sources.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { decodeRecord, dumpModel } from "../foundation/yaml.js";
@@ -54,6 +56,7 @@ import {
   type Receipt,
   type TokenBinding,
 } from "../orchestration/generation-receipts.js";
+import { originalRef, readVersionArtifacts } from "../orchestration/generation-restore.js";
 import type * as Protocol from "../protocol/types.js";
 import { resolveArtifact } from "../specgraph/model.js";
 import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
@@ -68,6 +71,7 @@ import {
   readVersionHeader,
   readVersionSnapshot,
   versionMetadataLayout,
+  type LayerConfirmationIdentity,
   type LayerWorkingCapture,
   type VersionHeader,
   type VersionState,
@@ -82,6 +86,7 @@ type GenerationSelection =
   | { owner: Protocol.ChunkId; tdd?: never };
 type PrdChanges = NonNullable<ResolveInput["prdChanges"]>;
 type GenerationDesign = Omit<Specs.MutationSnapshot, "storage">;
+type TestInputCorrection = NonNullable<Specs.ChangeSet["testInputCorrection"]>;
 
 interface GenerationSource {
   project: Protocol.ProjectContext;
@@ -95,6 +100,8 @@ interface GenerationSource {
   metadata?: GenerationVersionMetadata;
   selected?: SelectedGenerationView;
   legacyMutation?: Specs.MutationSnapshot;
+  testInputCorrection?: TestInputCorrection;
+  correctionBefore?: CorrectedTestBefore;
 }
 
 interface MigrationReuseReplacement {
@@ -486,7 +493,134 @@ function moduleUnitBirth(
     ? detail : undefined;
 }
 
-/** Reconcile only unit targets appended by accepted TDD births after FSD confirmation. */
+type ModuleCoverageGraph = Pick<Specs.Snapshot, "edges" | "artifacts" | "testCoverage"> & {
+  chunks: Omit<Specs.Chunk, "content">[];
+};
+
+function moduleUnitCorrection(
+  before: ModuleCoverageGraph,
+  after: ModuleCoverageGraph,
+  module: Specs.TestCoverage,
+  file: Protocol.SpecFile,
+  batch: Specs.ChangeBatch,
+  next: Specs.TestCoverage,
+  id: Protocol.ChunkId,
+): Specs.Edge | undefined {
+  const { decisions, graph, testInputCorrection: correction } = batch.changes;
+  if (correction?.testOwner !== id || batch.changes.migration !== undefined || batch.changes.continuation !== undefined) return undefined;
+  const root = before.chunks.find((chunk) => chunk.id === correction.owner);
+  const unit = before.chunks.find((chunk) => chunk.id === id);
+  if (root === undefined || unit === undefined || artifactOwnerKind(root) !== "tdd-root" ||
+      artifactOwnerKind(unit) !== "tdd-test" || unit.file !== root.file || unit.containingChunk !== root.id || id !== root.id + ":TEST") {
+    return undefined;
+  }
+  const members = before.chunks.filter((chunk) => chunk.file === root.file);
+  const ids = new Set(members.map((chunk) => chunk.id));
+  const incident = before.edges.filter((edge) => ids.has(edge.src) || ids.has(edge.dst));
+  const details = incident[0];
+  const parent = before.chunks.find((chunk) => chunk.id === details?.src);
+  const bindingOwners = [root.id, id].sort();
+  const bindings = before.artifacts.filter(({ owner }) => ids.has(owner));
+  const unitCoverage = before.testCoverage.filter(({ test }) => test === id);
+  if (incident.length !== 1 || details?.rel !== "details" || details.dst !== root.id ||
+      parent?.file !== file || parent.role !== "responsibility" || parent.layer !== "fsd" ||
+      module.test !== parent.containingChunk + ":TEST" || !module.subjects.includes(parent.id) ||
+      bindings.length !== 2 || !bindings.some((row) => row.owner === root.id && row.target === correction.inputFile && row.tdd === undefined) ||
+      !bindings.some((row) => row.owner === id && row.target === correction.testFile && row.tdd === undefined) ||
+      unitCoverage.length !== 1 || unitCoverage[0]?.kind !== "unit" || canonical(unitCoverage[0].subjects) !== canonical([root.id])) {
+    return undefined;
+  }
+  if (decisions.length !== ids.size || new Set(decisions.map(({ id }) => id)).size !== ids.size ||
+      decisions.some((decision) => decision.action !== "delete" || decision.reason !== correction.reason ||
+        decision.before.file !== root.file || decision.before.range.id !== decision.id ||
+        !members.some(({ id, source }) => id === decision.id && source.sha256 === decision.before.range.sha256))) return undefined;
+  const expected: Specs.GraphDelta = {
+    nodes: { set: [], remove: [...ids].sort() }, add: [], remove: [details],
+    artifactBindings: { set: [], removeOwners: bindingOwners },
+    testCoverage: { set: [next], removeTests: [id] },
+    interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] },
+  };
+  if (canonical(graph) !== canonical(expected) ||
+      after.chunks.some((chunk) => chunk.file === root.file || ids.has(chunk.id)) ||
+      after.edges.some((edge) => ids.has(edge.src) || ids.has(edge.dst)) ||
+      after.artifacts.some((row) => ids.has(row.owner) || row.target === correction.inputFile || row.target === correction.testFile) ||
+      after.testCoverage.some((row) => ids.has(row.test))) return undefined;
+  return details;
+}
+
+function historicalUnitBirths(confirmations: readonly LayerConfirmationIdentity[], invalidated: ReadonlySet<string>): ReadonlySet<string> {
+  return new Set(confirmations.flatMap(({ batchIds }) => batchIds.filter((id) => invalidated.has(id))));
+}
+
+/** Reconcile the module's accepted unit births and exact test-input corrections with its FSD confirmation. */
+async function confirmedModuleEdges(input: {
+  original: Specs.TestCoverage;
+  actual: Specs.TestCoverage;
+  currentEdges: Specs.Edge[];
+  file: Protocol.SpecFile;
+  batches: readonly Specs.ChangeBatch[];
+  committed: ReadonlySet<string>;
+  historicalBirths: ReadonlySet<string>;
+  start: number;
+  confirmation: { afterIndex: number; afterRevision: Specs.SemanticRevision; coverage: Specs.TestCoverage[] };
+  readGraphAt: (revision: Specs.SemanticRevision, files: Protocol.SpecFile[]) => Protocol.AsyncResult<ModuleCoverageGraph>;
+}): Protocol.AsyncResult<Specs.Edge[] | null> {
+  const { original, actual, currentEdges, file, batches, committed, historicalBirths, start, confirmation, readGraphAt } = input;
+  const withdrawnBirths = new Set<string>();
+  const addedEdges = new Set<string>();
+  const removedEdges = new Map<string, Specs.Edge>();
+  let prior = original;
+  for (let index = start; index < batches.length; index++) {
+    if (index === confirmation.afterIndex && canonical(confirmation.coverage) !== canonical([prior])) return success(null);
+    const batch = batches[index]!;
+    const { decisions, graph, testInputCorrection: correction } = batch.changes;
+    const rows = graph.testCoverage.set.filter((row) => row.test === original.test);
+    if (graph.testCoverage.removeTests.includes(original.test)) return success(null);
+    if (rows.length === 0) continue;
+    const next = rows[0]!;
+    const effective = committed.has(batch.id);
+    if (rows.length !== 1 || next.kind !== "module" || batch.validation.stage !== "tdd" ||
+        (!effective && (correction !== undefined || !historicalBirths.has(batch.id))) ||
+        canonical({ ...next, unitTargets: prior.unitTargets }) !== canonical(prior) ||
+        new Set(next.unitTargets).size !== next.unitTargets.length) return success(null);
+    const added = next.unitTargets.filter((id) => !prior.unitTargets.includes(id));
+    const removed = prior.unitTargets.filter((id) => !next.unitTargets.includes(id));
+    const withdrawing = correction !== undefined;
+    if (withdrawing ? added.length !== 0 || removed.length !== 1 : added.length !== 1 || removed.length !== 0) return success(null);
+    const id = (withdrawing ? removed : added)[0]!;
+    const decision = decisions.find((row) => row.id === id);
+    const unitFile = withdrawing && decision?.action === "delete" ? decision.before.file
+      : !withdrawing && decision?.action === "add" ? decision.placement.file : undefined;
+    if (unitFile === undefined) return success(null);
+    const beforeRevision = batches[index - 1]?.candidateSemanticRevision ?? confirmation.afterRevision;
+    const files = [file, unitFile];
+    const before = await readGraphAt(beforeRevision, files);
+    if (!before.ok) return before;
+    const after = await readGraphAt(batch.candidateSemanticRevision, files);
+    if (!after.ok) return after;
+    const coverage = (graph: ModuleCoverageGraph) => graph.testCoverage.filter((row) => row.test === original.test);
+    if (canonical(coverage(before.data)) !== canonical([prior]) || canonical(coverage(after.data)) !== canonical([next])) return success(null);
+    const edge = withdrawing ? moduleUnitCorrection(before.data, after.data, original, file, batch, next, id)
+      : moduleUnitBirth(after.data, original, file, batch, id);
+    if (edge === undefined || !withdrawing && (before.data.chunks.some((chunk) => chunk.id === id || chunk.id === edge.dst) ||
+      before.data.edges.some((row) => canonical(row) === canonical(edge)))) return success(null);
+    const key = canonical(edge);
+    if (!effective) withdrawnBirths.add(key);
+    if (withdrawing) withdrawnBirths.delete(key);
+    if (index >= confirmation.afterIndex) {
+      if (withdrawing) {
+        if (!addedEdges.delete(key)) removedEdges.set(key, edge);
+      } else if (!removedEdges.delete(key)) {
+        addedEdges.add(key);
+      }
+    }
+    prior = next;
+  }
+  if (confirmation.afterIndex === batches.length && canonical(confirmation.coverage) !== canonical([prior])) return success(null);
+  if (withdrawnBirths.size !== 0 || canonical(prior) !== canonical(actual)) return success(null);
+  return success([...currentEdges.filter((edge) => !addedEdges.has(canonical(edge))), ...removedEdges.values()]);
+}
+
 async function confirmedModuleCoverageMatches(input: {
   mutation: GenerationDesign;
   source: Specs.Snapshot;
@@ -495,9 +629,10 @@ async function confirmedModuleCoverageMatches(input: {
   committed: ReadonlySet<string>;
   file: Protocol.SpecFile;
   owner: Protocol.ChunkId;
+  invalidated: ReadonlySet<string>;
   observation: Specs.MutationSnapshot | IndexedView;
 }): Protocol.AsyncResult<boolean> {
-  const { mutation, source, retention, working, committed, file, owner, observation } = input;
+  const { mutation, source, retention, working, committed, invalidated, file, owner, observation } = input;
   const indexed = "index" in observation ? observation : undefined;
   const { semantic: current, history } = mutation;
   const { project, version } = current;
@@ -506,7 +641,6 @@ async function confirmedModuleCoverageMatches(input: {
   const original = source.testCoverage.find((row) => row.test === owner);
   const actual = current.testCoverage.find((row) => row.test === owner);
   if (original?.kind !== "module" || actual?.kind !== "module" ||
-      (retention === undefined && actual.unitTargets.length <= original.unitTargets.length) ||
       !current.chunks.some((chunk) => chunk.id === owner && chunk.file === file && chunk.layer === "fsd" && chunk.role === "test")) {
     return success(false);
   }
@@ -519,15 +653,15 @@ async function confirmedModuleCoverageMatches(input: {
   const confirmations = await readLayerConfirmations({ project, version: version.id, layer: "fsd", projection: "identities" }, observation);
   if (!confirmations.ok) return confirmations;
   if (!confirmations.data.some((record) => record.id === confirmation.id)) return success(false);
-  const readGraphAt = (revision: Specs.SemanticRevision) => readVersionChangeSource({
-    project, version: version.id, current: indexed ?? current, history, revision, projection: "graph", files: [file],
+  const readGraphAt = (revision: Specs.SemanticRevision, files: Protocol.SpecFile[]) => readVersionChangeSource({
+    project, version: version.id, current: indexed ?? current, history, revision, projection: "graph", files,
   });
   const moduleCoverage = (graph: { testCoverage: Specs.TestCoverage[] }) => graph.testCoverage.filter((row) => row.test === owner);
   let start = confirmation.afterIndex;
   let confirmedCoverage: Specs.TestCoverage[];
   let confirmedGraph: { chunks: Pick<Specs.Chunk, "id">[]; edges: Specs.Edge[] };
   if (retention === undefined) {
-    const confirmed = await readGraphAt(confirmation.afterRevision);
+    const confirmed = await readGraphAt(confirmation.afterRevision, [file]);
     if (!confirmed.ok) return confirmed;
     confirmedGraph = confirmed.data;
     confirmedCoverage = moduleCoverage(confirmed.data);
@@ -560,39 +694,18 @@ async function confirmedModuleCoverageMatches(input: {
     if (canonical(comparable) !== canonical(fileDesign(source, file))) return success(false);
   }
 
-  const additions = new Set<string>();
-  let previous = original;
-  for (let index = start; index < history.batches.length; index++) {
-    // afterIndex is the exclusive boundary for the recorded afterRevision, including on an empty reconfirmation.
-    if (retention !== undefined && index === confirmation.afterIndex &&
-        canonical(confirmedCoverage) !== canonical([previous])) return success(false);
-    const batch = history.batches[index]!;
-    const { testCoverage: changes } = batch.changes.graph;
-    const rows = changes.set.filter((row) => row.test === owner);
-    if (changes.removeTests.includes(owner)) return success(false);
-    if (rows.length === 0) continue;
-    const next = rows[0]!;
-    if (rows.length !== 1 || batch.validation.stage !== "tdd" || !committed.has(batch.id) ||
-        canonical({ ...next, unitTargets: previous.unitTargets }) !== canonical(previous) ||
-        previous.unitTargets.some((id) => !next.unitTargets.includes(id)) ||
-        new Set(next.unitTargets).size !== next.unitTargets.length) return success(false);
-    const added = next.unitTargets.filter((id) => !previous.unitTargets.includes(id));
-    if (added.length !== 1) return success(false);
-    const edge = moduleUnitBirth(current, original, file, batch, added[0]!);
-    if (edge === undefined) return success(false);
-    const recorded = await readGraphAt(batch.candidateSemanticRevision);
-    if (!recorded.ok) return recorded;
-    if (canonical(moduleCoverage(recorded.data)) !== canonical([next])) return success(false);
-    if (index >= confirmation.afterIndex) additions.add(canonical(edge));
-    previous = next;
-  }
-  if (retention !== undefined && confirmation.afterIndex === history.batches.length &&
-      canonical(confirmedCoverage) !== canonical([previous])) return success(false);
+  const historical = invalidated.size === 0 ? success<LayerConfirmationIdentity[]>([])
+    : await readLayerConfirmations({ project, version: version.id, layer: "tdd", projection: "identities" }, observation);
+  if (!historical.ok) return historical;
+  const edges = await confirmedModuleEdges({ original, actual, currentEdges: current.edges, file, batches: history.batches,
+    committed, historicalBirths: historicalUnitBirths(historical.data, invalidated), start,
+    confirmation: { ...confirmation, coverage: confirmedCoverage }, readGraphAt });
+  if (!edges.ok) return edges;
+  if (edges.data === null) return success(false);
   const ids = new Set(confirmedGraph.chunks.map((chunk) => chunk.id));
   const fileEdges = (edges: Specs.Edge[]) => edges.filter((edge) => ids.has(edge.src) || ids.has(edge.dst))
     .map(canonical).sort();
-  const currentEdges = fileEdges(current.edges).filter((edge) => !additions.has(edge));
-  return success(canonical(previous) === canonical(actual) && canonical(currentEdges) === canonical(fileEdges(confirmedGraph.edges)));
+  return success(canonical(fileEdges(edges.data)) === canonical(fileEdges(confirmedGraph.edges)));
 }
 
 function verifyFileDecisions(
@@ -703,7 +816,7 @@ async function verifyCurrentTddFile(input: {
   if (sameDesign && retention === undefined) return success(null);
   if (moduleOwner !== undefined) {
     const verified = await confirmedModuleCoverageMatches({ mutation, source: source.data, working, committed, file: tdd, owner: moduleOwner,
-      observation,
+      observation, invalidated,
       ...(retention === undefined ? {} : { retention }) });
     if (!verified.ok) return verified;
     if (verified.data) return success(null);
@@ -944,7 +1057,8 @@ function selectIndexedArtifact(view: IndexedView, requested: GenerationSelection
 }
 
 async function indexedConfirmationMatches(view: IndexedView, version: Protocol.VersionId, file: Protocol.SpecFile,
-  revision: Specs.SemanticRevision, module?: { owner: Protocol.ChunkId; afterIndex: number; committed: ReadonlySet<string> }):
+  revision: Specs.SemanticRevision, module?: { owner: Protocol.ChunkId; afterIndex: number; committed: ReadonlySet<string>;
+    historicalBirths: ReadonlySet<string> }):
 Protocol.AsyncResult<boolean> {
   const previous = await readVersionChangeSource({ project: view.project, version, current: view, revision, projection: "graph", files: [file] });
   if (!previous.ok) return previous;
@@ -964,32 +1078,16 @@ Protocol.AsyncResult<boolean> {
     const original = previous.data.testCoverage.find(({ test }) => test === module.owner);
     const actual = graph.testCoverage.find(({ test }) => test === module.owner);
     if (original?.kind !== "module" || actual?.kind !== "module") return success(false);
-    const current = { ...view.graph, chunks: view.graph.nodes };
-    const additions = new Set<string>();
-    let prior = original;
-    for (const batch of view.history?.batches.slice(module.afterIndex) ?? []) {
-      const coverage = batch.changes.graph.testCoverage;
-      const rows = coverage.set.filter(({ test }) => test === module.owner);
-      if (coverage.removeTests.includes(module.owner)) return success(false);
-      if (rows.length === 0) continue;
-      const next = rows[0]!;
-      if (rows.length !== 1 || next.kind !== "module" || batch.validation.stage !== "tdd" || !module.committed.has(batch.id) ||
-          canonical({ ...next, unitTargets: prior.unitTargets }) !== canonical(prior) ||
-          prior.unitTargets.some((id) => !next.unitTargets.includes(id)) || new Set(next.unitTargets).size !== next.unitTargets.length) {
-        return success(false);
-      }
-      const added = next.unitTargets.filter((id) => !prior.unitTargets.includes(id));
-      const edge = added.length === 1 ? moduleUnitBirth(current, original, file, batch, added[0]!) : undefined;
-      if (edge === undefined) return success(false);
-      const recorded = await readVersionChangeSource({ project: view.project, version, current: view,
-        revision: batch.candidateSemanticRevision, projection: "graph", files: [file] });
-      if (!recorded.ok) return recorded;
-      if (canonical(recorded.data.testCoverage.filter(({ test }) => test === module.owner)) !== canonical([next])) return success(false);
-      additions.add(canonical(edge));
-      prior = next;
-    }
-    if (canonical(prior) !== canonical(actual)) return success(false);
-    graph = { ...graph, edges: graph.edges.filter((edge) => !additions.has(canonical(edge))),
+    const edges = await confirmedModuleEdges({ original, actual, currentEdges: graph.edges, file,
+      batches: view.history?.batches ?? [], committed: module.committed, historicalBirths: module.historicalBirths, start: module.afterIndex,
+      confirmation: { afterIndex: module.afterIndex, afterRevision: revision,
+        coverage: previous.data.testCoverage.filter(({ test }) => test === module.owner) },
+      readGraphAt: (revision, files) => readVersionChangeSource({ project: view.project, version, current: view,
+        revision, projection: "graph", files }),
+    });
+    if (!edges.ok) return edges;
+    if (edges.data === null) return success(false);
+    graph = { ...graph, edges: edges.data,
       testCoverage: graph.testCoverage.map((row) => row.test === module.owner ? original : row) };
   }
   return success(canonical(facts(indexedNodeChunks(view), graph)) === canonical(facts(previous.data.chunks, previous.data)));
@@ -1156,6 +1254,7 @@ async function ensureMigrationActionAllowed(
   action: "write" | "delete",
   observation?: GenerationReceiptObservation,
 ): Protocol.AsyncResult<MigrationReuseReplacement | null> {
+  if (source.testInputCorrection !== undefined) return success(null);
   const binding = observation?.binding;
   const migration = source.mutation.semantic.migration;
   if (migration === undefined) return success(null);
@@ -1255,6 +1354,7 @@ async function verifyMigrationSource(input: {
   source: GenerationSource;
   artifact?: ArtifactText;
 }): Protocol.AsyncResult<null> {
+  if (input.source.testInputCorrection !== undefined) return success(null);
   const migration = input.source.mutation.semantic.migration;
   if (migration === undefined) return success(null);
   const request = { project: input.source.project, version: { kind: "baseline" as const } };
@@ -1294,6 +1394,88 @@ async function verifyMigrationSource(input: {
   return success(null);
 }
 
+async function selectCorrectedTestRetirement(input: {
+  requested: GenerationSelection;
+  view: IndexedView;
+  version: Protocol.VersionId;
+  batches: readonly Specs.ChangeBatch[];
+  confirmations: NonNullable<LayerWorkingCapture["state"]["confirmations"]>;
+}): Protocol.AsyncResult<{
+  artifact: Specs.ArtifactResolution;
+  before: CorrectedTestBefore;
+  correction: TestInputCorrection;
+  file: Protocol.SpecFile;
+} | null> {
+  const { requested, view, version, batches, confirmations } = input;
+  const matches = batches.flatMap((batch) => {
+    const correction = batch.changes.testInputCorrection;
+    if (correction === undefined) return [];
+    const root = batch.changes.decisions.find(({ id }) => id === correction.owner);
+    const file = root?.action === "delete" ? root.before.file : undefined;
+    return requested.owner === correction.testOwner || requested.owner === correction.owner ||
+      (requested.tdd !== undefined && requested.tdd === file) ? [{ batch, correction, file }] : [];
+  });
+  if (matches.length === 0) return success(null);
+  if (matches.length !== 1) return failure("TARGET_NOT_UNIQUE", "The correction has multiple effective batches", {
+    ...(requested.owner === undefined ? { file: requested.tdd! } : { chunk: requested.owner }),
+  });
+  const { batch, correction, file } = matches[0]!;
+  if (requested.owner !== correction.testOwner) {
+    return failure("GENERATION_INVALID", "A test-input correction delete requires its original TEST owner", {
+      ...(file === undefined ? {} : { file }), chunk: correction.testOwner,
+    });
+  }
+  const index = view.history?.batches.findIndex(({ id }) => id === batch.id) ?? -1;
+  const confirmed = confirmations.find(({ beforeIndex, changes }) => beforeIndex === index && changes.some(({ id }) => id === batch.id))
+    ?? confirmations.find(({ changes }) => changes.some(({ id }) => id === batch.id));
+  if (confirmed === undefined) {
+    return failure("TDD_NOT_CONFIRMED", "The test-input correction is not part of an effective TDD confirmation", { chunk: correction.testOwner });
+  }
+  if (index < 0 || view.graph.graphSchema !== "ait-specgraph/2" || batch.validation.stage !== "tdd" || file === undefined ||
+      batch.changes.migration !== undefined || batch.changes.continuation !== undefined) {
+    return failure("SOURCE_INVALID", "The confirmed correction does not identify its original TDD file", { chunk: correction.testOwner });
+  }
+  const location = { file, chunk: correction.testOwner };
+  const scope = { root: view.project.cwd };
+  const inputPath = normalizePath({ scope, path: correction.inputFile });
+  if (!inputPath.ok) return inputPath;
+  const testPath = normalizePath({ scope, path: correction.testFile });
+  if (!testPath.ok) return testPath;
+  const paths = new Set([inputPath.data.identity, testPath.data.identity]);
+  if (paths.size !== 2 || inputPath.data.relative !== correction.inputFile || testPath.data.relative !== correction.testFile) {
+    return failure("SOURCE_INVALID", "The correction requires two distinct canonical artifact paths", location);
+  }
+  const ids = new Set(batch.changes.graph.nodes.remove);
+  if (view.graph.nodes.some(({ id, file: currentFile }) => ids.has(id) || currentFile === file) ||
+      view.graph.artifacts.some(({ owner, target }) => {
+        const normalized = normalizePath({ scope, path: target });
+        return ids.has(owner) || normalized.ok && paths.has(normalized.data.identity);
+      })) {
+    return failure("STALE_INPUT", "The correction's original design or file bindings are still active", location);
+  }
+  // A confirmation may cover several changes. Use the boundary immediately before this batch.
+  const revision = index === confirmed.beforeIndex ? confirmed.beforeRevision
+    : view.history?.batches[index - 1]?.candidateSemanticRevision;
+  if (revision === undefined) {
+    return failure("SOURCE_MISSING", "The correction has no accepted pre-change revision", location);
+  }
+  const old = await readVersionChangeSource({ project: view.project, version, current: view, history: view.history,
+    revision, projection: "graph" });
+  if (!old.ok) return old;
+  const test = old.data.chunks.find(({ id }) => id === correction.testOwner);
+  if (test?.file !== file || test.containingChunk !== correction.owner || artifactOwnerKind(test) !== "tdd-test") {
+    return failure("SOURCE_INVALID", "The accepted pre-change revision does not contain this original TEST", location);
+  }
+  const fact = directArtifactFacts({ project: view.project, graphSchema: view.graph.graphSchema, ...old.data }, test);
+  if (!fact.ok) return fact;
+  if (fact.data.binding.target !== correction.testFile || fact.data.binding.tdd !== undefined) {
+    return failure("SOURCE_INVALID", "The original TEST does not own the approved deletion path", location);
+  }
+  const artifact: Specs.ArtifactResolution = { owner: test.id, ownerFile: file, ownerKind: "tdd-test",
+    target: fact.data.binding.target, fsd: fact.data.fsd, revision };
+  return success({ artifact, before: { batchId: batch.id, revision, graph: old.data }, correction, file });
+}
+
 async function readIndexedGenerationSource(input: {
   head: SelectedGenerationView;
   active: VersionHeader;
@@ -1323,22 +1505,36 @@ async function readIndexedGenerationSource(input: {
   if (!tdd.ok) return tdd;
   if (tdd.data.length === 0) return failure("TDD_NOT_CONFIRMED", "The active version has no effective TDD confirmation");
   let before: Specs.Snapshot | undefined;
+  let correctionBefore: CorrectedTestBefore | undefined;
+  let testInputCorrection: TestInputCorrection | undefined;
   let selected: Protocol.Result<{ artifact: Specs.ArtifactResolution; selection: GenerationSelection; file: Protocol.SpecFile }>;
   if (artifactAction === "delete") {
-    const current = indexedGenerationDesign(head);
-    const file = selectRetiringTdd(current, input.selection);
-    if (!file.ok) return file;
-    const retiring = resolveSelectedRetiringBeforeSnapshot({ snapshot: current, tdd: file.data });
-    if (!retiring.ok) return retiring;
-    before = retiring.data;
-    const artifact = resolveArtifact({ snapshot: before, tdd: file.data });
-    if (!artifact.ok) return artifact;
-    if (input.selection.owner !== undefined && input.selection.owner !== artifact.data.owner) {
-      return failure("SOURCE_INVALID", "Retiring artifact belongs to a different TDD root", { file: file.data, chunk: input.selection.owner });
+    const confirmationIds = new Set(tdd.data.map(({ id }) => id));
+    const confirmations = (state.confirmations ?? []).filter(({ id }) => confirmationIds.has(id));
+    const corrected = await selectCorrectedTestRetirement({ requested: input.selection, view, version: active.version,
+      batches: effective.data, confirmations });
+    if (!corrected.ok) return corrected;
+    if (corrected.data !== null) {
+      const { artifact, file, correction } = corrected.data;
+      correctionBefore = corrected.data.before;
+      testInputCorrection = correction;
+      selected = success({ artifact, selection: { owner: correction.testOwner }, file });
+    } else {
+      const current = indexedGenerationDesign(head);
+      const file = selectRetiringTdd(current, input.selection);
+      if (!file.ok) return file;
+      const retiring = resolveSelectedRetiringBeforeSnapshot({ snapshot: current, tdd: file.data });
+      if (!retiring.ok) return retiring;
+      before = retiring.data;
+      const artifact = resolveArtifact({ snapshot: before, tdd: file.data });
+      if (!artifact.ok) return artifact;
+      if (input.selection.owner !== undefined && input.selection.owner !== artifact.data.owner) {
+        return failure("SOURCE_INVALID", "Retiring artifact belongs to a different TDD root", { file: file.data, chunk: input.selection.owner });
+      }
+      const approved = verifyMigrationRetirement(view.business.migration, artifact.data.target);
+      if (!approved.ok) return approved;
+      selected = success({ artifact: artifact.data, selection: { tdd: file.data }, file: file.data });
     }
-    const approved = verifyMigrationRetirement(view.business.migration, artifact.data.target);
-    if (!approved.ok) return approved;
-    selected = success({ artifact: artifact.data, selection: { tdd: file.data }, file: file.data });
   } else {
     selected = selectIndexedArtifact(view, input.selection);
   }
@@ -1356,7 +1552,8 @@ async function readIndexedGenerationSource(input: {
       return failure("TDD_NOT_CONFIRMED", "Generation file has no effective confirmation", { file });
     }
     const matched = await indexedConfirmationMatches(view, active.version, file, latest.afterRevision,
-      layer === "fsd" ? { owner: artifact.owner, afterIndex: latest.afterIndex, committed } : undefined);
+      layer === "fsd" ? { owner: artifact.owner, afterIndex: latest.afterIndex, committed,
+        historicalBirths: historicalUnitBirths(tdd.data, invalidated) } : undefined);
     if (!matched.ok) return matched;
     if (!matched.data) return failure("TDD_NOT_CONFIRMED", "Generation file differs from its effective confirmation", { file });
   }
@@ -1364,11 +1561,12 @@ async function readIndexedGenerationSource(input: {
     ? await readIndexedPrdSelection(view, active.version) : success<PrdChanges>([]);
   if (!changeSelection.ok) return changeSelection;
   const range = resolveSources({ mode: "generation-selection", view, owner: artifact.owner,
-    target: file, prdChanges: changeSelection.data, artifactAction });
+    target: file, prdChanges: changeSelection.data, artifactAction,
+    ...(correctionBefore === undefined ? {} : { correctionBefore }) });
   if (!range.ok) return range;
   const needed = new Set(range.data.chunks);
   const files = new Set(range.data.files);
-  const upper = new Map(view.graph.nodes.filter(({ id, file, layer }) =>
+  const upper = new Map((correctionBefore === undefined ? view.graph.nodes : []).filter(({ id, file, layer }) =>
     layer !== "tdd" && (needed.has(id) || files.has(file))).map(({ id, file }) => [id, file]));
   const issues = state.pending.filter(({ code, chunk, file: source }) =>
     code === "IMPACT_PENDING" && chunk !== undefined && upper.get(chunk) === source);
@@ -1387,12 +1585,17 @@ async function readIndexedGenerationSource(input: {
   }
   if (issues.length > 0) return blockedGate("Necessary upstream sources are not confirmed: " + file, issues);
 
-  const currentIds = new Set(view.graph.nodes.map(({ id }) => id));
-  const currentFiles = new Set(view.index.documents.map(({ file }) => file));
-  const readSelection = artifactAction === "write" ? range.data : {
-    files: range.data.files.filter((file) => currentFiles.has(file)),
-    chunks: range.data.chunks.filter((id) => currentIds.has(id)),
-  };
+  let readSelection = range.data;
+  if (correctionBefore !== undefined) {
+    readSelection = { files: [], chunks: [] };
+  } else if (artifactAction === "delete") {
+    const currentIds = new Set(view.graph.nodes.map(({ id }) => id));
+    const currentFiles = new Set(view.index.documents.map(({ file }) => file));
+    readSelection = {
+      files: range.data.files.filter((file) => currentFiles.has(file)),
+      chunks: range.data.chunks.filter((id) => currentIds.has(id)),
+    };
+  }
   const loaded = await readMutationSnapshot({ project, version, selection: readSelection, expectedMutationRevision: mutationRevision });
   if (!loaded.ok) return loaded;
   const mutation = indexedGenerationMutation(loaded.data);
@@ -1415,7 +1618,14 @@ async function readIndexedGenerationSource(input: {
       return blockedGate(`Generation governance is incomplete: ${file}`, issues);
     }
   }
-  const resolver = createSourceResolver({ selected: loaded.data });
+  if (correctionBefore !== undefined) {
+    // The selector returned old files. The active index remains a metadata read.
+    const old = await readVersionChangeSource({ project, version: active.version, current: loaded.data.view, history,
+      revision: correctionBefore.revision, files: range.data.files });
+    if (!old.ok) return old;
+    correctionBefore = { ...correctionBefore, material: { documents: old.data.documents, chunks: old.data.chunks } };
+  }
+  const resolver = createSourceResolver({ selected: loaded.data, ...(correctionBefore === undefined ? {} : { correctionBefore }) });
   if (!resolver.ok) return resolver;
   const sources = resolver.data.resolve({ profile: "generation", owner: artifact.owner, target: file, prdChanges: prdChanges.data, artifactAction });
   if (!sources.ok) return sources;
@@ -1423,7 +1633,9 @@ async function readIndexedGenerationSource(input: {
   return success({ project, mutation, artifact, selection, selected: loaded.data, metadata: captured.data,
     prdChanges: prdChanges.data, selectedSources: sources.data,
     ...(before === undefined ? {} : { before }),
-    ...(retirementSource === undefined ? {} : { retirementSource }) });
+    ...(retirementSource === undefined ? {} : { retirementSource }),
+    ...(testInputCorrection === undefined ? {} : { testInputCorrection }),
+    ...(correctionBefore === undefined ? {} : { correctionBefore }) });
 }
 
 async function readPrepareSource(input: {
@@ -1460,14 +1672,40 @@ async function currentArtifactText(project: Protocol.ProjectContext, target: Pro
     : { state: "absent", target });
 }
 
+async function verifyCorrectionBytes(project: Protocol.ProjectContext, file: Protocol.ProjectPath,
+  expectedSha256: Protocol.Sha256): Protocol.AsyncResult<null> {
+  const read = await readBytes({ scope: { root: project.cwd }, path: file });
+  if (!read.ok) return read;
+  if (read.data.state === "unreadable") return failure("READ_FAILED", read.data.issue.message, { file, issues: [read.data.issue] });
+  if (read.data.state === "absent") return failure("SOURCE_MISSING", "The recorded correction file is absent", { file });
+  return read.data.sha256 === expectedSha256 ? success(null) :
+    failure("STALE_INPUT", "The recorded correction file has different bytes", { file });
+}
+
+async function verifyCorrectedTestOriginal(source: GenerationSource, version: Protocol.VersionId,
+  correction: TestInputCorrection): Protocol.AsyncResult<null> {
+  const { project, artifact } = source;
+  const originals = await readVersionArtifacts({ project, version });
+  if (!originals.ok) return originals;
+  const original = originals.data.entries.find(({ target }) => target === correction.testFile);
+  if (original?.state !== "loaded" || original.owner !== correction.testOwner || original.ownerFile !== artifact.ownerFile ||
+      original.tdd !== undefined || original.sha256 !== correction.testSha256) {
+    return failure("STALE_INPUT", "The correction has no matching original for this TEST in the active version", {
+      file: correction.testFile, chunk: correction.testOwner,
+    });
+  }
+  const ref = originalRef(project, version, original);
+  return ref.ok ? verifyCorrectionBytes(project, ref.data, correction.testSha256) : ref;
+}
+
 async function planSelectedGeneration(source: GenerationSource, artifact: ArtifactText, output: "memory" | "file",
   contentMode: "inline" | "references", artifactAction: "write" | "delete") {
-  const { selected, selectedSources, prdChanges } = source;
+  const { selected, selectedSources, prdChanges, correctionBefore } = source;
   if (selected === undefined || selectedSources === undefined || prdChanges === undefined) {
     return failure<never>("SOURCE_MISSING", "Generation source has no selected context material");
   }
   let testedArtifact: ArtifactText | undefined;
-  if (source.artifact.ownerKind === "tdd-test") {
+  if (artifactAction === "write" && source.artifact.ownerKind === "tdd-test") {
     const owner = selected.view.graph.nodes.find(({ id }) => id === source.artifact.owner)?.containingChunk;
     if (owner == null) return failure<never>("SOURCE_MISSING", "TDD TEST has no tested file owner", { chunk: source.artifact.owner });
     const tested = selectIndexedArtifact(selected.view, { owner });
@@ -1476,11 +1714,11 @@ async function planSelectedGeneration(source: GenerationSource, artifact: Artifa
     if (!text.ok) return text;
     testedArtifact = text.data;
   }
-  const context = buildGenerationContext({ selected, selectedSources, owner: source.artifact.owner, prdChanges,
-    artifact, artifactAction,
+  const selection = { selected, selectedSources, prdChanges, ...(correctionBefore === undefined ? {} : { correctionBefore }) };
+  const context = buildGenerationContext({ ...selection, owner: source.artifact.owner, artifact, artifactAction,
     ...(testedArtifact === undefined ? {} : { testedArtifact }) });
   if (!context.ok) return context;
-  return planDelivery({ context: context.data, selected, selectedSources, prdChanges, output, artifactAction, contentMode });
+  return planDelivery({ context: context.data, ...selection, output, artifactAction, contentMode });
 }
 
 interface PrepareGenerationInput {
@@ -1548,6 +1786,17 @@ export async function prepareGeneration(input: PrepareGenerationInput): Protocol
     const inspected = await currentArtifactText(project.data, source.data.artifact.target);
     if (!inspected.ok) return inspected;
     const artifact = inspected.data;
+    const correction = source.data.testInputCorrection;
+    if (correction !== undefined) {
+      const retained = await verifyCorrectionBytes(project.data, correction.inputFile, correction.inputSha256);
+      if (!retained.ok) return retained;
+      if (artifact.state !== "loaded") {
+        return failure("SOURCE_MISSING", "The original TEST is absent before its deletion delivery", { file: correction.testFile });
+      }
+      if (artifact.sha256 !== correction.testSha256) {
+        return failure("STALE_INPUT", "The original TEST differs from the approved correction bytes", { file: correction.testFile });
+      }
+    }
     const migration = await verifyMigrationSource({ source: source.data, artifact });
     if (!migration.ok) return migration;
     const { mutation, before, prdChanges, selectedSources } = source.data;
@@ -1562,6 +1811,10 @@ export async function prepareGeneration(input: PrepareGenerationInput): Protocol
       ...(selectedSources === undefined ? {} : { selectedSources }),
     }) : await planSelectedGeneration(source.data, artifact, output, contentMode, artifactAction);
     if (!prepared.ok) return prepared;
+    if (correction !== undefined && (prepared.data.registration.restore.sha256 !== correction.testSha256 ||
+        prepared.data.registration.record.beforeArtifactSha256 !== correction.testSha256)) {
+      return failure("STALE_INPUT", "The stored TEST original differs from the approved correction bytes", { file: correction.testFile });
+    }
     if (allowed.data !== null &&
         canonical(prepared.data.registration.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
       return failure("STALE_INPUT", "current generation design differs from its verified reuse", {
@@ -1891,6 +2144,7 @@ async function migrationReceiptWrites(input: {
   replacement: MigrationReuseReplacement | null;
   observation: GenerationReceiptObservation;
 }): Protocol.AsyncResult<Foundation.WriteSet | null> {
+  if (input.source.testInputCorrection !== undefined) return success(null);
   const migration = input.source.mutation.semantic.migration;
   if (migration === undefined) return success(null);
   if (input.binding.version.kind !== "version") {
@@ -2055,7 +2309,7 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     else return failure("SOURCE_INVALID", "Generation token has no artifact owner");
     const source = await readPrepareSource({ project: project.data, selection, version, artifactAction, active: active.data });
     if (!source.ok) return source;
-    const { artifact, mutation, before } = source.data;
+    const { artifact, mutation, before, testInputCorrection, correctionBefore } = source.data;
     // An approved legacy retirement resolves the owner file through its original TDD binding.
     const legacyRetirement = artifactAction === "delete" && mutation.semantic.graphSchema === "ait-specgraph/2" &&
       before !== undefined && before.graphSchema !== "ait-specgraph/2";
@@ -2067,10 +2321,10 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     }
     const design = before ?? mutation.semantic;
     const file = artifact.ownerFile ?? artifact.tdd;
-    const chunk = design.chunks.find((entry) => entry.id === artifact.owner && entry.file === file);
-    const sourceFileExists = source.data.selected === undefined || before !== undefined
-      ? design.documents.some((document) => document.file === file)
-      : source.data.selected.view.index.documents.some((document) => document.file === file);
+    const chunk = (correctionBefore?.graph.chunks ?? design.chunks).find((entry) => entry.id === artifact.owner && entry.file === file);
+    const documents = correctionBefore !== undefined ? correctionBefore.material?.documents ?? []
+      : source.data.selected === undefined || before !== undefined ? design.documents : source.data.selected.view.index.documents;
+    const sourceFileExists = documents.some((document) => document.file === file);
     if (chunk === undefined || !sourceFileExists) {
       return failure("SOURCE_MISSING", "Generation source document or artifact owner is absent");
     }
@@ -2090,9 +2344,16 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     if (selectedView !== undefined && (selectedSources === undefined || prdChanges === undefined)) {
       return failure("SOURCE_MISSING", "Generation receipt has no selected source material");
     }
+    if (testInputCorrection !== undefined) {
+      const retained = await verifyCorrectionBytes(project.data, testInputCorrection.inputFile, testInputCorrection.inputSha256);
+      if (!retained.ok) return retained;
+      const original = await verifyCorrectedTestOriginal(source.data, active.data.version, testInputCorrection);
+      if (!original.ok) return original;
+    }
     const observed = await observeGenerationReceipt(tokenInput,
       selectedView === undefined || selectedSources === undefined || prdChanges === undefined ? undefined : {
         selected: selectedView, selectedSources, prdChanges, ...(before === undefined ? {} : { before }),
+        ...(correctionBefore === undefined ? {} : { correctionBefore }),
       });
     if (!observed.ok) return observed;
     const observation = observed.data;
@@ -2103,7 +2364,12 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     const planned = await planObservedGenerationResult({ observation, changedFiles, artifactAction, allowRepeat,
       ...(before === undefined ? {} : { before }) });
     if (!planned.ok) return planned;
-    if (planned.data.mode === "repeated") return success({ ...identity, receipt: planned.data.receipt, repeated: true });
+    const receipt = planned.data.mode === "repeated" ? planned.data.receipt : planned.data.prepared.receipt;
+    if (testInputCorrection !== undefined && (receipt.artifactAction !== "delete" ||
+        receipt.beforeArtifactSha256 !== testInputCorrection.testSha256)) {
+      return failure("STALE_INPUT", "The deletion receipt differs from the approved TEST original", { file: testInputCorrection.testFile });
+    }
+    if (planned.data.mode === "repeated") return success({ ...identity, receipt, repeated: true });
     const { prepared } = planned.data;
     if (allowed.data !== null && canonical(prepared.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
       return failure("STALE_INPUT", "generation receipt no longer matches its verified reuse design", { file: binding.target });
