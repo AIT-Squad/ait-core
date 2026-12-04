@@ -9,7 +9,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import { executeOperation } from "../src/api/operations.js";
-import type { AcceptancePlan, AcceptanceResult, AcceptanceStatus, VersionConfirmResult } from "../src/api/types.js";
+import type { AcceptanceConfigResult, AcceptancePlan, AcceptanceResult, AcceptanceStatus, VersionConfirmResult } from "../src/api/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
 import * as Registry from "../src/evidence/registry.js";
 import * as VersionOwner from "../src/versioning/version-manager.js";
@@ -27,7 +27,7 @@ import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 import {
   createLifecycleWorkspace, directModuleCoverage, directTestProgram, git, graph, isolatedGitEnvironment,
-  managedRunnerCommand, node, readTrace, writeFile, type LifecycleWorkspace,
+  managedRunnerCommand, node, ordinaryProjectRoot, readTrace, writeFile, type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
 
 const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -514,18 +514,18 @@ function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, dep
       const fixture = await makeFixture(sandbox, depth);
       const seed = await prepare(fixture);
       const directory = fs.mkdtempSync(path.join(parent, "ait-acceptance-test-template-"));
-      // Retain both Git repositories and every original source byte in an unused copy.
+      // Preserve the prepared project and both repositories for the write cases.
       origin = { directory, fixture, seed };
       try {
-        fs.cpSync(sandbox.base, directory, { recursive: true, verbatimSymlinks: true });
+        fs.cpSync(fixture.project.cwd, directory, { recursive: true, verbatimSymlinks: true });
       } catch (error) {
         removeOwned(directory);
         origin = undefined;
         throw error;
       }
     } else {
-      // Restore to the original absolute path. Project identity and command cwd are path-bound.
-      fs.cpSync(origin.directory, sandbox.base, { recursive: true, verbatimSymlinks: true });
+      // Restore the path-bound project into a fresh sandbox with its own empty HOME.
+      fs.cpSync(origin.directory, sandbox.project.cwd, { recursive: true, verbatimSymlinks: true });
       expect(sandbox.project).toEqual(origin.fixture.project);
     }
     return work(structuredClone(origin.fixture), structuredClone(origin.seed));
@@ -1212,6 +1212,12 @@ function assertRunResults(evidence: Acceptance.Evidence[], expected: RunResult[]
 }
 
 describe("module_acceptance_acceptance_tests", () => {
+  it("shows the configured command from the ordinary project", async () => {
+    expect(await executeOperation(ordinaryProjectRoot(), "acceptance.show", {})).toEqual({
+      command: "node --test tests/main.test.mjs tests/cli.test.mjs",
+    });
+  });
+
   it("executes the directly bound unit, leaf, parent and root files as separate TEST runs", { timeout: 300_000 }, async () => {
     await withSandbox(async (sandbox) => {
       const fixture = await makeDirectFixture(sandbox);
@@ -1909,6 +1915,15 @@ describe("module-acceptance-historical_results | historical ordinary results", (
     await withFixture(async (fixture) => {
       const plan = await configure(fixture); const outcome = await run(fixture, plan); assertRealEvidence(outcome, plan);
       const beforeRead = tree(path.join(fixture.project.cwd, "project-docs")), beforeEvents = events(fixture);
+      const shown = await executeOperation(fixture.project.cwd, "acceptance.show", {}) as AcceptanceConfigResult;
+      expect(shown).toMatchObject({ command: "fixture acceptance", layered: {
+        version: VERSION, plan_fingerprint: plan.fingerprint, complete: true, uncovered_runs: [],
+      } });
+      expect(evidenceByRun((shown.layered?.evidence ?? []).map(({ evidence_id, run_id, status, exit_code, log_ref }) => ({
+        evidence_id, runId: run_id, status, exit_code, log_ref,
+      })))).toEqual(evidenceByRun(outcome.evidence).map(({ id, runId }) => ({
+        evidence_id: id, runId, status: "passed", exit_code: 0, log_ref: null,
+      })));
       const records = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "current result without log files");
       expect(records.check.passed).toBe(true); expect(evidenceByRun(records.evidence)).toEqual(evidenceByRun(outcome.evidence));
       await assertRecordedRuns(fixture, plan, outcome, "acceptance.run");
@@ -2152,8 +2167,10 @@ describe("module-acceptance-historical_results | merged baseline continuity", ()
       const thirdPlan = (await configurePublic(fixture, false, THIRD_VERSION)).plan;
       const { records: latest } = await mergeAcceptedVersion(fixture, thirdPlan, [...first.acceptance.evidence, ...second.acceptance.evidence]);
       const cwd = path.join(fixture.base, "copied historical project");
-      fs.cpSync(fixture.project.cwd, cwd, { recursive: true, filter: (file) => ![".git", "run-events.jsonl"].includes(path.basename(file)) });
       const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
+      fs.cpSync(path.dirname(fixture.project.docsRoot), path.dirname(project.docsRoot), { recursive: true,
+        filter: (file) => path.basename(file) !== ".git",
+      });
       const beforeEvents = events(fixture);
       const runId = "root_dogfood", original = baseline.payloads.get(runId)!, next = following.payloads.get(runId)!;
       expect(original.materialFingerprint).toBe(next.materialFingerprint);

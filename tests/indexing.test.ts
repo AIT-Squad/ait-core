@@ -1,9 +1,8 @@
 // [FSD]-ait_core-specgraph-store:TEST — indexing/spec snapshot/graph store 的独立验收。
 // 既有 describe 保留 legacy-v019 IndexManager 保护目标；文件末尾的稳定命名分组
 // 独立验证 spec-evolution/1 reader、纯模型、有限文件写入和模块组合场景。
-// 约束：每个用例在 os.tmpdir() 下自建 project-docs 骨架（docs/{prd,fsd,tdd} + .meta/versions），
-// 用例间零共享状态；路径断言经 toPosixRel 归一。
-// 常规语料由固定种子展开，显式历史语料直接从原目录读取。重建使用独立的基线与历史保护副本。
+// 常规查询直接读取固定项目，显式历史查询直接读取原始语料。
+// 写入和故障用例使用独立工作区；重建副本只携带基线输入与受保护历史。
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
@@ -45,7 +44,7 @@ import { validateSpec } from "../src/new-model/validator.js";
 import { openVersion } from "../src/versioning/version-manager.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
-import { writeOrdinaryProjectSeed } from "./fixtures/lifecycle.js";
+import { ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 let tmpDirs: string[] = [];
 
@@ -683,16 +682,14 @@ describe("错误边界", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 真实语料（:TEST 第 5 条）——AIT-project 的 project-docs 副本与 ait-core 自身
+// 固定项目及显式指定的真实历史语料
 // ---------------------------------------------------------------------------
 
 const CORPUS_BASELINE_INDEX = ".meta/chunks-index.yaml";
 const CORPUS_LAYERS = ["prd", "fsd", "tdd"] as const;
 
 function ordinaryCorpusProjectDocs(): string {
-  const base = mkTmp();
-  writeOrdinaryProjectSeed(base);
-  return path.join(base, "project-docs");
+  return path.join(ordinaryProjectRoot(), "project-docs");
 }
 
 function configuredCorpusProjectDocs(): string[] {
@@ -787,17 +784,16 @@ function corpusSource(src: string) {
   return { project, reader: new IndexManager({ cwd, root: src, docs: docsRoot, meta: metaRoot }) };
 }
 
-function indexedCorpusVersion(src: string, version: string, stored: unknown) {
-  const metaRoot = path.join(src, ".meta");
-  const meta = parseYaml(fs.readFileSync(path.join(metaRoot, "versions", version + ".yaml"), "utf8")) as {
+function indexedCorpusVersion(src: string, version: string, stored: unknown, readOriginal: (file: string) => Buffer) {
+  const meta = parseYaml(readOriginal(".meta/versions/" + version + ".yaml").toString("utf8")) as {
     projection?: string;
     dependencies?: { based_on?: string | null };
     lifecycle?: { committedBatchIds: string[]; invalidatedBatchIds: string[] };
   };
   expect(meta.lifecycle, version).toBeDefined();
-  const historyFile = path.join(metaRoot, "spec-history", version + ".json");
-  const history = fs.existsSync(historyFile)
-    ? (JSON.parse(fs.readFileSync(historyFile, "utf8")) as { history: Specs.ChangeHistory }).history.batches
+  const historyFile = ".meta/spec-history/" + version + ".json";
+  const history = fs.existsSync(path.join(src, historyFile))
+    ? (JSON.parse(readOriginal(historyFile).toString("utf8")) as { history: Specs.ChangeHistory }).history.batches
     : [];
   const historyIds = new Set(history.map(({ id }) => id));
   for (const id of [...(meta.lifecycle?.committedBatchIds ?? []), ...(meta.lifecycle?.invalidatedBatchIds ?? [])]) {
@@ -830,23 +826,44 @@ const baselineFields = ({ id, file, heading, level, summary }: Pick<Specs.Baseli
 const CORPUS_OMITTED_TREES = [".ait", "node_modules", ".meta/evidence", ".meta/generation"];
 
 describe("module_specgraph_store_indexing_tests | 固定项目与显式历史语料", () => {
+  it("queries the fixed graph and TEST bindings without reading specification bodies", async () => {
+    const { project } = corpusSource(ordinaryCorpusProjectDocs());
+    const target = "[FSD]-greeting";
+    const relation = { src: "[PRD]-greeting", dst: target, rel: "derives" };
+    const { value, markdown } = await e1ObserveIndexedRead(project, async () => ({
+      graph: e1Data(await readStoredGraph({ project }), "export the fixed graph").graph,
+      incoming: e1Data(await querySpecRelations({ project, target, direction: "in", rels: ["derives"] }), "query the incoming edge"),
+      outgoing: e1Data(await querySpecRelations({ project, target, direction: "out", rels: ["derives"] }), "filter out the incoming edge"),
+    }));
+    expect(markdown).toEqual([]);
+    expect(value.incoming).toMatchObject({ found: true, edges: [relation] });
+    expect(value.outgoing).toEqual({ found: true, edges: [], revision: value.incoming.revision });
+    expect(value.graph.specs.find(({ chunk_id }) => chunk_id === "[FSD]-greeting:TEST")?.metadata.artifact_binding)
+      .toEqual({ owner: "[FSD]-greeting:TEST", target: "tests/cli.test.mjs" });
+  });
+
   const corpora = [
-    { label: "ordinary project seed", source: ordinaryCorpusProjectDocs },
-    ...configuredCorpusProjectDocs().map((src) => ({ label: src, source: () => src })),
+    { label: "fixed ordinary project", src: ordinaryCorpusProjectDocs() },
+    ...configuredCorpusProjectDocs().map((src) => ({ label: src, src })),
   ];
-  for (const { label, source } of corpora) {
+  for (const { label, src } of corpora) {
     it("reads every version index from the original corpus: " + label, { timeout: 60_000 }, async () => {
-      const src = source();
       const { project, reader } = corpusSource(src);
       const versions = corpusVersions(src, reader);
-      const rawBase = fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX), "utf8");
+      const originals = new Map<string, string>();
+      const readOriginal = (file: string): Buffer => {
+        const bytes = fs.readFileSync(path.join(src, file));
+        originals.set(file, e1Sha256(bytes));
+        return bytes;
+      };
+      const rawBase = readOriginal(CORPUS_BASELINE_INDEX).toString("utf8");
       const indexedVersions = new Map<string, ReturnType<typeof indexedCorpusVersion>>();
       if (rawBase.startsWith("{")) {
         const { documents, chunks } = JSON.parse(rawBase) as Index;
         const version = { kind: "baseline" } as const;
         const file = documents.find((row) => row.file.startsWith("prd/"))?.file;
         if (file === undefined) throw new Error("The corpus baseline has no indexed PRD: " + src);
-        const original = fs.readFileSync(path.join(project.docsRoot, file));
+        const original = readOriginal("docs/" + file);
         await e1ObserveSpecBytes(project, async (takeAccesses) => {
           const index = e1Data(await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
             "read the original indexed baseline");
@@ -865,22 +882,23 @@ describe("module_specgraph_store_indexing_tests | 固定项目与显式历史语
         expect(reader.queryBaseline("[PRD]-missing-indexing-corpus-chunk")).toBeNull();
       }
 
-      const history = e1LegacyHistoryDigests(src);
+      const actionRows = (rows: Pick<VersionChunkEntry, "id" | "action">[]) =>
+        rows.map(({ id, action }) => ({ id, action }));
       for (const id of versions) {
-        const file = path.join(project.metaRoot, "chunks-index-" + id + ".yaml");
-        const bytes = fs.readFileSync(file, "utf8");
+        const file = ".meta/chunks-index-" + id + ".yaml";
+        const bytes = readOriginal(file).toString("utf8");
         const loaded = reader.loadVersionIndex(id);
         if (!bytes.startsWith("{")) {
-          const original = parseYaml(bytes) as { chunks: unknown[] };
+          const original = parseYaml(bytes) as { chunks: VersionChunkEntry[] };
           expect(Array.isArray(original.chunks), file).toBe(true);
-          expect(loaded.chunks, file).toHaveLength(original.chunks.length);
+          expect(actionRows(loaded.chunks), file).toEqual(actionRows(original.chunks));
           continue;
         }
         const stored = JSON.parse(bytes) as { schema: unknown };
         expect(stored.schema, file).toBe("ait-spec-index/1");
-        const indexed = indexedCorpusVersion(src, id, stored);
+        const indexed = indexedCorpusVersion(src, id, stored, readOriginal);
         indexedVersions.set(id, indexed);
-        expect(loaded.chunks.map(({ id: chunk, action }) => ({ id: chunk, action })), file).toEqual(indexed.actions);
+        expect(actionRows(loaded.chunks), file).toEqual(indexed.actions);
       }
 
       if (indexedVersions.size > 0) {
@@ -894,17 +912,17 @@ describe("module_specgraph_store_indexing_tests | 固定项目与显式历史语
           expect(e1Data(read.value, "read the bound index for " + id).index).toEqual(corpusEffectiveIndex(indexedVersions, id));
         }
       }
-      expect(fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX), "utf8")).toBe(rawBase);
-      expect(e1LegacyHistoryDigests(src)).toEqual(history);
+      for (const [file, digest] of originals) {
+        expect(e1FileDigest(path.join(src, file)), file).toBe(digest);
+      }
     });
 
     it("rebuilds the complete baseline in a bounded corpus copy: " + label, { timeout: 60_000 }, async () => {
-      const src = source();
-      const { reader } = corpusSource(src);
+      const { project, reader } = corpusSource(src);
       const rawBase = fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX));
       const text = rawBase.toString("utf8");
       const indexed = text.startsWith("{");
-      const originalDocs = e1TreeDigests(path.join(src, "docs"));
+      const originalDocs = new Map<string, string>();
       const files = baselineCorpusFiles(src);
       expect(files.length, src).toBeGreaterThan(0);
       const history = e1LegacyHistoryDigests(src);
@@ -917,10 +935,12 @@ describe("module_specgraph_store_indexing_tests | 固定项目与显式历史语
       const expectedLevels = new Map<string, number>();
       let count = 0;
       for (const file of files) {
-        const content = fs.readFileSync(file, "utf8");
+        const relative = toPosixRel(project.docsRoot, file);
+        const bytes = fs.readFileSync(file);
+        originalDocs.set(relative, e1Sha256(bytes));
+        const content = bytes.toString("utf8");
         count += countIdDirectives(content);
         if (originalIndex !== undefined) {
-          const relative = toPosixRel(path.join(src, "docs"), file);
           for (const chunk of parseText(content, relative).chunks) {
             expectedLevels.set(chunk.id, chunk.level || 1);
           }
@@ -953,6 +973,9 @@ describe("module_specgraph_store_indexing_tests | 固定项目与显式历史语
       }
       expect(e1LegacyHistoryDigests(root)).toEqual(history);
       expect(e1TreeDigests(copy.project.docsRoot)).toEqual(originalDocs);
+      for (const [file, digest] of originalDocs) {
+        expect(e1FileDigest(path.join(project.docsRoot, file)), file).toBe(digest);
+      }
       expect(fs.readFileSync(path.join(src, CORPUS_BASELINE_INDEX))).toEqual(rawBase);
       expect(e1LegacyHistoryDigests(src)).toEqual(history);
     });
@@ -2043,33 +2066,45 @@ function e1ExpectWholeSpecRead(accesses: E1SpecAccess[], file: string, bytes: Bu
     : { file, kind: "range", startByte: 0, endByte: bytes.length });
 }
 
-describe("unit_keyword_search | same reloaded store snapshot", () => {
-  it("reads exact hit locations from a reloaded version and keeps the shared store read-only", async () => {
-    const { project, semanticAfter } = await e1CreateIntegratedFixture();
-    const before = e1TreeDigests(project.cwd);
-    const snapshot = e1Data(await readSpecSnapshot({ project, version: semanticAfter.version }), "read current stored search inputs");
-    const source = e1Data(readChunk({ snapshot, chunk: "[TDD]-widget", projection: "full" }), "read stored TDD bytes");
-    const hitText = "实现已由当前 proposal 更新，并保留文件头和 sibling 原字节。";
+describe("unit_keyword_search | fixed project snapshot", () => {
+  it("reads exact hit locations from a stored version and keeps the fixed project read-only", async () => {
+    const src = ordinaryCorpusProjectDocs();
+    const { project } = corpusSource(src);
+    const before = e1TreeDigests(src);
+    const version = { kind: "version", id: "v0.1" } as const;
+    const file = "tdd/[TDD]-greeting.md";
+    const original = fs.readFileSync(path.join(src, "versions", version.id, file), "utf8");
+    const snapshot = e1Data(await readSpecSnapshot({ project, version }), "read fixed version search inputs");
+    const source = e1Data(readChunk({ snapshot, chunk: "[TDD]-greeting", projection: "full" }), "read stored TDD bytes");
+    const hitText = original.split(/\r?\n/)[8]!;
+    expect(hitText).toContain("When run directly");
     expect(source.content).toContain(hitText);
-    expect(e1Data(searchSpecContent({ snapshot, query: "proposal\\s+更新", regexp: true, layers: ["tdd"] }), "search current text").hits)
-      .toEqual([{ source: source.source, line: 5, text: hitText }]);
-    expect(e1Data(searchSpecContent({ snapshot, query: "proposal", layers: ["prd"] }), "search outside the source layer").hits).toEqual([]);
-    expect(searchSpecContent({ snapshot, query: "[", regexp: true }).ok).toBe(false);
-    expect(e1TreeDigests(project.cwd)).toEqual(before);
+    expect(source.source).toMatchObject({ file, version });
+    expect(e1Data(searchSpecContent({ snapshot, query: "When\\s+run directly", regexp: true, layers: ["tdd"] }), "search stored text").hits)
+      .toEqual([{ source: source.source, line: 9, text: hitText }]);
+    expect(e1Data(searchSpecContent({ snapshot, query: "When run directly", layers: ["prd"] }), "search outside the source layer").hits).toEqual([]);
+    expect(searchSpecContent({ snapshot, query: "[", regexp: true })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    expect(e1TreeDigests(src)).toEqual(before);
   });
 });
 
-describe("unit_baseline_summary | same reloaded store snapshot", () => {
+describe("unit_baseline_summary | fixed project snapshot", () => {
   it("keeps baseline summary attached to the selected revision and its stored source", async () => {
-    const { project, baseline, semanticAfter } = await e1CreateIntegratedFixture();
-    const before = e1TreeDigests(project.cwd);
-    const snapshot = e1Data(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read baseline summary source");
-    const summary = e1Data(summarizeSpecs({ snapshot, layers: ["prd"] }), "summarize the real baseline PRD");
-    expect(snapshot.revision).toBe(baseline.semantic.revision);
-    expect(snapshot.revision).not.toBe(semanticAfter.revision);
+    const src = ordinaryCorpusProjectDocs();
+    const { project } = corpusSource(src);
+    const before = e1TreeDigests(src);
+    const version = { kind: "baseline" } as const;
+    const scope = { ids: [], files: [] };
+    const snapshot = e1Data(await readSpecSnapshot({ project, version }), "read fixed baseline summary source");
+    const baseline = e1Data(await readMutationSnapshot({ project, version, scope }), "read the fixed baseline revision");
+    const historical = e1Data(await readMutationSnapshot({ project, version: { kind: "version", id: "v0.1" }, scope }),
+      "read the separately bound version revision");
+    const summary = e1Data(summarizeSpecs({ snapshot, layers: ["prd"] }), "summarize the fixed baseline PRD");
+    expect(snapshot.revision).toBe(baseline.revision);
+    expect(snapshot.revision).not.toBe(historical.revision);
     expect(summary).toEqual({ revision: snapshot.revision, counts: { prd: 1, fsd: 0, tdd: 0 },
-      items: [{ id: "[PRD]-widget", title: "Widget product", summary: "Widget 的显式摘要" }] });
-    expect(e1TreeDigests(project.cwd)).toEqual(before);
+      items: [{ id: "[PRD]-greeting", title: "Greeting program", summary: null }] });
+    expect(e1TreeDigests(src)).toEqual(before);
   });
 });
 

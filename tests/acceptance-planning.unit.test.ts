@@ -39,8 +39,8 @@ import { completeGeneration, prepareGeneration } from "../src/versioning/generat
 
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 import {
-  createLifecycleWorkspace, directModuleCoverage, git, graph, isolatedGitEnvironment,
-  managedRunnerCommand, node, readTrace, writeFile, type LifecycleWorkspace,
+  createLifecycleWorkspace, directModuleCoverage, git, graph,
+  managedRunnerCommand, node, ordinaryProjectRoot, readTrace, writeFile,
 } from "./fixtures/lifecycle.js";
 
 const processorTopology = vi.hoisted(() => ({ cores: undefined as number | undefined }));
@@ -191,7 +191,6 @@ interface Module {
 }
 
 interface Sandbox { base: string; home: string; project: Protocol.ProjectContext; }
-type SandboxAllocation = Pick<LifecycleWorkspace, "base" | "home" | "project" | "env">;
 
 interface Fixture extends Sandbox { modules: Module[]; baseline: Specs.MutationSnapshot; }
 
@@ -215,20 +214,9 @@ function removeOwned(base: string): void {
   fs.rmSync(resolved, { recursive: true, force: true });
 }
 
-function createBlankSandbox(base: string): SandboxAllocation {
-  const home = path.join(base, "home");
-  const cwd = path.join(base, "project 空格 space");
-  fs.mkdirSync(home);
-  fs.mkdirSync(cwd);
-  const docsRoot = path.join(cwd, "project-docs", "docs");
-  const metaRoot = path.join(cwd, "project-docs", ".meta");
-  return { base, home, project: { cwd, docsRoot, metaRoot }, env: isolatedGitEnvironment(home) };
-}
-
-async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>,
-  allocate: () => SandboxAllocation = () => createLifecycleWorkspace({ initializeGit: false })): Promise<T> {
+async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
   if (fixtureInProgress || fixtureTimedOut) throw new Error("A previous timed-out fixture is still active; its environment must be preserved");
-  const { base, home, project, env } = allocate();
+  const { base, home, project, env } = createLifecycleWorkspace({ initializeGit: false });
   fixtureInProgress = true;
   const { cwd } = project;
   const observation: SandboxObservation = { base, home, cwd, completed: false, settled: false, retained: false };
@@ -558,56 +546,8 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
   return fixture;
 }
 
-function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, depth: 1 | 3) {
-  const parent = os.tmpdir();
-  let base: string | undefined;
-  let origin: { directory: string; fixture: Fixture; seed: Seed } | undefined;
-
-  afterAll(() => {
-    if (origin !== undefined) removeOwned(origin.directory);
-  });
-
-  return async <T>(work: (fixture: Fixture, seed: Seed) => Promise<T>): Promise<T> => withSandbox(async (sandbox) => {
-    if (origin === undefined) {
-      const fixture = await makeFixture(sandbox, depth);
-      const seed = await prepare(fixture);
-      const directory = fs.mkdtempSync(path.join(parent, "ait-acceptance-test-template-"));
-      // Retain both Git repositories and every original source byte in an unused copy.
-      origin = { directory, fixture, seed };
-      try {
-        fs.cpSync(sandbox.base, directory, { recursive: true, verbatimSymlinks: true });
-      } catch (error) {
-        removeOwned(directory);
-        origin = undefined;
-        throw error;
-      }
-    } else {
-      // Restore to the original absolute path. Project identity and command cwd are path-bound.
-      fs.cpSync(origin.directory, sandbox.base, { recursive: true, verbatimSymlinks: true });
-      expect(sandbox.project).toEqual(origin.fixture.project);
-    }
-    return work(structuredClone(origin.fixture), structuredClone(origin.seed));
-  }, () => {
-    // Successful cases remove this directory. A failed case keeps its original
-    // location and bytes for diagnostics, so the next case makes a new fixture.
-    if (base === undefined || fs.existsSync(base)) {
-      if (origin !== undefined) removeOwned(origin.directory);
-      origin = undefined;
-      const sandbox = createLifecycleWorkspace({ initializeGit: false });
-      base = sandbox.base;
-      return sandbox;
-    }
-    fs.mkdirSync(base);
-    return createBlankSandbox(base);
-  });
-}
-
-const rootFixture = fixtureTemplate(async () => undefined, 1);
-
-const layeredFixture = fixtureTemplate(async () => undefined, 3);
-
-async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1): Promise<T> {
-  return (depth === 1 ? rootFixture : layeredFixture)(work);
+async function withFixture<T>(work: (fixture: Fixture) => Promise<T>): Promise<T> {
+  return withSandbox(async (sandbox) => work(await makeFixture(sandbox, 1)));
 }
 
 function events(fixture: Pick<Fixture, "project">): Event[] {
@@ -699,6 +639,26 @@ async function withoutSpecBodyReads<T>(project: Protocol.ProjectContext, invoke:
 }
 
 describe("unit_acceptance_planning | unit_acceptance_engine", () => {
+
+  it("reads plan configuration and artifact sources directly from the ordinary project", async () => {
+    const cwd = ordinaryProjectRoot();
+    const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"),
+      metaRoot: path.join(cwd, "project-docs", ".meta") };
+    const configuration = data(await Acceptance.readAcceptanceConfiguration({ project }), "ordinary project configuration");
+    expect(configuration).toMatchObject({ command: "node --test tests/main.test.mjs tests/cli.test.mjs", plan: null,
+      check: { passed: false, issues: [expect.objectContaining({ code: "NO_ACTIVE_VERSION" })] } });
+    const requiredRuns = configuration.scope.targets.flatMap(({ id, targetFile, requiredRuns }) =>
+      requiredRuns.map(({ id: runId, scenario }) => ({ id: runId, target: id, targetFile, scenario })));
+    expect(requiredRuns.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: "greeting-cli", target: "[FSD]-greeting:TEST", targetFile: "tests/cli.test.mjs", scenario: null },
+      { id: "greeting-unit", target: "[TDD]-greeting:TEST", targetFile: "tests/main.test.mjs", scenario: null },
+    ]);
+    const sources = data(await withoutSpecBodyReads(project, () =>
+      Acceptance.readAcceptanceSources({ project, version: "v0.1", configuredRuns: [] })), "ordinary historical plan sources");
+    expect(sources.defaultCommand).toBe(configuration.command);
+    expect(sources.artifacts).toEqual(["src/main.mjs", "tests/cli.test.mjs", "tests/main.test.mjs"]
+      .map((file) => ({ path: file, sha256: digest(fs.readFileSync(path.join(cwd, file))) })));
+  });
 
   it("keeps exact normalized public commands and distinguishes a plan without public text", { timeout: 180_000 }, async () => {
     await withFixture(async (fixture) => {

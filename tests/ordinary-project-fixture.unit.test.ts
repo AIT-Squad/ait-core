@@ -1,15 +1,15 @@
 // [TDD]-ordinary_project_fixture:TEST
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readChunk } from "../src/doc-model/chunk-parser.js";
 import { VersionMetaSchema } from "../src/doc-model/schemas.js";
 import { loadModel } from "../src/foundation/yaml.js";
 import type { Result } from "../src/protocol/types.js";
 import { readMutationSnapshot, readSpecSnapshot, readVersionIdentity } from "../src/specgraph/snapshot.js";
-import { createLifecycleWorkspace, readOrdinaryProjectSeed, writeOrdinaryProjectSeed } from "./fixtures/lifecycle.js";
+import { copyOrdinaryProjectFiles, createLifecycleWorkspace, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 const seedPath = new URL("./fixtures/ordinary-project/seed.json", import.meta.url);
 const baseline = { kind: "baseline" } as const;
@@ -29,10 +29,36 @@ const specs = [
 const scope = { ids: specs.map(({ id }) => id), files: [] };
 const workspaces: ReturnType<typeof createLifecycleWorkspace>[] = [];
 
-function expandProject() {
+function fixedProject() {
+  const cwd = ordinaryProjectRoot();
+  return { cwd, docsRoot: join(cwd, "project-docs", "docs"), metaRoot: join(cwd, "project-docs", ".meta") };
+}
+
+function readMembers(): string[] {
+  const manifest = JSON.parse(readFileSync(seedPath, "utf8")) as { files: string[] };
+  expect(Object.keys(manifest)).toEqual(["files"]);
+  expect(Array.isArray(manifest.files)).toBe(true);
+  expect(manifest.files).toHaveLength(19);
+  expect(new Set(manifest.files).size).toBe(19);
+  for (const file of manifest.files) {
+    expect(typeof file).toBe("string");
+    expect(isAbsolute(file)).toBe(false);
+    expect(file).not.toMatch(/^(?:\/)|[\\:]|(?:^|\/)\.{1,2}(?:\/|$)/u);
+    expect(file.split("/")).not.toContain("");
+    expect(statSync(join(ordinaryProjectRoot(), file)).isFile(), file).toBe(true);
+  }
+  return manifest.files;
+}
+
+function captureFixtureBytes(files: readonly string[]) {
+  return files.map((file) => readFileSync(join(ordinaryProjectRoot(), file)));
+}
+
+function missingSourceProject(members: readonly string[]) {
   const workspace = createLifecycleWorkspace({ initializeGit: false });
   workspaces.push(workspace);
-  writeOrdinaryProjectSeed(workspace.project.cwd);
+  mkdirSync(workspace.project.docsRoot, { recursive: true });
+  copyOrdinaryProjectFiles(workspace.project.cwd, members);
   return workspace.project;
 }
 
@@ -46,8 +72,10 @@ afterEach(() => {
 });
 
 describe("unit-ordinary_project_fixture", () => {
-  it("runs the expanded greeting program and its bundled tests with Node", () => {
-    const { cwd } = expandProject();
+  it("runs the fixed greeting program and its bundled tests with Node", () => {
+    const files = readMembers();
+    const before = captureFixtureBytes(files);
+    const { cwd } = fixedProject();
     const manifest = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")) as { main: string };
     const options = { cwd, encoding: "utf8", timeout: 10_000, windowsHide: true } as const;
 
@@ -55,10 +83,11 @@ describe("unit-ordinary_project_fixture", () => {
     expect(execFileSync(process.execPath, [manifest.main], options)).toBe("Hello, world!\n");
     expect(execFileSync(process.execPath, [manifest.main, "Ada"], options)).toBe("Hello, Ada!\n");
     execFileSync(process.execPath, ["--test", "tests/main.test.mjs", "tests/cli.test.mjs"], options);
+    expect(captureFixtureBytes(files)).toEqual(before);
   });
 
   it("reads matching specifications, indexes, and relations in the baseline and published version", async () => {
-    const project = expandProject();
+    const project = fixedProject();
 
     expect(readData(await readVersionIdentity({ project, version: version.id }))).toEqual({
       version: version.id,
@@ -107,39 +136,45 @@ describe("unit-ordinary_project_fixture", () => {
         expect(indexed.index.documents).toContainEqual({ file, sha256: document?.sha256 });
         expect(chunk.source).toMatchObject({ file, chunk: id, version: ref });
         expect(indexedChunk).toMatchObject({ id, file, range: { sha256: chunk.source.sha256 } });
+        if (!indexedChunk) throw new Error(`Missing indexed chunk: ${id}`);
+        const { startByte, endByte } = indexedChunk.range;
+        expect(readFileSync(join(project.cwd, path)).subarray(startByte, endByte).toString("utf8")).toBe(chunk.content);
         expect(chunk.content).toContain(`## ${heading}`);
       }
     }
   });
 
-  it("preserves every seed member's bytes across independent expansions", () => {
-    const original = readFileSync(seedPath);
-    const { files } = readOrdinaryProjectSeed();
-    const first = expandProject();
-    const second = expandProject();
-
-    for (const [file, content] of Object.entries(files)) {
-      expect(readFileSync(join(first.cwd, file)), file).toEqual(Buffer.from(content, "utf8"));
-      expect(readFileSync(join(second.cwd, file)), file).toEqual(Buffer.from(content, "utf8"));
-    }
-    const edited = join(first.cwd, "src/main.mjs");
-    writeFileSync(edited, "// Edited in the first expansion\n", "utf8");
-    expect(readFileSync(edited, "utf8")).toBe("// Edited in the first expansion\n");
-
-    for (const [file, content] of Object.entries(files)) {
-      expect(readFileSync(join(second.cwd, file)), file).toEqual(Buffer.from(content, "utf8"));
-    }
-    expect(readFileSync(seedPath)).toEqual(original);
+  it("uses the same fixed project for repeated read-only queries and preserves member bytes", async () => {
+    const manifestBefore = readFileSync(seedPath);
+    const files = readMembers();
+    const before = captureFixtureBytes(files);
+    const first = fixedProject();
+    const second = fixedProject();
+    expect(first).toEqual(second);
+    const firstRead = readData(await readMutationSnapshot({ project: first, version: baseline, scope }));
+    const secondRead = readData(await readMutationSnapshot({ project: second, version: baseline, scope }));
+    expect(firstRead.mutationRevision).toBe(secondRead.mutationRevision);
+    expect(firstRead.index).toEqual(secondRead.index);
+    expect(firstRead.graph).toEqual(secondRead.graph);
+    expect(captureFixtureBytes(files)).toEqual(before);
+    expect(readFileSync(seedPath)).toEqual(manifestBefore);
+    expect(workspaces).toHaveLength(0);
   });
 
   it.each([
-    { ref: baseline, member: `project-docs/docs/fsd/${fsd}.md`, reported: `fsd/${fsd}.md` },
-    { ref: baseline, member: "project-docs/.meta/chunks-index.yaml" },
-    { ref: baseline, member: "project-docs/.meta/specgraph.yaml" },
-    { ref: version, member: `project-docs/.meta/chunks-index-${version.id}.yaml` },
-  ])("reports missing $member from the indexed reader", async ({ ref, member, reported = member }) => {
-    const project = expandProject();
-    rmSync(join(project.cwd, member));
+    {
+      ref: baseline,
+      member: `project-docs/docs/fsd/${fsd}.md`,
+      reported: `fsd/${fsd}.md`,
+      members: ["project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml",
+        "project-docs/.meta/spec-retiring/baseline.json", `project-docs/docs/prd/${prd}.md`, `project-docs/docs/tdd/${tdd}.md`],
+    },
+    { ref: baseline, member: "project-docs/.meta/chunks-index.yaml", members: ["project-docs/.meta/specgraph.yaml"] },
+    { ref: baseline, member: "project-docs/.meta/specgraph.yaml", members: ["project-docs/.meta/chunks-index.yaml"] },
+    { ref: version, member: `project-docs/.meta/chunks-index-${version.id}.yaml`,
+      members: ["project-docs/.meta/specgraph-v0.1.yaml", "project-docs/.meta/versions/v0.1.yaml"] },
+  ])("reports missing $member from the indexed reader", async ({ ref, member, members, reported = member }) => {
+    const project = missingSourceProject(["project-docs/.meta/profile.json", ...members]);
 
     expect(await readMutationSnapshot({ project, version: ref, scope })).toMatchObject({
       ok: false,

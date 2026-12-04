@@ -1,7 +1,8 @@
 // [TDD]-lifecycle_test_fixtures:TEST
 
-import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LifecycleWorkspace } from "./fixtures/lifecycle.js";
@@ -111,23 +112,62 @@ describe("unit-lifecycle_test_fixtures", () => {
     expect(readFileSync(join(second.ledgerRoot, "entries.jsonl"), "utf8")).toBe('{"label":"second"}\n');
   });
 
-  it("expands every fixed seed member byte for byte under a Unicode path with spaces", async () => {
-    const { createLifecycleWorkspace, readOrdinaryProjectSeed, writeOrdinaryProjectSeed } = await import("./fixtures/lifecycle.js");
+  it("locates the same checked-in project without reading a seed or creating a workspace", async () => {
+    const readFile = vi.fn();
+    const createDirectory = vi.fn();
+    vi.resetModules();
+    vi.doMock("node:fs", async (importOriginal) => ({
+      ...await importOriginal<typeof import("node:fs")>(),
+      readFileSync: readFile,
+      mkdirSync: createDirectory,
+      mkdtempSync: createDirectory,
+    }));
+
+    try {
+      const { ordinaryProjectRoot } = await import("./fixtures/lifecycle.js");
+      const expectedRoot = fileURLToPath(new URL("./fixtures/ordinary-project", import.meta.url));
+      const root = ordinaryProjectRoot();
+      expect(root).toBe(expectedRoot);
+      expect(ordinaryProjectRoot()).toBe(root);
+      expect(statSync(root).isDirectory()).toBe(true);
+      expect(readFile).not.toHaveBeenCalled();
+      expect(createDirectory).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
+  });
+
+  it("copies only selected ordinary project files to a writable path with spaces and Unicode", async () => {
+    const { copyOrdinaryProjectFiles, createLifecycleWorkspace, ordinaryProjectRoot } = await import("./fixtures/lifecycle.js");
     const workspace = createLifecycleWorkspace({ initializeGit: false });
     workspaces.add(workspace);
-    const root = join(workspace.base, "普通 项目");
-    const seedPath = new URL("./fixtures/ordinary-project/seed.json", import.meta.url);
-    const expected = JSON.parse(readFileSync(seedPath, "utf8")) as { files: Record<string, string> };
+    const source = ordinaryProjectRoot();
+    const destination = join(workspace.base, "普通 项目");
+    const members = ["package.json", "project-docs/docs/fsd/[FSD]-greeting.md"];
 
-    expect(readOrdinaryProjectSeed()).toEqual(expected);
-    writeOrdinaryProjectSeed(root);
+    copyOrdinaryProjectFiles(destination, members);
 
-    const paths = readdirSync(root, { recursive: true, withFileTypes: true })
+    const paths = readdirSync(destination, { recursive: true, withFileTypes: true })
       .filter((entry) => entry.isFile())
-      .map((entry) => relative(root, join(entry.parentPath, entry.name)).split(sep).join("/"));
-    expect(paths.sort()).toEqual(Object.keys(expected.files).sort());
-    for (const [member, content] of Object.entries(expected.files)) {
-      expect(readFileSync(join(root, member)), member).toEqual(Buffer.from(content, "utf8"));
+      .map((entry) => relative(destination, join(entry.parentPath, entry.name)).split(sep).join("/"));
+    expect(paths.sort()).toEqual([...members].sort());
+    for (const member of members) {
+      expect(readFileSync(join(destination, member)), member).toEqual(readFileSync(join(source, member)));
+    }
+  });
+
+  it("rejects nonmembers and out-of-scope paths before creating a copy", async () => {
+    const { copyOrdinaryProjectFiles, createLifecycleWorkspace } = await import("./fixtures/lifecycle.js");
+    const workspace = createLifecycleWorkspace({ initializeGit: false });
+    workspaces.add(workspace);
+    const destination = join(workspace.base, "rejected copy");
+    const outside = join(workspace.base, "outside.txt");
+
+    for (const member of ["unlisted.txt", "../outside.txt", outside]) {
+      expect(() => copyOrdinaryProjectFiles(destination, ["package.json", member]), member).toThrow();
+      expect(existsSync(destination)).toBe(false);
+      expect(existsSync(outside)).toBe(false);
     }
   });
 

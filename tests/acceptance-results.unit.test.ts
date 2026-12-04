@@ -43,7 +43,7 @@ import { completeGeneration, prepareGeneration } from "../src/versioning/generat
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 import {
   createLifecycleWorkspace, directModuleCoverage, git, graph, isolatedGitEnvironment,
-  managedRunnerCommand, node, readTrace, writeFile, type LifecycleWorkspace,
+  managedRunnerCommand, node, ordinaryProjectRoot, readTrace, writeFile, type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
 
 const processorTopology = vi.hoisted(() => ({ cores: undefined as number | undefined }));
@@ -856,6 +856,26 @@ async function installLegacyAcceptanceHistory(fixture: Fixture, plan: Acceptance
 }
 
 describe("unit_acceptance_results | unit_acceptance_engine", () => {
+  it("keeps missing current and historical execution evidence visible in the read-only ordinary project", async () => {
+    const cwd = ordinaryProjectRoot();
+    const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"),
+      metaRoot: path.join(cwd, "project-docs", ".meta") };
+    const version = "v0.1";
+    const metadataNames = fs.readdirSync(project.metaRoot).sort();
+
+    const records = data(await Acceptance.readAcceptanceRecords({ project, version }), "ordinary project records");
+    expect(records.evidence).toEqual([]);
+    expect(records.check).toMatchObject({ passed: false,
+      issues: [expect.objectContaining({ code: "ACCEPTANCE_PLAN_REQUIRED" })] });
+    const current = data(await Acceptance.readAcceptanceView({ project, version }), "ordinary project current view");
+    expect(current).toMatchObject({ version, mode: "current", plan: null, publicPlan: null,
+      evidence: records.evidence, check: records.check });
+    failure(await Acceptance.readAcceptanceView({ project, version, mode: "historical" }), "SOURCE_MISSING");
+
+    expect(fs.existsSync(path.join(cwd, records.ledger.index.path))).toBe(false);
+    expect(fs.readdirSync(project.metaRoot).sort()).toEqual(metadataNames);
+  });
+
   it("projects a registered direct TEST plan from indexed facts and preserves only actual same-round successes", { timeout: 300_000 }, async () => {
     await withSandbox(async (sandbox) => {
       const fixture = await makeIndexedFixture(sandbox);

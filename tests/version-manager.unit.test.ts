@@ -94,7 +94,8 @@ import {
   isolatedGitEnvironment,
   node as e3Node,
   writeFile,
-  writeOrdinaryProjectSeed,
+  copyOrdinaryProjectFiles,
+  ordinaryProjectRoot,
   type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
 
@@ -2387,6 +2388,69 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
       expect(e3Data(await readLayerWorkingState({ project, version: e3VERSION }), "intact accepted state")).toEqual(capture);
     });
   });
+  it("reads ordinary version identity and session state directly from the shared project", async () => {
+    const cwd = ordinaryProjectRoot();
+    const docsDirectory = path.join(cwd, "project-docs");
+    const root = { cwd, root: docsDirectory, docs: path.join(docsDirectory, "docs"), meta: path.join(docsDirectory, ".meta") };
+    const project = { cwd, docsRoot: root.docs, metaRoot: root.meta };
+    const version = "v0.1";
+    const metadata = readMeta(root, version);
+    const history = e4Data(await readVersionHistory({ project }), "ordinary version history");
+    expect(history.versions).toEqual([expect.objectContaining({ version, title: "Greeting program", basedOn: null,
+      phase: "merged", revision: metadata.lifecycle?.mutationRevision,
+      binding: { docsCommit: null, hostCommit: null, docsAnchor: version, codeBase: null }, pending: [],
+      confirmationToken: null, interfaceReview: null, chunkStates: [] })]);
+    expect(e4Data(await readVersionSnapshot({ project, version }), "ordinary named historical state")).toEqual(history.versions[0]);
+    expect(e4Data(await readVersionSnapshot({ project, projection: "session" }), "current session after merge"))
+      .toMatchObject({ version: null, phase: null, baselineEmpty: false, pendingOrigins: [] });
+  });
+  it("reads historical version state and its review context from the shared ordinary project", async () => {
+    await withVersionWorkspace(async (base) => {
+      copyOrdinaryProjectFiles(base, [
+        "src/main.mjs",
+        "project-docs/.meta/chunks-index-v0.1.yaml",
+        "project-docs/.meta/config.yaml",
+        "project-docs/.meta/profile.json",
+        "project-docs/.meta/spec-retiring/v0.1.json",
+        "project-docs/.meta/specgraph-v0.1.yaml",
+        "project-docs/.meta/versions/v0.1.yaml",
+        "project-docs/versions/v0.1/fsd/[FSD]-greeting.md",
+        "project-docs/versions/v0.1/prd/[PRD]-greeting.md",
+        "project-docs/versions/v0.1/tdd/[TDD]-greeting.md",
+      ]);
+      const project = { cwd: base, docsRoot: path.join(base, "project-docs", "docs"),
+        metaRoot: path.join(base, "project-docs", ".meta") };
+      const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
+      const version = "v0.1";
+      writeFile(base, ".gitignore", "project-docs/\n");
+      initRepo(base);
+      const hostCommit = gitCommitAll(base, "ordinary project host baseline");
+      initRepo(root.root);
+      const metadataFile = metaPathOf(root, version);
+      const metadata = readMeta(root, version);
+      saveModel(metadataFile, { ...metadata, code_result: hostCommit,
+        revert_anchor: { docs_ref: version, code_result: hostCommit } });
+      fs.mkdirSync(project.docsRoot, { recursive: true });
+      const docsCommit = gitCommitAll(root.root, "ordinary project document baseline");
+      git(root.root, ["tag", version]);
+      expect(e3ReadMergedBinding(root, version)).toEqual({ version, docsCommit, hostCommit, docsAnchor: version });
+      const before = managedSnapshot(root);
+      const history = e4Data(await readVersionHistory({ project }), "merged version history");
+      expect(history.versions).toEqual([expect.objectContaining({ version, title: "Greeting program", basedOn: null,
+        phase: "merged", revision: metadata.lifecycle?.mutationRevision,
+        binding: { docsCommit: null, hostCommit, docsAnchor: version, codeBase: null }, pending: [],
+        confirmationToken: null, interfaceReview: null, chunkStates: [] })]);
+      expect(e4Data(await readVersionSnapshot({ project, version }), "named historical state")).toEqual(history.versions[0]);
+      const { interfaceReview, interfaceReviewContext, ...full } = e4Data(
+        await readVersionSnapshot({ project, version, includeReviewContext: true }), "historical state with review context");
+      expect({ ...full, interfaceReview: null }).toEqual(history.versions[0]);
+      expect(interfaceReviewContext).toMatchObject({ protocol: "interface-review/1", version,
+        request_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      expect(interfaceReview).toMatchObject({ protocol: "interface-review/1",
+        request_fingerprint: interfaceReviewContext?.request_fingerprint });
+      expectManagedUnchanged(root, before);
+    });
+  });
 });
 
 async function e4DirectTestDesign(project: Protocol.ProjectContext, version: Extract<Protocol.VersionRef, { kind: "version" }>,
@@ -3819,42 +3883,6 @@ describe("unit_version_manager_continuity", () => {
         expect(e4ReadEvents(fixture)).toEqual(successorEvents);
         expect(e3ReadMergedBinding(root, successor).hostCommit).toBe(convertedMerge.binding.hostCommit);
       }
-    });
-  });
-  it("reads historical version state and its review context from the shared ordinary project", async () => {
-    await withVersionWorkspace(async (base) => {
-      writeOrdinaryProjectSeed(base);
-      const project = { cwd: base, docsRoot: path.join(base, "project-docs", "docs"),
-        metaRoot: path.join(base, "project-docs", ".meta") };
-      const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
-      const version = "v0.1";
-      writeFile(base, ".gitignore", "project-docs/\n");
-      initRepo(base);
-      const hostCommit = gitCommitAll(base, "ordinary project host baseline");
-      initRepo(root.root);
-      const metadataFile = metaPathOf(root, version);
-      const metadata = readMeta(root, version);
-      saveModel(metadataFile, { ...metadata, code_result: hostCommit,
-        revert_anchor: { docs_ref: version, code_result: hostCommit } });
-      gitCommitAll(root.root, "ordinary project document baseline");
-      git(root.root, ["tag", version]);
-      const before = managedSnapshot(root);
-      const history = e4Data(await readVersionHistory({ project }), "merged version history");
-      expect(history.versions).toEqual([expect.objectContaining({ version, title: "Greeting program", basedOn: null,
-        phase: "merged", revision: metadata.lifecycle?.mutationRevision,
-        binding: { docsCommit: null, hostCommit, docsAnchor: version, codeBase: null }, pending: [],
-        confirmationToken: null, interfaceReview: null, chunkStates: [] })]);
-      expect(e4Data(await readVersionSnapshot({ project, version }), "named historical state")).toEqual(history.versions[0]);
-      const { interfaceReview, interfaceReviewContext, ...full } = e4Data(
-        await readVersionSnapshot({ project, version, includeReviewContext: true }), "historical state with review context");
-      expect({ ...full, interfaceReview: null }).toEqual(history.versions[0]);
-      expect(interfaceReviewContext).toMatchObject({ protocol: "interface-review/1", version,
-        request_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
-      expect(interfaceReview).toMatchObject({ protocol: "interface-review/1",
-        request_fingerprint: interfaceReviewContext?.request_fingerprint });
-      expect(e4Data(await readVersionSnapshot({ project, projection: "session" }), "current session after merge"))
-        .toMatchObject({ version: null, phase: null, baselineEmpty: false, pendingOrigins: [] });
-      expectManagedUnchanged(root, before);
     });
   });
 });

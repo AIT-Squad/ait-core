@@ -267,13 +267,20 @@ describe("unit_host_gitignore | actual policy and repeated native initialization
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
       gitAt(cwd, ["init", "--quiet", "--template=", "--initial-branch=main"]);
       const policyBytes = fs.readFileSync(path.join(REPO_ROOT, ".gitignore"));
+      const rules = policyBytes.toString("utf8").split(/\r?\n/);
+      expect(rules).toContain("project-docs/");
+      expect(rules).toContain("/*.tgz");
+      expect(rules).toContain("!/tests/fixtures/ordinary-project/project-docs/");
       const hostIgnore = path.join(cwd, ".gitignore");
       fs.writeFileSync(hostIgnore, policyBytes);
       const archive = Buffer.from([0x1f, 0x8b, 0x00, 0xff, 0x41, 0x49, 0x54]);
       const archivePath = path.join(cwd, "existing-package.tgz");
       fs.writeFileSync(archivePath, archive);
       const ownedFiles = ["src/main.ts", "tests/main.test.ts", "README.md", "docs/reference.md",
-        "package.json", "tsconfig.json", "vitest.config.ts", "nested/ordinary.txt", "nested/package.tgz"];
+        "package.json", "tsconfig.json", "vitest.config.ts", "nested/ordinary.txt", "nested/package.tgz",
+        "tests/fixtures/ordinary-project/project-docs/.meta/profile.json",
+        "tests/fixtures/ordinary-project/project-docs/docs/prd/[PRD]-greeting.md",
+        "tests/fixtures/ordinary-project/project-docs/versions/v0.1/prd/[PRD]-greeting.md"];
       for (const relative of ownedFiles) {
         const absolute = path.join(cwd, relative);
         fs.mkdirSync(path.dirname(absolute), { recursive: true });
@@ -295,7 +302,10 @@ describe("unit_host_gitignore | actual policy and repeated native initialization
       fs.writeFileSync(path.join(docs, note), "independent documentation repository\r\n");
       gitAt(docs, ["add", "--", note]);
       expect(gitAt(docs, ["ls-files", "-z"]).split("\0")).toEqual(expect.arrayContaining([note, ".meta/profile.json"]));
-      const ignoredPaths = ["project-docs/docs/fixture-note.txt", "project-docs/.git/HEAD", "existing-package.tgz"];
+      const otherNestedDoc = "tests/fixtures/another-project/project-docs/docs/note.md";
+      fs.mkdirSync(path.dirname(path.join(cwd, otherNestedDoc)), { recursive: true });
+      fs.writeFileSync(path.join(cwd, otherNestedDoc), "Other nested documentation\n");
+      const ignoredPaths = ["project-docs/docs/fixture-note.txt", "project-docs/.git/HEAD", "existing-package.tgz", otherNestedDoc];
       const checked = spawnSync("git", ["check-ignore", "--no-index", "--", ...ignoredPaths, ...ownedFiles], {
         cwd, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },

@@ -1,0 +1,22 @@
+{
+  "version": "v0.1",
+  "projection": "indexed/1",
+  "created_at": "2026-01-01T00:00:00.000Z",
+  "merged_at": "2026-01-01T00:00:00.000Z",
+  "title": "Greeting program",
+  "dependencies": {
+    "based_on": null
+  },
+  "phase": "merged",
+  "revert_anchor": {
+    "docs_ref": "v0.1",
+    "code_result": null
+  },
+  "lifecycle": {
+    "protocol": "spec-lifecycle/2",
+    "mutationRevision": "b2fcc8e82485e5d3919d0187b8737bb8a2873405bfa4f1a7c94ec567092a6031",
+    "committedBatchIds": [],
+    "invalidatedBatchIds": [],
+    "baseRevision": "583310b670ea787579c2d83b37f6444945ddf4cf87e66f9aa30b5ac635bb3f09"
+  }
+}

@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Specs } from "../../src/doc-model/schemas.js";
 import type * as Acceptance from "../../src/evidence/acceptance.js";
 import type * as Protocol from "../../src/protocol/types.js";
@@ -245,29 +246,57 @@ export function readTrace<T>(file: string): T[] {
   return fs.readFileSync(file, "utf8").trimEnd().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as T);
 }
 
-
-export interface OrdinaryProjectSeed {
-  files: Record<string, string>;
-}
-
-export function readOrdinaryProjectSeed(): OrdinaryProjectSeed {
-  const seedPath = new URL("./ordinary-project/seed.json", import.meta.url);
-  return JSON.parse(fs.readFileSync(seedPath, "utf8")) as OrdinaryProjectSeed;
-}
-
 export function writeFile(cwd: string, relative: string, value: string | Uint8Array): void {
   const target = path.join(cwd, ...relative.split("/"));
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, value);
 }
 
-export function writeOrdinaryProjectSeed(root: string, seed = readOrdinaryProjectSeed()): void {
-  const members = Object.entries(seed.files);
-  for (const [member, content] of members) {
-    const components = member.split("/");
-    if (components.some((component) => component === "" || component === "." || component === ".." || /[\\:\0]/u.test(component)) || typeof content !== "string") {
-      throw new Error(`Invalid ordinary project seed member ${JSON.stringify(member)}`);
-    }
+export function ordinaryProjectRoot(): string {
+  return fileURLToPath(new URL("./ordinary-project", import.meta.url));
+}
+
+function isWithin(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+function resolveCopyTarget(file: string): string {
+  let ancestor = file;
+  while (!fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) throw new Error("Cannot locate an existing ancestor of " + file);
+    ancestor = parent;
   }
-  for (const [member, content] of members) writeFile(root, member, Buffer.from(content, "utf8"));
+  return path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, file));
+}
+
+export function copyOrdinaryProjectFiles(destination: string, members: readonly string[]): void {
+  const sourceRoot = fs.realpathSync(ordinaryProjectRoot());
+  const manifest = JSON.parse(fs.readFileSync(path.join(sourceRoot, "seed.json"), "utf8")) as { files?: unknown } | null;
+  const files = manifest?.files;
+  if (!files || typeof files !== "object") throw new Error("Invalid ordinary project file list");
+  const listedMembers = new Set<unknown>(Array.isArray(files) ? files : Object.keys(files));
+  const destinationRoot = resolveCopyTarget(path.resolve(destination));
+  if (isWithin(sourceRoot, destinationRoot) || isWithin(destinationRoot, sourceRoot)) {
+    throw new Error("Ordinary project copies require an independent destination: " + destination);
+  }
+
+  const copies = Array.from(new Set(members), (member) => {
+    const parts = member.split("/");
+    if (!listedMembers.has(member) || parts.some((part) => part === "" || part === "." || part === ".." || /[\\:\0]/u.test(part))) {
+      throw new Error("Invalid ordinary project member " + JSON.stringify(member));
+    }
+    const source = fs.realpathSync(path.join(sourceRoot, ...parts));
+    const target = resolveCopyTarget(path.join(destinationRoot, ...parts));
+    if (!isWithin(sourceRoot, source) || !isWithin(destinationRoot, target)) {
+      throw new Error("Ordinary project member leaves its directory: " + JSON.stringify(member));
+    }
+    return { source, target };
+  });
+
+  for (const { source, target } of copies) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(source, target);
+  }
 }

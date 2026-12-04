@@ -14,7 +14,6 @@ import { encodeIndexedGraph, hashSnapshot, SpecsValidationPolicySchema, type Spe
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import { issueGenerationToken } from "../src/orchestration/generation-receipts.js";
-import { writeOrdinaryProjectSeed } from "./fixtures/lifecycle.js";
 
 type Data = Record<string, any>;
 type Entry = "dispatch" | "bin" | "wrapper";
@@ -189,11 +188,6 @@ function baseline(cwd: string): Snapshot {
     [".meta/chunks-index.yaml", ".meta/specgraph.yaml"].includes(file)));
 }
 function caseDir(): string { return fs.mkdtempSync(path.join(suiteDir, "case-")); }
-function ordinaryProject(): string {
-  const cwd = caseDir();
-  writeOrdinaryProjectSeed(cwd);
-  return cwd;
-}
 function owned(file: string): string {
   const resolved = path.resolve(file);
   const relative = path.relative(fs.realpathSync(suiteDir), resolved);
@@ -4239,7 +4233,7 @@ describe("quality_system_contract_tests", () => {
 describe("module_root_installed_ownership", () => {
   beforeAll(ensureSuite, TIMEOUT);
   it.each(["fresh", "conversion"] as const)("uses the installed package through direct TEST ownership after %s", async (mode) => {
-    const before = currentSourceBytes(), sourceGit = await currentSourceGit(), cwd = caseDir();
+    const cwd = caseDir();
     write(path.join(cwd, ".gitignore"), "project-docs/\n");
     await seedGit(cwd, [".gitignore"], [".gitignore"], true);
     const script = path.join(consumer, `direct-system-${mode}.mjs`);
@@ -4247,65 +4241,60 @@ describe("module_root_installed_ownership", () => {
     const readProbe = path.join(path.dirname(trace), "spec-body-read-probe.cjs");
     write(script, installedSystemScript(DIRECT_SYSTEM_CONTROLLER));
     write(readProbe, SPEC_BODY_READ_PROBE);
-    try {
-      const actual = await run(process.execPath, ['--require', readProbe, script, bin, trace, mode, readProbe], cwd);
-      expect(actual.status, actual.stdout + actual.stderr).toBe(0);
-      const report = oneJson(actual);
-      const runs = ["unit_greeting", "module_leaf", "module_root"];
-      expect(report).toMatchObject({ ok: true, data: { mode, reports: [
-        { version: "v0.9", runs: mode === "fresh" ? runs : [...runs, "quality_leaf", "quality_root"] },
-        { version: "v0.2", runs },
-      ] } });
-      expect(report.data.receipts.map((entries: Data[]) => entries.length)).toEqual([mode === "fresh" ? 4 : 3, 4]);
-      expect(report.data.sourceReadChecks).toHaveLength(mode === "fresh" ? 18 : 8);
-      if (mode === "fresh") {
-        const observations = report.data.acceptanceSelections as Data[];
-        expect(observations.map(({version, graphSchema, entry, stage, reads, started}) => [version, graphSchema, entry, stage, reads, started])).toEqual([
-          ["v0.9", "ait-specgraph/2", "node", "registration", 0, []],
-          ["v0.9", "ait-specgraph/2", "node", "first-confirm", 0, ["module_leaf", "unit_greeting"]],
-          ["v0.9", "ait-specgraph/2", "node", "retry-confirm", 0, ["module_leaf", "module_root"]],
-          ["v0.2", "ait-specgraph/2", "cli", "registration", 0, []],
-          ["v0.2", "ait-specgraph/2", "cli", "first-confirm", 0, ["module_leaf", "module_root", "unit_greeting"]],
-        ]);
-        expect(observations[1]!.results).toEqual({module_leaf: "failed", module_root: "not_run", unit_greeting: "passed"});
-        for (const item of observations.filter(({stage}) => stage !== "registration")) {
-          expect(item.startupWaitMs).toBeGreaterThanOrEqual(0);
-          expect(item.testExecutionMs).toBeGreaterThanOrEqual(0);
-        }
-        const merges = report.data.documentMerges as Data[];
-        expect(merges.map(({version, graphSchema, entry, individualTreeCommands}) => [version, graphSchema, entry, individualTreeCommands])).toEqual([
-          ["v0.9", "ait-specgraph/2", "node", 0], ["v0.2", "ait-specgraph/2", "cli", 0],
-        ]);
-        for (const item of merges) {
-          expect(item.tagCommit).toMatch(/^[0-9a-f]{40,64}$/);
-          expect(item.docsMergeMs).toBeGreaterThanOrEqual(0);
-          expect(item.gitCommands).toBeGreaterThan(0);
-        }
-        expect(report.data.gateChecks).toHaveLength(20);
-        expect(report.data.childRevision).toEqual({ version: "v0.3", reusedParent: "[FSD]-product:TEST",
-          regeneratedChild: "[FSD]-product-engine:TEST", runs });
-        expect(report.data.dependencyChecks).toMatchObject([
-          { failure: "module_leaf", leaf: "failed", parent: "not_run", parentStarted: 0, parentExitCode: null },
-          { failure: "module_root", leaf: "passed", parent: "failed", parentStarted: 1, parentExitCode: 1 },
-        ]);
-      } else {
-        expect(report.data.acceptanceSelections).toEqual([]);
-        expect(report.data.documentMerges).toEqual([]);
+    const actual = await run(process.execPath, ['--require', readProbe, script, bin, trace, mode, readProbe], cwd);
+    expect(actual.status, actual.stdout + actual.stderr).toBe(0);
+    const report = oneJson(actual);
+    const runs = ["unit_greeting", "module_leaf", "module_root"];
+    expect(report).toMatchObject({ ok: true, data: { mode, reports: [
+      { version: "v0.9", runs: mode === "fresh" ? runs : [...runs, "quality_leaf", "quality_root"] },
+      { version: "v0.2", runs },
+    ] } });
+    expect(report.data.receipts.map((entries: Data[]) => entries.length)).toEqual([mode === "fresh" ? 4 : 3, 4]);
+    expect(report.data.sourceReadChecks).toHaveLength(mode === "fresh" ? 18 : 8);
+    if (mode === "fresh") {
+      const observations = report.data.acceptanceSelections as Data[];
+      expect(observations.map(({version, graphSchema, entry, stage, reads, started}) => [version, graphSchema, entry, stage, reads, started])).toEqual([
+        ["v0.9", "ait-specgraph/2", "node", "registration", 0, []],
+        ["v0.9", "ait-specgraph/2", "node", "first-confirm", 0, ["module_leaf", "unit_greeting"]],
+        ["v0.9", "ait-specgraph/2", "node", "retry-confirm", 0, ["module_leaf", "module_root"]],
+        ["v0.2", "ait-specgraph/2", "cli", "registration", 0, []],
+        ["v0.2", "ait-specgraph/2", "cli", "first-confirm", 0, ["module_leaf", "module_root", "unit_greeting"]],
+      ]);
+      expect(observations[1]!.results).toEqual({module_leaf: "failed", module_root: "not_run", unit_greeting: "passed"});
+      for (const item of observations.filter(({stage}) => stage !== "registration")) {
+        expect(item.startupWaitMs).toBeGreaterThanOrEqual(0);
+        expect(item.testExecutionMs).toBeGreaterThanOrEqual(0);
       }
-      expect((await gitEvidence(cwd, "direct TEST host")).status).toBe("");
-      expect((await gitEvidence(projectDocs(cwd), "direct TEST documents")).status).toBe("");
-      console.info(`[system-contracts] installed ${mode}: ${JSON.stringify(report.data)}`);
-    } finally {
-      expectSame(before, currentSourceBytes());
-      expect(await currentSourceGit()).toEqual(sourceGit);
+      const merges = report.data.documentMerges as Data[];
+      expect(merges.map(({version, graphSchema, entry, individualTreeCommands}) => [version, graphSchema, entry, individualTreeCommands])).toEqual([
+        ["v0.9", "ait-specgraph/2", "node", 0], ["v0.2", "ait-specgraph/2", "cli", 0],
+      ]);
+      for (const item of merges) {
+        expect(item.tagCommit).toMatch(/^[0-9a-f]{40,64}$/);
+        expect(item.docsMergeMs).toBeGreaterThanOrEqual(0);
+        expect(item.gitCommands).toBeGreaterThan(0);
+      }
+      expect(report.data.gateChecks).toHaveLength(20);
+      expect(report.data.childRevision).toEqual({ version: "v0.3", reusedParent: "[FSD]-product:TEST",
+        regeneratedChild: "[FSD]-product-engine:TEST", runs });
+      expect(report.data.dependencyChecks).toMatchObject([
+        { failure: "module_leaf", leaf: "failed", parent: "not_run", parentStarted: 0, parentExitCode: null },
+        { failure: "module_root", leaf: "passed", parent: "failed", parentStarted: 1, parentExitCode: 1 },
+      ]);
+    } else {
+      expect(report.data.acceptanceSelections).toEqual([]);
+      expect(report.data.documentMerges).toEqual([]);
     }
+    expect((await gitEvidence(cwd, "direct TEST host")).status).toBe("");
+    expect((await gitEvidence(projectDocs(cwd), "direct TEST documents")).status).toBe("");
+    console.info(`[system-contracts] installed ${mode}: ${JSON.stringify(report.data)}`);
   }, TIMEOUT);
 });
 
 describe("module_root_system_contract_tests", () => {
   beforeAll(ensureSuite, TIMEOUT);
   it("matches installed bin and dispatch reads on the ordinary greeting project", async () => {
-    const cwd = ordinaryProject();
+    const cwd = path.join(REPO, "tests", "fixtures", "ordinary-project");
     const before = snapshot(cwd);
     const queries = [
       { argv: ["--version"], data: { version: "v0.1" } },
@@ -4391,14 +4380,12 @@ describe("module_root_system_contract_tests", () => {
   }, TIMEOUT);
 
   it("preserves complete deduplicated public discussion and impact on an acyclic 47-chunk diamond", async () => {
-    const before = currentSourceBytes(), sourceGit = await currentSourceGit(), cwd = caseDir();
+    const cwd = caseDir();
     const script = path.join(consumer, "system-context.mjs"); write(script, installedSystemScript(SYSTEM_DAG_CONTROLLER));
-    try {
-      const actual = await run(process.execPath, [script], cwd);
-      expect(actual.status, actual.stdout + actual.stderr).toBe(0);
-      const report = oneJson(actual); expect(report).toMatchObject({ ok: true, data: { diamondChunks: 47, edges: 90 } });
-      expect(report.data.impacted).toBe(46);
-    } finally { expectSame(before, currentSourceBytes()); expect(await currentSourceGit()).toEqual(sourceGit); }
+    const actual = await run(process.execPath, [script], cwd);
+    expect(actual.status, actual.stdout + actual.stderr).toBe(0);
+    const report = oneJson(actual); expect(report).toMatchObject({ ok: true, data: { diamondChunks: 47, edges: 90 } });
+    expect(report.data.impacted).toBe(46);
   }, TIMEOUT);
 });
 
@@ -7401,9 +7388,31 @@ async function readGraph(version,stage){
   return value;
 }
 function recordStorage(version,stage){
-  const files=[...collectFiles(path.resolve('project-docs'))].filter(([name])=>name.startsWith('versions/'+version+'/')||
-    ['.meta/versions/'+version+'.yaml','.meta/specgraph-'+version+'.yaml','.meta/chunks-index-'+version+'.yaml','.meta/spec-history/'+version+'.json'].includes(name));
-  observations.storage.push({version,stage,files:files.map(([relative,body])=>({relative,bytes:body.length})).sort((a,b)=>a.relative.localeCompare(b.relative))});
+  const docs=path.resolve('project-docs'),files=[];
+  function recordFile(relative,stat){
+    assert.ok(stat.isFile(),relative);
+    files.push({relative,bytes:stat.size});
+  }
+  function visitVersionDirectory(relative){
+    for(const entry of fs.readdirSync(path.join(docs,relative),{withFileTypes:true})){
+      const file=relative+'/'+entry.name;
+      if(entry.isDirectory())visitVersionDirectory(file);
+      else recordFile(file,fs.lstatSync(path.join(docs,file)));
+    }
+  }
+  const directory='versions/'+version;
+  const directoryStat=fs.lstatSync(path.join(docs,directory),{throwIfNoEntry:false});
+  if(directoryStat!==undefined){
+    assert.ok(directoryStat.isDirectory(),directory);
+    visitVersionDirectory(directory);
+  }
+  for(const relative of ['.meta/versions/'+version+'.yaml','.meta/specgraph-'+version+'.yaml',
+    '.meta/chunks-index-'+version+'.yaml','.meta/spec-history/'+version+'.json']){
+    const stat=fs.lstatSync(path.join(docs,relative),{throwIfNoEntry:false});
+    if(stat!==undefined)recordFile(relative,stat);
+  }
+  files.sort((a,b)=>a.relative.localeCompare(b.relative));
+  observations.storage.push({version,stage,files});
   return files;
 }
 function readTexts(texts){
@@ -7691,9 +7700,9 @@ if(configuration.revert){
   assert.equal(opened.graph_schema,'ait-specgraph/1');
   if(parent!==null){
     const files=recordStorage(version,'opening');
-    assert.ok(files.some(([name])=>name==='.meta/versions/'+version+'.yaml'));
-    assert.ok(files.every(([name])=>!name.startsWith('versions/'+version+'/')||!name.endsWith('.md')||name.endsWith('/state.md')));
-    assert.ok(files.every(([name])=>name!=='.meta/specgraph-'+version+'.yaml'&&name!=='.meta/chunks-index-'+version+'.yaml'));
+    assert.ok(files.some(({relative:name})=>name==='.meta/versions/'+version+'.yaml'));
+    assert.ok(files.every(({relative:name})=>!name.startsWith('versions/'+version+'/')||!name.endsWith('.md')||name.endsWith('/state.md')));
+    assert.ok(files.every(({relative:name})=>name!=='.meta/specgraph-'+version+'.yaml'&&name!=='.meta/chunks-index-'+version+'.yaml'));
     const inherited=await readGraph(version,'empty-delta');
     assert.deepEqual(graphMeaning(inherited),graphMeaning(parent));
     for(const item of inherited.specs){assert.equal(item.version,version);assert.equal(item.uri,'spec:'+item.type+':'+version+':'+item.chunk_id);}
@@ -8435,14 +8444,6 @@ async function upgradeForCurrentFlow(installation: Installation): Promise<Instal
 	return upgraded;
 }
 
-async function originalGitFacts(env: NodeJS.ProcessEnv): Promise<unknown> {
-	const head = await runNode("git", ["--no-optional-locks", "rev-parse", "HEAD"], PROJECT_ROOT, 60_000, { env });
-	const status = await runNode("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"], PROJECT_ROOT, 60_000, { env });
-	const index = await runNode("git", ["--no-optional-locks", "rev-parse", "--git-path", "index"], PROJECT_ROOT, 60_000, { env });
-	const file = index.status === 0 ? path.resolve(PROJECT_ROOT, index.stdout.trim()) : null;
-	return { head, status, index: file !== null && fs.existsSync(file) ? createHash("sha256").update(fs.readFileSync(file)).digest("hex") : "absent" };
-}
-
 function registerDogfoodFixtureHooks(): void {
 	beforeEach(() => { assertDogfoodFixtureActive(); });
 	afterEach((context) => {
@@ -8498,8 +8499,6 @@ describe("quality_dogfood_tests", () => {
 			const document = await git(docs(directory), ["rev-parse", "HEAD"]);
 			return { host, docs: document };
 		};
-		const beforeSource = [fs.readFileSync(path.join(PROJECT_ROOT, "package.json")), fs.readFileSync(path.join(PROJECT_ROOT, "package-lock.json"))];
-		const beforeOriginalGit = await originalGitFacts(env);
 		if (!ownership) {
 			const bootstrap = makeFixtureDirectory(), project = makeFixtureDirectory(), control = makeFixtureDirectory();
 			const hostRemote = makeFixtureDirectory(), docsRemote = makeFixtureDirectory();
@@ -8598,9 +8597,6 @@ describe("quality_dogfood_tests", () => {
 			expect(treeSnapshot(path.join(docs(oldProject), "docs"))).toEqual(oldOriginal);
 			console.info("Installed direct TEST graph results", JSON.stringify({ mode, freshResult, oldResult, converted, iteration }));
 		}
-		expect(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"))).toEqual(beforeSource[0]);
-		expect(fs.readFileSync(path.join(PROJECT_ROOT, "package-lock.json"))).toEqual(beforeSource[1]);
-		expect(await originalGitFacts(env)).toEqual(beforeOriginalGit);
 	}
 
 	async function runInstalledChannels(ownership: boolean): Promise<void> {

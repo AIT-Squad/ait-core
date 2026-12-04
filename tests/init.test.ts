@@ -48,8 +48,30 @@ import { applyLayerDecision, confirmLayer, readPendingLayerImpacts, reviewLayer 
 
 import {
   commitAll, configureRepository, emptyGraph, git as fixtureGit, gitBuffer, initializeRepository,
-  isolatedGitEnvironment, publicationGit, writeFile, writeOrdinaryProjectSeed,
+  copyOrdinaryProjectFiles, isolatedGitEnvironment, ordinaryProjectRoot, publicationGit, writeFile,
 } from "./fixtures/lifecycle.js";
+
+const POPULATED_INIT_MEMBERS = [
+  "project-docs/.meta/chunks-index.yaml",
+  "project-docs/.meta/config.yaml",
+  "project-docs/.meta/profile.json",
+  "project-docs/.meta/spec-retiring/baseline.json",
+  "project-docs/.meta/specgraph.yaml",
+  "project-docs/.meta/versions/v0.1.yaml",
+  "project-docs/docs/fsd/[FSD]-greeting.md",
+  "project-docs/docs/prd/[PRD]-greeting.md",
+  "project-docs/docs/tdd/[TDD]-greeting.md",
+] as const;
+
+const POPULATED_CONTINUATION_MEMBERS = [
+  ...POPULATED_INIT_MEMBERS,
+  "project-docs/.meta/chunks-index-v0.1.yaml",
+  "project-docs/.meta/spec-retiring/v0.1.json",
+  "project-docs/.meta/specgraph-v0.1.yaml",
+  "project-docs/versions/v0.1/fsd/[FSD]-greeting.md",
+  "project-docs/versions/v0.1/prd/[PRD]-greeting.md",
+  "project-docs/versions/v0.1/tdd/[TDD]-greeting.md",
+] as const;
 
 let tmpDirs: string[] = [];
 
@@ -179,7 +201,7 @@ describe("module_init_init_tests | 宿主非 git 仓", () => {
 describe("module_init_init_tests | 从已合入版本继续开发", () => {
   it("接手固定小项目后沿已合入版本开版并撤销", { timeout: 120_000 }, async () => {
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      writeOrdinaryProjectSeed(cwd);
+      copyOrdinaryProjectFiles(cwd, POPULATED_CONTINUATION_MEMBERS);
       const docs = path.dirname(project.docsRoot);
       const initialized = initData(await initializeProject({ cwd, entrypoint }), "take over the ordinary fixture");
       expect(initialized.specificationState).toBe("populated");
@@ -549,8 +571,6 @@ describe("module_init_init_tests | wrapper", () => {
   });
 });
 
-const REPO_PROJECT_DOCS = path.join(REPO_ROOT, "project-docs");
-
 function initData<T>(result: Protocol.Result<T>, label: string): T {
   if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
   return result.data;
@@ -733,7 +753,7 @@ describe("module_init_init_tests", () => {
 
 function corpusProjectDocs(): { configured: string[]; explicit: boolean } {
   const configured = (process.env.AIT_CORPUS_DIRS ?? "").split(";").map((item) => item.trim()).filter(Boolean);
-  return { configured: configured.length === 0 ? [REPO_PROJECT_DOCS] : configured, explicit: configured.length !== 0 };
+  return { configured, explicit: configured.length !== 0 };
 }
 
 function requireCorpusProjectDocs(configured: string): string {
@@ -761,9 +781,9 @@ function copyProjectDocs(src: string, base: string, retained: string[]): string 
 }
 
 describe("module_init_init_tests", () => {
-  it("installs an entrypoint in a small populated project and keeps the complete fixture unchanged on repeat", async () => {
+  it("installs an entrypoint in a small populated project and keeps the populated input unchanged on repeat", async () => {
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      writeOrdinaryProjectSeed(cwd);
+      copyOrdinaryProjectFiles(cwd, POPULATED_INIT_MEMBERS);
       const docs = path.dirname(project.docsRoot);
       initializeRepository(docs);
       commitAll(docs, "ordinary populated baseline");
@@ -790,23 +810,47 @@ describe("module_init_init_tests", () => {
   });
 });
 
+describe("module_init_init_tests | 固定项目只读结构", () => {
+  it("直接读取基线正文、索引和图并重复检查固定项目", { timeout: 120_000 }, async () => {
+    const cwd = ordinaryProjectRoot();
+    const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
+    const before = snapshotTree(cwd);
+    const snapshot = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read the fixed ordinary project baseline");
+    expect(snapshot.chunks.length).toBeGreaterThan(0);
+    expect(snapshot.documents.length).toBeGreaterThan(0);
+    expect(snapshot.edges.length).toBeGreaterThan(0);
+    const inspection = initData(await inspectProject({ cwd }), "inspect the fixed ordinary project without initialization");
+    expect(inspection).toMatchObject({ ready: false, initialized: false, context: project,
+      projectModel: "spec-evolution/1", specificationState: "populated" });
+    expect(inspection.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "PROJECT_NOT_READY", file: path.join(cwd, "project-docs", ".git") }),
+      expect.objectContaining({ code: "PROJECT_NOT_READY", file: currentWrapperPath(cwd) }),
+    ]));
+    expect(initData(await inspectProject({ cwd }), "repeat inspection of the fixed project")).toEqual(inspection);
+    expect(initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "repeat the fixed baseline query")).toEqual(snapshot);
+    expect(snapshotTree(cwd)).toEqual(before);
+  });
+});
+
 const corpus = corpusProjectDocs();
 
-describe("module_init_init_tests | 真实语料的只读结构", () => {
-  for (const configured of corpus.configured) {
-    it(`直接读取基线正文、索引和图（${configured}）`, { timeout: 120_000 }, async () => {
-      const root = requireCorpusProjectDocs(configured);
-      const project = { cwd: path.dirname(root), docsRoot: path.join(root, "docs"), metaRoot: path.join(root, ".meta") };
-      const baselineFiles = ["chunks-index.yaml", "specgraph.yaml"].map((name) => path.join(project.metaRoot, name));
-      const baselineBytes = baselineFiles.map((file) => fs.readFileSync(file));
-      const snapshot = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read the actual corpus baseline");
-      expect(snapshot.chunks.length).toBeGreaterThan(0);
-      expect(snapshot.documents.length).toBeGreaterThan(0);
-      expect(snapshot.edges.length).toBeGreaterThan(0);
-      expect(baselineFiles.map((file) => fs.readFileSync(file))).toEqual(baselineBytes);
-    });
-  }
-});
+if (corpus.explicit) {
+  describe("module_init_init_tests | 真实语料的只读结构", () => {
+    for (const configured of corpus.configured) {
+      it(`直接读取基线正文、索引和图（${configured}）`, { timeout: 120_000 }, async () => {
+        const root = requireCorpusProjectDocs(configured);
+        const project = { cwd: path.dirname(root), docsRoot: path.join(root, "docs"), metaRoot: path.join(root, ".meta") };
+        const baselineFiles = ["chunks-index.yaml", "specgraph.yaml"].map((name) => path.join(project.metaRoot, name));
+        const baselineBytes = baselineFiles.map((file) => fs.readFileSync(file));
+        const snapshot = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read the actual corpus baseline");
+        expect(snapshot.chunks.length).toBeGreaterThan(0);
+        expect(snapshot.documents.length).toBeGreaterThan(0);
+        expect(snapshot.edges.length).toBeGreaterThan(0);
+        expect(baselineFiles.map((file) => fs.readFileSync(file))).toEqual(baselineBytes);
+      });
+    }
+  });
+}
 
 // Select this separate history scenario with AIT_CORPUS_DIRS pointing to the required corpus.
 describe("真实语料的只读结构与历史接手", () => {

@@ -1,0 +1,1 @@
+acceptance_command: node --test tests/main.test.mjs tests/cli.test.mjs

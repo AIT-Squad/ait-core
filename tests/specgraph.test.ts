@@ -7,8 +7,8 @@
 // - 关系**不从命名或文档结构推断**：sync 只重建节点、保留显式边，一切边只由 addEdge 出生；
 // - 视图专属字段 heading/summary/target_file 由 combinedView 随取随算，不落入图文件。
 //
-// 用例独立零共享：每个用例在 os.tmpdir() 下自建临时 project-docs（docs/{prd,fsd,tdd} + .meta），
-// 内联文档文本一律用行数组 join，避免 ``` 围栏自嵌套。
+// 可写用例使用独立临时 project-docs（docs/{prd,fsd,tdd} + .meta）；
+// 固定项目与显式历史图的查询读取原件。内联文档用行数组 join，避免 ``` 围栏自嵌套。
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
@@ -89,6 +89,7 @@ import {
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
 import { openVersion, prepareLayerChange } from "../src/versioning/version-manager.js";
+import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 let tmpDirs: string[] = [];
 
@@ -350,6 +351,18 @@ function expectFilesUnchanged(before: Map<string, { bytes: Buffer; mtime: number
   for (const [file, snapshot] of before) {
     expect(fs.readFileSync(file).equals(snapshot.bytes), file).toBe(true);
     expect(fs.statSync(file).mtimeMs, file).toBe(snapshot.mtime);
+  }
+}
+
+/** 读取原件的字节和 mtime。读用例不能为标记时间而改写原件。 */
+function rememberCorpusFile(before: Map<string, { sha256: string; mtime: number }>, file: string): void {
+  if (!before.has(file)) before.set(file, { sha256: parentSha256(fs.readFileSync(file)), mtime: fs.statSync(file).mtimeMs });
+}
+
+function expectCorpusFilesUnchanged(before: Map<string, { sha256: string; mtime: number }>): void {
+  for (const [file, original] of before) {
+    expect(parentSha256(fs.readFileSync(file)), file).toBe(original.sha256);
+    expect(fs.statSync(file).mtimeMs, file).toBe(original.mtime);
   }
 }
 
@@ -1754,42 +1767,47 @@ describe("边界", () => {
 });
 
 // ---------------------------------------------------------------------------
-// :TEST 第 5 条 — 真实语料（AIT-project 的 project-docs 副本与 ait-core 自身）
+// :TEST 第 5 条 — 显式选择的 legacy-v019 历史语料
 // ---------------------------------------------------------------------------
 
-const REPO_PROJECT_DOCS = path.resolve(import.meta.dirname, "..", "project-docs");
-
-/** AIT_CORPUS_DIRS（";" 分隔）→ 存在的 project-docs 目录列表；缺省为 ait-core 自身。 */
-function corpusProjectDocs(): { configured: string[]; existing: string[] } {
-  const raw = process.env["AIT_CORPUS_DIRS"];
-  const configured =
-    raw !== undefined && raw.trim() !== ""
-      ? raw
-          .split(";")
-          .map((item) => item.trim())
-          .filter((item) => item !== "")
-      : [REPO_PROJECT_DOCS];
-  // 容忍两种给法：project-docs 目录本身，或它的 .meta 目录
-  return {
-    configured,
-    existing: configured
-      .map((item) => (path.basename(item) === ".meta" ? path.dirname(item) : item))
-      .filter(
-        (dir) =>
-          fs.existsSync(path.join(dir, "docs")) &&
-          fs.existsSync(path.join(dir, ".meta")),
-      ),
-  };
+/** 历史专项只消费调用方明确指定的原始 project-docs 或 .meta 目录。 */
+function configuredCorpusProjectDocs(): string[] {
+  const configured = (process.env["AIT_CORPUS_DIRS"] ?? "").split(";")
+    .map((item) => item.trim()).filter(Boolean);
+  return [...new Set(configured.map((item) => {
+    const absolute = path.resolve(item);
+    return path.basename(absolute) === ".meta" ? path.dirname(absolute) : absolute;
+  }))];
 }
 
-/** 整体拷贝 project-docs 到临时目录（跳过 .git，避免无谓的体积与文件锁）。 */
-function copyProjectDocs(src: string, base: string): string {
-  const dst = path.join(base, "project-docs");
-  fs.cpSync(src, dst, {
-    recursive: true,
-    filter: (p) => !p.split(path.sep).includes(".git"),
-  });
-  return dst;
+function legacyCorpusRoot(src: string): ProjectRoot {
+  const docs = path.join(src, "docs");
+  const meta = path.join(src, ".meta");
+  expect(fs.statSync(docs).isDirectory(), docs).toBe(true);
+  expect(fs.statSync(meta).isDirectory(), meta).toBe(true);
+  return { cwd: path.dirname(src), root: src, docs, meta };
+}
+
+function legacyGraphInputs(root: ProjectRoot, versions: string[]): string[] {
+  return [
+    path.join(root.meta, "chunks-index.yaml"), graphPathOf(root),
+    ...versions.flatMap((version) => [
+      path.join(root.meta, "versions", version + ".yaml"),
+      path.join(root.meta, "chunks-index-" + version + ".yaml"),
+      graphPathOf(root, version),
+    ]),
+  ];
+}
+
+/** 同步只消费图、索引和版本身份；历史图单独保留以验证不被重写。 */
+function copyLegacyGraphInputs(source: ProjectRoot, versions: string[]): ProjectRoot {
+  const root = makeRoot();
+  for (const file of legacyGraphInputs(source, versions)) {
+    const destination = path.join(root.root, path.relative(source.root, file));
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(file, destination);
+  }
+  return root;
 }
 
 /** 文档里 ```yaml 声明的 target_file（与视图节点应对应）。 */
@@ -1805,31 +1823,18 @@ function rawListLength(file: string, key: "specs" | "edges"): number {
   return Array.isArray(list) ? list.length : -1;
 }
 
-describe("真实语料", () => {
-  const corpus = corpusProjectDocs();
-  const skipped = corpus.existing.length === 0;
-  if (skipped) {
-    console.warn(
-      `真实语料用例 skip：AIT_CORPUS_DIRS 未指向任何含 docs/ 与 .meta/ 的 project-docs 目录；` +
-        `配置值 = ${JSON.stringify(corpus.configured)}`,
-    );
-  } else {
-    console.info(
-      `真实语料用例启用：${corpus.existing
-        .map((d) => path.basename(path.dirname(d)) + "/" + path.basename(d))
-        .join(", ")}`,
-    );
-  }
-
-  for (const src of corpus.existing) {
-    const label = path.basename(path.dirname(src)) + "/" + path.basename(src);
+const historicalCorpora = configuredCorpusProjectDocs();
+if (historicalCorpora.length > 0) describe("显式 legacy-v019 历史图语料", () => {
+  for (const src of historicalCorpora) {
+    const label = src;
 
     it(`加载 ${label} 的基线图与全部版本图，边数与文件一致`, () => {
-      const base = mkTmp();
-      const pd = copyProjectDocs(src, base);
-      const graphRoot = resolveProjectRoot(base);
+      const graphRoot = legacyCorpusRoot(src);
       const store = new SpecGraphStore(graphRoot);
       const indexes = new IndexManager(graphRoot);
+      const versions = indexes.listVersions();
+      const originals = new Map<string, { sha256: string; mtime: number }>();
+      for (const file of legacyGraphInputs(graphRoot, versions)) rememberCorpusFile(originals, file);
 
       // 基线图：节点与基线索引逐 id 一致；边数等于文件 edges 长度
       const baseline = store.load();
@@ -1841,7 +1846,6 @@ describe("真实语料", () => {
       expect(baseline.edges.length).toBeGreaterThan(0);
 
       // 每个版本图加载成功，边数等于文件中 edges 长度、节点数等于版本索引条目数
-      const versions = indexes.listVersions();
       for (const v of versions) {
         const graph = store.load(v);
         expect(graph.specs.length).toBe(indexes.loadVersionIndex(v).chunks.length);
@@ -1850,18 +1854,18 @@ describe("真实语料", () => {
         expect(graph.specs.every((s) => s.version === v)).toBe(true);
       }
       expect(versions.length).toBeGreaterThan(0);
+      expectCorpusFilesUnchanged(originals);
     });
 
     it(`在 ${label} 的最新版本上建组合视图：deps/impact/export 全成功，TDD target_file 与文档声明一致`, () => {
-      const base = mkTmp();
-      copyProjectDocs(src, base);
-      const graphRoot = resolveProjectRoot(base);
+      const graphRoot = legacyCorpusRoot(src);
       const indexes = new IndexManager(graphRoot);
       const store = new SpecGraphStore(graphRoot);
-
       const versions = indexes.listVersions();
       expect(versions.length).toBeGreaterThan(0);
-      const latest = versions[versions.length - 1] as string;
+      const latest = versions[versions.length - 1]!;
+      const originals = new Map<string, { sha256: string; mtime: number }>();
+      for (const file of legacyGraphInputs(graphRoot, [latest])) rememberCorpusFile(originals, file);
       const view = combinedView(graphRoot, latest);
 
       // baseline∪version 坍缩：视图节点数不小于最新版本图节点数
@@ -1875,9 +1879,9 @@ describe("真实语料", () => {
         expect(node.summary).toBeDefined();
         const doc = path.join(graphRoot.docs, `${node.file}.md`);
         const vdoc = path.join(graphRoot.root, "versions", node.version, `${node.file}.md`);
-        const content = fs.existsSync(vdoc)
-          ? fs.readFileSync(vdoc, "utf-8")
-          : fs.readFileSync(doc, "utf-8");
+        const source = fs.existsSync(vdoc) ? vdoc : doc;
+        rememberCorpusFile(originals, source);
+        const content = fs.readFileSync(source, "utf8");
         const marker = `<!-- @id:${node.chunk_id} -->`;
         const start = content.indexOf(marker);
         expect(start).toBeGreaterThanOrEqual(0);
@@ -1906,12 +1910,15 @@ describe("真实语料", () => {
         expect(res.count).toBe(res.impacted.length);
         expect(res.impacted).not.toContain(id);
       }
+      expectCorpusFilesUnchanged(originals);
     });
 
     it(`对 ${label} 副本执行 sync 后，已合入版本的图文件字节不变`, () => {
-      const base = mkTmp();
-      copyProjectDocs(src, base);
-      const graphRoot = resolveProjectRoot(base);
+      const source = legacyCorpusRoot(src);
+      const versions = new IndexManager(source).listVersions();
+      const originals = new Map<string, { sha256: string; mtime: number }>();
+      for (const file of legacyGraphInputs(source, versions)) rememberCorpusFile(originals, file);
+      const graphRoot = copyLegacyGraphInputs(source, versions);
       const indexes = new IndexManager(graphRoot);
       const store = new SpecGraphStore(graphRoot);
 
@@ -1940,10 +1947,118 @@ describe("真实语料", () => {
       // 重建是语义幂等的：再 sync 一次基线图字节不变
       store.sync();
       expect(fs.readFileSync(graphPathOf(graphRoot)).equals(baselineBytes)).toBe(true);
+      expectCorpusFilesUnchanged(originals);
     });
   }
 });
 
+});
+
+// ---------------------------------------------------------------------------
+// 日常图验收：固定小项目直接读取，只有同步用例需要独立的可写输入。
+// ---------------------------------------------------------------------------
+
+const ORDINARY_GRAPH_BASELINE_MEMBERS = [
+  "project-docs/.meta/profile.json",
+  "project-docs/.meta/config.yaml",
+  "project-docs/.meta/spec-retiring/baseline.json",
+  "project-docs/.meta/chunks-index.yaml",
+  "project-docs/.meta/specgraph.yaml",
+  "project-docs/docs/prd/[PRD]-greeting.md",
+  "project-docs/docs/fsd/[FSD]-greeting.md",
+  "project-docs/docs/tdd/[TDD]-greeting.md",
+];
+const ORDINARY_GRAPH_HISTORY_MEMBERS = [
+  "project-docs/.meta/versions/v0.1.yaml",
+  "project-docs/.meta/chunks-index-v0.1.yaml",
+  "project-docs/.meta/specgraph-v0.1.yaml",
+];
+
+function rememberOrdinaryGraphMembers(members: readonly string[]): Map<string, { sha256: string; mtime: number }> {
+  const before = new Map<string, { sha256: string; mtime: number }>();
+  for (const member of members) rememberCorpusFile(before, path.join(ordinaryProjectRoot(), member));
+  return before;
+}
+
+describe("module_specgraph_specgraph_tests | fixed ordinary graph project", () => {
+  it("reads the fixed baseline and saved version graph and queries their actual relations and owners in place", async () => {
+    const root = resolveProjectRoot(ordinaryProjectRoot());
+    const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
+    const versions = new IndexManager(root).listVersions();
+    expect(versions).toEqual(["v0.1"]);
+    const originals = rememberOrdinaryGraphMembers([
+      ...ORDINARY_GRAPH_BASELINE_MEMBERS, ...ORDINARY_GRAPH_HISTORY_MEMBERS,
+      "project-docs/.meta/spec-retiring/v0.1.json",
+      "project-docs/versions/v0.1/prd/[PRD]-greeting.md",
+      "project-docs/versions/v0.1/fsd/[FSD]-greeting.md",
+      "project-docs/versions/v0.1/tdd/[TDD]-greeting.md",
+    ]);
+    const refs: Protocol.VersionRef[] = [{ kind: "baseline" }, ...versions.map((id) => ({ kind: "version" as const, id }))];
+    for (const version of refs) {
+      const id = version.kind === "version" ? version.id : undefined;
+      const selection = id === undefined ? {} : { version: id };
+      const raw = JSON.parse(fs.readFileSync(graphPathOf(root, id), "utf8")) as {
+        schema: string; nodes: Specs.NodeFact[]; edges: Specs.Edge[]; artifacts: Specs.ArtifactBinding[];
+      };
+      const index = JSON.parse(fs.readFileSync(path.join(root.meta,
+        id === undefined ? "chunks-index.yaml" : `chunks-index-${id}.yaml`), "utf8")) as IndexedView["index"];
+      const graph = parentData(await readStoredGraph({ project, ...selection }), "export original fixed graph").graph;
+      const snapshot = parentData(await readSpecSnapshot({ project, version }), "read original fixed snapshot");
+      expect(raw.schema).toBe("ait-specgraph/2");
+      expect(graph.specs.map(({ chunk_id }) => chunk_id).sort()).toEqual(raw.nodes.map(({ id }) => id).sort());
+      expect(graph.specs.map(({ chunk_id }) => chunk_id).sort()).toEqual(index.chunks.map(({ id }) => id).sort());
+      expect(graph.specs.every((spec) => spec.version === (id ?? "baseline"))).toBe(true);
+      expect(graph.edges.length).toBe(raw.edges.length);
+      expect(graph.edges.length).toBeGreaterThan(0);
+      const byUri = new Map(graph.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
+      expect(triplesOf(graph.edges.map(({ src, dst, rel }) => ({ src: byUri.get(src)!, dst: byUri.get(dst)!, rel }))))
+        .toEqual(triplesOf(raw.edges));
+      expect(triplesOf(snapshot.edges)).toEqual(triplesOf(raw.edges));
+      expect(snapshot.artifacts).toEqual(raw.artifacts);
+      for (const { owner, target } of raw.artifacts) {
+        const chunk = snapshot.chunks.find(({ id }) => id === owner);
+        expect(chunk?.summary).toBeDefined();
+        expect(chunk?.content).toContain(`target_file: ${JSON.stringify(target)}`);
+        expect(parentData(resolveArtifact({ snapshot, owner }), "resolve source's actual artifact owner"))
+          .toMatchObject({ owner, ownerFile: chunk?.file, target });
+        expect(nodeById(graph, owner)?.metadata["artifact_binding"]).toEqual({ owner, target });
+      }
+      for (const { id: target } of raw.nodes) {
+        for (const direction of ["in", "out", "both"] as const) {
+          const expected = raw.edges.filter(({ src, dst }) =>
+            (direction !== "in" && src === target) || (direction !== "out" && dst === target));
+          const result = parentData(await querySpecRelations({ project, ...selection, target, direction }), "query fixed graph");
+          expect(result.found).toBe(true);
+          expect(triplesOf(result.edges)).toEqual(triplesOf(expected));
+        }
+      }
+      expect(parentData(await readStoredGraph({ project, ...selection }), "repeat original graph export").graph).toEqual(graph);
+    }
+    expectCorpusFilesUnchanged(originals);
+  });
+
+  it("syncs from a bounded fixed-project workspace and keeps the merged graph and baseline edges unchanged", async () => {
+    const members = [...ORDINARY_GRAPH_BASELINE_MEMBERS, ...ORDINARY_GRAPH_HISTORY_MEMBERS];
+    const originals = rememberOrdinaryGraphMembers(members);
+    const cwd = mkTmp();
+    copyOrdinaryProjectFiles(cwd, members);
+    const root = resolveProjectRoot(cwd);
+    const project = { cwd, docsRoot: root.docs, metaRoot: root.meta };
+    const merged = graphPathOf(root, "v0.1");
+    const before = parentTreeSnapshot(root.root);
+    const historicalBytes = fs.readFileSync(merged);
+    const baselineBytes = readBytes(root);
+    const baseline = parentData(await readStoredGraph({ project }), "read baseline graph before maintenance").graph;
+    expect(baseline.edges.length).toBeGreaterThan(0);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const synced = parentData(await syncSpecgraph({ project }), "sync only the prepared fixed graph inputs").graph;
+      expect(triplesOf(synced.edges)).toEqual(triplesOf(baseline.edges));
+      expect(readBytes(root)).toEqual(baselineBytes);
+      expect(fs.readFileSync(merged)).toEqual(historicalBytes);
+      expect(parentTreeSnapshot(root.root)).toEqual(before);
+    }
+    expectCorpusFilesUnchanged(originals);
+  });
 });
 
 // ---------------------------------------------------------------------------

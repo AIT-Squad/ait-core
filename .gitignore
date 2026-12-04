@@ -1,2 +1,3 @@
 project-docs/
 /*.tgz
+!/tests/fixtures/ordinary-project/project-docs/

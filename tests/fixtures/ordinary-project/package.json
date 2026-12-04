@@ -1,0 +1,11 @@
+{
+  "name": "ordinary-greeting",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/main.mjs",
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test tests/main.test.mjs tests/cli.test.mjs"
+  }
+}

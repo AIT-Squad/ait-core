@@ -2476,29 +2476,28 @@ describe("quality_api_tests | historical specification actions", () => {
   });
 
   it("reads all four actual historical actions from the merged spec-evolution corpus through Node and CLI", async () => {
-    // v0.41 is AIT's merged migration history. Its original source files and
-    // persisted batches include actions that current submissions cannot create.
-    const cwd = directory(), version = "v0.41";
-    const corpus = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "project-docs");
-    const copy = path.join(cwd, "project-docs");
-    const historicalFiles = [
-      ".meta/profile.json", ".meta/config.yaml", ".meta/versions/v0.41.yaml",
-      ".meta/chunks-index-v0.41.yaml", ".meta/specgraph-v0.41.yaml", ".meta/spec-history/v0.41.json",
-      ".meta/spec-migration/v0.41.json", ".meta/spec-retiring/v0.41.json", "docs/tdd/README.md", "versions/v0.41",
+    // Query the original merged migration sources used for v0.41 status.
+    const version = "v0.41";
+    const cwd = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const corpus = path.join(cwd, "project-docs");
+    const sources = [
+      ".meta/profile.json", ".meta/config.yaml", `.meta/versions/${version}.yaml`,
+      `.meta/chunks-index-${version}.yaml`, `.meta/specgraph-${version}.yaml`, `.meta/spec-history/${version}.json`,
+      `.meta/spec-migration/${version}.json`, `.meta/spec-retiring/${version}.json`, "docs/tdd/README.md", `versions/${version}`,
     ];
-    for (const relative of historicalFiles) {
-      const destination = path.join(copy, relative);
-      fs.mkdirSync(path.dirname(destination), { recursive: true });
-      fs.cpSync(path.join(corpus, relative), destination, { recursive: true });
-    }
-    const before = snapshot(cwd);
+    const directories = [...new Set(sources.map((relative) => path.dirname(relative)))];
+    const historicalImage = () => ({
+      sources: sources.map((relative) => [relative, diagnosticNativeImage(path.join(corpus, relative))]),
+      entries: directories.map((relative) => [relative, fs.readdirSync(path.join(corpus, relative)).sort()]),
+    });
+    const before = historicalImage();
     const status = ok(await client(cwd).version.status({ version }));
     expect(status).toMatchObject({ version, phase: "merged" });
     expect(status.by_action).toEqual({ add: 12, modify: 41, keep: 380, delete: 124 });
     expect(status.committed).toEqual(expect.arrayContaining(["[PRD]-ait_core", "[PRD]-ait-core", "[FSD]-ait_core", "[TDD]-governance_tests"]));
     expect(status.working).toContain("[FSD]-ait_core-context");
     expect(ok(await cli(cwd, ["version", "status", version]))).toEqual(status);
-    expect(snapshot(cwd)).toEqual(before);
+    expect(historicalImage()).toEqual(before);
   }, 90_000);
 });
 
