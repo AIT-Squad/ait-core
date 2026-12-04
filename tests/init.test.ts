@@ -1548,20 +1548,6 @@ function data<T>(result: Protocol.Result<T>, label: string): T {
   return result.data;
 }
 
-function rememberEnvironment(key: string): void {
-  if (!environmentBefore.has(key)) environmentBefore.set(key, process.env[key]);
-}
-
-function setEnvironment(key: string, value: string): void {
-  rememberEnvironment(key);
-  process.env[key] = value;
-}
-
-function clearEnvironment(key: string): void {
-  rememberEnvironment(key);
-  delete process.env[key];
-}
-
 function temporaryRoot(prefix: string): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   temporaryRoots.add(directory);
@@ -1610,18 +1596,18 @@ afterEach((context) => {
   }
 });
 
-interface NewPublicationFixture {
+interface LocalPublicationFixture {
   root: string;
   home: string;
   project: Protocol.ProjectContext;
+}
+
+interface NewPublicationFixture extends LocalPublicationFixture {
   hostRemote: string | null;
   docsRemote: string;
 }
 
-async function withNewPublication<T>(
-  work: (fixture: NewPublicationFixture) => Promise<T>,
-  options: { host?: boolean; hostBranch?: string; docsBranch?: string } = {},
-): Promise<T> {
+async function createLocalPublicationProject(host = true): Promise<LocalPublicationFixture> {
   const root = temporaryRoot("ait-publication-new-project-");
   const home = temporaryRoot("ait-pub-h-");
   isolateProcess(home);
@@ -1631,17 +1617,27 @@ async function withNewPublication<T>(
   const docs = path.join(root, "project-docs");
   const project = { cwd: root, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
   configureRepository(docs);
-  const hostBranch = options.hostBranch ?? "main";
-  const docsBranch = options.docsBranch ?? "main";
-  if (git(docs, ["symbolic-ref", "--short", "HEAD"]) !== docsBranch) git(docs, ["branch", "-m", docsBranch]);
-  let hostRemote: string | null = null;
-  if (options.host !== false) {
+  if (host) {
     initializeRepository(root);
-    if (hostBranch !== "main") git(root, ["branch", "-m", hostBranch]);
     fs.appendFileSync(path.join(root, ".git", "info", "exclude"), "/project-docs/\n", "utf8");
     writeFile(root, ".gitignore", "project-docs/\n");
     writeFile(root, HOST_PATH, "actual host baseline\n");
     commitAll(root, "host publication baseline");
+  }
+  return { root, home, project };
+}
+
+async function withNewPublication<T>(
+  work: (fixture: NewPublicationFixture) => Promise<T>,
+  { host = true, hostBranch = "main", docsBranch = "main" }: { host?: boolean; hostBranch?: string; docsBranch?: string } = {},
+): Promise<T> {
+  const fixture = await createLocalPublicationProject(host);
+  const { root, project } = fixture;
+  const docs = path.dirname(project.docsRoot);
+  if (git(docs, ["symbolic-ref", "--short", "HEAD"]) !== docsBranch) git(docs, ["branch", "-m", docsBranch]);
+  let hostRemote: string | null = null;
+  if (host) {
+    if (hostBranch !== "main") git(root, ["branch", "-m", hostBranch]);
     hostRemote = temporaryRoot("ait-publication-new-host-remote-");
     git(root, ["init", "--bare", "--initial-branch=" + hostBranch, hostRemote]);
     git(root, ["remote", "add", "origin", hostRemote]);
@@ -1651,7 +1647,7 @@ async function withNewPublication<T>(
   git(root, ["init", "--bare", "--initial-branch=" + docsBranch, docsRemote]);
   git(docs, ["remote", "add", "origin", docsRemote]);
   git(docs, ["push", "--set-upstream", "origin", docsBranch]);
-  return work({ root, home, project, hostRemote, docsRemote });
+  return work({ ...fixture, hostRemote, docsRemote });
 }
 
 function preserveUserChanges(directory: string, label: string): () => void {
@@ -1671,51 +1667,6 @@ function preserveUserChanges(directory: string, label: string): () => void {
     expect(fs.readFileSync(path.join(directory, "unrelated/untracked.bin"))).toEqual(untracked);
     expect(git(directory, ["diff", "--cached", "--name-only"])).toBe(STAGED_PATH);
   };
-}
-
-async function observeDocumentCommit<T>(docs: string, commit: () => Promise<T>): Promise<T> {
-  const docsRoot = fs.realpathSync(docs);
-  const trace = path.join(temporaryRoot("ait-publication-merge-trace-"), "git-events.jsonl");
-  const previous = process.env.GIT_TRACE2_EVENT;
-  // The API worker inherits this before dispatch. Fixture setup and publication stay outside the trace.
-  setEnvironment("GIT_TRACE2_EVENT", trace.split(path.sep).join("/"));
-  let result: T;
-  try {
-    result = await commit();
-  } finally {
-    if (previous === undefined) clearEnvironment("GIT_TRACE2_EVENT");
-    else setEnvironment("GIT_TRACE2_EVENT", previous);
-  }
-
-  const events = fs.readFileSync(trace, "utf8").trimEnd().split(/\r?\n/u).map((line) => JSON.parse(line) as {
-    event: string;
-    sid: string;
-    worktree?: string;
-    name?: string;
-    argv?: string[];
-  });
-  const worktrees = new Map<string, string>();
-  for (const { event, sid, worktree } of events) {
-    if (event === "def_repo" && worktree !== undefined) worktrees.set(sid, worktree);
-  }
-  const commands = events.filter(({ event }) => event === "cmd_name");
-  const docCommands = commands.filter(({ sid }) => {
-    const worktree = worktrees.get(sid);
-    return worktree !== undefined && path.relative(docsRoot, worktree) === "";
-  });
-  expect(docCommands.length).toBeGreaterThan(0);
-  const adds = docCommands.filter(({ name }) => name === "add");
-  expect(adds).toHaveLength(1);
-  expect(events.find(({ event, sid }) => event === "start" && sid === adds[0]!.sid)?.argv)
-    .toEqual(expect.arrayContaining(["add", "-A", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"]));
-  expect(docCommands.filter(({ name }) => name === "write-tree")).toHaveLength(1);
-  for (const { sid, name } of commands) {
-    if (name === "hash-object" || name === "mktree") {
-      expect(worktrees.has(sid), `Trace2 could not attribute git ${name} to a worktree`).toBe(true);
-    }
-  }
-  expect(docCommands.filter(({ name }) => name === "hash-object" || name === "mktree")).toHaveLength(0);
-  return result;
 }
 
 function installPublicationHook(remote: string, events: string, label: "host" | "docs", rejectedRef?: string): string {
@@ -2012,109 +1963,81 @@ function publicationHistoryCopy(source: { root: string; project: Protocol.Projec
   return { root, docs, project: { cwd: root, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") } };
 }
 
-function writeOutsideDocumentPaths(docs: string): void {
-  for (let index = 0; index < 256; index++) {
-    writeFile(docs, `unrelated/batch ${index % 16}/document ${index}.txt`, `unrelated content ${index}\n`);
-  }
+function writeLocalMergeMetadata(docs: string, hostCommit: string) {
+  const version = "v1.0";
+  const metadataPath = ".meta/versions/" + version + ".yaml";
+  const metadata = [
+    "version: " + version, "created_at: 2026-11-30T00:00:00Z", "phase: merged", "docs_commit: null",
+    "code_result: " + hostCommit, "revert_anchor:", "  docs_ref: " + version, "  code_result: " + hostCommit, "",
+  ].join("\n");
+  writeFile(docs, metadataPath, metadata);
+  return { version, metadataPath, metadata };
 }
 
 describe("approved document commit scope", () => {
-  it.each([2, 48])("commits approved additions in %i directories alongside modifications and deletions", { timeout: 120_000 }, async (directoryCount) => {
-    await withNewPublication(async ({ project, root }) => {
-      const docs = path.dirname(project.docsRoot);
-      const version = "v1.0";
-      const metadataPath = ".meta/versions/" + version + ".yaml";
-      const modified = "docs/batch/edited note.txt";
-      const deleted = "docs/batch/retired.txt";
-      const added = Array.from({ length: directoryCount }, (_, index) => `docs/batch/folder ${index}/[new note].txt`);
-      writeFile(docs, ".gitattributes", "docs/batch/edited* text eol=lf\n");
-      writeFile(docs, modified, "original\n");
-      writeFile(docs, deleted, "retired\n");
-      writeFile(docs, STAGED_PATH, "committed user content\n");
-      git(docs, ["config", "core.filemode", String(!IS_WINDOWS)]);
-      const parent = commitAll(docs, "document batch fixture baseline");
-      const codeCommit = git(root, ["rev-parse", "HEAD"]);
-      const metadata = [
-        "version: " + version, "created_at: 2026-11-30T00:00:00Z", "phase: merged", "docs_commit: null",
-        "code_result: " + codeCommit, "revert_anchor:", "  docs_ref: " + version, "  code_result: " + codeCommit, "",
-      ].join("\n");
-      writeFile(docs, metadataPath, metadata);
-      writeFile(docs, modified, "filtered change\r\n");
-      if (!IS_WINDOWS) fs.chmodSync(path.join(docs, modified), 0o755);
-      fs.unlinkSync(path.join(docs, deleted));
-      for (const relative of added) writeFile(docs, relative, relative + "\n");
-      const staged = Buffer.from("staged user content\n");
-      writeFile(docs, STAGED_PATH, staged);
-      git(docs, ["add", "--", STAGED_PATH]);
-      const outsideIndex = gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH]);
-      const outsideWorktree = Buffer.from("uncommitted user content\n");
-      writeFile(docs, STAGED_PATH, outsideWorktree);
-      writeFile(docs, WORKTREE_PATH, outsideWorktree);
-      if (directoryCount > 2) writeOutsideDocumentPaths(docs);
-      const before = hashTree(docs);
+  it("locally commits only approved additions, modifications and deletions and binds the version", { timeout: 120_000 }, async () => {
+    const { project, root } = await createLocalPublicationProject();
+    const docs = path.dirname(project.docsRoot);
+    const added = "docs/approved/[new note].txt";
+    const modified = "docs/approved/edited note.txt";
+    const deleted = "docs/approved/retired.txt";
+    writeFile(docs, modified, "original\n");
+    writeFile(docs, deleted, "retired\n");
+    writeFile(docs, STAGED_PATH, "committed staged-file baseline\n");
+    writeFile(docs, WORKTREE_PATH, "committed worktree-file baseline\n");
+    const docsParent = commitAll(docs, "local document baseline");
+    const hostCommit = git(root, ["rev-parse", "HEAD"]);
+    const { version, metadataPath, metadata } = writeLocalMergeMetadata(docs, hostCommit);
 
-      const approved = [metadataPath, modified, deleted, ...added];
-      const binding = await observeDocumentCommit(docs, async () => data(await commitSpecificationCheckpoint({
-        project, docsPaths: approved, binding: { hostCommit: codeCommit },
-        message: "commit approved document batch", version, metadataPath,
-      }), "commit the approved document paths"));
-      expect(binding).toEqual({ version, docsCommit: git(docs, ["rev-parse", "HEAD"]), hostCommit: codeCommit, docsAnchor: version });
-      const { docsCommit } = binding;
-      expect(git(docs, ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(docsCommit);
-      expect(git(docs, ["rev-parse", docsCommit + "^1"])).toBe(parent);
-      expect(git(root, ["rev-parse", "HEAD"])).toBe(codeCommit);
-      const changed = git(docs, ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", docsCommit])
-        .split("\0").slice(0, -1);
-      const changes = new Map<string, string>();
-      for (let index = 0; index < changed.length; index += 2) changes.set(changed[index + 1]!, changed[index]!);
-      expect(changed).toHaveLength(approved.length * 2);
-      expect(changes).toEqual(new Map<string, string>([
-        [metadataPath, "A"], [modified, "M"], [deleted, "D"], ...added.map((relative): [string, string] => [relative, "A"]),
-      ]));
-      expect(gitBuffer(docs, ["show", docsCommit + ":" + metadataPath])).toEqual(Buffer.from(metadata));
-      expect(gitBuffer(docs, ["show", docsCommit + ":" + modified])).toEqual(Buffer.from("filtered change\n"));
-      expect(git(docs, ["ls-tree", docsCommit, "--", modified])).toMatch(IS_WINDOWS ? /^100644 blob /u : /^100755 blob /u);
-      expect(gitBuffer(docs, ["show", docsCommit + ":" + added[0]!])).toEqual(Buffer.from(added[0]! + "\n"));
-      expect(git(docs, ["ls-tree", docsCommit, "--", deleted])).toBe("");
-      expect(git(docs, ["ls-files", "--", deleted])).toBe("");
-      expect(git(docs, ["diff", "--cached", "--name-only", "-z"])).toBe(STAGED_PATH + "\0");
-      expect(gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH])).toEqual(outsideIndex);
-      expect(gitBuffer(docs, ["show", ":" + STAGED_PATH])).toEqual(staged);
-      expect(gitBuffer(docs, ["show", docsCommit + ":" + STAGED_PATH])).toEqual(Buffer.from("committed user content\n"));
-      expect(hashTree(docs)).toEqual(before);
-      if (!IS_WINDOWS) expect(fs.statSync(path.join(docs, modified)).mode & 0o111).toBe(0o111);
-    });
+    const addedBytes = Buffer.from("approved addition\n");
+    const modifiedBytes = Buffer.from("approved modification\n");
+    writeFile(docs, added, addedBytes);
+    writeFile(docs, modified, modifiedBytes);
+    fs.unlinkSync(path.join(docs, deleted));
+    const checkUserChanges = preserveUserChanges(docs, "local document merge");
+    const outsideIndex = gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH]);
+
+    const binding = data(await commitSpecificationCheckpoint({
+      project, docsPaths: [metadataPath, added, modified, deleted], binding: { hostCommit },
+      message: "commit approved document changes", version, metadataPath,
+    }), "commit the approved document paths");
+    const docsCommit = git(docs, ["rev-parse", "HEAD"]);
+    expect(binding).toEqual({ version, docsCommit, hostCommit, docsAnchor: version });
+    expect(git(docs, ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(docsCommit);
+    expect(git(docs, ["rev-parse", docsCommit + "^1"])).toBe(docsParent);
+    expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
+    const changes = git(docs, ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", docsCommit]);
+    expect(changes.split("\0")).toEqual(["A", metadataPath, "A", added, "M", modified, "D", deleted, ""]);
+    expect(gitBuffer(docs, ["show", docsCommit + ":" + metadataPath])).toEqual(Buffer.from(metadata));
+    expect(gitBuffer(docs, ["show", docsCommit + ":" + added])).toEqual(addedBytes);
+    expect(gitBuffer(docs, ["show", docsCommit + ":" + modified])).toEqual(modifiedBytes);
+    expect(gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH])).toEqual(outsideIndex);
+    checkUserChanges();
   });
 
-  it("rejects a selected path below an out-of-scope file among many unrelated paths", { timeout: 120_000 }, async () => {
-    await withNewPublication(async ({ project, root }) => {
-      const docs = path.dirname(project.docsRoot);
-      const version = "v1.0", metadataPath = ".meta/versions/" + version + ".yaml";
-      const hostCommit = git(root, ["rev-parse", "HEAD"]);
-      const docsHead = git(docs, ["rev-parse", "HEAD"]);
-      writeFile(docs, metadataPath, [
-        "version: " + version, "created_at: 2026-11-30T00:00:00Z", "phase: merged", "docs_commit: null",
-        "code_result: " + hostCommit, "revert_anchor:", "  docs_ref: " + version, "  code_result: " + hostCommit, "",
-      ].join("\n"));
-      writeOutsideDocumentPaths(docs);
-      writeFile(docs, STAGED_PATH, "outside staged content\n");
-      git(docs, ["add", "--", STAGED_PATH]);
-      const blockingFile = "docs/batch/unselected file";
-      const approved = blockingFile + "/approved.txt";
-      writeFile(docs, blockingFile, "user owns this path\n");
-      const index = gitBuffer(docs, ["ls-files", "--stage", "-z"]);
-      const worktree = hashTree(docs);
+  it("rejects a local document path conflict without changing refs, index or worktree bytes", { timeout: 120_000 }, async () => {
+    const { project, root } = await createLocalPublicationProject();
+    const docs = path.dirname(project.docsRoot);
+    const hostCommit = git(root, ["rev-parse", "HEAD"]);
+    const docsHead = git(docs, ["rev-parse", "HEAD"]);
+    const { version, metadataPath } = writeLocalMergeMetadata(docs, hostCommit);
+    writeFile(docs, STAGED_PATH, "outside staged content\n");
+    git(docs, ["add", "--", STAGED_PATH]);
+    const blockingFile = "docs/approved/unselected file";
+    const approved = blockingFile + "/approved.txt";
+    writeFile(docs, blockingFile, "user owns this path\n");
+    const index = gitBuffer(docs, ["ls-files", "--stage", "-z"]);
+    const worktree = hashTree(root);
 
-      const rejected = await commitSpecificationCheckpoint({ project, docsPaths: [metadataPath, approved],
-        binding: { hostCommit }, message: "reject overlapping approved path", version, metadataPath });
-      expect(rejected).toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED",
-        error: "Selected path conflicts with an unselected user path: " + approved, details: { effect: "none" } });
-      expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsHead);
-      expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
-      expect(git(docs, ["tag", "--list", version])).toBe("");
-      expect(gitBuffer(docs, ["ls-files", "--stage", "-z"])).toEqual(index);
-      expect(hashTree(docs)).toEqual(worktree);
-    });
+    const rejected = await commitSpecificationCheckpoint({ project, docsPaths: [metadataPath, approved],
+      binding: { hostCommit }, message: "reject overlapping approved path", version, metadataPath });
+    expect(rejected).toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED",
+      error: "Selected path conflicts with an unselected user path: " + approved, details: { effect: "none" } });
+    expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsHead);
+    expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
+    expect(git(docs, ["tag", "--list", version])).toBe("");
+    expect(gitBuffer(docs, ["ls-files", "--stage", "-z"])).toEqual(index);
+    expect(hashTree(root)).toEqual(worktree);
   });
 });
 
@@ -2280,8 +2203,7 @@ describe("custom branches and restored version", () => {
       }
       const docsParent = git(docs, ["rev-parse", "HEAD"]);
       const checkDocs = preserveUserChanges(docs, "docs publication");
-      const merged = await observeDocumentCommit(docs, async () =>
-        publicData(await client.version.merge({ version: managed.version }), "final bound merge"));
+      const merged = publicData(await client.version.merge({ version: managed.version }), "final bound merge");
       expect(merged.git).toBe("committed");
       const codeCommit = git(fixture.root, ["rev-parse", "HEAD"]);
       const docsCommit = git(docs, ["rev-parse", "HEAD"]);

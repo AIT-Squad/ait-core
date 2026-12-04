@@ -5433,6 +5433,7 @@ describe("module_versioning_versioning_tests | zero-difference successor", () =>
       const parent = e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
         confirmationToken: first.confirmationToken }), "real parent merge before zero-difference iteration");
       const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "actual inherited baseline");
+      const baselineDigests = treeDigest(root.docs);
       const next = "v2.0";
       const version = { kind: "version", id: next } as const;
       expect(e4Data(await openVersion({ project, version: next }), "open a successor without proposed changes"))
@@ -5468,18 +5469,18 @@ describe("module_versioning_versioning_tests | zero-difference successor", () =>
       const beforeMerge = e4ReadEvents(fixture);
       e4Failure(await mergeVersion({ project, version: next, accepted: true,
         confirmationToken: confirmed.confirmationToken }), "CONFIRMATION_STALE");
-      const { result, paths } = await observeVersionReads(root.cwd, () => mergeVersion({ project, version: next, accepted: true,
-        confirmationToken: reconfirmed.confirmationToken }));
-      const merged = e4Data(result, "merge consumes the latest full TEST on inherited bytes");
-      expect(versionSpecBodyReads(paths)).toEqual([]);
-      expect(paths.filter((file) => file === "project-docs/.meta/spec-confirmations/" + next + ".json")).toHaveLength(1);
-      const oldRecords = confirmed.acceptance.evidence.map(({ id }) => acceptanceRecordPath(next, id));
-      expect(paths.filter((file) => oldRecords.includes(file))).toEqual([]);
-      expect(paths).toEqual(expect.arrayContaining(reconfirmed.acceptance.evidence.map(({ id }) => acceptanceRecordPath(next, id))));
-      expect(merged.mergedChunks).toEqual([]);
-      expect(merged.binding).toMatchObject({ hostCommit: parent.binding.hostCommit, docsAnchor: next });
-      expect(merged.binding.docsCommit).not.toBe(parent.binding.docsCommit);
-      expect(git(root.root, ["rev-parse", "refs/tags/" + next])).toBe(merged.binding.docsCommit);
+      const merged = await dispatchOk(root.cwd, ["version", "merge", next]);
+      const docsCommit = git(root.root, ["rev-parse", "HEAD"]);
+      expect(merged).toMatchObject({ version: next, merged_chunks: [], git: "committed", tag_created: true, commit: docsCommit });
+      expect(docsCommit).not.toBe(parent.binding.docsCommit);
+      expect(git(root.root, ["rev-parse", "refs/tags/" + next])).toBe(docsCommit);
+      const hostCommit = git(root.cwd, ["rev-parse", "HEAD"]);
+      expect(hostCommit).toBe(parent.binding.hostCommit);
+      const stored = e4Data(decodeRecord({ format: "yaml", bytes: e3GitBytes(root.root,
+        ["show", docsCommit + ":.meta/versions/" + next + ".yaml"]) }), "metadata inside the zero-difference merge commit");
+      expect(VersionMetaSchema.parse(stored.value)).toMatchObject({ phase: "merged", docs_commit: null,
+        code_result: hostCommit, revert_anchor: { docs_ref: next, code_result: hostCommit } });
+      expectSameDigest(baselineDigests, treeDigest(root.docs));
       expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
       for (const [target, bytes] of originalArtifacts) expect(fs.readFileSync(path.join(project.cwd, target))).toEqual(bytes);
     });

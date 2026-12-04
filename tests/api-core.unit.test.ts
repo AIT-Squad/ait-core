@@ -220,7 +220,9 @@ describe("unit_api_core", () => {
     const pending = api.version.list();
     await tick();
     latest().emit("exit", exitCode);
-    expect(await pending).toEqual({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: expect.stringContaining(`exitCode=${exitCode}`) });
+    const result = await pending;
+    expect(result).toEqual({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: expect.stringContaining(`exitCode=${exitCode}`) });
+    expect(Object.hasOwn(result, "details")).toBe(false);
   });
 
   it("does not report success when a worker sends two results before exiting", async () => {

@@ -1,5 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -17,7 +16,6 @@ let transportTestTimedOut = false;
 beforeEach(() => {
   if (transportTestTimedOut) throw new Error("Prior transport timeout retained a live original worker/host fixture; later tests are blocked");
 });
-const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 function directory(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ait-api-transport-")); owned.add(root); return root;
 }
@@ -32,54 +30,15 @@ afterEach((context) => {
     console.error(JSON.stringify({ transportTest: context.task.name, timedOut, diagnostic, retainedRoots: [...owned] }));
   }
   // A runner timeout is not an actual Worker/child exit. Preserve the exact
-  // cwd/timers/module mocks and files until this isolated test process ends.
+  // cwd and files until this isolated test process ends.
   if (transportTestTimedOut) return;
-  process.chdir(originalCwd); vi.useRealTimers(); vi.doUnmock("node:worker_threads"); vi.resetModules();
+  process.chdir(originalCwd);
   for (const root of owned) {
     if (retainedTransportFixtures.has(root)) continue;
     if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith("ait-api-transport-")) throw new Error("Unsafe transport fixture cleanup");
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
   owned.clear();
-});
-
-class ControlledWorker extends EventEmitter {
-  static instances: ControlledWorker[] = [];
-  readonly stdout = { resume() {} };
-  readonly stderr = { resume() {} };
-
-  constructor() {
-    super();
-    ControlledWorker.instances.push(this);
-  }
-
-  terminate(): Promise<number> {
-    queueMicrotask(() => this.emit("exit", 0));
-    return Promise.resolve(0);
-  }
-}
-
-async function controlled(): Promise<T.CoreApi> {
-  ControlledWorker.instances = [];
-  vi.resetModules();
-  vi.doMock("node:worker_threads", () => ({ Worker: ControlledWorker }));
-  const { createCoreApi } = await import("../src/api/core.js");
-  return createCoreApi();
-}
-
-function latest(): ControlledWorker {
-  const worker = ControlledWorker.instances.at(-1);
-  if (worker === undefined) throw new Error("Worker did not start");
-  return worker;
-}
-
-describe("quality_api_transport_tests", () => {
-  it.each([0, 1])("reports an exit without a domain result as unknown (exitCode=%i)", async (exitCode) => {
-    const api = await controlled();
-    const result = api.version.list(); await tick(); latest().emit("exit", exitCode);
-    expect(await result).toEqual({ ok: false, code: "TRANSPORT_RESULT_UNKNOWN", error: expect.stringContaining(`exitCode=${exitCode}`) });
-    expect(await result).not.toHaveProperty("details");
-  });
 });
 
 function transportData<Data extends object>(result: T.ApiResult<Data>, label: string): Data {
@@ -195,7 +154,7 @@ async function confirmTransportDesign(client: T.CoreApi, version: string, histor
   expect(transportData(await client.tdd.confirm(), "confirm " + graphSchema + " file design")).toMatchObject({ phase: "tdd-confirm" });
 }
 
-describe("module_api_transport_api_transport_tests", () => {
+describe("quality_api_transport_tests", () => {
   it("keeps a real independent Node host responsive and clients bound to their captured cwd", async () => {
     const cwd = directory(), other = directory(), script = path.join(directory(), "host.mjs");
     fs.writeFileSync(script, `import {createCoreApi} from ${JSON.stringify(pathToFileURL(compiledEntry()).href)};import fs from 'node:fs';import path from 'node:path';
@@ -228,7 +187,9 @@ let results;try{results=await Promise.all([first.project.init({name:'transport'}
     expect(data.ticks).toBeGreaterThan(0); expect(data.bound).toBe(true); expect(data.other).toEqual([]);
     expect(data.events.length).toBeGreaterThan(0); expect(new Set(data.events.map((event) => event.operationId)).size).toBe(1);
   }, 210_000);
+});
 
+describe("module_api_transport_api_transport_tests", () => {
   it("round trips legacy TDD and direct TEST owners through one bound public client", async () => {
     const root = fs.realpathSync(directory()), home = fs.realpathSync(directory());
     const bundleRoot = path.join(home, "bundles");
