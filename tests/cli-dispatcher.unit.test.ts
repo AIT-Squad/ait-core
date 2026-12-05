@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { dispatch, runCli } from "../src/cli/dispatcher.js";
 import { createCoreApi } from "../src/index.js";
-import type { ApiResult, CoreApi, CoreResult, Decision, DeliveryPointer, GraphChanges, RollbackScope, SpecGraph, TextRef } from "../src/index.js";
+import type { ApiResult, CoreApi, CoreResult, Decision, DeliveryPointer, GraphChanges, RollbackScope, TextRef } from "../src/index.js";
 
 const fixtureRoot = fs.realpathSync(os.tmpdir());
 const tmpDirs: string[] = [];
@@ -215,8 +215,92 @@ function cliBasicEnvironment(home: string): NodeJS.ProcessEnv {
 	return { ...env, HOME: home, USERPROFILE: home, APPDATA: path.join(home, "appdata"), LOCALAPPDATA: path.join(home, "localappdata"), XDG_CONFIG_HOME: path.join(home, "xdg"),
 		GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0",
 		GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_AUTHOR_NAME: "CLI consumer", GIT_AUTHOR_EMAIL: "cli@example.invalid",
-		GIT_COMMITTER_NAME: "CLI consumer", GIT_COMMITTER_EMAIL: "cli@example.invalid", npm_config_cache: path.join(home, "npm-cache"),
-		npm_config_userconfig: path.join(home, "npmrc"), npm_config_globalconfig: path.join(home, "npm-globalrc") };
+		GIT_COMMITTER_NAME: "CLI consumer", GIT_COMMITTER_EMAIL: "cli@example.invalid" };
+}
+
+const DIRECT_VERSION = "v0.1";
+const DIRECT_PRD = "[PRD]-direct_cli";
+const DIRECT_FSD = "[FSD]-direct_cli";
+const DIRECT_FSD_FILE = "fsd/" + DIRECT_FSD + ".md";
+const DIRECT_RESPONSIBILITY = DIRECT_FSD + ":greeting";
+const DIRECT_MODULE = DIRECT_FSD + ":TEST";
+const DIRECT_MODULE_FILE = "tests/direct_module.test.mjs";
+const DIRECT_TDD = "[TDD]-direct_greeting";
+const DIRECT_UNIT = DIRECT_TDD + ":TEST";
+const DIRECT_TDD_FILE = "tdd/" + DIRECT_TDD + ".md";
+const DIRECT_PROGRAM = "src/direct_greeting.mjs";
+const DIRECT_TEST_FILE = "tests/direct_unit.test.mjs";
+const DIRECT_DESIGN = "导出 greet。以你好，开头并直接拼接字符串姓名。";
+
+async function prepareDirectDispatcherProject(core: CoreApi): Promise<void> {
+	const protocol = "spec-evolution/1" as const;
+	const userRequest = "建立可独立验收的问候功能\n保留原输入及非 ASCII 字节 雪 🧪";
+	const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
+		tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+	const add = (id: string, file: string, after_chunk: string | null, markdown: string): Decision =>
+		({ id, action: "add", reason: "建立最小问候项目", placement: { file, after_chunk }, content: "<!-- @id:" + id + " -->\n" + markdown + "\n" });
+	const apply = async (layer: "prd" | "fsd" | "tdd", decisions: Decision[], changes: GraphChanges, parent?: string) => {
+		const id = decisions[0]!.id;
+		const analyze = { protocol, kind: "analyze" as const };
+		const intent = { id, ...(parent === undefined ? {} : { parent }) };
+		const discussion = apiData(layer === "prd"
+			? await core.prd.create({ id, evolution: { ...analyze, userRequest } })
+			: await core[layer].create({ ...intent, evolution: analyze }));
+		if (discussion.mode !== "discussion-context") throw new Error("Missing " + layer + " fixture discussion");
+		const evolution = { protocol, kind: "apply" as const, decisions, graph: changes };
+		const contextToken = discussion.context_token;
+		apiData(layer === "prd"
+			? await core.prd.create({ id, contextToken, evolution: { ...evolution, userRequest } })
+			: await core[layer].create({ ...intent, contextToken, evolution }));
+	};
+
+	apiData(await core.project.init({ name: "direct_cli" }));
+	apiData(await core.version.create({ version: DIRECT_VERSION }));
+	const prdFile = "prd/" + DIRECT_PRD + ".md", requirement = DIRECT_PRD + ":greeting";
+	const prd = graph();
+	prd.nodes.set = [
+		{ id: DIRECT_PRD, file: prdFile, layer: "prd", containing_chunk: null, role: "root" },
+		{ id: requirement, file: prdFile, layer: "prd", containing_chunk: DIRECT_PRD, role: "responsibility" },
+	];
+	await apply("prd", [
+		add(DIRECT_PRD, prdFile, null, "## 问候项目\n\n交付可被逐层验收的问候。"),
+		add(requirement, prdFile, DIRECT_PRD, "## 问候保留姓名\n\n**用户故事:** 作为调用者，我希望问候保留原姓名，以便验证非 ASCII 输入。\n\n#### 验收标准\n1. WHEN 输入雪 THEN 系统 SHALL 返回你好，雪。"),
+	], prd);
+	apiData(await core.prd.confirm());
+
+	const moduleCoverage: GraphChanges["tests"]["set"][number] = { test_chunk: DIRECT_MODULE, kind: "module",
+		subjects: [DIRECT_RESPONSIBILITY], test_tdd_roots: [], child_tests: [], unit_targets: [],
+		runs: [{ id: "direct_module", scenario_chunk: null }] };
+	const fsd = graph();
+	fsd.nodes.set = [
+		{ id: DIRECT_FSD, file: DIRECT_FSD_FILE, layer: "fsd", containing_chunk: null, role: "root" },
+		{ id: DIRECT_RESPONSIBILITY, file: DIRECT_FSD_FILE, layer: "fsd", containing_chunk: DIRECT_FSD, role: "responsibility" },
+		{ id: DIRECT_MODULE, file: DIRECT_FSD_FILE, layer: "fsd", containing_chunk: DIRECT_FSD, role: "test" },
+	];
+	fsd.add = [{ src: DIRECT_PRD, dst: DIRECT_FSD, rel: "derives" }];
+	fsd.artifacts.set = [{ owner_chunk: DIRECT_MODULE, target_file: DIRECT_MODULE_FILE }];
+	fsd.tests.set = [moduleCoverage];
+	await apply("fsd", [
+		add(DIRECT_FSD, DIRECT_FSD_FILE, null, "## 问候模块\n\n模块组合问候并保留原名。\n\n### 对外接口"),
+		add(DIRECT_RESPONSIBILITY, DIRECT_FSD_FILE, DIRECT_FSD, "## 拼接姓名\n\n将中文问候前缀和原姓名拼接。\n\n### 对外接口"),
+		add(DIRECT_MODULE, DIRECT_FSD_FILE, DIRECT_RESPONSIBILITY, "## TEST 模块验收\n\n1. 单测通过后在独立进程读取真实制品，核对 Unicode 问候。\n\n### 对外接口"),
+	], fsd, DIRECT_PRD);
+	apiData(await core.fsd.confirm());
+
+	const tdd = graph();
+	tdd.nodes.set = [
+		{ id: DIRECT_TDD, file: DIRECT_TDD_FILE, layer: "tdd", containing_chunk: null, role: "root" },
+		{ id: DIRECT_UNIT, file: DIRECT_TDD_FILE, layer: "tdd", containing_chunk: DIRECT_TDD, role: "test" },
+	];
+	tdd.add = [{ src: DIRECT_RESPONSIBILITY, dst: DIRECT_TDD, rel: "details" }];
+	tdd.artifacts.set = [{ owner_chunk: DIRECT_TDD, target_file: DIRECT_PROGRAM }, { owner_chunk: DIRECT_UNIT, target_file: DIRECT_TEST_FILE }];
+	tdd.tests.set = [{ test_chunk: DIRECT_UNIT, kind: "unit", subjects: [DIRECT_TDD], test_tdd_roots: [], child_tests: [], unit_targets: [],
+		runs: [{ id: "direct_unit", scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [DIRECT_UNIT] }];
+	await apply("tdd", [
+		add(DIRECT_TDD, DIRECT_TDD_FILE, null, "## 普通制品设计\n\n" + DIRECT_DESIGN),
+		add(DIRECT_UNIT, DIRECT_TDD_FILE, DIRECT_TDD, "## TEST 文件单测\n\n1. 输入 Ada 时返回你好，Ada。"),
+	], tdd, DIRECT_RESPONSIBILITY);
+	apiData(await core.tdd.confirm());
 }
 
 describe("unit_cli_dispatcher", () => {
@@ -438,116 +522,46 @@ describe("unit_cli_dispatcher", () => {
 			else process.env[key] = value;
 		}
 		try {
-			let inputNumber = 0;
-			const save = (value: object): string => {
-				const file = path.join(carriers, "输入 " + ++inputNumber + ".json");
-				fs.writeFileSync(file, JSON.stringify(value), "utf8");
-				return file;
-			};
+			const core = inProject(project, () => createCoreApi());
+			await prepareDirectDispatcherProject(core);
 			const run = async (argv: string[]): Promise<SuccessData> => apiData(await dispatchIn(project, argv));
-			const version = "v0.1", protocol = "spec-evolution/1";
-			const prdRoot = "[PRD]-direct_cli", fsdRoot = "[FSD]-direct_cli", tddRoot = "[TDD]-direct_greeting";
-			const responsibility = fsdRoot + ":greeting", moduleTest = fsdRoot + ":TEST", unitTest = tddRoot + ":TEST";
-			const prdFile = "prd/" + prdRoot + ".md", fsdFile = "fsd/" + fsdRoot + ".md", tddFile = "tdd/" + tddRoot + ".md";
-			const target = "src/direct_greeting.mjs", unitTarget = "tests/direct_unit.test.mjs", moduleTarget = "tests/direct_module.test.mjs";
-			const request = "建立可独立验收的问候功能\n保留原输入及非 ASCII 字节 雪 🧪";
-			const spec = (id: string, title: string, body: string): string =>
-				["<!-- @id:" + id + " -->", "## " + title, "", body, ""].join("\n");
-			const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
-				tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
-			const node = (id: string, file: string, layer: "prd" | "fsd" | "tdd", containing_chunk: string | null,
-				role: GraphChanges["nodes"]["set"][number]["role"]) => ({ id, file, layer, containing_chunk, role });
-			const add = (id: string, file: string, after_chunk: string | null, content: string): Decision =>
-				({ id, action: "add", reason: "首次建立本文件的业务规格与验收判据", placement: { file, after_chunk }, content });
-			const apply = async (argv: string[], decisions: Decision[], changes: GraphChanges, userRequest?: string): Promise<void> => {
-				const source = userRequest === undefined ? {} : { userRequest };
-				const context = await run([...argv, "--evolution-file", save({ protocol, kind: "analyze", ...source })]);
-				expect(context).toMatchObject({ mode: "discussion-context", version, context_token: expect.any(String),
-					evolution: { original_request: request } });
-				const result = await run([...argv, "--context-token", String(context.context_token), "--evolution-file",
-					save({ protocol, kind: "apply", ...source, decisions, graph: changes })]);
-				expect(result).toMatchObject({ mode: "written", evolution: { decisions: decisions.map(({ id, action }) => ({ id, action })) } });
-			};
-
-			expect(await run(["init", "--name", "direct_cli"])).toMatchObject({ project_model: protocol, specification_state: "empty" });
-			expect(await run(["version", "status", "--capabilities"])).toMatchObject({ capabilities: { direct_test_artifacts: 1 } });
-			expect(await run(["version", "create", version])).toMatchObject({ version, graph_schema: "ait-specgraph/2" });
-			const prdGraph = graph();
-			const requirement = prdRoot + ":greeting";
-			prdGraph.nodes.set = [node(prdRoot, prdFile, "prd", null, "root"), node(requirement, prdFile, "prd", prdRoot, "responsibility")];
-			await apply(["prd", "create", prdRoot], [
-				add(prdRoot, prdFile, null, spec(prdRoot, "问候项目", "交付可被逐层验收的问候。")),
-				add(requirement, prdFile, prdRoot, spec(requirement, "问候保留姓名", [
-					"**用户故事:** 作为调用者，我希望问候保留原姓名，以便验证非 ASCII 输入。", "", "#### 验收标准",
-					"1. WHEN 输入雪 THEN 系统 SHALL 返回你好，雪。",
-				].join("\n"))),
-			], prdGraph, request);
-			await run(["prd", "confirm"]);
-
-			const fsdGraph = graph();
-			const moduleCoverage: GraphChanges["tests"]["set"][number] = { test_chunk: moduleTest, kind: "module",
-				subjects: [responsibility], test_tdd_roots: [], child_tests: [], unit_targets: [],
-				runs: [{ id: "direct_module", scenario_chunk: null }] };
-			fsdGraph.nodes.set = [node(fsdRoot, fsdFile, "fsd", null, "root"), node(responsibility, fsdFile, "fsd", fsdRoot, "responsibility"),
-				node(moduleTest, fsdFile, "fsd", fsdRoot, "test")];
-			fsdGraph.add = [{ src: prdRoot, dst: fsdRoot, rel: "derives" }];
-			fsdGraph.artifacts.set = [{ owner_chunk: moduleTest, target_file: moduleTarget }];
-			fsdGraph.tests.set = [moduleCoverage];
-			await apply(["fsd", "create", fsdRoot, "--parent", prdRoot], [
-				add(fsdRoot, fsdFile, null, spec(fsdRoot, "问候模块", "模块组合问候并保留原名。\n\n### 对外接口")),
-				add(responsibility, fsdFile, fsdRoot, spec(responsibility, "拼接姓名", "将中文问候前缀和原姓名拼接。\n\n### 对外接口")),
-				add(moduleTest, fsdFile, responsibility, spec(moduleTest, "TEST 模块验收", "1. 单测通过后在独立进程读取真实制品，核对 Unicode 问候。\n\n### 对外接口")),
-			], fsdGraph);
-			expect(await run(["fsd", "confirm"])).toMatchObject({ phase: "fsd-confirm" });
-
-			const tddGraph = graph();
-			tddGraph.nodes.set = [node(tddRoot, tddFile, "tdd", null, "root"), node(unitTest, tddFile, "tdd", tddRoot, "test")];
-			tddGraph.add = [{ src: responsibility, dst: tddRoot, rel: "details" }];
-			tddGraph.artifacts.set = [{ owner_chunk: tddRoot, target_file: target }, { owner_chunk: unitTest, target_file: unitTarget }];
-			tddGraph.tests.set = [{ test_chunk: unitTest, kind: "unit", subjects: [tddRoot], test_tdd_roots: [], child_tests: [], unit_targets: [],
-				runs: [{ id: "direct_unit", scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [unitTest] }];
-			await apply(["tdd", "create", tddRoot, "--parent", responsibility], [
-				add(tddRoot, tddFile, null, spec(tddRoot, "普通制品设计", "导出 greet。以你好，开头并直接拼接字符串姓名。")),
-				add(unitTest, tddFile, tddRoot, spec(unitTest, "TEST 文件单测", "1. 输入 Ada 时返回你好，Ada。")),
-			], tddGraph);
-			const appliedGraph = await run(["specgraph", "export", "--version", version]) as unknown as SpecGraph;
-			const appliedModule = appliedGraph.specs.find(({ chunk_id }) => chunk_id === moduleTest);
-			expect(appliedModule).toMatchObject({ file: fsdFile, metadata: {
-				artifact_binding: { owner: moduleTest, target: moduleTarget },
-				test_coverage: { test: moduleTest, subjects: [responsibility], unitTargets: [unitTest] },
-			} });
-			expect(await run(["tdd", "confirm"])).toMatchObject({ phase: "tdd-confirm" });
-
+			const version = DIRECT_VERSION;
 			const beforeQueries = digestTree(project);
+			expect(await run(["version", "status", "--capabilities"])).toMatchObject({ capabilities: { direct_test_artifacts: 1 } });
 			const status = await run(["version", "status", version]);
 			expect(status).toMatchObject({ version, phase: "tdd-confirm", graph_schema: "ait-specgraph/2" });
-			expect(status).toEqual(apiData(await apiIn(project, (core) => core.version.status({ version }))));
-			const nodeGraph = apiData(await apiIn(project, (core) => core.graph.export({ version })));
+			expect(status).toEqual(apiData(await core.version.status({ version })));
+			const nodeGraph = apiData(await core.graph.export({ version }));
 			const exported = await run(["specgraph", "export", "--version", version]) as unknown as typeof nodeGraph;
 			expect(exported).toEqual(nodeGraph);
 			const uri = (layer: string, id: string) => "spec:" + layer + ":" + version + ":" + id;
+			expect(exported.specs.map(({ uri }) => uri)).toEqual(expect.arrayContaining([
+				uri("prd", DIRECT_PRD), uri("fsd", DIRECT_FSD), uri("fsd", DIRECT_RESPONSIBILITY),
+				uri("tdd", DIRECT_TDD), uri("tdd", DIRECT_UNIT),
+			]));
 			expect(exported.edges.map(({ src, dst, rel }) => ({ src, dst, rel }))).toEqual(expect.arrayContaining([
-				{ src: uri("prd", prdRoot), dst: uri("fsd", fsdRoot), rel: "derives" },
-				{ src: uri("fsd", responsibility), dst: uri("tdd", tddRoot), rel: "details" },
+				{ src: uri("prd", DIRECT_PRD), dst: uri("fsd", DIRECT_FSD), rel: "derives" },
+				{ src: uri("fsd", DIRECT_RESPONSIBILITY), dst: uri("tdd", DIRECT_TDD), rel: "details" },
 			]));
 			expect(exported.edges).toHaveLength(2);
-			expect(digestTree(project)).toEqual(beforeQueries);
 			const extended = await run(["specgraph", "export", "--version", version, "--include-pending-origins"]);
 			const { pending_origins, origin_edges, ...current } = extended;
 			expect(current).toEqual(exported);
 			expect(pending_origins).toEqual([]);
 			expect(origin_edges).toEqual([]);
-			const tested = path.join(project, target);
+			expect(digestTree(project)).toEqual(beforeQueries);
+			const tested = path.join(project, DIRECT_PROGRAM);
+			const testedProgram = "export const marker = '雪 🧪';\n";
 			fs.mkdirSync(path.dirname(tested), { recursive: true });
-			fs.writeFileSync(tested, "export const marker = 'code';\n");
+			fs.writeFileSync(tested, testedProgram);
 
-			const identity = { owner_chunk_id: unitTest, owner_file: tddFile, owner_kind: "tdd-test", target_file: unitTarget };
+			const identity = { owner_chunk_id: DIRECT_UNIT, owner_file: DIRECT_TDD_FILE, owner_kind: "tdd-test", target_file: DIRECT_TEST_FILE };
 			const previous = process.cwd();
 			const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 			let result: ApiResult<DeliveryPointer>;
 			try {
 				process.chdir(project);
-				expect(await runCli(["codegen", "prepare", unitTest, "--content-mode=references", "--version", version])).toBe(0);
+				expect(await runCli(["codegen", "prepare", DIRECT_UNIT, "--content-mode=references"])).toBe(0);
 				expect(stdout).toHaveBeenCalledOnce();
 				result = JSON.parse(String(stdout.mock.calls[0]?.[0])) as ApiResult<DeliveryPointer>;
 			} finally {
@@ -556,66 +570,91 @@ describe("unit_cli_dispatcher", () => {
 			}
 			const pointer = apiData(result);
 			const bundle = fs.readFileSync(pointer.bundle_path);
+			expect(path.dirname(path.dirname(fs.realpathSync(pointer.bundle_path)))).toBe(bundleRoot);
 			expect(result).toEqual({ ok: true, data: {
 				...identity, version, bundle_path: expect.any(String), source_file: expect.any(String),
 				bytes: bundle.length, sha256: createHash("sha256").update(bundle).digest("hex"), generation_token: expect.any(String),
 			} });
-			const { mode, texts, content_refs } = JSON.parse(bundle.toString("utf8")) as {
+			const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+			const { mode, texts, content_refs } = JSON.parse(utf8.decode(bundle)) as {
 				mode: string; texts: string[]; content_refs: TextRef[];
 			};
 			expect(mode).toBe("generation-content-references");
 			expect(content_refs.length).toBeGreaterThan(0);
-			const markdown = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) => {
+			const markdown = content_refs.map(({ text_index, start_byte, end_byte }) => {
 				const text = texts[text_index];
 				if (text === undefined) throw new Error("Missing bundle text " + text_index);
 				const sourceBytes = Buffer.from(text, "utf8");
+				expect([text_index, start_byte, end_byte].every(Number.isSafeInteger)).toBe(true);
 				expect(start_byte).toBeGreaterThanOrEqual(0);
 				expect(end_byte).toBeGreaterThanOrEqual(start_byte);
 				expect(end_byte).toBeLessThanOrEqual(sourceBytes.length);
-				return sourceBytes.subarray(start_byte, end_byte);
-			})).toString("utf8");
+				return utf8.decode(sourceBytes.subarray(start_byte, end_byte));
+			}).join("");
 			expect(markdown.startsWith("# AIT source bundle\n\n")).toBe(true);
-			expect(markdown).toContain("<!-- @id:" + unitTest + " -->");
-			expect(markdown).toContain("导出 greet。以你好，开头并直接拼接字符串姓名。");
+			expect(markdown).toContain("<!-- @id:" + DIRECT_UNIT + " -->");
+			expect(markdown).toContain(DIRECT_DESIGN);
+			expect(markdown).toContain(testedProgram);
 			const targetSection = markdown.split("\n## Current target artifact\n\n")[1];
 			if (targetSection === undefined) throw new Error("Missing bundle target artifact section");
-			expect(JSON.parse(targetSection)).toEqual({ target_file: unitTarget, state: "absent", sha256: null, bytes: 0 });
+			expect(JSON.parse(targetSection)).toEqual({ target_file: DIRECT_TEST_FILE, state: "absent", sha256: null, bytes: 0 });
 
-			const artifact = path.join(project, unitTarget);
+			const artifact = path.join(project, DIRECT_TEST_FILE);
 			const program = "// unit marker\n";
 			fs.mkdirSync(path.dirname(artifact), { recursive: true });
 			fs.writeFileSync(artifact, program);
-			const receipt = apiData(await apiIn(project, (core) => core.generation.registerReceipt({ generationToken: pointer.generation_token })));
+			const receipt = apiData(await core.generation.registerReceipt({ generationToken: pointer.generation_token }));
 			expect(receipt).toMatchObject({ ...identity, version, bundle_sha256: pointer.sha256,
 				artifact_sha256: createHash("sha256").update(program).digest("hex") });
 			expect(receipt).not.toHaveProperty("tdd_root");
+			const beforeReadOnlyCalls = digestTree(project);
+			const bundlesBeforeReadOnlyCalls = digestTree(bundleRoot);
+			const bundleEntries = fs.readdirSync(bundleRoot);
+			expect(bundleEntries).toEqual([path.basename(path.dirname(pointer.bundle_path))]);
 			expect(await run(["codegen", "receipt", "--generation-token", pointer.generation_token])).toEqual(receipt);
-			const verify = await run(["codegen", "verify", "--version", version]);
-			expect(verify.findings).toEqual(expect.arrayContaining([
-				expect.objectContaining({ owner_chunk_id: tddRoot, target_file: target, code: "GENERATION_RECEIPT_MISSING" }),
-				expect.objectContaining({ owner_chunk_id: moduleTest, target_file: moduleTarget, code: "GENERATION_RECEIPT_MISSING" }),
+			const { findings } = await run(["codegen", "verify", "--version", version]);
+			expect(findings).toEqual(expect.arrayContaining([
+				expect.objectContaining({ owner_chunk_id: DIRECT_TDD, owner_file: DIRECT_TDD_FILE,
+					owner_kind: "tdd-root", target_file: DIRECT_PROGRAM, code: "GENERATION_RECEIPT_MISSING" }),
+				expect.objectContaining({ owner_chunk_id: DIRECT_MODULE, owner_file: DIRECT_FSD_FILE,
+					owner_kind: "fsd-test", target_file: DIRECT_MODULE_FILE, code: "GENERATION_RECEIPT_MISSING" }),
 			]));
-			expect(verify.findings).not.toContainEqual(expect.objectContaining({ owner_chunk_id: unitTest }));
-			const beforeReject = digestTree(project);
-			const bundlesBeforeReject = digestTree(bundleRoot);
-			for (const [ownerChunkId, selected, code] of [
-				[tddRoot, "baseline", "PHASE_NOT_OPEN"],
-				[responsibility, version, "SPEC_INVALID"],
-				["[TDD]-absent", version, "MISSING_ENDPOINT"],
-			] as const) {
-				const rejected = await dispatchIn(project, ["codegen", "prepare", ownerChunkId, "--version", selected]);
-				expect(rejected).toMatchObject({ ok: false, code });
-				expect(rejected).toEqual(await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId, version: selected, output: "file" })));
-			}
-			const rollback: RollbackScope = { kind: "artifacts", ownerChunkIds: [unitTest] };
+			expect(findings).not.toContainEqual(expect.objectContaining({ owner_chunk_id: DIRECT_UNIT }));
+
+			const wrongVersion = await dispatchIn(project, ["codegen", "prepare", DIRECT_UNIT, "--version", "baseline"]);
+			expect(wrongVersion).toEqual({
+				ok: false, code: "PHASE_NOT_OPEN", error: "Generation must target the unique active version",
+				details: { effect: "none", retryable: false, issues: [{ code: "PHASE_NOT_OPEN",
+					message: "Generation must target the unique active version" }] },
+			});
+			const invalidOwner = await dispatchIn(project, ["codegen", "prepare", DIRECT_RESPONSIBILITY, "--version", version]);
+			const invalidOwnerError = "Artifact owner must be a TDD file root or a TEST belonging to one real file root.";
+			expect(invalidOwner).toEqual({
+				ok: false, code: "SPEC_INVALID", error: invalidOwnerError,
+				details: { effect: "none", retryable: false, issues: [{ code: "SPEC_INVALID", message: invalidOwnerError,
+					chunk_id: DIRECT_RESPONSIBILITY, file: DIRECT_FSD_FILE }] },
+			});
+			expect(invalidOwner).toEqual(await core.delivery.prepare({ ownerChunkId: DIRECT_RESPONSIBILITY, version, output: "file" }));
+			const missingOwner = await dispatchIn(project, ["codegen", "prepare", "[TDD]-absent", "--version", version]);
+			expect(missingOwner).toEqual({
+				ok: false, code: "MISSING_ENDPOINT", error: "Requested file has no unique generation owner",
+				details: { effect: "none", retryable: false, issues: [] },
+			});
+			const rollback: RollbackScope = { kind: "artifacts", ownerChunkIds: [DIRECT_UNIT] };
 			const previewArgv = ["version", "revert", version, "--preview", "--rollback-file"];
-			const both = save({ ...rollback, tddRootIds: [tddRoot] });
+			const saveScope = (name: string, value: object): string => {
+				const file = path.join(carriers, name + ".json");
+				fs.writeFileSync(file, JSON.stringify(value), "utf8");
+				return file;
+			};
+			const both = saveScope("输入 互斥", { ...rollback, tddRootIds: [DIRECT_TDD] });
 			expect(await dispatchIn(project, [...previewArgv, both])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-			const preview = await run([...previewArgv, save(rollback)]);
+			const preview = await run([...previewArgv, saveScope("输入 预览", rollback)]);
 			expect(preview).toMatchObject({ version, preview: true, scope: rollback, issues: [] });
-			expect(preview).toEqual(apiData(await apiIn(project, (core) => core.version.revert({ version, rollback, preview: true }))));
-			expect(digestTree(project)).toEqual(beforeReject);
-			expect(digestTree(bundleRoot)).toEqual(bundlesBeforeReject);
+			expect(preview).toEqual(apiData(await core.version.revert({ version, rollback, preview: true })));
+			expect(digestTree(project)).toEqual(beforeReadOnlyCalls);
+			expect(digestTree(bundleRoot)).toEqual(bundlesBeforeReadOnlyCalls);
+			expect(fs.readdirSync(bundleRoot)).toEqual(bundleEntries);
 		} finally {
 			for (const key of keys) {
 				const value = previousEnvironment[key];

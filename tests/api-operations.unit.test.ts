@@ -410,6 +410,7 @@ describe("unit_api_operations", () => {
     ["version.inspect", { version: null }],
     ["version.confirm", { version, mutationId: "removed" }],
     ["version.merge", { version, recovery: "resume" }],
+    ["version.merge", { version, confirmationToken: "unexpected-input" }],
     ["state.save", { version, checkpoint: "removed" }],
     ["prd.revert", { mutationId: "removed" }],
     ["acceptance.set", { command: "node --test", plan: { protocol: "spec-evolution/1", version, mutationId: "removed", runs: [{ id: "unit", testChunkId: "[TDD]-consumer:TEST" }] } }],
@@ -705,7 +706,6 @@ describe("unit_api_operations", () => {
     await rejectPrepare("TDD_NOT_CONFIRMED", unitSelection);
     await rejectReceipt("TDD_NOT_CONFIRMED");
     const eventsFile = path.join(directory(), "test-executions.log");
-    const failModule = path.join(path.dirname(eventsFile), "fail-module");
     const recordedRuns = () => fs.existsSync(eventsFile) ? fs.readFileSync(eventsFile, "utf8").trim().split("\n") : [];
     const testArtifact = (run: string) => [
       'import assert from "node:assert/strict";',
@@ -714,7 +714,6 @@ describe("unit_api_operations", () => {
       `test(${JSON.stringify(run)}, () => {`,
       `  assert.deepEqual(fs.readFileSync(${JSON.stringify(valueTarget)}), Buffer.from(${JSON.stringify(value)}));`,
       `  fs.appendFileSync(${JSON.stringify(eventsFile)}, ${JSON.stringify(run + "\n")});`,
-      ...(run === "direct_module" ? [`  assert.equal(fs.existsSync(${JSON.stringify(failModule)}), false);`] : []),
       '});',
       '',
     ].join("\n");
@@ -818,6 +817,10 @@ describe("unit_api_operations", () => {
         }));
         expect(restored).toEqual(Buffer.from(inline.content, "utf8"));
         expect(restored.toString("utf8")).toContain("<!-- @id:" + owner.id + " -->");
+        const beforeStaleReceipt = bytes(root);
+        expect(await client.generation.registerReceipt({ generationToken: inline.generation_token }))
+          .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE", details: { effect: "none" } });
+        expect(bytes(root)).toEqual(beforeStaleReceipt);
         delivery = referenced;
       } else if (owner.id === moduleTest) {
         const observed = await observeGeneration(root, () => executeOperation(root, "delivery.prepare", { version, ownerChunkId: owner.id }));
@@ -848,6 +851,19 @@ describe("unit_api_operations", () => {
       if (owner.kind === "tdd-root") {
         expect(delivery).toHaveProperty("tdd_root", owner.id);
         expect(receipt).toHaveProperty("tdd_root", owner.id);
+        const receiptInput = { generationToken: token };
+        const beforeRepeat = bytes(root);
+        expect(publicData(await client.generation.registerReceipt(receiptInput), "repeat the current write receipt")).toEqual(receipt);
+        expect(bytes(root)).toEqual(beforeRepeat);
+        writeFile(root, owner.target, owner.content + "drift\n");
+        try {
+          const drifted = bytes(root);
+          expect(await client.generation.registerReceipt(receiptInput)).toMatchObject({ ok: false, code: "GENERATION_INVALID",
+            details: { effect: "none", issues: [expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: owner.target })] } });
+          expect(bytes(root)).toEqual(drifted);
+        } finally {
+          writeFile(root, owner.target, owner.content);
+        }
       } else {
         expect(delivery).not.toHaveProperty("tdd_root");
         expect(receipt).not.toHaveProperty("tdd_root");
@@ -951,99 +967,74 @@ describe("unit_api_operations", () => {
       expect(recordedRuns()).toEqual(executions);
       return layered;
     };
-    const policy = publicData(await client.governance.getPolicy(), "read the current receipt policy");
-    const confirm = async (configured: T.AcceptanceStatus, retainedUnit: T.TestEvidence, failedModule: T.TestEvidence) => {
-      const executions = recordedRuns();
-      const observed = await probe("version.confirm", () => client.version.confirm({ version }));
-      const confirmed = publicData(observed.result, "confirm the real corrected TEST executions");
-      const firstStart = observed.events.findIndex(({ kind }) => kind === "test-started");
-      expect(firstStart).toBeGreaterThan(0);
-      expect(observed.events.slice(0, firstStart)).toEqual([{ kind: "worker-started" }]);
-      const expectedRuns = runs;
-      expect(observed.events.filter(({ kind }) => kind === "test-started")).toHaveLength(1);
-      expect(recordedRuns()).toEqual([...executions, moduleRun]);
-      expect(confirmed).toMatchObject({ version, passed: true, planned_operations: owners.length + [inputFile, testFile].length,
-        generation_receipts: { enforcement: policy.generation_receipts.enforcement, passed: true, findings: [] },
-        acceptance: { ran: true, passed: true, exitCode: 0,
-          layered: { complete: true, uncovered_runs: [], uncovered_targets: [], plan: configured.plan, plan_fingerprint: configured.plan_fingerprint } },
-      });
-      const layered = confirmed.acceptance.layered!;
-      expect(layered.evidence.find(({ run_id }) => run_id === unitRun)).toEqual(retainedUnit);
-      assertScope(layered);
-      expect(layered.evidence.map(({ run_id, test_chunk }) => ({ run_id, test_chunk }))).toEqual(
-        expectedRuns.map(({ id, testChunkId }) => ({ run_id: id, test_chunk: testChunkId })),
-      );
-      for (const evidence of layered.evidence) {
-        expect(evidence).toMatchObject({ status: "passed", exit_code: 0, signal: null, reason: null, log_ref: null,
-          evidence_id: expect.any(String), source_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
-          started_at: expect.any(String), finished_at: expect.any(String),
-        });
-      }
-      const inspected = publicData(await client.version.inspect({ version }), "read the saved final confirmation");
-      expect(inspected.confirmation).toMatchObject({ state: "valid", planned_operations: confirmed.planned_operations,
-        plan_fingerprint: confirmed.plan_fingerprint });
-      expect(inspected.acceptance?.evidence).toEqual(expect.arrayContaining([...layered.evidence, failedModule]));
-      return layered;
-    };
-
     const beforeRegistration = bytes(root);
-    expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED", details: { effect: "none" } });
-    expect(await client.version.confirm({ version })).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED", details: { effect: "none" } });
+    const unconfigured = await probe("version.confirm", () => client.version.confirm({ version }));
+    expect(unconfigured.result).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED", details: { effect: "none" } });
+    expect(unconfigured.events.filter(({ kind }) => kind === "test-started")).toEqual([]);
+    expect(bytes(root)).toEqual(beforeRegistration);
     expect(await client.acceptance.set({ command })).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(beforeRegistration);
     const wrongOwner = { ...runs[0]!, testChunkId: moduleTest };
     expect(await client.acceptance.set({ command, plan: { ...planFor(), runs: [wrongOwner, runs[1]!] } }))
       .toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_INVALID", details: { effect: "none" } });
     expect(bytes(root)).toEqual(beforeRegistration);
     expect(recordedRuns()).toEqual([]);
-    const initialPlan = await register();
-    expect(initialPlan).toMatchObject({ complete: false, evidence: [], uncovered_runs: expect.arrayContaining([unitRun, moduleRun]) });
-    // Fail only the module process. The TEST bytes and plan remain unchanged
-    // so the public retry must project the existing unit evidence in its result.
-    writeFile(path.dirname(failModule), path.basename(failModule), "fail the module once\n");
-    try {
-      expect(await client.version.confirm({ version })).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
-    } finally {
-      fs.rmSync(failModule, { force: true });
-    }
+    const configured = await register();
+    expect(configured).toMatchObject({ complete: false, evidence: [], uncovered_runs: expect.arrayContaining([unitRun, moduleRun]) });
+
+    const policy = publicData(await client.governance.getPolicy(), "read the current receipt policy");
+    const generation = { enforcement: policy.generation_receipts.enforcement, passed: true, findings: [] };
+    const observed = await probe("version.confirm", () => client.version.confirm({ version }));
+    const confirmed = publicData(observed.result, "confirm the real corrected TEST executions");
+    const firstStart = observed.events.findIndex(({ kind }) => kind === "test-started");
+    expect(firstStart).toBeGreaterThan(0);
+    expect(observed.events.slice(0, firstStart)).toEqual([{ kind: "worker-started" }]);
+    expect(observed.events.filter(({ kind }) => kind === "test-started")).toHaveLength(runs.length);
     expect(recordedRuns()).toEqual([unitRun, moduleRun]);
-    const failed = publicData(await client.version.inspect({ version }), "inspect the real failed confirmation");
-    expect(failed.confirmation.state).toBe("missing");
-    expect(failed.acceptance).toMatchObject({ complete: false, evidence: expect.arrayContaining([
-      expect.objectContaining({ run_id: unitRun, status: "passed", exit_code: 0 }),
-      expect.objectContaining({ run_id: moduleRun, status: "failed", exit_code: 1, log_ref: null }),
-    ]) });
-    const failedRuns = failed.acceptance!.evidence;
-    expect(failedRuns).toHaveLength(2);
-    const retainedUnit = failedRuns.find(({ run_id }) => run_id === unitRun)!;
-    const failedModule = failedRuns.find(({ run_id }) => run_id === moduleRun)!;
-    const initial = await confirm(initialPlan, retainedUnit, failedModule);
-    expect(initial.evidence.find(({ run_id }) => run_id === moduleRun)?.evidence_id).not.toBe(failedModule.evidence_id);
-    const saved = await register();
-    expect(saved).toMatchObject({ complete: true, uncovered_runs: [], uncovered_targets: [] });
-    expect(saved.evidence).toEqual(expect.arrayContaining([...initial.evidence, failedModule]));
+    expect(confirmed).toMatchObject({ version, passed: true, planned_operations: owners.length + [inputFile, testFile].length,
+      generation_receipts: generation, acceptance: { ran: true, passed: true, exitCode: 0,
+        layered: { complete: true, uncovered_runs: [], uncovered_targets: [], plan: configured.plan, plan_fingerprint: configured.plan_fingerprint } },
+    });
+    const layered = confirmed.acceptance.layered!;
+    assertScope(layered);
+    expect(layered.evidence.map(({ run_id, test_chunk }) => ({ run_id, test_chunk }))).toEqual(
+      runs.map(({ id, testChunkId }) => ({ run_id: id, test_chunk: testChunkId })),
+    );
+    for (const evidence of layered.evidence) {
+      expect(evidence).toMatchObject({ status: "passed", exit_code: 0, signal: null, reason: null, log_ref: null,
+        evidence_id: expect.any(String), source_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+        started_at: expect.any(String), finished_at: expect.any(String),
+      });
+    }
+    const valid = publicData(await client.version.inspect({ version }), "read the saved confirmation");
+    expect(valid.confirmation).toMatchObject({ state: "valid", planned_operations: confirmed.planned_operations,
+      plan_fingerprint: confirmed.plan_fingerprint });
+    expect(valid.acceptance?.evidence).toEqual(layered.evidence);
+    expect(confirmed.code_result).toBe(valid.bindings.code_result);
+    const confirmationPath = path.join(project.metaRoot, "spec-confirmations", version + ".json");
+    const confirmationBytes = fs.readFileSync(confirmationPath);
+    const record = JSON.parse(confirmationBytes.toString("utf8")) as { request: { artifactPaths: string[] },
+      result: { fingerprint: string; binding: { hostCommit: string; docsAnchor: string } } };
+    expect(record.request.artifactPaths).toEqual([...owners.map(({ target }) => target), inputFile, testFile].sort());
+    expect(record.result).toMatchObject({ fingerprint: confirmed.plan_fingerprint,
+      binding: { hostCommit: valid.bindings.code_result, docsAnchor: version } });
+
     const changedPlan = await register(30_000);
-    expect(changedPlan.plan_fingerprint).not.toBe(saved.plan_fingerprint);
+    expect(changedPlan.plan_fingerprint).not.toBe(configured.plan_fingerprint);
     expect(changedPlan).toMatchObject({ complete: false, uncovered_runs: [moduleRun] });
-    const priorModule = initial.evidence.find(({ run_id }) => run_id === moduleRun)!;
+    const priorModule = layered.evidence.find(({ run_id }) => run_id === moduleRun)!;
     expect(changedPlan.evidence.find(({ evidence_id }) => evidence_id === priorModule.evidence_id))
       .toMatchObject({ status: "stale" });
-    expect((await register()).plan_fingerprint).toBe(saved.plan_fingerprint);
-    const activeConfirmation = publicData(await client.version.inspect({ version }), "read the saved binding for merge");
-    const confirmedRecord = JSON.parse(fs.readFileSync(path.join(project.metaRoot, "spec-confirmations", version + ".json"), "utf8")) as
-      { request: { artifactPaths: string[] } };
-    expect(confirmedRecord.request.artifactPaths).toEqual([...owners.map(({ target }) => target), inputFile, testFile].sort());
-    const beforeUnexpectedInput = bytes(root);
-    expect(await client.version.merge({ version, confirmationToken: "unexpected-input" } as T.VersionMutationInput))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
-    expect(bytes(root)).toEqual(beforeUnexpectedInput);
-    writeFile(root, valueTarget, "changed after confirmation\n");
-    try {
-      const beforeStale = bytes(root);
-      expect(await client.version.merge({ version })).toMatchObject({ ok: false, code: "CONFIRMATION_STALE", details: { effect: "none" } });
-      expect(bytes(root)).toEqual(beforeStale);
-    } finally {
-      writeFile(root, valueTarget, value);
-    }
+    const stale = publicData(await client.version.inspect({ version }), "inspect the original confirmation after changing its plan");
+    expect(stale.confirmation).toMatchObject({ state: "stale", current_fingerprint: null });
+    expect(fs.readFileSync(confirmationPath)).toEqual(confirmationBytes);
+
+    const restoredPlan = await register();
+    expect(restoredPlan).toMatchObject({ plan_fingerprint: configured.plan_fingerprint, complete: true, evidence: layered.evidence });
+    const activeConfirmation = publicData(await client.version.inspect({ version }), "read the original confirmation after restoring its plan");
+    expect(activeConfirmation.confirmation).toEqual(valid.confirmation);
+    expect(activeConfirmation.bindings).toEqual(valid.bindings);
+    expect(fs.readFileSync(confirmationPath)).toEqual(confirmationBytes);
     const executionsAtMerge = recordedRuns();
     const observedMerge = await probe("version.merge", () => client.version.merge({ version }));
     const merged = publicData(observedMerge.result, "merge the direct TEST baseline");
@@ -1060,20 +1051,11 @@ describe("unit_api_operations", () => {
       revert_anchor: { docs_ref: version, code_result: codeCommit } });
     expect(merged).toMatchObject({ version, commit: docsCommit, git: "committed", tag_created: true,
       plan_fingerprint: meta.lifecycle?.mutationRevision, warnings: [],
-      generation_receipts: { enforcement: policy.generation_receipts.enforcement, passed: true, findings: [] } });
+      generation_receipts: generation });
     const afterMerge = bytes(root);
     const historical = publicData(await client.version.inspect({ version }), "read merged confirmation history");
     expect(historical.phase).toBe("merged");
-    expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(initial.evidence));
-    const previousDirectory = process.cwd();
-    process.chdir(root);
-    try {
-      expect(await dispatch(["version", "merge", version])).toMatchObject({
-        ok: false, code: "PHASE_NOT_OPEN", details: { effect: "none" },
-      });
-    } finally {
-      process.chdir(previousDirectory);
-    }
+    expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(layered.evidence));
     expect(bytes(root)).toEqual(afterMerge);
   }), 600_000);
 

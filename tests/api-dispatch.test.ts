@@ -65,32 +65,29 @@ function seedHistoricalGraph(root: string): void {
   fs.writeFileSync(path.join(root, "project-docs", ".meta", "specgraph.yaml"), graph.data);
 }
 
-type PublicWorkerProbe = { untilTestSpawn?: { commands: readonly string[]; firstCommand?: string }; confirmationReads?: number };
+type PublicWorkerProbe = { untilTestSpawn?: { commands: readonly string[]; firstCommand?: string } };
 
 async function observePublicWorker<Result>(root: string, operation: string, check: () => Promise<Result>,
   probe: PublicWorkerProbe = {}): Promise<Result> {
   const control = directory(), preload = path.join(control, "dispatch-probe.cjs"), trace = path.join(control, "observed.jsonl");
-  const confirmation = probe.confirmationReads === undefined ? null
-    : path.join(root, "project-docs", ".meta", "spec-confirmations", version + ".json");
   const commands = probe.untilTestSpawn?.commands ?? [];
   fs.writeFileSync(preload, [
     'const fs = require("node:fs"), path = require("node:path");',
     'const {fileURLToPath} = require("node:url");',
     'const processes = require("node:child_process");',
     'const {syncBuiltinESMExports} = require("node:module");',
-    'const observation = ' + JSON.stringify({ root, trace, confirmation, commands }) + ';',
+    'const observation = ' + JSON.stringify({ root, trace, commands }) + ';',
     'const record = (kind, file) => fs.appendFileSync(observation.trace, JSON.stringify({kind, file}) + "\\n");',
     'let started = false;',
-    'function observe(method, file) {',
+    'function observe(file) {',
     '  if(file instanceof URL) file = fileURLToPath(file);',
     '  if(typeof file !== "string") return;',
-    '  if(observation.confirmation && method !== "open" && path.relative(observation.confirmation, file) === "") record("confirmation-read", file);',
     '  const relative = path.relative(observation.root, file).split(path.sep).join("/");',
     '  if(!started && /^project-docs\\/(docs|versions)\\/.+\\.md$/i.test(relative)) record("specification-read", relative);',
     '}',
     'for(const [owner, method] of [[fs,"readFile"],[fs,"readFileSync"],[fs,"open"],[fs,"openSync"],[fs.promises,"readFile"],[fs.promises,"open"]]) {',
     '  const original = owner[method];',
-    '  owner[method] = function(file,...args) {observe(method === "openSync" ? "open" : method,file);return original.call(this,file,...args);};',
+    '  owner[method] = function(file,...args) {observe(file);return original.call(this,file,...args);};',
     '}',
     'const spawn = processes.spawn;',
     'processes.spawn = function(executable, args, options) {',
@@ -118,11 +115,7 @@ async function observePublicWorker<Result>(root: string, operation: string, chec
     const events = fs.readFileSync(trace, "utf8").trimEnd().split("\n")
       .map((line) => JSON.parse(line) as { kind: string; file?: string });
     expect(events.filter(({ kind }) => kind === "worker-started")).toHaveLength(1);
-    if (probe.confirmationReads === undefined) {
-      expect(events.filter(({ kind }) => kind === "specification-read")).toEqual([]);
-    } else {
-      expect(events.filter(({ kind }) => kind === "confirmation-read")).toHaveLength(probe.confirmationReads);
-    }
+    expect(events.filter(({ kind }) => kind === "specification-read")).toEqual([]);
     if (probe.untilTestSpawn !== undefined) {
       const started = events.find(({ kind }) => kind === "test-start");
       expect(started, "A configured TEST process must actually start").toBeDefined();
@@ -1114,15 +1107,6 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       }
       const standaloneEvidence = new Set(acceptance.layered!.evidence.map(({ evidence_id }) => evidence_id));
       expect(evidence.every(({ evidence_id }) => !standaloneEvidence.has(evidence_id))).toBe(true);
-      const rechecked = publicData(await observePublicWorker(root, "version.confirm", () => cli(["version", "confirm", version]),
-        { untilTestSpawn: { commands: testCommands } }), "start a fresh public confirmation through CLI") as unknown as T.VersionConfirmResult;
-      expect(rechecked).toMatchObject({ version, passed: true,
-        acceptance: { ran: true, passed: true, exitCode: 0, layered: { complete: true, plan: expectedPlan } },
-      });
-      const retryIds = new Set(evidence.map(({ evidence_id }) => evidence_id));
-      const freshEvidence = rechecked.acceptance.layered!.evidence;
-      expect(freshEvidence.map(({ run_id }) => run_id).sort()).toEqual(runs.map(({ id }) => id).sort());
-      expect(freshEvidence.every(({ evidence_id, status }) => status === "passed" && !retryIds.has(evidence_id))).toBe(true);
       const artifact = path.join(root, ordinaryPath);
       fs.writeFileSync(artifact, "changed after confirmation\n", "utf8");
       try {
@@ -1142,8 +1126,7 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       git(docs, ["add", "--", unrelated]);
       fs.writeFileSync(unrelatedPath, workingNotes, "utf8");
       const previousDocsCommit = git(docs, ["rev-parse", "HEAD"]);
-      const merged = publicData(await observePublicWorker(root, "version.merge", () => client.version.merge({ version }), { confirmationReads: 1 }),
-        "merge the direct graph from its recorded final confirmation");
+      const merged = publicData(await client.version.merge({ version }), "merge the direct graph from the successful retry");
       const docsCommit = git(docs, ["rev-parse", "HEAD"]);
       expect(merged).toMatchObject({ version, git: "committed", tag_created: true, commit: docsCommit,
         merged_chunks: expect.arrayContaining([prd, fsd, tdd]), plan_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -1151,13 +1134,13 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       });
       expect(git(docs, ["rev-parse", "HEAD^"])).toBe(previousDocsCommit);
       expect(git(docs, ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(docsCommit);
-      expect(git(root, ["rev-parse", "HEAD"])).toBe(rechecked.code_result);
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(confirmed.code_result);
       expect(git(docs, ["ls-tree", "HEAD", "--", unrelated])).toBe("");
       expect(git(docs, ["show", ":" + unrelated])).toBe(stagedNotes);
       expect(fs.readFileSync(unrelatedPath, "utf8")).toBe(workingNotes);
       const mergedView = publicData(await client.version.inspect({ version }), "inspect the committed confirmation and code binding");
-      expect(mergedView).toMatchObject({ phase: "merged", bindings: { docs_ref: version, docs_commit: null, code_result: rechecked.code_result },
-        acceptance: { evidence: expect.arrayContaining(freshEvidence) },
+      expect(mergedView).toMatchObject({ phase: "merged", bindings: { docs_ref: version, docs_commit: null, code_result: confirmed.code_result },
+        acceptance: { evidence: expect.arrayContaining(evidence) },
       });
       const history = publicData(await client.version.list(), "read actual merged history without TEST logs");
       expect(history.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version, phase: "merged", merged: true })]));

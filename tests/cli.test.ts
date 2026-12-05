@@ -3115,14 +3115,28 @@ describe("module_api_cli_cli_tests", () => {
 			expect(result.status, cliBasicExitDiagnostic(operation, result)).toBe(exit);
 			const parsed = parseSingleJson(result.stdout);
 			expect(parsed.ok).toBe(exit === 0);
-			if (argv[0] === "codegen" && argv[1] === "prepare") {
-				const events = parseProgress(result.stderr);
+			const events = parseProgress(result.stderr);
+			if (operation === "codegen prepare") {
 				expect(events).toContainEqual(expect.objectContaining({ operation: "delivery.prepare", stage: "validate", status: "completed" }));
 				expect(events.every(({ operation }) => operation === "delivery.prepare")).toBe(true);
+			} else if (operation === "tdd create" || operation === "tdd confirm") {
+				const expectedOperation = operation.replace(" ", ".");
+				expect(events).toContainEqual(expect.objectContaining({ operation: expectedOperation, stage: "validate", status: "completed" }));
 			}
 			return parsed;
 		};
 		const run = async (argv: string[]): Promise<SuccessData> => successData(await cli(argv));
+		const setup = async (argv: string[]): Promise<SuccessData> => {
+			const previous = { ...process.env };
+			for (const key of Object.keys(process.env)) if (!Object.hasOwn(env, key)) delete process.env[key];
+			Object.assign(process.env, env);
+			try {
+				return successData(await dispatchIn(project, argv));
+			} finally {
+				for (const key of Object.keys(process.env)) if (!Object.hasOwn(previous, key)) delete process.env[key];
+				Object.assign(process.env, previous);
+			}
+		};
 		const version = "v0.1", protocol = "spec-evolution/1";
 		const prdRoot = "[PRD]-direct_cli", fsdRoot = "[FSD]-direct_cli", tddRoot = "[TDD]-direct_greeting";
 		const responsibility = fsdRoot + ":greeting", moduleTest = fsdRoot + ":TEST", unitTest = tddRoot + ":TEST";
@@ -3139,16 +3153,18 @@ describe("module_api_cli_cli_tests", () => {
 			({ id, action: "add", reason: "首次建立本文件的业务规格与验收判据", placement: { file, after_chunk }, content });
 		const apply = async (argv: string[], decisions: Decision[], changes: GraphChanges, userRequest?: string): Promise<void> => {
 			const source = userRequest === undefined ? {} : { userRequest };
-			const context = await run([...argv, "--evolution-file", save({ protocol, kind: "analyze", ...source })]);
+			const context = await setup([...argv, "--evolution-file", save({ protocol, kind: "analyze", ...source })]);
 			expect(context).toMatchObject({ mode: "discussion-context", version, context_token: expect.any(String),
 				evolution: { original_request: request } });
-			const result = await run([...argv, "--context-token", String(context.context_token), "--evolution-file",
-				save({ protocol, kind: "apply", ...source, decisions, graph: changes })]);
-			expect(result).toMatchObject({ mode: "written", evolution: { decisions: decisions.map(({ id, action }) => ({ id, action })) } });
+			const inputFile = save({ protocol, kind: "apply", ...source, decisions, graph: changes });
+			const args = [...argv, "--context-token", String(context.context_token), "--evolution-file", path.relative(project, inputFile)];
+			const result = await (argv[0] === "tdd" ? run(args) : setup(args));
+			expect(result).toMatchObject({ mode: "written", phase: argv[0] + "-creating",
+				evolution: { decisions: decisions.map(({ id, action }) => ({ id, action })) } });
 		};
 
-		expect(await run(["init", "--name", "direct_cli"])).toMatchObject({ project_model: protocol, specification_state: "empty" });
-		expect(await run(["version", "create", version])).toMatchObject({ version, graph_schema: "ait-specgraph/2" });
+		expect(await setup(["init", "--name", "direct_cli"])).toMatchObject({ project_model: protocol, specification_state: "empty" });
+		expect(await setup(["version", "create", version])).toMatchObject({ version, graph_schema: "ait-specgraph/2" });
 		const prdGraph = graph();
 		const requirement = prdRoot + ":greeting";
 		prdGraph.nodes.set = [node(prdRoot, prdFile, "prd", null, "root"), node(requirement, prdFile, "prd", prdRoot, "responsibility")];
@@ -3159,7 +3175,7 @@ describe("module_api_cli_cli_tests", () => {
 				"1. WHEN 输入雪 THEN 系统 SHALL 返回你好，雪。",
 			].join("\n"))),
 		], prdGraph, request);
-		await run(["prd", "confirm"]);
+		await setup(["prd", "confirm"]);
 
 		const fsdGraph = graph();
 		const moduleCoverage: GraphChanges["tests"]["set"][number] = { test_chunk: moduleTest, kind: "module",
@@ -3175,7 +3191,7 @@ describe("module_api_cli_cli_tests", () => {
 			add(responsibility, fsdFile, fsdRoot, spec(responsibility, "拼接姓名", "将中文问候前缀和原姓名拼接。\n\n### 对外接口")),
 			add(moduleTest, fsdFile, responsibility, spec(moduleTest, "TEST 模块验收", "1. 单测通过后在独立进程读取真实制品，核对 Unicode 问候。\n\n### 对外接口")),
 		], fsdGraph);
-		expect(await run(["fsd", "confirm"])).toMatchObject({ phase: "fsd-confirm" });
+		expect(await setup(["fsd", "confirm"])).toMatchObject({ phase: "fsd-confirm" });
 
 		const tddGraph = graph();
 		tddGraph.nodes.set = [node(tddRoot, tddFile, "tdd", null, "root"), node(unitTest, tddFile, "tdd", tddRoot, "test")];
@@ -3212,8 +3228,10 @@ describe("module_api_cli_cli_tests", () => {
 		const bundle = fs.readFileSync(bundlePath);
 		expect(bundle.length).toBe(pointer.bytes);
 		expect(createHash("sha256").update(bundle).digest("hex")).toBe(pointer.sha256);
-		expect(bundle.toString("utf8")).toContain("<!-- @id:" + unitTest + " -->");
-		expect(bundle.toString("utf8")).toContain(implementation.trim());
+		const bundleText = bundle.toString("utf8");
+		expect(bundleText).toContain("<!-- @id:" + unitTest + " -->");
+		expect(bundleText).toContain("1. 输入 Ada 时返回你好，Ada。");
+		expect(bundleText).toContain(implementation.trim());
 
 		const program = [
 			'import assert from "node:assert/strict";',

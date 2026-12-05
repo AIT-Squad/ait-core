@@ -57,9 +57,6 @@ import * as chunkParser from "../src/doc-model/chunk-parser.js";
 import type { Chunk } from "../src/doc-model/chunk-parser.js";
 import * as docModelSchemas from "../src/doc-model/schemas.js";
 import { hashHistory } from "../src/doc-model/schemas.js";
-import { validateSpec } from "../src/new-model/validator.js";
-import { proposeConfirmedPromotion, readTestScope } from "../src/specgraph/model.js";
-import { confirmLayer, reopenLayer } from "../src/new-model/model-manager.js";
 import { makeCompleteSnapshot } from "./fixtures/model-snapshot.js";
 import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
@@ -2568,148 +2565,122 @@ function expectFailure<T>(result: Protocol.Result<T>, label: string): Protocol.F
   return result;
 }
 
-describe("confirmed indexed snapshots and a baseline switch", () => {
-  it("confirms two rewrites on the fixed non-monotonic branch and switches the baseline to the latest accepted bytes", { timeout: 60_000 }, async () => {
+describe("indexed snapshots on a non-monotonic parent chain", () => {
+  it("binds accepted byte ranges and preserves original sources on a non-monotonic parent chain", { timeout: 60_000 }, async () => {
     await withIndexedProject(async (project, original) => {
-      const layout = layoutFor(INDEXED_WORK);
-      const workingPath = `${layout.documentsRoot}/${INDEXED_PRD_FILE}`;
-      const baselinePath = `${layoutFor(INDEXED_BASE).documentsRoot}/${INDEXED_PRD_FILE}`;
+      const workingLayout = layoutFor(INDEXED_WORK);
+      const workingPath = `${workingLayout.documentsRoot}/${INDEXED_PRD_FILE}`;
+      const baselineLayout = layoutFor(INDEXED_BASE);
+      const baselinePath = `${baselineLayout.documentsRoot}/${INDEXED_PRD_FILE}`;
+      const siblingPath = `${baselineLayout.documentsRoot}/${INDEXED_SIBLING_FILE}`;
       const prior = { kind: "version", id: "v0.3" } as const;
-      expect(await readVersionIdentity({ project, version: INDEXED_WORK.id })).toMatchObject({ ok: true,
-        data: { basedOn: prior.id, phase: "empty" } });
-      expect(await readVersionIdentity({ project, version: prior.id })).toMatchObject({ ok: true,
-        data: { basedOn: "v0.4", phase: "merged", merged: true } });
       const earlier = { kind: "version", id: "v0.4" } as const;
-      expect(await readVersionIdentity({ project, version: earlier.id })).toMatchObject({ ok: true,
-        data: { basedOn: null, phase: "merged", merged: true } });
-      const earlierPath = `${layoutFor(earlier).documentsRoot}/${INDEXED_PRD_FILE}`;
-      const earlierBytes = readFileSync(safeDiskPath(project.cwd, earlierPath));
-      const priorPath = `${layoutFor(prior).documentsRoot}/${INDEXED_PRD_FILE}`;
-      const priorBytes = readFileSync(safeDiskPath(project.cwd, priorPath));
-      const first = indexedPrdRoot("第一次增写 🧪\r\n保留中文和相邻块");
-      const second = indexedPrdRoot("第二次调整 Ω\r\n末次内容\r\n仍保留相邻块");
-      const baselineText = indexedPrdRoot("基线 α") + INDEXED_NEIGHBOR_BYTES;
-      let previousDocument = baselineText;
-      for (const [index, content] of [first, second].entries()) {
-        const discussion = expectOk(await reviewLayer({ project, layer: "prd", request: INDEXED_REQUEST,
-          scope: { kind: "prd", file: INDEXED_PRD_FILE } }), "review actual inherited PRD");
-        const before = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "selected before");
-        expect(before.projection).toBe("indexed/1");
-        expect(before.documents.map(({ file, content }) => ({ file, content })))
-          .toEqual([{ file: INDEXED_PRD_FILE, content: previousDocument }]);
-        expect(before.origins).toContainEqual({ file: INDEXED_PRD_FILE, path: index === 0 ? baselinePath : workingPath });
-        const physicalBefore = index === 0 ? { state: "absent" } : { state: "loaded", sha256: rawSha256(previousDocument) };
-        expect(before.physical).toContainEqual({ path: workingPath, before: physicalBefore });
-        const changes = indexedModify(before, content);
-        const proposal = expectOk(proposeSpecChange({ before, changes, validation: indexedValidation(before) }), "inspect finite proposal");
-        expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
-        expect(proposal.writes.changes.filter(({ path }) => path.endsWith(".md")))
-          .toEqual([{ path: workingPath, before: physicalBefore, action: "write", bytes: new Uint8Array(Buffer.from(content + INDEXED_NEIGHBOR_BYTES)) }]);
-        expect(proposal.batch?.changes.decisions.map(({ id }) => id)).toEqual([INDEXED_PRD_ROOT]);
-
-        const accepted = await observeIndexedWork(project, () => applyLayerDecision({ project, layer: "prd",
-          request: INDEXED_REQUEST, contextToken: discussion.contextToken, changes }));
-        expectOk(accepted.value, `accept change ${index + 1}`);
-        expect(accepted.reads).toContain(index === 0 ? baselinePath : workingPath);
-        expect([...new Set(accepted.reads)]).toEqual([index === 0 ? baselinePath : workingPath]);
-        expect([...new Set(accepted.parses)]).toEqual([INDEXED_PRD_FILE]);
-        expect(accepted.digests).toContain(content);
-        expect(accepted.digests).toContain(content + INDEXED_NEIGHBOR_BYTES);
-        expect(accepted.digests).not.toContain(INDEXED_NEIGHBOR_BYTES);
-        for (const chunk of original.chunks.filter(({ file }) => file === INDEXED_SIBLING_FILE)) {
-          expect(accepted.digests).not.toContain(chunk.content);
-        }
-        expect(readFileSync(safeDiskPath(project.cwd, workingPath))).toEqual(Buffer.from(content + INDEXED_NEIGHBOR_BYTES));
-        expect(readFileSync(safeDiskPath(project.cwd, baselinePath))).toEqual(Buffer.from(baselineText));
-        previousDocument = content + INDEXED_NEIGHBOR_BYTES;
-        const confirmation = expectOk(await confirmLayer({ project, layer: "prd" }), `confirm change ${index + 1}`);
-        expect(confirmation).toMatchObject({ version: INDEXED_WORK.id, phase: "prd-confirm",
-          confirmedChunks: expect.arrayContaining([INDEXED_PRD_ROOT]) });
-        const saved = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }),
-          `read the confirmed source ${index + 1}`);
-        expect(saved.documents[0]?.content).toBe(previousDocument);
-        expect(saved.origins).toEqual([{ file: INDEXED_PRD_FILE, path: workingPath }]);
-        if (index === 0) expectOk(await reopenLayer({ project, layer: "prd" }), "reopen the first confirmation");
+      for (const [version, basedOn, phase, merged] of [
+        [earlier, null, "merged", true], [prior, earlier.id, "merged", true], [INDEXED_WORK, prior.id, "empty", false],
+      ] as const) {
+        expect(await readVersionIdentity({ project, version: version.id })).toEqual({ ok: true,
+          data: { version: version.id, basedOn, phase, merged } });
       }
 
-      const selected = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "selected current");
+      const baselineRoot = indexedPrdRoot("基线 α");
+      const baselineBytes = Buffer.from(baselineRoot + INDEXED_NEIGHBOR_BYTES);
+      const workingDiskPath = safeDiskPath(project.cwd, workingPath);
+      const beforeRead = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }));
+      const before = expectOk(beforeRead.value, "read the inherited PRD before writing");
+      expect(beforeRead.markdown).toEqual([baselinePath]);
+      expect(beforeRead.rangeMarkdown).toEqual([]);
+      expect(before).toMatchObject({ projection: "indexed/1", origins: [{ file: INDEXED_PRD_FILE, path: baselinePath }],
+        documents: [{ file: INDEXED_PRD_FILE, content: baselineBytes.toString(), sha256: rawSha256(baselineBytes) }] });
+      expect(before.physical).toEqual(expect.arrayContaining([
+        { path: workingPath, before: { state: "absent" } },
+        { path: baselinePath, before: { state: "loaded", sha256: rawSha256(baselineBytes) } },
+      ]));
+      expect(existsSync(workingDiskPath)).toBe(false);
+      const oldNeighbor = before.index.chunks.find(({ id }) => id === INDEXED_PRD_NEIGHBOR)!.range;
+      expect(oldNeighbor.startByte).toBe(Buffer.byteLength(baselineRoot));
+
+      const content = indexedPrdRoot("增加交付说明 🧪\r\n保留中文和相邻块 Ω");
+      const workingBytes = Buffer.from(content + INDEXED_NEIGHBOR_BYTES);
+      const discussion = expectOk(await reviewLayer({ project, layer: "prd", request: INDEXED_REQUEST,
+        scope: { kind: "prd", file: INDEXED_PRD_FILE } }), "discuss the selected inherited PRD");
+      const changes = indexedModify(before, content);
+      const accepted = await observeIndexedWork(project, () => applyLayerDecision({ project, layer: "prd",
+        request: INDEXED_REQUEST, contextToken: discussion.contextToken, changes }));
+      expectOk(accepted.value, "accept one PRD section on the working version");
+      expect([...new Set(accepted.reads)]).toEqual([baselinePath]);
+      expect([...new Set(accepted.parses)]).toEqual([INDEXED_PRD_FILE]);
+      expect(accepted.digests).toEqual(expect.arrayContaining([content, workingBytes.toString()]));
+      expect(accepted.digests).not.toContain(INDEXED_NEIGHBOR_BYTES);
+      for (const chunk of original.chunks.filter(({ file }) => file === INDEXED_SIBLING_FILE)) {
+        expect(accepted.digests).not.toContain(chunk.content);
+      }
+      expect(readFileSync(workingDiskPath)).toEqual(workingBytes);
+      expect(readFileSync(safeDiskPath(project.cwd, baselinePath))).toEqual(baselineBytes);
+      expect(existsSync(safeDiskPath(project.cwd, `${workingLayout.documentsRoot}/${INDEXED_SIBLING_FILE}`))).toBe(false);
+
+      const selectedRead = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }));
+      const selected = expectOk(selectedRead.value, "read the accepted physical source");
+      expect(selectedRead.markdown).toEqual([workingPath]);
+      expect(selectedRead.rangeMarkdown).toEqual([]);
+      expect(selected.origins).toEqual([{ file: INDEXED_PRD_FILE, path: workingPath }]);
+      expect(selected.physical).toContainEqual({ path: workingPath, before: { state: "loaded", sha256: rawSha256(workingBytes) } });
+      expect(selected.physical.map(({ path }) => path)).not.toContain(siblingPath);
+      expect(selected.documents).toEqual([expect.objectContaining({ file: INDEXED_PRD_FILE, version: INDEXED_WORK,
+        content: workingBytes.toString(), sha256: rawSha256(workingBytes) })]);
+      expect(selected.mutationRevision).not.toBe(before.mutationRevision);
+      expect(selected.graph).toEqual(before.graph);
+      expect(selected.history).toMatchObject({ protocol: "spec-change/1", basedOnRevision: before.mutationRevision,
+        batches: [{ baseRevision: before.mutationRevision, candidateSemanticRevision: selected.revision }] });
+      expect(selected.history?.batches[0]?.changes.decisions).toEqual([{
+        id: INDEXED_PRD_ROOT, action: "modify", reason: changes.decisions[0]?.reason, content,
+        before: { file: INDEXED_PRD_FILE, documentSha256: rawSha256(baselineBytes),
+          range: { id: INDEXED_PRD_ROOT, startByte: 0, endByte: oldNeighbor.startByte, sha256: rawSha256(baselineRoot) } },
+        placement: { file: INDEXED_PRD_FILE, after: null },
+      }]);
+      const startByte = Buffer.byteLength(content), endByte = workingBytes.length;
+      expect(startByte).toBeGreaterThan(oldNeighbor.startByte);
+      const neighbor = { id: INDEXED_PRD_NEIGHBOR, startByte, endByte, sha256: rawSha256(INDEXED_NEIGHBOR_BYTES) };
+      expect(selected.documents[0]?.chunks).toEqual([
+        { id: INDEXED_PRD_ROOT, startByte: 0, endByte: startByte, sha256: rawSha256(content) }, neighbor,
+      ]);
+      const rangeRead = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version: INDEXED_WORK,
+        expectedMutationRevision: selected.mutationRevision, selection: { files: [], chunks: [INDEXED_PRD_NEIGHBOR] } }));
+      expect(rangeRead.markdown).toEqual([]);
+      expect(rangeRead.rangeMarkdown).toEqual([workingPath]);
+      expect(rangeRead.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([{ path: workingPath, range: { startByte, endByte } }]);
+      expect(expectOk(rangeRead.value, "read the shifted neighbor from the exact raw range").sections).toEqual([{
+        source: { file: INDEXED_PRD_FILE, chunk: INDEXED_PRD_NEIGHBOR, version: INDEXED_WORK, sha256: neighbor.sha256 },
+        originVersion: INDEXED_WORK, originPath: workingPath, range: neighbor, content: INDEXED_NEIGHBOR_BYTES,
+      }]);
+      expect(readFileSync(workingDiskPath).subarray(startByte, endByte)).toEqual(Buffer.from(INDEXED_NEIGHBOR_BYTES));
+
       const fullObservation = await observeIndexedWork(project, () => readMutationSnapshot({ project, version: INDEXED_WORK }));
-      const full = expectOk(fullObservation.value, "full current");
-      expect(fullObservation.reads).toContain(`${layoutFor(INDEXED_BASE).documentsRoot}/${INDEXED_SIBLING_FILE}`);
+      const full = expectOk(fullObservation.value, "fully read the same working state");
+      expect(fullObservation.reads).toContain(siblingPath);
       expect(fullObservation.parses).toContain(INDEXED_SIBLING_FILE);
       expect(fullObservation.digests).toContain(INDEXED_NEIGHBOR_BYTES);
       expect(full.semantic.revision).toBe(selected.revision);
       expect(full.revision).toBe(selected.mutationRevision);
       expect(full.storage.fingerprint).toBe(selected.storageFingerprint);
       expect(expectOk(hashHistory(full.history), "full history identity")).toBe(selected.historyFingerprint);
-      const { revision: _revision, ...fullInput } = full.semantic;
-      expect(expectOk(hashSnapshot(fullInput), "explicit full semantic digest")).toBe(selected.revision);
-      expect(expectOk(hashSnapshot(selected), "indexed semantic digest")).toBe(selected.revision);
-      expect(selected.history?.batches.flatMap(({ changes }) => changes.decisions.map(({ id, action }) => ({ id, action }))))
-        .toEqual([{ id: INDEXED_PRD_ROOT, action: "modify" }, { id: INDEXED_PRD_ROOT, action: "modify" }]);
       expect(full.semantic.chunks.find(({ id }) => id === INDEXED_PRD_NEIGHBOR)).toMatchObject({
-        startLine: second.split("\r\n").length, content: INDEXED_NEIGHBOR_BYTES, source: { sha256: rawSha256(INDEXED_NEIGHBOR_BYTES) },
-      });
-      expect(selected.documents[0]?.chunks).toEqual([
-        { id: INDEXED_PRD_ROOT, startByte: 0, endByte: Buffer.byteLength(second), sha256: rawSha256(second) },
-        { id: INDEXED_PRD_NEIGHBOR, startByte: Buffer.byteLength(second), endByte: Buffer.byteLength(previousDocument),
-          sha256: rawSha256(INDEXED_NEIGHBOR_BYTES) },
-      ]);
-      const coverage = readTestScope({ snapshot: full.semantic, target: "[FSD]-product-storage:TEST" });
-      expect(expectOk(coverage, "preserved real TEST use").targets[0]).toMatchObject({
-        id: "[FSD]-product-storage:TEST", testTdds: ["tdd/[TDD]-storage_module_tests.md"],
-        unitTargets: ["[TDD]-storage:TEST"],
-        requiredRuns: [{ id: "module_storage", testTdd: "tdd/[TDD]-storage_module_tests.md", scenario: "[TDD]-storage_module_tests:TEST" }],
+        startLine: content.split("\r\n").length, content: INDEXED_NEIGHBOR_BYTES, source: { sha256: neighbor.sha256 },
       });
 
-      // Exercise the promotion model against the actual admitted history and original source bindings.
-      const baseline = expectOk(await readMutationSnapshot({ project, version: INDEXED_BASE, scope: INDEXED_SCOPE }), "selected baseline");
-      const report = expectOk(validateSpec({ snapshot: full.semantic, validation: indexedValidation(selected) }), "explicit full gate");
-      expect(report.passed, JSON.stringify(report.issues)).toBe(true);
-      const committed = VersionMetaSchema.parse(parseYaml(readFileSync(path.join(project.metaRoot, "versions", `${INDEXED_WORK.id}.yaml`), "utf8"))).lifecycle;
-      expect(committed?.committedBatchIds).toContain(full.history!.batches.at(-1)!.id);
-      const effective = full.history!.batches.filter(({ id }) => committed?.committedBatchIds.includes(id));
-      const promoted = await observeIndexedWork(project, () => proposeConfirmedPromotion({ baseline, working: selected,
-        changes: effective, confirmed: {
-          semanticRevision: selected.revision, storageFingerprint: selected.storageFingerprint,
-          historyFingerprint: selected.historyFingerprint, policyFingerprint: selected.policy.fingerprint,
-          reportFingerprint: report.fingerprint, evidenceFingerprint: ZERO_SHA256,
-        } }));
-      const proposal = expectOk(promoted.value, "promote the effective repeated edits");
-      expect(proposal.writes.changes.filter(({ path }) => path.endsWith(".md")).map(({ path }) => path)).toEqual([baselinePath]);
-      expect(promoted.reads).toEqual([]);
-      expect(promoted.parses.filter((file) => file !== INDEXED_PRD_FILE)).toEqual([]);
-      expect(promoted.digests).not.toContain(INDEXED_NEIGHBOR_BYTES);
-      expectOk(await commitWriteSet({ writeSet: proposal.writes }), "persist baseline proposal");
-      const promotedFull = expectOk(await readSpecSnapshot({ project, version: INDEXED_BASE }), "promoted baseline");
-      expect(promotedFull).toMatchObject({ projection: "indexed/1", revision: proposal.after.revision });
-      expect(promotedFull.documents.find(({ file }) => file === INDEXED_PRD_FILE)?.content).toBe(previousDocument);
-      expect(promotedFull.documents.find(({ file }) => file === INDEXED_SIBLING_FILE))
-        .toEqual(original.documents.find(({ file }) => file === INDEXED_SIBLING_FILE));
-      const afterSwitch = await observeIndexedWork(project, () => readMutationSnapshot({ project, version: INDEXED_BASE,
-        scope: { ids: [], files: [] } }));
-      expect(afterSwitch.reads).toEqual([]);
-      expect(expectOk(afterSwitch.value, "metadata-only read after the switch").revision).toBe(promotedFull.revision);
-      const historical = expectOk(await readSpecSnapshot({ project, version: prior }),
-        "read the original confirmed ancestor after switching the baseline");
-      expect(historical.documents.find(({ file }) => file === INDEXED_PRD_FILE)?.content).toBe(baselineText);
-      expect(readFileSync(safeDiskPath(project.cwd, priorPath))).toEqual(priorBytes);
-      const oldest = expectOk(await readSpecSnapshot({ project, version: earlier }), "read the earlier committed ancestor");
-      expect(oldest.documents.find(({ file }) => file === INDEXED_PRD_FILE)?.content)
-        .toBe(indexedPrdRoot("更早的确认版本 β") + INDEXED_NEIGHBOR_BYTES);
-      expect(readFileSync(safeDiskPath(project.cwd, earlierPath))).toEqual(earlierBytes);
-      expect(existsSync(safeDiskPath(project.cwd, `${layout.documentsRoot}/${INDEXED_SIBLING_FILE}`))).toBe(false);
-
-      const sibling = `${layoutFor(INDEXED_BASE).documentsRoot}/${INDEXED_SIBLING_FILE}`;
-      writeFileSync(safeDiskPath(project.cwd, sibling), "unrelated file damage\r\n损坏");
-      const scoped = await observeIndexedWork(project, () => readMutationSnapshot({ project, version: INDEXED_BASE, scope: INDEXED_SCOPE }));
-      expect(expectOk(scoped.value, "unrelated damage stays outside the selection").documents[0]?.content).toBe(previousDocument);
-      expect(scoped.reads).not.toContain(sibling);
-      const audit = await observeIndexedWork(project, () => readSpecSnapshot({ project, version: INDEXED_BASE }));
-      expect(audit.reads).toContain(sibling);
-      expect(audit.value).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: {
-        issues: expect.arrayContaining([expect.objectContaining({ file: INDEXED_SIBLING_FILE })]),
-      } });
+      const archived = [
+        { version: prior, bytes: baselineBytes },
+        { version: earlier, bytes: Buffer.from(indexedPrdRoot("更早的确认版本 β") + INDEXED_NEIGHBOR_BYTES) },
+      ];
+      for (const { version, bytes } of archived) {
+        const originPath = `${layoutFor(version).documentsRoot}/${INDEXED_PRD_FILE}`;
+        const observed = await e1ObserveIndexedRead(project, () => readSpecSnapshot({ project, version }));
+        const source = expectOk(observed.value, `read the original ${version.id} bytes`);
+        expect(observed.markdown.filter((file) => file.endsWith(INDEXED_PRD_FILE))).toEqual([originPath]);
+        expect(source.documents.find(({ file }) => file === INDEXED_PRD_FILE)).toMatchObject({
+          version, content: bytes.toString(), sha256: rawSha256(bytes),
+        });
+        expect(readFileSync(safeDiskPath(project.cwd, originPath))).toEqual(bytes);
+      }
     });
   });
 

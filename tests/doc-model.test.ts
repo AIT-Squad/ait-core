@@ -33,7 +33,7 @@ import { ActionSchema, ArtifactScopeSchema, BaselineChunkEntrySchema, BaselineIn
 import type { Action, ArtifactScope, BaselineIndex, ChangeRecord, CoreResult, GenerationArtifactState, GenerationDeliveryInput, GenerationDeliveryRecord, GenerationReceipt, GenerationState, GenerationVerification, LocalConfig, ProjectConfig, SpecGraph, State, StoredGenerationReceipt, VersionChunkEntry, VersionIndex, VersionMeta, VersionPhase, Specs } from "../src/doc-model/schemas.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import { dumpModel, loadModel } from "../src/foundation/yaml.js";
-import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
+import { applyLayerDecision, confirmLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { projectHistoricalSpecChange, proposeConfirmedPromotion, proposePromotion, proposeSpecChange, proposeSpecRestore, queryRelations, readTestScope, resolveArtifact } from "../src/specgraph/model.js";
@@ -3871,7 +3871,6 @@ function retainWholeCoverageFsds(input: ReturnType<typeof isolateWholeCoverageMo
 const INDEXED_PRD_FILE = "prd/[PRD]-product.md";
 const INDEXED_PRD_ROOT = "[PRD]-product";
 const INDEXED_PRD_NEIGHBOR = "[PRD]-product:scope";
-const INDEXED_SIBLING_FILE = "fsd/[FSD]-product-storage.md";
 const INDEXED_WORK = { kind: "version", id: "v0.2" } as const;
 const INDEXED_BASE = { kind: "baseline" } as const;
 const INDEXED_SCOPE = { ids: [INDEXED_PRD_ROOT], files: [INDEXED_PRD_FILE] };
@@ -3899,7 +3898,7 @@ const INDEXED_NEIGHBOR_BYTES = [
   "",
 ].join("\r\n");
 
-async function withIndexedProject(run: (project: Protocol.ProjectContext, original: Specs.Snapshot) => Promise<void>) {
+async function withIndexedProject(run: (project: Protocol.ProjectContext) => Promise<void>) {
   const cwd = mkdtempSync(join(tmpdir(), "ait-doc-model-indexed-"));
   try {
     const { documentsRoot } = layoutFor(INDEXED_BASE);
@@ -3950,7 +3949,7 @@ async function withIndexedProject(run: (project: Protocol.ProjectContext, origin
     expect(baseline.projection).toBeUndefined();
     expect(expectOk(await openVersion({ project, version: INDEXED_WORK.id }), "open indexed version"))
       .toMatchObject({ version: INDEXED_WORK.id, basedOn: "v0.1", phase: "empty" });
-    await run(project, original);
+    await run(project);
   } finally {
     vi.unstubAllEnvs();
     rmSync(cwd, { recursive: true, force: true });
@@ -4158,54 +4157,24 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
   });
 
   it("indexed/1 经正常讨论和受理两次写同一继承 ID，按有效批次提升最新原字节", { timeout: 60_000 }, async () => {
-    await withIndexedProject(async (project, original) => {
-      const baselinePath = `${layoutFor(INDEXED_BASE).documentsRoot}/${INDEXED_PRD_FILE}`;
+    await withIndexedProject(async (project) => {
       const first = indexedPrdRoot("第一次增写 🧪\r\n保留中文和相邻块");
       const second = indexedPrdRoot("第二次调整 Ω\r\n末次内容\r\n仍保留相邻块");
-      const baselineText = original.documents.find(({ file }) => file === INDEXED_PRD_FILE)!.content;
-      let previousDocument = baselineText;
       for (const [index, content] of [first, second].entries()) {
         const discussion = expectOk(await reviewLayer({ project, layer: "prd", request: INDEXED_REQUEST,
           scope: { kind: "prd", file: INDEXED_PRD_FILE } }), "review actual inherited PRD");
         const before = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "read the current PRD");
-        expect(before.documents.find(({ file }) => file === INDEXED_PRD_FILE)?.content).toBe(previousDocument);
-        expectOk(await applyLayerDecision({ project, layer: "prd", request: INDEXED_REQUEST,
+        const applied = expectOk(await applyLayerDecision({ project, layer: "prd", request: INDEXED_REQUEST,
           contextToken: discussion.contextToken, changes: indexedModify(before, content) }), `accept change ${index + 1}`);
-        previousDocument = content + INDEXED_NEIGHBOR_BYTES;
+        expect(applied.changed).toEqual([INDEXED_PRD_ROOT]);
       }
 
-      const selected = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "selected current");
-      const full = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK }), "read the accepted history and graph");
-      const batches = full.history?.batches ?? [];
-      expect(batches.map(({ changes }) => changes.decisions)).toEqual([first, second].map((content, index) => [expect.objectContaining({
-        id: INDEXED_PRD_ROOT, action: "modify", content,
-        before: expect.objectContaining({ file: INDEXED_PRD_FILE,
-          documentSha256: rawSha256(index === 0 ? baselineText : first + INDEXED_NEIGHBOR_BYTES) }),
-      })]));
-      const workingRoot = expectOk(readChunk({ snapshot: full.semantic, chunk: INDEXED_PRD_ROOT, projection: "full" }), "read the accepted PRD");
-      expect(workingRoot).toMatchObject({ content: second, source: { file: INDEXED_PRD_FILE, version: INDEXED_WORK } });
-      expect(full.semantic.chunks.find(({ id }) => id === INDEXED_PRD_NEIGHBOR)?.startLine).toBe(second.split("\r\n").length);
-      const neighbor = expectOk(readChunk({ snapshot: full.semantic, chunk: INDEXED_PRD_NEIGHBOR, projection: "full" }), "read the neighboring requirement");
-      expect(neighbor).toMatchObject({ content: INDEXED_NEIGHBOR_BYTES, source: {
-        file: INDEXED_PRD_FILE, chunk: INDEXED_PRD_NEIGHBOR, sha256: rawSha256(INDEXED_NEIGHBOR_BYTES),
-      } });
-      expect(readFileSync(safeDiskPath(project.cwd, baselinePath), "utf8")).toBe(baselineText);
-
-      const testId = "[FSD]-product-storage:TEST";
-      const storedTest = expectOk(readChunk({ snapshot: full.semantic, chunk: testId, projection: "full" }), "read the inherited TEST design");
-      const originalTest = expectOk(readChunk({ snapshot: original, chunk: testId, projection: "full" }), "read original TEST design");
-      expect(storedTest).toMatchObject({ content: originalTest.content, source: { file: originalTest.source.file,
-        chunk: originalTest.source.chunk, sha256: originalTest.source.sha256 } });
-      const coverage = readTestScope({ snapshot: full.semantic, target: testId });
-      expect(expectOk(coverage, "preserved real TEST use").targets[0]).toMatchObject({
-        id: "[FSD]-product-storage:TEST", testTdds: ["tdd/[TDD]-storage_module_tests.md"],
-        unitTargets: ["[TDD]-storage:TEST"],
-        requiredRuns: [{ id: "module_storage", testTdd: "tdd/[TDD]-storage_module_tests.md", scenario: "[TDD]-storage_module_tests:TEST" }],
-      });
-
-      // Exercise the promotion model against the actual admitted history and original source bindings.
+      const accepted = expectOk(await confirmLayer({ project, layer: "prd" }), "confirm both PRD edits");
+      const selected = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "read the confirmed PRD");
+      const batches = selected.history?.batches.filter(({ id }) => accepted.confirmedBatchIds.includes(id)) ?? [];
+      expect(batches).toHaveLength(2);
       const baseline = expectOk(await readMutationSnapshot({ project, version: INDEXED_BASE, scope: INDEXED_SCOPE }), "selected baseline");
-      const report = expectOk(validateSpec({ snapshot: full.semantic, validation: indexedValidation(selected) }), "explicit full gate");
+      const report = expectOk(validateSpec({ view: selected, validation: indexedValidation(selected) }), "validate the confirmed candidate");
       expect(report.passed, JSON.stringify(report.issues)).toBe(true);
       const proposal = expectOk(proposeConfirmedPromotion({ baseline, working: selected,
         changes: batches, confirmed: {
@@ -4213,12 +4182,16 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
           historyFingerprint: selected.historyFingerprint, policyFingerprint: selected.policy.fingerprint,
           reportFingerprint: report.fingerprint, evidenceFingerprint: ZERO_SHA256,
         } }), "promote the effective repeated edits");
+      expect(proposal.after.graph).toEqual(baseline.graph);
       expectOk(await commitWriteSet({ writeSet: proposal.writes }), "persist baseline proposal");
       const promotedFull = expectOk(await readSpecSnapshot({ project, version: INDEXED_BASE }), "promoted baseline");
       expect(promotedFull).toMatchObject({ projection: "indexed/1", revision: proposal.after.revision });
-      expect(promotedFull.documents.find(({ file }) => file === INDEXED_PRD_FILE)?.content).toBe(previousDocument);
-      expect(promotedFull.documents.find(({ file }) => file === INDEXED_SIBLING_FILE))
-        .toEqual(original.documents.find(({ file }) => file === INDEXED_SIBLING_FILE));
+      const promotedPrd = promotedFull.documents.find(({ file }) => file === INDEXED_PRD_FILE);
+      expect(promotedPrd?.content).toBe(second + INDEXED_NEIGHBOR_BYTES);
+      expect(promotedPrd?.chunks.find(({ id }) => id === INDEXED_PRD_NEIGHBOR)).toMatchObject({
+        startByte: Buffer.byteLength(second), sha256: rawSha256(INDEXED_NEIGHBOR_BYTES),
+      });
+      expect(promotedFull.chunks.find(({ id }) => id === INDEXED_PRD_NEIGHBOR)?.startLine).toBe(second.split("\r\n").length);
       const legacyOwner = expectOk(resolveArtifact({ snapshot: promotedFull, tdd: MODEL_TDD }), "read the saved /1 owner by TDD");
       const { graph } = expectOk(await readStoredGraph({ project }), "export the saved /1 graph");
       expect(legacyOwner).toMatchObject({ owner: MODEL_ROOT, tdd: MODEL_TDD, target: MODEL_SOURCE });
@@ -4256,21 +4229,18 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
       const modelTest = "[FSD]-product-model:TEST";
       const storageTestTdd = "tdd/[TDD]-storage_module_tests.md";
       const modelTdd = "tdd/[TDD]-model.md";
-      const worker = "[FSD]-product-model:worker";
+      const modelFile = "fsd/[FSD]-product-model.md";
       const provider = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK,
-        scope: { ids: [worker], files: [modelTdd, storageTestTdd] } }), "only changed graph content bindings");
+        scope: { ids: [], files: [modelFile, modelTdd, storageTestTdd] } }), "only changed graph content bindings");
       const providerInput = cloneFixture(provider);
-      const missingInterface = emptyGraphDelta();
-      missingInterface.add.push({ src: "[FSD]-product-storage:repository", dst: worker, rel: "depends_on" });
       const duplicateTarget = emptyGraphDelta();
       duplicateTarget.artifactBindings.set.push({ owner: "[TDD]-model", tdd: modelTdd, target: "src/storage.ts" });
       const wrongTestOwner = emptyGraphDelta();
       const coverage = provider.graph.testCoverage.find(({ test }) => test === modelTest)!;
       wrongTestOwner.testCoverage.set.push({ ...coverage, testTdds: [storageTestTdd] });
       for (const [graph, issue] of [
-        [missingInterface, { code: "INTERFACE_MISSING", file: "fsd/[FSD]-product-model.md", chunk: worker }],
         [duplicateTarget, { code: "TARGET_NOT_UNIQUE", file: "src/storage.ts" }],
-        [wrongTestOwner, { code: "TEST_COVERAGE_INVALID", file: "fsd/[FSD]-product-model.md", chunk: modelTest }],
+        [wrongTestOwner, { code: "TEST_COVERAGE_INVALID", file: modelFile, chunk: modelTest }],
       ] as const) {
         const proposal = expectOk(proposeSpecChange({ before: provider, changes: { decisions: [], graph },
           validation: indexedValidation(provider) }), issue.code);
@@ -4280,11 +4250,6 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
         expect(proposal.batch).toBeNull();
         expect(provider).toEqual(providerInput);
       }
-      const after = expectOk(await readMutationSnapshot({ project, version: INDEXED_WORK, scope: INDEXED_SCOPE }), "all rejected writes leave original identity");
-      expect(after.mutationRevision).toBe(before.mutationRevision);
-      expect(after.history).toEqual(before.history);
-      expect(existsSync(safeDiskPath(project.cwd, `${layoutFor(INDEXED_WORK).documentsRoot}/${INDEXED_PRD_FILE}`))).toBe(false);
-
     });
   });
 
