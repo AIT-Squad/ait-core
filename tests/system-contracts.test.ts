@@ -14,7 +14,7 @@ import { encodeIndexedGraph, hashSnapshot, SpecsValidationPolicySchema, type Spe
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import { issueGenerationToken } from "../src/orchestration/generation-receipts.js";
-import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
+import { copyOrdinaryProjectFiles, ordinaryProjectRoot, prepareOfflineNpmInstall } from "./fixtures/lifecycle.js";
 
 type Data = Record<string, any>;
 type Entry = "dispatch" | "bin" | "wrapper";
@@ -6205,6 +6205,7 @@ const BUILD_HINT =
 	"构建产物缺失、为空或陈旧。请先执行 npm run build 再跑本测试。";
 
 const LONG_TIMEOUT = 240_000;
+const originalNpmEnvironment = { ...process.env };
 
 let tmpDirs: string[] = [];
 
@@ -6291,13 +6292,22 @@ async function runNpm(args: string[], cwd: string, env: NodeJS.ProcessEnv): Prom
 	// Windows 不直接 spawn npm.cmd：由 Node 执行同一 npm CLI，参数始终走 argv。
 	const cli = env.npm_execpath ??
 		path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+	const offlineArgs = ["--offline", "--no-audit", "--no-fund", "--no-update-notifier", ...args];
 	if (fs.existsSync(cli) && /\.[cm]?js$/i.test(cli)) {
-		return runNode(process.execPath, [cli, ...args], cwd, LONG_TIMEOUT, { env });
+		return runNode(process.execPath, [cli, ...offlineArgs], cwd, LONG_TIMEOUT, { env });
 	}
 	if (process.platform === "win32") {
 		throw new Error("无法定位 npm.cmd 对应的 npm-cli.js；请通过 npm test 运行安装验收。");
 	}
-	return runNode("npm", args, cwd, LONG_TIMEOUT, { env });
+	return runNode("npm", offlineArgs, cwd, LONG_TIMEOUT, { env });
+}
+
+async function originalNpmCache(): Promise<string> {
+	const result = await runNpm(["config", "get", "cache", "--logs-max=0"], PROJECT_ROOT, originalNpmEnvironment);
+	const directory = result.stdout.trim();
+	expect(result.status, `无法读取 npm 源缓存目录：${result.stderr}`).toBe(0);
+	expect(path.isAbsolute(directory), `npm 源缓存目录必须为绝对路径：${directory}`).toBe(true);
+	return directory;
 }
 
 interface PackageManifest {
@@ -6377,11 +6387,11 @@ async function packPackage(source: string, destination: string, builtCopy = fals
 	return pack;
 }
 
-async function installTarball(consumer: string, tarball: string, pack: PackResult, env = process.env): Promise<Installation> {
+async function installTarball(consumer: string, tarball: string, pack: PackResult, cacheDir: string, env: NodeJS.ProcessEnv): Promise<Installation> {
 	expect(path.isAbsolute(tarball)).toBe(true);
-	const result = await runNpm(["install", tarball, "--no-audit", "--no-fund"], consumer, env);
+	const result = await runNpm(["--cache", cacheDir, "install", tarball], consumer, env);
 	expect(result.status,
-		`真实 tarball 安装失败（含依赖下载等环境失败，不可 skip 或改用 link）：${result.stderr}\n${result.stdout}`,
+		`真实 tarball 离线安装失败：${result.stderr}\n${result.stdout}`,
 	).toBe(0);
 	const packageRoot = path.join(consumer, "node_modules", "ait-core");
 	expect(fs.lstatSync(packageRoot).isSymbolicLink()).toBe(false);
@@ -7811,7 +7821,7 @@ function goodInstalledResult(result: CoreResult): Record<string, unknown> {
 	if (!result.ok) throw new Error(result.code + ": " + result.error); return result.data;
 }
 
-async function upgradeForCurrentFlow(installation: Installation): Promise<Installation> {
+async function upgradeForCurrentFlow(installation: Installation, sourceCache: string): Promise<Installation> {
 	const staging = makeFixtureDirectory(), destination = makeFixtureDirectory();
 	const manifestPath = path.join(staging, "package.json");
 	for (const file of installation.pack.files) {
@@ -7826,9 +7836,22 @@ async function upgradeForCurrentFlow(installation: Installation): Promise<Instal
 	manifest.version = manifest.version.replace(/-(?:.+)$/, "") + "-current-flow-upgrade";
 	fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });
 	const pack = await packPackage(staging, destination, true, installation.env);
-	const consumer = makeFixtureDirectory();
+	expect(pack.version).toBe(manifest.version);
+	// Use the project’s pinned dependency entries with the identity of the staged upgrade.
+	const lock = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package-lock.json"), "utf8")) as {
+		version: string;
+		packages: { "": { version: string } };
+	};
+	const root = lock.packages[""];
+	expect([lock.version, root.version]).toEqual([installation.manifest.version, installation.manifest.version]);
+	lock.version = pack.version;
+	root.version = pack.version;
+	fs.writeFileSync(path.join(staging, "package-lock.json"), JSON.stringify(lock, null, 2) + "\n", { flag: "wx" });
+	const consumer = makeFixtureDirectory(), cacheDir = path.join(consumer, "npm-cache");
+	const tarball = path.join(destination, pack.filename);
 	fs.writeFileSync(path.join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
-	const upgraded = await installTarball(consumer, path.join(destination, pack.filename), pack, installation.env);
+	await prepareOfflineNpmInstall({ projectRoot: staging, cacheDir, sourceCache, consumer: { directory: consumer, tarball } });
+	const upgraded = await installTarball(consumer, tarball, pack, cacheDir, installation.env);
 	expect(upgraded.manifest.version).not.toBe(installation.manifest.version);
 	return upgraded;
 }
@@ -7945,9 +7968,9 @@ describe("quality_dogfood_tests", () => {
 		return evidence;
 	}
 	async function runInstalledChannel(mode: "node" | "cli", installation: Installation,
-		history?: Awaited<ReturnType<typeof prepareRoleHistory>>): Promise<void> {
+		flow: { sourceCache: string } | { history: Awaited<ReturnType<typeof prepareRoleHistory>> }): Promise<void> {
 		const {git, docs, heads} = fixtureRepositoryReader(installation.env);
-		if (history === undefined) {
+		if ("sourceCache" in flow) {
 			const bootstrap = makeFixtureDirectory(), project = makeFixtureDirectory(), control = makeFixtureDirectory();
 			const hostRemote = makeFixtureDirectory(), docsRemote = makeFixtureDirectory();
 			for (const directory of [hostRemote, docsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
@@ -7973,7 +7996,7 @@ describe("quality_dogfood_tests", () => {
 			const unchanged = await installedCycle(installation, project, mode, "v0.3", 3, control, "v0.2");
 			expect(unchanged).toMatchObject({ decisions: [], generated: [], requiredRuns: 7 });
 			expect(unchanged.reused).toEqual(["[TDD]-product_root_tests", "[TDD]-product_leaf_tests", "[TDD]-product_greeting", "[TDD]-product_obsolete"]);
-			const upgraded = await upgradeForCurrentFlow(installation);
+			const upgraded = await upgradeForCurrentFlow(installation, flow.sourceCache);
 			await runOk(upgraded, project, ["init", "--refresh-wrapper"], "bin");
 			expect(await runOk(upgraded, project, ["version", "status", "--capabilities"]))
 				.toMatchObject({ capabilities: { package_version: upgraded.manifest.version } });
@@ -8017,6 +8040,7 @@ describe("quality_dogfood_tests", () => {
 				versions: [first, second, unchanged, reverted, resumed].map(({ version, observations }) => ({ version, observations })) }));
 
 		} else {
+			const { history } = flow;
 			const roleControl = makeFixtureDirectory(), convertedProject = makeFixtureDirectory();
 			const freshResult = mode === "node" ? await runNestedFresh(installation) :
 				await installedCycle(installation, makeFixtureDirectory(), mode, "v1.0", 1, roleControl, null, { roleScenario: "fresh" });
@@ -8046,9 +8070,10 @@ describe("quality_dogfood_tests", () => {
 			return makeInstallation(prepared, env);
 		});
 		// Complete the shared history before either channel writes its private clone or consumer script.
-		const history = ownership ? await prepareRoleHistory(installations[0]!) : undefined;
-		const results = await Promise.allSettled(channels.map((mode, index) => runInstalledChannel(mode, installations[index]!, history)));
-		if (history !== undefined) {
+		const flow = ownership ? { history: await prepareRoleHistory(installations[0]!) } : { sourceCache: await originalNpmCache() };
+		const results = await Promise.allSettled(channels.map((mode, index) => runInstalledChannel(mode, installations[index]!, flow)));
+		if (flow.history !== undefined) {
+			const { history } = flow;
 			const {heads, docs} = fixtureRepositoryReader(installations[0]!.env);
 			expect(await heads(history.project)).toEqual(history.commits);
 			expect(treeSnapshot(path.join(docs(history.project), "docs"))).toEqual(history.documents);

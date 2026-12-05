@@ -18,6 +18,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
+import { prepareOfflineNpmInstall } from "./fixtures/lifecycle.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), owned = new Set<string>();
 const distributionTestTimeout = 360_000;
@@ -35,7 +36,7 @@ function sandbox(): { base: string; env: NodeJS.ProcessEnv } {
   const home = path.join(base, "home"), temporary = path.join(base, "temporary"); fs.mkdirSync(home); fs.mkdirSync(temporary);
   const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, "xdg"),
     TMP: temporary, TEMP: temporary, TMPDIR: temporary, GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"),
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0", npm_config_cache: path.join(base, "npm-cache") };
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0" };
   for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR"]) delete env[key as keyof typeof env];
   return { base, env };
 }
@@ -118,8 +119,10 @@ function npmEntry(stage: string): string {
   if (result === undefined) throw new Error(stage + " could not start: actual npm-cli.js is required; run through npm test or a Node distribution containing npm");
   return result;
 }
-async function npm(stage: string, cwd: string, env: NodeJS.ProcessEnv, args: string[], deadline: number): Promise<ProcessResult> {
-  const result = await execute(stage, cwd, env, process.execPath, [npmEntry(stage), ...args], deadline);
+async function npm(stage: string, cwd: string, env: NodeJS.ProcessEnv, cacheDir: string, args: string[], deadline: number): Promise<ProcessResult> {
+  const result = await execute(stage, cwd, env, process.execPath, [
+    npmEntry(stage), "--cache", cacheDir, "--offline", "--no-audit", "--no-fund", "--no-update-notifier", ...args,
+  ], deadline);
   expect(result.exit, result.diagnostic).toBe(0);
   return result;
 }
@@ -186,14 +189,17 @@ describe("module_delivery_distribution_tests", () => {
     // Start before preparing the fixture and leave time for failure reporting and cleanup.
     const deadline = performance.now() + distributionTestTimeout - distributionCleanupReserve;
     const fixture = sandbox(), original = sourceFacts(), source = path.join(fixture.base, "source"), consumer = path.join(fixture.base, "consumer"), packs = path.join(fixture.base, "packs");
+    const buildCache = path.join(fixture.base, "source-npm-cache");
+    const consumerCache = path.join(fixture.base, "consumer-npm-cache");
     fs.mkdirSync(source); fs.mkdirSync(consumer); fs.mkdirSync(packs);
     try {
       for (const relative of ["src", "tests", "docs", "README.md", "package.json", "package-lock.json", "tsconfig.json", "vitest.config.ts"])
         fs.cpSync(path.join(ROOT, relative), path.join(source, relative), { recursive: true, dereference: false, errorOnExist: true });
       expect(fs.existsSync(path.join(source, "dist"))).toBe(false);
-      await npm("Clean source npm ci", source, fixture.env, ["ci", "--no-audit", "--no-fund", "--fetch-retries=0", "--fetch-timeout=30000"], deadline);
-      await npm("Clean source npm run build", source, fixture.env, ["run", "build"], deadline);
-      const packed = await npm("Source npm pack", source, fixture.env, ["pack", "--json", "--ignore-scripts", "--pack-destination", packs], deadline);
+      await prepareOfflineNpmInstall({ projectRoot: source, cacheDir: buildCache });
+      await npm("Clean source npm ci", source, fixture.env, buildCache, ["ci"], deadline);
+      await npm("Clean source npm run build", source, fixture.env, buildCache, ["run", "build"], deadline);
+      const packed = await npm("Source npm pack", source, fixture.env, buildCache, ["pack", "--json", "--ignore-scripts", "--pack-destination", packs], deadline);
       const records = JSON.parse(packed.stdout) as { filename: string; version: string; files: { path: string }[] }[]; expect(records).toHaveLength(1);
       const record = records[0]!, files = record.files.map((file) => file.path);
       const shimSource = path.join(source, nextActionSource);
@@ -204,7 +210,8 @@ describe("module_delivery_distribution_tests", () => {
       assertNextActionFiles(boundary, files, (file) => fs.readFileSync(path.join(source, file), "utf8"));
       const tarball = path.join(packs, record.filename); expect(fs.statSync(tarball).size).toBeGreaterThan(0);
       fs.writeFileSync(path.join(consumer, "package.json"), '{"name":"distribution-consumer","private":true,"type":"module"}');
-      await npm("Consumer npm install", consumer, fixture.env, ["install", tarball, "--no-audit", "--no-fund", "--fetch-retries=0", "--fetch-timeout=30000"], deadline);
+      await prepareOfflineNpmInstall({ projectRoot: source, cacheDir: consumerCache, consumer: { directory: consumer, tarball } });
+      await npm("Consumer npm install", consumer, fixture.env, consumerCache, ["install", tarball], deadline);
       const installed = path.join(consumer, "node_modules/ait-core"); expect(fs.lstatSync(installed).isSymbolicLink()).toBe(false);
       assertNextActionFiles(boundary, files, (file) => fs.readFileSync(path.join(installed, file), "utf8"));
       for (const file of files.filter((file) => file.startsWith(nextActionStem))) expect(hash(fs.readFileSync(path.join(installed, file)))).toBe(hash(fs.readFileSync(path.join(source, file))));

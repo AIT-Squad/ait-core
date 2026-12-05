@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
+import { prepareOfflineNpmInstall } from "./fixtures/lifecycle.js";
+
 type DependencyMap = Record<string, string>;
 
 interface PackageManifest {
@@ -288,6 +290,7 @@ async function publishRoundPackage(): Promise<void> {
   if (!fs.lstatSync(directory).isDirectory()) throw new Error(`Package fixture root is not a directory: ${directory}`);
   const tmpRoot = fs.realpathSync(os.tmpdir());
   const home = fs.mkdtempSync(path.join(tmpRoot, "ait-package-build-"));
+  const cacheDir = path.join(home, "cache");
   const env = { ...process.env };
   const npmSettings = ["npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig", "npm_config_prefix"];
   for (const name of Object.keys(env)) {
@@ -297,7 +300,7 @@ async function publishRoundPackage(): Promise<void> {
     HOME: home,
     USERPROFILE: home,
     XDG_CONFIG_HOME: path.join(home, "xdg"),
-    npm_config_cache: path.join(home, "cache"),
+    npm_config_cache: cacheDir,
     npm_config_userconfig: path.join(home, "user.npmrc"),
     npm_config_globalconfig: path.join(home, "global.npmrc"),
     GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
@@ -306,6 +309,7 @@ async function publishRoundPackage(): Promise<void> {
     GIT_CONFIG_COUNT: "0",
   });
   const runNpm = promisify(execFile);
+  const offlineFlags = ["--offline", "--no-audit", "--no-fund", "--no-update-notifier"];
   let contents: string | undefined;
   let published = false;
   try {
@@ -314,7 +318,7 @@ async function publishRoundPackage(): Promise<void> {
     fs.mkdirSync(installation);
     fs.writeFileSync(path.join(installation, "package.json"), '{"private":true,"type":"module"}\n');
     const { stdout } = await runNpm(
-      process.execPath, [npm, "pack", "--ignore-scripts", "--json", "--pack-destination", contents],
+      process.execPath, [npm, ...offlineFlags, "pack", "--ignore-scripts", "--json", "--pack-destination", contents],
       { cwd: ROOT, env, encoding: "utf8", windowsHide: true },
     );
     const packs = JSON.parse(stdout) as PackagePack[];
@@ -323,7 +327,8 @@ async function publishRoundPackage(): Promise<void> {
     expect(pack.version).toBe(manifest.version);
     expect(pack.filename).toBe(`${manifest.name}-${manifest.version}.tgz`);
     const tarball = path.join(contents, pack.filename);
-    await runNpm(process.execPath, [npm, "install", tarball, "--no-audit", "--no-fund"], {
+    await prepareOfflineNpmInstall({ projectRoot: ROOT, cacheDir, consumer: { directory: installation, tarball } });
+    await runNpm(process.execPath, [npm, ...offlineFlags, "install", tarball], {
       cwd: installation, env, encoding: "utf8", windowsHide: true,
     });
 

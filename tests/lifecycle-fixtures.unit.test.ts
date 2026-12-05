@@ -1,10 +1,12 @@
 // [TDD]-lifecycle_test_fixtures:TEST
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LifecycleWorkspace } from "./fixtures/lifecycle.js";
 
@@ -14,6 +16,100 @@ afterEach(() => {
   for (const workspace of workspaces) workspace.cleanup();
   workspaces.clear();
 });
+
+function npmTarball(manifest: object, files: Record<string, string> = {}): Buffer {
+  // A minimal ustar archive, so even the tiny fixture has a real package manifest.
+  const blocks = Object.entries({ "package.json": JSON.stringify(manifest), ...files }).flatMap(([name, contents]) => {
+    const data = Buffer.from(contents);
+    const header = Buffer.alloc(512);
+    header.write(`package/${name}`, 0);
+    header.write("0000755\0", 100);
+    header.write("0000000\0", 108);
+    header.write("0000000\0", 116);
+    header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124);
+    header.write("00000000000\0", 136);
+    header.fill(0x20, 148, 156);
+    header.write("0", 156);
+    header.write("ustar\0" + "00", 257);
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148);
+    return [header, data, Buffer.alloc((512 - data.length % 512) % 512)];
+  });
+  return gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
+}
+
+function cacheTarball(bytes: Buffer) {
+  const digest = createHash("sha512").update(bytes).digest();
+  const hex = digest.toString("hex");
+  return {
+    bytes,
+    integrity: `sha512-${digest.toString("base64")}`,
+    file: join("_cacache", "content-v2", "sha512", hex.slice(0, 2), hex.slice(2, 4), hex.slice(4)),
+  };
+}
+
+function cacheFiles(directory: string) {
+  return readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(directory, join(entry.parentPath, entry.name)))
+    .sort()
+    .map((file) => [file, readFileSync(join(directory, file))] as const);
+}
+
+async function offlineNpmFixture() {
+  const { createLifecycleWorkspace, prepareOfflineNpmInstall } = await import("./fixtures/lifecycle.js");
+  const workspace = createLifecycleWorkspace({ initializeGit: false });
+  workspaces.add(workspace);
+  const projectRoot = workspace.project.cwd;
+  const sourceCache = join(workspace.base, "source npm cache");
+  const cacheDir = join(workspace.base, "private npm cache");
+  const version = "1.0.0";
+  const manifest = {
+    name: "release-fixture", version,
+    dependencies: { "runtime-fixture": version },
+    devDependencies: { "build-fixture": version },
+    optionalDependencies: { "other-platform-fixture": version },
+    bin: { "release-fixture": "bin.js" },
+    engines: { node: ">=22" },
+  };
+  const nestedDependency = { "nested-fixture": version };
+  const runtime = cacheTarball(npmTarball({ name: "runtime-fixture", version, dependencies: nestedDependency }));
+  const nested = cacheTarball(npmTarball({ name: "nested-fixture", version }));
+  const build = cacheTarball(npmTarball({ name: "build-fixture", version }));
+  const unrelated = cacheTarball(npmTarball({ name: "unrelated-fixture", version }));
+  const otherPlatform = cacheTarball(npmTarball({ name: "other-platform-fixture", version }));
+  const lockPath = join(projectRoot, "package-lock.json");
+  const locked = (name: string, entry: { integrity: string }) => ({
+    version, resolved: `https://registry.npmjs.org/${name}/-/${name}-${version}.tgz`, integrity: entry.integrity,
+  });
+  const lockBytes = Buffer.from(JSON.stringify({
+    name: manifest.name,
+    version,
+    lockfileVersion: 3,
+    requires: true,
+    packages: {
+      "": manifest,
+      "node_modules/runtime-fixture": { ...locked("runtime-fixture", runtime), dependencies: nestedDependency },
+      "node_modules/runtime-fixture/node_modules/nested-fixture": locked("nested-fixture", nested),
+      "node_modules/build-fixture": { ...locked("build-fixture", build), dev: true },
+      "node_modules/other-platform-fixture": {
+        ...locked("other-platform-fixture", otherPlatform), optional: true, os: [`!${process.platform}`],
+      },
+    },
+  }));
+  writeFileSync(join(projectRoot, "package.json"), JSON.stringify(manifest));
+  writeFileSync(lockPath, lockBytes);
+  for (const entry of [runtime, nested, build, unrelated]) {
+    const file = join(sourceCache, entry.file);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, entry.bytes);
+  }
+  writeFileSync(join(sourceCache, "unrelated-history.txt"), "local npm history");
+  return {
+    prepareOfflineNpmInstall, projectRoot, sourceCache, cacheDir, lockPath, lockBytes,
+    base: workspace.base, manifest, runtime, nested, build, unrelated,
+  };
+}
 
 describe("unit-lifecycle_test_fixtures", () => {
   it("imports the fixture without launching processes or registering tests or hooks", async () => {
@@ -218,5 +314,77 @@ describe("unit-lifecycle_test_fixtures", () => {
     });
 
     expect(() => new Script(program, { filename: "direct-fixture-run.cjs" })).not.toThrow();
+  });
+
+  it("prepares only the applicable, locked npm tarballs and preserves the source inputs", async () => {
+    const { prepareOfflineNpmInstall, projectRoot, sourceCache, cacheDir, lockPath, lockBytes, runtime, nested, build, unrelated } = await offlineNpmFixture();
+    const sourceBefore = cacheFiles(sourceCache);
+
+    await expect(prepareOfflineNpmInstall({ projectRoot, sourceCache, cacheDir })).resolves.toBeUndefined();
+
+    const expected = [runtime, nested, build];
+    const actualBlobs = cacheFiles(cacheDir).filter(([file]) => file.startsWith(join("_cacache", "content-v2") + sep));
+    expect(Object.fromEntries(actualBlobs)).toEqual(Object.fromEntries(expected.map(({ file, bytes }) => [file, bytes])));
+    expect(existsSync(join(cacheDir, unrelated.file))).toBe(false);
+    expect(existsSync(join(cacheDir, "unrelated-history.txt"))).toBe(false);
+    expect(cacheFiles(sourceCache)).toEqual(sourceBefore);
+    expect(readFileSync(lockPath)).toEqual(lockBytes);
+  });
+
+  it.each(["missing", "corrupt"] as const)("reports a %s locked npm tarball with its package and path", async (reason) => {
+    const { prepareOfflineNpmInstall, projectRoot, sourceCache, cacheDir, lockPath, lockBytes, runtime } = await offlineNpmFixture();
+    const tarball = join(sourceCache, runtime.file);
+    if (reason === "missing") rmSync(tarball);
+    else writeFileSync(tarball, "invalid cached tarball bytes");
+    const sourceBefore = cacheFiles(sourceCache);
+
+    const preparation = prepareOfflineNpmInstall({ projectRoot, sourceCache, cacheDir });
+    await expect(preparation).rejects.toThrow("node_modules/runtime-fixture@1.0.0");
+    await expect(preparation).rejects.toThrow(lockPath);
+    await expect(preparation).rejects.toThrow(sourceCache);
+    await expect(preparation).rejects.toThrow(reason === "missing" ? /missing/i : /corrupt|integrity/i);
+    expect(cacheFiles(sourceCache)).toEqual(sourceBefore);
+    expect(readFileSync(lockPath)).toEqual(lockBytes);
+  });
+
+  it("prepares a fresh consumer lock for the real tarball and its locked runtime tree", async () => {
+    const { prepareOfflineNpmInstall, projectRoot, sourceCache, cacheDir, lockPath, lockBytes, base, manifest, runtime, nested, build } = await offlineNpmFixture();
+    const directory = join(base, "consumer 空格");
+    const tarball = join(base, "release-fixture-1.0.0.tgz");
+    const release = cacheTarball(npmTarball(manifest, { "bin.js": "#!/usr/bin/env node\n" }));
+    writeFileSync(tarball, release.bytes);
+    const sourceBefore = cacheFiles(sourceCache);
+
+    await expect(prepareOfflineNpmInstall({ projectRoot, sourceCache, cacheDir, consumer: { directory, tarball } })).resolves.toBeUndefined();
+
+    const consumerLock = JSON.parse(readFileSync(join(directory, "package-lock.json"), "utf8"));
+    const resolved = `file:${relative(directory, tarball).split(sep).join("/")}`;
+    expect(consumerLock).toMatchObject({
+      lockfileVersion: 3,
+      packages: {
+        "": { dependencies: { [manifest.name]: resolved } },
+        "node_modules/release-fixture": {
+          name: manifest.name,
+          version: manifest.version,
+          resolved,
+          integrity: release.integrity,
+          bin: manifest.bin,
+          engines: manifest.engines,
+          dependencies: manifest.dependencies,
+        },
+        "node_modules/runtime-fixture": { integrity: runtime.integrity },
+        "node_modules/runtime-fixture/node_modules/nested-fixture": { integrity: nested.integrity },
+      },
+    });
+    expect(Object.keys(consumerLock.packages).sort()).toEqual([
+      "", "node_modules/release-fixture", "node_modules/runtime-fixture", "node_modules/runtime-fixture/node_modules/nested-fixture",
+    ]);
+    expect(consumerLock.packages["node_modules/release-fixture"]).not.toHaveProperty("devDependencies");
+    expect(readFileSync(join(cacheDir, runtime.file))).toEqual(runtime.bytes);
+    expect(readFileSync(join(cacheDir, nested.file))).toEqual(nested.bytes);
+    expect(existsSync(join(cacheDir, build.file))).toBe(false);
+    expect(cacheFiles(sourceCache)).toEqual(sourceBefore);
+    expect(readFileSync(lockPath)).toEqual(lockBytes);
+    expect(readFileSync(tarball)).toEqual(release.bytes);
   });
 });
